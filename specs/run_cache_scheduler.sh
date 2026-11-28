@@ -145,3 +145,6 @@ check_run StaleRefCount CacheScheduler invariant RefCountMatchesReferrers
 check_run StepOverBudget CacheScheduler invariant StepBudgetHolds
 check_run QueueOverflow CacheScheduler invariant QueueBounded
 check_run SealedMutated CacheScheduler action ActionSealedImmutable
+check_run MixedStepReachable CacheScheduler invariant NoMixedStep
+check_run MixedUnchargedDecode CacheScheduler invariant StepBudgetHolds
+check_run MixedCrowdsDecode CacheScheduler action ActionDecodePriority

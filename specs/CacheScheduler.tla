@@ -62,7 +62,9 @@ ASSUME
            "stale_refcount",
            "over_step_budget",
            "queue_overflow",
-           "mutate_sealed"
+           "mutate_sealed",
+           "mix_uncharged_decode",
+           "mix_crowds_decode"
        }
 
 \* Default false so existing atomic-restore configs keep identical state graphs;
@@ -734,6 +736,15 @@ FinishReady(l) ==
 
 \* ---- One Step In Flight (BuildStep -> GpuExecute & CompleteStepIO -> FinishStep) ----
 
+\* A step is mixed when it carries decode rows (one token each) and prefill spans together. The
+\* live planner runs both through one batched pass; the rules below hold for every kind alike.
+MixedChoice(chosen) == (\E l \in chosen : IsDecoding(l)) /\ (\E l \in chosen : IsPrefilling(l))
+DecodeRow(l) == lanePos[l] >= PromptEnd(laneTarget[l])
+StepKind ==
+    IF ~stepActive THEN "none"
+    ELSE LET rows == {l \in stepLanes : DecodeRow(l)}
+         IN  IF rows = {} THEN "prefill" ELSE IF rows = stepLanes THEN "decode" ELSE "mixed"
+
 SpanSize(l, c) ==
     IF IsDecoding(l)
     THEN c = 1
@@ -747,7 +758,9 @@ BuildStep(chosen, spans) ==
     /\ (Bug = "writeback_clobber" \/ stepIO = {})
     /\ chosen # {}
     /\ chosen \subseteq SteppableReady
-    /\ SumBy(chosen, spans) <= (IF Bug = "over_step_budget" THEN StepTokenBudget + 1 ELSE StepTokenBudget)
+    /\ IF Bug = "mix_uncharged_decode" /\ MixedChoice(chosen)
+       THEN SumBy({l \in chosen : IsPrefilling(l)}, spans) <= StepTokenBudget
+       ELSE SumBy(chosen, spans) <= (IF Bug = "over_step_budget" THEN StepTokenBudget + 1 ELSE StepTokenBudget)
     /\ \A l \in chosen : SpanSize(l, spans[l])
     /\ \A l \in chosen : (Bug = "unpruned_window" \/ WindowPruned(l))
     /\ \A l \in (Lanes \ chosen) : spans[l] = 0
@@ -765,7 +778,11 @@ BuildStep(chosen, spans) ==
            HasMaxDecoder ==
                \E d \in SteppableReady :
                    IsDecoding(d) /\ waitTicks[d] = maxW /\ MemUsed + NeedAllocMap[d] <= MemBudget
-       IN /\ IF Bug = "no_decode_priority"
+       IN /\ IF Bug = "mix_crowds_decode" /\ MixedChoice(chosen)
+             THEN \E leader \in chosen :
+                      /\ waitTicks[leader] = maxW
+                      /\ HasMaxDecoder => IsDecoding(leader)
+             ELSE IF Bug = "no_decode_priority"
              THEN /\ \E l \in chosen : waitTicks[l] = maxW
                   /\ FitUnchosenDecoders # {} =>
                          /\ SumBy(chosen, spans) = StepTokenBudget
@@ -1223,6 +1240,10 @@ StepBudgetHolds ==
         /\ SumBy(stepLanes, stepSpan) <= StepTokenBudget
         /\ \A l \in stepLanes :
             lanePos[l] >= PromptEnd(laneTarget[l]) => stepSpan[l] = 1
+
+\* Not an invariant of the system: the reversed witness MixedStepReachable fails on it, proving
+\* that the checked configurations explore mixed steps.
+NoMixedStep == StepKind # "mixed"
 
 QueueBounded ==
     /\ Cardinality(QueuedLanes) <= MaxQueue
