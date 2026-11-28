@@ -8221,6 +8221,11 @@ mod tests {
         let mut idle: Value = serde_json::from_str(&health_body(&cx)).unwrap();
         let footprint = idle.as_object_mut().unwrap().remove("process_footprint_bytes").unwrap();
         assert!(footprint.as_u64().unwrap() > 0);
+        let steps: Vec<String> = idle.as_object().unwrap().keys().filter(|k| k.starts_with("steps_")).cloned().collect();
+        assert_eq!(steps.len(), 3 * StepKind::ALL.len(), "count, wall time and rows per step kind");
+        for k in steps {
+            assert_eq!(idle.as_object_mut().unwrap().remove(&k).unwrap().as_f64(), Some(0.0), "{k}");
+        }
         assert_eq!(
             idle,
             json!({
@@ -8246,10 +8251,16 @@ mod tests {
         let p = cx.admission.try_acquire().unwrap();
         cx.active_lanes.store(1, Ordering::Relaxed);
         cx.metrics.lock().unwrap().starts_spilled = 2;
+        cx.health.record_step(StepKind::Mixed, Duration::from_millis(3), 70);
+        cx.health.record_step(StepKind::Mixed, Duration::from_millis(5), 2);
         let busy: Value = serde_json::from_str(&health_body(&cx)).unwrap();
         assert_eq!(busy["ok"], true);
         assert_eq!(busy["active_lanes"], 1);
         assert_eq!(busy["starts_spilled"], 2);
+        assert_eq!(busy["steps_mixed"], 2);
+        assert_eq!(busy["steps_mixed_wall_ms"], 8.0);
+        assert_eq!(busy["steps_mixed_rows"], 72);
+        assert_eq!(busy["steps_decode"], 0);
         assert_eq!(busy["inflight"], 1);
         assert_eq!(busy["queued_requests"], 0);
         assert_eq!(busy["max_admitted_lanes"], 4);

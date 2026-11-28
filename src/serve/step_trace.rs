@@ -188,7 +188,7 @@ fn seeded_decisions_are_repeatable() {
         // With mixing, the same burst carries prefill slices instead of bypassing the prefillers.
         let mixed = walk(seed, WALK_MIX);
         assert_eq!(mixed.len(), 64);
-        assert!(mixed[..=burst].iter().all(|f| f.contains(r#""mode":"mixed""#)));
+        assert!(mixed[..4].iter().all(|f| f.contains(r#""mode":"mixed""#)));
         assert_eq!(mixed, walk(seed, WALK_MIX));
     }
 }

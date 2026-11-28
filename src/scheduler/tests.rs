@@ -765,3 +765,80 @@ fn serve_step_planner_skips_restoring_lanes_without_blocking_ready_decoders() {
     p.finish_restore(1);
     assert_eq!(p.state(1), LaneState::Ready);
 }
+
+/// Mixed steps keep the homogeneous planner's guarantees over seeded walks: every step fits its
+/// token budget (a decode-phase step also fits the mix budget), decode rows are one token each and
+/// every ready decoder rides along whenever the budget has room for it, and no lane waits past W.
+#[test]
+fn serve_step_planner_mixed_steps_keep_budget_priority_and_bound() {
+    const W: u32 = 4;
+    for (seed, mix) in (0..24u64).flat_map(|s| [1usize, 7, 96, 4096].map(move |m| (s, m))) {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move |n: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % n as u64) as usize
+        };
+        let lanes = 2 + next(5);
+        let mut p = ServeStepPlanner::new(lanes, W);
+        p.set_mix_budget(mix);
+        let mut inputs: Vec<ServeLaneInput> = (0..lanes)
+            .map(|i| {
+                p.on_admit(i);
+                ServeLaneInput { runnable: true, n_past: 0, pf_end: next(400), has_pending_decode: true }
+            })
+            .collect();
+        let mut mixed = 0;
+        for _ in 0..200 {
+            for inp in inputs.iter_mut() {
+                inp.runnable = next(5) != 0;
+            }
+            let budget = 1 + next(160);
+            let dec: Vec<usize> = (0..lanes).filter(|&i| inputs[i].needs_decode()).collect();
+            let pf: Vec<usize> = (0..lanes).filter(|&i| inputs[i].needs_prefill()).collect();
+            let Some(plan) = p.plan_and_begin_step(&inputs, budget, 64) else {
+                assert!(dec.is_empty() && pf.is_empty());
+                continue;
+            };
+            let (d, s) = match plan {
+                ServeStepPlan::Decode(d) => (d, Vec::new()),
+                ServeStepPlan::Prefill(s) => (Vec::new(), s),
+                ServeStepPlan::Mixed { decode, prefill } => {
+                    mixed += 1;
+                    (decode, prefill)
+                }
+            };
+            let tokens = d.len() + s.iter().map(|x| x.2).sum::<usize>();
+            assert!(tokens <= budget, "seed {seed} mix {mix}: {tokens} tokens over budget {budget}");
+            // With room for one token per runnable lane, every ready decoder rides in the step.
+            if dec.len() + pf.len() <= budget {
+                assert_eq!(d.len(), dec.len(), "seed {seed} mix {mix}: a ready decoder was dropped");
+            }
+            for &(i, p0, t) in &s {
+                assert!(pf.contains(&i) && p0 == inputs[i].n_past && t >= 1 && p0 + t <= inputs[i].pf_end);
+            }
+            for &i in &d {
+                assert!(dec.contains(&i));
+            }
+            for i in 0..lanes {
+                assert!(p.wait_ticks(i) <= W);
+            }
+            for &i in &d {
+                inputs[i].n_past += 1;
+            }
+            for &(i, _, t) in &s {
+                inputs[i].n_past += t;
+            }
+            assert!(p.complete_step().is_empty());
+            for (i, inp) in inputs.iter_mut().enumerate() {
+                if inp.n_past >= inp.pf_end + 8 {
+                    p.on_finish(i);
+                    p.on_admit(i);
+                    *inp = ServeLaneInput { runnable: true, n_past: 0, pf_end: next(400), has_pending_decode: true };
+                }
+            }
+        }
+        assert!(mixed > 0, "seed {seed} mix {mix}: the walk never mixed");
+    }
+}
