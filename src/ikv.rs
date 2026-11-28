@@ -9,7 +9,7 @@
 
 #[cfg(standalone_blocks)]
 use crate::block_cache::stitch_hash_64;
-use crate::blocks::{BlockKind, BLOCK, FULL_PASSES, HD, NKV, WINDOW_PASSES};
+use crate::blocks::{BlockKind, KvMode, BLOCK, FULL_PASSES, HD, NKV, WINDOW_PASSES};
 #[cfg(not(standalone_blocks))]
 use crate::engine::{Engine, Lane, Span};
 #[cfg(not(standalone_blocks))]
@@ -335,7 +335,7 @@ impl fmt::Display for IkvError {
                 f,
                 "rule sink_prefix: server sink_prefix_hash=0x{expected:016x}, cartridge=0x{got:016x}"
             ),
-            Self::InvalidKvb(kvb) => write!(f, "rule kvb: invalid .ikv kvb {kvb} (expected 1 or 2)"),
+            Self::InvalidKvb(kvb) => write!(f, "rule kvb: invalid .ikv kvb {kvb} (expected 1, 2, or 66)"),
             Self::KvbMismatch { expected, got } => {
                 write!(f, "rule kvb_match: server expects kvb={expected}, cartridge has kvb={got}")
             }
@@ -423,8 +423,8 @@ impl IkvHeader {
 
     #[inline]
     pub fn full_page_stride(&self) -> Result<usize, IkvError> {
-        let s = BlockKind::Full.stride_bytes(self.kvb).map_err(|_| IkvError::InvalidKvb(self.kvb))?;
-        Ok(s as usize)
+        let mode = KvMode::from_kvb_tag(self.kvb).map_err(|_| IkvError::InvalidKvb(self.kvb))?;
+        Ok(mode.stride_bytes(BlockKind::Full) as usize)
     }
 
     pub fn serialize_page(&self) -> Vec<u8> {
@@ -497,9 +497,7 @@ impl IkvHeader {
         }
         let flags = rd_u32(&mut o);
         let kvb = rd_u32(&mut o);
-        if kvb != 1 && kvb != 2 {
-            return Err(IkvError::InvalidKvb(kvb));
-        }
+        let _ = KvMode::from_kvb_tag(kvb).map_err(|_| IkvError::InvalidKvb(kvb))?;
         let model_vocab = rd_u32(&mut o);
         let model_fingerprint = rd_u64(&mut o);
         let sink_prefix_hash = rd_u64(&mut o);
@@ -580,7 +578,9 @@ impl IkvHeader {
             return Err(IkvError::LayoutInvalid("non-zero header padding bytes".into()));
         }
         let n_pages = n_tokens.div_ceil(BLOCK as u64);
-        let full_stride = BlockKind::Full.stride_bytes(kvb).map_err(|_| IkvError::InvalidKvb(kvb))?;
+        let full_stride = KvMode::from_kvb_tag(kvb)
+            .map_err(|_| IkvError::InvalidKvb(kvb))?
+            .stride_bytes(BlockKind::Full);
         let expected_tokens_len = n_tokens
             .checked_mul(4)
             .ok_or_else(|| IkvError::LayoutInvalid("tokens_len overflow".into()))?;
@@ -665,9 +665,9 @@ pub fn copy_full_block_rows(
     if count == 0 {
         return;
     }
-    assert!(kvb == 1 || kvb == 2, "invalid kvb {kvb}");
+    let mode = KvMode::from_kvb_tag(kvb).unwrap_or_else(|_| panic!("invalid kvb {kvb}"));
     assert!(src_ib + count <= BLOCK && dst_ib + count <= BLOCK, "in-block slice out of range");
-    let row = HD * (kvb as usize);
+    let row = mode.row_bytes() as usize;
     let head_bytes = BLOCK * row;
     let total_heads = FULL_PASSES * 2 * NKV;
     assert_eq!(src_slot.len(), total_heads * head_bytes);
@@ -1115,11 +1115,30 @@ impl IkvCatalog {
         Self { cartridges, anchors }
     }
 
+    #[cfg(any(test, standalone_blocks))]
     pub fn load_dir(
         dir: &Path,
         expected_kvb: u32,
         expected_vocab: u32,
         expected_model_fp: u64,
+        expected_no_mpp: bool,
+        hmac_key: &IkvHmacKey,
+    ) -> Result<Self, String> {
+        Self::load_dir_optional_fp(
+            dir,
+            expected_kvb,
+            expected_vocab,
+            Some(expected_model_fp),
+            expected_no_mpp,
+            hmac_key,
+        )
+    }
+
+    pub fn load_dir_optional_fp(
+        dir: &Path,
+        expected_kvb: u32,
+        expected_vocab: u32,
+        expected_model_fp: Option<u64>,
         expected_no_mpp: bool,
         hmac_key: &IkvHmacKey,
     ) -> Result<Self, String> {
@@ -1138,7 +1157,7 @@ impl IkvCatalog {
         let verify_opts = IkvVerifyOpts {
             expected_kvb: Some(expected_kvb),
             expected_vocab: Some(expected_vocab),
-            expected_model_fp: Some(expected_model_fp),
+            expected_model_fp,
             expected_no_mpp: Some(expected_no_mpp),
             hmac_key: Some(hmac_key),
             enforce_owner_perms: true,
@@ -1238,8 +1257,8 @@ pub fn write_ikv_cartridge_raw(
     full_pages: &[Vec<u8>],
     hmac_key: Option<&IkvHmacKey>,
 ) -> Result<IkvHeader, String> {
-    if kvb != 1 && kvb != 2 {
-        return Err(format!("invalid kvb {kvb} (expected 1 or 2)"));
+    if KvMode::from_kvb_tag(kvb).is_err() {
+        return Err(format!("invalid kvb {kvb} (expected 1, 2, or 66)"));
     }
     if model_vocab == 0 || model_vocab > 1_048_576 {
         return Err(format!("invalid model_vocab {model_vocab}"));
@@ -1257,7 +1276,9 @@ pub fn write_ikv_cartridge_raw(
     }
     let n_tokens = tokens.len() as u64;
     let n_pages = tokens.len().div_ceil(BLOCK);
-    let full_stride = BlockKind::Full.stride_bytes(kvb).map_err(|e| e.to_string())? as usize;
+    let full_stride = KvMode::from_kvb_tag(kvb)
+        .map_err(|e| e.to_string())?
+        .stride_bytes(BlockKind::Full) as usize;
     if full_pages.len() != n_pages || full_pages.iter().any(|p| p.len() != full_stride) {
         return Err("full_pages count or page stride mismatch".into());
     }
@@ -1466,7 +1487,12 @@ pub fn inspect_ikv_file(path: &Path, hmac_key: Option<&IkvHmacKey>) -> Result<Ik
 
 pub fn print_inspect_report(rep: &IkvInspectReport) {
     let h = &rep.header;
-    let kv_desc = if h.kvb == 1 { "1 (kv8)" } else { "2 (fp16)" };
+    let kv_desc = match h.kvb {
+        1 => "1 (kv8)",
+        2 => "2 (fp16)",
+        crate::blocks::KVB_KV4 => "66 (kv4)",
+        _ => "unknown",
+    };
     let mpp_desc = if h.no_mpp() { "no-mpp (Metal 3)" } else { "mpp (Metal 4)" };
     let sink_str = if (h.flags & IKV_FLAG_SINK_STRIPPED) != 0 {
         format!(
@@ -1581,7 +1607,7 @@ fn collect_text_inputs(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String, 
 }
 
 /// Pack one file or every UTF-8 text file in a directory into HMAC-authenticated `.ikv` cartridge(s) using `Engine`.
-#[cfg(not(standalone_blocks))]
+#[cfg(all(test, not(standalone_blocks)))]
 #[allow(clippy::too_many_arguments)]
 pub fn pack_path(
     input: &Path,
@@ -1589,6 +1615,33 @@ pub fn pack_path(
     model_path: &str,
     ctx_override: Option<usize>,
     kv8: bool,
+    no_mpp: bool,
+    max_context_limit: usize,
+    hmac_key: &IkvHmacKey,
+) -> Result<Vec<IkvPackReport>, String> {
+    let mode = if kv8 { KvMode::Kv8 } else { KvMode::Fp16 };
+    pack_path_with_mode(
+        input,
+        output,
+        model_path,
+        ctx_override,
+        mode,
+        no_mpp,
+        max_context_limit,
+        hmac_key,
+    )
+}
+
+/// Pack one file or every UTF-8 text file in a directory into HMAC-authenticated `.ikv` cartridge(s)
+/// using the explicit [`KvMode`] (`Fp16` `kvb=2`, `Kv8` `kvb=1`, or `Kv4` `kvb=66`).
+#[cfg(not(standalone_blocks))]
+#[allow(clippy::too_many_arguments)]
+pub fn pack_path_with_mode(
+    input: &Path,
+    output: &Path,
+    model_path: &str,
+    ctx_override: Option<usize>,
+    kv_mode: KvMode,
     no_mpp: bool,
     max_context_limit: usize,
     hmac_key: &IkvHmacKey,
@@ -1691,21 +1744,28 @@ pub fn pack_path(
     }
 
     let eff_ctx = ctx_override.unwrap_or(max_needed_ctx);
-    crate::engine::KV8.store(kv8, Ordering::Relaxed);
+    crate::engine::KV8.store(kv_mode == KvMode::Kv8, Ordering::Relaxed);
+    crate::engine::KV4.store(kv_mode == KvMode::Kv4, Ordering::Relaxed);
     crate::engine::DISABLE_MPP.store(no_mpp, Ordering::Relaxed);
     crate::engine::FULL_ATTN_BUDGET.store(0, Ordering::Relaxed);
     let chunk = Engine::prefill_chunk_for(eff_ctx)?;
     let prepared = Engine::prepare_model(model_path, eff_ctx).map_err(|e| format!("could not load {model_path}: {e}"))?;
-    let eng = prepared.into_engine(kv8, chunk).map_err(|e| format!("could not load {model_path}: {e}"))?;
+    let eng = prepared
+        .into_engine_mode(kv_mode, chunk)
+        .map_err(|e| format!("could not load {model_path}: {e}"))?;
     eng.tail.set(false);
     let eff_chunk = eng.chunk.min(4096);
     eng.ensure_batch(eff_chunk);
     let lane = Lane::new(&eng);
     let run = eng.on(&lane);
-    let model_fingerprint = eng.model_fingerprint();
-    let kvb = eng.kv_bytes_per_elem();
+    let mut model_fingerprint = eng.model_fingerprint();
+    if eng.kv4 {
+        let kv4_digest = eng.kv4_codec_digest();
+        model_fingerprint ^= u64::from_le_bytes(kv4_digest[0..8].try_into().unwrap());
+    }
+    let kvb = eng.kv_mode().kvb_tag();
     let effective_no_mpp = !eng.use_mpp;
-    let full_stride = BlockKind::Full.stride_bytes(kvb).map_err(|e| e.to_string())? as usize;
+    let full_stride = kv_mode.stride_bytes(BlockKind::Full) as usize;
 
     let mut reports = Vec::with_capacity(tokenized_jobs.len());
     for (in_p, out_p, source_name, file_toks) in tokenized_jobs {
@@ -1817,22 +1877,28 @@ mod tests {
         n_tokens: usize,
         hmac_key: Option<&IkvHmacKey>,
     ) -> (IkvHeader, Vec<u32>, Vec<Vec<u8>>) {
-        let stride = BlockKind::Full.stride_bytes(kvb).unwrap() as usize;
+        let mode = KvMode::from_kvb_tag(kvb).unwrap();
+        let stride = mode.stride_bytes(BlockKind::Full) as usize;
         let n_pages = n_tokens.div_ceil(BLOCK);
         let tokens: Vec<u32> = (0..n_tokens).map(|i| ((i * 31 + 7) % (vocab as usize)) as u32).collect();
         let mut pages = Vec::with_capacity(n_pages);
         for p in 0..n_pages {
             let mut page = vec![0u8; stride];
             let valid = (n_tokens - p * BLOCK).min(BLOCK);
-            let row = HD * (kvb as usize);
+            let row = mode.row_bytes() as usize;
             for pass in 0..FULL_PASSES {
                 for (plane_i, plane) in [(0usize, Kv::Key), (1usize, Kv::Value)] {
                     for head in 0..NKV {
                         for ib in 0..valid {
                             let gpos = p * BLOCK + ib;
-                            let off =
+                            let off = if mode == KvMode::Kv4 {
+                                crate::blocks::kv4_key_row(0, BlockKind::Full, pass as u32, plane, head as u32, ib as u32)
+                                    .unwrap()
+                                    .0 as usize
+                            } else {
                                 key_row(0, BlockKind::Full, kvb, pass as u32, plane, head as u32, ib as u32).unwrap()
-                                    as usize;
+                                    as usize
+                            };
                             let tag = ((gpos * 131 + pass * 17 + plane_i * 7 + head * 3) & 0xFF) as u8;
                             page[off..off + row].fill(tag);
                         }
@@ -1934,16 +2000,25 @@ mod tests {
     fn ikv_roundtrip_inspect_and_unaligned_span_assembly_match_metal_layout() {
         let dir = ScopedTestDir::new("roundtrip");
         let key = test_hmac_key();
-        for kvb in [2u32, 1u32] {
+        for kvb in [2u32, 1u32, crate::blocks::KVB_KV4] {
+            let mode = KvMode::from_kvb_tag(kvb).unwrap();
             for &(pass, plane, head, ib) in &[
                 (0u32, Kv::Key, 0u32, 0u32),
                 (3u32, Kv::Value, 5u32, 19u32),
                 (7u32, Kv::Key, 7u32, 63u32),
             ] {
-                assert_eq!(
-                    key_row(0, BlockKind::Full, kvb, pass, plane, head, ib).unwrap(),
-                    metal_in_slot_byte_offset(BlockKind::Full, kvb, pass, plane, head, ib).unwrap()
-                );
+                if mode == KvMode::Kv4 {
+                    assert_eq!(
+                        crate::blocks::kv4_key_row(0, BlockKind::Full, pass, plane, head, ib).unwrap().0,
+                        crate::blocks::metal_in_slot_byte_offset_mode(BlockKind::Full, mode, pass, plane, head, ib)
+                            .unwrap()
+                    );
+                } else {
+                    assert_eq!(
+                        key_row(0, BlockKind::Full, kvb, pass, plane, head, ib).unwrap(),
+                        metal_in_slot_byte_offset(BlockKind::Full, kvb, pass, plane, head, ib).unwrap()
+                    );
+                }
             }
 
             let p = dir.path().join(format!("cart_kvb{kvb}.ikv"));
@@ -1981,23 +2056,28 @@ mod tests {
             assert_eq!(out_blocks, streamed_blocks);
             assert_eq!(out_blocks.len(), 2);
 
-            let row = HD * (kvb as usize);
+            let row = mode.row_bytes() as usize;
             for (b_idx, blk_bytes) in out_blocks.iter().enumerate() {
                 for ib in 0..BLOCK {
                     let gpos = src_start + b_idx * BLOCK + ib;
                     for pass in 0..FULL_PASSES {
                         for (plane_i, plane) in [(0usize, Kv::Key), (1usize, Kv::Value)] {
                             for head in 0..NKV {
-                                let off = key_row(
-                                    0,
-                                    BlockKind::Full,
-                                    kvb,
-                                    pass as u32,
-                                    plane,
-                                    head as u32,
-                                    ib as u32,
-                                )
-                                .unwrap() as usize;
+                                let off = if mode == KvMode::Kv4 {
+                                    crate::blocks::kv4_key_row(
+                                        0,
+                                        BlockKind::Full,
+                                        pass as u32,
+                                        plane,
+                                        head as u32,
+                                        ib as u32,
+                                    )
+                                    .unwrap()
+                                    .0 as usize
+                                } else {
+                                    key_row(0, BlockKind::Full, kvb, pass as u32, plane, head as u32, ib as u32)
+                                        .unwrap() as usize
+                                };
                                 let expected_tag =
                                     ((gpos * 131 + pass * 17 + plane_i * 7 + head * 3) & 0xFF) as u8;
                                 assert!(
@@ -2151,6 +2231,8 @@ mod tests {
         }
         let e = MountedIkv::open_verified(&valid_path, Some(2), Some(65536), Some(fp), Some(false), Some(&key)).unwrap_err();
         assert!(matches!(e, IkvError::KvbMismatch { expected: 2, got: 1 }) && e.to_string().contains("rule kvb_match"), "{e}");
+        let e = MountedIkv::open_verified(&valid_path, Some(crate::blocks::KVB_KV4), Some(65536), Some(fp), Some(false), Some(&key)).unwrap_err();
+        assert!(matches!(e, IkvError::KvbMismatch { expected: 66, got: 1 }) && e.to_string().contains("rule kvb_match"), "{e}");
 
         let e = MountedIkv::open_verified(&valid_path, Some(1), Some(32768), Some(fp), Some(false), Some(&key)).unwrap_err();
         assert!(matches!(e, IkvError::VocabMismatch { expected: 32768, got: 65536 }) && e.to_string().contains("rule vocab_match"), "{e}");

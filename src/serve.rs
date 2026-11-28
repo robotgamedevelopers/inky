@@ -5625,11 +5625,11 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
             let expected_vocab = prepared.n_vocab as u32;
             let effective_no_mpp =
                 o.no_mpp || std::env::var("INKY_DISABLE_MPP").is_ok_and(|v| !v.is_empty() && v != "0");
-            let cat = crate::ikv::IkvCatalog::load_dir(
+            let cat = crate::ikv::IkvCatalog::load_dir_optional_fp(
                 ikv_dir,
                 kvb,
                 expected_vocab,
-                model_fp,
+                if kv_mode == crate::blocks::KvMode::Kv4 { None } else { Some(model_fp) },
                 effective_no_mpp,
                 hmac_key,
             )
@@ -5737,9 +5737,12 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             std::process::exit(1);
         }
     };
+    let mut ikv_expected_fp = eng.model_fingerprint();
     if eng.kv4 {
         let kv4_digest = eng.kv4_codec_digest();
-        model_fingerprint ^= u64::from_le_bytes(kv4_digest[0..8].try_into().unwrap());
+        let digest_tag = u64::from_le_bytes(kv4_digest[0..8].try_into().unwrap());
+        model_fingerprint ^= digest_tag;
+        ikv_expected_fp ^= digest_tag;
         if let Some(store) = spill_store.take() {
             let dir_path = store.dir().to_path_buf();
             match store.verify_or_rotate_kv4_digest(kv4_digest) {
@@ -5769,6 +5772,14 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
                         "cannot load --ikv-dir: rule mpp_mode: engine no_mpp={eng_no_mpp}, cartridge {} has no_mpp={}",
                         cart.header().source_name,
                         cart.header().no_mpp()
+                    );
+                    std::process::exit(2);
+                }
+                if cart.header().model_fingerprint != ikv_expected_fp {
+                    eprintln!(
+                        "cannot load --ikv-dir: rule model_fingerprint: server model 0x{ikv_expected_fp:016x}, cartridge {} has 0x{:016x}",
+                        cart.header().source_name,
+                        cart.header().model_fingerprint
                     );
                     std::process::exit(2);
                 }
@@ -12744,6 +12755,7 @@ mod tests {
         let needle_2b = "\n        let role = if role == \"developer\" { \"system\" } else { role };\n";
         let q1 = "\n\nFrom `src/serve/prompt.rs` above, reproduce the exact 4-line `pub(super) enum RenderError` declaration verbatim, starting with `pub(super) enum RenderError` (omit `#[derive(Debug)]`). Reply with ONLY those raw Rust lines and no markdown fences.";
         let q2 = "\n\nFrom `render_limited` in `src/serve/prompt.rs` above, reproduce the exact single Rust `let role = if role == \"developer\" ...;` statement verbatim. Reply with ONLY that single raw Rust line and no markdown fences.";
+        let q3_left = "\n\nBased ONLY on `validate_effort` at the top of this file, what exact number does \"medium\" map to and what exact number does \"xhigh\" map to? Reply concisely.";
 
         let pfx_a = "Card A task context: review prompt rendering.\nFile `src/serve/prompt.rs`:\n";
         let base_a = render(
@@ -12794,6 +12806,18 @@ mod tests {
             q2,
             37,
             true,
+        );
+        let prompt_b3_left_content = make_shifted_prompt(
+            "Card B1 task context (ticket #4821, unaligned +19 shift):\nFile `src/serve/prompt.rs`:\n",
+            q3_left,
+            19,
+            true,
+        );
+        let prompt_b3_left_raw = make_shifted_prompt(
+            "Card B1 task context (ticket #4821, unaligned +19 shift):\nFile `src/serve/prompt.rs`:\n",
+            q3_left,
+            19,
+            false,
         );
         let sched_b1 = make_shifted_prompt(
             "Card B1 task context (ticket #4821, unaligned +19 shift):\nFile `src/serve/prompt.rs`:\n",
@@ -12923,9 +12947,6 @@ mod tests {
             step_logits.push(lg0);
 
             for step_i in 0..n_decode {
-                if next_tok == sp.end || next_tok == sp.end_sampling || next_tok == tk.eos {
-                    break;
-                }
                 let pos = prompt_toks.len() + step_i;
                 {
                     let mut pools = eng.block_pool().borrow_mut();
@@ -13002,7 +13023,12 @@ mod tests {
         let _ = run_isolated_trajectory(&prompt_b1, true, None, 1);
 
         let mut failures = Vec::new();
-        for (label, shift_tag, p_toks) in [("prompt_1", "+19", &prompt_b1), ("prompt_2", "+37", &prompt_b2)] {
+        for (label, shift_tag, p_toks, gate_content_kl) in [
+            ("prompt_1", "+19", &prompt_b1, true),
+            ("prompt_2", "+37", &prompt_b2, true),
+            ("prompt_3_left", "+19", &prompt_b3_left_content, true),
+            ("prompt_3_left_8fa26b23_raw", "+19", &prompt_b3_left_raw, false),
+        ] {
             let (cold_lgs, cold_toks, cold_ms, cold_st) = run_isolated_trajectory(p_toks, false, None, 7);
             // Non-forced free-running greedy decode (`forced_toks = None`) on completely fresh BlockPools + ServeBlockCache!
             let (ikv_lgs, ikv_toks, ikv_ms, ikv_st) = run_isolated_trajectory(p_toks, true, None, 7);
@@ -13057,7 +13083,7 @@ mod tests {
                     cold_lgs.len()
                 ));
             }
-            if !worst_kl.is_finite() || worst_kl >= 0.02 {
+            if gate_content_kl && (!worst_kl.is_finite() || worst_kl >= 0.02) {
                 failures.push(format!(
                     "{label}: expected strict worst KL < 0.02 nats across all {} steps, got {worst_kl:.4e}",
                     cold_lgs.len()

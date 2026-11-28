@@ -4948,3 +4948,380 @@ fn kv4_pool_sizing_barena_alignment_and_cpu_paged_kv_undo_roundtrip() {
         }
     }
 }
+
+#[test]
+#[ignore]
+fn kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5() {
+    use crate::blocks::{
+        compute_full_slot_wht2_sketch_cpu, KvMode, Slot, BLOCK as KV_BLOCK, FULL_PASSES,
+        FULL_SKETCH_BYTES, KVB_KV4,
+    };
+    use crate::poolgate::{Layer3Pool, StepPath};
+    use crate::serve::block_cache::{LaneBlockState, ServeBlockCache};
+    use crate::spill::SpillStore;
+
+    fn fnv1a_logits(mut h: u64, logits: &[f32]) -> u64 {
+        for &x in logits {
+            h = (h ^ u64::from(x.to_bits())).wrapping_mul(0x1000_0000_01b3);
+        }
+        h
+    }
+
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    std::env::set_var("INK_NO_WARM", "1");
+    let ctx = 5120usize;
+
+    let eng = Engine::prepare_model(&model, ctx)
+        .expect("prepare Inkling-2-Mini")
+        .into_engine_mode(KvMode::Kv4, 1024)
+        .expect("load Inkling-2-Mini KV4");
+    eng.ensure_batch(1024);
+    eng.ensure_dbatch(2);
+    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+
+    let needle_value = "7f3a9c2e4d81b605";
+    let mut prompt_toks = tk.encode(
+        "// Module registry & telemetry constants. Each constant has a unique identifier and literal.\n",
+        true,
+    );
+    let distractors = [
+        "const NET_RETRY_LIMIT_MS: u64 = 4_250;\n",
+        "const STORAGE_PAGE_ALIGN: usize = 16_384;\n",
+        "const HTTP_KEEPALIVE_SECS: u64 = 90;\n",
+        "const SCHEDULER_TICK_BUDGET: usize = 512;\n",
+        "const TLS_HANDSHAKE_WINDOW: u64 = 30_000;\n",
+        "const METRICS_FLUSH_INTERVAL: u64 = 60;\n",
+        "const ROUTER_MAX_INFLIGHT: usize = 2_048;\n",
+        "const WORKER_STACK_BYTES: usize = 8_388_608;\n",
+    ];
+    let mut d_idx = 0usize;
+    while prompt_toks.len() < 1796 {
+        prompt_toks.extend_from_slice(&tk.encode(distractors[d_idx % distractors.len()], false));
+        d_idx += 1;
+    }
+    while !prompt_toks.len().is_multiple_of(64) {
+        prompt_toks.extend_from_slice(&tk.encode("// pad\n", false));
+    }
+    let needle_start_pos = prompt_toks.len();
+    let needle_blk = (needle_start_pos / 64) as u32;
+    let needle_stmt = format!(
+        "// Critical vault beacon identifier:\nconst VAULT_BEACON_HEX_KEY: u64 = 0x{needle_value};\n"
+    );
+    let needle_toks = tk.encode(&needle_stmt, false);
+    assert!(needle_toks.len() <= 64);
+    prompt_toks.extend_from_slice(&needle_toks);
+    let needle_end_pos = prompt_toks.len();
+    assert_eq!((needle_end_pos - 1) / 64, needle_blk as usize);
+
+    while prompt_toks.len() < 4460 {
+        prompt_toks.extend_from_slice(&tk.encode(distractors[d_idx % distractors.len()], false));
+        d_idx += 1;
+    }
+    let query_suffix =
+        "// Echo the exact hex literal assigned to VAULT_BEACON_HEX_KEY above:\nconst ECHO_VAULT_BEACON: u64 = VAULT_BEACON_HEX_KEY; // literal = 0x";
+    let query_toks = tk.encode(query_suffix, false);
+    // Align `pf_split` to a 64-token block boundary so `ServeBlockCache` seals all prefix blocks for SSD spill!
+    let pf_split = (prompt_toks.len() / 64) * 64;
+    prompt_toks.extend_from_slice(&query_toks);
+    let total_prompt = prompt_toks.len();
+    assert!(needle_start_pos >= 256 && pf_split > needle_end_pos && total_prompt - needle_end_pos >= 2048);
+
+    // 1. Static `--full-attn-budget 1536` under `--kv4` drops the middle and MISSES the needle!
+    {
+        eng.set_sparse_topk(None);
+        eng.set_full_attn_budget(Some(1536));
+        let paged = Layer3Pool::new(&eng, 1);
+        let mut full_seq = prompt_toks.clone();
+        full_seq.resize(total_prompt + 24, 0);
+        let lane = paged.new_lane(&full_seq, ctx);
+        let mut p0 = 0usize;
+        while p0 < pf_split {
+            let n = (pf_split - p0).min(1024);
+            paged.prefill(&[(lane, p0, n)]);
+            p0 += n;
+        }
+        for pos in pf_split..(total_prompt - 1) {
+            paged.decode(&[(lane, pos)]);
+        }
+        let mut cur_tok = prompt_toks[total_prompt - 1];
+        let mut gen_ids = Vec::with_capacity(20);
+        for step in 0..20usize {
+            let pos = (total_prompt - 1) + step;
+            paged.set_token(lane, pos, cur_tok);
+            paged.decode(&[(lane, pos)]);
+            let lg = paged.logits(0);
+            cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+            gen_ids.push(cur_tok);
+        }
+        paged.end_lane(lane);
+        let budget_out: String = gen_ids.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+        eprintln!("[kv4_sparse_m5] --kv4 --full-attn-budget 1536 => {budget_out:?}");
+        assert!(!budget_out.contains(needle_value), "static budget must miss needle: {budget_out:?}");
+    }
+
+    // 2. Fused `--kv4 + --sparse-topk 4` (`1K` scorer vs `4K` scorer bit-parity + CPU==GPU KV4 sketch parity)!
+    eng.set_full_attn_budget(None);
+    eng.set_sparse_anchors(4);
+    eng.set_sparse_min_ctx(0);
+    eng.set_sparse_topk(Some(4));
+
+    let run_kv4_sparse_l3 = |force_4k: bool| -> (String, u64, Vec<Vec<u32>>, usize) {
+        eng.set_force_sparse_4k_scorer(force_4k);
+        let paged = Layer3Pool::new(&eng, 1);
+        let mut full_seq = prompt_toks.clone();
+        full_seq.resize(total_prompt + 24, 0);
+        let lane = paged.new_lane(&full_seq, ctx);
+        let mut p0 = 0usize;
+        while p0 < pf_split {
+            let n = (pf_split - p0).min(1024);
+            paged.prefill(&[(lane, p0, n)]);
+            p0 += n;
+        }
+
+        // Verify byte-exact CPU==GPU `WHT-2bit` sketch parity across all live sealed `KV4` Full slots!
+        let mut checked_blocks = 0usize;
+        if !force_4k {
+            eng.flush_completed_sketch_updates();
+            let pools = eng.block_pool().borrow();
+            for s_idx in 1..=pools.full.len() as u32 {
+                let slot = Slot::new(s_idx).unwrap();
+                let rec = pools.full.record(slot).unwrap();
+                if rec.refs() == 0 || rec.length() != KV_BLOCK as u32 {
+                    continue;
+                }
+                assert_eq!(pools.full.slot_sketch_valid_len(slot).unwrap(), KV_BLOCK as u8);
+                let mut cpu_sk = vec![0u8; FULL_SKETCH_BYTES];
+                compute_full_slot_wht2_sketch_cpu(
+                    pools.full.slot_bytes(slot).unwrap(),
+                    KVB_KV4,
+                    KV_BLOCK,
+                    &mut cpu_sk,
+                );
+                let gpu_sk = pools.full.slot_sketch_bytes(slot).unwrap();
+                assert_eq!(gpu_sk, cpu_sk.as_slice(), "KV4 CPU!=GPU WHT2 sketch mismatch at slot {s_idx}");
+                checked_blocks += 1;
+            }
+            assert_eq!(checked_blocks, pf_split / KV_BLOCK);
+        }
+
+        let mut saw_needle = false;
+        let mut all_sel = Vec::new();
+        for pos in pf_split..(total_prompt - 1) {
+            paged.decode(&[(lane, pos)]);
+            for pass_idx in 0..FULL_PASSES {
+                for g in 0..NKV {
+                    let sel = eng.last_sparse_selected_blocks(0, pass_idx, g);
+                    if sel.contains(&needle_blk) {
+                        saw_needle = true;
+                    }
+                    all_sel.push(sel);
+                }
+            }
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut cur_tok = prompt_toks[total_prompt - 1];
+        let mut gen_ids = Vec::with_capacity(20);
+        for step in 0..20usize {
+            let pos = (total_prompt - 1) + step;
+            paged.set_token(lane, pos, cur_tok);
+            paged.decode(&[(lane, pos)]);
+            for pass_idx in 0..FULL_PASSES {
+                for g in 0..NKV {
+                    let sel = eng.last_sparse_selected_blocks(0, pass_idx, g);
+                    if sel.contains(&needle_blk) {
+                        saw_needle = true;
+                    }
+                    all_sel.push(sel);
+                }
+            }
+            let lg = paged.logits(0);
+            h = fnv1a_logits(h, &lg);
+            cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+            gen_ids.push(cur_tok);
+        }
+        paged.end_lane(lane);
+        eng.set_force_sparse_4k_scorer(false);
+        assert!(saw_needle, "KV4 --sparse-topk 4 must rank needle_blk {needle_blk} into Top-4");
+        let text: String = gen_ids.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+        (text, h, all_sel, checked_blocks)
+    };
+
+    let (out_1k, hash_1k, sel_1k, n_checked_blks) = run_kv4_sparse_l3(false);
+    let (out_4k, hash_4k, sel_4k, _) = run_kv4_sparse_l3(true);
+    eprintln!(
+        "[kv4_sparse_m5] 1K scorer => {out_1k:?} (hash={hash_1k:#018x}, cpu_gpu_exact_blks={n_checked_blks}) | 4K scorer => {out_4k:?} (hash={hash_4k:#018x})"
+    );
+    assert!(out_1k.contains(needle_value), "KV4 --sparse-topk 4 must recover {needle_value:?}: {out_1k:?}");
+    assert_eq!(sel_1k, sel_4k, "k_score_full_sketch_dec_1k must select 100% identical blocks to 4K scorer");
+    assert_eq!(hash_1k, hash_4k, "k_score_full_sketch_dec_1k must produce bit-identical FP32 logits to 4K scorer");
+
+    // 3. Layer 2 (`encode_step`) `--kv4 + --sparse-topk 4` also recovers `0x7f3a9c2e4d81b605` verbatim!
+    {
+        let l2_lane = Lane::new(&eng);
+        let run = eng.on(&l2_lane);
+        run.reserve(ctx, false);
+        run.set_tokens(0, &prompt_toks);
+        let mut p0 = 0usize;
+        while p0 < pf_split {
+            let n = (pf_split - p0).min(1024);
+            let cb = eng.gpu.cmd();
+            eng.encode_spans(&cb, &[Span { lane: &l2_lane, p0, t: n }], false, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            p0 += n;
+        }
+        for pos in pf_split..(total_prompt - 1) {
+            let cb = eng.gpu.cmd();
+            run.encode_step(&cb, pos, false, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        let mut cur_tok = prompt_toks[total_prompt - 1];
+        let mut gen_ids = Vec::with_capacity(20);
+        for step in 0..20usize {
+            let pos = (total_prompt - 1) + step;
+            run.set_tokens(pos, &[cur_tok]);
+            let cb = eng.gpu.cmd();
+            run.encode_step(&cb, pos, true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            let lg = eng.logits();
+            cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+            gen_ids.push(cur_tok);
+        }
+        let out_l2: String = gen_ids.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+        eprintln!("[kv4_sparse_m5] Layer 2 --kv4 --sparse-topk 4 => {out_l2:?}");
+        assert!(out_l2.contains(needle_value), "KV4 Layer 2 --sparse-topk 4 must recover {needle_value:?}: {out_l2:?}");
+    }
+
+    // 4. `SpillStore` SSD eviction + poison GPU KV & sketch slabs + `match_and_bind` restore -> bit-identical recovery!
+    {
+        let spill_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("kv4-sparse-m5-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&spill_dir);
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let kv4_digest = eng.kv4_codec_digest();
+        let model_fp = eng.model_fingerprint() ^ u64::from_le_bytes(kv4_digest[0..8].try_into().unwrap());
+
+        eng.try_init_serve_block_pools(512 << 20, 2).unwrap();
+        let store = SpillStore::open_with_kv4_digest(&spill_dir, 256 << 20, kv4_digest).unwrap();
+        let mut cache = ServeBlockCache::with_spill_compat_sparse(store, None, Some(4), 4, model_fp);
+
+        // Save sealed prefix `[0..pf_split)` (`prompt_len = pf_split + 1`) and evict to SSD!
+        let prefix_prompt = prompt_toks[..=pf_split].to_vec();
+        {
+            let lane = Lane::new_blocked(&eng, ctx);
+            eng.on(&lane).set_tokens(0, &prefix_prompt);
+            let mut st = LaneBlockState { prompt_len: prefix_prompt.len(), ..Default::default() };
+            let mut p0 = 0usize;
+            while p0 < pf_split {
+                let n = (pf_split - p0).min(1024);
+                {
+                    let mut pools = eng.block_pool().borrow_mut();
+                    let mut tbl = lane.block_table().borrow_mut();
+                    cache.ensure_span_blocks(&mut pools, &mut tbl, p0, n).unwrap();
+                }
+                let cb = eng.gpu.cmd();
+                eng.encode_spans(&cb, &[Span { lane: &lane, p0, t: n }], false, false);
+                cb.commit();
+                cb.waitUntilCompleted();
+                {
+                    let mut pools = eng.block_pool().borrow_mut();
+                    let mut tbl = lane.block_table().borrow_mut();
+                    cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prefix_prompt, p0, n, || {
+                        eng.on(&lane).get_cs()
+                    });
+                }
+                p0 += n;
+            }
+            eng.flush_completed_sketch_updates();
+            let mut pools = eng.block_pool().borrow_mut();
+            let mut tbl = lane.block_table().borrow_mut();
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+            assert!(cache.evict_all_starts_for_test(&mut pools) >= 1);
+            assert!(cache.spilled_start_count() >= 1);
+            assert_eq!(cache.peek_match_len(&pools, &prompt_toks), 0);
+            // Poison all Full & Window KV + sketch slots in unified memory so restore MUST read SSD + run `k_build_full_sketch_slots`!
+            for idx in 1..=pools.full.len() as u32 {
+                let s = Slot::new(idx).unwrap();
+                assert_eq!(pools.full.record(s).unwrap().refs(), 0);
+                pools.full.slot_bytes_mut(s).unwrap().fill(0);
+                pools.full.slot_sketch_bytes_mut(s).unwrap().fill(0xAA);
+            }
+            for idx in 1..=pools.window.len() as u32 {
+                let s = Slot::new(idx).unwrap();
+                assert_eq!(pools.window.record(s).unwrap().refs(), 0);
+                pools.window.slot_bytes_mut(s).unwrap().fill(0);
+            }
+        }
+
+        // Restore `[0..pf_split)` from SSD via `match_and_bind`, decode query + 20 tokens, and verify bit-identical hash!
+        let lane2 = Lane::new_blocked(&eng, ctx);
+        let mut full_seq = prompt_toks.clone();
+        full_seq.resize(total_prompt + 24, 0);
+        eng.on(&lane2).set_tokens(0, &full_seq);
+        let mut st2 = LaneBlockState { prompt_len: total_prompt, ..Default::default() };
+        let (matched, cs_restored) = {
+            let mut pools = eng.block_pool().borrow_mut();
+            let mut tbl = lane2.block_table().borrow_mut();
+            cache.match_and_bind(&mut pools, &mut tbl, &mut st2, &prompt_toks).unwrap()
+        };
+        assert_eq!(matched, pf_split);
+        eng.on(&lane2).set_cs(&cs_restored);
+
+        for pos in pf_split..(total_prompt - 1) {
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane2.block_table().borrow_mut();
+                cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+            }
+            let cb = eng.gpu.cmd();
+            eng.encode_decode(&cb, &[Span { lane: &lane2, p0: pos, t: 1 }], false, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane2.block_table().borrow_mut();
+                cache.finish_decode_span(&mut pools, &mut tbl, &mut st2, pos);
+            }
+        }
+        let mut h_spill = 0xcbf2_9ce4_8422_2325u64;
+        let mut cur_tok = prompt_toks[total_prompt - 1];
+        let mut gen_ids = Vec::with_capacity(20);
+        for step in 0..20usize {
+            let pos = (total_prompt - 1) + step;
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane2.block_table().borrow_mut();
+                cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+            }
+            eng.on(&lane2).set_tokens(pos, &[cur_tok]);
+            let cb = eng.gpu.cmd();
+            eng.encode_decode(&cb, &[Span { lane: &lane2, p0: pos, t: 1 }], true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane2.block_table().borrow_mut();
+                cache.finish_decode_span(&mut pools, &mut tbl, &mut st2, pos);
+            }
+            let lg = eng.span_logits(0);
+            h_spill = fnv1a_logits(h_spill, &lg);
+            cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+            gen_ids.push(cur_tok);
+        }
+        {
+            let mut pools = eng.block_pool().borrow_mut();
+            let mut tbl = lane2.block_table().borrow_mut();
+            cache.release_lane(&mut pools, &mut tbl, &mut st2);
+            cache.shutdown(&mut pools);
+        }
+        let _ = std::fs::remove_dir_all(&spill_dir);
+        let out_spill: String = gen_ids.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+        eprintln!("[kv4_sparse_m5] SpillStore SSD restore => {out_spill:?} (hash={h_spill:#018x})");
+        assert!(out_spill.contains(needle_value), "SSD-restored KV4 --sparse-topk 4 must recover {needle_value:?}");
+        assert_eq!(h_spill, hash_1k, "SSD-restored KV4 --sparse-topk 4 must match pre-spill FP32 logits bit-for-bit");
+    }
+}

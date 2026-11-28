@@ -3122,10 +3122,6 @@ impl Engine {
     pub fn model_fingerprint(&self) -> u64 {
         self.g.fingerprint_u64()
     }
-    /// Bytes per K/V cache element (`2` for exact fp16, `1` for `--kv8`).
-    pub fn kv_bytes_per_elem(&self) -> u32 {
-        self.kvb as u32
-    }
     /// Minimum `(window_slots, full_slots)` required for `serve` to hold one full request at
     /// `max_ctx` without degrading below `--ctx` or failing sliding-window rollover.
     pub fn serve_pool_floor_counts(chunk: usize, max_ctx: usize) -> (usize, usize) {
@@ -3196,6 +3192,7 @@ impl Engine {
         )
     }
 
+    #[cfg(test)]
     pub fn checked_serve_block_pool_counts_for_mode(
         kv_budget_bytes: u64,
         mode: crate::blocks::KvMode,
@@ -3318,16 +3315,6 @@ impl Engine {
         max_lanes: usize,
     ) -> u64 {
         Self::capped_serve_kv_budget_for(kv_budget_bytes, kvb, chunk, max_ctx, max_lanes, false)
-    }
-
-    pub fn capped_serve_kv_budget_for_mode(
-        kv_budget_bytes: u64,
-        mode: crate::blocks::KvMode,
-        chunk: usize,
-        max_ctx: usize,
-        max_lanes: usize,
-    ) -> u64 {
-        Self::capped_serve_kv_budget_for(kv_budget_bytes, mode.kvb_tag(), chunk, max_ctx, max_lanes, false)
     }
 
     /// Bound `kv_budget_bytes` to useful `Window` + `Full` (+ sketch when `sparse_enabled`) bytes.
@@ -8601,7 +8588,8 @@ impl<'a> Run<'a> {
     /// what the cache would hold in memory for `n` positions without the tier, bytes
     pub fn kv_exact_bytes(&self, n: usize) -> usize {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        (n_swa * n.min(EXT) + (N_SLOT - n_swa) * n) * REC
+        let rec = 2 * NKV * self.kv_row_bytes;
+        (n_swa * n.min(EXT) + (N_SLOT - n_swa) * n) * rec
     }
     /// bytes of the cache that are on disk only (read back for every token)
     pub fn kv_disk_bytes(&self, n: usize) -> usize {
@@ -9479,8 +9467,7 @@ impl<'a> Run<'a> {
     pub fn extract_full_page_into(&self, p0: usize, count: usize, dst_page: &mut [u8]) {
         assert!(!self.lane.use_blocks.get(), "extract_full_page_into requires a Layer 2 lane");
         assert!(count <= crate::blocks::BLOCK, "count {count} exceeds BLOCK");
-        let eb = self.kvb;
-        let row = HD * eb;
+        let row = self.kv_row_bytes;
         let head_step = crate::blocks::BLOCK * row;
         let plane_step = NKV * head_step;
         let pass_step = 2 * plane_step;
@@ -10649,6 +10636,7 @@ pub struct SparseDecodePlan {
     pub nsplit: usize,
 }
 
+#[cfg(test)]
 #[inline]
 pub fn sparse_full_decode_plan(
     pos: usize,

@@ -132,6 +132,7 @@ pub struct PreparedModel {
 }
 
 impl PreparedModel {
+    #[cfg(test)]
     pub fn into_engine(self, kv8: bool, chunk: usize) -> io::Result<Engine> {
         let mode = if kv8 { crate::blocks::KvMode::Kv8 } else { crate::blocks::KvMode::Fp16 };
         self.into_engine_mode(mode, chunk)

@@ -127,6 +127,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5",
+            "tests/nightly.sh",
+            "engine::tests::kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5",
+        ),
+        (
+            "src/engine/tests.rs",
             "loopcd_mixed_batch_preserves_disabled_rows",
             "tests/loopcd-gate.sh",
             "engine::tests::loopcd_mixed_batch_preserves_disabled_rows",

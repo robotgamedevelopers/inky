@@ -25,7 +25,7 @@ mod unicode_tables;
 mod verify;
 
 use engine::{Engine, Lane};
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
 use sampler::Sampler;
 use session::{Renderer, Session};
 use std::io::{BufRead, Write};
@@ -37,6 +37,17 @@ const CONTEXT_ALIGNMENT: usize = 64;
 // Inkling 2 Mini's eight full-attention slots address 16,384 K/V elements per token with u32 offsets.
 const MAX_CONTEXT: usize = ((u32::MAX as usize - 1) / 16_384 / CONTEXT_ALIGNMENT) * CONTEXT_ALIGNMENT;
 const _: () = assert!(MAX_CONTEXT.div_ceil(blocks::BLOCK) <= blocks::SPARSE_MAX_BLKS);
+
+const USER_DEFAULT_SPARSE_TOPK: usize = 128;
+const USER_DEFAULT_SPARSE_ANCHORS: usize = 16;
+
+fn default_user_context_for_mem(mem_bytes: u64) -> usize {
+    if mem_bytes < (32u64 << 30) {
+        32_768
+    } else {
+        131_072
+    }
+}
 
 const USAGE: &str = "inky - a hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini
 
@@ -54,24 +65,27 @@ options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
   -p, --prompt TEXT prompt text (run/bench)      -f FILE  read the prompt from a file
   -n N              max new tokens (default 2048, bench 128; 0 skips generation)
-  -c, --ctx N       context length (default 16384, maximum 262080, rounded up to a multiple of 64)
-  --effort E        reasoning effort: none|minimal|low|medium|high|xhigh|<0..0.99> (default high)
+  -c, --ctx N       context length (chat/run default 131072 on >=32 GiB Macs or 32768 on <32 GiB; check/bench default 16384; max 262080)
+  --effort E        reasoning effort: none|minimal|low|medium|high|xhigh|<0..0.99> (chat/run default low)
   --system TEXT     system prompt
   --temp T          temperature (default 1.0; 0 = greedy, fully GPU-pipelined)
   --top-p P, --top-k K, --seed S
   --greedy          same as --temp 0
   --hide-thinking   do not print the reasoning stream
+  --exact           strict exact FP16 mode (disables default --kv4 and --sparse-topk on chat/run)
+  --fp16            use 16-bit FP16 K/V cache (overrides default --kv4 on chat/run)
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
-  --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
-  --kv4             opt-in 4-bit WHT + Lloyd-Max K/V cache (~3.88x smaller than fp16, ~1.94x smaller than --kv8; NOT exact)
+  --kv8             8-bit K/V cache: half the cache memory vs fp16 (NOT exact)
+  --kv4             4-bit WHT + Lloyd-Max K/V cache (~3.88x smaller than fp16; default on chat/run)
   --full-attn-budget N
                     opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
-  --sparse-topk N   opt-in dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (N >= 2; pins anchors + 16 recent blocks = 961..=1024 trailing tokens; zero overhead below threshold)
+  --sparse-topk N   dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (default 128 on chat/run above 64K)
+  --no-sparse-topk  disable dynamic WHT-2bit-sketch Top-K Full block retrieval
   --sparse-anchors N
-                    pinned prefix 64-token Full blocks retained with --sparse-topk (requires --sparse-topk; default 4 = 256 tokens)
+                    pinned prefix 64-token Full blocks retained with --sparse-topk (default 16 on chat/run; 4 when --sparse-topk N is explicit)
   --sparse-min-ctx N
-                    minimum sequence length in tokens before --sparse-topk activates (requires --sparse-topk; default 0 = immediate above block budget)
+                    minimum sequence length in tokens before --sparse-topk activates (default 65536 on chat/run; 0 when --sparse-topk N is explicit)
   --loopcd OMEGA    adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --raw             do not apply the chat template; print special tokens";
@@ -79,7 +93,7 @@ options:
 const SERVE_USAGE: &str = "usage: inky serve [options]
 
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
-  -c, --ctx N       context per lane (default 65536, maximum 262080, rounded up to a multiple of 64)
+  -c, --ctx N       context per lane (default 131072 on >=32 GiB Macs or 32768 on <32 GiB, maximum 262080, rounded up to a multiple of 64)
   --bind ADDR       listen address (default 127.0.0.1:8090)
   --key-env NAME    use a nonempty key from the named environment variable
   --api-key-env NAME
@@ -88,7 +102,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     explicitly allow a non-loopback bind without a key
   --lanes N         active inference lanes (defaults to this machine's tuning)
   --queue N         waiting requests (default 64)
-  --effort E        default reasoning effort (default medium)
+  --effort E        default reasoning effort (default low)
   --thinking-budget N
                     hard cap on thinking tokens before forcing <|end_message|> (default 0 = unlimited)
   --loopcd OMEGA    default adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
@@ -101,19 +115,22 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --isolate-cache   give every request a distinct cache namespace (disables cross-request prefix reuse)
   --hide-cached-tokens
                     report 0 cached prompt tokens in API usage fields while keeping server cache reuse
-  --kv8             8-bit K/V cache: doubles BlockPool capacity and halves KV bandwidth (NOT exact)
-  --kv4             opt-in 4-bit WHT + Lloyd-Max K/V cache (~3.88x BlockPool capacity, exact FP32 retained cs; NOT exact KV)
+  --exact           strict exact FP16 mode (disables default --kv4, --sparse-topk, and --kv-stitch)
+  --fp16            use 16-bit FP16 K/V cache (overrides default --kv4)
+  --kv8             8-bit K/V cache: doubles BlockPool capacity and halves KV bandwidth vs fp16 (NOT exact)
+  --kv4             4-bit WHT + Lloyd-Max K/V cache (~3.88x BlockPool capacity, exact FP32 retained cs; default ON)
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --dspark PATH     opt-in DSpark drafter GGUF for speculative decoding (default: off)
   --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
   --full-attn-budget N
                     opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
-  --sparse-topk N   opt-in dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (N >= 2; pins anchors + 16 recent blocks = 961..=1024 trailing tokens; zero overhead below threshold)
+  --sparse-topk N   dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (default 128 above 64K)
+  --no-sparse-topk  disable dynamic WHT-2bit-sketch Top-K Full block retrieval
   --sparse-anchors N
-                    pinned prefix 64-token Full blocks retained with --sparse-topk (requires --sparse-topk; default 4 = 256 tokens)
+                    pinned prefix 64-token Full blocks retained with --sparse-topk (default 16; 4 when --sparse-topk N is explicit)
   --sparse-min-ctx N
-                    minimum sequence length in tokens before --sparse-topk activates (requires --sparse-topk; default 0 = immediate above block budget)
-  --kv-stitch       opt-in Zero-RoPE shifted-span KV stitching across requests (default off = strict Decision 4 exactness)
+                    minimum sequence length in tokens before --sparse-topk activates (default 65536; 0 when --sparse-topk N is explicit)
+  --kv-stitch       Zero-RoPE shifted-span KV stitching across requests (default ON)
   --no-kv-stitch    explicitly disable shifted-span KV stitching (even when --ikv-dir is set)
   --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env; implies --kv-stitch unless --no-kv-stitch)
   --ikv-key-env NAME
@@ -121,7 +138,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   -n MAX            positive default Chat Completions reply budget (default 16384)";
 
 const IKV_USAGE: &str = "usage:
-  inky ikv pack -i <file_or_dir> -o <file.ikv_or_dir> --ikv-key-env <NAME> [-m PATH] [-c N] [--kv8] [--no-mpp]
+  inky ikv pack -i <file_or_dir> -o <file.ikv_or_dir> --ikv-key-env <NAME> [-m PATH] [-c N] [--kv4|--kv8|--fp16|--exact] [--no-mpp]
   inky ikv inspect <file.ikv> [--ikv-key-env <NAME>]
 
 subcommands:
@@ -134,8 +151,10 @@ pack options:
   --ikv-key-env NAME
                     mandatory environment variable holding the >= 32-byte HMAC-SHA256 secret key
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
-  -c, --ctx N       packing context cap (default 32768, maximum 262080, rounded up to a multiple of 64)
-  --kv8             pack 8-bit K/V rows (kvb=1; default fp16 kvb=2)
+  -c, --ctx N       packing context cap (default auto, maximum 262080, rounded up to a multiple of 64)
+  --kv4             pack 4-bit WHT-KV4 rows (kvb=66; default, matching inky serve)
+  --kv8             pack 8-bit K/V rows (kvb=1)
+  --fp16, --exact   pack exact 16-bit FP16 K/V rows (kvb=2)
   --no-mpp          disable Metal 4 MPP tensor kernels during packing";
 
 fn cli_error(error: String) -> ! {
@@ -377,12 +396,13 @@ fn parse_serve(
     default_lanes: usize,
     read_key: impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<serve::ServeOpts, String> {
+    let default_ctx = default_user_context_for_mem(tuning::this_machine().1);
     let mut o = serve::ServeOpts {
         model: default_model(),
-        ctx: 65536,
+        ctx: default_ctx,
         bind: Vec::new(),
         lanes: default_lanes,
-        effort: "medium".into(),
+        effort: "low".into(),
         max_tokens: 16384,
         key: None,
         queue: 64,
@@ -395,20 +415,25 @@ fn parse_serve(
         isolate_cache: false,
         hide_cached_tokens: false,
         kv8: false,
-        kv4: false,
+        kv4: true,
         no_mpp: false,
         dspark: None,
         draft_k: scheduler::DEFAULT_DRAFT_K,
         full_attn_budget: None,
-        sparse_topk: None,
-        sparse_anchors: engine::SPARSE_DEFAULT_ANCHORS,
-        sparse_min_ctx: 0,
-        kv_stitch: false,
+        sparse_topk: Some(USER_DEFAULT_SPARSE_TOPK),
+        sparse_anchors: USER_DEFAULT_SPARSE_ANCHORS,
+        sparse_min_ctx: engine::SPARSE_DEFAULT_MIN_CTX,
+        kv_stitch: true,
         ikv_dir: None,
         ikv_hmac_key: None,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
+    let mut explicit_kv8 = false;
+    let mut explicit_kv4 = false;
+    let mut explicit_fp16 = false;
+    let mut explicit_exact = false;
+    let mut explicit_sparse_topk: Option<Option<usize>> = None;
     let mut sparse_anchors_set = false;
     let mut sparse_min_ctx_set = false;
     let mut explicit_kv_stitch: Option<bool> = None;
@@ -452,13 +477,16 @@ fn parse_serve(
             "--max-spill-bytes" => o.max_spill_bytes = parse_u64(flag, value()?)?,
             "--isolate-cache" => o.isolate_cache = true,
             "--hide-cached-tokens" => o.hide_cached_tokens = true,
-            "--kv8" => o.kv8 = true,
-            "--kv4" => o.kv4 = true,
+            "--exact" => explicit_exact = true,
+            "--fp16" => explicit_fp16 = true,
+            "--kv8" => explicit_kv8 = true,
+            "--kv4" => explicit_kv4 = true,
             "--no-mpp" => o.no_mpp = true,
             "--dspark" => o.dspark = Some(std::path::PathBuf::from(value()?)),
             "--draft-k" => o.draft_k = parse_draft_k(flag, value()?)?,
             "--full-attn-budget" => o.full_attn_budget = Some(parse_full_attn_budget(flag, value()?)?),
-            "--sparse-topk" => o.sparse_topk = Some(parse_sparse_topk(flag, value()?)?),
+            "--sparse-topk" => explicit_sparse_topk = Some(Some(parse_sparse_topk(flag, value()?)?)),
+            "--no-sparse-topk" => explicit_sparse_topk = Some(None),
             "--sparse-anchors" => {
                 o.sparse_anchors = parse_sparse_anchors(flag, value()?)?;
                 sparse_anchors_set = true;
@@ -478,8 +506,61 @@ fn parse_serve(
             _ => return Err(format!("unknown serve option {flag}\n\n{SERVE_USAGE}")),
         }
     }
-    if o.kv8 && o.kv4 {
+    if explicit_kv8 && explicit_kv4 {
         return Err("--kv4 cannot be combined with --kv8".into());
+    }
+    if explicit_fp16 && (explicit_kv4 || explicit_kv8) {
+        return Err("--fp16 cannot be combined with --kv4 or --kv8".into());
+    }
+    if explicit_exact && (explicit_kv4 || explicit_kv8) {
+        return Err("--exact cannot be combined with --kv4 or --kv8".into());
+    }
+    if explicit_exact && matches!(explicit_sparse_topk, Some(Some(_))) {
+        return Err("--exact cannot be combined with --sparse-topk".into());
+    }
+    if explicit_exact && explicit_kv_stitch == Some(true) {
+        return Err("--exact cannot be combined with --kv-stitch".into());
+    }
+    if explicit_exact || explicit_fp16 {
+        o.kv4 = false;
+        o.kv8 = false;
+    } else if explicit_kv8 {
+        o.kv8 = true;
+        o.kv4 = false;
+    } else {
+        o.kv4 = true;
+        o.kv8 = false;
+    }
+    match explicit_sparse_topk {
+        Some(Some(k)) => {
+            o.sparse_topk = Some(k);
+            if !sparse_anchors_set {
+                o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
+            }
+            if !sparse_min_ctx_set {
+                o.sparse_min_ctx = 0;
+            }
+        }
+        Some(None) => {
+            o.sparse_topk = None;
+            if !sparse_anchors_set {
+                o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
+            }
+            if !sparse_min_ctx_set {
+                o.sparse_min_ctx = 0;
+            }
+        }
+        None => {
+            if explicit_exact || o.dspark.is_some() || o.full_attn_budget.is_some() {
+                o.sparse_topk = None;
+                if !sparse_anchors_set {
+                    o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
+                }
+                if !sparse_min_ctx_set {
+                    o.sparse_min_ctx = 0;
+                }
+            }
+        }
     }
     if sparse_anchors_set && o.sparse_topk.is_none() {
         return Err("--sparse-anchors requires --sparse-topk".into());
@@ -493,7 +574,7 @@ fn parse_serve(
     if o.sparse_topk.is_some() && o.full_attn_budget.is_some() {
         return Err("--sparse-topk cannot be combined with --full-attn-budget".into());
     }
-    o.kv_stitch = explicit_kv_stitch.unwrap_or(o.ikv_dir.is_some());
+    o.kv_stitch = explicit_kv_stitch.unwrap_or(!explicit_exact);
     if o.ikv_dir.is_some() && o.ikv_hmac_key.is_none() {
         return Err("--ikv-dir requires --ikv-key-env <NAME>".into());
     }
@@ -515,7 +596,7 @@ enum IkvCliCmd {
         output: std::path::PathBuf,
         model: String,
         ctx: Option<usize>,
-        kv8: bool,
+        kv_mode: blocks::KvMode,
         no_mpp: bool,
         hmac_key: ikv::IkvHmacKey,
     },
@@ -542,7 +623,9 @@ fn parse_ikv_args(
             let mut output: Option<std::path::PathBuf> = None;
             let mut model = default_model();
             let mut ctx: Option<usize> = None;
-            let mut kv8 = false;
+            let mut explicit_kv4 = false;
+            let mut explicit_kv8 = false;
+            let mut explicit_fp16 = false;
             let mut no_mpp = false;
             let mut hmac_key: Option<ikv::IkvHmacKey> = None;
             let mut it = args[1..].iter().map(String::as_str);
@@ -561,7 +644,9 @@ fn parse_ikv_args(
                     "-o" | "--output" => output = Some(std::path::PathBuf::from(val()?)),
                     "-m" | "--model" => model = val()?.into(),
                     "-c" | "--ctx" => ctx = Some(parse_context(flag, val()?)?),
-                    "--kv8" => kv8 = true,
+                    "--kv4" => explicit_kv4 = true,
+                    "--kv8" => explicit_kv8 = true,
+                    "--fp16" | "--exact" => explicit_fp16 = true,
                     "--no-mpp" => no_mpp = true,
                     "--ikv-key-env" => {
                         let name = val()?;
@@ -570,6 +655,19 @@ fn parse_ikv_args(
                     _ => return Err(format!("unknown ikv pack option {flag}\n\n{IKV_USAGE}")),
                 }
             }
+            if explicit_kv4 && explicit_kv8 {
+                return Err("--kv4 cannot be combined with --kv8".into());
+            }
+            if explicit_fp16 && (explicit_kv4 || explicit_kv8) {
+                return Err("--fp16/--exact cannot be combined with --kv4 or --kv8".into());
+            }
+            let kv_mode = if explicit_fp16 {
+                blocks::KvMode::Fp16
+            } else if explicit_kv8 {
+                blocks::KvMode::Kv8
+            } else {
+                blocks::KvMode::Kv4
+            };
             let Some(input) = input else {
                 return Err(format!("inky ikv pack requires -i <file_or_dir>\n\n{IKV_USAGE}"));
             };
@@ -579,7 +677,7 @@ fn parse_ikv_args(
             let Some(hmac_key) = hmac_key else {
                 return Err(format!("inky ikv pack requires --ikv-key-env <NAME>\n\n{IKV_USAGE}"));
             };
-            Ok(IkvCliCmd::Pack { input, output, model, ctx, kv8, no_mpp, hmac_key })
+            Ok(IkvCliCmd::Pack { input, output, model, ctx, kv_mode, no_mpp, hmac_key })
         }
         "inspect" => {
             if args[1..].iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
@@ -733,18 +831,26 @@ mod cli_tests {
         assert_eq!(serve_args(&[]).unwrap().spill_dir, None);
         assert_eq!(serve_args(&[]).unwrap().max_spill_bytes, spill::DEFAULT_MAX_SPILL_BYTES);
         assert!(!serve_args(&[]).unwrap().kv8);
+        assert!(serve_args(&[]).unwrap().kv4);
         assert!(serve_args(&["--kv8"]).unwrap().kv8);
+        assert!(!serve_args(&["--kv8"]).unwrap().kv4);
+        assert!(!serve_args(&["--fp16"]).unwrap().kv4);
+        assert!(!serve_args(&["--fp16"]).unwrap().kv8);
+        assert!(!serve_args(&["--exact"]).unwrap().kv4);
+        assert!(!serve_args(&["--exact"]).unwrap().kv8);
         assert_eq!(serve_args(&[]).unwrap().dspark, None);
         assert_eq!(serve_args(&[]).unwrap().draft_k, 3);
         let dspark = serve_args(&["--dspark", "mtp.gguf", "--draft-k", "4"]).unwrap();
         assert_eq!(dspark.dspark, Some(std::path::PathBuf::from("mtp.gguf")));
         assert_eq!(dspark.draft_k, 4);
+        assert_eq!(dspark.sparse_topk, None);
         assert_eq!(serve_args(&["--draft-k", "1"]).unwrap().draft_k, 1);
         let spilled = serve_args(&["--spill-dir", "spill-out", "--max-spill-bytes", "1048576", "--kv8"]).unwrap();
         assert_eq!(spilled.spill_dir, Some(std::path::PathBuf::from("spill-out")));
         assert_eq!(spilled.max_spill_bytes, 1_048_576);
         assert!(spilled.kv8);
-        assert_eq!(serve_args(&[]).unwrap().effort, "medium");
+        assert!(!spilled.kv4);
+        assert_eq!(serve_args(&[]).unwrap().effort, "low");
         assert_eq!(serve_args(&["--effort", "high"]).unwrap().effort, "high");
         assert_eq!(serve_args(&[]).unwrap().bind, ["127.0.0.1:8090".parse::<std::net::SocketAddr>().unwrap()]);
         assert_eq!(
@@ -895,19 +1001,56 @@ mod cli_tests {
         assert!(serve_args(&["--full-attn-budget", "127"]).is_err());
         assert!(cli(&["run", "--full-attn-budget", "1024", "--kv-disk"]).err().unwrap().contains("--full-attn-budget cannot be combined with --kv-disk"));
 
-        // --sparse-topk & --sparse-anchors parsing, bounds, defaults, and mutual exclusions
-        assert_eq!(cli(&["run"]).unwrap().1.sparse_topk, None);
-        assert_eq!(cli(&["run"]).unwrap().1.sparse_anchors, engine::SPARSE_DEFAULT_ANCHORS);
+        // --sparse-topk & --sparse-anchors parsing, bounds, user-facing defaults, and mutual exclusions
+        assert_eq!(default_user_context_for_mem(24 << 30), 32_768);
+        assert_eq!(default_user_context_for_mem(32 << 30), 131_072);
+        assert_eq!(default_user_context_for_mem(128 << 30), 131_072);
+
+        // User-facing commands (`run`, `chat`, `serve`) enable best-default `--kv4`, `--sparse-topk 128 --sparse-anchors 16`
+        // (with 64K passthrough floor), `-c 131072` (on >=32 GiB), and `--effort low`.
+        for ucmd in ["run", "chat"] {
+            let (_, def_u) = cli(&[ucmd]).unwrap();
+            assert!(def_u.kv4 && !def_u.kv8);
+            assert_eq!(def_u.sparse_topk, Some(USER_DEFAULT_SPARSE_TOPK));
+            assert_eq!(def_u.sparse_anchors, USER_DEFAULT_SPARSE_ANCHORS);
+            assert_eq!(def_u.sparse_min_ctx, engine::SPARSE_DEFAULT_MIN_CTX);
+            assert_eq!(def_u.effort, "low");
+            assert_eq!(def_u.ctx, default_user_context_for_mem(tuning::this_machine().1));
+
+            let (_, ex_u) = cli(&[ucmd, "--exact"]).unwrap();
+            assert!(!ex_u.kv4 && !ex_u.kv8);
+            assert_eq!(ex_u.sparse_topk, None);
+            assert_eq!(ex_u.sparse_min_ctx, 0);
+
+            let (_, fp_u) = cli(&[ucmd, "--fp16", "--no-sparse-topk"]).unwrap();
+            assert!(!fp_u.kv4 && !fp_u.kv8);
+            assert_eq!(fp_u.sparse_topk, None);
+        }
+        // Diagnostic/verification commands remain exact FP16 by default unless `--kv4` or `--kv8` is passed.
+        for dcmd in ["check", "binv", "crosspath", "poolgate", "dbatch", "perfgate", "maxctx", "bench"] {
+            let (_, def_d) = cli(&[dcmd]).unwrap();
+            assert!(!def_d.kv4 && !def_d.kv8, "{dcmd} must stay exact FP16 by default");
+            assert_eq!(def_d.sparse_topk, None, "{dcmd} must keep sparse_topk disabled by default");
+            assert_eq!(def_d.ctx, 16_384, "{dcmd} must keep 16384 default ctx");
+            assert_eq!(def_d.effort, "high", "{dcmd} must keep high effort default");
+        }
+
         assert_eq!(cli(&["run", "--sparse-topk", "2"]).unwrap().1.sparse_topk, Some(2));
+        assert_eq!(cli(&["run", "--sparse-topk", "2"]).unwrap().1.sparse_anchors, engine::SPARSE_DEFAULT_ANCHORS);
+        assert_eq!(cli(&["run", "--sparse-topk", "2"]).unwrap().1.sparse_min_ctx, 0);
         assert_eq!(cli(&["run", "--sparse-topk", "128", "--sparse-anchors", "8"]).unwrap().1.sparse_topk, Some(128));
         assert_eq!(cli(&["run", "--sparse-topk", "128", "--sparse-anchors", "8"]).unwrap().1.sparse_anchors, 8);
         assert_eq!(cli(&["run", "--sparse-topk", "4", "--sparse-anchors", "0"]).unwrap().1.sparse_anchors, 0);
-        assert_eq!(serve_args(&[]).unwrap().sparse_topk, None);
-        assert_eq!(serve_args(&[]).unwrap().sparse_anchors, engine::SPARSE_DEFAULT_ANCHORS);
+        assert_eq!(serve_args(&[]).unwrap().sparse_topk, Some(USER_DEFAULT_SPARSE_TOPK));
+        assert_eq!(serve_args(&[]).unwrap().sparse_anchors, USER_DEFAULT_SPARSE_ANCHORS);
+        assert_eq!(serve_args(&[]).unwrap().sparse_min_ctx, engine::SPARSE_DEFAULT_MIN_CTX);
+        assert_eq!(serve_args(&[]).unwrap().ctx, default_user_context_for_mem(tuning::this_machine().1));
         assert_eq!(serve_args(&["--sparse-topk", "4"]).unwrap().sparse_topk, Some(4));
+        assert_eq!(serve_args(&["--sparse-topk", "4"]).unwrap().sparse_anchors, engine::SPARSE_DEFAULT_ANCHORS);
+        assert_eq!(serve_args(&["--sparse-topk", "4"]).unwrap().sparse_min_ctx, 0);
+        assert_eq!(serve_args(&["--no-sparse-topk"]).unwrap().sparse_topk, None);
+        assert_eq!(serve_args(&["--exact"]).unwrap().sparse_topk, None);
         assert_eq!(serve_args(&["--sparse-topk", "128", "--sparse-anchors", "6"]).unwrap().sparse_anchors, 6);
-        assert_eq!(cli(&["run"]).unwrap().1.sparse_min_ctx, 0);
-        assert_eq!(serve_args(&[]).unwrap().sparse_min_ctx, 0);
         assert_eq!(
             cli(&["run", "--sparse-topk", "32", "--sparse-min-ctx", "65536"]).unwrap().1.sparse_min_ctx,
             65536
@@ -920,11 +1063,15 @@ mod cli_tests {
             cli(&["run", "--kv4", "--sparse-topk", "4", "--sparse-min-ctx", "0"]).unwrap().1.sparse_min_ctx,
             0
         );
-        assert!(cli(&["run", "--sparse-min-ctx", "65536"])
+        assert!(cli(&["check", "--sparse-min-ctx", "65536"])
             .err()
             .unwrap()
             .contains("--sparse-min-ctx requires --sparse-topk"));
-        assert!(serve_args(&["--sparse-min-ctx", "65536"])
+        assert!(cli(&["run", "--no-sparse-topk", "--sparse-min-ctx", "65536"])
+            .err()
+            .unwrap()
+            .contains("--sparse-min-ctx requires --sparse-topk"));
+        assert!(serve_args(&["--no-sparse-topk", "--sparse-min-ctx", "65536"])
             .err()
             .unwrap()
             .contains("--sparse-min-ctx requires --sparse-topk"));
@@ -936,15 +1083,28 @@ mod cli_tests {
         assert!(cli(&["run", "--sparse-topk", "4", "--sparse-anchors", "4096"]).is_err());
         assert!(serve_args(&["--sparse-topk", "4", "--sparse-anchors", "4096"]).is_err());
         for anchors_only in ["4", "8", "0"] {
-            assert!(cli(&["run", "--sparse-anchors", anchors_only])
+            assert!(cli(&["check", "--sparse-anchors", anchors_only])
                 .err()
                 .unwrap()
                 .contains("--sparse-anchors requires --sparse-topk"));
-            assert!(serve_args(&["--sparse-anchors", anchors_only])
+            assert!(cli(&["run", "--no-sparse-topk", "--sparse-anchors", anchors_only])
+                .err()
+                .unwrap()
+                .contains("--sparse-anchors requires --sparse-topk"));
+            assert!(serve_args(&["--no-sparse-topk", "--sparse-anchors", anchors_only])
                 .err()
                 .unwrap()
                 .contains("--sparse-anchors requires --sparse-topk"));
         }
+        assert!(cli(&["run", "--exact", "--kv4"]).is_err());
+        assert!(cli(&["run", "--exact", "--kv8"]).is_err());
+        assert!(cli(&["run", "--exact", "--sparse-topk", "4"]).is_err());
+        assert!(serve_args(&["--exact", "--kv4"]).is_err());
+        assert!(serve_args(&["--exact", "--kv8"]).is_err());
+        assert!(serve_args(&["--exact", "--sparse-topk", "4"]).is_err());
+        assert!(serve_args(&["--exact", "--kv-stitch"]).is_err());
+        assert!(serve_args(&["--fp16", "--kv4"]).is_err());
+        assert!(serve_args(&["--fp16", "--kv8"]).is_err());
         assert!(serve_args(&["--sparse-topk", "4", "--dspark", "mtp.gguf"])
             .err()
             .unwrap()
@@ -997,11 +1157,14 @@ mod cli_tests {
 
     #[test]
     fn kv_stitch_and_ikv_cli_parsing() {
-        // Default serve keeps Decision 4 exactness (`kv_stitch == false`, `ikv_dir == None`).
+        // Default serve enables Zero-RoPE shifted-span KV stitching (`kv_stitch == true`, `ikv_dir == None`),
+        // while `--no-kv-stitch` and `--exact` disable it cleanly.
         let def = serve_args(&[]).unwrap();
-        assert!(!def.kv_stitch);
+        assert!(def.kv_stitch);
         assert_eq!(def.ikv_dir, None);
         assert!(def.ikv_hmac_key.is_none());
+        assert!(!serve_args(&["--no-kv-stitch"]).unwrap().kv_stitch);
+        assert!(!serve_args(&["--exact"]).unwrap().kv_stitch);
 
         // --kv-stitch enables online stitching without requiring --ikv-key-env.
         assert!(serve_args(&["--kv-stitch"]).unwrap().kv_stitch);
@@ -1098,15 +1261,27 @@ mod cli_tests {
         .unwrap();
         assert!(!format!("{packed_cmd:?}").contains("configured-ikv-hmac-secret"));
         match packed_cmd {
-            IkvCliCmd::Pack { input, output, model, ctx, kv8, no_mpp, .. } => {
+            IkvCliCmd::Pack { input, output, model, ctx, kv_mode, no_mpp, .. } => {
                 assert_eq!(input, std::path::PathBuf::from("src/sampler.rs"));
                 assert_eq!(output, std::path::PathBuf::from("out/sampler.ikv"));
                 assert_eq!(model, "m.gguf");
                 assert_eq!(ctx, Some(8192));
-                assert!(kv8 && no_mpp);
+                assert_eq!(kv_mode, blocks::KvMode::Kv8);
+                assert!(no_mpp);
             }
             other => panic!("expected Pack, got {other:?}"),
         }
+        match ikv(&["pack", "-i", "src/sampler.rs", "-o", "out/s4.ikv", "--ikv-key-env", "PRESENT"]).unwrap() {
+            IkvCliCmd::Pack { kv_mode, .. } => assert_eq!(kv_mode, blocks::KvMode::Kv4),
+            other => panic!("expected default Kv4 Pack, got {other:?}"),
+        }
+        match ikv(&["pack", "-i", "src/sampler.rs", "-o", "out/sf.ikv", "--ikv-key-env", "PRESENT", "--fp16"]).unwrap()
+        {
+            IkvCliCmd::Pack { kv_mode, .. } => assert_eq!(kv_mode, blocks::KvMode::Fp16),
+            other => panic!("expected --fp16 Pack, got {other:?}"),
+        }
+        assert!(ikv(&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "PRESENT", "--kv4", "--kv8"]).is_err());
+        assert!(ikv(&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "PRESENT", "--fp16", "--kv4"]).is_err());
         assert!(matches!(
             ikv(&["inspect", "out/sampler.ikv"]).unwrap(),
             IkvCliCmd::Inspect { ref path, hmac_key: None } if path == std::path::Path::new("out/sampler.ikv")
@@ -1228,13 +1403,15 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
         return Err(format!("unknown command {raw_cmd}\n\n{USAGE}"));
     }
     let cmd = if matches!(raw_cmd, "help" | "-h" | "--help") { "help".to_string() } else { raw_cmd.to_string() };
+    let user_facing = matches!(cmd.as_str(), "chat" | "run");
+    let default_ctx = if user_facing { default_user_context_for_mem(tuning::this_machine().1) } else { 16384 };
     let mut o = Opts {
         model: default_model(),
         prompt: "Write a haiku about the ocean.".into(),
         n: 2048,
-        ctx: 16384,
+        ctx: default_ctx,
         raw: false,
-        effort: "high".into(),
+        effort: if user_facing { "low".into() } else { "high".into() },
         reference: String::new(),
         quiet: false,
         stop: 1,
@@ -1247,16 +1424,21 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
         n_set: false,
         loopcd_omega: 0.0,
         kv8: false,
-        kv4: false,
+        kv4: user_facing,
         kv_disk: false,
         no_mpp: false,
         full_attn_budget: None,
-        sparse_topk: None,
-        sparse_anchors: engine::SPARSE_DEFAULT_ANCHORS,
-        sparse_min_ctx: 0,
+        sparse_topk: if user_facing { Some(USER_DEFAULT_SPARSE_TOPK) } else { None },
+        sparse_anchors: if user_facing { USER_DEFAULT_SPARSE_ANCHORS } else { engine::SPARSE_DEFAULT_ANCHORS },
+        sparse_min_ctx: if user_facing { engine::SPARSE_DEFAULT_MIN_CTX } else { 0 },
         allow_mismatch: std::env::var("INK_ALLOW_MISMATCH").is_ok_and(|v| !v.is_empty() && v != "0"),
         max_lanes: None,
     };
+    let mut explicit_kv8 = false;
+    let mut explicit_kv4 = false;
+    let mut explicit_fp16 = false;
+    let mut explicit_exact = false;
+    let mut explicit_sparse_topk: Option<Option<usize>> = None;
     let mut sparse_anchors_set = false;
     let mut sparse_min_ctx_set = false;
     while let Some(a) = args.next() {
@@ -1274,12 +1456,15 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
             }
             "-c" | "--ctx" => o.ctx = parse_context(a, v()?)?,
             "--raw" => o.raw = true,
-            "--kv8" => o.kv8 = true,
-            "--kv4" => o.kv4 = true,
+            "--exact" => explicit_exact = true,
+            "--fp16" => explicit_fp16 = true,
+            "--kv8" => explicit_kv8 = true,
+            "--kv4" => explicit_kv4 = true,
             "--kv-disk" => o.kv_disk = true,
             "--no-mpp" => o.no_mpp = true,
             "--full-attn-budget" => o.full_attn_budget = Some(parse_full_attn_budget(a, v()?)?),
-            "--sparse-topk" => o.sparse_topk = Some(parse_sparse_topk(a, v()?)?),
+            "--sparse-topk" => explicit_sparse_topk = Some(Some(parse_sparse_topk(a, v()?)?)),
+            "--no-sparse-topk" => explicit_sparse_topk = Some(None),
             "--sparse-anchors" => {
                 o.sparse_anchors = parse_sparse_anchors(a, v()?)?;
                 sparse_anchors_set = true;
@@ -1306,14 +1491,64 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
             _ => return Err(format!("unknown option {a}\n\n{USAGE}")),
         }
     }
-    if o.kv8 && o.kv4 {
+    if explicit_kv8 && explicit_kv4 {
         return Err("--kv4 cannot be combined with --kv8".into());
     }
-    if o.kv_disk && o.kv8 {
+    if explicit_fp16 && (explicit_kv4 || explicit_kv8) {
+        return Err("--fp16 cannot be combined with --kv4 or --kv8".into());
+    }
+    if explicit_exact && (explicit_kv4 || explicit_kv8) {
+        return Err("--exact cannot be combined with --kv4 or --kv8".into());
+    }
+    if explicit_exact && matches!(explicit_sparse_topk, Some(Some(_))) {
+        return Err("--exact cannot be combined with --sparse-topk".into());
+    }
+    if o.kv_disk && explicit_kv8 {
         return Err("--kv-disk cannot be combined with --kv8".into());
     }
-    if o.kv_disk && o.kv4 {
+    if o.kv_disk && explicit_kv4 {
         return Err("--kv-disk cannot be combined with --kv4".into());
+    }
+    if explicit_exact || explicit_fp16 || o.kv_disk {
+        o.kv4 = false;
+        o.kv8 = false;
+    } else if explicit_kv8 {
+        o.kv8 = true;
+        o.kv4 = false;
+    } else if explicit_kv4 {
+        o.kv4 = true;
+        o.kv8 = false;
+    }
+    match explicit_sparse_topk {
+        Some(Some(k)) => {
+            o.sparse_topk = Some(k);
+            if !sparse_anchors_set {
+                o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
+            }
+            if !sparse_min_ctx_set {
+                o.sparse_min_ctx = 0;
+            }
+        }
+        Some(None) => {
+            o.sparse_topk = None;
+            if !sparse_anchors_set {
+                o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
+            }
+            if !sparse_min_ctx_set {
+                o.sparse_min_ctx = 0;
+            }
+        }
+        None => {
+            if explicit_exact || o.kv_disk || o.full_attn_budget.is_some() {
+                o.sparse_topk = None;
+                if !sparse_anchors_set {
+                    o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
+                }
+                if !sparse_min_ctx_set {
+                    o.sparse_min_ctx = 0;
+                }
+            }
+        }
     }
     if o.loopcd_omega > 0.0 && o.kv_disk {
         return Err("--loopcd cannot be combined with --kv-disk".into());
@@ -3969,7 +4204,160 @@ fn perfgate_step_ceiling_ms(ctx: usize, lanes: usize, single_stream_path: bool, 
     }
 }
 
-/// Automated Layer 2 performance and GPU memory gate (`t-l2-gate-perf`):
+struct BlockedBenchHelper;
+
+impl BlockedBenchHelper {
+    fn ensure_span(pools: &mut blocks::BlockPools, tbl: &mut blocks::BlockTable, p0: usize, t: usize) {
+        if t == 0 {
+            return;
+        }
+        let lo_blk = p0 / blocks::BLOCK;
+        let hi_blk = (p0 + t - 1) / blocks::BLOCK;
+        for b in lo_blk..=hi_blk {
+            let bi = blocks::BlockIndex::new(b as u32);
+            if tbl.get(blocks::BlockKind::Full, bi).unwrap().is_none() {
+                let slot = pools.full.lowest_free().expect("free Full slot in BlockedBenchHelper");
+                let _ = pools.full.take_unzeroed(slot).unwrap();
+                let gen = pools.full.record(slot).unwrap().generation();
+                tbl.fill(&mut pools.full, bi, slot, gen).unwrap();
+            }
+            if tbl.get(blocks::BlockKind::Window, bi).unwrap().is_none() {
+                let slot = pools.window.lowest_free().expect("free Window slot in BlockedBenchHelper");
+                let _ = pools.window.take_unzeroed(slot).unwrap();
+                let gen = pools.window.record(slot).unwrap().generation();
+                tbl.fill(&mut pools.window, bi, slot, gen).unwrap();
+            }
+        }
+    }
+
+    fn finish_span(
+        pools: &mut blocks::BlockPools,
+        tbl: &mut blocks::BlockTable,
+        win_retired_to: &mut usize,
+        p0: usize,
+        t: usize,
+    ) {
+        if t == 0 {
+            return;
+        }
+        let end = p0 + t;
+        let lo_blk = p0 / blocks::BLOCK;
+        let hi_blk = (end - 1) / blocks::BLOCK;
+        for b in lo_blk..=hi_blk {
+            let bi = blocks::BlockIndex::new(b as u32);
+            let valid = (end - b * blocks::BLOCK).min(blocks::BLOCK) as u32;
+            if let Some(fe) = tbl.get(blocks::BlockKind::Full, bi).unwrap() {
+                let rec = pools.full.record_mut(fe.slot()).unwrap();
+                rec.set_length(valid).unwrap();
+                if valid == blocks::BLOCK as u32 {
+                    rec.seal();
+                }
+            }
+            if let Some(we) = tbl.get(blocks::BlockKind::Window, bi).unwrap() {
+                let rec = pools.window.record_mut(we.slot()).unwrap();
+                rec.set_length(valid).unwrap();
+                if valid == blocks::BLOCK as u32 {
+                    rec.seal();
+                }
+            }
+        }
+        let keep_win_from = end.saturating_sub(blocks::WINDOW - 1) / blocks::BLOCK;
+        while *win_retired_to < keep_win_from {
+            let _ = tbl.clear_kind_entry(&mut pools.window, blocks::BlockIndex::new(*win_retired_to as u32));
+            *win_retired_to += 1;
+        }
+    }
+
+    fn ensure_tail_for_decode(eng: &Engine, lane: &Lane, c: usize, steps: usize) {
+        let hi_blk = (c + steps) / blocks::BLOCK;
+        let lo_win_blk = c.saturating_sub(blocks::WINDOW - 1) / blocks::BLOCK;
+        let mut pools = eng.block_pool().borrow_mut();
+        let mut tbl = lane.block_table().borrow_mut();
+        for b in (c / blocks::BLOCK)..=hi_blk {
+            let bi = blocks::BlockIndex::new(b as u32);
+            if tbl.get(blocks::BlockKind::Full, bi).unwrap().is_none() {
+                let slot = pools.full.lowest_free().expect("free Full tail slot");
+                let _ = pools.full.take_unzeroed(slot).unwrap();
+                let gen = pools.full.record(slot).unwrap().generation();
+                tbl.fill(&mut pools.full, bi, slot, gen).unwrap();
+            }
+        }
+        for b in lo_win_blk..=hi_blk {
+            let bi = blocks::BlockIndex::new(b as u32);
+            if tbl.get(blocks::BlockKind::Window, bi).unwrap().is_none() {
+                let slot = pools.window.lowest_free().expect("free Window tail slot");
+                let _ = pools.window.take_unzeroed(slot).unwrap();
+                let gen = pools.window.record(slot).unwrap().generation();
+                tbl.fill(&mut pools.window, bi, slot, gen).unwrap();
+            }
+        }
+    }
+
+    fn clone_lane_at(
+        eng: &Engine,
+        src: &Lane,
+        max_len: usize,
+        c: usize,
+        steps: usize,
+        shared_pct: usize,
+        toks: &[u32],
+    ) -> Lane {
+        let dst = Lane::new_blocked(eng, max_len);
+        let cs = eng.on(src).get_cs();
+        eng.on(&dst).set_cs(&cs);
+        eng.on(&dst).set_tokens(0, toks);
+
+        let full_complete_blks = c / blocks::BLOCK;
+        let shared_blks = (full_complete_blks * shared_pct.min(100)) / 100;
+        let hi_full_blk = (c + steps) / blocks::BLOCK;
+        let lo_win_blk = c.saturating_sub(blocks::WINDOW - 1) / blocks::BLOCK;
+
+        {
+            let mut pools = eng.block_pool().borrow_mut();
+            let src_tbl = src.block_table().borrow();
+            let mut dst_tbl = dst.block_table().borrow_mut();
+
+            for b in 0..shared_blks {
+                let bi = blocks::BlockIndex::new(b as u32);
+                let src_fe = src_tbl.get(blocks::BlockKind::Full, bi).unwrap().expect("src shared Full block");
+                dst_tbl.fill(&mut pools.full, bi, src_fe.slot(), src_fe.generation()).unwrap();
+            }
+            for b in shared_blks..=hi_full_blk {
+                let bi = blocks::BlockIndex::new(b as u32);
+                let slot = pools.full.lowest_free().expect("free Full slot for cloned lane");
+                let _ = pools.full.take_unzeroed(slot).unwrap();
+                let gen = pools.full.record(slot).unwrap().generation();
+                if c > 0 && b <= (c - 1) / blocks::BLOCK {
+                    if let Some(src_fe) = src_tbl.get(blocks::BlockKind::Full, bi).unwrap() {
+                        pools.full.clone_slot_from(src_fe.slot(), slot).unwrap();
+                    }
+                }
+                dst_tbl.fill(&mut pools.full, bi, slot, gen).unwrap();
+            }
+            for b in lo_win_blk..=hi_full_blk {
+                let bi = blocks::BlockIndex::new(b as u32);
+                let slot = pools.window.lowest_free().expect("free Window slot for cloned lane");
+                let _ = pools.window.take_unzeroed(slot).unwrap();
+                let gen = pools.window.record(slot).unwrap().generation();
+                if c > 0 && b <= (c - 1) / blocks::BLOCK {
+                    if let Some(src_we) = src_tbl.get(blocks::BlockKind::Window, bi).unwrap() {
+                        pools.window.clone_slot_from(src_we.slot(), slot).unwrap();
+                    }
+                }
+                dst_tbl.fill(&mut pools.window, bi, slot, gen).unwrap();
+            }
+        }
+        dst
+    }
+
+    fn release_lane(eng: &Engine, lane: &Lane) {
+        let mut pools = eng.block_pool().borrow_mut();
+        let mut tbl = lane.block_table().borrow_mut();
+        tbl.clear_entries(&mut pools).unwrap();
+    }
+}
+
+/// Automated Layer 2/3 performance and GPU memory gate (`t-l2-gate-perf`):
 /// Measures decode step time (`ms/step`, `tok/s`) and allocated GPU memory (`MiB`/`GiB`) across
 /// 2K (2048), 20K (20480), and 42K (43008) context for 1..=64 lanes against the `docs/DESIGN.md`
 /// lane table and per-chip bandwidth/working-set envelope ceilings, bounding `20K`/`42K` max lanes
@@ -4032,19 +4420,32 @@ fn perfgate(o: &Opts) {
         "ctx", "lanes", "ms/step", "ceil ms", "total t/s", "alloc MiB", "ceil MiB", "status"
     );
 
+    let use_pooled = eng.sparse_topk().is_some()
+        || std::env::var("INK_PERFGATE_POOLED").is_ok_and(|v| !v.is_empty() && v != "0");
+
     for &c in &ctxs {
-        let fitting_max = perfgate_max_lanes_for_ctx(
-            available_kv_budget_bytes,
-            40,
-            8,
-            c,
-            kvb,
-            eng.ar.total as usize,
-            cap_lanes,
-        );
+        let sketch_extra = if eng.sparse_topk().is_some() {
+            (c.div_ceil(blocks::BLOCK) as u64) * (blocks::FULL_SKETCH_BYTES as u64)
+        } else {
+            0
+        };
+        let per_lane_bytes =
+            Engine::lane_worst_case_bytes_for(40, 8, c, kvb, eng.ar.total as usize).saturating_add(sketch_extra);
+        let fitting_max = if use_pooled {
+            ((available_kv_budget_bytes / per_lane_bytes.max(1)) as usize).clamp(1, cap_lanes.max(1))
+        } else {
+            perfgate_max_lanes_for_ctx(
+                available_kv_budget_bytes,
+                40,
+                8,
+                c,
+                kvb,
+                eng.ar.total as usize,
+                cap_lanes,
+            )
+        };
         let rungs_c = perfgate_rungs_for_ctx(&base_rungs, fitting_max);
         let nmax = *rungs_c.last().expect("at least 1 lane rung");
-        let per_lane_bytes = Engine::lane_worst_case_bytes_for(40, 8, c, kvb, eng.ar.total as usize);
 
         if c == 2048 && !custom_lanes_or_cap && hw_mem >= (60 << 30) && !rungs_c.contains(&64) {
             println!("PERFGATE: expected 64 lanes to fit at 2K on >=64 GB host, got fitting_max={fitting_max}");
@@ -4053,6 +4454,146 @@ fn perfgate(o: &Opts) {
 
         let len = c + step_tail + 1;
         let toks: Vec<u32> = (0..len).map(|i| base[i % base.len()]).collect();
+        if use_pooled {
+            let blks_per_lane = len.div_ceil(blocks::BLOCK);
+            let nw = (nmax + 2) * ((blocks::WINDOW / blocks::BLOCK) + 3) + blocks::span_bound(eng.chunk) + 16;
+            let nf = nmax.max(2) * blks_per_lane + 64;
+            eng.init_block_pools_exact(nw, nf);
+
+            let src = Lane::new_blocked(&eng, len);
+            let mut win_retired_to = 0usize;
+            eng.on(&src).set_tokens(0, &toks);
+            let mut p = 0;
+            while p < c {
+                let t = (c - p).min(eng.chunk);
+                {
+                    let mut pools = eng.block_pool().borrow_mut();
+                    let mut tbl = src.block_table().borrow_mut();
+                    BlockedBenchHelper::ensure_span(&mut pools, &mut tbl, p, t);
+                }
+                let cb = eng.gpu.cmd();
+                eng.encode_spans(&cb, &[Span { lane: &src, p0: p, t }], false, false);
+                cb.commit();
+                wait_gate(&cb, "perfgate pooled prefill", p);
+                {
+                    let mut pools = eng.block_pool().borrow_mut();
+                    let mut tbl = src.block_table().borrow_mut();
+                    BlockedBenchHelper::finish_span(&mut pools, &mut tbl, &mut win_retired_to, p, t);
+                }
+                p += t;
+            }
+
+            {
+                let solo = BlockedBenchHelper::clone_lane_at(&eng, &src, len, c, solo_warmup + solo_steps, 0, &toks);
+                for w in 0..solo_warmup {
+                    let cb = eng.gpu.cmd();
+                    eng.encode_decode(&cb, &[Span { lane: &solo, p0: c + w, t: 1 }], true, false);
+                    cb.commit();
+                    wait_gate(&cb, "perfgate pooled solo warmup", c + w);
+                }
+                let mut times = Vec::with_capacity(solo_steps);
+                for q in 0..solo_steps {
+                    let pos = c + solo_warmup + q;
+                    let t0 = std::time::Instant::now();
+                    let cb = eng.gpu.cmd();
+                    eng.encode_decode(&cb, &[Span { lane: &solo, p0: pos, t: 1 }], true, false);
+                    cb.commit();
+                    wait_gate(&cb, "perfgate pooled solo step", pos);
+                    times.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
+                let ms = times[times.len() / 2];
+                let ceil_ms = perfgate_step_ceiling_ms(c, 1, true, bw_scale);
+                let alloc_b = eng.gpu_mem().0 as u64;
+                let pool_lanes = nmax.max(2) as u64;
+                let ceil_b = (ws as u64).min(model_bytes + pool_lanes * per_lane_bytes + (2 << 30));
+                let ok = ms <= ceil_ms && alloc_b <= ceil_b;
+                all_ok &= ok;
+                total_checks += 1;
+                println!(
+                    "{c:>6} {:>10} {ms:>9.2} {ceil_ms:>9.2} {:>10.1} {:>11.1} {:>11.1} {:>8}",
+                    "1 (solo)",
+                    1e3 / ms,
+                    mib(alloc_b),
+                    mib(ceil_b),
+                    if ok { "ok" } else { "FAIL" }
+                );
+                BlockedBenchHelper::release_lane(&eng, &solo);
+            }
+
+            let mut src_opt = Some(src);
+            for &n in &rungs_c {
+                let mut lanes: Vec<Lane> = Vec::with_capacity(n);
+                let target_clones = if n == nmax { n.saturating_sub(1) } else { n };
+                for i in 0..target_clones {
+                    let mut t_lane = toks.clone();
+                    for q in 0..=steps {
+                        t_lane[c + q] = base[(97 * i + q) % base.len()];
+                    }
+                    lanes.push(BlockedBenchHelper::clone_lane_at(&eng, src_opt.as_ref().unwrap(), len, c, steps, 0, &t_lane));
+                }
+                if n == nmax && lanes.len() < n {
+                    let i = lanes.len();
+                    let last = src_opt.take().expect("donor lane available for final rung");
+                    let tail: Vec<u32> = (0..=steps).map(|q| base[(97 * i + q) % base.len()]).collect();
+                    eng.on(&last).set_tokens(c, &tail);
+                    BlockedBenchHelper::ensure_tail_for_decode(&eng, &last, c, steps);
+                    lanes.push(last);
+                }
+                eng.ensure_dbatch(n);
+                {
+                    let sp0: Vec<Span> = lanes[..n].iter().map(|l| Span { lane: l, p0: c, t: 1 }).collect();
+                    let cb = eng.gpu.cmd();
+                    eng.encode_decode(&cb, &sp0, true, false);
+                    cb.commit();
+                    wait_gate(&cb, "perfgate pooled warmup", c);
+                }
+                let mut times = Vec::with_capacity(steps);
+                for q in 1..=steps {
+                    let sp: Vec<Span> = lanes[..n].iter().map(|l| Span { lane: l, p0: c + q, t: 1 }).collect();
+                    let t0 = std::time::Instant::now();
+                    let cb = eng.gpu.cmd();
+                    eng.encode_decode(&cb, &sp, true, false);
+                    cb.commit();
+                    wait_gate(&cb, "perfgate pooled step", c + q);
+                    times.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
+                let mut ms = times[times.len() / 2];
+                let ceil_ms = perfgate_step_ceiling_ms(c, n, false, bw_scale);
+                if sabotage && !sabotaged {
+                    ms = ceil_ms * 2.0 + 100.0;
+                    println!("INK_PERFGATE_SABOTAGE: inflated ctx={c} lanes={n} step time to {ms:.2} ms (ceiling {ceil_ms:.2} ms)");
+                    sabotaged = true;
+                }
+                let alloc_b = eng.gpu_mem().0 as u64;
+                let expected_ceil_b = model_bytes + (nmax.max(2) as u64) * per_lane_bytes + (2 << 30);
+                let ceil_b = if o.max_lanes.is_none() && env_max_lanes.is_none() && std::env::var_os("INK_KV_BUDGET_GIB").is_none() {
+                    (ws as u64).min(expected_ceil_b)
+                } else {
+                    expected_ceil_b
+                };
+                let ok = ms <= ceil_ms && alloc_b <= ceil_b;
+                all_ok &= ok;
+                total_checks += 1;
+                println!(
+                    "{c:>6} {n:>10} {ms:>9.2} {ceil_ms:>9.2} {:>10.1} {:>11.1} {:>11.1} {:>8}",
+                    (n as f64) * 1e3 / ms,
+                    mib(alloc_b),
+                    mib(ceil_b),
+                    if ok { "ok" } else { "FAIL" }
+                );
+                for l in &lanes {
+                    BlockedBenchHelper::release_lane(&eng, l);
+                }
+            }
+            if let Some(s) = src_opt.take() {
+                BlockedBenchHelper::release_lane(&eng, &s);
+            }
+            eng.init_block_pools_exact(1, 1);
+            continue;
+        }
+
         let src = Lane::new(&eng);
         {
             let r = eng.on(&src);
@@ -5629,25 +6170,254 @@ fn blockedinv(o: &Opts) {
 /// INK_LANE_GIB GiB (copies of the prefilled cache, each decoding its own tokens) decode together. Timing only.
 fn maxctx(o: &Opts) {
     use engine::Span;
-    let eng = Engine::load(&o.model, o.ctx);
-    eng.ensure_batch(eng.chunk);
-    eng.ensure_dbatch(64);
-    let tk = Tokenizer::load(&eng.g);
-    let mut toks = tk.encode(&o.prompt, false);
-    let steps = 8usize;
-    let ckpts: Vec<usize> = std::env::var("INK_CKPTS")
-        .unwrap_or("16384,65536,131072,262000".into())
+    let steps: usize = std::env::var("INK_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    assert!(steps >= 1, "INK_STEPS must be >= 1");
+    let ckpts: Vec<usize> = std::env::var("INK_CTXS")
+        .or_else(|_| std::env::var("INK_CKPTS"))
+        .unwrap_or_else(|_| "16384,65536,131072,262000".into())
         .split(',')
-        .map(|v| v.parse().unwrap())
+        .map(|v| v.trim().parse().expect("INK_CKPTS/INK_CTXS integer"))
         .collect();
+    let explicit_lanes: Option<Vec<usize>> = std::env::var("INK_LANES").ok().map(|s| {
+        s.split(',')
+            .map(|v| v.trim().parse::<usize>().expect("INK_LANES integer"))
+            .filter(|&n| n >= 1)
+            .collect()
+    });
+    let shared_pct: usize = std::env::var("INK_MAXCTX_SHARED_PCT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(100);
     let last = *ckpts.iter().max().unwrap();
+    let max_len = last + steps + 1;
+    let load_ctx = o.ctx.max((max_len + 64).div_ceil(64) * 64).min(MAX_CONTEXT);
+    let eng = Engine::load(&o.model, load_ctx);
+    eng.ensure_batch(eng.chunk);
+    let max_req_lanes = explicit_lanes
+        .as_ref()
+        .and_then(|v| v.iter().copied().max())
+        .unwrap_or(64)
+        .clamp(1, engine::MAX_SPANS);
+    eng.ensure_dbatch(max_req_lanes);
+
+    let tk = Tokenizer::load(&eng.g);
+    let mut toks: Vec<u32> = if !o.reference.is_empty() {
+        let base = load_gate_tokens(&eng, o);
+        (0..max_len).map(|i| base[i % base.len()]).collect()
+    } else {
+        let raw = tk.encode(&o.prompt, false);
+        if raw.len() <= last + steps
+            && std::env::var("INK_MAXCTX_REPEAT").is_ok_and(|v| !v.is_empty() && v != "0")
+            && !raw.is_empty()
+        {
+            (0..max_len).map(|i| raw[i % raw.len()]).collect()
+        } else {
+            raw
+        }
+    };
     assert!(
         last + steps < eng.max_ctx && toks.len() > last + steps,
-        "need -c > {} and more text ({} tokens)",
+        "need -c > {} and more text ({} tokens; pass -f <large_file>, --ref <tokens>, or INK_MAXCTX_REPEAT=1)",
         last + steps,
         toks.len()
     );
-    toks.truncate(last + steps + 1);
+    toks.truncate(max_len);
+
+    let use_pooled = eng.sparse_topk().is_some()
+        || shared_pct > 0
+        || std::env::var("INK_MAXCTX_POOLED").is_ok_and(|v| !v.is_empty() && v != "0");
+    let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+
+    if use_pooled {
+        let kv_budget_bytes: u64 = std::env::var("INK_LANE_GIB")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .map(|g| (g * (1u64 << 30) as f64) as u64)
+            .unwrap_or_else(|| {
+                let (_, ws) = eng.gpu_mem();
+                let (chip, mem) = tuning::this_machine();
+                let margin = (tuning::select(&chip, mem).lane_margin_gib * (1u64 << 30) as f64) as u64;
+                let model_b = eng.model_and_scratch_bytes();
+                (ws as u64).saturating_sub(model_b.saturating_add(margin)).max(1 << 30)
+            });
+        let kv_mode = eng.kv_mode();
+        let win_stride = kv_mode.stride_bytes(blocks::BlockKind::Window);
+        let full_slot_bytes =
+            Engine::effective_full_slot_bytes(kv_mode.kvb_tag(), eng.sparse_topk().is_some()).unwrap();
+        let win_per_lane = (blocks::WINDOW / blocks::BLOCK) + 3;
+        let nw = (max_req_lanes + 2) * win_per_lane + blocks::span_bound(eng.chunk) + 16;
+        let win_bytes = (nw as u64).saturating_mul(win_stride);
+        let rem_bytes = kv_budget_bytes.saturating_sub(win_bytes);
+        let budget_full_slots = (rem_bytes / full_slot_bytes) as usize;
+        let max_slab_bytes = eng.gpu.dev.maxBufferLength() as u64;
+        let max_full_slab = blocks::MAX_SLABS * ((max_slab_bytes / kv_mode.stride_bytes(blocks::BlockKind::Full)) as usize);
+        let max_sketch_slots = (max_slab_bytes / (blocks::FULL_SKETCH_BYTES as u64)) as usize;
+        let blks_at_last = max_len.div_ceil(blocks::BLOCK);
+        let shared_at_last = ((last / blocks::BLOCK) * shared_pct) / 100;
+        let unshared_at_last = blks_at_last.saturating_sub(shared_at_last).max(1);
+        let useful_full = blks_at_last + max_req_lanes * unshared_at_last + 128;
+        let nf = budget_full_slots
+            .min(useful_full)
+            .min(max_full_slab)
+            .min(if eng.sparse_topk().is_some() { max_sketch_slots } else { usize::MAX })
+            .max(blks_at_last + 64);
+        eng.init_block_pools_exact(nw, nf);
+
+        let per_lane_last_bytes =
+            (blks_at_last as u64) * full_slot_bytes + (win_per_lane as u64) * win_stride;
+        println!(
+            "pooled BlockPool: kv_budget={:.1} GiB full_slots={nf} win_slots={nw} mode={:?} sparse_topk={:?} shared_pct={shared_pct}%",
+            kv_budget_bytes as f64 / (1u64 << 30) as f64,
+            kv_mode,
+            eng.sparse_topk()
+        );
+        println!(
+            "{} tokens of text; KV+sketch per disjoint lane at {last}: {:.2} GiB",
+            toks.len(),
+            per_lane_last_bytes as f64 / (1u64 << 30) as f64
+        );
+        println!(
+            "{:>7} {:>13} {:>11} {:>14} {:>6} {:>11} {:>9} {:>8}",
+            "ctx", "prefill t/s", "TTFT s", "1 stream t/s", "lanes", "lanes t/s", "gain", "GPU GiB"
+        );
+
+        let src = Lane::new_blocked(&eng, max_len);
+        eng.on(&src).set_tokens(0, &toks);
+        let mut src_opt = Some(src);
+        let mut win_retired_to = 0usize;
+        let (mut p, mut tpf) = (0usize, 0.0f64);
+
+        for (ci, &c) in ckpts.iter().enumerate() {
+            let is_last_ckpt = ci + 1 == ckpts.len();
+            let t0 = std::time::Instant::now();
+            let p_start = p;
+            while p < c {
+                let t = (c - p).min(eng.chunk);
+                {
+                    let mut pools = eng.block_pool().borrow_mut();
+                    let mut tbl = src_opt.as_ref().unwrap().block_table().borrow_mut();
+                    BlockedBenchHelper::ensure_span(&mut pools, &mut tbl, p, t);
+                }
+                let cb = eng.gpu.cmd();
+                eng.encode_spans(&cb, &[Span { lane: src_opt.as_ref().unwrap(), p0: p, t }], false, false);
+                cb.commit();
+                cb.waitUntilCompleted();
+                {
+                    let mut pools = eng.block_pool().borrow_mut();
+                    let mut tbl = src_opt.as_ref().unwrap().block_table().borrow_mut();
+                    BlockedBenchHelper::finish_span(&mut pools, &mut tbl, &mut win_retired_to, p, t);
+                }
+                p += t;
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            tpf += dt;
+            let pf_rate = if dt > 0.0 { (c - p_start) as f64 / dt } else { 0.0 };
+
+            // 1-stream decode rate on an isolated cloned blocked lane so `src` stays clean at `0..c`.
+            let one = {
+                let solo = BlockedBenchHelper::clone_lane_at(
+                    &eng,
+                    src_opt.as_ref().unwrap(),
+                    max_len,
+                    c,
+                    steps,
+                    shared_pct,
+                    &toks[..=c + steps],
+                );
+                let run_solo = |q: usize| {
+                    let cb = eng.gpu.cmd();
+                    eng.encode_decode(&cb, &[Span { lane: &solo, p0: c + q, t: 1 }], true, false);
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                };
+                run_solo(0);
+                let t1 = std::time::Instant::now();
+                for q in 0..steps {
+                    run_solo(q);
+                }
+                let rate = steps as f64 / t1.elapsed().as_secs_f64();
+                BlockedBenchHelper::release_lane(&eng, &solo);
+                rate
+            };
+
+            let blks_at_c = (c + steps + 1).div_ceil(blocks::BLOCK);
+            let shared_at_c = ((c / blocks::BLOCK) * shared_pct) / 100;
+            let unshared_at_c = blks_at_c.saturating_sub(shared_at_c).max(1);
+            let src_blks_now = c.div_ceil(blocks::BLOCK);
+            let free_full_after_src = nf.saturating_sub(src_blks_now);
+            let max_clones_fit = free_full_after_src / unshared_at_c;
+            let adopt_bonus = usize::from(is_last_ckpt && shared_pct == 0);
+            let fit_win = nw.saturating_sub(win_per_lane) / win_per_lane.max(1);
+            let max_fit_lanes = (max_clones_fit + adopt_bonus).min(fit_win).clamp(1, max_req_lanes);
+
+            let rungs: Vec<usize> = if let Some(req) = &explicit_lanes {
+                let mut r: Vec<usize> = req.iter().copied().filter(|&n| n <= max_fit_lanes).collect();
+                if r.is_empty() {
+                    r.push(max_fit_lanes);
+                }
+                r
+            } else {
+                vec![max_fit_lanes.min(64)]
+            };
+
+            for (ri, &n) in rungs.iter().enumerate() {
+                let can_adopt_src = is_last_ckpt && ri + 1 == rungs.len() && n > max_clones_fit;
+                let n_clones = if can_adopt_src { n.saturating_sub(1) } else { n };
+                let mut lanes: Vec<Lane> = Vec::with_capacity(n);
+                for i in 0..n_clones {
+                    let mut t_lane: Vec<u32> = toks[..=c + steps].to_vec();
+                    for q in 0..=steps {
+                        t_lane[c + q] = toks[(c + 7919 * (i + 1) + q) % c.max(1)];
+                    }
+                    lanes.push(BlockedBenchHelper::clone_lane_at(
+                        &eng,
+                        src_opt.as_ref().unwrap(),
+                        max_len,
+                        c,
+                        steps,
+                        shared_pct,
+                        &t_lane,
+                    ));
+                }
+                if can_adopt_src && lanes.len() < n {
+                    let i = lanes.len();
+                    let donor = src_opt.take().expect("donor src lane for final rung");
+                    let tail: Vec<u32> = (0..=steps).map(|q| toks[(c + 7919 * (i + 1) + q) % c.max(1)]).collect();
+                    eng.on(&donor).set_tokens(c, &tail);
+                    BlockedBenchHelper::ensure_tail_for_decode(&eng, &donor, c, steps);
+                    lanes.push(donor);
+                }
+                eng.ensure_dbatch(n);
+                let step = |q: usize| {
+                    let sp: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: c + q, t: 1 }).collect();
+                    let cb = eng.gpu.cmd();
+                    eng.encode_decode(&cb, &sp, true, false);
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                };
+                step(0);
+                let t2 = std::time::Instant::now();
+                for q in 0..steps {
+                    step(q);
+                }
+                let lt = (n * steps) as f64 / t2.elapsed().as_secs_f64();
+                println!(
+                    "{c:>7} {pf_rate:>13.0} {tpf:>11.1} {one:>14.1} {n:>6} {lt:>11.1} {:>8.2}x {:>8.1}",
+                    lt / one.max(1e-9),
+                    gib(eng.gpu_mem().0)
+                );
+                for l in &lanes {
+                    BlockedBenchHelper::release_lane(&eng, l);
+                }
+            }
+        }
+        if let Some(s) = src_opt.take() {
+            BlockedBenchHelper::release_lane(&eng, &s);
+        }
+        return;
+    }
+
     // lane memory: what Metal's working set leaves after everything allocated so far, less the tuning's margin
     let budget = std::env::var("INK_LANE_GIB")
         .ok()
@@ -5704,42 +6474,54 @@ fn maxctx(o: &Opts) {
             tok(q);
         }
         let one = steps as f64 / t1.elapsed().as_secs_f64();
-        // lanes: as many as fit the budget at this context
+        // lanes: as many as fit the budget at this context (or explicit INK_LANES rungs)
         let per = rs.kv_exact_bytes(c + steps + 1) as f64;
-        let n = ((budget / per) as usize).clamp(1, 64);
-        let lanes: Vec<Lane> = (0..n)
-            .map(|i| {
-                let l = Lane::new(&eng);
-                let r = eng.on(&l);
-                r.reserve(c + steps + 1, false);
-                let mut t: Vec<u32> = toks[..=c + steps].to_vec();
-                for q in 0..=steps {
-                    t[c + q] = toks[(c + 7919 * (i + 1) + q) % c];
-                }
-                r.set_tokens(0, &t);
-                eng.copy_lane_prefix(&src, &l, c);
-                l
-            })
-            .collect();
-        let step = |q: usize| {
-            let sp: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: c + q, t: 1 }).collect();
-            let cb = eng.gpu.cmd();
-            eng.encode_decode(&cb, &sp, true, false);
-            cb.commit();
-            cb.waitUntilCompleted();
+        let fit = ((budget / per.max(1.0)) as usize).clamp(1, max_req_lanes);
+        let rungs: Vec<usize> = if let Some(req) = &explicit_lanes {
+            let mut r: Vec<usize> = req.iter().copied().filter(|&n| n <= fit).collect();
+            if r.is_empty() {
+                r.push(fit);
+            }
+            r
+        } else {
+            vec![fit.min(64)]
         };
-        step(0);
-        let t2 = std::time::Instant::now();
-        for q in 0..steps {
-            step(q);
+        for n in rungs {
+            let lanes: Vec<Lane> = (0..n)
+                .map(|i| {
+                    let l = Lane::new(&eng);
+                    let r = eng.on(&l);
+                    r.reserve(c + steps + 1, false);
+                    let mut t: Vec<u32> = toks[..=c + steps].to_vec();
+                    for q in 0..=steps {
+                        t[c + q] = toks[(c + 7919 * (i + 1) + q) % c];
+                    }
+                    r.set_tokens(0, &t);
+                    eng.copy_lane_prefix(&src, &l, c);
+                    l
+                })
+                .collect();
+            eng.ensure_dbatch(n);
+            let step = |q: usize| {
+                let sp: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: c + q, t: 1 }).collect();
+                let cb = eng.gpu.cmd();
+                eng.encode_decode(&cb, &sp, true, false);
+                cb.commit();
+                cb.waitUntilCompleted();
+            };
+            step(0);
+            let t2 = std::time::Instant::now();
+            for q in 0..steps {
+                step(q);
+            }
+            let lt = (n * steps) as f64 / t2.elapsed().as_secs_f64();
+            println!(
+                "{c:>7} {pf_rate:>13.0} {tpf:>11.1} {one:>14.1} {n:>6} {lt:>11.1} {:>8.2}x {:>8.1}",
+                lt / one,
+                gib(eng.gpu_mem().0)
+            );
+            drop(lanes);
         }
-        let lt = (n * steps) as f64 / t2.elapsed().as_secs_f64();
-        println!(
-            "{c:>7} {pf_rate:>13.0} {tpf:>11.1} {one:>14.1} {n:>6} {lt:>11.1} {:>8.2}x {:>8.1}",
-            lt / one,
-            gib(eng.gpu_mem().0)
-        );
-        drop(lanes);
     }
 }
 
@@ -6082,9 +6864,10 @@ fn main() {
                     Ok(rep) => ikv::print_inspect_report(&rep),
                     Err(err) => report_cli_result("ikv inspect", Err(err.to_string())),
                 },
-                IkvCliCmd::Pack { input, output, model, ctx, kv8, no_mpp, hmac_key } => {
+                IkvCliCmd::Pack { input, output, model, ctx, kv_mode, no_mpp, hmac_key } => {
                     let _lease = enter_inky_mode();
-                    match ikv::pack_path(&input, &output, &model, ctx, kv8, no_mpp, MAX_CONTEXT, &hmac_key) {
+                    match ikv::pack_path_with_mode(&input, &output, &model, ctx, kv_mode, no_mpp, MAX_CONTEXT, &hmac_key)
+                    {
                         Ok(packed) => {
                             for p in &packed {
                                 let sha_short: String = p.sha256[..8].iter().map(|b| format!("{b:02x}")).collect();

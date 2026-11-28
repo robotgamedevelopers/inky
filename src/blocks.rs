@@ -2577,6 +2577,43 @@ impl BlockPool {
         }
     }
 
+    /// Copy KV payload bytes (and `WHT-2bit` sketch bytes + valid length when enabled) from `src` into
+    /// a freshly taken distinct `dst` slot while nothing is in flight on the GPU.
+    #[cfg(not(standalone_blocks))]
+    pub fn clone_slot_from(&mut self, src: Slot, dst: Slot) -> Result<(), BlockError> {
+        let src_i = self.index(src)?;
+        let dst_i = self.index(dst)?;
+        if src_i == dst_i {
+            return Ok(());
+        }
+        let (sp, slen) = self.slot_raw_region(src).ok_or(BlockError::OutOfRange)?;
+        let (dp, dlen) = self.slot_raw_region(dst).ok_or(BlockError::OutOfRange)?;
+        assert_eq!(slen, dlen);
+        unsafe {
+            std::ptr::copy_nonoverlapping(sp as *const u8, dp, slen);
+        }
+        if dst_i < self.gpu_zero_pending.len() {
+            self.gpu_zero_pending[dst_i] = false;
+        }
+        if self.with_sketches && self.kind == BlockKind::Full {
+            let tmp_sk = self.sketch_bytes_of(src_i).ok_or(BlockError::OutOfRange)?.to_vec();
+            let valid = self.sketch_valid_len.get(src_i).copied().unwrap_or(0);
+            self.sketch_bytes_of_mut(dst_i).ok_or(BlockError::OutOfRange)?.copy_from_slice(&tmp_sk);
+            if dst_i < self.sketch_valid_len.len() {
+                self.sketch_valid_len[dst_i] = valid;
+            }
+        }
+        let len = self.slots[src_i].length();
+        let was_sealed = self.slots[src_i].sealed;
+        self.slots[dst_i].set_length(len)?;
+        if was_sealed {
+            self.slots[dst_i].seal();
+        } else {
+            self.slots[dst_i].unseal();
+        }
+        Ok(())
+    }
+
     /// Append one slot. Its offset is `len * stride`. Earlier offsets stay put.
     /// The new slot has generation 0 until `take`. A fifth slab is [`BlockError::Slab`].
     pub fn grow(&mut self) -> Result<Slot, BlockError> {
@@ -4449,7 +4486,10 @@ mod tests {
         assert_eq!(pools.full.stride_bytes(), KV4_FULL_STRIDE);
 
         let (slot_bg, _) = pools.full.take_free().unwrap();
+        pools.full.record_mut(slot_bg).unwrap().add_ref().unwrap();
         let (slot_needle, _) = pools.full.take_free().unwrap();
+        pools.full.record_mut(slot_needle).unwrap().add_ref().unwrap();
+        assert_ne!(slot_bg, slot_needle);
 
         let slot2 = 6u32; // slot = 3 -> slot * 2 = 6
         let g = 2u32;
@@ -4521,6 +4561,7 @@ mod tests {
 
         // Poison sketch sidecar and verify `on_slot_restored_from_spill` recomputes exact KV4 sketch.
         let saved_kv = pools.full.slot_bytes(slot_needle).unwrap().to_vec();
+        pools.full.record_mut(slot_needle).unwrap().drop_ref().unwrap();
         pools.full.take(slot_needle).unwrap();
         pools.full.slot_sketch_bytes_mut(slot_needle).unwrap().fill(0xA5);
         pools.full.slot_bytes_mut(slot_needle).unwrap().copy_from_slice(&saved_kv);

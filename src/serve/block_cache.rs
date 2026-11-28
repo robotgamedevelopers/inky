@@ -5,7 +5,7 @@
 //! - Pool-pressure admission guard keeping GPU memory bounded inside Metal working set
 
 use crate::blockbook::{EVERY, PROMPT};
-use crate::blocks::{BlockEntry, BlockIndex, BlockKind, BlockPools, BlockTable, Slot, BLOCK, FULL_PASSES, HD, NKV, WINDOW};
+use crate::blocks::{BlockEntry, BlockIndex, BlockKind, BlockPools, BlockTable, Slot, BLOCK, FULL_PASSES, NKV, WINDOW};
 use crate::engine::EXT;
 use crate::prefix::{BlockHandles, EntryTree, PrefixTree, SealedId};
 use crate::spill::{
@@ -121,9 +121,9 @@ fn copy_full_slot_rows(
     if count == 0 {
         return;
     }
-    assert!(kvb == 1 || kvb == 2, "invalid kvb {kvb}");
+    let mode = crate::blocks::KvMode::from_kvb_tag(kvb).unwrap_or_else(|_| panic!("invalid kvb {kvb}"));
     assert!(src_ib + count <= BLOCK && dst_ib + count <= BLOCK, "in-block slice out of range");
-    let row = HD * (kvb as usize);
+    let row = mode.row_bytes() as usize;
     let head_bytes = BLOCK * row;
     let total_heads = FULL_PASSES * 2 * NKV;
     assert_eq!(src_slot.len(), total_heads * head_bytes);
@@ -3381,6 +3381,18 @@ impl ServeBlockCache {
         self.evict_start_inner(pools, sid, true, None)
     }
 
+    #[cfg(test)]
+    pub(crate) fn evict_all_starts_for_test(&mut self, pools: &mut BlockPools) -> usize {
+        let sids: Vec<SealedId> = self.starts.keys().copied().collect();
+        let mut n = 0usize;
+        for sid in sids {
+            if self.evict_start(pools, sid) {
+                n += 1;
+            }
+        }
+        n
+    }
+
     fn evict_start_inner(
         &mut self,
         pools: &mut BlockPools,
@@ -4322,6 +4334,7 @@ impl ServeBlockCache {
                             rec.set_length(BLOCK as u32).expect("set ikv staged block length");
                             rec.seal();
                         }
+                        pools.full.on_slot_restored_from_spill(slot);
                         let bi = BlockIndex::new((lo_blk + k) as u32);
                         tbl.fill(&mut pools.full, bi, slot, gen).expect("bind staged ikv full block");
                         pools.full.record_mut(slot).unwrap().drop_ref().expect("drop provisional ikv stage ref");
@@ -4453,6 +4466,12 @@ impl ServeBlockCache {
                     st.last_used_tick = self.tick;
                 }
                 for (k, fe) in src_entries.into_iter().enumerate() {
+                    if !pools.full.has_gpu_storage()
+                        && pools.full.has_sketches()
+                        && pools.full.slot_sketch_valid_len(fe.slot()).unwrap_or(BLOCK as u8) < BLOCK as u8
+                    {
+                        pools.full.on_slot_restored_from_spill(fe.slot());
+                    }
                     let bi = BlockIndex::new((lo_blk + k) as u32);
                     tbl.fill(&mut pools.full, bi, fe.slot(), fe.generation()) // MUTANT_ANCHOR_STITCH_ZC_FILL
                         .expect("bind zero-copy stitched full block");
@@ -4522,9 +4541,12 @@ impl ServeBlockCache {
                     }
                     pools.full.slot_bytes_mut(slot).expect("dst stitch slot bytes").copy_from_slice(&assembled);
                     pools.full.clear_gpu_zero_pending(slot);
-                    let rec = pools.full.record_mut(slot).unwrap();
-                    rec.set_length(BLOCK as u32).expect("set stitched full length");
-                    rec.seal();
+                    {
+                        let rec = pools.full.record_mut(slot).unwrap();
+                        rec.set_length(BLOCK as u32).expect("set stitched full length");
+                        rec.seal();
+                    }
+                    pools.full.on_slot_restored_from_spill(slot);
                     let bi = BlockIndex::new((lo_blk + k) as u32);
                     tbl.fill(&mut pools.full, bi, slot, gen).expect("bind unaligned stitched full block");
                 }
@@ -4601,6 +4623,7 @@ impl ServeBlockCache {
                         rec.set_length(BLOCK as u32).expect("set ikv stitched block length");
                         rec.seal();
                     }
+                    pools.full.on_slot_restored_from_spill(slot);
                     let bi = BlockIndex::new((lo_blk + k) as u32);
                     tbl.fill(&mut pools.full, bi, slot, gen).expect("bind ikv stitched full block");
                     pools.full.record_mut(slot).unwrap().drop_ref().expect("drop provisional ikv stitch ref");
@@ -6950,14 +6973,19 @@ mod tests {
     }
 
     fn stamp_test_full_block_rows(slot_bytes: &mut [u8], blk_toks: &[u32], kvb: u32) {
-        use crate::blocks::{key_row, Kv};
+        use crate::blocks::{key_row, kv4_key_row, Kv, KvMode};
         assert_eq!(blk_toks.len(), BLOCK);
-        let row_bytes = HD * (kvb as usize);
+        let mode = KvMode::from_kvb_tag(kvb).unwrap();
+        let row_bytes = mode.row_bytes() as usize;
         for pass in 0..(FULL_PASSES as u32) {
             for (plane, kv) in [(0u32, Kv::Key), (1u32, Kv::Value)] {
                 for head in 0..(NKV as u32) {
                     for (ib, &tok) in blk_toks.iter().enumerate() {
-                        let off = key_row(0, BlockKind::Full, kvb, pass, kv, head, ib as u32).unwrap() as usize;
+                        let off = if mode == KvMode::Kv4 {
+                            kv4_key_row(0, BlockKind::Full, pass, kv, head, ib as u32).unwrap().0 as usize
+                        } else {
+                            key_row(0, BlockKind::Full, kvb, pass, kv, head, ib as u32).unwrap() as usize
+                        };
                         for d in 0..row_bytes {
                             let v = tok
                                 .wrapping_mul(131)
@@ -7669,6 +7697,163 @@ mod tests {
             cache.shutdown(&mut pools);
             assert_zero_pool_leaks(&pools);
         }
+    }
+
+    #[test]
+    fn kv4_and_sparse_topk_stitch_recomputes_wht2_sketches_for_retained_and_ikv() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        use crate::blocks::{KvMode, FULL_SKETCH_BYTES, KVB_KV4};
+
+        let kvb = KVB_KV4;
+        let vocab = 262_144u32;
+        let kv4_digest_tag = 0x5152_5354_5556_5758u64;
+        let model_fp = 0xabcd_ef01_2345_6789u64 ^ kv4_digest_tag;
+        let hmac_key = crate::ikv::IkvHmacKey::from_bytes(b"kv4-sparse-stitch-hmac-key-32byt").unwrap();
+        let page_bytes = KvMode::Kv4.stride_bytes(BlockKind::Full) as usize;
+
+        let shared_file: Vec<u32> = (0..3200u32).map(|i| 160_000 + i).collect();
+        let mut query_prompt: Vec<u32> = (0..83u32).map(|i| 7_500 + i).collect(); // +19 unaligned shift!
+        query_prompt.extend_from_slice(&shared_file);
+        query_prompt.extend((0..128u32).map(|i| 8_500 + i));
+
+        // 1. Unaligned `RetainedStart` KV4 stitch with `has_sketches = true` recomputes exact 17,408B WHT-2bit sketches!
+        {
+            let mut pools = BlockPools::with_capacities_mode_and_sketches(160, 48, KvMode::Kv4, true).unwrap();
+            let mut cache = ServeBlockCache::new();
+            cache.set_kv_stitch(true);
+
+            let mut donor_prompt: Vec<u32> = (0..128u32).map(|i| 4_200 + i).collect();
+            donor_prompt.extend_from_slice(&shared_file);
+            donor_prompt.push(555_555);
+
+            let mut tbl_d = BlockTable::new(96).unwrap();
+            let mut st_d = LaneBlockState { prompt_len: donor_prompt.len(), ..Default::default() };
+            let full_blks = (donor_prompt.len() - 1) / BLOCK;
+            for b in 0..full_blks {
+                let p0 = b * BLOCK;
+                cache.ensure_span_blocks(&mut pools, &mut tbl_d, p0, BLOCK).unwrap();
+                let fe = tbl_d.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().unwrap();
+                stamp_test_full_block_rows(
+                    pools.full.slot_bytes_mut(fe.slot()).unwrap(),
+                    &donor_prompt[p0..p0 + BLOCK],
+                    kvb,
+                );
+                pools.full.on_slot_restored_from_spill(fe.slot());
+                cache.finish_prefill_span(&mut pools, &mut tbl_d, &mut st_d, &donor_prompt, p0, BLOCK, || fake_cs(b as u8));
+            }
+            cache.release_lane(&mut pools, &mut tbl_d, &mut st_d);
+
+            let plans = cache.plan_stitches(&pools, 0, &query_prompt, 0);
+            assert_eq!(plans.len(), 1);
+            let mut tbl_q = BlockTable::new(96).unwrap();
+            let mut st_q = LaneBlockState { prompt_len: query_prompt.len(), ..Default::default() };
+            let p0_end = plans[0].stitch_start;
+            cache.ensure_span_blocks(&mut pools, &mut tbl_q, 0, p0_end).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl_q, &mut st_q, &query_prompt, 0, p0_end, || fake_cs(1));
+            assert!(matches!(
+                cache.apply_stitch_plan(&mut pools, &mut tbl_q, &mut st_q, &query_prompt, &plans[0]),
+                StitchApplyOutcome::Applied { zero_copy_blocks: 0, .. }
+            ));
+
+            let lo_b = plans[0].stitch_start / BLOCK;
+            let hi_b = plans[0].heal_start / BLOCK;
+            for b in lo_b..hi_b {
+                let fe = tbl_q.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().unwrap();
+                assert_test_full_block_rows_match(
+                    pools.full.slot_bytes(fe.slot()).unwrap(),
+                    &query_prompt[b * BLOCK..(b + 1) * BLOCK],
+                    kvb,
+                );
+                assert_eq!(pools.full.slot_sketch_valid_len(fe.slot()).unwrap(), BLOCK as u8);
+                let mut exp_sk = vec![0u8; FULL_SKETCH_BYTES];
+                crate::blocks::compute_full_slot_wht2_sketch_cpu(
+                    pools.full.slot_bytes(fe.slot()).unwrap(),
+                    kvb,
+                    BLOCK,
+                    &mut exp_sk,
+                );
+                assert_eq!(pools.full.slot_sketch_bytes(fe.slot()).unwrap(), exp_sk.as_slice());
+            }
+            cache.release_lane(&mut pools, &mut tbl_q, &mut st_q);
+            cache.shutdown(&mut pools);
+            assert_zero_pool_leaks(&pools);
+        }
+
+        // 2. `.ikv` `kvb=66` (`Kv4`) cartridge stitches + recomputes WHT-2bit sketches, while rejecting `kvb=1` or wrong digest!
+        let dir = ScratchDir::new("kv4-sparse-ikv-stitch");
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let n_pages = shared_file.len().div_ceil(BLOCK);
+        let mut pages = Vec::with_capacity(n_pages);
+        for p in 0..n_pages {
+            let mut page = vec![0u8; page_bytes];
+            stamp_test_full_block_rows(&mut page, &shared_file[p * BLOCK..(p + 1) * BLOCK], kvb);
+            pages.push(page);
+        }
+        let ikv_path = dir.0.join("shared_kv4.ikv");
+        crate::ikv::write_ikv_cartridge_raw(
+            &ikv_path,
+            "shared_kv4.rs",
+            kvb,
+            vocab,
+            model_fp,
+            false,
+            16,
+            &shared_file,
+            &pages,
+            Some(&hmac_key),
+        )
+        .unwrap();
+
+        // KV8 server (`kvb=1`) refuses KV4 `.ikv` (`kvb=66`), and wrong `kv4_digest` (`model_fp ^ 1`) fails closed!
+        assert!(
+            crate::ikv::IkvCatalog::load_dir(&dir.0, 1, vocab, model_fp, false, &hmac_key)
+                .unwrap_err()
+                .contains("rule kvb_match")
+        );
+        assert!(
+            crate::ikv::IkvCatalog::load_dir(&dir.0, kvb, vocab, model_fp ^ 1, false, &hmac_key)
+                .unwrap_err()
+                .contains("rule model_fingerprint")
+        );
+
+        let cat = std::sync::Arc::new(
+            crate::ikv::IkvCatalog::load_dir(&dir.0, kvb, vocab, model_fp, false, &hmac_key).unwrap(),
+        );
+        let mut pools = BlockPools::with_capacities_mode_and_sketches(160, 48, KvMode::Kv4, true).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_kv_stitch(true);
+        cache.set_ikv_catalog(cat);
+
+        let plans = cache.plan_stitches(&pools, 0, &query_prompt, 0);
+        assert_eq!(plans.len(), 1);
+        let mut tbl_q = BlockTable::new(96).unwrap();
+        let mut st_q = LaneBlockState { prompt_len: query_prompt.len(), ..Default::default() };
+        let p0_end = plans[0].stitch_start;
+        cache.ensure_span_blocks(&mut pools, &mut tbl_q, 0, p0_end).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_q, &mut st_q, &query_prompt, 0, p0_end, || fake_cs(2));
+        assert!(matches!(
+            cache.apply_stitch_plan(&mut pools, &mut tbl_q, &mut st_q, &query_prompt, &plans[0]),
+            StitchApplyOutcome::Applied { .. }
+        ));
+        let lo_b = plans[0].stitch_start / BLOCK;
+        let hi_b = plans[0].heal_start / BLOCK;
+        for b in lo_b..hi_b {
+            let fe = tbl_q.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().unwrap();
+            assert_eq!(pools.full.slot_sketch_valid_len(fe.slot()).unwrap(), BLOCK as u8);
+            let mut exp_sk = vec![0u8; FULL_SKETCH_BYTES];
+            crate::blocks::compute_full_slot_wht2_sketch_cpu(
+                pools.full.slot_bytes(fe.slot()).unwrap(),
+                kvb,
+                BLOCK,
+                &mut exp_sk,
+            );
+            assert_eq!(pools.full.slot_sketch_bytes(fe.slot()).unwrap(), exp_sk.as_slice());
+        }
+        cache.release_lane(&mut pools, &mut tbl_q, &mut st_q);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
     }
 }
 

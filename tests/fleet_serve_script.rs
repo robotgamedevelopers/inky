@@ -52,7 +52,8 @@ fn fleet_serve_records_only_when_opted_in_and_fails_on_chmod_error() {
     fs::write(&fake_inky, "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n").unwrap();
     fs::set_permissions(&fake_inky, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // 2. Default run (no CLI --kv8): passes --kv8 automatically, no --record-dir, and no logs/ created.
+    // 2. Default run: enables best-default --kv4, --sparse-topk 128 --sparse-anchors 16 --sparse-min-ctx 65536,
+    //    --kv-stitch, -c 131072 (or 32768 on <32 GiB), --effort low, no --record-dir, and no logs/ created.
     let out_default = Command::new("bash")
         .arg(&script)
         .env_clear()
@@ -76,14 +77,19 @@ fn fleet_serve_records_only_when_opted_in_and_fails_on_chmod_error() {
             .find(|w| w[0] == flag)
             .map(|w| w[1].as_str())
     };
-    assert_eq!(flag_val("-c"), Some("16384"), "default context must remain 16384");
+    assert!(matches!(flag_val("-c"), Some("131072") | Some("32768")), "default context must be 131072 (or 32768 on <32 GiB): {args_default:?}");
     assert_eq!(flag_val("--lanes"), Some("64"), "default lanes must match M5 Max sweep knee (64)");
     assert_eq!(flag_val("--queue"), Some("128"), "default queue must match docs/LANE-SWEEP.md (128)");
     assert_eq!(flag_val("--effort"), Some("low"), "default effort must match docs/LANE-SWEEP.md (low)");
-    assert!(args_default.iter().any(|a| a == "--kv8"), "default invocation must pass --kv8: {args_default:?}");
+    assert!(args_default.iter().any(|a| a == "--kv4"), "default invocation must pass --kv4: {args_default:?}");
+    assert!(!args_default.iter().any(|a| a == "--kv8"), "default invocation must not pass --kv8: {args_default:?}");
+    assert_eq!(flag_val("--sparse-topk"), Some("128"), "default invocation must pass --sparse-topk 128: {args_default:?}");
+    assert_eq!(flag_val("--sparse-anchors"), Some("16"), "default invocation must pass --sparse-anchors 16: {args_default:?}");
+    assert_eq!(flag_val("--sparse-min-ctx"), Some("65536"), "default invocation must pass --sparse-min-ctx 65536: {args_default:?}");
+    assert!(args_default.iter().any(|a| a == "--kv-stitch"), "default invocation must pass --kv-stitch: {args_default:?}");
     assert!(!sandbox.0.join("logs").exists(), "default must not create <repo>/logs");
 
-    // 2b. INKY_KV8=0 omits --kv8 cleanly for exact FP16 serving.
+    // 2b. INKY_KV4=0 (or INKY_EXACT=1) switches to exact FP16 serving cleanly.
     let out_fp16 = Command::new("bash")
         .arg(&script)
         .env_clear()
@@ -93,17 +99,53 @@ fn fleet_serve_records_only_when_opted_in_and_fails_on_chmod_error() {
         .env("INKY_MODEL", "/fake/model.gguf")
         .env("INKY_BIND", "127.0.0.1:18096")
         .env("INKY_SERVE_KEY", "unit-test-secret")
-        .env("INKY_KV8", "0")
+        .env("INKY_KV4", "0")
         .output()
-        .expect("run INKY_KV8=0");
+        .expect("run INKY_KV4=0");
     assert!(out_fp16.status.success(), "stderr: {}", String::from_utf8_lossy(&out_fp16.stderr));
     let args_fp16: Vec<String> = String::from_utf8_lossy(&out_fp16.stdout)
         .lines()
         .map(str::to_owned)
         .collect();
-    assert!(!args_fp16.iter().any(|a| a == "--kv8"), "INKY_KV8=0 must omit --kv8: {args_fp16:?}");
+    assert!(args_fp16.iter().any(|a| a == "--fp16"), "INKY_KV4=0 must pass --fp16: {args_fp16:?}");
+    assert!(!args_fp16.iter().any(|a| a == "--kv4" || a == "--kv8"), "INKY_KV4=0 must omit --kv4/--kv8: {args_fp16:?}");
 
-    // 2c. Invalid INKY_KV8=2 exits with code 2 and diagnostic message.
+    let out_exact = Command::new("bash")
+        .arg(&script)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &sandbox.0)
+        .env("INKY_BIN", &fake_inky)
+        .env("INKY_MODEL", "/fake/model.gguf")
+        .env("INKY_BIND", "127.0.0.1:18096")
+        .env("INKY_SERVE_KEY", "unit-test-secret")
+        .env("INKY_EXACT", "1")
+        .output()
+        .expect("run INKY_EXACT=1");
+    assert!(out_exact.status.success(), "stderr: {}", String::from_utf8_lossy(&out_exact.stderr));
+    let args_exact: Vec<String> = String::from_utf8_lossy(&out_exact.stdout).lines().map(str::to_owned).collect();
+    assert!(args_exact.iter().any(|a| a == "--exact"), "INKY_EXACT=1 must pass --exact: {args_exact:?}");
+    assert!(
+        !args_exact.iter().any(|a| a == "--kv4" || a == "--sparse-topk" || a == "--kv-stitch"),
+        "INKY_EXACT=1 must omit --kv4, --sparse-topk, and --kv-stitch: {args_exact:?}"
+    );
+
+    // 2c. Invalid INKY_KV8=2 exits with code 2 and diagnostic message, while INKY_KV8=1 overrides default --kv4.
+    let out_kv8 = Command::new("bash")
+        .arg(&script)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &sandbox.0)
+        .env("INKY_BIN", &fake_inky)
+        .env("INKY_MODEL", "/fake/model.gguf")
+        .env("INKY_BIND", "127.0.0.1:18096")
+        .env("INKY_SERVE_KEY", "unit-test-secret")
+        .env("INKY_KV8", "1")
+        .output()
+        .expect("run INKY_KV8=1");
+    assert!(out_kv8.status.success(), "stderr: {}", String::from_utf8_lossy(&out_kv8.stderr));
+    let args_kv8: Vec<String> = String::from_utf8_lossy(&out_kv8.stdout).lines().map(str::to_owned).collect();
+    assert!(args_kv8.iter().any(|a| a == "--kv8") && !args_kv8.iter().any(|a| a == "--kv4"), "{args_kv8:?}");
     let out_bad_kv8 = Command::new("bash")
         .arg(&script)
         .env_clear()

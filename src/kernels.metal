@@ -2908,6 +2908,7 @@ inline void sparse_build_subblock_wht2(
     threadgroup float * wht_sh,
     threadgroup float * red4
 ) {
+    #pragma clang fp contract(off) reassociate(off)
     if (t1 > t0) {
         float sbs = 0.0f;
         for (uint t = t0; t < t1; t++) {
@@ -2922,7 +2923,7 @@ inline void sparse_build_subblock_wht2(
             sbs += float(krow[tid]);
 #endif
         }
-        const float sb_mean = sbs / float(t1 - t0);
+        const float sb_mean = sbs * (1.0f / float(t1 - t0));
 #ifdef KV4
         (void) pass_idx; (void) g; (void) wht_sh;
         const float k_rot = sb_mean;
@@ -2937,9 +2938,9 @@ inline void sparse_build_subblock_wht2(
         ss += simd_shuffle_xor(ss, 16);
         if (lane == 0) red4[sg] = ss;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float tot_ss = (red4[0] + red4[1]) + (red4[2] + red4[3]);
+        const float tot_ss = ((red4[0] + red4[1]) + red4[2]) + red4[3];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float rms = sqrt(tot_ss * (1.0f / 128.0f));
+        const float rms = precise::sqrt(tot_ss * (1.0f / 128.0f));
         const half rms_h = half(rms);
         if (float(rms_h) > 0.0f) {
             const float u = k_rot / rms;
