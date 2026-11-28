@@ -5,9 +5,9 @@
 \*
 \* A step is decode, prefill or mixed. The phase rule picks decode or prefill as before. With
 \* `mix > 0` a step of either phase also carries the other kind: a decode-phase step fills what
-\* the mix budget leaves after its decode rows with prefill, and a prefill-phase step carries ready
-\* decoders, one token each, while keeping one token for every ceiling prefiller. Decode rows are
-\* charged against the step budget like prefill tokens.
+\* the step budget leaves after its decode rows with up to `mix` prefill tokens, and a prefill-phase
+\* step carries ready decoders, one token each, while keeping one token for every ceiling
+\* prefiller. Decode rows are charged against the step budget like prefill tokens.
 EXTENDS Naturals, Sequences, FiniteSets, ServeStepTraceData
 
 VARIABLE frame
@@ -65,7 +65,7 @@ ValidFrame(f) ==
                     [] phase = "prefill" /\ mixing -> Max(0, budget - Max(1, ceilingCount))
                     [] OTHER -> 0
         nDec == Min(Cardinality(decode), decCap)
-        room == CASE phase = "decode" /\ mixing -> Max(0, Min(f.mix, budget) - nDec)
+        room == CASE phase = "decode" /\ mixing -> Min(f.mix, budget - nDec)
                   [] phase = "prefill" -> budget - nDec
                   [] OTHER -> 0
         prefillServed == \E i \in prefill : f.spans[i] > 0

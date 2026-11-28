@@ -2375,7 +2375,7 @@ pub struct ServeStepPlanner {
     wait_ticks: Vec<u32>,
     in_step: Vec<usize>,
     max_bypass: u32,
-    /// Token budget of a mixed step (decode rows plus a prefill slice); `0` keeps every step homogeneous.
+    /// Prefill tokens a decode-phase step may carry beside its decode rows; `0` keeps every step homogeneous.
     mix_budget: usize,
 }
 
@@ -2517,12 +2517,12 @@ impl ServeStepPlanner {
         let ceiling_cnt = pf.iter().filter(|&&i| self.wait_ticks[i] >= self.max_bypass).count();
         let budget = step_token_budget.max(1);
         let mix = self.mix_budget > 0;
-        // Mixed steps keep the phase choice above. A decode-phase step serves the same decoders
-        // and fills what is left of the mix budget with prefill. A prefill-phase step serves its
-        // prefill from the step budget less one token per piggybacked decoder.
+        // Mixed steps keep the phase choice above. A decode-phase step serves the same decoders plus a
+        // prefill slice of up to `mix_budget` tokens, within what the step budget leaves. A prefill-phase
+        // step serves its prefill from the step budget less one token per piggybacked decoder.
         let (dec, prefill_budget) = if choose_decode {
             dec.truncate(budget);
-            let room = if mix { self.mix_budget.min(budget).saturating_sub(dec.len()) } else { 0 };
+            let room = if mix { self.mix_budget.min(budget - dec.len()) } else { 0 };
             (dec, room)
         } else if mix {
             dec.truncate(budget.saturating_sub(ceiling_cnt.max(1)));

@@ -7,6 +7,8 @@ use std::io::{BufWriter, Write};
 
 thread_local! {
     static FRAMES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    /// Mixed steps the walks planned in the prefill phase (decoders piggybacked on a ceiling prefill).
+    static PREFILL_PHASE_MIXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn snapshot(planner: &ServeStepPlanner, lanes: usize) -> Option<Vec<u32>> {
@@ -103,8 +105,9 @@ pub(super) fn capture_if_requested(work: impl FnOnce()) {
     }
 }
 
-/// `mix` is the planner's mixed-step budget (`0` keeps every step homogeneous).
-fn walk(mut seed: u64, mix: usize) -> Vec<String> {
+/// `mix` is the planner's mixed-step budget (`0` keeps every step homogeneous). A `tight` walk has
+/// three decoders and a 2-token burst budget, so its prefiller ages to W and prefill-phase steps carry decoders.
+fn walk(mut seed: u64, mix: usize, tight: bool) -> Vec<String> {
     use super::step::{plan, SERVE_STEP_MAX_BYPASS};
     const LANES: usize = 4;
     const ALIGN: usize = 64;
@@ -123,7 +126,7 @@ fn walk(mut seed: u64, mix: usize) -> Vec<String> {
         }; LANES];
         for (i, input) in inputs.iter_mut().enumerate() {
             planner.on_admit(i);
-            if i >= 2 {
+            if i >= if tight { 3 } else { 2 } {
                 input.pf_end = 512 + next() % 256;
             }
         }
@@ -142,8 +145,17 @@ fn walk(mut seed: u64, mix: usize) -> Vec<String> {
                 lane.has_pending_decode =
                     lane.n_past >= lane.pf_end && (!random || next() % 4 != 0);
             }
-            let budget = if random { next() % 160 } else { 128 };
-            match plan(&mut planner, &inputs, budget, ALIGN) {
+            let budget = if random { next() % 160 } else if tight { 2 } else { 128 };
+            // A prefill-phase step: a prefiller at the ceiling while every decoder is below it.
+            let w = |i: usize| planner.wait_ticks(i);
+            let ceiling = (0..LANES).any(|i| inputs[i].needs_prefill() && w(i) == SERVE_STEP_MAX_BYPASS);
+            let decoders: Vec<usize> = (0..LANES).filter(|&i| inputs[i].needs_decode()).collect();
+            let prefill_phase = ceiling && !decoders.is_empty() && decoders.iter().all(|&i| w(i) < SERVE_STEP_MAX_BYPASS);
+            let decision = plan(&mut planner, &inputs, budget, ALIGN);
+            if prefill_phase && matches!(decision, Some(ServeStepPlan::Mixed { .. })) {
+                PREFILL_PHASE_MIXED.set(PREFILL_PHASE_MIXED.get() + 1);
+            }
+            match decision {
                 Some(ServeStepPlan::Decode(chosen)) => {
                     for i in chosen {
                         inputs[i].n_past += 1;
@@ -177,31 +189,35 @@ const WALK_MIX: usize = 96;
 fn seeded_decisions_are_repeatable() {
     let burst = super::step::SERVE_STEP_MAX_BYPASS as usize;
     for seed in (0..32).chain([u64::MAX]) {
-        let frames = walk(seed, 0);
+        let frames = walk(seed, 0, false);
         assert_eq!(frames.len(), 64);
         assert!(frames[..burst]
             .iter()
             .all(|f| f.contains(r#""mode":"decode""#)));
         assert!(frames[burst].contains(r#""mode":"prefill""#));
         assert!(frames.last().unwrap().contains(r#""mode":"idle""#));
-        assert_eq!(frames, walk(seed, 0));
+        assert_eq!(frames, walk(seed, 0, false));
         // With mixing, the same burst carries prefill slices instead of bypassing the prefillers.
-        let mixed = walk(seed, WALK_MIX);
+        let mixed = walk(seed, WALK_MIX, false);
         assert_eq!(mixed.len(), 64);
         assert!(mixed[..4].iter().all(|f| f.contains(r#""mode":"mixed""#)));
-        assert_eq!(mixed, walk(seed, WALK_MIX));
+        assert_eq!(mixed, walk(seed, WALK_MIX, false));
+        assert_eq!(walk(seed, WALK_MIX, true), walk(seed, WALK_MIX, true));
     }
+    // Both mixed arms are exercised: decode-phase mixing above, prefill-phase piggybacking here.
+    assert!(PREFILL_PHASE_MIXED.get() > 0, "no walk mixed decoders into a prefill-phase step");
 }
 
 #[test]
 #[ignore = "writes serve planner observations to INKY_SCHED_TRACE_OUT"]
 fn dump() {
     let mix = std::env::var("INKY_SCHED_TRACE_MIX").map_or(0, |m| m.parse().expect("mix must be a usize"));
+    let tight = std::env::var_os("INKY_SCHED_TRACE_TIGHT").is_some();
     let out = match std::env::var("INKY_SCHED_TRACE_SEED") {
-        Ok(seed) => walk(seed.parse().expect("seed must be a u64"), mix),
-        Err(_) => [0, WALK_MIX]
+        Ok(seed) => walk(seed.parse().expect("seed must be a u64"), mix, tight),
+        Err(_) => [(0, false), (WALK_MIX, false), (WALK_MIX, true)]
             .into_iter()
-            .flat_map(|mix| (0..32).chain([u64::MAX]).flat_map(move |seed| walk(seed, mix)))
+            .flat_map(|(mix, tight)| (0..32).chain([u64::MAX]).flat_map(move |seed| walk(seed, mix, tight)))
             .collect(),
     };
     write_trace(&out);
