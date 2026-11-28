@@ -1641,8 +1641,6 @@ pub struct Engine {
     blocked_slab: Rc<RefCell<BlockedSlab>>,
     /// Maximum adaptive LoopCD contrast weight (`0.0` = disabled, `0.0..=4.0`).
     loopcd_omega: Cell<f32>,
-    /// Decode layers per early commit for the next `encode_spans_x` (set by `encode_decode_chunked`, 0 = one buffer).
-    cb_chunk: Cell<usize>,
     /// Command buffers `encode_decode_chunked` committed for the step in flight, in queue order; drained by
     /// `finish_decode_chunks` (specs/ChunkedCommit.tla).
     early_cbs: RefCell<Vec<CmdBuf>>,
@@ -5747,14 +5745,14 @@ impl Engine {
     /// buffers bound. Optionally computes each span's logits (and argmax, written to the lane's tokens) for its last row:
     /// in the decode arena for a single span (`logits()`), in the batch arena for several (`span_logits`).
     pub fn encode_spans(&self, cb: &CmdBuf, spans: &[Span], logits: bool, argmax: bool) {
-        self.encode_spans_x(cb, spans, logits, None, argmax, false, None, None, None);
+        self.encode_spans_x(cb, spans, logits, None, argmax, false, None, None, None, 0);
     }
     /// Encode one prefill step over `spans`, running the final output-matrix projection (`C_OMIX + C_LMHEAD`,
     /// reading the 380 MiB `output.weight` matrix) ONLY for spans `si` where `span_logits[si]` is `true`.
     pub fn encode_spans_logits(&self, cb: &CmdBuf, spans: &[Span], span_logits: &[bool], argmax: bool) {
         assert_eq!(span_logits.len(), spans.len(), "encode_spans_logits: one bool per span");
         let any_logits = span_logits.iter().copied().any(|x| x);
-        self.encode_spans_x(cb, spans, any_logits, Some(span_logits), argmax, false, None, None, None);
+        self.encode_spans_x(cb, spans, any_logits, Some(span_logits), argmax, false, None, None, None, 0);
     }
     /// Validate that a speculative verify batch of `n_spans` spans with `k` draft tokens each
     /// (`n_spans * (1 + k)` total positions and logits rows) fits within `MAX_SPANS`, `chunk`,
@@ -5865,7 +5863,7 @@ impl Engine {
             });
         }
         *self.verify_keep.borrow_mut() = Some(VerifyKeep { cs, stride, t, spans: kept });
-        self.encode_spans_x(cb, spans, true, None, false, false, Some(k), None, None);
+        self.encode_spans_x(cb, spans, true, None, false, false, Some(k), None, None, 0);
         Ok(())
     }
 
@@ -6390,7 +6388,7 @@ impl Engine {
     /// blocks written by decode steps are never shared (docs/DESIGN.md).
     pub fn encode_decode(&self, cb: &CmdBuf, spans: &[Span], logits: bool, argmax: bool) {
         assert!(spans.iter().all(|s| s.t == 1));
-        self.encode_spans_x(cb, spans, logits, None, argmax, true, None, None, None);
+        self.encode_spans_x(cb, spans, logits, None, argmax, true, None, None, None, 0);
     }
     /// Encode one decode step with explicit per-span `omega_max` values for adaptive `LoopCD-Logits`
     /// (`0.0` disables LoopCD for that span). When every entry is `0.0`, behaves identically to `encode_decode`
@@ -6398,7 +6396,7 @@ impl Engine {
     pub fn encode_decode_with_omegas(&self, cb: &CmdBuf, spans: &[Span], logits: bool, argmax: bool, omegas: &[f32]) {
         assert!(spans.iter().all(|s| s.t == 1));
         assert_eq!(omegas.len(), spans.len(), "encode_decode_with_omegas: one omega per span");
-        self.encode_spans_x(cb, spans, logits, None, argmax, true, None, Some(omegas), None);
+        self.encode_spans_x(cb, spans, logits, None, argmax, true, None, Some(omegas), None, 0);
     }
     /// [`Engine::encode_decode_with_omegas`] whose layers go into the engine's own command buffers, one committed
     /// every `chunk_layers` layers while the rest is still being encoded, so the GPU starts before the CPU finishes;
@@ -6408,9 +6406,9 @@ impl Engine {
     /// `chunk_layers == 0`, encodes into `cb` as usual (the drain then has nothing to check).
     pub fn encode_decode_chunked(&self, cb: &CmdBuf, spans: &[Span], omegas: &[f32], chunk_layers: usize) {
         assert!(self.early_cbs.borrow().is_empty(), "encode_decode_chunked: the previous chunked step was not finished");
-        self.cb_chunk.set(chunk_layers);
-        self.encode_decode_with_omegas(cb, spans, true, false, omegas);
-        self.cb_chunk.set(0);
+        assert!(spans.iter().all(|s| s.t == 1));
+        assert_eq!(omegas.len(), spans.len(), "encode_decode_chunked: one omega per span");
+        self.encode_spans_x(cb, spans, true, None, false, true, None, Some(omegas), None, chunk_layers);
     }
     /// Drain the chunks of the last [`Engine::encode_decode_chunked`] step. Call once its `cb` has completed (or
     /// failed): every chunk ran before it on the queue. Errors name the first chunk that did not complete; `Ok` is the
@@ -6432,7 +6430,7 @@ impl Engine {
     /// (the exact LoopCD weak pass, leaving `CS[18..24]` and `KV[18..24]` untouched).
     pub fn encode_decode_one_pass(&self, cb: &CmdBuf, spans: &[Span], dry_coda: bool) {
         assert!(spans.iter().all(|s| s.t == 1));
-        self.encode_spans_x(cb, spans, true, None, false, true, None, Some(&vec![0.0; spans.len()]), Some(dry_coda));
+        self.encode_spans_x(cb, spans, true, None, false, true, None, Some(&vec![0.0; spans.len()]), Some(dry_coda), 0);
     }
     #[allow(clippy::too_many_arguments)]
     fn encode_spans_x(
@@ -6446,6 +6444,7 @@ impl Engine {
         verify_k: Option<usize>,
         omegas: Option<&[f32]>,
         one_pass_dry: Option<bool>,
+        chunk_layers: usize,
     ) {
         self.flush_completed_sketch_updates();
         self.guided_logit_rows.set(0);
@@ -6506,7 +6505,7 @@ impl Engine {
             }
         }
         // Plain decode steps may commit every `chunk` layers (encode_decode_chunked, specs/ChunkedCommit.tla).
-        let chunk = if dec && verify_k.is_none() && one_pass_dry.is_none() && !run_loopcd { self.cb_chunk.get() } else { 0 };
+        let chunk = if dec && verify_k.is_none() && one_pass_dry.is_none() && !run_loopcd { chunk_layers } else { 0 };
         let mut seg_cb: CmdBuf = if chunk > 0 { self.gpu.cmd() } else { cb.clone() };
         let mut e = Enc::new(&seg_cb);
         let mut slab_bufs: Option<(Buf, Buf)> = None;
