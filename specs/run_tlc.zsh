@@ -97,15 +97,20 @@ run_one() {
         fi
     fi
     local started elapsed rc
+    local te_arg=()
+    if "$java" -cp "$jar" tlc2.TLC -h 2>&1 | grep -Fq -- '-noGenerateSpecTE'; then
+        te_arg=(-noGenerateSpecTE)
+    fi
+    mkdir -p "$output/$name-states"
     started=$(now)
     if [[ $kind = simulation ]]; then
-        "$java" -XX:+UseParallelGC -Xmx4g -cp "$jar" tlc2.TLC -noGenerateSpecTE \
+        "$java" -XX:+UseParallelGC -Xmx4g "-Djava.io.tmpdir=$output/$name-states" -cp "$jar" tlc2.TLC ${te_arg[@]+"${te_arg[@]}"} \
             -workers 1 -metadir "$output/$name-states" -simulate num=256 -depth 128 -seed 431273 \
             -config "$root/$name.cfg" "$root/$module.tla" >"$log" 2>&1
         grep '^Progress: .*256 traces generated (trace length: mean=128,' "$log" > "$output/$name.result"
         return
     fi
-    if "$java" -XX:+UseParallelGC -Xmx4g -cp "$jar" tlc2.TLC -noGenerateSpecTE \
+    if "$java" -XX:+UseParallelGC -Xmx4g "-Djava.io.tmpdir=$output/$name-states" -cp "$jar" tlc2.TLC ${te_arg[@]+"${te_arg[@]}"} \
         -workers "$workers" -metadir "$output/$name-states" \
         -config "$specdir/$config.cfg" "$specdir/$module.tla" >"$log" 2>&1; then
         rc=0
@@ -305,6 +310,12 @@ check InBlockMajorCollide InBlock NoCollision
 check InBlockAddrCol InBlock NoCollision
 check InBlockTrace InBlockTrace
 check InBlockTraceKv8 InBlockTrace
+check KvStitch3 KvStitch
+check KvStitch4 KvStitch
+check KvStitchCrossNs KvStitch NamespaceIsolated
+check KvStitchDanglingEvict KvStitch StitchedSlotLive
+check KvStitchShortHeal KvStitch HealingWindowCovered
+check KvStitchUnhealedSave KvStitch SavedCheckpointsHealed
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then

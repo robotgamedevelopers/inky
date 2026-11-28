@@ -2145,6 +2145,14 @@ impl Engine {
             self.loopcd_omega.get() > 0.0,
         )
     }
+    /// Deterministic 64-bit GGUF identity fingerprint of this loaded model.
+    pub fn model_fingerprint(&self) -> u64 {
+        self.g.fingerprint_u64()
+    }
+    /// Bytes per K/V cache element (`2` for exact fp16, `1` for `--kv8`).
+    pub fn kv_bytes_per_elem(&self) -> u32 {
+        self.kvb as u32
+    }
     /// Minimum `(window_slots, full_slots)` required for `serve` to hold one full request at
     /// `max_ctx` without degrading below `--ctx` or failing sliding-window rollover.
     pub fn serve_pool_floor_counts(chunk: usize, max_ctx: usize) -> (usize, usize) {
@@ -7540,6 +7548,83 @@ impl<'a> Run<'a> {
             }
         }
         (swa, full)
+    }
+
+    /// Copy `[p0 .. p0 + count)` (`count <= 64`) of a Layer 2 lane's full-attention K/V rows into
+    /// `dst_page` in exact Layer 3 `BlockKind::Full` slot layout (`[pass: 0..8][plane: 0..2][head: 0..8][ib: 0..64][HD * kvb]`).
+    pub fn extract_full_page_into(&self, p0: usize, count: usize, dst_page: &mut [u8]) {
+        assert!(!self.lane.use_blocks.get(), "extract_full_page_into requires a Layer 2 lane");
+        assert!(count <= crate::blocks::BLOCK, "count {count} exceeds BLOCK");
+        let eb = self.kvb;
+        let row = HD * eb;
+        let head_step = crate::blocks::BLOCK * row;
+        let plane_step = NKV * head_step;
+        let pass_step = 2 * plane_step;
+        assert_eq!(dst_page.len(), crate::blocks::FULL_PASSES * pass_step);
+        dst_page.fill(0);
+        if count == 0 {
+            return;
+        }
+        let cap = self.lane.full_cap.get();
+        assert!(p0 + count <= cap, "full-attention slice [{p0}..{}) exceeds full_cap {cap}", p0 + count);
+        let buf = self.lane.kv_full.borrow();
+        let base = buf.contents().as_ptr() as *const u8;
+        let copy_bytes = count * row;
+        for slot in 0..N_SLOT {
+            let (is_swa, pass_idx) = self.slot_kind[slot];
+            if is_swa {
+                continue;
+            }
+            let k0 = pass_idx * 2 * NKV * cap * row;
+            for plane in 0..2 {
+                let b0 = k0 + plane * NKV * cap * row;
+                for g in 0..NKV {
+                    let src_off = b0 + (g * cap + p0) * row;
+                    let dst_off = pass_idx * pass_step + plane * plane_step + g * head_step;
+                    let src = unsafe { std::slice::from_raw_parts(base.add(src_off), copy_bytes) };
+                    dst_page[dst_off..dst_off + copy_bytes].copy_from_slice(src);
+                }
+            }
+        }
+    }
+
+    /// Copy the trailing `tail_len` (`<= EXT`) sliding-window K/V rows ending at `end_pos`
+    /// (`[end_pos - tail_len .. end_pos)`) into `dst` with layout `[pass: 0..40][plane: 0..2][head: 0..8][t: 0..tail_len][HD * kvb]`.
+    pub fn extract_swa_tail_into(&self, end_pos: usize, tail_len: usize, dst: &mut [u8]) {
+        assert!(!self.lane.use_blocks.get(), "extract_swa_tail_into requires a Layer 2 lane");
+        assert!(tail_len <= EXT && tail_len <= end_pos, "invalid SWA tail [{end_pos}, len {tail_len}]");
+        let eb = self.kvb;
+        let row = HD * eb;
+        let need = crate::blocks::WINDOW_PASSES * 2 * NKV * tail_len * row;
+        assert_eq!(dst.len(), need);
+        if tail_len == 0 {
+            return;
+        }
+        let cap = self.lane.swa_cap.get();
+        assert!(tail_len <= cap, "SWA tail {tail_len} exceeds swa_cap {cap}");
+        let start_pos = end_pos - tail_len;
+        let buf = self.lane.kv_swa.borrow();
+        let base = buf.contents().as_ptr() as *const u8;
+        for slot in 0..N_SLOT {
+            let (is_swa, pass_idx) = self.slot_kind[slot];
+            if !is_swa {
+                continue;
+            }
+            let k0 = pass_idx * 2 * NKV * cap * row;
+            for plane in 0..2 {
+                let b0 = k0 + plane * NKV * cap * row;
+                for g in 0..NKV {
+                    let dst_head = ((pass_idx * 2 + plane) * NKV + g) * tail_len * row;
+                    for t in 0..tail_len {
+                        let ring_i = (start_pos + t) % cap;
+                        let src_off = b0 + (g * cap + ring_i) * row;
+                        let dst_off = dst_head + t * row;
+                        let src = unsafe { std::slice::from_raw_parts(base.add(src_off), row) };
+                        dst[dst_off..dst_off + row].copy_from_slice(src);
+                    }
+                }
+            }
+        }
     }
 
     /// a copy of this lane's convolution rows (its recurrent state at the current position)

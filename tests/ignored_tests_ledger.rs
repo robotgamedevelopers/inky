@@ -224,6 +224,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/serve.rs",
+            "kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5",
+            "tests/nightly.sh",
+            "serve::tests::kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5",
+        ),
+        (
+            "src/serve.rs",
             "overlap_host_work_drains_rx_preserves_cancel_in_step_pins_and_maintains_spill",
             ".github/workflows/nightly.yml",
             "serve::tests::overlap_host_work_drains_rx_preserves_cancel_in_step_pins_and_maintains_spill",
