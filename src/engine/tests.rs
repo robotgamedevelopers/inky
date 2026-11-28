@@ -3480,6 +3480,37 @@ fn kv4_pool_sizing_barena_alignment_and_cpu_paged_kv_undo_roundtrip() {
     let wc4 = Engine::lane_worst_case_bytes_for(40, 8, 32768, KVB_KV4 as usize, ar_start as usize);
     assert!(wc4 < wc8 && wc8 < wc16, "wc4={wc4} wc8={wc8} wc16={wc16}");
 
+    // Verify `Engine::kv4_codec_digest_from_parts` hashes shader source (`kernels.metal`, `prefill.metal`),
+    // codec flags (`dc_enabled`, `use_mpp`, `hgemm`), and the calibrated `K_DC_ROT` bytes.
+    let k_src = include_bytes!("../kernels.metal");
+    let p_src = include_bytes!("../prefill.metal");
+    let dc_tbl = vec![0x42u8; Engine::KV4_DC_TABLE_BYTES];
+    let d_base = Engine::kv4_codec_digest_from_parts(k_src, p_src, true, true, true, &dc_tbl);
+    let mut k_mut = k_src.to_vec();
+    k_mut[0] ^= 1;
+    assert_ne!(d_base, Engine::kv4_codec_digest_from_parts(&k_mut, p_src, true, true, true, &dc_tbl));
+    let mut p_mut = p_src.to_vec();
+    p_mut[0] ^= 1;
+    assert_ne!(d_base, Engine::kv4_codec_digest_from_parts(k_src, &p_mut, true, true, true, &dc_tbl));
+    assert_ne!(d_base, Engine::kv4_codec_digest_from_parts(k_src, p_src, false, true, true, &dc_tbl));
+    assert_ne!(d_base, Engine::kv4_codec_digest_from_parts(k_src, p_src, true, false, true, &dc_tbl));
+    assert_ne!(d_base, Engine::kv4_codec_digest_from_parts(k_src, p_src, true, true, false, &dc_tbl));
+    let mut dc_mut = dc_tbl.clone();
+    dc_mut[1234] ^= 0x80;
+    assert_ne!(d_base, Engine::kv4_codec_digest_from_parts(k_src, p_src, true, true, true, &dc_mut));
+
+    // Verify `wait_completed` on `"kv4 dc calibration"` surfaces failed Metal command buffers cleanly.
+    if let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() {
+        use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDevice};
+        let q = dev.newCommandQueue().unwrap();
+        crate::metal::inject_wait_failure("kv4 dc calibration", 0);
+        let cb = q.commandBufferWithUnretainedReferences().unwrap();
+        cb.commit();
+        let err = crate::metal::wait_completed(&cb, "kv4 dc calibration", 0).unwrap_err();
+        crate::metal::clear_wait_failure();
+        assert!(err.contains("kv4 dc calibration") && err.contains("InjectedTestError"), "{err}");
+    }
+
     // 3. CPU-backed `BlockPools` table fill + 48-pass disjoint layout verification at `KVB_KV4 = 66`.
     let mut pools = BlockPools::with_capacities_mode(1, 1, KvMode::Kv4).unwrap();
     let mut tbl = BlockTable::new(1).unwrap();

@@ -232,7 +232,7 @@ impl PreparedModel {
             eng.hgemm = false;
         }
         if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
-        if eng.kv4 { eng.calibrate_kv4_dc_mean(); }
+        if eng.kv4 { eng.calibrate_kv4_dc_mean()?; }
         Ok(eng)
     }
 }

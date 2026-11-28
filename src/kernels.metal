@@ -50,6 +50,7 @@ constant float LM4_THR[15] = {
      0.7995498f,  1.0992858f,  1.4371388f,  1.8435318f,  2.4008034f
 };
 
+#pragma clang fp contract(off) reassociate(off)
 inline float kv4_finite_or_zero(float x) {
     return (!isnan(x) && !isinf(x)) ? x : 0.0f;
 }
@@ -93,10 +94,15 @@ inline float wht128_tg(float v, ushort tid, ushort sg, ushort lane, threadgroup 
 
 inline float kv4_pack_row_unscaled(float x_rot, ushort tid, ushort sg, ushort lane, threadgroup float * sh128,
                                    device kv4_row * dst, bool write_dst, thread float & out_sc) {
-    const float sq = simd_sum(x_rot * x_rot);
+    float sq = x_rot * x_rot;
+    sq += simd_shuffle_xor(sq, 1);
+    sq += simd_shuffle_xor(sq, 2);
+    sq += simd_shuffle_xor(sq, 4);
+    sq += simd_shuffle_xor(sq, 8);
+    sq += simd_shuffle_xor(sq, 16);
     if (lane == 0) sh128[sg] = sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float rms = sqrt((sh128[0] + sh128[1] + sh128[2] + sh128[3]) * (1.0f / 128.0f));
+    const float rms = sqrt(((sh128[0] + sh128[1]) + (sh128[2] + sh128[3])) * (1.0f / 128.0f));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool valid_rms = (!isnan(rms)) && (!isinf(rms)) && (rms > 0.0f);
     const half sc_h = valid_rms ? half(rms) : half(0.0h);
@@ -133,13 +139,19 @@ inline float4 kv4_u16_to_f4(ushort u) {
 }
 
 inline float kv4_reduce128(float v, ushort sg, ushort lane, threadgroup float * sh4) {
-    const float s = simd_sum(v);
+    float s = v;
+    s += simd_shuffle_xor(s, 1);
+    s += simd_shuffle_xor(s, 2);
+    s += simd_shuffle_xor(s, 4);
+    s += simd_shuffle_xor(s, 8);
+    s += simd_shuffle_xor(s, 16);
     if (lane == 0) sh4[sg] = s;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float tot = sh4[0] + sh4[1] + sh4[2] + sh4[3];
+    const float tot = (sh4[0] + sh4[1]) + (sh4[2] + sh4[3]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return tot;
 }
+#pragma clang fp contract(fast) reassociate(on)
 #elif defined(KV8)
 typedef int8_t kv_t;
 typedef uint kvw_t;            // 4 consecutive cache elements, for copies

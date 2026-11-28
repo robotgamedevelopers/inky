@@ -1948,15 +1948,54 @@ impl Engine {
             )
         }
     }
-    /// SHA-256 digest binding the active `--kv4` codec configuration (`dc_enabled`, `use_mpp`, `hgemm`)
-    /// and the exact `98,304`-byte calibrated `K_DC_ROT` table so `SpillStore` and `ServeBlockCache`
-    /// fail closed if reopened under different DC calibration or tensor-path flags.
-    pub fn kv4_codec_digest(&self) -> [u8; 32] {
+    /// Pure SHA-256 digest helper binding the KV4 Metal shader source (`kernels.metal` + `prefill.metal`),
+    /// Lloyd-Max tables (`KV4_LM4_VAL` / `KV4_LM4_THR`), Triple32 Rademacher constants, codec flags
+    /// (`dc_enabled`, `use_mpp`, `hgemm`), and the `98,304`-byte calibrated `K_DC_ROT` table.
+    pub fn kv4_codec_digest_from_parts(
+        kernels_src: &[u8],
+        prefill_src: &[u8],
+        dc_enabled: bool,
+        use_mpp: bool,
+        hgemm: bool,
+        dc_table: &[u8],
+    ) -> [u8; 32] {
         let mut h = crate::spill::Sha256::new();
         h.update(b"inky-kv4-codec-v1\0");
-        h.update(&[Self::kv4_dc_enabled() as u8, self.use_mpp as u8, self.hgemm as u8]);
-        h.update(self.kv4_dc_table_bytes());
+        h.update(&(kernels_src.len() as u64).to_le_bytes());
+        h.update(kernels_src);
+        h.update(&(prefill_src.len() as u64).to_le_bytes());
+        h.update(prefill_src);
+        for &v in &crate::blocks::KV4_LM4_VAL {
+            h.update(&v.to_le_bytes());
+        }
+        for &t in &crate::blocks::KV4_LM4_THR {
+            h.update(&t.to_le_bytes());
+        }
+        for c in [
+            crate::blocks::KV4_RAD_SEED,
+            crate::blocks::KV4_RAD_MUL1,
+            crate::blocks::KV4_RAD_MUL2,
+            crate::blocks::KV4_INV_SQRT_128.to_bits(),
+        ] {
+            h.update(&c.to_le_bytes());
+        }
+        h.update(&[dc_enabled as u8, use_mpp as u8, hgemm as u8]);
+        h.update(&(dc_table.len() as u64).to_le_bytes());
+        h.update(dc_table);
         h.finalize()
+    }
+    /// SHA-256 digest binding the active `--kv4` shader source, Lloyd-Max/Rademacher tables, codec flags,
+    /// and the exact `98,304`-byte calibrated `K_DC_ROT` table so `SpillStore` and `ServeBlockCache`
+    /// never reuse incompatible spilled KV4 blocks across shader, flag, or calibration changes.
+    pub fn kv4_codec_digest(&self) -> [u8; 32] {
+        Self::kv4_codec_digest_from_parts(
+            include_bytes!("kernels.metal"),
+            include_bytes!("prefill.metal"),
+            Self::kv4_dc_enabled(),
+            self.use_mpp,
+            self.hgemm,
+            self.kv4_dc_table_bytes(),
+        )
     }
     #[cfg(test)]
     pub(crate) fn set_kv4_dc_table_bytes(&self, src: &[u8]) {
@@ -1969,16 +2008,494 @@ impl Engine {
         };
         dst.copy_from_slice(src);
     }
+    /// Multi-layer, multi-position exact FP32-input CPU-vs-GPU `WHT-KV4` encoder parity test helper.
+    ///
+    /// For every `(slot, pos)` across `slots` and `0..n_pos`:
+    /// 1. Taps the **exact pre-quantization 32-bit `float k` and `float v`** produced by the GPU's own
+    ///    ShortConv + clip/norm arithmetic (`k_kvprep_dec` compiled without `KV4`, `half_io = false`).
+    /// 2. Runs all three production GPU KV4 writers (`k_kvprep_b`, `k_kvprep_b_blk`, and `k_kvprep_dec`)
+    ///    on the exact same FP32 activation & ShortConv inputs and asserts `66/66` byte-for-byte identity
+    ///    across all three GPU kernels.
+    /// 3. Feeds those exact pre-quantization FP32 `k` and `v` vectors into `kv4_pack_row_cpu` and asserts
+    ///    `0` scale ULP diff and `100%` exact nibbles (allowing a 1-step nibble delta ONLY if proven
+    ///    within `1e-5` of an `LM4_THR` decision threshold).
+    #[cfg(test)]
+    pub(crate) fn verify_kv4_multi_layer_fp32_encoder_parity(
+        &self,
+        slots: &[usize],
+        n_pos: usize,
+    ) -> (usize, usize, usize, u16) {
+        use crate::blocks::{
+            f16_bits_to_f32, kv4_pack_row_cpu, kv4_rademacher, metal_in_slot_byte_offset_mode,
+            wht128_cpu, BlockIndex, BlockKind, BlockPools, BlockTable, Kv, KvMode, KV4_LM4_THR,
+            KV4_ROW_BYTES,
+        };
+        use objc2_foundation::NSString;
+        use objc2_metal::{MTLCompileOptions, MTLLanguageVersion, MTLLibrary, MTLMathMode};
+
+        assert!(self.kv4 && (4..=64).contains(&n_pos) && !slots.is_empty());
+
+        // Compile `k_kvprep_dec` without `KV4` on the same `MTLDevice` so `A[kc_off]` and `A[vc_off]`
+        // capture the exact 32-bit IEEE `f32` pre-quantization `k` and `v` vectors right before `wht128_tg`.
+        let tap_pso = {
+            let opts = MTLCompileOptions::new();
+            opts.setMathMode(MTLMathMode::Safe);
+            opts.setLanguageVersion(MTLLanguageVersion::Version3_2);
+            let tap_src = format!("#define NO_MPP 1\n{}", include_str!("kernels.metal"));
+            let lib = self
+                .gpu
+                .dev
+                .newLibraryWithSource_options_error(&NSString::from_str(&tap_src), Some(&opts))
+                .expect("compile FP16 tap k_kvprep_dec");
+            let func = lib.newFunctionWithName(&NSString::from_str("k_kvprep_dec")).expect("tap k_kvprep_dec fn");
+            self.gpu.dev.newComputePipelineStateWithFunction_error(&func).expect("tap k_kvprep_dec pso")
+        };
+
+        // Float offsets inside `act_buf`:
+        let desc_off = 0u32; // 16 u32s
+        let q_off = 64u32;
+        let k_off = q_off + (n_pos * NH * HD) as u32;
+        let v_off = k_off + (n_pos * NKV * HD) as u32;
+        let r_off = v_off + (n_pos * NKV * HD) as u32;
+        let kdyn_off = r_off + (n_pos * NH * NREL) as u32;
+        let vdyn_off = kdyn_off + (n_pos * 32) as u32;
+        let qp_off = vdyn_off + (n_pos * 32) as u32;
+        let rp_off = qp_off + (n_pos * NH * HD) as u32;
+        let sink_off = rp_off + (n_pos * NH * NREL) as u32;
+        let kv_cur_off = sink_off + (n_pos * NH).div_ceil(64) as u32 * 64;
+        let total_floats = kv_cur_off as usize + 2 * NKV * HD + 64;
+
+        let act_buf = self.gpu.buffer(total_floats * 4);
+        let cs_init_len = 2 * NKV * HD * 3;
+        let cs_b_buf = self.gpu.buffer(cs_init_len * 4);
+        let cs_blk_buf = self.gpu.buffer(cs_init_len * 4);
+        let cs_dec_buf = self.gpu.buffer(cs_init_len * 4);
+        let cs_tap_buf = self.gpu.buffer(cs_init_len * 4);
+
+        let mut pools_blk = BlockPools::gpu_mode(&self.gpu.dev, 2, 2, KvMode::Kv4);
+        let mut pools_dec = BlockPools::gpu_mode(&self.gpu.dev, 2, 2, KvMode::Kv4);
+        let mut tbl_blk = BlockTable::new(1).unwrap();
+        let mut tbl_dec = BlockTable::new(1).unwrap();
+        for (pools, tbl) in [(&mut pools_blk, &mut tbl_blk), (&mut pools_dec, &mut tbl_dec)] {
+            let (ws, _) = pools.window.take_free().unwrap();
+            let wg = pools.window.record(ws).unwrap().generation();
+            tbl.fill(&mut pools.window, BlockIndex::new(0), ws, wg).unwrap();
+            let (fs, _) = pools.full.take_free().unwrap();
+            let fg = pools.full.record(fs).unwrap().generation();
+            tbl.fill(&mut pools.full, BlockIndex::new(0), fs, fg).unwrap();
+        }
+        let bt_blk_win = pools_blk.window.gpu_table_entry(tbl_blk.get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap()).unwrap();
+        let bt_blk_full = pools_blk.full.gpu_table_entry(tbl_blk.get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap()).unwrap();
+        let bt_dec_win = pools_dec.window.gpu_table_entry(tbl_dec.get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap()).unwrap();
+        let bt_dec_full = pools_dec.full.gpu_table_entry(tbl_dec.get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap()).unwrap();
+        let mut bt_words = [u64::MAX; 64];
+        bt_words[0] = bt_blk_full;
+        bt_words[16] = bt_blk_win;
+        bt_words[32] = bt_dec_full;
+        bt_words[48] = bt_dec_win;
+        let bt_bytes: Vec<u8> = bt_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bt_buf = self.gpu.buffer_with(&bt_bytes);
+
+        let contig_cap = 64u32;
+        let contig_kv = self.gpu.buffer(2 * NKV * (contig_cap as usize) * (KV4_ROW_BYTES as usize));
+        let tap_kv = self.gpu.buffer(2 * crate::blocks::WINDOW_STRIDE as usize);
+
+        let dc_bytes = self.kv4_dc_table_bytes();
+        let loop_n = LOOP_END - LOOP_START;
+        let mut total_rows = 0usize;
+        let mut byte_exact_rows = 0usize;
+        let mut exact_nibbles = 0usize;
+        let mut max_sc_ulp = 0u16;
+
+        for &slot in slots {
+            assert!(slot < N_SLOT);
+            let ip = if slot < N_PHYS { slot } else { LOOP_START + (slot - N_PHYS) % loop_n };
+            let l = &self.layers[ip];
+            let (is_swa, pass_idx) = self.slot_kind[slot];
+            let kind = if is_swa { BlockKind::Window } else { BlockKind::Full };
+
+            // Deterministic, non-degenerate multi-scale activations & ShortConv history distinct per `(slot, pos, dim)`.
+            unsafe {
+                let a = std::slice::from_raw_parts_mut(act_buf.contents().as_ptr() as *mut f32, total_floats);
+                a.fill(0.0);
+                let mut seed = (slot as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let mut next_f32 = |scale: f32| -> f32 {
+                    seed ^= seed >> 12;
+                    seed ^= seed << 25;
+                    seed ^= seed >> 27;
+                    let u = seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                    let unit = ((u >> 40) as f32) * (1.0 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+                    unit * scale
+                };
+                for t in 0..n_pos {
+                    let mag = 0.35 + 0.45 * ((t + slot) % 5) as f32;
+                    for i in 0..(NH * HD) {
+                        a[q_off as usize + t * NH * HD + i] = next_f32(mag);
+                    }
+                    for i in 0..(NKV * HD) {
+                        a[k_off as usize + t * NKV * HD + i] = next_f32(mag * 1.3);
+                        a[v_off as usize + t * NKV * HD + i] = next_f32(mag * 0.9);
+                    }
+                    for i in 0..(NH * NREL) {
+                        a[r_off as usize + t * NH * NREL + i] = next_f32(0.5);
+                    }
+                    for i in 0..32 {
+                        a[kdyn_off as usize + t * 32 + i] = next_f32(0.25);
+                        a[vdyn_off as usize + t * 32 + i] = next_f32(0.25);
+                    }
+                }
+                let mut cs_init = vec![0.0f32; cs_init_len];
+                for v in &mut cs_init {
+                    *v = next_f32(0.4);
+                }
+                for buf in [&cs_b_buf, &cs_blk_buf, &cs_dec_buf, &cs_tap_buf] {
+                    std::slice::from_raw_parts_mut(buf.contents().as_ptr() as *mut f32, cs_init_len)
+                        .copy_from_slice(&cs_init);
+                }
+            }
+
+            // 1. Batched contiguous GPU KV4 writer (`k_kvprep_b`) across `0..n_pos`.
+            {
+                let cb = self.gpu.cmd();
+                let e = Enc::new(&cb);
+                e.buf(&self.w, 0, 0);
+                e.buf(&self.pb, 0, 1);
+                e.buf(&act_buf, 0, 2);
+                e.buf(&contig_kv, 0, 3);
+                e.buf(&cs_b_buf, 0, 4);
+                let ka = KvPrepArgs {
+                    t: n_pos as u32,
+                    p0: 0,
+                    ring: 0,
+                    cap: contig_cap,
+                    k_base: 0,
+                    v_base: NKV as u32 * contig_cap,
+                    cs_off: 0,
+                    q_off,
+                    k_off,
+                    v_off,
+                    r_off,
+                    kdyn_off: if is_swa { -1 } else { kdyn_off as i32 },
+                    vdyn_off: if is_swa { -1 } else { vdyn_off as i32 },
+                    qp_off,
+                    rp_off,
+                    qhalf: 0,
+                    kconv_w: l.k_conv,
+                    vconv_w: l.v_conv,
+                    qclip_w: l.q_clip,
+                    relclip_w: l.rel_clip,
+                    log_alpha: self.log_alpha,
+                    log_floor: self.log_floor,
+                    is_full: (!is_swa) as u32,
+                    kpos0: 0,
+                    sink_off,
+                    slot_idx: slot as u32,
+                    pad0: 0,
+                    pad1: 0,
+                };
+                e.pso(&self.gpu.pso("k_kvprep_b"));
+                e.bytes(&ka, 5);
+                e.dispatch((n_pos, NKV, 1), 128);
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                Self::assert_cmd_ok(&cb, "parity(k_kvprep_b)");
+            }
+
+            // 2. Batched paged GPU KV4 writer (`k_kvprep_b_blk`) across `0..n_pos`.
+            {
+                let cb = self.gpu.cmd();
+                let e = Enc::new(&cb);
+                e.buf(&self.w, 0, 0);
+                e.buf(&self.pb, 0, 1);
+                e.buf(&act_buf, 0, 2);
+                let slabs = pools_blk.of(kind).gpu_slabs();
+                e.buf(slabs[0], 0, 3);
+                e.buf(slabs.get(1).copied().unwrap_or(slabs[0]), 0, 10);
+                e.buf(slabs.get(2).copied().unwrap_or(slabs[0]), 0, 11);
+                e.buf(slabs.get(3).copied().unwrap_or(slabs[0]), 0, 12);
+                e.buf(&cs_blk_buf, 0, 4);
+                e.buf(&bt_buf, if is_swa { 16 * 8 } else { 0 }, 8);
+                let ka = KvPrepArgs {
+                    t: n_pos as u32,
+                    p0: 0,
+                    ring: 0,
+                    cap: 0,
+                    k_base: pass_idx as u32,
+                    v_base: 0,
+                    cs_off: 0,
+                    q_off,
+                    k_off,
+                    v_off,
+                    r_off,
+                    kdyn_off: if is_swa { -1 } else { kdyn_off as i32 },
+                    vdyn_off: if is_swa { -1 } else { vdyn_off as i32 },
+                    qp_off,
+                    rp_off,
+                    qhalf: 0,
+                    kconv_w: l.k_conv,
+                    vconv_w: l.v_conv,
+                    qclip_w: l.q_clip,
+                    relclip_w: l.rel_clip,
+                    log_alpha: self.log_alpha,
+                    log_floor: self.log_floor,
+                    is_full: (!is_swa) as u32,
+                    kpos0: 0,
+                    sink_off,
+                    slot_idx: slot as u32,
+                    pad0: 0,
+                    pad1: 0,
+                };
+                e.pso(&self.gpu.pso("k_kvprep_b_blk"));
+                e.bytes(&ka, 5);
+                e.dispatch((n_pos, NKV, 1), 128);
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                Self::assert_cmd_ok(&cb, "parity(k_kvprep_b_blk)");
+            }
+
+            // 3. Step-by-step paged decode GPU KV4 writer (`k_kvprep_dec`) + exact pre-quantization FP32 tap (`tap_pso`).
+            let mut tapped_k = vec![[0.0f32; HD]; n_pos * NKV];
+            let mut tapped_v = vec![[0.0f32; HD]; n_pos * NKV];
+            for pos in 0..n_pos {
+                let tau = if is_swa {
+                    1.0
+                } else {
+                    1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln()
+                };
+                unsafe {
+                    let d_ptr = act_buf.contents().as_ptr() as *mut DecodeSpanDesc;
+                    *d_ptr = DecodeSpanDesc {
+                        tok_id: 1,
+                        pos: pos as u32,
+                        cs_base: 0,
+                        bt_full_base: 32,
+                        bt_win_base: 48,
+                        part_off: 0,
+                        swa_nkeys: (pos + 1) as u32,
+                        swa_first_pos: 0,
+                        swa_kps: 64,
+                        swa_nsplit: 1,
+                        full_nkeys: (pos + 1) as u32,
+                        full_kps: 64,
+                        full_nsplit: 1,
+                        full_tau: tau,
+                        swa_tau: 1.0,
+                        full_recent_start: 0,
+                    };
+                }
+                let ka_dec = KvPrepDecArgs {
+                    desc_off,
+                    pass_idx: pass_idx as u32,
+                    cs_slot: 0,
+                    swa: (is_swa as u32) | ((slot as u32) << 8),
+                    q_off: q_off + (pos * NH * HD) as u32,
+                    k_off: k_off + (pos * NKV * HD) as u32,
+                    v_off: v_off + (pos * NKV * HD) as u32,
+                    r_off: r_off + (pos * NH * NREL) as u32,
+                    qp_off,
+                    rp_off,
+                    kv_cur_off,
+                    kdyn_off: if is_swa { -1 } else { (kdyn_off + (pos * 32) as u32) as i32 },
+                    vdyn_off: if is_swa { -1 } else { (vdyn_off + (pos * 32) as u32) as i32 },
+                    kconv_w: l.k_conv,
+                    vconv_w: l.v_conv,
+                    qclip_w: l.q_clip,
+                    relclip_w: l.rel_clip,
+                    log_alpha: self.log_alpha,
+                    log_floor: self.log_floor,
+                    sink_off,
+                };
+                // 3a. KV4 `k_kvprep_dec`:
+                {
+                    let cb = self.gpu.cmd();
+                    let e = Enc::new(&cb);
+                    e.buf(&self.w, 0, 0);
+                    e.buf(&self.pb, 0, 1);
+                    e.buf(&act_buf, 0, 2);
+                    let slabs = pools_dec.of(kind).gpu_slabs();
+                    e.buf(slabs[0], 0, 3);
+                    e.buf(slabs.get(1).copied().unwrap_or(slabs[0]), 0, 10);
+                    e.buf(slabs.get(2).copied().unwrap_or(slabs[0]), 0, 11);
+                    e.buf(slabs.get(3).copied().unwrap_or(slabs[0]), 0, 12);
+                    e.buf(&cs_dec_buf, 0, 4);
+                    e.buf(&bt_buf, 0, 8);
+                    e.pso(&self.gpu.pso("k_kvprep_dec"));
+                    e.bytes(&ka_dec, 5);
+                    e.dispatch((NKV, 1, 1), 128);
+                    e.end();
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    Self::assert_cmd_ok(&cb, "parity(k_kvprep_dec)");
+                }
+                // 3b. FP16 tap `k_kvprep_dec` (`dry = false`, `half_io = false`, `pass_idx = 0` into `tap_kv`):
+                {
+                    let mut ka_tap = ka_dec;
+                    ka_tap.pass_idx = 0;
+                    ka_tap.swa = is_swa as u32;
+                    unsafe {
+                        let d_ptr = act_buf.contents().as_ptr() as *mut DecodeSpanDesc;
+                        (*d_ptr).bt_full_base = 0;
+                        (*d_ptr).bt_win_base = 16;
+                    }
+                    let mut tap_bt_words = [0u64; 32];
+                    tap_bt_words[0] = 0;
+                    tap_bt_words[16] = 0;
+                    let tap_bt_bytes: Vec<u8> = tap_bt_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let tap_bt = self.gpu.buffer_with(&tap_bt_bytes);
+                    let cb = self.gpu.cmd();
+                    let e = Enc::new(&cb);
+                    e.buf(&self.w, 0, 0);
+                    e.buf(&self.pb, 0, 1);
+                    e.buf(&act_buf, 0, 2);
+                    e.buf(&tap_kv, 0, 3);
+                    e.buf(&tap_kv, 0, 10);
+                    e.buf(&tap_kv, 0, 11);
+                    e.buf(&tap_kv, 0, 12);
+                    e.buf(&cs_tap_buf, 0, 4);
+                    e.buf(&tap_bt, 0, 8);
+                    e.pso(&tap_pso);
+                    e.bytes(&ka_tap, 5);
+                    e.dispatch((NKV, 1, 1), 128);
+                    e.end();
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    Self::assert_cmd_ok(&cb, "parity(tap_kvprep_dec)");
+                    unsafe {
+                        let kv_cur = std::slice::from_raw_parts(
+                            (act_buf.contents().as_ptr() as *const f32).add(kv_cur_off as usize),
+                            2 * NKV * HD,
+                        );
+                        for g in 0..NKV {
+                            tapped_k[pos * NKV + g].copy_from_slice(&kv_cur[g * HD..(g + 1) * HD]);
+                            tapped_v[pos * NKV + g]
+                                .copy_from_slice(&kv_cur[NKV * HD + g * HD..NKV * HD + (g + 1) * HD]);
+                        }
+                    }
+                }
+            }
+
+            // 4. Compare all 3 GPU writers (`k_kvprep_b`, `k_kvprep_b_blk`, `k_kvprep_dec`) AND CPU `kv4_pack_row_cpu`
+            //    fed the exact tapped FP32 `k` & `v` vectors across every `(pos, plane, g)`.
+            let blk_slot = tbl_blk.get(kind, BlockIndex::new(0)).unwrap().unwrap().slot();
+            let dec_slot = tbl_dec.get(kind, BlockIndex::new(0)).unwrap().unwrap().slot();
+            let blk_bytes = pools_blk.of(kind).slot_bytes(blk_slot).unwrap();
+            let dec_bytes = pools_dec.of(kind).slot_bytes(dec_slot).unwrap();
+            let contig_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    contig_kv.contents().as_ptr() as *const u8,
+                    contig_kv.length(),
+                )
+            };
+
+            for pos in 0..n_pos {
+                for (plane_idx, plane) in [Kv::Key, Kv::Value].into_iter().enumerate() {
+                    let is_val = plane == Kv::Value;
+                    for g in 0..NKV {
+                        let pool_off = metal_in_slot_byte_offset_mode(
+                            kind,
+                            KvMode::Kv4,
+                            pass_idx as u32,
+                            plane,
+                            g as u32,
+                            pos as u32,
+                        )
+                        .unwrap() as usize;
+                        let contig_off =
+                            ((plane_idx * NKV + g) * (contig_cap as usize) + pos) * (KV4_ROW_BYTES as usize);
+                        let gpu_b: &[u8; 66] = contig_bytes[contig_off..contig_off + 66].try_into().unwrap();
+                        let gpu_blk: &[u8; 66] = blk_bytes[pool_off..pool_off + 66].try_into().unwrap();
+                        let gpu_dec: &[u8; 66] = dec_bytes[pool_off..pool_off + 66].try_into().unwrap();
+                        assert_eq!(
+                            gpu_b, gpu_blk,
+                            "k_kvprep_b vs k_kvprep_b_blk mismatch at slot={slot} pos={pos} plane={plane:?} g={g}"
+                        );
+                        assert_eq!(
+                            gpu_blk, gpu_dec,
+                            "k_kvprep_b_blk vs k_kvprep_dec mismatch at slot={slot} pos={pos} plane={plane:?} g={g}"
+                        );
+
+                        let vec128 = if is_val { &tapped_v[pos * NKV + g] } else { &tapped_k[pos * NKV + g] };
+                        let slot2 = (slot as u32) * 2 + u32::from(is_val);
+                        let mut signed = [0.0f32; HD];
+                        for d in 0..HD {
+                            signed[d] = kv4_rademacher(slot2, g as u32, d as u32) * vec128[d];
+                        }
+                        let mut x_rot = wht128_cpu(&signed);
+                        if !is_val {
+                            let dc_off = (slot * NKV + g) * HD * 2;
+                            for (d, &pair) in dc_bytes[dc_off..dc_off + 256].as_chunks::<2>().0.iter().enumerate() {
+                                x_rot[d] -= f16_bits_to_f32(u16::from_le_bytes(pair));
+                            }
+                        }
+                        let (cpu_row, _) = kv4_pack_row_cpu(&x_rot);
+                        let cpu_sc_bits = u16::from_le_bytes([cpu_row[64], cpu_row[65]]);
+                        let gpu_sc_bits = u16::from_le_bytes([gpu_dec[64], gpu_dec[65]]);
+                        let sc_ulp = cpu_sc_bits.abs_diff(gpu_sc_bits);
+                        max_sc_ulp = max_sc_ulp.max(sc_ulp);
+                        assert_eq!(
+                            sc_ulp, 0,
+                            "CPU vs GPU KV4 fp16 scale mismatch at slot={slot} pos={pos} plane={plane:?} g={g}: cpu=0x{cpu_sc_bits:04x} gpu=0x{gpu_sc_bits:04x}"
+                        );
+
+                        let sc_f32 = f16_bits_to_f32(cpu_sc_bits);
+                        if &cpu_row == gpu_dec {
+                            byte_exact_rows += 1;
+                        }
+                        total_rows += 1;
+                        for j in 0..64 {
+                            let c_lo = cpu_row[j] & 0x0f;
+                            let c_hi = cpu_row[j] >> 4;
+                            let g_lo = gpu_dec[j] & 0x0f;
+                            let g_hi = gpu_dec[j] >> 4;
+                            for (sub, cn, gn) in [(0usize, c_lo, g_lo), (1usize, c_hi, g_hi)] {
+                                if cn == gn {
+                                    exact_nibbles += 1;
+                                } else {
+                                    let d = 2 * j + sub;
+                                    assert_eq!(
+                                        cn.abs_diff(gn),
+                                        1,
+                                        "CPU vs GPU nibble diff > 1 at slot={slot} pos={pos} plane={plane:?} g={g} d={d}: cpu={cn} gpu={gn}"
+                                    );
+                                    let thr = KV4_LM4_THR[cn.min(gn) as usize];
+                                    let z = x_rot[d] / sc_f32;
+                                    let dist = (z - thr).abs();
+                                    assert!(
+                                        dist < 1e-5,
+                                        "CPU vs GPU nibble differed away from LM4_THR boundary at slot={slot} pos={pos} plane={plane:?} g={g} d={d}: z={z} thr={thr} dist={dist}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (total_rows, byte_exact_rows, exact_nibbles, max_sc_ulp)
+    }
     /// Deterministic 2-pass weight-intrinsic calibration of `K_DC_ROT[slot][g][d]` (`96 KiB` `fp16`
     /// table in `self.pb` at `self.k_dc_rot_off`) for `--kv4`.
-    pub(crate) fn calibrate_kv4_dc_mean(&self) {
+    ///
+    /// Checks Metal command-buffer completion status after every calibration pass so a failed GPU
+    /// dispatch can never silently leave a zero or half-calibrated `K_DC_ROT` table in `self.pb`.
+    pub(crate) fn calibrate_kv4_dc_mean(&self) -> io::Result<()> {
         if !self.kv4 || !Self::kv4_dc_enabled() {
-            return;
+            return Ok(());
         }
         let cal_n = 64usize.min(self.max_ctx);
         if cal_n <= 8 || self.n_vocab < 16 {
-            return;
+            return Ok(());
         }
+        let zero_dc_table = || unsafe {
+            std::slice::from_raw_parts_mut(
+                (self.pb.contents().as_ptr() as *mut u16).add(self.k_dc_rot_off as usize / 2),
+                N_SLOT * NKV * HD,
+            )
+            .fill(0);
+        };
+        zero_dc_table();
         let vlim = self.n_vocab.min(self.tok_embd.rows as usize).min(4096) as u32;
         let cal_toks: Vec<u32> = (0..cal_n)
             .map(|t| if t == 0 { 1.min(vlim - 1) } else { ((t as u32 * 257 + 13) % (vlim - 1)) + 1 })
@@ -1992,12 +2509,16 @@ impl Engine {
 
         let mut mu_rot = vec![0.0f32; N_SLOT * NKV * HD];
         let count = (cal_n - 4) as f32;
-        for _iter in 0..2 {
+        for iter in 0..2 {
             run.reset();
             let cb = self.gpu.cmd();
             self.encode_spans(&cb, &[Span { lane: &tmp_lane, p0: 0, t: cal_n }], false, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            if let Err(err) = crate::metal::wait_completed(&cb, "kv4 dc calibration", iter) {
+                zero_dc_table();
+                self.release_batch();
+                return Err(io::Error::other(format!("kv4 dc calibration pass {iter}: {err}")));
+            }
 
             let swa_buf = tmp_lane.kv_swa.borrow();
             let full_buf = tmp_lane.kv_full.borrow();
@@ -2046,6 +2567,7 @@ impl Engine {
             }
         }
         self.release_batch();
+        Ok(())
     }
     /// the vocabulary as the arena stores it (rounded up to 64)
     pub fn vocab_pad(&self) -> usize {

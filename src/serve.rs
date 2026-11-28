@@ -5280,8 +5280,12 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
         Arc::new(Tokenizer::try_load(&prepared.g).map_err(|e| (1, format!("[inky] could not load {}: {e}", o.model)))?);
     let sp = Specials::try_from_tokenizer(&tk).map_err(|e| (1, format!("[inky] could not load {}: {e}", o.model)))?;
     let spill_store = if let Some(spill_dir) = &o.spill_dir {
-        let store = crate::spill::SpillStore::open_with_mode(spill_dir, o.max_spill_bytes, kv_mode)
-            .map_err(|e| (2, format!("cannot prepare --spill-dir {}: {e}", spill_dir.display())))?;
+        let (store, rotated) =
+            crate::spill::SpillStore::open_or_rotate_stale(spill_dir, o.max_spill_bytes, kv_mode, None)
+                .map_err(|e| (2, format!("cannot prepare --spill-dir {}: {e}", spill_dir.display())))?;
+        if let Some(rot) = rotated {
+            eprintln!("{}", rot.format_warning(spill_dir));
+        }
         let swept = store.stats().orphans_swept;
         eprintln!(
             "[serve] spill dir {} ready (kvb={}, budget {:.2} GiB, swept {} orphan tmp file(s))",
@@ -5380,10 +5384,34 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     if eng.kv4 {
         let kv4_digest = eng.kv4_codec_digest();
         model_fingerprint ^= u64::from_le_bytes(kv4_digest[0..8].try_into().unwrap());
-        if let Some(store) = spill_store.as_mut() {
-            if let Err(e) = store.verify_or_stamp_kv4_digest(kv4_digest) {
-                eprintln!("cannot prepare --spill-dir {}: {e}", store.dir().display());
-                std::process::exit(2);
+        if let Some(mut store) = spill_store.take() {
+            match store.verify_or_stamp_kv4_digest(kv4_digest) {
+                Ok(()) => spill_store = Some(store),
+                Err(crate::spill::SpillError::ModeMismatch { .. }) => {
+                    let dir_path = store.dir().to_path_buf();
+                    drop(store); // release directory lock FD before moving stale cache aside
+                    match crate::spill::SpillStore::open_or_rotate_stale(
+                        &dir_path,
+                        o.max_spill_bytes,
+                        kv_mode,
+                        Some(kv4_digest),
+                    ) {
+                        Ok((fresh, rotated)) => {
+                            if let Some(rot) = rotated {
+                                eprintln!("{}", rot.format_warning(&dir_path));
+                            }
+                            spill_store = Some(fresh);
+                        }
+                        Err(e) => {
+                            eprintln!("cannot prepare --spill-dir {}: {e}", dir_path.display());
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("cannot prepare --spill-dir {}: {e}", store.dir().display());
+                    std::process::exit(2);
+                }
             }
         }
     }

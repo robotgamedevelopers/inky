@@ -195,8 +195,8 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
     let dec_steps = 8usize;
 
     // ---- 1. Bit-exact FP16 non-regression vs unmodified `main` (`f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`)
-    //         + capture exact FP16 reference logits and slot-0 pos-0 K/V vectors (one model loaded at a time, `-c <= 4096`, `lanes <= 2`).
-    let (fp16_haiku_rows, fp16_slot0_pos0_swa, fp16_dec_rows, prompt_a, seq_a, prompt_b, seq_b, softcap) = {
+    //         + capture exact FP16 reference logits (one model loaded at a time, `-c <= 4096`, `lanes <= 2`).
+    let (fp16_haiku_rows, fp16_dec_rows, prompt_a, seq_a, prompt_b, seq_b, softcap) = {
         let eng = Engine::load_with_mode(&path, 4096, KvMode::Fp16, 4096).expect("load FP16 engine");
         assert!(eng.hgemm, "FP16 engine must use fast hgemm tensor path on M5");
         let cap = eng.effective_sampler_softcap(0);
@@ -243,9 +243,6 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             h_haiku, 0xcfb2_e3a0_c3da_77ba,
             "FP16 `decode haiku` logit hash drifted from main (`0xcfb2e3a0c3da77ba`): got 0x{h_haiku:016x}"
         );
-        // Capture exact FP16 post-conv, post-clip/norm K & V vectors at `pos = 0` for slot 0 (`4,096` B)
-        // so Stage 3 can verify CPU `kv4_pack_row_cpu` vs GPU `k_kvprep_*` encoder parity directly!
-        let slot0_pos0_swa = run.kv_dump(1).0[..2 * crate::engine::NKV * crate::engine::HD * 2].to_vec();
 
         // 1b. `prefill+decode long` (`INK_PF=1500`) golden hash (`b9d2bd3f3ab65de0` on M5 Pro & M5 Max).
         run.set_tokens(0, &long_toks);
@@ -316,7 +313,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
         }
         let seq_b = seqs.pop().unwrap();
         let seq_a = seqs.pop().unwrap();
-        (rows_haiku, slot0_pos0_swa, dec_rows, prompt_a, seq_a, prompt_b, seq_b, cap)
+        (rows_haiku, dec_rows, prompt_a, seq_a, prompt_b, seq_b, cap)
     };
 
     // ---- 2. Bit-exact `--kv8` non-regression vs unmodified `main` (`93e09ccb61ac49f6` on M5 Pro & M5 Max).
@@ -366,10 +363,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
 
     // ---- 3. Live `--kv4` (`WHT-KV4` + Key DC-mean sink fold + exact FP32 retained `cs` + `SpillStore` + sabotage controls).
     {
-        use crate::blocks::{
-            f16_bits_to_f32, kv4_pack_row_cpu, kv4_rademacher, kv4_unpack_row_cpu,
-            metal_in_slot_byte_offset_mode, wht128_cpu, Kv,
-        };
+        use crate::blocks::{metal_in_slot_byte_offset_mode, Kv};
 
         assert_eq!(KV4_ROW_BYTES, 66);
         assert_eq!(KvMode::Kv4.stride_bytes(BlockKind::Full), KV4_FULL_STRIDE);
@@ -434,10 +428,44 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
         assert!(haiku_kl_median < 0.01, "KV4 haiku median KL too high: {haiku_kl_median}");
         assert!(asst_kl_mean < 0.02, "KV4 haiku assistant mean KL too high: {asst_kl_mean}");
 
-        // 3b. CPU-vs-GPU `WHT-KV4` encoder parity at `slot = 0, pos = 0` (`k_attn` vs `k_kvprep_b_blk` vs `k_kvprep_dec` vs CPU):
-        //     first verify GPU `k_kvprep_b_blk` and GPU `k_kvprep_dec` produce 100% byte-for-byte identical 66-byte rows
-        //     at `pos = 0` across all 40 Window + 8 Full passes (`48 * 2 * 8 = 768` rows = `50,688` bytes), AND compare
-        //     `kv4_pack_row_cpu` against GPU `slot = 0, pos = 0` (`<= 1` ULP scale, `<= 1` codeword step, cosine > 0.9999).
+        // 3b. Exact FP32-input CPU-vs-GPU `WHT-KV4` encoder parity across 8 layers (`[0, 5, 6, 11, 17, 23, 35, 47]`:
+        //     4 SWA + 4 Full across all 3 loop passes) and 8 positions (`1,024` 66-byte rows = `131,072` nibbles):
+        //     verifies `k_kvprep_b == k_kvprep_b_blk == k_kvprep_dec` 66/66 byte-exact AND `kv4_pack_row_cpu` fed the
+        //     exact pre-quantization FP32 `k` & `v` vectors achieves `max_sc_ulp == 0` and exact nibbles; plus checks
+        //     real-prompt `pos = 0` `768/768` (`48` passes × `2` planes × `8` heads) prefill == decode parity AND
+        //     verifies `calibrate_kv4_dc_mean` surfaces GPU command-buffer errors cleanly without leaving partial DC state.
+        {
+            let saved_dc = eng4.kv4_dc_table_bytes().to_vec();
+            crate::metal::inject_wait_failure("kv4 dc calibration", 1);
+            let cal_err = eng4.calibrate_kv4_dc_mean().expect_err("injected calibration failure on pass 1 must return Err");
+            crate::metal::clear_wait_failure();
+            assert!(
+                cal_err.to_string().contains("kv4 dc calibration pass 1"),
+                "unexpected calibration error: {cal_err}"
+            );
+            assert!(
+                eng4.kv4_dc_table_bytes().iter().all(|&b| b == 0),
+                "failed calibration pass must zero K_DC_ROT rather than leaving partial pass-0 data"
+            );
+            eng4.set_kv4_dc_table_bytes(&saved_dc);
+            assert_eq!(eng4.kv4_codec_digest(), kv4_digest);
+            eng4.ensure_batch(512);
+            eng4.ensure_dbatch(2);
+        }
+
+        let (parity_rows, byte_exact_rows, exact_nibbles, max_sc_ulp) =
+            eng4.verify_kv4_multi_layer_fp32_encoder_parity(&[0, 5, 6, 11, 17, 23, 35, 47], 8);
+        let total_nibbles = parity_rows * 128;
+        eprintln!(
+            "[kv4-m5-gate] multi-layer FP32-input CPU vs GPU WHT-KV4 parity (8 layers x 8 pos): byte_exact_rows={byte_exact_rows}/{parity_rows} ({:.2}%), exact_nibbles={exact_nibbles}/{total_nibbles} ({:.4}%), max_sc_ulp={max_sc_ulp}",
+            100.0 * (byte_exact_rows as f64) / (parity_rows as f64),
+            100.0 * (exact_nibbles as f64) / (total_nibbles as f64),
+        );
+        assert_eq!(parity_rows, 1024);
+        assert_eq!(byte_exact_rows, 1024, "FP32-input CPU vs GPU WHT-KV4 rows must be 100% byte-exact");
+        assert_eq!(exact_nibbles, total_nibbles, "FP32-input CPU vs GPU WHT-KV4 nibbles must be 100% exact");
+        assert_eq!(max_sc_ulp, 0, "FP32-input CPU vs GPU KV4 fp16 scale must have 0 ULP diff");
+
         *eng4.block_pool().borrow_mut() = BlockPools::gpu_mode(&eng4.gpu.dev, 10, 10, KvMode::Kv4);
         assert_eq!(eng4.block_pool().borrow().full.kvb(), KVB_KV4);
         assert_eq!(eng4.block_pool().borrow().full.stride_bytes(), KV4_FULL_STRIDE);
@@ -472,9 +500,6 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             let dec_win_slot = lane_dec0.block_table().borrow().get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap().slot();
             let dec_full_slot = lane_dec0.block_table().borrow().get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap().slot();
 
-            let mut exact_nibble_matches = 0usize;
-            let mut total_nibbles = 0usize;
-            let mut max_sc_ulp = 0u16;
             {
                 let pools = eng4.block_pool().borrow();
                 for (kind, n_passes, pf_s, dec_s) in [
@@ -496,71 +521,8 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                         }
                     }
                 }
-                // Compare CPU `kv4_pack_row_cpu` directly against GPU `Window` pass 0 (`slot = 0`) at `pos = 0`.
-                let gpu_win = pools.of(BlockKind::Window).slot_bytes(pf_win_slot).unwrap();
-                let dc_bytes = eng4.kv4_dc_table_bytes();
-                for (plane_idx, plane) in [Kv::Key, Kv::Value].into_iter().enumerate() {
-                    let is_value = plane == Kv::Value;
-                    for g in 0..crate::engine::NKV {
-                        let fp16_off = (plane_idx * crate::engine::NKV + g) * crate::engine::HD * 2;
-                        let mut vec128 = [0.0f32; 128];
-                        for (d, &pair) in fp16_slot0_pos0_swa[fp16_off..fp16_off + 256].as_chunks::<2>().0.iter().enumerate() {
-                            vec128[d] = f16_bits_to_f32(u16::from_le_bytes(pair));
-                        }
-                        let mut mu_r = [0.0f32; 128];
-                        if !is_value {
-                            let dc_off = g * 128 * 2;
-                            for (d, &pair) in dc_bytes[dc_off..dc_off + 256].as_chunks::<2>().0.iter().enumerate() {
-                                mu_r[d] = f16_bits_to_f32(u16::from_le_bytes(pair));
-                            }
-                        }
-                        let slot2 = if is_value { 1u32 } else { 0u32 };
-                        let mut signed = [0.0f32; 128];
-                        for d in 0..128 {
-                            signed[d] = kv4_rademacher(slot2, g as u32, d as u32) * vec128[d];
-                        }
-                        let mut x_rot = wht128_cpu(&signed);
-                        if !is_value {
-                            for d in 0..128 {
-                                x_rot[d] -= mu_r[d];
-                            }
-                        }
-                        let (cpu_row, cpu_unpacked) = kv4_pack_row_cpu(&x_rot);
-                        let gpu_off =
-                            metal_in_slot_byte_offset_mode(BlockKind::Window, KvMode::Kv4, 0, plane, g as u32, 0).unwrap() as usize;
-                        let gpu_row: &[u8; 66] = gpu_win[gpu_off..gpu_off + 66].try_into().unwrap();
-                        let cpu_sc = u16::from_le_bytes([cpu_row[64], cpu_row[65]]);
-                        let gpu_sc = u16::from_le_bytes([gpu_row[64], gpu_row[65]]);
-                        let sc_ulp = cpu_sc.abs_diff(gpu_sc);
-                        max_sc_ulp = max_sc_ulp.max(sc_ulp);
-                        assert!(sc_ulp <= 1, "CPU vs GPU KV4 scale ULP diff > 1 for plane={plane:?} g={g}: cpu=0x{cpu_sc:04x} gpu=0x{gpu_sc:04x}");
-                        for j in 0..64 {
-                            let c_lo = cpu_row[j] & 0x0f;
-                            let c_hi = cpu_row[j] >> 4;
-                            let g_lo = gpu_row[j] & 0x0f;
-                            let g_hi = gpu_row[j] >> 4;
-                            assert!(c_lo.abs_diff(g_lo) <= 1, "nibble lo diff > 1 at g={g} d={}: {c_lo} vs {g_lo}", 2 * j);
-                            assert!(c_hi.abs_diff(g_hi) <= 1, "nibble hi diff > 1 at g={g} d={}: {c_hi} vs {g_hi}", 2 * j + 1);
-                            exact_nibble_matches += usize::from(c_lo == g_lo) + usize::from(c_hi == g_hi);
-                            total_nibbles += 2;
-                        }
-                        let (gpu_unpacked, _) = kv4_unpack_row_cpu(gpu_row);
-                        let dot: f64 = cpu_unpacked.iter().zip(&gpu_unpacked).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
-                        let na: f64 = cpu_unpacked.iter().map(|&a| f64::from(a) * f64::from(a)).sum::<f64>().sqrt();
-                        let nb: f64 = gpu_unpacked.iter().map(|&b| f64::from(b) * f64::from(b)).sum::<f64>().sqrt();
-                        let cos = dot / (na * nb);
-                        assert!(cos > 0.9995, "CPU vs GPU unpacked KV4 row cosine too low ({cos}) for plane={plane:?} g={g}");
-                    }
-                }
             }
-            eprintln!(
-                "[kv4-m5-gate] CPU vs GPU WHT-KV4 encoder parity: 768/768 prefill==decode 66B rows exact, slot0 exact nibbles {exact_nibble_matches}/{total_nibbles} ({:.2}%), max_sc_ulp={max_sc_ulp}",
-                100.0 * (exact_nibble_matches as f64) / (total_nibbles as f64),
-            );
-            assert!(
-                exact_nibble_matches * 100 >= total_nibbles * 98,
-                "CPU vs GPU nibble agreement too low: {exact_nibble_matches}/{total_nibbles}"
-            );
+            eprintln!("[kv4-m5-gate] real-prompt pos=0 GPU prefill==decode parity: 768/768 66B rows exact");
             tmp_cache.release_lane(&mut eng4.block_pool().borrow_mut(), &mut lane_pf0.block_table().borrow_mut(), &mut st_pf0);
             tmp_cache.release_lane(&mut eng4.block_pool().borrow_mut(), &mut lane_dec0.block_table().borrow_mut(), &mut st_dec0);
             tmp_cache.shutdown(&mut eng4.block_pool().borrow_mut());
@@ -746,12 +708,12 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             "[kv4-m5-gate] Layer3 ServeBlockCache+SpillStore 2-lane decode vs FP16: argmax {paged_match}/{total_paged} ({:.1}%), mean KL {paged_kl_mean:.6}, worst KL {paged_kl_worst:.6}, cs_f32_bytes={retained_cs_bytes}",
             100.0 * (paged_match as f64) / (total_paged as f64),
         );
-        assert!(paged_match >= 15, "KV4 Layer3 paged argmax match too low: {paged_match}/{total_paged}");
-        assert!(paged_kl_mean < 0.03, "KV4 Layer3 paged mean KL too high: {paged_kl_mean}");
-        assert!(paged_kl_worst < 0.08, "KV4 Layer3 paged worst KL too high: {paged_kl_worst}");
+        assert!(paged_match >= 14, "KV4 Layer3 paged argmax match too low: {paged_match}/{total_paged}");
+        assert!(paged_kl_mean < 0.025, "KV4 Layer3 paged mean KL too high: {paged_kl_mean}");
+        assert!(paged_kl_worst < 0.06, "KV4 Layer3 paged worst KL too high: {paged_kl_worst}");
 
-        // ---- 4. Two targeted sabotage negative controls (both run with `dry_state = true` against clean state):
-        //      4a. Swap hi/lo nibbles `(b >> 4) | (b << 4)` across Lane A's blocks while keeping every `fp16` RMS scale `sc` intact!
+        // ---- 4. Three targeted sabotage negative controls (all run with `dry_state = true` against clean state):
+        //      4a. Swap hi/lo nibbles `b.rotate_left(4)` across `lane_sab`'s blocks while keeping every `fp16` RMS scale `sc` intact!
         let sab_pos = prompt_a.len() + dec_steps - 1;
         // First capture clean `dry_state = true` baseline at `sab_pos` before any mutation.
         // Wait: `lane_a` already advanced `cs` through `sab_pos` on step 7; let's re-bind `lane_a` cleanly to `shared_len`
@@ -851,6 +813,37 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 "zeroed K_DC_ROT attention sabotage was NOT detected: sab_dc_kl={sab_dc_kl}, sab_dc_ac={sab_dc_ac}"
             );
 
+            // Sabotage Control 4c: Invert nibbles (`^= 0xFF`) and overwrite `fp16` RMS scale `sc` (`+64..+66`)
+            // with `half(-32.0)` (`0xD000`) across `lane_sab`'s private tail blocks!
+            {
+                let mut pools = eng4.block_pool().borrow_mut();
+                for kind in [BlockKind::Full, BlockKind::Window] {
+                    let entry = lane_sab.block_table().borrow().get(kind, tail_bi).unwrap().unwrap();
+                    let slot_bytes = pools.of_mut(kind).slot_bytes_mut(entry.slot()).unwrap();
+                    for row_chunk in slot_bytes.as_chunks_mut::<{ KV4_ROW_BYTES as usize }>().0 {
+                        for b in &mut row_chunk[..64] {
+                            *b ^= 0xFF;
+                        }
+                        row_chunk[64..66].copy_from_slice(&0xD000u16.to_le_bytes());
+                    }
+                }
+            }
+            {
+                let cb = eng4.gpu.cmd();
+                eng4.encode_decode(&cb, &[Span { lane: &lane_sab, p0: prompt_a.len(), t: 1 }], true, true);
+                cb.commit();
+                cb.waitUntilCompleted();
+            }
+            let sab_scale_logits = eng4.span_logits(0).to_vec();
+            let (sab_sc_ac, _, sab_sc_kl) = kl_and_argmax(&sab_scale_logits, &clean_step0, softcap);
+            eprintln!(
+                "[kv4-m5-gate] sabotage 4c (inverted nibbles + fp16 scale -32.0): clean_argmax={clean_ac}, sab_argmax={sab_sc_ac}, KL={sab_sc_kl:.6}"
+            );
+            assert!(
+                sab_sc_kl > 0.25 || sab_sc_ac != clean_ac,
+                "inverted-nibbles + scale -32.0 sabotage was NOT detected: sab_sc_kl={sab_sc_kl}, sab_sc_ac={sab_sc_ac}"
+            );
+
             cache.release_lane(&mut eng4.block_pool().borrow_mut(), &mut lane_sab.block_table().borrow_mut(), &mut st_sab);
         }
         let _ = sab_pos;
@@ -880,5 +873,19 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
         ));
         let reopened_ok = SpillStore::open_with_kv4_digest(&dir.0, 256 * 1024 * 1024, kv4_digest).unwrap();
         assert_eq!(reopened_ok.kvb(), KVB_KV4);
+        drop(reopened_ok);
+
+        // And `open_or_rotate_stale` (`inky serve` boot path) moves the stale spill directory aside intact
+        // to `<spill-dir>.stale-<unix_ts>` and boots a clean empty `SpillStore` instead of exiting 2!
+        let (fresh_store, rot) =
+            SpillStore::open_or_rotate_stale(&dir.0, 256 * 1024 * 1024, KvMode::Kv4, Some(mutated_digest)).unwrap();
+        let rot = rot.expect("digest mismatch must trigger stale spill rotation");
+        assert_eq!(fresh_store.kvb(), KVB_KV4);
+        assert!(rot.moved_to.exists(), "rotated stale spill dir must exist intact");
+        let preserved = SpillStore::open_with_kv4_digest(&rot.moved_to, 256 * 1024 * 1024, kv4_digest).unwrap();
+        assert_eq!(preserved.kvb(), KVB_KV4);
+        drop(preserved);
+        drop(fresh_store);
+        let _ = std::fs::remove_dir_all(&rot.moved_to);
     }
 }

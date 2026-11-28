@@ -126,6 +126,27 @@ fn encode_header(
     header
 }
 
+/// Receipt returned when [`SpillStore::open_or_rotate_stale`] moves an incompatible derived
+/// `--spill-dir` aside intact (`<spill-dir>.stale-<unix_ts>[-N]`) and initializes a fresh cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleSpillRotation {
+    pub moved_to: PathBuf,
+    pub old_mode_desc: String,
+    pub new_mode_desc: String,
+}
+
+impl StaleSpillRotation {
+    pub fn format_warning(&self, spill_dir: &Path) -> String {
+        format!(
+            "[serve] WARNING: --spill-dir {} stale cache mismatch (found {}, expected {}); moved existing spill directory aside intact to {} and initialized a fresh empty spill cache",
+            spill_dir.display(),
+            self.old_mode_desc,
+            self.new_mode_desc,
+            self.moved_to.display(),
+        )
+    }
+}
+
 impl SpillStore {
     /// Prepare `--spill-dir` (mode `0700` on Unix), sweep orphan `.tmp.*` files,
     /// index surviving `.blk` files, and enforce `max_bytes` via LRU disk GC (default fp16 `kvb = 2`).
@@ -160,6 +181,162 @@ impl SpillStore {
         let mut store = Self::open_with_mode(dir, max_bytes, crate::blocks::KvMode::Kv4)?;
         store.verify_or_stamp_kv4_digest(kv4_digest)?;
         Ok(store)
+    }
+
+    /// Open `--spill-dir` for `inky serve`; if an existing derived cache directory was written
+    /// under a different KV mode or KV4 `K_DC_ROT`/shader digest (`SpillError::ModeMismatch`),
+    /// never delete it — atomically `fs::rename` it aside to `<spill-dir>.stale-<unix_ts>[-N]`
+    /// and initialize a fresh empty [`SpillStore`] at `dir`.
+    pub fn open_or_rotate_stale(
+        dir: impl AsRef<Path>,
+        max_bytes: u64,
+        mode: crate::blocks::KvMode,
+        kv4_digest: Option<[u8; 32]>,
+    ) -> Result<(Self, Option<StaleSpillRotation>), SpillError> {
+        let unix_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self::open_or_rotate_stale_at(dir, max_bytes, mode, kv4_digest, unix_ts)
+    }
+
+    pub fn open_or_rotate_stale_at(
+        dir: impl AsRef<Path>,
+        max_bytes: u64,
+        mode: crate::blocks::KvMode,
+        kv4_digest: Option<[u8; 32]>,
+        unix_ts: u64,
+    ) -> Result<(Self, Option<StaleSpillRotation>), SpillError> {
+        let dir_path = dir.as_ref();
+        let new_mode_desc = Self::describe_requested_mode(mode, kv4_digest);
+        let rotate_and_reopen = |found_kvb: u32| -> Result<(Self, Option<StaleSpillRotation>), SpillError> {
+            let old_mode_desc = Self::describe_existing_spill_dir(dir_path, found_kvb);
+            let moved_to = Self::rotate_stale_spill_dir(dir_path, unix_ts)?;
+            let fresh = match kv4_digest {
+                Some(d) => Self::open_with_kv4_digest(dir_path, max_bytes, d)?,
+                None => Self::open_with_mode(dir_path, max_bytes, mode)?,
+            };
+            Ok((
+                fresh,
+                Some(StaleSpillRotation { moved_to, old_mode_desc, new_mode_desc: new_mode_desc.clone() }),
+            ))
+        };
+
+        match Self::open_with_mode(dir_path, max_bytes, mode) {
+            Ok(mut store) => {
+                if let Some(d) = kv4_digest {
+                    match store.verify_or_stamp_kv4_digest(d) {
+                        Ok(()) => Ok((store, None)),
+                        Err(SpillError::ModeMismatch { found, .. }) => {
+                            drop(store); // release directory lock FD before moving directory aside
+                            rotate_and_reopen(found)
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok((store, None))
+                }
+            }
+            Err(SpillError::ModeMismatch { found, .. }) => rotate_and_reopen(found),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn describe_kvb_tag(kvb: u32) -> String {
+        match kvb {
+            2 => "kvb=2 (fp16)".into(),
+            1 => "kvb=1 (kv8)".into(),
+            k if k == crate::blocks::KVB_KV4 => format!("kvb={k} (kv4)"),
+            other => format!("kvb={other}"),
+        }
+    }
+
+    fn describe_requested_mode(mode: crate::blocks::KvMode, kv4_digest: Option<[u8; 32]>) -> String {
+        match (mode, kv4_digest) {
+            (crate::blocks::KvMode::Kv4, Some(d)) => {
+                format!("kvb={} (kv4-wht-v1 sha256={})", crate::blocks::KVB_KV4, Self::format_hex32(&d))
+            }
+            (m, _) => Self::describe_kvb_tag(m.kvb_tag()),
+        }
+    }
+
+    fn describe_existing_spill_dir(dir: &Path, fallback_found_kvb: u32) -> String {
+        let marker = dir.join(SPILL_KV4_MARKER_FILENAME);
+        if let Ok(meta) = fs::symlink_metadata(&marker) {
+            if meta.file_type().is_file() && meta.len() <= 256 {
+                if let Ok(raw) = fs::read(&marker) {
+                    if let Ok(s) = std::str::from_utf8(&raw) {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            return format!("kvb={} ({t})", crate::blocks::KVB_KV4);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(idx_kvb) = Self::peek_index_kvb(&dir.join(SPILL_INDEX_FILENAME)) {
+            return Self::describe_kvb_tag(idx_kvb);
+        }
+        if let Ok(rd) = fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if let Some(name) = entry.file_name().to_str() {
+                    if SpillKey::parse_blk_filename(name).is_some() {
+                        if let Some(blk_kvb) = Self::peek_blk_kvb(&path) {
+                            return Self::describe_kvb_tag(blk_kvb);
+                        }
+                    }
+                }
+            }
+        }
+        Self::describe_kvb_tag(fallback_found_kvb)
+    }
+
+    fn rotate_stale_spill_dir(dir: &Path, unix_ts: u64) -> Result<PathBuf, SpillError> {
+        let clean: PathBuf = dir.components().collect();
+        let Some(parent) = clean.parent() else {
+            return Err(SpillError::InvalidDir(format!("cannot rotate root path {}", dir.display())));
+        };
+        let parent_dir = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        let Some(base_os) = clean.file_name() else {
+            return Err(SpillError::InvalidDir(format!("cannot rotate {}", dir.display())));
+        };
+        let base = base_os.to_string_lossy();
+        let meta = fs::symlink_metadata(&clean)?;
+        if !meta.file_type().is_dir() {
+            return Err(SpillError::InvalidDir(format!(
+                "--spill-dir {} is not a regular directory",
+                dir.display()
+            )));
+        }
+        for attempt in 0u64..10_000 {
+            let cand_name = if attempt == 0 {
+                format!("{base}.stale-{unix_ts}")
+            } else {
+                format!("{base}.stale-{unix_ts}-{attempt}")
+            };
+            let cand_path = parent_dir.join(cand_name);
+            if fs::symlink_metadata(&cand_path).is_ok() {
+                continue;
+            }
+            match fs::rename(&clean, &cand_path) {
+                Ok(()) => {
+                    let _ = fsync_dir(parent_dir);
+                    return Ok(cand_path);
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        || e.kind() == io::ErrorKind::DirectoryNotEmpty =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(SpillError::Io(e)),
+            }
+        }
+        Err(SpillError::InvalidDir(format!(
+            "exhausted stale rotation names for {}",
+            dir.display()
+        )))
     }
 
     fn open_inner(dir: impl AsRef<Path>, max_bytes: u64, kvb: u32) -> Result<Self, SpillError> {

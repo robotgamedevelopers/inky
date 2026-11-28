@@ -1307,3 +1307,97 @@ fn kv4_spill_directory_refuses_mismatched_modes_and_dc_table_digests_cleanly() {
         Err(SpillError::ModeMismatch { expected, found: 2 }) if expected == KVB_KV4
     ));
 }
+
+#[test]
+fn serve_stale_spill_rotation_moves_dir_aside_intact_handles_collisions_logs_and_boots_clean() {
+    use crate::blocks::{KvMode, KV4_FULL_STRIDE, KVB_KV4};
+
+    let scratch = ScratchTestDir::new("serve-stale-spill-rotate");
+    let spill_dir = scratch.path().join("cache-spill");
+
+    let mut d1 = Sha256::new();
+    d1.update(b"old-dc-calibration");
+    let old_digest = d1.finalize();
+
+    let mut d2 = Sha256::new();
+    d2.update(b"new-dc-calibration");
+    let new_digest = d2.finalize();
+
+    // 1. Populate `--spill-dir` in `--kv4` mode with `old_digest`, a `.blk` file, and a sentinel file.
+    let k_full = SpillKey::full(7);
+    let old_payload = deterministic_kv(k_full, KV4_FULL_STRIDE as usize);
+    {
+        let mut store =
+            SpillStore::open_with_kv4_digest(&spill_dir, 64 * 1024 * 1024, old_digest).unwrap();
+        store.write_block(k_full, 1, &old_payload, None, &HashSet::new()).unwrap();
+        fs::write(spill_dir.join("namespace.salt"), b"preserve-me").unwrap();
+    }
+
+    // Pre-create `<spill-dir>.stale-1700000000` with a sentinel file to prove collision handling
+    // never overwrites or deletes an existing `.stale-*` backup!
+    let colliding_stale = scratch.path().join("cache-spill.stale-1700000000");
+    fs::create_dir_all(&colliding_stale).unwrap();
+    fs::write(colliding_stale.join("prior-backup.txt"), b"untouched").unwrap();
+
+    // 2. Simulate `inky serve` startup when `K_DC_ROT` / shader digest changed (`old_digest` -> `new_digest`):
+    //    first `open_with_mode(..., KvMode::Kv4)` (pre-engine), then `verify_or_stamp_kv4_digest(new_digest)`
+    //    hits `ModeMismatch`, drops lock, and `open_or_rotate_stale_at` moves the stale dir to `.stale-1700000000-1`!
+    let rotated = {
+        let mut pre_store = SpillStore::open_with_mode(&spill_dir, 64 * 1024 * 1024, KvMode::Kv4).unwrap();
+        assert!(matches!(
+            pre_store.verify_or_stamp_kv4_digest(new_digest),
+            Err(SpillError::ModeMismatch { .. })
+        ));
+        drop(pre_store);
+        let (fresh_store, rot) = SpillStore::open_or_rotate_stale_at(
+            &spill_dir,
+            64 * 1024 * 1024,
+            KvMode::Kv4,
+            Some(new_digest),
+            1_700_000_000,
+        )
+        .expect("rotate stale KV4 digest spill dir cleanly");
+        assert_eq!(fresh_store.kvb(), KVB_KV4);
+        assert_eq!(fresh_store.entry_count(), 0, "freshly rotated SpillStore must start empty");
+        assert_eq!(fresh_store.used_bytes(), 0);
+        rot.expect("expected StaleSpillRotation receipt")
+    };
+
+    let expected_stale = scratch.path().join("cache-spill.stale-1700000000-1");
+    assert_eq!(rotated.moved_to, expected_stale);
+    let warn_line = rotated.format_warning(&spill_dir);
+    assert!(warn_line.contains("[serve] WARNING:"), "{warn_line}");
+    assert!(warn_line.contains("sha256="), "warning must report old and new digests: {warn_line}");
+    assert!(warn_line.contains(&expected_stale.display().to_string()), "{warn_line}");
+
+    // Verify the pre-existing colliding backup was untouched AND all files inside `.stale-1700000000-1` are intact!
+    assert_eq!(fs::read(colliding_stale.join("prior-backup.txt")).unwrap(), b"untouched");
+    assert_eq!(fs::read(expected_stale.join("namespace.salt")).unwrap(), b"preserve-me");
+    assert!(expected_stale.join(SPILL_KV4_MARKER_FILENAME).is_file());
+    {
+        let mut moved_store =
+            SpillStore::open_with_kv4_digest(&expected_stale, 64 * 1024 * 1024, old_digest).unwrap();
+        match moved_store.read_block(k_full, Some(KV4_FULL_STRIDE as usize)) {
+            ReadOutcome::Hit(blk) => assert_eq!(blk.kv_bytes, old_payload),
+            other => panic!("expected intact old KV4 block inside moved-aside dir, got {other:?}"),
+        }
+    }
+
+    // 3. Switching modes (`--kv4` -> `--kv8`) also rotates cleanly into `.stale-1700000001` and boots an empty `--kv8` cache!
+    {
+        let (kv8_store, rot_kv8) = SpillStore::open_or_rotate_stale_at(
+            &spill_dir,
+            64 * 1024 * 1024,
+            KvMode::Kv8,
+            None,
+            1_700_000_001,
+        )
+        .expect("rotate KV4 -> KV8 spill dir cleanly");
+        assert_eq!(kv8_store.kvb(), 1);
+        assert_eq!(kv8_store.entry_count(), 0);
+        let rot_kv8 = rot_kv8.expect("expected KV4 -> KV8 rotation receipt");
+        let warn_kv8 = rot_kv8.format_warning(&spill_dir);
+        assert!(warn_kv8.contains("kvb=66") && warn_kv8.contains("kvb=1 (kv8)"), "{warn_kv8}");
+        assert!(scratch.path().join("cache-spill.stale-1700000001").join(SPILL_KV4_MARKER_FILENAME).is_file());
+    }
+}

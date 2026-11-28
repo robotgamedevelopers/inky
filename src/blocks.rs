@@ -887,16 +887,22 @@ pub fn f16_bits_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// Triple32 bijective Rademacher hash constants shared between Rust (`kv4_rademacher`) and Metal (`src/kernels.metal`).
+pub const KV4_RAD_SEED: u32 = 0x9E37_79B9;
+pub const KV4_RAD_MUL1: u32 = 0x21F0_AAAD;
+pub const KV4_RAD_MUL2: u32 = 0x735A_2D97;
+pub const KV4_INV_SQRT_128: f32 = 0.088_388_346;
+
 /// Collision-free bijective Rademacher sign (`±1.0`) for `(slot2, g, d)` matching `kv4_rademacher` in Metal.
 /// Maps `(slot2, g, d)` injectively onto `(slot2 * 8 + g) * 128 + d` and mixes via the Triple32 bijection.
 #[inline]
 pub fn kv4_rademacher(slot2: u32, g: u32, d: u32) -> f32 {
     let idx = (slot2.wrapping_mul(8).wrapping_add(g)).wrapping_mul(128).wrapping_add(d);
-    let mut h = idx ^ 0x9E37_79B9;
+    let mut h = idx ^ KV4_RAD_SEED;
     h ^= h >> 16;
-    h = h.wrapping_mul(0x21F0_AAAD);
+    h = h.wrapping_mul(KV4_RAD_MUL1);
     h ^= h >> 15;
-    h = h.wrapping_mul(0x735A_2D97);
+    h = h.wrapping_mul(KV4_RAD_MUL2);
     h ^= h >> 15;
     if (h >> 31) != 0 { -1.0 } else { 1.0 }
 }
@@ -916,9 +922,8 @@ pub fn wht128_cpu(x: &[f32; HD]) -> [f32; HD] {
         }
         len *= 2;
     }
-    const INV_SQRT_128: f32 = 0.088_388_35;
     for elem in &mut v {
-        *elem *= INV_SQRT_128;
+        *elem *= KV4_INV_SQRT_128;
     }
     v
 }
@@ -942,12 +947,34 @@ pub fn kv4_lm4_idx_cpu(z: f32) -> u8 {
     idx as u8
 }
 
+/// Exact SIMD-butterfly 128-element sum matching `simd_shuffle_xor(..., 1..16)` + `(sh[0]+sh[1]) + (sh[2]+sh[3])` in Metal.
+#[inline]
+pub fn kv4_butterfly_sum128_cpu(vals: &[f32; HD]) -> f32 {
+    let mut sg_sums = [0.0f32; 4];
+    for sg in 0..4 {
+        let mut lane_vals = [0.0f32; 32];
+        lane_vals.copy_from_slice(&vals[sg * 32..(sg + 1) * 32]);
+        for xor_mask in [1usize, 2, 4, 8, 16] {
+            let prev = lane_vals;
+            for lane in 0..32 {
+                lane_vals[lane] = prev[lane] + prev[lane ^ xor_mask];
+            }
+        }
+        sg_sums[sg] = lane_vals[0];
+    }
+    (sg_sums[0] + sg_sums[1]) + (sg_sums[2] + sg_sums[3])
+}
+
 /// CPU reference encoder for one 128-dim rotated row -> `(packed_66_bytes, dequantized_128_floats)`,
-/// handling zero/non-finite rows identically to Metal `kv4_pack_row_unscaled`.
+/// matching Metal `kv4_pack_row_unscaled` (`#pragma clang fp contract(off) reassociate(off)`).
 pub fn kv4_pack_row_cpu(x_rot: &[f32; HD]) -> ([u8; KV4_ROW_BYTES as usize], [f32; HD]) {
     let mut out = [0u8; KV4_ROW_BYTES as usize];
     let mut deq = [0.0f32; HD];
-    let sq: f32 = x_rot.iter().map(|&v| v * v).sum();
+    let mut sq_terms = [0.0f32; HD];
+    for d in 0..HD {
+        sq_terms[d] = x_rot[d] * x_rot[d];
+    }
+    let sq = kv4_butterfly_sum128_cpu(&sq_terms);
     let rms = (sq * (1.0 / 128.0)).sqrt();
     let sc_h = if rms.is_finite() && rms > 0.0 { f32_to_f16_bits(rms) } else { 0u16 };
     let sc = f16_bits_to_f32(sc_h);
@@ -967,6 +994,168 @@ pub fn kv4_pack_row_cpu(x_rot: &[f32; HD]) -> ([u8; KV4_ROW_BYTES as usize], [f3
         out[64..66].copy_from_slice(&0u16.to_le_bytes());
     }
     (out, deq)
+}
+
+/// Parsed KV4 codec constants & pragma invariants extracted directly from `src/kernels.metal` and `src/prefill.metal`.
+#[cfg(not(standalone_blocks))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetalKv4CodecConstants {
+    pub lm4_val: [f32; 16],
+    pub lm4_thr: [f32; 15],
+    pub rad_seed: u32,
+    pub rad_mul1: u32,
+    pub rad_mul2: u32,
+    pub rad_shifts: [u32; 4],
+    pub wht_scale: f32,
+}
+
+#[cfg(not(standalone_blocks))]
+pub fn parse_metal_kv4_codec_constants(
+    kernels_src: &str,
+    prefill_src: &str,
+) -> Result<MetalKv4CodecConstants, String> {
+    fn extract_float_array<const N: usize>(src: &str, decl_prefix: &str) -> Result<[f32; N], String> {
+        let start = src.find(decl_prefix).ok_or_else(|| format!("missing `{decl_prefix}` in kernels.metal"))?;
+        let after = &src[start + decl_prefix.len()..];
+        let open = after.find('{').ok_or_else(|| format!("missing `{{` for `{decl_prefix}`"))?;
+        let close = after[open + 1..]
+            .find("};")
+            .ok_or_else(|| format!("missing `}};` for `{decl_prefix}`"))?;
+        let body = &after[open + 1..open + 1 + close];
+        let mut vals = Vec::with_capacity(N);
+        for tok in body.split(',') {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let num = t.strip_suffix('f').unwrap_or(t);
+            let parsed = num
+                .parse::<f32>()
+                .map_err(|e| format!("invalid float `{t}` in `{decl_prefix}`: {e}"))?;
+            vals.push(parsed);
+        }
+        if vals.len() != N {
+            return Err(format!("expected {N} floats in `{decl_prefix}`, found {}", vals.len()));
+        }
+        vals.try_into().map_err(|_| format!("length mismatch in `{decl_prefix}`"))
+    }
+
+    fn parse_hex_u32(s: &str, ctx: &str) -> Result<u32, String> {
+        let t = s.trim().trim_end_matches('u').trim_end_matches('U');
+        let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).ok_or_else(|| format!("missing hex in {ctx}: `{s}`"))?;
+        u32::from_str_radix(hex, 16).map_err(|e| format!("bad hex in {ctx} (`{s}`): {e}"))
+    }
+
+    let kv4_start = kernels_src.find("#ifdef KV4").ok_or("missing `#ifdef KV4` in kernels.metal")?;
+    let kv4_end = kernels_src[kv4_start..]
+        .find("#elif defined(KV8)")
+        .map(|i| kv4_start + i)
+        .ok_or("missing `#elif defined(KV8)` closing `#ifdef KV4` block in kernels.metal")?;
+    let kv4_block = &kernels_src[kv4_start..kv4_end];
+
+    let pragma_off = kv4_block
+        .find("#pragma clang fp contract(off) reassociate(off)")
+        .ok_or("missing `#pragma clang fp contract(off) reassociate(off)` inside `#ifdef KV4` in kernels.metal")?;
+    let wht_pos = kv4_block.find("inline float wht128_tg(").ok_or("missing `wht128_tg` in `#ifdef KV4`")?;
+    let pack_pos = kv4_block
+        .find("inline float kv4_pack_row_unscaled(")
+        .ok_or("missing `kv4_pack_row_unscaled` in `#ifdef KV4`")?;
+    let pragma_fast = kv4_block
+        .find("#pragma clang fp contract(fast) reassociate(on)")
+        .ok_or("missing `#pragma clang fp contract(fast) reassociate(on)` closing `#ifdef KV4` helpers in kernels.metal")?;
+    if !(pragma_off < wht_pos && wht_pos < pack_pos && pack_pos < pragma_fast) {
+        return Err("KV4 helpers in kernels.metal must sit strictly inside `#pragma clang fp contract(off) reassociate(off)`".into());
+    }
+
+    let lm4_val = extract_float_array::<16>(kv4_block, "constant float LM4_VAL[16]")?;
+    let lm4_thr = extract_float_array::<15>(kv4_block, "constant float LM4_THR[15]")?;
+    for (i, (&got, &exp)) in lm4_val.iter().zip(&KV4_LM4_VAL).enumerate() {
+        if got.to_bits() != exp.to_bits() {
+            return Err(format!("LM4_VAL[{i}] mismatch: metal={got} (0x{:08x}) vs rust={exp} (0x{:08x})", got.to_bits(), exp.to_bits()));
+        }
+    }
+    for (i, (&got, &exp)) in lm4_thr.iter().zip(&KV4_LM4_THR).enumerate() {
+        if got.to_bits() != exp.to_bits() {
+            return Err(format!("LM4_THR[{i}] mismatch: metal={got} (0x{:08x}) vs rust={exp} (0x{:08x})", got.to_bits(), exp.to_bits()));
+        }
+    }
+
+    let rad_fn_pos = kv4_block.find("inline float kv4_rademacher(").ok_or("missing `kv4_rademacher` in kernels.metal")?;
+    let rad_after = &kv4_block[rad_fn_pos..];
+    let rad_close = rad_after.find('}').ok_or("unclosed `kv4_rademacher`")?;
+    let rad_body = &rad_after[..rad_close];
+    if !rad_body.contains("(slot2 * 8u + g) * 128u + uint(d)") {
+        return Err("kv4_rademacher missing collision-free bijective `(slot2 * 8u + g) * 128u + uint(d)` index".into());
+    }
+    let extract_after = |needle: &str, end_ch: char| -> Result<&str, String> {
+        let p = rad_body.find(needle).ok_or_else(|| format!("missing `{needle}` in kv4_rademacher"))? + needle.len();
+        let e = rad_body[p..].find(end_ch).ok_or_else(|| format!("missing `{end_ch}` after `{needle}`"))?;
+        Ok(rad_body[p..p + e].trim())
+    };
+    let rad_seed = parse_hex_u32(extract_after("uint h = idx ^", ';')?, "rad_seed")?;
+    let mut shifts = Vec::new();
+    let mut muls = Vec::new();
+    for stmt in rad_body.split(';') {
+        let s = stmt.trim();
+        if let Some(rest) = s.strip_prefix("h ^= h >>") {
+            let sh = rest.trim().trim_end_matches('u').parse::<u32>().map_err(|e| format!("bad shift `{rest}`: {e}"))?;
+            shifts.push(sh);
+        } else if let Some(rest) = s.strip_prefix("h *=") {
+            muls.push(parse_hex_u32(rest, "rad_mul")?);
+        }
+    }
+    if muls.len() != 2 || shifts.len() != 3 {
+        return Err(format!("expected 2 multiplies and 3 xorshifts in kv4_rademacher, got muls={muls:?} shifts={shifts:?}"));
+    }
+    let sign_shift = extract_after("return (h >>", ')')?
+        .trim_end_matches('u')
+        .parse::<u32>()
+        .map_err(|e| format!("bad MSB sign shift in kv4_rademacher: {e}"))?;
+    let rad_shifts = [shifts[0], shifts[1], shifts[2], sign_shift];
+    if rad_seed != KV4_RAD_SEED || muls[0] != KV4_RAD_MUL1 || muls[1] != KV4_RAD_MUL2 || rad_shifts != [16, 15, 15, 31] {
+        return Err(format!(
+            "kv4_rademacher constants mismatch: seed=0x{rad_seed:08x} muls={muls:08x?} shifts={rad_shifts:?}"
+        ));
+    }
+
+    let wht_body_after = &kv4_block[wht_pos..pack_pos];
+    let scale_pos = wht_body_after.find("return r *").ok_or("missing `return r * <scale>;` in wht128_tg")? + "return r *".len();
+    let scale_end = wht_body_after[scale_pos..].find(';').ok_or("missing `;` in wht128_tg return")?;
+    let scale_str = wht_body_after[scale_pos..scale_pos + scale_end].trim().trim_end_matches('f');
+    let wht_scale = scale_str.parse::<f32>().map_err(|e| format!("bad wht128_tg scale `{scale_str}`: {e}"))?;
+    if wht_scale.to_bits() != KV4_INV_SQRT_128.to_bits() {
+        return Err(format!("wht128_tg scale mismatch: {wht_scale} vs {KV4_INV_SQRT_128}"));
+    }
+
+    // Verify `prefill.metal` reuses `kernels.metal`'s definitions without shadowing them, and wraps both
+    // `k_kvprep_b` and `k_kvprep_b_blk` in `#pragma clang fp contract(off) reassociate(off)`.
+    for forbidden in ["LM4_VAL[", "LM4_THR[", "inline float kv4_rademacher("] {
+        if prefill_src.contains(forbidden) {
+            return Err(format!("prefill.metal must not shadow `{forbidden}` from kernels.metal"));
+        }
+    }
+    for kernel_decl in ["kernel void k_kvprep_b(", "kernel void k_kvprep_b_blk("] {
+        let kpos = prefill_src.find(kernel_decl).ok_or_else(|| format!("missing `{kernel_decl}` in prefill.metal"))?;
+        let prefix = &prefill_src[kpos.saturating_sub(120)..kpos];
+        if !prefix.contains("#pragma clang fp contract(off) reassociate(off)") {
+            return Err(format!("`{kernel_decl}` in prefill.metal must be preceded by `#pragma clang fp contract(off) reassociate(off)`"));
+        }
+    }
+    if prefill_src.matches("kv4_rademacher(slot * 2u, g, tid)").count() < 2
+        || prefill_src.matches("kv4_pack_row(k_rot, tid, sg, lane, wht_sh,").count() < 2
+    {
+        return Err("prefill.metal missing expected `kv4_rademacher` / `kv4_pack_row` call sites".into());
+    }
+
+    Ok(MetalKv4CodecConstants {
+        lm4_val,
+        lm4_thr,
+        rad_seed,
+        rad_mul1: muls[0],
+        rad_mul2: muls[1],
+        rad_shifts,
+        wht_scale,
+    })
 }
 
 /// CPU reference decoder for one 66-byte `kv4_row` -> `(dequantized_128_floats, fp16_rms_scale)`.
@@ -3353,5 +3542,48 @@ mod tests {
         let (nan_packed, nan_deq) = kv4_pack_row_cpu(&nan_in);
         assert_eq!(&nan_packed[64..66], &[0u8, 0u8]);
         assert_eq!(nan_deq, [0.0f32; HD]);
+    }
+
+    #[cfg(not(standalone_blocks))]
+    #[test]
+    fn kv4_metal_codec_tables_rademacher_constants_and_fp_pragmas_match_rust_bit_for_bit() {
+        let kernels_src = include_str!("kernels.metal");
+        let prefill_src = include_str!("prefill.metal");
+        let parsed = parse_metal_kv4_codec_constants(kernels_src, prefill_src)
+            .expect("Metal KV4 codec constants & pragmas must match Rust reference bit-for-bit");
+        assert_eq!(parsed.lm4_val, KV4_LM4_VAL);
+        assert_eq!(parsed.lm4_thr, KV4_LM4_THR);
+        assert_eq!(parsed.rad_seed, KV4_RAD_SEED);
+        assert_eq!(parsed.rad_mul1, KV4_RAD_MUL1);
+        assert_eq!(parsed.rad_mul2, KV4_RAD_MUL2);
+        assert_eq!(parsed.rad_shifts, [16, 15, 15, 31]);
+        assert_eq!(parsed.wht_scale.to_bits(), KV4_INV_SQRT_128.to_bits());
+
+        // Planted mutations in `LM4_THR`, `LM4_VAL`, Triple32 constants, or `#pragma clang fp` MUST fail closed!
+        assert!(parse_metal_kv4_codec_constants(
+            &kernels_src.replacen("0.7995498f", "0.7995499f", 1),
+            prefill_src,
+        )
+        .is_err());
+        assert!(parse_metal_kv4_codec_constants(
+            &kernels_src.replacen("-2.7325896f", "-2.7325890f", 1),
+            prefill_src,
+        )
+        .is_err());
+        assert!(parse_metal_kv4_codec_constants(
+            &kernels_src.replacen("0x21F0AAADu", "0x21F0AAACu", 1),
+            prefill_src,
+        )
+        .is_err());
+        assert!(parse_metal_kv4_codec_constants(
+            &kernels_src.replacen("return (h >> 31)", "return (h >> 30)", 1),
+            prefill_src,
+        )
+        .is_err());
+        assert!(parse_metal_kv4_codec_constants(
+            &kernels_src.replacen("#pragma clang fp contract(off) reassociate(off)", "// removed pragma", 1),
+            prefill_src,
+        )
+        .is_err());
     }
 }
