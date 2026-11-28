@@ -254,6 +254,11 @@ check VerifyRollback VerifyRollback
 check VerifyOffByOneCs VerifyRollback ConvMatchesSequential
 check VerifyKeepRejectedKv VerifyRollback RejectedTailRestored
 check VerifySealRejected VerifyRollback NoRejectedSeal
+check GrammarSplice GrammarSplice
+check GrammarSpliceBlind GrammarSplice Matches
+check GrammarSpliceNoRng GrammarSplice Matches
+check GrammarSpliceStale GrammarSplice Matches
+check GrammarSpliceTrace GrammarSpliceTrace
 check KvDiskTier KvDiskTier
 check KvDiskNoOverlap KvDiskTier SplitBoundaryAligned
 check KvDiskStagingRace KvDiskTier StagingHalfSafe
