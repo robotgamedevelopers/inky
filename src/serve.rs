@@ -1270,6 +1270,13 @@ fn scheduler(
     let mut tick_seq = nlanes as u64;
     let mut queue: VecDeque<QueuedJob> = VecDeque::new();
     let stop = [tk.eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool];
+    // INK_CB_CHUNK=<layers>: commit decode steps every that many layers (Engine::encode_decode_chunked); 0 or unset: off.
+    let cb_chunk: usize = std::env::var("INK_CB_CHUNK").map_or(0, |v| {
+        v.parse().unwrap_or_else(|_| {
+            eprintln!("[inky] INK_CB_CHUNK={v:?} is not a layer count");
+            std::process::exit(2);
+        })
+    });
     let vocab_bytes = crate::json_grammar::VocabBytes::from_tokenizer(tk);
     let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS);
     let (context, window_slots) = {
@@ -2528,7 +2535,7 @@ fn scheduler(
                         live_dec.iter().filter_map(|&i| Some(lanes[i].job.as_ref()?.job.loopcd_omega)).collect();
                     let began = Instant::now();
                     let cb = eng.gpu.cmd();
-                    eng.encode_decode_with_omegas(&cb, &spans, true, false, &omegas);
+                    eng.encode_decode_chunked(&cb, &spans, &omegas, cb_chunk);
                     let gumbels: Vec<crate::engine::GumbelSpan<'_>> = live_dec
                         .iter()
                         .enumerate()
@@ -2555,7 +2562,9 @@ fn scheduler(
                     let waiting_cancelled =
                         overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
                     if let Err(e) = wait_committed_step_bounded(&cb, "decode", health.gpu_step_timeout(), Some(&health))
+                        .and_then(|()| eng.finish_decode_chunks().map(drop))
                     {
+                        eng.discard_decode_chunks();
                         fail_step(eng, &mut cache, &mut lanes, live_dec.iter().copied(), e, metrics, &mut tick_seq);
                         let _ = planner.complete_step();
                         for i in live_dec {

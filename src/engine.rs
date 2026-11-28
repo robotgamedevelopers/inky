@@ -1302,6 +1302,19 @@ struct TopkCandArgs {
     out_off: u32,
     pad: [u32; 3],
 }
+/// A chunked decode step succeeds only if every chunk completed: a later chunk, and the caller's buffer, still run
+/// after an earlier one faults, so the last buffer's status alone would hide it (ChunkedCommit.tla, Bug = "lastonly").
+fn chunk_statuses(
+    chunks: impl ExactSizeIterator<Item = (objc2_metal::MTLCommandBufferStatus, Option<String>)>,
+) -> Result<(), String> {
+    let n = chunks.len();
+    for (i, (status, err)) in chunks.enumerate() {
+        if status != objc2_metal::MTLCommandBufferStatus::Completed {
+            return Err(format!("decode chunk {} of {n} did not complete ({status:?}): {}", i + 1, err.unwrap_or_default()));
+        }
+    }
+    Ok(())
+}
 /// `k_topk_cand1` logits per threadgroup and `TK_ROW`, the u32 stride of one sorted candidate list.
 const TOPK_CHUNK: usize = 2048;
 const TOPK_ROW: usize = 132;
@@ -1628,6 +1641,11 @@ pub struct Engine {
     blocked_slab: Rc<RefCell<BlockedSlab>>,
     /// Maximum adaptive LoopCD contrast weight (`0.0` = disabled, `0.0..=4.0`).
     loopcd_omega: Cell<f32>,
+    /// Decode layers per early commit for the next `encode_spans_x` (set by `encode_decode_chunked`, 0 = one buffer).
+    cb_chunk: Cell<usize>,
+    /// Command buffers `encode_decode_chunked` committed for the step in flight, in queue order; drained by
+    /// `finish_decode_chunks` (specs/ChunkedCommit.tla).
+    early_cbs: RefCell<Vec<CmdBuf>>,
     /// One bit for each output row whose logits have already been softcapped by LoopCD.
     guided_logit_rows: Cell<u128>,
     /// Up-front GPU buffer for weak-pass logits `z_1` (`n_lanes * vocab_pad * 4` bytes), reserved before pool budgeting.
@@ -6382,6 +6400,33 @@ impl Engine {
         assert_eq!(omegas.len(), spans.len(), "encode_decode_with_omegas: one omega per span");
         self.encode_spans_x(cb, spans, logits, None, argmax, true, None, Some(omegas), None);
     }
+    /// [`Engine::encode_decode_with_omegas`] whose layers go into the engine's own command buffers, one committed
+    /// every `chunk_layers` layers while the rest is still being encoded, so the GPU starts before the CPU finishes;
+    /// the last one (with the logits head) is committed before this returns. `cb` must be empty: what the caller
+    /// encodes into it afterwards (sampling) runs after every chunk, in queue order. After waiting for `cb`, call
+    /// [`Engine::finish_decode_chunks`], which fails the step if any chunk faulted. A LoopCD step, or
+    /// `chunk_layers == 0`, encodes into `cb` as usual (the drain then has nothing to check).
+    pub fn encode_decode_chunked(&self, cb: &CmdBuf, spans: &[Span], omegas: &[f32], chunk_layers: usize) {
+        assert!(self.early_cbs.borrow().is_empty(), "encode_decode_chunked: the previous chunked step was not finished");
+        self.cb_chunk.set(chunk_layers);
+        self.encode_decode_with_omegas(cb, spans, true, false, omegas);
+        self.cb_chunk.set(0);
+    }
+    /// Drain the chunks of the last [`Engine::encode_decode_chunked`] step. Call once its `cb` has completed (or
+    /// failed): every chunk ran before it on the queue. Errors name the first chunk that did not complete; `Ok` is the
+    /// chunks' summed GPU busy milliseconds.
+    pub fn finish_decode_chunks(&self) -> Result<f64, String> {
+        let chunks = std::mem::take(&mut *self.early_cbs.borrow_mut());
+        chunk_statuses(chunks.iter().map(|c| {
+            c.waitUntilCompleted();
+            (c.status(), c.error().map(|e| e.to_string()))
+        }))?;
+        Ok(chunks.iter().map(|c| (c.GPUEndTime() - c.GPUStartTime()) * 1e3).sum())
+    }
+    /// After a failed or timed-out wait: forget the chunks without blocking on them (the step has failed).
+    pub fn discard_decode_chunks(&self) {
+        self.early_cbs.borrow_mut().clear();
+    }
     /// Encode a 1-pass decode step (prelude `0..6` + loop pass 0 `6..18` + coda `18..24` + output mix + `lm_head`)
     /// into `span_logits`. When `dry_coda` is true, coda layers `18..24` execute with `dry_state = true`
     /// (the exact LoopCD weak pass, leaving `CS[18..24]` and `KV[18..24]` untouched).
@@ -6460,7 +6505,11 @@ impl Engine {
                 r += sp.t;
             }
         }
-        let e = Enc::new(cb);
+        // Plain decode steps may commit every `chunk` layers (encode_decode_chunked, specs/ChunkedCommit.tla).
+        let chunk = if dec && verify_k.is_none() && one_pass_dry.is_none() && !run_loopcd { self.cb_chunk.get() } else { 0 };
+        let mut seg_cb: CmdBuf = if chunk > 0 { self.gpu.cmd() } else { cb.clone() };
+        let mut e = Enc::new(&seg_cb);
+        let mut slab_bufs: Option<(Buf, Buf)> = None;
         if blocked {
             // Clear any reused GPU block-pool slots that will NOT be completely overwritten
             // by a 64-token prefill chunk on the GPU via `k_zero`, avoiding 2-10 MiB host CPU memsets.
@@ -6797,6 +6846,9 @@ impl Engine {
             // Bind shared blocked `CS` (buffer 4) and `BT` (buffer 8) ONCE for the entire decode step.
             e.buf(slab.cs_buf.as_ref().expect("blocked slab missing cs_buf"), 0, 4);
             e.buf(slab.bt_buf.as_ref().expect("blocked slab missing bt_buf"), 0, 8);
+            if chunk > 0 {
+                slab_bufs = Some((slab.cs_buf.clone().expect("cs_buf"), slab.bt_buf.clone().expect("bt_buf")));
+            }
             let ea = EmbedDecArgs {
                 emb_lo: self.tok_embd.off as u32,
                 emb_hi: (self.tok_embd.off >> 32) as u32,
@@ -6947,6 +6999,26 @@ impl Engine {
         if verify_k.is_none() && spans.len() == 1 && self.hgemm && self.tail.get() && t > 16 {
             trim[N_PHYS - 1] = t - 8;
         }
+        // After each layer: every `chunk` layers, commit what is encoded and continue in a new buffer, bound alike.
+        let mut layers_done = 0usize;
+        let mut flush = |e: &mut Enc, seg_cb: &mut CmdBuf| {
+            layers_done += 1;
+            if chunk == 0 || layers_done % chunk != 0 {
+                return;
+            }
+            let next = self.gpu.cmd();
+            std::mem::replace(e, Enc::new(&next)).end();
+            seg_cb.commit();
+            self.early_cbs.borrow_mut().push(std::mem::replace(seg_cb, next));
+            self.bind_eng(e);
+            match &slab_bufs {
+                Some((cs, bt)) => {
+                    e.buf(cs, 0, 4);
+                    e.buf(bt, 0, 8);
+                }
+                None => self.bind_lane(e, spans[0].lane),
+            }
+        };
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
@@ -6971,6 +7043,7 @@ impl Engine {
                 tr,
                 false,
             );
+            flush(&mut e, &mut seg_cb);
         }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
@@ -7012,6 +7085,7 @@ impl Engine {
                     0,
                     false,
                 );
+                flush(&mut e, &mut seg_cb);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
             if pass == 0 && run_loopcd && one_pass_dry.is_none() {
@@ -7068,6 +7142,7 @@ impl Engine {
                 tr,
                 coda_dry,
             );
+            flush(&mut e, &mut seg_cb);
         }
         self.verify_record.set(false);
         // Three logit destinations stay as they are. A single-span prefill reads ar.logits. A multi-span prefill
@@ -7206,6 +7281,10 @@ impl Engine {
         }
         self.stage_pending_sketch_batch(cb, paged_sketch_updates, l2_sketch_updates);
         e.end();
+        if chunk > 0 {
+            seg_cb.commit();
+            self.early_cbs.borrow_mut().push(seg_cb);
+        }
     }
 
     fn span_row_logits(&self, e: &Enc, mut job: MixJob, logits: u32) {

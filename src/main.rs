@@ -4916,6 +4916,57 @@ fn dbatch(o: &Opts) {
         }
         return;
     }
+    // dev: INK_DB_CHUNK=4,8 times decode steps committed every N layers (encode_decode_chunked) against one command
+    // buffer; each setting decodes its own identically prefilled lanes and every logits row must match bit for bit
+    if let Ok(list) = std::env::var("INK_DB_CHUNK") {
+        let chunks: Vec<usize> = std::iter::once(0).chain(list.split(',').map(|v| v.parse().unwrap())).collect();
+        println!("{:>5} {:>6} {:>11} {:>11} {:>11}  logits", "lanes", "chunk", "wall ms", "gpu ms", "dark ms");
+        for &n in &counts {
+            eng.ensure_dbatch(n);
+            let sets: Vec<Vec<Lane>> = chunks.iter().map(|_| (0..n).map(prefilled).collect()).collect();
+            let omegas = vec![0.0f32; n];
+            let mut stats = vec![(Vec::new(), Vec::new()); chunks.len()];
+            let mut differ = 0usize;
+            for q in 0..=nd {
+                let mut want: Vec<u64> = Vec::new();
+                for (c, (&chunk, lanes)) in chunks.iter().zip(&sets).enumerate() {
+                    let sp: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: pf + q, t: 1 }).collect();
+                    let t0 = std::time::Instant::now();
+                    let cb = eng.gpu.cmd();
+                    eng.encode_decode_chunked(&cb, &sp, &omegas, chunk);
+                    cb.commit();
+                    wait_gate(&cb, "dbatch chunk step", pf + q);
+                    let early = eng.finish_decode_chunks().unwrap_or_else(|e| panic!("dbatch chunk: {e}"));
+                    let wall = t0.elapsed().as_secs_f64() * 1e3;
+                    let gpu = early + (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+                    if q > 0 {
+                        stats[c].0.push(wall);
+                        stats[c].1.push(gpu);
+                    }
+                    let got: Vec<u64> = (0..n).map(|j| fnv(&eng.span_logits(j))).collect();
+                    if c == 0 {
+                        want = got;
+                    } else {
+                        differ += got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                    }
+                }
+            }
+            let med = |v: &mut Vec<f64>| {
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[v.len() / 2]
+            };
+            for (c, (wall, gpu)) in stats.iter_mut().enumerate() {
+                let mut dark: Vec<f64> = wall.iter().zip(gpu.iter()).map(|(w, g)| w - g).collect();
+                let same = if c == 0 { String::new() } else if differ == 0 { "bit-identical".into() } else { format!("{differ} rows DIFFER") };
+                println!("{n:>5} {:>6} {:>11.2} {:>11.2} {:>11.2}  {same}", chunks[c], med(wall), med(gpu), med(&mut dark));
+            }
+            if differ > 0 {
+                eprintln!("dbatch chunk: {n} lanes: {differ} logits rows differ from the one-buffer step");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if std::env::var("INK_DB_AB").is_ok() {
         println!(
             "{:>5} {:>11} {:>11} {:>10} {:>10} {:>11} {:>11} {:>8} {:>8}",
