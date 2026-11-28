@@ -58,6 +58,8 @@ pub const KV_SLAB_BUFFER_INDICES: [usize; MAX_SLABS] = [3, 10, 11, 12];
 pub const NKV: usize = 8;
 /// Elements in one key or value. The same count as `engine::HD`.
 pub const HD: usize = 128;
+const _: () = assert!(HD == 128, "WHT-KV4 66-byte row layout requires HD == 128");
+const _: () = assert!((HD / 2) as u64 + 2 == KV4_ROW_BYTES, "KV4_ROW_BYTES must equal HD/2 + 2");
 /// Sliding-window layer passes stored in one window block.
 pub const WINDOW_PASSES: usize = 40;
 /// Full-attention layer passes stored in one full block.
@@ -441,6 +443,10 @@ pub struct MetalKvLayout {
     pub planes_per_pass: u64,
     pub slab_shift: u32,
     pub slab_buffers: [usize; MAX_SLABS],
+    pub kv4_nibble_bytes: u32,
+    pub kv4_scale_bytes: u32,
+    pub kv4_row_bytes: u32,
+    pub kv4_grp_tile_ushorts: u32,
 }
 
 fn parse_c_define_u32(src: &str, name: &str) -> Result<u32, &'static str> {
@@ -470,6 +476,40 @@ pub fn parse_metal_kv_layout(kernels_src: &str, prefill_src: &str) -> Result<Met
     }
     if !kernels_src.contains("typedef int8_t kv_t;") || !kernels_src.contains("typedef half kv_t;") {
         return Err("missing kv_t KV8/fp16 typedefs");
+    }
+    // Parse and verify the `#ifdef KV4` packed row struct, Layer 3 macros, and `32 * 33` ushort tile copy.
+    let kv4_struct_idx = kernels_src.find("struct kv4_row {").ok_or("missing struct kv4_row in kernels.metal")?;
+    let kv4_struct_end = kernels_src[kv4_struct_idx..]
+        .find("};")
+        .ok_or("unterminated struct kv4_row in kernels.metal")?;
+    let kv4_struct_body = &kernels_src[kv4_struct_idx..kv4_struct_idx + kv4_struct_end];
+    let qs_idx = kv4_struct_body.find("uchar qs[").ok_or("struct kv4_row missing uchar qs[N]")?;
+    let qs_after = &kv4_struct_body[qs_idx + "uchar qs[".len()..];
+    let qs_close = qs_after.find("];").ok_or("malformed uchar qs[N] in struct kv4_row")?;
+    let kv4_nibble_bytes = qs_after[..qs_close]
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| "invalid nibble byte count in struct kv4_row")?;
+    if !kv4_struct_body.contains("half sc;") {
+        return Err("struct kv4_row missing half sc scale field");
+    }
+    let kv4_scale_bytes = 2u32;
+    let kv4_row_bytes = kv4_nibble_bytes + kv4_scale_bytes;
+    if kv4_nibble_bytes * 2 != hd || u64::from(kv4_row_bytes) != KV4_ROW_BYTES {
+        return Err("struct kv4_row size does not match HD/2 + 2 == KV4_ROW_BYTES");
+    }
+    let want_static_assert = format!("static_assert(sizeof(kv4_row) == {kv4_row_bytes},");
+    if !kernels_src.contains(&want_static_assert)
+        || !kernels_src.contains("typedef kv4_row kv_t;")
+        || !kernels_src.contains("#define KV_HEAD_BYTES  (ulong(KV_BLK) * ulong(sizeof(kv_t)))")
+        || !kernels_src.contains("#define KV_ROW_STEP    1u")
+    {
+        return Err("missing or altered KV4 typedef, sizeof static_assert, KV_HEAD_BYTES, or KV_ROW_STEP");
+    }
+    let kv4_grp_tile_ushorts = 32u32 * (kv4_row_bytes / 2);
+    let want_grp_loop = format!("for (uint i = tid; i < 32u * {}u; i += 512u)", kv4_row_bytes / 2);
+    if !kernels_src.contains(&want_grp_loop) || kv4_grp_tile_ushorts * 2 != 32 * kv4_row_bytes {
+        return Err("missing or altered KV4 32x33 ushort tile copy in k_attn_grp_dec");
     }
     if !kernels_src.contains("#define KV_SLAB_MASK ((1UL << 62) - 1UL)") {
         return Err("missing or altered KV_SLAB_MASK");
@@ -543,6 +583,10 @@ pub fn parse_metal_kv_layout(kernels_src: &str, prefill_src: &str) -> Result<Met
         planes_per_pass,
         slab_shift: 62,
         slab_buffers: KV_SLAB_BUFFER_INDICES,
+        kv4_nibble_bytes,
+        kv4_scale_bytes,
+        kv4_row_bytes,
+        kv4_grp_tile_ushorts,
     })
 }
 
@@ -589,7 +633,7 @@ pub fn metal_in_slot_byte_offset_from_layout_mode(
     let row_bytes = match mode {
         KvMode::Fp16 => u64::from(layout.hd) * 2,
         KvMode::Kv8 => u64::from(layout.hd),
-        KvMode::Kv4 => KV4_ROW_BYTES,
+        KvMode::Kv4 => u64::from(layout.kv4_row_bytes),
     };
     let kv_head_bytes = u64::from(layout.kv_blk) * row_bytes;
     let kv_plane_bytes = u64::from(layout.nkv) * kv_head_bytes;
@@ -698,8 +742,43 @@ pub fn write_inblock_trace(path: &str) -> std::io::Result<()> {
     std::fs::write(path, out)
 }
 
-/// Packed `--kv4` `(nibble_byte_offset, scale_byte_offset)` for `(slot, kind, pass, kv, head, pos)`:
-/// `64` packed nibble bytes followed immediately by `2`B `fp16` RMS scale (`66` bytes per row).
+/// Packed `--kv4` `(nibble_byte_offset, scale_byte_offset)` inside a generalized `(passes, heads, block)`
+/// layout starting at `slot_offset`: `64` packed nibble bytes (`qs[64]`) followed immediately by `2`B `fp16`
+/// RMS scale (`sc`), giving `KV4_ROW_BYTES = 66` bytes per row.
+#[allow(clippy::too_many_arguments)]
+pub fn kv4_key_row_at(
+    slot_offset: u64,
+    passes: u32,
+    heads: u32,
+    block: u32,
+    pass: u32,
+    k_or_v: u32,
+    head: u32,
+    index: u32,
+) -> Result<(u64, u64), BlockError> {
+    if pass >= passes || k_or_v >= 2 || head >= heads || index >= block {
+        return Err(BlockError::OutOfRange);
+    }
+    let plane = u64::from(pass)
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(u64::from(k_or_v)))
+        .ok_or(BlockError::Overflow)?;
+    let h = plane
+        .checked_mul(u64::from(heads))
+        .and_then(|v| v.checked_add(u64::from(head)))
+        .ok_or(BlockError::Overflow)?;
+    let row_idx = h
+        .checked_mul(u64::from(block))
+        .and_then(|v| v.checked_add(u64::from(index)))
+        .ok_or(BlockError::Overflow)?;
+    let nib_off = row_idx.checked_mul(KV4_ROW_BYTES).ok_or(BlockError::Overflow)?;
+    let nib_addr = slot_offset.checked_add(nib_off).ok_or(BlockError::Overflow)?;
+    let sc_addr = nib_addr.checked_add((HD / 2) as u64).ok_or(BlockError::Overflow)?;
+    Ok((nib_addr, sc_addr))
+}
+
+/// Production `--kv4` `(nibble_byte_offset, scale_byte_offset)` for `(slot, kind, pass, kv, head, pos)`,
+/// delegating directly to [`kv4_key_row_at`].
 pub fn kv4_key_row(
     slot: u32,
     kind: BlockKind,
@@ -708,21 +787,200 @@ pub fn kv4_key_row(
     head: u32,
     pos: u32,
 ) -> Result<(u64, u64), BlockError> {
-    if pass >= kind.passes() as u32 || head >= NKV as u32 || pos >= BLOCK as u32 {
-        return Err(BlockError::OutOfRange);
-    }
     let stride = KvMode::Kv4.stride_bytes(kind);
     let slot_base = u64::from(slot).checked_mul(stride).ok_or(BlockError::Overflow)?;
-    let k_idx = match kv {
-        Kv::Key => 0u64,
-        Kv::Value => 1u64,
+    let k_or_v = match kv {
+        Kv::Key => 0,
+        Kv::Value => 1,
     };
-    let row_idx = (((u64::from(pass) * 2 + k_idx) * (NKV as u64) + u64::from(head)) * (BLOCK as u64))
-        + u64::from(pos);
-    let nib_off = row_idx.checked_mul(KV4_ROW_BYTES).ok_or(BlockError::Overflow)?;
-    let nib_addr = slot_base.checked_add(nib_off).ok_or(BlockError::Overflow)?;
-    let sc_addr = nib_addr.checked_add(64).ok_or(BlockError::Overflow)?;
-    Ok((nib_addr, sc_addr))
+    kv4_key_row_at(
+        slot_base,
+        kind.passes() as u32,
+        NKV as u32,
+        BLOCK as u32,
+        pass,
+        k_or_v,
+        head,
+        pos,
+    )
+}
+
+/// 16-level Gaussian N(0,1) Lloyd-Max reconstruction levels used by `--kv4` (`WHT-KV4`).
+pub const KV4_LM4_VAL: [f32; 16] = [
+    -2.7325896, -2.0690172, -1.6180464, -1.2562312,
+    -0.9423405, -0.6567591, -0.3880483, -0.128_395,
+     0.128_395,  0.3880483,  0.6567591,  0.9423405,
+     1.2562312,  1.6180464,  2.0690172,  2.7325896,
+];
+
+/// 15 decision thresholds mid-way between adjacent [`KV4_LM4_VAL`] centroids.
+pub const KV4_LM4_THR: [f32; 15] = [
+    -2.4008034, -1.8435318, -1.4371388, -1.0992858, -0.7995498,
+    -0.5224037, -0.2582217,  0.0,        0.2582217,  0.5224037,
+     0.7995498,  1.0992858,  1.4371388,  1.8435318,  2.4008034,
+];
+
+/// Convert a single IEEE-754 `f32` to IEEE-754 binary16 (`u16`), rounding to nearest-even
+/// and clamping finite overflow to `±65504.0` (`0x7bff` / `0xfbff`).
+#[inline]
+pub fn f32_to_f16_bits(v: f32) -> u16 {
+    if !v.is_finite() {
+        return if v.is_nan() {
+            0x7e00
+        } else if v.is_sign_negative() {
+            0xfbff
+        } else {
+            0x7bff
+        };
+    }
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    if v == 0.0 || exp < -10 {
+        return sign;
+    }
+    if exp <= 0 {
+        let mant = (bits & 0x007f_ffff) | 0x0080_0000;
+        let shift = (14 - exp) as u32;
+        let sub = mant >> shift;
+        let rem = mant & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let round = u32::from(rem > half || (rem == half && (sub & 1) == 1));
+        return sign | ((sub + round) as u16);
+    }
+    if exp >= 31 {
+        return sign | 0x7bff;
+    }
+    let mant = (bits >> 13) & 0x03ff;
+    let rem = bits & 0x1fff;
+    let round = u32::from(rem > 0x1000 || (rem == 0x1000 && (mant & 1) == 1));
+    let mut h = ((exp as u32) << 10 | mant) + round;
+    if h >= 0x7c00 {
+        h = 0x7bff;
+    }
+    sign | (h as u16)
+}
+
+/// Convert an IEEE-754 binary16 (`u16`) back to `f32`.
+#[inline]
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let mant = (h & 0x03ff) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127u32 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Collision-free bijective Rademacher sign (`±1.0`) for `(slot2, g, d)` matching `kv4_rademacher` in Metal.
+/// Maps `(slot2, g, d)` injectively onto `(slot2 * 8 + g) * 128 + d` and mixes via the Triple32 bijection.
+#[inline]
+pub fn kv4_rademacher(slot2: u32, g: u32, d: u32) -> f32 {
+    let idx = (slot2.wrapping_mul(8).wrapping_add(g)).wrapping_mul(128).wrapping_add(d);
+    let mut h = idx ^ 0x9E37_79B9;
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x21F0_AAAD);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x735A_2D97);
+    h ^= h >> 15;
+    if (h >> 31) != 0 { -1.0 } else { 1.0 }
+}
+
+/// Orthonormal 128-point Walsh-Hadamard transform (`WHT = WHT^{-1}`, scaled by `1 / sqrt(128)`) matching `wht128_tg`.
+pub fn wht128_cpu(x: &[f32; HD]) -> [f32; HD] {
+    let mut v = *x;
+    let mut len = 1usize;
+    while len < HD {
+        for base in (0..HD).step_by(len * 2) {
+            for j in 0..len {
+                let a = v[base + j];
+                let b = v[base + len + j];
+                v[base + j] = a + b;
+                v[base + len + j] = a - b;
+            }
+        }
+        len *= 2;
+    }
+    const INV_SQRT_128: f32 = 0.088_388_35;
+    for elem in &mut v {
+        *elem *= INV_SQRT_128;
+    }
+    v
+}
+
+/// 4-step binary search into [`KV4_LM4_THR`] matching `kv4_lm4_idx` in `src/kernels.metal`.
+#[inline]
+pub fn kv4_lm4_idx_cpu(z: f32) -> u8 {
+    if !z.is_finite() {
+        return 8;
+    }
+    let mut idx = if z >= KV4_LM4_THR[7] { 8usize } else { 0usize };
+    if z >= KV4_LM4_THR[idx + 3] {
+        idx += 4;
+    }
+    if z >= KV4_LM4_THR[idx + 1] {
+        idx += 2;
+    }
+    if z >= KV4_LM4_THR[idx] {
+        idx += 1;
+    }
+    idx as u8
+}
+
+/// CPU reference encoder for one 128-dim rotated row -> `(packed_66_bytes, dequantized_128_floats)`,
+/// handling zero/non-finite rows identically to Metal `kv4_pack_row_unscaled`.
+pub fn kv4_pack_row_cpu(x_rot: &[f32; HD]) -> ([u8; KV4_ROW_BYTES as usize], [f32; HD]) {
+    let mut out = [0u8; KV4_ROW_BYTES as usize];
+    let mut deq = [0.0f32; HD];
+    let sq: f32 = x_rot.iter().map(|&v| v * v).sum();
+    let rms = (sq * (1.0 / 128.0)).sqrt();
+    let sc_h = if rms.is_finite() && rms > 0.0 { f32_to_f16_bits(rms) } else { 0u16 };
+    let sc = f16_bits_to_f32(sc_h);
+    if sc.is_finite() && sc > 0.0 {
+        for j in 0..64 {
+            let x0 = x_rot[2 * j];
+            let x1 = x_rot[2 * j + 1];
+            let n0 = if x0.is_finite() { kv4_lm4_idx_cpu(x0 / sc) } else { 8 };
+            let n1 = if x1.is_finite() { kv4_lm4_idx_cpu(x1 / sc) } else { 8 };
+            out[j] = (n0 & 0x0f) | ((n1 & 0x0f) << 4);
+            deq[2 * j] = KV4_LM4_VAL[n0 as usize] * sc;
+            deq[2 * j + 1] = KV4_LM4_VAL[n1 as usize] * sc;
+        }
+        out[64..66].copy_from_slice(&sc_h.to_le_bytes());
+    } else {
+        out[..64].fill(0x88);
+        out[64..66].copy_from_slice(&0u16.to_le_bytes());
+    }
+    (out, deq)
+}
+
+/// CPU reference decoder for one 66-byte `kv4_row` -> `(dequantized_128_floats, fp16_rms_scale)`.
+pub fn kv4_unpack_row_cpu(row: &[u8; KV4_ROW_BYTES as usize]) -> ([f32; HD], f32) {
+    let sc_bits = u16::from_le_bytes([row[64], row[65]]);
+    let sc_raw = f16_bits_to_f32(sc_bits);
+    let sc = if sc_raw.is_finite() { sc_raw } else { 0.0 };
+    let mut deq = [0.0f32; HD];
+    for j in 0..64 {
+        let b = row[j];
+        deq[2 * j] = KV4_LM4_VAL[(b & 0x0f) as usize] * sc;
+        deq[2 * j + 1] = KV4_LM4_VAL[(b >> 4) as usize] * sc;
+    }
+    (deq, sc)
 }
 
 /// Byte offset inside the `96 KiB` `[48][NKV][HD]` `fp16` Key rotated DC-mean table (`K_DC_ROT`) in `PB`.
@@ -2971,5 +3229,129 @@ mod tests {
                 }
             }
         }
+
+        // Verify `parse_metal_kv_layout` binds directly to `src/kernels.metal` KV4 definitions and rejects mutations.
+        let kernels_src = include_str!("kernels.metal");
+        let prefill_src = include_str!("prefill.metal");
+        let layout = parse_metal_kv_layout(kernels_src, prefill_src).unwrap();
+        assert_eq!(layout.kv4_nibble_bytes, 64);
+        assert_eq!(layout.kv4_scale_bytes, 2);
+        assert_eq!(layout.kv4_row_bytes, 66);
+        assert_eq!(layout.kv4_grp_tile_ushorts, 32 * 33);
+        for (needle, replacement) in [
+            ("uchar qs[64];", "uchar qs[62];"),
+            ("static_assert(sizeof(kv4_row) == 66,", "static_assert(sizeof(kv4_row) == 64,"),
+            ("#define KV_ROW_STEP    1u", "#define KV_ROW_STEP    128u"),
+            ("for (uint i = tid; i < 32u * 33u; i += 512u)", "for (uint i = tid; i < 32u * 32u; i += 512u)"),
+        ] {
+            assert!(kernels_src.contains(needle), "expected needle `{needle}` in kernels.metal");
+            let mutated = kernels_src.replacen(needle, replacement, 1);
+            assert!(
+                parse_metal_kv_layout(&mutated, prefill_src).is_err(),
+                "mutating `{needle}` -> `{replacement}` must fail parse_metal_kv_layout"
+            );
+        }
+    }
+
+    #[test]
+    fn kv4_cpu_wht_orthonormality_rademacher_orthogonality_lm4_and_pack_roundtrip() {
+        // 1. WHT-128 involution (`WHT(WHT(x)) == x`) & rotated inner-product invariance (`<WHT(D*x), WHT(D*y)> == <x, y>`).
+        let mut x = [0.0f32; HD];
+        let mut y = [0.0f32; HD];
+        for d in 0..HD {
+            x[d] = ((d as f32 * 0.37).sin() * 2.5) + ((d as f32 * 1.13).cos() * 0.7);
+            y[d] = ((d as f32 * 0.71).cos() * 1.9) - ((d as f32 * 0.29).sin() * 1.1);
+        }
+        let x_rot = wht128_cpu(&x);
+        let x_back = wht128_cpu(&x_rot);
+        for d in 0..HD {
+            assert!((x_back[d] - x[d]).abs() < 1e-5, "WHT involution drift at {d}: {} vs {}", x_back[d], x[d]);
+        }
+        let dot_raw: f32 = x.iter().zip(&y).map(|(&a, &b)| a * b).sum();
+        for (slot2, g) in [(0u32, 0u32), (17, 3), (95, 7)] {
+            let mut dx = [0.0f32; HD];
+            let mut dy = [0.0f32; HD];
+            for d in 0..HD {
+                let s = kv4_rademacher(slot2, g, d as u32);
+                dx[d] = s * x[d];
+                dy[d] = s * y[d];
+            }
+            let wx = wht128_cpu(&dx);
+            let wy = wht128_cpu(&dy);
+            let dot_rot: f32 = wx.iter().zip(&wy).map(|(&a, &b)| a * b).sum();
+            assert!((dot_rot - dot_raw).abs() < 1e-4, "dot mismatch ({slot2},{g}): {dot_rot} vs {dot_raw}");
+        }
+
+        // 2. Collision-free Rademacher signs across all `96 * 8 = 768` `(slot2, g)` rows:
+        //    zero duplicate/negated/cyclic-shifted rows, and bounded pairwise correlation (`|dot| <= 56 << 128`).
+        let mut masks = Vec::with_capacity(96 * NKV);
+        let mut canon_orbits = std::collections::HashSet::with_capacity(96 * NKV);
+        for slot2 in 0..96u32 {
+            for g in 0..(NKV as u32) {
+                let mut m = 0u128;
+                for d in 0..HD {
+                    if kv4_rademacher(slot2, g, d as u32) < 0.0 {
+                        m |= 1u128 << d;
+                    }
+                }
+                // Balanced per row (not degenerate).
+                let ones = m.count_ones();
+                assert!((36..=92).contains(&ones), "unbalanced Rademacher row ({slot2},{g}): ones={ones}");
+                // Canonical representative under all 128 cyclic rotations and sign negation (`!m`).
+                let mut canon = u128::MAX;
+                for shift in 0..128u32 {
+                    let r = m.rotate_left(shift);
+                    canon = canon.min(r).min(!r);
+                }
+                assert!(
+                    canon_orbits.insert(canon),
+                    "duplicate, negated, or cyclic-shifted Rademacher row at ({slot2},{g})"
+                );
+                masks.push(m);
+            }
+        }
+        assert_eq!(masks.len(), 768);
+        let mut max_abs_dot = 0i32;
+        for i in 0..masks.len() {
+            let mi = masks[i];
+            for &mj in &masks[i + 1..] {
+                let diff = (mi ^ mj).count_ones() as i32;
+                let dot = (128 - 2 * diff).abs();
+                max_abs_dot = max_abs_dot.max(dot);
+            }
+        }
+        assert!(max_abs_dot <= 56, "pairwise Rademacher |dot| too high: {max_abs_dot}");
+
+        // 3. `kv4_lm4_idx_cpu` monotonicity & exact decision-threshold boundaries.
+        let mut prev_idx = 0u8;
+        for k in 0..=2000 {
+            let z = -5.0 + (k as f32) * 0.005;
+            let idx = kv4_lm4_idx_cpu(z);
+            assert!(idx < 16);
+            assert!(idx >= prev_idx, "non-monotonic kv4_lm4_idx_cpu at z={z}: {idx} < {prev_idx}");
+            prev_idx = idx;
+        }
+        assert_eq!(kv4_lm4_idx_cpu(0.0), 8);
+        assert_eq!(kv4_lm4_idx_cpu(-0.0), 8);
+        assert_eq!(kv4_lm4_idx_cpu(f32::NAN), 8);
+        for (ti, &thr) in KV4_LM4_THR.iter().enumerate() {
+            assert_eq!(kv4_lm4_idx_cpu(thr - 1e-5), ti as u8, "below threshold {ti} ({thr})");
+            assert_eq!(kv4_lm4_idx_cpu(thr + 1e-5), (ti + 1) as u8, "above threshold {ti} ({thr})");
+        }
+
+        // 4. `kv4_pack_row_cpu` <-> `kv4_unpack_row_cpu` exact roundtrip + zero/NaN row handling.
+        let (packed, deq_enc) = kv4_pack_row_cpu(&x_rot);
+        let (deq_dec, sc) = kv4_unpack_row_cpu(&packed);
+        assert!(sc > 0.0 && sc.is_finite());
+        assert_eq!(deq_enc, deq_dec);
+        let (zero_packed, zero_deq) = kv4_pack_row_cpu(&[0.0f32; HD]);
+        assert_eq!(&zero_packed[..64], &[0x88u8; 64]);
+        assert_eq!(&zero_packed[64..66], &[0u8, 0u8]);
+        assert_eq!(zero_deq, [0.0f32; HD]);
+        let mut nan_in = [0.0f32; HD];
+        nan_in[0] = f32::NAN;
+        let (nan_packed, nan_deq) = kv4_pack_row_cpu(&nan_in);
+        assert_eq!(&nan_packed[64..66], &[0u8, 0u8]);
+        assert_eq!(nan_deq, [0.0f32; HD]);
     }
 }

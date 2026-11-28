@@ -81,7 +81,7 @@ pub struct ServeOpts {
     pub hide_cached_tokens: bool,
     /// 8-bit K/V cache (`--kv8`): doubles paged BlockPool capacity (NOT exact)
     pub kv8: bool,
-    /// 4-bit WHT + Lloyd-Max K/V cache (`--kv4`): ~3.88x paged BlockPool capacity + FP16 retained `cs` (NOT exact)
+    /// Opt-in 4-bit WHT + Lloyd-Max K/V cache (`--kv4`): ~3.88x paged BlockPool capacity with exact FP32 retained `cs` (NOT exact KV)
     pub kv4: bool,
     /// Force non-MPP Metal 3 simdgroup kernels (`--no-mpp` / `INKY_DISABLE_MPP=1`)
     pub no_mpp: bool,
@@ -3808,12 +3808,13 @@ impl PermitPool {
 
 fn health_response(cx: &Ctx, now: Instant) -> (u16, String) {
     let (ok, reason) = cx.health.check(now);
-    let kv_bytes_per_elem = if cx.kv4 {
-        json!(66.0 / 128.0)
+    let kv_bytes_per_elem: u32 = if cx.kv8 || cx.kv4 { 1 } else { 2 };
+    let (kv_mode, kv_row_bytes): (&str, u32) = if cx.kv4 {
+        ("kv4", 66)
     } else if cx.kv8 {
-        json!(1)
+        ("kv8", 128)
     } else {
-        json!(2)
+        ("fp16", 256)
     };
     let (output_tokens, starts_spilled) = {
         let m = cx.metrics.lock().unwrap_or_else(|e| e.into_inner());
@@ -3832,7 +3833,9 @@ fn health_response(cx: &Ctx, now: Instant) -> (u16, String) {
         ("queued_requests".into(), json!(cx.admission.queued())),
         ("kv8".into(), json!(cx.kv8)),
         ("kv4".into(), json!(cx.kv4)),
-        ("kv_bytes_per_elem".into(), kv_bytes_per_elem),
+        ("kv_mode".into(), json!(kv_mode)),
+        ("kv_row_bytes".into(), json!(kv_row_bytes)),
+        ("kv_bytes_per_elem".into(), json!(kv_bytes_per_elem)),
     ]);
     if let Some(bytes) = crate::process_footprint_bytes() {
         obj.insert("process_footprint_bytes".into(), json!(bytes));
@@ -5352,7 +5355,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         eprintln!("{e}");
         std::process::exit(2);
     });
-    let PreModeServe { chunk, prepared, tk, sp, spill_store, listeners } = match validate_serve_pre_mode(&o) {
+    let PreModeServe { chunk, prepared, tk, sp, mut spill_store, listeners } = match validate_serve_pre_mode(&o) {
         Ok(ok) => ok,
         Err((code, msg)) => {
             eprintln!("{msg}");
@@ -5366,7 +5369,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     crate::engine::KV4.store(o.kv4, Ordering::Relaxed);
     crate::engine::DISABLE_MPP.store(o.no_mpp, Ordering::Relaxed);
     crate::engine::FULL_ATTN_BUDGET.store(o.full_attn_budget.unwrap_or(0), Ordering::Relaxed);
-    let model_fingerprint = prepared.g.fingerprint_u64();
+    let mut model_fingerprint = prepared.g.fingerprint_u64();
     let eng = match prepared.into_engine_mode(kv_mode, chunk) {
         Ok(eng) => eng,
         Err(err) => {
@@ -5374,6 +5377,16 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             std::process::exit(1);
         }
     };
+    if eng.kv4 {
+        let kv4_digest = eng.kv4_codec_digest();
+        model_fingerprint ^= u64::from_le_bytes(kv4_digest[0..8].try_into().unwrap());
+        if let Some(store) = spill_store.as_mut() {
+            if let Err(e) = store.verify_or_stamp_kv4_digest(kv4_digest) {
+                eprintln!("cannot prepare --spill-dir {}: {e}", store.dir().display());
+                std::process::exit(2);
+            }
+        }
+    }
     eng.set_full_attn_budget(o.full_attn_budget);
     if !eng.use_mpp {
         eprintln!("[serve] non-MPP Metal 3 simdgroup path active (use_mpp=false)");
@@ -5441,7 +5454,6 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         Some(store) => ServeBlockCache::with_spill_compat(store, o.full_attn_budget, model_fingerprint),
         None => ServeBlockCache::new(),
     };
-    cache.set_pack_cs_fp16(eng.kv4);
     cache.set_max_retained_host_bytes(retained_host_budget_bytes);
     let spill_telemetry = cache.spill_store().map(|_| {
         let st = Arc::new(SpillTelemetry::default());
@@ -8175,6 +8187,8 @@ mod tests {
                 "queued_requests": 0,
                 "kv8": false,
                 "kv4": false,
+                "kv_mode": "fp16",
+                "kv_row_bytes": 256,
                 "kv_bytes_per_elem": 2,
             })
         );
@@ -8182,13 +8196,19 @@ mod tests {
         let kv8_snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
         assert_eq!(kv8_snap["kv8"], true);
         assert_eq!(kv8_snap["kv4"], false);
+        assert_eq!(kv8_snap["kv_mode"], "kv8");
+        assert_eq!(kv8_snap["kv_row_bytes"], 128);
         assert_eq!(kv8_snap["kv_bytes_per_elem"], 1);
+        assert!(kv8_snap["kv_bytes_per_elem"].is_u64());
         cx.kv8 = false;
         cx.kv4 = true;
         let kv4_snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
         assert_eq!(kv4_snap["kv8"], false);
         assert_eq!(kv4_snap["kv4"], true);
-        assert_eq!(kv4_snap["kv_bytes_per_elem"], 66.0 / 128.0);
+        assert_eq!(kv4_snap["kv_mode"], "kv4");
+        assert_eq!(kv4_snap["kv_row_bytes"], 66);
+        assert_eq!(kv4_snap["kv_bytes_per_elem"], 1);
+        assert!(kv4_snap["kv_bytes_per_elem"].is_u64());
         cx.kv4 = false;
         let p = cx.admission.try_acquire().unwrap();
         cx.active_lanes.store(1, Ordering::Relaxed);

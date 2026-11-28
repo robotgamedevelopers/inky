@@ -150,6 +150,18 @@ impl SpillStore {
         Self::open_inner(dir, max_bytes, mode.kvb_tag())
     }
 
+    /// Prepare `--spill-dir` in `--kv4` mode and immediately verify (or stamp on a fresh empty
+    /// directory) the SHA-256 digest of the calibrated `98,304`-byte `K_DC_ROT` table + codec flags.
+    pub fn open_with_kv4_digest(
+        dir: impl AsRef<Path>,
+        max_bytes: u64,
+        kv4_digest: [u8; 32],
+    ) -> Result<Self, SpillError> {
+        let mut store = Self::open_with_mode(dir, max_bytes, crate::blocks::KvMode::Kv4)?;
+        store.verify_or_stamp_kv4_digest(kv4_digest)?;
+        Ok(store)
+    }
+
     fn open_inner(dir: impl AsRef<Path>, max_bytes: u64, kvb: u32) -> Result<Self, SpillError> {
         let dir = dir.as_ref().to_path_buf();
         prepare_spill_dir(&dir)?;
@@ -275,6 +287,117 @@ impl SpillStore {
         Some(u32::from_le_bytes(hdr[12..16].try_into().ok()?))
     }
 
+    fn format_hex32(bytes: &[u8; 32]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+        if s.len() != 64 {
+            return None;
+        }
+        let hex_nibble = |c: u8| -> Option<u8> {
+            match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            }
+        };
+        let raw = s.as_bytes();
+        let mut out = [0u8; 32];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let hi = hex_nibble(raw[2 * i])?;
+            let lo = hex_nibble(raw[2 * i + 1])?;
+            *slot = (hi << 4) | lo;
+        }
+        Some(out)
+    }
+
+    fn write_kv4_marker_atomic(&self, content: &[u8]) -> Result<(), SpillError> {
+        let final_path = self.dir.join(SPILL_KV4_MARKER_FILENAME);
+        let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self.dir.join(format!("{SPILL_KV4_MARKER_TMP_PREFIX}{}.{nonce}", std::process::id()));
+        let res = (|| -> io::Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(content)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &final_path)?;
+            fsync_dir(&self.dir)?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(SpillError::Io(e));
+        }
+        Ok(())
+    }
+
+    /// Verify that an existing `--kv4` spill directory's `kv4.mode` stamp matches `kv4_digest`,
+    /// or atomically stamp `kv4-wht-v1 sha256=<hex>` when the directory is freshly created and empty.
+    /// Fails closed with [`SpillError::ModeMismatch`] if `kv4.mode` carries a different digest or
+    /// if pre-existing KV4 blocks lack a verified digest stamp.
+    pub fn verify_or_stamp_kv4_digest(&mut self, kv4_digest: [u8; 32]) -> Result<(), SpillError> {
+        let kv4_tag = crate::blocks::KVB_KV4;
+        if self.kvb != kv4_tag {
+            return Err(SpillError::ModeMismatch { expected: kv4_tag, found: self.kvb });
+        }
+        let kv4_marker = self.dir.join(SPILL_KV4_MARKER_FILENAME);
+        let pending_line = "kv4-wht-v1 pending";
+        if let Ok(meta) = fs::symlink_metadata(&kv4_marker) {
+            if !meta.file_type().is_file() || meta.len() > 256 {
+                return Err(SpillError::ModeMismatch { expected: kv4_tag, found: kv4_tag });
+            }
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = opts.open(&kv4_marker)?;
+            let mut buf = Vec::with_capacity(meta.len() as usize);
+            io::Read::read_to_end(&mut file, &mut buf)?;
+            let Ok(text) = std::str::from_utf8(&buf) else {
+                return Err(SpillError::ModeMismatch { expected: kv4_tag, found: kv4_tag });
+            };
+            let trimmed = text.trim();
+            if let Some(hex) = trimmed.strip_prefix("kv4-wht-v1 sha256=") {
+                let Some(found_digest) = Self::parse_hex32(hex) else {
+                    return Err(SpillError::ModeMismatch { expected: kv4_tag, found: kv4_tag });
+                };
+                if found_digest != kv4_digest {
+                    return Err(SpillError::ModeMismatch { expected: kv4_tag, found: kv4_tag });
+                }
+                return Ok(());
+            }
+            if trimmed != pending_line {
+                return Err(SpillError::ModeMismatch { expected: kv4_tag, found: kv4_tag });
+            }
+        }
+        // Only stamp a fresh directory that has zero surviving `.blk` entries and no index yet.
+        if !self.entries.is_empty() || fs::symlink_metadata(self.dir.join(SPILL_INDEX_FILENAME)).is_ok() {
+            return Err(SpillError::ModeMismatch { expected: kv4_tag, found: kv4_tag });
+        }
+        let stamped = format!("kv4-wht-v1 sha256={}\n", Self::format_hex32(&kv4_digest));
+        self.write_kv4_marker_atomic(stamped.as_bytes())
+    }
+
     fn scan_and_sweep(&mut self) -> Result<(), SpillError> {
         let kv4_tag = crate::blocks::KVB_KV4;
         let kv4_marker = self.dir.join(SPILL_KV4_MARKER_FILENAME);
@@ -300,6 +423,7 @@ impl SpillStore {
             };
             if SpillKey::parse_tmp_filename(&name).is_some()
                 || name.starts_with(SPILL_INDEX_TMP_PREFIX)
+                || name.starts_with(SPILL_KV4_MARKER_TMP_PREFIX)
             {
                 if meta.is_file() && unlink_if_present(&path)? {
                     self.stats.orphans_swept += 1;
@@ -329,21 +453,7 @@ impl SpillStore {
             }
         }
         if self.kvb == kv4_tag && fs::symlink_metadata(&kv4_marker).is_err() {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            if let Ok(file) = opts.open(&kv4_marker) {
-                #[cfg(unix)]
-                {
-                    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-                }
-                let _ = file.sync_all();
-                drop(file);
-                let _ = fsync_dir(&self.dir);
-            }
+            self.write_kv4_marker_atomic(b"kv4-wht-v1 pending\n")?;
         }
         // Order surviving blocks oldest-mtime first so LRU clock preserves relative age.
         discovered.sort_by_key(|&(key, _, mtime)| (mtime, key));

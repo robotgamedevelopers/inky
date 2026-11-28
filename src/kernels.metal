@@ -27,6 +27,9 @@ using namespace metal;
 // the vector's first 8 bytes (bit 7 - i in byte i) - those 8 values are rounded to the even or odd integers.
 // Every reader, including the token's own step, uses the stored values, so batched and single-token paths agree.
 #ifdef KV4
+#if HD != 128
+#error "KV4 WHT-128 66-byte row layout requires HD == 128"
+#endif
 #ifndef KV4_DC_OFF
 #define KV4_DC_OFF 0u
 #endif
@@ -47,7 +50,12 @@ constant float LM4_THR[15] = {
      0.7995498f,  1.0992858f,  1.4371388f,  1.8435318f,  2.4008034f
 };
 
+inline float kv4_finite_or_zero(float x) {
+    return (!isnan(x) && !isinf(x)) ? x : 0.0f;
+}
+
 inline uchar kv4_lm4_idx(float z) {
+    if (isnan(z) || isinf(z)) return 8u;
     uint idx = (z >= LM4_THR[7]) ? 8u : 0u;
     if (z >= LM4_THR[idx + 3u]) idx += 4u;
     if (z >= LM4_THR[idx + 1u]) idx += 2u;
@@ -56,9 +64,14 @@ inline uchar kv4_lm4_idx(float z) {
 }
 
 inline float kv4_rademacher(uint slot2, uint g, ushort d) {
-    uint h = (slot2 * 131u + g * 17u + uint(d)) * 0x9E3779B9u + 0x7F4A7C15u;
-    h ^= h >> 16; h *= 0x85EBCA6Bu; h ^= h >> 13; h *= 0xC2B2AE35u; h ^= h >> 16;
-    return (h & 1u) ? -1.0f : 1.0f;
+    const uint idx = (slot2 * 8u + g) * 128u + uint(d);
+    uint h = idx ^ 0x9E3779B9u;
+    h ^= h >> 16;
+    h *= 0x21F0AAADu;
+    h ^= h >> 15;
+    h *= 0x735A2D97u;
+    h ^= h >> 15;
+    return (h >> 31) ? -1.0f : 1.0f;
 }
 
 inline float wht128_tg(float v, ushort tid, ushort sg, ushort lane, threadgroup float * sh128) {
@@ -85,12 +98,14 @@ inline float kv4_pack_row_unscaled(float x_rot, ushort tid, ushort sg, ushort la
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float rms = sqrt((sh128[0] + sh128[1] + sh128[2] + sh128[3]) * (1.0f / 128.0f));
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const half sc_h = half(rms);
+    const bool valid_rms = (!isnan(rms)) && (!isinf(rms)) && (rms > 0.0f);
+    const half sc_h = valid_rms ? half(rms) : half(0.0h);
     const float sc = float(sc_h);
-    out_sc = sc;
+    const bool valid_sc = (!isnan(sc)) && (!isinf(sc)) && (sc > 0.0f);
+    out_sc = valid_sc ? sc : 0.0f;
     uchar nib = 8u;
     float uval = 0.0f;
-    if (sc > 0.0f) {
+    if (valid_sc && !isnan(x_rot) && !isinf(x_rot)) {
         nib = kv4_lm4_idx(x_rot / sc);
         uval = LM4_VAL[nib];
     }
@@ -101,7 +116,7 @@ inline float kv4_pack_row_unscaled(float x_rot, ushort tid, ushort sg, ushort la
         if ((lane & 3u) == 0u) {
             ((device ushort *) dst->qs)[tid >> 2] = ushort(nib) | (n1 << 4) | (n2 << 8) | (n3 << 12);
         }
-        if (tid == 0) dst->sc = (sc > 0.0f) ? sc_h : half(0.0h);
+        if (tid == 0) dst->sc = valid_sc ? sc_h : half(0.0h);
     }
     return uval;
 }
@@ -1054,14 +1069,14 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
     const uint slot = (a.pad >> 8) & 0xFFu;
     const float sk_rad = kv4_rademacher(slot * 2u, g, tid);
     const float sv_rad = kv4_rademacher(slot * 2u + 1u, g, tid);
-    const float mu_r = float(((device const half *) (PB + KV4_DC_OFF))[(slot * NKV + g) * HD + tid]);
+    const float mu_r = kv4_finite_or_zero(float(((device const half *) (PB + KV4_DC_OFF))[(slot * NKV + g) * HD + tid]));
     float dc_bias[3];
     for (int h = 0; h < 3; h++) {
         const float f = clamp(QK_CLIP / (sqrt(tot[h]) + 1e-6f), 0.0f, 1.0f) * tau * 0.08838834764831845f;
         const float qr = wht128_tg(sk_rad * (q[h] * f), tid, sg, lane, wht_sh);
         const float qstored = half_io ? float(half(qr)) : qr;
         ((threadgroup float *) work.qs4[h])[tid] = qstored;
-        dc_bias[h] = kv4_reduce128(qstored * mu_r, sg, lane, wht_sh);
+        dc_bias[h] = kv4_finite_or_zero(kv4_reduce128(qstored * mu_r, sg, lane, wht_sh));
     }
 #else
     for (int h = 0; h < 3; h++) {
@@ -1688,13 +1703,13 @@ struct DecAttnGroup {
 
 // `swa` bit 0: sliding-window layer; bit 1: dry_state (LoopCD weak pass: compute exact kc/vc into
 // `kv_cur_off` without mutating CS or BlockPool KV); bit 2: half_io (read half q, write half qp,
-// compute GPU tau from log_alpha/log_floor, round fp16 kv_cur to stored half).
+// compute GPU tau from log_alpha/log_floor, round fp16 kv_cur to stored half); bits 8..15: KV4 slot.
 struct KvPrepDecArgs {
     uint desc_off, pass_idx, cs_slot, swa;
     uint q_off, k_off, v_off, r_off;
     uint qp_off, rp_off, kv_cur_off; int kdyn_off;
     int  vdyn_off; uint kconv_w, vconv_w, qclip_w;
-    uint relclip_w; float log_alpha, log_floor; uint pad2;
+    uint relclip_w; float log_alpha, log_floor; uint sink_off;
 };
 
 struct AttnGrpDecArgs {
@@ -1785,7 +1800,7 @@ kernel void k_kvprep_dec(device const uchar * PB [[buffer(1)]], device float * A
     const uint slot = (a.swa >> 8) & 0xFFu;
     const float sk_rad = kv4_rademacher(slot * 2u, g, tid);
     const float sv_rad = kv4_rademacher(slot * 2u + 1u, g, tid);
-    const float mu_r = float(((device const half *) (PB + KV4_DC_OFF))[(slot * NKV + g) * HD + tid]);
+    const float mu_r = kv4_finite_or_zero(float(((device const half *) (PB + KV4_DC_OFF))[(slot * NKV + g) * HD + tid]));
     for (int h = 0; h < 3; h++) {
         const uint H = g * 3 + h;
         const float f = clamp(QK_CLIP / (sqrt(tot[h]) + 1e-6f), 0.0f, 1.0f) * tau * 0.08838834764831845f;
@@ -1796,8 +1811,8 @@ kernel void k_kvprep_dec(device const uchar * PB [[buffer(1)]], device float * A
         } else {
             A[qp_off + H * HD + tid] = qr;
         }
-        const float dc_b = kv4_reduce128(qstored * mu_r, sg, lane, wht_sh);
-        if (tid == 0) A[a.pad2 + si * NH + H] -= dc_b;
+        const float dc_b = kv4_finite_or_zero(kv4_reduce128(qstored * mu_r, sg, lane, wht_sh));
+        if (tid == 0) A[a.sink_off + si * NH + H] -= dc_b;
     }
 #else
     for (int h = 0; h < 3; h++) {

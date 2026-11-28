@@ -1211,25 +1211,40 @@ fn evict_one_lru_cold_releases_io_pin_when_pool_returns_error() {
 }
 
 #[test]
-fn kv4_spill_directory_refuses_mismatched_fp16_and_kv8_opens_cleanly() {
+fn kv4_spill_directory_refuses_mismatched_modes_and_dc_table_digests_cleanly() {
     use crate::blocks::{KvMode, KV4_FULL_STRIDE, KVB_KV4};
 
     let scratch = ScratchTestDir::new("kv4-spill-mode-mismatch");
     let kv4_dir = scratch.path().join("spill-kv4");
 
-    // 1. Initialize a --kv4 spill directory, write a KV4 block + packed FP16 cs state.
+    // Simulate SHA-256 over the 98,304-byte calibrated K_DC_ROT table + codec flags.
+    let mut h_default = Sha256::new();
+    h_default.update(b"inky-kv4-codec-v1\0");
+    h_default.update(&[1u8, 1u8, 1u8]);
+    h_default.update(&vec![0x3cu8; 98_304]);
+    let dc_digest_default = h_default.finalize();
+
+    let mut h_no_dc = Sha256::new();
+    h_no_dc.update(b"inky-kv4-codec-v1\0");
+    h_no_dc.update(&[0u8, 1u8, 1u8]);
+    h_no_dc.update(&vec![0x00u8; 98_304]);
+    let dc_digest_no_dc = h_no_dc.finalize();
+
+    // 1. Initialize a --kv4 spill directory stamped with `dc_digest_default`, write a KV4 block + exact 3.66 MiB FP32 cs state.
     let k_full = SpillKey::full(42);
     let k_cs = SpillKey::full(43);
     let kv4_payload = deterministic_kv(k_full, KV4_FULL_STRIDE as usize);
-    let cs_fp16 = deterministic_state(k_cs, 1_916_928);
+    let cs_f32 = deterministic_state(k_cs, 3_833_856);
     {
-        let mut store = SpillStore::open_with_mode(&kv4_dir, 64 * 1024 * 1024, KvMode::Kv4).unwrap();
+        let mut store =
+            SpillStore::open_with_kv4_digest(&kv4_dir, 64 * 1024 * 1024, dc_digest_default).unwrap();
         assert_eq!(store.kvb(), KVB_KV4);
         store.write_block(k_full, 1, &kv4_payload, None, &HashSet::new()).unwrap();
-        store.write_block(k_cs, 1, &[], Some(&cs_fp16), &HashSet::new()).unwrap();
+        store.write_block(k_cs, 1, &[], Some(&cs_f32), &HashSet::new()).unwrap();
     }
 
-    // 2. Attempting to open the --kv4 spill directory as FP16 or --kv8 MUST fail cleanly at open time
+    // 2. Attempting to open the --kv4 spill directory as FP16, --kv8, OR --kv4 with a mismatched
+    //    `K_DC_ROT` digest (e.g. `INK_NO_KV4_DC=1` or `--no-mpp`) MUST fail closed at open time
     //    without unlinking or corrupting existing --kv4 blocks.
     assert!(matches!(
         SpillStore::open_with_kvb(&kv4_dir, 64 * 1024 * 1024, 2),
@@ -1247,16 +1262,36 @@ fn kv4_spill_directory_refuses_mismatched_fp16_and_kv8_opens_cleanly() {
         SpillStore::open_with_mode(&kv4_dir, 64 * 1024 * 1024, KvMode::Kv8),
         Err(SpillError::ModeMismatch { expected: 1, found }) if found == KVB_KV4
     ));
+    let Err(mismatch_err) =
+        SpillStore::open_with_kv4_digest(&kv4_dir, 64 * 1024 * 1024, dc_digest_no_dc)
+    else {
+        panic!("expected KV4 K_DC_ROT ModeMismatch");
+    };
+    assert!(
+        matches!(mismatch_err, SpillError::ModeMismatch { expected, found } if expected == KVB_KV4 && found == KVB_KV4),
+        "expected KV4 K_DC_ROT ModeMismatch, got {mismatch_err:?}"
+    );
+    assert!(mismatch_err.to_string().contains("K_DC_ROT digest mismatch"), "{mismatch_err}");
 
-    // 3. Reopening as --kv4 succeeds and verifies both KV4 block and 1.83 MiB FP16 cs intact.
+    // Also test deferred two-step verification (used by `inky serve` after `calibrate_kv4_dc_mean()`).
     {
         let mut store = SpillStore::open_with_mode(&kv4_dir, 64 * 1024 * 1024, KvMode::Kv4).unwrap();
+        assert!(matches!(
+            store.verify_or_stamp_kv4_digest(dc_digest_no_dc),
+            Err(SpillError::ModeMismatch { expected, found }) if expected == KVB_KV4 && found == KVB_KV4
+        ));
+    }
+
+    // 3. Reopening with the matching `dc_digest_default` succeeds and verifies both KV4 block and exact 3.66 MiB FP32 cs intact.
+    {
+        let mut store =
+            SpillStore::open_with_kv4_digest(&kv4_dir, 64 * 1024 * 1024, dc_digest_default).unwrap();
         match store.read_block(k_full, Some(KV4_FULL_STRIDE as usize)) {
             ReadOutcome::Hit(blk) => assert_eq!(blk.kv_bytes, kv4_payload),
             other => panic!("expected KV4 block hit, got {other:?}"),
         }
         match store.read_block(k_cs, Some(0)) {
-            ReadOutcome::Hit(blk) => assert_eq!(blk.recurrent_state.as_deref(), Some(cs_fp16.as_slice())),
+            ReadOutcome::Hit(blk) => assert_eq!(blk.recurrent_state.as_deref(), Some(cs_f32.as_slice())),
             other => panic!("expected KV4 cs hit, got {other:?}"),
         }
     }
@@ -1268,7 +1303,7 @@ fn kv4_spill_directory_refuses_mismatched_fp16_and_kv8_opens_cleanly() {
         fp16_store.write_block(k_full, 1, &deterministic_kv(k_full, 4096), None, &HashSet::new()).unwrap();
     }
     assert!(matches!(
-        SpillStore::open_with_mode(&fp16_dir, 64 * 1024 * 1024, KvMode::Kv4),
+        SpillStore::open_with_kv4_digest(&fp16_dir, 64 * 1024 * 1024, dc_digest_default),
         Err(SpillError::ModeMismatch { expected, found: 2 }) if expected == KVB_KV4
     ));
 }

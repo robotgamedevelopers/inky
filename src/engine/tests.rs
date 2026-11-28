@@ -635,7 +635,7 @@ fn shader_arg_structs_match_metal_abi_sizes() {
     assert_eq!(std::mem::size_of::<ConvBArgs>(), 8 * 4);
     assert_eq!(std::mem::size_of::<StateArgs>(), 8 * 4);
     assert_eq!(std::mem::size_of::<StateKeepArgs>(), 8 * 4);
-    assert_eq!(std::mem::size_of::<KvPrepArgs>(), 24 * 4);
+    assert_eq!(std::mem::size_of::<KvPrepArgs>(), 28 * 4);
     assert_eq!(std::mem::size_of::<AttnBArgs>(), 16 * 4);
     assert_eq!(std::mem::size_of::<KvCopyArgs>(), 12 * 4);
     assert_eq!(std::mem::size_of::<ArgmaxArgs>(), 8 * 4);
@@ -685,6 +685,11 @@ fn shader_arg_structs_match_metal_abi_sizes() {
     assert_eq!(std::mem::offset_of!(KvPrepDecArgs, kdyn_off), 44);
     assert_eq!(std::mem::offset_of!(KvPrepDecArgs, vdyn_off), 48);
     assert_eq!(std::mem::offset_of!(KvPrepDecArgs, relclip_w), 64);
+    assert_eq!(std::mem::offset_of!(KvPrepDecArgs, sink_off), 76);
+    assert_eq!(std::mem::offset_of!(KvPrepArgs, is_full), 88);
+    assert_eq!(std::mem::offset_of!(KvPrepArgs, kpos0), 92);
+    assert_eq!(std::mem::offset_of!(KvPrepArgs, sink_off), 96);
+    assert_eq!(std::mem::offset_of!(KvPrepArgs, slot_idx), 100);
     assert_eq!(std::mem::offset_of!(AttnGrpDecArgs, desc_off), 0);
     assert_eq!(std::mem::offset_of!(AttnGrpDecArgs, grp_off), 4);
     assert_eq!(std::mem::offset_of!(AttnGrpDecArgs, kv_cur_off), 16);
@@ -3449,15 +3454,31 @@ fn kv4_pool_sizing_barena_alignment_and_cpu_paged_kv_undo_roundtrip() {
     assert_eq!(KvMode::Kv4.stride_bytes(BlockKind::Full), KV4_FULL_STRIDE);
     assert_eq!(KvMode::Kv4.stride_bytes(BlockKind::Window), KV4_WINDOW_STRIDE);
 
-    // 2. BArena KV4 scratch alignment (`b.sk * 4` and `b.sv * 4` must be exact multiples of 66-byte `kv4_row`).
-    let b8 = BArena::new(0, 4096, true, 1, N_VOCAB_PAD);
-    let b4 = BArena::new(0, 4096, true, KVB_KV4 as usize, N_VOCAB_PAD);
-    assert_eq!((b4.sk as u64 * 4) % KV4_ROW_BYTES, 0);
-    assert_eq!((b4.sv as u64 * 4) % KV4_ROW_BYTES, 0);
-    assert!(b4.perm < b8.perm, "KV4 BArena must use strictly fewer floats than KV8");
-    let [start, count] = prefill_scratch_zero_range(&b4);
-    assert_eq!(start, b4.sk);
-    assert_eq!(start + count, b4.lg);
+    // 2. BArena KV4 scratch alignment (`b.sk * 4` and `b.sv * 4` must be exact multiples of 66-byte `kv4_row`)
+    // across BOTH `lean = true` (`eng.hgemm == true`, default M5 tensor path) and `lean = false` (`INK_NO_HGEMM=1`),
+    // using the real post-`Arena` starting float offset (`ar.total`).
+    let ar_start = Arena::new(64, N_VOCAB_PAD).total;
+    for lean in [true, false] {
+        for t in [64usize, 512, 4096] {
+            let b8 = BArena::new(ar_start, t, lean, 1, N_VOCAB_PAD);
+            let b4 = BArena::new(ar_start, t, lean, KVB_KV4 as usize, N_VOCAB_PAD);
+            assert_eq!((b4.sk as u64 * 4) % KV4_ROW_BYTES, 0, "lean={lean} t={t}");
+            assert_eq!((b4.sv as u64 * 4) % KV4_ROW_BYTES, 0, "lean={lean} t={t}");
+            assert!(b4.perm < b8.perm, "KV4 BArena must use strictly fewer floats than KV8 (lean={lean}, t={t})");
+            let [start, count] = prefill_scratch_zero_range(&b4);
+            assert_eq!(start, b4.sk);
+            assert_eq!(start + count, b4.lg);
+        }
+    }
+    let b4_lean = BArena::new(ar_start, 512, true, KVB_KV4 as usize, N_VOCAB_PAD);
+    let b4_fb = BArena::new(ar_start, 512, false, KVB_KV4 as usize, N_VOCAB_PAD);
+    assert!(b4_lean.end < b4_fb.end, "lean hgemm BArena must omit f32 fallback scratch under KV4");
+
+    // Verify `lane_worst_case_bytes_for` uses 66-byte KV4 rows rather than `HD * kvb_tag`.
+    let wc16 = Engine::lane_worst_case_bytes_for(40, 8, 32768, 2, ar_start as usize);
+    let wc8 = Engine::lane_worst_case_bytes_for(40, 8, 32768, 1, ar_start as usize);
+    let wc4 = Engine::lane_worst_case_bytes_for(40, 8, 32768, KVB_KV4 as usize, ar_start as usize);
+    assert!(wc4 < wc8 && wc8 < wc16, "wc4={wc4} wc8={wc8} wc16={wc16}");
 
     // 3. CPU-backed `BlockPools` table fill + 48-pass disjoint layout verification at `KVB_KV4 = 66`.
     let mut pools = BlockPools::with_capacities_mode(1, 1, KvMode::Kv4).unwrap();

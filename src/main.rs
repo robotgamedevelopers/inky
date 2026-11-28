@@ -61,7 +61,7 @@ options:
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
   --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
-  --kv4             4-bit WHT + Lloyd-Max K/V cache (~3.88x smaller than fp16, ~1.94x smaller than --kv8; NOT exact)
+  --kv4             opt-in 4-bit WHT + Lloyd-Max K/V cache (~3.88x smaller than fp16, ~1.94x smaller than --kv8; NOT exact)
   --full-attn-budget N
                     opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
   --loopcd OMEGA    adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
@@ -94,7 +94,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --hide-cached-tokens
                     report 0 cached prompt tokens in API usage fields while keeping server cache reuse
   --kv8             8-bit K/V cache: doubles BlockPool capacity and halves KV bandwidth (NOT exact)
-  --kv4             4-bit WHT + Lloyd-Max K/V cache + FP16 retained ShortConv state (~3.88x BlockPool capacity; NOT exact)
+  --kv4             opt-in 4-bit WHT + Lloyd-Max K/V cache (~3.88x BlockPool capacity, exact FP32 retained cs; NOT exact KV)
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --dspark PATH     opt-in DSpark drafter GGUF for speculative decoding (default: off)
   --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
@@ -718,6 +718,20 @@ mod cli_tests {
             assert_eq!(perfgate_rungs_for_ctx(&[1, 8, 16, 32, 64], fit_20k), vec![1, 8, 16, 32]);
             assert_eq!(perfgate_rungs_for_ctx(&[1, 8, 16, 32, 64], fit_42k), vec![1, 8, 16]);
             assert_eq!(perfgate_max_lanes_for_ctx(m5_pro_avail, 40, 8, 2048, 2, arena_floats, 12), 12);
+            let fit_42k_kv8 = perfgate_max_lanes_for_ctx(m5_pro_avail, 40, 8, 43008, 1, arena_floats, 64);
+            let fit_42k_kv4 = perfgate_max_lanes_for_ctx(
+                m5_pro_avail,
+                40,
+                8,
+                43008,
+                crate::blocks::KVB_KV4 as usize,
+                arena_floats,
+                64,
+            );
+            assert!(
+                fit_42k_kv4 > fit_42k_kv8 && fit_42k_kv8 > fit_42k,
+                "ws={ws_gib} GiB fit_42k={fit_42k} fit_42k_kv8={fit_42k_kv8} fit_42k_kv4={fit_42k_kv4}"
+            );
         }
 
         // Verify M5 Max expected rates match docs/DESIGN.md lane table (~96/75/58 at 1 stream, ~200/130/90 at 16L, ~450/200/119 at 64L)
@@ -3524,7 +3538,7 @@ fn perfgate(o: &Opts) {
 
     let mib = |b: u64| b as f64 / 1048576.0;
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-    let kvb = if eng.kv8 { 1usize } else { 2usize };
+    let kvb = eng.kv_mode().kvb_tag() as usize;
     let sabotage = std::env::var("INK_PERFGATE_SABOTAGE").is_ok_and(|v| !v.is_empty() && v != "0");
     let mut sabotaged = false;
     let mut all_ok = true;

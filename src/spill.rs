@@ -70,8 +70,9 @@ const HEADER_PREFIX_LEN: usize = 48;
 pub const SPILL_INDEX_FILENAME: &str = "spill-index.bin";
 const SPILL_INDEX_TMP_PREFIX: &str = "spill-index.tmp.";
 const SPILL_INDEX_MAGIC: [u8; 8] = *b"INKYSPID";
-/// Zero-byte directory mode stamp created when `--spill-dir` is opened in `--kv4` mode.
+/// Directory mode and calibrated `K_DC_ROT` SHA-256 stamp created when `--spill-dir` is opened in `--kv4` mode.
 pub const SPILL_KV4_MARKER_FILENAME: &str = "kv4.mode";
+const SPILL_KV4_MARKER_TMP_PREFIX: &str = "kv4.mode.tmp.";
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -376,6 +377,10 @@ impl fmt::Display for SpillError {
             Self::Io(e) => write!(f, "spill I/O error: {e}"),
             Self::InvalidDir(s) => write!(f, "invalid spill directory: {s}"),
             Self::InvalidKvb(kvb) => write!(f, "invalid kvb {kvb}: expected 1 (--kv8) or 2 (fp16)"),
+            Self::ModeMismatch { expected, found } if expected == found => write!(
+                f,
+                "spill directory KV4 codec / K_DC_ROT digest mismatch (kvb={expected})"
+            ),
             Self::ModeMismatch { expected, found } => write!(
                 f,
                 "spill directory KV mode mismatch: expected kvb={expected}, found kvb={found}"

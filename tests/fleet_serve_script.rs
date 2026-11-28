@@ -159,6 +159,50 @@ fn fleet_serve_records_only_when_opted_in_and_fails_on_chmod_error() {
     assert_eq!(out_conflict.status.code(), Some(2));
     assert!(out_conflict.stdout.is_empty());
 
+    // 2e. INKY_KV_MODE=kv4 works cleanly, while invalid INKY_KV4/INKY_KV8 or conflicting INKY_KV_MODE + INKY_KV4/INKY_KV8
+    //     are rejected with exit code 2 even when INKY_KV_MODE is set.
+    let out_mode_kv4 = Command::new("bash")
+        .arg(&script)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &sandbox.0)
+        .env("INKY_BIN", &fake_inky)
+        .env("INKY_MODEL", "/fake/model.gguf")
+        .env("INKY_BIND", "127.0.0.1:18096")
+        .env("INKY_SERVE_KEY", "unit-test-secret")
+        .env("INKY_KV_MODE", "kv4")
+        .output()
+        .expect("run INKY_KV_MODE=kv4");
+    assert!(out_mode_kv4.status.success(), "stderr: {}", String::from_utf8_lossy(&out_mode_kv4.stderr));
+    let args_mode_kv4: Vec<String> = String::from_utf8_lossy(&out_mode_kv4.stdout).lines().map(str::to_owned).collect();
+    assert!(args_mode_kv4.iter().any(|a| a == "--kv4"), "INKY_KV_MODE=kv4 must pass --kv4: {args_mode_kv4:?}");
+    assert!(!args_mode_kv4.iter().any(|a| a == "--kv8"), "INKY_KV_MODE=kv4 must not pass --kv8: {args_mode_kv4:?}");
+
+    for bad_envs in [
+        vec![("INKY_KV_MODE", "kv8"), ("INKY_KV4", "1")],
+        vec![("INKY_KV_MODE", "kv4"), ("INKY_KV8", "1")],
+        vec![("INKY_KV_MODE", "fp16"), ("INKY_KV4", "1")],
+        vec![("INKY_KV_MODE", "fp16"), ("INKY_KV8", "1")],
+        vec![("INKY_KV_MODE", "kv4"), ("INKY_KV4", "bad")],
+        vec![("INKY_KV_MODE", "kv8"), ("INKY_KV8", "bad")],
+    ] {
+        let mut cmd = Command::new("bash");
+        cmd.arg(&script)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", &sandbox.0)
+            .env("INKY_BIN", &fake_inky)
+            .env("INKY_MODEL", "/fake/model.gguf")
+            .env("INKY_BIND", "127.0.0.1:18096")
+            .env("INKY_SERVE_KEY", "unit-test-secret");
+        for (k, v) in &bad_envs {
+            cmd.env(k, v);
+        }
+        let out_bad = cmd.output().expect("run conflicting KV env");
+        assert_eq!(out_bad.status.code(), Some(2), "expected exit 2 for {bad_envs:?}");
+        assert!(out_bad.stdout.is_empty(), "inky must not be exec'd for {bad_envs:?}");
+    }
+
     // 3. Opt-in via INKY_RECORD_CARDS=1: creates <repo>/logs/cards with mode 0700 and passes --record-dir.
     let out_optin = Command::new("bash")
         .arg(&script)

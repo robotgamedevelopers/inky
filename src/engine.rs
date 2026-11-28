@@ -37,6 +37,7 @@ const BT_STRIDE_ALIGN_U64: usize = 32;
 const _: () = assert!(CS_STRIDE_BYTES.is_multiple_of(256));
 const _: () = assert!((BT_STRIDE_ALIGN_U64 * 8).is_multiple_of(256));
 const _: () = assert!(crate::blocks::NKV == NKV && crate::blocks::HD == HD);
+const _: () = assert!(HD == 128, "WHT-KV4 66-byte row layout requires HD == 128");
 const _: () = assert!(crate::blocks::WINDOW_PASSES + crate::blocks::FULL_PASSES == N_SLOT);
 pub const BLOCK: usize = 6;
 pub const KPS_CHUNK: usize = 32;
@@ -125,7 +126,7 @@ impl DecodeStep {
 
 /// process-wide default for `Engine::load`: the opt-in 8-bit K/V cache (`--kv8`)
 pub static KV8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// process-wide default for `Engine::load`: the opt-in 4-bit WHT + Lloyd-Max K/V cache (`--kv4`)
+/// process-wide default for `Engine::load`: the opt-in 4-bit WHT + Lloyd-Max K/V cache (`--kv4`; fleet default remains `--kv8` until full replay sweep)
 pub static KV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// process-wide override for `Engine::load`: force non-MPP Metal 3 simdgroup kernels (`--no-mpp` / `INKY_DISABLE_MPP=1`)
 pub static DISABLE_MPP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -384,7 +385,7 @@ struct KvPrepDecArgs {
     relclip_w: u32,
     log_alpha: f32,
     log_floor: f32,
-    pad2: u32,
+    sink_off: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -918,6 +919,10 @@ struct KvPrepArgs {
     log_floor: f32,
     is_full: u32,
     kpos0: i32,
+    sink_off: u32,
+    slot_idx: u32,
+    pad0: u32,
+    pad1: u32,
 }
 #[cfg_attr(not(test), allow(dead_code))]
 #[repr(C)]
@@ -1920,26 +1925,60 @@ fn slot_of(pass: usize, ip: usize) -> usize {
 }
 
 impl Engine {
+    /// Byte length of the calibrated rotated Key DC-mean table (`48 * 8 * 128 * 2 == 98,304` B).
+    pub const KV4_DC_TABLE_BYTES: usize = N_SLOT * NKV * HD * 2;
+
     /// Active KV codec mode (`Fp16`, `Kv8`, or `Kv4`).
     pub fn kv_mode(&self) -> crate::blocks::KvMode {
         crate::blocks::KvMode::from_flags(self.kv8, self.kv4).expect("valid Engine KV mode")
     }
+    /// Whether Key DC-mean calibration is enabled (`true` unless `INK_NO_KV4_DC` is truthy).
+    pub fn kv4_dc_enabled() -> bool {
+        !std::env::var("INK_NO_KV4_DC").is_ok_and(|v| !v.is_empty() && v != "0")
+    }
+    /// Raw `98,304`-byte `K_DC_ROT[slot][g][d]` `fp16` table in `self.pb` when `self.kv4` is active (`&[]` otherwise).
+    pub fn kv4_dc_table_bytes(&self) -> &[u8] {
+        if !self.kv4 {
+            return &[];
+        }
+        unsafe {
+            std::slice::from_raw_parts(
+                (self.pb.contents().as_ptr() as *const u8).add(self.k_dc_rot_off as usize),
+                Self::KV4_DC_TABLE_BYTES,
+            )
+        }
+    }
+    /// SHA-256 digest binding the active `--kv4` codec configuration (`dc_enabled`, `use_mpp`, `hgemm`)
+    /// and the exact `98,304`-byte calibrated `K_DC_ROT` table so `SpillStore` and `ServeBlockCache`
+    /// fail closed if reopened under different DC calibration or tensor-path flags.
+    pub fn kv4_codec_digest(&self) -> [u8; 32] {
+        let mut h = crate::spill::Sha256::new();
+        h.update(b"inky-kv4-codec-v1\0");
+        h.update(&[Self::kv4_dc_enabled() as u8, self.use_mpp as u8, self.hgemm as u8]);
+        h.update(self.kv4_dc_table_bytes());
+        h.finalize()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_kv4_dc_table_bytes(&self, src: &[u8]) {
+        assert!(self.kv4 && src.len() == Self::KV4_DC_TABLE_BYTES);
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                (self.pb.contents().as_ptr() as *mut u8).add(self.k_dc_rot_off as usize),
+                Self::KV4_DC_TABLE_BYTES,
+            )
+        };
+        dst.copy_from_slice(src);
+    }
     /// Deterministic 2-pass weight-intrinsic calibration of `K_DC_ROT[slot][g][d]` (`96 KiB` `fp16`
     /// table in `self.pb` at `self.k_dc_rot_off`) for `--kv4`.
     pub(crate) fn calibrate_kv4_dc_mean(&self) {
-        if !self.kv4 || std::env::var("INK_NO_KV4_DC").is_ok_and(|v| !v.is_empty() && v != "0") {
+        if !self.kv4 || !Self::kv4_dc_enabled() {
             return;
         }
         let cal_n = 64usize.min(self.max_ctx);
         if cal_n <= 8 || self.n_vocab < 16 {
             return;
         }
-        const LM4_VAL: [f32; 16] = [
-            -2.7325896, -2.0690172, -1.6180464, -1.2562312,
-            -0.9423405, -0.6567591, -0.3880483, -0.128_395,
-             0.128_395,  0.3880483,  0.6567591,  0.9423405,
-             1.2562312,  1.6180464,  2.0690172,  2.7325896,
-        ];
         let vlim = self.n_vocab.min(self.tok_embd.rows as usize).min(4096) as u32;
         let cal_toks: Vec<u32> = (0..cal_n)
             .map(|t| if t == 0 { 1.min(vlim - 1) } else { ((t as u32 * 257 + 13) % (vlim - 1)) + 1 })
@@ -1978,14 +2017,14 @@ impl Engine {
                         let idx = if is_swa { pos % cap } else { pos };
                         let r_off = k_plane_off + (g * cap + idx) * row_b;
                         let row_slice = unsafe { std::slice::from_raw_parts(base_ptr.add(r_off), row_b) };
-                        let sc = crate::serve::block_cache::f16_bits_to_f32(
+                        let sc = crate::blocks::f16_bits_to_f32(
                             u16::from_le_bytes([row_slice[64], row_slice[65]]),
                         );
-                        if sc > 0.0 {
+                        if sc.is_finite() && sc > 0.0 {
                             for j in 0..64 {
                                 let b = row_slice[j];
-                                sum[2 * j] += LM4_VAL[(b & 0x0f) as usize] * sc;
-                                sum[2 * j + 1] += LM4_VAL[(b >> 4) as usize] * sc;
+                                sum[2 * j] += crate::blocks::KV4_LM4_VAL[(b & 0x0f) as usize] * sc;
+                                sum[2 * j + 1] += crate::blocks::KV4_LM4_VAL[(b >> 4) as usize] * sc;
                             }
                         }
                     }
@@ -2003,7 +2042,7 @@ impl Engine {
                 )
             };
             for (dst, &val) in pb_dst.iter_mut().zip(&mu_rot) {
-                *dst = crate::serve::block_cache::f32_to_f16_bits(val);
+                *dst = crate::blocks::f32_to_f16_bits(if val.is_finite() { val } else { 0.0 });
             }
         }
         self.release_batch();
@@ -2190,7 +2229,12 @@ impl Engine {
         kvb: usize,
         arena_floats: usize,
     ) -> u64 {
-        let kv_row = 2usize.saturating_mul(NKV).saturating_mul(HD).saturating_mul(kvb);
+        let head_row = if kvb == crate::blocks::KVB_KV4 as usize {
+            crate::blocks::KV4_ROW_BYTES as usize
+        } else {
+            HD.saturating_mul(kvb)
+        };
+        let kv_row = 2usize.saturating_mul(NKV).saturating_mul(head_row);
         let swa_kv = n_swa.saturating_mul(max_ctx.min(EXT)).saturating_mul(kv_row);
         let full_kv = n_full.saturating_mul(max_ctx).saturating_mul(kv_row);
         let cs = Self::cs_image_bytes();
@@ -4244,7 +4288,7 @@ impl Engine {
             let (kb, vb, kcap) = run.kv_slot(slot);
             let tau =
                 if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
-            let slot_bits = (slot as u32) << 8;
+            let slot_bits = if self.kv4 { (slot as u32) << 8 } else { 0 };
             let base = AttnArgs {
                 pos: pos as u32,
                 cap: kcap,
@@ -4340,7 +4384,7 @@ impl Engine {
                     gate_off: ar.gate,
                     out_off: ar.attn_g,
                     hout: 0,
-                    pad: [slot as u32, 0, 0],
+                    pad: if self.kv4 { [slot as u32, 0, 0] } else { [0; 3] },
                 };
                 self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
             }
@@ -5807,7 +5851,7 @@ impl Engine {
                 desc_off: dm.desc_off,
                 pass_idx,
                 cs_slot,
-                swa: swa_flags | ((slot as u32) << 8),
+                swa: swa_flags | if self.kv4 { (slot as u32) << 8 } else { 0 },
                 q_off: b.q,
                 k_off: b.k,
                 v_off: b.v,
@@ -5823,7 +5867,7 @@ impl Engine {
                 relclip_w: l.rel_clip,
                 log_alpha: self.log_alpha,
                 log_floor: self.log_floor,
-                pad2: b.sink,
+                sink_off: if self.kv4 { b.sink } else { 0 },
             };
             self.go(e, C_KVPREP, "k_kvprep_dec", &ka, (NKV, spans.len(), 1), 128);
             let (solo_off, n_solo, shared_off, n_shared, kps) = if l.swa {
@@ -5873,7 +5917,7 @@ impl Engine {
                 out_off: if direct_half { b.agh } else if self.hgemm { b.qp } else { b.attn_g },
                 swa: l.swa as u32,
                 hout: (direct_half as u32) | ((hatt as u32) << 1),
-                pad: [slot as u32, 0, 0],
+                pad: if self.kv4 { [slot as u32, 0, 0] } else { [0; 3] },
             };
             self.go(e, C_COMB, "k_attn_combine_dec", &ca, (NH, spans.len(), 1), 128);
             e.buf(&self.act.borrow(), 0, 3);
@@ -5888,7 +5932,7 @@ impl Engine {
             let direct_half = decode_combine_direct_half(self.hgemm, self.skip.get());
             let qstride = if hatt { NH * HD / 2 } else { NH * HD };
             let half_flag = (hatt as u32) << 3;
-            let slot_bits = (slot as u32) << 8;
+            let slot_bits = if self.kv4 { (slot as u32) << 8 } else { 0 };
             let mut combs: Vec<CombineArgs> = Vec::with_capacity(spans.len());
             for (si, sp) in spans.iter().enumerate() {
                 let run = self.on(sp.lane);
@@ -6005,7 +6049,7 @@ impl Engine {
                     gate_off: base.gate_off,
                     out_off: comb_out,
                     hout: (direct_half as u32) | ((hatt as u32) << 1),
-                    pad: [slot as u32, 0, 0],
+                    pad: if self.kv4 { [slot as u32, 0, 0] } else { [0; 3] },
                 });
             }
             e.barrier();
@@ -6044,7 +6088,7 @@ impl Engine {
                 let ka = KvPrepArgs {
                     t: tt,
                     p0: p0 as u32,
-                    ring: rs(b.sink, NH),
+                    ring: 0,
                     cap: 0,
                     k_base: pass_idx,
                     v_base: 0,
@@ -6057,15 +6101,19 @@ impl Engine {
                     vdyn_off: if l.swa { -1 } else { rs(b.vdyn, 32) as i32 },
                     qp_off: rs(b.qp, qpd),
                     rp_off: rs(b.rp, NH * NREL),
-                    qhalf: (hatt as u32) | (((hatt && qgh) as u32) << 1) | 4,
+                    qhalf: hatt as u32 | ((hatt && qgh) as u32) << 1,
                     kconv_w: l.k_conv,
                     vconv_w: l.v_conv,
                     qclip_w: l.q_clip,
                     relclip_w: l.rel_clip,
                     log_alpha: self.log_alpha,
                     log_floor: self.log_floor,
-                    is_full: ((!l.swa) as u32) | ((slot as u32) << 8),
+                    is_full: (!l.swa) as u32,
                     kpos0: 0,
+                    sink_off: if self.kv4 { rs(b.sink, NH) } else { 0 },
+                    slot_idx: if self.kv4 { slot as u32 } else { 0 },
+                    pad0: 0,
+                    pad1: 0,
                 };
                 self.go(e, C_KVPREP, "k_kvprep_b_blk", &ka, (t, NKV, 1), 128);
                 if let (false, Some((qc, ncap))) = (l.swa, self.qcap.borrow().as_ref()) {
@@ -6133,7 +6181,7 @@ impl Engine {
                         half_io: hatt as u32,
                         ring: 0,
                         full_budget: full_budget_arg,
-                        pad: [slot as u32, 0],
+                        pad: if self.kv4 { [slot as u32, 0] } else { [0; 2] },
                     };
                     self.go(e, C_ATTN, "k_attn_fixed_b_blk", &args, (nsplit, NKV, bn), 128);
                     self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
@@ -6180,7 +6228,7 @@ impl Engine {
             let ka = KvPrepArgs {
                 t: tt,
                 p0: p0 as u32,
-                ring: rs(b.sink, NH),
+                ring: 0,
                 cap,
                 k_base: pk,
                 v_base: pv,
@@ -6193,15 +6241,19 @@ impl Engine {
                 vdyn_off: if l.swa { -1 } else { rs(b.vdyn, 32) as i32 },
                 qp_off: rs(b.qp, qpd),
                 rp_off: rs(b.rp, NH * NREL),
-                qhalf: (hatt as u32) | (((hatt && qgh) as u32) << 1) | 4,
+                qhalf: hatt as u32 | ((hatt && qgh) as u32) << 1,
                 kconv_w: l.k_conv,
                 vconv_w: l.v_conv,
                 qclip_w: l.q_clip,
                 relclip_w: l.rel_clip,
                 log_alpha: self.log_alpha,
                 log_floor: self.log_floor,
-                is_full: ((!l.swa) as u32) | ((slot as u32) << 8),
+                is_full: (!l.swa) as u32,
                 kpos0,
+                sink_off: if self.kv4 { rs(b.sink, NH) } else { 0 },
+                slot_idx: if self.kv4 { slot as u32 } else { 0 },
+                pad0: 0,
+                pad1: 0,
             };
             self.go(e, C_KVPREP, "k_kvprep_b", &ka, (t, NKV, 1), 128);
             if let (false, Some((qc, ncap))) = (l.swa, self.qcap.borrow().as_ref()) {
@@ -6281,7 +6333,7 @@ impl Engine {
                     half_io: hatt as u32,
                     ring: 0,
                     full_budget: full_budget_arg,
-                    pad: [slot as u32, 0],
+                    pad: if self.kv4 { [slot as u32, 0] } else { [0; 2] },
                 };
                 self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
                 self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
@@ -8018,7 +8070,7 @@ impl<'a> Run<'a> {
         // ---- attention (split-K) with the split combine + output gate fused into the last split per kv group
         let (kb, vb, kcap) = self.kv_slot(slot);
         let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
-        let slot_bits = (slot as u32) << 8;
+        let slot_bits = if self.kv4 { (slot as u32) << 8 } else { 0 };
         let base = AttnArgs {
             pos: pos as u32,
             cap: kcap,
@@ -8179,7 +8231,7 @@ impl<'a> Run<'a> {
                 gate_off: ar.gate,
                 out_off: ar.attn_g,
                 hout: 0,
-                pad: [slot as u32, 0, 0],
+                pad: if self.kv4 { [slot as u32, 0, 0] } else { [0; 3] },
             };
             self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
         }

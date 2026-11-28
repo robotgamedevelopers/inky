@@ -704,6 +704,7 @@ struct KvPrepArgs {
     uint T, p0, ring, cap, k_base, v_base, cs_off, q_off;
     uint k_off, v_off, r_off; int kdyn_off, vdyn_off; uint qp_off, rp_off, qhalf;
     uint kconv_w, vconv_w, qclip_w, relclip_w; float log_alpha, log_floor; uint is_full; int kpos0;   // kpos0: position of K/V index 0
+    uint sink_off, slot_idx, pad0, pad1;
 };
 #pragma clang fp contract(off) reassociate(off)
 kernel void k_kvprep_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
@@ -712,8 +713,7 @@ kernel void k_kvprep_b(device const uchar * PB [[buffer(1)]], device float * A [
                        ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float red[4][8];
     const uint t = tgp.x, g = tgp.y, pos = a.p0 + t;
-    const bool is_full = (a.is_full & 1u) != 0u;
-    const float tau = is_full ? 1.0f + a.log_alpha * log(max(1.0f, float(pos + 1) / a.log_floor)) : 1.0f;
+    const float tau = a.is_full ? 1.0f + a.log_alpha * log(max(1.0f, float(pos + 1) / a.log_floor)) : 1.0f;
     device const float * qclip = (device const float *) (PB + a.qclip_w);
     float q[3];
     for (int h = 0; h < 3; h++) {
@@ -752,10 +752,10 @@ kernel void k_kvprep_b(device const uchar * PB [[buffer(1)]], device float * A [
     for (int i = 0; i < 5; i++) tot[i] = red[0][i] + red[1][i] + red[2][i] + red[3][i];
 #ifdef KV4
     threadgroup float wht_sh[128];
-    const uint slot = (a.is_full >> 8) & 0xFFu;
+    const uint slot = a.slot_idx;
     const float sk_rad = kv4_rademacher(slot * 2u, g, tid);
     const float sv_rad = kv4_rademacher(slot * 2u + 1u, g, tid);
-    const float mu_r = float(((device const half *) (PB + KV4_DC_OFF))[(slot * NKV + g) * HD + tid]);
+    const float mu_r = kv4_finite_or_zero(float(((device const half *) (PB + KV4_DC_OFF))[(slot * NKV + g) * HD + tid]));
     for (int h = 0; h < 3; h++) {
         const uint H = g * 3 + h;
         const float f = clamp(QK_CLIP / (sqrt(tot[h]) + 1e-6f), 0.0f, 1.0f) * tau * 0.08838834764831845f;
@@ -763,8 +763,8 @@ kernel void k_kvprep_b(device const uchar * PB [[buffer(1)]], device float * A [
         const float qstored = (a.qhalf & 1) ? float(half(qr)) : qr;
         if (a.qhalf & 1) ((device half *) (A + a.qp_off))[t * (NH * HD) + H * HD + tid] = half(qr);
         else A[a.qp_off + t * (NH * HD) + H * HD + tid] = qr;
-        const float dc_b = kv4_reduce128(qstored * mu_r, sg, lane, wht_sh);
-        if (tid == 0 && (a.qhalf & 4u) != 0u && !isnan(dc_b) && !isinf(dc_b)) A[a.ring + t * NH + H] -= dc_b;
+        const float dc_b = kv4_finite_or_zero(kv4_reduce128(qstored * mu_r, sg, lane, wht_sh));
+        if (tid == 0) A[a.sink_off + t * NH + H] -= dc_b;
     }
 #else
     for (int h = 0; h < 3; h++) {
@@ -776,7 +776,7 @@ kernel void k_kvprep_b(device const uchar * PB [[buffer(1)]], device float * A [
     if (tid < 48) A[a.rp_off + t * (NH * NREL) + (g * 3 + tid / 16) * NREL + tid % 16] = r * clamp(REL_CLIP / (sqrt(rn) + 1e-6f), 0.0f, 1.0f) * tau;
     const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrt(tot[4] / HD + 1e-6f);
     const float k = kv[0] * kf, v = kv[1] * vf;
-    const uint idx = ((a.qhalf & 4u) == 0u && a.ring != 0u) ? (pos % a.cap) : (uint) ((int) pos - a.kpos0);
+    const uint idx = a.ring ? (pos % a.cap) : (uint) ((int) pos - a.kpos0);
 #ifdef KV4
     const float k_rot = wht128_tg(sk_rad * k, tid, sg, lane, wht_sh) - mu_r;
     const float v_rot = wht128_tg(sv_rad * v, tid, sg, lane, wht_sh);
@@ -1280,12 +1280,13 @@ kernel void k_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[b
 }
 // accumulator layout probe for k_attn_h's P.V op (same format as k_layout)
 kernel void k_layout_att(device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]], constant uint & out_off [[buffer(5)]], ushort tid [[thread_index_in_threadgroup]]) {
-#ifdef KV4
-    (void) A; (void) KV; (void) out_off; (void) tid;
-#else
     threadgroup half sp[AQ * AK];
     auto tp = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sp, dextents<int32_t, 2>(AK, AQ));
+#ifdef KV4
+    auto tv0 = tensor((device half *) KV, dextents<int32_t, 2>(HD, AK), array<int, 2>({1, HD}));
+#else
     auto tv0 = tensor(KV, dextents<int32_t, 2>(HD, AK), array<int, 2>({1, HD}));
+#endif
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(AQ, HD, AK, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
                               execution_simdgroups<8>> mm_pv;
     auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();
@@ -1294,7 +1295,6 @@ kernel void k_layout_att(device float * A [[buffer(2)]], device kv_t * KV [[buff
         if (co.is_valid_element(i)) { const auto ix = co.get_multidimensional_index(i); o[i] = (ix[0] << 16) | ix[1]; } else o[i] = -1;
     }
     o[63] = co.get_capacity();
-#endif
 }
 #endif // NO_MPP
 
@@ -1984,10 +1984,10 @@ kernel void k_kvprep_b_blk(device const uchar * PB [[buffer(1)]], device float *
     for (int i = 0; i < 5; i++) tot[i] = red[0][i] + red[1][i] + red[2][i] + red[3][i];
 #ifdef KV4
     threadgroup float wht_sh[128];
-    const uint slot = (a.is_full >> 8) & 0xFFu;
+    const uint slot = a.slot_idx;
     const float sk_rad = kv4_rademacher(slot * 2u, g, tid);
     const float sv_rad = kv4_rademacher(slot * 2u + 1u, g, tid);
-    const float mu_r = float(((device const half *) (PB + KV4_DC_OFF))[(slot * NKV + g) * HD + tid]);
+    const float mu_r = kv4_finite_or_zero(float(((device const half *) (PB + KV4_DC_OFF))[(slot * NKV + g) * HD + tid]));
     for (int h = 0; h < 3; h++) {
         const uint H = g * 3 + h;
         const float f = clamp(QK_CLIP / (sqrt(tot[h]) + 1e-6f), 0.0f, 1.0f) * tau * 0.08838834764831845f;
@@ -1995,8 +1995,8 @@ kernel void k_kvprep_b_blk(device const uchar * PB [[buffer(1)]], device float *
         const float qstored = (a.qhalf & 1) ? float(half(qr)) : qr;
         if (a.qhalf & 1) ((device half *) (A + a.qp_off))[t * (NH * HD) + H * HD + tid] = half(qr);
         else A[a.qp_off + t * (NH * HD) + H * HD + tid] = qr;
-        const float dc_b = kv4_reduce128(qstored * mu_r, sg, lane, wht_sh);
-        if (tid == 0 && (a.qhalf & 4u) != 0u && !isnan(dc_b) && !isinf(dc_b)) A[a.ring + t * NH + H] -= dc_b;
+        const float dc_b = kv4_finite_or_zero(kv4_reduce128(qstored * mu_r, sg, lane, wht_sh));
+        if (tid == 0) A[a.sink_off + t * NH + H] -= dc_b;
     }
 #else
     for (int h = 0; h < 3; h++) {

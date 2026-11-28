@@ -22,57 +22,66 @@ ScaleBytes  == 2
 RowBytes    == NibbleBytes + ScaleBytes
 DcRowBytes  == 256
 
+\* `k_attn_grp_dec` cooperative 32-row tile (`32 * 33 = 1056` `ushort`s) and
+\* `BArena` `/66` scratch alignment (`2112` floats = `8448` bytes = `lcm(256, 66)`).
+TileRows           == 32
+TileUshortsPerRow  == 33
+TileUshorts        == TileRows * TileUshortsPerRow
+ScratchAlignFloats == 2112
+
 PosSeq      == <<0, 1, 31, 32, 63>>
 NPos        == Len(PosSeq)
 NCoords     == Cap * Passes * 2 * Heads * NPos
 
-BlockStride  == Passes * 2 * Heads * B * RowBytes
+HeadBytes    == B * RowBytes
+PlaneBytes   == Heads * HeadBytes
+PassBytes    == 2 * PlaneBytes
+BlockStride  == Passes * PassBytes
 DcTableBytes == Passes * Heads * DcRowBytes
-
-\* Specification formulas (not called by Next).
-FormulaNib(s, p, k, h, pos) ==
-  s * BlockStride + (((p * 2 + k) * Heads + h) * B + pos) * RowBytes
-
-FormulaSc(s, p, k, h, pos) ==
-  FormulaNib(s, p, k, h, pos) + NibbleBytes
-
-FormulaDc(p, h) ==
-  (p * Heads + h) * DcRowBytes
 
 At(s, p, k, h, pi) ==
   (((s * Passes + p) * 2 + k) * Heads + h) * NPos + (pi - 1)
 
-VARIABLES s, p, k, h, pi, nib_addr, sc_addr, dc_addr, seen, dc_seen
-vars == <<s, p, k, h, pi, nib_addr, sc_addr, dc_addr, seen, dc_seen>>
+VARIABLES s, p, k, h, pi, nib_addr, sc_addr, dc_addr, prev_end, seen, dc_seen
+vars == <<s, p, k, h, pi, nib_addr, sc_addr, dc_addr, prev_end, seen, dc_seen>>
 
 Init ==
   /\ s = 0 /\ p = 0 /\ k = 0 /\ h = 0 /\ pi = 1
   /\ nib_addr = 0
   /\ sc_addr = NibbleBytes
   /\ dc_addr = 0
+  /\ prev_end = 0
   /\ seen = << <<0, NibbleBytes + ScaleBytes>> >>
   /\ dc_seen = << <<0, DcRowBytes>> >>
 
+\* Advance coordinates via odometer carry (independent of `At` / `Ordered` inverse division)
+\* and compute byte offsets using Metal's `KV_PASS_BYTES` / `KV_PLANE_BYTES` / `KV_HEAD_BYTES`
+\* additive axis strides.
 Next ==
   \/ /\ At(s, p, k, h, pi) < NCoords - 1
-     /\ LET n    == At(s, p, k, h, pi) + 1
-            q1   == n \div NPos
-            ppi  == (n - q1 * NPos) + 1
-            q2   == q1 \div Heads
-            hh   == q1 - q2 * Heads
-            q3   == q2 \div 2
-            kk   == q2 - q3 * 2
-            ss   == q3 \div Passes
-            pp   == q3 - ss * Passes
+     /\ LET c_pi == pi = NPos
+            ppi  == IF c_pi THEN 1 ELSE pi + 1
+            c_h  == c_pi /\ (h = Heads - 1)
+            hh   == IF ~c_pi THEN h ELSE IF c_h THEN 0 ELSE h + 1
+            c_k  == c_h /\ (k = 1)
+            kk   == IF ~c_h THEN k ELSE IF c_k THEN 0 ELSE k + 1
+            c_p  == c_k /\ (p = Passes - 1)
+            pp   == IF ~c_k THEN p ELSE IF c_p THEN 0 ELSE p + 1
+            ss   == IF c_p THEN s + 1 ELSE s
             pos  == PosSeq[ppi]
-            step_bytes  == IF Bug = "stride64" THEN NibbleBytes ELSE NibbleBytes + ScaleBytes
+            step_bytes  == IF Bug = "stride64" THEN NibbleBytes ELSE RowBytes
             slot_stride == IF Bug = "nosc"
                            THEN Passes * 2 * Heads * B * NibbleBytes
-                           ELSE Passes * 2 * Heads * B * (NibbleBytes + ScaleBytes)
-            na   == ss * slot_stride + (((pp * 2 + kk) * Heads + hh) * B + pos) * step_bytes
+                           ELSE BlockStride
+            na   == ss * slot_stride
+                    + pp * PassBytes
+                    + kk * PlaneBytes
+                    + hh * HeadBytes
+                    + pos * step_bytes
             sa   == na + NibbleBytes
             da   == IF Bug = "dcslot" THEN hh * DcRowBytes ELSE (pp * Heads + hh) * DcRowBytes
         IN /\ s' = ss /\ p' = pp /\ k' = kk /\ h' = hh /\ pi' = ppi
+           /\ prev_end' = sc_addr + ScaleBytes
            /\ nib_addr' = na
            /\ sc_addr'  = sa
            /\ dc_addr'  = da
@@ -83,11 +92,36 @@ Next ==
   \/ /\ At(s, p, k, h, pi) = NCoords - 1
      /\ UNCHANGED vars
 
+\* Non-circular `Ordered` invariant: checks strictly monotonic step progression (`prev_end <= nib_addr`)
+\* and recovers every coordinate `(s, p, k, h, PosSeq[pi])` from `nib_addr` / `dc_addr` via integer
+\* division & modulo (`\div`, `%`), plus verifies `32x33` `ushort` tile copy & `/66` scratch alignment.
+TileAndScratchAligned ==
+  /\ TileUshorts * 2 = TileRows * RowBytes
+  /\ (RowBytes % 2) = 0
+  /\ (TileUshortsPerRow - 1) * 2 = NibbleBytes
+  /\ (ScratchAlignFloats % 64) = 0
+  /\ ((ScratchAlignFloats * 4) % RowBytes) = 0
+  /\ \A m \in 0..Cap : (((m * ScratchAlignFloats) * 4) % RowBytes) = 0
+
 Ordered ==
-  /\ nib_addr = FormulaNib(s, p, k, h, PosSeq[pi])
-  /\ sc_addr  = FormulaSc(s, p, k, h, PosSeq[pi])
-  /\ (sc_addr % 2) = 0
-  /\ dc_addr  = FormulaDc(p, h)
+  LET row_idx  == nib_addr \div RowBytes
+      head_idx == row_idx \div B
+      pk_idx   == head_idx \div Heads
+      sp_idx   == pk_idx \div 2
+      dc_idx   == dc_addr \div DcRowBytes
+  IN /\ prev_end <= nib_addr
+     /\ (nib_addr % RowBytes) = 0
+     /\ (row_idx % B) = PosSeq[pi]
+     /\ (head_idx % Heads) = h
+     /\ (pk_idx % 2) = k
+     /\ (sp_idx % Passes) = p
+     /\ (sp_idx \div Passes) = s
+     /\ sc_addr - nib_addr = NibbleBytes
+     /\ (sc_addr % 2) = 0
+     /\ (dc_addr % DcRowBytes) = 0
+     /\ (dc_idx % Heads) = h
+     /\ (dc_idx \div Heads) = p
+     /\ TileAndScratchAligned
 
 Inside ==
   /\ nib_addr + NibbleBytes = sc_addr

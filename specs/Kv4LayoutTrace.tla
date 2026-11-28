@@ -1,6 +1,6 @@
 ---------------------------- MODULE Kv4LayoutTrace --------------------------
 \* Runtime trace conformance spec binding `src/blocks.rs` (`KvMode::Kv4`
-\* `BlockPool::offset`, `metal_in_slot_byte_offset_mode`, `kv4_key_row`, and
+\* `BlockPool::offset`, `metal_in_slot_byte_offset_mode`, `kv4_key_row_at`, and
 \* `kv4_dc_mean_offset`) at production `Full` (8 passes, 540,672 B/slot),
 \* `Window` (40 passes, 2,703,360 B/slot), and `PB` `K_DC_ROT` (48 passes,
 \* 98,304 B) geometry.
