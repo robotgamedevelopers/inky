@@ -159,6 +159,18 @@ start ns-isolation-breach check_mutant ns-isolation-breach block_cache.rs tight 
     'state.namespace = namespace; // MUTANT_ANCHOR_BIND_NAMESPACE' \
     'state.namespace = 0; let _ = namespace;'
 
+# 9. ownership_snapshot treating a live lane's reply head (reasons 0, heads > 0) as dead
+start held-head-snapshot check_mutant held-head-snapshot block_cache.rs reply \
+    'Invariant GenerationAndTreeConsistent is violated' \
+    'if st.reasons == 0 && st.heads == 0 {' \
+    'if st.reasons == 0 {'
+
+# 10. evict_start_inner spilling a transient reply head with reasons 0
+start spill-transient-head check_mutant spill-transient-head block_cache.rs reply \
+    'Invariant SpillOwnershipConsistent is violated' \
+    'if allow_spill && st.reasons != 0 && self.spill_store.is_some() { // MUTANT_ANCHOR_SPILL_REASONS' \
+    'if allow_spill && self.spill_store.is_some() {'
+
 failed=0
 for i in "${!pids[@]}"; do
     if wait "${pids[$i]}"; then

@@ -2986,7 +2986,9 @@ impl ServeBlockCache {
             return false;
         };
         self.retained_host_bytes = self.retained_host_bytes.saturating_sub(st.host_bytes());
-        if allow_spill && self.spill_store.is_some() {
+        // A start with no reason is a live lane's transient reply head, superseded within a block:
+        // never persisted (Emma Gemini's re-read; `SpillOwnershipConsistent`).
+        if allow_spill && st.reasons != 0 && self.spill_store.is_some() { // MUTANT_ANCHOR_SPILL_REASONS
             self.spill_retained_start(pools, &st, restore);
         }
         let _ = self.tree.release_start(sid);
