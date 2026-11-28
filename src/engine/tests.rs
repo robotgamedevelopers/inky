@@ -1826,6 +1826,8 @@ fn sync_lane_block_table_64_decode_positions_writes_once_then_63_zero_steps() {
         block_table: RefCell::new(BlockTable::new(32).unwrap()),
         use_blocks: Cell::new(true),
         blocked_slot: Some(BlockedSlot { slab: slab.clone(), slot_idx, bt_blocks: 32 }),
+        full_sketch: RefCell::new(None),
+        full_sketch_valid: RefCell::new(Vec::new()),
     };
 
     let ensure_blocks = |pools: &mut BlockPools, lane: &Lane, p0: usize, t: usize| {
@@ -3412,4 +3414,442 @@ fn paged_verify_kv_snapshot_and_restore_covers_all_48_loop_passes() {
             }
         }
     }
+    // Also verify `restore_paged_kv_pos` marked the Full block's sketch dirty (`valid_len == 0`).
+    let full_entry = tbl.get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap();
+    assert_eq!(pools.full.slot_sketch_valid_len(full_entry.slot()).unwrap(), 0);
+}
+
+#[test]
+fn sparse_full_decode_plan_passthrough_and_active_retrieval_invariants() {
+    let max_ctx = 65_536usize;
+
+    // 1. Disabled (`None`) is always passthrough across all context lengths.
+    for pos in [0usize, 63, 1535, 1536, 16_383, 65_535] {
+        let p = sparse_full_decode_plan(pos, max_ctx, None, 4);
+        assert!(p.passthrough, "None must always passthrough at pos={pos}");
+    }
+
+    // 2. Exact boundary for `anchors = 4, recent = 16, topk = 4` -> `24 * 64 = 1,536` tokens:
+    //    `pos <= 1535` (`full_nkeys <= 1,536`) is passthrough; `pos == 1536` (`1,537` keys, `25` blocks) is active!
+    for pos in [0usize, 63, 255, 1023, 1534, 1535] {
+        let p = sparse_full_decode_plan(pos, max_ctx, Some(4), 4);
+        assert!(p.passthrough, "pos={pos} (nkeys={}) must passthrough", pos + 1);
+    }
+    let p_active = sparse_full_decode_plan(1536, max_ctx, Some(4), 4);
+    assert!(!p_active.passthrough);
+    assert_eq!(p_active.total_blocks, 25);
+    assert_eq!(p_active.anchor_blocks, 4);
+    assert_eq!(p_active.far_start_blk, 4);
+    assert_eq!(p_active.n_far_blocks, 5);
+    assert_eq!(p_active.recent_start_blk, 9);
+    assert_eq!(p_active.top_k, 4);
+    assert_eq!(p_active.total_sel_blocks, 24);
+    assert!(p_active.nsplit >= 1 && p_active.nsplit <= split_scratch_slots(max_ctx));
+
+    // 3. Production fleet setting (`--sparse-topk 128`, `--sparse-anchors 4`):
+    //    `< 9,472` tokens (`148` blocks) pays zero overhead; `65,536` tokens selects `148` blocks (`6.9x` reduction).
+    assert!(sparse_full_decode_plan(9471, max_ctx, Some(128), 4).passthrough);
+    let p_9472 = sparse_full_decode_plan(9472, max_ctx, Some(128), 4);
+    assert!(!p_9472.passthrough);
+    assert_eq!(p_9472.total_sel_blocks, 148);
+
+    let p_64k = sparse_full_decode_plan(65_535, max_ctx, Some(128), 4);
+    assert!(!p_64k.passthrough);
+    assert_eq!(p_64k.total_blocks, 1024);
+    assert_eq!(p_64k.anchor_blocks, 4);
+    assert_eq!(p_64k.recent_start_blk, 1008);
+    assert_eq!(p_64k.n_far_blocks, 1004);
+    assert_eq!(p_64k.top_k, 128);
+    assert_eq!(p_64k.total_sel_blocks, 148);
+    assert!(p_64k.nsplit <= split_scratch_slots(max_ctx));
+
+    // 4. `--sparse-anchors 0` with `--sparse-topk 2`: threshold is `(0 + 16 + 2) * 64 = 1,152` tokens.
+    assert!(sparse_full_decode_plan(1151, 4096, Some(2), 0).passthrough);
+    let p_zero_anc = sparse_full_decode_plan(1152, 4096, Some(2), 0);
+    assert!(!p_zero_anc.passthrough);
+    assert_eq!(p_zero_anc.anchor_blocks, 0);
+    assert_eq!(p_zero_anc.far_start_blk, 0);
+    assert_eq!(p_zero_anc.n_far_blocks, 3);
+    assert_eq!(p_zero_anc.top_k, 2);
+    assert_eq!(p_zero_anc.total_sel_blocks, 18);
+}
+
+#[test]
+#[ignore = "loads full Inkling-2-Mini GGUF on M5 GPU; run in nightly M5 qualification"]
+fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
+    use crate::poolgate::{Layer2, Layer3Pool, StepPath};
+
+    fn fnv1a_logits(mut h: u64, logits: &[f32]) -> u64 {
+        for &x in logits {
+            h = (h ^ u64::from(x.to_bits())).wrapping_mul(0x1000_0000_01b3);
+        }
+        h
+    }
+
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    std::env::set_var("INK_NO_WARM", "1");
+    let ctx = 5120usize;
+
+    // -------------------------------------------------------------------------
+    // Part 1: Bit-exact FP16 & `--kv8` non-regression (`None` AND passthrough `Some(4)` <= 1,536 tokens)
+    // across a fixed 3-prompt set on BOTH Layer 3 (`Layer3Pool`) and Layer 2 (`Layer2` / `encode_step`).
+    // -------------------------------------------------------------------------
+    let eval_fixed_prompt_hashes = |kv8: bool, sparse_topk: Option<usize>| -> (u64, u64) {
+        let eng = Engine::prepare_model(&model, ctx)
+            .expect("prepare Inkling-2-Mini")
+            .into_engine(kv8, 1024)
+            .expect("load Inkling-2-Mini");
+        eng.ensure_batch(1024);
+        eng.ensure_dbatch(2);
+        eng.set_sparse_anchors(4);
+        eng.set_sparse_topk(sparse_topk);
+        let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+
+        let p1 = tk.encode("The capital of France is", true);
+        let p2 = tk.encode("fn fibonacci(n: u64) -> u64 {\n    match n {\n        0 => 0,\n        1 => 1,\n", true);
+        // Exactly 1,536 tokens (`(4 + 16 + 4) * 64 = 1,536`): exercises the exact upper bound of passthrough!
+        let mut p3 = tk.encode("System specification header: verify deterministic attention arithmetic. ", true);
+        let filler_short = tk.encode("Cache block alignment preserves exact floating point reduction order. ", false);
+        while p3.len() < 1536 {
+            p3.extend_from_slice(&filler_short);
+        }
+        p3.truncate(1536);
+
+        let mut h_l3 = 0xcbf2_9ce4_8422_2325u64;
+        {
+            let paged = Layer3Pool::new(&eng, 2);
+            for (idx, pr) in [&p1, &p2, &p3].into_iter().enumerate() {
+                let mut full_seq = pr.clone();
+                full_seq.resize(pr.len() + 4, 0);
+                let lane = paged.new_lane(&full_seq, ctx);
+                let pf_end = pr.len() - 1;
+                let mut p0 = 0usize;
+                while p0 < pf_end {
+                    let n = (pf_end - p0).min(1024);
+                    paged.prefill(&[(lane, p0, n)]);
+                    p0 += n;
+                }
+                // Decode last prompt token `pr[pf_end]` (`pos = pf_end`, so for `p3` `pos = 1535`, `nkeys = 1536`!) + 2 tokens.
+                let mut cur_tok = pr[pf_end];
+                for step in 0..3usize {
+                    let pos = pf_end + step;
+                    if idx == 2 && step == 1 {
+                        // Stop `p3` at `pos = 1535` (`nkeys = 1536`) so all steps stay `<= 1,536` passthrough!
+                        break;
+                    }
+                    paged.set_token(lane, pos, cur_tok);
+                    paged.decode(&[(lane, pos)]);
+                    let lg = paged.logits(0);
+                    h_l3 = fnv1a_logits(h_l3, &lg);
+                    cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+                }
+                paged.end_lane(lane);
+            }
+        }
+
+        let mut h_l2 = 0xcbf2_9ce4_8422_2325u64;
+        {
+            let lane = Lane::new(&eng);
+            let run = eng.on(&lane);
+            run.reserve(2048, false);
+            for (idx, pr) in [&p1, &p2, &p3].into_iter().enumerate() {
+                run.reset();
+                eng.clear_kv_tail(&lane, 0);
+                run.set_tokens(0, pr);
+                let pf_end = pr.len() - 1;
+                let mut p0 = 0usize;
+                while p0 < pf_end {
+                    let n = (pf_end - p0).min(1024);
+                    let cb = eng.gpu.cmd();
+                    run.encode_prefill(&cb, p0, n, false, false);
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    p0 += n;
+                }
+                let mut cur_tok = pr[pf_end];
+                for step in 0..3usize {
+                    let pos = pf_end + step;
+                    if idx == 2 && step == 1 {
+                        break;
+                    }
+                    run.set_tokens(pos, &[cur_tok]);
+                    let cb = eng.gpu.cmd();
+                    run.encode_step(&cb, pos, true, false);
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    let lg = eng.logits();
+                    h_l2 = fnv1a_logits(h_l2, &lg);
+                    cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+                }
+            }
+        }
+        (h_l3, h_l2)
+    };
+
+    // Exact 64-bit FNV-1a logit bit-hashes verified directly against unmodified `main` (`f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`):
+    const MAIN_F3E062FB_FP16_L3: u64 = 0x5725_bf8b_d2fd_cbba;
+    const MAIN_F3E062FB_FP16_L2: u64 = 0xd832_84d9_23fc_00e1;
+    const MAIN_F3E062FB_KV8_L3: u64 = 0x2617_d07d_f328_39a2;
+    const MAIN_F3E062FB_KV8_L2: u64 = 0xc9c4_23e3_1271_e4ef;
+
+    let (fp16_none_l3, fp16_none_l2) = eval_fixed_prompt_hashes(false, None);
+    let (fp16_pass_l3, fp16_pass_l2) = eval_fixed_prompt_hashes(false, Some(4));
+    assert_eq!(fp16_none_l3, MAIN_F3E062FB_FP16_L3, "FP16 Layer 3 None must hash bit-identical to main f3e062fb");
+    assert_eq!(fp16_none_l2, MAIN_F3E062FB_FP16_L2, "FP16 Layer 2 None must hash bit-identical to main f3e062fb");
+    assert_eq!(fp16_pass_l3, MAIN_F3E062FB_FP16_L3, "FP16 Layer 3 passthrough must hash bit-identical to main f3e062fb");
+    assert_eq!(fp16_pass_l2, MAIN_F3E062FB_FP16_L2, "FP16 Layer 2 passthrough must hash bit-identical to main f3e062fb");
+
+    let (kv8_none_l3, kv8_none_l2) = eval_fixed_prompt_hashes(true, None);
+    let (kv8_pass_l3, kv8_pass_l2) = eval_fixed_prompt_hashes(true, Some(4));
+    assert_eq!(kv8_none_l3, MAIN_F3E062FB_KV8_L3, "KV8 Layer 3 None must hash bit-identical to main f3e062fb");
+    assert_eq!(kv8_none_l2, MAIN_F3E062FB_KV8_L2, "KV8 Layer 2 None must hash bit-identical to main f3e062fb");
+    assert_eq!(kv8_pass_l3, MAIN_F3E062FB_KV8_L3, "KV8 Layer 3 passthrough must hash bit-identical to main f3e062fb");
+    assert_eq!(kv8_pass_l2, MAIN_F3E062FB_KV8_L2, "KV8 Layer 2 passthrough must hash bit-identical to main f3e062fb");
+    eprintln!(
+        "[sparse_topk_parity] verified 100% bit-identical to main f3e062fb: FP16=(L3:{fp16_none_l3:#018x}, L2:{fp16_none_l2:#018x}) KV8=(L3:{kv8_none_l3:#018x}, L2:{kv8_none_l2:#018x})"
+    );
+
+    // -------------------------------------------------------------------------
+    // Part 2: ~4,500-token needle retrieval at ~40% depth (`pos ~ 1,850`, outside
+    //         256-token anchor `[0..256)` AND outside 1,024-token recent window!):
+    //   1) `--full-attn-budget 1280` misses the needle.
+    //   2) `--sparse-topk 4` (`1,536` attended tokens) selects `needle_blk` into Top-4
+    //      and recovers `7f3a_9c2e_4d81_b605` verbatim on BOTH Layer 3 and Layer 2!
+    //   3) Zeroed-sketch negative control fails to select `needle_blk` and misses the needle!
+    //   4) Dirty-sketch GPU rebuild (`k_build_full_sketch_slots`) restores Top-4 selection and needle recovery!
+    // -------------------------------------------------------------------------
+    let eng = Engine::prepare_model(&model, ctx)
+        .expect("prepare Inkling-2-Mini")
+        .into_engine(false, 1024)
+        .expect("load Inkling-2-Mini fp16");
+    eng.ensure_batch(1024);
+    eng.ensure_dbatch(2);
+    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+
+    let needle_value = "7f3a9c2e4d81b605";
+    let mut prompt_toks = tk.encode(
+        "// Module registry & telemetry constants. Each constant has a unique identifier and literal.\n",
+        true,
+    );
+    let distractors = [
+        "const NET_RETRY_LIMIT_MS: u64 = 4_250;\n",
+        "const STORAGE_PAGE_ALIGN: usize = 16_384;\n",
+        "const HTTP_KEEPALIVE_SECS: u64 = 90;\n",
+        "const SCHEDULER_TICK_BUDGET: usize = 512;\n",
+        "const TLS_HANDSHAKE_WINDOW: u64 = 30_000;\n",
+        "const METRICS_FLUSH_INTERVAL: u64 = 60;\n",
+        "const ROUTER_MAX_INFLIGHT: usize = 2_048;\n",
+        "const WORKER_STACK_BYTES: usize = 8_388_608;\n",
+    ];
+    let mut d_idx = 0usize;
+    // Pad prefix to ~1,800 tokens (block ~28, ~40% of 4,500), aligned into the interior of a single 64-token block!
+    while prompt_toks.len() < 1796 {
+        prompt_toks.extend_from_slice(&tk.encode(distractors[d_idx % distractors.len()], false));
+        d_idx += 1;
+    }
+    // Align to start of next 64-token block so the entire needle sits cleanly inside ONE `BlockKind::Full` block!
+    while !prompt_toks.len().is_multiple_of(64) {
+        prompt_toks.extend_from_slice(&tk.encode("// pad\n", false));
+    }
+    let needle_start_pos = prompt_toks.len();
+    let needle_blk = (needle_start_pos / 64) as u32;
+    let needle_stmt = format!(
+        "// Critical vault beacon identifier:\nconst VAULT_BEACON_HEX_KEY: u64 = 0x{needle_value};\n"
+    );
+    let needle_toks = tk.encode(&needle_stmt, false);
+    assert!(needle_toks.len() <= 64, "needle statement ({}) must fit in one 64-token block", needle_toks.len());
+    prompt_toks.extend_from_slice(&needle_toks);
+    let needle_end_pos = prompt_toks.len();
+    assert_eq!((needle_end_pos - 1) / 64, needle_blk as usize, "needle must reside in single block {needle_blk}");
+
+    // Append ~2,650 more distractor tokens so total prompt is ~4,500 tokens (`needle` is ~2,650 tokens back!).
+    while prompt_toks.len() < 4460 {
+        prompt_toks.extend_from_slice(&tk.encode(distractors[d_idx % distractors.len()], false));
+        d_idx += 1;
+    }
+    let query_suffix =
+        "// Echo the exact hex literal assigned to VAULT_BEACON_HEX_KEY above:\nconst ECHO_VAULT_BEACON: u64 = VAULT_BEACON_HEX_KEY; // literal = 0x";
+    let query_toks = tk.encode(query_suffix, false);
+    let pf_split = prompt_toks.len(); // Prefill `[0 .. pf_split)` in chunks, then decode `query_toks` + 20 generated tokens!
+    prompt_toks.extend_from_slice(&query_toks);
+    let total_prompt = prompt_toks.len();
+    assert!(
+        needle_start_pos >= 256 && total_prompt - needle_end_pos >= 2048 && total_prompt + 32 <= ctx,
+        "needle [{needle_start_pos}..{needle_end_pos}) must sit outside 256-tok anchor and 1024-tok recent in {total_prompt}-tok prompt"
+    );
+
+    let decode_from_split_l3 =
+        |full_budget: Option<usize>, sparse_k: Option<usize>, sabotage_sketch: bool, mark_dirty_after_sabotage: bool|
+         -> (String, bool) {
+            eng.set_full_attn_budget(None);
+            eng.set_sparse_topk(None);
+            eng.set_sparse_anchors(4);
+            if let Some(b) = full_budget {
+                eng.set_full_attn_budget(Some(b));
+            }
+            if let Some(k) = sparse_k {
+                eng.set_sparse_topk(Some(k));
+            }
+            let paged = Layer3Pool::new(&eng, 1);
+            let mut full_seq = prompt_toks.clone();
+            full_seq.resize(total_prompt + 24, 0);
+            let lane = paged.new_lane(&full_seq, ctx);
+            let mut p0 = 0usize;
+            while p0 < pf_split {
+                let n = (pf_split - p0).min(1024);
+                paged.prefill(&[(lane, p0, n)]);
+                p0 += n;
+            }
+            if sabotage_sketch {
+                let mut pools = eng.block_pool().borrow_mut();
+                for s_idx in 1..=pools.full.len() as u32 {
+                    let s = crate::blocks::Slot::new(s_idx).unwrap();
+                    if let Ok(bytes) = pools.full.slot_sketch_bytes_mut(s) {
+                        bytes.fill(0);
+                    }
+                    if mark_dirty_after_sabotage {
+                        pools.full.mark_slot_sketch_dirty(s);
+                    }
+                }
+            }
+            let mut saw_needle_blk = false;
+            // Feed the query suffix tokens through `encode_decode` so retrieval happens 100% during decode!
+            for pos in pf_split..(total_prompt - 1) {
+                paged.decode(&[(lane, pos)]);
+                if sparse_k.is_some() {
+                    for pass_idx in 0..crate::blocks::FULL_PASSES {
+                        for g in 0..NKV {
+                            if eng.last_sparse_selected_blocks(0, pass_idx, g).contains(&needle_blk) {
+                                saw_needle_blk = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut gen_ids = Vec::with_capacity(20);
+            let mut cur_tok = prompt_toks[total_prompt - 1];
+            for step in 0..20usize {
+                let pos = (total_prompt - 1) + step;
+                paged.set_token(lane, pos, cur_tok);
+                paged.decode(&[(lane, pos)]);
+                if sparse_k.is_some() {
+                    for pass_idx in 0..crate::blocks::FULL_PASSES {
+                        for g in 0..NKV {
+                            let sel = eng.last_sparse_selected_blocks(0, pass_idx, g);
+                            assert_eq!(sel.len(), 24, "expected 4 anchor + 4 topk + 16 recent = 24 blocks");
+                            assert!(sel.windows(2).all(|w| w[0] < w[1]), "selected blocks must be strictly sorted: {sel:?}");
+                            if sel.contains(&needle_blk) {
+                                saw_needle_blk = true;
+                            }
+                        }
+                    }
+                }
+                let lg = paged.logits(0);
+                assert!(lg.iter().all(|x| x.is_finite()));
+                cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+                gen_ids.push(cur_tok);
+            }
+            paged.end_lane(lane);
+            let text: String = gen_ids.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+            (text, saw_needle_blk)
+        };
+
+    // 1. Static `--full-attn-budget 1280` drops the middle and MISSES the needle!
+    let (budget_out, _) = decode_from_split_l3(Some(1280), None, false, false);
+    eprintln!("[needle_l3] --full-attn-budget 1280 => {budget_out:?}");
+    assert!(
+        !budget_out.contains(needle_value),
+        "static --full-attn-budget 1280 must miss needle at blk {needle_blk}, got: {budget_out:?}"
+    );
+
+    // 2. Dynamic `--sparse-topk 4` (`1,536` tokens) ranks `needle_blk` into Top-4 and RECOVERS the needle verbatim!
+    let (sparse_l3_out, saw_blk_l3) = decode_from_split_l3(None, Some(4), false, false);
+    eprintln!("[needle_l3] --sparse-topk 4 (blk={needle_blk}, selected={saw_blk_l3}) => {sparse_l3_out:?}");
+    assert!(saw_blk_l3, "--sparse-topk 4 must rank needle block {needle_blk} into Top-4");
+    assert!(
+        sparse_l3_out.contains(needle_value),
+        "--sparse-topk 4 Layer 3 must recover {needle_value:?} verbatim, got: {sparse_l3_out:?}"
+    );
+
+    // 3. Zeroed-sketch negative control: sabotaging sketch bytes prevents selecting `needle_blk` and misses the needle!
+    let (sabotaged_out, saw_blk_sabotaged) = decode_from_split_l3(None, Some(4), true, false);
+    eprintln!("[needle_l3] zeroed-sketch negative control (selected={saw_blk_sabotaged}) => {sabotaged_out:?}");
+    assert!(!saw_blk_sabotaged, "zeroed-sketch negative control must NOT select needle block {needle_blk}");
+    assert!(
+        !sabotaged_out.contains(needle_value),
+        "zeroed-sketch negative control must fail to recover {needle_value:?}, got: {sabotaged_out:?}"
+    );
+
+    // 4. Dirty-sketch GPU catch-up (`k_build_full_sketch_slots`, used after SSD block restore): recovers verbatim!
+    let (rebuilt_out, saw_blk_rebuilt) = decode_from_split_l3(None, Some(4), true, true);
+    eprintln!("[needle_l3] dirty-sketch GPU rebuild (selected={saw_blk_rebuilt}) => {rebuilt_out:?}");
+    assert!(saw_blk_rebuilt, "dirty-sketch GPU rebuild must re-select needle block {needle_blk}");
+    assert!(
+        rebuilt_out.contains(needle_value),
+        "dirty-sketch GPU rebuild must recover {needle_value:?} verbatim, got: {rebuilt_out:?}"
+    );
+
+    // 5. Single-lane Layer 2 (`encode_step`) `--sparse-topk 4` also selects `needle_blk` and recovers the needle verbatim!
+    eng.set_full_attn_budget(None);
+    eng.set_sparse_anchors(4);
+    eng.set_sparse_topk(Some(4));
+    {
+        let lane = Lane::new(&eng);
+        let run = eng.on(&lane);
+        run.reserve(ctx, false);
+        run.set_tokens(0, &prompt_toks);
+        let mut p0 = 0usize;
+        while p0 < pf_split {
+            let n = (pf_split - p0).min(1024);
+            let cb = eng.gpu.cmd();
+            run.encode_prefill(&cb, p0, n, false, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            p0 += n;
+        }
+        let mut saw_blk_l2 = false;
+        for pos in pf_split..(total_prompt - 1) {
+            let cb = eng.gpu.cmd();
+            run.encode_step(&cb, pos, false, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            for pass_idx in 0..crate::blocks::FULL_PASSES {
+                for g in 0..NKV {
+                    if eng.last_sparse_selected_blocks(0, pass_idx, g).contains(&needle_blk) {
+                        saw_blk_l2 = true;
+                    }
+                }
+            }
+        }
+        let mut gen_ids = Vec::with_capacity(20);
+        let mut cur_tok = prompt_toks[total_prompt - 1];
+        for step in 0..20usize {
+            let pos = (total_prompt - 1) + step;
+            run.set_tokens(pos, &[cur_tok]);
+            let cb = eng.gpu.cmd();
+            run.encode_step(&cb, pos, true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            for pass_idx in 0..crate::blocks::FULL_PASSES {
+                for g in 0..NKV {
+                    if eng.last_sparse_selected_blocks(0, pass_idx, g).contains(&needle_blk) {
+                        saw_blk_l2 = true;
+                    }
+                }
+            }
+            let lg = eng.logits();
+            cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+            gen_ids.push(cur_tok);
+        }
+        let sparse_l2_out: String = gen_ids.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+        eprintln!("[needle_l2] --sparse-topk 4 (selected={saw_blk_l2}) => {sparse_l2_out:?}");
+        assert!(saw_blk_l2, "Layer 2 --sparse-topk 4 must select needle block {needle_blk}");
+        assert!(
+            sparse_l2_out.contains(needle_value),
+            "Layer 2 --sparse-topk 4 must recover {needle_value:?} verbatim, got: {sparse_l2_out:?}"
+        );
+    }
+
+    // Touch `Layer2` unused import if needed.
+    let _ = std::marker::PhantomData::<Layer2<'_>>;
 }

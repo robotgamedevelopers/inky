@@ -203,6 +203,14 @@ impl PreparedModel {
                 0 => None,
                 b => Some(b),
             }),
+            sparse_topk: Cell::new(match SPARSE_TOPK.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => None,
+                k => Some(k),
+            }),
+            sparse_anchors: Cell::new(SPARSE_ANCHORS.load(std::sync::atomic::Ordering::Relaxed)),
+            sparse_buf: RefCell::new(None),
+            last_sparse_meta: Cell::new((0, 0, 0)),
+            last_sparse_task_blks: RefCell::new(Vec::new()),
         };
         eng.ensure_batch(64);
         let ok = !eng.hgemm || eng.layout_ok();

@@ -52,6 +52,255 @@ pub const HD: usize = 128;
 pub const WINDOW_PASSES: usize = 40;
 /// Full-attention layer passes stored in one full block.
 pub const FULL_PASSES: usize = 8;
+/// Sub-blocks per 64-token `BlockKind::Full` block in the `WHT-2bit` page sketch (`8 x 8` tokens).
+pub const WHT2_NSUB: usize = 8;
+/// Tokens summarized per `WHT-2bit` sub-block (`64 / 8 = 8`).
+pub const WHT2_SUB_TOKS: usize = BLOCK / WHT2_NSUB;
+/// Bytes per `(pass, kv_head)` `Wht2HeadSketch` (`256 B` 2-bit codes + `16 B` fp16 scales = `272 B`).
+pub const WHT2_HEAD_SKETCH_BYTES: usize = 272;
+/// Sketch sidecar bytes per 64-token `BlockKind::Full` slot (`8` passes × `8` KV heads × `272 B` = `17,408 B`).
+pub const FULL_SKETCH_BYTES: usize = FULL_PASSES * NKV * WHT2_HEAD_SKETCH_BYTES;
+
+/// Optimal N(0,1) 2-bit Lloyd-Max reconstruction centroids (Max 1960; thresholds `-0.9815988, 0.0, +0.9815988`).
+pub const WHT2_LM2_VAL: [f32; 4] = [-1.5104176, -0.45278004, 0.45278004, 1.5104176];
+
+/// Compact `WHT-2bit` sub-block key sketch for one `(pass_idx, kv_head)` of a 64-token `BlockKind::Full` block.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Wht2HeadSketch {
+    pub k_sk: [[u32; 8]; WHT2_NSUB],
+    pub sc_sk: [u16; WHT2_NSUB],
+}
+
+const _: () = assert!(std::mem::size_of::<Wht2HeadSketch>() == WHT2_HEAD_SKETCH_BYTES);
+const _: () = assert!(WHT2_NSUB * WHT2_SUB_TOKS == BLOCK);
+
+/// Deterministic per-`(pass_idx, kv_head, dim)` Rademacher sign in `{-1.0, +1.0}` matching `sparse_rademacher_sign` in `src/kernels.metal`.
+#[inline]
+pub fn sparse_rademacher_sign(pass_idx: u32, g: u32, d: u32) -> f32 {
+    let mut h = pass_idx
+        .wrapping_mul(2_654_435_761)
+        ^ g.wrapping_mul(2_246_822_519)
+        ^ d.wrapping_mul(3_266_489_917);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    if (h & 1) != 0 { -1.0 } else { 1.0 }
+}
+
+/// Exact normalized 128-point Walsh-Hadamard transform (`H_128^T = H_128`, `H_128^2 = I`), matching `sparse_wht128_tg` in `src/kernels.metal`.
+pub fn wht128_in_place(v: &mut [f32; HD]) {
+    let mut len = 1usize;
+    while len < HD {
+        let step = len * 2;
+        let mut i = 0usize;
+        while i < HD {
+            for j in 0..len {
+                let a = v[i + j];
+                let b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+            i += step;
+        }
+        len = step;
+    }
+    const INV_SQRT_128: f32 = 0.088_388_346;
+    for x in v.iter_mut() {
+        *x *= INV_SQRT_128;
+    }
+}
+
+/// Convert IEEE-754 binary32 to binary16 (`roundTiesToEven`, matching Metal `half(x)`).
+#[inline]
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) as u16) & 0x8000;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let man = b & 0x007f_ffff;
+    if exp == 0xff {
+        return if man != 0 { sign | 0x7e00 } else { sign | 0x7c00 };
+    }
+    let hexp = exp - 127 + 15;
+    if hexp >= 31 {
+        return sign | 0x7c00;
+    }
+    if hexp <= 0 {
+        if hexp < -10 {
+            return sign;
+        }
+        let m = man | 0x0080_0000;
+        let shift = (14 - hexp) as u32;
+        let q = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let half_way = 1u32 << (shift - 1);
+        let rounded = if rem > half_way || (rem == half_way && (q & 1) == 1) { q + 1 } else { q };
+        return sign | (rounded as u16);
+    }
+    let q = ((hexp as u32) << 10) | (man >> 13);
+    let rem = man & 0x1fff;
+    let rounded = if rem > 0x1000 || (rem == 0x1000 && (q & 1) == 1) { q + 1 } else { q };
+    sign.wrapping_add(rounded as u16)
+}
+
+/// Convert IEEE-754 binary16 bits to binary32.
+#[inline]
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x03ff) as u32;
+    if exp == 0 {
+        if man == 0 {
+            return f32::from_bits(sign);
+        }
+        let s = if (h & 0x8000) != 0 { -1.0f32 } else { 1.0f32 };
+        return s * (man as f32) * (1.0f32 / 16_777_216.0f32);
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7f80_0000 | (man << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (man << 13))
+}
+
+#[inline]
+fn kv8_vscale_cpu(row: &[u8]) -> f32 {
+    let w0 = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
+    let w1 = u32::from_le_bytes([row[4], row[5], row[6], row[7]]);
+    let hi = ((w0 & 0x0101_0101).wrapping_mul(0x0804_0201)) >> 24;
+    let lo = ((w1 & 0x0101_0101).wrapping_mul(0x0804_0201)) >> 24;
+    let c = ((hi & 15) << 4) | (lo & 15);
+    ((8 + (c & 7)) as f32) * f32::from_bits(((c >> 3) + 107) << 23)
+}
+
+/// Pure-Rust reference builder for one `BlockKind::Full` slot's `17,408`-byte `WHT-2bit` sketch sidecar,
+/// matching `k_build_full_sketch_blk` / `k_build_full_sketch_slots` in `src/kernels.metal`.
+pub fn compute_full_slot_wht2_sketch_cpu(
+    slot_kv_bytes: &[u8],
+    kvb: u32,
+    valid_len: usize,
+    out_sketch_bytes: &mut [u8],
+) {
+    assert!(kvb == 1 || kvb == 2, "invalid kvb {kvb}");
+    assert_eq!(out_sketch_bytes.len(), FULL_SKETCH_BYTES);
+    let eff_len = valid_len.min(BLOCK);
+    let elem = kvb as usize;
+    let row_bytes = HD * elem;
+    let head_bytes = BLOCK * row_bytes;
+    let plane_bytes = NKV * head_bytes;
+    let pass_bytes = 2 * plane_bytes;
+    assert!(slot_kv_bytes.len() >= FULL_PASSES * pass_bytes);
+
+    for pass_idx in 0..FULL_PASSES {
+        for g in 0..NKV {
+            let k_head_off = pass_idx * pass_bytes + g * head_bytes;
+            let mut sk = Wht2HeadSketch { k_sk: [[0u32; 8]; WHT2_NSUB], sc_sk: [0u16; WHT2_NSUB] };
+            for sb in 0..WHT2_NSUB {
+                let t0 = sb * WHT2_SUB_TOKS;
+                let t1 = (t0 + WHT2_SUB_TOKS).min(eff_len);
+                if t1 > t0 {
+                    let mut rot = [0.0f32; HD];
+                    for t in t0..t1 {
+                        let r_off = k_head_off + t * row_bytes;
+                        let r_slice = &slot_kv_bytes[r_off..r_off + row_bytes];
+                        if kvb == 2 {
+                            for d in 0..HD {
+                                let h = u16::from_le_bytes([r_slice[2 * d], r_slice[2 * d + 1]]);
+                                rot[d] += f16_bits_to_f32(h);
+                            }
+                        } else {
+                            let vsc = kv8_vscale_cpu(r_slice);
+                            for d in 0..HD {
+                                rot[d] += (r_slice[d] as i8 as f32) * vsc;
+                            }
+                        }
+                    }
+                    let inv_cnt = 1.0f32 / ((t1 - t0) as f32);
+                    for (d, val) in rot.iter_mut().enumerate() {
+                        *val = (*val * inv_cnt) * sparse_rademacher_sign(pass_idx as u32, g as u32, d as u32);
+                    }
+                    wht128_in_place(&mut rot);
+                    let ss: f32 = rot.iter().map(|&x| x * x).sum();
+                    let rms = (ss * (1.0f32 / (HD as f32))).sqrt();
+                    let rms_h = f32_to_f16_bits(rms);
+                    let rms_rt = f16_bits_to_f32(rms_h);
+                    if rms_rt > 0.0 {
+                        let mut words = [0u32; 8];
+                        for (d, &val) in rot.iter().enumerate() {
+                            let u = val / rms;
+                            let code = u32::from(u >= -0.981_598_8)
+                                + u32::from(u >= 0.0)
+                                + u32::from(u >= 0.981_598_8);
+                            words[d >> 4] |= code << ((d & 15) * 2);
+                        }
+                        sk.k_sk[sb] = words;
+                        sk.sc_sk[sb] = rms_h;
+                    }
+                }
+            }
+            let sk_idx = pass_idx * NKV + g;
+            let dst_off = sk_idx * WHT2_HEAD_SKETCH_BYTES;
+            let dst = &mut out_sketch_bytes[dst_off..dst_off + WHT2_HEAD_SKETCH_BYTES];
+            for sb in 0..WHT2_NSUB {
+                for w in 0..8 {
+                    let o = (sb * 8 + w) * 4;
+                    dst[o..o + 4].copy_from_slice(&sk.k_sk[sb][w].to_le_bytes());
+                }
+            }
+            for sb in 0..WHT2_NSUB {
+                let o = 256 + sb * 2;
+                dst[o..o + 2].copy_from_slice(&sk.sc_sk[sb].to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Pure-Rust reference scorer matching `k_score_full_sketch_dec` in `src/kernels.metal` for one `(pass_idx, kv_head)`.
+pub fn score_wht2_head_sketch_cpu(
+    head_sketch_bytes: &[u8],
+    pass_idx: u32,
+    g: u32,
+    qp_group: &[[f32; HD]; 3],
+    sink_group: &[f32; 3],
+) -> f32 {
+    assert_eq!(head_sketch_bytes.len(), WHT2_HEAD_SKETCH_BYTES);
+    let mut q_rot = [[0.0f32; HD]; 3];
+    for h in 0..3 {
+        for d in 0..HD {
+            q_rot[h][d] = qp_group[h][d] * sparse_rademacher_sign(pass_idx, g, d as u32);
+        }
+        wht128_in_place(&mut q_rot[h]);
+    }
+    let mut page_best = -1.0e30f32;
+    for sb in 0..WHT2_NSUB {
+        let sc_off = 256 + sb * 2;
+        let sc = f16_bits_to_f32(u16::from_le_bytes([head_sketch_bytes[sc_off], head_sketch_bytes[sc_off + 1]]));
+        if sc <= 0.0 {
+            continue;
+        }
+        let mut k_deq = [0.0f32; HD];
+        for w in 0..8 {
+            let o = (sb * 8 + w) * 4;
+            let u = u32::from_le_bytes([
+                head_sketch_bytes[o],
+                head_sketch_bytes[o + 1],
+                head_sketch_bytes[o + 2],
+                head_sketch_bytes[o + 3],
+            ]);
+            for j in 0..16 {
+                let code = ((u >> (j * 2)) & 3) as usize;
+                k_deq[w * 16 + j] = WHT2_LM2_VAL[code];
+            }
+        }
+        for h in 0..3 {
+            let dot: f32 = q_rot[h].iter().zip(&k_deq).map(|(&qv, &kv)| qv * kv).sum();
+            let s = dot * sc - sink_group[h];
+            if s > page_best {
+                page_best = s;
+            }
+        }
+    }
+    page_best
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BlockKind { Window, Full }
@@ -730,6 +979,10 @@ pub struct BlockPool {
     slots: Vec<SlotRecord>,
     gpu_zero_pending: Vec<bool>,
     slabs: Vec<SlabStorage>,
+    /// Compact `WHT-2bit` page sketch sidecar (`17,408` bytes per `BlockKind::Full` slot; `None` on `Window`).
+    sketch_slab: Option<SlabStorage>,
+    /// Number of valid positions (`0..=64`) currently reflected in each `Full` slot's sketch (`0` = dirty/unbuilt).
+    sketch_valid_len: Vec<u8>,
     /// Present when this pool allocates Metal buffers.
     #[cfg(not(standalone_blocks))]
     device: Option<Retained<ProtocolObject<dyn MTLDevice>>>,
@@ -746,6 +999,8 @@ impl Clone for BlockPool {
             gpu_zero_pending: self.gpu_zero_pending.clone(),
             // A cloned GPU buffer is another retain of the same allocation.
             slabs: self.slabs.clone(),
+            sketch_slab: self.sketch_slab.clone(),
+            sketch_valid_len: self.sketch_valid_len.clone(),
             #[cfg(not(standalone_blocks))]
             device: self.device.clone(),
         }
@@ -795,6 +1050,8 @@ impl BlockPool {
             slots: vec![SlotRecord::fresh(kind); n_slots],
             gpu_zero_pending: vec![false; n_slots],
             slabs: Vec::new(),
+            sketch_slab: None,
+            sketch_valid_len: Vec::new(),
             #[cfg(not(standalone_blocks))]
             device: None,
         })
@@ -823,6 +1080,8 @@ impl BlockPool {
                 slots: Vec::with_capacity(n_slots),
                 gpu_zero_pending: Vec::with_capacity(n_slots),
                 slabs: Vec::new(),
+                sketch_slab: None,
+                sketch_valid_len: Vec::with_capacity(if kind == BlockKind::Full { n_slots } else { 0 }),
             };
             if n_slots > 0 { pool.grow_by(n_slots)?; }
             Ok(pool)
@@ -847,10 +1106,59 @@ impl BlockPool {
             slots: Vec::with_capacity(n_slots),
             gpu_zero_pending: Vec::with_capacity(n_slots),
             slabs: Vec::new(),
+            sketch_slab: None,
+            sketch_valid_len: Vec::with_capacity(if kind == BlockKind::Full { n_slots } else { 0 }),
             device,
         };
         if n_slots > 0 { pool.grow_by(n_slots)?; }
         Ok(pool)
+    }
+
+    fn ensure_sketch_slots(&mut self, total_slots: usize) -> Result<(), BlockError> {
+        if self.kind != BlockKind::Full || total_slots == 0 {
+            return Ok(());
+        }
+        let need = (total_slots as u64)
+            .checked_mul(FULL_SKETCH_BYTES as u64)
+            .ok_or(BlockError::Overflow)?;
+        let n = usize::try_from(need).map_err(|_| BlockError::Overflow)?;
+        if self.sketch_slab.is_none() {
+            self.sketch_slab = Some(self.allocate_slab(need)?);
+            return Ok(());
+        }
+        let Some(slab) = &mut self.sketch_slab else { return Ok(()) };
+        #[allow(irrefutable_let_patterns)]
+        if let SlabStorage::Host(v) = slab {
+            if v.len() < n {
+                v.resize(n, 0);
+            }
+            return Ok(());
+        }
+        #[cfg(not(standalone_blocks))]
+        {
+            let old_len = match slab {
+                SlabStorage::Gpu(b) => b.length(),
+                SlabStorage::Host(_) => return Ok(()),
+            };
+            if old_len >= n {
+                return Ok(());
+            }
+            let dev = self.device.as_ref().expect("gpu sketch slab without a device");
+            let new_buf = dev
+                .newBufferWithLength_options(n, MTLResourceOptions::StorageModeShared)
+                .expect("full block sketch buffer");
+            if let SlabStorage::Gpu(old) = slab {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        old.contents().as_ptr() as *const u8,
+                        new_buf.contents().as_ptr() as *mut u8,
+                        old_len,
+                    );
+                }
+            }
+            *slab = SlabStorage::Gpu(new_buf);
+        }
+        Ok(())
     }
 
     fn allocate_slab(&self, nbytes: u64) -> Result<SlabStorage, BlockError> {
@@ -909,6 +1217,7 @@ impl BlockPool {
     pub fn kind(&self) -> BlockKind { self.kind }
     pub fn kvb(&self) -> u32 { self.kvb }
     pub fn stride_bytes(&self) -> u64 { self.stride }
+    pub fn slots_per_slab(&self) -> usize { self.slots_per_slab }
     pub fn len(&self) -> usize { self.slots.len() }
     pub fn slab_count(&self) -> usize { self.slabs.len() }
 
@@ -1064,6 +1373,117 @@ impl BlockPool {
         }
     }
 
+    fn sketch_bytes_of(&self, i: usize) -> Option<&[u8]> {
+        let slab = self.sketch_slab.as_ref()?;
+        let start = i * FULL_SKETCH_BYTES;
+        match slab {
+            SlabStorage::Host(v) => v.get(start..start + FULL_SKETCH_BYTES),
+            #[cfg(not(standalone_blocks))]
+            SlabStorage::Gpu(b) => {
+                if start + FULL_SKETCH_BYTES > b.length() {
+                    return None;
+                }
+                Some(unsafe {
+                    std::slice::from_raw_parts((b.contents().as_ptr() as *const u8).add(start), FULL_SKETCH_BYTES)
+                })
+            }
+        }
+    }
+
+    fn sketch_bytes_of_mut(&mut self, i: usize) -> Option<&mut [u8]> {
+        let slab = self.sketch_slab.as_mut()?;
+        let start = i * FULL_SKETCH_BYTES;
+        match slab {
+            SlabStorage::Host(v) => v.get_mut(start..start + FULL_SKETCH_BYTES),
+            #[cfg(not(standalone_blocks))]
+            SlabStorage::Gpu(b) => {
+                if start + FULL_SKETCH_BYTES > b.length() {
+                    return None;
+                }
+                Some(unsafe {
+                    std::slice::from_raw_parts_mut((b.contents().as_ptr() as *mut u8).add(start), FULL_SKETCH_BYTES)
+                })
+            }
+        }
+    }
+
+    /// Underlying GPU `WHT-2bit` sketch buffer for `BlockKind::Full` (`None` on `Window` or host pools).
+    #[cfg(not(standalone_blocks))]
+    pub fn gpu_sketch_buffer(&self) -> Option<&crate::metal::Buf> {
+        match self.sketch_slab.as_ref()? {
+            SlabStorage::Gpu(b) => Some(b),
+            SlabStorage::Host(_) => None,
+        }
+    }
+
+    /// Read-only view of one `BlockKind::Full` slot's `17,408`-byte `WHT-2bit` sketch sidecar.
+    pub fn slot_sketch_bytes(&self, slot: Slot) -> Result<&[u8], BlockError> {
+        let i = self.index(slot)?;
+        self.sketch_bytes_of(i).ok_or(BlockError::OutOfRange)
+    }
+
+    /// Mutable view of one `BlockKind::Full` slot's `17,408`-byte `WHT-2bit` sketch sidecar.
+    pub fn slot_sketch_bytes_mut(&mut self, slot: Slot) -> Result<&mut [u8], BlockError> {
+        let i = self.index(slot)?;
+        self.sketch_bytes_of_mut(i).ok_or(BlockError::OutOfRange)
+    }
+
+    /// Number of valid positions (`0..=64`) currently reflected in `slot`'s `WHT-2bit` sketch (`0` = dirty).
+    pub fn slot_sketch_valid_len(&self, slot: Slot) -> Result<u8, BlockError> {
+        let i = self.index(slot)?;
+        Ok(self.sketch_valid_len.get(i).copied().unwrap_or(0))
+    }
+
+    /// Record that `slot`'s `WHT-2bit` sketch now reflects `valid_len` positions (`0..=64`).
+    pub fn set_slot_sketch_valid_len(&mut self, slot: Slot, valid_len: u8) -> Result<(), BlockError> {
+        let _ = block_length(u32::from(valid_len))?;
+        let i = self.index(slot)?;
+        if i < self.sketch_valid_len.len() {
+            self.sketch_valid_len[i] = valid_len;
+        }
+        Ok(())
+    }
+
+    /// Mark `slot`'s `WHT-2bit` sketch dirty so the next sparse step rebuilds it before scoring.
+    pub fn mark_slot_sketch_dirty(&mut self, slot: Slot) {
+        if let Ok(i) = self.index(slot) {
+            if i < self.sketch_valid_len.len() {
+                self.sketch_valid_len[i] = 0;
+            }
+        }
+    }
+
+    /// Recompute `slot`'s `WHT-2bit` sketch on the CPU from its stored KV bytes and current `record().length()`.
+    pub fn recompute_slot_sketch_cpu(&mut self, slot: Slot) -> Result<(), BlockError> {
+        if self.kind != BlockKind::Full {
+            return Err(BlockError::OutOfRange);
+        }
+        let i = self.index(slot)?;
+        let valid_len = self.slots[i].length() as usize;
+        let kvb = self.kvb;
+        let mut tmp = vec![0u8; FULL_SKETCH_BYTES];
+        compute_full_slot_wht2_sketch_cpu(self.bytes_of(i), kvb, valid_len, &mut tmp);
+        let dst = self.sketch_bytes_of_mut(i).ok_or(BlockError::OutOfRange)?;
+        dst.copy_from_slice(&tmp);
+        if i < self.sketch_valid_len.len() {
+            self.sketch_valid_len[i] = valid_len as u8;
+        }
+        Ok(())
+    }
+
+    /// Maintain sketch validity when a full slot's KV bytes are restored from SSD (`SpillStore`):
+    /// GPU pools defer to the `< 3 µs` `k_build_full_sketch_slots` kernel; host pools compute immediately on CPU.
+    pub fn on_slot_restored_from_spill(&mut self, slot: Slot) {
+        if self.kind != BlockKind::Full {
+            return;
+        }
+        if self.has_gpu_storage() {
+            self.mark_slot_sketch_dirty(slot);
+        } else {
+            let _ = self.recompute_slot_sketch_cpu(slot);
+        }
+    }
+
     /// Append one slot. Its offset is `len * stride`. Earlier offsets stay put.
     /// The new slot has generation 0 until `take`. A fifth slab is [`BlockError::Slab`].
     pub fn grow(&mut self) -> Result<Slot, BlockError> {
@@ -1071,8 +1491,12 @@ impl BlockPool {
         let slot = Slot::new((self.slots.len() as u32).checked_add(1).ok_or(BlockError::Overflow)?)?;
         let _ = mul_offset(u64::from(slot.pool_index().get()), self.stride)?;
         self.ensure_slot(slot.pool_index().get() as usize)?;
+        self.ensure_sketch_slots(self.slots.len() + 1)?;
         self.slots.push(SlotRecord::fresh(self.kind));
         self.gpu_zero_pending.push(false);
+        if self.kind == BlockKind::Full {
+            self.sketch_valid_len.push(0);
+        }
         Ok(slot)
     }
 
@@ -1096,8 +1520,12 @@ impl BlockPool {
             }
             idx = slab_end + 1;
         }
+        self.ensure_sketch_slots(end)?;
         self.slots.resize(end, SlotRecord::fresh(self.kind));
         self.gpu_zero_pending.resize(end, false);
+        if self.kind == BlockKind::Full {
+            self.sketch_valid_len.resize(end, 0);
+        }
         Ok(())
     }
 
@@ -1108,6 +1536,12 @@ impl BlockPool {
         if self.slots[i].refs() != 0 { return Err(BlockError::Refs); }
         let _ = next_generation(self.slots[i].generation())?;
         self.bytes_of_mut(i).fill(0);
+        if let Some(sk) = self.sketch_bytes_of_mut(i) {
+            sk.fill(0);
+        }
+        if i < self.sketch_valid_len.len() {
+            self.sketch_valid_len[i] = 0;
+        }
         self.slots[i].bump_generation()?;
         self.slots[i].set_length(0)?;
         self.slots[i].unseal();
@@ -1124,6 +1558,12 @@ impl BlockPool {
         let i = self.index(slot)?;
         if self.slots[i].refs() != 0 { return Err(BlockError::Refs); }
         let _ = next_generation(self.slots[i].generation())?;
+        if let Some(sk) = self.sketch_bytes_of_mut(i) {
+            sk.fill(0);
+        }
+        if i < self.sketch_valid_len.len() {
+            self.sketch_valid_len[i] = 0;
+        }
         self.slots[i].bump_generation()?;
         self.slots[i].set_length(0)?;
         self.slots[i].unseal();
@@ -2397,6 +2837,8 @@ mod tests {
             slots_per_slab: 3, // within \in {0, 1, 2}, where within=2 hits `1 << 62`!
             slots: vec![SlotRecord::fresh(BlockKind::Full); 12],
             slabs: Vec::new(),
+            sketch_slab: None,
+            sketch_valid_len: vec![0; 12],
             #[cfg(not(standalone_blocks))]
             device: None,
             gpu_zero_pending: vec![false; 12],
@@ -2562,5 +3004,95 @@ mod tests {
         assert_eq!(pool.grow_by(1), Err(BlockError::Slab));
         assert_eq!(pool.len(), max_slots);
         assert_eq!(pool.slab_count(), MAX_SLABS);
+    }
+
+    #[test]
+    fn full_slot_wht2_sketch_lifecycle_reuse_clear_and_needle_ranking() {
+        assert_eq!(FULL_SKETCH_BYTES, 17_408);
+        assert_eq!(std::mem::size_of::<Wht2HeadSketch>(), 272);
+
+        // WHT-128 is a normalized symmetric involution (`H_128^2 = I`).
+        let mut orig = [0.0f32; HD];
+        for (d, x) in orig.iter_mut().enumerate() {
+            *x = ((d as f32) * 0.137).sin() * 2.3;
+        }
+        let mut v = orig;
+        wht128_in_place(&mut v);
+        wht128_in_place(&mut v);
+        for d in 0..HD {
+            assert!((v[d] - orig[d]).abs() < 1e-5, "WHT-128 involution drift at {d}: {} vs {}", v[d], orig[d]);
+        }
+
+        // Window and records_only pools carry no sketch sidecar.
+        let win_pool = BlockPool::new(BlockKind::Window, 2);
+        let s1 = Slot::new(1).unwrap();
+        assert_eq!(win_pool.slot_sketch_bytes(s1), Err(BlockError::OutOfRange));
+        let rec_pool = BlockPool::records_only(BlockKind::Full, 2, 2).unwrap();
+        assert_eq!(rec_pool.slot_sketch_bytes(s1), Err(BlockError::OutOfRange));
+
+        // Full pool allocates 17,408 B per slot, ranks needle sub-block #1, and clears on `take` and `take_unzeroed`.
+        let mut pool = BlockPool::new(BlockKind::Full, 3);
+        let (slot_a, _) = pool.take_free().unwrap();
+        pool.record_mut(slot_a).unwrap().add_ref().unwrap();
+        let (slot_b, _) = pool.take_free().unwrap();
+        assert_ne!(slot_a, slot_b);
+        assert_eq!(pool.slot_sketch_valid_len(slot_a).unwrap(), 0);
+        assert_eq!(pool.slot_sketch_bytes(slot_a).unwrap().len(), FULL_SKETCH_BYTES);
+
+        // Plant a needle key in `slot_b` sub-block 5 (`t = 40..48`) and distractor keys elsewhere.
+        for (slot, has_needle) in [(slot_a, false), (slot_b, true)] {
+            let bytes = pool.slot_bytes_mut(slot).unwrap();
+            for t in 0..BLOCK as u32 {
+                let off = key_row(0, BlockKind::Full, 2, 3, Kv::Key, 5, t).unwrap() as usize;
+                for d in 0..HD {
+                    let val = if has_needle && (40..48).contains(&t) {
+                        if (d * 3 + 1) % 2 == 0 { 2.75f32 } else { -2.75f32 }
+                    } else if (d / 8) % 2 == 0 {
+                        0.3f32
+                    } else {
+                        -0.3f32
+                    };
+                    let bits = f32_to_f16_bits(val).to_le_bytes();
+                    bytes[off + 2 * d] = bits[0];
+                    bytes[off + 2 * d + 1] = bits[1];
+                }
+            }
+            pool.record_mut(slot).unwrap().set_length(BLOCK as u32).unwrap();
+            pool.recompute_slot_sketch_cpu(slot).unwrap();
+            assert_eq!(pool.slot_sketch_valid_len(slot).unwrap(), BLOCK as u8);
+        }
+
+        let mut qp = [[0.0f32; HD]; 3];
+        for (d, x) in qp[1].iter_mut().enumerate() {
+            *x = if (d * 3 + 1) % 2 == 0 { 1.0f32 } else { -1.0f32 };
+        }
+        let sink = [0.25f32; 3];
+        let sk_idx = 3 * NKV + 5;
+        let range = (sk_idx * WHT2_HEAD_SKETCH_BYTES)..((sk_idx + 1) * WHT2_HEAD_SKETCH_BYTES);
+        let score_distractor =
+            score_wht2_head_sketch_cpu(&pool.slot_sketch_bytes(slot_a).unwrap()[range.clone()], 3, 5, &qp, &sink);
+        let score_needle =
+            score_wht2_head_sketch_cpu(&pool.slot_sketch_bytes(slot_b).unwrap()[range.clone()], 3, 5, &qp, &sink);
+        assert!(
+            score_needle > score_distractor + 8.0,
+            "needle block must outscore distractor cleanly: needle={score_needle}, distractor={score_distractor}"
+        );
+
+        // Reusing `slot_b` via `take_unzeroed` or `take` zeroes all 17,408 sketch bytes and resets `valid_len = 0`.
+        pool.take_unzeroed(slot_b).unwrap();
+        assert_eq!(pool.slot_sketch_valid_len(slot_b).unwrap(), 0);
+        assert!(pool.slot_sketch_bytes(slot_b).unwrap().iter().all(|&b| b == 0));
+
+        // Host SSD restore hook recomputes the sketch from restored KV bytes.
+        pool.record_mut(slot_b).unwrap().set_length(BLOCK as u32).unwrap();
+        pool.on_slot_restored_from_spill(slot_b);
+        assert_eq!(pool.slot_sketch_valid_len(slot_b).unwrap(), BLOCK as u8);
+        let score_restored =
+            score_wht2_head_sketch_cpu(&pool.slot_sketch_bytes(slot_b).unwrap()[range], 3, 5, &qp, &sink);
+        assert!((score_restored - score_needle).abs() < 1e-6);
+
+        pool.take(slot_b).unwrap();
+        assert_eq!(pool.slot_sketch_valid_len(slot_b).unwrap(), 0);
+        assert!(pool.slot_sketch_bytes(slot_b).unwrap().iter().all(|&b| b == 0));
     }
 }

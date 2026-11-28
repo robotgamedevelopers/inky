@@ -63,6 +63,9 @@ options:
   --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
   --full-attn-budget N
                     opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
+  --sparse-topk N   opt-in dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (N >= 2; zero overhead below threshold)
+  --sparse-anchors N
+                    pinned prefix 64-token Full blocks retained with --sparse-topk (default 4 = 256 tokens)
   --loopcd OMEGA    adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --raw             do not apply the chat template; print special tokens";
@@ -98,6 +101,9 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
   --full-attn-budget N
                     opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
+  --sparse-topk N   opt-in dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (N >= 2; zero overhead below threshold)
+  --sparse-anchors N
+                    pinned prefix 64-token Full blocks retained with --sparse-topk (default 4 = 256 tokens)
   -n MAX            positive default Chat Completions reply budget (default 16384)";
 
 fn cli_error(error: String) -> ! {
@@ -160,6 +166,26 @@ fn parse_full_attn_budget(flag: &str, value: &str) -> Result<usize, String> {
         ));
     }
     Ok(budget)
+}
+
+fn parse_sparse_topk(flag: &str, value: &str) -> Result<usize, String> {
+    let topk = parse_usize(flag, value)?;
+    if !(engine::SPARSE_MIN_TOPK..=engine::SPARSE_MAX_TOPK).contains(&topk) {
+        return Err(format!(
+            "{flag} must be between {} and {} blocks",
+            engine::SPARSE_MIN_TOPK,
+            engine::SPARSE_MAX_TOPK
+        ));
+    }
+    Ok(topk)
+}
+
+fn parse_sparse_anchors(flag: &str, value: &str) -> Result<usize, String> {
+    let anchors = parse_usize(flag, value)?;
+    if anchors > engine::SPARSE_MAX_ANCHORS {
+        return Err(format!("{flag} must be between 0 and {} blocks", engine::SPARSE_MAX_ANCHORS));
+    }
+    Ok(anchors)
 }
 
 fn parse_loopcd_omega(flag: &str, value: &str) -> Result<f32, String> {
@@ -333,6 +359,8 @@ fn parse_serve(
         dspark: None,
         draft_k: scheduler::DEFAULT_DRAFT_K,
         full_attn_budget: None,
+        sparse_topk: None,
+        sparse_anchors: engine::SPARSE_DEFAULT_ANCHORS,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
@@ -381,9 +409,14 @@ fn parse_serve(
             "--dspark" => o.dspark = Some(std::path::PathBuf::from(value()?)),
             "--draft-k" => o.draft_k = parse_draft_k(flag, value()?)?,
             "--full-attn-budget" => o.full_attn_budget = Some(parse_full_attn_budget(flag, value()?)?),
+            "--sparse-topk" => o.sparse_topk = Some(parse_sparse_topk(flag, value()?)?),
+            "--sparse-anchors" => o.sparse_anchors = parse_sparse_anchors(flag, value()?)?,
             "--allow-unauthenticated-non-loopback" => allow_unauthenticated = true,
             _ => return Err(format!("unknown serve option {flag}\n\n{SERVE_USAGE}")),
         }
+    }
+    if o.sparse_topk.is_some() && o.full_attn_budget.is_some() {
+        return Err("--sparse-topk cannot be combined with --full-attn-budget".into());
     }
     o.bind = bind.to_socket_addrs().map_err(|e| format!("cannot resolve --bind {bind}: {e}"))?.collect();
     serve::validate_bind_addrs(&o.bind, o.key.is_some(), allow_unauthenticated)?;
@@ -648,6 +681,36 @@ mod cli_tests {
         assert!(serve_args(&["--full-attn-budget", "127"]).is_err());
         assert!(cli(&["run", "--full-attn-budget", "1024", "--kv-disk"]).err().unwrap().contains("--full-attn-budget cannot be combined with --kv-disk"));
 
+        // --sparse-topk & --sparse-anchors parsing, bounds, defaults, and mutual exclusions
+        assert_eq!(cli(&["run"]).unwrap().1.sparse_topk, None);
+        assert_eq!(cli(&["run"]).unwrap().1.sparse_anchors, engine::SPARSE_DEFAULT_ANCHORS);
+        assert_eq!(cli(&["run", "--sparse-topk", "2"]).unwrap().1.sparse_topk, Some(2));
+        assert_eq!(cli(&["run", "--sparse-topk", "128", "--sparse-anchors", "8"]).unwrap().1.sparse_topk, Some(128));
+        assert_eq!(cli(&["run", "--sparse-topk", "128", "--sparse-anchors", "8"]).unwrap().1.sparse_anchors, 8);
+        assert_eq!(cli(&["run", "--sparse-topk", "4", "--sparse-anchors", "0"]).unwrap().1.sparse_anchors, 0);
+        assert_eq!(serve_args(&[]).unwrap().sparse_topk, None);
+        assert_eq!(serve_args(&[]).unwrap().sparse_anchors, engine::SPARSE_DEFAULT_ANCHORS);
+        assert_eq!(serve_args(&["--sparse-topk", "4"]).unwrap().sparse_topk, Some(4));
+        assert_eq!(serve_args(&["--sparse-topk", "128", "--sparse-anchors", "6"]).unwrap().sparse_anchors, 6);
+        for bad in ["0", "1", "4096"] {
+            assert!(cli(&["run", "--sparse-topk", bad]).is_err(), "CLI should reject --sparse-topk {bad}");
+            assert!(serve_args(&["--sparse-topk", bad]).is_err(), "serve should reject --sparse-topk {bad}");
+        }
+        assert!(cli(&["run", "--sparse-anchors", "4096"]).is_err());
+        assert!(serve_args(&["--sparse-anchors", "4096"]).is_err());
+        assert!(cli(&["run", "--sparse-topk", "4", "--kv-disk"])
+            .err()
+            .unwrap()
+            .contains("--sparse-topk cannot be combined with --kv-disk"));
+        assert!(cli(&["run", "--sparse-topk", "4", "--full-attn-budget", "1024"])
+            .err()
+            .unwrap()
+            .contains("--sparse-topk cannot be combined with --full-attn-budget"));
+        assert!(serve_args(&["--sparse-topk", "4", "--full-attn-budget", "1024"])
+            .err()
+            .unwrap()
+            .contains("--sparse-topk cannot be combined with --full-attn-budget"));
+
         // Unknown subcommands fail with error instead of printing usage with exit 0
         for unknown in ["bogus", "sever", "runs", "--unknown-first"] {
             let err = cli(&[unknown]).err().unwrap();
@@ -740,6 +803,8 @@ struct Opts {
     kv_disk: bool,
     no_mpp: bool,
     full_attn_budget: Option<usize>,
+    sparse_topk: Option<usize>,
+    sparse_anchors: usize,
     allow_mismatch: bool,
     max_lanes: Option<usize>,
 }
@@ -773,6 +838,8 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
         kv_disk: false,
         no_mpp: false,
         full_attn_budget: None,
+        sparse_topk: None,
+        sparse_anchors: engine::SPARSE_DEFAULT_ANCHORS,
         allow_mismatch: std::env::var("INK_ALLOW_MISMATCH").is_ok_and(|v| !v.is_empty() && v != "0"),
         max_lanes: None,
     };
@@ -795,6 +862,8 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
             "--kv-disk" => o.kv_disk = true,
             "--no-mpp" => o.no_mpp = true,
             "--full-attn-budget" => o.full_attn_budget = Some(parse_full_attn_budget(a, v()?)?),
+            "--sparse-topk" => o.sparse_topk = Some(parse_sparse_topk(a, v()?)?),
+            "--sparse-anchors" => o.sparse_anchors = parse_sparse_anchors(a, v()?)?,
             "--allow-mismatch" => o.allow_mismatch = true,
             "--effort" => o.effort = parse_effort(a, v()?)?,
             "--system" => o.system = v()?.into(),
@@ -822,6 +891,12 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
     if o.full_attn_budget.is_some() && o.kv_disk {
         return Err("--full-attn-budget cannot be combined with --kv-disk".into());
     }
+    if o.sparse_topk.is_some() && o.kv_disk {
+        return Err("--sparse-topk cannot be combined with --kv-disk".into());
+    }
+    if o.sparse_topk.is_some() && o.full_attn_budget.is_some() {
+        return Err("--sparse-topk cannot be combined with --full-attn-budget".into());
+    }
     Ok((cmd, o))
 }
 
@@ -839,6 +914,8 @@ fn parse() -> (String, Opts) {
             engine::DISABLE_MPP.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         engine::FULL_ATTN_BUDGET.store(o.full_attn_budget.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+        engine::SPARSE_TOPK.store(o.sparse_topk.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+        engine::SPARSE_ANCHORS.store(o.sparse_anchors, std::sync::atomic::Ordering::Relaxed);
         o.seed = Some(resolve_seed(o.seed));
     }
     (cmd, o)

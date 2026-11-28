@@ -1104,9 +1104,23 @@ impl ServeBlockCache {
         Self::with_spill_compat(store, None, 0)
     }
 
+    #[cfg(any(test, standalone_blocks))]
     pub fn with_spill_compat(store: SpillStore, full_attn_budget: Option<usize>, model_fingerprint: u64) -> Self {
+        Self::with_spill_compat_sparse(store, full_attn_budget, None, 0, model_fingerprint)
+    }
+
+    pub fn with_spill_compat_sparse(
+        store: SpillStore,
+        full_attn_budget: Option<usize>,
+        sparse_topk: Option<usize>,
+        sparse_anchors: usize,
+        model_fingerprint: u64,
+    ) -> Self {
         let mut cache = Self::new();
-        cache.spill_full_attn_budget = full_attn_budget.map_or(u64::MAX, |b| b as u64);
+        cache.spill_full_attn_budget = match sparse_topk {
+            Some(topk) => (1u64 << 63) | (((sparse_anchors as u64) & 0x7fff_ffff) << 32) | ((topk as u64) & 0xffff_ffff),
+            None => full_attn_budget.map_or(u64::MAX, |b| b as u64),
+        };
         cache.spill_model_fingerprint = model_fingerprint;
         cache.spill_store = Some(store);
         cache.load_spill_index_on_open();
@@ -2651,11 +2665,11 @@ impl ServeBlockCache {
                     if let Some(ReadOutcome::Hit(blk)) = outcome {
                         if let Some(pr) = self.pending_restores.get_mut(&msg.lane) {
                             let (kind, _, entry) = pr.reserved_slots[idx];
-                            pools
-                                .of_mut(kind)
-                                .slot_bytes_mut(entry.slot())
+                            let pool = pools.of_mut(kind);
+                            pool.slot_bytes_mut(entry.slot())
                                 .expect("reserved restore slot bytes")
                                 .copy_from_slice(&blk.kv_bytes);
+                            pool.on_slot_restored_from_spill(entry.slot());
                             pr.loaded_blocks += 1;
                         }
                     }
@@ -2762,6 +2776,7 @@ impl ServeBlockCache {
             rec.set_length(BLOCK as u32).expect("set restored block length");
             rec.seal();
             rec.add_ref().expect("pin restored block");
+            pool.on_slot_restored_from_spill(slot);
             let offset = pool.offset(slot).expect("restored slot offset");
             held.push((kind, bi, BlockEntry::new(slot, generation, offset, kind, pool.kvb())));
         }
@@ -5511,6 +5526,48 @@ mod tests {
         {
             let store = SpillStore::open_with_kvb(&dir.0, 64 * 1024 * 1024, 2).unwrap();
             let cache = ServeBlockCache::with_spill_compat(store, None, 0xBBBB);
+            assert_eq!(cache.spilled_start_count(), 0);
+            assert_eq!(cache.spill_store().unwrap().entry_count(), 0);
+        }
+    }
+
+    #[test]
+    fn sparse_topk_spill_compat_and_restore_sketch_recompute() {
+        let dir = ScratchDir::new("sparse-topk-spill-compat");
+        let prompt: Vec<u32> = (0..=64u32).map(|i| 30_000 + i).collect();
+
+        {
+            let mut pools = BlockPools::with_capacities(2, 2, 1).unwrap();
+            let store = SpillStore::open_with_kvb(&dir.0, 32 * 1024 * 1024, 1).unwrap();
+            let mut cache = ServeBlockCache::with_spill_compat_sparse(store, None, Some(128), 4, 0xCCCC);
+            let mut tbl = BlockTable::new(4).unwrap();
+            let mut st = LaneBlockState::default();
+            let tip = retain_test_prompt(&mut cache, &mut pools, &mut tbl, &mut st, &prompt, 9);
+            assert!(cache.evict_start(&mut pools, tip));
+            assert_eq!(cache.spilled_start_count(), 1);
+
+            // Sync restore (`match_and_bind`) restores Full slot and populates `slot_sketch_valid_len == 64`.
+            let mut tbl2 = BlockTable::new(4).unwrap();
+            let mut st2 = LaneBlockState::default();
+            let matched = cache.match_and_bind(&mut pools, &mut tbl2, &mut st2, &prompt);
+            assert_eq!(matched.as_ref().map(|(at, _)| *at), Some(64));
+            let entry = tbl2.get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap();
+            assert_eq!(pools.full.slot_sketch_valid_len(entry.slot()).unwrap(), BLOCK as u8);
+            let restored_tip = *st2.sealed.last().unwrap();
+            cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+            assert!(cache.evict_start(&mut pools, restored_tip));
+            assert_eq!(cache.spilled_start_count(), 1);
+            cache.shutdown(&mut pools);
+            assert_zero_pool_leaks(&pools);
+        }
+        {
+            let store = SpillStore::open_with_kvb(&dir.0, 32 * 1024 * 1024, 1).unwrap();
+            let cache = ServeBlockCache::with_spill_compat_sparse(store, None, Some(128), 4, 0xCCCC);
+            assert_eq!(cache.spilled_start_count(), 1);
+        }
+        {
+            let store = SpillStore::open_with_kvb(&dir.0, 32 * 1024 * 1024, 1).unwrap();
+            let cache = ServeBlockCache::with_spill_compat_sparse(store, None, Some(128), 8, 0xCCCC);
             assert_eq!(cache.spilled_start_count(), 0);
             assert_eq!(cache.spill_store().unwrap().entry_count(), 0);
         }

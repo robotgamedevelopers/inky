@@ -89,6 +89,10 @@ pub struct ServeOpts {
     pub draft_k: usize,
     /// opt-in far-key pruning budget on full-attention passes (`--full-attn-budget`; None = exact unpruned)
     pub full_attn_budget: Option<usize>,
+    /// opt-in dynamic `WHT-2bit-sketch` Top-K `Full` block count (`--sparse-topk`; None = disabled)
+    pub sparse_topk: Option<usize>,
+    /// pinned prefix `Full` block count when `--sparse-topk` is active (`--sparse-anchors`, default 4)
+    pub sparse_anchors: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -3654,6 +3658,8 @@ struct Ctx {
     cache_policy: CachePolicy,
     /// opt-in DSpark speculative decoding telemetry (`--dspark`)
     dspark_telemetry: Option<Arc<DsparkTelemetry>>,
+    /// opt-in `WHT-2bit-sketch` Top-K sparse full-attention configuration (`--sparse-topk`)
+    sparse_topk_cfg: Option<(usize, usize)>,
 }
 const MAX_CONNS: usize = 512;
 const MAX_PEER_CONNS: usize = 128;
@@ -3870,6 +3876,16 @@ fn health_response(cx: &Ctx, now: Instant) -> (u16, String) {
         obj.insert("dspark_tokens_emitted_verify".into(), json!(emitted));
         obj.insert("dspark_accepted_tokens_per_verify_step".into(), json!(tokens_per_step));
         obj.insert("dspark_draft_acceptance_rate".into(), json!(accept_rate));
+    }
+    if let Some((topk, anchors)) = cx.sparse_topk_cfg {
+        let passthrough_tokens =
+            (anchors + crate::engine::SPARSE_RECENT_BLOCKS + topk) * crate::blocks::BLOCK;
+        obj.insert("sparse_topk_enabled".into(), json!(true));
+        obj.insert("sparse_topk_blocks".into(), json!(topk));
+        obj.insert("sparse_anchor_blocks".into(), json!(anchors));
+        obj.insert("sparse_recent_blocks".into(), json!(crate::engine::SPARSE_RECENT_BLOCKS));
+        obj.insert("sparse_passthrough_tokens".into(), json!(passthrough_tokens));
+        obj.insert("sparse_sketch_bytes_per_block".into(), json!(crate::blocks::FULL_SKETCH_BYTES));
     }
     (if ok { 200 } else { 503 }, Value::Object(obj).to_string())
 }
@@ -5256,6 +5272,24 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
     if !o.loopcd_omega.is_finite() || !(0.0..=4.0).contains(&o.loopcd_omega) {
         return Err((2, "--loopcd must be a finite number between 0 and 4".into()));
     }
+    if let Some(topk) = o.sparse_topk {
+        if !(crate::engine::SPARSE_MIN_TOPK..=crate::engine::SPARSE_MAX_TOPK).contains(&topk) {
+            return Err((
+                2,
+                format!(
+                    "--sparse-topk must be between {} and {} blocks",
+                    crate::engine::SPARSE_MIN_TOPK,
+                    crate::engine::SPARSE_MAX_TOPK
+                ),
+            ));
+        }
+        if o.full_attn_budget.is_some() {
+            return Err((2, "--sparse-topk cannot be combined with --full-attn-budget".into()));
+        }
+    }
+    if o.sparse_anchors > crate::engine::SPARSE_MAX_ANCHORS {
+        return Err((2, format!("--sparse-anchors must be between 0 and {} blocks", crate::engine::SPARSE_MAX_ANCHORS)));
+    }
     let chunk = Engine::prefill_chunk_for(o.ctx).map_err(|e| (2, format!("[inky] {e}")))?;
     let prepared =
         Engine::prepare_model(&o.model, o.ctx).map_err(|e| (1, format!("[inky] could not load {}: {e}", o.model)))?;
@@ -5351,6 +5385,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     crate::engine::KV8.store(o.kv8, Ordering::Relaxed);
     crate::engine::DISABLE_MPP.store(o.no_mpp, Ordering::Relaxed);
     crate::engine::FULL_ATTN_BUDGET.store(o.full_attn_budget.unwrap_or(0), Ordering::Relaxed);
+    crate::engine::SPARSE_TOPK.store(o.sparse_topk.unwrap_or(0), Ordering::Relaxed);
+    crate::engine::SPARSE_ANCHORS.store(o.sparse_anchors, Ordering::Relaxed);
     let model_fingerprint = prepared.g.fingerprint_u64();
     let eng = match prepared.into_engine(o.kv8, chunk) {
         Ok(eng) => eng,
@@ -5360,6 +5396,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         }
     };
     eng.set_full_attn_budget(o.full_attn_budget);
+    eng.set_sparse_anchors(o.sparse_anchors);
+    eng.set_sparse_topk(o.sparse_topk);
     if !eng.use_mpp {
         eprintln!("[serve] non-MPP Metal 3 simdgroup path active (use_mpp=false)");
     }
@@ -5423,7 +5461,13 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         None => None,
     };
     let mut cache = match spill_store {
-        Some(store) => ServeBlockCache::with_spill_compat(store, o.full_attn_budget, model_fingerprint),
+        Some(store) => ServeBlockCache::with_spill_compat_sparse(
+            store,
+            o.full_attn_budget,
+            o.sparse_topk,
+            o.sparse_anchors,
+            model_fingerprint,
+        ),
         None => ServeBlockCache::new(),
     };
     cache.set_max_retained_host_bytes(retained_host_budget_bytes);
@@ -5488,6 +5532,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         spill_telemetry: spill_telemetry.clone(),
         cache_policy: CachePolicy { isolate_cache: o.isolate_cache, hide_cached_tokens: o.hide_cached_tokens },
         dspark_telemetry,
+        sparse_topk_cfg: o.sparse_topk.map(|k| (k, o.sparse_anchors)),
     });
     let reporter_cx = Arc::downgrade(&cx);
     std::thread::spawn(move || loop {
@@ -5760,7 +5805,7 @@ mod tests {
             recorder: None,
             spill_telemetry: None,
             cache_policy: CachePolicy::default(),
-            dspark_telemetry: None,
+            dspark_telemetry: None, sparse_topk_cfg: None,
         };
         (cx, rx)
     }
@@ -7026,7 +7071,7 @@ mod tests {
             recorder: None,
             spill_telemetry: None,
             cache_policy: CachePolicy::default(),
-            dspark_telemetry: None,
+            dspark_telemetry: None, sparse_topk_cfg: None,
         };
         for name in ["max_tokens", "max_completion_tokens"] {
             for value in [
@@ -7086,7 +7131,7 @@ mod tests {
             recorder: None,
             spill_telemetry: None,
             cache_policy: CachePolicy::default(),
-            dspark_telemetry: None,
+            dspark_telemetry: None, sparse_topk_cfg: None,
         };
         let req = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 128000, "stream": false});
         let expected_prompt = render(&cx.tk, &sp, &req, &cx.effort).unwrap().len();
@@ -7179,7 +7224,7 @@ mod tests {
                 recorder: None,
                 spill_telemetry: None,
                 cache_policy: CachePolicy::default(),
-                dspark_telemetry: None,
+                dspark_telemetry: None, sparse_topk_cfg: None,
             };
             let (done_tx, done_rx) = channel::<()>();
             let scheduler = std::thread::spawn(move || {
@@ -7287,7 +7332,7 @@ mod tests {
                 recorder: None,
                 spill_telemetry: None,
                 cache_policy: CachePolicy::default(),
-                dspark_telemetry: None,
+                dspark_telemetry: None, sparse_topk_cfg: None,
             };
             let scheduler = std::thread::spawn(move || {
                 let job = jrx.recv().expect("messages request must reach scheduler");
@@ -7375,7 +7420,7 @@ mod tests {
             recorder: None,
             spill_telemetry: None,
             cache_policy: CachePolicy::default(),
-            dspark_telemetry: None,
+            dspark_telemetry: None, sparse_topk_cfg: None,
         });
         let req = json!({"model": "m", "max_tokens": 64000, "messages": [{"role": "user", "content": "x".repeat(8)}]});
         let prompt = render(&cx.tk, &cx.sp, &anthropic_to_openai(&req).unwrap(), "medium").unwrap().len();
@@ -7436,7 +7481,7 @@ mod tests {
             recorder: None,
             spill_telemetry: None,
             cache_policy: CachePolicy::default(),
-            dspark_telemetry: None,
+            dspark_telemetry: None, sparse_topk_cfg: None,
         };
         let long = "x".repeat(200);
         let mut out: Vec<u8> = Vec::new();
@@ -7630,7 +7675,7 @@ mod tests {
                     recorder: None,
                     spill_telemetry: None,
                     cache_policy: CachePolicy::default(),
-                    dspark_telemetry: None,
+                    dspark_telemetry: None, sparse_topk_cfg: None,
                 };
                 let scheduler = std::thread::spawn(move || {
                     let job = jrx.recv().expect("messages request must reach scheduler");
@@ -8191,6 +8236,16 @@ mod tests {
         assert_eq!(ds_snap["dspark_tokens_emitted_verify"], 13);
         assert!((ds_snap["dspark_accepted_tokens_per_verify_step"].as_f64().unwrap() - 3.25).abs() < 1e-9);
         assert!((ds_snap["dspark_draft_acceptance_rate"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+        assert!(ds_snap.get("sparse_topk_enabled").is_none());
+
+        cx.sparse_topk_cfg = Some((128, 4));
+        let sp_snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(sp_snap["sparse_topk_enabled"], true);
+        assert_eq!(sp_snap["sparse_topk_blocks"], 128);
+        assert_eq!(sp_snap["sparse_anchor_blocks"], 4);
+        assert_eq!(sp_snap["sparse_recent_blocks"], 16);
+        assert_eq!(sp_snap["sparse_passthrough_tokens"], (4 + 16 + 128) * 64);
+        assert_eq!(sp_snap["sparse_sketch_bytes_per_block"], crate::blocks::FULL_SKETCH_BYTES);
     }
 
     #[test]
@@ -8410,7 +8465,7 @@ mod tests {
             recorder: Some(rec.clone()),
             spill_telemetry: None,
             cache_policy: CachePolicy::default(),
-            dspark_telemetry: None,
+            dspark_telemetry: None, sparse_topk_cfg: None,
         };
 
         let raw_req = b"POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer secret-bearer-key\r\nCookie: s=secret\r\nX-Inky-Card-Id: card-multi-7\r\nContent-Length: 2\r\n\r\n{}";
@@ -8718,7 +8773,7 @@ mod tests {
             recorder: None,
             spill_telemetry: None,
             cache_policy: CachePolicy::default(),
-            dspark_telemetry: None,
+            dspark_telemetry: None, sparse_topk_cfg: None,
         });
         let stream_toks = reply_stream(&cx.tk, &sp);
 
@@ -8814,7 +8869,7 @@ mod tests {
             recorder: None,
             spill_telemetry: None,
             cache_policy: CachePolicy::default(),
-            dspark_telemetry: None,
+            dspark_telemetry: None, sparse_topk_cfg: None,
         });
 
         let req = json!({
@@ -11341,6 +11396,8 @@ mod tests {
             dspark: None,
             draft_k: crate::scheduler::DEFAULT_DRAFT_K,
             full_attn_budget: None,
+            sparse_topk: None,
+            sparse_anchors: crate::engine::SPARSE_DEFAULT_ANCHORS,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
         assert_eq!(code, 1);
