@@ -1534,10 +1534,10 @@ template [[host_name("k_moe_sg4")]] kernel void k_moe_sg<4>(device const uchar *
 // ---- Coalesced `16 rows x 128 k` tensor-core decode kernels (`k_moe_dec_sg` & `k_gemm_dec_sg`) + `k_gemm_bf16_dec`.
 // 1. In `k_moe_sg4` (`64 rows x 32 k`), only 2 threads stage each weight row (`16B` per thread, strided by `1.3..2.8 KB`
 //    across 16 disjoint cache lines per simdgroup, stalling on 72 barriers for K=2304).
-// 2. Here each tile is `DEC_M = 16` rows x `DEC_K = 128` k (`sa[2][16 * 128]` = 8 KiB total -> 4 threadgroups/core max
-//    occupancy): 8 consecutive threads (`sub = tid % 8`) stage 128 contiguous weights (`64..136` contiguous bytes) of
+// 2. Here each tile is `DEC_M = 16` rows x `DEC_K = 128` k in a ring of `2 * NSG / 4` tiles (`dec_wring`: sg4 8 KiB, sg8 16 KiB)
+//    : 8 consecutive threads (`sub = tid % 8`) stage 128 contiguous weights (`64..136` contiguous bytes) of
 //    the SAME weight row in one coalesced burst with zero cross-step duplicate nibble/qh reads and 4x fewer barriers
-//    (18 barriers for K=2304, 9 for K=1152), while M5 `matmul2d(16, 16, 128)` tensor cores execute at full throughput
+//    (K=2304: 18 barriers in sg4, 9 in sg8, whose 256 threads stage two k-steps each), while M5 `matmul2d(16, 16, 128)` tensor cores execute at full throughput
 //    across 1..128 tokens.
 // 3. `k_gemm_bf16_dec` runs small BF16 projections (`router` 128 rows, `ctrl_down` 256 rows) in coalesced register
 //    batches (`3..6.6x` faster than tensor-tile staging) with `#pragma clang fp contract(off) reassociate(off)` so
