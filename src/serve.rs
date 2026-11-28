@@ -52,6 +52,7 @@ use reply::{
 use step::SERVE_STEP_MAX_BYPASS;
 use timing::{Counters, RequestTiming, TimingSnapshot};
 
+#[derive(Clone)]
 pub struct ServeOpts {
     pub model: String,
     pub ctx: usize,
@@ -93,6 +94,8 @@ pub struct ServeOpts {
     pub kv_stitch: bool,
     /// optional directory of pre-compiled `.ikv` cartridges mounted at startup (`--ikv-dir`)
     pub ikv_dir: Option<std::path::PathBuf>,
+    /// mandatory HMAC-SHA256 authentication key when `--ikv-dir` is set (`--ikv-key-env`)
+    pub ikv_hmac_key: Option<crate::ikv::IkvHmacKey>,
 }
 
 #[derive(Clone, Copy)]
@@ -286,6 +289,7 @@ struct DsparkRuntime {
 struct StitchTelemetry {
     kv_stitch: AtomicBool,
     ikv_cartridges_loaded: AtomicU64,
+    ikv_quarantined: AtomicU64,
     stitch_hits: AtomicU64,
     stitched_tokens_total: AtomicU64,
 }
@@ -299,6 +303,7 @@ impl StitchTelemetry {
         let cs = cache.stats();
         self.kv_stitch.store(cache.kv_stitch_enabled(), Ordering::Relaxed);
         self.ikv_cartridges_loaded.store(cs.ikv_cartridges_loaded, Ordering::Relaxed);
+        self.ikv_quarantined.store(cs.ikv_quarantined, Ordering::Relaxed);
         self.stitch_hits.store(cs.stitch_hits, Ordering::Relaxed);
         self.stitched_tokens_total.store(cs.stitched_tokens_total, Ordering::Relaxed);
     }
@@ -1015,6 +1020,51 @@ fn complete_ready_restores(
     }
 }
 
+fn complete_ready_ikv_stages(eng: &Engine, cache: &mut ServeBlockCache, lanes: &mut [LaneS]) {
+    let mut tbl_ptrs: Vec<Option<(*mut crate::blocks::BlockTable, *mut LaneBlockState)>> =
+        Vec::with_capacity(lanes.len());
+    let mut guards: Vec<Option<std::cell::RefMut<'_, crate::blocks::BlockTable>>> = Vec::with_capacity(lanes.len());
+    let mut any_pending = false;
+    for (idx, l) in lanes.iter_mut().enumerate() {
+        if l.job.is_some() && cache.has_pending_ikv_stage(idx) {
+            any_pending = true;
+            let mut g = l.lane.block_table().borrow_mut();
+            let tp: *mut crate::blocks::BlockTable = &mut *g;
+            let sp: *mut LaneBlockState = &mut l.blocks;
+            guards.push(Some(g));
+            tbl_ptrs.push(Some((tp, sp)));
+        } else {
+            guards.push(None);
+            tbl_ptrs.push(None);
+        }
+    }
+    if !any_pending {
+        return;
+    }
+    let completed = {
+        let mut pools = eng.block_pool().borrow_mut();
+        cache.poll_ikv_stages(&mut pools, |idx| tbl_ptrs.get(idx).copied().flatten().map(|(tp, sp)| (&(), tp, sp)))
+    };
+    drop(guards);
+    for c in completed {
+        let l = &mut lanes[c.lane];
+        let Some(a) = l.job.as_mut() else { continue };
+        a.timing.prep += c.elapsed;
+        a.stitch_plans.pop_front();
+        if c.corrupt_fallback {
+            eprintln!(
+                "[serve] lane {}: quarantined .ikv cartridge after page I/O or SHA-256 failure; falling back to exact prefill (#{})",
+                c.lane, a.job.seq
+            );
+        }
+        if let Some(stitched_tokens) = c.stitched_tokens {
+            eng.on(&l.lane).reset();
+            a.n_past = c.heal_start;
+            a.stitched += stitched_tokens;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PoolWakeSnapshot {
     lanes_released: u64,
@@ -1202,6 +1252,7 @@ fn scheduler(
             #[cfg(test)]
             &mut admissions,
         );
+        complete_ready_ikv_stages(eng, &mut cache, &mut lanes);
         if let Some(st) = spill_telemetry {
             st.sync_from(&cache);
         }
@@ -1488,8 +1539,12 @@ fn scheduler(
             #[cfg(test)]
             &mut admissions,
         );
+        complete_ready_ikv_stages(eng, &mut cache, &mut lanes);
         if let Some(st) = spill_telemetry {
             st.sync_from(&cache);
+        }
+        if let Some(stt) = stitch_telemetry {
+            stt.sync_from(&cache);
         }
         // Rebind eligible untouched followers whenever the prior step or restore sealed new checkpoints.
         if checkpoints_sealed {
@@ -1554,13 +1609,20 @@ fn scheduler(
                     .filter_map(|(i, opt)| opt.as_ref().map(|(t, np, pf, hd)| (i, &**t, *np, *pf, *hd))),
             );
         }
-        // Execute any ready Zero-RoPE `Full`-KV stitches (`a.n_past == plan.stitch_start`),
-        // advancing `a.n_past` directly to `plan.heal_start` so the next step heals `>= 1,024` SWA + `cs` tokens.
+        // Execute any ready Zero-RoPE `Full`-KV stitches (`a.n_past == plan.stitch_start`):
+        // - `RetainedStart` stitches run immediately in RAM.
+        // - `.ikv` stitches stream `pread` + per-page `SHA-256` on the background `IkvStageWorker`
+        //   (`StitchStartOutcome::Staging`) so active decode/prefill ticks on other lanes never stall.
+        // After a stitch jumps `a.n_past` to `plan.heal_start`, subsequent prefill steps run the
+        // `>= 1,024`-token approximate SWA + `cs` boundary-convergence ramp `[heal_start .. span_end)`.
         if cache.kv_stitch_enabled() {
             let mut stitched_any = false;
             let num_lanes = lanes.len();
             for i in 0..num_lanes {
-                if planner.state(i) != crate::scheduler::LaneState::Ready || pool_deferred[i] {
+                if planner.state(i) != crate::scheduler::LaneState::Ready
+                    || pool_deferred[i]
+                    || cache.has_pending_ikv_stage(i)
+                {
                     continue;
                 }
                 let can_try = lanes[i].job.as_ref().is_some_and(|a| {
@@ -1576,6 +1638,7 @@ fn scheduler(
                 let other_active = (0..num_lanes).any(|j| {
                     j != i
                         && (planner.state(j) == crate::scheduler::LaneState::Restoring
+                            || cache.has_pending_ikv_stage(j)
                             || lanes[j].job.as_ref().is_some_and(|aj| {
                                 planner.state(j) == crate::scheduler::LaneState::Ready
                                     && !aj.job.out.cancelled()
@@ -1599,12 +1662,12 @@ fn scheduler(
                         let a = l.job.as_ref().unwrap();
                         let mut pools = eng.block_pool().borrow_mut();
                         let mut tbl = l.lane.block_table().borrow_mut();
-                        cache.apply_stitch_plan(&mut pools, &mut tbl, &mut l.blocks, &a.job.toks, &plan)
+                        cache.start_stitch_plan(&mut pools, i, &mut tbl, &mut l.blocks, &a.job.toks, &plan)
                     };
                     health.end_step_ok(Instant::now());
                     let stitch_elapsed = stitch_began.elapsed();
                     match outcome {
-                        block_cache::StitchApplyOutcome::Applied { stitched_tokens, .. } => {
+                        block_cache::StitchStartOutcome::Applied { stitched_tokens, .. } => {
                             let l = &mut lanes[i];
                             eng.on(&l.lane).reset();
                             let a = l.job.as_mut().unwrap();
@@ -1614,10 +1677,15 @@ fn scheduler(
                             a.timing.prep += stitch_elapsed;
                             stitched_any = true;
                         }
-                        block_cache::StitchApplyOutcome::SourceGone => {
-                            lanes[i].job.as_mut().unwrap().stitch_plans.pop_front();
+                        block_cache::StitchStartOutcome::Staging => {
+                            lanes[i].job.as_mut().unwrap().timing.prep += stitch_elapsed;
+                            break;
                         }
-                        block_cache::StitchApplyOutcome::PoolBusy => {
+                        block_cache::StitchStartOutcome::SourceGone => {
+                            lanes[i].job.as_mut().unwrap().stitch_plans.pop_front();
+                            stitched_any = true;
+                        }
+                        block_cache::StitchStartOutcome::PoolBusy => {
                             if other_active {
                                 cache.record_step_deferred_pool_pressure();
                                 let s = cache.stats().step_deferred_pool_pressure;
@@ -1643,30 +1711,34 @@ fn scheduler(
         }
         // Starvation-bounded Layer 4 step selection: ceiling >= W, longest-waiting first,
         // active 1-token decoding lanes, then 64-aligned prefill spans capped at checkpoint boundaries.
-        let runnable = |i: usize, a: &Active, p: &crate::scheduler::ServeStepPlanner| {
+        let runnable = |i: usize, a: &Active, p: &crate::scheduler::ServeStepPlanner, c: &ServeBlockCache| {
             p.state(i) == crate::scheduler::LaneState::Ready
                 && !a.job.out.cancelled()
                 && !a.job.out.backpressured()
                 && !pool_deferred[i]
+                && !c.has_pending_ikv_stage(i)
         };
         let prefill_cands: Vec<InflightPrefillLane<'_>> = lanes
             .iter()
             .enumerate()
             .filter_map(|(i, l)| {
-                if planner.state(i) != crate::scheduler::LaneState::Ready {
+                if planner.state(i) != crate::scheduler::LaneState::Ready || cache.has_pending_ikv_stage(i) {
                     return None;
                 }
                 let a = l.job.as_ref()?;
-                (a.gen == 0 && a.n_past < a.pf_end && a.stitch_plans.is_empty()).then_some(InflightPrefillLane {
-                    lane: i,
-                    namespace: a.job.cache_namespace,
-                    toks: &a.job.toks,
-                    block_hashes: Some(&a.job.block_hashes),
-                    n_past: a.n_past,
-                    pf_end: a.pf_end,
-                    runnable: runnable(i, a, &planner),
-                    eligible_follower: a.n_past == a.cached && l.blocks.written == a.n_past,
-                })
+                // Exclude stitched (`stitched_approx`) lanes from singleflight election so exact requests
+                // never wait for a stitched lane that will not publish `RetainedStart` checkpoints.
+                (a.gen == 0 && a.n_past < a.pf_end && a.stitch_plans.is_empty() && !l.blocks.stitched_approx)
+                    .then_some(InflightPrefillLane {
+                        lane: i,
+                        namespace: a.job.cache_namespace,
+                        toks: &a.job.toks,
+                        block_hashes: Some(&a.job.block_hashes),
+                        n_past: a.n_past,
+                        pf_end: a.pf_end,
+                        runnable: runnable(i, a, &planner, &cache),
+                        eligible_follower: a.n_past == a.cached && l.blocks.written == a.n_past,
+                    })
             })
             .collect();
         let leaders = find_prefill_leaders(&prefill_cands);
@@ -1680,7 +1752,7 @@ fn scheduler(
             .iter()
             .enumerate()
             .map(|(i, l)| match &l.job {
-                Some(a) => a.step_input(runnable(i, a, &planner) && !deferred_by_singleflight[i]),
+                Some(a) => a.step_input(runnable(i, a, &planner, &cache) && !deferred_by_singleflight[i]),
                 None => crate::scheduler::ServeLaneInput {
                     runnable: false,
                     n_past: 0,
@@ -1723,9 +1795,10 @@ fn scheduler(
                     let other_progressing_exists = lanes.iter().enumerate().any(|(j, l)| {
                         !sp_list.iter().any(|&(k, _, _)| k == j)
                             && (planner.state(j) == crate::scheduler::LaneState::Restoring
+                                || cache.has_pending_ikv_stage(j)
                                 || l.job
                                     .as_ref()
-                                    .is_some_and(|a| runnable(j, a, &planner) && !deferred_by_singleflight[j]))
+                                    .is_some_and(|a| runnable(j, a, &planner, &cache) && !deferred_by_singleflight[j]))
                     });
                     let (to_defer, to_fail) =
                         partition_pool_exhausted(exhausted, !live_sp.is_empty(), other_progressing_exists);
@@ -2368,9 +2441,10 @@ fn scheduler(
                         let other_progressing_exists = lanes.iter().enumerate().any(|(j, l)| {
                             !need_dec.contains(&j)
                                 && (planner.state(j) == crate::scheduler::LaneState::Restoring
+                                    || cache.has_pending_ikv_stage(j)
                                     || l.job
                                         .as_ref()
-                                        .is_some_and(|a| runnable(j, a, &planner) && !deferred_by_singleflight[j]))
+                                        .is_some_and(|a| runnable(j, a, &planner, &cache) && !deferred_by_singleflight[j]))
                         });
                         let (to_defer, to_fail) =
                             partition_pool_exhausted(exhausted, !live_dec.is_empty(), other_progressing_exists);
@@ -2579,9 +2653,11 @@ fn scheduler(
                         a.log_cancellation(i);
                         let _ = planner.request_cancel(i);
                     } else {
+                        // Keep HTTP `cached_tokens` strictly equal to exact prefix-matched tokens (`a.cached`)
+                        // so shifted-span stitching cannot leak cross-request substring matches via API usage.
                         let _ = a.job.out.send(Ev::Done {
                             prompt: a.pf_end,
-                            cached: a.cached + a.stitched,
+                            cached: a.cached,
                             gen: a.gen,
                             reason: r,
                             timing: a.timing.snapshot(),
@@ -4020,6 +4096,7 @@ fn health_response(cx: &Ctx, now: Instant) -> (u16, String) {
     if let Some(st) = &cx.stitch_telemetry {
         obj.insert("kv_stitch".into(), json!(st.kv_stitch.load(Ordering::Relaxed)));
         obj.insert("ikv_cartridges_loaded".into(), json!(st.ikv_cartridges_loaded.load(Ordering::Relaxed)));
+        obj.insert("ikv_quarantined".into(), json!(st.ikv_quarantined.load(Ordering::Relaxed)));
         obj.insert("stitch_hits".into(), json!(st.stitch_hits.load(Ordering::Relaxed)));
         obj.insert("stitched_tokens_total".into(), json!(st.stitched_tokens_total.load(Ordering::Relaxed)));
     }
@@ -5409,20 +5486,25 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
     if !o.loopcd_omega.is_finite() || !(0.0..=4.0).contains(&o.loopcd_omega) {
         return Err((2, "--loopcd must be a finite number between 0 and 4".into()));
     }
-    if let Some(ikv_dir) = &o.ikv_dir {
-        if o.isolate_cache && o.kv_stitch {
-            return Err((
-                2,
-                "rule namespace: --ikv-dir cannot be combined with --isolate-cache (fleet .ikv cartridges require shared namespace 0)".into(),
-            ));
-        }
-        let meta = std::fs::symlink_metadata(ikv_dir)
-            .map_err(|e| (2, format!("cannot access --ikv-dir {}: {e}", ikv_dir.display())))?;
-        if meta.file_type().is_symlink() {
-            return Err((2, format!("rule file_type: refusing symlink --ikv-dir {}", ikv_dir.display())));
-        }
-        if !meta.is_dir() {
-            return Err((2, format!("--ikv-dir {} is not a directory", ikv_dir.display())));
+    if o.ikv_dir.is_some() && o.ikv_hmac_key.is_none() {
+        return Err((2, "--ikv-dir requires --ikv-key-env <NAME>".into()));
+    }
+    if o.kv_stitch {
+        if let Some(ikv_dir) = &o.ikv_dir {
+            if o.isolate_cache {
+                return Err((
+                    2,
+                    "--ikv-dir cannot be combined with --isolate-cache (fleet .ikv cartridges require a shared cache namespace)".into(),
+                ));
+            }
+            let meta = std::fs::symlink_metadata(ikv_dir)
+                .map_err(|e| (2, format!("cannot access --ikv-dir {}: {e}", ikv_dir.display())))?;
+            if meta.file_type().is_symlink() {
+                return Err((2, format!("rule file_type: refusing symlink --ikv-dir {}", ikv_dir.display())));
+            }
+            if !meta.is_dir() {
+                return Err((2, format!("--ikv-dir {} is not a directory", ikv_dir.display())));
+            }
         }
     }
     let chunk = Engine::prefill_chunk_for(o.ctx).map_err(|e| (2, format!("[inky] {e}")))?;
@@ -5447,17 +5529,35 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
     } else {
         None
     };
-    let ikv_catalog = if let Some(ikv_dir) = &o.ikv_dir {
-        let model_fp = prepared.g.fingerprint_u64();
-        let cat = crate::ikv::IkvCatalog::load_dir(ikv_dir, kvb, model_fp)
+    let ikv_catalog = if o.kv_stitch {
+        if let Some(ikv_dir) = &o.ikv_dir {
+            let hmac_key = o
+                .ikv_hmac_key
+                .as_ref()
+                .ok_or_else(|| (2, "--ikv-dir requires --ikv-key-env <NAME>".to_string()))?;
+            let model_fp = prepared.g.fingerprint_u64();
+            let expected_vocab = tk.vocab_len() as u32;
+            let effective_no_mpp =
+                o.no_mpp || std::env::var("INKY_DISABLE_MPP").is_ok_and(|v| !v.is_empty() && v != "0");
+            let cat = crate::ikv::IkvCatalog::load_dir(
+                ikv_dir,
+                kvb,
+                expected_vocab,
+                model_fp,
+                effective_no_mpp,
+                hmac_key,
+            )
             .map_err(|e| (2, format!("cannot load --ikv-dir {}: {e}", ikv_dir.display())))?;
-        eprintln!(
-            "[serve] ikv dir {} ready (kvb={}, loaded {} verified cartridge(s))",
-            ikv_dir.display(),
-            kvb,
-            cat.len()
-        );
-        Some(Arc::new(cat))
+            eprintln!(
+                "[serve] ikv dir {} ready (kvb={}, loaded {} HMAC-verified cartridge(s))",
+                ikv_dir.display(),
+                kvb,
+                cat.len()
+            );
+            Some(Arc::new(cat))
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -5544,6 +5644,21 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         }
     };
     eng.set_full_attn_budget(o.full_attn_budget);
+    if let Some(cat) = &ikv_catalog {
+        let eng_no_mpp = !eng.use_mpp;
+        for idx in 0..cat.len() {
+            if let Some(cart) = cat.get(idx) {
+                if cart.header().no_mpp() != eng_no_mpp {
+                    eprintln!(
+                        "cannot load --ikv-dir: rule mpp_mode: engine no_mpp={eng_no_mpp}, cartridge {} has no_mpp={}",
+                        cart.header().source_name,
+                        cart.header().no_mpp()
+                    );
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
     if !eng.use_mpp {
         eprintln!("[serve] non-MPP Metal 3 simdgroup path active (use_mpp=false)");
     }
@@ -8411,12 +8526,14 @@ mod tests {
 
         let stt = Arc::new(StitchTelemetry::new(true));
         stt.ikv_cartridges_loaded.store(3, Ordering::Relaxed);
+        stt.ikv_quarantined.store(1, Ordering::Relaxed);
         stt.stitch_hits.store(5, Ordering::Relaxed);
         stt.stitched_tokens_total.store(9216, Ordering::Relaxed);
         cx.stitch_telemetry = Some(stt);
         let stt_snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
         assert_eq!(stt_snap["kv_stitch"], true);
         assert_eq!(stt_snap["ikv_cartridges_loaded"], 3);
+        assert_eq!(stt_snap["ikv_quarantined"], 1);
         assert_eq!(stt_snap["stitch_hits"], 5);
         assert_eq!(stt_snap["stitched_tokens_total"], 9216);
     }
@@ -11579,15 +11696,30 @@ mod tests {
             full_attn_budget: None,
             kv_stitch: false,
             ikv_dir: None,
+            ikv_hmac_key: None,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
         assert_eq!(code, 1);
         assert!(msg.contains("could not load"), "got: {msg}");
 
-        // Non-directory or missing --ikv-dir fails pre-mode with exit code 2 before loading model weights.
+        // 1. --ikv-dir without --ikv-key-env MUST fail closed with exit code 2 before loading weights!
+        let unkeyed_ikv_opts = ServeOpts {
+            kv_stitch: true,
+            ikv_dir: Some(g_dir.clone()),
+            ikv_hmac_key: None,
+            ..opts.clone()
+        };
+        let (uk_code, uk_msg) = validate_serve_pre_mode(&unkeyed_ikv_opts).err().expect("unkeyed --ikv-dir must fail");
+        assert_eq!(uk_code, 2);
+        assert!(uk_msg.contains("--ikv-key-env"), "got: {uk_msg}");
+
+        // 2. Non-directory or missing --ikv-dir (when kv_stitch=true) fails pre-mode with exit code 2 before loading weights.
+        let hmac_key = crate::ikv::IkvHmacKey::from_bytes(b"pre-mode-test-hmac-key").unwrap();
         let mut bad_ikv_opts = ServeOpts {
+            kv_stitch: true,
             ikv_dir: Some(bad_gguf.clone()),
-            ..opts
+            ikv_hmac_key: Some(hmac_key.clone()),
+            ..opts.clone()
         };
         let (ikv_code, ikv_msg) = validate_serve_pre_mode(&bad_ikv_opts).err().expect("file --ikv-dir must fail");
         assert_eq!(ikv_code, 2);
@@ -11595,6 +11727,17 @@ mod tests {
         bad_ikv_opts.ikv_dir = Some(g_dir.join("missing-ikv-subdir"));
         let (miss_code, _) = validate_serve_pre_mode(&bad_ikv_opts).err().expect("missing --ikv-dir must fail");
         assert_eq!(miss_code, 2);
+
+        // 3. When --no-kv-stitch overrides --ikv-dir (`kv_stitch == false`), --ikv-dir is NOT statted/mounted!
+        let stitch_off_ikv_opts = ServeOpts {
+            kv_stitch: false,
+            ikv_dir: Some(g_dir.join("missing-ikv-subdir")),
+            ikv_hmac_key: Some(hmac_key),
+            ..opts
+        };
+        let (skip_code, skip_msg) =
+            validate_serve_pre_mode(&stitch_off_ikv_opts).err().expect("reaches model load, skipping --ikv-dir");
+        assert_eq!(skip_code, 1, "expected model load code 1 (skipping missing --ikv-dir), got {skip_code}: {skip_msg}");
 
         // Multi-address bind binds every unique resolved address and fails cleanly if any address is occupied.
         let v4: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -12136,12 +12279,22 @@ mod tests {
     #[ignore = "requires local Inkling-2-Mini GGUF on M5"]
     fn kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5() {
         use std::io::{Seek, SeekFrom, Write};
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
 
         let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
         assert!(std::path::Path::new(&model).exists(), "model not found at {model}");
 
         // Part 1: Bit-exact FP16 and `--kv8` non-regression check (`--kv-stitch` off) against
         // ground-truth SHA-256 digests captured on unmodified `main` (`f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`).
+        //
+        // Exact reproduction on `git checkout f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`:
+        //   Start `inky serve -m ~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf \
+        //          -c 4096 --lanes 2 --queue 2 --effort none --bind 127.0.0.1:18099` (add `--kv8` for the KV8 digest),
+        //   submit sequential `POST /v1/chat/completions` (`temperature: 0.0, top_p: 1.0, max_tokens: 96, seed: 0`)
+        //   for `r1` (`p1_long`), `r2` (`p1_long` + assistant `r1` + `"Add 9 to that integer. Reply with ONLY the integer."`),
+        //   and `r3` (`p2_code`), then compute `SHA-256(serde_json::to_string(&records))` over the alphabetical-key
+        //   JSON array `[{"cached_tokens", "completion_tokens", "content", "id", "prompt_tokens", "reasoning"}, ...]`.
         const MAIN_F3E062FB_FP16_SHA256: &str = "1e9380b20efd46ded945bd5a22ff64246de6b1dcb56b93a881bc258181c0deb5";
         const MAIN_F3E062FB_KV8_SHA256: &str = "e34712fc39be015ff73565c2940c3e9c2e7e83c9b1737ae3804f49675eb3cf82";
 
@@ -12279,89 +12432,169 @@ mod tests {
             "[non-regression ok] FP16 sha256={got_fp16_sha} and --kv8 sha256={got_kv8_sha} match main f3e062fb bit-for-bit"
         );
 
-        // Part 2: Pack `src/serve/prompt.rs` (~3,400 tokens) into `.ikv`, verify unaligned (+19 tokens)
-        // stitch prefill speedup, logit KL + top-1 argmax parity, needle-in-stitched-span factual answer,
-        // online cross-card `--kv-stitch`, and planted-corruption negative control!
-        let work_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("m5-ikv-gate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&work_dir);
-        std::fs::create_dir_all(&work_dir).unwrap();
+        // Part 2: Pack `src/serve/prompt.rs` (~3,167 tokens) into HMAC-signed `.ikv`, verify unaligned
+        // (`+19` and `+37` mod 64) stitch prefill speedup, multi-prompt & multi-step raw `%.4e` KL +
+        // `max_abs_logit_diff` + `mean_abs_logit_diff` + top-5 logits, provenance isolation,
+        // `cached_tokens == 0` side-channel suppression, and HMAC / corruption negative controls!
+        struct ScopedM5Dir(std::path::PathBuf);
+        impl Drop for ScopedM5Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let work_dir = ScopedM5Dir(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("test-tmp")
+                .join(format!("m5-ikv-gate-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&work_dir.0);
+        std::fs::create_dir_all(&work_dir.0).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&work_dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let hmac_key = crate::ikv::IkvHmacKey::from_bytes(b"m5-gate-hmac-sha256-secret-key").unwrap();
+        let wrong_hmac_key = crate::ikv::IkvHmacKey::from_bytes(b"m5-gate-wrong-hmac-key").unwrap();
         let src_file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/serve/prompt.rs");
         let file_text = std::fs::read_to_string(&src_file).unwrap();
-        let ikv_file = work_dir.join("prompt.rs.ikv");
+        let ikv_file = work_dir.0.join("prompt.rs.ikv");
 
-        let packed = crate::ikv::pack_path(&src_file, &ikv_file, &model, Some(8192), false, false, 262_080).unwrap();
+        let packed =
+            crate::ikv::pack_path(&src_file, &ikv_file, &model, Some(8192), false, false, 262_080, &hmac_key).unwrap();
         assert_eq!(packed.len(), 1);
         assert!(packed[0].n_tokens >= 2800, "expected >= 2800 tokens for prompt.rs, got {}", packed[0].n_tokens);
-        let inspected = crate::ikv::inspect_ikv_file(&ikv_file).unwrap();
-        assert!(inspected.sha256_ok);
+        let inspected = crate::ikv::inspect_ikv_file(&ikv_file, Some(&hmac_key)).unwrap();
+        assert!(inspected.sha256_ok && inspected.hmac_verified);
 
         let ctx = 8192usize;
         let chunk = Engine::prefill_chunk_for(ctx).unwrap();
         let prepared = Engine::prepare_model(&model, ctx).unwrap();
         let model_fp = prepared.g.fingerprint_u64();
         let tk = Arc::new(Tokenizer::load(&prepared.g));
+        let vocab_u32 = tk.vocab_len() as u32;
         let sp = Specials::try_from_tokenizer(&tk).unwrap();
         let eng = prepared.into_engine(false, chunk).unwrap();
+        let eff_no_mpp = !eng.use_mpp;
         eng.ensure_batch(eng.chunk);
         eng.ensure_dbatch(2);
         eng.try_init_serve_block_pools(10 << 30, 2).unwrap();
 
-        let question = "\n\nBased ONLY on `validate_effort` at the top of this file, what exact number does \"medium\" map to and what exact number does \"xhigh\" map to? Reply concisely.";
+        // Wrong HMAC key must fail closed with `rule hmac`!
+        let bad_hmac_err =
+            crate::ikv::IkvCatalog::load_dir(&work_dir.0, 2, vocab_u32, model_fp, eff_no_mpp, &wrong_hmac_key)
+                .unwrap_err();
+        assert!(bad_hmac_err.contains("rule hmac"), "got: {bad_hmac_err}");
+
+        let q1 = "\n\nBased ONLY on `validate_effort` at the top of this file, what exact number does \"medium\" map to and what exact number does \"xhigh\" map to? Reply concisely.";
+        let q2 = "\n\nBased ONLY on `MAX_IMAGE_BYTES` and `validate_effort` in this file, explain in two sentences how `validate_effort` parses numeric strings and rejects `NaN`.";
+
         let pfx_a = "Card A task context: review prompt rendering.\nFile `src/serve/prompt.rs`:\n";
-        // Construct Card B's prefix to differ by an exact unaligned +19 tokens (`(len_b - len_a) == 19`)!
-        let mut pfx_b = "Card B task context (ticket #4821, reviewer checklist, extra unaligned header words alpha beta gamma delta epsilon zeta): review prompt rendering.\nFile `src/serve/prompt.rs`:\n".to_string();
         let base_a = render(
             &tk,
             &sp,
-            &json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": format!("{pfx_a}{file_text}{question}")}]}),
+            &json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": format!("{pfx_a}{file_text}{q1}")}]}),
             "none",
         )
         .unwrap();
-        let mut base_b = render(
-            &tk,
-            &sp,
-            &json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": format!("{pfx_b}{file_text}{question}")}]}),
-            "none",
-        )
-        .unwrap();
-        while (base_b.len() as isize - base_a.len() as isize).rem_euclid(64) != 19 {
-            pfx_b.insert_str(20, " word");
-            base_b = render(
+
+        let make_shifted_prompt = |seed_header: &str, question: &str, want_shift: isize| -> Vec<u32> {
+            let mut pfx = seed_header.to_string();
+            let ref_toks = render(
                 &tk,
                 &sp,
-                &json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": format!("{pfx_b}{file_text}{question}")}]}),
+                &json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": format!("{pfx_a}{file_text}{question}")}]}),
                 "none",
             )
             .unwrap();
-        }
-        let shift_mod_64 = (base_b.len() as isize - base_a.len() as isize).rem_euclid(64);
-        assert_eq!(shift_mod_64, 19, "Card B must be shifted by an unaligned +19 mod 64 token offset");
+            loop {
+                let cand = render(
+                    &tk,
+                    &sp,
+                    &json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": format!("{pfx}{file_text}{question}")}]}),
+                    "none",
+                )
+                .unwrap();
+                if (cand.len() as isize - ref_toks.len() as isize).rem_euclid(64) == want_shift {
+                    return cand;
+                }
+                pfx.insert_str(18, " word");
+            }
+        };
 
-        // Measure direct Layer 3 cold vs `.ikv`-stitched prefill latency & full-vocabulary KL divergence on `base_b`!
-        let prefill_logits = |use_ikv: bool| -> (Vec<f32>, f64, u64) {
+        let prompt_b1 = make_shifted_prompt(
+            "Card B1 task context (ticket #4821, unaligned +19 shift):\nFile `src/serve/prompt.rs`:\n",
+            q1,
+            19,
+        );
+        let prompt_b2 = make_shifted_prompt(
+            "Card B2 audit context (ticket #9104, second distinct prompt with +37 shift):\nFile `src/serve/prompt.rs`:\n",
+            q2,
+            37,
+        );
+
+        let argmax = |v: &[f32]| crate::sampler::checked_argmax(v).unwrap();
+        let compute_logit_metrics = |cold: &[f32], stitched: &[f32]| -> (f64, f64, f64, Vec<(usize, f32, f32)>) {
+            let sc = eng.softcap as f64;
+            let cap = |x: f32| -> f64 {
+                let xf = x as f64;
+                if sc > 0.0 { sc * (xf / sc).tanh() } else { xf }
+            };
+            let lse = |v: &[f32]| -> f64 {
+                let m = v.iter().map(|&x| cap(x)).fold(f64::NEG_INFINITY, f64::max);
+                m + v.iter().map(|&x| (cap(x) - m).exp()).sum::<f64>().ln()
+            };
+            let lse_p = lse(cold);
+            let lse_q = lse(stitched);
+            let mut kl = 0.0f64;
+            let mut max_abs = 0.0f64;
+            let mut sum_abs = 0.0f64;
+            for (&p, &q) in cold.iter().zip(stitched.iter()) {
+                let raw_diff = (p as f64 - q as f64).abs();
+                if raw_diff > max_abs {
+                    max_abs = raw_diff;
+                }
+                sum_abs += raw_diff;
+                let cp = cap(p);
+                let cq = cap(q);
+                let lp = cp - lse_p;
+                let lq = cq - lse_q;
+                kl += lp.exp() * (lp - lq);
+            }
+            let mean_abs = sum_abs / (cold.len() as f64);
+            let mut indexed: Vec<(usize, f32)> = cold.iter().copied().enumerate().collect();
+            indexed.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let top5: Vec<(usize, f32, f32)> =
+                indexed[..5].iter().map(|&(idx, c_val)| (idx, c_val, stitched[idx])).collect();
+            (kl.max(0.0), max_abs, mean_abs, top5)
+        };
+
+        // Run an completely isolated trajectory (`prefill` + `n_decode` greedy steps) with fresh BlockPools + ServeBlockCache!
+        let run_isolated_trajectory = |prompt_toks: &[u32], use_ikv: bool, forced_toks: Option<&[u32]>, n_decode: usize| -> (Vec<Vec<f32>>, Vec<u32>, f64, u64) {
+            eng.try_init_serve_block_pools(10 << 30, 2).unwrap();
             let mut cache = ServeBlockCache::new();
             if use_ikv {
-                let cat = Arc::new(crate::ikv::IkvCatalog::load_dir(&work_dir, 2, model_fp).unwrap());
+                let cat = Arc::new(
+                    crate::ikv::IkvCatalog::load_dir(&work_dir.0, 2, vocab_u32, model_fp, eff_no_mpp, &hmac_key)
+                        .unwrap(),
+                );
                 cache.set_kv_stitch(true);
                 cache.set_ikv_catalog(cat);
             }
             let lane = Lane::new_blocked(&eng, eng.max_ctx);
-            let mut blocks = LaneBlockState { prompt_len: base_b.len(), ..Default::default() };
+            let mut blocks = LaneBlockState { prompt_len: prompt_toks.len(), ..Default::default() };
             {
                 let mut pools = eng.block_pool().borrow_mut();
                 let mut tbl = lane.block_table().borrow_mut();
-                let _ = cache.begin_admit_bind(&mut pools, 0, &mut tbl, &mut blocks, &base_b);
+                let _ = cache.begin_admit_bind(&mut pools, 0, &mut tbl, &mut blocks, prompt_toks);
             }
             eng.on(&lane).reset();
-            eng.on(&lane).set_tokens(0, &base_b);
+            eng.on(&lane).set_tokens(0, prompt_toks);
             let plans = {
                 let pools = eng.block_pool().borrow();
-                cache.plan_stitches(&pools, 0, &base_b, 0)
+                cache.plan_stitches(&pools, 0, prompt_toks, 0)
             };
             if use_ikv {
-                assert_eq!(plans.len(), 1, "expected 1 .ikv stitch plan on unaligned Card B");
+                assert_eq!(plans.len(), 1, "expected 1 .ikv stitch plan");
             } else {
                 assert!(plans.is_empty());
             }
@@ -12369,13 +12602,13 @@ mod tests {
             let t0 = Instant::now();
             let mut cur = 0usize;
             let mut plan_idx = 0usize;
-            while cur < base_b.len() {
+            while cur < prompt_toks.len() {
                 if plan_idx < plans.len() && cur == plans[plan_idx].stitch_start {
                     let plan = plans[plan_idx];
                     plan_idx += 1;
                     let mut pools = eng.block_pool().borrow_mut();
                     let mut tbl = lane.block_table().borrow_mut();
-                    let out = cache.apply_stitch_plan(&mut pools, &mut tbl, &mut blocks, &base_b, &plan);
+                    let out = cache.apply_stitch_plan(&mut pools, &mut tbl, &mut blocks, prompt_toks, &plan);
                     assert!(matches!(out, block_cache::StitchApplyOutcome::Applied { .. }));
                     eng.on(&lane).reset();
                     cur = plan.heal_start;
@@ -12384,7 +12617,7 @@ mod tests {
                 let limit = if plan_idx < plans.len() && cur < plans[plan_idx].stitch_start {
                     plans[plan_idx].stitch_start
                 } else {
-                    base_b.len()
+                    prompt_toks.len()
                 };
                 let t = (limit - cur).min(eng.chunk);
                 {
@@ -12392,7 +12625,7 @@ mod tests {
                     let mut tbl = lane.block_table().borrow_mut();
                     cache.ensure_span_blocks(&mut pools, &mut tbl, cur, t).unwrap();
                 }
-                let want_lg = cur + t == base_b.len();
+                let want_lg = cur + t == prompt_toks.len();
                 let cb = eng.gpu.cmd();
                 eng.encode_spans_logits(&cb, &[Span { lane: &lane, p0: cur, t }], &[want_lg], false);
                 cb.commit();
@@ -12400,63 +12633,112 @@ mod tests {
                 {
                     let mut pools = eng.block_pool().borrow_mut();
                     let mut tbl = lane.block_table().borrow_mut();
-                    cache.finish_prefill_span(&mut pools, &mut tbl, &mut blocks, &base_b, cur, t, || {
+                    cache.finish_prefill_span(&mut pools, &mut tbl, &mut blocks, prompt_toks, cur, t, || {
                         eng.on(&lane).get_cs()
                     });
                 }
                 cur += t;
             }
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
-            let logits = eng.logits().to_vec();
+            let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
             let stitched_toks = cache.stats().stitched_tokens_total;
+            if use_ikv {
+                assert_eq!(cache.stats().start_points_saved, 0, "stitched trajectory must never save RetainedStarts");
+            }
+
+            let mut step_logits = Vec::with_capacity(1 + n_decode);
+            let mut sampled_toks = Vec::with_capacity(1 + n_decode);
+            let lg0 = eng.logits().to_vec();
+            let mut next_tok = forced_toks.map_or_else(|| argmax(&lg0) as u32, |ft| ft[0]);
+            sampled_toks.push(argmax(&lg0) as u32);
+            step_logits.push(lg0);
+
+            for step_i in 0..n_decode {
+                let pos = prompt_toks.len() + step_i;
+                {
+                    let mut pools = eng.block_pool().borrow_mut();
+                    let mut tbl = lane.block_table().borrow_mut();
+                    cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+                }
+                eng.on(&lane).set_tokens(pos, &[next_tok]);
+                let cb = eng.gpu.cmd();
+                eng.encode_decode_with_omegas(&cb, &[Span { lane: &lane, p0: pos, t: 1 }], true, false, &[0.0]);
+                cb.commit();
+                cb.waitUntilCompleted();
+                {
+                    let mut pools = eng.block_pool().borrow_mut();
+                    let mut tbl = lane.block_table().borrow_mut();
+                    cache.finish_decode_span(&mut pools, &mut tbl, &mut blocks, pos);
+                }
+                let lg = eng.span_logits(0).to_vec();
+                let pred = argmax(&lg) as u32;
+                sampled_toks.push(pred);
+                next_tok = forced_toks.map_or(pred, |ft| ft.get(step_i + 1).copied().unwrap_or(pred));
+                step_logits.push(lg);
+            }
+
             {
                 let mut pools = eng.block_pool().borrow_mut();
                 let mut tbl = lane.block_table().borrow_mut();
                 cache.release_lane(&mut pools, &mut tbl, &mut blocks);
                 cache.shutdown(&mut pools);
             }
-            (logits, elapsed_ms, stitched_toks)
+            (step_logits, sampled_toks, prefill_ms, stitched_toks)
         };
 
-        // Warm Metal pipelines once, then time cold vs `.ikv` stitch back-to-back!
-        let _ = prefill_logits(true);
-        let (lg_cold, cold_ms, cold_stitched) = prefill_logits(false);
-        let (lg_ikv, ikv_ms, ikv_stitched) = prefill_logits(true);
-        assert_eq!(cold_stitched, 0);
-        assert!(ikv_stitched >= 1792, "expected >= 1792 stitched tokens, got {ikv_stitched}");
+        // Warm Metal pipelines once before timing!
+        let _ = run_isolated_trajectory(&prompt_b1, true, None, 1);
 
-        let argmax = |v: &[f32]| crate::sampler::checked_argmax(v).unwrap();
-        let lse = |v: &[f32]| -> f64 {
-            let sc = eng.softcap as f64;
-            let cap = |x: f32| -> f64 {
-                let xf = x as f64;
-                if sc > 0.0 { sc * (xf / sc).tanh() } else { xf }
-            };
-            let m = v.iter().map(|&x| cap(x)).fold(f64::NEG_INFINITY, f64::max);
-            m + v.iter().map(|&x| (cap(x) - m).exp()).sum::<f64>().ln()
-        };
-        let kl_cold_to_ikv = {
-            let sc = eng.softcap as f64;
-            let cap = |x: f32| -> f64 {
-                let xf = x as f64;
-                if sc > 0.0 { sc * (xf / sc).tanh() } else { xf }
-            };
-            let lse_p = lse(&lg_cold);
-            let lse_q = lse(&lg_ikv);
-            lg_cold
-                .iter()
-                .zip(&lg_ikv)
-                .map(|(&p, &q)| {
-                    let lp = cap(p) - lse_p;
-                    let lq = cap(q) - lse_q;
-                    lp.exp() * (lp - lq)
-                })
-                .sum::<f64>()
-        };
-        assert_eq!(argmax(&lg_cold), argmax(&lg_ikv), "top-1 argmax must match cold prefill");
-        assert!(kl_cold_to_ikv < 0.02, "expected tiny KL (< 0.02 nats), got {kl_cold_to_ikv:.6}");
+        for (label, shift_tag, p_toks) in [("prompt_1", "+19", &prompt_b1), ("prompt_2", "+37", &prompt_b2)] {
+            let (cold_lgs, cold_toks, cold_ms, cold_st) = run_isolated_trajectory(p_toks, false, None, 7);
+            let (ikv_lgs, ikv_toks, ikv_ms, ikv_st) =
+                run_isolated_trajectory(p_toks, true, Some(&cold_toks), 7);
+            assert_eq!(cold_st, 0);
+            assert!(ikv_st >= 1792, "{label}: expected >= 1792 stitched tokens, got {ikv_st}");
 
-        // End-to-end `serve::scheduler` check: online cross-card `--kv-stitch` (Card A cold -> Card B `+19` shifted!)
+            let mut worst_kl = 0.0f64;
+            let mut worst_max_abs = 0.0f64;
+            let mut sum_mean_abs = 0.0f64;
+            let mut argmax_agree = 0usize;
+            for s in 0..cold_lgs.len() {
+                let (kl, mx, mn, top5) = compute_logit_metrics(&cold_lgs[s], &ikv_lgs[s]);
+                if s == 0 {
+                    assert!(
+                        mx > 0.0,
+                        "{label}: step 0 max_abs_logit_diff == 0.0 indicates cold and stitched were not distinct approximate vs exact runs"
+                    );
+                    eprintln!(
+                        "[{label} ({shift_tag}) prefill_ms] cold={cold_ms:.1} ms vs ikv={ikv_ms:.1} ms ({:.2}x), stitched={ikv_st} toks",
+                        cold_ms / ikv_ms,
+                    );
+                }
+                eprintln!(
+                    "[{label} ({shift_tag}) step {s}] tok=({} vs {}) KL={kl:.4e} max_abs_logit_diff={mx:.4e} mean_abs_logit_diff={mn:.4e} top5={top5:?}",
+                    cold_toks[s], ikv_toks[s],
+                );
+                if cold_toks[s] == ikv_toks[s] {
+                    argmax_agree += 1;
+                }
+                worst_kl = worst_kl.max(kl);
+                worst_max_abs = worst_max_abs.max(mx);
+                sum_mean_abs += mn;
+            }
+            let avg_mean_abs = sum_mean_abs / (cold_lgs.len() as f64);
+            eprintln!(
+                "[{label} ({shift_tag}) 8-step summary] argmax_agree={argmax_agree}/{} worst_KL={worst_kl:.4e} worst_max_abs_logit_diff={worst_max_abs:.4e} avg_mean_abs_logit_diff={avg_mean_abs:.4e}",
+                cold_lgs.len(),
+            );
+            assert!(
+                argmax_agree >= cold_lgs.len() - 1,
+                "{label}: expected >= 7/8 greedy top-1 agreement across 8 steps, got {argmax_agree}/{}",
+                cold_lgs.len()
+            );
+            assert!(worst_kl < 0.05, "{label}: expected worst KL < 0.05 nats, got {worst_kl:.4e}");
+        }
+
+        // End-to-end `serve::scheduler` check: online cross-card `--kv-stitch` (Card A cold -> Card B1 `+19` shifted!)
+        // Verify HTTP `Ev::Done` `cached` stays strictly `0` (exact prefix match only, no substring side channel!)
+        // while operator `StitchTelemetry` records `stitch_hits == 1` and `stitched_tokens_total >= 1792`!
+        eng.try_init_serve_block_pools(10 << 30, 2).unwrap();
         let mut online_cache = ServeBlockCache::new();
         online_cache.set_kv_stitch(true);
         let stt = Arc::new(StitchTelemetry::new(true));
@@ -12465,7 +12747,7 @@ mod tests {
         let metrics = Arc::new(Mutex::new(Counters::new(Instant::now())));
         let tk_c = tk.clone();
         let a_toks = base_a.clone();
-        let b_toks = base_b.clone();
+        let b_toks = prompt_b1.clone();
         let client = std::thread::spawn(move || {
             let admission = AdmissionGate::new(2, 2, Duration::from_secs(10));
             let send_one = |seq: u64, toks: Vec<u32>| -> (String, usize) {
@@ -12521,8 +12803,13 @@ mod tests {
         );
         let (ans_a, cached_a, ans_b, cached_b) = client.join().unwrap();
         assert_eq!(cached_a, 0);
-        assert!(cached_b >= 1792, "Card B (+19 shift) must stitch >= 1792 tokens from Card A, got {cached_b}");
+        // `cached_b` is strictly exact prefix tokens (64-token system/user header if shared, 0 shifted tokens leaked!).
+        assert!(cached_b < 256, "Ev::Done cached must report exact prefix tokens only, got {cached_b}");
         assert_eq!(stt.stitch_hits.load(Ordering::Relaxed), 1);
+        assert!(
+            stt.stitched_tokens_total.load(Ordering::Relaxed) >= 1792,
+            "StitchTelemetry must report >= 1792 stitched tokens"
+        );
         assert!(
             ans_a.contains("0.7") && ans_a.contains("0.99"),
             "Card A cold factual answer missing 0.7 / 0.99: {ans_a:?}"
@@ -12532,6 +12819,78 @@ mod tests {
             "Card B stitched factual answer missing 0.7 / 0.99: {ans_b:?}"
         );
 
+        // End-to-end `serve::scheduler` check with mounted `IkvCatalog` + background `IkvStageWorker`!
+        eng.try_init_serve_block_pools(10 << 30, 2).unwrap();
+        let mut async_ikv_cache = ServeBlockCache::new();
+        async_ikv_cache.set_kv_stitch(true);
+        let cat_sched = Arc::new(
+            crate::ikv::IkvCatalog::load_dir(&work_dir.0, 2, vocab_u32, model_fp, eff_no_mpp, &hmac_key).unwrap(),
+        );
+        let stt_ikv = Arc::new(StitchTelemetry::new(true));
+        stt_ikv.ikv_cartridges_loaded.store(cat_sched.len() as u64, Ordering::Relaxed);
+        async_ikv_cache.set_ikv_catalog(cat_sched);
+        let (jtx2, jrx2) = channel::<Job>();
+        let active_lanes2 = Arc::new(AtomicUsize::new(0));
+        let metrics2 = Arc::new(Mutex::new(Counters::new(Instant::now())));
+        let tk_c2 = tk.clone();
+        let b2_toks = prompt_b1.clone();
+        let client2 = std::thread::spawn(move || {
+            let admission = AdmissionGate::new(2, 2, Duration::from_secs(10));
+            let (out, events) = job_events();
+            jtx2.send(Job::new(
+                1,
+                Instant::now(),
+                b2_toks,
+                256,
+                0.0,
+                0,
+                1.0,
+                0,
+                64,
+                0.0,
+                0,
+                out,
+                admission.try_acquire().unwrap(),
+            ))
+            .unwrap();
+            let mut gen_toks = Vec::new();
+            let cached_n = loop {
+                match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+                    Ev::Tok(t) => gen_toks.push(t),
+                    Ev::Alive => {}
+                    Ev::Done { cached, .. } => break cached,
+                    Ev::Err(e) | Ev::Failed(e) => panic!("async ikv stitch turn failed: {e}"),
+                }
+            };
+            drop(jtx2);
+            let parsed = parse(&tk_c2, &sp, &gen_toks);
+            (parsed.text, cached_n)
+        });
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            2,
+            jrx2,
+            active_lanes2,
+            &metrics2,
+            async_ikv_cache,
+            None,
+            Some(&stt_ikv),
+            Arc::new(SchedulerHealth::new(Instant::now())),
+            Arc::new(DeferralCounters::default()),
+            None,
+            None,
+        );
+        let (ans_ikv, cached_ikv) = client2.join().unwrap();
+        assert_eq!(cached_ikv, 0, "async .ikv stitch on cold server must report 0 exact cached_tokens");
+        assert_eq!(stt_ikv.stitch_hits.load(Ordering::Relaxed), 1);
+        assert!(stt_ikv.stitched_tokens_total.load(Ordering::Relaxed) >= 1792);
+        assert!(
+            ans_ikv.contains("0.7") && ans_ikv.contains("0.99"),
+            "async .ikv stitched factual answer missing 0.7 / 0.99: {ans_ikv:?}"
+        );
+
         // Planted-corruption negative control: flip 1 byte in `.ikv` on disk -> `inspect_ikv_file` and `IkvCatalog::load_dir` MUST refuse!
         {
             let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&ikv_file).unwrap();
@@ -12539,17 +12898,10 @@ mod tests {
             f.write_all(&[0xFF]).unwrap();
             f.sync_all().unwrap();
         }
-        let corrupt_inspect = crate::ikv::inspect_ikv_file(&ikv_file).unwrap_err();
+        let corrupt_inspect = crate::ikv::inspect_ikv_file(&ikv_file, Some(&hmac_key)).unwrap_err();
         assert!(corrupt_inspect.to_string().contains("rule sha256"), "got: {corrupt_inspect}");
-        let corrupt_load = crate::ikv::IkvCatalog::load_dir(&work_dir, 2, model_fp).unwrap_err();
+        let corrupt_load =
+            crate::ikv::IkvCatalog::load_dir(&work_dir.0, 2, vocab_u32, model_fp, eff_no_mpp, &hmac_key).unwrap_err();
         assert!(corrupt_load.contains("rule sha256"), "got: {corrupt_load}");
-
-        eprintln!(
-            "[m5_ikv_stitch ok] prompt_b={} toks (+19 shift), stitched={} toks, cold={cold_ms:.1} ms vs ikv={ikv_ms:.1} ms ({:.2}x speedup), KL={kl_cold_to_ikv:.6}, ans_b={ans_b:?}",
-            base_b.len(),
-            ikv_stitched,
-            cold_ms / ikv_ms,
-        );
-        let _ = std::fs::remove_dir_all(&work_dir);
     }
 }

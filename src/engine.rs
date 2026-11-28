@@ -7588,45 +7588,6 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Copy the trailing `tail_len` (`<= EXT`) sliding-window K/V rows ending at `end_pos`
-    /// (`[end_pos - tail_len .. end_pos)`) into `dst` with layout `[pass: 0..40][plane: 0..2][head: 0..8][t: 0..tail_len][HD * kvb]`.
-    pub fn extract_swa_tail_into(&self, end_pos: usize, tail_len: usize, dst: &mut [u8]) {
-        assert!(!self.lane.use_blocks.get(), "extract_swa_tail_into requires a Layer 2 lane");
-        assert!(tail_len <= EXT && tail_len <= end_pos, "invalid SWA tail [{end_pos}, len {tail_len}]");
-        let eb = self.kvb;
-        let row = HD * eb;
-        let need = crate::blocks::WINDOW_PASSES * 2 * NKV * tail_len * row;
-        assert_eq!(dst.len(), need);
-        if tail_len == 0 {
-            return;
-        }
-        let cap = self.lane.swa_cap.get();
-        assert!(tail_len <= cap, "SWA tail {tail_len} exceeds swa_cap {cap}");
-        let start_pos = end_pos - tail_len;
-        let buf = self.lane.kv_swa.borrow();
-        let base = buf.contents().as_ptr() as *const u8;
-        for slot in 0..N_SLOT {
-            let (is_swa, pass_idx) = self.slot_kind[slot];
-            if !is_swa {
-                continue;
-            }
-            let k0 = pass_idx * 2 * NKV * cap * row;
-            for plane in 0..2 {
-                let b0 = k0 + plane * NKV * cap * row;
-                for g in 0..NKV {
-                    let dst_head = ((pass_idx * 2 + plane) * NKV + g) * tail_len * row;
-                    for t in 0..tail_len {
-                        let ring_i = (start_pos + t) % cap;
-                        let src_off = b0 + (g * cap + ring_i) * row;
-                        let dst_off = dst_head + t * row;
-                        let src = unsafe { std::slice::from_raw_parts(base.add(src_off), row) };
-                        dst[dst_off..dst_off + row].copy_from_slice(src);
-                    }
-                }
-            }
-        }
-    }
-
     /// a copy of this lane's convolution rows (its recurrent state at the current position)
     pub fn get_cs(&self) -> Vec<u8> {
         self.lane.with_cs_buf(|b, off, len| unsafe {

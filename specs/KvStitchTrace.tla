@@ -1,12 +1,18 @@
 --------------------------- MODULE KvStitchTrace ---------------------------
 \* Code-emitted trace conformance specification for production Zero-RoPE
-\* shifted-span KV stitching in `ServeBlockCache` (`src/serve/block_cache.rs`).
+\* shifted-span KV stitching (`src/serve/block_cache.rs` + `src/ikv.rs`).
 \*
-\* Checks namespace isolation (`plan_stitches` & `apply_stitch_plan`),
-\* `BlockPools` slot reference conservation across aligned zero-copy & unaligned
-\* row-copy stitches, live pinned stitched slots across source `RetainedStart`
-\* eviction, `>= 1,024`-token (`EXT`) SWA + `cs` healing-tail bounds, and
-\* suppression of premature `EVERY` checkpoints inside incomplete healing tails.
+\* Verifies structural state invariants directly over emitted `ServeBlockCache`,
+\* `BlockPools`, `LaneBlockState`, and `IkvCatalog` snapshots:
+\* - `NamespaceIsolated`: cross-tenant & isolated-namespace `.ikv` queries plan 0 spans and apply FALSE
+\* - `StitchedSlotLive`: active lane block-table entries (including zero-copy stitched slots after
+\*   source `RetainedStart` eviction) remain live and generation-matched
+\* - `RefConservation`: `fullRefs = tableFullRefs + actualStartFullRefs` across aligned zero-copy,
+\*   unaligned row-copy, `.ikv` stitches, corrupt-page rollback, and release
+\* - `HealingWindowCovered`: `spanEnd - healStart >= 1024` (`EXT`) from real `StitchSpanPlan::span_end`
+\* - `ExactCacheUncontaminated`: stitched lanes set `stitched_approx = TRUE` and leave `EntryTree`,
+\*   `starts`, and `stitch_index` completely uncontaminated across `EVERY` and `PROMPT` boundaries
+\* - `QuarantinedIkvDisabled`: runtime `.ikv` page SHA-256 failure quarantines the cartridge immediately
 
 EXTENDS Integers, Sequences, FiniteSets, KvStitchTraceData
 
@@ -20,12 +26,15 @@ Row == CurTrace[step]
 ValidOps == {
     "init",
     "retain_source",
-    "ns_check",
+    "ns_plan_miss",
+    "ns_apply_reject",
     "stitch_aligned",
-    "evict_source_while_stitched",
     "stitch_unaligned",
-    "heal_mid_every",
-    "heal_complete",
+    "evict_source_while_stitched",
+    "post_stitch_prefill_provenance",
+    "ikv_ns_miss",
+    "ikv_stitch_unaligned",
+    "ikv_corrupt_quarantine",
     "release_lane",
     "shutdown"
 }
@@ -54,11 +63,14 @@ TypeOK ==
     /\ Len(Row.tableWinRefs) = Row.numWin
     /\ Len(Row.actualStartFullRefs) = Row.numFull
     /\ Len(Row.actualStartWinRefs) = Row.numWin
+    /\ Len(Row.laneApprox) = 2
+    /\ Len(Row.laneSealedLen) = 2
 
-\* Cross-namespace queries never return a stitch plan or bind another tenant's blocks.
+\* Cross-namespace queries (`queryNs # donorNs`) never plan or apply another tenant's / `.ikv`'s blocks.
 NamespaceIsolated ==
-    /\ Row.crossNsPlans = 0
-    /\ Row.crossNsApplied = FALSE
+    (Row.hasDonor = TRUE /\ Row.queryNs # Row.donorNs) =>
+        /\ Row.plannedCount = 0
+        /\ Row.applied = FALSE
 
 \* Every active lane table entry (including zero-copy stitched slots after source eviction) remains live.
 StitchedSlotLive ==
@@ -66,7 +78,7 @@ StitchedSlotLive ==
     /\ Row.allStartEntriesLiveSealed = TRUE
     /\ Row.expiredWinPresent = FALSE
 
-\* Exact conservation of Full and Window pool references across stitches, evictions, and healing.
+\* Exact conservation of Full and Window pool references across stitches, evictions, and rollbacks.
 RefConservation ==
     /\ \A s \in 1..Row.numFull :
         Row.fullRefs[s] = Row.tableFullRefs[s] + Row.actualStartFullRefs[s]
@@ -75,16 +87,32 @@ RefConservation ==
     /\ Row.startFullRefs = Row.actualStartFullRefs
     /\ Row.startWinRefs = Row.actualStartWinRefs
 
-\* Every applied stitch reserves >= 1,024 tokens (`EXT`) for exact SWA + `cs` boundary healing on 64-token boundaries.
+\* Every applied stitch reserves >= 1,024 tokens (`EXT`) for the SWA + `cs` boundary-convergence ramp.
 HealingWindowCovered ==
-    (Row.op \in {"stitch_aligned", "stitch_unaligned"}) =>
+    (Row.op \in {"stitch_aligned", "stitch_unaligned", "ikv_stitch_unaligned"}) =>
         /\ Row.healStart > Row.stitchStart
         /\ Row.stitchStart % 64 = 0
         /\ Row.healStart % 64 = 0
         /\ Row.spanEnd - Row.healStart >= 1024
 
-\* No checkpoint is ever saved at `pos < min_start_pos` (`heal_start + 1024`) before SWA healing completes.
-SavedCheckpointsHealed ==
-    Row.unhealedStartSaved = FALSE
+\* Stitched lanes set `stitched_approx = TRUE` and never contaminate `EntryTree`, `starts`, or `stitch_index`.
+ExactCacheUncontaminated ==
+    /\ (Row.op \in {"stitch_aligned", "stitch_unaligned", "ikv_stitch_unaligned"} =>
+            /\ Row.laneApprox[Row.activeLane] = TRUE
+            /\ Row.laneSealedLen[Row.activeLane] = Row.preStitchSealedLen)
+    /\ (Row.op = "post_stitch_prefill_provenance" =>
+            /\ Row.laneApprox[2] = TRUE
+            /\ Row.laneSealedLen[2] = Row.preStitchSealedLen
+            /\ Row.retainedStarts = Row.preStitchStarts
+            /\ Row.treeNodes = Row.preStitchTreeNodes
+            /\ Row.stitchBuckets = Row.preStitchBuckets)
+
+\* Runtime `.ikv` page SHA-256 failure rolls back cleanly, quarantines the cartridge, and disables replanning.
+QuarantinedIkvDisabled ==
+    (Row.op = "ikv_corrupt_quarantine") =>
+        /\ Row.applied = FALSE
+        /\ Row.ikvCartQuarantined = TRUE
+        /\ Row.ikvQuarantinedStat >= 1
+        /\ Row.plannedCount = 0
 
 =============================================================================

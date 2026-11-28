@@ -315,7 +315,8 @@ check KvStitch4 KvStitch
 check KvStitchCrossNs KvStitch NamespaceIsolated
 check KvStitchDanglingEvict KvStitch StitchedSlotLive
 check KvStitchShortHeal KvStitch HealingWindowCovered
-check KvStitchUnhealedSave KvStitch SavedCheckpointsHealed
+check KvStitchContaminate KvStitch ExactCacheUncontaminated
+check KvStitchNoQuarantine KvStitch QuarantinedIkvDisabled
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then

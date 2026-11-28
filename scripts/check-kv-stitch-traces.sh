@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Bind production Zero-RoPE KV stitching in `ServeBlockCache` (`src/serve/block_cache.rs`)
-# to `specs/KvStitchTrace.tla` (`KvStitchTrace.cfg`), and require 4 real single-line
-# mutations (cross-namespace stitch leak, under-1024 SWA healing window, unhealed checkpoint
-# save, and dangling stitched-slot refcount drop) to be rejected by TLC. CPU-only: rustc + Java.
+# and `IkvCatalog` / `MountedIkv` (`src/ikv.rs`) to `specs/KvStitchTrace.tla` (`KvStitchTrace.cfg`),
+# verify 1-to-1 coverage of every `MUTANT_ANCHOR_STITCH_*` / `MUTANT_ANCHOR_IKV_*` anchor in `src/`,
+# and require 7 real single-line mutations across `block_cache.rs` and `ikv.rs` to be rejected by TLC.
+# CPU-only: rustc + Java.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 : "${TLA2TOOLS_JAR:?set TLA2TOOLS_JAR to the pinned tla2tools.jar}"
@@ -10,13 +11,31 @@ jar=$(cd "$(dirname "$TLA2TOOLS_JAR")" && pwd)/$(basename "$TLA2TOOLS_JAR")
 work=$(mktemp -d "${TMPDIR:-/tmp}/inky-kv-stitch-trace.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 
+# Guard against unused `MUTANT_ANCHOR_STITCH_*` / `MUTANT_ANCHOR_IKV_*` comments in `src/`.
+python3 - "$root" "$0" <<'PY'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+script = pathlib.Path(sys.argv[2]).read_text()
+pat = re.compile(r"MUTANT_ANCHOR_(?:STITCH|IKV)_[A-Z0-9_]+")
+src_anchors = set()
+for p in [root / "src/serve/block_cache.rs", root / "src/ikv.rs"]:
+    src_anchors.update(pat.findall(p.read_text()))
+script_anchors = set(pat.findall(script))
+unused = sorted(src_anchors - script_anchors)
+if unused:
+    sys.stderr.write(f"ERROR: unused stitch/ikv mutant anchors in src/: {unused}\n")
+    sys.exit(1)
+PY
+
 orig_blocks=$work/blocks.rs.orig
 orig_book=$work/blockbook.rs.orig
+orig_ikv=$work/ikv.rs.orig
 orig_prefix=$work/prefix.rs.orig
 orig_spill=$work/spill.rs.orig
 orig_cache=$work/block_cache.rs.orig
 cp "$root/src/blocks.rs" "$orig_blocks"
 cp "$root/src/blockbook.rs" "$orig_book"
+cp "$root/src/ikv.rs" "$orig_ikv"
 cp "$root/src/prefix.rs" "$orig_prefix"
 cp "$root/src/spill.rs" "$orig_spill"
 cp "$root/src/serve/block_cache.rs" "$orig_cache"
@@ -25,6 +44,7 @@ stage_sources() {
     local dir=$1
     cp "$orig_blocks" "$dir/blocks.rs"
     cp "$orig_book" "$dir/blockbook.rs"
+    cp "$orig_ikv" "$dir/ikv.rs"
     cp "$orig_prefix" "$dir/prefix.rs"
     cp "$orig_spill" "$dir/spill.rs"
     cp -R "$root/src/spill" "$dir/spill"
@@ -116,29 +136,47 @@ start() { names+=("$1"); "${@:2}" & pids+=($!); }
 
 start production check_production
 
-# 1. Cross-namespace stitch application leak -> NamespaceIsolated violated
-start cross-ns-stitch-leak check_mutant cross-ns-stitch-leak block_cache.rs \
+# 1. Isolated namespace planning against fleet `.ikv` catalog -> NamespaceIsolated violated
+start ikv-cross-ns-plan-leak check_mutant ikv-cross-ns-plan-leak block_cache.rs \
+    'Invariant NamespaceIsolated is violated' \
+    'let has_ikv = namespace == self.ikv_namespace // MUTANT_ANCHOR_STITCH_IKV_NS' \
+    'let has_ikv = true'
+
+# 2. Cross-tenant `RetainedStart` stitch application leak -> NamespaceIsolated violated
+start cross-ns-apply-leak check_mutant cross-ns-apply-leak block_cache.rs \
     'Invariant NamespaceIsolated is violated' \
     'if st.namespace != state.namespace // MUTANT_ANCHOR_STITCH_APPLY_NS_ZC' \
     'if false'
 
-# 2. Under-1024 SWA healing tail (`EXT / 2 = 512`) -> HealingWindowCovered violated
+# 3. Under-1024 SWA healing tail (`EXT / 2 = 512`) -> HealingWindowCovered violated
 start short-heal-window check_mutant short-heal-window block_cache.rs \
     'Invariant HealingWindowCovered is violated' \
     'let heal_start = (s_end.saturating_sub(EXT) / BLOCK) * BLOCK; // MUTANT_ANCHOR_STITCH_HEAL_START' \
     'let heal_start = (s_end.saturating_sub(EXT / 2) / BLOCK) * BLOCK;'
 
-# 3. Saving EVERY checkpoint inside incomplete < 1024 healing tail -> SavedCheckpointsHealed violated
-start unhealed-ckpt-saved check_mutant unhealed-ckpt-saved block_cache.rs \
-    'Invariant SavedCheckpointsHealed is violated' \
-    'if end > 0 && end >= state.min_start_pos && end.is_multiple_of(BLOCK) && state.sealed.len() == end / BLOCK { // MUTANT_ANCHOR_MIN_START_POS' \
-    'if end > 0 && end.is_multiple_of(BLOCK) && state.sealed.len() == end / BLOCK {'
+# 4. Omitting `stitched_approx` provenance isolation -> ExactCacheUncontaminated violated
+start approx-contaminates-cache check_mutant approx-contaminates-cache block_cache.rs \
+    'Invariant ExactCacheUncontaminated is violated' \
+    'state.stitched_approx = true; // MUTANT_ANCHOR_STITCH_PROVENANCE' \
+    'state.stitched_approx = false;'
 
-# 4. Zero-copy stitched block corrupting pool refcount conservation -> RefConservation violated
+# 5. Zero-copy stitched slot leaking an extra pool reference -> RefConservation violated
 start stitch-ref-leak check_mutant stitch-ref-leak block_cache.rs \
     'Invariant RefConservation is violated' \
     'tbl.fill(&mut pools.full, bi, fe.slot(), fe.generation()) // MUTANT_ANCHOR_STITCH_ZC_FILL' \
     'tbl.fill(&mut pools.full, bi, fe.slot(), fe.generation()).and_then(|()| pools.full.record_mut(fe.slot()).unwrap().add_ref())'
+
+# 6. Stitched slot reclaimed / generation-bumped while bound in active lane -> StitchedSlotLive violated
+start dangling-stitched-slot check_mutant dangling-stitched-slot block_cache.rs \
+    'Invariant StitchedSlotLive is violated' \
+    'tbl.fill(&mut pools.full, bi, fe.slot(), fe.generation()) // MUTANT_ANCHOR_STITCH_ZC_FILL' \
+    'tbl.fill(&mut pools.full, bi, fe.slot(), fe.generation()).and_then(|()| { let s = fe.slot(); let _ = pools.full.record_mut(s).unwrap().drop_ref(); let _ = pools.full.record_mut(s).unwrap().drop_ref(); let _ = pools.full.take_unzeroed(s); Ok(()) })'
+
+# 7. Skipping runtime `.ikv` corrupt-page quarantine -> QuarantinedIkvDisabled violated
+start skip-ikv-quarantine check_mutant skip-ikv-quarantine ikv.rs \
+    'Invariant QuarantinedIkvDisabled is violated' \
+    'self.quarantine(); // MUTANT_ANCHOR_IKV_QUARANTINE' \
+    ';'
 
 failed=0
 for i in "${!pids[@]}"; do

@@ -102,20 +102,24 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
   --kv-stitch       opt-in Zero-RoPE shifted-span KV stitching across requests (default off = strict Decision 4 exactness)
   --no-kv-stitch    explicitly disable shifted-span KV stitching (even when --ikv-dir is set)
-  --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (implies --kv-stitch unless --no-kv-stitch)
+  --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env; implies --kv-stitch unless --no-kv-stitch)
+  --ikv-key-env NAME
+                    use a nonempty HMAC-SHA256 secret key from the named environment variable (required with --ikv-dir)
   -n MAX            positive default Chat Completions reply budget (default 16384)";
 
 const IKV_USAGE: &str = "usage:
-  inky ikv pack -i <file_or_dir> -o <file.ikv_or_dir> [-m PATH] [-c N] [--kv8] [--no-mpp]
-  inky ikv inspect <file.ikv>
+  inky ikv pack -i <file_or_dir> -o <file.ikv_or_dir> --ikv-key-env <NAME> [-m PATH] [-c N] [--kv8] [--no-mpp]
+  inky ikv inspect <file.ikv> [--ikv-key-env <NAME>]
 
 subcommands:
-  pack              pre-compile UTF-8 file(s) with canonical sink absorber into 4096B-aligned SHA-256 .ikv cartridge(s)
-  inspect           validate and print .ikv cartridge metadata and SHA-256 status (CPU-only, no GPU required)
+  pack              pre-compile UTF-8 file(s) with canonical sink absorber into 4096B-aligned HMAC-SHA256 .ikv cartridge(s)
+  inspect           validate and print .ikv cartridge metadata and SHA-256 / HMAC-SHA256 status (CPU-only, no GPU required)
 
 pack options:
   -i, --input PATH  source UTF-8 file or directory to pack
   -o, --output PATH destination .ikv file (single-file input) or directory (directory input)
+  --ikv-key-env NAME
+                    mandatory environment variable holding the nonempty HMAC-SHA256 secret key
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
   -c, --ctx N       packing context cap (default 32768, maximum 262080, rounded up to a multiple of 64)
   --kv8             pack 8-bit K/V rows (kvb=1; default fp16 kvb=2)
@@ -356,6 +360,7 @@ fn parse_serve(
         full_attn_budget: None,
         kv_stitch: false,
         ikv_dir: None,
+        ikv_hmac_key: None,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
@@ -408,14 +413,21 @@ fn parse_serve(
             "--kv-stitch" => explicit_kv_stitch = Some(true),
             "--no-kv-stitch" => explicit_kv_stitch = Some(false),
             "--ikv-dir" => o.ikv_dir = Some(std::path::PathBuf::from(value()?)),
+            "--ikv-key-env" => {
+                let name = value()?;
+                o.ikv_hmac_key = Some(ikv::IkvHmacKey::from_env_with(flag, name, &read_key)?);
+            }
             "--allow-unauthenticated-non-loopback" => allow_unauthenticated = true,
             _ => return Err(format!("unknown serve option {flag}\n\n{SERVE_USAGE}")),
         }
     }
     o.kv_stitch = explicit_kv_stitch.unwrap_or(o.ikv_dir.is_some());
+    if o.ikv_dir.is_some() && o.ikv_hmac_key.is_none() {
+        return Err("--ikv-dir requires --ikv-key-env <NAME>".into());
+    }
     if o.isolate_cache && o.ikv_dir.is_some() && o.kv_stitch {
         return Err(
-            "rule namespace: --ikv-dir cannot be combined with --isolate-cache (fleet .ikv cartridges require shared namespace 0)".into(),
+            "--ikv-dir cannot be combined with --isolate-cache (fleet .ikv cartridges require a shared cache namespace)".into(),
         );
     }
     o.bind = bind.to_socket_addrs().map_err(|e| format!("cannot resolve --bind {bind}: {e}"))?.collect();
@@ -433,13 +445,18 @@ enum IkvCliCmd {
         ctx: Option<usize>,
         kv8: bool,
         no_mpp: bool,
+        hmac_key: ikv::IkvHmacKey,
     },
     Inspect {
         path: std::path::PathBuf,
+        hmac_key: Option<ikv::IkvHmacKey>,
     },
 }
 
-fn parse_ikv_args(args: &[String]) -> Result<IkvCliCmd, String> {
+fn parse_ikv_args(
+    args: &[String],
+    read_key: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<IkvCliCmd, String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(format!("missing ikv subcommand\n\n{IKV_USAGE}"));
     };
@@ -455,6 +472,7 @@ fn parse_ikv_args(args: &[String]) -> Result<IkvCliCmd, String> {
             let mut ctx: Option<usize> = None;
             let mut kv8 = false;
             let mut no_mpp = false;
+            let mut hmac_key: Option<ikv::IkvHmacKey> = None;
             let mut it = args[1..].iter().map(String::as_str);
             while let Some(flag) = it.next() {
                 let mut val = || {
@@ -473,6 +491,10 @@ fn parse_ikv_args(args: &[String]) -> Result<IkvCliCmd, String> {
                     "-c" | "--ctx" => ctx = Some(parse_context(flag, val()?)?),
                     "--kv8" => kv8 = true,
                     "--no-mpp" => no_mpp = true,
+                    "--ikv-key-env" => {
+                        let name = val()?;
+                        hmac_key = Some(ikv::IkvHmacKey::from_env_with(flag, name, &read_key)?);
+                    }
                     _ => return Err(format!("unknown ikv pack option {flag}\n\n{IKV_USAGE}")),
                 }
             }
@@ -482,13 +504,17 @@ fn parse_ikv_args(args: &[String]) -> Result<IkvCliCmd, String> {
             let Some(output) = output else {
                 return Err(format!("inky ikv pack requires -o <file.ikv_or_dir>\n\n{IKV_USAGE}"));
             };
-            Ok(IkvCliCmd::Pack { input, output, model, ctx, kv8, no_mpp })
+            let Some(hmac_key) = hmac_key else {
+                return Err(format!("inky ikv pack requires --ikv-key-env <NAME>\n\n{IKV_USAGE}"));
+            };
+            Ok(IkvCliCmd::Pack { input, output, model, ctx, kv8, no_mpp, hmac_key })
         }
         "inspect" => {
             if args[1..].iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
                 return Ok(IkvCliCmd::Help);
             }
             let mut path: Option<std::path::PathBuf> = None;
+            let mut hmac_key: Option<ikv::IkvHmacKey> = None;
             let mut it = args[1..].iter().map(String::as_str);
             while let Some(arg) = it.next() {
                 match arg {
@@ -501,6 +527,13 @@ fn parse_ikv_args(args: &[String]) -> Result<IkvCliCmd, String> {
                             return Err(format!("inky ikv inspect accepts exactly one .ikv path\n\n{IKV_USAGE}"));
                         }
                         path = Some(std::path::PathBuf::from(v));
+                    }
+                    "--ikv-key-env" => {
+                        let name = it
+                            .next()
+                            .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                            .ok_or_else(|| format!("missing value for {arg}"))?;
+                        hmac_key = Some(ikv::IkvHmacKey::from_env_with(arg, name, &read_key)?);
                     }
                     _ if arg.starts_with('-') => {
                         return Err(format!("unknown ikv inspect option {arg}\n\n{IKV_USAGE}"));
@@ -516,7 +549,7 @@ fn parse_ikv_args(args: &[String]) -> Result<IkvCliCmd, String> {
             let Some(path) = path else {
                 return Err(format!("inky ikv inspect requires a <file.ikv> path\n\n{IKV_USAGE}"));
             };
-            Ok(IkvCliCmd::Inspect { path })
+            Ok(IkvCliCmd::Inspect { path, hmac_key })
         }
         _ => Err(format!("unknown ikv subcommand {sub}\n\n{IKV_USAGE}")),
     }
@@ -819,33 +852,88 @@ mod cli_tests {
         let def = serve_args(&[]).unwrap();
         assert!(!def.kv_stitch);
         assert_eq!(def.ikv_dir, None);
+        assert_eq!(def.ikv_hmac_key, None);
 
-        // --kv-stitch enables stitching; --ikv-dir implies --kv-stitch unless --no-kv-stitch overrides it.
+        // --kv-stitch enables online stitching without requiring --ikv-key-env.
         assert!(serve_args(&["--kv-stitch"]).unwrap().kv_stitch);
-        let with_dir = serve_args(&["--ikv-dir", "cartridges"]).unwrap();
-        assert!(with_dir.kv_stitch);
-        assert_eq!(with_dir.ikv_dir, Some(std::path::PathBuf::from("cartridges")));
-        let disabled = serve_args(&["--ikv-dir", "cartridges", "--no-kv-stitch"]).unwrap();
-        assert!(!disabled.kv_stitch);
-        assert_eq!(disabled.ikv_dir, Some(std::path::PathBuf::from("cartridges")));
-        assert!(serve_args(&["--ikv-dir", "cartridges", "--isolate-cache"])
+
+        // --ikv-dir REQUIRES --ikv-key-env (fail closed, no unkeyed bypass!).
+        assert!(serve_args(&["--ikv-dir", "cartridges"])
             .err()
             .unwrap()
-            .contains("rule namespace"));
-        assert!(!serve_args(&["--ikv-dir", "cartridges", "--isolate-cache", "--no-kv-stitch"]).unwrap().kv_stitch);
+            .contains("--ikv-dir requires --ikv-key-env"));
+        for (bad_var, expected) in [
+            ("ABSENT", "--ikv-key-env ABSENT: variable is not set"),
+            ("EMPTY", "--ikv-key-env EMPTY must contain a nonempty key"),
+            ("BLANK", "--ikv-key-env BLANK must contain a nonempty key"),
+            ("NONUNICODE", "--ikv-key-env NONUNICODE: variable must contain valid UTF-8"),
+        ] {
+            let err = serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", bad_var]).err().unwrap();
+            assert!(err.contains(expected), "{bad_var}: {err}");
+            assert!(!err.contains("secret data") && !err.contains("configured-key"), "secret leaked: {err}");
+        }
+
+        let with_dir = serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", "PRESENT"]).unwrap();
+        assert!(with_dir.kv_stitch);
+        assert_eq!(with_dir.ikv_dir, Some(std::path::PathBuf::from("cartridges")));
+        assert!(!format!("{:?}", with_dir.ikv_hmac_key).contains("configured-key"));
+
+        let disabled = serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", "PRESENT", "--no-kv-stitch"]).unwrap();
+        assert!(!disabled.kv_stitch);
+        assert_eq!(disabled.ikv_dir, Some(std::path::PathBuf::from("cartridges")));
+
+        let iso_err = serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", "PRESENT", "--isolate-cache"])
+            .err()
+            .unwrap();
+        assert!(iso_err.contains("--ikv-dir cannot be combined with --isolate-cache"), "{iso_err}");
+        assert!(!iso_err.contains("rule namespace"), "CLI flag conflict must not claim on-disk rule namespace: {iso_err}");
+
+        assert!(
+            !serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", "PRESENT", "--isolate-cache", "--no-kv-stitch"])
+                .unwrap()
+                .kv_stitch
+        );
         assert!(!serve_args(&["--kv-stitch", "--no-kv-stitch"]).unwrap().kv_stitch);
         assert!(serve_args(&["--no-kv-stitch", "--kv-stitch"]).unwrap().kv_stitch);
         assert!(serve_args(&["--ikv-dir"]).err().unwrap().contains("missing value for --ikv-dir"));
+        assert!(serve_args(&["--ikv-key-env"]).err().unwrap().contains("missing value for --ikv-key-env"));
 
-        let ikv = |args: &[&str]| parse_ikv_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let read_test_env = |name: &str| match name {
+            "PRESENT" => Ok("configured-ikv-hmac-secret".into()),
+            "EMPTY" => Ok(String::new()),
+            "BLANK" => Ok("  configured-ikv-hmac-secret  ".into()),
+            "NONUNICODE" => Err(std::env::VarError::NotUnicode("secret-bytes".into())),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        let ikv = |args: &[&str]| {
+            parse_ikv_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), read_test_env)
+        };
         assert_eq!(ikv(&["--help"]).unwrap(), IkvCliCmd::Help);
         assert_eq!(ikv(&["-h"]).unwrap(), IkvCliCmd::Help);
         assert_eq!(ikv(&["help"]).unwrap(), IkvCliCmd::Help);
         assert_eq!(ikv(&["pack", "--help"]).unwrap(), IkvCliCmd::Help);
         assert_eq!(ikv(&["inspect", "-h"]).unwrap(), IkvCliCmd::Help);
 
+        let expected_key = ikv::IkvHmacKey::from_bytes(b"configured-ikv-hmac-secret").unwrap();
+        let packed_cmd = ikv(&[
+            "pack",
+            "-i",
+            "src/sampler.rs",
+            "-o",
+            "out/sampler.ikv",
+            "--ikv-key-env",
+            "PRESENT",
+            "-m",
+            "m.gguf",
+            "-c",
+            "8192",
+            "--kv8",
+            "--no-mpp",
+        ])
+        .unwrap();
+        assert!(!format!("{packed_cmd:?}").contains("configured-ikv-hmac-secret"));
         assert_eq!(
-            ikv(&["pack", "-i", "src/sampler.rs", "-o", "out/sampler.ikv", "-m", "m.gguf", "-c", "8192", "--kv8", "--no-mpp"]).unwrap(),
+            packed_cmd,
             IkvCliCmd::Pack {
                 input: std::path::PathBuf::from("src/sampler.rs"),
                 output: std::path::PathBuf::from("out/sampler.ikv"),
@@ -853,15 +941,19 @@ mod cli_tests {
                 ctx: Some(8192),
                 kv8: true,
                 no_mpp: true,
+                hmac_key: expected_key.clone(),
             }
         );
         assert_eq!(
             ikv(&["inspect", "out/sampler.ikv"]).unwrap(),
-            IkvCliCmd::Inspect { path: std::path::PathBuf::from("out/sampler.ikv") }
+            IkvCliCmd::Inspect { path: std::path::PathBuf::from("out/sampler.ikv"), hmac_key: None }
         );
         assert_eq!(
-            ikv(&["inspect", "-i", "out/sampler.ikv"]).unwrap(),
-            IkvCliCmd::Inspect { path: std::path::PathBuf::from("out/sampler.ikv") }
+            ikv(&["inspect", "-i", "out/sampler.ikv", "--ikv-key-env", "PRESENT"]).unwrap(),
+            IkvCliCmd::Inspect {
+                path: std::path::PathBuf::from("out/sampler.ikv"),
+                hmac_key: Some(expected_key),
+            }
         );
 
         for (bad, msg) in [
@@ -869,14 +961,21 @@ mod cli_tests {
             (&["bogus"], "unknown ikv subcommand bogus"),
             (&["pack", "-i", "a.rs"], "requires -o"),
             (&["pack", "-o", "a.ikv"], "requires -i"),
+            (&["pack", "-i", "a.rs", "-o", "a.ikv"], "requires --ikv-key-env"),
+            (&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "ABSENT"], "--ikv-key-env ABSENT: variable is not set"),
+            (&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "EMPTY"], "--ikv-key-env EMPTY must contain a nonempty key"),
+            (&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "BLANK"], "--ikv-key-env BLANK must contain a nonempty key"),
+            (&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "NONUNICODE"], "variable must contain valid UTF-8"),
             (&["pack", "-i"], "missing value for -i"),
             (&["pack", "-i", "a.rs", "-o", "a.ikv", "--bogus"], "unknown ikv pack option --bogus"),
             (&["inspect"], "requires a <file.ikv> path"),
             (&["inspect", "a.ikv", "b.ikv"], "accepts exactly one .ikv path"),
+            (&["inspect", "a.ikv", "--ikv-key-env", "ABSENT"], "--ikv-key-env ABSENT: variable is not set"),
             (&["inspect", "--bogus"], "unknown ikv inspect option --bogus"),
         ] {
             let err = ikv(bad).err().unwrap();
             assert!(err.contains(msg), "{bad:?}: {err}");
+            assert!(!err.contains("configured-ikv-hmac-secret") && !err.contains("secret-bytes"), "leaked in {err}");
         }
     }
 
@@ -5752,17 +5851,17 @@ fn main() {
                 println!("{IKV_USAGE}");
                 return;
             }
-            match parse_ikv_args(args).unwrap_or_else(|e| cli_error(e)) {
+            match parse_ikv_args(args, |name| std::env::var(name)).unwrap_or_else(|e| cli_error(e)) {
                 IkvCliCmd::Help => {
                     println!("{IKV_USAGE}");
                 }
-                IkvCliCmd::Inspect { path } => match ikv::inspect_ikv_file(&path) {
+                IkvCliCmd::Inspect { path, hmac_key } => match ikv::inspect_ikv_file(&path, hmac_key.as_ref()) {
                     Ok(rep) => ikv::print_inspect_report(&rep),
                     Err(err) => report_cli_result("ikv inspect", Err(err.to_string())),
                 },
-                IkvCliCmd::Pack { input, output, model, ctx, kv8, no_mpp } => {
+                IkvCliCmd::Pack { input, output, model, ctx, kv8, no_mpp, hmac_key } => {
                     let _lease = enter_inky_mode();
-                    match ikv::pack_path(&input, &output, &model, ctx, kv8, no_mpp, MAX_CONTEXT) {
+                    match ikv::pack_path(&input, &output, &model, ctx, kv8, no_mpp, MAX_CONTEXT, &hmac_key) {
                         Ok(packed) => {
                             for p in &packed {
                                 let sha_short: String = p.sha256[..8].iter().map(|b| format!("{b:02x}")).collect();
