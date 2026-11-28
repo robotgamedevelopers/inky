@@ -129,6 +129,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 // GitHub loads only top-level .yml and .yaml files, so a subdirectory or stray file is not itself a way in today,
 // but refusing it keeps this check from depending on that.
 func readWorkflows(path string) ([]workflowFile, error) {
+	// Clean first: filepath.Dir("dir/") is "dir", which would check dir twice and never its parent.
+	path = filepath.Clean(path)
 	for _, p := range []string{path, filepath.Dir(path)} {
 		st, err := os.Lstat(p)
 		if err != nil {

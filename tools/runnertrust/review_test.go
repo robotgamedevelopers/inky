@@ -142,3 +142,17 @@ func TestReviewRunnerTrustChecksTheCurrentHead(t *testing.T) {
 		t.Fatal("no step compares the merge commit's second parent with github.event.pull_request.head.sha")
 	}
 }
+
+// Emma Gemini's re-read of 4a2dcfd: a trailing slash must not hide a symlinked parent directory.
+func TestReviewTrailingSlashStillChecksTheParent(t *testing.T) {
+	for _, dir := range []string{"testdata/linkparent/workflows", "testdata/linkparent/workflows/", "testdata/linkparent/workflows//"} {
+		var out, errOut bytes.Buffer
+		if code := run([]string{dir}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "is a symlink") {
+			t.Errorf("%s: exit %d, want 1 for a symlinked parent\n%s%s", dir, code, out.String(), errOut.String())
+		}
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"testdata/tree/workflows/"}, &out, &errOut); code != 0 {
+		t.Errorf("testdata/tree/workflows/: exit %d, want 0\n%s%s", code, out.String(), errOut.String())
+	}
+}
