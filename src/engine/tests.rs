@@ -3453,9 +3453,9 @@ fn mixed_step_rows_match_their_lanes_alone() {
             if lanes[k].2 == 1 {
                 pool.decode(&[(decoded[k], pos[k])]);
                 let agrees = same(&got[k], &pool.logits(0));
-                assert!(agrees || !eng.use_mpp, "step {step} lane {k}: a prefill row differs from the decode path on MPP");
+                assert!(agrees || !eng.decode_kv_matches_prefill(), "step {step} lane {k}: a prefill row differs from the decode path where the gate is on");
                 if !agrees {
-                    eprintln!("[mixed] step {step} lane {k}: prefill row differs from the decode path (non-MPP, as crosspath reports)");
+                    eprintln!("[mixed] step {step} lane {k}: prefill row differs from the decode path (gate off, as crosspath reports)");
                 }
             }
             pos[k] += lanes[k].2;

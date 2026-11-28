@@ -634,6 +634,14 @@ impl StepKind {
             StepKind::Verify => "verify",
         }
     }
+    /// The kind of a prefill-pass step whose first `decode_rows` of `rows` spans are decode rows.
+    fn of_rows(decode_rows: usize, rows: usize) -> StepKind {
+        match (decode_rows, rows - decode_rows) {
+            (0, _) => StepKind::Prefill,
+            (_, 0) => StepKind::Decode,
+            _ => StepKind::Mixed,
+        }
+    }
 }
 
 /// Completed steps of one kind: how many, their summed wall time (encode to GPU completion) and rows.
@@ -1148,6 +1156,31 @@ fn span_exceeds_pool_capacity(pools: &crate::blocks::BlockPools, p0: usize, t: u
     need_blocks > usable(&pools.full) || need_blocks > usable(&pools.window)
 }
 
+/// The mixed-step prefill slice serve runs with, logging why a requested one is refused or capped.
+/// Mixed steps compute decode rows with the prefill kernels, so they are on only where a decode row
+/// equals a prefill row bit for bit (`Engine::decode_kv_matches_prefill`, the configuration crosspath
+/// covers in CI). DSpark verify steps are decode steps, so `--dspark` keeps steps homogeneous.
+fn mixed_step_budget(requested: usize, rows_exact: bool, dspark: bool, chunk: usize) -> usize {
+    match (requested, rows_exact, dspark) {
+        (0, _, _) => 0,
+        (_, false, _) => {
+            eprintln!("[serve] --mix-budget ignored: decode rows differ from prefill rows on this configuration (crosspath)");
+            0
+        }
+        (_, true, true) => {
+            eprintln!("[serve] --mix-budget ignored: DSpark verify steps are decode steps");
+            0
+        }
+        (n, true, false) => {
+            if n > chunk {
+                eprintln!("[serve] --mix-budget {n} exceeds the {chunk}-token prefill chunk; a mixed step never carries more");
+            }
+            eprintln!("[serve] mixed steps on: ready decode rows plus up to {} prefill tokens per step", n.min(chunk));
+            n
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scheduler(
     eng: &Engine,
@@ -1605,7 +1638,6 @@ fn scheduler(
                     crate::scheduler::ServeStepPlan::Prefill(prefill) => (Vec::new(), prefill),
                     crate::scheduler::ServeStepPlan::Decode(_) => unreachable!(),
                 };
-                let kind = if dec_rows.is_empty() { StepKind::Prefill } else { StepKind::Mixed };
                 health.begin_step(Instant::now());
                 let mut live_sp: Vec<(usize, usize, usize)> = Vec::with_capacity(dec_rows.len() + sp_list.len());
                 let mut exhausted: Vec<(usize, String)> = Vec::new();
@@ -1677,6 +1709,8 @@ fn scheduler(
                     }
                     continue;
                 }
+                // Count the step by the rows that survived the pool check, not by its plan.
+                let kind = StepKind::of_rows(n_dec, live_sp.len());
                 let spans: Vec<Span> = live_sp.iter().map(|&(i, p0, t)| Span { lane: &lanes[i].lane, p0, t }).collect();
                 // Every decode row samples. A prefill span samples when it finishes its prompt.
                 let samples = |k: usize, i: usize, next_pos: usize| {
@@ -1764,6 +1798,8 @@ fn scheduler(
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_ref() else { continue };
                         let mut tbl = l.lane.block_table().borrow_mut();
+                        // Decode rows finish exactly as in the decode arm below (keep both calls identical:
+                        // reply sealing on rowan/seal-reply-kv extends that call).
                         if k < n_dec {
                             cache.finish_decode_span(&mut pools, &mut tbl, &mut l.blocks, p0);
                             continue;
@@ -5637,24 +5673,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         );
         spawn_accept_loop(l, bound_non_loopback, cx.clone(), conn_cfg);
     }
-    // Mixed steps run decode rows through the prefill arithmetic. That is exact only where crosspath
-    // holds (the MPP tensor path); the non-MPP Metal 3 path measurably differs, and DSpark verify and
-    // LoopCD are decode-path features.
-    let mix_budget = match (o.mix_budget, eng.use_mpp, dspark_rt.is_some()) {
-        (0, _, _) => 0,
-        (_, false, _) => {
-            eprintln!("[serve] --mix-budget ignored: the non-MPP path's prefill and decode rows differ (crosspath)");
-            0
-        }
-        (_, _, true) => {
-            eprintln!("[serve] --mix-budget ignored: DSpark verify steps are decode steps");
-            0
-        }
-        (n, true, false) => {
-            eprintln!("[serve] mixed steps on: up to {n} tokens of decode rows plus prefill per step");
-            n
-        }
-    };
+    let mix_budget = mixed_step_budget(o.mix_budget, eng.decode_kv_matches_prefill(), dspark_rt.is_some(), eng.chunk);
     scheduler(
         &eng,
         &tk,
@@ -8242,6 +8261,15 @@ mod tests {
     /// A step is counted by the rows that survived the pool check (review finding: a mixed plan whose
     /// prefill spans were all deferred under pool pressure ran, and was counted, as mixed).
     #[test]
+    fn mixed_steps_need_exact_decode_rows_and_no_dspark() {
+        assert_eq!(mixed_step_budget(0, true, false, 4096), 0);
+        assert_eq!(mixed_step_budget(256, false, false, 4096), 0, "crosspath fails here: stay homogeneous");
+        assert_eq!(mixed_step_budget(256, true, true, 4096), 0, "DSpark verify steps are decode steps");
+        assert_eq!(mixed_step_budget(256, true, false, 4096), 256);
+        assert_eq!(mixed_step_budget(8192, true, false, 4096), 8192, "warned; the step budget caps it");
+    }
+
+    #[test]
     fn step_kind_counts_the_rows_that_ran() {
         assert_eq!(StepKind::of_rows(2, 2), StepKind::Decode);
         assert_eq!(StepKind::of_rows(0, 3), StepKind::Prefill);
@@ -9477,9 +9505,10 @@ mod tests {
     /// Functional (GPU + model) test of mixed prefill + decode steps: three replies decode while two long
     /// prompts arrive, once with homogeneous steps and once with `mix_budget = 256`. Every reply (greedy,
     /// seeded GPU Gumbel, seeded CPU top-k/top-p) must be the same token for token. Mixed rows run the
-    /// prefill arithmetic, so this holds only where `inky crosspath` passes (the M5 MPP path).
+    /// prefill arithmetic, so serve mixes only where `decode_kv_matches_prefill` holds (crosspath, M5);
+    /// elsewhere the second run is the mixed-off fallback serve runs and must still match.
     #[test]
-    #[ignore = "requires local Inkling-2-Mini GGUF model on a Metal GPU where crosspath passes (M5)"]
+    #[ignore = "requires local Inkling-2-Mini GGUF model on a Metal GPU (mixes only where crosspath passes, M5)"]
     fn serve_mixed_steps_match_homogeneous_steps() {
         let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
         assert!(std::path::Path::new(&model).exists(), "model not found at {model}");
@@ -9602,13 +9631,17 @@ mod tests {
         };
         let (plain, h0, w0) = run(0);
         report("homogeneous", &h0, w0);
-        let (mixed, h1, w1) = run(256);
-        report("mix_budget=256", &h1, w1);
+        // Where the gate is off, serve keeps steps homogeneous, and so does the second run.
+        let gate = eng.decode_kv_matches_prefill();
+        let mix = mixed_step_budget(256, gate, false, eng.chunk);
+        let (mixed, h1, w1) = run(mix);
+        report(&format!("mix_budget={mix} (gate {})", if gate { "on" } else { "off: mixed-off fallback" }), &h1, w1);
         assert_eq!(h0.steps[StepKind::Mixed as usize].steps.load(Ordering::Relaxed), 0);
-        assert!(h1.steps[StepKind::Mixed as usize].steps.load(Ordering::Relaxed) > 0, "the workload never mixed");
+        let mixed_steps = h1.steps[StepKind::Mixed as usize].steps.load(Ordering::Relaxed);
+        assert!(if gate { mixed_steps > 0 } else { mixed_steps == 0 }, "gate {gate}: {mixed_steps} mixed steps");
         for (j, (a, b)) in plain.iter().zip(&mixed).enumerate() {
             let first = a.iter().zip(b).position(|(x, y)| x != y);
-            assert!(a == b, "job {j}: mixed steps changed the reply (first difference at token {first:?}; use_mpp={})", eng.use_mpp);
+            assert!(a == b, "job {j}: the reply changed (first difference at token {first:?}; gate {gate})");
         }
     }
 

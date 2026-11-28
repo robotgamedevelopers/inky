@@ -98,8 +98,9 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
   --full-attn-budget N
                     opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
-  --mix-budget N    opt-in mixed steps: carry ready decode rows and up to N tokens of prefill in one pass
-                    (MPP tensor path only, where prefill and decode rows agree bit for bit; default 0 = off)
+  --mix-budget N    opt-in mixed steps: each decode step also carries up to N prompt tokens of prefill (a
+                    multiple of 64 keeps whole blocks), and prefill steps carry the ready decode rows; on
+                    only where decode rows equal prefill rows bit for bit (crosspath); default 0 = off
   -n MAX            positive default Chat Completions reply budget (default 16384)";
 
 fn cli_error(error: String) -> ! {
