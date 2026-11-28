@@ -1692,6 +1692,9 @@ fn scheduler(
                     }
                 }
                 // A solo prefill's logits row is `ar.logits`, not `b.lg`: it keeps the CPU scan.
+                // MERGE SEAM with rowan/mixed-steps (Emma Gemini's review): once a step mixes decode rows into this
+                // prefill arm, this filter must also select the decode rows (k < n_dec), not only rows ending a
+                // prefill (`p0 + t == a.pf_end`), or those decode rows silently lose the GPU top-k path.
                 let topk = encode_topk_rows(
                     eng,
                     &cb,

@@ -1367,8 +1367,9 @@ kernel void k_gumbel(device float * A [[buffer(2)]], constant SampArgs & a [[buf
 constant uint TK_C = 65;
 constant uint TK_ROW = 132;
 struct TopkCandArgs { uint logits_off, n, nchunks, part_off, out_off, pad0, pad1, pad2; };
-inline uint tk_key(float x) {
-    const uint b = as_type<uint>(x);
+// Takes the logit's raw bits (loaded as uint, never as float): fast-math cannot flush a subnormal or a -0.0 in a
+// float load or register move it never sees (Emma Gemini's review).
+inline uint tk_key(uint b) {
     if ((b & 0x7f800000u) == 0x7f800000u) return 0u;
     return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
 }
@@ -1395,7 +1396,7 @@ kernel void k_topk_cand1(device float * A [[buffer(2)]], constant TopkCandArgs &
     bool bad = false;
     for (uint j = 0; j < 8; j++) {
         const uint t = tg * 2048u + j * 256u + tid;
-        const uint key = t < a.n ? tk_key(A[a.logits_off + t]) : 0u;
+        const uint key = t < a.n ? tk_key(((device const uint *) A)[a.logits_off + t]) : 0u;
         bad = bad || (t < a.n && key == 0u);
         hk[j] = key; hi[j] = key != 0u ? t : 0xffffffffu;
     }

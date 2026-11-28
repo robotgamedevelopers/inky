@@ -195,7 +195,6 @@ impl PreparedModel {
             block_pool,
             blocked_slab,
             loopcd_omega: Cell::new(0.0),
-            cb_chunk: Cell::new(0),
             early_cbs: RefCell::new(Vec::new()),
             guided_logit_rows: Cell::new(0),
             lg_weak: RefCell::new(None),

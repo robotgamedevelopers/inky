@@ -241,6 +241,21 @@ fn metal_topk_candidates_match_cpu_reference() {
         row[pos] = bad;
         rows.push(row);
     }
+    // Subnormals of both signs and -0.0 at the top of the row: their order rests on bits a fast-math float load
+    // could flush (Emma Gemini's review), so the kernel loads raw uint.
+    for n in [100usize, 4097] {
+        let row: Vec<f32> = (0..n)
+            .map(|i| match (next() % 6) as u32 {
+                0 => -0.0,
+                1 => 0.0,
+                2 => f32::from_bits(1 + (i as u32 % 0x7f_ffff)),
+                3 => -f32::from_bits(1 + (i as u32 % 0x7f_ffff)),
+                4 => f32::from_bits(1),
+                _ => -1e-30,
+            })
+            .collect();
+        rows.push(row);
+    }
     let mut allbad = vec![f32::NAN; 3000];
     allbad[5] = f32::INFINITY;
     rows.push(allbad);
