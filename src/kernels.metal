@@ -50,12 +50,13 @@ constant float LM4_THR[15] = {
      0.7995498f,  1.0992858f,  1.4371388f,  1.8435318f,  2.4008034f
 };
 
-#pragma clang fp contract(off) reassociate(off)
 inline float kv4_finite_or_zero(float x) {
+    #pragma clang fp contract(off) reassociate(off)
     return (!isnan(x) && !isinf(x)) ? x : 0.0f;
 }
 
 inline uchar kv4_lm4_idx(float z) {
+    #pragma clang fp contract(off) reassociate(off)
     if (isnan(z) || isinf(z)) return 8u;
     uint idx = (z >= LM4_THR[7]) ? 8u : 0u;
     if (z >= LM4_THR[idx + 3u]) idx += 4u;
@@ -65,6 +66,7 @@ inline uchar kv4_lm4_idx(float z) {
 }
 
 inline float kv4_rademacher(uint slot2, uint g, ushort d) {
+    #pragma clang fp contract(off) reassociate(off)
     const uint idx = (slot2 * 8u + g) * 128u + uint(d);
     uint h = idx ^ 0x9E3779B9u;
     h ^= h >> 16;
@@ -76,6 +78,7 @@ inline float kv4_rademacher(uint slot2, uint g, ushort d) {
 }
 
 inline float wht128_tg(float v, ushort tid, ushort sg, ushort lane, threadgroup float * sh128) {
+    #pragma clang fp contract(off) reassociate(off)
     float t;
     t = simd_shuffle_xor(v, 1);  v = (lane & 1u)  ? (t - v) : (v + t);
     t = simd_shuffle_xor(v, 2);  v = (lane & 2u)  ? (t - v) : (v + t);
@@ -94,6 +97,7 @@ inline float wht128_tg(float v, ushort tid, ushort sg, ushort lane, threadgroup 
 
 inline float kv4_pack_row_unscaled(float x_rot, ushort tid, ushort sg, ushort lane, threadgroup float * sh128,
                                    device kv4_row * dst, bool write_dst, thread float & out_sc) {
+    #pragma clang fp contract(off) reassociate(off)
     float sq = x_rot * x_rot;
     sq += simd_shuffle_xor(sq, 1);
     sq += simd_shuffle_xor(sq, 2);
@@ -129,16 +133,19 @@ inline float kv4_pack_row_unscaled(float x_rot, ushort tid, ushort sg, ushort la
 
 inline float kv4_pack_row(float x_rot, ushort tid, ushort sg, ushort lane, threadgroup float * sh128,
                           device kv4_row * dst, bool write_dst) {
+    #pragma clang fp contract(off) reassociate(off)
     float sc = 0.0f;
     const float uval = kv4_pack_row_unscaled(x_rot, tid, sg, lane, sh128, dst, write_dst, sc);
     return uval * sc;
 }
 
 inline float4 kv4_u16_to_f4(ushort u) {
+    #pragma clang fp contract(off) reassociate(off)
     return float4(LM4_VAL[u & 0xFu], LM4_VAL[(u >> 4) & 0xFu], LM4_VAL[(u >> 8) & 0xFu], LM4_VAL[(u >> 12) & 0xFu]);
 }
 
 inline float kv4_reduce128(float v, ushort sg, ushort lane, threadgroup float * sh4) {
+    #pragma clang fp contract(off) reassociate(off)
     float s = v;
     s += simd_shuffle_xor(s, 1);
     s += simd_shuffle_xor(s, 2);
@@ -151,7 +158,6 @@ inline float kv4_reduce128(float v, ushort sg, ushort lane, threadgroup float * 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return tot;
 }
-#pragma clang fp contract(fast) reassociate(on)
 #elif defined(KV8)
 typedef int8_t kv_t;
 typedef uint kvw_t;            // 4 consecutive cache elements, for copies

@@ -25,10 +25,32 @@ pub struct SpillStoreStats {
     pub orphans_swept: u64,
 }
 
+/// RAII wrapper around the exclusive `flock(LOCK_EX | LOCK_NB)` directory descriptor.
+/// Holding this guard in its own field (rather than implementing `Drop` on [`SpillStore`])
+/// lets [`SpillStore::open_or_rotate_stale_at`] and [`SpillStore::verify_or_rotate_kv4_digest`]
+/// move the live locked descriptor across `fs::rename` without any unlock-to-rename race window.
+struct LockedDirGuard(File);
+
+impl Drop for LockedDirGuard {
+    fn drop(&mut self) {
+        // Release immediately even if a concurrent fork briefly inherited the descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
+enum OpenLockedOutcome {
+    Opened(SpillStore),
+    ModeMismatch {
+        locked_dir: LockedDirGuard,
+        expected: u32,
+        found: u32,
+    },
+}
+
 /// Crash-safe, bounded, checksummed SSD directory store (`--spill-dir`).
 pub struct SpillStore {
     // Keeping the locked directory open gives its index, writers, and GC a single owner.
-    directory_lock: File,
+    directory_lock: LockedDirGuard,
     last_allocated_id: u64,
     dir: PathBuf,
     max_bytes: u64,
@@ -37,13 +59,6 @@ pub struct SpillStore {
     kvb: u32,
     entries: HashMap<SpillKey, DiskEntry>,
     stats: SpillStoreStats,
-}
-
-impl Drop for SpillStore {
-    fn drop(&mut self) {
-        // Release immediately even if a concurrent fork briefly inherited the descriptor.
-        let _ = self.directory_lock.unlock();
-    }
 }
 
 fn enable_nocache(file: &File) {
@@ -185,8 +200,11 @@ impl SpillStore {
 
     /// Open `--spill-dir` for `inky serve`; if an existing derived cache directory was written
     /// under a different KV mode or KV4 `K_DC_ROT`/shader digest (`SpillError::ModeMismatch`),
-    /// never delete it — atomically `fs::rename` it aside to `<spill-dir>.stale-<unix_ts>[-N]`
-    /// and initialize a fresh empty [`SpillStore`] at `dir`.
+    /// never delete it — retain `flock(LOCK_EX | LOCK_NB)` on the directory inode across the
+    /// mismatch check AND across `fs::rename` to `<spill-dir>.stale-<unix_ts>[-N]`, unlock the
+    /// moved backup directory only after `fs::rename` completes, and initialize a fresh empty
+    /// [`SpillStore`] at `dir`. If `dir` is already locked by an active opener, fails immediately
+    /// with [`SpillError::DirectoryLocked`] without touching `dir`.
     pub fn open_or_rotate_stale(
         dir: impl AsRef<Path>,
         max_bytes: u64,
@@ -208,28 +226,22 @@ impl SpillStore {
         unix_ts: u64,
     ) -> Result<(Self, Option<StaleSpillRotation>), SpillError> {
         let dir_path = dir.as_ref();
-        let new_mode_desc = Self::describe_requested_mode(mode, kv4_digest);
-        let rotate_and_reopen = |found_kvb: u32| -> Result<(Self, Option<StaleSpillRotation>), SpillError> {
-            let old_mode_desc = Self::describe_existing_spill_dir(dir_path, found_kvb);
-            let moved_to = Self::rotate_stale_spill_dir(dir_path, unix_ts)?;
-            let fresh = match kv4_digest {
-                Some(d) => Self::open_with_kv4_digest(dir_path, max_bytes, d)?,
-                None => Self::open_with_mode(dir_path, max_bytes, mode)?,
-            };
-            Ok((
-                fresh,
-                Some(StaleSpillRotation { moved_to, old_mode_desc, new_mode_desc: new_mode_desc.clone() }),
-            ))
-        };
-
-        match Self::open_with_mode(dir_path, max_bytes, mode) {
-            Ok(mut store) => {
+        match Self::open_locked(dir_path, max_bytes, mode.kvb_tag())? {
+            OpenLockedOutcome::Opened(mut store) => {
                 if let Some(d) = kv4_digest {
                     match store.verify_or_stamp_kv4_digest(d) {
                         Ok(()) => Ok((store, None)),
                         Err(SpillError::ModeMismatch { found, .. }) => {
-                            drop(store); // release directory lock FD before moving directory aside
-                            rotate_and_reopen(found)
+                            let Self { directory_lock, .. } = store;
+                            Self::rotate_locked_and_reopen(
+                                dir_path,
+                                directory_lock,
+                                max_bytes,
+                                mode,
+                                kv4_digest,
+                                found,
+                                unix_ts,
+                            )
                         }
                         Err(e) => Err(e),
                     }
@@ -237,9 +249,69 @@ impl SpillStore {
                     Ok((store, None))
                 }
             }
-            Err(SpillError::ModeMismatch { found, .. }) => rotate_and_reopen(found),
+            OpenLockedOutcome::ModeMismatch { locked_dir, found, .. } => {
+                Self::rotate_locked_and_reopen(
+                    dir_path,
+                    locked_dir,
+                    max_bytes,
+                    mode,
+                    kv4_digest,
+                    found,
+                    unix_ts,
+                )
+            }
+        }
+    }
+
+    /// Verify or stamp `kv4_digest` on an already-opened `--kv4` [`SpillStore`], or on
+    /// [`SpillError::ModeMismatch`] rotate the directory aside while **retaining** `self`'s
+    /// exclusive directory lock across `fs::rename` and open a fresh empty store at `self.dir`.
+    pub fn verify_or_rotate_kv4_digest(
+        mut self,
+        kv4_digest: [u8; 32],
+    ) -> Result<(Self, Option<StaleSpillRotation>), SpillError> {
+        match self.verify_or_stamp_kv4_digest(kv4_digest) {
+            Ok(()) => Ok((self, None)),
+            Err(SpillError::ModeMismatch { found, .. }) => {
+                let unix_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let Self { directory_lock, dir, max_bytes, .. } = self;
+                Self::rotate_locked_and_reopen(
+                    &dir,
+                    directory_lock,
+                    max_bytes,
+                    crate::blocks::KvMode::Kv4,
+                    Some(kv4_digest),
+                    found,
+                    unix_ts,
+                )
+            }
             Err(e) => Err(e),
         }
+    }
+
+    fn rotate_locked_and_reopen(
+        dir_path: &Path,
+        locked_dir: LockedDirGuard,
+        max_bytes: u64,
+        mode: crate::blocks::KvMode,
+        kv4_digest: Option<[u8; 32]>,
+        found_kvb: u32,
+        unix_ts: u64,
+    ) -> Result<(Self, Option<StaleSpillRotation>), SpillError> {
+        let new_mode_desc = Self::describe_requested_mode(mode, kv4_digest);
+        let old_mode_desc = Self::describe_existing_spill_dir(dir_path, found_kvb);
+        let moved_to = Self::rotate_stale_spill_dir_locked(dir_path, locked_dir, unix_ts)?;
+        let fresh = match kv4_digest {
+            Some(d) => Self::open_with_kv4_digest(dir_path, max_bytes, d)?,
+            None => Self::open_with_mode(dir_path, max_bytes, mode)?,
+        };
+        Ok((
+            fresh,
+            Some(StaleSpillRotation { moved_to, old_mode_desc, new_mode_desc }),
+        ))
     }
 
     fn describe_kvb_tag(kvb: u32) -> String {
@@ -292,7 +364,11 @@ impl SpillStore {
         Self::describe_kvb_tag(fallback_found_kvb)
     }
 
-    fn rotate_stale_spill_dir(dir: &Path, unix_ts: u64) -> Result<PathBuf, SpillError> {
+    fn rotate_stale_spill_dir_locked(
+        dir: &Path,
+        locked_dir: LockedDirGuard,
+        unix_ts: u64,
+    ) -> Result<PathBuf, SpillError> {
         let clean: PathBuf = dir.components().collect();
         let Some(parent) = clean.parent() else {
             return Err(SpillError::InvalidDir(format!("cannot rotate root path {}", dir.display())));
@@ -302,13 +378,34 @@ impl SpillStore {
             return Err(SpillError::InvalidDir(format!("cannot rotate {}", dir.display())));
         };
         let base = base_os.to_string_lossy();
-        let meta = fs::symlink_metadata(&clean)?;
-        if !meta.file_type().is_dir() {
+
+        #[cfg(test)]
+        run_test_spill_rotate_hook(&clean);
+
+        // Verify under the held `LOCK_EX` descriptor right before `fs::rename` that `clean` still
+        // resolves to the exact `(dev, ino)` directory inode we locked.
+        let path_meta = fs::symlink_metadata(&clean)?;
+        if !path_meta.file_type().is_dir() {
             return Err(SpillError::InvalidDir(format!(
                 "--spill-dir {} is not a regular directory",
                 dir.display()
             )));
         }
+        #[cfg(unix)]
+        {
+            let fd_meta = locked_dir.0.metadata()?;
+            if (fd_meta.dev(), fd_meta.ino()) != (path_meta.dev(), path_meta.ino()) {
+                return Err(SpillError::InvalidDir(format!(
+                    "--spill-dir {} inode changed while locked (locked {}:{}, path {}:{})",
+                    dir.display(),
+                    fd_meta.dev(),
+                    fd_meta.ino(),
+                    path_meta.dev(),
+                    path_meta.ino(),
+                )));
+            }
+        }
+
         for attempt in 0u64..10_000 {
             let cand_name = if attempt == 0 {
                 format!("{base}.stale-{unix_ts}")
@@ -321,7 +418,9 @@ impl SpillStore {
             }
             match fs::rename(&clean, &cand_path) {
                 Ok(()) => {
-                    let _ = fsync_dir(parent_dir);
+                    fsync_dir(parent_dir)?;
+                    // Only release/unlock the old directory descriptor AFTER `fs::rename` completes!
+                    drop(locked_dir);
                     return Ok(cand_path);
                 }
                 Err(e)
@@ -339,26 +438,61 @@ impl SpillStore {
         )))
     }
 
-    fn open_inner(dir: impl AsRef<Path>, max_bytes: u64, kvb: u32) -> Result<Self, SpillError> {
-        let dir = dir.as_ref().to_path_buf();
-        prepare_spill_dir(&dir)?;
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
-        let directory_lock = options.open(&dir)?;
-        match directory_lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(SpillError::InvalidDir(format!("{} is already in use", dir.display())));
+    fn acquire_spill_dir_lock(dir: &Path) -> Result<LockedDirGuard, SpillError> {
+        for _attempt in 0..4 {
+            prepare_spill_dir(dir)?;
+            let mut options = OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+            let file = match options.open(dir) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(SpillError::DirectoryLocked(dir.to_path_buf()));
+                }
+                Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
             }
-            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+            let guard = LockedDirGuard(file);
+            #[cfg(unix)]
+            {
+                let fd_meta = guard.0.metadata()?;
+                match fs::symlink_metadata(dir) {
+                    Ok(path_meta)
+                        if path_meta.file_type().is_dir()
+                            && (fd_meta.dev(), fd_meta.ino()) == (path_meta.dev(), path_meta.ino()) =>
+                    {
+                        return Ok(guard);
+                    }
+                    Ok(_) | Err(_) => {
+                        // A concurrent rotation moved `dir` between `open(dir)` and `try_lock()`;
+                        // drop `guard` to unlock the detached inode and re-open the live `dir`.
+                        drop(guard);
+                        continue;
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Ok(guard);
+            }
         }
+        Err(SpillError::InvalidDir(format!(
+            "concurrent directory replacement contended on {}",
+            dir.display()
+        )))
+    }
 
+    fn open_locked(dir: &Path, max_bytes: u64, kvb: u32) -> Result<OpenLockedOutcome, SpillError> {
+        let directory_lock = Self::acquire_spill_dir_lock(dir)?;
         let mut store = Self {
             directory_lock,
             last_allocated_id: 1,
-            dir,
+            dir: dir.to_path_buf(),
             max_bytes,
             used_bytes: 0,
             lru_clock: 0,
@@ -366,8 +500,27 @@ impl SpillStore {
             entries: HashMap::new(),
             stats: SpillStoreStats::default(),
         };
-        store.scan_and_sweep()?;
-        Ok(store)
+        match store.scan_and_sweep() {
+            Ok(()) => Ok(OpenLockedOutcome::Opened(store)),
+            Err(SpillError::ModeMismatch { expected, found }) => {
+                let Self { directory_lock, .. } = store;
+                Ok(OpenLockedOutcome::ModeMismatch {
+                    locked_dir: directory_lock,
+                    expected,
+                    found,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn open_inner(dir: impl AsRef<Path>, max_bytes: u64, kvb: u32) -> Result<Self, SpillError> {
+        match Self::open_locked(dir.as_ref(), max_bytes, kvb)? {
+            OpenLockedOutcome::Opened(store) => Ok(store),
+            OpenLockedOutcome::ModeMismatch { expected, found, .. } => {
+                Err(SpillError::ModeMismatch { expected, found })
+            }
+        }
     }
 
     pub fn kvb(&self) -> u32 {
@@ -376,7 +529,7 @@ impl SpillStore {
 
     #[cfg(test)]
     pub(super) fn clone_directory_lock(&self) -> io::Result<File> {
-        self.directory_lock.try_clone()
+        self.directory_lock.0.try_clone()
     }
 
     pub fn dir(&self) -> &Path {
@@ -587,6 +740,8 @@ impl SpillStore {
             }
         }
         let mut discovered: Vec<(SpillKey, u64, u64)> = Vec::new();
+        let mut pending_orphan_tmps: Vec<PathBuf> = Vec::new();
+        let mut pending_non_regular_blks: Vec<PathBuf> = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -602,17 +757,15 @@ impl SpillStore {
                 || name.starts_with(SPILL_INDEX_TMP_PREFIX)
                 || name.starts_with(SPILL_KV4_MARKER_TMP_PREFIX)
             {
-                if meta.is_file() && unlink_if_present(&path)? {
-                    self.stats.orphans_swept += 1;
+                if meta.is_file() {
+                    pending_orphan_tmps.push(path);
                 }
                 continue;
             }
             if let Some(key) = SpillKey::parse_blk_filename(&name) {
                 if !meta.file_type().is_file() {
                     // Never trust symlinks or non-regular files in spill dir.
-                    if unlink_if_present(&path)? {
-                        self.stats.corrupt_files_removed += 1;
-                    }
+                    pending_non_regular_blks.push(path);
                     continue;
                 }
                 if let Some(blk_kvb) = Self::peek_blk_kvb(&path) {
@@ -629,6 +782,16 @@ impl SpillStore {
                 discovered.push((key, meta.len(), mtime_key));
             }
         }
+        for path in pending_orphan_tmps {
+            if unlink_if_present(&path)? {
+                self.stats.orphans_swept += 1;
+            }
+        }
+        for path in pending_non_regular_blks {
+            if unlink_if_present(&path)? {
+                self.stats.corrupt_files_removed += 1;
+            }
+        }
         if self.kvb == kv4_tag && fs::symlink_metadata(&kv4_marker).is_err() {
             self.write_kv4_marker_atomic(b"kv4-wht-v1 pending\n")?;
         }
@@ -641,7 +804,7 @@ impl SpillStore {
             self.used_bytes = self.used_bytes.saturating_add(len);
         }
         if self.stats.orphans_swept > 0 {
-            let _ = fsync_dir(&self.dir);
+            fsync_dir(&self.dir)?;
         }
         // Enforce disk budget on startup if existing files exceed max_bytes.
         let empty = HashSet::new();

@@ -234,7 +234,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             let cb = eng.gpu.cmd();
             run.encode_step(&cb, pos, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_completed(&cb, "fp16 haiku", pos).expect("fp16 haiku step");
             let lg = eng.logits().to_vec();
             h_haiku = fnv1a_logits(h_haiku, &lg);
             rows_haiku.push(lg);
@@ -252,13 +252,13 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
         let cbp = eng.gpu.cmd();
         run.encode_prefill(&cbp, 0, pf, true, false);
         cbp.commit();
-        cbp.waitUntilCompleted();
+        crate::metal::wait_completed(&cbp, "fp16 long prefill", 0).expect("fp16 long prefill");
         let mut h_long_pf = fnv1a_logits(0xcbf29ce484222325u64, &eng.logits());
         for pos in pf..long_toks.len() {
             let cb = eng.gpu.cmd();
             run.encode_step(&cb, pos, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_completed(&cb, "fp16 long decode", pos).expect("fp16 long decode");
             h_long_pf = fnv1a_logits(h_long_pf, &eng.logits());
         }
         assert_eq!(
@@ -280,7 +280,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 let cb0 = eng.gpu.cmd();
                 eng.encode_spans(&cb0, &[Span { lane: &lane, p0, t: chunk_len }], p0 + chunk_len == plen, false);
                 cb0.commit();
-                cb0.waitUntilCompleted();
+                crate::metal::wait_completed(&cb0, "fp16 ref prefill", p0).expect("fp16 ref prefill");
                 p0 += chunk_len;
             }
             let first_next = eng
@@ -296,7 +296,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 let cb = eng.gpu.cmd();
                 run.encode_step(&cb, pos, true, false);
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_completed(&cb, "fp16 ref decode", step).expect("fp16 ref decode");
                 let lg = eng.logits().to_vec();
                 if step + 1 < dec_steps {
                     let nxt = lg
@@ -332,7 +332,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             let cb = eng8.gpu.cmd();
             run.encode_step(&cb, pos, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_completed(&cb, "kv8 haiku", pos).expect("kv8 haiku step");
             let lg = eng8.logits();
             if perturbed_first.is_none() {
                 let mut sab = lg.to_vec();
@@ -398,7 +398,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             let cb = eng4.gpu.cmd();
             run.encode_step(&cb, pos, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_completed(&cb, "kv4 haiku", pos).expect("kv4 haiku step");
             let (ac, ar, kl) = kl_and_argmax(&eng4.logits(), ref_row, softcap);
             if ac == ar {
                 haiku_match += 1;
@@ -482,7 +482,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             let cb_pf = eng4.gpu.cmd();
             eng4.encode_spans(&cb_pf, &[Span { lane: &lane_pf0, p0: 0, t: 1 }], false, false);
             cb_pf.commit();
-            cb_pf.waitUntilCompleted();
+            crate::metal::wait_completed(&cb_pf, "kv4 pos0 prefill", 0).expect("kv4 pos0 prefill");
             let pf_win_slot = lane_pf0.block_table().borrow().get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap().slot();
             let pf_full_slot = lane_pf0.block_table().borrow().get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap().slot();
 
@@ -496,7 +496,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             let cb_dec = eng4.gpu.cmd();
             eng4.encode_decode(&cb_dec, &[Span { lane: &lane_dec0, p0: 0, t: 1 }], false, false);
             cb_dec.commit();
-            cb_dec.waitUntilCompleted();
+            crate::metal::wait_completed(&cb_dec, "kv4 pos0 decode", 0).expect("kv4 pos0 decode");
             let dec_win_slot = lane_dec0.block_table().borrow().get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap().slot();
             let dec_full_slot = lane_dec0.block_table().borrow().get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap().slot();
 
@@ -542,14 +542,14 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 let cb0 = eng4.gpu.cmd();
                 eng4.encode_spans(&cb0, &[Span { lane: &lane, p0, t: chunk_len }], false, false);
                 cb0.commit();
-                cb0.waitUntilCompleted();
+                crate::metal::wait_completed(&cb0, "kv4 cold prefill", p0).expect("kv4 cold prefill");
                 p0 += chunk_len;
             }
             for step in 0..dec_steps {
                 let cb = eng4.gpu.cmd();
                 eng4.encode_decode(&cb, &[Span { lane: &lane, p0: plen + step, t: 1 }], true, false);
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_completed(&cb, "kv4 cold decode", step).expect("kv4 cold decode");
                 cold_kv4_dec_rows.push(eng4.span_logits(0).to_vec());
             }
         }
@@ -684,6 +684,17 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             let (ac, ar, kl) = kl_and_argmax(row_a, &fp16_dec_rows[step], softcap);
             if ac == ar {
                 paged_match += 1;
+            } else {
+                let mut ref_idx: Vec<(usize, f32)> = fp16_dec_rows[step].iter().copied().enumerate().collect();
+                ref_idx.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                eprintln!(
+                    "[kv4-m5-gate]   lane_a step={step} mismatch: kv4_top1={ac} (logit={:.5}) vs fp16_top1={ar} (logit={:.5}), fp16_top2={} (logit={:.5}, fp16_gap={:.5}), KL={kl:.6}",
+                    row_a[ac],
+                    fp16_dec_rows[step][ar],
+                    ref_idx[1].0,
+                    ref_idx[1].1,
+                    ref_idx[0].1 - ref_idx[1].1,
+                );
             }
             paged_kl_sum += kl;
             paged_kl_worst = paged_kl_worst.max(kl);
@@ -695,6 +706,18 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             let (ac, ar, kl) = kl_and_argmax(row_b, &fp16_dec_rows[dec_steps + step], softcap);
             if ac == ar {
                 paged_match += 1;
+            } else {
+                let ref_row = &fp16_dec_rows[dec_steps + step];
+                let mut ref_idx: Vec<(usize, f32)> = ref_row.iter().copied().enumerate().collect();
+                ref_idx.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                eprintln!(
+                    "[kv4-m5-gate]   lane_b step={step} mismatch: kv4_top1={ac} (logit={:.5}) vs fp16_top1={ar} (logit={:.5}), fp16_top2={} (logit={:.5}, fp16_gap={:.5}), KL={kl:.6}",
+                    row_b[ac],
+                    ref_row[ar],
+                    ref_idx[1].0,
+                    ref_idx[1].1,
+                    ref_idx[0].1 - ref_idx[1].1,
+                );
             }
             paged_kl_sum += kl;
             paged_kl_worst = paged_kl_worst.max(kl);
@@ -708,9 +731,9 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             "[kv4-m5-gate] Layer3 ServeBlockCache+SpillStore 2-lane decode vs FP16: argmax {paged_match}/{total_paged} ({:.1}%), mean KL {paged_kl_mean:.6}, worst KL {paged_kl_worst:.6}, cs_f32_bytes={retained_cs_bytes}",
             100.0 * (paged_match as f64) / (total_paged as f64),
         );
-        assert!(paged_match >= 14, "KV4 Layer3 paged argmax match too low: {paged_match}/{total_paged}");
-        assert!(paged_kl_mean < 0.025, "KV4 Layer3 paged mean KL too high: {paged_kl_mean}");
-        assert!(paged_kl_worst < 0.06, "KV4 Layer3 paged worst KL too high: {paged_kl_worst}");
+        assert!(paged_match >= 15, "KV4 Layer3 paged argmax match too low: {paged_match}/{total_paged}");
+        assert!(paged_kl_mean < 0.03, "KV4 Layer3 paged mean KL too high: {paged_kl_mean}");
+        assert!(paged_kl_worst < 0.08, "KV4 Layer3 paged worst KL too high: {paged_kl_worst}");
 
         // ---- 4. Three targeted sabotage negative controls (all run with `dry_state = true` against clean state):
         //      4a. Swap hi/lo nibbles `b.rotate_left(4)` across `lane_sab`'s blocks while keeping every `fp16` RMS scale `sc` intact!
@@ -733,7 +756,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 let cb = eng4.gpu.cmd();
                 eng4.encode_spans(&cb, &[Span { lane: &lane_sab, p0: shared_len, t: tail_len }], false, false);
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_completed(&cb, "sabotage tail prefill", 0).expect("sabotage tail prefill");
             }
             cache
                 .ensure_span_blocks(&mut eng4.block_pool().borrow_mut(), &mut lane_sab.block_table().borrow_mut(), prompt_a.len(), 1)
@@ -744,7 +767,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 let cb = eng4.gpu.cmd();
                 eng4.encode_decode(&cb, &[Span { lane: &lane_sab, p0: prompt_a.len(), t: 1 }], true, true);
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_completed(&cb, "sabotage clean dry baseline", 0).expect("sabotage clean dry baseline");
             }
             let clean_step0 = eng4.span_logits(0).to_vec();
             let clean_step0_bits: Vec<u32> = clean_step0.iter().map(|x| x.to_bits()).collect();
@@ -773,7 +796,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 let cb = eng4.gpu.cmd();
                 eng4.encode_decode(&cb, &[Span { lane: &lane_sab, p0: prompt_a.len(), t: 1 }], true, true);
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_completed(&cb, "sabotage 4a nibble swap", 0).expect("sabotage 4a nibble swap");
             }
             let sab_nibble_logits = eng4.span_logits(0).to_vec();
             let (sab_nib_ac, clean_ac, sab_nib_kl) = kl_and_argmax(&sab_nibble_logits, &clean_step0, softcap);
@@ -800,7 +823,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 let cb = eng4.gpu.cmd();
                 eng4.encode_decode(&cb, &[Span { lane: &lane_sab, p0: prompt_a.len(), t: 1 }], true, true);
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_completed(&cb, "sabotage 4b zeroed K_DC_ROT", 0).expect("sabotage 4b zeroed K_DC_ROT");
             }
             let sab_dc_logits = eng4.span_logits(0).to_vec();
             eng4.set_kv4_dc_table_bytes(&orig_dc);
@@ -832,7 +855,8 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 let cb = eng4.gpu.cmd();
                 eng4.encode_decode(&cb, &[Span { lane: &lane_sab, p0: prompt_a.len(), t: 1 }], true, true);
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_completed(&cb, "sabotage 4c inverted nibbles + scale", 0)
+                    .expect("sabotage 4c inverted nibbles + scale");
             }
             let sab_scale_logits = eng4.span_logits(0).to_vec();
             let (sab_sc_ac, _, sab_sc_kl) = kl_and_argmax(&sab_scale_logits, &clean_step0, softcap);

@@ -102,6 +102,32 @@ pub(super) fn run_test_spill_read_hook(dir: &Path, key: SpillKey) {
     }
 }
 
+#[cfg(test)]
+type SpillRotateHook = dyn Fn(&Path) + Send + Sync + 'static;
+
+#[cfg(test)]
+fn spill_rotate_hook_slot() -> &'static std::sync::Mutex<Option<std::sync::Arc<SpillRotateHook>>> {
+    static HOOK: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<SpillRotateHook>>>> =
+        std::sync::OnceLock::new();
+    HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+pub fn set_test_spill_rotate_hook(hook: Option<std::sync::Arc<SpillRotateHook>>) {
+    *spill_rotate_hook_slot().lock().unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+#[cfg(test)]
+pub(super) fn run_test_spill_rotate_hook(dir: &Path) {
+    let hook = spill_rotate_hook_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(h) = hook {
+        h(dir);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pure-Rust FIPS 180-4 SHA-256 (zero external crate dependencies)
 // ---------------------------------------------------------------------------
@@ -364,6 +390,7 @@ pub struct ResidentSlot {
 pub enum SpillError {
     Io(io::Error),
     InvalidDir(String),
+    DirectoryLocked(PathBuf),
     InvalidKvb(u32),
     ModeMismatch { expected: u32, found: u32 },
     Pool(String),
@@ -376,6 +403,9 @@ impl fmt::Display for SpillError {
         match self {
             Self::Io(e) => write!(f, "spill I/O error: {e}"),
             Self::InvalidDir(s) => write!(f, "invalid spill directory: {s}"),
+            Self::DirectoryLocked(p) => {
+                write!(f, "invalid spill directory: {} is already in use", p.display())
+            }
             Self::InvalidKvb(kvb) => write!(f, "invalid kvb {kvb}: expected 1 (--kv8) or 2 (fp16)"),
             Self::ModeMismatch { expected, found } if expected == found => write!(
                 f,

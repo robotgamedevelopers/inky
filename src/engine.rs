@@ -2317,8 +2317,7 @@ impl Engine {
     ///    on the exact same FP32 activation & ShortConv inputs and asserts `66/66` byte-for-byte identity
     ///    across all three GPU kernels.
     /// 3. Feeds those exact pre-quantization FP32 `k` and `v` vectors into `kv4_pack_row_cpu` and asserts
-    ///    `0` scale ULP diff and `100%` exact nibbles (allowing a 1-step nibble delta ONLY if proven
-    ///    within `1e-5` of an `LM4_THR` decision threshold).
+    ///    `0` scale ULP diff and `66/66` byte-exact (`100%` exact nibbles) parity with zero tolerance escape hatch.
     #[cfg(test)]
     pub(crate) fn verify_kv4_multi_layer_fp32_encoder_parity(
         &self,
@@ -2327,8 +2326,7 @@ impl Engine {
     ) -> (usize, usize, usize, u16) {
         use crate::blocks::{
             f16_bits_to_f32, kv4_pack_row_cpu, kv4_rademacher, metal_in_slot_byte_offset_mode,
-            wht128_cpu, BlockIndex, BlockKind, BlockPools, BlockTable, Kv, KvMode, KV4_LM4_THR,
-            KV4_ROW_BYTES,
+            wht128_cpu, BlockIndex, BlockKind, BlockPools, BlockTable, Kv, KvMode, KV4_ROW_BYTES,
         };
         use objc2_foundation::NSString;
         use objc2_metal::{MTLCompileOptions, MTLLanguageVersion, MTLLibrary, MTLMathMode};
@@ -2739,36 +2737,26 @@ impl Engine {
                             "CPU vs GPU KV4 fp16 scale mismatch at slot={slot} pos={pos} plane={plane:?} g={g}: cpu=0x{cpu_sc_bits:04x} gpu=0x{gpu_sc_bits:04x}"
                         );
 
-                        let sc_f32 = f16_bits_to_f32(cpu_sc_bits);
-                        if &cpu_row == gpu_dec {
-                            byte_exact_rows += 1;
-                        }
-                        total_rows += 1;
                         for j in 0..64 {
                             let c_lo = cpu_row[j] & 0x0f;
                             let c_hi = cpu_row[j] >> 4;
                             let g_lo = gpu_dec[j] & 0x0f;
                             let g_hi = gpu_dec[j] >> 4;
                             for (sub, cn, gn) in [(0usize, c_lo, g_lo), (1usize, c_hi, g_hi)] {
-                                if cn == gn {
-                                    exact_nibbles += 1;
-                                } else {
-                                    let d = 2 * j + sub;
-                                    assert_eq!(
-                                        cn.abs_diff(gn),
-                                        1,
-                                        "CPU vs GPU nibble diff > 1 at slot={slot} pos={pos} plane={plane:?} g={g} d={d}: cpu={cn} gpu={gn}"
-                                    );
-                                    let thr = KV4_LM4_THR[cn.min(gn) as usize];
-                                    let z = x_rot[d] / sc_f32;
-                                    let dist = (z - thr).abs();
-                                    assert!(
-                                        dist < 1e-5,
-                                        "CPU vs GPU nibble differed away from LM4_THR boundary at slot={slot} pos={pos} plane={plane:?} g={g} d={d}: z={z} thr={thr} dist={dist}"
-                                    );
-                                }
+                                let d = 2 * j + sub;
+                                assert_eq!(
+                                    cn, gn,
+                                    "CPU vs GPU KV4 nibble mismatch at slot={slot} pos={pos} plane={plane:?} g={g} d={d}: cpu={cn} gpu={gn}"
+                                );
+                                exact_nibbles += 1;
                             }
                         }
+                        assert_eq!(
+                            &cpu_row, gpu_dec,
+                            "CPU vs GPU KV4 66-byte row mismatch at slot={slot} pos={pos} plane={plane:?} g={g}"
+                        );
+                        byte_exact_rows += 1;
+                        total_rows += 1;
                     }
                 }
             }
