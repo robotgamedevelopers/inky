@@ -3413,3 +3413,53 @@ fn paged_verify_kv_snapshot_and_restore_covers_all_48_loop_passes() {
         }
     }
 }
+
+/// A mixed serve step (`ServeStepPlan::Mixed`) puts 1-token decode rows ahead of prefill spans in one
+/// prefill pass. Each lane's logits, over two consecutive steps (so K/V and conv state are covered too),
+/// must equal the same lane run alone. On the tensor path the leading rows' logits come from one batched
+/// head GEMM, and they must also equal the decode path's (the crosspath premise for bit-exact mixing).
+#[test]
+#[ignore = "requires local Inkling-2-Mini GGUF on Metal; the decode-path leg needs the M5 MPP path"]
+fn mixed_step_rows_match_their_lanes_alone() {
+    use crate::poolgate::{Layer3Pool, StepPath};
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    let eng = Engine::load(&model, 1024);
+    eng.ensure_batch(eng.chunk);
+    eng.ensure_dbatch(4);
+    let toks = |seed: u32, n: usize| -> Vec<u32> { (0..n as u32).map(|i| 1000 + (i * 7919 + seed * 104_729) % 50_000).collect() };
+    // (tokens, warm-up prefix, tokens per step): two decode-shaped lanes and one prefill span.
+    let lanes = [(toks(1, 200), 150, 1), (toks(2, 400), 333, 1), (toks(3, 300), 100, 40)];
+    let pool = Layer3Pool::new(&eng, 3 * lanes.len());
+    let make = || -> Vec<usize> {
+        lanes
+            .iter()
+            .map(|(t, warm, _)| {
+                let id = pool.new_lane(t, 1024);
+                pool.prefill(&[(id, 0, *warm)]);
+                id
+            })
+            .collect()
+    };
+    let (mixed, alone, decoded) = (make(), make(), make());
+    let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let mut pos: Vec<usize> = lanes.iter().map(|l| l.1).collect();
+    for step in 0..2 {
+        let spans: Vec<_> = (0..lanes.len()).map(|k| (mixed[k], pos[k], lanes[k].2)).collect();
+        pool.prefill(&spans);
+        let got: Vec<Vec<f32>> = (0..lanes.len()).map(|k| pool.logits(k)).collect();
+        for k in 0..lanes.len() {
+            pool.prefill(&[(alone[k], pos[k], lanes[k].2)]);
+            assert!(same(&got[k], &pool.logits(0)), "step {step} lane {k}: the mixed step changed the lane's logits");
+            if lanes[k].2 == 1 {
+                pool.decode(&[(decoded[k], pos[k])]);
+                let agrees = same(&got[k], &pool.logits(0));
+                assert!(agrees || !eng.use_mpp, "step {step} lane {k}: a prefill row differs from the decode path on MPP");
+                if !agrees {
+                    eprintln!("[mixed] step {step} lane {k}: prefill row differs from the decode path (non-MPP, as crosspath reports)");
+                }
+            }
+            pos[k] += lanes[k].2;
+        }
+    }
+    pool.shutdown();
+}

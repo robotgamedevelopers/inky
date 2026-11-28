@@ -5397,17 +5397,29 @@ impl Engine {
             }
         } else if logits {
             let ar = self.ar;
+            // A mixed step leads with 1-token decode rows, which occupy batch rows 0..lead. On the tensor path
+            // their logits come from one decode-head GEMM that reads the output matrix once: bit-identical to
+            // a row's own projection (crosspath), whatever the number of rows (dbatch).
+            let lead = if self.hgemm && spans.len() > 1 {
+                spans.iter().enumerate().take_while(|&(si, sp)| sp.t == 1 && prefill_span_reads_logits(logits, span_logits_mask, si)).count()
+            } else {
+                0
+            };
+            if lead > 1 {
+                self.encode_decode_logits_head(&e, &blocks, cur, lead, b.lg);
+            }
             for (si, sp) in spans.iter().enumerate() {
                 if !prefill_span_reads_logits(logits, span_logits_mask, si) {
                     continue;
                 }
-                let last = ((row0[si] + sp.t - 1) * E) as u32;
                 let lg = if spans.len() == 1 { ar.logits } else { b.lg + (si * self.vocab_pad()) as u32 };
-                let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
-                st.push(b.vec(cur) + last);
-                let j =
-                    self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
-                self.span_row_logits(&e, j, lg);
+                if si >= lead || lead == 1 {
+                    let last = ((row0[si] + sp.t - 1) * E) as u32;
+                    let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
+                    st.push(b.vec(cur) + last);
+                    let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
+                    self.span_row_logits(&e, j, lg);
+                }
                 if argmax {
                     let nparts = 128u32;
                     let am = ArgmaxArgs {

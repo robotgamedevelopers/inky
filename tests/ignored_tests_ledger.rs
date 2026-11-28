@@ -235,6 +235,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "serve::tests::serve_layer3_three_turn_10k_cached_matches_cold_solo",
         ),
         (
+            "src/engine/tests.rs",
+            "mixed_step_rows_match_their_lanes_alone",
+            "tests/nightly.sh",
+            "engine::tests::mixed_step_rows_match_their_lanes_alone",
+        ),
+        (
             "src/serve.rs",
             "serve_mixed_steps_match_homogeneous_steps",
             "tests/nightly.sh",

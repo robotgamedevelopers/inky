@@ -41,6 +41,9 @@ else
     echo "FAIL: three-turn serve trace"
     fail=1
 fi
+mixed_rows=$(cargo test --locked --release --bin inky engine::tests::mixed_step_rows_match_their_lanes_alone -- --ignored --exact --nocapture 2>&1) || true
+print -r -- "$mixed_rows"
+grep -Eq '^test result: ok\. 1 passed; 0 failed;' <<< "$mixed_rows" || { echo "FAIL: mixed_step_rows_match_their_lanes_alone"; fail=1; }
 # Mixed prefill + decode steps (--mix-budget) must leave every reply unchanged on the M5 MPP path.
 mixed_result=$(cargo test --locked --release --bin inky serve::tests::serve_mixed_steps_match_homogeneous_steps -- --ignored --exact --nocapture 2>&1) || true
 print -r -- "$mixed_result"
