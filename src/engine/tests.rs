@@ -642,7 +642,7 @@ fn shader_arg_structs_match_metal_abi_sizes() {
     assert_eq!(std::mem::size_of::<CtrlJob>(), 10 * 4);
     assert_eq!(std::mem::size_of::<CtrlArgs>(), (4 + 4 * 10) * 4);
     assert_eq!(std::mem::size_of::<AttnArgs>(), 36 * 4);
-    assert_eq!(std::mem::size_of::<PreparedAttnArgs>(), 20 * 4);
+    assert_eq!(std::mem::size_of::<PreparedAttnArgs>(), 24 * 4);
     assert_eq!(std::mem::size_of::<DevCopyArgs>(), 4 * 4);
     assert_eq!(std::mem::size_of::<CombineArgs>(), 8 * 4);
     assert_eq!(std::mem::size_of::<EpiArgs>(), 8 * 4);
@@ -4878,8 +4878,8 @@ fn kv4_pool_sizing_barena_alignment_and_cpu_paged_kv_undo_roundtrip() {
     let ar_start = Arena::new(64, N_VOCAB_PAD).total;
     for lean in [true, false] {
         for t in [64usize, 512, 4096] {
-            let b8 = BArena::new(ar_start, t, lean, 1, N_VOCAB_PAD);
-            let b4 = BArena::new(ar_start, t, lean, KVB_KV4 as usize, N_VOCAB_PAD);
+            let b8 = BArena::new(ar_start, t, lean, 1, N_VOCAB_PAD, 32_768);
+            let b4 = BArena::new(ar_start, t, lean, KVB_KV4 as usize, N_VOCAB_PAD, 32_768);
             assert_eq!((b4.sk as u64 * 4) % KV4_ROW_BYTES, 0, "lean={lean} t={t}");
             assert_eq!((b4.sv as u64 * 4) % KV4_ROW_BYTES, 0, "lean={lean} t={t}");
             assert!(b4.perm < b8.perm, "KV4 BArena must use strictly fewer floats than KV8 (lean={lean}, t={t})");
@@ -4888,8 +4888,8 @@ fn kv4_pool_sizing_barena_alignment_and_cpu_paged_kv_undo_roundtrip() {
             assert_eq!(start + count, b4.lg);
         }
     }
-    let b4_lean = BArena::new(ar_start, 512, true, KVB_KV4 as usize, N_VOCAB_PAD);
-    let b4_fb = BArena::new(ar_start, 512, false, KVB_KV4 as usize, N_VOCAB_PAD);
+    let b4_lean = BArena::new(ar_start, 512, true, KVB_KV4 as usize, N_VOCAB_PAD, 32_768);
+    let b4_fb = BArena::new(ar_start, 512, false, KVB_KV4 as usize, N_VOCAB_PAD, 32_768);
     assert!(b4_lean.end < b4_fb.end, "lean hgemm BArena must omit f32 fallback scratch under KV4");
 
     // Verify `lane_worst_case_bytes_for` uses 66-byte KV4 rows rather than `HD * kvb_tag`.
@@ -5356,4 +5356,9 @@ fn kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5() {
         assert!(out_spill.contains(needle_value), "SSD-restored KV4 --sparse-topk 4 must recover {needle_value:?}");
         assert_eq!(h_spill, hash_1k, "SSD-restored KV4 --sparse-topk 4 must match pre-spill FP32 logits bit-for-bit");
     }
+}
+
+#[test]
+fn att_tg_rows_matches_the_kernel() {
+    assert!(include_str!("../kernels.metal").contains(&format!("#define ATT_TG_ROWS {ATT_TG_ROWS}\n")));
 }

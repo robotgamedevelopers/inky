@@ -710,7 +710,12 @@ struct PreparedAttnArgs {
     half_io: u32,
     ring: u32,
     full_budget: u32,
-    pad: [u32; 2],
+    /// KV4: the pass slot whose Rademacher signs `k_attn_fixed_combine` undoes (0 otherwise)
+    kv4_slot: u32,
+    /// `k_attn_fixed_b_blk`: query rows per threadgroup (1..=ATT_TG_ROWS) and rows in the batch
+    tg_rows: u32,
+    nrows: u32,
+    pad: [u32; 3],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -7718,6 +7723,8 @@ impl Engine {
             let (nsplit, batch_rows) = fixed_attn_batch(l.swa, p0 + t, b.part_slots as usize);
             let attn_out = if hatt { b.agh } else { b.attn_g };
             let full_budget_arg = if l.swa { 0u32 } else { self.full_attn_budget().unwrap_or(0) as u32 };
+            // rows sharing each K/V read in `k_attn_fixed_b_blk`: only where every row's split starts at `sp * kps`
+            let tg_rows = if !l.swa && full_budget_arg == 0 { ATT_TG_ROWS } else { 1 };
             if blocked {
                 Self::bind_lane_bt(e, sp.lane, l.swa);
                 let ka = KvPrepArgs {
@@ -7842,9 +7849,12 @@ impl Engine {
                         half_io: hatt as u32,
                         ring: 0,
                         full_budget: full_budget_arg,
-                        pad: if self.kv4 { [slot as u32, 0] } else { [0; 2] },
+                        kv4_slot: if self.kv4 { slot as u32 } else { 0 },
+                        tg_rows: tg_rows as u32,
+                        nrows: bn as u32,
+                        pad: [0; 3],
                     };
-                    self.go(e, C_ATTN, "k_attn_fixed_b_blk", &args, (nsplit, NKV, bn), 128);
+                    self.go(e, C_ATTN, "k_attn_fixed_b_blk", &args, (nsplit, NKV, bn.div_ceil(tg_rows)), 128);
                     self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
                 }
                 continue;
@@ -8012,7 +8022,10 @@ impl Engine {
                     half_io: hatt as u32,
                     ring: 0,
                     full_budget: full_budget_arg,
-                    pad: if self.kv4 { [slot as u32, 0] } else { [0; 2] },
+                    kv4_slot: if self.kv4 { slot as u32 } else { 0 },
+                    tg_rows: 1,
+                    nrows: bn as u32,
+                    pad: [0; 3],
                 };
                 self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
                 self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
@@ -10419,6 +10432,8 @@ pub const fn split_scratch_slots(max_ctx: usize) -> usize {
 
 /// Bytes of the batch arena's dedicated prefill split-partials region at most (`specs/SplitArena.tla` `PCap`).
 pub const PREFILL_PART_BYTES: usize = 256 << 20;
+/// Query rows per threadgroup sharing K/V reads in `k_attn_fixed_b_blk` (`ATT_TG_ROWS` in `kernels.metal`).
+pub const ATT_TG_ROWS: usize = 4;
 
 /// Reserved split stride of a span ending at `span_end` (`specs/SplitArena.tla` `NSplitOf`), with the extra
 /// sliding-window edge split whenever `swa && span_end > EXT`.
