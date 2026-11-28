@@ -613,6 +613,35 @@ fn choose_lane(cands: &[LaneCand]) -> Option<Admission> {
 const DEFAULT_GPU_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_SCHEDULER_STALL_THRESHOLD: Duration = Duration::from_secs(30);
 
+/// What one scheduler step ran, for the per-kind step telemetry in `/health`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepKind {
+    Decode,
+    Prefill,
+    Mixed,
+    Verify,
+}
+
+impl StepKind {
+    const ALL: [StepKind; 4] = [StepKind::Decode, StepKind::Prefill, StepKind::Mixed, StepKind::Verify];
+    fn name(self) -> &'static str {
+        match self {
+            StepKind::Decode => "decode",
+            StepKind::Prefill => "prefill",
+            StepKind::Mixed => "mixed",
+            StepKind::Verify => "verify",
+        }
+    }
+}
+
+/// Completed steps of one kind: how many, their summed wall time (encode to GPU completion) and rows.
+#[derive(Default)]
+struct StepKindStats {
+    steps: AtomicU64,
+    wall_ns: AtomicU64,
+    rows: AtomicU64,
+}
+
 /// Shared atomic scheduler heartbeat and active-step stall monitor exposed through `/health`.
 /// Distinguishes idle waiting on `rx.recv()` (`in_step == false`) from an active GPU/spill step
 /// (`in_step == true`) that has exceeded `stall_threshold`.
@@ -625,6 +654,7 @@ struct SchedulerHealth {
     stall_threshold_ns: AtomicU64,
     gpu_step_timeout_ns: AtomicU64,
     last_error: Mutex<Option<String>>,
+    steps: [StepKindStats; 4],
 }
 
 impl Default for SchedulerHealth {
@@ -644,6 +674,7 @@ impl SchedulerHealth {
             stall_threshold_ns: AtomicU64::new(DEFAULT_SCHEDULER_STALL_THRESHOLD.as_nanos() as u64),
             gpu_step_timeout_ns: AtomicU64::new(DEFAULT_GPU_STEP_TIMEOUT.as_nanos() as u64),
             last_error: Mutex::new(None),
+            steps: Default::default(),
         }
     }
 
@@ -688,6 +719,14 @@ impl SchedulerHealth {
         self.in_step.store(false, Ordering::Release);
         self.last_heartbeat_ns.store(ns, Ordering::Release);
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+    }
+
+    /// `wall` is passed in, so tests need no clock.
+    fn record_step(&self, kind: StepKind, wall: Duration, rows: usize) {
+        let s = &self.steps[kind as usize];
+        s.steps.fetch_add(1, Ordering::Relaxed);
+        s.wall_ns.fetch_add(wall.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        s.rows.fetch_add(rows as u64, Ordering::Relaxed);
     }
 
     fn mark_stopped(&self) {
@@ -1582,12 +1621,7 @@ fn scheduler(
                             Err(err) => exhausted.push((i, err.to_string())),
                         }
                     }
-                    for                 // Every decode row samples. A prefill span samples when it finishes its prompt.
-                let samples = |k: usize, i: usize, next_pos: usize| {
-                    k < n_dec || lanes[i].job.as_ref().is_some_and(|a| next_pos == a.pf_end)
-                };
-                let want_logits: Vec<bool> =
-                    live_sp.iter().enumerate().map(|(k, &(i, p0, t))| samples(k, i, p0 + t)).collect(); in &sp_list {
+                    for &(i, p0, t) in &sp_list {
                         let mut tbl = lanes[i].lane.block_table().borrow_mut();
                         match cache.ensure_span_blocks(&mut pools, &mut tbl, p0, t) {
                             Ok(()) => live_sp.push((i, p0, t)),
@@ -1638,9 +1672,12 @@ fn scheduler(
                     continue;
                 }
                 let spans: Vec<Span> = live_sp.iter().map(|&(i, p0, t)| Span { lane: &lanes[i].lane, p0, t }).collect();
+                // Every decode row samples. A prefill span samples when it finishes its prompt.
+                let samples = |k: usize, i: usize, next_pos: usize| {
+                    k < n_dec || lanes[i].job.as_ref().is_some_and(|a| next_pos == a.pf_end)
+                };
                 let want_logits: Vec<bool> =
-                    live_sp[n_dec..].iter().map(|&(_, _, t)| t).sum::<usize>();
-|&(i, p0, t)| p0 + t == lanes[i].job.as_ref().unwrap().pf_end).collect();
+                    live_sp.iter().enumerate().map(|(k, &(i, p0, t))| samples(k, i, p0 + t)).collect();
                 let many = spans.len() > 1;
                 let began = Instant::now();
                 let cb = eng.gpu.cmd();
@@ -1713,6 +1750,7 @@ fn scheduler(
                     continue;
                 }
                 let elapsed = began.elapsed();
+                health.record_step(kind, elapsed, live_sp.iter().map(|&(_, _, t)| t).sum());
                 let before_starts = cache.stats().start_points_saved;
                 {
                     let mut pools = eng.block_pool().borrow_mut();
@@ -1733,7 +1771,7 @@ fn scheduler(
                     checkpoints_sealed = true;
                 }
                 metrics.lock().unwrap_or_else(|e| e.into_inner()).input +=
-                    live_sp.iter().map(|&(_, _, t)| t).sum::<usize>();
+                    live_sp[n_dec..].iter().map(|&(_, _, t)| t).sum::<usize>();
                 for (k, &(i, p0, t)) in live_sp.iter().enumerate() {
                     let l = &mut lanes[i];
                     let Some(a) = l.job.as_mut() else { continue };
@@ -1958,6 +1996,7 @@ fn scheduler(
                                             continue;
                                         }
                                         let elapsed = began.elapsed();
+                                        health.record_step(StepKind::Verify, elapsed, v_lanes.len() * (1 + k));
 
                                         // Verify every lane via GPU `k_dspark_reject` (greedy `temp < 1e-5`
                                         // or full-vocab stochastic `uses_gpu_gumbel`) or exact CPU
@@ -2352,6 +2391,7 @@ fn scheduler(
                         }
                     }
                     let elapsed = began.elapsed();
+                    health.record_step(StepKind::Decode, elapsed, live_dec.len());
                     for (k, &i) in live_dec.iter().enumerate() {
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_mut() else { continue };
@@ -3872,6 +3912,13 @@ fn health_response(cx: &Ctx, now: Instant) -> (u16, String) {
     if admit_def > 0 || step_def > 0 {
         obj.insert("admit_deferrals".into(), json!(admit_def));
         obj.insert("step_deferrals".into(), json!(step_def));
+    }
+    for kind in StepKind::ALL {
+        let s = &cx.health.steps[kind as usize];
+        let name = kind.name();
+        obj.insert(format!("steps_{name}"), json!(s.steps.load(Ordering::Relaxed)));
+        obj.insert(format!("steps_{name}_wall_ms"), json!(s.wall_ns.load(Ordering::Relaxed) as f64 / 1e6));
+        obj.insert(format!("steps_{name}_rows"), json!(s.rows.load(Ordering::Relaxed)));
     }
     if let Some(reason) = reason {
         obj.insert("reason".into(), json!(reason));
@@ -10497,6 +10544,7 @@ mod tests {
                 .collect();
             let plan = planner.plan_and_begin_step(&inputs, 2048, BLOCK).unwrap();
             match plan {
+                crate::scheduler::ServeStepPlan::Mixed { .. } => unreachable!("mixing is off here"),
                 ServeStepPlan::Prefill(sps) => {
                     for (i, p0, t) in sps {
                         cache.ensure_span_blocks(&mut pools, &mut tbls[i], p0, t).unwrap();
@@ -11830,6 +11878,7 @@ mod tests {
                     has_pending_decode: act.n_past >= act.pf_end,
                 };
                 match planner.plan_and_begin_step(&inputs, 2048, BLOCK).unwrap() {
+                    crate::scheduler::ServeStepPlan::Mixed { .. } => unreachable!("mixing is off here"),
                     ServeStepPlan::Prefill(sps) => {
                         for (i, p0, t) in sps {
                             cache.ensure_span_blocks(&mut pools, &mut tbls[i], p0, t).unwrap();

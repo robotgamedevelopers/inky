@@ -629,6 +629,7 @@ fn serve_step_planner_adversarial_multi_prefill_wait_ticks_bounded() {
             assert!(p.wait_ticks(l) <= w, "step {step} lane {l} exceeded W={w}: {}", p.wait_ticks(l));
         }
         match plan {
+            crate::scheduler::ServeStepPlan::Mixed { .. } => unreachable!("mixing is off here"),
             ServeStepPlan::Decode(lanes) => {
                 decode_steps += 1;
                 for l in lanes {

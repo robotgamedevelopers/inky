@@ -2884,6 +2884,7 @@ fn temp1(o: &Opts) {
                     .collect();
                 let plan = planner.plan_and_begin_step(&inputs, 256, 64).expect("temp1 scheduler must make progress");
                 match plan {
+                    ServeStepPlan::Mixed { .. } => unreachable!("this gate leaves mixing off"),
                     ServeStepPlan::Prefill(sp_list) => {
                         let spans: Vec<Span> =
                             sp_list.iter().map(|&(i, p0, t)| Span { lane: &reqs[i].lane, p0, t }).collect();
@@ -3112,6 +3113,7 @@ fn temp1(o: &Opts) {
                     .plan_and_begin_step(&inputs, 256, 64)
                     .expect("temp1 ServeBlockCache planner must make progress");
                 match plan {
+                    ServeStepPlan::Mixed { .. } => unreachable!("this gate leaves mixing off"),
                     ServeStepPlan::Prefill(sp_list) => {
                         {
                             let mut pools = eng.block_pool().borrow_mut();

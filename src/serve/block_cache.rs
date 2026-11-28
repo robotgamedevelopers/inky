@@ -4546,6 +4546,7 @@ mod tests {
                 panic!("deadlock: no runnable step while lanes remain active");
             };
             match plan {
+                crate::scheduler::ServeStepPlan::Mixed { .. } => unreachable!("mixing is off here"),
                 ServeStepPlan::Prefill(sp_list) => {
                     let mut live_sp = Vec::new();
                     for (i, p0, t) in sp_list {

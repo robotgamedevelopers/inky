@@ -213,6 +213,7 @@ fn small_window_pool_keeps_enough_history_for_each_planned_prefill_and_decode() 
                     .plan_and_begin_step(&[input], 4096, BLOCK)
                     .expect("single lane can progress")
                 {
+                    crate::scheduler::ServeStepPlan::Mixed { .. } => unreachable!("mixing is off here"),
                     ServeStepPlan::Prefill(spans) => {
                         let (_, start, count) = spans[0];
                         assert_eq!(start, pos);
