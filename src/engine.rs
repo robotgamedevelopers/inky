@@ -46,6 +46,11 @@ const KGUARD: usize = 64;
 /// k_attn_h's key tile (AK in prefill.metal): a prefill span's attention reads keys up to the next multiple of this
 const ATT_AK: usize = 64;
 /// most spans one step can carry (each has a logits row in the batch arena)
+///
+/// Stays 128 (roadmap t-later-moe-bus-256 wants 256). Blocked by: KV4 (half the per-lane cache) is only on
+/// emma/kv4-wht, not main, so 256 lanes do not fit beside the weights; `guided_rows` packs spans into a u128; and
+/// the batch-arena bounds tested against it (`DecodeSpanDesc[MAX_SPANS]` before `ar.part`, `MAX_SPANS * 512` split
+/// scratch, `lg_rows`) and `MAX_SPANS_DB` in main.rs need re-modelling at 256.
 pub const MAX_SPANS: usize = 128;
 /// process-wide default for `Engine::load`: keep only part of the (exact, fp16) K/V cache in memory while generating and
 /// stream the older part from a temporary file on every token (`--kv-disk`)
