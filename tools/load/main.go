@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -45,20 +46,24 @@ func runLoad(args []string, client *http.Client, now func() time.Time, stdout, s
 		err  error
 	}
 	out := make([]res, *n)
+	bodies := make([][]byte, *n)
+	for i := range bodies {
+		var prompt strings.Builder
+		for k := *pad - 1; k >= 0; k-- {
+			fmt.Fprintf(&prompt, "Background note %d-%d: the system under discussion handles requests in a loop, validates each input, and logs every refusal with its reason.\n", i, k)
+		}
+		fmt.Fprintf(&prompt, "Explain how to implement %s in %s, with code, then list its failure modes.", topics[i%len(topics)], langs[(i/len(topics))%len(langs)])
+		bodies[i], _ = json.Marshal(map[string]any{"model": "inky", "max_tokens": *predict, "temperature": 0.7, "reasoning_effort": "none",
+			"messages": []map[string]string{{"role": "user", "content": prompt.String()}}})
+	}
 	var wg sync.WaitGroup
 	start := now()
 	for i := 0; i < *n; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			p := fmt.Sprintf("Explain how to implement %s in %s, with code, then list its failure modes.", topics[i%len(topics)], langs[(i/len(topics))%len(langs)])
-			for k := 0; k < *pad; k++ {
-				p = fmt.Sprintf("Background note %d-%d: the system under discussion handles requests in a loop, validates each input, and logs every refusal with its reason.\n", i, k) + p
-			}
-			body, _ := json.Marshal(map[string]any{"model": "inky", "max_tokens": *predict, "temperature": 0.7, "reasoning_effort": "none",
-				"messages": []map[string]string{{"role": "user", "content": p}}})
 			requestStart := now()
-			r, err := client.Post(*url, "application/json", bytes.NewReader(body))
+			r, err := client.Post(*url, "application/json", bytes.NewReader(bodies[i]))
 			if err != nil {
 				out[i].err = err
 				return
