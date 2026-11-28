@@ -2635,10 +2635,12 @@ fn binv(o: &Opts) -> Result<(), String> {
             println!("INK_BINV_SABOTAGE: perturbed token 0 on second split");
             sabotaged = true;
         }
-        let mut p = 0;
+        let (mut p, mut last) = (0, (0, 0, 0));
         for &b in k.iter().chain(std::iter::once(&run_toks.len())) {
             if b > p {
+                let before = metal::BARRIERS.load(std::sync::atomic::Ordering::Relaxed);
                 sess.prefill(&run_toks[p..b])?;
+                last = (p, b, metal::BARRIERS.load(std::sync::atomic::Ordering::Relaxed) - before);
                 p = b;
             }
         }
@@ -2673,9 +2675,12 @@ fn binv(o: &Opts) -> Result<(), String> {
             })
             .sum();
         println!(
-            "split at {k:>9}: logit bits hash {h:016x} {} (max logit diff {maxdiff:.6}, KL {kl:.6}, argmax {})",
+            "split at {k:>9}: logit bits hash {h:016x} {} (max logit diff {maxdiff:.6}, KL {kl:.6}, argmax {}); last prefill [{}, {}): {} barriers",
             if same { "same" } else { "DIFFERENT" },
-            am(&lg)
+            am(&lg),
+            last.0,
+            last.1,
+            last.2
         );
     }
     if sabotage && !sabotaged {
