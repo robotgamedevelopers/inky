@@ -3413,3 +3413,12 @@ fn paged_verify_kv_snapshot_and_restore_covers_all_48_loop_passes() {
         }
     }
 }
+
+/// `kbench_dec` refuses token counts past one decode tile (129 would leave rows unwritten but hashed).
+#[test]
+fn kbench_dec_refuses_more_than_one_tile() {
+    assert!(kbench_dec_tokens(0).is_err());
+    assert!(kbench_dec_tokens(1).is_ok());
+    assert!(kbench_dec_tokens(128).is_ok());
+    assert_eq!(kbench_dec_tokens(129), Err("kbench_dec: 129 tokens, the decode tiles take 1..=128".into()));
+}

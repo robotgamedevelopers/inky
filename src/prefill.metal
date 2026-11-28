@@ -1625,14 +1625,17 @@ inline void wstage_16x128(device const uchar * wr, uint wtype, uint k0, uint sub
 // Weight ring of the decode tiles: every thread stages. Thread tid loads 16 weights of row rr for k-step tid / 128 of
 // each group of KG = NSG / 4 k-steps (sg4: 1 step per barrier, sg8: 2 steps per barrier on all 256 threads) into a ring
 // of 2 * KG tiles, double-buffered by group. The matmuls run k-step by k-step in the same order as one-step staging, so
-// the accumulation is bit-identical. A Q4_K header carried from the first half of a superblock is reloaded (fresh) by
-// the threads that only ever stage second halves.
+// the accumulation is bit-identical. With KG >= 2 every staging call reloads its Q4_K header (fresh), so no header
+// stays live across iterations; sg4 keeps carrying it from the first half of a superblock to the second.
+// If the 16 KiB sg8 ring costs occupancy on M5, two 8 KiB fallbacks: a 3-tile ring with the staged weights carried in
+// registers across one barrier, or KG = 1 with 16 threads per row x 8 weights per thread (half4 wv[2]) (from Emma
+// Gemini's cold review).
 template <int NSG, typename MM, typename TX, typename CT>
 inline void dec_wring(threadgroup half * sa, device const uchar * wr, uint wtype, uint K, bool on, ushort tid,
                       thread MM & mm, thread TX & tX, thread CT & cT) {
     constexpr uint KG = NSG / 4;
     const uint kg = tid / 128, sub = tid % 8, widx = ((tid % 128) / 8) * DEC_K + sub * 16;
-    const bool fresh = kg != 0;
+    const bool fresh = KG >= 2;
     WHead wh; half4 wv[4];
     if (kg * DEC_K < K) {
         wstage_16x128(wr, wtype, kg * DEC_K, sub, fresh, wh, wv);
@@ -1643,7 +1646,10 @@ inline void dec_wring(threadgroup half * sa, device const uchar * wr, uint wtype
     for (uint k0 = 0; k0 < K; k0 += KG * DEC_K) {
         const uint kn = k0 + (KG + kg) * DEC_K;
         const bool more = kn < K;
-        if (more) wstage_16x128(wr, wtype, kn, sub, fresh, wh, wv);
+        if (more) {
+            if constexpr (KG >= 2) { WHead h; wstage_16x128(wr, wtype, kn, sub, true, h, wv); }
+            else wstage_16x128(wr, wtype, kn, sub, fresh, wh, wv);
+        }
         if (on) {
             for (uint j = 0; j < KG && k0 + j * DEC_K < K; j++) {
                 auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa + (g * KG + j) * DEC_M * DEC_K, dextents<int32_t, 2>(DEC_K, DEC_M));

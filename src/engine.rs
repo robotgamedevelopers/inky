@@ -2872,8 +2872,10 @@ impl Engine {
     /// layer's real weights: wk, wv and wo as a decode step dispatches them, and 8 synthetic full tiles of `t` tokens
     /// through each layer's expert gate_up and down. Inputs are fixed half patterns, so the FNV hash of every output
     /// after every layer is the 0-bit check between two builds; the rates are weight bytes over the best of 7 GPU times.
-    /// Returns (dense GB/s, expert GB/s, hash).
+    /// Returns (dense GB/s, expert GB/s, hash). It calls the kernels directly, so it also runs where hgemm is off (M3,
+    /// whose tensor layout probe fails) in a build with MPP on; without MPP the kernel lookup panics.
     pub fn kbench_dec(&self, t: usize) -> (f64, f64, u64) {
+        kbench_dec_tokens(t).unwrap_or_else(|err| panic!("{err}"));
         self.ensure_batch(t.max(self.chunk));
         let b = self.ba.get();
         let (cls, tg) = if t > 64 { (0, 256) } else { (1, 128) };
@@ -8824,6 +8826,12 @@ fn sync_blocked_lane_table(pools: &crate::blocks::BlockPools, lane: &Lane, p0: u
         }
     }
     (full_written, win_written)
+}
+
+/// `kbench_dec` token counts: one 16x128 decode tile class covers 1..=128 tokens (a k_moe_dec_sg8 tile holds at most
+/// 128), and more would leave rows unwritten but hashed (finding from Emma Gemini's cold review).
+fn kbench_dec_tokens(t: usize) -> Result<(), String> {
+    if (1..=128).contains(&t) { Ok(()) } else { Err(format!("kbench_dec: {t} tokens, the decode tiles take 1..=128")) }
 }
 
 fn guided_rows(omegas: &[f32]) -> u128 {
