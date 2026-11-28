@@ -40,7 +40,7 @@ fn logits(model: Model, tk: &Tokenizer, prefix: &[u32], script: &[u32]) -> Vec<f
                     row[3] = f32::NAN;
                 }
             }
-            if prefix.len() < script.len() && script[..prefix.len()] == *prefix && (matches!(model, Model::Follow) || mix(h) % 7 != 0) {
+            if prefix.len() < script.len() && script[..prefix.len()] == *prefix && (matches!(model, Model::Follow) || !mix(h).is_multiple_of(7)) {
                 row[script[prefix.len()] as usize] += 9.0;
             }
         }
@@ -49,7 +49,7 @@ fn logits(model: Model, tk: &Tokenizer, prefix: &[u32], script: &[u32]) -> Vec<f
             for id in 0..tk.vocab_len() as u32 {
                 let b = tk.decode_bytes(id);
                 let ws = !b.is_empty() && b.iter().all(|c| b" \n\t".contains(c));
-                if (matches!(model, Model::Spaces) && ws && mix(h) % 3 != 0) || (matches!(model, Model::ByteSplit) && b.len() == 1) {
+                if (matches!(model, Model::Spaces) && ws && !mix(h).is_multiple_of(3)) || (matches!(model, Model::ByteSplit) && b.len() == 1) {
                     row[id as usize] += 4.0;
                 }
             }

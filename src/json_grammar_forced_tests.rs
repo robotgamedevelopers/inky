@@ -176,7 +176,7 @@ fn forced_byte_agrees_with_all_256_bytes_on_every_state_of_random_walks() {
     let mut roots: Vec<u16> = cat.tools.iter().map(|t| t.wrapper_schema).collect();
     roots.push(cat.fallback_wrapper_schema);
     roots.push(NO_SCHEMA);
-    let mut rng = 0x6E_6F76_61u64;
+    let mut rng = 0x6E6F_7661u64;
     let (mut states, mut forced_states) = (0usize, 0usize);
     for limits in [GrammarLimits::DEFAULT, GrammarLimits::adversarial_test()] {
         for &root in &roots {
@@ -200,7 +200,7 @@ fn forced_byte_agrees_with_all_256_bytes_on_every_state_of_random_walks() {
                     }
                     // Mostly follow admitted bytes; sometimes whitespace, to cover ws runs and limits.
                     let r = splitmix(&mut rng);
-                    let pick = if adm.is_empty() || r % 11 == 0 { b" \n\t"[(r % 3) as usize] } else { adm[(r >> 8) as usize % adm.len()] };
+                    let pick = if adm.is_empty() || r.is_multiple_of(11) { b" \n\t"[(r % 3) as usize] } else { adm[(r >> 8) as usize % adm.len()] };
                     let mut n = s;
                     if n.step_byte(pick, &cat.arena, limits) {
                         s = n;
