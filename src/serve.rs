@@ -530,6 +530,21 @@ impl Active {
     /// the run ends at the first token that differs from the draft, a stop token, the reply budget,
     /// or a row the decode step would sample on the GPU (the lane left the tool-call JSON).
     /// Returns the committed tokens for `emit_q` and the first sampling error, if any.
+    ///
+    /// Exactness assumes every row equals the row one-token decode computes. That is not true on
+    /// every configuration: on an M3 Ultra `inky crosspath` shows decode and prefill/verify rows
+    /// differing at all 12 endpoints. The decode-step wiring must therefore, per lane and step:
+    /// - run a span only when `Engine::decode_kv_matches_prefill()` holds (rowan/seal-reply-kv
+    ///   @ ff9d4e8: tensor path, fp16 cache, no `--full-attn-budget`, no `--dspark`), or an
+    ///   equivalent check that verify rows equal decode rows; otherwise decode one token;
+    /// - exclude lanes with `job.loopcd_omega > 0` (the verify span runs no LoopCD blend);
+    /// - pass `budget` capped by both `job.max - gen` and `max_ctx - 2 - n_past`, as the decode
+    ///   step's length stop does;
+    /// - cap the draft at the verify span's snapshot capacity (`VerifyRollback`, `rollback_verify`)
+    ///   as well as the step's row capacity;
+    /// - assert `!self.uses_gpu_gumbel()` before the span (row 0 is sampled on the CPU here).
+    ///
+    /// (Findings from Emma Gemini's cold review.)
     #[cfg(test)] // Live once the decode step drafts forced runs (t-later-grammar-fastforward).
     #[allow(clippy::too_many_arguments)]
     fn accept_forced_rows(
@@ -544,6 +559,7 @@ impl Active {
         budget: usize,
     ) -> (Vec<u32>, Option<&'static str>) {
         assert_eq!(rows.len(), draft.len() + 1, "a forced-run span has one row per input token");
+        assert!(!self.uses_gpu_gumbel(), "a forced-run span starts on a CPU-sampled row");
         let mut n = 0usize;
         crate::json_grammar::accept_run(draft, |r| {
             let tok = self.sample_cpu_token(rows[r], softcap, sp, vocab)?;

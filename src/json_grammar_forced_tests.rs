@@ -1,7 +1,7 @@
 //! Grammar-forced runs (t-later-grammar-fastforward): `AutoState::forced_byte` against a brute force
 //! over all 256 bytes, `ToolCallGrammar::forced_bytes` / `forced_draft` on adversarial schemas, and
 //! `accept_run`'s keep rule. The decode-equivalence proof drives `serve::Active` in
-//! `src/serve/forced_run_tests.rs`.
+//! `src/serve/tests/forced_run.rs`.
 
 use super::*;
 use serde_json::json;
@@ -169,10 +169,12 @@ fn splitmix(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Every non-whitespace byte `s` admits.
+/// Every byte `s` admits, less whitespace where it is optional (between JSON tokens). Inside a key
+/// or string whitespace is a byte like any other: a space in a fixed name or schema key is required.
 fn admitted(s: &AutoState, arena: &SchemaArena, limits: GrammarLimits) -> Vec<u8> {
+    let in_text = matches!(s.phase, Phase::InKey(_) | Phase::InString(_));
     (0u8..=255)
-        .filter(|&b| !is_json_ws(b))
+        .filter(|&b| in_text || !is_json_ws(b))
         .filter(|&b| {
             let mut n = *s;
             n.step_byte(b, arena, limits)
@@ -273,7 +275,7 @@ fn grammar_splice_trace(n: usize, k: usize, walks: usize) -> String {
             for i in 0..len {
                 let r = splitmix(&mut rng);
                 let input = [&done[..], &draft[..]].concat();
-                draft.push(if r % 2 == 0 { sample(&input, draws + i) } else { 1 + (r >> 8) as u32 % 3 });
+                draft.push(if r.is_multiple_of(2) { sample(&input, draws + i) } else { 1 + (r >> 8) as u32 % 3 });
             }
             let mut d = draws;
             let (kept, err) = accept_run::<()>(&draft, |r| {

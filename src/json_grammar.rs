@@ -1376,7 +1376,9 @@ impl AutoState {
 
 #[cfg(test)] // Live once the decode step drafts forced runs (t-later-grammar-fastforward).
 impl AutoState {
-    /// The one non-whitespace byte this state admits, when exactly one is admitted.
+    /// The one byte this state requires, when exactly one is admitted, not counting whitespace
+    /// where JSON makes it optional (between tokens). Inside a key or string whitespace is content:
+    /// a space in a fixed tool name or restricted key comes back as `Some(b' ')`.
     ///
     /// Every phase that can admit a non-whitespace byte outside `STRUCTURAL` and `VALUE_START` has
     /// its own bytes added (key and fixed-string progress, literal tails); phases whose admitted set
@@ -1602,7 +1604,7 @@ impl ToolCallGrammar {
         true
     }
 
-    /// Bytes the grammar determines from here, whitespace aside, at most `max`, and whether the root
+    /// Bytes the grammar determines from here, optional whitespace aside, at most `max`, and whether the root
     /// object is complete after them. Empty outside a JSON span.
     #[cfg(test)] // Live once the decode step drafts forced runs (t-later-grammar-fastforward).
     pub fn forced_bytes(&self, max: usize) -> (Vec<u8>, bool) {

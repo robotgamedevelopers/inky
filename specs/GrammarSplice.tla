@@ -18,6 +18,12 @@
 \*   "blind"  commit the draft without sampling: the grammar forces the bytes, not the tokens.
 \*   "norng"  a row that confirms its draft token consumes no draw (skipping "forced" draws).
 \*   "stale"  keep reading rows after a mismatch: rows computed from the draft's prefix.
+\*
+\* Coverage: the exhaustive configs (GrammarSplice*.cfg) are N = 2, K = 1. The model has no
+\* early end (stop token, GPU-sampled next row) and no row whose sampling fails (`Err`); those
+\* are covered by src/serve/tests/forced_run.rs, and the N = 3, K = 2 trace
+\* (GrammarSpliceTrace.cfg) replays longer drafts recorded from the code. The model also
+\* assumes a span's rows equal one-token decode rows; see `Active::accept_forced_rows`.
 
 EXTENDS Integers, Sequences, TLC
 
