@@ -4838,7 +4838,7 @@ fn dbatch(o: &Opts) {
     // dev: INK_DB_SAMPLE=1 times decode steps with top_k=64/top_p=0.95 sampling, CPU scan against the GPU top-k
     // list: GPU-dark time per step is wall (encode..last token drawn) minus GPU busy; tokens must match
     if std::env::var("INK_DB_SAMPLE").is_ok() {
-        println!("{:>5} {:>8} {:>11} {:>11} {:>11} {:>11}  tokens", "lanes", "path", "wall ms", "gpu ms", "dark ms", "sample ms");
+        println!("{:>5} {:>8} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11}  tokens", "lanes", "path", "wall ms", "gpu ms", "dark ms", "sample ms", "encode ms", "topk gpu");
         for &n in &counts {
             eng.ensure_dbatch(n);
             let lanes: Vec<Lane> = (0..n).map(prefilled).collect();
@@ -4847,7 +4847,7 @@ fn dbatch(o: &Opts) {
                 let new = || -> Vec<Sampler> { (0..n).map(|j| Sampler::new(1.0, 64, 0.95, eng.softcap, 1000 + j as u64)).collect() };
                 let (mut samplers, mut refs) = (new(), new());
                 let mut drawn = vec![0u32; n];
-                let (mut wall, mut gpu, mut samp) = (Vec::new(), Vec::new(), Vec::new());
+                let (mut wall, mut gpu, mut samp, mut enc) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 for q in 0..=nd {
                     let sp: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: pf + q, t: 1 }).collect();
                     let t0 = std::time::Instant::now();
@@ -4856,6 +4856,7 @@ fn dbatch(o: &Opts) {
                     if gpu_topk {
                         eng.encode_topk_spans(&cb, &(0..n).collect::<Vec<_>>());
                     }
+                    let te = t0.elapsed().as_secs_f64() * 1e3;
                     cb.commit();
                     wait_gate(&cb, "dbatch sample step", pf + q);
                     let t1 = std::time::Instant::now();
@@ -4873,6 +4874,7 @@ fn dbatch(o: &Opts) {
                         wall.push(t0.elapsed().as_secs_f64() * 1e3);
                         gpu.push((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3);
                         samp.push(t1.elapsed().as_secs_f64() * 1e3);
+                        enc.push(te);
                     }
                     if gpu_topk {
                         // the CPU scan on the same logits, outside the timing (the recurrent state makes steps unrepeatable)
@@ -4886,14 +4888,25 @@ fn dbatch(o: &Opts) {
                     v[v.len() / 2]
                 };
                 let mut dark: Vec<f64> = wall.iter().zip(&gpu).map(|(w, g)| w - g).collect();
+                // the top-k pass alone, in a command buffer of its own
+                let topk_gpu = if gpu_topk {
+                    let cb = eng.gpu.cmd();
+                    eng.encode_topk_spans(&cb, &(0..n).collect::<Vec<_>>());
+                    cb.commit();
+                    wait_gate(&cb, "dbatch topk only", pf);
+                    format!("{:.2}", (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
+                } else {
+                    "-".into()
+                };
                 let path = if gpu_topk { "gpu-topk" } else { "cpu-scan" };
                 let same = if !gpu_topk { String::new() } else if differ == 0 { format!("{} identical", n * (nd + 1)) } else { format!("{differ} DIFFER") };
                 println!(
-                    "{n:>5} {path:>8} {:>11.2} {:>11.2} {:>11.2} {:>11.2}  {same}",
+                    "{n:>5} {path:>8} {:>11.2} {:>11.2} {:>11.2} {:>11.2} {:>11.2} {topk_gpu:>11}  {same}",
                     med(&mut wall),
                     med(&mut gpu),
                     med(&mut dark),
-                    med(&mut samp)
+                    med(&mut samp),
+                    med(&mut enc)
                 );
             }
             if differ > 0 {
