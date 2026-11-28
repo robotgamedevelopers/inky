@@ -1,0 +1,16 @@
+# Apple M5 (base) with 32 GB: the 16.3 GiB Q4_K_M weights leave about 6 GiB for lanes, so this tuning trades
+# lane count, context and some prefill speed for fitting without swap. Measured on a MacBook Pro M5 32 GB.
+name = m5-32gb
+chip = Apple M5
+memory_gb = 32
+# GPU wired-memory limit in inky mode (MB): 32 GiB less 6 GiB for macOS. The macOS default here is about 24.96 GiB;
+# the generic default formula (24576) would lower it.
+wired_limit_mb = 26624
+# kept free of lane caches inside Metal's working set (GiB): 4 GiB is a sixth of the working set on this machine
+lane_margin_gib = 2
+# about 4 lanes of 32K context fit beside the weights
+default_lanes = 4
+# serve context per lane: 64K needs a 2.8 GiB single-request KV floor, too close to the whole budget
+default_ctx = 32768
+# prefill batch chunk: 2048 keeps 0.9 GiB of batch arena instead of 1.7 GiB (prefill about 9% slower at 7K tokens)
+prefill_chunk = 2048

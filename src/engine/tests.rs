@@ -220,12 +220,14 @@ fn projection_segments_preserve_q8_attention_geometry() {
 
 #[test]
 fn prefill_chunk_requires_a_supported_positive_size() {
-    assert_eq!(configured_prefill_chunk(Err(std::env::VarError::NotPresent), 16384), Ok(4096));
-    assert_eq!(configured_prefill_chunk(Ok("4096".into()), 128), Ok(128));
-    assert_eq!(configured_prefill_chunk(Ok("32".into()), 128), Ok(32));
-    assert_eq!(configured_prefill_chunk(Ok("96".into()), 128), Ok(96));
+    assert_eq!(configured_prefill_chunk(Err(std::env::VarError::NotPresent), 16384, 4096), Ok(4096));
+    assert_eq!(configured_prefill_chunk(Err(std::env::VarError::NotPresent), 16384, 2048), Ok(2048));
+    assert_eq!(configured_prefill_chunk(Err(std::env::VarError::NotPresent), 1024, 2048), Ok(1024));
+    assert_eq!(configured_prefill_chunk(Ok("4096".into()), 128, 4096), Ok(128));
+    assert_eq!(configured_prefill_chunk(Ok("32".into()), 128, 4096), Ok(32));
+    assert_eq!(configured_prefill_chunk(Ok("96".into()), 128, 4096), Ok(96));
     for bad in ["0", "1", "19", "4097", "4128", "-32", "invalid", ""] {
-        assert!(configured_prefill_chunk(Ok(bad.into()), 128).is_err(), "{bad:?}");
+        assert!(configured_prefill_chunk(Ok(bad.into()), 128, 4096).is_err(), "{bad:?}");
     }
 }
 

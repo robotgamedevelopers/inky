@@ -70,7 +70,8 @@ options:
 const SERVE_USAGE: &str = "usage: inky serve [options]
 
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
-  -c, --ctx N       context per lane (default 65536, maximum 262080, rounded up to a multiple of 64)
+  -c, --ctx N       context per lane (default from the machine tuning: 65536, or 32768 below 64 GB; maximum 262080,
+                    rounded up to a multiple of 64)
   --bind ADDR       listen address (default 127.0.0.1:8090)
   --key-env NAME    use a nonempty key from the named environment variable
   --api-key-env NAME
@@ -98,7 +99,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
   --full-attn-budget N
                     opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
-  -n MAX            positive default Chat Completions reply budget (default 16384)";
+  -n MAX            positive default Chat Completions reply budget (default 16384, at most half of --ctx)";
 
 fn cli_error(error: String) -> ! {
     eprintln!("{error}");
@@ -309,11 +310,12 @@ fn default_model() -> String {
 fn parse_serve(
     args: &[String],
     default_lanes: usize,
+    default_ctx: usize,
     read_key: impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<serve::ServeOpts, String> {
     let mut o = serve::ServeOpts {
         model: default_model(),
-        ctx: 65536,
+        ctx: default_ctx,
         bind: Vec::new(),
         lanes: default_lanes,
         effort: "medium".into(),
@@ -336,6 +338,7 @@ fn parse_serve(
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
+    let mut max_tokens_set = false;
     let mut args = args.iter().map(String::as_str);
     while let Some(flag) = args.next() {
         let mut value = || {
@@ -355,7 +358,10 @@ fn parse_serve(
                 serve::validate_effort(v)?;
                 o.effort = parse_effort(flag, v)?;
             }
-            "-n" => o.max_tokens = parse_usize(flag, value()?)?,
+            "-n" => {
+                o.max_tokens = parse_usize(flag, value()?)?;
+                max_tokens_set = true;
+            }
             "--key-env" | "--api-key-env" => {
                 let name = value()?;
                 let key = read_key(name).map_err(|error| match error {
@@ -385,6 +391,10 @@ fn parse_serve(
             _ => return Err(format!("unknown serve option {flag}\n\n{SERVE_USAGE}")),
         }
     }
+    if !max_tokens_set {
+        // the default reply budget must stay below a small context (smaller Macs default to 32K or less)
+        o.max_tokens = o.max_tokens.min(o.ctx / 2).max(1);
+    }
     o.bind = bind.to_socket_addrs().map_err(|e| format!("cannot resolve --bind {bind}: {e}"))?.collect();
     serve::validate_bind_addrs(&o.bind, o.key.is_some(), allow_unauthenticated)?;
     Ok(o)
@@ -408,7 +418,7 @@ mod cli_tests {
     }
 
     fn serve_args(args: &[&str]) -> Result<serve::ServeOpts, String> {
-        parse_serve(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(), 64, |name| match name {
+        parse_serve(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(), 64, 65536, |name| match name {
             "PRESENT" => Ok("configured-key".into()),
             "EMPTY" => Ok(String::new()),
             "BLANK" => Ok(" \t".into()),
@@ -420,9 +430,21 @@ mod cli_tests {
     #[test]
     fn serving_uses_machine_lane_default_unless_overridden() {
         let lanes = tuning::select("Apple M5 Pro", 64 << 30).default_lanes;
-        assert_eq!(parse_serve(&[], lanes, |_| unreachable!()).unwrap().lanes, 32);
+        assert_eq!(parse_serve(&[], lanes, 65536, |_| unreachable!()).unwrap().lanes, 32);
         let args = ["--lanes".to_string(), "8".to_string()];
-        assert_eq!(parse_serve(&args, lanes, |_| unreachable!()).unwrap().lanes, 8);
+        assert_eq!(parse_serve(&args, lanes, 65536, |_| unreachable!()).unwrap().lanes, 8);
+    }
+
+    #[test]
+    fn serving_uses_machine_context_default_and_fits_reply_budget() {
+        let t = tuning::select("Apple M5", 32 << 30);
+        let o = parse_serve(&[], t.default_lanes, t.default_ctx, |_| unreachable!()).unwrap();
+        assert_eq!((o.lanes, o.ctx, o.max_tokens), (4, 32768, 16384));
+        let args = ["-c".to_string(), "16384".to_string()];
+        let o = parse_serve(&args, t.default_lanes, t.default_ctx, |_| unreachable!()).unwrap();
+        assert_eq!((o.ctx, o.max_tokens), (16384, 8192));
+        let args = ["-c".to_string(), "16384".to_string(), "-n".to_string(), "16384".to_string()];
+        assert_eq!(parse_serve(&args, 4, 32768, |_| unreachable!()).unwrap().max_tokens, 16384);
     }
 
     #[test]
@@ -5541,8 +5563,8 @@ fn main() {
                 println!("{SERVE_USAGE}");
                 return;
             }
-            let (chip, memory) = tuning::this_machine();
-            let options = parse_serve(args, tuning::select(&chip, memory).default_lanes, |name| std::env::var(name))
+            let t = tuning::current();
+            let options = parse_serve(args, t.default_lanes, t.default_ctx, |name| std::env::var(name))
                 .unwrap_or_else(|e| cli_error(e));
             serve::serve_with_mode(options, || enter_inky_mode_with(true));
             return;

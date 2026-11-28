@@ -36,6 +36,8 @@ The value comes from this machine's tuning (`tunings/`; `m5-max-128gb` sets 1180
 
 The current GPU addressing limit is 262,080 tokens per lane. Context settings round up to a multiple of 64. Larger contexts, including 262,144 and 1 million tokens, require wider GPU cache offsets.
 
+**Smaller Macs (32 GB).** The 16.3 GiB of weights stay mapped whatever the lane count, so a 32 GB Mac serves a few lanes, not dozens. The compiled-in `m5-32gb` tuning (base Apple M5, 32 GB) sets 4 lanes, 32K context per lane, a 2 GiB lane margin and a 2048-token prefill chunk (0.9 instead of 1.7 GiB of resident batch arena, about 9% slower prefill on a 7K-token prompt). Measured on a MacBook Pro M5 32 GB without inky mode: Metal working set 24.96 GiB, model+scratch 17.25 GiB, 5.71 GiB for lanes, 4 lanes of 32K; single-stream decode about 33 tok/s. Inky mode raises the limit to 26624 MB, leaving 6 GiB for macOS. With the full-size defaults (64K context, 4 GiB margin, 4096 chunk) `inky serve` refuses to start on this machine: a 64K request needs a 2.8 GiB K/V floor. Other Macs under 64 GB with no tuning get the same scaled defaults (4 lanes, 32K, 2048 chunk, a margin of RAM/16). Close other large apps: inky holds about 23 GiB, and everything else on the Mac competes for the rest.
+
 **Watch for swapping.** Swapping ruins every measurement and slows the whole Mac. Check `vm_stat | grep Swapouts` before and after a run; the count must not grow.
 
 ## Serving: inky as a provider
@@ -52,7 +54,7 @@ cargo build --locked --release
 
 The default model file is `~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf`. Pass `-m /path/to/model.gguf` to use another location.
 
-Inky selects a compiled-in [tuning](../tunings/) by the Mac's chip and unified memory. The shipped M5 Max 128 GB tuning sets the inky-mode wired-memory limit to 118000 MB. Other Macs use a memory-derived default that leaves the greater of 8 GiB or 10% of RAM for macOS. Size lanes and context for the host and its other workloads. Each active lane needs its own KV cache.
+Inky selects a compiled-in [tuning](../tunings/) by the Mac's chip and unified memory. The shipped M5 Max 128 GB tuning sets the inky-mode wired-memory limit to 118000 MB; the M5 32 GB tuning sets 26624 MB, 4 lanes and 32K context. A tuning may also set `default_ctx` (serve context per lane) and `prefill_chunk` (prefill batch size when `INK_CHUNK` is unset). Other Macs use a memory-derived default that leaves the greater of 8 GiB or 10% of RAM for macOS, and below 64 GB also scales lanes, context, prefill chunk and lane margin down. Size lanes and context for the host and its other workloads. Each active lane needs its own KV cache.
 
 To enable inky mode, the Mac's owner installs the memory helper once from the checkout.
 
@@ -78,8 +80,8 @@ INKY_SERVE_KEY="$YOUR_SECRET" \
 | `--bind ADDR` | `127.0.0.1:8090` | Loopback or private-network listen address (`127.0.0.0/8`, `::1`, RFC 1918, RFC 6598, RFC 4193). |
 | `--key-env NAME` (`--api-key-env NAME`) | unset | Reads a nonempty key from the named environment variable. Accepts Bearer authorization or `x-api-key`. |
 | `--allow-unauthenticated-non-loopback` | off | Explicitly allows a private non-loopback listen address without a key. |
-| `--lanes N` | Machine tuning (32 on M5 Pro 64 GB, otherwise 64) | Concurrent requests, subject to the memory budget |
-| `-c CTX` | 65536 | Context per lane, rounded up to a multiple of 64 tokens, with a maximum of 262,080 |
+| `--lanes N` | Machine tuning (4 on M5 32 GB, 32 on M5 Pro 64 GB, otherwise 64) | Concurrent requests, subject to the memory budget |
+| `-c CTX` | Machine tuning (32768 below 64 GB, otherwise 65536) | Context per lane, rounded up to a multiple of 64 tokens, with a maximum of 262,080 |
 | `--queue N` | 64 | Waiting requests beyond the active lanes. A full queue returns HTTP 429 with `Retry-After: 5`. |
 | `--effort E` | `medium` | Default model thinking effort |
 | `--loopcd OMEGA` | `0` (disabled) | Default adaptive `LoopCD-Logits` contrast weight $\omega_{\max} \in [0, 4]$; overridable per request via JSON `loopcd_omega` |
@@ -88,7 +90,7 @@ INKY_SERVE_KEY="$YOUR_SECRET" \
 | `--kv8` | off | 8-bit K/V cache: doubles paged `BlockPool` capacity and halves KV read bandwidth (NOT exact; default is fp16) |
 | `--spill-dir DIR` | unset | Optional NVMe SSD spill directory for LRU-evicted `ServeBlockCache` checkpoints (`--max-spill-bytes` caps disk usage) |
 | `--record-dir DIR` | unset | Optional private (`0700`) JSONL card-turn recording directory (`--record-max-bytes` caps per-file rotation) |
-| `-n MAX` | 16384 | Positive default reply budget for Chat Completions. Messages requires `max_tokens` in the request. |
+| `-n MAX` | 16384, at most half of `-c` | Positive default reply budget for Chat Completions. Messages requires `max_tokens` in the request. |
 
 An unkeyed server binds only to loopback by default. A private non-loopback address requires `--key-env` or `--allow-unauthenticated-non-loopback`; public routable bind addresses are refused. If you pass `--key-env`, startup requires a usable key in the named variable.
 
@@ -355,7 +357,7 @@ The engine reads the following `INK_*` environment variables at startup or durin
 
 | Variable | Default | Effect on serving and engine execution |
 |---|---|---|
-| `INK_CHUNK=N` | `4096` | Prefill batch chunk ceiling (multiple of 32 in `32..=4096`). Also bounds `decode_span_limit()` (`min(128, chunk, batch_cap / 2)`); serving requires `--lanes <= decode_span_limit()`. |
+| `INK_CHUNK=N` | tuning's `prefill_chunk` (`4096`; `2048` below 64 GB) | Prefill batch chunk ceiling (multiple of 32 in `32..=4096`). Also bounds `decode_span_limit()` (`min(128, chunk, batch_cap / 2)`); serving requires `--lanes <= decode_span_limit()`. |
 | `INK_NO_GRP_DEC=1` | unset (`0`) | Disables multi-query shared-KV decode grouping (`k_attn_grp_dec`), forcing `count = 1` solo decode groups (`k_attn_dec_solo`). |
 | `INK_NO_HGEMM=1` | unset | Disables the fp16-activation register-epilogue tensor GEMM path (`hgemm = false`). `inky serve` refuses to start when `hgemm` is disabled because batched decode requires it. |
 | `INK_NO_TENSOR=1` | unset | Disables Metal 4 `matmul2d` tensor GEMMs (`tensor = false`, `hgemm = false`), falling back to simdgroup matrices (`inky serve` requires `hgemm`). |

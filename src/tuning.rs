@@ -14,13 +14,22 @@ pub struct Tuning {
     pub kv_window_pct: u64,
     /// Default decode attention split-K target when `INK_SPLITS` is unset.
     pub decode_splits: usize,
+    /// Default `inky serve` context per lane (tokens) when `-c` is not passed.
+    pub default_ctx: usize,
+    /// Default prefill batch chunk (tokens) when `INK_CHUNK` is unset. The batch arena is about 0.4 MiB per token
+    /// and stays allocated under `serve`, so smaller-memory Macs trade some prefill speed for lanes.
+    pub prefill_chunk: usize,
 }
+
+pub const DEFAULT_CTX: usize = 65536;
+pub const MAX_PREFILL_CHUNK: usize = 4096;
 
 const FILES: &[&str] = &[
     include_str!("../tunings/m5-max-128gb.tuning"),
     include_str!("../tunings/m5-pro-64gb.tuning"),
     include_str!("../tunings/m3-ultra-192gb.tuning"),
     include_str!("../tunings/m3-ultra-512gb.tuning"),
+    include_str!("../tunings/m5-32gb.tuning"),
 ];
 
 /// Parse a tuning file: `key = value` lines, `#` comments. Refuses a file missing a key.
@@ -64,8 +73,28 @@ pub fn parse(text: &str) -> Result<Tuning, String> {
         }
         None => 8,
     };
+    let default_ctx = match kv.get("default_ctx") {
+        Some(v) => {
+            let ctx = v.parse::<usize>().map_err(|e| format!("default_ctx: {e}"))?;
+            if ctx == 0 || !ctx.is_multiple_of(64) || ctx > 262080 {
+                return Err(format!("default_ctx: expected a positive multiple of 64 up to 262080, got {ctx}"));
+            }
+            ctx
+        }
+        None => DEFAULT_CTX,
+    };
+    let prefill_chunk = match kv.get("prefill_chunk") {
+        Some(v) => {
+            let chunk = v.parse::<usize>().map_err(|e| format!("prefill_chunk: {e}"))?;
+            if !(32..=MAX_PREFILL_CHUNK).contains(&chunk) || !chunk.is_multiple_of(32) {
+                return Err(format!("prefill_chunk: expected a multiple of 32 in 32..=4096, got {chunk}"));
+            }
+            chunk
+        }
+        None => MAX_PREFILL_CHUNK,
+    };
     Ok(Tuning { name: get("name")?, chip: get("chip")?, memory_gb: num("memory_gb")? as u64, wired_limit_mb: num("wired_limit_mb")? as u64,
-                lane_margin_gib: num("lane_margin_gib")?, default_lanes, use_mpp, kv_window_pct, decode_splits })
+                lane_margin_gib: num("lane_margin_gib")?, default_lanes, use_mpp, kv_window_pct, decode_splits, default_ctx, prefill_chunk })
 }
 
 /// The tuning for a machine with this chip and memory, or the defaults for its memory.
@@ -75,14 +104,26 @@ pub fn select(chip: &str, memory_bytes: u64) -> Tuning {
         let Ok(t) = parse(f) else { continue };
         if t.chip == chip && t.memory_gb == gb { return t; }
     }
-    // defaults: leave max(8 GB, 10%) for macOS
+    // defaults: leave max(8 GB, 10%) for macOS. Below 64 GB the 16.3 GiB of weights leave little for lanes, so the
+    // lane margin, lane count, context and prefill chunk shrink with memory instead of refusing to start.
     let mb = memory_bytes / (1 << 20);
     let use_mpp = !chip.starts_with("Apple M1")
         && !chip.starts_with("Apple M2")
         && !chip.starts_with("Apple M3")
         && !chip.starts_with("Apple M4");
+    let small = gb < 64;
     Tuning { name: "default".into(), chip: chip.into(), memory_gb: gb, wired_limit_mb: mb.saturating_sub((mb / 10).max(8192)),
-             lane_margin_gib: 4.0, default_lanes: 64, use_mpp, kv_window_pct: 15, decode_splits: 8 }
+             lane_margin_gib: if small { (gb as f64 / 16.0).clamp(1.0, 4.0) } else { 4.0 },
+             default_lanes: if gb >= 96 { 64 } else if gb >= 48 { 32 } else { 4 },
+             use_mpp, kv_window_pct: 15, decode_splits: 8,
+             default_ctx: if small { 32768 } else { DEFAULT_CTX },
+             prefill_chunk: if small { 2048 } else { MAX_PREFILL_CHUNK } }
+}
+
+/// The tuning for the machine inky is running on.
+pub fn current() -> Tuning {
+    let (chip, mem) = this_machine();
+    select(&chip, mem)
 }
 
 /// This machine's chip name and memory, from sysctl.
@@ -172,6 +213,33 @@ mod tests {
         }
         let nine_gib = select("Unknown Mac", 9 << 30);
         assert_eq!(nine_gib.wired_limit_mb, 9216 - 8192);
+    }
+    #[test] fn selects_the_32gb_m5() {
+        let t = select("Apple M5", 32 << 30);
+        assert_eq!((t.name.as_str(), t.wired_limit_mb, t.default_lanes, t.default_ctx, t.prefill_chunk),
+                   ("m5-32gb", 26624, 4, 32768, 2048));
+        assert_eq!(t.lane_margin_gib, 2.0);
+        assert!(t.use_mpp);
+        // the 128 GB tuning keeps the full-size defaults
+        let m = select("Apple M5 Max", 128 << 30);
+        assert_eq!((m.default_ctx, m.prefill_chunk), (DEFAULT_CTX, MAX_PREFILL_CHUNK));
+    }
+    #[test] fn small_unmatched_macs_get_scaled_defaults() {
+        let t = select("Apple M9", 32 << 30);
+        assert_eq!(t.name, "default");
+        assert_eq!((t.default_lanes, t.default_ctx, t.prefill_chunk), (4, 32768, 2048));
+        assert_eq!(t.lane_margin_gib, 2.0);
+        let big = select("Apple M9", 128 << 30);
+        assert_eq!((big.default_lanes, big.default_ctx, big.prefill_chunk), (64, DEFAULT_CTX, MAX_PREFILL_CHUNK));
+        assert_eq!(big.lane_margin_gib, 4.0);
+    }
+    #[test] fn rejects_invalid_ctx_and_chunk() {
+        let base = "name = x\nchip = y\nmemory_gb = 64\nwired_limit_mb = 57344\nlane_margin_gib = 4\n";
+        for bad in ["default_ctx = 0", "default_ctx = 100", "default_ctx = 262144", "prefill_chunk = 16", "prefill_chunk = 100", "prefill_chunk = 8192"] {
+            assert!(parse(&format!("{base}{bad}\n")).is_err(), "{bad}");
+        }
+        let ok = parse(&format!("{base}default_ctx = 16384\nprefill_chunk = 1024\n")).unwrap();
+        assert_eq!((ok.default_ctx, ok.prefill_chunk), (16384, 1024));
     }
     #[test] fn refuses_a_missing_key() { assert!(parse("name = x\nchip = y\n").is_err()); }
 }

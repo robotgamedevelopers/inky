@@ -2,11 +2,16 @@
 
 use super::*;
 
-const MAX_PREFILL_CHUNK: usize = 4096;
+const MAX_PREFILL_CHUNK: usize = crate::tuning::MAX_PREFILL_CHUNK;
 
-pub(super) fn configured_prefill_chunk(value: Result<String, std::env::VarError>, context: usize) -> Result<usize, &'static str> {
+/// `INK_CHUNK` when set, otherwise the machine tuning's `default_chunk`, capped at the context.
+pub(super) fn configured_prefill_chunk(
+    value: Result<String, std::env::VarError>,
+    context: usize,
+    default_chunk: usize,
+) -> Result<usize, &'static str> {
     let chunk = match value {
-        Err(std::env::VarError::NotPresent) => Some(MAX_PREFILL_CHUNK),
+        Err(std::env::VarError::NotPresent) => Some(default_chunk),
         Ok(value) => value.parse::<usize>().ok(),
         Err(std::env::VarError::NotUnicode(_)) => None,
     };
@@ -218,7 +223,7 @@ impl PreparedModel {
 
 impl Engine {
     pub fn prefill_chunk_for(max_ctx: usize) -> Result<usize, String> {
-        configured_prefill_chunk(std::env::var("INK_CHUNK"), max_ctx).map_err(str::to_owned)
+        configured_prefill_chunk(std::env::var("INK_CHUNK"), max_ctx, crate::tuning::current().prefill_chunk).map_err(str::to_owned)
     }
 
     pub fn prepare_model(path: &str, max_ctx: usize) -> io::Result<PreparedModel> {
@@ -351,7 +356,7 @@ impl Engine {
 
 impl Engine {
     pub fn load(path: &str, max_ctx: usize) -> Engine {
-        let chunk = configured_prefill_chunk(std::env::var("INK_CHUNK"), max_ctx).unwrap_or_else(|err| {
+        let chunk = Self::prefill_chunk_for(max_ctx).unwrap_or_else(|err| {
             eprintln!("[inky] {err}");
             std::process::exit(2);
         });
