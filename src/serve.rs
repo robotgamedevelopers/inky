@@ -8239,6 +8239,15 @@ mod tests {
         assert_eq!(tail, b"body");
     }
 
+    /// A step is counted by the rows that survived the pool check (review finding: a mixed plan whose
+    /// prefill spans were all deferred under pool pressure ran, and was counted, as mixed).
+    #[test]
+    fn step_kind_counts_the_rows_that_ran() {
+        assert_eq!(StepKind::of_rows(2, 2), StepKind::Decode);
+        assert_eq!(StepKind::of_rows(0, 3), StepKind::Prefill);
+        assert_eq!(StepKind::of_rows(1, 3), StepKind::Mixed);
+    }
+
     #[test]
     fn health_body_reports_ok_active_lanes_and_inflight() {
         let (mut cx, _jrx) = admission_test_ctx_with(4, 2, Duration::from_secs(1), 4);
