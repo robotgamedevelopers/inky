@@ -34,6 +34,12 @@ pub mod libc {
     #[cfg(target_os = "linux")]
     pub const ELOOP: c_int = 40;
 
+    pub type uid_t = u32;
+
+    extern "C" {
+        pub fn geteuid() -> uid_t;
+    }
+
     #[cfg(target_os = "macos")]
     extern "C" {
         pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
@@ -46,6 +52,7 @@ pub mod engine {
 
 pub mod blocks;
 pub mod blockbook;
+pub mod ikv;
 pub mod prefix;
 pub mod spill;
 pub mod block_cache;

@@ -8,7 +8,7 @@ jar=$(cd "$(dirname "$TLA2TOOLS_JAR")" && pwd)/$(basename "$TLA2TOOLS_JAR")
 work=$(mktemp -d "${TMPDIR:-/tmp}/inky-serve-cache.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-cp "$root"/src/{blockbook,blocks,prefix,spill}.rs "$work/"
+cp "$root"/src/{blockbook,blocks,ikv,prefix,spill}.rs "$work/"
 cp -R "$root/src/spill" "$work/"
 cp "$root/src/serve/block_cache.rs" "$work/"
 cp -R "$root/src/serve/block_cache" "$work/"

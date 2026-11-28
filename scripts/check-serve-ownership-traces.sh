@@ -13,11 +13,13 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 orig_blocks=$work/blocks.rs.orig
 orig_book=$work/blockbook.rs.orig
+orig_ikv=$work/ikv.rs.orig
 orig_prefix=$work/prefix.rs.orig
 orig_spill=$work/spill.rs.orig
 orig_cache=$work/block_cache.rs.orig
 cp "$root/src/blocks.rs" "$orig_blocks"
 cp "$root/src/blockbook.rs" "$orig_book"
+cp "$root/src/ikv.rs" "$orig_ikv"
 cp "$root/src/prefix.rs" "$orig_prefix"
 cp "$root/src/spill.rs" "$orig_spill"
 cp "$root/src/serve/block_cache.rs" "$orig_cache"
@@ -26,6 +28,7 @@ stage_sources() {
     local dir=$1
     cp "$orig_blocks" "$dir/blocks.rs"
     cp "$orig_book" "$dir/blockbook.rs"
+    cp "$orig_ikv" "$dir/ikv.rs"
     cp "$orig_prefix" "$dir/prefix.rs"
     cp "$orig_spill" "$dir/spill.rs"
     cp -R "$root/src/spill" "$dir/spill"

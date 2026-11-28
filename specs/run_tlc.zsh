@@ -111,20 +111,20 @@ run_one() {
     fi
     local started elapsed rc
     local jvm_tmp="$output/$name-tmp"
-    mkdir -p "$jvm_tmp"
-    local tlc_te=""
-    if "$java" -Djava.io.tmpdir="$jvm_tmp" -cp "$jar" tlc2.TLC -h 2>&1 | grep -Fq -- '-noGenerateSpecTE'; then
-        tlc_te="-noGenerateSpecTE"
+    mkdir -p "$jvm_tmp" "$output/$name-states"
+    local te_arg=()
+    if "$java" "-Djava.io.tmpdir=$jvm_tmp" -cp "$jar" tlc2.TLC -h 2>&1 | grep -Fq -- '-noGenerateSpecTE'; then
+        te_arg=(-noGenerateSpecTE)
     fi
     started=$(now)
     if [[ $kind = simulation ]]; then
-        "$java" -Djava.io.tmpdir="$jvm_tmp" -XX:+UseParallelGC -Xmx4g -cp "$jar" tlc2.TLC $tlc_te \
+        "$java" "-Djava.io.tmpdir=$jvm_tmp" -XX:+UseParallelGC -Xmx4g -cp "$jar" tlc2.TLC ${te_arg[@]+"${te_arg[@]}"} \
             -workers 1 -metadir "$output/$name-states" -simulate num=256 -depth 128 -seed 431273 \
             -config "$root/$name.cfg" "$root/$module.tla" >"$log" 2>&1
         grep '^Progress: .*256 traces generated (trace length: mean=128,' "$log" > "$output/$name.result"
         return
     fi
-    if "$java" -Djava.io.tmpdir="$jvm_tmp" -XX:+UseParallelGC -Xmx4g -cp "$jar" tlc2.TLC $tlc_te \
+    if "$java" "-Djava.io.tmpdir=$jvm_tmp" -XX:+UseParallelGC -Xmx4g -cp "$jar" tlc2.TLC ${te_arg[@]+"${te_arg[@]}"} \
         -workers "$workers" -metadir "$output/$name-states" \
         -config "$specdir/$config.cfg" "$specdir/$module.tla" >"$log" 2>&1; then
         rc=0
@@ -348,6 +348,14 @@ check SparseTopkLayoutOverlap SparseTopk SketchLayoutDisjoint
 check SparseTopkDroppedAnchor SparseTopk AnchorsAndRecentPinned
 check SparseTopkDroppedRecent SparseTopk AnchorsAndRecentPinned
 check SparseTopkUnsorted SparseTopk SelectedSortedUnique
+check KvStitch3 KvStitch
+check KvStitch4 KvStitch
+check KvStitchCrossNs KvStitch NamespaceIsolated
+check KvStitchDanglingEvict KvStitch StitchedSlotLive
+check KvStitchShortHeal KvStitch HealingWindowCovered
+check KvStitchShortLeftHeal KvStitch HealingWindowCovered
+check KvStitchContaminate KvStitch ExactCacheUncontaminated
+check KvStitchNoQuarantine KvStitch QuarantinedIkvDisabled
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then

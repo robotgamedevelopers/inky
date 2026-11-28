@@ -120,7 +120,7 @@ pub struct PreparedModel {
     output: QW,
     output_norm: u32,
     output_res_query: u32,
-    n_vocab: usize,
+    pub(crate) n_vocab: usize,
     eps: f32,
     log_alpha: f32,
     log_floor: f32,
