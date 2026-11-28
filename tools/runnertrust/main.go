@@ -1,16 +1,16 @@
 // Command runnertrust fails when a GitHub Actions job that may run on a self-hosted runner can be started by a
 // trigger that runs unreviewed code (roadmap t-au-runner-trust, audit U2/U3).
 //
-// A job counts as GitHub-hosted only when every runs-on label is a GitHub-hosted image name (ubuntu-*, macos-*,
-// windows-*). Anything else counts as self-hosted: the self-hosted label, inky's fleet and M5 labels, a runner group,
-// a ${{ }} expression, and a reusable workflow from another repository. A workflow with such a job may be triggered
-// only by schedule, workflow_dispatch, or push restricted to branches: [main]. GitHub runs scheduled and pushed-to-
-// main workflows from the default branch, so their content has been reviewed and merged, and workflow_dispatch needs
-// write access. Job-level if: conditions are never credited: on pull_request the workflow file comes from the pull
+// A job counts as GitHub-hosted only when runs-on is exactly one standard GitHub-hosted image label (hostedImages).
+// Anything else counts as self-hosted: the self-hosted label, inky's fleet and M5 labels, several labels, a runner
+// group, a ${{ }} expression, and a reusable workflow from another repository. A workflow with such a job may be
+// triggered only by schedule, workflow_dispatch, or push restricted to branches: [main]. GitHub runs scheduled and
+// pushed-to-main workflows from the default branch, so their content has been reviewed and merged, and
+// workflow_dispatch needs write access. Job-level if: conditions are never credited: on pull_request the workflow file comes from the pull
 // request, so its author controls them.
 //
-// Usage: runnertrust [-want-violation] PATH... where each PATH is a workflow file or a directory of *.yml and *.yaml
-// workflows. Exit 0 when every workflow passes, 1 on any violation or unreadable workflow, 2 on a usage error.
+// Usage: runnertrust [-want-violation] DIR... where each DIR is a .github/workflows directory, holding only *.yml and
+// *.yaml workflows. Exit 0 when every workflow passes, 1 on any violation or unreadable workflow, 2 on a usage error.
 // With -want-violation (the negative control) the result inverts: exit 0 only when a trigger-rule violation is found.
 package main
 
@@ -27,7 +27,23 @@ import (
 // trustedEvents run only reviewed code or need a trusted actor. push is trusted only with branches: [main].
 var trustedEvents = map[string]bool{"schedule": true, "workflow_dispatch": true, "push": true}
 
-var hostedLabel = regexp.MustCompile(`^(ubuntu|macos|windows)-[0-9a-z][0-9a-z.\-]*$`)
+// hostedImages are the standard GitHub-hosted runner labels (docs.github.com, "Choose the runner for a job",
+// read 2026-11-28). A label that is not listed counts as self-hosted: a self-hosted runner can carry any label,
+// even without the self-hosted label (--no-default-labels), and runs-on with several labels picks a runner that
+// has all of them, so only a single listed label proves a GitHub-hosted runner. Larger runners are not listed
+// because no workflow here uses one; add their exact names if one ever does.
+var hostedImages = map[string]bool{
+	"ubuntu-slim": true, "ubuntu-latest": true, "ubuntu-26.04": true, "ubuntu-24.04": true, "ubuntu-22.04": true,
+	"ubuntu-26.04-arm": true, "ubuntu-24.04-arm": true, "ubuntu-22.04-arm": true,
+	"windows-latest": true, "windows-2025": true, "windows-2025-vs2026": true, "windows-2022": true,
+	"windows-11-arm": true, "windows-11-vs2026-arm": true,
+	"macos-latest": true, "macos-15": true, "macos-26": true, "macos-15-intel": true, "macos-26-intel": true,
+	"xcode-27": true,
+}
+
+// localReusable is the only form of a local reusable workflow call GitHub accepts: a file at the top level of
+// .github/workflows, with no ref.
+var localReusable = regexp.MustCompile(`^\./\.github/workflows/([A-Za-z0-9_-][A-Za-z0-9_.-]*\.(yml|yaml))$`)
 
 type workflowFile struct {
 	name string
@@ -107,26 +123,46 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// readWorkflows reads a .github/workflows directory and refuses anything in it that is not a plain workflow file:
+// a workflow whose extension differs only in case is read, not skipped; a symlink (the directory, its parent, or an
+// entry) is refused, so the check never reads outside the tree; and a subdirectory or any other file is refused.
+// GitHub loads only top-level .yml and .yaml files, so a subdirectory or stray file is not itself a way in today,
+// but refusing it keeps this check from depending on that.
 func readWorkflows(path string) ([]workflowFile, error) {
-	st, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	paths := []string{path}
-	if st.IsDir() {
-		paths = nil
-		entries, err := os.ReadDir(path)
+	for _, p := range []string{path, filepath.Dir(path)} {
+		st, err := os.Lstat(p)
 		if err != nil {
 			return nil, err
 		}
-		for _, e := range entries {
-			if ext := filepath.Ext(e.Name()); !e.IsDir() && (ext == ".yml" || ext == ".yaml") {
-				paths = append(paths, filepath.Join(path, e.Name()))
-			}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%s is a symlink", p)
 		}
-		if len(paths) == 0 {
-			return nil, fmt.Errorf("%s: no *.yml or *.yaml workflow files", path)
+	}
+	if st, err := os.Lstat(path); err != nil || !st.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory of workflows", path)
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, e := range entries {
+		full := filepath.Join(path, e.Name())
+		ext := strings.ToLower(filepath.Ext(e.Name()))
+		switch {
+		case e.Type()&os.ModeSymlink != 0:
+			return nil, fmt.Errorf("%s is a symlink", full)
+		case e.IsDir():
+			return nil, fmt.Errorf("%s is a subdirectory; the workflows directory may hold only workflow files", full)
+		case !e.Type().IsRegular():
+			return nil, fmt.Errorf("%s is not a regular file", full)
+		case ext != ".yml" && ext != ".yaml":
+			return nil, fmt.Errorf("%s is not a .yml or .yaml workflow; the workflows directory may hold only workflow files", full)
 		}
+		paths = append(paths, full)
+	}
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("%s: no *.yml or *.yaml workflow files", path)
 	}
 	var out []workflowFile
 	for _, p := range paths {
@@ -183,7 +219,7 @@ func jobHosted(j job, byBase map[string]*workflow, seen map[string]bool) (bool, 
 	if j.uses == "" {
 		return j.hosted, j.why
 	}
-	callee, ok := byBase[filepath.Base(j.uses)]
+	callee, ok := byBase[j.uses]
 	if !ok {
 		return false, fmt.Sprintf("calls %s, which is not among the checked workflows", j.uses)
 	}
@@ -251,10 +287,16 @@ func parseWorkflow(f workflowFile) (*workflow, error) {
 		j := job{id: id}
 		ro, uses := jn.get("runs-on"), jn.get("uses")
 		switch {
+		case ro != nil && uses != nil:
+			return nil, fmt.Errorf("%s: job %q has both runs-on and uses", f.name, id)
 		case ro != nil:
 			j.hosted, j.runsOn, j.why = classifyRunsOn(ro)
 		case uses != nil && uses.kind == scalarNode && strings.HasPrefix(uses.value, "./"):
-			j.uses = uses.value
+			m := localReusable.FindStringSubmatch(uses.value)
+			if m == nil {
+				return nil, fmt.Errorf("%s: job %q calls %q; a local reusable workflow must be ./.github/workflows/<name>.yml", f.name, id, uses.value)
+			}
+			j.uses = m[1]
 		case uses != nil && uses.kind == scalarNode:
 			j.why = fmt.Sprintf("calls the reusable workflow %s from another repository, which may pick any runner", uses.value)
 		default:
@@ -309,7 +351,7 @@ func classifyRunsOn(n *node) (hosted bool, desc, why string) {
 		if strings.Contains(n.value, "${{") {
 			return false, desc, fmt.Sprintf("runs on the expression %q, which cannot be shown to be GitHub-hosted", n.value)
 		}
-		if hostedLabel.MatchString(n.value) {
+		if hostedImages[n.value] {
 			return true, desc, ""
 		}
 		return false, desc, fmt.Sprintf("runs on %q, not a GitHub-hosted image", n.value)
@@ -323,9 +365,12 @@ func classifyRunsOn(n *node) (hosted bool, desc, why string) {
 			return false, desc, "has an empty runs-on"
 		}
 		for _, it := range n.items {
-			if it.kind != scalarNode || strings.Contains(it.value, "${{") || !hostedLabel.MatchString(it.value) {
+			if it.kind != scalarNode || !hostedImages[it.value] {
 				return false, desc, fmt.Sprintf("runs on %s (self-hosted or not provably GitHub-hosted)", desc)
 			}
+		}
+		if len(n.items) != 1 {
+			return false, desc, fmt.Sprintf("runs on %s; several labels select a runner that has all of them, which counts as self-hosted", desc)
 		}
 		return true, desc, ""
 	case mapNode:

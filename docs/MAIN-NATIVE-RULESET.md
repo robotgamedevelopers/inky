@@ -37,7 +37,7 @@ selected workflows `robotgamedevelopers/inky/.github/workflows/nightly.yml@refs/
 all external contributors** set under **Settings → Actions → General**.
 
 Confirm the active rules using `gh api repos/robotgamedevelopers/inky/rules/branches/main`.
-Verify a current pull request can merge after both checks pass and an
+Verify a current pull request can merge after all three checks (`unit`, `smoke`, `runner-trust`) pass and an
 out-of-date pull request needs a branch update. A change to the jobs in
 `ci.yml` needs the same change to the required contexts here, in the live
 ruleset, and in `REQUIRED_JOBS`.

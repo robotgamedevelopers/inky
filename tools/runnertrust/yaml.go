@@ -8,6 +8,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 type kind int
@@ -26,6 +27,16 @@ type node struct {
 	keys  []string
 	vals  map[string]*node
 	line  int
+}
+
+// hasKeyFold reports whether the mapping has key in any letter case.
+func (n *node) hasKeyFold(key string) bool {
+	for _, k := range n.keys {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *node) get(key string) *node {
@@ -52,6 +63,9 @@ func (p *parser) fail(line int, format string, a ...any) {
 // parseYAML reads one YAML document whose root is a mapping.
 func parseYAML(file string, data []byte) (root *node, err error) {
 	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if err := checkCharacters(file, text); err != nil {
+		return nil, err
+	}
 	p := &parser{file: file, lines: strings.Split(text, "\n")}
 	defer func() {
 		if r := recover(); r != nil {
@@ -82,6 +96,36 @@ func parseYAML(file string, data []byte) (root *node, err error) {
 		p.fail(idx, "unexpected content after the document root (a second document or a mis-indented line)")
 	}
 	return root, nil
+}
+
+// checkCharacters refuses every character that some YAML parser reads as a line break, or that YAML does not allow
+// in a stream, once CRLF has been folded to LF: a bare CR, NEL, LS and PS (line breaks in YAML 1.1, which GitHub's
+// parser may follow), NUL and the other C0 and C1 controls except tab and LF, DEL, a byte order mark, and invalid
+// UTF-8. A line break this reader missed could hide a trigger inside what it reads as a comment.
+func checkCharacters(file, text string) error {
+	line := 1
+	for i, r := range text {
+		bad := ""
+		switch {
+		case r == '\n':
+			line++
+		case r == '\t':
+		case r == utf8.RuneError && !strings.HasPrefix(text[i:], "\uFFFD"):
+			bad = "invalid UTF-8"
+		case r == '\r':
+			bad = "a carriage return that is not part of CRLF"
+		case r == '\u0085', r == '\u2028', r == '\u2029':
+			bad = fmt.Sprintf("the line break U+%04X", r)
+		case r == '\uFEFF':
+			bad = "a byte order mark"
+		case r < 0x20, r >= 0x7F && r <= 0x9F:
+			bad = fmt.Sprintf("the control character U+%04X", r)
+		}
+		if bad != "" {
+			return &parseError{fmt.Sprintf("%s:%d: %s is not allowed in a workflow", file, line, bad)}
+		}
+	}
+	return nil
 }
 
 func isBlank(s string) bool { return strings.TrimLeft(s, " \t") == "" }
@@ -145,8 +189,8 @@ func (p *parser) parseMap(col int) *node {
 		if key == "<<" {
 			p.fail(idx, "merge keys are not supported")
 		}
-		if _, dup := m.vals[key]; dup {
-			p.fail(idx, "duplicate key %q", key)
+		if m.hasKeyFold(key) {
+			p.fail(idx, "duplicate key %q (keys are compared ignoring case)", key)
 		}
 		p.i = idx + 1
 		m.keys = append(m.keys, key)
@@ -302,8 +346,11 @@ func (p *parser) quoted(idx int, text string) (value, rest string) {
 				b.WriteByte('\n')
 			case 't':
 				b.WriteByte('\t')
-			default:
+			case '\\', '"', '/':
 				b.WriteByte(text[i])
+			default:
+				// YAML gives \a, \e, \x, \u, \N, \_ and the rest other meanings; refuse them rather than misread them.
+				p.fail(idx, "the escape \\%c is not supported", text[i])
 			}
 		case q == '"' && c == '"':
 			return b.String(), text[i+1:]
@@ -389,8 +436,8 @@ func (p *parser) flow(idx int, s string, closer byte) (*node, string) {
 				p.fail(idx, "expected ':' in a flow mapping")
 			}
 			val, r2 := scalar(r[1:])
-			if _, dup := n.vals[v]; dup {
-				p.fail(idx, "duplicate key %q", v)
+			if n.hasKeyFold(v) {
+				p.fail(idx, "duplicate key %q (keys are compared ignoring case)", v)
 			}
 			n.keys = append(n.keys, v)
 			n.vals[v] = &node{kind: scalarNode, value: val, line: idx + 1}
