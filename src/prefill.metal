@@ -1647,7 +1647,8 @@ inline void dec_wring(threadgroup half * sa, device const uchar * wr, uint wtype
         if (on) {
             for (uint j = 0; j < KG && k0 + j * DEC_K < K; j++) {
                 auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa + (g * KG + j) * DEC_M * DEC_K, dextents<int32_t, 2>(DEC_K, DEC_M));
-                mm.run(tX.slice(k0 + j * DEC_K, 0), tA, cT);
+                auto sx = tX.slice(k0 + j * DEC_K, 0);
+                mm.run(sx, tA, cT);
             }
         }
         if (more) for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa + ((g ^ 1) * KG + kg) * DEC_M * DEC_K + widx))[i] = wv[i];
