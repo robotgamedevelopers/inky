@@ -2882,6 +2882,12 @@ impl ServeBlockCache {
             }
         }
 
+        // Note from Emma Gemini's re-read: under pure GPU-pool pressure a held reply head
+        // (`heads > 0`) frees no slot, because the live lane's BlockTable still pins its blocks,
+        // so a stalled lane's head aging to the LRU tail is a weak victim next to a non-held
+        // start. `can_free_any` below already skips it here; host-RAM eviction
+        // (`enforce_retained_host_budget`) and `evict_one_lru_start_inner` still take it. Worth
+        // knowing if anyone tunes GPU eviction victim selection.
         let mut cands: Vec<(SealedId, u64, usize)> = self
             .starts
             .iter()
