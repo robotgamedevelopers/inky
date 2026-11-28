@@ -93,16 +93,66 @@ impl Sampler {
         allow: F,
     ) -> Result<u32, &'static str> {
         let total = self.prepare_row_filtered(logits, ban, softcap, allow)?;
-        if self.temp < 1e-5 { return Ok(self.cand[0].1); }
+        Ok(self.draw_cand(total))
+    }
+
+    /// Whether a row can be sampled from the GPU's exact top-[`TOPK_CAND`] list
+    /// ([`Self::sample_next_from_topk`]) instead of a serial scan of the whole vocabulary.
+    pub fn uses_gpu_topk(&self) -> bool {
+        !self.uses_gpu_gumbel() && (1..TOPK_CAND).contains(&self.top_k) && self.temp.is_finite()
+    }
+
+    /// The same draw as [`Self::sample_next_with_ban_and_softcap`] on a row of `n_logits` logits, given
+    /// only `top`: that row's first `min(n_logits, TOPK_CAND)` entries in [`cmp_cand`] order (as
+    /// `k_topk_cand2` writes them) and whether any logit was non-finite. Needs `top_k < TOPK_CAND`; the one
+    /// spare entry stands in for a banned token. `Ok(None)` (no RNG draw) when the list cannot decide the
+    /// raw first-index argmax the CPU path uses, which needs a run of exactly equal maxima (`+0.0`/`-0.0`)
+    /// longer than the list; the caller then scans the row with the CPU path.
+    pub fn sample_next_from_topk(
+        &mut self,
+        top: &[(f32, u32)],
+        n_logits: usize,
+        nonfinite: bool,
+        ban: Option<u32>,
+        softcap: f32,
+    ) -> Result<Option<u32>, &'static str> {
+        assert!(self.top_k > 0 && self.top_k < TOPK_CAND, "top-k list needs 0 < top_k < {TOPK_CAND}");
+        if n_logits == 0 { return Err("model returned no logits"); }
+        if !self.temp.is_finite() { return Err("invalid sampling temperature"); }
+        if nonfinite { return Err("model returned non-finite logits"); }
+        if top.len() != n_logits.min(TOPK_CAND) || !top.windows(2).all(|w| cmp_cand(&w[0], &w[1]).is_lt()) {
+            return Err("GPU top-k candidate list is malformed");
+        }
+        let Some(&(best_val, _)) = top.iter().find(|c| Some(c.1) != ban) else {
+            return Err("no sampling candidates");
+        };
+        // First index of the numeric maximum, as the CPU scan's strict `>` finds it.
+        let best_tok = top.iter().filter(|c| Some(c.1) != ban && c.0 == best_val).map(|c| c.1).min();
+        let Some(best_tok) = best_tok else { return Err("no sampling candidates") };
+        let unseen = n_logits > top.len() && top.last().is_some_and(|c| c.0 == best_val);
+        self.cand.clear();
+        let Some(raw_cut) = self.raw_cut(best_val, softcap)? else {
+            if unseen { return Ok(None); }
+            self.cand.push((1.0, best_tok));
+            return Ok(Some(best_tok));
+        };
+        self.cand.extend(top.iter().filter(|c| Some(c.1) != ban && c.0 >= raw_cut));
+        if self.cand.is_empty() && unseen { return Ok(None); }
+        let total = self.finish_row(best_val, best_tok, softcap)?;
+        Ok(Some(self.draw_cand(total)))
+    }
+
+    fn draw_cand(&mut self, total: f32) -> u32 {
+        if self.temp < 1e-5 { return self.cand[0].1; }
         let mut r = self.next_f32() * total;
         let mut last = self.cand[0].1;
         for &(mass, token) in &self.cand {
             if mass == 0.0 { continue; }
             last = token;
             r -= mass;
-            if r <= 0.0 { return Ok(token); }
+            if r <= 0.0 { return token; }
         }
-        Ok(last)
+        last
     }
 
     /// Fill `cand` with the masses used for a draw and return their total after the top-p cut.
@@ -131,17 +181,28 @@ impl Sampler {
         }
         let Some((best_val, best_tok)) = best else { return Err("no sampling candidates") };
         self.cand.clear();
-        if self.temp < 1e-5 {
+        let Some(raw_cut) = self.raw_cut(best_val, softcap)? else {
             self.cand.push((1.0, best_tok));
             return Ok(1.0);
+        };
+        for (i, &x) in logits.iter().enumerate() {
+            let tok = i as u32;
+            if Some(tok) != ban && x >= raw_cut && (tok == best_tok || allow(tok)) {
+                self.cand.push((x, tok));
+            }
         }
+        self.finish_row(best_val, best_tok, softcap)
+    }
+
+    /// The raw-logit cutoff below the row maximum `best_val`, or `None` for a greedy (near-zero) temperature.
+    fn raw_cut(&self, best_val: f32, softcap: f32) -> Result<Option<f32>, &'static str> {
+        if self.temp < 1e-5 { return Ok(None); }
         if !softcap.is_finite() || !self.top_p.is_finite() {
             return Err("invalid sampling parameters");
         }
         let c = softcap;
         let t = self.temp;
-        let capped = |x: f32| if c > 0.0 { c * (x / c).tanh() } else { x };
-        let max_cap = capped(best_val);
+        let max_cap = if c > 0.0 { c * (best_val / c).tanh() } else { best_val };
         let scaled_max = max_cap / t;
         // Monotonic raw-logit cutoff: tokens >30 nats below max carry < e^-30 (< f32::EPSILON) weight.
         let raw_cut = if scaled_max.is_finite() {
@@ -157,12 +218,16 @@ impl Sampler {
         } else {
             f32::NEG_INFINITY
         };
-        for (i, &x) in logits.iter().enumerate() {
-            let tok = i as u32;
-            if Some(tok) != ban && x >= raw_cut && (tok == best_tok || allow(tok)) {
-                self.cand.push((x, tok));
-            }
-        }
+        Ok(Some(raw_cut))
+    }
+
+    /// From the raw candidates above the cutoff in `cand` (any order): top-k, softmax, top-p.
+    fn finish_row(&mut self, best_val: f32, best_tok: u32, softcap: f32) -> Result<f32, &'static str> {
+        let c = softcap;
+        let t = self.temp;
+        let capped = |x: f32| if c > 0.0 { c * (x / c).tanh() } else { x };
+        let max_cap = capped(best_val);
+        let scaled_max = max_cap / t;
         if self.cand.is_empty() {
             self.cand.push((best_val, best_tok));
         }
@@ -281,6 +346,35 @@ impl Sampler {
 
 /// Mixed into the request seed once, for the draft sampler only.
 pub const DRAFT_SEED_MIX: u64 = 0x85ebca6b;
+
+/// Entries in a GPU top-k candidate row (`TK_C` in `k_topk_cand1`/`k_topk_cand2`): `top_k <= 64` plus one
+/// for a banned token.
+pub const TOPK_CAND: usize = 65;
+
+/// What `k_topk_cand2` must write for `row`: the finite logits in `cmp_cand` order, first `TOPK_CAND` of
+/// them, and whether any logit was non-finite (`metal_topk_candidates_match_cpu_reference` checks the GPU).
+#[cfg(test)]
+pub(crate) fn topk_reference(row: &[f32]) -> (bool, Vec<(f32, u32)>) {
+    let mut all: Vec<(f32, u32)> =
+        row.iter().enumerate().filter(|(_, x)| x.is_finite()).map(|(i, &x)| (x, i as u32)).collect();
+    let bad = all.len() < row.len();
+    all.sort_by(cmp_cand);
+    all.truncate(TOPK_CAND);
+    (bad, all)
+}
+
+/// Decode a `k_topk_cand2` row (`[bad, (key, id) x TOPK_CAND]`) into `(nonfinite, entries)`, dropping the
+/// empty tail. The key is the logit's bits mapped so unsigned order is `f32::total_cmp`.
+pub fn decode_topk_row(row: &[u32]) -> (bool, Vec<(f32, u32)>) {
+    assert!(row.len() > 2 * TOPK_CAND, "top-k row has {} words", row.len());
+    let mut out = Vec::with_capacity(TOPK_CAND);
+    for e in row[1..1 + 2 * TOPK_CAND].chunks_exact(2) {
+        if e[0] == 0 { break; }
+        let bits = if e[0] & 0x8000_0000 != 0 { e[0] ^ 0x8000_0000 } else { !e[0] };
+        out.push((f32::from_bits(bits), e[1]));
+    }
+    (row[0] != 0, out)
+}
 
 struct Mass { token: u32, p: f32, q: f32 }
 #[inline]
@@ -668,6 +762,123 @@ mod tests {
             assert_eq!(got_tok, want_tok, "row {row_idx} sampled token mismatch");
             assert_eq!(sampler.state, ref_state, "row {row_idx} RNG state mismatch");
         }
+    }
+
+    #[test]
+    fn topk_list_sampling_matches_full_row_cpu_sampling_draw_for_draw() {
+        let mut rng = 0x7A11_5EED_0000_0001u64;
+        let mut next = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let vocabs = [1usize, 2, 3, 40, 64, 65, 66, 130, 1000];
+        let (mut sampled, mut fallbacks) = (0usize, 0usize);
+        for row_idx in 0..6000usize {
+            let n = vocabs[row_idx % vocabs.len()];
+            let style = (row_idx / vocabs.len()) % 4;
+            let row: Vec<f32> = (0..n)
+                .map(|i| {
+                    let u = next();
+                    match style {
+                        // Exact ties across the top-k and top-p boundaries, +0.0 against -0.0.
+                        0 => [0.0, -0.0, 0.0, -0.0, 3.0, 3.0, 1.5, -2.0][(u % 8) as usize],
+                        1 => (((u & 0xFFFF) as f32) / 2048.0) - 16.0 + ((i % 7) as f32) * 0.25,
+                        // One spike far above a flat floor (the 30-nat cut leaves fewer than k candidates).
+                        2 => if u % 97 == 0 { 80.0 } else { -40.0 + (u % 3) as f32 },
+                        _ => if u % 13 == 0 { f32::MIN } else { ((u % 5) as f32) * 7.5 },
+                    }
+                })
+                .collect();
+            let top_k = [1usize, 2, 7, 16, 63, 64][row_idx % 6];
+            let top_p = [0.5f32, 0.9, 0.95, 1.0][(row_idx / 6) % 4];
+            let temp = [0.0f32, 1e-6, 0.7, 1.1, 1e-5][(row_idx / 24) % 5];
+            let softcap = [0.0f32, 20.0, 30.0][row_idx % 3];
+            let ban = match row_idx % 5 {
+                0 => None,
+                1 => row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32),
+                _ => Some((next() % (n as u64 + 3)) as u32),
+            };
+            let seed = 0xABCD_0000 + row_idx as u64;
+            let mut cpu = Sampler::new(temp, top_k, top_p, softcap, seed);
+            let mut gpu = Sampler::new(temp, top_k, top_p, softcap, seed);
+            assert!(gpu.uses_gpu_topk());
+            let (bad, top) = topk_reference(&row);
+            let want = cpu.sample_next_with_ban_and_softcap(&row, ban, softcap);
+            match gpu.sample_next_from_topk(&top, n, bad, ban, softcap) {
+                Ok(Some(tok)) => {
+                    sampled += 1;
+                    assert_eq!(Ok(tok), want, "row {row_idx} n={n} k={top_k} p={top_p} t={temp} ban={ban:?}");
+                }
+                Ok(None) => {
+                    fallbacks += 1;
+                    assert_eq!(gpu.state, seed ^ 0x9E37_79B9_7F4A_7C15, "row {row_idx}: fallback drew");
+                    assert_eq!(gpu.sample_next_with_ban_and_softcap(&row, ban, softcap), want, "row {row_idx}");
+                }
+                Err(e) => assert_eq!(Err(e), want, "row {row_idx} error"),
+            }
+            assert_eq!(gpu.state, cpu.state, "row {row_idx} RNG state");
+            assert_eq!(gpu.next_f32().to_bits(), cpu.next_f32().to_bits(), "row {row_idx} next draw");
+        }
+        assert!(sampled > 5000, "only {sampled} rows sampled from the list ({fallbacks} fallbacks)");
+
+        // Non-finite logits fail exactly as the full scan does, before any draw.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut row = vec![1.0f32; 200];
+            row[150] = bad;
+            let (nf, top) = topk_reference(&row);
+            assert!(nf && top.len() == TOPK_CAND);
+            let mut s = Sampler::new(0.8, 64, 0.95, 30.0, 9);
+            let before = s.state;
+            assert_eq!(s.sample_next_from_topk(&top, 200, nf, None, 30.0), Err("model returned non-finite logits"));
+            assert_eq!(s.sample_next_with_ban_and_softcap(&row, None, 30.0), Err("model returned non-finite logits"));
+            assert_eq!(s.state, before);
+        }
+
+        // Greedy over a run of exact maxima longer than the list: -0.0 at token 0 is the CPU's first
+        // argmax but sorts after every +0.0, so the list cannot decide it and must hand back the row.
+        let mut row = vec![0.0f32; 100];
+        row[0] = -0.0;
+        let (nf, top) = topk_reference(&row);
+        let mut s = Sampler::new(0.0, 64, 0.95, 30.0, 9);
+        assert_eq!(s.sample_next_from_topk(&top, 100, nf, None, 30.0), Ok(None));
+        assert_eq!(s.sample_next_with_ban_and_softcap(&row, None, 30.0), Ok(0));
+        // Same row sampled: the top-k support is the first 64 by total order, which the list holds.
+        let mut a = Sampler::new(1.0, 64, 0.95, 30.0, 9);
+        let mut b = Sampler::new(1.0, 64, 0.95, 30.0, 9);
+        assert_eq!(a.sample_next_from_topk(&top, 100, nf, None, 30.0).unwrap(), b.sample_next(&row).ok());
+
+        // A truncated or reordered list fails the request loudly.
+        let mut s = Sampler::new(1.0, 64, 0.95, 30.0, 9);
+        let (_, mut top) = topk_reference(&(0..100).map(|i| i as f32).collect::<Vec<_>>());
+        top.swap(0, 1);
+        assert_eq!(s.sample_next_from_topk(&top, 100, false, None, 30.0), Err("GPU top-k candidate list is malformed"));
+        assert_eq!(s.sample_next_from_topk(&top[..10], 100, false, None, 30.0), Err("GPU top-k candidate list is malformed"));
+        assert!(!Sampler::new(1.0, 0, 0.95, 30.0, 9).uses_gpu_topk());
+        assert!(!Sampler::new(1.0, 65, 0.95, 30.0, 9).uses_gpu_topk());
+        assert!(!Sampler::new(1.0, 0, 1.0, 30.0, 9).uses_gpu_topk());
+    }
+
+    #[test]
+    fn decode_topk_row_inverts_the_kernel_key() {
+        let key = |x: f32| { let b = x.to_bits(); if b & 0x8000_0000 != 0 { !b } else { b | 0x8000_0000 } };
+        let vals = [3.5f32, 0.0, -0.0, -1.0, f32::MIN, f32::MAX, f32::from_bits(1), -f32::from_bits(1)];
+        let mut row = vec![0u32; 1 + 2 * TOPK_CAND];
+        row[0] = 1;
+        for (j, v) in vals.iter().enumerate() {
+            row[1 + 2 * j] = key(*v);
+            row[2 + 2 * j] = j as u32 + 10;
+        }
+        let (bad, got) = decode_topk_row(&row);
+        assert!(bad);
+        assert_eq!(got.len(), vals.len());
+        for (j, (g, v)) in got.iter().zip(vals).enumerate() {
+            assert_eq!((g.0.to_bits(), g.1), (v.to_bits(), j as u32 + 10));
+        }
+        // Unsigned key order is total_cmp order.
+        for a in vals { for b in vals { assert_eq!(key(a).cmp(&key(b)), a.total_cmp(&b), "{a} vs {b}"); } }
     }
 
     #[test]

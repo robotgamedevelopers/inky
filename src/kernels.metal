@@ -1357,6 +1357,93 @@ kernel void k_gumbel(device float * A [[buffer(2)]], constant SampArgs & a [[buf
     A[a.logits_off + i] = x - a.temp * precise::log(-precise::log(u));
 }
 
+// Exact top-TK_C candidates of one raw logits row for the CPU top-k/top-p sampler (top_k <= 64, plus one
+// slot for a banned token). Order is the CPU's `cmp_cand`: f32::total_cmp descending, then token id
+// ascending. tk_key maps f32 bits to a uint whose unsigned order is total_cmp; non-finite logits set the
+// row's bad word and become the empty entry (key 0, id ~0), which no finite logit can equal.
+// Integer-only, so fast-math cannot change the selection. Row words: [bad, (key, id) x TK_C] at TK_ROW
+// stride. Stage 1: grid (nchunks, 1, 1) x 256 threads, 8 logits per thread, one row of partials per
+// chunk. Stage 2: one TG of 32 * ceil(nchunks / 32) threads merges each chunk's sorted list.
+constant uint TK_C = 65;
+constant uint TK_ROW = 132;
+struct TopkCandArgs { uint logits_off, n, nchunks, part_off, out_off, pad0, pad1, pad2; };
+inline uint tk_key(float x) {
+    const uint b = as_type<uint>(x);
+    if ((b & 0x7f800000u) == 0x7f800000u) return 0u;
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+inline bool tk_better(uint k1, uint i1, uint k2, uint i2) { return k1 > k2 || (k1 == k2 && i1 < i2); }
+// One selection round: every thread offers its head; all threads return the TG winner. `sk`/`si` are
+// double-buffered by round parity so one barrier per round suffices.
+inline void tk_round(thread uint & k, thread uint & i, threadgroup uint * sk, threadgroup uint * si,
+                     uint nsg, ushort sg, ushort lane) {
+    for (ushort d = 16; d > 0; d >>= 1) {
+        const uint ok = simd_shuffle_xor(k, d), oi = simd_shuffle_xor(i, d);
+        if (tk_better(ok, oi, k, i)) { k = ok; i = oi; }
+    }
+    if (lane == 0) { sk[sg] = k; si[sg] = i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    k = sk[0]; i = si[0];
+    for (uint s = 1; s < nsg; s++) if (tk_better(sk[s], si[s], k, i)) { k = sk[s]; i = si[s]; }
+}
+
+kernel void k_topk_cand1(device float * A [[buffer(2)]], constant TopkCandArgs & a [[buffer(5)]],
+                         uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint sk[2][8], si[2][8], sbad[8];
+    uint hk[8], hi[8];
+    bool bad = false;
+    for (uint j = 0; j < 8; j++) {
+        const uint t = tg * 2048u + j * 256u + tid;
+        const uint key = t < a.n ? tk_key(A[a.logits_off + t]) : 0u;
+        bad = bad || (t < a.n && key == 0u);
+        hk[j] = key; hi[j] = key != 0u ? t : 0xffffffffu;
+    }
+    // Sort the thread's 8 entries best-first (fixed indices keep them in registers).
+    for (uint x = 1; x < 8; x++)
+        for (uint y = x; y > 0; y--)
+            if (tk_better(hk[y], hi[y], hk[y - 1], hi[y - 1])) {
+                const uint tk = hk[y]; hk[y] = hk[y - 1]; hk[y - 1] = tk;
+                const uint ti = hi[y]; hi[y] = hi[y - 1]; hi[y - 1] = ti;
+            }
+    const bool sb = simd_any(bad);
+    if (lane == 0) sbad[sg] = sb ? 1u : 0u;
+    device uint * P = (device uint *) A + a.part_off + tg * TK_ROW;
+    for (uint r = 0; r < TK_C; r++) {
+        uint k = hk[0], i = hi[0];
+        tk_round(k, i, sk[r & 1], si[r & 1], 8, sg, lane);
+        if (tid == 0) { P[1 + 2 * r] = k; P[2 + 2 * r] = i; }
+        if (i != 0xffffffffu && hi[0] == i) {
+            for (uint s = 0; s < 7; s++) { hk[s] = hk[s + 1]; hi[s] = hi[s + 1]; }
+            hk[7] = 0u; hi[7] = 0xffffffffu;
+        }
+    }
+    if (tid == 0) { uint b = 0; for (uint s = 0; s < 8; s++) b |= sbad[s]; P[0] = b; }
+}
+
+kernel void k_topk_cand2(device float * A [[buffer(2)]], constant TopkCandArgs & a [[buffer(5)]],
+                         ushort tid [[thread_index_in_threadgroup]], ushort ntid [[threads_per_threadgroup]],
+                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint sk[2][32], si[2][32];
+    device const uint * P = (device const uint *) A + a.part_off + tid * TK_ROW;
+    device uint * O = (device uint *) A + a.out_off;
+    const bool live = tid < a.nchunks;
+    uint p = 0;
+    const uint bad = simd_max(live ? P[0] : 0u);
+    if (lane == 0) sk[1][sg] = bad;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) { uint b = 0; for (uint s = 0; s < ntid / 32u; s++) b |= sk[1][s]; O[0] = b; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 0; r < TK_C; r++) {
+        const bool has = live && p < TK_C;
+        uint k = has ? P[1 + 2 * p] : 0u, i = has ? P[2 + 2 * p] : 0xffffffffu;
+        const uint mine = i;
+        tk_round(k, i, sk[r & 1], si[r & 1], ntid / 32u, sg, lane);
+        if (tid == 0) { O[1 + 2 * r] = k; O[2 + 2 * r] = i; }
+        if (i != 0xffffffffu && mine == i) p++;
+    }
+}
+
 // Adaptive LoopCD-Logits (Liu et al., 2026, arXiv:2610.02185, Eqs. 3-4 & Appendix A.1-A.3)
 // with exact logit softcapping: computes s3 = softcap(Z3), s1 = softcap(Z1), exact global
 // top-2 probabilities (p_{3,(1)}, p_{3,(2)}) of softmax(s3), adaptive weight
