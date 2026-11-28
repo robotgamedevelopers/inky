@@ -1053,19 +1053,76 @@ pub fn parse_metal_kv4_codec_constants(
         .ok_or("missing `#elif defined(KV8)` closing `#ifdef KV4` block in kernels.metal")?;
     let kv4_block = &kernels_src[kv4_start..kv4_end];
 
-    let pragma_off = kv4_block
-        .find("#pragma clang fp contract(off) reassociate(off)")
-        .ok_or("missing `#pragma clang fp contract(off) reassociate(off)` inside `#ifdef KV4` in kernels.metal")?;
+    // Guard against file-scope `#pragma clang fp` leaks before `attn_split` (~line 903):
+    // `contract(fast)` / `reassociate(on)` must NEVER appear before `attn_split`, and inside `#ifdef KV4`
+    // every `#pragma clang fp` must sit strictly inside a helper function's `{ ... }` compound block!
+    let attn_split_pos = kernels_src
+        .find("inline void attn_split(")
+        .ok_or("missing `inline void attn_split(` in kernels.metal")?;
+    let pre_attn_src = &kernels_src[..attn_split_pos];
+    if pre_attn_src.contains("contract(fast)") || pre_attn_src.contains("reassociate(on)") {
+        return Err(
+            "file-scope `contract(fast)` or `reassociate(on)` leaked before `attn_split` in kernels.metal"
+                .into(),
+        );
+    }
+    {
+        let mut brace_depth = 0usize;
+        for line in kv4_block.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("#pragma clang fp") && brace_depth == 0 {
+                return Err(format!(
+                    "file-scope `#pragma clang fp` `{trimmed}` inside `#ifdef KV4` leaks past KV4 helpers; put it inside `{{ ... }}`"
+                ));
+            }
+            for ch in line.chars() {
+                match ch {
+                    '{' => brace_depth += 1,
+                    '}' => {
+                        brace_depth = brace_depth
+                            .checked_sub(1)
+                            .ok_or("unbalanced `}` in `#ifdef KV4` block of kernels.metal")?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if brace_depth != 0 {
+            return Err("unclosed `{` in `#ifdef KV4` block of kernels.metal".into());
+        }
+    }
+    for helper_sig in [
+        "inline float kv4_finite_or_zero(",
+        "inline uchar kv4_lm4_idx(",
+        "inline float kv4_rademacher(",
+        "inline float wht128_tg(",
+        "inline float kv4_pack_row_unscaled(",
+        "inline float kv4_pack_row(",
+        "inline float4 kv4_u16_to_f4(",
+        "inline float kv4_reduce128(",
+    ] {
+        let fpos = kv4_block
+            .find(helper_sig)
+            .ok_or_else(|| format!("missing `{helper_sig}` in `#ifdef KV4` of kernels.metal"))?;
+        let rest = &kv4_block[fpos..];
+        let open_brace = rest
+            .find('{')
+            .ok_or_else(|| format!("missing `{{` in `{helper_sig}`"))?;
+        let body_start = &rest[open_brace + 1..];
+        let close_brace = body_start
+            .find('}')
+            .ok_or_else(|| format!("missing `}}` in `{helper_sig}`"))?;
+        let first_body_chunk = &body_start[..close_brace];
+        if !first_body_chunk.contains("#pragma clang fp contract(off) reassociate(off)") {
+            return Err(format!(
+                "`{helper_sig}` in kernels.metal must start its `{{ ... }}` compound body with `#pragma clang fp contract(off) reassociate(off)`"
+            ));
+        }
+    }
     let wht_pos = kv4_block.find("inline float wht128_tg(").ok_or("missing `wht128_tg` in `#ifdef KV4`")?;
     let pack_pos = kv4_block
         .find("inline float kv4_pack_row_unscaled(")
         .ok_or("missing `kv4_pack_row_unscaled` in `#ifdef KV4`")?;
-    let pragma_fast = kv4_block
-        .find("#pragma clang fp contract(fast) reassociate(on)")
-        .ok_or("missing `#pragma clang fp contract(fast) reassociate(on)` closing `#ifdef KV4` helpers in kernels.metal")?;
-    if !(pragma_off < wht_pos && wht_pos < pack_pos && pack_pos < pragma_fast) {
-        return Err("KV4 helpers in kernels.metal must sit strictly inside `#pragma clang fp contract(off) reassociate(off)`".into());
-    }
 
     let lm4_val = extract_float_array::<16>(kv4_block, "constant float LM4_VAL[16]")?;
     let lm4_thr = extract_float_array::<15>(kv4_block, "constant float LM4_THR[15]")?;
@@ -3559,31 +3616,28 @@ mod tests {
         assert_eq!(parsed.rad_shifts, [16, 15, 15, 31]);
         assert_eq!(parsed.wht_scale.to_bits(), KV4_INV_SQRT_128.to_bits());
 
-        // Planted mutations in `LM4_THR`, `LM4_VAL`, Triple32 constants, or `#pragma clang fp` MUST fail closed!
-        assert!(parse_metal_kv4_codec_constants(
-            &kernels_src.replacen("0.7995498f", "0.7995499f", 1),
-            prefill_src,
-        )
-        .is_err());
-        assert!(parse_metal_kv4_codec_constants(
-            &kernels_src.replacen("-2.7325896f", "-2.7325890f", 1),
-            prefill_src,
-        )
-        .is_err());
-        assert!(parse_metal_kv4_codec_constants(
-            &kernels_src.replacen("0x21F0AAADu", "0x21F0AAACu", 1),
-            prefill_src,
-        )
-        .is_err());
-        assert!(parse_metal_kv4_codec_constants(
-            &kernels_src.replacen("return (h >> 31)", "return (h >> 30)", 1),
-            prefill_src,
-        )
-        .is_err());
-        assert!(parse_metal_kv4_codec_constants(
-            &kernels_src.replacen("#pragma clang fp contract(off) reassociate(off)", "// removed pragma", 1),
-            prefill_src,
-        )
-        .is_err());
+        // Planted mutations in `LM4_THR`, `LM4_VAL`, Triple32 constants/shifts, WHT scale,
+        // missing compound-block pragma, or file-scope pragma leak before `attn_split` MUST fail closed!
+        for (needle, replacement) in [
+            ("0.7995498f", "0.7995499f"),
+            ("-2.7325896f", "-2.7325890f"),
+            ("0x9E3779B9u", "0x9E3779B8u"),
+            ("0x21F0AAADu", "0x21F0AAACu"),
+            ("0x735A2D97u", "0x735A2D96u"),
+            ("h ^= h >> 16;", "h ^= h >> 17;"),
+            ("h ^= h >> 15;", "h ^= h >> 14;"),
+            ("return (h >> 31)", "return (h >> 30)"),
+            ("return r * 0.08838834764831845f;", "return r * 0.08838830f;"),
+            ("#pragma clang fp contract(off) reassociate(off)", "// removed compound pragma"),
+            ("#elif defined(KV8)", "#pragma clang fp contract(fast) reassociate(on)\n#elif defined(KV8)"),
+            ("#elif defined(KV8)", "#pragma clang fp contract(off) reassociate(off)\n#elif defined(KV8)"),
+        ] {
+            assert!(kernels_src.contains(needle), "expected needle `{needle}` in kernels.metal");
+            let mutated = kernels_src.replacen(needle, replacement, 1);
+            assert!(
+                parse_metal_kv4_codec_constants(&mutated, prefill_src).is_err(),
+                "mutating `{needle}` -> `{replacement}` must fail parse_metal_kv4_codec_constants"
+            );
+        }
     }
 }

@@ -5384,32 +5384,17 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     if eng.kv4 {
         let kv4_digest = eng.kv4_codec_digest();
         model_fingerprint ^= u64::from_le_bytes(kv4_digest[0..8].try_into().unwrap());
-        if let Some(mut store) = spill_store.take() {
-            match store.verify_or_stamp_kv4_digest(kv4_digest) {
-                Ok(()) => spill_store = Some(store),
-                Err(crate::spill::SpillError::ModeMismatch { .. }) => {
-                    let dir_path = store.dir().to_path_buf();
-                    drop(store); // release directory lock FD before moving stale cache aside
-                    match crate::spill::SpillStore::open_or_rotate_stale(
-                        &dir_path,
-                        o.max_spill_bytes,
-                        kv_mode,
-                        Some(kv4_digest),
-                    ) {
-                        Ok((fresh, rotated)) => {
-                            if let Some(rot) = rotated {
-                                eprintln!("{}", rot.format_warning(&dir_path));
-                            }
-                            spill_store = Some(fresh);
-                        }
-                        Err(e) => {
-                            eprintln!("cannot prepare --spill-dir {}: {e}", dir_path.display());
-                            std::process::exit(2);
-                        }
+        if let Some(store) = spill_store.take() {
+            let dir_path = store.dir().to_path_buf();
+            match store.verify_or_rotate_kv4_digest(kv4_digest) {
+                Ok((verified_store, rotated)) => {
+                    if let Some(rot) = rotated {
+                        eprintln!("{}", rot.format_warning(&dir_path));
                     }
+                    spill_store = Some(verified_store);
                 }
                 Err(e) => {
-                    eprintln!("cannot prepare --spill-dir {}: {e}", store.dir().display());
+                    eprintln!("cannot prepare --spill-dir {}: {e}", dir_path.display());
                     std::process::exit(2);
                 }
             }
