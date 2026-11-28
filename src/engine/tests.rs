@@ -35,30 +35,61 @@ fn disk_staging_holds_each_fixed_split_through_a_resize_interval() {
 
 #[test]
 fn fixed_attn_batch_fits_every_row_in_the_arena() {
-    // Production constants check corresponding to `specs/SplitArena.tla` (`t-audit-pr53-port`).
+    // Production constants check corresponding to `specs/SplitArena.tla` (`t-audit-pr53-port`): the prefill
+    // partials live in the batch arena's own region (`PBase`), after the decode arena (`ar.part`, then `ar.logits`).
+    let ar = Arena::new(MAX_SPLIT, N_VOCAB_PAD);
     for max_ctx in [128usize, 1024, 4096, 32_768, 65_536, 131_072, 262_144] {
-        let slots = split_scratch_slots(max_ctx);
-        let arena_limit = NH * slots;
-        for swa in [true, false] {
-            let kps = decode_split_kps(swa, max_ctx);
-            for &span_end in &[1usize, 63, 64, 65, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 4096, max_ctx] {
-                if span_end > max_ctx {
-                    continue;
-                }
-                let (nsplit, rows) = fixed_attn_batch(swa, span_end, max_ctx);
-                assert!(rows >= 1, "swa={swa} span_end={span_end} max_ctx={max_ctx}: rows must be >= 1");
-                assert!(rows * NH * nsplit <= arena_limit, "writes exceed arena_limit");
-                // Check edge-row visibility at `r_end = span_end` and `r_end = 1025` if in range.
-                for r_end in [span_end, 1025.min(span_end)] {
-                    let first = if swa && r_end > EXT { r_end - EXT } else { 0 };
-                    let visible_splits = fixed_split_count(first, r_end, kps);
-                    assert!(
-                        visible_splits <= nsplit,
-                        "swa={swa} r_end={r_end} max_ctx={max_ctx}: visible_splits {visible_splits} > reserved {nsplit}"
-                    );
+        let floor = split_scratch_slots(max_ctx);
+        for chunk in [64usize, 4096] {
+            let slots = prefill_split_slots(max_ctx, chunk);
+            assert!(slots >= floor && NH * slots * (HD + 2) * 4 <= PREFILL_PART_BYTES.max(NH * floor * (HD + 2) * 4));
+            let b = BArena::new(ar.total, chunk, true, 2, N_VOCAB_PAD, max_ctx);
+            assert_eq!(b.part_slots as usize, slots);
+            // DecodeLogitsIntact and WritesInArena: [b.part, b.end) is past ar.logits and every other batch region
+            assert!(ar.part + (NH * MAX_SPLIT * (HD + 2)) as u32 <= ar.logits && ar.total <= b.yd && b.yd < b.part);
+            assert!(b.part as usize + NH * slots * (HD + 2) <= b.end as usize);
+            for swa in [true, false] {
+                let kps = decode_split_kps(swa, max_ctx);
+                for &span_end in &[1usize, 63, 64, 65, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 4096, max_ctx] {
+                    if span_end > max_ctx {
+                        continue;
+                    }
+                    let (nsplit, rows) = fixed_attn_batch(swa, span_end, slots);
+                    assert!(rows >= 1, "swa={swa} span_end={span_end} max_ctx={max_ctx}: rows must be >= 1");
+                    assert!(rows * NH * nsplit <= NH * slots, "writes exceed the prefill region");
+                    // Check edge-row visibility at `r_end = span_end` and `r_end = 1025` if in range.
+                    for r_end in [span_end, 1025.min(span_end)] {
+                        let first = if swa && r_end > EXT { r_end - EXT } else { 0 };
+                        let visible_splits = fixed_split_count(first, r_end, kps);
+                        assert!(
+                            visible_splits <= nsplit,
+                            "swa={swa} r_end={r_end} max_ctx={max_ctx}: visible_splits {visible_splits} > reserved {nsplit}"
+                        );
+                    }
                 }
             }
         }
+    }
+}
+
+/// Barriered attention dispatches (`k_attn_fixed_b*` + `k_attn_fixed_combine`, one barrier each) of one 4096-row
+/// span ending at `end`, over every window and full pass, as the prefill loop steps its batches.
+fn prefill_attn_barriers(end: usize, slots: usize) -> usize {
+    let per = |swa: bool| 2 * 4096usize.div_ceil(fixed_attn_batch(swa, end, slots).1);
+    crate::blocks::WINDOW_PASSES * per(true) + crate::blocks::FULL_PASSES * per(false)
+}
+
+#[test]
+fn dedicated_prefill_partials_cut_attention_barriers() {
+    // (end, max_ctx, before, after): before is the decode arena's 256+ slots (one full row per batch past ~33K)
+    for (end, max_ctx, before, after) in [
+        (20_480, 20_544, 43_776, 576),
+        (40_960, 41_024, 87_456, 816),
+        (131_072, 131_136, 76_496, 1_888),
+        (262_080, 262_144, 71_056, 3_456),
+    ] {
+        assert_eq!(prefill_attn_barriers(end, split_scratch_slots(max_ctx)), before, "before at {end}");
+        assert_eq!(prefill_attn_barriers(end, prefill_split_slots(max_ctx, 4096)), after, "after at {end}");
     }
 }
 
@@ -255,7 +286,7 @@ fn vocabulary_must_fit_the_logits_rows_and_match_the_tokenizer() {
 fn router_handles_nonfinite_scores() {
     let src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
     let gpu = Gpu::new(&src, &["k_topk", "k_topk_b", "k_moe_topk_route3"]);
-    let b = BArena::new(0, 64, true, 2, 256);
+    let b = BArena::new(0, 64, true, 2, 256, 32_768);
     let pb = gpu.buffer(NEXP * 4);
     let act = gpu.buffer(b.end as usize * 4);
 
@@ -573,11 +604,12 @@ fn k_attn_b_and_blk_are_split_invariant_across_sliding_window() {
 /// fp16 path, fp16 K/V, vocab pad 201024 (`output.weight` rows of Inkling-2-Mini).
 #[test]
 fn chunk_4096_batch_arena_is_unchanged_for_verify_rows() {
-    let b = BArena::new(0, 4096, true, 2, N_VOCAB_PAD);
+    let b = BArena::new(0, 4096, true, 2, N_VOCAB_PAD, 32_768);
     assert_eq!(b.lg_rows, 128);
     assert_eq!(b.cap, 4096);
     let bytes = b.end as usize * 4;
-    assert_eq!(bytes, 1_791_665_152);
+    // 1_791_665_152 bytes plus the 268_432_384-byte prefill split-partials region (`prefill_split_slots`)
+    assert_eq!(bytes, 2_060_097_536);
     assert!(4 <= b.lg_rows as usize, "k=3 is 4 rows and must fit the existing lg");
     assert!(b.lg_rows as usize * 32 == 4096);
 }
@@ -1263,7 +1295,7 @@ fn step_input_rejects_duplicate_lanes_and_zero_ink_splits() {
 #[test]
 fn prefill_scratch_zero_range_excludes_logits_and_skips_unread_span_lmhead() {
     for &(lean, kvb) in &[(true, 2usize), (false, 2), (true, 1)] {
-        let b = BArena::new(0, 4096, lean, kvb, N_VOCAB_PAD);
+        let b = BArena::new(0, 4096, lean, kvb, N_VOCAB_PAD, 32_768);
         let [start, count] = prefill_scratch_zero_range(&b);
         assert_eq!(start, b.sk);
         assert_eq!(start + count, b.lg, "k_zero must stop at b.lg and never clear vocabulary logits rows");
@@ -2217,7 +2249,7 @@ fn dspark_verify_capacity_guard_bounds_lg_rows_and_struct_layouts() {
     assert_eq!(std::mem::size_of::<DSparkSpanDesc>(), 48);
     assert_eq!(std::mem::size_of::<DSparkRejectArgs>(), 32);
 
-    let b128 = BArena::new(0, 4096, true, 2, N_VOCAB_PAD);
+    let b128 = BArena::new(0, 4096, true, 2, N_VOCAB_PAD, 32_768);
     assert_eq!(b128.lg_rows, MAX_SPANS as u32);
     // 32 spans x (1 + 3) = 128 rows fits; 33 spans x (1 + 3) = 132 > 128 fails cleanly.
     assert_eq!(32 * (1 + 3), b128.lg_rows as usize);
@@ -2226,7 +2258,7 @@ fn dspark_verify_capacity_guard_bounds_lg_rows_and_struct_layouts() {
     assert_eq!(16 * (1 + 7), b128.lg_rows as usize);
     assert!(17 * (1 + 7) > b128.lg_rows as usize);
 
-    let b64 = BArena::new(0, 64, true, 2, N_VOCAB_PAD);
+    let b64 = BArena::new(0, 64, true, 2, N_VOCAB_PAD, 32_768);
     assert_eq!(b64.lg_rows, 64);
     assert!(17 * (1 + 3) > b64.lg_rows as usize);
     assert!(9 * (1 + 7) > b64.lg_rows as usize);
