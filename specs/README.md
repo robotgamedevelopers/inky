@@ -210,7 +210,7 @@ source mutations required to produce TLC counterexamples.
 ## Serve scheduler traces (`ServeStepTrace`)
 
 `scripts/check-serve-step-traces.sh` replays decisions taken by `ServeStepPlanner` against
-`specs/ServeStepTrace.tla` across 33 deterministic workloads (and can replay recorded JSONL
+`specs/ServeStepTrace.tla` across 99 deterministic workloads (33 homogeneous, 33 mixed, and 33 tight mixed walks whose prefill-phase steps carry decoders; it can also replay recorded JSONL
 from `serve::scheduler_trace::dump` or Metal serving runs via `--replay`), pinning source
 mutations to TLC counterexamples.
 

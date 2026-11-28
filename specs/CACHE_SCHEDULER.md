@@ -1,8 +1,8 @@
 # CacheScheduler model and TLC results
 
 The reference `Scheduler` in `src/scheduler.rs` generates traces for this model.
-The live server uses `ServeStepPlanner` to choose homogeneous batches from its
-runnable lanes. Its decode priority, preemption at 16 bypasses, and exact token
+The live server uses `ServeStepPlanner` to choose decode, prefill or (with `--mix-budget`) mixed
+batches from its runnable lanes. Its decode priority, preemption at 16 bypasses, and exact token
 spans are checked in `ServeStepTrace.tla`. See [the replay commands](README.md#serve-scheduler-traces).
 
 
@@ -134,3 +134,21 @@ Adoptium OpenJDK `21.0.12.1`, `-Xmx8g`, `-XX:+UseParallelGC`, `TLC_WORKERS=8`:
 | `StepOverBudget` | `Bug="step_over_budget"` | 274 | 116 | 1.495 | `StepBudgetHolds` violated |
 | `QueueOverflow` | `Bug="queue_overflow"` | 39 | 38 | 1.067 | `QueueBounded` violated |
 | `SealedMutated` | `Bug="mutate_sealed"` | 311 | 135 | 1.649 | `ActionSealedImmutable` violated |
+
+## Mixed steps (`StepKind`, 2026-11-28)
+
+`BuildStep` already admits a step that carries decode rows and prefill spans together; `StepKind`
+names it (`"mixed"`) without adding a variable, so every state graph above is unchanged
+(`CacheScheduler` and `CacheSchedulerDecodePriority` reproduce their counts). The same budget,
+decode-priority and bypass rules bind every kind. Two reversed witnesses plant the bugs a wrong
+mix would cause, and one proves mixed steps are explored at all:
+
+| Run | Witness `Bug` | Generated | Distinct | Wall seconds | Result |
+| --- | --- | ---: | ---: | ---: | --- |
+| `MixedStepReachable` | none; `CacheSchedulerDecodePriority` bounds + `NoMixedStep` | (stops at the first mixed step) | | 1 | `NoMixedStep` violated |
+| `MixedUnchargedDecode` | `mix_uncharged_decode`: decode rows not charged to the step budget | 576 | 248 | 1 | `StepBudgetHolds` violated |
+| `MixedCrowdsDecode` | `mix_crowds_decode`: a mixed step's prefill crowds out a fitting decoder | 17,226 | 5,686 | 1 | `ActionDecodePriority` violated |
+| `CacheSchedulerDecodePriority` | none (explores mixed steps, per the witness above) | 414,565 | 85,936 | 8 | PASS |
+
+Noisy M3 Ultra (shared with other GPU and build jobs), 8 workers, `-Xmx6g`, TLC from the v1.8.0
+release URL (its SHA-256 is now `df7cef…`, not the pinned `fdffef…`); bench receipts owed.
