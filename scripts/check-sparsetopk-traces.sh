@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Bind `src/blocks.rs` (`BlockPool`, `BlockTable`, `WHT-2bit` sketch builder & scorer,
-# slot-reuse clearing, and SSD restore dirty-marking) to `specs/SparseTopk.tla` via
-# `specs/SparseTopkTrace.tla`, and pin single-line mutations to the exact TLA+ property
-# each violates. CPU-only: rustc and Java, no Cargo, Metal, or network.
+# Bind production `src/blocks.rs` (`BlockPool`, `BlockTable`, `sparse_block_window_plan`,
+# `select_sparse_topk_cpu`, `advance_contiguous_sketch_valid_len`, `sparse_sketch_byte_offset`,
+# `on_slot_restored_from_spill`, `recompute_slot_sketch_cpu`, `WHT2_LM2_VAL`) to
+# `specs/SparseTopk.tla` via `specs/SparseTopkTrace.tla`. Every planted mutation mutates
+# production `src/blocks.rs` (zero mutations in `scripts/`). CPU-only: rustc and Java.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 : "${TLA2TOOLS_JAR:?set TLA2TOOLS_JAR to the pinned tla2tools.jar}"
@@ -43,28 +44,25 @@ check_production() {
 }
 
 check_mutant() {
-    local name=$1 target_kind=$2 expected=$3 old=$4 new=$5 dir=$work/$1 status src_orig dst_file
+    local name=$1 expected=$2 old=$3 new=$4 dir=$work/$1 status
     mkdir "$dir"
     cp "$orig_blocks" "$dir/blocks.rs"
     cp "$orig_driver" "$dir/main.rs"
-    if [[ $target_kind = blocks ]]; then
-        src_orig=$orig_blocks
-        dst_file=$dir/blocks.rs
-    else
-        src_orig=$orig_driver
-        dst_file=$dir/main.rs
-    fi
-    python3 - "$src_orig" "$dst_file" "$old" "$new" <<'PY'
+    python3 - "$orig_blocks" "$dir/blocks.rs" "$old" "$new" <<'PY'
 import pathlib, sys
 orig, dst, old, new = sys.argv[1:5]
 s = pathlib.Path(orig).read_text()
 if s.count(old) != 1:
-    sys.stderr.write(f"ERROR: mutant target not unique ({s.count(old)} matches)\n")
+    sys.stderr.write(f"ERROR: mutant target in src/blocks.rs not unique ({s.count(old)} matches)\n")
     sys.exit(1)
 pathlib.Path(dst).write_text(s.replace(old, new, 1))
 PY
-    if cmp -s "$dst_file" "$src_orig"; then
-        echo "ERROR: $name changed nothing" >&2
+    if cmp -s "$dir/blocks.rs" "$orig_blocks"; then
+        echo "ERROR: $name changed nothing in src/blocks.rs" >&2
+        return 1
+    fi
+    if ! cmp -s "$dir/main.rs" "$orig_driver"; then
+        echo "ERROR: $name mutated scripts/sparsetopk-traces.rs instead of src/blocks.rs" >&2
         return 1
     fi
     if run_trace "$dir"; then
@@ -78,7 +76,7 @@ PY
         echo "ERROR: $name did not fail with pinned 'Error: $expected' (exit $status)" >&2
         return 1
     fi
-    echo "$name rejected as required: Error: $expected" > "$dir/result"
+    echo "$name (src/blocks.rs) rejected as required: Error: $expected" > "$dir/result"
 }
 
 names=() pids=()
@@ -86,8 +84,8 @@ start() { names+=("$1"); "${@:2}" & pids+=($!); }
 
 start production check_production
 
-# 1. Omitting sketch buffer clear in `BlockPool::take_unzeroed` leaves prior tenant sketch live -> ActionConforms on AppendBlock
-start stale-sketch-on-reuse check_mutant stale-sketch-on-reuse blocks \
+# 1. Omitting sketch buffer clear in `BlockPool::take_unzeroed` (`src/blocks.rs`) leaves prior tenant sketch live -> ActionConforms
+start stale-sketch-on-reuse check_mutant stale-sketch-on-reuse \
     'Action property ActionConforms is violated.' \
     '        if let Some(sk) = self.sketch_bytes_of_mut(i) {
             sk.fill(0);
@@ -109,24 +107,62 @@ start stale-sketch-on-reuse check_mutant stale-sketch-on-reuse blocks \
         }'
 
 # 2. Inverting WHT-2bit Lloyd-Max reconstruction signs in `src/blocks.rs` corrupts sketch scores -> ActionConforms
-start inverted-wht2-centroids check_mutant inverted-wht2-centroids blocks \
+start inverted-wht2-centroids check_mutant inverted-wht2-centroids \
     'Action property ActionConforms is violated.' \
     'pub const WHT2_LM2_VAL: [f32; 4] = [-1.5104176, -0.45278004, 0.45278004, 1.5104176];' \
     'pub const WHT2_LM2_VAL: [f32; 4] = [1.5104176, 0.45278004, -0.45278004, -1.5104176];'
 
-# 3. Omitting `valid_len` update in `recompute_slot_sketch_cpu` after SSD spill restore -> SketchesFreshBeforeScore
-start skip-spill-recompute check_mutant skip-spill-recompute blocks \
-    'Invariant SketchesFreshBeforeScore is violated.' \
+# 3. Omitting `valid_len` update in `BlockPool::recompute_slot_sketch_cpu` (`src/blocks.rs`) -> ActionConforms
+start skip-spill-recompute check_mutant skip-spill-recompute \
+    'Action property ActionConforms is violated.' \
     '        if i < self.sketch_valid_len.len() {
             self.sketch_valid_len[i] = valid_len as u8;
         }' \
     '        let _ = valid_len;'
 
-# 4. Off-by-one passthrough threshold (`<` instead of `<=`) runs sparse selection at `nblks == BudgetBlocks` -> PassthroughExact
-start off-by-one-passthrough check_mutant off-by-one-passthrough driver \
+# 4. Making `BlockPool::on_slot_restored_from_spill` (`src/blocks.rs`) a no-op on host restore -> ActionConforms
+start noop-spill-restore-hook check_mutant noop-spill-restore-hook \
+    'Action property ActionConforms is violated.' \
+    '        if self.has_gpu_storage() {
+            self.mark_slot_sketch_dirty(slot);
+        } else {
+            let _ = self.recompute_slot_sketch_cpu(slot);
+        }' \
+    '        let _ = slot;'
+
+# 5. Off-by-one passthrough threshold in `sparse_block_window_plan` (`src/blocks.rs`) -> PassthroughExact
+start off-by-one-passthrough check_mutant off-by-one-passthrough \
     'Invariant PassthroughExact is violated.' \
-    'if self.nblks <= budget_blocks {' \
-    'if self.nblks < budget_blocks {'
+    '    if pos < budget_tokens || total_blocks <= budget_blocks {' \
+    '    if total_blocks < budget_blocks {'
+
+# 6. Bug #1 regression: advancing `sketch_valid_len` over unbuilt sub-blocks in `advance_contiguous_sketch_valid_len` (`src/blocks.rs`) -> ActionConforms
+start mixed-batch-valid-jump check_mutant mixed-batch-valid-jump \
+    'Action property ActionConforms is violated.' \
+    '    if prev_valid >= sb_start {' \
+    '    if true || prev_valid >= sb_start {'
+
+# 7. Breaking equal-score ties descending instead of ascending in `select_sparse_topk_cpu` (`src/blocks.rs`) -> TopKOptimal
+start descending-tie-break check_mutant descending-tie-break \
+    'Invariant TopKOptimal is violated.' \
+    '        cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));' \
+    '        cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));'
+
+# 8. Omitting ascending compaction in `select_sparse_topk_cpu` (`src/blocks.rs`) -> SelectedSortedUnique
+start unsorted-compaction check_mutant unsorted-compaction \
+    'Invariant SelectedSortedUnique is violated.' \
+    '    sel.sort_unstable();' \
+    '    sel.reverse();'
+
+# 9. Dropping `* NKV` in `sparse_sketch_byte_offset` (`src/blocks.rs`) overlaps slot sketch slices -> SketchLayoutDisjoint
+start overlapping-sketch-layout check_mutant overlapping-sketch-layout \
+    'Invariant SketchLayoutDisjoint is violated.' \
+    '        .and_then(|v| v.checked_add(pass_idx as u64))
+        .and_then(|v| v.checked_mul(NKV as u64))
+        .and_then(|v| v.checked_add(kv_head as u64))' \
+    '        .and_then(|v| v.checked_add(pass_idx as u64))
+        .and_then(|v| v.checked_mul(1))
+        .and_then(|v| v.checked_add(kv_head as u64))'
 
 failed=0
 for i in "${!pids[@]}"; do
@@ -138,4 +174,4 @@ for i in "${!pids[@]}"; do
     fi
 done
 [[ $failed = 0 ]] || exit 1
-echo "sparsetopk traces conform to SparseTopk.tla; all $(( ${#names[@]} - 1 )) pinned mutations rejected."
+echo "sparsetopk traces conform to SparseTopk.tla; all $(( ${#names[@]} - 1 )) src/blocks.rs mutations rejected."

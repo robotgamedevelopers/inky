@@ -3087,25 +3087,30 @@ kernel void k_score_full_sketch_dec(
     float sink[3];
     for (int h = 0; h < 3; h++) sink[h] = A[task.sink_off + g * 3u + uint(h)];
 
-    // Pin anchor blocks `[0 .. anchor_blks)` and recent blocks `[recent_start_blk .. total_blks)`.
-    for (uint b = tid; b < task.anchor_blks; b += 256u) {
+    const uint capped_total_blks = min(task.total_blks, uint(SPARSE_MAX_BLKS));
+    const uint capped_anchor_blks = min(task.anchor_blks, capped_total_blks);
+    const uint capped_recent_start = min(task.recent_start_blk, capped_total_blks);
+    const uint capped_far_start = min(task.far_start_blk, capped_recent_start);
+
+    // Pin anchor blocks `[0 .. capped_anchor_blks)` and recent blocks `[capped_recent_start .. capped_total_blks)`.
+    for (uint b = tid; b < capped_anchor_blks; b += 256u) {
         atomic_fetch_or_explicit(&sel_mask[b >> 5], 1u << (b & 31u), memory_order_relaxed);
     }
-    for (uint b = task.recent_start_blk + tid; b < task.total_blks; b += 256u) {
+    for (uint b = capped_recent_start + tid; b < capped_total_blks; b += 256u) {
         atomic_fetch_or_explicit(&sel_mask[b >> 5], 1u << (b & 31u), memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Score candidate far blocks `[far_start_blk .. far_start_blk + n_far_blks)`:
+    // Score candidate far blocks `[capped_far_start .. capped_far_start + nfar)`:
     // 32 lanes = 8 sub-blocks (`sb = lane >> 2`) x 4 quarters of 32 dims (`pp = lane & 3`).
-    const uint nfar = min(task.n_far_blks, uint(SPARSE_MAX_BLKS));
+    const uint nfar = min(task.n_far_blks, capped_recent_start - capped_far_start);
     const uint K_ret = min(task.top_k, nfar);
     const ushort sb = lane >> 2;
     const ushort pp = lane & 3u;
     device const ulong * BT = (a.is_paged != 0u) ? (BT_ALL + task.bt_full_base) : nullptr;
 
     for (uint p = sg; p < nfar; p += 8u) {
-        const uint blk = task.far_start_blk + p;
+        const uint blk = capped_far_start + p;
         uint pool_idx = blk;
         bool blk_ok = true;
         if (a.is_paged != 0u) {
@@ -3183,7 +3188,7 @@ kernel void k_score_full_sketch_dec(
         uint rem_ties = g_cut_rem;
         for (uint p = tid; p < nfar; p += 256u) {
             if (sc_ord[p] > thresh32) {
-                const uint blk = task.far_start_blk + p;
+                const uint blk = capped_far_start + p;
                 atomic_fetch_or_explicit(&sel_mask[blk >> 5], 1u << (blk & 31u), memory_order_relaxed);
             }
         }
@@ -3199,7 +3204,7 @@ kernel void k_score_full_sketch_dec(
             uint sg_base = 0u;
             for (ushort s = 0; s < sg; s++) sg_base += pop_scan[s];
             if (is_tie != 0u && (sg_base + sg_excl) < rem_ties) {
-                const uint blk = task.far_start_blk + p;
+                const uint blk = capped_far_start + p;
                 atomic_fetch_or_explicit(&sel_mask[blk >> 5], 1u << (blk & 31u), memory_order_relaxed);
             }
             const uint stripe_sum = pop_scan[0] + pop_scan[1] + pop_scan[2] + pop_scan[3]
@@ -3210,7 +3215,7 @@ kernel void k_score_full_sketch_dec(
     }
 
     // Compact `sel_mask` into `SPARSE_BUF` in strictly ascending block-index order.
-    const uint n_words = min((task.total_blks + 31u) >> 5, uint(SPARSE_MASK_WORDS));
+    const uint n_words = min((capped_total_blks + 31u) >> 5, uint(SPARSE_MASK_WORDS));
     uint word = 0u;
     uint cnt = 0u;
     if (tid < n_words) {

@@ -899,6 +899,7 @@ fn fail_step(
     metrics: &Mutex<Counters>,
     tick_seq: &mut u64,
 ) {
+    eng.discard_pending_sketch_updates();
     for i in affected {
         lanes[i].fail(eng, cache, error.clone(), metrics, tick_seq);
     }
@@ -1684,6 +1685,7 @@ fn scheduler(
                     );
                     continue;
                 }
+                eng.commit_sketch_updates_for(&cb);
                 let elapsed = began.elapsed();
                 let before_starts = cache.stats().start_points_saved;
                 {
@@ -1921,6 +1923,7 @@ fn scheduler(
                                             );
                                             continue;
                                         }
+                                        eng.commit_sketch_updates_for(&cb);
                                         let elapsed = began.elapsed();
 
                                         // Verify every lane via GPU `k_dspark_reject` (greedy `temp < 1e-5`
@@ -2306,6 +2309,7 @@ fn scheduler(
                         );
                         continue;
                     }
+                    eng.commit_sketch_updates_for(&cb);
                     {
                         let mut pools = eng.block_pool().borrow_mut();
                         for &i in &live_dec {
@@ -3884,6 +3888,8 @@ fn health_response(cx: &Ctx, now: Instant) -> (u16, String) {
         obj.insert("sparse_topk_blocks".into(), json!(topk));
         obj.insert("sparse_anchor_blocks".into(), json!(anchors));
         obj.insert("sparse_recent_blocks".into(), json!(crate::engine::SPARSE_RECENT_BLOCKS));
+        obj.insert("sparse_recent_min_tokens".into(), json!(crate::engine::SPARSE_RECENT_MIN_TOKENS));
+        obj.insert("sparse_recent_max_tokens".into(), json!(crate::engine::SPARSE_RECENT_MAX_TOKENS));
         obj.insert("sparse_passthrough_tokens".into(), json!(passthrough_tokens));
         obj.insert("sparse_sketch_bytes_per_block".into(), json!(crate::blocks::FULL_SKETCH_BYTES));
     }
@@ -5286,6 +5292,11 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
         if o.full_attn_budget.is_some() {
             return Err((2, "--sparse-topk cannot be combined with --full-attn-budget".into()));
         }
+        if o.dspark.is_some() {
+            return Err((2, "--sparse-topk cannot be combined with --dspark".into()));
+        }
+    } else if o.sparse_anchors != crate::engine::SPARSE_DEFAULT_ANCHORS {
+        return Err((2, "--sparse-anchors requires --sparse-topk".into()));
     }
     if o.sparse_anchors > crate::engine::SPARSE_MAX_ANCHORS {
         return Err((2, format!("--sparse-anchors must be between 0 and {} blocks", crate::engine::SPARSE_MAX_ANCHORS)));
@@ -8244,6 +8255,8 @@ mod tests {
         assert_eq!(sp_snap["sparse_topk_blocks"], 128);
         assert_eq!(sp_snap["sparse_anchor_blocks"], 4);
         assert_eq!(sp_snap["sparse_recent_blocks"], 16);
+        assert_eq!(sp_snap["sparse_recent_min_tokens"], 961);
+        assert_eq!(sp_snap["sparse_recent_max_tokens"], 1024);
         assert_eq!(sp_snap["sparse_passthrough_tokens"], (4 + 16 + 128) * 64);
         assert_eq!(sp_snap["sparse_sketch_bytes_per_block"], crate::blocks::FULL_SKETCH_BYTES);
     }
@@ -11402,6 +11415,31 @@ mod tests {
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
         assert_eq!(code, 1);
         assert!(msg.contains("could not load"), "got: {msg}");
+
+        // Reject --sparse-topk + --dspark and --sparse-anchors without --sparse-topk with exit code 2 before model load.
+        let mut bad_dspark = ServeOpts {
+            dspark: Some(std::path::PathBuf::from("mtp.gguf")),
+            sparse_topk: Some(128),
+            ..ServeOpts {
+                model: opts.model.clone(),
+                bind: opts.bind.clone(),
+                effort: opts.effort.clone(),
+                key: None,
+                record_dir: None,
+                spill_dir: None,
+                ..opts
+            }
+        };
+        let (code, msg) = validate_serve_pre_mode(&bad_dspark).err().unwrap();
+        assert_eq!(code, 2);
+        assert!(msg.contains("--sparse-topk cannot be combined with --dspark"), "got: {msg}");
+
+        bad_dspark.dspark = None;
+        bad_dspark.sparse_topk = None;
+        bad_dspark.sparse_anchors = 8;
+        let (code, msg) = validate_serve_pre_mode(&bad_dspark).err().unwrap();
+        assert_eq!(code, 2);
+        assert!(msg.contains("--sparse-anchors requires --sparse-topk"), "got: {msg}");
 
         // Multi-address bind binds every unique resolved address and fails cleanly if any address is occupied.
         let v4: SocketAddr = "127.0.0.1:0".parse().unwrap();

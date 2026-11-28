@@ -112,14 +112,20 @@ pub struct Cx {
 }
 
 /// All submitted command buffers for a single decode step.
-pub struct DecodeStep {
+pub struct DecodeStep<'a> {
+    eng: &'a Engine,
     prior: Vec<CmdBuf>,
     last: CmdBuf,
 }
 
-impl DecodeStep {
+impl DecodeStep<'_> {
     pub fn wait(&self, pos: usize) -> Result<(), String> {
-        wait_all(self.prior.iter().chain([&self.last]), |cb| wait_completed(cb, "decode", pos))
+        let res = wait_all(self.prior.iter().chain([&self.last]), |cb| wait_completed(cb, "decode", pos));
+        match &res {
+            Ok(()) => self.eng.commit_sketch_updates_for(&self.last),
+            Err(_) => self.eng.discard_sketch_updates_for(&self.last),
+        }
+        res
     }
 }
 
@@ -142,8 +148,13 @@ pub const SPARSE_MAX_TOPK: usize = 4095;
 pub const SPARSE_DEFAULT_ANCHORS: usize = 4;
 /// Maximum allowed `--sparse-anchors` value.
 pub const SPARSE_MAX_ANCHORS: usize = 4095;
-/// Recent window always pinned on active `--sparse-topk` steps (`16` blocks = `1,024` newest tokens).
+/// Recent 64-token `Full` block slots always pinned on active `--sparse-topk` steps (`16` block slots:
+/// `15` full blocks + `1..=64` active tail block = `961..=1,024` trailing tokens).
 pub const SPARSE_RECENT_BLOCKS: usize = 16;
+/// Minimum trailing tokens covered by `SPARSE_RECENT_BLOCKS` (`15 * 64 + 1 = 961` when `pos % 64 == 0`).
+pub const SPARSE_RECENT_MIN_TOKENS: usize = (SPARSE_RECENT_BLOCKS - 1) * crate::blocks::BLOCK + 1;
+/// Maximum trailing tokens covered by `SPARSE_RECENT_BLOCKS` (`16 * 64 = 1,024` when `pos % 64 == 63`).
+pub const SPARSE_RECENT_MAX_TOKENS: usize = SPARSE_RECENT_BLOCKS * crate::blocks::BLOCK;
 /// Process-wide default for `Engine::load`: opt-in `WHT-2bit-sketch` Top-K `Full` block count (`0` = disabled).
 pub static SPARSE_TOPK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Process-wide default for `Engine::load`: pinned prefix `Full` block count when `--sparse-topk` is active.
@@ -1589,9 +1600,21 @@ pub struct Engine {
     last_sparse_meta: Cell<(usize, usize, usize)>,
     /// `(sel_out_base, total_sel_blks)` per active sparse task from the most recent active sparse decode step.
     last_sparse_task_blks: RefCell<Vec<(usize, usize)>>,
+    /// Staged `sketch_valid_len` updates encoded into in-flight GPU command buffers, committed only after GPU completion.
+    pending_sketch_batches: RefCell<Vec<PendingSketchBatch>>,
     // Last fields so Metal device/pipelines and the mmapped GGUF outlive every Metal buffer on Engine.
     pub gpu: Gpu,
     pub g: Gguf,
+}
+
+type L2SketchWeak = std::rc::Weak<RefCell<(u64, Vec<u8>)>>;
+
+/// Deferred `sketch_valid_len` updates associated with a single `MTLCommandBuffer` (`cb`).
+/// Committed into `BlockPools::full` / `Lane::full_sketch_valid` only once `cb` finishes with `Completed`.
+struct PendingSketchBatch {
+    cb: CmdBuf,
+    paged_updates: Vec<(crate::blocks::Slot, u32, u8)>,
+    l2_updates: Vec<(L2SketchWeak, u64, usize, u8)>,
 }
 
 const _: () = assert!(crate::blocks::CLEARED_GPU_TABLE_ENTRY == u64::MAX);
@@ -1742,8 +1765,8 @@ pub struct Lane {
     blocked_slot: Option<BlockedSlot>,
     /// Layer 2 `WHT-2bit` sketch sidecar (`None` until `sparse_topk` is active on this Layer 2 lane).
     full_sketch: RefCell<Option<Buf>>,
-    /// Valid sketched token count (`0..=64`) per 64-token `Full` block on Layer 2 (`0` = dirty).
-    full_sketch_valid: RefCell<Vec<u8>>,
+    /// `(epoch, valid_len_per_block)` (`0..=64`, `0` = dirty) on Layer 2; `epoch` bumps on reset/tail-clear.
+    full_sketch_valid: Rc<RefCell<(u64, Vec<u8>)>>,
 }
 
 /// One lane's GPU Gumbel-max sampling request for [`Engine::encode_gumbel_spans`].
@@ -1999,7 +2022,7 @@ impl Lane {
             use_blocks: Cell::new(false),
             blocked_slot: None,
             full_sketch: RefCell::new(None),
-            full_sketch_valid: RefCell::new(Vec::new()),
+            full_sketch_valid: Rc::new(RefCell::new((0, Vec::new()))),
         }
     }
 
@@ -2024,7 +2047,7 @@ impl Lane {
             use_blocks: Cell::new(true),
             blocked_slot: Some(BlockedSlot { slab: eng.blocked_slab.clone(), slot_idx, bt_blocks: blocks }),
             full_sketch: RefCell::new(None),
-            full_sketch_valid: RefCell::new(Vec::new()),
+            full_sketch_valid: Rc::new(RefCell::new((0, Vec::new()))),
         }
     }
 
@@ -2165,7 +2188,11 @@ impl Engine {
         };
         cp(&src.kv_swa.borrow(), &dst.kv_swa.borrow());
         cp(&src.kv_full.borrow(), &dst.kv_full.borrow());
-        dst.full_sketch_valid.borrow_mut().fill(0);
+        {
+            let mut st = dst.full_sketch_valid.borrow_mut();
+            st.0 = st.0.wrapping_add(1);
+            st.1.fill(0);
+        }
         src.with_cs_buf(|sb, soff, slen| {
             dst.with_cs_buf(|db, doff, dlen| {
                 assert_eq!(slen, dlen);
@@ -2200,7 +2227,11 @@ impl Engine {
                 }
             }
         }
-        dst.full_sketch_valid.borrow_mut().fill(0);
+        {
+            let mut st = dst.full_sketch_valid.borrow_mut();
+            st.0 = st.0.wrapping_add(1);
+            st.1.fill(0);
+        }
         src.with_cs_buf(|sb, soff, slen| {
             dst.with_cs_buf(|db, doff, dlen| {
                 assert_eq!(slen, dlen);
@@ -2346,7 +2377,20 @@ impl Engine {
         )
     }
 
+    /// Effective GPU bytes per `BlockKind::Full` pool slot: exact `full_stride` when `--sparse-topk`
+    /// is disabled (`false`), or `full_stride + FULL_SKETCH_BYTES` (`+17,408 B`) when enabled (`true`).
+    pub fn effective_full_slot_bytes(kvb: u32, sparse_enabled: bool) -> Result<u64, String> {
+        let full_stride = crate::blocks::stride_at(crate::blocks::BlockKind::Full, kvb)
+            .map_err(|_| format!("invalid kvb {kvb}"))?;
+        Ok(if sparse_enabled {
+            full_stride.saturating_add(crate::blocks::FULL_SKETCH_BYTES as u64)
+        } else {
+            full_stride
+        })
+    }
+
     /// Checked Layer 3 block-pool sizing parameterized by target sliding-window budget share (`kv_window_pct` in `1..=45`).
+    #[cfg(test)]
     pub fn checked_serve_block_pool_counts_with_window_pct(
         kv_budget_bytes: u64,
         kvb: u32,
@@ -2356,13 +2400,40 @@ impl Engine {
         max_slab_bytes: u64,
         kv_window_pct: u64,
     ) -> Result<(usize, usize), String> {
-        use crate::blocks::{span_bound, stride_at, BlockKind, MAX_SLABS};
+        Self::checked_serve_block_pool_counts_for(
+            kv_budget_bytes,
+            kvb,
+            chunk,
+            max_ctx,
+            max_lanes,
+            max_slab_bytes,
+            kv_window_pct,
+            false,
+        )
+    }
+
+    /// Checked Layer 3 block-pool sizing accounting for `effective_full_slot_bytes(kvb, sparse_enabled)`
+    /// so default (`sparse_enabled = false`) matches `main` identically (`0` sketch bytes), while
+    /// `--sparse-topk` (`sparse_enabled = true`) guarantees `Full` pool + sketch buffer never exceed `kv_budget_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn checked_serve_block_pool_counts_for(
+        kv_budget_bytes: u64,
+        kvb: u32,
+        chunk: usize,
+        max_ctx: usize,
+        max_lanes: usize,
+        max_slab_bytes: u64,
+        kv_window_pct: u64,
+        sparse_enabled: bool,
+    ) -> Result<(usize, usize), String> {
+        use crate::blocks::{span_bound, stride_at, BlockKind, FULL_SKETCH_BYTES, MAX_SLABS};
         let win_pct = kv_window_pct.clamp(1, 45);
         let win_stride = stride_at(BlockKind::Window, kvb).map_err(|_| format!("invalid kvb {kvb}"))?;
-        let full_stride = stride_at(BlockKind::Full, kvb).map_err(|_| format!("invalid kvb {kvb}"))?;
+        let full_raw_stride = stride_at(BlockKind::Full, kvb).map_err(|_| format!("invalid kvb {kvb}"))?;
+        let full_slot_bytes = Self::effective_full_slot_bytes(kvb, sparse_enabled)?;
         let (min_win, min_full) = Self::serve_pool_floor_counts(chunk, max_ctx);
         let min_win_bytes = (min_win as u64).saturating_mul(win_stride);
-        let min_full_bytes = (min_full as u64).saturating_mul(full_stride);
+        let min_full_bytes = (min_full as u64).saturating_mul(full_slot_bytes);
         let min_total_bytes = min_win_bytes.saturating_add(min_full_bytes);
         if kv_budget_bytes < min_total_bytes {
             let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
@@ -2373,7 +2444,10 @@ impl Engine {
             ));
         }
         let max_win_slab = MAX_SLABS.saturating_mul((max_slab_bytes / win_stride) as usize);
-        let max_full_slab = MAX_SLABS.saturating_mul((max_slab_bytes / full_stride) as usize);
+        let mut max_full_slab = MAX_SLABS.saturating_mul((max_slab_bytes / full_raw_stride) as usize);
+        if sparse_enabled {
+            max_full_slab = max_full_slab.min((max_slab_bytes / (FULL_SKETCH_BYTES as u64)) as usize);
+        }
         if max_win_slab < min_win || max_full_slab < min_full {
             return Err(format!(
                 "Metal maxBufferLength ({max_slab_bytes} B) cannot hold the serve pool floor ({min_win} window + {min_full} full blocks)"
@@ -2389,7 +2463,7 @@ impl Engine {
         let n_window = target_win.max(floor_win).clamp(min_win, win_upper);
         let win_bytes = (n_window as u64).saturating_mul(win_stride);
         let rem_bytes = kv_budget_bytes.saturating_sub(win_bytes);
-        let n_full = ((rem_bytes / full_stride) as usize).clamp(min_full, max_full_slab);
+        let n_full = ((rem_bytes / full_slot_bytes) as usize).clamp(min_full, max_full_slab);
         Ok((n_window, n_full))
     }
     /// Pure Layer 3 block-pool sizing from `kv_budget_bytes`: allocates ~15% to `Window` slots
@@ -2426,6 +2500,7 @@ impl Engine {
     /// retained prefix checkpoints), so small-context servers (such as `tests/serve.sh` at
     /// `-c 6144 --lanes 1..4`) allocate a few GiB rather than wiring the entire machine's working
     /// set, while production `-c 65536..131072` servers still use the full `kv_budget_bytes`.
+    #[cfg(test)]
     pub fn capped_serve_kv_budget(
         kv_budget_bytes: u64,
         kvb: u32,
@@ -2433,9 +2508,21 @@ impl Engine {
         max_ctx: usize,
         max_lanes: usize,
     ) -> u64 {
+        Self::capped_serve_kv_budget_for(kv_budget_bytes, kvb, chunk, max_ctx, max_lanes, false)
+    }
+
+    /// Bound `kv_budget_bytes` to useful `Window` + `Full` (+ sketch when `sparse_enabled`) bytes.
+    pub fn capped_serve_kv_budget_for(
+        kv_budget_bytes: u64,
+        kvb: u32,
+        chunk: usize,
+        max_ctx: usize,
+        max_lanes: usize,
+        sparse_enabled: bool,
+    ) -> u64 {
         use crate::blocks::{span_bound, stride_at, BlockKind, BLOCK, WINDOW};
         let win_stride = stride_at(BlockKind::Window, kvb).expect("valid kvb");
-        let full_stride = stride_at(BlockKind::Full, kvb).expect("valid kvb");
+        let full_slot_bytes = Self::effective_full_slot_bytes(kvb, sparse_enabled).expect("valid kvb");
         let lanes = max_lanes.max(1) as u64;
         let blocks_per_lane = max_ctx.div_ceil(BLOCK).max(1) as u64;
         let win_per_lane = ((WINDOW / BLOCK) + 2) as u64;
@@ -2444,17 +2531,25 @@ impl Engine {
             lanes.saturating_mul(win_per_lane).saturating_mul(2).saturating_add(active_span_win).saturating_add(32);
         let useful_full = lanes.saturating_mul(blocks_per_lane).saturating_mul(2).saturating_add(64);
         let useful_bytes =
-            useful_win.saturating_mul(win_stride).saturating_add(useful_full.saturating_mul(full_stride));
+            useful_win.saturating_mul(win_stride).saturating_add(useful_full.saturating_mul(full_slot_bytes));
         kv_budget_bytes.min(useful_bytes)
     }
     /// Size and allocate GPU Layer 3 `BlockPools` for `serve` from `kv_budget_bytes` and `max_lanes`,
     /// returning `Err` if `kv_budget_bytes` cannot satisfy the single-request pool floor.
     pub fn try_init_serve_block_pools(&self, kv_budget_bytes: u64, max_lanes: usize) -> Result<(usize, usize), String> {
+        let sparse_enabled = self.sparse_topk().is_some();
+        self.discard_pending_sketch_updates();
         if let Ok(spec) = std::env::var("INKY_TEST_POOL_SLOTS") {
             if let Some((w_str, f_str)) = spec.trim().split_once(',') {
                 if let (Ok(nw), Ok(nf)) = (w_str.trim().parse::<usize>(), f_str.trim().parse::<usize>()) {
                     if nw >= 1 && nf >= 1 {
-                        let pools = crate::blocks::BlockPools::gpu(&self.gpu.dev, nw, nf, self.kvb as u32);
+                        let pools = crate::blocks::BlockPools::gpu_with_sketches(
+                            &self.gpu.dev,
+                            nw,
+                            nf,
+                            self.kvb as u32,
+                            sparse_enabled,
+                        );
                         *self.block_pool.borrow_mut() = pools;
                         return Ok((nw, nf));
                     }
@@ -2462,9 +2557,15 @@ impl Engine {
             }
         }
         let max_slab = self.gpu.dev.maxBufferLength() as u64;
-        let capped_budget =
-            Self::capped_serve_kv_budget(kv_budget_bytes, self.kvb as u32, self.chunk, self.max_ctx, max_lanes);
-        let (n_window, n_full_raw) = Self::checked_serve_block_pool_counts_with_window_pct(
+        let capped_budget = Self::capped_serve_kv_budget_for(
+            kv_budget_bytes,
+            self.kvb as u32,
+            self.chunk,
+            self.max_ctx,
+            max_lanes,
+            sparse_enabled,
+        );
+        let (n_window, n_full) = Self::checked_serve_block_pool_counts_for(
             capped_budget,
             self.kvb as u32,
             self.chunk,
@@ -2472,16 +2573,15 @@ impl Engine {
             max_lanes,
             max_slab,
             self.kv_window_pct,
+            sparse_enabled,
         )?;
-        let win_stride = crate::blocks::stride_at(crate::blocks::BlockKind::Window, self.kvb as u32)
-            .map_err(|_| format!("invalid kvb {}", self.kvb))?;
-        let full_stride = crate::blocks::stride_at(crate::blocks::BlockKind::Full, self.kvb as u32)
-            .map_err(|_| format!("invalid kvb {}", self.kvb))?;
-        let (_, min_full) = Self::serve_pool_floor_counts(self.chunk, self.max_ctx);
-        let rem_bytes = capped_budget.saturating_sub((n_window as u64).saturating_mul(win_stride));
-        let full_with_sketch = full_stride.saturating_add(crate::blocks::FULL_SKETCH_BYTES as u64);
-        let n_full = ((rem_bytes / full_with_sketch) as usize).clamp(min_full, n_full_raw);
-        let pools = crate::blocks::BlockPools::gpu(&self.gpu.dev, n_window, n_full, self.kvb as u32);
+        let pools = crate::blocks::BlockPools::gpu_with_sketches(
+            &self.gpu.dev,
+            n_window,
+            n_full,
+            self.kvb as u32,
+            sparse_enabled,
+        );
         *self.block_pool.borrow_mut() = pools;
         Ok((n_window, n_full))
     }
@@ -2494,7 +2594,14 @@ impl Engine {
     }
     /// Allocate exact `(n_window, n_full)` GPU Layer 3 `BlockPools` (used by `poolgate`'s poisoned-slot `ServeBlockCache` gate).
     pub fn init_block_pools_exact(&self, n_window: usize, n_full: usize) {
-        let pools = crate::blocks::BlockPools::gpu(&self.gpu.dev, n_window.max(1), n_full.max(1), self.kvb as u32);
+        self.discard_pending_sketch_updates();
+        let pools = crate::blocks::BlockPools::gpu_with_sketches(
+            &self.gpu.dev,
+            n_window.max(1),
+            n_full.max(1),
+            self.kvb as u32,
+            self.sparse_topk().is_some(),
+        );
         *self.block_pool.borrow_mut() = pools;
     }
     fn borrow_act_slice<T>(&self, off_elems: usize, len_elems: usize, who: &str) -> std::cell::Ref<'_, [T]> {
@@ -2569,6 +2676,11 @@ impl Engine {
                 self.full_attn_budget.get().is_none(),
                 "--sparse-topk cannot be combined with --full-attn-budget"
             );
+            self.block_pool
+                .borrow_mut()
+                .full
+                .enable_sketches()
+                .expect("enable Layer 3 Full pool sketches");
         }
         self.sparse_topk.set(topk);
     }
@@ -2588,6 +2700,136 @@ impl Engine {
     pub fn sparse_anchors(&self) -> usize {
         self.sparse_anchors.get()
     }
+
+    fn apply_sketch_batch(&self, batch: &PendingSketchBatch) {
+        if !batch.paged_updates.is_empty() {
+            let mut pools = self.block_pool.borrow_mut();
+            for &(slot, gen, new_valid) in &batch.paged_updates {
+                if pools.full.record(slot).is_ok_and(|r| r.generation() == gen) {
+                    let prev = pools.full.slot_sketch_valid_len(slot).unwrap_or(0);
+                    if new_valid > prev {
+                        let _ = pools.full.set_slot_sketch_valid_len(slot, new_valid);
+                    }
+                }
+            }
+        }
+        for (weak_st, epoch, blk, new_valid) in &batch.l2_updates {
+            if let Some(rc) = weak_st.upgrade() {
+                let mut st = rc.borrow_mut();
+                if st.0 == *epoch && *blk < st.1.len() && *new_valid > st.1[*blk] {
+                    st.1[*blk] = *new_valid;
+                }
+            }
+        }
+    }
+
+    fn stage_pending_sketch_batch(
+        &self,
+        cb: &CmdBuf,
+        paged_updates: Vec<(crate::blocks::Slot, u32, u8)>,
+        l2_updates: Vec<(L2SketchWeak, u64, usize, u8)>,
+    ) {
+        if paged_updates.is_empty() && l2_updates.is_empty() {
+            return;
+        }
+        self.pending_sketch_batches.borrow_mut().push(PendingSketchBatch {
+            cb: cb.clone(),
+            paged_updates,
+            l2_updates,
+        });
+    }
+
+    /// Commit any staged `sketch_valid_len` batches whose `MTLCommandBuffer` has already completed with
+    /// `MTLCommandBufferStatus::Completed`, and drop any batches that terminated with `Error`.
+    pub(crate) fn flush_completed_sketch_updates(&self) {
+        use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
+        let to_apply = {
+            let mut pending = self.pending_sketch_batches.borrow_mut();
+            if pending.is_empty() {
+                return;
+            }
+            let mut ready = Vec::new();
+            let mut rest = Vec::new();
+            for batch in pending.drain(..) {
+                match batch.cb.status() {
+                    MTLCommandBufferStatus::Completed => ready.push(batch),
+                    MTLCommandBufferStatus::Error => {}
+                    _ => rest.push(batch),
+                }
+            }
+            *pending = rest;
+            ready
+        };
+        for batch in &to_apply {
+            self.apply_sketch_batch(batch);
+        }
+    }
+
+    /// Commit staged `sketch_valid_len` updates for `cb` after its wait succeeded (`Completed`).
+    pub fn commit_sketch_updates_for(&self, cb: &CmdBuf) {
+        use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
+        if cb.status() != MTLCommandBufferStatus::Completed {
+            return;
+        }
+        let target = objc2::rc::Retained::as_ptr(cb);
+        let to_apply = {
+            let mut pending = self.pending_sketch_batches.borrow_mut();
+            if pending.is_empty() {
+                return;
+            }
+            let mut ready = Vec::new();
+            let mut rest = Vec::new();
+            for batch in pending.drain(..) {
+                let is_target = objc2::rc::Retained::as_ptr(&batch.cb) == target;
+                let st = batch.cb.status();
+                if is_target || st == MTLCommandBufferStatus::Completed {
+                    ready.push(batch);
+                } else if st != MTLCommandBufferStatus::Error {
+                    rest.push(batch);
+                }
+            }
+            *pending = rest;
+            ready
+        };
+        for batch in &to_apply {
+            self.apply_sketch_batch(batch);
+        }
+    }
+
+    /// Discard staged `sketch_valid_len` updates for a failed/aborted command buffer `cb`.
+    pub fn discard_sketch_updates_for(&self, cb: &CmdBuf) {
+        let target = objc2::rc::Retained::as_ptr(cb);
+        self.pending_sketch_batches
+            .borrow_mut()
+            .retain(|b| objc2::rc::Retained::as_ptr(&b.cb) != target);
+    }
+
+    /// Discard all staged `sketch_valid_len` updates across in-flight command buffers (e.g. on `fail_step`).
+    pub fn discard_pending_sketch_updates(&self) {
+        self.pending_sketch_batches.borrow_mut().clear();
+    }
+
+    /// Wait for `cb` to complete via `wait_completed(cb, stage, pos)`, committing staged `sketch_valid_len`
+    /// updates iff the step succeeded (`Ok(())`) and discarding them on failure (`Err(_)`).
+    pub fn wait_step(&self, cb: &CmdBuf, stage: &str, pos: usize) -> Result<(), String> {
+        match wait_completed(cb, stage, pos) {
+            Ok(()) => {
+                self.commit_sketch_updates_for(cb);
+                Ok(())
+            }
+            Err(err) => {
+                self.discard_sketch_updates_for(cb);
+                Err(err)
+            }
+        }
+    }
+
+    /// Current Layer 2 `sketch_valid_len` for `blk` on `lane` (`0` = dirty; for unit/GPU test assertions).
+    #[cfg(test)]
+    pub fn lane_l2_sketch_valid_len(&self, lane: &Lane, blk: usize) -> u8 {
+        lane.full_sketch_valid.borrow().1.get(blk).copied().unwrap_or(0)
+    }
+
     /// Sorted ascending 64-token `Full` block indices selected by `k_score_full_sketch_dec` on the most recent
     /// active sparse decode step for `(task_idx, pass_idx, kv_head)`.
     #[cfg(test)]
@@ -2629,29 +2871,45 @@ impl Engine {
             }
             *sk = Some(new_buf);
         }
-        let mut valid = lane.full_sketch_valid.borrow_mut();
-        if valid.len() < cap_blocks {
-            valid.resize(cap_blocks, 0);
+        let mut st = lane.full_sketch_valid.borrow_mut();
+        if st.1.len() < cap_blocks {
+            st.1.resize(cap_blocks, 0);
         }
         sk.as_ref().unwrap().clone()
     }
-    fn catch_up_l2_sketch(&self, e: &Enc, lane: &Lane, pos: usize) -> Buf {
+    fn catch_up_l2_sketch(
+        &self,
+        e: &Enc,
+        lane: &Lane,
+        pos: usize,
+        staged_l2: &mut Vec<(L2SketchWeak, u64, usize, u8)>,
+    ) -> (Buf, u8) {
         let total_blks = (pos / crate::blocks::BLOCK) + 1;
+        let cur_blk = pos / crate::blocks::BLOCK;
         let sk_buf = self.ensure_l2_sketch_buf(lane, total_blks);
         let mut lo_dirty = usize::MAX;
         let mut hi_dirty = 0usize;
+        let mut cur_blk_valid = 0u8;
         {
-            let mut valid = lane.full_sketch_valid.borrow_mut();
-            for (blk, v) in valid.iter_mut().enumerate().take(total_blks) {
+            let weak = Rc::downgrade(&lane.full_sketch_valid);
+            let st = lane.full_sketch_valid.borrow();
+            let epoch = st.0;
+            for (blk, &v) in st.1.iter().enumerate().take(total_blks) {
                 let exp = if blk + 1 < total_blks {
                     crate::blocks::BLOCK as u8
                 } else {
                     (pos & (crate::blocks::BLOCK - 1)) as u8
                 };
-                if exp > 0 && *v < exp {
+                let eff = if exp > 0 && v < exp {
                     lo_dirty = lo_dirty.min(blk);
                     hi_dirty = hi_dirty.max(blk);
-                    *v = exp;
+                    staged_l2.push((weak.clone(), epoch, blk, exp));
+                    exp
+                } else {
+                    v
+                };
+                if blk == cur_blk {
+                    cur_blk_valid = eff;
                 }
             }
         }
@@ -2674,7 +2932,7 @@ impl Engine {
                 self.go(e, C_KVPREP, "k_build_full_sketch_l2", &ba, (n_blks as usize, NKV, 1), 128);
             }
         }
-        sk_buf
+        (sk_buf, cur_blk_valid)
     }
     /// True iff output row `span_idx` of the most recent forward step ran `k_loopcd_blend` (`omega > 0.0`).
     pub fn span_loopcd(&self, span_idx: usize) -> bool {
@@ -5134,9 +5392,10 @@ impl Engine {
         }
         assert_eq!(at, undo.rows.len());
         let blk = pos / crate::blocks::BLOCK;
-        let mut valid = lane.full_sketch_valid.borrow_mut();
-        if blk < valid.len() {
-            valid[blk] = 0;
+        let mut st = lane.full_sketch_valid.borrow_mut();
+        st.0 = st.0.wrapping_add(1);
+        if blk < st.1.len() {
+            st.1[blk] = 0;
         }
     }
     /// Zero uncommitted Layer 2 K/V positions from `from_pos` to buffer capacity (leaving the live
@@ -5147,8 +5406,9 @@ impl Engine {
         }
         {
             let first_blk = from_pos / crate::blocks::BLOCK;
-            let mut valid = lane.full_sketch_valid.borrow_mut();
-            for v in valid.iter_mut().skip(first_blk) {
+            let mut st = lane.full_sketch_valid.borrow_mut();
+            st.0 = st.0.wrapping_add(1);
+            for v in st.1.iter_mut().skip(first_blk) {
                 *v = 0;
             }
         }
@@ -5247,7 +5507,10 @@ impl Engine {
         omegas: Option<&[f32]>,
         one_pass_dry: Option<bool>,
     ) {
+        self.flush_completed_sketch_updates();
         self.guided_logit_rows.set(0);
+        let mut paged_sketch_updates: Vec<(crate::blocks::Slot, u32, u8)> = Vec::new();
+        let mut l2_sketch_updates: Vec<(L2SketchWeak, u64, usize, u8)> = Vec::new();
         validate_distinct_span_lanes(spans).unwrap_or_else(|err| panic!("{err}"));
         if let Some(mask) = span_logits_mask {
             assert!(!dec && verify_k.is_none(), "per-span logits mask applies only to prefill steps");
@@ -5493,8 +5756,9 @@ impl Engine {
             if !sparse_tasks.is_empty() {
                 let mut dirty_slots: Vec<[u32; 2]> = Vec::new();
                 let mut seen_pool_idx = std::collections::HashSet::new();
+                let mut staged_slot_valid: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
                 {
-                    let mut pools = self.block_pool.borrow_mut();
+                    let pools = self.block_pool.borrow();
                     for task in &sparse_tasks {
                         let si = task.span_idx as usize;
                         let pos = task.pos as usize;
@@ -5512,13 +5776,18 @@ impl Engine {
                             let Some(entry) = tables[si].get(crate::blocks::BlockKind::Full, bi).ok().flatten() else {
                                 continue;
                             };
-                            let cur_valid = pools.full.slot_sketch_valid_len(entry.slot()).unwrap_or(0);
+                            let slot = entry.slot();
+                            let cur_valid = staged_slot_valid
+                                .get(&slot.get())
+                                .copied()
+                                .unwrap_or_else(|| pools.full.slot_sketch_valid_len(slot).unwrap_or(0));
                             if cur_valid < exp {
-                                let p_idx = entry.slot().pool_index().get();
+                                let p_idx = slot.pool_index().get();
                                 if seen_pool_idx.insert(p_idx) {
                                     dirty_slots.push([p_idx, u32::from(exp)]);
                                 }
-                                let _ = pools.full.set_slot_sketch_valid_len(entry.slot(), exp);
+                                staged_slot_valid.insert(slot.get(), exp);
+                                paged_sketch_updates.push((slot, entry.generation(), exp));
                             }
                         }
                     }
@@ -5527,10 +5796,16 @@ impl Engine {
                             let cur_blk = sp.p0 / crate::blocks::BLOCK;
                             let bi = crate::blocks::BlockIndex::new(cur_blk as u32);
                             if let Some(entry) = tables[si].get(crate::blocks::BlockKind::Full, bi).ok().flatten() {
-                                let new_valid = ((sp.p0 & (crate::blocks::BLOCK - 1)) + 1) as u8;
-                                let prev = pools.full.slot_sketch_valid_len(entry.slot()).unwrap_or(0);
-                                if new_valid > prev {
-                                    let _ = pools.full.set_slot_sketch_valid_len(entry.slot(), new_valid);
+                                let slot = entry.slot();
+                                let prev = staged_slot_valid
+                                    .get(&slot.get())
+                                    .copied()
+                                    .unwrap_or_else(|| pools.full.slot_sketch_valid_len(slot).unwrap_or(0));
+                                let ib = sp.p0 & (crate::blocks::BLOCK - 1);
+                                let next_valid = crate::blocks::advance_contiguous_sketch_valid_len(prev, ib);
+                                if next_valid > prev {
+                                    staged_slot_valid.insert(slot.get(), next_valid);
+                                    paged_sketch_updates.push((slot, entry.generation(), next_valid));
                                 }
                             }
                         }
@@ -5672,13 +5947,21 @@ impl Engine {
                     let r0 = row0[si];
                     let sp_plan = sparse_full_decode_plan(pos, self.max_ctx, sparse_cfg, sparse_anchors);
                     if !sp_plan.passthrough {
-                        let _ = self.catch_up_l2_sketch(&e, sp.lane, pos);
+                        let (_, cur_blk_valid) =
+                            self.catch_up_l2_sketch(&e, sp.lane, pos, &mut l2_sketch_updates);
                         if one_pass_dry.is_none() {
                             let cur_blk = pos / crate::blocks::BLOCK;
-                            let new_valid = ((pos & (crate::blocks::BLOCK - 1)) + 1) as u8;
-                            let mut valid = sp.lane.full_sketch_valid.borrow_mut();
-                            if new_valid > valid[cur_blk] {
-                                valid[cur_blk] = new_valid;
+                            let ib = pos & (crate::blocks::BLOCK - 1);
+                            let next_valid =
+                                crate::blocks::advance_contiguous_sketch_valid_len(cur_blk_valid, ib);
+                            if next_valid > cur_blk_valid {
+                                let epoch = sp.lane.full_sketch_valid.borrow().0;
+                                l2_sketch_updates.push((
+                                    Rc::downgrade(&sp.lane.full_sketch_valid),
+                                    epoch,
+                                    cur_blk,
+                                    next_valid,
+                                ));
                             }
                         }
                         let sel_out_base = pass_sel_stride;
@@ -5976,9 +6259,9 @@ impl Engine {
                 }
             }
         }
-        if !dec && self.sparse_topk().is_some() && one_pass_dry.is_none() {
+        if !dec && verify_k.is_none() && self.sparse_topk().is_some() && one_pass_dry.is_none() {
             if blocked {
-                let mut pools = self.block_pool.borrow_mut();
+                let pools = self.block_pool.borrow();
                 for sp in spans {
                     let end_pos = sp.p0 + sp.t;
                     let lo_blk = sp.p0 / crate::blocks::BLOCK;
@@ -5990,7 +6273,7 @@ impl Engine {
                             let valid_toks = (end_pos - blk * crate::blocks::BLOCK).min(crate::blocks::BLOCK) as u8;
                             let prev = pools.full.slot_sketch_valid_len(entry.slot()).unwrap_or(0);
                             if valid_toks > prev {
-                                let _ = pools.full.set_slot_sketch_valid_len(entry.slot(), valid_toks);
+                                paged_sketch_updates.push((entry.slot(), entry.generation(), valid_toks));
                             }
                         }
                     }
@@ -6000,18 +6283,21 @@ impl Engine {
                     let end_pos = sp.p0 + sp.t;
                     let lo_blk = sp.p0 / crate::blocks::BLOCK;
                     let hi_blk = (end_pos - 1) / crate::blocks::BLOCK;
-                    let mut valid = sp.lane.full_sketch_valid.borrow_mut();
+                    let weak = Rc::downgrade(&sp.lane.full_sketch_valid);
+                    let st = sp.lane.full_sketch_valid.borrow();
+                    let epoch = st.0;
                     for blk in lo_blk..=hi_blk {
-                        if blk < valid.len() {
+                        if blk < st.1.len() {
                             let valid_toks = (end_pos - blk * crate::blocks::BLOCK).min(crate::blocks::BLOCK) as u8;
-                            if valid_toks > valid[blk] {
-                                valid[blk] = valid_toks;
+                            if valid_toks > st.1[blk] {
+                                l2_sketch_updates.push((weak.clone(), epoch, blk, valid_toks));
                             }
                         }
                     }
                 }
             }
         }
+        self.stage_pending_sketch_batch(cb, paged_sketch_updates, l2_sketch_updates);
         e.end();
     }
 
@@ -7777,12 +8063,12 @@ impl<'a> Run<'a> {
         t.next.set(pos + 64);
     }
     /// Commit one decode step. Tiered decoding can submit several command buffers per step.
-    pub fn step(&self, pos: usize, logits: bool, argmax: bool) -> DecodeStep {
+    pub fn step(&self, pos: usize, logits: bool, argmax: bool) -> DecodeStep<'a> {
         let cb = self.gpu.cmd();
         if !self.tier_on() {
             self.encode_step(&cb, pos, logits, argmax);
             cb.commit();
-            return DecodeStep { prior: Vec::new(), last: cb };
+            return DecodeStep { eng: self.eng, prior: Vec::new(), last: cb };
         }
         let t = self.lane.tier.as_ref().unwrap();
         // Rows this step overwrites go to the file first - in fact one split earlier than that (and in batches of 16), so the
@@ -7902,7 +8188,7 @@ impl<'a> Run<'a> {
         *t.plan.borrow_mut() = plan;
         t.loaded.set(usize::MAX);
         let mut cx = Cx { e: Enc::new(&cb), cb: Some(cb), prior: Vec::new() };
-        self.encode_step_cx(&mut cx, pos, logits, argmax);
+        self.encode_step_cx(&mut cx, None, pos, logits, argmax);
         let Cx { e, cb, prior } = cx;
         e.end();
         let cb = cb.unwrap();
@@ -7911,7 +8197,7 @@ impl<'a> Run<'a> {
         let h = t.half.get();
         t.pending.borrow_mut()[h] = Some(cb.clone());
         t.half.set(h ^ 1);
-        DecodeStep { prior, last: cb }
+        DecodeStep { eng: self.eng, prior, last: cb }
     }
     /// make the staging round of chunk `k` of the plan available: switch halves if it is a new one and read it from the file
     fn tier_load(&self, cx: &mut Cx, k: usize) {
@@ -8319,7 +8605,11 @@ impl<'a> Run<'a> {
     }
     pub fn reset(&self) {
         self.tier_reset();
-        self.lane.full_sketch_valid.borrow_mut().fill(0);
+        {
+            let mut st = self.lane.full_sketch_valid.borrow_mut();
+            st.0 = st.0.wrapping_add(1);
+            st.1.fill(0);
+        }
         self.lane.with_cs_buf(|b, off, len| unsafe {
             std::ptr::write_bytes((b.contents().as_ptr() as *mut u8).add(off), 0, len);
         });
@@ -8359,10 +8649,11 @@ impl<'a> Run<'a> {
         assert!(!self.tier_on(), "with the disk tier a step spans several command buffers: use step()");
         assert!(pos < self.kv_capacity(), "K/V capacity: call reserve() first");
         let mut cx = Cx { e: Enc::new(cb), cb: None, prior: Vec::new() };
-        self.encode_step_cx(&mut cx, pos, logits, argmax);
+        self.encode_step_cx(&mut cx, Some(cb), pos, logits, argmax);
         cx.e.end();
     }
-    fn encode_step_cx(&self, cx: &mut Cx, pos: usize, logits: bool, argmax: bool) {
+    fn encode_step_cx(&self, cx: &mut Cx, stage_cb: Option<&CmdBuf>, pos: usize, logits: bool, argmax: bool) {
+        self.flush_completed_sketch_updates();
         self.guided_logit_rows.set(0);
         let omega = self.loopcd_omega.get();
         let run_loopcd = logits && omega > 0.0;
@@ -8373,14 +8664,22 @@ impl<'a> Run<'a> {
         let sp_plan_step = sparse_full_decode_plan(pos, self.max_ctx, self.sparse_topk(), self.sparse_anchors());
         if !sp_plan_step.passthrough {
             assert!(!self.tier_on(), "--sparse-topk cannot be combined with --kv-disk");
-            let _ = self.catch_up_l2_sketch(e, self.lane, pos);
-            {
-                let cur_blk = pos / crate::blocks::BLOCK;
-                let new_valid = ((pos & (crate::blocks::BLOCK - 1)) + 1) as u8;
-                let mut valid = self.lane.full_sketch_valid.borrow_mut();
-                if new_valid > valid[cur_blk] {
-                    valid[cur_blk] = new_valid;
-                }
+            let mut l2_updates: Vec<(L2SketchWeak, u64, usize, u8)> = Vec::new();
+            let (_, cur_blk_valid) = self.catch_up_l2_sketch(e, self.lane, pos, &mut l2_updates);
+            let cur_blk = pos / crate::blocks::BLOCK;
+            let ib = pos & (crate::blocks::BLOCK - 1);
+            let next_valid = crate::blocks::advance_contiguous_sketch_valid_len(cur_blk_valid, ib);
+            if next_valid > cur_blk_valid {
+                let epoch = self.lane.full_sketch_valid.borrow().0;
+                l2_updates.push((
+                    Rc::downgrade(&self.lane.full_sketch_valid),
+                    epoch,
+                    cur_blk,
+                    next_valid,
+                ));
+            }
+            if let Some(cb) = stage_cb {
+                self.stage_pending_sketch_batch(cb, Vec::new(), l2_updates);
             }
             let task = SparseDecTask {
                 span_idx: 0,
@@ -9420,61 +9719,39 @@ pub fn sparse_full_decode_plan(
     sparse_topk: Option<usize>,
     sparse_anchors: usize,
 ) -> SparseDecodePlan {
-    let total_blocks = (pos / crate::blocks::BLOCK) + 1;
-    let Some(topk) = sparse_topk else {
+    if let Some(topk) = sparse_topk {
+        debug_assert!((SPARSE_MIN_TOPK..=SPARSE_MAX_TOPK).contains(&topk));
+        debug_assert!(sparse_anchors <= SPARSE_MAX_ANCHORS);
+    }
+    let bp = crate::blocks::sparse_block_window_plan(pos, sparse_anchors, SPARSE_RECENT_BLOCKS, sparse_topk);
+    if bp.passthrough {
         return SparseDecodePlan {
             passthrough: true,
-            total_blocks,
-            anchor_blocks: 0,
-            far_start_blk: 0,
-            n_far_blocks: 0,
-            recent_start_blk: 0,
-            top_k: 0,
-            total_sel_blocks: total_blocks,
-            blks_per_split: 1,
-            nsplit: 1,
-        };
-    };
-    debug_assert!((SPARSE_MIN_TOPK..=SPARSE_MAX_TOPK).contains(&topk));
-    debug_assert!(sparse_anchors <= SPARSE_MAX_ANCHORS);
-    let budget_blocks = sparse_anchors
-        .saturating_add(SPARSE_RECENT_BLOCKS)
-        .saturating_add(topk);
-    let budget_tokens = budget_blocks.saturating_mul(crate::blocks::BLOCK);
-    if pos < budget_tokens || total_blocks <= budget_blocks {
-        return SparseDecodePlan {
-            passthrough: true,
-            total_blocks,
-            anchor_blocks: sparse_anchors.min(total_blocks),
-            far_start_blk: 0,
-            n_far_blocks: 0,
-            recent_start_blk: total_blocks.saturating_sub(SPARSE_RECENT_BLOCKS),
-            top_k: 0,
-            total_sel_blocks: total_blocks,
+            total_blocks: bp.total_blocks,
+            anchor_blocks: bp.anchor_blocks,
+            far_start_blk: bp.far_start_blk,
+            n_far_blocks: bp.n_far_blocks,
+            recent_start_blk: bp.recent_start_blk,
+            top_k: bp.top_k,
+            total_sel_blocks: bp.total_sel_blocks,
             blks_per_split: 1,
             nsplit: 1,
         };
     }
-    let recent_start_blk = total_blocks - SPARSE_RECENT_BLOCKS;
-    let anchor_blocks = sparse_anchors.min(recent_start_blk);
-    let far_start_blk = anchor_blocks;
-    let n_far_blocks = recent_start_blk - far_start_blk;
-    let eff_top_k = topk.min(n_far_blocks);
-    let total_sel_blocks = anchor_blocks + eff_top_k + SPARSE_RECENT_BLOCKS;
     let max_slots = split_scratch_slots(max_ctx).max(1);
     let target_splits = 32usize.min(max_slots);
-    let blks_per_split = total_sel_blocks.div_ceil(target_splits).max(1);
-    let nsplit = total_sel_blocks.div_ceil(blks_per_split).max(1);
+    let blks_per_split = bp.total_sel_blocks.div_ceil(target_splits).max(1);
+    let nsplit = bp.total_sel_blocks.div_ceil(blks_per_split).max(1);
     debug_assert!(nsplit <= max_slots);
     SparseDecodePlan {
         passthrough: false,
-        total_blocks,
-        anchor_blocks,
-        far_start_blk,
-        n_far_blocks,
-        recent_start_blk,
-        top_k: eff_top_k,
-        total_sel_blocks,
+        total_blocks: bp.total_blocks,
+        anchor_blocks: bp.anchor_blocks,
+        far_start_blk: bp.far_start_blk,
+        n_far_blocks: bp.n_far_blocks,
+        recent_start_blk: bp.recent_start_blk,
+        top_k: bp.top_k,
+        total_sel_blocks: bp.total_sel_blocks,
         blks_per_split,
         nsplit,
     }

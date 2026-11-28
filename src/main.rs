@@ -35,6 +35,7 @@ const DEFAULT_MODEL: &str = "~/.lmstudio/models/lmstudio-community/Inkling-2-Min
 const CONTEXT_ALIGNMENT: usize = 64;
 // Inkling 2 Mini's eight full-attention slots address 16,384 K/V elements per token with u32 offsets.
 const MAX_CONTEXT: usize = ((u32::MAX as usize - 1) / 16_384 / CONTEXT_ALIGNMENT) * CONTEXT_ALIGNMENT;
+const _: () = assert!(MAX_CONTEXT.div_ceil(blocks::BLOCK) <= blocks::SPARSE_MAX_BLKS);
 
 const USAGE: &str = "inky - a hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini
 
@@ -63,9 +64,9 @@ options:
   --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
   --full-attn-budget N
                     opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
-  --sparse-topk N   opt-in dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (N >= 2; zero overhead below threshold)
+  --sparse-topk N   opt-in dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (N >= 2; pins anchors + 16 recent blocks = 961..=1024 trailing tokens; zero overhead below threshold)
   --sparse-anchors N
-                    pinned prefix 64-token Full blocks retained with --sparse-topk (default 4 = 256 tokens)
+                    pinned prefix 64-token Full blocks retained with --sparse-topk (requires --sparse-topk; default 4 = 256 tokens)
   --loopcd OMEGA    adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --raw             do not apply the chat template; print special tokens";
@@ -101,9 +102,9 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
   --full-attn-budget N
                     opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
-  --sparse-topk N   opt-in dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (N >= 2; zero overhead below threshold)
+  --sparse-topk N   opt-in dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (N >= 2; pins anchors + 16 recent blocks = 961..=1024 trailing tokens; zero overhead below threshold)
   --sparse-anchors N
-                    pinned prefix 64-token Full blocks retained with --sparse-topk (default 4 = 256 tokens)
+                    pinned prefix 64-token Full blocks retained with --sparse-topk (requires --sparse-topk; default 4 = 256 tokens)
   -n MAX            positive default Chat Completions reply budget (default 16384)";
 
 fn cli_error(error: String) -> ! {
@@ -364,6 +365,7 @@ fn parse_serve(
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
+    let mut sparse_anchors_set = false;
     let mut args = args.iter().map(String::as_str);
     while let Some(flag) = args.next() {
         let mut value = || {
@@ -410,10 +412,19 @@ fn parse_serve(
             "--draft-k" => o.draft_k = parse_draft_k(flag, value()?)?,
             "--full-attn-budget" => o.full_attn_budget = Some(parse_full_attn_budget(flag, value()?)?),
             "--sparse-topk" => o.sparse_topk = Some(parse_sparse_topk(flag, value()?)?),
-            "--sparse-anchors" => o.sparse_anchors = parse_sparse_anchors(flag, value()?)?,
+            "--sparse-anchors" => {
+                o.sparse_anchors = parse_sparse_anchors(flag, value()?)?;
+                sparse_anchors_set = true;
+            }
             "--allow-unauthenticated-non-loopback" => allow_unauthenticated = true,
             _ => return Err(format!("unknown serve option {flag}\n\n{SERVE_USAGE}")),
         }
+    }
+    if sparse_anchors_set && o.sparse_topk.is_none() {
+        return Err("--sparse-anchors requires --sparse-topk".into());
+    }
+    if o.sparse_topk.is_some() && o.dspark.is_some() {
+        return Err("--sparse-topk cannot be combined with --dspark".into());
     }
     if o.sparse_topk.is_some() && o.full_attn_budget.is_some() {
         return Err("--sparse-topk cannot be combined with --full-attn-budget".into());
@@ -696,8 +707,22 @@ mod cli_tests {
             assert!(cli(&["run", "--sparse-topk", bad]).is_err(), "CLI should reject --sparse-topk {bad}");
             assert!(serve_args(&["--sparse-topk", bad]).is_err(), "serve should reject --sparse-topk {bad}");
         }
-        assert!(cli(&["run", "--sparse-anchors", "4096"]).is_err());
-        assert!(serve_args(&["--sparse-anchors", "4096"]).is_err());
+        assert!(cli(&["run", "--sparse-topk", "4", "--sparse-anchors", "4096"]).is_err());
+        assert!(serve_args(&["--sparse-topk", "4", "--sparse-anchors", "4096"]).is_err());
+        for anchors_only in ["4", "8", "0"] {
+            assert!(cli(&["run", "--sparse-anchors", anchors_only])
+                .err()
+                .unwrap()
+                .contains("--sparse-anchors requires --sparse-topk"));
+            assert!(serve_args(&["--sparse-anchors", anchors_only])
+                .err()
+                .unwrap()
+                .contains("--sparse-anchors requires --sparse-topk"));
+        }
+        assert!(serve_args(&["--sparse-topk", "4", "--dspark", "mtp.gguf"])
+            .err()
+            .unwrap()
+            .contains("--sparse-topk cannot be combined with --dspark"));
         assert!(cli(&["run", "--sparse-topk", "4", "--kv-disk"])
             .err()
             .unwrap()
@@ -843,6 +868,7 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
         allow_mismatch: std::env::var("INK_ALLOW_MISMATCH").is_ok_and(|v| !v.is_empty() && v != "0"),
         max_lanes: None,
     };
+    let mut sparse_anchors_set = false;
     while let Some(a) = args.next() {
         let mut v = || args.next().ok_or_else(|| format!("missing value for {a}"));
         match a {
@@ -863,7 +889,10 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
             "--no-mpp" => o.no_mpp = true,
             "--full-attn-budget" => o.full_attn_budget = Some(parse_full_attn_budget(a, v()?)?),
             "--sparse-topk" => o.sparse_topk = Some(parse_sparse_topk(a, v()?)?),
-            "--sparse-anchors" => o.sparse_anchors = parse_sparse_anchors(a, v()?)?,
+            "--sparse-anchors" => {
+                o.sparse_anchors = parse_sparse_anchors(a, v()?)?;
+                sparse_anchors_set = true;
+            }
             "--allow-mismatch" => o.allow_mismatch = true,
             "--effort" => o.effort = parse_effort(a, v()?)?,
             "--system" => o.system = v()?.into(),
@@ -890,6 +919,9 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
     }
     if o.full_attn_budget.is_some() && o.kv_disk {
         return Err("--full-attn-budget cannot be combined with --kv-disk".into());
+    }
+    if sparse_anchors_set && o.sparse_topk.is_none() {
+        return Err("--sparse-anchors requires --sparse-topk".into());
     }
     if o.sparse_topk.is_some() && o.kv_disk {
         return Err("--sparse-topk cannot be combined with --kv-disk".into());

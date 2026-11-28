@@ -1,34 +1,34 @@
 ---------------------------- MODULE SparseTopk ----------------------------
-\* Lifecycle of BlockKind::Full WHT-2bit page sketches and dynamic Top-K
-\* sparse decode selection (src/blocks.rs, src/engine.rs, src/kernels.metal).
+\* Lifecycle of BlockKind::Full WHT-2bit page sketches, sub-block valid_len
+\* contiguity across passthrough/mixed-batch steps, layout disjointness, and
+\* dynamic Top-K sparse decode selection (src/blocks.rs, src/engine.rs, src/kernels.metal).
 \*
-\* Each 64-token Full pool slot tracks:
-\*   - generation `gen[s]` and reference count `refs[s]` in `BlockPool`;
-\*   - ground-truth KV content version `kvVer[s]` and true WHT-2bit score `trueScore[s]`;
-\*   - sidecar sketch version `skVer[s]` (`0` = cleared/dirty, else the KV version
-\*     summarized into `skScore[s]`).
+\* Recent-window slot semantics (matching `SPARSE_RECENT_BLOCKS = 16` in `src/engine.rs`):
+\*   - Pinning `Recent` block slots `(nblks - Recent)..(nblks - 1)` covers `(Recent - 1)`
+\*     sealed 64-token blocks plus `1..=64` positions in the active tail block
+\*     (`961..=1,024` trailing tokens in production when `Recent = 16`).
 \*
-\* Decode invariant (`sparse_full_decode_plan` + `k_score_full_sketch_dec`):
-\*   - BudgetBlocks == Anchors + Recent + TopK.
-\*   - Short-context passthrough: whenever `nblks <= BudgetBlocks`, sparse scoring
-\*     is skipped completely and decode attends exact dense `0..(nblks - 1)`.
-\*   - Active sparse retrieval: whenever `nblks > BudgetBlocks`, any dirty/restored
-\*     slot (`skVer[s] = 0`) is rebuilt from KV before scoring (`k_build_full_sketch_slots`),
-\*     anchors `0..(Anchors - 1)` and recent `(nblks - Recent)..(nblks - 1)` are pinned,
-\*     exact Top-K far blocks in `Anchors..(nblks - Recent - 1)` are chosen by
-\*     `(skScore DESC, blk ASC)`, and `selected` is compacted in strictly ascending
-\*     block-index order for deterministic split-K reduction.
+\* Sub-block contiguity invariant (`advance_contiguous_sketch_valid_len` in `src/blocks.rs`):
+\*   - Each block is modeled as 3 sub-blocks `SubBlocks == {1, 2, 3}` (prefix, mid-block, tail).
+\*   - `builtMask[s] \subseteq SubBlocks` records which sub-blocks have current WHT-2bit sketches.
+\*   - `validSub[s] \in 0..3` is the contiguous prefix `1..validSub[s]` known valid.
+\*   - When a passthrough lane writes a needle in sub-block 2 without sketching (`builtMask = {1}`,
+\*     `validSub = 1`) and then steps sub-block 3 in a mixed batch alongside a sparse lane
+\*     (`MixedBatchStepSub3`), `k_update_full_sketch_dec` builds sub-block 3 (`builtMask = {1, 3}`),
+\*     and `validSub` MUST remain `1` (never jump to `3` over unbuilt sub-block 2!) so `validSub < 3`
+\*     triggers full-slot catch-up (`k_build_full_sketch_slots`) once the lane becomes sparse.
 \*
 \* `Bug` selects reversed negative witnesses:
 \*   "nopassthrough" runs sparse selection at `nblks = BudgetBlocks`: PassthroughExact fails.
-\*   "stalesketch"   reusing a freed slot forgets to reset `skVer[s]` to 0, leaving the
-\*                   prior generation's sketch version/score live: SketchesFreshBeforeScore fails.
-\*   "spilldirty"    SSD restore marks `skVer[s] = 0` dirty, but decode omits dirty-slot
-\*                   catch-up before scoring: SketchesFreshBeforeScore fails.
+\*   "stalesketch"   reusing a freed slot forgets to clear its old sketch: SketchesFreshBeforeScore fails.
+\*   "spilldirty"    GPU SSD restore marks `validSub = 0`, but decode omits catch-up: SketchesFreshBeforeScore fails.
+\*   "mixedjump"     mixed-batch sub-block 3 update jumps `validSub` `1 -> 3` over unbuilt sub-block 2,
+\*                   skipping catch-up when the lane later goes sparse: SketchesFreshBeforeScore fails.
+\*   "badrank"       inverts Top-K score / tie-break order: TopKOptimal fails.
+\*   "badlayout"     omits `* 8` (`NKV`) in `pool_index * FULL_SKETCH_BYTES`: SketchLayoutDisjoint fails.
 \*   "dropanchor"    omits pinned prefix anchor blocks: AnchorsAndRecentPinned fails.
 \*   "droprecent"    omits pinned recent window blocks: AnchorsAndRecentPinned fails.
-\*   "unsorted"      emits `Anchor \o Recent \o TopK` without ascending block compaction:
-\*                   SelectedSortedUnique fails.
+\*   "unsorted"      emits `Anchor \o Recent \o TopK` without ascending compaction: SelectedSortedUnique fails.
 EXTENDS Integers, FiniteSets, Sequences, TLC
 
 CONSTANTS Capacity, MaxGen, Anchors, Recent, TopK, MaxBlocks, Bug
@@ -41,15 +41,26 @@ ASSUME /\ Capacity \in Nat \ {0}
        /\ MaxBlocks > Anchors + Recent + TopK
        /\ MaxBlocks <= Capacity
        /\ Bug \in {"none", "nopassthrough", "stalesketch", "spilldirty",
+                   "mixedjump", "badrank", "badlayout",
                    "dropanchor", "droprecent", "unsorted"}
 
 Slots == 1..Capacity
 Blocks == 0..(MaxBlocks - 1)
 Scores == 1..2
+SubBlocks == {1, 2, 3}
 BudgetBlocks == Anchors + Recent + TopK
+FullSketchBytes == 17408
+HeadSketchBytes == 272
 
-VARIABLES gen, refs, kvVer, trueScore, skVer, skScore, nblks, bt, btGen, mode, selected
-vars == <<gen, refs, kvVer, trueScore, skVer, skScore, nblks, bt, btGen, mode, selected>>
+VARIABLES gen, refs, skBase, kvVer, trueScore, skVer, skScore, validSub, builtMask,
+          nblks, bt, btGen, mode, selected
+vars == <<gen, refs, skBase, kvVer, trueScore, skVer, skScore, validSub, builtMask,
+          nblks, bt, btGen, mode, selected>>
+
+SlotBaseAddr(s) ==
+  IF Bug = "badlayout"
+  THEN ((s - 1) * 8) * HeadSketchBytes
+  ELSE ((s - 1) * 8 * 8) * HeadSketchBytes
 
 SortAsc(S) ==
   [i \in 1..Cardinality(S) |->
@@ -57,20 +68,26 @@ SortAsc(S) ==
 
 SeqSet(seq) == {seq[i] : i \in 1..Len(seq)}
 
-RankBetter(scoreFn, b1, b2) ==
-  \/ scoreFn[b1] > scoreFn[b2]
-  \/ (scoreFn[b1] = scoreFn[b2] /\ b1 < b2)
+CandidateOutranks(scoreFn, b1, b2) ==
+  IF Bug = "badrank"
+  THEN \/ scoreFn[b1] < scoreFn[b2]
+       \/ (scoreFn[b1] = scoreFn[b2] /\ b1 > b2)
+  ELSE \/ scoreFn[b1] > scoreFn[b2]
+       \/ (scoreFn[b1] = scoreFn[b2] /\ b1 < b2)
 
 TopKFar(F, scoreFn) ==
-  {b \in F : Cardinality({x \in F \ {b} : RankBetter(scoreFn, x, b)}) < TopK}
+  {b \in F : Cardinality({x \in F \ {b} : CandidateOutranks(scoreFn, x, b)}) < TopK}
 
 TypeOK ==
   /\ gen \in [Slots -> 0..MaxGen]
   /\ refs \in [Slots -> 0..1]
+  /\ skBase \in [Slots -> 0..(Capacity * FullSketchBytes)]
   /\ kvVer \in [Slots -> 0..MaxGen]
   /\ trueScore \in [Slots -> {0} \cup Scores]
   /\ skVer \in [Slots -> 0..MaxGen]
   /\ skScore \in [Slots -> {0} \cup Scores]
+  /\ validSub \in [Slots -> 0..3]
+  /\ builtMask \in [Slots -> SUBSET SubBlocks]
   /\ nblks \in 0..MaxBlocks
   /\ bt \in [Blocks -> {0} \cup Slots]
   /\ btGen \in [Blocks -> 0..MaxGen]
@@ -80,18 +97,21 @@ TypeOK ==
 Init ==
   /\ gen = [s \in Slots |-> 0]
   /\ refs = [s \in Slots |-> 0]
+  /\ skBase = [s \in Slots |-> 0]
   /\ kvVer = [s \in Slots |-> 0]
   /\ trueScore = [s \in Slots |-> 0]
   /\ skVer = [s \in Slots |-> 0]
   /\ skScore = [s \in Slots |-> 0]
+  /\ validSub = [s \in Slots |-> 0]
+  /\ builtMask = [s \in Slots |-> {}]
   /\ nblks = 0
   /\ bt = [b \in Blocks |-> 0]
   /\ btGen = [b \in Blocks |-> 0]
   /\ mode = "idle"
   /\ selected = <<>>
 
-\* Allocate free Full slot `s`, bump its generation, write block `nblks` KV (`score = sc`),
-\* and build its WHT-2bit sketch (unless `Bug = "stalesketch"` forgets to clear a reused slot's old sketch).
+\* Allocate free Full slot `s`, bump its generation, write all 3 sub-blocks (`score = sc`),
+\* and build its full WHT-2bit sketch (unless `Bug = "stalesketch"` forgets to clear a reused slot's old sketch).
 AppendBlock(s, sc) ==
   /\ nblks < MaxBlocks
   /\ s \in Slots /\ refs[s] = 0 /\ gen[s] < MaxGen
@@ -100,18 +120,62 @@ AppendBlock(s, sc) ==
          keepStale == (Bug = "stalesketch" /\ gen[s] > 0 /\ skVer[s] > 0)
      IN /\ gen' = [gen EXCEPT ![s] = g1]
         /\ refs' = [refs EXCEPT ![s] = 1]
+        /\ skBase' = [skBase EXCEPT ![s] = SlotBaseAddr(s)]
         /\ kvVer' = [kvVer EXCEPT ![s] = g1]
         /\ trueScore' = [trueScore EXCEPT ![s] = sc]
         /\ skVer' = [skVer EXCEPT ![s] = IF keepStale THEN @ ELSE g1]
         /\ skScore' = [skScore EXCEPT ![s] = IF keepStale THEN @ ELSE sc]
+        /\ validSub' = [validSub EXCEPT ![s] = 3]
+        /\ builtMask' = [builtMask EXCEPT ![s] = SubBlocks]
         /\ bt' = [bt EXCEPT ![nblks] = s]
         /\ btGen' = [btGen EXCEPT ![nblks] = g1]
         /\ nblks' = nblks + 1
         /\ mode' = "idle"
         /\ selected' = <<>>
 
-\* Evict mapped block `b` to SSD and restore its KV bytes into slot `s` (`on_slot_restored_from_spill`
-\* marks `skVer'[s] = 0` dirty so GPU `k_build_full_sketch_slots` rebuilds it before scoring).
+\* Short-context passthrough lane writes sub-block 1 with sketch (`validSub = 1, builtMask = {1}`),
+\* then advances passthrough across sub-block 2 (containing `sc`, e.g. needle `sc = 2`) without sketching.
+AppendLazyPassthroughBlock(s, sc) ==
+  /\ nblks < BudgetBlocks
+  /\ s \in Slots /\ refs[s] = 0 /\ gen[s] < MaxGen
+  /\ sc \in Scores
+  /\ LET g1 == gen[s] + 1
+     IN /\ gen' = [gen EXCEPT ![s] = g1]
+        /\ refs' = [refs EXCEPT ![s] = 1]
+        /\ skBase' = [skBase EXCEPT ![s] = SlotBaseAddr(s)]
+        /\ kvVer' = [kvVer EXCEPT ![s] = g1]
+        /\ trueScore' = [trueScore EXCEPT ![s] = sc]
+        /\ skVer' = [skVer EXCEPT ![s] = 0]
+        /\ skScore' = [skScore EXCEPT ![s] = 1]
+        /\ validSub' = [validSub EXCEPT ![s] = 1]
+        /\ builtMask' = [builtMask EXCEPT ![s] = {1}]
+        /\ bt' = [bt EXCEPT ![nblks] = s]
+        /\ btGen' = [btGen EXCEPT ![nblks] = g1]
+        /\ nblks' = nblks + 1
+        /\ mode' = "idle"
+        /\ selected' = <<>>
+
+\* Passthrough lane steps sub-block 3 in a mixed batch alongside a sparse lane:
+\* `k_update_full_sketch_dec` builds sub-block 3 (`builtMask \cup {3}`), and `advance_contiguous_sketch_valid_len`
+\* advances `validSub` to 3 ONLY if `validSub >= 2` (unless `Bug = "mixedjump"` jumps `1 -> 3`!).
+MixedBatchStepSub3(b) ==
+  /\ nblks > 0 /\ nblks <= BudgetBlocks
+  /\ b \in 0..(nblks - 1)
+  /\ LET s == bt[b]
+     IN /\ s \in Slots
+        /\ validSub[s] < 3
+        /\ 3 \notin builtMask[s]
+        /\ builtMask' = [builtMask EXCEPT ![s] = @ \cup {3}]
+        /\ validSub' = [validSub EXCEPT ![s] =
+                          IF Bug = "mixedjump"
+                          THEN 3
+                          ELSE IF validSub[s] >= 2 THEN 3 ELSE validSub[s]]
+        /\ mode' = "idle"
+        /\ selected' = <<>>
+        /\ UNCHANGED <<gen, refs, skBase, kvVer, trueScore, skVer, skScore, nblks, bt, btGen>>
+
+\* GPU SSD restore: evict mapped block `b` and restore its KV bytes into `s`, marking `validSub = 0` dirty
+\* so `k_build_full_sketch_slots` rebuilds all sub-blocks before the next sparse score.
 SpillRestoreBlock(b, s) ==
   /\ b \in 0..(nblks - 1)
   /\ LET old == bt[b]
@@ -121,10 +185,37 @@ SpillRestoreBlock(b, s) ==
                sc == trueScore[old]
            IN /\ gen' = [gen EXCEPT ![s] = g1]
               /\ refs' = [x \in Slots |-> IF x = s THEN 1 ELSE IF x = old THEN 0 ELSE refs[x]]
+              /\ skBase' = [skBase EXCEPT ![s] = SlotBaseAddr(s)]
               /\ kvVer' = [kvVer EXCEPT ![s] = g1]
               /\ trueScore' = [trueScore EXCEPT ![s] = sc]
               /\ skVer' = [skVer EXCEPT ![s] = 0]
               /\ skScore' = [skScore EXCEPT ![s] = 0]
+              /\ validSub' = [validSub EXCEPT ![s] = 0]
+              /\ builtMask' = [builtMask EXCEPT ![s] = {}]
+              /\ bt' = [bt EXCEPT ![b] = s]
+              /\ btGen' = [btGen EXCEPT ![b] = g1]
+              /\ UNCHANGED nblks
+              /\ mode' = "idle"
+              /\ selected' = <<>>
+
+\* Host SSD restore (`BlockPool::on_slot_restored_from_spill` on host storage): restores KV bytes into `s`
+\* and immediately recomputes all sub-blocks on CPU (`validSub = 3, builtMask = SubBlocks`).
+HostSpillRestoreBlock(b, s) ==
+  /\ b \in 0..(nblks - 1)
+  /\ LET old == bt[b]
+     IN /\ old \in Slots
+        /\ s \in Slots /\ (s = old \/ refs[s] = 0) /\ gen[s] < MaxGen
+        /\ LET g1 == gen[s] + 1
+               sc == trueScore[old]
+           IN /\ gen' = [gen EXCEPT ![s] = g1]
+              /\ refs' = [x \in Slots |-> IF x = s THEN 1 ELSE IF x = old THEN 0 ELSE refs[x]]
+              /\ skBase' = [skBase EXCEPT ![s] = SlotBaseAddr(s)]
+              /\ kvVer' = [kvVer EXCEPT ![s] = g1]
+              /\ trueScore' = [trueScore EXCEPT ![s] = sc]
+              /\ skVer' = [skVer EXCEPT ![s] = g1]
+              /\ skScore' = [skScore EXCEPT ![s] = sc]
+              /\ validSub' = [validSub EXCEPT ![s] = 3]
+              /\ builtMask' = [builtMask EXCEPT ![s] = SubBlocks]
               /\ bt' = [bt EXCEPT ![b] = s]
               /\ btGen' = [btGen EXCEPT ![b] = g1]
               /\ UNCHANGED nblks
@@ -140,7 +231,7 @@ ResetLane ==
   /\ btGen' = [b \in Blocks |-> 0]
   /\ mode' = "idle"
   /\ selected' = <<>>
-  /\ UNCHANGED <<gen, kvVer, trueScore, skVer, skScore>>
+  /\ UNCHANGED <<gen, skBase, kvVer, trueScore, skVer, skScore, validSub, builtMask>>
 
 \* Execute one full-attention decode step over `0..(nblks - 1)`.
 DecodeStep ==
@@ -150,16 +241,13 @@ DecodeStep ==
      IN IF usePassthrough
         THEN /\ mode' = "passthrough"
              /\ selected' = [i \in 1..nblks |-> i - 1]
-             /\ UNCHANGED <<gen, refs, kvVer, trueScore, skVer, skScore, nblks, bt, btGen>>
+             /\ UNCHANGED <<gen, refs, skBase, kvVer, trueScore, skVer, skScore, validSub, builtMask, nblks, bt, btGen>>
         ELSE LET mappedSlots == {bt[b] : b \in 0..(nblks - 1)}
-                 skVer1 == [s \in Slots |->
-                             IF Bug # "spilldirty" /\ s \in mappedSlots /\ skVer[s] = 0
-                             THEN kvVer[s]
-                             ELSE skVer[s]]
-                 skScore1 == [s \in Slots |->
-                               IF Bug # "spilldirty" /\ s \in mappedSlots /\ skVer[s] = 0
-                               THEN trueScore[s]
-                               ELSE skScore[s]]
+                 catchUp(s) == (Bug # "spilldirty") /\ (s \in mappedSlots) /\ (validSub[s] < 3)
+                 validSub1 == [s \in Slots |-> IF catchUp(s) THEN 3 ELSE validSub[s]]
+                 builtMask1 == [s \in Slots |-> IF catchUp(s) THEN SubBlocks ELSE builtMask[s]]
+                 skVer1 == [s \in Slots |-> IF catchUp(s) THEN kvVer[s] ELSE skVer[s]]
+                 skScore1 == [s \in Slots |-> IF catchUp(s) THEN trueScore[s] ELSE skScore[s]]
                  blkScore == [b \in 0..(nblks - 1) |-> skScore1[bt[b]]]
                  anchorSet == IF Bug = "dropanchor" THEN {} ELSE 0..(Anchors - 1)
                  recentSet == IF Bug = "droprecent" THEN {} ELSE (nblks - Recent)..(nblks - 1)
@@ -169,28 +257,42 @@ DecodeStep ==
                  selSeq == IF Bug = "unsorted"
                            THEN SortAsc(anchorSet) \o SortAsc(recentSet) \o SortAsc(topkSet)
                            ELSE SortAsc(selUnion)
-             IN /\ skVer' = skVer1
+             IN /\ validSub' = validSub1
+                /\ builtMask' = builtMask1
+                /\ skVer' = skVer1
                 /\ skScore' = skScore1
                 /\ mode' = "sparse"
                 /\ selected' = selSeq
-                /\ UNCHANGED <<gen, refs, kvVer, trueScore, nblks, bt, btGen>>
+                /\ UNCHANGED <<gen, refs, skBase, kvVer, trueScore, nblks, bt, btGen>>
 
 Next ==
   \/ \E s \in Slots, sc \in Scores : AppendBlock(s, sc)
+  \/ \E s \in Slots, sc \in Scores : AppendLazyPassthroughBlock(s, sc)
+  \/ \E b \in Blocks : MixedBatchStepSub3(b)
   \/ \E b \in Blocks, s \in Slots : SpillRestoreBlock(b, s)
+  \/ \E b \in Blocks, s \in Slots : HostSpillRestoreBlock(b, s)
   \/ ResetLane
   \/ DecodeStep
 
 Spec == Init /\ [][Next]_vars
 
-\* 1. Short-context passthrough runs iff `nblks <= BudgetBlocks`, attending exact `0..(nblks - 1)`.
+\* 1. Every live slot `s` (`refs[s] > 0`) has exact base `(s - 1) * FULL_SKETCH_BYTES` (`pool_index * 17,408`)
+\*    and pairwise non-overlapping `17,408`-byte sketch storage across all live slots.
+SketchLayoutDisjoint ==
+  /\ \A s \in Slots :
+       (refs[s] > 0) => (skBase[s] = (s - 1) * FullSketchBytes)
+  /\ \A s1, s2 \in Slots :
+       (s1 # s2 /\ refs[s1] > 0 /\ refs[s2] > 0) =>
+         (skBase[s1] + FullSketchBytes <= skBase[s2] \/ skBase[s2] + FullSketchBytes <= skBase[s1])
+
+\* 2. Short-context passthrough runs iff `nblks <= BudgetBlocks`, attending exact `0..(nblks - 1)`.
 PassthroughExact ==
   /\ (mode = "passthrough") =>
        /\ nblks <= BudgetBlocks
        /\ selected = [i \in 1..nblks |-> i - 1]
   /\ (mode = "sparse") => nblks > BudgetBlocks
 
-\* 2. Every block scored or attended in sparse mode has a fresh current-generation sketch matching KV.
+\* 3. Every block scored or attended in sparse mode has all 3 sub-blocks built and current with KV.
 SketchesFreshBeforeScore ==
   (mode = "sparse") =>
     \A b \in 0..(nblks - 1) :
@@ -198,28 +300,32 @@ SketchesFreshBeforeScore ==
       IN /\ s \in Slots
          /\ btGen[b] = gen[s]
          /\ kvVer[s] = gen[s]
+         /\ validSub[s] = 3
+         /\ builtMask[s] = SubBlocks
          /\ skVer[s] = kvVer[s]
          /\ skScore[s] = trueScore[s]
 
-\* 3. Every anchor block `0..(Anchors - 1)` and recent block `(nblks - Recent)..(nblks - 1)` is retained.
+\* 4. Every anchor block `0..(Anchors - 1)` and recent block `(nblks - Recent)..(nblks - 1)` is retained.
 AnchorsAndRecentPinned ==
   (mode = "sparse") =>
     /\ (0..(Anchors - 1)) \subseteq SeqSet(selected)
     /\ ((nblks - Recent)..(nblks - 1)) \subseteq SeqSet(selected)
 
-\* 4. Selected block indices are strictly ascending (unique + deterministic split-K order) and exact-sized.
+\* 5. Selected block indices are strictly ascending (unique + deterministic split-K order) and exact-sized.
 SelectedSortedUnique ==
   /\ (mode # "idle") =>
        \A i \in 1..(Len(selected) - 1) : selected[i] < selected[i + 1]
   /\ (mode = "sparse") => Len(selected) = BudgetBlocks
 
-\* 5. Sparse Top-K chooses the exact highest-scoring far blocks (with deterministic ascending tie-break).
+\* 6. Non-circular optimality check directly against ground-truth `trueScore[bt[...]]`:
+\*    every selected far block has `trueScore >` (or `=` with smaller block index `<`) every unselected far block.
 TopKOptimal ==
   (mode = "sparse") =>
     LET farSet == Anchors..(nblks - Recent - 1)
         chosenFar == SeqSet(selected) \cap farSet
         droppedFar == farSet \ chosenFar
-        blkScore == [b \in 0..(nblks - 1) |-> skScore[bt[b]]]
     IN /\ Cardinality(chosenFar) = TopK
-       /\ \A bc \in chosenFar, bd \in droppedFar : RankBetter(blkScore, bc, bd)
+       /\ \A bc \in chosenFar, bd \in droppedFar :
+            \/ trueScore[bt[bc]] > trueScore[bt[bd]]
+            \/ (trueScore[bt[bc]] = trueScore[bt[bd]] /\ bc < bd)
 =============================================================================

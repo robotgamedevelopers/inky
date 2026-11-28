@@ -60,6 +60,8 @@ pub const WHT2_SUB_TOKS: usize = BLOCK / WHT2_NSUB;
 pub const WHT2_HEAD_SKETCH_BYTES: usize = 272;
 /// Sketch sidecar bytes per 64-token `BlockKind::Full` slot (`8` passes × `8` KV heads × `272 B` = `17,408 B`).
 pub const FULL_SKETCH_BYTES: usize = FULL_PASSES * NKV * WHT2_HEAD_SKETCH_BYTES;
+/// Maximum 64-token `Full` blocks addressable by `k_score_full_sketch_dec`'s TG mask (`128 * 32 = 4,096` blocks = `262,144` tokens).
+pub const SPARSE_MAX_BLKS: usize = 4096;
 
 /// Optimal N(0,1) 2-bit Lloyd-Max reconstruction centroids (Max 1960; thresholds `-0.9815988, 0.0, +0.9815988`).
 pub const WHT2_LM2_VAL: [f32; 4] = [-1.5104176, -0.45278004, 0.45278004, 1.5104176];
@@ -292,7 +294,18 @@ pub fn score_wht2_head_sketch_cpu(
             }
         }
         for h in 0..3 {
-            let dot: f32 = q_rot[h].iter().zip(&k_deq).map(|(&qv, &kv)| qv * kv).sum();
+            let mut quarter_sums = [0.0f32; 4];
+            for (pp, qs) in quarter_sums.iter_mut().enumerate() {
+                let mut acc = 0.0f32;
+                for c in 0..8 {
+                    let base = pp * 32 + c * 4;
+                    let d4 = (q_rot[h][base] * k_deq[base] + q_rot[h][base + 1] * k_deq[base + 1])
+                        + (q_rot[h][base + 2] * k_deq[base + 2] + q_rot[h][base + 3] * k_deq[base + 3]);
+                    acc += d4;
+                }
+                *qs = acc;
+            }
+            let dot = (quarter_sums[0] + quarter_sums[1]) + (quarter_sums[2] + quarter_sums[3]);
             let s = dot * sc - sink_group[h];
             if s > page_best {
                 page_best = s;
@@ -300,6 +313,172 @@ pub fn score_wht2_head_sketch_cpu(
         }
     }
     page_best
+}
+
+/// Checked byte offset of `(pool_index, pass_idx, kv_head)`'s `272`-byte `Wht2HeadSketch` inside `sketch_slab`.
+/// At `(pass_idx = 0, kv_head = 0)`, equals `pool_index * FULL_SKETCH_BYTES` (`pool_index * 17_408`).
+#[inline]
+pub fn sparse_sketch_byte_offset(pool_index: u32, pass_idx: u32, kv_head: u32) -> Result<usize, BlockError> {
+    if pass_idx as usize >= FULL_PASSES || kv_head as usize >= NKV {
+        return Err(BlockError::OutOfRange);
+    }
+    let head_idx = (pool_index as u64)
+        .checked_mul(FULL_PASSES as u64)
+        .and_then(|v| v.checked_add(pass_idx as u64))
+        .and_then(|v| v.checked_mul(NKV as u64))
+        .and_then(|v| v.checked_add(kv_head as u64))
+        .ok_or(BlockError::Overflow)?;
+    let byte_off = head_idx
+        .checked_mul(WHT2_HEAD_SKETCH_BYTES as u64)
+        .ok_or(BlockError::Overflow)?;
+    usize::try_from(byte_off).map_err(|_| BlockError::Overflow)
+}
+
+/// Update the contiguous `sketch_valid_len` (`0..=64`) of a `BlockKind::Full` block after an
+/// incremental single-subblock decode kernel (`k_update_full_sketch_dec` / `k_kvprep_l2_dec`)
+/// writes the 8-token sub-block containing `ib = pos & 63` (`sb_start = (ib / 8) * 8 .. ib + 1`).
+///
+/// Invariant: `sketch_valid_len` is strictly the contiguous prefix `[0 .. valid_len)` whose
+/// sub-blocks are valid. If `prev_valid < sb_start` (e.g. a passthrough lane skipped earlier
+/// sub-blocks and stepped mid-block in a mixed batch), `prev_valid` is NOT raised over the
+/// unbuilt gap so `cur_valid < expected` triggers a full-slot catch-up when the lane becomes sparse.
+#[inline]
+pub fn advance_contiguous_sketch_valid_len(prev_valid: u8, ib: usize) -> u8 {
+    debug_assert!(ib < BLOCK);
+    let sb_start = ((ib / WHT2_SUB_TOKS) * WHT2_SUB_TOKS) as u8;
+    let end = (ib + 1) as u8;
+    if prev_valid >= sb_start {
+        prev_valid.max(end)
+    } else {
+        prev_valid
+    }
+}
+
+/// Monotone `f32 -> u32` order key matching `sparse_float_to_ord` in `src/kernels.metal`
+/// (`NaN -> 0`, `-0.0 == +0.0 -> 0x8000_0000`, strictly order-preserving across `-inf..+inf`).
+#[inline]
+pub fn sparse_float_to_ord_cpu(x: f32) -> u32 {
+    let raw = x.to_bits();
+    if (raw & 0x7fff_ffff) > 0x7f80_0000 {
+        return 0;
+    }
+    if x == 0.0 {
+        return 0x8000_0000;
+    }
+    if (raw & 0x8000_0000) != 0 {
+        !raw
+    } else {
+        raw ^ 0x8000_0000
+    }
+}
+
+/// Pure block-window partition for `--sparse-topk` at token position `pos` (`total_blocks = pos / 64 + 1`).
+/// `recent_blocks` pins `[total_blocks - recent_blocks .. total_blocks)` (`961..=1,024` trailing tokens when `recent_blocks = 16`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SparseBlockPlan {
+    pub passthrough: bool,
+    pub total_blocks: usize,
+    pub anchor_blocks: usize,
+    pub far_start_blk: usize,
+    pub n_far_blocks: usize,
+    pub recent_start_blk: usize,
+    pub top_k: usize,
+    pub total_sel_blocks: usize,
+}
+
+#[inline]
+pub fn sparse_block_window_plan(
+    pos: usize,
+    anchor_blocks: usize,
+    recent_blocks: usize,
+    sparse_topk: Option<usize>,
+) -> SparseBlockPlan {
+    let total_blocks = (pos / BLOCK) + 1;
+    let Some(topk) = sparse_topk else {
+        return SparseBlockPlan {
+            passthrough: true,
+            total_blocks,
+            anchor_blocks: 0,
+            far_start_blk: 0,
+            n_far_blocks: 0,
+            recent_start_blk: 0,
+            top_k: 0,
+            total_sel_blocks: total_blocks,
+        };
+    };
+    let budget_blocks = anchor_blocks.saturating_add(recent_blocks).saturating_add(topk);
+    let budget_tokens = budget_blocks.saturating_mul(BLOCK);
+    if pos < budget_tokens || total_blocks <= budget_blocks {
+        return SparseBlockPlan {
+            passthrough: true,
+            total_blocks,
+            anchor_blocks: anchor_blocks.min(total_blocks),
+            far_start_blk: 0,
+            n_far_blocks: 0,
+            recent_start_blk: total_blocks.saturating_sub(recent_blocks),
+            top_k: 0,
+            total_sel_blocks: total_blocks,
+        };
+    }
+    let recent_start_blk = total_blocks - recent_blocks;
+    let eff_anchors = anchor_blocks.min(recent_start_blk);
+    let far_start_blk = eff_anchors;
+    let n_far_blocks = recent_start_blk - far_start_blk;
+    let eff_top_k = topk.min(n_far_blocks);
+    let total_sel_blocks = eff_anchors + eff_top_k + recent_blocks;
+    SparseBlockPlan {
+        passthrough: false,
+        total_blocks,
+        anchor_blocks: eff_anchors,
+        far_start_blk,
+        n_far_blocks,
+        recent_start_blk,
+        top_k: eff_top_k,
+        total_sel_blocks,
+    }
+}
+
+/// CPU reference Top-K block selector & compactor matching `k_score_full_sketch_dec` in `src/kernels.metal`
+/// bit-for-bit: ranks `far_scores` (`far_start_blk .. far_start_blk + far_scores.len()`) by
+/// `(sparse_float_to_ord_cpu(score) DESC, blk ASC)`, pins `0..anchor_blocks` and `recent_start_blk..total_blocks`,
+/// and returns the strictly ascending deduplicated block-index list.
+pub fn select_sparse_topk_cpu(
+    anchor_blocks: usize,
+    far_start_blk: usize,
+    recent_start_blk: usize,
+    total_blocks: usize,
+    top_k: usize,
+    far_scores: &[f32],
+) -> Vec<u32> {
+    let capped_total = total_blocks.min(SPARSE_MAX_BLKS);
+    let capped_anchors = anchor_blocks.min(capped_total);
+    let capped_recent = recent_start_blk.min(capped_total);
+    let nfar = far_scores.len().min(SPARSE_MAX_BLKS);
+    let k_ret = top_k.min(nfar);
+
+    let mut sel: Vec<u32> = Vec::with_capacity(capped_anchors + k_ret + (capped_total - capped_recent));
+    for b in 0..capped_anchors {
+        sel.push(b as u32);
+    }
+    if k_ret > 0 && nfar > 0 {
+        let mut cands: Vec<(u32, u32)> = far_scores[..nfar]
+            .iter()
+            .enumerate()
+            .map(|(p, &s)| (sparse_float_to_ord_cpu(s), (far_start_blk + p) as u32))
+            .collect();
+        cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for &(_, blk) in cands.iter().take(k_ret) {
+            if (blk as usize) < capped_total {
+                sel.push(blk);
+            }
+        }
+    }
+    for b in capped_recent..capped_total {
+        sel.push(b as u32);
+    }
+    sel.sort_unstable();
+    sel.dedup();
+    sel
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -645,6 +824,10 @@ pub fn parse_metal_kv_layout(kernels_src: &str, prefill_src: &str) -> Result<Met
     let hd = parse_c_define_u32(kernels_src, "HD")?;
     let kv_blk = parse_c_define_u32(kernels_src, "KV_BLK")?;
     let kv_blk_mask = parse_c_define_u32(kernels_src, "KV_BLK_MASK")?;
+    let sparse_max_blks = parse_c_define_u32(kernels_src, "SPARSE_MAX_BLKS")?;
+    if sparse_max_blks as usize != SPARSE_MAX_BLKS {
+        return Err("SPARSE_MAX_BLKS mismatch between Rust and Metal");
+    }
     if kv_blk == 0 || !kv_blk.is_power_of_two() || kv_blk_mask != kv_blk - 1 {
         return Err("KV_BLK / KV_BLK_MASK inconsistent");
     }
@@ -979,9 +1162,11 @@ pub struct BlockPool {
     slots: Vec<SlotRecord>,
     gpu_zero_pending: Vec<bool>,
     slabs: Vec<SlabStorage>,
-    /// Compact `WHT-2bit` page sketch sidecar (`17,408` bytes per `BlockKind::Full` slot; `None` on `Window`).
+    /// True iff `--sparse-topk` `WHT-2bit` page sketches are enabled on this `BlockKind::Full` pool (`false` by default = 0 sketch bytes).
+    with_sketches: bool,
+    /// Compact `WHT-2bit` page sketch sidecar (`17,408` bytes per `BlockKind::Full` slot when `with_sketches`; `None` otherwise).
     sketch_slab: Option<SlabStorage>,
-    /// Number of valid positions (`0..=64`) currently reflected in each `Full` slot's sketch (`0` = dirty/unbuilt).
+    /// Number of contiguous valid positions (`0..=64`) reflected in each `Full` slot's sketch (`0` = dirty/unbuilt; empty when `!with_sketches`).
     sketch_valid_len: Vec<u8>,
     /// Present when this pool allocates Metal buffers.
     #[cfg(not(standalone_blocks))]
@@ -999,6 +1184,7 @@ impl Clone for BlockPool {
             gpu_zero_pending: self.gpu_zero_pending.clone(),
             // A cloned GPU buffer is another retain of the same allocation.
             slabs: self.slabs.clone(),
+            with_sketches: self.with_sketches,
             sketch_slab: self.sketch_slab.clone(),
             sketch_valid_len: self.sketch_valid_len.clone(),
             #[cfg(not(standalone_blocks))]
@@ -1029,15 +1215,21 @@ impl fmt::Debug for BlockPool {
 pub const CLEARED_GPU_TABLE_ENTRY: u64 = u64::MAX;
 
 impl BlockPool {
-    /// Host bytes at fp16 (`kvb` 2), one contiguous slab, zero-filled. No Metal device.
+    /// Host bytes at fp16 (`kvb` 2), one contiguous slab, zero-filled, no sketch sidecar (`0` sketch bytes).
     pub fn new(kind: BlockKind, n_slots: usize) -> BlockPool {
-        Self::open_host(kind, n_slots, KVB_FP16, u64::MAX).expect("host block pool")
+        Self::open_host_opts(kind, n_slots, KVB_FP16, u64::MAX, false).expect("host block pool")
     }
 
-    /// One element width for the whole pool (host storage). `kvb` other than 1 or 2 is `Width`.
+    /// Host bytes at `kvb` with `WHT-2bit` sketch sidecar enabled (when `kind == BlockKind::Full`).
+    pub fn new_with_sketches(kind: BlockKind, n_slots: usize, kvb: u32) -> Result<BlockPool, BlockError> {
+        let _ = kind.stride_bytes(kvb)?;
+        Self::open_host_opts(kind, n_slots, kvb, u64::MAX, kind == BlockKind::Full)
+    }
+
+    /// One element width for the whole pool (host storage, `0` sketch bytes by default).
     pub fn with_kvb(kind: BlockKind, n_slots: usize, kvb: u32) -> Result<BlockPool, BlockError> {
         let _ = kind.stride_bytes(kvb)?;
-        Self::open_host(kind, n_slots, kvb, u64::MAX)
+        Self::open_host_opts(kind, n_slots, kvb, u64::MAX, false)
     }
 
     /// Metadata-only pool for high-slot offset/table tests without multi-GiB host allocation.
@@ -1050,6 +1242,7 @@ impl BlockPool {
             slots: vec![SlotRecord::fresh(kind); n_slots],
             gpu_zero_pending: vec![false; n_slots],
             slabs: Vec::new(),
+            with_sketches: false,
             sketch_slab: None,
             sketch_valid_len: Vec::new(),
             #[cfg(not(standalone_blocks))]
@@ -1057,17 +1250,41 @@ impl BlockPool {
         })
     }
 
-    /// GPU pools for this kind. `kvb` is 1 or 2. One buffer until a slot would pass
-    /// the device `maxBufferLength`, then another slab, and never a fifth.
+    /// GPU pools for this kind (`0` sketch bytes by default).
     #[cfg(not(standalone_blocks))]
     pub fn gpu(dev: &ProtocolObject<dyn MTLDevice>, kind: BlockKind, n_slots: usize, kvb: u32) -> BlockPool {
-        let max = dev.maxBufferLength() as u64;
-        Self::open(kind, n_slots, kvb, max, Some(dev.retain())).expect("gpu block pool")
+        Self::gpu_with_sketches(dev, kind, n_slots, kvb, false)
     }
 
+    /// GPU pools for this kind with optional `WHT-2bit` sketch sidecar (`enable_sketches && kind == BlockKind::Full`).
+    #[cfg(not(standalone_blocks))]
+    pub fn gpu_with_sketches(
+        dev: &ProtocolObject<dyn MTLDevice>,
+        kind: BlockKind,
+        n_slots: usize,
+        kvb: u32,
+        enable_sketches: bool,
+    ) -> BlockPool {
+        let max = dev.maxBufferLength() as u64;
+        Self::open_opts(kind, n_slots, kvb, max, enable_sketches && kind == BlockKind::Full, Some(dev.retain()))
+            .expect("gpu block pool")
+    }
+
+    #[cfg(test)]
     fn open_host(kind: BlockKind, n_slots: usize, kvb: u32, max_slab_bytes: u64) -> Result<BlockPool, BlockError> {
+        Self::open_host_opts(kind, n_slots, kvb, max_slab_bytes, false)
+    }
+
+    fn open_host_opts(
+        kind: BlockKind,
+        n_slots: usize,
+        kvb: u32,
+        max_slab_bytes: u64,
+        with_sketches: bool,
+    ) -> Result<BlockPool, BlockError> {
+        let eff_sk = with_sketches && kind == BlockKind::Full;
         #[cfg(not(standalone_blocks))]
-        { Self::open(kind, n_slots, kvb, max_slab_bytes, None) }
+        { Self::open_opts(kind, n_slots, kvb, max_slab_bytes, eff_sk, None) }
         #[cfg(standalone_blocks)]
         {
             let stride = stride_at(kind, kvb)?;
@@ -1080,14 +1297,16 @@ impl BlockPool {
                 slots: Vec::with_capacity(n_slots),
                 gpu_zero_pending: Vec::with_capacity(n_slots),
                 slabs: Vec::new(),
+                with_sketches: eff_sk,
                 sketch_slab: None,
-                sketch_valid_len: Vec::with_capacity(if kind == BlockKind::Full { n_slots } else { 0 }),
+                sketch_valid_len: Vec::with_capacity(if eff_sk { n_slots } else { 0 }),
             };
             if n_slots > 0 { pool.grow_by(n_slots)?; }
             Ok(pool)
         }
     }
 
+    #[cfg(test)]
     #[cfg(not(standalone_blocks))]
     fn open(
         kind: BlockKind,
@@ -1096,6 +1315,19 @@ impl BlockPool {
         max_slab_bytes: u64,
         device: Option<Retained<ProtocolObject<dyn MTLDevice>>>,
     ) -> Result<BlockPool, BlockError> {
+        Self::open_opts(kind, n_slots, kvb, max_slab_bytes, false, device)
+    }
+
+    #[cfg(not(standalone_blocks))]
+    fn open_opts(
+        kind: BlockKind,
+        n_slots: usize,
+        kvb: u32,
+        max_slab_bytes: u64,
+        with_sketches: bool,
+        device: Option<Retained<ProtocolObject<dyn MTLDevice>>>,
+    ) -> Result<BlockPool, BlockError> {
+        let eff_sk = with_sketches && kind == BlockKind::Full;
         let stride = stride_at(kind, kvb)?;
         let slots_per_slab = slots_in_slab(stride, max_slab_bytes)?;
         let mut pool = BlockPool {
@@ -1106,16 +1338,37 @@ impl BlockPool {
             slots: Vec::with_capacity(n_slots),
             gpu_zero_pending: Vec::with_capacity(n_slots),
             slabs: Vec::new(),
+            with_sketches: eff_sk,
             sketch_slab: None,
-            sketch_valid_len: Vec::with_capacity(if kind == BlockKind::Full { n_slots } else { 0 }),
+            sketch_valid_len: Vec::with_capacity(if eff_sk { n_slots } else { 0 }),
             device,
         };
         if n_slots > 0 { pool.grow_by(n_slots)?; }
         Ok(pool)
     }
 
+    /// True iff this pool has `WHT-2bit` page sketches enabled (`--sparse-topk`).
+    pub fn has_sketches(&self) -> bool {
+        self.with_sketches
+    }
+
+    /// Enable and allocate the `17,408 B/slot` `WHT-2bit` sketch sidecar on a `BlockKind::Full` pool
+    /// (idempotent if already enabled; no-op on `BlockKind::Window`).
+    pub fn enable_sketches(&mut self) -> Result<(), BlockError> {
+        if self.kind != BlockKind::Full || self.with_sketches {
+            return Ok(());
+        }
+        self.with_sketches = true;
+        let n = self.slots.len();
+        if n > 0 {
+            self.ensure_sketch_slots(n)?;
+            self.sketch_valid_len.resize(n, 0);
+        }
+        Ok(())
+    }
+
     fn ensure_sketch_slots(&mut self, total_slots: usize) -> Result<(), BlockError> {
-        if self.kind != BlockKind::Full || total_slots == 0 {
+        if !self.with_sketches || self.kind != BlockKind::Full || total_slots == 0 {
             return Ok(());
         }
         let need = (total_slots as u64)
@@ -1474,7 +1727,7 @@ impl BlockPool {
     /// Maintain sketch validity when a full slot's KV bytes are restored from SSD (`SpillStore`):
     /// GPU pools defer to the `< 3 µs` `k_build_full_sketch_slots` kernel; host pools compute immediately on CPU.
     pub fn on_slot_restored_from_spill(&mut self, slot: Slot) {
-        if self.kind != BlockKind::Full {
+        if !self.with_sketches || self.kind != BlockKind::Full {
             return;
         }
         if self.has_gpu_storage() {
@@ -1494,7 +1747,7 @@ impl BlockPool {
         self.ensure_sketch_slots(self.slots.len() + 1)?;
         self.slots.push(SlotRecord::fresh(self.kind));
         self.gpu_zero_pending.push(false);
-        if self.kind == BlockKind::Full {
+        if self.with_sketches && self.kind == BlockKind::Full {
             self.sketch_valid_len.push(0);
         }
         Ok(slot)
@@ -1523,7 +1776,7 @@ impl BlockPool {
         self.ensure_sketch_slots(end)?;
         self.slots.resize(end, SlotRecord::fresh(self.kind));
         self.gpu_zero_pending.resize(end, false);
-        if self.kind == BlockKind::Full {
+        if self.with_sketches && self.kind == BlockKind::Full {
             self.sketch_valid_len.resize(end, 0);
         }
         Ok(())
@@ -1638,26 +1891,52 @@ impl BlockPools {
         BlockPools { window: BlockPool::new(BlockKind::Window, 0), full: BlockPool::new(BlockKind::Full, 0) }
     }
 
-    /// GPU pools. `n_window` and `n_full` are allocated now. `kvb` is 1 or 2 and sizes
+    /// GPU pools (`0` sketch bytes by default). `n_window` and `n_full` are allocated now. `kvb` is 1 or 2 and sizes
     /// both kinds. Zero slots still holds the device and grows through [`BlockPool::grow`].
     #[cfg(not(standalone_blocks))]
     pub fn gpu(dev: &ProtocolObject<dyn MTLDevice>, n_window: usize, n_full: usize, kvb: u32) -> BlockPools {
+        Self::gpu_with_sketches(dev, n_window, n_full, kvb, false)
+    }
+
+    /// GPU pools with optional `WHT-2bit` sketch sidecar on `BlockKind::Full` (`--sparse-topk`).
+    #[cfg(not(standalone_blocks))]
+    pub fn gpu_with_sketches(
+        dev: &ProtocolObject<dyn MTLDevice>,
+        n_window: usize,
+        n_full: usize,
+        kvb: u32,
+        enable_sketches: bool,
+    ) -> BlockPools {
         BlockPools {
             window: BlockPool::gpu(dev, BlockKind::Window, n_window, kvb),
-            full: BlockPool::gpu(dev, BlockKind::Full, n_full, kvb),
+            full: BlockPool::gpu_with_sketches(dev, BlockKind::Full, n_full, kvb, enable_sketches),
         }
     }
 
-    /// Both pools with `n_slots` each at fp16 (`kvb = 2`).
+    /// Both pools with `n_slots` each at fp16 (`kvb = 2`, `0` sketch bytes).
     pub fn new(n_slots: usize) -> BlockPools {
         BlockPools { window: BlockPool::new(BlockKind::Window, n_slots), full: BlockPool::new(BlockKind::Full, n_slots) }
     }
 
-    /// Both pools with independent capacities at element width `kvb` (`1` or `2`).
+    /// Both pools with independent capacities at element width `kvb` (`1` or `2`, `0` sketch bytes).
     pub fn with_capacities(full_slots: usize, window_slots: usize, kvb: u32) -> Result<BlockPools, BlockError> {
+        Self::with_capacities_and_sketches(full_slots, window_slots, kvb, false)
+    }
+
+    /// Both pools with independent capacities at element width `kvb` (`1` or `2`) and optional `Full` sketches.
+    pub fn with_capacities_and_sketches(
+        full_slots: usize,
+        window_slots: usize,
+        kvb: u32,
+        enable_sketches: bool,
+    ) -> Result<BlockPools, BlockError> {
         Ok(BlockPools {
             window: BlockPool::with_kvb(BlockKind::Window, window_slots, kvb)?,
-            full: BlockPool::with_kvb(BlockKind::Full, full_slots, kvb)?,
+            full: if enable_sketches {
+                BlockPool::new_with_sketches(BlockKind::Full, full_slots, kvb)?
+            } else {
+                BlockPool::with_kvb(BlockKind::Full, full_slots, kvb)?
+            },
         })
     }
 
@@ -2837,8 +3116,9 @@ mod tests {
             slots_per_slab: 3, // within \in {0, 1, 2}, where within=2 hits `1 << 62`!
             slots: vec![SlotRecord::fresh(BlockKind::Full); 12],
             slabs: Vec::new(),
+            with_sketches: false,
             sketch_slab: None,
-            sketch_valid_len: vec![0; 12],
+            sketch_valid_len: Vec::new(),
             #[cfg(not(standalone_blocks))]
             device: None,
             gpu_zero_pending: vec![false; 12],
@@ -3023,15 +3303,28 @@ mod tests {
             assert!((v[d] - orig[d]).abs() < 1e-5, "WHT-128 involution drift at {d}: {} vs {}", v[d], orig[d]);
         }
 
-        // Window and records_only pools carry no sketch sidecar.
-        let win_pool = BlockPool::new(BlockKind::Window, 2);
+        // Default Full, Window, and records_only pools allocate 0 sketch bytes (`!has_sketches()`).
+        let mut default_full = BlockPool::new(BlockKind::Full, 3);
         let s1 = Slot::new(1).unwrap();
+        assert!(!default_full.has_sketches());
+        assert_eq!(default_full.slot_sketch_bytes(s1), Err(BlockError::OutOfRange));
+        let (ds, _) = default_full.take_free().unwrap();
+        assert_eq!(default_full.slot_sketch_bytes(ds), Err(BlockError::OutOfRange));
+        default_full.take_unzeroed(ds).unwrap();
+        assert_eq!(default_full.slot_sketch_bytes(ds), Err(BlockError::OutOfRange));
+        default_full.enable_sketches().unwrap();
+        assert!(default_full.has_sketches());
+        assert_eq!(default_full.slot_sketch_bytes(s1).unwrap().len(), FULL_SKETCH_BYTES);
+
+        let win_pool = BlockPool::new(BlockKind::Window, 2);
+        assert!(!win_pool.has_sketches());
         assert_eq!(win_pool.slot_sketch_bytes(s1), Err(BlockError::OutOfRange));
         let rec_pool = BlockPool::records_only(BlockKind::Full, 2, 2).unwrap();
+        assert!(!rec_pool.has_sketches());
         assert_eq!(rec_pool.slot_sketch_bytes(s1), Err(BlockError::OutOfRange));
 
-        // Full pool allocates 17,408 B per slot, ranks needle sub-block #1, and clears on `take` and `take_unzeroed`.
-        let mut pool = BlockPool::new(BlockKind::Full, 3);
+        // Sketch-enabled Full pool allocates 17,408 B per slot, ranks needle sub-block #1, and clears on `take` and `take_unzeroed`.
+        let mut pool = BlockPool::new_with_sketches(BlockKind::Full, 3, 2).unwrap();
         let (slot_a, _) = pool.take_free().unwrap();
         pool.record_mut(slot_a).unwrap().add_ref().unwrap();
         let (slot_b, _) = pool.take_free().unwrap();
@@ -3078,12 +3371,20 @@ mod tests {
             "needle block must outscore distractor cleanly: needle={score_needle}, distractor={score_distractor}"
         );
 
-        // Reusing `slot_b` via `take_unzeroed` or `take` zeroes all 17,408 sketch bytes and resets `valid_len = 0`.
+        // Save `slot_b` KV bytes, then explicitly zero KV bytes and corrupt sketch bytes before `take_unzeroed`
+        // so `on_slot_restored_from_spill` proves genuine recomputation from restored SSD KV bytes!
+        let saved_kv = pool.slot_bytes(slot_b).unwrap().to_vec();
+        pool.slot_bytes_mut(slot_b).unwrap().fill(0);
+        pool.slot_sketch_bytes_mut(slot_b).unwrap().fill(0xAA);
+
+        // Reusing `slot_b` via `take_unzeroed` zeroes all 17,408 sketch bytes and resets `valid_len = 0`.
         pool.take_unzeroed(slot_b).unwrap();
         assert_eq!(pool.slot_sketch_valid_len(slot_b).unwrap(), 0);
         assert!(pool.slot_sketch_bytes(slot_b).unwrap().iter().all(|&b| b == 0));
+        assert!(pool.slot_bytes(slot_b).unwrap().iter().all(|&b| b == 0));
 
-        // Host SSD restore hook recomputes the sketch from restored KV bytes.
+        // Copy saved SSD KV bytes back into `slot_b` and verify `on_slot_restored_from_spill` recomputes the sketch.
+        pool.slot_bytes_mut(slot_b).unwrap().copy_from_slice(&saved_kv);
         pool.record_mut(slot_b).unwrap().set_length(BLOCK as u32).unwrap();
         pool.on_slot_restored_from_spill(slot_b);
         assert_eq!(pool.slot_sketch_valid_len(slot_b).unwrap(), BLOCK as u8);
@@ -3094,5 +3395,90 @@ mod tests {
         pool.take(slot_b).unwrap();
         assert_eq!(pool.slot_sketch_valid_len(slot_b).unwrap(), 0);
         assert!(pool.slot_sketch_bytes(slot_b).unwrap().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn sparse_topk_cpu_selection_tie_breaks_nans_boundaries_and_valid_len_contiguity() {
+        // 1. `sparse_float_to_ord_cpu`: NaN -> 0, -0.0 == +0.0 -> 0x8000_0000, strictly monotone across -inf..+inf.
+        assert_eq!(sparse_float_to_ord_cpu(f32::NAN), 0);
+        assert_eq!(sparse_float_to_ord_cpu(f32::from_bits(0x7fc0_1234)), 0);
+        assert_eq!(sparse_float_to_ord_cpu(f32::from_bits(0xffc0_0001)), 0);
+        assert_eq!(sparse_float_to_ord_cpu(-0.0), 0x8000_0000);
+        assert_eq!(sparse_float_to_ord_cpu(0.0), 0x8000_0000);
+        let ordered = [
+            f32::NEG_INFINITY,
+            -1.0e30,
+            -42.5,
+            -f32::MIN_POSITIVE,
+            0.0,
+            f32::MIN_POSITIVE,
+            1.25,
+            1.0e30,
+            f32::INFINITY,
+        ];
+        for w in ordered.windows(2) {
+            assert!(
+                sparse_float_to_ord_cpu(w[0]) < sparse_float_to_ord_cpu(w[1]),
+                "order broken for {} < {}",
+                w[0],
+                w[1]
+            );
+            assert!(sparse_float_to_ord_cpu(f32::NAN) < sparse_float_to_ord_cpu(w[0]));
+        }
+
+        // 2. Equal-score ties break deterministically by ascending block index (`blk ASC`), and NaNs lose to finite/-inf.
+        // Anchors = 0..2, Far = 2..8 (6 candidates), Recent = 8..10, Top-K = 3.
+        let far_scores = [
+            f32::NAN,          // blk 2: NaN -> ord 0 (lowest)
+            5.0,               // blk 3: tied at 5.0 (1st tie winner)
+            5.0,               // blk 4: tied at 5.0 (2nd tie winner)
+            5.0,               // blk 5: tied at 5.0 (loses Top-3 because blk 7 is 9.0, so 9.0 + blk 3 + blk 4 win!)
+            f32::NEG_INFINITY, // blk 6: -inf (beats NaN, loses to 5.0)
+            9.0,               // blk 7: highest (9.0)
+        ];
+        let sel = select_sparse_topk_cpu(2, 2, 8, 10, 3, &far_scores);
+        assert_eq!(sel, vec![0, 1, 3, 4, 7, 8, 9]);
+
+        // `-0.0` and `+0.0` tie identically and break by ascending block index.
+        let zero_ties = [-0.0f32, 0.0f32, -0.0f32];
+        assert_eq!(select_sparse_topk_cpu(0, 0, 3, 4, 2, &zero_ties), vec![0, 1, 3]);
+
+        // Boundary cases: `anchors = 0`, `top_k >= n_far`, and `sparse_block_window_plan` exact threshold.
+        assert_eq!(select_sparse_topk_cpu(0, 0, 2, 4, 8, &[1.0, 2.0]), vec![0, 1, 2, 3]);
+        let p_dense = sparse_block_window_plan(24 * BLOCK - 1, 4, 16, Some(4));
+        assert!(p_dense.passthrough);
+        assert_eq!(p_dense.total_blocks, 24);
+        assert_eq!(p_dense.total_sel_blocks, 24);
+        let p_sparse = sparse_block_window_plan(24 * BLOCK, 4, 16, Some(4));
+        assert!(!p_sparse.passthrough);
+        assert_eq!(p_sparse.total_blocks, 25);
+        assert_eq!(p_sparse.far_start_blk, 4);
+        assert_eq!(p_sparse.n_far_blocks, 5);
+        assert_eq!(p_sparse.recent_start_blk, 9);
+        assert_eq!(p_sparse.total_sel_blocks, 24);
+
+        // 3. `advance_contiguous_sketch_valid_len`: contiguous prefix advances; mixed-batch jump stays unadvanced!
+        let mut valid = 0u8;
+        for ib in 0..10usize {
+            valid = advance_contiguous_sketch_valid_len(valid, ib);
+        }
+        assert_eq!(valid, 10);
+        // Passthrough lane jumps from `ib = 9` (`valid = 10`, sub-block 1) to `ib = 40` (sub-block 5, `sb_start = 40`):
+        // sub-blocks 2, 3, 4 (`16..40`) were never built, so `valid` MUST remain `10` (never jump to `41`)!
+        for ib in 40..BLOCK {
+            assert_eq!(advance_contiguous_sketch_valid_len(valid, ib), 10);
+        }
+        // Once catch-up builds `0..40` (`valid = 40`), stepping at `ib = 40` advances cleanly to `41`.
+        assert_eq!(advance_contiguous_sketch_valid_len(40, 40), 41);
+
+        // 4. `sparse_sketch_byte_offset`: `pool_index * FULL_SKETCH_BYTES` at `(0, 0)` and pairwise disjoint 272 B slices.
+        for pool_idx in 0..4u32 {
+            assert_eq!(
+                sparse_sketch_byte_offset(pool_idx, 0, 0).unwrap(),
+                (pool_idx as usize) * FULL_SKETCH_BYTES
+            );
+        }
+        assert_eq!(sparse_sketch_byte_offset(0, 8, 0), Err(BlockError::OutOfRange));
+        assert_eq!(sparse_sketch_byte_offset(0, 0, 8), Err(BlockError::OutOfRange));
     }
 }

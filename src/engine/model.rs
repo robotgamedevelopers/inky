@@ -170,7 +170,18 @@ impl PreparedModel {
             self.t0.elapsed()
         );
         // KV_CAP0 positions is one block. Further slots come from `BlockPool::grow`.
-        let block_pool = std::cell::RefCell::new(crate::blocks::BlockPools::gpu(&gpu.dev, 1, 1, kvb as u32));
+        // Default (`--sparse-topk` unset) allocates 0 sketch bytes and 0 sketch `MTLBuffer`.
+        let init_sparse_topk = match SPARSE_TOPK.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            k => Some(k),
+        };
+        let block_pool = std::cell::RefCell::new(crate::blocks::BlockPools::gpu_with_sketches(
+            &gpu.dev,
+            1,
+            1,
+            kvb as u32,
+            init_sparse_topk.is_some(),
+        ));
         let blocked_slab = Rc::new(RefCell::new(BlockedSlab::new(self.max_ctx.div_ceil(crate::blocks::BLOCK))));
         let mut eng = Engine {
             eps: self.eps, log_alpha: self.log_alpha, log_floor: self.log_floor,
@@ -203,14 +214,12 @@ impl PreparedModel {
                 0 => None,
                 b => Some(b),
             }),
-            sparse_topk: Cell::new(match SPARSE_TOPK.load(std::sync::atomic::Ordering::Relaxed) {
-                0 => None,
-                k => Some(k),
-            }),
+            sparse_topk: Cell::new(init_sparse_topk),
             sparse_anchors: Cell::new(SPARSE_ANCHORS.load(std::sync::atomic::Ordering::Relaxed)),
             sparse_buf: RefCell::new(None),
             last_sparse_meta: Cell::new((0, 0, 0)),
             last_sparse_task_blks: RefCell::new(Vec::new()),
+            pending_sketch_batches: RefCell::new(Vec::new()),
         };
         eng.ensure_batch(64);
         let ok = !eng.hgemm || eng.layout_ok();
