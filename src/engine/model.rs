@@ -195,6 +195,8 @@ impl PreparedModel {
             block_pool,
             blocked_slab,
             loopcd_omega: Cell::new(0.0),
+            cb_chunk: Cell::new(0),
+            early_cbs: RefCell::new(Vec::new()),
             guided_logit_rows: Cell::new(0),
             lg_weak: RefCell::new(None),
             no_grp_dec: Cell::new(std::env::var("INK_NO_GRP_DEC").is_ok_and(|v| !v.is_empty() && v != "0")),
