@@ -9465,6 +9465,144 @@ mod tests {
         assert_eq!(t3_out, cold3, "Turn 3 cached greedy tokens must match cold uncached solo token-for-token");
     }
 
+    /// Functional (GPU + model) test of mixed prefill + decode steps: three replies decode while two long
+    /// prompts arrive, once with homogeneous steps and once with `mix_budget = 256`. Every reply (greedy,
+    /// seeded GPU Gumbel, seeded CPU top-k/top-p) must be the same token for token. Mixed rows run the
+    /// prefill arithmetic, so this holds only where `inky crosspath` passes (the M5 MPP path).
+    #[test]
+    #[ignore = "requires local Inkling-2-Mini GGUF model on a Metal GPU where crosspath passes (M5)"]
+    fn serve_mixed_steps_match_homogeneous_steps() {
+        let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+        assert!(std::path::Path::new(&model).exists(), "model not found at {model}");
+        const LANES: usize = 5;
+        let eng = Engine::load(&model, 8192);
+        eng.ensure_batch(eng.chunk);
+        eng.ensure_dbatch(LANES);
+        eng.init_serve_block_pools(4u64 << 30, LANES);
+        let tk = Tokenizer::load(&eng.g);
+        let sp = Specials {
+            msg_user: special(&tk, "<|message_user|>"),
+            msg_model: special(&tk, "<|message_model|>"),
+            msg_system: special(&tk, "<|message_system|>"),
+            msg_tool: special(&tk, "<|message_tool|>"),
+            c_text: special(&tk, "<|content_text|>"),
+            c_think: special(&tk, "<|content_thinking|>"),
+            c_xml: special(&tk, "<|content_xml|>"),
+            c_tool: special(&tk, "<|content_invoke_tool_json|>"),
+            end: special(&tk, "<|end_message|>"),
+            end_sampling: special(&tk, "<|content_model_end_sampling|>"),
+        };
+        let prompt = |topic: &str, len: usize| -> Vec<u32> {
+            let mut p = vec![sp.msg_system, sp.c_text];
+            let body = tk.encode(&format!("Notes on {topic}: invariants, block tables, and paged attention. "), false);
+            while p.len() < len {
+                p.extend_from_slice(&body);
+            }
+            p.truncate(len);
+            p.extend_from_slice(&[sp.end, sp.msg_user, sp.c_text]);
+            p.extend_from_slice(&tk.encode(&format!("Explain {topic} in detail."), false));
+            p.extend_from_slice(&[sp.end, sp.msg_model, sp.c_text]);
+            p
+        };
+        // (prompt, max tokens, temp, top_k, top_p, seed): three decoders, then two long prefills.
+        let jobs = [
+            (prompt("lane scheduling", 40), 96, 0.0, 0, 1.0, 1),
+            (prompt("GPU Gumbel sampling", 60), 96, 0.8, 0, 1.0, 7),
+            (prompt("top-k sampling", 50), 96, 0.8, 64, 0.95, 9),
+            (prompt("prefix caches", 3000), 24, 0.0, 0, 1.0, 1),
+            (prompt("sliding windows", 2200), 24, 0.0, 0, 1.0, 1),
+        ];
+        let run = |mix: usize| -> (Vec<Vec<u32>>, Arc<SchedulerHealth>, Duration) {
+            let (jtx, jrx) = channel::<Job>();
+            let health = Arc::new(SchedulerHealth::new(Instant::now()));
+            let metrics = Arc::new(Mutex::new(Counters::new(Instant::now())));
+            let jobs = jobs.clone();
+            let began = Instant::now();
+            let client = std::thread::spawn(move || {
+                let admission = AdmissionGate::new(LANES, LANES, Duration::from_secs(5));
+                let mut events = Vec::new();
+                for (seq, (p, max, temp, top_k, top_p, seed)) in jobs.into_iter().enumerate() {
+                    let (out, ev) = job_events();
+                    let ns = seq as u64 + 1; // separate cache namespaces: no prefix sharing between jobs
+                    jtx.send(Job::new(ns, Instant::now(), p, max, temp, top_k, top_p, seed, 0, 0.0, ns, out, admission.try_acquire().unwrap()))
+                        .unwrap();
+                    events.push((ev, Vec::new(), false));
+                    if seq == 2 {
+                        // Let the three short replies reach decode before the long prompts arrive.
+                        for (ev, toks, _) in events.iter_mut() {
+                            loop {
+                                match ev.recv_timeout(Duration::from_secs(120)).unwrap() {
+                                    Ev::Tok(t) => {
+                                        toks.push(t);
+                                        break;
+                                    }
+                                    Ev::Alive => {}
+                                    other => panic!("job ended early: {:?}", std::mem::discriminant(&other)),
+                                }
+                            }
+                        }
+                    }
+                }
+                while events.iter().any(|e| !e.2) {
+                    for (ev, toks, done) in events.iter_mut().filter(|e| !e.2) {
+                        match ev.recv_timeout(Duration::from_millis(5)) {
+                            Ok(Ev::Tok(t)) => toks.push(t),
+                            Ok(Ev::Done { .. }) => *done = true,
+                            Ok(Ev::Err(e) | Ev::Failed(e)) => panic!("job failed: {e}"),
+                            Ok(Ev::Alive) | Err(_) => {}
+                        }
+                    }
+                }
+                drop(jtx);
+                events.into_iter().map(|e| e.1).collect::<Vec<_>>()
+            });
+            scheduler(
+                &eng,
+                &tk,
+                sp,
+                LANES,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                health.clone(),
+                Arc::new(DeferralCounters::default()),
+                None,
+                mix,
+                None,
+            );
+            (client.join().unwrap(), health, began.elapsed())
+        };
+        let report = |label: &str, h: &SchedulerHealth, wall: Duration| {
+            let mut line = format!("[mixed-steps] {label}: {:.0} ms total", wall.as_secs_f64() * 1e3);
+            for kind in StepKind::ALL {
+                let s = &h.steps[kind as usize];
+                let n = s.steps.load(Ordering::Relaxed);
+                if n > 0 {
+                    let ms = s.wall_ns.load(Ordering::Relaxed) as f64 / 1e6;
+                    line += &format!(
+                        "; {} {n} steps {ms:.0} ms ({:.1} ms/step, {} rows)",
+                        kind.name(),
+                        ms / n as f64,
+                        s.rows.load(Ordering::Relaxed)
+                    );
+                }
+            }
+            eprintln!("{line}");
+        };
+        let (plain, h0, w0) = run(0);
+        report("homogeneous", &h0, w0);
+        let (mixed, h1, w1) = run(256);
+        report("mix_budget=256", &h1, w1);
+        assert_eq!(h0.steps[StepKind::Mixed as usize].steps.load(Ordering::Relaxed), 0);
+        assert!(h1.steps[StepKind::Mixed as usize].steps.load(Ordering::Relaxed) > 0, "the workload never mixed");
+        for (j, (a, b)) in plain.iter().zip(&mixed).enumerate() {
+            let first = a.iter().zip(b).position(|(x, y)| x != y);
+            assert!(a == b, "job {j}: mixed steps changed the reply (first difference at token {first:?}; use_mpp={})", eng.use_mpp);
+        }
+    }
+
     #[test]
     fn serve_lane_is_not_runnable_before_restore_finishes() {
         use crate::scheduler::{LaneState, ServeLaneInput, ServeStepPlan, ServeStepPlanner};

@@ -41,6 +41,10 @@ else
     echo "FAIL: three-turn serve trace"
     fail=1
 fi
+# Mixed prefill + decode steps (--mix-budget) must leave every reply unchanged on the M5 MPP path.
+mixed_result=$(cargo test --locked --release --bin inky serve::tests::serve_mixed_steps_match_homogeneous_steps -- --ignored --exact --nocapture 2>&1) || true
+print -r -- "$mixed_result"
+grep -Eq '^test result: ok\. 1 passed; 0 failed;' <<< "$mixed_result" || { echo "FAIL: serve_mixed_steps_match_homogeneous_steps"; fail=1; }
 INK_LANES=24 INK_PF=1152 INK_DECODE=8 INK_FULL_SPAN=4096 \
     $B blockedinv --ref ref/long.tokens -c 4160 2>&1 | tail -1 | tee /dev/stderr | grep -q '^blockedinv exact' || { echo "FAIL: blockedinv long"; fail=1; }
 bi_out=$(INK_BLOCKEDINV_SABOTAGE=1 $B blockedinv --ref ref/long.tokens -c 1024 2>&1) && bi_rc=0 || bi_rc=$?
