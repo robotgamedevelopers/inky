@@ -1550,14 +1550,44 @@ fn scheduler(
         }
         let step_plan = step::plan(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK);
         match step_plan {
-            Some(crate::scheduler::ServeStepPlan::Prefill(sp_list)) => {
+            Some(
+                plan @ (crate::scheduler::ServeStepPlan::Prefill(_) | crate::scheduler::ServeStepPlan::Mixed { .. }),
+            ) => {
+                // A mixed step runs its decode rows first, one row each, through the prefill pass. Rows
+                // `live_sp[..n_dec]` are decode rows: sampled every step and finished as decode writes.
+                let (dec_rows, sp_list) = match plan {
+                    crate::scheduler::ServeStepPlan::Mixed { decode, prefill } => (decode, prefill),
+                    crate::scheduler::ServeStepPlan::Prefill(prefill) => (Vec::new(), prefill),
+                    crate::scheduler::ServeStepPlan::Decode(_) => unreachable!(),
+                };
+                let kind = if dec_rows.is_empty() { StepKind::Prefill } else { StepKind::Mixed };
                 health.begin_step(Instant::now());
-                let mut live_sp: Vec<(usize, usize, usize)> = Vec::with_capacity(sp_list.len());
+                let mut live_sp: Vec<(usize, usize, usize)> = Vec::with_capacity(dec_rows.len() + sp_list.len());
                 let mut exhausted: Vec<(usize, String)> = Vec::new();
                 let mut impossible: Vec<(usize, String)> = Vec::new();
+                let mut n_dec = 0;
                 {
                     let mut pools = eng.block_pool().borrow_mut();
-                    for &(i, p0, t) in &sp_list {
+                    for &i in &dec_rows {
+                        let Some(a) = lanes[i].job.as_ref() else { continue };
+                        let (pos, Some(tok)) = (a.n_past, a.pending) else { continue };
+                        let mut tbl = lanes[i].lane.block_table().borrow_mut();
+                        match cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1) {
+                            Ok(()) => {
+                                eng.on(&lanes[i].lane).set_tokens(pos, &[tok]);
+                                live_sp.push((i, pos, 1));
+                                n_dec += 1;
+                            }
+                            Err(err) if span_exceeds_pool_capacity(&pools, pos, 1) => impossible.push((i, err.to_string())),
+                            Err(err) => exhausted.push((i, err.to_string())),
+                        }
+                    }
+                    for                 // Every decode row samples. A prefill span samples when it finishes its prompt.
+                let samples = |k: usize, i: usize, next_pos: usize| {
+                    k < n_dec || lanes[i].job.as_ref().is_some_and(|a| next_pos == a.pf_end)
+                };
+                let want_logits: Vec<bool> =
+                    live_sp.iter().enumerate().map(|(k, &(i, p0, t))| samples(k, i, p0 + t)).collect(); in &sp_list {
                         let mut tbl = lanes[i].lane.block_table().borrow_mut();
                         match cache.ensure_span_blocks(&mut pools, &mut tbl, p0, t) {
                             Ok(()) => live_sp.push((i, p0, t)),
@@ -1578,6 +1608,7 @@ fn scheduler(
                 if !exhausted.is_empty() {
                     let other_progressing_exists = lanes.iter().enumerate().any(|(j, l)| {
                         !sp_list.iter().any(|&(k, _, _)| k == j)
+                            && !dec_rows.contains(&j)
                             && (planner.state(j) == crate::scheduler::LaneState::Restoring
                                 || l.job
                                     .as_ref()
@@ -1608,7 +1639,8 @@ fn scheduler(
                 }
                 let spans: Vec<Span> = live_sp.iter().map(|&(i, p0, t)| Span { lane: &lanes[i].lane, p0, t }).collect();
                 let want_logits: Vec<bool> =
-                    live_sp.iter().map(|&(i, p0, t)| p0 + t == lanes[i].job.as_ref().unwrap().pf_end).collect();
+                    live_sp[n_dec..].iter().map(|&(_, _, t)| t).sum::<usize>();
+|&(i, p0, t)| p0 + t == lanes[i].job.as_ref().unwrap().pf_end).collect();
                 let many = spans.len() > 1;
                 let began = Instant::now();
                 let cb = eng.gpu.cmd();
@@ -1621,7 +1653,7 @@ fn scheduler(
                             let l = &lanes[i];
                             let a = l.job.as_ref()?;
                             let next_pos = p0 + t;
-                            (next_pos == a.pf_end && !a.job.out.cancelled() && a.uses_gpu_gumbel()).then(|| {
+                            (samples(k, i, next_pos) && !a.job.out.cancelled() && a.uses_gpu_gumbel()).then(|| {
                                 crate::engine::GumbelSpan {
                                     span_idx: k,
                                     lane: &l.lane,
@@ -1639,7 +1671,7 @@ fn scheduler(
                     let l = &lanes[i];
                     if let Some(a) = l.job.as_ref() {
                         let next_pos = p0 + t;
-                        if next_pos == a.pf_end && !a.job.out.cancelled() && a.uses_gpu_gumbel() {
+                        if samples(0, i, next_pos) && !a.job.out.cancelled() && a.uses_gpu_gumbel() {
                             eng.encode_gumbel_solo(
                                 &cb,
                                 &l.lane,
@@ -1655,7 +1687,7 @@ fn scheduler(
                 cb.commit();
                 let waiting_cancelled =
                     overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
-                if let Err(e) = wait_committed_step_bounded(&cb, "prefill", health.gpu_step_timeout(), Some(&health)) {
+                if let Err(e) = wait_committed_step_bounded(&cb, kind.name(), health.gpu_step_timeout(), Some(&health)) {
                     fail_step(
                         eng,
                         &mut cache,
@@ -1684,10 +1716,14 @@ fn scheduler(
                 let before_starts = cache.stats().start_points_saved;
                 {
                     let mut pools = eng.block_pool().borrow_mut();
-                    for &(i, p0, t) in &live_sp {
+                    for (k, &(i, p0, t)) in live_sp.iter().enumerate() {
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_ref() else { continue };
                         let mut tbl = l.lane.block_table().borrow_mut();
+                        if k < n_dec {
+                            cache.finish_decode_span(&mut pools, &mut tbl, &mut l.blocks, p0);
+                            continue;
+                        }
                         cache.finish_prefill_span(&mut pools, &mut tbl, &mut l.blocks, &a.job.toks, p0, t, || {
                             eng.on(&l.lane).get_cs()
                         });
@@ -1701,14 +1737,18 @@ fn scheduler(
                 for (k, &(i, p0, t)) in live_sp.iter().enumerate() {
                     let l = &mut lanes[i];
                     let Some(a) = l.job.as_mut() else { continue };
-                    a.timing.prefill.add(t, elapsed);
+                    if k < n_dec {
+                        a.timing.generation.add(1, elapsed);
+                    } else {
+                        a.timing.prefill.add(t, elapsed);
+                    }
                     a.n_past = p0 + t;
                     if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
                         // Cancel-in-step barrier: defer release until all step GPU work completes.
                         let _ = planner.request_cancel(i);
                         continue;
                     }
-                    if a.n_past == a.pf_end {
+                    if k < n_dec || a.n_past == a.pf_end {
                         let sampled = if a.uses_gpu_gumbel() {
                             eng.on(&l.lane).sampled_token_at(a.n_past)
                         } else {

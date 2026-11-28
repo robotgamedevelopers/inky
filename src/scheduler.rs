@@ -2363,6 +2363,9 @@ pub enum ServeStepPlan {
     Decode(Vec<usize>),
     /// Chunked prefill spans `(lane_idx, p0, len)` up to `step_token_budget`.
     Prefill(Vec<(usize, usize, usize)>),
+    /// One batched pass over 1-token decode rows and prefill spans. The decode rows run through the
+    /// prefill arithmetic, so this is only exact where prefill and decode rows agree bit for bit (crosspath).
+    Mixed { decode: Vec<usize>, prefill: Vec<(usize, usize, usize)> },
 }
 
 /// Real-server lane lifecycle tracker, starvation-bounded step builder (`wait_ticks <= W`),
@@ -2372,6 +2375,8 @@ pub struct ServeStepPlanner {
     wait_ticks: Vec<u32>,
     in_step: Vec<usize>,
     max_bypass: u32,
+    /// Token budget of a mixed step (decode rows plus a prefill slice); `0` keeps every step homogeneous.
+    mix_budget: usize,
 }
 
 impl ServeStepPlanner {
@@ -2382,6 +2387,7 @@ impl ServeStepPlanner {
             wait_ticks: vec![0; nlanes],
             in_step: Vec::new(),
             max_bypass,
+            mix_budget: 0,
         }
     }
 
@@ -2395,6 +2401,15 @@ impl ServeStepPlanner {
 
     pub fn max_bypass(&self) -> u32 {
         self.max_bypass
+    }
+
+    pub fn mix_budget(&self) -> usize {
+        self.mix_budget
+    }
+
+    /// Set the token budget of a mixed step for the following plans (`0` disables mixing).
+    pub fn set_mix_budget(&mut self, tokens: usize) {
+        self.mix_budget = tokens;
     }
 
     /// Assign queued work to a free physical lane.
@@ -2494,41 +2509,53 @@ impl ServeStepPlanner {
             (None, None) => return None,
         };
 
-        let (plan, chosen): (ServeStepPlan, Vec<usize>) = if choose_decode {
-            let mut dec = need_dec.clone();
-            dec.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), i));
-            let cap = step_token_budget.max(1);
-            dec.truncate(cap);
-            (ServeStepPlan::Decode(dec.clone()), dec)
+        let mut dec = need_dec.clone();
+        dec.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), i));
+        let mut pf = need_pf.clone();
+        // Longest-waiting (and ceiling >= W) prefill lanes first.
+        pf.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), i));
+        let ceiling_cnt = pf.iter().filter(|&&i| self.wait_ticks[i] >= self.max_bypass).count();
+        let budget = step_token_budget.max(1);
+        let mix = self.mix_budget > 0;
+        // Mixed steps keep the phase choice above. A decode-phase step serves the same decoders
+        // and fills what is left of the mix budget with prefill. A prefill-phase step serves its
+        // prefill from the step budget less one token per piggybacked decoder.
+        let (dec, prefill_budget) = if choose_decode {
+            dec.truncate(budget);
+            let room = if mix { self.mix_budget.min(budget).saturating_sub(dec.len()) } else { 0 };
+            (dec, room)
+        } else if mix {
+            dec.truncate(budget.saturating_sub(ceiling_cnt.max(1)));
+            let room = budget - dec.len();
+            (dec, room)
         } else {
-            let mut pf = need_pf.clone();
-            // Longest-waiting (and ceiling >= W) prefill lanes first.
-            pf.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), i));
-            let ceiling_cnt = pf.iter().filter(|&&i| self.wait_ticks[i] >= self.max_bypass).count();
-            let mut budget = step_token_budget.max(1);
-            let mut spans = Vec::new();
-            let mut chosen = Vec::new();
-            for (idx, &i) in pf.iter().enumerate() {
-                if budget == 0 {
-                    break;
-                }
-                let inp = inputs[i];
-                let rem_ceiling_after = ceiling_cnt.saturating_sub(idx + 1);
-                let max_for_this = budget.saturating_sub(rem_ceiling_after).max(1);
-                let raw_t = (inp.pf_end - inp.n_past).min(max_for_this);
-                // Keep 64-token start-point alignment when chunk does not finish the prompt.
-                let t = if block_align > 0 && inp.n_past + raw_t < inp.pf_end && raw_t > block_align
-                {
-                    let aligned = raw_t - ((inp.n_past + raw_t) % block_align);
-                    if aligned > 0 { aligned } else { raw_t }
-                } else {
-                    raw_t
-                };
-                spans.push((i, inp.n_past, t));
-                chosen.push(i);
-                budget -= t;
+            (Vec::new(), budget)
+        };
+        let mut spans = Vec::new();
+        let mut left = prefill_budget;
+        for (idx, &i) in pf.iter().enumerate() {
+            if left == 0 {
+                break;
             }
-            (ServeStepPlan::Prefill(spans), chosen)
+            let inp = inputs[i];
+            let rem_ceiling_after = ceiling_cnt.saturating_sub(idx + 1);
+            let max_for_this = left.saturating_sub(rem_ceiling_after).max(1);
+            let raw_t = (inp.pf_end - inp.n_past).min(max_for_this);
+            // Keep 64-token start-point alignment when chunk does not finish the prompt.
+            let t = if block_align > 0 && inp.n_past + raw_t < inp.pf_end && raw_t > block_align {
+                let aligned = raw_t - ((inp.n_past + raw_t) % block_align);
+                if aligned > 0 { aligned } else { raw_t }
+            } else {
+                raw_t
+            };
+            spans.push((i, inp.n_past, t));
+            left -= t;
+        }
+        let chosen: Vec<usize> = dec.iter().copied().chain(spans.iter().map(|s| s.0)).collect();
+        let plan = match (dec.is_empty(), spans.is_empty()) {
+            (_, true) => ServeStepPlan::Decode(dec),
+            (true, false) => ServeStepPlan::Prefill(spans),
+            (false, false) => ServeStepPlan::Mixed { decode: dec, prefill: spans },
         };
 
         let chosen_set: BTreeSet<usize> = chosen.iter().copied().collect();

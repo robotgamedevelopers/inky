@@ -50,6 +50,15 @@ pub(super) fn record(
             }
             "prefill"
         }
+        Some(ServeStepPlan::Mixed { decode, prefill }) => {
+            for &i in decode {
+                select(i, inputs[i].n_past, 1);
+            }
+            for &(i, p0, len) in prefill {
+                select(i, p0, len);
+            }
+            "mixed"
+        }
     };
     let runnable: Vec<_> = inputs.iter().map(|i| i.runnable).collect();
     let pending: Vec<_> = inputs.iter().map(|i| i.has_pending_decode).collect();
@@ -58,8 +67,9 @@ pub(super) fn record(
     let after: Vec<_> = (0..lanes).map(|i| planner.wait_ticks(i)).collect();
     // All interpolated arrays contain integers or booleans. Keep this gate usable with rustc alone.
     let frame = format!(
-        r#"{{"version":2,"runnable":{runnable:?},"pending":{pending:?},"pos":{pos:?},"endPos":{end:?},"before":{before:?},"after":{after:?},"starts":{starts:?},"spans":{spans:?},"mode":"{mode}","budget":{budget},"align":{align},"ceiling":{}}}"#,
+        r#"{{"version":3,"runnable":{runnable:?},"pending":{pending:?},"pos":{pos:?},"endPos":{end:?},"before":{before:?},"after":{after:?},"starts":{starts:?},"spans":{spans:?},"mode":"{mode}","budget":{budget},"align":{align},"ceiling":{},"mix":{}}}"#,
         planner.max_bypass(),
+        planner.mix_budget(),
     );
     FRAMES.with_borrow_mut(|frames| frames.as_mut().unwrap().push(frame));
 }
@@ -93,7 +103,8 @@ pub(super) fn capture_if_requested(work: impl FnOnce()) {
     }
 }
 
-fn walk(mut seed: u64) -> Vec<String> {
+/// `mix` is the planner's mixed-step budget (`0` keeps every step homogeneous).
+fn walk(mut seed: u64, mix: usize) -> Vec<String> {
     use super::step::{plan, SERVE_STEP_MAX_BYPASS};
     const LANES: usize = 4;
     const ALIGN: usize = 64;
@@ -103,6 +114,7 @@ fn walk(mut seed: u64) -> Vec<String> {
     };
     capture(|| {
         let mut planner = ServeStepPlanner::new(LANES, SERVE_STEP_MAX_BYPASS);
+        planner.set_mix_budget(mix);
         let mut inputs = [ServeLaneInput {
             runnable: true,
             n_past: 0,
@@ -142,6 +154,14 @@ fn walk(mut seed: u64) -> Vec<String> {
                         inputs[i].n_past += len;
                     }
                 }
+                Some(ServeStepPlan::Mixed { decode, prefill }) => {
+                    for i in decode {
+                        inputs[i].n_past += 1;
+                    }
+                    for (i, _, len) in prefill {
+                        inputs[i].n_past += len;
+                    }
+                }
                 None => {}
             }
             planner.complete_step();
@@ -149,27 +169,40 @@ fn walk(mut seed: u64) -> Vec<String> {
     })
 }
 
+/// Mixed-step budget of the second half of the replayed workloads: two decoders leave room for a
+/// prefill slice under the 128-token burst budget, and random budgets reach either side of it.
+const WALK_MIX: usize = 96;
+
 #[test]
 fn seeded_decisions_are_repeatable() {
+    let burst = super::step::SERVE_STEP_MAX_BYPASS as usize;
     for seed in (0..32).chain([u64::MAX]) {
-        let frames = walk(seed);
+        let frames = walk(seed, 0);
         assert_eq!(frames.len(), 64);
-        let burst = super::step::SERVE_STEP_MAX_BYPASS as usize;
         assert!(frames[..burst]
             .iter()
             .all(|f| f.contains(r#""mode":"decode""#)));
         assert!(frames[burst].contains(r#""mode":"prefill""#));
         assert!(frames.last().unwrap().contains(r#""mode":"idle""#));
-        assert_eq!(frames, walk(seed));
+        assert_eq!(frames, walk(seed, 0));
+        // With mixing, the same burst carries prefill slices instead of bypassing the prefillers.
+        let mixed = walk(seed, WALK_MIX);
+        assert_eq!(mixed.len(), 64);
+        assert!(mixed[..=burst].iter().all(|f| f.contains(r#""mode":"mixed""#)));
+        assert_eq!(mixed, walk(seed, WALK_MIX));
     }
 }
 
 #[test]
 #[ignore = "writes serve planner observations to INKY_SCHED_TRACE_OUT"]
 fn dump() {
+    let mix = std::env::var("INKY_SCHED_TRACE_MIX").map_or(0, |m| m.parse().expect("mix must be a usize"));
     let out = match std::env::var("INKY_SCHED_TRACE_SEED") {
-        Ok(seed) => walk(seed.parse().expect("seed must be a u64")),
-        Err(_) => (0..32).chain([u64::MAX]).flat_map(walk).collect(),
+        Ok(seed) => walk(seed.parse().expect("seed must be a u64"), mix),
+        Err(_) => [0, WALK_MIX]
+            .into_iter()
+            .flat_map(|mix| (0..32).chain([u64::MAX]).flat_map(move |seed| walk(seed, mix)))
+            .collect(),
     };
     write_trace(&out);
 }
