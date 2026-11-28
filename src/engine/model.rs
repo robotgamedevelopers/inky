@@ -219,7 +219,7 @@ impl PreparedModel {
             sparse_buf: RefCell::new(None),
             last_sparse_meta: Cell::new((0, 0, 0)),
             last_sparse_task_blks: RefCell::new(Vec::new()),
-            pending_sketch_batches: RefCell::new(Vec::new()),
+            pending_sketch_batches: RefCell::new(std::collections::VecDeque::new()),
             l2_catchup_dispatches: Cell::new(0),
         };
         eng.ensure_batch(64);

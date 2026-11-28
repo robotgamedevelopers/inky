@@ -3568,6 +3568,105 @@ fn sparse_topk_pool_budget_clamp_and_zero_default_overhead() {
 }
 
 #[test]
+fn sparse_topk_pipelined_a_error_b_completed_never_jumps_committed_valid() {
+    use crate::blocks::{BlockKind, BlockPool};
+    use std::collections::VecDeque;
+
+    type MockBatch = (SketchBatchState, Vec<PagedSketchUpd>, Vec<L2SketchUpd>);
+
+    // 1. Layer 2 pipelined `A = Failed, B = Completed` across sub-block boundary (`8 -> 16 -> 17`):
+    //    Batch A (finishing sub-block 1 at `ib = 15`, `req_prev = 8, new_valid = 16`) FAILS, while dependent
+    //    Batch B (`ib = 16`, `sb_start = 16`, `req_prev = 16, new_valid = 17`) reports `Completed`!
+    //    Ordered processing MUST fail A first, bump `epoch`, reset `encoded_valid = committed_valid (8)`,
+    //    and reject B so `committed_valid` and `encoded_valid` stay `8` (never jumping to `17`)!
+    let mut pool = BlockPool::new_with_sketches(BlockKind::Full, 2, 2).unwrap();
+    let tracker = Rc::new(RefCell::new(L2SketchTracker {
+        epoch: 0,
+        committed_valid: vec![8],
+        encoded_valid: vec![17], // optimistic in-flight mark from A (`16`) + B (`17`)
+    }));
+    let weak = Rc::downgrade(&tracker);
+    let mut q: VecDeque<MockBatch> = VecDeque::from([
+        (SketchBatchState::Failed, Vec::new(), vec![(weak.clone(), 0, 0, 8, 16)]),
+        (SketchBatchState::Completed, Vec::new(), vec![(weak.clone(), 0, 0, 16, 17)]),
+    ]);
+    drain_ordered_sketch_queue(&mut pool, &mut q, |b| (b.0, &b.1, &b.2));
+    assert!(q.is_empty());
+    assert_eq!(tracker.borrow().epoch, 1, "failed batch A must bump epoch to invalidate dependent batch B");
+    assert_eq!(tracker.borrow().committed_valid[0], 8, "B Completed after A Failed must NOT jump committed_valid");
+    assert_eq!(tracker.borrow().encoded_valid[0], 8, "failed batch A must roll encoded_valid back to committed_valid");
+
+    // 2. Same-subblock pipelined `A = Failed (ib = 9), B = Completed (ib = 10)` (`sb_start = 8` for both):
+    //    Epoch bump on A's failure STILL rejects B even when `committed_valid (9) >= sb_start (8)`!
+    let tracker_same_sb = Rc::new(RefCell::new(L2SketchTracker {
+        epoch: 5,
+        committed_valid: vec![9],
+        encoded_valid: vec![11],
+    }));
+    let weak2 = Rc::downgrade(&tracker_same_sb);
+    let mut q2: VecDeque<MockBatch> = VecDeque::from([
+        (SketchBatchState::Failed, Vec::new(), vec![(weak2.clone(), 5, 0, 8, 10)]),
+        (SketchBatchState::Completed, Vec::new(), vec![(weak2.clone(), 5, 0, 8, 11)]),
+    ]);
+    drain_ordered_sketch_queue(&mut pool, &mut q2, |b| (b.0, &b.1, &b.2));
+    assert_eq!(tracker_same_sb.borrow().epoch, 6);
+    assert_eq!(tracker_same_sb.borrow().committed_valid[0], 9);
+    assert_eq!(tracker_same_sb.borrow().encoded_valid[0], 9);
+
+    // 3. Out-of-order status visibility (`A = InFlight, B = Completed` -> then `A = Failed`):
+    //    B MUST wait behind unresolved A, and once A resolves to `Failed`, B is rejected!
+    let tracker_ooo = Rc::new(RefCell::new(L2SketchTracker {
+        epoch: 0,
+        committed_valid: vec![8],
+        encoded_valid: vec![17],
+    }));
+    let weak3 = Rc::downgrade(&tracker_ooo);
+    let mut q3: VecDeque<MockBatch> = VecDeque::from([
+        (SketchBatchState::InFlight, Vec::new(), vec![(weak3.clone(), 0, 0, 8, 16)]),
+        (SketchBatchState::Completed, Vec::new(), vec![(weak3.clone(), 0, 0, 16, 17)]),
+    ]);
+    drain_ordered_sketch_queue(&mut pool, &mut q3, |b| (b.0, &b.1, &b.2));
+    assert_eq!(q3.len(), 2, "must not drain B while earlier prefix A is still InFlight");
+    assert_eq!(tracker_ooo.borrow().committed_valid[0], 8);
+    q3[0].0 = SketchBatchState::Failed;
+    drain_ordered_sketch_queue(&mut pool, &mut q3, |b| (b.0, &b.1, &b.2));
+    assert!(q3.is_empty());
+    assert_eq!(tracker_ooo.borrow().committed_valid[0], 8);
+    assert_eq!(tracker_ooo.borrow().encoded_valid[0], 8);
+
+    // 4. Layer 3 paged `A = Failed, B = Completed` on `BlockPool` slot: marks slot dirty, bumps `slot_sketch_epoch`,
+    //    and rejects B! And healthy `A = Completed, B = Completed` advances `8 -> 16 -> 17` cleanly.
+    let (slot, _) = pool.take_free().unwrap();
+    let gen = pool.record(slot).unwrap().generation();
+    pool.set_slot_sketch_valid_len(slot, 8).unwrap();
+    let sk_ep = pool.slot_sketch_epoch(slot).unwrap();
+    let mut q_l3_err: VecDeque<MockBatch> = VecDeque::from([
+        (SketchBatchState::Failed, vec![(slot, gen, sk_ep, 8, 16)], Vec::new()),
+        (SketchBatchState::Completed, vec![(slot, gen, sk_ep, 16, 17)], Vec::new()),
+    ]);
+    drain_ordered_sketch_queue(&mut pool, &mut q_l3_err, |b| (b.0, &b.1, &b.2));
+    assert_eq!(pool.slot_sketch_valid_len(slot).unwrap(), 0, "failed paged batch marks slot dirty");
+    assert_eq!(pool.slot_sketch_epoch(slot).unwrap(), sk_ep + 1);
+
+    // Healthy 2-in-flight path (`A = Completed, B = Completed`): advances `8 -> 16 -> 17` with zero overhead!
+    let tracker_ok = Rc::new(RefCell::new(L2SketchTracker {
+        epoch: 0,
+        committed_valid: vec![8],
+        encoded_valid: vec![17],
+    }));
+    let weak_ok = Rc::downgrade(&tracker_ok);
+    let mut q_ok: VecDeque<MockBatch> = VecDeque::from([
+        (SketchBatchState::Completed, Vec::new(), vec![(weak_ok.clone(), 0, 0, 8, 16)]),
+        (SketchBatchState::Completed, Vec::new(), vec![(weak_ok.clone(), 0, 0, 16, 17)]),
+    ]);
+    drain_ordered_sketch_queue(&mut pool, &mut q_ok, |b| (b.0, &b.1, &b.2));
+    assert!(q_ok.is_empty());
+    assert_eq!(tracker_ok.borrow().epoch, 0);
+    assert_eq!(tracker_ok.borrow().committed_valid[0], 17);
+    assert_eq!(tracker_ok.borrow().encoded_valid[0], 17);
+}
+
+#[test]
 #[ignore = "loads full Inkling-2-Mini GGUF on M5 GPU; run in nightly M5 qualification"]
 fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
     use crate::poolgate::{Layer2, Layer3Pool, StepPath};

@@ -1601,7 +1601,7 @@ pub struct Engine {
     /// `(sel_out_base, total_sel_blks)` per active sparse task from the most recent active sparse decode step.
     last_sparse_task_blks: RefCell<Vec<(usize, usize)>>,
     /// Staged `sketch_valid_len` updates encoded into in-flight GPU command buffers, committed only after GPU completion.
-    pending_sketch_batches: RefCell<Vec<PendingSketchBatch>>,
+    pending_sketch_batches: RefCell<std::collections::VecDeque<PendingSketchBatch>>,
     /// Count of `k_build_full_sketch_l2` catch-up dispatches emitted by `catch_up_l2_sketch` (for pipelined CLI telemetry/tests).
     l2_catchup_dispatches: Cell<usize>,
     // Last fields so Metal device/pipelines and the mmapped GGUF outlive every Metal buffer on Engine.
@@ -1610,23 +1610,113 @@ pub struct Engine {
 }
 
 #[derive(Default)]
-struct L2SketchTracker {
-    epoch: u64,
+pub(crate) struct L2SketchTracker {
+    pub(crate) epoch: u64,
     /// Valid token count (`0..=64`) committed after `wait_step` / `DecodeStep::wait` succeeded.
-    committed_valid: Vec<u8>,
+    pub(crate) committed_valid: Vec<u8>,
     /// In-flight ordered-queue high-water mark (`>= committed_valid`) so pipelined 2-in-flight CLI decode
     /// knows the preceding command buffer on `gpu.queue` already built/updated the sketch; rolled back on error/discard.
-    encoded_valid: Vec<u8>,
+    pub(crate) encoded_valid: Vec<u8>,
 }
 
-type L2SketchWeak = std::rc::Weak<RefCell<L2SketchTracker>>;
+pub(crate) type L2SketchWeak = std::rc::Weak<RefCell<L2SketchTracker>>;
+/// `(slot, generation, sketch_epoch, req_prev_valid, new_valid)`.
+pub(crate) type PagedSketchUpd = (crate::blocks::Slot, u32, u64, u8, u8);
+/// `(weak_tracker, epoch, blk, req_prev_valid, new_valid)`.
+pub(crate) type L2SketchUpd = (L2SketchWeak, u64, usize, u8, u8);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SketchBatchState {
+    InFlight,
+    Completed,
+    Failed,
+}
 
 /// Deferred `sketch_valid_len` updates associated with a single `MTLCommandBuffer` (`cb`).
 /// Committed into `BlockPools::full` / `Lane::full_sketch_valid` only once `cb` finishes with `Completed`.
 struct PendingSketchBatch {
     cb: CmdBuf,
-    paged_updates: Vec<(crate::blocks::Slot, u32, u64, u8)>,
-    l2_updates: Vec<(L2SketchWeak, u64, usize, u8)>,
+    paged_updates: Vec<PagedSketchUpd>,
+    l2_updates: Vec<L2SketchUpd>,
+}
+
+pub(crate) fn apply_completed_sketch_updates(
+    full_pool: &mut crate::blocks::BlockPool,
+    paged_updates: &[PagedSketchUpd],
+    l2_updates: &[L2SketchUpd],
+) {
+    for &(slot, gen, sk_epoch, req_prev, new_valid) in paged_updates {
+        if full_pool.record(slot).is_ok_and(|r| r.generation() == gen)
+            && full_pool.slot_sketch_epoch(slot).ok() == Some(sk_epoch)
+        {
+            let prev = full_pool.slot_sketch_valid_len(slot).unwrap_or(0);
+            if prev >= req_prev && new_valid > prev {
+                let _ = full_pool.set_slot_sketch_valid_len(slot, new_valid);
+            }
+        }
+    }
+    for (weak_st, epoch, blk, req_prev, new_valid) in l2_updates {
+        if let Some(rc) = weak_st.upgrade() {
+            let mut st = rc.borrow_mut();
+            if st.epoch == *epoch && *blk < st.committed_valid.len() {
+                if st.committed_valid[*blk] >= *req_prev && *new_valid > st.committed_valid[*blk] {
+                    st.committed_valid[*blk] = *new_valid;
+                }
+                if st.committed_valid[*blk] > st.encoded_valid[*blk] {
+                    st.encoded_valid[*blk] = st.committed_valid[*blk];
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn fail_sketch_updates(
+    full_pool: &mut crate::blocks::BlockPool,
+    paged_updates: &[PagedSketchUpd],
+    l2_updates: &[L2SketchUpd],
+) {
+    for &(slot, gen, sk_epoch, _, _) in paged_updates {
+        if full_pool.record(slot).is_ok_and(|r| r.generation() == gen)
+            && full_pool.slot_sketch_epoch(slot).ok() == Some(sk_epoch)
+        {
+            full_pool.mark_slot_sketch_dirty(slot);
+        }
+    }
+    for (weak_st, epoch, _, _, _) in l2_updates {
+        if let Some(rc) = weak_st.upgrade() {
+            let mut st = rc.borrow_mut();
+            if st.epoch == *epoch {
+                st.epoch = st.epoch.wrapping_add(1);
+                let L2SketchTracker { committed_valid, encoded_valid, .. } = &mut *st;
+                encoded_valid.clone_from(committed_valid);
+            }
+        }
+    }
+}
+
+/// Process queued sketch batches in strict submission order:
+/// - Never advances past an unresolved `InFlight` prefix batch.
+/// - `Completed` commits only when `committed_valid >= req_prev_valid` (contiguous advancement).
+/// - `Failed` immediately bumps `epoch` and resets `encoded_valid = committed_valid` BEFORE inspecting
+///   subsequent batches, invalidating every dependent in-flight batch queued behind the failure.
+pub(crate) fn drain_ordered_sketch_queue<B>(
+    full_pool: &mut crate::blocks::BlockPool,
+    queue: &mut std::collections::VecDeque<B>,
+    mut inspect: impl FnMut(&B) -> (SketchBatchState, &[PagedSketchUpd], &[L2SketchUpd]),
+) {
+    while let Some(front) = queue.front() {
+        let (state, _, _) = inspect(front);
+        if state == SketchBatchState::InFlight {
+            break;
+        }
+        let batch = queue.pop_front().unwrap();
+        let (st, paged, l2) = inspect(&batch);
+        match st {
+            SketchBatchState::Completed => apply_completed_sketch_updates(full_pool, paged, l2),
+            SketchBatchState::Failed => fail_sketch_updates(full_pool, paged, l2),
+            SketchBatchState::InFlight => unreachable!(),
+        }
+    }
 }
 
 const _: () = assert!(crate::blocks::CLEARED_GPU_TABLE_ENTRY == u64::MAX);
@@ -2715,168 +2805,90 @@ impl Engine {
         self.sparse_anchors.get()
     }
 
-    fn apply_sketch_batch(&self, batch: &PendingSketchBatch) {
-        if !batch.paged_updates.is_empty() {
-            let mut pools = self.block_pool.borrow_mut();
-            for &(slot, gen, sk_epoch, new_valid) in &batch.paged_updates {
-                if pools.full.record(slot).is_ok_and(|r| r.generation() == gen)
-                    && pools.full.slot_sketch_epoch(slot).ok() == Some(sk_epoch)
-                {
-                    let prev = pools.full.slot_sketch_valid_len(slot).unwrap_or(0);
-                    if new_valid > prev {
-                        let _ = pools.full.set_slot_sketch_valid_len(slot, new_valid);
-                    }
-                }
-            }
-        }
-        for (weak_st, epoch, blk, new_valid) in &batch.l2_updates {
-            if let Some(rc) = weak_st.upgrade() {
-                let mut st = rc.borrow_mut();
-                if st.epoch == *epoch && *blk < st.committed_valid.len() {
-                    if *new_valid > st.committed_valid[*blk] {
-                        st.committed_valid[*blk] = *new_valid;
-                    }
-                    if st.committed_valid[*blk] > st.encoded_valid[*blk] {
-                        st.encoded_valid[*blk] = st.committed_valid[*blk];
-                    }
-                }
-            }
-        }
-    }
-
-    fn rollback_l2_encoded_from_discarded(&self, discarded: &[PendingSketchBatch]) {
-        if discarded.iter().all(|b| b.l2_updates.is_empty()) {
-            return;
-        }
-        for batch in discarded {
-            for (weak_st, _, _, _) in &batch.l2_updates {
-                if let Some(rc) = weak_st.upgrade() {
-                    let mut st = rc.borrow_mut();
-                    let L2SketchTracker { committed_valid, encoded_valid, .. } = &mut *st;
-                    encoded_valid.clone_from(committed_valid);
-                }
-            }
-        }
-        let pending = self.pending_sketch_batches.borrow();
-        for batch in pending.iter() {
-            for (weak_st, epoch, blk, new_valid) in &batch.l2_updates {
-                if let Some(rc) = weak_st.upgrade() {
-                    let mut st = rc.borrow_mut();
-                    if st.epoch == *epoch && *blk < st.encoded_valid.len() && *new_valid > st.encoded_valid[*blk] {
-                        st.encoded_valid[*blk] = *new_valid;
-                    }
-                }
-            }
-        }
-    }
-
     fn stage_pending_sketch_batch(
         &self,
         cb: &CmdBuf,
-        paged_updates: Vec<(crate::blocks::Slot, u32, u64, u8)>,
-        l2_updates: Vec<(L2SketchWeak, u64, usize, u8)>,
+        paged_updates: Vec<PagedSketchUpd>,
+        l2_updates: Vec<L2SketchUpd>,
     ) {
         if paged_updates.is_empty() && l2_updates.is_empty() {
             return;
         }
-        self.pending_sketch_batches.borrow_mut().push(PendingSketchBatch {
+        self.pending_sketch_batches.borrow_mut().push_back(PendingSketchBatch {
             cb: cb.clone(),
             paged_updates,
             l2_updates,
         });
     }
 
-    /// Commit any staged `sketch_valid_len` batches whose `MTLCommandBuffer` has already completed with
-    /// `MTLCommandBufferStatus::Completed`, and drop any batches that terminated with `Error`.
-    pub(crate) fn flush_completed_sketch_updates(&self) {
+    fn cmd_sketch_state(cb: &CmdBuf) -> SketchBatchState {
         use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
-        let (to_apply, errored) = {
-            let mut pending = self.pending_sketch_batches.borrow_mut();
-            if pending.is_empty() {
-                return;
-            }
-            let mut ready = Vec::new();
-            let mut failed = Vec::new();
-            let mut rest = Vec::new();
-            for batch in pending.drain(..) {
-                match batch.cb.status() {
-                    MTLCommandBufferStatus::Completed => ready.push(batch),
-                    MTLCommandBufferStatus::Error => failed.push(batch),
-                    _ => rest.push(batch),
-                }
-            }
-            *pending = rest;
-            (ready, failed)
-        };
-        for batch in &to_apply {
-            self.apply_sketch_batch(batch);
-        }
-        if !errored.is_empty() {
-            self.rollback_l2_encoded_from_discarded(&errored);
+        match cb.status() {
+            MTLCommandBufferStatus::Completed => SketchBatchState::Completed,
+            MTLCommandBufferStatus::Error => SketchBatchState::Failed,
+            _ => SketchBatchState::InFlight,
         }
     }
 
-    /// Commit staged `sketch_valid_len` updates for `cb` after its wait succeeded (`Completed`).
-    pub fn commit_sketch_updates_for(&self, cb: &CmdBuf) {
-        use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
-        if cb.status() != MTLCommandBufferStatus::Completed {
+    /// Process staged `sketch_valid_len` batches in strict submission order, committing `Completed`
+    /// batches contiguously and immediately bumping `epoch` + rolling back `encoded_valid` on any `Error`.
+    pub(crate) fn flush_completed_sketch_updates(&self) {
+        if self.pending_sketch_batches.borrow().is_empty() {
             return;
         }
-        let target = objc2::rc::Retained::as_ptr(cb);
-        let (to_apply, errored) = {
-            let mut pending = self.pending_sketch_batches.borrow_mut();
-            if pending.is_empty() {
-                return;
-            }
-            let mut ready = Vec::new();
-            let mut failed = Vec::new();
-            let mut rest = Vec::new();
-            for batch in pending.drain(..) {
-                let is_target = objc2::rc::Retained::as_ptr(&batch.cb) == target;
-                let st = batch.cb.status();
-                if is_target || st == MTLCommandBufferStatus::Completed {
-                    ready.push(batch);
-                } else if st == MTLCommandBufferStatus::Error {
-                    failed.push(batch);
-                } else {
-                    rest.push(batch);
-                }
-            }
-            *pending = rest;
-            (ready, failed)
-        };
-        for batch in &to_apply {
-            self.apply_sketch_batch(batch);
-        }
-        if !errored.is_empty() {
-            self.rollback_l2_encoded_from_discarded(&errored);
-        }
+        let mut pending = self.pending_sketch_batches.borrow_mut();
+        let mut pools = self.block_pool.borrow_mut();
+        drain_ordered_sketch_queue(&mut pools.full, &mut pending, |b| {
+            (Self::cmd_sketch_state(&b.cb), &b.paged_updates, &b.l2_updates)
+        });
     }
 
-    /// Discard staged `sketch_valid_len` updates for a failed/aborted command buffer `cb`.
+    /// Commit staged `sketch_valid_len` updates up through `cb` in strict submission order after wait succeeded.
+    pub fn commit_sketch_updates_for(&self, cb: &CmdBuf) {
+        if Self::cmd_sketch_state(cb) != SketchBatchState::Completed {
+            return;
+        }
+        self.flush_completed_sketch_updates();
+    }
+
+    /// Discard staged `sketch_valid_len` updates for a failed/aborted command buffer `cb` in strict submission order,
+    /// bumping `epoch` and resetting `encoded_valid = committed_valid` so subsequent dependent batches are invalidated.
     pub fn discard_sketch_updates_for(&self, cb: &CmdBuf) {
         let target = objc2::rc::Retained::as_ptr(cb);
-        let discarded = {
-            let mut pending = self.pending_sketch_batches.borrow_mut();
-            let mut drop_vec = Vec::new();
-            let mut keep_vec = Vec::new();
-            for batch in pending.drain(..) {
-                if objc2::rc::Retained::as_ptr(&batch.cb) == target {
-                    drop_vec.push(batch);
-                } else {
-                    keep_vec.push(batch);
-                }
+        let mut pending = self.pending_sketch_batches.borrow_mut();
+        if pending.is_empty() {
+            return;
+        }
+        let mut pools = self.block_pool.borrow_mut();
+        drain_ordered_sketch_queue(&mut pools.full, &mut pending, |b| {
+            if objc2::rc::Retained::as_ptr(&b.cb) == target {
+                (SketchBatchState::Failed, &b.paged_updates, &b.l2_updates)
+            } else {
+                (Self::cmd_sketch_state(&b.cb), &b.paged_updates, &b.l2_updates)
             }
-            *pending = keep_vec;
-            drop_vec
-        };
-        self.rollback_l2_encoded_from_discarded(&discarded);
+        });
+        // If `cb` sat behind an earlier unresolved `InFlight` batch, still fail and remove `cb` explicitly.
+        let mut rest = std::collections::VecDeque::with_capacity(pending.len());
+        for b in pending.drain(..) {
+            if objc2::rc::Retained::as_ptr(&b.cb) == target {
+                fail_sketch_updates(&mut pools.full, &b.paged_updates, &b.l2_updates);
+            } else {
+                rest.push_back(b);
+            }
+        }
+        *pending = rest;
     }
 
     /// Discard all staged `sketch_valid_len` updates across in-flight command buffers (e.g. on `fail_step`).
     pub fn discard_pending_sketch_updates(&self) {
-        let discarded: Vec<PendingSketchBatch> = self.pending_sketch_batches.borrow_mut().drain(..).collect();
-        self.rollback_l2_encoded_from_discarded(&discarded);
+        let mut pending = self.pending_sketch_batches.borrow_mut();
+        if pending.is_empty() {
+            return;
+        }
+        let mut pools = self.block_pool.borrow_mut();
+        while let Some(b) = pending.pop_front() {
+            fail_sketch_updates(&mut pools.full, &b.paged_updates, &b.l2_updates);
+        }
     }
 
     /// Wait for `cb` to complete via `wait_completed(cb, stage, pos)`, committing staged `sketch_valid_len`
@@ -2961,7 +2973,7 @@ impl Engine {
         e: &Enc,
         lane: &Lane,
         pos: usize,
-        staged_l2: &mut Vec<(L2SketchWeak, u64, usize, u8)>,
+        staged_l2: &mut Vec<L2SketchUpd>,
     ) -> (Buf, u8) {
         let total_blks = (pos / crate::blocks::BLOCK) + 1;
         let cur_blk = pos / crate::blocks::BLOCK;
@@ -2983,7 +2995,7 @@ impl Engine {
                     lo_dirty = lo_dirty.min(blk);
                     hi_dirty = hi_dirty.max(blk);
                     *v = exp;
-                    staged_l2.push((weak.clone(), epoch, blk, exp));
+                    staged_l2.push((weak.clone(), epoch, blk, 0, exp));
                     exp
                 } else {
                     *v
@@ -5596,8 +5608,8 @@ impl Engine {
     ) {
         self.flush_completed_sketch_updates();
         self.guided_logit_rows.set(0);
-        let mut paged_sketch_updates: Vec<(crate::blocks::Slot, u32, u64, u8)> = Vec::new();
-        let mut l2_sketch_updates: Vec<(L2SketchWeak, u64, usize, u8)> = Vec::new();
+        let mut paged_sketch_updates: Vec<PagedSketchUpd> = Vec::new();
+        let mut l2_sketch_updates: Vec<L2SketchUpd> = Vec::new();
         validate_distinct_span_lanes(spans).unwrap_or_else(|err| panic!("{err}"));
         if let Some(mask) = span_logits_mask {
             assert!(!dec && verify_k.is_none(), "per-span logits mask applies only to prefill steps");
@@ -5875,7 +5887,7 @@ impl Engine {
                                 }
                                 let sk_epoch = pools.full.slot_sketch_epoch(slot).unwrap_or(0);
                                 staged_slot_valid.insert(slot.get(), exp);
-                                paged_sketch_updates.push((slot, entry.generation(), sk_epoch, exp));
+                                paged_sketch_updates.push((slot, entry.generation(), sk_epoch, 0, exp));
                             }
                         }
                     }
@@ -5890,11 +5902,12 @@ impl Engine {
                                     .copied()
                                     .unwrap_or_else(|| pools.full.slot_sketch_valid_len(slot).unwrap_or(0));
                                 let ib = sp.p0 & (crate::blocks::BLOCK - 1);
+                                let sb_start = ((ib / crate::blocks::WHT2_SUB_TOKS) * crate::blocks::WHT2_SUB_TOKS) as u8;
                                 let next_valid = crate::blocks::advance_contiguous_sketch_valid_len(prev, ib);
                                 if next_valid > prev {
                                     let sk_epoch = pools.full.slot_sketch_epoch(slot).unwrap_or(0);
                                     staged_slot_valid.insert(slot.get(), next_valid);
-                                    paged_sketch_updates.push((slot, entry.generation(), sk_epoch, next_valid));
+                                    paged_sketch_updates.push((slot, entry.generation(), sk_epoch, sb_start, next_valid));
                                 }
                             }
                         }
@@ -6044,6 +6057,7 @@ impl Engine {
                             let next_valid =
                                 crate::blocks::advance_contiguous_sketch_valid_len(cur_blk_valid, ib);
                             if next_valid > cur_blk_valid {
+                                let sb_start = ((ib / crate::blocks::WHT2_SUB_TOKS) * crate::blocks::WHT2_SUB_TOKS) as u8;
                                 let mut st = sp.lane.full_sketch_valid.borrow_mut();
                                 let epoch = st.epoch;
                                 if cur_blk < st.encoded_valid.len() && next_valid > st.encoded_valid[cur_blk] {
@@ -6054,6 +6068,7 @@ impl Engine {
                                     Rc::downgrade(&sp.lane.full_sketch_valid),
                                     epoch,
                                     cur_blk,
+                                    sb_start,
                                     next_valid,
                                 ));
                             }
@@ -6369,7 +6384,7 @@ impl Engine {
                             let prev = pools.full.slot_sketch_valid_len(slot).unwrap_or(0);
                             if valid_toks > prev {
                                 let sk_epoch = pools.full.slot_sketch_epoch(slot).unwrap_or(0);
-                                paged_sketch_updates.push((slot, entry.generation(), sk_epoch, valid_toks));
+                                paged_sketch_updates.push((slot, entry.generation(), sk_epoch, 0, valid_toks));
                             }
                         }
                     }
@@ -6388,7 +6403,7 @@ impl Engine {
                             st.encoded_valid[blk] = valid_toks;
                         }
                         if blk < st.committed_valid.len() && valid_toks > st.committed_valid[blk] {
-                            l2_sketch_updates.push((weak.clone(), epoch, blk, valid_toks));
+                            l2_sketch_updates.push((weak.clone(), epoch, blk, 0, valid_toks));
                         }
                     }
                 }
@@ -8762,12 +8777,13 @@ impl<'a> Run<'a> {
         let sp_plan_step = sparse_full_decode_plan(pos, self.max_ctx, self.sparse_topk(), self.sparse_anchors());
         if !sp_plan_step.passthrough {
             assert!(!self.tier_on(), "--sparse-topk cannot be combined with --kv-disk");
-            let mut l2_updates: Vec<(L2SketchWeak, u64, usize, u8)> = Vec::new();
+            let mut l2_updates: Vec<L2SketchUpd> = Vec::new();
             let (_, cur_blk_valid) = self.catch_up_l2_sketch(e, self.lane, pos, &mut l2_updates);
             let cur_blk = pos / crate::blocks::BLOCK;
             let ib = pos & (crate::blocks::BLOCK - 1);
             let next_valid = crate::blocks::advance_contiguous_sketch_valid_len(cur_blk_valid, ib);
             if next_valid > cur_blk_valid {
+                let sb_start = ((ib / crate::blocks::WHT2_SUB_TOKS) * crate::blocks::WHT2_SUB_TOKS) as u8;
                 let mut st = self.lane.full_sketch_valid.borrow_mut();
                 let epoch = st.epoch;
                 if cur_blk < st.encoded_valid.len() && next_valid > st.encoded_valid[cur_blk] {
@@ -8778,6 +8794,7 @@ impl<'a> Run<'a> {
                     Rc::downgrade(&self.lane.full_sketch_valid),
                     epoch,
                     cur_blk,
+                    sb_start,
                     next_valid,
                 ));
             }
