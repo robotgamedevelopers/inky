@@ -3781,6 +3781,74 @@ fn dbatch(o: &Opts) {
         }
         return;
     }
+    // dev: INK_DB_SAMPLE=1 times decode steps with top_k=64/top_p=0.95 sampling, CPU scan against the GPU top-k
+    // list: GPU-dark time per step is wall (encode..last token drawn) minus GPU busy; tokens must match
+    if std::env::var("INK_DB_SAMPLE").is_ok() {
+        println!("{:>5} {:>8} {:>11} {:>11} {:>11} {:>11}  tokens", "lanes", "path", "wall ms", "gpu ms", "dark ms", "sample ms");
+        for &n in &counts {
+            eng.ensure_dbatch(n);
+            let lanes: Vec<Lane> = (0..n).map(prefilled).collect();
+            let mut differ = 0usize;
+            for gpu_topk in [false, true] {
+                let new = || -> Vec<Sampler> { (0..n).map(|j| Sampler::new(1.0, 64, 0.95, eng.softcap, 1000 + j as u64)).collect() };
+                let (mut samplers, mut refs) = (new(), new());
+                let mut drawn = vec![0u32; n];
+                let (mut wall, mut gpu, mut samp) = (Vec::new(), Vec::new(), Vec::new());
+                for q in 0..=nd {
+                    let sp: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: pf + q, t: 1 }).collect();
+                    let t0 = std::time::Instant::now();
+                    let cb = eng.gpu.cmd();
+                    eng.encode_decode(&cb, &sp, true, false);
+                    if gpu_topk {
+                        eng.encode_topk_spans(&cb, &(0..n).collect::<Vec<_>>());
+                    }
+                    cb.commit();
+                    wait_gate(&cb, "dbatch sample step", pf + q);
+                    let t1 = std::time::Instant::now();
+                    for (j, s) in samplers.iter_mut().enumerate() {
+                        let tok = if gpu_topk {
+                            let (bad, top) = eng.span_topk(j);
+                            s.sample_next_from_topk(&top, eng.n_vocab, bad, None, eng.softcap).unwrap().unwrap()
+                        } else {
+                            s.sample_next_with_ban_and_softcap(&eng.span_logits(j), None, eng.softcap).unwrap()
+                        };
+                        drawn[j] = tok;
+                    }
+                    if q > 0 {
+                        // step 0 warms the pipelines
+                        wall.push(t0.elapsed().as_secs_f64() * 1e3);
+                        gpu.push((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3);
+                        samp.push(t1.elapsed().as_secs_f64() * 1e3);
+                    }
+                    if gpu_topk {
+                        // the CPU scan on the same logits, outside the timing (the recurrent state makes steps unrepeatable)
+                        for (j, r) in refs.iter_mut().enumerate() {
+                            differ += usize::from(r.sample_next_with_ban_and_softcap(&eng.span_logits(j), None, eng.softcap) != Ok(drawn[j]));
+                        }
+                    }
+                }
+                let med = |v: &mut Vec<f64>| {
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    v[v.len() / 2]
+                };
+                let mut dark: Vec<f64> = wall.iter().zip(&gpu).map(|(w, g)| w - g).collect();
+                let path = if gpu_topk { "gpu-topk" } else { "cpu-scan" };
+                let same = if !gpu_topk { String::new() } else if differ == 0 { format!("{} identical", n * (nd + 1)) } else { format!("{differ} DIFFER") };
+                println!(
+                    "{n:>5} {path:>8} {:>11.2} {:>11.2} {:>11.2} {:>11.2}  {same}",
+                    med(&mut wall),
+                    med(&mut gpu),
+                    med(&mut dark),
+                    med(&mut samp)
+                );
+            }
+            if differ > 0 {
+                eprintln!("dbatch sample: {n} lanes: {differ} tokens differ between the GPU top-k list and the CPU scan");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if std::env::var("INK_DB_AB").is_ok() {
         println!(
             "{:>5} {:>11} {:>11} {:>10} {:>10} {:>11} {:>11} {:>8} {:>8}",

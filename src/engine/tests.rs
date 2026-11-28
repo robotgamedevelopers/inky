@@ -577,7 +577,9 @@ fn chunk_4096_batch_arena_is_unchanged_for_verify_rows() {
     assert_eq!(b.lg_rows, 128);
     assert_eq!(b.cap, 4096);
     let bytes = b.end as usize * 4;
-    assert_eq!(bytes, 1_791_665_152);
+    // 1_791_665_152 before the top-k scratch: 128 rows x (99 chunk partials + 1 merged) x 132 words x 4 bytes.
+    assert_eq!(bytes, 1_791_665_152 + 128 * topk_row_words(N_VOCAB_PAD) * 4);
+    assert_eq!(topk_row_words(N_VOCAB_PAD), 100 * 132);
     assert!(4 <= b.lg_rows as usize, "k=3 is 4 rows and must fit the existing lg");
     assert!(b.lg_rows as usize * 32 == 4096);
 }
@@ -595,6 +597,7 @@ fn verify_cs_image_is_one_convolution_state() {
 #[test]
 fn shader_arg_structs_match_metal_abi_sizes() {
     assert_eq!(std::mem::size_of::<EmbedArgs>(), 8 * 4);
+    assert_eq!(std::mem::size_of::<TopkCandArgs>(), 8 * 4);
     assert_eq!(std::mem::size_of::<DecodeSpanDesc>(), 16 * 4);
     assert_eq!(std::mem::align_of::<DecodeSpanDesc>(), 4);
     assert_eq!(std::mem::size_of::<EmbedDecArgs>(), 8 * 4);
