@@ -39,9 +39,14 @@ witness to fail on its exact named invariant, action property, or temporal prope
   `"memory"`, `"disk"`, and `"both"` (`"none"` when absent or dropped). `PrivIds`
   hold a lane's private unsealed tail (`<<"priv", lane, kind, idx>>`) in `"memory"`,
   zeroed past `length`, invisible to prefix matching, with reference count 1.
-  Matching Decision 4 of `docs/DESIGN.md`, **only prefill steps** (`pos <= PromptEnd(target)`)
+  Matching Decision 4 of `docs/DESIGN.md`, by default **only prefill steps** (`pos <= PromptEnd(target)`)
   seal full blocks into `TreeIds` or keep start points (`NoDecodeBlocksSealed`);
   decode-written blocks stay private and unsealed until the lane finishes or cancels.
+  With `DecodeExact = TRUE` (`CacheSchedulerSealReply`, `CacheSchedulerSealReplyMaxPos8`;
+  `Engine::decode_kv_matches_prefill` in code) decode steps seal and keep start points up to
+  `SealCeiling(t) = t`, while lookup stays inside the prompt (`MatchCeiling(t) = PromptEnd(t)`),
+  so a longer request of the same prefix (the next turn) reuses the earlier reply.
+  `DecodeBlockSealed` (`seal_decode` with `DecodeExact = FALSE`) is the reversed witness.
 - **Start points and recurrent state tiers (`startPoints[prefix, boundary]`)**:
   created when a prefill step crosses or ends on a block boundary, retaining sealed
   `Full(boundary)`, sealed `History(boundary)`, and a recurrent state marker with its
@@ -134,3 +139,16 @@ Adoptium OpenJDK `21.0.12.1`, `-Xmx8g`, `-XX:+UseParallelGC`, `TLC_WORKERS=8`:
 | `StepOverBudget` | `Bug="step_over_budget"` | 274 | 116 | 1.495 | `StepBudgetHolds` violated |
 | `QueueOverflow` | `Bug="queue_overflow"` | 39 | 38 | 1.067 | `QueueBounded` violated |
 | `SealedMutated` | `Bug="mutate_sealed"` | 311 | 135 | 1.649 | `ActionSealedImmutable` violated |
+
+## Seal-reply receipts (2026-11-28, Apple M3 Ultra, not the bench)
+
+`TLC_WORKERS=2`, `-Xmx2g`, `tla2tools.jar` from the `v1.8.0` release URL, which now serves
+SHA-256 `df7cef5d37bcca879817424c001696e07fd094d68a72690449af3045fd972469`, not the pinned
+hash above (the tag is a rolling build). Wall times are noisy: other builds shared the machine.
+
+| Run | Key bounds / witness `Bug` | Generated | Distinct | Wall seconds | Result |
+| --- | --- | ---: | ---: | ---: | --- |
+| `CacheScheduler` | unchanged, `DecodeExact = FALSE` | 20,763 | 5,695 | 4.3 | PASS (graph unchanged) |
+| `CacheSchedulerSealReply` | `CacheScheduler` bounds, `DecodeExact = TRUE` | 872,385 | 150,416 | 130.5 | PASS |
+| `CacheSchedulerSealReplyMaxPos8` | `CacheSchedulerMaxPos8` bounds, `DecodeExact = TRUE` | 25,149 | 8,429 | 9.5 | PASS |
+| `DecodeBlockSealed` | `Bug="seal_decode"`, `DecodeExact = FALSE` | 733 | 263 | 0.7 | `NoDecodeBlocksSealed` violated |
