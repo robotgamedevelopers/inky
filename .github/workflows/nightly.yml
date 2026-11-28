@@ -135,8 +135,8 @@ jobs:
           printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' && test -s "$tmp/cache.ndjson"
           out=$(INKY_SCHED_TRACE_OUT="$tmp/sched.jsonl" cargo test --locked --bins serve::scheduler_trace::dump -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
           printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' && test -s "$tmp/sched.jsonl"
-  # go: the Go regression tests for the soak, load, inkconvert, fleetcheck, servecheck, replay, quality and bestofn
-  # tools, on a Linux fleet host. Moved from ci.yml on 2026-11-25.
+  # go: the Go regression tests for the soak, load, inkconvert, fleetcheck, servecheck, replay, quality, bestofn
+  # and runnertrust tools, on a Linux fleet host. Moved from ci.yml on 2026-11-25.
   go:
     needs: guard
     runs-on: [self-hosted, Linux, X64, fleet, tlc]
@@ -183,6 +183,10 @@ jobs:
       - name: bestofn tests
         if: ${{ !cancelled() }}
         working-directory: tools/bestofn
+        run: go vet ./... && go test -race -count=1 ./...
+      - name: runner-trust checker tests
+        if: ${{ !cancelled() }}
+        working-directory: tools/runnertrust
         run: go vet ./... && go test -race -count=1 ./...
   # tla: the TLA+ models, witnesses and production traces, one part per job, in parallel. Moved from ci.yml on
   # 2026-11-25. The trace scripts build their Rust standalone (no Metal), so they run on Linux.
