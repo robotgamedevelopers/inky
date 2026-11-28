@@ -842,3 +842,32 @@ fn serve_step_planner_mixed_steps_keep_budget_priority_and_bound() {
         assert!(mixed > 0, "seed {seed} mix {mix}: the walk never mixed");
     }
 }
+
+/// `mix_budget` is the prefill slice of a mixed step, so a block-multiple budget keeps whole blocks
+/// next to the decode rows (review finding: charging the decode rows to it aligned 128 down to 64).
+#[test]
+fn serve_step_planner_mix_budget_is_the_prefill_slice() {
+    for mix in [64, 128, 256] {
+        let mut p = ServeStepPlanner::new(2, 16);
+        p.set_mix_budget(mix);
+        p.on_admit(0);
+        p.on_admit(1);
+        let inputs = [
+            ServeLaneInput { runnable: true, n_past: 10, pf_end: 10, has_pending_decode: true },
+            ServeLaneInput { runnable: true, n_past: 0, pf_end: 1000, has_pending_decode: false },
+        ];
+        assert_eq!(
+            p.plan_and_begin_step(&inputs, 4096, 64),
+            Some(ServeStepPlan::Mixed { decode: vec![0], prefill: vec![(1, 0, mix)] }),
+            "mix_budget {mix}"
+        );
+        // The step budget still bounds decode rows plus prefill: 1 decoder + 64 tokens in 65.
+        p.complete_step();
+        assert_eq!(
+            p.plan_and_begin_step(&inputs, 65, 64),
+            Some(ServeStepPlan::Mixed { decode: vec![0], prefill: vec![(1, 0, 64)] }),
+            "mix_budget {mix} under a 65-token step"
+        );
+        p.complete_step();
+    }
+}
