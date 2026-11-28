@@ -305,6 +305,12 @@ check InBlockMajorCollide InBlock NoCollision
 check InBlockAddrCol InBlock NoCollision
 check InBlockTrace InBlockTrace
 check InBlockTraceKv8 InBlockTrace
+check ChunkedCommit ChunkedCommit
+check ChunkedCommit2 ChunkedCommit
+check ChunkedCommitLastOnly ChunkedCommit OkImpliesAllDone
+check ChunkedCommitEarlyTail ChunkedCommit SampleAfterChunks
+check ChunkedCommitNoDrain ChunkedCommit DrainedBeforeEncode
+check ChunkedCommitLateWrite ChunkedCommit NoWriteRace
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then
