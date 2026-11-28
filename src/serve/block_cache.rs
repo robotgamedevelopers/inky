@@ -3928,6 +3928,49 @@ mod tests {
         }
     }
 
+    /// Turn 1 prefills a 100-token prompt and decodes a 120-token reply; turn 2's prompt repeats
+    /// both and adds a user message. With the gate on it starts at the reply's deepest block
+    /// boundary (192), carrying the state of that step; the superseded head at 128 is gone.
+    /// With the gate off it starts at the prompt checkpoint (64), as before.
+    #[test]
+    fn continuation_turn_starts_at_sealed_reply_head_only_when_gated_on() {
+        fn turn(seal: bool) -> (usize, Vec<u8>, usize) {
+            let mut pools = BlockPools::with_capacities(64, 64, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            cache.set_seal_reply(seal);
+            let mut tbl = BlockTable::new(64).unwrap();
+            let mut st = LaneBlockState::default();
+            let prompt: Vec<u32> = (0..100u32).map(|i| i * 7 + 1).collect();
+            let reply: Vec<u32> = (0..120u32).map(|i| 40000 + i).collect();
+            assert!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &prompt).is_none());
+            let mut p = 0;
+            while p < prompt.len() {
+                let next = effective_pf_target(p, prompt.len());
+                cache.ensure_span_blocks(&mut pools, &mut tbl, p, next - p).unwrap();
+                cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, p, next - p, || fake_cs(1));
+                p = next;
+            }
+            let mut fed = prompt.clone();
+            for (d, &tok) in reply.iter().enumerate() {
+                let pos = prompt.len() + d;
+                fed.push(tok);
+                cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+                cache.finish_decode_span(&mut pools, &mut tbl, &mut st, &fed, pos, || fake_cs(((pos + 1) / BLOCK) as u8));
+            }
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+            let starts = cache.retained_start_count();
+            let mut turn2 = fed[..prompt.len() + 110].to_vec();
+            turn2.extend(60000..60030u32);
+            let (at, cs) = cache.match_and_bind(&mut pools, &mut tbl, &mut st, &turn2).expect("turn 2 matches");
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+            cache.shutdown(&mut pools);
+            assert_zero_pool_leaks(&pools);
+            (at, cs, starts)
+        }
+        assert_eq!(turn(true), (192, fake_cs(3), 2), "prompt start at 64 and one reply head at 192");
+        assert_eq!(turn(false), (64, fake_cs(1), 1), "gate off: decode blocks stay private");
+    }
+
     #[test]
     fn lru_eviction_and_pool_pressure_guard_never_panic() {
         // Tight pool: 80 full slots (5120 tokens), 48 window slots.
