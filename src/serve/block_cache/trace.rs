@@ -98,7 +98,7 @@ impl Trace {
                 set(table
                     .entries()
                     .map(|(index, entry)| entry_row(index, entry))),
-                lane.state.head.map_or(0, id_number).to_string(),
+                lane.state.head.map_or(0, |(id, _)| id_number(id)).to_string(),
             ])
         }));
         let tree = set(self.cache.tree.entries().into_iter().map(|(id, handles)| {
@@ -123,6 +123,7 @@ impl Trace {
                     .entries
                     .iter()
                     .map(|&(_, index, entry)| entry_row(index, entry))),
+                start.heads.to_string(),
             ])
         }));
         let claims = set(self.claims.iter().map(|&id| id_number(id).to_string()));
@@ -192,7 +193,7 @@ impl Trace {
 
     fn release(&mut self, i: usize) {
         let lane = &mut self.lanes[i];
-        self.claims.extend(lane.state.head);
+        self.claims.extend(lane.state.head.map(|(id, _)| id));
         self.cache
             .release_lane(&mut self.pools, &mut self.tables[i], &mut lane.state);
         lane.prompt.clear();
@@ -227,7 +228,7 @@ pub(crate) fn generate(path: &std::path::Path) {
     }
     let every = t.lanes[0].state.sealed[31];
     let deep = t.lanes[0].state.sealed[32];
-    let head = t.lanes[0].state.head;
+    let head = t.lanes[0].state.head.map(|(id, _)| id);
     let mut continuation = t.lanes[0].prompt.clone();
     continuation.extend([500, 501, 502]);
     t.release(0);
@@ -264,8 +265,8 @@ pub(crate) fn generate(path: &std::path::Path) {
     t.evict(every); // Final eviction prunes the surviving ancestor chain.
 
     // Two lanes decode the same reply and share a head at 128 (Emma Gemini's cold review, 2).
-    // Lane 1 stops at 130 and is released: its next turn relies on that head. Lane 0 goes on to
-    // 192 and must not drop a head another lane, or a finished turn, still holds.
+    // Lane 1 stops at 130; lane 0 goes on to 192 and must not drop the head lane 1 holds; lane 1
+    // is released and its next turn relies on that head.
     t.bind(0, &[900], 10);
     t.prefill(0, 64);
     t.prefill(0, 74);
@@ -277,10 +278,10 @@ pub(crate) fn generate(path: &std::path::Path) {
     while t.lanes[1].state.written < 130 {
         t.decode(1);
     }
-    t.release(1);
     while t.lanes[0].state.written < 192 {
-        t.decode(0);
+        t.decode(0); // Lane 1 still holds the head at 128.
     }
+    t.release(1); // Its finished turn claims the head at 128.
     t.release(0);
 
     let mut out = String::from("---- MODULE ServeCacheTraceData ----\nTrace == <<\n");

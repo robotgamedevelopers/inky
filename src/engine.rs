@@ -8244,9 +8244,12 @@ impl ArithKnobs {
         no_grp_moe: false,
         env_override: false,
     };
-    /// Decode writes prefill's bits only where crosspath proves it.
+    /// Decode writes prefill's bits only where crosspath proves it: exactly its CI configuration.
+    /// The M3 non-tensor path fails crosspath at every endpoint (M3 Ultra, 2026-11-28). A new
+    /// arithmetic option needs a field here (emma/kv4-wht's 4-bit cache and emma/sparse-topk's
+    /// sparse attention will), so it turns sealing off until crosspath covers it.
     pub fn matches_crosspath(&self) -> bool {
-        self.use_mpp && self.tensor && !self.kv8 && !self.pruned
+        *self == Self::CROSSPATH
     }
 }
 

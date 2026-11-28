@@ -101,7 +101,7 @@ pub struct LaneBlockState {
     pub prompt_len: usize,
     pub written: usize,
     /// This lane's deepest decode-written start point (`HEAD`), replaced as the reply grows.
-    pub head: Option<SealedId>,
+    pub head: Option<(SealedId, u64)>,
     /// Decode-written blocks of this lane stay private even with `set_seal_reply(true)`: LoopCD lanes,
     /// whose guided steps crosspath does not cover, and whose last prompt token is a decode step.
     pub decode_private: bool,
@@ -115,6 +115,10 @@ struct RetainedStart {
     entries: Vec<(BlockKind, BlockIndex, BlockEntry)>,
     toks: Vec<u32>,
     last_used_tick: u64,
+    /// Live lanes holding this start as their head (`LaneBlockState::head`).
+    heads: u32,
+    /// The tick this start was kept at, so a lane never releases a later start at the same tip.
+    born: u64,
 }
 
 impl RetainedStart {
@@ -2371,6 +2375,8 @@ impl ServeBlockCache {
                 entries: final_entries,
                 toks: prefix_toks.to_vec(),
                 last_used_tick: now,
+                heads: 0,
+                born: now,
             };
             self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
             self.starts.insert(tip, st);
@@ -3392,6 +3398,8 @@ impl ServeBlockCache {
                 entries,
                 toks: if spill_enabled { toks[..end].to_vec() } else { Vec::new() },
                 last_used_tick: now,
+                heads: 0,
+                born: now,
             };
             self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
             self.starts.insert(tip, st);
@@ -3434,7 +3442,12 @@ impl ServeBlockCache {
         let b = pos / BLOCK;
         let bi = BlockIndex::new(b as u32);
         let block_len = (end - b * BLOCK).min(BLOCK) as u32;
-        let seal = self.seal_reply && block_len == BLOCK as u32;
+        let seal = self.seal_reply && !state.decode_private && block_len == BLOCK as u32;
+        assert!(
+            !seal || toks.len() >= end,
+            "finish_decode_span: the fed history holds {} tokens; sealing block {b} needs {end}",
+            toks.len()
+        );
         for kind in KINDS {
             let e = tbl.get(kind, bi).unwrap().expect("decode block entry");
             let rec = pools.of_mut(kind).record_mut(e.slot()).unwrap();
@@ -3448,21 +3461,30 @@ impl ServeBlockCache {
             let win_e = tbl.get(BlockKind::Window, bi).unwrap().expect("window entry");
             self.seal_block(pools, tbl, state, toks, b, full_e, win_e);
             if state.sealed.len() == end / BLOCK {
-                let tip = self.keep_start(pools, tbl, state, toks, end, HEAD, read_cs);
-                if let Some(old) = state.head.replace(tip).filter(|&old| old != tip) {
-                    self.drop_head(pools, old);
+                let tip = self.keep_start(pools, tbl, state, toks, end, 0, read_cs);
+                if state.head.map(|(h, _)| h) != Some(tip) {
+                    let st = self.starts.get_mut(&tip).expect("kept head start");
+                    st.heads += 1;
+                    if let Some(old) = state.head.replace((tip, st.born)) {
+                        self.drop_head(pools, old, false);
+                    }
                 }
             }
         }
         self.prune_expired_window(pools, tbl, pos, end);
     }
 
-    /// Take `HEAD` off a lane's superseded reply start; with no other reason left, drop it without
-    /// spilling (the deeper head covers the same history).
-    fn drop_head(&mut self, pools: &mut BlockPools, sid: SealedId) {
-        let Some(st) = self.starts.get_mut(&sid) else { return };
-        st.reasons &= !HEAD;
-        if st.reasons == 0 {
+    /// A lane lets go of its head start: a deeper head replaced it, or the lane `finished`, which
+    /// leaves a `HEAD` claim for its next turn. The start goes only when no lane holds it, no
+    /// finished turn claims it and it has no other reason (findings from Emma Gemini's cold
+    /// review, 2; `NoSilentDrop` in specs/ServeCacheTrace.tla). Not spilled: a deeper head covers it.
+    fn drop_head(&mut self, pools: &mut BlockPools, (sid, born): (SealedId, u64), finished: bool) {
+        let Some(st) = self.starts.get_mut(&sid).filter(|st| st.born == born) else { return };
+        st.heads -= 1;
+        if finished {
+            st.reasons |= HEAD;
+        }
+        if st.heads == 0 && st.reasons == 0 {
             self.evict_start_inner(pools, sid, false, None);
         }
     }
@@ -3515,6 +3537,9 @@ impl ServeBlockCache {
     /// Release a lane's block-table references and unpin its `EntryTree` path so private/unsealed
     /// blocks immediately return to `refs == 0` while retained start points stay live.
     pub fn release_lane(&mut self, pools: &mut BlockPools, tbl: &mut BlockTable, state: &mut LaneBlockState) {
+        if let Some(head) = state.head.take() {
+            self.drop_head(pools, head, true);
+        }
         tbl.clear_entries(pools).expect("clear lane block table");
         let tip = state.sealed.last().copied();
         for id in state.sealed.drain(..) {
@@ -3526,7 +3551,7 @@ impl ServeBlockCache {
         state.namespace = 0;
         state.prompt_len = 0;
         state.written = 0;
-        state.head = None;
+        state.decode_private = false;
         self.stats.lanes_released += 1;
     }
 

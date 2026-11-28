@@ -125,7 +125,9 @@ Sealed(l) ==
     /\ Len(old[4]) = lane[1] \div B - 1
 
 \* Start points are published only at complete prompt or periodic boundaries,
-\* or, for a sealed reply, at the lane's new head (replacing its previous head).
+\* or, for a sealed reply, at the lane's new head. `s[6]` counts the live lanes holding a start as
+\* their head; a released lane's head gains the `HEAD` claim. A superseded head goes only when
+\* no lane holds it and it has no reason.
 \* Releasing a lane never discards a checkpoint. Evicting one drops only it.
 StartPoints ==
     LET lane == S.lanes[S.lane]
@@ -148,16 +150,23 @@ StartPoints ==
            /\ {s \in S.starts : s[1] # tip} = {s \in Prev.starts : s[1] # tip}
       [] S.op = "decode" /\ Sealed(S.lane) ->
            LET old == Prev.lanes[S.lane][6]
-               gone == {s \in Prev.starts : s[1] = old /\ s[3] = HeadReason}
-               kept(s) == IF s[1] = old /\ s[1] # tip /\ HasBit(s[3], HeadReason)
-                          THEN <<s[1], s[2], s[3] - HeadReason, s[4], s[5]>> ELSE s
+               moved == old # tip
+               heads0 == IF tip \in StartIds(Prev) THEN Start(Prev, tip)[6] ELSE 0
+               gone == {s \in Prev.starts : moved /\ s[1] = old /\ s[6] = 1 /\ s[3] = 0}
+               after(s) == IF moved /\ s[1] = old
+                           THEN <<s[1], s[2], s[3], s[4], s[5], s[6] - 1>> ELSE s
            IN
            /\ tip \in StartIds(S) /\ lane[6] = tip
-           /\ Start(S, tip)[3] =
-                IF tip \in StartIds(Prev) THEN BitOr(Start(Prev, tip)[3], HeadReason) ELSE HeadReason
+           /\ Start(S, tip)[3] = IF tip \in StartIds(Prev) THEN Start(Prev, tip)[3] ELSE 0
+           /\ Start(S, tip)[6] = heads0 + (IF moved THEN 1 ELSE 0)
            /\ Start(S, tip)[5] = lane[5]
            /\ {s \in S.starts : s[1] # tip} =
-                {kept(s) : s \in {s \in Prev.starts \ gone : s[1] # tip}}
+                {after(s) : s \in {s \in Prev.starts \ gone : s[1] # tip}}
+      [] S.op = "release" ->
+           LET h == Prev.lanes[S.lane][6]
+               claim(s) == IF s[1] = h
+                           THEN <<s[1], s[2], BitOr(s[3], HeadReason), s[4], s[5], s[6] - 1>> ELSE s
+           IN S.starts = {claim(s) : s \in Prev.starts}
       [] OTHER -> S.starts = Prev.starts
 
 \* A start some lane holds as its head, or a released lane's head that its next turn relies on

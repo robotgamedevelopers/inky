@@ -107,9 +107,12 @@ mutant prefer-shallow-checkpoint Lookup prefix.rs \
     'if n.starts > 0 { // MUTANT_ANCHOR_DEEPEST_NS' \
     'if n.starts > 0 && best_len == 0 {'
 mutant keep-superseded-head StartPoints serve/block_cache.rs \
-    'self.drop_head(pools, old);' 'let _ = old;'
+    'self.drop_head(pools, old, false);' 'let _ = old;'
 mutant seal-reply-without-head StartPoints serve/block_cache.rs \
-    'let tip = self.keep_start(pools, tbl, state, toks, end, HEAD, read_cs);' \
-    'let tip = { let _ = read_cs; *state.sealed.last().unwrap() };'
+    'if state.sealed.len() == end / BLOCK {' 'if { let _ = &read_cs; false } {'
 mutant reply-unsealed LaneProgress serve/block_cache.rs \
-    'let seal = self.seal_reply && block_len == BLOCK as u32;' 'let seal = false && block_len == BLOCK as u32;'
+    'let seal = self.seal_reply && !state.decode_private' 'let seal = false && !state.decode_private'
+mutant shared-head-dropped NoSilentDrop serve/block_cache.rs \
+    'st.heads -= 1;' 'st.heads = 0;'
+mutant no-finished-claim NoSilentDrop serve/block_cache.rs \
+    'st.reasons |= HEAD;' 'let _ = HEAD;'

@@ -1363,6 +1363,8 @@ fn scheduler(
                 let tool_grammar =
                     j.tool_catalog.as_ref().map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()));
                 let history = j.toks.to_vec();
+                // LoopCD feeds the last prompt token through a guided decode step crosspath does not cover.
+                lanes[i].blocks.decode_private = j.loopcd_omega > 0.0;
                 lanes[i].job = Some(Active {
                     pf_end: j_len,
                     n_past: start,
