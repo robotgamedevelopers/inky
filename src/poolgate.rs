@@ -1156,6 +1156,12 @@ impl<'a> ServePoolCandidate<'a> {
         cand
     }
 
+    /// See `ServeBlockCache::set_seal_reply`.
+    #[cfg(test)]
+    pub fn set_seal_reply(&self, on: bool) {
+        self.cache.borrow_mut().set_seal_reply(on);
+    }
+
     pub fn candidate_label(&self) -> &'static str {
         "ServeBlockCache + BlockPools + BlockTable + EntryTree"
     }
@@ -1398,7 +1404,8 @@ impl StepPath for ServePoolCandidate<'_> {
             for &(l, pos) in spans {
                 let sl = v[l].as_mut().expect("live lane");
                 let mut tbl = sl.lane.block_table().borrow_mut();
-                cache.finish_decode_span(&mut pools, &mut tbl, &mut sl.blocks, &[], pos, Vec::new);
+                let (lane, toks) = (&sl.lane, &sl.tokens);
+                cache.finish_decode_span(&mut pools, &mut tbl, &mut sl.blocks, toks, pos, || self.eng.on(lane).get_cs());
             }
         }
         self.rows.set((spans.len(), true));

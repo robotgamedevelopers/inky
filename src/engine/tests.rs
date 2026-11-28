@@ -3413,3 +3413,84 @@ fn paged_verify_kv_snapshot_and_restore_covers_all_48_loop_passes() {
         }
     }
 }
+
+/// Functional test (GPU and the real model), t-later-seal-reply-kv: a continuation turn that
+/// starts at a sealed reply head must give the logits (bit for bit) and greedy tokens of the
+/// re-prefill path, where the reply is prefilled again from the prompt checkpoint. Where
+/// `decode_kv_matches_prefill` is false (the M3 non-tensor path) serve keeps sealing off; the
+/// test then reports whether the forced-on path would have changed the answer.
+#[test]
+#[ignore = "requires local Inkling-2-Mini GGUF on M5"]
+fn sealed_reply_continuation_matches_reprefill_bit_for_bit_on_m5() {
+    use crate::poolgate::{ServePoolCandidate, StepPath};
+    use crate::serve::block_cache::effective_pf_target;
+
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    let ctx = 2048usize;
+    let eng = Engine::load(&model, ctx);
+    let toks: Vec<u32> = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ref/long.tokens"))
+        .expect("ref/long.tokens")
+        .lines()
+        .map(|l| l.trim().parse().unwrap())
+        .collect();
+    let argmax = |l: &[f32]| {
+        l.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32
+    };
+    let prefill = |pool: &ServePoolCandidate, lane, mut p: usize, end: usize| {
+        while p < end {
+            let next = effective_pf_target(p, end).min(p + eng.chunk);
+            pool.prefill(&[(lane, p, next - p)]);
+            p = next;
+        }
+    };
+    let run = |seal: bool| {
+        let pool = ServePoolCandidate::new(&eng, 2, ctx, false);
+        pool.set_seal_reply(seal);
+        let prompt = &toks[..300];
+        let (a, at) = pool.new_lane_matched(prompt, ctx);
+        assert_eq!(at, 0);
+        prefill(&pool, a, 0, prompt.len());
+        let mut fed = prompt.to_vec();
+        let mut next = argmax(&pool.logits(0));
+        for pos in prompt.len()..499 {
+            pool.set_token(a, pos, next);
+            fed.push(next);
+            pool.decode(&[(a, pos)]);
+            next = argmax(&pool.logits(0));
+        }
+        pool.end_lane(a);
+        let mut turn2 = fed;
+        turn2.extend_from_slice(&toks[1000..1040]);
+        let (b, at) = pool.new_lane_matched(&turn2, ctx);
+        prefill(&pool, b, at, turn2.len());
+        let mut bits = Vec::new();
+        let mut out = Vec::new();
+        let mut logits = pool.logits(0);
+        for pos in turn2.len()..turn2.len() + 32 {
+            bits.push(logits.iter().map(|x| x.to_bits()).collect::<Vec<u32>>());
+            let tok = argmax(&logits);
+            out.push(tok);
+            pool.set_token(b, pos, tok);
+            pool.decode(&[(b, pos)]);
+            logits = pool.logits(0);
+        }
+        pool.end_lane(b);
+        pool.shutdown();
+        (at, bits, out)
+    };
+    let (at_sealed, bits_sealed, out_sealed) = run(true);
+    let (at_reprefill, bits_reprefill, out_reprefill) = run(false);
+    assert_eq!(at_sealed, 448, "turn 2 starts at the reply head (boundary 448 of 499 written)");
+    assert_eq!(at_reprefill, 256, "turn 2 starts at the prompt checkpoint without sealing");
+    let first_diff = bits_sealed.iter().zip(&bits_reprefill).position(|(a, b)| a != b);
+    let same_tokens = out_sealed == out_reprefill;
+    println!(
+        "sealed reply: start {at_sealed} vs {at_reprefill}; {} of 32 steps differ first at {first_diff:?}; tokens equal: {same_tokens}; gate {}",
+        bits_sealed.iter().zip(&bits_reprefill).filter(|(a, b)| a != b).count(),
+        if eng.decode_kv_matches_prefill() { "on" } else { "off" },
+    );
+    if eng.decode_kv_matches_prefill() {
+        assert_eq!(first_diff, None, "sealed reply blocks changed the continuation's logits");
+        assert!(same_tokens, "sealed reply blocks changed the continuation's tokens");
+    }
+}
