@@ -57,7 +57,11 @@ struct Trace {
 impl Trace {
     fn new() -> Self {
         Self {
-            cache: ServeBlockCache::new(),
+            cache: {
+                let mut cache = ServeBlockCache::new();
+                cache.set_seal_reply(true);
+                cache
+            },
             pools: BlockPools::with_capacities(44, 40, 2).unwrap(),
             tables: std::array::from_fn(|_| BlockTable::new(TABLE_BLOCKS).unwrap()),
             lanes: std::array::from_fn(|_| Lane::default()),
@@ -91,6 +95,7 @@ impl Trace {
                 set(table
                     .entries()
                     .map(|(index, entry)| entry_row(index, entry))),
+                lane.state.head.map_or(0, id_number).to_string(),
             ])
         }));
         let tree = set(self.cache.tree.entries().into_iter().map(|(id, handles)| {
@@ -124,14 +129,19 @@ impl Trace {
     }
 
     fn bind(&mut self, i: usize, tags: &[u32], tail: usize) {
-        let lane = &mut self.lanes[i];
         // Every block shares its first 63 tokens. A first-token-only walk
         // would match the wrong history at the very last token of a block.
-        lane.prompt = tags
+        let prompt = tags
             .iter()
             .flat_map(|&tag| (0..63).chain(std::iter::once(tag)))
             .chain(std::iter::repeat_n(999, tail))
             .collect();
+        self.bind_prompt(i, prompt);
+    }
+
+    fn bind_prompt(&mut self, i: usize, prompt: Vec<u32>) {
+        let lane = &mut self.lanes[i];
+        lane.prompt = prompt;
         let hit = self.cache.match_and_bind(
             &mut self.pools,
             &mut self.tables[i],
@@ -160,14 +170,19 @@ impl Trace {
         self.row("prefill", i, end as u64, 0);
     }
 
+    /// Feed one reply token: block-local positions, the block's tag at its last position.
     fn decode(&mut self, i: usize) {
         let lane = &mut self.lanes[i];
         let pos = lane.state.written;
+        lane.prompt.truncate(pos);
+        lane.prompt.push(if pos % BLOCK == BLOCK - 1 { 800 + (pos / BLOCK) as u32 } else { (pos % BLOCK) as u32 });
         self.cache
             .ensure_span_blocks(&mut self.pools, &mut self.tables[i], pos, 1)
             .unwrap();
         self.cache
-            .finish_decode_span(&mut self.pools, &mut self.tables[i], &mut lane.state, pos);
+            .finish_decode_span(&mut self.pools, &mut self.tables[i], &mut lane.state, &lane.prompt, pos, || {
+                ((pos + 1) as u32).to_le_bytes().to_vec()
+            });
         self.row("decode", i, (pos + 1) as u64, 0);
     }
 
@@ -200,9 +215,21 @@ pub(crate) fn generate(path: &std::path::Path) {
     t.prefill(0, 2112);
     t.prefill(0, 2174);
     t.decode(0); // With one new token, the oldest block crosses the window boundary.
+    t.decode(0); // The reply completes block 33: sealed, and the lane's head start is kept.
+    for _ in 0..BLOCK {
+        t.decode(0); // Completing block 34 replaces the head at 2176 with one at 2240.
+    }
     let every = t.lanes[0].state.sealed[31];
     let deep = t.lanes[0].state.sealed[32];
+    let head = t.lanes[0].state.head;
+    let mut continuation = t.lanes[0].prompt.clone();
+    continuation.extend([500, 501, 502]);
     t.release(0);
+    t.bind_prompt(1, continuation); // The next turn repeats the reply: it starts at the head.
+    t.release(1);
+    if let Some(head) = head.filter(|h| t.cache.starts.contains_key(h)) {
+        t.evict(head); // Lookup and StartPoints judge a missing head, not this generator.
+    }
 
     let mut wrong_history = long.clone();
     wrong_history[1] = fork[1];
