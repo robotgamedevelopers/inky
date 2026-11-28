@@ -3445,3 +3445,8 @@ fn paged_verify_kv_snapshot_and_restore_covers_all_48_loop_passes() {
         }
     }
 }
+
+#[test]
+fn att_tg_rows_matches_the_kernel() {
+    assert!(include_str!("../kernels.metal").contains(&format!("#define ATT_TG_ROWS {ATT_TG_ROWS}\n")));
+}
