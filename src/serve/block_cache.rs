@@ -3879,7 +3879,7 @@ mod tests {
         for d in 0..100 {
             let pos = turn1.len() + d;
             cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
-            cache.finish_decode_span(&mut pools, &mut tbl, &mut st, pos);
+            cache.finish_decode_span(&mut pools, &mut tbl, &mut st, &[], pos, Vec::new);
         }
         cache.release_lane(&mut pools, &mut tbl, &mut st);
         // Should have retained EVERY starts at 2048, 4096, 6144, 8192 + PROMPT start at 8256 = 5 starts.
@@ -4511,7 +4511,7 @@ mod tests {
                     cache
                         .ensure_span_blocks(&mut pools, &mut l.tbl, l.n_past, 1)
                         .expect("admitted lane must never hit PoolExhausted during decode");
-                    cache.finish_decode_span(&mut pools, &mut l.tbl, &mut l.blocks, l.n_past);
+                    cache.finish_decode_span(&mut pools, &mut l.tbl, &mut l.blocks, &[], l.n_past, Vec::new);
                     l.n_past += 1;
                     l.gen += 1;
                 } else {
@@ -4647,7 +4647,7 @@ mod tests {
                 ServeStepPlan::Decode(need_dec) => {
                     for i in need_dec {
                         cache.ensure_span_blocks(&mut pools, &mut tbls[i], n_past[i], 1).unwrap();
-                        cache.finish_decode_span(&mut pools, &mut tbls[i], &mut blocks[i], n_past[i]);
+                        cache.finish_decode_span(&mut pools, &mut tbls[i], &mut blocks[i], &[], n_past[i], Vec::new);
                         n_past[i] += 1;
                         gen[i] += 1;
                         if gen[i] >= max_gen[i] {
@@ -5137,7 +5137,7 @@ mod tests {
         assert_eq!(cache.spilled_start_count(), 1);
 
         let mut tbl2 = BlockTable::new(32).unwrap();
-        let mut st2 = LaneBlockState { namespace: 0, prompt_len: prompt_b.len(), written: 0, sealed: Vec::new() };
+        let mut st2 = LaneBlockState { namespace: 0, prompt_len: prompt_b.len(), written: 0, sealed: Vec::new(), head: None };
         cache.ensure_span_blocks(&mut pools, &mut tbl2, 0, 192).unwrap();
         cache.finish_prefill_span(&mut pools, &mut tbl2, &mut st2, &prompt_b, 0, 192, || fake_cs(0x43));
         let tip_b_dup = *st2.sealed.last().unwrap();
@@ -5274,7 +5274,7 @@ mod tests {
             let plan = planner.plan_and_begin_step(&inputs, 2048, BLOCK).unwrap();
             assert_eq!(plan, crate::scheduler::ServeStepPlan::Decode(vec![0]));
             cache.ensure_span_blocks(&mut pools, &mut tbl0, dec_pos, 1).unwrap();
-            cache.finish_decode_span(&mut pools, &mut tbl0, &mut st0, dec_pos);
+            cache.finish_decode_span(&mut pools, &mut tbl0, &mut st0, &[], dec_pos, Vec::new);
             assert!(planner.complete_step().is_empty());
             max_step_overhead = max_step_overhead.max(t0.elapsed());
         }

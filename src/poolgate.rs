@@ -1398,7 +1398,7 @@ impl StepPath for ServePoolCandidate<'_> {
             for &(l, pos) in spans {
                 let sl = v[l].as_mut().expect("live lane");
                 let mut tbl = sl.lane.block_table().borrow_mut();
-                cache.finish_decode_span(&mut pools, &mut tbl, &mut sl.blocks, pos);
+                cache.finish_decode_span(&mut pools, &mut tbl, &mut sl.blocks, &[], pos, Vec::new);
             }
         }
         self.rows.set((spans.len(), true));

@@ -474,9 +474,8 @@ struct Active {
     /// Multi-token output queue populated by speculative verify steps (`1..=1+k` tokens).
     /// Empty on standard 1-token decode.
     emit_q: VecDeque<u32>,
-    /// Committed token history `[prompt..., generated...]` tracked only when `--dspark` is enabled.
+    /// Committed token history `[prompt..., generated...]`: the tokens fed at each position (sealed reply blocks, DSpark).
     history: Vec<u32>,
-    track_history: bool,
 }
 
 impl Active {
@@ -518,9 +517,7 @@ impl Active {
                 eos,
             );
         }
-        if self.track_history {
-            self.history.push(tok);
-        }
+        self.history.push(tok);
         self.pending = Some(tok);
     }
 
@@ -1365,8 +1362,7 @@ fn scheduler(
                 let think = ThinkBudget::new(j.thinking_budget);
                 let tool_grammar =
                     j.tool_catalog.as_ref().map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()));
-                let track_history = dspark_rt.is_some();
-                let history = if track_history { j.toks.to_vec() } else { Vec::new() };
+                let history = j.toks.to_vec();
                 lanes[i].job = Some(Active {
                     pf_end: j_len,
                     n_past: start,
@@ -1381,7 +1377,6 @@ fn scheduler(
                     pending: None,
                     emit_q: VecDeque::new(),
                     history,
-                    track_history,
                     job: j,
                 });
                 pool_deferred[i] = false;
@@ -2122,9 +2117,7 @@ fn scheduler(
                                                     a.timing.generation.add(n_keep, elapsed);
                                                     a.n_past = p0 + n_keep;
                                                     a.pending = final_emitted.last().copied();
-                                                    if a.track_history {
-                                                        a.history.extend_from_slice(&final_emitted);
-                                                    }
+                                                    a.history.extend_from_slice(&final_emitted);
                                                     a.emit_q.extend(final_emitted);
                                                     ds_rt.telemetry.verify_steps.fetch_add(1, Ordering::Relaxed);
                                                     ds_rt
@@ -2306,9 +2299,12 @@ fn scheduler(
                         let mut pools = eng.block_pool().borrow_mut();
                         for &i in &live_dec {
                             let l = &mut lanes[i];
-                            let Some(pos) = l.job.as_ref().map(|a| a.n_past) else { continue };
+                            let Some(a) = l.job.as_ref() else { continue };
                             let mut tbl = l.lane.block_table().borrow_mut();
-                            cache.finish_decode_span(&mut pools, &mut tbl, &mut l.blocks, pos);
+                            let lane = &l.lane;
+                            cache.finish_decode_span(&mut pools, &mut tbl, &mut l.blocks, &a.history, a.n_past, || {
+                                eng.on(lane).get_cs()
+                            });
                         }
                     }
                     let elapsed = began.elapsed();
@@ -5459,6 +5455,17 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         None
     };
     let dspark_telemetry = dspark_rt.as_ref().map(|rt| rt.telemetry.clone());
+    // Verify spans keep their own rollback bookkeeping (`finish_verify_span`) and never seal.
+    let seal_reply = eng.decode_kv_matches_prefill() && dspark_rt.is_none();
+    cache.set_seal_reply(seal_reply);
+    eprintln!(
+        "[serve] reply K/V sealed into the prefix cache: {}",
+        if seal_reply {
+            "on (decode writes prefill's bits)"
+        } else {
+            "off (decode arithmetic not proven equal to prefill here, or --dspark)"
+        }
+    );
     let cx = Arc::new(Ctx {
         metrics: metrics.clone(),
         tk: tk.clone(),
@@ -7914,7 +7921,6 @@ mod tests {
                     pending: None,
                     emit_q: VecDeque::new(),
                     history: Vec::new(),
-                    track_history: false,
                 };
                 assert_eq!(a.step_input(true).needs_decode(), want > 0.0);
                 assert_eq!(a.step_input(true).needs_prefill(), want == 0.0);
@@ -9585,7 +9591,6 @@ mod tests {
             pending: Some(42),
             emit_q: VecDeque::new(),
             history: Vec::new(),
-            track_history: false,
         };
 
         let mut p0_toks: Vec<u32> = (1..=64u32).collect();
@@ -9692,7 +9697,7 @@ mod tests {
         assert_eq!(cache.stats().spill_maint_passes, 1);
 
         // 4. Simulate wait_committed_step finishing: complete GPU decode span + complete_step + release!
-        cache.finish_decode_span(&mut pools, &mut tbl0, &mut st0, 64);
+        cache.finish_decode_span(&mut pools, &mut tbl0, &mut st0, &[], 64, Vec::new);
         let completed_cancelled = planner.complete_step();
         assert_eq!(completed_cancelled, vec![0]);
         assert_eq!(planner.state(0), LaneState::Cancelled);
@@ -9756,7 +9761,6 @@ mod tests {
             pending: Some(7),
             emit_q: VecDeque::new(),
             history: Vec::new(),
-            track_history: false,
         };
 
         let mut planner = ServeStepPlanner::new(2, SERVE_STEP_MAX_BYPASS);
@@ -10474,7 +10478,7 @@ mod tests {
                 ServeStepPlan::Decode(decs) => {
                     for i in decs {
                         cache.ensure_span_blocks(&mut pools, &mut tbls[i], n_past[i], 1).unwrap();
-                        cache.finish_decode_span(&mut pools, &mut tbls[i], &mut blocks[i], n_past[i]);
+                        cache.finish_decode_span(&mut pools, &mut tbls[i], &mut blocks[i], &[], n_past[i], Vec::new);
                         n_past[i] += 1;
                         gen[i] += 1;
                     }
@@ -11411,7 +11415,6 @@ mod tests {
             pending: None,
             emit_q: VecDeque::new(),
             history: Vec::new(),
-            track_history: false,
             job,
         };
 
@@ -11661,7 +11664,6 @@ mod tests {
                 pending: None,
                 emit_q: VecDeque::new(),
                 history: Vec::new(),
-                track_history: false,
                 job,
             };
             (act, ev)
@@ -11811,7 +11813,7 @@ mod tests {
                     ServeStepPlan::Decode(decs) => {
                         for i in decs {
                             cache.ensure_span_blocks(&mut pools, &mut tbls[i], act.n_past, 1).unwrap();
-                            cache.finish_decode_span(&mut pools, &mut tbls[i], &mut blocks[i], act.n_past);
+                            cache.finish_decode_span(&mut pools, &mut tbls[i], &mut blocks[i], &[], act.n_past, Vec::new);
                             act.n_past += 1;
                             act.gen += 1;
                         }

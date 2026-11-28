@@ -2376,6 +2376,14 @@ impl Engine {
         self.full_attn_budget.set(budget);
     }
     /// Current opt-in full-attention key budget (`None` = exact unpruned default).
+    /// Whether a decode step writes the same K/V and convolution bits as a prefill row, so its
+    /// blocks may be sealed into the prefix cache (`ServeBlockCache::set_seal_reply`). True only
+    /// where `inky crosspath` proves it in CI (tests/ci.sh): the tensor path, fp16 cache, no far-key
+    /// pruning. The M3 non-tensor path fails crosspath at every endpoint (M3 Ultra, 2026-11-28).
+    /// `DecodeExact` in specs/CacheScheduler.tla.
+    pub fn decode_kv_matches_prefill(&self) -> bool {
+        self.use_mpp && self.tensor && !self.kv8 && self.full_attn_budget().is_none()
+    }
     pub fn full_attn_budget(&self) -> Option<usize> {
         self.full_attn_budget.get()
     }

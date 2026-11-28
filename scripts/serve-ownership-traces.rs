@@ -237,7 +237,7 @@ fn walk_tight_spill(spill_root: &Path) -> Vec<String> {
     em.emit("prefill_finish", &cache, &pools, &tables, &states, 0, 0, false, false);
     cache.ensure_span_blocks(&mut pools, &mut tables[0], 65, 1).unwrap();
     em.emit("ensure_ok", &cache, &pools, &tables, &states, 0, 0, false, false);
-    cache.finish_decode_span(&mut pools, &mut tables[0], &mut states[0], 65);
+    cache.finish_decode_span(&mut pools, &mut tables[0], &mut states[0], &[], 65, Vec::new);
     em.emit("decode_finish", &cache, &pools, &tables, &states, 0, 0, false, false);
     cache.release_lane(&mut pools, &mut tables[0], &mut states[0]);
     em.emit("release_lane", &cache, &pools, &tables, &states, 0, 0, false, false);
@@ -468,7 +468,7 @@ fn walk_window_slide() -> Vec<String> {
 
     for pos in [1090usize, 1150, 1151, 1152] {
         cache.ensure_span_blocks(&mut pools, &mut tables[0], pos, 1).unwrap();
-        cache.finish_decode_span(&mut pools, &mut tables[0], &mut states[0], pos);
+        cache.finish_decode_span(&mut pools, &mut tables[0], &mut states[0], &[], pos, Vec::new);
     }
     em.emit("decode_finish", &cache, &pools, &tables, &states, 0, 0, false, false);
 
@@ -550,7 +550,7 @@ fn walk_seeded(spill_root: &Path, seed: u64) -> Vec<String> {
             } else if cur < toks.len() + 2 && next_rand() % 2 == 0 {
                 match cache.ensure_span_blocks(&mut pools, &mut tables[l], cur, 1) {
                     Ok(()) => {
-                        cache.finish_decode_span(&mut pools, &mut tables[l], &mut states[l], cur);
+                        cache.finish_decode_span(&mut pools, &mut tables[l], &mut states[l], &[], cur, Vec::new);
                         em.emit("decode_finish", &cache, &pools, &tables, &states, 0, 0, false, false);
                     }
                     Err(CacheError::PoolExhausted(_)) => {

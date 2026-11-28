@@ -3202,7 +3202,7 @@ fn temp1(o: &Opts) {
                                 let r = &mut breqs[i];
                                 let pos = r.n_past;
                                 let mut tbl = r.lane.block_table().borrow_mut();
-                                sbc.finish_decode_span(&mut pools, &mut tbl, &mut r.blocks, pos);
+                                sbc.finish_decode_span(&mut pools, &mut tbl, &mut r.blocks, &[], pos, Vec::new);
                             }
                         }
                         let gpu_dec: Vec<(usize, usize)> = dec_lanes
