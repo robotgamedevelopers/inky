@@ -1209,3 +1209,66 @@ fn evict_one_lru_cold_releases_io_pin_when_pool_returns_error() {
     assert_eq!(mgr.evict_one_lru_cold(SpillBlockKind::Full).unwrap(), key);
     assert_eq!(mgr.blocks.get(&key).unwrap().io_pins, 0);
 }
+
+#[test]
+fn kv4_spill_directory_refuses_mismatched_fp16_and_kv8_opens_cleanly() {
+    use crate::blocks::{KvMode, KV4_FULL_STRIDE, KVB_KV4};
+
+    let scratch = ScratchTestDir::new("kv4-spill-mode-mismatch");
+    let kv4_dir = scratch.path().join("spill-kv4");
+
+    // 1. Initialize a --kv4 spill directory, write a KV4 block + packed FP16 cs state.
+    let k_full = SpillKey::full(42);
+    let k_cs = SpillKey::full(43);
+    let kv4_payload = deterministic_kv(k_full, KV4_FULL_STRIDE as usize);
+    let cs_fp16 = deterministic_state(k_cs, 1_916_928);
+    {
+        let mut store = SpillStore::open_with_mode(&kv4_dir, 64 * 1024 * 1024, KvMode::Kv4).unwrap();
+        assert_eq!(store.kvb(), KVB_KV4);
+        store.write_block(k_full, 1, &kv4_payload, None, &HashSet::new()).unwrap();
+        store.write_block(k_cs, 1, &[], Some(&cs_fp16), &HashSet::new()).unwrap();
+    }
+
+    // 2. Attempting to open the --kv4 spill directory as FP16 or --kv8 MUST fail cleanly at open time
+    //    without unlinking or corrupting existing --kv4 blocks.
+    assert!(matches!(
+        SpillStore::open_with_kvb(&kv4_dir, 64 * 1024 * 1024, 2),
+        Err(SpillError::ModeMismatch { expected: 2, found }) if found == KVB_KV4
+    ));
+    assert!(matches!(
+        SpillStore::open_with_kvb(&kv4_dir, 64 * 1024 * 1024, 1),
+        Err(SpillError::ModeMismatch { expected: 1, found }) if found == KVB_KV4
+    ));
+    assert!(matches!(
+        SpillStore::open_with_mode(&kv4_dir, 64 * 1024 * 1024, KvMode::Fp16),
+        Err(SpillError::ModeMismatch { expected: 2, found }) if found == KVB_KV4
+    ));
+    assert!(matches!(
+        SpillStore::open_with_mode(&kv4_dir, 64 * 1024 * 1024, KvMode::Kv8),
+        Err(SpillError::ModeMismatch { expected: 1, found }) if found == KVB_KV4
+    ));
+
+    // 3. Reopening as --kv4 succeeds and verifies both KV4 block and 1.83 MiB FP16 cs intact.
+    {
+        let mut store = SpillStore::open_with_mode(&kv4_dir, 64 * 1024 * 1024, KvMode::Kv4).unwrap();
+        match store.read_block(k_full, Some(KV4_FULL_STRIDE as usize)) {
+            ReadOutcome::Hit(blk) => assert_eq!(blk.kv_bytes, kv4_payload),
+            other => panic!("expected KV4 block hit, got {other:?}"),
+        }
+        match store.read_block(k_cs, Some(0)) {
+            ReadOutcome::Hit(blk) => assert_eq!(blk.recurrent_state.as_deref(), Some(cs_fp16.as_slice())),
+            other => panic!("expected KV4 cs hit, got {other:?}"),
+        }
+    }
+
+    // 4. Conversely, opening an existing FP16 or --kv8 spill directory with --kv4 is also refused cleanly.
+    let fp16_dir = scratch.path().join("spill-fp16");
+    {
+        let mut fp16_store = SpillStore::open_with_mode(&fp16_dir, 64 * 1024 * 1024, KvMode::Fp16).unwrap();
+        fp16_store.write_block(k_full, 1, &deterministic_kv(k_full, 4096), None, &HashSet::new()).unwrap();
+    }
+    assert!(matches!(
+        SpillStore::open_with_mode(&fp16_dir, 64 * 1024 * 1024, KvMode::Kv4),
+        Err(SpillError::ModeMismatch { expected, found: 2 }) if expected == KVB_KV4
+    ));
+}

@@ -284,6 +284,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/serve/block_cache/tests/spill_model.rs",
+            "kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate",
+            "tests/nightly.sh",
+            "serve::block_cache::tests::spill_model::kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate",
+        ),
+        (
+            "src/serve/block_cache/tests/spill_model.rs",
             "restored_long_prefix_and_early_fork_match_cold_logits",
             "tests/nightly.sh",
             "serve::block_cache::tests::spill_model::restored_long_prefix_and_early_fork_match_cold_logits",

@@ -41,7 +41,7 @@ fi
 output=$1
 part=$2
 case $part in
-    blocks) set -- BlockLayout3 PrefixTreeFast PrefixTreeTrace ;;
+    blocks) set -- BlockLayout3 PrefixTreeFast PrefixTreeTrace Kv4Layout3 Kv4LayoutTrace ;;
     grouped) set -- GroupedLayout3 RestageOutputs PoisonGate3 ScratchTail3 SplitArena3 ;;
     layout-nightly) set -- StartTails3 PrefixTreeNightly ;;
     *) echo "Unknown layout part: $part" >&2; exit 2 ;;

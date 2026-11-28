@@ -77,6 +77,17 @@ prepare_inblock_trace() {
     "$dir/generate" "$dir/InBlockTraceData.tla"
 }
 
+# Use the same address generator as "inky kv4-layout-trace", without linking Metal.
+prepare_kv4_trace() {
+    local name=$1 dir=$2
+    cp "$root/Kv4LayoutTrace.tla" "$root/$name.cfg" "$dir/"
+    printf '%s\n' 'fn main() -> std::io::Result<()> {' \
+        '    blocks::write_kv4_layout_trace(&std::env::args().nth(1).unwrap())' '}' > "$dir/main.rs"
+    rustc --edition=2021 --extern blocks="$dir/libblocks.rlib" "$dir/main.rs" -o "$dir/generate"
+    rm -f "$dir/Kv4LayoutTraceData.tla"
+    "$dir/generate" "$dir/Kv4LayoutTraceData.tla"
+}
+
 # run_one NAME MODULE EXPECTED KIND: one TLC run; EXPECTED is - for a run that must pass. Its table row goes to
 # $output/NAME.result, which exists only when the run gave exactly the expected result.
 run_one() {
@@ -84,7 +95,7 @@ run_one() {
     local specdir=$root config=$name workers=1
     if [[ $name = PrefixTreeNightly ]]; then workers=${TLC_WORKERS:-1}; fi
     if [[ $expected = - ]]; then expected=; fi
-    if [[ $module = PrefixTreeTrace || $module = InBlockTrace ]]; then
+    if [[ $module = PrefixTreeTrace || $module = InBlockTrace || $module = Kv4LayoutTrace ]]; then
         specdir=$output/$name-trace
         mkdir -p "$specdir"
         rustc --edition=2021 --cfg standalone_blocks --crate-type rlib \
@@ -92,6 +103,8 @@ run_one() {
         if [[ $module = PrefixTreeTrace ]]; then
             config=PrefixTreeTrace
             prepare_prefix_trace "$name" "$specdir"
+        elif [[ $module = Kv4LayoutTrace ]]; then
+            prepare_kv4_trace "$name" "$specdir"
         else
             prepare_inblock_trace "$name" "$specdir"
         fi
@@ -161,6 +174,9 @@ run_one() {
         if [[ $module = InBlockTrace ]]; then
             # SmallTrace (48) + MetalFull (240) + MetalWin (1,200) = 1,488 distinct states.
             grep -Eq '^[0-9,]+ states generated, 1,?488 distinct states found, 0 states left on queue\.' "$log" || ok=false
+        elif [[ $module = Kv4LayoutTrace ]]; then
+            # Kv4FullTrace (720) + Kv4WinTrace (360) + Kv4DcTrace (144) = 1,224 distinct states.
+            grep -Eq '^[0-9,]+ states generated, 1,?224 distinct states found, 0 states left on queue\.' "$log" || ok=false
         fi
     fi
     if [[ $ok != true ]]; then
@@ -169,6 +185,10 @@ run_one() {
     fi
     if [[ $module = InBlockTrace ]] && ! cmp -s "$specdir/InBlockTraceData.tla" "$root/InBlockTraceData.tla"; then
         echo >&2 "InBlockTraceData.tla is stale; regenerate it with inky inblock-trace. Fresh trace: $specdir/InBlockTraceData.tla"
+        exit 1
+    fi
+    if [[ $module = Kv4LayoutTrace ]] && ! cmp -s "$specdir/Kv4LayoutTraceData.tla" "$root/Kv4LayoutTraceData.tla"; then
+        echo >&2 "Kv4LayoutTraceData.tla is stale; regenerate it with inky kv4-layout-trace. Fresh trace: $specdir/Kv4LayoutTraceData.tla"
         exit 1
     fi
     local counts
@@ -305,6 +325,12 @@ check InBlockMajorCollide InBlock NoCollision
 check InBlockAddrCol InBlock NoCollision
 check InBlockTrace InBlockTrace
 check InBlockTraceKv8 InBlockTrace
+check Kv4Layout3 Kv4Layout
+check Kv4Layout4 Kv4Layout
+check Kv4LayoutRowOverlap Kv4Layout NoCollision
+check Kv4LayoutScaleOut Kv4Layout Inside
+check Kv4LayoutDcCollide Kv4Layout NoCollision
+check Kv4LayoutTrace Kv4LayoutTrace
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then

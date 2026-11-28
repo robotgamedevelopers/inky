@@ -81,6 +81,8 @@ pub struct ServeOpts {
     pub hide_cached_tokens: bool,
     /// 8-bit K/V cache (`--kv8`): doubles paged BlockPool capacity (NOT exact)
     pub kv8: bool,
+    /// 4-bit WHT + Lloyd-Max K/V cache (`--kv4`): ~3.88x paged BlockPool capacity + FP16 retained `cs` (NOT exact)
+    pub kv4: bool,
     /// Force non-MPP Metal 3 simdgroup kernels (`--no-mpp` / `INKY_DISABLE_MPP=1`)
     pub no_mpp: bool,
     /// opt-in DSpark drafter GGUF path (`--dspark`; `None` keeps standard 1-token decode)
@@ -3621,6 +3623,7 @@ struct Ctx {
     thinking_budget: usize,
     loopcd_omega: f32,
     kv8: bool,
+    kv4: bool,
     seq: std::sync::atomic::AtomicU64,
     nonce: String,
     cache_ns_salt: Option<String>,
@@ -3805,7 +3808,13 @@ impl PermitPool {
 
 fn health_response(cx: &Ctx, now: Instant) -> (u16, String) {
     let (ok, reason) = cx.health.check(now);
-    let kv_bytes_per_elem: u32 = if cx.kv8 { 1 } else { 2 };
+    let kv_bytes_per_elem = if cx.kv4 {
+        json!(66.0 / 128.0)
+    } else if cx.kv8 {
+        json!(1)
+    } else {
+        json!(2)
+    };
     let (output_tokens, starts_spilled) = {
         let m = cx.metrics.lock().unwrap_or_else(|e| e.into_inner());
         (m.output as u64, m.starts_spilled)
@@ -3822,7 +3831,8 @@ fn health_response(cx: &Ctx, now: Instant) -> (u16, String) {
         ("starts_spilled".into(), json!(starts_spilled)),
         ("queued_requests".into(), json!(cx.admission.queued())),
         ("kv8".into(), json!(cx.kv8)),
-        ("kv_bytes_per_elem".into(), json!(kv_bytes_per_elem)),
+        ("kv4".into(), json!(cx.kv4)),
+        ("kv_bytes_per_elem".into(), kv_bytes_per_elem),
     ]);
     if let Some(bytes) = crate::process_footprint_bytes() {
         obj.insert("process_footprint_bytes".into(), json!(bytes));
@@ -5256,6 +5266,10 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
     if !o.loopcd_omega.is_finite() || !(0.0..=4.0).contains(&o.loopcd_omega) {
         return Err((2, "--loopcd must be a finite number between 0 and 4".into()));
     }
+    if o.kv8 && o.kv4 {
+        return Err((2, "--kv4 cannot be combined with --kv8".into()));
+    }
+    let kv_mode = crate::blocks::KvMode::from_flags(o.kv8, o.kv4).map_err(|_| (2, "--kv4 cannot be combined with --kv8".into()))?;
     let chunk = Engine::prefill_chunk_for(o.ctx).map_err(|e| (2, format!("[inky] {e}")))?;
     let prepared =
         Engine::prepare_model(&o.model, o.ctx).map_err(|e| (1, format!("[inky] could not load {}: {e}", o.model)))?;
@@ -5263,8 +5277,7 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
         Arc::new(Tokenizer::try_load(&prepared.g).map_err(|e| (1, format!("[inky] could not load {}: {e}", o.model)))?);
     let sp = Specials::try_from_tokenizer(&tk).map_err(|e| (1, format!("[inky] could not load {}: {e}", o.model)))?;
     let spill_store = if let Some(spill_dir) = &o.spill_dir {
-        let kvb = if o.kv8 { 1u32 } else { 2u32 };
-        let store = crate::spill::SpillStore::open_with_kvb(spill_dir, o.max_spill_bytes, kvb)
+        let store = crate::spill::SpillStore::open_with_mode(spill_dir, o.max_spill_bytes, kv_mode)
             .map_err(|e| (2, format!("cannot prepare --spill-dir {}: {e}", spill_dir.display())))?;
         let swept = store.stats().orphans_swept;
         eprintln!(
@@ -5348,11 +5361,13 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     };
     let max_conns = crate::memd::raise_and_clamp_max_conns(MAX_CONNS, 64);
     let _mode_guard = enter_mode();
+    let kv_mode = crate::blocks::KvMode::from_flags(o.kv8, o.kv4).expect("validated serve KV mode");
     crate::engine::KV8.store(o.kv8, Ordering::Relaxed);
+    crate::engine::KV4.store(o.kv4, Ordering::Relaxed);
     crate::engine::DISABLE_MPP.store(o.no_mpp, Ordering::Relaxed);
     crate::engine::FULL_ATTN_BUDGET.store(o.full_attn_budget.unwrap_or(0), Ordering::Relaxed);
     let model_fingerprint = prepared.g.fingerprint_u64();
-    let eng = match prepared.into_engine(o.kv8, chunk) {
+    let eng = match prepared.into_engine_mode(kv_mode, chunk) {
         Ok(eng) => eng,
         Err(err) => {
             eprintln!("[inky] could not load {}: {err}", o.model);
@@ -5426,6 +5441,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         Some(store) => ServeBlockCache::with_spill_compat(store, o.full_attn_budget, model_fingerprint),
         None => ServeBlockCache::new(),
     };
+    cache.set_pack_cs_fp16(eng.kv4);
     cache.set_max_retained_host_bytes(retained_host_budget_bytes);
     let spill_telemetry = cache.spill_store().map(|_| {
         let st = Arc::new(SpillTelemetry::default());
@@ -5469,6 +5485,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         thinking_budget: o.thinking_budget,
         loopcd_omega: o.loopcd_omega,
         kv8: eng.kv8,
+        kv4: eng.kv4,
         seq: Default::default(),
         nonce: startup_nonce(),
         cache_ns_salt,
@@ -5512,13 +5529,14 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         );
     }
     {
-        let kvb = if eng.kv8 { 1u32 } else { 2u32 };
+        let mode = eng.kv_mode();
+        let kvb = mode.kvb_tag();
         let win_gib = gib((pool_win_slots as u64)
-            .saturating_mul(crate::blocks::stride_at(crate::blocks::BlockKind::Window, kvb).unwrap_or(0)));
+            .saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Window)));
         let full_gib = gib((pool_full_slots as u64)
-            .saturating_mul(crate::blocks::stride_at(crate::blocks::BlockKind::Full, kvb).unwrap_or(0)));
-        eprintln!("[serve] Layer 3 paged KV pool (kvb={kvb}{}): {pool_win_slots} window slots ({win_gib:.2} GiB) + {pool_full_slots} full slots ({full_gib:.2} GiB)",
-                  if eng.kv8 { ", --kv8" } else { "" });
+            .saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Full)));
+        let mode_label = if eng.kv4 { ", --kv4" } else if eng.kv8 { ", --kv8" } else { "" };
+        eprintln!("[serve] Layer 3 paged KV pool (kvb={kvb}{mode_label}): {pool_win_slots} window slots ({win_gib:.2} GiB) + {pool_full_slots} full slots ({full_gib:.2} GiB)");
     }
     if o.loopcd_omega > 0.0 {
         eprintln!("[serve] adaptive LoopCD-Logits enabled: default omega_max = {:.3}", o.loopcd_omega);
@@ -5735,6 +5753,7 @@ mod tests {
             thinking_budget: 0,
             loopcd_omega: 0.0,
             kv8: false,
+            kv4: false,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -7008,6 +7027,7 @@ mod tests {
             thinking_budget: 0,
             loopcd_omega: 0.0,
             kv8: false,
+            kv4: false,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -7068,6 +7088,7 @@ mod tests {
             thinking_budget: 0,
             loopcd_omega: 0.0,
             kv8: false,
+            kv4: false,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -7161,6 +7182,7 @@ mod tests {
                 thinking_budget: 0,
                 loopcd_omega: 0.0,
                 kv8: false,
+                kv4: false,
                 seq: Default::default(),
                 nonce: "test".into(),
             cache_ns_salt: None,
@@ -7269,6 +7291,7 @@ mod tests {
                 thinking_budget: 0,
                 loopcd_omega: 0.0,
                 kv8: false,
+                kv4: false,
                 seq: Default::default(),
                 nonce: "test".into(),
             cache_ns_salt: None,
@@ -7357,6 +7380,7 @@ mod tests {
             thinking_budget: 0,
             loopcd_omega: 0.0,
             kv8: false,
+            kv4: false,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -7418,6 +7442,7 @@ mod tests {
             thinking_budget: 0,
             loopcd_omega: 0.0,
             kv8: false,
+            kv4: false,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -7612,6 +7637,7 @@ mod tests {
                     thinking_budget: 0,
                     loopcd_omega: 0.0,
                     kv8: false,
+                    kv4: false,
                     seq: Default::default(),
                     nonce: "test".into(),
             cache_ns_salt: None,
@@ -8148,14 +8174,22 @@ mod tests {
                 "max_admitted_lanes": b.max_admitted_lanes,
                 "queued_requests": 0,
                 "kv8": false,
+                "kv4": false,
                 "kv_bytes_per_elem": 2,
             })
         );
         cx.kv8 = true;
         let kv8_snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
         assert_eq!(kv8_snap["kv8"], true);
+        assert_eq!(kv8_snap["kv4"], false);
         assert_eq!(kv8_snap["kv_bytes_per_elem"], 1);
         cx.kv8 = false;
+        cx.kv4 = true;
+        let kv4_snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(kv4_snap["kv8"], false);
+        assert_eq!(kv4_snap["kv4"], true);
+        assert_eq!(kv4_snap["kv_bytes_per_elem"], 66.0 / 128.0);
+        cx.kv4 = false;
         let p = cx.admission.try_acquire().unwrap();
         cx.active_lanes.store(1, Ordering::Relaxed);
         cx.metrics.lock().unwrap().starts_spilled = 2;
@@ -8392,6 +8426,7 @@ mod tests {
             thinking_budget: 0,
             loopcd_omega: 0.0,
             kv8: false,
+            kv4: false,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -8700,6 +8735,7 @@ mod tests {
             thinking_budget: 0,
             loopcd_omega: 0.0,
             kv8: false,
+            kv4: false,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -8796,6 +8832,7 @@ mod tests {
             thinking_budget: 0,
             loopcd_omega: 0.0,
             kv8: false,
+            kv4: false,
             seq: Default::default(),
             nonce: "nonce123".into(),
             cache_ns_salt: None,
@@ -11337,6 +11374,7 @@ mod tests {
             isolate_cache: false,
             hide_cached_tokens: false,
             kv8: false,
+            kv4: false,
             no_mpp: false,
             dspark: None,
             draft_k: crate::scheduler::DEFAULT_DRAFT_K,

@@ -138,6 +138,19 @@ impl SpillStore {
         if kvb != 1 && kvb != 2 {
             return Err(SpillError::InvalidKvb(kvb));
         }
+        Self::open_inner(dir, max_bytes, kvb)
+    }
+
+    /// Prepare `--spill-dir` with an explicit [`crate::blocks::KvMode`] (`Fp16`, `Kv8`, or `Kv4`).
+    pub fn open_with_mode(
+        dir: impl AsRef<Path>,
+        max_bytes: u64,
+        mode: crate::blocks::KvMode,
+    ) -> Result<Self, SpillError> {
+        Self::open_inner(dir, max_bytes, mode.kvb_tag())
+    }
+
+    fn open_inner(dir: impl AsRef<Path>, max_bytes: u64, kvb: u32) -> Result<Self, SpillError> {
         let dir = dir.as_ref().to_path_buf();
         prepare_spill_dir(&dir)?;
         let mut options = OpenOptions::new();
@@ -226,7 +239,53 @@ impl SpillStore {
         self.lru_clock
     }
 
+    fn peek_blk_kvb(path: &Path) -> Option<u32> {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts.open(path).ok()?;
+        let mut hdr = [0u8; 16];
+        pread_exact(&file, &mut hdr, 0).ok()?;
+        if hdr[0..8] != SPILL_MAGIC {
+            return None;
+        }
+        let ver = u32::from_le_bytes(hdr[8..12].try_into().ok()?);
+        if ver != SPILL_FORMAT_VERSION {
+            return None;
+        }
+        Some(u32::from(u16::from_le_bytes(hdr[14..16].try_into().ok()?)))
+    }
+
+    fn peek_index_kvb(path: &Path) -> Option<u32> {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts.open(path).ok()?;
+        let mut hdr = [0u8; 16];
+        pread_exact(&file, &mut hdr, 0).ok()?;
+        if hdr[0..8] != SPILL_INDEX_MAGIC {
+            return None;
+        }
+        Some(u32::from_le_bytes(hdr[12..16].try_into().ok()?))
+    }
+
     fn scan_and_sweep(&mut self) -> Result<(), SpillError> {
+        let kv4_tag = crate::blocks::KVB_KV4;
+        let kv4_marker = self.dir.join(SPILL_KV4_MARKER_FILENAME);
+        if fs::symlink_metadata(&kv4_marker).is_ok() && self.kvb != kv4_tag {
+            return Err(SpillError::ModeMismatch { expected: self.kvb, found: kv4_tag });
+        }
+        if let Some(idx_kvb) = Self::peek_index_kvb(&self.dir.join(SPILL_INDEX_FILENAME)) {
+            if (self.kvb == kv4_tag || idx_kvb == kv4_tag) && idx_kvb != self.kvb {
+                return Err(SpillError::ModeMismatch { expected: self.kvb, found: idx_kvb });
+            }
+        }
         let mut discovered: Vec<(SpillKey, u64, u64)> = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -255,6 +314,11 @@ impl SpillStore {
                     }
                     continue;
                 }
+                if let Some(blk_kvb) = Self::peek_blk_kvb(&path) {
+                    if (self.kvb == kv4_tag || blk_kvb == kv4_tag) && blk_kvb != self.kvb {
+                        return Err(SpillError::ModeMismatch { expected: self.kvb, found: blk_kvb });
+                    }
+                }
                 let mtime_key = meta
                     .modified()
                     .ok()
@@ -262,6 +326,23 @@ impl SpillStore {
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(0);
                 discovered.push((key, meta.len(), mtime_key));
+            }
+        }
+        if self.kvb == kv4_tag && fs::symlink_metadata(&kv4_marker).is_err() {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            if let Ok(file) = opts.open(&kv4_marker) {
+                #[cfg(unix)]
+                {
+                    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                }
+                let _ = file.sync_all();
+                drop(file);
+                let _ = fsync_dir(&self.dir);
             }
         }
         // Order surviving blocks oldest-mtime first so LRU clock preserves relative age.

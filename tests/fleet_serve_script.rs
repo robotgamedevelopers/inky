@@ -124,6 +124,41 @@ fn fleet_serve_records_only_when_opted_in_and_fails_on_chmod_error() {
     );
     assert!(out_bad_kv8.stdout.is_empty(), "inky must not be exec'd on invalid INKY_KV8");
 
+    // 2d. INKY_KV4=1 passes --kv4 cleanly (overriding the default INKY_KV8=1 when INKY_KV8 is unset),
+    //     while explicit INKY_KV4=1 + INKY_KV8=1 fails with exit code 2.
+    let out_kv4 = Command::new("bash")
+        .arg(&script)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &sandbox.0)
+        .env("INKY_BIN", &fake_inky)
+        .env("INKY_MODEL", "/fake/model.gguf")
+        .env("INKY_BIND", "127.0.0.1:18096")
+        .env("INKY_SERVE_KEY", "unit-test-secret")
+        .env("INKY_KV4", "1")
+        .output()
+        .expect("run INKY_KV4=1");
+    assert!(out_kv4.status.success(), "stderr: {}", String::from_utf8_lossy(&out_kv4.stderr));
+    let args_kv4: Vec<String> = String::from_utf8_lossy(&out_kv4.stdout).lines().map(str::to_owned).collect();
+    assert!(args_kv4.iter().any(|a| a == "--kv4"), "INKY_KV4=1 must pass --kv4: {args_kv4:?}");
+    assert!(!args_kv4.iter().any(|a| a == "--kv8"), "INKY_KV4=1 must not pass --kv8: {args_kv4:?}");
+
+    let out_conflict = Command::new("bash")
+        .arg(&script)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &sandbox.0)
+        .env("INKY_BIN", &fake_inky)
+        .env("INKY_MODEL", "/fake/model.gguf")
+        .env("INKY_BIND", "127.0.0.1:18096")
+        .env("INKY_SERVE_KEY", "unit-test-secret")
+        .env("INKY_KV4", "1")
+        .env("INKY_KV8", "1")
+        .output()
+        .expect("run INKY_KV4=1 INKY_KV8=1");
+    assert_eq!(out_conflict.status.code(), Some(2));
+    assert!(out_conflict.stdout.is_empty());
+
     // 3. Opt-in via INKY_RECORD_CARDS=1: creates <repo>/logs/cards with mode 0700 and passes --record-dir.
     let out_optin = Command::new("bash")
         .arg(&script)

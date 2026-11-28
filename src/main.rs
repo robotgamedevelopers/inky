@@ -61,6 +61,7 @@ options:
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
   --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
+  --kv4             4-bit WHT + Lloyd-Max K/V cache (~3.88x smaller than fp16, ~1.94x smaller than --kv8; NOT exact)
   --full-attn-budget N
                     opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
   --loopcd OMEGA    adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
@@ -93,6 +94,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --hide-cached-tokens
                     report 0 cached prompt tokens in API usage fields while keeping server cache reuse
   --kv8             8-bit K/V cache: doubles BlockPool capacity and halves KV bandwidth (NOT exact)
+  --kv4             4-bit WHT + Lloyd-Max K/V cache + FP16 retained ShortConv state (~3.88x BlockPool capacity; NOT exact)
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --dspark PATH     opt-in DSpark drafter GGUF for speculative decoding (default: off)
   --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
@@ -329,6 +331,7 @@ fn parse_serve(
         isolate_cache: false,
         hide_cached_tokens: false,
         kv8: false,
+        kv4: false,
         no_mpp: false,
         dspark: None,
         draft_k: scheduler::DEFAULT_DRAFT_K,
@@ -377,6 +380,7 @@ fn parse_serve(
             "--isolate-cache" => o.isolate_cache = true,
             "--hide-cached-tokens" => o.hide_cached_tokens = true,
             "--kv8" => o.kv8 = true,
+            "--kv4" => o.kv4 = true,
             "--no-mpp" => o.no_mpp = true,
             "--dspark" => o.dspark = Some(std::path::PathBuf::from(value()?)),
             "--draft-k" => o.draft_k = parse_draft_k(flag, value()?)?,
@@ -384,6 +388,9 @@ fn parse_serve(
             "--allow-unauthenticated-non-loopback" => allow_unauthenticated = true,
             _ => return Err(format!("unknown serve option {flag}\n\n{SERVE_USAGE}")),
         }
+    }
+    if o.kv8 && o.kv4 {
+        return Err("--kv4 cannot be combined with --kv8".into());
     }
     o.bind = bind.to_socket_addrs().map_err(|e| format!("cannot resolve --bind {bind}: {e}"))?.collect();
     serve::validate_bind_addrs(&o.bind, o.key.is_some(), allow_unauthenticated)?;
@@ -631,12 +638,20 @@ mod cli_tests {
             assert_eq!(s0_a.sample_next(&row), s0_b.sample_next(&row));
         }
 
-        // --kv-disk + --kv8 refused cleanly at CLI parse
+        // --kv-disk + --kv8 and --kv4 mutual exclusions refused cleanly at CLI parse
         assert!(cli(&["run", "--kv-disk", "--kv8"]).err().unwrap().contains("--kv-disk cannot be combined with --kv8"));
         assert!(cli(&["check", "--kv8", "--kv-disk"])
             .err()
             .unwrap()
             .contains("--kv-disk cannot be combined with --kv8"));
+        assert!(cli(&["run", "--kv4"]).unwrap().1.kv4);
+        assert!(serve_args(&["--kv4"]).unwrap().kv4);
+        assert!(cli(&["run", "--kv4", "--kv8"]).err().unwrap().contains("--kv4 cannot be combined with --kv8"));
+        assert!(cli(&["check", "--kv8", "--kv4"]).err().unwrap().contains("--kv4 cannot be combined with --kv8"));
+        assert!(cli(&["run", "--kv4", "--kv-disk"]).err().unwrap().contains("--kv-disk cannot be combined with --kv4"));
+        assert!(cli(&["check", "--kv-disk", "--kv4"]).err().unwrap().contains("--kv-disk cannot be combined with --kv4"));
+        assert!(serve_args(&["--kv4", "--kv8"]).err().unwrap().contains("--kv4 cannot be combined with --kv8"));
+        assert!(serve_args(&["--kv8", "--kv4"]).err().unwrap().contains("--kv4 cannot be combined with --kv8"));
 
         // --full-attn-budget opt-in parsing, bounds, and --kv-disk mutual exclusion
         assert_eq!(cli(&["run"]).unwrap().1.full_attn_budget, None);
@@ -737,6 +752,7 @@ struct Opts {
     n_set: bool,
     loopcd_omega: f32,
     kv8: bool,
+    kv4: bool,
     kv_disk: bool,
     no_mpp: bool,
     full_attn_budget: Option<usize>,
@@ -770,6 +786,7 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
         n_set: false,
         loopcd_omega: 0.0,
         kv8: false,
+        kv4: false,
         kv_disk: false,
         no_mpp: false,
         full_attn_budget: None,
@@ -792,6 +809,7 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
             "-c" | "--ctx" => o.ctx = parse_context(a, v()?)?,
             "--raw" => o.raw = true,
             "--kv8" => o.kv8 = true,
+            "--kv4" => o.kv4 = true,
             "--kv-disk" => o.kv_disk = true,
             "--no-mpp" => o.no_mpp = true,
             "--full-attn-budget" => o.full_attn_budget = Some(parse_full_attn_budget(a, v()?)?),
@@ -813,8 +831,14 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
             _ => return Err(format!("unknown option {a}\n\n{USAGE}")),
         }
     }
+    if o.kv8 && o.kv4 {
+        return Err("--kv4 cannot be combined with --kv8".into());
+    }
     if o.kv_disk && o.kv8 {
         return Err("--kv-disk cannot be combined with --kv8".into());
+    }
+    if o.kv_disk && o.kv4 {
+        return Err("--kv-disk cannot be combined with --kv4".into());
     }
     if o.loopcd_omega > 0.0 && o.kv_disk {
         return Err("--loopcd cannot be combined with --kv-disk".into());
@@ -829,9 +853,8 @@ fn parse() -> (String, Opts) {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let (cmd, mut o) = parse_cli_args(&raw).unwrap_or_else(|e| cli_error(e));
     if cmd != "help" {
-        if o.kv8 {
-            engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        engine::KV8.store(o.kv8, std::sync::atomic::Ordering::Relaxed);
+        engine::KV4.store(o.kv4, std::sync::atomic::Ordering::Relaxed);
         if o.kv_disk {
             engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -5527,6 +5550,14 @@ fn main() {
             let path = raw.get(2).map(|s| s.as_str()).unwrap_or("specs/InBlockTraceData.tla");
             if let Err(e) = blocks::write_inblock_trace(path) {
                 eprintln!("inblock-trace: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("kv4-layout-trace") => {
+            let path = raw.get(2).map(|s| s.as_str()).unwrap_or("specs/Kv4LayoutTraceData.tla");
+            if let Err(e) = blocks::write_kv4_layout_trace(path) {
+                eprintln!("kv4-layout-trace: {e}");
                 std::process::exit(1);
             }
             return;

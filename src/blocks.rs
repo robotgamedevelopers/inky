@@ -36,6 +36,16 @@ pub const FULL_STRIDE: u64 = 2 * 1024 * 1024;
 pub const WINDOW_STRIDE: u64 = 10 * 1024 * 1024;
 /// fp16 element width. `--kv8` passes 1.
 pub const KVB_FP16: u32 = 2;
+/// `--kv8` element width (1 byte per element, 128 bytes per 128-dim row; scale in low bit).
+pub const KVB_KV8: u32 = 1;
+/// `--kv4` WHT-KV4 row-bytes tag (`64` packed Lloyd-Max nibble bytes + `2`B fp16 RMS scale = `66`B).
+pub const KVB_KV4: u32 = 66;
+/// Bytes per 128-dim Key or Value row in `--kv4` (`WHT-KV4`).
+pub const KV4_ROW_BYTES: u64 = 66;
+/// Bytes in one full-attention block under `--kv4` (`8 * 2 * 8 * 64 * 66 = 540,672` B = `528 KiB`).
+pub const KV4_FULL_STRIDE: u64 = (FULL_PASSES as u64) * 2 * (NKV as u64) * (BLOCK as u64) * KV4_ROW_BYTES;
+/// Bytes in one sliding-window block under `--kv4` (`40 * 2 * 8 * 64 * 66 = 2,703,360` B = `2,640 KiB`).
+pub const KV4_WINDOW_STRIDE: u64 = (WINDOW_PASSES as u64) * 2 * (NKV as u64) * (BLOCK as u64) * KV4_ROW_BYTES;
 /// A kind holds at most this many slabs. One more is [`BlockError::Slab`].
 pub const MAX_SLABS: usize = 4;
 /// Bit shift of the 2-bit slab selector in a 64-bit GPU block-table word (`entry >> 62`).
@@ -53,6 +63,60 @@ pub const WINDOW_PASSES: usize = 40;
 /// Full-attention layer passes stored in one full block.
 pub const FULL_PASSES: usize = 8;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum KvMode {
+    /// Exact FP16 (`256` bytes per 128-dim row, `kvb = 2`).
+    Fp16,
+    /// Per-head-row symmetric INT8 (`--kv8`, `128` bytes per 128-dim row, `kvb = 1`).
+    Kv8,
+    /// WHT-128 + Rademacher + 4-bit Gaussian Lloyd-Max (`--kv4`, `66` bytes per 128-dim row).
+    Kv4,
+}
+
+impl KvMode {
+    pub const fn from_flags(kv8: bool, kv4: bool) -> Result<Self, BlockError> {
+        match (kv8, kv4) {
+            (false, false) => Ok(Self::Fp16),
+            (true, false) => Ok(Self::Kv8),
+            (false, true) => Ok(Self::Kv4),
+            (true, true) => Err(BlockError::Kvb),
+        }
+    }
+
+    pub const fn from_kvb_tag(tag: u32) -> Result<Self, BlockError> {
+        match tag {
+            KVB_FP16 => Ok(Self::Fp16),
+            KVB_KV8 => Ok(Self::Kv8),
+            KVB_KV4 => Ok(Self::Kv4),
+            _ => Err(BlockError::Kvb),
+        }
+    }
+
+    pub const fn kvb_tag(self) -> u32 {
+        match self {
+            Self::Fp16 => KVB_FP16,
+            Self::Kv8 => KVB_KV8,
+            Self::Kv4 => KVB_KV4,
+        }
+    }
+
+    pub const fn row_bytes(self) -> u64 {
+        match self {
+            Self::Fp16 => (HD as u64) * 2,
+            Self::Kv8 => HD as u64,
+            Self::Kv4 => KV4_ROW_BYTES,
+        }
+    }
+
+    pub const fn stride_bytes(self, kind: BlockKind) -> u64 {
+        let passes = match kind {
+            BlockKind::Window => WINDOW_PASSES as u64,
+            BlockKind::Full => FULL_PASSES as u64,
+        };
+        passes * 2 * (NKV as u64) * (BLOCK as u64) * self.row_bytes()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BlockKind { Window, Full }
 
@@ -69,6 +133,11 @@ impl BlockKind {
             BlockKind::Window => WINDOW_STRIDE,
             BlockKind::Full => FULL_STRIDE,
         }
+    }
+
+    /// Bytes in one slot for [`KvMode`] (`Fp16`, `Kv8`, or `Kv4`).
+    pub const fn stride_for_mode(self, mode: KvMode) -> u64 {
+        mode.stride_bytes(self)
     }
 
     /// Bytes in one slot at this element width. `kvb` is 2 for fp16 and 1 for `--kv8`.
@@ -504,6 +573,33 @@ pub fn metal_in_slot_byte_offset_from_layout(
     Ok(plane_off + ib * u64::from(layout.hd) * elem)
 }
 
+/// Evaluate the Metal shader within-slot byte address for [`KvMode`] (`Fp16`, `Kv8`, or `Kv4`).
+pub fn metal_in_slot_byte_offset_from_layout_mode(
+    layout: &MetalKvLayout,
+    kind: BlockKind,
+    mode: KvMode,
+    pass: u32,
+    kv: Kv,
+    head: u32,
+    pos: u32,
+) -> Result<u64, BlockError> {
+    if pass >= kind.passes() as u32 || head >= layout.nkv {
+        return Err(BlockError::OutOfRange);
+    }
+    let row_bytes = match mode {
+        KvMode::Fp16 => u64::from(layout.hd) * 2,
+        KvMode::Kv8 => u64::from(layout.hd),
+        KvMode::Kv4 => KV4_ROW_BYTES,
+    };
+    let kv_head_bytes = u64::from(layout.kv_blk) * row_bytes;
+    let kv_plane_bytes = u64::from(layout.nkv) * kv_head_bytes;
+    let kv_pass_bytes = layout.planes_per_pass * kv_plane_bytes;
+    let koff = u64::from(pass) * kv_pass_bytes + u64::from(head) * kv_head_bytes;
+    let plane_off = if kv == Kv::Value { koff + kv_plane_bytes } else { koff };
+    let ib = u64::from(pos & layout.kv_blk_mask);
+    Ok(plane_off + ib * row_bytes)
+}
+
 /// Evaluate the Metal shader within-slot byte address directly from `src/kernels.metal` & `src/prefill.metal`.
 #[cfg(not(standalone_blocks))]
 pub fn metal_in_slot_byte_offset(
@@ -520,6 +616,24 @@ pub fn metal_in_slot_byte_offset(
     )
     .expect("src/kernels.metal and src/prefill.metal KV layout must remain valid");
     metal_in_slot_byte_offset_from_layout(&layout, kind, kvb, pass, kv, head, pos)
+}
+
+/// Evaluate the Metal shader within-slot byte address for [`KvMode`] (`Fp16`, `Kv8`, or `Kv4`).
+#[cfg(not(standalone_blocks))]
+pub fn metal_in_slot_byte_offset_mode(
+    kind: BlockKind,
+    mode: KvMode,
+    pass: u32,
+    kv: Kv,
+    head: u32,
+    pos: u32,
+) -> Result<u64, BlockError> {
+    let layout = parse_metal_kv_layout(
+        include_str!("kernels.metal"),
+        include_str!("prefill.metal"),
+    )
+    .expect("src/kernels.metal and src/prefill.metal KV layout must remain valid");
+    metal_in_slot_byte_offset_from_layout_mode(&layout, kind, mode, pass, kv, head, pos)
 }
 
 /// Write the InBlock trace TLC reads: small bounds (`Trace2`, `Trace1`) from `key_row_at`,
@@ -580,6 +694,134 @@ pub fn write_inblock_trace(path: &str) -> std::io::Result<()> {
         }
         out.push_str("\n>>\n\n");
     }
+    out.push_str("=============================================================================\n");
+    std::fs::write(path, out)
+}
+
+/// Packed `--kv4` `(nibble_byte_offset, scale_byte_offset)` for `(slot, kind, pass, kv, head, pos)`:
+/// `64` packed nibble bytes followed immediately by `2`B `fp16` RMS scale (`66` bytes per row).
+pub fn kv4_key_row(
+    slot: u32,
+    kind: BlockKind,
+    pass: u32,
+    kv: Kv,
+    head: u32,
+    pos: u32,
+) -> Result<(u64, u64), BlockError> {
+    if pass >= kind.passes() as u32 || head >= NKV as u32 || pos >= BLOCK as u32 {
+        return Err(BlockError::OutOfRange);
+    }
+    let stride = KvMode::Kv4.stride_bytes(kind);
+    let slot_base = u64::from(slot).checked_mul(stride).ok_or(BlockError::Overflow)?;
+    let k_idx = match kv {
+        Kv::Key => 0u64,
+        Kv::Value => 1u64,
+    };
+    let row_idx = (((u64::from(pass) * 2 + k_idx) * (NKV as u64) + u64::from(head)) * (BLOCK as u64))
+        + u64::from(pos);
+    let nib_off = row_idx.checked_mul(KV4_ROW_BYTES).ok_or(BlockError::Overflow)?;
+    let nib_addr = slot_base.checked_add(nib_off).ok_or(BlockError::Overflow)?;
+    let sc_addr = nib_addr.checked_add(64).ok_or(BlockError::Overflow)?;
+    Ok((nib_addr, sc_addr))
+}
+
+/// Byte offset inside the `96 KiB` `[48][NKV][HD]` `fp16` Key rotated DC-mean table (`K_DC_ROT`) in `PB`.
+pub fn kv4_dc_mean_offset(slot_pass: u32, head: u32) -> Result<u64, BlockError> {
+    const KV4_TOTAL_SLOTS: u32 = (FULL_PASSES + WINDOW_PASSES) as u32;
+    if slot_pass >= KV4_TOTAL_SLOTS || head >= NKV as u32 {
+        return Err(BlockError::OutOfRange);
+    }
+    Ok((u64::from(slot_pass) * (NKV as u64) + u64::from(head)) * ((HD * 2) as u64))
+}
+
+/// Write the `--kv4` layout trace (`specs/Kv4LayoutTraceData.tla`) checked by `Kv4LayoutTrace.tla`.
+pub fn write_kv4_layout_trace(path: &str) -> std::io::Result<()> {
+    let mut out = String::from(
+        "-------------------------- MODULE Kv4LayoutTraceData ------------------------\n\
+         \\* Written by `inky kv4-layout-trace` from KvMode::Kv4 BlockPool and Metal KV4 layout.\n\
+         \\* TLC checks every (slot, pass, K|V, head, pos) nibble + fp16 scale offset and PB DC-mean offset.\n\
+         \\* Do not edit this file by hand.\n\
+         EXTENDS Integers, Sequences\n\n",
+    );
+    let slots = [0u32, 1, 2];
+    let prod_heads = [0u32, 1, 7];
+    let prod_positions = [0u32, 1, 31, 32, 63];
+
+    let full_pool = BlockPool::with_mode(BlockKind::Full, 4, KvMode::Kv4).expect("full kv4 pool");
+    out.push_str("Kv4FullTrace == <<\n");
+    let mut first = true;
+    for &s in &slots {
+        let slot_base = full_pool.offset(Slot::new(s + 1).expect("1-based slot")).expect("slot in cap");
+        for p in 0..(FULL_PASSES as u32) {
+            for (k_idx, kv_plane) in [(0u32, Kv::Key), (1u32, Kv::Value)] {
+                for &h in &prod_heads {
+                    for &pos in &prod_positions {
+                        #[cfg(not(standalone_blocks))]
+                        let in_slot = metal_in_slot_byte_offset_mode(BlockKind::Full, KvMode::Kv4, p, kv_plane, h, pos)
+                            .expect("full kv4 bounds in range");
+                        #[cfg(standalone_blocks)]
+                        let in_slot = kv4_key_row(0, BlockKind::Full, p, kv_plane, h, pos)
+                            .expect("full kv4 bounds in range")
+                            .0;
+                        let nib_addr = slot_base + in_slot;
+                        let sc_addr = nib_addr + 64;
+                        if !first {
+                            out.push_str(",\n");
+                        }
+                        first = false;
+                        out.push_str(&format!("  <<{s}, {p}, {k_idx}, {h}, {pos}, {nib_addr}, {sc_addr}>>"));
+                    }
+                }
+            }
+        }
+    }
+    out.push_str("\n>>\n\n");
+
+    let win_pool = BlockPool::with_mode(BlockKind::Window, 4, KvMode::Kv4).expect("win kv4 pool");
+    let win_passes = [0u32, 1, 19, 39];
+    out.push_str("Kv4WinTrace == <<\n");
+    first = true;
+    for &s in &slots {
+        let slot_base = win_pool.offset(Slot::new(s + 1).expect("1-based slot")).expect("slot in cap");
+        for &p in &win_passes {
+            for (k_idx, kv_plane) in [(0u32, Kv::Key), (1u32, Kv::Value)] {
+                for &h in &prod_heads {
+                    for &pos in &prod_positions {
+                        #[cfg(not(standalone_blocks))]
+                        let in_slot =
+                            metal_in_slot_byte_offset_mode(BlockKind::Window, KvMode::Kv4, p, kv_plane, h, pos)
+                                .expect("window kv4 bounds in range");
+                        #[cfg(standalone_blocks)]
+                        let in_slot = kv4_key_row(0, BlockKind::Window, p, kv_plane, h, pos)
+                            .expect("window kv4 bounds in range")
+                            .0;
+                        let nib_addr = slot_base + in_slot;
+                        let sc_addr = nib_addr + 64;
+                        if !first {
+                            out.push_str(",\n");
+                        }
+                        first = false;
+                        out.push_str(&format!("  <<{s}, {p}, {k_idx}, {h}, {pos}, {nib_addr}, {sc_addr}>>"));
+                    }
+                }
+            }
+        }
+    }
+    out.push_str("\n>>\n\n");
+
+    out.push_str("Kv4DcTrace == <<\n");
+    first = true;
+    for sp in 0..((FULL_PASSES + WINDOW_PASSES) as u32) {
+        for &h in &prod_heads {
+            let dc_off = kv4_dc_mean_offset(sp, h).expect("dc mean bounds in range");
+            if !first {
+                out.push_str(",\n");
+            }
+            first = false;
+            out.push_str(&format!("  <<{sp}, {h}, {dc_off}>>"));
+        }
+    }
+    out.push_str("\n>>\n\n");
     out.push_str("=============================================================================\n");
     std::fs::write(path, out)
 }
@@ -785,6 +1027,11 @@ impl BlockPool {
         Self::open_host(kind, n_slots, kvb, u64::MAX)
     }
 
+    /// Host storage at explicit [`KvMode`] (`Fp16`, `Kv8`, or `Kv4`).
+    pub fn with_mode(kind: BlockKind, n_slots: usize, mode: KvMode) -> Result<BlockPool, BlockError> {
+        Self::open_host_mode(kind, n_slots, mode, u64::MAX)
+    }
+
     /// Metadata-only pool for high-slot offset/table tests without multi-GiB host allocation.
     #[cfg(test)]
     pub(crate) fn records_only(kind: BlockKind, n_slots: usize, kvb: u32) -> Result<BlockPool, BlockError> {
@@ -806,6 +1053,36 @@ impl BlockPool {
     pub fn gpu(dev: &ProtocolObject<dyn MTLDevice>, kind: BlockKind, n_slots: usize, kvb: u32) -> BlockPool {
         let max = dev.maxBufferLength() as u64;
         Self::open(kind, n_slots, kvb, max, Some(dev.retain())).expect("gpu block pool")
+    }
+
+    /// GPU pool for this kind at explicit [`KvMode`] (`Fp16`, `Kv8`, or `Kv4`).
+    #[cfg(not(standalone_blocks))]
+    pub fn gpu_mode(dev: &ProtocolObject<dyn MTLDevice>, kind: BlockKind, n_slots: usize, mode: KvMode) -> BlockPool {
+        let max = dev.maxBufferLength() as u64;
+        Self::open_with_stride(kind, n_slots, mode.kvb_tag(), mode.stride_bytes(kind), max, Some(dev.retain()))
+            .expect("gpu block pool")
+    }
+
+    fn open_host_mode(kind: BlockKind, n_slots: usize, mode: KvMode, max_slab_bytes: u64) -> Result<BlockPool, BlockError> {
+        let kvb = mode.kvb_tag();
+        let stride = mode.stride_bytes(kind);
+        #[cfg(not(standalone_blocks))]
+        { Self::open_with_stride(kind, n_slots, kvb, stride, max_slab_bytes, None) }
+        #[cfg(standalone_blocks)]
+        {
+            let slots_per_slab = slots_in_slab(stride, max_slab_bytes)?;
+            let mut pool = BlockPool {
+                kind,
+                kvb,
+                stride,
+                slots_per_slab,
+                slots: Vec::with_capacity(n_slots),
+                gpu_zero_pending: Vec::with_capacity(n_slots),
+                slabs: Vec::new(),
+            };
+            if n_slots > 0 { pool.grow_by(n_slots)?; }
+            Ok(pool)
+        }
     }
 
     fn open_host(kind: BlockKind, n_slots: usize, kvb: u32, max_slab_bytes: u64) -> Result<BlockPool, BlockError> {
@@ -838,6 +1115,18 @@ impl BlockPool {
         device: Option<Retained<ProtocolObject<dyn MTLDevice>>>,
     ) -> Result<BlockPool, BlockError> {
         let stride = stride_at(kind, kvb)?;
+        Self::open_with_stride(kind, n_slots, kvb, stride, max_slab_bytes, device)
+    }
+
+    #[cfg(not(standalone_blocks))]
+    fn open_with_stride(
+        kind: BlockKind,
+        n_slots: usize,
+        kvb: u32,
+        stride: u64,
+        max_slab_bytes: u64,
+        device: Option<Retained<ProtocolObject<dyn MTLDevice>>>,
+    ) -> Result<BlockPool, BlockError> {
         let slots_per_slab = slots_in_slab(stride, max_slab_bytes)?;
         let mut pool = BlockPool {
             kind,
@@ -908,6 +1197,7 @@ impl BlockPool {
 
     pub fn kind(&self) -> BlockKind { self.kind }
     pub fn kvb(&self) -> u32 { self.kvb }
+    pub fn mode(&self) -> Result<KvMode, BlockError> { KvMode::from_kvb_tag(self.kvb) }
     pub fn stride_bytes(&self) -> u64 { self.stride }
     pub fn len(&self) -> usize { self.slots.len() }
     pub fn slab_count(&self) -> usize { self.slabs.len() }
@@ -961,7 +1251,7 @@ impl BlockPool {
 
     pub fn offset(&self, slot: Slot) -> Result<u64, BlockError> {
         let _ = self.record(slot)?;
-        byte_offset(self.kind, slot, self.kvb)
+        mul_offset(u64::from(slot.pool_index().get()), self.stride)
     }
 
     /// The slab buffer that holds this slot. `None` on a host pool.
@@ -1208,6 +1498,15 @@ impl BlockPools {
         }
     }
 
+    /// GPU pools at explicit [`KvMode`] (`Fp16`, `Kv8`, or `Kv4`).
+    #[cfg(not(standalone_blocks))]
+    pub fn gpu_mode(dev: &ProtocolObject<dyn MTLDevice>, n_window: usize, n_full: usize, mode: KvMode) -> BlockPools {
+        BlockPools {
+            window: BlockPool::gpu_mode(dev, BlockKind::Window, n_window, mode),
+            full: BlockPool::gpu_mode(dev, BlockKind::Full, n_full, mode),
+        }
+    }
+
     /// Both pools with `n_slots` each at fp16 (`kvb = 2`).
     pub fn new(n_slots: usize) -> BlockPools {
         BlockPools { window: BlockPool::new(BlockKind::Window, n_slots), full: BlockPool::new(BlockKind::Full, n_slots) }
@@ -1218,6 +1517,14 @@ impl BlockPools {
         Ok(BlockPools {
             window: BlockPool::with_kvb(BlockKind::Window, window_slots, kvb)?,
             full: BlockPool::with_kvb(BlockKind::Full, full_slots, kvb)?,
+        })
+    }
+
+    /// Both pools with independent capacities at explicit [`KvMode`] (`Fp16`, `Kv8`, or `Kv4`).
+    pub fn with_capacities_mode(full_slots: usize, window_slots: usize, mode: KvMode) -> Result<BlockPools, BlockError> {
+        Ok(BlockPools {
+            window: BlockPool::with_mode(BlockKind::Window, window_slots, mode)?,
+            full: BlockPool::with_mode(BlockKind::Full, full_slots, mode)?,
         })
     }
 
@@ -1408,7 +1715,7 @@ impl BlockTable {
         if generation == 0 || record_gen == 0 { return Err(BlockError::NotTaken); }
         if record_gen != generation { return Err(BlockError::Stale); }
         let kvb = pool.kvb();
-        let offset = byte_offset(pool.kind(), slot, kvb)?;
+        let offset = pool.offset(slot)?;
         let i = table_index(pool.kind(), block, self.blocks_per_kind)? as usize;
         let prev = self.entries.get(i).copied().flatten();
         let drop_prev = match prev {
@@ -2562,5 +2869,107 @@ mod tests {
         assert_eq!(pool.grow_by(1), Err(BlockError::Slab));
         assert_eq!(pool.len(), max_slots);
         assert_eq!(pool.slab_count(), MAX_SLABS);
+    }
+
+    #[test]
+    fn kv4_mode_strides_pools_tables_and_in_slot_offsets() {
+        assert_eq!(KV4_ROW_BYTES, 66);
+        assert_eq!(KV4_FULL_STRIDE, 540_672);
+        assert_eq!(KV4_WINDOW_STRIDE, 2_703_360);
+        assert_eq!(KvMode::from_flags(false, false), Ok(KvMode::Fp16));
+        assert_eq!(KvMode::from_flags(true, false), Ok(KvMode::Kv8));
+        assert_eq!(KvMode::from_flags(false, true), Ok(KvMode::Kv4));
+        assert_eq!(KvMode::from_flags(true, true), Err(BlockError::Kvb));
+        assert_eq!(KvMode::Fp16.stride_bytes(BlockKind::Full), FULL_STRIDE);
+        assert_eq!(KvMode::Fp16.stride_bytes(BlockKind::Window), WINDOW_STRIDE);
+        assert_eq!(KvMode::Kv8.stride_bytes(BlockKind::Full), FULL_STRIDE / 2);
+        assert_eq!(KvMode::Kv8.stride_bytes(BlockKind::Window), WINDOW_STRIDE / 2);
+        assert_eq!(KvMode::Kv4.stride_bytes(BlockKind::Full), KV4_FULL_STRIDE);
+        assert_eq!(KvMode::Kv4.stride_bytes(BlockKind::Window), KV4_WINDOW_STRIDE);
+
+        let mut pools = BlockPools::with_capacities_mode(2, 2, KvMode::Kv4).unwrap();
+        assert_eq!(pools.full.kvb(), KVB_KV4);
+        assert_eq!(pools.window.kvb(), KVB_KV4);
+        assert_eq!(pools.full.mode(), Ok(KvMode::Kv4));
+        assert_eq!(pools.window.mode(), Ok(KvMode::Kv4));
+        assert_eq!(pools.full.stride_bytes(), KV4_FULL_STRIDE);
+        assert_eq!(pools.window.stride_bytes(), KV4_WINDOW_STRIDE);
+
+        let mut tbl = BlockTable::new(4).unwrap();
+        let (s1, off1) = pools.full.take_free().unwrap();
+        assert_eq!(off1, 0);
+        tbl.fill(&mut pools.full, BlockIndex::new(0), s1, 1).unwrap();
+        let (s2, off2) = pools.full.take_free().unwrap();
+        assert_eq!(off2, KV4_FULL_STRIDE);
+        assert_eq!(pools.full.slot_bytes(s2).unwrap().len(), KV4_FULL_STRIDE as usize);
+        tbl.fill(&mut pools.full, BlockIndex::new(1), s2, 1).unwrap();
+        let e2 = tbl.get(BlockKind::Full, BlockIndex::new(1)).unwrap().unwrap();
+        assert_eq!(e2.offset(), KV4_FULL_STRIDE);
+        assert_eq!(e2.kvb(), KVB_KV4);
+        assert_eq!(pools.full.gpu_table_entry(e2).unwrap(), KV4_FULL_STRIDE);
+
+        // Width mismatch with an FP16 pool is rejected.
+        let fp16_pool = BlockPool::new(BlockKind::Full, 2);
+        assert_eq!(fp16_pool.gpu_table_entry(e2), Err(BlockError::Width));
+
+        // Verify within-slot byte offsets pack 66-byte rows tightly up to exact stride_bytes.
+        let last_full = metal_in_slot_byte_offset_mode(
+            BlockKind::Full,
+            KvMode::Kv4,
+            (FULL_PASSES - 1) as u32,
+            Kv::Value,
+            (NKV - 1) as u32,
+            (BLOCK - 1) as u32,
+        )
+        .unwrap();
+        assert_eq!(last_full + KV4_ROW_BYTES, KV4_FULL_STRIDE);
+        let last_win = metal_in_slot_byte_offset_mode(
+            BlockKind::Window,
+            KvMode::Kv4,
+            (WINDOW_PASSES - 1) as u32,
+            Kv::Value,
+            (NKV - 1) as u32,
+            (BLOCK - 1) as u32,
+        )
+        .unwrap();
+        assert_eq!(last_win + KV4_ROW_BYTES, KV4_WINDOW_STRIDE);
+    }
+
+    #[test]
+    #[cfg(not(standalone_blocks))]
+    fn kv4_layout_trace_matches_committed_tla_data_and_metal_offsets() {
+        let committed = include_str!("../specs/Kv4LayoutTraceData.tla");
+        let tmp = std::env::temp_dir().join(format!("inky-kv4-trace-{}.tla", std::process::id()));
+        write_kv4_layout_trace(tmp.to_str().unwrap()).unwrap();
+        let fresh = std::fs::read_to_string(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(fresh, committed, "specs/Kv4LayoutTraceData.tla must stay in sync with write_kv4_layout_trace");
+
+        // Spot-check kv4_key_row and kv4_dc_mean_offset bounds and exact correspondence with Metal KV4 formula.
+        assert_eq!(kv4_key_row(0, BlockKind::Full, 8, Kv::Key, 0, 0), Err(BlockError::OutOfRange));
+        assert_eq!(kv4_key_row(0, BlockKind::Full, 0, Kv::Key, 8, 0), Err(BlockError::OutOfRange));
+        assert_eq!(kv4_key_row(0, BlockKind::Full, 0, Kv::Key, 0, 64), Err(BlockError::OutOfRange));
+        assert_eq!(kv4_dc_mean_offset(48, 0), Err(BlockError::OutOfRange));
+        assert_eq!(kv4_dc_mean_offset(0, 8), Err(BlockError::OutOfRange));
+        assert_eq!(kv4_dc_mean_offset(47, 7), Ok(98_048));
+
+        for (kind, passes) in [(BlockKind::Full, FULL_PASSES), (BlockKind::Window, WINDOW_PASSES)] {
+            let stride = KvMode::Kv4.stride_bytes(kind);
+            for slot in [0u32, 2] {
+                for p in [0u32, (passes - 1) as u32] {
+                    for kv in [Kv::Key, Kv::Value] {
+                        for h in [0u32, 7] {
+                            for pos in [0u32, 1, 63] {
+                                let (nib, sc) = kv4_key_row(slot, kind, p, kv, h, pos).unwrap();
+                                let in_slot = metal_in_slot_byte_offset_mode(kind, KvMode::Kv4, p, kv, h, pos).unwrap();
+                                assert_eq!(nib, u64::from(slot) * stride + in_slot);
+                                assert_eq!(sc, nib + 64);
+                                assert_eq!(sc % 2, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -121,6 +121,92 @@ impl RetainedStart {
     }
 }
 
+/// Convert a single IEEE-754 `f32` to IEEE-754 binary16 (`u16`), rounding to nearest-even
+/// and clamping finite overflow to `±65504.0` (`0x7bff` / `0xfbff`).
+#[inline]
+pub fn f32_to_f16_bits(v: f32) -> u16 {
+    if !v.is_finite() {
+        return if v.is_nan() {
+            0x7e00
+        } else if v.is_sign_negative() {
+            0xfbff
+        } else {
+            0x7bff
+        };
+    }
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    if v == 0.0 || exp < -10 {
+        return sign;
+    }
+    if exp <= 0 {
+        let mant = (bits & 0x007f_ffff) | 0x0080_0000;
+        let shift = (14 - exp) as u32;
+        let sub = mant >> shift;
+        let rem = mant & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let round = u32::from(rem > half || (rem == half && (sub & 1) == 1));
+        return sign | ((sub + round) as u16);
+    }
+    let mant = (bits >> 13) & 0x03ff;
+    let rem = bits & 0x1fff;
+    let round = u32::from(rem > 0x1000 || (rem == 0x1000 && (mant & 1) == 1));
+    let mut h = ((exp as u32) << 10 | mant) + round;
+    if h >= 0x7c00 {
+        h = 0x7bff;
+    }
+    sign | (h as u16)
+}
+
+/// Convert an IEEE-754 binary16 (`u16`) back to `f32`.
+#[inline]
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let mant = (h & 0x03ff) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127u32 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Pack a little-endian `f32` byte buffer (`3.66 MiB` `cs`) into `f16` bytes (`1.83 MiB`).
+pub fn pack_cs_f32_to_f16(cs_f32: &[u8]) -> Vec<u8> {
+    assert!(cs_f32.len().is_multiple_of(4), "FP32 cs byte slice must be 4-byte aligned");
+    let mut out = Vec::with_capacity(cs_f32.len() / 2);
+    for &chunk in cs_f32.as_chunks::<4>().0 {
+        let v = f32::from_le_bytes(chunk);
+        out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+    }
+    out
+}
+
+/// Unpack a little-endian `f16` byte buffer (`1.83 MiB`) back into `f32` bytes (`3.66 MiB`).
+pub fn unpack_cs_f16_to_f32(cs_f16: &[u8]) -> Vec<u8> {
+    assert!(cs_f16.len().is_multiple_of(2), "FP16 cs byte slice must be 2-byte aligned");
+    let mut out = Vec::with_capacity(cs_f16.len() * 2);
+    for &chunk in cs_f16.as_chunks::<2>().0 {
+        let h = u16::from_le_bytes(chunk);
+        out.extend_from_slice(&f16_bits_to_f32(h).to_le_bytes());
+    }
+    out
+}
+
 struct SpilledStart {
     namespace: u64,
     pos: usize,
@@ -1039,6 +1125,7 @@ pub struct ServeBlockCache {
     spill_write_timeout: Duration,
     spill_full_attn_budget: u64,
     spill_model_fingerprint: u64,
+    pack_cs_fp16: bool,
 }
 
 impl Default for ServeBlockCache {
@@ -1074,7 +1161,41 @@ impl ServeBlockCache {
             spill_write_timeout: DEFAULT_SPILL_WRITE_TIMEOUT,
             spill_full_attn_budget: u64::MAX,
             spill_model_fingerprint: 0,
+            pack_cs_fp16: false,
         }
+    }
+
+    /// Enable or disable FP16 packing of retained ShortConv `cs` checkpoints (`3.66 MiB -> 1.83 MiB`).
+    pub fn set_pack_cs_fp16(&mut self, enabled: bool) {
+        self.pack_cs_fp16 = enabled;
+    }
+
+    #[cfg(any(test, standalone_blocks))]
+    pub fn pack_cs_fp16(&self) -> bool {
+        self.pack_cs_fp16
+    }
+
+    #[inline]
+    fn pack_cs_for_storage(&self, cs: Vec<u8>) -> Vec<u8> {
+        if self.pack_cs_fp16 && !cs.is_empty() && cs.len().is_multiple_of(4) {
+            pack_cs_f32_to_f16(&cs)
+        } else {
+            cs
+        }
+    }
+
+    #[inline]
+    fn unpack_cs_from_storage(&self, cs: &[u8]) -> Vec<u8> {
+        if self.pack_cs_fp16 && !cs.is_empty() && cs.len().is_multiple_of(2) {
+            unpack_cs_f16_to_f32(cs)
+        } else {
+            cs.to_vec()
+        }
+    }
+
+    #[inline]
+    fn is_valid_stored_cs(&self, cs: &[u8]) -> bool {
+        !cs.is_empty() && (!self.pack_cs_fp16 || cs.len().is_multiple_of(2))
     }
 
     /// Host-copy byte reserve carved out of `available_kv_budget_bytes` before sizing GPU `BlockPools`.
@@ -1106,6 +1227,7 @@ impl ServeBlockCache {
 
     pub fn with_spill_compat(store: SpillStore, full_attn_budget: Option<usize>, model_fingerprint: u64) -> Self {
         let mut cache = Self::new();
+        cache.pack_cs_fp16 = store.kvb() == crate::blocks::KVB_KV4;
         cache.spill_full_attn_budget = full_attn_budget.map_or(u64::MAX, |b| b as u64);
         cache.spill_model_fingerprint = model_fingerprint;
         cache.spill_store = Some(store);
@@ -1704,7 +1826,7 @@ impl ServeBlockCache {
         let sid = matched.start.expect("validated live start id");
         let (cs, entries) = {
             let st = self.starts.get(&sid).expect("validated live start exists");
-            (st.cs.clone(), st.entries.clone())
+            (self.unpack_cs_from_storage(&st.cs), st.entries.clone())
         };
         // Stage all new block-table bindings and EntryTree pins BEFORE releasing the lane's
         // prior bindings so any failure (such as table-capacity bounds or ref overflow) leaves
@@ -1875,7 +1997,7 @@ impl ServeBlockCache {
         }
         let (cs, entries) = {
             let st = self.starts.get(&sid).expect("checked start exists");
-            (st.cs.clone(), st.entries.clone())
+            (self.unpack_cs_from_storage(&st.cs), st.entries.clone())
         };
         for &(kind, bi, e) in &entries {
             tbl.fill(pools.of_mut(kind), bi, e.slot(), e.generation()).expect("install start-point block");
@@ -2235,7 +2357,7 @@ impl ServeBlockCache {
         let restore_began = Instant::now();
         let cs = match self.spill_store.as_mut()?.read_block(cs_key, Some(0)) {
             ReadOutcome::Hit(blk) => match blk.recurrent_state {
-                Some(cs) if !cs.is_empty() => cs,
+                Some(cs) if self.is_valid_stored_cs(&cs) => cs,
                 _ => {
                     self.stats.corrupt_fallbacks += 1;
                     self.remove_spilled_start(spill_id, true);
@@ -2663,7 +2785,7 @@ impl ServeBlockCache {
                 RestoreMsgPayload::Done { elapsed } => {
                     let pr = self.pending_restores.remove(&msg.lane).unwrap();
                     self.unpin_inflight_restore_keys(pr.spill_id, &pr.protected_keys);
-                    let ok_complete = pr.loaded_cs.as_ref().is_some_and(|c| !c.is_empty())
+                    let ok_complete = pr.loaded_cs.as_ref().is_some_and(|c| self.is_valid_stored_cs(c))
                         && pr.loaded_blocks == pr.reserved_slots.len();
                     if ok_complete {
                         let mut held = pr.held_reused;
@@ -3322,7 +3444,7 @@ impl ServeBlockCache {
                         check_host_budget = true;
                     }
                 } else {
-                    let cs = read_cs();
+                    let cs = self.pack_cs_for_storage(read_cs());
                     let mut entries = Vec::with_capacity(end / BLOCK + WINDOW / BLOCK);
                     for b in 0..(end / BLOCK) {
                         let bi = BlockIndex::new(b as u32);
@@ -5513,6 +5635,104 @@ mod tests {
             let cache = ServeBlockCache::with_spill_compat(store, None, 0xBBBB);
             assert_eq!(cache.spilled_start_count(), 0);
             assert_eq!(cache.spill_store().unwrap().entry_count(), 0);
+        }
+    }
+
+    #[test]
+    fn kv4_fp16_cs_packing_halves_ram_and_ssd_checkpoint_state_while_fp16_mode_is_bit_exact() {
+        use crate::blocks::KvMode;
+
+        const CS_FLOATS: usize = 958_464; // 3.66 MiB = 3,833,856 bytes
+        const CS_F32_BYTES: usize = CS_FLOATS * 4;
+        const CS_F16_BYTES: usize = CS_FLOATS * 2;
+
+        let mut raw_cs = Vec::with_capacity(CS_F32_BYTES);
+        for i in 0..CS_FLOATS {
+            let v = ((i as f32) * 0.001_37 - 400.0).sin() * 3.25;
+            raw_cs.extend_from_slice(&v.to_le_bytes());
+        }
+        let prompt: Vec<u32> = (0..=64u32).map(|i| 50_000 + i).collect();
+
+        // 1. Default FP16 mode: 3.66 MiB FP32 cs stays 100% bit-exact.
+        {
+            let mut pools = BlockPools::with_capacities(4, 4, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            assert!(!cache.pack_cs_fp16());
+            let mut tbl = BlockTable::new(4).unwrap();
+            let mut st = LaneBlockState { prompt_len: prompt.len(), ..Default::default() };
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, 0, 64, || raw_cs.clone());
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+            assert!(cache.retained_host_bytes() >= CS_F32_BYTES as u64);
+
+            let (matched_at, got_cs) = cache.match_and_bind(&mut pools, &mut tbl, &mut st, &prompt).unwrap();
+            assert_eq!(matched_at, 64);
+            assert_eq!(got_cs, raw_cs);
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+            cache.shutdown(&mut pools);
+            assert_zero_pool_leaks(&pools);
+        }
+
+        // 2. --kv4 mode with SpillStore: cs packs 3,833,856 B -> 1,916,928 B in RAM & SSD, and restores to 3,833,856 B.
+        let dir = ScratchDir::new("kv4-cs-fp16");
+        {
+            let mut pools = BlockPools::with_capacities_mode(4, 4, KvMode::Kv4).unwrap();
+            let store = SpillStore::open_with_mode(&dir.0, 64 * 1024 * 1024, KvMode::Kv4).unwrap();
+            let mut cache = ServeBlockCache::with_spill(store);
+            assert!(cache.pack_cs_fp16());
+
+            let mut tbl = BlockTable::new(4).unwrap();
+            let mut st = LaneBlockState { prompt_len: prompt.len(), ..Default::default() };
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, 0, 64, || raw_cs.clone());
+            let tip = *st.sealed.last().unwrap();
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+
+            // Host RAM checkpoint cs is halved (1,916,928 B instead of 3,833,856 B).
+            assert!(
+                cache.retained_host_bytes() < (CS_F16_BYTES + 4096) as u64,
+                "expected ~1.83 MiB host bytes, got {}",
+                cache.retained_host_bytes()
+            );
+
+            // In-RAM hit unpacks back to 3,833,856 B FP32 cleanly.
+            let (matched_ram, cs_ram) = cache.match_and_bind(&mut pools, &mut tbl, &mut st, &prompt).unwrap();
+            assert_eq!(matched_ram, 64);
+            assert_eq!(cs_ram.len(), CS_F32_BYTES);
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+
+            // Evict to SSD SpillStore, reopen, and restore: verifies SSD persisted 1.83 MiB cs + 528 KiB / 2,640 KiB KV4 blocks.
+            assert!(cache.evict_start(&mut pools, tip));
+            assert_eq!(cache.spilled_start_count(), 1);
+            let ssd_used = cache.spill_store().unwrap().used_bytes();
+            let expected_ssd = crate::blocks::KV4_FULL_STRIDE
+                + crate::blocks::KV4_WINDOW_STRIDE
+                + CS_F16_BYTES as u64
+                + 3 * (crate::spill::SPILL_HEADER_LEN as u64);
+            assert_eq!(ssd_used, expected_ssd);
+            cache.shutdown(&mut pools);
+            assert_zero_pool_leaks(&pools);
+        }
+
+        // Reopen --kv4 SpillStore and restore checkpoint into a fresh pool.
+        {
+            let mut pools = BlockPools::with_capacities_mode(4, 4, KvMode::Kv4).unwrap();
+            let store = SpillStore::open_with_mode(&dir.0, 64 * 1024 * 1024, KvMode::Kv4).unwrap();
+            let mut cache = ServeBlockCache::with_spill(store);
+            assert_eq!(cache.spilled_start_count(), 1);
+            let mut tbl = BlockTable::new(4).unwrap();
+            let mut st = LaneBlockState::default();
+            let (matched_ssd, cs_ssd) = cache.match_and_bind(&mut pools, &mut tbl, &mut st, &prompt).unwrap();
+            assert_eq!(matched_ssd, 64);
+            assert_eq!(cs_ssd.len(), CS_F32_BYTES);
+            for (&orig_b, &got_b) in raw_cs.as_chunks::<4>().0.iter().zip(cs_ssd.as_chunks::<4>().0) {
+                let orig = f32::from_le_bytes(orig_b);
+                let got = f32::from_le_bytes(got_b);
+                assert!((orig - got).abs() <= 2.5e-3, "orig={orig} got={got}");
+            }
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+            cache.shutdown(&mut pools);
+            assert_zero_pool_leaks(&pools);
         }
     }
 }

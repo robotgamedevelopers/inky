@@ -132,7 +132,9 @@ pub struct PreparedModel {
 }
 
 impl PreparedModel {
-    pub fn into_engine(mut self, kv8: bool, chunk: usize) -> io::Result<Engine> {
+    pub fn into_engine_mode(mut self, mode: crate::blocks::KvMode, chunk: usize) -> io::Result<Engine> {
+        let kv8 = mode == crate::blocks::KvMode::Kv8;
+        let kv4 = mode == crate::blocks::KvMode::Kv4;
         let (chip, mem) = crate::tuning::this_machine();
         let tuning = crate::tuning::select(&chip, mem);
         let disable_mpp = DISABLE_MPP.load(std::sync::atomic::Ordering::Relaxed)
@@ -140,21 +142,38 @@ impl PreparedModel {
             || std::env::var("INK_NO_TENSOR").is_ok()
             || !tuning.use_mpp;
         let use_mpp = !disable_mpp;
+        self.pb.data.extend(std::iter::repeat_n(0u8, 128 * NREL * 4)); // k_attn_h reads up to 95 rows past a relative-bias table
+        let k_dc_rot_off = if kv4 {
+            let align = (256 - (self.pb.data.len() % 256)) % 256;
+            self.pb.data.extend(std::iter::repeat_n(0u8, align));
+            let off = u32::try_from(self.pb.data.len()).expect("PB k_dc_rot_off fits u32");
+            self.pb.data.extend(std::iter::repeat_n(0u8, N_SLOT * NKV * HD * 2));
+            off
+        } else {
+            0
+        };
+        let kv_header = if kv4 {
+            format!("#define KV4 1\n#define KV4_DC_OFF {k_dc_rot_off}u\n")
+        } else if kv8 {
+            "#define KV8 1\n".to_string()
+        } else {
+            String::new()
+        };
         let src = format!(
             "{}{}{}\n{}\n{}",
-            if kv8 { "#define KV8 1\n" } else { "" },
+            kv_header,
             if !use_mpp { "#define NO_MPP 1\n" } else { "" },
             include_str!("../kernels.metal"),
             include_str!("../prefill.metal"),
             include_str!("../bench_kernels.metal")
         );
-        let kvb = if kv8 { 1 } else { 2 };
+        let kvb = mode.kvb_tag() as usize;
+        let kv_row_bytes = mode.row_bytes() as usize;
         let gpu = Gpu::new_with_lang(&src, if use_mpp { KERNELS } else { KERNELS_NON_MPP }, use_mpp);
         if self.g.map_len() > gpu.dev.maxBufferLength() {
             return Err(invalid_model("GGUF exceeds the Metal buffer size limit"));
         }
         let w = gpu.buffer_nocopy(self.g.ptr(), self.g.map_len());
-        self.pb.data.extend(std::iter::repeat_n(0u8, 128 * NREL * 4)); // k_attn_h reads up to 95 rows past a relative-bias table
         let pbuf = gpu.buffer_with(&self.pb.data);
 
         let max_split = super::split_scratch_slots(self.max_ctx);
@@ -170,7 +189,7 @@ impl PreparedModel {
             self.t0.elapsed()
         );
         // KV_CAP0 positions is one block. Further slots come from `BlockPool::grow`.
-        let block_pool = std::cell::RefCell::new(crate::blocks::BlockPools::gpu(&gpu.dev, 1, 1, kvb as u32));
+        let block_pool = std::cell::RefCell::new(crate::blocks::BlockPools::gpu_mode(&gpu.dev, 1, 1, mode));
         let blocked_slab = Rc::new(RefCell::new(BlockedSlab::new(self.max_ctx.div_ceil(crate::blocks::BLOCK))));
         let mut eng = Engine {
             eps: self.eps, log_alpha: self.log_alpha, log_floor: self.log_floor,
@@ -179,7 +198,8 @@ impl PreparedModel {
             slot_kind: self.slot_kind, qcap: RefCell::new(None), ctr, layers: self.layers, loops: self.loops,
             tok_embd: self.tok_embd, tok_norm: self.tok_norm, output: self.output,
             output_norm: self.output_norm, output_res_query: self.output_res_query,
-            ar, abase: Cell::new(0), dstart: Cell::new(0), kv8, kvb, ba: Default::default(), chunk,
+            ar, abase: Cell::new(0), dstart: Cell::new(0), kv8, kv4, kvb, kv_row_bytes, k_dc_rot_off,
+            ba: Default::default(), chunk,
             use_mpp,
             kv_window_pct: tuning.kv_window_pct,
             decode_splits: tuning.decode_splits,
@@ -212,6 +232,7 @@ impl PreparedModel {
             eng.hgemm = false;
         }
         if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
+        if eng.kv4 { eng.calibrate_kv4_dc_mean(); }
         Ok(eng)
     }
 }
@@ -355,14 +376,20 @@ impl Engine {
             eprintln!("[inky] {err}");
             std::process::exit(2);
         });
-        Self::load_with(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed), chunk)
+        let kv8 = KV8.load(std::sync::atomic::Ordering::Relaxed);
+        let kv4 = KV4.load(std::sync::atomic::Ordering::Relaxed);
+        let mode = crate::blocks::KvMode::from_flags(kv8, kv4).unwrap_or_else(|_| {
+            eprintln!("[inky] --kv4 cannot be combined with --kv8");
+            std::process::exit(2);
+        });
+        Self::load_with_mode(path, max_ctx, mode, chunk)
             .unwrap_or_else(|err| {
                 eprintln!("[inky] could not load {path}: {err}");
                 std::process::exit(1);
             })
     }
-    /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
-    fn load_with(path: &str, max_ctx: usize, kv8: bool, chunk: usize) -> io::Result<Engine> {
-        Self::prepare_model(path, max_ctx)?.into_engine(kv8, chunk)
+    /// Load engine with explicit [`crate::blocks::KvMode`] (`Fp16`, `Kv8`, or `Kv4`).
+    pub fn load_with_mode(path: &str, max_ctx: usize, mode: crate::blocks::KvMode, chunk: usize) -> io::Result<Engine> {
+        Self::prepare_model(path, max_ctx)?.into_engine_mode(mode, chunk)
     }
 }

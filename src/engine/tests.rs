@@ -1171,12 +1171,20 @@ fn metal_shader_declarations_and_compiler_validation() {
             &dec_src,
         )
         .unwrap_or_else(|e| panic!("{e}"));
+        let kv4_full_src = format!("#define KV4 1\n#define KV4_DC_OFF 256u\n{full_src}");
+        compile_in_mem(MTLLanguageVersion::Version4_0, &kv4_full_src, true)
+            .unwrap_or_else(|e| panic!("Metal 4.0 KV4 compile failed:\n{e}"));
 
         // Verify the non-MPP Metal 3.2 shader path (`#define NO_MPP 1`, used on Apple M3 Ultra and `--no-mpp`)
         // compiles cleanly and exposes every kernel in `KERNELS_NON_MPP`.
         let non_mpp_src = format!("#define NO_MPP 1\n{full_src}");
         let non_mpp_kv8_src = format!("#define KV8 1\n#define NO_MPP 1\n{full_src}");
-        for (variant, src) in [("fp16", non_mpp_src.as_str()), ("kv8", non_mpp_kv8_src.as_str())] {
+        let non_mpp_kv4_src = format!("#define KV4 1\n#define KV4_DC_OFF 256u\n#define NO_MPP 1\n{full_src}");
+        for (variant, src) in [
+            ("fp16", non_mpp_src.as_str()),
+            ("kv8", non_mpp_kv8_src.as_str()),
+            ("kv4", non_mpp_kv4_src.as_str()),
+        ] {
             let opts = MTLCompileOptions::new();
             opts.setMathMode(MTLMathMode::Fast);
             opts.setLanguageVersion(MTLLanguageVersion::Version3_2);
@@ -3410,6 +3418,95 @@ fn paged_verify_kv_snapshot_and_restore_covers_all_48_loop_passes() {
                     "slot {slot_idx} (kind={kind:?}, pass={pass_idx}, plane={plane:?}, head={h}) was not restored"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn kv4_pool_sizing_barena_alignment_and_cpu_paged_kv_undo_roundtrip() {
+    use crate::blocks::{
+        metal_in_slot_byte_offset_mode, BlockIndex, BlockKind, BlockPools, BlockTable,
+        Kv, KvMode, KVB_KV4, KV4_FULL_STRIDE, KV4_ROW_BYTES, KV4_WINDOW_STRIDE,
+    };
+
+    // 1. BlockPool capacity scaling: 4 GiB KV budget yields ~3.88x more blocks than FP16 and ~1.94x more than Kv8.
+    let budget = 4u64 << 30;
+    let max_slab = 16u64 << 30;
+    let (w16, f16_cnt) =
+        Engine::checked_serve_block_pool_counts_for_mode(budget, KvMode::Fp16, 512, 32768, 4, max_slab, 15).unwrap();
+    let (w8, f8_cnt) =
+        Engine::checked_serve_block_pool_counts_for_mode(budget, KvMode::Kv8, 512, 32768, 4, max_slab, 15).unwrap();
+    let (w4, f4_cnt) =
+        Engine::checked_serve_block_pool_counts_for_mode(budget, KvMode::Kv4, 512, 32768, 4, max_slab, 15).unwrap();
+    assert!(
+        w4 >= w8 && w8 >= w16 && f4_cnt * 100 >= f16_cnt * 380 && (w4 + f4_cnt) * 100 >= (w16 + f16_cnt) * 380,
+        "w4={w4} w16={w16} f4={f4_cnt} f16={f16_cnt}"
+    );
+    assert!(
+        f4_cnt * 100 >= f8_cnt * 190 && (w4 + f4_cnt) * 100 >= (w8 + f8_cnt) * 190,
+        "w4={w4} w8={w8} f4={f4_cnt} f8={f8_cnt}"
+    );
+    assert_eq!(KvMode::Kv4.stride_bytes(BlockKind::Full), KV4_FULL_STRIDE);
+    assert_eq!(KvMode::Kv4.stride_bytes(BlockKind::Window), KV4_WINDOW_STRIDE);
+
+    // 2. BArena KV4 scratch alignment (`b.sk * 4` and `b.sv * 4` must be exact multiples of 66-byte `kv4_row`).
+    let b8 = BArena::new(0, 4096, true, 1, N_VOCAB_PAD);
+    let b4 = BArena::new(0, 4096, true, KVB_KV4 as usize, N_VOCAB_PAD);
+    assert_eq!((b4.sk as u64 * 4) % KV4_ROW_BYTES, 0);
+    assert_eq!((b4.sv as u64 * 4) % KV4_ROW_BYTES, 0);
+    assert!(b4.perm < b8.perm, "KV4 BArena must use strictly fewer floats than KV8");
+    let [start, count] = prefill_scratch_zero_range(&b4);
+    assert_eq!(start, b4.sk);
+    assert_eq!(start + count, b4.lg);
+
+    // 3. CPU-backed `BlockPools` table fill + 48-pass disjoint layout verification at `KVB_KV4 = 66`.
+    let mut pools = BlockPools::with_capacities_mode(1, 1, KvMode::Kv4).unwrap();
+    let mut tbl = BlockTable::new(1).unwrap();
+    let (win_slot, _) = pools.window.take_free().unwrap();
+    let (full_slot, _) = pools.full.take_free().unwrap();
+    let win_gen = pools.window.record(win_slot).unwrap().generation();
+    let full_gen = pools.full.record(full_slot).unwrap().generation();
+    tbl.fill(&mut pools.window, BlockIndex::new(0), win_slot, win_gen).unwrap();
+    tbl.fill(&mut pools.full, BlockIndex::new(0), full_slot, full_gen).unwrap();
+
+    // Verify all 48 passes' 66-byte rows inside Full/Window blocks are disjoint and fit inside stride.
+    let loop_n = LOOP_END - LOOP_START;
+    let mut slot_kind = Vec::with_capacity(N_SLOT);
+    let (mut swa_i, mut full_i) = (0usize, 0usize);
+    for ip in 0..N_SLOT {
+        let phys = if ip < N_PHYS { ip } else { LOOP_START + (ip - N_PHYS) % loop_n };
+        let swa = !(phys + 1).is_multiple_of(BLOCK);
+        if swa {
+            slot_kind.push((true, swa_i));
+            swa_i += 1;
+        } else {
+            slot_kind.push((false, full_i));
+            full_i += 1;
+        }
+    }
+    let mut full_ranges = Vec::new();
+    let mut win_ranges = Vec::new();
+    for &(swa, pass_idx) in &slot_kind {
+        let kind = if swa { BlockKind::Window } else { BlockKind::Full };
+        let stride = KvMode::Kv4.stride_bytes(kind);
+        for plane in [Kv::Key, Kv::Value] {
+            for h in 0..NKV as u32 {
+                for pos in [0u32, 7, 63] {
+                    let off = metal_in_slot_byte_offset_mode(kind, KvMode::Kv4, pass_idx as u32, plane, h, pos).unwrap();
+                    assert!(off + KV4_ROW_BYTES <= stride);
+                    if swa {
+                        win_ranges.push((off, off + KV4_ROW_BYTES));
+                    } else {
+                        full_ranges.push((off, off + KV4_ROW_BYTES));
+                    }
+                }
+            }
+        }
+    }
+    for ranges in [&mut full_ranges, &mut win_ranges] {
+        ranges.sort_unstable();
+        for w in ranges.windows(2) {
+            assert!(w[0].1 <= w[1].0, "overlapping KV4 rows: {:?} vs {:?}", w[0], w[1]);
         }
     }
 }
