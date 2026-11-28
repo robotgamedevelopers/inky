@@ -4246,6 +4246,34 @@ impl Engine {
     }
 
     /// micro-benchmark a MoE-down variant over all layers' down experts (random-ish expert picks)
+    /// dev: weight-read rate (GB/s, best of 7 GPU timings after a warm-up) of the decode tensor GEMM at `t` tokens
+    /// (`k_gemm_dec_sg8` above 64) over every layer's wk, wv and wo, as a decode step dispatches them.
+    pub fn kbench_dec(&self, t: usize) -> f64 {
+        self.ensure_batch(t.max(self.chunk));
+        let b = self.ba.get();
+        let mut best = 0.0f64;
+        for rep in 0..8 {
+            let cb = self.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.bind_eng(&e);
+            let mut bytes = 0usize;
+            for l in &self.layers {
+                let segs = [Engine::hseg(&l.wk, b.xh[0], b.k), Engine::hseg(&l.wv, b.xh[0], b.v)];
+                self.gemm_h_dec(&e, C_QKV, &segs, t, true);
+                self.gemm_h_dec(&e, C_WO, &[Engine::hseg(&l.wo, b.agh, b.wo_y)], t, true);
+                bytes += [&l.wk, &l.wv, &l.wo].iter().map(|w| w.rows as usize * w.row_bytes as usize).sum::<usize>();
+            }
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            Self::assert_cmd_ok(&cb, "kbench_dec");
+            if rep > 0 {
+                best = best.max(bytes as f64 / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e9);
+            }
+        }
+        best
+    }
+
     pub fn kbench_down(&self, name: &str, rows_per_tg: usize, tg_threads: usize, only_type: u32) -> f64 {
         let ar = self.ar;
         let cs_scratch = self.gpu.buffer(CS_STRIDE_BYTES);
