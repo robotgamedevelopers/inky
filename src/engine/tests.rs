@@ -5328,3 +5328,18 @@ fn kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5() {
         assert_eq!(h_spill, hash_1k, "SSD-restored KV4 --sparse-topk 4 must match pre-spill FP32 logits bit-for-bit");
     }
 }
+
+/// specs/ChunkedCommit.tla OkImpliesAllDone: a chunked decode step is good only if every chunk completed. The
+/// caller's buffer still completes after an earlier chunk faults, so judging by it alone (Bug = "lastonly") is the bug.
+#[test]
+fn chunk_statuses_fail_the_step_on_any_chunk_that_did_not_complete() {
+    use objc2_metal::MTLCommandBufferStatus as S;
+    let run = |v: Vec<(S, Option<String>)>| chunk_statuses(v.into_iter());
+    assert_eq!(run(vec![]), Ok(()));
+    assert_eq!(run(vec![(S::Completed, None); 3]), Ok(()));
+    let err = run(vec![(S::Completed, None), (S::Error, Some("page fault".into())), (S::Completed, None)]).unwrap_err();
+    assert!(err.contains("chunk 2 of 3") && err.contains("page fault"), "{err}");
+    for s in [S::NotEnqueued, S::Enqueued, S::Committed, S::Scheduled, S::Error] {
+        assert!(run(vec![(S::Completed, None), (s, None)]).is_err(), "{s:?} must fail the step");
+    }
+}

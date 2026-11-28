@@ -7003,7 +7003,7 @@ impl Engine {
         let mut layers_done = 0usize;
         let mut flush = |e: &mut Enc, seg_cb: &mut CmdBuf| {
             layers_done += 1;
-            if chunk == 0 || layers_done % chunk != 0 {
+            if chunk == 0 || !layers_done.is_multiple_of(chunk) {
                 return;
             }
             let next = self.gpu.cmd();

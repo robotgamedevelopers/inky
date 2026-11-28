@@ -368,10 +368,10 @@ pub(crate) fn topk_reference(row: &[f32]) -> (bool, Vec<(f32, u32)>) {
 pub fn decode_topk_row(row: &[u32]) -> (bool, Vec<(f32, u32)>) {
     assert!(row.len() > 2 * TOPK_CAND, "top-k row has {} words", row.len());
     let mut out = Vec::with_capacity(TOPK_CAND);
-    for e in row[1..1 + 2 * TOPK_CAND].chunks_exact(2) {
-        if e[0] == 0 { break; }
-        let bits = if e[0] & 0x8000_0000 != 0 { e[0] ^ 0x8000_0000 } else { !e[0] };
-        out.push((f32::from_bits(bits), e[1]));
+    for &[key, id] in row[1..1 + 2 * TOPK_CAND].as_chunks::<2>().0 {
+        if key == 0 { break; }
+        let bits = if key & 0x8000_0000 != 0 { key ^ 0x8000_0000 } else { !key };
+        out.push((f32::from_bits(bits), id));
     }
     (row[0] != 0, out)
 }
