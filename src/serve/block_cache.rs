@@ -4,7 +4,7 @@
 //! - Exact LRU eviction of retained start points on pool pressure (never grows or panics)
 //! - Pool-pressure admission guard keeping GPU memory bounded inside Metal working set
 
-use crate::blockbook::{EVERY, PROMPT};
+use crate::blockbook::{EVERY, HEAD, PROMPT};
 use crate::blocks::{BlockEntry, BlockIndex, BlockKind, BlockPools, BlockTable, Slot, BLOCK, WINDOW};
 use crate::engine::EXT;
 use crate::prefix::{BlockHandles, EntryTree, PrefixTree, SealedId};
@@ -100,6 +100,8 @@ pub struct LaneBlockState {
     pub sealed: Vec<SealedId>,
     pub prompt_len: usize,
     pub written: usize,
+    /// This lane's deepest decode-written start point (`HEAD`), replaced as the reply grows.
+    pub head: Option<SealedId>,
 }
 
 struct RetainedStart {
@@ -1039,6 +1041,7 @@ pub struct ServeBlockCache {
     spill_write_timeout: Duration,
     spill_full_attn_budget: u64,
     spill_model_fingerprint: u64,
+    seal_reply: bool,
 }
 
 impl Default for ServeBlockCache {
@@ -1074,6 +1077,7 @@ impl ServeBlockCache {
             spill_write_timeout: DEFAULT_SPILL_WRITE_TIMEOUT,
             spill_full_attn_budget: u64::MAX,
             spill_model_fingerprint: 0,
+            seal_reply: false,
         }
     }
 
@@ -3253,47 +3257,7 @@ impl ServeBlockCache {
                 }
             }
             if block_len == BLOCK as u32 {
-                self.stats.blocks_sealed += 1;
-                if b == 0 || state.sealed.len() == b {
-                    let parent = if b == 0 { None } else { state.sealed.get(b - 1).copied() };
-                    let blk_toks = &toks[b * BLOCK..(b + 1) * BLOCK];
-                    let handles = BlockHandles::new(full_e, Some(win_e));
-                    let id = self
-                        .tree
-                        .insert_in_namespace(state.namespace, parent, b * BLOCK, blk_toks, handles)
-                        .expect("insert sealed block into EntryTree");
-                    let canon = self.tree.handle(id).expect("inserted handle");
-                    let canon_f = canon.full();
-                    let canon_w = canon.window();
-                    let mut best_f = full_e;
-                    let mut best_w = win_e;
-                    if canon_f != full_e && entry_is_live_sealed(pools, BlockKind::Full, canon_f) {
-                        tbl.fill(&mut pools.full, bi, canon_f.slot(), canon_f.generation())
-                            .expect("share canonical full block");
-                        best_f = canon_f;
-                        self.stats.shared_dedups += 1;
-                    }
-                    if let Some(canon_w) =
-                        canon_w.filter(|&w| w != win_e && entry_is_live_sealed(pools, BlockKind::Window, w))
-                    {
-                        tbl.fill(&mut pools.window, bi, canon_w.slot(), canon_w.generation())
-                            .expect("share canonical window block");
-                        best_w = canon_w;
-                    }
-                    if best_f != canon_f || Some(best_w) != canon_w {
-                        let _ = self.tree.set_handle(id, BlockHandles::new(best_f, Some(best_w)));
-                    }
-                    self.tree.pin(id).expect("pin newly sealed block");
-                    if state.sealed.len() == b {
-                        state.sealed.push(id);
-                    } else {
-                        let old = state.sealed[b];
-                        if old != id {
-                            self.tree.unpin(old);
-                        }
-                        state.sealed[b] = id;
-                    }
-                }
+                self.seal_block(pools, tbl, state, toks, b, full_e, win_e);
             }
         }
         // Retain start points on 64-token boundaries for `EVERY` and `PROMPT` checkpoints.
@@ -3307,81 +3271,197 @@ impl ServeBlockCache {
                 reasons |= EVERY;
             }
             if reasons != 0 {
-                let tip = *state.sealed.last().unwrap();
-                self.tick += 1;
-                let now = self.tick;
-                let spill_enabled = self.spill_store.is_some();
-                let mut check_host_budget = false;
-                if let Some(existing) = self.starts.get_mut(&tip) {
-                    existing.reasons |= reasons;
-                    existing.last_used_tick = now;
-                    if spill_enabled && existing.toks.is_empty() {
-                        let added = (end as u64).saturating_mul(4);
-                        existing.toks = toks[..end].to_vec();
-                        self.retained_host_bytes = self.retained_host_bytes.saturating_add(added);
-                        check_host_budget = true;
-                    }
-                } else {
-                    let cs = read_cs();
-                    let mut entries = Vec::with_capacity(end / BLOCK + WINDOW / BLOCK);
-                    for b in 0..(end / BLOCK) {
-                        let bi = BlockIndex::new(b as u32);
-                        let fe = tbl.get(BlockKind::Full, bi).unwrap().expect("start point full block");
-                        entries.push((BlockKind::Full, bi, fe));
-                    }
-                    let win_lo = end.saturating_sub(WINDOW) / BLOCK;
-                    for b in win_lo..(end / BLOCK) {
-                        let bi = BlockIndex::new(b as u32);
-                        let we = tbl.get(BlockKind::Window, bi).unwrap().expect("start point window block");
-                        entries.push((BlockKind::Window, bi, we));
-                    }
-                    for &(kind, _, e) in &entries {
-                        pools.of_mut(kind).record_mut(e.slot()).unwrap().add_ref().expect("retain start point ref");
-                        self.inc_start_slot_ref(kind, e.slot()); // MUTANT_ANCHOR_START_SLOT_REF
-                    }
-                    self.tree.retain_start(tip).expect("retain start in EntryTree");
-                    let st = RetainedStart {
-                        namespace: state.namespace,
-                        pos: end,
-                        cs,
-                        reasons,
-                        entries,
-                        toks: if spill_enabled { toks[..end].to_vec() } else { Vec::new() },
-                        last_used_tick: now,
-                    };
-                    self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
-                    self.starts.insert(tip, st);
-                    self.stats.start_points_saved += 1;
-                    check_host_budget = true;
-                }
-                if check_host_budget {
-                    self.enforce_retained_host_budget(pools, Some(tip));
-                }
+                self.keep_start(pools, tbl, state, toks, end, reasons, read_cs);
             }
         }
         self.prune_expired_window(pools, tbl, p0, end);
     }
 
-    /// Post-decode bookkeeping: update unsealed block length (never sealed into `EntryTree`)
-    /// and prune expired sliding-window blocks.
-    pub fn finish_decode_span(
+    /// Insert complete block `b` (already sealed in the pools) into `EntryTree` when every earlier
+    /// block of the lane is in the tree, sharing a live canonical copy of the same tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn seal_block(
         &mut self,
         pools: &mut BlockPools,
         tbl: &mut BlockTable,
         state: &mut LaneBlockState,
-        pos: usize,
+        toks: &[u32],
+        b: usize,
+        full_e: BlockEntry,
+        win_e: BlockEntry,
     ) {
+        self.stats.blocks_sealed += 1;
+        if b != 0 && state.sealed.len() != b {
+            return;
+        }
+        let bi = BlockIndex::new(b as u32);
+        let parent = if b == 0 { None } else { state.sealed.get(b - 1).copied() };
+        let blk_toks = &toks[b * BLOCK..(b + 1) * BLOCK];
+        let handles = BlockHandles::new(full_e, Some(win_e));
+        let id = self
+            .tree
+            .insert_in_namespace(state.namespace, parent, b * BLOCK, blk_toks, handles)
+            .expect("insert sealed block into EntryTree");
+        let canon = self.tree.handle(id).expect("inserted handle");
+        let canon_f = canon.full();
+        let canon_w = canon.window();
+        let mut best_f = full_e;
+        let mut best_w = win_e;
+        if canon_f != full_e && entry_is_live_sealed(pools, BlockKind::Full, canon_f) {
+            tbl.fill(&mut pools.full, bi, canon_f.slot(), canon_f.generation()).expect("share canonical full block");
+            best_f = canon_f;
+            self.stats.shared_dedups += 1;
+        }
+        if let Some(canon_w) = canon_w.filter(|&w| w != win_e && entry_is_live_sealed(pools, BlockKind::Window, w)) {
+            tbl.fill(&mut pools.window, bi, canon_w.slot(), canon_w.generation())
+                .expect("share canonical window block");
+            best_w = canon_w;
+        }
+        if best_f != canon_f || Some(best_w) != canon_w {
+            let _ = self.tree.set_handle(id, BlockHandles::new(best_f, Some(best_w)));
+        }
+        self.tree.pin(id).expect("pin newly sealed block");
+        if state.sealed.len() == b {
+            state.sealed.push(id);
+        } else {
+            let old = state.sealed[b];
+            if old != id {
+                self.tree.unpin(old);
+            }
+            state.sealed[b] = id;
+        }
+    }
+
+    /// Keep (or refresh) the start point at the lane's sealed tip `end`, which must be a block
+    /// boundary with every block below it in the tree. `read_cs` runs only for a new start.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_start<F>(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &BlockTable,
+        state: &LaneBlockState,
+        toks: &[u32],
+        end: usize,
+        reasons: u8,
+        read_cs: F,
+    ) -> SealedId
+    where
+        F: FnOnce() -> Vec<u8>,
+    {
+        let tip = *state.sealed.last().unwrap();
+        self.tick += 1;
+        let now = self.tick;
+        let spill_enabled = self.spill_store.is_some();
+        let mut check_host_budget = false;
+        if let Some(existing) = self.starts.get_mut(&tip) {
+            existing.reasons |= reasons;
+            existing.last_used_tick = now;
+            if spill_enabled && existing.toks.is_empty() {
+                let added = (end as u64).saturating_mul(4);
+                existing.toks = toks[..end].to_vec();
+                self.retained_host_bytes = self.retained_host_bytes.saturating_add(added);
+                check_host_budget = true;
+            }
+        } else {
+            let cs = read_cs();
+            let mut entries = Vec::with_capacity(end / BLOCK + WINDOW / BLOCK);
+            for b in 0..(end / BLOCK) {
+                let bi = BlockIndex::new(b as u32);
+                let fe = tbl.get(BlockKind::Full, bi).unwrap().expect("start point full block");
+                entries.push((BlockKind::Full, bi, fe));
+            }
+            let win_lo = end.saturating_sub(WINDOW) / BLOCK;
+            for b in win_lo..(end / BLOCK) {
+                let bi = BlockIndex::new(b as u32);
+                let we = tbl.get(BlockKind::Window, bi).unwrap().expect("start point window block");
+                entries.push((BlockKind::Window, bi, we));
+            }
+            for &(kind, _, e) in &entries {
+                pools.of_mut(kind).record_mut(e.slot()).unwrap().add_ref().expect("retain start point ref");
+                self.inc_start_slot_ref(kind, e.slot()); // MUTANT_ANCHOR_START_SLOT_REF
+            }
+            self.tree.retain_start(tip).expect("retain start in EntryTree");
+            let st = RetainedStart {
+                namespace: state.namespace,
+                pos: end,
+                cs,
+                reasons,
+                entries,
+                toks: if spill_enabled { toks[..end].to_vec() } else { Vec::new() },
+                last_used_tick: now,
+            };
+            self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
+            self.starts.insert(tip, st);
+            self.stats.start_points_saved += 1;
+            check_host_budget = true;
+        }
+        if check_host_budget {
+            self.enforce_retained_host_budget(pools, Some(tip));
+        }
+        tip
+    }
+
+    /// Seal decode-written reply blocks (t-later-seal-reply-kv) only where decode writes the same
+    /// K/V and convolution bits as prefill: `Engine::decode_kv_matches_prefill`. Off by default.
+    /// Modelled by `DecodeExact` in specs/CacheScheduler.tla and bound by specs/ServeCacheTrace.tla.
+    pub fn set_seal_reply(&mut self, on: bool) {
+        self.seal_reply = on;
+    }
+
+    /// Post-decode bookkeeping: update the block length and prune expired sliding-window blocks.
+    /// `toks` is the lane's fed history (prompt, then the generated tokens fed back) through `pos`.
+    /// With `set_seal_reply(true)`, a step that completes a block seals it into `EntryTree` and keeps
+    /// a `HEAD` start point there (state read by `read_cs`, the lane's state at the end of this step).
+    /// Each lane keeps one head: a deeper one replaces it, so a long reply never floods the
+    /// retained-start budget that shared prompt starts live in. Without the gate, decode-written
+    /// blocks stay private to the lane (docs/DESIGN.md, Decision 4).
+    pub fn finish_decode_span<F>(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &mut BlockTable,
+        state: &mut LaneBlockState,
+        toks: &[u32],
+        pos: usize,
+        read_cs: F,
+    ) where
+        F: FnOnce() -> Vec<u8>,
+    {
         let end = pos + 1;
         state.written = end;
         let b = pos / BLOCK;
         let bi = BlockIndex::new(b as u32);
         let block_len = (end - b * BLOCK).min(BLOCK) as u32;
+        let seal = self.seal_reply && block_len == BLOCK as u32;
         for kind in KINDS {
             let e = tbl.get(kind, bi).unwrap().expect("decode block entry");
-            // Decode-written blocks stay private to the lane and are never sealed into EntryTree.
-            pools.of_mut(kind).record_mut(e.slot()).unwrap().set_length(block_len).expect("set decode length");
+            let rec = pools.of_mut(kind).record_mut(e.slot()).unwrap();
+            rec.set_length(block_len).expect("set decode length");
+            if seal {
+                rec.seal();
+            }
+        }
+        if seal {
+            let full_e = tbl.get(BlockKind::Full, bi).unwrap().expect("full entry");
+            let win_e = tbl.get(BlockKind::Window, bi).unwrap().expect("window entry");
+            self.seal_block(pools, tbl, state, toks, b, full_e, win_e);
+            if state.sealed.len() == end / BLOCK {
+                let tip = self.keep_start(pools, tbl, state, toks, end, HEAD, read_cs);
+                if let Some(old) = state.head.replace(tip).filter(|&old| old != tip) {
+                    self.drop_head(pools, old);
+                }
+            }
         }
         self.prune_expired_window(pools, tbl, pos, end);
+    }
+
+    /// Take `HEAD` off a lane's superseded reply start; with no other reason left, drop it without
+    /// spilling (the deeper head covers the same history).
+    fn drop_head(&mut self, pools: &mut BlockPools, sid: SealedId) {
+        let Some(st) = self.starts.get_mut(&sid) else { return };
+        st.reasons &= !HEAD;
+        if st.reasons == 0 {
+            self.evict_start_inner(pools, sid, false, None);
+        }
     }
 
     /// Post-verify bookkeeping after `Engine::rollback_verify(..., n_keep)`:
@@ -3443,6 +3523,7 @@ impl ServeBlockCache {
         state.namespace = 0;
         state.prompt_len = 0;
         state.written = 0;
+        state.head = None;
         self.stats.lanes_released += 1;
     }
 
