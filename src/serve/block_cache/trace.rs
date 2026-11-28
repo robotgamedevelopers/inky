@@ -52,6 +52,8 @@ struct Trace {
     tables: [BlockTable; 2],
     lanes: [Lane; 2],
     rows: Vec<String>,
+    /// Ghost: heads of released lanes, which a next turn may rely on (not read from the cache).
+    claims: HashSet<SealedId>,
 }
 
 impl Trace {
@@ -66,6 +68,7 @@ impl Trace {
             tables: std::array::from_fn(|_| BlockTable::new(TABLE_BLOCKS).unwrap()),
             lanes: std::array::from_fn(|_| Lane::default()),
             rows: Vec::new(),
+            claims: Default::default(),
         }
     }
 
@@ -122,8 +125,9 @@ impl Trace {
                     .map(|&(_, index, entry)| entry_row(index, entry))),
             ])
         }));
+        let claims = set(self.claims.iter().map(|&id| id_number(id).to_string()));
         self.rows.push(format!(
-            "[op |-> \"{op}\", lane |-> {}, arg |-> {arg}, cs |-> {cs}, pools |-> {pools}, lanes |-> {lanes}, tree |-> {tree}, starts |-> {starts}]",
+            "[op |-> \"{op}\", lane |-> {}, arg |-> {arg}, cs |-> {cs}, pools |-> {pools}, lanes |-> {lanes}, tree |-> {tree}, starts |-> {starts}, claims |-> {claims}]",
             lane + 1,
         ));
     }
@@ -188,6 +192,7 @@ impl Trace {
 
     fn release(&mut self, i: usize) {
         let lane = &mut self.lanes[i];
+        self.claims.extend(lane.state.head);
         self.cache
             .release_lane(&mut self.pools, &mut self.tables[i], &mut lane.state);
         lane.prompt.clear();
@@ -195,6 +200,7 @@ impl Trace {
     }
 
     fn evict(&mut self, id: SealedId) {
+        self.claims.remove(&id);
         assert!(self.cache.evict_start(&mut self.pools, id));
         self.row("evict", 0, id_number(id), 0);
     }
@@ -256,6 +262,26 @@ pub(crate) fn generate(path: &std::path::Path) {
     t.bind(1, &long, 62);
     t.release(1);
     t.evict(every); // Final eviction prunes the surviving ancestor chain.
+
+    // Two lanes decode the same reply and share a head at 128 (Emma Gemini's cold review, 2).
+    // Lane 1 stops at 130 and is released: its next turn relies on that head. Lane 0 goes on to
+    // 192 and must not drop a head another lane, or a finished turn, still holds.
+    t.bind(0, &[900], 10);
+    t.prefill(0, 64);
+    t.prefill(0, 74);
+    while t.lanes[0].state.written < 128 {
+        t.decode(0);
+    }
+    t.bind(1, &[900], 10);
+    t.prefill(1, 74);
+    while t.lanes[1].state.written < 130 {
+        t.decode(1);
+    }
+    t.release(1);
+    while t.lanes[0].state.written < 192 {
+        t.decode(0);
+    }
+    t.release(0);
 
     let mut out = String::from("---- MODULE ServeCacheTraceData ----\nTrace == <<\n");
     writeln!(out, "{}\n>>\n====", t.rows.join(",\n")).unwrap();

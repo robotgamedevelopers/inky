@@ -102,6 +102,9 @@ pub struct LaneBlockState {
     pub written: usize,
     /// This lane's deepest decode-written start point (`HEAD`), replaced as the reply grows.
     pub head: Option<SealedId>,
+    /// Decode-written blocks of this lane stay private even with `set_seal_reply(true)`: LoopCD lanes,
+    /// whose guided steps crosspath does not cover, and whose last prompt token is a decode step.
+    pub decode_private: bool,
 }
 
 struct RetainedStart {
@@ -3971,6 +3974,62 @@ mod tests {
         assert_eq!(turn(false), (64, fake_cs(1), 1), "gate off: decode blocks stay private");
     }
 
+    /// Findings from Emma Gemini's cold review (3): a LoopCD lane whose prompt ends on a block
+    /// boundary feeds its last prompt token through a decode step. With the gate on, its
+    /// decode-written blocks must stay private, and the prompt checkpoint must stay.
+    #[test]
+    fn loopcd_lane_keeps_its_prompt_checkpoint_and_seals_no_decode_block() {
+        let mut pools = BlockPools::with_capacities(64, 64, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_seal_reply(true);
+        let mut tbl = BlockTable::new(64).unwrap();
+        let mut st = LaneBlockState::default();
+        let prompt: Vec<u32> = (0..128u32).map(|i| i * 3 + 5).collect();
+        assert!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &prompt).is_none());
+        st.decode_private = true; // serve: `loopcd_omega > 0`
+        let last = prompt.len() - 1; // LoopCD prefills to the last prompt token, then decodes it.
+        let mut p = 0;
+        while p < last {
+            let next = effective_pf_target(p, last);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, p, next - p).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, p, next - p, || fake_cs(1));
+            p = next;
+        }
+        let mut fed = prompt[..last].to_vec();
+        for pos in last..192 {
+            fed.push(if pos < prompt.len() { prompt[pos] } else { 9000 + pos as u32 });
+            cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+            cache.finish_decode_span(&mut pools, &mut tbl, &mut st, &fed, pos, || fake_cs(2));
+        }
+        let mut starts: Vec<(usize, u8)> = cache.starts.values().map(|s| (s.pos, s.reasons)).collect();
+        starts.sort();
+        assert_eq!(starts, vec![(64, PROMPT)], "only the prefill-written prompt checkpoint");
+        assert_eq!(st.sealed.len(), 1, "decode-written blocks stay out of the tree");
+        cache.release_lane(&mut pools, &mut tbl, &mut st);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    /// Findings from Emma Gemini's cold review (4): sealing with a fed history shorter than the
+    /// block says so, instead of an index panic.
+    #[test]
+    #[should_panic(expected = "fed history")]
+    fn sealing_with_a_short_fed_history_fails_loudly() {
+        let mut pools = BlockPools::with_capacities(8, 8, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_seal_reply(true);
+        let mut tbl = BlockTable::new(8).unwrap();
+        let mut st = LaneBlockState::default();
+        let prompt: Vec<u32> = (0..10u32).collect();
+        assert!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &prompt).is_none());
+        cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 10).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, 0, 10, || fake_cs(1));
+        for pos in 10..64 {
+            cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+            cache.finish_decode_span(&mut pools, &mut tbl, &mut st, &prompt, pos, || fake_cs(2));
+        }
+    }
+
     #[test]
     fn lru_eviction_and_pool_pressure_guard_never_panic() {
         // Tight pool: 80 full slots (5120 tokens), 48 window slots.
@@ -5180,7 +5239,7 @@ mod tests {
         assert_eq!(cache.spilled_start_count(), 1);
 
         let mut tbl2 = BlockTable::new(32).unwrap();
-        let mut st2 = LaneBlockState { namespace: 0, prompt_len: prompt_b.len(), written: 0, sealed: Vec::new(), head: None };
+        let mut st2 = LaneBlockState { namespace: 0, prompt_len: prompt_b.len(), written: 0, sealed: Vec::new(), head: None, decode_private: false };
         cache.ensure_span_blocks(&mut pools, &mut tbl2, 0, 192).unwrap();
         cache.finish_prefill_span(&mut pools, &mut tbl2, &mut st2, &prompt_b, 0, 192, || fake_cs(0x43));
         let tip_b_dup = *st2.sealed.last().unwrap();

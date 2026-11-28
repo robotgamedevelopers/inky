@@ -160,6 +160,15 @@ StartPoints ==
                 {kept(s) : s \in {s \in Prev.starts \ gone : s[1] # tip}}
       [] OTHER -> S.starts = Prev.starts
 
+\* A start some lane holds as its head, or a released lane's head that its next turn relies on
+\* (the ghost `claims`), is never dropped except by an explicit eviction (Emma Gemini's cold
+\* review, 2).
+NoSilentDrop ==
+    S.op = "evict" \/
+    \A s \in Prev.starts :
+        (s[1] \in S.claims \/ \E l \in Lanes \ {S.lane} : Prev.lanes[l][6] = s[1])
+            => s[1] \in StartIds(S)
+
 LaneProgress ==
     IF S.op = "init" THEN \A l \in Lanes : S.lanes[l] = <<0,0,<<>>,<<>>,{},0>>
     ELSE

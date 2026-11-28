@@ -3494,3 +3494,39 @@ fn sealed_reply_continuation_matches_reprefill_bit_for_bit_on_m5() {
         assert!(same_tokens, "sealed reply blocks changed the continuation's tokens");
     }
 }
+
+/// Findings from Emma Gemini's cold review (1): every knob that moves execution off the path
+/// `inky crosspath` covers in CI turns reply sealing off.
+#[test]
+fn every_arith_knob_off_the_crosspath_set_turns_reply_sealing_off() {
+    use crate::engine::{arith_env_override, ArithKnobs, ARITH_ENV};
+    let base = ArithKnobs::CROSSPATH;
+    assert!(base.matches_crosspath());
+    let flips: [(&str, fn(&mut ArithKnobs)); 11] = [
+        ("use_mpp", |k| k.use_mpp = false),
+        ("tensor", |k| k.tensor = false),
+        ("hgemm (INK_NO_HGEMM)", |k| k.hgemm = false),
+        ("sep_comb (INK_FUSE_COMB)", |k| k.sep_comb = false),
+        ("sep_topk (INK_SEP_TOPK)", |k| k.sep_topk = true),
+        ("tail (INK_NO_TAIL)", |k| k.tail = false),
+        ("kv8", |k| k.kv8 = true),
+        ("pruned (--full-attn-budget)", |k| k.pruned = true),
+        ("no_grp_dec (INK_NO_GRP_DEC)", |k| k.no_grp_dec = true),
+        ("no_grp_moe (INK_NO_GRP_MOE)", |k| k.no_grp_moe = true),
+        ("env_override", |k| k.env_override = true),
+    ];
+    let still_on: Vec<&str> = flips
+        .iter()
+        .filter(|(_, flip)| {
+            let mut k = base;
+            flip(&mut k);
+            k.matches_crosspath()
+        })
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(still_on.is_empty(), "sealing stays on with {still_on:?}");
+    assert!(!arith_env_override(|_| false));
+    for name in ARITH_ENV {
+        assert!(arith_env_override(|n| n == name), "{name} must count as an override");
+    }
+}

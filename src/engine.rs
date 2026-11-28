@@ -2375,15 +2375,28 @@ impl Engine {
         }
         self.full_attn_budget.set(budget);
     }
-    /// Current opt-in full-attention key budget (`None` = exact unpruned default).
     /// Whether a decode step writes the same K/V and convolution bits as a prefill row, so its
-    /// blocks may be sealed into the prefix cache (`ServeBlockCache::set_seal_reply`). True only
-    /// where `inky crosspath` proves it in CI (tests/ci.sh): the tensor path, fp16 cache, no far-key
-    /// pruning. The M3 non-tensor path fails crosspath at every endpoint (M3 Ultra, 2026-11-28).
-    /// `DecodeExact` in specs/CacheScheduler.tla.
+    /// blocks may be sealed into the prefix cache (`ServeBlockCache::set_seal_reply`).
+    /// `DecodeExact` in specs/CacheScheduler.tla; see `ArithKnobs::matches_crosspath`.
     pub fn decode_kv_matches_prefill(&self) -> bool {
-        self.use_mpp && self.tensor && !self.kv8 && self.full_attn_budget().is_none()
+        self.arith_knobs().matches_crosspath()
     }
+    pub fn arith_knobs(&self) -> ArithKnobs {
+        ArithKnobs {
+            use_mpp: self.use_mpp,
+            tensor: self.tensor,
+            hgemm: self.hgemm,
+            sep_comb: self.sep_comb,
+            sep_topk: self.sep_topk,
+            tail: self.tail.get(),
+            kv8: self.kv8,
+            pruned: self.full_attn_budget().is_some(),
+            no_grp_dec: self.no_grp_dec.get(),
+            no_grp_moe: self.no_grp_moe.get(),
+            env_override: arith_env_override(|name| std::env::var_os(name).is_some()),
+        }
+    }
+    /// Current opt-in full-attention key budget (`None` = exact unpruned default).
     pub fn full_attn_budget(&self) -> Option<usize> {
         self.full_attn_budget.get()
     }
@@ -8197,6 +8210,51 @@ fn configured_split_target_default(value: Result<String, std::env::VarError>, de
         Err(std::env::VarError::NotUnicode(_)) => None,
     };
     target.filter(|&n| (1..=MAX_SPLIT).contains(&n)).ok_or("INK_SPLITS must be an integer between 1 and 256")
+}
+
+/// The engine settings a decode step's and a prefill row's arithmetic depend on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArithKnobs {
+    pub use_mpp: bool,
+    pub tensor: bool,
+    pub hgemm: bool,
+    pub sep_comb: bool,
+    pub sep_topk: bool,
+    pub tail: bool,
+    pub kv8: bool,
+    pub pruned: bool,
+    pub no_grp_dec: bool,
+    pub no_grp_moe: bool,
+    /// A dev variable that picks another kernel set (`arith_env_override`).
+    pub env_override: bool,
+}
+
+impl ArithKnobs {
+    /// The configuration `inky crosspath` runs with in CI (tests/ci.sh, M5 tensor path, defaults).
+    pub const CROSSPATH: ArithKnobs = ArithKnobs {
+        use_mpp: true,
+        tensor: true,
+        hgemm: true,
+        sep_comb: true,
+        sep_topk: false,
+        tail: true,
+        kv8: false,
+        pruned: false,
+        no_grp_dec: false,
+        no_grp_moe: false,
+        env_override: false,
+    };
+    /// Decode writes prefill's bits only where crosspath proves it.
+    pub fn matches_crosspath(&self) -> bool {
+        self.use_mpp && self.tensor && !self.kv8 && !self.pruned
+    }
+}
+
+/// Dev variables, read by the engine at step time, that switch kernels away from the crosspath set.
+pub const ARITH_ENV: [&str; 3] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC"];
+
+pub fn arith_env_override(set: impl Fn(&str) -> bool) -> bool {
+    ARITH_ENV.iter().any(|name| set(name))
 }
 
 #[cfg(test)]
