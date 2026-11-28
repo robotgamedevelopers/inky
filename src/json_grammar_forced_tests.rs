@@ -33,6 +33,9 @@ fn catalog() -> Arc<ToolCatalog> {
                 "properties": {"k": {"type": "array"}}, "required": ["k"], "additionalProperties": false}},
             "required": ["日本"],
             "additionalProperties": false}}},
+        {"type": "function", "function": {"name": "my tool", "parameters": {
+            "type": "object", "properties": {"two words": {"type": "string"}},
+            "required": ["two words"], "additionalProperties": false}}},
         {"type": "function", "function": {"name": "we\"ird\\tool", "parameters": {
             "type": "object", "properties": {"q": {"type": ["string", "null"]}}}}}
     ]}))
@@ -127,6 +130,13 @@ fn unicode_names_and_keys_sharing_a_lead_byte_end_on_a_character_boundary() {
     // A run that ends inside a character keeps its whole characters only.
     let g = lane_after(&tk, &vocab, "名前", "{\"name\":\"名前\",\"args\":{\"日本\":{\"k\":[]},\"è".as_bytes());
     assert_eq!(g.forced_draft(&tk, END, 64), tk.encode("2\":", false));
+}
+
+#[test]
+fn spaces_inside_fixed_names_and_keys_are_forced_bytes() {
+    // Findings from Emma Gemini's cold review: inside a fixed name or a restricted key a space is a
+    // mandatory byte, not optional whitespace.
+    assert_eq!(forced("my tool", b"{\"name\":\"m").0, br#"y tool","args":{"two words":""#);
 }
 
 #[test]
