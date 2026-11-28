@@ -339,11 +339,13 @@ check Kv4LayoutDcCollide Kv4Layout NoCollision
 check Kv4LayoutTrace Kv4LayoutTrace
 check SparseTopk3 SparseTopk
 check SparseTopk4 SparseTopk
+check SparseTopk5 SparseTopk
 check SparseTopkNoPassthrough SparseTopk PassthroughExact
 check SparseTopkStaleSketch SparseTopk SketchesFreshBeforeScore
 check SparseTopkSpillDirty SparseTopk SketchesFreshBeforeScore
 check SparseTopkMixedJump SparseTopk SketchesFreshBeforeScore
 check SparseTopkBadRank SparseTopk TopKOptimal
+check SparseTopkChunkDrop SparseTopk TopKOptimal
 check SparseTopkLayoutOverlap SparseTopk SketchLayoutDisjoint
 check SparseTopkDroppedAnchor SparseTopk AnchorsAndRecentPinned
 check SparseTopkDroppedRecent SparseTopk AnchorsAndRecentPinned

@@ -34,8 +34,12 @@ use tokenizer::Tokenizer;
 
 const DEFAULT_MODEL: &str = "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
 const CONTEXT_ALIGNMENT: usize = 64;
-// Inkling 2 Mini's eight full-attention slots address 16,384 K/V elements per token with u32 offsets.
-const MAX_CONTEXT: usize = ((u32::MAX as usize - 1) / 16_384 / CONTEXT_ALIGNMENT) * CONTEXT_ALIGNMENT;
+/// Maximum contiguous Layer 2 K/V context (`262,080` tokens; bounded by `u32` linear element offsets).
+const MAX_CONTIGUOUS_CONTEXT: usize = engine::MAX_CONTIGUOUS_CONTEXT;
+/// Maximum block-pooled context (`2,097,152` tokens = `32,768` 64-token blocks; `2x` Inkling 2 Mini's `1M` native context).
+const MAX_CONTEXT: usize = 2_097_152;
+const _: () = assert!(MAX_CONTIGUOUS_CONTEXT == 262_080);
+const _: () = assert!(MAX_CONTEXT.is_multiple_of(CONTEXT_ALIGNMENT));
 const _: () = assert!(MAX_CONTEXT.div_ceil(blocks::BLOCK) <= blocks::SPARSE_MAX_BLKS);
 
 const USER_DEFAULT_SPARSE_TOPK: usize = 128;
@@ -65,7 +69,7 @@ options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
   -p, --prompt TEXT prompt text (run/bench)      -f FILE  read the prompt from a file
   -n N              max new tokens (default 2048, bench 128; 0 skips generation)
-  -c, --ctx N       context length (chat/run default 131072 on >=32 GiB Macs or 32768 on <32 GiB; check/bench default 16384; max 262080)
+  -c, --ctx N       context length (chat/run default 131072 on >=32 GiB Macs or 32768 on <32 GiB; check/bench default 16384; max 2097152)
   --effort E        reasoning effort: none|minimal|low|medium|high|xhigh|<0..0.99> (chat/run default low)
   --system TEXT     system prompt
   --temp T          temperature (default 1.0; 0 = greedy, fully GPU-pipelined)
@@ -93,7 +97,7 @@ options:
 const SERVE_USAGE: &str = "usage: inky serve [options]
 
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
-  -c, --ctx N       context per lane (default 131072 on >=32 GiB Macs or 32768 on <32 GiB, maximum 262080, rounded up to a multiple of 64)
+  -c, --ctx N       context per lane (default 131072 on >=32 GiB Macs or 32768 on <32 GiB, maximum 2097152, rounded up to a multiple of 64)
   --bind ADDR       listen address (default 127.0.0.1:8090)
   --key-env NAME    use a nonempty key from the named environment variable
   --api-key-env NAME
@@ -151,7 +155,7 @@ pack options:
   --ikv-key-env NAME
                     mandatory environment variable holding the >= 32-byte HMAC-SHA256 secret key
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
-  -c, --ctx N       packing context cap (default auto, maximum 262080, rounded up to a multiple of 64)
+  -c, --ctx N       packing context cap (default auto, maximum 2097152, rounded up to a multiple of 64)
   --kv4             pack 4-bit WHT-KV4 rows (kvb=66; default, matching inky serve)
   --kv8             pack 8-bit K/V rows (kvb=1)
   --fp16, --exact   pack exact 16-bit FP16 K/V rows (kvb=2)
@@ -764,13 +768,43 @@ mod cli_tests {
 
     #[test]
     fn cli_context_limit_applies_before_rounding() {
-        assert_eq!(MAX_CONTEXT, 262080);
+        assert_eq!(MAX_CONTIGUOUS_CONTEXT, 262_080);
+        assert_eq!(MAX_CONTEXT, 2_097_152);
         assert_eq!(parse_context("--ctx", "1"), Ok(64));
-        assert_eq!(parse_context("--ctx", "262079"), Ok(MAX_CONTEXT));
-        assert_eq!(parse_context("--ctx", "262080"), Ok(MAX_CONTEXT));
-        for invalid in ["0", "262081", "262144", "1000000", &usize::MAX.to_string(), "text"] {
+        assert_eq!(parse_context("--ctx", "262079"), Ok(262_080));
+        assert_eq!(parse_context("--ctx", "262080"), Ok(262_080));
+        assert_eq!(parse_context("--ctx", "262144"), Ok(262_144));
+        assert_eq!(parse_context("--ctx", "524288"), Ok(524_288));
+        assert_eq!(parse_context("--ctx", "1048576"), Ok(1_048_576));
+        assert_eq!(parse_context("--ctx", "2097151"), Ok(MAX_CONTEXT));
+        assert_eq!(parse_context("--ctx", "2097152"), Ok(MAX_CONTEXT));
+        for invalid in ["0", "2097153", "2097216", "4194304", &usize::MAX.to_string(), "text"] {
             assert!(parse_context("--ctx", invalid).is_err());
         }
+        // Contiguous-only `--kv-disk` and unpooled dev subcommands cleanly refuse `> 262080`,
+        // while pooled `chat` / `run` / `bench` / `serve` / `ikv` accept `512K`, `1M`, and `2M`.
+        for ok_cmd in [
+            &["chat", "-c", "524288"][..],
+            &["run", "-p", "hi", "-c", "1048576"],
+            &["bench", "-p", "hi", "-c", "2097152"],
+        ] {
+            let raw: Vec<String> = ok_cmd.iter().map(|s| (*s).to_string()).collect();
+            assert!(parse_cli_args(&raw).is_ok(), "expected {ok_cmd:?} to succeed");
+        }
+        for bad_cmd in [
+            &["run", "-p", "hi", "--kv-disk", "-c", "262144"][..],
+            &["check", "--ref", "ref.bin", "-c", "524288"],
+            &["debug", "-c", "1048576"],
+        ] {
+            let raw: Vec<String> = bad_cmd.iter().map(|s| (*s).to_string()).collect();
+            let Err(err) = parse_cli_args(&raw) else {
+                panic!("expected {bad_cmd:?} to fail");
+            };
+            assert!(err.contains("262080"), "unexpected error for {bad_cmd:?}: {err}");
+        }
+        assert_eq!(serve_args(&["--ctx", "524288"]).unwrap().ctx, 524_288);
+        assert_eq!(serve_args(&["--ctx", "1048576"]).unwrap().ctx, 1_048_576);
+        assert_eq!(serve_args(&["--ctx", "2097152"]).unwrap().ctx, 2_097_152);
     }
 
     #[test]
@@ -795,7 +829,7 @@ mod cli_tests {
             (&["--max-spill-bytes"], "missing value for --max-spill-bytes"),
             (&["--max-spill-bytes", "bad"], "--max-spill-bytes requires a nonnegative integer"),
             (&["--lanes", "bad"], "--lanes requires a nonnegative integer"),
-            (&["--ctx", "262144"], "--ctx must be between 1 and 262080"),
+            (&["--ctx", "2097153"], "--ctx must be between 1 and 2097152"),
             (&["--loopcd"], "missing value for --loopcd"),
             (&["--loopcd", "-0.1"], "--loopcd must be a finite number between 0 and 4"),
             (&["--loopcd", "nan"], "--loopcd must be a finite number between 0 and 4"),
@@ -1075,7 +1109,11 @@ mod cli_tests {
             .err()
             .unwrap()
             .contains("--sparse-min-ctx requires --sparse-topk"));
-        assert!(cli(&["run", "--sparse-topk", "4", "--sparse-min-ctx", "300000"]).is_err());
+        assert_eq!(
+            cli(&["run", "--sparse-topk", "4", "--sparse-min-ctx", "300000"]).unwrap().1.sparse_min_ctx,
+            300_000
+        );
+        assert!(cli(&["run", "--sparse-topk", "4", "--sparse-min-ctx", "2097153"]).is_err());
         for bad in ["0", "1", "4096"] {
             assert!(cli(&["run", "--sparse-topk", bad]).is_err(), "CLI should reject --sparse-topk {bad}");
             assert!(serve_args(&["--sparse-topk", bad]).is_err(), "serve should reject --sparse-topk {bad}");
@@ -1567,6 +1605,19 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
     }
     if o.sparse_topk.is_some() && o.full_attn_budget.is_some() {
         return Err("--sparse-topk cannot be combined with --full-attn-budget".into());
+    }
+    if o.kv_disk && o.ctx > MAX_CONTIGUOUS_CONTEXT {
+        return Err(format!(
+            "--kv-disk uses the contiguous Layer 2 ring and supports at most {MAX_CONTIGUOUS_CONTEXT} tokens (got -c {})",
+            o.ctx
+        ));
+    }
+    if o.ctx > MAX_CONTIGUOUS_CONTEXT
+        && !matches!(cmd.as_str(), "chat" | "run" | "bench" | "perfgate" | "maxctx" | "help")
+    {
+        return Err(format!(
+            "{cmd} uses contiguous unpooled K/V buffers and supports at most {MAX_CONTIGUOUS_CONTEXT} tokens; use serve, chat, run, bench, ikv, perfgate, or maxctx for > {MAX_CONTIGUOUS_CONTEXT}"
+        ));
     }
     Ok((cmd, o))
 }
@@ -4421,6 +4472,7 @@ fn perfgate(o: &Opts) {
     );
 
     let use_pooled = eng.sparse_topk().is_some()
+        || load_ctx > MAX_CONTIGUOUS_CONTEXT
         || std::env::var("INK_PERFGATE_POOLED").is_ok_and(|v| !v.is_empty() && v != "0");
 
     for &c in &ctxs {
@@ -6225,6 +6277,7 @@ fn maxctx(o: &Opts) {
     toks.truncate(max_len);
 
     let use_pooled = eng.sparse_topk().is_some()
+        || load_ctx > MAX_CONTIGUOUS_CONTEXT
         || shared_pct > 0
         || std::env::var("INK_MAXCTX_POOLED").is_ok_and(|v| !v.is_empty() && v != "0");
     let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
