@@ -7,17 +7,19 @@
 \*   `nBlks + 1` donor-block assembly + `.ikv` cartridge stitching + runtime corrupt-page quarantine
 \* - Provenance isolation (`laneApprox`, `ExactCacheUncontaminated`, `NoChainedStitch`): stitched lanes
 \*   never publish `RetainedStart`s or `EntryTree` nodes, preventing exact-cache contamination and chaining
-\* - Zero-filled `Window` guard binding (`laneWinGuard`) and `>= W` (`1,024`-token) approximate SWA + `cs`
-\*   boundary-convergence ramp (`spanEnd - healStart >= W`)
+\* - Dual boundary ramps: `>= LeftW` (`LEFT_HEAL_TOKENS = 1,024`) left SWA ramp (`stitchStart - spanStart >= LeftW`)
+\*   plus zero-filled `Window` guard binding (`laneWinGuard`) and `>= W` (`MIN_HEAL_TOKENS = 1,536`) right
+\*   healing ramp (`spanEnd - healStart >= W`)
 
 EXTENDS Integers, Sequences, FiniteSets
 
-CONSTANTS PoolCap, B, W, MinStitch, PromptTokens, MaxGen, MaxStarts, Bug
+CONSTANTS PoolCap, B, LeftW, W, MinStitch, PromptTokens, MaxGen, MaxStarts, Bug
 
 ASSUME /\ PoolCap \in {3, 4}
        /\ B = 2
+       /\ LeftW = 1
        /\ W = 2
-       /\ MinStitch = 4
+       /\ MinStitch = 5
        /\ PromptTokens = 6
        /\ MaxGen >= 1
        /\ MaxStarts >= 1
@@ -25,6 +27,7 @@ ASSUME /\ PoolCap \in {3, 4}
             "none",
             "cross_ns_leak",
             "evict_pinned_slot",
+            "short_left_heal",
             "short_heal_tail",
             "contaminate_exact_cache",
             "skip_ikv_quarantine"
@@ -45,6 +48,8 @@ VARIABLES
     laneWinGuard,
     laneSlots,
     laneStitchSrcNs,
+    laneLastSpanStart,
+    laneLastStitchStart,
     laneLastHeal,
     laneLastSpanEnd,
     ikvQuarantined,
@@ -62,6 +67,8 @@ vars == <<
     laneWinGuard,
     laneSlots,
     laneStitchSrcNs,
+    laneLastSpanStart,
+    laneLastStitchStart,
     laneLastHeal,
     laneLastSpanEnd,
     ikvQuarantined,
@@ -84,7 +91,10 @@ SumStartsSlot(s, S) ==
 
 StartRefCount(s) == SumStartsSlot(s, starts)
 
-StitchStart(sStart) == ((sStart + B - 1) \div B) * B
+StitchStart(sStart) ==
+    IF Bug = "short_left_heal"
+    THEN ((sStart + B - 1) \div B) * B
+    ELSE ((sStart + LeftW + B - 1) \div B) * B
 
 HealStart(sEnd) ==
     IF Bug = "short_heal_tail"
@@ -110,6 +120,8 @@ Init ==
     /\ laneWinGuard = [l \in Lanes |-> FALSE]
     /\ laneSlots = [l \in Lanes |-> <<>>]
     /\ laneStitchSrcNs = [l \in Lanes |-> -1]
+    /\ laneLastSpanStart = [l \in Lanes |-> 0]
+    /\ laneLastStitchStart = [l \in Lanes |-> 0]
     /\ laneLastHeal = [l \in Lanes |-> 0]
     /\ laneLastSpanEnd = [l \in Lanes |-> 0]
     /\ ikvQuarantined = FALSE
@@ -124,9 +136,9 @@ Admit(l, ns) ==
     /\ laneNs[l] # ns
     /\ laneNs' = [laneNs EXCEPT ![l] = ns]
     /\ UNCHANGED <<poolRefs, slotGen, laneCursor, laneApprox, laneDonorApprox,
-                   laneWinGuard, laneSlots, laneStitchSrcNs, laneLastHeal,
-                   laneLastSpanEnd, ikvQuarantined, ikvFailedOnce,
-                   laneUsedQuarantined, starts>>
+                   laneWinGuard, laneSlots, laneStitchSrcNs, laneLastSpanStart,
+                   laneLastStitchStart, laneLastHeal, laneLastSpanEnd,
+                   ikvQuarantined, ikvFailedOnce, laneUsedQuarantined, starts>>
 
 PrefillBlock(l) ==
     /\ laneCursor[l] < PromptTokens
@@ -143,25 +155,27 @@ PrefillBlock(l) ==
                                 THEN FALSE
                                 ELSE @]
           /\ UNCHANGED <<laneNs, laneApprox, laneDonorApprox, laneStitchSrcNs,
-                         laneLastHeal, laneLastSpanEnd, ikvQuarantined,
-                         ikvFailedOnce, laneUsedQuarantined, starts>>
+                         laneLastSpanStart, laneLastStitchStart, laneLastHeal,
+                         laneLastSpanEnd, ikvQuarantined, ikvFailedOnce,
+                         laneUsedQuarantined, starts>>
 
 \* Aligned shift (`sStart % B = 0`): zero-copy shares `nBlks` physical `Full` slots from `st`.
 ZeroCopyStitchFromStart(l, st, sStart, sEnd) ==
     /\ st \in starts
     /\ StartEntriesLive(st)
-    /\ sStart \in {0, 2}
-    /\ sEnd \in 4..PromptTokens
+    /\ sStart = 0
+    /\ sEnd \in MinStitch..PromptTokens
     /\ sEnd - sStart >= MinStitch
     /\ IF Bug = "cross_ns_leak" THEN TRUE ELSE st.ns = laneNs[l]
     /\ LET stStart == StitchStart(sStart)
            hlStart == HealStart(sEnd)
            nBlks == (hlStart - stStart) \div B
+           srcBlk == ((stStart - sStart) \div B) + 1
        IN /\ hlStart >= stStart + B
-          /\ nBlks <= Len(st.slots)
+          /\ (srcBlk + nBlks - 1) <= Len(st.slots)
           /\ laneCursor[l] = stStart
           /\ Len(laneSlots[l]) = stStart \div B
-          /\ LET shared == SubSeq(st.slots, 1, nBlks)
+          /\ LET shared == SubSeq(st.slots, srcBlk, srcBlk + nBlks - 1)
              IN /\ poolRefs' = [s \in Slots |->
                                   poolRefs[s] + CountSlotInSeq(s, shared)]
                 /\ laneSlots' = [laneSlots EXCEPT ![l] = @ \o shared]
@@ -170,6 +184,8 @@ ZeroCopyStitchFromStart(l, st, sStart, sEnd) ==
                 /\ laneDonorApprox' = [laneDonorApprox EXCEPT ![l] = st.approx]
                 /\ laneWinGuard' = [laneWinGuard EXCEPT ![l] = TRUE]
                 /\ laneStitchSrcNs' = [laneStitchSrcNs EXCEPT ![l] = st.ns]
+                /\ laneLastSpanStart' = [laneLastSpanStart EXCEPT ![l] = sStart]
+                /\ laneLastStitchStart' = [laneLastStitchStart EXCEPT ![l] = stStart]
                 /\ laneLastHeal' = [laneLastHeal EXCEPT ![l] = hlStart]
                 /\ laneLastSpanEnd' = [laneLastSpanEnd EXCEPT ![l] = sEnd]
                 /\ UNCHANGED <<slotGen, laneNs, ikvQuarantined, ikvFailedOnce,
@@ -203,6 +219,8 @@ UnalignedStitchFromStart(l, st) ==
           /\ laneDonorApprox' = [laneDonorApprox EXCEPT ![l] = st.approx]
           /\ laneWinGuard' = [laneWinGuard EXCEPT ![l] = TRUE]
           /\ laneStitchSrcNs' = [laneStitchSrcNs EXCEPT ![l] = st.ns]
+          /\ laneLastSpanStart' = [laneLastSpanStart EXCEPT ![l] = sStart]
+          /\ laneLastStitchStart' = [laneLastStitchStart EXCEPT ![l] = stStart]
           /\ laneLastHeal' = [laneLastHeal EXCEPT ![l] = hlStart]
           /\ laneLastSpanEnd' = [laneLastSpanEnd EXCEPT ![l] = sEnd]
           /\ UNCHANGED <<laneNs, ikvQuarantined, ikvFailedOnce,
@@ -213,7 +231,7 @@ IkvStitch(l, sStart, sEnd) ==
     /\ ~ikvQuarantined
     /\ IF Bug = "cross_ns_leak" THEN TRUE ELSE laneNs[l] = 0
     /\ sStart \in {0, 1}
-    /\ sEnd = PromptTokens
+    /\ sEnd \in MinStitch..PromptTokens
     /\ sEnd - sStart >= MinStitch
     /\ LET stStart == StitchStart(sStart)
            hlStart == HealStart(sEnd)
@@ -243,6 +261,8 @@ IkvStitch(l, sStart, sEnd) ==
           /\ laneDonorApprox' = [laneDonorApprox EXCEPT ![l] = FALSE]
           /\ laneWinGuard' = [laneWinGuard EXCEPT ![l] = TRUE]
           /\ laneStitchSrcNs' = [laneStitchSrcNs EXCEPT ![l] = 0]
+          /\ laneLastSpanStart' = [laneLastSpanStart EXCEPT ![l] = sStart]
+          /\ laneLastStitchStart' = [laneLastStitchStart EXCEPT ![l] = stStart]
           /\ laneLastHeal' = [laneLastHeal EXCEPT ![l] = hlStart]
           /\ laneLastSpanEnd' = [laneLastSpanEnd EXCEPT ![l] = sEnd]
           /\ laneUsedQuarantined' = [laneUsedQuarantined EXCEPT ![l] = ikvFailedOnce]
@@ -258,7 +278,8 @@ IkvCorruptFallback(l) ==
     /\ ikvQuarantined' = IF Bug = "skip_ikv_quarantine" THEN FALSE ELSE TRUE
     /\ UNCHANGED <<poolRefs, slotGen, laneNs, laneCursor, laneApprox,
                    laneDonorApprox, laneWinGuard, laneSlots, laneStitchSrcNs,
-                   laneLastHeal, laneLastSpanEnd, laneUsedQuarantined, starts>>
+                   laneLastSpanStart, laneLastStitchStart, laneLastHeal,
+                   laneLastSpanEnd, laneUsedQuarantined, starts>>
 
 SaveCheckpoint(l) ==
     /\ laneCursor[l] \in Checkpoints
@@ -279,7 +300,8 @@ SaveCheckpoint(l) ==
                             poolRefs[s] + CountSlotInSeq(s, laneSlots[l])]
           /\ UNCHANGED <<slotGen, laneNs, laneCursor, laneApprox,
                          laneDonorApprox, laneWinGuard, laneSlots,
-                         laneStitchSrcNs, laneLastHeal, laneLastSpanEnd,
+                         laneStitchSrcNs, laneLastSpanStart,
+                         laneLastStitchStart, laneLastHeal, laneLastSpanEnd,
                          ikvQuarantined, ikvFailedOnce, laneUsedQuarantined>>
 
 EvictStart(st) ==
@@ -298,9 +320,9 @@ EvictStart(st) ==
                               poolRefs[s] - CountSlotInSeq(s, st.slots)]
             /\ UNCHANGED slotGen
     /\ UNCHANGED <<laneNs, laneCursor, laneApprox, laneDonorApprox,
-                   laneWinGuard, laneSlots, laneStitchSrcNs, laneLastHeal,
-                   laneLastSpanEnd, ikvQuarantined, ikvFailedOnce,
-                   laneUsedQuarantined>>
+                   laneWinGuard, laneSlots, laneStitchSrcNs, laneLastSpanStart,
+                   laneLastStitchStart, laneLastHeal, laneLastSpanEnd,
+                   ikvQuarantined, ikvFailedOnce, laneUsedQuarantined>>
 
 ReleaseLane(l) ==
     /\ Len(laneSlots[l]) > 0
@@ -312,6 +334,8 @@ ReleaseLane(l) ==
     /\ laneDonorApprox' = [laneDonorApprox EXCEPT ![l] = FALSE]
     /\ laneWinGuard' = [laneWinGuard EXCEPT ![l] = FALSE]
     /\ laneStitchSrcNs' = [laneStitchSrcNs EXCEPT ![l] = -1]
+    /\ laneLastSpanStart' = [laneLastSpanStart EXCEPT ![l] = 0]
+    /\ laneLastStitchStart' = [laneLastStitchStart EXCEPT ![l] = 0]
     /\ laneLastHeal' = [laneLastHeal EXCEPT ![l] = 0]
     /\ laneLastSpanEnd' = [laneLastSpanEnd EXCEPT ![l] = 0]
     /\ laneUsedQuarantined' = [laneUsedQuarantined EXCEPT ![l] = FALSE]
@@ -320,12 +344,12 @@ ReleaseLane(l) ==
 Next ==
     \/ \E l \in Lanes, ns \in Namespaces : Admit(l, ns)
     \/ \E l \in Lanes : PrefillBlock(l)
-    \/ \E l \in Lanes, st \in starts, s0 \in {0, 2}, s1 \in 4..PromptTokens :
-         ZeroCopyStitchFromStart(l, st, s0, s1)
+    \/ \E l \in Lanes, st \in starts, s1 \in MinStitch..PromptTokens :
+         ZeroCopyStitchFromStart(l, st, 0, s1)
     \/ \E l \in Lanes, st \in starts :
          UnalignedStitchFromStart(l, st)
-    \/ \E l \in Lanes, s0 \in {0, 1} :
-         IkvStitch(l, s0, PromptTokens)
+    \/ \E l \in Lanes, s0 \in {0, 1}, s1 \in MinStitch..PromptTokens :
+         IkvStitch(l, s0, s1)
     \/ \E l \in Lanes : IkvCorruptFallback(l)
     \/ \E l \in Lanes : SaveCheckpoint(l)
     \/ \E st \in starts : EvictStart(st)
@@ -342,6 +366,8 @@ TypeOK ==
     /\ laneDonorApprox \in [Lanes -> BOOLEAN]
     /\ laneWinGuard \in [Lanes -> BOOLEAN]
     /\ laneStitchSrcNs \in [Lanes -> Namespaces \cup {-1}]
+    /\ laneLastSpanStart \in [Lanes -> 0..PromptTokens]
+    /\ laneLastStitchStart \in [Lanes -> 0..PromptTokens]
     /\ laneLastHeal \in [Lanes -> 0..PromptTokens]
     /\ laneLastSpanEnd \in [Lanes -> 0..PromptTokens]
     /\ ikvQuarantined \in BOOLEAN
@@ -365,11 +391,14 @@ RefConservation ==
     \A s \in Slots :
         poolRefs[s] = LaneRefCount(s) + StartRefCount(s)
 
-\* Every stitch reserves at least `W` (`1,024` tokens) on a `B`-block boundary and binds the zeroed `Window` guard.
+\* Every stitch reserves `>= LeftW` tokens at the left SWA boundary, `>= W` tokens on a `B`-block
+\* boundary at the right healing ramp, and binds the zeroed `Window` guard.
 HealingWindowCovered ==
     \A l \in Lanes :
         laneLastHeal[l] > 0 =>
+            /\ laneLastStitchStart[l] - laneLastSpanStart[l] >= LeftW
             /\ laneLastSpanEnd[l] - laneLastHeal[l] >= W
+            /\ laneLastStitchStart[l] % B = 0
             /\ laneLastHeal[l] % B = 0
             /\ (laneCursor[l] = laneLastHeal[l] => laneWinGuard[l] = TRUE)
 

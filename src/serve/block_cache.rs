@@ -54,17 +54,23 @@ pub const DEFAULT_MAX_RETAINED_HOST_BYTES: u64 = 512 << 20;
 /// large checkpoints or virtualized CI runners do not prematurely abort mid-spill).
 pub const DEFAULT_SPILL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Leading SWA + `cs` boundary ramp (`16` blocks = `1,024` tokens = `EXT`) prefilled normally at
+/// `[s_start .. stitch_start)` before switching to stitched `Full` K/V blocks: ensures all 40 SWA
+/// layers (`EXT = 1,024`) inside `[stitch_start .. heal_start)` are 100% blind to the caller's
+/// private prefix `[0 .. s_start)`.
+pub const LEFT_HEAL_TOKENS: usize = 16 * BLOCK;
+
 /// Minimum trailing healing ramp (`24` blocks = `1,536` tokens = `512` pre-window shock-absorber
 /// tokens + `1,024` `EXT` SWA window tokens) recomputed after every Zero-RoPE `Full`-KV stitch:
 /// tokens in `[heal_start .. heal_start + 512)` absorb the zeroed `Window` guard / reset-`cs` edge
 /// strictly *outside* `span_end`'s trailing `1,024`-token SWA window `[span_end - 1,024 .. span_end)`.
 pub const MIN_HEAL_TOKENS: usize = 24 * BLOCK;
 
-/// Minimum contiguous shared span length (`26` blocks = `1,664` tokens) eligible for Zero-RoPE
+/// Minimum contiguous shared span length (`42` blocks = `2,688` tokens) eligible for Zero-RoPE
 /// shifted-span KV stitching (`--kv-stitch` / `--ikv-dir`). Guarantees `heal_start >= stitch_start + 64`
-/// for every possible unaligned offset `s_start % 64 in 0..64` while reserving `>= MIN_HEAL_TOKENS`
-/// (`1,536` tokens) for the approximate SWA + `cs` boundary-convergence ramp `[heal_start .. span_end)`.
-pub const MIN_STITCH_TOKENS: usize = MIN_HEAL_TOKENS + 2 * BLOCK;
+/// for every possible unaligned offset `s_start % 64 in 0..64` while reserving `>= LEFT_HEAL_TOKENS`
+/// (`1,024` tokens) at the left SWA boundary and `>= MIN_HEAL_TOKENS` (`1,536` tokens) at the right.
+pub const MIN_STITCH_TOKENS: usize = LEFT_HEAL_TOKENS + MIN_HEAL_TOKENS + 2 * BLOCK;
 
 const STITCH_ROLL_BASE: u64 = 0x9e37_79b9_7f4a_7c15;
 const STITCH_ROLL_BASE_POW_63: u64 = {
@@ -143,10 +149,13 @@ pub enum StitchSource {
     Ikv { cart_idx: usize, src_start: usize },
 }
 
-/// One planned `[stitch_start .. heal_start)` `Full`-KV stitch followed by the `>= 1,024`-token
-/// approximate SWA + `cs` boundary-convergence ramp `[heal_start .. span_end)`.
+/// One planned `[stitch_start .. heal_start)` `Full`-KV stitch inside a shared span
+/// `[span_start .. span_end)`, preceded by the `>= 1,024`-token left SWA ramp
+/// `[span_start .. stitch_start)` and followed by the `>= 1,536`-token right healing ramp
+/// `[heal_start .. span_end)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StitchSpanPlan {
+    pub span_start: usize,
     pub stitch_start: usize,
     pub heal_start: usize,
     pub span_end: usize,
@@ -3829,11 +3838,12 @@ impl ServeBlockCache {
         self.prune_expired_window(pools, tbl, p0, accepted_end);
     }
 
-    /// Plan non-overlapping Zero-RoPE shifted-span `Full`-KV stitches (`>= MIN_STITCH_TOKENS` = `1,664`)
+    /// Plan non-overlapping Zero-RoPE shifted-span `Full`-KV stitches (`>= MIN_STITCH_TOKENS` = `2,688`)
     /// across `toks[matched_pos .. toks.len()]` in `namespace` at **any** aligned or unaligned token offset.
     /// Donors are strictly genuine exact `RetainedStart`s in the same `namespace` or verified, non-quarantined
-    /// `.ikv` cartridges in `self.ikv_namespace`. Each plan reserves `span_end - heal_start >= MIN_HEAL_TOKENS`
-    /// (`1,536` tokens) for the approximate SWA + `cs` boundary-convergence ramp.
+    /// `.ikv` cartridges in `self.ikv_namespace`. Each plan reserves `stitch_start - span_start >= LEFT_HEAL_TOKENS`
+    /// (`1,024` tokens) at the left SWA boundary and `span_end - heal_start >= MIN_HEAL_TOKENS` (`1,536` tokens)
+    /// at the right approximate SWA + `cs` boundary-convergence ramp.
     pub fn plan_stitches(
         &self,
         pools: &BlockPools,
@@ -3901,12 +3911,13 @@ impl ServeBlockCache {
                             let cov = covered_ikv_diags.entry((cart_idx, diag)).or_insert(0);
                             *cov = (*cov).max(s_end);
                             if s_end - s_start >= MIN_STITCH_TOKENS {
-                                let stitch_start = s_start.div_ceil(BLOCK) * BLOCK;
+                                let stitch_start = (s_start + LEFT_HEAL_TOKENS).div_ceil(BLOCK) * BLOCK;
                                 let heal_start = (s_end.saturating_sub(MIN_HEAL_TOKENS) / BLOCK) * BLOCK;
                                 if heal_start >= stitch_start + BLOCK {
                                     let src_start = c_start + (stitch_start - s_start);
                                     let stitched = heal_start - stitch_start;
                                     let cand = StitchSpanPlan {
+                                        span_start: s_start,
                                         stitch_start,
                                         heal_start,
                                         span_end: s_end,
@@ -3957,7 +3968,7 @@ impl ServeBlockCache {
                     let cov = covered_ret_diags.entry((sid, diag)).or_insert(0);
                     *cov = (*cov).max(s_end);
                     if s_end - s_start >= MIN_STITCH_TOKENS {
-                        let stitch_start = s_start.div_ceil(BLOCK) * BLOCK;
+                        let stitch_start = (s_start + LEFT_HEAL_TOKENS).div_ceil(BLOCK) * BLOCK; // MUTANT_ANCHOR_STITCH_LEFT_HEAL
                         let heal_start = (s_end.saturating_sub(MIN_HEAL_TOKENS) / BLOCK) * BLOCK; // MUTANT_ANCHOR_STITCH_HEAL_START
                         if heal_start >= stitch_start + BLOCK {
                             let src_start = a_start + (stitch_start - s_start);
@@ -3977,6 +3988,7 @@ impl ServeBlockCache {
                             if all_live {
                                 let stitched = heal_start - stitch_start;
                                 let cand = StitchSpanPlan {
+                                    span_start: s_start,
                                     stitch_start,
                                     heal_start,
                                     span_end: s_end,
@@ -6777,10 +6789,11 @@ mod tests {
             shifted.extend_from_slice(&[44_444u32; 129]);
             assert!(cache.plan_stitches(&pools, 0, &shifted, 0).is_empty());
             let forged = StitchSpanPlan {
-                stitch_start: 0,
-                heal_start: 1024,
-                span_end: 2048,
-                source: StitchSource::Retained { sid, src_start: 128 },
+                span_start: 0,
+                stitch_start: 1024,
+                heal_start: 1536,
+                span_end: 3072,
+                source: StitchSource::Retained { sid, src_start: 1152 },
             };
             assert_eq!(
                 cache.apply_stitch_plan(&mut pools, &mut tbl, &mut st, &shifted, &forged),
@@ -6808,72 +6821,74 @@ mod tests {
     #[test]
     fn kv_stitch_provenance_isolation_keeps_entry_tree_exact_and_prevents_chained_stitches() {
         let kvb = 1u32;
-        let mut pools = BlockPools::with_capacities(192, 96, kvb).unwrap();
+        let mut pools = BlockPools::with_capacities(256, 96, kvb).unwrap();
         let mut cache = ServeBlockCache::new();
         cache.set_kv_stitch(true);
 
-        let file_span: Vec<u32> = (0..2176u32).map(|i| 10_000 + i).collect(); // 34 blocks
+        let file_span: Vec<u32> = (0..3200u32).map(|i| 10_000 + i).collect(); // 50 blocks
         let mut prompt_a: Vec<u32> = (0..128u32).map(|i| 1_000 + i).collect(); // 2 blocks
         prompt_a.extend_from_slice(&file_span);
-        prompt_a.extend((0..257u32).map(|i| 40_000 + i)); // total 2561 -> exact PROMPT start saved at 2560 (40 blocks)
+        prompt_a.extend((0..257u32).map(|i| 40_000 + i)); // total 3585 -> exact PROMPT start saved at 3584 (56 blocks)
 
         let mut tbl_a = BlockTable::new(128).unwrap();
         let mut st_a = LaneBlockState { prompt_len: prompt_a.len(), ..Default::default() };
-        for b in 0..40usize {
+        for b in 0..56usize {
             let p0 = b * BLOCK;
             cache.ensure_span_blocks(&mut pools, &mut tbl_a, p0, BLOCK).unwrap();
             let fe = tbl_a.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().unwrap();
             stamp_test_full_block_rows(pools.full.slot_bytes_mut(fe.slot()).unwrap(), &prompt_a[p0..p0 + BLOCK], kvb);
             cache.finish_prefill_span(&mut pools, &mut tbl_a, &mut st_a, &prompt_a, p0, BLOCK, || fake_cs(0x11));
         }
-        cache.ensure_span_blocks(&mut pools, &mut tbl_a, 2560, 1).unwrap();
-        cache.finish_prefill_span(&mut pools, &mut tbl_a, &mut st_a, &prompt_a, 2560, 1, || fake_cs(0x12));
-        let a_slots: Vec<Slot> = (0..40u32)
+        cache.ensure_span_blocks(&mut pools, &mut tbl_a, 3584, 1).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_a, &mut st_a, &prompt_a, 3584, 1, || fake_cs(0x12));
+        let a_slots: Vec<Slot> = (0..56u32)
             .map(|b| tbl_a.get(BlockKind::Full, BlockIndex::new(b)).unwrap().unwrap().slot())
             .collect();
         cache.release_lane(&mut pools, &mut tbl_a, &mut st_a);
 
         // 1. Aligned shift (+128 tokens, Δpos % 64 == 0): zero-copy shares physical Full slots!
-        let mut prompt_b: Vec<u32> = (0..256u32).map(|i| 2_000 + i).collect(); // 4 blocks -> file_span at 256..2432
+        let mut prompt_b: Vec<u32> = (0..256u32).map(|i| 2_000 + i).collect(); // 4 blocks -> file_span at 256..3456
         prompt_b.extend_from_slice(&file_span);
         prompt_b.extend((0..129u32).map(|i| 50_000 + i));
         let plans_b = cache.plan_stitches(&pools, 0, &prompt_b, 0);
         assert_eq!(plans_b.len(), 1);
-        assert_eq!(plans_b[0].stitch_start, 256);
-        assert_eq!(plans_b[0].heal_start, 896);
-        assert_eq!(plans_b[0].span_end, 2432);
+        assert_eq!(plans_b[0].span_start, 256);
+        assert_eq!(plans_b[0].stitch_start, 1280);
+        assert_eq!(plans_b[0].heal_start, 1920);
+        assert_eq!(plans_b[0].span_end, 3456);
 
         let mut tbl_b = BlockTable::new(128).unwrap();
         let mut st_b = LaneBlockState { prompt_len: prompt_b.len(), ..Default::default() };
-        cache.ensure_span_blocks(&mut pools, &mut tbl_b, 0, 256).unwrap();
-        cache.finish_prefill_span(&mut pools, &mut tbl_b, &mut st_b, &prompt_b, 0, 256, || fake_cs(0x21));
+        cache.ensure_span_blocks(&mut pools, &mut tbl_b, 0, 1280).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_b, &mut st_b, &prompt_b, 0, 1280, || fake_cs(0x21));
         let out_b = cache.apply_stitch_plan(&mut pools, &mut tbl_b, &mut st_b, &prompt_b, &plans_b[0]);
         assert_eq!(out_b, StitchApplyOutcome::Applied { stitched_tokens: 640, zero_copy_blocks: 10 });
         assert!(st_b.stitched_approx);
-        assert_eq!(st_b.sealed.len(), 4, "post-stitch blocks must NEVER enter state.sealed / EntryTree");
+        assert_eq!(st_b.sealed.len(), 20, "post-stitch blocks must NEVER enter state.sealed / EntryTree");
         for k in 0..10usize {
-            let slot_b = tbl_b.get(BlockKind::Full, BlockIndex::new((4 + k) as u32)).unwrap().unwrap().slot();
-            assert_eq!(slot_b, a_slots[2 + k], "aligned stitch block {k} must zero-copy share source Full slot");
+            let slot_b = tbl_b.get(BlockKind::Full, BlockIndex::new((20 + k) as u32)).unwrap().unwrap().slot();
+            assert_eq!(slot_b, a_slots[18 + k], "aligned stitch block {k} must zero-copy share source Full slot");
         }
         cache.release_lane(&mut pools, &mut tbl_b, &mut st_b);
         assert!(!st_b.stitched_approx, "release_lane must reset stitched_approx");
 
-        // 2. Unaligned shift (+19 tokens) + unique 1,800-token post-file tail:
+        // 2. Unaligned shift (+19 tokens) + unique 2,817-token (>= MIN_STITCH_TOKENS) post-file tail:
         //    Verify stitched_approx prevents ANY post-stitch block or checkpoint from entering EntryTree / starts / stitch_index!
-        let unique_post_stitch_tail: Vec<u32> = (0..1801u32).map(|i| 60_000 + i).collect();
+        let unique_post_stitch_tail: Vec<u32> = (0..2817u32).map(|i| 60_000 + i).collect();
         let mut prompt_c: Vec<u32> = (0..147u32).map(|i| 3_000 + i).collect();
-        prompt_c.extend_from_slice(&file_span); // [147 .. 2323)
-        prompt_c.extend_from_slice(&unique_post_stitch_tail); // total 4124 -> crosses EVERY at 2048 and PROMPT at 4096!
+        prompt_c.extend_from_slice(&file_span); // [147 .. 3347)
+        prompt_c.extend_from_slice(&unique_post_stitch_tail); // total 6164 -> crosses EVERY at 2048/4096 and PROMPT at 6144!
         let plans_c = cache.plan_stitches(&pools, 0, &prompt_c, 0);
         assert_eq!(plans_c.len(), 1);
-        assert_eq!(plans_c[0].stitch_start, 192);
-        assert_eq!(plans_c[0].heal_start, 768);
-        assert_eq!(plans_c[0].span_end, 2323);
+        assert_eq!(plans_c[0].span_start, 147);
+        assert_eq!(plans_c[0].stitch_start, 1216);
+        assert_eq!(plans_c[0].heal_start, 1792);
+        assert_eq!(plans_c[0].span_end, 3347);
 
         let mut tbl_c = BlockTable::new(128).unwrap();
         let mut st_c = LaneBlockState { prompt_len: prompt_c.len(), ..Default::default() };
-        cache.ensure_span_blocks(&mut pools, &mut tbl_c, 0, 192).unwrap();
-        cache.finish_prefill_span(&mut pools, &mut tbl_c, &mut st_c, &prompt_c, 0, 192, || fake_cs(0x31));
+        cache.ensure_span_blocks(&mut pools, &mut tbl_c, 0, 1216).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_c, &mut st_c, &prompt_c, 0, 1216, || fake_cs(0x31));
         let starts_before = cache.stats().start_points_saved;
         let tree_before = cache.tree.entries().len();
         let stitch_buckets_before = cache.stitch_index.len();
@@ -6882,10 +6897,10 @@ mod tests {
         let out_c = cache.apply_stitch_plan(&mut pools, &mut tbl_c, &mut st_c, &prompt_c, &plans_c[0]);
         assert_eq!(out_c, StitchApplyOutcome::Applied { stitched_tokens: 576, zero_copy_blocks: 0 });
         assert!(st_c.stitched_approx);
-        assert_eq!(st_c.written, 768);
+        assert_eq!(st_c.written, 1792);
         assert_eq!(cache.stats().cached_tokens_total, cached_total_before, "stitches must not inflate cached_tokens_total");
 
-        for b in 3..12usize {
+        for b in 19..28usize {
             let fe = tbl_c.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().unwrap();
             assert_test_full_block_rows_match(
                 pools.full.slot_bytes(fe.slot()).unwrap(),
@@ -6894,16 +6909,21 @@ mod tests {
             );
         }
         for b in 0..12u32 {
+            assert!(tbl_c.get(BlockKind::Window, BlockIndex::new(b)).unwrap().is_none(), "expired win {b} pruned");
+        }
+        for b in 12..28u32 {
             assert!(tbl_c.get(BlockKind::Window, BlockIndex::new(b)).unwrap().is_some(), "healing win {b} present");
         }
 
-        // Prefill the rest of prompt_c across EVERY (2048) and PROMPT (4096): ZERO EntryTree nodes, ZERO starts, ZERO stitch_index!
-        cache.ensure_span_blocks(&mut pools, &mut tbl_c, 768, 2048 - 768).unwrap();
-        cache.finish_prefill_span(&mut pools, &mut tbl_c, &mut st_c, &prompt_c, 768, 2048 - 768, || fake_cs(0x32));
+        // Prefill the rest of prompt_c across EVERY (2048, 4096) and PROMPT (6144): ZERO EntryTree nodes, ZERO starts, ZERO stitch_index!
+        cache.ensure_span_blocks(&mut pools, &mut tbl_c, 1792, 2048 - 1792).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_c, &mut st_c, &prompt_c, 1792, 2048 - 1792, || fake_cs(0x32));
         cache.ensure_span_blocks(&mut pools, &mut tbl_c, 2048, 4096 - 2048).unwrap();
         cache.finish_prefill_span(&mut pools, &mut tbl_c, &mut st_c, &prompt_c, 2048, 4096 - 2048, || fake_cs(0x33));
-        cache.ensure_span_blocks(&mut pools, &mut tbl_c, 4096, 4124 - 4096).unwrap();
-        cache.finish_prefill_span(&mut pools, &mut tbl_c, &mut st_c, &prompt_c, 4096, 4124 - 4096, || fake_cs(0x34));
+        cache.ensure_span_blocks(&mut pools, &mut tbl_c, 4096, 6144 - 4096).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_c, &mut st_c, &prompt_c, 4096, 6144 - 4096, || fake_cs(0x34));
+        cache.ensure_span_blocks(&mut pools, &mut tbl_c, 6144, 6164 - 6144).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_c, &mut st_c, &prompt_c, 6144, 6164 - 6144, || fake_cs(0x35));
 
         assert_eq!(cache.stats().start_points_saved, starts_before, "stitched lane must save zero RetainedStarts");
         assert_eq!(cache.tree.entries().len(), tree_before, "stitched lane must insert zero post-stitch EntryTree nodes");
@@ -6921,8 +6941,8 @@ mod tests {
             "exact request must never match a checkpoint from a prior stitched lane"
         );
         let dedups_before = cache.stats().shared_dedups;
-        cache.ensure_span_blocks(&mut pools, &mut tbl_exact, 0, 512).unwrap();
-        cache.finish_prefill_span(&mut pools, &mut tbl_exact, &mut st_exact, &prompt_c, 0, 512, || fake_cs(0x55));
+        cache.ensure_span_blocks(&mut pools, &mut tbl_exact, 0, 1408).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_exact, &mut st_exact, &prompt_c, 0, 1408, || fake_cs(0x55));
         assert_eq!(
             cache.stats().shared_dedups,
             dedups_before,
@@ -6947,37 +6967,37 @@ mod tests {
     #[test]
     fn kv_stitch_plans_and_applies_multiple_spans_in_single_prompt() {
         let kvb = 1u32;
-        let mut pools = BlockPools::with_capacities(224, 96, kvb).unwrap();
+        let mut pools = BlockPools::with_capacities(320, 96, kvb).unwrap();
         let mut cache = ServeBlockCache::new();
         cache.set_kv_stitch(true);
 
-        // Retain two independent exact donor files (`file_1` and `file_2`, 1,920 tokens = 30 blocks each).
-        let file_1: Vec<u32> = (0..1920u32).map(|i| 110_000 + i).collect();
-        let file_2: Vec<u32> = (0..1920u32).map(|i| 210_000 + i).collect();
+        // Retain two independent exact donor files (`file_1` and `file_2`, 2,944 tokens = 46 blocks each).
+        let file_1: Vec<u32> = (0..2944u32).map(|i| 110_000 + i).collect();
+        let file_2: Vec<u32> = (0..2944u32).map(|i| 210_000 + i).collect();
 
         for (tag, file_toks) in [(0x11u8, &file_1), (0x22u8, &file_2)] {
             let mut donor: Vec<u32> = (0..128u32).map(|i| u32::from(tag) * 1000 + i).collect();
             donor.extend_from_slice(file_toks);
-            donor.push(777_777); // total 2049 -> exact PROMPT checkpoint at 2048
+            donor.push(777_777); // total 3073 -> exact PROMPT checkpoint at 3072
             let mut tbl = BlockTable::new(128).unwrap();
             let mut st = LaneBlockState { prompt_len: donor.len(), ..Default::default() };
-            for b in 0..32usize {
+            for b in 0..48usize {
                 let p0 = b * BLOCK;
                 cache.ensure_span_blocks(&mut pools, &mut tbl, p0, BLOCK).unwrap();
                 let fe = tbl.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().unwrap();
                 stamp_test_full_block_rows(pools.full.slot_bytes_mut(fe.slot()).unwrap(), &donor[p0..p0 + BLOCK], kvb);
                 cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &donor, p0, BLOCK, || fake_cs(tag));
             }
-            cache.ensure_span_blocks(&mut pools, &mut tbl, 2048, 1).unwrap();
-            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &donor, 2048, 1, || fake_cs(tag));
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 3072, 1).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &donor, 3072, 1, || fake_cs(tag));
             cache.release_lane(&mut pools, &mut tbl, &mut st);
         }
 
         // Combined prompt: 128-tok header (aligned!) + file_1 + 151-tok bridge (+23 mod 64 unaligned!) + file_2 + 128-tok question.
         let mut combined: Vec<u32> = (0..128u32).map(|i| 310_000 + i).collect();
-        combined.extend_from_slice(&file_1); // [128 .. 2048)
-        combined.extend((0..151u32).map(|i| 320_000 + i)); // [2048 .. 2199)
-        combined.extend_from_slice(&file_2); // [2199 .. 4119)
+        combined.extend_from_slice(&file_1); // [128 .. 3072)
+        combined.extend((0..151u32).map(|i| 320_000 + i)); // [3072 .. 3223)
+        combined.extend_from_slice(&file_2); // [3223 .. 6167)
         combined.extend((0..128u32).map(|i| 330_000 + i));
 
         let plans = cache.plan_stitches(&pools, 0, &combined, 0);
@@ -6985,8 +7005,12 @@ mod tests {
         assert!(plans[0].span_end <= plans[1].stitch_start, "stitch spans must not overlap");
         for p in &plans {
             assert!(
+                p.stitch_start - p.span_start >= LEFT_HEAL_TOKENS,
+                "each span must reserve >= 1024 left-healing tokens"
+            );
+            assert!(
                 p.span_end - p.heal_start >= MIN_HEAL_TOKENS,
-                "each span must reserve >= 1536 healing tokens"
+                "each span must reserve >= 1536 right-healing tokens"
             );
         }
 
@@ -7033,25 +7057,25 @@ mod tests {
 
     #[test]
     fn kv_stitch_enforces_strict_namespace_isolation_and_eviction_cleanup() {
-        let mut pools = BlockPools::with_capacities(128, 64, 1).unwrap();
+        let mut pools = BlockPools::with_capacities(192, 64, 1).unwrap();
         let mut cache = ServeBlockCache::new();
         cache.set_kv_stitch(true);
 
-        let shared_file: Vec<u32> = (0..2048u32).map(|i| 30_000 + i).collect();
+        let shared_file: Vec<u32> = (0..3072u32).map(|i| 30_000 + i).collect();
         let mut tenant_a_prompt: Vec<u32> = (0..128u32).map(|i| 500 + i).collect();
         tenant_a_prompt.extend_from_slice(&shared_file);
-        tenant_a_prompt.extend((0..129u32).map(|i| 70_000 + i)); // 2305 tokens -> PROMPT start at 2304
+        tenant_a_prompt.extend((0..129u32).map(|i| 70_000 + i)); // 3329 tokens -> PROMPT start at 3328
 
         let mut tbl_a = BlockTable::new(96).unwrap();
         let mut st_a = LaneBlockState { namespace: 0xAAAA, prompt_len: tenant_a_prompt.len(), ..Default::default() };
         let _ = cache.begin_admit_bind_in_namespace(&mut pools, 0, &mut tbl_a, &mut st_a, 0xAAAA, &tenant_a_prompt);
-        cache.ensure_span_blocks(&mut pools, &mut tbl_a, 0, 2304).unwrap();
-        cache.finish_prefill_span(&mut pools, &mut tbl_a, &mut st_a, &tenant_a_prompt, 0, 2304, || fake_cs(0xAA));
-        cache.ensure_span_blocks(&mut pools, &mut tbl_a, 2304, 1).unwrap();
-        cache.finish_prefill_span(&mut pools, &mut tbl_a, &mut st_a, &tenant_a_prompt, 2304, 1, || fake_cs(0xAB));
+        cache.ensure_span_blocks(&mut pools, &mut tbl_a, 0, 3328).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_a, &mut st_a, &tenant_a_prompt, 0, 3328, || fake_cs(0xAA));
+        cache.ensure_span_blocks(&mut pools, &mut tbl_a, 3328, 1).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_a, &mut st_a, &tenant_a_prompt, 3328, 1, || fake_cs(0xAB));
         cache.release_lane(&mut pools, &mut tbl_a, &mut st_a);
 
-        // Shifted prompt (+19 tokens) with identical 2,048-token file body.
+        // Shifted prompt (+19 tokens) with identical 3,072-token file body.
         let mut shifted_prompt: Vec<u32> = (0..147u32).map(|i| 9_000 + i).collect();
         shifted_prompt.extend_from_slice(&shared_file);
         shifted_prompt.extend((0..129u32).map(|i| 80_000 + i));
@@ -7112,10 +7136,10 @@ mod tests {
         let hmac_key = crate::ikv::IkvHmacKey::from_bytes(b"block-cache-test-hmac-key-32byte").unwrap();
         let page_bytes = crate::blocks::BlockKind::Full.stride_bytes(kvb).unwrap() as usize;
 
-        // Build a 2,176-token (34-page) synthetic .ikv cartridge with deterministic per-token K/V rows.
-        let cart_toks: Vec<u32> = (0..2176u32).map(|i| 120_000 + i).collect();
-        let mut full_pages: Vec<Vec<u8>> = Vec::with_capacity(34);
-        for p in 0..34usize {
+        // Build a 3,200-token (50-page) synthetic .ikv cartridge with deterministic per-token K/V rows.
+        let cart_toks: Vec<u32> = (0..3200u32).map(|i| 120_000 + i).collect();
+        let mut full_pages: Vec<Vec<u8>> = Vec::with_capacity(50);
+        for p in 0..50usize {
             let mut page = vec![0u8; page_bytes];
             stamp_test_full_block_rows(&mut page, &cart_toks[p * BLOCK..(p + 1) * BLOCK], kvb);
             full_pages.push(page);
@@ -7140,14 +7164,14 @@ mod tests {
         );
         assert_eq!(cat.len(), 1);
 
-        let mut pools = BlockPools::with_capacities(128, 64, kvb).unwrap();
+        let mut pools = BlockPools::with_capacities(192, 64, kvb).unwrap();
         let mut cache = ServeBlockCache::new();
         cache.set_kv_stitch(true);
         cache.set_ikv_catalog(cat);
         assert_eq!(cache.stats().ikv_cartridges_loaded, 1);
         assert_eq!(cache.stats().ikv_quarantined, 0);
 
-        // Prompt has an unaligned 83-token prefix (83 % 64 == 19) + 2,176-token file + 128-token question.
+        // Prompt has an unaligned 83-token prefix (83 % 64 == 19) + 3,200-token file + 128-token question.
         let mut prompt: Vec<u32> = (0..83u32).map(|i| 4_000 + i).collect();
         prompt.extend_from_slice(&cart_toks);
         prompt.extend((0..128u32).map(|i| 90_000 + i));
@@ -7158,14 +7182,16 @@ mod tests {
         // 1. Background non-blocking `start_stitch_plan` -> `Staging` -> `poll_ikv_stages`!
         let plans = cache.plan_stitches(&pools, 0, &prompt, 0);
         assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].stitch_start, 128);
-        assert_eq!(plans[0].heal_start, 704);
+        assert_eq!(plans[0].span_start, 83);
+        assert_eq!(plans[0].stitch_start, 1152);
+        assert_eq!(plans[0].heal_start, 1728);
+        assert_eq!(plans[0].span_end, 3283);
 
         let mut tbl = BlockTable::new(96).unwrap();
         let mut st = LaneBlockState { namespace: 0, prompt_len: prompt.len(), ..Default::default() };
         let _ = cache.begin_admit_bind(&mut pools, 0, &mut tbl, &mut st, &prompt);
-        cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 128).unwrap();
-        cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, 0, 128, || fake_cs(1));
+        cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 1152).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, 0, 1152, || fake_cs(1));
         assert_eq!(
             cache.start_stitch_plan(&mut pools, 0, &mut tbl, &mut st, &prompt, &plans[0]),
             StitchStartOutcome::Staging
@@ -7183,8 +7209,8 @@ mod tests {
         assert_eq!(done.stitched_tokens, Some(576));
         assert!(!done.corrupt_fallback);
         assert!(st.stitched_approx);
-        assert_eq!(st.written, 704);
-        for b in 2..11usize {
+        assert_eq!(st.written, 1728);
+        for b in 18..27usize {
             let fe = tbl.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().unwrap();
             assert_test_full_block_rows_match(
                 pools.full.slot_bytes(fe.slot()).unwrap(),
@@ -7194,20 +7220,20 @@ mod tests {
         }
         cache.release_lane(&mut pools, &mut tbl, &mut st);
 
-        // 2. Plant a 1-byte bit-flip inside page 1 on disk while mounted:
+        // 2. Plant a 1-byte bit-flip inside page 20 on disk while mounted (inside read range pages 16..=25):
         //    background staging detects the SHA-256 mismatch, quarantines the cartridge (`ikv_quarantined == 1`),
         //    rolls back all reserved slots with zero leaks, AND subsequent `plan_stitches` never retries it!
         {
             let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&ikv_path).unwrap();
-            f.seek(SeekFrom::Start(hdr.full_pages_off + (page_bytes as u64) + 333)).unwrap();
+            f.seek(SeekFrom::Start(hdr.full_pages_off + 20 * (page_bytes as u64) + 333)).unwrap();
             f.write_all(&[0xFF]).unwrap();
             f.sync_all().unwrap();
         }
         let mut tbl2 = BlockTable::new(96).unwrap();
         let mut st2 = LaneBlockState { namespace: 0, prompt_len: prompt.len(), ..Default::default() };
         let _ = cache.begin_admit_bind(&mut pools, 1, &mut tbl2, &mut st2, &prompt);
-        cache.ensure_span_blocks(&mut pools, &mut tbl2, 0, 128).unwrap();
-        cache.finish_prefill_span(&mut pools, &mut tbl2, &mut st2, &prompt, 0, 128, || fake_cs(2));
+        cache.ensure_span_blocks(&mut pools, &mut tbl2, 0, 1152).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl2, &mut st2, &prompt, 0, 1152, || fake_cs(2));
         assert_eq!(
             cache.start_stitch_plan(&mut pools, 1, &mut tbl2, &mut st2, &prompt, &plans[0]),
             StitchStartOutcome::Staging
@@ -7224,8 +7250,8 @@ mod tests {
         assert!(aborted.corrupt_fallback && aborted.stitched_tokens.is_none());
         assert_eq!(cache.stats().corrupt_fallbacks, 1);
         assert_eq!(cache.stats().ikv_quarantined, 1, "corrupt runtime page must quarantine cartridge");
-        assert_eq!(st2.written, 128, "lane cursor must remain at stitch_start for clean fallback prefill");
-        assert!(tbl2.get(BlockKind::Full, BlockIndex::new(2)).unwrap().is_none(), "staged slots must be rolled back");
+        assert_eq!(st2.written, 1152, "lane cursor must remain at stitch_start for clean fallback prefill");
+        assert!(tbl2.get(BlockKind::Full, BlockIndex::new(18)).unwrap().is_none(), "staged slots must be rolled back");
 
         // Subsequent requests skip the quarantined cartridge immediately in `plan_stitches` and `apply_stitch_plan`!
         assert!(
@@ -7253,30 +7279,30 @@ mod tests {
         let hmac_key = crate::ikv::IkvHmacKey::from_bytes(b"diag-edit-test-hmac-key-32-bytes").unwrap();
         let page_bytes = crate::blocks::BlockKind::Full.stride_bytes(kvb).unwrap() as usize;
 
-        // Original 2,560-token (40-block) file:
-        // [0..64) matching header + token [64] (will be edited in query!) + [65..2560) 2,495-token identical suffix!
-        let orig_file: Vec<u32> = (0..2560u32).map(|i| 150_000 + i).collect();
+        // Original 3,584-token (56-block) file:
+        // [0..64) matching header + token [64] (will be edited in query!) + [65..3584) 3,519-token identical suffix!
+        let orig_file: Vec<u32> = (0..3584u32).map(|i| 150_000 + i).collect();
         let mut edited_file = orig_file.clone();
-        edited_file[64] = 999_999; // 1-token in-place edit -> suffix [65..2560) stays on the EXACT SAME diagonal!
+        edited_file[64] = 999_999; // 1-token in-place edit -> suffix [65..3584) stays on the EXACT SAME diagonal!
 
         // Shifted query prompt (+19 unaligned header):
         let mut query_prompt: Vec<u32> = (0..83u32).map(|i| 7_000 + i).collect();
-        query_prompt.extend_from_slice(&edited_file); // [83..147) matches [0..64), [147] edited, [148..2643) matches [65..2560)!
+        query_prompt.extend_from_slice(&edited_file); // [83..147) matches [0..64), [147] edited, [148..3667) matches [65..3584)!
         query_prompt.extend((0..128u32).map(|i| 8_000 + i));
 
         // Case A: `RetainedStart` donor with `orig_file`!
         {
-            let mut pools = BlockPools::with_capacities(160, 64, kvb).unwrap();
+            let mut pools = BlockPools::with_capacities(224, 64, kvb).unwrap();
             let mut cache = ServeBlockCache::new();
             cache.set_kv_stitch(true);
 
             let mut donor_prompt: Vec<u32> = (0..128u32).map(|i| 5_000 + i).collect();
             donor_prompt.extend_from_slice(&orig_file);
-            donor_prompt.push(555_555); // total 2,689 -> exact PROMPT start saved at 2,688 (42 blocks)
+            donor_prompt.push(555_555); // total 3,713 -> exact PROMPT start saved at 3,712 (58 blocks)
 
             let mut tbl_d = BlockTable::new(96).unwrap();
             let mut st_d = LaneBlockState { prompt_len: donor_prompt.len(), ..Default::default() };
-            for b in 0..42usize {
+            for b in 0..58usize {
                 let p0 = b * BLOCK;
                 cache.ensure_span_blocks(&mut pools, &mut tbl_d, p0, BLOCK).unwrap();
                 let fe = tbl_d.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().unwrap();
@@ -7287,28 +7313,29 @@ mod tests {
                 );
                 cache.finish_prefill_span(&mut pools, &mut tbl_d, &mut st_d, &donor_prompt, p0, BLOCK, || fake_cs(0x44));
             }
-            cache.ensure_span_blocks(&mut pools, &mut tbl_d, 2688, 1).unwrap();
-            cache.finish_prefill_span(&mut pools, &mut tbl_d, &mut st_d, &donor_prompt, 2688, 1, || fake_cs(0x45));
+            cache.ensure_span_blocks(&mut pools, &mut tbl_d, 3712, 1).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl_d, &mut st_d, &donor_prompt, 3712, 1, || fake_cs(0x45));
             cache.release_lane(&mut pools, &mut tbl_d, &mut st_d);
 
             let ret_plans = cache.plan_stitches(&pools, 0, &query_prompt, 0);
             assert_eq!(
                 ret_plans.len(),
                 1,
-                "RetainedStart planner must revisit same diagonal past 1-token edit and stitch the 2,495-token suffix"
+                "RetainedStart planner must revisit same diagonal past 1-token edit and stitch the 3,519-token suffix"
             );
-            // Suffix starts at query_prompt[148] -> stitch_start = ceil(148/64)*64 = 192; span_end = 2643 -> heal_start = ((2643-1536)/64)*64 = 1088!
-            assert_eq!(ret_plans[0].stitch_start, 192);
-            assert_eq!(ret_plans[0].heal_start, 1088);
-            assert_eq!(ret_plans[0].span_end, 2643);
+            // Suffix starts at query_prompt[148] -> stitch_start = ceil((148+1024)/64)*64 = 1216; span_end = 3667 -> heal_start = ((3667-1536)/64)*64 = 2112!
+            assert_eq!(ret_plans[0].span_start, 148);
+            assert_eq!(ret_plans[0].stitch_start, 1216);
+            assert_eq!(ret_plans[0].heal_start, 2112);
+            assert_eq!(ret_plans[0].span_end, 3667);
 
             let mut tbl_q = BlockTable::new(96).unwrap();
             let mut st_q = LaneBlockState { prompt_len: query_prompt.len(), ..Default::default() };
-            cache.ensure_span_blocks(&mut pools, &mut tbl_q, 0, 192).unwrap();
-            cache.finish_prefill_span(&mut pools, &mut tbl_q, &mut st_q, &query_prompt, 0, 192, || fake_cs(0x46));
+            cache.ensure_span_blocks(&mut pools, &mut tbl_q, 0, 1216).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl_q, &mut st_q, &query_prompt, 0, 1216, || fake_cs(0x46));
             let out = cache.apply_stitch_plan(&mut pools, &mut tbl_q, &mut st_q, &query_prompt, &ret_plans[0]);
             assert_eq!(out, StitchApplyOutcome::Applied { stitched_tokens: 896, zero_copy_blocks: 0 });
-            for b in 3..17usize {
+            for b in 19..33usize {
                 let fe = tbl_q.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().unwrap();
                 assert_test_full_block_rows_match(
                     pools.full.slot_bytes(fe.slot()).unwrap(),
@@ -7327,8 +7354,8 @@ mod tests {
             #[cfg(unix)]
             std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-            let mut full_pages: Vec<Vec<u8>> = Vec::with_capacity(40);
-            for p in 0..40usize {
+            let mut full_pages: Vec<Vec<u8>> = Vec::with_capacity(56);
+            for p in 0..56usize {
                 let mut page = vec![0u8; page_bytes];
                 stamp_test_full_block_rows(&mut page, &orig_file[p * BLOCK..(p + 1) * BLOCK], kvb);
                 full_pages.push(page);
@@ -7351,7 +7378,7 @@ mod tests {
                 crate::ikv::IkvCatalog::load_dir(&dir.0, kvb, vocab, model_fp, false, &hmac_key).unwrap(),
             );
 
-            let mut pools = BlockPools::with_capacities(160, 64, kvb).unwrap();
+            let mut pools = BlockPools::with_capacities(224, 64, kvb).unwrap();
             let mut cache = ServeBlockCache::new();
             cache.set_kv_stitch(true);
             cache.set_ikv_catalog(cat);
@@ -7360,19 +7387,20 @@ mod tests {
             assert_eq!(
                 ikv_plans.len(),
                 1,
-                "MountedIkv planner must revisit same diagonal past 1-token edit and stitch the 2,495-token suffix"
+                "MountedIkv planner must revisit same diagonal past 1-token edit and stitch the 3,519-token suffix"
             );
-            assert_eq!(ikv_plans[0].stitch_start, 192);
-            assert_eq!(ikv_plans[0].heal_start, 1088);
-            assert_eq!(ikv_plans[0].span_end, 2643);
+            assert_eq!(ikv_plans[0].span_start, 148);
+            assert_eq!(ikv_plans[0].stitch_start, 1216);
+            assert_eq!(ikv_plans[0].heal_start, 2112);
+            assert_eq!(ikv_plans[0].span_end, 3667);
 
             let mut tbl_q = BlockTable::new(96).unwrap();
             let mut st_q = LaneBlockState { prompt_len: query_prompt.len(), ..Default::default() };
-            cache.ensure_span_blocks(&mut pools, &mut tbl_q, 0, 192).unwrap();
-            cache.finish_prefill_span(&mut pools, &mut tbl_q, &mut st_q, &query_prompt, 0, 192, || fake_cs(0x47));
+            cache.ensure_span_blocks(&mut pools, &mut tbl_q, 0, 1216).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl_q, &mut st_q, &query_prompt, 0, 1216, || fake_cs(0x47));
             let out = cache.apply_stitch_plan(&mut pools, &mut tbl_q, &mut st_q, &query_prompt, &ikv_plans[0]);
             assert_eq!(out, StitchApplyOutcome::Applied { stitched_tokens: 896, zero_copy_blocks: 0 });
-            for b in 3..17usize {
+            for b in 19..33usize {
                 let fe = tbl_q.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().unwrap();
                 assert_test_full_block_rows_match(
                     pools.full.slot_bytes(fe.slot()).unwrap(),

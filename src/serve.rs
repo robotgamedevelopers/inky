@@ -12550,8 +12550,11 @@ mod tests {
                 .unwrap_err();
         assert!(bad_hmac_err.contains("rule hmac"), "got: {bad_hmac_err}");
 
-        let q1 = "\n\nBased ONLY on `validate_effort` at the top of this file, what exact number does \"medium\" map to and what exact number does \"xhigh\" map to? Reply concisely.";
-        let q2 = "\n\nBased ONLY on `MAX_IMAGE_BYTES` and `validate_effort` in this file, explain in two sentences how `validate_effort` parses numeric strings and rejects `NaN`.";
+        let needle_1 = "\npub(super) enum RenderError {\n    Invalid(String),\n    TooLong,\n}\n";
+        let needle_2a = "\n            text(&mut t, \"tool_declare\")?;\n";
+        let needle_2b = "\n        let role = if role == \"developer\" { \"system\" } else { role };\n";
+        let q1 = "\n\nFrom `src/serve/prompt.rs` above, reproduce the exact 4-line `pub(super) enum RenderError` declaration verbatim, starting with `pub(super) enum RenderError` (omit `#[derive(Debug)]`). Reply with ONLY those raw Rust lines and no markdown fences.";
+        let q2 = "\n\nFrom `render_limited` in `src/serve/prompt.rs` above, reproduce the exact single Rust `let role = if role == \"developer\" ...;` statement verbatim. Reply with ONLY that single raw Rust line and no markdown fences.";
 
         let pfx_a = "Card A task context: review prompt rendering.\nFile `src/serve/prompt.rs`:\n";
         let base_a = render(
@@ -12562,7 +12565,7 @@ mod tests {
         )
         .unwrap();
 
-        let make_shifted_prompt = |seed_header: &str, question: &str, want_shift: isize| -> Vec<u32> {
+        let make_shifted_prompt = |seed_header: &str, question: &str, want_shift: isize, open_content: bool| -> Vec<u32> {
             let mut pfx = seed_header.to_string();
             let ref_toks = render(
                 &tk,
@@ -12572,13 +12575,18 @@ mod tests {
             )
             .unwrap();
             loop {
-                let cand = render(
+                let mut cand = render(
                     &tk,
                     &sp,
                     &json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": format!("{pfx}{file_text}{question}")}]}),
                     "none",
                 )
                 .unwrap();
+                if open_content {
+                    // Canonical Inkling-2-Mini empty-thought assistant header so steps 0..N measure
+                    // actual factual answer tokens retrieved from `[stitch_start .. heal_start)`.
+                    cand.extend_from_slice(&[sp.msg_model, sp.c_think, sp.end, sp.msg_model, sp.c_text]);
+                }
                 if (cand.len() as isize - ref_toks.len() as isize).rem_euclid(64) == want_shift {
                     return cand;
                 }
@@ -12590,11 +12598,19 @@ mod tests {
             "Card B1 task context (ticket #4821, unaligned +19 shift):\nFile `src/serve/prompt.rs`:\n",
             q1,
             19,
+            true,
         );
         let prompt_b2 = make_shifted_prompt(
             "Card B2 audit context (ticket #9104, second distinct prompt with +37 shift):\nFile `src/serve/prompt.rs`:\n",
             q2,
             37,
+            true,
+        );
+        let sched_b1 = make_shifted_prompt(
+            "Card B1 task context (ticket #4821, unaligned +19 shift):\nFile `src/serve/prompt.rs`:\n",
+            q1,
+            19,
+            false,
         );
 
         let argmax = |v: &[f32]| crate::sampler::checked_argmax(v).unwrap();
@@ -12718,6 +12734,9 @@ mod tests {
             step_logits.push(lg0);
 
             for step_i in 0..n_decode {
+                if next_tok == sp.end || next_tok == sp.end_sampling || next_tok == tk.eos {
+                    break;
+                }
                 let pos = prompt_toks.len() + step_i;
                 {
                     let mut pools = eng.block_pool().borrow_mut();
@@ -12750,6 +12769,46 @@ mod tests {
             (step_logits, sampled_toks, prefill_ms, stitched_toks)
         };
 
+        // Verify programmatically that BOTH factual target snippets sit 100% strictly inside `[stitch_start .. heal_start)`!
+        {
+            let cat_check = Arc::new(
+                crate::ikv::IkvCatalog::load_dir(&work_dir.0, 2, vocab_u32, model_fp, eff_no_mpp, &hmac_key).unwrap(),
+            );
+            let mut check_cache = ServeBlockCache::new();
+            check_cache.set_kv_stitch(true);
+            check_cache.set_ikv_catalog(cat_check);
+            let pools = eng.block_pool().borrow();
+            let find_subslice = |hay: &[u32], sub: &[u32]| -> (usize, usize) {
+                let pos = hay
+                    .windows(sub.len())
+                    .position(|w| w == sub)
+                    .expect("target snippet tokens must appear verbatim in rendered prompt");
+                (pos, pos + sub.len())
+            };
+            for (lbl, p_toks, snippets) in [
+                ("prompt_1 (+19)", &prompt_b1, vec![needle_1]),
+                ("prompt_2 (+37)", &prompt_b2, vec![needle_2a, needle_2b]),
+            ] {
+                let ps = check_cache.plan_stitches(&pools, 0, p_toks, 0);
+                assert_eq!(ps.len(), 1);
+                for snip in snippets {
+                    let full_sub = tk.encode(snip, false);
+                    let sub = &full_sub[1..full_sub.len() - 1];
+                    let (n_lo, n_hi) = find_subslice(p_toks, sub);
+                    eprintln!(
+                        "[{lbl} interior check] snippet [{}..{}) strictly inside stitched [{}..{}) (span_end={})",
+                        n_lo, n_hi, ps[0].stitch_start, ps[0].heal_start, ps[0].span_end
+                    );
+                    assert!(
+                        n_lo >= ps[0].stitch_start && n_hi <= ps[0].heal_start,
+                        "{lbl}: target snippet [{n_lo}..{n_hi}) is NOT strictly inside stitched [{}, {})!",
+                        ps[0].stitch_start,
+                        ps[0].heal_start
+                    );
+                }
+            }
+        }
+
         // Warm Metal pipelines once before timing!
         let _ = run_isolated_trajectory(&prompt_b1, true, None, 1);
 
@@ -12760,10 +12819,12 @@ mod tests {
             let (ikv_lgs, ikv_toks, ikv_ms, ikv_st) = run_isolated_trajectory(p_toks, true, None, 7);
             assert_eq!(cold_st, 0);
             assert!(ikv_st >= 1792, "{label}: expected >= 1792 stitched tokens, got {ikv_st}");
+            assert_eq!(cold_lgs.len(), 8, "{label}: expected full 8 decode steps, got {}", cold_lgs.len());
+            assert_eq!(ikv_lgs.len(), 8, "{label}: expected full 8 decode steps, got {}", ikv_lgs.len());
 
             let mut worst_kl = 0.0f64;
-            let mut min_content_kl = f64::INFINITY;
-            let mut sum_content_kl = 0.0f64;
+            let mut min_kl = f64::INFINITY;
+            let mut sum_kl = 0.0f64;
             let mut worst_max_abs = 0.0f64;
             let mut sum_mean_abs = 0.0f64;
             let mut argmax_agree = 0usize;
@@ -12778,10 +12839,9 @@ mod tests {
                         "[{label} ({shift_tag}) prefill_ms] cold={cold_ms:.1} ms vs ikv={ikv_ms:.1} ms ({:.2}x), stitched={ikv_st} toks",
                         cold_ms / ikv_ms,
                     );
-                } else {
-                    min_content_kl = min_content_kl.min(kl);
-                    sum_content_kl += kl;
                 }
+                min_kl = min_kl.min(kl);
+                sum_kl += kl;
                 eprintln!(
                     "[{label} ({shift_tag}) step {s}] tok=({} vs {}) KL={kl:.4e} max_abs_logit_diff={mx:.4e} mean_abs_logit_diff={mn:.4e} top5={top5:?}",
                     cold_toks[s], ikv_toks[s],
@@ -12793,21 +12853,25 @@ mod tests {
                 worst_max_abs = worst_max_abs.max(mx);
                 sum_mean_abs += mn;
             }
-            let mean_content_kl = sum_content_kl / ((cold_lgs.len() - 1) as f64);
+            let mean_kl = sum_kl / (cold_lgs.len() as f64);
             let avg_mean_abs = sum_mean_abs / (cold_lgs.len() as f64);
+            let raw_bytes: Vec<u8> = ikv_toks.iter().flat_map(|&id| tk.decode_bytes(id)).collect();
+            let decoded_ans = String::from_utf8_lossy(&raw_bytes).into_owned();
             eprintln!(
-                "[{label} ({shift_tag}) 8-step summary] argmax_agree={argmax_agree}/{} min_KL(steps1..7)={min_content_kl:.4e} mean_KL(steps1..7)={mean_content_kl:.4e} worst_KL={worst_kl:.4e} worst_max_abs_logit_diff={worst_max_abs:.4e} avg_mean_abs_logit_diff={avg_mean_abs:.4e}",
+                "[{label} ({shift_tag}) {}-step summary] argmax_agree={argmax_agree}/{} min_KL={min_kl:.4e} mean_KL={mean_kl:.4e} worst_KL={worst_kl:.4e} worst_max_abs_logit_diff={worst_max_abs:.4e} avg_mean_abs_logit_diff={avg_mean_abs:.4e} decoded={decoded_ans:?}",
+                cold_lgs.len(),
                 cold_lgs.len(),
             );
             if argmax_agree != cold_lgs.len() {
                 failures.push(format!(
-                    "{label}: non-forced greedy top-1 tokens must agree 100% (8/8), got {argmax_agree}/{}",
+                    "{label}: non-forced greedy top-1 tokens must agree 100% ({0}/{0}), got {argmax_agree}/{0}",
                     cold_lgs.len()
                 ));
             }
             if !worst_kl.is_finite() || worst_kl >= 0.02 {
                 failures.push(format!(
-                    "{label}: expected strict worst KL < 0.02 nats across all 8 steps, got {worst_kl:.4e}"
+                    "{label}: expected strict worst KL < 0.02 nats across all {} steps, got {worst_kl:.4e}",
+                    cold_lgs.len()
                 ));
             }
         }
@@ -12824,7 +12888,7 @@ mod tests {
         let metrics = Arc::new(Mutex::new(Counters::new(Instant::now())));
         let tk_c = tk.clone();
         let a_toks = base_a.clone();
-        let b_toks = prompt_b1.clone();
+        let b_toks = sched_b1.clone();
         let client = std::thread::spawn(move || {
             let admission = AdmissionGate::new(2, 2, Duration::from_secs(10));
             let send_one = |seq: u64, toks: Vec<u32>| -> (String, usize) {
@@ -12888,12 +12952,12 @@ mod tests {
             "StitchTelemetry must report >= 1792 stitched tokens"
         );
         assert!(
-            ans_a.contains("0.7") && ans_a.contains("0.99"),
-            "Card A cold factual answer missing 0.7 / 0.99: {ans_a:?}"
+            ans_a.contains("Invalid") && ans_a.contains("TooLong"),
+            "Card A cold factual answer missing Invalid / TooLong: {ans_a:?}"
         );
         assert!(
-            ans_b.contains("0.7") && ans_b.contains("0.99"),
-            "Card B stitched factual answer missing 0.7 / 0.99: {ans_b:?}"
+            ans_b.contains("Invalid") && ans_b.contains("TooLong"),
+            "Card B stitched factual answer missing Invalid / TooLong: {ans_b:?}"
         );
 
         // End-to-end `serve::scheduler` check with mounted `IkvCatalog` + background `IkvStageWorker`!
@@ -12910,7 +12974,7 @@ mod tests {
         let active_lanes2 = Arc::new(AtomicUsize::new(0));
         let metrics2 = Arc::new(Mutex::new(Counters::new(Instant::now())));
         let tk_c2 = tk.clone();
-        let b2_toks = prompt_b1.clone();
+        let b2_toks = sched_b1.clone();
         let client2 = std::thread::spawn(move || {
             let admission = AdmissionGate::new(2, 2, Duration::from_secs(10));
             let (out, events) = job_events();
@@ -12964,8 +13028,8 @@ mod tests {
         assert_eq!(stt_ikv.stitch_hits.load(Ordering::Relaxed), 1);
         assert!(stt_ikv.stitched_tokens_total.load(Ordering::Relaxed) >= 1792);
         assert!(
-            ans_ikv.contains("0.7") && ans_ikv.contains("0.99"),
-            "async .ikv stitched factual answer missing 0.7 / 0.99: {ans_ikv:?}"
+            ans_ikv.contains("Invalid") && ans_ikv.contains("TooLong"),
+            "async .ikv stitched factual answer missing Invalid / TooLong: {ans_ikv:?}"
         );
 
         // Planted-corruption negative control: flip 1 byte in `.ikv` on disk -> `inspect_ikv_file` and `IkvCatalog::load_dir` MUST refuse!

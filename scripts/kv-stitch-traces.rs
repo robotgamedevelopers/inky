@@ -83,6 +83,7 @@ struct TraceMeta {
     planned_count: usize,
     applied: bool,
     active_lane: usize,
+    span_start: usize,
     stitch_start: usize,
     heal_start: usize,
     span_end: usize,
@@ -126,7 +127,7 @@ impl StitchTraceEmitter {
              laneSealedLen |-> <<{}, {}>>, \
              retainedStarts |-> {}, treeNodes |-> {}, stitchBuckets |-> {}, \
              hasDonor |-> {}, queryNs |-> {}, donorNs |-> {}, plannedCount |-> {}, applied |-> {}, \
-             activeLane |-> {}, stitchStart |-> {}, healStart |-> {}, spanEnd |-> {}, \
+             activeLane |-> {}, spanStart |-> {}, stitchStart |-> {}, healStart |-> {}, spanEnd |-> {}, \
              preStitchSealedLen |-> {}, preStitchStarts |-> {}, \
              preStitchTreeNodes |-> {}, preStitchBuckets |-> {}, \
              ikvCartQuarantined |-> {}, ikvQuarantinedStat |-> {}]",
@@ -156,6 +157,7 @@ impl StitchTraceEmitter {
             meta.planned_count,
             tla_bool(meta.applied),
             meta.active_lane.max(1),
+            meta.span_start,
             meta.stitch_start,
             meta.heal_start,
             meta.span_end,
@@ -171,29 +173,29 @@ impl StitchTraceEmitter {
 }
 
 fn run_stitch_scenario(work_dir: &Path) -> Vec<String> {
-    let mut pools = BlockPools::with_capacities(128, 64, 1).expect("pools");
+    let mut pools = BlockPools::with_capacities(192, 64, 1).expect("pools");
     let mut cache = ServeBlockCache::new();
     cache.set_kv_stitch(true);
 
     let mut tables = [
-        BlockTable::new(64).expect("tbl0"),
-        BlockTable::new(64).expect("tbl1"),
+        BlockTable::new(96).expect("tbl0"),
+        BlockTable::new(96).expect("tbl1"),
     ];
     let mut states = [LaneBlockState::default(), LaneBlockState::default()];
     let mut em = StitchTraceEmitter::new();
     em.emit("init", &cache, &pools, &tables, &states, TraceMeta::default());
 
-    // 1. Tenant A (0xAAAA) retains an exact 2,560-token prompt containing a 2,176-token shared file.
-    let file_span: Vec<u32> = (0..2176u32).map(|i| 10_000 + i).collect();
+    // 1. Tenant A (0xAAAA) retains an exact 3,584-token prompt containing a 3,200-token shared file.
+    let file_span: Vec<u32> = (0..3200u32).map(|i| 10_000 + i).collect();
     let mut prompt_a: Vec<u32> = (0..128u32).map(|i| 1_000 + i).collect();
     prompt_a.extend_from_slice(&file_span);
     prompt_a.extend((0..257u32).map(|i| 40_000 + i));
 
     let _ = cache.begin_admit_bind_in_namespace(&mut pools, 0, &mut tables[0], &mut states[0], 0xAAAA, &prompt_a);
-    cache.ensure_span_blocks(&mut pools, &mut tables[0], 0, 2560).expect("prefill a");
-    cache.finish_prefill_span(&mut pools, &mut tables[0], &mut states[0], &prompt_a, 0, 2560, || vec![0x11; 64]);
-    cache.ensure_span_blocks(&mut pools, &mut tables[0], 2560, 1).expect("prefill a tail");
-    cache.finish_prefill_span(&mut pools, &mut tables[0], &mut states[0], &prompt_a, 2560, 1, || vec![0x12; 64]);
+    cache.ensure_span_blocks(&mut pools, &mut tables[0], 0, 3584).expect("prefill a");
+    cache.finish_prefill_span(&mut pools, &mut tables[0], &mut states[0], &prompt_a, 0, 3584, || vec![0x11; 64]);
+    cache.ensure_span_blocks(&mut pools, &mut tables[0], 3584, 1).expect("prefill a tail");
+    cache.finish_prefill_span(&mut pools, &mut tables[0], &mut states[0], &prompt_a, 3584, 1, || vec![0x12; 64]);
     cache.release_lane(&mut pools, &mut tables[0], &mut states[0]);
     em.emit("retain_source", &cache, &pools, &tables, &states, TraceMeta::default());
 
@@ -254,10 +256,10 @@ fn run_stitch_scenario(work_dir: &Path) -> Vec<String> {
     );
 
     // 3. Unaligned (+19) row-copy stitch on Lane 1 (`0xAAAA`) FIRST, THEN aligned zero-copy stitch
-    //    on Lane 0 (`0xAAAA`), recording `span_end` directly from `StitchSpanPlan::span_end`.
+    //    on Lane 0 (`0xAAAA`), recording `span_start` / `span_end` directly from `StitchSpanPlan`.
     let mut prompt_unaligned: Vec<u32> = (0..147u32).map(|i| 3_000 + i).collect();
-    prompt_unaligned.extend_from_slice(&file_span); // [147 .. 2323), odd s_end = 2323!
-    prompt_unaligned.extend((0..110u32).map(|i| 60_000 + i)); // total 2433 -> crosses EVERY (2048) and PROMPT (2432)
+    prompt_unaligned.extend_from_slice(&file_span); // [147 .. 3347), odd s_end = 3347!
+    prompt_unaligned.extend((0..110u32).map(|i| 60_000 + i)); // total 3457 -> crosses EVERY (2048) and PROMPT (3456)
     let plans_u = cache.plan_stitches(&pools, 0xAAAA, &prompt_unaligned, 0);
     assert_eq!(plans_u.len(), 1);
 
@@ -283,6 +285,7 @@ fn run_stitch_scenario(work_dir: &Path) -> Vec<String> {
             donor_ns: 0xAAAA,
             applied: true,
             active_lane: 2,
+            span_start: plans_u[0].span_start,
             stitch_start: plans_u[0].stitch_start,
             heal_start: plans_u[0].heal_start,
             span_end: plans_u[0].span_end,
@@ -317,6 +320,7 @@ fn run_stitch_scenario(work_dir: &Path) -> Vec<String> {
             donor_ns: 0xAAAA,
             applied: true,
             active_lane: 1,
+            span_start: plans_a[0].span_start,
             stitch_start: plans_a[0].stitch_start,
             heal_start: plans_a[0].heal_start,
             span_end: plans_a[0].span_end,
@@ -329,7 +333,7 @@ fn run_stitch_scenario(work_dir: &Path) -> Vec<String> {
     cache.shutdown(&mut pools);
     em.emit("evict_source_while_stitched", &cache, &pools, &tables, &states, TraceMeta::default());
 
-    // 5. Prefill Lane 1 across BOTH `EVERY` (2048) and `PROMPT` (2432):
+    // 5. Prefill Lane 1 across BOTH `EVERY` (2048) and `PROMPT` (3456):
     //    `stitched_approx` provenance isolation must leave `starts`, `treeNodes`, and `stitchBuckets` untouched!
     let pre_snap = {
         let refs: Vec<(&BlockTable, &LaneBlockState)> = tables.iter().zip(states.iter()).collect();
@@ -349,15 +353,15 @@ fn run_stitch_scenario(work_dir: &Path) -> Vec<String> {
         );
     }
     let resume = u_heal.max(2048);
-    if resume < 2432 {
-        cache.ensure_span_blocks(&mut pools, &mut tables[1], resume, 2432 - resume).expect("heal to 2432");
+    if resume < 3456 {
+        cache.ensure_span_blocks(&mut pools, &mut tables[1], resume, 3456 - resume).expect("heal to 3456");
         cache.finish_prefill_span(
             &mut pools,
             &mut tables[1],
             &mut states[1],
             &prompt_unaligned,
             resume,
-            2432 - resume,
+            3456 - resume,
             || vec![0x43; 64],
         );
     }
@@ -390,7 +394,7 @@ fn run_stitch_scenario(work_dir: &Path) -> Vec<String> {
 
     let hmac_key = IkvHmacKey::from_bytes(b"trace-ikv-hmac-secret-key-32byte").expect("hmac key");
     let page_stride = BlockKind::Full.stride_bytes(1).expect("stride") as usize;
-    let ikv_toks: Vec<u32> = (0..2181u32).map(|i| 70_000 + i).collect();
+    let ikv_toks: Vec<u32> = (0..3205u32).map(|i| 70_000 + i).collect();
     let n_pages = ikv_toks.len().div_ceil(BLOCK);
     let full_pages: Vec<Vec<u8>> = (0..n_pages).map(|p| vec![(p as u8).wrapping_add(1); page_stride]).collect();
     let ikv_path = ikv_dir.join("trace_cart.ikv");
@@ -454,6 +458,7 @@ fn run_stitch_scenario(work_dir: &Path) -> Vec<String> {
             donor_ns: 0,
             applied: true,
             active_lane: 1,
+            span_start: ikv_plans[0].span_start,
             stitch_start: ikv_plans[0].stitch_start,
             heal_start: ikv_plans[0].heal_start,
             span_end: ikv_plans[0].span_end,
@@ -463,10 +468,10 @@ fn run_stitch_scenario(work_dir: &Path) -> Vec<String> {
     );
     cache.release_lane(&mut pools, &mut tables[0], &mut states[0]);
 
-    // Flip 1 byte in page 1 on disk -> runtime `apply_stitch_plan` must roll back, quarantine cartridge, and replan 0!
+    // Flip 1 byte in page 20 on disk (inside read pages 16..=25) -> runtime `apply_stitch_plan` must roll back, quarantine cartridge, and replan 0!
     {
         let mut f = OpenOptions::new().read(true).write(true).open(&ikv_path).expect("open ikv for flip");
-        f.seek(SeekFrom::Start(hdr.full_pages_off + (page_stride as u64) + 128)).expect("seek");
+        f.seek(SeekFrom::Start(hdr.full_pages_off + 20 * (page_stride as u64) + 128)).expect("seek");
         f.write_all(&[0xFF]).expect("flip byte");
         f.sync_all().expect("fsync");
     }

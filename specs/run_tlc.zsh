@@ -315,6 +315,7 @@ check KvStitch4 KvStitch
 check KvStitchCrossNs KvStitch NamespaceIsolated
 check KvStitchDanglingEvict KvStitch StitchedSlotLive
 check KvStitchShortHeal KvStitch HealingWindowCovered
+check KvStitchShortLeftHeal KvStitch HealingWindowCovered
 check KvStitchContaminate KvStitch ExactCacheUncontaminated
 check KvStitchNoQuarantine KvStitch QuarantinedIkvDisabled
 

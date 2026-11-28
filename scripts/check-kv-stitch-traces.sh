@@ -2,7 +2,7 @@
 # Bind production Zero-RoPE KV stitching in `ServeBlockCache` (`src/serve/block_cache.rs`)
 # and `IkvCatalog` / `MountedIkv` (`src/ikv.rs`) to `specs/KvStitchTrace.tla` (`KvStitchTrace.cfg`),
 # verify 1-to-1 coverage of every `MUTANT_ANCHOR_STITCH_*` / `MUTANT_ANCHOR_IKV_*` anchor in `src/`,
-# and require 7 real single-line mutations across `block_cache.rs` and `ikv.rs` to be rejected by TLC.
+# and require 8 real single-line mutations across `block_cache.rs` and `ikv.rs` to be rejected by TLC.
 # CPU-only: rustc + Java.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -177,6 +177,12 @@ start skip-ikv-quarantine check_mutant skip-ikv-quarantine ikv.rs \
     'Invariant QuarantinedIkvDisabled is violated' \
     'self.quarantine(); // MUTANT_ANCHOR_IKV_QUARANTINE' \
     ';'
+
+# 8. Under-1024 left SWA boundary ramp (`LEFT_HEAL_TOKENS / 2 = 512`) -> HealingWindowCovered violated
+start short-left-heal check_mutant short-left-heal block_cache.rs \
+    'Invariant HealingWindowCovered is violated' \
+    'let stitch_start = (s_start + LEFT_HEAL_TOKENS).div_ceil(BLOCK) * BLOCK; // MUTANT_ANCHOR_STITCH_LEFT_HEAL' \
+    'let stitch_start = (s_start + LEFT_HEAL_TOKENS / 2).div_ceil(BLOCK) * BLOCK;'
 
 failed=0
 for i in "${!pids[@]}"; do
