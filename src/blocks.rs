@@ -1168,6 +1168,8 @@ pub struct BlockPool {
     sketch_slab: Option<SlabStorage>,
     /// Number of contiguous valid positions (`0..=64`) reflected in each `Full` slot's sketch (`0` = dirty/unbuilt; empty when `!with_sketches`).
     sketch_valid_len: Vec<u8>,
+    /// Monotone per-slot epoch bumped whenever `mark_slot_sketch_dirty` / `take` / `take_unzeroed` invalidates `sketch_valid_len`.
+    sketch_epoch: Vec<u64>,
     /// Present when this pool allocates Metal buffers.
     #[cfg(not(standalone_blocks))]
     device: Option<Retained<ProtocolObject<dyn MTLDevice>>>,
@@ -1187,6 +1189,7 @@ impl Clone for BlockPool {
             with_sketches: self.with_sketches,
             sketch_slab: self.sketch_slab.clone(),
             sketch_valid_len: self.sketch_valid_len.clone(),
+            sketch_epoch: self.sketch_epoch.clone(),
             #[cfg(not(standalone_blocks))]
             device: self.device.clone(),
         }
@@ -1245,6 +1248,7 @@ impl BlockPool {
             with_sketches: false,
             sketch_slab: None,
             sketch_valid_len: Vec::new(),
+            sketch_epoch: Vec::new(),
             #[cfg(not(standalone_blocks))]
             device: None,
         })
@@ -1300,6 +1304,7 @@ impl BlockPool {
                 with_sketches: eff_sk,
                 sketch_slab: None,
                 sketch_valid_len: Vec::with_capacity(if eff_sk { n_slots } else { 0 }),
+                sketch_epoch: Vec::with_capacity(if eff_sk { n_slots } else { 0 }),
             };
             if n_slots > 0 { pool.grow_by(n_slots)?; }
             Ok(pool)
@@ -1341,6 +1346,7 @@ impl BlockPool {
             with_sketches: eff_sk,
             sketch_slab: None,
             sketch_valid_len: Vec::with_capacity(if eff_sk { n_slots } else { 0 }),
+            sketch_epoch: Vec::with_capacity(if eff_sk { n_slots } else { 0 }),
             device,
         };
         if n_slots > 0 { pool.grow_by(n_slots)?; }
@@ -1363,6 +1369,7 @@ impl BlockPool {
         if n > 0 {
             self.ensure_sketch_slots(n)?;
             self.sketch_valid_len.resize(n, 0);
+            self.sketch_epoch.resize(n, 0);
         }
         Ok(())
     }
@@ -1628,7 +1635,7 @@ impl BlockPool {
 
     fn sketch_bytes_of(&self, i: usize) -> Option<&[u8]> {
         let slab = self.sketch_slab.as_ref()?;
-        let start = i * FULL_SKETCH_BYTES;
+        let start = sparse_sketch_byte_offset(u32::try_from(i).ok()?, 0, 0).ok()?;
         match slab {
             SlabStorage::Host(v) => v.get(start..start + FULL_SKETCH_BYTES),
             #[cfg(not(standalone_blocks))]
@@ -1645,7 +1652,7 @@ impl BlockPool {
 
     fn sketch_bytes_of_mut(&mut self, i: usize) -> Option<&mut [u8]> {
         let slab = self.sketch_slab.as_mut()?;
-        let start = i * FULL_SKETCH_BYTES;
+        let start = sparse_sketch_byte_offset(u32::try_from(i).ok()?, 0, 0).ok()?;
         match slab {
             SlabStorage::Host(v) => v.get_mut(start..start + FULL_SKETCH_BYTES),
             #[cfg(not(standalone_blocks))]
@@ -1687,6 +1694,12 @@ impl BlockPool {
         Ok(self.sketch_valid_len.get(i).copied().unwrap_or(0))
     }
 
+    /// Monotone per-slot sketch epoch (`0` initially; bumped whenever `mark_slot_sketch_dirty` / `take` / `take_unzeroed` invalidates `valid_len`).
+    pub fn slot_sketch_epoch(&self, slot: Slot) -> Result<u64, BlockError> {
+        let i = self.index(slot)?;
+        Ok(self.sketch_epoch.get(i).copied().unwrap_or(0))
+    }
+
     /// Record that `slot`'s `WHT-2bit` sketch now reflects `valid_len` positions (`0..=64`).
     pub fn set_slot_sketch_valid_len(&mut self, slot: Slot, valid_len: u8) -> Result<(), BlockError> {
         let _ = block_length(u32::from(valid_len))?;
@@ -1697,11 +1710,15 @@ impl BlockPool {
         Ok(())
     }
 
-    /// Mark `slot`'s `WHT-2bit` sketch dirty so the next sparse step rebuilds it before scoring.
+    /// Mark `slot`'s `WHT-2bit` sketch dirty so the next sparse step rebuilds it before scoring,
+    /// bumping `sketch_epoch` so earlier in-flight GPU batches cannot overwrite `valid_len = 0`.
     pub fn mark_slot_sketch_dirty(&mut self, slot: Slot) {
         if let Ok(i) = self.index(slot) {
             if i < self.sketch_valid_len.len() {
                 self.sketch_valid_len[i] = 0;
+            }
+            if i < self.sketch_epoch.len() {
+                self.sketch_epoch[i] = self.sketch_epoch[i].wrapping_add(1);
             }
         }
     }
@@ -1749,6 +1766,7 @@ impl BlockPool {
         self.gpu_zero_pending.push(false);
         if self.with_sketches && self.kind == BlockKind::Full {
             self.sketch_valid_len.push(0);
+            self.sketch_epoch.push(0);
         }
         Ok(slot)
     }
@@ -1778,6 +1796,7 @@ impl BlockPool {
         self.gpu_zero_pending.resize(end, false);
         if self.with_sketches && self.kind == BlockKind::Full {
             self.sketch_valid_len.resize(end, 0);
+            self.sketch_epoch.resize(end, 0);
         }
         Ok(())
     }
@@ -1794,6 +1813,9 @@ impl BlockPool {
         }
         if i < self.sketch_valid_len.len() {
             self.sketch_valid_len[i] = 0;
+        }
+        if i < self.sketch_epoch.len() {
+            self.sketch_epoch[i] = self.sketch_epoch[i].wrapping_add(1);
         }
         self.slots[i].bump_generation()?;
         self.slots[i].set_length(0)?;
@@ -1816,6 +1838,9 @@ impl BlockPool {
         }
         if i < self.sketch_valid_len.len() {
             self.sketch_valid_len[i] = 0;
+        }
+        if i < self.sketch_epoch.len() {
+            self.sketch_epoch[i] = self.sketch_epoch[i].wrapping_add(1);
         }
         self.slots[i].bump_generation()?;
         self.slots[i].set_length(0)?;
@@ -3119,6 +3144,7 @@ mod tests {
             with_sketches: false,
             sketch_slab: None,
             sketch_valid_len: Vec::new(),
+            sketch_epoch: Vec::new(),
             #[cfg(not(standalone_blocks))]
             device: None,
             gpu_zero_pending: vec![false; 12],
@@ -3392,8 +3418,13 @@ mod tests {
             score_wht2_head_sketch_cpu(&pool.slot_sketch_bytes(slot_b).unwrap()[range], 3, 5, &qp, &sink);
         assert!((score_restored - score_needle).abs() < 1e-6);
 
+        let ep_before = pool.slot_sketch_epoch(slot_b).unwrap();
+        pool.mark_slot_sketch_dirty(slot_b);
+        assert_eq!(pool.slot_sketch_valid_len(slot_b).unwrap(), 0);
+        assert_eq!(pool.slot_sketch_epoch(slot_b).unwrap(), ep_before + 1);
         pool.take(slot_b).unwrap();
         assert_eq!(pool.slot_sketch_valid_len(slot_b).unwrap(), 0);
+        assert_eq!(pool.slot_sketch_epoch(slot_b).unwrap(), ep_before + 2);
         assert!(pool.slot_sketch_bytes(slot_b).unwrap().iter().all(|&b| b == 0));
     }
 

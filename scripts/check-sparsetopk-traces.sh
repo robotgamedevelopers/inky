@@ -93,6 +93,9 @@ start stale-sketch-on-reuse check_mutant stale-sketch-on-reuse \
         if i < self.sketch_valid_len.len() {
             self.sketch_valid_len[i] = 0;
         }
+        if i < self.sketch_epoch.len() {
+            self.sketch_epoch[i] = self.sketch_epoch[i].wrapping_add(1);
+        }
         self.slots[i].bump_generation()?;
         self.slots[i].set_length(0)?;
         self.slots[i].unseal();

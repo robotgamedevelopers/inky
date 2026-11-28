@@ -220,6 +220,7 @@ impl PreparedModel {
             last_sparse_meta: Cell::new((0, 0, 0)),
             last_sparse_task_blks: RefCell::new(Vec::new()),
             pending_sketch_batches: RefCell::new(Vec::new()),
+            l2_catchup_dispatches: Cell::new(0),
         };
         eng.ensure_batch(64);
         let ok = !eng.hgemm || eng.layout_ok();

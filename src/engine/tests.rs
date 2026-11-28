@@ -1827,7 +1827,7 @@ fn sync_lane_block_table_64_decode_positions_writes_once_then_63_zero_steps() {
         use_blocks: Cell::new(true),
         blocked_slot: Some(BlockedSlot { slab: slab.clone(), slot_idx, bt_blocks: 32 }),
         full_sketch: RefCell::new(None),
-        full_sketch_valid: Rc::new(RefCell::new((0, Vec::new()))),
+        full_sketch_valid: Rc::new(RefCell::new(L2SketchTracker::default())),
     };
 
     let ensure_blocks = |pools: &mut BlockPools, lane: &Lane, p0: usize, t: usize| {
@@ -3491,7 +3491,22 @@ fn sparse_topk_pool_budget_clamp_and_zero_default_overhead() {
     );
     assert!(Engine::effective_full_slot_bytes(4, false).is_err());
 
-    let max_slab = 16u64 << 30;
+    let gib = 1u64 << 30;
+    let max_slab = 16 * gib;
+
+    // 2. Non-circular literal `main` `(win_slots, full_slots)` counts across 3 concrete production budgets:
+    assert_eq!(
+        Engine::checked_serve_block_pool_counts_for(16 * gib, 2, 4096, 65536, 4, max_slab, 15, false),
+        Ok((580, 5292))
+    );
+    assert_eq!(
+        Engine::checked_serve_block_pool_counts_for(32 * gib, 2, 4096, 131072, 8, max_slab, 15, false),
+        Ok((904, 11864))
+    );
+    assert_eq!(
+        Engine::checked_serve_block_pool_counts_for(8 * gib, 1, 1024, 65536, 4, max_slab, 15, false),
+        Ok((388, 6252))
+    );
     for kvb in [1u32, 2u32] {
         let win_stride = stride_at(BlockKind::Window, kvb).unwrap();
         let full_stride = stride_at(BlockKind::Full, kvb).unwrap();
@@ -4474,12 +4489,56 @@ fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
                 0,
                 "failed wait_step must discard staged sketch_valid_len update"
             );
+
+            // Latent `mark_slot_sketch_dirty` epoch check: a batch encoded BEFORE `mark_slot_sketch_dirty(s0)`
+            // bumps `slot_sketch_epoch(s0)` MUST NOT overwrite `valid_len = 0` when its completion is processed!
+            let cb_ep = eng.gpu.cmd();
+            eng.encode_spans(&cb_ep, &[Span { lane: l_ref, p0: 0, t: 64 }], false, false);
+            cb_ep.commit();
+            cb_ep.waitUntilCompleted();
+            eng.block_pool().borrow_mut().full.mark_slot_sketch_dirty(s0);
+            eng.commit_sketch_updates_for(&cb_ep);
+            assert_eq!(
+                eng.block_pool().borrow().full.slot_sketch_valid_len(s0).unwrap(),
+                0,
+                "stale pre-dirty GPU batch must not overwrite mark_slot_sketch_dirty valid_len = 0"
+            );
+
             // Clean up manual block 0 mapping before running `Layer3Pool::prefill`.
             let mut pools = eng.block_pool().borrow_mut();
             let mut tbl = l_ref.block_table().borrow_mut();
             tbl.clear_kind_entry(&mut pools.full, crate::blocks::BlockIndex::new(0)).unwrap();
             tbl.clear_kind_entry(&mut pools.window, crate::blocks::BlockIndex::new(0)).unwrap();
             let _ = g0;
+        }
+
+        // Pipelined 2-in-flight CLI `Session::generate` (`Sampler` greedy) check:
+        // Prefill 1,656 tokens (`> 1,536` threshold, 8 tokens before block 25 -> 26 rollover at 1,664)
+        // and generate 16 pipelined tokens — `take_l2_catchup_dispatches()` MUST be 0!
+        {
+            let mut sess = crate::session::Session::new(&eng, &tk);
+            let first = sess.prefill(&prompt_toks[..1656]).expect("Session::prefill 1656");
+            let _ = eng.take_l2_catchup_dispatches();
+            let mut sampler = crate::sampler::Sampler::new(0.0, 0, 1.0, eng.softcap, 42);
+            let mut emitted = Vec::with_capacity(16);
+            let n_gen = sess
+                .generate(first, 16, &mut sampler, |tok| {
+                    emitted.push(tok);
+                    true
+                })
+                .expect("Session::generate 2-in-flight greedy");
+            let redundant_catchups = eng.take_l2_catchup_dispatches();
+            eprintln!(
+                "[session_l2_pipelined] n_gen={n_gen}, emitted_len={}, redundant_catchups={redundant_catchups}",
+                emitted.len()
+            );
+            assert_eq!(n_gen, 16);
+            assert_eq!(
+                redundant_catchups, 0,
+                "2-in-flight pipelined Session::generate must dispatch 0 redundant k_build_full_sketch_l2 catch-ups"
+            );
+            eng.ensure_batch(1024);
+            eng.ensure_dbatch(2);
         }
 
         let mut p0 = 0usize;

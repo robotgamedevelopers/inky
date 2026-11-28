@@ -110,11 +110,16 @@ Init ==
   /\ mode = "idle"
   /\ selected = <<>>
 
-\* Allocate free Full slot `s`, bump its generation, write all 3 sub-blocks (`score = sc`),
+\* Lowest free slot whose generation can advance (`BlockPool::lowest_free` / `take_free` in `src/blocks.rs`).
+IsLowestFree(s) ==
+  /\ s \in Slots /\ refs[s] = 0 /\ gen[s] < MaxGen
+  /\ \A y \in Slots : (y < s) => ~(refs[y] = 0 /\ gen[y] < MaxGen)
+
+\* Allocate lowest free Full slot `s`, bump its generation, write all 3 sub-blocks (`score = sc`),
 \* and build its full WHT-2bit sketch (unless `Bug = "stalesketch"` forgets to clear a reused slot's old sketch).
 AppendBlock(s, sc) ==
   /\ nblks < MaxBlocks
-  /\ s \in Slots /\ refs[s] = 0 /\ gen[s] < MaxGen
+  /\ IsLowestFree(s)
   /\ sc \in Scores
   /\ LET g1 == gen[s] + 1
          keepStale == (Bug = "stalesketch" /\ gen[s] > 0 /\ skVer[s] > 0)
@@ -137,7 +142,7 @@ AppendBlock(s, sc) ==
 \* then advances passthrough across sub-block 2 (containing `sc`, e.g. needle `sc = 2`) without sketching.
 AppendLazyPassthroughBlock(s, sc) ==
   /\ nblks < BudgetBlocks
-  /\ s \in Slots /\ refs[s] = 0 /\ gen[s] < MaxGen
+  /\ IsLowestFree(s)
   /\ sc \in Scores
   /\ LET g1 == gen[s] + 1
      IN /\ gen' = [gen EXCEPT ![s] = g1]
@@ -174,13 +179,13 @@ MixedBatchStepSub3(b) ==
         /\ selected' = <<>>
         /\ UNCHANGED <<gen, refs, skBase, kvVer, trueScore, skVer, skScore, nblks, bt, btGen>>
 
-\* GPU SSD restore: evict mapped block `b` and restore its KV bytes into `s`, marking `validSub = 0` dirty
-\* so `k_build_full_sketch_slots` rebuilds all sub-blocks before the next sparse score.
+\* GPU SSD restore: evict mapped block `b` and restore its KV bytes into `s` (`s = old` or lowest free),
+\* marking `validSub = 0` dirty so `k_build_full_sketch_slots` rebuilds all sub-blocks before the next sparse score.
 SpillRestoreBlock(b, s) ==
   /\ b \in 0..(nblks - 1)
   /\ LET old == bt[b]
      IN /\ old \in Slots
-        /\ s \in Slots /\ (s = old \/ refs[s] = 0) /\ gen[s] < MaxGen
+        /\ s \in Slots /\ (s = old \/ IsLowestFree(s)) /\ gen[s] < MaxGen
         /\ LET g1 == gen[s] + 1
                sc == trueScore[old]
            IN /\ gen' = [gen EXCEPT ![s] = g1]
@@ -199,12 +204,12 @@ SpillRestoreBlock(b, s) ==
               /\ selected' = <<>>
 
 \* Host SSD restore (`BlockPool::on_slot_restored_from_spill` on host storage): restores KV bytes into `s`
-\* and immediately recomputes all sub-blocks on CPU (`validSub = 3, builtMask = SubBlocks`).
+\* (`s = old` or lowest free) and immediately recomputes all sub-blocks on CPU (`validSub = 3, builtMask = SubBlocks`).
 HostSpillRestoreBlock(b, s) ==
   /\ b \in 0..(nblks - 1)
   /\ LET old == bt[b]
      IN /\ old \in Slots
-        /\ s \in Slots /\ (s = old \/ refs[s] = 0) /\ gen[s] < MaxGen
+        /\ s \in Slots /\ (s = old \/ IsLowestFree(s)) /\ gen[s] < MaxGen
         /\ LET g1 == gen[s] + 1
                sc == trueScore[old]
            IN /\ gen' = [gen EXCEPT ![s] = g1]
