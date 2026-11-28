@@ -5325,3 +5325,12 @@ fn kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5() {
         assert_eq!(h_spill, hash_1k, "SSD-restored KV4 --sparse-topk 4 must match pre-spill FP32 logits bit-for-bit");
     }
 }
+
+/// `kbench_dec` refuses token counts past one decode tile (129 would leave rows unwritten but hashed).
+#[test]
+fn kbench_dec_refuses_more_than_one_tile() {
+    assert!(kbench_dec_tokens(0).is_err());
+    assert!(kbench_dec_tokens(1).is_ok());
+    assert!(kbench_dec_tokens(128).is_ok());
+    assert_eq!(kbench_dec_tokens(129), Err("kbench_dec: 129 tokens, the decode tiles take 1..=128".into()));
+}
