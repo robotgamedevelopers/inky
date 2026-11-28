@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Model-check decisions recorded at the serving scheduler's production planning entry point.
-# With --replay, check a v2 JSONL capture from the GPU-backed scheduler test.
+# With --replay, check a v3 JSONL capture from the GPU-backed scheduler test.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -71,8 +71,8 @@ RUST
 
 compile() { rustc --edition 2021 --test -A dead_code "$work/driver.rs" -o "$work/driver"; }
 dump_seed() {
-    local seed=$1
-    INKY_SCHED_TRACE_OUT="$work/seed.jsonl" INKY_SCHED_TRACE_SEED="$seed" \
+    local seed=$1 mix=${2:-0}
+    INKY_SCHED_TRACE_OUT="$work/seed.jsonl" INKY_SCHED_TRACE_SEED="$seed" INKY_SCHED_TRACE_MIX="$mix" \
         "$work/driver" --exact serve::scheduler_trace::dump --ignored > "$work/driver.log" || {
             cat "$work/driver.log" >&2; return 1;
         }
@@ -88,13 +88,16 @@ cp -R "$root/src/scheduler" "$work/scheduler"
 compile
 "$work/driver" --exact serve::scheduler_trace::seeded_decisions_are_repeatable | tee "$work/driver.log"
 grep -Fq "1 passed; 0 failed" "$work/driver.log"
-for seed in {0..31} 18446744073709551615; do dump_seed "$seed"; done
-check_trace production 2112
+# The same 33 workloads with homogeneous steps, then with mixed steps (`WALK_MIX` in step_trace.rs).
+for mix in 0 96; do
+    for seed in {0..31} 18446744073709551615; do dump_seed "$seed" "$mix"; done
+done
+check_trace production 4224
 
 # Change only the scheduler source in the temporary build; keep the input generator,
 # capture, and TLC specification identical to the green run.
 check_mutant() {
-    local name=$1 before=$2 after=$3 witness=$4
+    local name=$1 before=$2 after=$3 witness=$4 mix=${5:-0}
     python3 - "$root/src/scheduler.rs" "$work/scheduler.rs" "$before" "$after" <<'PY'
 from pathlib import Path
 import sys
@@ -107,8 +110,10 @@ Path(dst).write_text(source.replace(before, after))
 PY
     compile
     : > "$work/frames.jsonl"
-    dump_seed 0
+    dump_seed 0 "$mix"
     check_trace "$name" 64 "$witness"
 }
 check_mutant never-preempt '(Some(dw), Some(pw)) => !(pw >= self.max_bypass && dw < pw)' '(Some(_), Some(_)) => true' 17
 check_mutant frozen-age '(self.wait_ticks[i] + 1).min(self.max_bypass)' 'self.wait_ticks[i]' 1
+# A mixed step that forgets to charge its decode rows against the mix budget.
+check_mutant uncharged-decode-rows 'self.mix_budget.min(budget).saturating_sub(dec.len())' 'self.mix_budget.min(budget)' 1 96
