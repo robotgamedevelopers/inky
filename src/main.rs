@@ -7293,8 +7293,9 @@ fn main() {
             let lane = Lane::new(&eng);
             let eng = eng.on(&lane);
             if std::env::var("INK_KB_DEC").is_ok() {
-                for t in [65, 96, 128] {
-                    println!("k_gemm_dec t={t:>3}: {:6.1} GB/s", eng.kbench_dec(t));
+                for t in [1, 32, 64, 65, 96, 128] {
+                    let (gd, gm, h) = eng.kbench_dec(t);
+                    println!("dec t={t:>3}: dense {gd:6.1} GB/s, experts {gm:6.1} GB/s, outputs {h:016x}");
                 }
                 return;
             }
