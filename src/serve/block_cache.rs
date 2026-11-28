@@ -3639,7 +3639,7 @@ impl ServeBlockCache {
         let mut actual_start_win_refs = vec![0u32; num_win];
         let mut all_start_entries_live_sealed = true;
         for st in self.starts.values() {
-            if st.reasons == 0 {
+            if st.reasons == 0 && st.heads == 0 {
                 all_start_entries_live_sealed = false;
             }
             for &(kind, _, e) in &st.entries {
