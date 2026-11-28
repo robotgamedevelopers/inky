@@ -662,6 +662,9 @@ Hardening from a comprehensive audit (Aurora Muse, 2026-11-24, at be82ef3 v0.2.2
 | Planted-bug negative controls for remaining gates (agreement, binv, lanes, dbatch, golden, servecheck), distinct prompts on overlapping reply tests, and 74K real-tokenizer corpus check ([#113](https://github.com/robotgamedevelopers/inky/pull/113)) (later) | ✅ |
 | Non-vacuous SlideWindow and disk-pressure prefill positive TLC configs in CacheScheduler, falsifiable Address64 witness in BlockLayout, and a verify/rollback layout model ([#114](https://github.com/robotgamedevelopers/inky/pull/114)) (later) | ✅ |
 | Enforce verify batch-arena row capacity (spans * (1 + k) <= lg_rows) and GPU rejection-sampling kernels before wiring DSpark into serve ([#123](https://github.com/robotgamedevelopers/inky/pull/123)) (later) | ✅ |
+| Vertical KV axis — 4-bit Walsh-Hadamard + 16-level Lloyd-Max K/V cache (--kv4, default ON) with Key DC-sink folding and exact FP32 ShortConv spill ([#153](https://github.com/robotgamedevelopers/inky/pull/153)) (later) | ✅ |
+| Vertical KV axis — Dynamic WHT-2bit-sketch Top-K 64-token Full-block retrieval (--sparse-topk 128, default ON >= 64K) ([#150](https://github.com/robotgamedevelopers/inky/pull/150)) (later) | ✅ |
+| Vertical KV axis — HMAC-authenticated .ikv pre-baked cartridges (ikv pack/inspect) and Zero-RoPE shifted-span KV stitching with left/right SWA boundary healing (--kv-stitch, default ON) ([#151](https://github.com/robotgamedevelopers/inky/pull/151)) (later) | ✅ |
 | Ultra-long 512K, 1M and 2M context scaling on block-pooled KV4 + Sparse Top-K: lift the 262,080 u32 contiguous cap and widen sketch scoring to 16,384–32,768 blocks (later) | ❌ |
 | Time/stride axis — Wide speculative verification (lg_rows >= 512, shared per-lane key-tile staging across 1+k rows) and DSpark neural drafter forward pass (later) | ❌ |
 | Time/stride axis — Tool-call grammar token fast-forwarding: advance deterministic forced JSON wrapper/schema token runs in one span instead of one step per token (later) | ❌ |
@@ -673,7 +676,7 @@ Hardening from a comprehensive audit (Aurora Muse, 2026-11-24, at be82ef3 v0.2.2
 | Turn-to-turn memory axis — Seal decode-written reply K/V blocks into the prefix cache, mid-span ShortConv state capture (k_state_keep), and cheaper interior start-point window eviction (later) | ❌ |
 | Multi-Mac axis — Distributed MoE expert parallelism and sharded KV block pools across unified-memory Macs over Thunderbolt 5 RDMA (later) | ❌ |
 | Model-scale axis — Parameterize inky for Inkling 2 Small (594B / 17B active, 384 experts) and Inkling (975B / 41B active) on 512 GB M5 Ultra Mac Studio (and dual-Studio TB5) (later) | ❌ |
-| complete | 70% |
+| complete | 72% |
 
 [Source data](roadmap.sexp)
 
