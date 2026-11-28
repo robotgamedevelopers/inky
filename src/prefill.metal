@@ -1560,11 +1560,11 @@ inline uint4 load_u16_aligned_16b(device const uchar * p) {
     );
 }
 
-inline void wstage_16x128(device const uchar * wr, uint wtype, uint k0, uint sub, thread WHead & h, thread half4 * w) {
+inline void wstage_16x128(device const uchar * wr, uint wtype, uint k0, uint sub, bool fresh, thread WHead & h, thread half4 * w) {
     if (wtype == 12) {
         device const block_q4_K * b = (device const block_q4_K *) wr + k0 / 256;
         const uint half_sb = (k0 % 256) / 128;
-        if (half_sb == 0) {
+        if (half_sb == 0 || fresh) {
             h.d = b->d; h.m = b->dmin;
             const uint3 sc3 = *(device const packed_uint3 *) b->scales;
             h.s0 = sc3.x; h.s1 = sc3.y; h.s2 = sc3.z;
@@ -1622,12 +1622,46 @@ inline void wstage_16x128(device const uchar * wr, uint wtype, uint k0, uint sub
     deq16(wr, wtype, k0 + sub * 16, (thread half *) w);
 }
 
+// Weight ring of the decode tiles: every thread stages. Thread tid loads 16 weights of row rr for k-step tid / 128 of
+// each group of KG = NSG / 4 k-steps (sg4: 1 step per barrier, sg8: 2 steps per barrier on all 256 threads) into a ring
+// of 2 * KG tiles, double-buffered by group. The matmuls run k-step by k-step in the same order as one-step staging, so
+// the accumulation is bit-identical. A Q4_K header carried from the first half of a superblock is reloaded (fresh) by
+// the threads that only ever stage second halves.
+template <int NSG, typename MM, typename TX, typename CT>
+inline void dec_wring(threadgroup half * sa, device const uchar * wr, uint wtype, uint K, bool on, ushort tid,
+                      thread MM & mm, thread TX & tX, thread CT & cT) {
+    constexpr uint KG = NSG / 4;
+    const uint kg = tid / 128, sub = tid % 8, widx = ((tid % 128) / 8) * DEC_K + sub * 16;
+    const bool fresh = kg != 0;
+    WHead wh; half4 wv[4];
+    if (kg * DEC_K < K) {
+        wstage_16x128(wr, wtype, kg * DEC_K, sub, fresh, wh, wv);
+        for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa + kg * DEC_M * DEC_K + widx))[i] = wv[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint g = 0;
+    for (uint k0 = 0; k0 < K; k0 += KG * DEC_K) {
+        const uint kn = k0 + (KG + kg) * DEC_K;
+        const bool more = kn < K;
+        if (more) wstage_16x128(wr, wtype, kn, sub, fresh, wh, wv);
+        if (on) {
+            for (uint j = 0; j < KG && k0 + j * DEC_K < K; j++) {
+                auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa + (g * KG + j) * DEC_M * DEC_K, dextents<int32_t, 2>(DEC_K, DEC_M));
+                mm.run(tX.slice(k0 + j * DEC_K, 0), tA, cT);
+            }
+        }
+        if (more) for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa + ((g ^ 1) * KG + kg) * DEC_M * DEC_K + widx))[i] = wv[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        g ^= 1;
+    }
+}
+
 template <int NSG>
 kernel void k_gemm_dec_sg(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                           constant GemmHArgs & args [[buffer(5)]], uint2 tgq [[threadgroup_position_in_grid]],
                           ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
                           ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup half sa[2][DEC_M * DEC_K];
+    threadgroup half sa[2 * (NSG / 4)][DEC_M * DEC_K];
     uint si = 0;
     while (si + 1 < args.nseg && tgq.y >= args.seg[si + 1].tile_start) si++;
     constant HSeg & S = args.seg[si];
@@ -1635,25 +1669,12 @@ kernel void k_gemm_dec_sg(device const uchar * W [[buffer(0)]], device const uch
     const bool on = t0 < T;
     const int nt = on ? min(16, (int) (T - t0)) : 0;
     auto tA0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[0], dextents<int32_t, 2>(DEC_K, DEC_M));
-    auto tA1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[1], dextents<int32_t, 2>(DEC_K, DEC_M));
     auto tX = tensor((device half *) (A + S.xh_off) + (ulong) (on ? t0 : 0) * K, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
     DEC_SGOP(mm);
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
-    const bool wact = tid < 128;
-    const uint rr = tid / 8, sub = tid % 8, widx = rr * DEC_K + sub * 16;
+    const uint rr = (tid % 128) / 8;
     device const uchar * wr = (S.wsrc ? PB : W) + (ulong(S.w_hi) << 32 | S.w_lo) + (ulong) min(r0 + rr, S.nrows - 1) * S.row_bytes;
-    WHead wh; half4 wv[4];
-    if (wact) { wstage_16x128(wr, S.wtype, 0, sub, wh, wv); for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i]; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint buf = 0;
-    for (uint k0 = 0; k0 < K; k0 += DEC_K) {
-        const bool more = k0 + DEC_K < K;
-        if (more && wact) wstage_16x128(wr, S.wtype, k0 + DEC_K, sub, wh, wv);
-        if (on) { auto sx = tX.slice(k0, 0); if (buf == 0) mm.run(sx, tA0, cT); else mm.run(sx, tA1, cT); }
-        if (more && wact) for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[buf ^ 1] + widx))[i] = wv[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        buf ^= 1;
-    }
+    dec_wring<NSG>(sa[0], wr, S.wtype, K, on, tid, mm, tX, cT);
     if (!on) return;
     if (!S.hout) {
         auto tC = tensor(A + S.out_off + (ulong) t0 * S.ldo + r0, dextents<int32_t, 2>(min(DEC_M, (int) (S.nrows - r0)), nt), array<int, 2>({1, (int) S.ldo}));
@@ -1681,7 +1702,7 @@ template <int NSG>
 kernel void k_moe_dec_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmHArgs & a [[buffer(5)]],
                          uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                          ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup half sa[2][DEC_M * DEC_K];
+    threadgroup half sa[2 * (NSG / 4)][DEC_M * DEC_K];
     const uint cb = tgq.y;
     if (tgq.x >= ((device const uint *) (A + a.ntiles_off))[0]) return;
     device const uint * tl = (device const uint *) (A + a.tiles_off) + tgq.x * 4;
@@ -1690,26 +1711,13 @@ kernel void k_moe_dec_sg(device const uchar * W [[buffer(0)]], device float * A 
     const int nt = on ? min(16, (int) (cnt - ts0)) : 0;
     const uint K = a.K;
     auto tA0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[0], dextents<int32_t, 2>(DEC_K, DEC_M));
-    auto tA1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[1], dextents<int32_t, 2>(DEC_K, DEC_M));
     auto tX = tensor((device half *) (A + a.xh_off) + (ulong) (as0 + (on ? ts0 : 0)) * K, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
     DEC_SGOP(mm);
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
-    const bool wact = tid < 128;
-    const uint rr = tid / 8, sub = tid % 8, widx = rr * DEC_K + sub * 16;
+    const uint rr = (tid % 128) / 8;
     const uint wrow = a.situ ? ((rr < 8) ? cb * 8 + rr : FF + cb * 8 + (rr - 8)) : cb * DEC_M + rr;
     device const uchar * wr = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) wrow * a.row_bytes;
-    WHead wh; half4 wv[4];
-    if (wact) { wstage_16x128(wr, a.wtype, 0, sub, wh, wv); for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i]; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint buf = 0;
-    for (uint k0 = 0; k0 < K; k0 += DEC_K) {
-        const bool more = k0 + DEC_K < K;
-        if (more && wact) wstage_16x128(wr, a.wtype, k0 + DEC_K, sub, wh, wv);
-        if (on) { auto sx = tX.slice(k0, 0); if (buf == 0) mm.run(sx, tA0, cT); else mm.run(sx, tA1, cT); }
-        if (more && wact) for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[buf ^ 1] + widx))[i] = wv[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        buf ^= 1;
-    }
+    dec_wring<NSG>(sa[0], wr, a.wtype, K, on, tid, mm, tX, cT);
     if (!on) return;
     const float gsc = a.wtype == 200 ? gscale_at(W, a.gs_lo, a.gs_hi, e) : 1.0f;
     threadgroup float * my_out = ((threadgroup float *) sa) + uint(sg) * 256;
