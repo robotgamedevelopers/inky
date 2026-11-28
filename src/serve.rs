@@ -524,6 +524,36 @@ impl Active {
         self.pending = Some(tok);
     }
 
+    /// Commit what one-token decoding would commit from a grammar-forced run verified in one span:
+    /// `rows[r]` are the logits after `pending, draft[..r]` (`rows.len() == draft.len() + 1`). Each
+    /// row goes through `sample_cpu_token` and `commit_sampled_token`, as the decode step does, and
+    /// the run ends at the first token that differs from the draft, a stop token, the reply budget,
+    /// or a row the decode step would sample on the GPU (the lane left the tool-call JSON).
+    /// Returns the committed tokens for `emit_q` and the first sampling error, if any.
+    #[allow(dead_code)] // The decode step's verify wiring is the next slice (t-later-grammar-fastforward).
+    #[allow(clippy::too_many_arguments)]
+    fn accept_forced_rows(
+        &mut self,
+        rows: &[&[f32]],
+        draft: &[u32],
+        softcap: f32,
+        sp: &Specials,
+        vocab: &crate::json_grammar::VocabBytes,
+        eos: u32,
+        stop: &[u32],
+        budget: usize,
+    ) -> (Vec<u32>, Option<&'static str>) {
+        assert_eq!(rows.len(), draft.len() + 1, "a forced-run span has one row per input token");
+        let mut n = 0usize;
+        crate::json_grammar::accept_run(draft, |r| {
+            let tok = self.sample_cpu_token(rows[r], softcap, sp, vocab)?;
+            self.commit_sampled_token(tok, sp, vocab, eos);
+            let tok = self.pending.expect("commit_sampled_token sets pending");
+            n += 1;
+            Ok((tok, stop.contains(&tok) || n >= budget || self.uses_gpu_gumbel()))
+        })
+    }
+
     fn step_input(&self, runnable: bool) -> crate::scheduler::ServeLaneInput {
         let mut prefill_target = effective_pf_target(self.n_past, self.pf_end);
         let mut decode = self.pending.is_some() && self.emit_q.is_empty() && self.n_past < self.pf_end + self.gen;
@@ -11877,4 +11907,7 @@ mod tests {
         assert_eq!(emitted, vec![10, 20, 30], "all already-verified tokens must emit before length stop");
         assert_eq!(done_reason, Some("length"));
     }
+
+    #[path = "../forced_run_tests.rs"]
+    mod forced_run;
 }

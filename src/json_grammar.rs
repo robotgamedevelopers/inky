@@ -15,6 +15,8 @@ const MAX_FIXED_STRINGS: usize = 128;
 const MAX_SCHEMA_PROPS: usize = 64;
 const NO_SCHEMA: u16 = u16::MAX;
 const NO_FIXED_STR: u16 = u16::MAX;
+/// Bound on one grammar-forced byte run (a draft is cut to the verify span's rows anyway).
+const MAX_FORCED_BYTES: usize = 512;
 
 /// Configurable structural bounds so adversarial logit distributions cannot hold open
 /// unbounded containers, strings, or structural whitespace runs indefinitely while real
@@ -1371,6 +1373,93 @@ impl AutoState {
     }
 }
 
+impl AutoState {
+    /// The one non-whitespace byte this state admits, when exactly one is admitted.
+    ///
+    /// Every phase that can admit a non-whitespace byte outside `STRUCTURAL` and `VALUE_START` has
+    /// its own bytes added (key and fixed-string progress, literal tails); phases whose admitted set
+    /// is open (free strings and keys, numbers) answer `None`. `forced_tests` checks the answer
+    /// against all 256 bytes from every reachable state of its walks.
+    fn forced_byte(&self, arena: &SchemaArena, limits: GrammarLimits) -> Option<u8> {
+        const STRUCTURAL: &[u8] = b"{}[]\":,";
+        const VALUE_START: &[u8] = b"-0123456789tfn";
+        let mut extra = [0u8; MAX_SCHEMA_PROPS];
+        let mut n_extra = 0usize;
+        let mut value_start = false;
+        match self.phase {
+            Phase::InString(StrMode::Free) | Phase::InNumber { .. } | Phase::InKey(KeyMode::Free { .. }) => return None,
+            Phase::Complete => return None,
+            Phase::InKey(KeyMode::Restricted { schema_idx, cand_mask, pos }) => {
+                let props = &arena.schemas[schema_idx as usize].props;
+                let mut m = cand_mask;
+                while m != 0 {
+                    let j = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if let Some(&b) = props[j].escaped.get(pos as usize) {
+                        extra[n_extra] = b;
+                        n_extra += 1;
+                    }
+                }
+            }
+            Phase::InString(StrMode::Fixed { fixed_str, pos }) => {
+                if let Some(&b) = arena.fixed_strings[fixed_str as usize].get(pos as usize) {
+                    extra[0] = b;
+                    n_extra = 1;
+                }
+            }
+            Phase::InLit { target, pos, .. } => {
+                extra[0] = target[pos as usize];
+                n_extra = 1;
+            }
+            Phase::ExpectValue(_) | Phase::ArrExpectVal | Phase::ArrExpectValOrEnd => value_start = true,
+            _ => {}
+        }
+        let mut found: Option<u8> = None;
+        let extras = &extra[..n_extra];
+        let starts: &[u8] = if value_start { VALUE_START } else { &[] };
+        for &b in STRUCTURAL.iter().chain(starts).chain(extras) {
+            if found == Some(b) {
+                continue;
+            }
+            let mut next = *self;
+            if next.step_byte(b, arena, limits) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(b);
+            }
+        }
+        found
+    }
+}
+
+/// Exact acceptance of a drafted run verified in one span of `1 + draft.len()` rows.
+///
+/// `step(r)` samples row `r` exactly as one-token decoding would sample it and commits the token,
+/// returning the committed token and whether one-token decoding would end the run after it (a stop
+/// token, the budget, or a next row sampled by another path). Row `r + 1` was computed with
+/// `draft[r]` as its input, so it is used only while every committed token so far equals its draft
+/// token: by induction each kept row is the row one-token decoding would compute, so the kept tokens
+/// and the sampler's draws are the ones it would make. Any draft is correct; a better draft keeps more.
+///
+/// Returns the committed tokens (at least one unless row 0 fails) and the error of the first row
+/// whose sampling failed, after which nothing more is committed, as one-token decoding would fail there.
+pub fn accept_run<E>(draft: &[u32], mut step: impl FnMut(usize) -> Result<(u32, bool), E>) -> (Vec<u32>, Option<E>) {
+    let mut kept = Vec::with_capacity(draft.len() + 1);
+    for r in 0..=draft.len() {
+        match step(r) {
+            Ok((tok, end)) => {
+                kept.push(tok);
+                if end || draft.get(r) != Some(&tok) {
+                    break;
+                }
+            }
+            Err(e) => return (kept, Some(e)),
+        }
+    }
+    (kept, None)
+}
+
 /// Standalone byte-level JSON object pushdown grammar (root `{ ... }` with optional schema).
 #[cfg(test)]
 #[derive(Clone, Debug)]
@@ -1510,6 +1599,47 @@ impl ToolCallGrammar {
         true
     }
 
+    /// Bytes the grammar determines from here, whitespace aside, at most `max`, and whether the root
+    /// object is complete after them. Empty outside a JSON span.
+    pub fn forced_bytes(&self, max: usize) -> (Vec<u8>, bool) {
+        let SpanMode::Json(state) = &self.mode else {
+            return (Vec::new(), false);
+        };
+        let arena = self.active_arena();
+        let mut s = *state;
+        let mut out = Vec::new();
+        while out.len() < max {
+            let Some(b) = s.forced_byte(arena, self.limits) else { break };
+            let ok = s.step_byte(b, arena, self.limits);
+            debug_assert!(ok, "forced byte rejected by its own state");
+            out.push(b);
+        }
+        (out, s.is_complete())
+    }
+
+    /// Draft for a grammar-forced run: the canonical tokenization of [`Self::forced_bytes`], then
+    /// `end_tok` when the root object closes, at most `max_tokens`. Empty when nothing is forced or
+    /// the bytes do not start on a character boundary (the model stopped inside a character).
+    /// A draft is only a proposal: [`accept_run`] keeps exactly what one-token decoding would emit.
+    pub fn forced_draft(&self, tk: &Tokenizer, end_tok: u32, max_tokens: usize) -> Vec<u32> {
+        if max_tokens == 0 {
+            return Vec::new();
+        }
+        let (bytes, complete) = self.forced_bytes(MAX_FORCED_BYTES);
+        // A run can also end inside a character (keys sharing a lead byte): keep whole characters.
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(text) => text,
+            Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""),
+            Err(_) => return Vec::new(),
+        };
+        let mut draft = tk.encode(text, false);
+        if complete {
+            draft.push(end_tok);
+        }
+        draft.truncate(max_tokens);
+        draft
+    }
+
     /// Advance the lane's span state with the emitted token `tok`.
     #[allow(clippy::too_many_arguments)]
     pub fn observe_token(
@@ -1590,6 +1720,10 @@ impl ToolCallGrammar {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "json_grammar_forced_tests.rs"]
+mod forced_tests;
 
 #[cfg(test)]
 mod tests {

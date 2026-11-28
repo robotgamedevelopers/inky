@@ -417,6 +417,21 @@ impl Tokenizer {
         let eos = (special_strs.len() - 1) as u32;
         Tokenizer { id_to_tok, tok_type, tok_to_id, merges: HashMap::new(), max_bpe_token_bytes: 1, specials, byte_to_id, uni_to_byte, eos }
     }
+
+    /// Add the merge `left + right` at `rank` (lower merges first); returns the merged token's id.
+    pub(crate) fn add_test_merge(&mut self, left: &str, right: &str, rank: u32) -> u32 {
+        let pair = (self.tok_to_id[left], self.tok_to_id[right]);
+        let text = format!("{left}{right}");
+        let id = *self.tok_to_id.entry(text.clone()).or_insert_with(|| {
+            let id = self.id_to_tok.len() as u32;
+            self.id_to_tok.push(text);
+            self.tok_type.push(0);
+            id
+        });
+        self.merges.insert(pair, (rank, id));
+        self.max_bpe_token_bytes = self.max_bpe_token_bytes.max(self.id_to_tok[id as usize].chars().count());
+        id
+    }
 }
 
 #[cfg(test)]
@@ -425,17 +440,7 @@ mod tests {
     use std::io::ErrorKind;
 
     fn add_merge(t: &mut Tokenizer, left: &str, right: &str, rank: u32) -> u32 {
-        let pair = (t.tok_to_id[left], t.tok_to_id[right]);
-        let text = format!("{left}{right}");
-        let id = *t.tok_to_id.entry(text.clone()).or_insert_with(|| {
-            let id = t.id_to_tok.len() as u32;
-            t.id_to_tok.push(text);
-            t.tok_type.push(0);
-            id
-        });
-        t.merges.insert(pair, (rank, id));
-        t.max_bpe_token_bytes = t.max_bpe_token_bytes.max(t.id_to_tok[id as usize].chars().count());
-        id
+        t.add_test_merge(left, right, rank)
     }
 
     fn reference_piece(t: &Tokenizer, piece: &str) -> Vec<u32> {
