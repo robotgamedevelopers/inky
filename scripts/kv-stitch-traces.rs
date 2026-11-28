@@ -388,7 +388,7 @@ fn run_stitch_scenario(work_dir: &Path) -> Vec<String> {
     #[cfg(unix)]
     fs::set_permissions(&ikv_dir, fs::Permissions::from_mode(0o700)).expect("chmod ikv-cat");
 
-    let hmac_key = IkvHmacKey::from_bytes(b"trace-ikv-hmac-secret-key").expect("hmac key");
+    let hmac_key = IkvHmacKey::from_bytes(b"trace-ikv-hmac-secret-key-32byte").expect("hmac key");
     let page_stride = BlockKind::Full.stride_bytes(1).expect("stride") as usize;
     let ikv_toks: Vec<u32> = (0..2181u32).map(|i| 70_000 + i).collect();
     let n_pages = ikv_toks.len().div_ceil(BLOCK);

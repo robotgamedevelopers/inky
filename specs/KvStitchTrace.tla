@@ -9,7 +9,7 @@
 \*   source `RetainedStart` eviction) remain live and generation-matched
 \* - `RefConservation`: `fullRefs = tableFullRefs + actualStartFullRefs` across aligned zero-copy,
 \*   unaligned row-copy, `.ikv` stitches, corrupt-page rollback, and release
-\* - `HealingWindowCovered`: `spanEnd - healStart >= 1024` (`EXT`) from real `StitchSpanPlan::span_end`
+\* - `HealingWindowCovered`: `spanEnd - healStart >= 1536` (`MIN_HEAL_TOKENS`) from real `StitchSpanPlan::span_end`
 \* - `ExactCacheUncontaminated`: stitched lanes set `stitched_approx = TRUE` and leave `EntryTree`,
 \*   `starts`, and `stitch_index` completely uncontaminated across `EVERY` and `PROMPT` boundaries
 \* - `QuarantinedIkvDisabled`: runtime `.ikv` page SHA-256 failure quarantines the cartridge immediately
@@ -87,13 +87,13 @@ RefConservation ==
     /\ Row.startFullRefs = Row.actualStartFullRefs
     /\ Row.startWinRefs = Row.actualStartWinRefs
 
-\* Every applied stitch reserves >= 1,024 tokens (`EXT`) for the SWA + `cs` boundary-convergence ramp.
+\* Every applied stitch reserves >= 1,536 tokens (`MIN_HEAL_TOKENS` = 512 shock-absorber + 1,024 SWA) for boundary convergence.
 HealingWindowCovered ==
     (Row.op \in {"stitch_aligned", "stitch_unaligned", "ikv_stitch_unaligned"}) =>
         /\ Row.healStart > Row.stitchStart
         /\ Row.stitchStart % 64 = 0
         /\ Row.healStart % 64 = 0
-        /\ Row.spanEnd - Row.healStart >= 1024
+        /\ Row.spanEnd - Row.healStart >= 1536
 
 \* Stitched lanes set `stitched_approx = TRUE` and never contaminate `EntryTree`, `starts`, or `stitch_index`.
 ExactCacheUncontaminated ==

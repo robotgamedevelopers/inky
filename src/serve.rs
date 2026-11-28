@@ -4025,7 +4025,12 @@ impl PermitPool {
     }
 }
 
+#[cfg(test)]
 fn health_response(cx: &Ctx, now: Instant) -> (u16, String) {
+    health_response_with_auth(cx, now, false)
+}
+
+fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (u16, String) {
     let (ok, reason) = cx.health.check(now);
     let kv_bytes_per_elem: u32 = if cx.kv8 { 1 } else { 2 };
     let (output_tokens, starts_spilled) = {
@@ -4096,9 +4101,13 @@ fn health_response(cx: &Ctx, now: Instant) -> (u16, String) {
     if let Some(st) = &cx.stitch_telemetry {
         obj.insert("kv_stitch".into(), json!(st.kv_stitch.load(Ordering::Relaxed)));
         obj.insert("ikv_cartridges_loaded".into(), json!(st.ikv_cartridges_loaded.load(Ordering::Relaxed)));
-        obj.insert("ikv_quarantined".into(), json!(st.ikv_quarantined.load(Ordering::Relaxed)));
-        obj.insert("stitch_hits".into(), json!(st.stitch_hits.load(Ordering::Relaxed)));
-        obj.insert("stitched_tokens_total".into(), json!(st.stitched_tokens_total.load(Ordering::Relaxed)));
+        // Dynamic stitch counters are restricted strictly to authenticated `--key-env` operator requests
+        // so unauthenticated `/health` polling can never diff substring stitch hits around a request.
+        if authed_operator {
+            obj.insert("ikv_quarantined".into(), json!(st.ikv_quarantined.load(Ordering::Relaxed)));
+            obj.insert("stitch_hits".into(), json!(st.stitch_hits.load(Ordering::Relaxed)));
+            obj.insert("stitched_tokens_total".into(), json!(st.stitched_tokens_total.load(Ordering::Relaxed)));
+        }
     }
     (if ok { 200 } else { 503 }, Value::Object(obj).to_string())
 }
@@ -5333,7 +5342,11 @@ fn handle_connection_with_guard<S: ConnIo>(
                 &json!({"ok": false, "error": {"message": "injected health-status fault"}}).to_string(),
             ),
             Route::Health => {
-                let (code, body) = health_response(cx, clock.now());
+                let authed_operator = cx.key.as_deref().is_some_and(|k| {
+                    h.auth.as_deref().is_some_and(|a| same_key(a, k))
+                        || h.api_key.as_deref().is_some_and(|a| same_key(a, k))
+                });
+                let (code, body) = health_response_with_auth(cx, clock.now(), authed_operator);
                 respond(&mut s, code, &body)
             }
             Route::NotFound if path.starts_with("/v1/messages") => {
@@ -5536,7 +5549,7 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
                 .as_ref()
                 .ok_or_else(|| (2, "--ikv-dir requires --ikv-key-env <NAME>".to_string()))?;
             let model_fp = prepared.g.fingerprint_u64();
-            let expected_vocab = tk.vocab_len() as u32;
+            let expected_vocab = prepared.n_vocab as u32;
             let effective_no_mpp =
                 o.no_mpp || std::env::var("INKY_DISABLE_MPP").is_ok_and(|v| !v.is_empty() && v != "0");
             let cat = crate::ikv::IkvCatalog::load_dir(
@@ -8530,12 +8543,21 @@ mod tests {
         stt.stitch_hits.store(5, Ordering::Relaxed);
         stt.stitched_tokens_total.store(9216, Ordering::Relaxed);
         cx.stitch_telemetry = Some(stt);
-        let stt_snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
-        assert_eq!(stt_snap["kv_stitch"], true);
-        assert_eq!(stt_snap["ikv_cartridges_loaded"], 3);
-        assert_eq!(stt_snap["ikv_quarantined"], 1);
-        assert_eq!(stt_snap["stitch_hits"], 5);
-        assert_eq!(stt_snap["stitched_tokens_total"], 9216);
+        // Unauthenticated `/health` MUST omit dynamic stitch counters to prevent substring side-channel probing!
+        let stt_unauth: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(stt_unauth["kv_stitch"], true);
+        assert_eq!(stt_unauth["ikv_cartridges_loaded"], 3);
+        assert!(stt_unauth.get("ikv_quarantined").is_none());
+        assert!(stt_unauth.get("stitch_hits").is_none());
+        assert!(stt_unauth.get("stitched_tokens_total").is_none());
+        // Authenticated `--key-env` operator `/health` exposes dynamic stitch counters:
+        let stt_authed: Value =
+            serde_json::from_str(&health_response_with_auth(&cx, Instant::now(), true).1).unwrap();
+        assert_eq!(stt_authed["kv_stitch"], true);
+        assert_eq!(stt_authed["ikv_cartridges_loaded"], 3);
+        assert_eq!(stt_authed["ikv_quarantined"], 1);
+        assert_eq!(stt_authed["stitch_hits"], 5);
+        assert_eq!(stt_authed["stitched_tokens_total"], 9216);
     }
 
     #[test]
@@ -10581,6 +10603,49 @@ mod tests {
             assert!(resp.starts_with("HTTP/1.1 401 "), "(c) unauth must return 401 before body read: {resp}");
         }
 
+        // (c2) HTTP `/health` auth-gated stitch telemetry: unauthenticated or wrong-key `/health`
+        //      returns 200 WITHOUT `stitch_hits` / `stitched_tokens_total` / `ikv_quarantined`,
+        //      whereas valid `--key-env` bearer `/health` includes them!
+        {
+            let stt_http = Arc::new(StitchTelemetry::new(true));
+            stt_http.ikv_cartridges_loaded.store(2, Ordering::Relaxed);
+            stt_http.ikv_quarantined.store(1, Ordering::Relaxed);
+            stt_http.stitch_hits.store(7, Ordering::Relaxed);
+            stt_http.stitched_tokens_total.store(14336, Ordering::Relaxed);
+            cx.stitch_telemetry = Some(stt_http);
+
+            for unauth_h in [
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:8090\r\n\r\n",
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nAuthorization: Bearer wrong-key\r\n\r\n",
+            ] {
+                let (io_h, st_h) = ScriptedConnIo::new(unauth_h, Vec::new(), clock.clone());
+                serve_one_connection(&cx, io_h, &cfg);
+                let raw = String::from_utf8(st_h.lock().unwrap().written.clone()).unwrap();
+                assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
+                let body = raw.split_once("\r\n\r\n").unwrap().1;
+                let hv: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(hv["kv_stitch"], true);
+                assert_eq!(hv["ikv_cartridges_loaded"], 2);
+                assert!(hv.get("stitch_hits").is_none(), "unauthenticated /health leaked stitch_hits: {body}");
+                assert!(
+                    hv.get("stitched_tokens_total").is_none(),
+                    "unauthenticated /health leaked stitched_tokens_total: {body}"
+                );
+                assert!(hv.get("ikv_quarantined").is_none(), "unauthenticated /health leaked ikv_quarantined: {body}");
+            }
+
+            let authed_h = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nAuthorization: Bearer top-secret\r\n\r\n";
+            let (io_ok, st_ok) = ScriptedConnIo::new(authed_h, Vec::new(), clock.clone());
+            serve_one_connection(&cx, io_ok, &cfg);
+            let raw_ok = String::from_utf8(st_ok.lock().unwrap().written.clone()).unwrap();
+            let body_ok = raw_ok.split_once("\r\n\r\n").unwrap().1;
+            let hv_ok: Value = serde_json::from_str(body_ok).unwrap();
+            assert_eq!(hv_ok["stitch_hits"], 7);
+            assert_eq!(hv_ok["stitched_tokens_total"], 14336);
+            assert_eq!(hv_ok["ikv_quarantined"], 1);
+            cx.stitch_telemetry = None;
+        }
+
         // (d1) Slow header read exceeding HEADER_READ_TIMEOUT -> 408 Request Timeout.
         let slow_head = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:8090\r\n\r\n";
         let (mut io, st) = ScriptedConnIo::new(slow_head, Vec::new(), clock.clone());
@@ -11714,7 +11779,7 @@ mod tests {
         assert!(uk_msg.contains("--ikv-key-env"), "got: {uk_msg}");
 
         // 2. Non-directory or missing --ikv-dir (when kv_stitch=true) fails pre-mode with exit code 2 before loading weights.
-        let hmac_key = crate::ikv::IkvHmacKey::from_bytes(b"pre-mode-test-hmac-key").unwrap();
+        let hmac_key = crate::ikv::IkvHmacKey::from_bytes(b"pre-mode-test-hmac-key-32-bytes!").unwrap();
         let mut bad_ikv_opts = ServeOpts {
             kv_stitch: true,
             ikv_dir: Some(bad_gguf.clone()),
@@ -12453,8 +12518,8 @@ mod tests {
         #[cfg(unix)]
         std::fs::set_permissions(&work_dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let hmac_key = crate::ikv::IkvHmacKey::from_bytes(b"m5-gate-hmac-sha256-secret-key").unwrap();
-        let wrong_hmac_key = crate::ikv::IkvHmacKey::from_bytes(b"m5-gate-wrong-hmac-key").unwrap();
+        let hmac_key = crate::ikv::IkvHmacKey::from_bytes(b"m5-gate-hmac-sha256-secret-key32").unwrap();
+        let wrong_hmac_key = crate::ikv::IkvHmacKey::from_bytes(b"m5-gate-wrong-hmac-key-32-bytes!").unwrap();
         let src_file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/serve/prompt.rs");
         let file_text = std::fs::read_to_string(&src_file).unwrap();
         let ikv_file = work_dir.0.join("prompt.rs.ikv");
@@ -12471,9 +12536,9 @@ mod tests {
         let prepared = Engine::prepare_model(&model, ctx).unwrap();
         let model_fp = prepared.g.fingerprint_u64();
         let tk = Arc::new(Tokenizer::load(&prepared.g));
-        let vocab_u32 = tk.vocab_len() as u32;
         let sp = Specials::try_from_tokenizer(&tk).unwrap();
         let eng = prepared.into_engine(false, chunk).unwrap();
+        let vocab_u32 = eng.n_vocab as u32;
         let eff_no_mpp = !eng.use_mpp;
         eng.ensure_batch(eng.chunk);
         eng.ensure_dbatch(2);
@@ -12688,14 +12753,17 @@ mod tests {
         // Warm Metal pipelines once before timing!
         let _ = run_isolated_trajectory(&prompt_b1, true, None, 1);
 
+        let mut failures = Vec::new();
         for (label, shift_tag, p_toks) in [("prompt_1", "+19", &prompt_b1), ("prompt_2", "+37", &prompt_b2)] {
             let (cold_lgs, cold_toks, cold_ms, cold_st) = run_isolated_trajectory(p_toks, false, None, 7);
-            let (ikv_lgs, ikv_toks, ikv_ms, ikv_st) =
-                run_isolated_trajectory(p_toks, true, Some(&cold_toks), 7);
+            // Non-forced free-running greedy decode (`forced_toks = None`) on completely fresh BlockPools + ServeBlockCache!
+            let (ikv_lgs, ikv_toks, ikv_ms, ikv_st) = run_isolated_trajectory(p_toks, true, None, 7);
             assert_eq!(cold_st, 0);
             assert!(ikv_st >= 1792, "{label}: expected >= 1792 stitched tokens, got {ikv_st}");
 
             let mut worst_kl = 0.0f64;
+            let mut min_content_kl = f64::INFINITY;
+            let mut sum_content_kl = 0.0f64;
             let mut worst_max_abs = 0.0f64;
             let mut sum_mean_abs = 0.0f64;
             let mut argmax_agree = 0usize;
@@ -12710,6 +12778,9 @@ mod tests {
                         "[{label} ({shift_tag}) prefill_ms] cold={cold_ms:.1} ms vs ikv={ikv_ms:.1} ms ({:.2}x), stitched={ikv_st} toks",
                         cold_ms / ikv_ms,
                     );
+                } else {
+                    min_content_kl = min_content_kl.min(kl);
+                    sum_content_kl += kl;
                 }
                 eprintln!(
                     "[{label} ({shift_tag}) step {s}] tok=({} vs {}) KL={kl:.4e} max_abs_logit_diff={mx:.4e} mean_abs_logit_diff={mn:.4e} top5={top5:?}",
@@ -12722,17 +12793,23 @@ mod tests {
                 worst_max_abs = worst_max_abs.max(mx);
                 sum_mean_abs += mn;
             }
+            let mean_content_kl = sum_content_kl / ((cold_lgs.len() - 1) as f64);
             let avg_mean_abs = sum_mean_abs / (cold_lgs.len() as f64);
             eprintln!(
-                "[{label} ({shift_tag}) 8-step summary] argmax_agree={argmax_agree}/{} worst_KL={worst_kl:.4e} worst_max_abs_logit_diff={worst_max_abs:.4e} avg_mean_abs_logit_diff={avg_mean_abs:.4e}",
+                "[{label} ({shift_tag}) 8-step summary] argmax_agree={argmax_agree}/{} min_KL(steps1..7)={min_content_kl:.4e} mean_KL(steps1..7)={mean_content_kl:.4e} worst_KL={worst_kl:.4e} worst_max_abs_logit_diff={worst_max_abs:.4e} avg_mean_abs_logit_diff={avg_mean_abs:.4e}",
                 cold_lgs.len(),
             );
-            assert!(
-                argmax_agree >= cold_lgs.len() - 1,
-                "{label}: expected >= 7/8 greedy top-1 agreement across 8 steps, got {argmax_agree}/{}",
-                cold_lgs.len()
-            );
-            assert!(worst_kl < 0.05, "{label}: expected worst KL < 0.05 nats, got {worst_kl:.4e}");
+            if argmax_agree != cold_lgs.len() {
+                failures.push(format!(
+                    "{label}: non-forced greedy top-1 tokens must agree 100% (8/8), got {argmax_agree}/{}",
+                    cold_lgs.len()
+                ));
+            }
+            if !worst_kl.is_finite() || worst_kl >= 0.02 {
+                failures.push(format!(
+                    "{label}: expected strict worst KL < 0.02 nats across all 8 steps, got {worst_kl:.4e}"
+                ));
+            }
         }
 
         // End-to-end `serve::scheduler` check: online cross-card `--kv-stitch` (Card A cold -> Card B1 `+19` shifted!)
@@ -12903,5 +12980,7 @@ mod tests {
         let corrupt_load =
             crate::ikv::IkvCatalog::load_dir(&work_dir.0, 2, vocab_u32, model_fp, eff_no_mpp, &hmac_key).unwrap_err();
         assert!(corrupt_load.contains("rule sha256"), "got: {corrupt_load}");
+        eprintln!("[scheduler + async ikv + corruption checks ok]");
+        assert!(failures.is_empty(), "strict parity gate failed:\n{}", failures.join("\n"));
     }
 }

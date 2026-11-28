@@ -148,11 +148,11 @@ start cross-ns-apply-leak check_mutant cross-ns-apply-leak block_cache.rs \
     'if st.namespace != state.namespace // MUTANT_ANCHOR_STITCH_APPLY_NS_ZC' \
     'if false'
 
-# 3. Under-1024 SWA healing tail (`EXT / 2 = 512`) -> HealingWindowCovered violated
+# 3. Under-1536 SWA + cs healing tail (`MIN_HEAL_TOKENS / 2 = 768`) -> HealingWindowCovered violated
 start short-heal-window check_mutant short-heal-window block_cache.rs \
     'Invariant HealingWindowCovered is violated' \
-    'let heal_start = (s_end.saturating_sub(EXT) / BLOCK) * BLOCK; // MUTANT_ANCHOR_STITCH_HEAL_START' \
-    'let heal_start = (s_end.saturating_sub(EXT / 2) / BLOCK) * BLOCK;'
+    'let heal_start = (s_end.saturating_sub(MIN_HEAL_TOKENS) / BLOCK) * BLOCK; // MUTANT_ANCHOR_STITCH_HEAL_START' \
+    'let heal_start = (s_end.saturating_sub(MIN_HEAL_TOKENS / 2) / BLOCK) * BLOCK;'
 
 # 4. Omitting `stitched_approx` provenance isolation -> ExactCacheUncontaminated violated
 start approx-contaminates-cache check_mutant approx-contaminates-cache block_cache.rs \

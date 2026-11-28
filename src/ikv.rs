@@ -114,9 +114,13 @@ pub fn canonical_sink_prefix_hash() -> u64 {
     u64::from_le_bytes(d[0..8].try_into().unwrap())
 }
 
+/// Minimum secret length (256 bits) required for `.ikv` `HMAC-SHA256` keys.
+pub const MIN_IKV_HMAC_KEY_BYTES: usize = 32;
+
 /// Redacted, zeroize-on-drop `HMAC-SHA256` secret key loaded from `--ikv-key-env <VAR>`.
-/// Never prints, logs, or formats secret key bytes in `Debug` or error strings.
-#[derive(Clone, PartialEq, Eq)]
+/// Intentionally omits `PartialEq` / `Eq` so secret keys have no non-constant-time equality,
+/// and never prints, logs, or formats secret key bytes in `Debug` or error strings.
+#[derive(Clone)]
 pub struct IkvHmacKey(Vec<u8>);
 
 impl fmt::Debug for IkvHmacKey {
@@ -139,8 +143,8 @@ impl Drop for IkvHmacKey {
 impl IkvHmacKey {
     #[cfg(any(test, standalone_blocks))]
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.is_empty() {
-            return Err("HMAC key must be nonempty".into());
+        if bytes.len() < MIN_IKV_HMAC_KEY_BYTES {
+            return Err(format!("HMAC key must be at least {MIN_IKV_HMAC_KEY_BYTES} bytes"));
         }
         Ok(Self(bytes.to_vec()))
     }
@@ -159,6 +163,9 @@ impl IkvHmacKey {
             return Err(format!(
                 "{flag} {name} must contain a nonempty key without surrounding whitespace or control characters"
             ));
+        }
+        if raw.len() < MIN_IKV_HMAC_KEY_BYTES {
+            return Err(format!("HMAC key in {name} must be at least {MIN_IKV_HMAC_KEY_BYTES} bytes"));
         }
         Ok(Self(raw.into_bytes()))
     }
@@ -1021,10 +1028,13 @@ impl MountedIkv {
     }
 
     /// Bounded-RAM streaming reader for the background `IkvStageWorker` (`O(1)` 2-page sliding window in RAM):
-    /// reads and SHA-256-verifies at most two adjacent pages at a time, yielding one assembled 64-token
-    /// `Full` block (`stride` bytes) per callback invocation without holding the entire span in host RAM.
+    /// enforces `namespace == expected_namespace`, reads and SHA-256-verifies at most two adjacent pages at a time,
+    /// and yields one assembled 64-token `Full` block (`stride` bytes) per callback invocation without holding
+    /// the entire span in host RAM.
     pub fn stream_full_span_blocks(
         &self,
+        namespace: u64,
+        expected_namespace: u64,
         src_start: usize,
         n_dst_blocks: usize,
         cancel: &AtomicBool,
@@ -1032,6 +1042,9 @@ impl MountedIkv {
     ) -> Result<(), IkvError> {
         if self.is_quarantined() {
             return Err(IkvError::Quarantined);
+        }
+        if namespace != expected_namespace {
+            return Err(IkvError::NamespaceMismatch { expected: expected_namespace, got: namespace });
         }
         if n_dst_blocks == 0 {
             return Ok(());
@@ -1863,9 +1876,8 @@ mod tests {
 
     #[test]
     fn hmac_sha256_matches_rfc4231_vectors_and_redacts_secret_debug() {
-        // RFC 4231 Test Case 1: 20-byte key 0x0b, data "Hi There"
-        let k1 = IkvHmacKey::from_bytes(&[0x0bu8; 20]).unwrap();
-        let mut hm1 = HmacSha256::new(&k1);
+        // RFC 4231 Test Case 1: 20-byte key 0x0b, data "Hi There" (exercises low-level RFC 2104 `new_raw`)
+        let mut hm1 = HmacSha256::new_raw(&[0x0bu8; 20]);
         hm1.update(b"Hi There");
         assert_eq!(
             hex_sha256(&hm1.finalize()),
@@ -1873,15 +1885,14 @@ mod tests {
         );
 
         // RFC 4231 Test Case 2: key "Jefe", data "what do ya want for nothing?"
-        let k2 = IkvHmacKey::from_bytes(b"Jefe").unwrap();
-        let mut hm2 = HmacSha256::new(&k2);
+        let mut hm2 = HmacSha256::new_raw(b"Jefe");
         hm2.update(b"what do ya want for nothing?");
         assert_eq!(
             hex_sha256(&hm2.finalize()),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
 
-        // RFC 4231 Test Case 6: >64-byte (131-byte) key 0xaa
+        // RFC 4231 Test Case 6: >64-byte (131-byte) key 0xaa (passes >= 32-byte `IkvHmacKey` check)
         let k6 = IkvHmacKey::from_bytes(&[0xaau8; 131]).unwrap();
         let mut hm6 = HmacSha256::new(&k6);
         hm6.update(b"Test Using Larger Than Block-Size Key - Hash Key First");
@@ -1890,18 +1901,27 @@ mod tests {
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
 
+        // Enforce >= 32-byte minimum key length on `IkvHmacKey` (`from_bytes` and `from_env_with`)!
+        assert!(IkvHmacKey::from_bytes(b"").unwrap_err().contains("at least 32 bytes"));
+        assert!(IkvHmacKey::from_bytes(&[0x55u8; 31]).unwrap_err().contains("at least 32 bytes"));
+        assert!(IkvHmacKey::from_bytes(&[0x55u8; 32]).is_ok());
+
         // Verify `Debug` and env-var errors NEVER leak a single character of the secret value!
-        let secret = "TOP_SECRET_IKV_HMAC_VALUE_987654";
+        let secret = "TOP_SECRET_IKV_HMAC_VALUE_987654"; // 32 bytes
+        assert_eq!(secret.len(), 32);
         let kr = IkvHmacKey::from_bytes(secret.as_bytes()).unwrap();
         let dbg = format!("{kr:?}");
         assert_eq!(dbg, "IkvHmacKey([REDACTED])");
         assert!(!dbg.contains("TOP_SECRET"));
 
+        let short_secret = "TOP_SECRET_31_BYTES_DO_NOT_LEAK"; // 31 bytes
+        assert_eq!(short_secret.len(), 31);
         for (var_name, res, expected_substr) in [
             ("MISSING_IKV_VAR", Err(std::env::VarError::NotPresent), "--ikv-key-env MISSING_IKV_VAR: variable is not set"),
             ("EMPTY_IKV_VAR", Ok(String::new()), "--ikv-key-env EMPTY_IKV_VAR must contain a nonempty key"),
             ("PADDED_IKV_VAR", Ok(format!(" {secret} ")), "--ikv-key-env PADDED_IKV_VAR must contain a nonempty key"),
             ("CTRL_IKV_VAR", Ok(format!("{secret}\n")), "--ikv-key-env CTRL_IKV_VAR must contain a nonempty key"),
+            ("SHORT_IKV_VAR", Ok(short_secret.to_string()), "HMAC key in SHORT_IKV_VAR must be at least 32 bytes"),
             ("BAD_UTF8_IKV_VAR", Err(std::env::VarError::NotUnicode(secret.into())), "--ikv-key-env BAD_UTF8_IKV_VAR: variable must contain valid UTF-8"),
         ] {
             let err = IkvHmacKey::from_env_with("--ikv-key-env", var_name, |_| res.clone()).unwrap_err();
@@ -1953,7 +1973,7 @@ mod tests {
             .unwrap();
             let cancel = AtomicBool::new(false);
             let mut streamed_blocks: Vec<Vec<u8>> = Vec::new();
-            cart.stream_full_span_blocks(src_start, n_blocks, &cancel, |_, bytes| {
+            cart.stream_full_span_blocks(0, 0, src_start, n_blocks, &cancel, |_, bytes| {
                 streamed_blocks.push(bytes);
                 Ok(())
             })
@@ -2077,7 +2097,7 @@ mod tests {
     fn ikv_rejects_every_non_conformant_cartridge_rule_and_enforces_strict_dir_walk() {
         let dir = ScopedTestDir::new("rejections");
         let key = test_hmac_key();
-        let wrong_key = IkvHmacKey::from_bytes(b"different-hmac-key-never-logged").unwrap();
+        let wrong_key = IkvHmacKey::from_bytes(b"different-hmac-key-never-logged-32b").unwrap();
         let fp = 0x1122_3344_5566_7788u64;
         let valid_path = dir.path().join("valid.ikv");
         let (hdr, _, _) = write_synthetic_cartridge_opts(&valid_path, 1, 65536, fp, false, 65, Some(&key));
@@ -2257,5 +2277,57 @@ mod tests {
             let err = IkvCatalog::load_dir(perm_dir.path(), 1, 65536, fp, false, &key).unwrap_err();
             assert!(err.contains("rule permissions"), "{err}");
         }
+
+        // 9. Cross-namespace `stream_full_span_blocks` refusal (`N1`):
+        let mounted_valid =
+            MountedIkv::open_verified(&valid_path, Some(1), Some(65536), Some(fp), Some(false), Some(&key)).unwrap();
+        let cancel_ns = AtomicBool::new(false);
+        let ns_err = mounted_valid
+            .stream_full_span_blocks(7, 0, 0, 1, &cancel_ns, |_, _| Ok(()))
+            .unwrap_err();
+        assert!(matches!(ns_err, IkvError::NamespaceMismatch { expected: 0, got: 7 }), "{ns_err}");
+
+        // 10. Explicit unkeyed SHA-256 forgery test (`N6`):
+        //     Tamper a `full_pages` byte AND recompute both that page's `page_sha256` AND `header.file_sha256`
+        //     WITHOUT knowing `key`. Unkeyed `inspect_ikv_file(..., None)` sees valid SHA-256s, while keyed
+        //     `MountedIkv::open_verified` and `inspect_ikv_file(..., Some(&key))` MUST reject with `IkvError::HmacMismatch` (`rule hmac`)!
+        let mut forged = orig_bytes.clone();
+        let page0_off = hdr.full_pages_off as usize;
+        let page_stride = hdr.full_page_stride().unwrap();
+        forged[page0_off + 77] ^= 0xA5;
+        let mut ph0 = Sha256::new();
+        ph0.update(&forged[page0_off..page0_off + page_stride]);
+        let new_page0_digest = ph0.finalize();
+        let ph_off = hdr.page_hashes_off as usize;
+        forged[ph_off..ph_off + 32].copy_from_slice(&new_page0_digest);
+        // Recompute canonical `file_sha256` (`[SHA256_FIELD_OFF..HMAC_FIELD_OFF+32)` zeroed during hashing) without updating `hmac_sha256`!
+        let saved_hmac: [u8; 32] = forged[HMAC_FIELD_OFF..HMAC_FIELD_OFF + 32].try_into().unwrap();
+        forged[SHA256_FIELD_OFF..HMAC_FIELD_OFF + 32].fill(0);
+        let mut fh = Sha256::new();
+        fh.update(&forged);
+        let new_file_sha = fh.finalize();
+        forged[SHA256_FIELD_OFF..SHA256_FIELD_OFF + 32].copy_from_slice(&new_file_sha);
+        forged[HMAC_FIELD_OFF..HMAC_FIELD_OFF + 32].copy_from_slice(&saved_hmac);
+
+        let forged_path = dir.path().join("forged_rehashed.ikv");
+        fs::write(&forged_path, &forged).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&forged_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let unkeyed_inspect = inspect_ikv_file(&forged_path, None).unwrap();
+        assert!(unkeyed_inspect.sha256_ok && !unkeyed_inspect.hmac_verified);
+
+        let open_forged_err =
+            MountedIkv::open_verified(&forged_path, Some(1), Some(65536), Some(fp), Some(false), Some(&key)).unwrap_err();
+        assert!(
+            matches!(open_forged_err, IkvError::HmacMismatch { .. }) && open_forged_err.to_string().contains("rule hmac"),
+            "expected HmacMismatch on forged cartridge, got: {open_forged_err}"
+        );
+        let inspect_forged_err = inspect_ikv_file(&forged_path, Some(&key)).unwrap_err();
+        assert!(
+            matches!(inspect_forged_err, IkvError::HmacMismatch { .. })
+                && inspect_forged_err.to_string().contains("rule hmac"),
+            "expected HmacMismatch on keyed inspect of forged cartridge, got: {inspect_forged_err}"
+        );
     }
 }

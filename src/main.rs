@@ -104,7 +104,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --no-kv-stitch    explicitly disable shifted-span KV stitching (even when --ikv-dir is set)
   --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env; implies --kv-stitch unless --no-kv-stitch)
   --ikv-key-env NAME
-                    use a nonempty HMAC-SHA256 secret key from the named environment variable (required with --ikv-dir)
+                    use a >= 32-byte HMAC-SHA256 secret key from the named environment variable (required with --ikv-dir)
   -n MAX            positive default Chat Completions reply budget (default 16384)";
 
 const IKV_USAGE: &str = "usage:
@@ -119,7 +119,7 @@ pack options:
   -i, --input PATH  source UTF-8 file or directory to pack
   -o, --output PATH destination .ikv file (single-file input) or directory (directory input)
   --ikv-key-env NAME
-                    mandatory environment variable holding the nonempty HMAC-SHA256 secret key
+                    mandatory environment variable holding the >= 32-byte HMAC-SHA256 secret key
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
   -c, --ctx N       packing context cap (default 32768, maximum 262080, rounded up to a multiple of 64)
   --kv8             pack 8-bit K/V rows (kvb=1; default fp16 kvb=2)
@@ -435,7 +435,7 @@ fn parse_serve(
     Ok(o)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum IkvCliCmd {
     Help,
     Pack {
@@ -575,6 +575,8 @@ mod cli_tests {
     fn serve_args(args: &[&str]) -> Result<serve::ServeOpts, String> {
         parse_serve(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(), 64, |name| match name {
             "PRESENT" => Ok("configured-key".into()),
+            "IKV_PRESENT" => Ok("configured-ikv-hmac-secret-32-bytes!!".into()),
+            "IKV_SHORT" => Ok("short-31-byte-ikv-hmac-secret!!".into()),
             "EMPTY" => Ok(String::new()),
             "BLANK" => Ok(" \t".into()),
             "NONUNICODE" => Err(std::env::VarError::NotUnicode("secret data".into())),
@@ -852,12 +854,12 @@ mod cli_tests {
         let def = serve_args(&[]).unwrap();
         assert!(!def.kv_stitch);
         assert_eq!(def.ikv_dir, None);
-        assert_eq!(def.ikv_hmac_key, None);
+        assert!(def.ikv_hmac_key.is_none());
 
         // --kv-stitch enables online stitching without requiring --ikv-key-env.
         assert!(serve_args(&["--kv-stitch"]).unwrap().kv_stitch);
 
-        // --ikv-dir REQUIRES --ikv-key-env (fail closed, no unkeyed bypass!).
+        // --ikv-dir REQUIRES --ikv-key-env >= 32 bytes (fail closed, no unkeyed bypass!).
         assert!(serve_args(&["--ikv-dir", "cartridges"])
             .err()
             .unwrap()
@@ -866,32 +868,48 @@ mod cli_tests {
             ("ABSENT", "--ikv-key-env ABSENT: variable is not set"),
             ("EMPTY", "--ikv-key-env EMPTY must contain a nonempty key"),
             ("BLANK", "--ikv-key-env BLANK must contain a nonempty key"),
+            ("IKV_SHORT", "HMAC key in IKV_SHORT must be at least 32 bytes"),
             ("NONUNICODE", "--ikv-key-env NONUNICODE: variable must contain valid UTF-8"),
         ] {
             let err = serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", bad_var]).err().unwrap();
             assert!(err.contains(expected), "{bad_var}: {err}");
-            assert!(!err.contains("secret data") && !err.contains("configured-key"), "secret leaked: {err}");
+            assert!(
+                !err.contains("secret data")
+                    && !err.contains("configured-key")
+                    && !err.contains("short-31-byte-ikv-hmac-secret"),
+                "secret leaked: {err}"
+            );
         }
 
-        let with_dir = serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", "PRESENT"]).unwrap();
+        let with_dir = serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", "IKV_PRESENT"]).unwrap();
         assert!(with_dir.kv_stitch);
         assert_eq!(with_dir.ikv_dir, Some(std::path::PathBuf::from("cartridges")));
-        assert!(!format!("{:?}", with_dir.ikv_hmac_key).contains("configured-key"));
+        assert!(with_dir.ikv_hmac_key.is_some());
+        assert!(!format!("{:?}", with_dir.ikv_hmac_key).contains("configured-ikv-hmac-secret"));
 
-        let disabled = serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", "PRESENT", "--no-kv-stitch"]).unwrap();
+        let disabled =
+            serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", "IKV_PRESENT", "--no-kv-stitch"]).unwrap();
         assert!(!disabled.kv_stitch);
         assert_eq!(disabled.ikv_dir, Some(std::path::PathBuf::from("cartridges")));
 
-        let iso_err = serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", "PRESENT", "--isolate-cache"])
-            .err()
-            .unwrap();
+        let iso_err =
+            serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", "IKV_PRESENT", "--isolate-cache"])
+                .err()
+                .unwrap();
         assert!(iso_err.contains("--ikv-dir cannot be combined with --isolate-cache"), "{iso_err}");
         assert!(!iso_err.contains("rule namespace"), "CLI flag conflict must not claim on-disk rule namespace: {iso_err}");
 
         assert!(
-            !serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", "PRESENT", "--isolate-cache", "--no-kv-stitch"])
-                .unwrap()
-                .kv_stitch
+            !serve_args(&[
+                "--ikv-dir",
+                "cartridges",
+                "--ikv-key-env",
+                "IKV_PRESENT",
+                "--isolate-cache",
+                "--no-kv-stitch"
+            ])
+            .unwrap()
+            .kv_stitch
         );
         assert!(!serve_args(&["--kv-stitch", "--no-kv-stitch"]).unwrap().kv_stitch);
         assert!(serve_args(&["--no-kv-stitch", "--kv-stitch"]).unwrap().kv_stitch);
@@ -899,22 +917,22 @@ mod cli_tests {
         assert!(serve_args(&["--ikv-key-env"]).err().unwrap().contains("missing value for --ikv-key-env"));
 
         let read_test_env = |name: &str| match name {
-            "PRESENT" => Ok("configured-ikv-hmac-secret".into()),
+            "PRESENT" => Ok("configured-ikv-hmac-secret-32-bytes!!".into()),
+            "SHORT" => Ok("short-31-byte-ikv-hmac-secret!!".into()),
             "EMPTY" => Ok(String::new()),
-            "BLANK" => Ok("  configured-ikv-hmac-secret  ".into()),
+            "BLANK" => Ok("  configured-ikv-hmac-secret-32-bytes!!  ".into()),
             "NONUNICODE" => Err(std::env::VarError::NotUnicode("secret-bytes".into())),
             _ => Err(std::env::VarError::NotPresent),
         };
         let ikv = |args: &[&str]| {
             parse_ikv_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), read_test_env)
         };
-        assert_eq!(ikv(&["--help"]).unwrap(), IkvCliCmd::Help);
-        assert_eq!(ikv(&["-h"]).unwrap(), IkvCliCmd::Help);
-        assert_eq!(ikv(&["help"]).unwrap(), IkvCliCmd::Help);
-        assert_eq!(ikv(&["pack", "--help"]).unwrap(), IkvCliCmd::Help);
-        assert_eq!(ikv(&["inspect", "-h"]).unwrap(), IkvCliCmd::Help);
+        assert!(matches!(ikv(&["--help"]).unwrap(), IkvCliCmd::Help));
+        assert!(matches!(ikv(&["-h"]).unwrap(), IkvCliCmd::Help));
+        assert!(matches!(ikv(&["help"]).unwrap(), IkvCliCmd::Help));
+        assert!(matches!(ikv(&["pack", "--help"]).unwrap(), IkvCliCmd::Help));
+        assert!(matches!(ikv(&["inspect", "-h"]).unwrap(), IkvCliCmd::Help));
 
-        let expected_key = ikv::IkvHmacKey::from_bytes(b"configured-ikv-hmac-secret").unwrap();
         let packed_cmd = ikv(&[
             "pack",
             "-i",
@@ -932,29 +950,24 @@ mod cli_tests {
         ])
         .unwrap();
         assert!(!format!("{packed_cmd:?}").contains("configured-ikv-hmac-secret"));
-        assert_eq!(
-            packed_cmd,
-            IkvCliCmd::Pack {
-                input: std::path::PathBuf::from("src/sampler.rs"),
-                output: std::path::PathBuf::from("out/sampler.ikv"),
-                model: "m.gguf".into(),
-                ctx: Some(8192),
-                kv8: true,
-                no_mpp: true,
-                hmac_key: expected_key.clone(),
+        match packed_cmd {
+            IkvCliCmd::Pack { input, output, model, ctx, kv8, no_mpp, .. } => {
+                assert_eq!(input, std::path::PathBuf::from("src/sampler.rs"));
+                assert_eq!(output, std::path::PathBuf::from("out/sampler.ikv"));
+                assert_eq!(model, "m.gguf");
+                assert_eq!(ctx, Some(8192));
+                assert!(kv8 && no_mpp);
             }
-        );
-        assert_eq!(
+            other => panic!("expected Pack, got {other:?}"),
+        }
+        assert!(matches!(
             ikv(&["inspect", "out/sampler.ikv"]).unwrap(),
-            IkvCliCmd::Inspect { path: std::path::PathBuf::from("out/sampler.ikv"), hmac_key: None }
-        );
-        assert_eq!(
+            IkvCliCmd::Inspect { ref path, hmac_key: None } if path == std::path::Path::new("out/sampler.ikv")
+        ));
+        assert!(matches!(
             ikv(&["inspect", "-i", "out/sampler.ikv", "--ikv-key-env", "PRESENT"]).unwrap(),
-            IkvCliCmd::Inspect {
-                path: std::path::PathBuf::from("out/sampler.ikv"),
-                hmac_key: Some(expected_key),
-            }
-        );
+            IkvCliCmd::Inspect { ref path, hmac_key: Some(_) } if path == std::path::Path::new("out/sampler.ikv")
+        ));
 
         for (bad, msg) in [
             (&[][..], "missing ikv subcommand"),
@@ -965,6 +978,7 @@ mod cli_tests {
             (&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "ABSENT"], "--ikv-key-env ABSENT: variable is not set"),
             (&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "EMPTY"], "--ikv-key-env EMPTY must contain a nonempty key"),
             (&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "BLANK"], "--ikv-key-env BLANK must contain a nonempty key"),
+            (&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "SHORT"], "HMAC key in SHORT must be at least 32 bytes"),
             (&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "NONUNICODE"], "variable must contain valid UTF-8"),
             (&["pack", "-i"], "missing value for -i"),
             (&["pack", "-i", "a.rs", "-o", "a.ikv", "--bogus"], "unknown ikv pack option --bogus"),
