@@ -126,6 +126,8 @@ check_run CacheSchedulerBypass2 CacheScheduler pass
 check_run CacheSchedulerMultiBlockSpan CacheScheduler pass
 check_run CacheSchedulerOversizeWindow CacheScheduler pass
 check_run CacheSchedulerCancelRestore CacheScheduler pass
+check_run CacheSchedulerSealReply CacheScheduler pass
+check_run CacheSchedulerSealReplyMaxPos8 CacheScheduler pass
 check_run CancelInStep CacheScheduler invariant StepBlocksInMemoryAndOwned
 check_run CancelInRestore CacheScheduler invariant StepBlocksInMemoryAndOwned
 check_run RestoreSplitBudget CacheScheduler temporal 'a :> "Restoring" @@ b :> "Restoring"'
