@@ -10625,7 +10625,7 @@ pub fn sparse_full_decode_plan_with_min_ctx(
         debug_assert!((SPARSE_MIN_TOPK..=SPARSE_MAX_TOPK).contains(&topk));
         debug_assert!(sparse_anchors <= SPARSE_MAX_ANCHORS);
     }
-    let eff_topk = if pos + 1 <= sparse_min_ctx { None } else { sparse_topk };
+    let eff_topk = if pos < sparse_min_ctx { None } else { sparse_topk };
     let bp = crate::blocks::sparse_block_window_plan(pos, sparse_anchors, SPARSE_RECENT_BLOCKS, eff_topk);
     if bp.passthrough {
         return SparseDecodePlan {

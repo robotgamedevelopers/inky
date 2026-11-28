@@ -4737,6 +4737,5 @@ mod tests {
         }
         assert_eq!(sparse_sketch_byte_offset(0, 8, 0), Err(BlockError::OutOfRange));
         assert_eq!(sparse_sketch_byte_offset(0, 0, 8), Err(BlockError::OutOfRange));
->>>>>>> local/sparse-topk
     }
 }
