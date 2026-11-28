@@ -98,6 +98,8 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
   --full-attn-budget N
                     opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
+  --mix-budget N    opt-in mixed steps: carry ready decode rows and up to N tokens of prefill in one pass
+                    (MPP tensor path only, where prefill and decode rows agree bit for bit; default 0 = off)
   -n MAX            positive default Chat Completions reply budget (default 16384)";
 
 fn cli_error(error: String) -> ! {
@@ -333,6 +335,7 @@ fn parse_serve(
         dspark: None,
         draft_k: scheduler::DEFAULT_DRAFT_K,
         full_attn_budget: None,
+        mix_budget: 0,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
@@ -381,6 +384,7 @@ fn parse_serve(
             "--dspark" => o.dspark = Some(std::path::PathBuf::from(value()?)),
             "--draft-k" => o.draft_k = parse_draft_k(flag, value()?)?,
             "--full-attn-budget" => o.full_attn_budget = Some(parse_full_attn_budget(flag, value()?)?),
+            "--mix-budget" => o.mix_budget = parse_usize(flag, value()?)?,
             "--allow-unauthenticated-non-loopback" => allow_unauthenticated = true,
             _ => return Err(format!("unknown serve option {flag}\n\n{SERVE_USAGE}")),
         }
@@ -643,6 +647,9 @@ mod cli_tests {
         assert_eq!(cli(&["run", "--full-attn-budget", "1024"]).unwrap().1.full_attn_budget, Some(1024));
         assert_eq!(serve_args(&[]).unwrap().full_attn_budget, None);
         assert_eq!(serve_args(&["--full-attn-budget", "2048"]).unwrap().full_attn_budget, Some(2048));
+        assert_eq!(serve_args(&[]).unwrap().mix_budget, 0);
+        assert_eq!(serve_args(&["--mix-budget", "256"]).unwrap().mix_budget, 256);
+        assert!(serve_args(&["--mix-budget", "x"]).is_err());
         assert!(cli(&["run", "--full-attn-budget", "64"]).is_err());
         assert!(cli(&["run", "--full-attn-budget", "0"]).is_err());
         assert!(serve_args(&["--full-attn-budget", "127"]).is_err());
