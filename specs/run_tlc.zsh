@@ -279,6 +279,8 @@ check SplitArena4 SplitArena
 check SplitArena6 SplitArena
 check SplitEdgeDropped SplitArena CombineReadsOwn
 check SplitRowsUnbounded SplitArena WritesInArena
+check SplitPrefillDecodePart SplitArena DecodeLogitsIntact
+check SplitPrefillUnfloored SplitArena RowsPositive
 check StartTails2 StartTails
 check LaneStaleGen StartTails LaneCovered
 check UnheldWindow StartTails StartRetained
