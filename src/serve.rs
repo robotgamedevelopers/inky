@@ -526,6 +526,30 @@ impl Active {
         self.sampler.uses_gpu_gumbel() && !self.tool_grammar.as_ref().is_some_and(|g| g.is_in_json())
     }
 
+    /// Default top-k/top-p rows (`top_k <= 64`) sample from the GPU's exact top-65 list instead of a
+    /// serial scan of the vocabulary; masked tool-call JSON spans keep the full CPU scan.
+    #[inline]
+    fn uses_gpu_topk(&self) -> bool {
+        self.sampler.uses_gpu_topk() && !self.tool_grammar.as_ref().is_some_and(|g| g.is_in_json())
+    }
+
+    /// The same token as [`Self::sample_cpu_token`] on `b.lg` row `row`, from `Engine::encode_topk_spans`'
+    /// list; the full row is scanned only when the list cannot decide (see `Sampler::sample_next_from_topk`).
+    fn sample_gpu_topk_token(
+        &mut self,
+        eng: &Engine,
+        row: usize,
+        sp: &Specials,
+        vocab: &crate::json_grammar::VocabBytes,
+    ) -> Result<u32, &'static str> {
+        let (bad, top) = eng.span_topk(row);
+        let softcap = eng.effective_sampler_softcap(row);
+        match self.sampler.sample_next_from_topk(&top, eng.n_vocab, bad, self.think.ban_token(sp), softcap)? {
+            Some(tok) => Ok(tok),
+            None => self.sample_cpu_token(&eng.span_logits(row), softcap, sp, vocab),
+        }
+    }
+
     fn sample_cpu_token(
         &mut self,
         logits: &[f32],
@@ -889,6 +913,14 @@ fn overlap_host_work_step<'a>(
     }
     let _ = cache.maintain_spill_during_gpu();
     waiting_cancelled
+}
+
+/// Encode the GPU top-k candidate pass for each `b.lg` row whose lane samples from it; `true` per encoded row.
+fn encode_topk_rows<'a>(eng: &Engine, cb: &CmdBuf, rows: impl Iterator<Item = Option<&'a Active>>) -> Vec<bool> {
+    let want: Vec<bool> = rows.map(|a| a.is_some_and(|a| !a.job.out.cancelled() && a.uses_gpu_topk())).collect();
+    let idx: Vec<usize> = want.iter().enumerate().filter_map(|(k, &w)| w.then_some(k)).collect();
+    eng.encode_topk_spans(cb, &idx);
+    want
 }
 
 fn overlap_host_work_during_gpu(
@@ -1878,6 +1910,12 @@ fn scheduler(
                         }
                     }
                 }
+                // A solo prefill's logits row is `ar.logits`, not `b.lg`: it keeps the CPU scan.
+                let topk = encode_topk_rows(
+                    eng,
+                    &cb,
+                    live_sp.iter().map(|&(i, p0, t)| lanes[i].job.as_ref().filter(|a| many && p0 + t == a.pf_end)),
+                );
                 cb.commit();
                 let waiting_cancelled =
                     overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
@@ -1938,6 +1976,8 @@ fn scheduler(
                     if a.n_past == a.pf_end {
                         let sampled = if a.uses_gpu_gumbel() {
                             eng.on(&l.lane).sampled_token_at(a.n_past)
+                        } else if topk[k] && a.uses_gpu_topk() {
+                            a.sample_gpu_topk_token(eng, k, &sp, &vocab_bytes)
                         } else {
                             let lg = if many { eng.span_logits(k) } else { eng.logits() };
                             a.sample_cpu_token(&lg, eng.effective_sampler_softcap(k), &sp, &vocab_bytes)
@@ -2510,6 +2550,7 @@ fn scheduler(
                         })
                         .collect();
                     eng.encode_gumbel_spans(&cb, &gumbels);
+                    let topk = encode_topk_rows(eng, &cb, live_dec.iter().map(|&i| lanes[i].job.as_ref()));
                     cb.commit();
                     let waiting_cancelled =
                         overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
@@ -2557,6 +2598,8 @@ fn scheduler(
                         } else {
                             let sampled = if a.uses_gpu_gumbel() {
                                 eng.on(&l.lane).sampled_token_at(a.n_past)
+                            } else if topk[k] && a.uses_gpu_topk() {
+                                a.sample_gpu_topk_token(eng, k, &sp, &vocab_bytes)
                             } else {
                                 a.sample_cpu_token(
                                     &eng.span_logits(k),

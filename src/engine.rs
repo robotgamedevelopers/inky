@@ -236,7 +236,7 @@ pub const KERNELS_NON_MPP: &[&str] = &[
     "k_embed", "k_embed_dec", "k_mix", "k_mv", "k_mvb", "k_epi", "k_ctrl_apply",
     "k_attn", "k_kvprep_dec", "k_attn_dec_solo", "k_attn_grp_dec", "k_attn_combine", "k_attn_combine_dec",
     "k_attn_fixed_b", "k_attn_fixed_b_blk", "k_attn_fixed_combine",
-    "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2", "k_gumbel", "k_loopcd_blend", "k_dspark_reject", "k_topk",
+    "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2", "k_gumbel", "k_topk_cand1", "k_topk_cand2", "k_loopcd_blend", "k_dspark_reject", "k_topk",
     "k_gemm", "k_moe_gemm", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b",
     "k_postconv_state_dec", "k_state_upd", "k_state_keep", "k_kvprep_b", "k_kvprep_b_blk",
     "k_attn_b", "k_attn_b_blk", "k_ctrl_apply_b", "k_tohalf", "k_kvcopy", "k_devcopy", "k_zero",
@@ -270,6 +270,8 @@ pub const KERNELS: &[&str] = &[
     "k_argmax1",
     "k_argmax2",
     "k_gumbel",
+    "k_topk_cand1",
+    "k_topk_cand2",
     "k_loopcd_blend",
     "k_dspark_reject",
     "k_topk",
@@ -1123,6 +1125,8 @@ pub struct BArena {
     /// A verify span uses `1 + k` of those rows, one per position. This is not one row per token.
     lg: u32,
     lg_rows: u32,
+    /// `Engine::encode_topk_spans` scratch: per logits row, `topk_row_words` u32s (chunk partials, then the result).
+    tk: u32,
     vec0: u32,
     q: u32,
     gate: u32,
@@ -1251,6 +1255,7 @@ impl BArena {
         // Not `t` rows. At chunk 4096 that would be 32× this buffer (128 rows today). A verify span reuses them.
         b.lg_rows = t.min(MAX_SPANS) as u32;
         b.lg = take_aligned(b.lg_rows as usize * vocab_pad, 64);
+        b.tk = take_aligned(b.lg_rows as usize * topk_row_words(vocab_pad), 64);
         b.perm = take_aligned(t * TOPK, 64);
         b.inv = take_aligned(t * TOPK, 64);
         b.tiles = take_aligned(fb((t * TOPK / 32 + NEXP + 1) * 4), 64);
@@ -1286,6 +1291,23 @@ struct SampArgs {
     ban_tok: u32,
     temp: f32,
     softcap: f32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TopkCandArgs {
+    logits_off: u32,
+    n: u32,
+    nchunks: u32,
+    part_off: u32,
+    out_off: u32,
+    pad: [u32; 3],
+}
+/// `k_topk_cand1` logits per threadgroup and `TK_ROW`, the u32 stride of one sorted candidate list.
+const TOPK_CHUNK: usize = 2048;
+const TOPK_ROW: usize = 132;
+/// u32 words of `b.tk` scratch per logits row: one partial list per chunk, then the merged list.
+fn topk_row_words(vocab_pad: usize) -> usize {
+    (vocab_pad.div_ceil(TOPK_CHUNK) + 1) * TOPK_ROW
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -3931,6 +3953,48 @@ impl Engine {
             self.go_nb(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
         }
         e.end();
+    }
+
+    /// Exact GPU top-[`crate::sampler::TOPK_CAND`] candidates of logits rows `rows` of `b.lg` (raw logits,
+    /// `cmp_cand` order) for [`crate::sampler::Sampler::sample_next_from_topk`], in one encoder: every
+    /// row's chunk pass concurrently, one barrier, every row's merge. Read with [`Engine::span_topk`].
+    pub fn encode_topk_spans(&self, cb: &CmdBuf, rows: &[usize]) {
+        if rows.is_empty() {
+            return;
+        }
+        let b = self.ba.get();
+        let vp = self.vocab_pad();
+        let nchunks = self.n_vocab.div_ceil(TOPK_CHUNK);
+        assert!(nchunks <= 1024, "encode_topk_spans: {nchunks} chunks exceed one merge threadgroup");
+        let args = |row: usize| {
+            assert!(row < b.lg_rows as usize, "encode_topk_spans: row {row} >= {}", b.lg_rows);
+            let base = b.tk as usize + row * topk_row_words(vp);
+            TopkCandArgs {
+                logits_off: b.lg + (row * vp) as u32,
+                n: self.n_vocab as u32,
+                nchunks: nchunks as u32,
+                part_off: base as u32,
+                out_off: (base + nchunks * TOPK_ROW) as u32,
+                pad: [0; 3],
+            }
+        };
+        let e = Enc::new(cb);
+        self.bind_eng(&e);
+        for &row in rows {
+            self.go_nb(&e, C_ARGMAX, "k_topk_cand1", &args(row), (nchunks, 1, 1), 256);
+        }
+        e.barrier();
+        for &row in rows {
+            self.go_nb(&e, C_ARGMAX, "k_topk_cand2", &args(row), (1, 1, 1), nchunks.div_ceil(32) * 32);
+        }
+        e.end();
+    }
+    /// The `(nonfinite, candidates)` [`Engine::encode_topk_spans`] wrote for logits row `row`.
+    pub fn span_topk(&self, row: usize) -> (bool, Vec<(f32, u32)>) {
+        let b = self.ba.get();
+        assert!(row < b.lg_rows as usize, "span_topk: row {row} but b.lg has {} rows", b.lg_rows);
+        let off = b.tk as usize + row * topk_row_words(self.vocab_pad()) + self.n_vocab.div_ceil(TOPK_CHUNK) * TOPK_ROW;
+        crate::sampler::decode_topk_row(&self.borrow_act_slice::<u32>(off, TOPK_ROW, "Engine::span_topk"))
     }
 
     pub fn split_target(&self) -> usize {
