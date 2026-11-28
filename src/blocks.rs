@@ -1366,7 +1366,7 @@ pub fn kv4_lm4_idx_cpu(z: f32) -> u8 {
     idx as u8
 }
 
-/// Exact SIMD-butterfly 128-element sum matching `simd_shuffle_xor(..., 1..16)` + `(sh[0]+sh[1]) + (sh[2]+sh[3])` in Metal.
+/// Exact SIMD-butterfly 128-element sum matching Metal `simd_sum` + left-to-right `sh[0] + sh[1] + sh[2] + sh[3]`.
 #[inline]
 pub fn kv4_butterfly_sum128_cpu(vals: &[f32; HD]) -> f32 {
     let mut sg_sums = [0.0f32; 4];
@@ -1381,7 +1381,7 @@ pub fn kv4_butterfly_sum128_cpu(vals: &[f32; HD]) -> f32 {
         }
         sg_sums[sg] = lane_vals[0];
     }
-    (sg_sums[0] + sg_sums[1]) + (sg_sums[2] + sg_sums[3])
+    ((sg_sums[0] + sg_sums[1]) + sg_sums[2]) + sg_sums[3]
 }
 
 /// CPU reference encoder for one 128-dim rotated row -> `(packed_66_bytes, dequantized_128_floats)`,
@@ -1518,7 +1518,6 @@ pub fn parse_metal_kv4_codec_constants(
         "inline float kv4_pack_row_unscaled(",
         "inline float kv4_pack_row(",
         "inline float4 kv4_u16_to_f4(",
-        "inline float kv4_reduce128(",
     ] {
         let fpos = kv4_block
             .find(helper_sig)
