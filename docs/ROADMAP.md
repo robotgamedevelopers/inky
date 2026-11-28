@@ -672,7 +672,8 @@ Hardening from a comprehensive audit (Aurora Muse, 2026-11-24, at be82ef3 v0.2.2
 | Duty-cycle axis — Zero-dark-GPU step overlap: parallel/GPU top-64 candidate reduction for default top-k/top-p sampling, chunked multi-layer command-buffer commits, and GPU token pre-encoding (later) | ❌ |
 | Turn-to-turn memory axis — Seal decode-written reply K/V blocks into the prefix cache, mid-span ShortConv state capture (k_state_keep), and cheaper interior start-point window eviction (later) | ❌ |
 | Multi-Mac axis — Distributed MoE expert parallelism and sharded KV block pools across unified-memory Macs over Thunderbolt 5 RDMA (later) | ❌ |
-| complete | 72% |
+| Model-scale axis — Parameterize inky for Inkling 2 Small (594B / 17B active, 384 experts) and Inkling (975B / 41B active) on 512 GB M5 Ultra Mac Studio (and dual-Studio TB5) (later) | ❌ |
+| complete | 70% |
 
 [Source data](roadmap.sexp)
 
