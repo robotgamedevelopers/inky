@@ -16,6 +16,7 @@ const MAX_SCHEMA_PROPS: usize = 64;
 const NO_SCHEMA: u16 = u16::MAX;
 const NO_FIXED_STR: u16 = u16::MAX;
 /// Bound on one grammar-forced byte run (a draft is cut to the verify span's rows anyway).
+#[cfg(test)] // Live once the decode step drafts forced runs (t-later-grammar-fastforward).
 const MAX_FORCED_BYTES: usize = 512;
 
 /// Configurable structural bounds so adversarial logit distributions cannot hold open
@@ -1373,6 +1374,7 @@ impl AutoState {
     }
 }
 
+#[cfg(test)] // Live once the decode step drafts forced runs (t-later-grammar-fastforward).
 impl AutoState {
     /// The one non-whitespace byte this state admits, when exactly one is admitted.
     ///
@@ -1444,6 +1446,7 @@ impl AutoState {
 ///
 /// Returns the committed tokens (at least one unless row 0 fails) and the error of the first row
 /// whose sampling failed, after which nothing more is committed, as one-token decoding would fail there.
+#[cfg(test)] // Live once the decode step drafts forced runs (t-later-grammar-fastforward).
 pub fn accept_run<E>(draft: &[u32], mut step: impl FnMut(usize) -> Result<(u32, bool), E>) -> (Vec<u32>, Option<E>) {
     let mut kept = Vec::with_capacity(draft.len() + 1);
     for r in 0..=draft.len() {
@@ -1601,6 +1604,7 @@ impl ToolCallGrammar {
 
     /// Bytes the grammar determines from here, whitespace aside, at most `max`, and whether the root
     /// object is complete after them. Empty outside a JSON span.
+    #[cfg(test)] // Live once the decode step drafts forced runs (t-later-grammar-fastforward).
     pub fn forced_bytes(&self, max: usize) -> (Vec<u8>, bool) {
         let SpanMode::Json(state) = &self.mode else {
             return (Vec::new(), false);
@@ -1621,6 +1625,7 @@ impl ToolCallGrammar {
     /// `end_tok` when the root object closes, at most `max_tokens`. Empty when nothing is forced or
     /// the bytes do not start on a character boundary (the model stopped inside a character).
     /// A draft is only a proposal: [`accept_run`] keeps exactly what one-token decoding would emit.
+    #[cfg(test)] // Live once the decode step drafts forced runs (t-later-grammar-fastforward).
     pub fn forced_draft(&self, tk: &Tokenizer, end_tok: u32, max_tokens: usize) -> Vec<u32> {
         if max_tokens == 0 {
             return Vec::new();

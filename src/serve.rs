@@ -530,7 +530,7 @@ impl Active {
     /// the run ends at the first token that differs from the draft, a stop token, the reply budget,
     /// or a row the decode step would sample on the GPU (the lane left the tool-call JSON).
     /// Returns the committed tokens for `emit_q` and the first sampling error, if any.
-    #[allow(dead_code)] // The decode step's verify wiring is the next slice (t-later-grammar-fastforward).
+    #[cfg(test)] // Live once the decode step drafts forced runs (t-later-grammar-fastforward).
     #[allow(clippy::too_many_arguments)]
     fn accept_forced_rows(
         &mut self,
@@ -11908,6 +11908,5 @@ mod tests {
         assert_eq!(done_reason, Some("length"));
     }
 
-    #[path = "../forced_run_tests.rs"]
     mod forced_run;
 }

@@ -90,12 +90,12 @@ fn wrapper_keys_names_and_closers_are_forced_and_whitespace_never_is() {
 
 #[test]
 fn ambiguous_prefix_keys_stop_where_candidates_diverge() {
-    // `pa`, `path`, `path_glob`: after `p` only `a` is admitted; after `pa` the key may close.
+    // `pa`, `path`, `path_glob`: after `p` only `a` is admitted; after `pa` the key may close or go on.
     assert_eq!(forced("Glob", br#"{"name":"Glob","args":{"p"#).0, b"a");
     assert_eq!(forced("Glob", br#"{"name":"Glob","args":{"pat"#).0, b"h");
     // `path` is required and unseen, so `pa` (a boolean) may come first: `"`, `t` both open.
     assert_eq!(forced("Glob", br#"{"name":"Glob","args":{"pa"#).0, b"");
-    // Once `path` is seen, `_glob` and `"` are no longer both open for `path`; `pa` and `path_glob` remain.
+    // Once `path` is seen only `pa` and `path_glob` remain; both continue with `a`.
     assert_eq!(forced("Glob", br#"{"name":"Glob","args":{"path":"x","p"#).0, b"a");
     // A boolean value's literal tail is forced after its first byte.
     assert_eq!(forced("Glob", br#"{"name":"Glob","args":{"path":"x","pa":f"#).0, b"alse");
@@ -109,10 +109,11 @@ fn unicode_names_and_keys_sharing_a_lead_byte_end_on_a_character_boundary() {
     let g = lane_after(&tk, &vocab, "名前", "{\"name\":\"".as_bytes());
     assert_eq!(g.forced_bytes(512).0, "名前\",\"args\":{\"".as_bytes());
     assert_eq!(g.forced_draft(&tk, END, 64), tk.encode("名前\",\"args\":{\"", false));
-    // `é1` and `è2` share the lead byte 0xC3: the byte run stops inside the character, and the
-    // draft keeps only whole characters (here none).
+    // `é1` and `è2` share the lead byte 0xC3: the byte run is that one byte, inside a character, so
+    // the draft, which keeps whole characters only, is empty; after 0xC3 the keys diverge.
     let g = lane_after(&tk, &vocab, "名前", "{\"name\":\"名前\",\"args\":{\"日本\":{\"k\":[]},\"".as_bytes());
-    assert_eq!(g.forced_bytes(512).0, b"");
+    assert_eq!(g.forced_bytes(512).0, vec![0xC3]);
+    assert!(g.forced_draft(&tk, END, 64).is_empty());
     let g = lane_after(&tk, &vocab, "名前", &["{\"name\":\"名前\",\"args\":{\"日本\":{\"k\":[]},\"".as_bytes(), &[0xC3]].concat());
     assert_eq!(g.forced_bytes(512).0, b"");
     // `日本` is the only key starting 0xE6: its other five bytes, `"`, `:`, `{`, `"k":[` are forced.
@@ -131,7 +132,7 @@ fn unicode_names_and_keys_sharing_a_lead_byte_end_on_a_character_boundary() {
 #[test]
 fn escaped_tool_names_are_forced_as_escaped_json() {
     let (bytes, _) = forced("we\"ird\\tool", b"{\"name\":\"w");
-    assert_eq!(bytes, br#"e\"ird\\tool""#);
+    assert_eq!(bytes, br#"e\"ird\\tool","args":{"#);
 }
 
 #[test]
