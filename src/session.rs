@@ -1,7 +1,7 @@
 //! A generation session: owns the context (tokens + KV/conv state on the GPU), prefill and decode loops.
 
 use crate::engine::{Engine, Lane, Run};
-use crate::metal::{wait_all, wait_completed, wait_or_drain};
+use crate::metal::{wait_all, wait_or_drain};
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
 use crate::stream_text::stream_text;
@@ -156,12 +156,12 @@ impl<'a> Session<'a> {
             // Let Metal run the next chunk while the CPU checks the previous one.
             if let Some((pos, prev)) = last.replace((p0, cb)) {
                 wait_or_drain((pos, &prev), last.as_ref().map(|(pos, cb)| (*pos, cb)),
-                              |(pos, cb)| wait_completed(cb, "prefill", pos))?;
+                              |(pos, cb)| self.eng.wait_step(cb, "prefill", pos))?;
             }
             p0 += t;
         }
         if let Some((pos, cb)) = last {
-            wait_completed(&cb, "prefill", pos)?;
+            self.eng.wait_step(&cb, "prefill", pos)?;
         }
         self.n_past = end;
         self.stats.prompt_tokens += all.len();

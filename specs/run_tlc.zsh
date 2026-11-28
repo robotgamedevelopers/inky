@@ -110,15 +110,21 @@ run_one() {
         fi
     fi
     local started elapsed rc
+    local jvm_tmp="$output/$name-tmp"
+    mkdir -p "$jvm_tmp"
+    local tlc_te=""
+    if "$java" -Djava.io.tmpdir="$jvm_tmp" -cp "$jar" tlc2.TLC -h 2>&1 | grep -Fq -- '-noGenerateSpecTE'; then
+        tlc_te="-noGenerateSpecTE"
+    fi
     started=$(now)
     if [[ $kind = simulation ]]; then
-        "$java" -XX:+UseParallelGC -Xmx4g -cp "$jar" tlc2.TLC -noGenerateSpecTE \
+        "$java" -Djava.io.tmpdir="$jvm_tmp" -XX:+UseParallelGC -Xmx4g -cp "$jar" tlc2.TLC $tlc_te \
             -workers 1 -metadir "$output/$name-states" -simulate num=256 -depth 128 -seed 431273 \
             -config "$root/$name.cfg" "$root/$module.tla" >"$log" 2>&1
         grep '^Progress: .*256 traces generated (trace length: mean=128,' "$log" > "$output/$name.result"
         return
     fi
-    if "$java" -XX:+UseParallelGC -Xmx4g -cp "$jar" tlc2.TLC -noGenerateSpecTE \
+    if "$java" -Djava.io.tmpdir="$jvm_tmp" -XX:+UseParallelGC -Xmx4g -cp "$jar" tlc2.TLC $tlc_te \
         -workers "$workers" -metadir "$output/$name-states" \
         -config "$specdir/$config.cfg" "$specdir/$module.tla" >"$log" 2>&1; then
         rc=0
@@ -331,6 +337,17 @@ check Kv4LayoutRowOverlap Kv4Layout NoCollision
 check Kv4LayoutScaleOut Kv4Layout Inside
 check Kv4LayoutDcCollide Kv4Layout NoCollision
 check Kv4LayoutTrace Kv4LayoutTrace
+check SparseTopk3 SparseTopk
+check SparseTopk4 SparseTopk
+check SparseTopkNoPassthrough SparseTopk PassthroughExact
+check SparseTopkStaleSketch SparseTopk SketchesFreshBeforeScore
+check SparseTopkSpillDirty SparseTopk SketchesFreshBeforeScore
+check SparseTopkMixedJump SparseTopk SketchesFreshBeforeScore
+check SparseTopkBadRank SparseTopk TopKOptimal
+check SparseTopkLayoutOverlap SparseTopk SketchLayoutDisjoint
+check SparseTopkDroppedAnchor SparseTopk AnchorsAndRecentPinned
+check SparseTopkDroppedRecent SparseTopk AnchorsAndRecentPinned
+check SparseTopkUnsorted SparseTopk SelectedSortedUnique
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then

@@ -157,6 +157,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5",
+            "tests/nightly.sh",
+            "engine::tests::sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5",
+        ),
+        (
+            "src/engine/tests.rs",
             "sub4bit_quant_metal_kernels_match_cpu_and_save_bytes",
             "tests/nightly.sh",
             "engine::tests::sub4bit_quant_metal_kernels_match_cpu_and_save_bytes",

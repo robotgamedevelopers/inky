@@ -2833,3 +2833,1061 @@ kernel void k_dspark_reject(
     }
 }
 #pragma clang fp contract(off) reassociate(off)
+
+// ---------------------------------------------------------------------------------------------
+// Dynamic WHT-2bit-Sketch Top-K Sparse Full-Attention Paging + Pinned Anchors (`--sparse-topk`).
+// Each 64-token `BlockKind::Full` slot has `8` passes x `8` KV heads x `272 B` = `17,408 B`
+// (`Wht2HeadSketch`: `8 x 8`-token sub-blocks in WHT-128 + Rademacher 2-bit Lloyd-Max coordinates).
+
+#define WHT2_NSUB 8u
+#define WHT2_SUB_TOKS 8u
+#define SPARSE_MAX_BLKS 4096u
+#define SPARSE_MASK_WORDS 128u
+#define SPARSE_1K_MAX_BLKS 1024u
+#define SPARSE_1K_MASK_WORDS 32u
+
+constant float WHT2_LM2_VAL[4] = {
+    -1.5104176f, -0.45278004f, 0.45278004f, 1.5104176f
+};
+
+struct Wht2HeadSketch {
+    uint k_sk[WHT2_NSUB][8];
+    half sc_sk[WHT2_NSUB];
+};
+
+inline float sparse_rademacher_sign(uint pass_idx, uint g, uint d) {
+    uint h = (pass_idx * 2654435761u) ^ (g * 2246822519u) ^ (d * 3266489917u);
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    return (h & 1u) ? -1.0f : 1.0f;
+}
+
+inline float sparse_wht128_tg(float x, ushort tid, ushort sg, ushort lane, threadgroup float * sh) {
+    float o;
+    o = simd_shuffle_xor(x, 1);  x = (lane & 1)  ? (o - x) : (x + o);
+    o = simd_shuffle_xor(x, 2);  x = (lane & 2)  ? (o - x) : (x + o);
+    o = simd_shuffle_xor(x, 4);  x = (lane & 4)  ? (o - x) : (x + o);
+    o = simd_shuffle_xor(x, 8);  x = (lane & 8)  ? (o - x) : (x + o);
+    o = simd_shuffle_xor(x, 16); x = (lane & 16) ? (o - x) : (x + o);
+    sh[tid] = x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float a0 = sh[lane];
+    const float a1 = sh[32u + lane];
+    const float a2 = sh[64u + lane];
+    const float a3 = sh[96u + lane];
+    const float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
+    float r;
+    if (sg == 0)      r = b0 + b2;
+    else if (sg == 1) r = b1 + b3;
+    else if (sg == 2) r = b0 - b2;
+    else              r = b1 - b3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r * 0.08838834764831845f;
+}
+
+inline uint sparse_float_to_ord(float x) {
+    const uint raw = as_type<uint>(x);
+    if ((raw & 0x7fffffffu) > 0x7f800000u) return 0u;
+    if (x == 0.0f) return 0x80000000u;
+    return (raw & 0x80000000u) ? ~raw : (raw ^ 0x80000000u);
+}
+
+inline uint sparse_bt_pool_index(ulong entry, uint slots_per_slab) {
+    const uint si = uint(entry >> 62);
+    const uint within = uint((entry & KV_SLAB_MASK) / (8UL * KV_PASS_BYTES));
+    return si * slots_per_slab + within;
+}
+
+inline void sparse_build_subblock_wht2(
+    device const kv_t * k_head_base,
+    uint pass_idx,
+    uint g,
+    uint sb,
+    uint t0,
+    uint t1,
+    device Wht2HeadSketch * dst,
+    ushort tid,
+    ushort sg,
+    ushort lane,
+    threadgroup float * wht_sh,
+    threadgroup float * red4
+) {
+    if (t1 > t0) {
+        float sbs = 0.0f;
+        for (uint t = t0; t < t1; t++) {
+            device const kv_t * krow = k_head_base + ulong(t) * ulong(KV_ROW_STEP);
+#ifdef KV4
+            const uchar qb = krow->qs[tid >> 1];
+            const uint nib = (tid & 1u) ? uint(qb >> 4) : uint(qb & 0xFu);
+            sbs += LM4_VAL[nib] * kv4_finite_or_zero(float(krow->sc));
+#elif defined(KV8)
+            sbs += float(krow[tid]) * kv_vscale(krow);
+#else
+            sbs += float(krow[tid]);
+#endif
+        }
+        const float sb_mean = sbs / float(t1 - t0);
+#ifdef KV4
+        (void) pass_idx; (void) g; (void) wht_sh;
+        const float k_rot = sb_mean;
+#else
+        const float k_rot = sparse_wht128_tg(sparse_rademacher_sign(pass_idx, g, tid) * sb_mean, tid, sg, lane, wht_sh);
+#endif
+        float ss = k_rot * k_rot;
+        ss += simd_shuffle_xor(ss, 1);
+        ss += simd_shuffle_xor(ss, 2);
+        ss += simd_shuffle_xor(ss, 4);
+        ss += simd_shuffle_xor(ss, 8);
+        ss += simd_shuffle_xor(ss, 16);
+        if (lane == 0) red4[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float tot_ss = (red4[0] + red4[1]) + (red4[2] + red4[3]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float rms = sqrt(tot_ss * (1.0f / 128.0f));
+        const half rms_h = half(rms);
+        if (float(rms_h) > 0.0f) {
+            const float u = k_rot / rms;
+            const uint q = (u >= -0.9815988f ? 1u : 0u) + (u >= 0.0f ? 1u : 0u) + (u >= 0.9815988f ? 1u : 0u);
+            uint w = q << ((tid & 15u) * 2u);
+            w |= simd_shuffle_xor(w, 1);
+            w |= simd_shuffle_xor(w, 2);
+            w |= simd_shuffle_xor(w, 4);
+            w |= simd_shuffle_xor(w, 8);
+            if ((tid & 15u) == 0u) dst->k_sk[sb][tid >> 4] = w;
+            if (tid == 0) dst->sc_sk[sb] = rms_h;
+        } else {
+            if ((tid & 15u) == 0u) dst->k_sk[sb][tid >> 4] = 0u;
+            if (tid == 0) dst->sc_sk[sb] = half(0.0h);
+        }
+    } else {
+        if ((tid & 15u) == 0u) dst->k_sk[sb][tid >> 4] = 0u;
+        if (tid == 0) dst->sc_sk[sb] = half(0.0h);
+    }
+}
+
+struct BuildSketchBlkArgs {
+    uint pass_idx, slots_per_slab, lo_blk, n_blks;
+    uint end_pos, pad0, pad1, pad2;
+};
+
+// Layer 3 prefill range sketch builder (`grid = (n_blks, NKV, 1)`, 128 threads/TG).
+kernel void k_build_full_sketch_blk(
+    device uchar * KV0 [[buffer(3)]],
+    constant BuildSketchBlkArgs & a [[buffer(5)]],
+    device const ulong * BT [[buffer(8)]],
+    device uchar * KV1 [[buffer(10)]],
+    device uchar * KV2 [[buffer(11)]],
+    device uchar * KV3 [[buffer(12)]],
+    device Wht2HeadSketch * SKETCH [[buffer(13)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float wht_sh[128];
+    threadgroup float red4[4];
+    const uint bi = tgp.x, g = tgp.y;
+    if (bi >= a.n_blks) return;
+    const uint blk = a.lo_blk + bi;
+    const ulong entry = BT[blk];
+    if (entry == KV_CLEARED_ENTRY) return;
+    const uint pool_idx = sparse_bt_pool_index(entry, a.slots_per_slab);
+    const ulong koff = ulong(a.pass_idx) * KV_PASS_BYTES + ulong(g) * KV_HEAD_BYTES;
+    device const kv_t * k_base = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, blk, koff);
+    const uint blk_start = blk * KV_BLK;
+    const uint valid_toks = (a.end_pos > blk_start) ? min(uint(KV_BLK), a.end_pos - blk_start) : 0u;
+    device Wht2HeadSketch * dst = SKETCH + ((ulong(pool_idx) * 8ul + ulong(a.pass_idx)) * ulong(NKV) + ulong(g));
+    for (uint sb = 0u; sb < WHT2_NSUB; sb++) {
+        const uint t0 = sb * WHT2_SUB_TOKS;
+        const uint t1 = min(t0 + WHT2_SUB_TOKS, valid_toks);
+        sparse_build_subblock_wht2(k_base, a.pass_idx, g, sb, t0, t1, dst, tid, sg, lane, wht_sh, red4);
+    }
+}
+
+struct BuildSketchSlotsArgs {
+    uint n_slots, slots_per_slab, pad0, pad1;
+};
+
+// Layer 3 dirty-slot catch-up sketch builder (`grid = (n_slots, NKV, 8)`, 128 threads/TG).
+// Rebuilds all 8 full passes in one launch for SSD-restored or pre-existing unsketched `Full` slots.
+kernel void k_build_full_sketch_slots(
+    device uchar * KV0 [[buffer(3)]],
+    constant BuildSketchSlotsArgs & a [[buffer(5)]],
+    device uchar * KV1 [[buffer(10)]],
+    device uchar * KV2 [[buffer(11)]],
+    device uchar * KV3 [[buffer(12)]],
+    device Wht2HeadSketch * SKETCH [[buffer(13)]],
+    device const uint2 * SLOTS [[buffer(14)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float wht_sh[128];
+    threadgroup float red4[4];
+    const uint idx = tgp.x, g = tgp.y, pass_idx = tgp.z;
+    if (idx >= a.n_slots || pass_idx >= 8u) return;
+    const uint2 spec = SLOTS[idx];
+    const uint pool_idx = spec.x;
+    const uint valid_toks = min(spec.y, uint(KV_BLK));
+    const uint si = pool_idx / a.slots_per_slab;
+    const ulong slot_off = ulong(pool_idx % a.slots_per_slab) * (8UL * KV_PASS_BYTES);
+    const ulong koff = ulong(pass_idx) * KV_PASS_BYTES + ulong(g) * KV_HEAD_BYTES;
+    device uchar * base = (si == 0u) ? KV0 : (si == 1u ? KV1 : (si == 2u ? KV2 : KV3));
+    device const kv_t * k_base = (device const kv_t *) (base + slot_off + koff);
+    device Wht2HeadSketch * dst = SKETCH + ((ulong(pool_idx) * 8ul + ulong(pass_idx)) * ulong(NKV) + ulong(g));
+    for (uint sb = 0u; sb < WHT2_NSUB; sb++) {
+        const uint t0 = sb * WHT2_SUB_TOKS;
+        const uint t1 = min(t0 + WHT2_SUB_TOKS, valid_toks);
+        sparse_build_subblock_wht2(k_base, pass_idx, g, sb, t0, t1, dst, tid, sg, lane, wht_sh, red4);
+    }
+}
+
+struct UpdateSketchDecArgs {
+    uint desc_off, pass_idx, slots_per_slab, nspans;
+};
+
+// Layer 3 decode single-subblock sketch updater (`grid = (NKV, nspans, 1)`, 128 threads/TG).
+kernel void k_update_full_sketch_dec(
+    device const float * A [[buffer(2)]],
+    device uchar * KV0 [[buffer(3)]],
+    constant UpdateSketchDecArgs & a [[buffer(5)]],
+    device const ulong * BT_ALL [[buffer(8)]],
+    device uchar * KV1 [[buffer(10)]],
+    device uchar * KV2 [[buffer(11)]],
+    device uchar * KV3 [[buffer(12)]],
+    device Wht2HeadSketch * SKETCH [[buffer(13)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float wht_sh[128];
+    threadgroup float red4[4];
+    const uint g = tgp.x, si = tgp.y;
+    if (si >= a.nspans) return;
+    device const DecodeSpanDesc & d = ((device const DecodeSpanDesc *) (A + a.desc_off))[si];
+    const uint pos = d.pos;
+    const uint blk = pos >> 6;
+    const uint ib = pos & KV_BLK_MASK;
+    device const ulong * BT = BT_ALL + d.bt_full_base;
+    const ulong entry = BT[blk];
+    if (entry == KV_CLEARED_ENTRY) return;
+    const uint pool_idx = sparse_bt_pool_index(entry, a.slots_per_slab);
+    const ulong koff = ulong(a.pass_idx) * KV_PASS_BYTES + ulong(g) * KV_HEAD_BYTES;
+    device const kv_t * k_base = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, blk, koff);
+    device Wht2HeadSketch * dst = SKETCH + ((ulong(pool_idx) * 8ul + ulong(a.pass_idx)) * ulong(NKV) + ulong(g));
+    const uint sb = ib >> 3;
+    const uint t0 = sb * WHT2_SUB_TOKS;
+    const uint t1 = ib + 1u;
+    sparse_build_subblock_wht2(k_base, a.pass_idx, g, sb, t0, t1, dst, tid, sg, lane, wht_sh, red4);
+    if (ib == 0u) {
+        for (uint rem = 1u; rem < WHT2_NSUB; rem++) {
+            if ((tid & 15u) == 0u) dst->k_sk[rem][tid >> 4] = 0u;
+            if (tid == 0) dst->sc_sk[rem] = half(0.0h);
+        }
+    }
+}
+
+struct BuildSketchL2Args {
+    uint pass_idx, cap, lo_blk, n_blks;
+    uint end_pos, single_sb_pos, use_single_sb, pad0;
+};
+
+// Layer 2 (`lane.kv_full`) sketch builder for prefill & decode (`grid = (n_blks, NKV, 1)`, 128 threads/TG).
+kernel void k_build_full_sketch_l2(
+    device const kv_t * KV [[buffer(3)]],
+    constant BuildSketchL2Args & a [[buffer(5)]],
+    device Wht2HeadSketch * SKETCH [[buffer(13)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float wht_sh[128];
+    threadgroup float red4[4];
+    const uint bi = tgp.x, g = tgp.y;
+    if (bi >= a.n_blks) return;
+    const uint blk = a.lo_blk + bi;
+    const uint blk_start = blk * KV_BLK;
+    const ulong head_off = ((ulong(a.pass_idx) * 2ul + 0ul) * ulong(NKV) + ulong(g)) * ulong(a.cap) * ulong(KV_ROW_STEP)
+                         + ulong(blk_start) * ulong(KV_ROW_STEP);
+    device const kv_t * k_base = KV + head_off;
+    device Wht2HeadSketch * dst = SKETCH + ((ulong(blk) * 8ul + ulong(a.pass_idx)) * ulong(NKV) + ulong(g));
+    if (a.use_single_sb != 0u) {
+        const uint ib = a.single_sb_pos & KV_BLK_MASK;
+        const uint sb = ib >> 3;
+        sparse_build_subblock_wht2(k_base, a.pass_idx, g, sb, sb * WHT2_SUB_TOKS, ib + 1u, dst, tid, sg, lane, wht_sh, red4);
+        if (ib == 0u) {
+            for (uint rem = 1u; rem < WHT2_NSUB; rem++) {
+                if ((tid & 15u) == 0u) dst->k_sk[rem][tid >> 4] = 0u;
+                if (tid == 0) dst->sc_sk[rem] = half(0.0h);
+            }
+        }
+        return;
+    }
+    const uint valid_toks = (a.end_pos > blk_start) ? min(uint(KV_BLK), a.end_pos - blk_start) : 0u;
+    for (uint sb = 0u; sb < WHT2_NSUB; sb++) {
+        const uint t0 = sb * WHT2_SUB_TOKS;
+        const uint t1 = min(t0 + WHT2_SUB_TOKS, valid_toks);
+        sparse_build_subblock_wht2(k_base, a.pass_idx, g, sb, t0, t1, dst, tid, sg, lane, wht_sh, red4);
+    }
+}
+
+struct KvPrepL2DecArgs {
+    uint pos, cap, k_base, v_base;
+    uint cs_off, q_off, k_off, v_off;
+    uint r_off, qp_off, rp_off, kv_cur_off;
+    int  kdyn_off, vdyn_off;
+    uint kconv_w, vconv_w;
+    uint qclip_w, relclip_w, pass_idx, flags; // flags: bit 0 = half_io, bit 1 = dry, bit 2 = update_sketch, bits 8..15 = KV4 slot
+    float tau, log_alpha, log_floor;
+    uint sink_off;
+};
+
+// Layer 2 single-span K/V short-conv + Q/R clip + KV write + optional active sub-block sketch update
+// (`grid = (NKV, 1, 1)`, 128 threads/TG). Exact arithmetic mirror of `k_attn` phase 1.
+kernel void k_kvprep_l2_dec(
+    device const uchar * PB [[buffer(1)]],
+    device float * A [[buffer(2)]],
+    device kv_t * KV [[buffer(3)]],
+    device float * CS [[buffer(4)]],
+    constant KvPrepL2DecArgs & a [[buffer(5)]],
+    device Wht2HeadSketch * SKETCH [[buffer(13)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float red[4][8];
+    threadgroup float wht_sh[128];
+    threadgroup float red4[4];
+    const uint g = tgp.x;
+    const bool half_io = (a.flags & 1u) != 0u;
+    const bool dry = (a.flags & 2u) != 0u;
+    const bool update_sketch = (a.flags & 4u) != 0u;
+    const float tau = half_io
+        ? (1.0f + a.log_alpha * log(max(1.0f, float(a.pos + 1u) / a.log_floor)))
+        : a.tau;
+    device const float * qclip = (device const float *) (PB + a.qclip_w);
+
+    float q[3];
+    for (int h = 0; h < 3; h++) {
+        const uint H = g * 3 + h;
+        const float qraw = half_io ? float(((device const half *) (A + a.q_off))[H * HD + tid]) : A[a.q_off + H * HD + tid];
+        q[h] = qraw * qclip[H * HD + tid];
+    }
+
+    float kx = 0.0f, vx = 0.0f;
+    {
+        const uint c = g * HD + tid;
+        const float scl = a.kdyn_off >= 0 ? (1.0f / 3.0f) : 0.4472135954999579f;
+        for (int which = 0; which < 2; which++) {
+            const uint ch = which * (NKV * HD) + c;
+            device const float * w = (device const float *) (PB + (which == 0 ? a.kconv_w : a.vconv_w)) + c * 4;
+            device float * hh = CS + a.cs_off + ch * 3;
+            const float x = A[(which == 0 ? a.k_off : a.v_off) + c], h0 = hh[0], h1 = hh[1], h2 = hh[2];
+            float acc = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
+            const int dyn = which == 0 ? a.kdyn_off : a.vdyn_off;
+            if (dyn >= 0) { device const float * t = A + dyn + g * 4; acc += t[0] * x + t[1] * h2 + t[2] * h1 + t[3] * h0; }
+            if (!dry) { hh[0] = h1; hh[1] = h2; hh[2] = x; }
+            if (which == 0) kx = (x + acc) * scl; else vx = (x + acc) * scl;
+        }
+    }
+
+    float r = 0.0f;
+    if (tid < 48) {
+        const uint h = tid / 16, i = tid % 16, H = g * 3 + h;
+        r = A[a.r_off + H * NREL + i] * ((device const float *) (PB + a.relclip_w))[H * NREL + i];
+    }
+    float rn = r * r;
+    rn += simd_shuffle_xor(rn, 1); rn += simd_shuffle_xor(rn, 2); rn += simd_shuffle_xor(rn, 4); rn += simd_shuffle_xor(rn, 8);
+    {
+        const float s0 = simd_sum(q[0] * q[0]), s1 = simd_sum(q[1] * q[1]), s2 = simd_sum(q[2] * q[2]);
+        const float s3 = simd_sum(kx * kx), s4 = simd_sum(vx * vx);
+        const float s5 = simd_max(fabs(kx)), s6 = simd_max(fabs(vx));
+        if (lane == 0) { red[sg][0] = s0; red[sg][1] = s1; red[sg][2] = s2; red[sg][3] = s3; red[sg][4] = s4; red[sg][5] = s5; red[sg][6] = s6; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot[5];
+    for (int i = 0; i < 5; i++) tot[i] = red[0][i] + red[1][i] + red[2][i] + red[3][i];
+
+#ifdef KV4
+    const uint slot = (a.flags >> 8) & 0xFFu;
+    const float sk_rad = kv4_rademacher(slot * 2u, g, tid);
+    const float sv_rad = kv4_rademacher(slot * 2u + 1u, g, tid);
+    const float mu_r = kv4_finite_or_zero(float(((device const half *) (PB + KV4_DC_OFF))[(slot * NKV + g) * HD + tid]));
+    for (int h = 0; h < 3; h++) {
+        const uint H = g * 3 + h;
+        const float f = clamp(QK_CLIP / (sqrt(tot[h]) + 1e-6f), 0.0f, 1.0f) * tau * 0.08838834764831845f;
+        const float qr = wht128_tg(sk_rad * (q[h] * f), tid, sg, lane, wht_sh);
+        const float qstored = half_io ? float(half(qr)) : qr;
+        if (half_io) ((device half *) (A + a.qp_off))[H * HD + tid] = half(qr);
+        else A[a.qp_off + H * HD + tid] = qr;
+        const float dc_b = kv4_finite_or_zero(kv4_reduce128(qstored * mu_r, sg, lane, wht_sh));
+        if (tid == 0) A[a.sink_off + H] -= dc_b;
+    }
+#else
+    for (int h = 0; h < 3; h++) {
+        const uint H = g * 3 + h;
+        const float f = clamp(QK_CLIP / (sqrt(tot[h]) + 1e-6f), 0.0f, 1.0f) * tau * 0.08838834764831845f;
+        const float qv = q[h] * f;
+        if (half_io) ((device half *) (A + a.qp_off))[H * HD + tid] = half(qv);
+        else A[a.qp_off + H * HD + tid] = qv;
+    }
+#endif
+    if (tid < 48) {
+        const uint h = tid / 16, i = tid % 16, H = g * 3 + h;
+        A[a.rp_off + H * NREL + i] = r * clamp(REL_CLIP / (sqrt(rn) + 1e-6f), 0.0f, 1.0f) * tau;
+    }
+
+    const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f);
+    const float vf = rsqrt(tot[4] / HD + 1e-6f);
+    const float k = kx * kf, v = vx * vf;
+    const ulong gstr = ulong(a.cap) * ulong(KV_ROW_STEP);
+    const ulong row_off = ulong(g) * gstr + ulong(a.pos) * ulong(KV_ROW_STEP);
+    const uint kc_off = a.kv_cur_off + g * HD;
+    const uint vc_off = a.kv_cur_off + NKV * HD + g * HD;
+    float k_stored_cur;
+#ifdef KV4
+    const float k_rot_val = wht128_tg(sk_rad * k, tid, sg, lane, wht_sh) - mu_r;
+    const float v_rot_val = wht128_tg(sv_rad * v, tid, sg, lane, wht_sh);
+    device kv_t * kp = dry ? (device kv_t *) nullptr : (KV + ulong(a.k_base) + row_off);
+    device kv_t * vp = dry ? (device kv_t *) nullptr : (KV + ulong(a.v_base) + row_off);
+    k_stored_cur = kv4_pack_row(k_rot_val, tid, sg, lane, wht_sh, kp, !dry);
+    A[kc_off + tid] = k_stored_cur;
+    A[vc_off + tid] = kv4_pack_row(v_rot_val, tid, sg, lane, wht_sh, vp, !dry);
+#elif defined(KV8)
+    const uint ck = kv_code(max(max(red[0][5], red[1][5]), max(red[2][5], red[3][5])) * kf);
+    const uint cv = kv_code(max(max(red[0][6], red[1][6]), max(red[2][6], red[3][6])) * vf);
+    const float sk = kv_scale(ck), sv = kv_scale(cv);
+    const float qk = kv_quant(k, sk, ck, tid), qv = kv_quant(v, sv, cv, tid);
+    k_stored_cur = qk * sk;
+    A[kc_off + tid] = k_stored_cur;
+    A[vc_off + tid] = qv * sv;
+    if (!dry) {
+        KV[ulong(a.k_base) + row_off + tid] = (kv_t) (int) qk;
+        KV[ulong(a.v_base) + row_off + tid] = (kv_t) (int) qv;
+    }
+#else
+    k_stored_cur = float(half(k));
+    A[kc_off + tid] = half_io ? k_stored_cur : k;
+    A[vc_off + tid] = half_io ? float(half(v)) : v;
+    if (!dry) {
+        KV[ulong(a.k_base) + row_off + tid] = half(k);
+        KV[ulong(a.v_base) + row_off + tid] = half(v);
+    }
+#endif
+
+    if (!dry && update_sketch) {
+        const uint blk = a.pos >> 6;
+        const uint ib = a.pos & KV_BLK_MASK;
+        const uint sb = ib >> 3;
+        const uint t0 = sb * WHT2_SUB_TOKS;
+        device const kv_t * k_blk_base = KV + ulong(a.k_base) + ulong(g) * gstr + ulong(blk * KV_BLK) * ulong(KV_ROW_STEP);
+        float sbs = 0.0f;
+        for (uint t = t0; t <= ib; t++) {
+            if (t == ib) {
+                sbs += k_stored_cur;
+            } else {
+                device const kv_t * krow = k_blk_base + ulong(t) * ulong(KV_ROW_STEP);
+#ifdef KV4
+                const uchar qb = krow->qs[tid >> 1];
+                const uint nib = (tid & 1u) ? uint(qb >> 4) : uint(qb & 0xFu);
+                sbs += LM4_VAL[nib] * kv4_finite_or_zero(float(krow->sc));
+#elif defined(KV8)
+                sbs += float(krow[tid]) * kv_vscale(krow);
+#else
+                sbs += float(krow[tid]);
+#endif
+            }
+        }
+        const float sb_mean = sbs / float((ib + 1u) - t0);
+#ifdef KV4
+        const float k_rot = sb_mean;
+#else
+        const float k_rot = sparse_wht128_tg(sparse_rademacher_sign(a.pass_idx, g, tid) * sb_mean, tid, sg, lane, wht_sh);
+#endif
+        float ss = k_rot * k_rot;
+        ss += simd_shuffle_xor(ss, 1);
+        ss += simd_shuffle_xor(ss, 2);
+        ss += simd_shuffle_xor(ss, 4);
+        ss += simd_shuffle_xor(ss, 8);
+        ss += simd_shuffle_xor(ss, 16);
+        if (lane == 0) red4[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float tot_ss = (red4[0] + red4[1]) + (red4[2] + red4[3]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float rms = sqrt(tot_ss * (1.0f / 128.0f));
+        const half rms_h = half(rms);
+        device Wht2HeadSketch * dst = SKETCH + ((ulong(blk) * 8ul + ulong(a.pass_idx)) * ulong(NKV) + ulong(g));
+        if (float(rms_h) > 0.0f) {
+            const float u = k_rot / rms;
+            const uint qc = (u >= -0.9815988f ? 1u : 0u) + (u >= 0.0f ? 1u : 0u) + (u >= 0.9815988f ? 1u : 0u);
+            uint w = qc << ((tid & 15u) * 2u);
+            w |= simd_shuffle_xor(w, 1);
+            w |= simd_shuffle_xor(w, 2);
+            w |= simd_shuffle_xor(w, 4);
+            w |= simd_shuffle_xor(w, 8);
+            if ((tid & 15u) == 0u) dst->k_sk[sb][tid >> 4] = w;
+            if (tid == 0) dst->sc_sk[sb] = rms_h;
+        } else {
+            if ((tid & 15u) == 0u) dst->k_sk[sb][tid >> 4] = 0u;
+            if (tid == 0) dst->sc_sk[sb] = half(0.0h);
+        }
+        if (ib == 0u) {
+            for (uint rem = 1u; rem < WHT2_NSUB; rem++) {
+                if ((tid & 15u) == 0u) dst->k_sk[rem][tid >> 4] = 0u;
+                if (tid == 0) dst->sc_sk[rem] = half(0.0h);
+            }
+        }
+    }
+}
+
+// Per-lane sparse decode descriptor (80 bytes, mirrors Rust `SparseDecTask`).
+struct SparseDecTask {
+    uint span_idx;
+    uint pos;
+    uint bt_full_base;
+    uint anchor_blks;
+    uint far_start_blk;
+    uint n_far_blks;
+    uint recent_start_blk;
+    uint total_blks;
+    uint top_k;
+    uint total_sel_blks;
+    uint blks_per_split;
+    uint nsplit;
+    uint sel_out_base;
+    uint qp_off;
+    uint rp_off;
+    uint sink_off;
+    uint kv_cur_off;
+    uint part_off;
+    uint kv_cap;
+    uint flags; // bit 0: half_io, bit 1: cur_from_buf
+};
+
+struct ScoreFullSketchArgs {
+    uint pass_idx, slots_per_slab, n_tasks, is_paged;
+    uint tasks_u32_off, sel_u32_base, pass_sel_stride, pad0;
+};
+
+// Shared WHT-2bit-sketch scorer + exact 4-pass radix Top-K + pinned anchors & recent + sorted compaction.
+template <uint MAX_BLKS, uint MASK_WORDS>
+inline void score_full_sketch_dec_impl(
+    device const float * A,
+    constant ScoreFullSketchArgs & a,
+    device const ulong * BT_ALL,
+    device const Wht2HeadSketch * SKETCH,
+    device uint * SPARSE_BUF,
+    threadgroup float4 (*qs4)[HD / 4],
+#ifndef KV4
+    threadgroup float * wht_sh,
+#endif
+    threadgroup uint * sc_ord,
+    threadgroup atomic_uint * hist,
+    threadgroup atomic_uint * sel_mask,
+    threadgroup uint * pop_scan,
+    threadgroup uint & g_cut_prefix,
+    threadgroup uint & g_cut_rem,
+    uint2 tgp,
+    ushort tid,
+    ushort sg,
+    ushort lane
+) {
+    const uint g = tgp.x, u_task = tgp.y;
+    if (u_task >= a.n_tasks) return;
+    device const SparseDecTask & task = ((device const SparseDecTask *) (SPARSE_BUF + a.tasks_u32_off))[u_task];
+    const bool half_io = (task.flags & 1u) != 0u;
+
+    if (tid < MASK_WORDS) {
+        atomic_store_explicit(&sel_mask[tid], 0u, memory_order_relaxed);
+    }
+
+#ifdef KV4
+    // Under `--kv4`, `k_kvprep_dec` / `k_kvprep_l2_dec` already rotated `qp = WHT-128(D_K * q)`
+    // and folded `-<qp, mu_rot>` into `A[task.sink_off]`: zero extra WHT butterfly needed!
+    if (tid < 128u) {
+        for (uint h = 0u; h < 3u; h++) {
+            const uint H = g * 3u + h;
+            const float qv = half_io
+                ? float(((device const half *) (A + task.qp_off))[H * HD + tid])
+                : A[task.qp_off + H * HD + tid];
+            ((threadgroup float *) qs4[h])[tid] = qv;
+        }
+    }
+#else
+    // Rotate 3 query heads `3g..3g+2` with WHT-128(D * qp) using 256-thread uniform barriers.
+    {
+        const ushort half_id = tid >> 7;
+        const ushort ltid = tid & 127u;
+        const ushort lsg = sg & 3u;
+        const uint H = g * 3u + uint(half_id);
+        const float qv = half_io
+            ? float(((device const half *) (A + task.qp_off))[H * HD + ltid])
+            : A[task.qp_off + H * HD + ltid];
+        float x = sparse_rademacher_sign(a.pass_idx, g, ltid) * qv;
+        float o;
+        o = simd_shuffle_xor(x, 1);  x = (lane & 1)  ? (o - x) : (x + o);
+        o = simd_shuffle_xor(x, 2);  x = (lane & 2)  ? (o - x) : (x + o);
+        o = simd_shuffle_xor(x, 4);  x = (lane & 4)  ? (o - x) : (x + o);
+        o = simd_shuffle_xor(x, 8);  x = (lane & 8)  ? (o - x) : (x + o);
+        o = simd_shuffle_xor(x, 16); x = (lane & 16) ? (o - x) : (x + o);
+        wht_sh[tid] = x;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const ushort base = half_id * 128u;
+        const float a0 = wht_sh[base + lane], a1 = wht_sh[base + 32u + lane];
+        const float a2 = wht_sh[base + 64u + lane], a3 = wht_sh[base + 96u + lane];
+        const float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
+        float r = (lsg == 0) ? (b0 + b2) : (lsg == 1 ? (b1 + b3) : (lsg == 2 ? (b0 - b2) : (b1 - b3)));
+        ((threadgroup float *) qs4[half_id])[ltid] = r * 0.08838834764831845f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float x2 = 0.0f;
+        if (half_id == 0u) {
+            const uint H2 = g * 3u + 2u;
+            const float qv2 = half_io
+                ? float(((device const half *) (A + task.qp_off))[H2 * HD + ltid])
+                : A[task.qp_off + H2 * HD + ltid];
+            x2 = sparse_rademacher_sign(a.pass_idx, g, ltid) * qv2;
+        }
+        o = simd_shuffle_xor(x2, 1);  x2 = (lane & 1)  ? (o - x2) : (x2 + o);
+        o = simd_shuffle_xor(x2, 2);  x2 = (lane & 2)  ? (o - x2) : (x2 + o);
+        o = simd_shuffle_xor(x2, 4);  x2 = (lane & 4)  ? (o - x2) : (x2 + o);
+        o = simd_shuffle_xor(x2, 8);  x2 = (lane & 8)  ? (o - x2) : (x2 + o);
+        o = simd_shuffle_xor(x2, 16); x2 = (lane & 16) ? (o - x2) : (x2 + o);
+        wht_sh[tid] = x2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (half_id == 0u) {
+            const float c0 = wht_sh[lane], c1 = wht_sh[32u + lane], c2 = wht_sh[64u + lane], c3 = wht_sh[96u + lane];
+            const float d0 = c0 + c1, d1 = c0 - c1, d2 = c2 + c3, d3 = c2 - c3;
+            float r2 = (lsg == 0) ? (d0 + d2) : (lsg == 1 ? (d1 + d3) : (lsg == 2 ? (d0 - d2) : (d1 - d3)));
+            ((threadgroup float *) qs4[2])[ltid] = r2 * 0.08838834764831845f;
+        }
+    }
+#endif
+
+    float sink[3];
+    for (int h = 0; h < 3; h++) sink[h] = A[task.sink_off + g * 3u + uint(h)];
+
+    const uint capped_total_blks = min(task.total_blks, MAX_BLKS);
+    const uint capped_anchor_blks = min(task.anchor_blks, capped_total_blks);
+    const uint capped_recent_start = min(task.recent_start_blk, capped_total_blks);
+    const uint capped_far_start = min(task.far_start_blk, capped_recent_start);
+
+    // Pin anchor blocks `[0 .. capped_anchor_blks)` and recent blocks `[capped_recent_start .. capped_total_blks)`.
+    for (uint b = tid; b < capped_anchor_blks; b += 256u) {
+        atomic_fetch_or_explicit(&sel_mask[b >> 5], 1u << (b & 31u), memory_order_relaxed);
+    }
+    for (uint b = capped_recent_start + tid; b < capped_total_blks; b += 256u) {
+        atomic_fetch_or_explicit(&sel_mask[b >> 5], 1u << (b & 31u), memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Score candidate far blocks `[capped_far_start .. capped_far_start + nfar)`:
+    // 32 lanes = 8 sub-blocks (`sb = lane >> 2`) x 4 quarters of 32 dims (`pp = lane & 3`).
+    const uint nfar = min(task.n_far_blks, capped_recent_start - capped_far_start);
+    const uint K_ret = min(task.top_k, nfar);
+    const ushort sb = lane >> 2;
+    const ushort pp = lane & 3u;
+    device const ulong * BT = (a.is_paged != 0u) ? (BT_ALL + task.bt_full_base) : nullptr;
+
+    for (uint p = sg; p < nfar; p += 8u) {
+        const uint blk = capped_far_start + p;
+        uint pool_idx = blk;
+        bool blk_ok = true;
+        if (a.is_paged != 0u) {
+            const ulong entry = BT[blk];
+            if (entry == KV_CLEARED_ENTRY) blk_ok = false;
+            else pool_idx = sparse_bt_pool_index(entry, a.slots_per_slab);
+        }
+        float best_s = -1.0e30f;
+        if (blk_ok) {
+            device const Wht2HeadSketch * sm = SKETCH + ((ulong(pool_idx) * 8ul + ulong(a.pass_idx)) * ulong(NKV) + ulong(g));
+            const float sc = float(sm->sc_sk[sb]);
+            const uint2 w2 = *(device const uint2 *) (sm->k_sk[sb] + pp * 2u);
+            float acc[3] = {0.0f, 0.0f, 0.0f};
+            if (sc > 0.0f) {
+                #pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    const uint u = w2[i];
+                    const float4 k0 = float4(WHT2_LM2_VAL[u & 3u], WHT2_LM2_VAL[(u >> 2) & 3u], WHT2_LM2_VAL[(u >> 4) & 3u], WHT2_LM2_VAL[(u >> 6) & 3u]);
+                    const float4 k1 = float4(WHT2_LM2_VAL[(u >> 8) & 3u], WHT2_LM2_VAL[(u >> 10) & 3u], WHT2_LM2_VAL[(u >> 12) & 3u], WHT2_LM2_VAL[(u >> 14) & 3u]);
+                    const float4 k2 = float4(WHT2_LM2_VAL[(u >> 16) & 3u], WHT2_LM2_VAL[(u >> 18) & 3u], WHT2_LM2_VAL[(u >> 20) & 3u], WHT2_LM2_VAL[(u >> 22) & 3u]);
+                    const float4 k3 = float4(WHT2_LM2_VAL[(u >> 24) & 3u], WHT2_LM2_VAL[(u >> 26) & 3u], WHT2_LM2_VAL[(u >> 28) & 3u], WHT2_LM2_VAL[(u >> 30) & 3u]);
+                    for (int h = 0; h < 3; h++) {
+                        acc[h] += dot(qs4[h][pp * 8 + i * 4 + 0], k0) + dot(qs4[h][pp * 8 + i * 4 + 1], k1)
+                                + dot(qs4[h][pp * 8 + i * 4 + 2], k2) + dot(qs4[h][pp * 8 + i * 4 + 3], k3);
+                    }
+                }
+            }
+            for (int h = 0; h < 3; h++) {
+                float s = acc[h];
+                s += simd_shuffle_xor(s, 1);
+                s += simd_shuffle_xor(s, 2);
+                if (sc > 0.0f) best_s = max(best_s, s * sc - sink[h]);
+            }
+        }
+        const float page_s = simd_max(best_s);
+        if (lane == 0) sc_ord[p] = sparse_float_to_ord(page_s);
+    }
+
+    if (tid == 0) {
+        g_cut_prefix = 0u;
+        g_cut_rem = K_ret;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Exact 4-pass 8-bit radix Top-K selection over `sc_ord[0..nfar]`, followed by deterministic ascending tie-break.
+    if (K_ret > 0u && nfar > 0u) {
+        for (int rpass = 0; rpass < 4; rpass++) {
+            const uint shift = uint((3 - rpass) * 8);
+            const uint mask_shift = (rpass == 0) ? 0u : uint((4 - rpass) * 8);
+            const uint prefix = g_cut_prefix;
+            atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint p = tid; p < nfar; p += 256u) {
+                const uint u = sc_ord[p];
+                if (rpass == 0 || (u >> mask_shift) == prefix) {
+                    atomic_fetch_add_explicit(&hist[(u >> shift) & 255u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                uint acc = 0u, chosen = 0u;
+                const uint target = g_cut_rem;
+                for (int bi = 255; bi >= 0; bi--) {
+                    const uint c = atomic_load_explicit(&hist[bi], memory_order_relaxed);
+                    if (acc + c >= target) { chosen = uint(bi); break; }
+                    acc += c;
+                }
+                g_cut_prefix = (prefix << 8) | chosen;
+                g_cut_rem = target - acc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        const uint thresh32 = g_cut_prefix;
+        uint rem_ties = g_cut_rem;
+        for (uint p = tid; p < nfar; p += 256u) {
+            if (sc_ord[p] > thresh32) {
+                const uint blk = capped_far_start + p;
+                atomic_fetch_or_explicit(&sel_mask[blk >> 5], 1u << (blk & 31u), memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint base_p = 0u; base_p < nfar && rem_ties > 0u; base_p += 256u) {
+            const uint p = base_p + tid;
+            const uint is_tie = (p < nfar && sc_ord[p] == thresh32) ? 1u : 0u;
+            const uint sg_excl = simd_prefix_exclusive_sum(is_tie);
+            const uint sg_tot = simd_sum(is_tie);
+            if (lane == 0) pop_scan[sg] = sg_tot;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint sg_base = 0u;
+            for (ushort s = 0; s < sg; s++) sg_base += pop_scan[s];
+            if (is_tie != 0u && (sg_base + sg_excl) < rem_ties) {
+                const uint blk = capped_far_start + p;
+                atomic_fetch_or_explicit(&sel_mask[blk >> 5], 1u << (blk & 31u), memory_order_relaxed);
+            }
+            const uint stripe_sum = pop_scan[0] + pop_scan[1] + pop_scan[2] + pop_scan[3]
+                                  + pop_scan[4] + pop_scan[5] + pop_scan[6] + pop_scan[7];
+            rem_ties = (stripe_sum >= rem_ties) ? 0u : (rem_ties - stripe_sum);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // Compact `sel_mask` into `SPARSE_BUF` in strictly ascending block-index order.
+    const uint n_words = min((capped_total_blks + 31u) >> 5, MASK_WORDS);
+    uint word = 0u;
+    uint cnt = 0u;
+    if (tid < n_words) {
+        word = atomic_load_explicit(&sel_mask[tid], memory_order_relaxed);
+        cnt = popcount(word);
+    }
+    const uint sg_excl = simd_prefix_exclusive_sum(cnt);
+    const uint sg_tot = simd_sum(cnt);
+    if (lane == 0) pop_scan[sg] = sg_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < n_words && word != 0u) {
+        uint out_idx = sg_excl;
+        for (ushort s = 0; s < sg; s++) out_idx += pop_scan[s];
+        device uint * sel_out = SPARSE_BUF + a.sel_u32_base
+                              + ulong(a.pass_idx) * ulong(a.pass_sel_stride)
+                              + ulong(task.sel_out_base)
+                              + ulong(g) * ulong(task.total_sel_blks);
+        uint w = word;
+        while (w != 0u) {
+            const uint bit = ctz(w);
+            if (out_idx < task.total_sel_blks) {
+                sel_out[out_idx] = (uint(tid) << 5) + bit;
+            }
+            out_idx++;
+            w &= (w - 1u);
+        }
+    }
+}
+
+// Fast 4K-block (`<= 256K` ctx) WHT-2bit-sketch scorer + radix Top-K.
+// Grid: (NKV, n_tasks, 1), TG = 256 threads (8 simdgroups).
+kernel void k_score_full_sketch_dec(
+    device const float * A [[buffer(2)]],
+    constant ScoreFullSketchArgs & a [[buffer(5)]],
+    device const ulong * BT_ALL [[buffer(8)]],
+    device const Wht2HeadSketch * SKETCH [[buffer(13)]],
+    device uint * SPARSE_BUF [[buffer(14)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float4 qs4[3][HD / 4];
+#ifndef KV4
+    threadgroup float  wht_sh[256];
+#endif
+    threadgroup uint   sc_ord[SPARSE_MAX_BLKS];
+    threadgroup atomic_uint hist[256];
+    threadgroup atomic_uint sel_mask[SPARSE_MASK_WORDS];
+    threadgroup uint   pop_scan[8];
+    threadgroup uint   g_cut_prefix;
+    threadgroup uint   g_cut_rem;
+
+    score_full_sketch_dec_impl<SPARSE_MAX_BLKS, SPARSE_MASK_WORDS>(
+        A, a, BT_ALL, SKETCH, SPARSE_BUF, qs4,
+#ifndef KV4
+        wht_sh,
+#endif
+        sc_ord, hist, sel_mask, pop_scan, g_cut_prefix, g_cut_rem, tgp, tid, sg, lane
+    );
+}
+
+// Compact 1K-block (`<= 64K` ctx) WHT-2bit-sketch scorer (`sc_ord[1024]` = 4 KB TG SRAM for higher occupancy at 64-128 lanes).
+// Bit-identical block selection to `k_score_full_sketch_dec` whenever `total_blks <= 1024`.
+kernel void k_score_full_sketch_dec_1k(
+    device const float * A [[buffer(2)]],
+    constant ScoreFullSketchArgs & a [[buffer(5)]],
+    device const ulong * BT_ALL [[buffer(8)]],
+    device const Wht2HeadSketch * SKETCH [[buffer(13)]],
+    device uint * SPARSE_BUF [[buffer(14)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float4 qs4[3][HD / 4];
+#ifndef KV4
+    threadgroup float  wht_sh[256];
+#endif
+    threadgroup uint   sc_ord[SPARSE_1K_MAX_BLKS];
+    threadgroup atomic_uint hist[256];
+    threadgroup atomic_uint sel_mask[SPARSE_1K_MASK_WORDS];
+    threadgroup uint   pop_scan[8];
+    threadgroup uint   g_cut_prefix;
+    threadgroup uint   g_cut_rem;
+
+    score_full_sketch_dec_impl<SPARSE_1K_MAX_BLKS, SPARSE_1K_MASK_WORDS>(
+        A, a, BT_ALL, SKETCH, SPARSE_BUF, qs4,
+#ifndef KV4
+        wht_sh,
+#endif
+        sc_ord, hist, sel_mask, pop_scan, g_cut_prefix, g_cut_rem, tgp, tid, sg, lane
+    );
+}
+
+struct AttnSparseDecArgs {
+    uint pass_idx, n_tasks, is_paged, relbias_w;
+    uint tasks_u32_off, sel_u32_base, pass_sel_stride, pad0;
+};
+
+// Split-K full attention over sorted selected 64-token blocks (`anchor + top_k + 16`).
+// Grid: (max_nsplit, NKV, n_tasks), TG = 128 threads (4 simdgroups).
+kernel void k_attn_sparse_dec(
+    device const uchar * PB [[buffer(1)]],
+    device float * A [[buffer(2)]],
+    device uchar * KV0 [[buffer(3)]],
+    constant AttnSparseDecArgs & a [[buffer(5)]],
+    device const ulong * BT_ALL [[buffer(8)]],
+    device uchar * KV1 [[buffer(10)]],
+    device uchar * KV2 [[buffer(11)]],
+    device uchar * KV3 [[buffer(12)]],
+    device const uint * SPARSE_BUF [[buffer(14)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float4 qs4[3][HD / 4];
+    threadgroup float  rs[3][NREL];
+    threadgroup float  ms_[4][3];
+    threadgroup float  ls_[4][3];
+    threadgroup float4 os_[4][3][32];
+
+    const uint sp = tgp.x, g = tgp.y, u_task = tgp.z;
+    if (u_task >= a.n_tasks) return;
+    device const SparseDecTask & task = ((device const SparseDecTask *) (SPARSE_BUF + a.tasks_u32_off))[u_task];
+    if (sp >= task.nsplit) return;
+
+    const bool half_io = (task.flags & 1u) != 0u;
+    const bool cur_from_buf = ((task.flags & 2u) != 0u) || (a.pad0 != 0u);
+    if (half_io) {
+        device const half * qph = (device const half *) (A + task.qp_off);
+        for (int h = 0; h < 3; h++) {
+            const uint H = g * 3 + h;
+            ((threadgroup float *) qs4[h])[tid] = float(qph[H * HD + tid]);
+        }
+    } else {
+        for (int h = 0; h < 3; h++) {
+            const uint H = g * 3 + h;
+            ((threadgroup float *) qs4[h])[tid] = A[task.qp_off + H * HD + tid];
+        }
+    }
+    if (tid < 48) {
+        const uint h = tid / 16, i = tid % 16, H = g * 3 + h;
+        rs[h][i] = A[task.rp_off + H * NREL + i];
+    }
+    float sink[3];
+    for (int h = 0; h < 3; h++) sink[h] = A[task.sink_off + g * 3 + h];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const uint * sel_blks = SPARSE_BUF + a.sel_u32_base
+                                 + ulong(a.pass_idx) * ulong(a.pass_sel_stride)
+                                 + ulong(task.sel_out_base)
+                                 + ulong(g) * ulong(task.total_sel_blks);
+    const uint sel_lo = sp * task.blks_per_split;
+    const uint sel_hi = min(sel_lo + task.blks_per_split, task.total_sel_blks);
+
+    device const ulong * BT = (a.is_paged != 0u) ? (BT_ALL + task.bt_full_base) : nullptr;
+    const ulong koff = ulong(a.pass_idx) * KV_PASS_BYTES + ulong(g) * KV_HEAD_BYTES;
+    const ulong voff = koff + KV_PLANE_BYTES;
+    const ulong l2_plane_elems = ulong(NKV) * ulong(task.kv_cap) * ulong(KV_ROW_STEP);
+    device const kv_t * l2_k_pass = ((device const kv_t *) KV0) + ulong(a.pass_idx) * 2ul * l2_plane_elems + ulong(g) * ulong(task.kv_cap) * ulong(KV_ROW_STEP);
+    device const kv_t * l2_v_pass = l2_k_pass + l2_plane_elems;
+
+    device const float * relb = (device const float *) (PB + a.relbias_w);
+    const ushort kk = lane / 4, pp = lane % 4;
+    const uint pos = task.pos;
+    const uint kc_off = task.kv_cur_off + g * HD;
+    const uint vc_off = task.kv_cur_off + NKV * HD + g * HD;
+
+    float4 rl[3];
+    for (int h = 0; h < 3; h++) rl[h] = *(threadgroup const float4 *) (&rs[h][pp * 4]);
+    float mv[3] = {-INFINITY, -INFINITY, -INFINITY}, lv[3] = {0, 0, 0};
+    float4 ov[3] = {0, 0, 0};
+
+    for (uint bi_idx = sel_lo; bi_idx < sel_hi; bi_idx++) {
+        const uint blk = sel_blks[bi_idx];
+        const uint blk_p0 = blk * KV_BLK;
+        const uint p1 = min(pos + 1u, blk_p0 + KV_BLK);
+        if (blk_p0 >= p1) continue;
+        device const kv_t * k_blk = (a.is_paged != 0u)
+            ? kv_blk_ptr(KV0, KV1, KV2, KV3, BT, blk, koff)
+            : (l2_k_pass + ulong(blk_p0) * ulong(KV_ROW_STEP));
+        device const kv_t * v_blk = (a.is_paged != 0u)
+            ? kv_blk_ptr(KV0, KV1, KV2, KV3, BT, blk, voff)
+            : (l2_v_pass + ulong(blk_p0) * ulong(KV_ROW_STEP));
+
+        for (uint ib_base = sg * 8u; ib_base < KV_BLK; ib_base += 32u) {
+            const uint pb = blk_p0 + ib_base;
+            if (pb >= p1) break;
+            const uint raw_p = pb + kk;
+            const bool valid = raw_p < p1;
+            const uint p = min(raw_p, p1 - 1u);
+            const uint ib = p - blk_p0;
+            float acc[3] = {0, 0, 0};
+            if (cur_from_buf && p == pos) {
+                for (int c = 0; c < 8; c++) {
+                    const float4 kf = *(device const float4 *) (A + kc_off + pp * 32 + c * 4);
+                    for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+                }
+            } else {
+                device const kv_t * krow = k_blk + ib * KV_ROW_STEP;
+#ifdef KV4
+                device const ushort * ku = (device const ushort *) krow->qs + pp * 8;
+                for (int c = 0; c < 8; c++) {
+                    const float4 kf = kv4_u16_to_f4(ku[c]);
+                    for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+                }
+                const float ks = float(krow->sc);
+                for (int h = 0; h < 3; h++) acc[h] *= ks;
+#elif defined(KV8)
+                device const packed_char4 * kr = (device const packed_char4 *) (krow + pp * 32);
+                for (int c = 0; c < 8; c++) {
+                    const float4 kf = float4(char4(kr[c]));
+                    for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+                }
+                const float ks = kv_vscale(krow);
+                for (int h = 0; h < 3; h++) acc[h] *= ks;
+#else
+                device const half4 * kr = (device const half4 *) (krow + pp * 32);
+                for (int c = 0; c < 8; c++) {
+                    const float4 kf = float4(kr[c]);
+                    for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+                }
+#endif
+            }
+            const uint d_pos = pos - p;
+            if (d_pos < EXT) {
+                const float4 bb = *(device const float4 *) (relb + d_pos * NREL + pp * 4);
+                for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
+            }
+            float pr[3], sc_[3];
+            for (int h = 0; h < 3; h++) {
+                float t = acc[h];
+                t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
+                t = valid ? t - sink[h] : -INFINITY;
+                const float mx = max(mv[h], simd_max(t));
+                sc_[h] = (mv[h] == -INFINITY) ? 0.0f : exp(mv[h] - mx);
+                pr[h] = valid ? exp(t - mx) : 0.0f;
+                lv[h] = lv[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
+                mv[h] = mx;
+                ov[h] *= sc_[h];
+            }
+#ifdef KV4
+            {
+                const float vsc = (cur_from_buf && p == pos) ? 1.0f : float((v_blk + ib * KV_ROW_STEP)->sc);
+                for (int h = 0; h < 3; h++) pr[h] *= vsc;
+            }
+#elif defined(KV8)
+            {
+                const float vsc = (cur_from_buf && p == pos) ? 1.0f : kv_vscale(v_blk + ib * HD);
+                for (int h = 0; h < 3; h++) pr[h] *= vsc;
+            }
+#endif
+            for (ushort q = 0; q < 8; q++) {
+                const uint pq = pb + q;
+                if (pq >= p1) break;
+                const uint iq = pq - blk_p0;
+                const float4 v = (cur_from_buf && pq == pos)
+                    ? *(device const float4 *) (A + vc_off + lane * 4)
+#ifdef KV4
+                    : kv4_u16_to_f4(((device const ushort *) (v_blk + iq * KV_ROW_STEP)->qs)[lane]);
+#elif defined(KV8)
+                    : float4(char4(*(device const packed_char4 *) (v_blk + iq * HD + lane * 4)));
+#else
+                    : float4(*(device const half4 *) (v_blk + iq * HD + lane * 4));
+#endif
+                for (int h = 0; h < 3; h++) ov[h] += simd_shuffle(pr[h], q * 4) * v;
+            }
+        }
+    }
+
+    if (lane == 0) for (int h = 0; h < 3; h++) { ms_[sg][h] = mv[h]; ls_[sg][h] = lv[h]; }
+    for (int h = 0; h < 3; h++) os_[sg][h][lane] = ov[h];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int h = 0; h < 3; h++) {
+        float M_val = -INFINITY;
+        for (int s2 = 0; s2 < 4; s2++) M_val = max(M_val, ms_[s2][h]);
+        float L = 0, O = 0;
+        for (int s2 = 0; s2 < 4; s2++) {
+            const float w = ms_[s2][h] == -INFINITY ? 0.0f : exp(ms_[s2][h] - M_val);
+            L += w * ls_[s2][h];
+            O += w * ((threadgroup const float *) os_[s2][h])[tid];
+        }
+        device float * P = A + task.part_off + ((g * 3 + h) * task.nsplit + sp) * (HD + 2);
+        if (tid == 0) { P[0] = M_val; P[1] = L; }
+        P[2 + tid] = O;
+    }
+}
+#pragma clang fp contract(off) reassociate(off)
