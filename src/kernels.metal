@@ -2126,25 +2126,23 @@ kernel void k_attn_fixed_b_blk(device const uchar * PB [[buffer(1)]], device flo
     threadgroup float  ms_[4][3];
     threadgroup float  ls_[4][3];
     threadgroup float4 os_[4][3][32];
-    float sink[ATT_TG_ROWS][3];
+    threadgroup float sink[ATT_TG_ROWS][3];
     for (uint r = 0; r < nr; ++r) {
         for (uint h = 0; h < 3; ++h) {
             const uint head = (row0 + r) * NH + g * 3 + h, qi = head * HD + tid;
             ((threadgroup float *) qs4[r][h])[tid] = p.half_io ? float(((device const half *) (A + p.q_off))[qi]) : A[p.q_off + qi];
             if (tid < NREL) rs[r][h][tid] = A[p.r_off + head * NREL + tid];
-            sink[r][h] = A[p.sink_off + head];
+            if (tid == 0) sink[r][h] = A[p.sink_off + head];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     device const float * relb = (device const float *) (PB + p.relbias_w);
     const ushort kk = lane / 4, pp = lane % 4;
-    float4 rl[ATT_TG_ROWS][3];
     float mv[ATT_TG_ROWS][3], lv[ATT_TG_ROWS][3];
     float4 ov[ATT_TG_ROWS][3];
     for (uint r = 0; r < ATT_TG_ROWS; ++r) {
         for (int h = 0; h < 3; h++) {
-            rl[r][h] = (r < nr) ? *(threadgroup const float4 *) (&rs[r][h][pp * 4]) : float4(0);
             mv[r][h] = -INFINITY; lv[r][h] = 0; ov[r][h] = 0;
         }
     }
@@ -2179,10 +2177,10 @@ kernel void k_attn_fixed_b_blk(device const uchar * PB [[buffer(1)]], device flo
 #ifdef KV8
             for (int h = 0; h < 3; h++) acc[h] *= ks;
 #endif
-            const uint d_pos = pos - kp;
-            if (d_pos < EXT) {
-                const float4 bb = *(device const float4 *) (relb + d_pos * NREL + pp * 4);
-                for (int h = 0; h < 3; h++) acc[h] += dot(rl[r][h], bb);
+            // invalid lanes are masked to -inf below, so they skip the bias; valid ones have kp <= pos
+            if (valid && pos >= kp && (pos - kp) < EXT) {
+                const float4 bb = *(device const float4 *) (relb + (pos - kp) * NREL + pp * 4);
+                for (int h = 0; h < 3; h++) acc[h] += dot(*(threadgroup const float4 *) (&rs[r][h][pp * 4]), bb);
             }
             for (int h = 0; h < 3; h++) {
                 float t = acc[h];
