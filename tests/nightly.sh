@@ -71,8 +71,12 @@ for m5_test in \
     engine::tests::debug_single_token_decode_native_checkpoint \
     engine::tests::disk_tier_matches_resident_logits_across_32k_staging_resize_transition \
     engine::tests::full_attn_budget_default_bit_identical_and_pruned_4k_coherent_on_m5 \
+    engine::tests::kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5 \
+    engine::tests::sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5 \
     engine::tests::sub4bit_quant_metal_kernels_match_cpu_and_save_bytes \
     engine::tests::sub4bit_quant_real_model_lmhead_logits_cosine_and_top1_on_m5 \
+    serve::block_cache::tests::spill_model::kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate \
+    serve::tests::kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5 \
     session::tests::cli_session_kv_disk_recovers_across_tier_entry_and_active_tier_rollback \
     session::tests::cli_session_recovers_from_injected_prefill_and_decode_failures; do
     if m5_out=$(cargo test --locked --release --bin inky "$m5_test" -- --ignored --exact --nocapture 2>&1); then

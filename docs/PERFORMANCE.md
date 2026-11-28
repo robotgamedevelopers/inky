@@ -1,12 +1,62 @@
 # Performance (`Apple M5 Max MacBook Pro, 128 GB`)
 
-All hardware measurements in this document were collected on a single target system: **Apple M5 Max MacBook Pro (18 CPU cores, 128.0 GiB unified memory)** running `Inkling-2-Mini-Q4_K_M.gguf` (`16.3 GiB` mapped weights, `73.2 MiB` FP32/BF16 parameters).
+All hardware measurements in this document were collected on a single target system: **Apple M5 Max MacBook Pro (18 CPU cores, 128.0 GiB unified memory)** running `Inkling-2-Mini-Q4_K_M.gguf` (`16.3 GiB` mapped weights, `73.3 MiB` FP32/BF16 parameters).
 
-> **Calibration & Integrity Note:** Every throughput, latency, and memory figure below is a direct single-tenant hardware measurement from `inky` (`v0.2.15` / `v0.2.16` receipts and `DESIGN.md` / `LANE-SWEEP.md` M5 Max baselines) or `llama-server` on the same machine. Non-bit-exact modes (`--kv8`, enabled by default in `scripts/inky-fleet-serve.sh` via `INKY_KV8=1` and opt-in on the raw `inky` CLI; `--full-attn-budget`; sub-4-bit weights) and synthetic benchmark fixtures (`tests/replay/recorded_cards.jsonl`) versus anonymized production fleet captures are explicitly labeled where used.
+> **Calibration & Integrity Note:** Every throughput, latency, and memory figure below is a direct single-tenant hardware measurement from `inky` (`v2.0.0` at `3b56dcce`, `v1.0.1` at `f3e062fb`, `v0.2.15`/`v0.2.16`, and `DESIGN.md` / `LANE-SWEEP.md` M5 Max baselines) or `llama-server` on the same machine. Controlled-approximation modes (`--kv4`, `--sparse-topk 128 --sparse-anchors 16` above `64K`, and `--kv-stitch` — enabled by default in `inky v2.0.0` on `chat`/`run`/`serve` and `scripts/inky-fleet-serve.sh`, with `--exact` / `--fp16` / `--kv8` / `--no-sparse-topk` / `--no-kv-stitch` overrides) and exact FP16 modes are explicitly labeled on every table and curve.
 
 ---
 
-## 1. Executive Summary & Comparison vs. `llama.cpp`
+## 0. `inky v2.0.0` Vertical KV Stack: `256K`, `128K`, `42K`, and `20K` Scaling (`--kv4` + `--sparse-topk 128` + `--kv-stitch`)
+
+`inky v2.0.0` adds three orthogonal vertical KV optimizations on top of `v1.0`'s horizontal multi-lane engine, all **enabled by default** on `chat`, `run`, `serve`, and `scripts/inky-fleet-serve.sh` (`--exact` restores bit-exact FP16):
+1. **`--kv4` (`WHT-KV4`, `KVB_KV4 = 66` B/row)**: Walsh-Hadamard `128`-dim rotation + Triple32 Rademacher sign randomization + `16`-level Gaussian Lloyd-Max row quantization with Key DC-mean sink folding and exact FP32 `ShortConv` state (`3.88×` smaller than FP16, `1.94×` smaller than `--kv8`; `540,672 B` per 64-token `Full` block, `2,703,360 B` per `Window` block).
+2. **`--sparse-topk 128 --sparse-anchors 16` (`64K` activation floor)**: `17,408`-byte `WHT-2bit` sign+norm sketch per 64-token `Full` block (`272 B/tok`) scored in `4 KB` threadgroup SRAM (`k_score_full_sketch_dec`), capping per-step `Full` KV gathers at `144` blocks (`9,216` tokens + `1,024` SWA tail = `10,240` active tokens) regardless of total sequence length.
+3. **`--kv-stitch` + `inky ikv pack`/`inspect`**: RFC 2104 HMAC-SHA256 authenticated pre-compiled `.ikv` cartridges and Zero-RoPE shifted-span KV stitching with `1,024`-token left + `1,536`-token right SWA boundary healing and strict `stitched_approx` provenance isolation out of `EntryTree`.
+
+### 0A. `256K` & `128K` Disjoint Multi-Lane Scaling (`maxctx` Block-Pooled, Default `107.5 GiB` macOS Wired Limit)
+
+![Throughput vs. Parallel Lanes at 256K Context on Apple M5 Max (128 GB)](assets/readme-lanes-speed.svg)
+
+![128K & 256K Long-Context Throughput vs. Parallel Lanes on Apple M5 Max (128 GB)](assets/readme-lanes-longctx.svg)
+
+Measured single-tenant on Apple M5 Max (`128.0 GiB` RAM, default macOS `107.5 GiB` Metal wired limit → `84.6 GiB` `BlockPool` KV budget = `156,250` `Full` KV4+sketch slots, `INK_STEPS=12`, zero cross-lane block sharing):
+
+| Context (`tokens/lane`) | Mode & Commit | `1` Stream (`tok/s`) | `4` Lanes (`tok/s`) | `8` Lanes (`tok/s`) | `16` Lanes (`tok/s`) | `32` Lanes (`tok/s`) | `64` Lanes (`tok/s`) | KV+Sketch / Lane | Max Disjoint Lanes in Default `84.6 GiB` KV Budget |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`262,000` (`~256K`)** | **`v2.0.0` (`3b56dcce`, `--kv4 --sparse-topk 128`)** | **`32.8`** (`29.4` batched) | **`85.8`** | **`139.7`** | **`200.0`** | **`288.0`** *(measured)* | *(`64L` w/ shared `.ikv` prefix)* | **`2.18 GiB`** | **`38` lanes** *(capacity est.; `32L` measured = **`7.20×`** `v1.0` ceiling)* |
+| `262,080` (`~256K`) | `v1.0` (`DESIGN.md` FP16 ceiling) | `21.0` | — | *(`7L` max = **`40.0`**)* | *OOM* | *OOM* | *OOM* | `8.16 GiB` | **`7` lanes** (`40.0 tok/s` ceiling) |
+| **`131,072` (`128K` default)** | **`v2.0.0` (`3b56dcce`, `--kv4 --sparse-topk 128`)** | **`35.3`** (`33.0` batched) | **`94.6`** | **`165.7`** | **`230.3`** | **`343.3`** | **`452.4`** (`12.82×` 1L) | **`1.11 GiB`** | **`64+` lanes** (**`5.80×`** `v1.0`'s `78.0 tok/s` `14L` ceiling) |
+| `131,072` (`128K`) | `v1.0` (`DESIGN.md` FP16 ceiling) | `33.0` | — | — | *(`14L` max = **`78.0`**)* | *OOM* | *OOM* | `4.16 GiB` | **`14` lanes** (`78.0 tok/s` ceiling) |
+
+- **Why `64 × 128K` (`452.4 tok/s`) outruns dense `64 × 20K` (`439.2 tok/s`)**: past the `64K` activation floor, `--sparse-topk 128 --sparse-anchors 16` gathers only `144` Full blocks + `16` SWA blocks (`10,240` KV4 tokens/lane) plus a `35 MB` 2-bit sketch scan, cutting per-step KV traffic *below* dense `20K` while holding **`8.39 million` live KV tokens** across `64` independent sessions in unified memory.
+- **Cold prefill vs. `.ikv` stitch note**: uncached single-lane cold prefill across `0 → 20K → 42K → 128K → 256K` ran at `943 → 596 → 236 → 89 tok/s` (`21.7s` at `20K`, `59.5s` cumulative at `42K`, `432.2s` at `128K`, `1,908.4s` at `262K`) due to prefill's 256-split `ar.part` dispatch granularity (tracked in `docs/ROADMAP.md` `later-prefill-partials` for `v3.0.0`); pre-packed `.ikv` cartridges with `--kv-stitch` bypass cold interior prefill and run only the `1,024`-left + `1,536`-right boundary heal pass.
+
+### 0B. Matched Back-to-Back `42K` (Fleet p90) & `20K` Scaling (`v2.0.0 --kv4` vs. `v1.0.1 --kv8`)
+
+![42K Context Throughput vs. Parallel Lanes on Apple M5 Max (128 GB)](assets/perf-42k-lanes.svg)
+
+Measured back-to-back in a single uncontended session (`INK_STEPS=12`, `perfgate` + pooled `BlockPool`) comparing `v1.0.1` (`f3e062fb`, `--kv8`) against `v2.0.0` (`3b56dcce`, `--kv4`):
+
+| Context | Lanes (`N`) | `v1.0.1 --kv8` (`f3e062fb`) `perfgate` (`tok/s` / `GiB`) | **`v2.0.0 --kv4` (`3b56dcce`) `perfgate` (`tok/s` / `GiB`)** | **`v2.0.0 --kv4` Pooled `BlockPool` (`tok/s`)** | Speedup & Memory Savings (`v2.0.0` vs. `v1.0.1`) |
+|---:|---:|---:|---:|---:|---|
+| **`43,008` (`42K`)** | `1 (solo)` | `43.0` (`19.81 GiB`) | **`72.9`** (`19.40 GiB`) | `39.1` *(decode-batch 1L)* | **`1.70×` solo** |
+| `43,008` | `4` | `68.4` (`22.03 GiB`) | **`96.7`** (`20.55 GiB`) | **`98.3`** | **`1.41×–1.44×`** |
+| `43,008` | `8` | `84.1` (`24.98 GiB`) | **`142.5`** (`22.08 GiB`) | **`144.8`** | **`1.69×–1.72×`** |
+| `43,008` | `16` | `116.0` (`30.90 GiB`) | **`200.7`** (`25.15 GiB`) | **`194.7`** | **`1.73×`**, `-5.75 GiB` |
+| `43,008` | `32` | `128.4` (`42.72 GiB`) | **`256.4`** (`31.27 GiB`) | **`258.7`** | **`2.00×`**, `-11.45 GiB` |
+| **`43,008` (`42K`)** | **`64`** | `184.4` (`65.63 GiB`) *(warmed v1.0: `322.4`)* | **`318.7`** (`43.53 GiB`) | **`310.5`** | **`1.73×` back-to-back**, **`-22.11 GiB` GPU** |
+| **`43,008` (`42K`)** | **`96` / `128`** | *exceeds `107.5 GiB` @ 128L* | **`346.4` (`96L`) / `361.1` (`128L`, `67.65 GiB`)** | — | **`1.96×` vs. `v1.0.1` 64L**; `128 × 42K` fits in default wired limit |
+| **`20,480` (`20K`)** | **`64`** | `394.8` (`43.63 GiB`) *(warmed v1.0: `430.8`)* | `356.9` (`32.01 GiB`) | **`439.2`** (`280%` vs `llama.cpp`) | **`-11.63 GiB` vs. `v1.0` (`-45.79 GiB` vs. `llama.cpp`)** |
+| **`20,480` (`20K`)** | **`96` / `128`** | — | **`394.8` (`96L`) / `447.4` (`128L`, `44.96 GiB`)** | — | **`2×` concurrency (`128 × 20K`) in the same `~44–45 GiB` footprint** |
+
+### 0C. Quality & Parity Receipts (`v2.0.0` @ `3b56dcce`)
+- **`--kv4` (`WHT-KV4`)**: `1,024/1,024` rows (`131,072/131,072` nibbles, `max_sc_ulp = 0`) byte-exact CPU==GPU FP32-input encoder parity; `16/16` (`0` ULP, `KL == 0.0`) bit-identical cold KV4 == `SpillStore` SSD-restored + warm RAM KV4; `58/58` short-prompt argmax (`worst KL 0.0373`), `38/38` `haiku` assistant argmax (`mean KL 0.0074`), `15/16` (`93.8%`) Layer 3 paged 2-lane argmax (`mean KL 0.0167`, `worst KL 0.0271`), and `12/12` exact `crosspath --kv4`.
+- **`--kv4 + --sparse-topk`**: `69/69` `Full` blocks (`1,201,152/1,201,152` bytes) byte-exact CPU==GPU `WHT-2bit` sketch parity; `1,024`-block (`4 KB` SRAM) and `4,096`-block scorers produce 100% identical block selections and bit-identical FP32 logits (`0xb741fae05b7f1971`), preserved across `SpillStore` SSD eviction and restore.
+- **`--kv-stitch` + `.ikv` (`1,024` left + `1,536` right SWA boundary heal)**: All three `<|content_text|>` code-retrieval prompts pass `worst_KL < 0.02` with `8/8` (`100%`) non-forced greedy argmax (`RenderError` interior `@ +19`: `worst_KL = 6.34e-3`; `let role = if role ==` interior `@ +37`: `worst_KL = 1.04e-5`; `validate_effort` `@ +19`: `worst_KL = 1.35e-2`; raw un-headered `<|content_thinking|>` preamble control `@ +19` also recorded at `8/8` argmax, `mean_KL = 8.83e-3`, `worst_KL = 4.55e-2` on thinking token step 4).
+
+---
+
+## 1. `v1.0` Baseline Comparison vs. `llama.cpp` (`20K` Working Context)
 
 ### 1A. Matched `20K` Working-Context Scaling (`1..64` Lanes / Slots, Single-Tenant Uncontended)
 

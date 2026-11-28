@@ -1,11 +1,12 @@
 //! Standalone entry point for the CPU build of the production serving cache.
 #![allow(dead_code)]
 
-extern crate libc;
+pub extern crate libc;
 
 mod block_cache;
 mod blockbook;
 mod blocks;
+mod ikv;
 mod prefix;
 mod spill;
 

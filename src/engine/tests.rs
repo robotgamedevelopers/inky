@@ -635,7 +635,7 @@ fn shader_arg_structs_match_metal_abi_sizes() {
     assert_eq!(std::mem::size_of::<ConvBArgs>(), 8 * 4);
     assert_eq!(std::mem::size_of::<StateArgs>(), 8 * 4);
     assert_eq!(std::mem::size_of::<StateKeepArgs>(), 8 * 4);
-    assert_eq!(std::mem::size_of::<KvPrepArgs>(), 24 * 4);
+    assert_eq!(std::mem::size_of::<KvPrepArgs>(), 28 * 4);
     assert_eq!(std::mem::size_of::<AttnBArgs>(), 16 * 4);
     assert_eq!(std::mem::size_of::<KvCopyArgs>(), 12 * 4);
     assert_eq!(std::mem::size_of::<ArgmaxArgs>(), 8 * 4);
@@ -685,6 +685,11 @@ fn shader_arg_structs_match_metal_abi_sizes() {
     assert_eq!(std::mem::offset_of!(KvPrepDecArgs, kdyn_off), 44);
     assert_eq!(std::mem::offset_of!(KvPrepDecArgs, vdyn_off), 48);
     assert_eq!(std::mem::offset_of!(KvPrepDecArgs, relclip_w), 64);
+    assert_eq!(std::mem::offset_of!(KvPrepDecArgs, sink_off), 76);
+    assert_eq!(std::mem::offset_of!(KvPrepArgs, is_full), 88);
+    assert_eq!(std::mem::offset_of!(KvPrepArgs, kpos0), 92);
+    assert_eq!(std::mem::offset_of!(KvPrepArgs, sink_off), 96);
+    assert_eq!(std::mem::offset_of!(KvPrepArgs, slot_idx), 100);
     assert_eq!(std::mem::offset_of!(AttnGrpDecArgs, desc_off), 0);
     assert_eq!(std::mem::offset_of!(AttnGrpDecArgs, grp_off), 4);
     assert_eq!(std::mem::offset_of!(AttnGrpDecArgs, kv_cur_off), 16);
@@ -1171,12 +1176,20 @@ fn metal_shader_declarations_and_compiler_validation() {
             &dec_src,
         )
         .unwrap_or_else(|e| panic!("{e}"));
+        let kv4_full_src = format!("#define KV4 1\n#define KV4_DC_OFF 256u\n{full_src}");
+        compile_in_mem(MTLLanguageVersion::Version4_0, &kv4_full_src, true)
+            .unwrap_or_else(|e| panic!("Metal 4.0 KV4 compile failed:\n{e}"));
 
         // Verify the non-MPP Metal 3.2 shader path (`#define NO_MPP 1`, used on Apple M3 Ultra and `--no-mpp`)
         // compiles cleanly and exposes every kernel in `KERNELS_NON_MPP`.
         let non_mpp_src = format!("#define NO_MPP 1\n{full_src}");
         let non_mpp_kv8_src = format!("#define KV8 1\n#define NO_MPP 1\n{full_src}");
-        for (variant, src) in [("fp16", non_mpp_src.as_str()), ("kv8", non_mpp_kv8_src.as_str())] {
+        let non_mpp_kv4_src = format!("#define KV4 1\n#define KV4_DC_OFF 256u\n#define NO_MPP 1\n{full_src}");
+        for (variant, src) in [
+            ("fp16", non_mpp_src.as_str()),
+            ("kv8", non_mpp_kv8_src.as_str()),
+            ("kv4", non_mpp_kv4_src.as_str()),
+        ] {
             let opts = MTLCompileOptions::new();
             opts.setMathMode(MTLMathMode::Fast);
             opts.setLanguageVersion(MTLLanguageVersion::Version3_2);
@@ -1826,6 +1839,8 @@ fn sync_lane_block_table_64_decode_positions_writes_once_then_63_zero_steps() {
         block_table: RefCell::new(BlockTable::new(32).unwrap()),
         use_blocks: Cell::new(true),
         blocked_slot: Some(BlockedSlot { slab: slab.clone(), slot_idx, bt_blocks: 32 }),
+        full_sketch: RefCell::new(None),
+        full_sketch_valid: Rc::new(RefCell::new(L2SketchTracker::default())),
     };
 
     let ensure_blocks = |pools: &mut BlockPools, lane: &Lane, p0: usize, t: usize| {
@@ -3411,5 +3426,1902 @@ fn paged_verify_kv_snapshot_and_restore_covers_all_48_loop_passes() {
                 );
             }
         }
+    }
+    // Also verify `restore_paged_kv_pos` marked the Full block's sketch dirty (`valid_len == 0`).
+    let full_entry = tbl.get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap();
+    assert_eq!(pools.full.slot_sketch_valid_len(full_entry.slot()).unwrap(), 0);
+}
+
+#[test]
+fn sparse_full_decode_plan_passthrough_and_active_retrieval_invariants() {
+    let max_ctx = 65_536usize;
+
+    // 1. Disabled (`None`) is always passthrough across all context lengths.
+    for pos in [0usize, 63, 1535, 1536, 16_383, 65_535] {
+        let p = sparse_full_decode_plan(pos, max_ctx, None, 4);
+        assert!(p.passthrough, "None must always passthrough at pos={pos}");
+    }
+
+    // 2. Exact boundary for `anchors = 4, recent = 16, topk = 4` -> `24 * 64 = 1,536` tokens:
+    //    `pos <= 1535` (`full_nkeys <= 1,536`) is passthrough; `pos == 1536` (`1,537` keys, `25` blocks) is active!
+    for pos in [0usize, 63, 255, 1023, 1534, 1535] {
+        let p = sparse_full_decode_plan(pos, max_ctx, Some(4), 4);
+        assert!(p.passthrough, "pos={pos} (nkeys={}) must passthrough", pos + 1);
+    }
+    let p_active = sparse_full_decode_plan(1536, max_ctx, Some(4), 4);
+    assert!(!p_active.passthrough);
+    assert_eq!(p_active.total_blocks, 25);
+    assert_eq!(p_active.anchor_blocks, 4);
+    assert_eq!(p_active.far_start_blk, 4);
+    assert_eq!(p_active.n_far_blocks, 5);
+    assert_eq!(p_active.recent_start_blk, 9);
+    assert_eq!(p_active.top_k, 4);
+    assert_eq!(p_active.total_sel_blocks, 24);
+    assert!(p_active.nsplit >= 1 && p_active.nsplit <= split_scratch_slots(max_ctx));
+
+    // 3. Production fleet setting (`--sparse-topk 128`, `--sparse-anchors 4`):
+    //    `< 9,472` tokens (`148` blocks) pays zero overhead; `65,536` tokens selects `148` blocks (`6.9x` reduction).
+    assert!(sparse_full_decode_plan(9471, max_ctx, Some(128), 4).passthrough);
+    let p_9472 = sparse_full_decode_plan(9472, max_ctx, Some(128), 4);
+    assert!(!p_9472.passthrough);
+    assert_eq!(p_9472.total_sel_blocks, 148);
+
+    let p_64k = sparse_full_decode_plan(65_535, max_ctx, Some(128), 4);
+    assert!(!p_64k.passthrough);
+    assert_eq!(p_64k.total_blocks, 1024);
+    assert_eq!(p_64k.anchor_blocks, 4);
+    assert_eq!(p_64k.recent_start_blk, 1008);
+    assert_eq!(p_64k.n_far_blocks, 1004);
+    assert_eq!(p_64k.top_k, 128);
+    assert_eq!(p_64k.total_sel_blocks, 148);
+    assert!(p_64k.nsplit <= split_scratch_slots(max_ctx));
+
+    // 4. `--sparse-anchors 0` with `--sparse-topk 2`: threshold is `(0 + 16 + 2) * 64 = 1,152` tokens.
+    assert!(sparse_full_decode_plan(1151, 4096, Some(2), 0).passthrough);
+    let p_zero_anc = sparse_full_decode_plan(1152, 4096, Some(2), 0);
+    assert!(!p_zero_anc.passthrough);
+    assert_eq!(p_zero_anc.anchor_blocks, 0);
+    assert_eq!(p_zero_anc.far_start_blk, 0);
+    assert_eq!(p_zero_anc.n_far_blocks, 3);
+    assert_eq!(p_zero_anc.top_k, 2);
+    assert_eq!(p_zero_anc.total_sel_blocks, 18);
+}
+
+#[test]
+fn sparse_topk_pool_budget_clamp_and_zero_default_overhead() {
+    use crate::blocks::{stride_at, BlockKind, FULL_SKETCH_BYTES, FULL_STRIDE};
+
+    // 1. `effective_full_slot_bytes` adds 0 bytes when `--sparse-topk` is disabled and `FULL_SKETCH_BYTES` when enabled.
+    assert_eq!(Engine::effective_full_slot_bytes(2, false).unwrap(), FULL_STRIDE);
+    assert_eq!(
+        Engine::effective_full_slot_bytes(2, true).unwrap(),
+        FULL_STRIDE + FULL_SKETCH_BYTES as u64
+    );
+    assert_eq!(Engine::effective_full_slot_bytes(1, false).unwrap(), FULL_STRIDE / 2);
+    assert_eq!(
+        Engine::effective_full_slot_bytes(1, true).unwrap(),
+        (FULL_STRIDE / 2) + FULL_SKETCH_BYTES as u64
+    );
+    assert!(Engine::effective_full_slot_bytes(4, false).is_err());
+
+    let gib = 1u64 << 30;
+    let max_slab = 16 * gib;
+
+    // 2. Non-circular literal `main` `(win_slots, full_slots)` counts across 3 concrete production budgets:
+    assert_eq!(
+        Engine::checked_serve_block_pool_counts_for(16 * gib, 2, 4096, 65536, 4, max_slab, 15, false),
+        Ok((580, 5292))
+    );
+    assert_eq!(
+        Engine::checked_serve_block_pool_counts_for(32 * gib, 2, 4096, 131072, 8, max_slab, 15, false),
+        Ok((904, 11864))
+    );
+    assert_eq!(
+        Engine::checked_serve_block_pool_counts_for(8 * gib, 1, 1024, 65536, 4, max_slab, 15, false),
+        Ok((388, 6252))
+    );
+    for kvb in [1u32, 2u32] {
+        let win_stride = stride_at(BlockKind::Window, kvb).unwrap();
+        let full_stride = stride_at(BlockKind::Full, kvb).unwrap();
+        let full_with_sk = Engine::effective_full_slot_bytes(kvb, true).unwrap();
+        for (chunk, max_ctx) in [(512usize, 4096usize), (1024, 65536), (4096, 131072)] {
+            let (min_win, min_full) = Engine::serve_pool_floor_counts(chunk, max_ctx);
+            let dense_floor = (min_win as u64) * win_stride + (min_full as u64) * full_stride;
+            let sparse_floor = (min_win as u64) * win_stride + (min_full as u64) * full_with_sk;
+
+            // Default (`sparse_enabled = false`) matches `main` identically at the exact dense floor!
+            assert_eq!(
+                Engine::checked_serve_block_pool_counts_for(dense_floor, kvb, chunk, max_ctx, 4, max_slab, 15, false),
+                Ok((min_win, min_full))
+            );
+            // Sparse (`sparse_enabled = true`) MUST refuse `dense_floor` rather than clamping `min_full` past budget!
+            assert!(
+                Engine::checked_serve_block_pool_counts_for(dense_floor, kvb, chunk, max_ctx, 4, max_slab, 15, true)
+                    .is_err(),
+                "sparse_enabled=true must reject budget {dense_floor} < sparse_floor {sparse_floor}"
+            );
+            assert_eq!(
+                Engine::checked_serve_block_pool_counts_for(sparse_floor, kvb, chunk, max_ctx, 4, max_slab, 15, true),
+                Ok((min_win, min_full))
+            );
+
+            // Sweep budgets above floor: default is 100% identical to `checked_serve_block_pool_counts_with_window_pct`,
+            // and sparse `Window + Full + Sketch` bytes NEVER exceed `budget`!
+            for mult_pct in [100u64, 101, 115, 150, 250, 400] {
+                let b_dense = dense_floor.saturating_mul(mult_pct) / 100;
+                let got_false =
+                    Engine::checked_serve_block_pool_counts_for(b_dense, kvb, chunk, max_ctx, 4, max_slab, 15, false)
+                        .unwrap();
+                let want_main = Engine::checked_serve_block_pool_counts_with_window_pct(
+                    b_dense, kvb, chunk, max_ctx, 4, max_slab, 15,
+                )
+                .unwrap();
+                assert_eq!(got_false, want_main);
+                assert!(
+                    (got_false.0 as u64) * win_stride + (got_false.1 as u64) * full_stride <= b_dense,
+                    "dense pool exceeded budget"
+                );
+                assert_eq!(
+                    Engine::capped_serve_kv_budget_for(b_dense, kvb, chunk, max_ctx, 4, false),
+                    Engine::capped_serve_kv_budget(b_dense, kvb, chunk, max_ctx, 4)
+                );
+
+                let b_sparse = sparse_floor.saturating_mul(mult_pct) / 100;
+                let (nw, nf) =
+                    Engine::checked_serve_block_pool_counts_for(b_sparse, kvb, chunk, max_ctx, 4, max_slab, 15, true)
+                        .unwrap();
+                let used = (nw as u64) * win_stride + (nf as u64) * full_with_sk;
+                assert!(
+                    used <= b_sparse,
+                    "sparse pool + sketch ({used} B) exceeded kv_budget_bytes ({b_sparse} B) at nw={nw}, nf={nf}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_topk_pipelined_a_error_b_completed_never_jumps_committed_valid() {
+    use crate::blocks::{BlockKind, BlockPool};
+    use std::collections::VecDeque;
+
+    type MockBatch = (SketchBatchState, Vec<PagedSketchUpd>, Vec<L2SketchUpd>);
+
+    // 1. Layer 2 pipelined `A = Failed, B = Completed` across sub-block boundary (`8 -> 16 -> 17`):
+    //    Batch A (finishing sub-block 1 at `ib = 15`, `req_prev = 8, new_valid = 16`) FAILS, while dependent
+    //    Batch B (`ib = 16`, `sb_start = 16`, `req_prev = 16, new_valid = 17`) reports `Completed`!
+    //    Ordered processing MUST fail A first, bump `epoch`, reset `encoded_valid = committed_valid (8)`,
+    //    and reject B so `committed_valid` and `encoded_valid` stay `8` (never jumping to `17`)!
+    let mut pool = BlockPool::new_with_sketches(BlockKind::Full, 2, 2).unwrap();
+    let tracker = Rc::new(RefCell::new(L2SketchTracker {
+        epoch: 0,
+        committed_valid: vec![8],
+        encoded_valid: vec![17], // optimistic in-flight mark from A (`16`) + B (`17`)
+    }));
+    let weak = Rc::downgrade(&tracker);
+    let mut q: VecDeque<MockBatch> = VecDeque::from([
+        (SketchBatchState::Failed, Vec::new(), vec![(weak.clone(), 0, 0, 8, 16)]),
+        (SketchBatchState::Completed, Vec::new(), vec![(weak.clone(), 0, 0, 16, 17)]),
+    ]);
+    drain_ordered_sketch_queue(&mut pool, &mut q, |b| (b.0, &b.1, &b.2));
+    assert!(q.is_empty());
+    assert_eq!(tracker.borrow().epoch, 1, "failed batch A must bump epoch to invalidate dependent batch B");
+    assert_eq!(tracker.borrow().committed_valid[0], 8, "B Completed after A Failed must NOT jump committed_valid");
+    assert_eq!(tracker.borrow().encoded_valid[0], 8, "failed batch A must roll encoded_valid back to committed_valid");
+
+    // 2. Same-subblock pipelined `A = Failed (ib = 9), B = Completed (ib = 10)` (`sb_start = 8` for both):
+    //    Epoch bump on A's failure STILL rejects B even when `committed_valid (9) >= sb_start (8)`!
+    let tracker_same_sb = Rc::new(RefCell::new(L2SketchTracker {
+        epoch: 5,
+        committed_valid: vec![9],
+        encoded_valid: vec![11],
+    }));
+    let weak2 = Rc::downgrade(&tracker_same_sb);
+    let mut q2: VecDeque<MockBatch> = VecDeque::from([
+        (SketchBatchState::Failed, Vec::new(), vec![(weak2.clone(), 5, 0, 8, 10)]),
+        (SketchBatchState::Completed, Vec::new(), vec![(weak2.clone(), 5, 0, 8, 11)]),
+    ]);
+    drain_ordered_sketch_queue(&mut pool, &mut q2, |b| (b.0, &b.1, &b.2));
+    assert_eq!(tracker_same_sb.borrow().epoch, 6);
+    assert_eq!(tracker_same_sb.borrow().committed_valid[0], 9);
+    assert_eq!(tracker_same_sb.borrow().encoded_valid[0], 9);
+
+    // 3. Out-of-order status visibility (`A = InFlight, B = Completed` -> then `A = Failed`):
+    //    B MUST wait behind unresolved A, and once A resolves to `Failed`, B is rejected!
+    let tracker_ooo = Rc::new(RefCell::new(L2SketchTracker {
+        epoch: 0,
+        committed_valid: vec![8],
+        encoded_valid: vec![17],
+    }));
+    let weak3 = Rc::downgrade(&tracker_ooo);
+    let mut q3: VecDeque<MockBatch> = VecDeque::from([
+        (SketchBatchState::InFlight, Vec::new(), vec![(weak3.clone(), 0, 0, 8, 16)]),
+        (SketchBatchState::Completed, Vec::new(), vec![(weak3.clone(), 0, 0, 16, 17)]),
+    ]);
+    drain_ordered_sketch_queue(&mut pool, &mut q3, |b| (b.0, &b.1, &b.2));
+    assert_eq!(q3.len(), 2, "must not drain B while earlier prefix A is still InFlight");
+    assert_eq!(tracker_ooo.borrow().committed_valid[0], 8);
+    q3[0].0 = SketchBatchState::Failed;
+    drain_ordered_sketch_queue(&mut pool, &mut q3, |b| (b.0, &b.1, &b.2));
+    assert!(q3.is_empty());
+    assert_eq!(tracker_ooo.borrow().committed_valid[0], 8);
+    assert_eq!(tracker_ooo.borrow().encoded_valid[0], 8);
+
+    // 4. Layer 3 paged `A = Failed, B = Completed` on `BlockPool` slot: marks slot dirty, bumps `slot_sketch_epoch`,
+    //    and rejects B! And healthy `A = Completed, B = Completed` advances `8 -> 16 -> 17` cleanly.
+    let (slot, _) = pool.take_free().unwrap();
+    let gen = pool.record(slot).unwrap().generation();
+    pool.set_slot_sketch_valid_len(slot, 8).unwrap();
+    let sk_ep = pool.slot_sketch_epoch(slot).unwrap();
+    let mut q_l3_err: VecDeque<MockBatch> = VecDeque::from([
+        (SketchBatchState::Failed, vec![(slot, gen, sk_ep, 8, 16)], Vec::new()),
+        (SketchBatchState::Completed, vec![(slot, gen, sk_ep, 16, 17)], Vec::new()),
+    ]);
+    drain_ordered_sketch_queue(&mut pool, &mut q_l3_err, |b| (b.0, &b.1, &b.2));
+    assert_eq!(pool.slot_sketch_valid_len(slot).unwrap(), 0, "failed paged batch marks slot dirty");
+    assert_eq!(pool.slot_sketch_epoch(slot).unwrap(), sk_ep + 1);
+
+    // Healthy 2-in-flight path (`A = Completed, B = Completed`): advances `8 -> 16 -> 17` with zero overhead!
+    let tracker_ok = Rc::new(RefCell::new(L2SketchTracker {
+        epoch: 0,
+        committed_valid: vec![8],
+        encoded_valid: vec![17],
+    }));
+    let weak_ok = Rc::downgrade(&tracker_ok);
+    let mut q_ok: VecDeque<MockBatch> = VecDeque::from([
+        (SketchBatchState::Completed, Vec::new(), vec![(weak_ok.clone(), 0, 0, 8, 16)]),
+        (SketchBatchState::Completed, Vec::new(), vec![(weak_ok.clone(), 0, 0, 16, 17)]),
+    ]);
+    drain_ordered_sketch_queue(&mut pool, &mut q_ok, |b| (b.0, &b.1, &b.2));
+    assert!(q_ok.is_empty());
+    assert_eq!(tracker_ok.borrow().epoch, 0);
+    assert_eq!(tracker_ok.borrow().committed_valid[0], 17);
+    assert_eq!(tracker_ok.borrow().encoded_valid[0], 17);
+}
+
+#[test]
+#[ignore = "loads full Inkling-2-Mini GGUF on M5 GPU; run in nightly M5 qualification"]
+fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
+    use crate::poolgate::{Layer2, Layer3Pool, StepPath};
+
+    fn fnv1a_logits(mut h: u64, logits: &[f32]) -> u64 {
+        for &x in logits {
+            h = (h ^ u64::from(x.to_bits())).wrapping_mul(0x1000_0000_01b3);
+        }
+        h
+    }
+
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    std::env::set_var("INK_NO_WARM", "1");
+    let ctx = 5120usize;
+
+    // -------------------------------------------------------------------------
+    // Part 1: Bit-exact FP16 & `--kv8` non-regression (`None` AND passthrough `Some(4)` <= 1,536 tokens)
+    // across a fixed 3-prompt set on BOTH Layer 3 (`Layer3Pool`) and Layer 2 (`Layer2` / `encode_step`).
+    // -------------------------------------------------------------------------
+    let eval_fixed_prompt_hashes = |kv8: bool, sparse_topk: Option<usize>| -> (u64, u64) {
+        let eng = Engine::prepare_model(&model, ctx)
+            .expect("prepare Inkling-2-Mini")
+            .into_engine(kv8, 1024)
+            .expect("load Inkling-2-Mini");
+        eng.ensure_batch(1024);
+        eng.ensure_dbatch(2);
+        if sparse_topk.is_none() {
+            let pools = eng.block_pool().borrow();
+            assert!(!pools.full.has_sketches(), "default Engine::load must keep Full sketches disabled");
+            assert!(
+                pools.full.gpu_sketch_buffer().is_none(),
+                "default Engine::load must allocate 0 GPU sketch MTLBuffer"
+            );
+        }
+        eng.set_sparse_anchors(4);
+        eng.set_sparse_topk(sparse_topk);
+        if sparse_topk.is_none() {
+            let pools = eng.block_pool().borrow();
+            assert!(!pools.full.has_sketches());
+            assert!(pools.full.gpu_sketch_buffer().is_none());
+        } else {
+            assert!(eng.block_pool().borrow().full.gpu_sketch_buffer().is_some());
+        }
+        let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+
+        let p1 = tk.encode("The capital of France is", true);
+        let p2 = tk.encode("fn fibonacci(n: u64) -> u64 {\n    match n {\n        0 => 0,\n        1 => 1,\n", true);
+        // Exactly 1,536 tokens (`(4 + 16 + 4) * 64 = 1,536`): exercises the exact upper bound of passthrough!
+        let mut p3 = tk.encode("System specification header: verify deterministic attention arithmetic. ", true);
+        let filler_short = tk.encode("Cache block alignment preserves exact floating point reduction order. ", false);
+        while p3.len() < 1536 {
+            p3.extend_from_slice(&filler_short);
+        }
+        p3.truncate(1536);
+
+        let mut h_l3 = 0xcbf2_9ce4_8422_2325u64;
+        {
+            let paged = Layer3Pool::new(&eng, 2);
+            for (idx, pr) in [&p1, &p2, &p3].into_iter().enumerate() {
+                let mut full_seq = pr.clone();
+                full_seq.resize(pr.len() + 4, 0);
+                let lane = paged.new_lane(&full_seq, ctx);
+                let pf_end = pr.len() - 1;
+                let mut p0 = 0usize;
+                while p0 < pf_end {
+                    let n = (pf_end - p0).min(1024);
+                    paged.prefill(&[(lane, p0, n)]);
+                    p0 += n;
+                }
+                // Decode last prompt token `pr[pf_end]` (`pos = pf_end`, so for `p3` `pos = 1535`, `nkeys = 1536`!) + 2 tokens.
+                let mut cur_tok = pr[pf_end];
+                for step in 0..3usize {
+                    let pos = pf_end + step;
+                    if idx == 2 && step == 1 {
+                        // Stop `p3` at `pos = 1535` (`nkeys = 1536`) so all steps stay `<= 1,536` passthrough!
+                        break;
+                    }
+                    paged.set_token(lane, pos, cur_tok);
+                    paged.decode(&[(lane, pos)]);
+                    let lg = paged.logits(0);
+                    h_l3 = fnv1a_logits(h_l3, &lg);
+                    cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+                }
+                paged.end_lane(lane);
+            }
+        }
+
+        let mut h_l2 = 0xcbf2_9ce4_8422_2325u64;
+        {
+            let lane = Lane::new(&eng);
+            let run = eng.on(&lane);
+            run.reserve(2048, false);
+            for (idx, pr) in [&p1, &p2, &p3].into_iter().enumerate() {
+                run.reset();
+                eng.clear_kv_tail(&lane, 0);
+                run.set_tokens(0, pr);
+                let pf_end = pr.len() - 1;
+                let mut p0 = 0usize;
+                while p0 < pf_end {
+                    let n = (pf_end - p0).min(1024);
+                    let cb = eng.gpu.cmd();
+                    run.encode_prefill(&cb, p0, n, false, false);
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    p0 += n;
+                }
+                let mut cur_tok = pr[pf_end];
+                for step in 0..3usize {
+                    let pos = pf_end + step;
+                    if idx == 2 && step == 1 {
+                        break;
+                    }
+                    run.set_tokens(pos, &[cur_tok]);
+                    let cb = eng.gpu.cmd();
+                    run.encode_step(&cb, pos, true, false);
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    let lg = eng.logits();
+                    h_l2 = fnv1a_logits(h_l2, &lg);
+                    cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+                }
+            }
+        }
+        (h_l3, h_l2)
+    };
+
+    // Exact 64-bit FNV-1a logit bit-hashes verified directly against unmodified `main`
+    // (`f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`).
+    //
+    // Reproducible command on unmodified `f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`:
+    //   1. `git worktree add --detach /tmp/inky-f3e062fb f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`
+    //   2. Paste `eval_fixed_prompt_hashes(kv8)` (same `ctx = 5120, chunk = 1024` and `p1, p2, p3`
+    //      token sequences above, omitting `set_sparse_*`) into `src/engine/tests.rs` and run:
+    //      `CARGO_BUILD_JOBS=4 INKY_TEST_MODEL=~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf \
+    //       cargo test --profile ci --bin inky engine::tests::emit_main_f3e062fb_hashes -- --ignored --exact --nocapture`
+    const MAIN_F3E062FB_FP16_L3: u64 = 0x5725_bf8b_d2fd_cbba;
+    const MAIN_F3E062FB_FP16_L2: u64 = 0xd832_84d9_23fc_00e1;
+    const MAIN_F3E062FB_KV8_L3: u64 = 0x2617_d07d_f328_39a2;
+    const MAIN_F3E062FB_KV8_L2: u64 = 0xc9c4_23e3_1271_e4ef;
+
+    let (fp16_none_l3, fp16_none_l2) = eval_fixed_prompt_hashes(false, None);
+    let (fp16_pass_l3, fp16_pass_l2) = eval_fixed_prompt_hashes(false, Some(4));
+    assert_eq!(fp16_none_l3, MAIN_F3E062FB_FP16_L3, "FP16 Layer 3 None must hash bit-identical to main f3e062fb");
+    assert_eq!(fp16_none_l2, MAIN_F3E062FB_FP16_L2, "FP16 Layer 2 None must hash bit-identical to main f3e062fb");
+    assert_eq!(fp16_pass_l3, MAIN_F3E062FB_FP16_L3, "FP16 Layer 3 passthrough must hash bit-identical to main f3e062fb");
+    assert_eq!(fp16_pass_l2, MAIN_F3E062FB_FP16_L2, "FP16 Layer 2 passthrough must hash bit-identical to main f3e062fb");
+
+    let (kv8_none_l3, kv8_none_l2) = eval_fixed_prompt_hashes(true, None);
+    let (kv8_pass_l3, kv8_pass_l2) = eval_fixed_prompt_hashes(true, Some(4));
+    assert_eq!(kv8_none_l3, MAIN_F3E062FB_KV8_L3, "KV8 Layer 3 None must hash bit-identical to main f3e062fb");
+    assert_eq!(kv8_none_l2, MAIN_F3E062FB_KV8_L2, "KV8 Layer 2 None must hash bit-identical to main f3e062fb");
+    assert_eq!(kv8_pass_l3, MAIN_F3E062FB_KV8_L3, "KV8 Layer 3 passthrough must hash bit-identical to main f3e062fb");
+    assert_eq!(kv8_pass_l2, MAIN_F3E062FB_KV8_L2, "KV8 Layer 2 passthrough must hash bit-identical to main f3e062fb");
+    eprintln!(
+        "[sparse_topk_parity] verified 100% bit-identical to main f3e062fb: FP16=(L3:{fp16_none_l3:#018x}, L2:{fp16_none_l2:#018x}) KV8=(L3:{kv8_none_l3:#018x}, L2:{kv8_none_l2:#018x})"
+    );
+
+    // -------------------------------------------------------------------------
+    // Part 2: ~4,500-token needle retrieval at ~40% depth (`pos ~ 1,850`, outside
+    //         256-token anchor `[0..256)` AND outside 1,024-token recent window!):
+    //   1) `--full-attn-budget 1280` misses the needle.
+    //   2) `--sparse-topk 4` (`1,536` attended tokens) selects `needle_blk` into Top-4
+    //      and recovers `7f3a_9c2e_4d81_b605` verbatim on BOTH Layer 3 and Layer 2!
+    //   3) Zeroed-sketch negative control fails to select `needle_blk` and misses the needle!
+    //   4) Dirty-sketch GPU rebuild (`k_build_full_sketch_slots`) restores Top-4 selection and needle recovery!
+    // -------------------------------------------------------------------------
+    let eng = Engine::prepare_model(&model, ctx)
+        .expect("prepare Inkling-2-Mini")
+        .into_engine(false, 1024)
+        .expect("load Inkling-2-Mini fp16");
+    eng.ensure_batch(1024);
+    eng.ensure_dbatch(2);
+    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+
+    let needle_value = "7f3a9c2e4d81b605";
+    let mut prompt_toks = tk.encode(
+        "// Module registry & telemetry constants. Each constant has a unique identifier and literal.\n",
+        true,
+    );
+    let distractors = [
+        "const NET_RETRY_LIMIT_MS: u64 = 4_250;\n",
+        "const STORAGE_PAGE_ALIGN: usize = 16_384;\n",
+        "const HTTP_KEEPALIVE_SECS: u64 = 90;\n",
+        "const SCHEDULER_TICK_BUDGET: usize = 512;\n",
+        "const TLS_HANDSHAKE_WINDOW: u64 = 30_000;\n",
+        "const METRICS_FLUSH_INTERVAL: u64 = 60;\n",
+        "const ROUTER_MAX_INFLIGHT: usize = 2_048;\n",
+        "const WORKER_STACK_BYTES: usize = 8_388_608;\n",
+    ];
+    let mut d_idx = 0usize;
+    // Pad prefix to ~1,800 tokens (block ~28, ~40% of 4,500), aligned into the interior of a single 64-token block!
+    while prompt_toks.len() < 1796 {
+        prompt_toks.extend_from_slice(&tk.encode(distractors[d_idx % distractors.len()], false));
+        d_idx += 1;
+    }
+    // Align to start of next 64-token block so the entire needle sits cleanly inside ONE `BlockKind::Full` block!
+    while !prompt_toks.len().is_multiple_of(64) {
+        prompt_toks.extend_from_slice(&tk.encode("// pad\n", false));
+    }
+    let needle_start_pos = prompt_toks.len();
+    let needle_blk = (needle_start_pos / 64) as u32;
+    let needle_stmt = format!(
+        "// Critical vault beacon identifier:\nconst VAULT_BEACON_HEX_KEY: u64 = 0x{needle_value};\n"
+    );
+    let needle_toks = tk.encode(&needle_stmt, false);
+    assert!(needle_toks.len() <= 64, "needle statement ({}) must fit in one 64-token block", needle_toks.len());
+    prompt_toks.extend_from_slice(&needle_toks);
+    let needle_end_pos = prompt_toks.len();
+    assert_eq!((needle_end_pos - 1) / 64, needle_blk as usize, "needle must reside in single block {needle_blk}");
+
+    // Append ~2,650 more distractor tokens so total prompt is ~4,500 tokens (`needle` is ~2,650 tokens back!).
+    while prompt_toks.len() < 4460 {
+        prompt_toks.extend_from_slice(&tk.encode(distractors[d_idx % distractors.len()], false));
+        d_idx += 1;
+    }
+    let query_suffix =
+        "// Echo the exact hex literal assigned to VAULT_BEACON_HEX_KEY above:\nconst ECHO_VAULT_BEACON: u64 = VAULT_BEACON_HEX_KEY; // literal = 0x";
+    let query_toks = tk.encode(query_suffix, false);
+    let pf_split = prompt_toks.len(); // Prefill `[0 .. pf_split)` in chunks, then decode `query_toks` + 20 generated tokens!
+    prompt_toks.extend_from_slice(&query_toks);
+    let total_prompt = prompt_toks.len();
+    assert!(
+        needle_start_pos >= 256 && total_prompt - needle_end_pos >= 2048 && total_prompt + 32 <= ctx,
+        "needle [{needle_start_pos}..{needle_end_pos}) must sit outside 256-tok anchor and 1024-tok recent in {total_prompt}-tok prompt"
+    );
+
+    let decode_from_split_l3 =
+        |full_budget: Option<usize>, sparse_k: Option<usize>, sabotage_sketch: bool, mark_dirty_after_sabotage: bool|
+         -> (String, bool) {
+            eng.set_full_attn_budget(None);
+            eng.set_sparse_topk(None);
+            eng.set_sparse_anchors(4);
+            if let Some(b) = full_budget {
+                eng.set_full_attn_budget(Some(b));
+            }
+            if let Some(k) = sparse_k {
+                eng.set_sparse_topk(Some(k));
+            }
+            let paged = Layer3Pool::new(&eng, 1);
+            let mut full_seq = prompt_toks.clone();
+            full_seq.resize(total_prompt + 24, 0);
+            let lane = paged.new_lane(&full_seq, ctx);
+            let mut p0 = 0usize;
+            while p0 < pf_split {
+                let n = (pf_split - p0).min(1024);
+                paged.prefill(&[(lane, p0, n)]);
+                p0 += n;
+            }
+            if sabotage_sketch {
+                let mut pools = eng.block_pool().borrow_mut();
+                for s_idx in 1..=pools.full.len() as u32 {
+                    let s = crate::blocks::Slot::new(s_idx).unwrap();
+                    if let Ok(bytes) = pools.full.slot_sketch_bytes_mut(s) {
+                        bytes.fill(0);
+                    }
+                    if mark_dirty_after_sabotage {
+                        pools.full.mark_slot_sketch_dirty(s);
+                    }
+                }
+            }
+            let mut saw_needle_blk = false;
+            // Feed the query suffix tokens through `encode_decode` so retrieval happens 100% during decode!
+            for pos in pf_split..(total_prompt - 1) {
+                paged.decode(&[(lane, pos)]);
+                if sparse_k.is_some() {
+                    for pass_idx in 0..crate::blocks::FULL_PASSES {
+                        for g in 0..NKV {
+                            if eng.last_sparse_selected_blocks(0, pass_idx, g).contains(&needle_blk) {
+                                saw_needle_blk = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut gen_ids = Vec::with_capacity(20);
+            let mut cur_tok = prompt_toks[total_prompt - 1];
+            for step in 0..20usize {
+                let pos = (total_prompt - 1) + step;
+                paged.set_token(lane, pos, cur_tok);
+                paged.decode(&[(lane, pos)]);
+                if sparse_k.is_some() {
+                    for pass_idx in 0..crate::blocks::FULL_PASSES {
+                        for g in 0..NKV {
+                            let sel = eng.last_sparse_selected_blocks(0, pass_idx, g);
+                            assert_eq!(sel.len(), 24, "expected 4 anchor + 4 topk + 16 recent = 24 blocks");
+                            assert!(sel.windows(2).all(|w| w[0] < w[1]), "selected blocks must be strictly sorted: {sel:?}");
+                            if sel.contains(&needle_blk) {
+                                saw_needle_blk = true;
+                            }
+                        }
+                    }
+                }
+                let lg = paged.logits(0);
+                assert!(lg.iter().all(|x| x.is_finite()));
+                cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+                gen_ids.push(cur_tok);
+            }
+            paged.end_lane(lane);
+            let text: String = gen_ids.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+            (text, saw_needle_blk)
+        };
+
+    // 1. Static `--full-attn-budget 1280` AND equal-budget `--full-attn-budget 1536` (`1,536` == `(4 + 16 + 4) * 64`)
+    //    both drop the middle and MISS the needle!
+    for static_budget in [1280usize, 1536usize] {
+        let (budget_out, _) = decode_from_split_l3(Some(static_budget), None, false, false);
+        eprintln!("[needle_l3] --full-attn-budget {static_budget} => {budget_out:?}");
+        assert!(
+            !budget_out.contains(needle_value),
+            "static --full-attn-budget {static_budget} must miss needle at blk {needle_blk}, got: {budget_out:?}"
+        );
+    }
+
+    // 2. Dynamic `--sparse-topk 4` (`1,536` max attended tokens — equal budget to `--full-attn-budget 1536`!)
+    //    ranks `needle_blk` into Top-4 and RECOVERS the needle verbatim!
+    let (sparse_l3_out, saw_blk_l3) = decode_from_split_l3(None, Some(4), false, false);
+    eprintln!("[needle_l3] --sparse-topk 4 (blk={needle_blk}, selected={saw_blk_l3}) => {sparse_l3_out:?}");
+    assert!(saw_blk_l3, "--sparse-topk 4 must rank needle block {needle_blk} into Top-4");
+    assert!(
+        sparse_l3_out.contains(needle_value),
+        "--sparse-topk 4 Layer 3 must recover {needle_value:?} verbatim, got: {sparse_l3_out:?}"
+    );
+
+    // 3. Zeroed-sketch negative control: sabotaging sketch bytes prevents selecting `needle_blk` and misses the needle!
+    let (sabotaged_out, saw_blk_sabotaged) = decode_from_split_l3(None, Some(4), true, false);
+    eprintln!("[needle_l3] zeroed-sketch negative control (selected={saw_blk_sabotaged}) => {sabotaged_out:?}");
+    assert!(!saw_blk_sabotaged, "zeroed-sketch negative control must NOT select needle block {needle_blk}");
+    assert!(
+        !sabotaged_out.contains(needle_value),
+        "zeroed-sketch negative control must fail to recover {needle_value:?}, got: {sabotaged_out:?}"
+    );
+
+    // 4. Dirty-sketch GPU catch-up (`k_build_full_sketch_slots`, used after SSD block restore): recovers verbatim!
+    let (rebuilt_out, saw_blk_rebuilt) = decode_from_split_l3(None, Some(4), true, true);
+    eprintln!("[needle_l3] dirty-sketch GPU rebuild (selected={saw_blk_rebuilt}) => {rebuilt_out:?}");
+    assert!(saw_blk_rebuilt, "dirty-sketch GPU rebuild must re-select needle block {needle_blk}");
+    assert!(
+        rebuilt_out.contains(needle_value),
+        "dirty-sketch GPU rebuild must recover {needle_value:?} verbatim, got: {rebuilt_out:?}"
+    );
+
+    // 5. Single-lane Layer 2 (`encode_step`) `--sparse-topk 4` also selects `needle_blk` and recovers the needle verbatim!
+    eng.set_full_attn_budget(None);
+    eng.set_sparse_anchors(4);
+    eng.set_sparse_topk(Some(4));
+    {
+        let lane = Lane::new(&eng);
+        let run = eng.on(&lane);
+        run.reserve(ctx, false);
+        run.set_tokens(0, &prompt_toks);
+        let mut p0 = 0usize;
+        while p0 < pf_split {
+            let n = (pf_split - p0).min(1024);
+            let cb = eng.gpu.cmd();
+            run.encode_prefill(&cb, p0, n, false, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            p0 += n;
+        }
+        let mut saw_blk_l2 = false;
+        for pos in pf_split..(total_prompt - 1) {
+            let cb = eng.gpu.cmd();
+            run.encode_step(&cb, pos, false, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            for pass_idx in 0..crate::blocks::FULL_PASSES {
+                for g in 0..NKV {
+                    if eng.last_sparse_selected_blocks(0, pass_idx, g).contains(&needle_blk) {
+                        saw_blk_l2 = true;
+                    }
+                }
+            }
+        }
+        let mut gen_ids = Vec::with_capacity(20);
+        let mut cur_tok = prompt_toks[total_prompt - 1];
+        for step in 0..20usize {
+            let pos = (total_prompt - 1) + step;
+            run.set_tokens(pos, &[cur_tok]);
+            let cb = eng.gpu.cmd();
+            run.encode_step(&cb, pos, true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            for pass_idx in 0..crate::blocks::FULL_PASSES {
+                for g in 0..NKV {
+                    if eng.last_sparse_selected_blocks(0, pass_idx, g).contains(&needle_blk) {
+                        saw_blk_l2 = true;
+                    }
+                }
+            }
+            let lg = eng.logits();
+            cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+            gen_ids.push(cur_tok);
+        }
+        let sparse_l2_out: String = gen_ids.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+        eprintln!("[needle_l2] --sparse-topk 4 (selected={saw_blk_l2}) => {sparse_l2_out:?}");
+        assert!(saw_blk_l2, "Layer 2 --sparse-topk 4 must select needle block {needle_blk}");
+        assert!(
+            sparse_l2_out.contains(needle_value),
+            "Layer 2 --sparse-topk 4 must recover {needle_value:?} verbatim, got: {sparse_l2_out:?}"
+        );
+
+        // ---------------------------------------------------------------------
+        // Part 3 (#7): GPU `k_score_full_sketch_dec` selection == `select_sparse_topk_cpu`
+        //   (a) Real model activations on pass 0 (`eng.stop.set(first_full_phys + 1)`)
+        //   (b) Direct GPU `k_score_full_sketch_dec` across all 8 passes x 8 KV heads
+        //       PLUS engineered equal-score ties & NaN scores!
+        // ---------------------------------------------------------------------
+        let first_full_phys = eng.layers.iter().position(|l| !l.swa).expect("full-attn layer");
+        let check_pos = pf_split;
+        eng.clear_kv_tail(&lane, check_pos);
+        assert_eq!(eng.lane_l2_sketch_valid_len(&lane, check_pos / 64), 0);
+        eng.done.set(0);
+        eng.stop.set(first_full_phys + 1);
+        {
+            let cb = eng.gpu.cmd();
+            run.encode_step(&cb, check_pos, false, false);
+            cb.commit();
+            eng.wait_step(&cb, "decode", check_pos).unwrap();
+        }
+        eng.stop.set(usize::MAX);
+        eng.done.set(0);
+        assert_eq!(
+            eng.lane_l2_sketch_valid_len(&lane, check_pos / 64),
+            ((check_pos & 63) + 1) as u8,
+            "wait_step(Ok) must commit Layer 2 sketch_valid_len"
+        );
+        {
+            let sp_plan = sparse_full_decode_plan(check_pos, eng.max_ctx, Some(4), 4);
+            let ar = run.ar_at();
+            let act_buf = eng.act.borrow();
+            let act_f32 = unsafe {
+                std::slice::from_raw_parts(act_buf.contents().as_ptr() as *const f32, act_buf.length() / 4)
+            };
+            let sk_borrow = lane.full_sketch.borrow();
+            let sk_buf = sk_borrow.as_ref().expect("Layer 2 sketch buffer");
+            let sk_bytes =
+                unsafe { std::slice::from_raw_parts(sk_buf.contents().as_ptr() as *const u8, sk_buf.length()) };
+            for g in 0..NKV {
+                let mut qp_grp = [[0.0f32; HD]; 3];
+                let mut sink_grp = [0.0f32; 3];
+                for h in 0..3 {
+                    let qh = g * 3 + h;
+                    sink_grp[h] = act_f32[ar.sink as usize + qh];
+                    for d in 0..HD {
+                        qp_grp[h][d] = act_f32[ar.q as usize + qh * HD + d];
+                    }
+                }
+                let far_scores: Vec<f32> = (sp_plan.far_start_blk..(sp_plan.far_start_blk + sp_plan.n_far_blocks))
+                    .map(|blk| {
+                        let off = crate::blocks::sparse_sketch_byte_offset(blk as u32, 0, g as u32).unwrap();
+                        crate::blocks::score_wht2_head_sketch_cpu(
+                            &sk_bytes[off..off + crate::blocks::WHT2_HEAD_SKETCH_BYTES],
+                            0,
+                            g as u32,
+                            &qp_grp,
+                            &sink_grp,
+                        )
+                    })
+                    .collect();
+                let cpu_sel = crate::blocks::select_sparse_topk_cpu(
+                    sp_plan.anchor_blocks,
+                    sp_plan.far_start_blk,
+                    sp_plan.recent_start_blk,
+                    sp_plan.total_blocks,
+                    sp_plan.top_k,
+                    &far_scores,
+                );
+                let gpu_sel = eng.last_sparse_selected_blocks(0, 0, g);
+                assert_eq!(
+                    gpu_sel, cpu_sel,
+                    "real model pass 0 kv_head {g}: GPU k_score_full_sketch_dec != select_sparse_topk_cpu"
+                );
+            }
+        }
+
+        // Also test GPU `k_score_full_sketch_dec` directly on engineered equal-score ties + NaN sink!
+        {
+            let n_blks_tie = 26usize; // 4 anchors + 6 far (blks 4..10) + 16 recent (blks 10..26), top_k = 3
+            let tie_sk_buf = eng.gpu.buffer(n_blks_tie * crate::blocks::FULL_SKETCH_BYTES);
+            unsafe {
+                std::ptr::write_bytes(
+                    tie_sk_buf.contents().as_ptr() as *mut u8,
+                    0,
+                    n_blks_tie * crate::blocks::FULL_SKETCH_BYTES,
+                );
+            }
+            // Write identical valid sketches into blks 5, 6, 7 (3-way tie!) and a stronger sketch into blk 9,
+            // leaving blks 4 and 8 zeroed (`-1e30`). Top-3 far must pick `[5, 6, 9]` (blk 5 & 6 win tie over 7!).
+            {
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(tie_sk_buf.contents().as_ptr() as *mut u8, tie_sk_buf.length())
+                };
+                for (blk, sc_f) in [(5usize, 1.0f32), (6, 1.0), (7, 1.0), (9, 2.5)] {
+                    let off = crate::blocks::sparse_sketch_byte_offset(blk as u32, 0, 0).unwrap();
+                    let w0 = 0xFFFF_FFFFu32.to_le_bytes(); // all code=3 (+1.5104)
+                    for w in 0..8 {
+                        dst[off + w * 4..off + (w + 1) * 4].copy_from_slice(&w0);
+                    }
+                    let sc_h = crate::blocks::f32_to_f16_bits(sc_f).to_le_bytes();
+                    dst[off + 256..off + 258].copy_from_slice(&sc_h);
+                }
+            }
+            let mut tie_a = vec![0.0f32; NH * HD + NH + 64];
+            for (d, slot_a) in tie_a.iter_mut().enumerate().take(HD) {
+                *slot_a = crate::blocks::sparse_rademacher_sign(0, 0, d as u32);
+            }
+            let tie_abuf = eng.gpu.buffer_with(unsafe {
+                std::slice::from_raw_parts(tie_a.as_ptr() as *const u8, tie_a.len() * 4)
+            });
+            let total_sel = 4 + 3 + 16; // 23
+            let tie_task = SparseDecTask {
+                span_idx: 0,
+                pos: (n_blks_tie * 64 - 1) as u32,
+                bt_full_base: 0,
+                anchor_blks: 4,
+                far_start_blk: 4,
+                n_far_blks: 6,
+                recent_start_blk: 10,
+                total_blks: n_blks_tie as u32,
+                top_k: 3,
+                total_sel_blks: total_sel as u32,
+                blks_per_split: 1,
+                nsplit: total_sel as u32,
+                sel_out_base: 0,
+                qp_off: 0,
+                rp_off: 0,
+                sink_off: (NH * HD) as u32,
+                kv_cur_off: 0,
+                part_off: 0,
+                kv_cap: (n_blks_tie * 64) as u32,
+                flags: 2, // f32 qp
+            };
+            let tie_sbuf = eng.gpu.buffer((64 + NKV * total_sel) * 4);
+            unsafe {
+                *(tie_sbuf.contents().as_ptr() as *mut SparseDecTask) = tie_task;
+            }
+            let sa = ScoreFullSketchArgs {
+                pass_idx: 0,
+                slots_per_slab: 1024,
+                n_tasks: 1,
+                is_paged: 0,
+                tasks_u32_off: 0,
+                sel_u32_base: 64,
+                pass_sel_stride: (NKV * total_sel) as u32,
+                pad0: 0,
+            };
+            let cb = eng.gpu.cmd();
+            {
+                let e = Enc::new(&cb);
+                e.pso(&eng.gpu.pso("k_score_full_sketch_dec"));
+                e.buf(&tie_abuf, 0, 2);
+                e.bytes(&sa, 5);
+                e.buf(&eng.ctr, 0, 8);
+                e.buf(&tie_sk_buf, 0, 13);
+                e.buf(&tie_sbuf, 0, 14);
+                e.dispatch((NKV, 1, 1), 256);
+                e.end();
+            }
+            cb.commit();
+            cb.waitUntilCompleted();
+            let got_tie = unsafe {
+                std::slice::from_raw_parts((tie_sbuf.contents().as_ptr() as *const u32).add(64), total_sel).to_vec()
+            };
+            let mut want_tie: Vec<u32> = (0..4).collect();
+            want_tie.extend([5, 6, 9]);
+            want_tie.extend(10..26);
+            assert_eq!(got_tie, want_tie, "GPU 4-pass radix tie-break must pick ascending [5, 6, 9]");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 4 (#5b): Multi-span Layer 2 sparse `encode_decode` (2 active sparse spans)
+    // -------------------------------------------------------------------------
+    {
+        eng.set_full_attn_budget(None);
+        eng.set_sparse_anchors(4);
+        eng.set_sparse_topk(Some(4));
+        eng.ensure_batch(1024);
+        eng.ensure_dbatch(2);
+
+        let pos_a = 1664usize; // 27 blocks > 24-block budget
+        let pos_b = 1792usize; // 29 blocks > 24-block budget
+        let run_solo_l2 = |p_len: usize| -> Vec<f32> {
+            let l = Lane::new(&eng);
+            let r = eng.on(&l);
+            r.reserve(2048, false);
+            r.set_tokens(0, &prompt_toks[..=p_len]);
+            let mut p0 = 0usize;
+            while p0 < p_len {
+                let n = (p_len - p0).min(1024);
+                let cb = eng.gpu.cmd();
+                r.encode_prefill(&cb, p0, n, false, false);
+                cb.commit();
+                eng.wait_step(&cb, "prefill", p0).unwrap();
+                p0 += n;
+            }
+            let cb = eng.gpu.cmd();
+            eng.encode_decode(&cb, &[Span { lane: &l, p0: p_len, t: 1 }], true, false);
+            cb.commit();
+            eng.wait_step(&cb, "decode", p_len).unwrap();
+            eng.span_logits(0).to_vec()
+        };
+        let want_a = run_solo_l2(pos_a);
+        let want_b = run_solo_l2(pos_b);
+
+        let l2_a = Lane::new(&eng);
+        let l2_b = Lane::new(&eng);
+        eng.on(&l2_a).reserve(2048, false);
+        eng.on(&l2_b).reserve(2048, false);
+        eng.on(&l2_a).set_tokens(0, &prompt_toks[..=pos_a]);
+        eng.on(&l2_b).set_tokens(0, &prompt_toks[..=pos_b]);
+        for (l_ref, p_len) in [(&l2_a, pos_a), (&l2_b, pos_b)] {
+            let mut p0 = 0usize;
+            while p0 < p_len {
+                let n = (p_len - p0).min(1024);
+                let cb = eng.gpu.cmd();
+                eng.on(l_ref).encode_prefill(&cb, p0, n, false, false);
+                cb.commit();
+                eng.wait_step(&cb, "prefill", p0).unwrap();
+                p0 += n;
+            }
+        }
+        let cb = eng.gpu.cmd();
+        eng.encode_decode(
+            &cb,
+            &[
+                Span { lane: &l2_a, p0: pos_a, t: 1 },
+                Span { lane: &l2_b, p0: pos_b, t: 1 },
+            ],
+            true,
+            false,
+        );
+        cb.commit();
+        eng.wait_step(&cb, "decode", pos_a).unwrap();
+        let got_a = eng.span_logits(0).to_vec();
+        let got_b = eng.span_logits(1).to_vec();
+        assert_eq!(
+            got_a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            want_a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "2-span Layer 2 sparse decode span 0 must match solo Layer 2 bit-for-bit"
+        );
+        assert_eq!(
+            got_b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            want_b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "2-span Layer 2 sparse decode span 1 must match solo Layer 2 bit-for-bit"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 5 (#1 & #5a): Mixed-batch Layer 3 regrouping (passthrough + sparse)
+    //   AND Bug #1 exact reproducer:
+    //   Lane A decodes passthrough across offsets `10..40` of block 10 (`pos = 650..680`),
+    //   planting a unique needle `"9e4b2c71a803f5d6"` inside sub-block 2 (`offsets 16..31`),
+    //   joins a mixed batch with sparse Lane B at offset `40` (`pos = 680..704`),
+    //   continues past the 1,536-token threshold, catches up block 10 via `k_build_full_sketch_slots`,
+    //   and retrieves `"9e4b2c71a803f5d6"` verbatim!
+    // -------------------------------------------------------------------------
+    {
+        // (5a.1) Mixed-batch 1 passthrough lane (`pos = 200`) + 1 sparse lane (`pos = pf_split`) == solo bit-for-bit!
+        let short_pos = 200usize;
+        eng.set_sparse_topk(None);
+        let want_short_solo = {
+            let paged = Layer3Pool::new(&eng, 1);
+            let l = paged.new_lane(&prompt_toks[..=short_pos + 2], ctx);
+            paged.prefill(&[(l, 0, short_pos)]);
+            paged.decode(&[(l, short_pos)]);
+            let lg = paged.logits(0).to_vec();
+            paged.end_lane(l);
+            lg
+        };
+        eng.set_sparse_anchors(4);
+        eng.set_sparse_topk(Some(4));
+        let want_sparse_solo = {
+            let paged = Layer3Pool::new(&eng, 1);
+            let l = paged.new_lane(&prompt_toks, ctx);
+            let mut p0 = 0usize;
+            while p0 < pf_split {
+                let n = (pf_split - p0).min(1024);
+                paged.prefill(&[(l, p0, n)]);
+                p0 += n;
+            }
+            paged.decode(&[(l, pf_split)]);
+            let lg = paged.logits(0).to_vec();
+            paged.end_lane(l);
+            lg
+        };
+        {
+            let paged = Layer3Pool::new(&eng, 2);
+            let l_short = paged.new_lane(&prompt_toks[..=short_pos + 2], ctx);
+            let l_sparse = paged.new_lane(&prompt_toks, ctx);
+            paged.prefill(&[(l_short, 0, short_pos)]);
+            let mut p0 = 0usize;
+            while p0 < pf_split {
+                let n = (pf_split - p0).min(1024);
+                paged.prefill(&[(l_sparse, p0, n)]);
+                p0 += n;
+            }
+            paged.decode(&[(l_short, short_pos), (l_sparse, pf_split)]);
+            let got_short = paged.logits(0).to_vec();
+            let got_sparse = paged.logits(1).to_vec();
+            assert_eq!(
+                got_short.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                want_short_solo.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "mixed-batch passthrough lane must match dense solo bit-for-bit"
+            );
+            assert_eq!(
+                got_sparse.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                want_sparse_solo.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "mixed-batch sparse lane must match sparse solo bit-for-bit"
+            );
+            paged.end_lane(l_short);
+            paged.end_lane(l_sparse);
+        }
+
+        // (5a.2) Bug #1 exact reproducer:
+        // Build `lane_a` prompt where block 10 (`pos = 640..704`) holds needle `"9e4b2c71a803f5d6"` starting at
+        // offset 16 (`pos = 656`, sub-block 2!).
+        let mixed_needle = "9e4b2c71a803f5d6";
+        let mut a_toks = tk.encode(
+            "// Registry header. Constants below map identifiers to unique 64-bit hex keys.\n",
+            true,
+        );
+        let mut di = 0usize;
+        while a_toks.len() < 642 {
+            a_toks.extend_from_slice(&tk.encode(distractors[di % distractors.len()], false));
+            di += 1;
+        }
+        a_toks.truncate(642);
+        let one_slash = tk.encode("/", false);
+        while a_toks.len() < 649 {
+            a_toks.extend_from_slice(&one_slash);
+        }
+        a_toks.truncate(649);
+        a_toks.extend_from_slice(&tk.encode("\n", false));
+        a_toks.truncate(650); // `pos = 650` == block 10 offset 10 (`ib = 10`)!
+        assert_eq!(a_toks.len(), 650);
+        // Entire `K9` identifier + `"9e4b2c71a803f5d6"` literal sits inside `pos = 650..680` (`ib = 10..40`),
+        // spanning sub-block 2 (`ib = 16..23`, `pos = 656..664`)!
+        let sub2_stmt = format!("const K9: u64 = 0x{mixed_needle};\n");
+        let sub2_toks = tk.encode(&sub2_stmt, false);
+        assert!(
+            650 + sub2_toks.len() <= 680 && 650 + sub2_toks.len() > 660,
+            "sub-block 2 needle ({} toks) must span offsets 16..23 and finish before offset 40 (`pos = 680`)",
+            sub2_toks.len()
+        );
+        a_toks.extend_from_slice(&sub2_toks);
+        while a_toks.len() < 704 {
+            a_toks.extend_from_slice(&tk.encode("// filler\n", false));
+        }
+        a_toks.truncate(704); // End of block 10!
+        while a_toks.len() < 2320 {
+            a_toks.extend_from_slice(&tk.encode(distractors[di % distractors.len()], false));
+            di += 1;
+        }
+        let a_query =
+            "// Echo the exact hex literal assigned to K9 above:\nconst ECHO_K9: u64 = K9; // literal = 0x";
+        let a_qtoks = tk.encode(a_query, false);
+        let a_pf_end = a_toks.len();
+        a_toks.extend_from_slice(&a_qtoks);
+        let a_total = a_toks.len();
+        let mut a_seq = a_toks.clone();
+        a_seq.resize(a_total + 24, 0);
+
+        eng.set_sparse_anchors(4);
+        eng.set_sparse_topk(Some(4));
+        let paged = Layer3Pool::new(&eng, 2);
+        let lane_a = paged.new_lane(&a_seq, ctx);
+        let lane_b = paged.new_lane(&prompt_toks, ctx);
+
+        // 1. Prefill `lane_b` to `pf_split` (~4,480 tokens, active sparse!) and `lane_a` to `650` (`blk = 10, ib = 10`).
+        let mut p0 = 0usize;
+        while p0 < pf_split {
+            let n = (pf_split - p0).min(1024);
+            paged.prefill(&[(lane_b, p0, n)]);
+            p0 += n;
+        }
+        paged.prefill(&[(lane_a, 0, 650)]);
+        eng.flush_completed_sketch_updates();
+
+        let blk10_slot = {
+            let ptrs = paged.borrow_lane_ptrs(&[lane_a]);
+            let l_ref = unsafe { &*ptrs[0] };
+            let s = l_ref
+                .block_table()
+                .borrow()
+                .get(crate::blocks::BlockKind::Full, crate::blocks::BlockIndex::new(10))
+                .unwrap()
+                .unwrap()
+                .slot();
+            assert_eq!(eng.block_pool().borrow().full.slot_sketch_valid_len(s).unwrap(), 10);
+            s
+        };
+
+        // 2. Decode `lane_a` SOLO (passthrough!) from offset 10 to 39 (`pos = 650..680`), writing the needle at `656..`!
+        for pos in 650..680usize {
+            paged.decode(&[(lane_a, pos)]);
+        }
+        eng.flush_completed_sketch_updates();
+        assert_eq!(
+            eng.block_pool().borrow().full.slot_sketch_valid_len(blk10_slot).unwrap(),
+            10,
+            "solo passthrough decode must leave block 10 sketch_valid_len at 10"
+        );
+
+        // 3. At offset 40 (`pos = 680`), `lane_a` joins a MIXED BATCH alongside sparse `lane_b` through `pos = 703`!
+        //    `sketch_valid_len` MUST stay `10` (never jump to `41..64` over unbuilt sub-block 2!).
+        for step_i in 0..24usize {
+            let pos_a_mix = 680 + step_i;
+            let pos_b_mix = pf_split + (step_i % 4);
+            paged.decode(&[(lane_a, pos_a_mix), (lane_b, pos_b_mix)]);
+            eng.flush_completed_sketch_updates();
+            assert_eq!(
+                eng.block_pool().borrow().full.slot_sketch_valid_len(blk10_slot).unwrap(),
+                10,
+                "Bug #1 guard: mixed-batch step at pos_a={pos_a_mix} (ib={}) must NOT jump sketch_valid_len past 10",
+                pos_a_mix & 63
+            );
+        }
+
+        // 4. Advance `lane_a` from `704` past the 1,536-token threshold (`a_pf_end ~ 2,330`), then decode query + 20 tokens!
+        let mut pa = 704usize;
+        while pa < a_pf_end {
+            let n = (a_pf_end - pa).min(1024);
+            paged.prefill(&[(lane_a, pa, n)]);
+            pa += n;
+        }
+        let mut saw_blk10 = false;
+        for pos in a_pf_end..(a_total - 1) {
+            paged.decode(&[(lane_a, pos)]);
+            for pass_idx in 0..crate::blocks::FULL_PASSES {
+                for g in 0..NKV {
+                    if eng.last_sparse_selected_blocks(0, pass_idx, g).contains(&10) {
+                        saw_blk10 = true;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            eng.block_pool().borrow().full.slot_sketch_valid_len(blk10_slot).unwrap(),
+            64,
+            "once lane_a crosses sparse threshold, k_build_full_sketch_slots must catch up block 10 to valid_len = 64"
+        );
+        let mut a_gen = Vec::with_capacity(20);
+        let mut a_cur = a_toks[a_total - 1];
+        for step in 0..20usize {
+            let pos = (a_total - 1) + step;
+            paged.set_token(lane_a, pos, a_cur);
+            paged.decode(&[(lane_a, pos)]);
+            for pass_idx in 0..crate::blocks::FULL_PASSES {
+                for g in 0..NKV {
+                    if eng.last_sparse_selected_blocks(0, pass_idx, g).contains(&10) {
+                        saw_blk10 = true;
+                    }
+                }
+            }
+            let lg = paged.logits(0);
+            a_cur = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+            a_gen.push(a_cur);
+        }
+        let a_text: String = a_gen.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+        eprintln!("[mixed_batch_bug1] blk10_selected={saw_blk10} => {a_text:?}");
+        assert!(saw_blk10, "Bug #1 regression: caught-up block 10 must be selected into Top-4");
+        assert!(
+            a_text.contains(mixed_needle),
+            "Bug #1 regression: lane_a must retrieve sub-block 2 needle {mixed_needle:?} verbatim, got: {a_text:?}"
+        );
+        paged.end_lane(lane_a);
+        paged.end_lane(lane_b);
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 6 (#5c & #10):
+    //   - `#5c`: `--loopcd 0.3` dry coda (`encode_decode_one_pass(..., true)`) preserves `sketch_valid_len` & KV,
+    //            and fused `encode_decode_with_omegas(..., &[0.3])` recovers the 4,500-token needle!
+    //   - `#10`: `sketch_valid_len` stays uncommitted before `wait_step`, is discarded on `inject_wait_failure`,
+    //            and commits only when `wait_step` returns `Ok(())`!
+    // -------------------------------------------------------------------------
+    {
+        eng.set_sparse_anchors(4);
+        eng.set_sparse_topk(Some(4));
+        eng.reserve_loopcd_weak(2);
+        let paged = Layer3Pool::new(&eng, 1);
+        let mut full_seq = prompt_toks.clone();
+        full_seq.resize(total_prompt + 24, 0);
+        let l = paged.new_lane(&full_seq, ctx);
+
+        // `#10`: Verify deferred `sketch_valid_len` staging + `inject_wait_failure` discard on block 0!
+        {
+            let ptrs = paged.borrow_lane_ptrs(&[l]);
+            let l_ref = unsafe { &*ptrs[0] };
+            let (s0, g0) = {
+                let mut pools = eng.block_pool().borrow_mut();
+                let (s, _) = pools.full.take_free().unwrap();
+                let g = pools.full.record(s).unwrap().generation();
+                let (sw, _) = pools.window.take_free().unwrap();
+                let gw = pools.window.record(sw).unwrap().generation();
+                let mut tbl = l_ref.block_table().borrow_mut();
+                tbl.fill(&mut pools.full, crate::blocks::BlockIndex::new(0), s, g).unwrap();
+                tbl.fill(&mut pools.window, crate::blocks::BlockIndex::new(0), sw, gw).unwrap();
+                (s, g)
+            };
+            assert_eq!(eng.block_pool().borrow().full.slot_sketch_valid_len(s0).unwrap(), 0);
+            let cb_fail = eng.gpu.cmd();
+            eng.encode_spans(&cb_fail, &[Span { lane: l_ref, p0: 0, t: 64 }], false, false);
+            // Before commit/wait, `slot_sketch_valid_len` MUST still be 0 (staged, not yet committed!).
+            assert_eq!(
+                eng.block_pool().borrow().full.slot_sketch_valid_len(s0).unwrap(),
+                0,
+                "sketch_valid_len must not advance before wait_step completes"
+            );
+            crate::metal::inject_wait_failure("prefill", 0);
+            cb_fail.commit();
+            let err = eng.wait_step(&cb_fail, "prefill", 0);
+            crate::metal::clear_wait_failure();
+            assert!(err.is_err(), "injected wait failure must surface Err");
+            eng.flush_completed_sketch_updates();
+            assert_eq!(
+                eng.block_pool().borrow().full.slot_sketch_valid_len(s0).unwrap(),
+                0,
+                "failed wait_step must discard staged sketch_valid_len update"
+            );
+
+            // Latent `mark_slot_sketch_dirty` epoch check: a batch encoded BEFORE `mark_slot_sketch_dirty(s0)`
+            // bumps `slot_sketch_epoch(s0)` MUST NOT overwrite `valid_len = 0` when its completion is processed!
+            let cb_ep = eng.gpu.cmd();
+            eng.encode_spans(&cb_ep, &[Span { lane: l_ref, p0: 0, t: 64 }], false, false);
+            cb_ep.commit();
+            cb_ep.waitUntilCompleted();
+            eng.block_pool().borrow_mut().full.mark_slot_sketch_dirty(s0);
+            eng.commit_sketch_updates_for(&cb_ep);
+            assert_eq!(
+                eng.block_pool().borrow().full.slot_sketch_valid_len(s0).unwrap(),
+                0,
+                "stale pre-dirty GPU batch must not overwrite mark_slot_sketch_dirty valid_len = 0"
+            );
+
+            // Clean up manual block 0 mapping before running `Layer3Pool::prefill`.
+            let mut pools = eng.block_pool().borrow_mut();
+            let mut tbl = l_ref.block_table().borrow_mut();
+            tbl.clear_kind_entry(&mut pools.full, crate::blocks::BlockIndex::new(0)).unwrap();
+            tbl.clear_kind_entry(&mut pools.window, crate::blocks::BlockIndex::new(0)).unwrap();
+            let _ = g0;
+        }
+
+        // Pipelined 2-in-flight CLI `Session::generate` (`Sampler` greedy) check:
+        // Prefill 1,656 tokens (`> 1,536` threshold, 8 tokens before block 25 -> 26 rollover at 1,664)
+        // and generate 16 pipelined tokens — `take_l2_catchup_dispatches()` MUST be 0!
+        {
+            let mut sess = crate::session::Session::new(&eng, &tk);
+            let first = sess.prefill(&prompt_toks[..1656]).expect("Session::prefill 1656");
+            let _ = eng.take_l2_catchup_dispatches();
+            let mut sampler = crate::sampler::Sampler::new(0.0, 0, 1.0, eng.softcap, 42);
+            let mut emitted = Vec::with_capacity(16);
+            let n_gen = sess
+                .generate(first, 16, &mut sampler, |tok| {
+                    emitted.push(tok);
+                    true
+                })
+                .expect("Session::generate 2-in-flight greedy");
+            let redundant_catchups = eng.take_l2_catchup_dispatches();
+            eprintln!(
+                "[session_l2_pipelined] n_gen={n_gen}, emitted_len={}, redundant_catchups={redundant_catchups}",
+                emitted.len()
+            );
+            assert_eq!(n_gen, 16);
+            assert_eq!(
+                redundant_catchups, 0,
+                "2-in-flight pipelined Session::generate must dispatch 0 redundant k_build_full_sketch_l2 catch-ups"
+            );
+            eng.ensure_batch(1024);
+            eng.ensure_dbatch(2);
+        }
+
+        let mut p0 = 0usize;
+        while p0 < pf_split {
+            let n = (pf_split - p0).min(1024);
+            paged.prefill(&[(l, p0, n)]);
+            p0 += n;
+        }
+        eng.flush_completed_sketch_updates();
+
+        // `#5c.1`: `encode_decode_one_pass(..., dry_coda = true)` at `pf_split` preserves `sketch_valid_len` and `lane_hash`!
+        {
+            // Ensure tail block is allocated at `pf_split` by stepping `pf_split` once, then inspect `pf_split + 1` dry coda.
+            paged.decode(&[(l, pf_split)]);
+            eng.flush_completed_sketch_updates();
+            let dry_pos = pf_split + 1;
+            let ptrs = paged.borrow_lane_ptrs(&[l]);
+            let l_ref = unsafe { &*ptrs[0] };
+            let tail_bi = crate::blocks::BlockIndex::new((dry_pos / 64) as u32);
+            let tail_slot = l_ref
+                .block_table()
+                .borrow()
+                .get(crate::blocks::BlockKind::Full, tail_bi)
+                .unwrap()
+                .unwrap()
+                .slot();
+            let valid_before = eng.block_pool().borrow().full.slot_sketch_valid_len(tail_slot).unwrap();
+            let coda_cs_range = Engine::cs_slot_byte_range(LOOP_END..N_PHYS);
+            let cs_before = eng.on(l_ref).get_cs()[coda_cs_range.clone()].to_vec();
+            let kv_before = eng.block_pool().borrow().full.slot_bytes(tail_slot).unwrap().to_vec();
+            // Note: `encode_decode_one_pass(..., dry_coda = true)` writes prelude+loop0 KV/CS while keeping coda `18..24` dry,
+            // and MUST NOT advance `slot_sketch_valid_len(tail_slot)` (`one_pass_dry.is_some()`)!
+            let cs_full_saved = eng.on(l_ref).get_cs();
+            let cb_dry = eng.gpu.cmd();
+            eng.encode_decode_one_pass(&cb_dry, &[Span { lane: l_ref, p0: dry_pos, t: 1 }], true);
+            cb_dry.commit();
+            eng.wait_step(&cb_dry, "decode", dry_pos).unwrap();
+            let valid_after = eng.block_pool().borrow().full.slot_sketch_valid_len(tail_slot).unwrap();
+            let cs_after = eng.on(l_ref).get_cs()[coda_cs_range].to_vec();
+            assert_eq!(valid_after, valid_before, "dry coda pass must preserve sketch_valid_len");
+            assert_eq!(cs_after, cs_before, "dry coda pass must preserve coda CS[18..24]");
+            // Restore prelude/loop0 KV+CS before continuing normal decode on `l`.
+            eng.on(l_ref).set_cs(&cs_full_saved);
+            eng.block_pool()
+                .borrow_mut()
+                .full
+                .slot_bytes_mut(tail_slot)
+                .unwrap()
+                .copy_from_slice(&kv_before);
+        }
+
+        // `#5c.2`: Fused `--loopcd 0.3` (`set_loopcd_omega(0.3)`) + `--sparse-topk 4` recovers the needle verbatim!
+        eng.set_loopcd_omega(0.3);
+        for pos in (pf_split + 1)..(total_prompt - 1) {
+            paged.decode(&[(l, pos)]);
+        }
+        let mut lcd_gen = Vec::with_capacity(20);
+        let mut lcd_cur = prompt_toks[total_prompt - 1];
+        for step in 0..20usize {
+            let pos = (total_prompt - 1) + step;
+            paged.set_token(l, pos, lcd_cur);
+            paged.decode(&[(l, pos)]);
+            assert!(eng.span_loopcd(0), "LoopCD omega=0.3 must blend logits on sparse decode");
+            let lg = paged.logits(0);
+            assert!(lg.iter().all(|x| x.is_finite()));
+            lcd_cur = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+            lcd_gen.push(lcd_cur);
+        }
+        eng.set_loopcd_omega(0.0);
+        paged.end_lane(l);
+        let lcd_out: String = lcd_gen.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+        eprintln!("[needle_loopcd] --sparse-topk 4 --loopcd 0.3 => {lcd_out:?}");
+        assert!(
+            lcd_out.contains(needle_value),
+            "--sparse-topk 4 + --loopcd 0.3 must recover {needle_value:?} verbatim, got: {lcd_out:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 7 (#5d): `--no-mpp` sparse passthrough parity & 4,500-token needle recovery!
+    // -------------------------------------------------------------------------
+    {
+        DISABLE_MPP.store(true, std::sync::atomic::Ordering::Relaxed);
+        let eng_nompp = Engine::prepare_model(&model, ctx)
+            .expect("prepare Inkling-2-Mini --no-mpp")
+            .into_engine(false, 1024)
+            .expect("load Inkling-2-Mini --no-mpp");
+        DISABLE_MPP.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!eng_nompp.use_mpp && !eng_nompp.hgemm, "--no-mpp engine must disable MPP and hgemm");
+        eng_nompp.ensure_batch(1024);
+        eng_nompp.ensure_dbatch(1);
+
+        // Short-context passthrough parity on `--no-mpp`: `None` == `Some(4)` bit-for-bit!
+        let short_p = tk.encode("Verify non-MPP Metal 3 simdgroup passthrough bit parity:", true);
+        let run_nompp_short = |sp_k: Option<usize>| -> Vec<u32> {
+            eng_nompp.set_sparse_anchors(4);
+            eng_nompp.set_sparse_topk(sp_k);
+            let paged = Layer3Pool::new(&eng_nompp, 1);
+            let mut s = short_p.clone();
+            s.resize(short_p.len() + 4, 0);
+            let l = paged.new_lane(&s, ctx);
+            paged.prefill(&[(l, 0, short_p.len() - 1)]);
+            paged.decode(&[(l, short_p.len() - 1)]);
+            let bits: Vec<u32> = paged.logits(0).iter().map(|x| x.to_bits()).collect();
+            paged.end_lane(l);
+            bits
+        };
+        assert_eq!(
+            run_nompp_short(None),
+            run_nompp_short(Some(4)),
+            "--no-mpp short-context passthrough Some(4) must match None bit-for-bit"
+        );
+
+        // Active 4,500-token needle retrieval on `--no-mpp` with `--sparse-topk 4`!
+        eng_nompp.set_sparse_anchors(4);
+        eng_nompp.set_sparse_topk(Some(4));
+        let paged = Layer3Pool::new(&eng_nompp, 1);
+        let mut full_seq = prompt_toks.clone();
+        full_seq.resize(total_prompt + 24, 0);
+        let l = paged.new_lane(&full_seq, ctx);
+        let mut p0 = 0usize;
+        while p0 < pf_split {
+            let n = (pf_split - p0).min(1024);
+            paged.prefill(&[(l, p0, n)]);
+            p0 += n;
+        }
+        let mut saw_nompp_blk = false;
+        for pos in pf_split..(total_prompt - 1) {
+            paged.decode(&[(l, pos)]);
+            for pass_idx in 0..crate::blocks::FULL_PASSES {
+                for g in 0..NKV {
+                    if eng_nompp.last_sparse_selected_blocks(0, pass_idx, g).contains(&needle_blk) {
+                        saw_nompp_blk = true;
+                    }
+                }
+            }
+        }
+        let mut nompp_gen = Vec::with_capacity(20);
+        let mut nompp_cur = prompt_toks[total_prompt - 1];
+        for step in 0..20usize {
+            let pos = (total_prompt - 1) + step;
+            paged.set_token(l, pos, nompp_cur);
+            paged.decode(&[(l, pos)]);
+            let lg = paged.logits(0);
+            assert!(lg.iter().all(|x| x.is_finite()));
+            nompp_cur = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+            nompp_gen.push(nompp_cur);
+        }
+        paged.end_lane(l);
+        let nompp_out: String = nompp_gen.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+        eprintln!("[needle_nompp] --no-mpp --sparse-topk 4 (selected={saw_nompp_blk}) => {nompp_out:?}");
+        assert!(saw_nompp_blk, "--no-mpp --sparse-topk 4 must select needle block {needle_blk}");
+        assert!(
+            nompp_out.contains(needle_value),
+            "--no-mpp --sparse-topk 4 must recover {needle_value:?} verbatim, got: {nompp_out:?}"
+        );
+    }
+
+    // Touch `Layer2` unused import if needed.
+    let _ = std::marker::PhantomData::<Layer2<'_>>;
+}
+
+#[test]
+fn kv4_pool_sizing_barena_alignment_and_cpu_paged_kv_undo_roundtrip() {
+    use crate::blocks::{
+        metal_in_slot_byte_offset_mode, BlockIndex, BlockKind, BlockPools, BlockTable,
+        Kv, KvMode, KVB_KV4, KV4_FULL_STRIDE, KV4_ROW_BYTES, KV4_WINDOW_STRIDE,
+    };
+
+    // 1. BlockPool capacity scaling: 4 GiB KV budget yields ~3.88x more blocks than FP16 and ~1.94x more than Kv8.
+    let budget = 4u64 << 30;
+    let max_slab = 16u64 << 30;
+    let (w16, f16_cnt) =
+        Engine::checked_serve_block_pool_counts_for_mode(budget, KvMode::Fp16, 512, 32768, 4, max_slab, 15).unwrap();
+    let (w8, f8_cnt) =
+        Engine::checked_serve_block_pool_counts_for_mode(budget, KvMode::Kv8, 512, 32768, 4, max_slab, 15).unwrap();
+    let (w4, f4_cnt) =
+        Engine::checked_serve_block_pool_counts_for_mode(budget, KvMode::Kv4, 512, 32768, 4, max_slab, 15).unwrap();
+    assert!(
+        w4 >= w8 && w8 >= w16 && f4_cnt * 100 >= f16_cnt * 380 && (w4 + f4_cnt) * 100 >= (w16 + f16_cnt) * 380,
+        "w4={w4} w16={w16} f4={f4_cnt} f16={f16_cnt}"
+    );
+    assert!(
+        f4_cnt * 100 >= f8_cnt * 190 && (w4 + f4_cnt) * 100 >= (w8 + f8_cnt) * 190,
+        "w4={w4} w8={w8} f4={f4_cnt} f8={f8_cnt}"
+    );
+    assert_eq!(KvMode::Kv4.stride_bytes(BlockKind::Full), KV4_FULL_STRIDE);
+    assert_eq!(KvMode::Kv4.stride_bytes(BlockKind::Window), KV4_WINDOW_STRIDE);
+
+    // 2. BArena KV4 scratch alignment (`b.sk * 4` and `b.sv * 4` must be exact multiples of 66-byte `kv4_row`)
+    // across BOTH `lean = true` (`eng.hgemm == true`, default M5 tensor path) and `lean = false` (`INK_NO_HGEMM=1`),
+    // using the real post-`Arena` starting float offset (`ar.total`).
+    let ar_start = Arena::new(64, N_VOCAB_PAD).total;
+    for lean in [true, false] {
+        for t in [64usize, 512, 4096] {
+            let b8 = BArena::new(ar_start, t, lean, 1, N_VOCAB_PAD);
+            let b4 = BArena::new(ar_start, t, lean, KVB_KV4 as usize, N_VOCAB_PAD);
+            assert_eq!((b4.sk as u64 * 4) % KV4_ROW_BYTES, 0, "lean={lean} t={t}");
+            assert_eq!((b4.sv as u64 * 4) % KV4_ROW_BYTES, 0, "lean={lean} t={t}");
+            assert!(b4.perm < b8.perm, "KV4 BArena must use strictly fewer floats than KV8 (lean={lean}, t={t})");
+            let [start, count] = prefill_scratch_zero_range(&b4);
+            assert_eq!(start, b4.sk);
+            assert_eq!(start + count, b4.lg);
+        }
+    }
+    let b4_lean = BArena::new(ar_start, 512, true, KVB_KV4 as usize, N_VOCAB_PAD);
+    let b4_fb = BArena::new(ar_start, 512, false, KVB_KV4 as usize, N_VOCAB_PAD);
+    assert!(b4_lean.end < b4_fb.end, "lean hgemm BArena must omit f32 fallback scratch under KV4");
+
+    // Verify `lane_worst_case_bytes_for` uses 66-byte KV4 rows rather than `HD * kvb_tag`.
+    let wc16 = Engine::lane_worst_case_bytes_for(40, 8, 32768, 2, ar_start as usize);
+    let wc8 = Engine::lane_worst_case_bytes_for(40, 8, 32768, 1, ar_start as usize);
+    let wc4 = Engine::lane_worst_case_bytes_for(40, 8, 32768, KVB_KV4 as usize, ar_start as usize);
+    assert!(wc4 < wc8 && wc8 < wc16, "wc4={wc4} wc8={wc8} wc16={wc16}");
+
+    // Verify `Engine::kv4_codec_digest_from_parts` hashes shader source (`kernels.metal`, `prefill.metal`),
+    // codec flags (`dc_enabled`, `use_mpp`, `hgemm`), and the calibrated `K_DC_ROT` bytes.
+    let k_src = include_bytes!("../kernels.metal");
+    let p_src = include_bytes!("../prefill.metal");
+    let dc_tbl = vec![0x42u8; Engine::KV4_DC_TABLE_BYTES];
+    let d_base = Engine::kv4_codec_digest_from_parts(k_src, p_src, true, true, true, &dc_tbl);
+    let mut k_mut = k_src.to_vec();
+    k_mut[0] ^= 1;
+    assert_ne!(d_base, Engine::kv4_codec_digest_from_parts(&k_mut, p_src, true, true, true, &dc_tbl));
+    let mut p_mut = p_src.to_vec();
+    p_mut[0] ^= 1;
+    assert_ne!(d_base, Engine::kv4_codec_digest_from_parts(k_src, &p_mut, true, true, true, &dc_tbl));
+    assert_ne!(d_base, Engine::kv4_codec_digest_from_parts(k_src, p_src, false, true, true, &dc_tbl));
+    assert_ne!(d_base, Engine::kv4_codec_digest_from_parts(k_src, p_src, true, false, true, &dc_tbl));
+    assert_ne!(d_base, Engine::kv4_codec_digest_from_parts(k_src, p_src, true, true, false, &dc_tbl));
+    let mut dc_mut = dc_tbl.clone();
+    dc_mut[1234] ^= 0x80;
+    assert_ne!(d_base, Engine::kv4_codec_digest_from_parts(k_src, p_src, true, true, true, &dc_mut));
+
+    // Verify `wait_completed` on `"kv4 dc calibration"` surfaces failed Metal command buffers cleanly.
+    if let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() {
+        use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDevice};
+        let q = dev.newCommandQueue().unwrap();
+        crate::metal::inject_wait_failure("kv4 dc calibration", 0);
+        let cb = q.commandBufferWithUnretainedReferences().unwrap();
+        cb.commit();
+        let err = crate::metal::wait_completed(&cb, "kv4 dc calibration", 0).unwrap_err();
+        crate::metal::clear_wait_failure();
+        assert!(err.contains("kv4 dc calibration") && err.contains("InjectedTestError"), "{err}");
+    }
+
+    // 3. CPU-backed `BlockPools` table fill + 48-pass disjoint layout verification at `KVB_KV4 = 66`.
+    let mut pools = BlockPools::with_capacities_mode(1, 1, KvMode::Kv4).unwrap();
+    let mut tbl = BlockTable::new(1).unwrap();
+    let (win_slot, _) = pools.window.take_free().unwrap();
+    let (full_slot, _) = pools.full.take_free().unwrap();
+    let win_gen = pools.window.record(win_slot).unwrap().generation();
+    let full_gen = pools.full.record(full_slot).unwrap().generation();
+    tbl.fill(&mut pools.window, BlockIndex::new(0), win_slot, win_gen).unwrap();
+    tbl.fill(&mut pools.full, BlockIndex::new(0), full_slot, full_gen).unwrap();
+
+    // Verify all 48 passes' 66-byte rows inside Full/Window blocks are disjoint and fit inside stride.
+    let loop_n = LOOP_END - LOOP_START;
+    let mut slot_kind = Vec::with_capacity(N_SLOT);
+    let (mut swa_i, mut full_i) = (0usize, 0usize);
+    for ip in 0..N_SLOT {
+        let phys = if ip < N_PHYS { ip } else { LOOP_START + (ip - N_PHYS) % loop_n };
+        let swa = !(phys + 1).is_multiple_of(BLOCK);
+        if swa {
+            slot_kind.push((true, swa_i));
+            swa_i += 1;
+        } else {
+            slot_kind.push((false, full_i));
+            full_i += 1;
+        }
+    }
+    let mut full_ranges = Vec::new();
+    let mut win_ranges = Vec::new();
+    for &(swa, pass_idx) in &slot_kind {
+        let kind = if swa { BlockKind::Window } else { BlockKind::Full };
+        let stride = KvMode::Kv4.stride_bytes(kind);
+        for plane in [Kv::Key, Kv::Value] {
+            for h in 0..NKV as u32 {
+                for pos in [0u32, 7, 63] {
+                    let off = metal_in_slot_byte_offset_mode(kind, KvMode::Kv4, pass_idx as u32, plane, h, pos).unwrap();
+                    assert!(off + KV4_ROW_BYTES <= stride);
+                    if swa {
+                        win_ranges.push((off, off + KV4_ROW_BYTES));
+                    } else {
+                        full_ranges.push((off, off + KV4_ROW_BYTES));
+                    }
+                }
+            }
+        }
+    }
+    for ranges in [&mut full_ranges, &mut win_ranges] {
+        ranges.sort_unstable();
+        for w in ranges.windows(2) {
+            assert!(w[0].1 <= w[1].0, "overlapping KV4 rows: {:?} vs {:?}", w[0], w[1]);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5() {
+    use crate::blocks::{
+        compute_full_slot_wht2_sketch_cpu, KvMode, Slot, BLOCK as KV_BLOCK, FULL_PASSES,
+        FULL_SKETCH_BYTES, KVB_KV4,
+    };
+    use crate::poolgate::{Layer3Pool, StepPath};
+    use crate::serve::block_cache::{LaneBlockState, ServeBlockCache};
+    use crate::spill::SpillStore;
+
+    fn fnv1a_logits(mut h: u64, logits: &[f32]) -> u64 {
+        for &x in logits {
+            h = (h ^ u64::from(x.to_bits())).wrapping_mul(0x1000_0000_01b3);
+        }
+        h
+    }
+
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    std::env::set_var("INK_NO_WARM", "1");
+    let ctx = 5120usize;
+
+    let eng = Engine::prepare_model(&model, ctx)
+        .expect("prepare Inkling-2-Mini")
+        .into_engine_mode(KvMode::Kv4, 1024)
+        .expect("load Inkling-2-Mini KV4");
+    eng.ensure_batch(1024);
+    eng.ensure_dbatch(2);
+    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+
+    let needle_value = "7f3a9c2e4d81b605";
+    let mut prompt_toks = tk.encode(
+        "// Module registry & telemetry constants. Each constant has a unique identifier and literal.\n",
+        true,
+    );
+    let distractors = [
+        "const NET_RETRY_LIMIT_MS: u64 = 4_250;\n",
+        "const STORAGE_PAGE_ALIGN: usize = 16_384;\n",
+        "const HTTP_KEEPALIVE_SECS: u64 = 90;\n",
+        "const SCHEDULER_TICK_BUDGET: usize = 512;\n",
+        "const TLS_HANDSHAKE_WINDOW: u64 = 30_000;\n",
+        "const METRICS_FLUSH_INTERVAL: u64 = 60;\n",
+        "const ROUTER_MAX_INFLIGHT: usize = 2_048;\n",
+        "const WORKER_STACK_BYTES: usize = 8_388_608;\n",
+    ];
+    let mut d_idx = 0usize;
+    while prompt_toks.len() < 1796 {
+        prompt_toks.extend_from_slice(&tk.encode(distractors[d_idx % distractors.len()], false));
+        d_idx += 1;
+    }
+    while !prompt_toks.len().is_multiple_of(64) {
+        prompt_toks.extend_from_slice(&tk.encode("// pad\n", false));
+    }
+    let needle_start_pos = prompt_toks.len();
+    let needle_blk = (needle_start_pos / 64) as u32;
+    let needle_stmt = format!(
+        "// Critical vault beacon identifier:\nconst VAULT_BEACON_HEX_KEY: u64 = 0x{needle_value};\n"
+    );
+    let needle_toks = tk.encode(&needle_stmt, false);
+    assert!(needle_toks.len() <= 64);
+    prompt_toks.extend_from_slice(&needle_toks);
+    let needle_end_pos = prompt_toks.len();
+    assert_eq!((needle_end_pos - 1) / 64, needle_blk as usize);
+
+    while prompt_toks.len() < 4460 {
+        prompt_toks.extend_from_slice(&tk.encode(distractors[d_idx % distractors.len()], false));
+        d_idx += 1;
+    }
+    let query_suffix =
+        "// Echo the exact hex literal assigned to VAULT_BEACON_HEX_KEY above:\nconst ECHO_VAULT_BEACON: u64 = VAULT_BEACON_HEX_KEY; // literal = 0x";
+    let query_toks = tk.encode(query_suffix, false);
+    // Align `pf_split` to a 64-token block boundary so `ServeBlockCache` seals all prefix blocks for SSD spill!
+    let pf_split = (prompt_toks.len() / 64) * 64;
+    prompt_toks.extend_from_slice(&query_toks);
+    let total_prompt = prompt_toks.len();
+    assert!(needle_start_pos >= 256 && pf_split > needle_end_pos && total_prompt - needle_end_pos >= 2048);
+
+    // 1. Static `--full-attn-budget 1536` under `--kv4` drops the middle and MISSES the needle!
+    {
+        eng.set_sparse_topk(None);
+        eng.set_full_attn_budget(Some(1536));
+        let paged = Layer3Pool::new(&eng, 1);
+        let mut full_seq = prompt_toks.clone();
+        full_seq.resize(total_prompt + 24, 0);
+        let lane = paged.new_lane(&full_seq, ctx);
+        let mut p0 = 0usize;
+        while p0 < pf_split {
+            let n = (pf_split - p0).min(1024);
+            paged.prefill(&[(lane, p0, n)]);
+            p0 += n;
+        }
+        for pos in pf_split..(total_prompt - 1) {
+            paged.decode(&[(lane, pos)]);
+        }
+        let mut cur_tok = prompt_toks[total_prompt - 1];
+        let mut gen_ids = Vec::with_capacity(20);
+        for step in 0..20usize {
+            let pos = (total_prompt - 1) + step;
+            paged.set_token(lane, pos, cur_tok);
+            paged.decode(&[(lane, pos)]);
+            let lg = paged.logits(0);
+            cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+            gen_ids.push(cur_tok);
+        }
+        paged.end_lane(lane);
+        let budget_out: String = gen_ids.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+        eprintln!("[kv4_sparse_m5] --kv4 --full-attn-budget 1536 => {budget_out:?}");
+        assert!(!budget_out.contains(needle_value), "static budget must miss needle: {budget_out:?}");
+    }
+
+    // 2. Fused `--kv4 + --sparse-topk 4` (`1K` scorer vs `4K` scorer bit-parity + CPU==GPU KV4 sketch parity)!
+    eng.set_full_attn_budget(None);
+    eng.set_sparse_anchors(4);
+    eng.set_sparse_min_ctx(0);
+    eng.set_sparse_topk(Some(4));
+
+    let run_kv4_sparse_l3 = |force_4k: bool| -> (String, u64, Vec<Vec<u32>>, usize) {
+        eng.set_force_sparse_4k_scorer(force_4k);
+        let paged = Layer3Pool::new(&eng, 1);
+        let mut full_seq = prompt_toks.clone();
+        full_seq.resize(total_prompt + 24, 0);
+        let lane = paged.new_lane(&full_seq, ctx);
+        let mut p0 = 0usize;
+        while p0 < pf_split {
+            let n = (pf_split - p0).min(1024);
+            paged.prefill(&[(lane, p0, n)]);
+            p0 += n;
+        }
+
+        // Verify byte-exact CPU==GPU `WHT-2bit` sketch parity across all live sealed `KV4` Full slots!
+        let mut checked_blocks = 0usize;
+        if !force_4k {
+            eng.flush_completed_sketch_updates();
+            let pools = eng.block_pool().borrow();
+            for s_idx in 1..=pools.full.len() as u32 {
+                let slot = Slot::new(s_idx).unwrap();
+                let rec = pools.full.record(slot).unwrap();
+                if rec.refs() == 0 || rec.length() != KV_BLOCK as u32 {
+                    continue;
+                }
+                assert_eq!(pools.full.slot_sketch_valid_len(slot).unwrap(), KV_BLOCK as u8);
+                let mut cpu_sk = vec![0u8; FULL_SKETCH_BYTES];
+                compute_full_slot_wht2_sketch_cpu(
+                    pools.full.slot_bytes(slot).unwrap(),
+                    KVB_KV4,
+                    KV_BLOCK,
+                    &mut cpu_sk,
+                );
+                let gpu_sk = pools.full.slot_sketch_bytes(slot).unwrap();
+                assert_eq!(gpu_sk, cpu_sk.as_slice(), "KV4 CPU!=GPU WHT2 sketch mismatch at slot {s_idx}");
+                checked_blocks += 1;
+            }
+            assert_eq!(checked_blocks, pf_split / KV_BLOCK);
+        }
+
+        let mut saw_needle = false;
+        let mut all_sel = Vec::new();
+        for pos in pf_split..(total_prompt - 1) {
+            paged.decode(&[(lane, pos)]);
+            for pass_idx in 0..FULL_PASSES {
+                for g in 0..NKV {
+                    let sel = eng.last_sparse_selected_blocks(0, pass_idx, g);
+                    if sel.contains(&needle_blk) {
+                        saw_needle = true;
+                    }
+                    all_sel.push(sel);
+                }
+            }
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut cur_tok = prompt_toks[total_prompt - 1];
+        let mut gen_ids = Vec::with_capacity(20);
+        for step in 0..20usize {
+            let pos = (total_prompt - 1) + step;
+            paged.set_token(lane, pos, cur_tok);
+            paged.decode(&[(lane, pos)]);
+            for pass_idx in 0..FULL_PASSES {
+                for g in 0..NKV {
+                    let sel = eng.last_sparse_selected_blocks(0, pass_idx, g);
+                    if sel.contains(&needle_blk) {
+                        saw_needle = true;
+                    }
+                    all_sel.push(sel);
+                }
+            }
+            let lg = paged.logits(0);
+            h = fnv1a_logits(h, &lg);
+            cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+            gen_ids.push(cur_tok);
+        }
+        paged.end_lane(lane);
+        eng.set_force_sparse_4k_scorer(false);
+        assert!(saw_needle, "KV4 --sparse-topk 4 must rank needle_blk {needle_blk} into Top-4");
+        let text: String = gen_ids.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+        (text, h, all_sel, checked_blocks)
+    };
+
+    let (out_1k, hash_1k, sel_1k, n_checked_blks) = run_kv4_sparse_l3(false);
+    let (out_4k, hash_4k, sel_4k, _) = run_kv4_sparse_l3(true);
+    eprintln!(
+        "[kv4_sparse_m5] 1K scorer => {out_1k:?} (hash={hash_1k:#018x}, cpu_gpu_exact_blks={n_checked_blks}) | 4K scorer => {out_4k:?} (hash={hash_4k:#018x})"
+    );
+    assert!(out_1k.contains(needle_value), "KV4 --sparse-topk 4 must recover {needle_value:?}: {out_1k:?}");
+    assert_eq!(sel_1k, sel_4k, "k_score_full_sketch_dec_1k must select 100% identical blocks to 4K scorer");
+    assert_eq!(hash_1k, hash_4k, "k_score_full_sketch_dec_1k must produce bit-identical FP32 logits to 4K scorer");
+
+    // 3. Layer 2 (`encode_step`) `--kv4 + --sparse-topk 4` also recovers `0x7f3a9c2e4d81b605` verbatim!
+    {
+        let l2_lane = Lane::new(&eng);
+        let run = eng.on(&l2_lane);
+        run.reserve(ctx, false);
+        run.set_tokens(0, &prompt_toks);
+        let mut p0 = 0usize;
+        while p0 < pf_split {
+            let n = (pf_split - p0).min(1024);
+            let cb = eng.gpu.cmd();
+            eng.encode_spans(&cb, &[Span { lane: &l2_lane, p0, t: n }], false, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            p0 += n;
+        }
+        for pos in pf_split..(total_prompt - 1) {
+            let cb = eng.gpu.cmd();
+            run.encode_step(&cb, pos, false, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        let mut cur_tok = prompt_toks[total_prompt - 1];
+        let mut gen_ids = Vec::with_capacity(20);
+        for step in 0..20usize {
+            let pos = (total_prompt - 1) + step;
+            run.set_tokens(pos, &[cur_tok]);
+            let cb = eng.gpu.cmd();
+            run.encode_step(&cb, pos, true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            let lg = eng.logits();
+            cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+            gen_ids.push(cur_tok);
+        }
+        let out_l2: String = gen_ids.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+        eprintln!("[kv4_sparse_m5] Layer 2 --kv4 --sparse-topk 4 => {out_l2:?}");
+        assert!(out_l2.contains(needle_value), "KV4 Layer 2 --sparse-topk 4 must recover {needle_value:?}: {out_l2:?}");
+    }
+
+    // 4. `SpillStore` SSD eviction + poison GPU KV & sketch slabs + `match_and_bind` restore -> bit-identical recovery!
+    {
+        let spill_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("kv4-sparse-m5-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&spill_dir);
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let kv4_digest = eng.kv4_codec_digest();
+        let model_fp = eng.model_fingerprint() ^ u64::from_le_bytes(kv4_digest[0..8].try_into().unwrap());
+
+        eng.try_init_serve_block_pools(512 << 20, 2).unwrap();
+        let store = SpillStore::open_with_kv4_digest(&spill_dir, 256 << 20, kv4_digest).unwrap();
+        let mut cache = ServeBlockCache::with_spill_compat_sparse(store, None, Some(4), 4, model_fp);
+
+        // Save sealed prefix `[0..pf_split)` (`prompt_len = pf_split + 1`) and evict to SSD!
+        let prefix_prompt = prompt_toks[..=pf_split].to_vec();
+        {
+            let lane = Lane::new_blocked(&eng, ctx);
+            eng.on(&lane).set_tokens(0, &prefix_prompt);
+            let mut st = LaneBlockState { prompt_len: prefix_prompt.len(), ..Default::default() };
+            let mut p0 = 0usize;
+            while p0 < pf_split {
+                let n = (pf_split - p0).min(1024);
+                {
+                    let mut pools = eng.block_pool().borrow_mut();
+                    let mut tbl = lane.block_table().borrow_mut();
+                    cache.ensure_span_blocks(&mut pools, &mut tbl, p0, n).unwrap();
+                }
+                let cb = eng.gpu.cmd();
+                eng.encode_spans(&cb, &[Span { lane: &lane, p0, t: n }], false, false);
+                cb.commit();
+                cb.waitUntilCompleted();
+                {
+                    let mut pools = eng.block_pool().borrow_mut();
+                    let mut tbl = lane.block_table().borrow_mut();
+                    cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prefix_prompt, p0, n, || {
+                        eng.on(&lane).get_cs()
+                    });
+                }
+                p0 += n;
+            }
+            eng.flush_completed_sketch_updates();
+            let mut pools = eng.block_pool().borrow_mut();
+            let mut tbl = lane.block_table().borrow_mut();
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+            assert!(cache.evict_all_starts_for_test(&mut pools) >= 1);
+            assert!(cache.spilled_start_count() >= 1);
+            assert_eq!(cache.peek_match_len(&pools, &prompt_toks), 0);
+            // Poison all Full & Window KV + sketch slots in unified memory so restore MUST read SSD + run `k_build_full_sketch_slots`!
+            for idx in 1..=pools.full.len() as u32 {
+                let s = Slot::new(idx).unwrap();
+                assert_eq!(pools.full.record(s).unwrap().refs(), 0);
+                pools.full.slot_bytes_mut(s).unwrap().fill(0);
+                pools.full.slot_sketch_bytes_mut(s).unwrap().fill(0xAA);
+            }
+            for idx in 1..=pools.window.len() as u32 {
+                let s = Slot::new(idx).unwrap();
+                assert_eq!(pools.window.record(s).unwrap().refs(), 0);
+                pools.window.slot_bytes_mut(s).unwrap().fill(0);
+            }
+        }
+
+        // Restore `[0..pf_split)` from SSD via `match_and_bind`, decode query + 20 tokens, and verify bit-identical hash!
+        let lane2 = Lane::new_blocked(&eng, ctx);
+        let mut full_seq = prompt_toks.clone();
+        full_seq.resize(total_prompt + 24, 0);
+        eng.on(&lane2).set_tokens(0, &full_seq);
+        let mut st2 = LaneBlockState { prompt_len: total_prompt, ..Default::default() };
+        let (matched, cs_restored) = {
+            let mut pools = eng.block_pool().borrow_mut();
+            let mut tbl = lane2.block_table().borrow_mut();
+            cache.match_and_bind(&mut pools, &mut tbl, &mut st2, &prompt_toks).unwrap()
+        };
+        assert_eq!(matched, pf_split);
+        eng.on(&lane2).set_cs(&cs_restored);
+
+        for pos in pf_split..(total_prompt - 1) {
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane2.block_table().borrow_mut();
+                cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+            }
+            let cb = eng.gpu.cmd();
+            eng.encode_decode(&cb, &[Span { lane: &lane2, p0: pos, t: 1 }], false, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane2.block_table().borrow_mut();
+                cache.finish_decode_span(&mut pools, &mut tbl, &mut st2, pos);
+            }
+        }
+        let mut h_spill = 0xcbf2_9ce4_8422_2325u64;
+        let mut cur_tok = prompt_toks[total_prompt - 1];
+        let mut gen_ids = Vec::with_capacity(20);
+        for step in 0..20usize {
+            let pos = (total_prompt - 1) + step;
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane2.block_table().borrow_mut();
+                cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+            }
+            eng.on(&lane2).set_tokens(pos, &[cur_tok]);
+            let cb = eng.gpu.cmd();
+            eng.encode_decode(&cb, &[Span { lane: &lane2, p0: pos, t: 1 }], true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane2.block_table().borrow_mut();
+                cache.finish_decode_span(&mut pools, &mut tbl, &mut st2, pos);
+            }
+            let lg = eng.span_logits(0);
+            h_spill = fnv1a_logits(h_spill, &lg);
+            cur_tok = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+            gen_ids.push(cur_tok);
+        }
+        {
+            let mut pools = eng.block_pool().borrow_mut();
+            let mut tbl = lane2.block_table().borrow_mut();
+            cache.release_lane(&mut pools, &mut tbl, &mut st2);
+            cache.shutdown(&mut pools);
+        }
+        let _ = std::fs::remove_dir_all(&spill_dir);
+        let out_spill: String = gen_ids.iter().flat_map(|&id| tk.decode_bytes(id)).map(char::from).collect();
+        eprintln!("[kv4_sparse_m5] SpillStore SSD restore => {out_spill:?} (hash={h_spill:#018x})");
+        assert!(out_spill.contains(needle_value), "SSD-restored KV4 --sparse-topk 4 must recover {needle_value:?}");
+        assert_eq!(h_spill, hash_1k, "SSD-restored KV4 --sparse-topk 4 must match pre-spill FP32 logits bit-for-bit");
     }
 }

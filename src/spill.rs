@@ -69,6 +69,10 @@ const HEADER_PREFIX_LEN: usize = 48;
 /// Persistent start-point metadata manifest stored inside `--spill-dir`.
 pub const SPILL_INDEX_FILENAME: &str = "spill-index.bin";
 const SPILL_INDEX_TMP_PREFIX: &str = "spill-index.tmp.";
+const SPILL_INDEX_MAGIC: [u8; 8] = *b"INKYSPID";
+/// Directory mode and calibrated `K_DC_ROT` SHA-256 stamp created when `--spill-dir` is opened in `--kv4` mode.
+pub const SPILL_KV4_MARKER_FILENAME: &str = "kv4.mode";
+const SPILL_KV4_MARKER_TMP_PREFIX: &str = "kv4.mode.tmp.";
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -95,6 +99,32 @@ pub(super) fn run_test_spill_read_hook(dir: &Path, key: SpillKey) {
         .clone();
     if let Some(h) = hook {
         h(dir, key);
+    }
+}
+
+#[cfg(test)]
+type SpillRotateHook = dyn Fn(&Path) + Send + Sync + 'static;
+
+#[cfg(test)]
+fn spill_rotate_hook_slot() -> &'static std::sync::Mutex<Option<std::sync::Arc<SpillRotateHook>>> {
+    static HOOK: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<SpillRotateHook>>>> =
+        std::sync::OnceLock::new();
+    HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+pub fn set_test_spill_rotate_hook(hook: Option<std::sync::Arc<SpillRotateHook>>) {
+    *spill_rotate_hook_slot().lock().unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+#[cfg(test)]
+pub(super) fn run_test_spill_rotate_hook(dir: &Path) {
+    let hook = spill_rotate_hook_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(h) = hook {
+        h(dir);
     }
 }
 
@@ -360,7 +390,9 @@ pub struct ResidentSlot {
 pub enum SpillError {
     Io(io::Error),
     InvalidDir(String),
+    DirectoryLocked(PathBuf),
     InvalidKvb(u32),
+    ModeMismatch { expected: u32, found: u32 },
     Pool(String),
     InvalidLength { expected: usize, got: usize },
     PayloadTooLarge(usize),
@@ -371,7 +403,18 @@ impl fmt::Display for SpillError {
         match self {
             Self::Io(e) => write!(f, "spill I/O error: {e}"),
             Self::InvalidDir(s) => write!(f, "invalid spill directory: {s}"),
+            Self::DirectoryLocked(p) => {
+                write!(f, "invalid spill directory: {} is already in use", p.display())
+            }
             Self::InvalidKvb(kvb) => write!(f, "invalid kvb {kvb}: expected 1 (--kv8) or 2 (fp16)"),
+            Self::ModeMismatch { expected, found } if expected == found => write!(
+                f,
+                "spill directory KV4 codec / K_DC_ROT digest mismatch (kvb={expected})"
+            ),
+            Self::ModeMismatch { expected, found } => write!(
+                f,
+                "spill directory KV mode mismatch: expected kvb={expected}, found kvb={found}"
+            ),
             Self::Pool(s) => write!(f, "pool error: {s}"),
             Self::InvalidLength { expected, got } => {
                 write!(f, "payload length mismatch: expected {expected}, got {got}")

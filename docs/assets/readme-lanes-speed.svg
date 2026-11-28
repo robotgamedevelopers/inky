@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 500" width="920" height="500" role="img" aria-labelledby="chart-title chart-desc">
-  <title id="chart-title">Matched 20K-Context Throughput vs. Parallel Lanes — Apple M5 Max (128 GB)</title>
-  <desc id="chart-desc">Single-tenant warmed aggregate decode throughput at ~20,480 tokens per lane across 1 to 64 parallel lanes on Apple M5 Max (128 GB): inky (--kv8) scales from 75.6 tok/s at 1 lane to 430.8 tok/s (275%) at 64 lanes in 43.6 GiB GPU memory, compared to vanilla llama.cpp scaling from 47.4 tok/s to 156.7 tok/s (100%) in 77.8 GiB GPU memory (74.4 GiB RSS).</desc>
+  <title id="chart-title">Throughput vs. Parallel Lanes at 256K Context — Apple M5 Max (128 GB)</title>
+  <desc id="chart-desc">Single-tenant aggregate decode throughput at 262,000 tokens per disjoint lane on Apple M5 Max (128 GB): inky v2.0 (--kv4 --sparse-topk 128 --sparse-anchors 16) scales from 32.8 tok/s at 1 lane to 288.0 tok/s across 32 disjoint 256K lanes (2.18 GiB KV+sketch per lane; 38-lane capacity in default 84.6 GiB budget), 7.2x higher than inky v1.0 FP16's 7-lane 40.0 tok/s ceiling.</desc>
   <style>
     svg { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
     .frame { fill: #ffffff; stroke: #d0d7de; stroke-width: 1; }
@@ -11,26 +11,23 @@
     .tick { font-size: 11px; fill: #656d76; }
     .grid { stroke: #e1e4e8; stroke-width: 1; }
     .axis { stroke: #57606a; stroke-width: 1.25; }
-    .ref-100 { stroke: #94a3b8; stroke-width: 1.2; stroke-dasharray: 4 4; }
-    .ref-label { font-size: 10.5px; font-weight: 600; fill: #64748b; }
-    .inky-line { stroke: #10b981; fill: none; stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; }
+    .ref-100 { stroke: #10b981; stroke-width: 1.2; stroke-dasharray: 4 4; stroke-opacity: 0.7; }
+    .ref-label { font-size: 10.4px; font-weight: 600; fill: #059669; }
+    .pink-line { stroke: #ff1f8e; fill: none; stroke-width: 3.6; stroke-linecap: round; stroke-linejoin: round; }
+    .pink-dot { fill: #ff1f8e; stroke: #ffffff; stroke-width: 1.7; }
+    .pink-txt { font-size: 12.4px; font-weight: 700; fill: #d6006e; }
+    .pink-ldr { stroke: #ff1f8e; fill: none; stroke-width: 1.4; }
+    .inky-line { stroke: #10b981; fill: none; stroke-width: 3.0; stroke-linecap: round; stroke-linejoin: round; }
     .inky-dot { fill: #10b981; stroke: #ffffff; stroke-width: 1.6; }
     .inky-txt { font-size: 12.2px; font-weight: 700; fill: #059669; }
-    .inky-ldr { stroke: #10b981; fill: none; stroke-width: 1.3; }
-    .llama-line { stroke: #64748b; fill: none; stroke-width: 2.6; stroke-dasharray: 6 4; stroke-linecap: round; stroke-linejoin: round; }
-    .llama-dot { fill: #64748b; stroke: #ffffff; stroke-width: 1.5; }
-    .llama-txt { font-size: 12.2px; font-weight: 700; fill: #475569; }
-    .llama-ldr { stroke: #64748b; fill: none; stroke-width: 1.3; }
+    .inky-ldr { stroke: #10b981; fill: none; stroke-width: 1.3; stroke-dasharray: 4 3; }
     .sub-txt { font-size: 10.1px; fill: #656d76; }
-    .gain-arrow { stroke: #059669; stroke-width: 1.6; fill: none; }
-    .gain-head { fill: #059669; }
-    .gain-box { fill: #ecfdf5; stroke: #10b981; stroke-width: 1.2; }
-    .gain-title { font-size: 11.5px; font-weight: 700; fill: #047857; }
-    .gain-sub { font-size: 10px; font-weight: 500; fill: #065f46; }
-    .one-box { fill: #ffffff; stroke: #d0d7de; stroke-width: 1; }
-    .one-ldr { stroke: #059669; stroke-width: 1.15; fill: none; }
-    .one-txt { font-size: 10.5px; font-weight: 600; fill: #059669; }
-    .foot { font-size: 10.5px; fill: #656d76; }
+    .gain-arrow { stroke: #ff1f8e; stroke-width: 1.7; fill: none; }
+    .gain-head { fill: #ff1f8e; }
+    .gain-box { fill: #fff0f7; stroke: #ff1f8e; stroke-width: 1.3; }
+    .gain-title { font-size: 11.8px; font-weight: 700; fill: #be185d; }
+    .gain-sub { font-size: 10.0px; font-weight: 500; fill: #831843; }
+    .foot { font-size: 10.3px; fill: #656d76; }
     @media (prefers-color-scheme: dark) {
       .frame { fill: #0d1117; stroke: #30363d; }
       .plot-bg { fill: #161b22; stroke: #30363d; }
@@ -40,94 +37,89 @@
       .tick { fill: #8b949e; }
       .grid { stroke: #21262d; }
       .axis { stroke: #8b949e; }
-      .ref-100 { stroke: #6e7681; }
-      .ref-label { fill: #8b949e; }
+      .ref-100 { stroke: #34d399; }
+      .ref-label { fill: #34d399; }
+      .pink-line { stroke: #ff2d95; }
+      .pink-dot { fill: #ff2d95; stroke: #0d1117; }
+      .pink-txt { fill: #ff5ca8; }
+      .pink-ldr { stroke: #ff2d95; }
       .inky-line { stroke: #34d399; }
       .inky-dot { fill: #34d399; stroke: #0d1117; }
       .inky-txt { fill: #34d399; }
       .inky-ldr { stroke: #34d399; }
-      .llama-line { stroke: #94a3b8; }
-      .llama-dot { fill: #94a3b8; stroke: #0d1117; }
-      .llama-txt { fill: #cbd5e1; }
-      .llama-ldr { stroke: #94a3b8; }
       .sub-txt { fill: #8b949e; }
-      .gain-arrow { stroke: #34d399; }
-      .gain-head { fill: #34d399; }
-      .gain-box { fill: #0f2922; stroke: #34d399; }
-      .gain-title { fill: #6ee7b7; }
-      .gain-sub { fill: #a7f3d0; }
-      .one-box { fill: #0d1117; stroke: #30363d; }
-      .one-ldr { stroke: #34d399; }
-      .one-txt { fill: #34d399; }
+      .gain-arrow { stroke: #ff2d95; }
+      .gain-head { fill: #ff2d95; }
+      .gain-box { fill: #291021; stroke: #ff2d95; }
+      .gain-title { fill: #ff7ab8; }
+      .gain-sub { fill: #fbcfe8; }
       .foot { fill: #8b949e; }
     }
   </style>
   <rect x="0.5" y="0.5" width="919" height="499" rx="10" class="frame"/>
-  <text x="24" y="32" class="title">Throughput vs. Parallel Lanes at 20K Context — Apple M5 Max (128 GB)</text>
-  <text x="24" y="53" class="subtitle">Inkling-2-Mini-Q4_K_M.gguf · Matched ~20,480 tokens per lane/slot (157 tok/s = 100% of 64-slot llama.cpp)</text>
-  <rect x="72.0" y="82.0" width="540.0" height="308.0" rx="4" class="plot-bg"/>
+  <text x="24" y="32" class="title">Throughput vs. Parallel Lanes at 256K Context — Apple M5 Max (128 GB)</text>
+  <text x="24" y="53" class="subtitle">Inkling-2-Mini-Q4_K_M.gguf · 262,000 tokens per disjoint lane · inky v2.0 (--kv4 + --sparse-topk 128) vs. inky v1.0</text>
+  <rect x="72.0" y="84.0" width="510.0" height="306.0" rx="4" class="plot-bg"/>
   <text x="62.0" y="394.0" text-anchor="end" class="tick">0</text>
-  <line x1="72.0" y1="328.4" x2="612.0" y2="328.4" class="grid"/>
-  <text x="62.0" y="332.4" text-anchor="end" class="tick">100</text>
-  <line x1="72.0" y1="266.8" x2="612.0" y2="266.8" class="grid"/>
-  <text x="62.0" y="270.8" text-anchor="end" class="tick">200</text>
-  <line x1="72.0" y1="205.2" x2="612.0" y2="205.2" class="grid"/>
-  <text x="62.0" y="209.2" text-anchor="end" class="tick">300</text>
-  <line x1="72.0" y1="143.6" x2="612.0" y2="143.6" class="grid"/>
-  <text x="62.0" y="147.6" text-anchor="end" class="tick">400</text>
-  <text x="62.0" y="86.0" text-anchor="end" class="tick">500</text>
+  <line x1="72.0" y1="346.3" x2="582.0" y2="346.3" class="grid"/>
+  <text x="62.0" y="350.3" text-anchor="end" class="tick">50</text>
+  <line x1="72.0" y1="302.6" x2="582.0" y2="302.6" class="grid"/>
+  <text x="62.0" y="306.6" text-anchor="end" class="tick">100</text>
+  <line x1="72.0" y1="258.9" x2="582.0" y2="258.9" class="grid"/>
+  <text x="62.0" y="262.9" text-anchor="end" class="tick">150</text>
+  <line x1="72.0" y1="215.1" x2="582.0" y2="215.1" class="grid"/>
+  <text x="62.0" y="219.1" text-anchor="end" class="tick">200</text>
+  <line x1="72.0" y1="171.4" x2="582.0" y2="171.4" class="grid"/>
+  <text x="62.0" y="175.4" text-anchor="end" class="tick">250</text>
+  <line x1="72.0" y1="127.7" x2="582.0" y2="127.7" class="grid"/>
+  <text x="62.0" y="131.7" text-anchor="end" class="tick">300</text>
+  <text x="62.0" y="88.0" text-anchor="end" class="tick">350</text>
   <line x1="72.0" y1="390.0" x2="72.0" y2="395.0" class="axis"/>
-  <text x="72.0" y="414" text-anchor="middle" class="tick">1</text>
-  <line x1="97.7" y1="82.0" x2="97.7" y2="390.0" class="grid"/>
-  <line x1="97.7" y1="390.0" x2="97.7" y2="395.0" class="axis"/>
-  <text x="97.7" y="414" text-anchor="middle" class="tick">4</text>
-  <line x1="132.0" y1="82.0" x2="132.0" y2="390.0" class="grid"/>
-  <line x1="132.0" y1="390.0" x2="132.0" y2="395.0" class="axis"/>
-  <text x="132.0" y="414" text-anchor="middle" class="tick">8</text>
-  <line x1="200.6" y1="82.0" x2="200.6" y2="390.0" class="grid"/>
-  <line x1="200.6" y1="390.0" x2="200.6" y2="395.0" class="axis"/>
-  <text x="200.6" y="414" text-anchor="middle" class="tick">16</text>
-  <line x1="337.7" y1="82.0" x2="337.7" y2="390.0" class="grid"/>
-  <line x1="337.7" y1="390.0" x2="337.7" y2="395.0" class="axis"/>
-  <text x="337.7" y="414" text-anchor="middle" class="tick">32</text>
-  <line x1="612.0" y1="390.0" x2="612.0" y2="395.0" class="axis"/>
-  <text x="612.0" y="414" text-anchor="middle" class="tick">64</text>
-  <line x1="72.0" y1="82.0" x2="72.0" y2="390.0" class="axis"/>
-  <line x1="72.0" y1="390.0" x2="612.0" y2="390.0" class="axis"/>
-  <text x="342.0" y="444" text-anchor="middle" class="axis-label">Parallel Lanes (20,480 tokens context per lane)</text>
-  <text x="20" y="236.0" text-anchor="middle" transform="rotate(-90 20 236.0)" class="axis-label">Aggregate Decode Speed (tok/s)</text>
-  <line x1="72.0" y1="293.5" x2="612.0" y2="293.5" class="ref-100"/>
-  <text x="598.0" y="285.5" text-anchor="end" class="ref-label">100% = 157 tok/s (64-slot llama.cpp)</text>
-  <polyline points="72.0,360.8 97.7,333.6 132.0,319.7 200.6,311.8 337.7,303.6 612.0,293.5" class="llama-line"/>
-  <polyline points="72.0,343.4 97.7,324.3 132.0,288.8 200.6,244.4 337.7,187.8 612.0,124.6" class="inky-line"/>
-  <line x1="612.0" y1="137.1" x2="612.0" y2="281.0" class="gain-arrow"/>
-  <polygon points="612.0,133.1 607.8,140.6 616.2,140.6" class="gain-head"/>
-  <polygon points="612.0,285.0 607.8,277.5 616.2,277.5" class="gain-head"/>
-  <line x1="598.0" y1="209.1" x2="612.0" y2="209.1" class="gain-arrow"/>
-  <rect x="394.0" y="190.1" width="204.0" height="38.0" rx="6" class="gain-box"/>
-  <text x="496.0" y="206.1" text-anchor="middle" class="gain-title">2.75× faster (431 vs. 157 tok/s)</text>
-  <text x="496.0" y="220.6" text-anchor="middle" class="gain-sub">34.2 GiB less GPU memory @ 64 × 20K</text>
-  <polyline points="77.5,343.4 82.5,343.4 82.5,360.8 77.5,360.8" class="one-ldr"/>
-  <polyline points="82.5,352.1 94.0,373.5 102.0,373.5" class="one-ldr"/>
-  <rect x="102.0" y="362.5" width="174" height="21" rx="4" class="one-box"/>
-  <text x="189.0" y="376.5" text-anchor="middle" class="one-txt">1 lane: 1.6× (76 vs. 47 tok/s)</text>
-  <circle cx="72.0" cy="360.8" r="4.0" class="llama-dot"/>
-  <circle cx="97.7" cy="333.6" r="4.0" class="llama-dot"/>
-  <circle cx="132.0" cy="319.7" r="4.0" class="llama-dot"/>
-  <circle cx="200.6" cy="311.8" r="4.0" class="llama-dot"/>
-  <circle cx="337.7" cy="303.6" r="4.0" class="llama-dot"/>
-  <circle cx="612.0" cy="293.5" r="4.0" class="llama-dot"/>
-  <circle cx="72.0" cy="343.4" r="4.6" class="inky-dot"/>
-  <circle cx="97.7" cy="324.3" r="4.6" class="inky-dot"/>
-  <circle cx="132.0" cy="288.8" r="4.6" class="inky-dot"/>
-  <circle cx="200.6" cy="244.4" r="4.6" class="inky-dot"/>
-  <circle cx="337.7" cy="187.8" r="4.6" class="inky-dot"/>
-  <circle cx="612.0" cy="124.6" r="4.6" class="inky-dot"/>
-  <line x1="619.0" y1="124.6" x2="629.0" y2="124.6" class="inky-ldr"/>
-  <text x="634.0" y="125.6" class="inky-txt">inky (--kv8): 431 tok/s (275%)</text>
-  <text x="634.0" y="141.6" class="sub-txt">43.6 GiB GPU memory @ 64 × 20K lanes</text>
-  <line x1="619.0" y1="293.5" x2="629.0" y2="293.5" class="llama-ldr"/>
-  <text x="634.0" y="294.5" class="llama-txt">llama.cpp: 157 tok/s (100%)</text>
-  <text x="634.0" y="310.5" class="sub-txt">77.8 GiB GPU / 74.4 GiB RSS @ 64 × 20K</text>
-  <text x="24" y="478" class="foot">Single-tenant warmed measurements on Apple M5 Max MacBook Pro (128 GB) · 1L solo encode_step, 4–64L batched · Click for full tables</text>
+  <text x="72.0" y="413.0" text-anchor="middle" class="tick">1</text>
+  <line x1="121.4" y1="84.0" x2="121.4" y2="390.0" class="grid"/>
+  <line x1="121.4" y1="390.0" x2="121.4" y2="395.0" class="axis"/>
+  <text x="121.4" y="413.0" text-anchor="middle" class="tick">4</text>
+  <line x1="187.2" y1="84.0" x2="187.2" y2="390.0" class="grid"/>
+  <line x1="187.2" y1="390.0" x2="187.2" y2="395.0" class="axis"/>
+  <text x="187.2" y="413.0" text-anchor="middle" class="tick">8</text>
+  <line x1="318.8" y1="84.0" x2="318.8" y2="390.0" class="grid"/>
+  <line x1="318.8" y1="390.0" x2="318.8" y2="395.0" class="axis"/>
+  <text x="318.8" y="413.0" text-anchor="middle" class="tick">16</text>
+  <line x1="582.0" y1="390.0" x2="582.0" y2="395.0" class="axis"/>
+  <text x="582.0" y="413.0" text-anchor="middle" class="tick">32</text>
+  <line x1="72.0" y1="84.0" x2="72.0" y2="390.0" class="axis"/>
+  <line x1="72.0" y1="390.0" x2="582.0" y2="390.0" class="axis"/>
+  <text x="327.0" y="444" text-anchor="middle" class="axis-label">Parallel Disjoint Lanes (262,000 tokens context per lane = up to 8.4M live KV tokens in RAM)</text>
+  <text x="20" y="237.0" text-anchor="middle" transform="rotate(-90 20 237.0)" class="axis-label">Aggregate Decode Speed (tok/s)</text>
+
+  <line x1="72.0" y1="355.0" x2="582.0" y2="355.0" class="ref-100"/>
+  <text x="572.0" y="348.0" text-anchor="end" class="ref-label">v1.0 ceiling = 40.0 tok/s (max 7 lanes fit in RAM)</text>
+
+  <polyline points="72.0,371.6 170.7,355.0" class="inky-line"/>
+  <polyline points="72.0,361.3 121.4,315.0 187.2,267.9 318.8,215.1 582.0,138.2" class="pink-line"/>
+  <circle cx="72.0" cy="371.6" r="4.4" class="inky-dot"/>
+  <circle cx="170.7" cy="355.0" r="4.4" class="inky-dot"/>
+  <circle cx="72.0" cy="361.3" r="5.0" class="pink-dot"/>
+  <circle cx="121.4" cy="315.0" r="5.0" class="pink-dot"/>
+  <circle cx="187.2" cy="267.9" r="5.0" class="pink-dot"/>
+  <circle cx="318.8" cy="215.1" r="5.0" class="pink-dot"/>
+  <circle cx="582.0" cy="138.2" r="5.0" class="pink-dot"/>
+
+  <line x1="582.0" y1="150.2" x2="582.0" y2="343.0" class="gain-arrow"/>
+  <polygon points="582.0,146.2 577.8,153.7 586.2,153.7" class="gain-head"/>
+  <polygon points="582.0,347.0 577.8,339.5 586.2,339.5" class="gain-head"/>
+  <rect x="314.0" y="212.0" width="248.0" height="42.0" rx="6" class="gain-box"/>
+  <text x="438.0" y="229.5" text-anchor="middle" class="gain-title">7.2× higher ceiling (288 vs. 40 tok/s)</text>
+  <text x="438.0" y="244.5" text-anchor="middle" class="gain-sub">32 disjoint 256K lanes measured · 2.18 GiB KV/lane</text>
+
+  <line x1="588.0" y1="138.2" x2="600.0" y2="138.2" class="pink-ldr"/>
+  <text x="605.0" y="139.2" class="pink-txt">inky v2.0: 288.0 tok/s (720%)</text>
+  <text x="605.0" y="154.2" class="sub-txt">32 × 256K measured (38-lane RAM capacity est.)</text>
+  <text x="605.0" y="168.2" class="sub-txt">--kv4 + --sparse-topk 128 (452 tok/s @ 64 × 128K)</text>
+
+  <line x1="176.7" y1="355.0" x2="600.0" y2="355.0" class="inky-ldr"/>
+  <text x="605.0" y="356.0" class="inky-txt">inky v1.0 (FP16): 40.0 tok/s (100%)</text>
+  <text x="605.0" y="371.0" class="sub-txt">Max 7 × 256K lanes fit (8.2 GiB KV/lane)</text>
+
+  <text x="24" y="478" class="foot">Single-tenant measurements on Apple M5 Max MacBook Pro (128 GB, default 107.5 GiB wired limit) · Commit 3b56dcce · Click for full tables</text>
 </svg>

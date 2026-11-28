@@ -81,8 +81,13 @@ fn one_process_owns_the_spill_directory_until_drop() {
     const CHILD_DIR: &str = "INKY_TEST_CONTENDED_SPILL_DIR";
     if let Some(dir) = std::env::var_os(CHILD_DIR) {
         // A second opener must fail before a zero-byte budget can evict the writer's blocks.
-        let result = SpillStore::open(dir, 0);
-        assert!(matches!(result, Err(SpillError::InvalidDir(ref reason)) if reason.contains("already in use")));
+        let result = SpillStore::open(&dir, 0);
+        match result {
+            Err(e @ SpillError::DirectoryLocked(_)) => {
+                assert!(e.to_string().contains("already in use"), "{e}");
+            }
+            other => panic!("expected Err(SpillError::DirectoryLocked), got {}", other.err().map(|e| e.to_string()).unwrap_or_else(|| "Ok".into())),
+        }
         return;
     }
 
@@ -1208,4 +1213,375 @@ fn evict_one_lru_cold_releases_io_pin_when_pool_returns_error() {
     mgr.pool_mut().fail_read = false;
     assert_eq!(mgr.evict_one_lru_cold(SpillBlockKind::Full).unwrap(), key);
     assert_eq!(mgr.blocks.get(&key).unwrap().io_pins, 0);
+}
+
+#[test]
+fn kv4_spill_directory_refuses_mismatched_modes_and_dc_table_digests_cleanly() {
+    use crate::blocks::{KvMode, KV4_FULL_STRIDE, KVB_KV4};
+
+    let scratch = ScratchTestDir::new("kv4-spill-mode-mismatch");
+    let kv4_dir = scratch.path().join("spill-kv4");
+
+    // Simulate SHA-256 over the 98,304-byte calibrated K_DC_ROT table + codec flags.
+    let mut h_default = Sha256::new();
+    h_default.update(b"inky-kv4-codec-v1\0");
+    h_default.update(&[1u8, 1u8, 1u8]);
+    h_default.update(&vec![0x3cu8; 98_304]);
+    let dc_digest_default = h_default.finalize();
+
+    let mut h_no_dc = Sha256::new();
+    h_no_dc.update(b"inky-kv4-codec-v1\0");
+    h_no_dc.update(&[0u8, 1u8, 1u8]);
+    h_no_dc.update(&vec![0x00u8; 98_304]);
+    let dc_digest_no_dc = h_no_dc.finalize();
+
+    // 1. Initialize a --kv4 spill directory stamped with `dc_digest_default`, write a KV4 block + exact 3.66 MiB FP32 cs state.
+    let k_full = SpillKey::full(42);
+    let k_cs = SpillKey::full(43);
+    let kv4_payload = deterministic_kv(k_full, KV4_FULL_STRIDE as usize);
+    let cs_f32 = deterministic_state(k_cs, 3_833_856);
+    {
+        let mut store =
+            SpillStore::open_with_kv4_digest(&kv4_dir, 64 * 1024 * 1024, dc_digest_default).unwrap();
+        assert_eq!(store.kvb(), KVB_KV4);
+        store.write_block(k_full, 1, &kv4_payload, None, &HashSet::new()).unwrap();
+        store.write_block(k_cs, 1, &[], Some(&cs_f32), &HashSet::new()).unwrap();
+    }
+
+    // 2. Attempting to open the --kv4 spill directory as FP16, --kv8, OR --kv4 with a mismatched
+    //    `K_DC_ROT` digest (e.g. `INK_NO_KV4_DC=1` or `--no-mpp`) MUST fail closed at open time
+    //    without unlinking or corrupting existing --kv4 blocks.
+    assert!(matches!(
+        SpillStore::open_with_kvb(&kv4_dir, 64 * 1024 * 1024, 2),
+        Err(SpillError::ModeMismatch { expected: 2, found }) if found == KVB_KV4
+    ));
+    assert!(matches!(
+        SpillStore::open_with_kvb(&kv4_dir, 64 * 1024 * 1024, 1),
+        Err(SpillError::ModeMismatch { expected: 1, found }) if found == KVB_KV4
+    ));
+    assert!(matches!(
+        SpillStore::open_with_mode(&kv4_dir, 64 * 1024 * 1024, KvMode::Fp16),
+        Err(SpillError::ModeMismatch { expected: 2, found }) if found == KVB_KV4
+    ));
+    assert!(matches!(
+        SpillStore::open_with_mode(&kv4_dir, 64 * 1024 * 1024, KvMode::Kv8),
+        Err(SpillError::ModeMismatch { expected: 1, found }) if found == KVB_KV4
+    ));
+    let Err(mismatch_err) =
+        SpillStore::open_with_kv4_digest(&kv4_dir, 64 * 1024 * 1024, dc_digest_no_dc)
+    else {
+        panic!("expected KV4 K_DC_ROT ModeMismatch");
+    };
+    assert!(
+        matches!(mismatch_err, SpillError::ModeMismatch { expected, found } if expected == KVB_KV4 && found == KVB_KV4),
+        "expected KV4 K_DC_ROT ModeMismatch, got {mismatch_err:?}"
+    );
+    assert!(mismatch_err.to_string().contains("K_DC_ROT digest mismatch"), "{mismatch_err}");
+
+    // Also test deferred two-step verification (used by `inky serve` after `calibrate_kv4_dc_mean()`).
+    {
+        let mut store = SpillStore::open_with_mode(&kv4_dir, 64 * 1024 * 1024, KvMode::Kv4).unwrap();
+        assert!(matches!(
+            store.verify_or_stamp_kv4_digest(dc_digest_no_dc),
+            Err(SpillError::ModeMismatch { expected, found }) if expected == KVB_KV4 && found == KVB_KV4
+        ));
+    }
+
+    // 3. Reopening with the matching `dc_digest_default` succeeds and verifies both KV4 block and exact 3.66 MiB FP32 cs intact.
+    {
+        let mut store =
+            SpillStore::open_with_kv4_digest(&kv4_dir, 64 * 1024 * 1024, dc_digest_default).unwrap();
+        match store.read_block(k_full, Some(KV4_FULL_STRIDE as usize)) {
+            ReadOutcome::Hit(blk) => assert_eq!(blk.kv_bytes, kv4_payload),
+            other => panic!("expected KV4 block hit, got {other:?}"),
+        }
+        match store.read_block(k_cs, Some(0)) {
+            ReadOutcome::Hit(blk) => assert_eq!(blk.recurrent_state.as_deref(), Some(cs_f32.as_slice())),
+            other => panic!("expected KV4 cs hit, got {other:?}"),
+        }
+    }
+
+    // 4. Conversely, opening an existing FP16 or --kv8 spill directory with --kv4 is also refused cleanly.
+    let fp16_dir = scratch.path().join("spill-fp16");
+    {
+        let mut fp16_store = SpillStore::open_with_mode(&fp16_dir, 64 * 1024 * 1024, KvMode::Fp16).unwrap();
+        fp16_store.write_block(k_full, 1, &deterministic_kv(k_full, 4096), None, &HashSet::new()).unwrap();
+    }
+    assert!(matches!(
+        SpillStore::open_with_kv4_digest(&fp16_dir, 64 * 1024 * 1024, dc_digest_default),
+        Err(SpillError::ModeMismatch { expected, found: 2 }) if expected == KVB_KV4
+    ));
+}
+
+#[test]
+fn serve_stale_spill_rotation_moves_dir_aside_intact_handles_collisions_logs_and_boots_clean() {
+    use crate::blocks::{KvMode, KV4_FULL_STRIDE, KVB_KV4};
+
+    let scratch = ScratchTestDir::new("serve-stale-spill-rotate");
+    let spill_dir = scratch.path().join("cache-spill");
+
+    let mut d1 = Sha256::new();
+    d1.update(b"old-dc-calibration");
+    let old_digest = d1.finalize();
+
+    let mut d2 = Sha256::new();
+    d2.update(b"new-dc-calibration");
+    let new_digest = d2.finalize();
+
+    // 1. Populate `--spill-dir` in `--kv4` mode with `old_digest`, a `.blk` file, and a sentinel file.
+    let k_full = SpillKey::full(7);
+    let old_payload = deterministic_kv(k_full, KV4_FULL_STRIDE as usize);
+    {
+        let mut store =
+            SpillStore::open_with_kv4_digest(&spill_dir, 64 * 1024 * 1024, old_digest).unwrap();
+        store.write_block(k_full, 1, &old_payload, None, &HashSet::new()).unwrap();
+        fs::write(spill_dir.join("namespace.salt"), b"preserve-me").unwrap();
+    }
+
+    // Pre-create `<spill-dir>.stale-1700000000` with a sentinel file to prove collision handling
+    // never overwrites or deletes an existing `.stale-*` backup!
+    let colliding_stale = scratch.path().join("cache-spill.stale-1700000000");
+    fs::create_dir_all(&colliding_stale).unwrap();
+    fs::write(colliding_stale.join("prior-backup.txt"), b"untouched").unwrap();
+
+    // 2. Simulate `inky serve` startup when `K_DC_ROT` / shader digest changed (`old_digest` -> `new_digest`):
+    //    first `open_with_mode(..., KvMode::Kv4)` (pre-engine), then `verify_or_stamp_kv4_digest(new_digest)`
+    //    hits `ModeMismatch`, drops lock, and `open_or_rotate_stale_at` moves the stale dir to `.stale-1700000000-1`!
+    let rotated = {
+        let mut pre_store = SpillStore::open_with_mode(&spill_dir, 64 * 1024 * 1024, KvMode::Kv4).unwrap();
+        assert!(matches!(
+            pre_store.verify_or_stamp_kv4_digest(new_digest),
+            Err(SpillError::ModeMismatch { .. })
+        ));
+        drop(pre_store);
+        let (fresh_store, rot) = SpillStore::open_or_rotate_stale_at(
+            &spill_dir,
+            64 * 1024 * 1024,
+            KvMode::Kv4,
+            Some(new_digest),
+            1_700_000_000,
+        )
+        .expect("rotate stale KV4 digest spill dir cleanly");
+        assert_eq!(fresh_store.kvb(), KVB_KV4);
+        assert_eq!(fresh_store.entry_count(), 0, "freshly rotated SpillStore must start empty");
+        assert_eq!(fresh_store.used_bytes(), 0);
+        rot.expect("expected StaleSpillRotation receipt")
+    };
+
+    let expected_stale = scratch.path().join("cache-spill.stale-1700000000-1");
+    assert_eq!(rotated.moved_to, expected_stale);
+    let warn_line = rotated.format_warning(&spill_dir);
+    assert!(warn_line.contains("[serve] WARNING:"), "{warn_line}");
+    assert!(warn_line.contains("sha256="), "warning must report old and new digests: {warn_line}");
+    assert!(warn_line.contains(&expected_stale.display().to_string()), "{warn_line}");
+
+    // Verify the pre-existing colliding backup was untouched AND all files inside `.stale-1700000000-1` are intact!
+    assert_eq!(fs::read(colliding_stale.join("prior-backup.txt")).unwrap(), b"untouched");
+    assert_eq!(fs::read(expected_stale.join("namespace.salt")).unwrap(), b"preserve-me");
+    assert!(expected_stale.join(SPILL_KV4_MARKER_FILENAME).is_file());
+    {
+        let mut moved_store =
+            SpillStore::open_with_kv4_digest(&expected_stale, 64 * 1024 * 1024, old_digest).unwrap();
+        match moved_store.read_block(k_full, Some(KV4_FULL_STRIDE as usize)) {
+            ReadOutcome::Hit(blk) => assert_eq!(blk.kv_bytes, old_payload),
+            other => panic!("expected intact old KV4 block inside moved-aside dir, got {other:?}"),
+        }
+    }
+
+    // 3. Switching modes (`--kv4` -> `--kv8`) also rotates cleanly into `.stale-1700000001` and boots an empty `--kv8` cache!
+    {
+        let (kv8_store, rot_kv8) = SpillStore::open_or_rotate_stale_at(
+            &spill_dir,
+            64 * 1024 * 1024,
+            KvMode::Kv8,
+            None,
+            1_700_000_001,
+        )
+        .expect("rotate KV4 -> KV8 spill dir cleanly");
+        assert_eq!(kv8_store.kvb(), 1);
+        assert_eq!(kv8_store.entry_count(), 0);
+        let rot_kv8 = rot_kv8.expect("expected KV4 -> KV8 rotation receipt");
+        let warn_kv8 = rot_kv8.format_warning(&spill_dir);
+        assert!(warn_kv8.contains("kvb=66") && warn_kv8.contains("kvb=1 (kv8)"), "{warn_kv8}");
+        assert!(scratch.path().join("cache-spill.stale-1700000001").join(SPILL_KV4_MARKER_FILENAME).is_file());
+    }
+
+    // 4. `verify_or_rotate_kv4_digest` (`serve_with_mode` path) rotates in-place without dropping the lock!
+    {
+        drop(SpillStore::open_or_rotate_stale_at(&spill_dir, 64 * 1024 * 1024, KvMode::Kv4, Some(old_digest), 1_700_000_002).unwrap());
+        let pre_store = SpillStore::open_with_mode(&spill_dir, 64 * 1024 * 1024, KvMode::Kv4).unwrap();
+        let (verified, rot_in_place) = pre_store.verify_or_rotate_kv4_digest(new_digest).unwrap();
+        assert_eq!(verified.kvb(), KVB_KV4);
+        let rot_in_place = rot_in_place.expect("expected in-place rotation on digest mismatch");
+        assert!(rot_in_place.moved_to.exists());
+    }
+}
+
+#[test]
+fn stale_spill_rotation_retains_exclusive_lock_across_rename_and_refuses_active_opener() {
+    use crate::blocks::{KvMode, KV4_FULL_STRIDE, KVB_KV4};
+    use std::sync::{mpsc, Arc, Barrier, Mutex};
+
+    static ROTATE_HOOK_TEST_GUARD: Mutex<()> = Mutex::new(());
+    let _serial = ROTATE_HOOK_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut h1 = Sha256::new();
+    h1.update(b"kv4-digest-one");
+    let d1 = h1.finalize();
+    let mut h2 = Sha256::new();
+    h2.update(b"kv4-digest-two");
+    let d2 = h2.finalize();
+
+    // ---- Subtest A: An active opener (`KvMode::Fp16` or `KvMode::Kv4`) holding `LOCK_EX` causes
+    //      `open_or_rotate_stale` to fail immediately with `Err(SpillError::DirectoryLocked)` and
+    //      leaves the live spill directory 100% untouched (never rotating an active store!).
+    {
+        let scratch = ScratchTestDir::new("active-opener-blocks-rotate");
+        let dir = scratch.path().join("live-spill");
+        let mut store_a = SpillStore::open_with_mode(&dir, 64 * 1024 * 1024, KvMode::Fp16).unwrap();
+        let key_a = SpillKey::full(11);
+        let payload_a = deterministic_kv(key_a, FULL_STRIDE);
+        store_a.write_block(key_a, 1, &payload_a, None, &HashSet::new()).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let dir_bg = dir.clone();
+        let bar_bg = Arc::clone(&barrier);
+        let contender = std::thread::spawn(move || {
+            bar_bg.wait();
+            SpillStore::open_or_rotate_stale_at(&dir_bg, 64 * 1024 * 1024, KvMode::Kv4, Some(d1), 1_700_111_000)
+        });
+        barrier.wait();
+        let contend_res = contender.join().unwrap();
+        assert!(
+            matches!(contend_res, Err(SpillError::DirectoryLocked(ref p)) if p == &dir),
+            "competing open_or_rotate_stale against live Fp16 opener must return DirectoryLocked, got {:?}",
+            contend_res.err()
+        );
+        assert!(
+            !scratch.path().join("live-spill.stale-1700111000").exists(),
+            "active opener's spill directory must never be rotated aside"
+        );
+        match store_a.read_block(key_a, Some(FULL_STRIDE)) {
+            ReadOutcome::Hit(blk) => assert_eq!(blk.kv_bytes, payload_a),
+            other => panic!("active store_a block must remain readable, got {other:?}"),
+        }
+        drop(store_a);
+    }
+
+    // ---- Subtest B: Deterministic rendezvous-channel test (zero `sleep`) proving `LOCK_EX` is
+    //      retained continuously across BOTH mismatch paths (`scan_and_sweep` `kvb` mismatch AND
+    //      `verify_or_stamp_kv4_digest` digest mismatch) right up to `fs::rename`, blocking any
+    //      competing opener with `SpillError::DirectoryLocked`, and unlocking the old inode only
+    //      after `fs::rename` completes!
+    for (label, seed_kv4_d1) in [("fp16-to-kv4", false), ("kv4-digest-mismatch", true)] {
+        let scratch = ScratchTestDir::new(&format!("lock-held-across-rename-{label}"));
+        let dir = scratch.path().join("spill");
+        let clean_target: PathBuf = dir.components().collect();
+        let key = SpillKey::full(19);
+        if seed_kv4_d1 {
+            let mut s = SpillStore::open_with_kv4_digest(&dir, 64 * 1024 * 1024, d1).unwrap();
+            s.write_block(key, 1, &deterministic_kv(key, KV4_FULL_STRIDE as usize), None, &HashSet::new())
+                .unwrap();
+        } else {
+            let mut s = SpillStore::open_with_mode(&dir, 64 * 1024 * 1024, KvMode::Fp16).unwrap();
+            s.write_block(key, 1, &deterministic_kv(key, FULL_STRIDE), None, &HashSet::new())
+                .unwrap();
+        }
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(0);
+        let (proceed_tx, proceed_rx) = mpsc::sync_channel::<()>(0);
+        let proceed_rx = Mutex::new(proceed_rx);
+        let hook_target = clean_target.clone();
+        set_test_spill_rotate_hook(Some(Arc::new(move |p: &Path| {
+            if p == hook_target {
+                entered_tx.send(()).unwrap();
+                proceed_rx.lock().unwrap().recv().unwrap();
+            }
+        })));
+
+        let dir_rot = dir.clone();
+        let rot_thread = std::thread::spawn(move || {
+            SpillStore::open_or_rotate_stale_at(&dir_rot, 64 * 1024 * 1024, KvMode::Kv4, Some(d2), 1_700_222_000)
+        });
+
+        // Wait until `rot_thread` is deterministically paused inside `rotate_stale_spill_dir_locked`
+        // AFTER mismatch detection and right before `fstat == symlink_metadata` + `fs::rename`.
+        entered_rx.recv().unwrap();
+
+        // While paused at the pre-rename point, `rot_thread` MUST still hold `flock(LOCK_EX)` on `dir`:
+        // both `open_with_mode` and a second `open_or_rotate_stale_at` must immediately fail with `DirectoryLocked`!
+        let contend_plain = SpillStore::open_with_mode(&dir, 64 * 1024 * 1024, KvMode::Fp16);
+        assert!(
+            matches!(contend_plain, Err(SpillError::DirectoryLocked(ref p)) if p == &dir),
+            "[{label}] lock was dropped before rename! contend_plain={:?}",
+            contend_plain.err()
+        );
+        let contend_rot =
+            SpillStore::open_or_rotate_stale_at(&dir, 64 * 1024 * 1024, KvMode::Kv4, Some(d2), 1_700_222_001);
+        assert!(
+            matches!(contend_rot, Err(SpillError::DirectoryLocked(ref p)) if p == &dir),
+            "[{label}] lock was dropped before rename! contend_rot={:?}",
+            contend_rot.err()
+        );
+
+        // Clear hook and release `rot_thread` to complete `fstat` verification, `fs::rename`, unlock old fd, and open fresh `dir`.
+        set_test_spill_rotate_hook(None);
+        proceed_tx.send(()).unwrap();
+
+        let (fresh_store, rot) = rot_thread.join().unwrap().expect("rotation must succeed");
+        let rot = rot.expect("expected StaleSpillRotation");
+        assert_eq!(fresh_store.kvb(), KVB_KV4);
+        // Fresh `dir` is exclusively locked by `fresh_store`...
+        assert!(matches!(
+            SpillStore::open_with_kv4_digest(&dir, 64 * 1024 * 1024, d2),
+            Err(SpillError::DirectoryLocked(_))
+        ));
+        // ...while the moved-aside backup directory's fd WAS unlocked right after `fs::rename`,
+        // so inspecting/reopening `rot.moved_to` succeeds cleanly!
+        if seed_kv4_d1 {
+            let backup = SpillStore::open_with_kv4_digest(&rot.moved_to, 64 * 1024 * 1024, d1).unwrap();
+            assert_eq!(backup.entry_count(), 1);
+        } else {
+            let backup = SpillStore::open_with_mode(&rot.moved_to, 64 * 1024 * 1024, KvMode::Fp16).unwrap();
+            assert_eq!(backup.entry_count(), 1);
+        }
+        drop(fresh_store);
+    }
+
+    // ---- Subtest C: Pre-rename `(dev, ino)` verification refuses to rename if the path inode
+    //      no longer matches `fstat(locked_fd)`!
+    #[cfg(unix)]
+    {
+        let scratch = ScratchTestDir::new("inode-mismatch-refused");
+        let dir = scratch.path().join("spill-swap");
+        let displaced = scratch.path().join("displaced-original");
+        let clean_target: PathBuf = dir.components().collect();
+        {
+            let mut s = SpillStore::open_with_kv4_digest(&dir, 64 * 1024 * 1024, d1).unwrap();
+            let k = SpillKey::full(23);
+            s.write_block(k, 1, &deterministic_kv(k, KV4_FULL_STRIDE as usize), None, &HashSet::new())
+                .unwrap();
+        }
+        let hook_target = clean_target.clone();
+        let displaced_in_hook = displaced.clone();
+        set_test_spill_rotate_hook(Some(Arc::new(move |p: &Path| {
+            if p == hook_target {
+                // Externally swap the directory entry at `p` to a brand-new inode right before the check!
+                fs::rename(p, &displaced_in_hook).unwrap();
+                fs::create_dir(p).unwrap();
+                fs::write(p.join("bystander.txt"), b"do-not-rename-me").unwrap();
+            }
+        })));
+        let res = SpillStore::open_or_rotate_stale_at(&dir, 64 * 1024 * 1024, KvMode::Kv4, Some(d2), 1_700_333_000);
+        set_test_spill_rotate_hook(None);
+        match res {
+            Err(SpillError::InvalidDir(msg)) => {
+                assert!(msg.contains("inode changed while locked"), "unexpected error: {msg}");
+            }
+            other => panic!("expected InvalidDir inode-changed error, got {:?}", other.err()),
+        }
+        // The replacement bystander directory at `dir` was NOT renamed to `.stale-1700333000`!
+        assert!(!scratch.path().join("spill-swap.stale-1700333000").exists());
+        assert_eq!(fs::read(dir.join("bystander.txt")).unwrap(), b"do-not-rename-me");
+    }
 }

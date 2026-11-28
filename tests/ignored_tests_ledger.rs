@@ -127,6 +127,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5",
+            "tests/nightly.sh",
+            "engine::tests::kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5",
+        ),
+        (
+            "src/engine/tests.rs",
             "loopcd_mixed_batch_preserves_disabled_rows",
             "tests/loopcd-gate.sh",
             "engine::tests::loopcd_mixed_batch_preserves_disabled_rows",
@@ -154,6 +160,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "router_handles_nonfinite_scores",
             ".github/workflows/nightly.yml",
             "engine::tests::router_handles_nonfinite_scores",
+        ),
+        (
+            "src/engine/tests.rs",
+            "sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5",
+            "tests/nightly.sh",
+            "engine::tests::sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5",
         ),
         (
             "src/engine/tests.rs",
@@ -224,6 +236,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/serve.rs",
+            "kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5",
+            "tests/nightly.sh",
+            "serve::tests::kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5",
+        ),
+        (
+            "src/serve.rs",
             "overlap_host_work_drains_rx_preserves_cancel_in_step_pins_and_maintains_spill",
             ".github/workflows/nightly.yml",
             "serve::tests::overlap_host_work_drains_rx_preserves_cancel_in_step_pins_and_maintains_spill",
@@ -281,6 +299,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "burst_32_concurrent_65k_prompts_admits_in_under_2ms_with_exact_reference_parity",
             ".github/workflows/nightly.yml",
             "serve::block_cache::admission_tests::burst_32_concurrent_65k_prompts_admits_in_under_2ms_with_exact_reference_parity",
+        ),
+        (
+            "src/serve/block_cache/tests/spill_model.rs",
+            "kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate",
+            "tests/nightly.sh",
+            "serve::block_cache::tests::spill_model::kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate",
         ),
         (
             "src/serve/block_cache/tests/spill_model.rs",
