@@ -1,9 +1,9 @@
 ; docs/roadmap.sexp: the data the tables in ROADMAP.md are generated from (nova-roadmap render).
 (:schema 1
  :root "goal"
- :page (:roadmaps ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later"))
+ :page (:roadmaps ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later" "research"))
  :nodes
- ((:id "goal" :type :work-set :children ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later"))
+ ((:id "goal" :type :work-set :children ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later" "research"))
   (:id "audit-cache" :type :roadmap :title "Cache, admission and scheduler models"
    :rows (
      ("audit-cache-spill-identity" "P1 — Keep SSD checkpoint identities unique across restarts and concurrent opens ([#78](https://github.com/robotgamedevelopers/inky/pull/78))")
@@ -1431,10 +1431,151 @@
   (:id "t-later-wide-verify" :type :task :title "Time/stride axis — Wide speculative verification (lg_rows >= 512, shared per-lane key-tile staging across 1+k rows) and DSpark neural drafter forward pass" :state :todo :note "Raise verify arena capacity (spans * (1 + k) <= lg_rows from 128 to >= 512) so 64+ lanes keep k = 3..4 draft verification without falling back to 1-token decode, stage each lane's K/V tiles once across its 1+k verify rows, implement the neural forward pass for DSpark drafter weights in src/dspark.rs, and reconcile docs/DSPARK.md acceptance figures.")
   (:id "t-later-grammar-fastforward" :type :task :title "Time/stride axis — Tool-call grammar token fast-forwarding: advance deterministic forced JSON wrapper/schema token runs in one span instead of one step per token" :state :todo :note "On tool-call turns (~90.5% of fleet agent turns), canonical JSON wrapper prefixes, field keys, and closers are uniquely determined by the grammar; splice forced token runs in a single span rather than spending ~10–15 serial decode steps per turn.")
   (:id "t-later-moe-bus-256" :type :task :title "Weight/bus axis — Full 256-thread ring weight staging in k_moe_dec_sg8 / k_gemm_dec_sg8 (~50% -> >85% M5 Max bus, 0-bit dbatch diff) and lifting MAX_SPANS to 256 concurrent KV4 lanes" :state :todo :note "Currently only tid < 128 (half of sg8) stages MoE weights with one 16 B load per 128-wide k-step and a barrier (~50% of 565 GB/s M5 Max bus). Stage with all 256 threads across a 3–4 deep ring gated on 0-bit dbatch parity, and raise MAX_SPANS / decode_span_limit from 128 to 256 lanes now that KV4 halves per-lane memory.")
-  (:id "t-later-w4a8-int8" :type :task :title "Weight/tensor axis — M5 Max Int8 tensor-unit prefill GEMMs (W4A8, ~60 TOPS vs ~30 TFLOPS FP16), MMA fixed-split attention, and 3-bit WHT cold MoE expert quantization behind the quality gate" :state :todo :note "Exploit M5 Max's ~2x wider Int8 tensor pipe (57–61 TOPS vs ~30 TFLOPS FP16) for opt-in W4A8 prefill GEMMs, evaluate matmul2d fixed-split attention (k_attn_h / k_attn_bt), and test Hadamard-rotated ~3-bit quantization on the 128 cold MoE experts behind the quality replay gate.")
+  (:id "t-later-w4a8-int8" :type :task :title "Weight/tensor axis — M5 Max Int8 tensor-unit prefill GEMMs (W4A8, ~60 TOPS vs ~30 TFLOPS FP16), MMA fixed-split attention, and 3-bit WHT cold MoE expert quantization behind the quality gate" :state :todo :note "Exploit M5 Max's ~2x wider Int8 tensor pipe (57–61 TOPS vs ~30 TFLOPS FP16) for opt-in W4A8 prefill GEMMs, evaluate matmul2d fixed-split attention (k_attn_h / k_attn_bt), and test Hadamard-rotated ~3-bit quantization on the 128 cold MoE experts behind the quality replay gate. Emma Gemini (2026-11-28) proposes the same cold-expert step as mixed-precision MoE: 3-bit or IQ3-class cold experts with the prelude, coda, attention and router kept at Q4_K or higher (QuaRot arXiv 2404.00456). Lossy, behind the quality replay. 5-7 days.")
   (:id "t-later-mixed-steps" :type :task :title "Duty-cycle axis — Mixed prefill + decode steps in serve: piggyback ready decode rows onto prefill GEMM/MoE/router dispatches instead of interrupting prefill for narrow decode steps (bit-exact)" :state :todo :note "plan_and_begin_step currently never mixes prefill and decode, streaming most of the model for narrow decode steps. Since crosspath proves prefill and decode rows are bit-identical, carry ready decode rows alongside a prefill slice in one step (scheduler.rs, serve/step.rs, encode_spans_x / layer_b_ex) and add step-kind wall-time telemetry.")
   (:id "t-later-prefill-partials" :type :task :title "Duty-cycle/prefill axis — Dedicated ~256 MiB prefill split-partial scratch buffer and query-row K/V tile sharing in k_attn_fixed_b_blk (50–100x fewer barriered dispatches at 20K–256K+, bit-exact)" :state :todo :note "Prefill fixed_attn_batch currently reuses decode ar.part (~256 splits -> 1 row/dispatch past ~33K, ~87K barriered dispatches per 4K chunk at 40K). Allocate a dedicated prefill partial buffer (updating SplitArena.tla), batch spans via descriptors, and share staged K/V tiles across query rows in k_attn_fixed_b_blk.")
   (:id "t-later-async-sample-cb" :type :task :title "Duty-cycle axis — Zero-dark-GPU step overlap: parallel/GPU top-64 candidate reduction for default top-k/top-p sampling, chunked multi-layer command-buffer commits, and GPU token pre-encoding" :state :todo :note "Default top_k=64, top_p=0.95 requests currently bypass GPU sampling and scan 201K logits serially per lane after waitUntilCompleted (10–25 ms idle at 64L). Offload top-64 (value, id, finiteness) reduction to GPU/worker pool, commit command buffers every few layers so GPU starts during CPU encode, and read next token directly on GPU.")
   (:id "t-later-seal-reply-kv" :type :task :title "Turn-to-turn memory axis — Seal decode-written reply K/V blocks into the prefix cache, mid-span ShortConv state capture (k_state_keep), and cheaper interior start-point window eviction" :state :todo :note "crosspath proves decode-written K/V matches prefill bit-for-bit (engine.rs:4905 comment was stale): seal generated reply blocks in finish_decode_span to avoid re-prefilling ~195 reply tokens on continuation turns, capture ShortConv state at message/divergence boundaries inside one span, and evict/spill interior start-point window blocks first.")
   (:id "t-later-tb5-multimac" :type :task :title "Multi-Mac axis — Distributed MoE expert parallelism and sharded KV block pools across unified-memory Macs over Thunderbolt 5 RDMA" :state :todo :note "Scale horizontal bandwidth (>1.1 TB/s) and unified KV capacity (256–640+ GiB) past a single Mac by sharding the 128 MoE experts or KV block pools over low-latency Thunderbolt 5 RDMA.")
-  (:id "t-later-inkling-family-m5ultra" :type :task :title "Model-scale axis — Parameterize inky for Inkling 2 Small (594B / 17B active, 384 experts) and Inkling (975B / 41B active) on 512 GB M5 Ultra Mac Studio (and dual-Studio TB5)" :state :todo :note "Inkling 2 Small (594B total, 17B active, 48 unlooped layers with 40 SWA + 8 NoPE Full-Attention, ShortConv, attn_res, 384 routed experts top-8, 1M context) and 1st-gen Inkling (975B total, 41B active) share Inkling 2 Mini's core operator set. Parameterize d_model, n_ff, n_experts, loop_count, and native NVFP4/MXFP8/Q4_K/Q3_K weights + m5-ultra-512gb tuning to run 32–64 concurrent 128K–256K KV4 lanes of Inkling 2 Small on a single 512 GB M5 Ultra Mac Studio (~1.13 TB/s bus) and 975B across single-box Q3_K or dual-Studio TB5.")))
+  (:id "t-later-inkling-family-m5ultra" :type :task :title "Model-scale axis — Parameterize inky for Inkling 2 Small (594B / 17B active, 384 experts) and Inkling (975B / 41B active) on 512 GB M5 Ultra Mac Studio (and dual-Studio TB5)" :state :todo :note "Inkling 2 Small (594B total, 17B active, 48 unlooped layers with 40 SWA + 8 NoPE Full-Attention, ShortConv, attn_res, 384 routed experts top-8, 1M context) and 1st-gen Inkling (975B total, 41B active) share Inkling 2 Mini's core operator set. Parameterize d_model, n_ff, n_experts, loop_count, and native NVFP4/MXFP8/Q4_K/Q3_K weights + m5-ultra-512gb tuning to run 32–64 concurrent 128K–256K KV4 lanes of Inkling 2 Small on a single 512 GB M5 Ultra Mac Studio (~1.13 TB/s bus) and 975B across single-box Q3_K or dual-Studio TB5.")
+  (:id "research" :type :roadmap :title "Research: the next wave (2026-11-28)"
+   :rows (
+     ("research-prefill-share" "Prefill share by GPU time or TTFT deadline, not ticks")
+     ("research-prefill-bisect" "Bisect the v2.0.0 long-prefill gap (kv4 vs fp16 A/B)")
+     ("research-b1-solo" "Batched B=1 serve path matches solo speed")
+     ("research-crosspath-kv4" "Crosspath and ArithKnobs for kv4 and sparse-topk")
+     ("research-moe-tile-fill" "Decode-size MoE tile fill and skew-aware expert dispatch")
+     ("research-grammar-topk" "JSON-grammar sampling over the GPU top-k candidates")
+     ("research-boundary-startpoints" "Start points at message and tool-result boundaries, with miss-cause counters")
+     ("research-linked-replay" "Replay linked tool turns; measure time to the next actionable tool call")
+     ("research-reply-reuse-kv8" "Reply reuse under KV8 and kv4, proven by crosspath")
+     ("research-checkpoint-value" "Keep tool-turn checkpoints by saved time per byte")
+     ("research-program-sched" "Program-aware scheduling with aging")
+     ("research-nonprefix-census" "Census of repeated non-prefix tool chunks before approximate KV reuse")
+     ("research-suffix-drafting" "Suffix, prompt-lookup and schema drafting into DSpark verify spans")
+     ("research-wavefront" "WaveFront self-speculation over Inkling's loops")
+     ("research-adaptive-speclen" "Goodput-adaptive speculation length per lane and batch")
+     ("research-shared-prefix-attn" "Shared-prefix attention for many lanes, with a tensor-core cascade")
+     ("research-m5-tensor-kernels" "M5 tensor-unit kernels for prefill, verify spans and grouped MoE")
+     ("research-loop-kv" "Cross-loop KV sharing or per-loop KV precision")
+     ("research-adaptive-loops" "Adaptive loop count with continuous depth batching")
+     ("research-expert-union" "Batch-aware expert-union trimming")
+     ("research-kv3-rotated" "3-bit rotated KV after kv4")
+     ("research-sparse-reuse" "Reuse sparse top-k selection across loops and adjacent layers")
+     ("research-tc-prefill-attn" "Tensor-core FlashAttention for long-context prefill")
+     ("research-hybrid-mixed" "True hybrid mixed steps: share GEMMs, keep decode attention")
+     ("research-step-overlap" "Incremental DecAttnGroup caching and double-buffered step descriptors")
+     ("research-maxspans-256" "Lift MAX_SPANS from 128 to 256")
+     ("research-molt" "Model-architecture watch: Mixture-of-Loops (MoLT) looped models")
+   )
+   :columns (("done" "done"))
+   :cells (
+     ("research-prefill-share" "done" "t-research-prefill-share")
+     ("research-prefill-bisect" "done" "t-research-prefill-bisect")
+     ("research-b1-solo" "done" "t-research-b1-solo")
+     ("research-crosspath-kv4" "done" "t-research-crosspath-kv4")
+     ("research-moe-tile-fill" "done" "t-research-moe-tile-fill")
+     ("research-grammar-topk" "done" "t-research-grammar-topk")
+     ("research-boundary-startpoints" "done" "t-research-boundary-startpoints")
+     ("research-linked-replay" "done" "t-research-linked-replay")
+     ("research-reply-reuse-kv8" "done" "t-research-reply-reuse-kv8")
+     ("research-checkpoint-value" "done" "t-research-checkpoint-value")
+     ("research-program-sched" "done" "t-research-program-sched")
+     ("research-nonprefix-census" "done" "t-research-nonprefix-census")
+     ("research-suffix-drafting" "done" "t-research-suffix-drafting")
+     ("research-wavefront" "done" "t-research-wavefront")
+     ("research-adaptive-speclen" "done" "t-research-adaptive-speclen")
+     ("research-shared-prefix-attn" "done" "t-research-shared-prefix-attn")
+     ("research-m5-tensor-kernels" "done" "t-research-m5-tensor-kernels")
+     ("research-loop-kv" "done" "t-research-loop-kv")
+     ("research-adaptive-loops" "done" "t-research-adaptive-loops")
+     ("research-expert-union" "done" "t-research-expert-union")
+     ("research-kv3-rotated" "done" "t-research-kv3-rotated")
+     ("research-sparse-reuse" "done" "t-research-sparse-reuse")
+     ("research-tc-prefill-attn" "done" "t-research-tc-prefill-attn")
+     ("research-hybrid-mixed" "done" "t-research-hybrid-mixed")
+     ("research-step-overlap" "done" "t-research-step-overlap")
+     ("research-maxspans-256" "done" "t-research-maxspans-256")
+     ("research-molt" "done" "t-research-molt")
+   ))
+  (:id "t-research-prefill-share" :type :task :title "Prefill share by GPU time or TTFT deadline, not ticks" :state :todo
+   :evidence ("src/scheduler.rs:2490-2495" "docs/LANE-SWEEP.md (6C)")
+   :note "Give prefill lanes a GPU-time share or a TTFT deadline instead of one 4K chunk every 17 decode steps (W=16). Measured: TTFT p50 27.7 s, p95 74.5 s at 64 lanes on a 116:1 prompt-to-completion workload. Exact. Low cost. From Rowan's study of the repo.")
+  (:id "t-research-prefill-bisect" :type :task :title "Bisect the v2.0.0 long-prefill gap (kv4 vs fp16 A/B)" :state :todo
+   :evidence ("docs/PERFORMANCE.md:32" "docs/PERFORMANCE.md:146" "docs/DESIGN.md:90")
+   :note "Same-harness A/B of kv4 vs fp16 cold prefill, then stack prefill-partials. Measured: 943 tok/s to 20K vs 3,611 tok/s exact; 89 vs 875 tok/s at 128K-256K. Measurement first, exact. Low cost. From Rowan's study of the repo.")
+  (:id "t-research-b1-solo" :type :task :title "Batched B=1 serve path matches solo speed" :state :todo
+   :evidence ("docs/PERFORMANCE.md:75" "docs/PERFORMANCE.md:167-168")
+   :note "Remove the fixed overhead of the batched path at one lane. Measured: serve at 1 lane 40.5 vs 73.4 tok/s solo at 20K; 25.5 vs 10.5 ms per step at 2K. Exact. Low to medium cost. From Rowan's study of the repo.")
+  (:id "t-research-crosspath-kv4" :type :task :title "Crosspath and ArithKnobs for kv4 and sparse-topk" :state :todo
+   :evidence ("docs/PERFORMANCE.md:53")
+   :note "Extend crosspath and ArithKnobs to kv4 and sparse-topk so seal-reply, mixed steps and grammar fast-forward can be enabled in the v2.0.0 default configuration (PERFORMANCE.md claims 12/12 crosspath --kv4; confirm across the knobs). Gain: unlocks other rows. Exact. Medium cost. From Rowan's study of the repo.")
+  (:id "t-research-moe-tile-fill" :type :task :title "Decode-size MoE tile fill and skew-aware expert dispatch" :state :todo
+   :evidence ("docs/PERFORMANCE.md" "src/kernels.metal: k_moe_dec_sg8")
+   :note "At 64 lanes each expert gets about 4-8 tokens in 16-row tiles (about 25% fill): try 8-row (M=8) tiles, two experts per tile, or a right-sized 1-8-token or SIMD kernel for thin experts, plus fused routing, histogram and pack (Emma's skew-aware dispatch). moe-bus-256 (+6%) suggests staging is not the limit. Exact if the summation order is kept. Medium cost. From Rowan's study of the repo; also proposed by Emma Gemini.")
+  (:id "t-research-grammar-topk" :type :task :title "JSON-grammar sampling over the GPU top-k candidates" :state :todo
+   :evidence ("src/serve.rs" "https://arxiv.org/abs/2411.15100")
+   :note "Check grammar validity on the GPU top-k candidates and fall back to the full-vocabulary scan only when none pass; pre-classify vocabulary bitsets at startup (XGrammar-style) so allows_token is an O(1) check on common phases. Bit-exact. 1-2 days. From Rowan's study of the repo; also proposed by Emma Gemini.")
+  (:id "t-research-boundary-startpoints" :type :task :title "Start points at message and tool-result boundaries, with miss-cause counters" :state :todo
+   :evidence ("docs/DESIGN.md:18")
+   :note "Capture ShortConv state (k_state_keep) at message and tool-result boundaries and count why each prefix lookup missed. Measured: six misses were 60 of 63 prefill seconds on the tracer card. Exact. Medium cost; overlaps later-seal-reply-kv. From Rowan's study of the repo.")
+  (:id "t-research-linked-replay" :type :task :title "Replay linked tool turns; measure time to the next actionable tool call" :state :todo
+   :evidence ("docs/LANE-SWEEP.md (section 6)")
+   :note "Add trajectory or parent IDs and tool start and return timestamps, replay with dependent arrivals, and report p50/p95/p99 of tool return to first token and to complete valid tool arguments, plus trajectories per hour. The capture has 1,242 turns across 1,239 card IDs, so only three linked continuations. Measurement, exact. 2-4 days. Proposed by Stella Codex.")
+  (:id "t-research-reply-reuse-kv8" :type :task :title "Reply reuse under KV8 and kv4, proven by crosspath" :state :todo
+   :evidence ("docs/PERFORMANCE.md:53")
+   :note "Run crosspath over stored KV, recurrent state and logits at every endpoint, gate the 10K follow-up on partial-block tails, and if not exact replay the tail from the last exact checkpoint. Exact relative to cold KV8. 2-5 days. Proposed by Stella Codex.")
+  (:id "t-research-checkpoint-value" :type :task :title "Keep tool-turn checkpoints by saved time per byte" :state :todo
+   :evidence ("https://arxiv.org/abs/2609.18849")
+   :note "Retain checkpoints by expected saved time per marginal byte, with revocable retention hints and SSD prefetch only when it beats the tool return time. Reported: 20.7% lower p90 post-tool TTFT vs LRU. Exact. 3-6 days. Proposed by Stella Codex.")
+  (:id "t-research-program-sched" :type :task :title "Program-aware scheduling with aging" :state :todo
+   :evidence ("https://arxiv.org/abs/2502.13965")
+   :note "Prefer continuations that unblock an agent program, with aging and a cap on consecutive warm wins. Reported (Autellix): 4-15x program throughput, whole system. Exact. 4-8 days. Proposed by Stella Codex.")
+  (:id "t-research-nonprefix-census" :type :task :title "Census of repeated non-prefix tool chunks before approximate KV reuse" :state :todo
+   :evidence ("https://arxiv.org/abs/2405.16444" "https://arxiv.org/abs/2502.15734")
+   :note "Count repeated non-prefix chunks in tool results before building any CacheBlend-style reuse. Reported (Cache-Craft): 1.6x on production RAG. Reuse is lossy. Census 2-3 days; prototype only on positive evidence. Proposed by Stella Codex.")
+  (:id "t-research-suffix-drafting" :type :task :title "Suffix, prompt-lookup and schema drafting into DSpark verify spans" :state :todo
+   :evidence ("https://arxiv.org/abs/2411.04975" "https://arxiv.org/abs/2604.13519" "https://arxiv.org/abs/2605.07698" "https://arxiv.org/abs/2311.08252" "https://arxiv.org/abs/2408.08696")
+   :note "Feed zero-weight suffix or prompt-lookup drafts (SuffixDecoding, REST, Token Recycling) and schema drafts (ToolSpec) into DSpark verify, wire grammar fast-forward into live decode, and share each lane's K/V loads across the 1+k verify rows (ATT_TG_ROWS=4 from prefill-partials, in encode_verify). Reported: up to 5.3x on agentic benchmarks, up to 4.2x for ToolSpec; at 64-128 lanes all 128 experts are touched every step, so extra verify rows are nearly free. Lossless if verified; check grammar mask plus verify for bias (2605.07698). Medium cost. Proposed by Rowan, from the paper survey, and by Emma Gemini.")
+  (:id "t-research-wavefront" :type :task :title "WaveFront self-speculation over Inkling's loops" :state :todo
+   :evidence ("https://arxiv.org/abs/2609.23033")
+   :note "Draft with fewer loop iterations and verify with the full loop count, training-free. Reported: 2.42x on Ouro, 3.54x on Huginn. Lossless if verified. Medium cost. Proposed by Rowan, from the paper survey.")
+  (:id "t-research-adaptive-speclen" :type :task :title "Goodput-adaptive speculation length per lane and batch" :state :todo
+   :evidence ("https://arxiv.org/abs/2406.14066" "https://arxiv.org/abs/2408.11049")
+   :note "Choose draft length per lane from measured acceptance and batch goodput (SmartSpec), since MagicDec shows speculation still pays at batch 32-256 at long context. Lossless. Low to medium cost. Proposed by Rowan, from the paper survey.")
+  (:id "t-research-shared-prefix-attn" :type :task :title "Shared-prefix attention for many lanes, with a tensor-core cascade" :state :todo
+   :evidence ("https://arxiv.org/abs/2402.05099" "https://arxiv.org/abs/2501.01005" "docs/DESIGN.md")
+   :note "Read a shared prefix block once for many lanes, beyond today's 8-lane grouped staging: one matmul2d pass over the shared block for G>=8 lanes, merged through k_attn_combine_dec (Emma's cascade). Reported: Hydragen up to 32x throughput, FlashInfer cascade 1.29-1.71x end to end; 97% of tracer prompt tokens were shared prefix. Lossless in math; may change output by ULPs unless it matches prefill's fixed-split kernel. Medium to high cost. Proposed by Rowan, from the paper survey, and by Emma Gemini.")
+  (:id "t-research-m5-tensor-kernels" :type :task :title "M5 tensor-unit kernels for prefill, verify spans and grouped MoE" :state :todo
+   :evidence ("https://arxiv.org/abs/2607.19438" "https://machinelearning.apple.com/research/exploring-llms-mlx-m5")
+   :note "Move prefill, verify-span and grouped MoE GEMMs onto the M5 tensor units. Reported: BaseRT up to 3.9x prefill and 1.33x decode vs MLX on M5 Pro; MLX on M5 TTFT 3.3-4.1x vs M4. W4A8 int8 prefill is covered by later-w4a8-int8 and not repeated here. Exact for FP16 paths; W4A8 is lossy. High cost. Proposed by Rowan, from the paper survey.")
+  (:id "t-research-loop-kv" :type :task :title "Cross-loop KV sharing or per-loop KV precision" :state :todo
+   :evidence ("https://arxiv.org/abs/2611.04137")
+   :note "Share or lower the precision of KV across loop iterations. Reported (LoopKV): 35% less KV than KIVI-4; some looped models lose accuracy under sharing. Lossy; gate on an Inkling evaluation. Medium cost. Proposed by Rowan, from the paper survey.")
+  (:id "t-research-adaptive-loops" :type :task :title "Adaptive loop count with continuous depth batching" :state :todo
+   :evidence ("https://arxiv.org/abs/2608.09444" "https://arxiv.org/abs/2610.09013" "https://arxiv.org/abs/2502.05171")
+   :note "Exit loops early per token and batch tokens at different depths. Reported: up to 30% fewer FLOPs. Lossy; check its interaction with LoopCD. Medium to high cost. Proposed by Rowan, from the paper survey.")
+  (:id "t-research-expert-union" :type :task :title "Batch-aware expert-union trimming" :state :todo
+   :evidence ("https://arxiv.org/abs/2602.07265" "https://arxiv.org/abs/2602.07616")
+   :note "Trim the union of experts a batch touches by rerouting low-weight picks to experts already loaded. Reported (XShare): 10-37% throughput. Slightly lossy; opt-in behind the quality replay. Medium cost. Proposed by Rowan, from the paper survey.")
+  (:id "t-research-kv3-rotated" :type :task :title "3-bit rotated KV after kv4" :state :todo
+   :evidence ("https://arxiv.org/abs/2504.19874")
+   :note "Go from 4-bit to about 3.5-bit rotated KV (TurboQuant). Reported: quality-neutral at 3.5 bits per channel. Lossy, behind the quality replay. Medium cost. Proposed by Rowan, from the paper survey.")
+  (:id "t-research-sparse-reuse" :type :task :title "Reuse sparse top-k selection across loops and adjacent layers" :state :todo
+   :evidence ("https://arxiv.org/abs/2611.03768")
+   :note "Score sparse-topk blocks once and reuse the selection across loop iterations and adjacent layers (multi-layer indexer). Gain: fewer sketch-scoring passes at 64K+. Lossy relative to per-layer selection; behind the quality replay. Medium cost. Proposed by Rowan, from the paper survey.")
+  (:id "t-research-tc-prefill-attn" :type :task :title "Tensor-core FlashAttention for long-context prefill" :state :todo
+   :evidence ("https://arxiv.org/abs/2307.08691" "https://arxiv.org/abs/2407.08608" "src/kernels.metal: k_attn_fixed_b_blk")
+   :note "Replace k_attn_fixed_b_blk's scalar dot loop with matmul2d tiles, keeping the fixed 256-token splits. Gain: targets the long-prefill gap above (FA-2, FA-3). ULP-level change unless shared with the cascade kernel. 4-5 days; her step 1, the register de-spill, is already done on rowan/prefill-partials @ f90d881. Proposed by Emma Gemini.")
+  (:id "t-research-hybrid-mixed" :type :task :title "True hybrid mixed steps: share GEMMs, keep decode attention" :state :todo
+   :evidence ("https://arxiv.org/abs/2403.02310" "src/kernels.metal: k_attn_grp_dec")
+   :note "Share only the QKV, WO, router and MoE GEMMs between decode and prefill rows, and keep k_attn_grp_dec for decode rows' attention (Sarathi-Serve). Explains why rowan/mixed-steps measured slower on M5. Bit-exact where crosspath holds. 3-4 days. Proposed by Emma Gemini.")
+  (:id "t-research-step-overlap" :type :task :title "Incremental DecAttnGroup caching and double-buffered step descriptors" :state :todo
+   :evidence ("src/engine.rs: DecAttnGroup")
+   :note "Rebuild only the active tail split of each DecAttnGroup per step, and double-buffer the step descriptor so the host encodes step t+1 while step t runs. Gain: less dark GPU time between steps (overlaps later-async-sample-cb). Bit-exact. 1-2 days, then 3-4 days plus a TLA+ model. Proposed by Emma Gemini.")
+  (:id "t-research-maxspans-256" :type :task :title "Lift MAX_SPANS from 128 to 256" :state :todo
+   :evidence ("src/main.rs:3100" "src/engine.rs: MAX_SPANS")
+   :note "Widen the u128 guided_logit_rows mask, b.lg_rows, DecodeSpanDesc and the arena bounds, re-modelled at 256. Gain: 256 lanes in one encode instead of two waves (the lane half of later-moe-bus-256). Exact. Medium cost. Proposed by Emma Gemini.")
+  (:id "t-research-molt" :type :task :title "Model-architecture watch: Mixture-of-Loops (MoLT) looped models" :state :todo
+   :evidence ("https://arxiv.org/abs/2611.34923" "https://github.com/hustvl/MoLT")
+   :note "Layers read keys and values from earlier positions across loops instead of passing the residual between loops, allowing single-traversal decoding. Reported: U-MoLT matches non-looped latency at about 113M parameters. Training-time architecture (400B-token pretrain or 100B-token adaptation), so it applies only if a MoLT-style model ships; then it needs a cross-loop attention path and per-loop KV storage. Moved here from rowan/roadmap-molt @ 77ce37c. Proposed by Rowan, from the paper survey.")))
