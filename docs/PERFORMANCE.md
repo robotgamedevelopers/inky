@@ -145,7 +145,7 @@ Even at short prompts (`256` tokens/stream, `llama-server` master `44d5087`, Met
 | `src/tokenizer.rs` | 16,094 | `3,950.7 ms` | **4,073.7** | `1,568.2 ms` | **81.62** | `672 MiB` | `1,713 MiB` | `4.2 MiB` |
 | `src/record.rs` (`-c 32768`) | 20,945 | `5,800.4 ms` | **3,610.9** (historical: v0.2.14, 2026-11-25) | `1,612.0 ms` | **79.41** | `856 MiB` | `1,713 MiB` | `4.2 MiB` |
 
-*(The `src/record.rs` row's prefill rate, 3,610.9 tok/s, is historical: measured at v0.2.14 on 2026-11-25, before v0.2.15's prefill changes. The v2.1.0 measurement replaces it: [v2.1.0 20,945-token prefill rate, from the release's M5 profile run].)*
+*(The `src/record.rs` row's prefill rate, 3,610.9 tok/s, is historical: measured at v0.2.14 on 2026-11-25, before v0.2.15's prefill changes. The current figure: measured at v2.0.1 on 2026-11-29 on an M5 Max, a 20,995-token prompt prefills at 1,030 to 1,165 tok/s with the default 4-bit cache.)*
 
 *(In `DESIGN.md` on the same machine, short-context pipelined decode reached `106 tok/s` and 2.4K-token prefill reached `4,531 tok/s`.)*
 

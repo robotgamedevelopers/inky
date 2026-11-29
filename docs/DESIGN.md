@@ -87,7 +87,7 @@ Decode steps (`encode_decode`): row-wise work through the tensor path, each lane
 | 128K | 33 | 14 | 78 | 2.4x |
 | ≈256K | 21 | 7 | 40 | 1.9x |
 
-(16K and up from `inky maxctx` on real code, 60 GB for lanes. The built-in long checkpoint is 262,000 tokens and the current context limit is 262,080.) The gain falls with context because each lane reads its own cache for every token; at 42K a lane already costs about 80% of that bandwidth floor. Historical (v0.1.0, measured 2026-11-23, before v0.2.15's prefill changes): prefill at 128K to about 256K ran at 875 tok/s, 214 s to the first token at about 256K. The v2.1.0 measurement replaces this figure: [v2.1.0 long-context prefill rate and time to first token, from the release's M5 profile run].
+(16K and up from `inky maxctx` on real code, 60 GB for lanes. The built-in long checkpoint is 262,000 tokens and the current context limit is 262,080.) The gain falls with context because each lane reads its own cache for every token; at 42K a lane already costs about 80% of that bandwidth floor. Historical (v0.1.0, measured 2026-11-23, before v0.2.15's prefill changes): prefill at 128K to about 256K ran at 875 tok/s, 214 s to the first token at about 256K. The current figure at 21K: measured at v2.0.1 on 2026-11-29 on an M5 Max, a 20,995-token prompt prefills at 1,030 to 1,165 tok/s with the default 4-bit cache.
 
 **Four cards at once through `inky serve`** (8 lanes, 131K context per lane), the tracer card four times: all four landed the same two-line fix as the merged change. 208 requests, 10.6 M prompt tokens of which 97% came from the lanes' kept prompts, 314 K prefilled, 53 K generated, largest prompt 97 K.
 
