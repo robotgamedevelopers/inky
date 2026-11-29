@@ -122,6 +122,9 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --dspark PATH     opt-in DSpark drafter GGUF for speculative decoding (default: off)
   --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
+  --pipeline-depth N
+                    decode steps in flight: 1 (default) waits for each step; 2 encodes the next step of
+                    GPU-sampled lanes while one runs (same tokens; drains for host sampling, admissions, stops)
   --full-attn-budget N
                     opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
   --sparse-topk N   dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (default 128 above 64K)
@@ -253,6 +256,13 @@ fn parse_loopcd_omega(flag: &str, value: &str) -> Result<f32, String> {
         return Err(format!("{flag} must be a finite number between 0 and 4"));
     }
     Ok(omega)
+}
+
+fn parse_pipeline_depth(flag: &str, value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(d) if (1..=serve::MAX_PIPELINE_DEPTH).contains(&d) => Ok(d),
+        _ => Err(format!("{flag} must be 1 or {}", serve::MAX_PIPELINE_DEPTH)),
+    }
 }
 
 fn parse_draft_k(flag: &str, value: &str) -> Result<usize, String> {
@@ -426,6 +436,7 @@ fn parse_serve(
         kv_stitch: true,
         ikv_dir: None,
         ikv_hmac_key: None,
+        pipeline_depth: 1,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
@@ -484,6 +495,7 @@ fn parse_serve(
             "--no-mpp" => o.no_mpp = true,
             "--dspark" => o.dspark = Some(std::path::PathBuf::from(value()?)),
             "--draft-k" => o.draft_k = parse_draft_k(flag, value()?)?,
+            "--pipeline-depth" => o.pipeline_depth = parse_pipeline_depth(flag, value()?)?,
             "--full-attn-budget" => o.full_attn_budget = Some(parse_full_attn_budget(flag, value()?)?),
             "--sparse-topk" => explicit_sparse_topk = Some(Some(parse_sparse_topk(flag, value()?)?)),
             "--no-sparse-topk" => explicit_sparse_topk = Some(None),

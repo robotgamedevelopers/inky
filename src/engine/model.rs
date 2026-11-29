@@ -215,7 +215,7 @@ impl PreparedModel {
             slot_kind: self.slot_kind, qcap: RefCell::new(None), ctr, layers: self.layers, loops: self.loops,
             tok_embd: self.tok_embd, tok_norm: self.tok_norm, output: self.output,
             output_norm: self.output_norm, output_res_query: self.output_res_query,
-            ar, abase: Cell::new(0), dstart: Cell::new(0), kv8, kv4, kvb, kv_row_bytes, k_dc_rot_off,
+            ar, abase: Cell::new(0), dstart: Cell::new(0), dbase: Cell::new(0), dstride: Cell::new(0), dregions: Cell::new(1), decode_feed: Cell::new(false), kv8, kv4, kvb, kv_row_bytes, k_dc_rot_off,
             ba: Default::default(), chunk,
             use_mpp,
             kv_window_pct: tuning.kv_window_pct,

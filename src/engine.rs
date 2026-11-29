@@ -244,7 +244,7 @@ pub const KERNELS_NON_MPP: &[&str] = &[
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2", "k_gumbel", "k_topk_cand1", "k_topk_cand2", "k_loopcd_blend", "k_dspark_reject", "k_topk",
     "k_gemm", "k_moe_gemm", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b",
     "k_postconv_state_dec", "k_state_upd", "k_state_keep", "k_kvprep_b", "k_kvprep_b_blk",
-    "k_attn_b", "k_attn_b_blk", "k_ctrl_apply_b", "k_tohalf", "k_kvcopy", "k_devcopy", "k_zero",
+    "k_attn_b", "k_attn_b_blk", "k_ctrl_apply_b", "k_tohalf", "k_kvcopy", "k_devcopy", "k_zero", "k_feed_tok",
     "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1",
     "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3",
     "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4",
@@ -318,6 +318,7 @@ pub const KERNELS: &[&str] = &[
     "k_kvcopy",
     "k_devcopy",
     "k_zero",
+    "k_feed_tok",
     "k_mix_b_1_1",
     "k_mix_b_2_1",
     "k_mix_b_3_1",
@@ -1298,6 +1299,14 @@ struct ArgmaxArgs {
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+struct FeedTokArgs {
+    desc_off: u32,
+    si: u32,
+    pos: u32,
+    n_vocab: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct SampArgs {
     logits_off: u32,
     n: u32,
@@ -1613,6 +1622,12 @@ pub struct Engine {
     abase: Cell<u32>,
     /// first float of the decode batch's lane arenas (see `ensure_dbatch`)
     dstart: Cell<u32>,
+    /// decode descriptor regions (`ensure_dbatch_regions`): the first region's start, the stride, and how many
+    dbase: Cell<u32>,
+    dstride: Cell<u32>,
+    dregions: Cell<u32>,
+    /// the next blocked decode step reads each lane's input token from its token buffer on the GPU (`k_feed_tok`)
+    decode_feed: Cell<bool>,
     pub kv8: bool,
     pub kv4: bool,
     kvb: usize,
@@ -4098,9 +4113,20 @@ impl Engine {
     /// in the activation buffer. Call after `ensure_batch` (a later batch arena may overlap it). Nothing may
     /// be in flight on the GPU.
     pub fn ensure_dbatch(&self, n: usize) {
+        self.ensure_dbatch_regions(n, 1);
+    }
+    /// [`Engine::ensure_dbatch`] with `regions` copies of the decode-batch region, so that up to `regions`
+    /// decode steps of `n` lanes can be in flight at once, each reading descriptors the host wrote into its own
+    /// region ([`Engine::encode_decode_lookahead`], src/serve/pipeline.rs). Region 0 is `ensure_dbatch`'s.
+    pub fn ensure_dbatch_regions(&self, n: usize, regions: usize) {
+        assert!((1..=4).contains(&regions), "ensure_dbatch_regions: {regions} regions");
         let start = (self.ar.total).max(self.ba.get().end);
-        let need = (start as usize + n * self.ar.total as usize + decode_batch_extra_floats(n, self.max_ctx)) * 4;
+        let stride = (n * self.ar.total as usize + decode_batch_extra_floats(n, self.max_ctx)).div_ceil(64) * 64;
+        let need = (start as usize + regions * stride) * 4;
         self.dstart.set(start);
+        self.dbase.set(start);
+        self.dstride.set(u32::try_from(stride).expect("decode region stride fits u32"));
+        self.dregions.set(regions as u32);
         if self.act.borrow().length() < need {
             let nb = self.gpu.buffer(need);
             unsafe {
@@ -6525,12 +6551,44 @@ impl Engine {
     /// failed): every chunk ran before it on the queue. Errors name the first chunk that did not complete; `Ok` is the
     /// chunks' summed GPU busy milliseconds.
     pub fn finish_decode_chunks(&self) -> Result<f64, String> {
-        let chunks = std::mem::take(&mut *self.early_cbs.borrow_mut());
+        Self::finish_chunks(self.take_decode_chunks())
+    }
+    /// The chunks of the last chunked decode step, handed to the caller so another step can be encoded while this
+    /// one runs (the decode lookahead); finish them with [`Engine::finish_chunks`] once its `cb` has completed.
+    pub fn take_decode_chunks(&self) -> Vec<CmdBuf> {
+        std::mem::take(&mut *self.early_cbs.borrow_mut())
+    }
+    /// [`Engine::finish_decode_chunks`] for chunks taken with [`Engine::take_decode_chunks`].
+    pub fn finish_chunks(chunks: Vec<CmdBuf>) -> Result<f64, String> {
         chunk_statuses(chunks.iter().map(|c| {
             c.waitUntilCompleted();
             (c.status(), c.error().map(|e| e.to_string()))
         }))?;
         Ok(chunks.iter().map(|c| (c.GPUEndTime() - c.GPUStartTime()) * 1e3).sum())
+    }
+    /// Whether a decode step at these positions may be encoded while another decode step is in flight: two
+    /// decode regions exist ([`Engine::ensure_dbatch_regions`]) and the step writes no host data outside its
+    /// region (no sparse top-k task lists or sketch catch-up, which share one buffer).
+    pub fn decode_lookahead_ok(&self, mut positions: impl Iterator<Item = usize>) -> bool {
+        self.dregions.get() >= 2 && positions.all(|pos| self.sparse_plan_at(pos).passthrough)
+    }
+    /// Encode a decode step of Layer 3 lanes while the previous decode step may still be running (src/serve/pipeline.rs,
+    /// specs/DecodePipeline.tla): its descriptors go to decode region `region`, and each lane's input token is read
+    /// on the GPU from `toks[p0]`, where the previous step's GPU sampling writes it, rather than by the host now.
+    /// Otherwise the same step as [`Engine::encode_decode_chunked`] with no LoopCD: the same kernels in the same order
+    /// on the same inputs, so the same bits. The previous step's chunks must have been taken
+    /// ([`Engine::take_decode_chunks`]).
+    pub fn encode_decode_lookahead(&self, cb: &CmdBuf, spans: &[Span], chunk_layers: usize, region: usize) {
+        assert!(self.early_cbs.borrow().is_empty(), "encode_decode_lookahead: take the previous step's chunks first");
+        assert!(region < self.dregions.get() as usize, "decode region {region} was not allocated");
+        assert!(spans.iter().all(|s| s.t == 1 && s.lane.use_blocks.get()), "a lookahead decodes Layer 3 lanes");
+        assert!(self.decode_lookahead_ok(spans.iter().map(|s| s.p0)), "this decode step cannot be looked ahead");
+        let omegas = vec![0.0f32; spans.len()];
+        self.dstart.set(self.dbase.get() + region as u32 * self.dstride.get());
+        self.decode_feed.set(true);
+        self.encode_spans_x(cb, spans, true, None, false, true, None, Some(&omegas), None, chunk_layers);
+        self.decode_feed.set(false);
+        self.dstart.set(self.dbase.get());
     }
     /// After a failed or timed-out wait: forget the chunks without blocking on them (the step has failed).
     pub fn discard_decode_chunks(&self) {
@@ -6696,7 +6754,12 @@ impl Engine {
                     assert!(Rc::ptr_eq(&slot.slab, &self.blocked_slab), "blocked lane belongs to a different Engine");
                     let pos = sp.p0;
                     assert!(pos * 4 < sp.lane.toks.length(), "decode pos {pos} out of bounds for lane.toks");
-                    let tok_id = unsafe { *(sp.lane.toks.contents().as_ptr() as *const i32).add(pos) };
+                    // A lookahead step's input is still being sampled by the step in flight: k_feed_tok copies it.
+                    let tok_id = if self.decode_feed.get() {
+                        0
+                    } else {
+                        unsafe { *(sp.lane.toks.contents().as_ptr() as *const i32).add(pos) }
+                    };
                     let (swa_first_pos, _sk, _swa_sp_lo, swa_nsplit) = decode_split_grid(true, pos, self.max_ctx);
                     let swa_nkeys = pos + 1 - swa_first_pos;
                     let sp_plan = self.sparse_plan_at(pos);
@@ -6958,6 +7021,14 @@ impl Engine {
             e.buf(slab.bt_buf.as_ref().expect("blocked slab missing bt_buf"), 0, 8);
             if chunk > 0 {
                 slab_bufs = Some((slab.cs_buf.clone().expect("cs_buf"), slab.bt_buf.clone().expect("bt_buf")));
+            }
+            if self.decode_feed.get() {
+                for (si, sp) in spans.iter().enumerate() {
+                    let fa = FeedTokArgs { desc_off, si: si as u32, pos: sp.p0 as u32, n_vocab: self.n_vocab as u32 };
+                    e.buf(&sp.lane.toks, 0, 6);
+                    self.go_nb(&e, C_EMBED, "k_feed_tok", &fa, (1, 1, 1), 32);
+                }
+                e.barrier();
             }
             let ea = EmbedDecArgs {
                 emb_lo: self.tok_embd.off as u32,

@@ -539,6 +539,18 @@ struct DecodeSpanDesc {
     float swa_tau;
     uint  full_recent_start;
 };
+// Decode lookahead (src/serve/pipeline.rs): a step committed while its predecessor runs takes each lane's input token
+// from the lane's token buffer, where the predecessor's sampling wrote it, into the span's descriptor before
+// k_embed_dec reads it. An invalid draw (-1) becomes token 0: that lane fails on the host and its slot is discarded.
+struct FeedTokArgs { uint desc_off, si, pos, n_vocab; };
+
+kernel void k_feed_tok(device float * A [[buffer(2)]], constant FeedTokArgs & a [[buffer(5)]], device const int * toks [[buffer(6)]],
+                       uint tid [[thread_position_in_grid]]) {
+    if (tid != 0) return;
+    const int t = toks[a.pos];
+    device DecodeSpanDesc * d = (device DecodeSpanDesc *) (A + a.desc_off) + a.si;
+    d->tok_id = (t >= 0 && uint(t) < a.n_vocab) ? t : 0;
+}
 
 struct EmbedDecArgs { uint emb_lo, emb_hi, row_bytes, norm_off, out_off, desc_off; float eps; uint pad; };
 

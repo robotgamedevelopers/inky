@@ -80,6 +80,12 @@ pub(super) struct Counters {
     pub(super) output: usize,
     pub(super) admit_deferrals: u64,
     pub(super) step_deferrals: u64,
+    /// decode steps the host handled, of them committed behind another (the lookahead), slots discarded
+    pub(super) decode_steps: u64,
+    pub(super) lookahead_steps: u64,
+    pub(super) discarded_slots: u64,
+    /// summed GPU busy milliseconds of those decode steps
+    pub(super) decode_gpu_ms: f64,
 }
 
 impl Counters {
@@ -95,6 +101,10 @@ impl Counters {
             output: 0,
             admit_deferrals: 0,
             step_deferrals: 0,
+            decode_steps: 0,
+            lookahead_steps: 0,
+            discarded_slots: 0,
+            decode_gpu_ms: 0.0,
         }
     }
 

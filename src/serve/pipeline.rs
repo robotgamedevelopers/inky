@@ -32,6 +32,7 @@ pub(crate) enum StepKind {
 /// One committed step the host has not finished handling yet.
 #[derive(Clone, Debug)]
 pub(crate) struct QueuedStep {
+    #[allow(dead_code)] // read by the trace driver
     pub(crate) id: u64,
     pub(crate) kind: StepKind,
     /// lanes the step computes, in its span order
@@ -66,15 +67,20 @@ pub(crate) struct DecodePipeline {
 impl DecodePipeline {
     /// `depth` steps at most in flight: 1 is the unpipelined scheduler, 2 looks one step ahead.
     pub(crate) fn new(depth: usize) -> Self {
-        assert!((1..=MAX_PIPELINE_DEPTH).contains(&depth), "pipeline depth {depth} is outside 1..={MAX_PIPELINE_DEPTH}");
+        assert!(
+            (1..=MAX_PIPELINE_DEPTH).contains(&depth),
+            "pipeline depth {depth} is outside 1..={MAX_PIPELINE_DEPTH}"
+        );
         Self { depth, q: VecDeque::new(), next_id: 1 }
     }
     pub(crate) fn depth(&self) -> usize {
         self.depth
     }
+    #[allow(dead_code)] // read by the trace driver (scripts/pipeline-traces.rs)
     pub(crate) fn next_id(&self) -> u64 {
         self.next_id
     }
+    #[allow(dead_code)] // read by the trace driver
     pub(crate) fn queued(&self) -> impl Iterator<Item = &QueuedStep> {
         self.q.iter()
     }
@@ -119,6 +125,7 @@ impl DecodePipeline {
         id
     }
     /// The oldest step's id, which the host waits for next.
+    #[allow(dead_code)] // read by the trace driver
     pub(crate) fn oldest(&self) -> Option<&QueuedStep> {
         self.q.front()
     }

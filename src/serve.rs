@@ -32,8 +32,11 @@ mod reply;
 #[cfg(test)]
 #[path = "serve/step_trace.rs"]
 mod scheduler_trace;
+mod pipeline;
 mod step;
 mod timing;
+pub(crate) use pipeline::MAX_PIPELINE_DEPTH;
+use pipeline::{DecodePipeline, StepKind};
 use block_cache::{
     compute_block_hashes, effective_pf_target, find_prefill_leaders, AdmitBindOutcome, InflightLaneReserve,
     InflightPrefillLane, LaneBlockState, PreparedInflightCohort, ServeBlockCache,
@@ -104,6 +107,9 @@ pub struct ServeOpts {
     pub ikv_dir: Option<std::path::PathBuf>,
     /// mandatory HMAC-SHA256 authentication key when `--ikv-dir` is set (`--ikv-key-env`)
     pub ikv_hmac_key: Option<crate::ikv::IkvHmacKey>,
+    /// decode steps in flight (`--pipeline-depth`): 1 waits for each step before encoding the next; 2 encodes a
+    /// GPU-sampled step while its predecessor runs (src/serve/pipeline.rs, specs/DecodePipeline.tla)
+    pub pipeline_depth: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -485,6 +491,37 @@ impl LaneS {
         Some(active)
     }
 
+    /// Release a lane that is done for `reason` (from [`Active::emit_ready`]): a client that went away is a
+    /// cancellation, otherwise the stream ends with `Ev::Done`.
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &mut self,
+        i: usize,
+        reason: &'static str,
+        eng: &Engine,
+        cache: &mut ServeBlockCache,
+        planner: &mut crate::scheduler::ServeStepPlanner,
+        metrics: &Mutex<Counters>,
+        tick_seq: &mut u64,
+    ) {
+        let Some(a) = self.release_job(eng, cache, metrics, tick_seq) else { return };
+        if reason == "cancelled" {
+            a.log_cancellation(i);
+            let _ = planner.request_cancel(i);
+        } else {
+            // Keep HTTP `cached_tokens` strictly equal to exact prefix-matched tokens (`a.cached`)
+            // so shifted-span stitching cannot leak cross-request substring matches via API usage.
+            let _ = a.job.out.send(Ev::Done {
+                prompt: a.pf_end,
+                cached: a.cached,
+                gen: a.gen,
+                reason,
+                timing: a.timing.snapshot(),
+            });
+            planner.on_finish(i);
+        }
+    }
+
     fn fail(
         &mut self,
         eng: &Engine,
@@ -596,6 +633,85 @@ impl Active {
             }
         }
         self.sampler.sample_next_with_ban_and_softcap(logits, ban, softcap)
+    }
+
+    /// Send the tokens sampled and not yet sent, unless the client is backpressured (they wait). `Some(reason)`
+    /// when the stream is done: the client went away (`"cancelled"`), a stop token, or a length limit.
+    fn emit_ready(&mut self, stop: &[u32], max_ctx: usize, outputs: &mut usize) -> Option<&'static str> {
+        if !self.emit_q.is_empty() {
+            while !self.job.out.backpressured() {
+                let tok = self.emit_q.pop_front()?;
+                let gone = self.job.out.send(Ev::Tok(tok)).is_err();
+                self.gen += 1;
+                *outputs += 1;
+                let reason = if gone {
+                    "cancelled"
+                } else if stop.contains(&tok) {
+                    "stop"
+                } else if self.gen >= self.job.max || (self.emit_q.is_empty() && self.n_past + 2 >= max_ctx) {
+                    "length"
+                } else {
+                    continue;
+                };
+                self.emit_q.clear();
+                return Some(reason);
+            }
+            return None;
+        }
+        let tok = self.pending?;
+        if self.n_past < self.pf_end {
+            return None;
+        }
+        // a token is emitted once, right after it is sampled: then n_past - pf_end == gen
+        let fresh = self.n_past == self.pf_end + self.gen;
+        if !fresh || self.job.out.backpressured() {
+            return None;
+        }
+        let gone = self.job.out.send(Ev::Tok(tok)).is_err();
+        self.gen += 1;
+        *outputs += 1;
+        if gone {
+            Some("cancelled")
+        } else if stop.contains(&tok) {
+            Some("stop")
+        } else if self.gen >= self.job.max || self.n_past + 2 >= max_ctx {
+            Some("length")
+        } else {
+            None
+        }
+    }
+
+    /// Whether the lane's stream ends at the tokens it has sampled, sent or not: the condition
+    /// [`Active::emit_ready`] will find, known before the client can take them (the decode lookahead's discard).
+    fn ends_at_sampled(&self, stop: &[u32], max_ctx: usize) -> bool {
+        if self.n_past < self.pf_end {
+            return false;
+        }
+        let sampled = self.n_past - self.pf_end + 1;
+        self.job.out.cancelled()
+            || self.emit_q.iter().chain(self.pending.iter()).any(|t| stop.contains(t))
+            || sampled >= self.job.max
+            || self.n_past + 2 >= max_ctx
+    }
+
+    /// Whether the decode step after the one in flight can take this lane's input from the token that step samples
+    /// on the GPU, with nothing for the host to decide in between (the decode lookahead, src/serve/pipeline.rs):
+    /// GPU Gumbel or greedy sampling, no tool-call grammar, no LoopCD, no thinking budget about to force a token,
+    /// a client taking tokens, and a stream that does not end by length at that token (a stop token is only known
+    /// after the step, and the lookahead's slot is then discarded).
+    fn feeds_on_gpu(&self, max_ctx: usize) -> bool {
+        let p = self.n_past;
+        p >= self.pf_end
+            && self.pending.is_some()
+            && self.emit_q.is_empty()
+            && self.uses_gpu_gumbel()
+            && self.tool_grammar.is_none()
+            && self.job.loopcd_omega == 0.0
+            && !(self.think.budget > 0 && self.think.in_think && self.think.used >= self.think.budget)
+            && !self.job.out.cancelled()
+            && !self.job.out.backpressured()
+            && p + 2 - self.pf_end < self.job.max
+            && p + 3 < max_ctx
     }
 
     fn commit_sampled_token(&mut self, raw_tok: u32, sp: &Specials, vocab: &crate::json_grammar::VocabBytes, eos: u32) {
@@ -994,6 +1110,113 @@ fn release_cancelled_waiting(
     }
 }
 
+/// A decode step committed and not yet handled by the host.
+struct InFlightDecode {
+    cb: CmdBuf,
+    /// lanes in span order
+    lanes: Vec<usize>,
+    /// rows whose GPU top-k candidates were encoded (`encode_topk_rows`)
+    topk: Vec<bool>,
+    began: Instant,
+    /// the step's chunks once taken from the engine (`None`: still the engine's, see `encode_decode_chunked`)
+    chunks: Option<Vec<CmdBuf>>,
+    /// committed behind another decode step, its inputs fed on the GPU
+    lookahead: bool,
+}
+
+/// How a lane whose stream ended during a decode run is released, once no queued step writes it.
+enum LaneEnd {
+    Finish(&'static str),
+    Fail(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn end_lane(
+    l: &mut LaneS,
+    i: usize,
+    end: LaneEnd,
+    eng: &Engine,
+    cache: &mut ServeBlockCache,
+    planner: &mut crate::scheduler::ServeStepPlanner,
+    metrics: &Mutex<Counters>,
+    tick_seq: &mut u64,
+) {
+    match end {
+        LaneEnd::Finish(reason) => l.finish(i, reason, eng, cache, planner, metrics, tick_seq),
+        LaneEnd::Fail(message) => {
+            l.fail(eng, cache, message, metrics, tick_seq);
+            planner.on_finish(i);
+        }
+    }
+}
+
+/// Encode and commit the decode step behind `cur` (src/serve/pipeline.rs, specs/DecodePipeline.tla) for the lanes
+/// `book` allows whose next input `cur` samples on the GPU, or `None` to drain: no such lane, a step the engine
+/// cannot look ahead, or no free block for a lane's next position (the next ordinary step tries again).
+#[allow(clippy::too_many_arguments)]
+fn decode_lookahead(
+    eng: &Engine,
+    lanes: &[LaneS],
+    cache: &mut ServeBlockCache,
+    book: &mut DecodePipeline,
+    planner: &crate::scheduler::ServeStepPlanner,
+    cur: &mut InFlightDecode,
+    sp: &Specials,
+    cb_chunk: usize,
+) -> Option<InFlightDecode> {
+    let plan = book.plan_lookahead(|i| {
+        planner.state(i) == crate::scheduler::LaneState::InStep
+            && lanes[i].job.as_ref().is_some_and(|a| a.feeds_on_gpu(eng.max_ctx))
+    })?;
+    let pos: Vec<usize> = plan.lanes.iter().map(|&i| lanes[i].job.as_ref().map_or(0, |a| a.n_past) + 1).collect();
+    if !eng.decode_lookahead_ok(pos.iter().copied()) {
+        return None;
+    }
+    {
+        let mut pools = eng.block_pool().borrow_mut();
+        for (&i, &p) in plan.lanes.iter().zip(&pos) {
+            let mut tbl = lanes[i].lane.block_table().borrow_mut();
+            if cache.ensure_span_blocks(&mut pools, &mut tbl, p, 1).is_err() {
+                return None;
+            }
+        }
+    }
+    if cur.chunks.is_none() {
+        cur.chunks = Some(eng.take_decode_chunks());
+    }
+    let began = Instant::now();
+    let cb = eng.gpu.cmd();
+    {
+        let spans: Vec<Span> =
+            plan.lanes.iter().zip(&pos).map(|(&i, &p)| Span { lane: &lanes[i].lane, p0: p, t: 1 }).collect();
+        eng.encode_decode_lookahead(&cb, &spans, cb_chunk, plan.region as usize);
+        let gumbels: Vec<crate::engine::GumbelSpan<'_>> = plan
+            .lanes
+            .iter()
+            .zip(&pos)
+            .enumerate()
+            .map(|(k, (&i, &p))| {
+                let a = lanes[i].job.as_ref().expect("a lookahead lane has a job");
+                crate::engine::GumbelSpan {
+                    span_idx: k,
+                    lane: &lanes[i].lane,
+                    out_index: p + 1,
+                    seed: a.job.seed,
+                    pos: p + 1,
+                    temp: a.job.temp,
+                    ban_tok: a.think.ban_token(sp),
+                }
+            })
+            .collect();
+        eng.encode_gumbel_spans(&cb, &gumbels);
+    }
+    cb.commit();
+    let chunks = eng.take_decode_chunks();
+    book.commit_lookahead(&plan, plan.lanes.clone(), false);
+    let topk = vec![false; plan.lanes.len()];
+    Some(InFlightDecode { cb, lanes: plan.lanes, topk, began, chunks: Some(chunks), lookahead: true })
+}
+
 fn fail_step(
     eng: &Engine,
     cache: &mut ServeBlockCache,
@@ -1280,6 +1503,7 @@ fn scheduler(
     health: Arc<SchedulerHealth>,
     deferrals: Arc<DeferralCounters>,
     dspark_rt: Option<&DsparkRuntime>,
+    pipeline_depth: usize,
     #[cfg(test)] mut admissions: Option<&mut Vec<[crate::scheduler::LaneState; 4]>>,
 ) {
     let mut lanes: Vec<LaneS> = (0..nlanes)
@@ -1320,7 +1544,9 @@ fn scheduler(
     };
     let mut prev_starts_spilled = 0u64;
     let mut checkpoints_sealed = false;
-    loop {
+    let mut book = DecodePipeline::new(pipeline_depth);
+    'sched: loop {
+        debug_assert!(book.may_admit(), "between scheduler iterations nothing is in flight");
         complete_ready_restores(
             eng,
             &mut cache,
@@ -1957,9 +2183,12 @@ fn scheduler(
                     live_sp.iter().map(|&(i, p0, t)| lanes[i].job.as_ref().filter(|a| many && p0 + t == a.pf_end)),
                 );
                 cb.commit();
+                // the host draws first tokens from this step's logits: nothing is committed behind it
+                book.commit_step(StepKind::Prefill, live_sp.iter().map(|&(i, _, _)| i).collect(), true);
                 let waiting_cancelled =
                     overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
                 if let Err(e) = wait_committed_step_bounded(&cb, "prefill", health.gpu_step_timeout(), Some(&health)) {
+                    let _ = book.complete_oldest();
                     fail_step(
                         eng,
                         &mut cache,
@@ -1984,6 +2213,7 @@ fn scheduler(
                     );
                     continue;
                 }
+                let _ = book.complete_oldest();
                 eng.commit_sketch_updates_for(&cb);
                 let elapsed = began.elapsed();
                 let before_starts = cache.stats().start_points_saved;
@@ -2592,17 +2822,193 @@ fn scheduler(
                     eng.encode_gumbel_spans(&cb, &gumbels);
                     let topk = encode_topk_rows(eng, &cb, live_dec.iter().map(|&i| lanes[i].job.as_ref()));
                     cb.commit();
-                    let waiting_cancelled =
-                        overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
-                    if let Err(e) = wait_committed_step_bounded(&cb, "decode", health.gpu_step_timeout(), Some(&health))
-                        .and_then(|()| eng.finish_decode_chunks().map(drop))
-                    {
-                        eng.discard_decode_chunks();
-                        fail_step(eng, &mut cache, &mut lanes, live_dec.iter().copied(), e, metrics, &mut tick_seq);
-                        let _ = planner.complete_step();
-                        for i in live_dec {
-                            planner.on_finish(i);
+                    // The decode lookahead (`--pipeline-depth 2`, src/serve/pipeline.rs, specs/DecodePipeline.tla):
+                    // while `cur` runs, the step behind it (`ahead`) is encoded and committed for the lanes whose
+                    // next input `cur` samples on the GPU. With depth 1 this loop runs once, as before.
+                    let host_reads =
+                        live_dec.iter().any(|&i| lanes[i].job.as_ref().is_some_and(|a| !a.uses_gpu_gumbel()));
+                    book.commit_step(StepKind::Decode, live_dec.clone(), host_reads);
+                    let mut cur = InFlightDecode { cb, lanes: live_dec, topk, began, chunks: None, lookahead: false };
+                    let mut ended: Vec<(usize, LaneEnd)> = Vec::new();
+                    let mut run_outputs = 0usize;
+                    loop {
+                        // Drain when a request waits for a free lane, or a lane outside the run could step.
+                        let others_wait = (!queue.is_empty() && lanes.iter().any(|l| l.job.is_none()))
+                            || lanes.iter().enumerate().any(|(j, l)| {
+                                !cur.lanes.contains(&j)
+                                    && l.job.as_ref().is_some_and(|a| {
+                                        let s = a.step_input(true);
+                                        planner.state(j) == crate::scheduler::LaneState::Ready
+                                            && !a.job.out.cancelled()
+                                            && !a.job.out.backpressured()
+                                            && !pool_deferred[j]
+                                            && !cache.has_pending_ikv_stage(j)
+                                            && (s.pf_end > s.n_past || s.has_pending_decode)
+                                    })
+                            });
+                        let ahead = if book.depth() > 1 && !others_wait {
+                            decode_lookahead(eng, &lanes, &mut cache, &mut book, &planner, &mut cur, &sp, cb_chunk)
+                        } else {
+                            None
+                        };
+                        let waiting_cancelled =
+                            overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
+                        let waited =
+                            wait_committed_step_bounded(&cur.cb, "decode", health.gpu_step_timeout(), Some(&health))
+                                .and_then(|()| match cur.chunks.take() {
+                                    Some(chunks) => Engine::finish_chunks(chunks),
+                                    None => eng.finish_decode_chunks(),
+                                });
+                        let chunk_ms = match waited {
+                            Ok(ms) => ms,
+                            Err(e) => {
+                            eng.discard_decode_chunks();
+                            let _ = book.complete_oldest();
+                            let mut affected = cur.lanes.clone();
+                            if let Some(behind) = ahead {
+                                // it runs after `cur` on the queue: wait (bounded) before releasing what it writes
+                                let _ = wait_committed_step_bounded(&behind.cb, "decode", health.gpu_step_timeout(), None);
+                                let _ = book.complete_oldest();
+                                affected.extend(behind.lanes.iter().copied().filter(|i| !cur.lanes.contains(i)));
+                            }
+                            for (i, end) in ended.drain(..) {
+                                end_lane(&mut lanes[i], i, end, eng, &mut cache, &mut planner, metrics, &mut tick_seq);
+                            }
+                            fail_step(eng, &mut cache, &mut lanes, affected.iter().copied(), e, metrics, &mut tick_seq);
+                            let _ = planner.complete_step();
+                            for i in affected {
+                                planner.on_finish(i);
+                            }
+                            release_cancelled_waiting(
+                                &waiting_cancelled,
+                                eng,
+                                &mut cache,
+                                &mut lanes,
+                                &mut planner,
+                                metrics,
+                                &mut tick_seq,
+                            );
+                            if run_outputs > 0 {
+                                metrics.lock().unwrap_or_else(|e| e.into_inner()).output += run_outputs;
+                            }
+                            continue 'sched;
                         }
+                        };
+                        eng.commit_sketch_updates_for(&cur.cb);
+                        let step = book.complete_oldest();
+                        {
+                            let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner());
+                            m.decode_steps += 1;
+                            m.lookahead_steps += u64::from(cur.lookahead);
+                            m.discarded_slots += step.dropped.len() as u64;
+                            m.decode_gpu_ms += chunk_ms + (cur.cb.GPUEndTime() - cur.cb.GPUStartTime()) * 1e3;
+                        }
+                        debug_assert_eq!(step.lanes, cur.lanes, "the host waits for steps in commit order");
+                        {
+                            let mut pools = eng.block_pool().borrow_mut();
+                            for &i in &cur.lanes {
+                                if step.discarded(i) {
+                                    continue;
+                                }
+                                let l = &mut lanes[i];
+                                let Some(pos) = l.job.as_ref().map(|a| a.n_past) else { continue };
+                                let mut tbl = l.lane.block_table().borrow_mut();
+                                cache.finish_decode_span(&mut pools, &mut tbl, &mut l.blocks, pos);
+                            }
+                        }
+                        let elapsed = cur.began.elapsed();
+                        for (k, &i) in cur.lanes.iter().enumerate() {
+                            // a lane that stopped in the step before: this slot's token is never sent
+                            if step.discarded(i) {
+                                continue;
+                            }
+                            let l = &mut lanes[i];
+                            let Some(a) = l.job.as_mut() else { continue };
+                            if a.n_past < a.pf_end {
+                                a.timing.prefill.add(1, elapsed);
+                                metrics.lock().unwrap_or_else(|e| e.into_inner()).input += 1;
+                            } else {
+                                a.timing.generation.add(1, elapsed);
+                            }
+                            if cur.lookahead && a.emit_q.is_empty() && a.n_past == a.pf_end + a.gen {
+                                // the token this step was fed is not sent yet (backpressure): it goes out first
+                                a.emit_q.extend(a.pending);
+                            }
+                            a.n_past += 1;
+                            if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
+                                let _ = planner.request_cancel(i);
+                                book.retire(i);
+                            } else {
+                                let sampled = if a.uses_gpu_gumbel() {
+                                    eng.on(&l.lane).sampled_token_at(a.n_past)
+                                } else if cur.topk[k] && a.uses_gpu_topk() {
+                                    a.sample_gpu_topk_token(eng, k, &sp, &vocab_bytes)
+                                } else {
+                                    a.sample_cpu_token(
+                                        &eng.span_logits(k),
+                                        eng.effective_sampler_softcap(k),
+                                        &sp,
+                                        &vocab_bytes,
+                                    )
+                                };
+                                match sampled {
+                                    Ok(tok) => {
+                                        a.commit_sampled_token(tok, &sp, &vocab_bytes, tk.eos);
+                                        if !a.emit_q.is_empty() {
+                                            a.emit_q.extend(a.pending);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if book.in_flight(i) {
+                                            book.retire(i);
+                                            ended.push((i, LaneEnd::Fail(e.into())));
+                                        } else {
+                                            l.fail(eng, &mut cache, e.into(), metrics, &mut tick_seq);
+                                            planner.on_finish(i);
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if ahead.is_some() {
+                                    // The run goes on: send now, and if the stream ends here, discard the lane's
+                                    // slot in the step behind (released once that step has run).
+                                    if let Some(r) = a.emit_ready(&stop, eng.max_ctx, &mut run_outputs) {
+                                        book.retire(i);
+                                        ended.push((i, LaneEnd::Finish(r)));
+                                    } else if a.ends_at_sampled(&stop, eng.max_ctx) {
+                                        book.retire(i);
+                                    }
+                                }
+                            }
+                        }
+                        let mut e = 0;
+                        while e < ended.len() {
+                            if book.may_release(ended[e].0) {
+                                let (i, end) = ended.remove(e);
+                                end_lane(&mut lanes[i], i, end, eng, &mut cache, &mut planner, metrics, &mut tick_seq);
+                            } else {
+                                e += 1;
+                            }
+                        }
+                        let Some(behind) = ahead else {
+                            debug_assert!(book.is_drained() && ended.is_empty(), "a run ends drained");
+                            for cancelled_i in planner.complete_step() {
+                                if let Some(a) = lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq)
+                                {
+                                    a.log_cancellation(cancelled_i);
+                                }
+                            }
+                            release_cancelled_waiting(
+                                &waiting_cancelled,
+                                eng,
+                                &mut cache,
+                                &mut lanes,
+                                &mut planner,
+                                metrics,
+                                &mut tick_seq,
+                            );
+                            break;
+                        };
                         release_cancelled_waiting(
                             &waiting_cancelled,
                             eng,
@@ -2612,67 +3018,12 @@ fn scheduler(
                             metrics,
                             &mut tick_seq,
                         );
-                        continue;
+                        cur = behind;
+                        health.begin_step(Instant::now());
                     }
-                    eng.commit_sketch_updates_for(&cb);
-                    {
-                        let mut pools = eng.block_pool().borrow_mut();
-                        for &i in &live_dec {
-                            let l = &mut lanes[i];
-                            let Some(pos) = l.job.as_ref().map(|a| a.n_past) else { continue };
-                            let mut tbl = l.lane.block_table().borrow_mut();
-                            cache.finish_decode_span(&mut pools, &mut tbl, &mut l.blocks, pos);
-                        }
+                    if run_outputs > 0 {
+                        metrics.lock().unwrap_or_else(|e| e.into_inner()).output += run_outputs;
                     }
-                    let elapsed = began.elapsed();
-                    for (k, &i) in live_dec.iter().enumerate() {
-                        let l = &mut lanes[i];
-                        let Some(a) = l.job.as_mut() else { continue };
-                        if a.n_past < a.pf_end {
-                            a.timing.prefill.add(1, elapsed);
-                            metrics.lock().unwrap_or_else(|e| e.into_inner()).input += 1;
-                        } else {
-                            a.timing.generation.add(1, elapsed);
-                        }
-                        a.n_past += 1;
-                        if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
-                            let _ = planner.request_cancel(i);
-                        } else {
-                            let sampled = if a.uses_gpu_gumbel() {
-                                eng.on(&l.lane).sampled_token_at(a.n_past)
-                            } else if topk[k] && a.uses_gpu_topk() {
-                                a.sample_gpu_topk_token(eng, k, &sp, &vocab_bytes)
-                            } else {
-                                a.sample_cpu_token(
-                                    &eng.span_logits(k),
-                                    eng.effective_sampler_softcap(k),
-                                    &sp,
-                                    &vocab_bytes,
-                                )
-                            };
-                            match sampled {
-                                Ok(tok) => a.commit_sampled_token(tok, &sp, &vocab_bytes, tk.eos),
-                                Err(e) => {
-                                    l.fail(eng, &mut cache, e.into(), metrics, &mut tick_seq);
-                                    planner.on_finish(i);
-                                }
-                            }
-                        }
-                    }
-                    for cancelled_i in planner.complete_step() {
-                        if let Some(a) = lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq) {
-                            a.log_cancellation(cancelled_i);
-                        }
-                    }
-                    release_cancelled_waiting(
-                        &waiting_cancelled,
-                        eng,
-                        &mut cache,
-                        &mut lanes,
-                        &mut planner,
-                        metrics,
-                        &mut tick_seq,
-                    );
                 }
             }
             None => {
@@ -2696,72 +3047,9 @@ fn scheduler(
         // emit the tokens just sampled; finish lanes that stopped or whose client went away
         let mut outputs = 0usize;
         for (i, l) in lanes.iter_mut().enumerate() {
-            let reason = {
-                let Some(a) = l.job.as_mut() else { continue };
-                if !a.emit_q.is_empty() {
-                    let mut done_reason = None;
-                    while !a.job.out.backpressured() {
-                        let Some(tok) = a.emit_q.pop_front() else { break };
-                        let gone = a.job.out.send(Ev::Tok(tok)).is_err();
-                        a.gen += 1;
-                        outputs += 1;
-                        if gone {
-                            a.emit_q.clear();
-                            done_reason = Some("cancelled");
-                            break;
-                        } else if stop.contains(&tok) {
-                            a.emit_q.clear();
-                            done_reason = Some("stop");
-                            break;
-                        } else if a.gen >= a.job.max || (a.emit_q.is_empty() && a.n_past + 2 >= eng.max_ctx) {
-                            a.emit_q.clear();
-                            done_reason = Some("length");
-                            break;
-                        }
-                    }
-                    done_reason
-                } else {
-                    let Some(tok) = a.pending else { continue };
-                    if a.n_past < a.pf_end {
-                        continue;
-                    }
-                    // a token is emitted once, right after it is sampled: then n_past - pf_end == gen
-                    let fresh = a.n_past == a.pf_end + a.gen;
-                    if !fresh || a.job.out.backpressured() {
-                        continue;
-                    }
-                    let gone = a.job.out.send(Ev::Tok(tok)).is_err();
-                    a.gen += 1;
-                    outputs += 1;
-                    if gone {
-                        Some("cancelled")
-                    } else if stop.contains(&tok) {
-                        Some("stop")
-                    } else if a.gen >= a.job.max || a.n_past + 2 >= eng.max_ctx {
-                        Some("length")
-                    } else {
-                        None
-                    }
-                }
-            };
-            if let Some(r) = reason {
-                if let Some(a) = l.release_job(eng, &mut cache, metrics, &mut tick_seq) {
-                    if r == "cancelled" {
-                        a.log_cancellation(i);
-                        let _ = planner.request_cancel(i);
-                    } else {
-                        // Keep HTTP `cached_tokens` strictly equal to exact prefix-matched tokens (`a.cached`)
-                        // so shifted-span stitching cannot leak cross-request substring matches via API usage.
-                        let _ = a.job.out.send(Ev::Done {
-                            prompt: a.pf_end,
-                            cached: a.cached,
-                            gen: a.gen,
-                            reason: r,
-                            timing: a.timing.snapshot(),
-                        });
-                        planner.on_finish(i);
-                    }
-                }
+            let Some(a) = l.job.as_mut() else { continue };
+            if let Some(r) = a.emit_ready(&stop, eng.max_ctx, &mut outputs) {
+                l.finish(i, r, eng, &mut cache, &mut planner, metrics, &mut tick_seq);
             }
         }
         if outputs > 0 {
@@ -5909,7 +6197,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     let after_non_kv_budget = budget.available_kv_budget_bytes.saturating_sub(non_kv_serve_bytes);
     let retained_host_budget_bytes = ServeBlockCache::recommended_host_budget_bytes(after_non_kv_budget);
     let kv_pool_budget_bytes = after_non_kv_budget.saturating_sub(retained_host_budget_bytes);
-    eng.ensure_dbatch(effective_lanes);
+    eng.ensure_dbatch_regions(effective_lanes, o.pipeline_depth);
     let (pool_win_slots, pool_full_slots) = match eng.try_init_serve_block_pools(kv_pool_budget_bytes, effective_lanes)
     {
         Ok(slots) => slots,
@@ -6112,6 +6400,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         health,
         deferrals,
         dspark_rt.as_ref(),
+        o.pipeline_depth,
         #[cfg(test)]
         None,
     );
@@ -9978,6 +10267,7 @@ mod tests {
                 Arc::new(SchedulerHealth::new(Instant::now())),
                 Arc::new(DeferralCounters::default()),
                 None,
+                1,
                 Some(&mut admissions),
             )
         });
@@ -12047,6 +12337,7 @@ mod tests {
             kv_stitch: false,
             ikv_dir: None,
             ikv_hmac_key: None,
+            pipeline_depth: 1,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
         assert_eq!(code, 1);
@@ -12794,6 +13085,7 @@ mod tests {
                 Arc::new(SchedulerHealth::new(Instant::now())),
                 Arc::new(DeferralCounters::default()),
                 None,
+                1,
                 None,
             );
             client.join().unwrap()
@@ -13272,6 +13564,7 @@ mod tests {
             Arc::new(SchedulerHealth::new(Instant::now())),
             Arc::new(DeferralCounters::default()),
             None,
+            1,
             None,
         );
         let (ans_a, cached_a, ans_b, cached_b) = client.join().unwrap();
@@ -13353,6 +13646,7 @@ mod tests {
             Arc::new(SchedulerHealth::new(Instant::now())),
             Arc::new(DeferralCounters::default()),
             None,
+            1,
             None,
         );
         let (ans_ikv, cached_ikv) = client2.join().unwrap();
