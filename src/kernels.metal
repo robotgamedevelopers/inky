@@ -1242,11 +1242,15 @@ struct PreparedAttnArgs {
     uint nrows, pad0, pad1, pad2;
 };
 
+// `ROWX`: grid (nrows, NKV, nsplit) instead of (nsplit, NKV, nrows). Same per-row arithmetic; the threadgroups in flight
+// then cover many query rows of the same split, so they read the same K/V rows from cache instead of each row
+// streaming the whole cache from DRAM.
+template <bool ROWX>
 kernel void k_attn_fixed_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                            device const kv_t * KV [[buffer(3)]], constant PreparedAttnArgs & p [[buffer(5)]],
                            uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    const uint row = tg.z, g = tg.y, sp = tg.x, pos = p.pos0 + row;
+    const uint row = ROWX ? tg.x : tg.z, g = tg.y, sp = ROWX ? tg.z : tg.x, pos = p.pos0 + row;
     const uint p_hi = pos + 1u;
     const bool pruned = (p.window == 0u) && (p.full_budget > 0u) && (p_hi > p.full_budget);
     uint p_lo, split_start, p1, gap_end = 0u;
@@ -1288,6 +1292,8 @@ kernel void k_attn_fixed_b(device const uchar * PB [[buffer(1)]], device float *
     threadgroup_barrier(mem_flags::mem_threadgroup);
     attn_split<false>(PB, A, KV, a, work, sink, sp, g, p_lo, p_hi, split_start, p1, gap_end, tid, sg, lane);
 }
+template [[host_name("k_attn_fixed_b")]] kernel void k_attn_fixed_b<false>(device const uchar *, device float *, device const kv_t *, constant PreparedAttnArgs &, uint3, ushort, ushort, ushort);
+template [[host_name("k_attn_fixed_br")]] kernel void k_attn_fixed_b<true>(device const uchar *, device float *, device const kv_t *, constant PreparedAttnArgs &, uint3, ushort, ushort, ushort);
 
 // Contiguous cache-fixed-split prefill attention with query-row tiles (`grid = (nsplit_x, NKV, ceil(nrows / R))`,
 // 128 threads/TG). Bit-for-bit identical to `k_attn_fixed_b` (and so to decode's `k_attn`): a threadgroup runs up to

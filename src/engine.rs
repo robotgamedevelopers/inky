@@ -248,6 +248,7 @@ pub const KERNELS_NON_MPP: &[&str] = &[
     "k_attn_combine",
     "k_attn_combine_dec",
     "k_attn_fixed_b",
+    "k_attn_fixed_br",
     "k_attn_fixed_bt4",
     "k_attn_fixed_bt8",
     "k_attn_fixed_b_blk",
@@ -8388,7 +8389,12 @@ impl Engine {
                     nrows: bn as u32,
                     pad: [0; 3],
                 };
-                if full_budget_arg == 0 {
+                let mode = fixed_attn_mode();
+                if mode == 0 {
+                    self.go(e, C_ATTN, "k_attn_fixed_br", &args, (bn, NKV, nsplit), 128);
+                } else if mode == 1 {
+                    self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
+                } else if full_budget_arg == 0 {
                     // query-row tiles over absolute splits; a window tile's rows can start one split apart
                     let rows = fixed_bt_rows();
                     let nx = nsplit + usize::from(l.swa && p0 + t > EXT);
@@ -10899,6 +10905,17 @@ pub const fn split_scratch_slots(max_ctx: usize) -> usize {
 pub const PREFILL_PART_BYTES: usize = 256 << 20;
 /// Query rows per threadgroup sharing K/V reads in `k_attn_fixed_b_blk` (`ATT_TG_ROWS` in `kernels.metal`).
 pub const ATT_TG_ROWS: usize = 4;
+
+/// Contiguous prefill attention dispatch (dev A/B, `INK_PF_ATTN`): 0 (default) `k_attn_fixed_br` row-fastest grid,
+/// `old` the v0.2.15 split-fastest `k_attn_fixed_b` grid, `bt` the query-row tiles `k_attn_fixed_bt*`.
+fn fixed_attn_mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("INK_PF_ATTN").as_deref() {
+        Ok("old") => 1,
+        Ok("bt") => 2,
+        _ => 0,
+    })
+}
 
 /// Query rows per threadgroup of contiguous prefill attention (`k_attn_fixed_bt4` / `k_attn_fixed_bt8`):
 /// `INK_BT_ROWS=8` selects 8, anything else 4. Both are bit-identical to `k_attn_fixed_b` row by row.

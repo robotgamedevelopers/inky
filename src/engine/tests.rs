@@ -1080,7 +1080,9 @@ fn metal_shader_declarations_and_compiler_validation() {
             || name.starts_with("k_gemm_dec_sg")
             || name.starts_with("k_moe_sg")
             || name.starts_with("k_moe_dec_sg")
-            || name.starts_with("k_attn_fixed_bt");
+            || name.starts_with("k_attn_fixed_bt")
+            || name == "k_attn_fixed_b"
+            || name == "k_attn_fixed_br";
         if !macro_decl {
             assert!(full_src.contains(&decl), "missing Metal kernel declaration `{decl}`");
         }
@@ -5533,7 +5535,8 @@ fn arith_knobs_sparse_ceiling_matches_sparse_decode_plan_passthrough_exactly() {
     }
 }
 
-/// `k_attn_fixed_bt4` / `k_attn_fixed_bt8` (query-row tiles sharing each K/V read) write bit-identical split partials
+/// `k_attn_fixed_br` (row-fastest grid) and `k_attn_fixed_bt4` / `k_attn_fixed_bt8` (query-row tiles sharing each K/V
+/// read) write bit-identical split partials
 /// to the one-row-per-threadgroup `k_attn_fixed_b` (the decode arithmetic) for fp16, KV8 and KV4 caches, sliding-window
 /// and full layers, f32 and half query IO, tiles that cross the window edge, and row counts that are not a tile multiple.
 #[test]
@@ -5547,7 +5550,7 @@ fn k_attn_fixed_bt_partials_match_k_attn_fixed_b_bit_for_bit() {
             "kv8" => format!("#define KV8 1\n{base}"),
             _ => base.clone(),
         };
-        let gpu = Gpu::new(&src, &["k_attn_fixed_b", "k_attn_fixed_bt4", "k_attn_fixed_bt8"]);
+        let gpu = Gpu::new(&src, &["k_attn_fixed_b", "k_attn_fixed_br", "k_attn_fixed_bt4", "k_attn_fixed_bt8"]);
         let mut st = 0x9e37_79b9_7f4a_7c15u64 ^ kv.len() as u64;
         let mut bits = || -> u64 {
             st ^= st << 13;
@@ -5677,11 +5680,12 @@ fn k_attn_fixed_bt_partials_match_k_attn_fixed_b_bit_for_bit() {
                 run("k_attn_fixed_b", &mk(part_off), (nsplit, NKV, nrows));
                 let want = read(part_off);
                 assert!(want.iter().any(|&w| w != 0x7fc0_dead));
-                for (name, rows) in [("k_attn_fixed_bt4", 4usize), ("k_attn_fixed_bt8", 8)] {
+                for (name, rows) in [("k_attn_fixed_br", 0usize), ("k_attn_fixed_bt4", 4), ("k_attn_fixed_bt8", 8)] {
                     let other = part_off + part_len;
                     fill(other);
                     let nx = nsplit + usize::from(swa && span_end > EXT);
-                    run(name, &mk(other), (nx, NKV, nrows.div_ceil(rows)));
+                    let grid = if rows == 0 { (nrows, NKV, nsplit) } else { (nx, NKV, nrows.div_ceil(rows)) };
+                    run(name, &mk(other), grid);
                     let got = read(other);
                     let bad = want.iter().zip(&got).filter(|(a, b)| a != b).count();
                     assert_eq!(
