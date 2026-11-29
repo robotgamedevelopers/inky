@@ -127,6 +127,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "k_attn_fixed_bt_partials_match_k_attn_fixed_b_bit_for_bit",
+            ".github/workflows/nightly.yml",
+            "engine::tests::k_attn_fixed_bt_partials_match_k_attn_fixed_b_bit_for_bit",
+        ),
+        (
+            "src/engine/tests.rs",
             "kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5",
             "tests/nightly.sh",
             "engine::tests::kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5",

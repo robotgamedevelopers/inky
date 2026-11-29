@@ -5588,9 +5588,9 @@ fn k_attn_fixed_bt_partials_match_k_attn_fixed_b_bit_for_bit() {
             let k = std::slice::from_raw_parts_mut(kvb.contents().as_ptr().cast::<u8>(), 2 * NKV * total * row_bytes);
             match kv {
                 "fp16" => {
-                    for c in k.chunks_exact_mut(2) {
+                    for c in k.as_chunks_mut::<2>().0 {
                         let h = f16(((bits() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0);
-                        c.copy_from_slice(&h.to_le_bytes());
+                        *c = h.to_le_bytes();
                     }
                 }
                 "kv8" => {
