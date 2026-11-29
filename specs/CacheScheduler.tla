@@ -83,6 +83,7 @@ ServeSteps == FALSE
 ShareNum == 0
 ShareDen == 1
 MaxStepCost == 1
+ShareInit == [credit |-> 0, pfLag |-> 0, decLag |-> 0, cls |-> "none"]
 
 Kinds == {"full", "window"}
 Tiers == {"none", "memory", "disk", "both"}
@@ -178,7 +179,7 @@ VARIABLES
     stepPins,       \* Subset of BlockIds pinned in memory by the step's spans
     stepIO,         \* Subset of BlockIds with pending disk I/O
     gpuDone,        \* BOOLEAN: GPU work of the in-flight step has completed
-    restoreIO       \* [Lanes -> BlockIds \cup {NoBlock}]: in-flight async disk restore read (`U88`),
+    restoreIO,      \* [Lanes -> BlockIds \cup {NoBlock}]: in-flight async disk restore read (`U88`)
     shareAcct       \* [credit, pfLag, decLag, cls]: prefill share credit and its window ghosts
 
 vars == <<
@@ -766,7 +767,6 @@ PrefillCeiling  ==
     /\ MaxWaitOf(ServePrefillers) >= MaxBypass
     /\ MaxWaitOf(ServeDecoders) < MaxWaitOf(ServePrefillers)
 DecodeCeiling   == ServeDecoders # {} /\ MaxWaitOf(ServeDecoders) >= MaxBypass
-ShareInit       == [credit |-> 0, pfLag |-> 0, decLag |-> 0, cls |-> "none"]
 ShareOwed       == ShareNum > 0 /\ shareAcct.credit >= 0
 
 PrefillTurn ==
@@ -1095,30 +1095,32 @@ Cancel(l) ==
 \* ---- Next-State Relation & Disjoint Fairness ------------------------------
 
 AdvanceLane(l) ==
-    \/ Refuse429(l)
-    \/ Admit(l)
-    \/ BeginRestore(l)
-    \/ (\E b \in BlockIds : RestoreBlock(l, b))
-    \/ (\E b \in BlockIds : BeginRestoreIO(l, b))
-    \/ CompleteRestoreIO(l)
-    \/ RestoreStartState(l)
-    \/ FinishRestore(l)
-    \/ (Bug # "unpruned_window" /\ SlideWindow(l))
-    \/ FinishReady(l)
+    /\ \/ Refuse429(l)
+       \/ Admit(l)
+       \/ BeginRestore(l)
+       \/ (\E b \in BlockIds : RestoreBlock(l, b))
+       \/ (\E b \in BlockIds : BeginRestoreIO(l, b))
+       \/ CompleteRestoreIO(l)
+       \/ RestoreStartState(l)
+       \/ FinishRestore(l)
+       \/ (Bug # "unpruned_window" /\ SlideWindow(l))
+       \/ FinishReady(l)
+    /\ UNCHANGED shareAcct
 
 MemReclaim ==
-    \/ EvictCleanOrUnrefMem
-    \/ StartColdWriteback
-    \/ EvictCleanStartState
-    \/ SpillStartState
-    \/ ReclaimColdDisk
+    /\ \/ EvictCleanOrUnrefMem
+       \/ StartColdWriteback
+       \/ EvictCleanStartState
+       \/ SpillStartState
+       \/ ReclaimColdDisk
+    /\ UNCHANGED shareAcct
 
 AnyBuildStep ==
     \E chosen \in ((SUBSET Lanes) \ {{}}), spans \in [Lanes -> 0..MaxSpan] : BuildStep(chosen, spans)
 
 StepProgress ==
-    \/ GpuExecute
-    \/ CompleteStepIO
+    \/ (GpuExecute /\ UNCHANGED shareAcct)
+    \/ (CompleteStepIO /\ UNCHANGED shareAcct)
     \/ FinishStep
 
 FairSchedulerActions ==
@@ -1128,9 +1130,10 @@ FairSchedulerActions ==
     \/ StepProgress
 
 UnfairEnvActions ==
-    \/ (\E l \in Lanes, p \in Prefixes, r \in RequestLengths : Arrive(l, p, r))
-    \/ (\E l \in Lanes : Cancel(l))
-    \/ (\E b \in BlockIds : DropUnreferenced(b))
+    /\ \/ (\E l \in Lanes, p \in Prefixes, r \in RequestLengths : Arrive(l, p, r))
+       \/ (\E l \in Lanes : Cancel(l))
+       \/ (\E b \in BlockIds : DropUnreferenced(b))
+    /\ UNCHANGED shareAcct
 
 Next == FairSchedulerActions \/ UnfairEnvActions
 
@@ -1310,6 +1313,18 @@ StepBudgetHolds ==
 QueueBounded ==
     /\ Cardinality(QueuedLanes) <= MaxQueue
     /\ \A q \in QueuedLanes : WorstCaseBlocks(laneTarget[q]) <= MemBudget
+
+\* Serving share (ServeSteps = TRUE). Over every contended window, outside steps the MaxBypass
+\* ceiling forced, each class gets at least its share of step time less one maximal step
+\* (CreditHi - CreditLo = ShareDen * MaxStepCost: the credit's whole range).
+ShareAcctOK ==
+    /\ shareAcct.credit \in CreditLo..CreditHi
+    /\ shareAcct.pfLag \in Nat /\ shareAcct.decLag \in Nat
+    /\ shareAcct.cls \in {"none", "decode", "decode_forced", "prefill", "prefill_forced"}
+    /\ (~stepActive => shareAcct.cls = "none")
+
+PrefillShareFloor == shareAcct.pfLag <= CreditHi - CreditLo
+DecodeShareFloor  == shareAcct.decLag <= CreditHi - CreditLo
 
 \* ---- Temporal Properties (Action Safety + Liveness) -----------------------
 
