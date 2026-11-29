@@ -51,6 +51,14 @@ INK_DB_AB=1 INK_PF=256 INK_DECODE=4 INK_LANES=1,8,16,32,64 "$B" dbatch --ref ref
 "$B" perfgate --ref ref/long.tokens -c 43136 2>&1 | tee /dev/stderr | grep -q '^perfgate ok:' || { echo "FAIL: perfgate 2K/20K/42K"; fail=1; }
 pg_out=$(INK_PERFGATE_SABOTAGE=1 INK_CTXS=2048 INK_LANES=1,8 INK_STEPS=2 "$B" perfgate --ref ref/long.tokens -c 4096 2>&1) && pg_rc=0 || pg_rc=$?
 if [ "$pg_rc" = 1 ] && print -r -- "$pg_out" | grep -q '^PERFGATE FAILED$'; then echo "nightly perfgate sabotage: detected, as required"; else print -r -- "$pg_out"; echo "FAIL: nightly perfgate sabotage not detected (exit $pg_rc)"; fail=1; fi
+# Decode lookahead: --pipeline-depth 2 streams byte-identical to depth 1 at 1, 8 and 64 lanes (stops, admissions mid-run).
+pipe_test=serve::tests::serve_pipeline_depth2_streams_match_depth1
+if pipe_result=$(cargo test --locked --release --bin inky "$pipe_test" -- --ignored --exact --nocapture 2>&1); then
+    grep -Eq '^test result: ok\. 1 passed; 0 failed;' <<< "$pipe_result" || { echo "FAIL: $pipe_test did not match 1 passed; 0 failed" >&2; fail=1; }
+else
+    fail=1
+fi
+print -r -- "$pipe_result"
 # Verify a real SSD restore and early prefix fork against both sets of cold model logits.
 spill_test=serve::block_cache::tests::spill_model::restored_long_prefix_and_early_fork_match_cold_logits
 if spill_result=$(cargo test --locked --release --bin inky "$spill_test" -- --ignored --exact --nocapture 2>&1); then

@@ -33,6 +33,7 @@ Every `allow(dead_code)` attribute in `src/` is audited against two independent 
 | `src/sampler.rs` | `pub fn reject_one(&mut self, draft_tok: u32, target: &[f32], draft: &[f32]) -> u32 {` | `held-open-pr` | Speculative verification primitive (`#[cfg_attr(not(test), allow(dead_code))]`) held for open PRs `#42` and `#86`. |
 | `src/sampler.rs` | `pub fn verify_round(&mut self, draft_tokens: &[u32], target_rows: &[&[f32]], draft_rows: &[&[f32]]) -> Vec<u32> {` | `held-open-pr` | Speculative round verification primitive (`#[cfg_attr(not(test), allow(dead_code))]`) held for open PRs `#42` and `#86`. |
 | `src/serve/block_cache.rs` | `fn evict_start(&mut self, pools: &mut BlockPools, sid: SealedId) -> bool {` | `held-open-pr` | Direct checkpoint eviction entry point exercised by unit tests and open PR `#103` (`src/serve/block_cache/trace.rs`). |
+| `src/serve/pipeline.rs` | `#![allow(dead_code)]` | `trace-reference` | Decode lookahead bookkeeping (`DecodePipeline`), compiled standalone by `scripts/pipeline-traces.rs` for `specs/DecodePipelineTrace.tla`, which reads `next_id`, `queued`, `oldest` and `QueuedStep::id`. |
 <!-- DEAD_CODE_LEDGER_END -->
 
 ## Dispositions Completed in This Audit

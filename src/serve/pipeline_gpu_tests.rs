@@ -119,7 +119,6 @@ fn run_pipe_workload(
         for (s, r) in reqs.iter().enumerate().skip(early) {
             send(s, r);
         }
-        drop(send);
         let streams: Vec<(Vec<u32>, &'static str)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         drop(jtx);
         streams

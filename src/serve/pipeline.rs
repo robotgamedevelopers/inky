@@ -16,6 +16,9 @@
 //!
 //! This file has no crate dependencies: the trace driver (scripts/pipeline-traces.rs) compiles it alone.
 
+// Some accessors (`next_id`, `queued`, `oldest`, `QueuedStep::id`) are read only by the trace driver.
+#![allow(dead_code)]
+
 use std::collections::VecDeque;
 
 /// Host-written decode descriptor regions (two: one per step in flight).
@@ -32,7 +35,6 @@ pub(crate) enum StepKind {
 /// One committed step the host has not finished handling yet.
 #[derive(Clone, Debug)]
 pub(crate) struct QueuedStep {
-    #[allow(dead_code)] // read by the trace driver
     pub(crate) id: u64,
     pub(crate) kind: StepKind,
     /// lanes the step computes, in its span order
@@ -76,11 +78,9 @@ impl DecodePipeline {
     pub(crate) fn depth(&self) -> usize {
         self.depth
     }
-    #[allow(dead_code)] // read by the trace driver (scripts/pipeline-traces.rs)
     pub(crate) fn next_id(&self) -> u64 {
         self.next_id
     }
-    #[allow(dead_code)] // read by the trace driver
     pub(crate) fn queued(&self) -> impl Iterator<Item = &QueuedStep> {
         self.q.iter()
     }
@@ -125,7 +125,6 @@ impl DecodePipeline {
         id
     }
     /// The oldest step's id, which the host waits for next.
-    #[allow(dead_code)] // read by the trace driver
     pub(crate) fn oldest(&self) -> Option<&QueuedStep> {
         self.q.front()
     }
