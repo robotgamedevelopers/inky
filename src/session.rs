@@ -21,6 +21,8 @@ pub struct Session<'a> {
     pub stats: Stats,
     /// Monotone block index up to which expired `BlockKind::Window` blocks have been retired on a blocked lane.
     win_retired_to: usize,
+    /// Monotone post-pin cursor while `ckpt_pin_end` is active so post-pin retirement stays O(1) amortized.
+    win_retired_after_pin: usize,
     /// Committed `n_past` pinned by an active `run_chat_turn` checkpoint so its `Window` blocks survive rollback.
     ckpt_pin_end: Option<usize>,
 }
@@ -73,6 +75,7 @@ impl<'a> Session<'a> {
             pending: None,
             stats: Stats::default(),
             win_retired_to: 0,
+            win_retired_after_pin: 0,
             ckpt_pin_end: None,
         }
     }
@@ -187,14 +190,15 @@ impl<'a> Session<'a> {
             self.win_retired_to = stop_blk;
         }
         if let Some((_, pin_hi)) = pin_range {
-            let after_pin = pin_hi + 1;
-            if min_win_blk > after_pin {
-                for b in after_pin..min_win_blk {
+            let start = self.win_retired_after_pin.max(pin_hi + 1);
+            if min_win_blk > start {
+                for b in start..min_win_blk {
                     let bi = BlockIndex::new(b as u32);
                     if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
                         tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
                     }
                 }
+                self.win_retired_after_pin = min_win_blk;
             }
         }
     }
@@ -235,6 +239,7 @@ impl<'a> Session<'a> {
     /// uncommitted tail.
     pub fn rollback(&mut self, ckpt: TurnCheckpoint) {
         self.ckpt_pin_end = None;
+        self.win_retired_after_pin = 0;
         if ckpt.n_past == 0 {
             if self.lane.is_blocked() {
                 self.eng.discard_pending_sketch_updates();
@@ -274,6 +279,7 @@ impl<'a> Session<'a> {
         let ckpt = self.checkpoint();
         if self.lane.is_blocked() {
             self.ckpt_pin_end = Some(ckpt.n_past);
+            self.win_retired_after_pin = 0;
         }
         let first = match self.prefill(toks) {
             Ok(tok) => tok,
@@ -296,6 +302,7 @@ impl<'a> Session<'a> {
         }
         if self.lane.is_blocked() {
             self.ckpt_pin_end = None;
+            self.win_retired_after_pin = 0;
             self.retire_pooled_window(self.n_past);
         }
         res
