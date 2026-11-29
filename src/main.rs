@@ -211,10 +211,7 @@ fn parse_context(flag: &str, value: &str) -> Result<usize, String> {
 fn parse_full_attn_budget(flag: &str, value: &str) -> Result<usize, String> {
     let budget = parse_usize(flag, value)?;
     if !(engine::FULL_ATTN_MIN_BUDGET..=MAX_CONTEXT).contains(&budget) {
-        return Err(format!(
-            "{flag} must be between {} and {MAX_CONTEXT} tokens",
-            engine::FULL_ATTN_MIN_BUDGET
-        ));
+        return Err(format!("{flag} must be between {} and {MAX_CONTEXT} tokens", engine::FULL_ATTN_MIN_BUDGET));
     }
     Ok(budget)
 }
@@ -633,9 +630,7 @@ fn parse_ikv_args(
                 let mut val = || {
                     it.next()
                         .filter(|v| {
-                            !v.is_empty()
-                                && !v.starts_with("--")
-                                && !matches!(*v, "-i" | "-o" | "-m" | "-c" | "-h")
+                            !v.is_empty() && !v.starts_with("--") && !matches!(*v, "-i" | "-o" | "-m" | "-c" | "-h")
                         })
                         .ok_or_else(|| format!("missing value for {flag}"))
                 };
@@ -987,7 +982,10 @@ mod cli_tests {
         assert!(cli(&["run", "--kv4", "--kv8"]).err().unwrap().contains("--kv4 cannot be combined with --kv8"));
         assert!(cli(&["check", "--kv8", "--kv4"]).err().unwrap().contains("--kv4 cannot be combined with --kv8"));
         assert!(cli(&["run", "--kv4", "--kv-disk"]).err().unwrap().contains("--kv-disk cannot be combined with --kv4"));
-        assert!(cli(&["check", "--kv-disk", "--kv4"]).err().unwrap().contains("--kv-disk cannot be combined with --kv4"));
+        assert!(cli(&["check", "--kv-disk", "--kv4"])
+            .err()
+            .unwrap()
+            .contains("--kv-disk cannot be combined with --kv4"));
         assert!(serve_args(&["--kv4", "--kv8"]).err().unwrap().contains("--kv4 cannot be combined with --kv8"));
         assert!(serve_args(&["--kv8", "--kv4"]).err().unwrap().contains("--kv4 cannot be combined with --kv8"));
 
@@ -999,7 +997,10 @@ mod cli_tests {
         assert!(cli(&["run", "--full-attn-budget", "64"]).is_err());
         assert!(cli(&["run", "--full-attn-budget", "0"]).is_err());
         assert!(serve_args(&["--full-attn-budget", "127"]).is_err());
-        assert!(cli(&["run", "--full-attn-budget", "1024", "--kv-disk"]).err().unwrap().contains("--full-attn-budget cannot be combined with --kv-disk"));
+        assert!(cli(&["run", "--full-attn-budget", "1024", "--kv-disk"])
+            .err()
+            .unwrap()
+            .contains("--full-attn-budget cannot be combined with --kv-disk"));
 
         // --sparse-topk & --sparse-anchors parsing, bounds, user-facing defaults, and mutual exclusions
         assert_eq!(default_user_context_for_mem(24 << 30), 32_768);
@@ -1051,18 +1052,12 @@ mod cli_tests {
         assert_eq!(serve_args(&["--no-sparse-topk"]).unwrap().sparse_topk, None);
         assert_eq!(serve_args(&["--exact"]).unwrap().sparse_topk, None);
         assert_eq!(serve_args(&["--sparse-topk", "128", "--sparse-anchors", "6"]).unwrap().sparse_anchors, 6);
-        assert_eq!(
-            cli(&["run", "--sparse-topk", "32", "--sparse-min-ctx", "65536"]).unwrap().1.sparse_min_ctx,
-            65536
-        );
+        assert_eq!(cli(&["run", "--sparse-topk", "32", "--sparse-min-ctx", "65536"]).unwrap().1.sparse_min_ctx, 65536);
         assert_eq!(
             serve_args(&["--kv4", "--sparse-topk", "32", "--sparse-min-ctx", "65536"]).unwrap().sparse_min_ctx,
             65536
         );
-        assert_eq!(
-            cli(&["run", "--kv4", "--sparse-topk", "4", "--sparse-min-ctx", "0"]).unwrap().1.sparse_min_ctx,
-            0
-        );
+        assert_eq!(cli(&["run", "--kv4", "--sparse-topk", "4", "--sparse-min-ctx", "0"]).unwrap().1.sparse_min_ctx, 0);
         assert!(cli(&["check", "--sparse-min-ctx", "65536"])
             .err()
             .unwrap()
@@ -1169,7 +1164,10 @@ mod cli_tests {
         assert_eq!(cli(&["perfgate", "--ref", "ref/long.tokens"]).unwrap().0, "perfgate");
         assert_eq!(cli(&["perfgate", "--max-lanes", "32"]).unwrap().1.max_lanes, Some(32));
         assert!(cli(&["perfgate", "--max-lanes", "0"]).err().unwrap().contains("--max-lanes must be greater than 0"));
-        assert!(cli(&["perfgate", "--max-lanes", "bad"]).err().unwrap().contains("--max-lanes requires a positive integer"));
+        assert!(cli(&["perfgate", "--max-lanes", "bad"])
+            .err()
+            .unwrap()
+            .contains("--max-lanes requires a positive integer"));
         assert!(cli(&["perfgate", "--max-lanes"]).err().unwrap().contains("missing value for --max-lanes"));
     }
 
@@ -1188,10 +1186,7 @@ mod cli_tests {
         assert!(serve_args(&["--kv-stitch"]).unwrap().kv_stitch);
 
         // --ikv-dir REQUIRES --ikv-key-env >= 32 bytes (fail closed, no unkeyed bypass!).
-        assert!(serve_args(&["--ikv-dir", "cartridges"])
-            .err()
-            .unwrap()
-            .contains("--ikv-dir requires --ikv-key-env"));
+        assert!(serve_args(&["--ikv-dir", "cartridges"]).err().unwrap().contains("--ikv-dir requires --ikv-key-env"));
         for (bad_var, expected) in [
             ("ABSENT", "--ikv-key-env ABSENT: variable is not set"),
             ("EMPTY", "--ikv-key-env EMPTY must contain a nonempty key"),
@@ -1221,11 +1216,12 @@ mod cli_tests {
         assert_eq!(disabled.ikv_dir, Some(std::path::PathBuf::from("cartridges")));
 
         let iso_err =
-            serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", "IKV_PRESENT", "--isolate-cache"])
-                .err()
-                .unwrap();
+            serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", "IKV_PRESENT", "--isolate-cache"]).err().unwrap();
         assert!(iso_err.contains("--ikv-dir cannot be combined with --isolate-cache"), "{iso_err}");
-        assert!(!iso_err.contains("rule namespace"), "CLI flag conflict must not claim on-disk rule namespace: {iso_err}");
+        assert!(
+            !iso_err.contains("rule namespace"),
+            "CLI flag conflict must not claim on-disk rule namespace: {iso_err}"
+        );
 
         assert!(
             !serve_args(&[
@@ -1252,9 +1248,8 @@ mod cli_tests {
             "NONUNICODE" => Err(std::env::VarError::NotUnicode("secret-bytes".into())),
             _ => Err(std::env::VarError::NotPresent),
         };
-        let ikv = |args: &[&str]| {
-            parse_ikv_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), read_test_env)
-        };
+        let ikv =
+            |args: &[&str]| parse_ikv_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), read_test_env);
         assert!(matches!(ikv(&["--help"]).unwrap(), IkvCliCmd::Help));
         assert!(matches!(ikv(&["-h"]).unwrap(), IkvCliCmd::Help));
         assert!(matches!(ikv(&["help"]).unwrap(), IkvCliCmd::Help));
@@ -1315,11 +1310,26 @@ mod cli_tests {
             (&["pack", "-i", "a.rs"], "requires -o"),
             (&["pack", "-o", "a.ikv"], "requires -i"),
             (&["pack", "-i", "a.rs", "-o", "a.ikv"], "requires --ikv-key-env"),
-            (&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "ABSENT"], "--ikv-key-env ABSENT: variable is not set"),
-            (&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "EMPTY"], "--ikv-key-env EMPTY must contain a nonempty key"),
-            (&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "BLANK"], "--ikv-key-env BLANK must contain a nonempty key"),
-            (&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "SHORT"], "HMAC key in SHORT must be at least 32 bytes"),
-            (&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "NONUNICODE"], "variable must contain valid UTF-8"),
+            (
+                &["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "ABSENT"],
+                "--ikv-key-env ABSENT: variable is not set",
+            ),
+            (
+                &["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "EMPTY"],
+                "--ikv-key-env EMPTY must contain a nonempty key",
+            ),
+            (
+                &["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "BLANK"],
+                "--ikv-key-env BLANK must contain a nonempty key",
+            ),
+            (
+                &["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "SHORT"],
+                "HMAC key in SHORT must be at least 32 bytes",
+            ),
+            (
+                &["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "NONUNICODE"],
+                "variable must contain valid UTF-8",
+            ),
             (&["pack", "-i"], "missing value for -i"),
             (&["pack", "-i", "a.rs", "-o", "a.ikv", "--bogus"], "unknown ikv pack option --bogus"),
             (&["inspect"], "requires a <file.ikv> path"),
@@ -1338,7 +1348,10 @@ mod cli_tests {
         let arena_floats = 460_000usize;
         // 128 GiB M5 Max in inky mode (~115.2 GiB working set, ~18.8 GiB model+scratch -> ~95.4 GiB KV budget):
         // fits all 64 lanes across 2K, 20K, and 42K!
-        let m5_max_avail = perfgate_available_kv_budget_bytes((115.2 * (1u64 << 30) as f64) as u64, (18.8 * (1u64 << 30) as f64) as u64);
+        let m5_max_avail = perfgate_available_kv_budget_bytes(
+            (115.2 * (1u64 << 30) as f64) as u64,
+            (18.8 * (1u64 << 30) as f64) as u64,
+        );
         assert_eq!(perfgate_max_lanes_for_ctx(m5_max_avail, 40, 8, 2048, 2, arena_floats, 64), 64);
         assert_eq!(perfgate_max_lanes_for_ctx(m5_max_avail, 40, 8, 20480, 2, arena_floats, 64), 64);
         assert_eq!(perfgate_max_lanes_for_ctx(m5_max_avail, 40, 8, 43008, 2, arena_floats, 64), 64);
@@ -1346,7 +1359,10 @@ mod cli_tests {
         // 64 GiB M5 Pro (~48.0 GiB default working set or ~56.0 GiB inky mode, ~18.8 GiB model+scratch):
         // fits full 64 lanes at 2K, and bounds 20K and 42K cleanly without exceeding working set!
         for ws_gib in [48.0, 56.0] {
-            let m5_pro_avail = perfgate_available_kv_budget_bytes((ws_gib * (1u64 << 30) as f64) as u64, (18.8 * (1u64 << 30) as f64) as u64);
+            let m5_pro_avail = perfgate_available_kv_budget_bytes(
+                (ws_gib * (1u64 << 30) as f64) as u64,
+                (18.8 * (1u64 << 30) as f64) as u64,
+            );
             assert_eq!(perfgate_max_lanes_for_ctx(m5_pro_avail, 40, 8, 2048, 2, arena_floats, 64), 64);
             let fit_20k = perfgate_max_lanes_for_ctx(m5_pro_avail, 40, 8, 20480, 2, arena_floats, 64);
             let fit_42k = perfgate_max_lanes_for_ctx(m5_pro_avail, 40, 8, 43008, 2, arena_floats, 64);
@@ -2934,11 +2950,7 @@ fn crosspath(o: &Opts) {
             let (id, m) = pool.new_lane_matched(&toks[..seal_to], o.ctx);
             assert!(m <= start, "paged decode lane matched {m} past span start {start}");
             for (pos, &tok) in toks.iter().enumerate().take(end).skip(seal_to) {
-                let t = if sabotage && pos == target {
-                    (tok + 1) % eng.n_vocab as u32
-                } else {
-                    tok
-                };
+                let t = if sabotage && pos == target { (tok + 1) % eng.n_vocab as u32 } else { tok };
                 pool.set_token(id, pos, t);
             }
             (id, m)
@@ -2992,7 +3004,12 @@ fn crosspath(o: &Opts) {
                 paged_dec_logits[i].to_bits()
             );
         }
-        let end_ok = bad_l2.is_none() && state_l2 && bad_l3.is_none() && state_l3 && bad_pvc_pf.is_none() && bad_pvc_dec.is_none();
+        let end_ok = bad_l2.is_none()
+            && state_l2
+            && bad_l3.is_none()
+            && state_l3
+            && bad_pvc_pf.is_none()
+            && bad_pvc_dec.is_none();
         if end_ok {
             println!(
                 "after {end} tokens: exact (contiguous + paged + paged_vs_contiguous), prefill span [{start}, {end}) of {} rows",
@@ -4224,11 +4241,7 @@ fn perfgate_chip_bw_scale(chip: &str) -> f64 {
 fn perfgate_expected_step_ms(ctx: usize, lanes: usize, single_stream_path: bool, bw_scale: f64) -> f64 {
     let kv_bytes = ((40 * ctx.min(1024) + 8 * ctx) * 4096) as f64;
     let kv_ms = kv_bytes / 210e9 * 1e3;
-    let max_ms = if single_stream_path {
-        9.4 + kv_ms
-    } else {
-        58.0 + (lanes as f64) * (0.21 + kv_ms)
-    };
+    let max_ms = if single_stream_path { 9.4 + kv_ms } else { 58.0 + (lanes as f64) * (0.21 + kv_ms) };
     max_ms * bw_scale
 }
 
@@ -4417,7 +4430,8 @@ fn perfgate(o: &Opts) {
     let solo_steps = steps.max(16);
     let env_max_lanes: Option<usize> = std::env::var("INK_MAX_LANES").ok().and_then(|v| v.parse().ok());
     let cap_lanes = o.max_lanes.or(env_max_lanes).unwrap_or(64);
-    let custom_lanes_or_cap = o.max_lanes.is_some() || env_max_lanes.is_some() || std::env::var_os("INK_LANES").is_some();
+    let custom_lanes_or_cap =
+        o.max_lanes.is_some() || env_max_lanes.is_some() || std::env::var_os("INK_LANES").is_some();
 
     let max_c = *ctxs.iter().max().expect("nonempty INK_CTXS");
     let step_tail = (solo_warmup + solo_steps).max(steps + 1);
@@ -4457,8 +4471,8 @@ fn perfgate(o: &Opts) {
         "ctx", "lanes", "ms/step", "ceil ms", "total t/s", "alloc MiB", "ceil MiB", "status"
     );
 
-    let use_pooled = eng.sparse_topk().is_some()
-        || std::env::var("INK_PERFGATE_POOLED").is_ok_and(|v| !v.is_empty() && v != "0");
+    let use_pooled =
+        eng.sparse_topk().is_some() || std::env::var("INK_PERFGATE_POOLED").is_ok_and(|v| !v.is_empty() && v != "0");
 
     for &c in &ctxs {
         let sketch_extra = if eng.sparse_topk().is_some() {
@@ -4471,15 +4485,7 @@ fn perfgate(o: &Opts) {
         let fitting_max = if use_pooled {
             ((available_kv_budget_bytes / per_lane_bytes.max(1)) as usize).clamp(1, cap_lanes.max(1))
         } else {
-            perfgate_max_lanes_for_ctx(
-                available_kv_budget_bytes,
-                40,
-                8,
-                c,
-                kvb,
-                eng.ar.total as usize,
-                cap_lanes,
-            )
+            perfgate_max_lanes_for_ctx(available_kv_budget_bytes, 40, 8, c, kvb, eng.ar.total as usize, cap_lanes)
         };
         let rungs_c = perfgate_rungs_for_ctx(&base_rungs, fitting_max);
         let nmax = *rungs_c.last().expect("at least 1 lane rung");
@@ -4567,7 +4573,15 @@ fn perfgate(o: &Opts) {
                     for q in 0..=steps {
                         t_lane[c + q] = base[(97 * i + q) % base.len()];
                     }
-                    lanes.push(BlockedBenchHelper::clone_lane_at(&eng, src_opt.as_ref().unwrap(), len, c, steps, 0, &t_lane));
+                    lanes.push(BlockedBenchHelper::clone_lane_at(
+                        &eng,
+                        src_opt.as_ref().unwrap(),
+                        len,
+                        c,
+                        steps,
+                        0,
+                        &t_lane,
+                    ));
                 }
                 if n == nmax && lanes.len() < n {
                     let i = lanes.len();
@@ -4605,7 +4619,10 @@ fn perfgate(o: &Opts) {
                 }
                 let alloc_b = eng.gpu_mem().0 as u64;
                 let expected_ceil_b = model_bytes + (nmax.max(2) as u64) * per_lane_bytes + (2 << 30);
-                let ceil_b = if o.max_lanes.is_none() && env_max_lanes.is_none() && std::env::var_os("INK_KV_BUDGET_GIB").is_none() {
+                let ceil_b = if o.max_lanes.is_none()
+                    && env_max_lanes.is_none()
+                    && std::env::var_os("INK_KV_BUDGET_GIB").is_none()
+                {
                     (ws as u64).min(expected_ceil_b)
                 } else {
                     expected_ceil_b
@@ -4753,7 +4770,10 @@ fn perfgate(o: &Opts) {
             let alloc_b = eng.gpu_mem().0 as u64;
             let live_lanes = lanes.len() + usize::from(src_opt.is_some());
             let expected_ceil_b = model_bytes + (live_lanes as u64) * per_lane_bytes + (2 << 30);
-            let ceil_b = if o.max_lanes.is_none() && env_max_lanes.is_none() && std::env::var_os("INK_KV_BUDGET_GIB").is_none() {
+            let ceil_b = if o.max_lanes.is_none()
+                && env_max_lanes.is_none()
+                && std::env::var_os("INK_KV_BUDGET_GIB").is_none()
+            {
                 (ws as u64).min(expected_ceil_b)
             } else {
                 expected_ceil_b
@@ -4875,13 +4895,18 @@ fn dbatch(o: &Opts) {
     // dev: INK_DB_SAMPLE=1 times decode steps with top_k=64/top_p=0.95 sampling, CPU scan against the GPU top-k
     // list: GPU-dark time per step is wall (encode..last token drawn) minus GPU busy; tokens must match
     if std::env::var("INK_DB_SAMPLE").is_ok() {
-        println!("{:>5} {:>8} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11}  tokens", "lanes", "path", "wall ms", "gpu ms", "dark ms", "sample ms", "encode ms", "topk gpu");
+        println!(
+            "{:>5} {:>8} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11}  tokens",
+            "lanes", "path", "wall ms", "gpu ms", "dark ms", "sample ms", "encode ms", "topk gpu"
+        );
         for &n in &counts {
             eng.ensure_dbatch(n);
             let lanes: Vec<Lane> = (0..n).map(prefilled).collect();
             let mut differ = 0usize;
             for gpu_topk in [false, true] {
-                let new = || -> Vec<Sampler> { (0..n).map(|j| Sampler::new(1.0, 64, 0.95, eng.softcap, 1000 + j as u64)).collect() };
+                let new = || -> Vec<Sampler> {
+                    (0..n).map(|j| Sampler::new(1.0, 64, 0.95, eng.softcap, 1000 + j as u64)).collect()
+                };
                 let (mut samplers, mut refs) = (new(), new());
                 let mut drawn = vec![0u32; n];
                 let (mut wall, mut gpu, mut samp, mut enc) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -4916,7 +4941,10 @@ fn dbatch(o: &Opts) {
                     if gpu_topk {
                         // the CPU scan on the same logits, outside the timing (the recurrent state makes steps unrepeatable)
                         for (j, r) in refs.iter_mut().enumerate() {
-                            differ += usize::from(r.sample_next_with_ban_and_softcap(&eng.span_logits(j), None, eng.softcap) != Ok(drawn[j]));
+                            differ += usize::from(
+                                r.sample_next_with_ban_and_softcap(&eng.span_logits(j), None, eng.softcap)
+                                    != Ok(drawn[j]),
+                            );
                         }
                     }
                 }
@@ -4936,7 +4964,13 @@ fn dbatch(o: &Opts) {
                     "-".into()
                 };
                 let path = if gpu_topk { "gpu-topk" } else { "cpu-scan" };
-                let same = if !gpu_topk { String::new() } else if differ == 0 { format!("{} identical", n * (nd + 1)) } else { format!("{differ} DIFFER") };
+                let same = if !gpu_topk {
+                    String::new()
+                } else if differ == 0 {
+                    format!("{} identical", n * (nd + 1))
+                } else {
+                    format!("{differ} DIFFER")
+                };
                 println!(
                     "{n:>5} {path:>8} {:>11.2} {:>11.2} {:>11.2} {:>11.2} {:>11.2} {topk_gpu:>11}  {same}",
                     med(&mut wall),
@@ -4947,7 +4981,9 @@ fn dbatch(o: &Opts) {
                 );
             }
             if differ > 0 {
-                eprintln!("dbatch sample: {n} lanes: {differ} tokens differ between the GPU top-k list and the CPU scan");
+                eprintln!(
+                    "dbatch sample: {n} lanes: {differ} tokens differ between the GPU top-k list and the CPU scan"
+                );
                 std::process::exit(1);
             }
         }
@@ -4994,8 +5030,20 @@ fn dbatch(o: &Opts) {
             };
             for (c, (wall, gpu)) in stats.iter_mut().enumerate() {
                 let mut dark: Vec<f64> = wall.iter().zip(gpu.iter()).map(|(w, g)| w - g).collect();
-                let same = if c == 0 { String::new() } else if differ == 0 { "bit-identical".into() } else { format!("{differ} rows DIFFER") };
-                println!("{n:>5} {:>6} {:>11.2} {:>11.2} {:>11.2}  {same}", chunks[c], med(wall), med(gpu), med(&mut dark));
+                let same = if c == 0 {
+                    String::new()
+                } else if differ == 0 {
+                    "bit-identical".into()
+                } else {
+                    format!("{differ} rows DIFFER")
+                };
+                println!(
+                    "{n:>5} {:>6} {:>11.2} {:>11.2} {:>11.2}  {same}",
+                    chunks[c],
+                    med(wall),
+                    med(gpu),
+                    med(&mut dark)
+                );
             }
             if differ > 0 {
                 eprintln!("dbatch chunk: {n} lanes: {differ} logits rows differ from the one-buffer step");
@@ -5007,7 +5055,15 @@ fn dbatch(o: &Opts) {
     if std::env::var("INK_DB_AB").is_ok() {
         println!(
             "{:>5} {:>11} {:>11} {:>10} {:>10} {:>11} {:>11} {:>8} {:>8}",
-            "lanes", "no_grp ms", "grp_moe ms", "no_grp gpu", "grp_moe gpu", "no_grp t/s", "grp_moe t/s", "speedup", "parity"
+            "lanes",
+            "no_grp ms",
+            "grp_moe ms",
+            "no_grp gpu",
+            "grp_moe gpu",
+            "no_grp t/s",
+            "grp_moe t/s",
+            "speedup",
+            "parity"
         );
         let mut ab_ok = true;
         for &n in &counts {
@@ -6348,26 +6404,17 @@ fn maxctx(o: &Opts) {
         .map(|v| v.trim().parse().expect("INK_CKPTS/INK_CTXS integer"))
         .collect();
     let explicit_lanes: Option<Vec<usize>> = std::env::var("INK_LANES").ok().map(|s| {
-        s.split(',')
-            .map(|v| v.trim().parse::<usize>().expect("INK_LANES integer"))
-            .filter(|&n| n >= 1)
-            .collect()
+        s.split(',').map(|v| v.trim().parse::<usize>().expect("INK_LANES integer")).filter(|&n| n >= 1).collect()
     });
-    let shared_pct: usize = std::env::var("INK_MAXCTX_SHARED_PCT")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(100);
+    let shared_pct: usize =
+        std::env::var("INK_MAXCTX_SHARED_PCT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(100);
     let last = *ckpts.iter().max().unwrap();
     let max_len = last + steps + 1;
     let load_ctx = o.ctx.max((max_len + 64).div_ceil(64) * 64).min(MAX_CONTEXT);
     let eng = Engine::load(&o.model, load_ctx);
     eng.ensure_batch(eng.chunk);
-    let max_req_lanes = explicit_lanes
-        .as_ref()
-        .and_then(|v| v.iter().copied().max())
-        .unwrap_or(64)
-        .clamp(1, engine::MAX_SPANS);
+    let max_req_lanes =
+        explicit_lanes.as_ref().and_then(|v| v.iter().copied().max()).unwrap_or(64).clamp(1, engine::MAX_SPANS);
     eng.ensure_dbatch(max_req_lanes);
 
     let tk = Tokenizer::load(&eng.g);
@@ -6420,7 +6467,8 @@ fn maxctx(o: &Opts) {
         let rem_bytes = kv_budget_bytes.saturating_sub(win_bytes);
         let budget_full_slots = (rem_bytes / full_slot_bytes) as usize;
         let max_slab_bytes = eng.gpu.dev.maxBufferLength() as u64;
-        let max_full_slab = blocks::MAX_SLABS * ((max_slab_bytes / kv_mode.stride_bytes(blocks::BlockKind::Full)) as usize);
+        let max_full_slab =
+            blocks::MAX_SLABS * ((max_slab_bytes / kv_mode.stride_bytes(blocks::BlockKind::Full)) as usize);
         let max_sketch_slots = (max_slab_bytes / (blocks::FULL_SKETCH_BYTES as u64)) as usize;
         let blks_at_last = max_len.div_ceil(blocks::BLOCK);
         let shared_at_last = ((last / blocks::BLOCK) * shared_pct) / 100;
@@ -6433,8 +6481,7 @@ fn maxctx(o: &Opts) {
             .max(blks_at_last + 64);
         eng.init_block_pools_exact(nw, nf);
 
-        let per_lane_last_bytes =
-            (blks_at_last as u64) * full_slot_bytes + (win_per_lane as u64) * win_stride;
+        let per_lane_last_bytes = (blks_at_last as u64) * full_slot_bytes + (win_per_lane as u64) * win_stride;
         println!(
             "pooled BlockPool: kv_budget={:.1} GiB full_slots={nf} win_slots={nw} mode={:?} sparse_topk={:?} shared_pct={shared_pct}%",
             kv_budget_bytes as f64 / (1u64 << 30) as f64,
@@ -7035,8 +7082,16 @@ fn main() {
                 },
                 IkvCliCmd::Pack { input, output, model, ctx, kv_mode, no_mpp, hmac_key } => {
                     let _lease = enter_inky_mode();
-                    match ikv::pack_path_with_mode(&input, &output, &model, ctx, kv_mode, no_mpp, MAX_CONTEXT, &hmac_key)
-                    {
+                    match ikv::pack_path_with_mode(
+                        &input,
+                        &output,
+                        &model,
+                        ctx,
+                        kv_mode,
+                        no_mpp,
+                        MAX_CONTEXT,
+                        &hmac_key,
+                    ) {
                         Ok(packed) => {
                             for p in &packed {
                                 let sha_short: String = p.sha256[..8].iter().map(|b| format!("{b:02x}")).collect();

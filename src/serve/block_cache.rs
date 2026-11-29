@@ -110,14 +110,7 @@ pub fn slide_stitch_hash_64(h: u64, leaving: u32, entering: u32) -> u64 {
     without_first.wrapping_mul(STITCH_ROLL_BASE).wrapping_add(mix_stitch_token(entering))
 }
 
-fn copy_full_slot_rows(
-    src_slot: &[u8],
-    src_ib: usize,
-    dst_slot: &mut [u8],
-    dst_ib: usize,
-    count: usize,
-    kvb: u32,
-) {
+fn copy_full_slot_rows(src_slot: &[u8], src_ib: usize, dst_slot: &mut [u8], dst_ib: usize, count: usize, kvb: u32) {
     if count == 0 {
         return;
     }
@@ -626,12 +619,7 @@ impl IkvStageWorker {
                         Err(_) => IkvStagePayload::Aborted { elapsed: job.began.elapsed() },
                     };
                     if msg_tx
-                        .send(IkvStageMsg {
-                            lane: job.lane,
-                            stage_seq: job.stage_seq,
-                            budget_bytes: 0,
-                            payload,
-                        })
+                        .send(IkvStageMsg { lane: job.lane, stage_seq: job.stage_seq, budget_bytes: 0, payload })
                         .is_err()
                     {
                         return;
@@ -1490,7 +1478,9 @@ impl ServeBlockCache {
     ) -> Self {
         let mut cache = Self::new();
         cache.spill_full_attn_budget = match sparse_topk {
-            Some(topk) => (1u64 << 63) | (((sparse_anchors as u64) & 0x7fff_ffff) << 32) | ((topk as u64) & 0xffff_ffff),
+            Some(topk) => {
+                (1u64 << 63) | (((sparse_anchors as u64) & 0x7fff_ffff) << 32) | ((topk as u64) & 0xffff_ffff)
+            }
             None => full_attn_budget.map_or(u64::MAX, |b| b as u64),
         };
         cache.spill_model_fingerprint = model_fingerprint;
@@ -4600,11 +4590,7 @@ impl ServeBlockCache {
                     n_stitch_blks,
                     |k, blk_bytes| {
                         let (slot, _) = staged_slots[k];
-                        pools
-                            .full
-                            .slot_bytes_mut(slot)
-                            .expect("staged ikv slot bytes")
-                            .copy_from_slice(blk_bytes);
+                        pools.full.slot_bytes_mut(slot).expect("staged ikv slot bytes").copy_from_slice(blk_bytes);
                         Ok(())
                     },
                 );
@@ -7126,9 +7112,8 @@ mod tests {
         }
         cache.ensure_span_blocks(&mut pools, &mut tbl_a, 3584, 1).unwrap();
         cache.finish_prefill_span(&mut pools, &mut tbl_a, &mut st_a, &prompt_a, 3584, 1, || fake_cs(0x12));
-        let a_slots: Vec<Slot> = (0..56u32)
-            .map(|b| tbl_a.get(BlockKind::Full, BlockIndex::new(b)).unwrap().unwrap().slot())
-            .collect();
+        let a_slots: Vec<Slot> =
+            (0..56u32).map(|b| tbl_a.get(BlockKind::Full, BlockIndex::new(b)).unwrap().unwrap().slot()).collect();
         cache.release_lane(&mut pools, &mut tbl_a, &mut st_a);
 
         // 1. Aligned shift (+128 tokens, Δpos % 64 == 0): zero-copy shares physical Full slots!
@@ -7183,7 +7168,11 @@ mod tests {
         assert_eq!(out_c, StitchApplyOutcome::Applied { stitched_tokens: 576, zero_copy_blocks: 0 });
         assert!(st_c.stitched_approx);
         assert_eq!(st_c.written, 1792);
-        assert_eq!(cache.stats().cached_tokens_total, cached_total_before, "stitches must not inflate cached_tokens_total");
+        assert_eq!(
+            cache.stats().cached_tokens_total,
+            cached_total_before,
+            "stitches must not inflate cached_tokens_total"
+        );
 
         for b in 19..28usize {
             let fe = tbl_c.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().unwrap();
@@ -7211,8 +7200,16 @@ mod tests {
         cache.finish_prefill_span(&mut pools, &mut tbl_c, &mut st_c, &prompt_c, 6144, 6164 - 6144, || fake_cs(0x35));
 
         assert_eq!(cache.stats().start_points_saved, starts_before, "stitched lane must save zero RetainedStarts");
-        assert_eq!(cache.tree.entries().len(), tree_before, "stitched lane must insert zero post-stitch EntryTree nodes");
-        assert_eq!(cache.stitch_index.len(), stitch_buckets_before, "stitched lane must never index approximate blocks");
+        assert_eq!(
+            cache.tree.entries().len(),
+            tree_before,
+            "stitched lane must insert zero post-stitch EntryTree nodes"
+        );
+        assert_eq!(
+            cache.stitch_index.len(),
+            stitch_buckets_before,
+            "stitched lane must never index approximate blocks"
+        );
         cache.release_lane(&mut pools, &mut tbl_c, &mut st_c);
 
         // 3. Subsequent exact non-stitching request with identical `prompt_c` prefix gets ZERO approximate cache match
@@ -7332,7 +7329,8 @@ mod tests {
             cur = plan.heal_start;
         }
         cache.ensure_span_blocks(&mut pools, &mut tbl, cur, combined.len() - cur).unwrap();
-        cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &combined, cur, combined.len() - cur, || fake_cs(0x77));
+        cache
+            .finish_prefill_span(&mut pools, &mut tbl, &mut st, &combined, cur, combined.len() - cur, || fake_cs(0x77));
         assert_eq!(cache.stats().stitch_hits, 2);
 
         cache.release_lane(&mut pools, &mut tbl, &mut st);
@@ -7444,9 +7442,7 @@ mod tests {
         )
         .unwrap();
 
-        let cat = Arc::new(
-            crate::ikv::IkvCatalog::load_dir(&dir.0, kvb, vocab, model_fp, false, &hmac_key).unwrap(),
-        );
+        let cat = Arc::new(crate::ikv::IkvCatalog::load_dir(&dir.0, kvb, vocab, model_fp, false, &hmac_key).unwrap());
         assert_eq!(cat.len(), 1);
 
         let mut pools = BlockPools::with_capacities(192, 64, kvb).unwrap();
@@ -7596,7 +7592,8 @@ mod tests {
                     &donor_prompt[p0..p0 + BLOCK],
                     kvb,
                 );
-                cache.finish_prefill_span(&mut pools, &mut tbl_d, &mut st_d, &donor_prompt, p0, BLOCK, || fake_cs(0x44));
+                cache
+                    .finish_prefill_span(&mut pools, &mut tbl_d, &mut st_d, &donor_prompt, p0, BLOCK, || fake_cs(0x44));
             }
             cache.ensure_span_blocks(&mut pools, &mut tbl_d, 3712, 1).unwrap();
             cache.finish_prefill_span(&mut pools, &mut tbl_d, &mut st_d, &donor_prompt, 3712, 1, || fake_cs(0x45));
@@ -7659,9 +7656,8 @@ mod tests {
                 Some(&hmac_key),
             )
             .unwrap();
-            let cat = Arc::new(
-                crate::ikv::IkvCatalog::load_dir(&dir.0, kvb, vocab, model_fp, false, &hmac_key).unwrap(),
-            );
+            let cat =
+                Arc::new(crate::ikv::IkvCatalog::load_dir(&dir.0, kvb, vocab, model_fp, false, &hmac_key).unwrap());
 
             let mut pools = BlockPools::with_capacities(224, 64, kvb).unwrap();
             let mut cache = ServeBlockCache::new();
@@ -7701,9 +7697,9 @@ mod tests {
 
     #[test]
     fn kv4_and_sparse_topk_stitch_recomputes_wht2_sketches_for_retained_and_ikv() {
+        use crate::blocks::{KvMode, FULL_SKETCH_BYTES, KVB_KV4};
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
-        use crate::blocks::{KvMode, FULL_SKETCH_BYTES, KVB_KV4};
 
         let kvb = KVB_KV4;
         let vocab = 262_144u32;
@@ -7740,7 +7736,9 @@ mod tests {
                     kvb,
                 );
                 pools.full.on_slot_restored_from_spill(fe.slot());
-                cache.finish_prefill_span(&mut pools, &mut tbl_d, &mut st_d, &donor_prompt, p0, BLOCK, || fake_cs(b as u8));
+                cache.finish_prefill_span(&mut pools, &mut tbl_d, &mut st_d, &donor_prompt, p0, BLOCK, || {
+                    fake_cs(b as u8)
+                });
             }
             cache.release_lane(&mut pools, &mut tbl_d, &mut st_d);
 
@@ -7807,16 +7805,12 @@ mod tests {
         .unwrap();
 
         // KV8 server (`kvb=1`) refuses KV4 `.ikv` (`kvb=66`), and wrong `kv4_digest` (`model_fp ^ 1`) fails closed!
-        assert!(
-            crate::ikv::IkvCatalog::load_dir(&dir.0, 1, vocab, model_fp, false, &hmac_key)
-                .unwrap_err()
-                .contains("rule kvb_match")
-        );
-        assert!(
-            crate::ikv::IkvCatalog::load_dir(&dir.0, kvb, vocab, model_fp ^ 1, false, &hmac_key)
-                .unwrap_err()
-                .contains("rule model_fingerprint")
-        );
+        assert!(crate::ikv::IkvCatalog::load_dir(&dir.0, 1, vocab, model_fp, false, &hmac_key)
+            .unwrap_err()
+            .contains("rule kvb_match"));
+        assert!(crate::ikv::IkvCatalog::load_dir(&dir.0, kvb, vocab, model_fp ^ 1, false, &hmac_key)
+            .unwrap_err()
+            .contains("rule model_fingerprint"));
 
         let cat = std::sync::Arc::new(
             crate::ikv::IkvCatalog::load_dir(&dir.0, kvb, vocab, model_fp, false, &hmac_key).unwrap(),

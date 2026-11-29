@@ -40,11 +40,7 @@ impl Drop for LockedDirGuard {
 
 enum OpenLockedOutcome {
     Opened(SpillStore),
-    ModeMismatch {
-        locked_dir: LockedDirGuard,
-        expected: u32,
-        found: u32,
-    },
+    ModeMismatch { locked_dir: LockedDirGuard, expected: u32, found: u32 },
 }
 
 /// Crash-safe, bounded, checksummed SSD directory store (`--spill-dir`).
@@ -97,9 +93,9 @@ fn pread_exact(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<(
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF in pread"));
             }
             buf = &mut buf[n..];
-            offset = offset.checked_add(n as u64).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "pread offset overflow")
-            })?;
+            offset = offset
+                .checked_add(n as u64)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pread offset overflow"))?;
         }
         Ok(())
     }
@@ -211,10 +207,8 @@ impl SpillStore {
         mode: crate::blocks::KvMode,
         kv4_digest: Option<[u8; 32]>,
     ) -> Result<(Self, Option<StaleSpillRotation>), SpillError> {
-        let unix_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let unix_ts =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         Self::open_or_rotate_stale_at(dir, max_bytes, mode, kv4_digest, unix_ts)
     }
 
@@ -250,15 +244,7 @@ impl SpillStore {
                 }
             }
             OpenLockedOutcome::ModeMismatch { locked_dir, found, .. } => {
-                Self::rotate_locked_and_reopen(
-                    dir_path,
-                    locked_dir,
-                    max_bytes,
-                    mode,
-                    kv4_digest,
-                    found,
-                    unix_ts,
-                )
+                Self::rotate_locked_and_reopen(dir_path, locked_dir, max_bytes, mode, kv4_digest, found, unix_ts)
             }
         }
     }
@@ -308,10 +294,7 @@ impl SpillStore {
             Some(d) => Self::open_with_kv4_digest(dir_path, max_bytes, d)?,
             None => Self::open_with_mode(dir_path, max_bytes, mode)?,
         };
-        Ok((
-            fresh,
-            Some(StaleSpillRotation { moved_to, old_mode_desc, new_mode_desc }),
-        ))
+        Ok((fresh, Some(StaleSpillRotation { moved_to, old_mode_desc, new_mode_desc })))
     }
 
     fn describe_kvb_tag(kvb: u32) -> String {
@@ -386,10 +369,7 @@ impl SpillStore {
         // resolves to the exact `(dev, ino)` directory inode we locked.
         let path_meta = fs::symlink_metadata(&clean)?;
         if !path_meta.file_type().is_dir() {
-            return Err(SpillError::InvalidDir(format!(
-                "--spill-dir {} is not a regular directory",
-                dir.display()
-            )));
+            return Err(SpillError::InvalidDir(format!("--spill-dir {} is not a regular directory", dir.display())));
         }
         #[cfg(unix)]
         {
@@ -423,19 +403,13 @@ impl SpillStore {
                     drop(locked_dir);
                     return Ok(cand_path);
                 }
-                Err(e)
-                    if e.kind() == io::ErrorKind::AlreadyExists
-                        || e.kind() == io::ErrorKind::DirectoryNotEmpty =>
-                {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists || e.kind() == io::ErrorKind::DirectoryNotEmpty => {
                     continue;
                 }
                 Err(e) => return Err(SpillError::Io(e)),
             }
         }
-        Err(SpillError::InvalidDir(format!(
-            "exhausted stale rotation names for {}",
-            dir.display()
-        )))
+        Err(SpillError::InvalidDir(format!("exhausted stale rotation names for {}", dir.display())))
     }
 
     fn acquire_spill_dir_lock(dir: &Path) -> Result<LockedDirGuard, SpillError> {
@@ -481,10 +455,7 @@ impl SpillStore {
                 return Ok(guard);
             }
         }
-        Err(SpillError::InvalidDir(format!(
-            "concurrent directory replacement contended on {}",
-            dir.display()
-        )))
+        Err(SpillError::InvalidDir(format!("concurrent directory replacement contended on {}", dir.display())))
     }
 
     fn open_locked(dir: &Path, max_bytes: u64, kvb: u32) -> Result<OpenLockedOutcome, SpillError> {
@@ -504,11 +475,7 @@ impl SpillStore {
             Ok(()) => Ok(OpenLockedOutcome::Opened(store)),
             Err(SpillError::ModeMismatch { expected, found }) => {
                 let Self { directory_lock, .. } = store;
-                Ok(OpenLockedOutcome::ModeMismatch {
-                    locked_dir: directory_lock,
-                    expected,
-                    found,
-                })
+                Ok(OpenLockedOutcome::ModeMismatch { locked_dir: directory_lock, expected, found })
             }
             Err(e) => Err(e),
         }
@@ -820,11 +787,7 @@ impl SpillStore {
 
     /// Evict least-recently-used `.blk` files not in `protected` until
     /// `self.used_bytes + additional <= self.max_bytes` (returns evicted keys).
-    pub fn evict_lru_to_fit(
-        &mut self,
-        additional: u64,
-        protected: &HashSet<SpillKey>,
-    ) -> Vec<SpillKey> {
+    pub fn evict_lru_to_fit(&mut self, additional: u64, protected: &HashSet<SpillKey>) -> Vec<SpillKey> {
         let mut evicted = Vec::new();
         let mut failed = HashSet::new();
         while self.used_bytes.saturating_add(additional) > self.max_bytes {
@@ -905,8 +868,11 @@ impl SpillStore {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
                 Err(e) => return Err(e.into()),
                 Ok(_) => {
-                    return Err(io::Error::new(io::ErrorKind::AlreadyExists,
-                        format!("unindexed file at {}", final_path.display())).into());
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("unindexed file at {}", final_path.display()),
+                    )
+                    .into());
                 }
             },
         };
@@ -1018,12 +984,7 @@ impl SpillStore {
 
     /// Remove any indexed `.blk` files not present in `keep`, returning the number removed.
     pub fn retain_keys(&mut self, keep: &HashSet<SpillKey>) -> usize {
-        let stale: Vec<SpillKey> = self
-            .entries
-            .keys()
-            .copied()
-            .filter(|k| !keep.contains(k))
-            .collect();
+        let stale: Vec<SpillKey> = self.entries.keys().copied().filter(|k| !keep.contains(k)).collect();
         let mut removed = 0usize;
         for k in stale {
             if self.remove_block(k) {
@@ -1133,12 +1094,7 @@ pub struct RawDiskRead {
 
 /// Standalone `pread` + SHA-256 verification of a `.blk` file inside `dir`.
 /// Safe to execute on a background restore worker thread without blocking the scheduler.
-pub fn read_block_from_dir(
-    dir: &Path,
-    kvb: u32,
-    key: SpillKey,
-    expected_kv_len: Option<usize>,
-) -> RawDiskRead {
+pub fn read_block_from_dir(dir: &Path, kvb: u32, key: SpillKey, expected_kv_len: Option<usize>) -> RawDiskRead {
     #[cfg(test)]
     super::run_test_spill_read_hook(dir, key);
 
@@ -1160,16 +1116,9 @@ pub fn read_block_from_dir(
                     is_corrupt: true,
                 };
             }
-            let reason = if e.kind() == io::ErrorKind::NotFound {
-                MissReason::NotFound
-            } else {
-                MissReason::IoReadError
-            };
-            return RawDiskRead {
-                outcome: ReadOutcome::Miss(reason),
-                observed_file_len: None,
-                is_corrupt: false,
-            };
+            let reason =
+                if e.kind() == io::ErrorKind::NotFound { MissReason::NotFound } else { MissReason::IoReadError };
+            return RawDiskRead { outcome: ReadOutcome::Miss(reason), observed_file_len: None, is_corrupt: false };
         }
     };
 
@@ -1241,9 +1190,8 @@ pub fn read_block_from_dir(
             return miss_corrupt(MissReason::LengthMismatch);
         }
     }
-    let expected_file_len = (SPILL_HEADER_LEN as u64)
-        .checked_add(kv_len_u64)
-        .and_then(|v| v.checked_add(state_len_u64));
+    let expected_file_len =
+        (SPILL_HEADER_LEN as u64).checked_add(kv_len_u64).and_then(|v| v.checked_add(state_len_u64));
     if expected_file_len != Some(file_len) {
         return miss_corrupt(MissReason::SizeMismatch);
     }
@@ -1276,12 +1224,7 @@ pub fn read_block_from_dir(
     }
 
     RawDiskRead {
-        outcome: ReadOutcome::Hit(RestoredBlock {
-            key,
-            generation,
-            kv_bytes,
-            recurrent_state,
-        }),
+        outcome: ReadOutcome::Hit(RestoredBlock { key, generation, kv_bytes, recurrent_state }),
         observed_file_len: Some(file_len),
         is_corrupt: false,
     }
@@ -1291,16 +1234,10 @@ pub(super) fn prepare_spill_dir(dir: &Path) -> Result<(), SpillError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(SpillError::InvalidDir(format!(
-                    "{} must not be a symlink",
-                    dir.display()
-                )));
+                return Err(SpillError::InvalidDir(format!("{} must not be a symlink", dir.display())));
             }
             if !meta.is_dir() {
-                return Err(SpillError::InvalidDir(format!(
-                    "{} exists and is not a directory",
-                    dir.display()
-                )));
+                return Err(SpillError::InvalidDir(format!("{} exists and is not a directory", dir.display())));
             }
             #[cfg(unix)]
             {

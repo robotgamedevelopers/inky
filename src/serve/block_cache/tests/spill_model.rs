@@ -12,34 +12,52 @@ fn prefill(eng: &Engine, cache: &mut ServeBlockCache, tokens: &[u32]) -> (usize,
     let run = eng.on(&lane);
     let mut state = LaneBlockState::default();
     let matched = cache.match_and_bind(
-        &mut eng.block_pool().borrow_mut(), &mut lane.block_table().borrow_mut(), &mut state, tokens,
+        &mut eng.block_pool().borrow_mut(),
+        &mut lane.block_table().borrow_mut(),
+        &mut state,
+        tokens,
     );
     let start = match matched {
-        Some((pos, cs)) => { run.set_cs(&cs); pos }
-        None => { run.reset(); 0 }
+        Some((pos, cs)) => {
+            run.set_cs(&cs);
+            pos
+        }
+        None => {
+            run.reset();
+            0
+        }
     };
     run.set_tokens(0, tokens);
     let mut pos = start;
     while pos < tokens.len() {
         let target = effective_pf_target(pos, tokens.len());
         let count = (target - pos).min(2 * BLOCK).min(eng.chunk);
-        cache.ensure_span_blocks(
-            &mut eng.block_pool().borrow_mut(), &mut lane.block_table().borrow_mut(), pos, count,
-        ).unwrap();
+        cache
+            .ensure_span_blocks(&mut eng.block_pool().borrow_mut(), &mut lane.block_table().borrow_mut(), pos, count)
+            .unwrap();
         let cb = eng.gpu.cmd();
         eng.encode_spans(&cb, &[Span { lane: &lane, p0: pos, t: count }], pos + count == tokens.len(), false);
         cb.commit();
         crate::serve::wait_committed_step(&cb, "spill model regression").unwrap();
         cache.finish_prefill_span(
-            &mut eng.block_pool().borrow_mut(), &mut lane.block_table().borrow_mut(),
-            &mut state, tokens, pos, count, || run.get_cs(),
+            &mut eng.block_pool().borrow_mut(),
+            &mut lane.block_table().borrow_mut(),
+            &mut state,
+            tokens,
+            pos,
+            count,
+            || run.get_cs(),
         );
         pos += count;
     }
-    let row: Vec<_> = eng.logits().iter().map(|x| {
-        assert!(x.is_finite(), "model produced nonfinite logits at prompt length {}", tokens.len());
-        x.to_bits()
-    }).collect();
+    let row: Vec<_> = eng
+        .logits()
+        .iter()
+        .map(|x| {
+            assert!(x.is_finite(), "model produced nonfinite logits at prompt length {}", tokens.len());
+            x.to_bits()
+        })
+        .collect();
     cache.release_lane(&mut eng.block_pool().borrow_mut(), &mut lane.block_table().borrow_mut(), &mut state);
     (start, row)
 }
@@ -48,7 +66,13 @@ fn assert_same_logits(cached: &[u32], cold: &[u32]) {
     assert!(!cold.is_empty());
     assert_eq!(cached.len(), cold.len());
     for (token, (a, b)) in cached.iter().zip(cold).enumerate() {
-        assert_eq!(a, b, "different logits at vocabulary token {token}: {} vs {}", f32::from_bits(*a), f32::from_bits(*b));
+        assert_eq!(
+            a,
+            b,
+            "different logits at vocabulary token {token}: {} vs {}",
+            f32::from_bits(*a),
+            f32::from_bits(*b)
+        );
     }
 }
 
@@ -89,7 +113,10 @@ fn restored_long_prefix_and_early_fork_match_cold_logits() {
     assert_eq!(start, boundary);
     assert_eq!(cache.stats().starts_restored, restores_before + 1);
     let reads = cache.spill_store().unwrap().stats().reads_hit - reads_before;
-    assert!(reads >= (boundary / BLOCK + WINDOW / BLOCK + 1) as u64, "expected all Full and Window blocks and recurrent state from SSD");
+    assert!(
+        reads >= (boundary / BLOCK + WINDOW / BLOCK + 1) as u64,
+        "expected all Full and Window blocks and recurrent state from SSD"
+    );
     assert_same_logits(&restored, &cold_long);
 
     let root = cache.tree.deepest_start(&long).ids[0];
@@ -120,7 +147,11 @@ fn fnv1a_logits(mut h: u64, row: &[f32]) -> u64 {
 }
 
 fn softcap_logit(x: f32, cap: f32) -> f32 {
-    if cap > 0.0 { cap * (x / cap).tanh() } else { x }
+    if cap > 0.0 {
+        cap * (x / cap).tanh()
+    } else {
+        x
+    }
 }
 
 /// Returns `(argmax_cand, argmax_ref, kl_ref_to_cand)` over softcapped logits (`KL(P_ref || P_cand)`).
@@ -172,7 +203,7 @@ fn kl_and_argmax(cand_raw: &[f32], ref_raw: &[f32], cap: f32) -> (usize, usize, 
 #[ignore = "requires an M5 Metal device and local Inkling-2-Mini GGUF"]
 fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
     use crate::blocks::{
-        BlockIndex, BlockKind, BlockPools, KvMode, KVB_KV4, KV4_FULL_STRIDE, KV4_ROW_BYTES, KV4_WINDOW_STRIDE,
+        BlockIndex, BlockKind, BlockPools, KvMode, KV4_FULL_STRIDE, KV4_ROW_BYTES, KV4_WINDOW_STRIDE, KVB_KV4,
     };
     use crate::spill::SpillError;
 
@@ -437,7 +468,8 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
         {
             let saved_dc = eng4.kv4_dc_table_bytes().to_vec();
             crate::metal::inject_wait_failure("kv4 dc calibration", 1);
-            let cal_err = eng4.calibrate_kv4_dc_mean().expect_err("injected calibration failure on pass 1 must return Err");
+            let cal_err =
+                eng4.calibrate_kv4_dc_mean().expect_err("injected calibration failure on pass 1 must return Err");
             crate::metal::clear_wait_failure();
             assert!(
                 cal_err.to_string().contains("kv4 dc calibration pass 1"),
@@ -483,22 +515,31 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             eng4.encode_spans(&cb_pf, &[Span { lane: &lane_pf0, p0: 0, t: 1 }], false, false);
             cb_pf.commit();
             crate::metal::wait_completed(&cb_pf, "kv4 pos0 prefill", 0).expect("kv4 pos0 prefill");
-            let pf_win_slot = lane_pf0.block_table().borrow().get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap().slot();
-            let pf_full_slot = lane_pf0.block_table().borrow().get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap().slot();
+            let pf_win_slot =
+                lane_pf0.block_table().borrow().get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap().slot();
+            let pf_full_slot =
+                lane_pf0.block_table().borrow().get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap().slot();
 
             let lane_dec0 = Lane::new_blocked(&eng4, 128);
             let mut st_dec0 = LaneBlockState::default();
             eng4.on(&lane_dec0).reset();
             eng4.on(&lane_dec0).set_tokens(0, &haiku[..1]);
             tmp_cache
-                .ensure_span_blocks(&mut eng4.block_pool().borrow_mut(), &mut lane_dec0.block_table().borrow_mut(), 0, 1)
+                .ensure_span_blocks(
+                    &mut eng4.block_pool().borrow_mut(),
+                    &mut lane_dec0.block_table().borrow_mut(),
+                    0,
+                    1,
+                )
                 .unwrap();
             let cb_dec = eng4.gpu.cmd();
             eng4.encode_decode(&cb_dec, &[Span { lane: &lane_dec0, p0: 0, t: 1 }], false, false);
             cb_dec.commit();
             crate::metal::wait_completed(&cb_dec, "kv4 pos0 decode", 0).expect("kv4 pos0 decode");
-            let dec_win_slot = lane_dec0.block_table().borrow().get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap().slot();
-            let dec_full_slot = lane_dec0.block_table().borrow().get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap().slot();
+            let dec_win_slot =
+                lane_dec0.block_table().borrow().get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap().slot();
+            let dec_full_slot =
+                lane_dec0.block_table().borrow().get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap().slot();
 
             {
                 let pools = eng4.block_pool().borrow();
@@ -511,7 +552,8 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                     for p in 0..n_passes {
                         for plane in [Kv::Key, Kv::Value] {
                             for g in 0..crate::engine::NKV as u32 {
-                                let off = metal_in_slot_byte_offset_mode(kind, KvMode::Kv4, p, plane, g, 0).unwrap() as usize;
+                                let off =
+                                    metal_in_slot_byte_offset_mode(kind, KvMode::Kv4, p, plane, g, 0).unwrap() as usize;
                                 assert_eq!(
                                     &pf_bytes[off..off + 66],
                                     &dec_bytes[off..off + 66],
@@ -523,8 +565,16 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 }
             }
             eprintln!("[kv4-m5-gate] real-prompt pos=0 GPU prefill==decode parity: 768/768 66B rows exact");
-            tmp_cache.release_lane(&mut eng4.block_pool().borrow_mut(), &mut lane_pf0.block_table().borrow_mut(), &mut st_pf0);
-            tmp_cache.release_lane(&mut eng4.block_pool().borrow_mut(), &mut lane_dec0.block_table().borrow_mut(), &mut st_dec0);
+            tmp_cache.release_lane(
+                &mut eng4.block_pool().borrow_mut(),
+                &mut lane_pf0.block_table().borrow_mut(),
+                &mut st_pf0,
+            );
+            tmp_cache.release_lane(
+                &mut eng4.block_pool().borrow_mut(),
+                &mut lane_dec0.block_table().borrow_mut(),
+                &mut st_dec0,
+            );
             tmp_cache.shutdown(&mut eng4.block_pool().borrow_mut());
         }
 
@@ -588,7 +638,12 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
         let mut st_b = LaneBlockState::default();
 
         let matched_a = cache
-            .match_and_bind(&mut eng4.block_pool().borrow_mut(), &mut lane_a.block_table().borrow_mut(), &mut st_a, &prompt_a)
+            .match_and_bind(
+                &mut eng4.block_pool().borrow_mut(),
+                &mut lane_a.block_table().borrow_mut(),
+                &mut st_a,
+                &prompt_a,
+            )
             .expect("SSD restore match for lane A");
         assert_eq!(matched_a.0, shared_len);
         assert_eq!(matched_a.1.len(), Engine::cs_image_bytes());
@@ -597,7 +652,12 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
         eng4.on(&lane_a).set_tokens(0, &seq_a);
 
         let matched_b = cache
-            .match_and_bind(&mut eng4.block_pool().borrow_mut(), &mut lane_b.block_table().borrow_mut(), &mut st_b, &prompt_b)
+            .match_and_bind(
+                &mut eng4.block_pool().borrow_mut(),
+                &mut lane_b.block_table().borrow_mut(),
+                &mut st_b,
+                &prompt_b,
+            )
             .expect("RAM shared-prefix match for lane B");
         assert_eq!(matched_b.0, shared_len);
         assert_eq!(matched_b.1.len(), Engine::cs_image_bytes());
@@ -607,10 +667,20 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
 
         // Prefill the divergent 32-token tails `[256..288)` together in one batched Layer 3 prefill step.
         cache
-            .ensure_span_blocks(&mut eng4.block_pool().borrow_mut(), &mut lane_a.block_table().borrow_mut(), shared_len, tail_len)
+            .ensure_span_blocks(
+                &mut eng4.block_pool().borrow_mut(),
+                &mut lane_a.block_table().borrow_mut(),
+                shared_len,
+                tail_len,
+            )
             .unwrap();
         cache
-            .ensure_span_blocks(&mut eng4.block_pool().borrow_mut(), &mut lane_b.block_table().borrow_mut(), shared_len, tail_len)
+            .ensure_span_blocks(
+                &mut eng4.block_pool().borrow_mut(),
+                &mut lane_b.block_table().borrow_mut(),
+                shared_len,
+                tail_len,
+            )
             .unwrap();
         {
             let cb = eng4.gpu.cmd();
@@ -668,8 +738,18 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             );
             cb.commit();
             crate::serve::wait_committed_step(&cb, "kv4 2-lane decode").unwrap();
-            cache.finish_decode_span(&mut eng4.block_pool().borrow_mut(), &mut lane_a.block_table().borrow_mut(), &mut st_a, pos);
-            cache.finish_decode_span(&mut eng4.block_pool().borrow_mut(), &mut lane_b.block_table().borrow_mut(), &mut st_b, pos);
+            cache.finish_decode_span(
+                &mut eng4.block_pool().borrow_mut(),
+                &mut lane_a.block_table().borrow_mut(),
+                &mut st_a,
+                pos,
+            );
+            cache.finish_decode_span(
+                &mut eng4.block_pool().borrow_mut(),
+                &mut lane_b.block_table().borrow_mut(),
+                &mut st_b,
+                pos,
+            );
             l3_dec_rows_a.push(eng4.span_logits(0).to_vec());
             l3_dec_rows_b.push(eng4.span_logits(1).to_vec());
         }
@@ -745,12 +825,22 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             let lane_sab = Lane::new_blocked(&eng4, 1024);
             let mut st_sab = LaneBlockState::default();
             let matched_sab = cache
-                .match_and_bind(&mut eng4.block_pool().borrow_mut(), &mut lane_sab.block_table().borrow_mut(), &mut st_sab, &prompt_a)
+                .match_and_bind(
+                    &mut eng4.block_pool().borrow_mut(),
+                    &mut lane_sab.block_table().borrow_mut(),
+                    &mut st_sab,
+                    &prompt_a,
+                )
                 .expect("warm match for sabotage lane");
             eng4.on(&lane_sab).set_cs(&matched_sab.1);
             eng4.on(&lane_sab).set_tokens(0, &seq_a);
             cache
-                .ensure_span_blocks(&mut eng4.block_pool().borrow_mut(), &mut lane_sab.block_table().borrow_mut(), shared_len, tail_len)
+                .ensure_span_blocks(
+                    &mut eng4.block_pool().borrow_mut(),
+                    &mut lane_sab.block_table().borrow_mut(),
+                    shared_len,
+                    tail_len,
+                )
                 .unwrap();
             {
                 let cb = eng4.gpu.cmd();
@@ -759,7 +849,12 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 crate::metal::wait_completed(&cb, "sabotage tail prefill", 0).expect("sabotage tail prefill");
             }
             cache
-                .ensure_span_blocks(&mut eng4.block_pool().borrow_mut(), &mut lane_sab.block_table().borrow_mut(), prompt_a.len(), 1)
+                .ensure_span_blocks(
+                    &mut eng4.block_pool().borrow_mut(),
+                    &mut lane_sab.block_table().borrow_mut(),
+                    prompt_a.len(),
+                    1,
+                )
                 .unwrap();
 
             // Baseline clean dry decode at `pos = prompt_a.len()` (`step = 0`, must match `l3_dec_rows_a[0]` bit-for-bit!).
@@ -767,7 +862,8 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 let cb = eng4.gpu.cmd();
                 eng4.encode_decode(&cb, &[Span { lane: &lane_sab, p0: prompt_a.len(), t: 1 }], true, true);
                 cb.commit();
-                crate::metal::wait_completed(&cb, "sabotage clean dry baseline", 0).expect("sabotage clean dry baseline");
+                crate::metal::wait_completed(&cb, "sabotage clean dry baseline", 0)
+                    .expect("sabotage clean dry baseline");
             }
             let clean_step0 = eng4.span_logits(0).to_vec();
             let clean_step0_bits: Vec<u32> = clean_step0.iter().map(|x| x.to_bits()).collect();
@@ -823,7 +919,8 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 let cb = eng4.gpu.cmd();
                 eng4.encode_decode(&cb, &[Span { lane: &lane_sab, p0: prompt_a.len(), t: 1 }], true, true);
                 cb.commit();
-                crate::metal::wait_completed(&cb, "sabotage 4b zeroed K_DC_ROT", 0).expect("sabotage 4b zeroed K_DC_ROT");
+                crate::metal::wait_completed(&cb, "sabotage 4b zeroed K_DC_ROT", 0)
+                    .expect("sabotage 4b zeroed K_DC_ROT");
             }
             let sab_dc_logits = eng4.span_logits(0).to_vec();
             eng4.set_kv4_dc_table_bytes(&orig_dc);
@@ -868,7 +965,11 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 "inverted-nibbles + scale -32.0 sabotage was NOT detected: sab_sc_kl={sab_sc_kl}, sab_sc_ac={sab_sc_ac}"
             );
 
-            cache.release_lane(&mut eng4.block_pool().borrow_mut(), &mut lane_sab.block_table().borrow_mut(), &mut st_sab);
+            cache.release_lane(
+                &mut eng4.block_pool().borrow_mut(),
+                &mut lane_sab.block_table().borrow_mut(),
+                &mut st_sab,
+            );
         }
         let _ = sab_pos;
 

@@ -32,10 +32,10 @@ use std::time::Instant;
 use crate::libc;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-#[cfg(unix)]
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 #[cfg(all(unix, any(test, not(standalone_blocks))))]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 
 /// Fixed 8-byte file magic for `.ikv` cartridges.
 pub const IKV_MAGIC: [u8; 8] = *b"INKYIKV1";
@@ -66,22 +66,13 @@ pub const CANONICAL_SINK_PREFIX: &str =
 static IKV_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(not(standalone_blocks))]
-const SKIP_DIRS: &[&str] = &[
-    "target",
-    "node_modules",
-    "dist",
-    "build",
-    "__pycache__",
-    "venv",
-    ".venv",
-    ".git",
-];
+const SKIP_DIRS: &[&str] = &["target", "node_modules", "dist", "build", "__pycache__", "venv", ".venv", ".git"];
 
 #[cfg(not(standalone_blocks))]
 const BINARY_EXTS: &[&str] = &[
-    "gguf", "ikv", "blk", "bin", "o", "a", "so", "dylib", "dll", "exe", "wasm", "png", "jpg",
-    "jpeg", "gif", "webp", "ico", "bmp", "pdf", "zip", "tar", "gz", "bz2", "xz", "zst", "7z",
-    "mp3", "mp4", "mov", "avi", "wav", "flac", "ttf", "otf", "woff", "woff2", "pyc", "class",
+    "gguf", "ikv", "blk", "bin", "o", "a", "so", "dylib", "dll", "exe", "wasm", "png", "jpg", "jpeg", "gif", "webp",
+    "ico", "bmp", "pdf", "zip", "tar", "gz", "bz2", "xz", "zst", "7z", "mp3", "mp4", "mov", "avi", "wav", "flac",
+    "ttf", "otf", "woff", "woff2", "pyc", "class",
 ];
 
 #[inline]
@@ -578,15 +569,12 @@ impl IkvHeader {
             return Err(IkvError::LayoutInvalid("non-zero header padding bytes".into()));
         }
         let n_pages = n_tokens.div_ceil(BLOCK as u64);
-        let full_stride = KvMode::from_kvb_tag(kvb)
-            .map_err(|_| IkvError::InvalidKvb(kvb))?
-            .stride_bytes(BlockKind::Full);
-        let expected_tokens_len = n_tokens
-            .checked_mul(4)
-            .ok_or_else(|| IkvError::LayoutInvalid("tokens_len overflow".into()))?;
-        let expected_hashes_len = n_pages
-            .checked_mul(32)
-            .ok_or_else(|| IkvError::LayoutInvalid("page_hashes_len overflow".into()))?;
+        let full_stride =
+            KvMode::from_kvb_tag(kvb).map_err(|_| IkvError::InvalidKvb(kvb))?.stride_bytes(BlockKind::Full);
+        let expected_tokens_len =
+            n_tokens.checked_mul(4).ok_or_else(|| IkvError::LayoutInvalid("tokens_len overflow".into()))?;
+        let expected_hashes_len =
+            n_pages.checked_mul(32).ok_or_else(|| IkvError::LayoutInvalid("page_hashes_len overflow".into()))?;
         let expected_full_len = n_pages
             .checked_mul(full_stride)
             .ok_or_else(|| IkvError::LayoutInvalid("full_pages_len overflow".into()))?;
@@ -733,10 +721,7 @@ pub(crate) fn verify_and_parse_single_pass<R: PositionalRead>(
     }
     if let Some(exp_fp) = opts.expected_model_fp {
         if header.model_fingerprint != exp_fp {
-            return Err(IkvError::ModelFingerprintMismatch {
-                expected: exp_fp,
-                got: header.model_fingerprint,
-            });
+            return Err(IkvError::ModelFingerprintMismatch { expected: exp_fp, got: header.model_fingerprint });
         }
     }
     if opts.hmac_key.is_some() && !header.has_hmac() {
@@ -879,13 +864,7 @@ impl MountedIkv {
             verify_owner_and_non_writable_perms(&meta, &path.display().to_string())?;
         }
         let (header, tokens, page_hashes) = verify_and_parse_single_pass(&file, meta.len(), opts)?;
-        Ok(Self {
-            file,
-            header,
-            tokens,
-            page_hashes,
-            quarantined: AtomicBool::new(false),
-        })
+        Ok(Self { file, header, tokens, page_hashes, quarantined: AtomicBool::new(false) })
     }
 
     pub fn open_verified(
@@ -1142,8 +1121,8 @@ impl IkvCatalog {
         expected_no_mpp: bool,
         hmac_key: &IkvHmacKey,
     ) -> Result<Self, String> {
-        let sym_meta = fs::symlink_metadata(dir)
-            .map_err(|e| format!("cannot access --ikv-dir {}: {e}", dir.display()))?;
+        let sym_meta =
+            fs::symlink_metadata(dir).map_err(|e| format!("cannot access --ikv-dir {}: {e}", dir.display()))?;
         if sym_meta.file_type().is_symlink() {
             return Err(format!("rule file_type: refusing symlink --ikv-dir {}", dir.display()));
         }
@@ -1209,8 +1188,8 @@ fn collect_ikv_files_strict(dir: &Path) -> Result<Vec<PathBuf>, String> {
     entries.sort();
     let mut out = Vec::with_capacity(entries.len());
     for path in entries {
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("cannot stat {} in --ikv-dir: {e}", path.display()))?;
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("cannot stat {} in --ikv-dir: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
             return Err(format!("rule file_type: refusing symlink {} in --ikv-dir", path.display()));
         }
@@ -1221,22 +1200,13 @@ fn collect_ikv_files_strict(dir: &Path) -> Result<Vec<PathBuf>, String> {
             ));
         }
         if !meta.is_file() {
-            return Err(format!(
-                "rule file_type: refusing non-regular entry {} in --ikv-dir",
-                path.display()
-            ));
+            return Err(format!("rule file_type: refusing non-regular entry {} in --ikv-dir", path.display()));
         }
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            return Err(format!(
-                "rule file_type: refusing non-UTF-8 entry {:?} in --ikv-dir",
-                path.file_name()
-            ));
+            return Err(format!("rule file_type: refusing non-UTF-8 entry {:?} in --ikv-dir", path.file_name()));
         };
         if !name.ends_with(".ikv") || name.starts_with('.') {
-            return Err(format!(
-                "rule file_type: refusing non-.ikv entry {} in --ikv-dir",
-                path.display()
-            ));
+            return Err(format!("rule file_type: refusing non-.ikv entry {} in --ikv-dir", path.display()));
         }
         out.push(path);
     }
@@ -1276,9 +1246,7 @@ pub fn write_ikv_cartridge_raw(
     }
     let n_tokens = tokens.len() as u64;
     let n_pages = tokens.len().div_ceil(BLOCK);
-    let full_stride = KvMode::from_kvb_tag(kvb)
-        .map_err(|e| e.to_string())?
-        .stride_bytes(BlockKind::Full) as usize;
+    let full_stride = KvMode::from_kvb_tag(kvb).map_err(|e| e.to_string())?.stride_bytes(BlockKind::Full) as usize;
     if full_pages.len() != n_pages || full_pages.iter().any(|p| p.len() != full_stride) {
         return Err("full_pages count or page stride mismatch".into());
     }
@@ -1495,10 +1463,7 @@ pub fn print_inspect_report(rep: &IkvInspectReport) {
     };
     let mpp_desc = if h.no_mpp() { "no-mpp (Metal 3)" } else { "mpp (Metal 4)" };
     let sink_str = if (h.flags & IKV_FLAG_SINK_STRIPPED) != 0 {
-        format!(
-            "stripped ({} BOS sink-absorber tokens, hash 0x{:016x})",
-            h.sink_prefix_tokens, h.sink_prefix_hash
-        )
+        format!("stripped ({} BOS sink-absorber tokens, hash 0x{:016x})", h.sink_prefix_tokens, h.sink_prefix_hash)
     } else {
         "none".to_string()
     };
@@ -1533,11 +1498,7 @@ pub fn print_inspect_report(rep: &IkvInspectReport) {
     ] {
         println!("  {name:<12}: off 0x{off:010x} | len {:>12} B", len);
     }
-    println!(
-        "SHA-256           : {} ({})",
-        if rep.sha256_ok { "OK" } else { "FAILED" },
-        hex_sha256(&h.file_sha256)
-    );
+    println!("SHA-256           : {} ({})", if rep.sha256_ok { "OK" } else { "FAILED" }, hex_sha256(&h.file_sha256));
     let hmac_status = if rep.hmac_verified {
         format!("VERIFIED ({})", hex_sha256(&h.hmac_sha256))
     } else if h.has_hmac() {
@@ -1595,11 +1556,7 @@ fn collect_text_inputs(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String, 
             let Ok(text) = String::from_utf8(bytes) else {
                 continue;
             };
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
             out.push((path, rel, text));
         }
     }
@@ -1620,16 +1577,7 @@ pub fn pack_path(
     hmac_key: &IkvHmacKey,
 ) -> Result<Vec<IkvPackReport>, String> {
     let mode = if kv8 { KvMode::Kv8 } else { KvMode::Fp16 };
-    pack_path_with_mode(
-        input,
-        output,
-        model_path,
-        ctx_override,
-        mode,
-        no_mpp,
-        max_context_limit,
-        hmac_key,
-    )
+    pack_path_with_mode(input, output, model_path, ctx_override, mode, no_mpp, max_context_limit, hmac_key)
 }
 
 /// Pack one file or every UTF-8 text file in a directory into HMAC-authenticated `.ikv` cartridge(s)
@@ -1658,7 +1606,8 @@ pub fn pack_path_with_mode(
         if bytes[..bytes.len().min(8192)].contains(&0) {
             return Err(format!("input file appears binary: {}", input.display()));
         }
-        let text = String::from_utf8(bytes).map_err(|_| format!("input file is not valid UTF-8: {}", input.display()))?;
+        let text =
+            String::from_utf8(bytes).map_err(|_| format!("input file is not valid UTF-8: {}", input.display()))?;
         let fname = input.file_name().and_then(|s| s.to_str()).unwrap_or("input").to_string();
         let out_file = if output.is_dir() || output.as_os_str().to_string_lossy().ends_with('/') {
             output.join(format!("{fname}.ikv"))
@@ -1749,10 +1698,9 @@ pub fn pack_path_with_mode(
     crate::engine::DISABLE_MPP.store(no_mpp, Ordering::Relaxed);
     crate::engine::FULL_ATTN_BUDGET.store(0, Ordering::Relaxed);
     let chunk = Engine::prefill_chunk_for(eff_ctx)?;
-    let prepared = Engine::prepare_model(model_path, eff_ctx).map_err(|e| format!("could not load {model_path}: {e}"))?;
-    let eng = prepared
-        .into_engine_mode(kv_mode, chunk)
-        .map_err(|e| format!("could not load {model_path}: {e}"))?;
+    let prepared =
+        Engine::prepare_model(model_path, eff_ctx).map_err(|e| format!("could not load {model_path}: {e}"))?;
+    let eng = prepared.into_engine_mode(kv_mode, chunk).map_err(|e| format!("could not load {model_path}: {e}"))?;
     eng.tail.set(false);
     let eff_chunk = eng.chunk.min(4096);
     eng.ensure_batch(eff_chunk);
@@ -1892,9 +1840,16 @@ mod tests {
                         for ib in 0..valid {
                             let gpos = p * BLOCK + ib;
                             let off = if mode == KvMode::Kv4 {
-                                crate::blocks::kv4_key_row(0, BlockKind::Full, pass as u32, plane, head as u32, ib as u32)
-                                    .unwrap()
-                                    .0 as usize
+                                crate::blocks::kv4_key_row(
+                                    0,
+                                    BlockKind::Full,
+                                    pass as u32,
+                                    plane,
+                                    head as u32,
+                                    ib as u32,
+                                )
+                                .unwrap()
+                                .0 as usize
                             } else {
                                 key_row(0, BlockKind::Full, kvb, pass as u32, plane, head as u32, ib as u32).unwrap()
                                     as usize
@@ -1945,27 +1900,18 @@ mod tests {
         // RFC 4231 Test Case 1: 20-byte key 0x0b, data "Hi There" (exercises low-level RFC 2104 `new_raw`)
         let mut hm1 = HmacSha256::new_raw(&[0x0bu8; 20]);
         hm1.update(b"Hi There");
-        assert_eq!(
-            hex_sha256(&hm1.finalize()),
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-        );
+        assert_eq!(hex_sha256(&hm1.finalize()), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
 
         // RFC 4231 Test Case 2: key "Jefe", data "what do ya want for nothing?"
         let mut hm2 = HmacSha256::new_raw(b"Jefe");
         hm2.update(b"what do ya want for nothing?");
-        assert_eq!(
-            hex_sha256(&hm2.finalize()),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
+        assert_eq!(hex_sha256(&hm2.finalize()), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
 
         // RFC 4231 Test Case 6: >64-byte (131-byte) key 0xaa (passes >= 32-byte `IkvHmacKey` check)
         let k6 = IkvHmacKey::from_bytes(&[0xaau8; 131]).unwrap();
         let mut hm6 = HmacSha256::new(&k6);
         hm6.update(b"Test Using Larger Than Block-Size Key - Hash Key First");
-        assert_eq!(
-            hex_sha256(&hm6.finalize()),
-            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
-        );
+        assert_eq!(hex_sha256(&hm6.finalize()), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
 
         // Enforce >= 32-byte minimum key length on `IkvHmacKey` (`from_bytes` and `from_env_with`)!
         assert!(IkvHmacKey::from_bytes(b"").unwrap_err().contains("at least 32 bytes"));
@@ -1983,12 +1929,20 @@ mod tests {
         let short_secret = "TOP_SECRET_31_BYTES_DO_NOT_LEAK"; // 31 bytes
         assert_eq!(short_secret.len(), 31);
         for (var_name, res, expected_substr) in [
-            ("MISSING_IKV_VAR", Err(std::env::VarError::NotPresent), "--ikv-key-env MISSING_IKV_VAR: variable is not set"),
+            (
+                "MISSING_IKV_VAR",
+                Err(std::env::VarError::NotPresent),
+                "--ikv-key-env MISSING_IKV_VAR: variable is not set",
+            ),
             ("EMPTY_IKV_VAR", Ok(String::new()), "--ikv-key-env EMPTY_IKV_VAR must contain a nonempty key"),
             ("PADDED_IKV_VAR", Ok(format!(" {secret} ")), "--ikv-key-env PADDED_IKV_VAR must contain a nonempty key"),
             ("CTRL_IKV_VAR", Ok(format!("{secret}\n")), "--ikv-key-env CTRL_IKV_VAR must contain a nonempty key"),
             ("SHORT_IKV_VAR", Ok(short_secret.to_string()), "HMAC key in SHORT_IKV_VAR must be at least 32 bytes"),
-            ("BAD_UTF8_IKV_VAR", Err(std::env::VarError::NotUnicode(secret.into())), "--ikv-key-env BAD_UTF8_IKV_VAR: variable must contain valid UTF-8"),
+            (
+                "BAD_UTF8_IKV_VAR",
+                Err(std::env::VarError::NotUnicode(secret.into())),
+                "--ikv-key-env BAD_UTF8_IKV_VAR: variable must contain valid UTF-8",
+            ),
         ] {
             let err = IkvHmacKey::from_env_with("--ikv-key-env", var_name, |_| res.clone()).unwrap_err();
             assert!(err.contains(expected_substr), "{var_name}: {err}");
@@ -2002,11 +1956,9 @@ mod tests {
         let key = test_hmac_key();
         for kvb in [2u32, 1u32, crate::blocks::KVB_KV4] {
             let mode = KvMode::from_kvb_tag(kvb).unwrap();
-            for &(pass, plane, head, ib) in &[
-                (0u32, Kv::Key, 0u32, 0u32),
-                (3u32, Kv::Value, 5u32, 19u32),
-                (7u32, Kv::Key, 7u32, 63u32),
-            ] {
+            for &(pass, plane, head, ib) in
+                &[(0u32, Kv::Key, 0u32, 0u32), (3u32, Kv::Value, 5u32, 19u32), (7u32, Kv::Key, 7u32, 63u32)]
+            {
                 if mode == KvMode::Kv4 {
                     assert_eq!(
                         crate::blocks::kv4_key_row(0, BlockKind::Full, pass, plane, head, ib).unwrap().0,
@@ -2034,7 +1986,8 @@ mod tests {
             assert!(rep_key.sha256_ok && rep_key.hmac_verified);
             assert_eq!(rep_key.header, hdr);
 
-            let cart = MountedIkv::open_verified(&p, Some(kvb), Some(65536), Some(fp), Some(false), Some(&key)).unwrap();
+            let cart =
+                MountedIkv::open_verified(&p, Some(kvb), Some(65536), Some(fp), Some(false), Some(&key)).unwrap();
             assert_eq!(cart.tokens(), toks.as_slice());
 
             // Verify both `read_full_span_into_blocks` and bounded `stream_full_span_blocks` at unaligned `+19`!
@@ -2078,8 +2031,7 @@ mod tests {
                                     key_row(0, BlockKind::Full, kvb, pass as u32, plane, head as u32, ib as u32)
                                         .unwrap() as usize
                                 };
-                                let expected_tag =
-                                    ((gpos * 131 + pass * 17 + plane_i * 7 + head * 3) & 0xFF) as u8;
+                                let expected_tag = ((gpos * 131 + pass * 17 + plane_i * 7 + head * 3) & 0xFF) as u8;
                                 assert!(
                                     blk_bytes[off..off + row].iter().all(|&x| x == expected_tag),
                                     "mismatch at kvb={kvb} blk={b_idx} ib={ib} pass={pass} plane={plane_i} head={head}"
@@ -2229,29 +2181,60 @@ mod tests {
             let e = inspect_ikv_file(&p, None).unwrap_err();
             assert!(matches!(e, IkvError::InvalidKvb(_)) && e.to_string().contains("rule kvb"), "{e}");
         }
-        let e = MountedIkv::open_verified(&valid_path, Some(2), Some(65536), Some(fp), Some(false), Some(&key)).unwrap_err();
-        assert!(matches!(e, IkvError::KvbMismatch { expected: 2, got: 1 }) && e.to_string().contains("rule kvb_match"), "{e}");
-        let e = MountedIkv::open_verified(&valid_path, Some(crate::blocks::KVB_KV4), Some(65536), Some(fp), Some(false), Some(&key)).unwrap_err();
-        assert!(matches!(e, IkvError::KvbMismatch { expected: 66, got: 1 }) && e.to_string().contains("rule kvb_match"), "{e}");
+        let e = MountedIkv::open_verified(&valid_path, Some(2), Some(65536), Some(fp), Some(false), Some(&key))
+            .unwrap_err();
+        assert!(
+            matches!(e, IkvError::KvbMismatch { expected: 2, got: 1 }) && e.to_string().contains("rule kvb_match"),
+            "{e}"
+        );
+        let e = MountedIkv::open_verified(
+            &valid_path,
+            Some(crate::blocks::KVB_KV4),
+            Some(65536),
+            Some(fp),
+            Some(false),
+            Some(&key),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(e, IkvError::KvbMismatch { expected: 66, got: 1 }) && e.to_string().contains("rule kvb_match"),
+            "{e}"
+        );
 
-        let e = MountedIkv::open_verified(&valid_path, Some(1), Some(32768), Some(fp), Some(false), Some(&key)).unwrap_err();
-        assert!(matches!(e, IkvError::VocabMismatch { expected: 32768, got: 65536 }) && e.to_string().contains("rule vocab_match"), "{e}");
+        let e = MountedIkv::open_verified(&valid_path, Some(1), Some(32768), Some(fp), Some(false), Some(&key))
+            .unwrap_err();
+        assert!(
+            matches!(e, IkvError::VocabMismatch { expected: 32768, got: 65536 })
+                && e.to_string().contains("rule vocab_match"),
+            "{e}"
+        );
 
-        let e = MountedIkv::open_verified(&valid_path, Some(1), Some(65536), Some(fp), Some(true), Some(&key)).unwrap_err();
-        assert!(matches!(e, IkvError::MppModeMismatch { expected_no_mpp: true, got_no_mpp: false }) && e.to_string().contains("rule mpp_mode"), "{e}");
+        let e =
+            MountedIkv::open_verified(&valid_path, Some(1), Some(65536), Some(fp), Some(true), Some(&key)).unwrap_err();
+        assert!(
+            matches!(e, IkvError::MppModeMismatch { expected_no_mpp: true, got_no_mpp: false })
+                && e.to_string().contains("rule mpp_mode"),
+            "{e}"
+        );
 
-        let e = MountedIkv::open_verified(&valid_path, Some(1), Some(65536), Some(fp ^ 1), Some(false), Some(&key)).unwrap_err();
-        assert!(matches!(e, IkvError::ModelFingerprintMismatch { .. }) && e.to_string().contains("rule model_fingerprint"), "{e}");
+        let e = MountedIkv::open_verified(&valid_path, Some(1), Some(65536), Some(fp ^ 1), Some(false), Some(&key))
+            .unwrap_err();
+        assert!(
+            matches!(e, IkvError::ModelFingerprintMismatch { .. }) && e.to_string().contains("rule model_fingerprint"),
+            "{e}"
+        );
 
         // 4. HMAC-SHA256 (`rule hmac`): wrong key AND unsigned file rejected without leaking key bytes!
-        let e = MountedIkv::open_verified(&valid_path, Some(1), Some(65536), Some(fp), Some(false), Some(&wrong_key)).unwrap_err();
+        let e = MountedIkv::open_verified(&valid_path, Some(1), Some(65536), Some(fp), Some(false), Some(&wrong_key))
+            .unwrap_err();
         let es = e.to_string();
         assert!(matches!(e, IkvError::HmacMismatch { .. }) && es.contains("rule hmac"), "{es}");
         assert!(!es.contains("different-hmac-key") && !es.contains("unit-test-hmac"), "leaked key in error: {es}");
 
         let unsigned_path = dir.path().join("unsigned.ikv");
         let _ = write_synthetic_cartridge_opts(&unsigned_path, 1, 65536, fp, false, 65, None);
-        let e = MountedIkv::open_verified(&unsigned_path, Some(1), Some(65536), Some(fp), Some(false), Some(&key)).unwrap_err();
+        let e = MountedIkv::open_verified(&unsigned_path, Some(1), Some(65536), Some(fp), Some(false), Some(&key))
+            .unwrap_err();
         assert!(matches!(e, IkvError::HmacMismatch { .. }) && e.to_string().contains("rule hmac"), "{e}");
 
         // 5. Boundary checks (#13): `model_vocab == 0` and `n_tokens > 2^20` (`MAX_CART_TOKENS + 1`)
@@ -2306,7 +2289,8 @@ mod tests {
         corrupted[hdr.full_pages_off as usize + 512] ^= 0x01;
         let p_corrupt = dir.path().join("corrupt_page.ikv");
         fs::write(&p_corrupt, &corrupted).unwrap();
-        let e = MountedIkv::open_verified(&p_corrupt, Some(1), Some(65536), Some(fp), Some(false), Some(&key)).unwrap_err();
+        let e =
+            MountedIkv::open_verified(&p_corrupt, Some(1), Some(65536), Some(fp), Some(false), Some(&key)).unwrap_err();
         assert!(matches!(e, IkvError::ChecksumMismatch { .. }) && e.to_string().contains("rule sha256"), "{e}");
 
         let mut oob_bytes = orig_bytes.clone();
@@ -2364,9 +2348,7 @@ mod tests {
         let mounted_valid =
             MountedIkv::open_verified(&valid_path, Some(1), Some(65536), Some(fp), Some(false), Some(&key)).unwrap();
         let cancel_ns = AtomicBool::new(false);
-        let ns_err = mounted_valid
-            .stream_full_span_blocks(7, 0, 0, 1, &cancel_ns, |_, _| Ok(()))
-            .unwrap_err();
+        let ns_err = mounted_valid.stream_full_span_blocks(7, 0, 0, 1, &cancel_ns, |_, _| Ok(())).unwrap_err();
         assert!(matches!(ns_err, IkvError::NamespaceMismatch { expected: 0, got: 7 }), "{ns_err}");
 
         // 10. Explicit unkeyed SHA-256 forgery test (`N6`):
@@ -2400,9 +2382,11 @@ mod tests {
         assert!(unkeyed_inspect.sha256_ok && !unkeyed_inspect.hmac_verified);
 
         let open_forged_err =
-            MountedIkv::open_verified(&forged_path, Some(1), Some(65536), Some(fp), Some(false), Some(&key)).unwrap_err();
+            MountedIkv::open_verified(&forged_path, Some(1), Some(65536), Some(fp), Some(false), Some(&key))
+                .unwrap_err();
         assert!(
-            matches!(open_forged_err, IkvError::HmacMismatch { .. }) && open_forged_err.to_string().contains("rule hmac"),
+            matches!(open_forged_err, IkvError::HmacMismatch { .. })
+                && open_forged_err.to_string().contains("rule hmac"),
             "expected HmacMismatch on forged cartridge, got: {open_forged_err}"
         );
         let inspect_forged_err = inspect_ikv_file(&forged_path, Some(&key)).unwrap_err();

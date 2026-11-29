@@ -31,7 +31,9 @@ impl Sampler {
         Sampler { temp, top_k, top_p, softcap, state: seed ^ 0x9E37_79B9_7F4A_7C15, cand: Vec::with_capacity(256) }
     }
 
-    pub fn greedy(&self) -> bool { self.temp <= 0.0 }
+    pub fn greedy(&self) -> bool {
+        self.temp <= 0.0
+    }
 
     /// Whether this sampler can use GPU Gumbel-max sampling (`top_k == 0 && top_p >= 1.0`, chadlyb/erisinky).
     pub fn uses_gpu_gumbel(&self) -> bool {
@@ -143,13 +145,19 @@ impl Sampler {
         softcap: f32,
         mut allow: F,
     ) -> Result<Option<u32>, &'static str> {
-        if n_logits == 0 { return Err("model returned no logits"); }
-        if !self.temp.is_finite() { return Err("invalid sampling temperature"); }
+        if n_logits == 0 {
+            return Err("model returned no logits");
+        }
+        if !self.temp.is_finite() {
+            return Err("invalid sampling temperature");
+        }
         assert!(
             self.temp < 1e-5 || (1..TOPK_CAND).contains(&self.top_k),
             "top-k list needs greedy temp < 1e-5 or 0 < top_k < {TOPK_CAND}"
         );
-        if nonfinite { return Err("model returned non-finite logits"); }
+        if nonfinite {
+            return Err("model returned non-finite logits");
+        }
         if top.len() != n_logits.min(TOPK_CAND) || !top.windows(2).all(|w| cmp_cand(&w[0], &w[1]).is_lt()) {
             return Err("GPU top-k candidate list is malformed");
         }
@@ -174,7 +182,9 @@ impl Sampler {
         let unseen_max_tie = has_unseen && top.last().is_some_and(|c| c.0 == best_val);
         let Some(raw_cut) = self.raw_cut(best_val, softcap)? else {
             self.cand.clear();
-            if unseen_max_tie { return Ok(None); }
+            if unseen_max_tie {
+                return Ok(None);
+            }
             self.cand.push((1.0, best_tok));
             return Ok(Some(best_tok));
         };
@@ -206,11 +216,7 @@ impl Sampler {
                         let scaled_max = max_cap / t;
                         let exp_c = |raw: f32| -> f32 {
                             let x = capped(raw);
-                            let centered = if scaled_max.is_finite() {
-                                x / t - scaled_max
-                            } else {
-                                (x - max_cap) / t
-                            };
+                            let centered = if scaled_max.is_finite() { x / t - scaled_max } else { (x - max_cap) / t };
                             centered.exp()
                         };
                         let w0 = exp_c(self.cand[0].0);
@@ -241,14 +247,20 @@ impl Sampler {
     }
 
     fn draw_cand(&mut self, total: f32) -> u32 {
-        if self.temp < 1e-5 { return self.cand[0].1; }
+        if self.temp < 1e-5 {
+            return self.cand[0].1;
+        }
         let mut r = self.next_f32() * total;
         let mut last = self.cand[0].1;
         for &(mass, token) in &self.cand {
-            if mass == 0.0 { continue; }
+            if mass == 0.0 {
+                continue;
+            }
             last = token;
             r -= mass;
-            if r <= 0.0 { return token; }
+            if r <= 0.0 {
+                return token;
+            }
         }
         last
     }
@@ -266,13 +278,21 @@ impl Sampler {
         softcap: f32,
         mut allow: F,
     ) -> Result<f32, &'static str> {
-        if logits.is_empty() { return Err("model returned no logits"); }
-        if !self.temp.is_finite() { return Err("invalid sampling temperature"); }
+        if logits.is_empty() {
+            return Err("model returned no logits");
+        }
+        if !self.temp.is_finite() {
+            return Err("invalid sampling temperature");
+        }
         let mut best: Option<(f32, u32)> = None;
         for (i, &x) in logits.iter().enumerate() {
-            if !x.is_finite() { return Err("model returned non-finite logits"); }
+            if !x.is_finite() {
+                return Err("model returned non-finite logits");
+            }
             let tok = i as u32;
-            if Some(tok) == ban { continue; }
+            if Some(tok) == ban {
+                continue;
+            }
             if best.is_none_or(|(b, _)| x > b) && allow(tok) {
                 best = Some((x, tok));
             }
@@ -294,7 +314,9 @@ impl Sampler {
 
     /// The raw-logit cutoff below the row maximum `best_val`, or `None` for a greedy (near-zero) temperature.
     fn raw_cut(&self, best_val: f32, softcap: f32) -> Result<Option<f32>, &'static str> {
-        if self.temp < 1e-5 { return Ok(None); }
+        if self.temp < 1e-5 {
+            return Ok(None);
+        }
         if !softcap.is_finite() || !self.top_p.is_finite() {
             return Err("invalid sampling parameters");
         }
@@ -312,7 +334,11 @@ impl Sampler {
             } else {
                 c * (y / c).atanh()
             };
-            if rc.is_finite() { rc - 1e-3 * rc.abs() - 1e-3 } else { f32::NEG_INFINITY }
+            if rc.is_finite() {
+                rc - 1e-3 * rc.abs() - 1e-3
+            } else {
+                f32::NEG_INFINITY
+            }
         } else {
             f32::NEG_INFINITY
         };
@@ -337,7 +363,9 @@ impl Sampler {
             *mass = centered.exp();
             sum += *mass;
         }
-        if !sum.is_finite() || sum <= 0.0 { return Err("model returned invalid sampling probabilities"); }
+        if !sum.is_finite() || sum <= 0.0 {
+            return Err("model returned invalid sampling probabilities");
+        }
         let mut total = 0.0;
         let mut keep = self.cand.len();
         for (i, (mass, _)) in self.cand.iter_mut().enumerate() {
@@ -385,7 +413,9 @@ impl Sampler {
         for i in 0..draft_rows.len() {
             let (tok, accepted) = self.reject_at(draft_tokens[i], target_rows[i], draft_rows[i], ban);
             out.push(tok);
-            if !accepted { return out; }
+            if !accepted {
+                return out;
+            }
         }
         out.push(self.sample_next_with_ban(target_rows[draft_rows.len()], ban).expect("model sampling failed"));
         out
@@ -399,11 +429,15 @@ impl Sampler {
         let qx = prob_of(&masses, x, false);
         // p >= q accepts without a draw; the uniform is only the case that can reject
         let accept = qx > 0.0 && (px >= qx || self.next_f32() < px / qx);
-        if accept { return (x, true); }
+        if accept {
+            return (x, true);
+        }
         let mut resid: Vec<(u32, f32)> = Vec::new();
         for m in &masses {
             let r = m.p - m.q;
-            if r > 0.0 { resid.push((m.token, r)); }
+            if r > 0.0 {
+                resid.push((m.token, r));
+            }
         }
         if resid.is_empty() {
             let p: Vec<(u32, f32)> = masses.iter().filter(|m| m.p > 0.0).map(|m| (m.token, m.p)).collect();
@@ -418,7 +452,9 @@ impl Sampler {
         let mut r = self.next_f32() * total;
         for &(tok, p) in dist {
             r -= p;
-            if r <= 0.0 { return tok; }
+            if r <= 0.0 {
+                return tok;
+            }
         }
         last_tok
     }
@@ -467,14 +503,20 @@ pub fn decode_topk_row(row: &[u32]) -> (bool, Vec<(f32, u32)>) {
     assert!(row.len() > 2 * TOPK_CAND, "top-k row has {} words", row.len());
     let mut out = Vec::with_capacity(TOPK_CAND);
     for &[key, id] in row[1..1 + 2 * TOPK_CAND].as_chunks::<2>().0 {
-        if key == 0 { break; }
+        if key == 0 {
+            break;
+        }
         let bits = if key & 0x8000_0000 != 0 { key ^ 0x8000_0000 } else { !key };
         out.push((f32::from_bits(bits), id));
     }
     (row[0] != 0, out)
 }
 
-struct Mass { token: u32, p: f32, q: f32 }
+struct Mass {
+    token: u32,
+    p: f32,
+    q: f32,
+}
 #[inline]
 fn cmp_cand(a: &(f32, u32), b: &(f32, u32)) -> std::cmp::Ordering {
     b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
@@ -489,7 +531,13 @@ fn truncate_and_sort_top_k(cand: &mut Vec<(f32, u32)>, top_k: usize) {
 }
 fn prob_of(masses: &[Mass], token: u32, target_side: bool) -> f32 {
     match masses.iter().find(|m| m.token == token) {
-        Some(m) => if target_side { m.p } else { m.q },
+        Some(m) => {
+            if target_side {
+                m.p
+            } else {
+                m.q
+            }
+        }
         None => 0.0,
     }
 }
@@ -533,9 +581,13 @@ mod tests {
     fn logits() -> (Vec<f32>, Vec<f32>) {
         let mut target = vec![-50.0f32; 200];
         let mut draft = vec![-50.0f32; 200];
-        for (i, d) in draft.iter_mut().enumerate().take(64) { *d = 6.0 - i as f32 * 0.01; }
+        for (i, d) in draft.iter_mut().enumerate().take(64) {
+            *d = 6.0 - i as f32 * 0.01;
+        }
         target[100] = 5.0;
-        for (i, t) in target.iter_mut().enumerate().take(73).skip(10) { *t = 4.0 - (i as f32 - 10.0) * 0.01; }
+        for (i, t) in target.iter_mut().enumerate().take(73).skip(10) {
+            *t = 4.0 - (i as f32 - 10.0) * 0.01;
+        }
         (target, draft)
     }
 
@@ -545,19 +597,27 @@ mod tests {
         let mut order: Vec<u32> = (0..logits.len() as u32).collect();
         order.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]).then(a.cmp(&b)));
         order.truncate(k.min(logits.len()));
-        let scaled: Vec<f32> = order.iter().map(|&i| {
-            let x = logits[i as usize];
-            (if softcap > 0.0 { softcap * (x / softcap).tanh() } else { x }) / temp
-        }).collect();
+        let scaled: Vec<f32> = order
+            .iter()
+            .map(|&i| {
+                let x = logits[i as usize];
+                (if softcap > 0.0 { softcap * (x / softcap).tanh() } else { x }) / temp
+            })
+            .collect();
         let m = scaled[0];
         let mut pr: Vec<f32> = scaled.iter().map(|&x| (x - m).exp()).collect();
         let sum: f32 = pr.iter().sum();
-        for v in pr.iter_mut() { *v /= sum; }
+        for v in pr.iter_mut() {
+            *v /= sum;
+        }
         let mut cum = 0.0;
         let mut n = pr.len();
         for (i, &v) in pr.iter().enumerate() {
             cum += v;
-            if cum >= top_p { n = i + 1; break; }
+            if cum >= top_p {
+                n = i + 1;
+                break;
+            }
         }
         let total: f32 = pr[..n].iter().sum();
         order.into_iter().zip(pr).take(n).filter(|&(_, p)| p > 0.0).map(|(t, p)| (t, p / total)).collect()
@@ -585,8 +645,12 @@ mod tests {
         assert!(exp_p.len() < K && exp_q.len() < K, "top-p cuts both sides on this draw");
         let p_of = |tok: u32| masses.iter().find(|m| m.token == tok).map(|m| m.p).unwrap_or(0.0);
         let q_of = |tok: u32| masses.iter().find(|m| m.token == tok).map(|m| m.q).unwrap_or(0.0);
-        for &(tok, p) in &exp_p { assert!((p_of(tok) - p).abs() < 1e-6, "p({tok})"); }
-        for &(tok, q) in &exp_q { assert!((q_of(tok) - q).abs() < 1e-6, "q({tok})"); }
+        for &(tok, p) in &exp_p {
+            assert!((p_of(tok) - p).abs() < 1e-6, "p({tok})");
+        }
+        for &(tok, q) in &exp_q {
+            assert!((q_of(tok) - q).abs() < 1e-6, "q({tok})");
+        }
         assert!(masses.iter().all(|m| exp_p.iter().any(|e| e.0 == m.token) || m.p == 0.0));
         assert!(masses.iter().all(|m| exp_q.iter().any(|e| e.0 == m.token) || m.q == 0.0));
         assert_eq!(q_of(argmax), 0.0, "a token the draft dropped has q=0 and is not renormed away");
@@ -619,7 +683,9 @@ mod tests {
             max_abs = max_abs.max((freq - p).abs());
         }
         for (tok, &c) in counts.iter().enumerate() {
-            if c > 0 { assert!(exp_p.iter().any(|e| e.0 == tok as u32), "emitted {tok} is not in p"); }
+            if c > 0 {
+                assert!(exp_p.iter().any(|e| e.0 == tok as u32), "emitted {tok} is not in p");
+            }
         }
         assert!(max_abs < 0.012, "emitted distribution max |freq-p| {max_abs} over {n} draws");
     }
@@ -772,7 +838,14 @@ mod tests {
             out
         }
 
-        fn sample_full_sort_ref(logits: &[f32], temp: f32, top_k: usize, top_p: f32, softcap: f32, state: &mut u64) -> u32 {
+        fn sample_full_sort_ref(
+            logits: &[f32],
+            temp: f32,
+            top_k: usize,
+            top_p: f32,
+            softcap: f32,
+            state: &mut u64,
+        ) -> u32 {
             let best_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let best_tok = logits.iter().position(|&x| x == best_val).unwrap() as u32;
             let capped = |x: f32| if softcap > 0.0 { softcap * (x / softcap).tanh() } else { x };
@@ -780,21 +853,39 @@ mod tests {
             let scaled_max = max_cap / temp;
             let raw_cut = {
                 let y = temp * (scaled_max - 30.0);
-                let rc = if softcap <= 0.0 { y } else if y <= -softcap { f32::NEG_INFINITY } else { softcap * (y / softcap).atanh() };
-                if rc.is_finite() { rc - 1e-3 * rc.abs() - 1e-3 } else { f32::NEG_INFINITY }
+                let rc = if softcap <= 0.0 {
+                    y
+                } else if y <= -softcap {
+                    f32::NEG_INFINITY
+                } else {
+                    softcap * (y / softcap).atanh()
+                };
+                if rc.is_finite() {
+                    rc - 1e-3 * rc.abs() - 1e-3
+                } else {
+                    f32::NEG_INFINITY
+                }
             };
-            let mut cand: Vec<(f32, u32)> = logits.iter().enumerate()
-                .filter(|&(_, &x)| x >= raw_cut)
-                .map(|(i, &x)| (x, i as u32))
-                .collect();
-            if cand.is_empty() { cand.push((best_val, best_tok)); }
+            let mut cand: Vec<(f32, u32)> =
+                logits.iter().enumerate().filter(|&(_, &x)| x >= raw_cut).map(|(i, &x)| (x, i as u32)).collect();
+            if cand.is_empty() {
+                cand.push((best_val, best_tok));
+            }
             cand = full_sort_ref(&cand, top_k);
             let mut p: Vec<f32> = cand.iter().map(|&(x, _)| (capped(x) / temp - scaled_max).exp()).collect();
             let sum: f32 = p.iter().sum();
-            for v in &mut p { *v /= sum; }
+            for v in &mut p {
+                *v /= sum;
+            }
             let mut cum = 0.0;
             let mut n = p.len();
-            for (i, &v) in p.iter().enumerate() { cum += v; if cum >= top_p { n = i + 1; break; } }
+            for (i, &v) in p.iter().enumerate() {
+                cum += v;
+                if cum >= top_p {
+                    n = i + 1;
+                    break;
+                }
+            }
             let total: f32 = p[..n].iter().sum();
             *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
             let mut z = *state;
@@ -804,10 +895,14 @@ mod tests {
             let mut r = ((z >> 40) as f32 / (1u64 << 24) as f32) * total;
             let mut last = 0;
             for (i, &mass) in p[..n].iter().enumerate() {
-                if mass == 0.0 { continue; }
+                if mass == 0.0 {
+                    continue;
+                }
                 last = i;
                 r -= mass;
-                if r <= 0.0 { return cand[i].1; }
+                if r <= 0.0 {
+                    return cand[i].1;
+                }
             }
             cand[last].1
         }
@@ -885,8 +980,20 @@ mod tests {
                         0 => [0.0, -0.0, 0.0, -0.0, 3.0, 3.0, 1.5, -2.0][(u % 8) as usize],
                         1 => (((u & 0xFFFF) as f32) / 2048.0) - 16.0 + ((i % 7) as f32) * 0.25,
                         // One spike far above a flat floor (the 30-nat cut leaves fewer than k candidates).
-                        2 => if u % 97 == 0 { 80.0 } else { -40.0 + (u % 3) as f32 },
-                        _ => if u % 13 == 0 { f32::MIN } else { ((u % 5) as f32) * 7.5 },
+                        2 => {
+                            if u % 97 == 0 {
+                                80.0
+                            } else {
+                                -40.0 + (u % 3) as f32
+                            }
+                        }
+                        _ => {
+                            if u % 13 == 0 {
+                                f32::MIN
+                            } else {
+                                ((u % 5) as f32) * 7.5
+                            }
+                        }
                     }
                 })
                 .collect();
@@ -953,7 +1060,10 @@ mod tests {
         let (_, mut top) = topk_reference(&(0..100).map(|i| i as f32).collect::<Vec<_>>());
         top.swap(0, 1);
         assert_eq!(s.sample_next_from_topk(&top, 100, false, None, 30.0), Err("GPU top-k candidate list is malformed"));
-        assert_eq!(s.sample_next_from_topk(&top[..10], 100, false, None, 30.0), Err("GPU top-k candidate list is malformed"));
+        assert_eq!(
+            s.sample_next_from_topk(&top[..10], 100, false, None, 30.0),
+            Err("GPU top-k candidate list is malformed")
+        );
         assert!(!Sampler::new(1.0, 0, 0.95, 30.0, 9).uses_gpu_topk());
         assert!(!Sampler::new(1.0, 65, 0.95, 30.0, 9).uses_gpu_topk());
         assert!(!Sampler::new(1.0, 0, 1.0, 30.0, 9).uses_gpu_topk());
@@ -985,9 +1095,21 @@ mod tests {
             for i in 0..n {
                 let v = match pattern {
                     // Steep peak so raw_cut rejects unseen tokens even with 1 allowed survivor.
-                    0 => if i == (row_idx * 7) % n { 45.0 } else { -10.0 + ((next_u64() % 100) as f32) * 0.01 },
+                    0 => {
+                        if i == (row_idx * 7) % n {
+                            45.0
+                        } else {
+                            -10.0 + ((next_u64() % 100) as f32) * 0.01
+                        }
+                    }
                     // Flat ties with +/-0.0.
-                    1 => if next_u64() % 2 == 0 { 0.0 } else { -0.0 },
+                    1 => {
+                        if next_u64() % 2 == 0 {
+                            0.0
+                        } else {
+                            -0.0
+                        }
+                    }
                     // Quantized buckets with many ties across the top-65 boundary.
                     2 => ((next_u64() % 7) as i32 - 3) as f32 * 0.5,
                     // Wide dynamic range.
@@ -1037,7 +1159,11 @@ mod tests {
             match gpu.sample_next_filtered_from_topk(&top, n, bad, ban, softcap, allow) {
                 Ok(Some(tok)) => {
                     fast_hits += 1;
-                    assert_eq!(Ok(tok), want, "fast-path mismatch row={row_idx} n={n} k={top_k} t={temp} mask={mask_mode}");
+                    assert_eq!(
+                        Ok(tok),
+                        want,
+                        "fast-path mismatch row={row_idx} n={n} k={top_k} t={temp} mask={mask_mode}"
+                    );
                     assert_eq!(gpu.state, cpu.state, "RNG drift on fast path row={row_idx}");
                 }
                 Ok(None) => {
@@ -1106,12 +1232,42 @@ mod tests {
 
         // 128-token synthetic vocab (> TOPK_CAND=65) so unseen tokens always exist.
         let mut entries: Vec<Option<&[u8]>> = vec![
-            None, None, None, None, None, None, None,
-            Some(b"{"), Some(b"}"), Some(b"["), Some(b"]"), Some(b":"), Some(b","), Some(b"\""),
-            Some(b" "), Some(b"\n"), Some(b"name"), Some(b"args"), Some(b"search"), Some(b"query"),
-            Some(b"limit"), Some(b"true"), Some(b"false"), Some(b"null"), Some(b"0"), Some(b"1"),
-            Some(b"42"), Some(b"-5"), Some(b"hello"), Some(b"world"), Some(b"\\n"), Some(b"\\\""),
-            Some(b"a\"b"), Some(b"\x00"), Some(b"\"name\":\"search\""), Some(b",\"args\":{"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(b"{"),
+            Some(b"}"),
+            Some(b"["),
+            Some(b"]"),
+            Some(b":"),
+            Some(b","),
+            Some(b"\""),
+            Some(b" "),
+            Some(b"\n"),
+            Some(b"name"),
+            Some(b"args"),
+            Some(b"search"),
+            Some(b"query"),
+            Some(b"limit"),
+            Some(b"true"),
+            Some(b"false"),
+            Some(b"null"),
+            Some(b"0"),
+            Some(b"1"),
+            Some(b"42"),
+            Some(b"-5"),
+            Some(b"hello"),
+            Some(b"world"),
+            Some(b"\\n"),
+            Some(b"\\\""),
+            Some(b"a\"b"),
+            Some(b"\x00"),
+            Some(b"\"name\":\"search\""),
+            Some(b",\"args\":{"),
         ];
         let fillers: Vec<Vec<u8>> = (0..96u8).map(|i| vec![b'a' + (i % 26), b'0' + (i % 10)]).collect();
         for f in &fillers {
@@ -1188,7 +1344,9 @@ mod tests {
                     .sample_next_filtered(&logits, None, 30.0, |id| g_cpu.allows_token(id, &vocab, END_TOK))
                     .expect("cpu filtered sample");
                 let tok_gpu = match s_gpu
-                    .sample_next_filtered_from_topk(&top, n, nf, None, 30.0, |id| g_gpu.allows_token(id, &vocab, END_TOK))
+                    .sample_next_filtered_from_topk(&top, n, nf, None, 30.0, |id| {
+                        g_gpu.allows_token(id, &vocab, END_TOK)
+                    })
                     .expect("gpu topk filtered sample")
                 {
                     Some(t) => {
@@ -1212,7 +1370,14 @@ mod tests {
 
     #[test]
     fn decode_topk_row_inverts_the_kernel_key() {
-        let key = |x: f32| { let b = x.to_bits(); if b & 0x8000_0000 != 0 { !b } else { b | 0x8000_0000 } };
+        let key = |x: f32| {
+            let b = x.to_bits();
+            if b & 0x8000_0000 != 0 {
+                !b
+            } else {
+                b | 0x8000_0000
+            }
+        };
         let vals = [3.5f32, 0.0, -0.0, -1.0, f32::MIN, f32::MAX, f32::from_bits(1), -f32::from_bits(1)];
         let mut row = vec![0u32; 1 + 2 * TOPK_CAND];
         row[0] = 1;
@@ -1227,19 +1392,18 @@ mod tests {
             assert_eq!((g.0.to_bits(), g.1), (v.to_bits(), j as u32 + 10));
         }
         // Unsigned key order is total_cmp order.
-        for a in vals { for b in vals { assert_eq!(key(a).cmp(&key(b)), a.total_cmp(&b), "{a} vs {b}"); } }
+        for a in vals {
+            for b in vals {
+                assert_eq!(key(a).cmp(&key(b)), a.total_cmp(&b), "{a} vs {b}");
+            }
+        }
     }
 
     #[test]
     fn checked_sampling_rejects_invalid_rows_without_advancing_rng() {
         let mut sampler = Sampler::new(0.5, 64, 1.0, 0.0, 7);
         let before = sampler.state;
-        for row in [
-            &[][..],
-            &[1.0, f32::NAN],
-            &[f32::INFINITY, 2.0],
-            &[2.0, f32::NEG_INFINITY],
-        ] {
+        for row in [&[][..], &[1.0, f32::NAN], &[f32::INFINITY, 2.0], &[2.0, f32::NEG_INFINITY]] {
             assert!(checked_argmax(row).is_err());
             assert!(sampler.sample_next(row).is_err());
             assert_eq!(sampler.state, before);
@@ -1266,11 +1430,7 @@ mod tests {
             let d = direct_s.sample_next(&target_tied).unwrap() as usize;
             direct_tied[d] += 1;
             let proposed = draft_s.sample_next(&draft_adversarial).unwrap();
-            let accepted = verify_s.verify_round(
-                &[proposed],
-                &[&target_tied, &target_tied],
-                &[&draft_adversarial],
-            );
+            let accepted = verify_s.verify_round(&[proposed], &[&target_tied, &target_tied], &[&draft_adversarial]);
             spec_tied[accepted[0] as usize] += 1;
         }
         for excluded in [0usize, 4, 5] {
@@ -1294,11 +1454,7 @@ mod tests {
         for _ in 0..DRAWS {
             direct_untied[direct_s.sample_next(&target_untied).unwrap() as usize] += 1;
             let proposed = draft_s.sample_next(&draft_adversarial).unwrap();
-            let accepted = verify_s.verify_round(
-                &[proposed],
-                &[&target_untied, &target_untied],
-                &[&draft_adversarial],
-            );
+            let accepted = verify_s.verify_round(&[proposed], &[&target_untied, &target_untied], &[&draft_adversarial]);
             spec_untied[accepted[0] as usize] += 1;
         }
         for excluded in [0usize, 4, 5] {
@@ -1318,10 +1474,7 @@ mod tests {
         //    lowest token ID wins deterministically across direct sampling, greedy verify, and near-zero verify_round.
         let mut z_direct = Sampler::new(0.0, 3, 1.0, SOFTCAP, 42);
         let mut nz_verify = Sampler::new(1e-6, 3, 1.0, SOFTCAP, 99);
-        for (row, want_winner) in [
-            (&[0.0f32, 2.0, 2.0, 2.0][..], 1u32),
-            (&[0.0f32, 1.0, 3.0, 2.0][..], 2u32),
-        ] {
+        for (row, want_winner) in [(&[0.0f32, 2.0, 2.0, 2.0][..], 1u32), (&[0.0f32, 1.0, 3.0, 2.0][..], 2u32)] {
             assert_eq!(checked_argmax(row), Ok(want_winner));
             assert_eq!(z_direct.sample_next(row), Ok(want_winner));
             for cand_draft in 0..4u32 {
@@ -1349,7 +1502,10 @@ mod tests {
             let target_bonus_ban = [0.0f32, 10.0, 25.0, 0.0];
             let draft_accept = [0.0f32, 10.0, 0.0, 0.0];
             let out_acc = s.verify_round_with_ban(&[1], &[&target_bonus_ban, &target], &[&draft_accept], Some(2));
-            assert!(out_acc.iter().all(|&tok| tok != 2), "banned token must never be emitted in bonus draw: {out_acc:?}");
+            assert!(
+                out_acc.iter().all(|&tok| tok != 2),
+                "banned token must never be emitted in bonus draw: {out_acc:?}"
+            );
         }
     }
 }

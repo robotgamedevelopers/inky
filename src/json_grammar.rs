@@ -28,21 +28,12 @@ pub struct GrammarLimits {
 }
 
 impl GrammarLimits {
-    pub const DEFAULT: Self = Self {
-        max_depth: 28,
-        max_container_items: 1024,
-        max_string_bytes: 256 * 1024,
-        max_ws_run: 64,
-    };
+    pub const DEFAULT: Self =
+        Self { max_depth: 28, max_container_items: 1024, max_string_bytes: 256 * 1024, max_ws_run: 64 };
 
     #[cfg(test)]
     pub const fn adversarial_test() -> Self {
-        Self {
-            max_depth: 8,
-            max_container_items: 8,
-            max_string_bytes: 48,
-            max_ws_run: 4,
-        }
+        Self { max_depth: 8, max_container_items: 8, max_string_bytes: 48, max_ws_run: 4 }
     }
 }
 
@@ -140,23 +131,13 @@ impl VocabBytes {
             }
         }
         offsets.push(data.len() as u32);
-        Self {
-            data,
-            offsets,
-            special_bits,
-            json_ws_bits,
-            str_interior_bits,
-            str_invalid_fresh_bits,
-            vocab_len: n,
-        }
+        Self { data, offsets, special_bits, json_ws_bits, str_interior_bits, str_invalid_fresh_bits, vocab_len: n }
     }
 
     #[cfg(test)]
     pub(crate) fn from_test_entries(entries: &[Option<&[u8]>]) -> Self {
         let total_bytes: usize = entries.iter().filter_map(|e| e.map(|b| b.len())).sum();
-        Self::build_from_iter(entries.len(), total_bytes, |id| {
-            entries[id].map(|b| b.to_vec())
-        })
+        Self::build_from_iter(entries.len(), total_bytes, |id| entries[id].map(|b| b.to_vec()))
     }
 
     #[inline]
@@ -251,27 +232,15 @@ struct PropValueSpec {
 
 impl PropValueSpec {
     const fn any() -> Self {
-        Self {
-            mask: TypeMask::ANY,
-            nested_schema: NO_SCHEMA,
-            fixed_str: NO_FIXED_STR,
-        }
+        Self { mask: TypeMask::ANY, nested_schema: NO_SCHEMA, fixed_str: NO_FIXED_STR }
     }
 
     const fn object(nested_schema: u16) -> Self {
-        Self {
-            mask: TypeMask::OBJ,
-            nested_schema,
-            fixed_str: NO_FIXED_STR,
-        }
+        Self { mask: TypeMask::OBJ, nested_schema, fixed_str: NO_FIXED_STR }
     }
 
     const fn fixed_string(fixed_str: u16) -> Self {
-        Self {
-            mask: TypeMask::STR,
-            nested_schema: NO_SCHEMA,
-            fixed_str,
-        }
+        Self { mask: TypeMask::STR, nested_schema: NO_SCHEMA, fixed_str }
     }
 }
 
@@ -349,11 +318,7 @@ impl SchemaArena {
         // unless an explicit JSON `"type"` is declared.
         let Some(ty_val) = obj.get("type") else {
             if obj.contains_key("properties") || obj.contains_key("required") {
-                let nested = if depth < 6 {
-                    self.compile_object_schema(schema, depth + 1)
-                } else {
-                    NO_SCHEMA
-                };
+                let nested = if depth < 6 { self.compile_object_schema(schema, depth + 1) } else { NO_SCHEMA };
                 return PropValueSpec::object(nested);
             }
             return PropValueSpec::any();
@@ -396,11 +361,7 @@ impl SchemaArena {
         } else {
             NO_SCHEMA
         };
-        PropValueSpec {
-            mask,
-            nested_schema,
-            fixed_str: NO_FIXED_STR,
-        }
+        PropValueSpec { mask, nested_schema, fixed_str: NO_FIXED_STR }
     }
 
     pub fn compile_object_schema(&mut self, schema: &Value, depth: usize) -> u16 {
@@ -446,20 +407,13 @@ impl SchemaArena {
             if required_names.iter().any(|r| r == name) {
                 required_mask |= 1u64 << idx;
             }
-            props.push(PropSpec {
-                escaped: json_escaped_inner(name),
-                spec,
-            });
+            props.push(PropSpec { escaped: json_escaped_inner(name), spec });
         }
         if self.schemas.len() >= MAX_SCHEMAS {
             return NO_SCHEMA;
         }
         let id = self.schemas.len() as u16;
-        self.schemas.push(ObjectSchema {
-            props,
-            required_mask,
-            allow_additional,
-        });
+        self.schemas.push(ObjectSchema { props, required_mask, allow_additional });
         id
     }
 
@@ -470,38 +424,20 @@ impl SchemaArena {
                 if fs != NO_FIXED_STR {
                     PropValueSpec::fixed_string(fs)
                 } else {
-                    PropValueSpec {
-                        mask: TypeMask::STR,
-                        nested_schema: NO_SCHEMA,
-                        fixed_str: NO_FIXED_STR,
-                    }
+                    PropValueSpec { mask: TypeMask::STR, nested_schema: NO_SCHEMA, fixed_str: NO_FIXED_STR }
                 }
             }
-            None => PropValueSpec {
-                mask: TypeMask::STR,
-                nested_schema: NO_SCHEMA,
-                fixed_str: NO_FIXED_STR,
-            },
+            None => PropValueSpec { mask: TypeMask::STR, nested_schema: NO_SCHEMA, fixed_str: NO_FIXED_STR },
         };
         let args_spec = PropValueSpec::object(args_schema);
         let props = vec![
-            PropSpec {
-                escaped: b"name".to_vec(),
-                spec: name_spec,
-            },
-            PropSpec {
-                escaped: b"args".to_vec(),
-                spec: args_spec,
-            },
+            PropSpec { escaped: b"name".to_vec(), spec: name_spec },
+            PropSpec { escaped: b"args".to_vec(), spec: args_spec },
         ];
         // `parse_tool_call` in `src/serve/reply.rs` requires `"args"` to be a JSON object and reads
         // optional `"name"` (falling back to the header name when omitted).
         let id = self.schemas.len() as u16;
-        self.schemas.push(ObjectSchema {
-            props,
-            required_mask: 1u64 << 1,
-            allow_additional: false,
-        });
+        self.schemas.push(ObjectSchema { props, required_mask: 1u64 << 1, allow_additional: false });
         id
     }
 }
@@ -548,25 +484,13 @@ impl ToolCatalog {
             if arena.schemas.len() + 2 >= MAX_SCHEMAS {
                 break;
             }
-            let args_schema = params
-                .map(|p| arena.compile_object_schema(p, 0))
-                .unwrap_or(NO_SCHEMA);
+            let args_schema = params.map(|p| arena.compile_object_schema(p, 0)).unwrap_or(NO_SCHEMA);
             let wrapper_schema = arena.build_tool_wrapper_schema(Some(&name), args_schema);
-            tools.push(ToolEntry {
-                name,
-                wrapper_schema,
-            });
+            tools.push(ToolEntry { name, wrapper_schema });
         }
-        let fallback_wrapper_schema = if tools.len() == 1 {
-            tools[0].wrapper_schema
-        } else {
-            arena.build_tool_wrapper_schema(None, NO_SCHEMA)
-        };
-        Some(Arc::new(Self {
-            arena,
-            tools,
-            fallback_wrapper_schema,
-        }))
+        let fallback_wrapper_schema =
+            if tools.len() == 1 { tools[0].wrapper_schema } else { arena.build_tool_wrapper_schema(None, NO_SCHEMA) };
+        Some(Arc::new(Self { arena, tools, fallback_wrapper_schema }))
     }
 }
 
@@ -612,13 +536,7 @@ enum StrStep {
 
 impl StrSubState {
     const fn new() -> Self {
-        Self {
-            utf8_need: 0,
-            utf8_first_min: 0x80,
-            utf8_first_max: 0xBF,
-            esc: EscState::None,
-            byte_len: 0,
-        }
+        Self { utf8_need: 0, utf8_first_min: 0x80, utf8_first_max: 0xBF, esc: EscState::None, byte_len: 0 }
     }
 
     #[inline]
@@ -707,21 +625,13 @@ impl StrSubState {
                         StrStep::Continue
                     }
                     b'u' => {
-                        self.esc = EscState::Hex {
-                            digits: 0,
-                            val: 0,
-                            after_high: false,
-                        };
+                        self.esc = EscState::Hex { digits: 0, val: 0, after_high: false };
                         StrStep::Continue
                     }
                     _ => StrStep::Invalid,
                 }
             }
-            EscState::Hex {
-                digits,
-                val,
-                after_high,
-            } => {
+            EscState::Hex { digits, val, after_high } => {
                 let Some(nib) = hex_nibble(b) else {
                     return StrStep::Invalid;
                 };
@@ -748,11 +658,7 @@ impl StrSubState {
                         self.esc = EscState::None;
                     }
                 } else {
-                    self.esc = EscState::Hex {
-                        digits: next_digits,
-                        val: next_val,
-                        after_high,
-                    };
+                    self.esc = EscState::Hex { digits: next_digits, val: next_val, after_high };
                 }
                 StrStep::Continue
             }
@@ -769,11 +675,7 @@ impl StrSubState {
                     return StrStep::Invalid;
                 }
                 self.byte_len = self.byte_len.saturating_add(1);
-                self.esc = EscState::Hex {
-                    digits: 0,
-                    val: 0,
-                    after_high: true,
-                };
+                self.esc = EscState::Hex { digits: 0, val: 0, after_high: true };
                 StrStep::Continue
             }
         }
@@ -795,10 +697,7 @@ enum NumStage {
 impl NumStage {
     #[inline]
     fn is_complete(self) -> bool {
-        matches!(
-            self,
-            Self::Zero | Self::Int { .. } | Self::Frac { .. } | Self::Exp { .. }
-        )
+        matches!(self, Self::Zero | Self::Int { .. } | Self::Frac { .. } | Self::Exp { .. })
     }
 
     #[inline]
@@ -900,28 +799,14 @@ impl NumStage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Frame {
     Empty,
-    Obj {
-        schema_idx: u16,
-        seen_mask: u64,
-        items: u16,
-    },
-    Arr {
-        items: u16,
-    },
+    Obj { schema_idx: u16, seen_mask: u64, items: u16 },
+    Arr { items: u16 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyMode {
-    Restricted {
-        schema_idx: u16,
-        cand_mask: u64,
-        pos: u16,
-    },
-    Free {
-        schema_idx: u16,
-        cand_mask: u64,
-        pos: u16,
-    },
+    Restricted { schema_idx: u16, cand_mask: u64, pos: u16 },
+    Free { schema_idx: u16, cand_mask: u64, pos: u16 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -998,19 +883,10 @@ impl AutoState {
         if self.depth as usize >= MAX_DEPTH_CAP {
             return false;
         }
-        self.stack[self.depth as usize] = Frame::Obj {
-            schema_idx,
-            seen_mask: 0,
-            items: 0,
-        };
+        self.stack[self.depth as usize] = Frame::Obj { schema_idx, seen_mask: 0, items: 0 };
         self.depth += 1;
-        let has_req = schema_idx != NO_SCHEMA
-            && !arena.schemas[schema_idx as usize].required_satisfied(0);
-        self.phase = if has_req {
-            Phase::ObjExpectKey
-        } else {
-            Phase::ObjExpectKeyOrEnd
-        };
+        let has_req = schema_idx != NO_SCHEMA && !arena.schemas[schema_idx as usize].required_satisfied(0);
+        self.phase = if has_req { Phase::ObjExpectKey } else { Phase::ObjExpectKeyOrEnd };
         true
     }
 
@@ -1035,27 +911,14 @@ impl AutoState {
     }
 
     fn begin_key(&mut self, arena: &SchemaArena) -> bool {
-        let Frame::Obj {
-            schema_idx,
-            seen_mask,
-            items,
-        } = self.top()
-        else {
+        let Frame::Obj { schema_idx, seen_mask, items } = self.top() else {
             return false;
         };
         let next_items = items.saturating_add(1);
-        *self.top_mut() = Frame::Obj {
-            schema_idx,
-            seen_mask,
-            items: next_items,
-        };
+        *self.top_mut() = Frame::Obj { schema_idx, seen_mask, items: next_items };
         self.str_sub = StrSubState::new();
         if schema_idx == NO_SCHEMA {
-            self.phase = Phase::InKey(KeyMode::Free {
-                schema_idx: NO_SCHEMA,
-                cand_mask: 0,
-                pos: 0,
-            });
+            self.phase = Phase::InKey(KeyMode::Free { schema_idx: NO_SCHEMA, cand_mask: 0, pos: 0 });
             return true;
         }
         let schema = &arena.schemas[schema_idx as usize];
@@ -1064,18 +927,10 @@ impl AutoState {
             if unseen == 0 {
                 return false;
             }
-            self.phase = Phase::InKey(KeyMode::Restricted {
-                schema_idx,
-                cand_mask: unseen,
-                pos: 0,
-            });
+            self.phase = Phase::InKey(KeyMode::Restricted { schema_idx, cand_mask: unseen, pos: 0 });
             true
         } else {
-            self.phase = Phase::InKey(KeyMode::Free {
-                schema_idx,
-                cand_mask: unseen,
-                pos: 0,
-            });
+            self.phase = Phase::InKey(KeyMode::Free { schema_idx, cand_mask: unseen, pos: 0 });
             true
         }
     }
@@ -1094,10 +949,7 @@ impl AutoState {
             b'"' if spec.mask.contains(TypeMask::STR) => {
                 self.str_sub = StrSubState::new();
                 if spec.fixed_str != NO_FIXED_STR {
-                    self.phase = Phase::InString(StrMode::Fixed {
-                        fixed_str: spec.fixed_str,
-                        pos: 0,
-                    });
+                    self.phase = Phase::InString(StrMode::Fixed { fixed_str: spec.fixed_str, pos: 0 });
                 } else {
                     self.phase = Phase::InString(StrMode::Free);
                 }
@@ -1105,50 +957,29 @@ impl AutoState {
             }
             b'-' if spec.mask.contains(TypeMask::NUM) || spec.mask.contains(TypeMask::INT) => {
                 let int_only = !spec.mask.contains(TypeMask::NUM);
-                self.phase = Phase::InNumber {
-                    stage: NumStage::Sign,
-                    int_only,
-                };
+                self.phase = Phase::InNumber { stage: NumStage::Sign, int_only };
                 true
             }
             b'0' if spec.mask.contains(TypeMask::NUM) || spec.mask.contains(TypeMask::INT) => {
                 let int_only = !spec.mask.contains(TypeMask::NUM);
-                self.phase = Phase::InNumber {
-                    stage: NumStage::Zero,
-                    int_only,
-                };
+                self.phase = Phase::InNumber { stage: NumStage::Zero, int_only };
                 true
             }
             b'1'..=b'9' if spec.mask.contains(TypeMask::NUM) || spec.mask.contains(TypeMask::INT) => {
                 let int_only = !spec.mask.contains(TypeMask::NUM);
-                self.phase = Phase::InNumber {
-                    stage: NumStage::Int { digits: 1 },
-                    int_only,
-                };
+                self.phase = Phase::InNumber { stage: NumStage::Int { digits: 1 }, int_only };
                 true
             }
             b't' if spec.mask.contains(TypeMask::BOOL) => {
-                self.phase = Phase::InLit {
-                    target: *b"true\0",
-                    len: 4,
-                    pos: 1,
-                };
+                self.phase = Phase::InLit { target: *b"true\0", len: 4, pos: 1 };
                 true
             }
             b'f' if spec.mask.contains(TypeMask::BOOL) => {
-                self.phase = Phase::InLit {
-                    target: *b"false",
-                    len: 5,
-                    pos: 1,
-                };
+                self.phase = Phase::InLit { target: *b"false", len: 5, pos: 1 };
                 true
             }
             b'n' if spec.mask.contains(TypeMask::NULL) => {
-                self.phase = Phase::InLit {
-                    target: *b"null\0",
-                    len: 4,
-                    pos: 1,
-                };
+                self.phase = Phase::InLit { target: *b"null\0", len: 4, pos: 1 };
                 true
             }
             _ => false,
@@ -1161,11 +992,7 @@ impl AutoState {
         }
         self.ws_run = 0;
         match self.top() {
-            Frame::Obj {
-                schema_idx,
-                seen_mask,
-                items,
-            } => {
+            Frame::Obj { schema_idx, seen_mask, items } => {
                 let (req_ok, more_ok) = if schema_idx == NO_SCHEMA {
                     (true, items < limits.max_container_items)
                 } else {
@@ -1223,17 +1050,10 @@ impl AutoState {
                 }
                 self.ws_run = 0;
                 if b == b'}' {
-                    let Frame::Obj {
-                        schema_idx,
-                        seen_mask,
-                        ..
-                    } = self.top()
-                    else {
+                    let Frame::Obj { schema_idx, seen_mask, .. } = self.top() else {
                         return false;
                     };
-                    if schema_idx != NO_SCHEMA
-                        && !arena.schemas[schema_idx as usize].required_satisfied(seen_mask)
-                    {
+                    if schema_idx != NO_SCHEMA && !arena.schemas[schema_idx as usize].required_satisfied(seen_mask) {
                         return false;
                     }
                     self.pop_container();
@@ -1241,11 +1061,7 @@ impl AutoState {
                 }
                 if b == b'"' {
                     let can_key = match self.top() {
-                        Frame::Obj {
-                            schema_idx,
-                            seen_mask,
-                            items,
-                        } => {
+                        Frame::Obj { schema_idx, seen_mask, items } => {
                             items < limits.max_container_items
                                 && (schema_idx == NO_SCHEMA
                                     || arena.schemas[schema_idx as usize].can_add_more_keys(seen_mask))
@@ -1267,11 +1083,7 @@ impl AutoState {
                 false
             }
             Phase::InKey(mode) => match mode {
-                KeyMode::Restricted {
-                    schema_idx,
-                    cand_mask,
-                    pos,
-                } => {
+                KeyMode::Restricted { schema_idx, cand_mask, pos } => {
                     let schema = &arena.schemas[schema_idx as usize];
                     let pos_usize = pos as usize;
                     if b == b'"' {
@@ -1305,18 +1117,10 @@ impl AutoState {
                     if next_mask == 0 || pos == u16::MAX {
                         return false;
                     }
-                    self.phase = Phase::InKey(KeyMode::Restricted {
-                        schema_idx,
-                        cand_mask: next_mask,
-                        pos: pos + 1,
-                    });
+                    self.phase = Phase::InKey(KeyMode::Restricted { schema_idx, cand_mask: next_mask, pos: pos + 1 });
                     true
                 }
-                KeyMode::Free {
-                    schema_idx,
-                    cand_mask,
-                    pos,
-                } => match self.str_sub.step(b, limits.max_string_bytes) {
+                KeyMode::Free { schema_idx, cand_mask, pos } => match self.str_sub.step(b, limits.max_string_bytes) {
                     StrStep::Invalid => false,
                     StrStep::Closed => {
                         let mut val_spec = PropValueSpec::any();
@@ -1421,10 +1225,7 @@ impl AutoState {
                             false
                         }
                     } else if target[pos_usize] == b {
-                        self.phase = Phase::InString(StrMode::Fixed {
-                            fixed_str,
-                            pos: pos + 1,
-                        });
+                        self.phase = Phase::InString(StrMode::Fixed { fixed_str, pos: pos + 1 });
                         true
                     } else {
                         false
@@ -1449,11 +1250,7 @@ impl AutoState {
                 if pos + 1 == len {
                     self.phase = Phase::AfterValue;
                 } else {
-                    self.phase = Phase::InLit {
-                        target,
-                        len,
-                        pos: pos + 1,
-                    };
+                    self.phase = Phase::InLit { target, len, pos: pos + 1 };
                 }
                 true
             }
@@ -1491,11 +1288,7 @@ impl JsonObjectGrammar {
     pub fn with_schema(schema: &Value) -> Self {
         let mut arena = SchemaArena::default();
         let root = arena.compile_object_schema(schema, 0);
-        Self {
-            arena: Arc::new(arena),
-            state: AutoState::new(root),
-            limits: GrammarLimits::DEFAULT,
-        }
+        Self { arena: Arc::new(arena), state: AutoState::new(root), limits: GrammarLimits::DEFAULT }
     }
 
     pub fn with_limits(mut self, limits: GrammarLimits) -> Self {
@@ -1647,18 +1440,12 @@ impl ToolCallGrammar {
                 }
             }
             Phase::ExpectValue(_) | Phase::ArrExpectVal => {
-                if !is_json_ws(b0)
-                    && !matches!(b0, b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
-                {
+                if !is_json_ws(b0) && !matches!(b0, b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n') {
                     return false;
                 }
             }
             Phase::ArrExpectValOrEnd => {
-                if !is_json_ws(b0)
-                    && !matches!(
-                        b0,
-                        b']' | b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n'
-                    )
+                if !is_json_ws(b0) && !matches!(b0, b']' | b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
                 {
                     return false;
                 }
@@ -1670,11 +1457,7 @@ impl ToolCallGrammar {
             }
             Phase::InString(StrMode::Fixed { fixed_str, pos }) => {
                 let target = &arena.fixed_strings[fixed_str as usize];
-                let expected = if (pos as usize) == target.len() {
-                    b'"'
-                } else {
-                    target[pos as usize]
-                };
+                let expected = if (pos as usize) == target.len() { b'"' } else { target[pos as usize] };
                 if b0 != expected {
                     return false;
                 }
@@ -1682,17 +1465,12 @@ impl ToolCallGrammar {
             Phase::InNumber { stage, int_only } => {
                 let mut probe = stage;
                 if !probe.step_digit_or_part(b0, int_only)
-                    && !(stage.is_complete()
-                        && (is_json_ws(b0) || matches!(b0, b',' | b'}' | b']')))
+                    && !(stage.is_complete() && (is_json_ws(b0) || matches!(b0, b',' | b'}' | b']')))
                 {
                     return false;
                 }
             }
-            Phase::InKey(KeyMode::Restricted {
-                schema_idx,
-                cand_mask,
-                pos,
-            }) => {
+            Phase::InKey(KeyMode::Restricted { schema_idx, cand_mask, pos }) => {
                 if b0 != b'"' {
                     let schema = &arena.schemas[schema_idx as usize];
                     let pos_usize = pos as usize;
@@ -1765,22 +1543,14 @@ impl ToolCallGrammar {
             self.mode = SpanMode::Header;
             return;
         }
-        if tok == c_think_tok
-            || tok == c_text_tok
-            || tok == end_tok
-            || tok == end_sampling_tok
-            || tok == eos_tok
-        {
+        if tok == c_think_tok || tok == c_text_tok || tok == end_tok || tok == end_sampling_tok || tok == eos_tok {
             self.header_buf.clear();
             self.dynamic_arena = None;
             self.mode = SpanMode::Idle;
             return;
         }
         if tok == c_tool_tok {
-            let header = std::str::from_utf8(&self.header_buf)
-                .ok()
-                .map(str::trim)
-                .unwrap_or("");
+            let header = std::str::from_utf8(&self.header_buf).ok().map(str::trim).unwrap_or("");
             self.dynamic_arena = None;
             let root_schema = if let Some(entry) = self.catalog.tools.iter().find(|t| t.name == header) {
                 entry.wrapper_schema
@@ -1806,8 +1576,7 @@ impl ToolCallGrammar {
             }
             SpanMode::Json(state) => {
                 if let Some(bytes) = vocab.non_special_bytes(tok) {
-                    let arena_ptr: *const SchemaArena =
-                        self.dynamic_arena.as_ref().unwrap_or(&self.catalog.arena);
+                    let arena_ptr: *const SchemaArena = self.dynamic_arena.as_ref().unwrap_or(&self.catalog.arena);
                     // SAFETY: `arena_ptr` borrows `self.dynamic_arena` or `self.catalog.arena`, neither
                     // of which is mutated while advancing `state` (`Copy`).
                     let arena = unsafe { &*arena_ptr };
@@ -2089,7 +1858,11 @@ mod tests {
                 emitted_bytes.extend_from_slice(&tk.decode_bytes(tok));
             }
 
-            assert!(finished_with_end, "trial {trial} did not reach <|end_message|>; partial={:?}", String::from_utf8_lossy(&emitted_bytes));
+            assert!(
+                finished_with_end,
+                "trial {trial} did not reach <|end_message|>; partial={:?}",
+                String::from_utf8_lossy(&emitted_bytes)
+            );
             let body_str = std::str::from_utf8(&emitted_bytes)
                 .unwrap_or_else(|e| panic!("trial {trial} emitted invalid UTF-8 {emitted_bytes:?}: {e}"));
             let parsed: Value = serde_json::from_str(body_str)
@@ -2103,8 +1876,14 @@ mod tests {
                 .get("args")
                 .and_then(Value::as_object)
                 .unwrap_or_else(|| panic!("trial {trial}: missing args object in {parsed}"));
-            assert!(args.get("query").and_then(Value::as_str).is_some(), "trial {trial}: missing string 'query' in {parsed}");
-            assert!(args.get("max_results").and_then(Value::as_i64).is_some(), "trial {trial}: missing integer 'max_results' in {parsed}");
+            assert!(
+                args.get("query").and_then(Value::as_str).is_some(),
+                "trial {trial}: missing string 'query' in {parsed}"
+            );
+            assert!(
+                args.get("max_results").and_then(Value::as_i64).is_some(),
+                "trial {trial}: missing integer 'max_results' in {parsed}"
+            );
         }
     }
 
@@ -2141,7 +1920,10 @@ mod tests {
         assert!(accepts_full(&ng, r#"{"n":0,"x":1e100}"#));
         assert!(accepts_full(&ng, r#"{"n":-42,"x":1e-308}"#));
         assert!(accepts_full(&ng, r#"{"n":0,"x":-0}"#), "number fields accept -0");
-        assert!(!accepts_full(&ng, r#"{"n":-0,"x":1}"#), "integer fields disallow -0 (parsed as float -0.0 by serde_json)");
+        assert!(
+            !accepts_full(&ng, r#"{"n":-0,"x":1}"#),
+            "integer fields disallow -0 (parsed as float -0.0 by serde_json)"
+        );
         assert!(!accepts_full(&ng, r#"{"n":-0.0,"x":1}"#), "integer must still reject fraction after -0");
         assert!(!accepts_full(&ng, r#"{"n":-01,"x":1}"#), "integer must still reject leading zero -01");
     }
@@ -2157,83 +1939,83 @@ mod tests {
         const EOS: u32 = 6;
 
         let entries: Vec<Option<&[u8]>> = vec![
-            None,                             // 0: END_TOK
-            None,                             // 1: MSG_MODEL
-            None,                             // 2: C_TOOL
-            None,                             // 3: C_TEXT
-            None,                             // 4: C_THINK
-            None,                             // 5: END_SAMP
-            None,                             // 6: EOS
-            Some(b""),                        // 7: empty non-special
-            Some(b" "),                       // 8: single ws
-            Some(b"  \t\r\n"),                // 9: multi ws (5 bytes > adversarial max_ws_run=4)
-            Some(b"  \n"),                    // 10: multi ws (3 bytes)
-            Some(b"{"),                       // 11
-            Some(b"}"),                       // 12
-            Some(b"["),                       // 13
-            Some(b"]"),                       // 14
-            Some(b":"),                       // 15
-            Some(b","),                       // 16
-            Some(b"\""),                      // 17
-            Some(b"hello"),                   // 18: plain ascii string interior
-            Some(b"a\"b"),                    // 19: closes string then extra byte
-            Some(b"ok\"}"),                   // 20: closes string then }
-            Some(b"ok\","),                   // 21: closes string then ,
-            Some(b"ok\":"),                   // 22: closes key then :
-            Some(b"\\n"),                     // 23: valid escape
-            Some(b"\\\""),                    // 24: valid escaped quote
-            Some(b"\\"),                      // 25: trailing backslash (stays in Backslash)
-            Some(b"\\x"),                     // 26: invalid escape
-            Some(b"\\u"),                     // 27: incomplete unicode escape
-            Some(b"\\u0041"),                 // 28: valid unicode escape
-            Some(b"\\uD83D"),                 // 29: high surrogate waiting for low
-            Some(b"\\uD83D\\uDE80"),          // 30: valid surrogate pair
-            Some(b"\\uDC00"),                 // 31: lone low surrogate (invalid)
-            Some(b"\\uD83D\\u0041"),          // 32: high surrogate followed by non-low (invalid)
-            Some(b"\x00"),                    // 33: NUL control byte (invalid in string)
-            Some(b"abc\x1fdef"),              // 34: control byte mid-token (invalid in string)
-            Some(b"\"\x00"),                  // 35: closes string BEFORE control byte!
-            Some("é".as_bytes()),             // 36: valid 2-byte UTF-8
-            Some("🚀".as_bytes()),            // 37: valid 4-byte UTF-8
-            Some(&[0xC3]),                    // 38: partial 2-byte UTF-8 lead
-            Some(&[0xA9]),                    // 39: lone UTF-8 continuation
-            Some(&[0xC0, 0xAF]),              // 40: overlong UTF-8
-            Some(&[0xED, 0xA0, 0x80]),        // 41: UTF-8 surrogate (invalid)
-            Some(&[0xF4, 0x90, 0x80, 0x80]),  // 42: > U+10FFFF (invalid)
-            Some(b"0"),                       // 43
-            Some(b"1"),                       // 44
-            Some(b"-"),                       // 45
-            Some(b"-0"),                      // 46
-            Some(b"-42"),                     // 47
-            Some(b".5"),                      // 48
-            Some(b"e+10"),                    // 49
-            Some(b"true"),                    // 50
-            Some(b"tr"),                      // 51
-            Some(b"ue"),                      // 52
-            Some(b"false"),                   // 53
-            Some(b"null"),                    // 54
-            Some(b"name"),                    // 55
-            Some(b"args"),                    // 56
-            Some(b"query"),                   // 57
-            Some(b"n"),                       // 58
-            Some(b"x"),                       // 59
-            Some(b"arr"),                     // 60
-            Some(b"flag"),                    // 61
-            Some(b"extra"),                   // 62
-            Some(b"my_tool"),                 // 63
-            Some(b"my_"),                     // 64
-            Some(b"tool"),                    // 65
-            Some(b"\"name\":\"my_tool\""),    // 66
-            Some(b"{\"name\":\"my_tool\","),  // 67
-            Some(b"  }"),                     // 68
-            Some(b"  ]"),                     // 69
-            Some(b"123}"),                    // 70
-            Some(b"123,"),                    // 71
-            Some(b"123 "),                    // 72
-            Some(b"123abc"),                  // 73
-            Some(b"\"key\":1"),               // 74
-            Some(b"0041"),                    // 75
-            Some(b"\\uDE80"),                 // 76
+            None,                            // 0: END_TOK
+            None,                            // 1: MSG_MODEL
+            None,                            // 2: C_TOOL
+            None,                            // 3: C_TEXT
+            None,                            // 4: C_THINK
+            None,                            // 5: END_SAMP
+            None,                            // 6: EOS
+            Some(b""),                       // 7: empty non-special
+            Some(b" "),                      // 8: single ws
+            Some(b"  \t\r\n"),               // 9: multi ws (5 bytes > adversarial max_ws_run=4)
+            Some(b"  \n"),                   // 10: multi ws (3 bytes)
+            Some(b"{"),                      // 11
+            Some(b"}"),                      // 12
+            Some(b"["),                      // 13
+            Some(b"]"),                      // 14
+            Some(b":"),                      // 15
+            Some(b","),                      // 16
+            Some(b"\""),                     // 17
+            Some(b"hello"),                  // 18: plain ascii string interior
+            Some(b"a\"b"),                   // 19: closes string then extra byte
+            Some(b"ok\"}"),                  // 20: closes string then }
+            Some(b"ok\","),                  // 21: closes string then ,
+            Some(b"ok\":"),                  // 22: closes key then :
+            Some(b"\\n"),                    // 23: valid escape
+            Some(b"\\\""),                   // 24: valid escaped quote
+            Some(b"\\"),                     // 25: trailing backslash (stays in Backslash)
+            Some(b"\\x"),                    // 26: invalid escape
+            Some(b"\\u"),                    // 27: incomplete unicode escape
+            Some(b"\\u0041"),                // 28: valid unicode escape
+            Some(b"\\uD83D"),                // 29: high surrogate waiting for low
+            Some(b"\\uD83D\\uDE80"),         // 30: valid surrogate pair
+            Some(b"\\uDC00"),                // 31: lone low surrogate (invalid)
+            Some(b"\\uD83D\\u0041"),         // 32: high surrogate followed by non-low (invalid)
+            Some(b"\x00"),                   // 33: NUL control byte (invalid in string)
+            Some(b"abc\x1fdef"),             // 34: control byte mid-token (invalid in string)
+            Some(b"\"\x00"),                 // 35: closes string BEFORE control byte!
+            Some("é".as_bytes()),            // 36: valid 2-byte UTF-8
+            Some("🚀".as_bytes()),           // 37: valid 4-byte UTF-8
+            Some(&[0xC3]),                   // 38: partial 2-byte UTF-8 lead
+            Some(&[0xA9]),                   // 39: lone UTF-8 continuation
+            Some(&[0xC0, 0xAF]),             // 40: overlong UTF-8
+            Some(&[0xED, 0xA0, 0x80]),       // 41: UTF-8 surrogate (invalid)
+            Some(&[0xF4, 0x90, 0x80, 0x80]), // 42: > U+10FFFF (invalid)
+            Some(b"0"),                      // 43
+            Some(b"1"),                      // 44
+            Some(b"-"),                      // 45
+            Some(b"-0"),                     // 46
+            Some(b"-42"),                    // 47
+            Some(b".5"),                     // 48
+            Some(b"e+10"),                   // 49
+            Some(b"true"),                   // 50
+            Some(b"tr"),                     // 51
+            Some(b"ue"),                     // 52
+            Some(b"false"),                  // 53
+            Some(b"null"),                   // 54
+            Some(b"name"),                   // 55
+            Some(b"args"),                   // 56
+            Some(b"query"),                  // 57
+            Some(b"n"),                      // 58
+            Some(b"x"),                      // 59
+            Some(b"arr"),                    // 60
+            Some(b"flag"),                   // 61
+            Some(b"extra"),                  // 62
+            Some(b"my_tool"),                // 63
+            Some(b"my_"),                    // 64
+            Some(b"tool"),                   // 65
+            Some(b"\"name\":\"my_tool\""),   // 66
+            Some(b"{\"name\":\"my_tool\","), // 67
+            Some(b"  }"),                    // 68
+            Some(b"  ]"),                    // 69
+            Some(b"123}"),                   // 70
+            Some(b"123,"),                   // 71
+            Some(b"123 "),                   // 72
+            Some(b"123abc"),                 // 73
+            Some(b"\"key\":1"),              // 74
+            Some(b"0041"),                   // 75
+            Some(b"\\uDE80"),                // 76
         ];
         let vocab = VocabBytes::from_test_entries(&entries);
 
@@ -2299,12 +2081,7 @@ mod tests {
             }
         };
 
-        let limits = GrammarLimits {
-            max_depth: 6,
-            max_container_items: 8,
-            max_string_bytes: 8,
-            max_ws_run: 4,
-        };
+        let limits = GrammarLimits { max_depth: 6, max_container_items: 8, max_string_bytes: 8, max_ws_run: 4 };
 
         // 1. Idle and Header modes.
         let mut g = ToolCallGrammar::new(Arc::clone(&catalog)).with_limits(limits);
@@ -2371,10 +2148,7 @@ mod tests {
             if let SpanMode::Json(ref mut auto) = st.mode {
                 let arena = &catalog.arena;
                 for &b in prefix {
-                    assert!(
-                        auto.step_byte(b, arena, limits),
-                        "prefix {label:?} failed at byte {b:#x}"
-                    );
+                    assert!(auto.step_byte(b, arena, limits), "prefix {label:?} failed at byte {b:#x}");
                 }
             } else {
                 panic!("expected Json mode for {label}");

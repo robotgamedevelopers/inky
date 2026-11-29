@@ -1289,6 +1289,172 @@ kernel void k_attn_fixed_b(device const uchar * PB [[buffer(1)]], device float *
     attn_split<false>(PB, A, KV, a, work, sink, sp, g, p_lo, p_hi, split_start, p1, gap_end, tid, sg, lane);
 }
 
+// Contiguous cache-fixed-split prefill attention with query-row tiles (`grid = (nsplit_x, NKV, ceil(nrows / R))`,
+// 128 threads/TG). Bit-for-bit identical to `k_attn_fixed_b` (and so to decode's `k_attn`): a threadgroup runs up to
+// `R` consecutive query rows of ONE ABSOLUTE split `S = p_lo(row0) / kps + tg.x`; each K slice and V row is read once
+// and applied to every row whose window holds it, with each row's partial written to its own local split index
+// `S - p_lo(row) / kps` and every row updated in exactly the per-row order `attn_split` uses (same 8-key blocks per
+// simdgroup, same lane math, same 4-simdgroup merge). Rows of a sliding-window tile can start at different splits, so
+// the host sizes `nsplit_x` for the tile's union (`fixed_attn_nsplit + 1` past the window). Not for budget pruning.
+template <int R>
+kernel void k_attn_fixed_bt(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                            device const kv_t * KV [[buffer(3)]], constant PreparedAttnArgs & p [[buffer(5)]],
+                            uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint g = tg.y, row0 = tg.z * R;
+    if (row0 >= p.nrows) return;
+    const uint nr = min((uint) R, p.nrows - row0);
+    const uint pos00 = p.pos0 + row0;
+    const uint lo00 = (p.window != 0u && pos00 + 1u > p.window) ? (pos00 + 1u - p.window) : 0u;
+    const uint S = lo00 / p.kps + tg.x;
+    const uint split_start = S * p.kps;
+    uint p_lo[R], p1[R], lsp[R];
+    bool live[R];
+    uint p_max = 0u, lo_min = 0xFFFFFFFFu;
+    for (uint r = 0; r < (uint) R; ++r) {
+        live[r] = false; p_lo[r] = 0u; p1[r] = 0u; lsp[r] = 0u;
+        if (r >= nr) continue;
+        const uint p_hi = pos00 + r + 1u;
+        p_lo[r] = (p.window != 0u && p_hi > p.window) ? (p_hi - p.window) : 0u;
+        const uint sp_lo = p_lo[r] / p.kps;
+        if (S < sp_lo || split_start >= p_hi) continue;
+        p1[r] = min(p_hi, split_start + p.kps);
+        lsp[r] = S - sp_lo;
+        live[r] = true; p_max = max(p_max, p1[r]); lo_min = min(lo_min, p_lo[r]);
+    }
+    if (p_max == 0u) return;
+    AttnArgs a = {};
+    a.cap = p.cap; a.ring = p.ring; a.idx0 = uint(p.idx0);
+#ifdef KV4
+    a.gstr = p.cap; a.istr = 1u;
+#else
+    a.gstr = p.cap * HD; a.istr = HD;
+#endif
+    threadgroup float4 qs4[R][3][HD / 4];
+    threadgroup float  rs[R][3][NREL];
+    threadgroup float  ms_[4][3];
+    threadgroup float  ls_[4][3];
+    threadgroup float4 os_[4][3][32];
+    threadgroup float  sink[R][3];
+    for (uint r = 0; r < nr; ++r) {
+        for (uint h = 0; h < 3; ++h) {
+            const uint head = (row0 + r) * NH + g * 3 + h, qi = head * HD + tid;
+            ((threadgroup float *) qs4[r][h])[tid] = p.half_io ? float(((device const half *) (A + p.q_off))[qi]) : A[p.q_off + qi];
+            if (tid < NREL) rs[r][h][tid] = A[p.r_off + head * NREL + tid];
+            if (tid == 0) sink[r][h] = A[p.sink_off + head];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const float * relb = (device const float *) (PB + p.relbias_w);
+    const ushort kk = lane / 4, pp = lane % 4;
+    float mv[R][3], lv[R][3];
+    float4 ov[R][3];
+    for (uint r = 0; r < (uint) R; ++r) {
+        for (int h = 0; h < 3; h++) { mv[r][h] = -INFINITY; lv[r][h] = 0; ov[r][h] = 0; }
+    }
+    for (uint pb = split_start + sg * 8; pb < p_max; pb += 32) {
+        if (pb + 8 <= lo_min) continue;
+        const uint raw_p = pb + kk;
+        // invalid lanes of a row are masked to -inf before any reduction, so the shared clamp only has to stay in the cache
+        const uint kp = min(max(raw_p, lo_min), p_max - 1);
+        const uint idx = KVIDX(kp);
+#ifdef KV4
+        device const kv4_row * krow = KV + p.k_base + KVROW(g, idx);
+        device const ushort * ku = (device const ushort *) krow->qs + pp * 8;
+        float4 kf[8];
+        for (int c = 0; c < 8; c++) kf[c] = kv4_u16_to_f4(ku[c]);
+        const float ks = float(krow->sc);
+        const float vsc = float((KV + p.v_base + KVROW(g, idx))->sc);
+#elif defined(KV8)
+        device const kv_t * krow = KV + p.k_base + KVROW(g, idx);
+        device const packed_char4 * kr = (device const packed_char4 *) (krow + pp * 32);
+        float4 kf[8];
+        for (int c = 0; c < 8; c++) kf[c] = float4(char4(kr[c]));
+        const float ks = kv_vscale(krow);
+        const float vsc = kv_vscale(KV + p.v_base + KVROW(g, idx));
+#else
+        device const half4 * kr = (device const half4 *) (KV + p.k_base + KVROW(g, idx) + pp * 32);
+        float4 kf[8];
+        for (int c = 0; c < 8; c++) kf[c] = float4(kr[c]);
+#endif
+        bool run[R];
+        float pr[R][3];
+        for (uint r = 0; r < (uint) R; ++r) {
+            run[r] = live[r] && pb < p1[r] && !(pb + 8 <= p_lo[r]);
+            if (!run[r]) continue;
+            const uint pos = pos00 + r;
+            const bool valid = (raw_p >= p_lo[r]) && (raw_p < p1[r]);
+            float acc[3] = {0, 0, 0};
+            for (int c = 0; c < 8; c++)
+                for (int h = 0; h < 3; h++) acc[h] += dot(qs4[r][h][pp * 8 + c], kf[c]);
+#if defined(KV4) || defined(KV8)
+            for (int h = 0; h < 3; h++) acc[h] *= ks;
+#endif
+            // valid lanes have kp == raw_p <= pos; invalid ones are masked to -inf below, so they skip the bias
+            if (valid && (pos - kp) < EXT) {
+                const float4 bb = *(device const float4 *) (relb + (pos - kp) * NREL + pp * 4);
+                for (int h = 0; h < 3; h++) acc[h] += dot(*(threadgroup const float4 *) (&rs[r][h][pp * 4]), bb);
+            }
+            for (int h = 0; h < 3; h++) {
+                float t = acc[h];
+                t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
+                t = valid ? t - sink[r][h] : -INFINITY;
+                const float mx = max(mv[r][h], simd_max(t));
+                const float sc_ = (mv[r][h] == -INFINITY) ? 0.0f : exp(mv[r][h] - mx);
+                pr[r][h] = valid ? exp(t - mx) : 0.0f;
+                lv[r][h] = lv[r][h] * sc_ + simd_sum(pr[r][h]) * 0.25f;
+                mv[r][h] = mx;
+                ov[r][h] *= sc_;
+#if defined(KV4) || defined(KV8)
+                pr[r][h] *= vsc;
+#endif
+            }
+        }
+        for (ushort q = 0; q < 8; q++) {
+            const uint pq = pb + q;
+            if (pq >= p_max) break;
+            if (pq < lo_min) continue;
+            const uint iq = KVIDX(pq);
+            const float4 v =
+#ifdef KV4
+                kv4_u16_to_f4(((device const ushort *) (KV + p.v_base + KVROW(g, iq))->qs)[lane]);
+#elif defined(KV8)
+                float4(char4(*(device const packed_char4 *) (KV + p.v_base + KVROW(g, iq) + lane * 4)));
+#else
+                float4(*(device const half4 *) (KV + p.v_base + KVROW(g, iq) + lane * 4));
+#endif
+            for (uint r = 0; r < (uint) R; ++r) {
+                if (!run[r] || pq < p_lo[r] || pq >= p1[r]) continue;
+                for (int h = 0; h < 3; h++) ov[r][h] += simd_shuffle(pr[r][h], q * 4) * v;
+            }
+        }
+    }
+    for (uint r = 0; r < nr; ++r) {
+        if (!live[r]) continue;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) for (int h = 0; h < 3; h++) { ms_[sg][h] = mv[r][h]; ls_[sg][h] = lv[r][h]; }
+        for (int h = 0; h < 3; h++) os_[sg][h][lane] = ov[r][h];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint part_off = p.part_off + (row0 + r) * NH * p.nsplit * (HD + 2);
+        for (int h = 0; h < 3; h++) {
+            float M_val = -INFINITY;
+            for (int s2 = 0; s2 < 4; s2++) M_val = max(M_val, ms_[s2][h]);
+            float L = 0, O = 0;
+            for (int s2 = 0; s2 < 4; s2++) {
+                const float w = ms_[s2][h] == -INFINITY ? 0.0f : exp(ms_[s2][h] - M_val);
+                L += w * ls_[s2][h];
+                O += w * ((threadgroup const float *) os_[s2][h])[tid];
+            }
+            device float * P = A + part_off + ((g * 3 + h) * p.nsplit + lsp[r]) * (HD + 2);
+            if (tid == 0) { P[0] = M_val; P[1] = L; }
+            P[2 + tid] = O;
+        }
+    }
+}
+template [[host_name("k_attn_fixed_bt4")]] kernel void k_attn_fixed_bt<4>(device const uchar *, device float *, device const kv_t *, constant PreparedAttnArgs &, uint3, ushort, ushort, ushort);
+template [[host_name("k_attn_fixed_bt8")]] kernel void k_attn_fixed_bt<8>(device const uchar *, device float *, device const kv_t *, constant PreparedAttnArgs &, uint3, ushort, ushort, ushort);
+
 kernel void k_attn_fixed_combine(device float * A [[buffer(2)]], constant PreparedAttnArgs & p [[buffer(5)]],
                                  uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                                  ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {

@@ -92,14 +92,15 @@ const _: () = assert!(WHT2_NSUB * WHT2_SUB_TOKS == BLOCK);
 /// Deterministic per-`(pass_idx, kv_head, dim)` Rademacher sign in `{-1.0, +1.0}` matching `sparse_rademacher_sign` in `src/kernels.metal`.
 #[inline]
 pub fn sparse_rademacher_sign(pass_idx: u32, g: u32, d: u32) -> f32 {
-    let mut h = pass_idx
-        .wrapping_mul(2_654_435_761)
-        ^ g.wrapping_mul(2_246_822_519)
-        ^ d.wrapping_mul(3_266_489_917);
+    let mut h = pass_idx.wrapping_mul(2_654_435_761) ^ g.wrapping_mul(2_246_822_519) ^ d.wrapping_mul(3_266_489_917);
     h ^= h >> 16;
     h = h.wrapping_mul(0x85eb_ca6b);
     h ^= h >> 13;
-    if (h & 1) != 0 { -1.0 } else { 1.0 }
+    if (h & 1) != 0 {
+        -1.0
+    } else {
+        1.0
+    }
 }
 
 /// Exact normalized 128-point Walsh-Hadamard transform (`H_128^T = H_128`, `H_128^2 = I`), matching `sparse_wht128_tg` in `src/kernels.metal`.
@@ -211,9 +212,7 @@ pub fn compute_full_slot_wht2_sketch_cpu(
                         let mut words = [0u32; 8];
                         for (d, &val) in rot.iter().enumerate() {
                             let u = val / rms;
-                            let code = u32::from(u >= -0.981_598_8)
-                                + u32::from(u >= 0.0)
-                                + u32::from(u >= 0.981_598_8);
+                            let code = u32::from(u >= -0.981_598_8) + u32::from(u >= 0.0) + u32::from(u >= 0.981_598_8);
                             words[d >> 4] |= code << ((d & 15) * 2);
                         }
                         sk.k_sk[sb] = words;
@@ -327,9 +326,7 @@ pub fn sparse_sketch_byte_offset(pool_index: u32, pass_idx: u32, kv_head: u32) -
         .and_then(|v| v.checked_mul(NKV as u64))
         .and_then(|v| v.checked_add(kv_head as u64))
         .ok_or(BlockError::Overflow)?;
-    let byte_off = head_idx
-        .checked_mul(WHT2_HEAD_SKETCH_BYTES as u64)
-        .ok_or(BlockError::Overflow)?;
+    let byte_off = head_idx.checked_mul(WHT2_HEAD_SKETCH_BYTES as u64).ok_or(BlockError::Overflow)?;
     usize::try_from(byte_off).map_err(|_| BlockError::Overflow)
 }
 
@@ -535,7 +532,10 @@ impl KvMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BlockKind { Window, Full }
+pub enum BlockKind {
+    Window,
+    Full,
+}
 
 impl BlockKind {
     pub fn passes(self) -> usize {
@@ -560,9 +560,12 @@ impl BlockKind {
     /// Bytes in one slot at this element width. `kvb` is 2 for fp16 and 1 for `--kv8`.
     /// Any other width is refused. At 2 this is `FULL_STRIDE` or `WINDOW_STRIDE`.
     pub fn stride_bytes(self, kvb: u32) -> Result<u64, BlockError> {
-        if kvb != 1 && kvb != 2 { return Err(BlockError::Width); }
+        if kvb != 1 && kvb != 2 {
+            return Err(BlockError::Width);
+        }
         let passes = self.passes() as u64;
-        passes.checked_mul(2)
+        passes
+            .checked_mul(2)
             .and_then(|v| v.checked_mul(NKV as u64))
             .and_then(|v| v.checked_mul(BLOCK as u64))
             .and_then(|v| v.checked_mul(HD as u64))
@@ -627,11 +630,19 @@ pub struct Slot(u32);
 
 impl Slot {
     pub fn new(n: u32) -> Result<Slot, BlockError> {
-        if n == 0 { Err(BlockError::SlotZero) } else { Ok(Slot(n)) }
+        if n == 0 {
+            Err(BlockError::SlotZero)
+        } else {
+            Ok(Slot(n))
+        }
     }
-    pub fn get(self) -> u32 { self.0 }
+    pub fn get(self) -> u32 {
+        self.0
+    }
     /// The 0-based index of this slot in its pool.
-    pub fn pool_index(self) -> PoolIndex { PoolIndex(self.0 - 1) }
+    pub fn pool_index(self) -> PoolIndex {
+        PoolIndex(self.0 - 1)
+    }
 }
 
 /// A 0-based index into one kind's pool. Not a slot.
@@ -639,7 +650,9 @@ impl Slot {
 pub struct PoolIndex(u32);
 
 impl PoolIndex {
-    pub fn get(self) -> u32 { self.0 }
+    pub fn get(self) -> u32 {
+        self.0
+    }
 }
 
 /// Which 64-position block of the token stream. Not a slot.
@@ -647,8 +660,12 @@ impl PoolIndex {
 pub struct BlockIndex(u32);
 
 impl BlockIndex {
-    pub fn new(n: u32) -> BlockIndex { BlockIndex(n) }
-    pub fn get(self) -> u32 { self.0 }
+    pub fn new(n: u32) -> BlockIndex {
+        BlockIndex(n)
+    }
+    pub fn get(self) -> u32 {
+        self.0
+    }
     pub fn of_pos(pos: usize) -> Result<BlockIndex, BlockError> {
         u32::try_from(pos / BLOCK).map(BlockIndex).map_err(|_| BlockError::Overflow)
     }
@@ -687,7 +704,15 @@ pub fn byte_offset(kind: BlockKind, slot: Slot, kvb: u32) -> Result<u64, BlockEr
 /// so one head's 64 keys are contiguous. `base` is the slot's `byte_offset`.
 /// A pass, head or position outside the block is `OutOfRange`.
 #[cfg(any(test, standalone_blocks))]
-pub fn key_row(base: u64, kind: BlockKind, kvb: u32, pass: u32, kv: Kv, head: u32, index: u32) -> Result<u64, BlockError> {
+pub fn key_row(
+    base: u64,
+    kind: BlockKind,
+    kvb: u32,
+    pass: u32,
+    kv: Kv,
+    head: u32,
+    index: u32,
+) -> Result<u64, BlockError> {
     key_row_at(base, kind.passes() as u32, NKV as u32, BLOCK as u32, HD as u32, kvb, pass, kv.index(), head, index)
 }
 
@@ -695,8 +720,21 @@ pub fn key_row(base: u64, kind: BlockKind, kvb: u32, pass: u32, kv: Kv, head: u3
 /// Order is `[pass][K|V][head][pos in the block][hd]`, each element `kvb` bytes,
 /// matching `kv_blk_ptr` in `src/kernels.metal` and `src/prefill.metal`.
 /// The InBlock trace calls it at the spec's bounds (2 passes, 3 heads, 4 positions, `HD` 2).
-pub fn key_row_at(base: u64, passes: u32, heads: u32, block: u32, hd: u32, kvb: u32, pass: u32, plane: u32, head: u32, index: u32) -> Result<u64, BlockError> {
-    if kvb != 1 && kvb != 2 { return Err(BlockError::Width); }
+pub fn key_row_at(
+    base: u64,
+    passes: u32,
+    heads: u32,
+    block: u32,
+    hd: u32,
+    kvb: u32,
+    pass: u32,
+    plane: u32,
+    head: u32,
+    index: u32,
+) -> Result<u64, BlockError> {
+    if kvb != 1 && kvb != 2 {
+        return Err(BlockError::Width);
+    }
     if pass >= passes || plane >= 2 || head >= heads || index >= block {
         return Err(BlockError::OutOfRange);
     }
@@ -704,10 +742,15 @@ pub fn key_row_at(base: u64, passes: u32, heads: u32, block: u32, hd: u32, kvb: 
     let head_step = u64::from(block).checked_mul(row).ok_or(BlockError::Overflow)?;
     let kv_plane = u64::from(heads).checked_mul(head_step).ok_or(BlockError::Overflow)?;
     let pass_step = kv_plane.checked_mul(2).ok_or(BlockError::Overflow)?;
-    let within = u64::from(pass).checked_mul(pass_step).ok_or(BlockError::Overflow)?
-        .checked_add(u64::from(plane).checked_mul(kv_plane).ok_or(BlockError::Overflow)?).ok_or(BlockError::Overflow)?
-        .checked_add(u64::from(head).checked_mul(head_step).ok_or(BlockError::Overflow)?).ok_or(BlockError::Overflow)?
-        .checked_add(u64::from(index).checked_mul(row).ok_or(BlockError::Overflow)?).ok_or(BlockError::Overflow)?;
+    let within = u64::from(pass)
+        .checked_mul(pass_step)
+        .ok_or(BlockError::Overflow)?
+        .checked_add(u64::from(plane).checked_mul(kv_plane).ok_or(BlockError::Overflow)?)
+        .ok_or(BlockError::Overflow)?
+        .checked_add(u64::from(head).checked_mul(head_step).ok_or(BlockError::Overflow)?)
+        .ok_or(BlockError::Overflow)?
+        .checked_add(u64::from(index).checked_mul(row).ok_or(BlockError::Overflow)?)
+        .ok_or(BlockError::Overflow)?;
     base.checked_add(within).ok_or(BlockError::Overflow)
 }
 
@@ -783,9 +826,7 @@ pub fn walk_grouped_tiles(
     assert!(lengths[0] >= 1 && lengths[1] >= 1);
     assert!(shared <= lengths[0].min(lengths[1]) / block_size);
 
-    let slot_of = |r: usize, b: usize| -> (usize, usize) {
-        (b, if b < shared { 1 } else { r + 1 })
-    };
+    let slot_of = |r: usize, b: usize| -> (usize, usize) { (b, if b < shared { 1 } else { r + 1 }) };
     let mask_start = |r: usize| -> usize {
         let first_r = if windowed { lengths[r].saturating_sub(window_size) } else { 0 }; // MUTANT_ANCHOR_GRP_MASK_START
         first_r
@@ -898,17 +939,14 @@ pub fn parse_metal_kv_layout(kernels_src: &str, prefill_src: &str) -> Result<Met
     }
     // Parse and verify the `#ifdef KV4` packed row struct, Layer 3 macros, and `32 * 33` ushort tile copy.
     let kv4_struct_idx = kernels_src.find("struct kv4_row {").ok_or("missing struct kv4_row in kernels.metal")?;
-    let kv4_struct_end = kernels_src[kv4_struct_idx..]
-        .find("};")
-        .ok_or("unterminated struct kv4_row in kernels.metal")?;
+    let kv4_struct_end =
+        kernels_src[kv4_struct_idx..].find("};").ok_or("unterminated struct kv4_row in kernels.metal")?;
     let kv4_struct_body = &kernels_src[kv4_struct_idx..kv4_struct_idx + kv4_struct_end];
     let qs_idx = kv4_struct_body.find("uchar qs[").ok_or("struct kv4_row missing uchar qs[N]")?;
     let qs_after = &kv4_struct_body[qs_idx + "uchar qs[".len()..];
     let qs_close = qs_after.find("];").ok_or("malformed uchar qs[N] in struct kv4_row")?;
-    let kv4_nibble_bytes = qs_after[..qs_close]
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| "invalid nibble byte count in struct kv4_row")?;
+    let kv4_nibble_bytes =
+        qs_after[..qs_close].trim().parse::<u32>().map_err(|_| "invalid nibble byte count in struct kv4_row")?;
     if !kv4_struct_body.contains("half sc;") {
         return Err("struct kv4_row missing half sc scale field");
     }
@@ -960,12 +998,7 @@ pub fn parse_metal_kv_layout(kernels_src: &str, prefill_src: &str) -> Result<Met
         let rest = &src[idx..];
         let body_end = rest[1..].find("\nkernel void ").map_or(rest.len(), |p| p + 1);
         let ksrc = &rest[..body_end];
-        for bind in [
-            "KV0 [[buffer(3)]]",
-            "KV1 [[buffer(10)]]",
-            "KV2 [[buffer(11)]]",
-            "KV3 [[buffer(12)]]",
-        ] {
+        for bind in ["KV0 [[buffer(3)]]", "KV1 [[buffer(10)]]", "KV2 [[buffer(11)]]", "KV3 [[buffer(12)]]"] {
             if !ksrc.contains(bind) {
                 return Err("Layer 3 kernel missing canonical KV0..KV3 buffer(3,10,11,12) binding");
             }
@@ -978,20 +1011,10 @@ pub fn parse_metal_kv_layout(kernels_src: &str, prefill_src: &str) -> Result<Met
         }
         Ok(())
     };
-    for kname in [
-        "k_kvprep_dec",
-        "k_attn_dec_solo",
-        "k_attn_grp_dec",
-        "k_attn_fixed_b_blk",
-    ] {
+    for kname in ["k_kvprep_dec", "k_attn_dec_solo", "k_attn_grp_dec", "k_attn_fixed_b_blk"] {
         check_kernel(kernels_src, kname)?;
     }
-    for kname in [
-        "k_kvprep_b_blk",
-        "k_attn_b_blk",
-        "k_attn_bt_blk",
-        "k_attn_h_blk",
-    ] {
+    for kname in ["k_kvprep_b_blk", "k_attn_b_blk", "k_attn_bt_blk", "k_attn_h_blk"] {
         check_kernel(prefill_src, kname)?;
     }
     Ok(MetalKvLayout {
@@ -1073,11 +1096,8 @@ pub fn metal_in_slot_byte_offset(
     head: u32,
     pos: u32,
 ) -> Result<u64, BlockError> {
-    let layout = parse_metal_kv_layout(
-        include_str!("kernels.metal"),
-        include_str!("prefill.metal"),
-    )
-    .expect("src/kernels.metal and src/prefill.metal KV layout must remain valid");
+    let layout = parse_metal_kv_layout(include_str!("kernels.metal"), include_str!("prefill.metal"))
+        .expect("src/kernels.metal and src/prefill.metal KV layout must remain valid");
     metal_in_slot_byte_offset_from_layout(&layout, kind, kvb, pass, kv, head, pos)
 }
 
@@ -1091,11 +1111,8 @@ pub fn metal_in_slot_byte_offset_mode(
     head: u32,
     pos: u32,
 ) -> Result<u64, BlockError> {
-    let layout = parse_metal_kv_layout(
-        include_str!("kernels.metal"),
-        include_str!("prefill.metal"),
-    )
-    .expect("src/kernels.metal and src/prefill.metal KV layout must remain valid");
+    let layout = parse_metal_kv_layout(include_str!("kernels.metal"), include_str!("prefill.metal"))
+        .expect("src/kernels.metal and src/prefill.metal KV layout must remain valid");
     metal_in_slot_byte_offset_from_layout_mode(&layout, kind, mode, pass, kv, head, pos)
 }
 
@@ -1117,9 +1134,10 @@ pub fn write_inblock_trace(path: &str) -> std::io::Result<()> {
             for k in 0..2u32 {
                 for h in 0..3u32 {
                     for i in 0..4u32 {
-                        let addr = key_row_at(0, 2, 3, 4, 2, kvb, p, k, h, i)
-                            .expect("the spec bounds are in range");
-                        if !first { out.push_str(",\n"); }
+                        let addr = key_row_at(0, 2, 3, 4, 2, kvb, p, k, h, i).expect("the spec bounds are in range");
+                        if !first {
+                            out.push_str(",\n");
+                        }
                         first = false;
                         out.push_str(&format!("  <<{p}, {k}, {h}, {i}, {addr}>>"));
                     }
@@ -1146,9 +1164,10 @@ pub fn write_inblock_trace(path: &str) -> std::io::Result<()> {
                         let addr = metal_in_slot_byte_offset(kind, kvb, p, kv_plane, h, i)
                             .expect("production Metal KV bounds in range");
                         #[cfg(standalone_blocks)]
-                        let addr = key_row(0, kind, kvb, p, kv_plane, h, i)
-                            .expect("production KV bounds in range");
-                        if !first { out.push_str(",\n"); }
+                        let addr = key_row(0, kind, kvb, p, kv_plane, h, i).expect("production KV bounds in range");
+                        if !first {
+                            out.push_str(",\n");
+                        }
                         first = false;
                         out.push_str(&format!("  <<{p}, {k_idx}, {h}, {i}, {addr}>>"));
                     }
@@ -1178,18 +1197,12 @@ pub fn kv4_key_row_at(
     if pass >= passes || k_or_v >= 2 || head >= heads || index >= block {
         return Err(BlockError::OutOfRange);
     }
-    let plane = u64::from(pass)
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(u64::from(k_or_v)))
-        .ok_or(BlockError::Overflow)?;
-    let h = plane
-        .checked_mul(u64::from(heads))
-        .and_then(|v| v.checked_add(u64::from(head)))
-        .ok_or(BlockError::Overflow)?;
-    let row_idx = h
-        .checked_mul(u64::from(block))
-        .and_then(|v| v.checked_add(u64::from(index)))
-        .ok_or(BlockError::Overflow)?;
+    let plane =
+        u64::from(pass).checked_mul(2).and_then(|v| v.checked_add(u64::from(k_or_v))).ok_or(BlockError::Overflow)?;
+    let h =
+        plane.checked_mul(u64::from(heads)).and_then(|v| v.checked_add(u64::from(head))).ok_or(BlockError::Overflow)?;
+    let row_idx =
+        h.checked_mul(u64::from(block)).and_then(|v| v.checked_add(u64::from(index))).ok_or(BlockError::Overflow)?;
     let nib_off = row_idx.checked_mul(KV4_ROW_BYTES).ok_or(BlockError::Overflow)?;
     let nib_addr = slot_offset.checked_add(nib_off).ok_or(BlockError::Overflow)?;
     let sc_addr = nib_addr.checked_add((HD / 2) as u64).ok_or(BlockError::Overflow)?;
@@ -1212,31 +1225,19 @@ pub fn kv4_key_row(
         Kv::Key => 0,
         Kv::Value => 1,
     };
-    kv4_key_row_at(
-        slot_base,
-        kind.passes() as u32,
-        NKV as u32,
-        BLOCK as u32,
-        pass,
-        k_or_v,
-        head,
-        pos,
-    )
+    kv4_key_row_at(slot_base, kind.passes() as u32, NKV as u32, BLOCK as u32, pass, k_or_v, head, pos)
 }
 
 /// 16-level Gaussian N(0,1) Lloyd-Max reconstruction levels used by `--kv4` (`WHT-KV4`).
 pub const KV4_LM4_VAL: [f32; 16] = [
-    -2.7325896, -2.0690172, -1.6180464, -1.2562312,
-    -0.9423405, -0.6567591, -0.3880483, -0.128_395,
-     0.128_395,  0.3880483,  0.6567591,  0.9423405,
-     1.2562312,  1.6180464,  2.0690172,  2.7325896,
+    -2.7325896, -2.0690172, -1.6180464, -1.2562312, -0.9423405, -0.6567591, -0.3880483, -0.128_395, 0.128_395,
+    0.3880483, 0.6567591, 0.9423405, 1.2562312, 1.6180464, 2.0690172, 2.7325896,
 ];
 
 /// 15 decision thresholds mid-way between adjacent [`KV4_LM4_VAL`] centroids.
 pub const KV4_LM4_THR: [f32; 15] = [
-    -2.4008034, -1.8435318, -1.4371388, -1.0992858, -0.7995498,
-    -0.5224037, -0.2582217,  0.0,        0.2582217,  0.5224037,
-     0.7995498,  1.0992858,  1.4371388,  1.8435318,  2.4008034,
+    -2.4008034, -1.8435318, -1.4371388, -1.0992858, -0.7995498, -0.5224037, -0.2582217, 0.0, 0.2582217, 0.5224037,
+    0.7995498, 1.0992858, 1.4371388, 1.8435318, 2.4008034,
 ];
 
 /// Convert a single IEEE-754 `f32` to IEEE-754 binary16 (`u16`), rounding to nearest-even
@@ -1323,7 +1324,11 @@ pub fn kv4_rademacher(slot2: u32, g: u32, d: u32) -> f32 {
     h ^= h >> 15;
     h = h.wrapping_mul(KV4_RAD_MUL2);
     h ^= h >> 15;
-    if (h >> 31) != 0 { -1.0 } else { 1.0 }
+    if (h >> 31) != 0 {
+        -1.0
+    } else {
+        1.0
+    }
 }
 
 /// Orthonormal 128-point Walsh-Hadamard transform (`WHT = WHT^{-1}`, scaled by `1 / sqrt(128)`) matching `wht128_tg`.
@@ -1429,17 +1434,12 @@ pub struct MetalKv4CodecConstants {
 }
 
 #[cfg(not(standalone_blocks))]
-pub fn parse_metal_kv4_codec_constants(
-    kernels_src: &str,
-    prefill_src: &str,
-) -> Result<MetalKv4CodecConstants, String> {
+pub fn parse_metal_kv4_codec_constants(kernels_src: &str, prefill_src: &str) -> Result<MetalKv4CodecConstants, String> {
     fn extract_float_array<const N: usize>(src: &str, decl_prefix: &str) -> Result<[f32; N], String> {
         let start = src.find(decl_prefix).ok_or_else(|| format!("missing `{decl_prefix}` in kernels.metal"))?;
         let after = &src[start + decl_prefix.len()..];
         let open = after.find('{').ok_or_else(|| format!("missing `{{` for `{decl_prefix}`"))?;
-        let close = after[open + 1..]
-            .find("};")
-            .ok_or_else(|| format!("missing `}};` for `{decl_prefix}`"))?;
+        let close = after[open + 1..].find("};").ok_or_else(|| format!("missing `}};` for `{decl_prefix}`"))?;
         let body = &after[open + 1..open + 1 + close];
         let mut vals = Vec::with_capacity(N);
         for tok in body.split(',') {
@@ -1448,9 +1448,7 @@ pub fn parse_metal_kv4_codec_constants(
                 continue;
             }
             let num = t.strip_suffix('f').unwrap_or(t);
-            let parsed = num
-                .parse::<f32>()
-                .map_err(|e| format!("invalid float `{t}` in `{decl_prefix}`: {e}"))?;
+            let parsed = num.parse::<f32>().map_err(|e| format!("invalid float `{t}` in `{decl_prefix}`: {e}"))?;
             vals.push(parsed);
         }
         if vals.len() != N {
@@ -1461,7 +1459,10 @@ pub fn parse_metal_kv4_codec_constants(
 
     fn parse_hex_u32(s: &str, ctx: &str) -> Result<u32, String> {
         let t = s.trim().trim_end_matches('u').trim_end_matches('U');
-        let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).ok_or_else(|| format!("missing hex in {ctx}: `{s}`"))?;
+        let hex = t
+            .strip_prefix("0x")
+            .or_else(|| t.strip_prefix("0X"))
+            .ok_or_else(|| format!("missing hex in {ctx}: `{s}`"))?;
         u32::from_str_radix(hex, 16).map_err(|e| format!("bad hex in {ctx} (`{s}`): {e}"))
     }
 
@@ -1475,14 +1476,12 @@ pub fn parse_metal_kv4_codec_constants(
     // Guard against file-scope `#pragma clang fp` leaks before `attn_split` (~line 903):
     // `contract(fast)` / `reassociate(on)` must NEVER appear before `attn_split`, and inside `#ifdef KV4`
     // every `#pragma clang fp` must sit strictly inside a helper function's `{ ... }` compound block!
-    let attn_split_pos = kernels_src
-        .find("inline void attn_split(")
-        .ok_or("missing `inline void attn_split(` in kernels.metal")?;
+    let attn_split_pos =
+        kernels_src.find("inline void attn_split(").ok_or("missing `inline void attn_split(` in kernels.metal")?;
     let pre_attn_src = &kernels_src[..attn_split_pos];
     if pre_attn_src.contains("contract(fast)") || pre_attn_src.contains("reassociate(on)") {
         return Err(
-            "file-scope `contract(fast)` or `reassociate(on)` leaked before `attn_split` in kernels.metal"
-                .into(),
+            "file-scope `contract(fast)` or `reassociate(on)` leaked before `attn_split` in kernels.metal".into()
         );
     }
     {
@@ -1523,13 +1522,9 @@ pub fn parse_metal_kv4_codec_constants(
             .find(helper_sig)
             .ok_or_else(|| format!("missing `{helper_sig}` in `#ifdef KV4` of kernels.metal"))?;
         let rest = &kv4_block[fpos..];
-        let open_brace = rest
-            .find('{')
-            .ok_or_else(|| format!("missing `{{` in `{helper_sig}`"))?;
+        let open_brace = rest.find('{').ok_or_else(|| format!("missing `{{` in `{helper_sig}`"))?;
         let body_start = &rest[open_brace + 1..];
-        let close_brace = body_start
-            .find('}')
-            .ok_or_else(|| format!("missing `}}` in `{helper_sig}`"))?;
+        let close_brace = body_start.find('}').ok_or_else(|| format!("missing `}}` in `{helper_sig}`"))?;
         let first_body_chunk = &body_start[..close_brace];
         if !first_body_chunk.contains("#pragma clang fp contract(off) reassociate(off)") {
             return Err(format!(
@@ -1546,16 +1541,25 @@ pub fn parse_metal_kv4_codec_constants(
     let lm4_thr = extract_float_array::<15>(kv4_block, "constant float LM4_THR[15]")?;
     for (i, (&got, &exp)) in lm4_val.iter().zip(&KV4_LM4_VAL).enumerate() {
         if got.to_bits() != exp.to_bits() {
-            return Err(format!("LM4_VAL[{i}] mismatch: metal={got} (0x{:08x}) vs rust={exp} (0x{:08x})", got.to_bits(), exp.to_bits()));
+            return Err(format!(
+                "LM4_VAL[{i}] mismatch: metal={got} (0x{:08x}) vs rust={exp} (0x{:08x})",
+                got.to_bits(),
+                exp.to_bits()
+            ));
         }
     }
     for (i, (&got, &exp)) in lm4_thr.iter().zip(&KV4_LM4_THR).enumerate() {
         if got.to_bits() != exp.to_bits() {
-            return Err(format!("LM4_THR[{i}] mismatch: metal={got} (0x{:08x}) vs rust={exp} (0x{:08x})", got.to_bits(), exp.to_bits()));
+            return Err(format!(
+                "LM4_THR[{i}] mismatch: metal={got} (0x{:08x}) vs rust={exp} (0x{:08x})",
+                got.to_bits(),
+                exp.to_bits()
+            ));
         }
     }
 
-    let rad_fn_pos = kv4_block.find("inline float kv4_rademacher(").ok_or("missing `kv4_rademacher` in kernels.metal")?;
+    let rad_fn_pos =
+        kv4_block.find("inline float kv4_rademacher(").ok_or("missing `kv4_rademacher` in kernels.metal")?;
     let rad_after = &kv4_block[rad_fn_pos..];
     let rad_close = rad_after.find('}').ok_or("unclosed `kv4_rademacher`")?;
     let rad_body = &rad_after[..rad_close];
@@ -1573,28 +1577,33 @@ pub fn parse_metal_kv4_codec_constants(
     for stmt in rad_body.split(';') {
         let s = stmt.trim();
         if let Some(rest) = s.strip_prefix("h ^= h >>") {
-            let sh = rest.trim().trim_end_matches('u').parse::<u32>().map_err(|e| format!("bad shift `{rest}`: {e}"))?;
+            let sh =
+                rest.trim().trim_end_matches('u').parse::<u32>().map_err(|e| format!("bad shift `{rest}`: {e}"))?;
             shifts.push(sh);
         } else if let Some(rest) = s.strip_prefix("h *=") {
             muls.push(parse_hex_u32(rest, "rad_mul")?);
         }
     }
     if muls.len() != 2 || shifts.len() != 3 {
-        return Err(format!("expected 2 multiplies and 3 xorshifts in kv4_rademacher, got muls={muls:?} shifts={shifts:?}"));
+        return Err(format!(
+            "expected 2 multiplies and 3 xorshifts in kv4_rademacher, got muls={muls:?} shifts={shifts:?}"
+        ));
     }
     let sign_shift = extract_after("return (h >>", ')')?
         .trim_end_matches('u')
         .parse::<u32>()
         .map_err(|e| format!("bad MSB sign shift in kv4_rademacher: {e}"))?;
     let rad_shifts = [shifts[0], shifts[1], shifts[2], sign_shift];
-    if rad_seed != KV4_RAD_SEED || muls[0] != KV4_RAD_MUL1 || muls[1] != KV4_RAD_MUL2 || rad_shifts != [16, 15, 15, 31] {
+    if rad_seed != KV4_RAD_SEED || muls[0] != KV4_RAD_MUL1 || muls[1] != KV4_RAD_MUL2 || rad_shifts != [16, 15, 15, 31]
+    {
         return Err(format!(
             "kv4_rademacher constants mismatch: seed=0x{rad_seed:08x} muls={muls:08x?} shifts={rad_shifts:?}"
         ));
     }
 
     let wht_body_after = &kv4_block[wht_pos..pack_pos];
-    let scale_pos = wht_body_after.find("return r *").ok_or("missing `return r * <scale>;` in wht128_tg")? + "return r *".len();
+    let scale_pos =
+        wht_body_after.find("return r *").ok_or("missing `return r * <scale>;` in wht128_tg")? + "return r *".len();
     let scale_end = wht_body_after[scale_pos..].find(';').ok_or("missing `;` in wht128_tg return")?;
     let scale_str = wht_body_after[scale_pos..scale_pos + scale_end].trim().trim_end_matches('f');
     let wht_scale = scale_str.parse::<f32>().map_err(|e| format!("bad wht128_tg scale `{scale_str}`: {e}"))?;
@@ -1682,9 +1691,8 @@ pub fn write_kv4_layout_trace(path: &str) -> std::io::Result<()> {
                         let in_slot = metal_in_slot_byte_offset_mode(BlockKind::Full, KvMode::Kv4, p, kv_plane, h, pos)
                             .expect("full kv4 bounds in range");
                         #[cfg(standalone_blocks)]
-                        let in_slot = kv4_key_row(0, BlockKind::Full, p, kv_plane, h, pos)
-                            .expect("full kv4 bounds in range")
-                            .0;
+                        let in_slot =
+                            kv4_key_row(0, BlockKind::Full, p, kv_plane, h, pos).expect("full kv4 bounds in range").0;
                         let nib_addr = slot_base + in_slot;
                         let sc_addr = nib_addr + 64;
                         if !first {
@@ -1759,7 +1767,9 @@ pub fn stride_at(kind: BlockKind, kvb: u32) -> Result<u64, BlockError> {
 
 /// How many slots fit in one slab. A stride larger than the cap is [`BlockError::Slab`].
 fn slots_in_slab(stride: u64, max_slab_bytes: u64) -> Result<usize, BlockError> {
-    if stride == 0 || max_slab_bytes < stride { return Err(BlockError::Slab); }
+    if stride == 0 || max_slab_bytes < stride {
+        return Err(BlockError::Slab);
+    }
     usize::try_from(max_slab_bytes / stride).map_err(|_| BlockError::Overflow)
 }
 
@@ -1767,8 +1777,13 @@ fn slots_in_slab(stride: u64, max_slab_bytes: u64) -> Result<usize, BlockError> 
 /// Full is the even index, window the odd. Refuses an index past the declared rows
 /// and a multiply that does not fit.
 pub fn table_index(kind: BlockKind, block: BlockIndex, blocks_per_kind: u32) -> Result<u32, BlockError> {
-    if block.get() >= blocks_per_kind { return Err(BlockError::OutOfRange); }
-    let lane = match kind { BlockKind::Full => 0, BlockKind::Window => 1 };
+    if block.get() >= blocks_per_kind {
+        return Err(BlockError::OutOfRange);
+    }
+    let lane = match kind {
+        BlockKind::Full => 0,
+        BlockKind::Window => 1,
+    };
     block.get().checked_mul(2).and_then(|v| v.checked_add(lane)).ok_or(BlockError::Overflow)
 }
 
@@ -1784,7 +1799,11 @@ pub fn next_generation(generation: u32) -> Result<u32, BlockError> {
 
 /// A written length, in positions. Past 64 is refused.
 pub fn block_length(n: u32) -> Result<u32, BlockError> {
-    if n > BLOCK as u32 { Err(BlockError::Length) } else { Ok(n) }
+    if n > BLOCK as u32 {
+        Err(BlockError::Length)
+    } else {
+        Ok(n)
+    }
 }
 
 /// One pool slot, the record the prefix tree, the start points and the poisoned-slot
@@ -1808,16 +1827,28 @@ impl SlotRecord {
         SlotRecord { generation, kind, length: 0, sealed: false, refs: 0 }
     }
 
-    pub fn generation(&self) -> u32 { self.generation }
-    pub fn kind(&self) -> BlockKind { self.kind }
-    pub fn length(&self) -> u32 { self.length }
-    pub fn sealed(&self) -> bool { self.sealed }
-    pub fn refs(&self) -> u32 { self.refs }
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+    pub fn kind(&self) -> BlockKind {
+        self.kind
+    }
+    pub fn length(&self) -> u32 {
+        self.length
+    }
+    pub fn sealed(&self) -> bool {
+        self.sealed
+    }
+    pub fn refs(&self) -> u32 {
+        self.refs
+    }
 
     /// The next generation. A live reference is `Refs`, and the count is left
     /// as it was. `reissue` is the route that waits for the last reference.
     pub fn bump_generation(&mut self) -> Result<(), BlockError> {
-        if self.refs != 0 { return Err(BlockError::Refs); }
+        if self.refs != 0 {
+            return Err(BlockError::Refs);
+        }
         self.generation = next_generation(self.generation)?;
         Ok(())
     }
@@ -1827,9 +1858,13 @@ impl SlotRecord {
         Ok(())
     }
 
-    pub fn seal(&mut self) { self.sealed = true; }
+    pub fn seal(&mut self) {
+        self.sealed = true;
+    }
 
-    fn unseal(&mut self) { self.sealed = false; }
+    fn unseal(&mut self) {
+        self.sealed = false;
+    }
 
     pub fn add_ref(&mut self) -> Result<(), BlockError> {
         self.refs = self.refs.checked_add(1).ok_or(BlockError::Overflow)?;
@@ -1844,7 +1879,9 @@ impl SlotRecord {
     /// Take the slot again once nothing holds it. A live reference is `Refs`.
     /// Otherwise the generation bumps, the length goes to 0, and the seal clears.
     pub fn reissue(&mut self) -> Result<(), BlockError> {
-        if self.refs != 0 { return Err(BlockError::Refs); }
+        if self.refs != 0 {
+            return Err(BlockError::Refs);
+        }
         self.bump_generation()?;
         self.length = 0;
         self.sealed = false;
@@ -1866,11 +1903,21 @@ impl BlockEntry {
     pub fn new(slot: Slot, generation: u32, offset: u64, kind: BlockKind, kvb: u32) -> BlockEntry {
         BlockEntry { slot, generation, offset, kind, kvb }
     }
-    pub fn slot(&self) -> Slot { self.slot }
-    pub fn generation(&self) -> u32 { self.generation }
-    pub fn offset(&self) -> u64 { self.offset }
-    pub fn kind(&self) -> BlockKind { self.kind }
-    pub fn kvb(&self) -> u32 { self.kvb }
+    pub fn slot(&self) -> Slot {
+        self.slot
+    }
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+    pub fn kind(&self) -> BlockKind {
+        self.kind
+    }
+    pub fn kvb(&self) -> u32 {
+        self.kvb
+    }
 }
 
 /// One slab: a contiguous allocation holding one or more slots of this kind.
@@ -1988,7 +2035,10 @@ impl BlockPool {
         let stride = kind.stride_bytes(kvb)?;
         let slots_per_slab = slots_in_slab(stride, u64::MAX)?;
         Ok(BlockPool {
-            kind, kvb, stride, slots_per_slab,
+            kind,
+            kvb,
+            stride,
+            slots_per_slab,
             slots: vec![SlotRecord::fresh(kind); n_slots],
             gpu_zero_pending: vec![false; n_slots],
             slabs: Vec::new(),
@@ -2060,7 +2110,9 @@ impl BlockPool {
         let kvb = mode.kvb_tag();
         let stride = mode.stride_bytes(kind);
         #[cfg(not(standalone_blocks))]
-        { Self::open_with_stride(kind, n_slots, kvb, stride, max_slab_bytes, eff_sk, None) }
+        {
+            Self::open_with_stride(kind, n_slots, kvb, stride, max_slab_bytes, eff_sk, None)
+        }
         #[cfg(standalone_blocks)]
         {
             let slots_per_slab = slots_in_slab(stride, max_slab_bytes)?;
@@ -2077,7 +2129,9 @@ impl BlockPool {
                 sketch_valid_len: Vec::with_capacity(if eff_sk { n_slots } else { 0 }),
                 sketch_epoch: Vec::with_capacity(if eff_sk { n_slots } else { 0 }),
             };
-            if n_slots > 0 { pool.grow_by(n_slots)?; }
+            if n_slots > 0 {
+                pool.grow_by(n_slots)?;
+            }
             Ok(pool)
         }
     }
@@ -2096,7 +2150,9 @@ impl BlockPool {
     ) -> Result<BlockPool, BlockError> {
         let eff_sk = with_sketches && kind == BlockKind::Full;
         #[cfg(not(standalone_blocks))]
-        { Self::open_opts(kind, n_slots, kvb, max_slab_bytes, eff_sk, None) }
+        {
+            Self::open_opts(kind, n_slots, kvb, max_slab_bytes, eff_sk, None)
+        }
         #[cfg(standalone_blocks)]
         {
             let stride = stride_at(kind, kvb)?;
@@ -2114,7 +2170,9 @@ impl BlockPool {
                 sketch_valid_len: Vec::with_capacity(if eff_sk { n_slots } else { 0 }),
                 sketch_epoch: Vec::with_capacity(if eff_sk { n_slots } else { 0 }),
             };
-            if n_slots > 0 { pool.grow_by(n_slots)?; }
+            if n_slots > 0 {
+                pool.grow_by(n_slots)?;
+            }
             Ok(pool)
         }
     }
@@ -2171,7 +2229,9 @@ impl BlockPool {
             sketch_epoch: Vec::with_capacity(if eff_sk { n_slots } else { 0 }),
             device,
         };
-        if n_slots > 0 { pool.grow_by(n_slots)?; }
+        if n_slots > 0 {
+            pool.grow_by(n_slots)?;
+        }
         Ok(pool)
     }
 
@@ -2200,9 +2260,7 @@ impl BlockPool {
         if !self.with_sketches || self.kind != BlockKind::Full || total_slots == 0 {
             return Ok(());
         }
-        let need = (total_slots as u64)
-            .checked_mul(FULL_SKETCH_BYTES as u64)
-            .ok_or(BlockError::Overflow)?;
+        let need = (total_slots as u64).checked_mul(FULL_SKETCH_BYTES as u64).ok_or(BlockError::Overflow)?;
         let n = usize::try_from(need).map_err(|_| BlockError::Overflow)?;
         if self.sketch_slab.is_none() {
             self.sketch_slab = Some(self.allocate_slab(need)?);
@@ -2249,7 +2307,8 @@ impl BlockPool {
         if let Some(dev) = &self.device {
             // Metal anonymous shared buffers arrive page-zeroed from the OS kernel; avoid
             // synchronously faulting and memset-ing multi-GiB slabs on the host thread.
-            let buf = dev.newBufferWithLength_options(n, MTLResourceOptions::StorageModeShared).expect("block pool buffer");
+            let buf =
+                dev.newBufferWithLength_options(n, MTLResourceOptions::StorageModeShared).expect("block pool buffer");
             return Ok(SlabStorage::Gpu(buf));
         }
         Ok(SlabStorage::Host(vec![0u8; n]))
@@ -2258,7 +2317,9 @@ impl BlockPool {
     /// Grow the slab that owns `index`, or open the next one. Does not move a slot already placed.
     fn ensure_slot(&mut self, index: usize) -> Result<(), BlockError> {
         let slab_i = index / self.slots_per_slab;
-        if slab_i >= MAX_SLABS { return Err(BlockError::Slab); }
+        if slab_i >= MAX_SLABS {
+            return Err(BlockError::Slab);
+        }
         let within = index % self.slots_per_slab;
         let count = (within as u64).checked_add(1).ok_or(BlockError::Overflow)?;
         let need = count.checked_mul(self.stride).ok_or(BlockError::Overflow)?;
@@ -2266,7 +2327,9 @@ impl BlockPool {
             self.slabs.push(self.allocate_slab(need)?);
             return Ok(());
         }
-        if slab_i + 1 != self.slabs.len() { return Err(BlockError::Slab); }
+        if slab_i + 1 != self.slabs.len() {
+            return Err(BlockError::Slab);
+        }
         self.resize_slab(slab_i, need)
     }
 
@@ -2274,7 +2337,9 @@ impl BlockPool {
         let n = usize::try_from(nbytes).map_err(|_| BlockError::Overflow)?;
         #[allow(irrefutable_let_patterns)]
         if let SlabStorage::Host(v) = &mut self.slabs[slab_i] {
-            if v.len() < n { v.resize(n, 0); }
+            if v.len() < n {
+                v.resize(n, 0);
+            }
             return Ok(());
         }
         #[cfg(not(standalone_blocks))]
@@ -2283,12 +2348,19 @@ impl BlockPool {
                 SlabStorage::Gpu(b) => b.length(),
                 SlabStorage::Host(_) => return Ok(()),
             };
-            if old_len >= n { return Ok(()); }
+            if old_len >= n {
+                return Ok(());
+            }
             let dev = self.device.as_ref().expect("gpu slab without a device");
-            let new_buf = dev.newBufferWithLength_options(n, MTLResourceOptions::StorageModeShared).expect("block pool buffer");
+            let new_buf =
+                dev.newBufferWithLength_options(n, MTLResourceOptions::StorageModeShared).expect("block pool buffer");
             if let SlabStorage::Gpu(old) = &self.slabs[slab_i] {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(old.contents().as_ptr() as *const u8, new_buf.contents().as_ptr() as *mut u8, old_len);
+                    std::ptr::copy_nonoverlapping(
+                        old.contents().as_ptr() as *const u8,
+                        new_buf.contents().as_ptr() as *mut u8,
+                        old_len,
+                    );
                 }
             }
             self.slabs[slab_i] = SlabStorage::Gpu(new_buf);
@@ -2296,13 +2368,27 @@ impl BlockPool {
         Ok(())
     }
 
-    pub fn kind(&self) -> BlockKind { self.kind }
-    pub fn kvb(&self) -> u32 { self.kvb }
-    pub fn mode(&self) -> Result<KvMode, BlockError> { KvMode::from_kvb_tag(self.kvb) }
-    pub fn stride_bytes(&self) -> u64 { self.stride }
-    pub fn slots_per_slab(&self) -> usize { self.slots_per_slab }
-    pub fn len(&self) -> usize { self.slots.len() }
-    pub fn slab_count(&self) -> usize { self.slabs.len() }
+    pub fn kind(&self) -> BlockKind {
+        self.kind
+    }
+    pub fn kvb(&self) -> u32 {
+        self.kvb
+    }
+    pub fn mode(&self) -> Result<KvMode, BlockError> {
+        KvMode::from_kvb_tag(self.kvb)
+    }
+    pub fn stride_bytes(&self) -> u64 {
+        self.stride
+    }
+    pub fn slots_per_slab(&self) -> usize {
+        self.slots_per_slab
+    }
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+    pub fn slab_count(&self) -> usize {
+        self.slabs.len()
+    }
 
     /// Fast `(usable_slots, reclaimable_slots)` scan over `self.slots` without per-slot
     /// `Slot::new` / `Result` wrapper overhead on large pools.
@@ -2334,7 +2420,11 @@ impl BlockPool {
 
     fn index(&self, slot: Slot) -> Result<usize, BlockError> {
         let i = slot.pool_index().get() as usize;
-        if i >= self.slots.len() { Err(BlockError::OutOfRange) } else { Ok(i) }
+        if i >= self.slots.len() {
+            Err(BlockError::OutOfRange)
+        } else {
+            Ok(i)
+        }
     }
 
     /// Which slab holds `slot`. Slots in one slab share one allocation.
@@ -2363,30 +2453,51 @@ impl BlockPool {
     pub fn gpu_buffer(&self, slot: Slot) -> Result<Option<&crate::metal::Buf>, BlockError> {
         let i = self.index(slot)?;
         let slab = i / self.slots_per_slab;
-        Ok(match &self.slabs[slab] { SlabStorage::Gpu(b) => Some(b), SlabStorage::Host(_) => None })
+        Ok(match &self.slabs[slab] {
+            SlabStorage::Gpu(b) => Some(b),
+            SlabStorage::Host(_) => None,
+        })
     }
 
     /// Every allocated GPU slab buffer in slab order (0..slab_count).
     #[cfg(not(standalone_blocks))]
     pub fn gpu_slabs(&self) -> Vec<&crate::metal::Buf> {
-        self.slabs.iter().filter_map(|s| match s { SlabStorage::Gpu(b) => Some(b), SlabStorage::Host(_) => None }).collect()
+        self.slabs
+            .iter()
+            .filter_map(|s| match s {
+                SlabStorage::Gpu(b) => Some(b),
+                SlabStorage::Host(_) => None,
+            })
+            .collect()
     }
 
     /// 64-bit GPU block-table word for `entry`: `(slab_index << 62) | within_slab_byte_offset`.
     /// Validates kind, width, generation, and live reference count before returning.
     /// For single-slab pools (`slab_index == 0`), this equals `entry.offset()`.
     pub fn gpu_table_entry(&self, entry: BlockEntry) -> Result<u64, BlockError> {
-        if entry.kind() != self.kind { return Err(BlockError::OutOfRange); }
-        if entry.kvb() != self.kvb { return Err(BlockError::Width); }
+        if entry.kind() != self.kind {
+            return Err(BlockError::OutOfRange);
+        }
+        if entry.kvb() != self.kvb {
+            return Err(BlockError::Width);
+        }
         let i = self.index(entry.slot())?;
         let rec = &self.slots[i];
-        if rec.generation() != entry.generation() { return Err(BlockError::Stale); }
-        if rec.refs() == 0 { return Err(BlockError::Refs); }
+        if rec.generation() != entry.generation() {
+            return Err(BlockError::Stale);
+        }
+        if rec.refs() == 0 {
+            return Err(BlockError::Refs);
+        }
         let slab = i / self.slots_per_slab;
-        if slab >= MAX_SLABS { return Err(BlockError::Slab); }
+        if slab >= MAX_SLABS {
+            return Err(BlockError::Slab);
+        }
         let within = (i % self.slots_per_slab) as u64;
         let off = within.checked_mul(self.stride).ok_or(BlockError::Overflow)?;
-        if off >= (1u64 << KV_SLAB_SHIFT) { return Err(BlockError::Overflow); }
+        if off >= (1u64 << KV_SLAB_SHIFT) {
+            return Err(BlockError::Overflow);
+        }
         let word = ((slab as u64) << KV_SLAB_SHIFT) | off;
         assert_ne!(word, CLEARED_GPU_TABLE_ENTRY, "valid GPU block-table word collided with CLEARED_GPU_TABLE_ENTRY");
         Ok(word)
@@ -2617,7 +2728,9 @@ impl BlockPool {
     /// Append one slot. Its offset is `len * stride`. Earlier offsets stay put.
     /// The new slot has generation 0 until `take`. A fifth slab is [`BlockError::Slab`].
     pub fn grow(&mut self) -> Result<Slot, BlockError> {
-        if self.slots.len() >= u32::MAX as usize { return Err(BlockError::Overflow); }
+        if self.slots.len() >= u32::MAX as usize {
+            return Err(BlockError::Overflow);
+        }
         let slot = Slot::new((self.slots.len() as u32).checked_add(1).ok_or(BlockError::Overflow)?)?;
         let _ = mul_offset(u64::from(slot.pool_index().get()), self.stride)?;
         self.ensure_slot(slot.pool_index().get() as usize)?;
@@ -2633,13 +2746,19 @@ impl BlockPool {
 
     /// Append `count` fresh slots in one resize per touched slab, avoiding repeated copies.
     pub fn grow_by(&mut self, count: usize) -> Result<(), BlockError> {
-        if count == 0 { return Ok(()); }
+        if count == 0 {
+            return Ok(());
+        }
         let start = self.slots.len();
         let end = start.checked_add(count).ok_or(BlockError::Overflow)?;
-        if end > u32::MAX as usize { return Err(BlockError::Overflow); }
+        if end > u32::MAX as usize {
+            return Err(BlockError::Overflow);
+        }
         let last_idx = end - 1;
         let _ = mul_offset(last_idx as u64, self.stride)?;
-        if last_idx / self.slots_per_slab >= MAX_SLABS { return Err(BlockError::Slab); }
+        if last_idx / self.slots_per_slab >= MAX_SLABS {
+            return Err(BlockError::Slab);
+        }
         let orig_slabs = self.slabs.len();
         let mut idx = start;
         while idx <= last_idx {
@@ -2665,7 +2784,9 @@ impl BlockPool {
     /// A live reference count is refused. Generation `u32::MAX` is refused and not cleared.
     pub fn take(&mut self, slot: Slot) -> Result<u64, BlockError> {
         let i = self.index(slot)?;
-        if self.slots[i].refs() != 0 { return Err(BlockError::Refs); }
+        if self.slots[i].refs() != 0 {
+            return Err(BlockError::Refs);
+        }
         let _ = next_generation(self.slots[i].generation())?;
         self.bytes_of_mut(i).fill(0);
         if let Some(sk) = self.sketch_bytes_of_mut(i) {
@@ -2691,7 +2812,9 @@ impl BlockPool {
     /// before all 64 positions are overwritten; callers restoring a full block clear the flag.
     pub fn take_unzeroed(&mut self, slot: Slot) -> Result<u64, BlockError> {
         let i = self.index(slot)?;
-        if self.slots[i].refs() != 0 { return Err(BlockError::Refs); }
+        if self.slots[i].refs() != 0 {
+            return Err(BlockError::Refs);
+        }
         let _ = next_generation(self.slots[i].generation())?;
         if let Some(sk) = self.sketch_bytes_of_mut(i) {
             sk.fill(0);
@@ -2821,7 +2944,10 @@ impl BlockPools {
 
     /// Both pools with `n_slots` each at fp16 (`kvb = 2`, `0` sketch bytes).
     pub fn new(n_slots: usize) -> BlockPools {
-        BlockPools { window: BlockPool::new(BlockKind::Window, n_slots), full: BlockPool::new(BlockKind::Full, n_slots) }
+        BlockPools {
+            window: BlockPool::new(BlockKind::Window, n_slots),
+            full: BlockPool::new(BlockKind::Full, n_slots),
+        }
     }
 
     /// Both pools with independent capacities at element width `kvb` (`1` or `2`, `0` sketch bytes).
@@ -2847,7 +2973,11 @@ impl BlockPools {
     }
 
     /// Both pools with independent capacities at explicit [`KvMode`] (`Fp16`, `Kv8`, or `Kv4`, `0` sketch bytes).
-    pub fn with_capacities_mode(full_slots: usize, window_slots: usize, mode: KvMode) -> Result<BlockPools, BlockError> {
+    pub fn with_capacities_mode(
+        full_slots: usize,
+        window_slots: usize,
+        mode: KvMode,
+    ) -> Result<BlockPools, BlockError> {
         Self::with_capacities_mode_and_sketches(full_slots, window_slots, mode, false)
     }
 
@@ -2865,11 +2995,17 @@ impl BlockPools {
     }
 
     pub fn of(&self, kind: BlockKind) -> &BlockPool {
-        match kind { BlockKind::Window => &self.window, BlockKind::Full => &self.full }
+        match kind {
+            BlockKind::Window => &self.window,
+            BlockKind::Full => &self.full,
+        }
     }
 
     pub fn of_mut(&mut self, kind: BlockKind) -> &mut BlockPool {
-        match kind { BlockKind::Window => &mut self.window, BlockKind::Full => &mut self.full }
+        match kind {
+            BlockKind::Window => &mut self.window,
+            BlockKind::Full => &mut self.full,
+        }
     }
 }
 
@@ -2969,22 +3105,12 @@ impl BlockTable {
     }
 
     pub fn empty() -> BlockTable {
-        BlockTable {
-            blocks_per_kind: 0,
-            entries: Vec::new(),
-            dirty: [None; 2],
-            needs_full_sync: [true; 2],
-        }
+        BlockTable { blocks_per_kind: 0, entries: Vec::new(), dirty: [None; 2], needs_full_sync: [true; 2] }
     }
 
     pub fn new(blocks_per_kind: u32) -> Result<BlockTable, BlockError> {
         let n = usize::try_from(blocks_per_kind).ok().and_then(|n| n.checked_mul(2)).ok_or(BlockError::Overflow)?;
-        Ok(BlockTable {
-            blocks_per_kind,
-            entries: vec![None; n],
-            dirty: [None; 2],
-            needs_full_sync: [true; 2],
-        })
+        Ok(BlockTable { blocks_per_kind, entries: vec![None; n], dirty: [None; 2], needs_full_sync: [true; 2] })
     }
 
     pub fn get(&self, kind: BlockKind, block: BlockIndex) -> Result<Option<BlockEntry>, BlockError> {
@@ -2992,11 +3118,15 @@ impl BlockTable {
         Ok(self.entries.get(i).copied().flatten())
     }
 
-    pub fn blocks_per_kind(&self) -> u32 { self.blocks_per_kind }
+    pub fn blocks_per_kind(&self) -> u32 {
+        self.blocks_per_kind
+    }
 
     /// Set or clear the entry for `(kind, block)`. An entry of the other kind is refused.
     pub fn set(&mut self, kind: BlockKind, block: BlockIndex, entry: Option<BlockEntry>) -> Result<(), BlockError> {
-        if entry.is_some_and(|e| e.kind() != kind) { return Err(BlockError::OutOfRange); }
+        if entry.is_some_and(|e| e.kind() != kind) {
+            return Err(BlockError::OutOfRange);
+        }
         let i = table_index(kind, block, self.blocks_per_kind)? as usize;
         let cell = self.entries.get_mut(i).ok_or(BlockError::OutOfRange)?;
         if *cell != entry {
@@ -3045,11 +3175,23 @@ impl BlockTable {
     /// generation is still the slot's generation. Every check finishes before
     /// any reference changes. An empty pool is `NoSlots`. This does not bump
     /// the generation and does not allocate a buffer.
-    pub fn fill(&mut self, pool: &mut BlockPool, block: BlockIndex, slot: Slot, generation: u32) -> Result<(), BlockError> {
-        if pool.len() == 0 { return Err(BlockError::NoSlots); }
+    pub fn fill(
+        &mut self,
+        pool: &mut BlockPool,
+        block: BlockIndex,
+        slot: Slot,
+        generation: u32,
+    ) -> Result<(), BlockError> {
+        if pool.len() == 0 {
+            return Err(BlockError::NoSlots);
+        }
         let record_gen = pool.record(slot)?.generation();
-        if generation == 0 || record_gen == 0 { return Err(BlockError::NotTaken); }
-        if record_gen != generation { return Err(BlockError::Stale); }
+        if generation == 0 || record_gen == 0 {
+            return Err(BlockError::NotTaken);
+        }
+        if record_gen != generation {
+            return Err(BlockError::Stale);
+        }
         let kvb = pool.kvb();
         let offset = pool.offset(slot)?;
         let i = table_index(pool.kind(), block, self.blocks_per_kind)? as usize;
@@ -3061,9 +3203,13 @@ impl BlockTable {
         let same = drop_prev && prev.map(|prev| prev.slot()) == Some(slot);
         if drop_prev {
             let held = prev.ok_or(BlockError::NoEntry)?;
-            if pool.record(held.slot())?.refs() == 0 { return Err(BlockError::Refs); }
+            if pool.record(held.slot())?.refs() == 0 {
+                return Err(BlockError::Refs);
+            }
         }
-        if !same && pool.record(slot)?.refs() == u32::MAX { return Err(BlockError::Overflow); }
+        if !same && pool.record(slot)?.refs() == u32::MAX {
+            return Err(BlockError::Overflow);
+        }
         if drop_prev && !same {
             let held = prev.ok_or(BlockError::NoEntry)?;
             pool.record_mut(held.slot())?.drop_ref()?;
@@ -3110,7 +3256,9 @@ impl BlockTable {
 }
 
 impl Default for BlockTable {
-    fn default() -> Self { BlockTable::empty() }
+    fn default() -> Self {
+        BlockTable::empty()
+    }
 }
 
 #[cfg(test)]
@@ -3423,7 +3571,10 @@ mod tests {
         max_slot.set_length(32).unwrap();
         max_slot.seal();
         assert_eq!(max_slot.bump_generation(), Err(BlockError::Generation));
-        assert_eq!((max_slot.generation(), max_slot.length(), max_slot.sealed(), max_slot.refs()), (u32::MAX, 32, true, 0));
+        assert_eq!(
+            (max_slot.generation(), max_slot.length(), max_slot.sealed(), max_slot.refs()),
+            (u32::MAX, 32, true, 0)
+        );
     }
 
     #[test]
@@ -3449,18 +3600,21 @@ mod tests {
         assert_eq!(full.record(slot).unwrap().refs(), 1);
         assert_eq!(full.gpu_table_entry(stored).unwrap(), stored.offset());
         assert_eq!(
-            key_row_at(stored.offset(), FULL_PASSES as u32, NKV as u32, BLOCK as u32, HD as u32, 2, 0, 0, 0, 0).unwrap(),
+            key_row_at(stored.offset(), FULL_PASSES as u32, NKV as u32, BLOCK as u32, HD as u32, 2, 0, 0, 0, 0)
+                .unwrap(),
             stored.offset()
         );
         assert_eq!(
-            key_row_at(stored.offset(), FULL_PASSES as u32, NKV as u32, BLOCK as u32, HD as u32, 2, 0, 0, 0, 63).unwrap(),
+            key_row_at(stored.offset(), FULL_PASSES as u32, NKV as u32, BLOCK as u32, HD as u32, 2, 0, 0, 0, 63)
+                .unwrap(),
             stored.offset() + 63 * (HD as u64) * 2
         );
         let win_stored = t.get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap();
         assert_eq!(win_stored.offset(), byte_offset(BlockKind::Window, slot, 2).unwrap());
         assert_eq!(win_stored.offset(), 2 * WINDOW_STRIDE);
         assert_eq!(
-            key_row_at(win_stored.offset(), WINDOW_PASSES as u32, NKV as u32, BLOCK as u32, HD as u32, 2, 0, 0, 0, 1).unwrap(),
+            key_row_at(win_stored.offset(), WINDOW_PASSES as u32, NKV as u32, BLOCK as u32, HD as u32, 2, 0, 0, 0, 1)
+                .unwrap(),
             win_stored.offset() + (HD as u64) * 2
         );
         take(&mut full, Slot::new(1).unwrap());
@@ -3543,7 +3697,8 @@ mod tests {
         t.fill(&mut pool, BlockIndex::new(0), slot, 1).unwrap();
         written(&mut pool, slot, 1);
         let entry = t.get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap();
-        let off = key_row_at(entry.offset(), WINDOW_PASSES as u32, NKV as u32, BLOCK as u32, HD as u32, 2, 0, 0, 0, 0).unwrap();
+        let off = key_row_at(entry.offset(), WINDOW_PASSES as u32, NKV as u32, BLOCK as u32, HD as u32, 2, 0, 0, 0, 0)
+            .unwrap();
         assert_eq!(off, byte_offset(BlockKind::Window, slot, 2).unwrap());
         assert!(off > u64::from(u32::MAX));
         assert!(u32::try_from(off).is_err());
@@ -3665,7 +3820,9 @@ mod tests {
         let mut rows = Vec::new();
         for line in rest[..end].lines() {
             let line = line.trim().trim_end_matches(',');
-            if !line.starts_with("<<") { continue; }
+            if !line.starts_with("<<") {
+                continue;
+            }
             let inner = line.trim_start_matches("<<").trim_end_matches(">>");
             let nums: Vec<u64> = inner.split(',').map(|s| s.trim().parse().unwrap()).collect();
             rows.push((nums[0] as u32, nums[1] as u32, nums[2] as u32, nums[3] as u32, nums[4]));
@@ -3948,17 +4105,28 @@ mod tests {
 
         // Planted shader macro & buffer-binding mutations MUST fail `parse_metal_kv_layout`.
         assert!(parse_metal_kv_layout(
-            &kernels_src.replacen("#define KV_PASS_BYTES  (2UL * KV_PLANE_BYTES)", "#define KV_PASS_BYTES  KV_PLANE_BYTES", 1),
+            &kernels_src.replacen(
+                "#define KV_PASS_BYTES  (2UL * KV_PLANE_BYTES)",
+                "#define KV_PASS_BYTES  KV_PLANE_BYTES",
+                1
+            ),
             prefill_src,
-        ).is_err());
+        )
+        .is_err());
         assert!(parse_metal_kv_layout(
-            &kernels_src.replacen("#define KV_SLAB_MASK ((1UL << 62) - 1UL)", "#define KV_SLAB_MASK ((1UL << 60) - 1UL)", 1),
+            &kernels_src.replacen(
+                "#define KV_SLAB_MASK ((1UL << 62) - 1UL)",
+                "#define KV_SLAB_MASK ((1UL << 60) - 1UL)",
+                1
+            ),
             prefill_src,
-        ).is_err());
+        )
+        .is_err());
         assert!(parse_metal_kv_layout(
             kernels_src,
             &prefill_src.replacen("KV1 [[buffer(10)]]", "KV1 [[buffer(9)]]", 1),
-        ).is_err());
+        )
+        .is_err());
     }
 
     #[test]
@@ -4005,9 +4173,7 @@ mod tests {
                 let slab_first_slot = slots[si * 2];
                 let (s_ptr, _) = pool.slot_raw_region(slab_first_slot).unwrap();
                 let resolved_start = unsafe { std::slice::from_raw_parts(s_ptr.add(off as usize), 8) };
-                let resolved_end = unsafe {
-                    std::slice::from_raw_parts(s_ptr.add((off + stride - 8) as usize), 8)
-                };
+                let resolved_end = unsafe { std::slice::from_raw_parts(s_ptr.add((off + stride - 8) as usize), 8) };
                 let want_tag = 0xA500_0000_0000_0000u64 | (u64::from(kvb) << 16) | ((bi as u64) + 1);
                 assert_eq!(u64::from_le_bytes(resolved_start.try_into().unwrap()), want_tag);
                 assert_eq!(u64::from_le_bytes(resolved_end.try_into().unwrap()), want_tag ^ 0xFFFF);
@@ -4022,9 +4188,9 @@ mod tests {
 
         // Construct a lightweight metadata-only pool at the 62-bit boundary (`slab = 1` and `slab = 2`).
         let boundary_slots = vec![
-            (0usize, max_valid_within),                  // slab 0, highest valid 62-bit offset `(1<<62) - 2 MiB`
-            (1usize, max_valid_within),                  // slab 1, highest valid 62-bit offset
-            (2usize, overflow_within as usize),          // slab 2, `off == 1<<62` -> MUST refuse `Overflow`!
+            (0usize, max_valid_within),         // slab 0, highest valid 62-bit offset `(1<<62) - 2 MiB`
+            (1usize, max_valid_within),         // slab 1, highest valid 62-bit offset
+            (2usize, overflow_within as usize), // slab 2, `off == 1<<62` -> MUST refuse `Overflow`!
         ];
         for (slab_i, within_i) in boundary_slots {
             // Shift `slots` sparse window by testing a 1-slot custom `BlockPool` via `slots_per_slab`?
@@ -4091,11 +4257,8 @@ mod tests {
             let pos = (WINDOW - 1) + offset;
             let win_blks = span_window_blocks(pos, 512).unwrap();
             let pinned = tbl.pinned_span_entries(pos, 512).unwrap();
-            let table_win: Vec<u32> = pinned
-                .iter()
-                .filter(|(k, _, _)| *k == BlockKind::Window)
-                .map(|(_, bi, _)| bi.get())
-                .collect();
+            let table_win: Vec<u32> =
+                pinned.iter().filter(|(k, _, _)| *k == BlockKind::Window).map(|(_, bi, _)| bi.get()).collect();
             let direct_win: Vec<u32> = win_blks.iter().map(|bi| bi.get()).collect();
             assert_eq!(table_win, direct_win);
             assert!(table_win.len() <= 25, "alignment {offset} exceeded 25 window blocks");
@@ -4160,9 +4323,8 @@ mod tests {
                             assert_eq!(last.visits[r], want_visits);
                             let sp_a = first / 4;
                             let sp_b = (len - 1) / 4;
-                            let want_partials: Vec<_> = (sp_a..=sp_b)
-                                .map(|s| (s, ((s + 1) * 4).min(len) - 1))
-                                .collect();
+                            let want_partials: Vec<_> =
+                                (sp_a..=sp_b).map(|s| (s, ((s + 1) * 4).min(len) - 1)).collect();
                             assert_eq!(last.partials[r], want_partials);
                         }
                     }
@@ -4631,7 +4793,11 @@ mod tests {
                 let off = key_row(0, BlockKind::Full, 2, 3, Kv::Key, 5, t).unwrap() as usize;
                 for d in 0..HD {
                     let val = if has_needle && (40..48).contains(&t) {
-                        if (d * 3 + 1) % 2 == 0 { 2.75f32 } else { -2.75f32 }
+                        if (d * 3 + 1) % 2 == 0 {
+                            2.75f32
+                        } else {
+                            -2.75f32
+                        }
                     } else if (d / 8) % 2 == 0 {
                         0.3f32
                     } else {
@@ -4770,10 +4936,7 @@ mod tests {
 
         // 4. `sparse_sketch_byte_offset`: `pool_index * FULL_SKETCH_BYTES` at `(0, 0)` and pairwise disjoint 272 B slices.
         for pool_idx in 0..4u32 {
-            assert_eq!(
-                sparse_sketch_byte_offset(pool_idx, 0, 0).unwrap(),
-                (pool_idx as usize) * FULL_SKETCH_BYTES
-            );
+            assert_eq!(sparse_sketch_byte_offset(pool_idx, 0, 0).unwrap(), (pool_idx as usize) * FULL_SKETCH_BYTES);
         }
         assert_eq!(sparse_sketch_byte_offset(0, 8, 0), Err(BlockError::OutOfRange));
         assert_eq!(sparse_sketch_byte_offset(0, 0, 8), Err(BlockError::OutOfRange));

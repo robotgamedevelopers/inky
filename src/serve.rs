@@ -560,14 +560,9 @@ impl Active {
         let ban = self.think.ban_token(sp);
         let sampled = if let Some(grammar) = &self.tool_grammar {
             if grammar.is_in_json() {
-                self.sampler.sample_next_filtered_from_topk(
-                    &top,
-                    eng.n_vocab,
-                    bad,
-                    ban,
-                    softcap,
-                    |id| grammar.allows_token(id, vocab, sp.end),
-                )?
+                self.sampler.sample_next_filtered_from_topk(&top, eng.n_vocab, bad, ban, softcap, |id| {
+                    grammar.allows_token(id, vocab, sp.end)
+                })?
             } else {
                 self.sampler.sample_next_from_topk(&top, eng.n_vocab, bad, ban, softcap)?
             }
@@ -1806,8 +1801,8 @@ fn scheduler(
                 let a = l.job.as_ref()?;
                 // Exclude stitched (`stitched_approx`) lanes from singleflight election so exact requests
                 // never wait for a stitched lane that will not publish `RetainedStart` checkpoints.
-                (a.gen == 0 && a.n_past < a.pf_end && a.stitch_plans.is_empty() && !l.blocks.stitched_approx)
-                    .then_some(InflightPrefillLane {
+                (a.gen == 0 && a.n_past < a.pf_end && a.stitch_plans.is_empty() && !l.blocks.stitched_approx).then_some(
+                    InflightPrefillLane {
                         lane: i,
                         namespace: a.job.cache_namespace,
                         toks: &a.job.toks,
@@ -1816,7 +1811,8 @@ fn scheduler(
                         pf_end: a.pf_end,
                         runnable: runnable(i, a, &planner, &cache),
                         eligible_follower: a.n_past == a.cached && l.blocks.written == a.n_past,
-                    })
+                    },
+                )
             })
             .collect();
         let leaders = find_prefill_leaders(&prefill_cands);
@@ -2327,9 +2323,8 @@ fn scheduler(
                                                     let t_rows: Vec<Vec<f32>> =
                                                         (0..=k).map(|r| eng.span_logits(base + r).to_vec()).collect();
                                                     let nv = eng.n_vocab;
-                                                    let d_refs: Vec<&[f32]> = (0..k)
-                                                        .map(|d| &prop.logits[d * nv..(d + 1) * nv])
-                                                        .collect();
+                                                    let d_refs: Vec<&[f32]> =
+                                                        (0..k).map(|d| &prop.logits[d * nv..(d + 1) * nv]).collect();
                                                     let finite_ok = t_rows
                                                         .iter()
                                                         .all(|row| row.iter().all(|x| x.is_finite()))
@@ -2533,9 +2528,9 @@ fn scheduler(
                             !need_dec.contains(&j)
                                 && (planner.state(j) == crate::scheduler::LaneState::Restoring
                                     || cache.has_pending_ikv_stage(j)
-                                    || l.job
-                                        .as_ref()
-                                        .is_some_and(|a| runnable(j, a, &planner, &cache) && !deferred_by_singleflight[j]))
+                                    || l.job.as_ref().is_some_and(|a| {
+                                        runnable(j, a, &planner, &cache) && !deferred_by_singleflight[j]
+                                    }))
                         });
                         let (to_defer, to_fail) =
                             partition_pool_exhausted(exhausted, !live_dec.is_empty(), other_progressing_exists);
@@ -4211,8 +4206,7 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         obj.insert("dspark_draft_acceptance_rate".into(), json!(accept_rate));
     }
     if let Some((topk, anchors)) = cx.sparse_topk_cfg {
-        let passthrough_tokens =
-            (anchors + crate::engine::SPARSE_RECENT_BLOCKS + topk) * crate::blocks::BLOCK;
+        let passthrough_tokens = (anchors + crate::engine::SPARSE_RECENT_BLOCKS + topk) * crate::blocks::BLOCK;
         obj.insert("sparse_topk_enabled".into(), json!(true));
         obj.insert("sparse_topk_blocks".into(), json!(topk));
         obj.insert("sparse_anchor_blocks".into(), json!(anchors));
@@ -4377,7 +4371,8 @@ impl TurnDelivery {
 
 fn add_replay_timings(enabled: bool, usage: &mut Value, timing: &TimingSnapshot, hidden: bool) {
     if enabled {
-        usage["inky_replay"] = json!({"queue_ms": timing.queue_ms, "prefill_ms": timing.prefill_ms, "cache_visible": !hidden});
+        usage["inky_replay"] =
+            json!({"queue_ms": timing.queue_ms, "prefill_ms": timing.prefill_ms, "cache_visible": !hidden});
     }
 }
 
@@ -5637,7 +5632,8 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
     if o.kv8 && o.kv4 {
         return Err((2, "--kv4 cannot be combined with --kv8".into()));
     }
-    let kv_mode = crate::blocks::KvMode::from_flags(o.kv8, o.kv4).map_err(|_| (2, "--kv4 cannot be combined with --kv8".into()))?;
+    let kv_mode = crate::blocks::KvMode::from_flags(o.kv8, o.kv4)
+        .map_err(|_| (2, "--kv4 cannot be combined with --kv8".into()))?;
     if let Some(topk) = o.sparse_topk {
         if !(crate::engine::SPARSE_MIN_TOPK..=crate::engine::SPARSE_MAX_TOPK).contains(&topk) {
             return Err((
@@ -5661,7 +5657,10 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
         return Err((2, "--sparse-min-ctx requires --sparse-topk".into()));
     }
     if o.sparse_anchors > crate::engine::SPARSE_MAX_ANCHORS {
-        return Err((2, format!("--sparse-anchors must be between 0 and {} blocks", crate::engine::SPARSE_MAX_ANCHORS)));
+        return Err((
+            2,
+            format!("--sparse-anchors must be between 0 and {} blocks", crate::engine::SPARSE_MAX_ANCHORS),
+        ));
     }
     if o.sparse_min_ctx > crate::MAX_CONTEXT {
         return Err((2, format!("--sparse-min-ctx must be between 0 and {} tokens", crate::MAX_CONTEXT)));
@@ -5715,10 +5714,8 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
     };
     let ikv_catalog = if o.kv_stitch {
         if let Some(ikv_dir) = &o.ikv_dir {
-            let hmac_key = o
-                .ikv_hmac_key
-                .as_ref()
-                .ok_or_else(|| (2, "--ikv-dir requires --ikv-key-env <NAME>".to_string()))?;
+            let hmac_key =
+                o.ikv_hmac_key.as_ref().ok_or_else(|| (2, "--ikv-dir requires --ikv-key-env <NAME>".to_string()))?;
             let model_fp = prepared.g.fingerprint_u64();
             let expected_vocab = prepared.n_vocab as u32;
             let effective_no_mpp =
@@ -5808,12 +5805,12 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     });
     let PreModeServe { chunk, prepared, tk, sp, mut spill_store, ikv_catalog, listeners } =
         match validate_serve_pre_mode(&o) {
-        Ok(ok) => ok,
-        Err((code, msg)) => {
-            eprintln!("{msg}");
-            std::process::exit(code);
-        }
-    };
+            Ok(ok) => ok,
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                std::process::exit(code);
+            }
+        };
     let max_conns = crate::memd::raise_and_clamp_max_conns(MAX_CONNS, 64);
     let _mode_guard = enter_mode();
     let kv_mode = crate::blocks::KvMode::from_flags(o.kv8, o.kv4).expect("validated serve KV mode");
@@ -5947,13 +5944,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         None => None,
     };
     let nonce = startup_nonce();
-    let default_fleet_ns = derive_cache_namespace(
-        cache_ns_salt.as_deref().unwrap_or(&nonce),
-        false,
-        0,
-        o.key.as_deref(),
-        None,
-    );
+    let default_fleet_ns =
+        derive_cache_namespace(cache_ns_salt.as_deref().unwrap_or(&nonce), false, 0, o.key.as_deref(), None);
     let mut cache = match spill_store {
         Some(store) => ServeBlockCache::with_spill_compat_sparse(
             store,
@@ -6067,11 +6059,15 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     {
         let mode = eng.kv_mode();
         let kvb = mode.kvb_tag();
-        let win_gib = gib((pool_win_slots as u64)
-            .saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Window)));
-        let full_gib = gib((pool_full_slots as u64)
-            .saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Full)));
-        let mode_label = if eng.kv4 { ", --kv4" } else if eng.kv8 { ", --kv8" } else { "" };
+        let win_gib = gib((pool_win_slots as u64).saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Window)));
+        let full_gib = gib((pool_full_slots as u64).saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Full)));
+        let mode_label = if eng.kv4 {
+            ", --kv4"
+        } else if eng.kv8 {
+            ", --kv8"
+        } else {
+            ""
+        };
         eprintln!("[serve] Layer 3 paged KV pool (kvb={kvb}{mode_label}): {pool_win_slots} window slots ({win_gib:.2} GiB) + {pool_full_slots} full slots ({full_gib:.2} GiB)");
     }
     if o.loopcd_omega > 0.0 {
@@ -7728,7 +7724,7 @@ mod tests {
                 kv4: false,
                 seq: Default::default(),
                 nonce: "test".into(),
-            cache_ns_salt: None,
+                cache_ns_salt: None,
                 key: None,
                 ctx: 64,
                 admission: AdmissionGate::new(4, 0, Duration::from_millis(20)),
@@ -7839,7 +7835,7 @@ mod tests {
                 kv4: false,
                 seq: Default::default(),
                 nonce: "test".into(),
-            cache_ns_salt: None,
+                cache_ns_salt: None,
                 key: None,
                 ctx: 64,
                 admission: AdmissionGate::new(4, 0, Duration::from_millis(20)),
@@ -8191,7 +8187,7 @@ mod tests {
                     kv4: false,
                     seq: Default::default(),
                     nonce: "test".into(),
-            cache_ns_salt: None,
+                    cache_ns_salt: None,
                     key: None,
                     ctx: 64,
                     admission: AdmissionGate::new(4, 0, Duration::from_millis(20)),
@@ -8816,8 +8812,7 @@ mod tests {
         assert!(stt_unauth.get("stitch_hits").is_none());
         assert!(stt_unauth.get("stitched_tokens_total").is_none());
         // Authenticated `--key-env` operator `/health` exposes dynamic stitch counters:
-        let stt_authed: Value =
-            serde_json::from_str(&health_response_with_auth(&cx, Instant::now(), true).1).unwrap();
+        let stt_authed: Value = serde_json::from_str(&health_response_with_auth(&cx, Instant::now(), true).1).unwrap();
         assert_eq!(stt_authed["kv_stitch"], true);
         assert_eq!(stt_authed["ikv_cartridges_loaded"], 3);
         assert_eq!(stt_authed["ikv_quarantined"], 1);
@@ -9103,7 +9098,10 @@ mod tests {
         let entries = crate::record::parse_jsonl(&content).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].request["inky_link"]["id"], "first");
-        assert_eq!(entries[1].request["inky_link"], json!({"trajectory":"opaque1","id":"second","parent":"first","request_ms":1300,"tool_start_ms":1100,"tool_return_ms":1280}));
+        assert_eq!(
+            entries[1].request["inky_link"],
+            json!({"trajectory":"opaque1","id":"second","parent":"first","request_ms":1300,"tool_start_ms":1100,"tool_return_ms":1280})
+        );
         assert_eq!(entries[0].card_id, "card-multi-7");
         assert_eq!(entries[0].turn_index, 0);
         assert_eq!(entries[1].card_id, "card-multi-7");
@@ -12053,11 +12051,8 @@ mod tests {
         assert!(msg.contains("could not load"), "got: {msg}");
 
         // Reject --sparse-topk + --dspark and --sparse-anchors without --sparse-topk with exit code 2 before model load.
-        let mut bad_dspark = ServeOpts {
-            dspark: Some(std::path::PathBuf::from("mtp.gguf")),
-            sparse_topk: Some(128),
-            ..opts.clone()
-        };
+        let mut bad_dspark =
+            ServeOpts { dspark: Some(std::path::PathBuf::from("mtp.gguf")), sparse_topk: Some(128), ..opts.clone() };
         let (code, msg) = validate_serve_pre_mode(&bad_dspark).err().unwrap();
         assert_eq!(code, 2);
         assert!(msg.contains("--sparse-topk cannot be combined with --dspark"), "got: {msg}");
@@ -12076,12 +12071,8 @@ mod tests {
         assert!(msg.contains("--sparse-min-ctx requires --sparse-topk"), "got: {msg}");
 
         // 1. --ikv-dir without --ikv-key-env MUST fail closed with exit code 2 before loading weights!
-        let unkeyed_ikv_opts = ServeOpts {
-            kv_stitch: true,
-            ikv_dir: Some(g_dir.clone()),
-            ikv_hmac_key: None,
-            ..opts.clone()
-        };
+        let unkeyed_ikv_opts =
+            ServeOpts { kv_stitch: true, ikv_dir: Some(g_dir.clone()), ikv_hmac_key: None, ..opts.clone() };
         let (uk_code, uk_msg) = validate_serve_pre_mode(&unkeyed_ikv_opts).err().expect("unkeyed --ikv-dir must fail");
         assert_eq!(uk_code, 2);
         assert!(uk_msg.contains("--ikv-key-env"), "got: {uk_msg}");
@@ -12110,7 +12101,10 @@ mod tests {
         };
         let (skip_code, skip_msg) =
             validate_serve_pre_mode(&stitch_off_ikv_opts).err().expect("reaches model load, skipping --ikv-dir");
-        assert_eq!(skip_code, 1, "expected model load code 1 (skipping missing --ikv-dir), got {skip_code}: {skip_msg}");
+        assert_eq!(
+            skip_code, 1,
+            "expected model load code 1 (skipping missing --ikv-dir), got {skip_code}: {skip_msg}"
+        );
 
         // Multi-address bind binds every unique resolved address and fails cleanly if any address is occupied.
         let v4: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -12748,10 +12742,8 @@ mod tests {
                     (parsed.text, parsed.thinking, prompt_n, comp_n, cached_n)
                 };
 
-                let (c1, rsn1, p1, g1, ch1) = run_req(
-                    1,
-                    json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": p1_long}]}),
-                );
+                let (c1, rsn1, p1, g1, ch1) =
+                    run_req(1, json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": p1_long}]}));
                 let (c2, rsn2, p2, g2, ch2) = run_req(
                     2,
                     json!({
@@ -12763,10 +12755,8 @@ mod tests {
                         ]
                     }),
                 );
-                let (c3, rsn3, p3, g3, ch3) = run_req(
-                    3,
-                    json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": p2_code}]}),
-                );
+                let (c3, rsn3, p3, g3, ch3) =
+                    run_req(3, json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": p2_code}]}));
                 drop(jtx);
 
                 let records = json!([
@@ -12883,7 +12873,11 @@ mod tests {
         )
         .unwrap();
 
-        let make_shifted_prompt = |seed_header: &str, question: &str, want_shift: isize, open_content: bool| -> Vec<u32> {
+        let make_shifted_prompt = |seed_header: &str,
+                                   question: &str,
+                                   want_shift: isize,
+                                   open_content: bool|
+         -> Vec<u32> {
             let mut pfx = seed_header.to_string();
             let ref_toks = render(
                 &tk,
@@ -12948,7 +12942,11 @@ mod tests {
             let sc = eng.softcap as f64;
             let cap = |x: f32| -> f64 {
                 let xf = x as f64;
-                if sc > 0.0 { sc * (xf / sc).tanh() } else { xf }
+                if sc > 0.0 {
+                    sc * (xf / sc).tanh()
+                } else {
+                    xf
+                }
             };
             let lse = |v: &[f32]| -> f64 {
                 let m = v.iter().map(|&x| cap(x)).fold(f64::NEG_INFINITY, f64::max);
@@ -12980,7 +12978,11 @@ mod tests {
         };
 
         // Run an completely isolated trajectory (`prefill` + `n_decode` greedy steps) with fresh BlockPools + ServeBlockCache!
-        let run_isolated_trajectory = |prompt_toks: &[u32], use_ikv: bool, forced_toks: Option<&[u32]>, n_decode: usize| -> (Vec<Vec<f32>>, Vec<u32>, f64, u64) {
+        let run_isolated_trajectory = |prompt_toks: &[u32],
+                                       use_ikv: bool,
+                                       forced_toks: Option<&[u32]>,
+                                       n_decode: usize|
+         -> (Vec<Vec<f32>>, Vec<u32>, f64, u64) {
             eng.try_init_serve_block_pools(10 << 30, 2).unwrap();
             let mut cache = ServeBlockCache::new();
             if use_ikv {

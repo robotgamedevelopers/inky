@@ -168,8 +168,7 @@ pub const SPARSE_DEFAULT_MIN_CTX: usize = 65_536;
 /// Process-wide default for `Engine::load`: opt-in `WHT-2bit-sketch` Top-K `Full` block count (`0` = disabled).
 pub static SPARSE_TOPK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Process-wide default for `Engine::load`: pinned prefix `Full` block count when `--sparse-topk` is active.
-pub static SPARSE_ANCHORS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(SPARSE_DEFAULT_ANCHORS);
+pub static SPARSE_ANCHORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(SPARSE_DEFAULT_ANCHORS);
 /// Process-wide default for `Engine::load`: minimum context position (`pos + 1 > min_ctx`) before `--sparse-topk` activates (`0` = immediate).
 pub static SPARSE_MIN_CTX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// initial capacity (positions) of the K/V buffers; they grow with the context
@@ -179,10 +178,7 @@ pub const NTC: usize = 2;
 const MOE_CLS: [(&str, usize, usize); NTC] = [("k_moe_sg8", 128, 256), ("k_moe_sg4", 64, 128)];
 /// Software-pipelined single-read SLC-localized MoE decode classes: `(kernel, max_tokens, threads_per_tg)`.
 pub const NTC_DEC: usize = 2;
-const MOE_DEC_CLS: [(&str, usize, usize); NTC_DEC] = [
-    ("k_moe_dec_sg8", 128, 256),
-    ("k_moe_dec_sg4", 64, 128),
-];
+const MOE_DEC_CLS: [(&str, usize, usize); NTC_DEC] = [("k_moe_dec_sg8", 128, 256), ("k_moe_dec_sg4", 64, 128)];
 pub const MAX_SPLIT: usize = 256;
 /// Maximum decode lanes grouped onto one shared-KV tile read in `k_attn_grp_dec`.
 pub const DEC_GRP_MAX: usize = 8;
@@ -238,19 +234,80 @@ const C_LMHEAD: u32 = 13;
 const C_ARGMAX: u32 = 14;
 
 pub const KERNELS_NON_MPP: &[&str] = &[
-    "k_embed", "k_embed_dec", "k_mix", "k_mv", "k_mvb", "k_epi", "k_ctrl_apply",
-    "k_attn", "k_kvprep_dec", "k_attn_dec_solo", "k_attn_grp_dec", "k_attn_combine", "k_attn_combine_dec",
-    "k_attn_fixed_b", "k_attn_fixed_b_blk", "k_attn_fixed_combine",
-    "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2", "k_gumbel", "k_topk_cand1", "k_topk_cand2", "k_loopcd_blend", "k_dspark_reject", "k_topk",
-    "k_gemm", "k_moe_gemm", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b",
-    "k_postconv_state_dec", "k_state_upd", "k_state_keep", "k_kvprep_b", "k_kvprep_b_blk",
-    "k_attn_b", "k_attn_b_blk", "k_ctrl_apply_b", "k_tohalf", "k_kvcopy", "k_devcopy", "k_zero",
-    "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1",
-    "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3",
-    "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4",
-    "k_mix_b_id", "k_touch",
-    "k_build_full_sketch_blk", "k_build_full_sketch_slots", "k_update_full_sketch_dec",
-    "k_build_full_sketch_l2", "k_kvprep_l2_dec", "k_score_full_sketch_dec", "k_score_full_sketch_dec_1k", "k_attn_sparse_dec",
+    "k_embed",
+    "k_embed_dec",
+    "k_mix",
+    "k_mv",
+    "k_mvb",
+    "k_epi",
+    "k_ctrl_apply",
+    "k_attn",
+    "k_kvprep_dec",
+    "k_attn_dec_solo",
+    "k_attn_grp_dec",
+    "k_attn_combine",
+    "k_attn_combine_dec",
+    "k_attn_fixed_b",
+    "k_attn_fixed_bt4",
+    "k_attn_fixed_bt8",
+    "k_attn_fixed_b_blk",
+    "k_attn_fixed_combine",
+    "k_moe_gu",
+    "k_moe_down",
+    "k_argmax1",
+    "k_argmax2",
+    "k_gumbel",
+    "k_topk_cand1",
+    "k_topk_cand2",
+    "k_loopcd_blend",
+    "k_dspark_reject",
+    "k_topk",
+    "k_gemm",
+    "k_moe_gemm",
+    "k_topk_b",
+    "k_moe_route",
+    "k_moe_comb_b",
+    "k_postconv_b",
+    "k_postconv_state_dec",
+    "k_state_upd",
+    "k_state_keep",
+    "k_kvprep_b",
+    "k_kvprep_b_blk",
+    "k_attn_b",
+    "k_attn_b_blk",
+    "k_ctrl_apply_b",
+    "k_tohalf",
+    "k_kvcopy",
+    "k_devcopy",
+    "k_zero",
+    "k_mix_b_1_1",
+    "k_mix_b_2_1",
+    "k_mix_b_3_1",
+    "k_mix_b_4_1",
+    "k_mix_b_5_1",
+    "k_mix_b_6_1",
+    "k_mix_b_1_3",
+    "k_mix_b_2_3",
+    "k_mix_b_3_3",
+    "k_mix_b_4_3",
+    "k_mix_b_5_3",
+    "k_mix_b_6_3",
+    "k_mix_b_1_4",
+    "k_mix_b_2_4",
+    "k_mix_b_3_4",
+    "k_mix_b_4_4",
+    "k_mix_b_5_4",
+    "k_mix_b_6_4",
+    "k_mix_b_id",
+    "k_touch",
+    "k_build_full_sketch_blk",
+    "k_build_full_sketch_slots",
+    "k_update_full_sketch_dec",
+    "k_build_full_sketch_l2",
+    "k_kvprep_l2_dec",
+    "k_score_full_sketch_dec",
+    "k_score_full_sketch_dec_1k",
+    "k_attn_sparse_dec",
 ];
 
 pub const KERNELS: &[&str] = &[
@@ -268,6 +325,8 @@ pub const KERNELS: &[&str] = &[
     "k_attn_combine",
     "k_attn_combine_dec",
     "k_attn_fixed_b",
+    "k_attn_fixed_bt4",
+    "k_attn_fixed_bt8",
     "k_attn_fixed_b_blk",
     "k_attn_fixed_combine",
     "k_moe_gu",
@@ -1193,11 +1252,8 @@ impl BArena {
     /// offsets for a batch of up to `t` tokens. `lean`: the fp16 path, which never touches the f32 intermediates of the
     /// fallback kernels and keeps q / gate / the per-assignment outputs as half.
     fn new(start: u32, t: usize, lean: bool, kvb: usize, vocab_pad: usize, max_ctx: usize) -> BArena {
-        let kv_row_bytes = if kvb == crate::blocks::KVB_KV4 as usize {
-            crate::blocks::KV4_ROW_BYTES as usize
-        } else {
-            HD * kvb
-        };
+        let kv_row_bytes =
+            if kvb == crate::blocks::KVB_KV4 as usize { crate::blocks::KV4_ROW_BYTES as usize } else { HD * kvb };
         let mut o = start;
         let mut take_aligned = |n: usize, align: u32| {
             o = o.div_ceil(align) * align;
@@ -1326,7 +1382,11 @@ fn chunk_statuses(
     let n = chunks.len();
     for (i, (status, err)) in chunks.enumerate() {
         if status != objc2_metal::MTLCommandBufferStatus::Completed {
-            return Err(format!("decode chunk {} of {n} did not complete ({status:?}): {}", i + 1, err.unwrap_or_default()));
+            return Err(format!(
+                "decode chunk {} of {n} did not complete ({status:?}): {}",
+                i + 1,
+                err.unwrap_or_default()
+            ));
         }
     }
     Ok(())
@@ -2039,8 +2099,9 @@ pub(crate) fn snapshot_paged_kv_pos(
         let slot_slice = pools.of(kind).slot_bytes(entry.slot()).expect("paged slot bytes");
         for plane in [crate::blocks::Kv::Key, crate::blocks::Kv::Value] {
             for h in 0..NKV as u32 {
-                let off = crate::blocks::metal_in_slot_byte_offset_mode(kind, mode, pass_idx as u32, plane, h, pos as u32)
-                    .expect("in-slot offset") as usize;
+                let off =
+                    crate::blocks::metal_in_slot_byte_offset_mode(kind, mode, pass_idx as u32, plane, h, pos as u32)
+                        .expect("in-slot offset") as usize;
                 rows.extend_from_slice(&slot_slice[off..off + row]);
             }
         }
@@ -2070,8 +2131,9 @@ pub(crate) fn restore_paged_kv_pos(
         let slot_slice = pools.of_mut(kind).slot_bytes_mut(entry.slot()).expect("paged slot bytes mut");
         for plane in [crate::blocks::Kv::Key, crate::blocks::Kv::Value] {
             for h in 0..NKV as u32 {
-                let off = crate::blocks::metal_in_slot_byte_offset_mode(kind, mode, pass_idx as u32, plane, h, pos as u32)
-                    .expect("in-slot offset") as usize;
+                let off =
+                    crate::blocks::metal_in_slot_byte_offset_mode(kind, mode, pass_idx as u32, plane, h, pos as u32)
+                        .expect("in-slot offset") as usize;
                 slot_slice[off..off + row].copy_from_slice(&undo.rows[at..at + row]);
                 at += row;
             }
@@ -2174,7 +2236,10 @@ impl Lane {
         let cap0 = KV_CAP0.min(eng.max_ctx);
         let gpu = &eng.gpu;
         let tier = if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
-            assert!(!eng.kv8 && !eng.kv4, "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8 or --kv4");
+            assert!(
+                !eng.kv8 && !eng.kv4,
+                "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8 or --kv4"
+            );
             let dir = std::env::var_os("INK_TIER_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
             let file = open_exclusive_kv_tier_file(&dir).expect("create exclusive K/V file");
             Some(Tier {
@@ -2379,8 +2444,8 @@ impl Engine {
         n_pos: usize,
     ) -> (usize, usize, usize, u16) {
         use crate::blocks::{
-            f16_bits_to_f32, kv4_pack_row_cpu, kv4_rademacher, metal_in_slot_byte_offset_mode,
-            wht128_cpu, BlockIndex, BlockKind, BlockPools, BlockTable, Kv, KvMode, KV4_ROW_BYTES,
+            f16_bits_to_f32, kv4_pack_row_cpu, kv4_rademacher, metal_in_slot_byte_offset_mode, wht128_cpu, BlockIndex,
+            BlockKind, BlockPools, BlockTable, Kv, KvMode, KV4_ROW_BYTES,
         };
         use objc2_foundation::NSString;
         use objc2_metal::{MTLCompileOptions, MTLLanguageVersion, MTLLibrary, MTLMathMode};
@@ -2436,10 +2501,18 @@ impl Engine {
             let fg = pools.full.record(fs).unwrap().generation();
             tbl.fill(&mut pools.full, BlockIndex::new(0), fs, fg).unwrap();
         }
-        let bt_blk_win = pools_blk.window.gpu_table_entry(tbl_blk.get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap()).unwrap();
-        let bt_blk_full = pools_blk.full.gpu_table_entry(tbl_blk.get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap()).unwrap();
-        let bt_dec_win = pools_dec.window.gpu_table_entry(tbl_dec.get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap()).unwrap();
-        let bt_dec_full = pools_dec.full.gpu_table_entry(tbl_dec.get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap()).unwrap();
+        let bt_blk_win = pools_blk
+            .window
+            .gpu_table_entry(tbl_blk.get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap())
+            .unwrap();
+        let bt_blk_full =
+            pools_blk.full.gpu_table_entry(tbl_blk.get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap()).unwrap();
+        let bt_dec_win = pools_dec
+            .window
+            .gpu_table_entry(tbl_dec.get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap())
+            .unwrap();
+        let bt_dec_full =
+            pools_dec.full.gpu_table_entry(tbl_dec.get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap()).unwrap();
         let mut bt_words = [u64::MAX; 64];
         bt_words[0] = bt_blk_full;
         bt_words[16] = bt_blk_win;
@@ -2734,12 +2807,8 @@ impl Engine {
             let dec_slot = tbl_dec.get(kind, BlockIndex::new(0)).unwrap().unwrap().slot();
             let blk_bytes = pools_blk.of(kind).slot_bytes(blk_slot).unwrap();
             let dec_bytes = pools_dec.of(kind).slot_bytes(dec_slot).unwrap();
-            let contig_bytes = unsafe {
-                std::slice::from_raw_parts(
-                    contig_kv.contents().as_ptr() as *const u8,
-                    contig_kv.length(),
-                )
-            };
+            let contig_bytes =
+                unsafe { std::slice::from_raw_parts(contig_kv.contents().as_ptr() as *const u8, contig_kv.length()) };
 
             for pos in 0..n_pos {
                 for (plane_idx, plane) in [Kv::Key, Kv::Value].into_iter().enumerate() {
@@ -2880,9 +2949,7 @@ impl Engine {
                         let idx = if is_swa { pos % cap } else { pos };
                         let r_off = k_plane_off + (g * cap + idx) * row_b;
                         let row_slice = unsafe { std::slice::from_raw_parts(base_ptr.add(r_off), row_b) };
-                        let sc = crate::blocks::f16_bits_to_f32(
-                            u16::from_le_bytes([row_slice[64], row_slice[65]]),
-                        );
+                        let sc = crate::blocks::f16_bits_to_f32(u16::from_le_bytes([row_slice[64], row_slice[65]]));
                         if sc.is_finite() && sc > 0.0 {
                             for j in 0..64 {
                                 let b = row_slice[j];
@@ -3042,11 +3109,7 @@ impl Engine {
             assert_eq!(rows, db.borrow().length() / (dc * row));
             for r in 0..rows {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        sp.add(r * sc * row),
-                        dp.add(r * dc * row),
-                        nk * row,
-                    );
+                    std::ptr::copy_nonoverlapping(sp.add(r * sc * row), dp.add(r * dc * row), nk * row);
                 }
             }
         }
@@ -3149,7 +3212,8 @@ impl Engine {
     ) -> u64 {
         let n = lanes.max(1);
         let dbatch_bytes =
-            n.saturating_mul(arena_floats).saturating_add(decode_batch_extra_floats(n, max_ctx)).saturating_mul(4) as u64;
+            n.saturating_mul(arena_floats).saturating_add(decode_batch_extra_floats(n, max_ctx)).saturating_mul(4)
+                as u64;
         let blocks = max_ctx.div_ceil(crate::blocks::BLOCK).max(1);
         let slab_cs = (n as u64).saturating_mul(Self::cs_image_bytes() as u64);
         let slab_bt = (n as u64).saturating_mul(blocks as u64).saturating_mul(16);
@@ -3437,13 +3501,8 @@ impl Engine {
             self.kv_window_pct,
             sparse_enabled,
         )?;
-        let pools = crate::blocks::BlockPools::gpu_mode_with_sketches(
-            &self.gpu.dev,
-            n_window,
-            n_full,
-            mode,
-            sparse_enabled,
-        );
+        let pools =
+            crate::blocks::BlockPools::gpu_mode_with_sketches(&self.gpu.dev, n_window, n_full, mode, sparse_enabled);
         *self.block_pool.borrow_mut() = pools;
         Ok((n_window, n_full))
     }
@@ -3516,10 +3575,7 @@ impl Engine {
     pub fn set_full_attn_budget(&self, budget: Option<usize>) {
         if let Some(b) = budget {
             assert!(b >= FULL_ATTN_MIN_BUDGET, "full_attn_budget must be >= {FULL_ATTN_MIN_BUDGET}");
-            assert!(
-                self.sparse_topk.get().is_none(),
-                "--full-attn-budget cannot be combined with --sparse-topk"
-            );
+            assert!(self.sparse_topk.get().is_none(), "--full-attn-budget cannot be combined with --sparse-topk");
         }
         self.full_attn_budget.set(budget);
     }
@@ -3580,15 +3636,8 @@ impl Engine {
                 (SPARSE_MIN_TOPK..=SPARSE_MAX_TOPK).contains(&k),
                 "sparse_topk must be in {SPARSE_MIN_TOPK}..={SPARSE_MAX_TOPK}"
             );
-            assert!(
-                self.full_attn_budget.get().is_none(),
-                "--sparse-topk cannot be combined with --full-attn-budget"
-            );
-            self.block_pool
-                .borrow_mut()
-                .full
-                .enable_sketches()
-                .expect("enable Layer 3 Full pool sketches");
+            assert!(self.full_attn_budget.get().is_none(), "--sparse-topk cannot be combined with --full-attn-budget");
+            self.block_pool.borrow_mut().full.enable_sketches().expect("enable Layer 3 Full pool sketches");
         }
         self.sparse_topk.set(topk);
     }
@@ -3598,10 +3647,7 @@ impl Engine {
     }
     /// Configure pinned prefix `Full` block count when `sparse_topk` is active (`0..=4095`).
     pub fn set_sparse_anchors(&self, anchors: usize) {
-        assert!(
-            anchors <= SPARSE_MAX_ANCHORS,
-            "sparse_anchors must be <= {SPARSE_MAX_ANCHORS}"
-        );
+        assert!(anchors <= SPARSE_MAX_ANCHORS, "sparse_anchors must be <= {SPARSE_MAX_ANCHORS}");
         self.sparse_anchors.set(anchors);
     }
     /// Current pinned prefix `Full` block count when `sparse_topk` is active.
@@ -3766,7 +3812,9 @@ impl Engine {
         let buf = borrow.as_ref().expect("last_sparse_selected_blocks: sparse_buf not allocated");
         let start = sel_u32_base + pass_idx * pass_sel_stride + sel_out_base + kv_head * total_sel_blks;
         assert!((start + total_sel_blks) * 4 <= buf.length(), "sparse selected-block slice out of bounds");
-        unsafe { std::slice::from_raw_parts((buf.contents().as_ptr() as *const u32).add(start), total_sel_blks).to_vec() }
+        unsafe {
+            std::slice::from_raw_parts((buf.contents().as_ptr() as *const u32).add(start), total_sel_blks).to_vec()
+        }
     }
     fn ensure_sparse_buf(&self, need_u32: usize) -> Buf {
         let need_bytes = need_u32.max(64).div_ceil(64) * 256;
@@ -3802,13 +3850,7 @@ impl Engine {
         }
         sk.as_ref().unwrap().clone()
     }
-    fn catch_up_l2_sketch(
-        &self,
-        e: &Enc,
-        lane: &Lane,
-        pos: usize,
-        staged_l2: &mut Vec<L2SketchUpd>,
-    ) -> (Buf, u8) {
+    fn catch_up_l2_sketch(&self, e: &Enc, lane: &Lane, pos: usize, staged_l2: &mut Vec<L2SketchUpd>) -> (Buf, u8) {
         let total_blks = (pos / crate::blocks::BLOCK) + 1;
         let cur_blk = pos / crate::blocks::BLOCK;
         let sk_buf = self.ensure_l2_sketch_buf(lane, total_blks);
@@ -4185,7 +4227,14 @@ impl Engine {
         if t <= self.ba.get().cap {
             return;
         }
-        let nb = BArena::new(self.ar.total, t, self.hgemm, self.kv_mode().kvb_tag() as usize, self.vocab_pad(), self.max_ctx);
+        let nb = BArena::new(
+            self.ar.total,
+            t,
+            self.hgemm,
+            self.kv_mode().kvb_tag() as usize,
+            self.vocab_pad(),
+            self.max_ctx,
+        );
         self.realloc_act(nb.end as usize * 4);
         self.ba.set(nb);
     }
@@ -4467,18 +4516,35 @@ impl Engine {
                 moe(e, &l.gu, true);
                 moe(e, &l.dn, false);
             });
-            for (off, n) in [(b.k, t * l.wk.rows as usize), (b.v, t * l.wv.rows as usize), (b.wo_y, t * E), (b.acth, 8 * t * FF / 2), (b.yd, 8 * t * E / 2)] {
+            for (off, n) in [
+                (b.k, t * l.wk.rows as usize),
+                (b.v, t * l.wv.rows as usize),
+                (b.wo_y, t * E),
+                (b.acth, 8 * t * FF / 2),
+                (b.yd, 8 * t * E / 2),
+            ] {
                 for x in self.borrow_act_slice::<u32>(off as usize, n, "kbench_dec").iter() {
                     h = (h ^ *x as u64).wrapping_mul(0x100000001b3);
                 }
             }
         }
-        let rate = |f: &dyn Fn(&Enc), bytes: usize| (1..8).map(|_| run(f)).fold(f64::MAX, f64::min).recip() * bytes as f64 / 1e9;
+        let rate = |f: &dyn Fn(&Enc), bytes: usize| {
+            (1..8).map(|_| run(f)).fold(f64::MAX, f64::min).recip() * bytes as f64 / 1e9
+        };
         let wb = |w: &QW| w.rows as usize * w.row_bytes as usize;
         let dense_b: usize = self.layers.iter().map(|l| wb(&l.wk) + wb(&l.wv) + wb(&l.wo)).sum();
-        let moe_b: usize = self.layers.iter().map(|l| 8 * (2 * FF * l.gu.row_bytes as usize + E * l.dn.row_bytes as usize)).sum();
+        let moe_b: usize =
+            self.layers.iter().map(|l| 8 * (2 * FF * l.gu.row_bytes as usize + E * l.dn.row_bytes as usize)).sum();
         let gd = rate(&|e| self.layers.iter().for_each(|l| dense(e, l)), dense_b);
-        let gm = rate(&|e| self.layers.iter().for_each(|l| { moe(e, &l.gu, true); moe(e, &l.dn, false) }), moe_b);
+        let gm = rate(
+            &|e| {
+                self.layers.iter().for_each(|l| {
+                    moe(e, &l.gu, true);
+                    moe(e, &l.dn, false)
+                })
+            },
+            moe_b,
+        );
         (gd, gm, h)
     }
 
@@ -5226,7 +5292,15 @@ impl Engine {
     /// jobs: (controller index c, loop weights, u_off, m_off, out_off, norm weight)
     /// fp16 path: the mix kernels already wrote [u^ | m^] as half into cath; `hout[i]` receives job i's output as half
     /// (`nof32[i]`: only as half)
-    fn ctrl_b(&self, e: &Enc, lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], t: usize, hout: &[(u32, bool)], dec: bool) {
+    fn ctrl_b(
+        &self,
+        e: &Enc,
+        lw: &LoopW,
+        jobs: &[(usize, u32, u32, u32, u32)],
+        t: usize,
+        hout: &[(u32, bool)],
+        dec: bool,
+    ) {
         let b = self.ba.get();
         let pb = |off: u32, rows: u32, k: u32, in_off: u32, in2: u32, out: u32| GSeg {
             w_lo: off,
@@ -6562,7 +6636,10 @@ impl Engine {
     /// [`Engine::finish_decode_chunks`], which fails the step if any chunk faulted. A LoopCD step, or
     /// `chunk_layers == 0`, encodes into `cb` as usual (the drain then has nothing to check).
     pub fn encode_decode_chunked(&self, cb: &CmdBuf, spans: &[Span], omegas: &[f32], chunk_layers: usize) {
-        assert!(self.early_cbs.borrow().is_empty(), "encode_decode_chunked: the previous chunked step was not finished");
+        assert!(
+            self.early_cbs.borrow().is_empty(),
+            "encode_decode_chunked: the previous chunked step was not finished"
+        );
         assert!(spans.iter().all(|s| s.t == 1));
         assert_eq!(omegas.len(), spans.len(), "encode_decode_chunked: one omega per span");
         self.encode_spans_x(cb, spans, true, None, false, true, None, Some(omegas), None, chunk_layers);
@@ -6903,12 +6980,19 @@ impl Engine {
                                     .copied()
                                     .unwrap_or_else(|| pools.full.slot_sketch_valid_len(slot).unwrap_or(0));
                                 let ib = sp.p0 & (crate::blocks::BLOCK - 1);
-                                let sb_start = ((ib / crate::blocks::WHT2_SUB_TOKS) * crate::blocks::WHT2_SUB_TOKS) as u8;
+                                let sb_start =
+                                    ((ib / crate::blocks::WHT2_SUB_TOKS) * crate::blocks::WHT2_SUB_TOKS) as u8;
                                 let next_valid = crate::blocks::advance_contiguous_sketch_valid_len(prev, ib);
                                 if next_valid > prev {
                                     let sk_epoch = pools.full.slot_sketch_epoch(slot).unwrap_or(0);
                                     staged_slot_valid.insert(slot.get(), next_valid);
-                                    paged_sketch_updates.push((slot, entry.generation(), sk_epoch, sb_start, next_valid));
+                                    paged_sketch_updates.push((
+                                        slot,
+                                        entry.generation(),
+                                        sk_epoch,
+                                        sb_start,
+                                        next_valid,
+                                    ));
                                 }
                             }
                         }
@@ -6950,11 +7034,7 @@ impl Engine {
                     self.bind_pool_slabs(&e, false);
                     e.buf(&sketch_buf, 0, 13);
                     e.buf(&sbuf, 0, 14);
-                    let ba = BuildSketchSlotsArgs {
-                        n_slots: dirty_slots.len() as u32,
-                        slots_per_slab,
-                        pad: [0; 2],
-                    };
+                    let ba = BuildSketchSlotsArgs { n_slots: dirty_slots.len() as u32, slots_per_slab, pad: [0; 2] };
                     self.go(
                         &e,
                         C_KVPREP,
@@ -7038,7 +7118,10 @@ impl Engine {
             })
         } else {
             if dec && !blocked && self.sparse_topk().is_some() {
-                assert!(spans.iter().all(|sp| !self.on(sp.lane).tier_on()), "--sparse-topk cannot be combined with --kv-disk");
+                assert!(
+                    spans.iter().all(|sp| !self.on(sp.lane).tier_on()),
+                    "--sparse-topk cannot be combined with --kv-disk"
+                );
                 let align64 = |x: usize| x.div_ceil(64) * 64;
                 let n = spans.len();
                 let desc_off = self.dstart.get() + n as u32 * self.ar.total;
@@ -7052,15 +7135,14 @@ impl Engine {
                     let r0 = row0[si];
                     let sp_plan = self.sparse_plan_at(pos);
                     if !sp_plan.passthrough {
-                        let (_, cur_blk_valid) =
-                            self.catch_up_l2_sketch(&e, sp.lane, pos, &mut l2_sketch_updates);
+                        let (_, cur_blk_valid) = self.catch_up_l2_sketch(&e, sp.lane, pos, &mut l2_sketch_updates);
                         if one_pass_dry.is_none() {
                             let cur_blk = pos / crate::blocks::BLOCK;
                             let ib = pos & (crate::blocks::BLOCK - 1);
-                            let next_valid =
-                                crate::blocks::advance_contiguous_sketch_valid_len(cur_blk_valid, ib);
+                            let next_valid = crate::blocks::advance_contiguous_sketch_valid_len(cur_blk_valid, ib);
                             if next_valid > cur_blk_valid {
-                                let sb_start = ((ib / crate::blocks::WHT2_SUB_TOKS) * crate::blocks::WHT2_SUB_TOKS) as u8;
+                                let sb_start =
+                                    ((ib / crate::blocks::WHT2_SUB_TOKS) * crate::blocks::WHT2_SUB_TOKS) as u8;
                                 let mut st = sp.lane.full_sketch_valid.borrow_mut();
                                 let epoch = st.epoch;
                                 if cur_blk < st.encoded_valid.len() && next_valid > st.encoded_valid[cur_blk] {
@@ -7463,7 +7545,8 @@ impl Engine {
     fn encode_decode_logits_head(&self, e: &Enc, blocks: &[usize], cur: usize, n: usize, lg_off: u32) {
         let b = self.ba.get();
         let st: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).chain(std::iter::once(b.vec(cur))).collect();
-        let mut j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[b.fin], &[self.output_norm as i32], E as u32);
+        let mut j =
+            self.mix_job_off(&st, self.output_res_query as i32, 1, &[b.fin], &[self.output_norm as i32], E as u32);
         if self.hgemm {
             j.hout[0] = b.xh[0] as i32;
             j.nof32 = 1;
@@ -7659,11 +7742,7 @@ impl Engine {
                     let pools = self.block_pool.borrow();
                     (
                         pools.full.slots_per_slab() as u32,
-                        pools
-                            .full
-                            .gpu_sketch_buffer()
-                            .expect("Layer 3 Full pool missing GPU sketch buffer")
-                            .clone(),
+                        pools.full.gpu_sketch_buffer().expect("Layer 3 Full pool missing GPU sketch buffer").clone(),
                     )
                 };
                 let sbuf = self.sparse_buf.borrow().as_ref().expect("sparse_buf missing").clone();
@@ -7747,21 +7826,20 @@ impl Engine {
                     pass_sel_stride: dm.sparse_pass_sel_stride,
                     pad0: dry_state as u32,
                 };
-                self.go_nb(
-                    e,
-                    C_ATTN,
-                    "k_attn_sparse_dec",
-                    &aa_sp,
-                    (dm.sparse_max_nsplit, NKV, dm.n_sparse_tasks),
-                    128,
-                );
+                self.go_nb(e, C_ATTN, "k_attn_sparse_dec", &aa_sp, (dm.sparse_max_nsplit, NKV, dm.n_sparse_tasks), 128);
             }
             e.barrier();
             let direct_half = decode_combine_direct_half(self.hgemm, self.skip.get());
             let ca = CombineDecArgs {
                 desc_off: dm.desc_off,
                 gate_off: b.gate,
-                out_off: if direct_half { b.agh } else if self.hgemm { b.qp } else { b.attn_g },
+                out_off: if direct_half {
+                    b.agh
+                } else if self.hgemm {
+                    b.qp
+                } else {
+                    b.attn_g
+                },
                 swa: l.swa as u32,
                 hout: (direct_half as u32) | ((hatt as u32) << 1),
                 pad: if self.kv4 { [slot as u32, 0, 0] } else { [0; 3] },
@@ -7833,7 +7911,8 @@ impl Engine {
                         let u_task = l2_sparse_task_idx;
                         l2_sparse_task_idx += 1;
                         let (_, pass_sel_stride, sel_base) = self.last_sparse_meta.get();
-                        let sk_buf = sp.lane.full_sketch.borrow().as_ref().expect("Layer 2 full_sketch missing").clone();
+                        let sk_buf =
+                            sp.lane.full_sketch.borrow().as_ref().expect("Layer 2 full_sketch missing").clone();
                         let sbuf = self.sparse_buf.borrow().as_ref().expect("sparse_buf missing").clone();
                         e.buf(&sk_buf, 0, 13);
                         e.buf(&sbuf, 0, 14);
@@ -7861,10 +7940,7 @@ impl Engine {
                             qclip_w: l.q_clip,
                             relclip_w: l.rel_clip,
                             pass_idx,
-                            flags: (hatt as u32)
-                                | ((dry_state as u32) << 1)
-                                | (((!dry_state) as u32) << 2)
-                                | slot_bits,
+                            flags: (hatt as u32) | ((dry_state as u32) << 1) | (((!dry_state) as u32) << 2) | slot_bits,
                             tau,
                             log_alpha: self.log_alpha,
                             log_floor: self.log_floor,
@@ -7882,14 +7958,7 @@ impl Engine {
                             pass_sel_stride: pass_sel_stride as u32,
                             pad0: 0,
                         };
-                        self.go(
-                            e,
-                            C_KVPREP,
-                            self.sparse_scorer_kernel(sp_plan.total_blocks),
-                            &sa_l2,
-                            (NKV, 1, 1),
-                            256,
-                        );
+                        self.go(e, C_KVPREP, self.sparse_scorer_kernel(sp_plan.total_blocks), &sa_l2, (NKV, 1, 1), 256);
                         let aa_l2 = AttnSparseDecArgs {
                             pass_idx,
                             n_tasks: 1,
@@ -7905,7 +7974,8 @@ impl Engine {
                     } else {
                         let fp = full_attn_decode_plan(pos, self.max_ctx, self.full_attn_budget());
                         if fp.recent_start > 0 {
-                            let (recent_kps, recent_splits, rel_flag) = full_attn_layer2_recent_splits(pos, self.max_ctx, fp);
+                            let (recent_kps, recent_splits, rel_flag) =
+                                full_attn_layer2_recent_splits(pos, self.max_ctx, fp);
                             let total_splits = 1 + recent_splits;
                             let a_sink = AttnArgs {
                                 nkeys: FULL_ATTN_SINK as u32,
@@ -8150,7 +8220,10 @@ impl Engine {
             let (kb, vb, kcap) = run.kv_slot(slot);
             let (pk, pv, cap, kpos0) = if l.swa {
                 let (sk_base, sv_base) = if self.kv4 {
-                    (((b.sk as usize * 4) / crate::blocks::KV4_ROW_BYTES as usize) as u32, ((b.sv as usize * 4) / crate::blocks::KV4_ROW_BYTES as usize) as u32)
+                    (
+                        ((b.sk as usize * 4) / crate::blocks::KV4_ROW_BYTES as usize) as u32,
+                        ((b.sv as usize * 4) / crate::blocks::KV4_ROW_BYTES as usize) as u32,
+                    )
                 } else {
                     (b.sk * (4 / self.kvb) as u32, b.sv * (4 / self.kvb) as u32)
                 };
@@ -8315,7 +8388,15 @@ impl Engine {
                     nrows: bn as u32,
                     pad: [0; 3],
                 };
-                self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
+                if full_budget_arg == 0 {
+                    // query-row tiles over absolute splits; a window tile's rows can start one split apart
+                    let rows = fixed_bt_rows();
+                    let nx = nsplit + usize::from(l.swa && p0 + t > EXT);
+                    let k = if rows == 8 { "k_attn_fixed_bt8" } else { "k_attn_fixed_bt4" };
+                    self.go(e, C_ATTN, k, &args, (nx, NKV, bn.div_ceil(rows)), 128);
+                } else {
+                    self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
+                }
                 self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
             }
         }
@@ -8424,7 +8505,13 @@ impl Engine {
             ..Default::default()
         };
         if rth {
-            self.gemm_h_dec(e, C_ROUTER, &[Engine::hseg_pb(l.router, NEXP as u32, es, sh(b.fh, E / 2), b.rlog)], n, dec);
+            self.gemm_h_dec(
+                e,
+                C_ROUTER,
+                &[Engine::hseg_pb(l.router, NEXP as u32, es, sh(b.fh, E / 2), b.rlog)],
+                n,
+                dec,
+            );
         } else {
             self.gemm(e, C_ROUTER, &[rs], n);
         }
@@ -8826,11 +8913,7 @@ impl<'a> Run<'a> {
                 unsafe {
                     let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
                     for blk in 0..nslots * 2 * NKV {
-                        std::ptr::copy_nonoverlapping(
-                            src.add(blk * old * row),
-                            dst.add(blk * cap * row),
-                            old * row,
-                        );
+                        std::ptr::copy_nonoverlapping(src.add(blk * old * row), dst.add(blk * cap * row), old * row);
                     }
                 }
                 *buf.borrow_mut() = nb;
@@ -9896,13 +9979,7 @@ impl<'a> Run<'a> {
                     st.encoded_valid[cur_blk] = next_valid;
                 }
                 drop(st);
-                l2_updates.push((
-                    Rc::downgrade(&self.lane.full_sketch_valid),
-                    epoch,
-                    cur_blk,
-                    sb_start,
-                    next_valid,
-                ));
+                l2_updates.push((Rc::downgrade(&self.lane.full_sketch_valid), epoch, cur_blk, sb_start, next_valid));
             }
             if let Some(cb) = stage_cb {
                 self.stage_pending_sketch_batch(cb, Vec::new(), l2_updates);
@@ -10322,14 +10399,7 @@ impl<'a> Run<'a> {
                 pass_sel_stride,
                 pad0: 0,
             };
-            self.go(
-                e,
-                C_KVPREP,
-                self.sparse_scorer_kernel(sp_plan.total_blocks),
-                &sa_l2,
-                (NKV, 1, 1),
-                256,
-            );
+            self.go(e, C_KVPREP, self.sparse_scorer_kernel(sp_plan.total_blocks), &sa_l2, (NKV, 1, 1), 256);
             let aa_l2 = AttnSparseDecArgs {
                 pass_idx,
                 n_tasks: 1,
@@ -10348,15 +10418,27 @@ impl<'a> Run<'a> {
             let (recent_kps, recent_splits, rel_flag) = full_attn_layer2_recent_splits(pos, self.max_ctx, fp);
             let total_splits = 1 + recent_splits;
             let a_sink = AttnArgs {
-                nkeys: FULL_ATTN_SINK as u32, first_pos: 0, ring: 0, kps: FULL_ATTN_SINK as u32,
-                nsplit: total_splits as u32, sp0: 0, noown: 1,
-                pad: 1 | 4 | ((dry_state as u32) << 1) | slot_bits, ..base
+                nkeys: FULL_ATTN_SINK as u32,
+                first_pos: 0,
+                ring: 0,
+                kps: FULL_ATTN_SINK as u32,
+                nsplit: total_splits as u32,
+                sp0: 0,
+                noown: 1,
+                pad: 1 | 4 | ((dry_state as u32) << 1) | slot_bits,
+                ..base
             };
             self.go(e, C_ATTN, "k_attn", &a_sink, (1, NKV, 1), 128);
             let a_rec = AttnArgs {
-                nkeys: (pos + 1 - fp.recent_start) as u32, first_pos: fp.recent_start as u32, ring: 0,
-                kps: recent_kps as u32, nsplit: total_splits as u32, sp0: 1, noown: 0,
-                pad: 1 | rel_flag | ((dry_state as u32) << 1) | slot_bits, ..base
+                nkeys: (pos + 1 - fp.recent_start) as u32,
+                first_pos: fp.recent_start as u32,
+                ring: 0,
+                kps: recent_kps as u32,
+                nsplit: total_splits as u32,
+                sp0: 1,
+                noown: 0,
+                pad: 1 | rel_flag | ((dry_state as u32) << 1) | slot_bits,
+                ..base
             };
             self.go(e, C_ATTN, "k_attn", &a_rec, (recent_splits, NKV, 1), 128);
             nsplit = total_splits;
@@ -10588,7 +10670,10 @@ fn validate_distinct_span_lanes(spans: &[Span]) -> Result<(), String> {
     check_distinct_lane_ptrs(&ptrs)
 }
 
-fn configured_split_target_default(value: Result<String, std::env::VarError>, default_splits: usize) -> Result<usize, &'static str> {
+fn configured_split_target_default(
+    value: Result<String, std::env::VarError>,
+    default_splits: usize,
+) -> Result<usize, &'static str> {
     let target = match value {
         Err(std::env::VarError::NotPresent) => Some(default_splits),
         Ok(v) => v.parse::<usize>().ok(),
@@ -10642,21 +10727,13 @@ impl ArithKnobs {
     };
 
     /// The KV4 configuration `inky crosspath --kv4` runs with in CI (`tests/ci.sh`, M5 tensor path).
-    pub const CROSSPATH_KV4: ArithKnobs = ArithKnobs {
-        kv4: true,
-        ..Self::CROSSPATH
-    };
+    pub const CROSSPATH_KV4: ArithKnobs = ArithKnobs { kv4: true, ..Self::CROSSPATH };
 
     /// Whether the position-independent arithmetic knobs match a CI-verified `crosspath` configuration
     /// (FP16 or KV4 on M5 tensor kernels, no KV8, no far-key pruning, no dev overrides).
     /// Any newly added field defaults to off until explicitly covered by `CROSSPATH` / `CROSSPATH_KV4`.
     pub fn base_matches_crosspath(&self) -> bool {
-        let base = ArithKnobs {
-            sparse_topk: None,
-            sparse_anchors: 0,
-            sparse_min_ctx: 0,
-            ..*self
-        };
+        let base = ArithKnobs { sparse_topk: None, sparse_anchors: 0, sparse_min_ctx: 0, ..*self };
         base == Self::CROSSPATH || base == Self::CROSSPATH_KV4
     }
 
@@ -10670,10 +10747,7 @@ impl ArithKnobs {
             return Some(0);
         }
         let topk = self.sparse_topk?;
-        let budget_blocks = self
-            .sparse_anchors
-            .saturating_add(SPARSE_RECENT_BLOCKS)
-            .saturating_add(topk);
+        let budget_blocks = self.sparse_anchors.saturating_add(SPARSE_RECENT_BLOCKS).saturating_add(topk);
         let budget_tokens = budget_blocks.saturating_mul(crate::blocks::BLOCK);
         Some(self.sparse_min_ctx.max(budget_tokens))
     }
@@ -10825,6 +10899,13 @@ pub const fn split_scratch_slots(max_ctx: usize) -> usize {
 pub const PREFILL_PART_BYTES: usize = 256 << 20;
 /// Query rows per threadgroup sharing K/V reads in `k_attn_fixed_b_blk` (`ATT_TG_ROWS` in `kernels.metal`).
 pub const ATT_TG_ROWS: usize = 4;
+
+/// Query rows per threadgroup of contiguous prefill attention (`k_attn_fixed_bt4` / `k_attn_fixed_bt8`):
+/// `INK_BT_ROWS=8` selects 8, anything else 4. Both are bit-identical to `k_attn_fixed_b` row by row.
+fn fixed_bt_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| if std::env::var("INK_BT_ROWS").as_deref() == Ok("8") { 8 } else { 4 })
+}
 
 /// Reserved split stride of a span ending at `span_end` (`specs/SplitArena.tla` `NSplitOf`), with the extra
 /// sliding-window edge split whenever `swa && span_end > EXT`.
@@ -11043,14 +11124,7 @@ pub fn full_attn_decode_plan(pos: usize, max_ctx: usize, budget: Option<usize>) 
     let recent_splits = sp_hi - recent_sp_lo + 1;
     let nsplit = if recent_sp_lo == 0 { sp_hi + 1 } else { 1 + recent_splits };
     debug_assert!(nsplit <= split_scratch_slots(max_ctx));
-    FullAttnDecodePlan {
-        nkeys: b,
-        kps,
-        nsplit,
-        recent_start,
-        recent_splits,
-        recent_sp_lo,
-    }
+    FullAttnDecodePlan { nkeys: b, kps, nsplit, recent_start, recent_splits, recent_sp_lo }
 }
 
 /// Dynamic per-token `WHT-2bit-sketch` Top-K full-attention decode plan (`--sparse-topk`).
@@ -11339,7 +11413,11 @@ fn sync_blocked_lane_table(pools: &crate::blocks::BlockPools, lane: &Lane, p0: u
 /// `kbench_dec` token counts: one 16x128 decode tile class covers 1..=128 tokens (a k_moe_dec_sg8 tile holds at most
 /// 128), and more would leave rows unwritten but hashed (finding from Emma Gemini's cold review).
 fn kbench_dec_tokens(t: usize) -> Result<(), String> {
-    if (1..=128).contains(&t) { Ok(()) } else { Err(format!("kbench_dec: {t} tokens, the decode tiles take 1..=128")) }
+    if (1..=128).contains(&t) {
+        Ok(())
+    } else {
+        Err(format!("kbench_dec: {t} tokens, the decode tiles take 1..=128"))
+    }
 }
 
 fn guided_rows(omegas: &[f32]) -> u128 {
