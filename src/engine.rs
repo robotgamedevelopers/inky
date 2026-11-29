@@ -8427,7 +8427,22 @@ impl Engine {
                     nrows: bn as u32,
                     pad: [0; 3],
                 };
-                self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
+                match fixed_attn_mode() {
+                    FixedAttn::RowFastest => {
+                        self.go(e, C_ATTN, "k_attn_fixed_br", &args, (bn, NKV, nsplit), 128);
+                    }
+                    // budget-pruned rows have their own split layout, which the row tiles do not carry
+                    FixedAttn::RowTiles if full_budget_arg == 0 => {
+                        let rows = fixed_bt_rows();
+                        let k = if rows == 8 { "k_attn_fixed_bt8" } else { "k_attn_fixed_bt4" };
+                        // tiles run absolute splits; a window tile's rows can start one split apart
+                        let nx = nsplit + usize::from(l.swa && p0 + t > EXT);
+                        self.go(e, C_ATTN, k, &args, (nx, NKV, bn.div_ceil(rows)), 128);
+                    }
+                    FixedAttn::SplitFastest | FixedAttn::RowTiles => {
+                        self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
+                    }
+                }
                 self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
             }
         }
@@ -11068,6 +11083,38 @@ pub const fn split_scratch_slots(max_ctx: usize) -> usize {
 pub const PREFILL_PART_BYTES: usize = 256 << 20;
 /// Query rows per threadgroup sharing K/V reads in `k_attn_fixed_b_blk` (`ATT_TG_ROWS` in `kernels.metal`).
 pub const ATT_TG_ROWS: usize = 4;
+
+/// Attention kernel of a contiguous (Layer 2) prefill batch. All three write bit-identical split partials.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FixedAttn {
+    /// `k_attn_fixed_br`: one row per threadgroup, grid (rows, NKV, nsplit).
+    RowFastest,
+    /// `k_attn_fixed_b`: one row per threadgroup, grid (nsplit, NKV, rows).
+    SplitFastest,
+    /// `k_attn_fixed_bt4` / `k_attn_fixed_bt8`: query-row tiles sharing each K/V read.
+    RowTiles,
+}
+
+/// `INK_PF_ATTN` (dev A/B): `old` selects `SplitFastest`, `bt` `RowTiles`, anything else `RowFastest`.
+fn fixed_attn_mode_of(v: Option<&str>) -> FixedAttn {
+    match v {
+        Some("old") => FixedAttn::SplitFastest,
+        Some("bt") => FixedAttn::RowTiles,
+        _ => FixedAttn::RowFastest,
+    }
+}
+
+fn fixed_attn_mode() -> FixedAttn {
+    static MODE: std::sync::OnceLock<FixedAttn> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| fixed_attn_mode_of(std::env::var("INK_PF_ATTN").ok().as_deref()))
+}
+
+/// Query rows per threadgroup of `FixedAttn::RowTiles`: `INK_BT_ROWS=8` selects `k_attn_fixed_bt8`, anything else
+/// `k_attn_fixed_bt4`.
+fn fixed_bt_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| if std::env::var("INK_BT_ROWS").as_deref() == Ok("8") { 8 } else { 4 })
+}
 
 /// Reserved split stride of a span ending at `span_end` (`specs/SplitArena.tla` `NSplitOf`), with the extra
 /// sliding-window edge split whenever `swa && span_end > EXT`.

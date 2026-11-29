@@ -5834,6 +5834,15 @@ fn arith_knobs_sparse_ceiling_matches_sparse_decode_plan_passthrough_exactly() {
     }
 }
 
+#[test]
+fn ink_pf_attn_selects_the_contiguous_prefill_attention_kernel() {
+    assert_eq!(fixed_attn_mode_of(None), FixedAttn::RowFastest);
+    assert_eq!(fixed_attn_mode_of(Some("")), FixedAttn::RowFastest);
+    assert_eq!(fixed_attn_mode_of(Some("br")), FixedAttn::RowFastest);
+    assert_eq!(fixed_attn_mode_of(Some("old")), FixedAttn::SplitFastest);
+    assert_eq!(fixed_attn_mode_of(Some("bt")), FixedAttn::RowTiles);
+}
+
 /// `k_attn_fixed_br` (row-fastest grid) and `k_attn_fixed_bt4` / `k_attn_fixed_bt8` (query-row tiles sharing each K/V
 /// read) write split partials bit-identical to `k_attn_fixed_b` (one row per threadgroup, the decode arithmetic) for
 /// fp16, KV8 and KV4 caches, sliding-window and full layers, f32 and half query IO, tiles that cross the window edge,

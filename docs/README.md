@@ -368,6 +368,7 @@ The engine reads the following `INK_*` environment variables at startup or durin
 | `INK_NO_TAIL=1` | unset | Disables the last-layer tail optimization during prefill (computes queries/FFN for all prefill rows instead of only the final 8 rows). |
 | `INK_NO_WARM=1` | unset | Skips the one-time GPU weight page pre-wiring pass at `Engine::load`. |
 | `INK_OLD_MIXB=1` | unset | Forces batched prefill residual depth-mixes (`mix_t`) onto the generic `k_mix` kernel instead of specialized `k_mix_b_*` dispatches. |
+| `INK_PF_ATTN=old\|bt` | unset | Attention kernel of a contiguous (Layer 2) prefill batch, for A/B runs; every choice writes bit-identical split partials. Unset: `k_attn_fixed_br` (grid with query rows varying fastest). `old`: `k_attn_fixed_b` (splits varying fastest). `bt`: `k_attn_fixed_bt4` query-row tiles that share each K/V read (`INK_BT_ROWS=8` selects `k_attn_fixed_bt8`). No effect on `inky serve`'s paged lanes. |
 | `INK_DBATCH_A=1` | unset | Stops `encode_decode` after stage A (attention/mix diagnostic cutoff; for `dbatch` profiling only, never set in production serving). |
 | `INK_HEADROOM=div,min` | `16,0` | Layer 2 contiguous KV growth slack (`need + max(need / div, min)` rounded to 64); no-op on `inky serve`'s paged `Lane::new_blocked` lanes. |
 | `INK_POISON_RANGE=lo,hi` | `0,usize::MAX` | Restricts `Engine::poison_scratch` word range `[lo, hi)` during diagnostic scratch-poisoning gates. |
