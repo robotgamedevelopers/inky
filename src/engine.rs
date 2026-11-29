@@ -5182,7 +5182,9 @@ impl Engine {
 
     fn gemm(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
         let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
-        let small = self.small_t_gemm(t);
+        // A GEMM with enough rows to fill the GPU on k_gemm's own tiles (the output head) keeps them.
+        let rows: u32 = segs.iter().map(|s| s.nrows).sum();
+        let small = self.small_t_gemm(t) && rows <= GM_DEC_MAX_ROWS;
         let rows_per_tile = if small { GM_DEC_ROWS } else { 64 };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() {
@@ -11190,6 +11192,8 @@ fn moe_class_start(n: usize) -> usize {
 
 /// Output rows of one `k_gemm_dec` / `k_moe_gemm_dec` threadgroup (`GM_RR` in prefill.metal).
 const GM_DEC_ROWS: u32 = 32;
+/// Above this many output rows a small-batch dense GEMM stays on `k_gemm` (both are exact; this is speed only).
+const GM_DEC_MAX_ROWS: u32 = 65_536;
 /// Tokens of one small-batch GEMM tile (`GM_DT` in prefill.metal).
 const GM_DEC_TOKENS: usize = 8;
 
