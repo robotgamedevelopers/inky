@@ -681,6 +681,11 @@ impl Active {
         }
     }
 
+    /// Sampled tokens wait to be sent (see [`Active::emit_ready`]).
+    fn has_unsent(&self) -> bool {
+        !self.emit_q.is_empty() || (self.pending.is_some() && self.n_past >= self.pf_end && self.n_past == self.pf_end + self.gen)
+    }
+
     /// Whether the lane's stream ends at the tokens it has sampled, sent or not: the condition
     /// [`Active::emit_ready`] will find, known before the client can take them (the decode lookahead's discard).
     fn ends_at_sampled(&self, stop: &[u32], max_ctx: usize) -> bool {
@@ -2844,12 +2849,16 @@ fn scheduler(
                                 !cur.lanes.contains(&j)
                                     && l.job.as_ref().is_some_and(|a| {
                                         let s = a.step_input(true);
-                                        planner.state(j) == crate::scheduler::LaneState::Ready
+                                        // InStep: a lane of the run the lookahead left out (it waits for a drain)
+                                        matches!(
+                                            planner.state(j),
+                                            crate::scheduler::LaneState::Ready | crate::scheduler::LaneState::InStep
+                                        )
                                             && !a.job.out.cancelled()
                                             && !a.job.out.backpressured()
                                             && !pool_deferred[j]
                                             && !cache.has_pending_ikv_stage(j)
-                                            && (s.pf_end > s.n_past || s.has_pending_decode)
+                                            && (s.pf_end > s.n_past || s.has_pending_decode || a.has_unsent())
                                     })
                             });
                         let ahead = if book.depth() > 1 && !others_wait {

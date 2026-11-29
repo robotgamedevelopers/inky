@@ -8,15 +8,15 @@ proof of GPU arithmetic or wall-clock timing.
 Run on a designated Linux or Apple Silicon M5 bench, never a laptop.
 Every check, `.cfg` file, trace script, and mutation is verified by
 `scripts/check-tla-tiers.sh` (and `scripts/check-tla-tiers.sh --self-test`) to run in
-**exactly one** part of the nightly tier, and none per pull request (`157` checks and mutants: `0` per pull
-request, `157` nightly). Pull-request CI runs unit tests and a smoke test only (Glenn, 2026-11-25); all TLA+ runs in
+**exactly one** part of the nightly tier, and none per pull request (`203` checks and mutants: `0` per pull
+request, `203` nightly). Pull-request CI runs unit tests and a smoke test only (Glenn, 2026-11-25); all TLA+ runs in
 `.github/workflows/nightly.yml` on the fleet's self-hosted runners:
 
 - **Nightly `tla` matrix (Linux fleet hosts)**:
   - `scripts/check-tla.sh memmode` — `specs/memmode/MemMode.tla` (`1` positive + `9` reversed witnesses, including temporal liveness `UnfairRestart`), plus `scripts/check-tla-tiers.sh` and `--self-test`.
   - `scripts/check-tla.sh blocks` — `specs/run_tlc.zsh` non-grouped matrix checks (`66` runs across `PrefixTree`, `PrefixTreeTrace`, `BlockLayout`, `SlabWord`, `BlockedSlab`, `VecAlloc`, `VerifyRollback`, `KvDiskTier`, `SwaRing`, `SpanPins`, `StartTails`, `InBlock`, `InBlockTrace`).
   - `scripts/check-tla.sh grouped` — `specs/run_tlc.zsh` grouped matrix checks (`19` runs across `GroupedLayout`, `PoisonGate`, `ScratchTail`).
-  - `scripts/check-tla.sh traces` — all seven CPU-only trace-conformance scripts in parallel (`check-memmode-traces.sh`, `check-blockbook-traces.sh`, `check-cache-traces.sh`, `check-scheduler-traces.sh`, `check-poisongate-traces.sh`, `check-serve-step-traces.sh`, `check-serve-cache-traces.sh`), each pinning every single-line Rust mutation to the exact TLA+ invariant or action property it violates.
+  - `scripts/check-tla.sh traces` — all CPU-only trace-conformance scripts in parallel (`check-memmode-traces.sh`, `check-blockbook-traces.sh`, `check-cache-traces.sh`, `check-scheduler-traces.sh`, `check-poisongate-traces.sh`, `check-serve-step-traces.sh`, `check-serve-cache-traces.sh`, `check-pipeline-traces.sh`, and the others in `trace_scripts`), each pinning every single-line Rust mutation to the exact TLA+ invariant or action property it violates.
 - **Nightly `tla-layout-nightly` (M5 Mac) and `tla-scheduler` (Linux fleet host) jobs, `TLA_NIGHTLY=1`**:
   - `scripts/check-tla.sh layout-nightly` — exhaustive `PrefixTreeNightly` (`2` slots, up to `3` sealed nodes), simulated 21-node `PrefixTree` (`256` traces x `128` steps), three `src/prefix.rs` trace mutants (`no-evict`, `full-match`, `ref-leak`), and `StartTails3` (`Capacity = 3` per kind).
   - `scripts/check-tla.sh scheduler` (`specs/run_cache_scheduler.sh`) — `30` exhaustive `CacheScheduler` runs (`11` positive safety + liveness + action-property configs and `19` reversed witnesses; `-Xmx8g` on Linux).
@@ -206,6 +206,25 @@ checking the `StartTails` and `PrefixTree` contracts at serving operation bounda
 lane, pool reference ownership, deepest-prefix matching with a seed token left over,
 refreshed window handles, and pruning after the last lane or start releases a path, with
 source mutations required to produce TLC counterexamples.
+
+## Decode lookahead (`DecodePipeline`, `DecodePipelineTrace`)
+
+`specs/DecodePipeline.tla` models `inky serve --pipeline-depth 2` (`src/serve/pipeline.rs`): a decode step is
+committed while its predecessor runs, its lanes a subset of the predecessor's whose next input the GPU samples; host-read
+steps (host sampling, prefill), admissions and stops drain; a stopped lane's slot in the step behind is discarded and
+its release waits until no queued step writes it. Jobs `{1,2,3}`, slots `{1,2}`, `MaxLen = 3`, every `len` and
+host-drawn set.
+
+- **Positive configs**: `DecodePipeline` (`Depth = 2`, `Regions = 2`) and `DecodePipelineDepth3Regions3`.
+- **Reversed witnesses (`6`)**: `DecodePipelineNoDiscard` (`NoEmitPastStop`), `DecodePipelineEarlyRelease`
+  (`NoStaleWrite`), `DecodePipelineCpuLook` (`EmitExact`), `DecodePipelineAdmitNoDrain` (`EmitExact`),
+  `DecodePipelineOneRegion` (`NoWriteRace`), `DecodePipelineDepth3` (`NoWriteRace`: three steps, two regions).
+- **Vacuity probes**: `DecodePipelineReachAhead` (`NeverAhead`) and `DecodePipelineReachDiscards` (`NeverDiscards`)
+  must fail.
+- **Trace binding**: `scripts/check-pipeline-traces.sh` compiles `src/serve/pipeline.rs` alone into a simulated
+  serve loop (`scripts/pipeline-traces.rs`), replays 128 seeded walks through `DecodePipelineTrace.tla` (invariants on
+  every state, `StepConforms` on every step), and pins five mutations (`no-discard`, `early-release`,
+  `lookahead-behind-host-read`, `admit-in-flight`: `StepConforms`; `one-region`: `NoWriteRace`).
 
 ## Serve scheduler traces (`ServeStepTrace`)
 
