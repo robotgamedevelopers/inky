@@ -1,0 +1,24 @@
+# Negative control for tools/runnertrust (roadmap t-au-runner-trust, audit U2/U3): the shape the audit found in
+# ci.yml before #147. The M5 job is kept off fork pull requests only by an if: inside the pull request's own copy
+# of this file, so a fork can delete the if:, and one approval click runs its code on the owner's M5.
+# runnertrust must reject this file.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: macos-latest
+    steps:
+      - run: cargo test --locked --bins --tests
+  m5:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64, m5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: gpu gates
+        run: |
+          tests/ci.sh pr

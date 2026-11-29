@@ -1,0 +1,12 @@
+# Pull-request CI that runnertrust must accept: every job is on a GitHub-hosted image.
+name: ci
+on: [push, pull_request]
+jobs:
+  unit:
+    runs-on: macos-latest
+    steps:
+      - run: cargo test
+  lint:
+    runs-on: [ubuntu-24.04]
+    steps:
+      - run: "echo 'a: b' # not a key"

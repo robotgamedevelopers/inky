@@ -64,7 +64,7 @@ class BranchHygieneTests(unittest.TestCase):
         }
         merged_branches = ["stella/nov25-engine-runtime", "stella/nov25-integration-main"]
         report = check_branch_hygiene.build_hygiene_report(
-            workflows_checked=["ci.yml", "dependency-audit.yml", "nightly.yml", "release.yml"],
+            workflows_checked=["ci.yml", "dependency-audit.yml", "nightly.yml", "release.yml", "runner-trust.yml"],
             merged_remote_branches=merged_branches,
             open_prs=prs,
             ancestor_shas=ancestors,
@@ -91,7 +91,7 @@ class BranchHygieneTests(unittest.TestCase):
         payload = json.loads(buf.getvalue())
         self.assertEqual(
             payload["workflows_checked"],
-            ["ci.yml", "dependency-audit.yml", "nightly.yml", "release.yml"],
+            ["ci.yml", "dependency-audit.yml", "nightly.yml", "release.yml", "runner-trust.yml"],
         )
 
     def test_planted_stale_branch_or_cancelled_workflow_fails(self):
