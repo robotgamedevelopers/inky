@@ -527,14 +527,23 @@ impl Active {
     }
 
     /// Default top-k/top-p rows (`top_k <= 64`) sample from the GPU's exact top-65 list instead of a
-    /// serial scan of the vocabulary; masked tool-call JSON spans keep the full CPU scan.
+    /// serial scan of the vocabulary, including masked tool-call JSON spans (and greedy JSON spans
+    /// that bypass GPU Gumbel), filtering the 65 candidates via `ToolCallGrammar::allows_token` and
+    /// falling back to the full CPU scan only when unseen tokens could change the exact draw.
     #[inline]
     fn uses_gpu_topk(&self) -> bool {
-        self.sampler.uses_gpu_topk() && !self.tool_grammar.as_ref().is_some_and(|g| g.is_in_json())
+        if self.uses_gpu_gumbel() {
+            return false;
+        }
+        if self.tool_grammar.as_ref().is_some_and(|g| g.is_in_json()) {
+            self.sampler.uses_gpu_topk_filtered()
+        } else {
+            self.sampler.uses_gpu_topk()
+        }
     }
 
     /// The same token as [`Self::sample_cpu_token`] on `b.lg` row `row`, from `Engine::encode_topk_spans`'
-    /// list; the full row is scanned only when the list cannot decide (see `Sampler::sample_next_from_topk`).
+    /// list; the full row is scanned only when the list cannot decide (see `Sampler::sample_next_filtered_from_topk`).
     fn sample_gpu_topk_token(
         &mut self,
         eng: &Engine,
@@ -544,7 +553,24 @@ impl Active {
     ) -> Result<u32, &'static str> {
         let (bad, top) = eng.span_topk(row);
         let softcap = eng.effective_sampler_softcap(row);
-        match self.sampler.sample_next_from_topk(&top, eng.n_vocab, bad, self.think.ban_token(sp), softcap)? {
+        let ban = self.think.ban_token(sp);
+        let sampled = if let Some(grammar) = &self.tool_grammar {
+            if grammar.is_in_json() {
+                self.sampler.sample_next_filtered_from_topk(
+                    &top,
+                    eng.n_vocab,
+                    bad,
+                    ban,
+                    softcap,
+                    |id| grammar.allows_token(id, vocab, sp.end),
+                )?
+            } else {
+                self.sampler.sample_next_from_topk(&top, eng.n_vocab, bad, ban, softcap)?
+            }
+        } else {
+            self.sampler.sample_next_from_topk(&top, eng.n_vocab, bad, ban, softcap)?
+        };
+        match sampled {
             Some(tok) => Ok(tok),
             None => self.sample_cpu_token(&eng.span_logits(row), softcap, sp, vocab),
         }
@@ -12138,9 +12164,18 @@ mod tests {
         }
         assert!(active.uses_gpu_gumbel(), "header before <|content_invoke_tool_json|> keeps GPU Gumbel");
 
-        // Entering `<|content_invoke_tool_json|>` switches the lane to masked CPU sampling.
+        // Entering `<|content_invoke_tool_json|>` bypasses unmasked GPU Gumbel; stochastic top_k=0
+        // falls back to CPU, while default top_k<=64 and greedy (including top_k=0) use GPU top-k.
         active.commit_sampled_token(sp.c_tool, &sp, &vocab, tk.eos);
         assert!(!active.uses_gpu_gumbel(), "active JSON tool span must bypass unmasked GPU Gumbel");
+        assert!(!active.uses_gpu_topk(), "stochastic top_k=0 JSON span must keep full CPU scan");
+
+        let saved_sampler = std::mem::replace(&mut active.sampler, Sampler::new(1.0, 64, 0.95, 0.0, 7));
+        assert!(active.uses_gpu_topk(), "default top_k=64 JSON span must stay on GPU top-k");
+        active.sampler = Sampler::new(0.0, 0, 1.0, 0.0, 7);
+        assert!(!active.uses_gpu_gumbel(), "greedy top_k=0 JSON span still bypasses unmasked GPU Gumbel");
+        assert!(active.uses_gpu_topk(), "greedy top_k=0 JSON span must use GPU top-k fast path");
+        active.sampler = saved_sampler;
 
         // Even when premature `<|end_message|>` and `}` have huge logits, CPU masked sampling picks `{`.
         let mut logits = vec![-5.0f32; tk.vocab_len()];
