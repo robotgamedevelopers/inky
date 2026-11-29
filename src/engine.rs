@@ -7679,7 +7679,11 @@ impl Engine {
         let tt = t as u32;
         let es = E as u32;
         let hatt = self.hgemm; // fp16 path: k_attn_h, half q / gate, router on the fp16 FFN input
+        // prefill attention runs on the tensor cores
         let tc_attn = hatt && !self.kv8 && std::env::var_os("INK_NO_TC_ATTN").is_none();
+        // decode uses the tensor-core kernels only when INK_TC_ATTN_DEC is set: at 32 and 64 lanes they run about a
+        // third as fast as the simdgroup kernels on an M5 Max
+        let tc_dec = tc_attn && std::env::var_os("INK_TC_ATTN_DEC").is_some();
         let (qgh, rth) = (hatt, hatt);
         // the query side (queries, attention, output projection, FFN) covers rows [ts, t); the key side always all rows
         assert!(ts == 0 || (ctl.is_none() && hatt));
@@ -7891,7 +7895,7 @@ impl Engine {
                     pad0: 0,
                     pad1: 0,
                 };
-                if tc_attn {
+                if tc_dec {
                     self.go_nb(e, C_ATTN, "k_attn_tc_dec_solo", &ga_solo, (n_solo, NKV, 1), 96);
                 } else {
                     self.go_nb(e, C_ATTN, "k_attn_dec_solo", &ga_solo, (n_solo, NKV, 1), 128);
@@ -7912,7 +7916,7 @@ impl Engine {
                     pad0: 0,
                     pad1: 0,
                 };
-                if tc_attn {
+                if tc_dec {
                     self.go_nb(e, C_ATTN, "k_attn_tc_grp_dec", &ga_shared, (n_shared, NKV, 1), 96);
                 } else {
                     self.go_nb(e, C_ATTN, "k_attn_grp_dec", &ga_shared, (n_shared, NKV, 1), 512);
@@ -7932,10 +7936,10 @@ impl Engine {
                 self.go_nb(
                     e,
                     C_ATTN,
-                    if tc_attn { "k_attn_tc_sparse_dec" } else { "k_attn_sparse_dec" },
+                    if tc_dec { "k_attn_tc_sparse_dec" } else { "k_attn_sparse_dec" },
                     &aa_sp,
                     (dm.sparse_max_nsplit, NKV, dm.n_sparse_tasks),
-                    if tc_attn { 96 } else { 128 },
+                    if tc_dec { 96 } else { 128 },
                 );
             }
             e.barrier();
@@ -8085,14 +8089,14 @@ impl Engine {
                         self.go_nb(
                             e,
                             C_ATTN,
-                            if tc_attn { "k_attn_tc_sparse_dec" } else { "k_attn_sparse_dec" },
+                            if tc_dec { "k_attn_tc_sparse_dec" } else { "k_attn_sparse_dec" },
                             &aa_l2,
                             (sp_plan.nsplit, NKV, 1),
-                            if tc_attn { 96 } else { 128 },
+                            if tc_dec { 96 } else { 128 },
                         );
                         sp_plan.nsplit
                     } else {
-                        let dec_k = if tc_attn { "k_attn_tc_dec" } else { "k_attn" };
+                        let dec_k = if tc_dec { "k_attn_tc_dec" } else { "k_attn" };
                         let fp = full_attn_decode_plan(pos, self.max_ctx, self.full_attn_budget());
                         if fp.recent_start > 0 {
                             let (recent_kps, recent_splits, rel_flag) = full_attn_layer2_recent_splits(pos, self.max_ctx, fp);
@@ -8139,7 +8143,7 @@ impl Engine {
                         }
                     }
                 } else {
-                    let dec_k = if tc_attn { "k_attn_tc_dec" } else { "k_attn" };
+                    let dec_k = if tc_dec { "k_attn_tc_dec" } else { "k_attn" };
                     let (first_pos, kps, _sp_lo, nsplit) = decode_split_grid(true, pos, self.max_ctx);
                     let nkeys = pos + 1 - first_pos;
                     let aa = AttnArgs {
@@ -11046,7 +11050,8 @@ impl ArithKnobs {
 }
 
 /// Dev variables, read by the engine at step or load time, that switch kernels away from the crosspath set.
-pub const ARITH_ENV: [&str; 5] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC", "INK_NO_TC_ATTN"];
+pub const ARITH_ENV: [&str; 6] =
+    ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC", "INK_NO_TC_ATTN", "INK_TC_ATTN_DEC"];
 
 pub fn arith_env_override(set: impl Fn(&str) -> bool) -> bool {
     ARITH_ENV.iter().any(|name| set(name))

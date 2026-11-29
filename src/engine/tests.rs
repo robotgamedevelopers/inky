@@ -6116,6 +6116,8 @@ fn activation_arena_fits_u32_offsets_at_the_pooled_context_limit() {
     assert_eq!(slab.bt_u64_base(MAX_SPANS - 1, true), (2 * MAX_SPANS - 1) * crate::blocks::SPARSE_MAX_BLKS);
     assert!(u32::try_from(MAX_POOLED_CONTEXT.div_ceil(crate::blocks::BLOCK)).is_ok());
     assert_eq!((MAX_POOLED_CONTEXT + 8) * 4, 8_388_640);
+}
+
 /// Verifies 0-ULP bit-identity on M5 across the production tensor-core kernels
 /// (`k_attn_tc_fixed_blk`, `k_attn_tc_fixed_b`, and `k_attn_tc_grp_dec` with grouped + solo splits)
 /// on both Full (`pos0=250, nrows=17`) and SWA (`pos0=2040, nrows=17, window=1024`) in FP16 and KV4.
