@@ -6436,3 +6436,283 @@ fn tc_attn_cross_kernel_0ulp_m5() {
         }
     }
 }
+
+
+#[test]
+fn decode_sg4_kernel_dispatch_selects_specialized_variants() {
+    assert_eq!(gemm_dec_sg4_kernel(T_Q4_K, false), "k_gemm_dec_sg4");
+    assert_eq!(gemm_dec_sg4_kernel(T_Q4_K, true), "k_gemm_dec_sg4_q4k");
+    assert_eq!(gemm_dec_sg4_kernel(T_Q6_K, true), "k_gemm_dec_sg4_q6k");
+    assert_eq!(gemm_dec_sg4_kernel(T_Q8_0, true), "k_gemm_dec_sg4_q8_0");
+    assert_eq!(gemm_dec_sg4_kernel(T_BF16, true), "k_gemm_dec_sg4_bf16");
+    assert_eq!(gemm_dec_sg4_kernel(T_Q5_0, true), "k_gemm_dec_sg4");
+
+    assert_eq!(moe_dec_sg4_kernel(T_Q4_K, true), "k_moe_dec_sg4_4k_gu_q4k");
+    assert_eq!(moe_dec_sg4_kernel(T_Q5_0, true), "k_moe_dec_sg4_4k_gu_q5_0");
+    assert_eq!(moe_dec_sg4_kernel(T_Q8_0, true), "k_moe_dec_sg4_4k_gu_q8_0");
+    assert_eq!(moe_dec_sg4_kernel(T_Q6_K, true), "k_moe_dec_sg4_4k_gu_q6k");
+    assert_eq!(moe_dec_sg4_kernel(T_Q4_K, false), "k_moe_dec_sg4_4k_dn_q4k");
+    assert_eq!(moe_dec_sg4_kernel(T_Q5_0, false), "k_moe_dec_sg4_4k_dn_q5_0");
+    assert_eq!(moe_dec_sg4_kernel(T_Q8_0, false), "k_moe_dec_sg4_4k_dn_q8_0");
+    assert_eq!(moe_dec_sg4_kernel(T_Q6_K, false), "k_moe_dec_sg4_4k_dn_q6k");
+    assert_eq!(moe_dec_sg4_kernel(T_BF16, false), "k_moe_dec_sg4_4k");
+
+    for &k in KERNELS_NON_MPP {
+        assert!(KERNELS.contains(&k), "KERNELS must include every KERNELS_NON_MPP symbol (`{k}`)");
+    }
+    for (wtype, situ) in [
+        (T_Q4_K, true),
+        (T_Q5_0, true),
+        (T_Q8_0, true),
+        (T_Q6_K, true),
+        (T_Q4_K, false),
+        (T_Q5_0, false),
+        (T_Q8_0, false),
+        (T_Q6_K, false),
+        (T_BF16, false),
+    ] {
+        assert!(KERNELS.contains(&moe_dec_sg4_kernel(wtype, situ)));
+        assert!(KERNELS.contains(&gemm_dec_sg4_kernel(wtype, true)));
+    }
+}
+
+/// Every specialized `k_gemm_dec_sg4_*` and 4 KiB `k_moe_dec_sg4_4k_*` kernel produces bit-for-bit identical
+/// outputs to generic `k_gemm_dec_sg4` and `k_moe_dec_sg4` across Q4_K, Q6_K, Q5_0, Q8_0 and BF16 weights,
+/// 1..=64 tokens, and both gate/up (`situ = 1`) and down (`situ = 0`) expert projections.
+#[test]
+#[ignore = "requires Apple M5 Metal 4 GPU"]
+fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
+    let dev = objc2_metal::MTLCreateSystemDefaultDevice().expect("Metal device required");
+    if !dev.name().to_string().contains("M5") {
+        eprintln!("skipping M5 tensor-core decode bit-identity test on non-M5 device `{}`", dev.name());
+        return;
+    }
+    let src = format!("{}
+{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let klist = [
+        "k_gemm_dec_sg4",
+        "k_gemm_dec_sg4_q4k",
+        "k_gemm_dec_sg4_q6k",
+        "k_gemm_dec_sg4_q8_0",
+        "k_gemm_dec_sg4_bf16",
+        "k_moe_dec_sg4",
+        "k_moe_dec_sg4_4k",
+        "k_moe_dec_sg4_4k_gu_q4k",
+        "k_moe_dec_sg4_4k_gu_q5_0",
+        "k_moe_dec_sg4_4k_gu_q8_0",
+        "k_moe_dec_sg4_4k_gu_q6k",
+        "k_moe_dec_sg4_4k_dn_q4k",
+        "k_moe_dec_sg4_4k_dn_q5_0",
+        "k_moe_dec_sg4_4k_dn_q8_0",
+        "k_moe_dec_sg4_4k_dn_q6k",
+    ];
+    let gpu = Gpu::new_with_lang(&src, &klist, true);
+    let seed = std::cell::Cell::new(0x517c_c1b7_2722_0a95u64);
+    let rnd = || {
+        let mut x = seed.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        seed.set(x);
+        x
+    };
+    let make_weights = |wtype: u32, rows: usize, k: usize| -> (Vec<u8>, usize) {
+        let (blk, bytes) = match wtype {
+            T_Q8_0 => (32, 34),
+            T_Q5_0 => (32, 22),
+            T_Q4_K => (256, 144),
+            T_Q6_K => (256, 210),
+            T_BF16 => (1, 2),
+            _ => unreachable!(),
+        };
+        let row_bytes = (k / blk) * bytes;
+        let mut w: Vec<u8> = (0..rows * row_bytes).map(|_| rnd() as u8).collect();
+        let f16_scale = |r: u64| (0x1800u16 | (r as u16 & 0x03ff) | (((r >> 11) as u16 & 1) << 15)).to_le_bytes();
+        for b in w.chunks_mut(bytes) {
+            match wtype {
+                T_Q8_0 | T_Q5_0 => b[0..2].copy_from_slice(&f16_scale(rnd())),
+                T_Q4_K => {
+                    b[0..2].copy_from_slice(&f16_scale(rnd()));
+                    b[2..4].copy_from_slice(&f16_scale(rnd()));
+                }
+                T_Q6_K => {
+                    b[208..210].copy_from_slice(&f16_scale(rnd()));
+                    for sc in &mut b[192..208] {
+                        *sc = ((rnd() % 9) as i8 - 4) as u8;
+                    }
+                }
+                T_BF16 => {
+                    let bf = 0x3dc0u16.wrapping_add((rnd() & 0x3f) as u16) | (((rnd() >> 8) as u16 & 1) << 15);
+                    b.copy_from_slice(&bf.to_le_bytes());
+                }
+                _ => unreachable!(),
+            }
+        }
+        (w, row_bytes)
+    };
+
+    // 1. Dense single-segment `k_gemm_dec_sg4_*` vs generic `k_gemm_dec_sg4`
+    let k = 512usize;
+    let rows = 48usize;
+    for wtype in [T_Q4_K, T_Q6_K, T_Q8_0, T_BF16] {
+        let spec = gemm_dec_sg4_kernel(wtype, true);
+        assert_ne!(spec, "k_gemm_dec_sg4");
+        let (wbytes, row_bytes) = make_weights(wtype, rows, k);
+        let wbuf = gpu.buffer_with(&wbytes);
+        for t in [1usize, 15, 16, 17, 37, 64] {
+            for hout in [0u32, 1u32] {
+                let x_words = (t * k).div_ceil(2);
+                let out_words = t * rows;
+                let mut arena = vec![0u32; x_words + out_words + 64];
+                for w in arena.iter_mut().take(x_words) {
+                    let h0 = 0x3400u32 | (rnd() as u32 & 0x3ff);
+                    let h1 = 0x3400u32 | ((rnd() >> 16) as u32 & 0x3ff);
+                    *w = h0 | (h1 << 16);
+                }
+                let run_gemm = |kname: &str| -> Vec<u32> {
+                    let mut ar = arena.clone();
+                    for u in &mut ar[x_words..x_words + out_words] {
+                        *u = 0x7fc0_dead;
+                    }
+                    let abuf = gpu.buffer_with(unsafe {
+                        std::slice::from_raw_parts(ar.as_ptr() as *const u8, ar.len() * 4)
+                    });
+                    let mut ga = GemmHArgs { nseg: 1, t: t as u32, ..Default::default() };
+                    ga.seg[0] = HSeg {
+                        w_lo: 0,
+                        w_hi: 0,
+                        row_bytes: row_bytes as u32,
+                        wtype,
+                        nrows: rows as u32,
+                        k: k as u32,
+                        xh_off: 0,
+                        out_off: x_words as u32,
+                        ldo: rows as u32,
+                        wsrc: 0,
+                        hout,
+                        tile_start: 0,
+                    };
+                    let cb = gpu.cmd();
+                    let e = Enc::new(&cb);
+                    e.pso(&gpu.pso(kname));
+                    e.buf(&wbuf, 0, 0);
+                    e.buf(&wbuf, 0, 1);
+                    e.buf(&abuf, 0, 2);
+                    e.bytes(&ga, 5);
+                    e.dispatch((1, rows.div_ceil(16), 1), 128);
+                    e.end();
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    let ptr = abuf.contents().as_ptr() as *const u32;
+                    let n_out = if hout != 0 { (t * rows).div_ceil(2) } else { out_words };
+                    unsafe { std::slice::from_raw_parts(ptr.add(x_words), n_out).to_vec() }
+                };
+                let want = run_gemm("k_gemm_dec_sg4");
+                let got = run_gemm(spec);
+                assert!(want.iter().any(|&u| u != 0x7fc0_dead));
+                assert_eq!(got, want, "dense {spec} mismatch at wtype={wtype} t={t} hout={hout}");
+            }
+        }
+    }
+
+    // 2. MoE 4 KiB `(cb, tile_idx)` specialized `k_moe_dec_sg4_4k_*` vs generic `k_moe_dec_sg4` (including sabotage check)
+    for wtype in [T_Q4_K, T_Q5_0, T_Q8_0, T_Q6_K] {
+        for situ in [false, true] {
+            let spec = moe_dec_sg4_kernel(wtype, situ);
+            let k_moe = if situ { E } else { FF };
+            let nrows = if situ { 2 * FF } else { E };
+            let nexp = 3usize;
+            let (wbytes, row_bytes) = make_weights(wtype, nexp * nrows, k_moe);
+            let expert_bytes = nrows * row_bytes;
+            let wbuf = gpu.buffer_with(&wbytes);
+            let counts = [1usize, 19, 64];
+            let total_as: usize = counts.iter().sum();
+            let x_words = (total_as * k_moe).div_ceil(2);
+            let tl_off = x_words;
+            let ntiles_off = tl_off + counts.len() * 4;
+            let aw_off = ntiles_off + 4;
+            let out_off = aw_off + total_as;
+            let ldo = if situ { FF } else { E };
+            let out_words = (total_as * ldo).div_ceil(2);
+            let mut arena = vec![0u32; out_off + out_words + 64];
+            for w in arena.iter_mut().take(x_words) {
+                let h0 = 0x3400u32 | (rnd() as u32 & 0x3ff);
+                let h1 = 0x3400u32 | ((rnd() >> 16) as u32 & 0x3ff);
+                *w = h0 | (h1 << 16);
+            }
+            let mut as0 = 0usize;
+            for (ti, &cnt) in counts.iter().enumerate() {
+                arena[tl_off + ti * 4] = ti as u32;
+                arena[tl_off + ti * 4 + 1] = as0 as u32;
+                arena[tl_off + ti * 4 + 2] = cnt as u32;
+                arena[tl_off + ti * 4 + 3] = 0;
+                for j in 0..cnt {
+                    arena[aw_off + as0 + j] = (0.125f32 + 0.03f32 * j as f32).to_bits();
+                }
+                as0 += cnt;
+            }
+            arena[ntiles_off] = counts.len() as u32;
+
+            let cb_blocks = if situ { FF / 8 } else { E / 16 };
+            let run_moe = |kname: &str, perturb_w: bool| -> Vec<u32> {
+                let mut ar = arena.clone();
+                for u in &mut ar[out_off..out_off + out_words] {
+                    *u = 0x7fc0_dead;
+                }
+                let wb = if perturb_w {
+                    let mut bad = wbytes.clone();
+                    bad[1] ^= 0x80; bad[18] ^= 0xff;
+                    gpu.buffer_with(&bad)
+                } else {
+                    wbuf.clone()
+                };
+                let abuf = gpu.buffer_with(unsafe {
+                    std::slice::from_raw_parts(ar.as_ptr() as *const u8, ar.len() * 4)
+                });
+                let ma = MoeGemmHArgs {
+                    w_lo: 0,
+                    w_hi: 0,
+                    expert_bytes: expert_bytes as u32,
+                    row_bytes: row_bytes as u32,
+                    wtype,
+                    nrows: nrows as u32,
+                    k: k_moe as u32,
+                    xh_off: 0,
+                    tiles_off: tl_off as u32,
+                    ntiles_off: ntiles_off as u32,
+                    out_off: out_off as u32,
+                    ldo: ldo as u32,
+                    situ: situ as u32,
+                    aw_off: aw_off as u32,
+                    beta: 4.0,
+                    lbeta: 25.0,
+                    gs_lo: 0,
+                    gs_hi: 0,
+                    pad0: 0,
+                    pad1: 0,
+                };
+                let cb = gpu.cmd();
+                let e = Enc::new(&cb);
+                e.pso(&gpu.pso(kname));
+                e.buf(&wb, 0, 0);
+                e.buf(&abuf, 0, 2);
+                e.bytes(&ma, 5);
+                e.dispatch((cb_blocks, counts.len(), 1), 128);
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                let ptr = abuf.contents().as_ptr() as *const u32;
+                unsafe { std::slice::from_raw_parts(ptr.add(out_off), out_words).to_vec() }
+            };
+            let want = run_moe("k_moe_dec_sg4", false);
+            let got = run_moe(spec, false);
+            assert!(want.iter().any(|&u| u != 0x7fc0_dead));
+            assert_eq!(got, want, "MoE {spec} mismatch at wtype={wtype} situ={situ}");
+            if wtype == T_Q4_K && situ {
+                let sab = run_moe(spec, true);
+                assert_ne!(sab, want, "sabotage control must detect perturbed Q4_K weight byte");
+            }
+        }
+    }
+}

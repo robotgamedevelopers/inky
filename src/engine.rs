@@ -232,6 +232,35 @@ const MOE_DEC_CLS: [(&str, usize, usize); NTC_DEC] = [
     ("k_moe_dec_sg8", 128, 256),
     ("k_moe_dec_sg4", 64, 128),
 ];
+
+#[inline]
+pub(crate) fn gemm_dec_sg4_kernel(wtype: u32, single_seg: bool) -> &'static str {
+    if !single_seg {
+        return "k_gemm_dec_sg4";
+    }
+    match wtype {
+        T_Q4_K => "k_gemm_dec_sg4_q4k",
+        T_Q6_K => "k_gemm_dec_sg4_q6k",
+        T_Q8_0 => "k_gemm_dec_sg4_q8_0",
+        T_BF16 => "k_gemm_dec_sg4_bf16",
+        _ => "k_gemm_dec_sg4",
+    }
+}
+
+#[inline]
+pub(crate) fn moe_dec_sg4_kernel(wtype: u32, situ: bool) -> &'static str {
+    match (situ, wtype) {
+        (true, T_Q4_K) => "k_moe_dec_sg4_4k_gu_q4k",
+        (true, T_Q5_0) => "k_moe_dec_sg4_4k_gu_q5_0",
+        (true, T_Q8_0) => "k_moe_dec_sg4_4k_gu_q8_0",
+        (true, T_Q6_K) => "k_moe_dec_sg4_4k_gu_q6k",
+        (false, T_Q4_K) => "k_moe_dec_sg4_4k_dn_q4k",
+        (false, T_Q5_0) => "k_moe_dec_sg4_4k_dn_q5_0",
+        (false, T_Q8_0) => "k_moe_dec_sg4_4k_dn_q8_0",
+        (false, T_Q6_K) => "k_moe_dec_sg4_4k_dn_q6k",
+        _ => "k_moe_dec_sg4_4k",
+    }
+}
 pub const MAX_SPLIT: usize = 256;
 /// Maximum decode lanes grouped onto one shared-KV tile read in `k_attn_grp_dec`.
 pub const DEC_GRP_MAX: usize = 8;
@@ -355,11 +384,24 @@ pub const KERNELS: &[&str] = &[
     "k_gemm_sg4",
     "k_gemm_dec_sg8",
     "k_gemm_dec_sg4",
+    "k_gemm_dec_sg4_q4k",
+    "k_gemm_dec_sg4_q6k",
+    "k_gemm_dec_sg4_q8_0",
+    "k_gemm_dec_sg4_bf16",
     "k_gemm_bf16_dec",
     "k_moe_sg8",
     "k_moe_sg4",
     "k_moe_dec_sg8",
     "k_moe_dec_sg4",
+    "k_moe_dec_sg4_4k",
+    "k_moe_dec_sg4_4k_gu_q4k",
+    "k_moe_dec_sg4_4k_gu_q5_0",
+    "k_moe_dec_sg4_4k_gu_q8_0",
+    "k_moe_dec_sg4_4k_gu_q6k",
+    "k_moe_dec_sg4_4k_dn_q4k",
+    "k_moe_dec_sg4_4k_dn_q5_0",
+    "k_moe_dec_sg4_4k_dn_q8_0",
+    "k_moe_dec_sg4_4k_dn_q6k",
     "k_ctrl_gf",
     "k_moe_route3",
     "k_moe_topk_route3",
@@ -4553,9 +4595,10 @@ impl Engine {
                 pad0: 0,
                 pad1: 0,
             };
-            e.pso(&self.gpu.pso(MOE_DEC_CLS[cls].0));
+            let kname = if cls == 1 { moe_dec_sg4_kernel(w.ty, situ) } else { MOE_DEC_CLS[cls].0 };
+            e.pso(&self.gpu.pso(kname));
             e.bytes(&g, 5);
-            e.dispatch((8, if situ { FF / 8 } else { E / 16 }, 1), tg);
+            e.dispatch((if situ { FF / 8 } else { E / 16 }, 8, 1), tg);
             e.barrier();
         };
         let dense = |e: &Enc, l: &Layer| {
@@ -5529,7 +5572,8 @@ impl Engine {
         if t > 64 {
             self.go(e, cls, "k_gemm_dec_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256);
         } else {
-            self.go(e, cls, "k_gemm_dec_sg4", &a, (1, tiles as usize, 1), 128);
+            let kname = gemm_dec_sg4_kernel(segs[0].wtype, segs.len() == 1);
+            self.go(e, cls, kname, &a, (1, tiles as usize, 1), 128);
         }
     }
     fn hseg(w: &QW, xh: u32, out: u32) -> HSeg {
@@ -7646,7 +7690,7 @@ impl Engine {
             self.mix_t(e, C_OMIX, &[j], n);
             let mut hs = Engine::hseg(&self.output, b.xh[0], lg_off);
             hs.ldo = self.vocab_pad() as u32;
-            self.gemm_h(e, C_LMHEAD, &[hs], n);
+            self.gemm_h_dec(e, C_LMHEAD, &[hs], n, true);
         } else {
             self.mix_t(e, C_OMIX, &[j], n);
             let mut gs = Engine::gseg(&self.output, b.fin, lg_off);
@@ -8774,6 +8818,7 @@ impl Engine {
                 let cls_start = if self.no_grp_moe.get() || n <= 64 { 1 } else { 0 };
                 if self.skip.get() & (1 << C_GU) == 0 {
                     for (c, (name, _, tg)) in MOE_DEC_CLS.iter().enumerate().skip(cls_start) {
+                        let kname = if c == 1 { moe_dec_sg4_kernel(l.gu.ty, true) } else { *name };
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32,
                             w_hi: (l.gu.off >> 32) as u32,
@@ -8784,7 +8829,7 @@ impl Engine {
                             k: es,
                             xh_off: b.xgh,
                             tiles_off: dec_tl_offs[c],
-                            ntiles_off: b.ind + (c * 4) as u32,
+                            ntiles_off: b.ind + (c * 4 + 3) as u32,
                             out_off: b.acth,
                             ldo: FF as u32,
                             situ: 1,
@@ -8796,7 +8841,7 @@ impl Engine {
                             pad0: 0,
                             pad1: 0,
                         };
-                        e.pso(&self.gpu.pso(name));
+                        e.pso(&self.gpu.pso(kname));
                         e.bytes(&g, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
                     }
@@ -8804,6 +8849,7 @@ impl Engine {
                 }
                 if self.skip.get() & (1 << C_DOWN) == 0 {
                     for (c, (name, _, tg)) in MOE_DEC_CLS.iter().enumerate().skip(cls_start) {
+                        let kname = if c == 1 { moe_dec_sg4_kernel(l.dn.ty, false) } else { *name };
                         let d = MoeGemmHArgs {
                             w_lo: l.dn.off as u32,
                             w_hi: (l.dn.off >> 32) as u32,
@@ -8814,7 +8860,7 @@ impl Engine {
                             k: FF as u32,
                             xh_off: b.acth,
                             tiles_off: dec_tl_offs[c],
-                            ntiles_off: b.ind + (c * 4) as u32,
+                            ntiles_off: b.ind + (c * 4 + 3) as u32,
                             out_off: b.yd,
                             ldo: es,
                             situ: 0,
@@ -8826,7 +8872,7 @@ impl Engine {
                             pad0: 0,
                             pad1: 0,
                         };
-                        e.pso(&self.gpu.pso(name));
+                        e.pso(&self.gpu.pso(kname));
                         e.bytes(&d, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC_DEC + c * 4) * 4, *tg);
                     }
