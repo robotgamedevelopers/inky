@@ -364,6 +364,16 @@ check ChunkedCommitLastOnly ChunkedCommit OkImpliesAllDone
 check ChunkedCommitEarlyTail ChunkedCommit SampleAfterChunks
 check ChunkedCommitNoDrain ChunkedCommit DrainedBeforeEncode
 check ChunkedCommitLateWrite ChunkedCommit NoWriteRace
+check DecodePipeline DecodePipeline
+check DecodePipelineDepth3Regions3 DecodePipeline
+check DecodePipelineNoDiscard DecodePipeline NoEmitPastStop
+check DecodePipelineEarlyRelease DecodePipeline NoStaleWrite
+check DecodePipelineCpuLook DecodePipeline EmitExact
+check DecodePipelineAdmitNoDrain DecodePipeline EmitExact
+check DecodePipelineOneRegion DecodePipeline NoWriteRace
+check DecodePipelineDepth3 DecodePipeline NoWriteRace
+check DecodePipelineReachAhead DecodePipeline NeverAhead
+check DecodePipelineReachDiscards DecodePipeline NeverDiscards
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then
