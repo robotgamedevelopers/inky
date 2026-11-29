@@ -132,11 +132,14 @@ fi
 # negative control: the sabotaged spans run (one span bound to the wrong lane's state) must exit 1 AND report SPANS NOT INVARIANT
 # (the exact line `inky spans` prints when its lanes differ, src/main.rs); a crash or any other status does not count
 verdict "spans sabotage" 1 '^SPANS NOT INVARIANT$' env INK_SPANS_SABOTAGE=1 INK_LANES=2 "$B" spans --ref ref/long.tokens -c 4096
-verdict crosspath 0 '^crosspath exact:' "$B" crosspath --ref ref/long.tokens -c 4096
-verdict "crosspath sabotage" 1 '^CROSSPATH MISMATCH$' env INK_CROSSPATH_SABOTAGE=1 "$B" crosspath --ref ref/long.tokens -c 4096
-verdict "crosspath kv4" 0 '^crosspath exact:' "$B" crosspath --kv4 --ref ref/long.tokens -c 4096
-verdict "crosspath kv4 sparse" 0 '^crosspath exact:' "$B" crosspath --kv4 --sparse-topk 128 --sparse-anchors 16 --sparse-min-ctx 65536 --ref ref/long.tokens -c 4096
-verdict "crosspath kv4 sparse active" 1 '^CROSSPATH MISMATCH$' env INK_COMPARE_ENDS=65,257,1025,2049 "$B" crosspath --kv4 --sparse-topk 2 --sparse-anchors 2 --sparse-min-ctx 0 --ref ref/long.tokens -c 4096
+# crosspath compares prefill with decode bit for bit, which holds when both run the same attention kernels. By
+# default prefill attention is on the tensor cores and decode is not, so these run with INK_NO_TC_ATTN=1.
+verdict crosspath 0 '^crosspath exact:' env INK_NO_TC_ATTN=1 "$B" crosspath --ref ref/long.tokens -c 4096
+verdict "crosspath split attention" 1 '^CROSSPATH MISMATCH$' "$B" crosspath --ref ref/long.tokens -c 4096
+verdict "crosspath sabotage" 1 '^CROSSPATH MISMATCH$' env INK_NO_TC_ATTN=1 INK_CROSSPATH_SABOTAGE=1 "$B" crosspath --ref ref/long.tokens -c 4096
+verdict "crosspath kv4" 0 '^crosspath exact:' env INK_NO_TC_ATTN=1 "$B" crosspath --kv4 --ref ref/long.tokens -c 4096
+verdict "crosspath kv4 sparse" 0 '^crosspath exact:' env INK_NO_TC_ATTN=1 "$B" crosspath --kv4 --sparse-topk 128 --sparse-anchors 16 --sparse-min-ctx 65536 --ref ref/long.tokens -c 4096
+verdict "crosspath kv4 sparse active" 1 '^CROSSPATH MISMATCH$' env INK_NO_TC_ATTN=1 INK_COMPARE_ENDS=65,257,1025,2049 "$B" crosspath --kv4 --sparse-topk 2 --sparse-anchors 2 --sparse-min-ctx 0 --ref ref/long.tokens -c 4096
 verdict dbatch 0 '^dbatch exact' env INK_LANES=1,8,33,64,65 INK_DECODE=8 "$B" dbatch --ref ref/long.tokens -c 4096
 verdict "dbatch sabotage" 1 '^DBATCH NOT EXACT$' env INK_DBATCH_SABOTAGE=1 INK_LANES=2 INK_PF=128 INK_DECODE=2 "$B" dbatch --ref ref/long.tokens -c 4096
 verdict blockedinv 0 '^blockedinv exact' "$B" blockedinv --ref ref/long.tokens -c 4160

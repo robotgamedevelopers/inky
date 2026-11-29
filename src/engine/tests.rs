@@ -5707,6 +5707,7 @@ fn kbench_dec_refuses_more_than_one_tile() {
 #[test]
 fn att_tg_rows_matches_the_kernel() {
     assert!(include_str!("../kernels.metal").contains(&format!("#define ATT_TG_ROWS {ATT_TG_ROWS}\n")));
+    assert!(include_str!("../prefill.metal").contains(&format!("#define TC_ATT_ROWS {TC_ATT_TG_ROWS}u\n")));
 }
 
 #[test]
@@ -5753,7 +5754,7 @@ fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
     assert!(!sparse_imm.matches_crosspath_at(imm_ceil));
 
     // Every uncovered knob turns the gate off completely (ceiling == Some(0)).
-    let rejects: [(&str, ArithKnobs); 12] = [
+    let rejects: [(&str, ArithKnobs); 14] = [
         ("no_mpp", ArithKnobs { use_mpp: false, ..ArithKnobs::CROSSPATH }),
         ("no_tensor", ArithKnobs { tensor: false, ..ArithKnobs::CROSSPATH }),
         ("no_hgemm", ArithKnobs { hgemm: false, ..ArithKnobs::CROSSPATH }),
@@ -5766,6 +5767,8 @@ fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
         ("no_grp_dec", ArithKnobs { no_grp_dec: true, ..ArithKnobs::CROSSPATH_KV4 }),
         ("no_grp_moe", ArithKnobs { no_grp_moe: true, ..ArithKnobs::CROSSPATH_KV4 }),
         ("env_override", ArithKnobs { env_override: true, ..ArithKnobs::CROSSPATH_KV4 }),
+        ("split_attn", ArithKnobs { split_attn: true, ..ArithKnobs::CROSSPATH }),
+        ("split_attn kv4", ArithKnobs { split_attn: true, ..ArithKnobs::CROSSPATH_KV4 }),
     ];
     for (name, knobs) in rejects {
         assert!(!knobs.base_matches_crosspath(), "{name} must not match crosspath");
@@ -5780,6 +5783,11 @@ fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
         assert!(arith_env_override(|name| name == var), "{var} must trigger arith_env_override");
     }
     assert!(ARITH_ENV.contains(&"INK_NO_KV4_DC"));
+
+    // prefill and decode attention share a kernel family only when one of the two switches is set
+    assert!(split_attn_env(|_| false));
+    assert!(!split_attn_env(|name| name == "INK_NO_TC_ATTN"));
+    assert!(!split_attn_env(|name| name == "INK_TC_ATTN_DEC"));
 }
 
 #[test]
@@ -6114,4 +6122,317 @@ fn activation_arena_fits_u32_offsets_at_the_pooled_context_limit() {
     assert_eq!(slab.bt_u64_base(MAX_SPANS - 1, true), (2 * MAX_SPANS - 1) * crate::blocks::SPARSE_MAX_BLKS);
     assert!(u32::try_from(MAX_POOLED_CONTEXT.div_ceil(crate::blocks::BLOCK)).is_ok());
     assert_eq!((MAX_POOLED_CONTEXT + 8) * 4, 8_388_640);
+}
+
+/// Verifies 0-ULP bit-identity on M5 across the production tensor-core kernels
+/// (`k_attn_tc_fixed_blk`, `k_attn_tc_fixed_b`, and `k_attn_tc_grp_dec` with grouped + solo splits)
+/// on both Full (`pos0=250, nrows=17`) and SWA (`pos0=2040, nrows=17, window=1024`) in FP16 and KV4.
+/// Run on M5 Max with:
+///   cargo test --release --locked --bin inky tc_attn_cross_kernel_0ulp_m5 -- --ignored --nocapture
+#[test]
+#[ignore = "requires Metal 4 M5 tensor cores"]
+fn tc_attn_cross_kernel_0ulp_m5() {
+    let base_src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let kv4_src = format!("#define KV4 1\n#define KV4_DC_OFF 256u\n{base_src}");
+    let f32_to_f16 = |x: f32| -> u16 { crate::blocks::f32_to_f16_bits(x) };
+
+    for (mode_name, is_kv4, src) in [("fp16", false, base_src.as_str()), ("kv4", true, kv4_src.as_str())] {
+        let gpu = Gpu::new(src, &["k_attn_tc_fixed_blk", "k_attn_tc_fixed_b", "k_attn_tc_dec_solo", "k_attn_tc_grp_dec"]);
+        for (case_name, swa, pos0, kps) in [("full", false, 250usize, 256usize), ("swa", true, 2040usize, 64usize)] {
+            let nrows = 17usize;
+            let total_keys = pos0 + nrows;
+            let n_blks = total_keys.div_ceil(64);
+            let cap = n_blks * 64;
+            let nsplit = fixed_attn_nsplit(swa, total_keys);
+            let nsplit_grid = if swa && total_keys > EXT { nsplit + 1 } else { nsplit };
+            let row_bytes = if is_kv4 { 66usize } else { HD * 2 };
+            let pass_blk_bytes = 2 * NKV * 64 * row_bytes;
+
+            let kv_blk_buf = gpu.buffer(n_blks * pass_blk_bytes);
+            let kv_l2_buf = gpu.buffer(2 * NKV * cap * row_bytes);
+            let bt_buf = gpu.buffer(n_blks * 8);
+            let pb_buf = gpu.buffer(4096 + EXT * NREL * 4);
+
+            let q_words = (nrows * NH * HD).div_ceil(2);
+            let r_words = nrows * NH * NREL;
+            let sink_words = nrows * NH;
+            let part_words = nrows * NH * nsplit * (HD + 2);
+            let desc_words = (nrows * std::mem::size_of::<DecodeSpanDesc>()).div_ceil(4);
+            let max_grps = nrows * (nsplit + 2);
+            let grp_words = (max_grps * std::mem::size_of::<DecAttnGroup>()).div_ceil(4);
+            let total_act_words = q_words + r_words + sink_words + 3 * part_words + desc_words + grp_words + 64;
+            let act_buf = gpu.buffer(total_act_words * 4);
+
+            let mut rng = 0x1234_5678_9ABC_DEF0u64 ^ (if is_kv4 { 0x55 } else { 0 }) ^ (if swa { 0xAA00 } else { 0 });
+            let mut next_f32 = || -> f32 {
+                rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = rng;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                ((z >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+            };
+
+            unsafe {
+                let bt = std::slice::from_raw_parts_mut(bt_buf.contents().as_ptr().cast::<u64>(), n_blks);
+                for (bi, slot) in bt.iter_mut().enumerate() {
+                    *slot = (bi * pass_blk_bytes) as u64;
+                }
+                let pb_f = std::slice::from_raw_parts_mut(pb_buf.contents().as_ptr().cast::<f32>(), 1024 + EXT * NREL);
+                for x in pb_f.iter_mut().skip(1024) {
+                    *x = next_f32() * 0.25;
+                }
+                // Populate identical K/V in paged `kv_blk_buf` and contiguous `kv_l2_buf`
+                let blk_p = kv_blk_buf.contents().as_ptr().cast::<u8>();
+                let l2_p = kv_l2_buf.contents().as_ptr().cast::<u8>();
+                let l2_v_base_bytes = NKV * cap * row_bytes;
+                let blk_v_plane_bytes = NKV * 64 * row_bytes;
+                for plane in 0..2usize {
+                    for g in 0..NKV {
+                        for pos in 0..total_keys {
+                            let mut row_raw = vec![0u8; row_bytes];
+                            if is_kv4 {
+                                for b in row_raw[..64].iter_mut() {
+                                    *b = ((next_f32() + 1.0) * 127.0) as u8;
+                                }
+                                let sc = f32_to_f16((next_f32().abs() + 0.05) * 0.8);
+                                row_raw[64..66].copy_from_slice(&sc.to_le_bytes());
+                            } else {
+                                for c in 0..HD {
+                                    let h = f32_to_f16(next_f32() * 0.9);
+                                    row_raw[c * 2..c * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                                }
+                            }
+                            let bi = pos / 64;
+                            let ib = pos % 64;
+                            let blk_off = bi * pass_blk_bytes + plane * blk_v_plane_bytes + (g * 64 + ib) * row_bytes;
+                            std::ptr::copy_nonoverlapping(row_raw.as_ptr(), blk_p.add(blk_off), row_bytes);
+                            let l2_off = plane * l2_v_base_bytes + (g * cap + pos) * row_bytes;
+                            std::ptr::copy_nonoverlapping(row_raw.as_ptr(), l2_p.add(l2_off), row_bytes);
+                        }
+                    }
+                }
+                let act_p = act_buf.contents().as_ptr().cast::<f32>();
+                let q_u16 = std::slice::from_raw_parts_mut(act_p.cast::<u16>(), nrows * NH * HD);
+                for w in q_u16.iter_mut() {
+                    *w = f32_to_f16(next_f32() * 1.1);
+                }
+                let r_f = std::slice::from_raw_parts_mut(act_p.add(q_words), r_words);
+                for x in r_f.iter_mut() {
+                    *x = next_f32() * 0.5;
+                }
+                let sink_f = std::slice::from_raw_parts_mut(act_p.add(q_words + r_words), sink_words);
+                for x in sink_f.iter_mut() {
+                    *x = next_f32() * 0.7;
+                }
+            }
+
+            let part_blk_off = (q_words + r_words + sink_words) as u32;
+            let part_l2_off = part_blk_off + part_words as u32;
+            let part_dec_off = part_l2_off + part_words as u32;
+            let desc_off = part_dec_off + part_words as u32;
+            let grp_off = desc_off + desc_words as u32;
+
+            // 1. Run Layer 3 paged prefill (`k_attn_tc_fixed_blk`, tg_rows=16)
+            let args_blk = PreparedAttnArgs {
+                pos0: pos0 as u32,
+                window: if swa { EXT as u32 } else { 0 },
+                cap: 0,
+                idx0: 0,
+                k_base: 0,
+                v_base: 0,
+                q_off: 0,
+                r_off: q_words as u32,
+                sink_off: (q_words + r_words) as u32,
+                gate_off: 0,
+                out_off: 0,
+                relbias_w: 4096,
+                part_off: part_blk_off,
+                kps: kps as u32,
+                nsplit: nsplit as u32,
+                half_io: 1,
+                ring: 0,
+                full_budget: 0,
+                kv4_slot: 0,
+                tg_rows: TC_ATT_TG_ROWS as u32,
+                nrows: nrows as u32,
+                pad: [0; 3],
+            };
+            {
+                let cb = gpu.cmd();
+                let e = Enc::new(&cb);
+                e.buf(&pb_buf, 0, 1);
+                e.buf(&act_buf, 0, 2);
+                e.buf(&kv_blk_buf, 0, 3);
+                e.bytes(&args_blk, 5);
+                e.buf(&bt_buf, 0, 8);
+                e.buf(&kv_blk_buf, 0, 10);
+                e.buf(&kv_blk_buf, 0, 11);
+                e.buf(&kv_blk_buf, 0, 12);
+                e.pso(&gpu.pso("k_attn_tc_fixed_blk"));
+                e.dispatch((nsplit_grid, NKV, nrows.div_ceil(TC_ATT_TG_ROWS)), 96);
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                Engine::assert_cmd_ok(&cb, "k_attn_tc_fixed_blk");
+            }
+
+            // 2. Run Layer 2 contiguous prefill (`k_attn_tc_fixed_b`, tg_rows=16)
+            let v_base_l2 = if is_kv4 { (NKV * cap) as u32 } else { (NKV * cap * HD) as u32 };
+            let args_l2 = PreparedAttnArgs {
+                cap: cap as u32,
+                v_base: v_base_l2,
+                part_off: part_l2_off,
+                ..args_blk
+            };
+            {
+                let cb = gpu.cmd();
+                let e = Enc::new(&cb);
+                e.buf(&pb_buf, 0, 1);
+                e.buf(&act_buf, 0, 2);
+                e.buf(&kv_l2_buf, 0, 3);
+                e.bytes(&args_l2, 5);
+                e.pso(&gpu.pso("k_attn_tc_fixed_b"));
+                e.dispatch((nsplit_grid, NKV, nrows.div_ceil(TC_ATT_TG_ROWS)), 96);
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                Engine::assert_cmd_ok(&cb, "k_attn_tc_fixed_b");
+            }
+
+            // 3. Run Layer 3 grouped + solo decode (`k_attn_tc_grp_dec`) over all 17 rows
+            let groups: Vec<DecAttnGroup>;
+            let mut ranges = Vec::with_capacity(nrows);
+            unsafe {
+                let descs = std::slice::from_raw_parts_mut(
+                    act_buf.contents().as_ptr().cast::<f32>().add(desc_off as usize).cast::<DecodeSpanDesc>(),
+                    nrows,
+                );
+                for (r, d) in descs.iter_mut().enumerate() {
+                    let pos = pos0 + r;
+                    let p_hi = pos + 1;
+                    let swa_first = p_hi.saturating_sub(EXT);
+                    let swa_ns = fixed_split_count(swa_first, p_hi, 64);
+                    let full_ns = fixed_split_count(0, p_hi, 256);
+                    *d = DecodeSpanDesc {
+                        tok_id: 0,
+                        pos: pos as u32,
+                        cs_base: 0,
+                        bt_full_base: 0,
+                        bt_win_base: 0,
+                        part_off: part_dec_off + (r * NH * nsplit * (HD + 2)) as u32,
+                        swa_nkeys: (p_hi - swa_first) as u32,
+                        swa_first_pos: swa_first as u32,
+                        swa_kps: 64,
+                        swa_nsplit: nsplit as u32,
+                        full_nkeys: p_hi as u32,
+                        full_kps: 256,
+                        full_nsplit: nsplit as u32,
+                        full_tau: 1.0,
+                        swa_tau: 1.0,
+                        full_recent_start: 0,
+                    };
+                    let _ = (swa_ns, full_ns);
+                    ranges.push(if swa { (swa_first, p_hi) } else { (0, p_hi) });
+                }
+                groups = build_decode_groups(&ranges, kps, false, |_, bi| Some((bi as u32, 1)));
+                let grps_dst = std::slice::from_raw_parts_mut(
+                    act_buf.contents().as_ptr().cast::<f32>().add(grp_off as usize).cast::<DecAttnGroup>(),
+                    groups.len(),
+                );
+                grps_dst.copy_from_slice(&groups);
+            }
+            let ga = AttnGrpDecArgs {
+                desc_off,
+                grp_off,
+                qp_off: 0,
+                rp_off: q_words as u32,
+                kv_cur_off: 0,
+                sink_off: (q_words + r_words) as u32,
+                relbias_w: 4096,
+                pass_idx: 0,
+                kps: kps as u32,
+                swa: (swa as u32) | 4u32,
+                pad0: 0,
+                pad1: 0,
+            };
+            {
+                let cb = gpu.cmd();
+                let e = Enc::new(&cb);
+                e.buf(&pb_buf, 0, 1);
+                e.buf(&act_buf, 0, 2);
+                e.buf(&kv_blk_buf, 0, 3);
+                e.bytes(&ga, 5);
+                e.buf(&bt_buf, 0, 8);
+                e.buf(&kv_blk_buf, 0, 10);
+                e.buf(&kv_blk_buf, 0, 11);
+                e.buf(&kv_blk_buf, 0, 12);
+                let n_solo_g = groups.iter().filter(|g| g.count == 1).count();
+                let n_sh_g = groups.len() - n_solo_g;
+                // build_decode_groups places shared (count > 1) or solo; split them into solo + shared slices to test both kernels!
+                let solo_vec: Vec<DecAttnGroup> = groups.iter().copied().filter(|g| g.count == 1).collect();
+                let sh_vec: Vec<DecAttnGroup> = groups.iter().copied().filter(|g| g.count > 1).collect();
+                unsafe {
+                    let grps_dst = std::slice::from_raw_parts_mut(
+                        act_buf.contents().as_ptr().cast::<f32>().add(grp_off as usize).cast::<DecAttnGroup>(),
+                        groups.len(),
+                    );
+                    grps_dst[..solo_vec.len()].copy_from_slice(&solo_vec);
+                    grps_dst[solo_vec.len()..].copy_from_slice(&sh_vec);
+                }
+                if n_solo_g > 0 {
+                    e.pso(&gpu.pso("k_attn_tc_dec_solo"));
+                    e.dispatch((n_solo_g, NKV, 1), 96);
+                }
+                if n_sh_g > 0 {
+                    let ga_sh = AttnGrpDecArgs {
+                        grp_off: grp_off + (n_solo_g * std::mem::size_of::<DecAttnGroup>() / 4) as u32,
+                        ..ga
+                    };
+                    e.bytes(&ga_sh, 5);
+                    e.pso(&gpu.pso("k_attn_tc_grp_dec"));
+                    e.dispatch((n_sh_g, NKV, 1), 96);
+                }
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                Engine::assert_cmd_ok(&cb, "k_attn_tc_grp_dec");
+            }
+
+            // Compare all active splits bit-for-bit (0 ULP!) across L3 prefill, L2 prefill, and L3 grouped+solo decode
+            unsafe {
+                let p_blk = std::slice::from_raw_parts(act_buf.contents().as_ptr().cast::<f32>().add(part_blk_off as usize), part_words);
+                let p_l2 = std::slice::from_raw_parts(act_buf.contents().as_ptr().cast::<f32>().add(part_l2_off as usize), part_words);
+                let p_dec = std::slice::from_raw_parts(act_buf.contents().as_ptr().cast::<f32>().add(part_dec_off as usize), part_words);
+                for (r, &(first, end)) in ranges.iter().enumerate() {
+                    let count = fixed_split_count(first, end, kps);
+                    for h in 0..NH {
+                        for sp in 0..count {
+                            let idx = ((r * NH + h) * nsplit + sp) * (HD + 2);
+                            for d in 0..(HD + 2) {
+                                assert_eq!(
+                                    p_blk[idx + d].to_bits(),
+                                    p_l2[idx + d].to_bits(),
+                                    "{mode_name}/{case_name} L3_pf vs L2_pf diff at r={r} h={h} sp={sp} d={d}: {} vs {}",
+                                    p_blk[idx + d],
+                                    p_l2[idx + d]
+                                );
+                                assert_eq!(
+                                    p_blk[idx + d].to_bits(),
+                                    p_dec[idx + d].to_bits(),
+                                    "{mode_name}/{case_name} L3_pf vs grp_dec diff at r={r} h={h} sp={sp} d={d}: {} vs {}",
+                                    p_blk[idx + d],
+                                    p_dec[idx + d]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "[tc-0ulp] {mode_name}/{case_name} (pos0={pos0}, nrows={nrows}, kps={kps}, groups={}): L3_pf == L2_pf == grp_dec 0-ULP EXACT",
+                groups.len()
+            );
+        }
+    }
 }

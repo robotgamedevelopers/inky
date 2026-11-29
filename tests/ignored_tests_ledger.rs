@@ -180,6 +180,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "engine::tests::sub4bit_quant_real_model_lmhead_logits_cosine_and_top1_on_m5",
         ),
         (
+            "src/engine/tests.rs",
+            "tc_attn_cross_kernel_0ulp_m5",
+            ".github/workflows/nightly.yml",
+            "engine::tests::tc_attn_cross_kernel_0ulp_m5",
+        ),
+        (
             "src/gguf.rs",
             "multi_layer_native_checkpoint_gguf_loads_nv4_gscale_and_mx8",
             ".github/workflows/nightly.yml",
