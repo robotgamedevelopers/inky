@@ -210,7 +210,8 @@ source mutations required to produce TLC counterexamples.
 ## Serve scheduler traces (`ServeStepTrace`)
 
 `scripts/check-serve-step-traces.sh` replays decisions taken by `ServeStepPlanner` against
-`specs/ServeStepTrace.tla` across 33 deterministic workloads (and can replay recorded JSONL
+`specs/ServeStepTrace.tla` across 33 deterministic workloads (share 0, 35, 60 and 100; each frame is a plan or a
+step-time charge, and the share credit is chained across frames) (and can replay recorded JSONL
 from `serve::scheduler_trace::dump` or Metal serving runs via `--replay`), pinning source
 mutations to TLC counterexamples.
 
@@ -223,7 +224,7 @@ bash scripts/check-serve-step-traces.sh --replay /tmp/serve-seed-1.jsonl
 ## `CacheScheduler`, trace checkers, and the HTTP 429 rule
 
 See [CACHE_SCHEDULER.md](CACHE_SCHEDULER.md) for the full `CacheScheduler.tla` model
-(`11` positive configs and `19` reversed witnesses in `specs/run_cache_scheduler.sh`).
+(`13` positive configs and `22` reversed witnesses in `specs/run_cache_scheduler.sh`).
 
 - **HTTP 429 capacity refusal vs 60-second queue-wait timeout**:
   1. *Capacity / queue-limit refusal*: `CacheScheduler.tla` models atomic arrival refusal

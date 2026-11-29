@@ -136,3 +136,22 @@ Adoptium OpenJDK `21.0.12.1`, `-Xmx8g`, `-XX:+UseParallelGC`, `TLC_WORKERS=8`:
 | `StepOverBudget` | `Bug="step_over_budget"` | 274 | 116 | 1.495 | `StepBudgetHolds` violated |
 | `QueueOverflow` | `Bug="queue_overflow"` | 39 | 38 | 1.067 | `QueueBounded` violated |
 | `SealedMutated` | `Bug="mutate_sealed"` | 311 | 135 | 1.649 | `ActionSealedImmutable` violated |
+
+## Serving share receipts (2026-11-28)
+
+Apple M3 Ultra (shared, other builds running), cached `tla2tools-df7cef5d.jar` (TLC
+`2026.11.28.004411`, rev `40a7882`; the upstream jar pin did not resolve), `TLC_WORKERS=8`.
+The whole runner passed; the eleven earlier positive configs reproduce the generated and
+distinct counts of the table above exactly (the serving variable stays at its initial value).
+
+| Run | Key bounds / witness `Bug` | Generated | Distinct | Result |
+| --- | --- | ---: | ---: | --- |
+| `CacheSchedulerPrefillShare` | `{a,b}`, `req={2,4}`, `MaxSpan=1`, `MaxBypass=2`, `ServeSteps`, share `1/2`, cost `1..2`, `Spec` with liveness | 80,693 | 21,675 | PASS |
+| `CacheSchedulerPrefillShare23` | as above, share `2/3`, safety | 191,349 | 51,418 | PASS |
+| `PrefillShareStarved` | `Bug="share_starves_prefill"` (the tick-only policy) | 22,576 | 7,409 | `PrefillShareFloor` violated |
+| `DecodeShareStarved` | `Bug="share_starves_decode"` (prefill whenever no decoder is at the ceiling) | 14,696 | 4,580 | `DecodeShareFloor` violated |
+| `ShareTargetInfeasible` | `Bug="unconditional_share"`, share `2/3`: ceiling-forced steps counted | 112,822 | 31,613 | `PrefillShareFloor` violated |
+
+`ShareTargetInfeasible` runs the correct policy and fails only because it holds the share
+target against steps the ceiling forced: short prefill steps against long decode steps make
+the target infeasible under `MaxBypass` (Stella Codex's counterexample on `1da1f05`).
