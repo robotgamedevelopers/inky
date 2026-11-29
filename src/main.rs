@@ -102,6 +102,8 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     explicitly allow a non-loopback bind without a key
   --lanes N         active inference lanes (defaults to this machine's tuning)
   --queue N         waiting requests (default 64)
+  --prefill-share S share of GPU time for prompt prefill while replies are decoding, in [0, 1]
+                    (default 0.6; 0 = prefill only after 16 bypassed steps)
   --effort E        default reasoning effort (default low)
   --thinking-budget N
                     hard cap on thinking tokens before forcing <|end_message|> (default 0 = unlimited)
@@ -253,6 +255,17 @@ fn parse_loopcd_omega(flag: &str, value: &str) -> Result<f32, String> {
         return Err(format!("{flag} must be a finite number between 0 and 4"));
     }
     Ok(omega)
+}
+
+/// Parse a share in [0, 1] with at most two decimals into a percent.
+fn parse_prefill_share(flag: &str, value: &str) -> Result<u32, String> {
+    let err = || format!("{flag} must be a number between 0 and 1 with at most two decimals");
+    let share: f64 = value.parse().map_err(|_| err())?;
+    let percent = share * 100.0;
+    if !share.is_finite() || !(0.0..=1.0).contains(&share) || (percent - percent.round()).abs() > 1e-6 {
+        return Err(err());
+    }
+    Ok(percent.round() as u32)
 }
 
 fn parse_draft_k(flag: &str, value: &str) -> Result<usize, String> {
@@ -426,6 +439,7 @@ fn parse_serve(
         kv_stitch: true,
         ikv_dir: None,
         ikv_hmac_key: None,
+        prefill_share: serve::DEFAULT_PREFILL_SHARE,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
@@ -469,6 +483,7 @@ fn parse_serve(
                 o.key = Some(key);
             }
             "--queue" => o.queue = parse_usize(flag, value()?)?,
+            "--prefill-share" => o.prefill_share = parse_prefill_share(flag, value()?)?,
             "--thinking-budget" => o.thinking_budget = parse_usize(flag, value()?)?,
             "--loopcd" => o.loopcd_omega = parse_loopcd_omega(flag, value()?)?,
             "--record-dir" => o.record_dir = Some(std::path::PathBuf::from(value()?)),
@@ -899,6 +914,22 @@ mod cli_tests {
             }
         }
         assert!(serve::is_private_ip("100.64.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn prefill_share_serve_flag_parsing() {
+        assert_eq!(serve_args(&[]).unwrap().prefill_share, 60);
+        assert_eq!(serve_args(&["--prefill-share", "0"]).unwrap().prefill_share, 0);
+        assert_eq!(serve_args(&["--prefill-share", "0.55"]).unwrap().prefill_share, 55);
+        assert_eq!(serve_args(&["--prefill-share", "1"]).unwrap().prefill_share, 100);
+        for bad in ["-0.1", "1.5", "nan", "inf", "0.555", "abc"] {
+            assert_eq!(
+                serve_args(&["--prefill-share", bad]).err().as_deref(),
+                Some("--prefill-share must be a number between 0 and 1 with at most two decimals"),
+                "{bad}"
+            );
+        }
+        assert_eq!(serve_args(&["--prefill-share"]).err().as_deref(), Some("missing value for --prefill-share"));
     }
 
     #[test]
