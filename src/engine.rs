@@ -5106,6 +5106,7 @@ impl Engine {
         if self.skip.get() & (1 << cls) != 0 {
             return;
         }
+        e.tag(cls);
         e.pso(&self.gpu.pso(pso));
         e.bytes(args, 5);
         e.dispatch(grid, tg);
@@ -5114,6 +5115,7 @@ impl Engine {
         if self.skip.get() & (1 << cls) != 0 {
             return;
         }
+        e.tag(cls);
         e.pso(&self.gpu.pso(pso));
         e.bytes(args, 5);
         e.dispatch(grid, tg);
@@ -5145,6 +5147,7 @@ impl Engine {
             a.seg[i].tg_start = tg;
             tg += s.nrows.div_ceil(8);
         }
+        e.tag(cls);
         e.pso(&self.gpu.pso("k_mvb"));
         e.bytes(&a, 5);
         e.bytes(&[n as u32, self.ar.total], 8);
@@ -5169,6 +5172,7 @@ impl Engine {
             for j in jobs {
                 let j = MixJob { ntok: t as u32, ..*j };
                 let name = if j.q_off < 0 { "k_mix_b_id".to_string() } else { format!("k_mix_b_{}_{}", j.n_s, j.n_q) };
+                e.tag(cls);
                 e.pso(&self.gpu.pso(&name));
                 e.bytes(&j, 5);
                 e.dispatch((t.div_ceil(4), 1, 1), 128);
@@ -5176,6 +5180,7 @@ impl Engine {
             e.barrier();
             return;
         }
+        e.tag(cls);
         e.pso(&self.gpu.pso("k_mix"));
         e.bytes_slice(jobs, 5);
         e.dispatch((jobs.len(), t, 1), 768);
@@ -5390,6 +5395,7 @@ impl Engine {
         if self.skip.get() & (1 << cls) != 0 {
             return;
         }
+        e.tag(cls);
         e.pso(&self.gpu.pso("k_tohalf"));
         e.bytes(&a, 5);
         e.dispatch((k.div_ceil(1024), rows, 1), 256);
