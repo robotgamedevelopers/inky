@@ -272,6 +272,29 @@ Measured on Apple M5 Max (128 GB) in [`docs/releases/v0.2.3.md`](releases/v0.2.3
 
 ---
 
+### 4D. Decode Lookahead (`inky serve --pipeline-depth 2`), Studio M3 Ultra, NOISY
+
+Measured 2026-11-28 on the studio M3 Ultra while other jobs shared the GPU (`Device Utilization` read 99% before every
+run), so absolute numbers are not comparable with the M5 Max tables; read the pairs, run back to back in A-B-B-A order.
+`inky serve -c 4096 -n 1024` (default flags: `--kv4`, sparse top-k passthrough at this length), `tools/load -predict 128
+-top-k 0 -top-p 1 -seeds` (GPU Gumbel sampling, so every lane can be looked ahead), ~40-token prompts. Per-step means
+come from the summary line (`INKY_SERVE_SUMMARY_SECS=5`) over full-occupancy intervals: `wall` is the time between
+back-to-back decode step completions, `GPU` the command buffers' busy time.
+
+| Lanes | Depth | Wall (`ms/step`) | GPU (`ms/step`) | Host gap | `tok/s` (best of 2) | Responses |
+|---:|---:|---:|---:|---:|---:|---|
+| 8 | 1 | 103.00 | 101.86 | 1.14 | 58 | |
+| 8 | 2 | 179.87 | 179.86 | 0.01 | 43 | identical to depth 1 |
+| 32 | 1 | 128.98 | 127.86 | 1.12 | 204 | |
+| 32 | 2 | 129.26 | 129.26 | 0.00 | 194 | identical to depth 1 |
+| 64 | 1 | 166.91 | 165.74 | 1.17 | 344 | |
+| 64 | 2 | 167.47 | 167.47 | 0.00 | 342 | identical to depth 1 |
+
+The lookahead removes the host's share of the step (wall equals GPU), but in `inky serve` that share is only about
+1.1-1.2 ms per step at 8 to 64 lanes, under 1% of a step; the 8-lane pair moved with the other GPU jobs, not with the
+depth. The ~42 ms gap in section 4A is `dbatch`'s (its Layer 2 encode and timing), not the server's. Every response of
+all four runs per lane count was byte-identical.
+
 ## 5. End-to-End `inky serve` Multi-Turn Replay (`tools/replay`)
 
 ### 5A. Real Fleet Production Replay (`1,242` Turns, `-c 65536 --kv8`, `8..96` Lanes on M5 Max 128 GB)
