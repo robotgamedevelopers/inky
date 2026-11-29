@@ -2949,8 +2949,10 @@ kernel void k_dspark_reject(
 
 #define WHT2_NSUB 8u
 #define WHT2_SUB_TOKS 8u
-#define SPARSE_MAX_BLKS 4096u
-#define SPARSE_MASK_WORDS 128u
+#define SPARSE_MAX_BLKS 32768u
+#define SPARSE_WIDE_CAND_CAP 4352u
+#define SPARSE_4K_MAX_BLKS 4096u
+#define SPARSE_4K_MASK_WORDS 128u
 #define SPARSE_1K_MAX_BLKS 1024u
 #define SPARSE_1K_MASK_WORDS 32u
 
@@ -3756,20 +3758,288 @@ kernel void k_score_full_sketch_dec(
 #ifndef KV4
     threadgroup float  wht_sh[256];
 #endif
-    threadgroup uint   sc_ord[SPARSE_MAX_BLKS];
+    threadgroup uint   sc_ord[SPARSE_4K_MAX_BLKS];
     threadgroup atomic_uint hist[256];
-    threadgroup atomic_uint sel_mask[SPARSE_MASK_WORDS];
+    threadgroup atomic_uint sel_mask[SPARSE_4K_MASK_WORDS];
     threadgroup uint   pop_scan[8];
     threadgroup uint   g_cut_prefix;
     threadgroup uint   g_cut_rem;
 
-    score_full_sketch_dec_impl<SPARSE_MAX_BLKS, SPARSE_MASK_WORDS>(
+    score_full_sketch_dec_impl<SPARSE_4K_MAX_BLKS, SPARSE_4K_MASK_WORDS>(
         A, a, BT_ALL, SKETCH, SPARSE_BUF, qs4,
 #ifndef KV4
         wht_sh,
 #endif
         sc_ord, hist, sel_mask, pop_scan, g_cut_prefix, g_cut_rem, tgp, tid, sg, lane
     );
+}
+
+// Ultra-long-context (`> 256K` up to `2M` tokens = `32,768` 64-token blocks) WHT-2bit-sketch scorer
+// using a single-pass chunked SRAM Top-K tournament (`SPARSE_WIDE_CAND_CAP = 4,352` `(ord, blk)` pairs in <= 29 KB TG SRAM,
+// zero extra global scratch buffers, 100% bit-identical block selection & ascending tie-breaking to `select_sparse_topk_cpu`).
+// Grid: (NKV, n_tasks, 1), TG = 256 threads (8 simdgroups).
+kernel void k_score_full_sketch_dec_wide(
+    device const float * A [[buffer(2)]],
+    constant ScoreFullSketchArgs & a [[buffer(5)]],
+    device const ulong * BT_ALL [[buffer(8)]],
+    device const Wht2HeadSketch * SKETCH [[buffer(13)]],
+    device uint * SPARSE_BUF [[buffer(14)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float4 qs4[3][HD / 4];
+#ifndef KV4
+    threadgroup float  wht_sh[256];
+#endif
+    threadgroup uint   cand_ord[SPARSE_WIDE_CAND_CAP];
+    threadgroup ushort cand_blk[SPARSE_WIDE_CAND_CAP];
+    threadgroup atomic_uint hist[256];
+    threadgroup uint   pop_scan[8];
+    threadgroup uint   g_cut_prefix;
+    threadgroup uint   g_cut_rem;
+
+    const uint g = tgp.x, u_task = tgp.y;
+    if (u_task >= a.n_tasks) return;
+    device const SparseDecTask & task = ((device const SparseDecTask *) (SPARSE_BUF + a.tasks_u32_off))[u_task];
+    const bool half_io = (task.flags & 1u) != 0u;
+
+#ifdef KV4
+    if (tid < 128u) {
+        for (uint h = 0u; h < 3u; h++) {
+            const uint H = g * 3u + h;
+            const float qv = half_io
+                ? float(((device const half *) (A + task.qp_off))[H * HD + tid])
+                : A[task.qp_off + H * HD + tid];
+            ((threadgroup float *) qs4[h])[tid] = qv;
+        }
+    }
+#else
+    {
+        const ushort half_id = tid >> 7;
+        const ushort ltid = tid & 127u;
+        const ushort lsg = sg & 3u;
+        const uint H = g * 3u + uint(half_id);
+        const float qv = half_io
+            ? float(((device const half *) (A + task.qp_off))[H * HD + ltid])
+            : A[task.qp_off + H * HD + ltid];
+        float x = sparse_rademacher_sign(a.pass_idx, g, ltid) * qv;
+        float o;
+        o = simd_shuffle_xor(x, 1);  x = (lane & 1)  ? (o - x) : (x + o);
+        o = simd_shuffle_xor(x, 2);  x = (lane & 2)  ? (o - x) : (x + o);
+        o = simd_shuffle_xor(x, 4);  x = (lane & 4)  ? (o - x) : (x + o);
+        o = simd_shuffle_xor(x, 8);  x = (lane & 8)  ? (o - x) : (x + o);
+        o = simd_shuffle_xor(x, 16); x = (lane & 16) ? (o - x) : (x + o);
+        wht_sh[tid] = x;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const ushort base = half_id * 128u;
+        const float a0 = wht_sh[base + lane], a1 = wht_sh[base + 32u + lane];
+        const float a2 = wht_sh[base + 64u + lane], a3 = wht_sh[base + 96u + lane];
+        const float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
+        float r = (lsg == 0) ? (b0 + b2) : (lsg == 1 ? (b1 + b3) : (lsg == 2 ? (b0 - b2) : (b1 - b3)));
+        ((threadgroup float *) qs4[half_id])[ltid] = r * 0.08838834764831845f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float x2 = 0.0f;
+        if (half_id == 0u) {
+            const uint H2 = g * 3u + 2u;
+            const float qv2 = half_io
+                ? float(((device const half *) (A + task.qp_off))[H2 * HD + ltid])
+                : A[task.qp_off + H2 * HD + ltid];
+            x2 = sparse_rademacher_sign(a.pass_idx, g, ltid) * qv2;
+        }
+        o = simd_shuffle_xor(x2, 1);  x2 = (lane & 1)  ? (o - x2) : (x2 + o);
+        o = simd_shuffle_xor(x2, 2);  x2 = (lane & 2)  ? (o - x2) : (x2 + o);
+        o = simd_shuffle_xor(x2, 4);  x2 = (lane & 4)  ? (o - x2) : (x2 + o);
+        o = simd_shuffle_xor(x2, 8);  x2 = (lane & 8)  ? (o - x2) : (x2 + o);
+        o = simd_shuffle_xor(x2, 16); x2 = (lane & 16) ? (o - x2) : (x2 + o);
+        wht_sh[tid] = x2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (half_id == 0u) {
+            const float c0 = wht_sh[lane], c1 = wht_sh[32u + lane], c2 = wht_sh[64u + lane], c3 = wht_sh[96u + lane];
+            const float d0 = c0 + c1, d1 = c0 - c1, d2 = c2 + c3, d3 = c2 - c3;
+            float r2 = (lsg == 0) ? (d0 + d2) : (lsg == 1 ? (d1 + d3) : (lsg == 2 ? (d0 - d2) : (d1 - d3)));
+            ((threadgroup float *) qs4[2])[ltid] = r2 * 0.08838834764831845f;
+        }
+    }
+#endif
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float sink[3];
+    for (int h = 0; h < 3; h++) sink[h] = A[task.sink_off + g * 3u + uint(h)];
+
+    const uint capped_total_blks = min(task.total_blks, SPARSE_MAX_BLKS);
+    const uint capped_anchor_blks = min(task.anchor_blks, capped_total_blks);
+    const uint capped_recent_start = min(task.recent_start_blk, capped_total_blks);
+    const uint capped_far_start = clamp(task.far_start_blk, capped_anchor_blks, capped_recent_start);
+    const uint nfar = min(task.n_far_blks, capped_recent_start - capped_far_start);
+    const uint K_ret = min(task.top_k, min(nfar, SPARSE_4K_MAX_BLKS - 1u));
+
+    const ushort sb = lane >> 2;
+    const ushort pp = lane & 3u;
+    device const ulong * BT = (a.is_paged != 0u) ? (BT_ALL + task.bt_full_base) : nullptr;
+
+    uint running_m = 0u;
+    if (K_ret > 0u && nfar > 0u) {
+        uint far_off = 0u;
+        while (far_off < nfar) {
+            const uint chunk_cap = SPARSE_WIDE_CAND_CAP - running_m;
+            const uint chunk_len = min(nfar - far_off, chunk_cap);
+            for (uint q = sg; q < chunk_len; q += 8u) {
+                const uint blk = capped_far_start + far_off + q;
+                uint pool_idx = blk;
+                bool blk_ok = true;
+                if (a.is_paged != 0u) {
+                    const ulong entry = BT[blk];
+                    if (entry == KV_CLEARED_ENTRY) blk_ok = false;
+                    else pool_idx = sparse_bt_pool_index(entry, a.slots_per_slab);
+                }
+                float best_s = -1.0e30f;
+                if (blk_ok) {
+                    device const Wht2HeadSketch * sm =
+                        SKETCH + ((ulong(pool_idx) * 8ul + ulong(a.pass_idx)) * ulong(NKV) + ulong(g));
+                    const float sc = float(sm->sc_sk[sb]);
+                    const uint2 w2 = *(device const uint2 *) (sm->k_sk[sb] + pp * 2u);
+                    float acc[3] = {0.0f, 0.0f, 0.0f};
+                    if (sc > 0.0f) {
+                        #pragma unroll
+                        for (int i = 0; i < 2; i++) {
+                            const uint u = w2[i];
+                            const float4 k0 = float4(WHT2_LM2_VAL[u & 3u], WHT2_LM2_VAL[(u >> 2) & 3u], WHT2_LM2_VAL[(u >> 4) & 3u], WHT2_LM2_VAL[(u >> 6) & 3u]);
+                            const float4 k1 = float4(WHT2_LM2_VAL[(u >> 8) & 3u], WHT2_LM2_VAL[(u >> 10) & 3u], WHT2_LM2_VAL[(u >> 12) & 3u], WHT2_LM2_VAL[(u >> 14) & 3u]);
+                            const float4 k2 = float4(WHT2_LM2_VAL[(u >> 16) & 3u], WHT2_LM2_VAL[(u >> 18) & 3u], WHT2_LM2_VAL[(u >> 20) & 3u], WHT2_LM2_VAL[(u >> 22) & 3u]);
+                            const float4 k3 = float4(WHT2_LM2_VAL[(u >> 24) & 3u], WHT2_LM2_VAL[(u >> 26) & 3u], WHT2_LM2_VAL[(u >> 28) & 3u], WHT2_LM2_VAL[(u >> 30) & 3u]);
+                            for (int h = 0; h < 3; h++) {
+                                acc[h] += dot(qs4[h][pp * 8 + i * 4 + 0], k0) + dot(qs4[h][pp * 8 + i * 4 + 1], k1)
+                                        + dot(qs4[h][pp * 8 + i * 4 + 2], k2) + dot(qs4[h][pp * 8 + i * 4 + 3], k3);
+                            }
+                        }
+                    }
+                    for (int h = 0; h < 3; h++) {
+                        float s = acc[h];
+                        s += simd_shuffle_xor(s, 1);
+                        s += simd_shuffle_xor(s, 2);
+                        if (sc > 0.0f) best_s = max(best_s, s * sc - sink[h]);
+                    }
+                }
+                const float page_s = simd_max(best_s);
+                if (lane == 0) {
+                    cand_ord[running_m + q] = sparse_float_to_ord(page_s);
+                    cand_blk[running_m + q] = ushort(blk);
+                }
+            }
+            const uint total_cand = running_m + chunk_len;
+            far_off += chunk_len;
+            if (tid == 0) {
+                g_cut_prefix = 0u;
+                g_cut_rem = K_ret;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (total_cand <= K_ret) {
+                running_m = total_cand;
+                continue;
+            }
+
+            // Exact 4-pass 8-bit radix Top-K threshold over `cand_ord[0..total_cand]`.
+            for (int rpass = 0; rpass < 4; rpass++) {
+                const uint shift = uint((3 - rpass) * 8);
+                const uint mask_shift = (rpass == 0) ? 0u : uint((4 - rpass) * 8);
+                const uint prefix = g_cut_prefix;
+                atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint idx = tid; idx < total_cand; idx += 256u) {
+                    const uint u = cand_ord[idx];
+                    if (rpass == 0 || (u >> mask_shift) == prefix) {
+                        atomic_fetch_add_explicit(&hist[(u >> shift) & 255u], 1u, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0) {
+                    uint acc = 0u, chosen = 0u;
+                    const uint target = g_cut_rem;
+                    for (int bi = 255; bi >= 0; bi--) {
+                        const uint c = atomic_load_explicit(&hist[bi], memory_order_relaxed);
+                        if (acc + c >= target) { chosen = uint(bi); break; }
+                        acc += c;
+                    }
+                    g_cut_prefix = (prefix << 8) | chosen;
+                    g_cut_rem = target - acc;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            // Order-preserving in-place compaction of `cand[0..total_cand] -> cand[0..K_ret]`,
+            // maintaining `cand_blk[0] < cand_blk[1] < ... < cand_blk[K_ret - 1]` strictly ascending.
+            const uint thresh32 = g_cut_prefix;
+            uint rem_ties = g_cut_rem;
+            uint out_count = 0u;
+            for (uint base_i = 0u; base_i < total_cand; base_i += 256u) {
+                const uint i = base_i + uint(tid);
+                const bool in_range = i < total_cand;
+                const uint u = in_range ? cand_ord[i] : 0u;
+                const ushort b = in_range ? cand_blk[i] : 0u;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const uint is_tie = (in_range && u == thresh32) ? 1u : 0u;
+                const uint tie_sg_excl = simd_prefix_exclusive_sum(is_tie);
+                const uint tie_sg_tot = simd_sum(is_tie);
+                if (lane == 0) pop_scan[sg] = tie_sg_tot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint tie_sg_base = 0u;
+                for (ushort s = 0; s < sg; s++) tie_sg_base += pop_scan[s];
+                const bool take_tie = (is_tie != 0u) && ((tie_sg_base + tie_sg_excl) < rem_ties);
+                const uint tie_stripe_sum = pop_scan[0] + pop_scan[1] + pop_scan[2] + pop_scan[3]
+                                          + pop_scan[4] + pop_scan[5] + pop_scan[6] + pop_scan[7];
+                rem_ties = (tie_stripe_sum >= rem_ties) ? 0u : (rem_ties - tie_stripe_sum);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const uint keep = ((in_range && u > thresh32) || take_tie) ? 1u : 0u;
+                const uint keep_sg_excl = simd_prefix_exclusive_sum(keep);
+                const uint keep_sg_tot = simd_sum(keep);
+                if (lane == 0) pop_scan[sg] = keep_sg_tot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint keep_sg_base = 0u;
+                for (ushort s = 0; s < sg; s++) keep_sg_base += pop_scan[s];
+                if (keep != 0u) {
+                    const uint dst_idx = out_count + keep_sg_base + keep_sg_excl;
+                    cand_ord[dst_idx] = u;
+                    cand_blk[dst_idx] = b;
+                }
+                const uint keep_stripe_sum = pop_scan[0] + pop_scan[1] + pop_scan[2] + pop_scan[3]
+                                           + pop_scan[4] + pop_scan[5] + pop_scan[6] + pop_scan[7];
+                out_count += keep_stripe_sum;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            running_m = K_ret;
+        }
+    }
+
+    // Write the 3 disjoint strictly-ascending segments (`0..anchors`, `cand_blk[0..running_m]`, `recent..total`)
+    // directly into `SPARSE_BUF` in ascending block-index order.
+    device uint * sel_out = SPARSE_BUF + a.sel_u32_base
+                          + ulong(a.pass_idx) * ulong(a.pass_sel_stride)
+                          + ulong(task.sel_out_base)
+                          + ulong(g) * ulong(task.total_sel_blks);
+    for (uint b = tid; b < capped_anchor_blks; b += 256u) {
+        if (b < task.total_sel_blks) {
+            sel_out[b] = b;
+        }
+    }
+    for (uint i = tid; i < running_m; i += 256u) {
+        const uint out_idx = capped_anchor_blks + i;
+        if (out_idx < task.total_sel_blks) {
+            sel_out[out_idx] = uint(cand_blk[i]);
+        }
+    }
+    const uint n_recent = capped_total_blks - capped_recent_start;
+    for (uint r = tid; r < n_recent; r += 256u) {
+        const uint out_idx = capped_anchor_blks + running_m + r;
+        if (out_idx < task.total_sel_blks) {
+            sel_out[out_idx] = capped_recent_start + r;
+        }
+    }
 }
 
 // Compact 1K-block (`<= 64K` ctx) WHT-2bit-sketch scorer (`sc_ord[1024]` = 4 KB TG SRAM for higher occupancy at 64-128 lanes).

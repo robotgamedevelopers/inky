@@ -148,9 +148,16 @@ pub const FULL_ATTN_MIN_BUDGET: usize = 128;
 /// Process-wide default for `Engine::load`: opt-in far-key pruning budget on full-attention passes
 /// (`0` = disabled / exact unpruned default).
 pub static FULL_ATTN_BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Maximum sequence length supported by contiguous unpooled Layer 2 `Lane::new` buffers (`262,080` tokens).
+/// Above `262,080`, `16,384 * cap` exceeds `u32::MAX` element offsets in `KvPrepArgs` / `AttnArgs`;
+/// callers above `262,080` (`up to 2,097,152`) run on 64-bit block-addressed Layer 3 `Lane::new_blocked`.
+pub const MAX_CONTIGUOUS_CONTEXT: usize =
+    ((u32::MAX as usize - 1) / 16_384 / crate::blocks::BLOCK) * crate::blocks::BLOCK;
+const _: () = assert!(MAX_CONTIGUOUS_CONTEXT == 262_080);
 /// Minimum allowed `--sparse-topk` value (64-token `Full` blocks dynamically retrieved per step).
 pub const SPARSE_MIN_TOPK: usize = 2;
-/// Maximum allowed `--sparse-topk` value (`SPARSE_MAX_BLKS - 1` in `src/kernels.metal`).
+/// Maximum allowed `--sparse-topk` value (`SPARSE_4K_MAX_BLKS - 1 = 4,095` blocks = `262,080` retrieved tokens,
+/// ensuring `SPARSE_WIDE_CAND_CAP - SPARSE_MAX_TOPK >= 257` per tournament chunk in `k_score_full_sketch_dec_wide`).
 pub const SPARSE_MAX_TOPK: usize = 4095;
 /// Default `--sparse-anchors` value (`4` blocks = `256` pinned prefix tokens).
 pub const SPARSE_DEFAULT_ANCHORS: usize = 4;
@@ -250,7 +257,8 @@ pub const KERNELS_NON_MPP: &[&str] = &[
     "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4",
     "k_mix_b_id", "k_touch",
     "k_build_full_sketch_blk", "k_build_full_sketch_slots", "k_update_full_sketch_dec",
-    "k_build_full_sketch_l2", "k_kvprep_l2_dec", "k_score_full_sketch_dec", "k_score_full_sketch_dec_1k", "k_attn_sparse_dec",
+    "k_build_full_sketch_l2", "k_kvprep_l2_dec",
+    "k_score_full_sketch_dec", "k_score_full_sketch_dec_1k", "k_score_full_sketch_dec_wide", "k_attn_sparse_dec",
 ];
 
 pub const KERNELS: &[&str] = &[
@@ -347,6 +355,7 @@ pub const KERNELS: &[&str] = &[
     "k_kvprep_l2_dec",
     "k_score_full_sketch_dec",
     "k_score_full_sketch_dec_1k",
+    "k_score_full_sketch_dec_wide",
     "k_attn_sparse_dec",
 ];
 
@@ -1683,6 +1692,8 @@ pub struct Engine {
     sparse_min_ctx: Cell<usize>,
     /// Test override forcing 4K-block `k_score_full_sketch_dec` even when `max_total_blks <= 1,024` (to prove 1K/4K bit-parity).
     force_sparse_4k_scorer: Cell<bool>,
+    /// Test override forcing wide `k_score_full_sketch_dec_wide` even when `max_total_blks <= 4,096` (to prove 1K/4K/wide bit-parity).
+    force_sparse_wide_scorer: Cell<bool>,
     /// Shared GPU scratch buffer for `SparseDecTask` descriptors, dirty-slot lists, and sorted selected-block indices.
     sparse_buf: RefCell<Option<Buf>>,
     /// `(n_tasks, pass_sel_stride, sel_u32_base)` from the most recent active sparse decode step.
@@ -2272,6 +2283,12 @@ impl Lane {
     /// by [`Engine::sync_lane_block_table`] and read by `ServeBlockCache` and `Layer3Pool`.
     pub fn block_table(&self) -> &std::cell::RefCell<crate::blocks::BlockTable> {
         &self.block_table
+    }
+
+    /// True iff this lane uses 64-bit paged `BlockPools` + `BlockTable` (`Lane::new_blocked`).
+    #[inline]
+    pub fn is_blocked(&self) -> bool {
+        self.use_blocks.get()
     }
 }
 
@@ -3625,6 +3642,10 @@ impl Engine {
     pub fn set_force_sparse_4k_scorer(&self, force: bool) {
         self.force_sparse_4k_scorer.set(force);
     }
+    #[cfg(test)]
+    pub fn set_force_sparse_wide_scorer(&self, force: bool) {
+        self.force_sparse_wide_scorer.set(force);
+    }
     #[inline]
     fn sparse_plan_at(&self, pos: usize) -> SparseDecodePlan {
         sparse_full_decode_plan_with_min_ctx(
@@ -3637,11 +3658,11 @@ impl Engine {
     }
     #[inline]
     fn sparse_scorer_kernel(&self, max_total_blks: usize) -> &'static str {
-        if !self.force_sparse_4k_scorer.get() && max_total_blks <= 1024 {
-            "k_score_full_sketch_dec_1k"
-        } else {
-            "k_score_full_sketch_dec"
-        }
+        select_sparse_scorer_kernel_name(
+            max_total_blks,
+            self.force_sparse_4k_scorer.get(),
+            self.force_sparse_wide_scorer.get(),
+        )
     }
 
     fn stage_pending_sketch_batch(
@@ -4160,7 +4181,18 @@ impl Engine {
     /// be in flight on the GPU.
     pub fn ensure_dbatch(&self, n: usize) {
         let start = (self.ar.total).max(self.ba.get().end);
-        let need = (start as usize + n * self.ar.total as usize + decode_batch_extra_floats(n, self.max_ctx)) * 4;
+        let lane_floats = n
+            .checked_mul(self.ar.total as usize)
+            .expect("decode batch lane arena float count overflow");
+        let total_floats = (start as usize)
+            .checked_add(lane_floats)
+            .and_then(|v| v.checked_add(decode_batch_extra_floats(n, self.max_ctx)))
+            .expect("decode batch total float count overflow");
+        let _ = u32::try_from(total_floats)
+            .expect("decode batch arena float count fits u32 activation addressing");
+        let need = total_floats
+            .checked_mul(4)
+            .expect("decode batch byte length overflow");
         self.dstart.set(start);
         if self.act.borrow().length() < need {
             let nb = self.gpu.buffer(need);
@@ -6494,10 +6526,57 @@ impl Engine {
             st.encoded_valid[blk] = 0;
         }
     }
-    /// Zero uncommitted Layer 2 K/V positions from `from_pos` to buffer capacity (leaving the live
+    /// Zero uncommitted K/V positions from `from_pos` to buffer/table capacity (leaving the live
     /// sliding-window history `from_pos.saturating_sub(swa_cap)..from_pos` intact).
     pub(crate) fn clear_kv_tail(&self, lane: &Lane, from_pos: usize) {
         if lane.use_blocks.get() {
+            use crate::blocks::{BlockIndex, BlockKind, BLOCK, FULL_PASSES, WINDOW_PASSES};
+            self.discard_pending_sketch_updates();
+            let row = self.kv_row_bytes;
+            let first_drop_blk = from_pos.div_ceil(BLOCK) as u32;
+            {
+                let mut pools = self.block_pool.borrow_mut();
+                let mut tbl = lane.block_table.borrow_mut();
+                let total_blks = tbl.blocks_per_kind();
+                for b in first_drop_blk..total_blks {
+                    let bi = BlockIndex::new(b);
+                    let _ = tbl.clear_kind_entry(&mut pools.full, bi);
+                    let _ = tbl.clear_kind_entry(&mut pools.window, bi);
+                }
+                if from_pos > 0 && !from_pos.is_multiple_of(BLOCK) {
+                    let active_b = ((from_pos - 1) / BLOCK) as u32;
+                    let keep_ib = from_pos % BLOCK;
+                    let bi = BlockIndex::new(active_b);
+                    let head_step = BLOCK * row;
+                    let plane_step = NKV * head_step;
+                    let pass_step = 2 * plane_step;
+                    for (kind, npass) in [(BlockKind::Full, FULL_PASSES), (BlockKind::Window, WINDOW_PASSES)] {
+                        if let Ok(Some(entry)) = tbl.get(kind, bi) {
+                            let pool = pools.of_mut(kind);
+                            if let Ok(rec) = pool.record_mut(entry.slot()) {
+                                assert!(!rec.sealed(), "clear_kv_tail must never mutate a sealed shared block");
+                                let _ = rec.set_length(keep_ib as u32);
+                            }
+                            if kind == BlockKind::Full {
+                                pool.mark_slot_sketch_dirty(entry.slot());
+                            }
+                            if let Ok(slot_bytes) = pool.slot_bytes_mut(entry.slot()) {
+                                for pass_idx in 0..npass {
+                                    for plane in 0..2 {
+                                        for g in 0..NKV {
+                                            let base_off = pass_idx * pass_step + plane * plane_step + g * head_step;
+                                            slot_bytes[base_off + keep_ib * row..base_off + BLOCK * row].fill(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if from_pos > 0 {
+                self.sync_lane_block_table(lane, from_pos - 1, 1);
+            }
             return;
         }
         {
@@ -8839,8 +8918,27 @@ impl<'a> Run<'a> {
             None => self.kv_capacity(),
         }
     }
-    /// bytes of K/V cache held in memory (with the disk tier: the hot rings and the read staging)
+    /// bytes of K/V cache held in memory (with the disk tier: the hot rings and the read staging;
+    /// with a Layer 3 blocked lane: live mapped `Window` and `Full` pool slots plus sketches)
     pub fn kv_bytes(&self) -> usize {
+        if self.lane.use_blocks.get() {
+            let bt = self.lane.block_table.borrow();
+            let pools = self.block_pool.borrow();
+            let mut win_slots = 0usize;
+            let mut full_slots = 0usize;
+            for b in 0..bt.blocks_per_kind() {
+                let bi = crate::blocks::BlockIndex::new(b);
+                if bt.get(crate::blocks::BlockKind::Window, bi).ok().flatten().is_some() {
+                    win_slots += 1;
+                }
+                if bt.get(crate::blocks::BlockKind::Full, bi).ok().flatten().is_some() {
+                    full_slots += 1;
+                }
+            }
+            let full_per_slot = pools.full.stride_bytes() as usize
+                + if pools.full.has_sketches() { crate::blocks::FULL_SKETCH_BYTES } else { 0 };
+            return win_slots * (pools.window.stride_bytes() as usize) + full_slots * full_per_slot;
+        }
         self.lane.kv_swa.borrow().length()
             + self.lane.kv_full.borrow().length()
             + self.lane.tier.as_ref().map_or(0, |t| if t.on.get() { t.stg.borrow().length() } else { 0 })
@@ -8853,6 +8951,11 @@ impl<'a> Run<'a> {
         if self.lane.use_blocks.get() {
             return;
         }
+        assert!(
+            n <= MAX_CONTIGUOUS_CONTEXT,
+            "contiguous unpooled Lane supports at most {MAX_CONTIGUOUS_CONTEXT} tokens (requested {n}); use Lane::new_blocked for > {MAX_CONTIGUOUS_CONTEXT}"
+        );
+        let max_buf_len = self.gpu.dev.maxBufferLength();
         let grow =
             |buf: &std::cell::RefCell<Buf>, capc: &std::cell::Cell<usize>, need: usize, limit: usize, nslots: usize| {
                 let old = capc.get();
@@ -8869,7 +8972,16 @@ impl<'a> Run<'a> {
                 let want = if headroom { need + (need / hd).max(hm) } else { need };
                 let cap = (want.div_ceil(64) * 64).min(limit);
                 let row = self.kv_row_bytes;
-                let nb = self.gpu.buffer(nslots * 2 * NKV * cap * row);
+                let buf_bytes = nslots
+                    .checked_mul(2 * NKV)
+                    .and_then(|v| v.checked_mul(cap))
+                    .and_then(|v| v.checked_mul(row))
+                    .expect("contiguous K/V buffer byte size overflow");
+                assert!(
+                    buf_bytes <= max_buf_len,
+                    "contiguous K/V buffer ({buf_bytes} B for {cap} tokens) exceeds Metal maxBufferLength ({max_buf_len} B); use block-pooled mode or --kv8 / --kv4"
+                );
+                let nb = self.gpu.buffer(buf_bytes);
                 // every (slot, K|V, group) row block moves to its place in the larger layout
                 unsafe {
                     let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
@@ -8886,12 +8998,36 @@ impl<'a> Run<'a> {
             };
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         grow(&self.lane.kv_swa, &self.lane.swa_cap, n.min(EXT), EXT, n_swa);
-        grow(&self.lane.kv_full, &self.lane.full_cap, n, self.max_ctx, N_SLOT - n_swa);
+        grow(
+            &self.lane.kv_full,
+            &self.lane.full_cap,
+            n,
+            self.max_ctx.min(MAX_CONTIGUOUS_CONTEXT),
+            N_SLOT - n_swa,
+        );
     }
     /// Allocate everything a prefill of `t` tokens ending at context length `n` needs and let the GPU map it now.
     /// The first use of a new buffer costs ~20 ms per GiB; a caller that knows its prompt before it starts the clock
     /// (one-shot runs: while the model loads) pays that here instead of inside the prefill.
     pub fn prepare(&self, n: usize, t: usize) {
+        if self.lane.use_blocks.get() {
+            self.ensure_batch(t.min(self.chunk).max(2));
+            self.ensure_dbatch(1);
+            let want_full = (n + 1).min(self.max_ctx).div_ceil(crate::blocks::BLOCK).max(1);
+            let want_win = crate::blocks::span_bound(t.min(self.chunk).max(crate::blocks::BLOCK))
+                .max((crate::blocks::WINDOW / crate::blocks::BLOCK) + 4)
+                .max(32);
+            let mut pools = self.block_pool.borrow_mut();
+            if pools.window.len() < want_win {
+                let add = want_win - pools.window.len();
+                pools.window.grow_by(add).expect("grow Window block pool in prepare");
+            }
+            if pools.full.len() < want_full {
+                let add = want_full - pools.full.len();
+                pools.full.grow_by(add).expect("grow Full block pool in prepare");
+            }
+            return;
+        }
         self.reserve(n + 1, true);
         self.ensure_batch(t.min(self.chunk));
         let cb = self.gpu.cmd();
@@ -9854,6 +9990,58 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// Copy `[p0 .. p0 + count)` (`count <= 64`) of a Layer 3 blocked lane's full-attention K/V rows into
+    /// `dst_page` in exact `BlockKind::Full` slot layout (`[pass: 0..8][plane: 0..2][head: 0..8][ib: 0..64][row_bytes]`),
+    /// supporting both block-aligned (`p0 % 64 == 0`) and prefix-offset (`p0 % 64 != 0`) cartridge spans.
+    pub fn extract_full_page_from_blocked_into(&self, p0: usize, count: usize, dst_page: &mut [u8]) {
+        use crate::blocks::{BlockIndex, BlockKind, BLOCK, FULL_PASSES};
+        assert!(self.lane.use_blocks.get(), "extract_full_page_from_blocked_into requires a Layer 3 blocked lane");
+        assert!(count <= BLOCK, "count {count} exceeds BLOCK");
+        let row = self.kv_row_bytes;
+        let head_step = BLOCK * row;
+        let plane_step = NKV * head_step;
+        let pass_step = 2 * plane_step;
+        assert_eq!(dst_page.len(), FULL_PASSES * pass_step);
+        dst_page.fill(0);
+        if count == 0 {
+            return;
+        }
+        let bt = self.lane.block_table.borrow();
+        let pools = self.block_pool.borrow();
+        let blk0 = p0 / BLOCK;
+        let ib0 = p0 % BLOCK;
+        let len0 = count.min(BLOCK - ib0);
+        let segs: [(usize, usize, usize, usize); 2] = [
+            (blk0, ib0, 0, len0),
+            (blk0 + 1, 0, len0, count - len0),
+        ];
+        for (blk, src_ib, dst_ib, seg_len) in segs {
+            if seg_len == 0 {
+                continue;
+            }
+            let entry = bt
+                .get(BlockKind::Full, BlockIndex::new(blk as u32))
+                .expect("valid Full block index")
+                .unwrap_or_else(|| panic!("unmapped Full block {blk} at slice [{p0}..{})", p0 + count));
+            let src_slot = pools.full.slot_bytes(entry.slot()).expect("valid Full pool slot");
+            if src_ib == 0 && dst_ib == 0 && seg_len == BLOCK {
+                dst_page.copy_from_slice(src_slot);
+                continue;
+            }
+            for pass_idx in 0..FULL_PASSES {
+                for plane in 0..2 {
+                    for g in 0..NKV {
+                        let base_off = pass_idx * pass_step + plane * plane_step + g * head_step;
+                        let s0 = base_off + src_ib * row;
+                        let d0 = base_off + dst_ib * row;
+                        let nbytes = seg_len * row;
+                        dst_page[d0..d0 + nbytes].copy_from_slice(&src_slot[s0..s0 + nbytes]);
+                    }
+                }
+            }
+        }
+    }
+
     /// a copy of this lane's convolution rows (its recurrent state at the current position)
     pub fn get_cs(&self) -> Vec<u8> {
         self.lane.with_cs_buf(|b, off, len| unsafe {
@@ -10562,7 +10750,11 @@ impl<'a> Run<'a> {
             if t > 1 {
                 self.eng.encode_spans(cb, &[Span { lane: self.lane, p0, t: t - 1 }], false, false);
             }
-            self.encode_step(cb, p0 + t - 1, true, argmax);
+            if self.lane.use_blocks.get() {
+                self.eng.encode_decode(cb, &[Span { lane: self.lane, p0: p0 + t - 1, t: 1 }], true, argmax);
+            } else {
+                self.encode_step(cb, p0 + t - 1, true, argmax);
+            }
         } else {
             self.eng.encode_spans(cb, &[Span { lane: self.lane, p0, t }], logits, argmax);
         }
@@ -11116,6 +11308,25 @@ pub struct SparseDecodePlan {
     pub total_sel_blocks: usize,
     pub blks_per_split: usize,
     pub nsplit: usize,
+}
+
+/// Select the Metal full-sketch decode scorer kernel for `max_total_blks`:
+/// - `<= 1,024` (`64K`): `k_score_full_sketch_dec_1k` (`4 KB` SRAM)
+/// - `1,025 ..= 4,096` (`256K`): `k_score_full_sketch_dec` (`16 KB` SRAM)
+/// - `4,097 ..= 32,768` (`2M`): `k_score_full_sketch_dec_wide` (chunked `<= 29.04 KiB` SRAM tournament)
+#[inline]
+pub fn select_sparse_scorer_kernel_name(
+    max_total_blks: usize,
+    force_4k: bool,
+    force_wide: bool,
+) -> &'static str {
+    if max_total_blks > crate::blocks::SPARSE_4K_MAX_BLKS || force_wide {
+        "k_score_full_sketch_dec_wide"
+    } else if !force_4k && max_total_blks <= 1024 {
+        "k_score_full_sketch_dec_1k"
+    } else {
+        "k_score_full_sketch_dec"
+    }
 }
 
 #[cfg(test)]

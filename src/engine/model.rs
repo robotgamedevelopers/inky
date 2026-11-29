@@ -246,6 +246,7 @@ impl PreparedModel {
             sparse_anchors: Cell::new(SPARSE_ANCHORS.load(std::sync::atomic::Ordering::Relaxed)),
             sparse_min_ctx: Cell::new(SPARSE_MIN_CTX.load(std::sync::atomic::Ordering::Relaxed)),
             force_sparse_4k_scorer: Cell::new(false),
+            force_sparse_wide_scorer: Cell::new(false),
             sparse_buf: RefCell::new(None),
             last_sparse_meta: Cell::new((0, 0, 0)),
             last_sparse_task_blks: RefCell::new(Vec::new()),

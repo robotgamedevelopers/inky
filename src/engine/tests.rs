@@ -1220,10 +1220,10 @@ fn metal_shader_declarations_and_compiler_validation() {
         let non_mpp_src = format!("#define NO_MPP 1\n{full_src}");
         let non_mpp_kv8_src = format!("#define KV8 1\n#define NO_MPP 1\n{full_src}");
         let non_mpp_kv4_src = format!("#define KV4 1\n#define KV4_DC_OFF 256u\n#define NO_MPP 1\n{full_src}");
-        for (variant, src) in [
-            ("fp16", non_mpp_src.as_str()),
-            ("kv8", non_mpp_kv8_src.as_str()),
-            ("kv4", non_mpp_kv4_src.as_str()),
+        for (variant, kv_mode, full_stride, src) in [
+            ("fp16", crate::blocks::KvMode::Fp16, crate::blocks::KvMode::Fp16.stride_bytes(crate::blocks::BlockKind::Full), non_mpp_src.as_str()),
+            ("kv8", crate::blocks::KvMode::Kv8, crate::blocks::KvMode::Kv8.stride_bytes(crate::blocks::BlockKind::Full), non_mpp_kv8_src.as_str()),
+            ("kv4", crate::blocks::KvMode::Kv4, crate::blocks::KvMode::Kv4.stride_bytes(crate::blocks::BlockKind::Full), non_mpp_kv4_src.as_str()),
         ] {
             let opts = MTLCompileOptions::new();
             opts.setMathMode(MTLMathMode::Fast);
@@ -1236,6 +1236,208 @@ fn metal_shader_declarations_and_compiler_validation() {
                     lib.newFunctionWithName(&NSString::from_str(name)).is_some(),
                     "Metal 3.2 NO_MPP {variant} missing kernel `{name}`"
                 );
+            }
+
+            // Live Metal GPU execution of `k_score_full_sketch_dec_wide` across:
+            //   (a) arbitrary random sketches at `4,096` blocks (`4K` scorer == `wide` scorer bit-for-bit on GPU), and
+            //   (b) `8,192` (`512K`), `16,384` (`1M`), and `32,768` (`2M`) blocks with multi-chunk ties vs `select_sparse_topk_cpu`!
+            use objc2_metal::{
+                MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice,
+                MTLResourceOptions, MTLSize,
+            };
+            let fn_4k = lib.newFunctionWithName(&NSString::from_str("k_score_full_sketch_dec")).unwrap();
+            let fn_wide = lib.newFunctionWithName(&NSString::from_str("k_score_full_sketch_dec_wide")).unwrap();
+            let pso_4k = dev.newComputePipelineStateWithFunction_error(&fn_4k).unwrap();
+            let pso_wide = dev.newComputePipelineStateWithFunction_error(&fn_wide).unwrap();
+            let queue = dev.newCommandQueue().unwrap();
+
+            let n_slots = 128usize;
+            let act_floats = 4096usize;
+            let act_buf = dev
+                .newBufferWithLength_options(act_floats * 4, MTLResourceOptions::StorageModeShared)
+                .unwrap();
+            let bt_buf = dev
+                .newBufferWithLength_options(crate::blocks::SPARSE_MAX_BLKS * 8, MTLResourceOptions::StorageModeShared)
+                .unwrap();
+            let sk_buf = dev
+                .newBufferWithLength_options(n_slots * crate::blocks::FULL_SKETCH_BYTES, MTLResourceOptions::StorageModeShared)
+                .unwrap();
+            let sp_u32s = 256 + crate::blocks::FULL_PASSES * NKV * 1024;
+            let sp_buf = dev
+                .newBufferWithLength_options(sp_u32s * 4, MTLResourceOptions::StorageModeShared)
+                .unwrap();
+
+            // Populate `ACT` (`qp` at 0, `sink` at `NH * HD = 3072`) with exact dyadic FP32 values.
+            let act_slice = unsafe {
+                std::slice::from_raw_parts_mut(act_buf.contents().as_ptr() as *mut f32, act_floats)
+            };
+            act_slice.fill(0.0);
+            for h in 0..NH {
+                // Single non-zero coordinate per head (`d = h % HD`) so both WHT and direct KV4 dot products are exact!
+                act_slice[h * HD + (h % HD)] = 1.0;
+                act_slice[NH * HD + h] = -64.0;
+            }
+            let sk_slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    sk_buf.contents().as_ptr() as *mut u8,
+                    n_slots * crate::blocks::FULL_SKETCH_BYTES,
+                )
+            };
+            sk_slice.fill(0xAA); // `0xAA` => q2=2 => `+0.5` in every coordinate (`> 0`)!
+            for s in 0..n_slots {
+                for p in 0..crate::blocks::FULL_PASSES {
+                    for g in 0..NKV {
+                        let off = crate::blocks::sparse_sketch_byte_offset(s as u32, p as u32, g as u32).unwrap();
+                        // Distinct dyadic scale across `0..32` (`4` slots per scale => ~1,024 exact ties across `32,768` blocks!).
+                        let sc_val = (((s * 7 + g * 3 + p) % 32) as f32 + 1.0) * 0.25;
+                        let sc_bits = crate::blocks::f32_to_f16_bits(sc_val).to_le_bytes();
+                        for sb in 0..8 {
+                            sk_slice[off + 256 + sb * 2] = sc_bits[0];
+                            sk_slice[off + 256 + sb * 2 + 1] = sc_bits[1];
+                        }
+                    }
+                }
+            }
+            let bt_slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    bt_buf.contents().as_ptr() as *mut u64,
+                    crate::blocks::SPARSE_MAX_BLKS,
+                )
+            };
+            for (b, slot_word) in bt_slice.iter_mut().enumerate() {
+                let s = (b * 73 + (b >> 8) * 19 + 5) % n_slots;
+                *slot_word = (s as u64) * full_stride;
+            }
+
+            for &(total_blks, topk, anchors) in &[
+                (4_096usize, 128usize, 16usize),
+                (8_192usize, 128usize, 16usize),
+                (16_384usize, 128usize, 16usize),
+                (32_768usize, 128usize, 16usize),
+                (32_768usize, 512usize, 4usize),
+            ] {
+                let recent_start = total_blks - SPARSE_RECENT_BLOCKS;
+                let n_far = recent_start - anchors;
+                let total_sel = anchors + topk + SPARSE_RECENT_BLOCKS;
+                let pass_idx = 3u32;
+                let pass_sel_stride = (NKV * total_sel) as u32;
+                let sel_u32_base = 64u32;
+                let sp_slice = unsafe {
+                    std::slice::from_raw_parts_mut(sp_buf.contents().as_ptr() as *mut u32, sp_u32s)
+                };
+                sp_slice.fill(0xFFFF_FFFF);
+                let task = SparseDecTask {
+                    span_idx: 0,
+                    pos: (total_blks * crate::blocks::BLOCK - 1) as u32,
+                    bt_full_base: 0,
+                    anchor_blks: anchors as u32,
+                    far_start_blk: anchors as u32,
+                    n_far_blks: n_far as u32,
+                    recent_start_blk: recent_start as u32,
+                    total_blks: total_blks as u32,
+                    top_k: topk as u32,
+                    total_sel_blks: total_sel as u32,
+                    blks_per_split: total_sel.div_ceil(32) as u32,
+                    nsplit: 32,
+                    sel_out_base: 0,
+                    qp_off: 0,
+                    rp_off: 0,
+                    sink_off: (NH * HD) as u32,
+                    kv_cur_off: 0,
+                    part_off: 0,
+                    kv_cap: 0,
+                    flags: 0,
+                };
+                unsafe {
+                    *(sp_buf.contents().as_ptr() as *mut SparseDecTask) = task;
+                }
+                let args = ScoreFullSketchArgs {
+                    pass_idx,
+                    slots_per_slab: 65_536,
+                    n_tasks: 1,
+                    is_paged: 1,
+                    tasks_u32_off: 0,
+                    sel_u32_base,
+                    pass_sel_stride,
+                    pad0: 0,
+                };
+
+                let run_pso = |pso: &objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLComputePipelineState>>| -> Vec<Vec<u32>> {
+                    let sp_mut = unsafe {
+                        std::slice::from_raw_parts_mut(sp_buf.contents().as_ptr() as *mut u32, sp_u32s)
+                    };
+                    sp_mut[sel_u32_base as usize..].fill(0xFFFF_FFFF);
+                    let cb = queue.commandBuffer().unwrap();
+                    let enc = cb.computeCommandEncoder().unwrap();
+                    enc.setComputePipelineState(pso);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(&act_buf), 0, 2);
+                        enc.setBytes_length_atIndex(
+                            std::ptr::NonNull::new(&args as *const ScoreFullSketchArgs as *mut std::ffi::c_void).unwrap(),
+                            std::mem::size_of::<ScoreFullSketchArgs>(),
+                            5,
+                        );
+                        enc.setBuffer_offset_atIndex(Some(&bt_buf), 0, 8);
+                        enc.setBuffer_offset_atIndex(Some(&sk_buf), 0, 13);
+                        enc.setBuffer_offset_atIndex(Some(&sp_buf), 0, 14);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        MTLSize { width: NKV, height: 1, depth: 1 },
+                        MTLSize { width: 256, height: 1, depth: 1 },
+                    );
+                    enc.endEncoding();
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    Engine::assert_cmd_ok(&cb, "k_score_full_sketch_dec_wide test");
+                    let sp_ro = unsafe {
+                        std::slice::from_raw_parts(sp_buf.contents().as_ptr() as *const u32, sp_u32s)
+                    };
+                    let base = sel_u32_base as usize + pass_idx as usize * pass_sel_stride as usize;
+                    (0..NKV)
+                        .map(|g| sp_ro[base + g * total_sel..base + (g + 1) * total_sel].to_vec())
+                        .collect()
+                };
+
+                let gpu_wide = run_pso(&pso_wide);
+                if total_blks == 4_096 {
+                    let gpu_4k = run_pso(&pso_4k);
+                    assert_eq!(
+                        gpu_wide, gpu_4k,
+                        "GPU wide vs 4K scorer mismatch at 4096 blocks ({variant})"
+                    );
+                }
+
+                // Compare every KV head `g` against `score_wht2_head_sketch_mode_cpu` + `select_sparse_topk_cpu`!
+                for (g, got_sel) in gpu_wide.iter().enumerate() {
+                    let mut qp = [[0.0f32; HD]; 3];
+                    for (h, qrow) in qp.iter_mut().enumerate() {
+                        let head = g * 3 + h;
+                        qrow[head % HD] = 1.0;
+                    }
+                    let sink = [-64.0f32; 3];
+                    let slot_scores: Vec<f32> = (0..n_slots)
+                        .map(|s| {
+                            let off = crate::blocks::sparse_sketch_byte_offset(s as u32, pass_idx, g as u32).unwrap();
+                            let hs = &sk_slice[off..off + crate::blocks::WHT2_HEAD_SKETCH_BYTES];
+                            crate::blocks::score_wht2_head_sketch_mode_cpu(hs, kv_mode, pass_idx, g as u32, &qp, &sink)
+                        })
+                        .collect();
+                    let far_scores: Vec<f32> = (anchors..recent_start)
+                        .map(|b| slot_scores[(bt_slice[b] / full_stride) as usize])
+                        .collect();
+                    let want_cpu = crate::blocks::select_sparse_topk_cpu(
+                        anchors,
+                        anchors,
+                        recent_start,
+                        total_blks,
+                        topk,
+                        &far_scores,
+                    );
+                    assert_eq!(
+                        got_sel, &want_cpu,
+                        "GPU k_score_full_sketch_dec_wide != CPU select_sparse_topk_cpu ({variant}, total_blks={total_blks}, topk={topk}, g={g})"
+                    );
+                }
             }
         }
     } else {
@@ -5183,12 +5385,17 @@ fn kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5() {
 
     let (out_1k, hash_1k, sel_1k, n_checked_blks) = run_kv4_sparse_l3(false);
     let (out_4k, hash_4k, sel_4k, _) = run_kv4_sparse_l3(true);
+    eng.set_force_sparse_wide_scorer(true);
+    let (out_wide, hash_wide, sel_wide, _) = run_kv4_sparse_l3(false);
+    eng.set_force_sparse_wide_scorer(false);
     eprintln!(
-        "[kv4_sparse_m5] 1K scorer => {out_1k:?} (hash={hash_1k:#018x}, cpu_gpu_exact_blks={n_checked_blks}) | 4K scorer => {out_4k:?} (hash={hash_4k:#018x})"
+        "[kv4_sparse_m5] 1K scorer => {out_1k:?} (hash={hash_1k:#018x}, cpu_gpu_exact_blks={n_checked_blks}) | 4K scorer => {out_4k:?} (hash={hash_4k:#018x}) | wide scorer => {out_wide:?} (hash={hash_wide:#018x})"
     );
     assert!(out_1k.contains(needle_value), "KV4 --sparse-topk 4 must recover {needle_value:?}: {out_1k:?}");
     assert_eq!(sel_1k, sel_4k, "k_score_full_sketch_dec_1k must select 100% identical blocks to 4K scorer");
     assert_eq!(hash_1k, hash_4k, "k_score_full_sketch_dec_1k must produce bit-identical FP32 logits to 4K scorer");
+    assert_eq!(sel_1k, sel_wide, "k_score_full_sketch_dec_wide must select 100% identical blocks to 1K/4K scorers");
+    assert_eq!(hash_1k, hash_wide, "k_score_full_sketch_dec_wide must produce bit-identical FP32 logits to 1K/4K scorers");
 
     // 3. Layer 2 (`encode_step`) `--kv4 + --sparse-topk 4` also recovers `0x7f3a9c2e4d81b605` verbatim!
     {
@@ -5358,6 +5565,118 @@ fn kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5() {
         eprintln!("[kv4_sparse_m5] SpillStore SSD restore => {out_spill:?} (hash={h_spill:#018x})");
         assert!(out_spill.contains(needle_value), "SSD-restored KV4 --sparse-topk 4 must recover {needle_value:?}");
         assert_eq!(h_spill, hash_1k, "SSD-restored KV4 --sparse-topk 4 must match pre-spill FP32 logits bit-for-bit");
+    }
+
+    // 5. Unaligned `p_len = 16` page extraction parity (`extract_full_page_from_blocked_into` == `extract_full_page_into`)!
+    {
+        let p_len = 16usize;
+        let file_len = 140usize;
+        let total = p_len + file_len;
+        let seq = &prompt_toks[..total];
+        let l2 = Lane::new(&eng);
+        let r2 = eng.on(&l2);
+        r2.reserve(total + 8, false);
+        r2.set_tokens(0, seq);
+        let cb2 = eng.gpu.cmd();
+        eng.encode_spans(&cb2, &[Span { lane: &l2, p0: 0, t: total }], false, false);
+        cb2.commit();
+        cb2.waitUntilCompleted();
+
+        let l3 = Lane::new_blocked(&eng, 512);
+        eng.on(&l3).set_tokens(0, seq);
+        {
+            let mut pools = eng.block_pool().borrow_mut();
+            let mut tbl = l3.block_table().borrow_mut();
+            for b in 0..=total / KV_BLOCK {
+                let bi = crate::blocks::BlockIndex::new(b as u32);
+                for kind in [crate::blocks::BlockKind::Full, crate::blocks::BlockKind::Window] {
+                    let pool = pools.of_mut(kind);
+                    let slot = pool.lowest_free().unwrap_or_else(|| pool.grow().unwrap());
+                    let _ = pool.take_unzeroed(slot).unwrap();
+                    let g = pool.record(slot).unwrap().generation();
+                    tbl.fill(pool, bi, slot, g).unwrap();
+                }
+            }
+        }
+        let cb3 = eng.gpu.cmd();
+        eng.encode_spans(&cb3, &[Span { lane: &l3, p0: 0, t: total }], false, false);
+        cb3.commit();
+        cb3.waitUntilCompleted();
+        let full_stride = crate::blocks::KvMode::Kv4.stride_bytes(crate::blocks::BlockKind::Full) as usize;
+        for p in 0..file_len.div_ceil(KV_BLOCK) {
+            let valid = (file_len - p * KV_BLOCK).min(KV_BLOCK);
+            let mut page_l2 = vec![0u8; full_stride];
+            let mut page_l3 = vec![0u8; full_stride];
+            r2.extract_full_page_into(p_len + p * KV_BLOCK, valid, &mut page_l2);
+            eng.on(&l3).extract_full_page_from_blocked_into(p_len + p * KV_BLOCK, valid, &mut page_l3);
+            assert_eq!(page_l3, page_l2, "blocked vs contiguous .ikv page mismatch at page {p} (valid={valid})");
+        }
+        l3.block_table().borrow_mut().clear_entries(&mut eng.block_pool().borrow_mut()).unwrap();
+    }
+}
+
+#[test]
+fn ultra_long_context_512k_1m_2m_plans_kernel_routing_and_budget_invariants() {
+    use crate::blocks::{BlockKind, KvMode, BLOCK, FULL_SKETCH_BYTES, SPARSE_4K_MAX_BLKS, SPARSE_MAX_BLKS};
+
+    assert_eq!(MAX_CONTIGUOUS_CONTEXT, 262_080);
+    assert_eq!(SPARSE_4K_MAX_BLKS, 4096);
+    assert_eq!(SPARSE_MAX_BLKS, 32_768);
+
+    // Scorer kernel routing keeps <=1,024 and <=4,096 100% untouched and routes 4,097..=32,768 to wide tournament.
+    assert_eq!(select_sparse_scorer_kernel_name(1, false, false), "k_score_full_sketch_dec_1k");
+    assert_eq!(select_sparse_scorer_kernel_name(1024, false, false), "k_score_full_sketch_dec_1k");
+    assert_eq!(select_sparse_scorer_kernel_name(1024, true, false), "k_score_full_sketch_dec");
+    assert_eq!(select_sparse_scorer_kernel_name(1025, false, false), "k_score_full_sketch_dec");
+    assert_eq!(select_sparse_scorer_kernel_name(4096, false, false), "k_score_full_sketch_dec");
+    assert_eq!(select_sparse_scorer_kernel_name(4096, false, true), "k_score_full_sketch_dec_wide");
+    for wide_blks in [4097, 8192, 16_384, 32_768] {
+        assert_eq!(select_sparse_scorer_kernel_name(wide_blks, false, false), "k_score_full_sketch_dec_wide");
+    }
+
+    // Verify sparse decode plans, split scratch slots, decode batch u32 bounds, and KV4 pool budgets across 512K / 1M / 2M!
+    let arena_512k_1m_2m = [
+        (524_288usize, 8192usize),
+        (1_048_576usize, 16_384usize),
+        (2_097_152usize, 32_768usize),
+    ];
+    for (ctx, want_blks) in arena_512k_1m_2m {
+        assert_eq!(ctx / BLOCK, want_blks);
+        let slots = split_scratch_slots(ctx);
+        assert_eq!(slots, want_blks / 4 + 1);
+        let plan = sparse_full_decode_plan(ctx - 1, ctx, Some(128), 16);
+        assert!(!plan.passthrough);
+        assert_eq!(plan.total_blocks, want_blks);
+        assert_eq!(plan.anchor_blocks, 16);
+        assert_eq!(plan.recent_start_blk, want_blks - SPARSE_RECENT_BLOCKS);
+        assert_eq!(plan.n_far_blocks, want_blks - 16 - SPARSE_RECENT_BLOCKS);
+        assert_eq!(plan.top_k, 128);
+        assert_eq!(plan.total_sel_blocks, 16 + 128 + SPARSE_RECENT_BLOCKS);
+        assert!(plan.nsplit <= slots);
+
+        // Verify `ensure_dbatch` float-offset arithmetic stays well below `u32::MAX` across 1..=64 lanes at `2M`!
+        let est_ar_total = 600_000usize + 24 * slots * 130;
+        let extra = decode_batch_extra_floats(64, ctx);
+        let total_floats = est_ar_total + 64 * est_ar_total + extra;
+        assert!(u32::try_from(total_floats).is_ok(), "total_floats {total_floats} overflowed u32 at ctx={ctx}");
+        let non_kv = Engine::serve_non_kv_bytes_for(4, ctx, est_ar_total, 200_704, true);
+        assert!(non_kv > 0 && non_kv < (8u64 << 30), "unexpected serve_non_kv_bytes {non_kv} at ctx={ctx}");
+
+        // Verify KV4 + sparse sketch pool floor fits comfortably on a 96 GiB / 128 GiB M-series Mac even at 2M!
+        let kv4_full_slot = KvMode::Kv4.stride_bytes(BlockKind::Full) + FULL_SKETCH_BYTES as u64;
+        assert_eq!(kv4_full_slot, 540_672 + 17_408);
+        let (nw, nf) = Engine::checked_serve_block_pool_counts_for(
+            48u64 << 30,
+            KvMode::Kv4.kvb_tag(),
+            2048,
+            ctx,
+            2,
+            64u64 << 30,
+            15,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("KV4+sparse pool sizing failed at ctx={ctx}: {e}"));
+        assert!(nf >= want_blks && nw >= 32);
     }
 }
 

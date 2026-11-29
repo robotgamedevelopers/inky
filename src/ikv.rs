@@ -56,7 +56,7 @@ const FIXED_HEADER_BYTES: usize = 200;
 const SHA256_FIELD_OFF: usize = 136;
 const HMAC_FIELD_OFF: usize = 168;
 const MAX_SOURCE_NAME_BYTES: usize = 3800;
-pub const MAX_CART_TOKENS: u64 = 1 << 20;
+pub const MAX_CART_TOKENS: u64 = 2 << 20;
 
 /// Canonical ~16-token BOS sink-absorber prefix stripped during `.ikv` packing.
 /// Absorbs token-0 attention sink spikes and warms short-convolution state before file token 0.
@@ -1756,7 +1756,30 @@ pub fn pack_path_with_mode(
     eng.tail.set(false);
     let eff_chunk = eng.chunk.min(4096);
     eng.ensure_batch(eff_chunk);
-    let lane = Lane::new(&eng);
+    let force_pooled = std::env::var("INK_POOLED_IKV_PACK").is_ok_and(|v| !v.is_empty() && v != "0");
+    let use_pooled = eff_ctx > crate::engine::MAX_CONTIGUOUS_CONTEXT || force_pooled;
+    if use_pooled {
+        let want_full = eff_ctx.div_ceil(BLOCK).max(1);
+        let want_win = crate::blocks::span_bound(eff_chunk.max(BLOCK))
+            .max((crate::blocks::WINDOW / BLOCK) + 4)
+            .max(32);
+        let mut pools = eng.block_pool().borrow_mut();
+        if pools.window.len() < want_win {
+            let add = want_win - pools.window.len();
+            pools
+                .window
+                .grow_by(add)
+                .map_err(|e| format!("cannot allocate Window block pool for {eff_ctx} tokens: {e}"))?;
+        }
+        if pools.full.len() < want_full {
+            let add = want_full - pools.full.len();
+            pools
+                .full
+                .grow_by(add)
+                .map_err(|e| format!("cannot allocate Full block pool for {eff_ctx} tokens: {e}"))?;
+        }
+    }
+    let lane = if use_pooled { Lane::new_blocked(&eng, eff_ctx) } else { Lane::new(&eng) };
     let run = eng.on(&lane);
     let mut model_fingerprint = eng.model_fingerprint();
     if eng.kv4 {
@@ -1772,21 +1795,77 @@ pub fn pack_path_with_mode(
         let p_len = sink_toks.len();
         let n_toks = file_toks.len();
         let total_len = p_len + n_toks;
+        if lane.is_blocked() {
+            lane.block_table()
+                .borrow_mut()
+                .clear_entries(&mut eng.block_pool().borrow_mut())
+                .map_err(|e| format!("clear ikv block table: {e}"))?;
+        }
         run.reset();
-        run.reserve(total_len + 1, false);
+        if !lane.is_blocked() {
+            run.reserve(total_len + 1, false);
+        }
         run.try_set_tokens(0, &sink_toks)?;
         run.try_set_tokens(p_len, &file_toks)?;
 
         let t_pf = Instant::now();
         let mut off = 0usize;
+        let mut win_retired_to = 0usize;
         while off < total_len {
             let t = (total_len - off).min(eff_chunk);
+            if lane.is_blocked() {
+                let lo_blk = off / BLOCK;
+                let hi_blk = (off + t - 1) / BLOCK;
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane.block_table().borrow_mut();
+                for b in lo_blk..=hi_blk {
+                    let bi = crate::blocks::BlockIndex::new(b as u32);
+                    for kind in [BlockKind::Full, BlockKind::Window] {
+                        if tbl.get(kind, bi).map_err(|e| format!("block table get: {e}"))?.is_some() {
+                            continue;
+                        }
+                        let pool = pools.of_mut(kind);
+                        let slot = match pool.lowest_free() {
+                            Some(s) => s,
+                            None => pool.grow().map_err(|e| format!("grow {kind:?} pool in ikv pack: {e}"))?,
+                        };
+                        let _ = pool.take_unzeroed(slot).map_err(|e| format!("take_unzeroed {kind:?}: {e}"))?;
+                        let gen = pool.record(slot).unwrap().generation();
+                        tbl.fill(pool, bi, slot, gen).map_err(|e| format!("fill {kind:?} block {b}: {e}"))?;
+                    }
+                }
+            }
             let cb = eng.gpu.cmd();
             eng.encode_spans(&cb, &[Span { lane: &lane, p0: off, t }], false, false);
             cb.commit();
             cb.waitUntilCompleted();
             crate::metal::wait_completed(&cb, "ikv pack prefill", off)?;
             off += t;
+            if lane.is_blocked() {
+                let lo_blk = (off - t) / BLOCK;
+                let hi_blk = (off - 1) / BLOCK;
+                let min_win_blk = off.saturating_sub(crate::blocks::WINDOW) / BLOCK;
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane.block_table().borrow_mut();
+                for b in lo_blk..=hi_blk {
+                    let bi = crate::blocks::BlockIndex::new(b as u32);
+                    let block_len = (off - b * BLOCK).min(BLOCK) as u32;
+                    for kind in [BlockKind::Full, BlockKind::Window] {
+                        if let Some(e) = tbl.get(kind, bi).unwrap() {
+                            pools.of_mut(kind).record_mut(e.slot()).unwrap().set_length(block_len).unwrap();
+                        }
+                    }
+                }
+                for b in win_retired_to..min_win_blk {
+                    let bi = crate::blocks::BlockIndex::new(b as u32);
+                    if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
+                        tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
+                    }
+                }
+                if min_win_blk > win_retired_to {
+                    win_retired_to = min_win_blk;
+                }
+            }
         }
         let prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
 
@@ -1797,8 +1876,18 @@ pub fn pack_path_with_mode(
             let valid = (n_toks - p * BLOCK).min(BLOCK);
             let mut page = vec![0u8; full_stride];
             // Strip `p_len` BOS sink-absorber tokens by starting extraction at `p_len + p * BLOCK`.
-            run.extract_full_page_into(p_len + p * BLOCK, valid, &mut page);
+            if lane.is_blocked() {
+                run.extract_full_page_from_blocked_into(p_len + p * BLOCK, valid, &mut page);
+            } else {
+                run.extract_full_page_into(p_len + p * BLOCK, valid, &mut page);
+            }
             pages.push(page);
+        }
+        if lane.is_blocked() {
+            lane.block_table()
+                .borrow_mut()
+                .clear_entries(&mut eng.block_pool().borrow_mut())
+                .map_err(|e| format!("clear ikv block table after job: {e}"))?;
         }
 
         let header = write_ikv_cartridge_raw(
