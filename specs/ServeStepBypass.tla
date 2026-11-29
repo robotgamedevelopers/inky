@@ -14,9 +14,11 @@
 \* runnable or not when Backpressure (client backpressure, pool and cache deferrals; otherwise every
 \* lane with work is runnable). The share credit is arbitrary:
 \* `owed` may be TRUE or FALSE at every contended decision, so the bound holds for any step times.
-\* The step budget is assumed to cover every runnable lane (in serve it is a chunk of tokens and
-\* each lane needs one): a decode step serves every runnable decoder, and a prefill step serves
-\* the k longest-waiting prefillers for some k that covers the reserved ones.
+\* Budget is the step's token budget (serve's prefill chunk) and every served lane takes at
+\* least one token: a decode step serves the Budget longest-waiting decoders, and a prefill step
+\* the k longest-waiting prefillers for some k <= Budget that covers the reserved ones (as far as
+\* Budget allows). The bound is a theorem only for Budget >= N, which serve enforces (it refuses
+\* more lanes than the chunk); `BypassSmallBudget` is the witness that it fails below that.
 \*
 \* Bug selects a reversed witness; each is one change against the code:
 \*   "old_rule"     15d7e83: counter saturates at W, reservation at W only, stale ages kept
@@ -26,9 +28,10 @@
 \*   "share_over_ceiling" the share ignores a decoder at W (starves decode)
 EXTENDS Integers, FiniteSets
 
-CONSTANTS N, W, Share, Backpressure, Bug
+CONSTANTS N, W, Budget, Share, Backpressure, Bug
 ASSUME /\ N \in Nat /\ N >= 1
        /\ W \in Nat /\ W >= 1
+       /\ Budget \in Nat /\ Budget >= 1
        /\ Share \in BOOLEAN /\ Backpressure \in BOOLEAN
        /\ Bug \in {"none", "old_rule", "no_reserve", "stale_age", "never_preempt", "share_over_ceiling"}
 
@@ -97,8 +100,9 @@ Plan ==
                          \* at W - 1: after this prefill step that decoder is at W and must run next.
                          reserveAt == IF Bug \notin {"old_rule", "no_reserve"} /\ dw + 1 >= W THEN W - 1 ELSE W
                          reserved == {l \in pf : wait[l] >= reserveAt}
-                     IN  IF decode THEN chosen = dec
-                         ELSE \E k \in Max(1, Cardinality(reserved))..Cardinality(pf) : chosen = Prefix(pf, k)
+                     IN  IF decode THEN chosen = Prefix(dec, Budget)
+                         ELSE \E k \in Max(1, Min(Cardinality(reserved), Budget))..Min(Cardinality(pf), Budget) :
+                                  chosen = Prefix(pf, k)
              /\ wait'   = [l \in Lanes |-> IF l \in chosen THEN 0
                                            ELSE IF l \in cand THEN Bumped(wait[l])
                                            ELSE Rested(wait[l])]

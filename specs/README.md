@@ -222,8 +222,11 @@ mutations to TLC counterexamples (`never-preempt`, `frozen-age`, `late-reserve`,
 `specs/ServeStepBypass.tla` models `ServeStepPlanner::plan_and_begin_step` with its counter
 arithmetic as written, against an independent `ghost` that counts consecutive missed services
 of every runnable lane (capped at `W + 1`). The share credit, arrivals, finishes and
-backpressure are arbitrary. `BypassBound` (ghost `<= W`), `CounterCovers` and `CounterBound`
-hold at `W = 1` (3 lanes), `W = 2` (3 and 4 lanes, share and tick policy) and `W = 3` (4 lanes).
+backpressure are arbitrary; `Budget` is the step's token budget, each served lane taking one.
+With `Budget = N` (serve refuses more lanes than its prefill chunk) `BypassBound` (ghost `<= W`),
+`CounterCovers` and `CounterBound` hold at `W = 1` (3 lanes), `W = 2` (3 and 4 lanes, share and
+tick policy) and `W = 3` (4 lanes). `BypassSmallBudget` (`N = 3, W = 1, Budget = 1`) and
+`BypassSmallBudgetW2` (`N = 4, W = 2, Budget = 2`) run the fixed rule below that and fail.
 Reversed witnesses, each failing `BypassBound`: `BypassOldRuleW1` and `BypassOldRule` (15d7e83
 at `W = 1` and `W = 2` with `W + 2` lanes, Stella Codex's counterexamples),
 `BypassOldRuleBackpressure` (15d7e83, a held decoder returns at `W`), `BypassNoReserve` and

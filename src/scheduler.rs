@@ -2370,40 +2370,48 @@ pub enum ServeStepPlan {
 /// any healthy step and keeps the credit inside TLC's 32-bit integers in the trace replay).
 pub const SHARE_CHARGE_CAP_US: u64 = 4_000_000;
 
-/// Contended step time per class: the measured wall time, the capped time charged to the
-/// credit, and the wall time of steps the ceiling `W` forced against the share.
+/// Contended step time per class. `*_wall_us` is the raw measured wall time; `*_charged_us` is
+/// the time charged to the share credit, each step capped at [`SHARE_CHARGE_CAP_US`]. The share
+/// controller targets charged time, so it equals the wall-time share only while every step is
+/// under the cap. `forced_*` is the part of each that steps the ceiling `W` forced against the
+/// share took, and how many such steps there were.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShareStats {
     pub prefill_wall_us: u64,
     pub decode_wall_us: u64,
     pub prefill_charged_us: u64,
     pub decode_charged_us: u64,
-    pub forced_prefill_us: u64,
-    pub forced_decode_us: u64,
+    pub forced_prefill_wall_us: u64,
+    pub forced_decode_wall_us: u64,
+    pub forced_prefill_charged_us: u64,
+    pub forced_decode_charged_us: u64,
     pub forced_prefill_steps: u64,
     pub forced_decode_steps: u64,
 }
 
 impl ShareStats {
     fn record(&mut self, class: StepClass, forced: bool, wall_us: u64, charged_us: u64) {
-        let (wall, charged, forced_us, forced_steps) = match class {
+        let (wall, charged, forced_wall, forced_charged, forced_steps) = match class {
             StepClass::Prefill => (
                 &mut self.prefill_wall_us,
                 &mut self.prefill_charged_us,
-                &mut self.forced_prefill_us,
+                &mut self.forced_prefill_wall_us,
+                &mut self.forced_prefill_charged_us,
                 &mut self.forced_prefill_steps,
             ),
             StepClass::Decode => (
                 &mut self.decode_wall_us,
                 &mut self.decode_charged_us,
-                &mut self.forced_decode_us,
+                &mut self.forced_decode_wall_us,
+                &mut self.forced_decode_charged_us,
                 &mut self.forced_decode_steps,
             ),
         };
         *wall = wall.saturating_add(wall_us);
         *charged = charged.saturating_add(charged_us);
         if forced {
-            *forced_us = forced_us.saturating_add(wall_us);
+            *forced_wall = forced_wall.saturating_add(wall_us);
+            *forced_charged = forced_charged.saturating_add(charged_us);
             *forced_steps += 1;
         }
     }
@@ -2424,7 +2432,7 @@ pub struct ServeStepPlanner {
     wait_ticks: Vec<u32>,
     in_step: Vec<usize>,
     max_bypass: u32,
-    /// Target percent of GPU wall time for prefill while both classes are runnable (0 = ticks only).
+    /// Target percent of charged step time (each step capped at 4 s) for prefill while both classes are runnable (0 = ticks only).
     prefill_share: u32,
     /// Share credit in percent-microseconds: decode time adds `share * t`, prefill time
     /// subtracts `(100 - share) * t`. Prefill is owed a step while it is `>= 0`.
@@ -2482,13 +2490,21 @@ impl ServeStepPlanner {
     /// A step planned without contention charges nothing. The credit stays within one capped
     /// step either side of zero.
     ///
-    /// The ceiling `W` is the hard guarantee: no runnable lane of either class waits more than
-    /// `W` steps. The time share is conditional on it. Over any contended window, leaving out
-    /// the steps `W` forced against the share, each class gets its target share to within one
-    /// capped step (`specs/CacheScheduler.tla`, `PrefillShareFloor` and `DecodeShareFloor`).
-    /// When the target is not feasible under `W` (for example 1 ms prefill chunks against
-    /// 100 ms decode steps: 16 chunks take 16 ms, then a decoder reaches `W`), the shortfall
-    /// is exactly the time of those forced steps, counted in [`ShareStats`].
+    /// The ceiling `W` is the hard guarantee whenever the step token budget covers every
+    /// runnable lane (serve refuses more lanes than its prefill chunk): no runnable lane of
+    /// either class is bypassed more than `W` steps in a row (`specs/ServeStepBypass.tla`).
+    /// With a smaller budget a prefill step cannot serve every urgent lane and the bound can
+    /// fail (`BypassSmallBudget`). The time share is conditional on the ceiling, and it is a
+    /// share of charged time: each step's measured time capped at [`SHARE_CHARGE_CAP_US`]. It
+    /// equals the share of raw wall time while every step is under the cap; with longer steps
+    /// it does not (4 s prefill against 8 s decode steps both charge 4 s, so three prefills to
+    /// two decodes meet a 60% share of charged time with 43% of the wall time). Over any
+    /// contended window, leaving out the steps `W` forced against the share, each class gets
+    /// its target share of charged time to within one capped step (`specs/CacheScheduler.tla`,
+    /// `PrefillShareFloor` and `DecodeShareFloor`). When the target is not feasible under `W`
+    /// (for example 1 ms prefill chunks against 100 ms decode steps: 16 chunks take 16 ms, then
+    /// a decoder reaches `W`), the shortfall is exactly the time of those forced steps, counted
+    /// in [`ShareStats`] (raw and charged separately).
     pub fn charge_step(&mut self, elapsed_us: u64) {
         let Some(class) = self.pending.take() else { return };
         let cap = SHARE_CHARGE_CAP_US as i64;
@@ -2581,8 +2597,9 @@ impl ServeStepPlanner {
     /// every bypassed runnable lane exactly (no saturation, so a late service would show). A lane
     /// that is not runnable is not bypassed: its age is kept but capped at `W - 1`, so it cannot
     /// come back at `W` against a lane that has waited `W` steps in a row. With the budget
-    /// covering every runnable lane, no runnable lane is bypassed more than `W` consecutive
-    /// steps (`specs/ServeStepBypass.tla`, `BypassBound`).
+    /// covering every runnable lane (`step_token_budget` >= runnable lanes, each served lane
+    /// takes at least one token), no runnable lane is bypassed more than `W` consecutive steps
+    /// (`specs/ServeStepBypass.tla`, `BypassBound`). A smaller budget is outside the bound.
     pub fn plan_and_begin_step(
         &mut self,
         inputs: &[ServeLaneInput],

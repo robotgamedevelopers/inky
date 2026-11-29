@@ -100,10 +100,12 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     alias for --key-env
   --allow-unauthenticated-non-loopback
                     explicitly allow a non-loopback bind without a key
-  --lanes N         active inference lanes (defaults to this machine's tuning)
+  --lanes N         active inference lanes (defaults to this machine's tuning; at most the
+                    prefill chunk, INK_CHUNK, so one step can serve every lane)
   --queue N         waiting requests (default 64)
-  --prefill-share S share of GPU time for prompt prefill while replies are decoding, in [0, 1]
-                    (default 0.6; 0 = prefill only after 16 bypassed steps)
+  --prefill-share S share of step time for prompt prefill while replies are decoding, in [0, 1];
+                    each step counts its measured time capped at 4 s, so steps over 4 s skew the
+                    wall-time split (default 0.6; 0 = prefill only after 16 bypassed steps)
   --effort E        default reasoning effort (default low)
   --thinking-budget N
                     hard cap on thinking tokens before forcing <|end_message|> (default 0 = unlimited)

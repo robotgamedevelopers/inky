@@ -1090,12 +1090,12 @@ fn serve_step_share_infeasible_under_w_is_bounded_by_the_ceiling() {
     assert!((delivered - 16.0 / 116.0).abs() < 1e-3, "delivered {delivered:.4}");
     // After the first decode (credit still negative from the first chunk), every decode step
     // was forced by the ceiling while prefill was owed time.
-    assert_eq!((s.forced_decode_steps, s.forced_decode_us), (999, s.decode_wall_us - 100_000));
+    assert_eq!((s.forced_decode_steps, s.forced_decode_wall_us), (999, s.decode_wall_us - 100_000));
     assert_eq!(s.forced_prefill_steps, 0);
     // Leaving out the forced steps, the share-chosen time meets the target trivially, and the
     // shortfall against 60% is explained by forced decode time.
     let shortfall = 0.6 * (s.prefill_wall_us + s.decode_wall_us) as f64 - s.prefill_wall_us as f64;
-    assert!(shortfall > 0.0 && shortfall <= s.forced_decode_us as f64 + 100_000.0);
+    assert!(shortfall > 0.0 && shortfall <= s.forced_decode_wall_us as f64 + 100_000.0);
     // Charged time equals wall time here: both are below the cap.
     assert_eq!((s.prefill_charged_us, s.decode_charged_us), (s.prefill_wall_us, s.decode_wall_us));
 }
@@ -1291,4 +1291,71 @@ fn three_lanes_at_w_one_serve_the_new_prefiller_with_the_old() {
         (&[(0, Prefill), (1, Decode)], Some(1_000)),
     ];
     assert_eq!(scripted_bypass_run(1, 0, 2, steps), 1);
+}
+
+/// Stella Codex's arrivals workload from her oracle (W = 16, 64 lanes, share 60%, the other
+/// 62 prefillers arriving at tick 2) at a given token budget. Returns the first
+/// `(tick, lane, bypasses)` past W, if any, counted independently of `wait_ticks`.
+fn arrivals_first_overrun(budget: usize) -> Option<(usize, usize, u32)> {
+    const LANES: usize = 64;
+    let mut p = ServeStepPlanner::new(LANES, 16).with_prefill_share(60);
+    let mut ready = [false; LANES];
+    let mut missed = [0u32; LANES];
+    let mut past = [0usize; LANES];
+    past[0] = 9;
+    for tick in 0..72 {
+        for (i, r) in ready.iter_mut().enumerate() {
+            if (i < 2 && tick == 0) || (i >= 2 && tick == 2) {
+                p.on_admit(i);
+                *r = true;
+            }
+        }
+        let inputs: Vec<_> = (0..LANES)
+            .map(|i| ServeLaneInput {
+                runnable: ready[i],
+                n_past: past[i],
+                pf_end: if i == 0 { 1 } else { 2_000_000 },
+                has_pending_decode: i == 0,
+            })
+            .collect();
+        let mut served = [false; LANES];
+        let us = match p.plan_and_begin_step(&inputs, budget, 64).unwrap() {
+            ServeStepPlan::Decode(ids) => {
+                for i in ids {
+                    served[i] = true;
+                    past[i] += 1;
+                }
+                100_000
+            }
+            ServeStepPlan::Prefill(spans) => {
+                for (i, start, count) in spans {
+                    assert_eq!(start, past[i]);
+                    served[i] = true;
+                    past[i] += count;
+                }
+                1_000
+            }
+        };
+        p.charge_step(us);
+        p.complete_step();
+        for i in 0..LANES {
+            missed[i] = if ready[i] && !served[i] { missed[i] + 1 } else { 0 };
+            if missed[i] > 16 {
+                return Some((tick, i, missed[i]));
+            }
+        }
+    }
+    None
+}
+
+/// Stella Codex's re-review of d4d5544: with `INK_CHUNK=32` and 64 lanes a prefill step cannot
+/// give each urgent prefiller its token, and lane 48 is bypassed 17 times in a row. The bound
+/// is scoped to a budget that covers every lane (`BypassSmallBudget` in ServeStepBypass.tla),
+/// and serve refuses more lanes than its chunk (`check_lanes_within_chunk`). At a budget of 64
+/// the same workload stays within W.
+#[test]
+fn chunk_smaller_than_the_lanes_is_outside_the_bypass_bound() {
+    assert_eq!(arrivals_first_overrun(32), Some((18, 48, 17)));
+    assert_eq!(arrivals_first_overrun(64), None);
+    assert_eq!(arrivals_first_overrun(4096), None);
 }

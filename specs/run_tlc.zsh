@@ -304,6 +304,8 @@ check BypassNoReserve ServeStepBypass BypassBound
 check BypassStaleAge ServeStepBypass BypassBound
 check BypassNeverPreempt ServeStepBypass BypassBound
 check BypassShareOverCeiling ServeStepBypass BypassBound
+check BypassSmallBudget ServeStepBypass BypassBound
+check BypassSmallBudgetW2 ServeStepBypass BypassBound
 check GroupedLayout3 GroupedLayout
 check GroupedLayout4 GroupedLayout
 check LocalMatch GroupedLayout VisitedKeys

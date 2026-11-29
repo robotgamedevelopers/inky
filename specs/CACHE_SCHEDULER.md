@@ -182,3 +182,11 @@ Apple M3 Ultra (shared), `tla2tools.jar` rev `40a7882`, one worker per run (`spe
 | `BypassStaleAge` | `"stale_age"` (no cap at `W - 1`), `N=3, W=2` | 47,458 | 4,608 | `BypassBound` violated |
 | `BypassNeverPreempt` | `"never_preempt"`, tick policy (starves prefill) | 949 | 170 | `BypassBound` violated |
 | `BypassShareOverCeiling` | `"share_over_ceiling"` (starves decode) | 1,834 | 352 | `BypassBound` violated |
+| `BypassSmallBudget` | fixed rule, `N=3, W=1, Budget=1` | 734 | 163 | `BypassBound` violated |
+| `BypassSmallBudgetW2` | fixed rule, `N=4, W=2, Budget=2` | 24,559 | 2,449 | `BypassBound` violated |
+
+Every positive run has `Budget = N`: the bound is scoped to a step budget that covers every
+lane, and `inky serve` refuses more `--lanes` than its prefill chunk (Stella Codex's re-review of
+`d4d5544`: `INK_CHUNK=32` with 64 lanes bypassed lane 48 seventeen times in a row). The small
+budget runs are the witnesses that the scope is needed. Generated and distinct counts of the
+positive and other witness runs are unchanged by the `Budget` constant.
