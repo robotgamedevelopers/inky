@@ -97,6 +97,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "topk_route_dec_partitions_experts_across_four_width_classes_and_modes_on_gpu",
+            ".github/workflows/nightly.yml",
+            "engine::tests::topk_route_dec_partitions_experts_across_four_width_classes_and_modes_on_gpu",
+        ),
+        (
+            "src/engine/tests.rs",
             "disk_tier_matches_resident_logits_across_32k_staging_resize_transition",
             "tests/nightly.sh",
             "engine::tests::disk_tier_matches_resident_logits_across_32k_staging_resize_transition",

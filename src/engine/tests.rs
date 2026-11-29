@@ -5509,3 +5509,138 @@ fn arith_knobs_sparse_ceiling_matches_sparse_decode_plan_passthrough_exactly() {
         }
     }
 }
+
+#[test]
+fn dec_tile_fill_arena_and_class_invariants() {
+    assert_eq!(NTC_DEC, 4);
+    assert_eq!(MOE_DEC_CLS[0], ("k_moe_dec_sg8", 128, 256));
+    assert_eq!(MOE_DEC_CLS[1], ("k_moe_dec_sg4", 64, 128));
+    assert_eq!(MOE_DEC_CLS[2], ("k_moe_dec_w2_sg4", 32, 128));
+    assert_eq!(MOE_DEC_CLS[3], ("k_moe_dec_w2_sg2", 16, 64));
+    assert_eq!(std::mem::size_of::<TopkRouteDecArgs>(), 16 * 4);
+    for t in [1usize, 16, 32, 64, 128, 4096] {
+        let b = BArena::new(0, t, true, 2, 256, 4096);
+        assert_eq!(b.tl_dec[0], b.tl[0]);
+        for c in 0..NTC_DEC - 1 {
+            assert!(b.tl_dec[c] < b.tl_dec[c + 1], "disjoint tl_dec[{c}] < tl_dec[{}]", c + 1);
+        }
+        // Class 1 holds at least min(t, MAX_SPANS) * TOPK tiles (16 bytes/tile = 4 u32s) for INK_NO_GRP_MOE=1.
+        let need_u32 = ((t.min(MAX_SPANS) * TOPK).max(NEXP) + 1) * 4;
+        assert!(b.tl_dec[2] - b.tl_dec[1] >= need_u32 as u32);
+    }
+}
+
+#[test]
+#[ignore = "requires Metal 4"]
+fn topk_route_dec_partitions_experts_across_four_width_classes_and_modes_on_gpu() {
+    let src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let gpu = Gpu::new(&src, &["k_moe_topk_route_dec"]);
+    let t_max = 128usize;
+    let b = BArena::new(0, t_max, true, 2, 256, 4096);
+    let act = gpu.buffer((b.end as usize) * 4);
+    let pb = gpu.buffer(NEXP * 4);
+    unsafe {
+        std::slice::from_raw_parts_mut(pb.contents().as_ptr().cast::<f32>(), NEXP).fill(0.0);
+    }
+
+    // Construct synthetic router logits for T=100 rows so:
+    // - Expert 0 gets 70 rows -> class 0 (65..128, gu_y=144, dn_y=144)
+    // - Expert 1 gets 40 rows -> class 1 (33..64,  gu_y=144, dn_y=144)
+    // - Expert 2 gets 20 rows -> class 2 (17..32,  gu_y=72,  dn_y=72)
+    // - Expert 3 gets 10 rows -> class 3 ( 1..16,  gu_y=72,  dn_y=72)
+    // Remaining picks spread across experts 10..255 with <= 8 rows each (all class 3).
+    let t_rows = 100usize;
+    unsafe {
+        let rlog = std::slice::from_raw_parts_mut(
+            act.contents().as_ptr().cast::<f32>().add(b.rlog as usize),
+            t_rows * NEXP,
+        );
+        rlog.fill(-50.0);
+        for row in 0..t_rows {
+            let mut picks: Vec<usize> = Vec::with_capacity(TOPK);
+            if row < 70 { picks.push(0); }
+            if row < 40 { picks.push(1); }
+            if row < 20 { picks.push(2); }
+            if row < 10 { picks.push(3); }
+            let mut fill_e = 10 + (row * 5) % 240;
+            while picks.len() < TOPK {
+                if !picks.contains(&fill_e) {
+                    picks.push(fill_e);
+                }
+                fill_e = 10 + (fill_e - 9) % 240;
+            }
+            for (rank, &e) in picks.iter().enumerate() {
+                rlog[row * NEXP + e] = 20.0 - (rank as f32);
+            }
+        }
+    }
+
+    let run_mode = |no_grp: u32| -> [u32; 32] {
+        let tra = TopkRouteDecArgs {
+            logits_off: b.rlog,
+            bias_off: 0,
+            sel_off: b.sel,
+            t: t_rows as u32,
+            wscale: 1.0,
+            perm_off: b.perm,
+            inv_off: b.inv,
+            aw_off: b.aw,
+            ind_off: b.ind,
+            gu_y: (FF / 8) as u32,
+            dn_y: (E / 16) as u32,
+            no_grp,
+            tiles_off: b.tl_dec,
+        };
+        let cb = gpu.cmd();
+        let enc = Enc::new(&cb);
+        enc.buf(&pb, 0, 1);
+        enc.buf(&act, 0, 2);
+        enc.bytes(&tra, 5);
+        enc.pso(&gpu.pso("k_moe_topk_route_dec"));
+        enc.dispatch((1, 1, 1), 1024);
+        enc.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        Engine::assert_cmd_ok(&cb, "topk_route_dec_4cls");
+        let mut out = [0u32; 32];
+        unsafe {
+            out.copy_from_slice(std::slice::from_raw_parts(
+                act.contents().as_ptr().cast::<u32>().add(b.ind as usize),
+                32,
+            ));
+        }
+        out
+    };
+
+    // Mode 0 (default 4-class w2):
+    let ind0 = run_mode(0);
+    assert_eq!(ind0[0], 1, "class 0 must hold expert 0 (70 tokens)");
+    assert_eq!(ind0[1], (FF / 8) as u32);
+    assert_eq!(ind0[4], 1, "class 1 must hold expert 1 (40 tokens)");
+    assert_eq!(ind0[5], (FF / 8) as u32);
+    assert_eq!(ind0[8], 1, "class 2 must hold expert 2 (20 tokens)");
+    assert_eq!(ind0[9], (FF / 16) as u32, "class 2 gu_y must be halved (32 weight rows/TG)");
+    assert!(ind0[12] >= 2, "class 3 must hold expert 3 + thin experts (1..16 tokens)");
+    assert_eq!(ind0[13], (FF / 16) as u32, "class 3 gu_y must be halved (32 weight rows/TG)");
+    // Down indirect grids mirror tile counts with halved dn_y for classes 2 and 3.
+    assert_eq!(ind0[16], 1);
+    assert_eq!(ind0[17], (E / 16) as u32);
+    assert_eq!(ind0[24], 1);
+    assert_eq!(ind0[25], (E / 32) as u32);
+    assert_eq!(ind0[28], ind0[12]);
+    assert_eq!(ind0[29], (E / 32) as u32);
+
+    // Mode 2 (INK_NO_DEC_W2=1 baseline): classes 2 and 3 stay empty, all 1..64 go to class 1.
+    let ind2 = run_mode(2);
+    assert_eq!(ind2[0], 1);
+    assert_eq!(ind2[4], 1 + 1 + ind0[12]);
+    assert_eq!(ind2[8], 0);
+    assert_eq!(ind2[12], 0);
+
+    // Mode 1 (INK_NO_GRP_MOE=1 ungrouped): all T * TOPK assignments go to class 1 as cnt=1 tiles.
+    let ind1 = run_mode(1);
+    assert_eq!(ind1[0], 0);
+    assert_eq!(ind1[4], (t_rows * TOPK) as u32);
+    assert_eq!(ind1[8], 0);
+    assert_eq!(ind1[12], 0);
+}

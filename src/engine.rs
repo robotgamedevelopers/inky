@@ -178,10 +178,12 @@ const KV_CAP0: usize = 64;
 pub const NTC: usize = 2;
 const MOE_CLS: [(&str, usize, usize); NTC] = [("k_moe_sg8", 128, 256), ("k_moe_sg4", 64, 128)];
 /// Software-pipelined single-read SLC-localized MoE decode classes: `(kernel, max_tokens, threads_per_tg)`.
-pub const NTC_DEC: usize = 2;
+pub const NTC_DEC: usize = 4;
 const MOE_DEC_CLS: [(&str, usize, usize); NTC_DEC] = [
     ("k_moe_dec_sg8", 128, 256),
     ("k_moe_dec_sg4", 64, 128),
+    ("k_moe_dec_w2_sg4", 32, 128),
+    ("k_moe_dec_w2_sg2", 16, 64),
 ];
 pub const MAX_SPLIT: usize = 256;
 /// Maximum decode lanes grouped onto one shared-KV tile read in `k_attn_grp_dec`.
@@ -303,11 +305,15 @@ pub const KERNELS: &[&str] = &[
     "k_gemm_sg4",
     "k_gemm_dec_sg8",
     "k_gemm_dec_sg4",
+    "k_gemm_dec_w2_sg4",
+    "k_gemm_dec_w2_sg2",
     "k_gemm_bf16_dec",
     "k_moe_sg8",
     "k_moe_sg4",
     "k_moe_dec_sg8",
     "k_moe_dec_sg4",
+    "k_moe_dec_w2_sg4",
+    "k_moe_dec_w2_sg2",
     "k_ctrl_gf",
     "k_moe_route3",
     "k_moe_topk_route3",
@@ -1015,7 +1021,6 @@ struct TopkRouteDecArgs {
     dn_y: u32,
     no_grp: u32,
     tiles_off: [u32; NTC_DEC],
-    pad: [u32; 2],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1166,6 +1171,7 @@ pub struct BArena {
     cath: [u32; 4],
     gh: [u32; 4],
     tl: [u32; NTC],
+    tl_dec: [u32; NTC_DEC],
     ind: u32,
     aw: u32,
     fh: u32,
@@ -1255,6 +1261,12 @@ impl BArena {
         b.rlog = take_aligned(t * NEXP, 64);
         b.sel = take_aligned(t * 16, 64);
         b.tl = [take_aligned((t * TOPK / 128 + NEXP + 1) * 4, 64), take_aligned((NEXP + 1) * 4, 64)];
+        b.tl_dec = [
+            b.tl[0],
+            take_aligned(((t.min(MAX_SPANS) * TOPK).max(NEXP) + 1) * 4, 64),
+            take_aligned((NEXP + 1) * 4, 64),
+            take_aligned((NEXP + 1) * 4, 64),
+        ];
         b.ind = take_aligned(64, 64);
         b.aw = take_aligned(t * TOPK, 64);
         b.fh = take_aligned(t * E / 2, 64);
@@ -4253,23 +4265,22 @@ impl Engine {
         };
         [cls(0), cls(1)]
     }
-    /// Decode-batch MoE tiles of the last layer (`65..=128` and `1..=64`).
+    /// Decode-batch MoE tiles of the last layer (`65..=128`, `33..=64`, `17..=32`, and `1..=16`).
     pub fn moe_dec_tiles(&self) -> [Vec<u32>; NTC_DEC] {
         let b = self.ba.get();
         assert!(b.cap > 0, "Engine::moe_dec_tiles requires an allocated batch arena");
-        let tl_offs = if self.no_grp_moe.get() { [b.tl[0], b.sk] } else { b.tl };
         let cls = |c: usize| {
             let ind = self.borrow_act_slice::<u32>(b.ind as usize + c * 4, 1, "Engine::moe_dec_tiles(ind)");
             let n = ind[0] as usize;
             drop(ind);
             let tiles = self.borrow_act_slice::<u32>(
-                tl_offs[c] as usize,
+                b.tl_dec[c] as usize,
                 n.checked_mul(4).expect("moe_dec_tiles overflow"),
                 "Engine::moe_dec_tiles(tl)",
             );
             (0..n).map(|i| tiles[i * 4 + 2]).collect::<Vec<u32>>()
         };
-        [cls(0), cls(1)]
+        [cls(0), cls(1), cls(2), cls(3)]
     }
     /// The register epilogues of the fp16 kernels assume how the tensor ops spread their accumulators over threads
     /// (see the comment above k_gemm_sg in prefill.metal).
@@ -5390,14 +5401,22 @@ impl Engine {
             self.gemm_h(e, cls, segs, t);
             return;
         }
+        let use_w2 = t <= 32 && std::env::var_os("INK_NO_DEC_W2").is_none();
+        let row_step = if use_w2 { 32 } else { 16 };
         let mut a = GemmHArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() {
             a.seg[i] = *sg;
             a.seg[i].tile_start = tiles;
-            tiles += sg.nrows.div_ceil(16);
+            tiles += sg.nrows.div_ceil(row_step);
         }
-        if t > 64 {
+        if use_w2 {
+            if t <= 16 {
+                self.go(e, cls, "k_gemm_dec_w2_sg2", &a, (1, tiles as usize, 1), 64);
+            } else {
+                self.go(e, cls, "k_gemm_dec_w2_sg4", &a, (1, tiles as usize, 1), 128);
+            }
+        } else if t > 64 {
             self.go(e, cls, "k_gemm_dec_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256);
         } else {
             self.go(e, cls, "k_gemm_dec_sg4", &a, (1, tiles as usize, 1), 128);
@@ -7470,7 +7489,11 @@ impl Engine {
             self.mix_t(e, C_OMIX, &[j], n);
             let mut hs = Engine::hseg(&self.output, b.xh[0], lg_off);
             hs.ldo = self.vocab_pad() as u32;
-            self.gemm_h(e, C_LMHEAD, &[hs], n);
+            if std::env::var_os("INK_NO_DEC_W2").is_some() {
+                self.gemm_h(e, C_LMHEAD, &[hs], n);
+            } else {
+                self.gemm_h_dec(e, C_LMHEAD, &[hs], n, true);
+            }
         } else {
             self.mix_t(e, C_OMIX, &[j], n);
             let mut gs = Engine::gseg(&self.output, b.fin, lg_off);
@@ -8430,10 +8453,17 @@ impl Engine {
         }
         let tile = 32usize;
         let old_moe_dec = std::env::var_os("INK_OLD_MOE_DEC").is_some();
+        let no_dec_w2 = std::env::var_os("INK_NO_DEC_W2").is_some();
         let grp_moe_dec = dec && self.hgemm && n <= MAX_SPANS && !old_moe_dec;
-        let dec_tl_offs = if self.no_grp_moe.get() { [b.tl[0], b.sk] } else { b.tl };
+        let dec_tl_offs = b.tl_dec;
         if grp_moe_dec {
-            let no_grp = self.no_grp_moe.get();
+            let no_grp_mode = if self.no_grp_moe.get() {
+                1u32
+            } else if no_dec_w2 {
+                2u32
+            } else {
+                0u32
+            };
             let tra = TopkRouteDecArgs {
                 logits_off: b.rlog,
                 bias_off: l.exp_bias,
@@ -8446,9 +8476,8 @@ impl Engine {
                 ind_off: b.ind,
                 gu_y: (FF / 8) as u32,
                 dn_y: (E / 16) as u32,
-                no_grp: no_grp as u32,
+                no_grp: no_grp_mode,
                 tiles_off: dec_tl_offs,
-                pad: [0; 2],
             };
             self.go(e, C_TOPK, "k_moe_topk_route_dec", &tra, (1, 1, 1), 1024);
         } else if use_fused_topk_route3(self.hgemm, n) {
@@ -8535,9 +8564,24 @@ impl Engine {
             self.tohalf_x(e, C_GATHER, sh(b.fh, E / 2), E, b.xgh, E, E, n * TOPK, Some(b.perm), true);
             e.barrier();
             if grp_moe_dec {
-                let cls_start = if self.no_grp_moe.get() || n <= 64 { 1 } else { 0 };
+                // Each token picks 8 distinct experts, so cnt[e] <= n for every expert.
+                // Skip width classes that are guaranteed empty at batch size n.
+                let cls_range = if self.no_grp_moe.get() {
+                    1..2
+                } else if no_dec_w2 {
+                    (if n <= 64 { 1 } else { 0 })..2
+                } else if n <= 16 {
+                    3..NTC_DEC
+                } else if n <= 32 {
+                    2..NTC_DEC
+                } else if n <= 64 {
+                    1..NTC_DEC
+                } else {
+                    0..NTC_DEC
+                };
                 if self.skip.get() & (1 << C_GU) == 0 {
-                    for (c, (name, _, tg)) in MOE_DEC_CLS.iter().enumerate().skip(cls_start) {
+                    for c in cls_range.clone() {
+                        let (name, _, tg) = MOE_DEC_CLS[c];
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32,
                             w_hi: (l.gu.off >> 32) as u32,
@@ -8562,12 +8606,13 @@ impl Engine {
                         };
                         e.pso(&self.gpu.pso(name));
                         e.bytes(&g, 5);
-                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
+                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, tg);
                     }
                     e.barrier();
                 }
                 if self.skip.get() & (1 << C_DOWN) == 0 {
-                    for (c, (name, _, tg)) in MOE_DEC_CLS.iter().enumerate().skip(cls_start) {
+                    for c in cls_range {
+                        let (name, _, tg) = MOE_DEC_CLS[c];
                         let d = MoeGemmHArgs {
                             w_lo: l.dn.off as u32,
                             w_hi: (l.dn.off >> 32) as u32,
@@ -8592,7 +8637,7 @@ impl Engine {
                         };
                         e.pso(&self.gpu.pso(name));
                         e.bytes(&d, 5);
-                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC_DEC + c * 4) * 4, *tg);
+                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC_DEC + c * 4) * 4, tg);
                     }
                     e.barrier();
                 }
@@ -10694,7 +10739,7 @@ impl ArithKnobs {
 }
 
 /// Dev variables, read by the engine at step or load time, that switch kernels away from the crosspath set.
-pub const ARITH_ENV: [&str; 4] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC"];
+pub const ARITH_ENV: [&str; 5] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC", "INK_NO_DEC_W2"];
 
 pub fn arith_env_override(set: impl Fn(&str) -> bool) -> bool {
     ARITH_ENV.iter().any(|name| set(name))
