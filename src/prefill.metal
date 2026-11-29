@@ -294,6 +294,138 @@ kernel void k_moe_gemm(device const uchar * W [[buffer(0)]], device float * A [[
     }
 }
 
+// ---- small-batch (T <= GM_DT = 8 tokens) forms of k_gemm and k_moe_gemm for the Metal 3 path. A 128-thread
+// threadgroup owns a GM_RR = 32-row tile, one simdgroup per 8 rows running its MMA chain over the first 8-token
+// tile, so a step of a few tokens spreads over twice as many threadgroups, does a quarter of the MMAs, and all 128
+// threads stage GM_RS = 4 k-steps of 32 per stage into a two-stage ring, loading stage s + 1 while stage s's MMAs
+// run. Each output still accumulates mc = ma(tokens, kk) x mb(rows, kk) + mc over k0 += 32, kk = 0..3 in order,
+// from the same half weights (deq16) and half inputs, and an 8x8 MMA block does not read the other blocks of the
+// tile, so the outputs are bit-identical to k_gemm / k_moe_gemm (engine test
+// small_batch_metal3_gemms_match_k_gemm_and_k_moe_gemm_bit_for_bit; inky dbatch INK_DB_GEMM_DEC=1).
+#define GM_DT 8
+#define GM_RR 32
+#define GM_RS 4
+#define GM_RK (GM_RS * GM_BK)
+#define GM_TPR (128 / GM_RR)
+#define GM_WPT (GM_RK / GM_TPR)
+#define GM_XPT (GM_RK / 16)
+inline void gemm_ring_chain(threadgroup half (*sa)[GM_RR * GM_RK], threadgroup half (*sb)[GM_DT * GM_RK],
+                            device const uchar * wrow, uint wtype, uint K, bool wvalid,
+                            device const float * xrow, device const float * xrow2, uint Kx, bool xvalid,
+                            ushort tid, ushort sg, thread simdgroup_float8x8 & mc) {
+    // loads: thread tid -> GM_WPT weights of row tid / GM_TPR from k (tid % GM_TPR) * GM_WPT of the stage, and
+    // GM_XPT inputs of token tid / 16 from k (tid % 16) * GM_XPT
+    const uint wr = tid / GM_TPR, wk = (tid % GM_TPR) * GM_WPT, xt = tid / 16, xk = (tid % 16) * GM_XPT;
+    half wv[GM_WPT / 16][16];
+    float4 xv[GM_XPT / 4];
+    auto load = [&](uint kb) {
+        for (uint j = 0; j < GM_WPT / 16; j++)
+            if (kb + wk + 16 * j < K) deq16(wrow, wtype, kb + wk + 16 * j, wv[j]);
+        for (uint j = 0; j < GM_XPT / 4; j++) {
+            const uint k0 = kb + xk + 4 * j;
+            if (k0 < K) xv[j] = *(device const float4 *) (k0 < Kx ? xrow + k0 : xrow2 + (k0 - Kx));
+        }
+    };
+    auto store = [&](uint s) {
+        for (uint j = 0; j < GM_WPT / 16; j++)
+            for (int i = 0; i < 16; i++) sa[s][wr * GM_RK + wk + 16 * j + i] = wvalid ? wv[j][i] : half(0);
+        for (uint j = 0; j < GM_XPT / 4; j++)
+            for (int i = 0; i < 4; i++) sb[s][xt * GM_RK + xk + 4 * j + i] = xvalid ? half(xv[j][i]) : half(0);
+    };
+    load(0);
+    store(0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint s = 0;
+    const bool mine = sg < GM_RR / 8;
+    for (uint kb = 0; kb < K; kb += GM_RK) {
+        const bool more = kb + GM_RK < K;
+        if (more) load(kb + GM_RK);
+        if (mine) {
+            for (uint kk = 0; kk < GM_RK / 8 && kb + kk * 8 < K; kk++) {
+                simdgroup_half8x8 ma, mb;
+                simdgroup_load(ma, sb[s] + kk * 8, GM_RK);
+                simdgroup_load(mb, sa[s] + (sg * 8) * GM_RK + kk * 8, GM_RK, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(mc, ma, mb, mc);
+            }
+        }
+        if (more) store(s ^ 1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        s ^= 1;
+    }
+}
+
+kernel void k_gemm_dec(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                        constant GemmArgs & args [[buffer(5)]], uint2 tgp [[threadgroup_position_in_grid]],
+                        ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half sa[2][GM_RR * GM_RK];
+    threadgroup half sb[2][GM_DT * GM_RK];
+    uint si = 0;
+    while (si + 1 < args.nseg && tgp.x >= args.seg[si + 1].tile_start) si++;
+    constant GSeg & S = args.seg[si];
+    const uint r0 = (tgp.x - S.tile_start) * GM_RR;
+    const uint T = args.T, K = S.K;
+    device const uchar * wb = (S.wsrc ? PB : W) + (ulong(S.w_hi) << 32 | S.w_lo);
+    const uint wr = tid / GM_TPR, xt = tid / 16;
+    device const uchar * wrow = wb + (ulong) min(r0 + wr, S.nrows - 1) * S.row_bytes;
+    const uint Kx = S.in2 ? K / 2 : K, xtc = min(xt, T - 1);
+    simdgroup_float8x8 mc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    gemm_ring_chain(sa, sb, wrow, S.wtype, K, r0 + wr < S.nrows, A + S.in_off + (ulong) xtc * Kx,
+                    A + S.in2 + (ulong) xtc * Kx, Kx, xt < T, tid, sg, mc);
+    threadgroup float * sc = (threadgroup float *) sa[0];
+    if (sg < GM_RR / 8) simdgroup_store(mc, sc + sg * 8, GM_RR);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < GM_DT * GM_RR; i += 128) {
+        const uint t = i / GM_RR, r = i % GM_RR;
+        if (t < T && r0 + r < S.nrows) A[S.out_off + t * S.ldo + r0 + r] = sc[i];
+    }
+}
+
+// situ: GM_RR / 2 gate rows (i0..) + their GM_RR / 2 up rows (FF + i0..); else GM_RR consecutive rows.
+kernel void k_moe_gemm_dec(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmArgs & a [[buffer(5)]],
+                            uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                            ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half sa[2][GM_RR * GM_RK];
+    threadgroup half sb[2][GM_DT * GM_RK];
+    const uint ntiles = as_type<uint>(A[a.ntiles_off]);
+    if (tgp.y >= ntiles) return;
+    device const uint * tl = (device const uint *) (A + a.tiles_off) + tgp.y * 4;
+    const uint e = tl[0], as0 = tl[1], cnt = tl[2];
+    device const uint * perm = (device const uint *) (A + a.perm_off);
+    const uint wr = tid / GM_TPR, xt = tid / 16;
+    uint row;
+    if (a.situ) row = (wr < GM_RR / 2) ? tgp.x * (GM_RR / 2) + wr : FF + tgp.x * (GM_RR / 2) + (wr - GM_RR / 2);
+    else row = tgp.x * GM_RR + wr;
+    device const uchar * wrow = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) row * a.row_bytes;
+    const uint arow = as0 + min(xt, cnt - 1);
+    const uint xsrc = a.gather ? perm[arow] : arow;
+    device const float * xrow = A + a.x_off + (ulong) xsrc * a.K;
+    simdgroup_float8x8 mc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    gemm_ring_chain(sa, sb, wrow, a.wtype, a.K, true, xrow, xrow, a.K, xt < cnt, tid, sg, mc);
+    threadgroup float * sc = (threadgroup float *) sa[0];
+    if (sg < GM_RR / 8) simdgroup_store(mc, sc + sg * 8, GM_RR);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (a.wtype == 200) {
+        const float g = gscale_at(W, a.gs_lo, a.gs_hi, e);
+        for (uint i = tid; i < GM_DT * GM_RR; i += 128) sc[i] *= g;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (a.situ) {
+        for (uint i = tid; i < GM_DT * (GM_RR / 2); i += 128) {
+            const uint t = i / (GM_RR / 2), r = i % (GM_RR / 2);
+            if (t < cnt) {
+                const float gt = sc[t * GM_RR + r], up = sc[t * GM_RR + GM_RR / 2 + r];
+                const float act = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
+                A[a.out_off + (as0 + t) * a.ldo + tgp.x * (GM_RR / 2) + r] = act;
+            }
+        }
+    } else {
+        for (uint i = tid; i < GM_DT * GM_RR; i += 128) {
+            const uint t = i / GM_RR, r = i % GM_RR;
+            if (t < cnt) A[a.out_off + (as0 + t) * a.ldo + tgp.x * GM_RR + r] = sc[i];
+        }
+    }
+}
+
 // ---- top-k per token (grid T, 32 threads) -> sel[t][16] = ids (as float) + weights
 struct TopkBArgs { uint logits_off, bias_off, sel_off, T; float wscale; uint pad0, pad1, pad2; };
 kernel void k_topk_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant TopkBArgs & a [[buffer(5)]],

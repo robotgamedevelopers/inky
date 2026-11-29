@@ -4825,6 +4825,219 @@ fn dbatch(o: &Opts) {
     // INK_DB_OLD: the decode-path batch (encode_dbatch) against the single-stream decode path; otherwise decode steps
     // (encode_decode) of N lanes against each lane's decode steps alone
     let old = std::env::var("INK_DB_OLD").is_ok();
+    // dev: INK_DB_B1=1 profiles small-batch decode steps (timing only): for each INK_LANES count, the
+    // single-stream decode path (`encode_step`, one lane), the batched decode step (`encode_decode`) on Layer 2
+    // lanes, and the same on Layer 3 (paged, as `inky serve` runs it), each unpipelined (encode, commit, wait),
+    // split into host encode time, GPU busy time and GPU-dark time, with the dispatch and barrier counts per
+    // step and each kernel class's isolated GPU time. INK_DB_B1_PATHS picks paths (default solo,l2,l3).
+    // dev: INK_DB_GEMM_DEC=1 decodes two identically prefilled Layer 3 lane sets in lockstep, one with the small-batch
+    // Metal 3 GEMMs (`k_gemm_dec`, `k_moe_gemm_dec`) and one without (INK_NO_GEMM_DEC): every logits row and the final
+    // cache and convolution bytes must match bit for bit; prints each side's median GPU ms per step
+    if std::env::var("INK_DB_GEMM_DEC").is_ok() {
+        use poolgate::StepPath;
+        let mut all_ok = true;
+        for &n in &counts {
+            eng.ensure_dbatch(n);
+            let mk = || {
+                let pool = poolgate::Layer3Pool::new(&eng, n + 1);
+                let ids: Vec<usize> = (0..n)
+                    .map(|i| {
+                        let (lid, _) = pool.new_lane_matched(&stream(i), len);
+                        let mut p = 0;
+                        while p < pf {
+                            let t = (pf - p).min(eng.chunk);
+                            pool.prefill(&[(lid, p, t)]);
+                            p += t;
+                        }
+                        lid
+                    })
+                    .collect();
+                (pool, ids)
+            };
+            // prefill both sets on the same kernels (the small-batch forms also serve prefill chunks of <= 8 tokens)
+            let sides = [mk(), mk()];
+            let (mut gpu, mut differ) = ([Vec::new(), Vec::new()], 0usize);
+            for q in 0..nd {
+                let mut want: Vec<u64> = Vec::new();
+                for (s, (pool, ids)) in sides.iter().enumerate() {
+                    eng.set_no_gemm_dec(s == 1);
+                    let sp: Vec<(usize, usize)> = ids.iter().map(|&l| (l, pf + q)).collect();
+                    let ms = pool.decode_timed(&sp);
+                    if q > 0 {
+                        gpu[s].push(ms);
+                    }
+                    let got: Vec<u64> = (0..n).map(|j| fnv(&pool.logits(j))).collect();
+                    if s == 0 {
+                        want = got;
+                    } else {
+                        differ += got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                    }
+                }
+            }
+            eng.set_no_gemm_dec(false);
+            let lane_hash = |(pool, ids): &(poolgate::Layer3Pool, Vec<usize>)| -> Vec<u64> {
+                let ptrs = pool.borrow_lane_ptrs(ids);
+                ptrs.iter().map(|&l| paged_kv_cs_hash(&eng, unsafe { &*l })).collect()
+            };
+            let state_same = lane_hash(&sides[0]) == lane_hash(&sides[1]);
+            let med = |v: &mut Vec<f64>| {
+                v.sort_by(|a, b| a.total_cmp(b));
+                v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+            };
+            let min = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min);
+            let (m0, m1) = (min(&gpu[0]), min(&gpu[1]));
+            let (g0, g1) = (med(&mut gpu[0]), med(&mut gpu[1]));
+            let ok = differ == 0 && state_same;
+            all_ok &= ok;
+            println!(
+                "{n:>4} lanes: gemm_dec {g0:.2} ms GPU (min {m0:.2}), k_gemm {g1:.2} ms GPU (min {m1:.2}) ({:.2}x by min): {}",
+                m1 / m0,
+                if ok {
+                    format!("{} logits rows and every lane's cache identical", n * nd)
+                } else {
+                    format!("{differ} logits rows DIFFER, state same: {state_same}")
+                }
+            );
+            for (pool, _) in sides {
+                pool.shutdown();
+            }
+        }
+        if !all_ok {
+            println!("GEMM_DEC NOT EXACT");
+            std::process::exit(1);
+        }
+        println!("gemm_dec exact: the small-batch Metal 3 GEMMs match k_gemm / k_moe_gemm bit for bit");
+        return;
+    }
+    if std::env::var("INK_DB_B1").is_ok() {
+        use poolgate::StepPath;
+        let paths = std::env::var("INK_DB_B1_PATHS").unwrap_or_else(|_| "solo,l2,l3".into());
+        let med = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let cnt = || {
+            (
+                metal::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed),
+                metal::BARRIERS.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        };
+        println!(
+            "{:>5} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9} {:>6} {:>6}",
+            "lanes", "path", "wall ms", "host ms", "enc ms", "gpu ms", "dark ms", "disp", "barr"
+        );
+        for &n in &counts {
+            eng.ensure_dbatch(n);
+            for path in paths.split(',') {
+                if path == "solo" && n != 1 {
+                    continue;
+                }
+                let lanes: Vec<Lane> = if path == "l3" { Vec::new() } else { (0..n).map(prefilled).collect() };
+                let pool = (path == "l3").then(|| poolgate::Layer3Pool::new(&eng, n + 1));
+                let mut ids = Vec::new();
+                if let Some(pool) = &pool {
+                    for i in 0..n {
+                        let (lid, _) = pool.new_lane_matched(&stream(i), len);
+                        let mut p = 0;
+                        while p < pf {
+                            let t = (pf - p).min(eng.chunk);
+                            pool.prefill(&[(lid, p, t)]);
+                            p += t;
+                        }
+                        ids.push(lid);
+                    }
+                }
+                // (wall, host outside encode, encode, gpu, dispatches, barriers)
+                let step = |q: usize| -> (f64, f64, f64, f64, u64, u64) {
+                    let (d0, b0) = cnt();
+                    let t0 = std::time::Instant::now();
+                    let run = |sp: &[Span]| {
+                        let te0 = std::time::Instant::now();
+                        let cb = eng.gpu.cmd();
+                        if path == "solo" {
+                            eng.on(&lanes[0]).encode_step(&cb, pf + q, true, false);
+                        } else {
+                            eng.encode_decode(&cb, sp, true, false);
+                        }
+                        let te = te0.elapsed().as_secs_f64() * 1e3;
+                        cb.commit();
+                        wait_gate(&cb, "dbatch b1 step", pf + q);
+                        (te, (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
+                    };
+                    let (host, (te, g)) = if let Some(pool) = &pool {
+                        let sp: Vec<(usize, usize)> = ids.iter().map(|&l| (l, pf + q)).collect();
+                        let (pre, post, r) = pool.decode_with(&sp, run);
+                        (pre + post, r)
+                    } else {
+                        let sp: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: pf + q, t: 1 }).collect();
+                        (0.0, run(&sp))
+                    };
+                    let wall = t0.elapsed().as_secs_f64() * 1e3;
+                    let (d1, b1) = cnt();
+                    (wall, host, te, g, d1 - d0, b1 - b0)
+                };
+                let _ = step(0);
+                let mut cols: [Vec<f64>; 5] = Default::default();
+                let (mut disp, mut barr) = (0, 0);
+                for q in 1..=nd {
+                    let (w, h, e, g, d, b) = step(q);
+                    for (c, x) in cols.iter_mut().zip([w, h, e, g, w - g]) {
+                        c.push(x);
+                    }
+                    (disp, barr) = (d, b);
+                }
+                let m: Vec<f64> = cols.iter_mut().map(&med).collect();
+                println!(
+                    "{n:>5} {path:>6} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {disp:>6} {barr:>6}",
+                    m[0], m[1], m[2], m[3], m[4]
+                );
+                if std::env::var_os("INK_DB_B1_TRACE").is_some() {
+                    metal::trace_begin();
+                    let _ = step(nd);
+                    let tr = metal::trace_take();
+                    let mut counts: Vec<(&str, usize)> = Vec::new();
+                    for &k in &tr {
+                        match counts.iter_mut().find(|(n, _)| *n == k) {
+                            Some(c) => c.1 += 1,
+                            None => counts.push((k, 1)),
+                        }
+                    }
+                    counts.sort_by_key(|c| std::cmp::Reverse(c.1));
+                    let s: Vec<String> = counts.iter().map(|(k, c)| format!("{k}={c}")).collect();
+                    println!("      {path} trace: {}", s.join(" "));
+                    if std::env::var_os("INK_DB_B1_SEQ").is_some() {
+                        println!("      {path} seq: {}", tr.join(" "));
+                    }
+                }
+                if std::env::var_os("INK_DB_B1_CLS").is_some() {
+                    // each kernel class alone (the step repeats one position: timing only)
+                    let time = |skip: u32| {
+                        eng.skip.set(skip);
+                        let mut best = f64::MAX;
+                        for _ in 0..3 {
+                            best = best.min(step(nd).3);
+                        }
+                        eng.skip.set(0);
+                        best
+                    };
+                    let full = time(0);
+                    let empty = time(u32::MAX);
+                    let mut line = format!("      {path} classes (gpu {full:.2} ms, empty {empty:.2}):");
+                    for (c, name) in engine::CLS_NAMES.iter().enumerate() {
+                        let d = (time(!(1u32 << c)) - empty).max(0.0);
+                        if d > 0.05 {
+                            line += &format!(" {name}={d:.2}");
+                        }
+                    }
+                    println!("{line}");
+                }
+                if let Some(pool) = pool {
+                    pool.shutdown();
+                }
+            }
+        }
+        return;
+    }
     // dev: INK_DB_PROF=1 isolates each kernel class in turn on real multi-lane decode routing (timing only)
     if std::env::var("INK_DB_PROF").is_ok() {
         for &n in &counts {

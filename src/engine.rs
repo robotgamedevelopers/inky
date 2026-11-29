@@ -242,7 +242,7 @@ pub const KERNELS_NON_MPP: &[&str] = &[
     "k_attn", "k_kvprep_dec", "k_attn_dec_solo", "k_attn_grp_dec", "k_attn_combine", "k_attn_combine_dec",
     "k_attn_fixed_b", "k_attn_fixed_b_blk", "k_attn_fixed_combine",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2", "k_gumbel", "k_topk_cand1", "k_topk_cand2", "k_loopcd_blend", "k_dspark_reject", "k_topk",
-    "k_gemm", "k_moe_gemm", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b",
+    "k_gemm", "k_moe_gemm", "k_gemm_dec", "k_moe_gemm_dec", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b",
     "k_postconv_state_dec", "k_state_upd", "k_state_keep", "k_kvprep_b", "k_kvprep_b_blk",
     "k_attn_b", "k_attn_b_blk", "k_ctrl_apply_b", "k_tohalf", "k_kvcopy", "k_devcopy", "k_zero",
     "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1",
@@ -282,6 +282,8 @@ pub const KERNELS: &[&str] = &[
     "k_topk",
     "k_gemm",
     "k_moe_gemm",
+    "k_gemm_dec",
+    "k_moe_gemm_dec",
     "k_gemm_t",
     "k_moe_gemm_t",
     "k_topk_b",
@@ -1668,6 +1670,9 @@ pub struct Engine {
     no_grp_dec: Cell<bool>,
     /// Disable right-sized single-read grouped MoE/GEMM decode kernels (`INK_NO_GRP_MOE=1` for A/B parity & timing).
     no_grp_moe: Cell<bool>,
+    /// Keep the Metal 3 GEMMs of steps of at most 8 tokens on `k_gemm` / `k_moe_gemm` instead of their bit-identical
+    /// small-batch forms (`INK_NO_GEMM_DEC=1`, for A/B identity and timing).
+    no_gemm_dec: Cell<bool>,
     /// Opt-in far-key pruning budget on full-attention passes (`None` = exact unpruned default).
     full_attn_budget: Cell<Option<usize>>,
     /// Opt-in dynamic `WHT-2bit-sketch` Top-K `Full` block count (`None` = disabled).
@@ -4138,6 +4143,16 @@ impl Engine {
     pub fn no_grp_moe(&self) -> bool {
         self.no_grp_moe.get()
     }
+    /// Toggle the small-batch Metal 3 GEMM kernels off (`true`, as `INK_NO_GEMM_DEC=1`) or on.
+    pub fn set_no_gemm_dec(&self, off: bool) {
+        self.no_gemm_dec.set(off);
+    }
+    /// The Metal 3 GEMMs (`k_gemm`, `k_moe_gemm`) of a step of at most `GM_DEC_TOKENS` tokens run as their
+    /// small-batch forms (`k_gemm_dec`, `k_moe_gemm_dec`): the same arithmetic per output over twice as many
+    /// threadgroups, a quarter of the MMAs and a staged ring of weight loads. The tensor (Metal 4) path keeps its own kernels.
+    fn small_t_gemm(&self, t: usize) -> bool {
+        !self.tensor && (1..=GM_DEC_TOKENS).contains(&t) && !self.no_gemm_dec.get()
+    }
 
     /// Room for a decode batch of `n` lanes: a copy of the decode arena per lane, followed by Layer 3
     /// batched-decode scratch (`DecodeSpanDesc`, `kv_cur`, and `DecAttnGroup` lists), after everything else
@@ -5213,11 +5228,20 @@ impl Engine {
 
     fn gemm(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
         let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
+        // A GEMM with enough rows to fill the GPU on k_gemm's own tiles (the output head) keeps them.
+        let rows: u32 = segs.iter().map(|s| s.nrows).sum();
+        let small = self.small_t_gemm(t) && rows <= GM_DEC_MAX_ROWS;
+        let rows_per_tile = if small { GM_DEC_ROWS } else { 64 };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() {
             a.seg[i] = *sg;
             a.seg[i].tile_start = tiles;
-            tiles += sg.nrows.div_ceil(64);
+            tiles += sg.nrows.div_ceil(rows_per_tile);
+        }
+        if small {
+            // k_gemm's per-output MMA chain over 32-row tiles (prefill.metal)
+            self.go(e, cls, "k_gemm_dec", &a, (tiles as usize, 1, 1), 128);
+            return;
         }
         self.go(e, cls, if self.tensor { "k_gemm_t" } else { "k_gemm" }, &a, (tiles as usize, t.div_ceil(32), 1), 128);
     }
@@ -8529,7 +8553,23 @@ impl Engine {
             gs_lo: l.gu.gs as u32,
             gs_hi: (l.gu.gs >> 32) as u32,
         };
-        let mg = if self.tensor { "k_moe_gemm_t" } else { "k_moe_gemm" };
+        let small_moe = self.small_t_gemm(t);
+        let mg = if self.tensor {
+            "k_moe_gemm_t"
+        } else if small_moe {
+            "k_moe_gemm_dec"
+        } else {
+            "k_moe_gemm"
+        };
+        // (grid, threads) of the Metal 3 expert GEMMs over `rows` output rows. With a few tokens every routed expert
+        // holds one tile, so tiles past `t * TOPK` would only return.
+        let moe_grid = |rows: usize| {
+            if small_moe {
+                ((rows / GM_DEC_ROWS as usize, max_tiles.min(t * TOPK), 1), 128)
+            } else {
+                ((rows / 64, max_tiles, 1), 128)
+            }
+        };
         if self.hgemm {
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
             self.tohalf_x(e, C_GATHER, sh(b.fh, E / 2), E, b.xgh, E, E, n * TOPK, Some(b.perm), true);
@@ -8662,7 +8702,8 @@ impl Engine {
                 }
             }
         } else {
-            self.go(e, C_GU, mg, &gu, (FF / 32, max_tiles, 1), 128);
+            let (grid, tg) = moe_grid(2 * FF);
+            self.go(e, C_GU, mg, &gu, grid, tg);
             let dn = MoeGemmArgs {
                 w_lo: l.dn.off as u32,
                 w_hi: (l.dn.off >> 32) as u32,
@@ -8685,7 +8726,8 @@ impl Engine {
                 gs_lo: l.dn.gs as u32,
                 gs_hi: (l.dn.gs >> 32) as u32,
             };
-            self.go(e, C_DOWN, mg, &dn, (E / 64, max_tiles, 1), 128);
+            let (grid, tg) = moe_grid(E);
+            self.go(e, C_DOWN, mg, &dn, grid, tg);
         }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: sh(b.ffn_y, E) };
         if self.hgemm {
@@ -11296,6 +11338,13 @@ fn moe_class_start(n: usize) -> usize {
         0
     }
 }
+
+/// Output rows of one `k_gemm_dec` / `k_moe_gemm_dec` threadgroup (`GM_RR` in prefill.metal).
+const GM_DEC_ROWS: u32 = 32;
+/// Above this many output rows a small-batch dense GEMM stays on `k_gemm` (both are exact; this is speed only).
+const GM_DEC_MAX_ROWS: u32 = 65_536;
+/// Tokens of one small-batch GEMM tile (`GM_DT` in prefill.metal).
+const GM_DEC_TOKENS: usize = 8;
 
 /// Use fused 1-TG `k_moe_topk_route3` on the fp16 path whenever `n <= 64`.
 #[inline]

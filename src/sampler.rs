@@ -1074,7 +1074,7 @@ mod tests {
         let mut s_fb = Sampler::new(1.0, 10, 0.95, 0.0, 99);
         let before = s_fb.state;
         // Only 3 of the 65 entries pass allow, while unseen tokens also have logit 1.0 >= raw_cut.
-        let fb = s_fb.sample_next_filtered_from_topk(&top, 200, nf, None, 0.0, |id| id < 3 || id >= 100);
+        let fb = s_fb.sample_next_filtered_from_topk(&top, 200, nf, None, 0.0, |id| !(3..100).contains(&id));
         assert_eq!(fb, Ok(None), "must fall back when < top_k survive and unseen tokens pass raw_cut");
         assert_eq!(s_fb.state, before, "fallback must not consume RNG");
 

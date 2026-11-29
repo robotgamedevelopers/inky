@@ -109,6 +109,7 @@ impl Gpu {
 
     /// pipeline state by kernel name (compiled on first use; production kernels are pre-built at load)
     pub fn pso(&self, name: &str) -> Pso {
+        trace_push(name);
         if let Some(p) = self.psos.borrow().get(name) { return p.clone(); }
         let f = self.lib.newFunctionWithName(&NSString::from_str(name)).unwrap_or_else(|| panic!("kernel {name} missing"));
         let p = self.dev.newComputePipelineStateWithFunction_error(&f).unwrap_or_else(|e| panic!("pso {name}: {}", e.localizedDescription()));
@@ -152,6 +153,8 @@ impl Gpu {
 /// Memory barriers encoded so far by every `Enc` of the process (`inky binv` reports each prefill's count: barriered
 /// dispatches are machine-independent, unlike wall time).
 pub static BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Compute dispatches encoded so far by every `Enc` of the process (profiling counters only).
+pub static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct Enc {
     pub e: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
@@ -170,13 +173,44 @@ impl Enc {
         unsafe { self.e.setBytes_length_atIndex(NonNull::new(v.as_ptr() as *mut c_void).unwrap(), std::mem::size_of_val(v), idx); }
     }
     #[inline] pub fn dispatch(&self, grid: (usize, usize, usize), tg: usize) {
+        DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.e.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize { width: grid.0, height: grid.1, depth: grid.2 }, MTLSize { width: tg, height: 1, depth: 1 });
     }
     /// grid size read on the GPU from 3 uint32 at `off` bytes into `b` (written by an earlier kernel of the same encoder)
     #[inline] pub fn dispatch_indirect(&self, b: &Buf, off: usize, tg: usize) {
+        DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         unsafe { self.e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(b, off, MTLSize { width: tg, height: 1, depth: 1 }); }
     }
-    #[inline] pub fn barrier(&self) { BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); self.e.memoryBarrierWithScope(MTLBarrierScope::Buffers); }
+    #[inline] pub fn barrier(&self) { trace_push("|"); BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); self.e.memoryBarrierWithScope(MTLBarrierScope::Buffers); }
     pub fn end(self) { self.e.endEncoding(); }
+}
+
+/// Profiling trace of pipeline lookups and barriers on this thread (off unless `trace_begin` ran): a dispatch
+/// sequence for `inky dbatch` with `INK_DB_B1_TRACE`. Timing/diagnostics only.
+static TRACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static TRACE: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TRACE_NAMES: std::cell::RefCell<HashMap<String, &'static str>> = std::cell::RefCell::new(HashMap::new());
+}
+
+#[inline]
+fn trace_push(name: &str) {
+    if !TRACING.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let s = TRACE_NAMES.with(|m| {
+        *m.borrow_mut().entry(name.to_string()).or_insert_with(|| Box::leak(name.to_string().into_boxed_str()))
+    });
+    TRACE.with(|t| t.borrow_mut().push(s));
+}
+
+pub fn trace_begin() {
+    TRACE.with(|t| t.borrow_mut().clear());
+    TRACING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn trace_take() -> Vec<&'static str> {
+    TRACING.store(false, std::sync::atomic::Ordering::Relaxed);
+    TRACE.with(|t| std::mem::take(&mut *t.borrow_mut()))
 }

@@ -5509,3 +5509,195 @@ fn arith_knobs_sparse_ceiling_matches_sparse_decode_plan_passthrough_exactly() {
         }
     }
 }
+
+/// `k_gemm_dec` / `k_moe_gemm_dec` (the Metal 3 small-batch forms) against `k_gemm` / `k_moe_gemm`, bit for bit:
+/// every weight type, 1..=8 tokens, row counts off the 16-row tile, split inputs, two segments, and expert tiles
+/// with and without the gate/up activation.
+#[test]
+fn small_batch_metal3_gemms_match_k_gemm_and_k_moe_gemm_bit_for_bit() {
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+    let src = format!("#define NO_MPP 1\n{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let gpu = Gpu::new_with_lang(&src, &["k_gemm", "k_gemm_dec", "k_moe_gemm", "k_moe_gemm_dec"], false);
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // finite small scales; quant bytes anything
+    let mut weights = |wtype: u32, rows: usize, k: usize| -> (Vec<u8>, usize) {
+        let (blk, bytes) = match wtype {
+            T_Q8_0 => (32, 34),
+            T_Q5_0 => (32, 22),
+            T_Q4_K => (256, 144),
+            T_Q6_K => (256, 210),
+            _ => (1, 2),
+        };
+        let row_bytes = k / blk * bytes;
+        let mut w: Vec<u8> = (0..rows * row_bytes).map(|_| rnd() as u8).collect();
+        let scale = |r: u64| (0x2000u16 | (r as u16 & 0x3ff)).to_le_bytes();
+        for b in w.chunks_mut(bytes) {
+            match wtype {
+                T_Q8_0 | T_Q5_0 => b[0..2].copy_from_slice(&scale(rnd())),
+                T_Q4_K => {
+                    b[0..2].copy_from_slice(&scale(rnd()));
+                    b[2..4].copy_from_slice(&scale(rnd()));
+                }
+                T_Q6_K => {
+                    b[208..210].copy_from_slice(&scale(rnd()));
+                    for s in &mut b[192..208] {
+                        *s = ((rnd() % 9) as i8 - 4) as u8;
+                    }
+                }
+                _ => b.copy_from_slice(&((rnd() as u16 & 0x807f) | 0x3c00).to_le_bytes()),
+            }
+        }
+        (w, row_bytes)
+    };
+    let run = |pso: &str, w: &Buf, arena: &[f32], args: &[u8], grid: (usize, usize, usize), tg: usize| -> Vec<f32> {
+        let abuf = gpu.buffer_with(unsafe { std::slice::from_raw_parts(arena.as_ptr() as *const u8, arena.len() * 4) });
+        let cb = gpu.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&gpu.pso(pso));
+        e.buf(w, 0, 0);
+        e.buf(w, 0, 1);
+        e.buf(&abuf, 0, 2);
+        e.bytes_slice(args, 5);
+        e.dispatch(grid, tg);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        unsafe { std::slice::from_raw_parts(abuf.contents().as_ptr() as *const f32, arena.len()) }.to_vec()
+    };
+    let as_bytes = |v: &[u8]| v.to_vec();
+    let mut checked = 0usize;
+    for wtype in [T_Q4_K, T_Q6_K, T_Q8_0, T_Q5_0, T_BF16] {
+        for (rows, k, split) in [(64usize, 512usize, false), (40, 768, false), (72, 512, true)] {
+            let (w0, rb) = weights(wtype, rows, k);
+            let (w1, _) = weights(wtype, 24, k);
+            let mut wb = w0.clone();
+            wb.extend_from_slice(&w1);
+            let wbuf = gpu.buffer_with(&wb);
+            for t in 1..=8usize {
+                let kx = if split { k / 2 } else { k };
+                let (in_off, in2) = (0usize, 8 * k);
+                let out_off = 16 * k;
+                let mut arena: Vec<f32> =
+                    (0..out_off + 8 * (rows + 24)).map(|i| ((i as f32) * 0.371).sin() * 1.5).collect();
+                for v in &mut arena[out_off..] {
+                    *v = f32::from_bits(0x7fc0_dead);
+                }
+                let seg = |w_lo: usize, nrows: usize, out: usize, tile_start: u32| GSeg {
+                    w_lo: w_lo as u32,
+                    w_hi: 0,
+                    row_bytes: rb as u32,
+                    wtype,
+                    nrows: nrows as u32,
+                    k: k as u32,
+                    tile_start,
+                    in_off: in_off as u32,
+                    out_off: out as u32,
+                    ldo: (rows + 24) as u32,
+                    wsrc: 0,
+                    in2: if split { in2 as u32 } else { 0 },
+                };
+                let _ = kx;
+                let mut outs = Vec::new();
+                for (pso, per, tg) in [("k_gemm", 64usize, 128usize), ("k_gemm_dec", GM_DEC_ROWS as usize, 128)] {
+                    let mut a = GemmArgs { nseg: 2, t: t as u32, pad: [0; 2], seg: [GSeg::default(); 10] };
+                    let n0 = rows.div_ceil(per) as u32;
+                    a.seg[0] = seg(0, rows, out_off, 0);
+                    a.seg[1] = seg(w0.len(), 24, out_off + rows, n0);
+                    let n = n0 + 24usize.div_ceil(per) as u32;
+                    let args = as_bytes(unsafe {
+                        std::slice::from_raw_parts(&a as *const GemmArgs as *const u8, std::mem::size_of::<GemmArgs>())
+                    });
+                    let grid = if per == 64 { (n as usize, t.div_ceil(32), 1) } else { (n as usize, 1, 1) };
+                    outs.push(run(pso, &wbuf, &arena, &args, grid, tg));
+                }
+                let a = &outs[0][out_off..];
+                for (v, b) in outs[1..].iter().enumerate() {
+                    for (i, (x, y)) in a.iter().zip(&b[out_off..]).enumerate() {
+                        assert_eq!(
+                            x.to_bits(),
+                            y.to_bits(),
+                            "wtype {wtype} rows {rows} k {k} split {split} t {t}: form {v} differs at {i} ({x} vs {y})"
+                        );
+                    }
+                }
+                assert!(a.iter().take(t * (rows + 24)).all(|v| v.to_bits() != 0x7fc0_dead), "every token row written");
+                checked += t * (rows + 24);
+            }
+        }
+    }
+    // experts: tiles (expert, first assignment, count) over a gathered input, with and without the activation
+    for wtype in [T_Q4_K, T_Q6_K, T_Q8_0] {
+        for situ in [1u32, 0] {
+            let k = 256usize;
+            let rows = if situ == 1 { 2 * FF } else { 128 };
+            let nexp = 3usize;
+            let (w, rb) = weights(wtype, nexp * rows, k);
+            let wbuf = gpu.buffer_with(&w);
+            for t in [1usize, 3, 8] {
+                // assignments sorted by expert: expert e holds counts[e] of them
+                let counts = [t, t.div_ceil(2), 1];
+                let nassign: usize = counts.iter().sum();
+                let (x_off, perm_off, tiles_off, ntiles_off) = (0usize, 8 * k, 8 * k + 32, 8 * k + 64);
+                let out_off = 8 * k + 128;
+                let ldo = if situ == 1 { FF } else { rows };
+                let mut arena: Vec<f32> = (0..out_off + nassign * ldo).map(|i| ((i as f32) * 0.213).cos()).collect();
+                let perm: Vec<u32> = (0..nassign).map(|i| (i * 5 % 8) as u32).collect();
+                for (i, p) in perm.iter().enumerate() {
+                    arena[perm_off + i] = f32::from_bits(*p);
+                }
+                let mut as0 = 0usize;
+                for (e, &c) in counts.iter().enumerate() {
+                    for (j, v) in [e as u32, as0 as u32, c as u32, 0].into_iter().enumerate() {
+                        arena[tiles_off + 4 * e + j] = f32::from_bits(v);
+                    }
+                    as0 += c;
+                }
+                arena[ntiles_off] = f32::from_bits(nexp as u32);
+                for v in &mut arena[out_off..] {
+                    *v = f32::from_bits(0x7fc0_dead);
+                }
+                let a = MoeGemmArgs {
+                    w_lo: 0,
+                    w_hi: 0,
+                    expert_bytes: (rows * rb) as u32,
+                    row_bytes: rb as u32,
+                    wtype,
+                    nrows: rows as u32,
+                    k: k as u32,
+                    x_off: x_off as u32,
+                    gather: 1,
+                    perm_off: perm_off as u32,
+                    tiles_off: tiles_off as u32,
+                    ntiles_off: ntiles_off as u32,
+                    out_off: out_off as u32,
+                    ldo: ldo as u32,
+                    situ,
+                    pad: 0,
+                    beta: 8.0,
+                    lbeta: 4.0,
+                    gs_lo: 0,
+                    gs_hi: 0,
+                };
+                let args = as_bytes(unsafe {
+                    std::slice::from_raw_parts(&a as *const MoeGemmArgs as *const u8, std::mem::size_of::<MoeGemmArgs>())
+                });
+                // grid rows past the tile count must return without writing
+                let big = run("k_moe_gemm", &wbuf, &arena, &args, (rows / 64, nexp + 2, 1), 128);
+                let small = run("k_moe_gemm_dec", &wbuf, &arena, &args, (rows / GM_DEC_ROWS as usize, nexp + 2, 1), 128);
+                for (i, (x, y)) in big[out_off..].iter().zip(&small[out_off..]).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "wtype {wtype} situ {situ} t {t}: k_moe_gemm_dec differs at {i}");
+                }
+                let bad = small[out_off..].iter().position(|v| v.to_bits() == 0x7fc0_dead);
+                assert!(bad.is_none(), "wtype {wtype} situ {situ} t {t}: assignment output {bad:?} not written ({:?})", bad.map(|i| small[out_off + i]));
+                checked += nassign * ldo;
+            }
+        }
+    }
+    assert!(checked > 100_000);
+}
