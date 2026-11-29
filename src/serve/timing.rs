@@ -86,6 +86,9 @@ pub(super) struct Counters {
     pub(super) discarded_slots: u64,
     /// summed GPU busy milliseconds of those decode steps
     pub(super) decode_gpu_ms: f64,
+    /// decode steps that completed right after another decode step, and the summed time between those completions
+    pub(super) decode_timed_steps: u64,
+    pub(super) decode_wall_ms: f64,
 }
 
 impl Counters {
@@ -105,7 +108,23 @@ impl Counters {
             lookahead_steps: 0,
             discarded_slots: 0,
             decode_gpu_ms: 0.0,
+            decode_timed_steps: 0,
+            decode_wall_ms: 0.0,
         }
+    }
+
+    /// ` decode_steps=.. lookahead_steps=.. discarded_slots=.. decode_gpu_ms=.. decode_wall_ms=..`: per-step means of the
+    /// GPU busy time and of the time between back-to-back decode step completions.
+    pub(super) fn decode_summary(&self) -> String {
+        let mean = |sum: f64, n: u64| if n == 0 { 0.0 } else { sum / n as f64 };
+        format!(
+            " decode_steps={} lookahead_steps={} discarded_slots={} decode_gpu_ms={:.2} decode_wall_ms={:.2}",
+            self.decode_steps,
+            self.lookahead_steps,
+            self.discarded_slots,
+            mean(self.decode_gpu_ms, self.decode_steps),
+            mean(self.decode_wall_ms, self.decode_timed_steps),
+        )
     }
 
     fn accrue(&mut self, now: Instant) {
@@ -140,7 +159,7 @@ impl Counters {
             self.lane_seconds / elapsed.as_secs_f64()
         };
         let queue_depth = self.queued.saturating_add(waiting_in_gate);
-        let line = format!(
+        let mut line = format!(
             "[serve] summary interval_s={:.1} lanes_busy_avg={:.2} input_tok_s={:.2} output_tok_s={:.2} queue_depth={}",
             elapsed.as_secs_f64(),
             lanes_busy_avg,
@@ -148,6 +167,15 @@ impl Counters {
             rate(self.output, elapsed),
             queue_depth,
         );
+        if self.decode_steps > 0 {
+            line.push_str(&self.decode_summary());
+        }
+        self.decode_steps = 0;
+        self.lookahead_steps = 0;
+        self.discarded_slots = 0;
+        self.decode_gpu_ms = 0.0;
+        self.decode_timed_steps = 0;
+        self.decode_wall_ms = 0.0;
         self.start = now;
         self.lane_seconds = 0.0;
         self.input = 0;

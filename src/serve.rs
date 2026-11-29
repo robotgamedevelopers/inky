@@ -1545,6 +1545,8 @@ fn scheduler(
     let mut prev_starts_spilled = 0u64;
     let mut checkpoints_sealed = false;
     let mut book = DecodePipeline::new(pipeline_depth);
+    // when the last decode step completed, if no other step ran since (the decode_wall_ms summary)
+    let mut last_decode_done: Option<Instant> = None;
     'sched: loop {
         debug_assert!(book.may_admit(), "between scheduler iterations nothing is in flight");
         complete_ready_restores(
@@ -2071,6 +2073,7 @@ fn scheduler(
         let step_plan = step::plan(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK);
         match step_plan {
             Some(crate::scheduler::ServeStepPlan::Prefill(sp_list)) => {
+                last_decode_done = None;
                 health.begin_step(Instant::now());
                 let mut live_sp: Vec<(usize, usize, usize)> = Vec::with_capacity(sp_list.len());
                 let mut exhausted: Vec<(usize, String)> = Vec::new();
@@ -2719,6 +2722,9 @@ fn scheduler(
                         }
                     }
                 }
+                if ran_verify {
+                    last_decode_done = None;
+                }
                 if !ran_verify {
                     let mut live_dec: Vec<usize> = Vec::with_capacity(need_dec.len());
                     let mut exhausted: Vec<(usize, String)> = Vec::new();
@@ -2902,6 +2908,12 @@ fn scheduler(
                             m.lookahead_steps += u64::from(cur.lookahead);
                             m.discarded_slots += step.dropped.len() as u64;
                             m.decode_gpu_ms += chunk_ms + (cur.cb.GPUEndTime() - cur.cb.GPUStartTime()) * 1e3;
+                            let now = Instant::now();
+                            if let Some(prev) = last_decode_done {
+                                m.decode_timed_steps += 1;
+                                m.decode_wall_ms += now.saturating_duration_since(prev).as_secs_f64() * 1e3;
+                            }
+                            last_decode_done = Some(now);
                         }
                         debug_assert_eq!(step.lanes, cur.lanes, "the host waits for steps in commit order");
                         {
@@ -3027,6 +3039,7 @@ fn scheduler(
                 }
             }
             None => {
+                last_decode_done = None;
                 // No GPU work can proceed right now (e.g. cold SSD restore in flight or every
                 // Ready lane's output buffer is full). Wake immediately on restore completion.
                 if cache.has_inflight_restores() {
@@ -6331,8 +6344,10 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         stitch_telemetry: stitch_telemetry.clone(),
     });
     let reporter_cx = Arc::downgrade(&cx);
+    // INKY_SERVE_SUMMARY_SECS=<seconds>: how often the summary line is printed (default 60)
+    let summary_every = std::env::var("INKY_SERVE_SUMMARY_SECS").ok().and_then(|v| v.parse().ok()).filter(|&s| s > 0).unwrap_or(60);
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(60));
+        std::thread::sleep(Duration::from_secs(summary_every));
         let Some(cx) = reporter_cx.upgrade() else { break };
         let waiting = cx.admission.queued();
         let summary = cx.metrics.lock().unwrap_or_else(|e| e.into_inner()).summarize(Instant::now(), waiting);
@@ -6418,6 +6433,7 @@ mod tests {
     }
 
     include!("serve/physical_context_tests.rs");
+    include!("serve/pipeline_gpu_tests.rs");
 
     #[test]
     fn serve_fault_injection_requires_explicit_allow_gate_and_leaks_once() {
