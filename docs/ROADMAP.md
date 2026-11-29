@@ -717,6 +717,7 @@ Ideas from Rowan's study of the repo at v2.0.0, Stella Codex's and Emma Gemini's
 | Incremental DecAttnGroup caching and double-buffered step descriptors | ❌ |
 | Lift MAX_SPANS from 128 to 256 | ❌ |
 | Model-architecture watch: Mixture-of-Loops (MoLT) looped models | ❌ |
+| Workload watch: equal-budget multi-agent teams (Recursive Collective Intelligence) served from many inky lanes | ❌ |
 | complete | 0% |
 
 [Source data](roadmap.sexp)

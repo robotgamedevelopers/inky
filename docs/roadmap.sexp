@@ -1467,6 +1467,7 @@
      ("research-step-overlap" "Incremental DecAttnGroup caching and double-buffered step descriptors")
      ("research-maxspans-256" "Lift MAX_SPANS from 128 to 256")
      ("research-molt" "Model-architecture watch: Mixture-of-Loops (MoLT) looped models")
+     ("research-rci-teams" "Workload watch: equal-budget multi-agent teams (Recursive Collective Intelligence) served from many inky lanes")
    )
    :columns (("done" "done"))
    :cells (
@@ -1497,6 +1498,7 @@
      ("research-step-overlap" "done" "t-research-step-overlap")
      ("research-maxspans-256" "done" "t-research-maxspans-256")
      ("research-molt" "done" "t-research-molt")
+     ("research-rci-teams" "done" "t-research-rci-teams")
    ))
   (:id "t-research-prefill-share" :type :task :title "Prefill share by GPU time or TTFT deadline, not ticks" :state :todo
    :evidence ("src/scheduler.rs:2490-2495" "docs/LANE-SWEEP.md (6C)")
@@ -1576,6 +1578,9 @@
   (:id "t-research-maxspans-256" :type :task :title "Lift MAX_SPANS from 128 to 256" :state :todo
    :evidence ("src/main.rs:3100" "src/engine.rs: MAX_SPANS")
    :note "Widen the u128 guided_logit_rows mask, b.lg_rows, DecodeSpanDesc and the arena bounds, re-modelled at 256. Gain: 256 lanes in one encode instead of two waves (the lane half of later-moe-bus-256). Exact. Medium cost. Proposed by Emma Gemini.")
+  (:id "t-research-rci-teams" :type :task :title "Workload watch: equal-budget multi-agent teams served from many inky lanes" :state :todo
+   :evidence ("https://arxiv.org/abs/2611.32606" "https://bsky.app/profile/austegard.com/post/3n3dt2gojbs2g")
+   :note "Added 2026-11-28 at Glenn's ask. He et al., Recursive Collective Intelligence (arXiv 2611.32606): teams of LLM agents are graded on an equal-budget ladder (beat one agent, a compute-matched majority vote, then compute-matched pass@n); interaction helps when it forwards information across agents (above pass@n at three scales, about a third at 27B), identical 27B agents self-organize into hubs (+18 points), and label-free generations improve their successors for four to six generations. Why it matters here: such teams are many concurrent small lanes sharing long prefixes and exchanging short messages, which is the shape inky serves; equal-budget means tokens per second per joule decide whether a local team beats one big model. A community report (austegard.com on Bluesky) pairs this with Eris's ErisInky fork through a local MCP driven by Haiku 5.5 and reports over 200 tok/s on an M5 Max (unverified by us). Not engine work today: a candidate workload for tools/replay --linked fixtures (fan-out, fact forwarding, hub topologies) and for capacity planning. Read so far: the abstract and the post.")
   (:id "t-research-molt" :type :task :title "Model-architecture watch: Mixture-of-Loops (MoLT) looped models" :state :todo
    :evidence ("https://arxiv.org/abs/2611.34923" "https://github.com/hustvl/MoLT")
    :note "Layers read keys and values from earlier positions across loops instead of passing the residual between loops, allowing single-traversal decoding. Reported: U-MoLT matches non-looped latency at about 113M parameters. Training-time architecture (400B-token pretrain or 100B-token adaptation), so it applies only if a MoLT-style model ships; then it needs a cross-loop attention path and per-loop KV storage. Moved here from rowan/roadmap-molt @ 77ce37c. Proposed by Rowan, from the paper survey.")))
