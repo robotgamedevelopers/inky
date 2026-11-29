@@ -49,7 +49,9 @@ use reply::{
     anthropic_content, anthropic_stop_reason, anthropic_usage, parse, sse_text, streaming_delta_usage,
     take_stream_text, BlockStream,
 };
-use step::SERVE_STEP_MAX_BYPASS;
+use step::{SERVE_PREFILL_SHARE, SERVE_STEP_MAX_BYPASS};
+/// Default `--prefill-share`, in percent of GPU wall time while decoders also wait.
+pub const DEFAULT_PREFILL_SHARE: u32 = SERVE_PREFILL_SHARE;
 use timing::{Counters, RequestTiming, TimingSnapshot};
 
 #[derive(Clone)]
@@ -104,6 +106,8 @@ pub struct ServeOpts {
     pub ikv_dir: Option<std::path::PathBuf>,
     /// mandatory HMAC-SHA256 authentication key when `--ikv-dir` is set (`--ikv-key-env`)
     pub ikv_hmac_key: Option<crate::ikv::IkvHmacKey>,
+    /// percent of GPU wall time prefill gets while decoders also wait (`--prefill-share`, default 0.6; 0 = W-tick policy only)
+    pub prefill_share: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -1218,6 +1222,7 @@ fn scheduler(
     health: Arc<SchedulerHealth>,
     deferrals: Arc<DeferralCounters>,
     dspark_rt: Option<&DsparkRuntime>,
+    prefill_share: u32,
     #[cfg(test)] mut admissions: Option<&mut Vec<[crate::scheduler::LaneState; 4]>>,
 ) {
     let mut lanes: Vec<LaneS> = (0..nlanes)
@@ -1239,7 +1244,7 @@ fn scheduler(
     let mut queue: VecDeque<QueuedJob> = VecDeque::new();
     let stop = [tk.eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool];
     let vocab_bytes = crate::json_grammar::VocabBytes::from_tokenizer(tk);
-    let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS);
+    let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS).with_prefill_share(prefill_share);
     let (context, window_slots) = {
         let pools = eng.block_pool().borrow();
         (pooled_context(eng.max_ctx, pools.full.len(), pools.window.len()), pools.window.len())
@@ -1908,6 +1913,7 @@ fn scheduler(
                 }
                 eng.commit_sketch_updates_for(&cb);
                 let elapsed = began.elapsed();
+                step::charge(&mut planner, elapsed);
                 let before_starts = cache.stats().start_points_saved;
                 {
                     let mut pools = eng.block_pool().borrow_mut();
@@ -2146,6 +2152,7 @@ fn scheduler(
                                         }
                                         eng.commit_sketch_updates_for(&cb);
                                         let elapsed = began.elapsed();
+                                        step::charge(&mut planner, elapsed);
 
                                         // Verify every lane via GPU `k_dspark_reject` (greedy `temp < 1e-5`
                                         // or full-vocab stochastic `uses_gpu_gumbel`) or exact CPU
@@ -2542,6 +2549,7 @@ fn scheduler(
                         }
                     }
                     let elapsed = began.elapsed();
+                    step::charge(&mut planner, elapsed);
                     for (k, &i) in live_dec.iter().enumerate() {
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_mut() else { continue };
@@ -6014,6 +6022,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         health,
         deferrals,
         dspark_rt.as_ref(),
+        o.prefill_share,
         #[cfg(test)]
         None,
     );
@@ -9870,6 +9879,7 @@ mod tests {
                 Arc::new(SchedulerHealth::new(Instant::now())),
                 Arc::new(DeferralCounters::default()),
                 None,
+                step::SERVE_PREFILL_SHARE,
                 Some(&mut admissions),
             )
         });
@@ -11939,6 +11949,7 @@ mod tests {
             kv_stitch: false,
             ikv_dir: None,
             ikv_hmac_key: None,
+            prefill_share: SERVE_PREFILL_SHARE,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
         assert_eq!(code, 1);
@@ -11972,6 +11983,7 @@ mod tests {
             kv_stitch: true,
             ikv_dir: Some(g_dir.clone()),
             ikv_hmac_key: None,
+            prefill_share: SERVE_PREFILL_SHARE,
             ..opts.clone()
         };
         let (uk_code, uk_msg) = validate_serve_pre_mode(&unkeyed_ikv_opts).err().expect("unkeyed --ikv-dir must fail");
@@ -11984,6 +11996,7 @@ mod tests {
             kv_stitch: true,
             ikv_dir: Some(bad_gguf.clone()),
             ikv_hmac_key: Some(hmac_key.clone()),
+            prefill_share: SERVE_PREFILL_SHARE,
             ..opts.clone()
         };
         let (ikv_code, ikv_msg) = validate_serve_pre_mode(&bad_ikv_opts).err().expect("file --ikv-dir must fail");
@@ -11998,6 +12011,7 @@ mod tests {
             kv_stitch: false,
             ikv_dir: Some(g_dir.join("missing-ikv-subdir")),
             ikv_hmac_key: Some(hmac_key),
+            prefill_share: SERVE_PREFILL_SHARE,
             ..opts
         };
         let (skip_code, skip_msg) =
@@ -12677,6 +12691,7 @@ mod tests {
                 Arc::new(SchedulerHealth::new(Instant::now())),
                 Arc::new(DeferralCounters::default()),
                 None,
+                step::SERVE_PREFILL_SHARE,
                 None,
             );
             client.join().unwrap()
@@ -13155,6 +13170,7 @@ mod tests {
             Arc::new(SchedulerHealth::new(Instant::now())),
             Arc::new(DeferralCounters::default()),
             None,
+            step::SERVE_PREFILL_SHARE,
             None,
         );
         let (ans_a, cached_a, ans_b, cached_b) = client.join().unwrap();
@@ -13236,6 +13252,7 @@ mod tests {
             Arc::new(SchedulerHealth::new(Instant::now())),
             Arc::new(DeferralCounters::default()),
             None,
+            step::SERVE_PREFILL_SHARE,
             None,
         );
         let (ans_ikv, cached_ikv) = client2.join().unwrap();

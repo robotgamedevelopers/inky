@@ -764,3 +764,293 @@ fn serve_step_planner_skips_restoring_lanes_without_blocking_ready_decoders() {
     p.finish_restore(1);
     assert_eq!(p.state(1), LaneState::Ready);
 }
+
+// ---- GPU-time share for prefill (`ServeStepPlanner::with_prefill_share`) ----------------
+
+/// Deterministic pseudo-random sequence for synthetic step times (no clock).
+fn lcg(seed: &mut u64) -> u64 {
+    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *seed >> 33
+}
+
+/// One decoder that never finishes and one prompt that never finishes, so every step is contended.
+/// Returns the decode and prefill time charged and the longest run of each class.
+fn contended_run(share: u32, steps: usize, mut step_us: impl FnMut(bool) -> u64) -> (u64, u64, usize, usize) {
+    let w = 16;
+    let mut p = ServeStepPlanner::new(2, w).with_prefill_share(share);
+    p.on_admit(0);
+    p.on_admit(1);
+    let (mut n_dec, mut n_pf) = (1usize << 40, 0usize);
+    let (mut t_dec, mut t_pf) = (0u64, 0u64);
+    let (mut run, mut last, mut max_dec_run, mut max_pf_run) = (0usize, None, 0usize, 0usize);
+    for _ in 0..steps {
+        let inputs = [
+            ServeLaneInput { runnable: true, n_past: n_dec, pf_end: 1, has_pending_decode: true },
+            ServeLaneInput { runnable: true, n_past: n_pf, pf_end: 1 << 40, has_pending_decode: false },
+        ];
+        let plan = p.plan_and_begin_step(&inputs, 4096, 64).unwrap();
+        assert!(p.wait_ticks(0) <= w && p.wait_ticks(1) <= w);
+        let prefill = matches!(plan, ServeStepPlan::Prefill(_));
+        if prefill {
+            n_pf += 4096;
+        } else {
+            n_dec += 1;
+        }
+        run = if last == Some(prefill) { run + 1 } else { 1 };
+        last = Some(prefill);
+        if prefill {
+            max_pf_run = max_pf_run.max(run);
+        } else {
+            max_dec_run = max_dec_run.max(run);
+        }
+        let us = step_us(prefill);
+        if prefill {
+            t_pf += us;
+        } else {
+            t_dec += us;
+        }
+        p.charge_step(us);
+        assert!(p.complete_step().is_empty());
+    }
+    (t_dec, t_pf, max_dec_run, max_pf_run)
+}
+
+#[test]
+fn serve_step_share_holds_prefill_near_its_target_over_any_window() {
+    for share in [35u32, 50, 60, 70, 100] {
+        let mut seed = u64::from(share);
+        let mut times = Vec::new();
+        // Decode steps of 150-200 ms (64 lanes) and prefill chunks of 0.3-1.0 s.
+        let (t_dec, t_pf, _, _) = contended_run(share, 4000, |prefill| {
+            let us = if prefill { 300_000 + lcg(&mut seed) % 700_000 } else { 150_000 + lcg(&mut seed) % 50_000 };
+            times.push((prefill, us));
+            us
+        });
+        let total = (t_dec + t_pf) as f64;
+        let got = t_pf as f64 / total;
+        if share < 100 {
+            assert!((got - f64::from(share) / 100.0).abs() < 0.01, "share {share}: prefill got {got:.3}");
+        } else {
+            // Decoders still get a step whenever one reaches the ceiling W.
+            assert!(got > 0.95, "share 100: prefill got {got:.3}");
+        }
+        // Over every window the prefill time is the target share to within one step either side
+        // (credit stays in [-(100-s) * max prefill step, s * max decode step]; no ceiling fires here).
+        if share < 100 {
+            let s = f64::from(share) / 100.0;
+            let bound = s * 200_000.0 + (1.0 - s) * 1_000_000.0;
+            for start in (0..times.len()).step_by(97) {
+                let (mut d, mut pf) = (0.0, 0.0);
+                for &(prefill, us) in &times[start..] {
+                    if prefill {
+                        pf += us as f64;
+                    } else {
+                        d += us as f64;
+                    }
+                    let lag = s * (d + pf) - pf;
+                    assert!(lag.abs() <= bound + 1.0, "share {share}: window from {start} lags by {lag}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn serve_step_share_zero_keeps_the_tick_policy() {
+    // Share 0: sixteen decodes, then one prefill, whatever the step times.
+    let mut seed = 7;
+    let mut p = ServeStepPlanner::new(2, 16);
+    p.on_admit(0);
+    p.on_admit(1);
+    for step in 0..170 {
+        let inputs = [
+            ServeLaneInput { runnable: true, n_past: 10 + step, pf_end: 1, has_pending_decode: true },
+            ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 40, has_pending_decode: false },
+        ];
+        let plan = p.plan_and_begin_step(&inputs, 4096, 64).unwrap();
+        assert_eq!(matches!(plan, ServeStepPlan::Prefill(_)), step % 17 == 16, "step {step}");
+        p.charge_step(lcg(&mut seed) % 2_000_000);
+        p.complete_step();
+    }
+}
+
+#[test]
+fn serve_step_share_never_starves_either_class() {
+    // Decode steps that take no time against 4 s prefill chunks, and the reverse: the share
+    // alone would give one class every step; the W ceiling still serves the other.
+    for (share, dec_us, pf_us) in [(60, 0, 8_000_000), (60, 8_000_000, 0), (100, 1, 1), (1, 1, 4_000_000), (99, 4_000_000, 1)] {
+        let (_, _, max_dec_run, max_pf_run) =
+            contended_run(share, 2000, |prefill| if prefill { pf_us } else { dec_us });
+        assert!(max_dec_run <= 16, "share {share}: {max_dec_run} decode steps in a row");
+        assert!(max_pf_run <= 16, "share {share}: {max_pf_run} prefill steps in a row");
+    }
+    // Share 100 gives decoders only the ceiling: W prefill steps, then one decode.
+    let (_, _, max_dec_run, max_pf_run) = contended_run(100, 340, |_| 1000);
+    assert_eq!((max_dec_run, max_pf_run), (1, 16));
+}
+
+#[test]
+fn serve_step_share_credit_is_charged_clamped_and_reset() {
+    let mut p = ServeStepPlanner::new(2, 16).with_prefill_share(60);
+    p.on_admit(0);
+    p.on_admit(1);
+    let both = [
+        ServeLaneInput { runnable: true, n_past: 9, pf_end: 1, has_pending_decode: true },
+        ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 20, has_pending_decode: false },
+    ];
+    // Contended with credit 0: prefill is owed first.
+    assert!(matches!(p.plan_and_begin_step(&both, 4096, 64), Some(ServeStepPlan::Prefill(_))));
+    assert_eq!(p.pending(), Some(StepClass::Prefill));
+    p.charge_step(1_000);
+    assert_eq!(p.credit(), -40 * 1_000);
+    assert_eq!(p.pending(), None);
+    p.charge_step(1_000); // no step pending: nothing charged twice
+    assert_eq!(p.credit(), -40_000);
+    p.complete_step();
+    assert!(matches!(p.plan_and_begin_step(&both, 4096, 64), Some(ServeStepPlan::Decode(_))));
+    p.charge_step(0); // a step always charges at least 1 us
+    assert_eq!(p.credit(), -40_000 + 60);
+    p.complete_step();
+    assert!(matches!(p.plan_and_begin_step(&both, 4096, 64), Some(ServeStepPlan::Decode(_))));
+    p.charge_step(u64::MAX); // charged as one maximal step
+    assert_eq!(p.credit(), -40_000 + 60 + 60 * SHARE_CHARGE_CAP_US as i64);
+    p.complete_step();
+    // Decode alone: no contention, the credit resets and nothing is charged.
+    let alone = [both[0], ServeLaneInput { runnable: false, ..both[1] }];
+    assert!(matches!(p.plan_and_begin_step(&alone, 4096, 64), Some(ServeStepPlan::Decode(_))));
+    assert_eq!((p.credit(), p.pending()), (0, None));
+    p.charge_step(5_000);
+    assert_eq!(p.credit(), 0);
+    p.complete_step();
+}
+
+/// A stand-in model whose next token is a function of a lane's whole token history, like the
+/// engine's batch-invariant arithmetic (DESIGN Decision 2). A scheduler that skipped, repeated,
+/// reordered or mixed a lane's positions would change some request's output.
+#[derive(Clone)]
+struct HashLane {
+    request: usize,
+    toks: Vec<u32>,
+    n_past: usize,
+    pf_end: usize,
+    hist: u64,
+    out: Vec<u32>,
+}
+
+impl HashLane {
+    fn feed(&mut self, p0: usize, t: usize) {
+        assert_eq!(p0, self.n_past, "request {}: span must start at the lane's position", self.request);
+        for &tok in &self.toks[p0..p0 + t] {
+            self.hist = (self.hist ^ u64::from(tok)).wrapping_mul(0x100000001b3);
+        }
+        self.n_past += t;
+        if self.n_past >= self.pf_end {
+            let next = (self.hist >> 40) as u32 % 50_000;
+            self.toks.push(next);
+            self.out.push(next);
+        }
+    }
+}
+
+/// Serve `prompts` (arriving at the given steps) on `lanes` lanes and return each request's output.
+fn serve_hash_model(prompts: &[(usize, Vec<u32>)], lanes: usize, share: u32, gen: usize, seed: u64) -> Vec<Vec<u32>> {
+    let mut seed = seed;
+    let mut p = ServeStepPlanner::new(lanes, 16).with_prefill_share(share);
+    let mut slot: Vec<Option<HashLane>> = vec![None; lanes];
+    let mut outputs = vec![Vec::new(); prompts.len()];
+    let mut next_req = 0;
+    let mut done = 0;
+    let mut step = 0usize;
+    while done < prompts.len() {
+        for (l, s) in slot.iter_mut().enumerate() {
+            if s.is_none() && next_req < prompts.len() && prompts[next_req].0 <= step {
+                let toks = prompts[next_req].1.clone();
+                *s = Some(HashLane { request: next_req, pf_end: toks.len(), toks, n_past: 0, hist: 0xcbf29ce484222325, out: Vec::new() });
+                p.on_admit(l);
+                next_req += 1;
+            }
+        }
+        let inputs: Vec<ServeLaneInput> = slot
+            .iter()
+            .map(|s| match s {
+                Some(h) => ServeLaneInput {
+                    // Random backpressure, as from a slow client.
+                    runnable: lcg(&mut seed) % 7 != 0,
+                    n_past: h.n_past,
+                    pf_end: h.pf_end,
+                    has_pending_decode: h.out.len() < gen,
+                },
+                None => ServeLaneInput { runnable: false, n_past: 0, pf_end: 0, has_pending_decode: false },
+            })
+            .collect();
+        let budget = 64 + (lcg(&mut seed) % 4) as usize * 256;
+        match p.plan_and_begin_step(&inputs, budget, 64) {
+            Some(ServeStepPlan::Decode(chosen)) => {
+                for i in chosen {
+                    let h = slot[i].as_mut().unwrap();
+                    h.feed(h.n_past, 1);
+                }
+                p.charge_step(100_000 + lcg(&mut seed) % 100_000);
+            }
+            Some(ServeStepPlan::Prefill(spans)) => {
+                for (i, p0, t) in spans {
+                    slot[i].as_mut().unwrap().feed(p0, t);
+                }
+                p.charge_step(50_000 + lcg(&mut seed) % 900_000);
+            }
+            None => {}
+        }
+        p.complete_step();
+        for (l, s) in slot.iter_mut().enumerate() {
+            if s.as_ref().is_some_and(|h| h.out.len() >= gen) {
+                let h = s.take().unwrap();
+                outputs[h.request] = h.out;
+                p.on_finish(l);
+                done += 1;
+            }
+        }
+        step += 1;
+        assert!(step < 1_000_000, "serving did not finish");
+    }
+    outputs
+}
+
+#[test]
+fn serve_step_share_only_reorders_work_so_outputs_are_identical() {
+    let mut seed = 11u64;
+    let prompts: Vec<(usize, Vec<u32>)> = (0..12)
+        .map(|r| {
+            let len = 1 + (lcg(&mut seed) % 3000) as usize;
+            (r * 5, (0..len).map(|_| (lcg(&mut seed) % 50_000) as u32).collect())
+        })
+        .collect();
+    // Solo: one lane, one request at a time, no contention.
+    let solo = serve_hash_model(&prompts, 1, 0, 24, 1);
+    for (lanes, share, run_seed) in [(4, 0, 2), (4, 60, 3), (8, 35, 4), (8, 100, 5), (3, 60, 6), (12, 70, 7)] {
+        assert_eq!(serve_hash_model(&prompts, lanes, share, 24, run_seed), solo, "lanes {lanes} share {share}");
+    }
+}
+
+#[test]
+fn serve_step_share_credit_stays_within_one_capped_step() {
+    // Share 1%: one maximal prefill chunk puts the credit at its floor; the ceiling then forces
+    // another prefill while the credit is negative, and the credit is clamped, not unbounded.
+    let cap = SHARE_CHARGE_CAP_US as i64;
+    let mut p = ServeStepPlanner::new(2, 16).with_prefill_share(1);
+    p.on_admit(0);
+    p.on_admit(1);
+    let mut n_dec = 9;
+    for step in 0..18 {
+        let inputs = [
+            ServeLaneInput { runnable: true, n_past: n_dec, pf_end: 1, has_pending_decode: true },
+            ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 40, has_pending_decode: false },
+        ];
+        let prefill = matches!(p.plan_and_begin_step(&inputs, 4096, 64), Some(ServeStepPlan::Prefill(_)));
+        assert_eq!(prefill, step == 0 || step == 17, "step {step}");
+        n_dec += usize::from(!prefill);
+        p.charge_step(if prefill { u64::MAX } else { 1 });
+        assert!(p.credit() >= -99 * cap && p.credit() <= cap, "step {step}: credit {}", p.credit());
+        p.complete_step();
+    }
+    assert_eq!(p.credit(), -99 * cap);
+}
