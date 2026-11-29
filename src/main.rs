@@ -8,6 +8,8 @@ mod engine;
 mod gguf;
 mod ikv;
 mod json_grammar;
+#[cfg(test)]
+mod loop_phase;
 mod memd;
 mod metal;
 mod poolgate;

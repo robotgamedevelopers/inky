@@ -364,6 +364,11 @@ check ChunkedCommitLastOnly ChunkedCommit OkImpliesAllDone
 check ChunkedCommitEarlyTail ChunkedCommit SampleAfterChunks
 check ChunkedCommitNoDrain ChunkedCommit DrainedBeforeEncode
 check ChunkedCommitLateWrite ChunkedCommit NoWriteRace
+check LoopPhase LoopPhase
+check LoopPhaseJoinMid LoopPhase PassOrder
+check LoopPhaseResume LoopPhase PassOrder
+check LoopPhaseUniformSlot LoopPhase InputsSolo
+check LoopPhaseStarve LoopPhase NoStarve temporal
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then

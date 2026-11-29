@@ -1,0 +1,29 @@
+0 arrival A 2
+0 arrival B 1
+0 join A 0
+0 pass A 0 0 0
+1 join B 1
+1 arrival C 1
+1 join C 2
+1 pass A 0 0 1
+1 pass B 1 0 0
+1 pass C 2 0 0
+2 cancel B 1
+2 arrival D 1
+2 join D 1
+2 pass A 0 0 2
+2 emit A 0 0
+2 pass D 1 0 0
+2 pass C 2 0 1
+3 pass A 0 1 0
+3 pass D 1 0 1
+3 pass C 2 0 2
+3 emit C 2 0
+3 leave C 2
+4 pass A 0 1 1
+4 pass D 1 0 2
+4 emit D 1 0
+4 leave D 1
+5 pass A 0 1 2
+5 emit A 0 1
+5 leave A 0
