@@ -72,8 +72,12 @@ pub const WHT2_SUB_TOKS: usize = BLOCK / WHT2_NSUB;
 pub const WHT2_HEAD_SKETCH_BYTES: usize = 272;
 /// Sketch sidecar bytes per 64-token `BlockKind::Full` slot (`8` passes × `8` KV heads × `272 B` = `17,408 B`).
 pub const FULL_SKETCH_BYTES: usize = FULL_PASSES * NKV * WHT2_HEAD_SKETCH_BYTES;
-/// Maximum 64-token `Full` blocks addressable by `k_score_full_sketch_dec`'s TG mask (`128 * 32 = 4,096` blocks = `262,144` tokens).
-pub const SPARSE_MAX_BLKS: usize = 4096;
+/// Maximum 64-token `Full` blocks handled by the single-window `k_score_full_sketch_dec` kernel (`4,096` blocks = `262,144` tokens).
+pub const SPARSE_4K_MAX_BLKS: usize = 4096;
+/// Maximum 64-token `Full` blocks addressable across `k_score_full_sketch_dec_wide` (`32,768` blocks = `2,097,152` tokens).
+pub const SPARSE_MAX_BLKS: usize = 32_768;
+/// Threadgroup SRAM candidate capacity (`(ord: u32, blk: u16)`) in `k_score_full_sketch_dec_wide`.
+pub const SPARSE_WIDE_CAND_CAP: usize = 4352;
 
 /// Optimal N(0,1) 2-bit Lloyd-Max reconstruction centroids (Max 1960; thresholds `-0.9815988, 0.0, +0.9815988`).
 pub const WHT2_LM2_VAL: [f32; 4] = [-1.5104176, -0.45278004, 0.45278004, 1.5104176];
@@ -478,6 +482,112 @@ pub fn select_sparse_topk_cpu(
     sel.sort_unstable();
     sel.dedup();
     sel
+}
+
+/// Exact step-for-step CPU mirror of `k_score_full_sketch_dec_wide`'s single-pass chunked SRAM
+/// 4-pass 8-bit radix + order-preserving stripe compaction tournament (`SPARSE_WIDE_CAND_CAP = 4,352`,
+/// `u16` block index up to `32,768` blocks = `2,097,152` tokens).
+#[cfg(not(standalone_blocks))]
+pub fn select_sparse_topk_wide_tournament_cpu(
+    anchor_blocks: usize,
+    far_start_blk: usize,
+    recent_start_blk: usize,
+    total_blocks: usize,
+    top_k: usize,
+    far_scores: &[f32],
+) -> Vec<u32> {
+    let capped_total = total_blocks.min(SPARSE_MAX_BLKS);
+    let capped_anchors = anchor_blocks.min(capped_total);
+    let capped_recent = recent_start_blk.min(capped_total);
+    let capped_far_start = far_start_blk.clamp(capped_anchors, capped_recent);
+    let nfar = far_scores.len().min(capped_recent - capped_far_start);
+    let k_ret = top_k.min(nfar).min(SPARSE_4K_MAX_BLKS - 1);
+
+    let mut cand_ord = [0u32; SPARSE_WIDE_CAND_CAP];
+    let mut cand_blk = [0u16; SPARSE_WIDE_CAND_CAP];
+    let mut running_m = 0usize;
+
+    if k_ret > 0 && nfar > 0 {
+        let mut far_off = 0usize;
+        while far_off < nfar {
+            let chunk_cap = SPARSE_WIDE_CAND_CAP - running_m;
+            let chunk_len = (nfar - far_off).min(chunk_cap);
+            for q in 0..chunk_len {
+                let blk = capped_far_start + far_off + q;
+                cand_ord[running_m + q] = sparse_float_to_ord_cpu(far_scores[far_off + q]);
+                cand_blk[running_m + q] = u16::try_from(blk).expect("block index fits u16 (< 32768)");
+            }
+            let total_cand = running_m + chunk_len;
+            far_off += chunk_len;
+
+            if total_cand <= k_ret {
+                running_m = total_cand;
+                continue;
+            }
+
+            let mut cut_prefix = 0u32;
+            let mut cut_rem = k_ret as u32;
+            for rpass in 0..4 {
+                let shift = ((3 - rpass) * 8) as u32;
+                let mask_shift = if rpass == 0 { 0u32 } else { ((4 - rpass) * 8) as u32 };
+                let mut hist = [0u32; 256];
+                for &u in &cand_ord[..total_cand] {
+                    if rpass == 0 || (u >> mask_shift) == cut_prefix {
+                        hist[((u >> shift) & 255) as usize] += 1;
+                    }
+                }
+                let mut acc = 0u32;
+                let mut chosen = 0u32;
+                for bi in (0..256).rev() {
+                    let c = hist[bi];
+                    if acc + c >= cut_rem {
+                        chosen = bi as u32;
+                        break;
+                    }
+                    acc += c;
+                }
+                cut_prefix = (cut_prefix << 8) | chosen;
+                cut_rem -= acc;
+            }
+
+            let thresh32 = cut_prefix;
+            let mut rem_ties = cut_rem;
+            let mut out_count = 0usize;
+            for i in 0..total_cand {
+                let u = cand_ord[i];
+                let b = cand_blk[i];
+                let take_tie = if u == thresh32 && rem_ties > 0 {
+                    rem_ties -= 1;
+                    true
+                } else {
+                    false
+                };
+                if u > thresh32 || take_tie {
+                    cand_ord[out_count] = u;
+                    cand_blk[out_count] = b;
+                    out_count += 1;
+                }
+            }
+            assert_eq!(out_count, k_ret);
+            for w in cand_blk[..out_count].windows(2) {
+                debug_assert!(w[0] < w[1], "chunked tournament must preserve strictly ascending cand_blk");
+            }
+            running_m = k_ret;
+        }
+    }
+
+    let n_recent = capped_total - capped_recent;
+    let mut out = Vec::with_capacity(capped_anchors + running_m + n_recent);
+    for b in 0..capped_anchors {
+        out.push(b as u32);
+    }
+    for &b in &cand_blk[..running_m] {
+        out.push(u32::from(b));
+    }
+    for r in 0..n_recent {
+        out.push((capped_recent + r) as u32);
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -889,6 +999,14 @@ pub fn parse_metal_kv_layout(kernels_src: &str, prefill_src: &str) -> Result<Met
     let sparse_max_blks = parse_c_define_u32(kernels_src, "SPARSE_MAX_BLKS")?;
     if sparse_max_blks as usize != SPARSE_MAX_BLKS {
         return Err("SPARSE_MAX_BLKS mismatch between Rust and Metal");
+    }
+    let sparse_4k_max_blks = parse_c_define_u32(kernels_src, "SPARSE_4K_MAX_BLKS")?;
+    if sparse_4k_max_blks as usize != SPARSE_4K_MAX_BLKS {
+        return Err("SPARSE_4K_MAX_BLKS mismatch between Rust and Metal");
+    }
+    let sparse_wide_cand_cap = parse_c_define_u32(kernels_src, "SPARSE_WIDE_CAND_CAP")?;
+    if sparse_wide_cand_cap as usize != SPARSE_WIDE_CAND_CAP {
+        return Err("SPARSE_WIDE_CAND_CAP mismatch between Rust and Metal");
     }
     if kv_blk == 0 || !kv_blk.is_power_of_two() || kv_blk_mask != kv_blk - 1 {
         return Err("KV_BLK / KV_BLK_MASK inconsistent");
@@ -4777,5 +4895,105 @@ mod tests {
         }
         assert_eq!(sparse_sketch_byte_offset(0, 8, 0), Err(BlockError::OutOfRange));
         assert_eq!(sparse_sketch_byte_offset(0, 0, 8), Err(BlockError::OutOfRange));
+    }
+
+    #[test]
+    fn sparse_sketch_64bit_offset_scales_above_4gib_without_u32_overflow() {
+        // Above `246,723` Full pool slots (`246_724 * 17_408 = 4,294,971,392 > u32::MAX`),
+        // `sparse_sketch_byte_offset` and Metal's `ulong` index must match without 32-bit overflow!
+        for &(pool_idx, pass_idx, g) in &[
+            (246_723u32, 7u32, 7u32),
+            (246_724, 0, 0),
+            (300_000, 7, 7),
+            (524_288, 5, 3),
+        ] {
+            let got = sparse_sketch_byte_offset(pool_idx, pass_idx, g).expect("64-bit sketch offset");
+            let metal_head_idx = ((u64::from(pool_idx) * 8 + u64::from(pass_idx)) * (NKV as u64)) + u64::from(g);
+            let want = (metal_head_idx * (WHT2_HEAD_SKETCH_BYTES as u64)) as usize;
+            assert_eq!(got, want);
+            if pool_idx >= 246_724 {
+                assert!(got > u32::MAX as usize, "expected offset > 4 GiB for pool_idx={pool_idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn wide_chunked_tournament_matches_global_topk_across_512k_1m_2m_and_adversarial_ties() {
+        // Verify exact bit-for-bit block-index equality between `select_sparse_topk_wide_tournament_cpu`
+        // (`k_score_full_sketch_dec_wide`) and global `select_sparse_topk_cpu` across `512K` (`8,192` blocks),
+        // `1M` (`16,384` blocks), and `2M` (`32,768` blocks)!
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+
+        for &total_blocks in &[8_192usize, 16_384, 32_768] {
+            let pos = total_blocks * BLOCK - 1;
+            for &(anchors, top_k) in &[(16usize, 128usize), (4, 2), (64, 512), (0, 2048), (16, 4095)] {
+                let bp = sparse_block_window_plan(pos, anchors, 16, Some(top_k));
+                assert!(!bp.passthrough);
+                assert_eq!(bp.total_blocks, total_blocks);
+
+                // Case A: pseudo-random multi-scale scores + injected multi-chunk equal-score ties, NaNs, ±0.0, -inf.
+                let mut scores = Vec::with_capacity(bp.n_far_blocks);
+                for i in 0..bp.n_far_blocks {
+                    let r = next_u64();
+                    let s = match i % 64 {
+                        0 => 3.25f32, // recurring tie straddling every 4K chunk boundary!
+                        17 => if (i / 64) % 2 == 0 { 0.0 } else { -0.0 },
+                        33 => f32::NAN,
+                        49 => f32::NEG_INFINITY,
+                        _ => (((r >> 40) as f32) * (1.0 / ((1u32 << 24) as f32)) - 0.5) * 8.0,
+                    };
+                    scores.push(s);
+                }
+                let want = select_sparse_topk_cpu(
+                    bp.anchor_blocks,
+                    bp.far_start_blk,
+                    bp.recent_start_blk,
+                    bp.total_blocks,
+                    bp.top_k,
+                    &scores,
+                );
+                let got = select_sparse_topk_wide_tournament_cpu(
+                    bp.anchor_blocks,
+                    bp.far_start_blk,
+                    bp.recent_start_blk,
+                    bp.total_blocks,
+                    bp.top_k,
+                    &scores,
+                );
+                assert_eq!(
+                    got, want,
+                    "wide tournament mismatch on mixed+tie scores at total_blocks={total_blocks} anchors={anchors} top_k={top_k}"
+                );
+                assert_eq!(got.len(), bp.total_sel_blocks);
+            }
+
+            // Case B: All-equal scores across all `32,768` (`2M`) blocks — must pick the exact lowest `top_k` block indices!
+            let bp_tie = sparse_block_window_plan(pos, 16, 16, Some(128));
+            let all_same = vec![1.75f32; bp_tie.n_far_blocks];
+            let want_same = select_sparse_topk_cpu(
+                bp_tie.anchor_blocks,
+                bp_tie.far_start_blk,
+                bp_tie.recent_start_blk,
+                bp_tie.total_blocks,
+                bp_tie.top_k,
+                &all_same,
+            );
+            let got_same = select_sparse_topk_wide_tournament_cpu(
+                bp_tie.anchor_blocks,
+                bp_tie.far_start_blk,
+                bp_tie.recent_start_blk,
+                bp_tie.total_blocks,
+                bp_tie.top_k,
+                &all_same,
+            );
+            assert_eq!(got_same, want_same);
+            assert_eq!(&got_same[16..16 + 128], &(16u32..144u32).collect::<Vec<_>>()[..]);
+        }
     }
 }

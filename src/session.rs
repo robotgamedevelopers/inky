@@ -19,6 +19,12 @@ pub struct Session<'a> {
     /// a sampled token not yet fed through the model (it becomes the first input of the next step)
     pending: Option<u32>,
     pub stats: Stats,
+    /// Monotone block index up to which expired `BlockKind::Window` blocks have been retired on a blocked lane.
+    win_retired_to: usize,
+    /// Monotone post-pin cursor while `ckpt_pin_end` is active so post-pin retirement stays O(1) amortized.
+    win_retired_after_pin: usize,
+    /// Committed `n_past` pinned by an active `run_chat_turn` checkpoint so its `Window` blocks survive rollback.
+    ckpt_pin_end: Option<usize>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -35,14 +41,43 @@ pub struct TurnCheckpoint {
     stats: Stats,
     cs: Vec<u8>,
     window_kv: Vec<crate::engine::KvUndo>,
+    win_retired_to: usize,
 }
 
 impl<'a> Session<'a> {
-    pub fn new(eng: &'a Engine, tk: &'a Tokenizer) -> Session<'a> { Self::with_lane(eng, tk, Lane::new(eng)) }
+    pub fn new(eng: &'a Engine, tk: &'a Tokenizer) -> Session<'a> {
+        let force_pooled = std::env::var("INK_POOLED_SESSION")
+            .is_ok_and(|v| !v.is_empty() && v != "0");
+        let use_pooled = (eng.max_ctx > crate::engine::MAX_CONTIGUOUS_CONTEXT || force_pooled)
+            && !crate::engine::KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
+        let lane = if use_pooled {
+            Lane::new_blocked(eng, eng.max_ctx)
+        } else {
+            Lane::new(eng)
+        };
+        Self::with_lane(eng, tk, lane)
+    }
     /// a new session on an existing lane: its buffers are kept (no regrowth), its contents forgotten
     pub fn with_lane(eng: &'a Engine, tk: &'a Tokenizer, lane: Lane) -> Session<'a> {
+        if lane.is_blocked() {
+            eng.discard_pending_sketch_updates();
+            lane.block_table()
+                .borrow_mut()
+                .clear_entries(&mut eng.block_pool().borrow_mut())
+                .expect("clear pooled session block table");
+        }
         eng.on(&lane).reset();
-        Session { eng, tk, lane, n_past: 0, pending: None, stats: Stats::default() }
+        Session {
+            eng,
+            tk,
+            lane,
+            n_past: 0,
+            pending: None,
+            stats: Stats::default(),
+            win_retired_to: 0,
+            win_retired_after_pin: 0,
+            ckpt_pin_end: None,
+        }
     }
     /// give the lane back, to start another session on it
     pub fn into_lane(self) -> Lane { self.lane }
@@ -51,10 +86,134 @@ impl<'a> Session<'a> {
 
     pub fn ctx_left(&self) -> usize { self.eng.max_ctx.saturating_sub(self.n_past + 1) }
 
+    fn pregrow_pooled_for(&self, target_end: usize) {
+        use crate::blocks::{span_bound, BLOCK, WINDOW};
+        let want_full = target_end.min(self.eng.max_ctx).div_ceil(BLOCK).max(1);
+        let want_win = span_bound(self.eng.chunk.max(BLOCK))
+            .max((WINDOW / BLOCK) + 20)
+            .max(48);
+        let mut pools = self.eng.block_pool().borrow_mut();
+        if pools.window.len() < want_win {
+            let add = want_win - pools.window.len();
+            pools.window.grow_by(add).expect("grow pooled Session Window pool");
+        }
+        if pools.full.len() < want_full {
+            let max_full = self.eng.max_ctx.div_ceil(BLOCK).max(want_full);
+            let cur = pools.full.len();
+            let geom = cur.saturating_add((cur / 2).max(64)).min(max_full);
+            let target = want_full.max(geom);
+            let add = target - cur;
+            pools.full.grow_by(add).expect("grow pooled Session Full pool");
+        }
+    }
+
+    fn ensure_pooled_span(&mut self, p0: usize, t: usize) {
+        use crate::blocks::{BlockIndex, BlockKind, BLOCK};
+        let lo_blk = p0 / BLOCK;
+        let hi_blk = (p0 + t - 1) / BLOCK;
+        let max_full = self.eng.max_ctx.div_ceil(BLOCK).max(hi_blk + 1);
+        let mut pools = self.eng.block_pool().borrow_mut();
+        let mut tbl = self.lane.block_table().borrow_mut();
+        for b in lo_blk..=hi_blk {
+            let bi = BlockIndex::new(b as u32);
+            for kind in [BlockKind::Full, BlockKind::Window] {
+                if tbl.get(kind, bi).expect("block in table range").is_some() {
+                    continue;
+                }
+                let pool = pools.of_mut(kind);
+                if pool.lowest_free().is_none() {
+                    let cur = pool.len();
+                    let add = if kind == BlockKind::Full {
+                        (cur / 2).max(64).min(max_full.saturating_sub(cur)).max(1)
+                    } else {
+                        16
+                    };
+                    pool.grow_by(add).expect("grow pooled Session block pool");
+                }
+                let slot = pool.lowest_free().expect("free slot after grow");
+                let _ = pool.take_unzeroed(slot).expect("take_unzeroed pooled session slot");
+                let gen = pool.record(slot).unwrap().generation();
+                tbl.fill(pool, bi, slot, gen).expect("fill pooled session block");
+            }
+        }
+    }
+
+    fn commit_pooled_span(&mut self, p0: usize, t: usize) {
+        use crate::blocks::{BlockIndex, BlockKind, BLOCK};
+        let end = p0 + t;
+        let lo_blk = p0 / BLOCK;
+        let hi_blk = (end - 1) / BLOCK;
+        {
+            let tbl = self.lane.block_table().borrow();
+            let mut pools = self.eng.block_pool().borrow_mut();
+            for b in lo_blk..=hi_blk {
+                let bi = BlockIndex::new(b as u32);
+                let block_len = (end - b * BLOCK).min(BLOCK) as u32;
+                for kind in [BlockKind::Full, BlockKind::Window] {
+                    if let Some(e) = tbl.get(kind, bi).unwrap() {
+                        pools
+                            .of_mut(kind)
+                            .record_mut(e.slot())
+                            .unwrap()
+                            .set_length(block_len)
+                            .expect("set pooled session block length");
+                    }
+                }
+            }
+        }
+        self.retire_pooled_window(end);
+    }
+
+    fn retire_pooled_window(&mut self, end_pos: usize) {
+        use crate::blocks::{BlockIndex, BlockKind, BLOCK, WINDOW};
+        if end_pos == 0 {
+            return;
+        }
+        let min_win_blk = end_pos.saturating_sub(WINDOW) / BLOCK;
+        let pin_range = self
+            .ckpt_pin_end
+            .filter(|&p| p > 0)
+            .map(|p| (p.saturating_sub(WINDOW) / BLOCK, (p - 1) / BLOCK));
+        let stop_blk = match pin_range {
+            Some((pin_lo, _)) => min_win_blk.min(pin_lo),
+            None => min_win_blk,
+        };
+        let mut pools = self.eng.block_pool().borrow_mut();
+        let mut tbl = self.lane.block_table().borrow_mut();
+        for b in self.win_retired_to..stop_blk {
+            let bi = BlockIndex::new(b as u32);
+            if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
+                tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
+            }
+        }
+        if stop_blk > self.win_retired_to {
+            self.win_retired_to = stop_blk;
+        }
+        if let Some((_, pin_hi)) = pin_range {
+            let start = self.win_retired_after_pin.max(pin_hi + 1);
+            if min_win_blk > start {
+                for b in start..min_win_blk {
+                    let bi = BlockIndex::new(b as u32);
+                    if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
+                        tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
+                    }
+                }
+                self.win_retired_after_pin = min_win_blk;
+            }
+        }
+    }
+
     /// Snapshot valid session context (`0..n_past`) before a chat turn so a failed Metal command
     /// buffer leaves the session state intact for the next turn.
     pub fn checkpoint(&self) -> TurnCheckpoint {
-        let win_lo = self.n_past.saturating_sub(crate::blocks::WINDOW);
+        let base_lo = self.n_past.saturating_sub(crate::blocks::WINDOW);
+        let win_lo = if self.lane.is_blocked() {
+            base_lo
+                .max(self.win_retired_to.saturating_mul(crate::blocks::BLOCK))
+                .min(self.n_past)
+        } else {
+            base_lo
+        };
         let win_cnt = self.n_past - win_lo;
         if win_cnt > 0 && self.run().tier_on() {
             self.run().tier_leave(self.n_past);
@@ -70,6 +229,7 @@ impl<'a> Session<'a> {
             stats: self.stats,
             cs: self.run().get_cs(),
             window_kv,
+            win_retired_to: self.win_retired_to,
         }
     }
 
@@ -78,8 +238,19 @@ impl<'a> Session<'a> {
     /// past `ckpt.n_past` before restoring `cs`, live sliding-window K/V rows, and zeroing the
     /// uncommitted tail.
     pub fn rollback(&mut self, ckpt: TurnCheckpoint) {
+        self.ckpt_pin_end = None;
+        self.win_retired_after_pin = 0;
         if ckpt.n_past == 0 {
+            if self.lane.is_blocked() {
+                self.eng.discard_pending_sketch_updates();
+                self.lane
+                    .block_table()
+                    .borrow_mut()
+                    .clear_entries(&mut self.eng.block_pool().borrow_mut())
+                    .expect("clear pooled session block table on rollback");
+            }
             self.run().reset();
+            self.win_retired_to = 0;
         } else {
             self.run().set_cs(&ckpt.cs);
             self.run().tier_rollback(ckpt.n_past);
@@ -87,6 +258,7 @@ impl<'a> Session<'a> {
                 self.eng.restore_kv_pos(&self.lane, undo);
             }
             self.eng.clear_kv_tail(&self.lane, ckpt.n_past);
+            self.win_retired_to = ckpt.win_retired_to;
         }
         self.n_past = ckpt.n_past;
         self.pending = ckpt.pending;
@@ -105,6 +277,10 @@ impl<'a> Session<'a> {
         out: &mut impl std::io::Write,
     ) -> Result<usize, String> {
         let ckpt = self.checkpoint();
+        if self.lane.is_blocked() {
+            self.ckpt_pin_end = Some(ckpt.n_past);
+            self.win_retired_after_pin = 0;
+        }
         let first = match self.prefill(toks) {
             Ok(tok) => tok,
             Err(err) => {
@@ -124,6 +300,11 @@ impl<'a> Session<'a> {
             self.rollback(ckpt);
             return Err(err);
         }
+        if self.lane.is_blocked() {
+            self.ckpt_pin_end = None;
+            self.win_retired_after_pin = 0;
+            self.retire_pooled_window(self.n_past);
+        }
         res
     }
 
@@ -140,6 +321,29 @@ impl<'a> Session<'a> {
             return Err(format!("context full ({} tokens)", self.eng.max_ctx));
         }
         let t0 = Instant::now();
+        if self.lane.is_blocked() {
+            self.run().set_tokens(self.n_past, &all);
+            let end = self.n_past + all.len();
+            self.pregrow_pooled_for((end + 128).min(self.eng.max_ctx));
+            self.eng.ensure_batch(all.len().min(self.eng.chunk).max(2));
+            self.eng.ensure_dbatch(1);
+            self.stats.peak_scratch = self.stats.peak_scratch.max(self.run().mem().1);
+            let mut p0 = self.n_past;
+            while p0 < end {
+                let t = (end - p0).min(self.eng.chunk);
+                self.ensure_pooled_span(p0, t);
+                let cb = self.eng.gpu.cmd();
+                self.run().encode_prefill(&cb, p0, t, p0 + t == end, true);
+                cb.commit();
+                self.eng.wait_step(&cb, "prefill", p0)?;
+                self.commit_pooled_span(p0, t);
+                p0 += t;
+            }
+            self.n_past = end;
+            self.stats.prompt_tokens += all.len();
+            self.stats.prompt_time += t0.elapsed();
+            return Ok(self.run().token_at(end));
+        }
         self.run().tier_leave(self.n_past);       // (--kv-disk) a prefill attends through the whole cache in memory
         self.run().set_tokens(self.n_past, &all);
         let end = self.n_past + all.len();
@@ -177,6 +381,62 @@ impl<'a> Session<'a> {
     /// After an error, discard or reset the lane before using it for another inference.
     pub fn generate(&mut self, first: u32, max: usize, sampler: &mut Sampler, mut on_token: impl FnMut(u32) -> bool) -> Result<usize, String> {
         let t0 = Instant::now();
+        if self.lane.is_blocked() {
+            let eos = self.tk.eos;
+            if max == 0 {
+                self.eng.release_batch();
+                return Ok(0);
+            }
+            let mut tok = if sampler.greedy() {
+                first
+            } else {
+                let softcap = self.eng.effective_sampler_softcap(0);
+                let res = if self.eng.loopcd_omega() > 0.0 {
+                    sampler.sample_next_with_ban_and_softcap(&self.eng.span_logits(0), None, softcap)
+                } else {
+                    sampler.sample_next_with_ban_and_softcap(&self.run().logits(), None, softcap)
+                };
+                res.map_err(|err| format!("model sampling failed: {err:?}"))?
+            };
+            self.eng.release_batch();
+            self.eng.ensure_batch(2);
+            self.eng.ensure_dbatch(1);
+            let mut n = 1usize;
+            let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
+            while !stop {
+                let pos = self.n_past;
+                self.run().set_tokens(pos, &[tok]);
+                self.ensure_pooled_span(pos, 1);
+                let cb = self.eng.gpu.cmd();
+                self.eng.encode_decode(
+                    &cb,
+                    &[crate::engine::Span { lane: &self.lane, p0: pos, t: 1 }],
+                    true,
+                    sampler.greedy(),
+                );
+                cb.commit();
+                self.eng.wait_step(&cb, "decode", pos)?;
+                self.commit_pooled_span(pos, 1);
+                self.n_past = pos + 1;
+                tok = if sampler.greedy() {
+                    self.run().token_at(pos + 1)
+                } else {
+                    sampler
+                        .sample_next_with_ban_and_softcap(
+                            &self.eng.span_logits(0),
+                            None,
+                            self.eng.effective_sampler_softcap(0),
+                        )
+                        .map_err(|err| format!("model sampling failed: {err:?}"))?
+                };
+                n += 1;
+                stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
+            }
+            self.pending = Some(tok);
+            self.stats.gen_tokens += n;
+            self.stats.gen_time += t0.elapsed();
+            return Ok(n);
+        }
         let eng = self.eng.on(&self.lane);
         let eos = self.tk.eos;
         eng.release_batch();      // the prefill arena is not needed while generating

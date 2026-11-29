@@ -29,6 +29,7 @@
 \*   "dropanchor"    omits pinned prefix anchor blocks: AnchorsAndRecentPinned fails.
 \*   "droprecent"    omits pinned recent window blocks: AnchorsAndRecentPinned fails.
 \*   "unsorted"      emits `Anchor \o Recent \o TopK` without ascending compaction: SelectedSortedUnique fails.
+\*   "chunkdrop"     wide chunked tournament forgets to carry forward prior-chunk Top-K winners: TopKOptimal fails.
 EXTENDS Integers, FiniteSets, Sequences, TLC
 
 CONSTANTS Capacity, MaxGen, Anchors, Recent, TopK, MaxBlocks, Bug
@@ -42,7 +43,7 @@ ASSUME /\ Capacity \in Nat \ {0}
        /\ MaxBlocks <= Capacity
        /\ Bug \in {"none", "nopassthrough", "stalesketch", "spilldirty",
                    "mixedjump", "badrank", "badlayout",
-                   "dropanchor", "droprecent", "unsorted"}
+                   "dropanchor", "droprecent", "unsorted", "chunkdrop"}
 
 Slots == 1..Capacity
 Blocks == 0..(MaxBlocks - 1)
@@ -77,6 +78,23 @@ CandidateOutranks(scoreFn, b1, b2) ==
 
 TopKFar(F, scoreFn) ==
   {b \in F : Cardinality({x \in F \ {b} : CandidateOutranks(scoreFn, x, b)}) < TopK}
+
+\* Chunked SRAM tournament fold mirroring `k_score_full_sketch_dec_wide`:
+\* processes `F` in ascending block order, merging each chunk into the carried-forward
+\* running Top-K candidate set (unless `Bug = "chunkdrop"` drops prior-chunk winners).
+ChunkedTopKFar(F, scoreFn) ==
+  IF F = {}
+  THEN {}
+  ELSE LET farSeq == SortAsc(F)
+           n == Len(farSeq)
+           fold[i \in 0..n] ==
+             IF i = 0
+             THEN {}
+             ELSE LET cand == IF Bug = "chunkdrop"
+                              THEN {farSeq[i]}
+                              ELSE fold[i - 1] \cup {farSeq[i]}
+                  IN TopKFar(cand, scoreFn)
+       IN fold[n]
 
 TypeOK ==
   /\ gen \in [Slots -> 0..MaxGen]
@@ -257,7 +275,7 @@ DecodeStep ==
                  anchorSet == IF Bug = "dropanchor" THEN {} ELSE 0..(Anchors - 1)
                  recentSet == IF Bug = "droprecent" THEN {} ELSE (nblks - Recent)..(nblks - 1)
                  farSet == Anchors..(nblks - Recent - 1)
-                 topkSet == TopKFar(farSet, blkScore)
+                 topkSet == ChunkedTopKFar(farSet, blkScore)
                  selUnion == anchorSet \cup topkSet \cup recentSet
                  selSeq == IF Bug = "unsorted"
                            THEN SortAsc(anchorSet) \o SortAsc(recentSet) \o SortAsc(topkSet)
