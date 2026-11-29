@@ -15,6 +15,16 @@ pub(super) fn configured_prefill_chunk(value: Result<String, std::env::VarError>
         .ok_or("INK_CHUNK must be a multiple of 32 between 32 and 4096")
 }
 
+/// The context checks of `Engine::prepare_model`, made before the model file is opened: a positive multiple of 64
+/// that lanes stored as `store` can address (`check_context_fits` with the model's `FULL_PASSES` full-attention slots).
+pub(super) fn check_load_context(max_ctx: usize, store: LaneStore) -> io::Result<()> {
+    if max_ctx == 0 || !max_ctx.is_multiple_of(64) {
+        return Err(invalid_model("context size must be a positive multiple of 64"));
+    }
+    check_context_fits(max_ctx, crate::blocks::FULL_PASSES, store)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
+}
+
 // ----------------------------------------------------------------------------- weights
 #[derive(Clone, Copy, Default, Debug)]
 pub struct QW { pub off: u64, pub row_bytes: u32, pub ty: u32, pub rows: u32, pub k: u32, pub expert_bytes: u64, pub gs: u64 }
@@ -269,10 +279,11 @@ impl Engine {
         configured_prefill_chunk(std::env::var("INK_CHUNK"), max_ctx).map_err(str::to_owned)
     }
 
-    pub fn prepare_model(path: &str, max_ctx: usize) -> io::Result<PreparedModel> {
-        if max_ctx == 0 || !max_ctx.is_multiple_of(64) {
-            return Err(invalid_model("context size must be a positive multiple of 64"));
-        }
+    /// Validate the GGUF at `path` for a context of `max_ctx` positions whose lanes are stored as `store`.
+    /// `LaneStore::Contiguous` admits at most `MAX_CONTIGUOUS_CONTEXT`; `LaneStore::Pooled` admits up to
+    /// `MAX_POOLED_CONTEXT`, and above `MAX_CONTIGUOUS_CONTEXT` the engine refuses `Lane::new`.
+    pub fn prepare_model(path: &str, max_ctx: usize, store: LaneStore) -> io::Result<PreparedModel> {
+        check_load_context(max_ctx, store)?;
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path)?;
         if !matches!(g.kv.get("general.architecture"), Some(Value::S(s)) if s == "inkling2_loop") {
@@ -387,8 +398,11 @@ impl Engine {
             let phys = if s < N_PHYS { s } else { LOOP_START + (s - N_PHYS) % (LOOP_END - LOOP_START) };
             if layers[phys].swa { slot_kind.push((true, n_swa)); n_swa += 1; } else { slot_kind.push((false, n_full)); n_full += 1; }
         }
-        if n_full.saturating_mul(2).saturating_mul(NKV).saturating_mul(max_ctx).saturating_mul(HD) >= u32::MAX as usize {
-            return Err(invalid_model("KV cache too large for 32-bit offsets"));
+        if n_full != crate::blocks::FULL_PASSES {
+            return Err(invalid_model(format_args!(
+                "{n_full} full-attention slots, expected {}",
+                crate::blocks::FULL_PASSES
+            )));
         }
         Ok(PreparedModel {
             path: path.to_owned(), max_ctx, t0, g, pb, layers, loops, tok_embd, tok_norm, output, output_norm,
@@ -398,7 +412,17 @@ impl Engine {
 }
 
 impl Engine {
+    /// Load for a caller that builds contiguous lanes (`Lane::new`, `--kv-disk`): `max_ctx` is at most
+    /// `MAX_CONTIGUOUS_CONTEXT`. Exits the process with a message on any load error.
     pub fn load(path: &str, max_ctx: usize) -> Engine {
+        Self::load_store(path, max_ctx, LaneStore::Contiguous)
+    }
+    /// Load for a caller whose lanes above `MAX_CONTIGUOUS_CONTEXT` are all `Lane::new_blocked`: `max_ctx` is at
+    /// most `MAX_POOLED_CONTEXT`. Exits the process with a message on any load error.
+    pub fn load_pooled(path: &str, max_ctx: usize) -> Engine {
+        Self::load_store(path, max_ctx, LaneStore::Pooled)
+    }
+    fn load_store(path: &str, max_ctx: usize, store: LaneStore) -> Engine {
         let chunk = configured_prefill_chunk(std::env::var("INK_CHUNK"), max_ctx).unwrap_or_else(|err| {
             eprintln!("[inky] {err}");
             std::process::exit(2);
@@ -409,14 +433,16 @@ impl Engine {
             eprintln!("[inky] --kv4 cannot be combined with --kv8");
             std::process::exit(2);
         });
-        Self::load_with_mode(path, max_ctx, mode, chunk)
+        Self::prepare_model(path, max_ctx, store)
+            .and_then(|prepared| prepared.into_engine_mode(mode, chunk))
             .unwrap_or_else(|err| {
                 eprintln!("[inky] could not load {path}: {err}");
                 std::process::exit(1);
             })
     }
-    /// Load engine with explicit [`crate::blocks::KvMode`] (`Fp16`, `Kv8`, or `Kv4`).
+    /// Load a contiguous-lane engine with explicit [`crate::blocks::KvMode`] (`Fp16`, `Kv8`, or `Kv4`).
+    #[cfg(test)]
     pub fn load_with_mode(path: &str, max_ctx: usize, mode: crate::blocks::KvMode, chunk: usize) -> io::Result<Engine> {
-        Self::prepare_model(path, max_ctx)?.into_engine_mode(mode, chunk)
+        Self::prepare_model(path, max_ctx, LaneStore::Contiguous)?.into_engine_mode(mode, chunk)
     }
 }

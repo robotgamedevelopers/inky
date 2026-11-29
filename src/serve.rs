@@ -5591,7 +5591,7 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
     }
     let chunk = Engine::prefill_chunk_for(o.ctx).map_err(|e| (2, format!("[inky] {e}")))?;
     let prepared =
-        Engine::prepare_model(&o.model, o.ctx).map_err(|e| (1, format!("[inky] could not load {}: {e}", o.model)))?;
+        Engine::prepare_model(&o.model, o.ctx, crate::engine::LaneStore::Pooled).map_err(|e| (1, format!("[inky] could not load {}: {e}", o.model)))?;
     let tk =
         Arc::new(Tokenizer::try_load(&prepared.g).map_err(|e| (1, format!("[inky] could not load {}: {e}", o.model)))?);
     let sp = Specials::try_from_tokenizer(&tk).map_err(|e| (1, format!("[inky] could not load {}: {e}", o.model)))?;
@@ -12582,7 +12582,7 @@ mod tests {
             crate::engine::FULL_ATTN_BUDGET.store(0, Ordering::Relaxed);
             let ctx = 4096usize;
             let chunk = Engine::prefill_chunk_for(ctx).unwrap();
-            let prepared = Engine::prepare_model(&model, ctx).unwrap();
+            let prepared = Engine::prepare_model(&model, ctx, crate::engine::LaneStore::Pooled).unwrap();
             let tk = Arc::new(Tokenizer::load(&prepared.g));
             let sp = Specials::try_from_tokenizer(&tk).unwrap();
             let eng = prepared.into_engine(kv8, chunk).unwrap();
@@ -12733,7 +12733,7 @@ mod tests {
 
         let ctx = 8192usize;
         let chunk = Engine::prefill_chunk_for(ctx).unwrap();
-        let prepared = Engine::prepare_model(&model, ctx).unwrap();
+        let prepared = Engine::prepare_model(&model, ctx, crate::engine::LaneStore::Pooled).unwrap();
         let model_fp = prepared.g.fingerprint_u64();
         let tk = Arc::new(Tokenizer::load(&prepared.g));
         let sp = Specials::try_from_tokenizer(&tk).unwrap();

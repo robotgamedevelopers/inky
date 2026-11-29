@@ -37,7 +37,7 @@ const CONTEXT_ALIGNMENT: usize = 64;
 /// Maximum contiguous Layer 2 K/V context (`262,080` tokens; bounded by `u32` linear element offsets).
 const MAX_CONTIGUOUS_CONTEXT: usize = engine::MAX_CONTIGUOUS_CONTEXT;
 /// Maximum block-pooled context (`2,097,152` tokens = `32,768` 64-token blocks; `2x` Inkling 2 Mini's `1M` native context).
-const MAX_CONTEXT: usize = 2_097_152;
+const MAX_CONTEXT: usize = engine::MAX_POOLED_CONTEXT;
 const _: () = assert!(MAX_CONTIGUOUS_CONTEXT == 262_080);
 const _: () = assert!(MAX_CONTEXT.is_multiple_of(CONTEXT_ALIGNMENT));
 const _: () = assert!(MAX_CONTEXT.div_ceil(blocks::BLOCK) <= blocks::SPARSE_MAX_BLKS);
@@ -1680,7 +1680,7 @@ fn token_rate(tokens: usize, elapsed: std::time::Duration) -> f64 {
 }
 
 fn run(o: &Opts) -> Result<(), String> {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_pooled(&o.model, o.ctx);
     eng.set_loopcd_omega(o.loopcd_omega);
     let tk = Tokenizer::load(&eng.g);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
@@ -1718,7 +1718,7 @@ fn run(o: &Opts) -> Result<(), String> {
 }
 
 fn chat(o: &Opts) -> Result<(), String> {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_pooled(&o.model, o.ctx);
     eng.set_loopcd_omega(o.loopcd_omega);
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
@@ -1783,7 +1783,7 @@ fn chat(o: &Opts) -> Result<(), String> {
 }
 
 fn bench(o: &Opts) -> Result<(), String> {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_pooled(&o.model, o.ctx);
     eng.set_loopcd_omega(o.loopcd_omega);
     if let Ok(v) = std::env::var("INK_SKIP") {
         eng.skip.set(v.parse().unwrap());
@@ -4436,7 +4436,7 @@ fn perfgate(o: &Opts) {
     let max_c = *ctxs.iter().max().expect("nonempty INK_CTXS");
     let step_tail = (solo_warmup + solo_steps).max(steps + 1);
     let load_ctx = o.ctx.max((max_c + step_tail + 64).div_ceil(64) * 64);
-    let eng = Engine::load(&o.model, load_ctx);
+    let eng = Engine::load_pooled(&o.model, load_ctx);
     eng.ensure_batch(eng.chunk);
     eng.ensure_dbatch(cap_lanes.clamp(1, engine::MAX_SPANS));
     let base = load_gate_tokens(&eng, o);
@@ -6244,7 +6244,7 @@ fn maxctx(o: &Opts) {
     let last = *ckpts.iter().max().unwrap();
     let max_len = last + steps + 1;
     let load_ctx = o.ctx.max((max_len + 64).div_ceil(64) * 64).min(MAX_CONTEXT);
-    let eng = Engine::load(&o.model, load_ctx);
+    let eng = Engine::load_pooled(&o.model, load_ctx);
     eng.ensure_batch(eng.chunk);
     let max_req_lanes = explicit_lanes
         .as_ref()

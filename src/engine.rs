@@ -149,6 +149,48 @@ pub static FULL_ATTN_BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic:
 pub const MAX_CONTIGUOUS_CONTEXT: usize =
     ((u32::MAX as usize - 1) / 16_384 / crate::blocks::BLOCK) * crate::blocks::BLOCK;
 const _: () = assert!(MAX_CONTIGUOUS_CONTEXT == 262_080);
+/// Maximum sequence length of a block-pooled Layer 3 lane (`Lane::new_blocked`): `32,768` 64-token blocks,
+/// the widest per-lane block table the sparse scorer and `BlockedSlab` address.
+pub const MAX_POOLED_CONTEXT: usize = crate::blocks::SPARSE_MAX_BLKS * crate::blocks::BLOCK;
+const _: () = assert!(MAX_POOLED_CONTEXT == 2_097_152);
+
+/// Where an engine's lanes keep K/V at the engine's full context length.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LaneStore {
+    /// `Lane::new`: one contiguous Layer 2 buffer per attention kind (and the `--kv-disk` ring), whose kernels
+    /// index `k_base + (g * cap + idx) * HD + d` in 32-bit element offsets.
+    Contiguous,
+    /// `Lane::new_blocked`: 64-token blocks in `Engine::block_pool`, addressed by 64-bit block-table entries and
+    /// 64-bit in-block byte offsets.
+    Pooled,
+}
+
+/// Check that lanes stored as `store` can hold `max_ctx` positions of a model with `n_full` full-attention slots.
+///
+/// A contiguous lane's largest K/V element index is `n_full * 2 * NKV * max_ctx * HD - 1`, computed in `uint` by
+/// `k_kvprep`, `k_attn`, `k_kvprep_b`, `k_attn_b`, `k_attn_bt` and `k_attn_h`, so that product must stay below
+/// `u32::MAX`. A pooled lane has no such product: it is bounded by its block table (`MAX_POOLED_CONTEXT`).
+pub fn check_context_fits(max_ctx: usize, n_full: usize, store: LaneStore) -> Result<(), String> {
+    match store {
+        LaneStore::Contiguous => {
+            let elems = n_full.saturating_mul(2).saturating_mul(NKV).saturating_mul(max_ctx).saturating_mul(HD);
+            if elems >= u32::MAX as usize {
+                return Err(format!(
+                    "context {max_ctx} exceeds the {MAX_CONTIGUOUS_CONTEXT}-token limit of contiguous K/V lanes \
+                     (32-bit K/V offsets); only block-pooled lanes reach {MAX_POOLED_CONTEXT}"
+                ));
+            }
+        }
+        LaneStore::Pooled => {
+            if max_ctx > MAX_POOLED_CONTEXT {
+                return Err(format!(
+                    "context {max_ctx} exceeds the {MAX_POOLED_CONTEXT}-token limit of block-pooled K/V lanes"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 /// Minimum allowed `--sparse-topk` value (64-token `Full` blocks dynamically retrieved per step).
 pub const SPARSE_MIN_TOPK: usize = 2;
 /// Maximum allowed `--sparse-topk` value (`SPARSE_4K_MAX_BLKS - 1 = 4,095` blocks = `262,080` retrieved tokens,
@@ -2125,7 +2167,17 @@ fn validate_snapshot_lengths(
 
 impl Lane {
     /// A fresh, empty stream for `eng`: a small cache that grows with the context, zeroed convolution rows.
+    /// Panics on an engine whose context is above `MAX_CONTIGUOUS_CONTEXT`: every lane there is `Lane::new_blocked`.
     pub fn new(eng: &Engine) -> Lane {
+        if let Err(err) = eng.check_contiguous_lane() {
+            panic!("{err}");
+        }
+        Self::contiguous(eng)
+    }
+
+    /// The contiguous lane behind `Lane::new`, without the engine-context check. `Run::reserve` bounds its growth
+    /// to `MAX_CONTIGUOUS_CONTEXT` positions.
+    fn contiguous(eng: &Engine) -> Lane {
         let n_swa = eng.slot_kind.iter().filter(|k| k.0).count();
         let n_full = N_SLOT - n_swa;
         let cap0 = KV_CAP0.min(eng.max_ctx);
@@ -2806,7 +2858,8 @@ impl Engine {
             .map(|t| if t == 0 { 1.min(vlim - 1) } else { ((t as u32 * 257 + 13) % (vlim - 1)) + 1 })
             .collect();
 
-        let tmp_lane = Lane::new(self);
+        // The calibration lane holds `cal_n <= 64` positions, so it is contiguous at every engine context.
+        let tmp_lane = Lane::contiguous(self);
         let run = self.on(&tmp_lane);
         run.reserve(cal_n, false);
         self.ensure_batch(cal_n);
@@ -2873,6 +2926,11 @@ impl Engine {
         }
         self.release_batch();
         Ok(())
+    }
+    /// `Ok` when this engine's context is short enough for a contiguous `Lane::new` (see `check_context_fits`).
+    pub fn check_contiguous_lane(&self) -> Result<(), String> {
+        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+        check_context_fits(self.max_ctx, n_full, LaneStore::Contiguous)
     }
     /// the vocabulary as the arena stores it (rounded up to 64)
     pub fn vocab_pad(&self) -> usize {

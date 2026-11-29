@@ -3902,7 +3902,7 @@ fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
     // across a fixed 3-prompt set on BOTH Layer 3 (`Layer3Pool`) and Layer 2 (`Layer2` / `encode_step`).
     // -------------------------------------------------------------------------
     let eval_fixed_prompt_hashes = |kv8: bool, sparse_topk: Option<usize>| -> (u64, u64) {
-        let eng = Engine::prepare_model(&model, ctx)
+        let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
             .expect("prepare Inkling-2-Mini")
             .into_engine(kv8, 1024)
             .expect("load Inkling-2-Mini");
@@ -4048,7 +4048,7 @@ fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
     //   3) Zeroed-sketch negative control fails to select `needle_blk` and misses the needle!
     //   4) Dirty-sketch GPU rebuild (`k_build_full_sketch_slots`) restores Top-4 selection and needle recovery!
     // -------------------------------------------------------------------------
-    let eng = Engine::prepare_model(&model, ctx)
+    let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
         .expect("prepare Inkling-2-Mini")
         .into_engine(false, 1024)
         .expect("load Inkling-2-Mini fp16");
@@ -4936,7 +4936,7 @@ fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
     // -------------------------------------------------------------------------
     {
         DISABLE_MPP.store(true, std::sync::atomic::Ordering::Relaxed);
-        let eng_nompp = Engine::prepare_model(&model, ctx)
+        let eng_nompp = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
             .expect("prepare Inkling-2-Mini --no-mpp")
             .into_engine(false, 1024)
             .expect("load Inkling-2-Mini --no-mpp");
@@ -5173,7 +5173,7 @@ fn kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5() {
     std::env::set_var("INK_NO_WARM", "1");
     let ctx = 5120usize;
 
-    let eng = Engine::prepare_model(&model, ctx)
+    let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
         .expect("prepare Inkling-2-Mini")
         .into_engine_mode(KvMode::Kv4, 1024)
         .expect("load Inkling-2-Mini KV4");
@@ -5643,4 +5643,64 @@ fn ultra_long_context_512k_1m_2m_plans_kernel_routing_and_budget_invariants() {
         .unwrap_or_else(|e| panic!("KV4+sparse pool sizing failed at ctx={ctx}: {e}"));
         assert!(nf >= want_blks && nw >= 32);
     }
+}
+
+#[test]
+fn load_context_boundary_between_contiguous_and_pooled_lanes() {
+    use crate::blocks::FULL_PASSES;
+
+    // 262,080 is the last context a contiguous lane addresses, and a pooled load accepts it too.
+    assert_eq!(MAX_CONTIGUOUS_CONTEXT, 262_080);
+    assert_eq!(MAX_POOLED_CONTEXT, 2_097_152);
+    for store in [LaneStore::Contiguous, LaneStore::Pooled] {
+        for ctx in [64, 4096, 131_072, 262_080] {
+            assert!(check_context_fits(ctx, FULL_PASSES, store).is_ok(), "{ctx} {store:?}");
+            assert!(model::check_load_context(ctx, store).is_ok(), "{ctx} {store:?}");
+        }
+    }
+    // Every aligned context above it is accepted for pooled lanes and refused for contiguous lanes.
+    for ctx in [262_144, 524_288, 1_048_576, 2_097_152] {
+        assert!(check_context_fits(ctx, FULL_PASSES, LaneStore::Pooled).is_ok(), "pooled {ctx}");
+        assert!(model::check_load_context(ctx, LaneStore::Pooled).is_ok(), "pooled load {ctx}");
+        let err = check_context_fits(ctx, FULL_PASSES, LaneStore::Contiguous).unwrap_err();
+        assert!(err.contains("262080") && err.contains(&ctx.to_string()), "contiguous {ctx}: {err}");
+        let err = model::check_load_context(ctx, LaneStore::Contiguous).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "contiguous load {ctx}: {err}");
+        assert!(err.to_string().contains("262080"), "contiguous load {ctx}: {err}");
+    }
+    // The contiguous bound is the 32-bit element offset itself: the last index must stay below u32::MAX.
+    let elems = |ctx: usize| FULL_PASSES * 2 * NKV * ctx * HD;
+    assert!(elems(262_080) < u32::MAX as usize && elems(262_144) >= u32::MAX as usize);
+    assert!(check_context_fits(262_143, FULL_PASSES, LaneStore::Contiguous).is_ok());
+    // A pooled lane stops at its block table.
+    for ctx in [2_097_216, 4_194_304, usize::MAX / 64 * 64] {
+        let err = check_context_fits(ctx, FULL_PASSES, LaneStore::Pooled).unwrap_err();
+        assert!(err.contains("2097152"), "pooled {ctx}: {err}");
+        assert!(model::check_load_context(ctx, LaneStore::Pooled).is_err(), "pooled load {ctx}");
+        assert!(check_context_fits(ctx, FULL_PASSES, LaneStore::Contiguous).is_err(), "contiguous {ctx}");
+    }
+    for store in [LaneStore::Contiguous, LaneStore::Pooled] {
+        for ctx in [0, 1, 63, 262_081, 524_289] {
+            assert!(model::check_load_context(ctx, store).is_err(), "{ctx} {store:?}");
+        }
+    }
+}
+
+#[test]
+fn prepare_model_checks_the_context_before_it_opens_the_model() {
+    // No file exists at this path, so an error other than the context refusal means the context was accepted.
+    let missing = "inky-test-no-such-model.gguf";
+    for ctx in [262_144, 524_288, 1_048_576, 2_097_152] {
+        let err = Engine::prepare_model(missing, ctx, LaneStore::Contiguous).err().expect("contiguous refusal");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{ctx}: {err}");
+        assert!(err.to_string().contains("contiguous K/V lanes"), "{ctx}: {err}");
+        let err = Engine::prepare_model(missing, ctx, LaneStore::Pooled).err().expect("missing model file");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{ctx}: {err}");
+    }
+    for store in [LaneStore::Contiguous, LaneStore::Pooled] {
+        let err = Engine::prepare_model(missing, 262_080, store).err().expect("missing model file");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{store:?}: {err}");
+    }
+    let err = Engine::prepare_model(missing, 2_097_216, LaneStore::Pooled).err().expect("pooled refusal");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
 }

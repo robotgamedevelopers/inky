@@ -11,7 +11,7 @@
 use crate::block_cache::stitch_hash_64;
 use crate::blocks::{BlockKind, KvMode, BLOCK, FULL_PASSES, HD, NKV, WINDOW_PASSES};
 #[cfg(not(standalone_blocks))]
-use crate::engine::{Engine, Lane, Span};
+use crate::engine::{Engine, Lane, LaneStore, Span};
 #[cfg(not(standalone_blocks))]
 use crate::serve::block_cache::stitch_hash_64;
 use crate::spill::Sha256;
@@ -1694,8 +1694,8 @@ pub fn pack_path_with_mode(
     }
 
     // Load GGUF + Tokenizer first so we can tokenize all inputs and size Engine context cleanly.
-    let probe_prepared =
-        Engine::prepare_model(model_path, 4096).map_err(|e| format!("could not load {model_path}: {e}"))?;
+    let probe_prepared = Engine::prepare_model(model_path, 4096, LaneStore::Contiguous)
+        .map_err(|e| format!("could not load {model_path}: {e}"))?;
     let tk = Tokenizer::try_load(&probe_prepared.g).map_err(|e| format!("could not load {model_path}: {e}"))?;
     drop(probe_prepared);
 
@@ -1749,15 +1749,17 @@ pub fn pack_path_with_mode(
     crate::engine::DISABLE_MPP.store(no_mpp, Ordering::Relaxed);
     crate::engine::FULL_ATTN_BUDGET.store(0, Ordering::Relaxed);
     let chunk = Engine::prefill_chunk_for(eff_ctx)?;
-    let prepared = Engine::prepare_model(model_path, eff_ctx).map_err(|e| format!("could not load {model_path}: {e}"))?;
+    let force_pooled = std::env::var("INK_POOLED_IKV_PACK").is_ok_and(|v| !v.is_empty() && v != "0");
+    let use_pooled = eff_ctx > crate::engine::MAX_CONTIGUOUS_CONTEXT || force_pooled;
+    let store = if use_pooled { LaneStore::Pooled } else { LaneStore::Contiguous };
+    let prepared =
+        Engine::prepare_model(model_path, eff_ctx, store).map_err(|e| format!("could not load {model_path}: {e}"))?;
     let eng = prepared
         .into_engine_mode(kv_mode, chunk)
         .map_err(|e| format!("could not load {model_path}: {e}"))?;
     eng.tail.set(false);
     let eff_chunk = eng.chunk.min(4096);
     eng.ensure_batch(eff_chunk);
-    let force_pooled = std::env::var("INK_POOLED_IKV_PACK").is_ok_and(|v| !v.is_empty() && v != "0");
-    let use_pooled = eff_ctx > crate::engine::MAX_CONTIGUOUS_CONTEXT || force_pooled;
     if use_pooled {
         let want_full = eff_ctx.div_ceil(BLOCK).max(1);
         let want_win = crate::blocks::span_bound(eff_chunk.max(BLOCK))
