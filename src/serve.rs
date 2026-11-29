@@ -248,6 +248,8 @@ struct SpillTelemetry {
     corrupt_fallbacks: AtomicU64,
     corrupt_files_removed: AtomicU64,
     last_restore_us: AtomicU64,
+    restore_us_total: AtomicU64,
+    bytes_written: AtomicU64,
     writes_committed: AtomicU64,
     reads_hit: AtomicU64,
     bytes_used: AtomicU64,
@@ -261,8 +263,10 @@ impl SpillTelemetry {
         self.spilled_starts_indexed.store(cache.spilled_start_count() as u64, Ordering::Relaxed);
         self.corrupt_fallbacks.store(cs.corrupt_fallbacks, Ordering::Relaxed);
         self.last_restore_us.store(cs.last_restore_us, Ordering::Relaxed);
+        self.restore_us_total.store(cs.restore_us_total, Ordering::Relaxed);
         if let Some(store) = cache.spill_store() {
             let ss = store.stats();
+            self.bytes_written.store(ss.bytes_written, Ordering::Relaxed);
             self.corrupt_files_removed.store(ss.corrupt_files_removed, Ordering::Relaxed);
             self.writes_committed.store(ss.writes_committed, Ordering::Relaxed);
             self.reads_hit.store(ss.reads_hit, Ordering::Relaxed);
@@ -4101,6 +4105,8 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         obj.insert("spill_corrupt_fallbacks".into(), json!(sp.corrupt_fallbacks.load(Ordering::Relaxed)));
         obj.insert("spill_corrupt_files_removed".into(), json!(sp.corrupt_files_removed.load(Ordering::Relaxed)));
         let restore_ms = sp.last_restore_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        obj.insert("spill_restore_us_total".into(), json!(sp.restore_us_total.load(Ordering::Relaxed)));
+        obj.insert("spill_bytes_written_total".into(), json!(sp.bytes_written.load(Ordering::Relaxed)));
         obj.insert("spill_last_restore_ms".into(), json!(restore_ms));
         obj.insert("spill_writes_committed".into(), json!(sp.writes_committed.load(Ordering::Relaxed)));
         obj.insert("spill_reads_hit".into(), json!(sp.reads_hit.load(Ordering::Relaxed)));
@@ -4257,6 +4263,7 @@ fn enqueue(cx: &Ctx, job: Job) -> Result<(), ()> {
 
 /// Keep the observed generation result across failures writing the response.
 struct TurnDelivery {
+    replay_metrics: bool,
     start: Instant,
     first_token: Option<Instant>,
     prompt_tokens: usize,
@@ -4287,6 +4294,12 @@ impl TurnDelivery {
     }
 }
 
+fn add_replay_timings(enabled: bool, usage: &mut Value, timing: &TimingSnapshot, hidden: bool) {
+    if enabled {
+        usage["inky_replay"] = json!({"queue_ms": timing.queue_ms, "prefill_ms": timing.prefill_ms, "cache_visible": !hidden});
+    }
+}
+
 fn record_delivery(
     cx: &Ctx,
     req: &Value,
@@ -4297,6 +4310,7 @@ fn record_delivery(
     respond: impl FnOnce(&mut TurnDelivery) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let mut turn = TurnDelivery {
+        replay_metrics: req.get("inky_replay_metrics").and_then(Value::as_bool) == Some(true),
         start,
         first_token: None,
         prompt_tokens,
@@ -4750,7 +4764,8 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                     })
                     .collect();
                 let reported_cached = if cx.cache_policy.hide_cached_tokens { 0 } else { cached };
-                let usage = json!({"prompt_tokens": prompt, "completion_tokens": ng, "total_tokens": prompt + ng, "prompt_tokens_details": {"cached_tokens": reported_cached}});
+                let mut usage = json!({"prompt_tokens": prompt, "completion_tokens": ng, "total_tokens": prompt + ng, "prompt_tokens_details": {"cached_tokens": reported_cached}});
+                add_replay_timings(turn.replay_metrics, &mut usage, &timing, cx.cache_policy.hide_cached_tokens);
                 eprintln!(
                     "[serve] #{seq} prompt {prompt} (cached {cached}) gen {ng} finish {finish} calls [{}] {}",
                     p.calls.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(","),
@@ -5078,11 +5093,13 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     let reported_cached = if cx.cache_policy.hide_cached_tokens { 0 } else { cached };
                     turn.completed(prompt, ng, &timing, stop);
                     eprintln!("[serve] #{seq} messages prompt {prompt} (cached {cached}) gen {ng} stop {stop} calls {calls} {}", timing.summary, calls = bs.calls);
+                    let mut usage = streaming_delta_usage(prompt, reported_cached, ng);
+                    add_replay_timings(turn.replay_metrics, &mut usage, &timing, cx.cache_policy.hide_cached_tokens);
                     let delta_ev = sse_text(
                         "message_delta",
                         &json!({"type": "message_delta",
                         "delta": {"stop_reason": stop, "stop_sequence": null},
-                        "usage": streaming_delta_usage(prompt, reported_cached, ng)}),
+                        "usage": usage}),
                     );
                     let stop_ev = sse_text("message_stop", &json!({"type": "message_stop"}));
                     s.write_all(delta_ev.as_bytes())?;
@@ -8972,13 +8989,19 @@ mod tests {
         });
 
         for turn in 0..2 {
-            let req = json!({
+            let mut req = json!({
                 "model": "inkling-2-mini",
                 "messages": [{"role": "user", "content": format!("turn {turn}")}],
                 "temperature": 0.5,
                 "max_tokens": 8,
                 "stream": false
             });
+            let link = if turn == 0 {
+                json!({"trajectory":"opaque1","id":"first","request_ms":1000})
+            } else {
+                json!({"trajectory":"opaque1","id":"second","parent":"first","request_ms":1300,"tool_start_ms":1100,"tool_return_ms":1280})
+            };
+            req["inky_link"] = link;
             let mut out = Vec::new();
             chat_with_card(&cx, &req, head.card_id.as_deref(), &mut out).unwrap();
             let out_str = String::from_utf8(out).unwrap();
@@ -8998,6 +9021,8 @@ mod tests {
         assert!(!content.contains("s=secret"));
         let entries = crate::record::parse_jsonl(&content).unwrap();
         assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].request["inky_link"]["id"], "first");
+        assert_eq!(entries[1].request["inky_link"], json!({"trajectory":"opaque1","id":"second","parent":"first","request_ms":1300,"tool_start_ms":1100,"tool_return_ms":1280}));
         assert_eq!(entries[0].card_id, "card-multi-7");
         assert_eq!(entries[0].turn_index, 0);
         assert_eq!(entries[1].card_id, "card-multi-7");
@@ -9279,6 +9304,7 @@ mod tests {
             let mut out = Vec::new();
             let req = json!({
                 "model": "inky/inkling-2-mini",
+                "inky_replay_metrics": true,
                 "stream": true,
                 "stream_options": {"include_usage": true},
                 "max_tokens": 16,
@@ -9299,7 +9325,7 @@ mod tests {
                 cached: 5,
                 gen: stream_toks.len(),
                 reason: "stop",
-                timing: Default::default(),
+                timing: TimingSnapshot { queue_ms: 3, prefill_ms: 11, ..Default::default() },
             })
             .unwrap();
         let resp = String::from_utf8(worker.join().unwrap()).unwrap();
@@ -9315,6 +9341,7 @@ mod tests {
         assert_eq!(last_chunk["usage"]["completion_tokens"], stream_toks.len());
         assert_eq!(last_chunk["usage"]["total_tokens"], prompt_len + stream_toks.len());
         assert_eq!(last_chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
+        assert_eq!(last_chunk["usage"]["inky_replay"], json!({"queue_ms":3,"prefill_ms":11,"cache_visible":true}));
         let finish_chunk = &chunks[chunks.len() - 2];
         assert_eq!(finish_chunk["choices"][0]["finish_reason"], "tool_calls");
         assert!(finish_chunk.get("usage").is_none());
