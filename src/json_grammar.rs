@@ -52,11 +52,21 @@ impl Default for GrammarLimits {
     }
 }
 
-/// Contiguous precomputed vocabulary byte lookup table (zero per-step heap allocations).
+/// Contiguous precomputed vocabulary byte lookup table (zero per-step heap allocations),
+/// plus startup token-class bitsets that resolve common JSON grammar states in O(1).
 pub struct VocabBytes {
     data: Vec<u8>,
     offsets: Vec<u32>,
     special_bits: Vec<u64>,
+    /// Non-special, non-empty tokens whose bytes are all RFC 8259 JSON whitespace.
+    json_ws_bits: Vec<u64>,
+    /// Non-special, non-empty tokens for which every byte returns `StrStep::Continue`
+    /// starting from `StrSubState::new()` (no closing `"`, no unescaped control byte,
+    /// no invalid UTF-8 or escape sequence).
+    str_interior_bits: Vec<u64>,
+    /// Non-special, non-empty tokens that hit `StrStep::Invalid` before `StrStep::Closed`
+    /// starting from `StrSubState::new()`.
+    str_invalid_fresh_bits: Vec<u64>,
     vocab_len: usize,
 }
 
@@ -65,17 +75,68 @@ impl VocabBytes {
         let n = tk.vocab_len();
         let mut total_bytes = 0usize;
         for id in 0..n {
-            total_bytes += tk.decode_bytes(id as u32).len();
+            if !tk.is_special(id as u32) {
+                total_bytes += tk.decode_bytes(id as u32).len();
+            }
         }
+        Self::build_from_iter(n, total_bytes, |id| {
+            if tk.is_special(id as u32) {
+                None
+            } else {
+                Some(tk.decode_bytes(id as u32))
+            }
+        })
+    }
+
+    fn build_from_iter<F>(n: usize, total_bytes: usize, mut get_bytes: F) -> Self
+    where
+        F: FnMut(usize) -> Option<Vec<u8>>,
+    {
+        let words = n.div_ceil(64);
         let mut data = Vec::with_capacity(total_bytes);
         let mut offsets = Vec::with_capacity(n + 1);
-        let mut special_bits = vec![0u64; n.div_ceil(64)];
+        let mut special_bits = vec![0u64; words];
+        let mut json_ws_bits = vec![0u64; words];
+        let mut str_interior_bits = vec![0u64; words];
+        let mut str_invalid_fresh_bits = vec![0u64; words];
         for id in 0..n {
             offsets.push(data.len() as u32);
-            if tk.is_special(id as u32) {
-                special_bits[id / 64] |= 1u64 << (id % 64);
-            } else {
-                data.extend_from_slice(&tk.decode_bytes(id as u32));
+            let word = id / 64;
+            let bit = 1u64 << (id % 64);
+            match get_bytes(id) {
+                None => {
+                    special_bits[word] |= bit;
+                }
+                Some(bytes) => {
+                    if !bytes.is_empty() {
+                        if bytes.iter().all(|&b| is_json_ws(b)) {
+                            json_ws_bits[word] |= bit;
+                        }
+                        let mut ss = StrSubState::new();
+                        let mut all_continue = true;
+                        let mut invalid_before_close = false;
+                        for &b in &bytes {
+                            match ss.step(b, u32::MAX) {
+                                StrStep::Continue => {}
+                                StrStep::Closed => {
+                                    all_continue = false;
+                                    break;
+                                }
+                                StrStep::Invalid => {
+                                    all_continue = false;
+                                    invalid_before_close = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_continue {
+                            str_interior_bits[word] |= bit;
+                        } else if invalid_before_close {
+                            str_invalid_fresh_bits[word] |= bit;
+                        }
+                    }
+                    data.extend_from_slice(&bytes);
+                }
             }
         }
         offsets.push(data.len() as u32);
@@ -83,8 +144,19 @@ impl VocabBytes {
             data,
             offsets,
             special_bits,
+            json_ws_bits,
+            str_interior_bits,
+            str_invalid_fresh_bits,
             vocab_len: n,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_entries(entries: &[Option<&[u8]>]) -> Self {
+        let total_bytes: usize = entries.iter().filter_map(|e| e.map(|b| b.len())).sum();
+        Self::build_from_iter(entries.len(), total_bytes, |id| {
+            entries[id].map(|b| b.to_vec())
+        })
     }
 
     #[inline]
@@ -94,6 +166,32 @@ impl VocabBytes {
             return true;
         }
         (self.special_bits[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    #[inline]
+    fn bit_set(bits: &[u64], id: u32, vocab_len: usize) -> bool {
+        let idx = id as usize;
+        idx < vocab_len && (bits[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    /// True iff `id` is a non-special, non-empty token consisting solely of JSON whitespace.
+    #[inline]
+    pub fn is_json_ws_token(&self, id: u32) -> bool {
+        Self::bit_set(&self.json_ws_bits, id, self.vocab_len)
+    }
+
+    /// True iff `id` is a non-special, non-empty token that stays inside a free JSON string
+    /// (never closing or erroring) when started at a clean byte/escape boundary.
+    #[inline]
+    pub fn is_str_interior(&self, id: u32) -> bool {
+        Self::bit_set(&self.str_interior_bits, id, self.vocab_len)
+    }
+
+    /// True iff `id` is a non-special, non-empty token that always fails free-string validation
+    /// before closing when started at a clean byte/escape boundary.
+    #[inline]
+    pub fn is_str_invalid_fresh(&self, id: u32) -> bool {
+        Self::bit_set(&self.str_invalid_fresh_bits, id, self.vocab_len)
     }
 
     /// Non-special vocabulary token bytes, or `None` for special / out-of-range IDs.
@@ -1486,8 +1584,145 @@ impl ToolCallGrammar {
     }
 
     /// Whether `token_id` is syntactically/structurally valid at the current position.
+    ///
+    /// Uses precomputed `VocabBytes` class bitsets and first-byte pre-filters to resolve
+    /// common accepts and rejects in O(1) without copying `AutoState` (~260 bytes).
     #[inline]
     pub fn allows_token(&self, token_id: u32, vocab: &VocabBytes, end_tok: u32) -> bool {
+        let SpanMode::Json(state) = &self.mode else {
+            return true;
+        };
+        if token_id == end_tok {
+            return state.is_complete();
+        }
+        let Some(bytes) = vocab.non_special_bytes(token_id) else {
+            return false;
+        };
+        if bytes.is_empty() {
+            return false;
+        }
+        let arena = self.active_arena();
+        let b0 = bytes[0];
+        match state.phase {
+            Phase::Complete => {
+                return vocab.is_json_ws_token(token_id)
+                    && (state.ws_run as usize) + bytes.len() <= (self.limits.max_ws_run as usize);
+            }
+            Phase::InString(StrMode::Free) | Phase::InKey(KeyMode::Free { .. }) => {
+                if state.str_sub.utf8_need == 0 && state.str_sub.esc == EscState::None {
+                    if vocab.is_str_interior(token_id)
+                        && u64::from(state.str_sub.byte_len) + bytes.len() as u64
+                            <= u64::from(self.limits.max_string_bytes)
+                    {
+                        return true;
+                    }
+                    if vocab.is_str_invalid_fresh(token_id) {
+                        return false;
+                    }
+                }
+            }
+            Phase::BeforeRoot => {
+                if !is_json_ws(b0) && b0 != b'{' {
+                    return false;
+                }
+            }
+            Phase::ObjExpectKeyOrEnd => {
+                if !is_json_ws(b0) && b0 != b'}' && b0 != b'"' {
+                    return false;
+                }
+            }
+            Phase::ObjExpectKey => {
+                if !is_json_ws(b0) && b0 != b'"' {
+                    return false;
+                }
+            }
+            Phase::ObjExpectColon(_) => {
+                if !is_json_ws(b0) && b0 != b':' {
+                    return false;
+                }
+            }
+            Phase::AfterValue => {
+                if !is_json_ws(b0) && !matches!(b0, b',' | b'}' | b']') {
+                    return false;
+                }
+            }
+            Phase::ExpectValue(_) | Phase::ArrExpectVal => {
+                if !is_json_ws(b0)
+                    && !matches!(b0, b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
+                {
+                    return false;
+                }
+            }
+            Phase::ArrExpectValOrEnd => {
+                if !is_json_ws(b0)
+                    && !matches!(
+                        b0,
+                        b']' | b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n'
+                    )
+                {
+                    return false;
+                }
+            }
+            Phase::InLit { target, pos, .. } => {
+                if b0 != target[pos as usize] {
+                    return false;
+                }
+            }
+            Phase::InString(StrMode::Fixed { fixed_str, pos }) => {
+                let target = &arena.fixed_strings[fixed_str as usize];
+                let expected = if (pos as usize) == target.len() {
+                    b'"'
+                } else {
+                    target[pos as usize]
+                };
+                if b0 != expected {
+                    return false;
+                }
+            }
+            Phase::InNumber { stage, int_only } => {
+                let mut probe = stage;
+                if !probe.step_digit_or_part(b0, int_only)
+                    && !(stage.is_complete()
+                        && (is_json_ws(b0) || matches!(b0, b',' | b'}' | b']')))
+                {
+                    return false;
+                }
+            }
+            Phase::InKey(KeyMode::Restricted {
+                schema_idx,
+                cand_mask,
+                pos,
+            }) => {
+                if b0 != b'"' {
+                    let schema = &arena.schemas[schema_idx as usize];
+                    let pos_usize = pos as usize;
+                    let mut m = cand_mask;
+                    let mut any = false;
+                    while m != 0 {
+                        let j = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        if schema.props[j].escaped.get(pos_usize) == Some(&b0) {
+                            any = true;
+                            break;
+                        }
+                    }
+                    if !any {
+                        return false;
+                    }
+                }
+            }
+        }
+        let mut next = *state;
+        for &b in bytes {
+            if !next.step_byte(b, arena, self.limits) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn allows_token_ref(&self, token_id: u32, vocab: &VocabBytes, end_tok: u32) -> bool {
         let SpanMode::Json(state) = &self.mode else {
             return true;
         };
@@ -1909,5 +2144,258 @@ mod tests {
         assert!(!accepts_full(&ng, r#"{"n":-0,"x":1}"#), "integer fields disallow -0 (parsed as float -0.0 by serde_json)");
         assert!(!accepts_full(&ng, r#"{"n":-0.0,"x":1}"#), "integer must still reject fraction after -0");
         assert!(!accepts_full(&ng, r#"{"n":-01,"x":1}"#), "integer must still reject leading zero -01");
+    }
+
+    #[test]
+    fn vocab_bitsets_and_fast_path_match_reference_across_all_phases() {
+        const END_TOK: u32 = 0;
+        const MSG_MODEL: u32 = 1;
+        const C_TOOL: u32 = 2;
+        const C_TEXT: u32 = 3;
+        const C_THINK: u32 = 4;
+        const END_SAMP: u32 = 5;
+        const EOS: u32 = 6;
+
+        let entries: Vec<Option<&[u8]>> = vec![
+            None,                             // 0: END_TOK
+            None,                             // 1: MSG_MODEL
+            None,                             // 2: C_TOOL
+            None,                             // 3: C_TEXT
+            None,                             // 4: C_THINK
+            None,                             // 5: END_SAMP
+            None,                             // 6: EOS
+            Some(b""),                        // 7: empty non-special
+            Some(b" "),                       // 8: single ws
+            Some(b"  \t\r\n"),                // 9: multi ws (5 bytes > adversarial max_ws_run=4)
+            Some(b"  \n"),                    // 10: multi ws (3 bytes)
+            Some(b"{"),                       // 11
+            Some(b"}"),                       // 12
+            Some(b"["),                       // 13
+            Some(b"]"),                       // 14
+            Some(b":"),                       // 15
+            Some(b","),                       // 16
+            Some(b"\""),                      // 17
+            Some(b"hello"),                   // 18: plain ascii string interior
+            Some(b"a\"b"),                    // 19: closes string then extra byte
+            Some(b"ok\"}"),                   // 20: closes string then }
+            Some(b"ok\","),                   // 21: closes string then ,
+            Some(b"ok\":"),                   // 22: closes key then :
+            Some(b"\\n"),                     // 23: valid escape
+            Some(b"\\\""),                    // 24: valid escaped quote
+            Some(b"\\"),                      // 25: trailing backslash (stays in Backslash)
+            Some(b"\\x"),                     // 26: invalid escape
+            Some(b"\\u"),                     // 27: incomplete unicode escape
+            Some(b"\\u0041"),                 // 28: valid unicode escape
+            Some(b"\\uD83D"),                 // 29: high surrogate waiting for low
+            Some(b"\\uD83D\\uDE80"),          // 30: valid surrogate pair
+            Some(b"\\uDC00"),                 // 31: lone low surrogate (invalid)
+            Some(b"\\uD83D\\u0041"),          // 32: high surrogate followed by non-low (invalid)
+            Some(b"\x00"),                    // 33: NUL control byte (invalid in string)
+            Some(b"abc\x1fdef"),              // 34: control byte mid-token (invalid in string)
+            Some(b"\"\x00"),                  // 35: closes string BEFORE control byte!
+            Some("é".as_bytes()),             // 36: valid 2-byte UTF-8
+            Some("🚀".as_bytes()),            // 37: valid 4-byte UTF-8
+            Some(&[0xC3]),                    // 38: partial 2-byte UTF-8 lead
+            Some(&[0xA9]),                    // 39: lone UTF-8 continuation
+            Some(&[0xC0, 0xAF]),              // 40: overlong UTF-8
+            Some(&[0xED, 0xA0, 0x80]),        // 41: UTF-8 surrogate (invalid)
+            Some(&[0xF4, 0x90, 0x80, 0x80]),  // 42: > U+10FFFF (invalid)
+            Some(b"0"),                       // 43
+            Some(b"1"),                       // 44
+            Some(b"-"),                       // 45
+            Some(b"-0"),                      // 46
+            Some(b"-42"),                     // 47
+            Some(b".5"),                      // 48
+            Some(b"e+10"),                    // 49
+            Some(b"true"),                    // 50
+            Some(b"tr"),                      // 51
+            Some(b"ue"),                      // 52
+            Some(b"false"),                   // 53
+            Some(b"null"),                    // 54
+            Some(b"name"),                    // 55
+            Some(b"args"),                    // 56
+            Some(b"query"),                   // 57
+            Some(b"n"),                       // 58
+            Some(b"x"),                       // 59
+            Some(b"arr"),                     // 60
+            Some(b"flag"),                    // 61
+            Some(b"extra"),                   // 62
+            Some(b"my_tool"),                 // 63
+            Some(b"my_"),                     // 64
+            Some(b"tool"),                    // 65
+            Some(b"\"name\":\"my_tool\""),    // 66
+            Some(b"{\"name\":\"my_tool\","),  // 67
+            Some(b"  }"),                     // 68
+            Some(b"  ]"),                     // 69
+            Some(b"123}"),                    // 70
+            Some(b"123,"),                    // 71
+            Some(b"123 "),                    // 72
+            Some(b"123abc"),                  // 73
+            Some(b"\"key\":1"),               // 74
+            Some(b"0041"),                    // 75
+            Some(b"\\uDE80"),                 // 76
+        ];
+        let vocab = VocabBytes::from_test_entries(&entries);
+
+        // Sanity-check bitset classifications directly.
+        assert!(!vocab.is_json_ws_token(0));
+        assert!(!vocab.is_json_ws_token(7));
+        assert!(vocab.is_json_ws_token(8));
+        assert!(vocab.is_json_ws_token(9));
+        assert!(vocab.is_json_ws_token(10));
+        assert!(!vocab.is_json_ws_token(68));
+
+        assert!(vocab.is_str_interior(18));
+        assert!(vocab.is_str_interior(23));
+        assert!(vocab.is_str_interior(25));
+        assert!(vocab.is_str_interior(29));
+        assert!(vocab.is_str_interior(30));
+        assert!(vocab.is_str_interior(36));
+        assert!(vocab.is_str_interior(37));
+        assert!(vocab.is_str_interior(38));
+        assert!(!vocab.is_str_interior(17));
+        assert!(!vocab.is_str_interior(19));
+        assert!(!vocab.is_str_interior(26));
+        assert!(!vocab.is_str_interior(35));
+
+        assert!(vocab.is_str_invalid_fresh(26));
+        assert!(vocab.is_str_invalid_fresh(31));
+        assert!(vocab.is_str_invalid_fresh(32));
+        assert!(vocab.is_str_invalid_fresh(33));
+        assert!(vocab.is_str_invalid_fresh(34));
+        assert!(vocab.is_str_invalid_fresh(39));
+        assert!(vocab.is_str_invalid_fresh(40));
+        assert!(vocab.is_str_invalid_fresh(41));
+        assert!(vocab.is_str_invalid_fresh(42));
+        // Token 35 starts with `"` (closes the string before `\x00`) so it MUST NOT be flagged invalid_fresh.
+        assert!(!vocab.is_str_invalid_fresh(35));
+
+        let req = serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "my_tool",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string" },
+                            "n": { "type": "integer" },
+                            "x": { "type": "number" },
+                            "arr": { "type": "array" },
+                            "flag": { "type": "boolean" },
+                            "extra": { "type": "object", "additionalProperties": true }
+                        },
+                        "required": ["query", "n"]
+                    }
+                }
+            }]
+        });
+        let catalog = ToolCatalog::from_request(&req).expect("tool catalog");
+        let check_all = |g: &ToolCallGrammar, label: &str| {
+            for id in 0..=(entries.len() as u32 + 2) {
+                let got = g.allows_token(id, &vocab, END_TOK);
+                let exp = g.allows_token_ref(id, &vocab, END_TOK);
+                assert_eq!(got, exp, "mismatch at state {label:?} for token id={id}");
+            }
+        };
+
+        let limits = GrammarLimits {
+            max_depth: 6,
+            max_container_items: 8,
+            max_string_bytes: 8,
+            max_ws_run: 4,
+        };
+
+        // 1. Idle and Header modes.
+        let mut g = ToolCallGrammar::new(Arc::clone(&catalog)).with_limits(limits);
+        check_all(&g, "idle");
+        g.observe_token(MSG_MODEL, &vocab, MSG_MODEL, C_THINK, C_TEXT, C_TOOL, END_TOK, END_SAMP, EOS);
+        check_all(&g, "header_empty");
+        g.observe_token(63, &vocab, MSG_MODEL, C_THINK, C_TEXT, C_TOOL, END_TOK, END_SAMP, EOS);
+        check_all(&g, "header_named");
+
+        // Enter Json mode via C_TOOL and walk prefixes covering every Phase & boundary.
+        let prefixes: &[(&str, &[u8])] = &[
+            ("before_root", b""),
+            ("before_root_ws", b"   "),
+            ("before_root_ws_full", b"    "),
+            ("obj_expect_key_or_end", b"{"),
+            ("in_key_restricted_0", b"{\""),
+            ("in_key_restricted_1", b"{\"na"),
+            ("in_key_restricted_full", b"{\"name"),
+            ("obj_expect_colon", b"{\"name\""),
+            ("expect_value_fixed_str", b"{\"name\":"),
+            ("in_str_fixed_0", b"{\"name\":\""),
+            ("in_str_fixed_mid", b"{\"name\":\"my_"),
+            ("in_str_fixed_end", b"{\"name\":\"my_tool"),
+            ("after_value_obj", b"{\"name\":\"my_tool\""),
+            ("obj_expect_key", b"{\"name\":\"my_tool\","),
+            ("args_obj", b"{\"name\":\"my_tool\",\"args\":{"),
+            ("in_str_free_fresh", b"{\"name\":\"my_tool\",\"args\":{\"query\":\""),
+            ("in_str_free_near_limit_7", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"1234567"),
+            ("in_str_free_at_limit_8", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"12345678"),
+            ("in_str_free_backslash", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\\"),
+            ("in_str_free_hex", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"\\u00"),
+            ("in_str_free_high_surrogate", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"\\uD83D"),
+            ("in_str_free_partial_utf8", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"\xC3"),
+            ("in_num_int_expect", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":"),
+            ("in_num_int_sign", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":-"),
+            ("in_num_int_zero", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":0"),
+            ("in_num_int_digits", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":12"),
+            ("in_num_float_sign", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"x\":-"),
+            ("in_num_float_zero", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"x\":0"),
+            ("in_num_float_dot", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"x\":0."),
+            ("in_num_float_frac", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"x\":0.5"),
+            ("in_num_float_exp_e", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"x\":1e"),
+            ("in_num_float_exp_sign", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"x\":1e+"),
+            ("in_num_float_exp_dig", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"x\":1e+2"),
+            ("arr_expect_val_or_end", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"arr\":["),
+            ("arr_after_val", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"arr\":[1"),
+            ("arr_expect_val", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"arr\":[1,"),
+            ("in_lit_true", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"flag\":tr"),
+            ("in_lit_false", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"flag\":fa"),
+            ("in_lit_null", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"arr\":[nu"),
+            ("in_key_free_fresh", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"extra\":{\""),
+            ("in_key_free_near_limit", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"extra\":{\"1234567"),
+            ("in_key_free_backslash", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1,\"extra\":{\"a\\"),
+            ("complete_ws_0", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1}}"),
+            ("complete_ws_2", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1}}  "),
+            ("complete_ws_4", b"{\"name\":\"my_tool\",\"args\":{\"query\":\"a\",\"n\":1}}    "),
+        ];
+
+        for &(label, prefix) in prefixes {
+            let mut st = ToolCallGrammar::new(Arc::clone(&catalog)).with_limits(limits);
+            st.observe_token(MSG_MODEL, &vocab, MSG_MODEL, C_THINK, C_TEXT, C_TOOL, END_TOK, END_SAMP, EOS);
+            st.observe_token(63, &vocab, MSG_MODEL, C_THINK, C_TEXT, C_TOOL, END_TOK, END_SAMP, EOS);
+            st.observe_token(C_TOOL, &vocab, MSG_MODEL, C_THINK, C_TEXT, C_TOOL, END_TOK, END_SAMP, EOS);
+            if let SpanMode::Json(ref mut auto) = st.mode {
+                let arena = &catalog.arena;
+                for &b in prefix {
+                    assert!(
+                        auto.step_byte(b, arena, limits),
+                        "prefix {label:?} failed at byte {b:#x}"
+                    );
+                }
+            } else {
+                panic!("expected Json mode for {label}");
+            }
+            check_all(&st, label);
+        }
+
+        // Verify the subtle byte_len == max_string_bytes - 1 boundary directly:
+        // `\n` (token 23, 2 bytes) and `é` (token 36, 2 bytes) start at byte_len=7 < 8 and
+        // continue via escape/utf8 continuation without hitting the EscState::None check.
+        let mut edge = ToolCallGrammar::new(Arc::clone(&catalog)).with_limits(limits);
+        edge.observe_token(MSG_MODEL, &vocab, MSG_MODEL, C_THINK, C_TEXT, C_TOOL, END_TOK, END_SAMP, EOS);
+        edge.observe_token(63, &vocab, MSG_MODEL, C_THINK, C_TEXT, C_TOOL, END_TOK, END_SAMP, EOS);
+        edge.observe_token(C_TOOL, &vocab, MSG_MODEL, C_THINK, C_TEXT, C_TOOL, END_TOK, END_SAMP, EOS);
+        if let SpanMode::Json(ref mut auto) = edge.mode {
+            for &b in b"{\"name\":\"my_tool\",\"args\":{\"query\":\"1234567" {
+                assert!(auto.step_byte(b, &catalog.arena, limits));
+            }
+        }
+        assert!(edge.allows_token(23, &vocab, END_TOK));
+        assert!(edge.allows_token(36, &vocab, END_TOK));
+        assert!(!edge.allows_token(18, &vocab, END_TOK));
     }
 }
