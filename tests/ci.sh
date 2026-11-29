@@ -134,6 +134,9 @@ fi
 verdict "spans sabotage" 1 '^SPANS NOT INVARIANT$' env INK_SPANS_SABOTAGE=1 INK_LANES=2 "$B" spans --ref ref/long.tokens -c 4096
 verdict crosspath 0 '^crosspath exact:' "$B" crosspath --ref ref/long.tokens -c 4096
 verdict "crosspath sabotage" 1 '^CROSSPATH MISMATCH$' env INK_CROSSPATH_SABOTAGE=1 "$B" crosspath --ref ref/long.tokens -c 4096
+verdict "crosspath kv4" 0 '^crosspath exact:' "$B" crosspath --kv4 --ref ref/long.tokens -c 4096
+verdict "crosspath kv4 sparse" 0 '^crosspath exact:' "$B" crosspath --kv4 --sparse-topk 128 --sparse-anchors 16 --sparse-min-ctx 65536 --ref ref/long.tokens -c 4096
+verdict "crosspath kv4 sparse active" 1 '^CROSSPATH MISMATCH$' env INK_COMPARE_ENDS=65,257,1025,2049 "$B" crosspath --kv4 --sparse-topk 2 --sparse-anchors 2 --sparse-min-ctx 0 --ref ref/long.tokens -c 4096
 verdict dbatch 0 '^dbatch exact' env INK_LANES=1,8,33,64,65 INK_DECODE=8 "$B" dbatch --ref ref/long.tokens -c 4096
 verdict "dbatch sabotage" 1 '^DBATCH NOT EXACT$' env INK_DBATCH_SABOTAGE=1 INK_LANES=2 INK_PF=128 INK_DECODE=2 "$B" dbatch --ref ref/long.tokens -c 4096
 verdict blockedinv 0 '^blockedinv exact' "$B" blockedinv --ref ref/long.tokens -c 4160
