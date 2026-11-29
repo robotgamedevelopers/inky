@@ -2411,6 +2411,9 @@ kernel void k_attn_h_blk(device const uchar * PB [[buffer(1)]], device float * A
 // Layer 2 decode (`k_attn_tc_dec`), Layer 3 solo decode (`k_attn_tc_dec_solo`), Layer 3 grouped decode
 // (`k_attn_tc_grp_dec`), and sparse decode (`k_attn_tc_sparse_dec`) keeps `crosspath` (FP16 and KV4),
 // `binv`, and `blockedinv` 0-ULP bit-exact.
+//
+// Softmax weights P stay in float through the `P x V` matmul2d (`float P x half V`, nq- and slot-invariant on M5)
+// in every kernel below (`sp_h` is a float tile despite its name), so `l` and `O` sum the same unrounded weights.
 
 #define TC_ATT_ROWS 16u
 #define TC_ATT_AK   32u
@@ -2529,7 +2532,7 @@ kernel void k_attn_tc_fixed_blk(
     threadgroup float ss[3][TC_ATT_ROWS * TC_ATT_AK];
     threadgroup float * ss_sg = ss[sg];
 #endif
-    threadgroup half sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
+    threadgroup float sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
     threadgroup float m_row[3][TC_ATT_ROWS];
     threadgroup float l_row[3][TC_ATT_ROWS];
     threadgroup float alpha_row[3][TC_ATT_ROWS];
@@ -2540,14 +2543,14 @@ kernel void k_attn_tc_fixed_blk(
         alpha_row[sg][lane] = 0.0f;
     }
     if (nr < TC_ATT_ROWS) {
-        for (uint r = nr; r < TC_ATT_ROWS; ++r) sp_h[sg][r * TC_ATT_AK + lane] = half(0.0h);
+        for (uint r = nr; r < TC_ATT_ROWS; ++r) sp_h[sg][r * TC_ATT_AK + lane] = 0.0f;
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     auto tQ = tensor((device half *) (A + p.q_off) + ulong(row0) * (NH * HD) + h * HD,
                      dextents<int32_t, 2>(HD, (int) nr), array<int, 2>({1, NH * HD}));
     auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss_sg, dextents<int32_t, 2>(TC_ATT_AK, TC_ATT_ROWS));
-    auto tP = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, (int) nr), array<int, 2>({1, TC_ATT_AK}));
+    auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, (int) nr), array<int, 2>({1, TC_ATT_AK}));
 
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
         TC_ATT_ROWS, TC_ATT_AK, HD, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
@@ -2619,9 +2622,9 @@ kernel void k_attn_tc_fixed_blk(
             const float m_old = m_row[sg][r];
             const float m_new = max(m_old, simd_max(sc));
             const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
-            const half w_h = (m_new == -INFINITY || !valid) ? half(0.0h) : half(exp(sc - m_new + 8.0f));
-            sp_h[sg][r * TC_ATT_AK + lane] = w_h;
-            const float w_sum = simd_sum(float(w_h));
+            const float w_p = (m_new == -INFINITY || !valid) ? 0.0f : exp(sc - m_new + 8.0f);
+            sp_h[sg][r * TC_ATT_AK + lane] = w_p;
+            const float w_sum = simd_sum(w_p);
             if (lane == 0u) {
                 m_row[sg][r] = m_new;
                 l_row[sg][r] = l_row[sg][r] * alpha + w_sum;
@@ -2772,7 +2775,7 @@ kernel void k_attn_tc_fixed_b(
     threadgroup float ss[3][TC_ATT_ROWS * TC_ATT_AK];
     threadgroup float * ss_sg = ss[sg];
 #endif
-    threadgroup half sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
+    threadgroup float sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
     threadgroup float m_row[3][TC_ATT_ROWS];
     threadgroup float l_row[3][TC_ATT_ROWS];
     threadgroup float alpha_row[3][TC_ATT_ROWS];
@@ -2783,14 +2786,14 @@ kernel void k_attn_tc_fixed_b(
         alpha_row[sg][lane] = 0.0f;
     }
     if (nr < TC_ATT_ROWS) {
-        for (uint r = nr; r < TC_ATT_ROWS; ++r) sp_h[sg][r * TC_ATT_AK + lane] = half(0.0h);
+        for (uint r = nr; r < TC_ATT_ROWS; ++r) sp_h[sg][r * TC_ATT_AK + lane] = 0.0f;
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     auto tQ = tensor((device half *) (A + p.q_off) + ulong(row0) * (NH * HD) + h * HD,
                      dextents<int32_t, 2>(HD, (int) nr), array<int, 2>({1, NH * HD}));
     auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss_sg, dextents<int32_t, 2>(TC_ATT_AK, TC_ATT_ROWS));
-    auto tP = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, (int) nr), array<int, 2>({1, TC_ATT_AK}));
+    auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, (int) nr), array<int, 2>({1, TC_ATT_AK}));
 
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
         TC_ATT_ROWS, TC_ATT_AK, HD, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
@@ -2863,9 +2866,9 @@ kernel void k_attn_tc_fixed_b(
             const float m_old = m_row[sg][r];
             const float m_new = max(m_old, simd_max(sc));
             const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
-            const half w_h = (m_new == -INFINITY || !valid) ? half(0.0h) : half(exp(sc - m_new + 8.0f));
-            sp_h[sg][r * TC_ATT_AK + lane] = w_h;
-            const float w_sum = simd_sum(float(w_h));
+            const float w_p = (m_new == -INFINITY || !valid) ? 0.0f : exp(sc - m_new + 8.0f);
+            sp_h[sg][r * TC_ATT_AK + lane] = w_p;
+            const float w_sum = simd_sum(w_p);
             if (lane == 0u) {
                 m_row[sg][r] = m_new;
                 l_row[sg][r] = l_row[sg][r] * alpha + w_sum;
@@ -2952,7 +2955,7 @@ kernel void k_attn_tc_dec(
     threadgroup half4  cur_k4[HD / 4];
     threadgroup half4  cur_v4[HD / 4];
     threadgroup TcKvScore u_ks;
-    threadgroup half   sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
+    threadgroup float sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
     threadgroup float  m_row[3];
     threadgroup float  l_row[3];
     threadgroup float  alpha_row[3];
@@ -3064,7 +3067,7 @@ kernel void k_attn_tc_dec(
             alpha_row[sg] = 0.0f;
         }
         for (uint r = 1u; r < TC_ATT_ROWS; ++r) {
-            sp_h[sg][r * TC_ATT_AK + lane] = half(0.0h);
+            sp_h[sg][r * TC_ATT_AK + lane] = 0.0f;
             q_sh4[sg][r * (HD / 4) + lane] = half4(0.0h);
         }
     }
@@ -3074,7 +3077,7 @@ kernel void k_attn_tc_dec(
     const uint sg_clamped = min(uint(sg), 2u);
     auto tQ = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>((threadgroup half *) q_sh4[sg_clamped], dextents<int32_t, 2>(HD, 1), array<int, 2>({1, HD}));
     auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(u_ks.ss[sg_clamped], dextents<int32_t, 2>(TC_ATT_AK, TC_ATT_ROWS));
-    auto tP = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sp_h[sg_clamped], dextents<int32_t, 2>(TC_ATT_AK, 1), array<int, 2>({1, TC_ATT_AK}));
+    auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sp_h[sg_clamped], dextents<int32_t, 2>(TC_ATT_AK, 1), array<int, 2>({1, TC_ATT_AK}));
     auto tKV0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(kv_sh, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
 
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
@@ -3140,9 +3143,9 @@ kernel void k_attn_tc_dec(
             const float m_old = m_row[sg];
             const float m_new = max(m_old, simd_max(sc));
             const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
-            const half w_h = (m_new == -INFINITY || !valid) ? half(0.0h) : half(exp(sc - m_new + 8.0f));
-            sp_h[sg][lane] = w_h;
-            const float w_sum = simd_sum(float(w_h));
+            const float w_p = (m_new == -INFINITY || !valid) ? 0.0f : exp(sc - m_new + 8.0f);
+            sp_h[sg][lane] = w_p;
+            const float w_sum = simd_sum(w_p);
             if (lane == 0u) {
                 m_row[sg] = m_new;
                 l_row[sg] = l_row[sg] * alpha + w_sum;
@@ -3259,7 +3262,7 @@ kernel void k_attn_tc_dec_solo(
 
     threadgroup TcKvScore u_ks;
     threadgroup half * kv_sh = (threadgroup half *) u_ks.kv4;
-    threadgroup half sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
+    threadgroup float sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
     threadgroup float m_row[3];
     threadgroup float l_row[3];
     threadgroup float alpha_row[3];
@@ -3269,12 +3272,12 @@ kernel void k_attn_tc_dec_solo(
         l_row[sg] = 0.0f;
         alpha_row[sg] = 0.0f;
     }
-    for (uint r = 1u; r < TC_ATT_ROWS; ++r) sp_h[sg][r * TC_ATT_AK + lane] = half(0.0h);
+    for (uint r = 1u; r < TC_ATT_ROWS; ++r) sp_h[sg][r * TC_ATT_AK + lane] = 0.0f;
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     auto tQ = tensor((device half *) (A + a.qp_off) + (si0 * NH + h) * HD, dextents<int32_t, 2>(HD, 1), array<int, 2>({1, NH * HD}));
     auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(u_ks.ss[sg], dextents<int32_t, 2>(TC_ATT_AK, TC_ATT_ROWS));
-    auto tP = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, 1), array<int, 2>({1, TC_ATT_AK}));
+    auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, 1), array<int, 2>({1, TC_ATT_AK}));
 
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
         TC_ATT_ROWS, TC_ATT_AK, HD, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
@@ -3370,9 +3373,9 @@ kernel void k_attn_tc_dec_solo(
         const float m_old = m_row[sg];
         const float m_new = max(m_old, simd_max(sc));
         const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
-        const half w_h = (m_new == -INFINITY || !valid) ? half(0.0h) : half(exp(sc - m_new + 8.0f));
-        sp_h[sg][lane] = w_h;
-        const float w_sum = simd_sum(float(w_h));
+        const float w_p = (m_new == -INFINITY || !valid) ? 0.0f : exp(sc - m_new + 8.0f);
+        sp_h[sg][lane] = w_p;
+        const float w_sum = simd_sum(w_p);
         if (lane == 0u) {
             m_row[sg] = m_new;
             l_row[sg] = l_row[sg] * alpha + w_sum;
@@ -3515,7 +3518,7 @@ kernel void k_attn_tc_grp_dec(
     threadgroup float ss[3][TC_ATT_ROWS * TC_ATT_AK];
     threadgroup float * ss_sg = ss[sg];
 #endif
-    threadgroup half sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
+    threadgroup float sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
     threadgroup float m_row[3][TC_ATT_ROWS];
     threadgroup float l_row[3][TC_ATT_ROWS];
     threadgroup float alpha_row[3][TC_ATT_ROWS];
@@ -3553,14 +3556,14 @@ kernel void k_attn_tc_grp_dec(
         alpha_row[sg][lane] = 0.0f;
     }
     for (uint r = m; r < TC_ATT_ROWS; ++r) {
-        sp_h[sg][r * TC_ATT_AK + lane] = half(0.0h);
+        sp_h[sg][r * TC_ATT_AK + lane] = 0.0f;
         q_sh4[sg][r * (HD / 4) + lane] = half4(0.0h);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     auto tQ = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>((threadgroup half *) q_sh4[sg], dextents<int32_t, 2>(HD, (int) m), array<int, 2>({1, HD}));
     auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss_sg, dextents<int32_t, 2>(TC_ATT_AK, TC_ATT_ROWS));
-    auto tP = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, (int) m), array<int, 2>({1, TC_ATT_AK}));
+    auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, (int) m), array<int, 2>({1, TC_ATT_AK}));
 
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
         TC_ATT_ROWS, TC_ATT_AK, HD, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
@@ -3626,9 +3629,9 @@ kernel void k_attn_tc_grp_dec(
             const float m_old = m_row[sg][r];
             const float m_new = max(m_old, simd_max(sc));
             const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
-            const half w_h = (m_new == -INFINITY || !valid) ? half(0.0h) : half(exp(sc - m_new + 8.0f));
-            sp_h[sg][r * TC_ATT_AK + lane] = w_h;
-            const float w_sum = simd_sum(float(w_h));
+            const float w_p = (m_new == -INFINITY || !valid) ? 0.0f : exp(sc - m_new + 8.0f);
+            sp_h[sg][r * TC_ATT_AK + lane] = w_p;
+            const float w_sum = simd_sum(w_p);
             if (lane == 0u) {
                 m_row[sg][r] = m_new;
                 l_row[sg][r] = l_row[sg][r] * alpha + w_sum;
@@ -3735,7 +3738,7 @@ kernel void k_attn_tc_sparse_dec(
 
     threadgroup TcKvScore u_ks;
     threadgroup half * kv_sh = (threadgroup half *) u_ks.kv4;
-    threadgroup half sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
+    threadgroup float sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
     threadgroup float m_row[3];
     threadgroup float l_row[3];
     threadgroup float alpha_row[3];
@@ -3747,7 +3750,7 @@ kernel void k_attn_tc_sparse_dec(
         l_row[sg] = 0.0f;
         alpha_row[sg] = 0.0f;
     }
-    for (uint r = 1u; r < TC_ATT_ROWS; ++r) sp_h[sg][r * TC_ATT_AK + lane] = half(0.0h);
+    for (uint r = 1u; r < TC_ATT_ROWS; ++r) sp_h[sg][r * TC_ATT_AK + lane] = 0.0f;
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     device const uint * sel_blks = SPARSE_BUF + a.sel_u32_base
@@ -3770,7 +3773,7 @@ kernel void k_attn_tc_sparse_dec(
 
     auto tQ = tensor((device half *) (A + task.qp_off) + h * HD, dextents<int32_t, 2>(HD, 1), array<int, 2>({1, NH * HD}));
     auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(u_ks.ss[sg], dextents<int32_t, 2>(TC_ATT_AK, TC_ATT_ROWS));
-    auto tP = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, 1), array<int, 2>({1, TC_ATT_AK}));
+    auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, 1), array<int, 2>({1, TC_ATT_AK}));
     auto tKV0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(kv_sh, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
 
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
@@ -3842,9 +3845,9 @@ kernel void k_attn_tc_sparse_dec(
             const float m_old = m_row[sg];
             const float m_new = max(m_old, simd_max(sc));
             const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
-            const half w_h = (m_new == -INFINITY || !valid) ? half(0.0h) : half(exp(sc - m_new + 8.0f));
-            sp_h[sg][lane] = w_h;
-            const float w_sum = simd_sum(float(w_h));
+            const float w_p = (m_new == -INFINITY || !valid) ? 0.0f : exp(sc - m_new + 8.0f);
+            sp_h[sg][lane] = w_p;
+            const float w_sum = simd_sum(w_p);
             if (lane == 0u) {
                 m_row[sg] = m_new;
                 l_row[sg] = l_row[sg] * alpha + w_sum;
