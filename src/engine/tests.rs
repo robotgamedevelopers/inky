@@ -610,7 +610,12 @@ fn chunk_4096_batch_arena_is_unchanged_for_verify_rows() {
     let bytes = b.end as usize * 4;
     // 1_791_665_152 bytes, plus the 268_432_384-byte prefill split-partials region (`prefill_split_slots`),
     // plus the top-k scratch: 128 rows x (99 chunk partials + 1 merged) x 132 words x 4 bytes.
-    assert_eq!(bytes, 2_060_097_536 + 128 * topk_row_words(N_VOCAB_PAD) * 4);
+    // plus the three decode-only MoE tile lists of the 4-class route (`tl_dec[1..4]`, emma/dec-tile-fill),
+    // each rounded up to 64 words: (MAX_SPANS x TOPK + 1) x 4 and twice (NEXP + 1) x 4 = 4160 + 576 + 576 words.
+    let r64 = |w: usize| w.div_ceil(64) * 64;
+    let tl_dec_bytes = (r64(((MAX_SPANS * TOPK).max(NEXP) + 1) * 4) + 2 * r64((NEXP + 1) * 4)) * 4;
+    assert_eq!(tl_dec_bytes, 21_248);
+    assert_eq!(bytes, 2_060_097_536 + 128 * topk_row_words(N_VOCAB_PAD) * 4 + tl_dec_bytes);
     assert_eq!(topk_row_words(N_VOCAB_PAD), 100 * 132);
     assert!(4 <= b.lg_rows as usize, "k=3 is 4 rows and must fit the existing lg");
     assert!(b.lg_rows as usize * 32 == 4096);
