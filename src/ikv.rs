@@ -1632,6 +1632,19 @@ pub fn pack_path(
     )
 }
 
+/// The engine context `ikv pack` needs for a file of `file_tokens` tokens behind the `sink_tokens`-token sink
+/// prefix: one free position after the last token, plus a block of slack wherever `max_context_limit` leaves
+/// room for it. `Err` carries the largest file, in tokens, that fits below `max_context_limit`.
+#[cfg(any(test, not(standalone_blocks)))]
+fn pack_context_for(sink_tokens: usize, file_tokens: usize, max_context_limit: usize) -> Result<usize, usize> {
+    let max_file_tokens = max_context_limit.saturating_sub(sink_tokens).saturating_sub(1);
+    if file_tokens > max_file_tokens {
+        return Err(max_file_tokens);
+    }
+    let total_len = sink_tokens + file_tokens;
+    Ok(((total_len + BLOCK).div_ceil(BLOCK) * BLOCK).min(max_context_limit))
+}
+
 /// Pack one file or every UTF-8 text file in a directory into HMAC-authenticated `.ikv` cartridge(s)
 /// using the explicit [`KvMode`] (`Fp16` `kvb=2`, `Kv8` `kvb=1`, or `Kv4` `kvb=66`).
 #[cfg(not(standalone_blocks))]
@@ -1720,15 +1733,14 @@ pub fn pack_path_with_mode(
             ));
         }
         let total_len = sink_toks.len() + file_toks.len();
-        let needed_ctx = (total_len + BLOCK).div_ceil(BLOCK) * BLOCK;
-        if needed_ctx > max_context_limit {
-            return Err(format!(
-                "{} ({} tokens + {} prefix) exceeds max context {max_context_limit}",
+        let needed_ctx = pack_context_for(sink_toks.len(), file_toks.len(), max_context_limit).map_err(|max_file| {
+            format!(
+                "{} ({} tokens + {} prefix) exceeds max context {max_context_limit}: at most {max_file} file tokens fit",
                 in_p.display(),
                 file_toks.len(),
                 sink_toks.len()
-            ));
-        }
+            )
+        })?;
         if let Some(explicit_ctx) = ctx_override {
             if total_len >= explicit_ctx {
                 return Err(format!(
@@ -1953,6 +1965,41 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn pack_context_reaches_the_context_limit() {
+        let limit = 2_097_152usize;
+        assert_eq!(MAX_CART_TOKENS, limit as u64);
+        // Below the limit the context is the prefix and the file plus a block of slack, rounded up to a block.
+        assert_eq!(pack_context_for(16, 1, limit), Ok(128));
+        assert_eq!(pack_context_for(16, 100, limit), Ok(192));
+        assert_eq!(pack_context_for(16, 112, limit), Ok(192));
+        assert_eq!(pack_context_for(16, 113, limit), Ok(256));
+        assert_eq!(pack_context_for(16, 262_000, limit), Ok(262_080));
+        assert_eq!(pack_context_for(16, 262_001, limit), Ok(262_144));
+        for sink in [1usize, 16, 63, 64, 65, 200] {
+            // The largest file leaves exactly one free position in a context of `limit` tokens.
+            let max_file = limit - sink - 1;
+            assert_eq!(pack_context_for(sink, max_file, limit), Ok(limit), "sink {sink}");
+            // A prefix and file that end on the last block boundary still take the last block.
+            assert_eq!(pack_context_for(sink, limit - BLOCK - sink, limit), Ok(limit), "sink {sink}");
+            assert_eq!(pack_context_for(sink, limit - BLOCK - sink - 1, limit), Ok(limit), "sink {sink}");
+            assert_eq!(pack_context_for(sink, limit - 2 * BLOCK - sink, limit), Ok(limit - BLOCK), "sink {sink}");
+            // One token more does not fit, and the refusal names the real ceiling.
+            assert_eq!(pack_context_for(sink, max_file + 1, limit), Err(max_file), "sink {sink}");
+            assert_eq!(pack_context_for(sink, limit, limit), Err(max_file), "sink {sink}");
+            assert_eq!(pack_context_for(sink, usize::MAX, limit), Err(max_file), "sink {sink}");
+        }
+        // Every accepted context holds the prefix, the file and one more position, on a block boundary.
+        for (sink, file) in [(16usize, 1usize), (16, 4000), (16, 262_127), (16, 1_048_576), (16, 2_097_135)] {
+            let ctx = pack_context_for(sink, file, limit).unwrap();
+            assert!(ctx > sink + file && ctx <= limit && ctx.is_multiple_of(BLOCK), "{sink} + {file} -> {ctx}");
+        }
+        assert_eq!(pack_context_for(16, 4000, 4096), Ok(4096));
+        assert_eq!(pack_context_for(16, 4079, 4096), Ok(4096));
+        assert_eq!(pack_context_for(16, 4080, 4096), Err(4079));
+        assert_eq!(pack_context_for(16, 1, 16), Err(0));
     }
 
     fn test_hmac_key() -> IkvHmacKey {
