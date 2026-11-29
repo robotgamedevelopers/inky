@@ -367,6 +367,12 @@ pub const KERNELS: &[&str] = &[
     "k_moe_comb_h",
     "k_attn_h",
     "k_attn_h_blk",
+    "k_attn_tc_fixed_blk",
+    "k_attn_tc_fixed_b",
+    "k_attn_tc_dec",
+    "k_attn_tc_dec_solo",
+    "k_attn_tc_grp_dec",
+    "k_attn_tc_sparse_dec",
     "k_kvcopy",
     "k_devcopy",
     "k_zero",
@@ -7673,6 +7679,7 @@ impl Engine {
         let tt = t as u32;
         let es = E as u32;
         let hatt = self.hgemm; // fp16 path: k_attn_h, half q / gate, router on the fp16 FFN input
+        let tc_attn = hatt && !self.kv8 && std::env::var_os("INK_NO_TC_ATTN").is_none();
         let (qgh, rth) = (hatt, hatt);
         // the query side (queries, attention, output projection, FFN) covers rows [ts, t); the key side always all rows
         assert!(ts == 0 || (ctl.is_none() && hatt));
@@ -7884,7 +7891,11 @@ impl Engine {
                     pad0: 0,
                     pad1: 0,
                 };
-                self.go_nb(e, C_ATTN, "k_attn_dec_solo", &ga_solo, (n_solo, NKV, 1), 128);
+                if tc_attn {
+                    self.go_nb(e, C_ATTN, "k_attn_tc_dec_solo", &ga_solo, (n_solo, NKV, 1), 96);
+                } else {
+                    self.go_nb(e, C_ATTN, "k_attn_dec_solo", &ga_solo, (n_solo, NKV, 1), 128);
+                }
             }
             if n_shared > 0 {
                 let ga_shared = AttnGrpDecArgs {
@@ -7901,7 +7912,11 @@ impl Engine {
                     pad0: 0,
                     pad1: 0,
                 };
-                self.go_nb(e, C_ATTN, "k_attn_grp_dec", &ga_shared, (n_shared, NKV, 1), 512);
+                if tc_attn {
+                    self.go_nb(e, C_ATTN, "k_attn_tc_grp_dec", &ga_shared, (n_shared, NKV, 1), 96);
+                } else {
+                    self.go_nb(e, C_ATTN, "k_attn_grp_dec", &ga_shared, (n_shared, NKV, 1), 512);
+                }
             }
             if !l.swa && dm.n_sparse_tasks > 0 {
                 let aa_sp = AttnSparseDecArgs {
@@ -7917,10 +7932,10 @@ impl Engine {
                 self.go_nb(
                     e,
                     C_ATTN,
-                    "k_attn_sparse_dec",
+                    if tc_attn { "k_attn_tc_sparse_dec" } else { "k_attn_sparse_dec" },
                     &aa_sp,
                     (dm.sparse_max_nsplit, NKV, dm.n_sparse_tasks),
-                    128,
+                    if tc_attn { 96 } else { 128 },
                 );
             }
             e.barrier();
@@ -8067,9 +8082,17 @@ impl Engine {
                             pass_sel_stride: pass_sel_stride as u32,
                             pad0: dry_state as u32,
                         };
-                        self.go_nb(e, C_ATTN, "k_attn_sparse_dec", &aa_l2, (sp_plan.nsplit, NKV, 1), 128);
+                        self.go_nb(
+                            e,
+                            C_ATTN,
+                            if tc_attn { "k_attn_tc_sparse_dec" } else { "k_attn_sparse_dec" },
+                            &aa_l2,
+                            (sp_plan.nsplit, NKV, 1),
+                            if tc_attn { 96 } else { 128 },
+                        );
                         sp_plan.nsplit
                     } else {
+                        let dec_k = if tc_attn { "k_attn_tc_dec" } else { "k_attn" };
                         let fp = full_attn_decode_plan(pos, self.max_ctx, self.full_attn_budget());
                         if fp.recent_start > 0 {
                             let (recent_kps, recent_splits, rel_flag) = full_attn_layer2_recent_splits(pos, self.max_ctx, fp);
@@ -8085,7 +8108,7 @@ impl Engine {
                                 pad: 1 | 4 | ((dry_state as u32) << 1) | half_flag | slot_bits,
                                 ..base
                             };
-                            self.go_nb(e, C_ATTN, "k_attn", &a_sink, (1, NKV, 1), 128);
+                            self.go_nb(e, C_ATTN, dec_k, &a_sink, (1, NKV, 1), 128);
                             let a_rec = AttnArgs {
                                 nkeys: (pos + 1 - fp.recent_start) as u32,
                                 first_pos: fp.recent_start as u32,
@@ -8097,7 +8120,7 @@ impl Engine {
                                 pad: 1 | rel_flag | ((dry_state as u32) << 1) | half_flag | slot_bits,
                                 ..base
                             };
-                            self.go_nb(e, C_ATTN, "k_attn", &a_rec, (recent_splits, NKV, 1), 128);
+                            self.go_nb(e, C_ATTN, dec_k, &a_rec, (recent_splits, NKV, 1), 128);
                             total_splits
                         } else {
                             let (first_pos, kps, _sp_lo, nsplit) = decode_split_grid(false, pos, self.max_ctx);
@@ -8111,11 +8134,12 @@ impl Engine {
                                 pad: (self.sep_comb as u32) | ((dry_state as u32) << 1) | half_flag | slot_bits,
                                 ..base
                             };
-                            self.go_nb(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
+                            self.go_nb(e, C_ATTN, dec_k, &aa, (nsplit, NKV, 1), 128);
                             nsplit
                         }
                     }
                 } else {
+                    let dec_k = if tc_attn { "k_attn_tc_dec" } else { "k_attn" };
                     let (first_pos, kps, _sp_lo, nsplit) = decode_split_grid(true, pos, self.max_ctx);
                     let nkeys = pos + 1 - first_pos;
                     let aa = AttnArgs {
@@ -8127,7 +8151,7 @@ impl Engine {
                         pad: (self.sep_comb as u32) | ((dry_state as u32) << 1) | half_flag | slot_bits,
                         ..base
                     };
-                    self.go_nb(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
+                    self.go_nb(e, C_ATTN, dec_k, &aa, (nsplit, NKV, 1), 128);
                     nsplit
                 };
                 assert!(self.sep_comb, "a decode step combines the splits in a separate pass");
@@ -8178,8 +8202,15 @@ impl Engine {
             let (nsplit, batch_rows) = fixed_attn_batch(l.swa, p0 + t, b.part_slots as usize);
             let attn_out = if hatt { b.agh } else { b.attn_g };
             let full_budget_arg = if l.swa { 0u32 } else { self.full_attn_budget().unwrap_or(0) as u32 };
-            // rows sharing each K/V read in `k_attn_fixed_b_blk`: only where every row's split starts at `sp * kps`
-            let tg_rows = if !l.swa && full_budget_arg == 0 { ATT_TG_ROWS } else { 1 };
+            // rows sharing each K/V read: 16 rows x 3 GQA heads (`TC_ATT_TG_ROWS`) on both Full and SWA for TC attention
+            let tg_rows = if tc_attn {
+                if full_budget_arg == 0 { TC_ATT_TG_ROWS } else { 1 }
+            } else if !l.swa && full_budget_arg == 0 {
+                ATT_TG_ROWS
+            } else {
+                1
+            };
+            let nsplit_grid = if tc_attn && l.swa && p0 + t > EXT { nsplit + 1 } else { nsplit };
             if blocked {
                 Self::bind_lane_bt(e, sp.lane, l.swa);
                 let ka = KvPrepArgs {
@@ -8309,7 +8340,11 @@ impl Engine {
                         nrows: bn as u32,
                         pad: [0; 3],
                     };
-                    self.go(e, C_ATTN, "k_attn_fixed_b_blk", &args, (nsplit, NKV, bn.div_ceil(tg_rows)), 128);
+                    if tc_attn {
+                        self.go(e, C_ATTN, "k_attn_tc_fixed_blk", &args, (nsplit_grid, NKV, bn.div_ceil(tg_rows)), 96);
+                    } else {
+                        self.go(e, C_ATTN, "k_attn_fixed_b_blk", &args, (nsplit, NKV, bn.div_ceil(tg_rows)), 128);
+                    }
                     self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
                 }
                 continue;
@@ -8344,6 +8379,13 @@ impl Engine {
                 e.buf(&self.act.borrow(), 0, 3);
             };
             if l.swa {
+                if spans.len() > 1 && p0 > EXT {
+                    let hist_lo = p0 - EXT;
+                    let aligned_lo = (hist_lo / ATT_AK) * ATT_AK;
+                    if aligned_lo < hist_lo {
+                        kcopy(hist_lo - aligned_lo, aligned_lo, 2);
+                    }
+                }
                 if p0 > 0 {
                     kcopy(p0.min(EXT), p0 - p0.min(EXT), 0);
                 }
@@ -8478,11 +8520,15 @@ impl Engine {
                     ring: 0,
                     full_budget: full_budget_arg,
                     kv4_slot: if self.kv4 { slot as u32 } else { 0 },
-                    tg_rows: 1,
+                    tg_rows: if tc_attn { tg_rows as u32 } else { 1 },
                     nrows: bn as u32,
                     pad: [0; 3],
                 };
-                self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
+                if tc_attn {
+                    self.go(e, C_ATTN, "k_attn_tc_fixed_b", &args, (nsplit_grid, NKV, bn.div_ceil(tg_rows)), 96);
+                } else {
+                    self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
+                }
                 self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
             }
         }
@@ -11000,7 +11046,7 @@ impl ArithKnobs {
 }
 
 /// Dev variables, read by the engine at step or load time, that switch kernels away from the crosspath set.
-pub const ARITH_ENV: [&str; 4] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC"];
+pub const ARITH_ENV: [&str; 5] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC", "INK_NO_TC_ATTN"];
 
 pub fn arith_env_override(set: impl Fn(&str) -> bool) -> bool {
     ARITH_ENV.iter().any(|name| set(name))
@@ -11131,6 +11177,8 @@ pub const fn split_scratch_slots(max_ctx: usize) -> usize {
 pub const PREFILL_PART_BYTES: usize = 256 << 20;
 /// Query rows per threadgroup sharing K/V reads in `k_attn_fixed_b_blk` (`ATT_TG_ROWS` in `kernels.metal`).
 pub const ATT_TG_ROWS: usize = 4;
+/// Query rows per threadgroup sharing K/V reads in `k_attn_tc_fixed_b` and `k_attn_tc_fixed_blk` (`TC_ATT_ROWS` in `prefill.metal`).
+pub const TC_ATT_TG_ROWS: usize = 16;
 
 /// Reserved split stride of a span ending at `span_end` (`specs/SplitArena.tla` `NSplitOf`), with the extra
 /// sliding-window edge split whenever `swa && span_end > EXT`.
