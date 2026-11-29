@@ -107,6 +107,9 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --lanes N         active inference lanes (defaults to this machine's tuning; at most the
                     prefill chunk, INK_CHUNK, so one step can serve every lane)
   --queue N         waiting requests (default 64)
+  --response-timeout SECS
+                    most time one response may take, from its request being read to its last byte,
+                    queue wait included (default 3600)
   --prefill-share S share of step time for prompt prefill while replies are decoding, in [0, 1];
                     each step counts its measured time capped at 4 s, so steps over 4 s skew the
                     wall-time split (default 0.6; 0 = prefill only after 16 bypassed steps)
@@ -273,6 +276,15 @@ fn parse_prefill_share(flag: &str, value: &str) -> Result<u32, String> {
         return Err(err());
     }
     Ok(percent.round() as u32)
+}
+
+fn parse_response_timeout(flag: &str, value: &str) -> Result<std::time::Duration, String> {
+    let err = || format!("{flag} must be an integer between 1 and {} seconds", serve::MAX_RESPONSE_TIMEOUT_SECS);
+    let secs: u64 = value.parse().map_err(|_| err())?;
+    if !(1..=serve::MAX_RESPONSE_TIMEOUT_SECS).contains(&secs) {
+        return Err(err());
+    }
+    Ok(std::time::Duration::from_secs(secs))
 }
 
 fn parse_draft_k(flag: &str, value: &str) -> Result<usize, String> {
@@ -447,6 +459,7 @@ fn parse_serve(
         ikv_dir: None,
         ikv_hmac_key: None,
         prefill_share: serve::DEFAULT_PREFILL_SHARE,
+        response_timeout: serve::DEFAULT_RESPONSE_TIMEOUT,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
@@ -494,6 +507,7 @@ fn parse_serve(
                 o.key = Some(key);
             }
             "--queue" => o.queue = parse_usize(flag, value()?)?,
+            "--response-timeout" => o.response_timeout = parse_response_timeout(flag, value()?)?,
             "--prefill-share" => o.prefill_share = parse_prefill_share(flag, value()?)?,
             "--thinking-budget" => o.thinking_budget = parse_usize(flag, value()?)?,
             "--loopcd" => o.loopcd_omega = parse_loopcd_omega(flag, value()?)?,
@@ -995,6 +1009,31 @@ mod cli_tests {
             );
         }
         assert_eq!(serve_args(&["--prefill-share"]).err().as_deref(), Some("missing value for --prefill-share"));
+    }
+
+    #[test]
+    fn response_timeout_serve_flag_parsing() {
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(serve_args(&[]).unwrap().response_timeout, secs(3600));
+        assert_eq!(serve_args(&["--response-timeout", "7200"]).unwrap().response_timeout, secs(7200));
+        assert_eq!(serve_args(&["--response-timeout", "1"]).unwrap().response_timeout, secs(1));
+        assert_eq!(serve_args(&["--response-timeout", "4294967295"]).unwrap().response_timeout, secs(4294967295));
+        for bad in ["0", "-1", "abc", "1.5", "60s", "4294967296", "18446744073709551615", "18446744073709551616"] {
+            assert_eq!(
+                serve_args(&["--response-timeout", bad]).err().as_deref(),
+                Some("--response-timeout must be an integer between 1 and 4294967295 seconds"),
+                "{bad}"
+            );
+        }
+        for missing in
+            [&["--response-timeout"][..], &["--response-timeout", ""], &["--response-timeout", "--queue", "4"]]
+        {
+            assert_eq!(
+                serve_args(missing).err().as_deref(),
+                Some("missing value for --response-timeout"),
+                "{missing:?}"
+            );
+        }
     }
 
     #[test]

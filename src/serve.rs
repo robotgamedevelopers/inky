@@ -108,6 +108,8 @@ pub struct ServeOpts {
     pub ikv_hmac_key: Option<crate::ikv::IkvHmacKey>,
     /// percent of charged step time (each step capped at 4 s) prefill gets while decoders also wait (`--prefill-share`, default 0.6; 0 = W-tick policy only)
     pub prefill_share: u32,
+    /// most time one response may take, from its request being read to its last byte, queue wait included (`--response-timeout`, default 3600 s)
+    pub response_timeout: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -2889,7 +2891,10 @@ const PREAUTH_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(test)]
 const BODY_READ_TIMEOUT: Duration = REQUEST_READ_TIMEOUT;
-const MAX_STREAM_DURATION: Duration = Duration::from_secs(600);
+/// Default `--response-timeout`: the most time one response may take, from its request being read to its last byte.
+pub const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Largest `--response-timeout` in seconds; a deadline this far past any `Instant` is still representable.
+pub const MAX_RESPONSE_TIMEOUT_SECS: u64 = u32::MAX as u64;
 const MAX_STREAM_WRITE_TIME: Duration = Duration::from_secs(15);
 
 trait ServeClock: Send + Sync {
@@ -5417,7 +5422,7 @@ struct ConnConfig {
 }
 
 impl ConnConfig {
-    fn production(max_conns: usize, allow_private_non_loopback_host: bool) -> Self {
+    fn production(max_conns: usize, allow_private_non_loopback_host: bool, response_timeout: Duration) -> Self {
         Self {
             clock: Arc::new(SystemServeClock),
             max_conns,
@@ -5427,9 +5432,20 @@ impl ConnConfig {
             header_read_timeout: PREAUTH_HEADER_TIMEOUT,
             body_read_timeout: REQUEST_READ_TIMEOUT,
             client_write_timeout: CLIENT_WRITE_TIMEOUT,
-            stream_total_timeout: MAX_STREAM_DURATION,
+            stream_total_timeout: response_timeout,
             stream_write_budget: MAX_STREAM_WRITE_TIME,
         }
+    }
+
+    /// The writer for one response; its total deadline starts now and runs for `stream_total_timeout`.
+    fn response_writer<'a, S: ConnIo>(&'a self, s: &'a mut S) -> StreamDeadlineWriter<'a, S> {
+        StreamDeadlineWriter::new(
+            s,
+            self.clock.as_ref(),
+            self.stream_total_timeout,
+            self.stream_write_budget,
+            self.client_write_timeout,
+        )
     }
 }
 
@@ -5628,13 +5644,7 @@ fn handle_connection_with_guard<S: ConnIo>(
     let card_id = h.card_id.as_deref();
     let credential = h.auth.as_deref().or(h.api_key.as_deref());
     let tenant_ns = h.cache_namespace.as_deref();
-    let mut writer = StreamDeadlineWriter::new(
-        &mut s,
-        clock,
-        cfg.stream_total_timeout,
-        cfg.stream_write_budget,
-        cfg.client_write_timeout,
-    );
+    let mut writer = cfg.response_writer(&mut s);
     let result = match route {
         Route::Chat => chat_with_principal(cx, &decoded.value, card_id, credential, tenant_ns, &mut writer),
         Route::Messages => messages_with_principal(cx, &decoded.value, card_id, credential, tenant_ns, &mut writer),
@@ -6178,7 +6188,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         };
         let bound_non_loopback = !addr.ip().to_canonical().is_loopback();
         let allow_private_non_loopback_host = o.key.is_none() && bound_non_loopback;
-        let conn_cfg = Arc::new(ConnConfig::production(max_conns, allow_private_non_loopback_host));
+        let conn_cfg = Arc::new(ConnConfig::production(max_conns, allow_private_non_loopback_host, o.response_timeout));
         eprintln!(
             "[serve] http://{addr}/v1: {} lanes, context {} per lane, effort {}, queue {}, {auth}",
             effective_lanes, context, o.effort, effective_queue
@@ -6546,7 +6556,7 @@ mod tests {
         accepted_at: Instant,
         read_timeout: Duration,
     ) {
-        let mut cfg = ConnConfig::production(MAX_CONNS, false);
+        let mut cfg = ConnConfig::production(MAX_CONNS, false, DEFAULT_RESPONSE_TIMEOUT);
         cfg.body_read_timeout = read_timeout;
         let slot = try_acquire_conn_slot(cx, &mut server, &cfg).expect("test connection slot");
         handle_connection(cx, budget, server, slot, accepted_at, &cfg);
@@ -10744,7 +10754,7 @@ mod tests {
             header_read_timeout: PREAUTH_HEADER_TIMEOUT,
             body_read_timeout: BODY_READ_TIMEOUT,
             client_write_timeout: CLIENT_WRITE_TIMEOUT,
-            stream_total_timeout: MAX_STREAM_DURATION,
+            stream_total_timeout: DEFAULT_RESPONSE_TIMEOUT,
             stream_write_budget: MAX_STREAM_WRITE_TIME,
         }
     }
@@ -10931,7 +10941,7 @@ mod tests {
         }
 
         // Fast client over a 120s GPU generation (1ms per flush, 30s GPU compute between tokens)
-        // stays well under MAX_STREAM_WRITE_TIME (15s), whereas exceeding MAX_STREAM_DURATION (600s)
+        // stays well under MAX_STREAM_WRITE_TIME (15s), whereas exceeding DEFAULT_RESPONSE_TIMEOUT (3600s)
         // cuts off cleanly with TimedOut.
         let clock = FakeServeClock::auto_advancing();
         let (mut io, st) = ScriptedConnIo::new(Vec::new(), Vec::new(), clock.clone());
@@ -10941,7 +10951,7 @@ mod tests {
             let mut sw = StreamDeadlineWriter::new(
                 &mut io,
                 clock.as_ref(),
-                MAX_STREAM_DURATION,
+                DEFAULT_RESPONSE_TIMEOUT,
                 MAX_STREAM_WRITE_TIME,
                 CLIENT_WRITE_TIMEOUT,
             );
@@ -10951,12 +10961,49 @@ mod tests {
                 sw.flush().unwrap();
             }
             assert!(sw.write_elapsed < Duration::from_millis(50));
-            clock.advance(MAX_STREAM_DURATION);
+            clock.advance(DEFAULT_RESPONSE_TIMEOUT);
             let err = sw.write(b"data: late\n\n").unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         }
         let written = String::from_utf8(st.lock().unwrap().written.clone()).unwrap();
         assert!(written.contains("{\"step\":3}"), "fast reader over 120s GPU run must complete: {written}");
+    }
+
+    #[test]
+    fn response_timeout_default_accepts_writes_past_600s_and_refuses_at_3600s() {
+        // Generation time passes between instant writes, so only the total limit is in play.
+        let clock = FakeServeClock::auto_advancing();
+        let mut cfg = ConnConfig::production(MAX_CONNS, false, DEFAULT_RESPONSE_TIMEOUT);
+        cfg.clock = clock.clone();
+        let (mut io, st) = ScriptedConnIo::new(Vec::new(), Vec::new(), clock.clone());
+        {
+            let mut w = cfg.response_writer(&mut io);
+            clock.advance(Duration::from_secs(601));
+            w.write_all(b"at 601s;").expect("a write 601 s into the response is accepted");
+            clock.advance(Duration::from_secs(3599 - 601));
+            w.write_all(b"at 3599s;").expect("a write 3599 s into the response is accepted");
+            clock.advance(Duration::from_secs(1));
+            let err = w.write(b"at 3600s;").expect_err("a write 3600 s into the response is refused");
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        }
+        assert_eq!(st.lock().unwrap().written, b"at 601s;at 3599s;");
+    }
+
+    #[test]
+    fn response_timeout_configured_value_sets_the_total_limit() {
+        let clock = FakeServeClock::auto_advancing();
+        let mut cfg = ConnConfig::production(MAX_CONNS, false, Duration::from_secs(10));
+        cfg.clock = clock.clone();
+        let (mut io, st) = ScriptedConnIo::new(Vec::new(), Vec::new(), clock.clone());
+        {
+            let mut w = cfg.response_writer(&mut io);
+            clock.advance(Duration::from_secs(9));
+            w.write_all(b"at 9s;").expect("a write 9 s into the response is accepted");
+            clock.advance(Duration::from_secs(1));
+            let err = w.write(b"at 10s;").expect_err("a write 10 s into the response is refused");
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        }
+        assert_eq!(st.lock().unwrap().written, b"at 9s;");
     }
 
     #[test]
@@ -12221,6 +12268,7 @@ mod tests {
             ikv_dir: None,
             ikv_hmac_key: None,
             prefill_share: SERVE_PREFILL_SHARE,
+            response_timeout: DEFAULT_RESPONSE_TIMEOUT,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
         assert_eq!(code, 1);

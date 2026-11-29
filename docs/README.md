@@ -81,6 +81,7 @@ INKY_SERVE_KEY="$YOUR_SECRET" \
 | `--lanes N` | Machine tuning (32 on M5 Pro 64 GB, 128 on M3 Ultra 512 GB, otherwise 64) | Concurrent requests, subject to the memory budget and at most the prefill chunk |
 | `-c CTX` | 131072 on Macs with 32 GiB or more, otherwise 32768 | Context per lane, rounded up to a multiple of 64 tokens, with a maximum of 262,080 |
 | `--queue N` | 64 | Waiting requests beyond the active lanes. A full queue returns HTTP 429 with `Retry-After: 5`. |
+| `--response-timeout SECS` | 3600 | Most time one response may take, from the server reading the request to the last byte written, including time waiting in the queue. A response still unfinished at the limit is cut off. |
 | `--effort E` | `low` | Default model thinking effort |
 | `--loopcd OMEGA` | `0` (disabled) | Default adaptive `LoopCD-Logits` contrast weight $\omega_{\max} \in [0, 4]$; overridable per request via JSON `loopcd_omega` |
 | `--isolate-cache` | off | Give every request a distinct cache namespace (disables cross-request prefix reuse and cache-timing/count inference) |
