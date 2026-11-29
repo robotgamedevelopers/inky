@@ -205,6 +205,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/memd.rs",
+            "dropping_client_lease_closes_its_connection",
+            ".github/workflows/nightly.yml",
+            "memd::tests:: -- --ignored",
+        ),
+        (
+            "src/memd.rs",
             "fake_socket_rebinds_with_private_mode_and_reports_its_peer_uid",
             ".github/workflows/nightly.yml",
             "memd::tests:: -- --ignored",
