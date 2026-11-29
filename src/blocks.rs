@@ -992,6 +992,8 @@ fn parse_c_define_u32(src: &str, name: &str) -> Result<u32, &'static str> {
 /// Parse and verify the Layer 3 KV block address macros, `kv_blk_ptr` 64-bit word decode,
 /// and `KV0..KV3` buffer-index bindings across `src/kernels.metal` and `src/prefill.metal`.
 pub fn parse_metal_kv_layout(kernels_src: &str, prefill_src: &str) -> Result<MetalKvLayout, &'static str> {
+    #[cfg(test)]
+    LAYOUT_PARSES.with(|n| n.set(n.get() + 1));
     let nkv = parse_c_define_u32(kernels_src, "NKV")?;
     let hd = parse_c_define_u32(kernels_src, "HD")?;
     let kv_blk = parse_c_define_u32(kernels_src, "KV_BLK")?;
@@ -1127,6 +1129,22 @@ pub fn parse_metal_kv_layout(kernels_src: &str, prefill_src: &str) -> Result<Met
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `parse_metal_kv_layout` calls made by the current thread.
+    static LAYOUT_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The KV layout of the embedded `src/kernels.metal` and `src/prefill.metal`, parsed once per process.
+#[cfg(not(standalone_blocks))]
+pub fn metal_kv_layout() -> &'static MetalKvLayout {
+    static LAYOUT: std::sync::OnceLock<MetalKvLayout> = std::sync::OnceLock::new();
+    LAYOUT.get_or_init(|| {
+        parse_metal_kv_layout(include_str!("kernels.metal"), include_str!("prefill.metal"))
+            .expect("src/kernels.metal and src/prefill.metal KV layout must remain valid")
+    })
+}
+
 /// Evaluate the exact Metal shader within-slot byte address (`koff`/`voff + (pos & KV_BLK_MASK) * HD * sizeof(kv_t)`)
 /// using a parsed [`MetalKvLayout`].
 pub fn metal_in_slot_byte_offset_from_layout(
@@ -1191,12 +1209,7 @@ pub fn metal_in_slot_byte_offset(
     head: u32,
     pos: u32,
 ) -> Result<u64, BlockError> {
-    let layout = parse_metal_kv_layout(
-        include_str!("kernels.metal"),
-        include_str!("prefill.metal"),
-    )
-    .expect("src/kernels.metal and src/prefill.metal KV layout must remain valid");
-    metal_in_slot_byte_offset_from_layout(&layout, kind, kvb, pass, kv, head, pos)
+    metal_in_slot_byte_offset_from_layout(metal_kv_layout(), kind, kvb, pass, kv, head, pos)
 }
 
 /// Evaluate the Metal shader within-slot byte address for [`KvMode`] (`Fp16`, `Kv8`, or `Kv4`).
@@ -1209,12 +1222,7 @@ pub fn metal_in_slot_byte_offset_mode(
     head: u32,
     pos: u32,
 ) -> Result<u64, BlockError> {
-    let layout = parse_metal_kv_layout(
-        include_str!("kernels.metal"),
-        include_str!("prefill.metal"),
-    )
-    .expect("src/kernels.metal and src/prefill.metal KV layout must remain valid");
-    metal_in_slot_byte_offset_from_layout_mode(&layout, kind, mode, pass, kv, head, pos)
+    metal_in_slot_byte_offset_from_layout_mode(metal_kv_layout(), kind, mode, pass, kv, head, pos)
 }
 
 /// Write the InBlock trace TLC reads: small bounds (`Trace2`, `Trace1`) from `key_row_at`,
@@ -2198,6 +2206,14 @@ impl BlockPool {
             if n_slots > 0 { pool.grow_by(n_slots)?; }
             Ok(pool)
         }
+    }
+
+    /// An empty host pool of `mode` whose slabs hold `slots_per_slab` slots each, so it grows to exactly
+    /// `MAX_SLABS * slots_per_slab` slots and then refuses with `BlockError::Slab`.
+    #[cfg(test)]
+    pub(crate) fn host_capped(kind: BlockKind, mode: KvMode, slots_per_slab: usize) -> BlockPool {
+        let max_slab_bytes = mode.stride_bytes(kind) * slots_per_slab as u64;
+        Self::open_host_mode_opts(kind, 0, mode, max_slab_bytes, false).expect("capped host pool")
     }
 
     #[cfg(test)]
@@ -4995,5 +5011,47 @@ mod tests {
             assert_eq!(got_same, want_same);
             assert_eq!(&got_same[16..16 + 128], &(16u32..144u32).collect::<Vec<_>>()[..]);
         }
+    }
+
+    #[test]
+    fn in_slot_offsets_reuse_one_parsed_metal_layout() {
+        let layout = *metal_kv_layout();
+        assert_eq!(
+            layout,
+            parse_metal_kv_layout(include_str!("kernels.metal"), include_str!("prefill.metal")).unwrap()
+        );
+        let parses = || LAYOUT_PARSES.with(|n| n.get());
+        let before = parses();
+        // One position of a session checkpoint: every pass, plane and head of both block kinds.
+        let one_position = |pos: u32| {
+            for (kind, mode) in [(BlockKind::Full, KvMode::Kv4), (BlockKind::Window, KvMode::Kv4)] {
+                for pass in 0..kind.passes() as u32 {
+                    for kv in [Kv::Key, Kv::Value] {
+                        for head in 0..NKV as u32 {
+                            assert_eq!(
+                                metal_in_slot_byte_offset_mode(kind, mode, pass, kv, head, pos).unwrap(),
+                                metal_in_slot_byte_offset_from_layout_mode(&layout, kind, mode, pass, kv, head, pos)
+                                    .unwrap()
+                            );
+                        }
+                    }
+                }
+            }
+        };
+        one_position(0);
+        assert_eq!(parses(), before, "an in-slot offset lookup parsed the Metal sources again");
+        // A full 1,024-position window, as Session::checkpoint snapshots it on a pooled lane.
+        for pos in 1..WINDOW as u32 {
+            one_position(pos);
+        }
+        for (kvb, mode) in [(KVB_FP16, KvMode::Fp16), (KVB_KV8, KvMode::Kv8)] {
+            for pos in [0u32, 63, 64, 1023] {
+                assert_eq!(
+                    metal_in_slot_byte_offset(BlockKind::Window, kvb, 39, Kv::Value, 7, pos).unwrap(),
+                    metal_in_slot_byte_offset_mode(BlockKind::Window, mode, 39, Kv::Value, 7, pos).unwrap()
+                );
+            }
+        }
+        assert_eq!(parses(), before, "an in-slot offset lookup parsed the Metal sources again");
     }
 }

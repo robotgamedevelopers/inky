@@ -3937,7 +3937,7 @@ fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
     // across a fixed 3-prompt set on BOTH Layer 3 (`Layer3Pool`) and Layer 2 (`Layer2` / `encode_step`).
     // -------------------------------------------------------------------------
     let eval_fixed_prompt_hashes = |kv8: bool, sparse_topk: Option<usize>| -> (u64, u64) {
-        let eng = Engine::prepare_model(&model, ctx)
+        let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
             .expect("prepare Inkling-2-Mini")
             .into_engine(kv8, 1024)
             .expect("load Inkling-2-Mini");
@@ -4083,7 +4083,7 @@ fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
     //   3) Zeroed-sketch negative control fails to select `needle_blk` and misses the needle!
     //   4) Dirty-sketch GPU rebuild (`k_build_full_sketch_slots`) restores Top-4 selection and needle recovery!
     // -------------------------------------------------------------------------
-    let eng = Engine::prepare_model(&model, ctx)
+    let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
         .expect("prepare Inkling-2-Mini")
         .into_engine(false, 1024)
         .expect("load Inkling-2-Mini fp16");
@@ -4971,7 +4971,7 @@ fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
     // -------------------------------------------------------------------------
     {
         DISABLE_MPP.store(true, std::sync::atomic::Ordering::Relaxed);
-        let eng_nompp = Engine::prepare_model(&model, ctx)
+        let eng_nompp = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
             .expect("prepare Inkling-2-Mini --no-mpp")
             .into_engine(false, 1024)
             .expect("load Inkling-2-Mini --no-mpp");
@@ -5208,7 +5208,7 @@ fn kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5() {
     std::env::set_var("INK_NO_WARM", "1");
     let ctx = 5120usize;
 
-    let eng = Engine::prepare_model(&model, ctx)
+    let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
         .expect("prepare Inkling-2-Mini")
         .into_engine_mode(KvMode::Kv4, 1024)
         .expect("load Inkling-2-Mini KV4");
@@ -6019,4 +6019,99 @@ fn small_batch_metal3_gemms_match_k_gemm_and_k_moe_gemm_bit_for_bit() {
         }
     }
     assert!(checked > 100_000);
+}
+
+#[test]
+fn load_context_boundary_between_contiguous_and_pooled_lanes() {
+    use crate::blocks::FULL_PASSES;
+
+    // 262,080 is the last context a contiguous lane addresses, and a pooled load accepts it too.
+    assert_eq!(MAX_CONTIGUOUS_CONTEXT, 262_080);
+    assert_eq!(MAX_POOLED_CONTEXT, 2_097_152);
+    for store in [LaneStore::Contiguous, LaneStore::Pooled] {
+        for ctx in [64, 4096, 131_072, 262_080] {
+            assert!(check_context_fits(ctx, FULL_PASSES, store).is_ok(), "{ctx} {store:?}");
+            assert!(model::check_load_context(ctx, store).is_ok(), "{ctx} {store:?}");
+        }
+    }
+    // Every aligned context above it is accepted for pooled lanes and refused for contiguous lanes.
+    for ctx in [262_144, 524_288, 1_048_576, 2_097_152] {
+        assert!(check_context_fits(ctx, FULL_PASSES, LaneStore::Pooled).is_ok(), "pooled {ctx}");
+        assert!(model::check_load_context(ctx, LaneStore::Pooled).is_ok(), "pooled load {ctx}");
+        let err = check_context_fits(ctx, FULL_PASSES, LaneStore::Contiguous).unwrap_err();
+        assert!(err.contains("262080") && err.contains(&ctx.to_string()), "contiguous {ctx}: {err}");
+        let err = model::check_load_context(ctx, LaneStore::Contiguous).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "contiguous load {ctx}: {err}");
+        assert!(err.to_string().contains("262080"), "contiguous load {ctx}: {err}");
+    }
+    // The contiguous bound is the 32-bit element offset itself: the last index must stay below u32::MAX.
+    let elems = |ctx: usize| FULL_PASSES * 2 * NKV * ctx * HD;
+    assert!(elems(262_080) < u32::MAX as usize && elems(262_144) >= u32::MAX as usize);
+    assert!(check_context_fits(262_143, FULL_PASSES, LaneStore::Contiguous).is_ok());
+    // A pooled lane stops at its block table.
+    for ctx in [2_097_216, 4_194_304, usize::MAX / 64 * 64] {
+        let err = check_context_fits(ctx, FULL_PASSES, LaneStore::Pooled).unwrap_err();
+        assert!(err.contains("2097152"), "pooled {ctx}: {err}");
+        assert!(model::check_load_context(ctx, LaneStore::Pooled).is_err(), "pooled load {ctx}");
+        assert!(check_context_fits(ctx, FULL_PASSES, LaneStore::Contiguous).is_err(), "contiguous {ctx}");
+    }
+    for store in [LaneStore::Contiguous, LaneStore::Pooled] {
+        for ctx in [0, 1, 63, 262_081, 524_289] {
+            assert!(model::check_load_context(ctx, store).is_err(), "{ctx} {store:?}");
+        }
+    }
+}
+
+#[test]
+fn prepare_model_checks_the_context_before_it_opens_the_model() {
+    // No file exists at this path, so an error other than the context refusal means the context was accepted.
+    let missing = "inky-test-no-such-model.gguf";
+    for ctx in [262_144, 524_288, 1_048_576, 2_097_152] {
+        let err = Engine::prepare_model(missing, ctx, LaneStore::Contiguous).err().expect("contiguous refusal");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{ctx}: {err}");
+        assert!(err.to_string().contains("contiguous K/V lanes"), "{ctx}: {err}");
+        let err = Engine::prepare_model(missing, ctx, LaneStore::Pooled).err().expect("missing model file");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{ctx}: {err}");
+    }
+    for store in [LaneStore::Contiguous, LaneStore::Pooled] {
+        let err = Engine::prepare_model(missing, 262_080, store).err().expect("missing model file");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{store:?}: {err}");
+    }
+    let err = Engine::prepare_model(missing, 2_097_216, LaneStore::Pooled).err().expect("pooled refusal");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+}
+
+#[test]
+fn activation_arena_fits_u32_offsets_at_the_pooled_context_limit() {
+    // The split partials (`ar.part`) are the one arena region sized by the context. `Arena::new` sums float
+    // offsets in u32, and `ensure_dbatch` places one arena per decode lane after the largest prefill arena.
+    let slots = split_scratch_slots(MAX_POOLED_CONTEXT);
+    assert_eq!(slots, MAX_POOLED_CONTEXT / 256 + 1);
+    let part = |slots: usize| (NH * slots * (HD + 2)).div_ceil(64) * 64;
+    let small = Arena::new(MAX_SPLIT, N_VOCAB_PAD);
+    let ar = Arena::new(slots, N_VOCAB_PAD);
+    assert_eq!((ar.logits - ar.part) as usize, part(slots));
+    assert_eq!(ar.total as usize, small.total as usize - part(MAX_SPLIT) + part(slots));
+    assert_eq!(ar.total, 25_872_000);
+
+    let chunk = model::configured_prefill_chunk(Err(std::env::VarError::NotPresent), MAX_POOLED_CONTEXT).unwrap();
+    assert_eq!(chunk, 4096);
+    let extra = decode_batch_extra_floats(MAX_SPANS, MAX_POOLED_CONTEXT);
+    for kvb in [crate::blocks::KVB_FP16, crate::blocks::KVB_KV8, crate::blocks::KVB_KV4] {
+        for lean in [true, false] {
+            let ba = BArena::new(ar.total, chunk, lean, kvb as usize, N_VOCAB_PAD, MAX_POOLED_CONTEXT);
+            assert!(ba.end > ar.total);
+            let floats = u64::from(ba.end) + MAX_SPANS as u64 * u64::from(ar.total) + extra as u64;
+            assert!(
+                floats <= u64::from(u32::MAX),
+                "kvb {kvb} lean {lean}: {MAX_SPANS} decode lanes after a {chunk}-token prefill arena need {floats} floats"
+            );
+        }
+    }
+    // A lane's GPU block tables and token buffer at the limit: 32,768 entries per kind, 8 MiB of tokens.
+    let slab = BlockedSlab::new(MAX_POOLED_CONTEXT.div_ceil(crate::blocks::BLOCK));
+    assert_eq!(slab.bt_stride_u64, crate::blocks::SPARSE_MAX_BLKS);
+    assert_eq!(slab.bt_u64_base(MAX_SPANS - 1, true), (2 * MAX_SPANS - 1) * crate::blocks::SPARSE_MAX_BLKS);
+    assert!(u32::try_from(MAX_POOLED_CONTEXT.div_ceil(crate::blocks::BLOCK)).is_ok());
+    assert_eq!((MAX_POOLED_CONTEXT + 8) * 4, 8_388_640);
 }

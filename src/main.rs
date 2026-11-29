@@ -37,7 +37,7 @@ const CONTEXT_ALIGNMENT: usize = 64;
 /// Maximum contiguous Layer 2 K/V context (`262,080` tokens; bounded by `u32` linear element offsets).
 const MAX_CONTIGUOUS_CONTEXT: usize = engine::MAX_CONTIGUOUS_CONTEXT;
 /// Maximum block-pooled context (`2,097,152` tokens = `32,768` 64-token blocks; `2x` Inkling 2 Mini's `1M` native context).
-const MAX_CONTEXT: usize = 2_097_152;
+const MAX_CONTEXT: usize = engine::MAX_POOLED_CONTEXT;
 const _: () = assert!(MAX_CONTIGUOUS_CONTEXT == 262_080);
 const _: () = assert!(MAX_CONTEXT.is_multiple_of(CONTEXT_ALIGNMENT));
 const _: () = assert!(MAX_CONTEXT.div_ceil(blocks::BLOCK) <= blocks::SPARSE_MAX_BLKS);
@@ -1434,6 +1434,30 @@ mod cli_tests {
     }
 
     #[test]
+    fn perfgate_load_context_never_exceeds_max_context() {
+        // The default checkpoints with the default 19-step tail: the longest checkpoint plus a block of slack.
+        assert_eq!(perfgate_load_ctx(16384, 43008, 19), Ok(43136));
+        assert_eq!(perfgate_load_ctx(16384, 2048, 19), Ok(16384));
+        assert_eq!(perfgate_load_ctx(131072, 43008, 19), Ok(131072));
+        assert_eq!(perfgate_load_ctx(16384, 262_000, 19), Ok(262_144));
+        assert_eq!(perfgate_load_ctx(16384, 1_048_576, 19), Ok(1_048_704));
+        // The last checkpoint whose positions fit: the load is clamped to MAX_CONTEXT and still holds them.
+        let last = MAX_CONTEXT - 19 - 1;
+        assert_eq!(perfgate_load_ctx(16384, last, 19), Ok(MAX_CONTEXT));
+        assert_eq!(perfgate_load_ctx(MAX_CONTEXT, 2048, 19), Ok(MAX_CONTEXT));
+        // One position more, the limit itself, and anything larger are refused.
+        for max_c in [last + 1, MAX_CONTEXT, MAX_CONTEXT + 64, usize::MAX] {
+            let err = perfgate_load_ctx(16384, max_c, 19).unwrap_err();
+            assert!(err.contains("INK_CTXS") && err.contains("2097152"), "{max_c}: {err}");
+        }
+        for (ctx, max_c, tail) in [(16384, 2048, 19), (16384, 2_000_000, 7), (16384, last, 19), (MAX_CONTEXT, 64, 1)] {
+            let load = perfgate_load_ctx(ctx, max_c, tail).unwrap();
+            assert!(load <= MAX_CONTEXT && load.is_multiple_of(64) && load > max_c + tail, "{ctx} {max_c} {tail}");
+            assert!(load.div_ceil(blocks::BLOCK) <= blocks::SPARSE_MAX_BLKS);
+        }
+    }
+
+    #[test]
     fn prof_classes_cover_every_kernel_and_sum_to_the_step() {
         let tag = |n: &str| engine::CLS_NAMES.iter().position(|&c| c == n).map(|i| i as u32);
         assert_eq!(prof_class("k_score_full_sketch_dec_1k", tag("attn")), "sparse scoring");
@@ -1823,7 +1847,7 @@ fn token_rate(tokens: usize, elapsed: std::time::Duration) -> f64 {
 }
 
 fn run(o: &Opts) -> Result<(), String> {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_pooled(&o.model, o.ctx);
     eng.set_loopcd_omega(o.loopcd_omega);
     let tk = Tokenizer::load(&eng.g);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
@@ -1834,7 +1858,7 @@ fn run(o: &Opts) -> Result<(), String> {
         sess.run().reserve(o.ctx, false);
     } // dev: no cache growth (to compare against)
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, resolve_seed(o.seed));
-    sess.run().prepare(toks.len(), toks.len()); // working memory for this prompt, mapped before the prefill starts
+    sess.run().prepare(toks.len(), toks.len())?; // working memory for this prompt, mapped before the prefill starts
     let first = sess.prefill(&toks)?;
     let mut out = std::io::stdout();
     let mut r = Renderer::new(!o.hide_thinking, o.raw);
@@ -1861,7 +1885,7 @@ fn run(o: &Opts) -> Result<(), String> {
 }
 
 fn chat(o: &Opts) -> Result<(), String> {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_pooled(&o.model, o.ctx);
     eng.set_loopcd_omega(o.loopcd_omega);
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
@@ -1926,7 +1950,7 @@ fn chat(o: &Opts) -> Result<(), String> {
 }
 
 fn bench(o: &Opts) -> Result<(), String> {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_pooled(&o.model, o.ctx);
     eng.set_loopcd_omega(o.loopcd_omega);
     if let Ok(v) = std::env::var("INK_SKIP") {
         eng.skip.set(v.parse().unwrap());
@@ -1947,7 +1971,7 @@ fn bench(o: &Opts) -> Result<(), String> {
         s.into_lane()
     };
     let mut sess = Session::with_lane(&eng, &tk, warm); // the warm-up's buffers, already mapped
-    sess.run().prepare(toks.len(), toks.len()); // as `run` does: working memory allocated and mapped before the clock starts
+    sess.run().prepare(toks.len(), toks.len())?; // as `run` does: working memory allocated and mapped before the clock starts
     let first = sess.prefill(&toks)?;
     sess.generate(first, n, &mut sampler, |_| true)?;
     let s = sess.stats;
@@ -4424,6 +4448,19 @@ fn perfgate_max_lanes_for_ctx(
     fit.min(cap_lanes)
 }
 
+/// The context `perfgate` loads for its longest checkpoint `max_c` followed by `step_tail` decode steps: `-c` or
+/// the checkpoint with a block of slack, whichever is larger, and never above `MAX_CONTEXT`. A checkpoint whose
+/// `max_c + step_tail + 1` positions do not fit `MAX_CONTEXT` is refused.
+fn perfgate_load_ctx(ctx: usize, max_c: usize, step_tail: usize) -> Result<usize, String> {
+    let positions = max_c.saturating_add(step_tail).saturating_add(1);
+    if positions > MAX_CONTEXT {
+        return Err(format!(
+            "perfgate: INK_CTXS checkpoint {max_c} needs {positions} positions, more than the {MAX_CONTEXT}-token context limit"
+        ));
+    }
+    Ok(ctx.max((max_c + step_tail + 64).div_ceil(64) * 64).min(MAX_CONTEXT))
+}
+
 /// What a benchmark does with one asked lane count: run exactly that many lanes, or report that it does not fit.
 /// A benchmark never runs a smaller count under the asked label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4677,8 +4714,8 @@ fn perfgate(o: &Opts) {
 
     let max_c = *ctxs.iter().max().expect("nonempty INK_CTXS");
     let step_tail = (solo_warmup + solo_steps).max(steps + 1);
-    let load_ctx = o.ctx.max((max_c + step_tail + 64).div_ceil(64) * 64);
-    let eng = Engine::load(&o.model, load_ctx);
+    let load_ctx = perfgate_load_ctx(o.ctx, max_c, step_tail).unwrap_or_else(|e| cli_error(e));
+    let eng = Engine::load_pooled(&o.model, load_ctx);
     eng.ensure_batch(eng.chunk);
     eng.ensure_dbatch(cap_lanes.clamp(1, engine::MAX_SPANS));
     let base = load_gate_tokens(&eng, o);
@@ -6844,7 +6881,7 @@ fn maxctx_run(o: &Opts, profile: bool) {
     let last = *ckpts.iter().max().unwrap();
     let max_len = last + steps + 1;
     let load_ctx = o.ctx.max((max_len + 64).div_ceil(64) * 64).min(MAX_CONTEXT);
-    let eng = Engine::load(&o.model, load_ctx);
+    let eng = Engine::load_pooled(&o.model, load_ctx);
     eng.ensure_batch(eng.chunk);
     let max_req_lanes = explicit_lanes
         .as_ref()

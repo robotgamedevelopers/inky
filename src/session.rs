@@ -86,56 +86,23 @@ impl<'a> Session<'a> {
 
     pub fn ctx_left(&self) -> usize { self.eng.max_ctx.saturating_sub(self.n_past + 1) }
 
-    fn pregrow_pooled_for(&self, target_end: usize) {
-        use crate::blocks::{span_bound, BLOCK, WINDOW};
-        let want_full = target_end.min(self.eng.max_ctx).div_ceil(BLOCK).max(1);
-        let want_win = span_bound(self.eng.chunk.max(BLOCK))
-            .max((WINDOW / BLOCK) + 20)
-            .max(48);
-        let mut pools = self.eng.block_pool().borrow_mut();
-        if pools.window.len() < want_win {
-            let add = want_win - pools.window.len();
-            pools.window.grow_by(add).expect("grow pooled Session Window pool");
-        }
-        if pools.full.len() < want_full {
-            let max_full = self.eng.max_ctx.div_ceil(BLOCK).max(want_full);
-            let cur = pools.full.len();
-            let geom = cur.saturating_add((cur / 2).max(64)).min(max_full);
-            let target = want_full.max(geom);
-            let add = target - cur;
-            pools.full.grow_by(add).expect("grow pooled Session Full pool");
-        }
+    fn pregrow_pooled_for(&self, target_end: usize) -> Result<(), String> {
+        grow_pooled_session_pools(
+            &mut self.eng.block_pool().borrow_mut(),
+            self.eng.max_ctx,
+            self.eng.chunk,
+            target_end,
+        )
     }
 
-    fn ensure_pooled_span(&mut self, p0: usize, t: usize) {
-        use crate::blocks::{BlockIndex, BlockKind, BLOCK};
-        let lo_blk = p0 / BLOCK;
-        let hi_blk = (p0 + t - 1) / BLOCK;
-        let max_full = self.eng.max_ctx.div_ceil(BLOCK).max(hi_blk + 1);
-        let mut pools = self.eng.block_pool().borrow_mut();
-        let mut tbl = self.lane.block_table().borrow_mut();
-        for b in lo_blk..=hi_blk {
-            let bi = BlockIndex::new(b as u32);
-            for kind in [BlockKind::Full, BlockKind::Window] {
-                if tbl.get(kind, bi).expect("block in table range").is_some() {
-                    continue;
-                }
-                let pool = pools.of_mut(kind);
-                if pool.lowest_free().is_none() {
-                    let cur = pool.len();
-                    let add = if kind == BlockKind::Full {
-                        (cur / 2).max(64).min(max_full.saturating_sub(cur)).max(1)
-                    } else {
-                        16
-                    };
-                    pool.grow_by(add).expect("grow pooled Session block pool");
-                }
-                let slot = pool.lowest_free().expect("free slot after grow");
-                let _ = pool.take_unzeroed(slot).expect("take_unzeroed pooled session slot");
-                let gen = pool.record(slot).unwrap().generation();
-                tbl.fill(pool, bi, slot, gen).expect("fill pooled session block");
-            }
-        }
+    fn ensure_pooled_span(&mut self, p0: usize, t: usize) -> Result<(), String> {
+        map_pooled_session_span(
+            &mut self.eng.block_pool().borrow_mut(),
+            &mut self.lane.block_table().borrow_mut(),
+            self.eng.max_ctx,
+            p0,
+            t,
+        )
     }
 
     fn commit_pooled_span(&mut self, p0: usize, t: usize) {
@@ -324,14 +291,14 @@ impl<'a> Session<'a> {
         if self.lane.is_blocked() {
             self.run().set_tokens(self.n_past, &all);
             let end = self.n_past + all.len();
-            self.pregrow_pooled_for((end + 128).min(self.eng.max_ctx));
+            self.pregrow_pooled_for((end + 128).min(self.eng.max_ctx))?;
             self.eng.ensure_batch(all.len().min(self.eng.chunk).max(2));
             self.eng.ensure_dbatch(1);
             self.stats.peak_scratch = self.stats.peak_scratch.max(self.run().mem().1);
             let mut p0 = self.n_past;
             while p0 < end {
                 let t = (end - p0).min(self.eng.chunk);
-                self.ensure_pooled_span(p0, t);
+                self.ensure_pooled_span(p0, t)?;
                 let cb = self.eng.gpu.cmd();
                 self.run().encode_prefill(&cb, p0, t, p0 + t == end, true);
                 cb.commit();
@@ -406,7 +373,7 @@ impl<'a> Session<'a> {
             while !stop {
                 let pos = self.n_past;
                 self.run().set_tokens(pos, &[tok]);
-                self.ensure_pooled_span(pos, 1);
+                self.ensure_pooled_span(pos, 1)?;
                 let cb = self.eng.gpu.cmd();
                 self.eng.encode_decode(
                     &cb,
@@ -508,6 +475,77 @@ impl<'a> Session<'a> {
         self.stats.gen_time += t0.elapsed();
         Ok(n)
     }
+}
+
+/// Grow the shared pools ahead of a pooled `Session` prefill that ends at `target_end`: `Window` slots for one
+/// prefill chunk plus the sliding window, `Full` slots for every block up to `target_end` (growing geometrically,
+/// never past `max_ctx`). A pool that cannot grow is an error, not a panic.
+fn grow_pooled_session_pools(
+    pools: &mut crate::blocks::BlockPools,
+    max_ctx: usize,
+    chunk: usize,
+    target_end: usize,
+) -> Result<(), String> {
+    use crate::blocks::{span_bound, BLOCK, WINDOW};
+    let want_full = target_end.min(max_ctx).div_ceil(BLOCK).max(1);
+    let want_win = span_bound(chunk.max(BLOCK)).max((WINDOW / BLOCK) + 20).max(48);
+    if pools.window.len() < want_win {
+        let add = want_win - pools.window.len();
+        pools
+            .window
+            .grow_by(add)
+            .map_err(|e| format!("cannot grow the Window block pool to {want_win} blocks: {e}"))?;
+    }
+    if pools.full.len() < want_full {
+        let max_full = max_ctx.div_ceil(BLOCK).max(want_full);
+        let cur = pools.full.len();
+        let geom = cur.saturating_add((cur / 2).max(64)).min(max_full);
+        let target = want_full.max(geom);
+        pools
+            .full
+            .grow_by(target - cur)
+            .map_err(|e| format!("cannot grow the Full block pool to {target} blocks: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Map a `Full` and a `Window` block for every 64-token block that positions `[p0, p0 + t)` of a pooled `Session`
+/// lane touch, growing a pool that has no free slot. A pool that cannot grow is an error, not a panic.
+fn map_pooled_session_span(
+    pools: &mut crate::blocks::BlockPools,
+    tbl: &mut crate::blocks::BlockTable,
+    max_ctx: usize,
+    p0: usize,
+    t: usize,
+) -> Result<(), String> {
+    use crate::blocks::{BlockIndex, BlockKind, BLOCK};
+    let lo_blk = p0 / BLOCK;
+    let hi_blk = (p0 + t - 1) / BLOCK;
+    let max_full = max_ctx.div_ceil(BLOCK).max(hi_blk + 1);
+    for b in lo_blk..=hi_blk {
+        let bi = BlockIndex::new(b as u32);
+        for kind in [BlockKind::Full, BlockKind::Window] {
+            if tbl.get(kind, bi).map_err(|e| format!("block {b} of a pooled session: {e}"))?.is_some() {
+                continue;
+            }
+            let pool = pools.of_mut(kind);
+            if pool.lowest_free().is_none() {
+                let cur = pool.len();
+                let add = if kind == BlockKind::Full {
+                    (cur / 2).max(64).min(max_full.saturating_sub(cur)).max(1)
+                } else {
+                    16
+                };
+                pool.grow_by(add)
+                    .map_err(|e| format!("cannot grow the {kind:?} block pool past {cur} blocks: {e}"))?;
+            }
+            let slot = pool.lowest_free().ok_or_else(|| format!("no free {kind:?} block after growth"))?;
+            pool.take_unzeroed(slot).map_err(|e| format!("take {kind:?} block for position {p0}: {e}"))?;
+            let gen = pool.record(slot).map_err(|e| format!("{kind:?} block record: {e}"))?.generation();
+            tbl.fill(pool, bi, slot, gen).map_err(|e| format!("map {kind:?} block {b}: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Streams model output: hides protocol tokens, dims the reasoning, emits valid UTF-8 only.
@@ -653,6 +691,98 @@ mod tests {
         r2.emit(&[0xC3], &mut out2);
         r2.end(&mut out2);
         assert_eq!(String::from_utf8(out2).unwrap(), "🦀\u{FFFD}kept after truncated sequence\u{FFFD}");
+    }
+
+    fn capped_pools(full_per_slab: usize, window_per_slab: usize) -> crate::blocks::BlockPools {
+        use crate::blocks::{BlockKind, BlockPool, BlockPools, KvMode};
+        BlockPools {
+            window: BlockPool::host_capped(BlockKind::Window, KvMode::Kv4, window_per_slab),
+            full: BlockPool::host_capped(BlockKind::Full, KvMode::Kv4, full_per_slab),
+        }
+    }
+
+    #[test]
+    fn pooled_session_pregrow_sizes_the_pools_and_reports_a_capped_pool() {
+        use crate::blocks::{BLOCK, MAX_SLABS};
+        let max_ctx = 2_097_152;
+        // Room for every request below: 4 slabs of 64 Full slots and of 16 Window slots.
+        let mut pools = capped_pools(64, 16);
+        grow_pooled_session_pools(&mut pools, max_ctx, 64, 3 * BLOCK + 1).unwrap();
+        assert_eq!(pools.window.len(), 48);
+        assert_eq!(pools.full.len(), 64, "the first growth is geometric: at least 64 blocks");
+        grow_pooled_session_pools(&mut pools, max_ctx, 64, 64 * BLOCK).unwrap();
+        assert_eq!((pools.window.len(), pools.full.len()), (48, 64), "a request that fits grows nothing");
+        grow_pooled_session_pools(&mut pools, max_ctx, 64, 200 * BLOCK).unwrap();
+        assert_eq!(pools.full.len(), 200);
+        // The engine context bounds the geometric step.
+        let mut pools = capped_pools(64, 16);
+        grow_pooled_session_pools(&mut pools, 10 * BLOCK, 64, 3 * BLOCK).unwrap();
+        assert_eq!(pools.full.len(), 10);
+        grow_pooled_session_pools(&mut pools, 10 * BLOCK, 64, 4096 * BLOCK).unwrap();
+        assert_eq!(pools.full.len(), 10, "a target past the context is clamped to it");
+
+        // A Full pool that cannot hold the request is an error and stays as it was.
+        let mut pools = capped_pools(2, 16);
+        assert_eq!(MAX_SLABS * 2, 8);
+        let err = grow_pooled_session_pools(&mut pools, max_ctx, 64, 9 * BLOCK).unwrap_err();
+        assert!(err.contains("Full block pool") && err.contains("slab cap"), "{err}");
+        assert_eq!(pools.full.len(), 0);
+        // So is a Window pool too small for one prefill chunk plus the sliding window.
+        let mut pools = capped_pools(64, 8);
+        let err = grow_pooled_session_pools(&mut pools, max_ctx, 64, BLOCK).unwrap_err();
+        assert!(err.contains("Window block pool to 48 blocks"), "{err}");
+        assert_eq!((pools.window.len(), pools.full.len()), (0, 0));
+    }
+
+    #[test]
+    fn pooled_session_span_maps_each_block_once_and_reports_a_full_pool() {
+        use crate::blocks::{BlockIndex, BlockKind, BlockTable, BLOCK};
+        // 8 Full slots and 32 Window slots in all; the lane's context is 8 blocks.
+        let mut pools = capped_pools(2, 8);
+        let max_ctx = 8 * BLOCK;
+        let mut tbl = BlockTable::new(16).unwrap();
+        let mapped = |tbl: &BlockTable, kind: BlockKind| -> Vec<u32> {
+            (0..16).filter(|&b| tbl.get(kind, BlockIndex::new(b)).unwrap().is_some()).collect()
+        };
+
+        // A span inside one block, then one that straddles three.
+        map_pooled_session_span(&mut pools, &mut tbl, max_ctx, 5, 1).unwrap();
+        assert_eq!(mapped(&tbl, BlockKind::Full), [0]);
+        assert_eq!(mapped(&tbl, BlockKind::Window), [0]);
+        assert_eq!((pools.full.len(), pools.window.len()), (8, 16));
+        map_pooled_session_span(&mut pools, &mut tbl, max_ctx, BLOCK - 1, BLOCK + 2).unwrap();
+        assert_eq!(mapped(&tbl, BlockKind::Full), [0, 1, 2]);
+        assert_eq!(mapped(&tbl, BlockKind::Window), [0, 1, 2]);
+        // Mapping a span again takes no further slot and keeps every entry.
+        let before: Vec<_> = tbl.entries().collect();
+        map_pooled_session_span(&mut pools, &mut tbl, max_ctx, 0, 3 * BLOCK).unwrap();
+        assert_eq!(tbl.entries().collect::<Vec<_>>(), before);
+        for (_, entry) in tbl.entries() {
+            assert_eq!(pools.of(entry.kind()).record(entry.slot()).unwrap().refs(), 1);
+        }
+
+        // The rest of the context fits exactly.
+        map_pooled_session_span(&mut pools, &mut tbl, max_ctx, 3 * BLOCK, 5 * BLOCK).unwrap();
+        assert_eq!(mapped(&tbl, BlockKind::Full), (0..8).collect::<Vec<_>>());
+        assert!(pools.full.lowest_free().is_none());
+        // One block more than the Full pool can hold is an error; the mapped blocks stay mapped.
+        let before: Vec<_> = tbl.entries().collect();
+        let err = map_pooled_session_span(&mut pools, &mut tbl, max_ctx, 8 * BLOCK, 1).unwrap_err();
+        assert!(err.contains("Full block pool past 8 blocks") && err.contains("slab cap"), "{err}");
+        assert_eq!(tbl.entries().collect::<Vec<_>>(), before);
+        assert_eq!(pools.full.len(), 8);
+
+        // A Window pool with no free slot and no room to grow is reported the same way.
+        let mut pools = capped_pools(64, 4);
+        let mut tbl = BlockTable::new(64).unwrap();
+        map_pooled_session_span(&mut pools, &mut tbl, 64 * BLOCK, 0, 16 * BLOCK).unwrap();
+        assert_eq!(pools.window.len(), 16);
+        let err = map_pooled_session_span(&mut pools, &mut tbl, 64 * BLOCK, 16 * BLOCK, 1).unwrap_err();
+        assert!(err.contains("Window block pool past 16 blocks"), "{err}");
+        // A block outside the lane's table is an error too.
+        let mut tbl = BlockTable::new(2).unwrap();
+        let err = map_pooled_session_span(&mut pools, &mut tbl, 64 * BLOCK, 2 * BLOCK, 1).unwrap_err();
+        assert!(err.contains("block 2 of a pooled session"), "{err}");
     }
 
     #[test]
