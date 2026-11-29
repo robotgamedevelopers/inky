@@ -2370,6 +2370,45 @@ pub enum ServeStepPlan {
 /// any healthy step and keeps the credit inside TLC's 32-bit integers in the trace replay).
 pub const SHARE_CHARGE_CAP_US: u64 = 4_000_000;
 
+/// Contended step time per class: the measured wall time, the capped time charged to the
+/// credit, and the wall time of steps the ceiling `W` forced against the share.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShareStats {
+    pub prefill_wall_us: u64,
+    pub decode_wall_us: u64,
+    pub prefill_charged_us: u64,
+    pub decode_charged_us: u64,
+    pub forced_prefill_us: u64,
+    pub forced_decode_us: u64,
+    pub forced_prefill_steps: u64,
+    pub forced_decode_steps: u64,
+}
+
+impl ShareStats {
+    fn record(&mut self, class: StepClass, forced: bool, wall_us: u64, charged_us: u64) {
+        let (wall, charged, forced_us, forced_steps) = match class {
+            StepClass::Prefill => (
+                &mut self.prefill_wall_us,
+                &mut self.prefill_charged_us,
+                &mut self.forced_prefill_us,
+                &mut self.forced_prefill_steps,
+            ),
+            StepClass::Decode => (
+                &mut self.decode_wall_us,
+                &mut self.decode_charged_us,
+                &mut self.forced_decode_us,
+                &mut self.forced_decode_steps,
+            ),
+        };
+        *wall = wall.saturating_add(wall_us);
+        *charged = charged.saturating_add(charged_us);
+        if forced {
+            *forced_us = forced_us.saturating_add(wall_us);
+            *forced_steps += 1;
+        }
+    }
+}
+
 /// Which class a contended step served, so `charge_step` knows where its time goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepClass {
@@ -2392,6 +2431,9 @@ pub struct ServeStepPlanner {
     credit: i64,
     /// Class of the planned step when it was contended, until `charge_step` consumes it.
     pending: Option<StepClass>,
+    /// The pending step was chosen by the ceiling `W` against the share.
+    pending_forced: bool,
+    stats: ShareStats,
 }
 
 impl ServeStepPlanner {
@@ -2405,6 +2447,8 @@ impl ServeStepPlanner {
             prefill_share: 0,
             credit: 0,
             pending: None,
+            pending_forced: false,
+            stats: ShareStats::default(),
         }
     }
 
@@ -2428,15 +2472,29 @@ impl ServeStepPlanner {
         self.pending
     }
 
+    /// Wall time measured and charged per class while contended, and the part the ceiling forced.
+    pub fn share_stats(&self) -> ShareStats {
+        self.stats
+    }
+
     /// Charge the measured wall time of the step just executed to its class. Time is an
     /// argument: the server passes the step's measured duration, tests pass synthetic ones.
     /// A step planned without contention charges nothing. The credit stays within one capped
-    /// step either side of zero, so over any contended window the prefill share of GPU time
-    /// is the target to within one step (see `specs/CacheScheduler.tla`, `PrefillShareFloor`).
+    /// step either side of zero.
+    ///
+    /// The ceiling `W` is the hard guarantee: no runnable lane of either class waits more than
+    /// `W` steps. The time share is conditional on it. Over any contended window, leaving out
+    /// the steps `W` forced against the share, each class gets its target share to within one
+    /// capped step (`specs/CacheScheduler.tla`, `PrefillShareFloor` and `DecodeShareFloor`).
+    /// When the target is not feasible under `W` (for example 1 ms prefill chunks against
+    /// 100 ms decode steps: 16 chunks take 16 ms, then a decoder reaches `W`), the shortfall
+    /// is exactly the time of those forced steps, counted in [`ShareStats`].
     pub fn charge_step(&mut self, elapsed_us: u64) {
         let Some(class) = self.pending.take() else { return };
         let cap = SHARE_CHARGE_CAP_US as i64;
         let t = elapsed_us.clamp(1, SHARE_CHARGE_CAP_US) as i64;
+        let forced = std::mem::take(&mut self.pending_forced);
+        self.stats.record(class, forced, elapsed_us, t as u64);
         let share = i64::from(self.prefill_share);
         let delta = match class {
             StepClass::Decode => share * t,
@@ -2540,6 +2598,7 @@ impl ServeStepPlanner {
             .collect();
 
         self.pending = None;
+        self.pending_forced = false;
         if need_dec.is_empty() || need_pf.is_empty() {
             // The share measures time only while both classes wait; each contention starts at 0.
             self.credit = 0;
@@ -2565,6 +2624,8 @@ impl ServeStepPlanner {
                 let share_turn = share_owed && dw < self.max_bypass;
                 let decode = !(prefill_ceiling || share_turn);
                 self.pending = Some(if decode { StepClass::Decode } else { StepClass::Prefill });
+                // Steps the ceiling forced against the share: excused from the share target.
+                self.pending_forced = if decode { share_owed && dw >= self.max_bypass } else { !share_turn };
                 decode
             }
             (None, None) => return None,

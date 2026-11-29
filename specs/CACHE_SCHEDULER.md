@@ -2,8 +2,10 @@
 
 The reference `Scheduler` in `src/scheduler.rs` generates traces for this model.
 The live server uses `ServeStepPlanner` to choose homogeneous batches from its
-runnable lanes. Its decode priority, preemption at 16 bypasses, and exact token
-spans are checked in `ServeStepTrace.tla`. See [the replay commands](README.md#serve-scheduler-traces).
+runnable lanes. Its prefill share of GPU time, preemption at 16 bypasses, step-time
+charges and exact token spans are checked in `ServeStepTrace.tla`; the share policy itself
+is modelled here with `ServeSteps = TRUE` (`CacheSchedulerPrefillShare*`, witnesses
+`PrefillShareStarved`, `DecodeShareStarved`, `ShareTargetInfeasible`). See [the replay commands](README.md#serve-scheduler-traces).
 
 
 Read against the **Blocks**, **Scheduler**, and **Models** sections of

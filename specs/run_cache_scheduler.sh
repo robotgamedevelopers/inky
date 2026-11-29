@@ -149,3 +149,4 @@ check_run QueueOverflow CacheScheduler invariant QueueBounded
 check_run SealedMutated CacheScheduler action ActionSealedImmutable
 check_run PrefillShareStarved CacheScheduler invariant PrefillShareFloor
 check_run DecodeShareStarved CacheScheduler invariant DecodeShareFloor
+check_run ShareTargetInfeasible CacheScheduler invariant PrefillShareFloor

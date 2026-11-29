@@ -1054,3 +1054,63 @@ fn serve_step_share_credit_stays_within_one_capped_step() {
     }
     assert_eq!(p.credit(), -99 * cap);
 }
+
+/// Stella Codex's counterexample on 1da1f05: a 60% target, W = 16, 1 ms prefill chunks
+/// against 100 ms decode steps. Sixteen chunks take 16 ms and then the decoder reaches W, so
+/// prefill can get only 16 / 116 of the time: the target is infeasible under W. The planner
+/// must keep W (the hard guarantee), and the whole shortfall must be the ceiling-forced
+/// decode time, reported apart from the share-chosen time.
+#[test]
+fn serve_step_share_infeasible_under_w_is_bounded_by_the_ceiling() {
+    let mut p = ServeStepPlanner::new(2, 16).with_prefill_share(60);
+    p.on_admit(0);
+    p.on_admit(1);
+    let (mut n_dec, mut n_pf, mut run, mut max_pf_run) = (9usize, 0usize, 0usize, 0usize);
+    for _ in 0..17_000 {
+        let inputs = [
+            ServeLaneInput { runnable: true, n_past: n_dec, pf_end: 1, has_pending_decode: true },
+            ServeLaneInput { runnable: true, n_past: n_pf, pf_end: 1 << 40, has_pending_decode: false },
+        ];
+        let prefill = matches!(p.plan_and_begin_step(&inputs, 4096, 64), Some(ServeStepPlan::Prefill(_)));
+        assert!(p.wait_ticks(0) <= 16 && p.wait_ticks(1) <= 16);
+        run = if prefill { run + 1 } else { 0 };
+        max_pf_run = max_pf_run.max(run);
+        if prefill {
+            n_pf += 4096;
+        } else {
+            n_dec += 1;
+        }
+        p.charge_step(if prefill { 1_000 } else { 100_000 });
+        p.complete_step();
+    }
+    let s = p.share_stats();
+    assert_eq!(max_pf_run, 16, "the ceiling caps prefill runs at W");
+    assert_eq!((s.prefill_wall_us, s.decode_wall_us), (16_000_000, 100_000_000));
+    let delivered = s.prefill_wall_us as f64 / (s.prefill_wall_us + s.decode_wall_us) as f64;
+    assert!((delivered - 16.0 / 116.0).abs() < 1e-3, "delivered {delivered:.4}");
+    // After the first decode (credit still negative from the first chunk), every decode step
+    // was forced by the ceiling while prefill was owed time.
+    assert_eq!((s.forced_decode_steps, s.forced_decode_us), (999, s.decode_wall_us - 100_000));
+    assert_eq!(s.forced_prefill_steps, 0);
+    // Leaving out the forced steps, the share-chosen time meets the target trivially, and the
+    // shortfall against 60% is explained by forced decode time.
+    let shortfall = 0.6 * (s.prefill_wall_us + s.decode_wall_us) as f64 - s.prefill_wall_us as f64;
+    assert!(shortfall > 0.0 && shortfall <= s.forced_decode_us as f64 + 100_000.0);
+    // Charged time equals wall time here: both are below the cap.
+    assert_eq!((s.prefill_charged_us, s.decode_charged_us), (s.prefill_wall_us, s.decode_wall_us));
+}
+
+#[test]
+fn serve_step_share_stats_separate_wall_from_capped_charge() {
+    let mut p = ServeStepPlanner::new(2, 16).with_prefill_share(60);
+    p.on_admit(0);
+    p.on_admit(1);
+    let both = [
+        ServeLaneInput { runnable: true, n_past: 9, pf_end: 1, has_pending_decode: true },
+        ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 20, has_pending_decode: false },
+    ];
+    p.plan_and_begin_step(&both, 4096, 64);
+    p.charge_step(3 * SHARE_CHARGE_CAP_US);
+    let s = p.share_stats();
+    assert_eq!((s.prefill_wall_us, s.prefill_charged_us), (3 * SHARE_CHARGE_CAP_US, SHARE_CHARGE_CAP_US));
+}
