@@ -5704,3 +5704,38 @@ fn prepare_model_checks_the_context_before_it_opens_the_model() {
     let err = Engine::prepare_model(missing, 2_097_216, LaneStore::Pooled).err().expect("pooled refusal");
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
 }
+
+#[test]
+fn activation_arena_fits_u32_offsets_at_the_pooled_context_limit() {
+    // The split partials (`ar.part`) are the one arena region sized by the context. `Arena::new` sums float
+    // offsets in u32, and `ensure_dbatch` places one arena per decode lane after the largest prefill arena.
+    let slots = split_scratch_slots(MAX_POOLED_CONTEXT);
+    assert_eq!(slots, MAX_POOLED_CONTEXT / 256 + 1);
+    let part = |slots: usize| (NH * slots * (HD + 2)).div_ceil(64) * 64;
+    let small = Arena::new(MAX_SPLIT, N_VOCAB_PAD);
+    let ar = Arena::new(slots, N_VOCAB_PAD);
+    assert_eq!((ar.logits - ar.part) as usize, part(slots));
+    assert_eq!(ar.total as usize, small.total as usize - part(MAX_SPLIT) + part(slots));
+    assert_eq!(ar.total, 25_872_000);
+
+    let chunk = model::configured_prefill_chunk(Err(std::env::VarError::NotPresent), MAX_POOLED_CONTEXT).unwrap();
+    assert_eq!(chunk, 4096);
+    let extra = decode_batch_extra_floats(MAX_SPANS, MAX_POOLED_CONTEXT);
+    for kvb in [crate::blocks::KVB_FP16, crate::blocks::KVB_KV8, crate::blocks::KVB_KV4] {
+        for lean in [true, false] {
+            let ba = BArena::new(ar.total, chunk, lean, kvb as usize, N_VOCAB_PAD);
+            assert!(ba.end > ar.total);
+            let floats = u64::from(ba.end) + MAX_SPANS as u64 * u64::from(ar.total) + extra as u64;
+            assert!(
+                floats <= u64::from(u32::MAX),
+                "kvb {kvb} lean {lean}: {MAX_SPANS} decode lanes after a {chunk}-token prefill arena need {floats} floats"
+            );
+        }
+    }
+    // A lane's GPU block tables and token buffer at the limit: 32,768 entries per kind, 8 MiB of tokens.
+    let slab = BlockedSlab::new(MAX_POOLED_CONTEXT.div_ceil(crate::blocks::BLOCK));
+    assert_eq!(slab.bt_stride_u64, crate::blocks::SPARSE_MAX_BLKS);
+    assert_eq!(slab.bt_u64_base(MAX_SPANS - 1, true), (2 * MAX_SPANS - 1) * crate::blocks::SPARSE_MAX_BLKS);
+    assert!(u32::try_from(MAX_POOLED_CONTEXT.div_ceil(crate::blocks::BLOCK)).is_ok());
+    assert_eq!((MAX_POOLED_CONTEXT + 8) * 4, 8_388_640);
+}
