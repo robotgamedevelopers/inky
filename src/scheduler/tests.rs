@@ -975,7 +975,7 @@ fn serve_hash_model(prompts: &[(usize, Vec<u32>)], lanes: usize, share: u32, gen
             .map(|s| match s {
                 Some(h) => ServeLaneInput {
                     // Random backpressure, as from a slow client.
-                    runnable: lcg(&mut seed) % 7 != 0,
+                    runnable: !lcg(&mut seed).is_multiple_of(7),
                     n_past: h.n_past,
                     pf_end: h.pf_end,
                     has_pending_decode: h.out.len() < gen,
@@ -1113,4 +1113,182 @@ fn serve_step_share_stats_separate_wall_from_capped_charge() {
     p.charge_step(3 * SHARE_CHARGE_CAP_US);
     let s = p.share_stats();
     assert_eq!((s.prefill_wall_us, s.prefill_charged_us), (3 * SHARE_CHARGE_CAP_US, SHARE_CHARGE_CAP_US));
+}
+
+/// Stella Codex's reproducer on 15d7e83: with W = 16 a prefill step at a decoder's 15th bypass
+/// left lane 17 at its 16th, the decoder then won at W, and lane 17 was bypassed 17 times in a
+/// row while its saturating counter still read 16. The count here is independent of the planner.
+#[test]
+fn continuous_ready_lane_respects_bypass_limit_after_arrivals() {
+    let mut p = ServeStepPlanner::new(64, 16).with_prefill_share(60);
+    let mut missed = [0; 64];
+    let mut past = [0; 64];
+    past[0] = 9;
+    for tick in 0..40 {
+        if tick == 0 { p.on_admit(0); p.on_admit(1); }
+        if tick == 2 { for i in 2..64 { p.on_admit(i); } }
+        let inputs: Vec<_> = (0..64).map(|i| ServeLaneInput {
+            runnable: i < 2 || tick >= 2, n_past: past[i], pf_end: if i == 0 { 1 } else { 200_000 }, has_pending_decode: i == 0,
+        }).collect();
+        let mut served = [false; 64];
+        let us = match p.plan_and_begin_step(&inputs, 4096, 64).unwrap() {
+            ServeStepPlan::Decode(ids) => { for i in ids { served[i] = true; past[i] += 1; } 100_000 }
+            ServeStepPlan::Prefill(spans) => { for (i, start, count) in spans { assert_eq!(start, past[i]); served[i] = true; past[i] += count; } 1_000 }
+        };
+        p.charge_step(us);
+        p.complete_step();
+        for i in 0..64 {
+            if inputs[i].runnable && !served[i] {
+                missed[i] += 1;
+                assert!(missed[i] <= 16, "tick={tick} lane={i} actual={} recorded={}", missed[i], p.wait_ticks(i));
+            } else { missed[i] = 0; }
+        }
+    }
+}
+
+/// A lane in a scripted serve step: prefilling or decoding, and runnable or held back
+/// (client backpressure, pool or cache deferral).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scripted {
+    Prefill,
+    Decode,
+    HeldPrefill,
+    HeldDecode,
+}
+
+/// One scripted step: its live lanes, and the step time to charge (`None`: failed before charging).
+type ScriptStep<'a> = (&'a [(usize, Scripted)], Option<u64>);
+
+/// Run scripted steps through the serve planner and count, independently of `wait_ticks`, the
+/// consecutive steps each runnable lane is not served (the `ghost` of specs/ServeStepBypass.tla).
+/// Lanes missing from a step are idle; a lane appearing is admitted, one leaving is finished.
+/// `charge` is the step time to charge, `None` for a step that failed before charging. Returns
+/// the largest run of consecutive bypasses.
+fn scripted_bypass_run(w: u32, share: u32, budget: usize, steps: &[ScriptStep]) -> u32 {
+    const N: usize = 4;
+    let mut p = ServeStepPlanner::new(N, w).with_prefill_share(share);
+    let mut live = [false; N];
+    let mut missed = [0u32; N];
+    let mut worst = 0;
+    for &(lanes, charge) in steps {
+        let mut inputs = [ServeLaneInput { runnable: false, n_past: 0, pf_end: 0, has_pending_decode: false }; N];
+        let mut now = [false; N];
+        for &(i, lane) in lanes {
+            now[i] = true;
+            let decoding = matches!(lane, Scripted::Decode | Scripted::HeldDecode);
+            inputs[i] = ServeLaneInput {
+                runnable: matches!(lane, Scripted::Prefill | Scripted::Decode),
+                n_past: if decoding { 64 } else { 0 },
+                pf_end: if decoding { 64 } else { 100_000 },
+                has_pending_decode: decoding,
+            };
+        }
+        for i in 0..N {
+            match (live[i], now[i]) {
+                (false, true) => p.on_admit(i),
+                (true, false) => p.on_finish(i),
+                _ => {}
+            }
+        }
+        live = now;
+        let mut served = [false; N];
+        match p.plan_and_begin_step(&inputs, budget, 0) {
+            Some(ServeStepPlan::Decode(ids)) => ids.into_iter().for_each(|i| served[i] = true),
+            Some(ServeStepPlan::Prefill(spans)) => spans.into_iter().for_each(|(i, _, _)| served[i] = true),
+            None => {}
+        }
+        if let Some(us) = charge {
+            p.charge_step(us);
+        }
+        p.complete_step();
+        for i in 0..N {
+            missed[i] = if inputs[i].runnable && !served[i] { missed[i] + 1 } else { 0 };
+            worst = worst.max(missed[i]);
+            assert!(p.wait_ticks(i) >= missed[i], "lane {i}: counter {} under-counts {}", p.wait_ticks(i), missed[i]);
+            assert!(p.wait_ticks(i) <= w, "lane {i}: counter {} passed W = {w}", p.wait_ticks(i));
+        }
+    }
+    worst
+}
+
+/// TLC's `BypassOldRule` counterexample (W = 2, four lanes, every lane runnable), replayed on the
+/// planner: two prefill steps take one prefiller each while the decoder ages to W, then the decoder
+/// wins at W and the second-ranked prefiller is passed over a third time. The fix reserves a token
+/// for every prefiller at W - 1 once the decoder is at W - 1, so the second prefill step takes both.
+#[test]
+fn prefill_at_w_minus_one_is_served_before_the_decoder_reaches_w() {
+    use Scripted::*;
+    let steps: &[ScriptStep] = &[
+        (&[(3, Decode)], Some(1_000)),
+        (&[(0, Prefill), (1, Prefill), (2, Prefill), (3, Decode)], None),
+        (&[(1, Prefill), (2, Prefill), (3, Decode)], None),
+        (&[(2, Prefill), (3, Decode)], None),
+        (&[(2, Prefill), (3, Decode)], None),
+    ];
+    assert_eq!(scripted_bypass_run(2, 60, 2, steps), 2);
+}
+
+/// TLC's `BypassOldRuleBackpressure` counterexample (W = 2, three lanes): a decoder held back by
+/// backpressure kept its age W while a prefiller aged to W; when it came back, the decoder won
+/// and the prefiller was passed over a third time in a row. A held lane is not bypassed, so the
+/// planner caps its age at W - 1 and the prefiller at W runs first.
+#[test]
+fn held_back_lane_cannot_return_at_w_against_a_waiting_lane() {
+    use Scripted::*;
+    let steps: &[ScriptStep] = &[
+        (&[(1, Decode), (2, Prefill)], None),
+        (&[(0, Prefill), (1, Decode), (2, Prefill)], Some(1_000)),
+        (&[(0, Decode), (1, HeldDecode), (2, Prefill)], Some(1_000)),
+        (&[(0, HeldDecode), (1, Decode), (2, Prefill)], Some(1_000)),
+        (&[(0, Decode), (1, Decode), (2, Prefill)], Some(1_000)),
+    ];
+    assert_eq!(scripted_bypass_run(2, 60, 2, steps), 2);
+}
+
+/// Random arrivals, finishes and holds at the model's W = 2 and 3 and at production W = 16, for
+/// every share: no runnable lane is ever passed over more than W steps in a row, and the counter
+/// never under-counts.
+#[test]
+fn serve_step_bypass_bound_holds_under_random_holds_and_arrivals() {
+    use Scripted::*;
+    for (w, share, seed) in [2u32, 3, 16].into_iter().flat_map(|w| [(w, 0u32, 1u64), (w, 35, 2), (w, 60, 3), (w, 100, 4)]) {
+        let mut seed = seed;
+        let mut lanes: Vec<Option<Scripted>> = vec![None; 4];
+        let mut steps = Vec::new();
+        for _ in 0..4000 {
+            for lane in lanes.iter_mut() {
+                let r = lcg(&mut seed) % 64;
+                *lane = match (*lane, r) {
+                    (None, 0..=3) => Some(Prefill),
+                    (None, 4..=5) => Some(Decode),
+                    (Some(_), 0) => None,
+                    (Some(Prefill | HeldPrefill), 3..=8) => Some(HeldPrefill),
+                    (Some(Decode | HeldDecode), 3..=8) => Some(HeldDecode),
+                    (Some(HeldPrefill), _) => Some(Prefill),
+                    (Some(HeldDecode), _) => Some(Decode),
+                    (other, _) => other,
+                };
+            }
+            let charge = (!lcg(&mut seed).is_multiple_of(8)).then(|| lcg(&mut seed) % 200_000);
+            steps.push((lanes.iter().enumerate().filter_map(|(i, l)| l.map(|l| (i, l))).collect::<Vec<_>>(), charge));
+        }
+        let borrowed: Vec<ScriptStep> = steps.iter().map(|(l, c)| (l.as_slice(), *c)).collect();
+        assert!(scripted_bypass_run(w, share, 4, &borrowed) <= w, "W {w} share {share}");
+    }
+}
+
+/// Stella Codex's three-lane W = 1 counterexample on 15d7e83 (TLC's `BypassOldRuleW1`): the
+/// tick policy preempts for the older prefiller, its long chunk takes the whole budget, the new
+/// prefiller is passed over, and then the decoder at W wins against it. At W = 1 the reserve
+/// covers every prefiller once a decoder is runnable.
+#[test]
+fn three_lanes_at_w_one_serve_the_new_prefiller_with_the_old() {
+    use Scripted::*;
+    let steps: &[ScriptStep] = &[
+        (&[(1, Decode), (2, Prefill)], Some(1_000)),
+        (&[(0, Prefill), (1, Decode), (2, Prefill)], Some(1_000)),
+        (&[(0, Prefill), (1, Decode)], Some(1_000)),
+        (&[(0, Prefill), (1, Decode)], Some(1_000)),
+    ];
+    assert_eq!(scripted_bypass_run(1, 0, 2, steps), 1);
 }

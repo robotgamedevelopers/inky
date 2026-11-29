@@ -236,6 +236,61 @@ fn walk(mut seed: u64) -> Vec<String> {
     })
 }
 
+/// Seed of the arrivals workload: W + 2 lanes, so a prefill step can leave a prefiller at W - 1
+/// while the decoder reaches W - 1 (the reserve at W - 1 the four-lane walk never needs).
+const ARRIVALS_SEED: u64 = u64::MAX - 1;
+
+/// Stella Codex's arrival pattern on 15d7e83, at W = 16 with 18 lanes: a decoder and a prefiller,
+/// then 16 more prefillers at once. Prefill steps take one long chunk each under the share, so
+/// the decoder ages to W - 1 with unserved prefillers at W - 1.
+fn arrivals() -> Vec<String> {
+    use super::step::{charge, plan, SERVE_STEP_MAX_BYPASS};
+    use std::time::Duration;
+    const LANES: usize = SERVE_STEP_MAX_BYPASS as usize + 2;
+    const ALIGN: usize = 64;
+    capture(|| {
+        let mut planner = ServeStepPlanner::new(LANES, SERVE_STEP_MAX_BYPASS)
+            .with_prefill_share(super::step::SERVE_PREFILL_SHARE);
+        let mut inputs = [ServeLaneInput {
+            runnable: false,
+            n_past: 0,
+            pf_end: 200_000,
+            has_pending_decode: false,
+        }; LANES];
+        inputs[0] = ServeLaneInput {
+            runnable: false,
+            n_past: 9,
+            pf_end: 1,
+            has_pending_decode: true,
+        };
+        for tick in 0..64 {
+            for (i, lane) in inputs.iter_mut().enumerate() {
+                if (tick == 0 && i < 2) || (tick == 2 && i >= 2) {
+                    planner.on_admit(i);
+                    lane.runnable = true;
+                }
+            }
+            let elapsed = match plan(&mut planner, &inputs, 4096, ALIGN) {
+                Some(ServeStepPlan::Decode(chosen)) => {
+                    for &i in &chosen {
+                        inputs[i].n_past += 1;
+                    }
+                    100_000
+                }
+                Some(ServeStepPlan::Prefill(spans)) => {
+                    for (i, _, len) in spans {
+                        inputs[i].n_past += len;
+                    }
+                    1_000
+                }
+                None => unreachable!("lanes 0 and 1 are always runnable"),
+            };
+            charge(&mut planner, Duration::from_micros(elapsed));
+            planner.complete_step();
+        }
+    })
+}
+
 fn plans(frames: &[String]) -> Vec<&String> {
     frames.iter().filter(|f| f.contains(r#""kind":"plan""#)).collect()
 }
@@ -264,10 +319,24 @@ fn seeded_decisions_are_repeatable() {
 }
 
 #[test]
+fn arrivals_are_repeatable_and_bounded() {
+    let frames = arrivals();
+    let plan_frames = plans(&frames);
+    assert_eq!(plan_frames.len(), 64);
+    // The decoder ages to W - 1 under the share while prefillers wait, so the reserve applies.
+    assert!(plan_frames.iter().any(|f| f.contains(r#""mode":"prefill""#)));
+    assert!(plan_frames.iter().any(|f| f.contains(r#""mode":"decode""#)));
+    assert_eq!(frames, arrivals());
+}
+
+#[test]
 #[ignore = "writes serve planner observations to INKY_SCHED_TRACE_OUT"]
 fn dump() {
     let out = match std::env::var("INKY_SCHED_TRACE_SEED") {
-        Ok(seed) => walk(seed.parse().expect("seed must be a u64")),
+        Ok(seed) => match seed.parse().expect("seed must be a u64") {
+            ARRIVALS_SEED => arrivals(),
+            seed => walk(seed),
+        },
         Err(_) => SEEDS.into_iter().flat_map(walk).collect(),
     };
     write_trace(&out);

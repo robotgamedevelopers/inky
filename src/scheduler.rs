@@ -2573,10 +2573,16 @@ impl ServeStepPlanner {
     ///    (`max_dec_w < max_pf_w`). Otherwise the active 1-token decoding lanes (`need_dec`) run.
     ///    With `prefill_share == 0` decode always wins until the prefill ceiling (the tick policy).
     /// 2. Otherwise prefill chunks sliced up to `step_token_budget` (aligned to 64-token
-    ///    boundaries unless finishing a prompt), reserving >= 1 token per ceiling prefiller.
+    ///    boundaries unless finishing a prompt), longest-waiting first, reserving >= 1 token per
+    ///    prefiller at `W`, and per prefiller at `W - 1` when a decoder is at `W - 1`: that decoder
+    ///    reaches `W` in this step and must run next, so no prefiller may reach `W` with it.
     ///
-    /// Transitions chosen lanes `Ready -> InStep`, resets their `wait_ticks = 0`, and
-    /// increments `wait_ticks` on every bypassed runnable lane (enforcing `wait_ticks <= W`).
+    /// Transitions chosen lanes `Ready -> InStep`, resets their `wait_ticks = 0`, and counts
+    /// every bypassed runnable lane exactly (no saturation, so a late service would show). A lane
+    /// that is not runnable is not bypassed: its age is kept but capped at `W - 1`, so it cannot
+    /// come back at `W` against a lane that has waited `W` steps in a row. With the budget
+    /// covering every runnable lane, no runnable lane is bypassed more than `W` consecutive
+    /// steps (`specs/ServeStepBypass.tla`, `BypassBound`).
     pub fn plan_and_begin_step(
         &mut self,
         inputs: &[ServeLaneInput],
@@ -2599,6 +2605,15 @@ impl ServeStepPlanner {
 
         self.pending = None;
         self.pending_forced = false;
+        // A lane that is not runnable is not bypassed by this step: keep its age, capped at
+        // W - 1 (`Rested` in specs/ServeStepBypass.tla).
+        let rested = self.max_bypass - 1;
+        for (i, wait) in self.wait_ticks.iter_mut().enumerate() {
+            let runnable = inputs.get(i).is_some_and(|inp| inp.needs_decode() || inp.needs_prefill());
+            if !(self.states[i] == LaneState::Ready && runnable) {
+                *wait = (*wait).min(rested);
+            }
+        }
         if need_dec.is_empty() || need_pf.is_empty() {
             // The share measures time only while both classes wait; each contention starts at 0.
             self.credit = 0;
@@ -2641,7 +2656,11 @@ impl ServeStepPlanner {
             let mut pf = need_pf.clone();
             // Longest-waiting (and ceiling >= W) prefill lanes first.
             pf.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), i));
-            let ceiling_cnt = pf.iter().filter(|&&i| self.wait_ticks[i] >= self.max_bypass).count();
+            let reserve_at = match max_dec_w {
+                Some(dw) if dw + 1 >= self.max_bypass => self.max_bypass - 1,
+                _ => self.max_bypass,
+            };
+            let ceiling_cnt = pf.iter().filter(|&&i| self.wait_ticks[i] >= reserve_at).count();
             let mut budget = step_token_budget.max(1);
             let mut spans = Vec::new();
             let mut chosen = Vec::new();
@@ -2675,7 +2694,7 @@ impl ServeStepPlanner {
         }
         for &i in need_dec.iter().chain(&need_pf) {
             if !chosen_set.contains(&i) {
-                self.wait_ticks[i] = (self.wait_ticks[i] + 1).min(self.max_bypass);
+                self.wait_ticks[i] = self.wait_ticks[i].saturating_add(1);
             }
         }
         self.in_step = chosen;

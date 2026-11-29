@@ -210,10 +210,26 @@ source mutations required to produce TLC counterexamples.
 ## Serve scheduler traces (`ServeStepTrace`)
 
 `scripts/check-serve-step-traces.sh` replays decisions taken by `ServeStepPlanner` against
-`specs/ServeStepTrace.tla` across 33 deterministic workloads (share 0, 35, 60 and 100; each frame is a plan or a
+`specs/ServeStepTrace.tla` across 34 deterministic workloads (share 0, 35, 60 and 100, plus an arrivals
+workload with `W + 2` lanes that needs the reserve at `W - 1`; each frame is a plan or a
 step-time charge, and the share credit is chained across frames) (and can replay recorded JSONL
 from `serve::scheduler_trace::dump` or Metal serving runs via `--replay`), pinning source
-mutations to TLC counterexamples.
+mutations to TLC counterexamples (`never-preempt`, `frozen-age`, `late-reserve`, `stale-age`,
+`ignore-credit`, `unclamped-time`).
+
+## Serve step bypass bound (`ServeStepBypass`)
+
+`specs/ServeStepBypass.tla` models `ServeStepPlanner::plan_and_begin_step` with its counter
+arithmetic as written, against an independent `ghost` that counts consecutive missed services
+of every runnable lane (capped at `W + 1`). The share credit, arrivals, finishes and
+backpressure are arbitrary. `BypassBound` (ghost `<= W`), `CounterCovers` and `CounterBound`
+hold at `W = 1` (3 lanes), `W = 2` (3 and 4 lanes, share and tick policy) and `W = 3` (4 lanes).
+Reversed witnesses, each failing `BypassBound`: `BypassOldRuleW1` and `BypassOldRule` (15d7e83
+at `W = 1` and `W = 2` with `W + 2` lanes, Stella Codex's counterexamples),
+`BypassOldRuleBackpressure` (15d7e83, a held decoder returns at `W`), `BypassNoReserve` and
+`BypassNoReserveW1` (the exact counter without the reserve at `W - 1`), `BypassStaleAge`
+(no cap at `W - 1` for a lane that sits out), `BypassNeverPreempt` (starves prefill) and
+`BypassShareOverCeiling` (starves decode). Run by `specs/run_tlc.zsh`.
 
 ```sh
 INKY_SCHED_TRACE_SEED=1 INKY_SCHED_TRACE_OUT=/tmp/serve-seed-1.jsonl \

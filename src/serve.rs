@@ -729,6 +729,8 @@ struct SchedulerHealth {
     stall_threshold_ns: AtomicU64,
     gpu_step_timeout_ns: AtomicU64,
     last_error: Mutex<Option<String>>,
+    /// `--prefill-share` percent and the planner's contended step time, after the latest charge.
+    share: Mutex<(u32, crate::scheduler::ShareStats)>,
 }
 
 impl Default for SchedulerHealth {
@@ -748,6 +750,7 @@ impl SchedulerHealth {
             stall_threshold_ns: AtomicU64::new(DEFAULT_SCHEDULER_STALL_THRESHOLD.as_nanos() as u64),
             gpu_step_timeout_ns: AtomicU64::new(DEFAULT_GPU_STEP_TIMEOUT.as_nanos() as u64),
             last_error: Mutex::new(None),
+            share: Mutex::new((0, crate::scheduler::ShareStats::default())),
         }
     }
 
@@ -792,6 +795,14 @@ impl SchedulerHealth {
         self.in_step.store(false, Ordering::Release);
         self.last_heartbeat_ns.store(ns, Ordering::Release);
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+    }
+
+    fn record_share(&self, planner: &crate::scheduler::ServeStepPlanner) {
+        *self.share.lock().unwrap_or_else(|e| e.into_inner()) = (planner.prefill_share(), planner.share_stats());
+    }
+
+    fn share(&self) -> (u32, crate::scheduler::ShareStats) {
+        *self.share.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn mark_stopped(&self) {
@@ -1314,6 +1325,7 @@ fn scheduler(
     });
     let vocab_bytes = crate::json_grammar::VocabBytes::from_tokenizer(tk);
     let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS).with_prefill_share(prefill_share);
+    health.record_share(&planner);
     let (context, window_slots) = {
         let pools = eng.block_pool().borrow();
         (pooled_context(eng.max_ctx, pools.full.len(), pools.window.len()), pools.window.len())
@@ -1992,6 +2004,7 @@ fn scheduler(
                 eng.commit_sketch_updates_for(&cb);
                 let elapsed = began.elapsed();
                 step::charge(&mut planner, elapsed);
+                health.record_share(&planner);
                 let before_starts = cache.stats().start_points_saved;
                 {
                     let mut pools = eng.block_pool().borrow_mut();
@@ -2233,6 +2246,7 @@ fn scheduler(
                                         eng.commit_sketch_updates_for(&cb);
                                         let elapsed = began.elapsed();
                                         step::charge(&mut planner, elapsed);
+                                        health.record_share(&planner);
 
                                         // Verify every lane via GPU `k_dspark_reject` (greedy `temp < 1e-5`
                                         // or full-vocab stochastic `uses_gpu_gumbel`) or exact CPU
@@ -2633,6 +2647,7 @@ fn scheduler(
                     }
                     let elapsed = began.elapsed();
                     step::charge(&mut planner, elapsed);
+                    health.record_share(&planner);
                     for (k, &i) in live_dec.iter().enumerate() {
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_mut() else { continue };
@@ -4172,6 +4187,22 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     if let Some(bytes) = crate::process_footprint_bytes() {
         obj.insert("process_footprint_bytes".into(), json!(bytes));
     }
+    // Contended GPU time per class and the part the bypass bound W forced against the share.
+    let (share_percent, share) = cx.health.share();
+    obj.insert(
+        "prefill_share".into(),
+        json!({
+            "percent": share_percent,
+            "prefill_wall_us": share.prefill_wall_us,
+            "decode_wall_us": share.decode_wall_us,
+            "prefill_charged_us": share.prefill_charged_us,
+            "decode_charged_us": share.decode_charged_us,
+            "forced_prefill_us": share.forced_prefill_us,
+            "forced_decode_us": share.forced_decode_us,
+            "forced_prefill_steps": share.forced_prefill_steps,
+            "forced_decode_steps": share.forced_decode_steps,
+        }),
+    );
     let admit_def = cx.deferrals.admit_pool_deferrals.load(Ordering::Relaxed);
     let step_def = cx.deferrals.step_pool_deferrals.load(Ordering::Relaxed);
     if admit_def > 0 || step_def > 0 {
@@ -8742,6 +8773,17 @@ mod tests {
                 "kv_mode": "fp16",
                 "kv_row_bytes": 256,
                 "kv_bytes_per_elem": 2,
+                "prefill_share": {
+                    "percent": 0,
+                    "prefill_wall_us": 0,
+                    "decode_wall_us": 0,
+                    "prefill_charged_us": 0,
+                    "decode_charged_us": 0,
+                    "forced_prefill_us": 0,
+                    "forced_decode_us": 0,
+                    "forced_prefill_steps": 0,
+                    "forced_decode_steps": 0,
+                },
             })
         );
         cx.kv8 = true;
@@ -11720,6 +11762,27 @@ mod tests {
         let v_def: Value = serde_json::from_str(&body_def).unwrap();
         assert_eq!(v_def["admit_deferrals"], 3);
         assert_eq!(v_def["step_deferrals"], 2);
+
+        // The planner's share statistics reach /health after each charged step.
+        let mut planner = crate::scheduler::ServeStepPlanner::new(2, SERVE_STEP_MAX_BYPASS).with_prefill_share(60);
+        cx.health.record_share(&planner);
+        let v_share: Value = serde_json::from_str(&health_response(&cx, fake_now.get()).1).unwrap();
+        assert_eq!(v_share["prefill_share"]["percent"], 60);
+        assert_eq!(v_share["prefill_share"]["prefill_wall_us"], 0);
+        planner.on_admit(0);
+        planner.on_admit(1);
+        let contended = [
+            crate::scheduler::ServeLaneInput { runnable: true, n_past: 64, pf_end: 64, has_pending_decode: true },
+            crate::scheduler::ServeLaneInput { runnable: true, n_past: 0, pf_end: 4096, has_pending_decode: false },
+        ];
+        assert!(matches!(planner.plan_and_begin_step(&contended, 512, 64), Some(crate::scheduler::ServeStepPlan::Prefill(_))));
+        planner.charge_step(5_000_000);
+        planner.complete_step();
+        cx.health.record_share(&planner);
+        let v_share: Value = serde_json::from_str(&health_response(&cx, fake_now.get()).1).unwrap();
+        assert_eq!(v_share["prefill_share"]["prefill_wall_us"], 5_000_000);
+        assert_eq!(v_share["prefill_share"]["prefill_charged_us"], crate::scheduler::SHARE_CHARGE_CAP_US);
+        assert_eq!(v_share["prefill_share"]["forced_prefill_steps"], 0);
 
         let non_kv_plain = Engine::serve_non_kv_bytes_for(8, 65536, 1_000_000, 262_144, false);
         let non_kv_loopcd = Engine::serve_non_kv_bytes_for(8, 65536, 1_000_000, 262_144, true);

@@ -289,6 +289,21 @@ check SpanPins512 SpanPins
 check SpanPins17 SpanPins Covered
 check SpanPinsOverBound SpanPins BoundHolds
 check SpanPinsMax24 SpanPins MaximumIs25
+# Serve step planner bypass bound (src/scheduler.rs ServeStepPlanner): independent ghost, exact counter.
+check ServeStepBypassW1 ServeStepBypass
+check ServeStepBypassW1Ticks ServeStepBypass
+check ServeStepBypass3 ServeStepBypass
+check ServeStepBypass4 ServeStepBypass
+check ServeStepBypassTicks ServeStepBypass
+check ServeStepBypassW3 ServeStepBypass
+check BypassOldRuleW1 ServeStepBypass BypassBound
+check BypassOldRule ServeStepBypass BypassBound
+check BypassOldRuleBackpressure ServeStepBypass BypassBound
+check BypassNoReserveW1 ServeStepBypass BypassBound
+check BypassNoReserve ServeStepBypass BypassBound
+check BypassStaleAge ServeStepBypass BypassBound
+check BypassNeverPreempt ServeStepBypass BypassBound
+check BypassShareOverCeiling ServeStepBypass BypassBound
 check GroupedLayout3 GroupedLayout
 check GroupedLayout4 GroupedLayout
 check LocalMatch GroupedLayout VisitedKeys

@@ -155,3 +155,30 @@ distinct counts of the table above exactly (the serving variable stays at its in
 `ShareTargetInfeasible` runs the correct policy and fails only because it holds the share
 target against steps the ceiling forced: short prefill steps against long decode steps make
 the target infeasible under `MaxBypass` (Stella Codex's counterexample on `1da1f05`).
+
+## Serve step bypass receipts (2026-11-29)
+
+Stella Codex's review of `15d7e83` found a lane bypassed `W + 1` steps in a row while its
+saturating counter read `W` (`W = 16`, 64 lanes; and `W = 1`, 3 lanes). The share
+configurations above keep `MaxBypass` by guarding `BuildStep`; the planner's own rule, with an
+independent ghost, is `ServeStepBypass.tla` (see [README](README.md#serve-step-bypass-bound-servestepbypass)).
+`ServeStepRule` here now also carries the reserve at `MaxBypass - 1`; the five share runs above
+reproduce their passes exactly and the three witnesses still fail on their own invariants.
+Apple M3 Ultra (shared), `tla2tools.jar` rev `40a7882`, one worker per run (`specs/run_tlc.zsh`).
+
+| Run | Bounds / witness `Bug` | Generated | Distinct | Result |
+| --- | --- | ---: | ---: | --- |
+| `ServeStepBypassW1` | `N=3, W=1`, share, backpressure | 10,156 | 718 | PASS |
+| `ServeStepBypassW1Ticks` | `N=3, W=1`, tick policy, backpressure | 9,561 | 718 | PASS |
+| `ServeStepBypass3` | `N=3, W=2`, share, backpressure | 35,557 | 3,436 | PASS |
+| `ServeStepBypass4` | `N=4, W=2`, share, backpressure | 1,325,584 | 57,326 | PASS |
+| `ServeStepBypassTicks` | `N=4, W=2`, tick policy, backpressure | 1,225,498 | 54,612 | PASS |
+| `ServeStepBypassW3` | `N=4, W=3`, share, backpressure | 4,875,280 | 249,430 | PASS |
+| `BypassOldRuleW1` | `"old_rule"` (15d7e83), `N=3, W=1` | 1,010 | 175 | `BypassBound` violated |
+| `BypassOldRule` | `"old_rule"`, `N=4, W=2`, no backpressure | 25,934 | 2,509 | `BypassBound` violated |
+| `BypassOldRuleBackpressure` | `"old_rule"`, `N=3, W=2`, a held decoder returns at `W` | 47,458 | 4,608 | `BypassBound` violated |
+| `BypassNoReserveW1` | `"no_reserve"` (exact counter only), `N=3, W=1` | 1,010 | 175 | `BypassBound` violated |
+| `BypassNoReserve` | `"no_reserve"`, `N=4, W=2` | 25,934 | 2,509 | `BypassBound` violated |
+| `BypassStaleAge` | `"stale_age"` (no cap at `W - 1`), `N=3, W=2` | 47,458 | 4,608 | `BypassBound` violated |
+| `BypassNeverPreempt` | `"never_preempt"`, tick policy (starves prefill) | 949 | 170 | `BypassBound` violated |
+| `BypassShareOverCeiling` | `"share_over_ceiling"` (starves decode) | 1,834 | 352 | `BypassBound` violated |

@@ -86,9 +86,10 @@ dump_seed() {
 cp "$root/src/scheduler.rs" "$work/scheduler.rs"
 cp -R "$root/src/scheduler" "$work/scheduler"
 compile
-"$work/driver" --exact serve::scheduler_trace::seeded_decisions_are_repeatable | tee "$work/driver.log"
-grep -Fq "1 passed; 0 failed" "$work/driver.log"
-for seed in {0..31} 18446744073709551615; do dump_seed "$seed"; done
+"$work/driver" serve::scheduler_trace:: | tee "$work/driver.log"
+grep -Fq "2 passed; 0 failed" "$work/driver.log"
+# 18446744073709551614 is the arrivals workload (W + 2 lanes, src/serve/step_trace.rs).
+for seed in {0..31} 18446744073709551615 18446744073709551614; do dump_seed "$seed"; done
 check_trace production "$(record_count "$work/frames.jsonl")"
 
 # Change only the scheduler source in the temporary build; keep the input generator,
@@ -109,6 +110,8 @@ check_mutant() {
 }
 # Seed 0 runs the tick policy (share 0); seed 1 runs the default share.
 check_mutant never-preempt 0 'let prefill_ceiling = pw >= self.max_bypass && dw < pw;' 'let prefill_ceiling = false;' 31
-check_mutant frozen-age 0 '(self.wait_ticks[i] + 1).min(self.max_bypass)' 'self.wait_ticks[i]' 1
+check_mutant frozen-age 0 'self.wait_ticks[i] = self.wait_ticks[i].saturating_add(1);' 'self.wait_ticks[i] = self.wait_ticks[i];' 1
+check_mutant late-reserve 18446744073709551614 'Some(dw) if dw + 1 >= self.max_bypass => self.max_bypass - 1,' 'Some(dw) if dw > self.max_bypass => self.max_bypass - 1,' 35
+check_mutant stale-age 7 '*wait = (*wait).min(rested);' 'let _ = rested;' 34
 check_mutant ignore-credit 1 'let share_owed = self.prefill_share > 0 && self.credit >= 0;' 'let share_owed = self.prefill_share > 0;' 4
 check_mutant unclamped-time 1 'let t = elapsed_us.clamp(1, SHARE_CHARGE_CAP_US) as i64;' 'let t = elapsed_us as i64;' 34

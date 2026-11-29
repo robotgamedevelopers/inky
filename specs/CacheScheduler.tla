@@ -777,11 +777,18 @@ PrefillTurn ==
            [] Bug = "share_starves_decode"  -> PrefillCeiling \/ ~DecodeCeiling
            [] OTHER                         -> PrefillCeiling \/ (ShareOwed /\ ~DecodeCeiling)
 
-\* A homogeneous step of the chosen class, led by one of its longest-waiting lanes.
+\* A homogeneous step of the chosen class, led by one of its longest-waiting lanes. A prefill
+\* step serves every prefiller at MaxBypass, and at MaxBypass - 1 when a decoder is at
+\* MaxBypass - 1. The step guard in BuildStep keeps every bypass below the ceiling here; that
+\* the planner's rule itself never needs the guard, for any share credit, step times and
+\* backpressure, is checked in ServeStepBypass.tla with an independent ghost.
+ServeReserveAt ==
+    IF ServeDecoders # {} /\ MaxWaitOf(ServeDecoders) + 1 >= MaxBypass THEN MaxBypass - 1 ELSE MaxBypass
 ServeStepRule(chosen) ==
     LET cls == IF PrefillTurn THEN ServePrefillers ELSE ServeDecoders
     IN  /\ chosen \subseteq cls
         /\ \E leader \in chosen : waitTicks[leader] = MaxWaitOf(cls)
+        /\ PrefillTurn => \A p \in ServePrefillers : waitTicks[p] >= ServeReserveAt => p \in chosen
 
 ShareClass ==
     IF ~Contended THEN "none"

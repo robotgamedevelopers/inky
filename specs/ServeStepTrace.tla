@@ -36,13 +36,18 @@ Phase(f, decode, prefill) ==
              shareOwed      == f.share > 0 /\ f.credit >= 0
          IN  IF prefillCeiling \/ (shareOwed /\ ~decodeCeiling) THEN "prefill" ELSE "decode"
 
+\* A prefill step reserves a token for every prefiller at the ceiling, and at the ceiling - 1
+\* when a decoder is at the ceiling - 1 (it reaches the ceiling in this step and runs next).
+ReserveAt(f, decode) ==
+    IF \E i \in decode : f.before[i] + 1 >= f.ceiling THEN f.ceiling - 1 ELSE f.ceiling
+
 \* Each earlier lane has a uniquely determined allocation. Use its observed
 \* span to compute the residual budget; its own equation is checked as well.
-Span(f, candidates, i) ==
+Span(f, candidates, decode, i) ==
     IF i \notin candidates THEN 0 ELSE
         LET earlier == {j \in candidates : Before(f, j, i)}
             left == Max(1, f.budget) - Tokens(f, earlier)
-            owed == {j \in candidates : Before(f, i, j) /\ f.before[j] = f.ceiling}
+            owed == {j \in candidates : Before(f, i, j) /\ f.before[j] >= ReserveAt(f, decode)}
             remaining == f.endPos[i] - f.pos[i]
             grant == Min(remaining, Max(1, left - Cardinality(owed)))
         IN  IF left <= 0 THEN 0
@@ -69,15 +74,17 @@ ValidPlan(f) ==
         /\ f.cls = IF contended THEN f.mode ELSE "none"
         /\ f.creditAfter = IF contended THEN f.credit ELSE 0
         /\ \A i \in lanes :
-               /\ f.before[i] \in 0..f.ceiling
+               /\ f.before[i] \in 0..f.ceiling /\ f.after[i] \in 0..f.ceiling
                /\ f.runnable[i] \in BOOLEAN /\ f.pending[i] \in BOOLEAN
                /\ f.pos[i] \in Nat /\ f.endPos[i] \in Nat
-               /\ f.spans[i] = Span(f, candidates, i)
+               /\ f.spans[i] = Span(f, candidates, decode, i)
                /\ f.starts[i] = IF f.spans[i] > 0 THEN f.pos[i] ELSE 0
+               \* The counter is exact; a lane that sits out the step keeps its age, capped at
+               \* the ceiling - 1. `before` in 0..ceiling on the next frame is the bypass bound.
                /\ f.after[i] = IF f.spans[i] > 0 THEN 0
                                ELSE IF i \in decode \cup prefill
-                                    THEN Min(f.ceiling, f.before[i] + 1)
-                                    ELSE f.before[i]
+                                    THEN f.before[i] + 1
+                                    ELSE Min(f.before[i], f.ceiling - 1)
 
 \* Decode time adds share * t, prefill time subtracts (100 - share) * t, t clamped to 1..cap,
 \* and the credit stays within one capped step either side of zero.
