@@ -1080,7 +1080,12 @@ fn metal_shader_declarations_and_compiler_validation() {
             || name.starts_with("k_gemm_dec_sg")
             || name.starts_with("k_moe_sg")
             || name.starts_with("k_moe_dec_sg");
-        if !macro_decl {
+        // template instantiations are named by `host_name`
+        let host_named = name == "k_attn_fixed_br" || name.starts_with("k_attn_fixed_bt");
+        if host_named {
+            let host = format!("template [[host_name(\"{name}\")]] kernel void ");
+            assert!(full_src.contains(&host), "missing Metal kernel instantiation `{host}`");
+        } else if !macro_decl {
             assert!(full_src.contains(&decl), "missing Metal kernel declaration `{decl}`");
         }
     }
@@ -5823,6 +5828,169 @@ fn arith_knobs_sparse_ceiling_matches_sparse_decode_plan_passthrough_exactly() {
                             "ceiling mismatch for kv4={kv4} topk={topk} anchors={anchors} min_ctx={min_ctx} pos={pos} (ceiling={ceiling})"
                         );
                     }
+                }
+            }
+        }
+    }
+}
+
+/// `k_attn_fixed_br` (row-fastest grid) and `k_attn_fixed_bt4` / `k_attn_fixed_bt8` (query-row tiles sharing each K/V
+/// read) write split partials bit-identical to `k_attn_fixed_b` (one row per threadgroup, the decode arithmetic) for
+/// fp16, KV8 and KV4 caches, sliding-window and full layers, f32 and half query IO, tiles that cross the window edge,
+/// and row counts that are not a tile multiple.
+#[test]
+#[ignore = "requires Metal 4"]
+fn k_attn_fixed_bt_partials_match_k_attn_fixed_b_bit_for_bit() {
+    let base = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let total = 1500usize;
+    for kv in ["fp16", "kv8", "kv4"] {
+        let src = match kv {
+            "kv4" => format!("#define KV4 1\n#define KV4_DC_OFF 0u\n{base}"),
+            "kv8" => format!("#define KV8 1\n{base}"),
+            _ => base.clone(),
+        };
+        let gpu = Gpu::new(&src, &["k_attn_fixed_b", "k_attn_fixed_br", "k_attn_fixed_bt4", "k_attn_fixed_bt8"]);
+        let mut st = 0x9e37_79b9_7f4a_7c15u64 ^ kv.len() as u64;
+        let mut bits = || -> u64 {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        let f16 = |v: f32| -> u16 {
+            let b = v.to_bits();
+            let sign = (b >> 16) & 0x8000;
+            let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+            if v == 0.0 || exp <= 0 {
+                sign as u16
+            } else {
+                (sign | ((exp as u32) << 10) | ((b >> 13) & 0x3ff)) as u16
+            }
+        };
+        let pb = gpu.buffer(EXT * NREL * 4 + 4096);
+        // K/V: contiguous [K | V] planes of NKV * total rows
+        let (row_bytes, v_base) = match kv {
+            "kv4" => (crate::blocks::KV4_ROW_BYTES as usize, NKV * total),
+            "kv8" => (HD, NKV * total * HD),
+            _ => (HD * 2, NKV * total * HD),
+        };
+        let kvb = gpu.buffer(2 * NKV * total * row_bytes);
+        let q_off = 0usize;
+        let r_off = q_off + total * NH * HD;
+        let sink_off = r_off + total * NH * NREL;
+        let part_off = sink_off + total * NH;
+        let nsplit_max = 18usize;
+        let part_len = total * NH * nsplit_max * (HD + 2);
+        let act = gpu.buffer((part_off + 2 * part_len) * 4);
+        unsafe {
+            let p = std::slice::from_raw_parts_mut(pb.contents().as_ptr().cast::<f32>(), EXT * NREL);
+            for x in p.iter_mut() {
+                *x = ((bits() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.5;
+            }
+            let k = std::slice::from_raw_parts_mut(kvb.contents().as_ptr().cast::<u8>(), 2 * NKV * total * row_bytes);
+            match kv {
+                "fp16" => {
+                    for c in k.as_chunks_mut::<2>().0 {
+                        let h = f16(((bits() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0);
+                        *c = h.to_le_bytes();
+                    }
+                }
+                "kv8" => {
+                    for c in k.iter_mut() {
+                        *c = (bits() >> 56) as u8 & 0x3f; // small codes keep the per-row scales modest
+                    }
+                }
+                _ => {
+                    for r in k.chunks_exact_mut(row_bytes) {
+                        for c in r[..64].iter_mut() {
+                            *c = (bits() >> 56) as u8;
+                        }
+                        let s = f16(0.05 + (bits() >> 40) as f32 / (1u64 << 24) as f32 * 0.1);
+                        r[64..66].copy_from_slice(&s.to_le_bytes());
+                    }
+                }
+            }
+            let a = std::slice::from_raw_parts_mut(act.contents().as_ptr().cast::<f32>(), part_off);
+            for x in a.iter_mut() {
+                *x = ((bits() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 1.5;
+            }
+        }
+        let run = |name: &str, args: &PreparedAttnArgs, grid: (usize, usize, usize)| {
+            let cb = gpu.cmd();
+            let e = Enc::new(&cb);
+            e.buf(&pb, 0, 1);
+            e.buf(&act, 0, 2);
+            e.buf(&kvb, 0, 3);
+            e.bytes(args, 5);
+            e.pso(&gpu.pso(name));
+            e.dispatch(grid, 128);
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            Engine::assert_cmd_ok(&cb, name);
+        };
+        // (swa, pos0, nrows): window tiles before, across and past the window edge; full layers across 256-key splits
+        for &(swa, pos0, nrows) in
+            &[(true, 0usize, 203usize), (true, 900, 301), (true, 1030, 411), (false, 0, 77), (false, 250, 1161)]
+        {
+            for half_io in [0u32, 1] {
+                let span_end = pos0 + nrows;
+                let kps = decode_split_kps(swa, total);
+                let nsplit = fixed_attn_nsplit(swa, span_end);
+                assert!(nsplit < nsplit_max);
+                let mk = |part: usize| PreparedAttnArgs {
+                    pos0: pos0 as u32,
+                    window: if swa { EXT as u32 } else { 0 },
+                    cap: total as u32,
+                    idx0: 0,
+                    k_base: 0,
+                    v_base: v_base as u32,
+                    q_off: q_off as u32,
+                    r_off: r_off as u32,
+                    sink_off: sink_off as u32,
+                    gate_off: 0,
+                    out_off: 0,
+                    relbias_w: 0,
+                    part_off: part as u32,
+                    kps: kps as u32,
+                    nsplit: nsplit as u32,
+                    half_io,
+                    ring: 0,
+                    full_budget: 0,
+                    kv4_slot: 0,
+                    tg_rows: 1,
+                    nrows: nrows as u32,
+                    pad: [0; 3],
+                };
+                let read = |part: usize| -> Vec<u32> {
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            act.contents().as_ptr().cast::<u32>().add(part),
+                            nrows * NH * nsplit * (HD + 2),
+                        )
+                        .to_vec()
+                    }
+                };
+                let fill = |part: usize| unsafe {
+                    std::slice::from_raw_parts_mut(act.contents().as_ptr().cast::<u32>().add(part), part_len)
+                        .fill(0x7fc0_dead);
+                };
+                fill(part_off);
+                run("k_attn_fixed_b", &mk(part_off), (nsplit, NKV, nrows));
+                let want = read(part_off);
+                assert!(want.iter().any(|&w| w != 0x7fc0_dead));
+                for (name, rows) in [("k_attn_fixed_br", 0usize), ("k_attn_fixed_bt4", 4), ("k_attn_fixed_bt8", 8)] {
+                    let other = part_off + part_len;
+                    fill(other);
+                    let nx = nsplit + usize::from(swa && span_end > EXT);
+                    let grid = if rows == 0 { (nrows, NKV, nsplit) } else { (nx, NKV, nrows.div_ceil(rows)) };
+                    run(name, &mk(other), grid);
+                    let got = read(other);
+                    let bad = want.iter().zip(&got).filter(|(a, b)| a != b).count();
+                    assert_eq!(
+                        bad, 0,
+                        "{kv} {name} swa={swa} pos0={pos0} nrows={nrows} half_io={half_io}: {bad} words differ"
+                    );
                 }
             }
         }

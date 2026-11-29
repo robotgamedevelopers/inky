@@ -247,7 +247,7 @@ const C_ARGMAX: u32 = 14;
 pub const KERNELS_NON_MPP: &[&str] = &[
     "k_embed", "k_embed_dec", "k_mix", "k_mv", "k_mvb", "k_epi", "k_ctrl_apply",
     "k_attn", "k_kvprep_dec", "k_attn_dec_solo", "k_attn_grp_dec", "k_attn_combine", "k_attn_combine_dec",
-    "k_attn_fixed_b", "k_attn_fixed_b_blk", "k_attn_fixed_combine",
+    "k_attn_fixed_b", "k_attn_fixed_br", "k_attn_fixed_bt4", "k_attn_fixed_bt8", "k_attn_fixed_b_blk", "k_attn_fixed_combine",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2", "k_gumbel", "k_topk_cand1", "k_topk_cand2", "k_loopcd_blend", "k_dspark_reject", "k_topk",
     "k_gemm", "k_moe_gemm", "k_gemm_dec", "k_moe_gemm_dec", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b",
     "k_postconv_state_dec", "k_state_upd", "k_state_keep", "k_kvprep_b", "k_kvprep_b_blk",
@@ -276,6 +276,9 @@ pub const KERNELS: &[&str] = &[
     "k_attn_combine",
     "k_attn_combine_dec",
     "k_attn_fixed_b",
+    "k_attn_fixed_br",
+    "k_attn_fixed_bt4",
+    "k_attn_fixed_bt8",
     "k_attn_fixed_b_blk",
     "k_attn_fixed_combine",
     "k_moe_gu",
