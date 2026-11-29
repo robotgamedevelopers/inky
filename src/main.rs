@@ -4954,7 +4954,7 @@ fn dbatch(o: &Opts) {
                     }
                     (disp, barr) = (d, b);
                 }
-                let m: Vec<f64> = cols.iter_mut().map(|c| med(c)).collect();
+                let m: Vec<f64> = cols.iter_mut().map(&med).collect();
                 println!(
                     "{n:>5} {path:>6} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {disp:>6} {barr:>6}",
                     m[0], m[1], m[2], m[3], m[4]
@@ -4970,7 +4970,7 @@ fn dbatch(o: &Opts) {
                             None => counts.push((k, 1)),
                         }
                     }
-                    counts.sort_by(|a, b| b.1.cmp(&a.1));
+                    counts.sort_by_key(|c| std::cmp::Reverse(c.1));
                     let s: Vec<String> = counts.iter().map(|(k, c)| format!("{k}={c}")).collect();
                     println!("      {path} trace: {}", s.join(" "));
                     if std::env::var_os("INK_DB_B1_SEQ").is_some() {

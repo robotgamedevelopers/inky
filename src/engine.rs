@@ -4102,8 +4102,8 @@ impl Engine {
         self.no_gemm_dec.set(off);
     }
     /// The Metal 3 GEMMs (`k_gemm`, `k_moe_gemm`) of a step of at most `GM_DEC_TOKENS` tokens run as their
-    /// small-batch forms (`k_gemm_dec`, `k_moe_gemm_dec`): the same arithmetic per output over 4x as many
-    /// threadgroups. The tensor (Metal 4) path keeps its own kernels.
+    /// small-batch forms (`k_gemm_dec`, `k_moe_gemm_dec`): the same arithmetic per output over twice as many
+    /// threadgroups, a quarter of the MMAs and a staged ring of weight loads. The tensor (Metal 4) path keeps its own kernels.
     fn small_t_gemm(&self, t: usize) -> bool {
         !self.tensor && (1..=GM_DEC_TOKENS).contains(&t) && !self.no_gemm_dec.get()
     }
@@ -5191,8 +5191,8 @@ impl Engine {
             tiles += sg.nrows.div_ceil(rows_per_tile);
         }
         if small {
-            // k_gemm's per-output MMA chain over 16-row single-simdgroup tiles (prefill.metal)
-            self.go(e, cls, "k_gemm_dec", &a, (tiles as usize, 1, 1), 32);
+            // k_gemm's per-output MMA chain over 32-row tiles (prefill.metal)
+            self.go(e, cls, "k_gemm_dec", &a, (tiles as usize, 1, 1), 128);
             return;
         }
         self.go(e, cls, if self.tensor { "k_gemm_t" } else { "k_gemm" }, &a, (tiles as usize, t.div_ceil(32), 1), 128);
@@ -8517,7 +8517,7 @@ impl Engine {
         // holds one tile, so tiles past `t * TOPK` would only return.
         let moe_grid = |rows: usize| {
             if small_moe {
-                ((rows / GM_DEC_ROWS as usize, max_tiles.min(t * TOPK), 1), 32)
+                ((rows / GM_DEC_ROWS as usize, max_tiles.min(t * TOPK), 1), 128)
             } else {
                 ((rows / 64, max_tiles, 1), 128)
             }
@@ -11188,8 +11188,8 @@ fn moe_class_start(n: usize) -> usize {
     }
 }
 
-/// Output rows of one `k_gemm_dec` / `k_moe_gemm_dec` threadgroup (`GM_DR` in prefill.metal).
-const GM_DEC_ROWS: u32 = 16;
+/// Output rows of one `k_gemm_dec` / `k_moe_gemm_dec` threadgroup (`GM_RR` in prefill.metal).
+const GM_DEC_ROWS: u32 = 32;
 /// Tokens of one small-batch GEMM tile (`GM_DT` in prefill.metal).
 const GM_DEC_TOKENS: usize = 8;
 

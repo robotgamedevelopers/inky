@@ -5483,28 +5483,28 @@ fn small_batch_metal3_gemms_match_k_gemm_and_k_moe_gemm_bit_for_bit() {
                     in2: if split { in2 as u32 } else { 0 },
                 };
                 let _ = kx;
-                let mut tiles = [0u32; 2];
                 let mut outs = Vec::new();
-                for (pso, per, tg) in [("k_gemm", 64usize, 128usize), ("k_gemm_dec", 16, 32)] {
+                for (pso, per, tg) in [("k_gemm", 64usize, 128usize), ("k_gemm_dec", GM_DEC_ROWS as usize, 128)] {
                     let mut a = GemmArgs { nseg: 2, t: t as u32, pad: [0; 2], seg: [GSeg::default(); 10] };
                     let n0 = rows.div_ceil(per) as u32;
                     a.seg[0] = seg(0, rows, out_off, 0);
                     a.seg[1] = seg(w0.len(), 24, out_off + rows, n0);
                     let n = n0 + 24usize.div_ceil(per) as u32;
-                    tiles[usize::from(per == 16)] = n;
                     let args = as_bytes(unsafe {
                         std::slice::from_raw_parts(&a as *const GemmArgs as *const u8, std::mem::size_of::<GemmArgs>())
                     });
                     let grid = if per == 64 { (n as usize, t.div_ceil(32), 1) } else { (n as usize, 1, 1) };
                     outs.push(run(pso, &wbuf, &arena, &args, grid, tg));
                 }
-                let (a, b) = (&outs[0][out_off..], &outs[1][out_off..]);
-                for (i, (x, y)) in a.iter().zip(b).enumerate() {
-                    assert_eq!(
-                        x.to_bits(),
-                        y.to_bits(),
-                        "wtype {wtype} rows {rows} k {k} split {split} t {t}: k_gemm_dec differs at {i} ({x} vs {y})"
-                    );
+                let a = &outs[0][out_off..];
+                for (v, b) in outs[1..].iter().enumerate() {
+                    for (i, (x, y)) in a.iter().zip(&b[out_off..]).enumerate() {
+                        assert_eq!(
+                            x.to_bits(),
+                            y.to_bits(),
+                            "wtype {wtype} rows {rows} k {k} split {split} t {t}: form {v} differs at {i} ({x} vs {y})"
+                        );
+                    }
                 }
                 assert!(a.iter().take(t * (rows + 24)).all(|v| v.to_bits() != 0x7fc0_dead), "every token row written");
                 checked += t * (rows + 24);
@@ -5569,7 +5569,7 @@ fn small_batch_metal3_gemms_match_k_gemm_and_k_moe_gemm_bit_for_bit() {
                 });
                 // grid rows past the tile count must return without writing
                 let big = run("k_moe_gemm", &wbuf, &arena, &args, (rows / 64, nexp + 2, 1), 128);
-                let small = run("k_moe_gemm_dec", &wbuf, &arena, &args, (rows / 16, nexp + 2, 1), 32);
+                let small = run("k_moe_gemm_dec", &wbuf, &arena, &args, (rows / GM_DEC_ROWS as usize, nexp + 2, 1), 128);
                 for (i, (x, y)) in big[out_off..].iter().zip(&small[out_off..]).enumerate() {
                     assert_eq!(x.to_bits(), y.to_bits(), "wtype {wtype} situ {situ} t {t}: k_moe_gemm_dec differs at {i}");
                 }
