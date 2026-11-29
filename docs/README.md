@@ -40,7 +40,7 @@ The current GPU addressing limit is 262,080 tokens per lane. Context settings ro
 
 ## Serving: inky as a provider
 
-Run `inky serve` on an Apple Silicon Mac with Metal 4 and an Inkling 2 Mini GGUF. Claude Code 2.1.330 uses the Anthropic Messages API through the nova-sprint v2.0.58 worker key proxy. OpenAI clients can use Chat Completions on the same server. Both APIs share the inference lanes and prompt cache.
+Run `inky serve` on an Apple M5 Mac and an Inkling 2 Mini GGUF. Claude Code 2.1.330 uses the Anthropic Messages API through the nova-sprint v2.0.58 worker key proxy. OpenAI clients can use Chat Completions on the same server. Both APIs share the inference lanes and prompt cache.
 
 ### Build and choose a tuning
 
@@ -134,7 +134,7 @@ ANTHROPIC_API_KEY="$INKY_SERVE_KEY" \
 - **HTTP 429 or memory pressure.** For sustained 429s, lower the worker load or add lanes if memory permits. For memory pressure, reduce lanes or context and check the inky-mode line in the startup log.
 
 A from-scratch inference engine for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active MoE)
-on Apple Silicon: Rust host + hand-fused Metal kernels, reading the LM Studio GGUF directly (zero-copy mmap).
+on Apple M5 Macs: Rust host + hand-fused Metal kernels, reading the LM Studio GGUF directly (zero-copy mmap).
 
 ## Results (Apple M5 Pro, 48 GB, `Inkling-2-Mini-Q4_K_M.gguf`, greedy)
 
