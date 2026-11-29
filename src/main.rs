@@ -143,7 +143,8 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env; implies --kv-stitch unless --no-kv-stitch)
   --ikv-key-env NAME
                     use a >= 32-byte HMAC-SHA256 secret key from the named environment variable (required with --ikv-dir)
-  -n MAX            positive default Chat Completions reply budget (default 16384)";
+  -n MAX            positive default Chat Completions reply budget (default 16384, or half of --ctx when --ctx is
+                    16384 or less)";
 
 const IKV_USAGE: &str = "usage:
   inky ikv pack -i <file_or_dir> -o <file.ikv_or_dir> --ikv-key-env <NAME> [-m PATH] [-c N] [--kv4|--kv8|--fp16|--exact] [--no-mpp]
@@ -449,6 +450,7 @@ fn parse_serve(
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
+    let mut max_tokens_set = false;
     let mut explicit_kv8 = false;
     let mut explicit_kv4 = false;
     let mut explicit_fp16 = false;
@@ -476,7 +478,10 @@ fn parse_serve(
                 serve::validate_effort(v)?;
                 o.effort = parse_effort(flag, v)?;
             }
-            "-n" => o.max_tokens = parse_usize(flag, value()?)?,
+            "-n" => {
+                o.max_tokens = parse_usize(flag, value()?)?;
+                max_tokens_set = true;
+            }
             "--key-env" | "--api-key-env" => {
                 let name = value()?;
                 let key = read_key(name).map_err(|error| match error {
@@ -526,6 +531,10 @@ fn parse_serve(
             "--allow-unauthenticated-non-loopback" => allow_unauthenticated = true,
             _ => return Err(format!("unknown serve option {flag}\n\n{SERVE_USAGE}")),
         }
+    }
+    if !max_tokens_set && o.max_tokens >= o.ctx {
+        // the default reply budget does not fit a context this small
+        o.max_tokens = (o.ctx / 2).max(1);
     }
     if explicit_kv8 && explicit_kv4 {
         return Err("--kv4 cannot be combined with --kv8".into());
@@ -773,6 +782,26 @@ mod cli_tests {
             "NONUNICODE" => Err(std::env::VarError::NotUnicode("secret data".into())),
             _ => Err(std::env::VarError::NotPresent),
         })
+    }
+
+    #[test]
+    fn serving_default_reply_budget_fits_a_small_context() {
+        let budget = |args: &[&str]| {
+            let o = serve_args(args).unwrap();
+            (o.ctx, o.max_tokens)
+        };
+        // the default stays 16384 wherever it is below the context
+        assert_eq!(budget(&["-c", "131072"]), (131072, 16384));
+        assert_eq!(budget(&["-c", "24576"]), (24576, 16384));
+        assert_eq!(budget(&["-c", "16448"]), (16448, 16384));
+        // at 16384 and below it becomes half of the context
+        assert_eq!(budget(&["-c", "16384"]), (16384, 8192));
+        assert_eq!(budget(&["-c", "8192"]), (8192, 4096));
+        assert_eq!(budget(&["-c", "64"]), (64, 32));
+        // the order of the flags does not matter, and an explicit -n is kept as given
+        assert_eq!(budget(&["-n", "100", "-c", "8192"]), (8192, 100));
+        assert_eq!(budget(&["-c", "8192", "-n", "8192"]), (8192, 8192));
+        assert_eq!(budget(&["-c", "24576", "-n", "20000"]), (24576, 20000));
     }
 
     #[test]
