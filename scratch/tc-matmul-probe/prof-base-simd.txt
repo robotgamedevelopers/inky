@@ -1,0 +1,55 @@
+[inky] not in inky mode: the GPU keeps the macOS default limit (sudo inky tune-memory installs inky mode; tuning m5-max-128gb, default_lanes 64)
+[inky] loaded Inkling-2-Mini-Q4_K_M.gguf (16.3 GiB mapped, 73.2 MiB params) in 1.44s
+[inky] warmed 16.3 GiB of weights in 1s
+lane budget 76.2 GiB
+8007 tokens of text; KV per lane at 8000: 0.4 GiB
+    ctx   prefill t/s      TTFT s   1 stream t/s  lanes   lanes t/s      gain  GPU GiB
+   8000          1945         4.1           66.2     16       255.2     3.86x     25.3
+profile: 16 lanes at ctx 8000 (decode position 8005), kv=Fp16 sparse_topk=None anchors=4
+  plain step 61.209 ms GPU (median of 5); profiled step 67.037 ms GPU in 891 encoders (+5.828 ms for the split), 1.0000 ns/tick
+            class        ms      % dispatches
+        attention    20.068  29.9%       1536
+      MoE experts    20.041  29.9%         96
+            dense     9.204  13.7%        192
+    dense lm_head     3.297   4.9%          1
+        ShortConv     3.199   4.8%       3072
+       mix + norm     3.030   4.5%        121
+        MoE route     2.680   4.0%         96
+             ctrl     1.424   2.1%         96
+      MoE combine     0.197   0.3%         48
+            embed     0.009   0.0%         16
+   sum of classes    63.148  94.2%
+     unattributed     3.889   5.8%  (profiled step minus the classes: encoder transitions)
+                           k_moe_dec_sg4    20.041 ms     96
+                           k_attn [attn]    18.770 ms    768
+                    k_gemm_dec_sg4 [qkv]     3.430 ms     48
+                    k_gemm_sg4 [lm_head]     3.297 ms      1
+                     k_gemm_dec_sg4 [wo]     2.920 ms     48
+              k_gemm_dec_sg4 [ctrl_down]     2.710 ms     48
+                 k_postconv_b [ffn_post]     1.633 ms    768
+       k_moe_topk_route_dec [topk_route]     1.389 ms     48
+                k_attn_combine [combine]     1.298 ms    768
+                 k_gemm_dec_sg4 [router]     1.291 ms     48
+                  k_postconv_b [wo_post]     1.068 ms    768
+                  k_ctrl_gf [ctrl_apply]     1.023 ms     48
+                  k_mix_b_2_4 [mix_attn]     0.716 ms     24
+                   k_mix_b_4_1 [mix_ffn]     0.403 ms     18
+              k_ctrl_apply_b [ctrl_norm]     0.401 ms     48
+                   k_mix_b_3_1 [mix_ffn]     0.329 ms     18
+                  k_mix_b_4_1 [mix_attn]     0.304 ms     13
+                  k_mix_b_3_1 [mix_attn]     0.286 ms     15
+                   k_state_upd [wo_post]     0.278 ms    768
+                   k_mix_b_5_1 [mix_ffn]     0.234 ms      6
+                  k_state_upd [ffn_post]     0.220 ms    768
+                 k_moe_comb_h [moe_comb]     0.197 ms     48
+                  k_mix_b_5_1 [mix_attn]     0.160 ms      4
+                       k_tohalf [gather]     0.144 ms     48
+                  k_mix_b_2_1 [mix_attn]     0.119 ms      7
+                  k_mix_b_4_3 [mix_attn]     0.114 ms      3
+                   k_mix_b_2_1 [mix_ffn]     0.109 ms      6
+                  k_mix_b_3_3 [mix_attn]     0.095 ms      3
+                  k_mix_b_5_3 [mix_attn]     0.064 ms      1
+                  k_mix_b_2_3 [mix_attn]     0.044 ms      1
+                   k_mix_b_5_1 [out_mix]     0.039 ms      1
+                   k_mix_b_id [mix_attn]     0.014 ms      1
+                         k_embed [embed]     0.009 ms     16

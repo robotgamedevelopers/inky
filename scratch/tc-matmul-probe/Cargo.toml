@@ -1,0 +1,14 @@
+[package]
+name = "tcprobe"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+block2 = "0.6"
+libc = "0.2"
+
+[profile.dev]
+opt-level = 2
