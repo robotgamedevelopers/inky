@@ -7462,7 +7462,33 @@ fn main() {
             let lane = Lane::new(&eng);
             let eng = eng.on(&lane);
             if std::env::var("INK_KB_DEC").is_ok() {
-                for t in [1, 32, 64, 65, 96, 128] {
+                if std::env::var_os("INK_KB_ALL").is_some() {
+                    for t in [1, 2, 4, 8, 16, 32, 64, 96, 128] {
+                        let mut ref_hash = None;
+                        let mut parts = Vec::new();
+                        for mode in engine::DecRingMode::ALL {
+                            let (gd, gm, h) = eng.kbench_dec_mode(t, mode);
+                            if let Some(rh) = ref_hash {
+                                assert_eq!(
+                                    h, rh,
+                                    "0-bit diff violated at t={t} for mode {}: {h:016x} != {rh:016x}",
+                                    mode.label()
+                                );
+                            } else {
+                                ref_hash = Some(h);
+                            }
+                            parts.push(format!("{}: d={gd:5.1} e={gm:5.1}", mode.label()));
+                        }
+                        println!(
+                            "dec t={t:>3} [{}]: {} (hash {:016x})",
+                            if ref_hash.is_some() { "0-bit exact" } else { "-" },
+                            parts.join(" | "),
+                            ref_hash.unwrap_or(0)
+                        );
+                    }
+                    return;
+                }
+                for t in [1, 2, 8, 32, 64, 65, 96, 128] {
                     let (gd, gm, h) = eng.kbench_dec(t);
                     println!("dec t={t:>3}: dense {gd:6.1} GB/s, experts {gm:6.1} GB/s, outputs {h:016x}");
                 }

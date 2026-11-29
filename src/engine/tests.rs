@@ -5509,3 +5509,178 @@ fn arith_knobs_sparse_ceiling_matches_sparse_decode_plan_passthrough_exactly() {
         }
     }
 }
+
+
+#[test]
+fn dec_ring_modes_host_names_call_arities_and_s16_bit_parity() {
+    use crate::engine::{parse_dec_ring_mode, DecRingMode, KERNELS};
+
+    assert_eq!(parse_dec_ring_mode(None).unwrap(), DecRingMode::Ring16k);
+    assert_eq!(parse_dec_ring_mode(Some("")).unwrap(), DecRingMode::Ring16k);
+    assert_eq!(parse_dec_ring_mode(Some("16k")).unwrap(), DecRingMode::Ring16k);
+    assert_eq!(parse_dec_ring_mode(Some("8k_k2")).unwrap(), DecRingMode::Ring8kK2);
+    assert_eq!(parse_dec_ring_mode(Some("8k_s16")).unwrap(), DecRingMode::Ring8kS16);
+    assert_eq!(parse_dec_ring_mode(Some("sg4")).unwrap(), DecRingMode::Sg4);
+    assert!(parse_dec_ring_mode(Some("bogus")).is_err());
+
+    assert!(DecRingMode::Ring16k.all_sg8());
+    assert!(DecRingMode::Ring8kK2.all_sg8());
+    assert!(DecRingMode::Ring8kS16.all_sg8());
+    assert!(!DecRingMode::Sg4.all_sg8());
+    assert_eq!(DecRingMode::Sg4.gemm_kernel(32), ("k_gemm_dec_sg4", 128));
+    assert_eq!(DecRingMode::Sg4.gemm_kernel(65), ("k_gemm_dec_sg8", 256));
+    assert_eq!(DecRingMode::Ring16k.gemm_kernel(1), ("k_gemm_dec_sg8", 256));
+    assert_eq!(DecRingMode::Ring8kK2.gemm_kernel(1), ("k_gemm_dec_sg8_8k2", 256));
+    assert_eq!(DecRingMode::Ring8kS16.gemm_kernel(1), ("k_gemm_dec_sg8_8ks16", 256));
+
+    // Verify every template-instantiated decode GEMM / MoE kernel in KERNELS has a matching
+    // [[host_name("...")]] declaration in prefill.metal, and verify helper call argument counts!
+    let prefill_src = include_str!("../prefill.metal");
+    for &name in KERNELS {
+        if name.starts_with("k_gemm_dec_sg") || name.starts_with("k_moe_dec_sg") {
+            let needle = format!("[[host_name(\"{name}\")]]");
+            assert!(
+                prefill_src.contains(&needle),
+                "missing Metal template instantiation {needle} in src/prefill.metal"
+            );
+        }
+    }
+    for (fn_name, expected_args) in [("wstage_16x128(", 7usize), ("wstage_16x128_s16(", 6usize)] {
+        let mut search_from = 0usize;
+        let mut call_count = 0usize;
+        while let Some(rel) = prefill_src[search_from..].find(fn_name) {
+            let start = search_from + rel;
+            let prefix = &prefill_src[start.saturating_sub(12)..start];
+            let args_start = start + fn_name.len();
+            let mut depth = 1i32;
+            let mut commas = 0usize;
+            let mut pos = args_start;
+            let bytes = prefill_src.as_bytes();
+            while pos < bytes.len() && depth > 0 {
+                match bytes[pos] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    b',' if depth == 1 => commas += 1,
+                    _ => {}
+                }
+                pos += 1;
+            }
+            assert_eq!(depth, 0, "unbalanced parens at {fn_name}");
+            if !prefix.contains("void ") {
+                call_count += 1;
+            }
+            assert_eq!(
+                commas + 1,
+                expected_args,
+                "{fn_name} at byte {start} has {} args, expected {expected_args}",
+                commas + 1
+            );
+            search_from = pos;
+        }
+        assert!(call_count >= 2, "expected >= 2 calls to {fn_name}, found {call_count}");
+    }
+
+    // Verify 0-bit parity of 8-weight `s16` slicing against 16-weight `sub` slicing across Q4_K, Q6_K, Q5_0!
+    let mut raw = [0u8; 256];
+    for (i, b) in raw.iter_mut().enumerate() {
+        *b = ((i * 131 + 17) & 0xff) as u8;
+    }
+    let u32_le = |s: &[u8]| u32::from_le_bytes(s[..4].try_into().unwrap());
+
+    // Q4_K (128 weights = 8x16 vs 16x8)
+    for half_sb in 0..2usize {
+        let mut ref128 = Vec::with_capacity(128);
+        for sub in 0..8usize {
+            let j = half_sb * 4 + sub / 2;
+            let hp = sub & 1;
+            let base = (j / 2) * 32 + hp * 16;
+            let sh = (j & 1) * 4;
+            for w in 0..4usize {
+                let v = (u32_le(&raw[base + w * 4..]) >> sh) & 0x0F0F_0F0F;
+                ref128.extend(v.to_le_bytes().map(|x| (j as u32) << 8 | u32::from(x)));
+            }
+        }
+        let mut got128 = Vec::with_capacity(128);
+        for sub16 in 0..16usize {
+            let sub = sub16 / 2;
+            let hi8 = sub16 & 1;
+            let j = half_sb * 4 + sub / 2;
+            let hp = sub & 1;
+            let base = (j / 2) * 32 + hp * 16 + hi8 * 8;
+            let sh = (j & 1) * 4;
+            for w in 0..2usize {
+                let v = (u32_le(&raw[base + w * 4..]) >> sh) & 0x0F0F_0F0F;
+                got128.extend(v.to_le_bytes().map(|x| (j as u32) << 8 | u32::from(x)));
+            }
+        }
+        assert_eq!(got128, ref128, "Q4_K s16 mismatch at half_sb={half_sb}");
+    }
+
+    // Q6_K (128 weights = 8x16 vs 16x8)
+    for n in 0..2usize {
+        let mut ref128 = Vec::with_capacity(128);
+        for sub in 0..8usize {
+            let g = sub / 2;
+            let hp = sub & 1;
+            let l0 = hp * 16;
+            let s4 = (g >> 1) * 4;
+            let s2 = 2 * g;
+            for i in 0..4usize {
+                let ql = u32_le(&raw[64 * n + (g & 1) * 32 + l0 + i * 4..]);
+                let qh = u32_le(&raw[32 * n + l0 + i * 4..]);
+                let u6 = ((ql >> s4) & 0x0F0F_0F0F) | (((qh >> s2) & 0x0303_0303) << 4);
+                ref128.extend(u6.to_le_bytes());
+            }
+        }
+        let mut got128 = Vec::with_capacity(128);
+        for sub16 in 0..16usize {
+            let sub = sub16 / 2;
+            let hi8 = sub16 & 1;
+            let g = sub / 2;
+            let hp = sub & 1;
+            let l0 = hp * 16 + hi8 * 8;
+            let s4 = (g >> 1) * 4;
+            let s2 = 2 * g;
+            for i in 0..2usize {
+                let ql = u32_le(&raw[64 * n + (g & 1) * 32 + l0 + i * 4..]);
+                let qh = u32_le(&raw[32 * n + l0 + i * 4..]);
+                let u6 = ((ql >> s4) & 0x0F0F_0F0F) | (((qh >> s2) & 0x0303_0303) << 4);
+                got128.extend(u6.to_le_bytes());
+            }
+        }
+        assert_eq!(got128, ref128, "Q6_K s16 mismatch at n={n}");
+    }
+
+    // Q5_0 (128 weights = 4 blocks x 32 weights)
+    let mut ref_q5 = Vec::with_capacity(128);
+    for sub in 0..8usize {
+        let blk = sub / 2;
+        let hp = sub & 1;
+        let hb = u32::from(u16::from_le_bytes(raw[blk * 22 + 2 + hp * 2..][..2].try_into().unwrap()));
+        let sh = hp * 4;
+        for i in 0..4usize {
+            let v = u32_le(&raw[blk * 22 + 6 + i * 4..]);
+            let nib = (v >> sh) & 0x0F0F_0F0F;
+            let h5 = (((hb >> (4 * i)) & 0xF) * 0x0020_4081) & 0x0101_0101;
+            let q = nib | ((0x0101_0101u32.wrapping_sub(h5)).wrapping_mul(0xF0));
+            ref_q5.extend(q.to_le_bytes());
+        }
+    }
+    let mut got_q5 = Vec::with_capacity(128);
+    for sub16 in 0..16usize {
+        let sub = sub16 / 2;
+        let hi8 = sub16 & 1;
+        let blk = sub / 2;
+        let hp = sub & 1;
+        let hb = u32::from(u16::from_le_bytes(raw[blk * 22 + 2 + hp * 2..][..2].try_into().unwrap())) >> (hi8 * 8);
+        let sh = hp * 4;
+        for i in 0..2usize {
+            let v = u32_le(&raw[blk * 22 + 6 + hi8 * 8 + i * 4..]);
+            let nib = (v >> sh) & 0x0F0F_0F0F;
+            let h5 = (((hb >> (4 * i)) & 0xF) * 0x0020_4081) & 0x0101_0101;
+            let q = nib | ((0x0101_0101u32.wrapping_sub(h5)).wrapping_mul(0xF0));
+            got_q5.extend(q.to_le_bytes());
+        }
+    }
+    assert_eq!(got_q5, ref_q5, "Q5_0 s16 mismatch");
+}

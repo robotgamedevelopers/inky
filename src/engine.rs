@@ -183,6 +183,80 @@ const MOE_DEC_CLS: [(&str, usize, usize); NTC_DEC] = [
     ("k_moe_dec_sg8", 128, 256),
     ("k_moe_dec_sg4", 64, 128),
 ];
+
+/// Decode weight-ring staging mode (`INK_DEC_RING=16k|8k_k2|8k_s16|sg4`).
+/// All four modes stage identical `half` weights and execute identical `matmul2d(16, 16, 128)`
+/// k-steps (0-bit output diff); `16k`, `8k_k2`, and `8k_s16` run 256-thread staging across all
+/// `1..=128`-token MoE and dense tiles, while `sg4` preserves the 128-thread `<= 64` control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecRingMode {
+    Ring16k,
+    Ring8kK2,
+    Ring8kS16,
+    Sg4,
+}
+
+impl DecRingMode {
+    pub const ALL: [DecRingMode; 4] = [
+        DecRingMode::Sg4,
+        DecRingMode::Ring16k,
+        DecRingMode::Ring8kK2,
+        DecRingMode::Ring8kS16,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DecRingMode::Ring16k => "16k",
+            DecRingMode::Ring8kK2 => "8k_k2",
+            DecRingMode::Ring8kS16 => "8k_s16",
+            DecRingMode::Sg4 => "sg4",
+        }
+    }
+
+    pub fn gemm_kernel(self, t: usize) -> (&'static str, usize) {
+        match self {
+            DecRingMode::Ring16k => ("k_gemm_dec_sg8", 256),
+            DecRingMode::Ring8kK2 => ("k_gemm_dec_sg8_8k2", 256),
+            DecRingMode::Ring8kS16 => ("k_gemm_dec_sg8_8ks16", 256),
+            DecRingMode::Sg4 => {
+                if t > 64 {
+                    ("k_gemm_dec_sg8", 256)
+                } else {
+                    ("k_gemm_dec_sg4", 128)
+                }
+            }
+        }
+    }
+
+    pub fn moe_sg8_kernel(self) -> &'static str {
+        match self {
+            DecRingMode::Ring16k | DecRingMode::Sg4 => "k_moe_dec_sg8",
+            DecRingMode::Ring8kK2 => "k_moe_dec_sg8_8k2",
+            DecRingMode::Ring8kS16 => "k_moe_dec_sg8_8ks16",
+        }
+    }
+
+    pub fn all_sg8(self) -> bool {
+        !matches!(self, DecRingMode::Sg4)
+    }
+}
+
+pub fn parse_dec_ring_mode(raw: Option<&str>) -> Result<DecRingMode, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("16k") => Ok(DecRingMode::Ring16k),
+        Some("8k_k2") => Ok(DecRingMode::Ring8kK2),
+        Some("8k_s16") => Ok(DecRingMode::Ring8kS16),
+        Some("sg4") => Ok(DecRingMode::Sg4),
+        Some(other) => Err(format!(
+            "INK_DEC_RING={other:?}: expected one of 16k, 8k_k2, 8k_s16, sg4"
+        )),
+    }
+}
+
+pub fn dec_ring_mode_from_env() -> DecRingMode {
+    let val = std::env::var("INK_DEC_RING").ok();
+    parse_dec_ring_mode(val.as_deref()).unwrap_or_else(|e| panic!("{e}"))
+}
 pub const MAX_SPLIT: usize = 256;
 /// Maximum decode lanes grouped onto one shared-KV tile read in `k_attn_grp_dec`.
 pub const DEC_GRP_MAX: usize = 8;
@@ -302,11 +376,15 @@ pub const KERNELS: &[&str] = &[
     "k_gemm_sg8",
     "k_gemm_sg4",
     "k_gemm_dec_sg8",
+    "k_gemm_dec_sg8_8k2",
+    "k_gemm_dec_sg8_8ks16",
     "k_gemm_dec_sg4",
     "k_gemm_bf16_dec",
     "k_moe_sg8",
     "k_moe_sg4",
     "k_moe_dec_sg8",
+    "k_moe_dec_sg8_8k2",
+    "k_moe_dec_sg8_8ks16",
     "k_moe_dec_sg4",
     "k_ctrl_gf",
     "k_moe_route3",
@@ -1015,7 +1093,8 @@ struct TopkRouteDecArgs {
     dn_y: u32,
     no_grp: u32,
     tiles_off: [u32; NTC_DEC],
-    pad: [u32; 2],
+    all_sg8: u32,
+    pad1: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -4394,10 +4473,18 @@ impl Engine {
     /// Returns (dense GB/s, expert GB/s, hash). It calls the kernels directly, so it also runs where hgemm is off (M3,
     /// whose tensor layout probe fails) in a build with MPP on; without MPP the kernel lookup panics.
     pub fn kbench_dec(&self, t: usize) -> (f64, f64, u64) {
+        self.kbench_dec_mode(t, dec_ring_mode_from_env())
+    }
+
+    pub fn kbench_dec_mode(&self, t: usize, mode: DecRingMode) -> (f64, f64, u64) {
         kbench_dec_tokens(t).unwrap_or_else(|err| panic!("{err}"));
         self.ensure_batch(t.max(self.chunk));
         let b = self.ba.get();
-        let (cls, tg) = if t > 64 { (0, 256) } else { (1, 128) };
+        let (cls, moe_name, tg) = if mode.all_sg8() || t > 64 {
+            (0, mode.moe_sg8_kernel(), 256)
+        } else {
+            (1, MOE_DEC_CLS[1].0, 128)
+        };
         let es = E as u32;
         {
             let a = self.act.borrow().contents().as_ptr() as *mut u32;
@@ -4439,15 +4526,15 @@ impl Engine {
                 pad0: 0,
                 pad1: 0,
             };
-            e.pso(&self.gpu.pso(MOE_DEC_CLS[cls].0));
+            e.pso(&self.gpu.pso(moe_name));
             e.bytes(&g, 5);
             e.dispatch((8, if situ { FF / 8 } else { E / 16 }, 1), tg);
             e.barrier();
         };
         let dense = |e: &Enc, l: &Layer| {
             let segs = [Engine::hseg(&l.wk, b.xh[0], b.k), Engine::hseg(&l.wv, b.xh[0], b.v)];
-            self.gemm_h_dec(e, C_QKV, &segs, t, true);
-            self.gemm_h_dec(e, C_WO, &[Engine::hseg(&l.wo, b.agh, b.wo_y)], t, true);
+            self.gemm_h_dec_mode(e, C_QKV, &segs, t, true, mode);
+            self.gemm_h_dec_mode(e, C_WO, &[Engine::hseg(&l.wo, b.agh, b.wo_y)], t, true, mode);
         };
         let run = |f: &dyn Fn(&Enc)| {
             let cb = self.gpu.cmd();
@@ -5386,6 +5473,9 @@ impl Engine {
         }
     }
     fn gemm_h_dec(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize, dec: bool) {
+        self.gemm_h_dec_mode(e, cls, segs, t, dec, dec_ring_mode_from_env());
+    }
+    fn gemm_h_dec_mode(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize, dec: bool, mode: DecRingMode) {
         if !dec || t > MAX_SPANS || std::env::var_os("INK_OLD_MOE_DEC").is_some() {
             self.gemm_h(e, cls, segs, t);
             return;
@@ -5397,11 +5487,8 @@ impl Engine {
             a.seg[i].tile_start = tiles;
             tiles += sg.nrows.div_ceil(16);
         }
-        if t > 64 {
-            self.go(e, cls, "k_gemm_dec_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256);
-        } else {
-            self.go(e, cls, "k_gemm_dec_sg4", &a, (1, tiles as usize, 1), 128);
-        }
+        let (kname, tg) = mode.gemm_kernel(t);
+        self.go(e, cls, kname, &a, (t.div_ceil(128), tiles as usize, 1), tg);
     }
     fn hseg(w: &QW, xh: u32, out: u32) -> HSeg {
         HSeg {
@@ -8431,9 +8518,11 @@ impl Engine {
         let tile = 32usize;
         let old_moe_dec = std::env::var_os("INK_OLD_MOE_DEC").is_some();
         let grp_moe_dec = dec && self.hgemm && n <= MAX_SPANS && !old_moe_dec;
+        let dec_ring_mode = if grp_moe_dec { dec_ring_mode_from_env() } else { DecRingMode::Ring16k };
         let dec_tl_offs = if self.no_grp_moe.get() { [b.tl[0], b.sk] } else { b.tl };
         if grp_moe_dec {
             let no_grp = self.no_grp_moe.get();
+            let all_sg8 = !no_grp && dec_ring_mode.all_sg8();
             let tra = TopkRouteDecArgs {
                 logits_off: b.rlog,
                 bias_off: l.exp_bias,
@@ -8448,7 +8537,8 @@ impl Engine {
                 dn_y: (E / 16) as u32,
                 no_grp: no_grp as u32,
                 tiles_off: dec_tl_offs,
-                pad: [0; 2],
+                all_sg8: all_sg8 as u32,
+                pad1: 0,
             };
             self.go(e, C_TOPK, "k_moe_topk_route_dec", &tra, (1, 1, 1), 1024);
         } else if use_fused_topk_route3(self.hgemm, n) {
@@ -8535,9 +8625,21 @@ impl Engine {
             self.tohalf_x(e, C_GATHER, sh(b.fh, E / 2), E, b.xgh, E, E, n * TOPK, Some(b.perm), true);
             e.barrier();
             if grp_moe_dec {
-                let cls_start = if self.no_grp_moe.get() || n <= 64 { 1 } else { 0 };
+                let no_grp = self.no_grp_moe.get();
+                let all_sg8 = !no_grp && dec_ring_mode.all_sg8();
+                let moe_dec_cls = [
+                    (dec_ring_mode.moe_sg8_kernel(), 128usize, 256usize),
+                    MOE_DEC_CLS[1],
+                ];
+                let (cls_start, cls_end) = if all_sg8 {
+                    (0, 1)
+                } else if no_grp || n <= 64 {
+                    (1, NTC_DEC)
+                } else {
+                    (0, NTC_DEC)
+                };
                 if self.skip.get() & (1 << C_GU) == 0 {
-                    for (c, (name, _, tg)) in MOE_DEC_CLS.iter().enumerate().skip(cls_start) {
+                    for (c, (name, _, tg)) in moe_dec_cls.iter().enumerate().take(cls_end).skip(cls_start) {
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32,
                             w_hi: (l.gu.off >> 32) as u32,
@@ -8567,7 +8669,7 @@ impl Engine {
                     e.barrier();
                 }
                 if self.skip.get() & (1 << C_DOWN) == 0 {
-                    for (c, (name, _, tg)) in MOE_DEC_CLS.iter().enumerate().skip(cls_start) {
+                    for (c, (name, _, tg)) in moe_dec_cls.iter().enumerate().take(cls_end).skip(cls_start) {
                         let d = MoeGemmHArgs {
                             w_lo: l.dn.off as u32,
                             w_hi: (l.dn.off >> 32) as u32,
