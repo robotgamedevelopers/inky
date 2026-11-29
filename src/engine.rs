@@ -46,6 +46,11 @@ const KGUARD: usize = 64;
 /// k_attn_h's key tile (AK in prefill.metal): a prefill span's attention reads keys up to the next multiple of this
 const ATT_AK: usize = 64;
 /// most spans one step can carry (each has a logits row in the batch arena)
+///
+/// Stays 128 (roadmap t-later-moe-bus-256 wants 256). Blocked by: KV4 (half the per-lane cache) is only on
+/// emma/kv4-wht, not main, so 256 lanes do not fit beside the weights; `guided_rows` packs spans into a u128; and
+/// the batch-arena bounds tested against it (`DecodeSpanDesc[MAX_SPANS]` before `ar.part`, `MAX_SPANS * 512` split
+/// scratch, `lg_rows`) and `MAX_SPANS_DB` in main.rs need re-modelling at 256.
 pub const MAX_SPANS: usize = 128;
 /// process-wide default for `Engine::load`: keep only part of the (exact, fp16) K/V cache in memory while generating and
 /// stream the older part from a temporary file on every token (`--kv-disk`)
@@ -4323,6 +4328,101 @@ impl Engine {
             }
         }
         best
+    }
+
+    /// dev: the decode tensor kernels at `t` tokens (`k_gemm_dec_sg8` / `k_moe_dec_sg8` above 64, sg4 below) on every
+    /// layer's real weights: wk, wv and wo as a decode step dispatches them, and 8 synthetic full tiles of `t` tokens
+    /// through each layer's expert gate_up and down. Inputs are fixed half patterns, so the FNV hash of every output
+    /// after every layer is the 0-bit check between two builds; the rates are weight bytes over the best of 7 GPU times.
+    /// Returns (dense GB/s, expert GB/s, hash). It calls the kernels directly, so it also runs where hgemm is off (M3,
+    /// whose tensor layout probe fails) in a build with MPP on; without MPP the kernel lookup panics.
+    pub fn kbench_dec(&self, t: usize) -> (f64, f64, u64) {
+        kbench_dec_tokens(t).unwrap_or_else(|err| panic!("{err}"));
+        self.ensure_batch(t.max(self.chunk));
+        let b = self.ba.get();
+        let (cls, tg) = if t > 64 { (0, 256) } else { (1, 128) };
+        let es = E as u32;
+        {
+            let a = self.act.borrow().contents().as_ptr() as *mut u32;
+            for i in b.vec0 as usize..b.end as usize {
+                let h = |x: usize| 0x3000 | (x * 7919 % 0x800) as u32 | ((x >> 3) as u32 & 1) << 15;
+                unsafe { *a.add(i) = h(2 * i) | h(2 * i + 1) << 16 };
+            }
+            for j in 0..8 {
+                let tl = [(j * 16) as u32, (j * t) as u32, t as u32, 0];
+                for (k, v) in tl.iter().enumerate() {
+                    unsafe { *a.add(b.tl[cls] as usize + j * 4 + k) = *v };
+                }
+            }
+            unsafe { *a.add(b.ind as usize) = 8 };
+            for i in 0..8 * t {
+                unsafe { *a.add(b.aw as usize + i) = 0.125f32.to_bits() };
+            }
+        }
+        let moe = |e: &Enc, w: &QW, situ: bool| {
+            let g = MoeGemmHArgs {
+                w_lo: w.off as u32,
+                w_hi: (w.off >> 32) as u32,
+                expert_bytes: w.expert_bytes as u32,
+                row_bytes: w.row_bytes,
+                wtype: w.ty,
+                nrows: if situ { (2 * FF) as u32 } else { es },
+                k: if situ { es } else { FF as u32 },
+                xh_off: if situ { b.xgh } else { b.acth },
+                tiles_off: b.tl[cls],
+                ntiles_off: b.ind,
+                out_off: if situ { b.acth } else { b.yd },
+                ldo: if situ { FF as u32 } else { es },
+                situ: situ as u32,
+                aw_off: b.aw,
+                beta: self.situ_beta,
+                lbeta: self.situ_lbeta,
+                gs_lo: w.gs as u32,
+                gs_hi: (w.gs >> 32) as u32,
+                pad0: 0,
+                pad1: 0,
+            };
+            e.pso(&self.gpu.pso(MOE_DEC_CLS[cls].0));
+            e.bytes(&g, 5);
+            e.dispatch((8, if situ { FF / 8 } else { E / 16 }, 1), tg);
+            e.barrier();
+        };
+        let dense = |e: &Enc, l: &Layer| {
+            let segs = [Engine::hseg(&l.wk, b.xh[0], b.k), Engine::hseg(&l.wv, b.xh[0], b.v)];
+            self.gemm_h_dec(e, C_QKV, &segs, t, true);
+            self.gemm_h_dec(e, C_WO, &[Engine::hseg(&l.wo, b.agh, b.wo_y)], t, true);
+        };
+        let run = |f: &dyn Fn(&Enc)| {
+            let cb = self.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.bind_eng(&e);
+            f(&e);
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            Self::assert_cmd_ok(&cb, "kbench_dec");
+            cb.GPUEndTime() - cb.GPUStartTime()
+        };
+        let mut h = 0xcbf29ce484222325u64;
+        for l in &self.layers {
+            run(&|e| {
+                dense(e, l);
+                moe(e, &l.gu, true);
+                moe(e, &l.dn, false);
+            });
+            for (off, n) in [(b.k, t * l.wk.rows as usize), (b.v, t * l.wv.rows as usize), (b.wo_y, t * E), (b.acth, 8 * t * FF / 2), (b.yd, 8 * t * E / 2)] {
+                for x in self.borrow_act_slice::<u32>(off as usize, n, "kbench_dec").iter() {
+                    h = (h ^ *x as u64).wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        let rate = |f: &dyn Fn(&Enc), bytes: usize| (1..8).map(|_| run(f)).fold(f64::MAX, f64::min).recip() * bytes as f64 / 1e9;
+        let wb = |w: &QW| w.rows as usize * w.row_bytes as usize;
+        let dense_b: usize = self.layers.iter().map(|l| wb(&l.wk) + wb(&l.wv) + wb(&l.wo)).sum();
+        let moe_b: usize = self.layers.iter().map(|l| 8 * (2 * FF * l.gu.row_bytes as usize + E * l.dn.row_bytes as usize)).sum();
+        let gd = rate(&|e| self.layers.iter().for_each(|l| dense(e, l)), dense_b);
+        let gm = rate(&|e| self.layers.iter().for_each(|l| { moe(e, &l.gu, true); moe(e, &l.dn, false) }), moe_b);
+        (gd, gm, h)
     }
 
     /// micro-benchmark a MoE-down variant over all layers' down experts (random-ish expert picks)
@@ -11042,6 +11142,12 @@ fn sync_blocked_lane_table(pools: &crate::blocks::BlockPools, lane: &Lane, p0: u
         }
     }
     (full_written, win_written)
+}
+
+/// `kbench_dec` token counts: one 16x128 decode tile class covers 1..=128 tokens (a k_moe_dec_sg8 tile holds at most
+/// 128), and more would leave rows unwritten but hashed (finding from Emma Gemini's cold review).
+fn kbench_dec_tokens(t: usize) -> Result<(), String> {
+    if (1..=128).contains(&t) { Ok(()) } else { Err(format!("kbench_dec: {t} tokens, the decode tiles take 1..=128")) }
 }
 
 fn guided_rows(omegas: &[f32]) -> u128 {

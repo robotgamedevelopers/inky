@@ -7424,6 +7424,13 @@ fn main() {
             let eng = Engine::load(&o.model, 4096);
             let lane = Lane::new(&eng);
             let eng = eng.on(&lane);
+            if std::env::var("INK_KB_DEC").is_ok() {
+                for t in [1, 32, 64, 65, 96, 128] {
+                    let (gd, gm, h) = eng.kbench_dec(t);
+                    println!("dec t={t:>3}: dense {gd:6.1} GB/s, experts {gm:6.1} GB/s, outputs {h:016x}");
+                }
+                return;
+            }
             if std::env::var("INK_KB_Q4").is_ok() {
                 for (n, nr, nsg) in [
                     ("kb_dev_2_2", 2, 2),
