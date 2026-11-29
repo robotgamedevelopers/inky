@@ -88,7 +88,7 @@ INKY_SERVE_KEY="$YOUR_SECRET" \
 | `--kv8` | off | 8-bit K/V cache: doubles paged `BlockPool` capacity and halves KV read bandwidth (NOT exact; default is fp16) |
 | `--spill-dir DIR` | unset | Optional NVMe SSD spill directory for LRU-evicted `ServeBlockCache` checkpoints (`--max-spill-bytes` caps disk usage) |
 | `--record-dir DIR` | unset | Optional private (`0700`) JSONL card-turn recording directory (`--record-max-bytes` caps per-file rotation) |
-| `-n MAX` | 16384 | Positive default reply budget for Chat Completions. Messages requires `max_tokens` in the request. |
+| `-n MAX` | 16384, or half of `-c` when `-c` is 16384 or less | Positive default reply budget for Chat Completions. Messages requires `max_tokens` in the request. |
 
 An unkeyed server binds only to loopback by default. A private non-loopback address requires `--key-env` or `--allow-unauthenticated-non-loopback`; public routable bind addresses are refused. If you pass `--key-env`, startup requires a usable key in the named variable.
 
