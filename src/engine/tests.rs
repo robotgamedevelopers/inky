@@ -5708,7 +5708,6 @@ fn kbench_dec_refuses_more_than_one_tile() {
 fn att_tg_rows_matches_the_kernel() {
     assert!(include_str!("../kernels.metal").contains(&format!("#define ATT_TG_ROWS {ATT_TG_ROWS}\n")));
     assert!(include_str!("../prefill.metal").contains(&format!("#define TC_ATT_ROWS {TC_ATT_TG_ROWS}u\n")));
-    assert!(arith_env_override(|name| name == "INK_NO_TC_ATTN"));
 }
 
 #[test]
@@ -5755,7 +5754,7 @@ fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
     assert!(!sparse_imm.matches_crosspath_at(imm_ceil));
 
     // Every uncovered knob turns the gate off completely (ceiling == Some(0)).
-    let rejects: [(&str, ArithKnobs); 12] = [
+    let rejects: [(&str, ArithKnobs); 14] = [
         ("no_mpp", ArithKnobs { use_mpp: false, ..ArithKnobs::CROSSPATH }),
         ("no_tensor", ArithKnobs { tensor: false, ..ArithKnobs::CROSSPATH }),
         ("no_hgemm", ArithKnobs { hgemm: false, ..ArithKnobs::CROSSPATH }),
@@ -5768,6 +5767,8 @@ fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
         ("no_grp_dec", ArithKnobs { no_grp_dec: true, ..ArithKnobs::CROSSPATH_KV4 }),
         ("no_grp_moe", ArithKnobs { no_grp_moe: true, ..ArithKnobs::CROSSPATH_KV4 }),
         ("env_override", ArithKnobs { env_override: true, ..ArithKnobs::CROSSPATH_KV4 }),
+        ("split_attn", ArithKnobs { split_attn: true, ..ArithKnobs::CROSSPATH }),
+        ("split_attn kv4", ArithKnobs { split_attn: true, ..ArithKnobs::CROSSPATH_KV4 }),
     ];
     for (name, knobs) in rejects {
         assert!(!knobs.base_matches_crosspath(), "{name} must not match crosspath");
@@ -5782,6 +5783,11 @@ fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
         assert!(arith_env_override(|name| name == var), "{var} must trigger arith_env_override");
     }
     assert!(ARITH_ENV.contains(&"INK_NO_KV4_DC"));
+
+    // prefill and decode attention share a kernel family only when one of the two switches is set
+    assert!(split_attn_env(|_| false));
+    assert!(!split_attn_env(|name| name == "INK_NO_TC_ATTN"));
+    assert!(!split_attn_env(|name| name == "INK_TC_ATTN_DEC"));
 }
 
 #[test]

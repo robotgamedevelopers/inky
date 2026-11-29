@@ -3630,6 +3630,9 @@ impl Engine {
             sparse_min_ctx: self.sparse_min_ctx(),
             no_grp_dec: self.no_grp_dec.get(),
             no_grp_moe: self.no_grp_moe.get(),
+            split_attn: self.hgemm
+                && !self.kv8
+                && split_attn_env(|name| std::env::var_os(name).is_some()),
             env_override: arith_env_override(|name| std::env::var_os(name).is_some()),
         }
     }
@@ -10973,6 +10976,9 @@ pub struct ArithKnobs {
     pub sparse_min_ctx: usize,
     pub no_grp_dec: bool,
     pub no_grp_moe: bool,
+    /// Prefill attention on the tensor cores while decode attention runs the simdgroup kernels: the two kernel
+    /// families agree with themselves and not with each other, so decode does not write prefill's bits.
+    pub split_attn: bool,
     /// A dev variable that picks another kernel set (`arith_env_override`).
     pub env_override: bool,
 }
@@ -10994,6 +11000,7 @@ impl ArithKnobs {
         sparse_min_ctx: 0,
         no_grp_dec: false,
         no_grp_moe: false,
+        split_attn: false,
         env_override: false,
     };
 
@@ -11050,8 +11057,13 @@ impl ArithKnobs {
 }
 
 /// Dev variables, read by the engine at step or load time, that switch kernels away from the crosspath set.
-pub const ARITH_ENV: [&str; 6] =
-    ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC", "INK_NO_TC_ATTN", "INK_TC_ATTN_DEC"];
+pub const ARITH_ENV: [&str; 4] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC"];
+
+/// Whether prefill and decode attention run on different kernel families: true unless `INK_NO_TC_ATTN` puts both on
+/// the simdgroup kernels or `INK_TC_ATTN_DEC` puts both on the tensor cores.
+pub fn split_attn_env(set: impl Fn(&str) -> bool) -> bool {
+    !set("INK_NO_TC_ATTN") && !set("INK_TC_ATTN_DEC")
+}
 
 pub fn arith_env_override(set: impl Fn(&str) -> bool) -> bool {
     ARITH_ENV.iter().any(|name| set(name))
