@@ -7,7 +7,7 @@ go run . --linked --url http://127.0.0.1:8091 \
   --input ../../tests/replay/linked_tool_turns.jsonl --lanes 1,16,64,128
 ```
 
-This synthetic fixture has two trajectories. One forks into a fast and a slow tool continuation. For paired cold-cache runs, restart the server and run one lane count at a time. A sweep in a single process leaves the server cache warm between rungs. The lane count limits concurrent HTTP requests. The server may admit fewer lanes.
+This synthetic fixture has two trajectories. One forks into a fast continuation that must emit a tool call and a slow continuation that may answer in text. A successful run must observe at least one return-to-valid-arguments sample. For paired cold-cache runs, restart the server and run one lane count at a time. A sweep in a single process leaves the server cache warm between rungs. The lane count limits concurrent HTTP requests. The server may admit fewer lanes.
 
 ## Authorized capture
 

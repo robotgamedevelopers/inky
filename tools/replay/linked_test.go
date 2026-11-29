@@ -37,7 +37,8 @@ func chatToolStream(name, args string) string {
 		chunk(map[string]any{"delta": map[string]any{}, "finish_reason": "tool_calls"}, map[string]any{"completion_tokens": 1, "prompt_tokens": 12, "prompt_tokens_details": map[string]int{"cached_tokens": 8}, "inky_replay": map[string]any{"cache_visible": true, "queue_ms": 2, "prefill_ms": 4}}) + "data: [DONE]\n\n"
 }
 func TestLinkedReplayCausalForkAnd429(t *testing.T) {
-	for _, refuse := range []bool{false, true} {
+	for _, scenario := range []string{"valid", "refused", "missing call"} {
+		refuse := scenario == "refused"
 		cards := linkedCards(t)
 		var mu sync.Mutex
 		var completedParent time.Time
@@ -91,6 +92,9 @@ func TestLinkedReplayCausalForkAnd429(t *testing.T) {
 					mu.Unlock()
 				}
 				body = chatToolStream(name, args)
+				if strings.Contains(string(raw), "slow branch") || (scenario == "missing call" && len(v.Messages) > 1) {
+					body = "data: " + `{"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}],"usage":{"completion_tokens":1,"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":8},"inky_replay":{"cache_visible":true,"queue_ms":2,"prefill_ms":4}}}` + "\n\ndata: [DONE]\n\n"
+				}
 			}
 			return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
 		})}
@@ -106,7 +110,13 @@ func TestLinkedReplayCausalForkAnd429(t *testing.T) {
 			}
 			continue
 		}
-		if e != nil || r.CompletedTrajectories != 2 || children != 2 || r.ReturnToFirstTokenMS.N != 2 || r.ReturnToValidArgsMS.N != 2 || r.FreshTokens != 16 || r.ReusedTokens != 32 || r.QueueMS.P95 != 2 || r.PrefillMS.P50 != 4 || *r.RestoreMS != 0.5 || *r.SpillBytesWritten != 4096 {
+		if scenario == "missing call" {
+			if e == nil || r.Failed != 1 || r.Blocked != 0 || r.CompletedTrajectories != 1 || r.ReturnToValidArgsMS != nil {
+				t.Fatalf("missing required child call: %+v, %v", r, e)
+			}
+			continue
+		}
+		if e != nil || r.CompletedTrajectories != 2 || children != 2 || r.ReturnToFirstTokenMS.N != 2 || r.ReturnToValidArgsMS == nil || r.ReturnToValidArgsMS.N != 1 || r.FreshTokens != 16 || r.ReusedTokens != 32 || r.QueueMS.P95 != 2 || r.PrefillMS.P50 != 4 || *r.RestoreMS != 0.5 || *r.SpillBytesWritten != 4096 {
 			t.Fatalf("unexpected report %+v err=%v", r, e)
 		}
 	}
