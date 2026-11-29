@@ -577,7 +577,9 @@ fn chunk_4096_batch_arena_is_unchanged_for_verify_rows() {
     assert_eq!(b.lg_rows, 128);
     assert_eq!(b.cap, 4096);
     let bytes = b.end as usize * 4;
-    assert_eq!(bytes, 1_791_665_152);
+    // 1_791_665_152 before the top-k scratch: 128 rows x (99 chunk partials + 1 merged) x 132 words x 4 bytes.
+    assert_eq!(bytes, 1_791_665_152 + 128 * topk_row_words(N_VOCAB_PAD) * 4);
+    assert_eq!(topk_row_words(N_VOCAB_PAD), 100 * 132);
     assert!(4 <= b.lg_rows as usize, "k=3 is 4 rows and must fit the existing lg");
     assert!(b.lg_rows as usize * 32 == 4096);
 }
@@ -595,6 +597,7 @@ fn verify_cs_image_is_one_convolution_state() {
 #[test]
 fn shader_arg_structs_match_metal_abi_sizes() {
     assert_eq!(std::mem::size_of::<EmbedArgs>(), 8 * 4);
+    assert_eq!(std::mem::size_of::<TopkCandArgs>(), 8 * 4);
     assert_eq!(std::mem::size_of::<DecodeSpanDesc>(), 16 * 4);
     assert_eq!(std::mem::align_of::<DecodeSpanDesc>(), 4);
     assert_eq!(std::mem::size_of::<EmbedDecArgs>(), 8 * 4);
@@ -5323,5 +5326,20 @@ fn kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5() {
         eprintln!("[kv4_sparse_m5] SpillStore SSD restore => {out_spill:?} (hash={h_spill:#018x})");
         assert!(out_spill.contains(needle_value), "SSD-restored KV4 --sparse-topk 4 must recover {needle_value:?}");
         assert_eq!(h_spill, hash_1k, "SSD-restored KV4 --sparse-topk 4 must match pre-spill FP32 logits bit-for-bit");
+    }
+}
+
+/// specs/ChunkedCommit.tla OkImpliesAllDone: a chunked decode step is good only if every chunk completed. The
+/// caller's buffer still completes after an earlier chunk faults, so judging by it alone (Bug = "lastonly") is the bug.
+#[test]
+fn chunk_statuses_fail_the_step_on_any_chunk_that_did_not_complete() {
+    use objc2_metal::MTLCommandBufferStatus as S;
+    let run = |v: Vec<(S, Option<String>)>| chunk_statuses(v.into_iter());
+    assert_eq!(run(vec![]), Ok(()));
+    assert_eq!(run(vec![(S::Completed, None); 3]), Ok(()));
+    let err = run(vec![(S::Completed, None), (S::Error, Some("page fault".into())), (S::Completed, None)]).unwrap_err();
+    assert!(err.contains("chunk 2 of 3") && err.contains("page fault"), "{err}");
+    for s in [S::NotEnqueued, S::Enqueued, S::Committed, S::Scheduled, S::Error] {
+        assert!(run(vec![(S::Completed, None), (s, None)]).is_err(), "{s:?} must fail the step");
     }
 }

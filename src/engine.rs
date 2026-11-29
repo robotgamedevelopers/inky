@@ -236,7 +236,7 @@ pub const KERNELS_NON_MPP: &[&str] = &[
     "k_embed", "k_embed_dec", "k_mix", "k_mv", "k_mvb", "k_epi", "k_ctrl_apply",
     "k_attn", "k_kvprep_dec", "k_attn_dec_solo", "k_attn_grp_dec", "k_attn_combine", "k_attn_combine_dec",
     "k_attn_fixed_b", "k_attn_fixed_b_blk", "k_attn_fixed_combine",
-    "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2", "k_gumbel", "k_loopcd_blend", "k_dspark_reject", "k_topk",
+    "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2", "k_gumbel", "k_topk_cand1", "k_topk_cand2", "k_loopcd_blend", "k_dspark_reject", "k_topk",
     "k_gemm", "k_moe_gemm", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b",
     "k_postconv_state_dec", "k_state_upd", "k_state_keep", "k_kvprep_b", "k_kvprep_b_blk",
     "k_attn_b", "k_attn_b_blk", "k_ctrl_apply_b", "k_tohalf", "k_kvcopy", "k_devcopy", "k_zero",
@@ -270,6 +270,8 @@ pub const KERNELS: &[&str] = &[
     "k_argmax1",
     "k_argmax2",
     "k_gumbel",
+    "k_topk_cand1",
+    "k_topk_cand2",
     "k_loopcd_blend",
     "k_dspark_reject",
     "k_topk",
@@ -1123,6 +1125,8 @@ pub struct BArena {
     /// A verify span uses `1 + k` of those rows, one per position. This is not one row per token.
     lg: u32,
     lg_rows: u32,
+    /// `Engine::encode_topk_spans` scratch: per logits row, `topk_row_words` u32s (chunk partials, then the result).
+    tk: u32,
     vec0: u32,
     q: u32,
     gate: u32,
@@ -1251,6 +1255,7 @@ impl BArena {
         // Not `t` rows. At chunk 4096 that would be 32× this buffer (128 rows today). A verify span reuses them.
         b.lg_rows = t.min(MAX_SPANS) as u32;
         b.lg = take_aligned(b.lg_rows as usize * vocab_pad, 64);
+        b.tk = take_aligned(b.lg_rows as usize * topk_row_words(vocab_pad), 64);
         b.perm = take_aligned(t * TOPK, 64);
         b.inv = take_aligned(t * TOPK, 64);
         b.tiles = take_aligned(fb((t * TOPK / 32 + NEXP + 1) * 4), 64);
@@ -1286,6 +1291,36 @@ struct SampArgs {
     ban_tok: u32,
     temp: f32,
     softcap: f32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TopkCandArgs {
+    logits_off: u32,
+    n: u32,
+    nchunks: u32,
+    part_off: u32,
+    out_off: u32,
+    pad: [u32; 3],
+}
+/// A chunked decode step succeeds only if every chunk completed: a later chunk, and the caller's buffer, still run
+/// after an earlier one faults, so the last buffer's status alone would hide it (ChunkedCommit.tla, Bug = "lastonly").
+fn chunk_statuses(
+    chunks: impl ExactSizeIterator<Item = (objc2_metal::MTLCommandBufferStatus, Option<String>)>,
+) -> Result<(), String> {
+    let n = chunks.len();
+    for (i, (status, err)) in chunks.enumerate() {
+        if status != objc2_metal::MTLCommandBufferStatus::Completed {
+            return Err(format!("decode chunk {} of {n} did not complete ({status:?}): {}", i + 1, err.unwrap_or_default()));
+        }
+    }
+    Ok(())
+}
+/// `k_topk_cand1` logits per threadgroup and `TK_ROW`, the u32 stride of one sorted candidate list.
+const TOPK_CHUNK: usize = 2048;
+const TOPK_ROW: usize = 132;
+/// u32 words of `b.tk` scratch per logits row: one partial list per chunk, then the merged list.
+fn topk_row_words(vocab_pad: usize) -> usize {
+    (vocab_pad.div_ceil(TOPK_CHUNK) + 1) * TOPK_ROW
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1606,6 +1641,9 @@ pub struct Engine {
     blocked_slab: Rc<RefCell<BlockedSlab>>,
     /// Maximum adaptive LoopCD contrast weight (`0.0` = disabled, `0.0..=4.0`).
     loopcd_omega: Cell<f32>,
+    /// Command buffers `encode_decode_chunked` committed for the step in flight, in queue order; drained by
+    /// `finish_decode_chunks` (specs/ChunkedCommit.tla).
+    early_cbs: RefCell<Vec<CmdBuf>>,
     /// One bit for each output row whose logits have already been softcapped by LoopCD.
     guided_logit_rows: Cell<u128>,
     /// Up-front GPU buffer for weak-pass logits `z_1` (`n_lanes * vocab_pad * 4` bytes), reserved before pool budgeting.
@@ -3933,6 +3971,48 @@ impl Engine {
         e.end();
     }
 
+    /// Exact GPU top-[`crate::sampler::TOPK_CAND`] candidates of logits rows `rows` of `b.lg` (raw logits,
+    /// `cmp_cand` order) for [`crate::sampler::Sampler::sample_next_from_topk`], in one encoder: every
+    /// row's chunk pass concurrently, one barrier, every row's merge. Read with [`Engine::span_topk`].
+    pub fn encode_topk_spans(&self, cb: &CmdBuf, rows: &[usize]) {
+        if rows.is_empty() {
+            return;
+        }
+        let b = self.ba.get();
+        let vp = self.vocab_pad();
+        let nchunks = self.n_vocab.div_ceil(TOPK_CHUNK);
+        assert!(nchunks <= 1024, "encode_topk_spans: {nchunks} chunks exceed one merge threadgroup");
+        let args = |row: usize| {
+            assert!(row < b.lg_rows as usize, "encode_topk_spans: row {row} >= {}", b.lg_rows);
+            let base = b.tk as usize + row * topk_row_words(vp);
+            TopkCandArgs {
+                logits_off: b.lg + (row * vp) as u32,
+                n: self.n_vocab as u32,
+                nchunks: nchunks as u32,
+                part_off: base as u32,
+                out_off: (base + nchunks * TOPK_ROW) as u32,
+                pad: [0; 3],
+            }
+        };
+        let e = Enc::new(cb);
+        self.bind_eng(&e);
+        for &row in rows {
+            self.go_nb(&e, C_ARGMAX, "k_topk_cand1", &args(row), (nchunks, 1, 1), 256);
+        }
+        e.barrier();
+        for &row in rows {
+            self.go_nb(&e, C_ARGMAX, "k_topk_cand2", &args(row), (1, 1, 1), nchunks.div_ceil(32) * 32);
+        }
+        e.end();
+    }
+    /// The `(nonfinite, candidates)` [`Engine::encode_topk_spans`] wrote for logits row `row`.
+    pub fn span_topk(&self, row: usize) -> (bool, Vec<(f32, u32)>) {
+        let b = self.ba.get();
+        assert!(row < b.lg_rows as usize, "span_topk: row {row} but b.lg has {} rows", b.lg_rows);
+        let off = b.tk as usize + row * topk_row_words(self.vocab_pad()) + self.n_vocab.div_ceil(TOPK_CHUNK) * TOPK_ROW;
+        crate::sampler::decode_topk_row(&self.borrow_act_slice::<u32>(off, TOPK_ROW, "Engine::span_topk"))
+    }
+
     pub fn split_target(&self) -> usize {
         configured_split_target_default(std::env::var("INK_SPLITS"), self.decode_splits).unwrap_or_else(|err| {
             eprintln!("[inky] {err}");
@@ -5665,14 +5745,14 @@ impl Engine {
     /// buffers bound. Optionally computes each span's logits (and argmax, written to the lane's tokens) for its last row:
     /// in the decode arena for a single span (`logits()`), in the batch arena for several (`span_logits`).
     pub fn encode_spans(&self, cb: &CmdBuf, spans: &[Span], logits: bool, argmax: bool) {
-        self.encode_spans_x(cb, spans, logits, None, argmax, false, None, None, None);
+        self.encode_spans_x(cb, spans, logits, None, argmax, false, None, None, None, 0);
     }
     /// Encode one prefill step over `spans`, running the final output-matrix projection (`C_OMIX + C_LMHEAD`,
     /// reading the 380 MiB `output.weight` matrix) ONLY for spans `si` where `span_logits[si]` is `true`.
     pub fn encode_spans_logits(&self, cb: &CmdBuf, spans: &[Span], span_logits: &[bool], argmax: bool) {
         assert_eq!(span_logits.len(), spans.len(), "encode_spans_logits: one bool per span");
         let any_logits = span_logits.iter().copied().any(|x| x);
-        self.encode_spans_x(cb, spans, any_logits, Some(span_logits), argmax, false, None, None, None);
+        self.encode_spans_x(cb, spans, any_logits, Some(span_logits), argmax, false, None, None, None, 0);
     }
     /// Validate that a speculative verify batch of `n_spans` spans with `k` draft tokens each
     /// (`n_spans * (1 + k)` total positions and logits rows) fits within `MAX_SPANS`, `chunk`,
@@ -5783,7 +5863,7 @@ impl Engine {
             });
         }
         *self.verify_keep.borrow_mut() = Some(VerifyKeep { cs, stride, t, spans: kept });
-        self.encode_spans_x(cb, spans, true, None, false, false, Some(k), None, None);
+        self.encode_spans_x(cb, spans, true, None, false, false, Some(k), None, None, 0);
         Ok(())
     }
 
@@ -6308,7 +6388,7 @@ impl Engine {
     /// blocks written by decode steps are never shared (docs/DESIGN.md).
     pub fn encode_decode(&self, cb: &CmdBuf, spans: &[Span], logits: bool, argmax: bool) {
         assert!(spans.iter().all(|s| s.t == 1));
-        self.encode_spans_x(cb, spans, logits, None, argmax, true, None, None, None);
+        self.encode_spans_x(cb, spans, logits, None, argmax, true, None, None, None, 0);
     }
     /// Encode one decode step with explicit per-span `omega_max` values for adaptive `LoopCD-Logits`
     /// (`0.0` disables LoopCD for that span). When every entry is `0.0`, behaves identically to `encode_decode`
@@ -6316,14 +6396,41 @@ impl Engine {
     pub fn encode_decode_with_omegas(&self, cb: &CmdBuf, spans: &[Span], logits: bool, argmax: bool, omegas: &[f32]) {
         assert!(spans.iter().all(|s| s.t == 1));
         assert_eq!(omegas.len(), spans.len(), "encode_decode_with_omegas: one omega per span");
-        self.encode_spans_x(cb, spans, logits, None, argmax, true, None, Some(omegas), None);
+        self.encode_spans_x(cb, spans, logits, None, argmax, true, None, Some(omegas), None, 0);
+    }
+    /// [`Engine::encode_decode_with_omegas`] whose layers go into the engine's own command buffers, one committed
+    /// every `chunk_layers` layers while the rest is still being encoded, so the GPU starts before the CPU finishes;
+    /// the last one (with the logits head) is committed before this returns. `cb` must be empty: what the caller
+    /// encodes into it afterwards (sampling) runs after every chunk, in queue order. After waiting for `cb`, call
+    /// [`Engine::finish_decode_chunks`], which fails the step if any chunk faulted. A LoopCD step, or
+    /// `chunk_layers == 0`, encodes into `cb` as usual (the drain then has nothing to check).
+    pub fn encode_decode_chunked(&self, cb: &CmdBuf, spans: &[Span], omegas: &[f32], chunk_layers: usize) {
+        assert!(self.early_cbs.borrow().is_empty(), "encode_decode_chunked: the previous chunked step was not finished");
+        assert!(spans.iter().all(|s| s.t == 1));
+        assert_eq!(omegas.len(), spans.len(), "encode_decode_chunked: one omega per span");
+        self.encode_spans_x(cb, spans, true, None, false, true, None, Some(omegas), None, chunk_layers);
+    }
+    /// Drain the chunks of the last [`Engine::encode_decode_chunked`] step. Call once its `cb` has completed (or
+    /// failed): every chunk ran before it on the queue. Errors name the first chunk that did not complete; `Ok` is the
+    /// chunks' summed GPU busy milliseconds.
+    pub fn finish_decode_chunks(&self) -> Result<f64, String> {
+        let chunks = std::mem::take(&mut *self.early_cbs.borrow_mut());
+        chunk_statuses(chunks.iter().map(|c| {
+            c.waitUntilCompleted();
+            (c.status(), c.error().map(|e| e.to_string()))
+        }))?;
+        Ok(chunks.iter().map(|c| (c.GPUEndTime() - c.GPUStartTime()) * 1e3).sum())
+    }
+    /// After a failed or timed-out wait: forget the chunks without blocking on them (the step has failed).
+    pub fn discard_decode_chunks(&self) {
+        self.early_cbs.borrow_mut().clear();
     }
     /// Encode a 1-pass decode step (prelude `0..6` + loop pass 0 `6..18` + coda `18..24` + output mix + `lm_head`)
     /// into `span_logits`. When `dry_coda` is true, coda layers `18..24` execute with `dry_state = true`
     /// (the exact LoopCD weak pass, leaving `CS[18..24]` and `KV[18..24]` untouched).
     pub fn encode_decode_one_pass(&self, cb: &CmdBuf, spans: &[Span], dry_coda: bool) {
         assert!(spans.iter().all(|s| s.t == 1));
-        self.encode_spans_x(cb, spans, true, None, false, true, None, Some(&vec![0.0; spans.len()]), Some(dry_coda));
+        self.encode_spans_x(cb, spans, true, None, false, true, None, Some(&vec![0.0; spans.len()]), Some(dry_coda), 0);
     }
     #[allow(clippy::too_many_arguments)]
     fn encode_spans_x(
@@ -6337,6 +6444,7 @@ impl Engine {
         verify_k: Option<usize>,
         omegas: Option<&[f32]>,
         one_pass_dry: Option<bool>,
+        chunk_layers: usize,
     ) {
         self.flush_completed_sketch_updates();
         self.guided_logit_rows.set(0);
@@ -6396,7 +6504,11 @@ impl Engine {
                 r += sp.t;
             }
         }
-        let e = Enc::new(cb);
+        // Plain decode steps may commit every `chunk` layers (encode_decode_chunked, specs/ChunkedCommit.tla).
+        let chunk = if dec && verify_k.is_none() && one_pass_dry.is_none() && !run_loopcd { chunk_layers } else { 0 };
+        let mut seg_cb: CmdBuf = if chunk > 0 { self.gpu.cmd() } else { cb.clone() };
+        let mut e = Enc::new(&seg_cb);
+        let mut slab_bufs: Option<(Buf, Buf)> = None;
         if blocked {
             // Clear any reused GPU block-pool slots that will NOT be completely overwritten
             // by a 64-token prefill chunk on the GPU via `k_zero`, avoiding 2-10 MiB host CPU memsets.
@@ -6733,6 +6845,9 @@ impl Engine {
             // Bind shared blocked `CS` (buffer 4) and `BT` (buffer 8) ONCE for the entire decode step.
             e.buf(slab.cs_buf.as_ref().expect("blocked slab missing cs_buf"), 0, 4);
             e.buf(slab.bt_buf.as_ref().expect("blocked slab missing bt_buf"), 0, 8);
+            if chunk > 0 {
+                slab_bufs = Some((slab.cs_buf.clone().expect("cs_buf"), slab.bt_buf.clone().expect("bt_buf")));
+            }
             let ea = EmbedDecArgs {
                 emb_lo: self.tok_embd.off as u32,
                 emb_hi: (self.tok_embd.off >> 32) as u32,
@@ -6883,6 +6998,26 @@ impl Engine {
         if verify_k.is_none() && spans.len() == 1 && self.hgemm && self.tail.get() && t > 16 {
             trim[N_PHYS - 1] = t - 8;
         }
+        // After each layer: every `chunk` layers, commit what is encoded and continue in a new buffer, bound alike.
+        let mut layers_done = 0usize;
+        let mut flush = |e: &mut Enc, seg_cb: &mut CmdBuf| {
+            layers_done += 1;
+            if chunk == 0 || !layers_done.is_multiple_of(chunk) {
+                return;
+            }
+            let next = self.gpu.cmd();
+            std::mem::replace(e, Enc::new(&next)).end();
+            seg_cb.commit();
+            self.early_cbs.borrow_mut().push(std::mem::replace(seg_cb, next));
+            self.bind_eng(e);
+            match &slab_bufs {
+                Some((cs, bt)) => {
+                    e.buf(cs, 0, 4);
+                    e.buf(bt, 0, 8);
+                }
+                None => self.bind_lane(e, spans[0].lane),
+            }
+        };
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
@@ -6907,6 +7042,7 @@ impl Engine {
                 tr,
                 false,
             );
+            flush(&mut e, &mut seg_cb);
         }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
@@ -6948,6 +7084,7 @@ impl Engine {
                     0,
                     false,
                 );
+                flush(&mut e, &mut seg_cb);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
             if pass == 0 && run_loopcd && one_pass_dry.is_none() {
@@ -7004,6 +7141,7 @@ impl Engine {
                 tr,
                 coda_dry,
             );
+            flush(&mut e, &mut seg_cb);
         }
         self.verify_record.set(false);
         // Three logit destinations stay as they are. A single-span prefill reads ar.logits. A multi-span prefill
@@ -7142,6 +7280,10 @@ impl Engine {
         }
         self.stage_pending_sketch_batch(cb, paged_sketch_updates, l2_sketch_updates);
         e.end();
+        if chunk > 0 {
+            seg_cb.commit();
+            self.early_cbs.borrow_mut().push(seg_cb);
+        }
     }
 
     fn span_row_logits(&self, e: &Enc, mut job: MixJob, logits: u32) {
