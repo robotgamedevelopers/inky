@@ -2585,6 +2585,28 @@ fn verify(o: &Opts) {
     }
 }
 
+/// `INK_BINV_BLOCKED`: a Layer 3 paged lane holding `toks`, with a full and a window block for every 64 positions.
+fn binv_blocked_lane(eng: &Engine, toks: &[u32]) -> Lane {
+    let l = Lane::new_blocked(eng, toks.len() + 1);
+    eng.on(&l).set_tokens(0, toks);
+    let pools = &mut *eng.block_pool().borrow_mut();
+    let mut tbl = l.block_table().borrow_mut();
+    for b in 0..=toks.len() / blocks::BLOCK {
+        let bi = blocks::BlockIndex::new(b as u32);
+        for pool in [&mut pools.full, &mut pools.window] {
+            let s = match pool.lowest_free() {
+                Some(s) => s,
+                None => pool.grow().expect("binv: grow block pool"),
+            };
+            pool.take(s).expect("binv: take block");
+            let g = pool.record(s).expect("binv: block record").generation();
+            tbl.fill(pool, bi, s, g).expect("binv: fill block table");
+        }
+    }
+    drop(tbl);
+    l
+}
+
 /// dev: batch invariance. Prefill the same tokens split at different points and hash the final logits: the hashes must be
 /// equal, since a split moves every later token to a different batch, tile slot and set of neighbours.
 fn binv(o: &Opts) -> Result<(), String> {
@@ -2623,6 +2645,12 @@ fn binv(o: &Opts) -> Result<(), String> {
         std::process::exit(2);
     }
     let sabotage = std::env::var("INK_BINV_SABOTAGE").is_ok_and(|v| !v.is_empty() && v != "0");
+    // INK_BINV_BLOCKED=1: each split prefills a fresh Layer 3 paged lane (`Lane::new_blocked`, the serve path's
+    // `k_attn_fixed_b_blk`) in chunks of at most `eng.chunk` tokens, instead of a `Session` on the flat lane
+    let blocked = std::env::var("INK_BINV_BLOCKED").is_ok_and(|v| !v.is_empty() && v != "0");
+    if blocked {
+        eng.ensure_batch(eng.chunk);
+    }
     let mut sabotaged = false;
     let mut first = None;
     let mut base: Vec<f32> = Vec::new();
@@ -2635,21 +2663,39 @@ fn binv(o: &Opts) -> Result<(), String> {
             println!("INK_BINV_SABOTAGE: perturbed token 0 on second split");
             sabotaged = true;
         }
+        let blocked_lane = blocked.then(|| binv_blocked_lane(&eng, &run_toks));
+        let began = std::time::Instant::now();
         let (mut p, mut last) = (0, (0, 0, 0));
         for &b in k.iter().chain(std::iter::once(&run_toks.len())) {
             if b > p {
                 let before = metal::BARRIERS.load(std::sync::atomic::Ordering::Relaxed);
-                sess.prefill(&run_toks[p..b])?;
+                if let Some(l) = &blocked_lane {
+                    let mut q = p;
+                    while q < b {
+                        let t = (b - q).min(eng.chunk);
+                        let cb = eng.gpu.cmd();
+                        eng.encode_spans(&cb, &[engine::Span { lane: l, p0: q, t }], q + t == run_toks.len(), false);
+                        cb.commit();
+                        wait_gate(&cb, "binv blocked prefill", q);
+                        q += t;
+                    }
+                } else {
+                    sess.prefill(&run_toks[p..b])?;
+                }
                 last = (p, b, metal::BARRIERS.load(std::sync::atomic::Ordering::Relaxed) - before);
                 p = b;
             }
         }
+        let prefill_ms = began.elapsed().as_secs_f64() * 1e3;
         let k = k.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("+");
         let k = if k.is_empty() { "0".to_string() } else { k };
         let lg = eng.logits();
         let mut h = 0xcbf29ce484222325u64;
         for &x in &*lg {
             h = (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3);
+        }
+        if let Some(l) = &blocked_lane {
+            l.block_table().borrow_mut().clear_entries(&mut eng.block_pool().borrow_mut()).expect("binv: release blocks");
         }
         let same = *first.get_or_insert(h) == h;
         if base.is_empty() {
@@ -2675,7 +2721,7 @@ fn binv(o: &Opts) -> Result<(), String> {
             })
             .sum();
         println!(
-            "split at {k:>9}: logit bits hash {h:016x} {} (max logit diff {maxdiff:.6}, KL {kl:.6}, argmax {}); last prefill [{}, {}): {} barriers",
+            "split at {k:>9}: logit bits hash {h:016x} {} (max logit diff {maxdiff:.6}, KL {kl:.6}, argmax {}); last prefill [{}, {}): {} barriers; all prefills {prefill_ms:.0} ms",
             if same { "same" } else { "DIFFERENT" },
             am(&lg),
             last.0,
