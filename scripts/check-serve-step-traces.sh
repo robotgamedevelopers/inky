@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Model-check decisions recorded at the serving scheduler's production planning entry point.
-# With --replay, check a v2 JSONL capture from the GPU-backed scheduler test.
+# With --replay, check a v3 JSONL capture from the GPU-backed scheduler test.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -76,7 +76,7 @@ dump_seed() {
         "$work/driver" --exact serve::scheduler_trace::dump --ignored > "$work/driver.log" || {
             cat "$work/driver.log" >&2; return 1;
         }
-    [[ $(record_count "$work/seed.jsonl") = 64 ]] || {
+    [[ $(grep -c '"kind":"plan"' "$work/seed.jsonl") = 64 ]] || {
         echo "seed $seed: expected 64 decisions" >&2; return 1;
     }
     cat "$work/seed.jsonl" >> "$work/frames.jsonl"
@@ -89,26 +89,26 @@ compile
 "$work/driver" --exact serve::scheduler_trace::seeded_decisions_are_repeatable | tee "$work/driver.log"
 grep -Fq "1 passed; 0 failed" "$work/driver.log"
 for seed in {0..31} 18446744073709551615; do dump_seed "$seed"; done
-check_trace production 2112
+check_trace production "$(record_count "$work/frames.jsonl")"
 
 # Change only the scheduler source in the temporary build; keep the input generator,
 # capture, and TLC specification identical to the green run.
 check_mutant() {
-    local name=$1 before=$2 after=$3 witness=$4
-    python3 - "$root/src/scheduler.rs" "$work/scheduler.rs" "$before" "$after" <<'PY'
-from pathlib import Path
-import sys
-
-src, dst, before, after = sys.argv[1:]
-source = Path(src).read_text()
-if source.count(before) != 1:
-    sys.exit(f"mutation target must occur exactly once in {src}: {before}")
-Path(dst).write_text(source.replace(before, after))
-PY
+    local name=$1 seed=$2 before=$3 after=$4 witness=$5
+    MUT_FROM="$before" MUT_TO="$after" perl -0e '
+        local $/; open my $in, "<", $ARGV[0] or die; my $src = <$in>;
+        my $n = () = $src =~ /\Q$ENV{MUT_FROM}\E/g;
+        $n == 1 or die "mutation target must occur exactly once in $ARGV[0]: $ENV{MUT_FROM}\n";
+        $src =~ s/\Q$ENV{MUT_FROM}\E/$ENV{MUT_TO}/;
+        open my $out, ">", $ARGV[1] or die; print $out $src;
+    ' "$root/src/scheduler.rs" "$work/scheduler.rs"
     compile
     : > "$work/frames.jsonl"
-    dump_seed 0
-    check_trace "$name" 64 "$witness"
+    dump_seed "$seed"
+    check_trace "$name" "$(record_count "$work/frames.jsonl")" "$witness"
 }
-check_mutant never-preempt '(Some(dw), Some(pw)) => !(pw >= self.max_bypass && dw < pw)' '(Some(_), Some(_)) => true' 17
-check_mutant frozen-age '(self.wait_ticks[i] + 1).min(self.max_bypass)' 'self.wait_ticks[i]' 1
+# Seed 0 runs the tick policy (share 0); seed 1 runs the default share.
+check_mutant never-preempt 0 'let prefill_ceiling = pw >= self.max_bypass && dw < pw;' 'let prefill_ceiling = false;' 31
+check_mutant frozen-age 0 '(self.wait_ticks[i] + 1).min(self.max_bypass)' 'self.wait_ticks[i]' 1
+check_mutant ignore-credit 1 'let share_owed = self.prefill_share > 0 && self.credit >= 0;' 'let share_owed = self.prefill_share > 0;' 4
+check_mutant unclamped-time 1 'let t = elapsed_us.clamp(1, SHARE_CHARGE_CAP_US) as i64;' 'let t = elapsed_us as i64;' 34
