@@ -880,6 +880,35 @@ impl<'a> Layer3Pool<'a> {
         gpu_ms
     }
 
+    /// One Layer 3 decode step split for profiling (`inky dbatch` with `INK_DB_B1`): `prepare` ensures the
+    /// blocks, `run` encodes and waits on the step's spans, `finish` records the decoded positions.
+    /// Returns the prepare and finish host milliseconds and what `run` returned.
+    pub fn decode_with<R>(&self, spans: &[(LaneId, usize)], run: impl FnOnce(&[Span]) -> R) -> (f64, f64, R) {
+        let t0 = std::time::Instant::now();
+        {
+            let mut v = self.lanes.borrow_mut();
+            for &(l, pos) in spans {
+                self.ensure_span_blocks(v[l].as_mut().expect("live lane"), pos, 1);
+            }
+        }
+        let pre = t0.elapsed().as_secs_f64() * 1e3;
+        let r = {
+            let v = self.lanes.borrow();
+            let sp: Vec<Span> =
+                spans.iter().map(|&(l, p0)| Span { lane: &v[l].as_ref().unwrap().lane, p0, t: 1 }).collect();
+            run(&sp)
+        };
+        let t1 = std::time::Instant::now();
+        {
+            let mut v = self.lanes.borrow_mut();
+            for &(l, pos) in spans {
+                self.finish_decode_span(v[l].as_mut().expect("live lane"), pos);
+            }
+        }
+        self.rows.set((spans.len(), true));
+        (pre, t1.elapsed().as_secs_f64() * 1e3, r)
+    }
+
     /// Ensure blocks for `spans` exist and run one timed `encode_decode` without advancing/pruning window state (benchmark only).
     pub fn bench_decode_ms(&self, spans: &[(LaneId, usize)]) -> f64 {
         {

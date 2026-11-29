@@ -294,6 +294,130 @@ kernel void k_moe_gemm(device const uchar * W [[buffer(0)]], device float * A [[
     }
 }
 
+// ---- small-batch (T <= 8 tokens) forms of k_gemm and k_moe_gemm for the Metal 3 path. A threadgroup is one
+// simdgroup owning 16 weight rows (two 8-row MMA blocks) and the first 8-token tile, so a step of a few tokens
+// spreads over 4x as many threadgroups and stages GM_DK = 4 k-steps of 32 per barrier pair. Each output still
+// accumulates mc = ma(tokens, kk) x mb(rows, kk) + mc over k0 += 32, kk = 0..3 in order, from the same half weights
+// (deq16) and half inputs, and the per-8x8-block MMA does not read the other blocks of the tile: the outputs are
+// bit-identical to k_gemm / k_moe_gemm (inky dbatch INK_DB_B1 and the serve identity tests compare them).
+#define GM_DR 16
+#define GM_DT 8
+#ifndef GM_DK
+#define GM_DK 4
+#endif
+#ifndef GM_DBAR
+#define GM_DBAR simdgroup_barrier(mem_flags::mem_threadgroup)
+#endif
+
+// One simdgroup's MMA chain over K, staging GM_DK k-steps of 32 per pass. Per output: mc = ma x mb + mc over
+// k0 += 32, kk = 0..3 in order, exactly k_gemm's chain. x rows: columns [0, Kx) from xrow, [Kx, K) from xrow2.
+inline void gemm_dec_chain(threadgroup half (*sa)[GM_DR * GM_BK], threadgroup half (*sb)[GM_DT * GM_BK],
+                           device const uchar * wrow, uint wtype, uint K, bool wvalid,
+                           device const float * xrow, device const float * xrow2, uint Kx, bool xvalid,
+                           ushort tid, thread simdgroup_float8x8 * mc) {
+    const uint wr = tid / 2, wh = tid % 2, xt = tid / 4, xk = (tid % 4) * 8;
+    for (uint kb = 0; kb < K; kb += GM_DK * GM_BK) {
+        for (uint u = 0; u < GM_DK; u++) {
+            const uint k0 = kb + u * GM_BK;
+            if (k0 >= K) break;
+            half wv[16];
+            deq16(wrow, wtype, k0 + 16 * wh, wv);
+            for (int i = 0; i < 16; i++) sa[u][wr * GM_BK + 16 * wh + i] = wvalid ? wv[i] : half(0);
+            device const float * xs = k0 < Kx ? xrow + k0 + xk : xrow2 + (k0 - Kx) + xk;
+            const float4 x0 = *(device const float4 *) xs, x1 = *(device const float4 *) (xs + 4);
+            for (int i = 0; i < 4; i++) {
+                sb[u][xt * GM_BK + xk + i] = xvalid ? half(x0[i]) : half(0);
+                sb[u][xt * GM_BK + xk + 4 + i] = xvalid ? half(x1[i]) : half(0);
+            }
+        }
+        GM_DBAR;
+        for (uint u = 0; u < GM_DK; u++) {
+            if (kb + u * GM_BK >= K) break;
+            for (int kk = 0; kk < GM_BK / 8; kk++) {
+                simdgroup_half8x8 ma, mb[2];
+                simdgroup_load(ma, sb[u] + kk * 8, GM_BK);
+                for (int r = 0; r < 2; r++) simdgroup_load(mb[r], sa[u] + (r * 8) * GM_BK + kk * 8, GM_BK, ulong2(0, 0), true);
+                for (int r = 0; r < 2; r++) simdgroup_multiply_accumulate(mc[r], ma, mb[r], mc[r]);
+            }
+        }
+        GM_DBAR;
+    }
+}
+
+kernel void k_gemm_dec(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                       constant GemmArgs & args [[buffer(5)]],
+                       uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[GM_DK][GM_DR * GM_BK];
+    threadgroup half sb[GM_DK][GM_DT * GM_BK];
+    threadgroup float sc[GM_DT * GM_DR];
+    uint si = 0;
+    while (si + 1 < args.nseg && tgp.x >= args.seg[si + 1].tile_start) si++;
+    constant GSeg & S = args.seg[si];
+    const uint r0 = (tgp.x - S.tile_start) * GM_DR;
+    const uint T = args.T, K = S.K;
+    device const uchar * wb = (S.wsrc ? PB : W) + (ulong(S.w_hi) << 32 | S.w_lo);
+    const uint wr = tid / 2, xt = tid / 4;
+    device const uchar * wrow = wb + (ulong) min(r0 + wr, S.nrows - 1) * S.row_bytes;
+    const uint Kx = S.in2 ? K / 2 : K, xtc = min(xt, T - 1);
+    simdgroup_float8x8 mc[2];
+    for (int i = 0; i < 2; i++) mc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    gemm_dec_chain(sa, sb, wrow, S.wtype, K, r0 + wr < S.nrows, A + S.in_off + (ulong) xtc * Kx,
+                   A + S.in2 + (ulong) xtc * Kx, Kx, xt < T, tid, mc);
+    for (int r = 0; r < 2; r++) simdgroup_store(mc[r], sc + r * 8, GM_DR);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < GM_DT * GM_DR; i += 32) {
+        const uint t = i / GM_DR, r = i % GM_DR;
+        if (t < T && r0 + r < S.nrows) A[S.out_off + t * S.ldo + r0 + r] = sc[i];
+    }
+}
+
+// k_moe_gemm over tiles of at most GM_DT assignments (every tile of a step of <= 8 tokens: an expert is picked at
+// most once per token). situ: 8 gate rows (i0..i0+7) + their 8 up rows (FF+i0..); else 16 consecutive rows.
+kernel void k_moe_gemm_dec(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmArgs & a [[buffer(5)]],
+                           uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[GM_DK][GM_DR * GM_BK];
+    threadgroup half sb[GM_DK][GM_DT * GM_BK];
+    threadgroup float sc[GM_DT * GM_DR];
+    const uint ntiles = as_type<uint>(A[a.ntiles_off]);
+    if (tgp.y >= ntiles) return;
+    device const uint * tl = (device const uint *) (A + a.tiles_off) + tgp.y * 4;
+    const uint e = tl[0], as0 = tl[1], cnt = tl[2];
+    device const uint * perm = (device const uint *) (A + a.perm_off);
+    const uint wr = tid / 2, xt = tid / 4;
+    uint row;
+    if (a.situ) row = (wr < 8) ? tgp.x * 8 + wr : FF + tgp.x * 8 + (wr - 8);
+    else row = tgp.x * GM_DR + wr;
+    device const uchar * wrow = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) row * a.row_bytes;
+    const uint arow = as0 + min(xt, cnt - 1);
+    const uint xsrc = a.gather ? perm[arow] : arow;
+    device const float * xrow = A + a.x_off + (ulong) xsrc * a.K;
+    simdgroup_float8x8 mc[2];
+    for (int i = 0; i < 2; i++) mc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    gemm_dec_chain(sa, sb, wrow, a.wtype, a.K, true, xrow, xrow, a.K, xt < cnt, tid, mc);
+    for (int r = 0; r < 2; r++) simdgroup_store(mc[r], sc + r * 8, GM_DR);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (a.wtype == 200) {
+        const float g = gscale_at(W, a.gs_lo, a.gs_hi, e);
+        for (uint i = tid; i < GM_DT * GM_DR; i += 32) sc[i] *= g;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (a.situ) {
+        for (uint i = tid; i < GM_DT * 8; i += 32) {
+            const uint t = i / 8, r = i % 8;
+            if (t < cnt) {
+                const float gt = sc[t * GM_DR + r], up = sc[t * GM_DR + 8 + r];
+                const float act = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
+                A[a.out_off + (as0 + t) * a.ldo + tgp.x * 8 + r] = act;
+            }
+        }
+    } else {
+        for (uint i = tid; i < GM_DT * GM_DR; i += 32) {
+            const uint t = i / GM_DR, r = i % GM_DR;
+            if (t < cnt) A[a.out_off + (as0 + t) * a.ldo + tgp.x * GM_DR + r] = sc[i];
+        }
+    }
+}
+
 // ---- top-k per token (grid T, 32 threads) -> sel[t][16] = ids (as float) + weights
 struct TopkBArgs { uint logits_off, bias_off, sel_off, T; float wscale; uint pad0, pad1, pad2; };
 kernel void k_topk_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant TopkBArgs & a [[buffer(5)]],

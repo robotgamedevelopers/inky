@@ -50,7 +50,7 @@ use reply::{
     take_stream_text, BlockStream,
 };
 use step::SERVE_STEP_MAX_BYPASS;
-use timing::{Counters, RequestTiming, TimingSnapshot};
+use timing::{Counters, RequestTiming, StepProf, TimingSnapshot};
 
 #[derive(Clone)]
 pub struct ServeOpts {
@@ -1307,6 +1307,7 @@ fn scheduler(
             std::process::exit(2);
         })
     });
+    let mut prof = StepProf::from_env();
     let vocab_bytes = crate::json_grammar::VocabBytes::from_tokenizer(tk);
     let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS);
     let (context, window_slots) = {
@@ -2490,6 +2491,7 @@ fn scheduler(
                     }
                 }
                 if !ran_verify {
+                    let p_pre = prof.now();
                     let mut live_dec: Vec<usize> = Vec::with_capacity(need_dec.len());
                     let mut exhausted: Vec<(usize, String)> = Vec::new();
                     let mut impossible: Vec<(usize, String)> = Vec::new();
@@ -2566,6 +2568,8 @@ fn scheduler(
                         .collect();
                     let omegas: Vec<f32> =
                         live_dec.iter().filter_map(|&i| Some(lanes[i].job.as_ref()?.job.loopcd_omega)).collect();
+                    let p_enc = prof.now();
+                    let p_disp = crate::metal::DISPATCHES.load(Ordering::Relaxed);
                     let began = Instant::now();
                     let cb = eng.gpu.cmd();
                     eng.encode_decode_chunked(&cb, &spans, &omegas, cb_chunk);
@@ -2592,8 +2596,11 @@ fn scheduler(
                     eng.encode_gumbel_spans(&cb, &gumbels);
                     let topk = encode_topk_rows(eng, &cb, live_dec.iter().map(|&i| lanes[i].job.as_ref()));
                     cb.commit();
+                    let p_commit = prof.now();
+                    let p_disp = crate::metal::DISPATCHES.load(Ordering::Relaxed) - p_disp;
                     let waiting_cancelled =
                         overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
+                    let p_wait = prof.now();
                     if let Err(e) = wait_committed_step_bounded(&cb, "decode", health.gpu_step_timeout(), Some(&health))
                         .and_then(|()| eng.finish_decode_chunks().map(drop))
                     {
@@ -2614,6 +2621,7 @@ fn scheduler(
                         );
                         continue;
                     }
+                    let p_post = prof.now();
                     eng.commit_sketch_updates_for(&cb);
                     {
                         let mut pools = eng.block_pool().borrow_mut();
@@ -2625,6 +2633,7 @@ fn scheduler(
                         }
                     }
                     let elapsed = began.elapsed();
+                    let p_sample = prof.now();
                     for (k, &i) in live_dec.iter().enumerate() {
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_mut() else { continue };
@@ -2658,6 +2667,11 @@ fn scheduler(
                                 }
                             }
                         }
+                    }
+                    if prof.on() {
+                        let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+                        let t = [p_pre, p_enc, p_commit, p_wait, p_post, p_sample, prof.now()];
+                        prof.record(live_dec.len(), t, gpu_ms, p_disp);
                     }
                     for cancelled_i in planner.complete_step() {
                         if let Some(a) = lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq) {
