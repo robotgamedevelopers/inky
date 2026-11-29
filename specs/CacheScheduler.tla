@@ -64,7 +64,8 @@ ASSUME
            "queue_overflow",
            "mutate_sealed",
            "share_starves_prefill",
-           "share_starves_decode"
+           "share_starves_decode",
+           "unconditional_share"
        }
 
 \* Default false so existing atomic-restore configs keep identical state graphs;
@@ -806,9 +807,9 @@ Charge(c) ==
     LET d == ShareDelta(shareAcct.cls, c)
     IN  [credit |-> IF shareAcct.cls = "none" THEN shareAcct.credit
                     ELSE Max(CreditLo, Min(CreditHi, shareAcct.credit + d)),
-         pfLag  |-> IF shareAcct.cls \in {"none", "decode_forced"} THEN shareAcct.pfLag
+         pfLag  |-> IF shareAcct.cls \in (IF Bug = "unconditional_share" THEN {"none"} ELSE {"none", "decode_forced"}) THEN shareAcct.pfLag
                     ELSE Max(0, shareAcct.pfLag + d),
-         decLag |-> IF shareAcct.cls \in {"none", "prefill_forced"} THEN shareAcct.decLag
+         decLag |-> IF shareAcct.cls \in (IF Bug = "unconditional_share" THEN {"none"} ELSE {"none", "prefill_forced"}) THEN shareAcct.decLag
                     ELSE Max(0, shareAcct.decLag - d),
          cls    |-> "none"]
 
@@ -1314,9 +1315,14 @@ QueueBounded ==
     /\ Cardinality(QueuedLanes) <= MaxQueue
     /\ \A q \in QueuedLanes : WorstCaseBlocks(laneTarget[q]) <= MemBudget
 
-\* Serving share (ServeSteps = TRUE). Over every contended window, outside steps the MaxBypass
-\* ceiling forced, each class gets at least its share of step time less one maximal step
-\* (CreditHi - CreditLo = ShareDen * MaxStepCost: the credit's whole range).
+\* Serving share (ServeSteps = TRUE). MaxBypass is the hard guarantee (BypassBoundHolds and
+\* LiveRequestResolves, both classes). The time target is conditional on it: over every
+\* contended window, leaving out the steps the ceiling forced against the share, each class gets
+\* at least its share of step time less one maximal step (CreditHi - CreditLo = ShareDen *
+\* MaxStepCost, the credit's whole range). So the target is met whenever it is feasible under
+\* MaxBypass, and otherwise the shortfall is at most one step plus the forced steps' time.
+\* ShareTargetInfeasible (Bug = "unconditional_share") shows the unconditional form fails for
+\* this very policy: short prefill steps against long decode steps (Stella Codex, on 1da1f05).
 ShareAcctOK ==
     /\ shareAcct.credit \in CreditLo..CreditHi
     /\ shareAcct.pfLag \in Nat /\ shareAcct.decLag \in Nat
