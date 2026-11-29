@@ -2,8 +2,10 @@
 
 The reference `Scheduler` in `src/scheduler.rs` generates traces for this model.
 The live server uses `ServeStepPlanner` to choose homogeneous batches from its
-runnable lanes. Its decode priority, preemption at 16 bypasses, and exact token
-spans are checked in `ServeStepTrace.tla`. See [the replay commands](README.md#serve-scheduler-traces).
+runnable lanes. Its prefill share of GPU time, preemption at 16 bypasses, step-time
+charges and exact token spans are checked in `ServeStepTrace.tla`; the share policy itself
+is modelled here with `ServeSteps = TRUE` (`CacheSchedulerPrefillShare*`, witnesses
+`PrefillShareStarved`, `DecodeShareStarved`, `ShareTargetInfeasible`). See [the replay commands](README.md#serve-scheduler-traces).
 
 
 Read against the **Blocks**, **Scheduler**, and **Models** sections of
@@ -134,3 +136,57 @@ Adoptium OpenJDK `21.0.12.1`, `-Xmx8g`, `-XX:+UseParallelGC`, `TLC_WORKERS=8`:
 | `StepOverBudget` | `Bug="step_over_budget"` | 274 | 116 | 1.495 | `StepBudgetHolds` violated |
 | `QueueOverflow` | `Bug="queue_overflow"` | 39 | 38 | 1.067 | `QueueBounded` violated |
 | `SealedMutated` | `Bug="mutate_sealed"` | 311 | 135 | 1.649 | `ActionSealedImmutable` violated |
+
+## Serving share receipts (2026-11-28)
+
+Apple M3 Ultra (shared, other builds running), cached `tla2tools-df7cef5d.jar` (TLC
+`2026.11.28.004411`, rev `40a7882`; the upstream jar pin did not resolve), `TLC_WORKERS=8`.
+The whole runner passed; the eleven earlier positive configs reproduce the generated and
+distinct counts of the table above exactly (the serving variable stays at its initial value).
+
+| Run | Key bounds / witness `Bug` | Generated | Distinct | Result |
+| --- | --- | ---: | ---: | --- |
+| `CacheSchedulerPrefillShare` | `{a,b}`, `req={2,4}`, `MaxSpan=1`, `MaxBypass=2`, `ServeSteps`, share `1/2`, cost `1..2`, `Spec` with liveness | 80,693 | 21,675 | PASS |
+| `CacheSchedulerPrefillShare23` | as above, share `2/3`, safety | 191,349 | 51,418 | PASS |
+| `PrefillShareStarved` | `Bug="share_starves_prefill"` (the tick-only policy) | 22,576 | 7,409 | `PrefillShareFloor` violated |
+| `DecodeShareStarved` | `Bug="share_starves_decode"` (prefill whenever no decoder is at the ceiling) | 14,696 | 4,580 | `DecodeShareFloor` violated |
+| `ShareTargetInfeasible` | `Bug="unconditional_share"`, share `2/3`: ceiling-forced steps counted | 112,822 | 31,613 | `PrefillShareFloor` violated |
+
+`ShareTargetInfeasible` runs the correct policy and fails only because it holds the share
+target against steps the ceiling forced: short prefill steps against long decode steps make
+the target infeasible under `MaxBypass` (Stella Codex's counterexample on `1da1f05`).
+
+## Serve step bypass receipts (2026-11-29)
+
+Stella Codex's review of `15d7e83` found a lane bypassed `W + 1` steps in a row while its
+saturating counter read `W` (`W = 16`, 64 lanes; and `W = 1`, 3 lanes). The share
+configurations above keep `MaxBypass` by guarding `BuildStep`; the planner's own rule, with an
+independent ghost, is `ServeStepBypass.tla` (see [README](README.md#serve-step-bypass-bound-servestepbypass)).
+`ServeStepRule` here now also carries the reserve at `MaxBypass - 1`; the five share runs above
+reproduce their passes exactly and the three witnesses still fail on their own invariants.
+Apple M3 Ultra (shared), `tla2tools.jar` rev `40a7882`, one worker per run (`specs/run_tlc.zsh`).
+
+| Run | Bounds / witness `Bug` | Generated | Distinct | Result |
+| --- | --- | ---: | ---: | --- |
+| `ServeStepBypassW1` | `N=3, W=1`, share, backpressure | 10,156 | 718 | PASS |
+| `ServeStepBypassW1Ticks` | `N=3, W=1`, tick policy, backpressure | 9,561 | 718 | PASS |
+| `ServeStepBypass3` | `N=3, W=2`, share, backpressure | 35,557 | 3,436 | PASS |
+| `ServeStepBypass4` | `N=4, W=2`, share, backpressure | 1,325,584 | 57,326 | PASS |
+| `ServeStepBypassTicks` | `N=4, W=2`, tick policy, backpressure | 1,225,498 | 54,612 | PASS |
+| `ServeStepBypassW3` | `N=4, W=3`, share, backpressure | 4,875,280 | 249,430 | PASS |
+| `BypassOldRuleW1` | `"old_rule"` (15d7e83), `N=3, W=1` | 1,010 | 175 | `BypassBound` violated |
+| `BypassOldRule` | `"old_rule"`, `N=4, W=2`, no backpressure | 25,934 | 2,509 | `BypassBound` violated |
+| `BypassOldRuleBackpressure` | `"old_rule"`, `N=3, W=2`, a held decoder returns at `W` | 47,458 | 4,608 | `BypassBound` violated |
+| `BypassNoReserveW1` | `"no_reserve"` (exact counter only), `N=3, W=1` | 1,010 | 175 | `BypassBound` violated |
+| `BypassNoReserve` | `"no_reserve"`, `N=4, W=2` | 25,934 | 2,509 | `BypassBound` violated |
+| `BypassStaleAge` | `"stale_age"` (no cap at `W - 1`), `N=3, W=2` | 47,458 | 4,608 | `BypassBound` violated |
+| `BypassNeverPreempt` | `"never_preempt"`, tick policy (starves prefill) | 949 | 170 | `BypassBound` violated |
+| `BypassShareOverCeiling` | `"share_over_ceiling"` (starves decode) | 1,834 | 352 | `BypassBound` violated |
+| `BypassSmallBudget` | fixed rule, `N=3, W=1, Budget=1` | 734 | 163 | `BypassBound` violated |
+| `BypassSmallBudgetW2` | fixed rule, `N=4, W=2, Budget=2` | 24,559 | 2,449 | `BypassBound` violated |
+
+Every positive run has `Budget = N`: the bound is scoped to a step budget that covers every
+lane, and `inky serve` refuses more `--lanes` than its prefill chunk (Stella Codex's re-review of
+`d4d5544`: `INK_CHUNK=32` with 64 lanes bypassed lane 48 seventeen times in a row). The small
+budget runs are the witnesses that the scope is needed. Generated and distinct counts of the
+positive and other witness runs are unchanged by the `Budget` constant.
