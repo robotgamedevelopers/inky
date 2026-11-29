@@ -1468,6 +1468,7 @@
      ("research-maxspans-256" "Lift MAX_SPANS from 128 to 256")
      ("research-molt" "Model-architecture watch: Mixture-of-Loops (MoLT) looped models")
      ("research-rci-teams" "Workload watch: equal-budget multi-agent teams (Recursive Collective Intelligence) served from many inky lanes")
+     ("research-int-exact-attn" "Order-independent exact attention from integer matrix pieces (Ozaki-style splitting)")
    )
    :columns (("done" "done"))
    :cells (
@@ -1499,6 +1500,7 @@
      ("research-maxspans-256" "done" "t-research-maxspans-256")
      ("research-molt" "done" "t-research-molt")
      ("research-rci-teams" "done" "t-research-rci-teams")
+     ("research-int-exact-attn" "done" "t-research-int-exact-attn")
    ))
   (:id "t-research-prefill-share" :type :task :title "Prefill share by GPU time or TTFT deadline, not ticks" :state :todo
    :evidence ("src/scheduler.rs:2490-2495" "docs/LANE-SWEEP.md (6C)")
@@ -1578,6 +1580,9 @@
   (:id "t-research-maxspans-256" :type :task :title "Lift MAX_SPANS from 128 to 256" :state :todo
    :evidence ("src/main.rs:3100" "src/engine.rs: MAX_SPANS")
    :note "Widen the u128 guided_logit_rows mask, b.lg_rows, DecodeSpanDesc and the arena bounds, re-modelled at 256. Gain: 256 lanes in one encode instead of two waves (the lane half of later-moe-bus-256). Exact. Medium cost. Proposed by Emma Gemini.")
+  (:id "t-research-int-exact-attn" :type :task :title "Order-independent exact attention from integer matrix pieces (Ozaki-style splitting)" :state :todo
+   :evidence ("https://arxiv.org/abs/2609.37693")
+   :note "Future research only (Glenn, 2026-11-29). Mazumder, Calotoiu and Hoefler, FP64 Is All You Want, INT8 Is All You Need, FP4/6/8 Is All You Have (arXiv 2609.37693): emulate high-precision GEMMs by splitting operands into small integer pieces multiplied exactly on low-precision matrix units, and search for the splits that need the fewest GEMMs (Blackwell, up to 83x over native FP64). Why it matters here: integer sums are exact in any order, so QK and PV dot products computed this way give the same bits on the tensor unit and in the SIMD decode kernel by construction. That removes the constraint that forced tensor-core prefill attention (t-research-tc-prefill-attn) onto decode too, where it measured 33 vs 40 tok/s at 1 lane and 128 vs 294 at 64 lanes (M5 Max, 2026-11-29). Open questions: does the M5 GPU run integer matmul2d fast; fp16 needs about two int8 slices per operand (3-4 GEMMs per product) plus per-block exponent alignment; is that still faster than today's fixed-split attention. First step: a probe on the M5. Proposed by Rowan, from Glenn's link.")
   (:id "t-research-rci-teams" :type :task :title "Workload watch: equal-budget multi-agent teams served from many inky lanes" :state :todo
    :evidence ("https://arxiv.org/abs/2611.32606" "https://bsky.app/profile/austegard.com/post/3n3dt2gojbs2g")
    :note "Added 2026-11-28 at Glenn's ask. He et al., Recursive Collective Intelligence (arXiv 2611.32606): teams of LLM agents are graded on an equal-budget ladder (beat one agent, a compute-matched majority vote, then compute-matched pass@n); interaction helps when it forwards information across agents (above pass@n at three scales, about a third at 27B), identical 27B agents self-organize into hubs (+18 points), and label-free generations improve their successors for four to six generations. Why it matters here: such teams are many concurrent small lanes sharing long prefixes and exchanging short messages, which is the shape inky serves; equal-budget means tokens per second per joule decide whether a local team beats one big model. A community report (austegard.com on Bluesky) pairs this with Eris's ErisInky fork through a local MCP driven by Haiku 5.5 and reports over 200 tok/s on an M5 Max (unverified by us). Not engine work today: a candidate workload for tools/replay --linked fixtures (fan-out, fact forwarding, hub topologies) and for capacity planning. Read so far: the abstract and the post.")
