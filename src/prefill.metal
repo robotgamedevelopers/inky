@@ -1864,7 +1864,7 @@ inline void wstage_16x128_fresh(device const uchar * wr, uint wtype, uint k0, ui
         return;
     }
     WHead dummy;
-    wstage_16x128(wr, wtype, k0, sub, dummy, w);
+    wstage_16x128(wr, wtype, k0, sub, true, dummy, w);
 }
 
 template <int NSG>
