@@ -149,6 +149,10 @@ impl Gpu {
     }
 }
 
+/// Memory barriers encoded so far by every `Enc` of the process (`inky binv` reports each prefill's count: barriered
+/// dispatches are machine-independent, unlike wall time).
+pub static BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct Enc {
     pub e: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
 }
@@ -173,6 +177,6 @@ impl Enc {
     #[inline] pub fn dispatch_indirect(&self, b: &Buf, off: usize, tg: usize) {
         unsafe { self.e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(b, off, MTLSize { width: tg, height: 1, depth: 1 }); }
     }
-    #[inline] pub fn barrier(&self) { self.e.memoryBarrierWithScope(MTLBarrierScope::Buffers); }
+    #[inline] pub fn barrier(&self) { BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); self.e.memoryBarrierWithScope(MTLBarrierScope::Buffers); }
     pub fn end(self) { self.e.endEncoding(); }
 }

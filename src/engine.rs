@@ -717,7 +717,12 @@ struct PreparedAttnArgs {
     half_io: u32,
     ring: u32,
     full_budget: u32,
-    pad: [u32; 2],
+    /// KV4: the pass slot whose Rademacher signs `k_attn_fixed_combine` undoes (0 otherwise)
+    kv4_slot: u32,
+    /// `k_attn_fixed_b_blk`: query rows per threadgroup (1..=ATT_TG_ROWS) and rows in the batch
+    tg_rows: u32,
+    nrows: u32,
+    pad: [u32; 3],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1176,6 +1181,10 @@ pub struct BArena {
     ntiles: u32,
     act: u32,
     yd: u32,
+    /// prefill split partials (`k_attn_fixed_b*` / `k_attn_fixed_combine`): `NH * part_slots * (HD + 2)` floats, the
+    /// last region, so decode partials (`ar.part`) and the `k_zero` range never meet it (`specs/SplitArena.tla` `PBase`)
+    part: u32,
+    part_slots: u32,
     end: u32,
     /// tokens this layout was sized for (0: no batch arena allocated)
     cap: usize,
@@ -1183,7 +1192,7 @@ pub struct BArena {
 impl BArena {
     /// offsets for a batch of up to `t` tokens. `lean`: the fp16 path, which never touches the f32 intermediates of the
     /// fallback kernels and keeps q / gate / the per-assignment outputs as half.
-    fn new(start: u32, t: usize, lean: bool, kvb: usize, vocab_pad: usize) -> BArena {
+    fn new(start: u32, t: usize, lean: bool, kvb: usize, vocab_pad: usize, max_ctx: usize) -> BArena {
         let kv_row_bytes = if kvb == crate::blocks::KVB_KV4 as usize {
             crate::blocks::KV4_ROW_BYTES as usize
         } else {
@@ -1267,6 +1276,8 @@ impl BArena {
         b.ntiles = take_aligned(64, 64);
         b.act = take_aligned(fb(t * TOPK * FF), 64);
         b.yd = take_aligned(hf(t * TOPK * E), 64);
+        b.part_slots = prefill_split_slots(max_ctx, t) as u32;
+        b.part = take_aligned(NH * b.part_slots as usize * (HD + 2), 64);
         b.end = o;
         b
     }
@@ -4128,7 +4139,7 @@ impl Engine {
         if t <= self.ba.get().cap {
             return;
         }
-        let nb = BArena::new(self.ar.total, t, self.hgemm, self.kv_mode().kvb_tag() as usize, self.vocab_pad());
+        let nb = BArena::new(self.ar.total, t, self.hgemm, self.kv_mode().kvb_tag() as usize, self.vocab_pad(), self.max_ctx);
         self.realloc_act(nb.end as usize * 4);
         self.ba.set(nb);
     }
@@ -7951,9 +7962,11 @@ impl Engine {
             let (qd, gd) = (if hatt && qgh { NH * HD / 2 } else { NH * HD }, if qgh { NH * HD / 2 } else { NH * HD });
             let qpd = if hatt { NH * HD / 2 } else { NH * HD };
             let kps = decode_split_kps(l.swa, self.max_ctx);
-            let (nsplit, batch_rows) = fixed_attn_batch(l.swa, p0 + t, self.max_ctx);
+            let (nsplit, batch_rows) = fixed_attn_batch(l.swa, p0 + t, b.part_slots as usize);
             let attn_out = if hatt { b.agh } else { b.attn_g };
             let full_budget_arg = if l.swa { 0u32 } else { self.full_attn_budget().unwrap_or(0) as u32 };
+            // rows sharing each K/V read in `k_attn_fixed_b_blk`: only where every row's split starts at `sp * kps`
+            let tg_rows = if !l.swa && full_budget_arg == 0 { ATT_TG_ROWS } else { 1 };
             if blocked {
                 Self::bind_lane_bt(e, sp.lane, l.swa);
                 let ka = KvPrepArgs {
@@ -8072,15 +8085,18 @@ impl Engine {
                         gate_off: off(b.gate, gd),
                         out_off: off(attn_out, qpd),
                         relbias_w: l.rel_bias,
-                        part_off: self.ar.part,
+                        part_off: b.part,
                         kps: kps as u32,
                         nsplit: nsplit as u32,
                         half_io: hatt as u32,
                         ring: 0,
                         full_budget: full_budget_arg,
-                        pad: if self.kv4 { [slot as u32, 0] } else { [0; 2] },
+                        kv4_slot: if self.kv4 { slot as u32 } else { 0 },
+                        tg_rows: tg_rows as u32,
+                        nrows: bn as u32,
+                        pad: [0; 3],
                     };
-                    self.go(e, C_ATTN, "k_attn_fixed_b_blk", &args, (nsplit, NKV, bn), 128);
+                    self.go(e, C_ATTN, "k_attn_fixed_b_blk", &args, (nsplit, NKV, bn.div_ceil(tg_rows)), 128);
                     self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
                 }
                 continue;
@@ -8242,13 +8258,16 @@ impl Engine {
                     gate_off: off(b.gate, gd),
                     out_off: off(attn_out, qpd),
                     relbias_w: l.rel_bias,
-                    part_off: self.ar.part,
+                    part_off: b.part,
                     kps: kps as u32,
                     nsplit: nsplit as u32,
                     half_io: hatt as u32,
                     ring: 0,
                     full_budget: full_budget_arg,
-                    pad: if self.kv4 { [slot as u32, 0] } else { [0; 2] },
+                    kv4_slot: if self.kv4 { slot as u32 } else { 0 },
+                    tg_rows: 1,
+                    nrows: bn as u32,
+                    pad: [0; 3],
                 };
                 self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
                 self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
@@ -10653,20 +10672,44 @@ pub const fn split_scratch_slots(max_ctx: usize) -> usize {
     }
 }
 
-/// `(nsplit_stride, max_rows_per_batch)` for a span ending at `span_end = p0 + t` (`specs/SplitArena.tla`
-/// `NSplit` & `Rows`), reserving the extra sliding-window edge split whenever `swa && span_end > EXT`.
-pub const fn fixed_attn_batch(swa: bool, span_end: usize, max_ctx: usize) -> (usize, usize) {
-    let kps = decode_split_kps(swa, max_ctx);
-    let nsplit = if swa && span_end > EXT {
-        (EXT - 1).div_ceil(kps) + 1
+/// Bytes of the batch arena's dedicated prefill split-partials region at most (`specs/SplitArena.tla` `PCap`).
+pub const PREFILL_PART_BYTES: usize = 256 << 20;
+/// Query rows per threadgroup sharing K/V reads in `k_attn_fixed_b_blk` (`ATT_TG_ROWS` in `kernels.metal`).
+pub const ATT_TG_ROWS: usize = 4;
+
+/// Reserved split stride of a span ending at `span_end` (`specs/SplitArena.tla` `NSplitOf`), with the extra
+/// sliding-window edge split whenever `swa && span_end > EXT`.
+pub const fn fixed_attn_nsplit(swa: bool, span_end: usize) -> usize {
+    if swa && span_end > EXT {
+        (EXT - 1).div_ceil(decode_split_kps(true, 0)) + 1
     } else if span_end == 0 {
         1
     } else {
-        fixed_split_count(0, span_end, kps)
-    };
-    let slots = split_scratch_slots(max_ctx);
-    let rows = slots / nsplit;
-    (nsplit, rows)
+        fixed_split_count(0, span_end, decode_split_kps(swa, 0))
+    }
+}
+
+/// Split-partials slots per query head of the prefill region of a batch arena for `t` tokens
+/// (`specs/SplitArena.tla` `PSlots`): `max(Slots, min(PCap, t * NeedSplit))`. Never fewer than the decode
+/// arena's slots (every span keeps at least one row per batch), never more than `t` rows of the widest stride.
+pub const fn prefill_split_slots(max_ctx: usize, t: usize) -> usize {
+    let cap = PREFILL_PART_BYTES / (NH * (HD + 2) * 4);
+    let (w, f) = (fixed_attn_nsplit(true, max_ctx), fixed_attn_nsplit(false, max_ctx));
+    let need = t * if w > f { w } else { f };
+    let slots = if need < cap { need } else { cap };
+    let floor = split_scratch_slots(max_ctx);
+    if slots > floor {
+        slots
+    } else {
+        floor
+    }
+}
+
+/// `(nsplit_stride, max_rows_per_batch)` for a span ending at `span_end = p0 + t` in an arena of `slots` split
+/// partials per head (`specs/SplitArena.tla` `NSplit` & `Rows`).
+pub const fn fixed_attn_batch(swa: bool, span_end: usize, slots: usize) -> (usize, usize) {
+    let nsplit = fixed_attn_nsplit(swa, span_end);
+    (nsplit, slots / nsplit)
 }
 
 /// - Every `(si, abs_sp)` with `abs_sp in (first_pos / kps)..=(pos / kps)` appears in EXACTLY ONE group.
