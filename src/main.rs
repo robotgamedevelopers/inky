@@ -1354,6 +1354,30 @@ mod cli_tests {
     }
 
     #[test]
+    fn perfgate_load_context_never_exceeds_max_context() {
+        // The default checkpoints with the default 19-step tail: the longest checkpoint plus a block of slack.
+        assert_eq!(perfgate_load_ctx(16384, 43008, 19), Ok(43136));
+        assert_eq!(perfgate_load_ctx(16384, 2048, 19), Ok(16384));
+        assert_eq!(perfgate_load_ctx(131072, 43008, 19), Ok(131072));
+        assert_eq!(perfgate_load_ctx(16384, 262_000, 19), Ok(262_144));
+        assert_eq!(perfgate_load_ctx(16384, 1_048_576, 19), Ok(1_048_704));
+        // The last checkpoint whose positions fit: the load is clamped to MAX_CONTEXT and still holds them.
+        let last = MAX_CONTEXT - 19 - 1;
+        assert_eq!(perfgate_load_ctx(16384, last, 19), Ok(MAX_CONTEXT));
+        assert_eq!(perfgate_load_ctx(MAX_CONTEXT, 2048, 19), Ok(MAX_CONTEXT));
+        // One position more, the limit itself, and anything larger are refused.
+        for max_c in [last + 1, MAX_CONTEXT, MAX_CONTEXT + 64, usize::MAX] {
+            let err = perfgate_load_ctx(16384, max_c, 19).unwrap_err();
+            assert!(err.contains("INK_CTXS") && err.contains("2097152"), "{max_c}: {err}");
+        }
+        for (ctx, max_c, tail) in [(16384, 2048, 19), (16384, 2_000_000, 7), (16384, last, 19), (MAX_CONTEXT, 64, 1)] {
+            let load = perfgate_load_ctx(ctx, max_c, tail).unwrap();
+            assert!(load <= MAX_CONTEXT && load.is_multiple_of(64) && load > max_c + tail, "{ctx} {max_c} {tail}");
+            assert!(load.div_ceil(blocks::BLOCK) <= blocks::SPARSE_MAX_BLKS);
+        }
+    }
+
+    #[test]
     fn perfgate_bounds_lanes_from_kv_budget_and_matches_design_lane_table() {
         let arena_floats = 460_000usize;
         // 128 GiB M5 Max in inky mode (~115.2 GiB working set, ~18.8 GiB model+scratch -> ~95.4 GiB KV budget):
@@ -4215,6 +4239,19 @@ fn perfgate_max_lanes_for_ctx(
     fit.clamp(1, cap_lanes.max(1))
 }
 
+/// The context `perfgate` loads for its longest checkpoint `max_c` followed by `step_tail` decode steps: `-c` or
+/// the checkpoint with a block of slack, whichever is larger, and never above `MAX_CONTEXT`. A checkpoint whose
+/// `max_c + step_tail + 1` positions do not fit `MAX_CONTEXT` is refused.
+fn perfgate_load_ctx(ctx: usize, max_c: usize, step_tail: usize) -> Result<usize, String> {
+    let positions = max_c.saturating_add(step_tail).saturating_add(1);
+    if positions > MAX_CONTEXT {
+        return Err(format!(
+            "perfgate: INK_CTXS checkpoint {max_c} needs {positions} positions, more than the {MAX_CONTEXT}-token context limit"
+        ));
+    }
+    Ok(ctx.max((max_c + step_tail + 64).div_ceil(64) * 64).min(MAX_CONTEXT))
+}
+
 fn perfgate_rungs_for_ctx(base_rungs: &[usize], fitting_max: usize) -> Vec<usize> {
     let mut out: Vec<usize> = base_rungs.iter().copied().filter(|&n| n >= 1 && n <= fitting_max).collect();
     out.sort_unstable();
@@ -4435,7 +4472,7 @@ fn perfgate(o: &Opts) {
 
     let max_c = *ctxs.iter().max().expect("nonempty INK_CTXS");
     let step_tail = (solo_warmup + solo_steps).max(steps + 1);
-    let load_ctx = o.ctx.max((max_c + step_tail + 64).div_ceil(64) * 64);
+    let load_ctx = perfgate_load_ctx(o.ctx, max_c, step_tail).unwrap_or_else(|e| cli_error(e));
     let eng = Engine::load_pooled(&o.model, load_ctx);
     eng.ensure_batch(eng.chunk);
     eng.ensure_dbatch(cap_lanes.clamp(1, engine::MAX_SPANS));
