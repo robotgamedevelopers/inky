@@ -345,6 +345,10 @@ tools/ref_logits.cpp  llama.cpp reference-logit dumper (validation oracle)
 ```
 
 `inky prof -n POS` / `inky prof_pf -f prompt.txt` attribute GPU time per kernel class (skip-mask method);
+`INK_LANES=32 INK_CTXS=262000 inky prof --kv4 --sparse-topk 128 --sparse-anchors 16 --ref long.tokens` profiles a
+batched decode step of 32 disjoint lanes in `inky maxctx`'s setup with GPU timestamps, one timed encoder per run of
+same-kernel dispatches: every kernel class, summing to the profiled step's GPU time less the encoder transitions it
+reports as unattributed (`INK_PROF_KERNELS=1` adds the per-kernel rows);
 `inky kmoepf -f prompt.txt` times the MoE GEMMs alone on the prompt's real routing, `inky ksg` the tile kernel vs
 threadgroup size and fill, `inky kpeak` / `kmode` the tensor units' ceiling and precision modes, `inky kvdump` dumps the K/V payload, `inky kvscreen` measures how
 concentrated full attention is over its keys, and `INK_KVQ=kbits,vbits inky check` simulates a coarser cache.

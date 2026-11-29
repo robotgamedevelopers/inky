@@ -1334,6 +1334,65 @@ mod cli_tests {
     }
 
     #[test]
+    fn prof_classes_cover_every_kernel_and_sum_to_the_step() {
+        let tag = |n: &str| engine::CLS_NAMES.iter().position(|&c| c == n).map(|i| i as u32);
+        assert_eq!(prof_class("k_score_full_sketch_dec_1k", tag("attn")), "sparse scoring");
+        assert_eq!(prof_class("k_update_full_sketch_dec", None), "sparse scoring");
+        assert_eq!(prof_class("k_attn_sparse_dec", tag("attn")), "attention");
+        assert_eq!(prof_class("k_attn_combine_dec", tag("combine")), "attention");
+        assert_eq!(prof_class("k_kvprep_dec", tag("kvprep")), "K/V prep");
+        assert_eq!(prof_class("k_moe_topk_route_dec", None), "MoE route");
+        assert_eq!(prof_class("k_mvb", tag("router")), "MoE route");
+        assert_eq!(prof_class("k_moe_dec_sg8", None), "MoE experts");
+        assert_eq!(prof_class("k_gemm_dec_sg4", tag("moe_gu")), "MoE experts");
+        assert_eq!(prof_class("k_moe_comb_b", tag("moe_down")), "MoE combine");
+        assert_eq!(prof_class("k_mvb", tag("qkv")), "dense");
+        assert_eq!(prof_class("k_gemm_bf16_dec", tag("lm_head")), "dense lm_head");
+        assert_eq!(prof_class("k_postconv_state_dec", tag("wo_post")), "ShortConv");
+        assert_eq!(prof_class("k_epi", None), "ShortConv");
+        assert_eq!(prof_class("k_mix_b_2_4", tag("mix_attn")), "mix + norm");
+        assert_eq!(prof_class("k_ctrl_apply_b", tag("ctrl_norm")), "ctrl");
+        assert_eq!(prof_class("k_argmax1", tag("argmax")), "sampling");
+        assert_eq!(prof_class("k_topk_cand1", None), "sampling");
+        assert_eq!(prof_class("k_zero", None), "other");
+        let (by, sum, rest) =
+            prof_rollup(&[("attention", 2.0, 1), ("dense", 3.0, 2), ("attention", 1.5, 1), ("other", 0.5, 1)], 7.25);
+        assert_eq!(by, vec![("attention", 3.5, 2), ("dense", 3.0, 2), ("other", 0.5, 1)]);
+        assert_eq!((sum, rest), (7.0, 0.25));
+    }
+
+    #[test]
+    fn lane_rungs_run_as_asked_or_refuse_never_substitute() {
+        use RungPlan::{DoesNotFit, Run};
+        // Stella's case: 64 asked at 256K where ~38 fit: 64 is refused with the capacity, never run as 38
+        assert_eq!(
+            maxctx_lane_rungs(Some(&[8, 32, 64]), 38),
+            vec![Run(8), Run(32), DoesNotFit { asked: 64, max: 38 }]
+        );
+        assert_eq!(does_not_fit_note(64, 38), "64 lanes: does not fit, 38 max");
+        // every asked count refused: nothing runs (the old planner ran the capacity under the asked label)
+        let all_out = maxctx_lane_rungs(Some(&[64]), 38);
+        assert_eq!(all_out, vec![DoesNotFit { asked: 64, max: 38 }]);
+        assert!(RungPlan::runs(&all_out).is_empty());
+        // exact fit runs; order, duplicates and zero are normalized
+        assert_eq!(plan_lane_rungs(&[38, 0, 8, 8], 38), vec![Run(8), Run(38)]);
+        // not even one lane fits
+        assert_eq!(plan_lane_rungs(&[1], 0), vec![DoesNotFit { asked: 1, max: 0 }]);
+        assert_eq!(maxctx_lane_rungs(None, 0), vec![DoesNotFit { asked: 1, max: 0 }]);
+        // nothing asked: the most that fit, up to 64, labelled with that count
+        assert_eq!(maxctx_lane_rungs(None, 38), vec![Run(38)]);
+        assert_eq!(maxctx_lane_rungs(None, 100), vec![Run(64)]);
+        // perfgate: same planner
+        assert_eq!(
+            perfgate_rungs_for_ctx(&[1, 8, 16, 32, 64], 20),
+            vec![Run(1), Run(8), Run(16), DoesNotFit { asked: 32, max: 20 }, DoesNotFit { asked: 64, max: 20 }]
+        );
+        assert_eq!(perfgate_rungs_for_ctx(&[64], 20), vec![DoesNotFit { asked: 64, max: 20 }]);
+        // a lane that doesn't fit the budget is capacity 0, not 1
+        assert_eq!(perfgate_max_lanes_for_ctx(0, 40, 8, 2048, 2, 460_000, 64), 0);
+    }
+
+    #[test]
     fn perfgate_bounds_lanes_from_kv_budget_and_matches_design_lane_table() {
         let arena_floats = 460_000usize;
         // 128 GiB M5 Max in inky mode (~115.2 GiB working set, ~18.8 GiB model+scratch -> ~95.4 GiB KV budget):
@@ -1352,8 +1411,12 @@ mod cli_tests {
             let fit_42k = perfgate_max_lanes_for_ctx(m5_pro_avail, 40, 8, 43008, 2, arena_floats, 64);
             assert!((32..64).contains(&fit_20k), "ws={ws_gib} GiB fit_20k={fit_20k}");
             assert!((16..32).contains(&fit_42k), "ws={ws_gib} GiB fit_42k={fit_42k}");
-            assert_eq!(perfgate_rungs_for_ctx(&[1, 8, 16, 32, 64], fit_20k), vec![1, 8, 16, 32]);
-            assert_eq!(perfgate_rungs_for_ctx(&[1, 8, 16, 32, 64], fit_42k), vec![1, 8, 16]);
+            assert_eq!(RungPlan::runs(&perfgate_rungs_for_ctx(&[1, 8, 16, 32, 64], fit_20k)), vec![1, 8, 16, 32]);
+            assert_eq!(RungPlan::runs(&perfgate_rungs_for_ctx(&[1, 8, 16, 32, 64], fit_42k)), vec![1, 8, 16]);
+            assert_eq!(
+                perfgate_rungs_for_ctx(&[1, 8, 16, 32, 64], fit_42k)[3..],
+                [RungPlan::DoesNotFit { asked: 32, max: fit_42k }, RungPlan::DoesNotFit { asked: 64, max: fit_42k }]
+            );
             assert_eq!(perfgate_max_lanes_for_ctx(m5_pro_avail, 40, 8, 2048, 2, arena_floats, 12), 12);
             let fit_42k_kv8 = perfgate_max_lanes_for_ctx(m5_pro_avail, 40, 8, 43008, 1, arena_floats, 64);
             let fit_42k_kv4 = perfgate_max_lanes_for_ctx(
@@ -4187,6 +4250,7 @@ fn perfgate_available_kv_budget_bytes(working_set_bytes: u64, model_and_scratch_
     working_set_bytes.saturating_sub(model_and_scratch_bytes.saturating_add(PERFGATE_WS_MARGIN_BYTES))
 }
 
+/// lanes that fit `available_kv_budget_bytes` at `ctx`, at most `cap_lanes` (0 when not even one lane fits)
 fn perfgate_max_lanes_for_ctx(
     available_kv_budget_bytes: u64,
     n_swa: usize,
@@ -4198,17 +4262,50 @@ fn perfgate_max_lanes_for_ctx(
 ) -> usize {
     let per_lane = Engine::lane_worst_case_bytes_for(n_swa, n_full, ctx, kvb, arena_floats).max(1);
     let fit = (available_kv_budget_bytes / per_lane) as usize;
-    fit.clamp(1, cap_lanes.max(1))
+    fit.min(cap_lanes)
 }
 
-fn perfgate_rungs_for_ctx(base_rungs: &[usize], fitting_max: usize) -> Vec<usize> {
-    let mut out: Vec<usize> = base_rungs.iter().copied().filter(|&n| n >= 1 && n <= fitting_max).collect();
-    out.sort_unstable();
-    out.dedup();
-    if out.is_empty() && fitting_max >= 1 {
-        out.push(fitting_max);
+/// What a benchmark does with one asked lane count: run exactly that many lanes, or report that it does not fit.
+/// A benchmark never runs a smaller count under the asked label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RungPlan {
+    Run(usize),
+    DoesNotFit { asked: usize, max: usize },
+}
+
+impl RungPlan {
+    fn runs(plan: &[RungPlan]) -> Vec<usize> {
+        plan.iter().filter_map(|r| if let RungPlan::Run(n) = *r { Some(n) } else { None }).collect()
     }
-    out
+}
+
+/// the capacity outcome row for a lane count that can't run as asked
+fn does_not_fit_note(asked: usize, max: usize) -> String {
+    format!("{asked} lanes: does not fit, {max} max")
+}
+
+/// plans the asked lane counts against `capacity` (the most lanes that fit): ascending, deduplicated, zero dropped;
+/// each count runs as asked or is reported as not fitting, never replaced by a smaller one
+fn plan_lane_rungs(asked: &[usize], capacity: usize) -> Vec<RungPlan> {
+    let mut a: Vec<usize> = asked.iter().copied().filter(|&n| n >= 1).collect();
+    a.sort_unstable();
+    a.dedup();
+    a.into_iter()
+        .map(|n| if n <= capacity { RungPlan::Run(n) } else { RungPlan::DoesNotFit { asked: n, max: capacity } })
+        .collect()
+}
+
+/// `inky maxctx` rungs: the asked INK_LANES counts, or (none asked) the most that fit, up to 64
+fn maxctx_lane_rungs(asked: Option<&[usize]>, capacity: usize) -> Vec<RungPlan> {
+    match asked {
+        Some(a) => plan_lane_rungs(a, capacity),
+        None if capacity >= 1 => vec![RungPlan::Run(capacity.min(64))],
+        None => vec![RungPlan::DoesNotFit { asked: 1, max: 0 }],
+    }
+}
+
+fn perfgate_rungs_for_ctx(base_rungs: &[usize], fitting_max: usize) -> Vec<RungPlan> {
+    plan_lane_rungs(base_rungs, fitting_max)
 }
 
 fn perfgate_chip_bw_scale(chip: &str) -> f64 {
@@ -4469,7 +4566,7 @@ fn perfgate(o: &Opts) {
         let per_lane_bytes =
             Engine::lane_worst_case_bytes_for(40, 8, c, kvb, eng.ar.total as usize).saturating_add(sketch_extra);
         let fitting_max = if use_pooled {
-            ((available_kv_budget_bytes / per_lane_bytes.max(1)) as usize).clamp(1, cap_lanes.max(1))
+            ((available_kv_budget_bytes / per_lane_bytes.max(1)) as usize).min(cap_lanes)
         } else {
             perfgate_max_lanes_for_ctx(
                 available_kv_budget_bytes,
@@ -4481,8 +4578,15 @@ fn perfgate(o: &Opts) {
                 cap_lanes,
             )
         };
-        let rungs_c = perfgate_rungs_for_ctx(&base_rungs, fitting_max);
-        let nmax = *rungs_c.last().expect("at least 1 lane rung");
+        let plan_c = perfgate_rungs_for_ctx(&base_rungs, fitting_max);
+        let rungs_c = RungPlan::runs(&plan_c);
+        // the largest rung run (pools and the donor lane are sized for it); 1 for the solo row when none runs
+        let nmax = rungs_c.last().copied().unwrap_or(1);
+        for r in &plan_c {
+            if let RungPlan::DoesNotFit { asked, max } = *r {
+                println!("{c:>6} {}", does_not_fit_note(asked, max));
+            }
+        }
 
         if c == 2048 && !custom_lanes_or_cap && hw_mem >= (60 << 30) && !rungs_c.contains(&64) {
             println!("PERFGATE: expected 64 lanes to fit at 2K on >=64 GB host, got fitting_max={fitting_max}");
@@ -6338,6 +6442,12 @@ fn blockedinv(o: &Opts) {
 /// prefill; at each checkpoint (INK_CKPTS) one stream decodes on the decode path, then as many lanes as fit a budget of
 /// INK_LANE_GIB GiB (copies of the prefilled cache, each decoding its own tokens) decode together. Timing only.
 fn maxctx(o: &Opts) {
+    maxctx_run(o, false);
+}
+
+/// `inky maxctx`, and `inky prof` with INK_LANES set: `profile` adds a per-kernel-class breakdown of one warmed decode
+/// step of every rung that runs
+fn maxctx_run(o: &Opts, profile: bool) {
     use engine::Span;
     let steps: usize = std::env::var("INK_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
     assert!(steps >= 1, "INK_STEPS must be >= 1");
@@ -6518,17 +6628,15 @@ fn maxctx(o: &Opts) {
             let max_clones_fit = free_full_after_src / unshared_at_c;
             let adopt_bonus = usize::from(is_last_ckpt && shared_pct == 0);
             let fit_win = nw.saturating_sub(win_per_lane) / win_per_lane.max(1);
-            let max_fit_lanes = (max_clones_fit + adopt_bonus).min(fit_win).clamp(1, max_req_lanes);
+            let max_fit_lanes = (max_clones_fit + adopt_bonus).min(fit_win).min(engine::MAX_SPANS);
 
-            let rungs: Vec<usize> = if let Some(req) = &explicit_lanes {
-                let mut r: Vec<usize> = req.iter().copied().filter(|&n| n <= max_fit_lanes).collect();
-                if r.is_empty() {
-                    r.push(max_fit_lanes);
+            let plan = maxctx_lane_rungs(explicit_lanes.as_deref(), max_fit_lanes);
+            for r in &plan {
+                if let RungPlan::DoesNotFit { asked, max } = *r {
+                    println!("{c:>7} {pf_rate:>13.0} {tpf:>11.1} {one:>14.1} {}", does_not_fit_note(asked, max));
                 }
-                r
-            } else {
-                vec![max_fit_lanes.min(64)]
-            };
+            }
+            let rungs = RungPlan::runs(&plan);
 
             for (ri, &n) in rungs.iter().enumerate() {
                 let can_adopt_src = is_last_ckpt && ri + 1 == rungs.len() && n > max_clones_fit;
@@ -6576,6 +6684,9 @@ fn maxctx(o: &Opts) {
                     lt / one.max(1e-9),
                     gib(eng.gpu_mem().0)
                 );
+                if profile {
+                    prof_decode_step(&eng, &lanes, c, c + steps - 1);
+                }
                 for l in &lanes {
                     BlockedBenchHelper::release_lane(&eng, l);
                 }
@@ -6645,17 +6756,14 @@ fn maxctx(o: &Opts) {
         let one = steps as f64 / t1.elapsed().as_secs_f64();
         // lanes: as many as fit the budget at this context (or explicit INK_LANES rungs)
         let per = rs.kv_exact_bytes(c + steps + 1) as f64;
-        let fit = ((budget / per.max(1.0)) as usize).clamp(1, max_req_lanes);
-        let rungs: Vec<usize> = if let Some(req) = &explicit_lanes {
-            let mut r: Vec<usize> = req.iter().copied().filter(|&n| n <= fit).collect();
-            if r.is_empty() {
-                r.push(fit);
+        let fit = ((budget / per.max(1.0)) as usize).min(engine::MAX_SPANS);
+        let plan = maxctx_lane_rungs(explicit_lanes.as_deref(), fit);
+        for r in &plan {
+            if let RungPlan::DoesNotFit { asked, max } = *r {
+                println!("{c:>7} {pf_rate:>13.0} {tpf:>11.1} {one:>14.1} {}", does_not_fit_note(asked, max));
             }
-            r
-        } else {
-            vec![fit.min(64)]
-        };
-        for n in rungs {
+        }
+        for n in RungPlan::runs(&plan) {
             let lanes: Vec<Lane> = (0..n)
                 .map(|i| {
                     let l = Lane::new(&eng);
@@ -6689,6 +6797,9 @@ fn maxctx(o: &Opts) {
                 lt / one,
                 gib(eng.gpu_mem().0)
             );
+            if profile {
+                prof_decode_step(&eng, &lanes, c, c + steps - 1);
+            }
             drop(lanes);
         }
     }
@@ -6743,7 +6854,162 @@ fn debug(o: &Opts) {
     stats("l_out", &eng.arena(engine::Arena::vec(eng.last_out.get()), engine::E));
 }
 
+/// the kernel class `inky prof` reports a profiled encoder under: by kernel name, and for the shared GEMV/GEMM
+/// kernels by the engine class they were dispatched for. RMSNorms are fused into the mix, GEMV and ctrl kernels.
+fn prof_class(kernel: &str, tag: Option<u32>) -> &'static str {
+    let tag_name = tag.and_then(|t| engine::CLS_NAMES.get(t as usize).copied()).unwrap_or("");
+    let k = kernel;
+    if k.starts_with("k_score_full_sketch") || k.starts_with("k_build_full_sketch") || k.starts_with("k_update_full_sketch") {
+        "sparse scoring"
+    } else if k.starts_with("k_kvprep") {
+        "K/V prep"
+    } else if k.starts_with("k_attn") {
+        "attention"
+    } else if k.starts_with("k_argmax") || k.starts_with("k_gumbel") || k.starts_with("k_topk_cand") || k.starts_with("k_loopcd") {
+        "sampling"
+    } else if k.starts_with("k_moe_route") || k.starts_with("k_moe_topk_route") || k.starts_with("k_topk") {
+        "MoE route"
+    } else if k.starts_with("k_moe_comb") {
+        "MoE combine"
+    } else if k.starts_with("k_moe") {
+        "MoE experts"
+    } else if k.starts_with("k_postconv") || k.starts_with("k_state_") || k == "k_epi" {
+        "ShortConv"
+    } else if k.starts_with("k_mix") {
+        "mix + norm"
+    } else if k.starts_with("k_ctrl") {
+        "ctrl"
+    } else if k.starts_with("k_embed") {
+        "embed"
+    } else if k.starts_with("k_mv") || k.starts_with("k_gemm") || k == "k_tohalf" {
+        match tag_name {
+            "router" | "topk_route" => "MoE route",
+            "moe_gu" | "moe_down" => "MoE experts",
+            "lm_head" => "dense lm_head",
+            _ => "dense",
+        }
+    } else {
+        "other"
+    }
+}
+
+/// per-class GPU time of one profiled step: (class, ms, dispatches) sorted by time, the sum, and the unattributed rest
+fn prof_rollup(segs: &[(&'static str, f64, usize)], step_ms: f64) -> (Vec<(&'static str, f64, usize)>, f64, f64) {
+    let mut by: Vec<(&'static str, f64, usize)> = Vec::new();
+    for &(c, ms, d) in segs {
+        match by.iter_mut().find(|x| x.0 == c) {
+            Some(x) => {
+                x.1 += ms;
+                x.2 += d;
+            }
+            None => by.push((c, ms, d)),
+        }
+    }
+    by.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let sum: f64 = by.iter().map(|x| x.1).sum();
+    (by, sum, step_ms - sum)
+}
+
+/// one batched decode step of `lanes` at `pos`, per kernel class: the plain step's GPU time, then the same step with
+/// the dispatch profiler armed (one timed encoder per run of same-kernel dispatches). The classes sum to the profiled
+/// step's encoder time; what is left of its GPU time is the encoder transitions. Re-running `pos` rewrites that
+/// position's K/V with the same values.
+fn prof_decode_step(eng: &Engine, lanes: &[Lane], ctx: usize, pos: usize) {
+    use engine::Span;
+    let spans: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: pos, t: 1 }).collect();
+    let run = |profile: bool| -> (f64, Vec<metal::ProfSeg>, f64) {
+        if profile {
+            metal::prof_arm(&eng.gpu.dev, 1 << 16).unwrap_or_else(|e| cli_error(e));
+        }
+        let (mut c0, mut g0, mut c1, mut g1) = (0u64, 0u64, 0u64, 0u64);
+        unsafe { eng.gpu.dev.sampleTimestamps_gpuTimestamp(std::ptr::NonNull::from(&mut c0), std::ptr::NonNull::from(&mut g0)) };
+        let t0 = std::time::Instant::now();
+        let cb = eng.gpu.cmd();
+        eng.encode_decode(&cb, &spans, true, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let ns = t0.elapsed().as_nanos() as f64;
+        unsafe { eng.gpu.dev.sampleTimestamps_gpuTimestamp(std::ptr::NonNull::from(&mut c1), std::ptr::NonNull::from(&mut g1)) };
+        let segs = if profile { metal::prof_take() } else { Vec::new() };
+        let ns_per_tick = ns / (g1.saturating_sub(g0)).max(1) as f64;
+        ((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3, segs, ns_per_tick)
+    };
+    run(false);
+    let med = |mut v: Vec<f64>| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+    let plain = med((0..5).map(|_| run(false).0).collect());
+    run(true);
+    // the median of three profiled steps by GPU time
+    let mut prof: Vec<_> = (0..3).map(|_| run(true)).collect();
+    prof.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (step, segs, ns_per_tick) = prof.swap_remove(1);
+    let untimed = segs.iter().filter(|s| s.ticks.is_none() && s.dispatches > 0).count();
+    let rows: Vec<(&'static str, f64, usize)> = segs
+        .iter()
+        .filter(|s| s.dispatches > 0)
+        .map(|s| {
+            let ms = s.ticks.map(|(a, b)| (b - a) as f64 * ns_per_tick * 1e-6).unwrap_or(0.0);
+            (prof_class(&s.kernel, s.tag), ms, s.dispatches)
+        })
+        .collect();
+    let (by, sum, rest) = prof_rollup(&rows, step);
+    println!(
+        "profile: {} lanes at ctx {ctx} (decode position {pos}), kv={:?} sparse_topk={:?} anchors={}",
+        lanes.len(),
+        eng.kv_mode(),
+        eng.sparse_topk(),
+        eng.sparse_anchors()
+    );
+    println!(
+        "  plain step {plain:.3} ms GPU (median of 5); profiled step {step:.3} ms GPU in {} encoders (+{:.3} ms for the split), {:.4} ns/tick",
+        segs.len(),
+        step - plain,
+        ns_per_tick
+    );
+    println!("  {:>15} {:>9} {:>6} {:>10}", "class", "ms", "%", "dispatches");
+    for (c, ms, d) in &by {
+        println!("  {c:>15} {ms:>9.3} {:>5.1}% {d:>10}", ms / step * 100.0);
+    }
+    println!("  {:>15} {sum:>9.3} {:>5.1}%", "sum of classes", sum / step * 100.0);
+    println!(
+        "  {:>15} {rest:>9.3} {:>5.1}%  (profiled step minus the classes: encoder transitions)",
+        "unattributed",
+        rest / step * 100.0
+    );
+    if untimed > 0 {
+        println!("  WARNING: {untimed} encoders had no timestamp sample (counted as 0 ms; in unattributed)");
+    }
+    if std::env::var("INK_PROF_KERNELS").is_ok_and(|v| !v.is_empty() && v != "0") {
+        let mut per: Vec<(String, f64, usize)> = Vec::new();
+        for s in segs.iter().filter(|s| s.dispatches > 0) {
+            let key = match s.tag.and_then(|t| engine::CLS_NAMES.get(t as usize)) {
+                Some(t) => format!("{} [{t}]", s.kernel),
+                None => s.kernel.clone(),
+            };
+            let ms = s.ticks.map(|(a, b)| (b - a) as f64 * ns_per_tick * 1e-6).unwrap_or(0.0);
+            match per.iter_mut().find(|x| x.0 == key) {
+                Some(x) => {
+                    x.1 += ms;
+                    x.2 += s.dispatches;
+                }
+                None => per.push((key, ms, s.dispatches)),
+            }
+        }
+        per.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (k, ms, d) in per {
+            println!("    {k:>36} {ms:>9.3} ms {d:>6}");
+        }
+    }
+}
+
 fn prof(o: &Opts) {
+    if std::env::var_os("INK_LANES").is_some() {
+        // a batched decode step of INK_LANES disjoint lanes at each INK_CTXS context (maxctx's setup)
+        maxctx_run(o, true);
+        return;
+    }
     let eng = Engine::load(&o.model, o.ctx);
     let lane = Lane::new(&eng);
     let eng = eng.on(&lane);
