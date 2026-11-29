@@ -40,6 +40,7 @@ func runCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 func runCLIWithDeps(args []string, getenv func(string) string, client *http.Client, clk Clock, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	linked := fs.Bool("linked", false, "replay each linked trajectory once per lane rung; emit JSONL measurements")
 	url := fs.String("url", "http://127.0.0.1:8080", "base URL of inky serve")
 	input := fs.String("input", "", "path to recorded .jsonl file or directory with .jsonl and .jsonl.1 segments")
 	lanesRaw := fs.String("lanes", "8,16,32,48,64,96,128", "comma-separated lane counts to sweep")
@@ -77,7 +78,7 @@ func runCLIWithDeps(args []string, getenv func(string) string, client *http.Clie
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
-	cards, err := LoadReplaySet(*input)
+	cards, err := loadReplaySet(*input, *linked)
 	if err != nil {
 		fmt.Fprintf(stderr, "load replay set: %v\n", err)
 		return 2
@@ -91,6 +92,17 @@ func runCLIWithDeps(args []string, getenv func(string) string, client *http.Clie
 		}
 	}
 
+	if *linked {
+		if *duration != 0 || *cardsPerRung != 0 || *outTSV != "" || *outMD != "" {
+			fmt.Fprintln(stderr, "linked replay uses complete trajectories and JSONL stdout")
+			return 2
+		}
+		if err := linkedSweep(context.Background(), cards, lanes, *url, apiKey, client, stdout); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
 	cfg := SweepConfig{
 		BaseURL:         *url,
 		APIKey:          apiKey,

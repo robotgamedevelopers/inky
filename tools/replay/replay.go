@@ -83,6 +83,10 @@ type SweepConfig struct {
 // LoadReplaySet loads one .jsonl file or a directory of .jsonl files and their .jsonl.1 backups, groups turns
 // by card_id in turn_index order, and returns cards in deterministic order.
 func LoadReplaySet(path string) ([]Card, error) {
+	return loadReplaySet(path, false)
+}
+
+func loadReplaySet(path string, linked bool) ([]Card, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -114,7 +118,7 @@ func LoadReplaySet(path string) ([]Card, error) {
 
 	var all []RecordedEntry
 	for _, f := range files {
-		entries, err := loadJSONLFile(f)
+		entries, err := loadJSONLFile(f, linked)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", f, err)
 		}
@@ -162,7 +166,7 @@ func LoadReplaySet(path string) ([]Card, error) {
 	return cards, nil
 }
 
-func loadJSONLFile(path string) ([]RecordedEntry, error) {
+func loadJSONLFile(path string, linked bool) ([]RecordedEntry, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -188,10 +192,13 @@ func loadJSONLFile(path string) ([]RecordedEntry, error) {
 			return nil, fmt.Errorf("line %d: %w", lineNum, err)
 		}
 		if len(bytes.TrimSpace(e.Request)) == 0 {
+			if linked {
+				return nil, fmt.Errorf("line %d: no recorded request", lineNum)
+			}
 			continue
 		}
 		// Skip malformed 400 client requests captured during recording.
-		if e.Response.StatusCode == http.StatusBadRequest {
+		if !linked && e.Response.StatusCode == http.StatusBadRequest {
 			continue
 		}
 		if e.Endpoint == "" {
@@ -387,6 +394,17 @@ func RunSweep(ctx context.Context, cfg SweepConfig, cards []Card) ([]RungMetrics
 }
 
 // RunRung drives `lanes` concurrent card workers across multi-turn cards and collects metrics.
+func replayHTTPClient(lanes int) *http.Client {
+	return &http.Client{
+		Timeout: 5 * time.Minute,
+		Transport: &http.Transport{
+			MaxIdleConns:        lanes * 2,
+			MaxIdleConnsPerHost: lanes * 2,
+			IdleConnTimeout:     90 * time.Second,
+		},
+	}
+}
+
 func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) RungMetrics {
 	clk := cfg.Clock
 	if clk == nil {
@@ -394,14 +412,7 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
 	}
 	client := cfg.Client
 	if client == nil {
-		client = &http.Client{
-			Timeout: 5 * time.Minute,
-			Transport: &http.Transport{
-				MaxIdleConns:        lanes * 2,
-				MaxIdleConnsPerHost: lanes * 2,
-				IdleConnTimeout:     90 * time.Second,
-			},
-		}
+		client = replayHTTPClient(lanes)
 	}
 	baseURL := normalizeBaseURL(cfg.BaseURL)
 	maxRetries := cfg.MaxRetries
@@ -869,6 +880,10 @@ func (s *streamReply) messageEvent(event, payload string) (bool, error) {
 }
 
 func consumeSSE(r io.Reader, clk Clock, reqStart time.Time, messages, separateUsage bool) (int, float64, error) {
+	return consumeObservedSSE(r, clk, reqStart, messages, separateUsage, nil)
+}
+
+func consumeObservedSSE(r io.Reader, clk Clock, reqStart time.Time, messages, separateUsage bool, observe func(string, bool) error) (int, float64, error) {
 	const maxFrame = 4 * 1024 * 1024
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 16*1024), maxFrame)
@@ -910,6 +925,11 @@ func consumeSSE(r io.Reader, clk Clock, reqStart time.Time, messages, separateUs
 		}
 		if err != nil {
 			return 0, -1, err
+		}
+		if observe != nil {
+			if err := observe(payload, hasOutput); err != nil {
+				return 0, -1, err
+			}
 		}
 		if hasOutput && ttft < 0 {
 			ttft = clk.Now().Sub(reqStart).Seconds() * 1000
