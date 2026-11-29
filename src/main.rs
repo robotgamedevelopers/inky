@@ -1691,7 +1691,7 @@ fn run(o: &Opts) -> Result<(), String> {
         sess.run().reserve(o.ctx, false);
     } // dev: no cache growth (to compare against)
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, resolve_seed(o.seed));
-    sess.run().prepare(toks.len(), toks.len()); // working memory for this prompt, mapped before the prefill starts
+    sess.run().prepare(toks.len(), toks.len())?; // working memory for this prompt, mapped before the prefill starts
     let first = sess.prefill(&toks)?;
     let mut out = std::io::stdout();
     let mut r = Renderer::new(!o.hide_thinking, o.raw);
@@ -1804,7 +1804,7 @@ fn bench(o: &Opts) -> Result<(), String> {
         s.into_lane()
     };
     let mut sess = Session::with_lane(&eng, &tk, warm); // the warm-up's buffers, already mapped
-    sess.run().prepare(toks.len(), toks.len()); // as `run` does: working memory allocated and mapped before the clock starts
+    sess.run().prepare(toks.len(), toks.len())?; // as `run` does: working memory allocated and mapped before the clock starts
     let first = sess.prefill(&toks)?;
     sess.generate(first, n, &mut sampler, |_| true)?;
     let s = sess.stats;

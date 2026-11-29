@@ -2208,6 +2208,14 @@ impl BlockPool {
         }
     }
 
+    /// An empty host pool of `mode` whose slabs hold `slots_per_slab` slots each, so it grows to exactly
+    /// `MAX_SLABS * slots_per_slab` slots and then refuses with `BlockError::Slab`.
+    #[cfg(test)]
+    pub(crate) fn host_capped(kind: BlockKind, mode: KvMode, slots_per_slab: usize) -> BlockPool {
+        let max_slab_bytes = mode.stride_bytes(kind) * slots_per_slab as u64;
+        Self::open_host_mode_opts(kind, 0, mode, max_slab_bytes, false).expect("capped host pool")
+    }
+
     #[cfg(test)]
     fn open_host(kind: BlockKind, n_slots: usize, kvb: u32, max_slab_bytes: u64) -> Result<BlockPool, BlockError> {
         Self::open_host_opts(kind, n_slots, kvb, max_slab_bytes, false)

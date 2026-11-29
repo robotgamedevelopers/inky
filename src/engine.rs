@@ -8712,7 +8712,8 @@ impl<'a> Run<'a> {
     /// Allocate everything a prefill of `t` tokens ending at context length `n` needs and let the GPU map it now.
     /// The first use of a new buffer costs ~20 ms per GiB; a caller that knows its prompt before it starts the clock
     /// (one-shot runs: while the model loads) pays that here instead of inside the prefill.
-    pub fn prepare(&self, n: usize, t: usize) {
+    /// On a blocked lane this grows the shared block pools; a pool that cannot grow is an error.
+    pub fn prepare(&self, n: usize, t: usize) -> Result<(), String> {
         if self.lane.use_blocks.get() {
             self.ensure_batch(t.min(self.chunk).max(2));
             self.ensure_dbatch(1);
@@ -8723,13 +8724,19 @@ impl<'a> Run<'a> {
             let mut pools = self.block_pool.borrow_mut();
             if pools.window.len() < want_win {
                 let add = want_win - pools.window.len();
-                pools.window.grow_by(add).expect("grow Window block pool in prepare");
+                pools
+                    .window
+                    .grow_by(add)
+                    .map_err(|e| format!("cannot grow the Window block pool to {want_win} blocks: {e}"))?;
             }
             if pools.full.len() < want_full {
                 let add = want_full - pools.full.len();
-                pools.full.grow_by(add).expect("grow Full block pool in prepare");
+                pools
+                    .full
+                    .grow_by(add)
+                    .map_err(|e| format!("cannot grow the Full block pool to {want_full} blocks: {e}"))?;
             }
-            return;
+            return Ok(());
         }
         self.reserve(n + 1, true);
         self.ensure_batch(t.min(self.chunk));
@@ -8761,6 +8768,7 @@ impl<'a> Run<'a> {
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
+        Ok(())
     }
     /// bytes of GPU working memory besides the weights: (K/V cache, activations incl. the batch arena if allocated)
     pub fn mem(&self) -> (usize, usize) {
