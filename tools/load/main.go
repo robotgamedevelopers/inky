@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -18,6 +19,21 @@ var topics = []string{"a ring buffer", "a hash map with open addressing", "a bin
 	"a skip list", "a lock-free queue", "a B-tree", "a union-find structure", "a rope", "a segment tree", "a bitset", "a slab allocator",
 	"an interval tree", "a radix sort"}
 var langs = []string{"C", "Go", "Rust", "Zig"}
+
+// buildBodies builds every request body; runLoad calls it before starting the wall timer.
+func buildBodies(n, predict, pad int) [][]byte {
+	bodies := make([][]byte, n)
+	for i := range bodies {
+		var prompt strings.Builder
+		for k := pad - 1; k >= 0; k-- {
+			fmt.Fprintf(&prompt, "Background note %d-%d: the system under discussion handles requests in a loop, validates each input, and logs every refusal with its reason.\n", i, k)
+		}
+		fmt.Fprintf(&prompt, "Explain how to implement %s in %s, with code, then list its failure modes.", topics[i%len(topics)], langs[(i/len(topics))%len(langs)])
+		bodies[i], _ = json.Marshal(map[string]any{"model": "inky", "max_tokens": predict, "temperature": 0.7, "reasoning_effort": "none",
+			"messages": []map[string]string{{"role": "user", "content": prompt.String()}}})
+	}
+	return bodies
+}
 
 func runLoad(args []string, client *http.Client, now func() time.Time, stdout, stderr io.Writer) int {
 	if client == nil {
@@ -45,20 +61,15 @@ func runLoad(args []string, client *http.Client, now func() time.Time, stdout, s
 		err  error
 	}
 	out := make([]res, *n)
+	bodies := buildBodies(*n, *predict, *pad)
 	var wg sync.WaitGroup
 	start := now()
 	for i := 0; i < *n; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			p := fmt.Sprintf("Explain how to implement %s in %s, with code, then list its failure modes.", topics[i%len(topics)], langs[(i/len(topics))%len(langs)])
-			for k := 0; k < *pad; k++ {
-				p = fmt.Sprintf("Background note %d-%d: the system under discussion handles requests in a loop, validates each input, and logs every refusal with its reason.\n", i, k) + p
-			}
-			body, _ := json.Marshal(map[string]any{"model": "inky", "max_tokens": *predict, "temperature": 0.7, "reasoning_effort": "none",
-				"messages": []map[string]string{{"role": "user", "content": p}}})
 			requestStart := now()
-			r, err := client.Post(*url, "application/json", bytes.NewReader(body))
+			r, err := client.Post(*url, "application/json", bytes.NewReader(bodies[i]))
 			if err != nil {
 				out[i].err = err
 				return

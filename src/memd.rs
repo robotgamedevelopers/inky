@@ -1162,6 +1162,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "binds real Unix domain sockets; run in nightly unit-extras socket integration step"]
     fn dropping_client_lease_closes_its_connection() {
         let _fs = TEST_FS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let scratch = SocketTestDir::new("lease");

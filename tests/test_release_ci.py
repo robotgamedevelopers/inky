@@ -273,7 +273,7 @@ class ReleaseCiTests(unittest.TestCase):
         import re
         sha_pin = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
         workflows = ROOT / ".github/workflows"
-        for wf_name in ("ci.yml", "nightly.yml", "dependency-audit.yml", "release.yml"):
+        for wf_name in ("ci.yml", "nightly.yml", "dependency-audit.yml", "release.yml", "runner-trust.yml"):
             doc = workflow(workflows / wf_name)
             for job_name, job in doc["jobs"].items():
                 steps = job.get("steps", [])

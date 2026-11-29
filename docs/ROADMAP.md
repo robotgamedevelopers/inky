@@ -673,11 +673,55 @@ Hardening from a comprehensive audit (Aurora Muse, 2026-11-24, at be82ef3 v0.2.2
 | Duty-cycle axis — Mixed prefill + decode steps in serve: piggyback ready decode rows onto prefill GEMM/MoE/router dispatches instead of interrupting prefill for narrow decode steps (bit-exact) (later) | ❌ |
 | Duty-cycle/prefill axis — Dedicated ~256 MiB prefill split-partial scratch buffer and query-row K/V tile sharing in k_attn_fixed_b_blk (50–100x fewer barriered dispatches at 20K–256K+, bit-exact) (later) | ❌ |
 | Duty-cycle axis — Zero-dark-GPU step overlap: parallel/GPU top-64 candidate reduction for default top-k/top-p sampling, chunked multi-layer command-buffer commits, and GPU token pre-encoding (later) | ❌ |
+| Profile GPU waits between kernels in single-token decode on M5 Max (later) | ❌ |
 | Turn-to-turn memory axis — Seal decode-written reply K/V blocks into the prefix cache, mid-span ShortConv state capture (k_state_keep), and cheaper interior start-point window eviction (later) | ❌ |
 | Multi-Mac axis — Distributed MoE expert parallelism and sharded KV block pools across unified-memory Macs over Thunderbolt 5 RDMA (later) | ❌ |
 | Model-scale axis — Parameterize inky for Inkling 2 Small (594B / 17B active, 384 experts) and Inkling (975B / 41B active) on 512 GB M5 Ultra Mac Studio (and dual-Studio TB5) (later) | ❌ |
-| complete | 72% |
+| complete | 70% |
 
 [Source data](roadmap.sexp)
 
 <!-- nova-work:later:end -->
+
+## Research: the next wave
+
+Ideas from Rowan's study of the repo at v2.0.0, Stella Codex's and Emma Gemini's proposals, and Rowan's paper survey (2026-11-28). Each row's note in [roadmap.sexp](roadmap.sexp) gives the mechanism, the reported or measured gain, whether it is exact or lossy, a rough cost and the credit. Lossy rows wait for the quality replay.
+
+<!-- nova-work:research:start -->
+
+| feature | done |
+|---|:---:|
+| Prefill share by GPU time or TTFT deadline, not ticks | ❌ |
+| Bisect the v2.0.0 long-prefill gap (kv4 vs fp16 A/B) | ❌ |
+| Batched B=1 serve path matches solo speed | ❌ |
+| Crosspath and ArithKnobs for kv4 and sparse-topk | ❌ |
+| Decode-size MoE tile fill and skew-aware expert dispatch | ❌ |
+| JSON-grammar sampling over the GPU top-k candidates | ❌ |
+| Start points at message and tool-result boundaries, with miss-cause counters | ❌ |
+| Replay linked tool turns; measure time to the next actionable tool call | ❌ |
+| Reply reuse under KV8 and kv4, proven by crosspath | ❌ |
+| Keep tool-turn checkpoints by saved time per byte | ❌ |
+| Program-aware scheduling with aging | ❌ |
+| Census of repeated non-prefix tool chunks before approximate KV reuse | ❌ |
+| Suffix, prompt-lookup and schema drafting into DSpark verify spans | ❌ |
+| WaveFront self-speculation over Inkling's loops | ❌ |
+| Goodput-adaptive speculation length per lane and batch | ❌ |
+| Shared-prefix attention for many lanes, with a tensor-core cascade | ❌ |
+| M5 tensor-unit kernels for prefill, verify spans and grouped MoE | ❌ |
+| Cross-loop KV sharing or per-loop KV precision | ❌ |
+| Adaptive loop count with continuous depth batching | ❌ |
+| Batch-aware expert-union trimming | ❌ |
+| 3-bit rotated KV after kv4 | ❌ |
+| Reuse sparse top-k selection across loops and adjacent layers | ❌ |
+| Tensor-core FlashAttention for long-context prefill | ❌ |
+| True hybrid mixed steps: share GEMMs, keep decode attention | ❌ |
+| Incremental DecAttnGroup caching and double-buffered step descriptors | ❌ |
+| Lift MAX_SPANS from 128 to 256 | ❌ |
+| Model-architecture watch: Mixture-of-Loops (MoLT) looped models | ❌ |
+| Workload watch: equal-budget multi-agent teams (Recursive Collective Intelligence) served from many inky lanes | ❌ |
+| Order-independent exact attention from integer matrix pieces (Ozaki-style splitting) | ❌ |
+| complete | 0% |
+
+[Source data](roadmap.sexp)
+
+<!-- nova-work:research:end -->

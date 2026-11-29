@@ -35,30 +35,61 @@ fn disk_staging_holds_each_fixed_split_through_a_resize_interval() {
 
 #[test]
 fn fixed_attn_batch_fits_every_row_in_the_arena() {
-    // Production constants check corresponding to `specs/SplitArena.tla` (`t-audit-pr53-port`).
+    // Production constants check corresponding to `specs/SplitArena.tla` (`t-audit-pr53-port`): the prefill
+    // partials live in the batch arena's own region (`PBase`), after the decode arena (`ar.part`, then `ar.logits`).
+    let ar = Arena::new(MAX_SPLIT, N_VOCAB_PAD);
     for max_ctx in [128usize, 1024, 4096, 32_768, 65_536, 131_072, 262_144] {
-        let slots = split_scratch_slots(max_ctx);
-        let arena_limit = NH * slots;
-        for swa in [true, false] {
-            let kps = decode_split_kps(swa, max_ctx);
-            for &span_end in &[1usize, 63, 64, 65, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 4096, max_ctx] {
-                if span_end > max_ctx {
-                    continue;
-                }
-                let (nsplit, rows) = fixed_attn_batch(swa, span_end, max_ctx);
-                assert!(rows >= 1, "swa={swa} span_end={span_end} max_ctx={max_ctx}: rows must be >= 1");
-                assert!(rows * NH * nsplit <= arena_limit, "writes exceed arena_limit");
-                // Check edge-row visibility at `r_end = span_end` and `r_end = 1025` if in range.
-                for r_end in [span_end, 1025.min(span_end)] {
-                    let first = if swa && r_end > EXT { r_end - EXT } else { 0 };
-                    let visible_splits = fixed_split_count(first, r_end, kps);
-                    assert!(
-                        visible_splits <= nsplit,
-                        "swa={swa} r_end={r_end} max_ctx={max_ctx}: visible_splits {visible_splits} > reserved {nsplit}"
-                    );
+        let floor = split_scratch_slots(max_ctx);
+        for chunk in [64usize, 4096] {
+            let slots = prefill_split_slots(max_ctx, chunk);
+            assert!(slots >= floor && NH * slots * (HD + 2) * 4 <= PREFILL_PART_BYTES.max(NH * floor * (HD + 2) * 4));
+            let b = BArena::new(ar.total, chunk, true, 2, N_VOCAB_PAD, max_ctx);
+            assert_eq!(b.part_slots as usize, slots);
+            // DecodeLogitsIntact and WritesInArena: [b.part, b.end) is past ar.logits and every other batch region
+            assert!(ar.part + (NH * MAX_SPLIT * (HD + 2)) as u32 <= ar.logits && ar.total <= b.yd && b.yd < b.part);
+            assert!(b.part as usize + NH * slots * (HD + 2) <= b.end as usize);
+            for swa in [true, false] {
+                let kps = decode_split_kps(swa, max_ctx);
+                for &span_end in &[1usize, 63, 64, 65, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 4096, max_ctx] {
+                    if span_end > max_ctx {
+                        continue;
+                    }
+                    let (nsplit, rows) = fixed_attn_batch(swa, span_end, slots);
+                    assert!(rows >= 1, "swa={swa} span_end={span_end} max_ctx={max_ctx}: rows must be >= 1");
+                    assert!(rows * NH * nsplit <= NH * slots, "writes exceed the prefill region");
+                    // Check edge-row visibility at `r_end = span_end` and `r_end = 1025` if in range.
+                    for r_end in [span_end, 1025.min(span_end)] {
+                        let first = if swa && r_end > EXT { r_end - EXT } else { 0 };
+                        let visible_splits = fixed_split_count(first, r_end, kps);
+                        assert!(
+                            visible_splits <= nsplit,
+                            "swa={swa} r_end={r_end} max_ctx={max_ctx}: visible_splits {visible_splits} > reserved {nsplit}"
+                        );
+                    }
                 }
             }
         }
+    }
+}
+
+/// Barriered attention dispatches (`k_attn_fixed_b*` + `k_attn_fixed_combine`, one barrier each) of one 4096-row
+/// span ending at `end`, over every window and full pass, as the prefill loop steps its batches.
+fn prefill_attn_barriers(end: usize, slots: usize) -> usize {
+    let per = |swa: bool| 2 * 4096usize.div_ceil(fixed_attn_batch(swa, end, slots).1);
+    crate::blocks::WINDOW_PASSES * per(true) + crate::blocks::FULL_PASSES * per(false)
+}
+
+#[test]
+fn dedicated_prefill_partials_cut_attention_barriers() {
+    // (end, max_ctx, before, after): before is the decode arena's 256+ slots (one full row per batch past ~33K)
+    for (end, max_ctx, before, after) in [
+        (20_480, 20_544, 43_776, 576),
+        (40_960, 41_024, 87_456, 816),
+        (131_072, 131_136, 76_496, 1_888),
+        (262_080, 262_144, 71_056, 3_456),
+    ] {
+        assert_eq!(prefill_attn_barriers(end, split_scratch_slots(max_ctx)), before, "before at {end}");
+        assert_eq!(prefill_attn_barriers(end, prefill_split_slots(max_ctx, 4096)), after, "after at {end}");
     }
 }
 
@@ -255,7 +286,7 @@ fn vocabulary_must_fit_the_logits_rows_and_match_the_tokenizer() {
 fn router_handles_nonfinite_scores() {
     let src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
     let gpu = Gpu::new(&src, &["k_topk", "k_topk_b", "k_moe_topk_route3"]);
-    let b = BArena::new(0, 64, true, 2, 256);
+    let b = BArena::new(0, 64, true, 2, 256, 32_768);
     let pb = gpu.buffer(NEXP * 4);
     let act = gpu.buffer(b.end as usize * 4);
 
@@ -573,11 +604,14 @@ fn k_attn_b_and_blk_are_split_invariant_across_sliding_window() {
 /// fp16 path, fp16 K/V, vocab pad 201024 (`output.weight` rows of Inkling-2-Mini).
 #[test]
 fn chunk_4096_batch_arena_is_unchanged_for_verify_rows() {
-    let b = BArena::new(0, 4096, true, 2, N_VOCAB_PAD);
+    let b = BArena::new(0, 4096, true, 2, N_VOCAB_PAD, 32_768);
     assert_eq!(b.lg_rows, 128);
     assert_eq!(b.cap, 4096);
     let bytes = b.end as usize * 4;
-    assert_eq!(bytes, 1_791_665_152);
+    // 1_791_665_152 bytes, plus the 268_432_384-byte prefill split-partials region (`prefill_split_slots`),
+    // plus the top-k scratch: 128 rows x (99 chunk partials + 1 merged) x 132 words x 4 bytes.
+    assert_eq!(bytes, 2_060_097_536 + 128 * topk_row_words(N_VOCAB_PAD) * 4);
+    assert_eq!(topk_row_words(N_VOCAB_PAD), 100 * 132);
     assert!(4 <= b.lg_rows as usize, "k=3 is 4 rows and must fit the existing lg");
     assert!(b.lg_rows as usize * 32 == 4096);
 }
@@ -595,6 +629,7 @@ fn verify_cs_image_is_one_convolution_state() {
 #[test]
 fn shader_arg_structs_match_metal_abi_sizes() {
     assert_eq!(std::mem::size_of::<EmbedArgs>(), 8 * 4);
+    assert_eq!(std::mem::size_of::<TopkCandArgs>(), 8 * 4);
     assert_eq!(std::mem::size_of::<DecodeSpanDesc>(), 16 * 4);
     assert_eq!(std::mem::align_of::<DecodeSpanDesc>(), 4);
     assert_eq!(std::mem::size_of::<EmbedDecArgs>(), 8 * 4);
@@ -610,7 +645,7 @@ fn shader_arg_structs_match_metal_abi_sizes() {
     assert_eq!(std::mem::size_of::<CtrlJob>(), 10 * 4);
     assert_eq!(std::mem::size_of::<CtrlArgs>(), (4 + 4 * 10) * 4);
     assert_eq!(std::mem::size_of::<AttnArgs>(), 36 * 4);
-    assert_eq!(std::mem::size_of::<PreparedAttnArgs>(), 20 * 4);
+    assert_eq!(std::mem::size_of::<PreparedAttnArgs>(), 24 * 4);
     assert_eq!(std::mem::size_of::<DevCopyArgs>(), 4 * 4);
     assert_eq!(std::mem::size_of::<CombineArgs>(), 8 * 4);
     assert_eq!(std::mem::size_of::<EpiArgs>(), 8 * 4);
@@ -1465,7 +1500,7 @@ fn step_input_rejects_duplicate_lanes_and_zero_ink_splits() {
 #[test]
 fn prefill_scratch_zero_range_excludes_logits_and_skips_unread_span_lmhead() {
     for &(lean, kvb) in &[(true, 2usize), (false, 2), (true, 1)] {
-        let b = BArena::new(0, 4096, lean, kvb, N_VOCAB_PAD);
+        let b = BArena::new(0, 4096, lean, kvb, N_VOCAB_PAD, 32_768);
         let [start, count] = prefill_scratch_zero_range(&b);
         assert_eq!(start, b.sk);
         assert_eq!(start + count, b.lg, "k_zero must stop at b.lg and never clear vocabulary logits rows");
@@ -2419,7 +2454,7 @@ fn dspark_verify_capacity_guard_bounds_lg_rows_and_struct_layouts() {
     assert_eq!(std::mem::size_of::<DSparkSpanDesc>(), 48);
     assert_eq!(std::mem::size_of::<DSparkRejectArgs>(), 32);
 
-    let b128 = BArena::new(0, 4096, true, 2, N_VOCAB_PAD);
+    let b128 = BArena::new(0, 4096, true, 2, N_VOCAB_PAD, 32_768);
     assert_eq!(b128.lg_rows, MAX_SPANS as u32);
     // 32 spans x (1 + 3) = 128 rows fits; 33 spans x (1 + 3) = 132 > 128 fails cleanly.
     assert_eq!(32 * (1 + 3), b128.lg_rows as usize);
@@ -2428,7 +2463,7 @@ fn dspark_verify_capacity_guard_bounds_lg_rows_and_struct_layouts() {
     assert_eq!(16 * (1 + 7), b128.lg_rows as usize);
     assert!(17 * (1 + 7) > b128.lg_rows as usize);
 
-    let b64 = BArena::new(0, 64, true, 2, N_VOCAB_PAD);
+    let b64 = BArena::new(0, 64, true, 2, N_VOCAB_PAD, 32_768);
     assert_eq!(b64.lg_rows, 64);
     assert!(17 * (1 + 3) > b64.lg_rows as usize);
     assert!(9 * (1 + 7) > b64.lg_rows as usize);
@@ -5048,8 +5083,8 @@ fn kv4_pool_sizing_barena_alignment_and_cpu_paged_kv_undo_roundtrip() {
     let ar_start = Arena::new(64, N_VOCAB_PAD).total;
     for lean in [true, false] {
         for t in [64usize, 512, 4096] {
-            let b8 = BArena::new(ar_start, t, lean, 1, N_VOCAB_PAD);
-            let b4 = BArena::new(ar_start, t, lean, KVB_KV4 as usize, N_VOCAB_PAD);
+            let b8 = BArena::new(ar_start, t, lean, 1, N_VOCAB_PAD, 32_768);
+            let b4 = BArena::new(ar_start, t, lean, KVB_KV4 as usize, N_VOCAB_PAD, 32_768);
             assert_eq!((b4.sk as u64 * 4) % KV4_ROW_BYTES, 0, "lean={lean} t={t}");
             assert_eq!((b4.sv as u64 * 4) % KV4_ROW_BYTES, 0, "lean={lean} t={t}");
             assert!(b4.perm < b8.perm, "KV4 BArena must use strictly fewer floats than KV8 (lean={lean}, t={t})");
@@ -5058,8 +5093,8 @@ fn kv4_pool_sizing_barena_alignment_and_cpu_paged_kv_undo_roundtrip() {
             assert_eq!(start + count, b4.lg);
         }
     }
-    let b4_lean = BArena::new(ar_start, 512, true, KVB_KV4 as usize, N_VOCAB_PAD);
-    let b4_fb = BArena::new(ar_start, 512, false, KVB_KV4 as usize, N_VOCAB_PAD);
+    let b4_lean = BArena::new(ar_start, 512, true, KVB_KV4 as usize, N_VOCAB_PAD, 32_768);
+    let b4_fb = BArena::new(ar_start, 512, false, KVB_KV4 as usize, N_VOCAB_PAD, 32_768);
     assert!(b4_lean.end < b4_fb.end, "lean hgemm BArena must omit f32 fallback scratch under KV4");
 
     // Verify `lane_worst_case_bytes_for` uses 66-byte KV4 rows rather than `HD * kvb_tag`.
@@ -5645,6 +5680,347 @@ fn ultra_long_context_512k_1m_2m_plans_kernel_routing_and_budget_invariants() {
     }
 }
 
+/// specs/ChunkedCommit.tla OkImpliesAllDone: a chunked decode step is good only if every chunk completed. The
+/// caller's buffer still completes after an earlier chunk faults, so judging by it alone (Bug = "lastonly") is the bug.
+#[test]
+fn chunk_statuses_fail_the_step_on_any_chunk_that_did_not_complete() {
+    use objc2_metal::MTLCommandBufferStatus as S;
+    let run = |v: Vec<(S, Option<String>)>| chunk_statuses(v.into_iter());
+    assert_eq!(run(vec![]), Ok(()));
+    assert_eq!(run(vec![(S::Completed, None); 3]), Ok(()));
+    let err = run(vec![(S::Completed, None), (S::Error, Some("page fault".into())), (S::Completed, None)]).unwrap_err();
+    assert!(err.contains("chunk 2 of 3") && err.contains("page fault"), "{err}");
+    for s in [S::NotEnqueued, S::Enqueued, S::Committed, S::Scheduled, S::Error] {
+        assert!(run(vec![(S::Completed, None), (s, None)]).is_err(), "{s:?} must fail the step");
+    }
+}
+
+/// `kbench_dec` refuses token counts past one decode tile (129 would leave rows unwritten but hashed).
+#[test]
+fn kbench_dec_refuses_more_than_one_tile() {
+    assert!(kbench_dec_tokens(0).is_err());
+    assert!(kbench_dec_tokens(1).is_ok());
+    assert!(kbench_dec_tokens(128).is_ok());
+    assert_eq!(kbench_dec_tokens(129), Err("kbench_dec: 129 tokens, the decode tiles take 1..=128".into()));
+}
+
+#[test]
+fn att_tg_rows_matches_the_kernel() {
+    assert!(include_str!("../kernels.metal").contains(&format!("#define ATT_TG_ROWS {ATT_TG_ROWS}\n")));
+}
+
+#[test]
+fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
+    // Base FP16 and KV4 crosspath configs match unconditionally.
+    assert!(ArithKnobs::CROSSPATH.base_matches_crosspath());
+    assert!(ArithKnobs::CROSSPATH.matches_crosspath());
+    assert_eq!(ArithKnobs::CROSSPATH.decode_exact_ceiling(), None);
+    assert!(ArithKnobs::CROSSPATH.matches_crosspath_at(0));
+    assert!(ArithKnobs::CROSSPATH.matches_crosspath_at(262_143));
+
+    assert!(ArithKnobs::CROSSPATH_KV4.base_matches_crosspath());
+    assert!(ArithKnobs::CROSSPATH_KV4.matches_crosspath());
+    assert_eq!(ArithKnobs::CROSSPATH_KV4.decode_exact_ceiling(), None);
+    assert!(ArithKnobs::CROSSPATH_KV4.matches_crosspath_at(262_143));
+
+    // v2.0.0 default serve config: KV4 + sparse-topk 128 + anchors 16 + min-ctx 65536.
+    // Exact below 65,536 (dense passthrough), off at 65,536+ (k_attn_sparse_dec active).
+    let v2_default = ArithKnobs {
+        sparse_topk: Some(128),
+        sparse_anchors: 16,
+        sparse_min_ctx: SPARSE_DEFAULT_MIN_CTX,
+        ..ArithKnobs::CROSSPATH_KV4
+    };
+    assert!(v2_default.base_matches_crosspath());
+    assert!(!v2_default.matches_crosspath());
+    assert_eq!(v2_default.decode_exact_ceiling(), Some(65_536));
+    assert!(v2_default.matches_crosspath_at(0));
+    assert!(v2_default.matches_crosspath_at(65_535));
+    assert!(!v2_default.matches_crosspath_at(65_536));
+    assert!(!v2_default.matches_crosspath_at(131_072));
+
+    // Immediate sparse (--sparse-min-ctx 0): ceiling equals (anchors + SPARSE_RECENT_BLOCKS + topk) * 64.
+    let sparse_imm = ArithKnobs {
+        sparse_topk: Some(2),
+        sparse_anchors: 2,
+        sparse_min_ctx: 0,
+        ..ArithKnobs::CROSSPATH_KV4
+    };
+    let imm_ceil = (2 + SPARSE_RECENT_BLOCKS + 2) * crate::blocks::BLOCK;
+    assert_eq!(imm_ceil, 1_280);
+    assert_eq!(sparse_imm.decode_exact_ceiling(), Some(imm_ceil));
+    assert!(sparse_imm.matches_crosspath_at(imm_ceil - 1));
+    assert!(!sparse_imm.matches_crosspath_at(imm_ceil));
+
+    // Every uncovered knob turns the gate off completely (ceiling == Some(0)).
+    let rejects: [(&str, ArithKnobs); 12] = [
+        ("no_mpp", ArithKnobs { use_mpp: false, ..ArithKnobs::CROSSPATH }),
+        ("no_tensor", ArithKnobs { tensor: false, ..ArithKnobs::CROSSPATH }),
+        ("no_hgemm", ArithKnobs { hgemm: false, ..ArithKnobs::CROSSPATH }),
+        ("no_sep_comb", ArithKnobs { sep_comb: false, ..ArithKnobs::CROSSPATH }),
+        ("sep_topk", ArithKnobs { sep_topk: true, ..ArithKnobs::CROSSPATH }),
+        ("no_tail", ArithKnobs { tail: false, ..ArithKnobs::CROSSPATH }),
+        ("kv8", ArithKnobs { kv8: true, ..ArithKnobs::CROSSPATH }),
+        ("kv4_and_kv8", ArithKnobs { kv4: true, kv8: true, ..ArithKnobs::CROSSPATH }),
+        ("pruned", ArithKnobs { pruned: true, ..ArithKnobs::CROSSPATH_KV4 }),
+        ("no_grp_dec", ArithKnobs { no_grp_dec: true, ..ArithKnobs::CROSSPATH_KV4 }),
+        ("no_grp_moe", ArithKnobs { no_grp_moe: true, ..ArithKnobs::CROSSPATH_KV4 }),
+        ("env_override", ArithKnobs { env_override: true, ..ArithKnobs::CROSSPATH_KV4 }),
+    ];
+    for (name, knobs) in rejects {
+        assert!(!knobs.base_matches_crosspath(), "{name} must not match crosspath");
+        assert_eq!(knobs.decode_exact_ceiling(), Some(0), "{name} ceiling must be 0");
+        assert!(!knobs.matches_crosspath_at(0), "{name} must reject pos 0");
+        assert!(!knobs.matches_crosspath(), "{name} must not match unconditionally");
+    }
+
+    // ARITH_ENV catches every step/load dev override including INK_NO_KV4_DC.
+    assert!(!arith_env_override(|_| false));
+    for var in ARITH_ENV {
+        assert!(arith_env_override(|name| name == var), "{var} must trigger arith_env_override");
+    }
+    assert!(ARITH_ENV.contains(&"INK_NO_KV4_DC"));
+}
+
+#[test]
+fn arith_knobs_sparse_ceiling_matches_sparse_decode_plan_passthrough_exactly() {
+    for kv4 in [false, true] {
+        for topk in [2usize, 8, 128] {
+            for anchors in [0usize, 4, 16] {
+                for min_ctx in [0usize, 512, 4_096, 65_536] {
+                    let knobs = ArithKnobs {
+                        kv4,
+                        sparse_topk: Some(topk),
+                        sparse_anchors: anchors,
+                        sparse_min_ctx: min_ctx,
+                        ..ArithKnobs::CROSSPATH
+                    };
+                    let ceiling = knobs.decode_exact_ceiling().expect("sparse_topk sets finite ceiling");
+                    let probe_positions = [
+                        0,
+                        1,
+                        63,
+                        64,
+                        511,
+                        512,
+                        ceiling.saturating_sub(64),
+                        ceiling.saturating_sub(1),
+                        ceiling,
+                        ceiling + 1,
+                        ceiling + 64,
+                    ];
+                    for pos in probe_positions {
+                        let plan = sparse_full_decode_plan_with_min_ctx(
+                            pos,
+                            262_144,
+                            Some(topk),
+                            anchors,
+                            min_ctx,
+                        );
+                        assert_eq!(
+                            knobs.matches_crosspath_at(pos),
+                            plan.passthrough,
+                            "ceiling mismatch for kv4={kv4} topk={topk} anchors={anchors} min_ctx={min_ctx} pos={pos} (ceiling={ceiling})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `k_gemm_dec` / `k_moe_gemm_dec` (the Metal 3 small-batch forms) against `k_gemm` / `k_moe_gemm`, bit for bit:
+/// every weight type, 1..=8 tokens, row counts off the 16-row tile, split inputs, two segments, and expert tiles
+/// with and without the gate/up activation.
+#[test]
+fn small_batch_metal3_gemms_match_k_gemm_and_k_moe_gemm_bit_for_bit() {
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+    let src = format!("#define NO_MPP 1\n{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let gpu = Gpu::new_with_lang(&src, &["k_gemm", "k_gemm_dec", "k_moe_gemm", "k_moe_gemm_dec"], false);
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // finite small scales; quant bytes anything
+    let mut weights = |wtype: u32, rows: usize, k: usize| -> (Vec<u8>, usize) {
+        let (blk, bytes) = match wtype {
+            T_Q8_0 => (32, 34),
+            T_Q5_0 => (32, 22),
+            T_Q4_K => (256, 144),
+            T_Q6_K => (256, 210),
+            _ => (1, 2),
+        };
+        let row_bytes = k / blk * bytes;
+        let mut w: Vec<u8> = (0..rows * row_bytes).map(|_| rnd() as u8).collect();
+        let scale = |r: u64| (0x2000u16 | (r as u16 & 0x3ff)).to_le_bytes();
+        for b in w.chunks_mut(bytes) {
+            match wtype {
+                T_Q8_0 | T_Q5_0 => b[0..2].copy_from_slice(&scale(rnd())),
+                T_Q4_K => {
+                    b[0..2].copy_from_slice(&scale(rnd()));
+                    b[2..4].copy_from_slice(&scale(rnd()));
+                }
+                T_Q6_K => {
+                    b[208..210].copy_from_slice(&scale(rnd()));
+                    for s in &mut b[192..208] {
+                        *s = ((rnd() % 9) as i8 - 4) as u8;
+                    }
+                }
+                _ => b.copy_from_slice(&((rnd() as u16 & 0x807f) | 0x3c00).to_le_bytes()),
+            }
+        }
+        (w, row_bytes)
+    };
+    let run = |pso: &str, w: &Buf, arena: &[f32], args: &[u8], grid: (usize, usize, usize), tg: usize| -> Vec<f32> {
+        let abuf = gpu.buffer_with(unsafe { std::slice::from_raw_parts(arena.as_ptr() as *const u8, arena.len() * 4) });
+        let cb = gpu.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&gpu.pso(pso));
+        e.buf(w, 0, 0);
+        e.buf(w, 0, 1);
+        e.buf(&abuf, 0, 2);
+        e.bytes_slice(args, 5);
+        e.dispatch(grid, tg);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        unsafe { std::slice::from_raw_parts(abuf.contents().as_ptr() as *const f32, arena.len()) }.to_vec()
+    };
+    let as_bytes = |v: &[u8]| v.to_vec();
+    let mut checked = 0usize;
+    for wtype in [T_Q4_K, T_Q6_K, T_Q8_0, T_Q5_0, T_BF16] {
+        for (rows, k, split) in [(64usize, 512usize, false), (40, 768, false), (72, 512, true)] {
+            let (w0, rb) = weights(wtype, rows, k);
+            let (w1, _) = weights(wtype, 24, k);
+            let mut wb = w0.clone();
+            wb.extend_from_slice(&w1);
+            let wbuf = gpu.buffer_with(&wb);
+            for t in 1..=8usize {
+                let kx = if split { k / 2 } else { k };
+                let (in_off, in2) = (0usize, 8 * k);
+                let out_off = 16 * k;
+                let mut arena: Vec<f32> =
+                    (0..out_off + 8 * (rows + 24)).map(|i| ((i as f32) * 0.371).sin() * 1.5).collect();
+                for v in &mut arena[out_off..] {
+                    *v = f32::from_bits(0x7fc0_dead);
+                }
+                let seg = |w_lo: usize, nrows: usize, out: usize, tile_start: u32| GSeg {
+                    w_lo: w_lo as u32,
+                    w_hi: 0,
+                    row_bytes: rb as u32,
+                    wtype,
+                    nrows: nrows as u32,
+                    k: k as u32,
+                    tile_start,
+                    in_off: in_off as u32,
+                    out_off: out as u32,
+                    ldo: (rows + 24) as u32,
+                    wsrc: 0,
+                    in2: if split { in2 as u32 } else { 0 },
+                };
+                let _ = kx;
+                let mut outs = Vec::new();
+                for (pso, per, tg) in [("k_gemm", 64usize, 128usize), ("k_gemm_dec", GM_DEC_ROWS as usize, 128)] {
+                    let mut a = GemmArgs { nseg: 2, t: t as u32, pad: [0; 2], seg: [GSeg::default(); 10] };
+                    let n0 = rows.div_ceil(per) as u32;
+                    a.seg[0] = seg(0, rows, out_off, 0);
+                    a.seg[1] = seg(w0.len(), 24, out_off + rows, n0);
+                    let n = n0 + 24usize.div_ceil(per) as u32;
+                    let args = as_bytes(unsafe {
+                        std::slice::from_raw_parts(&a as *const GemmArgs as *const u8, std::mem::size_of::<GemmArgs>())
+                    });
+                    let grid = if per == 64 { (n as usize, t.div_ceil(32), 1) } else { (n as usize, 1, 1) };
+                    outs.push(run(pso, &wbuf, &arena, &args, grid, tg));
+                }
+                let a = &outs[0][out_off..];
+                for (v, b) in outs[1..].iter().enumerate() {
+                    for (i, (x, y)) in a.iter().zip(&b[out_off..]).enumerate() {
+                        assert_eq!(
+                            x.to_bits(),
+                            y.to_bits(),
+                            "wtype {wtype} rows {rows} k {k} split {split} t {t}: form {v} differs at {i} ({x} vs {y})"
+                        );
+                    }
+                }
+                assert!(a.iter().take(t * (rows + 24)).all(|v| v.to_bits() != 0x7fc0_dead), "every token row written");
+                checked += t * (rows + 24);
+            }
+        }
+    }
+    // experts: tiles (expert, first assignment, count) over a gathered input, with and without the activation
+    for wtype in [T_Q4_K, T_Q6_K, T_Q8_0] {
+        for situ in [1u32, 0] {
+            let k = 256usize;
+            let rows = if situ == 1 { 2 * FF } else { 128 };
+            let nexp = 3usize;
+            let (w, rb) = weights(wtype, nexp * rows, k);
+            let wbuf = gpu.buffer_with(&w);
+            for t in [1usize, 3, 8] {
+                // assignments sorted by expert: expert e holds counts[e] of them
+                let counts = [t, t.div_ceil(2), 1];
+                let nassign: usize = counts.iter().sum();
+                let (x_off, perm_off, tiles_off, ntiles_off) = (0usize, 8 * k, 8 * k + 32, 8 * k + 64);
+                let out_off = 8 * k + 128;
+                let ldo = if situ == 1 { FF } else { rows };
+                let mut arena: Vec<f32> = (0..out_off + nassign * ldo).map(|i| ((i as f32) * 0.213).cos()).collect();
+                let perm: Vec<u32> = (0..nassign).map(|i| (i * 5 % 8) as u32).collect();
+                for (i, p) in perm.iter().enumerate() {
+                    arena[perm_off + i] = f32::from_bits(*p);
+                }
+                let mut as0 = 0usize;
+                for (e, &c) in counts.iter().enumerate() {
+                    for (j, v) in [e as u32, as0 as u32, c as u32, 0].into_iter().enumerate() {
+                        arena[tiles_off + 4 * e + j] = f32::from_bits(v);
+                    }
+                    as0 += c;
+                }
+                arena[ntiles_off] = f32::from_bits(nexp as u32);
+                for v in &mut arena[out_off..] {
+                    *v = f32::from_bits(0x7fc0_dead);
+                }
+                let a = MoeGemmArgs {
+                    w_lo: 0,
+                    w_hi: 0,
+                    expert_bytes: (rows * rb) as u32,
+                    row_bytes: rb as u32,
+                    wtype,
+                    nrows: rows as u32,
+                    k: k as u32,
+                    x_off: x_off as u32,
+                    gather: 1,
+                    perm_off: perm_off as u32,
+                    tiles_off: tiles_off as u32,
+                    ntiles_off: ntiles_off as u32,
+                    out_off: out_off as u32,
+                    ldo: ldo as u32,
+                    situ,
+                    pad: 0,
+                    beta: 8.0,
+                    lbeta: 4.0,
+                    gs_lo: 0,
+                    gs_hi: 0,
+                };
+                let args = as_bytes(unsafe {
+                    std::slice::from_raw_parts(&a as *const MoeGemmArgs as *const u8, std::mem::size_of::<MoeGemmArgs>())
+                });
+                // grid rows past the tile count must return without writing
+                let big = run("k_moe_gemm", &wbuf, &arena, &args, (rows / 64, nexp + 2, 1), 128);
+                let small = run("k_moe_gemm_dec", &wbuf, &arena, &args, (rows / GM_DEC_ROWS as usize, nexp + 2, 1), 128);
+                for (i, (x, y)) in big[out_off..].iter().zip(&small[out_off..]).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "wtype {wtype} situ {situ} t {t}: k_moe_gemm_dec differs at {i}");
+                }
+                let bad = small[out_off..].iter().position(|v| v.to_bits() == 0x7fc0_dead);
+                assert!(bad.is_none(), "wtype {wtype} situ {situ} t {t}: assignment output {bad:?} not written ({:?})", bad.map(|i| small[out_off + i]));
+                checked += nassign * ldo;
+            }
+        }
+    }
+    assert!(checked > 100_000);
+}
+
 #[test]
 fn load_context_boundary_between_contiguous_and_pooled_lanes() {
     use crate::blocks::FULL_PASSES;
@@ -5723,7 +6099,7 @@ fn activation_arena_fits_u32_offsets_at_the_pooled_context_limit() {
     let extra = decode_batch_extra_floats(MAX_SPANS, MAX_POOLED_CONTEXT);
     for kvb in [crate::blocks::KVB_FP16, crate::blocks::KVB_KV8, crate::blocks::KVB_KV4] {
         for lean in [true, false] {
-            let ba = BArena::new(ar.total, chunk, lean, kvb as usize, N_VOCAB_PAD);
+            let ba = BArena::new(ar.total, chunk, lean, kvb as usize, N_VOCAB_PAD, MAX_POOLED_CONTEXT);
             assert!(ba.end > ar.total);
             let floats = u64::from(ba.end) + MAX_SPANS as u64 * u64::from(ar.total) + extra as u64;
             assert!(

@@ -62,7 +62,10 @@ ASSUME
            "stale_refcount",
            "over_step_budget",
            "queue_overflow",
-           "mutate_sealed"
+           "mutate_sealed",
+           "share_starves_prefill",
+           "share_starves_decode",
+           "unconditional_share"
        }
 
 \* Default false so existing atomic-restore configs keep identical state graphs;
@@ -70,6 +73,18 @@ ASSUME
 \* `CancelInRestore.cfg`, and `TraceCheck.cfg` to model async disk restore I/O
 \* and cancellation during restore (`U88`).
 AsyncRestore == FALSE
+
+\* Live serving step policy (`ServeStepPlanner` in `src/scheduler.rs`, replayed frame by frame in
+\* `ServeStepTrace.tla`): every step is all decode or all prefill. While both classes are runnable,
+\* prefill runs when its share credit is >= 0 (it is behind ShareNum / ShareDen of the step time)
+\* and no decoder has reached MaxBypass, or when a prefiller reached MaxBypass ahead of every
+\* decoder; otherwise decode runs. A step's wall time is abstract, 1..MaxStepCost, and charges the
+\* credit at FinishStep. The defaults keep every existing configuration's state graph unchanged.
+ServeSteps == FALSE
+ShareNum == 0
+ShareDen == 1
+MaxStepCost == 1
+ShareInit == [credit |-> 0, pfLag |-> 0, decLag |-> 0, cls |-> "none"]
 
 Kinds == {"full", "window"}
 Tiers == {"none", "memory", "disk", "both"}
@@ -165,13 +180,14 @@ VARIABLES
     stepPins,       \* Subset of BlockIds pinned in memory by the step's spans
     stepIO,         \* Subset of BlockIds with pending disk I/O
     gpuDone,        \* BOOLEAN: GPU work of the in-flight step has completed
-    restoreIO       \* [Lanes -> BlockIds \cup {NoBlock}]: in-flight async disk restore read (`U88`)
+    restoreIO,      \* [Lanes -> BlockIds \cup {NoBlock}]: in-flight async disk restore read (`U88`)
+    shareAcct       \* [credit, pfLag, decLag, cls]: prefill share credit and its window ghosts
 
 vars == <<
     blocks, startPoints,
     laneState, lanePrefix, laneTarget, lanePos, laneFull, laneWin,
     reservation, admitBudget, waitTicks, ghostBypass, queueSeq,
-    stepActive, stepLanes, stepSpan, stepPins, stepIO, gpuDone, restoreIO
+    stepActive, stepLanes, stepSpan, stepPins, stepIO, gpuDone, restoreIO, shareAcct
 >>
 
 RemoveLane(seq, x) == SelectSeq(seq, LAMBDA y : y # x)
@@ -312,6 +328,7 @@ Init ==
     /\ stepIO      = {}
     /\ gpuDone     = FALSE
     /\ restoreIO   = [l \in Lanes |-> NoBlock]
+    /\ shareAcct   = ShareInit
 
 \* ---- Request Arrival, Queueing, Admission & 429 Refusal -------------------
 \* Note on `serve.rs` 429 paths (`U60`):
@@ -732,6 +749,77 @@ FinishReady(l) ==
           /\ blocks'      = SyncRefCounts(blocks, nst, nlf, nlw, startPoints)
     /\ UNCHANGED <<startPoints, queueSeq, stepActive, stepLanes, stepSpan, stepPins, stepIO, gpuDone, restoreIO>>
 
+\* ---- Serving Step Policy: GPU-Time Share for Prefill (ServeSteps = TRUE) ----------
+\* Credit is in units of ShareDen-ths of a step cost: a decode step of cost c adds ShareNum * c,
+\* a prefill step subtracts (ShareDen - ShareNum) * c, clamped to one maximal step either side.
+\* Over a contended interval with decode time D and prefill time P the unclamped credit is
+\* ShareNum * D - (ShareDen - ShareNum) * P = ShareDen * (s * (D + P) - P): prefill's lag
+\* behind its share. Ghost `pfLag` is the largest such lag over any window ending now
+\* (Lindley recursion, so bounding it in every state bounds every window), and `decLag` the
+\* same for decode. Steps the MaxBypass ceiling forces against the share are excused from
+\* the other class's ghost (`*_forced`); BypassBoundHolds bounds how many of those can run.
+
+ServeDecoders   == {l \in SteppableReady : IsDecoding(l)}
+ServePrefillers == {l \in SteppableReady : IsPrefilling(l)}
+MaxWaitOf(S)    == CHOOSE w \in {waitTicks[r] : r \in S} : \A u \in {waitTicks[r] : r \in S} : w >= u
+Contended       == ServeDecoders # {} /\ ServePrefillers # {}
+PrefillCeiling  ==
+    /\ Contended
+    /\ MaxWaitOf(ServePrefillers) >= MaxBypass
+    /\ MaxWaitOf(ServeDecoders) < MaxWaitOf(ServePrefillers)
+DecodeCeiling   == ServeDecoders # {} /\ MaxWaitOf(ServeDecoders) >= MaxBypass
+ShareOwed       == ShareNum > 0 /\ shareAcct.credit >= 0
+
+PrefillTurn ==
+    IF ServeDecoders = {} THEN TRUE
+    ELSE IF ServePrefillers = {} THEN FALSE
+    ELSE CASE Bug = "share_starves_prefill" -> PrefillCeiling
+           [] Bug = "share_starves_decode"  -> PrefillCeiling \/ ~DecodeCeiling
+           [] OTHER                         -> PrefillCeiling \/ (ShareOwed /\ ~DecodeCeiling)
+
+\* A homogeneous step of the chosen class, led by one of its longest-waiting lanes. A prefill
+\* step serves every prefiller at MaxBypass, and at MaxBypass - 1 when a decoder is at
+\* MaxBypass - 1. The step guard in BuildStep keeps every bypass below the ceiling here; that
+\* the planner's rule itself never needs the guard, for any share credit, step times and
+\* backpressure, is checked in ServeStepBypass.tla with an independent ghost.
+ServeReserveAt ==
+    IF ServeDecoders # {} /\ MaxWaitOf(ServeDecoders) + 1 >= MaxBypass THEN MaxBypass - 1 ELSE MaxBypass
+ServeStepRule(chosen) ==
+    LET cls == IF PrefillTurn THEN ServePrefillers ELSE ServeDecoders
+    IN  /\ chosen \subseteq cls
+        /\ \E leader \in chosen : waitTicks[leader] = MaxWaitOf(cls)
+        /\ PrefillTurn => \A p \in ServePrefillers : waitTicks[p] >= ServeReserveAt => p \in chosen
+
+ShareClass ==
+    IF ~Contended THEN "none"
+    ELSE IF PrefillTurn
+         THEN IF PrefillCeiling /\ ~(ShareOwed /\ ~DecodeCeiling) THEN "prefill_forced" ELSE "prefill"
+         ELSE IF DecodeCeiling /\ ShareOwed THEN "decode_forced" ELSE "decode"
+
+ShareOnBuild ==
+    IF ~ServeSteps THEN shareAcct
+    ELSE IF ShareClass = "none" THEN ShareInit
+    ELSE [shareAcct EXCEPT !.cls = ShareClass]
+
+StepCosts == IF ServeSteps THEN 1..MaxStepCost ELSE {1}
+CreditLo  == -((ShareDen - ShareNum) * MaxStepCost)
+CreditHi  == ShareNum * MaxStepCost
+
+ShareDelta(cls, c) ==
+    CASE cls \in {"decode", "decode_forced"}   -> ShareNum * c
+      [] cls \in {"prefill", "prefill_forced"} -> -((ShareDen - ShareNum) * c)
+      [] OTHER                                 -> 0
+
+Charge(c) ==
+    LET d == ShareDelta(shareAcct.cls, c)
+    IN  [credit |-> IF shareAcct.cls = "none" THEN shareAcct.credit
+                    ELSE Max(CreditLo, Min(CreditHi, shareAcct.credit + d)),
+         pfLag  |-> IF shareAcct.cls \in (IF Bug = "unconditional_share" THEN {"none"} ELSE {"none", "decode_forced"}) THEN shareAcct.pfLag
+                    ELSE Max(0, shareAcct.pfLag + d),
+         decLag |-> IF shareAcct.cls \in (IF Bug = "unconditional_share" THEN {"none"} ELSE {"none", "prefill_forced"}) THEN shareAcct.decLag
+                    ELSE Max(0, shareAcct.decLag - d),
+         cls    |-> "none"]
+
 \* ---- One Step In Flight (BuildStep -> GpuExecute & CompleteStepIO -> FinishStep) ----
 
 SpanSize(l, c) ==
@@ -765,7 +853,8 @@ BuildStep(chosen, spans) ==
            HasMaxDecoder ==
                \E d \in SteppableReady :
                    IsDecoding(d) /\ waitTicks[d] = maxW /\ MemUsed + NeedAllocMap[d] <= MemBudget
-       IN /\ IF Bug = "no_decode_priority"
+       IN /\ IF ServeSteps THEN ServeStepRule(chosen)
+             ELSE IF Bug = "no_decode_priority"
              THEN /\ \E l \in chosen : waitTicks[l] = maxW
                   /\ FitUnchosenDecoders # {} =>
                          /\ SumBy(chosen, spans) = StepTokenBudget
@@ -839,6 +928,7 @@ BuildStep(chosen, spans) ==
                                     IF q \in chosen THEN 0
                                     ELSE IF q \in StepBypassed(chosen) THEN ghostBypass[q] + 1
                                     ELSE ghostBypass[q]]
+    /\ shareAcct' = ShareOnBuild
     /\ UNCHANGED <<startPoints, lanePrefix, laneTarget, lanePos, reservation, admitBudget, queueSeq, restoreIO>>
 
 GpuExecute ==
@@ -979,6 +1069,7 @@ FinishStep ==
           /\ stepPins'    = {}
           /\ gpuDone'     = FALSE
     /\ UNCHANGED <<queueSeq, stepIO, restoreIO>>
+    /\ \E c \in StepCosts : shareAcct' = Charge(c)
 
 \* ---- Client Disconnect / Cancellation -------------------------------------
 
@@ -1012,30 +1103,32 @@ Cancel(l) ==
 \* ---- Next-State Relation & Disjoint Fairness ------------------------------
 
 AdvanceLane(l) ==
-    \/ Refuse429(l)
-    \/ Admit(l)
-    \/ BeginRestore(l)
-    \/ (\E b \in BlockIds : RestoreBlock(l, b))
-    \/ (\E b \in BlockIds : BeginRestoreIO(l, b))
-    \/ CompleteRestoreIO(l)
-    \/ RestoreStartState(l)
-    \/ FinishRestore(l)
-    \/ (Bug # "unpruned_window" /\ SlideWindow(l))
-    \/ FinishReady(l)
+    /\ \/ Refuse429(l)
+       \/ Admit(l)
+       \/ BeginRestore(l)
+       \/ (\E b \in BlockIds : RestoreBlock(l, b))
+       \/ (\E b \in BlockIds : BeginRestoreIO(l, b))
+       \/ CompleteRestoreIO(l)
+       \/ RestoreStartState(l)
+       \/ FinishRestore(l)
+       \/ (Bug # "unpruned_window" /\ SlideWindow(l))
+       \/ FinishReady(l)
+    /\ UNCHANGED shareAcct
 
 MemReclaim ==
-    \/ EvictCleanOrUnrefMem
-    \/ StartColdWriteback
-    \/ EvictCleanStartState
-    \/ SpillStartState
-    \/ ReclaimColdDisk
+    /\ \/ EvictCleanOrUnrefMem
+       \/ StartColdWriteback
+       \/ EvictCleanStartState
+       \/ SpillStartState
+       \/ ReclaimColdDisk
+    /\ UNCHANGED shareAcct
 
 AnyBuildStep ==
     \E chosen \in ((SUBSET Lanes) \ {{}}), spans \in [Lanes -> 0..MaxSpan] : BuildStep(chosen, spans)
 
 StepProgress ==
-    \/ GpuExecute
-    \/ CompleteStepIO
+    \/ (GpuExecute /\ UNCHANGED shareAcct)
+    \/ (CompleteStepIO /\ UNCHANGED shareAcct)
     \/ FinishStep
 
 FairSchedulerActions ==
@@ -1045,9 +1138,10 @@ FairSchedulerActions ==
     \/ StepProgress
 
 UnfairEnvActions ==
-    \/ (\E l \in Lanes, p \in Prefixes, r \in RequestLengths : Arrive(l, p, r))
-    \/ (\E l \in Lanes : Cancel(l))
-    \/ (\E b \in BlockIds : DropUnreferenced(b))
+    /\ \/ (\E l \in Lanes, p \in Prefixes, r \in RequestLengths : Arrive(l, p, r))
+       \/ (\E l \in Lanes : Cancel(l))
+       \/ (\E b \in BlockIds : DropUnreferenced(b))
+    /\ UNCHANGED shareAcct
 
 Next == FairSchedulerActions \/ UnfairEnvActions
 
@@ -1227,6 +1321,23 @@ StepBudgetHolds ==
 QueueBounded ==
     /\ Cardinality(QueuedLanes) <= MaxQueue
     /\ \A q \in QueuedLanes : WorstCaseBlocks(laneTarget[q]) <= MemBudget
+
+\* Serving share (ServeSteps = TRUE). MaxBypass is the hard guarantee (BypassBoundHolds and
+\* LiveRequestResolves, both classes). The time target is conditional on it: over every
+\* contended window, leaving out the steps the ceiling forced against the share, each class gets
+\* at least its share of step time less one maximal step (CreditHi - CreditLo = ShareDen *
+\* MaxStepCost, the credit's whole range). So the target is met whenever it is feasible under
+\* MaxBypass, and otherwise the shortfall is at most one step plus the forced steps' time.
+\* ShareTargetInfeasible (Bug = "unconditional_share") shows the unconditional form fails for
+\* this very policy: short prefill steps against long decode steps (Stella Codex, on 1da1f05).
+ShareAcctOK ==
+    /\ shareAcct.credit \in CreditLo..CreditHi
+    /\ shareAcct.pfLag \in Nat /\ shareAcct.decLag \in Nat
+    /\ shareAcct.cls \in {"none", "decode", "decode_forced", "prefill", "prefill_forced"}
+    /\ (~stepActive => shareAcct.cls = "none")
+
+PrefillShareFloor == shareAcct.pfLag <= CreditHi - CreditLo
+DecodeShareFloor  == shareAcct.decLag <= CreditHi - CreditLo
 
 \* ---- Temporal Properties (Action Safety + Liveness) -----------------------
 

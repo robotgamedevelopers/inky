@@ -2649,6 +2649,7 @@ Matches(st) ==
   /\\ stepLanes = st.stepLanes /\\ stepSpan = st.stepSpan
   /\\ stepPins = st.stepPins /\\ stepIO = st.stepIO
   /\\ gpuDone = st.gpuDone /\\ restoreIO = st.restoreIO
+  /\\ shareAcct = ShareInit
 
 ReplayInit ==
   /\\ traceIdx \\in 1..Len(Traces)
@@ -2670,6 +2671,7 @@ ReplayNext ==
        /\\ stepLanes' = nxt.stepLanes /\\ stepSpan' = nxt.stepSpan
        /\\ stepPins' = nxt.stepPins /\\ stepIO' = nxt.stepIO
        /\\ gpuDone' = nxt.gpuDone /\\ restoreIO' = nxt.restoreIO
+       /\\ shareAcct' = ShareInit
 
 ReplaySpec == ReplayInit /\\ [][ReplayNext]_<<vars, traceIdx, stepIdx>>
 "

@@ -104,8 +104,12 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     alias for --key-env
   --allow-unauthenticated-non-loopback
                     explicitly allow a non-loopback bind without a key
-  --lanes N         active inference lanes (defaults to this machine's tuning)
+  --lanes N         active inference lanes (defaults to this machine's tuning; at most the
+                    prefill chunk, INK_CHUNK, so one step can serve every lane)
   --queue N         waiting requests (default 64)
+  --prefill-share S share of step time for prompt prefill while replies are decoding, in [0, 1];
+                    each step counts its measured time capped at 4 s, so steps over 4 s skew the
+                    wall-time split (default 0.6; 0 = prefill only after 16 bypassed steps)
   --effort E        default reasoning effort (default low)
   --thinking-budget N
                     hard cap on thinking tokens before forcing <|end_message|> (default 0 = unlimited)
@@ -139,7 +143,8 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env; implies --kv-stitch unless --no-kv-stitch)
   --ikv-key-env NAME
                     use a >= 32-byte HMAC-SHA256 secret key from the named environment variable (required with --ikv-dir)
-  -n MAX            positive default Chat Completions reply budget (default 16384)";
+  -n MAX            positive default Chat Completions reply budget (default 16384, or half of --ctx when --ctx is
+                    16384 or less)";
 
 const IKV_USAGE: &str = "usage:
   inky ikv pack -i <file_or_dir> -o <file.ikv_or_dir> --ikv-key-env <NAME> [-m PATH] [-c N] [--kv4|--kv8|--fp16|--exact] [--no-mpp]
@@ -257,6 +262,17 @@ fn parse_loopcd_omega(flag: &str, value: &str) -> Result<f32, String> {
         return Err(format!("{flag} must be a finite number between 0 and 4"));
     }
     Ok(omega)
+}
+
+/// Parse a share in [0, 1] with at most two decimals into a percent.
+fn parse_prefill_share(flag: &str, value: &str) -> Result<u32, String> {
+    let err = || format!("{flag} must be a number between 0 and 1 with at most two decimals");
+    let share: f64 = value.parse().map_err(|_| err())?;
+    let percent = share * 100.0;
+    if !share.is_finite() || !(0.0..=1.0).contains(&share) || (percent - percent.round()).abs() > 1e-6 {
+        return Err(err());
+    }
+    Ok(percent.round() as u32)
 }
 
 fn parse_draft_k(flag: &str, value: &str) -> Result<usize, String> {
@@ -430,9 +446,11 @@ fn parse_serve(
         kv_stitch: true,
         ikv_dir: None,
         ikv_hmac_key: None,
+        prefill_share: serve::DEFAULT_PREFILL_SHARE,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
+    let mut max_tokens_set = false;
     let mut explicit_kv8 = false;
     let mut explicit_kv4 = false;
     let mut explicit_fp16 = false;
@@ -460,7 +478,10 @@ fn parse_serve(
                 serve::validate_effort(v)?;
                 o.effort = parse_effort(flag, v)?;
             }
-            "-n" => o.max_tokens = parse_usize(flag, value()?)?,
+            "-n" => {
+                o.max_tokens = parse_usize(flag, value()?)?;
+                max_tokens_set = true;
+            }
             "--key-env" | "--api-key-env" => {
                 let name = value()?;
                 let key = read_key(name).map_err(|error| match error {
@@ -473,6 +494,7 @@ fn parse_serve(
                 o.key = Some(key);
             }
             "--queue" => o.queue = parse_usize(flag, value()?)?,
+            "--prefill-share" => o.prefill_share = parse_prefill_share(flag, value()?)?,
             "--thinking-budget" => o.thinking_budget = parse_usize(flag, value()?)?,
             "--loopcd" => o.loopcd_omega = parse_loopcd_omega(flag, value()?)?,
             "--record-dir" => o.record_dir = Some(std::path::PathBuf::from(value()?)),
@@ -509,6 +531,10 @@ fn parse_serve(
             "--allow-unauthenticated-non-loopback" => allow_unauthenticated = true,
             _ => return Err(format!("unknown serve option {flag}\n\n{SERVE_USAGE}")),
         }
+    }
+    if !max_tokens_set && o.max_tokens >= o.ctx {
+        // the default reply budget does not fit a context this small
+        o.max_tokens = (o.ctx / 2).max(1);
     }
     if explicit_kv8 && explicit_kv4 {
         return Err("--kv4 cannot be combined with --kv8".into());
@@ -759,6 +785,26 @@ mod cli_tests {
     }
 
     #[test]
+    fn serving_default_reply_budget_fits_a_small_context() {
+        let budget = |args: &[&str]| {
+            let o = serve_args(args).unwrap();
+            (o.ctx, o.max_tokens)
+        };
+        // the default stays 16384 wherever it is below the context
+        assert_eq!(budget(&["-c", "131072"]), (131072, 16384));
+        assert_eq!(budget(&["-c", "24576"]), (24576, 16384));
+        assert_eq!(budget(&["-c", "16448"]), (16448, 16384));
+        // at 16384 and below it becomes half of the context
+        assert_eq!(budget(&["-c", "16384"]), (16384, 8192));
+        assert_eq!(budget(&["-c", "8192"]), (8192, 4096));
+        assert_eq!(budget(&["-c", "64"]), (64, 32));
+        // the order of the flags does not matter, and an explicit -n is kept as given
+        assert_eq!(budget(&["-n", "100", "-c", "8192"]), (8192, 100));
+        assert_eq!(budget(&["-c", "8192", "-n", "8192"]), (8192, 8192));
+        assert_eq!(budget(&["-c", "24576", "-n", "20000"]), (24576, 20000));
+    }
+
+    #[test]
     fn serving_uses_machine_lane_default_unless_overridden() {
         let lanes = tuning::select("Apple M5 Pro", 64 << 30).default_lanes;
         assert_eq!(parse_serve(&[], lanes, |_| unreachable!()).unwrap().lanes, 32);
@@ -933,6 +979,22 @@ mod cli_tests {
             }
         }
         assert!(serve::is_private_ip("100.64.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn prefill_share_serve_flag_parsing() {
+        assert_eq!(serve_args(&[]).unwrap().prefill_share, 60);
+        assert_eq!(serve_args(&["--prefill-share", "0"]).unwrap().prefill_share, 0);
+        assert_eq!(serve_args(&["--prefill-share", "0.55"]).unwrap().prefill_share, 55);
+        assert_eq!(serve_args(&["--prefill-share", "1"]).unwrap().prefill_share, 100);
+        for bad in ["-0.1", "1.5", "nan", "inf", "0.555", "abc"] {
+            assert_eq!(
+                serve_args(&["--prefill-share", bad]).err().as_deref(),
+                Some("--prefill-share must be a number between 0 and 1 with at most two decimals"),
+                "{bad}"
+            );
+        }
+        assert_eq!(serve_args(&["--prefill-share"]).err().as_deref(), Some("missing value for --prefill-share"));
     }
 
     #[test]
@@ -1168,6 +1230,24 @@ mod cli_tests {
         assert_eq!(cli(&[]).unwrap().0, "help");
         assert_eq!(cli(&["--help"]).unwrap().0, "help");
         assert_eq!(cli(&["crosspath", "--ref", "ref/long.tokens"]).unwrap().0, "crosspath");
+        let (cp_cmd, cp_o) = cli(&[
+            "crosspath",
+            "--kv4",
+            "--sparse-topk",
+            "128",
+            "--sparse-anchors",
+            "16",
+            "--sparse-min-ctx",
+            "65536",
+            "--ref",
+            "ref/long.tokens",
+        ])
+        .unwrap();
+        assert_eq!(cp_cmd, "crosspath");
+        assert!(cp_o.kv4 && !cp_o.kv8);
+        assert_eq!(cp_o.sparse_topk, Some(128));
+        assert_eq!(cp_o.sparse_anchors, 16);
+        assert_eq!(cp_o.sparse_min_ctx, 65_536);
 
         // Context headroom check refuses prompts >= ctx cleanly
         assert!(check_prompt_fits_ctx(0, 64).is_err());
@@ -1378,6 +1458,65 @@ mod cli_tests {
     }
 
     #[test]
+    fn prof_classes_cover_every_kernel_and_sum_to_the_step() {
+        let tag = |n: &str| engine::CLS_NAMES.iter().position(|&c| c == n).map(|i| i as u32);
+        assert_eq!(prof_class("k_score_full_sketch_dec_1k", tag("attn")), "sparse scoring");
+        assert_eq!(prof_class("k_update_full_sketch_dec", None), "sparse scoring");
+        assert_eq!(prof_class("k_attn_sparse_dec", tag("attn")), "attention");
+        assert_eq!(prof_class("k_attn_combine_dec", tag("combine")), "attention");
+        assert_eq!(prof_class("k_kvprep_dec", tag("kvprep")), "K/V prep");
+        assert_eq!(prof_class("k_moe_topk_route_dec", None), "MoE route");
+        assert_eq!(prof_class("k_mvb", tag("router")), "MoE route");
+        assert_eq!(prof_class("k_moe_dec_sg8", None), "MoE experts");
+        assert_eq!(prof_class("k_gemm_dec_sg4", tag("moe_gu")), "MoE experts");
+        assert_eq!(prof_class("k_moe_comb_b", tag("moe_down")), "MoE combine");
+        assert_eq!(prof_class("k_mvb", tag("qkv")), "dense");
+        assert_eq!(prof_class("k_gemm_bf16_dec", tag("lm_head")), "dense lm_head");
+        assert_eq!(prof_class("k_postconv_state_dec", tag("wo_post")), "ShortConv");
+        assert_eq!(prof_class("k_epi", None), "ShortConv");
+        assert_eq!(prof_class("k_mix_b_2_4", tag("mix_attn")), "mix + norm");
+        assert_eq!(prof_class("k_ctrl_apply_b", tag("ctrl_norm")), "ctrl");
+        assert_eq!(prof_class("k_argmax1", tag("argmax")), "sampling");
+        assert_eq!(prof_class("k_topk_cand1", None), "sampling");
+        assert_eq!(prof_class("k_zero", None), "other");
+        let (by, sum, rest) =
+            prof_rollup(&[("attention", 2.0, 1), ("dense", 3.0, 2), ("attention", 1.5, 1), ("other", 0.5, 1)], 7.25);
+        assert_eq!(by, vec![("attention", 3.5, 2), ("dense", 3.0, 2), ("other", 0.5, 1)]);
+        assert_eq!((sum, rest), (7.0, 0.25));
+    }
+
+    #[test]
+    fn lane_rungs_run_as_asked_or_refuse_never_substitute() {
+        use RungPlan::{DoesNotFit, Run};
+        // Stella's case: 64 asked at 256K where ~38 fit: 64 is refused with the capacity, never run as 38
+        assert_eq!(
+            maxctx_lane_rungs(Some(&[8, 32, 64]), 38),
+            vec![Run(8), Run(32), DoesNotFit { asked: 64, max: 38 }]
+        );
+        assert_eq!(does_not_fit_note(64, 38), "64 lanes: does not fit, 38 max");
+        // every asked count refused: nothing runs (the old planner ran the capacity under the asked label)
+        let all_out = maxctx_lane_rungs(Some(&[64]), 38);
+        assert_eq!(all_out, vec![DoesNotFit { asked: 64, max: 38 }]);
+        assert!(RungPlan::runs(&all_out).is_empty());
+        // exact fit runs; order, duplicates and zero are normalized
+        assert_eq!(plan_lane_rungs(&[38, 0, 8, 8], 38), vec![Run(8), Run(38)]);
+        // not even one lane fits
+        assert_eq!(plan_lane_rungs(&[1], 0), vec![DoesNotFit { asked: 1, max: 0 }]);
+        assert_eq!(maxctx_lane_rungs(None, 0), vec![DoesNotFit { asked: 1, max: 0 }]);
+        // nothing asked: the most that fit, up to 64, labelled with that count
+        assert_eq!(maxctx_lane_rungs(None, 38), vec![Run(38)]);
+        assert_eq!(maxctx_lane_rungs(None, 100), vec![Run(64)]);
+        // perfgate: same planner
+        assert_eq!(
+            perfgate_rungs_for_ctx(&[1, 8, 16, 32, 64], 20),
+            vec![Run(1), Run(8), Run(16), DoesNotFit { asked: 32, max: 20 }, DoesNotFit { asked: 64, max: 20 }]
+        );
+        assert_eq!(perfgate_rungs_for_ctx(&[64], 20), vec![DoesNotFit { asked: 64, max: 20 }]);
+        // a lane that doesn't fit the budget is capacity 0, not 1
+        assert_eq!(perfgate_max_lanes_for_ctx(0, 40, 8, 2048, 2, 460_000, 64), 0);
+    }
+
+    #[test]
     fn perfgate_bounds_lanes_from_kv_budget_and_matches_design_lane_table() {
         let arena_floats = 460_000usize;
         // 128 GiB M5 Max in inky mode (~115.2 GiB working set, ~18.8 GiB model+scratch -> ~95.4 GiB KV budget):
@@ -1396,8 +1535,12 @@ mod cli_tests {
             let fit_42k = perfgate_max_lanes_for_ctx(m5_pro_avail, 40, 8, 43008, 2, arena_floats, 64);
             assert!((32..64).contains(&fit_20k), "ws={ws_gib} GiB fit_20k={fit_20k}");
             assert!((16..32).contains(&fit_42k), "ws={ws_gib} GiB fit_42k={fit_42k}");
-            assert_eq!(perfgate_rungs_for_ctx(&[1, 8, 16, 32, 64], fit_20k), vec![1, 8, 16, 32]);
-            assert_eq!(perfgate_rungs_for_ctx(&[1, 8, 16, 32, 64], fit_42k), vec![1, 8, 16]);
+            assert_eq!(RungPlan::runs(&perfgate_rungs_for_ctx(&[1, 8, 16, 32, 64], fit_20k)), vec![1, 8, 16, 32]);
+            assert_eq!(RungPlan::runs(&perfgate_rungs_for_ctx(&[1, 8, 16, 32, 64], fit_42k)), vec![1, 8, 16]);
+            assert_eq!(
+                perfgate_rungs_for_ctx(&[1, 8, 16, 32, 64], fit_42k)[3..],
+                [RungPlan::DoesNotFit { asked: 32, max: fit_42k }, RungPlan::DoesNotFit { asked: 64, max: fit_42k }]
+            );
             assert_eq!(perfgate_max_lanes_for_ctx(m5_pro_avail, 40, 8, 2048, 2, arena_floats, 12), 12);
             let fit_42k_kv8 = perfgate_max_lanes_for_ctx(m5_pro_avail, 40, 8, 43008, 1, arena_floats, 64);
             let fit_42k_kv4 = perfgate_max_lanes_for_ctx(
@@ -2660,6 +2803,28 @@ fn verify(o: &Opts) {
     }
 }
 
+/// `INK_BINV_BLOCKED`: a Layer 3 paged lane holding `toks`, with a full and a window block for every 64 positions.
+fn binv_blocked_lane(eng: &Engine, toks: &[u32]) -> Lane {
+    let l = Lane::new_blocked(eng, toks.len() + 1);
+    eng.on(&l).set_tokens(0, toks);
+    let pools = &mut *eng.block_pool().borrow_mut();
+    let mut tbl = l.block_table().borrow_mut();
+    for b in 0..=toks.len() / blocks::BLOCK {
+        let bi = blocks::BlockIndex::new(b as u32);
+        for pool in [&mut pools.full, &mut pools.window] {
+            let s = match pool.lowest_free() {
+                Some(s) => s,
+                None => pool.grow().expect("binv: grow block pool"),
+            };
+            pool.take(s).expect("binv: take block");
+            let g = pool.record(s).expect("binv: block record").generation();
+            tbl.fill(pool, bi, s, g).expect("binv: fill block table");
+        }
+    }
+    drop(tbl);
+    l
+}
+
 /// dev: batch invariance. Prefill the same tokens split at different points and hash the final logits: the hashes must be
 /// equal, since a split moves every later token to a different batch, tile slot and set of neighbours.
 fn binv(o: &Opts) -> Result<(), String> {
@@ -2698,6 +2863,12 @@ fn binv(o: &Opts) -> Result<(), String> {
         std::process::exit(2);
     }
     let sabotage = std::env::var("INK_BINV_SABOTAGE").is_ok_and(|v| !v.is_empty() && v != "0");
+    // INK_BINV_BLOCKED=1: each split prefills a fresh Layer 3 paged lane (`Lane::new_blocked`, the serve path's
+    // `k_attn_fixed_b_blk`) in chunks of at most `eng.chunk` tokens, instead of a `Session` on the flat lane
+    let blocked = std::env::var("INK_BINV_BLOCKED").is_ok_and(|v| !v.is_empty() && v != "0");
+    if blocked {
+        eng.ensure_batch(eng.chunk);
+    }
     let mut sabotaged = false;
     let mut first = None;
     let mut base: Vec<f32> = Vec::new();
@@ -2710,19 +2881,39 @@ fn binv(o: &Opts) -> Result<(), String> {
             println!("INK_BINV_SABOTAGE: perturbed token 0 on second split");
             sabotaged = true;
         }
-        let mut p = 0;
+        let blocked_lane = blocked.then(|| binv_blocked_lane(&eng, &run_toks));
+        let began = std::time::Instant::now();
+        let (mut p, mut last) = (0, (0, 0, 0));
         for &b in k.iter().chain(std::iter::once(&run_toks.len())) {
             if b > p {
-                sess.prefill(&run_toks[p..b])?;
+                let before = metal::BARRIERS.load(std::sync::atomic::Ordering::Relaxed);
+                if let Some(l) = &blocked_lane {
+                    let mut q = p;
+                    while q < b {
+                        let t = (b - q).min(eng.chunk);
+                        let cb = eng.gpu.cmd();
+                        eng.encode_spans(&cb, &[engine::Span { lane: l, p0: q, t }], q + t == run_toks.len(), false);
+                        cb.commit();
+                        wait_gate(&cb, "binv blocked prefill", q);
+                        q += t;
+                    }
+                } else {
+                    sess.prefill(&run_toks[p..b])?;
+                }
+                last = (p, b, metal::BARRIERS.load(std::sync::atomic::Ordering::Relaxed) - before);
                 p = b;
             }
         }
+        let prefill_ms = began.elapsed().as_secs_f64() * 1e3;
         let k = k.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("+");
         let k = if k.is_empty() { "0".to_string() } else { k };
         let lg = eng.logits();
         let mut h = 0xcbf29ce484222325u64;
         for &x in &*lg {
             h = (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3);
+        }
+        if let Some(l) = &blocked_lane {
+            l.block_table().borrow_mut().clear_entries(&mut eng.block_pool().borrow_mut()).expect("binv: release blocks");
         }
         let same = *first.get_or_insert(h) == h;
         if base.is_empty() {
@@ -2748,9 +2939,12 @@ fn binv(o: &Opts) -> Result<(), String> {
             })
             .sum();
         println!(
-            "split at {k:>9}: logit bits hash {h:016x} {} (max logit diff {maxdiff:.6}, KL {kl:.6}, argmax {})",
+            "split at {k:>9}: logit bits hash {h:016x} {} (max logit diff {maxdiff:.6}, KL {kl:.6}, argmax {}); last prefill [{}, {}): {} barriers; all prefills {prefill_ms:.0} ms",
             if same { "same" } else { "DIFFERENT" },
-            am(&lg)
+            am(&lg),
+            last.0,
+            last.1,
+            last.2
         );
     }
     if sabotage && !sabotaged {
@@ -2876,6 +3070,20 @@ fn crosspath(o: &Opts) {
     let sabotage = std::env::var_os("INK_CROSSPATH_SABOTAGE").is_some();
 
     let eng = Engine::load(&o.model, o.ctx);
+    if o.full_attn_budget.is_some() {
+        eng.set_full_attn_budget(o.full_attn_budget);
+    }
+    if o.sparse_topk.is_some() {
+        eng.set_sparse_topk(o.sparse_topk);
+        eng.set_sparse_anchors(o.sparse_anchors);
+        eng.set_sparse_min_ctx(o.sparse_min_ctx);
+    }
+    let gate_ceiling = eng.decode_kv_exact_ceiling();
+    eprintln!(
+        "[crosspath] arith_knobs={:?} decode_exact_ceiling={gate_ceiling} all_ends_in_gate={}",
+        eng.arith_knobs(),
+        ends.iter().all(|&end| eng.decode_kv_matches_prefill_at(end - 1))
+    );
     eng.ensure_batch(eng.chunk);
     eng.ensure_dbatch(2);
     assert!(CROSSPATH_SPAN <= eng.chunk, "a crosspath span must fit one prefill chunk");
@@ -4225,6 +4433,7 @@ fn perfgate_available_kv_budget_bytes(working_set_bytes: u64, model_and_scratch_
     working_set_bytes.saturating_sub(model_and_scratch_bytes.saturating_add(PERFGATE_WS_MARGIN_BYTES))
 }
 
+/// lanes that fit `available_kv_budget_bytes` at `ctx`, at most `cap_lanes` (0 when not even one lane fits)
 fn perfgate_max_lanes_for_ctx(
     available_kv_budget_bytes: u64,
     n_swa: usize,
@@ -4236,7 +4445,7 @@ fn perfgate_max_lanes_for_ctx(
 ) -> usize {
     let per_lane = Engine::lane_worst_case_bytes_for(n_swa, n_full, ctx, kvb, arena_floats).max(1);
     let fit = (available_kv_budget_bytes / per_lane) as usize;
-    fit.clamp(1, cap_lanes.max(1))
+    fit.min(cap_lanes)
 }
 
 /// The context `perfgate` loads for its longest checkpoint `max_c` followed by `step_tail` decode steps: `-c` or
@@ -4252,14 +4461,47 @@ fn perfgate_load_ctx(ctx: usize, max_c: usize, step_tail: usize) -> Result<usize
     Ok(ctx.max((max_c + step_tail + 64).div_ceil(64) * 64).min(MAX_CONTEXT))
 }
 
-fn perfgate_rungs_for_ctx(base_rungs: &[usize], fitting_max: usize) -> Vec<usize> {
-    let mut out: Vec<usize> = base_rungs.iter().copied().filter(|&n| n >= 1 && n <= fitting_max).collect();
-    out.sort_unstable();
-    out.dedup();
-    if out.is_empty() && fitting_max >= 1 {
-        out.push(fitting_max);
+/// What a benchmark does with one asked lane count: run exactly that many lanes, or report that it does not fit.
+/// A benchmark never runs a smaller count under the asked label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RungPlan {
+    Run(usize),
+    DoesNotFit { asked: usize, max: usize },
+}
+
+impl RungPlan {
+    fn runs(plan: &[RungPlan]) -> Vec<usize> {
+        plan.iter().filter_map(|r| if let RungPlan::Run(n) = *r { Some(n) } else { None }).collect()
     }
-    out
+}
+
+/// the capacity outcome row for a lane count that can't run as asked
+fn does_not_fit_note(asked: usize, max: usize) -> String {
+    format!("{asked} lanes: does not fit, {max} max")
+}
+
+/// plans the asked lane counts against `capacity` (the most lanes that fit): ascending, deduplicated, zero dropped;
+/// each count runs as asked or is reported as not fitting, never replaced by a smaller one
+fn plan_lane_rungs(asked: &[usize], capacity: usize) -> Vec<RungPlan> {
+    let mut a: Vec<usize> = asked.iter().copied().filter(|&n| n >= 1).collect();
+    a.sort_unstable();
+    a.dedup();
+    a.into_iter()
+        .map(|n| if n <= capacity { RungPlan::Run(n) } else { RungPlan::DoesNotFit { asked: n, max: capacity } })
+        .collect()
+}
+
+/// `inky maxctx` rungs: the asked INK_LANES counts, or (none asked) the most that fit, up to 64
+fn maxctx_lane_rungs(asked: Option<&[usize]>, capacity: usize) -> Vec<RungPlan> {
+    match asked {
+        Some(a) => plan_lane_rungs(a, capacity),
+        None if capacity >= 1 => vec![RungPlan::Run(capacity.min(64))],
+        None => vec![RungPlan::DoesNotFit { asked: 1, max: 0 }],
+    }
+}
+
+fn perfgate_rungs_for_ctx(base_rungs: &[usize], fitting_max: usize) -> Vec<RungPlan> {
+    plan_lane_rungs(base_rungs, fitting_max)
 }
 
 fn perfgate_chip_bw_scale(chip: &str) -> f64 {
@@ -4521,7 +4763,7 @@ fn perfgate(o: &Opts) {
         let per_lane_bytes =
             Engine::lane_worst_case_bytes_for(40, 8, c, kvb, eng.ar.total as usize).saturating_add(sketch_extra);
         let fitting_max = if use_pooled {
-            ((available_kv_budget_bytes / per_lane_bytes.max(1)) as usize).clamp(1, cap_lanes.max(1))
+            ((available_kv_budget_bytes / per_lane_bytes.max(1)) as usize).min(cap_lanes)
         } else {
             perfgate_max_lanes_for_ctx(
                 available_kv_budget_bytes,
@@ -4533,8 +4775,15 @@ fn perfgate(o: &Opts) {
                 cap_lanes,
             )
         };
-        let rungs_c = perfgate_rungs_for_ctx(&base_rungs, fitting_max);
-        let nmax = *rungs_c.last().expect("at least 1 lane rung");
+        let plan_c = perfgate_rungs_for_ctx(&base_rungs, fitting_max);
+        let rungs_c = RungPlan::runs(&plan_c);
+        // the largest rung run (pools and the donor lane are sized for it); 1 for the solo row when none runs
+        let nmax = rungs_c.last().copied().unwrap_or(1);
+        for r in &plan_c {
+            if let RungPlan::DoesNotFit { asked, max } = *r {
+                println!("{c:>6} {}", does_not_fit_note(asked, max));
+            }
+        }
 
         if c == 2048 && !custom_lanes_or_cap && hw_mem >= (60 << 30) && !rungs_c.contains(&64) {
             println!("PERFGATE: expected 64 lanes to fit at 2K on >=64 GB host, got fitting_max={fitting_max}");
@@ -4877,6 +5126,219 @@ fn dbatch(o: &Opts) {
     // INK_DB_OLD: the decode-path batch (encode_dbatch) against the single-stream decode path; otherwise decode steps
     // (encode_decode) of N lanes against each lane's decode steps alone
     let old = std::env::var("INK_DB_OLD").is_ok();
+    // dev: INK_DB_B1=1 profiles small-batch decode steps (timing only): for each INK_LANES count, the
+    // single-stream decode path (`encode_step`, one lane), the batched decode step (`encode_decode`) on Layer 2
+    // lanes, and the same on Layer 3 (paged, as `inky serve` runs it), each unpipelined (encode, commit, wait),
+    // split into host encode time, GPU busy time and GPU-dark time, with the dispatch and barrier counts per
+    // step and each kernel class's isolated GPU time. INK_DB_B1_PATHS picks paths (default solo,l2,l3).
+    // dev: INK_DB_GEMM_DEC=1 decodes two identically prefilled Layer 3 lane sets in lockstep, one with the small-batch
+    // Metal 3 GEMMs (`k_gemm_dec`, `k_moe_gemm_dec`) and one without (INK_NO_GEMM_DEC): every logits row and the final
+    // cache and convolution bytes must match bit for bit; prints each side's median GPU ms per step
+    if std::env::var("INK_DB_GEMM_DEC").is_ok() {
+        use poolgate::StepPath;
+        let mut all_ok = true;
+        for &n in &counts {
+            eng.ensure_dbatch(n);
+            let mk = || {
+                let pool = poolgate::Layer3Pool::new(&eng, n + 1);
+                let ids: Vec<usize> = (0..n)
+                    .map(|i| {
+                        let (lid, _) = pool.new_lane_matched(&stream(i), len);
+                        let mut p = 0;
+                        while p < pf {
+                            let t = (pf - p).min(eng.chunk);
+                            pool.prefill(&[(lid, p, t)]);
+                            p += t;
+                        }
+                        lid
+                    })
+                    .collect();
+                (pool, ids)
+            };
+            // prefill both sets on the same kernels (the small-batch forms also serve prefill chunks of <= 8 tokens)
+            let sides = [mk(), mk()];
+            let (mut gpu, mut differ) = ([Vec::new(), Vec::new()], 0usize);
+            for q in 0..nd {
+                let mut want: Vec<u64> = Vec::new();
+                for (s, (pool, ids)) in sides.iter().enumerate() {
+                    eng.set_no_gemm_dec(s == 1);
+                    let sp: Vec<(usize, usize)> = ids.iter().map(|&l| (l, pf + q)).collect();
+                    let ms = pool.decode_timed(&sp);
+                    if q > 0 {
+                        gpu[s].push(ms);
+                    }
+                    let got: Vec<u64> = (0..n).map(|j| fnv(&pool.logits(j))).collect();
+                    if s == 0 {
+                        want = got;
+                    } else {
+                        differ += got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                    }
+                }
+            }
+            eng.set_no_gemm_dec(false);
+            let lane_hash = |(pool, ids): &(poolgate::Layer3Pool, Vec<usize>)| -> Vec<u64> {
+                let ptrs = pool.borrow_lane_ptrs(ids);
+                ptrs.iter().map(|&l| paged_kv_cs_hash(&eng, unsafe { &*l })).collect()
+            };
+            let state_same = lane_hash(&sides[0]) == lane_hash(&sides[1]);
+            let med = |v: &mut Vec<f64>| {
+                v.sort_by(|a, b| a.total_cmp(b));
+                v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+            };
+            let min = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min);
+            let (m0, m1) = (min(&gpu[0]), min(&gpu[1]));
+            let (g0, g1) = (med(&mut gpu[0]), med(&mut gpu[1]));
+            let ok = differ == 0 && state_same;
+            all_ok &= ok;
+            println!(
+                "{n:>4} lanes: gemm_dec {g0:.2} ms GPU (min {m0:.2}), k_gemm {g1:.2} ms GPU (min {m1:.2}) ({:.2}x by min): {}",
+                m1 / m0,
+                if ok {
+                    format!("{} logits rows and every lane's cache identical", n * nd)
+                } else {
+                    format!("{differ} logits rows DIFFER, state same: {state_same}")
+                }
+            );
+            for (pool, _) in sides {
+                pool.shutdown();
+            }
+        }
+        if !all_ok {
+            println!("GEMM_DEC NOT EXACT");
+            std::process::exit(1);
+        }
+        println!("gemm_dec exact: the small-batch Metal 3 GEMMs match k_gemm / k_moe_gemm bit for bit");
+        return;
+    }
+    if std::env::var("INK_DB_B1").is_ok() {
+        use poolgate::StepPath;
+        let paths = std::env::var("INK_DB_B1_PATHS").unwrap_or_else(|_| "solo,l2,l3".into());
+        let med = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let cnt = || {
+            (
+                metal::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed),
+                metal::BARRIERS.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        };
+        println!(
+            "{:>5} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9} {:>6} {:>6}",
+            "lanes", "path", "wall ms", "host ms", "enc ms", "gpu ms", "dark ms", "disp", "barr"
+        );
+        for &n in &counts {
+            eng.ensure_dbatch(n);
+            for path in paths.split(',') {
+                if path == "solo" && n != 1 {
+                    continue;
+                }
+                let lanes: Vec<Lane> = if path == "l3" { Vec::new() } else { (0..n).map(prefilled).collect() };
+                let pool = (path == "l3").then(|| poolgate::Layer3Pool::new(&eng, n + 1));
+                let mut ids = Vec::new();
+                if let Some(pool) = &pool {
+                    for i in 0..n {
+                        let (lid, _) = pool.new_lane_matched(&stream(i), len);
+                        let mut p = 0;
+                        while p < pf {
+                            let t = (pf - p).min(eng.chunk);
+                            pool.prefill(&[(lid, p, t)]);
+                            p += t;
+                        }
+                        ids.push(lid);
+                    }
+                }
+                // (wall, host outside encode, encode, gpu, dispatches, barriers)
+                let step = |q: usize| -> (f64, f64, f64, f64, u64, u64) {
+                    let (d0, b0) = cnt();
+                    let t0 = std::time::Instant::now();
+                    let run = |sp: &[Span]| {
+                        let te0 = std::time::Instant::now();
+                        let cb = eng.gpu.cmd();
+                        if path == "solo" {
+                            eng.on(&lanes[0]).encode_step(&cb, pf + q, true, false);
+                        } else {
+                            eng.encode_decode(&cb, sp, true, false);
+                        }
+                        let te = te0.elapsed().as_secs_f64() * 1e3;
+                        cb.commit();
+                        wait_gate(&cb, "dbatch b1 step", pf + q);
+                        (te, (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
+                    };
+                    let (host, (te, g)) = if let Some(pool) = &pool {
+                        let sp: Vec<(usize, usize)> = ids.iter().map(|&l| (l, pf + q)).collect();
+                        let (pre, post, r) = pool.decode_with(&sp, run);
+                        (pre + post, r)
+                    } else {
+                        let sp: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: pf + q, t: 1 }).collect();
+                        (0.0, run(&sp))
+                    };
+                    let wall = t0.elapsed().as_secs_f64() * 1e3;
+                    let (d1, b1) = cnt();
+                    (wall, host, te, g, d1 - d0, b1 - b0)
+                };
+                let _ = step(0);
+                let mut cols: [Vec<f64>; 5] = Default::default();
+                let (mut disp, mut barr) = (0, 0);
+                for q in 1..=nd {
+                    let (w, h, e, g, d, b) = step(q);
+                    for (c, x) in cols.iter_mut().zip([w, h, e, g, w - g]) {
+                        c.push(x);
+                    }
+                    (disp, barr) = (d, b);
+                }
+                let m: Vec<f64> = cols.iter_mut().map(&med).collect();
+                println!(
+                    "{n:>5} {path:>6} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {disp:>6} {barr:>6}",
+                    m[0], m[1], m[2], m[3], m[4]
+                );
+                if std::env::var_os("INK_DB_B1_TRACE").is_some() {
+                    metal::trace_begin();
+                    let _ = step(nd);
+                    let tr = metal::trace_take();
+                    let mut counts: Vec<(&str, usize)> = Vec::new();
+                    for &k in &tr {
+                        match counts.iter_mut().find(|(n, _)| *n == k) {
+                            Some(c) => c.1 += 1,
+                            None => counts.push((k, 1)),
+                        }
+                    }
+                    counts.sort_by_key(|c| std::cmp::Reverse(c.1));
+                    let s: Vec<String> = counts.iter().map(|(k, c)| format!("{k}={c}")).collect();
+                    println!("      {path} trace: {}", s.join(" "));
+                    if std::env::var_os("INK_DB_B1_SEQ").is_some() {
+                        println!("      {path} seq: {}", tr.join(" "));
+                    }
+                }
+                if std::env::var_os("INK_DB_B1_CLS").is_some() {
+                    // each kernel class alone (the step repeats one position: timing only)
+                    let time = |skip: u32| {
+                        eng.skip.set(skip);
+                        let mut best = f64::MAX;
+                        for _ in 0..3 {
+                            best = best.min(step(nd).3);
+                        }
+                        eng.skip.set(0);
+                        best
+                    };
+                    let full = time(0);
+                    let empty = time(u32::MAX);
+                    let mut line = format!("      {path} classes (gpu {full:.2} ms, empty {empty:.2}):");
+                    for (c, name) in engine::CLS_NAMES.iter().enumerate() {
+                        let d = (time(!(1u32 << c)) - empty).max(0.0);
+                        if d > 0.05 {
+                            line += &format!(" {name}={d:.2}");
+                        }
+                    }
+                    println!("{line}");
+                }
+                if let Some(pool) = pool {
+                    pool.shutdown();
+                }
+            }
+        }
+        return;
+    }
     // dev: INK_DB_PROF=1 isolates each kernel class in turn on real multi-lane decode routing (timing only)
     if std::env::var("INK_DB_PROF").is_ok() {
         for &n in &counts {
@@ -4921,6 +5383,138 @@ fn dbatch(o: &Opts) {
                 }
             }
             println!("  isolated sum: {sum:.2} ms");
+        }
+        return;
+    }
+    // dev: INK_DB_SAMPLE=1 times decode steps with top_k=64/top_p=0.95 sampling, CPU scan against the GPU top-k
+    // list: GPU-dark time per step is wall (encode..last token drawn) minus GPU busy; tokens must match
+    if std::env::var("INK_DB_SAMPLE").is_ok() {
+        println!("{:>5} {:>8} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11}  tokens", "lanes", "path", "wall ms", "gpu ms", "dark ms", "sample ms", "encode ms", "topk gpu");
+        for &n in &counts {
+            eng.ensure_dbatch(n);
+            let lanes: Vec<Lane> = (0..n).map(prefilled).collect();
+            let mut differ = 0usize;
+            for gpu_topk in [false, true] {
+                let new = || -> Vec<Sampler> { (0..n).map(|j| Sampler::new(1.0, 64, 0.95, eng.softcap, 1000 + j as u64)).collect() };
+                let (mut samplers, mut refs) = (new(), new());
+                let mut drawn = vec![0u32; n];
+                let (mut wall, mut gpu, mut samp, mut enc) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for q in 0..=nd {
+                    let sp: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: pf + q, t: 1 }).collect();
+                    let t0 = std::time::Instant::now();
+                    let cb = eng.gpu.cmd();
+                    eng.encode_decode(&cb, &sp, true, false);
+                    if gpu_topk {
+                        eng.encode_topk_spans(&cb, &(0..n).collect::<Vec<_>>());
+                    }
+                    let te = t0.elapsed().as_secs_f64() * 1e3;
+                    cb.commit();
+                    wait_gate(&cb, "dbatch sample step", pf + q);
+                    let t1 = std::time::Instant::now();
+                    for (j, s) in samplers.iter_mut().enumerate() {
+                        let tok = if gpu_topk {
+                            let (bad, top) = eng.span_topk(j);
+                            s.sample_next_from_topk(&top, eng.n_vocab, bad, None, eng.softcap).unwrap().unwrap()
+                        } else {
+                            s.sample_next_with_ban_and_softcap(&eng.span_logits(j), None, eng.softcap).unwrap()
+                        };
+                        drawn[j] = tok;
+                    }
+                    if q > 0 {
+                        // step 0 warms the pipelines
+                        wall.push(t0.elapsed().as_secs_f64() * 1e3);
+                        gpu.push((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3);
+                        samp.push(t1.elapsed().as_secs_f64() * 1e3);
+                        enc.push(te);
+                    }
+                    if gpu_topk {
+                        // the CPU scan on the same logits, outside the timing (the recurrent state makes steps unrepeatable)
+                        for (j, r) in refs.iter_mut().enumerate() {
+                            differ += usize::from(r.sample_next_with_ban_and_softcap(&eng.span_logits(j), None, eng.softcap) != Ok(drawn[j]));
+                        }
+                    }
+                }
+                let med = |v: &mut Vec<f64>| {
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    v[v.len() / 2]
+                };
+                let mut dark: Vec<f64> = wall.iter().zip(&gpu).map(|(w, g)| w - g).collect();
+                // the top-k pass alone, in a command buffer of its own
+                let topk_gpu = if gpu_topk {
+                    let cb = eng.gpu.cmd();
+                    eng.encode_topk_spans(&cb, &(0..n).collect::<Vec<_>>());
+                    cb.commit();
+                    wait_gate(&cb, "dbatch topk only", pf);
+                    format!("{:.2}", (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
+                } else {
+                    "-".into()
+                };
+                let path = if gpu_topk { "gpu-topk" } else { "cpu-scan" };
+                let same = if !gpu_topk { String::new() } else if differ == 0 { format!("{} identical", n * (nd + 1)) } else { format!("{differ} DIFFER") };
+                println!(
+                    "{n:>5} {path:>8} {:>11.2} {:>11.2} {:>11.2} {:>11.2} {:>11.2} {topk_gpu:>11}  {same}",
+                    med(&mut wall),
+                    med(&mut gpu),
+                    med(&mut dark),
+                    med(&mut samp),
+                    med(&mut enc)
+                );
+            }
+            if differ > 0 {
+                eprintln!("dbatch sample: {n} lanes: {differ} tokens differ between the GPU top-k list and the CPU scan");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    // dev: INK_DB_CHUNK=4,8 times decode steps committed every N layers (encode_decode_chunked) against one command
+    // buffer; each setting decodes its own identically prefilled lanes and every logits row must match bit for bit
+    if let Ok(list) = std::env::var("INK_DB_CHUNK") {
+        let chunks: Vec<usize> = std::iter::once(0).chain(list.split(',').map(|v| v.parse().unwrap())).collect();
+        println!("{:>5} {:>6} {:>11} {:>11} {:>11}  logits", "lanes", "chunk", "wall ms", "gpu ms", "dark ms");
+        for &n in &counts {
+            eng.ensure_dbatch(n);
+            let sets: Vec<Vec<Lane>> = chunks.iter().map(|_| (0..n).map(prefilled).collect()).collect();
+            let omegas = vec![0.0f32; n];
+            let mut stats = vec![(Vec::new(), Vec::new()); chunks.len()];
+            let mut differ = 0usize;
+            for q in 0..=nd {
+                let mut want: Vec<u64> = Vec::new();
+                for (c, (&chunk, lanes)) in chunks.iter().zip(&sets).enumerate() {
+                    let sp: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: pf + q, t: 1 }).collect();
+                    let t0 = std::time::Instant::now();
+                    let cb = eng.gpu.cmd();
+                    eng.encode_decode_chunked(&cb, &sp, &omegas, chunk);
+                    cb.commit();
+                    wait_gate(&cb, "dbatch chunk step", pf + q);
+                    let early = eng.finish_decode_chunks().unwrap_or_else(|e| panic!("dbatch chunk: {e}"));
+                    let wall = t0.elapsed().as_secs_f64() * 1e3;
+                    let gpu = early + (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+                    if q > 0 {
+                        stats[c].0.push(wall);
+                        stats[c].1.push(gpu);
+                    }
+                    let got: Vec<u64> = (0..n).map(|j| fnv(&eng.span_logits(j))).collect();
+                    if c == 0 {
+                        want = got;
+                    } else {
+                        differ += got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                    }
+                }
+            }
+            let med = |v: &mut Vec<f64>| {
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[v.len() / 2]
+            };
+            for (c, (wall, gpu)) in stats.iter_mut().enumerate() {
+                let mut dark: Vec<f64> = wall.iter().zip(gpu.iter()).map(|(w, g)| w - g).collect();
+                let same = if c == 0 { String::new() } else if differ == 0 { "bit-identical".into() } else { format!("{differ} rows DIFFER") };
+                println!("{n:>5} {:>6} {:>11.2} {:>11.2} {:>11.2}  {same}", chunks[c], med(wall), med(gpu), med(&mut dark));
+            }
+            if differ > 0 {
+                eprintln!("dbatch chunk: {n} lanes: {differ} logits rows differ from the one-buffer step");
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -6258,6 +6852,12 @@ fn blockedinv(o: &Opts) {
 /// prefill; at each checkpoint (INK_CKPTS) one stream decodes on the decode path, then as many lanes as fit a budget of
 /// INK_LANE_GIB GiB (copies of the prefilled cache, each decoding its own tokens) decode together. Timing only.
 fn maxctx(o: &Opts) {
+    maxctx_run(o, false);
+}
+
+/// `inky maxctx`, and `inky prof` with INK_LANES set: `profile` adds a per-kernel-class breakdown of one warmed decode
+/// step of every rung that runs
+fn maxctx_run(o: &Opts, profile: bool) {
     use engine::Span;
     let steps: usize = std::env::var("INK_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
     assert!(steps >= 1, "INK_STEPS must be >= 1");
@@ -6439,17 +7039,15 @@ fn maxctx(o: &Opts) {
             let max_clones_fit = free_full_after_src / unshared_at_c;
             let adopt_bonus = usize::from(is_last_ckpt && shared_pct == 0);
             let fit_win = nw.saturating_sub(win_per_lane) / win_per_lane.max(1);
-            let max_fit_lanes = (max_clones_fit + adopt_bonus).min(fit_win).clamp(1, max_req_lanes);
+            let max_fit_lanes = (max_clones_fit + adopt_bonus).min(fit_win).min(engine::MAX_SPANS);
 
-            let rungs: Vec<usize> = if let Some(req) = &explicit_lanes {
-                let mut r: Vec<usize> = req.iter().copied().filter(|&n| n <= max_fit_lanes).collect();
-                if r.is_empty() {
-                    r.push(max_fit_lanes);
+            let plan = maxctx_lane_rungs(explicit_lanes.as_deref(), max_fit_lanes);
+            for r in &plan {
+                if let RungPlan::DoesNotFit { asked, max } = *r {
+                    println!("{c:>7} {pf_rate:>13.0} {tpf:>11.1} {one:>14.1} {}", does_not_fit_note(asked, max));
                 }
-                r
-            } else {
-                vec![max_fit_lanes.min(64)]
-            };
+            }
+            let rungs = RungPlan::runs(&plan);
 
             for (ri, &n) in rungs.iter().enumerate() {
                 let can_adopt_src = is_last_ckpt && ri + 1 == rungs.len() && n > max_clones_fit;
@@ -6497,6 +7095,9 @@ fn maxctx(o: &Opts) {
                     lt / one.max(1e-9),
                     gib(eng.gpu_mem().0)
                 );
+                if profile {
+                    prof_decode_step(&eng, &lanes, c, c + steps - 1);
+                }
                 for l in &lanes {
                     BlockedBenchHelper::release_lane(&eng, l);
                 }
@@ -6566,17 +7167,14 @@ fn maxctx(o: &Opts) {
         let one = steps as f64 / t1.elapsed().as_secs_f64();
         // lanes: as many as fit the budget at this context (or explicit INK_LANES rungs)
         let per = rs.kv_exact_bytes(c + steps + 1) as f64;
-        let fit = ((budget / per.max(1.0)) as usize).clamp(1, max_req_lanes);
-        let rungs: Vec<usize> = if let Some(req) = &explicit_lanes {
-            let mut r: Vec<usize> = req.iter().copied().filter(|&n| n <= fit).collect();
-            if r.is_empty() {
-                r.push(fit);
+        let fit = ((budget / per.max(1.0)) as usize).min(engine::MAX_SPANS);
+        let plan = maxctx_lane_rungs(explicit_lanes.as_deref(), fit);
+        for r in &plan {
+            if let RungPlan::DoesNotFit { asked, max } = *r {
+                println!("{c:>7} {pf_rate:>13.0} {tpf:>11.1} {one:>14.1} {}", does_not_fit_note(asked, max));
             }
-            r
-        } else {
-            vec![fit.min(64)]
-        };
-        for n in rungs {
+        }
+        for n in RungPlan::runs(&plan) {
             let lanes: Vec<Lane> = (0..n)
                 .map(|i| {
                     let l = Lane::new(&eng);
@@ -6610,6 +7208,9 @@ fn maxctx(o: &Opts) {
                 lt / one,
                 gib(eng.gpu_mem().0)
             );
+            if profile {
+                prof_decode_step(&eng, &lanes, c, c + steps - 1);
+            }
             drop(lanes);
         }
     }
@@ -6664,7 +7265,162 @@ fn debug(o: &Opts) {
     stats("l_out", &eng.arena(engine::Arena::vec(eng.last_out.get()), engine::E));
 }
 
+/// the kernel class `inky prof` reports a profiled encoder under: by kernel name, and for the shared GEMV/GEMM
+/// kernels by the engine class they were dispatched for. RMSNorms are fused into the mix, GEMV and ctrl kernels.
+fn prof_class(kernel: &str, tag: Option<u32>) -> &'static str {
+    let tag_name = tag.and_then(|t| engine::CLS_NAMES.get(t as usize).copied()).unwrap_or("");
+    let k = kernel;
+    if k.starts_with("k_score_full_sketch") || k.starts_with("k_build_full_sketch") || k.starts_with("k_update_full_sketch") {
+        "sparse scoring"
+    } else if k.starts_with("k_kvprep") {
+        "K/V prep"
+    } else if k.starts_with("k_attn") {
+        "attention"
+    } else if k.starts_with("k_argmax") || k.starts_with("k_gumbel") || k.starts_with("k_topk_cand") || k.starts_with("k_loopcd") {
+        "sampling"
+    } else if k.starts_with("k_moe_route") || k.starts_with("k_moe_topk_route") || k.starts_with("k_topk") {
+        "MoE route"
+    } else if k.starts_with("k_moe_comb") {
+        "MoE combine"
+    } else if k.starts_with("k_moe") {
+        "MoE experts"
+    } else if k.starts_with("k_postconv") || k.starts_with("k_state_") || k == "k_epi" {
+        "ShortConv"
+    } else if k.starts_with("k_mix") {
+        "mix + norm"
+    } else if k.starts_with("k_ctrl") {
+        "ctrl"
+    } else if k.starts_with("k_embed") {
+        "embed"
+    } else if k.starts_with("k_mv") || k.starts_with("k_gemm") || k == "k_tohalf" {
+        match tag_name {
+            "router" | "topk_route" => "MoE route",
+            "moe_gu" | "moe_down" => "MoE experts",
+            "lm_head" => "dense lm_head",
+            _ => "dense",
+        }
+    } else {
+        "other"
+    }
+}
+
+/// per-class GPU time of one profiled step: (class, ms, dispatches) sorted by time, the sum, and the unattributed rest
+fn prof_rollup(segs: &[(&'static str, f64, usize)], step_ms: f64) -> (Vec<(&'static str, f64, usize)>, f64, f64) {
+    let mut by: Vec<(&'static str, f64, usize)> = Vec::new();
+    for &(c, ms, d) in segs {
+        match by.iter_mut().find(|x| x.0 == c) {
+            Some(x) => {
+                x.1 += ms;
+                x.2 += d;
+            }
+            None => by.push((c, ms, d)),
+        }
+    }
+    by.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let sum: f64 = by.iter().map(|x| x.1).sum();
+    (by, sum, step_ms - sum)
+}
+
+/// one batched decode step of `lanes` at `pos`, per kernel class: the plain step's GPU time, then the same step with
+/// the dispatch profiler armed (one timed encoder per run of same-kernel dispatches). The classes sum to the profiled
+/// step's encoder time; what is left of its GPU time is the encoder transitions. Re-running `pos` rewrites that
+/// position's K/V with the same values.
+fn prof_decode_step(eng: &Engine, lanes: &[Lane], ctx: usize, pos: usize) {
+    use engine::Span;
+    let spans: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: pos, t: 1 }).collect();
+    let run = |profile: bool| -> (f64, Vec<metal::ProfSeg>, f64) {
+        if profile {
+            metal::prof_arm(&eng.gpu.dev, 1 << 16).unwrap_or_else(|e| cli_error(e));
+        }
+        let (mut c0, mut g0, mut c1, mut g1) = (0u64, 0u64, 0u64, 0u64);
+        unsafe { eng.gpu.dev.sampleTimestamps_gpuTimestamp(std::ptr::NonNull::from(&mut c0), std::ptr::NonNull::from(&mut g0)) };
+        let t0 = std::time::Instant::now();
+        let cb = eng.gpu.cmd();
+        eng.encode_decode(&cb, &spans, true, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let ns = t0.elapsed().as_nanos() as f64;
+        unsafe { eng.gpu.dev.sampleTimestamps_gpuTimestamp(std::ptr::NonNull::from(&mut c1), std::ptr::NonNull::from(&mut g1)) };
+        let segs = if profile { metal::prof_take() } else { Vec::new() };
+        let ns_per_tick = ns / (g1.saturating_sub(g0)).max(1) as f64;
+        ((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3, segs, ns_per_tick)
+    };
+    run(false);
+    let med = |mut v: Vec<f64>| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+    let plain = med((0..5).map(|_| run(false).0).collect());
+    run(true);
+    // the median of three profiled steps by GPU time
+    let mut prof: Vec<_> = (0..3).map(|_| run(true)).collect();
+    prof.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (step, segs, ns_per_tick) = prof.swap_remove(1);
+    let untimed = segs.iter().filter(|s| s.ticks.is_none() && s.dispatches > 0).count();
+    let rows: Vec<(&'static str, f64, usize)> = segs
+        .iter()
+        .filter(|s| s.dispatches > 0)
+        .map(|s| {
+            let ms = s.ticks.map(|(a, b)| (b - a) as f64 * ns_per_tick * 1e-6).unwrap_or(0.0);
+            (prof_class(&s.kernel, s.tag), ms, s.dispatches)
+        })
+        .collect();
+    let (by, sum, rest) = prof_rollup(&rows, step);
+    println!(
+        "profile: {} lanes at ctx {ctx} (decode position {pos}), kv={:?} sparse_topk={:?} anchors={}",
+        lanes.len(),
+        eng.kv_mode(),
+        eng.sparse_topk(),
+        eng.sparse_anchors()
+    );
+    println!(
+        "  plain step {plain:.3} ms GPU (median of 5); profiled step {step:.3} ms GPU in {} encoders (+{:.3} ms for the split), {:.4} ns/tick",
+        segs.len(),
+        step - plain,
+        ns_per_tick
+    );
+    println!("  {:>15} {:>9} {:>6} {:>10}", "class", "ms", "%", "dispatches");
+    for (c, ms, d) in &by {
+        println!("  {c:>15} {ms:>9.3} {:>5.1}% {d:>10}", ms / step * 100.0);
+    }
+    println!("  {:>15} {sum:>9.3} {:>5.1}%", "sum of classes", sum / step * 100.0);
+    println!(
+        "  {:>15} {rest:>9.3} {:>5.1}%  (profiled step minus the classes: encoder transitions)",
+        "unattributed",
+        rest / step * 100.0
+    );
+    if untimed > 0 {
+        println!("  WARNING: {untimed} encoders had no timestamp sample (counted as 0 ms; in unattributed)");
+    }
+    if std::env::var("INK_PROF_KERNELS").is_ok_and(|v| !v.is_empty() && v != "0") {
+        let mut per: Vec<(String, f64, usize)> = Vec::new();
+        for s in segs.iter().filter(|s| s.dispatches > 0) {
+            let key = match s.tag.and_then(|t| engine::CLS_NAMES.get(t as usize)) {
+                Some(t) => format!("{} [{t}]", s.kernel),
+                None => s.kernel.clone(),
+            };
+            let ms = s.ticks.map(|(a, b)| (b - a) as f64 * ns_per_tick * 1e-6).unwrap_or(0.0);
+            match per.iter_mut().find(|x| x.0 == key) {
+                Some(x) => {
+                    x.1 += ms;
+                    x.2 += s.dispatches;
+                }
+                None => per.push((key, ms, s.dispatches)),
+            }
+        }
+        per.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (k, ms, d) in per {
+            println!("    {k:>36} {ms:>9.3} ms {d:>6}");
+        }
+    }
+}
+
 fn prof(o: &Opts) {
+    if std::env::var_os("INK_LANES").is_some() {
+        // a batched decode step of INK_LANES disjoint lanes at each INK_CTXS context (maxctx's setup)
+        maxctx_run(o, true);
+        return;
+    }
     let eng = Engine::load(&o.model, o.ctx);
     let lane = Lane::new(&eng);
     let eng = eng.on(&lane);
@@ -7382,6 +8138,13 @@ fn main() {
             let eng = Engine::load(&o.model, 4096);
             let lane = Lane::new(&eng);
             let eng = eng.on(&lane);
+            if std::env::var("INK_KB_DEC").is_ok() {
+                for t in [1, 32, 64, 65, 96, 128] {
+                    let (gd, gm, h) = eng.kbench_dec(t);
+                    println!("dec t={t:>3}: dense {gd:6.1} GB/s, experts {gm:6.1} GB/s, outputs {h:016x}");
+                }
+                return;
+            }
             if std::env::var("INK_KB_Q4").is_ok() {
                 for (n, nr, nsg) in [
                     ("kb_dev_2_2", 2, 2),

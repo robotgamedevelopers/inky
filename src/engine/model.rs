@@ -242,10 +242,12 @@ impl PreparedModel {
             block_pool,
             blocked_slab,
             loopcd_omega: Cell::new(0.0),
+            early_cbs: RefCell::new(Vec::new()),
             guided_logit_rows: Cell::new(0),
             lg_weak: RefCell::new(None),
             no_grp_dec: Cell::new(std::env::var("INK_NO_GRP_DEC").is_ok_and(|v| !v.is_empty() && v != "0")),
             no_grp_moe: Cell::new(std::env::var("INK_NO_GRP_MOE").is_ok_and(|v| !v.is_empty() && v != "0")),
+            no_gemm_dec: Cell::new(std::env::var("INK_NO_GEMM_DEC").is_ok_and(|v| !v.is_empty() && v != "0")),
             full_attn_budget: Cell::new(match FULL_ATTN_BUDGET.load(std::sync::atomic::Ordering::Relaxed) {
                 0 => None,
                 b => Some(b),

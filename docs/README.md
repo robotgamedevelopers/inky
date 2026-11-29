@@ -4,9 +4,9 @@
 
 ## Target hardware and tuning
 
-**The target is the Apple M5 Max MacBook Pro with 128 GB of memory**: inky is tuned and measured on it. The next target is an M5 Ultra Mac Studio. inky needs an M5 or later (Metal 4 and the GPU neural accelerators).
+**The target is the Apple M5 Max MacBook Pro with 128 GB of memory**: inky is tuned and measured on it. The next target is an M5 Ultra Mac Studio. inky targets the M5 family specifically: its fast paths use the M5 GPU's neural accelerators (Metal 4), and the published performance numbers are measured on an M5 Max unless a table names another machine. Other Apple silicon Macs run inky on fallback kernels (CI and development use an M3 Ultra), but they are not tuned, benchmarked or supported targets.
 
-**The engine adds no further compression to the GGUF.** No quantization beyond the GGUF's own weights (for example, the published `Q4_K_M` weights), no 8-bit cache, no key pruning, no int8 activations. The speed comes from two things only: many lanes in one step, which turns many small operations into a few wide ones, and using everything the hardware offers.
+**The weights are used as the GGUF ships them.** No quantization beyond the GGUF's own (for example, the published `Q4_K_M` weights) and no int8 activations. The K/V cache is where inky compresses. By default `serve`, `chat` and `run` store keys and values in a 4-bit format (`--kv4`), and past 64K tokens of context each step reads only the most relevant full-attention blocks (`--sparse-topk`). Neither is exact. `--exact` turns both off and keeps a 16-bit cache. The speed comes from many lanes in one step, which turns many small operations into a few wide ones, from using everything the hardware offers, and from a cache small enough to hold many long contexts at once.
 
 **Give the GPU the memory.** macOS lets the GPU wire about 107.5 GiB of a 128 GB Mac by default. More memory is more lanes at long context, so raise the limit:
 
@@ -25,14 +25,14 @@ sudo inky tune-memory --undo    # remove it
 
 The value comes from this machine's tuning (`tunings/`; `m5-max-128gb` sets 118000).
 
-**Memory per lane.** A lane's cache is 160 MiB for the sliding-window layers plus 32 KiB per token of context for the full-attention layers. After the 17.5 GB of weights and a few GB of scratch, about 90 GiB is left for lanes:
+**Memory per lane.** With the default 4-bit cache, a lane's K/V is about 41 MiB for the sliding-window layers plus about 8.5 KiB per token of context for the full-attention layers (8.25 KiB of keys and values and 0.27 KiB of retrieval sketch). With `--exact` it is 160 MiB plus 32 KiB per token. After the 17.5 GB of weights and a few GB of scratch, about 90 GiB is left for lanes:
 
-| context | cache per lane | lanes in about 90 GiB |
-|---:|---:|---:|
-| 16K | 0.7 GiB | 64 or more |
-| 64K | 2.2 GiB | about 40 |
-| 262,080 | 8.2 GiB | about 10 |
-| 1M (capacity projection) | 32 GiB | 2 |
+| context | cache per lane (default) | cache per lane (`--exact`) | lanes in about 90 GiB (default) |
+|---:|---:|---:|---:|
+| 16K | 0.2 GiB | 0.7 GiB | 64 or more |
+| 64K | 0.6 GiB | 2.2 GiB | 64 or more |
+| 131,072 | 1.1 GiB | 4.2 GiB | 64 or more |
+| 262,080 | 2.2 GiB | 8.2 GiB | about 40 |
 
 The current GPU addressing limit is 262,080 tokens per lane. Context settings round up to a multiple of 64. Larger contexts, including 262,144 and 1 million tokens, require wider GPU cache offsets.
 
@@ -40,7 +40,7 @@ The current GPU addressing limit is 262,080 tokens per lane. Context settings ro
 
 ## Serving: inky as a provider
 
-Run `inky serve` on an Apple Silicon Mac with Metal 4 and an Inkling 2 Mini GGUF. Claude Code 2.1.330 uses the Anthropic Messages API through the nova-sprint v2.0.58 worker key proxy. OpenAI clients can use Chat Completions on the same server. Both APIs share the inference lanes and prompt cache.
+Run `inky serve` on an Apple M5 Mac and an Inkling 2 Mini GGUF. Claude Code 2.1.330 uses the Anthropic Messages API through the nova-sprint v2.0.58 worker key proxy. OpenAI clients can use Chat Completions on the same server. Both APIs share the inference lanes and prompt cache.
 
 ### Build and choose a tuning
 
@@ -78,17 +78,27 @@ INKY_SERVE_KEY="$YOUR_SECRET" \
 | `--bind ADDR` | `127.0.0.1:8090` | Loopback or private-network listen address (`127.0.0.0/8`, `::1`, RFC 1918, RFC 6598, RFC 4193). |
 | `--key-env NAME` (`--api-key-env NAME`) | unset | Reads a nonempty key from the named environment variable. Accepts Bearer authorization or `x-api-key`. |
 | `--allow-unauthenticated-non-loopback` | off | Explicitly allows a private non-loopback listen address without a key. |
-| `--lanes N` | Machine tuning (32 on M5 Pro 64 GB, otherwise 64) | Concurrent requests, subject to the memory budget |
-| `-c CTX` | 65536 | Context per lane, rounded up to a multiple of 64 tokens, with a maximum of 262,080 |
+| `--lanes N` | Machine tuning (32 on M5 Pro 64 GB, 128 on M3 Ultra 512 GB, otherwise 64) | Concurrent requests, subject to the memory budget and at most the prefill chunk |
+| `-c CTX` | 131072 on Macs with 32 GiB or more, otherwise 32768 | Context per lane, rounded up to a multiple of 64 tokens, with a maximum of 262,080 |
 | `--queue N` | 64 | Waiting requests beyond the active lanes. A full queue returns HTTP 429 with `Retry-After: 5`. |
-| `--effort E` | `medium` | Default model thinking effort |
+| `--effort E` | `low` | Default model thinking effort |
 | `--loopcd OMEGA` | `0` (disabled) | Default adaptive `LoopCD-Logits` contrast weight $\omega_{\max} \in [0, 4]$; overridable per request via JSON `loopcd_omega` |
 | `--isolate-cache` | off | Give every request a distinct cache namespace (disables cross-request prefix reuse and cache-timing/count inference) |
 | `--hide-cached-tokens` | off | Report `0` cached prompt tokens in HTTP usage fields while keeping internal server prefix reuse |
-| `--kv8` | off | 8-bit K/V cache: doubles paged `BlockPool` capacity and halves KV read bandwidth (NOT exact; default is fp16) |
+| `--kv4` | on | 4-bit K/V cache, the default: about 3.9 times the paged `BlockPool` capacity of the 16-bit cache (not exact) |
+| `--kv8` | off | 8-bit K/V cache in place of the 4-bit one: twice the capacity of the 16-bit cache (not exact) |
+| `--fp16` | off | 16-bit K/V cache in place of the 4-bit one |
+| `--exact` | off | Exact mode: 16-bit K/V cache, and no `--sparse-topk` or `--kv-stitch` |
+| `--sparse-topk N` | 128, past 64K tokens of context | Each step reads the `N` most relevant 64-token full-attention blocks instead of all of them. `--no-sparse-topk` turns it off. `--sparse-anchors N` (16) pins that many prefix blocks; `--sparse-min-ctx N` (65536) sets where it starts. |
+| `--full-attn-budget N` | off | Keep 64 sink tokens and the `N - 64` most recent keys on full-attention passes (`N` at least 128) |
+| `--kv-stitch` | on | Reuse K/V for a span of tokens that appears at a different position in a later request. `--no-kv-stitch` turns it off. |
+| `--ikv-dir DIR` | unset | Mount pre-compiled `.ikv` K/V cartridges from `DIR` at startup. Requires `--ikv-key-env NAME`, an environment variable holding an HMAC-SHA256 key of at least 32 bytes. |
+| `--thinking-budget N` | 0 (unlimited) | Hard cap on thinking tokens per reply |
+| `--dspark PATH` | unset | DSpark drafter GGUF for speculative decoding; `--draft-k N` (3) sets draft tokens per verify step, 1 to 4 |
+| `--no-mpp` | off | Use the Metal 3 kernels instead of the Metal 4 tensor kernels |
 | `--spill-dir DIR` | unset | Optional NVMe SSD spill directory for LRU-evicted `ServeBlockCache` checkpoints (`--max-spill-bytes` caps disk usage) |
 | `--record-dir DIR` | unset | Optional private (`0700`) JSONL card-turn recording directory (`--record-max-bytes` caps per-file rotation) |
-| `-n MAX` | 16384 | Positive default reply budget for Chat Completions. Messages requires `max_tokens` in the request. |
+| `-n MAX` | 16384, or half of `-c` when `-c` is 16384 or less | Positive default reply budget for Chat Completions. Messages requires `max_tokens` in the request. |
 
 An unkeyed server binds only to loopback by default. A private non-loopback address requires `--key-env` or `--allow-unauthenticated-non-loopback`; public routable bind addresses are refused. If you pass `--key-env`, startup requires a usable key in the named variable.
 
@@ -98,7 +108,7 @@ Cache lookups and singleflight coalescing are scoped by `(credential, X-Inky-Nam
 
 `GET /health` is available without a key. `GET /v1/models` lists `inkling-2-mini` and `inky/inkling-2-mini`. `POST /v1/messages` supports streaming, thinking effort mapping, and tool turns, and `POST /v1/messages/count_tokens` counts the rendered input without generating a reply. OpenAI-compatible clients can use `POST /v1/chat/completions` with `http://127.0.0.1:8096/v1` as their base URL, `stream_options.include_usage: true`, model `inkling-2-mini` or `inky/inkling-2-mini`, and the server key. On a cache hit, Messages reports reused prompt tokens in `cache_read_input_tokens` and Chat Completions reports them in `usage.prompt_tokens_details.cached_tokens`.
 
-Both generation endpoints support automatic tool selection. Omit `tool_choice` or use `"auto"` for Chat Completions and `{"type":"auto"}` for Messages. When `tools` are supplied on a request, generated tool-call JSON bodies (`<|content_invoke_tool_json|>` through `<|end_message|>`) are constrained token-by-token by a byte-level RFC 8259 pushdown grammar (including declared parameter `required` keys and basic `properties` types) while ordinary text and thinking stay on GPU Gumbel sampling. Requests that disable or force tools, disable parallel tool use, or supply custom stop strings (`stop` or `stop_sequences`) receive HTTP 400 before generation starts.
+Both generation endpoints support automatic tool selection. Omit `tool_choice` or use `"auto"` for Chat Completions and `{"type":"auto"}` for Messages. When `tools` are supplied on a request, generated tool-call JSON bodies (`<|content_invoke_tool_json|>` through `<|end_message|>`) are constrained token-by-token by a byte-level RFC 8259 pushdown grammar (including declared parameter `required` keys and basic `properties` types) while ordinary text and thinking are sampled as the request's `temperature`, `top_k` and `top_p` ask. Requests that disable or force tools, disable parallel tool use, or supply custom stop strings (`stop` or `stop_sequences`) receive HTTP 400 before generation starts.
 
 Each completed request logs its queue wait (`queue_ms`), prefill time (`prefill_ms`), decode time (`decode_ms`), and occupied lanes at admission (`lanes_busy_start`), records them in `--record-dir` JSONL entries, and exposes them on non-streaming responses via `X-Inky-Queue-Ms`, `X-Inky-Prefill-Ms`, and `X-Inky-Decode-Ms`. Once a minute, including idle periods, the server logs a time-weighted utilization summary (`lanes_busy_avg`, `input_tok_s`, `output_tok_s`, `queue_depth`).
 
@@ -134,7 +144,7 @@ ANTHROPIC_API_KEY="$INKY_SERVE_KEY" \
 - **HTTP 429 or memory pressure.** For sustained 429s, lower the worker load or add lanes if memory permits. For memory pressure, reduce lanes or context and check the inky-mode line in the startup log.
 
 A from-scratch inference engine for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active MoE)
-on Apple Silicon: Rust host + hand-fused Metal kernels, reading the LM Studio GGUF directly (zero-copy mmap).
+on Apple M5 Macs: Rust host + hand-fused Metal kernels, reading the LM Studio GGUF directly (zero-copy mmap).
 
 ## Results (Apple M5 Pro, 48 GB, `Inkling-2-Mini-Q4_K_M.gguf`, greedy)
 
@@ -345,6 +355,10 @@ tools/ref_logits.cpp  llama.cpp reference-logit dumper (validation oracle)
 ```
 
 `inky prof -n POS` / `inky prof_pf -f prompt.txt` attribute GPU time per kernel class (skip-mask method);
+`INK_LANES=32 INK_CTXS=262000 inky prof --kv4 --sparse-topk 128 --sparse-anchors 16 --ref long.tokens` profiles a
+batched decode step of 32 disjoint lanes in `inky maxctx`'s setup with GPU timestamps, one timed encoder per run of
+same-kernel dispatches: every kernel class, summing to the profiled step's GPU time less the encoder transitions it
+reports as unattributed (`INK_PROF_KERNELS=1` adds the per-kernel rows);
 `inky kmoepf -f prompt.txt` times the MoE GEMMs alone on the prompt's real routing, `inky ksg` the tile kernel vs
 threadgroup size and fill, `inky kpeak` / `kmode` the tensor units' ceiling and precision modes, `inky kvdump` dumps the K/V payload, `inky kvscreen` measures how
 concentrated full attention is over its keys, and `INK_KVQ=kbits,vbits inky check` simulates a coarser cache.

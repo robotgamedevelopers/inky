@@ -146,6 +146,72 @@ impl Counters {
     }
 }
 
+/// Decode-step phase profile (`INK_SERVE_PROF=<steps>`, timing only): every `<steps>` decode steps of the same
+/// lane count, print each phase's median milliseconds to stderr. Off (no clock reads) when unset.
+pub(super) struct StepProf {
+    every: usize,
+    lanes: usize,
+    last_start: Option<Instant>,
+    rows: Vec<[f64; StepProf::N]>,
+}
+
+impl StepProf {
+    pub(super) const N: usize = 10;
+    const NAMES: [&'static str; StepProf::N] =
+        ["cycle", "pre", "encode", "overlap", "wait", "post", "sample", "gpu", "dark", "disp"];
+
+    pub(super) fn from_env() -> StepProf {
+        let every = std::env::var("INK_SERVE_PROF").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        StepProf { every, lanes: 0, last_start: None, rows: Vec::new() }
+    }
+
+    pub(super) fn on(&self) -> bool {
+        self.every > 0
+    }
+
+    pub(super) fn now(&self) -> Option<Instant> {
+        self.on().then(Instant::now)
+    }
+
+    /// One decode step: `t` holds the instants before pre-work, encode, commit, wait, post-work, sampling and after.
+    pub(super) fn record(&mut self, lanes: usize, t: [Option<Instant>; 7], gpu_ms: f64, dispatches: u64) {
+        let Some(t) = t.into_iter().collect::<Option<Vec<Instant>>>() else { return };
+        if lanes != self.lanes {
+            self.rows.clear();
+            self.lanes = lanes;
+            self.last_start = None;
+        }
+        let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f64() * 1e3;
+        let cycle = self.last_start.map_or(f64::NAN, |s| ms(s, t[0]));
+        self.last_start = Some(t[0]);
+        let wall = ms(t[0], t[6]);
+        self.rows.push([
+            cycle,
+            ms(t[0], t[1]),
+            ms(t[1], t[2]),
+            ms(t[2], t[3]),
+            ms(t[3], t[4]),
+            ms(t[4], t[5]),
+            ms(t[5], t[6]),
+            gpu_ms,
+            wall - gpu_ms,
+            dispatches as f64,
+        ]);
+        if self.rows.len() >= self.every {
+            let mut line = format!("[serve prof] lanes={lanes} steps={}", self.rows.len());
+            for (k, name) in StepProf::NAMES.iter().enumerate() {
+                let mut v: Vec<f64> = self.rows.iter().map(|r| r[k]).filter(|x| x.is_finite()).collect();
+                v.sort_by(|a, b| a.total_cmp(b));
+                if let Some(m) = v.get(v.len() / 2) {
+                    line += &format!(" {name}={m:.2}");
+                }
+            }
+            eprintln!("{line}");
+            self.rows.clear();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

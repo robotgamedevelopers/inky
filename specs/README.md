@@ -210,9 +210,29 @@ source mutations required to produce TLC counterexamples.
 ## Serve scheduler traces (`ServeStepTrace`)
 
 `scripts/check-serve-step-traces.sh` replays decisions taken by `ServeStepPlanner` against
-`specs/ServeStepTrace.tla` across 33 deterministic workloads (and can replay recorded JSONL
+`specs/ServeStepTrace.tla` across 34 deterministic workloads (share 0, 35, 60 and 100, plus an arrivals
+workload with `W + 2` lanes that needs the reserve at `W - 1`; each frame is a plan or a
+step-time charge, and the share credit is chained across frames) (and can replay recorded JSONL
 from `serve::scheduler_trace::dump` or Metal serving runs via `--replay`), pinning source
-mutations to TLC counterexamples.
+mutations to TLC counterexamples (`never-preempt`, `frozen-age`, `late-reserve`, `stale-age`,
+`ignore-credit`, `unclamped-time`).
+
+## Serve step bypass bound (`ServeStepBypass`)
+
+`specs/ServeStepBypass.tla` models `ServeStepPlanner::plan_and_begin_step` with its counter
+arithmetic as written, against an independent `ghost` that counts consecutive missed services
+of every runnable lane (capped at `W + 1`). The share credit, arrivals, finishes and
+backpressure are arbitrary; `Budget` is the step's token budget, each served lane taking one.
+With `Budget = N` (serve refuses more lanes than its prefill chunk) `BypassBound` (ghost `<= W`),
+`CounterCovers` and `CounterBound` hold at `W = 1` (3 lanes), `W = 2` (3 and 4 lanes, share and
+tick policy) and `W = 3` (4 lanes). `BypassSmallBudget` (`N = 3, W = 1, Budget = 1`) and
+`BypassSmallBudgetW2` (`N = 4, W = 2, Budget = 2`) run the fixed rule below that and fail.
+Reversed witnesses, each failing `BypassBound`: `BypassOldRuleW1` and `BypassOldRule` (15d7e83
+at `W = 1` and `W = 2` with `W + 2` lanes, Stella Codex's counterexamples),
+`BypassOldRuleBackpressure` (15d7e83, a held decoder returns at `W`), `BypassNoReserve` and
+`BypassNoReserveW1` (the exact counter without the reserve at `W - 1`), `BypassStaleAge`
+(no cap at `W - 1` for a lane that sits out), `BypassNeverPreempt` (starves prefill) and
+`BypassShareOverCeiling` (starves decode). Run by `specs/run_tlc.zsh`.
 
 ```sh
 INKY_SCHED_TRACE_SEED=1 INKY_SCHED_TRACE_OUT=/tmp/serve-seed-1.jsonl \
@@ -223,7 +243,7 @@ bash scripts/check-serve-step-traces.sh --replay /tmp/serve-seed-1.jsonl
 ## `CacheScheduler`, trace checkers, and the HTTP 429 rule
 
 See [CACHE_SCHEDULER.md](CACHE_SCHEDULER.md) for the full `CacheScheduler.tla` model
-(`11` positive configs and `19` reversed witnesses in `specs/run_cache_scheduler.sh`).
+(`13` positive configs and `22` reversed witnesses in `specs/run_cache_scheduler.sh`).
 
 - **HTTP 429 capacity refusal vs 60-second queue-wait timeout**:
   1. *Capacity / queue-limit refusal*: `CacheScheduler.tla` models atomic arrival refusal

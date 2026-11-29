@@ -1,5 +1,8 @@
 # Layer 6: Candidate Machine Measurements, Replay Sweep & Default Knee
 
+For causal replay of tool-return timestamps and branching trajectories, see [Linked replay](LINKED-REPLAY.md).
+
+
 Measured on **2026-11-24** and **2026-11-25** against `Inkling-2-Mini-Q4_K_M.gguf` (`16.3 GiB` mapped, `73.2 MiB` params) on both candidate Apple Silicon hosts, covering both the synthetic scripted multi-turn benchmark fixture [`tests/replay/recorded_cards.jsonl`](../tests/replay/recorded_cards.jsonl) (§§2–5) and an authorized 2-day production capture of **`1,242` real fleet turns across `1,239` cards** replayed via [`tools/replay`](../tools/replay) on **Apple M5 Max (128 GB)** (§6).
 
 ## 1. Candidate Machine Measurements
@@ -181,4 +184,4 @@ Human-readable summary (`GiB` & seconds):
    - **Clean Rollover Above `64` Lanes**: Stepping past `64` lanes to `80` (`2,100.5 cards/hr`, `-12.2%`, `p95 TTFT = 119.1 s`) and `96` (`1,497.1 cards/hr`, `-37.4%`, `p95 TTFT = 201.8 s`) reduces card throughput while doubling tail TTFT, though all `96` 64K `--kv8` lanes still run with `0` errors and `8.21 GiB` OS headroom.
    - **Prefix Cache Warming Dynamics**: Replaying `cards[0..K]` across consecutive rungs on one live `inky serve` process progressively warms Layer 3 shared-prefix KV checkpoints (matching production multi-worker sprints sharing system/tool schemas and repository context), driving the step-ups at `32` (`1,741.8 cards/hr`) and `64` (`2,392.8 cards/hr`) before scheduler/bandwidth saturation dominates at `80–96` lanes.
 
-The fleet wrapper [`scripts/inky-fleet-serve.sh`](../scripts/inky-fleet-serve.sh) passes `--kv8` (`INKY_KV8=1`, `INKY_KV8=0` for exact FP16), `--lanes 64` (`INKY_LANES=32` on M5 Pro 64 GB), `--queue 128`, and `--effort low` by default; for full 64K working-context autonomous sprints on M5 Max 128 GB, set `INKY_CTX=65536 INKY_MAX_TOKENS=4096`.
+The fleet wrapper [`scripts/inky-fleet-serve.sh`](../scripts/inky-fleet-serve.sh) passes `--kv4` (`INKY_KV4=1`; `INKY_KV8=1` for the 8-bit cache, `INKY_EXACT=1` for exact FP16), `--lanes 64` (`INKY_LANES=32` on M5 Pro 64 GB), `--queue 128`, and `--effort low` by default; for full 64K working-context autonomous sprints on M5 Max 128 GB, set `INKY_CTX=65536 INKY_MAX_TOKENS=4096`.

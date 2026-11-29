@@ -289,6 +289,23 @@ check SpanPins512 SpanPins
 check SpanPins17 SpanPins Covered
 check SpanPinsOverBound SpanPins BoundHolds
 check SpanPinsMax24 SpanPins MaximumIs25
+# Serve step planner bypass bound (src/scheduler.rs ServeStepPlanner): independent ghost, exact counter.
+check ServeStepBypassW1 ServeStepBypass
+check ServeStepBypassW1Ticks ServeStepBypass
+check ServeStepBypass3 ServeStepBypass
+check ServeStepBypass4 ServeStepBypass
+check ServeStepBypassTicks ServeStepBypass
+check ServeStepBypassW3 ServeStepBypass
+check BypassOldRuleW1 ServeStepBypass BypassBound
+check BypassOldRule ServeStepBypass BypassBound
+check BypassOldRuleBackpressure ServeStepBypass BypassBound
+check BypassNoReserveW1 ServeStepBypass BypassBound
+check BypassNoReserve ServeStepBypass BypassBound
+check BypassStaleAge ServeStepBypass BypassBound
+check BypassNeverPreempt ServeStepBypass BypassBound
+check BypassShareOverCeiling ServeStepBypass BypassBound
+check BypassSmallBudget ServeStepBypass BypassBound
+check BypassSmallBudgetW2 ServeStepBypass BypassBound
 check GroupedLayout3 GroupedLayout
 check GroupedLayout4 GroupedLayout
 check LocalMatch GroupedLayout VisitedKeys
@@ -305,6 +322,8 @@ check SplitArena4 SplitArena
 check SplitArena6 SplitArena
 check SplitEdgeDropped SplitArena CombineReadsOwn
 check SplitRowsUnbounded SplitArena WritesInArena
+check SplitPrefillDecodePart SplitArena DecodeLogitsIntact
+check SplitPrefillUnfloored SplitArena RowsPositive initial
 check StartTails2 StartTails
 check LaneStaleGen StartTails LaneCovered
 check UnheldWindow StartTails StartRetained
@@ -358,6 +377,12 @@ check KvStitchShortHeal KvStitch HealingWindowCovered
 check KvStitchShortLeftHeal KvStitch HealingWindowCovered
 check KvStitchContaminate KvStitch ExactCacheUncontaminated
 check KvStitchNoQuarantine KvStitch QuarantinedIkvDisabled
+check ChunkedCommit ChunkedCommit
+check ChunkedCommit2 ChunkedCommit
+check ChunkedCommitLastOnly ChunkedCommit OkImpliesAllDone
+check ChunkedCommitEarlyTail ChunkedCommit SampleAfterChunks
+check ChunkedCommitNoDrain ChunkedCommit DrainedBeforeEncode
+check ChunkedCommitLateWrite ChunkedCommit NoWriteRace
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then

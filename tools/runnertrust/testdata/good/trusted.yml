@@ -1,0 +1,21 @@
+# A workflow runnertrust must accept: self-hosted jobs reachable only from schedule, workflow_dispatch and push to
+# main, and nothing else.
+name: nightly
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore: ['docs/**']
+jobs:
+  guard:
+    runs-on: [self-hosted, Linux, X64, fleet, tlc]
+    steps:
+      - run: test "$REPO" = robotgamedevelopers/inky
+  m5-full:
+    needs: guard
+    runs-on: [self-hosted, macOS, ARM64, m5]
+    steps:
+      - run: tests/ci.sh full
