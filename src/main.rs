@@ -1130,6 +1130,24 @@ mod cli_tests {
         assert_eq!(cli(&[]).unwrap().0, "help");
         assert_eq!(cli(&["--help"]).unwrap().0, "help");
         assert_eq!(cli(&["crosspath", "--ref", "ref/long.tokens"]).unwrap().0, "crosspath");
+        let (cp_cmd, cp_o) = cli(&[
+            "crosspath",
+            "--kv4",
+            "--sparse-topk",
+            "128",
+            "--sparse-anchors",
+            "16",
+            "--sparse-min-ctx",
+            "65536",
+            "--ref",
+            "ref/long.tokens",
+        ])
+        .unwrap();
+        assert_eq!(cp_cmd, "crosspath");
+        assert!(cp_o.kv4 && !cp_o.kv8);
+        assert_eq!(cp_o.sparse_topk, Some(128));
+        assert_eq!(cp_o.sparse_anchors, 16);
+        assert_eq!(cp_o.sparse_min_ctx, 65_536);
 
         // Context headroom check refuses prompts >= ctx cleanly
         assert!(check_prompt_fits_ctx(0, 64).is_err());
@@ -2801,6 +2819,20 @@ fn crosspath(o: &Opts) {
     let sabotage = std::env::var_os("INK_CROSSPATH_SABOTAGE").is_some();
 
     let eng = Engine::load(&o.model, o.ctx);
+    if o.full_attn_budget.is_some() {
+        eng.set_full_attn_budget(o.full_attn_budget);
+    }
+    if o.sparse_topk.is_some() {
+        eng.set_sparse_topk(o.sparse_topk);
+        eng.set_sparse_anchors(o.sparse_anchors);
+        eng.set_sparse_min_ctx(o.sparse_min_ctx);
+    }
+    let gate_ceiling = eng.decode_kv_exact_ceiling();
+    eprintln!(
+        "[crosspath] arith_knobs={:?} decode_exact_ceiling={gate_ceiling} all_ends_in_gate={}",
+        eng.arith_knobs(),
+        ends.iter().all(|&end| eng.decode_kv_matches_prefill_at(end - 1))
+    );
     eng.ensure_batch(eng.chunk);
     eng.ensure_dbatch(2);
     assert!(CROSSPATH_SPAN <= eng.chunk, "a crosspath span must fit one prefill chunk");

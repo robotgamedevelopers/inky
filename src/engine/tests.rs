@@ -5325,3 +5325,124 @@ fn kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5() {
         assert_eq!(h_spill, hash_1k, "SSD-restored KV4 --sparse-topk 4 must match pre-spill FP32 logits bit-for-bit");
     }
 }
+
+
+#[test]
+fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
+    // Base FP16 and KV4 crosspath configs match unconditionally.
+    assert!(ArithKnobs::CROSSPATH.base_matches_crosspath());
+    assert!(ArithKnobs::CROSSPATH.matches_crosspath());
+    assert_eq!(ArithKnobs::CROSSPATH.decode_exact_ceiling(), None);
+    assert!(ArithKnobs::CROSSPATH.matches_crosspath_at(0));
+    assert!(ArithKnobs::CROSSPATH.matches_crosspath_at(262_143));
+
+    assert!(ArithKnobs::CROSSPATH_KV4.base_matches_crosspath());
+    assert!(ArithKnobs::CROSSPATH_KV4.matches_crosspath());
+    assert_eq!(ArithKnobs::CROSSPATH_KV4.decode_exact_ceiling(), None);
+    assert!(ArithKnobs::CROSSPATH_KV4.matches_crosspath_at(262_143));
+
+    // v2.0.0 default serve config: KV4 + sparse-topk 128 + anchors 16 + min-ctx 65536.
+    // Exact below 65,536 (dense passthrough), off at 65,536+ (k_attn_sparse_dec active).
+    let v2_default = ArithKnobs {
+        sparse_topk: Some(128),
+        sparse_anchors: 16,
+        sparse_min_ctx: SPARSE_DEFAULT_MIN_CTX,
+        ..ArithKnobs::CROSSPATH_KV4
+    };
+    assert!(v2_default.base_matches_crosspath());
+    assert!(!v2_default.matches_crosspath());
+    assert_eq!(v2_default.decode_exact_ceiling(), Some(65_536));
+    assert!(v2_default.matches_crosspath_at(0));
+    assert!(v2_default.matches_crosspath_at(65_535));
+    assert!(!v2_default.matches_crosspath_at(65_536));
+    assert!(!v2_default.matches_crosspath_at(131_072));
+
+    // Immediate sparse (--sparse-min-ctx 0): ceiling equals (anchors + SPARSE_RECENT_BLOCKS + topk) * 64.
+    let sparse_imm = ArithKnobs {
+        sparse_topk: Some(2),
+        sparse_anchors: 2,
+        sparse_min_ctx: 0,
+        ..ArithKnobs::CROSSPATH_KV4
+    };
+    let imm_ceil = (2 + SPARSE_RECENT_BLOCKS + 2) * crate::blocks::BLOCK;
+    assert_eq!(imm_ceil, 1_280);
+    assert_eq!(sparse_imm.decode_exact_ceiling(), Some(imm_ceil));
+    assert!(sparse_imm.matches_crosspath_at(imm_ceil - 1));
+    assert!(!sparse_imm.matches_crosspath_at(imm_ceil));
+
+    // Every uncovered knob turns the gate off completely (ceiling == Some(0)).
+    let rejects: [(&str, ArithKnobs); 12] = [
+        ("no_mpp", ArithKnobs { use_mpp: false, ..ArithKnobs::CROSSPATH }),
+        ("no_tensor", ArithKnobs { tensor: false, ..ArithKnobs::CROSSPATH }),
+        ("no_hgemm", ArithKnobs { hgemm: false, ..ArithKnobs::CROSSPATH }),
+        ("no_sep_comb", ArithKnobs { sep_comb: false, ..ArithKnobs::CROSSPATH }),
+        ("sep_topk", ArithKnobs { sep_topk: true, ..ArithKnobs::CROSSPATH }),
+        ("no_tail", ArithKnobs { tail: false, ..ArithKnobs::CROSSPATH }),
+        ("kv8", ArithKnobs { kv8: true, ..ArithKnobs::CROSSPATH }),
+        ("kv4_and_kv8", ArithKnobs { kv4: true, kv8: true, ..ArithKnobs::CROSSPATH }),
+        ("pruned", ArithKnobs { pruned: true, ..ArithKnobs::CROSSPATH_KV4 }),
+        ("no_grp_dec", ArithKnobs { no_grp_dec: true, ..ArithKnobs::CROSSPATH_KV4 }),
+        ("no_grp_moe", ArithKnobs { no_grp_moe: true, ..ArithKnobs::CROSSPATH_KV4 }),
+        ("env_override", ArithKnobs { env_override: true, ..ArithKnobs::CROSSPATH_KV4 }),
+    ];
+    for (name, knobs) in rejects {
+        assert!(!knobs.base_matches_crosspath(), "{name} must not match crosspath");
+        assert_eq!(knobs.decode_exact_ceiling(), Some(0), "{name} ceiling must be 0");
+        assert!(!knobs.matches_crosspath_at(0), "{name} must reject pos 0");
+        assert!(!knobs.matches_crosspath(), "{name} must not match unconditionally");
+    }
+
+    // ARITH_ENV catches every step/load dev override including INK_NO_KV4_DC.
+    assert!(!arith_env_override(|_| false));
+    for var in ARITH_ENV {
+        assert!(arith_env_override(|name| name == var), "{var} must trigger arith_env_override");
+    }
+    assert!(ARITH_ENV.contains(&"INK_NO_KV4_DC"));
+}
+
+#[test]
+fn arith_knobs_sparse_ceiling_matches_sparse_decode_plan_passthrough_exactly() {
+    for kv4 in [false, true] {
+        for topk in [2usize, 8, 128] {
+            for anchors in [0usize, 4, 16] {
+                for min_ctx in [0usize, 512, 4_096, 65_536] {
+                    let knobs = ArithKnobs {
+                        kv4,
+                        sparse_topk: Some(topk),
+                        sparse_anchors: anchors,
+                        sparse_min_ctx: min_ctx,
+                        ..ArithKnobs::CROSSPATH
+                    };
+                    let ceiling = knobs.decode_exact_ceiling().expect("sparse_topk sets finite ceiling");
+                    let probe_positions = [
+                        0,
+                        1,
+                        63,
+                        64,
+                        511,
+                        512,
+                        ceiling.saturating_sub(64),
+                        ceiling.saturating_sub(1),
+                        ceiling,
+                        ceiling + 1,
+                        ceiling + 64,
+                    ];
+                    for pos in probe_positions {
+                        let plan = sparse_full_decode_plan_with_min_ctx(
+                            pos,
+                            262_144,
+                            Some(topk),
+                            anchors,
+                            min_ctx,
+                        );
+                        assert_eq!(
+                            knobs.matches_crosspath_at(pos),
+                            plan.passthrough,
+                            "ceiling mismatch for kv4={kv4} topk={topk} anchors={anchors} min_ctx={min_ctx} pos={pos} (ceiling={ceiling})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

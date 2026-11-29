@@ -3473,6 +3473,52 @@ impl Engine {
     pub fn full_attn_budget(&self) -> Option<usize> {
         self.full_attn_budget.get()
     }
+    /// Snapshot of every engine setting that governs decode-vs-prefill arithmetic parity.
+    pub fn arith_knobs(&self) -> ArithKnobs {
+        ArithKnobs {
+            use_mpp: self.use_mpp,
+            tensor: self.tensor,
+            hgemm: self.hgemm,
+            sep_comb: self.sep_comb,
+            sep_topk: self.sep_topk,
+            tail: self.tail.get(),
+            kv4: self.kv4,
+            kv8: self.kv8,
+            pruned: self.full_attn_budget().is_some(),
+            sparse_topk: self.sparse_topk(),
+            sparse_anchors: self.sparse_anchors(),
+            sparse_min_ctx: self.sparse_min_ctx(),
+            no_grp_dec: self.no_grp_dec.get(),
+            no_grp_moe: self.no_grp_moe.get(),
+            env_override: arith_env_override(|name| std::env::var_os(name).is_some()),
+        }
+    }
+    /// Exclusive upper bound on decode position `pos` where a decode step writes the exact same K/V
+    /// and convolution bits as a prefill row (`0` = never, `usize::MAX` = all positions).
+    ///
+    /// With v2.0.0 defaults (`--kv4 --sparse-topk 128 --sparse-anchors 16 --sparse-min-ctx 65536`)
+    /// on M5 tensor kernels, this returns `65_536`: positions `0..65_536` run dense exact decode
+    /// (`sparse_plan_at(pos).passthrough == true`) and match prefill bit-for-bit, while positions
+    /// `>= 65_536` run approximate sparse attention (`k_attn_sparse_dec`) and stay private.
+    pub fn decode_kv_exact_ceiling(&self) -> usize {
+        self.arith_knobs().decode_exact_ceiling().unwrap_or(usize::MAX)
+    }
+    /// Whether a decode step at sequence position `pos` writes the exact same K/V and convolution
+    /// bits as a prefill row (`pos < self.decode_kv_exact_ceiling()`).
+    pub fn decode_kv_matches_prefill_at(&self, pos: usize) -> bool {
+        self.arith_knobs().matches_crosspath_at(pos)
+    }
+    /// Whether every decode step across `0..self.max_ctx` writes the same K/V and convolution bits
+    /// as a prefill row (`DecodeExact` in `specs/CacheScheduler.tla`; see `ArithKnobs`).
+    ///
+    /// Position-aware callers (`seal-reply-kv`, `mixed-steps`, `grammar-fastforward`) should prefer
+    /// [`Engine::decode_kv_exact_ceiling`] / [`Engine::decode_kv_matches_prefill_at`] so they stay
+    /// enabled below `sparse_min_ctx` in v2.0.0's default configuration while gating off once
+    /// sparse decode activates.
+    #[allow(dead_code)]
+    pub fn decode_kv_matches_prefill(&self) -> bool {
+        self.decode_kv_exact_ceiling() >= self.max_ctx
+    }
     /// Configure opt-in dynamic `WHT-2bit-sketch` Top-K `Full` block count (`None` = disabled).
     pub fn set_sparse_topk(&self, topk: Option<usize>) {
         if let Some(k) = topk {
@@ -10288,6 +10334,109 @@ fn configured_split_target_default(value: Result<String, std::env::VarError>, de
         Err(std::env::VarError::NotUnicode(_)) => None,
     };
     target.filter(|&n| (1..=MAX_SPLIT).contains(&n)).ok_or("INK_SPLITS must be an integer between 1 and 256")
+}
+
+/// The engine settings a decode step's and a prefill row's arithmetic depend on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArithKnobs {
+    pub use_mpp: bool,
+    pub tensor: bool,
+    pub hgemm: bool,
+    pub sep_comb: bool,
+    pub sep_topk: bool,
+    pub tail: bool,
+    pub kv4: bool,
+    pub kv8: bool,
+    pub pruned: bool,
+    /// Configured `--sparse-topk` block count (`None` = disabled).
+    pub sparse_topk: Option<usize>,
+    /// Configured `--sparse-anchors` block count (effective only when `sparse_topk.is_some()`).
+    pub sparse_anchors: usize,
+    /// Configured `--sparse-min-ctx` activation floor (effective only when `sparse_topk.is_some()`).
+    pub sparse_min_ctx: usize,
+    pub no_grp_dec: bool,
+    pub no_grp_moe: bool,
+    /// A dev variable that picks another kernel set (`arith_env_override`).
+    pub env_override: bool,
+}
+
+impl ArithKnobs {
+    /// The FP16 configuration `inky crosspath` runs with in CI (`tests/ci.sh`, M5 tensor path).
+    pub const CROSSPATH: ArithKnobs = ArithKnobs {
+        use_mpp: true,
+        tensor: true,
+        hgemm: true,
+        sep_comb: true,
+        sep_topk: false,
+        tail: true,
+        kv4: false,
+        kv8: false,
+        pruned: false,
+        sparse_topk: None,
+        sparse_anchors: 0,
+        sparse_min_ctx: 0,
+        no_grp_dec: false,
+        no_grp_moe: false,
+        env_override: false,
+    };
+
+    /// The KV4 configuration `inky crosspath --kv4` runs with in CI (`tests/ci.sh`, M5 tensor path).
+    pub const CROSSPATH_KV4: ArithKnobs = ArithKnobs {
+        kv4: true,
+        ..Self::CROSSPATH
+    };
+
+    /// Whether the position-independent arithmetic knobs match a CI-verified `crosspath` configuration
+    /// (FP16 or KV4 on M5 tensor kernels, no KV8, no far-key pruning, no dev overrides).
+    /// Any newly added field defaults to off until explicitly covered by `CROSSPATH` / `CROSSPATH_KV4`.
+    pub fn base_matches_crosspath(&self) -> bool {
+        let base = ArithKnobs {
+            sparse_topk: None,
+            sparse_anchors: 0,
+            sparse_min_ctx: 0,
+            ..*self
+        };
+        base == Self::CROSSPATH || base == Self::CROSSPATH_KV4
+    }
+
+    /// Exclusive decode-position ceiling below which decode writes prefill's exact K/V and conv bits:
+    /// - `Some(0)` when position-independent knobs do not match CI `crosspath`.
+    /// - `None` when unbounded (no `sparse_topk` configured).
+    /// - `Some(ceiling)` when `sparse_topk` is configured: matches `sparse_full_decode_plan_with_min_ctx`'s
+    ///   exact passthrough boundary (`sparse_min_ctx.max((sparse_anchors + SPARSE_RECENT_BLOCKS + topk) * BLOCK)`).
+    pub fn decode_exact_ceiling(&self) -> Option<usize> {
+        if !self.base_matches_crosspath() {
+            return Some(0);
+        }
+        let topk = self.sparse_topk?;
+        let budget_blocks = self
+            .sparse_anchors
+            .saturating_add(SPARSE_RECENT_BLOCKS)
+            .saturating_add(topk);
+        let budget_tokens = budget_blocks.saturating_mul(crate::blocks::BLOCK);
+        Some(self.sparse_min_ctx.max(budget_tokens))
+    }
+
+    /// True iff decode at sequence position `pos` matches prefill bit-for-bit.
+    pub fn matches_crosspath_at(&self, pos: usize) -> bool {
+        match self.decode_exact_ceiling() {
+            None => true,
+            Some(ceiling) => pos < ceiling,
+        }
+    }
+
+    /// True iff decode matches prefill unconditionally at every sequence position (`sparse_topk == None`).
+    #[allow(dead_code)]
+    pub fn matches_crosspath(&self) -> bool {
+        self.decode_exact_ceiling().is_none()
+    }
+}
+
+/// Dev variables, read by the engine at step or load time, that switch kernels away from the crosspath set.
+pub const ARITH_ENV: [&str; 4] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC"];
+
+pub fn arith_env_override(set: impl Fn(&str) -> bool) -> bool {
+    ARITH_ENV.iter().any(|name| set(name))
 }
 
 #[cfg(test)]
