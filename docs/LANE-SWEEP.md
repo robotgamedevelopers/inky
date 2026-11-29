@@ -1,5 +1,8 @@
 # Layer 6: Candidate Machine Measurements, Replay Sweep & Default Knee
 
+For causal replay of tool-return timestamps and branching trajectories, see [Linked replay](LINKED-REPLAY.md).
+
+
 Measured on **2026-11-24** and **2026-11-25** against `Inkling-2-Mini-Q4_K_M.gguf` (`16.3 GiB` mapped, `73.2 MiB` params) on both candidate Apple Silicon hosts, covering both the synthetic scripted multi-turn benchmark fixture [`tests/replay/recorded_cards.jsonl`](../tests/replay/recorded_cards.jsonl) (§§2–5) and an authorized 2-day production capture of **`1,242` real fleet turns across `1,239` cards** replayed via [`tools/replay`](../tools/replay) on **Apple M5 Max (128 GB)** (§6).
 
 ## 1. Candidate Machine Measurements

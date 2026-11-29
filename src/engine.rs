@@ -46,6 +46,11 @@ const KGUARD: usize = 64;
 /// k_attn_h's key tile (AK in prefill.metal): a prefill span's attention reads keys up to the next multiple of this
 const ATT_AK: usize = 64;
 /// most spans one step can carry (each has a logits row in the batch arena)
+///
+/// Stays 128 (roadmap t-later-moe-bus-256 wants 256). Blocked by: KV4 (half the per-lane cache) is only on
+/// emma/kv4-wht, not main, so 256 lanes do not fit beside the weights; `guided_rows` packs spans into a u128; and
+/// the batch-arena bounds tested against it (`DecodeSpanDesc[MAX_SPANS]` before `ar.part`, `MAX_SPANS * 512` split
+/// scratch, `lg_rows`) and `MAX_SPANS_DB` in main.rs need re-modelling at 256.
 pub const MAX_SPANS: usize = 128;
 /// process-wide default for `Engine::load`: keep only part of the (exact, fp16) K/V cache in memory while generating and
 /// stream the older part from a temporary file on every token (`--kv-disk`)
@@ -243,8 +248,8 @@ pub const KERNELS_NON_MPP: &[&str] = &[
     "k_embed", "k_embed_dec", "k_mix", "k_mv", "k_mvb", "k_epi", "k_ctrl_apply",
     "k_attn", "k_kvprep_dec", "k_attn_dec_solo", "k_attn_grp_dec", "k_attn_combine", "k_attn_combine_dec",
     "k_attn_fixed_b", "k_attn_fixed_b_blk", "k_attn_fixed_combine",
-    "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2", "k_gumbel", "k_loopcd_blend", "k_dspark_reject", "k_topk",
-    "k_gemm", "k_moe_gemm", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b",
+    "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2", "k_gumbel", "k_topk_cand1", "k_topk_cand2", "k_loopcd_blend", "k_dspark_reject", "k_topk",
+    "k_gemm", "k_moe_gemm", "k_gemm_dec", "k_moe_gemm_dec", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b",
     "k_postconv_state_dec", "k_state_upd", "k_state_keep", "k_kvprep_b", "k_kvprep_b_blk",
     "k_attn_b", "k_attn_b_blk", "k_ctrl_apply_b", "k_tohalf", "k_kvcopy", "k_devcopy", "k_zero",
     "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1",
@@ -278,11 +283,15 @@ pub const KERNELS: &[&str] = &[
     "k_argmax1",
     "k_argmax2",
     "k_gumbel",
+    "k_topk_cand1",
+    "k_topk_cand2",
     "k_loopcd_blend",
     "k_dspark_reject",
     "k_topk",
     "k_gemm",
     "k_moe_gemm",
+    "k_gemm_dec",
+    "k_moe_gemm_dec",
     "k_gemm_t",
     "k_moe_gemm_t",
     "k_topk_b",
@@ -719,7 +728,12 @@ struct PreparedAttnArgs {
     half_io: u32,
     ring: u32,
     full_budget: u32,
-    pad: [u32; 2],
+    /// KV4: the pass slot whose Rademacher signs `k_attn_fixed_combine` undoes (0 otherwise)
+    kv4_slot: u32,
+    /// `k_attn_fixed_b_blk`: query rows per threadgroup (1..=ATT_TG_ROWS) and rows in the batch
+    tg_rows: u32,
+    nrows: u32,
+    pad: [u32; 3],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1132,6 +1146,8 @@ pub struct BArena {
     /// A verify span uses `1 + k` of those rows, one per position. This is not one row per token.
     lg: u32,
     lg_rows: u32,
+    /// `Engine::encode_topk_spans` scratch: per logits row, `topk_row_words` u32s (chunk partials, then the result).
+    tk: u32,
     vec0: u32,
     q: u32,
     gate: u32,
@@ -1176,6 +1192,10 @@ pub struct BArena {
     ntiles: u32,
     act: u32,
     yd: u32,
+    /// prefill split partials (`k_attn_fixed_b*` / `k_attn_fixed_combine`): `NH * part_slots * (HD + 2)` floats, the
+    /// last region, so decode partials (`ar.part`) and the `k_zero` range never meet it (`specs/SplitArena.tla` `PBase`)
+    part: u32,
+    part_slots: u32,
     end: u32,
     /// tokens this layout was sized for (0: no batch arena allocated)
     cap: usize,
@@ -1183,7 +1203,7 @@ pub struct BArena {
 impl BArena {
     /// offsets for a batch of up to `t` tokens. `lean`: the fp16 path, which never touches the f32 intermediates of the
     /// fallback kernels and keeps q / gate / the per-assignment outputs as half.
-    fn new(start: u32, t: usize, lean: bool, kvb: usize, vocab_pad: usize) -> BArena {
+    fn new(start: u32, t: usize, lean: bool, kvb: usize, vocab_pad: usize, max_ctx: usize) -> BArena {
         let kv_row_bytes = if kvb == crate::blocks::KVB_KV4 as usize {
             crate::blocks::KV4_ROW_BYTES as usize
         } else {
@@ -1260,12 +1280,15 @@ impl BArena {
         // Not `t` rows. At chunk 4096 that would be 32× this buffer (128 rows today). A verify span reuses them.
         b.lg_rows = t.min(MAX_SPANS) as u32;
         b.lg = take_aligned(b.lg_rows as usize * vocab_pad, 64);
+        b.tk = take_aligned(b.lg_rows as usize * topk_row_words(vocab_pad), 64);
         b.perm = take_aligned(t * TOPK, 64);
         b.inv = take_aligned(t * TOPK, 64);
         b.tiles = take_aligned(fb((t * TOPK / 32 + NEXP + 1) * 4), 64);
         b.ntiles = take_aligned(64, 64);
         b.act = take_aligned(fb(t * TOPK * FF), 64);
         b.yd = take_aligned(hf(t * TOPK * E), 64);
+        b.part_slots = prefill_split_slots(max_ctx, t) as u32;
+        b.part = take_aligned(NH * b.part_slots as usize * (HD + 2), 64);
         b.end = o;
         b
     }
@@ -1295,6 +1318,36 @@ struct SampArgs {
     ban_tok: u32,
     temp: f32,
     softcap: f32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TopkCandArgs {
+    logits_off: u32,
+    n: u32,
+    nchunks: u32,
+    part_off: u32,
+    out_off: u32,
+    pad: [u32; 3],
+}
+/// A chunked decode step succeeds only if every chunk completed: a later chunk, and the caller's buffer, still run
+/// after an earlier one faults, so the last buffer's status alone would hide it (ChunkedCommit.tla, Bug = "lastonly").
+fn chunk_statuses(
+    chunks: impl ExactSizeIterator<Item = (objc2_metal::MTLCommandBufferStatus, Option<String>)>,
+) -> Result<(), String> {
+    let n = chunks.len();
+    for (i, (status, err)) in chunks.enumerate() {
+        if status != objc2_metal::MTLCommandBufferStatus::Completed {
+            return Err(format!("decode chunk {} of {n} did not complete ({status:?}): {}", i + 1, err.unwrap_or_default()));
+        }
+    }
+    Ok(())
+}
+/// `k_topk_cand1` logits per threadgroup and `TK_ROW`, the u32 stride of one sorted candidate list.
+const TOPK_CHUNK: usize = 2048;
+const TOPK_ROW: usize = 132;
+/// u32 words of `b.tk` scratch per logits row: one partial list per chunk, then the merged list.
+fn topk_row_words(vocab_pad: usize) -> usize {
+    (vocab_pad.div_ceil(TOPK_CHUNK) + 1) * TOPK_ROW
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1615,6 +1668,9 @@ pub struct Engine {
     blocked_slab: Rc<RefCell<BlockedSlab>>,
     /// Maximum adaptive LoopCD contrast weight (`0.0` = disabled, `0.0..=4.0`).
     loopcd_omega: Cell<f32>,
+    /// Command buffers `encode_decode_chunked` committed for the step in flight, in queue order; drained by
+    /// `finish_decode_chunks` (specs/ChunkedCommit.tla).
+    early_cbs: RefCell<Vec<CmdBuf>>,
     /// One bit for each output row whose logits have already been softcapped by LoopCD.
     guided_logit_rows: Cell<u128>,
     /// Up-front GPU buffer for weak-pass logits `z_1` (`n_lanes * vocab_pad * 4` bytes), reserved before pool budgeting.
@@ -1623,6 +1679,9 @@ pub struct Engine {
     no_grp_dec: Cell<bool>,
     /// Disable right-sized single-read grouped MoE/GEMM decode kernels (`INK_NO_GRP_MOE=1` for A/B parity & timing).
     no_grp_moe: Cell<bool>,
+    /// Keep the Metal 3 GEMMs of steps of at most 8 tokens on `k_gemm` / `k_moe_gemm` instead of their bit-identical
+    /// small-batch forms (`INK_NO_GEMM_DEC=1`, for A/B identity and timing).
+    no_gemm_dec: Cell<bool>,
     /// Opt-in far-key pruning budget on full-attention passes (`None` = exact unpruned default).
     full_attn_budget: Cell<Option<usize>>,
     /// Opt-in dynamic `WHT-2bit-sketch` Top-K `Full` block count (`None` = disabled).
@@ -3490,6 +3549,52 @@ impl Engine {
     pub fn full_attn_budget(&self) -> Option<usize> {
         self.full_attn_budget.get()
     }
+    /// Snapshot of every engine setting that governs decode-vs-prefill arithmetic parity.
+    pub fn arith_knobs(&self) -> ArithKnobs {
+        ArithKnobs {
+            use_mpp: self.use_mpp,
+            tensor: self.tensor,
+            hgemm: self.hgemm,
+            sep_comb: self.sep_comb,
+            sep_topk: self.sep_topk,
+            tail: self.tail.get(),
+            kv4: self.kv4,
+            kv8: self.kv8,
+            pruned: self.full_attn_budget().is_some(),
+            sparse_topk: self.sparse_topk(),
+            sparse_anchors: self.sparse_anchors(),
+            sparse_min_ctx: self.sparse_min_ctx(),
+            no_grp_dec: self.no_grp_dec.get(),
+            no_grp_moe: self.no_grp_moe.get(),
+            env_override: arith_env_override(|name| std::env::var_os(name).is_some()),
+        }
+    }
+    /// Exclusive upper bound on decode position `pos` where a decode step writes the exact same K/V
+    /// and convolution bits as a prefill row (`0` = never, `usize::MAX` = all positions).
+    ///
+    /// With v2.0.0 defaults (`--kv4 --sparse-topk 128 --sparse-anchors 16 --sparse-min-ctx 65536`)
+    /// on M5 tensor kernels, this returns `65_536`: positions `0..65_536` run dense exact decode
+    /// (`sparse_plan_at(pos).passthrough == true`) and match prefill bit-for-bit, while positions
+    /// `>= 65_536` run approximate sparse attention (`k_attn_sparse_dec`) and stay private.
+    pub fn decode_kv_exact_ceiling(&self) -> usize {
+        self.arith_knobs().decode_exact_ceiling().unwrap_or(usize::MAX)
+    }
+    /// Whether a decode step at sequence position `pos` writes the exact same K/V and convolution
+    /// bits as a prefill row (`pos < self.decode_kv_exact_ceiling()`).
+    pub fn decode_kv_matches_prefill_at(&self, pos: usize) -> bool {
+        self.arith_knobs().matches_crosspath_at(pos)
+    }
+    /// Whether every decode step across `0..self.max_ctx` writes the same K/V and convolution bits
+    /// as a prefill row (`DecodeExact` in `specs/CacheScheduler.tla`; see `ArithKnobs`).
+    ///
+    /// Position-aware callers (`seal-reply-kv`, `mixed-steps`, `grammar-fastforward`) should prefer
+    /// [`Engine::decode_kv_exact_ceiling`] / [`Engine::decode_kv_matches_prefill_at`] so they stay
+    /// enabled below `sparse_min_ctx` in v2.0.0's default configuration while gating off once
+    /// sparse decode activates.
+    #[allow(dead_code)]
+    pub fn decode_kv_matches_prefill(&self) -> bool {
+        self.decode_kv_exact_ceiling() >= self.max_ctx
+    }
     /// Configure opt-in dynamic `WHT-2bit-sketch` Top-K `Full` block count (`None` = disabled).
     pub fn set_sparse_topk(&self, topk: Option<usize>) {
         if let Some(k) = topk {
@@ -3954,6 +4059,48 @@ impl Engine {
         e.end();
     }
 
+    /// Exact GPU top-[`crate::sampler::TOPK_CAND`] candidates of logits rows `rows` of `b.lg` (raw logits,
+    /// `cmp_cand` order) for [`crate::sampler::Sampler::sample_next_from_topk`], in one encoder: every
+    /// row's chunk pass concurrently, one barrier, every row's merge. Read with [`Engine::span_topk`].
+    pub fn encode_topk_spans(&self, cb: &CmdBuf, rows: &[usize]) {
+        if rows.is_empty() {
+            return;
+        }
+        let b = self.ba.get();
+        let vp = self.vocab_pad();
+        let nchunks = self.n_vocab.div_ceil(TOPK_CHUNK);
+        assert!(nchunks <= 1024, "encode_topk_spans: {nchunks} chunks exceed one merge threadgroup");
+        let args = |row: usize| {
+            assert!(row < b.lg_rows as usize, "encode_topk_spans: row {row} >= {}", b.lg_rows);
+            let base = b.tk as usize + row * topk_row_words(vp);
+            TopkCandArgs {
+                logits_off: b.lg + (row * vp) as u32,
+                n: self.n_vocab as u32,
+                nchunks: nchunks as u32,
+                part_off: base as u32,
+                out_off: (base + nchunks * TOPK_ROW) as u32,
+                pad: [0; 3],
+            }
+        };
+        let e = Enc::new(cb);
+        self.bind_eng(&e);
+        for &row in rows {
+            self.go_nb(&e, C_ARGMAX, "k_topk_cand1", &args(row), (nchunks, 1, 1), 256);
+        }
+        e.barrier();
+        for &row in rows {
+            self.go_nb(&e, C_ARGMAX, "k_topk_cand2", &args(row), (1, 1, 1), nchunks.div_ceil(32) * 32);
+        }
+        e.end();
+    }
+    /// The `(nonfinite, candidates)` [`Engine::encode_topk_spans`] wrote for logits row `row`.
+    pub fn span_topk(&self, row: usize) -> (bool, Vec<(f32, u32)>) {
+        let b = self.ba.get();
+        assert!(row < b.lg_rows as usize, "span_topk: row {row} but b.lg has {} rows", b.lg_rows);
+        let off = b.tk as usize + row * topk_row_words(self.vocab_pad()) + self.n_vocab.div_ceil(TOPK_CHUNK) * TOPK_ROW;
+        crate::sampler::decode_topk_row(&self.borrow_act_slice::<u32>(off, TOPK_ROW, "Engine::span_topk"))
+    }
+
     pub fn split_target(&self) -> usize {
         configured_split_target_default(std::env::var("INK_SPLITS"), self.decode_splits).unwrap_or_else(|err| {
             eprintln!("[inky] {err}");
@@ -4017,6 +4164,16 @@ impl Engine {
     pub fn no_grp_moe(&self) -> bool {
         self.no_grp_moe.get()
     }
+    /// Toggle the small-batch Metal 3 GEMM kernels off (`true`, as `INK_NO_GEMM_DEC=1`) or on.
+    pub fn set_no_gemm_dec(&self, off: bool) {
+        self.no_gemm_dec.set(off);
+    }
+    /// The Metal 3 GEMMs (`k_gemm`, `k_moe_gemm`) of a step of at most `GM_DEC_TOKENS` tokens run as their
+    /// small-batch forms (`k_gemm_dec`, `k_moe_gemm_dec`): the same arithmetic per output over twice as many
+    /// threadgroups, a quarter of the MMAs and a staged ring of weight loads. The tensor (Metal 4) path keeps its own kernels.
+    fn small_t_gemm(&self, t: usize) -> bool {
+        !self.tensor && (1..=GM_DEC_TOKENS).contains(&t) && !self.no_gemm_dec.get()
+    }
 
     /// Room for a decode batch of `n` lanes: a copy of the decode arena per lane, followed by Layer 3
     /// batched-decode scratch (`DecodeSpanDesc`, `kv_cur`, and `DecAttnGroup` lists), after everything else
@@ -4075,7 +4232,7 @@ impl Engine {
         if t <= self.ba.get().cap {
             return;
         }
-        let nb = BArena::new(self.ar.total, t, self.hgemm, self.kv_mode().kvb_tag() as usize, self.vocab_pad());
+        let nb = BArena::new(self.ar.total, t, self.hgemm, self.kv_mode().kvb_tag() as usize, self.vocab_pad(), self.max_ctx);
         self.realloc_act(nb.end as usize * 4);
         self.ba.set(nb);
     }
@@ -4275,6 +4432,101 @@ impl Engine {
             }
         }
         best
+    }
+
+    /// dev: the decode tensor kernels at `t` tokens (`k_gemm_dec_sg8` / `k_moe_dec_sg8` above 64, sg4 below) on every
+    /// layer's real weights: wk, wv and wo as a decode step dispatches them, and 8 synthetic full tiles of `t` tokens
+    /// through each layer's expert gate_up and down. Inputs are fixed half patterns, so the FNV hash of every output
+    /// after every layer is the 0-bit check between two builds; the rates are weight bytes over the best of 7 GPU times.
+    /// Returns (dense GB/s, expert GB/s, hash). It calls the kernels directly, so it also runs where hgemm is off (M3,
+    /// whose tensor layout probe fails) in a build with MPP on; without MPP the kernel lookup panics.
+    pub fn kbench_dec(&self, t: usize) -> (f64, f64, u64) {
+        kbench_dec_tokens(t).unwrap_or_else(|err| panic!("{err}"));
+        self.ensure_batch(t.max(self.chunk));
+        let b = self.ba.get();
+        let (cls, tg) = if t > 64 { (0, 256) } else { (1, 128) };
+        let es = E as u32;
+        {
+            let a = self.act.borrow().contents().as_ptr() as *mut u32;
+            for i in b.vec0 as usize..b.end as usize {
+                let h = |x: usize| 0x3000 | (x * 7919 % 0x800) as u32 | ((x >> 3) as u32 & 1) << 15;
+                unsafe { *a.add(i) = h(2 * i) | h(2 * i + 1) << 16 };
+            }
+            for j in 0..8 {
+                let tl = [(j * 16) as u32, (j * t) as u32, t as u32, 0];
+                for (k, v) in tl.iter().enumerate() {
+                    unsafe { *a.add(b.tl[cls] as usize + j * 4 + k) = *v };
+                }
+            }
+            unsafe { *a.add(b.ind as usize) = 8 };
+            for i in 0..8 * t {
+                unsafe { *a.add(b.aw as usize + i) = 0.125f32.to_bits() };
+            }
+        }
+        let moe = |e: &Enc, w: &QW, situ: bool| {
+            let g = MoeGemmHArgs {
+                w_lo: w.off as u32,
+                w_hi: (w.off >> 32) as u32,
+                expert_bytes: w.expert_bytes as u32,
+                row_bytes: w.row_bytes,
+                wtype: w.ty,
+                nrows: if situ { (2 * FF) as u32 } else { es },
+                k: if situ { es } else { FF as u32 },
+                xh_off: if situ { b.xgh } else { b.acth },
+                tiles_off: b.tl[cls],
+                ntiles_off: b.ind,
+                out_off: if situ { b.acth } else { b.yd },
+                ldo: if situ { FF as u32 } else { es },
+                situ: situ as u32,
+                aw_off: b.aw,
+                beta: self.situ_beta,
+                lbeta: self.situ_lbeta,
+                gs_lo: w.gs as u32,
+                gs_hi: (w.gs >> 32) as u32,
+                pad0: 0,
+                pad1: 0,
+            };
+            e.pso(&self.gpu.pso(MOE_DEC_CLS[cls].0));
+            e.bytes(&g, 5);
+            e.dispatch((8, if situ { FF / 8 } else { E / 16 }, 1), tg);
+            e.barrier();
+        };
+        let dense = |e: &Enc, l: &Layer| {
+            let segs = [Engine::hseg(&l.wk, b.xh[0], b.k), Engine::hseg(&l.wv, b.xh[0], b.v)];
+            self.gemm_h_dec(e, C_QKV, &segs, t, true);
+            self.gemm_h_dec(e, C_WO, &[Engine::hseg(&l.wo, b.agh, b.wo_y)], t, true);
+        };
+        let run = |f: &dyn Fn(&Enc)| {
+            let cb = self.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.bind_eng(&e);
+            f(&e);
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            Self::assert_cmd_ok(&cb, "kbench_dec");
+            cb.GPUEndTime() - cb.GPUStartTime()
+        };
+        let mut h = 0xcbf29ce484222325u64;
+        for l in &self.layers {
+            run(&|e| {
+                dense(e, l);
+                moe(e, &l.gu, true);
+                moe(e, &l.dn, false);
+            });
+            for (off, n) in [(b.k, t * l.wk.rows as usize), (b.v, t * l.wv.rows as usize), (b.wo_y, t * E), (b.acth, 8 * t * FF / 2), (b.yd, 8 * t * E / 2)] {
+                for x in self.borrow_act_slice::<u32>(off as usize, n, "kbench_dec").iter() {
+                    h = (h ^ *x as u64).wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        let rate = |f: &dyn Fn(&Enc), bytes: usize| (1..8).map(|_| run(f)).fold(f64::MAX, f64::min).recip() * bytes as f64 / 1e9;
+        let wb = |w: &QW| w.rows as usize * w.row_bytes as usize;
+        let dense_b: usize = self.layers.iter().map(|l| wb(&l.wk) + wb(&l.wv) + wb(&l.wo)).sum();
+        let moe_b: usize = self.layers.iter().map(|l| 8 * (2 * FF * l.gu.row_bytes as usize + E * l.dn.row_bytes as usize)).sum();
+        let gd = rate(&|e| self.layers.iter().for_each(|l| dense(e, l)), dense_b);
+        let gm = rate(&|e| self.layers.iter().for_each(|l| { moe(e, &l.gu, true); moe(e, &l.dn, false) }), moe_b);
+        (gd, gm, h)
     }
 
     /// micro-benchmark a MoE-down variant over all layers' down experts (random-ish expert picks)
@@ -4886,6 +5138,7 @@ impl Engine {
         if self.skip.get() & (1 << cls) != 0 {
             return;
         }
+        e.tag(cls);
         e.pso(&self.gpu.pso(pso));
         e.bytes(args, 5);
         e.dispatch(grid, tg);
@@ -4894,6 +5147,7 @@ impl Engine {
         if self.skip.get() & (1 << cls) != 0 {
             return;
         }
+        e.tag(cls);
         e.pso(&self.gpu.pso(pso));
         e.bytes(args, 5);
         e.dispatch(grid, tg);
@@ -4925,6 +5179,7 @@ impl Engine {
             a.seg[i].tg_start = tg;
             tg += s.nrows.div_ceil(8);
         }
+        e.tag(cls);
         e.pso(&self.gpu.pso("k_mvb"));
         e.bytes(&a, 5);
         e.bytes(&[n as u32, self.ar.total], 8);
@@ -4949,6 +5204,7 @@ impl Engine {
             for j in jobs {
                 let j = MixJob { ntok: t as u32, ..*j };
                 let name = if j.q_off < 0 { "k_mix_b_id".to_string() } else { format!("k_mix_b_{}_{}", j.n_s, j.n_q) };
+                e.tag(cls);
                 e.pso(&self.gpu.pso(&name));
                 e.bytes(&j, 5);
                 e.dispatch((t.div_ceil(4), 1, 1), 128);
@@ -4956,6 +5212,7 @@ impl Engine {
             e.barrier();
             return;
         }
+        e.tag(cls);
         e.pso(&self.gpu.pso("k_mix"));
         e.bytes_slice(jobs, 5);
         e.dispatch((jobs.len(), t, 1), 768);
@@ -5008,11 +5265,20 @@ impl Engine {
 
     fn gemm(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
         let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
+        // A GEMM with enough rows to fill the GPU on k_gemm's own tiles (the output head) keeps them.
+        let rows: u32 = segs.iter().map(|s| s.nrows).sum();
+        let small = self.small_t_gemm(t) && rows <= GM_DEC_MAX_ROWS;
+        let rows_per_tile = if small { GM_DEC_ROWS } else { 64 };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() {
             a.seg[i] = *sg;
             a.seg[i].tile_start = tiles;
-            tiles += sg.nrows.div_ceil(64);
+            tiles += sg.nrows.div_ceil(rows_per_tile);
+        }
+        if small {
+            // k_gemm's per-output MMA chain over 32-row tiles (prefill.metal)
+            self.go(e, cls, "k_gemm_dec", &a, (tiles as usize, 1, 1), 128);
+            return;
         }
         self.go(e, cls, if self.tensor { "k_gemm_t" } else { "k_gemm" }, &a, (tiles as usize, t.div_ceil(32), 1), 128);
     }
@@ -5161,6 +5427,7 @@ impl Engine {
         if self.skip.get() & (1 << cls) != 0 {
             return;
         }
+        e.tag(cls);
         e.pso(&self.gpu.pso("k_tohalf"));
         e.bytes(&a, 5);
         e.dispatch((k.div_ceil(1024), rows, 1), 256);
@@ -5697,14 +5964,14 @@ impl Engine {
     /// buffers bound. Optionally computes each span's logits (and argmax, written to the lane's tokens) for its last row:
     /// in the decode arena for a single span (`logits()`), in the batch arena for several (`span_logits`).
     pub fn encode_spans(&self, cb: &CmdBuf, spans: &[Span], logits: bool, argmax: bool) {
-        self.encode_spans_x(cb, spans, logits, None, argmax, false, None, None, None);
+        self.encode_spans_x(cb, spans, logits, None, argmax, false, None, None, None, 0);
     }
     /// Encode one prefill step over `spans`, running the final output-matrix projection (`C_OMIX + C_LMHEAD`,
     /// reading the 380 MiB `output.weight` matrix) ONLY for spans `si` where `span_logits[si]` is `true`.
     pub fn encode_spans_logits(&self, cb: &CmdBuf, spans: &[Span], span_logits: &[bool], argmax: bool) {
         assert_eq!(span_logits.len(), spans.len(), "encode_spans_logits: one bool per span");
         let any_logits = span_logits.iter().copied().any(|x| x);
-        self.encode_spans_x(cb, spans, any_logits, Some(span_logits), argmax, false, None, None, None);
+        self.encode_spans_x(cb, spans, any_logits, Some(span_logits), argmax, false, None, None, None, 0);
     }
     /// Validate that a speculative verify batch of `n_spans` spans with `k` draft tokens each
     /// (`n_spans * (1 + k)` total positions and logits rows) fits within `MAX_SPANS`, `chunk`,
@@ -5815,7 +6082,7 @@ impl Engine {
             });
         }
         *self.verify_keep.borrow_mut() = Some(VerifyKeep { cs, stride, t, spans: kept });
-        self.encode_spans_x(cb, spans, true, None, false, false, Some(k), None, None);
+        self.encode_spans_x(cb, spans, true, None, false, false, Some(k), None, None, 0);
         Ok(())
     }
 
@@ -6387,7 +6654,7 @@ impl Engine {
     /// blocks written by decode steps are never shared (docs/DESIGN.md).
     pub fn encode_decode(&self, cb: &CmdBuf, spans: &[Span], logits: bool, argmax: bool) {
         assert!(spans.iter().all(|s| s.t == 1));
-        self.encode_spans_x(cb, spans, logits, None, argmax, true, None, None, None);
+        self.encode_spans_x(cb, spans, logits, None, argmax, true, None, None, None, 0);
     }
     /// Encode one decode step with explicit per-span `omega_max` values for adaptive `LoopCD-Logits`
     /// (`0.0` disables LoopCD for that span). When every entry is `0.0`, behaves identically to `encode_decode`
@@ -6395,14 +6662,41 @@ impl Engine {
     pub fn encode_decode_with_omegas(&self, cb: &CmdBuf, spans: &[Span], logits: bool, argmax: bool, omegas: &[f32]) {
         assert!(spans.iter().all(|s| s.t == 1));
         assert_eq!(omegas.len(), spans.len(), "encode_decode_with_omegas: one omega per span");
-        self.encode_spans_x(cb, spans, logits, None, argmax, true, None, Some(omegas), None);
+        self.encode_spans_x(cb, spans, logits, None, argmax, true, None, Some(omegas), None, 0);
+    }
+    /// [`Engine::encode_decode_with_omegas`] whose layers go into the engine's own command buffers, one committed
+    /// every `chunk_layers` layers while the rest is still being encoded, so the GPU starts before the CPU finishes;
+    /// the last one (with the logits head) is committed before this returns. `cb` must be empty: what the caller
+    /// encodes into it afterwards (sampling) runs after every chunk, in queue order. After waiting for `cb`, call
+    /// [`Engine::finish_decode_chunks`], which fails the step if any chunk faulted. A LoopCD step, or
+    /// `chunk_layers == 0`, encodes into `cb` as usual (the drain then has nothing to check).
+    pub fn encode_decode_chunked(&self, cb: &CmdBuf, spans: &[Span], omegas: &[f32], chunk_layers: usize) {
+        assert!(self.early_cbs.borrow().is_empty(), "encode_decode_chunked: the previous chunked step was not finished");
+        assert!(spans.iter().all(|s| s.t == 1));
+        assert_eq!(omegas.len(), spans.len(), "encode_decode_chunked: one omega per span");
+        self.encode_spans_x(cb, spans, true, None, false, true, None, Some(omegas), None, chunk_layers);
+    }
+    /// Drain the chunks of the last [`Engine::encode_decode_chunked`] step. Call once its `cb` has completed (or
+    /// failed): every chunk ran before it on the queue. Errors name the first chunk that did not complete; `Ok` is the
+    /// chunks' summed GPU busy milliseconds.
+    pub fn finish_decode_chunks(&self) -> Result<f64, String> {
+        let chunks = std::mem::take(&mut *self.early_cbs.borrow_mut());
+        chunk_statuses(chunks.iter().map(|c| {
+            c.waitUntilCompleted();
+            (c.status(), c.error().map(|e| e.to_string()))
+        }))?;
+        Ok(chunks.iter().map(|c| (c.GPUEndTime() - c.GPUStartTime()) * 1e3).sum())
+    }
+    /// After a failed or timed-out wait: forget the chunks without blocking on them (the step has failed).
+    pub fn discard_decode_chunks(&self) {
+        self.early_cbs.borrow_mut().clear();
     }
     /// Encode a 1-pass decode step (prelude `0..6` + loop pass 0 `6..18` + coda `18..24` + output mix + `lm_head`)
     /// into `span_logits`. When `dry_coda` is true, coda layers `18..24` execute with `dry_state = true`
     /// (the exact LoopCD weak pass, leaving `CS[18..24]` and `KV[18..24]` untouched).
     pub fn encode_decode_one_pass(&self, cb: &CmdBuf, spans: &[Span], dry_coda: bool) {
         assert!(spans.iter().all(|s| s.t == 1));
-        self.encode_spans_x(cb, spans, true, None, false, true, None, Some(&vec![0.0; spans.len()]), Some(dry_coda));
+        self.encode_spans_x(cb, spans, true, None, false, true, None, Some(&vec![0.0; spans.len()]), Some(dry_coda), 0);
     }
     #[allow(clippy::too_many_arguments)]
     fn encode_spans_x(
@@ -6416,6 +6710,7 @@ impl Engine {
         verify_k: Option<usize>,
         omegas: Option<&[f32]>,
         one_pass_dry: Option<bool>,
+        chunk_layers: usize,
     ) {
         self.flush_completed_sketch_updates();
         self.guided_logit_rows.set(0);
@@ -6475,7 +6770,11 @@ impl Engine {
                 r += sp.t;
             }
         }
-        let e = Enc::new(cb);
+        // Plain decode steps may commit every `chunk` layers (encode_decode_chunked, specs/ChunkedCommit.tla).
+        let chunk = if dec && verify_k.is_none() && one_pass_dry.is_none() && !run_loopcd { chunk_layers } else { 0 };
+        let mut seg_cb: CmdBuf = if chunk > 0 { self.gpu.cmd() } else { cb.clone() };
+        let mut e = Enc::new(&seg_cb);
+        let mut slab_bufs: Option<(Buf, Buf)> = None;
         if blocked {
             // Clear any reused GPU block-pool slots that will NOT be completely overwritten
             // by a 64-token prefill chunk on the GPU via `k_zero`, avoiding 2-10 MiB host CPU memsets.
@@ -6812,6 +7111,9 @@ impl Engine {
             // Bind shared blocked `CS` (buffer 4) and `BT` (buffer 8) ONCE for the entire decode step.
             e.buf(slab.cs_buf.as_ref().expect("blocked slab missing cs_buf"), 0, 4);
             e.buf(slab.bt_buf.as_ref().expect("blocked slab missing bt_buf"), 0, 8);
+            if chunk > 0 {
+                slab_bufs = Some((slab.cs_buf.clone().expect("cs_buf"), slab.bt_buf.clone().expect("bt_buf")));
+            }
             let ea = EmbedDecArgs {
                 emb_lo: self.tok_embd.off as u32,
                 emb_hi: (self.tok_embd.off >> 32) as u32,
@@ -6962,6 +7264,26 @@ impl Engine {
         if verify_k.is_none() && spans.len() == 1 && self.hgemm && self.tail.get() && t > 16 {
             trim[N_PHYS - 1] = t - 8;
         }
+        // After each layer: every `chunk` layers, commit what is encoded and continue in a new buffer, bound alike.
+        let mut layers_done = 0usize;
+        let mut flush = |e: &mut Enc, seg_cb: &mut CmdBuf| {
+            layers_done += 1;
+            if chunk == 0 || !layers_done.is_multiple_of(chunk) {
+                return;
+            }
+            let next = self.gpu.cmd();
+            std::mem::replace(e, Enc::new(&next)).end();
+            seg_cb.commit();
+            self.early_cbs.borrow_mut().push(std::mem::replace(seg_cb, next));
+            self.bind_eng(e);
+            match &slab_bufs {
+                Some((cs, bt)) => {
+                    e.buf(cs, 0, 4);
+                    e.buf(bt, 0, 8);
+                }
+                None => self.bind_lane(e, spans[0].lane),
+            }
+        };
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
@@ -6986,6 +7308,7 @@ impl Engine {
                 tr,
                 false,
             );
+            flush(&mut e, &mut seg_cb);
         }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
@@ -7027,6 +7350,7 @@ impl Engine {
                     0,
                     false,
                 );
+                flush(&mut e, &mut seg_cb);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
             if pass == 0 && run_loopcd && one_pass_dry.is_none() {
@@ -7083,6 +7407,7 @@ impl Engine {
                 tr,
                 coda_dry,
             );
+            flush(&mut e, &mut seg_cb);
         }
         self.verify_record.set(false);
         // Three logit destinations stay as they are. A single-span prefill reads ar.logits. A multi-span prefill
@@ -7221,6 +7546,10 @@ impl Engine {
         }
         self.stage_pending_sketch_batch(cb, paged_sketch_updates, l2_sketch_updates);
         e.end();
+        if chunk > 0 {
+            seg_cb.commit();
+            self.early_cbs.borrow_mut().push(seg_cb);
+        }
     }
 
     fn span_row_logits(&self, e: &Enc, mut job: MixJob, logits: u32) {
@@ -7788,9 +8117,11 @@ impl Engine {
             let (qd, gd) = (if hatt && qgh { NH * HD / 2 } else { NH * HD }, if qgh { NH * HD / 2 } else { NH * HD });
             let qpd = if hatt { NH * HD / 2 } else { NH * HD };
             let kps = decode_split_kps(l.swa, self.max_ctx);
-            let (nsplit, batch_rows) = fixed_attn_batch(l.swa, p0 + t, self.max_ctx);
+            let (nsplit, batch_rows) = fixed_attn_batch(l.swa, p0 + t, b.part_slots as usize);
             let attn_out = if hatt { b.agh } else { b.attn_g };
             let full_budget_arg = if l.swa { 0u32 } else { self.full_attn_budget().unwrap_or(0) as u32 };
+            // rows sharing each K/V read in `k_attn_fixed_b_blk`: only where every row's split starts at `sp * kps`
+            let tg_rows = if !l.swa && full_budget_arg == 0 { ATT_TG_ROWS } else { 1 };
             if blocked {
                 Self::bind_lane_bt(e, sp.lane, l.swa);
                 let ka = KvPrepArgs {
@@ -7909,15 +8240,18 @@ impl Engine {
                         gate_off: off(b.gate, gd),
                         out_off: off(attn_out, qpd),
                         relbias_w: l.rel_bias,
-                        part_off: self.ar.part,
+                        part_off: b.part,
                         kps: kps as u32,
                         nsplit: nsplit as u32,
                         half_io: hatt as u32,
                         ring: 0,
                         full_budget: full_budget_arg,
-                        pad: if self.kv4 { [slot as u32, 0] } else { [0; 2] },
+                        kv4_slot: if self.kv4 { slot as u32 } else { 0 },
+                        tg_rows: tg_rows as u32,
+                        nrows: bn as u32,
+                        pad: [0; 3],
                     };
-                    self.go(e, C_ATTN, "k_attn_fixed_b_blk", &args, (nsplit, NKV, bn), 128);
+                    self.go(e, C_ATTN, "k_attn_fixed_b_blk", &args, (nsplit, NKV, bn.div_ceil(tg_rows)), 128);
                     self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
                 }
                 continue;
@@ -8079,13 +8413,16 @@ impl Engine {
                     gate_off: off(b.gate, gd),
                     out_off: off(attn_out, qpd),
                     relbias_w: l.rel_bias,
-                    part_off: self.ar.part,
+                    part_off: b.part,
                     kps: kps as u32,
                     nsplit: nsplit as u32,
                     half_io: hatt as u32,
                     ring: 0,
                     full_budget: full_budget_arg,
-                    pad: if self.kv4 { [slot as u32, 0] } else { [0; 2] },
+                    kv4_slot: if self.kv4 { slot as u32 } else { 0 },
+                    tg_rows: 1,
+                    nrows: bn as u32,
+                    pad: [0; 3],
                 };
                 self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
                 self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
@@ -8301,7 +8638,23 @@ impl Engine {
             gs_lo: l.gu.gs as u32,
             gs_hi: (l.gu.gs >> 32) as u32,
         };
-        let mg = if self.tensor { "k_moe_gemm_t" } else { "k_moe_gemm" };
+        let small_moe = self.small_t_gemm(t);
+        let mg = if self.tensor {
+            "k_moe_gemm_t"
+        } else if small_moe {
+            "k_moe_gemm_dec"
+        } else {
+            "k_moe_gemm"
+        };
+        // (grid, threads) of the Metal 3 expert GEMMs over `rows` output rows. With a few tokens every routed expert
+        // holds one tile, so tiles past `t * TOPK` would only return.
+        let moe_grid = |rows: usize| {
+            if small_moe {
+                ((rows / GM_DEC_ROWS as usize, max_tiles.min(t * TOPK), 1), 128)
+            } else {
+                ((rows / 64, max_tiles, 1), 128)
+            }
+        };
         if self.hgemm {
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
             self.tohalf_x(e, C_GATHER, sh(b.fh, E / 2), E, b.xgh, E, E, n * TOPK, Some(b.perm), true);
@@ -8434,7 +8787,8 @@ impl Engine {
                 }
             }
         } else {
-            self.go(e, C_GU, mg, &gu, (FF / 32, max_tiles, 1), 128);
+            let (grid, tg) = moe_grid(2 * FF);
+            self.go(e, C_GU, mg, &gu, grid, tg);
             let dn = MoeGemmArgs {
                 w_lo: l.dn.off as u32,
                 w_hi: (l.dn.off >> 32) as u32,
@@ -8457,7 +8811,8 @@ impl Engine {
                 gs_lo: l.dn.gs as u32,
                 gs_hi: (l.dn.gs >> 32) as u32,
             };
-            self.go(e, C_DOWN, mg, &dn, (E / 64, max_tiles, 1), 128);
+            let (grid, tg) = moe_grid(E);
+            self.go(e, C_DOWN, mg, &dn, grid, tg);
         }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: sh(b.ffn_y, E) };
         if self.hgemm {
@@ -10482,6 +10837,109 @@ fn configured_split_target_default(value: Result<String, std::env::VarError>, de
     target.filter(|&n| (1..=MAX_SPLIT).contains(&n)).ok_or("INK_SPLITS must be an integer between 1 and 256")
 }
 
+/// The engine settings a decode step's and a prefill row's arithmetic depend on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArithKnobs {
+    pub use_mpp: bool,
+    pub tensor: bool,
+    pub hgemm: bool,
+    pub sep_comb: bool,
+    pub sep_topk: bool,
+    pub tail: bool,
+    pub kv4: bool,
+    pub kv8: bool,
+    pub pruned: bool,
+    /// Configured `--sparse-topk` block count (`None` = disabled).
+    pub sparse_topk: Option<usize>,
+    /// Configured `--sparse-anchors` block count (effective only when `sparse_topk.is_some()`).
+    pub sparse_anchors: usize,
+    /// Configured `--sparse-min-ctx` activation floor (effective only when `sparse_topk.is_some()`).
+    pub sparse_min_ctx: usize,
+    pub no_grp_dec: bool,
+    pub no_grp_moe: bool,
+    /// A dev variable that picks another kernel set (`arith_env_override`).
+    pub env_override: bool,
+}
+
+impl ArithKnobs {
+    /// The FP16 configuration `inky crosspath` runs with in CI (`tests/ci.sh`, M5 tensor path).
+    pub const CROSSPATH: ArithKnobs = ArithKnobs {
+        use_mpp: true,
+        tensor: true,
+        hgemm: true,
+        sep_comb: true,
+        sep_topk: false,
+        tail: true,
+        kv4: false,
+        kv8: false,
+        pruned: false,
+        sparse_topk: None,
+        sparse_anchors: 0,
+        sparse_min_ctx: 0,
+        no_grp_dec: false,
+        no_grp_moe: false,
+        env_override: false,
+    };
+
+    /// The KV4 configuration `inky crosspath --kv4` runs with in CI (`tests/ci.sh`, M5 tensor path).
+    pub const CROSSPATH_KV4: ArithKnobs = ArithKnobs {
+        kv4: true,
+        ..Self::CROSSPATH
+    };
+
+    /// Whether the position-independent arithmetic knobs match a CI-verified `crosspath` configuration
+    /// (FP16 or KV4 on M5 tensor kernels, no KV8, no far-key pruning, no dev overrides).
+    /// Any newly added field defaults to off until explicitly covered by `CROSSPATH` / `CROSSPATH_KV4`.
+    pub fn base_matches_crosspath(&self) -> bool {
+        let base = ArithKnobs {
+            sparse_topk: None,
+            sparse_anchors: 0,
+            sparse_min_ctx: 0,
+            ..*self
+        };
+        base == Self::CROSSPATH || base == Self::CROSSPATH_KV4
+    }
+
+    /// Exclusive decode-position ceiling below which decode writes prefill's exact K/V and conv bits:
+    /// - `Some(0)` when position-independent knobs do not match CI `crosspath`.
+    /// - `None` when unbounded (no `sparse_topk` configured).
+    /// - `Some(ceiling)` when `sparse_topk` is configured: matches `sparse_full_decode_plan_with_min_ctx`'s
+    ///   exact passthrough boundary (`sparse_min_ctx.max((sparse_anchors + SPARSE_RECENT_BLOCKS + topk) * BLOCK)`).
+    pub fn decode_exact_ceiling(&self) -> Option<usize> {
+        if !self.base_matches_crosspath() {
+            return Some(0);
+        }
+        let topk = self.sparse_topk?;
+        let budget_blocks = self
+            .sparse_anchors
+            .saturating_add(SPARSE_RECENT_BLOCKS)
+            .saturating_add(topk);
+        let budget_tokens = budget_blocks.saturating_mul(crate::blocks::BLOCK);
+        Some(self.sparse_min_ctx.max(budget_tokens))
+    }
+
+    /// True iff decode at sequence position `pos` matches prefill bit-for-bit.
+    pub fn matches_crosspath_at(&self, pos: usize) -> bool {
+        match self.decode_exact_ceiling() {
+            None => true,
+            Some(ceiling) => pos < ceiling,
+        }
+    }
+
+    /// True iff decode matches prefill unconditionally at every sequence position (`sparse_topk == None`).
+    #[allow(dead_code)]
+    pub fn matches_crosspath(&self) -> bool {
+        self.decode_exact_ceiling().is_none()
+    }
+}
+
+/// Dev variables, read by the engine at step or load time, that switch kernels away from the crosspath set.
+pub const ARITH_ENV: [&str; 4] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC"];
+
+pub fn arith_env_override(set: impl Fn(&str) -> bool) -> bool {
+    ARITH_ENV.iter().any(|name| set(name))
+}
+
 #[cfg(test)]
 fn configured_split_target(value: Result<String, std::env::VarError>) -> Result<usize, &'static str> {
     configured_split_target_default(value, 8)
@@ -10603,20 +11061,44 @@ pub const fn split_scratch_slots(max_ctx: usize) -> usize {
     }
 }
 
-/// `(nsplit_stride, max_rows_per_batch)` for a span ending at `span_end = p0 + t` (`specs/SplitArena.tla`
-/// `NSplit` & `Rows`), reserving the extra sliding-window edge split whenever `swa && span_end > EXT`.
-pub const fn fixed_attn_batch(swa: bool, span_end: usize, max_ctx: usize) -> (usize, usize) {
-    let kps = decode_split_kps(swa, max_ctx);
-    let nsplit = if swa && span_end > EXT {
-        (EXT - 1).div_ceil(kps) + 1
+/// Bytes of the batch arena's dedicated prefill split-partials region at most (`specs/SplitArena.tla` `PCap`).
+pub const PREFILL_PART_BYTES: usize = 256 << 20;
+/// Query rows per threadgroup sharing K/V reads in `k_attn_fixed_b_blk` (`ATT_TG_ROWS` in `kernels.metal`).
+pub const ATT_TG_ROWS: usize = 4;
+
+/// Reserved split stride of a span ending at `span_end` (`specs/SplitArena.tla` `NSplitOf`), with the extra
+/// sliding-window edge split whenever `swa && span_end > EXT`.
+pub const fn fixed_attn_nsplit(swa: bool, span_end: usize) -> usize {
+    if swa && span_end > EXT {
+        (EXT - 1).div_ceil(decode_split_kps(true, 0)) + 1
     } else if span_end == 0 {
         1
     } else {
-        fixed_split_count(0, span_end, kps)
-    };
-    let slots = split_scratch_slots(max_ctx);
-    let rows = slots / nsplit;
-    (nsplit, rows)
+        fixed_split_count(0, span_end, decode_split_kps(swa, 0))
+    }
+}
+
+/// Split-partials slots per query head of the prefill region of a batch arena for `t` tokens
+/// (`specs/SplitArena.tla` `PSlots`): `max(Slots, min(PCap, t * NeedSplit))`. Never fewer than the decode
+/// arena's slots (every span keeps at least one row per batch), never more than `t` rows of the widest stride.
+pub const fn prefill_split_slots(max_ctx: usize, t: usize) -> usize {
+    let cap = PREFILL_PART_BYTES / (NH * (HD + 2) * 4);
+    let (w, f) = (fixed_attn_nsplit(true, max_ctx), fixed_attn_nsplit(false, max_ctx));
+    let need = t * if w > f { w } else { f };
+    let slots = if need < cap { need } else { cap };
+    let floor = split_scratch_slots(max_ctx);
+    if slots > floor {
+        slots
+    } else {
+        floor
+    }
+}
+
+/// `(nsplit_stride, max_rows_per_batch)` for a span ending at `span_end = p0 + t` in an arena of `slots` split
+/// partials per head (`specs/SplitArena.tla` `NSplit` & `Rows`).
+pub const fn fixed_attn_batch(swa: bool, span_end: usize, slots: usize) -> (usize, usize) {
+    let nsplit = fixed_attn_nsplit(swa, span_end);
+    (nsplit, slots / nsplit)
 }
 
 /// - Every `(si, abs_sp)` with `abs_sp in (first_pos / kps)..=(pos / kps)` appears in EXACTLY ONE group.
@@ -11074,6 +11556,13 @@ fn moe_class_start(n: usize) -> usize {
     }
 }
 
+/// Output rows of one `k_gemm_dec` / `k_moe_gemm_dec` threadgroup (`GM_RR` in prefill.metal).
+const GM_DEC_ROWS: u32 = 32;
+/// Above this many output rows a small-batch dense GEMM stays on `k_gemm` (both are exact; this is speed only).
+const GM_DEC_MAX_ROWS: u32 = 65_536;
+/// Tokens of one small-batch GEMM tile (`GM_DT` in prefill.metal).
+const GM_DEC_TOKENS: usize = 8;
+
 /// Use fused 1-TG `k_moe_topk_route3` on the fp16 path whenever `n <= 64`.
 #[inline]
 fn use_fused_topk_route3(hgemm: bool, n: usize) -> bool {
@@ -11111,6 +11600,12 @@ fn sync_blocked_lane_table(pools: &crate::blocks::BlockPools, lane: &Lane, p0: u
         }
     }
     (full_written, win_written)
+}
+
+/// `kbench_dec` token counts: one 16x128 decode tile class covers 1..=128 tokens (a k_moe_dec_sg8 tile holds at most
+/// 128), and more would leave rows unwritten but hashed (finding from Emma Gemini's cold review).
+fn kbench_dec_tokens(t: usize) -> Result<(), String> {
+    if (1..=128).contains(&t) { Ok(()) } else { Err(format!("kbench_dec: {t} tokens, the decode tiles take 1..=128")) }
 }
 
 fn guided_rows(omegas: &[f32]) -> u128 {

@@ -398,6 +398,7 @@ pub fn render_cache_scheduler_tla_bundle(
              /\\ stepIO      = s.stepIO\n\
              /\\ gpuDone     = s.gpuDone\n\
              /\\ restoreIO   = [l \\in Lanes |-> s.lanes[LaneIdx(l)].restoreIO]\n\
+             /\\ shareAcct   = ShareInit\n\
          \n\
          ApplyNext(s) ==\n\
              /\\ blocks'      = HydrateBlocks(s.blocks)\n\
@@ -420,6 +421,7 @@ pub fn render_cache_scheduler_tla_bundle(
              /\\ stepIO'      = s.stepIO\n\
              /\\ gpuDone'     = s.gpuDone\n\
              /\\ restoreIO'   = [l \\in Lanes |-> s.lanes[LaneIdx(l)].restoreIO]\n\
+             /\\ shareAcct'   = ShareInit\n\
          \n\
          ReplayInit ==\n\
              /\\ traceIdx \\in 1..Len(Traces)\n\

@@ -126,6 +126,8 @@ check_run CacheSchedulerBypass2 CacheScheduler pass
 check_run CacheSchedulerMultiBlockSpan CacheScheduler pass
 check_run CacheSchedulerOversizeWindow CacheScheduler pass
 check_run CacheSchedulerCancelRestore CacheScheduler pass
+check_run CacheSchedulerPrefillShare CacheScheduler pass
+check_run CacheSchedulerPrefillShare23 CacheScheduler pass
 check_run CancelInStep CacheScheduler invariant StepBlocksInMemoryAndOwned
 check_run CancelInRestore CacheScheduler invariant StepBlocksInMemoryAndOwned
 check_run RestoreSplitBudget CacheScheduler temporal 'a :> "Restoring" @@ b :> "Restoring"'
@@ -145,3 +147,6 @@ check_run StaleRefCount CacheScheduler invariant RefCountMatchesReferrers
 check_run StepOverBudget CacheScheduler invariant StepBudgetHolds
 check_run QueueOverflow CacheScheduler invariant QueueBounded
 check_run SealedMutated CacheScheduler action ActionSealedImmutable
+check_run PrefillShareStarved CacheScheduler invariant PrefillShareFloor
+check_run DecodeShareStarved CacheScheduler invariant DecodeShareFloor
+check_run ShareTargetInfeasible CacheScheduler invariant PrefillShareFloor

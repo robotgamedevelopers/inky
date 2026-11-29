@@ -1,0 +1,53 @@
+name: runner trust
+# Roadmap t-au-runner-trust (audit U2/U3): no pull request, from a fork or not, may put a job on a self-hosted runner.
+# On pull_request GitHub takes the workflow file from the pull request itself, so a guard inside ci.yml (or an if:
+# on a job) belongs to the pull request's author, who can delete it. This workflow runs on pull_request_target
+# instead: GitHub takes this file from main and the first checkout below is main, so the checker that runs is main's
+# tools/runnertrust, on a GitHub-hosted runner, with no approval click needed. It reads the pull request's
+# .github/workflows as data and fails when any job that may run on a self-hosted runner can be started by
+# pull_request, pull_request_target, issue_comment or any trigger other than schedule, workflow_dispatch or push to
+# main. Nothing from the pull request is built or executed here: only main's Go code runs, the token is read-only,
+# the checkouts keep no credentials, and no secret is used.
+on:
+  pull_request_target:
+permissions:
+  contents: read
+# Runs never cancel one another; each takes seconds.
+concurrency:
+  group: runner-trust-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+jobs:
+  runner-trust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: check out main, which holds the checker
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: check out the pull request's workflow files, as data only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          path: pr
+          sparse-checkout: .github/workflows
+          fetch-depth: 2
+          persist-credentials: false
+      # GitHub recomputes refs/pull/N/merge after each push, so just after a force-push it can still merge an older
+      # head. Check only the merge of the head this event is for; on a mismatch, re-run once the merge ref catches up.
+      - name: the merge commit checked has the pull request's current head as its second parent
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          merged="$(git -C pr rev-parse HEAD^2)"
+          test "$merged" = "$HEAD_SHA" || { echo "::error::refs/pull/N/merge merges $merged, not the current head $HEAD_SHA; re-run this check" >&2; exit 1; }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.10'
+          cache: false
+      - name: negative control, main's planted fork-pull-request M5 job must be rejected
+        working-directory: tools/runnertrust
+        run: go run . -want-violation testdata/bad
+      - name: no self-hosted job in the pull request is reachable from an untrusted trigger
+        working-directory: tools/runnertrust
+        run: go run . "$GITHUB_WORKSPACE/pr/.github/workflows"

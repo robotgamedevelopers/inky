@@ -35,6 +35,7 @@ go test -race tests/soak_client.go tests/soak_client_test.go
 (cd tests && go vet ./fleetcheck/... && go test -race ./fleetcheck/...)
 (cd tests && go vet ./servecheck && go test -race ./servecheck)
 (cd tools/replay && go vet ./... && go test -race ./...)
+(cd tools/runnertrust && go vet ./... && go test -race ./... && go run . ../../.github/workflows)
 ```
 
 ## 3. Linux or macOS: TLA+ Models, Reversed Witnesses, and Trace Mutants
@@ -78,4 +79,4 @@ tests/serve-negative.sh tests/serve.sh
 
 `tests/ci.sh pr` runs the quicker subset of `tests/ci.sh full`.
 
-Every pull request, outside ones included, runs only the `unit` and `smoke` jobs of `.github/workflows/ci.yml`, on GitHub-hosted runners, in about a minute. Everything else (the Go suites, every TLA+ part, the unit extras, the release-profile build and every GPU and serve gate) runs in `.github/workflows/nightly.yml` on the fleet's self-hosted runners, and the dependency audit runs daily; no self-hosted runner runs pull-request code.
+Every pull request, outside ones included, runs only the `unit` and `smoke` jobs of `.github/workflows/ci.yml` and the few-second `runner-trust` check, on GitHub-hosted runners, in about a minute. Everything else (the Go suites, every TLA+ part, the unit extras, the release-profile build and every GPU and serve gate) runs in `.github/workflows/nightly.yml` on the fleet's self-hosted runners, and the dependency audit runs daily; no self-hosted runner runs pull-request code. `.github/workflows/runner-trust.yml` keeps it that way: on `pull_request_target` it runs main's `tools/runnertrust` over the pull request's workflow files, on a GitHub-hosted runner, and fails when a job that may run on a self-hosted runner could be started by anything other than `schedule`, `workflow_dispatch` or `push` to main. A job-level `if:` does not count, because on `pull_request` the pull request supplies the workflow file.

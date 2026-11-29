@@ -166,6 +166,6 @@ All seven trace-conformance gates run in parallel (`tla2tools.jar` v1.8.0, zero 
    - Production: `4` traces (`256` states; `poison_step=46, restore=46, write=64, take_idle=6, share_idle=4, release_idle=44, take_poisoned=36, share_poisoned=2, release_poisoned=4, saved_slots=25`) — **PASS**.
    - Pinned mutations (`5/5` rejected): `unguarded-stepping` (`NoFalsePoison`), `no-save-live` (`ActionConforms`), `owned-only-poison` (`Coverage`), `skip-restore-copy` (`LiveIntact`), `empty-stepping-action` (`ActionConforms`).
 6. **`scripts/check-serve-step-traces.sh`** (`src/scheduler.rs::ServeStepPlanner` -> `specs/ServeStepTrace.tla`):
-   - Production (`33` workloads x `64` decisions) + source mutations — **PASS**.
+   - Production (`33` workloads x `64` decisions plus `1,852` step-time charges = `3,964` frames) + `4` source mutations (`never-preempt` at 31, `frozen-age` at 1, `ignore-credit` at 4, `unclamped-time` at 34) — **PASS** (2026-11-28, M3 Ultra, cached `tla2tools-df7cef5d.jar`).
 7. **`scripts/check-serve-cache-traces.sh`** (`src/serve/block_cache.rs` -> `specs/ServeCacheTrace.tla`):
    - Production `ServeBlockCache` trace + `6` source mutations — **PASS**.

@@ -4,7 +4,7 @@
 
 ## Target hardware and tuning
 
-**The target is the Apple M5 Max MacBook Pro with 128 GB of memory**: inky is tuned and measured on it. The next target is an M5 Ultra Mac Studio. inky needs an M5 or later (Metal 4 and the GPU neural accelerators).
+**The target is the Apple M5 Max MacBook Pro with 128 GB of memory**: inky is tuned and measured on it. The next target is an M5 Ultra Mac Studio. inky targets the M5 family specifically: its fast paths use the M5 GPU's neural accelerators (Metal 4), and every published number is measured on an M5 Max. Other Apple silicon Macs run inky on fallback kernels (CI and development use an M3 Ultra), but they are not tuned, benchmarked or supported targets.
 
 **The engine adds no further compression to the GGUF.** No quantization beyond the GGUF's own weights (for example, the published `Q4_K_M` weights), no 8-bit cache, no key pruning, no int8 activations. The speed comes from two things only: many lanes in one step, which turns many small operations into a few wide ones, and using everything the hardware offers.
 
@@ -40,7 +40,7 @@ The current GPU addressing limit is 262,080 tokens per lane. Context settings ro
 
 ## Serving: inky as a provider
 
-Run `inky serve` on an Apple Silicon Mac with Metal 4 and an Inkling 2 Mini GGUF. Claude Code 2.1.330 uses the Anthropic Messages API through the nova-sprint v2.0.58 worker key proxy. OpenAI clients can use Chat Completions on the same server. Both APIs share the inference lanes and prompt cache.
+Run `inky serve` on an Apple M5 Mac and an Inkling 2 Mini GGUF. Claude Code 2.1.330 uses the Anthropic Messages API through the nova-sprint v2.0.58 worker key proxy. OpenAI clients can use Chat Completions on the same server. Both APIs share the inference lanes and prompt cache.
 
 ### Build and choose a tuning
 
@@ -134,7 +134,7 @@ ANTHROPIC_API_KEY="$INKY_SERVE_KEY" \
 - **HTTP 429 or memory pressure.** For sustained 429s, lower the worker load or add lanes if memory permits. For memory pressure, reduce lanes or context and check the inky-mode line in the startup log.
 
 A from-scratch inference engine for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active MoE)
-on Apple Silicon: Rust host + hand-fused Metal kernels, reading the LM Studio GGUF directly (zero-copy mmap).
+on Apple M5 Macs: Rust host + hand-fused Metal kernels, reading the LM Studio GGUF directly (zero-copy mmap).
 
 ## Results (Apple M5 Pro, 48 GB, `Inkling-2-Mini-Q4_K_M.gguf`, greedy)
 
@@ -345,6 +345,10 @@ tools/ref_logits.cpp  llama.cpp reference-logit dumper (validation oracle)
 ```
 
 `inky prof -n POS` / `inky prof_pf -f prompt.txt` attribute GPU time per kernel class (skip-mask method);
+`INK_LANES=32 INK_CTXS=262000 inky prof --kv4 --sparse-topk 128 --sparse-anchors 16 --ref long.tokens` profiles a
+batched decode step of 32 disjoint lanes in `inky maxctx`'s setup with GPU timestamps, one timed encoder per run of
+same-kernel dispatches: every kernel class, summing to the profiled step's GPU time less the encoder transitions it
+reports as unattributed (`INK_PROF_KERNELS=1` adds the per-kernel rows);
 `inky kmoepf -f prompt.txt` times the MoE GEMMs alone on the prompt's real routing, `inky ksg` the tile kernel vs
 threadgroup size and fill, `inky kpeak` / `kmode` the tensor units' ceiling and precision modes, `inky kvdump` dumps the K/V payload, `inky kvscreen` measures how
 concentrated full attention is over its keys, and `INK_KVQ=kbits,vbits inky check` simulates a coarser cache.

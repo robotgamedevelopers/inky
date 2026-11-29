@@ -16,6 +16,9 @@ concurrency:
 # every TLA+ model, witness and trace check, the slower unit extras (soak qualification shell tests, socket and
 # SIGKILL integration tests, the unit tests that take a second or more, trace dumps, the crates.io dry-run), the release-profile build, and every GPU and
 # serve gate on the M5 runners. The daily dependency audit is .github/workflows/dependency-audit.yml.
+# .github/workflows/runner-trust.yml (pull_request_target, so main's copy and main's checker) fails a pull request
+# whose workflows would let a pull request, or any trigger but schedule, workflow_dispatch or push to main, start a
+# self-hosted job. An if: here cannot keep fork code off a self-hosted runner: the pull request supplies this file.
 jobs:
   # unit: a GitHub-hosted ARM Mac; clippy, the CPU-only unit tests in the test profile (overflow checks and debug
   # asserts on), and the unit tests of the workflow and release scripts. Shaders compile at runtime, so the build

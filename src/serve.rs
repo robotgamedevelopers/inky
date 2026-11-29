@@ -49,8 +49,10 @@ use reply::{
     anthropic_content, anthropic_stop_reason, anthropic_usage, parse, sse_text, streaming_delta_usage,
     take_stream_text, BlockStream,
 };
-use step::SERVE_STEP_MAX_BYPASS;
-use timing::{Counters, RequestTiming, TimingSnapshot};
+use step::{SERVE_PREFILL_SHARE, SERVE_STEP_MAX_BYPASS};
+/// Default `--prefill-share`, in percent of charged step time (each step capped at 4 s) while decoders also wait.
+pub const DEFAULT_PREFILL_SHARE: u32 = SERVE_PREFILL_SHARE;
+use timing::{Counters, RequestTiming, StepProf, TimingSnapshot};
 
 #[derive(Clone)]
 pub struct ServeOpts {
@@ -104,6 +106,8 @@ pub struct ServeOpts {
     pub ikv_dir: Option<std::path::PathBuf>,
     /// mandatory HMAC-SHA256 authentication key when `--ikv-dir` is set (`--ikv-key-env`)
     pub ikv_hmac_key: Option<crate::ikv::IkvHmacKey>,
+    /// percent of charged step time (each step capped at 4 s) prefill gets while decoders also wait (`--prefill-share`, default 0.6; 0 = W-tick policy only)
+    pub prefill_share: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -248,6 +252,8 @@ struct SpillTelemetry {
     corrupt_fallbacks: AtomicU64,
     corrupt_files_removed: AtomicU64,
     last_restore_us: AtomicU64,
+    restore_us_total: AtomicU64,
+    bytes_written: AtomicU64,
     writes_committed: AtomicU64,
     reads_hit: AtomicU64,
     bytes_used: AtomicU64,
@@ -261,8 +267,10 @@ impl SpillTelemetry {
         self.spilled_starts_indexed.store(cache.spilled_start_count() as u64, Ordering::Relaxed);
         self.corrupt_fallbacks.store(cs.corrupt_fallbacks, Ordering::Relaxed);
         self.last_restore_us.store(cs.last_restore_us, Ordering::Relaxed);
+        self.restore_us_total.store(cs.restore_us_total, Ordering::Relaxed);
         if let Some(store) = cache.spill_store() {
             let ss = store.stats();
+            self.bytes_written.store(ss.bytes_written, Ordering::Relaxed);
             self.corrupt_files_removed.store(ss.corrupt_files_removed, Ordering::Relaxed);
             self.writes_committed.store(ss.writes_committed, Ordering::Relaxed);
             self.reads_hit.store(ss.reads_hit, Ordering::Relaxed);
@@ -526,6 +534,56 @@ impl Active {
         self.sampler.uses_gpu_gumbel() && !self.tool_grammar.as_ref().is_some_and(|g| g.is_in_json())
     }
 
+    /// Default top-k/top-p rows (`top_k <= 64`) sample from the GPU's exact top-65 list instead of a
+    /// serial scan of the vocabulary, including masked tool-call JSON spans (and greedy JSON spans
+    /// that bypass GPU Gumbel), filtering the 65 candidates via `ToolCallGrammar::allows_token` and
+    /// falling back to the full CPU scan only when unseen tokens could change the exact draw.
+    #[inline]
+    fn uses_gpu_topk(&self) -> bool {
+        if self.uses_gpu_gumbel() {
+            return false;
+        }
+        if self.tool_grammar.as_ref().is_some_and(|g| g.is_in_json()) {
+            self.sampler.uses_gpu_topk_filtered()
+        } else {
+            self.sampler.uses_gpu_topk()
+        }
+    }
+
+    /// The same token as [`Self::sample_cpu_token`] on `b.lg` row `row`, from `Engine::encode_topk_spans`'
+    /// list; the full row is scanned only when the list cannot decide (see `Sampler::sample_next_filtered_from_topk`).
+    fn sample_gpu_topk_token(
+        &mut self,
+        eng: &Engine,
+        row: usize,
+        sp: &Specials,
+        vocab: &crate::json_grammar::VocabBytes,
+    ) -> Result<u32, &'static str> {
+        let (bad, top) = eng.span_topk(row);
+        let softcap = eng.effective_sampler_softcap(row);
+        let ban = self.think.ban_token(sp);
+        let sampled = if let Some(grammar) = &self.tool_grammar {
+            if grammar.is_in_json() {
+                self.sampler.sample_next_filtered_from_topk(
+                    &top,
+                    eng.n_vocab,
+                    bad,
+                    ban,
+                    softcap,
+                    |id| grammar.allows_token(id, vocab, sp.end),
+                )?
+            } else {
+                self.sampler.sample_next_from_topk(&top, eng.n_vocab, bad, ban, softcap)?
+            }
+        } else {
+            self.sampler.sample_next_from_topk(&top, eng.n_vocab, bad, ban, softcap)?
+        };
+        match sampled {
+            Some(tok) => Ok(tok),
+            None => self.sample_cpu_token(&eng.span_logits(row), softcap, sp, vocab),
+        }
+    }
+
     fn sample_cpu_token(
         &mut self,
         logits: &[f32],
@@ -671,6 +729,8 @@ struct SchedulerHealth {
     stall_threshold_ns: AtomicU64,
     gpu_step_timeout_ns: AtomicU64,
     last_error: Mutex<Option<String>>,
+    /// `--prefill-share` percent and the planner's contended step time, after the latest charge.
+    share: Mutex<(u32, crate::scheduler::ShareStats)>,
 }
 
 impl Default for SchedulerHealth {
@@ -690,6 +750,7 @@ impl SchedulerHealth {
             stall_threshold_ns: AtomicU64::new(DEFAULT_SCHEDULER_STALL_THRESHOLD.as_nanos() as u64),
             gpu_step_timeout_ns: AtomicU64::new(DEFAULT_GPU_STEP_TIMEOUT.as_nanos() as u64),
             last_error: Mutex::new(None),
+            share: Mutex::new((0, crate::scheduler::ShareStats::default())),
         }
     }
 
@@ -734,6 +795,14 @@ impl SchedulerHealth {
         self.in_step.store(false, Ordering::Release);
         self.last_heartbeat_ns.store(ns, Ordering::Release);
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+    }
+
+    fn record_share(&self, planner: &crate::scheduler::ServeStepPlanner) {
+        *self.share.lock().unwrap_or_else(|e| e.into_inner()) = (planner.prefill_share(), planner.share_stats());
+    }
+
+    fn share(&self) -> (u32, crate::scheduler::ShareStats) {
+        *self.share.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn mark_stopped(&self) {
@@ -889,6 +958,14 @@ fn overlap_host_work_step<'a>(
     }
     let _ = cache.maintain_spill_during_gpu();
     waiting_cancelled
+}
+
+/// Encode the GPU top-k candidate pass for each `b.lg` row whose lane samples from it; `true` per encoded row.
+fn encode_topk_rows<'a>(eng: &Engine, cb: &CmdBuf, rows: impl Iterator<Item = Option<&'a Active>>) -> Vec<bool> {
+    let want: Vec<bool> = rows.map(|a| a.is_some_and(|a| !a.job.out.cancelled() && a.uses_gpu_topk())).collect();
+    let idx: Vec<usize> = want.iter().enumerate().filter_map(|(k, &w)| w.then_some(k)).collect();
+    eng.encode_topk_spans(cb, &idx);
+    want
 }
 
 fn overlap_host_work_during_gpu(
@@ -1218,6 +1295,7 @@ fn scheduler(
     health: Arc<SchedulerHealth>,
     deferrals: Arc<DeferralCounters>,
     dspark_rt: Option<&DsparkRuntime>,
+    prefill_share: u32,
     #[cfg(test)] mut admissions: Option<&mut Vec<[crate::scheduler::LaneState; 4]>>,
 ) {
     let mut lanes: Vec<LaneS> = (0..nlanes)
@@ -1238,8 +1316,17 @@ fn scheduler(
     let mut tick_seq = nlanes as u64;
     let mut queue: VecDeque<QueuedJob> = VecDeque::new();
     let stop = [tk.eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool];
+    // INK_CB_CHUNK=<layers>: commit decode steps every that many layers (Engine::encode_decode_chunked); 0 or unset: off.
+    let cb_chunk: usize = std::env::var("INK_CB_CHUNK").map_or(0, |v| {
+        v.parse().unwrap_or_else(|_| {
+            eprintln!("[inky] INK_CB_CHUNK={v:?} is not a layer count");
+            std::process::exit(2);
+        })
+    });
+    let mut prof = StepProf::from_env();
     let vocab_bytes = crate::json_grammar::VocabBytes::from_tokenizer(tk);
-    let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS);
+    let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS).with_prefill_share(prefill_share);
+    health.record_share(&planner);
     let (context, window_slots) = {
         let pools = eng.block_pool().borrow();
         (pooled_context(eng.max_ctx, pools.full.len(), pools.window.len()), pools.window.len())
@@ -1878,6 +1965,15 @@ fn scheduler(
                         }
                     }
                 }
+                // A solo prefill's logits row is `ar.logits`, not `b.lg`: it keeps the CPU scan.
+                // MERGE SEAM with rowan/mixed-steps (Emma Gemini's review): once a step mixes decode rows into this
+                // prefill arm, this filter must also select the decode rows (k < n_dec), not only rows ending a
+                // prefill (`p0 + t == a.pf_end`), or those decode rows silently lose the GPU top-k path.
+                let topk = encode_topk_rows(
+                    eng,
+                    &cb,
+                    live_sp.iter().map(|&(i, p0, t)| lanes[i].job.as_ref().filter(|a| many && p0 + t == a.pf_end)),
+                );
                 cb.commit();
                 let waiting_cancelled =
                     overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
@@ -1908,6 +2004,8 @@ fn scheduler(
                 }
                 eng.commit_sketch_updates_for(&cb);
                 let elapsed = began.elapsed();
+                step::charge(&mut planner, elapsed);
+                health.record_share(&planner);
                 let before_starts = cache.stats().start_points_saved;
                 {
                     let mut pools = eng.block_pool().borrow_mut();
@@ -1938,6 +2036,8 @@ fn scheduler(
                     if a.n_past == a.pf_end {
                         let sampled = if a.uses_gpu_gumbel() {
                             eng.on(&l.lane).sampled_token_at(a.n_past)
+                        } else if topk[k] && a.uses_gpu_topk() {
+                            a.sample_gpu_topk_token(eng, k, &sp, &vocab_bytes)
                         } else {
                             let lg = if many { eng.span_logits(k) } else { eng.logits() };
                             a.sample_cpu_token(&lg, eng.effective_sampler_softcap(k), &sp, &vocab_bytes)
@@ -2146,6 +2246,10 @@ fn scheduler(
                                         }
                                         eng.commit_sketch_updates_for(&cb);
                                         let elapsed = began.elapsed();
+                                        // The decode step's GPU time is the verify buffer plus the
+                                        // rejection dispatches below; it is charged once they finish.
+                                        let mut step_time = step::StepTime::new(Instant::now);
+                                        step_time.add(elapsed);
 
                                         // Verify every lane via GPU `k_dspark_reject` (greedy `temp < 1e-5`
                                         // or full-vocab stochastic `uses_gpu_gumbel`) or exact CPU
@@ -2182,14 +2286,16 @@ fn scheduler(
                                                     temp: a.job.temp,
                                                 });
                                             }
-                                            match eng.reject_sample_verify_batch_gpu(
-                                                nv,
-                                                k,
-                                                &dtoks_flat,
-                                                &dlg_flat,
-                                                &params,
-                                                eng.softcap,
-                                            ) {
+                                            match step_time.time(|| {
+                                                eng.reject_sample_verify_batch_gpu(
+                                                    nv,
+                                                    k,
+                                                    &dtoks_flat,
+                                                    &dlg_flat,
+                                                    &params,
+                                                    eng.softcap,
+                                                )
+                                            }) {
                                                 Ok(outs) => {
                                                     for o in outs {
                                                         span_decisions.push(Ok(o.emitted));
@@ -2228,19 +2334,21 @@ fn scheduler(
                                                         )
                                                     };
                                                     let t_buf = eng.gpu.buffer_with(t_bytes);
-                                                    let res = eng
-                                                        .reject_sample_gpu_spans(
-                                                            &t_buf,
-                                                            0,
-                                                            eng.vocab_pad(),
-                                                            eng.n_vocab,
-                                                            k,
-                                                            &prop.tokens,
-                                                            &prop.logits,
-                                                            &[param],
-                                                            eng.softcap,
-                                                            eng.softcap,
-                                                        )
+                                                    let res = step_time
+                                                        .time(|| {
+                                                            eng.reject_sample_gpu_spans(
+                                                                &t_buf,
+                                                                0,
+                                                                eng.vocab_pad(),
+                                                                eng.n_vocab,
+                                                                k,
+                                                                &prop.tokens,
+                                                                &prop.logits,
+                                                                &[param],
+                                                                eng.softcap,
+                                                                eng.softcap,
+                                                            )
+                                                        })
                                                         .map(|mut v| v.pop().unwrap().emitted);
                                                     span_decisions.push(res);
                                                 } else {
@@ -2271,6 +2379,9 @@ fn scheduler(
                                                 }
                                             }
                                         }
+
+                                        step::charge(&mut planner, step_time.total());
+                                        health.record_share(&planner);
 
                                         for (si, ((i, alloc), decision)) in
                                             allocated_per_lane.into_iter().zip(span_decisions).enumerate()
@@ -2410,6 +2521,7 @@ fn scheduler(
                     }
                 }
                 if !ran_verify {
+                    let p_pre = prof.now();
                     let mut live_dec: Vec<usize> = Vec::with_capacity(need_dec.len());
                     let mut exhausted: Vec<(usize, String)> = Vec::new();
                     let mut impossible: Vec<(usize, String)> = Vec::new();
@@ -2486,9 +2598,11 @@ fn scheduler(
                         .collect();
                     let omegas: Vec<f32> =
                         live_dec.iter().filter_map(|&i| Some(lanes[i].job.as_ref()?.job.loopcd_omega)).collect();
+                    let p_enc = prof.now();
+                    let p_disp = crate::metal::DISPATCHES.load(Ordering::Relaxed);
                     let began = Instant::now();
                     let cb = eng.gpu.cmd();
-                    eng.encode_decode_with_omegas(&cb, &spans, true, false, &omegas);
+                    eng.encode_decode_chunked(&cb, &spans, &omegas, cb_chunk);
                     let gumbels: Vec<crate::engine::GumbelSpan<'_>> = live_dec
                         .iter()
                         .enumerate()
@@ -2510,11 +2624,17 @@ fn scheduler(
                         })
                         .collect();
                     eng.encode_gumbel_spans(&cb, &gumbels);
+                    let topk = encode_topk_rows(eng, &cb, live_dec.iter().map(|&i| lanes[i].job.as_ref()));
                     cb.commit();
+                    let p_commit = prof.now();
+                    let p_disp = crate::metal::DISPATCHES.load(Ordering::Relaxed) - p_disp;
                     let waiting_cancelled =
                         overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
+                    let p_wait = prof.now();
                     if let Err(e) = wait_committed_step_bounded(&cb, "decode", health.gpu_step_timeout(), Some(&health))
+                        .and_then(|()| eng.finish_decode_chunks().map(drop))
                     {
+                        eng.discard_decode_chunks();
                         fail_step(eng, &mut cache, &mut lanes, live_dec.iter().copied(), e, metrics, &mut tick_seq);
                         let _ = planner.complete_step();
                         for i in live_dec {
@@ -2531,6 +2651,7 @@ fn scheduler(
                         );
                         continue;
                     }
+                    let p_post = prof.now();
                     eng.commit_sketch_updates_for(&cb);
                     {
                         let mut pools = eng.block_pool().borrow_mut();
@@ -2542,6 +2663,9 @@ fn scheduler(
                         }
                     }
                     let elapsed = began.elapsed();
+                    step::charge(&mut planner, elapsed);
+                    health.record_share(&planner);
+                    let p_sample = prof.now();
                     for (k, &i) in live_dec.iter().enumerate() {
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_mut() else { continue };
@@ -2557,6 +2681,8 @@ fn scheduler(
                         } else {
                             let sampled = if a.uses_gpu_gumbel() {
                                 eng.on(&l.lane).sampled_token_at(a.n_past)
+                            } else if topk[k] && a.uses_gpu_topk() {
+                                a.sample_gpu_topk_token(eng, k, &sp, &vocab_bytes)
                             } else {
                                 a.sample_cpu_token(
                                     &eng.span_logits(k),
@@ -2573,6 +2699,11 @@ fn scheduler(
                                 }
                             }
                         }
+                    }
+                    if prof.on() {
+                        let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+                        let t = [p_pre, p_enc, p_commit, p_wait, p_post, p_sample, prof.now()];
+                        prof.record(live_dec.len(), t, gpu_ms, p_disp);
                     }
                     for cancelled_i in planner.complete_step() {
                         if let Some(a) = lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq) {
@@ -4079,6 +4210,33 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     if let Some(bytes) = crate::process_footprint_bytes() {
         obj.insert("process_footprint_bytes".into(), json!(bytes));
     }
+    // Contended GPU time per class and the part the bypass bound W forced against the share.
+    // `wall_us` is raw measured step time; `charged_us` is what the share controller counts,
+    // each step capped at SHARE_CHARGE_CAP_US. They differ only for steps above the cap.
+    let (share_percent, share) = cx.health.share();
+    obj.insert(
+        "prefill_share".into(),
+        json!({
+            "percent": share_percent,
+            "charge_cap_us": crate::scheduler::SHARE_CHARGE_CAP_US,
+            "wall_us": {
+                "prefill": share.prefill_wall_us,
+                "decode": share.decode_wall_us,
+                "forced_prefill": share.forced_prefill_wall_us,
+                "forced_decode": share.forced_decode_wall_us,
+            },
+            "charged_us": {
+                "prefill": share.prefill_charged_us,
+                "decode": share.decode_charged_us,
+                "forced_prefill": share.forced_prefill_charged_us,
+                "forced_decode": share.forced_decode_charged_us,
+            },
+            "forced_steps": {
+                "prefill": share.forced_prefill_steps,
+                "decode": share.forced_decode_steps,
+            },
+        }),
+    );
     let admit_def = cx.deferrals.admit_pool_deferrals.load(Ordering::Relaxed);
     let step_def = cx.deferrals.step_pool_deferrals.load(Ordering::Relaxed);
     if admit_def > 0 || step_def > 0 {
@@ -4101,6 +4259,8 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         obj.insert("spill_corrupt_fallbacks".into(), json!(sp.corrupt_fallbacks.load(Ordering::Relaxed)));
         obj.insert("spill_corrupt_files_removed".into(), json!(sp.corrupt_files_removed.load(Ordering::Relaxed)));
         let restore_ms = sp.last_restore_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        obj.insert("spill_restore_us_total".into(), json!(sp.restore_us_total.load(Ordering::Relaxed)));
+        obj.insert("spill_bytes_written_total".into(), json!(sp.bytes_written.load(Ordering::Relaxed)));
         obj.insert("spill_last_restore_ms".into(), json!(restore_ms));
         obj.insert("spill_writes_committed".into(), json!(sp.writes_committed.load(Ordering::Relaxed)));
         obj.insert("spill_reads_hit".into(), json!(sp.reads_hit.load(Ordering::Relaxed)));
@@ -4257,6 +4417,7 @@ fn enqueue(cx: &Ctx, job: Job) -> Result<(), ()> {
 
 /// Keep the observed generation result across failures writing the response.
 struct TurnDelivery {
+    replay_metrics: bool,
     start: Instant,
     first_token: Option<Instant>,
     prompt_tokens: usize,
@@ -4287,6 +4448,12 @@ impl TurnDelivery {
     }
 }
 
+fn add_replay_timings(enabled: bool, usage: &mut Value, timing: &TimingSnapshot, hidden: bool) {
+    if enabled {
+        usage["inky_replay"] = json!({"queue_ms": timing.queue_ms, "prefill_ms": timing.prefill_ms, "cache_visible": !hidden});
+    }
+}
+
 fn record_delivery(
     cx: &Ctx,
     req: &Value,
@@ -4297,6 +4464,7 @@ fn record_delivery(
     respond: impl FnOnce(&mut TurnDelivery) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let mut turn = TurnDelivery {
+        replay_metrics: req.get("inky_replay_metrics").and_then(Value::as_bool) == Some(true),
         start,
         first_token: None,
         prompt_tokens,
@@ -4750,7 +4918,8 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                     })
                     .collect();
                 let reported_cached = if cx.cache_policy.hide_cached_tokens { 0 } else { cached };
-                let usage = json!({"prompt_tokens": prompt, "completion_tokens": ng, "total_tokens": prompt + ng, "prompt_tokens_details": {"cached_tokens": reported_cached}});
+                let mut usage = json!({"prompt_tokens": prompt, "completion_tokens": ng, "total_tokens": prompt + ng, "prompt_tokens_details": {"cached_tokens": reported_cached}});
+                add_replay_timings(turn.replay_metrics, &mut usage, &timing, cx.cache_policy.hide_cached_tokens);
                 eprintln!(
                     "[serve] #{seq} prompt {prompt} (cached {cached}) gen {ng} finish {finish} calls [{}] {}",
                     p.calls.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(","),
@@ -5078,11 +5247,13 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     let reported_cached = if cx.cache_policy.hide_cached_tokens { 0 } else { cached };
                     turn.completed(prompt, ng, &timing, stop);
                     eprintln!("[serve] #{seq} messages prompt {prompt} (cached {cached}) gen {ng} stop {stop} calls {calls} {}", timing.summary, calls = bs.calls);
+                    let mut usage = streaming_delta_usage(prompt, reported_cached, ng);
+                    add_replay_timings(turn.replay_metrics, &mut usage, &timing, cx.cache_policy.hide_cached_tokens);
                     let delta_ev = sse_text(
                         "message_delta",
                         &json!({"type": "message_delta",
                         "delta": {"stop_reason": stop, "stop_sequence": null},
-                        "usage": streaming_delta_usage(prompt, reported_cached, ng)}),
+                        "usage": usage}),
                     );
                     let stop_ev = sse_text("message_stop", &json!({"type": "message_stop"}));
                     s.write_all(delta_ev.as_bytes())?;
@@ -5514,6 +5685,19 @@ struct PreModeServe {
     listeners: Vec<(TcpListener, SocketAddr)>,
 }
 
+/// The bypass bound `W` holds only when one step can serve every lane: each served lane takes
+/// at least one token of the step's budget, the prefill chunk (`specs/ServeStepBypass.tla`,
+/// `BypassSmallBudget`). Refuse more lanes than that rather than serve without the bound.
+fn check_lanes_within_chunk(lanes: usize, chunk: usize) -> Result<(), String> {
+    if lanes > chunk {
+        return Err(format!(
+            "--lanes {lanes} exceeds the prefill chunk of {chunk} tokens (INK_CHUNK, capped at --ctx): \
+             the starvation bound needs one token per lane in a step; use --lanes {chunk} or fewer, or a larger chunk"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)> {
     check_serve_shape(o.ctx, o.max_tokens).map_err(|e| (2, e))?;
     if o.lanes == 0 || o.lanes > crate::engine::MAX_SPANS {
@@ -5590,6 +5774,7 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
         }
     }
     let chunk = Engine::prefill_chunk_for(o.ctx).map_err(|e| (2, format!("[inky] {e}")))?;
+    check_lanes_within_chunk(o.lanes, chunk).map_err(|e| (2, e))?;
     let prepared =
         Engine::prepare_model(&o.model, o.ctx).map_err(|e| (1, format!("[inky] could not load {}: {e}", o.model)))?;
     let tk =
@@ -6014,6 +6199,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         health,
         deferrals,
         dspark_rt.as_ref(),
+        o.prefill_share,
         #[cfg(test)]
         None,
     );
@@ -8610,6 +8796,61 @@ mod tests {
         assert_eq!(tail, b"body");
     }
 
+    /// More lanes than the prefill chunk would leave a step unable to give every lane its token,
+    /// outside the bypass bound (scheduler test `chunk_smaller_than_the_lanes_is_outside_the_bypass_bound`).
+    #[test]
+    fn serve_refuses_more_lanes_than_the_prefill_chunk() {
+        assert!(check_lanes_within_chunk(32, 32).is_ok());
+        assert!(check_lanes_within_chunk(64, 4096).is_ok());
+        let err = check_lanes_within_chunk(64, 32).unwrap_err();
+        assert!(err.contains("--lanes 64 exceeds the prefill chunk of 32 tokens"), "{err}");
+    }
+
+    /// DSpark's verify step: the verify command buffer, then rejection sampling dispatched and
+    /// waited for synchronously (one batched dispatch, or one per span with host work between).
+    /// The step is charged once, after the last dispatch, with every GPU interval in it; the
+    /// delayed reject work reaches the share credit and /health.
+    #[test]
+    fn verify_step_charges_delayed_reject_work_once() {
+        use crate::scheduler::{ServeLaneInput, ServeStepPlan, ServeStepPlanner};
+        let (cx, _jrx) = admission_test_ctx_with(4, 2, Duration::from_secs(1), 4);
+        let mut planner = ServeStepPlanner::new(2, SERVE_STEP_MAX_BYPASS).with_prefill_share(60);
+        planner.on_admit(0);
+        planner.on_admit(1);
+        let inputs = [
+            ServeLaneInput { runnable: true, n_past: 64, pf_end: 64, has_pending_decode: true },
+            ServeLaneInput { runnable: true, n_past: 0, pf_end: 4096, has_pending_decode: false },
+        ];
+        // A charged prefill leaves the credit negative, so the next contended step decodes.
+        assert!(matches!(step::plan(&mut planner, &inputs, 512, 64), Some(ServeStepPlan::Prefill(_))));
+        step::charge(&mut planner, Duration::from_millis(1));
+        planner.complete_step();
+        assert!(matches!(step::plan(&mut planner, &inputs, 512, 64), Some(ServeStepPlan::Decode(_))));
+        let credit = planner.credit();
+
+        let now = std::cell::Cell::new(Instant::now());
+        let advance = |ms: u64| now.set(now.get() + Duration::from_millis(ms));
+        let mut step_time = step::StepTime::new(|| now.get());
+        step_time.add(Duration::from_millis(10)); // verify buffer, encode to completion
+        step_time.time(|| advance(30)); // batched reject, slow on the GPU
+        advance(7); // host work between dispatches is not GPU time
+        step_time.time(|| advance(5)); // per-span reject (mixed path)
+        advance(7);
+        step_time.time(|| advance(5));
+        assert_eq!(step_time.total(), Duration::from_millis(50));
+        step::charge(&mut planner, step_time.total());
+        cx.health.record_share(&planner);
+        planner.complete_step();
+
+        let s = planner.share_stats();
+        assert_eq!((s.decode_wall_us, s.decode_charged_us), (50_000, 50_000));
+        assert_eq!(planner.credit(), credit + 60 * 50_000);
+        assert_eq!(planner.pending(), None, "the step is charged exactly once");
+        let v: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(v["prefill_share"]["wall_us"]["decode"], 50_000);
+        assert_eq!(v["prefill_share"]["charged_us"]["decode"], 50_000);
+    }
+
     #[test]
     fn health_body_reports_ok_active_lanes_and_inflight() {
         let (mut cx, _jrx) = admission_test_ctx_with(4, 2, Duration::from_secs(1), 4);
@@ -8635,6 +8876,13 @@ mod tests {
                 "kv_mode": "fp16",
                 "kv_row_bytes": 256,
                 "kv_bytes_per_elem": 2,
+                "prefill_share": {
+                    "percent": 0,
+                    "charge_cap_us": crate::scheduler::SHARE_CHARGE_CAP_US,
+                    "wall_us": { "prefill": 0, "decode": 0, "forced_prefill": 0, "forced_decode": 0 },
+                    "charged_us": { "prefill": 0, "decode": 0, "forced_prefill": 0, "forced_decode": 0 },
+                    "forced_steps": { "prefill": 0, "decode": 0 },
+                },
             })
         );
         cx.kv8 = true;
@@ -8972,13 +9220,19 @@ mod tests {
         });
 
         for turn in 0..2 {
-            let req = json!({
+            let mut req = json!({
                 "model": "inkling-2-mini",
                 "messages": [{"role": "user", "content": format!("turn {turn}")}],
                 "temperature": 0.5,
                 "max_tokens": 8,
                 "stream": false
             });
+            let link = if turn == 0 {
+                json!({"trajectory":"opaque1","id":"first","request_ms":1000})
+            } else {
+                json!({"trajectory":"opaque1","id":"second","parent":"first","request_ms":1300,"tool_start_ms":1100,"tool_return_ms":1280})
+            };
+            req["inky_link"] = link;
             let mut out = Vec::new();
             chat_with_card(&cx, &req, head.card_id.as_deref(), &mut out).unwrap();
             let out_str = String::from_utf8(out).unwrap();
@@ -8998,6 +9252,8 @@ mod tests {
         assert!(!content.contains("s=secret"));
         let entries = crate::record::parse_jsonl(&content).unwrap();
         assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].request["inky_link"]["id"], "first");
+        assert_eq!(entries[1].request["inky_link"], json!({"trajectory":"opaque1","id":"second","parent":"first","request_ms":1300,"tool_start_ms":1100,"tool_return_ms":1280}));
         assert_eq!(entries[0].card_id, "card-multi-7");
         assert_eq!(entries[0].turn_index, 0);
         assert_eq!(entries[1].card_id, "card-multi-7");
@@ -9279,6 +9535,7 @@ mod tests {
             let mut out = Vec::new();
             let req = json!({
                 "model": "inky/inkling-2-mini",
+                "inky_replay_metrics": true,
                 "stream": true,
                 "stream_options": {"include_usage": true},
                 "max_tokens": 16,
@@ -9299,7 +9556,7 @@ mod tests {
                 cached: 5,
                 gen: stream_toks.len(),
                 reason: "stop",
-                timing: Default::default(),
+                timing: TimingSnapshot { queue_ms: 3, prefill_ms: 11, ..Default::default() },
             })
             .unwrap();
         let resp = String::from_utf8(worker.join().unwrap()).unwrap();
@@ -9315,6 +9572,7 @@ mod tests {
         assert_eq!(last_chunk["usage"]["completion_tokens"], stream_toks.len());
         assert_eq!(last_chunk["usage"]["total_tokens"], prompt_len + stream_toks.len());
         assert_eq!(last_chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
+        assert_eq!(last_chunk["usage"]["inky_replay"], json!({"queue_ms":3,"prefill_ms":11,"cache_visible":true}));
         let finish_chunk = &chunks[chunks.len() - 2];
         assert_eq!(finish_chunk["choices"][0]["finish_reason"], "tool_calls");
         assert!(finish_chunk.get("usage").is_none());
@@ -9870,6 +10128,7 @@ mod tests {
                 Arc::new(SchedulerHealth::new(Instant::now())),
                 Arc::new(DeferralCounters::default()),
                 None,
+                step::SERVE_PREFILL_SHARE,
                 Some(&mut admissions),
             )
         });
@@ -11603,6 +11862,28 @@ mod tests {
         assert_eq!(v_def["admit_deferrals"], 3);
         assert_eq!(v_def["step_deferrals"], 2);
 
+        // The planner's share statistics reach /health after each charged step.
+        let mut planner = crate::scheduler::ServeStepPlanner::new(2, SERVE_STEP_MAX_BYPASS).with_prefill_share(60);
+        cx.health.record_share(&planner);
+        let v_share: Value = serde_json::from_str(&health_response(&cx, fake_now.get()).1).unwrap();
+        assert_eq!(v_share["prefill_share"]["percent"], 60);
+        assert_eq!(v_share["prefill_share"]["wall_us"]["prefill"], 0);
+        planner.on_admit(0);
+        planner.on_admit(1);
+        let contended = [
+            crate::scheduler::ServeLaneInput { runnable: true, n_past: 64, pf_end: 64, has_pending_decode: true },
+            crate::scheduler::ServeLaneInput { runnable: true, n_past: 0, pf_end: 4096, has_pending_decode: false },
+        ];
+        assert!(matches!(planner.plan_and_begin_step(&contended, 512, 64), Some(crate::scheduler::ServeStepPlan::Prefill(_))));
+        planner.charge_step(5_000_000);
+        planner.complete_step();
+        cx.health.record_share(&planner);
+        let v_share: Value = serde_json::from_str(&health_response(&cx, fake_now.get()).1).unwrap();
+        // A step above the cap: raw wall time and charged time are reported apart.
+        assert_eq!(v_share["prefill_share"]["wall_us"]["prefill"], 5_000_000);
+        assert_eq!(v_share["prefill_share"]["charged_us"]["prefill"], crate::scheduler::SHARE_CHARGE_CAP_US);
+        assert_eq!(v_share["prefill_share"]["forced_steps"]["prefill"], 0);
+
         let non_kv_plain = Engine::serve_non_kv_bytes_for(8, 65536, 1_000_000, 262_144, false);
         let non_kv_loopcd = Engine::serve_non_kv_bytes_for(8, 65536, 1_000_000, 262_144, true);
         assert_eq!(non_kv_loopcd - non_kv_plain, 8 * 262_144 * 4);
@@ -11939,6 +12220,7 @@ mod tests {
             kv_stitch: false,
             ikv_dir: None,
             ikv_hmac_key: None,
+            prefill_share: SERVE_PREFILL_SHARE,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
         assert_eq!(code, 1);
@@ -11972,6 +12254,7 @@ mod tests {
             kv_stitch: true,
             ikv_dir: Some(g_dir.clone()),
             ikv_hmac_key: None,
+            prefill_share: SERVE_PREFILL_SHARE,
             ..opts.clone()
         };
         let (uk_code, uk_msg) = validate_serve_pre_mode(&unkeyed_ikv_opts).err().expect("unkeyed --ikv-dir must fail");
@@ -11984,6 +12267,7 @@ mod tests {
             kv_stitch: true,
             ikv_dir: Some(bad_gguf.clone()),
             ikv_hmac_key: Some(hmac_key.clone()),
+            prefill_share: SERVE_PREFILL_SHARE,
             ..opts.clone()
         };
         let (ikv_code, ikv_msg) = validate_serve_pre_mode(&bad_ikv_opts).err().expect("file --ikv-dir must fail");
@@ -11998,6 +12282,7 @@ mod tests {
             kv_stitch: false,
             ikv_dir: Some(g_dir.join("missing-ikv-subdir")),
             ikv_hmac_key: Some(hmac_key),
+            prefill_share: SERVE_PREFILL_SHARE,
             ..opts
         };
         let (skip_code, skip_msg) =
@@ -12083,9 +12368,18 @@ mod tests {
         }
         assert!(active.uses_gpu_gumbel(), "header before <|content_invoke_tool_json|> keeps GPU Gumbel");
 
-        // Entering `<|content_invoke_tool_json|>` switches the lane to masked CPU sampling.
+        // Entering `<|content_invoke_tool_json|>` bypasses unmasked GPU Gumbel; stochastic top_k=0
+        // falls back to CPU, while default top_k<=64 and greedy (including top_k=0) use GPU top-k.
         active.commit_sampled_token(sp.c_tool, &sp, &vocab, tk.eos);
         assert!(!active.uses_gpu_gumbel(), "active JSON tool span must bypass unmasked GPU Gumbel");
+        assert!(!active.uses_gpu_topk(), "stochastic top_k=0 JSON span must keep full CPU scan");
+
+        let saved_sampler = std::mem::replace(&mut active.sampler, Sampler::new(1.0, 64, 0.95, 0.0, 7));
+        assert!(active.uses_gpu_topk(), "default top_k=64 JSON span must stay on GPU top-k");
+        active.sampler = Sampler::new(0.0, 0, 1.0, 0.0, 7);
+        assert!(!active.uses_gpu_gumbel(), "greedy top_k=0 JSON span still bypasses unmasked GPU Gumbel");
+        assert!(active.uses_gpu_topk(), "greedy top_k=0 JSON span must use GPU top-k fast path");
+        active.sampler = saved_sampler;
 
         // Even when premature `<|end_message|>` and `}` have huge logits, CPU masked sampling picks `{`.
         let mut logits = vec![-5.0f32; tk.vocab_len()];
@@ -12677,6 +12971,7 @@ mod tests {
                 Arc::new(SchedulerHealth::new(Instant::now())),
                 Arc::new(DeferralCounters::default()),
                 None,
+                step::SERVE_PREFILL_SHARE,
                 None,
             );
             client.join().unwrap()
@@ -13155,6 +13450,7 @@ mod tests {
             Arc::new(SchedulerHealth::new(Instant::now())),
             Arc::new(DeferralCounters::default()),
             None,
+            step::SERVE_PREFILL_SHARE,
             None,
         );
         let (ans_a, cached_a, ans_b, cached_b) = client.join().unwrap();
@@ -13236,6 +13532,7 @@ mod tests {
             Arc::new(SchedulerHealth::new(Instant::now())),
             Arc::new(DeferralCounters::default()),
             None,
+            step::SERVE_PREFILL_SHARE,
             None,
         );
         let (ans_ikv, cached_ikv) = client2.join().unwrap();

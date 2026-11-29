@@ -2365,13 +2365,83 @@ pub enum ServeStepPlan {
     Prefill(Vec<(usize, usize, usize)>),
 }
 
+/// Largest wall time, in microseconds, that one step may charge to the prefill share.
+/// It bounds the share credit to one capped step either side of zero (4 s is far above
+/// any healthy step and keeps the credit inside TLC's 32-bit integers in the trace replay).
+pub const SHARE_CHARGE_CAP_US: u64 = 4_000_000;
+
+/// Contended step time per class. `*_wall_us` is the raw measured wall time; `*_charged_us` is
+/// the time charged to the share credit, each step capped at [`SHARE_CHARGE_CAP_US`]. The share
+/// controller targets charged time, so it equals the wall-time share only while every step is
+/// under the cap. `forced_*` is the part of each that steps the ceiling `W` forced against the
+/// share took, and how many such steps there were.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShareStats {
+    pub prefill_wall_us: u64,
+    pub decode_wall_us: u64,
+    pub prefill_charged_us: u64,
+    pub decode_charged_us: u64,
+    pub forced_prefill_wall_us: u64,
+    pub forced_decode_wall_us: u64,
+    pub forced_prefill_charged_us: u64,
+    pub forced_decode_charged_us: u64,
+    pub forced_prefill_steps: u64,
+    pub forced_decode_steps: u64,
+}
+
+impl ShareStats {
+    fn record(&mut self, class: StepClass, forced: bool, wall_us: u64, charged_us: u64) {
+        let (wall, charged, forced_wall, forced_charged, forced_steps) = match class {
+            StepClass::Prefill => (
+                &mut self.prefill_wall_us,
+                &mut self.prefill_charged_us,
+                &mut self.forced_prefill_wall_us,
+                &mut self.forced_prefill_charged_us,
+                &mut self.forced_prefill_steps,
+            ),
+            StepClass::Decode => (
+                &mut self.decode_wall_us,
+                &mut self.decode_charged_us,
+                &mut self.forced_decode_wall_us,
+                &mut self.forced_decode_charged_us,
+                &mut self.forced_decode_steps,
+            ),
+        };
+        *wall = wall.saturating_add(wall_us);
+        *charged = charged.saturating_add(charged_us);
+        if forced {
+            *forced_wall = forced_wall.saturating_add(wall_us);
+            *forced_charged = forced_charged.saturating_add(charged_us);
+            *forced_steps += 1;
+        }
+    }
+}
+
+/// Which class a contended step served, so `charge_step` knows where its time goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepClass {
+    Decode,
+    Prefill,
+}
+
 /// Real-server lane lifecycle tracker, starvation-bounded step builder (`wait_ticks <= W`),
-/// and cancel-in-step barrier used directly inside `src/serve.rs::scheduler`.
+/// GPU-time share between prefill and decode, and cancel-in-step barrier used directly
+/// inside `src/serve.rs::scheduler`.
 pub struct ServeStepPlanner {
     states: Vec<LaneState>,
     wait_ticks: Vec<u32>,
     in_step: Vec<usize>,
     max_bypass: u32,
+    /// Target percent of charged step time (each step capped at 4 s) for prefill while both classes are runnable (0 = ticks only).
+    prefill_share: u32,
+    /// Share credit in percent-microseconds: decode time adds `share * t`, prefill time
+    /// subtracts `(100 - share) * t`. Prefill is owed a step while it is `>= 0`.
+    credit: i64,
+    /// Class of the planned step when it was contended, until `charge_step` consumes it.
+    pending: Option<StepClass>,
+    /// The pending step was chosen by the ceiling `W` against the share.
+    pending_forced: bool,
+    stats: ShareStats,
 }
 
 impl ServeStepPlanner {
@@ -2382,7 +2452,71 @@ impl ServeStepPlanner {
             wait_ticks: vec![0; nlanes],
             in_step: Vec::new(),
             max_bypass,
+            prefill_share: 0,
+            credit: 0,
+            pending: None,
+            pending_forced: false,
+            stats: ShareStats::default(),
         }
+    }
+
+    /// Give prefill `percent` of GPU wall time while decoders are also runnable. `0` keeps
+    /// the pure tick policy (prefill only at the bypass ceiling `W`).
+    pub fn with_prefill_share(mut self, percent: u32) -> Self {
+        assert!(percent <= 100, "prefill share is a percent in 0..=100");
+        self.prefill_share = percent;
+        self
+    }
+
+    pub fn prefill_share(&self) -> u32 {
+        self.prefill_share
+    }
+
+    pub fn credit(&self) -> i64 {
+        self.credit
+    }
+
+    pub fn pending(&self) -> Option<StepClass> {
+        self.pending
+    }
+
+    /// Wall time measured and charged per class while contended, and the part the ceiling forced.
+    pub fn share_stats(&self) -> ShareStats {
+        self.stats
+    }
+
+    /// Charge the measured wall time of the step just executed to its class. Time is an
+    /// argument: the server passes the step's measured duration, tests pass synthetic ones.
+    /// A step planned without contention charges nothing. The credit stays within one capped
+    /// step either side of zero.
+    ///
+    /// The ceiling `W` is the hard guarantee whenever the step token budget covers every
+    /// runnable lane (serve refuses more lanes than its prefill chunk): no runnable lane of
+    /// either class is bypassed more than `W` steps in a row (`specs/ServeStepBypass.tla`).
+    /// With a smaller budget a prefill step cannot serve every urgent lane and the bound can
+    /// fail (`BypassSmallBudget`). The time share is conditional on the ceiling, and it is a
+    /// share of charged time: each step's measured time capped at [`SHARE_CHARGE_CAP_US`]. It
+    /// equals the share of raw wall time while every step is under the cap; with longer steps
+    /// it does not (4 s prefill against 8 s decode steps both charge 4 s, so three prefills to
+    /// two decodes meet a 60% share of charged time with 43% of the wall time). Over any
+    /// contended window, leaving out the steps `W` forced against the share, each class gets
+    /// its target share of charged time to within one capped step (`specs/CacheScheduler.tla`,
+    /// `PrefillShareFloor` and `DecodeShareFloor`). When the target is not feasible under `W`
+    /// (for example 1 ms prefill chunks against 100 ms decode steps: 16 chunks take 16 ms, then
+    /// a decoder reaches `W`), the shortfall is exactly the time of those forced steps, counted
+    /// in [`ShareStats`] (raw and charged separately).
+    pub fn charge_step(&mut self, elapsed_us: u64) {
+        let Some(class) = self.pending.take() else { return };
+        let cap = SHARE_CHARGE_CAP_US as i64;
+        let t = elapsed_us.clamp(1, SHARE_CHARGE_CAP_US) as i64;
+        let forced = std::mem::take(&mut self.pending_forced);
+        self.stats.record(class, forced, elapsed_us, t as u64);
+        let share = i64::from(self.prefill_share);
+        let delta = match class {
+            StepClass::Decode => share * t,
+            StepClass::Prefill => -(100 - share) * t,
+        };
+        self.credit = (self.credit + delta).clamp(-(100 - share) * cap, share * cap);
     }
 
     pub fn state(&self, lane: usize) -> LaneState {
@@ -2448,15 +2582,24 @@ impl ServeStepPlanner {
         }
     }
 
-    /// Deterministically plan the next GPU step (decode-first with strict starvation ceiling `W`):
-    /// 1. Active 1-token decoding lanes (`need_dec`) always win whenever `!need_dec.is_empty()`,
-    ///    UNLESS a runnable prefiller reached the starvation ceiling `W` (`max_pf_w >= W`)
-    ///    while no runnable decoder is at/above it (`max_dec_w < max_pf_w`).
+    /// Deterministically plan the next GPU step (GPU-time share with strict starvation ceiling `W`):
+    /// 1. When both classes are runnable, prefill runs if the share credit is `>= 0` (prefill is
+    ///    behind its `prefill_share` of measured step time) and no decoder has reached `W`, or if a
+    ///    runnable prefiller reached `W` (`max_pf_w >= W`) while no runnable decoder is at/above it
+    ///    (`max_dec_w < max_pf_w`). Otherwise the active 1-token decoding lanes (`need_dec`) run.
+    ///    With `prefill_share == 0` decode always wins until the prefill ceiling (the tick policy).
     /// 2. Otherwise prefill chunks sliced up to `step_token_budget` (aligned to 64-token
-    ///    boundaries unless finishing a prompt), reserving >= 1 token per ceiling prefiller.
+    ///    boundaries unless finishing a prompt), longest-waiting first, reserving >= 1 token per
+    ///    prefiller at `W`, and per prefiller at `W - 1` when a decoder is at `W - 1`: that decoder
+    ///    reaches `W` in this step and must run next, so no prefiller may reach `W` with it.
     ///
-    /// Transitions chosen lanes `Ready -> InStep`, resets their `wait_ticks = 0`, and
-    /// increments `wait_ticks` on every bypassed runnable lane (enforcing `wait_ticks <= W`).
+    /// Transitions chosen lanes `Ready -> InStep`, resets their `wait_ticks = 0`, and counts
+    /// every bypassed runnable lane exactly (no saturation, so a late service would show). A lane
+    /// that is not runnable is not bypassed: its age is kept but capped at `W - 1`, so it cannot
+    /// come back at `W` against a lane that has waited `W` steps in a row. With the budget
+    /// covering every runnable lane (`step_token_budget` >= runnable lanes, each served lane
+    /// takes at least one token), no runnable lane is bypassed more than `W` consecutive steps
+    /// (`specs/ServeStepBypass.tla`, `BypassBound`). A smaller budget is outside the bound.
     pub fn plan_and_begin_step(
         &mut self,
         inputs: &[ServeLaneInput],
@@ -2477,20 +2620,46 @@ impl ServeStepPlanner {
             .map(|(i, _)| i)
             .collect();
 
-        if need_dec.is_empty() && need_pf.is_empty() {
-            return None;
+        self.pending = None;
+        self.pending_forced = false;
+        // A lane that is not runnable is not bypassed by this step: keep its age, capped at
+        // W - 1 (`Rested` in specs/ServeStepBypass.tla).
+        let rested = self.max_bypass - 1;
+        for (i, wait) in self.wait_ticks.iter_mut().enumerate() {
+            let runnable = inputs.get(i).is_some_and(|inp| inp.needs_decode() || inp.needs_prefill());
+            if !(self.states[i] == LaneState::Ready && runnable) {
+                *wait = (*wait).min(rested);
+            }
+        }
+        if need_dec.is_empty() || need_pf.is_empty() {
+            // The share measures time only while both classes wait; each contention starts at 0.
+            self.credit = 0;
+            if need_dec.is_empty() && need_pf.is_empty() {
+                return None;
+            }
         }
 
         let max_dec_w = need_dec.iter().map(|&i| self.wait_ticks[i]).max();
         let max_pf_w = need_pf.iter().map(|&i| self.wait_ticks[i]).max();
 
-        // Pick decode vs prefill batch:
-        // - Active decoders burst up to W steps while all prefillers remain below W.
+        // Pick decode vs prefill batch while both classes wait:
+        // - Prefill is owed GPU time while the share credit is >= 0, unless a decoder has
+        //   reached the ceiling W (so no decoder is bypassed more than W steps).
         // - Once a prefiller reaches W (and no decoder is at/above pw), prefill preempts so wait_ticks <= W.
+        // - Otherwise decode. With share 0 this is the pure W-tick policy.
+        let share_owed = self.prefill_share > 0 && self.credit >= 0;
         let choose_decode = match (max_dec_w, max_pf_w) {
             (Some(_), None) => true,
             (None, Some(_)) => false,
-            (Some(dw), Some(pw)) => !(pw >= self.max_bypass && dw < pw),
+            (Some(dw), Some(pw)) => {
+                let prefill_ceiling = pw >= self.max_bypass && dw < pw;
+                let share_turn = share_owed && dw < self.max_bypass;
+                let decode = !(prefill_ceiling || share_turn);
+                self.pending = Some(if decode { StepClass::Decode } else { StepClass::Prefill });
+                // Steps the ceiling forced against the share: excused from the share target.
+                self.pending_forced = if decode { share_owed && dw >= self.max_bypass } else { !share_turn };
+                decode
+            }
             (None, None) => return None,
         };
 
@@ -2504,7 +2673,11 @@ impl ServeStepPlanner {
             let mut pf = need_pf.clone();
             // Longest-waiting (and ceiling >= W) prefill lanes first.
             pf.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), i));
-            let ceiling_cnt = pf.iter().filter(|&&i| self.wait_ticks[i] >= self.max_bypass).count();
+            let reserve_at = match max_dec_w {
+                Some(dw) if dw + 1 >= self.max_bypass => self.max_bypass - 1,
+                _ => self.max_bypass,
+            };
+            let ceiling_cnt = pf.iter().filter(|&&i| self.wait_ticks[i] >= reserve_at).count();
             let mut budget = step_token_budget.max(1);
             let mut spans = Vec::new();
             let mut chosen = Vec::new();
@@ -2538,7 +2711,7 @@ impl ServeStepPlanner {
         }
         for &i in need_dec.iter().chain(&need_pf) {
             if !chosen_set.contains(&i) {
-                self.wait_ticks[i] = (self.wait_ticks[i] + 1).min(self.max_bypass);
+                self.wait_ticks[i] = self.wait_ticks[i].saturating_add(1);
             }
         }
         self.in_step = chosen;
