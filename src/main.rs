@@ -76,20 +76,7 @@ options:
   --top-p P, --top-k K, --seed S
   --greedy          same as --temp 0
   --hide-thinking   do not print the reasoning stream
-  --exact           lossless and fully deterministic inference (disables default --kv4 and --sparse-topk on chat/run)
-  --fp16            use 16-bit FP16 K/V cache (overrides default --kv4 on chat/run)
-  --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
-                    temporary file and is read back for every token (slower generation)
-  --kv8             8-bit K/V cache: half the cache memory vs fp16 (NOT exact)
-  --kv4             4-bit WHT + Lloyd-Max K/V cache (~3.88x smaller than fp16; default on chat/run)
-  --full-attn-budget N
-                    opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
-  --sparse-topk N   dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (default 128 on chat/run above 64K)
-  --no-sparse-topk  disable dynamic WHT-2bit-sketch Top-K Full block retrieval
-  --sparse-anchors N
-                    pinned prefix 64-token Full blocks retained with --sparse-topk (default 16 on chat/run; 4 when --sparse-topk N is explicit)
-  --sparse-min-ctx N
-                    minimum sequence length in tokens before --sparse-topk activates (default 65536 on chat/run; 0 when --sparse-topk N is explicit)
+  --exact           lossless and fully deterministic inference (omit for default fast mode)
   --loopcd OMEGA    adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --raw             do not apply the chat template; print special tokens";
@@ -105,7 +92,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --allow-unauthenticated-non-loopback
                     explicitly allow a non-loopback bind without a key
   --lanes N         active inference lanes (defaults to this machine's tuning; at most the
-                    prefill chunk, INK_CHUNK, so one step can serve every lane)
+                    prefill chunk, so one step can serve every lane)
   --queue N         waiting requests (default 64)
   --response-timeout SECS
                     most time one response may take, from its request being read to its last byte,
@@ -126,31 +113,18 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --isolate-cache   give every request a distinct cache namespace (disables cross-request prefix reuse)
   --hide-cached-tokens
                     report 0 cached prompt tokens in API usage fields while keeping server cache reuse
-  --exact           lossless and fully deterministic inference (disables default --kv4, --sparse-topk, and --kv-stitch)
-  --fp16            use 16-bit FP16 K/V cache (overrides default --kv4)
-  --kv8             8-bit K/V cache: doubles BlockPool capacity and halves KV bandwidth vs fp16 (NOT exact)
-  --kv4             4-bit WHT + Lloyd-Max K/V cache (~3.88x BlockPool capacity, exact FP32 retained cs; default ON)
+  --exact           lossless and fully deterministic inference (omit for default fast mode)
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --dspark PATH     opt-in DSpark drafter GGUF for speculative decoding (default: off)
   --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
-  --full-attn-budget N
-                    opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
-  --sparse-topk N   dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (default 128 above 64K)
-  --no-sparse-topk  disable dynamic WHT-2bit-sketch Top-K Full block retrieval
-  --sparse-anchors N
-                    pinned prefix 64-token Full blocks retained with --sparse-topk (default 16; 4 when --sparse-topk N is explicit)
-  --sparse-min-ctx N
-                    minimum sequence length in tokens before --sparse-topk activates (default 65536; 0 when --sparse-topk N is explicit)
-  --kv-stitch       Zero-RoPE shifted-span KV stitching across requests (default ON)
-  --no-kv-stitch    explicitly disable shifted-span KV stitching (even when --ikv-dir is set)
-  --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env; implies --kv-stitch unless --no-kv-stitch)
+  --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env)
   --ikv-key-env NAME
                     use a >= 32-byte HMAC-SHA256 secret key from the named environment variable (required with --ikv-dir)
   -n MAX            positive default Chat Completions reply budget (default 16384, or half of --ctx when --ctx is
                     16384 or less)";
 
 const IKV_USAGE: &str = "usage:
-  inky ikv pack -i <file_or_dir> -o <file.ikv_or_dir> --ikv-key-env <NAME> [-m PATH] [-c N] [--kv4|--kv8|--fp16|--exact] [--no-mpp]
+  inky ikv pack -i <file_or_dir> -o <file.ikv_or_dir> --ikv-key-env <NAME> [-m PATH] [-c N] [--exact] [--no-mpp]
   inky ikv inspect <file.ikv> [--ikv-key-env <NAME>]
 
 subcommands:
@@ -164,10 +138,7 @@ pack options:
                     mandatory environment variable holding the >= 32-byte HMAC-SHA256 secret key
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
   -c, --ctx N       packing context cap (default auto, maximum 2097152, rounded up to a multiple of 64)
-  --kv4             pack 4-bit WHT-KV4 rows (kvb=66; default, matching inky serve)
-  --kv8             pack 8-bit K/V rows (kvb=1)
-  --fp16            pack 16-bit FP16 K/V rows (kvb=2)
-  --exact           pack 16-bit FP16 K/V rows using the lossless deterministic prefill path (kvb=2)
+  --exact           lossless and fully deterministic 16-bit K/V packing (omit for default fast mode)
   --no-mpp          disable Metal 4 MPP tensor kernels during packing";
 
 fn cli_error(error: String) -> ! {
@@ -521,6 +492,7 @@ fn parse_serve(
             "--isolate-cache" => o.isolate_cache = true,
             "--hide-cached-tokens" => o.hide_cached_tokens = true,
             "--exact" => explicit_exact = true,
+            // Deprecated hidden per-feature flags; still accepted for fleet/test compatibility:
             "--fp16" => explicit_fp16 = true,
             "--kv8" => explicit_kv8 = true,
             "--kv4" => explicit_kv4 = true,
@@ -701,6 +673,7 @@ fn parse_ikv_args(
                     "-o" | "--output" => output = Some(std::path::PathBuf::from(val()?)),
                     "-m" | "--model" => model = val()?.into(),
                     "-c" | "--ctx" => ctx = Some(parse_context(flag, val()?)?),
+                    // Deprecated hidden per-feature flags; still accepted for fleet/test compatibility:
                     "--kv4" => explicit_kv4 = true,
                     "--kv8" => explicit_kv8 = true,
                     "--fp16" => explicit_fp16 = true,
@@ -811,6 +784,36 @@ mod cli_tests {
         // Reject finite drift exceeding either max_abs or max_kl:
         let drifted = [3.5f32, -4.0, -2.0, 4.0];
         assert!(check_logit_tolerance_row(&base, &drifted, 20.0, 0.05, 1.0).is_err());
+    }
+
+    #[test]
+    fn help_exposes_only_two_modes_while_deprecated_per_feature_flags_still_parse() {
+        for help in [USAGE, SERVE_USAGE, IKV_USAGE] {
+            assert!(help.contains("--exact"), "help must advertise --exact");
+            for hidden in [
+                "--kv4",
+                "--kv8",
+                "--fp16",
+                "--kv-disk",
+                "--sparse-topk",
+                "--no-sparse-topk",
+                "--sparse-anchors",
+                "--sparse-min-ctx",
+                "--full-attn-budget",
+                "--kv-stitch",
+                "--no-kv-stitch",
+            ] {
+                assert!(!help.contains(hidden), "help must not advertise deprecated flag {hidden}");
+            }
+        }
+        // Deprecated flags remain accepted so existing fleet/CI scripts do not break:
+        let cli = |args: &[&str]| parse_cli_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert!(cli(&["run", "--kv4", "--sparse-topk", "64", "--sparse-anchors", "8", "--sparse-min-ctx", "4096"]).is_ok());
+        assert!(cli(&["run", "--fp16", "--no-sparse-topk", "--full-attn-budget", "1024"]).is_ok());
+        assert!(cli(&["check", "--kv8"]).is_ok());
+        assert!(cli(&["check", "--kv-disk"]).is_ok());
+        assert!(serve_args(&["--kv4", "--sparse-topk", "64", "--kv-stitch"]).is_ok());
+        assert!(serve_args(&["--fp16", "--no-sparse-topk", "--no-kv-stitch", "--full-attn-budget", "1024"]).is_ok());
     }
 
     #[test]
@@ -1760,6 +1763,7 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
             "-c" | "--ctx" => o.ctx = parse_context(a, v()?)?,
             "--raw" => o.raw = true,
             "--exact" => explicit_exact = true,
+            // Deprecated hidden per-feature flags; still accepted for fleet/test compatibility:
             "--fp16" => explicit_fp16 = true,
             "--kv8" => explicit_kv8 = true,
             "--kv4" => explicit_kv4 = true,

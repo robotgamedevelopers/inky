@@ -6,7 +6,7 @@
 
 **The target is the Apple M5 Max MacBook Pro with 128 GB of memory**: inky is tuned and measured on it. The next target is an M5 Ultra Mac Studio. inky targets the M5 family specifically: its fast paths use the M5 GPU's neural accelerators (Metal 4), and the published performance numbers are measured on an M5 Max unless a table names another machine. Other Apple silicon Macs run inky on fallback kernels (CI and development use an M3 Ultra), but they are not tuned, benchmarked or supported targets.
 
-**The weights are used as the GGUF ships them.** No quantization beyond the GGUF's own (for example, the published `Q4_K_M` weights) and no int8 activations. The K/V cache is where inky compresses. By default `serve`, `chat` and `run` store keys and values in a 4-bit format (`--kv4`), and past 64K tokens of context each step reads only the most relevant full-attention blocks (`--sparse-topk`). `--exact`: lossless and fully deterministic. Default: fast, lossy, run-to-run deterministic (`--exact` keeps a 16-bit cache and uses the lossless deterministic prefill path). The speed comes from many lanes in one step, which turns many small operations into a few wide ones, from using everything the hardware offers, and from a cache small enough to hold many long contexts at once.
+**The weights are used as the GGUF ships them.** No quantization beyond the GGUF's own (for example, the published `Q4_K_M` weights) and no int8 activations. **inky has two modes:** `--exact`: lossless and fully deterministic. Default: fast, lossy, run-to-run deterministic. By default `serve`, `chat` and `run` compress keys and values to 4 bits, retrieve the most relevant full-attention blocks past 64K tokens of context, reuse shifted K/V spans on `serve`, and run prefill attention on the M5 tensor cores; passing `--exact` keeps a 16-bit K/V cache over every token and runs the lossless deterministic prefill path. The speed comes from many lanes in one step, which turns many small operations into a few wide ones, from using everything the hardware offers, and from a cache small enough to hold many long contexts at once.
 
 **Give the GPU the memory.** macOS lets the GPU wire about 107.5 GiB of a 128 GB Mac by default. More memory is more lanes at long context, so raise the limit:
 
@@ -86,13 +86,7 @@ INKY_SERVE_KEY="$YOUR_SECRET" \
 | `--loopcd OMEGA` | `0` (disabled) | Default adaptive `LoopCD-Logits` contrast weight $\omega_{\max} \in [0, 4]$; overridable per request via JSON `loopcd_omega` |
 | `--isolate-cache` | off | Give every request a distinct cache namespace (disables cross-request prefix reuse and cache-timing/count inference) |
 | `--hide-cached-tokens` | off | Report `0` cached prompt tokens in HTTP usage fields while keeping internal server prefix reuse |
-| `--kv4` | on | 4-bit K/V cache, the default: about 3.9 times the paged `BlockPool` capacity of the 16-bit cache (not exact) |
-| `--kv8` | off | 8-bit K/V cache in place of the 4-bit one: twice the capacity of the 16-bit cache (not exact) |
-| `--fp16` | off | 16-bit K/V cache in place of the 4-bit one |
-| `--exact` | off | Exact mode: 16-bit K/V cache, and no `--sparse-topk` or `--kv-stitch` |
-| `--sparse-topk N` | 128, past 64K tokens of context | Each step reads the `N` most relevant 64-token full-attention blocks instead of all of them. `--no-sparse-topk` turns it off. `--sparse-anchors N` (16) pins that many prefix blocks; `--sparse-min-ctx N` (65536) sets where it starts. |
-| `--full-attn-budget N` | off | Keep 64 sink tokens and the `N - 64` most recent keys on full-attention passes (`N` at least 128) |
-| `--kv-stitch` | on | Reuse K/V for a span of tokens that appears at a different position in a later request. `--no-kv-stitch` turns it off. |
+| `--exact` | off | Lossless and fully deterministic inference (16-bit K/V cache, full attention, deterministic prefill). Omit for the default fast, lossy, run-to-run deterministic mode. |
 | `--ikv-dir DIR` | unset | Mount pre-compiled `.ikv` K/V cartridges from `DIR` at startup. Requires `--ikv-key-env NAME`, an environment variable holding an HMAC-SHA256 key of at least 32 bytes. |
 | `--thinking-budget N` | 0 (unlimited) | Hard cap on thinking tokens per reply |
 | `--dspark PATH` | unset | DSpark drafter GGUF for speculative decoding; `--draft-k N` (3) sets draft tokens per verify step, 1 to 4 |
@@ -171,10 +165,9 @@ cargo build --release
 ./target/release/inky run -f prompt.txt --greedy  # greedy = fully GPU-pipelined, fastest
 ./target/release/inky bench -f prompt.txt -n 256  # prefill + decode throughput
 ```
-Options: `--effort none|minimal|low|medium|high|xhigh`, `--temp/--top-p/--top-k/--seed`, `--system`, `-c CTX`,
-`--hide-thinking`, `--raw`, `--loopcd OMEGA` (0 to 4, starting with the first output token and incompatible with `--kv-disk`),
-`--kv-disk` (half of the exact K/V cache in memory, the rest streamed from SSD: slower
-generation, bit-identical output), `--kv8` (half-size 8-bit K/V cache, not exact - both in the limits section),
+Options: `--exact` (lossless and fully deterministic; omit for the default fast, lossy, run-to-run deterministic mode),
+`--effort none|minimal|low|medium|high|xhigh`, `--temp/--top-p/--top-k/--seed`, `--system`, `-c CTX`,
+`--hide-thinking`, `--raw`, `--loopcd OMEGA` (0 to 4, starting with the first output token),
 `-m model.gguf` (default: LM Studio's Inkling-2-Mini Q4_K_M). Requires macOS with Metal 4
 (M5 neural accelerators are used for prefill GEMMs and prefill attention).
 
@@ -354,37 +347,6 @@ src/tokenizer.rs      byte-level BPE + hand-written GPT-4o pre-tokenizer
 src/gguf.rs           zero-copy GGUF reader
 tools/ref_logits.cpp  llama.cpp reference-logit dumper (validation oracle)
 ```
-
-`inky prof -n POS` / `inky prof_pf -f prompt.txt` attribute GPU time per kernel class (skip-mask method);
-`INK_LANES=32 INK_CTXS=262000 inky prof --kv4 --sparse-topk 128 --sparse-anchors 16 --ref long.tokens` profiles a
-batched decode step of 32 disjoint lanes in `inky maxctx`'s setup with GPU timestamps, one timed encoder per run of
-same-kernel dispatches: every kernel class, summing to the profiled step's GPU time less the encoder transitions it
-reports as unattributed (`INK_PROF_KERNELS=1` adds the per-kernel rows);
-`inky kmoepf -f prompt.txt` times the MoE GEMMs alone on the prompt's real routing, `inky ksg` the tile kernel vs
-threadgroup size and fill, `inky kpeak` / `kmode` the tensor units' ceiling and precision modes, `inky kvdump` dumps the K/V payload, `inky kvscreen` measures how
-concentrated full attention is over its keys, and `INK_KVQ=kbits,vbits inky check` simulates a coarser cache.
-
-### Engine environment variables (`src/engine.rs`)
-
-The engine reads the following `INK_*` environment variables at startup or during execution (including under `inky serve`):
-
-| Variable | Default | Effect on serving and engine execution |
-|---|---|---|
-| `INK_CHUNK=N` | `4096` | Prefill batch chunk ceiling (multiple of 32 in `32..=4096`). Also bounds `decode_span_limit()` (`min(128, chunk, batch_cap / 2)`); serving requires `--lanes <= decode_span_limit()`. |
-| `INK_NO_GRP_DEC=1` | unset (`0`) | Disables multi-query shared-KV decode grouping (`k_attn_grp_dec`), forcing `count = 1` solo decode groups (`k_attn_dec_solo`). |
-| `INK_NO_HGEMM=1` | unset | Disables the fp16-activation register-epilogue tensor GEMM path (`hgemm = false`). `inky serve` refuses to start when `hgemm` is disabled because batched decode requires it. |
-| `INK_NO_TENSOR=1` | unset | Disables Metal 4 `matmul2d` tensor GEMMs (`tensor = false`, `hgemm = false`), falling back to simdgroup matrices (`inky serve` requires `hgemm`). |
-| `INK_FUSE_COMB=1` | unset | Uses fused single-pass attention combine (`sep_comb = false`). `inky serve` requires separate split-attention combines and refuses to start if `INK_FUSE_COMB` is set. |
-| `INK_SEP_TOPK=1` | unset | Disables fused `k_moe_topk_route3`, running `k_topk_b` and `k_moe_route3` as separate dispatches. |
-| `INK_NO_TAIL=1` | unset | Disables the last-layer tail optimization during prefill (computes queries/FFN for all prefill rows instead of only the final 8 rows). |
-| `INK_NO_WARM=1` | unset | Skips the one-time GPU weight page pre-wiring pass at `Engine::load`. |
-| `INK_OLD_MIXB=1` | unset | Forces batched prefill residual depth-mixes (`mix_t`) onto the generic `k_mix` kernel instead of specialized `k_mix_b_*` dispatches. |
-| `INK_DBATCH_A=1` | unset | Stops `encode_decode` after stage A (attention/mix diagnostic cutoff; for `dbatch` profiling only, never set in production serving). |
-| `INK_HEADROOM=div,min` | `16,0` | Layer 2 contiguous KV growth slack (`need + max(need / div, min)` rounded to 64); no-op on `inky serve`'s paged `Lane::new_blocked` lanes. |
-| `INK_POISON_RANGE=lo,hi` | `0,usize::MAX` | Restricts `Engine::poison_scratch` word range `[lo, hi)` during diagnostic scratch-poisoning gates. |
-| `INK_SPLITS=N` | `8` | Target attention split count for the `--kv-disk` streaming tier (`CLI` single-lane mode). |
-| `INK_TIER_MIN=N`, `INK_TIER_HOT=N`, `INK_TIER_PIECE=MiB`, `INK_TIER_THREADS=N` | `512`, auto, `4`, `4` | `--kv-disk` activation threshold, forced hot-ring size (positions), per-read chunk size (MiB), and reader thread count. |
-| `INKY_MEMD_SOCKET=PATH` | `/private/var/db/inky/memd.sock` | Overrides the Unix domain socket path used to contact `inky memd` for inky mode. |
 
 ## Releasing
 
