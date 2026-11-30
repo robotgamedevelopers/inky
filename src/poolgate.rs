@@ -325,6 +325,11 @@ pub fn reference(path: &dyn StepPath, w: &Workload) -> Vec<Record> {
         for &(p0, t, dec) in &work {
             if dec { path.decode(&[(l, p0)]); } else { path.prefill(&[(l, p0, t)]); }
             let lg = path.logits(0);
+            assert!(
+                lg.iter().all(|x| x.is_finite()),
+                "poolgate reference produced nonfinite logit at step {}",
+                r.steps.len()
+            );
             r.steps.push(fnv(&lg));
             if dec || p0 + t == toks.len() { let tok = argmax(&lg); r.tokens.push(tok); path.set_token(l, p0 + t, tok); }
         }
@@ -399,6 +404,9 @@ pub fn poisoned(cand: &dyn Candidate, w: &Workload, sabotage: bool) -> Report {
             for (k, &i) in who.iter().enumerate() {
                 let (p0, t, _) = work[next[i]];
                 let lg = cand.logits(k);
+                if !lg.iter().all(|x| x.is_finite()) && Some(i) != sabotaged {
+                    stray_writes.push(format!("lane {i}: nonfinite logit at step {}", rec[i].steps.len()));
+                }
                 rec[i].steps.push(fnv(&lg));
                 if dec || p0 + t == w.prompts[i].len() { let tok = argmax(&lg); rec[i].tokens.push(tok); cand.set_token(lane[i].unwrap(), p0 + t, tok); }
                 next[i] += 1;
@@ -460,14 +468,14 @@ impl StepPath for Layer2<'_> {
     fn prefill(&self, spans: &[(LaneId, usize, usize)]) {
         self.run(|v| {
             let sp: Vec<Span> = spans.iter().map(|&(l, p0, t)| Span { lane: v[l].as_ref().unwrap(), p0, t }).collect();
-            let cb = self.eng.gpu.cmd(); self.eng.encode_spans(&cb, &sp, true, false); cb.commit(); cb.waitUntilCompleted();
+            let cb = self.eng.gpu.cmd(); self.eng.encode_spans(&cb, &sp, true, false); cb.commit(); crate::metal::wait_completed(&cb, "poolgate", 0).expect("poolgate GPU command failed");
         });
         self.rows.set((spans.len(), false));
     }
     fn decode(&self, spans: &[(LaneId, usize)]) {
         self.run(|v| {
             let sp: Vec<Span> = spans.iter().map(|&(l, p0)| Span { lane: v[l].as_ref().unwrap(), p0, t: 1 }).collect();
-            let cb = self.eng.gpu.cmd(); self.eng.encode_decode(&cb, &sp, true, false); cb.commit(); cb.waitUntilCompleted();
+            let cb = self.eng.gpu.cmd(); self.eng.encode_decode(&cb, &sp, true, false); cb.commit(); crate::metal::wait_completed(&cb, "poolgate", 0).expect("poolgate GPU command failed");
         });
         self.rows.set((spans.len(), true));
     }
@@ -867,7 +875,7 @@ impl<'a> Layer3Pool<'a> {
             let cb = self.eng.gpu.cmd();
             self.eng.encode_decode(&cb, &sp, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_completed(&cb, "poolgate", 0).expect("poolgate GPU command failed");
             (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
         };
         {
@@ -1028,7 +1036,7 @@ impl StepPath for Layer3Pool<'_> {
             let cb = self.eng.gpu.cmd();
             self.eng.encode_spans(&cb, &sp, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_completed(&cb, "poolgate", 0).expect("poolgate GPU command failed");
         }
         {
             let mut v = self.lanes.borrow_mut();
@@ -1052,7 +1060,7 @@ impl StepPath for Layer3Pool<'_> {
             let cb = self.eng.gpu.cmd();
             self.eng.encode_decode(&cb, &sp, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_completed(&cb, "poolgate", 0).expect("poolgate GPU command failed");
         }
         {
             let mut v = self.lanes.borrow_mut();
@@ -1334,7 +1342,7 @@ impl StepPath for ServePoolCandidate<'_> {
             let cb = self.eng.gpu.cmd();
             self.eng.encode_spans(&cb, &sp, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_completed(&cb, "poolgate", 0).expect("poolgate GPU command failed");
         }
         {
             let mut v = self.lanes.borrow_mut();
@@ -1418,7 +1426,7 @@ impl StepPath for ServePoolCandidate<'_> {
             let cb = self.eng.gpu.cmd();
             self.eng.encode_decode(&cb, &sp, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_completed(&cb, "poolgate", 0).expect("poolgate GPU command failed");
         }
         {
             let mut v = self.lanes.borrow_mut();
@@ -2198,5 +2206,39 @@ mod tests {
         let mut cs = vec![0u8; 16];
         corrupt_start_cs_for_sabotage(&mut cs);
         assert!(cs.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn poisoned_and_compare_reject_repeatable_nonfinite_logits() {
+        struct NanCand {
+            slot_mem: RefCell<Vec<u8>>,
+        }
+        impl StepPath for NanCand {
+            fn new_lane(&self, _toks: &[u32], _cap: usize) -> LaneId { 0 }
+            fn set_token(&self, _lane: LaneId, _pos: usize, _tok: u32) {}
+            fn prefill(&self, _spans: &[(LaneId, usize, usize)]) {}
+            fn decode(&self, _spans: &[(LaneId, usize)]) {}
+            fn logits(&self, _row: usize) -> Vec<f32> { vec![f32::NAN, 1.0, -0.5] }
+            fn end_lane(&self, _lane: LaneId) {}
+        }
+        impl PoisonPool for NanCand {
+            fn slot_count(&self, _kind: BlockKind) -> usize { 1 }
+            fn lane_slots(&self, _lane: LaneId) -> Vec<(BlockKind, Slot)> {
+                vec![(BlockKind::Window, Slot::new(1).unwrap()), (BlockKind::Full, Slot::new(1).unwrap())]
+            }
+            fn slot_bytes(&self, _kind: BlockKind, _slot: Slot) -> Option<(*mut u8, usize)> {
+                let mut m = self.slot_mem.borrow_mut();
+                Some((m.as_mut_ptr(), m.len()))
+            }
+        }
+        let w = Workload { prompts: vec![vec![1, 2, 3, 4]], chunks: vec![4], decode: 1 };
+        let cand_a = NanCand { slot_mem: RefCell::new(vec![0u8; 64]) };
+        let cand_b = NanCand { slot_mem: RefCell::new(vec![0u8; 64]) };
+        let run_a = poisoned(&cand_a, &w, false);
+        let run_b = poisoned(&cand_b, &w, false);
+        // Even though run_a.records and run_b.records have identical NaN bit hashes, compare MUST fail!
+        assert_eq!(run_a.records, run_b.records);
+        let err = compare(&run_a.records, &run_b).unwrap_err();
+        assert!(err.iter().any(|l| l.contains("nonfinite logit")), "expected nonfinite rejection, got {err:?}");
     }
 }

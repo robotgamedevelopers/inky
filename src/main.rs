@@ -3833,7 +3833,8 @@ fn defaultgate(o: &Opts) {
     const DEFAULT_VS_EXACT_MAX_KL: f64 = 0.50;
     const DEFAULT_VS_EXACT_MAX_ABS: f32 = 6.0;
 
-    let sabotage = std::env::var("INK_DEFAULTGATE_SABOTAGE").is_ok_and(|v| !v.is_empty() && v != "0");
+    let lane_sabotage = std::env::var("INK_DEFAULTGATE_SABOTAGE").is_ok_and(|v| !v.is_empty() && v != "0");
+    let stride_sabotage = std::env::var("INK_DEFAULTGATE_STRIDE_SABOTAGE").is_ok_and(|v| !v.is_empty() && v != "0");
     let long_toks: Vec<u32> = std::fs::read_to_string(&o.reference)
         .expect("--ref FILE.tokens")
         .lines()
@@ -3970,8 +3971,12 @@ fn defaultgate(o: &Opts) {
     let mut max_ex_kl = 0.0f64;
     let mut max_ex_abs = 0.0f32;
 
+    let mut lane_iso_failed = false;
+    let mut tol_failed = false;
+
     // Multi-lane decode isolation check (2 distinct lanes at `long[..256]` and `long[64..320]`):
-    // Under `INK_DEFAULTGATE_SABOTAGE=1`, swap the two decode spans at step 0 (seeded finite cross-lane leak!).
+    // Both lane 0 and lane 1 are compared against their own solo references.
+    // Under `INK_DEFAULTGATE_SABOTAGE=1`, swap the two decode spans at step 0 (seeded finite cross-lane leak).
     {
         let l0 = Lane::new(&eng_def);
         let l1 = Lane::new(&eng_def);
@@ -3987,25 +3992,26 @@ fn defaultgate(o: &Opts) {
             cb.commit();
             wait_gate(&cb, "defaultgate batch-iso prefill", 0);
         }
-        // Solo reference for lane 0 at pos 256:
-        let l0_solo = Lane::new(&eng_def);
-        {
-            let r = eng_def.on(&l0_solo);
+        let solo_ref_for = |seq: &[u32]| -> Vec<f32> {
+            let l_solo = Lane::new(&eng_def);
+            let r = eng_def.on(&l_solo);
             r.reset();
             r.reserve(264, false);
-            r.set_tokens(0, seq0);
+            r.set_tokens(0, seq);
             let cb = eng_def.gpu.cmd();
             r.encode_prefill(&cb, 0, 256, false, false);
             cb.commit();
             wait_gate(&cb, "defaultgate solo-ref prefill", 0);
             let cb2 = eng_def.gpu.cmd();
-            eng_def.encode_decode(&cb2, &[Span { lane: &l0_solo, p0: 256, t: 1 }], true, false);
+            eng_def.encode_decode(&cb2, &[Span { lane: &l_solo, p0: 256, t: 1 }], true, false);
             cb2.commit();
             wait_gate(&cb2, "defaultgate solo-ref decode", 256);
-        }
-        let want_solo0 = eng_def.span_logits(0).to_vec();
+            eng_def.span_logits(0).to_vec()
+        };
+        let want_solo0 = solo_ref_for(seq0);
+        let want_solo1 = solo_ref_for(seq1);
 
-        let spans = if sabotage {
+        let spans = if lane_sabotage {
             println!("INK_DEFAULTGATE_SABOTAGE: swapping lane 0 and lane 1 decode spans (finite cross-lane leak)");
             [Span { lane: &l1, p0: 256, t: 1 }, Span { lane: &l0, p0: 256, t: 1 }]
         } else {
@@ -4016,13 +4022,24 @@ fn defaultgate(o: &Opts) {
         cb.commit();
         wait_gate(&cb, "defaultgate batch-iso decode", 256);
         let got_batch0 = eng_def.span_logits(0).to_vec();
-        match check_logit_tolerance_row(&want_solo0, &got_batch0, softcap_c, DEFAULT_BATCH_MAX_KL, DEFAULT_BATCH_MAX_ABS)
-        {
-            Ok((kl, abs)) => {
-                max_cp_kl = max_cp_kl.max(kl);
-                max_cp_abs = max_cp_abs.max(abs);
+        let got_batch1 = eng_def.span_logits(1).to_vec();
+        for (lane_idx, want_solo, got_batch) in [(0usize, &want_solo0, &got_batch0), (1usize, &want_solo1, &got_batch1)] {
+            match check_logit_tolerance_row(
+                want_solo,
+                got_batch,
+                softcap_c,
+                DEFAULT_BATCH_MAX_KL,
+                DEFAULT_BATCH_MAX_ABS,
+            ) {
+                Ok((kl, abs)) => {
+                    max_cp_kl = max_cp_kl.max(kl);
+                    max_cp_abs = max_cp_abs.max(abs);
+                }
+                Err(err) => {
+                    lane_iso_failed = true;
+                    bad.push(format!("default multi-lane isolation failed on lane {lane_idx}: {err}"));
+                }
             }
-            Err(err) => bad.push(format!("default multi-lane isolation failed: {err}")),
         }
     }
 
@@ -4033,8 +4050,8 @@ fn defaultgate(o: &Opts) {
     let mut sum_ex_kl = 0.0f64;
     let mut n_ex_rows = 0usize;
     for &(name, ptoks, ndec) in &prompts {
-        let mut full_seq = if sabotage && name == "long256" {
-            // Seeded 1-token stride shift in prompt input on long256 so default-vs-exact also fails far outside bound.
+        let mut full_seq = if stride_sabotage && name == "long256" {
+            println!("INK_DEFAULTGATE_STRIDE_SABOTAGE: shifting long256 prompt stride by 1 token");
             long_toks[1..1 + ptoks.len()].to_vec()
         } else {
             ptoks.to_vec()
@@ -4088,7 +4105,7 @@ fn defaultgate(o: &Opts) {
                 max_cp_abs = max_cp_abs.max(abs);
                 println!("  {name} default crosspath (TC prefill vs decode): kl={kl:.3e} max_abs={abs:.4}");
             }
-            Err(err) => bad.push(format!("{name} default crosspath failed: {err}")),
+            Err(err) => { tol_failed = true; bad.push(format!("{name} default crosspath failed: {err}")); }
         }
 
         // Compare `def_pf` against `--exact` `pf`:
@@ -4104,7 +4121,7 @@ fn defaultgate(o: &Opts) {
                 prompt_worst_kl = prompt_worst_kl.max(kl);
                 prompt_worst_abs = prompt_worst_abs.max(abs);
             }
-            Err(err) => bad.push(format!("{name}:pf vs --exact failed: {err}")),
+            Err(err) => { tol_failed = true; bad.push(format!("{name}:pf vs --exact failed: {err}")); }
         }
 
         // Advance `ndec` decode steps on `lane_pf` and compare each step against `--exact`:
@@ -4131,7 +4148,7 @@ fn defaultgate(o: &Opts) {
                     prompt_worst_kl = prompt_worst_kl.max(kl);
                     prompt_worst_abs = prompt_worst_abs.max(abs);
                 }
-                Err(err) => bad.push(format!("{name}:dec{step} vs --exact failed: {err}")),
+                Err(err) => { tol_failed = true; bad.push(format!("{name}:dec{step} vs --exact failed: {err}")); }
             }
         }
         max_ex_kl = max_ex_kl.max(prompt_worst_kl);
@@ -4144,6 +4161,7 @@ fn defaultgate(o: &Opts) {
     // Also check `want_l2` vs `run_a` step-0 prefill logits on `ServePoolCandidate` (paged TC vs contiguous TC):
     let mean_ex_kl = if n_ex_rows > 0 { sum_ex_kl / n_ex_rows as f64 } else { f64::INFINITY };
     if bad.is_empty() && mean_ex_kl > DEFAULT_VS_EXACT_MEAN_KL {
+        tol_failed = true;
         bad.push(format!(
             "default vs --exact mean_kl={mean_ex_kl:.5} exceeded ceiling {DEFAULT_VS_EXACT_MEAN_KL:.5}"
         ));
@@ -4153,6 +4171,12 @@ fn defaultgate(o: &Opts) {
     if !bad.is_empty() {
         for b in &bad {
             println!("{b}");
+        }
+        if lane_iso_failed {
+            println!("DEFAULTGATE LANE ISOLATION FAILED");
+        }
+        if tol_failed {
+            println!("DEFAULTGATE TOLERANCE FAILED");
         }
         println!("DEFAULT DETERMINISM GATE FAILED");
         std::process::exit(1);

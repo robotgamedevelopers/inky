@@ -1796,7 +1796,7 @@ pub fn pack_path_with_mode(
     }
     let lane = if use_pooled { Lane::new_blocked(&eng, eff_ctx) } else { Lane::new(&eng) };
     let run = eng.on(&lane);
-    let mut model_fingerprint = eng.model_fingerprint();
+    let mut model_fingerprint = eng.persisted_model_fingerprint();
     if eng.kv4 {
         let kv4_digest = eng.kv4_codec_digest();
         model_fingerprint ^= u64::from_le_bytes(kv4_digest[0..8].try_into().unwrap());
@@ -2560,5 +2560,45 @@ mod tests {
                 && inspect_forged_err.to_string().contains("rule hmac"),
             "expected HmacMismatch on keyed inspect of forged cartridge, got: {inspect_forged_err}"
         );
+    }
+
+    #[test]
+    fn ikv_fp16_cartridge_distinguishes_exact_tensor_core_and_legacy_untagged_fingerprints() {
+        use crate::blocks::PrefillArithMode;
+        let dir = ScopedTestDir::new("ikv-arith-fp");
+        let key = IkvHmacKey::from_bytes(b"0123456789abcdef0123456789abcdef").unwrap();
+        let raw_gguf_fp = 0x1122_3344_5566_7788u64;
+        let exact_fp = PrefillArithMode::DeterministicSimd.persisted_model_fingerprint(raw_gguf_fp);
+        let tc_fp = PrefillArithMode::TensorCore.persisted_model_fingerprint(raw_gguf_fp);
+        assert_ne!(exact_fp, tc_fp);
+        assert_ne!(exact_fp, raw_gguf_fp);
+        assert_ne!(tc_fp, raw_gguf_fp);
+
+        let exact_cart = dir.path().join("exact_packed.ikv");
+        let tc_cart = dir.path().join("tc_packed.ikv");
+        let legacy_cart = dir.path().join("legacy_untagged.ikv");
+        write_synthetic_cartridge_opts(&exact_cart, 2, 65536, exact_fp, false, 64, Some(&key));
+        write_synthetic_cartridge_opts(&tc_cart, 2, 65536, tc_fp, false, 64, Some(&key));
+        write_synthetic_cartridge_opts(&legacy_cart, 2, 65536, raw_gguf_fp, false, 64, Some(&key));
+
+        assert!(MountedIkv::open_verified(&exact_cart, Some(2), Some(65536), Some(exact_fp), Some(false), Some(&key)).is_ok());
+        assert!(MountedIkv::open_verified(&tc_cart, Some(2), Some(65536), Some(tc_fp), Some(false), Some(&key)).is_ok());
+
+        for bad_path in [&exact_cart, &legacy_cart] {
+            let err = MountedIkv::open_verified(bad_path, Some(2), Some(65536), Some(tc_fp), Some(false), Some(&key)).unwrap_err();
+            assert!(
+                matches!(err, IkvError::ModelFingerprintMismatch { .. }) && err.to_string().contains("rule model_fingerprint"),
+                "expected ModelFingerprintMismatch for {}, got: {err}",
+                bad_path.display()
+            );
+        }
+        for bad_path in [&tc_cart, &legacy_cart] {
+            let err = MountedIkv::open_verified(bad_path, Some(2), Some(65536), Some(exact_fp), Some(false), Some(&key)).unwrap_err();
+            assert!(
+                matches!(err, IkvError::ModelFingerprintMismatch { .. }) && err.to_string().contains("rule model_fingerprint"),
+                "expected ModelFingerprintMismatch for {}, got: {err}",
+                bad_path.display()
+            );
+        }
     }
 }

@@ -590,6 +590,51 @@ pub fn select_sparse_topk_wide_tournament_cpu(
     out
 }
 
+/// Prefill attention arithmetic family that produced cached or persisted K/V and recurrent `cs` state.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PrefillArithMode {
+    /// Pre-v2.0.2 lossless deterministic simdgroup prefill (`--exact`, `--no-mpp`, `--kv8`, or `INK_NO_TC_ATTN=1`).
+    DeterministicSimd,
+    /// v2.0.2+ Apple M5 Metal 4 tensor-core prefill (`!exact && hgemm && !kv8 && INK_NO_TC_ATTN unset`).
+    TensorCore,
+}
+
+impl PrefillArithMode {
+    /// Non-zero 64-bit domain tag mixed into persisted spill/cartridge model fingerprints so:
+    /// (a) `--exact` (`DeterministicSimd`) and tensor-core FP16 (`TensorCore`) never alias, and
+    /// (b) legacy untagged pre-v2.0.3 FP16 state (tag `0`) never matches either mode.
+    #[inline]
+    pub const fn fingerprint_tag(self) -> u64 {
+        match self {
+            Self::DeterministicSimd => 0x494E_4B59_534D_3233, // "INKYSM23"
+            Self::TensorCore => 0x494E_4B59_5443_3233,        // "INKYTC23"
+        }
+    }
+
+    /// Canonical one-line marker written into `<spill-dir>/prefill.arith`.
+    #[inline]
+    pub const fn spill_marker_line(self) -> &'static str {
+        match self {
+            Self::DeterministicSimd => "prefill-arith-v1 simd-deterministic",
+            Self::TensorCore => "prefill-arith-v1 m5-tensor-core",
+        }
+    }
+
+    #[inline]
+    pub fn from_spill_marker_line(line: &str) -> Option<Self> {
+        match line.trim() {
+            "prefill-arith-v1 simd-deterministic" => Some(Self::DeterministicSimd),
+            "prefill-arith-v1 m5-tensor-core" => Some(Self::TensorCore),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn persisted_model_fingerprint(self, raw_gguf_fp: u64) -> u64 {
+        raw_gguf_fp ^ self.fingerprint_tag()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum KvMode {
     /// Exact FP16 (`256` bytes per 128-dim row, `kvb = 2`).
