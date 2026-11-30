@@ -282,7 +282,7 @@ kernel void k_moe_gemm(device const uchar * W [[buffer(0)]], device float * A [[
             const uint t = i / 32, r = i % 32;
             if (t < cnt) {
                 const float gt = sc[t * GM_BM + r], up = sc[t * GM_BM + 32 + r];
-                const float act = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
+                const float act = a.beta * tanh_sat(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh_sat(up / a.lbeta) : up);
                 A[a.out_off + (as0 + t) * a.ldo + tgp.x * 32 + r] = act;
             }
         }
@@ -414,7 +414,7 @@ kernel void k_moe_gemm_dec(device const uchar * W [[buffer(0)]], device float * 
             const uint t = i / (GM_RR / 2), r = i % (GM_RR / 2);
             if (t < cnt) {
                 const float gt = sc[t * GM_RR + r], up = sc[t * GM_RR + GM_RR / 2 + r];
-                const float act = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
+                const float act = a.beta * tanh_sat(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh_sat(up / a.lbeta) : up);
                 A[a.out_off + (as0 + t) * a.ldo + tgp.x * (GM_RR / 2) + r] = act;
             }
         }
@@ -1136,7 +1136,7 @@ kernel void k_moe_gemm_t(device const uchar * W [[buffer(0)]], device float * A 
             const uint t = i / 32, r = i % 32;
             if (t < cnt) {
                 const float gt = sc[t * GM_BM + r], up = sc[t * GM_BM + 32 + r];
-                const float act = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
+                const float act = a.beta * tanh_sat(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh_sat(up / a.lbeta) : up);
                 A[a.out_off + (as0 + t) * a.ldo + tgp.x * 32 + r] = act;
             }
         }
@@ -1444,7 +1444,7 @@ kernel void k_ctrl_apply_b(device const uchar * PB [[buffer(1)]], device float *
         const uint i = tid + k * 256;
         const float u = A[J.u_off + off + i];
         if (J.m_off == 0xFFFFFFFFu) o[k] = u;      // already applied by k_ctrl_gf
-        else { const float m = A[J.m_off + off + i]; o[k] = u - tanh(A[J.f_off + off + i]) * u + tanh(A[J.g_off + off + i]) * m; }
+        else { const float m = A[J.m_off + off + i]; o[k] = u - tanh_sat(A[J.f_off + off + i]) * u + tanh_sat(A[J.g_off + off + i]) * m; }
         ss += o[k] * o[k];
     }
     ss = tg_sum(ss, sh, sg, lane, 8);
@@ -1711,8 +1711,8 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
         if (t < cnt) {
             const float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
             const float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
-            const float4 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
-            const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+            const float4 su = a.lbeta > 0 ? a.lbeta * tanh_sat(up / a.lbeta) : up;
+            const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh_sat(gt / a.beta) / (1.0f + exp(-gt)) * su;
             *(device half4 *) (act + (ulong) (as0 + t) * FF + cb * 32 + r) = half4(o);
         }
     }
@@ -1937,8 +1937,8 @@ kernel void k_moe_dec_sg(device const uchar * W [[buffer(0)]], device float * A 
     if (t < uint(nt)) {
         const float4 gt = *(threadgroup const float4 *) (my_out + t * DEC_M + r4) * gsc;
         const float4 up = *(threadgroup const float4 *) (my_out + t * DEC_M + 8 + r4) * gsc;
-        const float4 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
-        const float4 o = (A[a.aw_off + as0 + ts0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+        const float4 su = a.lbeta > 0 ? a.lbeta * tanh_sat(up / a.lbeta) : up;
+        const float4 o = (A[a.aw_off + as0 + ts0 + t] * a.beta) * tanh_sat(gt / a.beta) / (1.0f + exp(-gt)) * su;
         *(device half4 *) (act + (ulong) (as0 + ts0 + t) * FF + cb * 8 + r4) = half4(o);
     }
 }
@@ -2057,7 +2057,7 @@ kernel void k_ctrl_gf(device const uchar * PB [[buffer(1)]], device float * A [[
             const float4 gn = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
             const float4 fg = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
             const float4 u = *(device const float4 *) (A + J.u_off + o), m = *(device const float4 *) (A + J.m_off + o);
-            *(device float4 *) (A + J.raw_off + o) = u - tanh(fg) * u + tanh(gn) * m;
+            *(device float4 *) (A + J.raw_off + o) = u - tanh_sat(fg) * u + tanh_sat(gn) * m;
         }
     }
 }

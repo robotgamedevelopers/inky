@@ -145,6 +145,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "moe_activation_saturates_large_gates_without_nan_m5",
+            "tests/nightly.sh",
+            "engine::tests::moe_activation_saturates_large_gates_without_nan_m5",
+        ),
+        (
+            "src/engine/tests.rs",
             "paged_verify_kv_snapshot_and_restore_covers_all_48_loop_passes",
             ".github/workflows/nightly.yml",
             "engine::tests::paged_verify_kv_snapshot_and_restore_covers_all_48_loop_passes",

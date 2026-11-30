@@ -2907,6 +2907,260 @@ fn native_checkpoint_nv4_gscale_and_mx8_metal_kernels() {
     assert!(spread_mx8 < 1e-4, "mx8 spread {spread_mx8}");
 }
 
+/// Large finite gate/up values must saturate the MoE SiTU activation, not turn it into NaN. Metal's default `tanh` returns 0
+/// from x ~ 43.67 and NaN from x ~ 44.36 (M3 Ultra and M5 Pro, MTLMathModeSafe), so gate = 192 with beta = 4 (tanh(48))
+/// used to poison the row. Drives the generic kernels (`k_moe_gu` decode, `k_moe_gemm` Metal 3 prefill) and, where the
+/// tensor ops compile, the specialized fp16 kernels (`k_moe_sg4/8`, `k_moe_dec_sg4/8`) against a CPU reference.
+/// Found by Stella. Ignored by default like the other M5 GPU tests; it runs on any Apple GPU (it reproduces on M3 too).
+#[test]
+#[ignore = "requires Metal GPU on M5 (also runs on M3)"]
+fn moe_activation_saturates_large_gates_without_nan_m5() {
+    use crate::blocks::{f16_bits_to_f32, f32_to_f16_bits};
+    use objc2_metal::MTLCreateSystemDefaultDevice;
+    if MTLCreateSystemDefaultDevice().is_none() {
+        return;
+    }
+    const BETA: f32 = 4.0;
+    const T: usize = 4; // tokens of the batched kernels
+    const K: usize = E;
+    const RB: usize = K / 32 * 34; // Q8_0 row bytes
+    // gate values (all exact in fp16): both signs, tanh(gate / 4) arguments 43.8 (old tanh 0), 44, 44.5, 48 (old NaN), up to 1e4
+    let gates: [f32; 22] = [
+        0.0, 1.5, -0.75, 3.0, -6.0, 10.0, -10.0, 40.0, -40.0, 41.0, 175.25, -175.25, 176.0, -176.0, 178.0, 192.0, -192.0,
+        200.0, 1000.0, -1000.0, 1e4, -1e4,
+    ];
+    let scales: [f32; T] = [1.0, -1.0, 0.5, 2.0]; // per-token x[0]; the gate of token t is scales[t] * gate
+    let aws: [f32; T] = [1.0, 0.5, 0.25, 0.125]; // routing weights (folded in by the fp16 kernels)
+    // up values: moderate when lbeta = 0 (the fp16 act output must not overflow), large when lbeta > 0 (saturated by tanh)
+    let ups_lin: [f32; 5] = [2.0, -3.0, 0.5, 1.0, -1.25];
+    let ups_sat: [f32; 7] = [1000.0, -1000.0, 1e4, -1e4, 400.0, 5.0, -2.0];
+
+    // one Q8_0 expert whose gate row i and up row FF + i hold (g_i, u_i) at k = 0, so a one-hot x reads them back exactly
+    let gu_of = |i: usize, ups: &[f32]| (gates[i % gates.len()], ups[(i / gates.len()) % ups.len()]);
+    let weights = |ups: &[f32]| -> Vec<u8> {
+        let mut w = vec![0u8; 2 * FF * RB];
+        for i in 0..FF {
+            let (g, u) = gu_of(i, ups);
+            for (row, v) in [(i, g), (FF + i, u)] {
+                let b = row * RB;
+                w[b..b + 2].copy_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+                w[b + 2] = 1; // q[0] = 1
+            }
+        }
+        w
+    };
+    let situ = |g: f32, u: f32, lbeta: f32| -> f64 {
+        let (g, u) = (g as f64, u as f64);
+        let su = if lbeta > 0.0 { lbeta as f64 * (u / lbeta as f64).tanh() } else { u };
+        BETA as f64 * (g / BETA as f64).tanh() / (1.0 + (-g).exp()) * su
+    };
+    // every mismatch per (kernel, lbeta): count and the first one, reported together at the end
+    let failures = std::cell::RefCell::new(std::collections::BTreeMap::<String, (usize, String)>::new());
+    let check = |name: &str, lbeta: f32, ups: &[f32], t: usize, i: usize, got: f32, scale_aw: f32, rel: f64| {
+        let (g, u) = gu_of(i, ups);
+        let s = scales[t];
+        let want = situ(s * g, s * u, lbeta) * scale_aw as f64;
+        let tol = rel * want.abs().max(1.0);
+        if !(got.is_finite() && (got as f64 - want).abs() <= tol) {
+            let mut f = failures.borrow_mut();
+            let entry = f.entry(format!("{name} lbeta={lbeta}")).or_insert((0, String::new()));
+            if entry.0 == 0 {
+                entry.1 = format!("token {t} row {i} gate={} up={}: got {got}, want {want}", s * g, s * u);
+            }
+            entry.0 += 1;
+        }
+    };
+    let report = |checked: usize| {
+        let f = failures.borrow();
+        let lines: Vec<String> = f.iter().map(|(k, (n, first))| format!("  {k}: {n} wrong, first {first}")).collect();
+        assert!(lines.is_empty(), "{} of {checked} activations wrong:\n{}", f.values().map(|v| v.0).sum::<usize>(), lines.join("\n"));
+    };
+
+    // A layout (f32 units): x [T][K] f32 | xh [T][K] f16 | tiles (uint4) | ntiles | aw [T] | sel [2*TOPK] | out [TOPK.max(T)][FF]
+    let x_off = 0usize;
+    let xh_off = x_off + T * K;
+    let tiles_off = xh_off + T * K / 2;
+    let ntiles_off = tiles_off + 4;
+    let aw_off = ntiles_off + 4;
+    let sel_off = aw_off + T;
+    let out_off = sel_off + 2 * TOPK;
+    let total = out_off + TOPK.max(T) * FF;
+    let fill_a = |a: &Buf| unsafe {
+        let p = a.contents().as_ptr() as *mut f32;
+        std::ptr::write_bytes(p, 0, total);
+        let ph = p.add(xh_off) as *mut u16;
+        for t in 0..T {
+            *p.add(x_off + t * K) = scales[t];
+            *ph.add(t * K) = f32_to_f16_bits(scales[t]);
+            *p.add(aw_off + t) = aws[t];
+        }
+        let tl = p.add(tiles_off) as *mut u32;
+        *tl = 0; // expert
+        *tl.add(1) = 0; // first gathered row
+        *tl.add(2) = T as u32; // rows in the tile
+        *(p.add(ntiles_off) as *mut u32) = 1;
+        for k in 0..TOPK {
+            *p.add(sel_off + k) = 0.0;
+            *p.add(sel_off + TOPK + k) = 1.0 / TOPK as f32;
+        }
+    };
+    let read_f32 = |a: &Buf, n: usize| unsafe { std::slice::from_raw_parts((a.contents().as_ptr() as *const f32).add(out_off), n).to_vec() };
+    let read_f16 = |a: &Buf, n: usize| -> Vec<f32> {
+        unsafe { std::slice::from_raw_parts((a.contents().as_ptr() as *const f32).add(out_off) as *const u16, n) }
+            .iter()
+            .map(|&h| f16_bits_to_f32(h))
+            .collect()
+    };
+
+    // generic kernels: the Metal 3 library the non-tensor path builds
+    let src3 = format!("#define NO_MPP 1\n{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let gpu3 = Gpu::new_with_lang(&src3, &["k_moe_gu", "k_moe_gemm"], false);
+    let mut checked = 0usize;
+    for (lbeta, ups) in [(0.0f32, &ups_lin[..]), (8.0f32, &ups_sat[..])] {
+        let w = gpu3.buffer_with(&weights(ups));
+        let pb = gpu3.buffer(16);
+        let a = gpu3.buffer(total * 4);
+
+        // k_moe_gu: one token (x = e0), TOPK slots all routed to expert 0; act = SiTU(gate, up) in f32
+        fill_a(&a);
+        let ma = MoeArgs {
+            sel_off: sel_off as u32,
+            x_off: x_off as u32,
+            norm_off: -1,
+            ss_off: -1,
+            eps: 1e-6,
+            gu_expert_bytes: (2 * FF * RB) as u32,
+            gu_row_bytes: RB as u32,
+            act_off: out_off as u32,
+            wscale: 1.0,
+            beta: BETA,
+            lbeta,
+            res_off: -1,
+            gu_type: 8,
+            no_state_write: 1,
+            ..Default::default()
+        };
+        let cb = gpu3.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&w, 0, 0);
+        e.buf(&pb, 0, 1);
+        e.buf(&a, 0, 2);
+        e.pso(&gpu3.pso("k_moe_gu"));
+        e.bytes(&ma, 5);
+        e.dispatch((FF / 4, TOPK, 1), 128);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        Engine::assert_cmd_ok(&cb, "k_moe_gu");
+        let out = read_f32(&a, TOPK * FF);
+        for k in 0..TOPK {
+            for i in 0..FF {
+                check("k_moe_gu", lbeta, ups, 0, i, out[k * FF + i], 1.0, 1e-4);
+                checked += 1;
+            }
+        }
+
+        // k_moe_gemm: one tile of T tokens (x_t = scales[t] * e0) through the simdgroup-matrix GEMM, f32 act
+        fill_a(&a);
+        let ga = MoeGemmArgs {
+            expert_bytes: (2 * FF * RB) as u32,
+            row_bytes: RB as u32,
+            wtype: 8,
+            nrows: (2 * FF) as u32,
+            k: K as u32,
+            x_off: x_off as u32,
+            tiles_off: tiles_off as u32,
+            ntiles_off: ntiles_off as u32,
+            out_off: out_off as u32,
+            ldo: FF as u32,
+            situ: 1,
+            beta: BETA,
+            lbeta,
+            ..Default::default()
+        };
+        let cb = gpu3.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&w, 0, 0);
+        e.buf(&a, 0, 2);
+        e.pso(&gpu3.pso("k_moe_gemm"));
+        e.bytes(&ga, 5);
+        e.dispatch((FF / 32, 1, 1), 128);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        Engine::assert_cmd_ok(&cb, "k_moe_gemm");
+        let out = read_f32(&a, T * FF);
+        for t in 0..T {
+            for i in 0..FF {
+                check("k_moe_gemm", lbeta, ups, t, i, out[t * FF + i], 1.0, 2e-3); // x and w are staged in half
+                checked += 1;
+            }
+        }
+    }
+
+    // specialized fp16 tensor kernels (Metal 4 tensor ops): act = aw * SiTU(gate, up), stored as half. Only on the chips
+    // whose engine runs them (M5 and later); M1..M4 take the generic path checked above.
+    let (chip, mem) = crate::tuning::this_machine();
+    if !crate::tuning::select(&chip, mem).use_mpp {
+        report(checked);
+        eprintln!("[moe_tanh_saturation] {checked} generic activations checked; {chip} has no tensor path, fp16 kernels skipped");
+        return;
+    }
+    let src4 = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let gpu4 = Gpu::new(&src4, &[]);
+    for (name, threads, cols) in
+        [("k_moe_sg8", 256, FF / 32), ("k_moe_sg4", 128, FF / 32), ("k_moe_dec_sg8", 256, FF / 8), ("k_moe_dec_sg4", 128, FF / 8)]
+    {
+        for (lbeta, ups) in [(0.0f32, &ups_lin[..]), (8.0f32, &ups_sat[..])] {
+            let w = gpu4.buffer_with(&weights(ups));
+            let a = gpu4.buffer(total * 4);
+            fill_a(&a);
+            let ha = MoeGemmHArgs {
+                w_lo: 0,
+                w_hi: 0,
+                expert_bytes: (2 * FF * RB) as u32,
+                row_bytes: RB as u32,
+                wtype: 8,
+                nrows: (2 * FF) as u32,
+                k: K as u32,
+                xh_off: xh_off as u32,
+                tiles_off: tiles_off as u32,
+                ntiles_off: ntiles_off as u32,
+                out_off: out_off as u32,
+                ldo: FF as u32,
+                situ: 1,
+                aw_off: aw_off as u32,
+                beta: BETA,
+                lbeta,
+                gs_lo: 0,
+                gs_hi: 0,
+                pad0: 0,
+                pad1: 0,
+            };
+            let cb = gpu4.cmd();
+            let e = Enc::new(&cb);
+            e.buf(&w, 0, 0);
+            e.buf(&a, 0, 2);
+            e.pso(&gpu4.pso(name));
+            e.bytes(&ha, 5);
+            e.dispatch((1, cols, 1), threads);
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            Engine::assert_cmd_ok(&cb, name);
+            let out = read_f16(&a, T * FF);
+            for t in 0..T {
+                for i in 0..FF {
+                    check(name, lbeta, ups, t, i, out[t * FF + i], aws[t], 2e-3);
+                    checked += 1;
+                }
+            }
+        }
+    }
+    report(checked);
+    eprintln!("[moe_tanh_saturation] {checked} activations finite and within tolerance of the CPU reference");
+}
+
 #[test]
 fn full_attn_decode_plan_reduces_key_reads_above_budget_and_matches_default_when_none() {
     let max_ctx = 16_384;

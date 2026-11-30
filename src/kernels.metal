@@ -224,6 +224,14 @@ inline float gscale_at(device const uchar * W, uint lo, uint hi, int e) {
 }
 inline float sigm(float x) { return 1.0f / (1.0f + exp(-x)); }
 
+// tanh that saturates. Metal's default tanh is wrong for large positive arguments on Apple GPUs even in MTLMathModeSafe
+// (measured on M3 Ultra and M5 Pro: 0 from x ~ 43.67, NaN from x ~ 44.36), and one NaN poisons a whole output row.
+// fp32 tanh is already 1 to within an ulp from |x| ~ 8.3, so |x| > 10 returns sign(x) and |x| <= 10 keeps the
+// default tanh bit for bit. select (not clamp) so a NaN argument still yields NaN instead of being hidden as -1.
+#define TANH_SAT 10.0f
+inline float  tanh_sat(float x)  { return select(tanh(x), sign(x), abs(x) > TANH_SAT); }
+inline float4 tanh_sat(float4 x) { return select(tanh(x), sign(x), abs(x) > TANH_SAT); }
+
 // sum over the whole threadgroup; every thread gets the result. sh must hold >= 32 floats.
 inline float tg_sum(float v, threadgroup float * sh, ushort sg, ushort lane, ushort nsg) {
     v = simd_sum(v);
@@ -847,7 +855,7 @@ kernel void k_ctrl_apply(device const uchar * PB [[buffer(1)]], device float * A
     float o = 0;
     if (p == 0) {
         const float u = A[J.u_off + toff + ch], m = A[J.m_off + toff + ch];
-        o = u - tanh(df) * u + tanh(dg) * m;
+        o = u - tanh_sat(df) * u + tanh_sat(dg) * m;
         A[J.res_out + toff + ch] = o;
     }
     const float ss = tg_sum(o * o, sh, sg, lane, 8);
@@ -1371,7 +1379,7 @@ kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * 
     const float g = a.gu_type == 200 ? gscale_at(W, a.gu_gs_lo, a.gu_gs_hi, e) * NV4_K : 1.0f;
     const float gt = simd_sum(sumf[0]) * g, up = simd_sum(sumf[1]) * g;
     if (lane == 0) {
-        const float act = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
+        const float act = a.beta * tanh_sat(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh_sat(up / a.lbeta) : up);
         A[a.act_off + k * FF + i] = act;
     }
 }
