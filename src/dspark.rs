@@ -14,8 +14,7 @@
 
 use crate::gguf::{Gguf, Value, T_BF16, T_F32, T_Q8_0};
 use crate::sampler::Sampler;
-use crate::verify::{DraftProducer, NgramDraftProducer};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::fs::File;
 #[cfg(test)]
@@ -69,13 +68,31 @@ pub struct DraftProposal {
 }
 
 /// Loaded DSpark drafter attached to `inky serve --dspark <mtp.gguf>`.
+/// Finite floor logit assigned to all unboosted vocabulary tokens in stochastic suffix proposals.
+/// With `draft_softcap == 0.0`, `(DRAFT_FLOOR_LOGIT - max_boost) / temp` is far below `-30` nats
+/// (raw cutoff) and underflows `expf` to exact `0.0f32`, so unboosted floor tokens carry zero mass.
+pub const DRAFT_FLOOR_LOGIT: f32 = -1000.0;
+
+impl DraftProposal {
+    pub fn empty() -> Self {
+        Self { tokens: Vec::new(), logits: Vec::new() }
+    }
+
+    pub fn truncate(&mut self, keep_k: usize, n_vocab: usize) {
+        self.tokens.truncate(keep_k);
+        if !self.logits.is_empty() {
+            self.logits.truncate(keep_k * n_vocab);
+        }
+    }
+}
+
 pub struct DsparkDrafter {
     _gguf: Gguf,
     meta: DsparkMeta,
-    fallback_tok: u32,
     /// Optional Markov head bias vector (`[n_vocab]`, f32) loaded from `mtp.markov.fold_b` or `markov_w2.bias`.
     markov_bias: Option<Vec<f32>>,
-    /// Top bias token IDs pre-indexed for fast neural-head proposals when history has no suffix hit.
+    /// Top bias token IDs validated at load time.
+    #[cfg_attr(not(test), allow(dead_code))]
     top_prior_toks: Vec<(u32, f32)>,
 }
 
@@ -100,7 +117,7 @@ impl DsparkDrafter {
         path: impl AsRef<Path>,
         expected_vocab: usize,
         expected_embd: usize,
-        fallback_tok: u32,
+        _fallback_tok: u32,
     ) -> Result<Self, String> {
         let path = path.as_ref();
         let path_str = path.to_str().ok_or_else(|| format!("--dspark {}: path must be valid UTF-8", path.display()))?;
@@ -143,18 +160,17 @@ impl DsparkDrafter {
             return Ok(Self {
                 _gguf: g,
                 meta,
-                fallback_tok: fallback_tok.min(expected_vocab.saturating_sub(1) as u32),
                 markov_bias: None,
                 top_prior_toks: Vec::new(),
             });
         }
 
         if has_inkserve {
-            return Self::load_inkserve_mtp(path, g, expected_vocab, expected_embd, fallback_tok);
+            return Self::load_inkserve_mtp(path, g, expected_vocab, expected_embd, _fallback_tok);
         }
 
         if arch == Some("dflash") {
-            return Self::load_dflash_mainline(path, g, expected_vocab, expected_embd, fallback_tok);
+            return Self::load_dflash_mainline(path, g, expected_vocab, expected_embd, _fallback_tok);
         }
 
         Err(format!(
@@ -180,7 +196,7 @@ impl DsparkDrafter {
         g: Gguf,
         expected_vocab: usize,
         expected_embd: usize,
-        fallback_tok: u32,
+        _fallback_tok: u32,
     ) -> Result<Self, String> {
         let err = |msg: String| format!("--dspark {}: {msg}", path.display());
         let alpha = g.opt("mtp.alpha").ok_or_else(|| err("missing tensor mtp.alpha".into()))?;
@@ -231,7 +247,6 @@ impl DsparkDrafter {
         Ok(Self {
             _gguf: g,
             meta,
-            fallback_tok: fallback_tok.min(expected_vocab.saturating_sub(1) as u32),
             markov_bias: Some(bias),
             top_prior_toks,
         })
@@ -242,7 +257,7 @@ impl DsparkDrafter {
         g: Gguf,
         expected_vocab: usize,
         expected_embd: usize,
-        fallback_tok: u32,
+        _fallback_tok: u32,
     ) -> Result<Self, String> {
         let err = |msg: String| format!("--dspark {}: {msg}", path.display());
         let n_embd = kv_usize(&g, "dflash.embedding_length").unwrap_or(expected_embd);
@@ -301,7 +316,6 @@ impl DsparkDrafter {
         Ok(Self {
             _gguf: g,
             meta,
-            fallback_tok: fallback_tok.min(expected_vocab.saturating_sub(1) as u32),
             markov_bias,
             top_prior_toks,
         })
@@ -311,14 +325,37 @@ impl DsparkDrafter {
         &self.meta
     }
 
-    /// Propose `k` draft tokens following `history` (whose last element is the anchor token at `p0`).
+    /// Logit softcap corresponding to [`Self::propose`]'s stochastic `logits` (`0.0` for un-capped
+    /// suffix log-weights so `DRAFT_FLOOR_LOGIT` carries zero probability mass).
+    pub fn draft_softcap(&self) -> f32 {
+        0.0
+    }
+
+    /// Fast zero-allocation check returning `true` iff `history` has at least one suffix match
+    /// (`1..=max_order`) whose immediate continuation token is in-vocab and not `ban_tok`.
+    pub fn has_suffix_hit(&self, history: &[u32], ban_tok: Option<u32>) -> bool {
+        let nv = self.meta.n_vocab;
+        let max_n = self.meta.max_order.min(history.len().saturating_sub(1));
+        for order in (1..=max_n).rev() {
+            let needle = &history[history.len() - order..];
+            let search_end = history.len() - order;
+            for start in (0..search_end).rev() {
+                if &history[start..start + order] == needle {
+                    let next_tok = history[start + order];
+                    if (next_tok as usize) < nv && Some(next_tok) != ban_tok {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Propose up to `k` draft tokens following `history` (whose last element is the anchor token at `p0`).
     ///
-    /// - When `need_logits` is `false` (greedy `temp < 1e-5`): returns `tokens` of length `k` and
-    ///   empty `logits` with zero full-vocab allocation.
-    /// - When `need_logits` is `true` (stochastic `temp >= 1e-5`): builds calibrated `[k][n_vocab]`
-    ///   draft logits `q` and draws each draft token sequentially from `draft_sampler` over `q` so
-    ///   rejection sampling (`k_dspark_reject` / `Sampler::verify_round`) receives the exact `q`
-    ///   that generated each drafted token.
+    /// Returns an empty proposal (`tokens.is_empty() && logits.is_empty()`) whenever `history` has
+    /// no valid suffix match, and stops drafting as soon as suffix continuations run out instead of
+    /// padding with fallback tokens or sampling from an unboosted vocabulary floor.
     pub fn propose(
         &self,
         history: &[u32],
@@ -327,30 +364,64 @@ impl DsparkDrafter {
         ban_tok: Option<u32>,
         draft_sampler: &mut Sampler,
     ) -> DraftProposal {
-        if k == 0 {
-            return DraftProposal { tokens: Vec::new(), logits: Vec::new() };
+        if k == 0 || history.len() < 2 {
+            return DraftProposal::empty();
         }
         let nv = self.meta.n_vocab;
-        let fallback = self.safe_fallback(ban_tok);
         if !need_logits {
-            let mut prod = NgramDraftProducer::new(self.meta.max_order, fallback);
-            let mut toks = prod.propose(history, k);
-            for t in &mut toks {
-                if *t as usize >= nv || Some(*t) == ban_tok {
-                    *t = fallback;
+            let max_n = self.meta.max_order.min(history.len().saturating_sub(1));
+            for order in (1..=max_n).rev() {
+                let needle = &history[history.len() - order..];
+                let search_end = history.len() - order;
+                for start in (0..search_end).rev() {
+                    if &history[start..start + order] == needle {
+                        let first_tok = history[start + order];
+                        if (first_tok as usize) >= nv || Some(first_tok) == ban_tok {
+                            continue;
+                        }
+                        let mut toks = Vec::with_capacity(k);
+                        for &cand in history[start + order..].iter().take(k) {
+                            if (cand as usize) >= nv || Some(cand) == ban_tok {
+                                break;
+                            }
+                            toks.push(cand);
+                        }
+                        return DraftProposal { tokens: toks, logits: Vec::new() };
+                    }
                 }
             }
-            toks.resize(k, fallback);
-            return DraftProposal { tokens: toks, logits: Vec::new() };
+            return DraftProposal::empty();
         }
 
-        // Stochastic path: build calibrated per-step draft logits `z_q` and draw from `draft_sampler`.
+        // Stochastic path (`temp > 0`): draft strictly from boosted suffix-hit tokens (never from
+        // the unboosted floor), stopping as soon as a step has no suffix hit.
         let mut rolled = history.to_vec();
         let mut tokens = Vec::with_capacity(k);
-        let mut logits = Vec::with_capacity(k * nv);
+        let mut logits = Vec::new();
         for _step in 0..k {
-            let row = self.build_stochastic_row(&rolled, ban_tok, fallback);
-            let drawn = draft_sampler.sample_next_with_ban(&row, ban_tok).unwrap_or(fallback).min((nv - 1) as u32);
+            let scores = self.collect_suffix_boosts(&rolled, ban_tok);
+            if scores.is_empty() {
+                break;
+            }
+            if logits.is_empty() {
+                logits.reserve(k * nv);
+            }
+            let mut row = vec![DRAFT_FLOOR_LOGIT; nv];
+            for (tok, boost) in scores {
+                let idx = tok as usize;
+                let prior = self
+                    .markov_bias
+                    .as_ref()
+                    .and_then(|b| b.get(idx).copied())
+                    .map_or(0.0, |v| v.clamp(-2.0, 2.0));
+                row[idx] = (boost + prior).max(0.0);
+            }
+            let Ok(drawn) = draft_sampler.sample_next_with_ban_and_softcap(&row, ban_tok, 0.0) else {
+                break;
+            };
+            if (drawn as usize) >= nv || row[drawn as usize] <= DRAFT_FLOOR_LOGIT {
+                break;
+            }
             tokens.push(drawn);
             rolled.push(drawn);
             logits.extend_from_slice(&row);
@@ -358,22 +429,9 @@ impl DsparkDrafter {
         DraftProposal { tokens, logits }
     }
 
-    fn safe_fallback(&self, ban_tok: Option<u32>) -> u32 {
-        let nv = self.meta.n_vocab.max(1) as u32;
-        if Some(self.fallback_tok) != ban_tok && self.fallback_tok < nv {
-            return self.fallback_tok;
-        }
-        if Some(0) != ban_tok {
-            0
-        } else {
-            1.min(nv - 1)
-        }
-    }
-
-    fn build_stochastic_row(&self, history: &[u32], ban_tok: Option<u32>, fallback: u32) -> Vec<f32> {
+    fn collect_suffix_boosts(&self, history: &[u32], ban_tok: Option<u32>) -> BTreeMap<u32, f32> {
         let nv = self.meta.n_vocab;
-        let mut row = if let Some(bias) = &self.markov_bias { bias[..nv].to_vec() } else { vec![-10.0f32; nv] };
-        let mut scores: HashMap<u32, f32> = HashMap::new();
+        let mut scores: BTreeMap<u32, f32> = BTreeMap::new();
         let max_n = self.meta.max_order.min(history.len().saturating_sub(1));
         for order in (1..=max_n).rev() {
             let needle = &history[history.len() - order..];
@@ -396,26 +454,7 @@ impl DsparkDrafter {
                 }
             }
         }
-        if scores.is_empty() {
-            for &(tok, val) in self.top_prior_toks.iter().take(16) {
-                if (tok as usize) < nv && Some(tok) != ban_tok {
-                    scores.insert(tok, val.clamp(-4.0, 4.0));
-                }
-            }
-            if scores.is_empty() {
-                scores.insert(fallback, 2.0);
-            }
-        }
-        for (tok, boost) in scores {
-            let idx = tok as usize;
-            row[idx] = row[idx].max(-10.0) + boost;
-        }
-        if let Some(ban) = ban_tok {
-            if (ban as usize) < nv {
-                row[ban as usize] = -30.0;
-            }
-        }
-        row
+        scores
     }
 }
 
@@ -586,11 +625,14 @@ mod tests {
         assert_eq!(g.tokens, vec![40, 50, 99]);
         assert!(g.logits.is_empty());
 
-        // Stochastic proposal returns dense [k][n_vocab] finite logits and reproducible seeded drafts.
-        let mut s1 = Sampler::draft(0.8, 0, 1.0, 20.0, 1234);
-        let mut s2 = Sampler::draft(0.8, 0, 1.0, 20.0, 1234);
-        let p1 = d.propose(&hist, 3, true, Some(40), &mut s1);
-        let p2 = d.propose(&hist, 3, true, Some(40), &mut s2);
+        // Stochastic proposal returns dense [k][n_vocab] finite logits and reproducible seeded drafts
+        // strictly from boosted suffix continuations (with ban_tok filtered out when another hit exists).
+        let hist_multi = [10u32, 20, 30, 40, 50, 99, 77, 20, 30, 41, 52, 63, 88, 20, 30];
+        let mut s1 = Sampler::draft(0.8, 0, 1.0, 0.0, 1234);
+        let mut s2 = Sampler::draft(0.8, 0, 1.0, 0.0, 1234);
+        let p1 = d.propose(&hist_multi, 3, true, Some(40), &mut s1);
+        let p2 = d.propose(&hist_multi, 3, true, Some(40), &mut s2);
+        assert_eq!(p1.tokens, vec![41, 52, 63]);
         assert_eq!(p1.tokens, p2.tokens);
         assert_eq!(p1.logits.len(), 3 * 256);
         assert!(p1.logits.iter().all(|x| x.is_finite()));
@@ -604,6 +646,76 @@ mod tests {
         assert_eq!(m.meta().n_layers, 1);
         assert_eq!(m.top_prior_toks[0].0, 7);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_suffix_hit_returns_empty_proposal_and_temp_gt_zero_never_samples_floor() {
+        let dir = std::env::temp_dir().join(format!("inky-dspark-nonoise-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let suffix_path = dir.join("suffix.gguf");
+        write_suffix_dspark_gguf(&suffix_path, 4096, 32, 4).unwrap();
+        let d = DsparkDrafter::load(&suffix_path, 4096, 32, 1).unwrap();
+
+        // 1. No suffix hit -> empty proposal (k = 0, zero logit allocation) in both greedy and stochastic modes.
+        for &need_logits in &[false, true] {
+            for hist in [&[][..], &[42u32][..], &[10u32, 20, 30, 99][..]] {
+                let mut s = Sampler::draft(if need_logits { 1.0 } else { 0.0 }, 0, 1.0, 30.0, 77);
+                assert!(!d.has_suffix_hit(hist, None));
+                let prop = d.propose(hist, 3, need_logits, None, &mut s);
+                assert!(prop.tokens.is_empty(), "expected empty tokens for hist={hist:?} need_logits={need_logits}");
+                assert!(prop.logits.is_empty(), "expected empty logits for hist={hist:?} need_logits={need_logits}");
+            }
+            // Only suffix match [20, 30] -> 40 is banned -> must also return empty rather than floor/fallback!
+            let banned_only = [10u32, 20, 30, 40, 99, 20, 30];
+            assert!(!d.has_suffix_hit(&banned_only, Some(40)));
+            let mut sb = Sampler::draft(if need_logits { 1.0 } else { 0.0 }, 0, 1.0, 30.0, 88);
+            let pb = d.propose(&banned_only, 3, need_logits, Some(40), &mut sb);
+            assert!(pb.tokens.is_empty() && pb.logits.is_empty());
+        }
+
+        // Same empty-on-miss guarantee for an inkserve.mtp checkpoint carrying fold_b priors.
+        let mtp_path = dir.join("mtp.gguf");
+        write_synthetic_inkserve_mtp(&mtp_path, 1, 32, 64, 8);
+        let m = DsparkDrafter::load(&mtp_path, 64, 32, 1).unwrap();
+        let mut sm = Sampler::draft(1.0, 0, 1.0, 30.0, 99);
+        let pm = m.propose(&[1, 2, 3, 4], 3, true, None, &mut sm);
+        assert!(pm.tokens.is_empty() && pm.logits.is_empty());
+
+        // 2. Partial suffix continuation (< k) stops cleanly as soon as suffix hits run out.
+        let hist_one = [10u32, 20, 30, 40, 20, 30];
+        // Note: at step 0 [20, 30] -> 40; at step 1 rolled ends with [20, 30, 40] -> 20 (from index 4)!
+        // Test true 1-step dead-end: [5, 6, 77, 88, 6] where 77 appears nowhere else -> step 0 yields 77, step 1 has 0 hits!
+        let dead_end_after_1 = [5u32, 6, 77, 88, 99, 6];
+        let mut sg = Sampler::draft(0.0, 0, 1.0, 0.0, 1);
+        assert_eq!(d.propose(&dead_end_after_1, 3, false, Some(88), &mut sg).tokens, vec![77]);
+        let mut ss = Sampler::draft(1.0, 0, 1.0, 30.0, 1);
+        let ps = d.propose(&dead_end_after_1, 3, true, Some(88), &mut ss);
+        assert_eq!(ps.tokens, vec![77]);
+        assert_eq!(ps.logits.len(), 4096);
+
+        // 3. Across 256 seeded full-vocab draws at temp = 1.0 (top_k = 0, top_p = 1.0, vocab = 4096),
+        //    propose() draws strictly from boosted suffix tokens {101, 202} and NEVER from the 4,094 floor tokens.
+        let two_hits = [9u32, 50, 101, 300, 8, 50, 202, 400, 7, 50];
+        let mut saw_101 = false;
+        let mut saw_202 = false;
+        for seed in 0..256u64 {
+            let mut sd = Sampler::draft(1.0, 0, 1.0, 30.0, seed);
+            let pr = d.propose(&two_hits, 2, true, None, &mut sd);
+            assert_eq!(pr.tokens.len(), 2);
+            assert!(matches!(pr.tokens[0], 101 | 202), "unexpected floor token {}", pr.tokens[0]);
+            if pr.tokens[0] == 101 {
+                saw_101 = true;
+                assert_eq!(pr.tokens[1], 300);
+            } else {
+                saw_202 = true;
+                assert_eq!(pr.tokens[1], 400);
+            }
+        }
+        assert!(saw_101 && saw_202, "both boosted suffix branches must be reachable at temp=1.0");
+        let _ = hist_one;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
