@@ -80,7 +80,7 @@ INKY_SERVE_KEY="$YOUR_SECRET" \
 | `--allow-unauthenticated-non-loopback` | off | Explicitly allows a private non-loopback listen address without a key. |
 | `--lanes N` | Machine tuning (32 on M5 Pro 64 GB, 128 on M3 Ultra 512 GB, otherwise 64) | Concurrent requests, subject to the memory budget and at most the prefill chunk |
 | `-c CTX` | 131072 on Macs with 32 GiB or more, otherwise 32768 | Context per lane, rounded up to a multiple of 64 tokens, with a maximum of 262,080 |
-| `--queue N` | 64 | Waiting requests beyond the active lanes. A full queue returns HTTP 429 with `Retry-After: 5`. |
+| `--queue N` | 64 | Waiting requests beyond the active lanes. A queued request keeps its place until a lane frees or its `--response-timeout` deadline passes. A full queue, or a deadline that passes in the queue, returns HTTP 429 with `Retry-After: 5`. `/health` reports the queue wait under `queue_wait`. |
 | `--response-timeout SECS` | 3600 | Most time one response may take, from the server reading the request to the last byte written, including time waiting in the queue. A response still unfinished at the limit is cut off. |
 | `--effort E` | `low` | Default model thinking effort |
 | `--loopcd OMEGA` | `0` (disabled) | Default adaptive `LoopCD-Logits` contrast weight $\omega_{\max} \in [0, 4]$; overridable per request via JSON `loopcd_omega` |

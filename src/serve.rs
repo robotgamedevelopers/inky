@@ -3682,12 +3682,21 @@ fn check_serve_shape(ctx: usize, max_tokens: usize) -> Result<(), String> {
 /// What the handlers write to: the socket in production, a buffer in tests.
 /// `client_gone` is the socket's peek for a closed peer; a buffer's client never leaves,
 /// so a handler driven against a buffer never takes the gone path and needs no socket or timeout.
+/// `response_deadline` is how long the admission queue may hold the request: its response
+/// deadline (`--response-timeout` after the request was read) less `REFUSAL_WRITE_RESERVE`, so a
+/// request refused at its deadline still gets its 429. `None` leaves the wait to the gate's own bound.
 trait ClientWrite: Write {
     fn client_gone(&self) -> bool;
+    fn response_deadline(&self) -> Option<Instant> {
+        None
+    }
 }
 impl<S: ConnIo> ClientWrite for StreamDeadlineWriter<'_, S> {
     fn client_gone(&self) -> bool {
         self.inner.peer_disconnected()
+    }
+    fn response_deadline(&self) -> Option<Instant> {
+        Some(self.stream_deadline.checked_sub(REFUSAL_WRITE_RESERVE).unwrap_or(self.stream_deadline))
     }
 }
 impl ClientWrite for TcpStream {
@@ -3751,6 +3760,47 @@ struct AdmissionInner {
     max_queue: usize,
     next_ticket: u64,
     waiters: VecDeque<u64>,
+    /// when each waiter in `waiters` joined the queue, in the same FIFO order
+    queued_since: VecDeque<Instant>,
+    wait: QueueWaitStats,
+}
+
+impl AdmissionInner {
+    fn remove_waiter(&mut self, ticket: u64) -> bool {
+        match self.waiters.iter().position(|&t| t == ticket) {
+            Some(pos) => {
+                self.waiters.remove(pos);
+                self.queued_since.remove(pos);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Admission queue wait telemetry for `/health`. Only requests that had to queue are counted;
+/// a request admitted straight onto a free lane waited zero and is left out of the totals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct QueueWaitStats {
+    /// queued requests that went on to take a lane
+    admitted: u64,
+    wait_us_total: u64,
+    wait_us_max: u64,
+    /// queued requests refused because their response deadline passed first
+    deadline_expired: u64,
+    /// requests refused because the queue was full
+    queue_full: u64,
+    /// queued requests whose client hung up before a lane freed
+    client_gone: u64,
+}
+
+impl QueueWaitStats {
+    fn record_admit(&mut self, waited: Duration) {
+        let us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        self.admitted += 1;
+        self.wait_us_total = self.wait_us_total.saturating_add(us);
+        self.wait_us_max = self.wait_us_max.max(us);
+    }
 }
 
 /// Server-side negative-control faults for `tests/servecheck`, strictly inert unless BOTH
@@ -3791,9 +3841,12 @@ impl ServeFaults {
     }
 }
 
-/// Bounded FIFO admission gate: up to `max_lanes` requests hold active lane slots,
-/// up to `max_queue` additional requests wait with a bounded timeout, and any request
-/// beyond queue capacity (or timing out waiting for admission) is refused with 429 + Retry-After.
+/// Bounded FIFO admission gate: up to `max_lanes` requests hold active lane slots and
+/// up to `max_queue` additional requests wait in order. A queued request waits until a lane
+/// frees or its own response deadline passes (the time it has already spent counts against
+/// that deadline), so a request is refused with 429 + Retry-After only when the queue is full
+/// or its deadline has expired. A caller without a response deadline waits at most
+/// `queue_timeout` from joining the queue; the server sets that to `--response-timeout`.
 struct AdmissionGate {
     inner: Arc<(Mutex<AdmissionInner>, Condvar)>,
     clock: Arc<dyn ServeClock>,
@@ -3836,8 +3889,7 @@ impl Drop for WaiterGuard<'_> {
         }
         let (lock, cvar) = self.inner;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = st.waiters.iter().position(|&t| t == self.ticket) {
-            st.waiters.remove(pos);
+        if st.remove_waiter(self.ticket) {
             cvar.notify_all();
         }
     }
@@ -3881,6 +3933,8 @@ impl AdmissionGate {
                     max_queue,
                     next_ticket: 0,
                     waiters: VecDeque::new(),
+                    queued_since: VecDeque::new(),
+                    wait: QueueWaitStats::default(),
                 }),
                 Condvar::new(),
             )),
@@ -3912,27 +3966,54 @@ impl AdmissionGate {
         None
     }
 
-    fn acquire_with_cancel(&self, is_gone: impl Fn() -> bool) -> Result<LanePermit, AdmissionReject> {
+    /// Takes a lane, queueing in FIFO order until one frees. `deadline` is the request's
+    /// response deadline; `None` means `queue_timeout` from now.
+    fn acquire_with_cancel(
+        &self,
+        deadline: Option<Instant>,
+        is_gone: impl Fn() -> bool,
+    ) -> Result<LanePermit, AdmissionReject> {
         let (lock, cvar) = &*self.inner;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let queued_at = self.clock.now();
+        let deadline = deadline.unwrap_or(queued_at + self.queue_timeout);
+        if deadline <= queued_at {
+            // Its response budget is spent, free lane or not: a lane could only produce a reply
+            // cut off at once, and the time left is kept for writing this 429.
+            st.wait.deadline_expired += 1;
+            return Err(AdmissionReject::QueueTimeout);
+        }
         if st.admitted < st.max_lanes && st.waiters.is_empty() {
             st.admitted += 1;
             return Ok(LanePermit { inner: self.inner.clone(), leak_first_release: self.leak_first_release.clone() });
         }
         if st.waiters.len() >= st.max_queue {
+            st.wait.queue_full += 1;
             return Err(AdmissionReject::QueueFull);
         }
         let ticket = st.next_ticket;
         st.next_ticket = st.next_ticket.wrapping_add(1);
         st.waiters.push_back(ticket);
+        st.queued_since.push_back(queued_at);
         cvar.notify_all();
         let mut guard = WaiterGuard { inner: &self.inner, ticket, armed: true };
-        let deadline = self.clock.now() + self.queue_timeout;
         let mut announced_park = false;
         loop {
+            // The deadline is checked before any lane is granted: a lane freed at the instant the
+            // deadline passes goes to the next waiter, not to a request that can no longer finish.
+            if self.clock.now() >= deadline {
+                st.remove_waiter(ticket);
+                guard.armed = false;
+                st.wait.deadline_expired += 1;
+                cvar.notify_all();
+                return Err(AdmissionReject::QueueTimeout);
+            }
             if st.waiters.front() == Some(&ticket) && st.admitted < st.max_lanes {
                 st.waiters.pop_front();
+                st.queued_since.pop_front();
                 st.admitted += 1;
+                let waited = self.clock.now().saturating_duration_since(queued_at);
+                st.wait.record_admit(waited);
                 guard.armed = false;
                 cvar.notify_all();
                 return Ok(LanePermit {
@@ -3945,11 +4026,13 @@ impl AdmissionGate {
             drop(st);
             if is_gone() {
                 drop(guard);
+                self.count(|w| w.client_gone += 1);
                 return Err(AdmissionReject::ClientGone);
             }
             let rem = deadline.saturating_duration_since(self.clock.now());
             if rem.is_zero() {
                 drop(guard);
+                self.count(|w| w.deadline_expired += 1);
                 return Err(AdmissionReject::QueueTimeout);
             }
             st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3963,6 +4046,19 @@ impl AdmissionGate {
             let wait = rem.min(self.poll_interval);
             st = self.clock.wait_timeout(cvar, st, wait);
         }
+    }
+
+    fn count(&self, f: impl FnOnce(&mut QueueWaitStats)) {
+        let (lock, _) = &*self.inner;
+        f(&mut lock.lock().unwrap_or_else(|e| e.into_inner()).wait);
+    }
+
+    /// The wait telemetry and how long the oldest queued request has waited at `now`.
+    fn wait_snapshot(&self, now: Instant) -> (QueueWaitStats, Duration) {
+        let (lock, _) = &*self.inner;
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let oldest = st.queued_since.front().map_or(Duration::ZERO, |&t| now.saturating_duration_since(t));
+        (st.wait, oldest)
     }
 
     fn queued(&self) -> usize {
@@ -4113,8 +4209,9 @@ fn generation_preprocess_limit(effective_lanes: usize) -> usize {
     effective_lanes.max(PREPROCESS_LIMIT)
 }
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const QUEUE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Time kept back from a queued request's response deadline to write its 429.
+const REFUSAL_WRITE_RESERVE: Duration = Duration::from_secs(1);
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
 
@@ -4211,6 +4308,7 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         ("max_admitted_lanes".into(), json!(cx.budget.max_admitted_lanes)),
         ("starts_spilled".into(), json!(starts_spilled)),
         ("queued_requests".into(), json!(cx.admission.queued())),
+        ("queue_wait".into(), queue_wait_json(&cx.admission, now)),
         ("kv8".into(), json!(cx.kv8)),
         ("kv4".into(), json!(cx.kv4)),
         ("kv_mode".into(), json!(kv_mode)),
@@ -4319,6 +4417,24 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     (if ok { 200 } else { 503 }, Value::Object(obj).to_string())
 }
 
+/// Admission queue wait for `/health`: how long the oldest queued request has waited so far,
+/// and totals over requests that queued (those admitted, and refusals for an expired deadline,
+/// a full queue or a departed client).
+fn queue_wait_json(gate: &AdmissionGate, now: Instant) -> Value {
+    let (w, oldest) = gate.wait_snapshot(now);
+    let mean_ms = w.wait_us_total.checked_div(w.admitted).unwrap_or(0) / 1000;
+    json!({
+        "oldest_ms": u64::try_from(oldest.as_millis()).unwrap_or(u64::MAX),
+        "admitted": w.admitted,
+        "total_ms": w.wait_us_total / 1000,
+        "mean_ms": mean_ms,
+        "max_ms": w.wait_us_max / 1000,
+        "deadline_expired": w.deadline_expired,
+        "queue_full": w.queue_full,
+        "client_gone": w.client_gone,
+    })
+}
+
 #[cfg(test)]
 fn health_body(cx: &Ctx) -> String {
     health_response(cx, Instant::now()).1
@@ -4338,8 +4454,12 @@ enum AdmitError {
 }
 
 impl Ctx {
-    fn admit_for_render(&self, is_gone: impl Fn() -> bool) -> Result<(LanePermit, Permit), AdmitError> {
-        let job = self.admission.acquire_with_cancel(is_gone).map_err(|reject| match reject {
+    fn admit_for_render(
+        &self,
+        deadline: Option<Instant>,
+        is_gone: impl Fn() -> bool,
+    ) -> Result<(LanePermit, Permit), AdmitError> {
+        let job = self.admission.acquire_with_cancel(deadline, is_gone).map_err(|reject| match reject {
             AdmissionReject::QueueFull => AdmitError::Overloaded(QUEUE_FULL),
             AdmissionReject::QueueTimeout => AdmitError::Overloaded(QUEUE_TIMED_OUT),
             AdmissionReject::ClientGone => AdmitError::ClientGone,
@@ -4735,7 +4855,7 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
         },
         Some(_) => return bad("stream_options must be an object".into()),
     };
-    let (permit, preprocess) = match cx.admit_for_render(|| s.client_gone()) {
+    let (permit, preprocess) = match cx.admit_for_render(s.response_deadline(), || s.client_gone()) {
         Ok(permits) => permits,
         Err(AdmitError::Overloaded(e)) => {
             return openai_overloaded(s, cx.admission.retry_after_secs(), e);
@@ -5143,7 +5263,7 @@ fn messages_with_principal<W: ClientWrite + ?Sized>(
             }
         },
     };
-    let (permit, preprocess) = match cx.admit_for_render(|| s.client_gone()) {
+    let (permit, preprocess) = match cx.admit_for_render(s.response_deadline(), || s.client_gone()) {
         Ok(permits) => permits,
         Err(AdmitError::Overloaded(e)) => return anthropic_overloaded(s, cx.admission.retry_after_secs(), e),
         Err(AdmitError::ClientGone) => return Ok(()),
@@ -6098,7 +6218,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             o.record_max_bytes,
         ))
     });
-    let admission = AdmissionGate::new(effective_lanes, effective_queue, QUEUE_WAIT_TIMEOUT).with_faults(faults);
+    let admission = AdmissionGate::new(effective_lanes, effective_queue, o.response_timeout).with_faults(faults);
     let cache_ns_salt = match spill_store.as_ref() {
         Some(store) => match load_or_create_spill_namespace_salt(store.dir()) {
             Ok(salt) => Some(salt),
@@ -6284,6 +6404,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The admission wait bound for test writers that carry no response deadline.
+    const QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
     fn anthropic_to_openai(req: &Value) -> Result<Value, String> {
         translate_messages(req).map(|(chat, _)| chat)
     }
@@ -6374,7 +6496,11 @@ mod tests {
         auto_advance_on_wait: bool,
         wait_calls: AtomicUsize,
         parked_tx: Mutex<Option<Sender<()>>>,
+        /// runs on the admission state at the end of each auto-advancing wait (a lane released mid-wait)
+        on_wait: Mutex<Option<WaitHook>>,
     }
+
+    type WaitHook = Box<dyn FnMut(Instant, &mut AdmissionInner) + Send>;
 
     impl FakeServeClock {
         fn auto_advancing() -> Arc<Self> {
@@ -6383,6 +6509,7 @@ mod tests {
                 auto_advance_on_wait: true,
                 wait_calls: AtomicUsize::new(0),
                 parked_tx: Mutex::new(None),
+                on_wait: Mutex::new(None),
             })
         }
 
@@ -6394,6 +6521,7 @@ mod tests {
                     auto_advance_on_wait: false,
                     wait_calls: AtomicUsize::new(0),
                     parked_tx: Mutex::new(Some(tx)),
+                    on_wait: Mutex::new(None),
                 }),
                 rx,
             )
@@ -6423,6 +6551,10 @@ mod tests {
             self.wait_calls.fetch_add(1, Ordering::SeqCst);
             if self.auto_advance_on_wait {
                 self.advance(dur);
+                let mut guard = guard;
+                if let Some(hook) = self.on_wait.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    hook(self.now(), &mut guard);
+                }
                 guard
             } else {
                 cvar.wait(guard).unwrap_or_else(|e| e.into_inner())
@@ -9030,6 +9162,10 @@ mod tests {
                 "per_lane_worst_case_bytes": b.per_lane_worst_case_bytes,
                 "max_admitted_lanes": b.max_admitted_lanes,
                 "queued_requests": 0,
+                "queue_wait": {
+                    "oldest_ms": 0, "admitted": 0, "total_ms": 0, "mean_ms": 0, "max_ms": 0,
+                    "deadline_expired": 0, "queue_full": 0, "client_gone": 0,
+                },
                 "kv8": false,
                 "kv4": false,
                 "kv_mode": "fp16",
@@ -9246,7 +9382,7 @@ mod tests {
 
     #[test]
     fn admission_queue_timeout_returns_429_with_retry_after_for_stream_and_nonstream() {
-        // Auto-advancing FakeServeClock exercises the full 60s QUEUE_WAIT_TIMEOUT with zero real sleeping.
+        // Auto-advancing FakeServeClock exercises the full 60s no-deadline bound with zero real sleeping.
         let clock = FakeServeClock::auto_advancing();
         let (cx, jrx) = admission_test_ctx_with_clock(1, 1, QUEUE_WAIT_TIMEOUT, 4, clock.clone());
         let _held = cx.admission.try_acquire().unwrap();
@@ -9314,6 +9450,213 @@ mod tests {
         assert_eq!(cx.admission.queued(), 0, "disconnected client must free its queue slot");
         assert_eq!(cx.admission.inflight(), 1);
         assert!(jrx.try_recv().is_err());
+    }
+
+    /// A gate on an auto-advancing clock with one lane, already held, and room for `queue` waiters.
+    fn held_gate(queue: usize) -> (Arc<FakeServeClock>, AdmissionGate, LanePermit) {
+        let clock = FakeServeClock::auto_advancing();
+        let gate = AdmissionGate::with_clock(
+            1,
+            queue,
+            QUEUE_WAIT_TIMEOUT,
+            Duration::from_millis(250),
+            DEFAULT_RETRY_AFTER_SECS,
+            clock.clone(),
+        );
+        let held = gate.try_acquire().unwrap();
+        (clock, gate, held)
+    }
+
+    #[test]
+    fn admission_queue_waits_past_60s_until_the_response_deadline() {
+        // A reply ahead of us takes ten minutes; our response deadline is an hour away. The old
+        // fixed 60 s queue bound refused this request; tied to the deadline it keeps its place.
+        let (clock, gate, held) = held_gate(1);
+        let start = clock.now();
+        let held = Mutex::new(Some(held));
+        let permit = gate
+            .acquire_with_cancel(Some(start + DEFAULT_RESPONSE_TIMEOUT), || {
+                if clock.now() >= start + Duration::from_secs(600) {
+                    held.lock().unwrap().take();
+                }
+                false
+            })
+            .expect("a request queued behind a 10-minute reply is admitted inside its 1-hour deadline");
+        let waited = clock.now() - start;
+        assert!(waited >= Duration::from_secs(600) && waited < Duration::from_secs(601), "waited {waited:?}");
+        let (w, oldest) = gate.wait_snapshot(clock.now());
+        assert_eq!(oldest, Duration::ZERO, "nothing is queued any more");
+        assert_eq!(w.admitted, 1);
+        assert!(w.wait_us_max >= 600_000_000 && w.wait_us_total == w.wait_us_max, "{w:?}");
+        assert_eq!((w.deadline_expired, w.queue_full, w.client_gone), (0, 0, 0));
+        drop(permit);
+        assert_eq!(gate.inflight(), 0);
+    }
+
+    #[test]
+    fn admission_queue_counts_time_already_spent_against_the_deadline() {
+        // The response deadline is 10 s after the request was read; 7 s went on reading and parsing before
+        // the request reached the queue, so it may wait only the remaining 3 s.
+        let (clock, gate, _held) = held_gate(1);
+        let deadline = clock.now() + Duration::from_secs(10);
+        clock.advance(Duration::from_secs(7));
+        let queued_at = clock.now();
+        let err = gate.acquire_with_cancel(Some(deadline), || false).err().expect("the deadline passes in the queue");
+        assert_eq!(err, AdmissionReject::QueueTimeout);
+        assert!(clock.now() >= deadline, "refused before its deadline");
+        assert!(clock.now() - queued_at < Duration::from_secs(4), "waited past its deadline: {:?}", clock.now() - queued_at);
+        assert_eq!(gate.queued(), 0, "a refused waiter leaves the queue");
+        let (w, _) = gate.wait_snapshot(clock.now());
+        assert_eq!((w.admitted, w.deadline_expired), (0, 1));
+    }
+
+    #[test]
+    fn admission_queue_refuses_at_once_when_the_deadline_has_already_passed() {
+        let (clock, gate, held) = held_gate(1);
+        let deadline = clock.now();
+        clock.advance(Duration::from_secs(1));
+        let err = gate.acquire_with_cancel(Some(deadline), || false).err().unwrap();
+        assert_eq!(err, AdmissionReject::QueueTimeout);
+        assert_eq!(clock.wait_calls(), 0, "an expired request never parks");
+        assert_eq!(gate.queued(), 0);
+        // A free lane does not change that: the expired request is refused, the lane stays free.
+        drop(held);
+        assert_eq!(gate.acquire_with_cancel(Some(deadline), || false).err(), Some(AdmissionReject::QueueTimeout));
+        assert_eq!(gate.inflight(), 0, "the expired request took no lane");
+        let (w, _) = gate.wait_snapshot(clock.now());
+        assert_eq!((w.admitted, w.deadline_expired), (0, 2));
+        // A live deadline takes the free lane straight away, with no queue wait counted.
+        assert!(gate.acquire_with_cancel(Some(clock.now() + Duration::from_secs(1)), || false).is_ok());
+        assert_eq!(gate.wait_snapshot(clock.now()).0.admitted, 0);
+    }
+
+    #[test]
+    fn admission_queue_lane_freed_at_the_deadline_goes_unclaimed_by_the_expired_waiter() {
+        // Immediate path: the held lane is released in the same instant the request's deadline
+        // arrives. The deadline wins: the request is refused and the lane is left free.
+        let (clock, gate, held) = held_gate(1);
+        let deadline = clock.now() + Duration::from_secs(10);
+        clock.advance(Duration::from_secs(10));
+        drop(held);
+        assert_eq!(gate.acquire_with_cancel(Some(deadline), || false).err(), Some(AdmissionReject::QueueTimeout));
+        assert_eq!((gate.inflight(), gate.queued()), (0, 0), "the expired request took no lane");
+        assert_eq!(clock.wait_calls(), 0);
+
+        // Woken path: the request is parked in the queue and the lane is released during the
+        // wait that ends exactly at its deadline. It wakes to a free lane and a spent deadline,
+        // and must refuse rather than take the lane.
+        let (clock, gate, held) = held_gate(1);
+        let deadline = clock.now() + Duration::from_secs(10);
+        std::mem::forget(held); // released below by the hook, under the admission lock
+        let released = Arc::new(AtomicBool::new(false));
+        let flag = released.clone();
+        *clock.on_wait.lock().unwrap() = Some(Box::new(move |now, st: &mut AdmissionInner| {
+            if now >= deadline && !flag.swap(true, Ordering::SeqCst) {
+                st.admitted -= 1;
+            }
+        }));
+        let err = gate.acquire_with_cancel(Some(deadline), || false).err();
+        assert_eq!(err, Some(AdmissionReject::QueueTimeout));
+        assert!(released.load(Ordering::SeqCst), "the lane was released at the deadline");
+        assert_eq!(clock.now(), deadline, "refused exactly at its deadline");
+        assert_eq!((gate.inflight(), gate.queued()), (0, 0), "the expired waiter took no lane");
+        let (w, _) = gate.wait_snapshot(clock.now());
+        assert_eq!((w.admitted, w.deadline_expired), (0, 1));
+    }
+
+    #[test]
+    fn admission_queue_full_refuses_whatever_the_deadline() {
+        let (clock, gate, _held) = held_gate(0);
+        let err = gate.acquire_with_cancel(Some(clock.now() + DEFAULT_RESPONSE_TIMEOUT), || false).err().unwrap();
+        assert_eq!(err, AdmissionReject::QueueFull);
+        assert_eq!(clock.wait_calls(), 0);
+        let (w, _) = gate.wait_snapshot(clock.now());
+        assert_eq!((w.queue_full, w.deadline_expired), (1, 0));
+    }
+
+    #[test]
+    fn admission_queue_without_a_deadline_waits_the_gate_bound() {
+        let (clock, gate, _held) = held_gate(1);
+        let start = clock.now();
+        assert_eq!(gate.acquire_with_cancel(None, || false).err(), Some(AdmissionReject::QueueTimeout));
+        let waited = clock.now() - start;
+        assert!(waited >= QUEUE_WAIT_TIMEOUT && waited < QUEUE_WAIT_TIMEOUT + Duration::from_secs(1), "{waited:?}");
+    }
+
+    #[test]
+    fn admission_queue_wait_follows_the_response_writer_deadline_end_to_end() {
+        // Through `chat` on a real response writer: the queued request is refused with a 429 just
+        // before its `--response-timeout` deadline (here 120 s), not at the 60 s no-deadline bound.
+        let clock = FakeServeClock::auto_advancing();
+        let (cx, jrx) = admission_test_ctx_with_clock(1, 1, QUEUE_WAIT_TIMEOUT, 4, clock.clone());
+        let _held = cx.admission.try_acquire().unwrap();
+        let mut cfg = test_conn_config(clock.clone());
+        cfg.stream_total_timeout = Duration::from_secs(120);
+        let (mut io, st) = ScriptedConnIo::new(Vec::new(), Vec::new(), clock.clone());
+        let start = clock.now();
+        {
+            let mut w = cfg.response_writer(&mut io);
+            let queue_deadline = start + Duration::from_secs(120) - REFUSAL_WRITE_RESERVE;
+            assert_eq!(w.response_deadline(), Some(queue_deadline));
+            chat(
+                &cx,
+                &json!({"max_tokens": 4, "stream": true, "messages": [{"role": "user", "content": "wait"}]}),
+                &mut w,
+            )
+            .expect("the 429 fits inside the response deadline");
+        }
+        let waited = clock.now() - start;
+        assert!(waited >= Duration::from_secs(119) && waited < Duration::from_secs(120), "waited {waited:?}");
+        assert!(jrx.try_recv().is_err(), "a refused request never reaches the scheduler");
+        let written = String::from_utf8(st.lock().unwrap().written.clone()).unwrap();
+        assert!(written.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "{written}");
+        assert!(written.contains("\r\nRetry-After: 5\r\n"), "{written}");
+        assert!(written.contains(QUEUE_TIMED_OUT), "{written}");
+        assert!(!written.contains("text/event-stream"));
+        let snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(snap["queue_wait"]["deadline_expired"], 1);
+        assert_eq!(snap["queued_requests"], 0);
+    }
+
+    #[test]
+    fn health_reports_queue_wait() {
+        let (clock, parked_rx) = FakeServeClock::parkable();
+        let (cx, jrx) = admission_test_ctx_with_clock(1, 1, QUEUE_WAIT_TIMEOUT, 4, clock.clone());
+        let cx = Arc::new(cx);
+        let held = cx.admission.try_acquire().unwrap();
+        let cx_q = cx.clone();
+        let queued = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            chat(
+                &cx_q,
+                &json!({"max_tokens": 4, "stream": false, "messages": [{"role": "user", "content": "queued"}]}),
+                &mut out,
+            )
+            .unwrap();
+            out
+        });
+        parked_rx.recv().expect("the request parks in the queue");
+        clock.advance(Duration::from_secs(42));
+        let snap: Value = serde_json::from_str(&health_response(&cx, clock.now()).1).unwrap();
+        assert_eq!(snap["queued_requests"], 1);
+        assert_eq!(snap["queue_wait"]["oldest_ms"], 42_000);
+        assert_eq!(snap["queue_wait"]["admitted"], 0);
+
+        drop(held);
+        let job = jrx.recv().expect("the queued job is admitted once the lane frees");
+        job.out.send(Ev::Tok(cx.sp.end)).unwrap();
+        job.out.send(Ev::Done { prompt: job.toks.len(), cached: 0, gen: 1, reason: "stop", timing: Default::default() }).unwrap();
+        drop(job);
+        let resp = String::from_utf8(queued.join().unwrap()).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        let snap: Value = serde_json::from_str(&health_response(&cx, clock.now()).1).unwrap();
+        assert_eq!(
+            snap["queue_wait"],
+            json!({
+                "oldest_ms": 0, "admitted": 1, "total_ms": 42_000, "mean_ms": 42_000, "max_ms": 42_000,
+                "deadline_expired": 0, "queue_full": 0, "client_gone": 0,
+            })
+        );
     }
 
     #[test]
@@ -11955,7 +12298,7 @@ mod tests {
             let order = admitted_order.clone();
             let rx = release_rx.clone();
             handles.push(std::thread::spawn(move || {
-                let res = g.acquire_with_cancel(|| {
+                let res = g.acquire_with_cancel(None, || {
                     // Would deadlock immediately on non-reentrant std::sync::Mutex if `st` were still held!
                     let q = g.queued();
                     let inf = g.inflight();

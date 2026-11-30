@@ -252,9 +252,9 @@ See [CACHE_SCHEDULER.md](CACHE_SCHEDULER.md) for the full `CacheScheduler.tla` m
      `ActionNoQueuedRefusal` proves capacity accounting never retroactively evicts an
      accepted `"Queued"` request to `"Refused"`.
   2. *Wall-clock queue timeout in `src/serve.rs`*: `AdmissionGate::acquire_with_cancel`
-     (`QUEUE_WAIT_TIMEOUT = 60s`) returns HTTP 429 immediately on `QueueFull` **and**
-     returns HTTP 429 (`QUEUE_TIMED_OUT`) if a queued HTTP waiter's 60-second wall-clock
-     deadline expires before a lane permit opens. Real-time HTTP deadlines sit outside
+     returns HTTP 429 immediately on `QueueFull` **and** returns HTTP 429
+     (`QUEUE_TIMED_OUT`) if a queued HTTP waiter's response deadline (`--response-timeout`
+     from the request read, time already spent included) passes before a lane permit opens. Real-time HTTP deadlines sit outside
      the untimed `CacheScheduler` specification and remove the waiter from the queue cleanly
      just like client `Cancel`.
 - **Cache and layout trace conformance (`scripts/check-cache-traces.sh`)**: compiles

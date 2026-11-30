@@ -57,11 +57,11 @@ witness to fail on its exact named invariant, action property, or temporal prope
      Inside this untimed scheduler model, `QueueBounded` and `ActionNoQueuedRefusal`
      prove that capacity accounting never retroactively evicts an accepted `"Queued"`
      request to `"Refused"`.
-  2. *60-second wall-clock queue timeout in `src/serve.rs`*: in production HTTP
-     serving (`AdmissionGate::acquire_with_cancel`, `QUEUE_WAIT_TIMEOUT = 60s`), a
-     request is refused with HTTP 429 both immediately when `waiters.len() >= max_queue`
-     (`QUEUE_FULL`) **and** if its 60-second wall-clock wait in the queue expires before
-     a lane permit opens (`QUEUE_TIMED_OUT`). Real-time HTTP deadlines live outside
+  2. *Response-deadline queue timeout in `src/serve.rs`*: in production HTTP
+     serving (`AdmissionGate::acquire_with_cancel`), a request is refused with HTTP 429
+     both immediately when `waiters.len() >= max_queue` (`QUEUE_FULL`) **and** if its
+     response deadline (`--response-timeout` from the request read, time already spent
+     included) passes before a lane permit opens (`QUEUE_TIMED_OUT`). Real-time HTTP deadlines live outside
      this untimed TLA+ specification and drop the waiter from the queue cleanly just like
      client `Cancel`.
 - **Atomic working-set reservation and async cancel-during-restore (`BeginRestore`, `restoreIO`)**:
