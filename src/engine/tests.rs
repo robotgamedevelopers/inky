@@ -1566,7 +1566,7 @@ fn dspark_wide_verify_prune_and_sync_preserves_window_blocks_across_all_boundari
     const N_LANES: usize = 40;
     const K: usize = 3;
     const VERIFY_ROWS: usize = N_LANES * (1 + K); // 160 > 128 old cap
-    assert!(VERIFY_ROWS > MAX_SPANS);
+    const { assert!(VERIFY_ROWS > MAX_SPANS) };
     const N_BLOCKS: u32 = 32; // 2,048 positions
 
     // 1. Exhaustive boundary sweep across all n_keep in [0, 1, 2, 3, K + 1] and every offset p0 in 1020..1800
@@ -1615,7 +1615,14 @@ fn dspark_wide_verify_prune_and_sync_preserves_window_blocks_across_all_boundari
     // 2. Wide 40-lane (160 verify rows > 128) simultaneous verify + decode step across staggered boundary positions.
     let mut pools = BlockPools::new(2048);
     let mut cache = ServeBlockCache::new();
-    let mut lanes: Vec<(BlockTable, LaneBlockState, Vec<u64>, Vec<u64>, usize)> = (0..N_LANES)
+    struct WideVerifyLane {
+        tbl: BlockTable,
+        st: LaneBlockState,
+        fg: Vec<u64>,
+        wg: Vec<u64>,
+        p0: usize,
+    }
+    let mut lanes: Vec<WideVerifyLane> = (0..N_LANES)
         .map(|i| {
             let p0 = 1700 + i; // spans 1700..1739 straddle 1723..1728 boundary!
             let mut tbl = BlockTable::new(N_BLOCKS).unwrap();
@@ -1626,36 +1633,36 @@ fn dspark_wide_verify_prune_and_sync_preserves_window_blocks_across_all_boundari
             sync_span_table_slices(&mut tbl, &pools, 0, p0, &mut fg, &mut wg).unwrap();
             let toks: Vec<u32> = (0..p0 as u32).map(|x| x + (i as u32) * 10_000).collect();
             cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &toks, 0, p0, || vec![0u8; 16]);
-            assert_eq!((p0 / KV_BLOCK) <= N_BLOCKS as usize, true);
-            (tbl, st, fg, wg, p0)
+            assert!((p0 / KV_BLOCK) <= N_BLOCKS as usize);
+            WideVerifyLane { tbl, st, fg, wg, p0 }
         })
         .collect();
 
     let mut allocs = Vec::with_capacity(N_LANES);
-    for (tbl, _, fg, wg, p0) in &mut lanes {
-        let alloc = cache.ensure_span_blocks_tracking(&mut pools, tbl, *p0, 1 + K).unwrap();
-        sync_span_table_slices(tbl, &pools, *p0, 1 + K, fg, wg).unwrap();
+    for l in &mut lanes {
+        let alloc = cache.ensure_span_blocks_tracking(&mut pools, &mut l.tbl, l.p0, 1 + K).unwrap();
+        sync_span_table_slices(&mut l.tbl, &pools, l.p0, 1 + K, &mut l.fg, &mut l.wg).unwrap();
         allocs.push(alloc);
     }
-    for (idx, ((tbl, st, fg, wg, p0), alloc)) in lanes.iter_mut().zip(allocs).enumerate() {
+    for (idx, (l, alloc)) in lanes.iter_mut().zip(allocs).enumerate() {
         let n_keep = 1 + (idx % (1 + K)); // exercises n_keep = 1, 2, 3, 4 simultaneously across the 40 lanes
-        cache.finish_verify_span(&mut pools, tbl, st, &alloc, *p0, n_keep);
-        let committed = *p0 + n_keep;
-        sync_committed_table_slices(tbl, &pools, committed, fg, wg).unwrap();
-        *p0 = committed;
+        cache.finish_verify_span(&mut pools, &mut l.tbl, &mut l.st, &alloc, l.p0, n_keep);
+        let committed = l.p0 + n_keep;
+        sync_committed_table_slices(&mut l.tbl, &pools, committed, &mut l.fg, &mut l.wg).unwrap();
+        l.p0 = committed;
     }
-    for (tbl, _, fg, wg, p0) in &mut lanes {
-        cache.ensure_span_blocks(&mut pools, tbl, *p0, 1).unwrap();
-        sync_span_table_slices(tbl, &pools, *p0, 1, fg, wg).unwrap();
+    for l in &mut lanes {
+        cache.ensure_span_blocks(&mut pools, &mut l.tbl, l.p0, 1).unwrap();
+        sync_span_table_slices(&mut l.tbl, &pools, l.p0, 1, &mut l.fg, &mut l.wg).unwrap();
     }
 
     // 3. Negative control: clearing a STILL-REQUIRED Window block (>= first_live_window_block_at(1727) = 11)
     // MUST be rejected by `sync_committed_table_slices`.
     {
-        let (tbl, _, fg, wg, p0) = &mut lanes[0];
-        let req_win = crate::blocks::first_live_window_block_at(*p0, EXT, KV_BLOCK) as u32;
-        tbl.clear_kind_entry(&mut pools.window, crate::blocks::BlockIndex::new(req_win)).unwrap();
-        let err = sync_committed_table_slices(tbl, &pools, *p0, fg, wg).unwrap_err();
+        let l = &mut lanes[0];
+        let req_win = crate::blocks::first_live_window_block_at(l.p0, EXT, KV_BLOCK) as u32;
+        l.tbl.clear_kind_entry(&mut pools.window, crate::blocks::BlockIndex::new(req_win)).unwrap();
+        let err = sync_committed_table_slices(&mut l.tbl, &pools, l.p0, &mut l.fg, &mut l.wg).unwrap_err();
         assert!(err.contains(&format!("missing required Window block {req_win}")), "unexpected error: {err}");
     }
 }
