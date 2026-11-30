@@ -3865,6 +3865,26 @@ impl ServeBlockCache {
         self.prune_expired_window(pools, tbl, p0, accepted_end);
     }
 
+    /// Execute [`Self::finish_verify_span`] (prune/release first) and then invoke `sync_committed`
+    /// at `p0 + n_keep`, binding the post-verify prune-then-sync order in one function shared by
+    /// `src/serve.rs` and `blocks::write_verify_window_trace`.
+    pub fn finish_verify_span_and_sync<S>(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &mut BlockTable,
+        state: &mut LaneBlockState,
+        allocated: &[(BlockKind, BlockIndex)],
+        p0: usize,
+        n_keep: usize,
+        sync_committed: S,
+    ) where
+        S: FnOnce(&BlockPools, &mut BlockTable, usize),
+    {
+        let committed_end = p0 + n_keep;
+        self.finish_verify_span(pools, tbl, state, allocated, p0, n_keep);
+        sync_committed(pools, tbl, committed_end);
+    }
+
     /// Plan non-overlapping Zero-RoPE shifted-span `Full`-KV stitches (`>= MIN_STITCH_TOKENS` = `2,688`)
     /// across `toks[matched_pos .. toks.len()]` in `namespace` at **any** aligned or unaligned token offset.
     /// Donors are strictly genuine exact `RetainedStart`s in the same `namespace` or verified, non-quarantined

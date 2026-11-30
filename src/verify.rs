@@ -292,6 +292,102 @@ pub struct PagedVerifyLane<'a> {
     pub written: usize,
 }
 
+
+pub(crate) fn ensure_verify_span_blocks(
+    pools: &mut BlockPools,
+    tbl: &mut crate::blocks::BlockTable,
+    p0: usize,
+    t: usize,
+) -> Vec<(BlockKind, BlockIndex)> {
+    let lo_blk = p0 / BLOCK;
+    let hi_blk = (p0 + t - 1) / BLOCK;
+    let mut allocated = Vec::new();
+    for b in lo_blk..=hi_blk {
+        let bi = BlockIndex::new(b as u32);
+        for kind in [BlockKind::Full, BlockKind::Window] {
+            if let Some(entry) = tbl.get(kind, bi).expect("block in table range") {
+                let rec = pools.of(kind).record(entry.slot()).expect("slot record");
+                assert_eq!(rec.generation(), entry.generation(), "stale block entry");
+                assert!(!rec.sealed(), "verify/step must never write into a sealed {kind:?} block");
+            } else {
+                let pool = pools.of_mut(kind);
+                let slot = match pool.lowest_free() {
+                    Some(s) => s,
+                    None => pool.grow().expect("grow Layer 3 block pool for verify"),
+                };
+                let _ = pool.take(slot).expect("take zeroed slot for verify");
+                let gen = pool.record(slot).unwrap().generation();
+                tbl.fill(pool, bi, slot, gen)
+                    .expect("fill newly allocated verify block");
+                allocated.push((kind, bi));
+            }
+        }
+    }
+    allocated
+}
+
+pub(crate) fn prune_verify_expired_window(
+    pools: &mut BlockPools,
+    tbl: &mut crate::blocks::BlockTable,
+    end_pos: usize,
+) {
+    if end_pos == 0 {
+        return;
+    }
+    let min_win_blk = crate::blocks::first_live_window_block_at(end_pos, WINDOW, BLOCK);
+    if min_win_blk == 0 {
+        return;
+    }
+    for b in 0..min_win_blk {
+        let bi = BlockIndex::new(b as u32);
+        if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
+            tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
+        }
+    }
+}
+
+pub(crate) fn finish_verify_rollback_and_sync<S>(
+    pools: &mut BlockPools,
+    tbl: &mut crate::blocks::BlockTable,
+    written: &mut usize,
+    allocated: &[(BlockKind, BlockIndex)],
+    pre_written: usize,
+    accepted_end: usize,
+    sync_committed: S,
+) where
+    S: FnOnce(&BlockPools, &mut crate::blocks::BlockTable, usize),
+{
+    let target_end = if accepted_end == 0 {
+        pre_written
+    } else {
+        accepted_end
+    };
+    for &(kind, bi) in allocated {
+        let blk_start = (bi.get() as usize) * BLOCK;
+        if blk_start >= target_end {
+            match kind {
+                BlockKind::Full => tbl.clear_kind_entry(&mut pools.full, bi).unwrap(),
+                BlockKind::Window => tbl.clear_kind_entry(&mut pools.window, bi).unwrap(),
+            }
+        }
+    }
+    if target_end > 0 {
+        let active_b = (target_end - 1) / BLOCK;
+        let bi = BlockIndex::new(active_b as u32);
+        let block_len = (target_end - active_b * BLOCK).min(BLOCK) as u32;
+        for kind in [BlockKind::Full, BlockKind::Window] {
+            if let Some(e) = tbl.get(kind, bi).unwrap() {
+                let rec = pools.of_mut(kind).record_mut(e.slot()).unwrap();
+                assert!(!rec.sealed(), "verify must never seal active/rejected block");
+                rec.set_length(block_len).unwrap();
+            }
+        }
+    }
+    *written = target_end;
+    prune_verify_expired_window(pools, tbl, target_end);
+    sync_committed(pools, tbl, target_end);
+}
+
 impl<'a> PagedVerifyLane<'a> {
     pub fn new(eng: &'a Engine, cap: usize) -> Self {
         let lane = Lane::new_blocked(eng, cap);
@@ -302,41 +398,12 @@ impl<'a> PagedVerifyLane<'a> {
         }
     }
 
-    fn take_slot(pools: &mut BlockPools, kind: BlockKind) -> (crate::blocks::Slot, u32) {
-        let pool = pools.of_mut(kind);
-        let slot = match pool.lowest_free() {
-            Some(s) => s,
-            None => pool.grow().expect("grow Layer 3 block pool for verify"),
-        };
-        let _ = pool.take(slot).expect("take zeroed slot for verify");
-        let gen = pool.record(slot).unwrap().generation();
-        (slot, gen)
-    }
-
     /// Ensure unsealed `Full` and `Window` blocks exist in `self.lane.block_table` for `[p0, p0 + t)`,
     /// returning the list of `(kind, BlockIndex)` entries newly allocated for this span.
     pub fn ensure_span_blocks(&self, p0: usize, t: usize) -> Vec<(BlockKind, BlockIndex)> {
-        let lo_blk = p0 / BLOCK;
-        let hi_blk = (p0 + t - 1) / BLOCK;
-        let mut allocated = Vec::new();
         let mut pools = self.eng.block_pool().borrow_mut();
         let mut tbl = self.lane.block_table().borrow_mut();
-        for b in lo_blk..=hi_blk {
-            let bi = BlockIndex::new(b as u32);
-            for kind in [BlockKind::Full, BlockKind::Window] {
-                if let Some(entry) = tbl.get(kind, bi).expect("block in table range") {
-                    let rec = pools.of(kind).record(entry.slot()).expect("slot record");
-                    assert_eq!(rec.generation(), entry.generation(), "stale block entry");
-                    assert!(!rec.sealed(), "verify/step must never write into a sealed {kind:?} block");
-                } else {
-                    let (slot, gen) = Self::take_slot(&mut pools, kind);
-                    tbl.fill(pools.of_mut(kind), bi, slot, gen)
-                        .expect("fill newly allocated verify block");
-                    allocated.push((kind, bi));
-                }
-            }
-        }
-        allocated
+        ensure_verify_span_blocks(&mut pools, &mut tbl, p0, t)
     }
 
     /// Run one 1-token reference/prefill step at `pos` (`encode_spans` of `t = 1`), updating
@@ -380,59 +447,26 @@ impl<'a> PagedVerifyLane<'a> {
         pre_written: usize,
         accepted_end: usize,
     ) {
-        let target_end = if accepted_end == 0 {
-            pre_written
-        } else {
-            accepted_end
-        };
-        {
-            let mut pools = self.eng.block_pool().borrow_mut();
-            let mut tbl = self.lane.block_table().borrow_mut();
-            for &(kind, bi) in allocated {
-                let blk_start = (bi.get() as usize) * BLOCK;
-                if blk_start >= target_end {
-                    match kind {
-                        BlockKind::Full => tbl.clear_kind_entry(&mut pools.full, bi).unwrap(),
-                        BlockKind::Window => tbl.clear_kind_entry(&mut pools.window, bi).unwrap(),
-                    }
-                }
-            }
-            if target_end > 0 {
-                let active_b = (target_end - 1) / BLOCK;
-                let bi = BlockIndex::new(active_b as u32);
-                let block_len = (target_end - active_b * BLOCK).min(BLOCK) as u32;
-                for kind in [BlockKind::Full, BlockKind::Window] {
-                    if let Some(e) = tbl.get(kind, bi).unwrap() {
-                        let rec = pools.of_mut(kind).record_mut(e.slot()).unwrap();
-                        assert!(!rec.sealed(), "verify must never seal active/rejected block");
-                        rec.set_length(block_len).unwrap();
-                    }
-                }
-            }
-        }
-        self.written = target_end;
-        // Prune expired window blocks first, then flush both released draft blocks and pruned
-        // window blocks to GPU `CLEARED_GPU_TABLE_ENTRY` (`u64::MAX`).
-        self.prune_expired_window(target_end);
-        self.eng.sync_committed_lane_block_table(&self.lane, target_end);
+        let mut pools = self.eng.block_pool().borrow_mut();
+        let mut tbl = self.lane.block_table().borrow_mut();
+        finish_verify_rollback_and_sync(
+            &mut pools,
+            &mut tbl,
+            &mut self.written,
+            allocated,
+            pre_written,
+            accepted_end,
+            |pools, tbl, target_end| {
+                self.eng
+                    .sync_committed_lane_block_table_with(pools, tbl, &self.lane, target_end);
+            },
+        );
     }
 
     pub fn prune_expired_window(&self, end_pos: usize) {
-        if end_pos == 0 {
-            return;
-        }
-        let min_win_blk = crate::blocks::first_live_window_block_at(end_pos, WINDOW, BLOCK);
-        if min_win_blk == 0 {
-            return;
-        }
         let mut pools = self.eng.block_pool().borrow_mut();
         let mut tbl = self.lane.block_table().borrow_mut();
-        for b in 0..min_win_blk {
-            let bi = BlockIndex::new(b as u32);
-            if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
-                tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
-            }
-        }
+        prune_verify_expired_window(&mut pools, &mut tbl, end_pos);
     }
 
     pub fn release(self) {

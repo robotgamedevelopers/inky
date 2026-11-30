@@ -1589,10 +1589,20 @@ fn dspark_wide_verify_prune_and_sync_preserves_window_blocks_across_all_boundari
             // Allocate and sync verify span [p0, p0 + 1 + K), then finish with `n_keep` and run post-step sync.
             let alloc = cache.ensure_span_blocks_tracking(&mut pools, &mut tbl, p0, 1 + K).unwrap();
             sync_span_table_slices(&mut tbl, &pools, p0, 1 + K, &mut full_gpu, &mut win_gpu).unwrap();
-            cache.finish_verify_span(&mut pools, &mut tbl, &mut state, &alloc, p0, n_keep);
-            let committed = p0 + n_keep;
-            sync_committed_table_slices(&mut tbl, &pools, committed, &mut full_gpu, &mut win_gpu)
-                .unwrap_or_else(|e| panic!("post-verify sync failed at p0={p0} n_keep={n_keep} committed={committed}: {e}"));
+            let mut committed = 0usize;
+            cache.finish_verify_span_and_sync(
+                &mut pools,
+                &mut tbl,
+                &mut state,
+                &alloc,
+                p0,
+                n_keep,
+                |pools_ref, tbl_mut, end| {
+                    committed = end;
+                    sync_committed_table_slices(tbl_mut, pools_ref, end, &mut full_gpu, &mut win_gpu)
+                        .unwrap_or_else(|e| panic!("post-verify sync failed at p0={p0} n_keep={n_keep} committed={end}: {e}"));
+                },
+            );
 
             // GPU shadow table must have no dangling non-CLEARED word where BlockTable cleared an entry.
             for b in 0..N_BLOCKS {
@@ -1646,10 +1656,19 @@ fn dspark_wide_verify_prune_and_sync_preserves_window_blocks_across_all_boundari
     }
     for (idx, (l, alloc)) in lanes.iter_mut().zip(allocs).enumerate() {
         let n_keep = 1 + (idx % (1 + K)); // exercises n_keep = 1, 2, 3, 4 simultaneously across the 40 lanes
-        cache.finish_verify_span(&mut pools, &mut l.tbl, &mut l.st, &alloc, l.p0, n_keep);
-        let committed = l.p0 + n_keep;
-        sync_committed_table_slices(&mut l.tbl, &pools, committed, &mut l.fg, &mut l.wg).unwrap();
-        l.p0 = committed;
+        let p0_before = l.p0;
+        cache.finish_verify_span_and_sync(
+            &mut pools,
+            &mut l.tbl,
+            &mut l.st,
+            &alloc,
+            p0_before,
+            n_keep,
+            |pools_ref, tbl_mut, committed| {
+                sync_committed_table_slices(tbl_mut, pools_ref, committed, &mut l.fg, &mut l.wg).unwrap();
+                l.p0 = committed;
+            },
+        );
     }
     for l in &mut lanes {
         cache.ensure_span_blocks(&mut pools, &mut l.tbl, l.p0, 1).unwrap();
