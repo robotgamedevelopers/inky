@@ -5274,7 +5274,20 @@ impl Engine {
     }
     /// Reconcile and upload dirty Layer 3 block-table entries after a step or truncation commits `0..committed_len`.
     pub fn sync_committed_lane_block_table(&self, lane: &Lane, committed_len: usize) {
-        let _ = sync_committed_blocked_lane_table(&self.block_pool.borrow(), lane, committed_len);
+        let pools = self.block_pool.borrow();
+        let mut table = lane.block_table.borrow_mut();
+        let _ = sync_committed_blocked_lane_table_with(&pools, &mut table, lane, committed_len);
+    }
+    /// Same as [`Engine::sync_committed_lane_block_table`] when `pools` and `table` are already borrowed
+    /// inside a post-verify prune-then-sync callback.
+    pub fn sync_committed_lane_block_table_with(
+        &self,
+        pools: &crate::blocks::BlockPools,
+        table: &mut crate::blocks::BlockTable,
+        lane: &Lane,
+        committed_len: usize,
+    ) {
+        let _ = sync_committed_blocked_lane_table_with(pools, table, lane, committed_len);
     }
     /// Same as [`Engine::sync_lane_block_table`], returning `(full_words_written, window_words_written)`.
     pub fn sync_lane_block_table_counts(&self, lane: &Lane, p0: usize, t: usize) -> (usize, usize) {
@@ -11808,16 +11821,16 @@ fn use_fused_topk_route3(hgemm: bool, n: usize) -> bool {
     hgemm && n <= 64
 }
 
-fn sync_committed_blocked_lane_table(
+fn sync_committed_blocked_lane_table_with(
     pools: &crate::blocks::BlockPools,
+    table: &mut crate::blocks::BlockTable,
     lane: &Lane,
     committed_len: usize,
 ) -> (usize, usize) {
     use crate::blocks::BlockKind;
     assert!(lane.use_blocks.get(), "sync_committed_lane_block_table called on a Layer 2 lane");
-    let mut table = lane.block_table.borrow_mut();
     let n_blk = table.blocks_per_kind() as usize;
-    validate_committed_lane_blocks(&table, pools, committed_len).unwrap_or_else(|err| panic!("{err}"));
+    validate_committed_lane_blocks(table, pools, committed_len).unwrap_or_else(|err| panic!("{err}"));
     let mut full_written = 0usize;
     let mut win_written = 0usize;
     for kind in [BlockKind::Full, BlockKind::Window] {
@@ -11845,7 +11858,6 @@ fn sync_committed_blocked_lane_table(
     (full_written, win_written)
 }
 
-#[cfg(test)]
 pub(crate) fn sync_committed_table_slices(
     table: &mut crate::blocks::BlockTable,
     pools: &crate::blocks::BlockPools,
@@ -11868,7 +11880,6 @@ pub(crate) fn sync_committed_table_slices(
     Ok((fw, ww))
 }
 
-#[cfg(test)]
 pub(crate) fn sync_span_table_slices(
     table: &mut crate::blocks::BlockTable,
     pools: &crate::blocks::BlockPools,

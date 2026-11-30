@@ -1,9 +1,9 @@
 ------------------------ MODULE VerifyWindowRingTrace ------------------------
-\* Runtime trace conformance spec binding `src/blocks.rs` (`BlockPools`,
-\* `BlockTable`, `first_live_window_block_at`, `validate_span_blocks_at`,
-\* `validate_committed_blocks_at`, and `sync_dirty_to_slice`) to
-\* `VerifyWindowRing.tla` (`Bug = "none"`, `BlockSize = 2`, `Window = 4`,
-\* `MaxK = 2`, `MaxPos = 10`, `WinPoolCap = 3`).
+\* Runtime trace conformance spec binding `ServeBlockCache::finish_verify_span_and_sync`
+\* (`src/serve/block_cache.rs`), `verify::finish_verify_rollback_and_sync` (`src/verify.rs`),
+\* and `engine::{sync_span_table_slices, sync_committed_table_slices}` (`src/engine.rs`)
+\* to `VerifyWindowRing.tla` at production `BlockSize = 64`, `Window = 1024`, `MaxK = 3`,
+\* `MaxPos = 1280`, `WinPoolCap = 18`.
 
 EXTENDS VerifyWindowRing, VerifyWindowRingTraceData
 

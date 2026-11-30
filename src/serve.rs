@@ -2438,16 +2438,20 @@ fn scheduler(
                                                 {
                                                     let mut pools = eng.block_pool().borrow_mut();
                                                     let mut tbl = l.lane.block_table().borrow_mut();
-                                                    cache.finish_verify_span(
+                                                    cache.finish_verify_span_and_sync(
                                                         &mut pools,
                                                         &mut tbl,
                                                         &mut l.blocks,
                                                         &alloc,
                                                         p0,
                                                         0,
+                                                        |pools, tbl, end| {
+                                                            eng.sync_committed_lane_block_table_with(
+                                                                pools, tbl, &l.lane, end,
+                                                            );
+                                                        },
                                                     );
                                                 }
-                                                eng.sync_committed_lane_block_table(&l.lane, p0);
                                                 let _ = planner.request_cancel(i);
                                                 continue;
                                             }
@@ -2491,16 +2495,20 @@ fn scheduler(
                                                     {
                                                         let mut pools = eng.block_pool().borrow_mut();
                                                         let mut tbl = l.lane.block_table().borrow_mut();
-                                                        cache.finish_verify_span(
+                                                        cache.finish_verify_span_and_sync(
                                                             &mut pools,
                                                             &mut tbl,
                                                             &mut l.blocks,
                                                             &alloc,
                                                             p0,
                                                             n_keep,
+                                                            |pools, tbl, end| {
+                                                                eng.sync_committed_lane_block_table_with(
+                                                                    pools, tbl, &l.lane, end,
+                                                                );
+                                                            },
                                                         );
                                                     }
-                                                    eng.sync_committed_lane_block_table(&l.lane, p0 + n_keep);
                                                     a.timing.generation.add(n_keep, elapsed);
                                                     a.n_past = p0 + n_keep;
                                                     a.pending = final_emitted.last().copied();
