@@ -3266,6 +3266,36 @@ impl Engine {
     pub fn model_fingerprint(&self) -> u64 {
         self.g.fingerprint_u64()
     }
+
+    /// Prefill attention arithmetic family active on this `Engine`.
+    pub fn prefill_arith_mode(&self) -> crate::blocks::PrefillArithMode {
+        if self.hgemm && !self.kv8 && !self.exact && std::env::var_os("INK_NO_TC_ATTN").is_none() {
+            crate::blocks::PrefillArithMode::TensorCore
+        } else {
+            crate::blocks::PrefillArithMode::DeterministicSimd
+        }
+    }
+
+    /// Predict the prefill arithmetic family `serve` will run on this machine before `into_engine_mode` binds Metal.
+    pub fn prefill_arith_mode_for_serve(no_mpp: bool, kv8: bool, exact: bool) -> crate::blocks::PrefillArithMode {
+        let (chip, mem) = crate::tuning::this_machine();
+        let tuning = crate::tuning::select(&chip, mem);
+        let disable_mpp = no_mpp
+            || std::env::var("INKY_DISABLE_MPP").is_ok_and(|v| !v.is_empty() && v != "0")
+            || std::env::var("INK_NO_TENSOR").is_ok()
+            || !tuning.use_mpp;
+        let hgemm = !disable_mpp && std::env::var("INK_NO_HGEMM").is_err();
+        if hgemm && !kv8 && !exact && std::env::var_os("INK_NO_TC_ATTN").is_none() {
+            crate::blocks::PrefillArithMode::TensorCore
+        } else {
+            crate::blocks::PrefillArithMode::DeterministicSimd
+        }
+    }
+
+    /// Persisted spill/cartridge model fingerprint combining the GGUF fingerprint with the active [`PrefillArithMode`].
+    pub fn persisted_model_fingerprint(&self) -> u64 {
+        self.prefill_arith_mode().persisted_model_fingerprint(self.model_fingerprint())
+    }
     /// Minimum `(window_slots, full_slots)` required for `serve` to hold one full request at
     /// `max_ctx` without degrading below `--ctx` or failing sliding-window rollover.
     pub fn serve_pool_floor_counts(chunk: usize, max_ctx: usize) -> (usize, usize) {

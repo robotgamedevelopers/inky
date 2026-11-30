@@ -5818,7 +5818,8 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
                 .ikv_hmac_key
                 .as_ref()
                 .ok_or_else(|| (2, "--ikv-dir requires --ikv-key-env <NAME>".to_string()))?;
-            let model_fp = prepared.g.fingerprint_u64();
+            let expected_arith = Engine::prefill_arith_mode_for_serve(o.no_mpp, o.kv8, o.exact);
+            let model_fp = expected_arith.persisted_model_fingerprint(prepared.g.fingerprint_u64());
             let expected_vocab = prepared.n_vocab as u32;
             let effective_no_mpp =
                 o.no_mpp || std::env::var("INKY_DISABLE_MPP").is_ok_and(|v| !v.is_empty() && v != "0");
@@ -5924,10 +5925,6 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     crate::engine::SPARSE_TOPK.store(o.sparse_topk.unwrap_or(0), Ordering::Relaxed);
     crate::engine::SPARSE_ANCHORS.store(o.sparse_anchors, Ordering::Relaxed);
     crate::engine::SPARSE_MIN_CTX.store(o.sparse_min_ctx, Ordering::Relaxed);
-    let mut model_fingerprint = prepared.g.fingerprint_u64();
-    if o.sparse_topk.is_some() && o.sparse_min_ctx > 0 {
-        model_fingerprint ^= (o.sparse_min_ctx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
     let eng = match prepared.into_engine_mode(kv_mode, chunk) {
         Ok(eng) => eng,
         Err(err) => {
@@ -5935,9 +5932,14 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             std::process::exit(1);
         }
     };
-    let mut ikv_expected_fp = eng.model_fingerprint();
-    if eng.kv4 {
-        let kv4_digest = eng.kv4_codec_digest();
+    let prefill_arith = eng.prefill_arith_mode();
+    let mut model_fingerprint = eng.persisted_model_fingerprint();
+    if o.sparse_topk.is_some() && o.sparse_min_ctx > 0 {
+        model_fingerprint ^= (o.sparse_min_ctx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    let mut ikv_expected_fp = eng.persisted_model_fingerprint();
+    let kv4_opt = eng.kv4.then(|| eng.kv4_codec_digest());
+    if let Some(kv4_digest) = kv4_opt {
         let digest_tag = u64::from_le_bytes(kv4_digest[0..8].try_into().unwrap());
         model_fingerprint ^= digest_tag;
         ikv_expected_fp ^= digest_tag;
@@ -5954,6 +5956,21 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
                     eprintln!("cannot prepare --spill-dir {}: {e}", dir_path.display());
                     std::process::exit(2);
                 }
+            }
+        }
+    }
+    if let Some(store) = spill_store.take() {
+        let dir_path = store.dir().to_path_buf();
+        match store.verify_or_rotate_prefill_arith(kv_mode, kv4_opt, prefill_arith) {
+            Ok((verified_store, rotated)) => {
+                if let Some(rot) = rotated {
+                    eprintln!("{}", rot.format_warning(&dir_path));
+                }
+                spill_store = Some(verified_store);
+            }
+            Err(e) => {
+                eprintln!("cannot prepare --spill-dir {}: {e}", dir_path.display());
+                std::process::exit(2);
             }
         }
     }
@@ -13081,10 +13098,10 @@ mod tests {
         let ctx = 8192usize;
         let chunk = Engine::prefill_chunk_for(ctx).unwrap();
         let prepared = Engine::prepare_model(&model, ctx, crate::engine::LaneStore::Pooled).unwrap();
-        let model_fp = prepared.g.fingerprint_u64();
         let tk = Arc::new(Tokenizer::load(&prepared.g));
         let sp = Specials::try_from_tokenizer(&tk).unwrap();
         let eng = prepared.into_engine(false, chunk).unwrap();
+        let model_fp = eng.persisted_model_fingerprint();
         let vocab_u32 = eng.n_vocab as u32;
         let eff_no_mpp = !eng.use_mpp;
         eng.ensure_batch(eng.chunk);

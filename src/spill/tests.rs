@@ -1585,3 +1585,93 @@ fn stale_spill_rotation_retains_exclusive_lock_across_rename_and_refuses_active_
         assert_eq!(fs::read(dir.join("bystander.txt")).unwrap(), b"do-not-rename-me");
     }
 }
+
+#[test]
+fn fp16_spill_enforces_prefill_arith_compatibility_and_rejects_legacy_untagged_state() {
+    use crate::blocks::{KvMode, PrefillArithMode};
+    let scratch = ScratchTestDir::new("spill-prefill-arith");
+    let budget = 64 * 1024 * 1024;
+
+    // 1. Ordinary tensor-core FP16 spill -> same-mode TensorCore reopen restores block,
+    //    then `--exact` (DeterministicSimd) reopen refuses & rotates!
+    let dir_tc = scratch.path().join("fp16-tc-to-exact");
+    let k1 = SpillKey::full(7);
+    let payload1 = deterministic_kv(k1, 4096);
+    {
+        let mut s = SpillStore::open_with_mode(&dir_tc, budget, KvMode::Fp16).unwrap();
+        s.verify_or_stamp_prefill_arith(PrefillArithMode::TensorCore).unwrap();
+        s.write_block(k1, 1, &payload1, None, &HashSet::new()).unwrap();
+    }
+    {
+        let mut s_same = SpillStore::open_with_mode(&dir_tc, budget, KvMode::Fp16).unwrap();
+        s_same.verify_or_stamp_prefill_arith(PrefillArithMode::TensorCore).unwrap();
+        assert!(s_same.contains(k1));
+        assert!(matches!(s_same.read_block(k1, None), ReadOutcome::Hit(b) if b.kv_bytes == payload1));
+    }
+    {
+        let mut s_cross = SpillStore::open_with_mode(&dir_tc, budget, KvMode::Fp16).unwrap();
+        assert!(matches!(
+            s_cross.verify_or_stamp_prefill_arith(PrefillArithMode::DeterministicSimd),
+            Err(SpillError::ModeMismatch { .. })
+        ));
+        let (fresh_exact, rot) = s_cross
+            .verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, PrefillArithMode::DeterministicSimd, 1_700_400_001)
+            .unwrap();
+        let rot = rot.expect("TensorCore -> DeterministicSimd must rotate stale spill dir");
+        assert!(rot.moved_to.exists());
+        assert!(!fresh_exact.contains(k1));
+        assert_eq!(fresh_exact.entry_count(), 0);
+    }
+
+    // 2. Reverse: `--exact` (DeterministicSimd) spill -> same-mode `--exact` reopen restores block,
+    //    then ordinary tensor-core FP16 reopen refuses & rotates!
+    let dir_ex = scratch.path().join("fp16-exact-to-tc");
+    let k2 = SpillKey::full(11);
+    let payload2 = deterministic_kv(k2, 4096);
+    {
+        let mut s = SpillStore::open_with_mode(&dir_ex, budget, KvMode::Fp16).unwrap();
+        s.verify_or_stamp_prefill_arith(PrefillArithMode::DeterministicSimd).unwrap();
+        s.write_block(k2, 1, &payload2, None, &HashSet::new()).unwrap();
+    }
+    {
+        let mut s_same = SpillStore::open_with_mode(&dir_ex, budget, KvMode::Fp16).unwrap();
+        s_same.verify_or_stamp_prefill_arith(PrefillArithMode::DeterministicSimd).unwrap();
+        assert!(s_same.contains(k2));
+        assert!(matches!(s_same.read_block(k2, None), ReadOutcome::Hit(b) if b.kv_bytes == payload2));
+    }
+    {
+        let mut s_cross = SpillStore::open_with_mode(&dir_ex, budget, KvMode::Fp16).unwrap();
+        assert!(matches!(
+            s_cross.verify_or_stamp_prefill_arith(PrefillArithMode::TensorCore),
+            Err(SpillError::ModeMismatch { .. })
+        ));
+        let (fresh_tc, rot) = s_cross
+            .verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, PrefillArithMode::TensorCore, 1_700_400_002)
+            .unwrap();
+        let rot = rot.expect("DeterministicSimd -> TensorCore must rotate stale spill dir");
+        assert!(rot.moved_to.exists());
+        assert!(!fresh_tc.contains(k2));
+    }
+
+    // 3. Legacy untagged FP16 directory (has surviving `.blk` without `prefill.arith`) -> `--exact` refuses & rotates!
+    let dir_legacy = scratch.path().join("fp16-legacy-untagged");
+    let k3 = SpillKey::full(19);
+    {
+        let mut s = SpillStore::open_with_mode(&dir_legacy, budget, KvMode::Fp16).unwrap();
+        s.write_block(k3, 1, &deterministic_kv(k3, 4096), None, &HashSet::new()).unwrap();
+        assert!(!dir_legacy.join(SPILL_ARITH_MARKER_FILENAME).exists());
+    }
+    {
+        let mut s_reopen = SpillStore::open_with_mode(&dir_legacy, budget, KvMode::Fp16).unwrap();
+        assert!(matches!(
+            s_reopen.verify_or_stamp_prefill_arith(PrefillArithMode::DeterministicSimd),
+            Err(SpillError::ModeMismatch { .. })
+        ));
+        let (fresh_ex, rot) = s_reopen
+            .verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, PrefillArithMode::DeterministicSimd, 1_700_400_003)
+            .unwrap();
+        let rot = rot.expect("legacy untagged FP16 dir must rotate on --exact reopen");
+        assert!(rot.old_mode_desc.contains("untagged-legacy-prefill"), "got: {}", rot.old_mode_desc);
+        assert!(!fresh_ex.contains(k3));
+    }
+}

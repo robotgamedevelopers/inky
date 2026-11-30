@@ -73,6 +73,9 @@ const SPILL_INDEX_MAGIC: [u8; 8] = *b"INKYSPID";
 /// Directory mode and calibrated `K_DC_ROT` SHA-256 stamp created when `--spill-dir` is opened in `--kv4` mode.
 pub const SPILL_KV4_MARKER_FILENAME: &str = "kv4.mode";
 const SPILL_KV4_MARKER_TMP_PREFIX: &str = "kv4.mode.tmp.";
+/// Prefill attention arithmetic stamp (`simd-deterministic` vs `m5-tensor-core`) created in `--spill-dir`.
+pub const SPILL_ARITH_MARKER_FILENAME: &str = "prefill.arith";
+const SPILL_ARITH_MARKER_TMP_PREFIX: &str = "prefill.arith.tmp.";
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
