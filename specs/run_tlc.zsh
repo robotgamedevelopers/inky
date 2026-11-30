@@ -88,15 +88,14 @@ prepare_kv4_trace() {
     "$dir/generate" "$dir/Kv4LayoutTraceData.tla"
 }
 
-# Use the same generator as "inky verify-window-trace", without linking Metal.
+# "inky verify-window-trace" drives ServeBlockCache::finish_verify_span_and_sync and
+# verify::finish_verify_rollback_and_sync, which the standalone blocks crate cannot link, so TLC checks the
+# committed trace. blocks::tests::kv4_layout_trace_matches_committed_tla_data_and_metal_offsets (cargo test)
+# regenerates it and fails if specs/VerifyWindowRingTraceData.tla is out of date.
 prepare_verify_window_trace() {
     local name=$1 dir=$2
-    cp "$root/VerifyWindowRing.tla" "$root/VerifyWindowRingTrace.tla" "$root/$name.cfg" "$dir/"
-    printf '%s\n' 'fn main() -> std::io::Result<()> {' \
-        '    blocks::write_verify_window_trace(&std::env::args().nth(1).unwrap())' '}' > "$dir/main.rs"
-    rustc --edition=2021 --extern blocks="$dir/libblocks.rlib" "$dir/main.rs" -o "$dir/generate"
-    rm -f "$dir/VerifyWindowRingTraceData.tla"
-    "$dir/generate" "$dir/VerifyWindowRingTraceData.tla"
+    cp "$root/VerifyWindowRing.tla" "$root/VerifyWindowRingTrace.tla" "$root/VerifyWindowRingTraceData.tla" \
+        "$root/$name.cfg" "$dir/"
 }
 
 # run_one NAME MODULE EXPECTED KIND: one TLC run; EXPECTED is - for a run that must pass. Its table row goes to
@@ -109,8 +108,10 @@ run_one() {
     if [[ $module = PrefixTreeTrace || $module = InBlockTrace || $module = Kv4LayoutTrace || $module = VerifyWindowRingTrace ]]; then
         specdir=$output/$name-trace
         mkdir -p "$specdir"
-        rustc --edition=2021 --cfg standalone_blocks --crate-type rlib \
-            "$root/../src/blocks.rs" -o "$specdir/libblocks.rlib"
+        if [[ $module != VerifyWindowRingTrace ]]; then
+            rustc --edition=2021 --cfg standalone_blocks --crate-type rlib \
+                "$root/../src/blocks.rs" -o "$specdir/libblocks.rlib"
+        fi
         if [[ $module = PrefixTreeTrace ]]; then
             config=PrefixTreeTrace
             prepare_prefix_trace "$name" "$specdir"
@@ -208,10 +209,6 @@ run_one() {
     fi
     if [[ $module = Kv4LayoutTrace ]] && ! cmp -s "$specdir/Kv4LayoutTraceData.tla" "$root/Kv4LayoutTraceData.tla"; then
         echo >&2 "Kv4LayoutTraceData.tla is stale; regenerate it with inky kv4-layout-trace. Fresh trace: $specdir/Kv4LayoutTraceData.tla"
-        exit 1
-    fi
-    if [[ $module = VerifyWindowRingTrace ]] && ! cmp -s "$specdir/VerifyWindowRingTraceData.tla" "$root/VerifyWindowRingTraceData.tla"; then
-        echo >&2 "VerifyWindowRingTraceData.tla is stale; regenerate it with inky verify-window-trace. Fresh trace: $specdir/VerifyWindowRingTraceData.tla"
         exit 1
     fi
     local counts
