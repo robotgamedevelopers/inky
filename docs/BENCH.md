@@ -1,5 +1,7 @@
 # Max-width fleet benchmark
 
+Use this replay to diagnose changes in serving throughput, latency, and memory at width. Keep/drop decisions use Emma’s standard Nova sprint on the MacBook, with Inky serving wide schema-implementation cards. Compare landed cards per hour and the number of cards passing against a baseline sprint. A completed replay card measures a different event from a passing, landed implementation.
+
 On the reserved M5 MacBook, use the same release model and frozen production fleet capture for the sweep and comparison. The profile in `tools/benchlib/fleet.json` pins the model path, capture path and capture SHA-256. The command builds the repository's Go replay client once. It requires Python 3, Go on PATH, a new output directory, and a fleet-admin handoff with port 8096 free. The one-minute load average must be at most one quarter of the logical CPU count and Runner.Worker must be absent. The harness holds caffeinate for the run. Fleet administration and wired-limit setup belong to the bench owner.
 
     tools/bench sweep --base ./inky-base --widths 32,48,64,max --repeats 2 --out ~/bench/sweep-01
