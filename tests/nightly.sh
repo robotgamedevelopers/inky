@@ -73,6 +73,7 @@ for m5_test in \
     engine::tests::full_attn_budget_default_bit_identical_and_pruned_4k_coherent_on_m5 \
     engine::tests::kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5 \
     engine::tests::sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5 \
+    engine::tests::sealed_reply_continuation_matches_reprefill_bit_for_bit_on_m5 \
     engine::tests::sub4bit_quant_metal_kernels_match_cpu_and_save_bytes \
     engine::tests::sub4bit_quant_real_model_lmhead_logits_cosine_and_top1_on_m5 \
     serve::block_cache::tests::spill_model::kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate \

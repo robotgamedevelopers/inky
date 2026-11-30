@@ -234,7 +234,7 @@ fn small_window_pool_keeps_enough_history_for_each_planned_prefill_and_decode() 
                         cache
                             .ensure_span_blocks(&mut pools, &mut table, pos, 1)
                             .unwrap();
-                        cache.finish_decode_span(&mut pools, &mut table, &mut state, pos);
+                        cache.finish_decode_span(&mut pools, &mut table, &mut state, &[], pos, Vec::new);
                         pos += 1;
                     }
                 }

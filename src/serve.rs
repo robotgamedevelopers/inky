@@ -527,9 +527,8 @@ struct Active {
     /// Multi-token output queue populated by speculative verify steps (`1..=1+k` tokens).
     /// Empty on standard 1-token decode.
     emit_q: VecDeque<u32>,
-    /// Committed token history `[prompt..., generated...]` tracked only when `--dspark` is enabled.
+    /// Committed token history `[prompt..., generated...]`: the tokens fed at each position (sealed reply blocks, DSpark).
     history: Vec<u32>,
-    track_history: bool,
 }
 
 impl Active {
@@ -621,9 +620,7 @@ impl Active {
                 eos,
             );
         }
-        if self.track_history {
-            self.history.push(tok);
-        }
+        self.history.push(tok);
         self.pending = Some(tok);
     }
 
@@ -1560,8 +1557,9 @@ fn scheduler(
                 let think = ThinkBudget::new(j.thinking_budget);
                 let tool_grammar =
                     j.tool_catalog.as_ref().map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()));
-                let track_history = dspark_rt.is_some();
-                let history = if track_history { j.toks.to_vec() } else { Vec::new() };
+                let history = j.toks.to_vec();
+                // LoopCD feeds the last prompt token through a guided decode step; its blocks stay private.
+                lanes[i].blocks.decode_private = j.loopcd_omega > 0.0;
                 let stitch_plans: VecDeque<block_cache::StitchSpanPlan> =
                     if restoring_target.is_none() && cache.kv_stitch_enabled() {
                         let pools = eng.block_pool().borrow();
@@ -1585,7 +1583,6 @@ fn scheduler(
                     pending: None,
                     emit_q: VecDeque::new(),
                     history,
-                    track_history,
                     job: j,
                 });
                 pool_deferred[i] = false;
@@ -2465,9 +2462,7 @@ fn scheduler(
                                                     a.timing.generation.add(n_keep, elapsed);
                                                     a.n_past = p0 + n_keep;
                                                     a.pending = final_emitted.last().copied();
-                                                    if a.track_history {
-                                                        a.history.extend_from_slice(&final_emitted);
-                                                    }
+                                                    a.history.extend_from_slice(&final_emitted);
                                                     a.emit_q.extend(final_emitted);
                                                     ds_rt.telemetry.verify_steps.fetch_add(1, Ordering::Relaxed);
                                                     ds_rt
@@ -2661,9 +2656,12 @@ fn scheduler(
                         let mut pools = eng.block_pool().borrow_mut();
                         for &i in &live_dec {
                             let l = &mut lanes[i];
-                            let Some(pos) = l.job.as_ref().map(|a| a.n_past) else { continue };
+                            let Some(a) = l.job.as_ref() else { continue };
                             let mut tbl = l.lane.block_table().borrow_mut();
-                            cache.finish_decode_span(&mut pools, &mut tbl, &mut l.blocks, pos);
+                            let lane = &l.lane;
+                            cache.finish_decode_span(&mut pools, &mut tbl, &mut l.blocks, &a.history, a.n_past, || {
+                                eng.on(lane).get_cs()
+                            });
                         }
                     }
                     let elapsed = began.elapsed();
@@ -4317,6 +4315,24 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         }
     }
     (if ok { 200 } else { 503 }, Value::Object(obj).to_string())
+}
+
+/// Whether serve seals decode-written reply blocks into the prefix cache, so a client's next
+/// turn starts after the reply instead of re-prefilling it (`SealReply` in
+/// specs/CacheScheduler.tla). The default mode does: it makes no determinism guarantee, and a
+/// continuation over decode-written K/V stays within `inky defaultgate`'s bounds against
+/// `--exact`. `--exact` never does, so every token a request reuses was written by prefill
+/// exactly as a fresh prefill would write it (`ExactNeverReusesDecodeKv`). DSpark verify spans
+/// keep their own rollback bookkeeping (`finish_verify_span`) and never seal.
+fn reply_kv_sealed(exact: bool, dspark: bool) -> bool {
+    !exact && !dspark
+}
+
+/// Applies [`reply_kv_sealed`] to the cache and returns it.
+fn configure_reply_kv(cache: &mut block_cache::ServeBlockCache, exact: bool, dspark: bool) -> bool {
+    let seal = reply_kv_sealed(exact, dspark);
+    cache.set_seal_reply(seal);
+    seal
 }
 
 #[cfg(test)]
@@ -6172,6 +6188,17 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         None
     };
     let dspark_telemetry = dspark_rt.as_ref().map(|rt| rt.telemetry.clone());
+    let seal_reply = configure_reply_kv(&mut cache, eng.exact, dspark_rt.is_some());
+    eprintln!(
+        "[serve] reply K/V sealed into the prefix cache: {}",
+        if seal_reply {
+            "on (default mode: the next turn reuses the reply's decode-written K/V)"
+        } else if eng.exact {
+            "off (--exact: decode-written K/V stays private to its turn)"
+        } else {
+            "off (--dspark: verify spans keep their own rollback bookkeeping)"
+        }
+    );
     let cx = Arc::new(Ctx {
         metrics: metrics.clone(),
         tk: tk.clone(),
@@ -8668,7 +8695,6 @@ mod tests {
                     pending: None,
                     emit_q: VecDeque::new(),
                     history: Vec::new(),
-                    track_history: false,
                 };
                 assert_eq!(a.step_input(true).needs_decode(), want > 0.0);
                 assert_eq!(a.step_input(true).needs_prefill(), want == 0.0);
@@ -10556,7 +10582,6 @@ mod tests {
             pending: Some(42),
             emit_q: VecDeque::new(),
             history: Vec::new(),
-            track_history: false,
         };
 
         let mut p0_toks: Vec<u32> = (1..=64u32).collect();
@@ -10663,7 +10688,7 @@ mod tests {
         assert_eq!(cache.stats().spill_maint_passes, 1);
 
         // 4. Simulate wait_committed_step finishing: complete GPU decode span + complete_step + release!
-        cache.finish_decode_span(&mut pools, &mut tbl0, &mut st0, 64);
+        cache.finish_decode_span(&mut pools, &mut tbl0, &mut st0, &[], 64, Vec::new);
         let completed_cancelled = planner.complete_step();
         assert_eq!(completed_cancelled, vec![0]);
         assert_eq!(planner.state(0), LaneState::Cancelled);
@@ -10729,7 +10754,6 @@ mod tests {
             pending: Some(7),
             emit_q: VecDeque::new(),
             history: Vec::new(),
-            track_history: false,
         };
 
         let mut planner = ServeStepPlanner::new(2, SERVE_STEP_MAX_BYPASS);
@@ -11527,7 +11551,7 @@ mod tests {
                 ServeStepPlan::Decode(decs) => {
                     for i in decs {
                         cache.ensure_span_blocks(&mut pools, &mut tbls[i], n_past[i], 1).unwrap();
-                        cache.finish_decode_span(&mut pools, &mut tbls[i], &mut blocks[i], n_past[i]);
+                        cache.finish_decode_span(&mut pools, &mut tbls[i], &mut blocks[i], &[], n_past[i], Vec::new);
                         n_past[i] += 1;
                         gen[i] += 1;
                     }
@@ -12561,7 +12585,6 @@ mod tests {
             pending: None,
             emit_q: VecDeque::new(),
             history: Vec::new(),
-            track_history: false,
             job,
         };
 
@@ -12822,7 +12845,6 @@ mod tests {
                 pending: None,
                 emit_q: VecDeque::new(),
                 history: Vec::new(),
-                track_history: false,
                 job,
             };
             (act, ev)
@@ -12972,7 +12994,7 @@ mod tests {
                     ServeStepPlan::Decode(decs) => {
                         for i in decs {
                             cache.ensure_span_blocks(&mut pools, &mut tbls[i], act.n_past, 1).unwrap();
-                            cache.finish_decode_span(&mut pools, &mut tbls[i], &mut blocks[i], act.n_past);
+                            cache.finish_decode_span(&mut pools, &mut tbls[i], &mut blocks[i], &[], act.n_past, Vec::new);
                             act.n_past += 1;
                             act.gen += 1;
                         }
@@ -13463,7 +13485,7 @@ mod tests {
                 {
                     let mut pools = eng.block_pool().borrow_mut();
                     let mut tbl = lane.block_table().borrow_mut();
-                    cache.finish_decode_span(&mut pools, &mut tbl, &mut blocks, pos);
+                    cache.finish_decode_span(&mut pools, &mut tbl, &mut blocks, &[], pos, Vec::new);
                 }
                 let lg = eng.span_logits(0).to_vec();
                 let pred = argmax(&lg) as u32;

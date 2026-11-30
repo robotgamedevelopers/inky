@@ -73,6 +73,9 @@ ASSUME
 \* `CancelInRestore.cfg`, and `TraceCheck.cfg` to model async disk restore I/O
 \* and cancellation during restore (`U88`).
 AsyncRestore == FALSE
+\* Default false (today's graphs unchanged); `DecodeExact = TRUE` in
+\* `CacheSchedulerSealReply.cfg` seals decode-written reply blocks (t-later-seal-reply-kv).
+DecodeExact == FALSE
 
 \* Live serving step policy (`ServeStepPlanner` in `src/scheduler.rs`, replayed frame by frame in
 \* `ServeStepTrace.tla`): every step is all decode or all prefill. While both classes are runnable,
@@ -252,9 +255,16 @@ WindowPruned(l)     == \A i \in BlkIdx : laneWin[l][i] # NoBlock => i \in Histor
 
 \* Positions below PromptEnd(t) are prompt prefill (spans up to MaxSpan);
 \* positions at or above PromptEnd(t) are token-by-token decode (1-token spans).
-\* Decision 4: decode-written blocks are NEVER sealed into TreeIds or kept as start points.
+\* Decision 4: decode-written blocks are sealed into TreeIds and kept as start points only
+\* when `DecodeExact`, i.e. decode writes the same K/V and convolution bits as prefill
+\* (`inky crosspath`; `Engine::decode_kv_matches_prefill` in src/engine.rs). A request
+\* still matches only inside its own prompt (`MatchCeiling`): a continuation turn whose
+\* prompt holds an earlier turn's reply reuses that reply's sealed blocks.
+\* `Bug = "seal_decode"` seals decode blocks while `DecodeExact` is FALSE: the serving
+\* gate left off on a machine whose decode arithmetic differs (measured on M3 Ultra).
 PromptEnd(t)    == IF t > BlockSize THEN t - BlockSize ELSE 0
-MatchCeiling(t) == IF Bug = "seal_decode" THEN t ELSE PromptEnd(t)
+MatchCeiling(t) == PromptEnd(t)
+SealCeiling(t)  == IF DecodeExact \/ Bug = "seal_decode" THEN t ELSE PromptEnd(t)
 IsPrefilling(l) == laneState[l] = "Ready" /\ lanePos[l] < PromptEnd(laneTarget[l])
 IsDecoding(l)   == laneState[l] = "Ready" /\ lanePos[l] >= PromptEnd(laneTarget[l]) /\ lanePos[l] < laneTarget[l]
 
@@ -621,7 +631,7 @@ NewBoundariesInSpan(l, c) ==
         bi \in {x \in BlkIdx :
             (x + 1) * BlockSize > lanePos[l]
             /\ (x + 1) * BlockSize <= lanePos[l] + c
-            /\ (x + 1) * BlockSize <= MatchCeiling(laneTarget[l])}}
+            /\ (x + 1) * BlockSize <= SealCeiling(laneTarget[l])}}
 
 NewStateMemNeedMap == [l \in Lanes |->
     IF laneState[l] = "Ready" /\ lanePos[l] < laneTarget[l]
@@ -988,7 +998,7 @@ FinishStep ==
                {bi \in BlkIdx :
                     /\ (bi + 1) * BlockSize > lanePos[l]
                     /\ (bi + 1) * BlockSize <= npos[l]
-                    /\ (bi + 1) * BlockSize <= MatchCeiling(laneTarget[l])}
+                    /\ (bi + 1) * BlockSize <= SealCeiling(laneTarget[l])}
            PublishedTreeIds ==
                UNION { { <<"tree", lanePrefix[l], "full", bi>>   : bi \in SealBlkIndices(l) }
                        \cup
@@ -1223,9 +1233,9 @@ MaxPrefillBoundary ==
     LET maxR == CHOOSE r \in RequestLengths : \A q \in RequestLengths : r >= q
     IN PromptEnd(maxR)
 
-\* Decision 4 (`docs/DESIGN.md`): decode-written blocks (`>= PromptEnd`) are never
-\* sealed into shared `TreeIds` and never kept as start points.
-NoDecodeBlocksSealed ==
+\* Decision 4 (`docs/DESIGN.md`): unless `DecodeExact`, decode-written blocks (`>= PromptEnd`)
+\* are never sealed into shared `TreeIds` and never kept as start points.
+NoDecodeBlocksSealedExact ==
     /\ \A l \in Lanes :
         laneState[l] \in MemHoldingStates =>
             \A i \in BlkIdx :
@@ -1236,6 +1246,7 @@ NoDecodeBlocksSealed ==
         startPoints[pk].kept => pk[2] <= MaxPrefillBoundary
     /\ \A b \in TreeIds :
         Present(b) => (b[4] + 1) * BlockSize <= MaxPrefillBoundary
+NoDecodeBlocksSealed == DecodeExact \/ NoDecodeBlocksSealedExact
 
 SealedNeverWritten ==
     \A b \in BlockIds :
@@ -1253,7 +1264,7 @@ UnsealedPrivateInvisibleZero ==
             /\ StartReferrers(b) = {}
             /\ blocks[b].tier = "memory"
             /\ blocks[b].length <= BlockSize
-            /\ ((~stepActive /\ b[4] < (PromptEnd(laneTarget[b[2]]) \div BlockSize)) =>
+            /\ ((~stepActive /\ b[4] < (SealCeiling(laneTarget[b[2]]) \div BlockSize)) =>
                     blocks[b].length < BlockSize)
             /\ \A i \in blocks[b].length..(BlockSize - 1) : blocks[b].data[i] = 0
 

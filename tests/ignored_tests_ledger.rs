@@ -175,6 +175,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "sealed_reply_continuation_matches_reprefill_bit_for_bit_on_m5",
+            "tests/nightly.sh",
+            "engine::tests::sealed_reply_continuation_matches_reprefill_bit_for_bit_on_m5",
+        ),
+        (
+            "src/engine/tests.rs",
             "sub4bit_quant_real_model_lmhead_logits_cosine_and_top1_on_m5",
             "tests/nightly.sh",
             "engine::tests::sub4bit_quant_real_model_lmhead_logits_cosine_and_top1_on_m5",

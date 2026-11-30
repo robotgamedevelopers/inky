@@ -4,7 +4,7 @@ EXTENDS Integers, Sequences, FiniteSets, ServeCacheTraceData
 \* Projection of the serving path for the StartTails and PrefixTree contracts.
 \* The real cache seals a span at once, co-owns slots with lanes and start
 \* points, and can retain a node whose old window handle has expired.
-CONSTANTS B, W, Every, PromptReason, EveryReason
+CONSTANTS B, W, Every, PromptReason, EveryReason, HeadReason, SealReply
 VARIABLE at
 
 Init == at = 1
@@ -114,7 +114,20 @@ HandleRefresh ==
         /\ IF id \in Ids(Prev) /\ Current(Prev, 1, Node(Prev,id)[6])
            THEN node[6] = Node(Prev,id)[6] ELSE TRUE
 
-\* Start points are published only at complete prompt or periodic boundaries.
+HasBit(r, bit) == (r \div bit) % 2 = 1
+BitOr(r, bit) == IF HasBit(r, bit) THEN r ELSE r + bit
+
+\* A decode step that completes a block seals it (t-later-seal-reply-kv), when the
+\* serving gate is on and every earlier block of the lane is sealed.
+Sealed(l) ==
+    LET lane == S.lanes[l] old == Prev.lanes[l] IN
+    /\ SealReply /\ lane[1] % B = 0
+    /\ Len(old[4]) = lane[1] \div B - 1
+
+\* Start points are published only at complete prompt or periodic boundaries,
+\* or, for a sealed reply, at the lane's new head. `s[6]` counts the live lanes holding a start as
+\* their head; a released lane's head gains the `HEAD` claim. A superseded head goes only when
+\* no lane holds it and it has no reason.
 \* Releasing a lane never discards a checkpoint. Evicting one drops only it.
 StartPoints ==
     LET lane == S.lanes[S.lane]
@@ -135,24 +148,55 @@ StartPoints ==
            /\ Start(S, tip)[3] = reasons
            /\ Start(S, tip)[5] = lane[5]
            /\ {s \in S.starts : s[1] # tip} = {s \in Prev.starts : s[1] # tip}
+      [] S.op = "decode" /\ Sealed(S.lane) ->
+           LET old == Prev.lanes[S.lane][6]
+               moved == old # tip
+               heads0 == IF tip \in StartIds(Prev) THEN Start(Prev, tip)[6] ELSE 0
+               gone == {s \in Prev.starts : moved /\ s[1] = old /\ s[6] = 1 /\ s[3] = 0}
+               after(s) == IF moved /\ s[1] = old
+                           THEN <<s[1], s[2], s[3], s[4], s[5], s[6] - 1>> ELSE s
+           IN
+           /\ tip \in StartIds(S) /\ lane[6] = tip
+           /\ Start(S, tip)[3] = IF tip \in StartIds(Prev) THEN Start(Prev, tip)[3] ELSE 0
+           /\ Start(S, tip)[6] = heads0 + (IF moved THEN 1 ELSE 0)
+           /\ Start(S, tip)[5] = lane[5]
+           /\ {s \in S.starts : s[1] # tip} =
+                {after(s) : s \in {s \in Prev.starts \ gone : s[1] # tip}}
+      [] S.op = "release" ->
+           LET h == Prev.lanes[S.lane][6]
+               claim(s) == IF s[1] = h
+                           THEN <<s[1], s[2], BitOr(s[3], HeadReason), s[4], s[5], s[6] - 1>> ELSE s
+           IN S.starts = {claim(s) : s \in Prev.starts}
       [] OTHER -> S.starts = Prev.starts
 
+\* A start some lane holds as its head, or a released lane's head that its next turn relies on
+\* (the ghost `claims`), is never dropped except by an explicit eviction (Emma Gemini's cold
+\* review, 2).
+NoSilentDrop ==
+    S.op = "evict" \/
+    \A s \in Prev.starts :
+        (s[1] \in S.claims \/ \E l \in Lanes \ {S.lane} : Prev.lanes[l][6] = s[1])
+            => s[1] \in StartIds(S)
+
 LaneProgress ==
-    IF S.op = "init" THEN \A l \in Lanes : S.lanes[l] = <<0,0,<<>>,<<>>,{}>>
+    IF S.op = "init" THEN \A l \in Lanes : S.lanes[l] = <<0,0,<<>>,<<>>,{},0>>
     ELSE
         LET lane == S.lanes[S.lane]
             old == Prev.lanes[S.lane]
         IN
         /\ \A l \in Lanes \ {S.lane} : S.lanes[l] = Prev.lanes[l]
-        /\ CASE S.op = "release" -> lane = <<0,0,<<>>,<<>>,{}>>
+        /\ CASE S.op = "release" -> lane = <<0,0,<<>>,<<>>,{},0>>
               [] S.op = "evict" -> lane = old
               [] S.op = "decode" ->
                    /\ lane[1] = old[1] + 1 /\ lane[1] = S.arg
-                   /\ SubSeq(lane, 2, 4) = SubSeq(old, 2, 4)
+                   /\ lane[2] = old[2] /\ Prefix(old[3], lane[3])
+                   /\ IF Sealed(S.lane)
+                      THEN /\ Len(lane[4]) = Len(old[4]) + 1 /\ Prefix(old[4], lane[4])
+                      ELSE /\ lane[4] = old[4] /\ lane[6] = old[6]
               [] S.op = "prefill" ->
                    /\ lane[1] > old[1] /\ lane[1] = S.arg /\ lane[1] <= lane[2]
                    /\ Len(lane[4]) = lane[1] \div B
                    /\ Prefix(old[4], lane[4])
-                   /\ SubSeq(lane, 2, 3) = SubSeq(old, 2, 3)
-              [] S.op = "bind" -> old = <<0,0,<<>>,<<>>,{}>>
+                   /\ SubSeq(lane, 2, 3) = SubSeq(old, 2, 3) /\ lane[6] = old[6]
+              [] S.op = "bind" -> old = <<0,0,<<>>,<<>>,{},0>>
 ====

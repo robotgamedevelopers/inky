@@ -244,7 +244,7 @@ fn walk_tight_spill(spill_root: &Path) -> Vec<String> {
     em.emit("prefill_finish", &cache, &pools, &tables, &states, 0, 0, false, false);
     cache.ensure_span_blocks(&mut pools, &mut tables[0], 65, 1).unwrap();
     em.emit("ensure_ok", &cache, &pools, &tables, &states, 0, 0, false, false);
-    cache.finish_decode_span(&mut pools, &mut tables[0], &mut states[0], 65);
+    cache.finish_decode_span(&mut pools, &mut tables[0], &mut states[0], &[], 65, Vec::new);
     em.emit("decode_finish", &cache, &pools, &tables, &states, 0, 0, false, false);
     cache.release_lane(&mut pools, &mut tables[0], &mut states[0]);
     em.emit("release_lane", &cache, &pools, &tables, &states, 0, 0, false, false);
@@ -475,7 +475,7 @@ fn walk_window_slide() -> Vec<String> {
 
     for pos in [1090usize, 1150, 1151, 1152] {
         cache.ensure_span_blocks(&mut pools, &mut tables[0], pos, 1).unwrap();
-        cache.finish_decode_span(&mut pools, &mut tables[0], &mut states[0], pos);
+        cache.finish_decode_span(&mut pools, &mut tables[0], &mut states[0], &[], pos, Vec::new);
     }
     em.emit("decode_finish", &cache, &pools, &tables, &states, 0, 0, false, false);
 
@@ -557,7 +557,7 @@ fn walk_seeded(spill_root: &Path, seed: u64) -> Vec<String> {
             } else if cur < toks.len() + 2 && next_rand() % 2 == 0 {
                 match cache.ensure_span_blocks(&mut pools, &mut tables[l], cur, 1) {
                     Ok(()) => {
-                        cache.finish_decode_span(&mut pools, &mut tables[l], &mut states[l], cur);
+                        cache.finish_decode_span(&mut pools, &mut tables[l], &mut states[l], &[], cur, Vec::new);
                         em.emit("decode_finish", &cache, &pools, &tables, &states, 0, 0, false, false);
                     }
                     Err(CacheError::PoolExhausted(_)) => {
@@ -586,6 +586,57 @@ fn walk_seeded(spill_root: &Path, seed: u64) -> Vec<String> {
     em.rows
 }
 
+/// Sealed reply heads (findings from Emma Gemini's re-read): a snapshot while a lane holds a live
+/// reply head, then host-RAM pressure with `--spill-dir` evicting that transient head.
+fn walk_seal_reply(spill_root: &Path) -> Vec<String> {
+    let store = SpillStore::open_with_kvb(&spill_root.join("seal_reply"), 256 * 1024 * 1024, 1).expect("open SpillStore");
+    let mut pools = BlockPools::with_capacities(8, 8, 1).expect("host pools");
+    let mut cache = ServeBlockCache::with_spill(store);
+    cache.set_seal_reply(true);
+    let mut tables: Vec<BlockTable> = (0..2).map(|_| BlockTable::new(8).unwrap()).collect();
+    let mut states: Vec<LaneBlockState> = (0..2).map(|_| LaneBlockState::default()).collect();
+    let mut em = TraceEmitter::new(WINDOW / BLOCK + 1);
+    em.emit("init", &cache, &pools, &tables, &states, 0, 0, false, false);
+
+    let mut fed = make_tokens(7, 74);
+    let exp = cache.expected_deepest_live_at(&pools, 0, &fed);
+    let at = cache.match_and_bind_in_namespace(&mut pools, &mut tables[0], &mut states[0], 0, &fed).map_or(0, |(at, _)| at);
+    em.emit("bind", &cache, &pools, &tables, &states, at, exp, false, false);
+    for (p0, end) in [(0, 64), (64, 74)] {
+        cache.ensure_span_blocks(&mut pools, &mut tables[0], p0, end - p0).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tables[0], &mut states[0], &fed, p0, end - p0, || vec![0x31; 32]);
+        em.emit("prefill_finish", &cache, &pools, &tables, &states, 0, 0, false, false);
+    }
+    let decode_to = |cache: &mut ServeBlockCache, pools: &mut BlockPools, tbl: &mut BlockTable, st: &mut LaneBlockState, fed: &mut Vec<u32>, end: usize| {
+        for pos in st.written..end {
+            fed.push(90_000 + pos as u32);
+            cache.ensure_span_blocks(pools, tbl, pos, 1).unwrap();
+            cache.finish_decode_span(pools, tbl, st, fed, pos, || vec![0x40 + (pos / BLOCK) as u8; 32]);
+        }
+    };
+    decode_to(&mut cache, &mut pools, &mut tables[0], &mut states[0], &mut fed, 128);
+    em.emit("decode_finish", &cache, &pools, &tables, &states, 0, 0, false, false); // lane 0 holds its head at 128
+
+    // Host-RAM pressure: lane 1's new start evicts every other start, lane 0's live head included.
+    cache.set_max_retained_host_bytes(1);
+    let other = make_tokens(8, 65);
+    let at = cache.match_and_bind_in_namespace(&mut pools, &mut tables[1], &mut states[1], 0, &other).map_or(0, |(at, _)| at);
+    em.emit("bind", &cache, &pools, &tables, &states, at, 0, false, false);
+    cache.ensure_span_blocks(&mut pools, &mut tables[1], 0, 64).unwrap();
+    cache.finish_prefill_span(&mut pools, &mut tables[1], &mut states[1], &other, 0, 64, || vec![0x51; 32]);
+    em.emit("prefill_finish", &cache, &pools, &tables, &states, 0, 0, false, false);
+
+    decode_to(&mut cache, &mut pools, &mut tables[0], &mut states[0], &mut fed, 192);
+    em.emit("decode_finish", &cache, &pools, &tables, &states, 0, 0, false, false);
+    for l in 0..2 {
+        cache.release_lane(&mut pools, &mut tables[l], &mut states[l]);
+        em.emit("release_lane", &cache, &pools, &tables, &states, 0, 0, false, false);
+    }
+    cache.shutdown(&mut pools);
+    em.emit("shutdown", &cache, &pools, &tables, &states, 0, 0, false, false);
+    em.rows
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let out_dir = Path::new(args.get(1).expect("usage: generate <out_dir> [mode]"));
@@ -603,9 +654,13 @@ fn main() {
         "tight" => {
             traces.push(walk_tight_spill(&spill_root));
         }
+        "reply" => {
+            traces.push(walk_seal_reply(&spill_root));
+        }
         _ => {
             traces.push(walk_tight_spill(&spill_root));
             traces.push(walk_window_slide());
+            traces.push(walk_seal_reply(&spill_root));
             for seed in [0x1234_5678_9abc_def0u64, 0xfeed_face_cafe_beefu64, 0x0ddc_0ffe_e123_4567u64] {
                 traces.push(walk_seeded(&spill_root, seed));
             }

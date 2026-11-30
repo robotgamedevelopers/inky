@@ -4,7 +4,7 @@
 //! - Exact LRU eviction of retained start points on pool pressure (never grows or panics)
 //! - Pool-pressure admission guard keeping GPU memory bounded inside Metal working set
 
-use crate::blockbook::{EVERY, PROMPT};
+use crate::blockbook::{EVERY, HEAD, PROMPT};
 use crate::blocks::{BlockEntry, BlockIndex, BlockKind, BlockPools, BlockTable, Slot, BLOCK, FULL_PASSES, NKV, WINDOW};
 use crate::engine::EXT;
 use crate::prefix::{BlockHandles, EntryTree, PrefixTree, SealedId};
@@ -247,6 +247,12 @@ pub struct LaneBlockState {
     /// guaranteeing exact non-stitching requests never inherit approximate K/V and stitches never chain.
     pub(crate) stitched_approx: bool,
     pub(crate) bound_lane: Option<usize>,
+    /// This lane's deepest decode-written start point (`HEAD`), replaced as the reply grows.
+    pub head: Option<(SealedId, u64)>,
+    /// Decode-written blocks of this lane stay private even with `set_seal_reply(true)`: LoopCD lanes,
+    /// whose last prompt token runs through a guided decode step, so the prompt checkpoint stays
+    /// the only start their prompt leaves (opt-in per request; not worth a second lifecycle).
+    pub decode_private: bool,
 }
 
 struct RetainedStart {
@@ -257,6 +263,10 @@ struct RetainedStart {
     entries: Vec<(BlockKind, BlockIndex, BlockEntry)>,
     toks: Vec<u32>,
     last_used_tick: u64,
+    /// Live lanes holding this start as their head (`LaneBlockState::head`).
+    heads: u32,
+    /// The tick this start was kept at, so a lane never releases a later start at the same tip.
+    born: u64,
 }
 
 impl RetainedStart {
@@ -1329,6 +1339,7 @@ pub struct ServeBlockCache {
     ikv_stage_worker: Option<IkvStageWorker>,
     pending_ikv_stages: HashMap<usize, PendingIkvStage>,
     next_ikv_stage_seq: u64,
+    seal_reply: bool,
 }
 
 impl Default for ServeBlockCache {
@@ -1373,6 +1384,7 @@ impl ServeBlockCache {
             ikv_stage_worker: None,
             pending_ikv_stages: HashMap::new(),
             next_ikv_stage_seq: 1,
+            seal_reply: false,
         }
     }
 
@@ -2757,6 +2769,8 @@ impl ServeBlockCache {
                 entries: final_entries,
                 toks: prefix_toks.to_vec(),
                 last_used_tick: now,
+                heads: 0,
+                born: now,
             };
             self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
             self.starts.insert(tip, st);
@@ -3288,6 +3302,12 @@ impl ServeBlockCache {
             }
         }
 
+        // Note from Emma Gemini's re-read: under pure GPU-pool pressure a held reply head
+        // (`heads > 0`) frees no slot, because the live lane's BlockTable still pins its blocks,
+        // so a stalled lane's head aging to the LRU tail is a weak victim next to a non-held
+        // start. `can_free_any` below already skips it here; host-RAM eviction
+        // (`enforce_retained_host_budget`) and `evict_one_lru_start_inner` still take it. Worth
+        // knowing if anyone tunes GPU eviction victim selection.
         let mut cands: Vec<(SealedId, u64, usize)> = self
             .starts
             .iter()
@@ -3405,7 +3425,9 @@ impl ServeBlockCache {
         };
         self.unindex_retained_start_for_stitch(sid, st.namespace, &st.toks);
         self.retained_host_bytes = self.retained_host_bytes.saturating_sub(st.host_bytes());
-        if allow_spill && self.spill_store.is_some() {
+        // A start with no reason is a live lane's transient reply head, superseded within a block:
+        // never persisted (Emma Gemini's re-read; `SpillOwnershipConsistent`).
+        if allow_spill && st.reasons != 0 && self.spill_store.is_some() { // MUTANT_ANCHOR_SPILL_REASONS
             self.spill_retained_start(pools, &st, restore);
         }
         let _ = self.tree.release_start(sid);
@@ -3685,47 +3707,7 @@ impl ServeBlockCache {
                 }
             }
             if block_len == BLOCK as u32 {
-                self.stats.blocks_sealed += 1;
-                if !state.stitched_approx && (b == 0 || state.sealed.len() == b) {
-                    let parent = if b == 0 { None } else { state.sealed.get(b - 1).copied() };
-                    let blk_toks = &toks[b * BLOCK..(b + 1) * BLOCK];
-                    let handles = BlockHandles::new(full_e, Some(win_e));
-                    let id = self
-                        .tree
-                        .insert_in_namespace(state.namespace, parent, b * BLOCK, blk_toks, handles)
-                        .expect("insert sealed block into EntryTree");
-                    let canon = self.tree.handle(id).expect("inserted handle");
-                    let canon_f = canon.full();
-                    let canon_w = canon.window();
-                    let mut best_f = full_e;
-                    let mut best_w = win_e;
-                    if canon_f != full_e && entry_is_live_sealed(pools, BlockKind::Full, canon_f) {
-                        tbl.fill(&mut pools.full, bi, canon_f.slot(), canon_f.generation())
-                            .expect("share canonical full block");
-                        best_f = canon_f;
-                        self.stats.shared_dedups += 1;
-                    }
-                    if let Some(canon_w) =
-                        canon_w.filter(|&w| w != win_e && entry_is_live_sealed(pools, BlockKind::Window, w))
-                    {
-                        tbl.fill(&mut pools.window, bi, canon_w.slot(), canon_w.generation())
-                            .expect("share canonical window block");
-                        best_w = canon_w;
-                    }
-                    if best_f != canon_f || Some(best_w) != canon_w {
-                        let _ = self.tree.set_handle(id, BlockHandles::new(best_f, Some(best_w)));
-                    }
-                    self.tree.pin(id).expect("pin newly sealed block");
-                    if state.sealed.len() == b {
-                        state.sealed.push(id);
-                    } else {
-                        let old = state.sealed[b];
-                        if old != id {
-                            self.tree.unpin(old);
-                        }
-                        state.sealed[b] = id;
-                    }
-                }
+                self.seal_block(pools, tbl, state, toks, b, full_e, win_e);
             }
         }
         // Retain start points on 64-token boundaries ONLY on genuine exact prefill lanes (`!state.stitched_approx`).
@@ -3741,83 +3723,217 @@ impl ServeBlockCache {
                 reasons |= EVERY;
             }
             if reasons != 0 {
-                let tip = *state.sealed.last().unwrap();
-                self.tick += 1;
-                let now = self.tick;
-                let keep_toks = self.spill_store.is_some() || self.kv_stitch;
-                let mut check_host_budget = false;
-                if let Some(existing) = self.starts.get_mut(&tip) {
-                    existing.reasons |= reasons;
-                    existing.last_used_tick = now;
-                    if keep_toks && existing.toks.is_empty() {
-                        let added = (end as u64).saturating_mul(4);
-                        existing.toks = toks[..end].to_vec();
-                        self.retained_host_bytes = self.retained_host_bytes.saturating_add(added);
-                        self.index_retained_start_for_stitch(tip);
-                        check_host_budget = true;
-                    }
-                } else {
-                    let cs = read_cs();
-                    let mut entries = Vec::with_capacity(end / BLOCK + WINDOW / BLOCK);
-                    for b in 0..(end / BLOCK) {
-                        let bi = BlockIndex::new(b as u32);
-                        let fe = tbl.get(BlockKind::Full, bi).unwrap().expect("start point full block");
-                        entries.push((BlockKind::Full, bi, fe));
-                    }
-                    let win_lo = end.saturating_sub(WINDOW) / BLOCK;
-                    for b in win_lo..(end / BLOCK) {
-                        let bi = BlockIndex::new(b as u32);
-                        let we = tbl.get(BlockKind::Window, bi).unwrap().expect("start point window block");
-                        entries.push((BlockKind::Window, bi, we));
-                    }
-                    for &(kind, _, e) in &entries {
-                        pools.of_mut(kind).record_mut(e.slot()).unwrap().add_ref().expect("retain start point ref");
-                        self.inc_start_slot_ref(kind, e.slot()); // MUTANT_ANCHOR_START_SLOT_REF
-                    }
-                    self.tree.retain_start(tip).expect("retain start in EntryTree");
-                    let st = RetainedStart {
-                        namespace: state.namespace,
-                        pos: end,
-                        cs,
-                        reasons,
-                        entries,
-                        toks: if keep_toks { toks[..end].to_vec() } else { Vec::new() },
-                        last_used_tick: now,
-                    };
-                    self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
-                    self.starts.insert(tip, st);
-                    self.index_retained_start_for_stitch(tip);
-                    self.stats.start_points_saved += 1;
-                    check_host_budget = true;
-                }
-                if check_host_budget {
-                    self.enforce_retained_host_budget(pools, Some(tip));
-                }
+                self.keep_start(pools, tbl, state, toks, end, reasons, read_cs);
             }
         }
         self.prune_expired_window(pools, tbl, p0, end);
     }
 
-    /// Post-decode bookkeeping: update unsealed block length (never sealed into `EntryTree`)
-    /// and prune expired sliding-window blocks.
-    pub fn finish_decode_span(
+    /// Insert complete block `b` (already sealed in the pools) into `EntryTree` when every earlier
+    /// block of the lane is in the tree, sharing a live canonical copy of the same tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn seal_block(
         &mut self,
         pools: &mut BlockPools,
         tbl: &mut BlockTable,
         state: &mut LaneBlockState,
-        pos: usize,
+        toks: &[u32],
+        b: usize,
+        full_e: BlockEntry,
+        win_e: BlockEntry,
     ) {
+        self.stats.blocks_sealed += 1;
+        if state.stitched_approx || (b != 0 && state.sealed.len() != b) {
+            return;
+        }
+        let bi = BlockIndex::new(b as u32);
+        let parent = if b == 0 { None } else { state.sealed.get(b - 1).copied() };
+        let blk_toks = &toks[b * BLOCK..(b + 1) * BLOCK];
+        let handles = BlockHandles::new(full_e, Some(win_e));
+        let id = self
+            .tree
+            .insert_in_namespace(state.namespace, parent, b * BLOCK, blk_toks, handles)
+            .expect("insert sealed block into EntryTree");
+        let canon = self.tree.handle(id).expect("inserted handle");
+        let canon_f = canon.full();
+        let canon_w = canon.window();
+        let mut best_f = full_e;
+        let mut best_w = win_e;
+        if canon_f != full_e && entry_is_live_sealed(pools, BlockKind::Full, canon_f) {
+            tbl.fill(&mut pools.full, bi, canon_f.slot(), canon_f.generation()).expect("share canonical full block");
+            best_f = canon_f;
+            self.stats.shared_dedups += 1;
+        }
+        if let Some(canon_w) = canon_w.filter(|&w| w != win_e && entry_is_live_sealed(pools, BlockKind::Window, w)) {
+            tbl.fill(&mut pools.window, bi, canon_w.slot(), canon_w.generation())
+                .expect("share canonical window block");
+            best_w = canon_w;
+        }
+        if best_f != canon_f || Some(best_w) != canon_w {
+            let _ = self.tree.set_handle(id, BlockHandles::new(best_f, Some(best_w)));
+        }
+        self.tree.pin(id).expect("pin newly sealed block");
+        if state.sealed.len() == b {
+            state.sealed.push(id);
+        } else {
+            let old = state.sealed[b];
+            if old != id {
+                self.tree.unpin(old);
+            }
+            state.sealed[b] = id;
+        }
+    }
+
+    /// Keep (or refresh) the start point at the lane's sealed tip `end`, which must be a block
+    /// boundary with every block below it in the tree. `read_cs` runs only for a new start.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_start<F>(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &BlockTable,
+        state: &LaneBlockState,
+        toks: &[u32],
+        end: usize,
+        reasons: u8,
+        read_cs: F,
+    ) -> SealedId
+    where
+        F: FnOnce() -> Vec<u8>,
+    {
+        let tip = *state.sealed.last().unwrap();
+        self.tick += 1;
+        let now = self.tick;
+        let keep_toks = self.spill_store.is_some() || self.kv_stitch;
+        let mut check_host_budget = false;
+        if let Some(existing) = self.starts.get_mut(&tip) {
+            existing.reasons |= reasons;
+            existing.last_used_tick = now;
+            if keep_toks && existing.toks.is_empty() {
+                let added = (end as u64).saturating_mul(4);
+                existing.toks = toks[..end].to_vec();
+                self.retained_host_bytes = self.retained_host_bytes.saturating_add(added);
+                self.index_retained_start_for_stitch(tip);
+                check_host_budget = true;
+            }
+        } else {
+            let cs = read_cs();
+            let mut entries = Vec::with_capacity(end / BLOCK + WINDOW / BLOCK);
+            for b in 0..(end / BLOCK) {
+                let bi = BlockIndex::new(b as u32);
+                let fe = tbl.get(BlockKind::Full, bi).unwrap().expect("start point full block");
+                entries.push((BlockKind::Full, bi, fe));
+            }
+            let win_lo = end.saturating_sub(WINDOW) / BLOCK;
+            for b in win_lo..(end / BLOCK) {
+                let bi = BlockIndex::new(b as u32);
+                let we = tbl.get(BlockKind::Window, bi).unwrap().expect("start point window block");
+                entries.push((BlockKind::Window, bi, we));
+            }
+            for &(kind, _, e) in &entries {
+                pools.of_mut(kind).record_mut(e.slot()).unwrap().add_ref().expect("retain start point ref");
+                self.inc_start_slot_ref(kind, e.slot()); // MUTANT_ANCHOR_START_SLOT_REF
+            }
+            self.tree.retain_start(tip).expect("retain start in EntryTree");
+            let st = RetainedStart {
+                namespace: state.namespace,
+                pos: end,
+                cs,
+                reasons,
+                entries,
+                toks: if keep_toks { toks[..end].to_vec() } else { Vec::new() },
+                last_used_tick: now,
+                heads: 0,
+                born: now,
+            };
+            self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
+            self.starts.insert(tip, st);
+            self.index_retained_start_for_stitch(tip);
+            self.stats.start_points_saved += 1;
+            check_host_budget = true;
+        }
+        if check_host_budget {
+            self.enforce_retained_host_budget(pools, Some(tip));
+        }
+        tip
+    }
+
+    /// Seal decode-written reply blocks into the prefix cache, so a client's next turn starts
+    /// after its reply. Serve turns this on in the default mode only (`reply_kv_sealed`): decode
+    /// does not write prefill's bits there, which the default mode allows, while `--exact` keeps
+    /// every decode-written block private. Off by default. Modelled by `SealReply` in
+    /// specs/CacheScheduler.tla and bound by specs/ServeCacheTrace.tla.
+    pub fn set_seal_reply(&mut self, on: bool) {
+        self.seal_reply = on;
+    }
+
+    /// Post-decode bookkeeping: update the block length and prune expired sliding-window blocks.
+    /// `toks` is the lane's fed history (prompt, then the generated tokens fed back) through `pos`.
+    /// With `set_seal_reply(true)`, a step that completes a block seals it into `EntryTree` and keeps
+    /// a `HEAD` start point there (state read by `read_cs`, the lane's state at the end of this step).
+    /// Each lane keeps one head: a deeper one replaces it, so a long reply never floods the
+    /// retained-start budget that shared prompt starts live in. Without the gate (`--exact`),
+    /// decode-written blocks stay private to the lane (docs/DESIGN.md, Decision 4).
+    pub fn finish_decode_span<F>(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &mut BlockTable,
+        state: &mut LaneBlockState,
+        toks: &[u32],
+        pos: usize,
+        read_cs: F,
+    ) where
+        F: FnOnce() -> Vec<u8>,
+    {
         let end = pos + 1;
         state.written = end;
         let b = pos / BLOCK;
         let bi = BlockIndex::new(b as u32);
         let block_len = (end - b * BLOCK).min(BLOCK) as u32;
+        let seal = self.seal_reply && !state.decode_private && !state.stitched_approx && block_len == BLOCK as u32;
+        assert!(
+            !seal || toks.len() >= end,
+            "finish_decode_span: the fed history holds {} tokens; sealing block {b} needs {end}",
+            toks.len()
+        );
         for kind in KINDS {
             let e = tbl.get(kind, bi).unwrap().expect("decode block entry");
-            // Decode-written blocks stay private to the lane and are never sealed into EntryTree.
-            pools.of_mut(kind).record_mut(e.slot()).unwrap().set_length(block_len).expect("set decode length");
+            let rec = pools.of_mut(kind).record_mut(e.slot()).unwrap();
+            rec.set_length(block_len).expect("set decode length");
+            if seal {
+                rec.seal();
+            }
+        }
+        if seal {
+            let full_e = tbl.get(BlockKind::Full, bi).unwrap().expect("full entry");
+            let win_e = tbl.get(BlockKind::Window, bi).unwrap().expect("window entry");
+            self.seal_block(pools, tbl, state, toks, b, full_e, win_e);
+            if state.sealed.len() == end / BLOCK {
+                let tip = self.keep_start(pools, tbl, state, toks, end, 0, read_cs);
+                if state.head.map(|(h, _)| h) != Some(tip) {
+                    let st = self.starts.get_mut(&tip).expect("kept head start");
+                    st.heads += 1;
+                    if let Some(old) = state.head.replace((tip, st.born)) {
+                        self.drop_head(pools, old, false);
+                    }
+                }
+            }
         }
         self.prune_expired_window(pools, tbl, pos, end);
+    }
+
+    /// A lane lets go of its head start: a deeper head replaced it, or the lane `finished`, which
+    /// leaves a `HEAD` claim for its next turn. The start goes only when no lane holds it, no
+    /// finished turn claims it and it has no other reason (findings from Emma Gemini's cold
+    /// review, 2; `NoSilentDrop` in specs/ServeCacheTrace.tla). Not spilled: a deeper head covers it.
+    fn drop_head(&mut self, pools: &mut BlockPools, (sid, born): (SealedId, u64), finished: bool) {
+        let Some(st) = self.starts.get_mut(&sid).filter(|st| st.born == born) else { return };
+        st.heads -= 1;
+        if finished {
+            st.reasons |= HEAD;
+        }
+        if st.heads == 0 && st.reasons == 0 {
+            self.evict_start_inner(pools, sid, false, None);
+        }
     }
 
     /// Post-verify bookkeeping after `Engine::rollback_verify(..., n_keep)`:
@@ -4641,6 +4757,9 @@ impl ServeBlockCache {
         if let Some(lane_idx) = state.bound_lane.take() {
             self.cancel_ikv_stage(pools, lane_idx);
         }
+        if let Some(head) = state.head.take() {
+            self.drop_head(pools, head, true);
+        }
         tbl.clear_entries(pools).expect("clear lane block table");
         let tip = state.sealed.last().copied();
         for id in state.sealed.drain(..) {
@@ -4653,6 +4772,7 @@ impl ServeBlockCache {
         state.prompt_len = 0;
         state.written = 0;
         state.stitched_approx = false;
+        state.decode_private = false;
         self.stats.lanes_released += 1;
     }
 
@@ -4742,7 +4862,7 @@ impl ServeBlockCache {
         let mut actual_start_win_refs = vec![0u32; num_win];
         let mut all_start_entries_live_sealed = true;
         for st in self.starts.values() {
-            if st.reasons == 0 {
+            if st.reasons == 0 && st.heads == 0 {
                 all_start_entries_live_sealed = false;
             }
             for &(kind, _, e) in &st.entries {
@@ -5012,7 +5132,7 @@ mod tests {
         for d in 0..100 {
             let pos = turn1.len() + d;
             cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
-            cache.finish_decode_span(&mut pools, &mut tbl, &mut st, pos);
+            cache.finish_decode_span(&mut pools, &mut tbl, &mut st, &[], pos, Vec::new);
         }
         cache.release_lane(&mut pools, &mut tbl, &mut st);
         // Should have retained EVERY starts at 2048, 4096, 6144, 8192 + PROMPT start at 8256 = 5 starts.
@@ -5058,6 +5178,105 @@ mod tests {
                 let s = Slot::new((i + 1) as u32).unwrap();
                 assert_eq!(pool.record(s).unwrap().refs(), 0, "leaked ref in {kind:?} slot {}", s.get());
             }
+        }
+    }
+
+    /// Turn 1 prefills a 100-token prompt and decodes a 120-token reply; turn 2's prompt repeats
+    /// both and adds a user message. With the gate on it starts at the reply's deepest block
+    /// boundary (192), carrying the state of that step; the superseded head at 128 is gone.
+    /// With the gate off it starts at the prompt checkpoint (64), as before.
+    #[test]
+    fn continuation_turn_starts_at_sealed_reply_head_only_when_gated_on() {
+        fn turn(seal: bool) -> (usize, Vec<u8>, usize) {
+            let mut pools = BlockPools::with_capacities(64, 64, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            cache.set_seal_reply(seal);
+            let mut tbl = BlockTable::new(64).unwrap();
+            let mut st = LaneBlockState::default();
+            let prompt: Vec<u32> = (0..100u32).map(|i| i * 7 + 1).collect();
+            let reply: Vec<u32> = (0..120u32).map(|i| 40000 + i).collect();
+            assert!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &prompt).is_none());
+            let mut p = 0;
+            while p < prompt.len() {
+                let next = effective_pf_target(p, prompt.len());
+                cache.ensure_span_blocks(&mut pools, &mut tbl, p, next - p).unwrap();
+                cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, p, next - p, || fake_cs(1));
+                p = next;
+            }
+            let mut fed = prompt.clone();
+            for (d, &tok) in reply.iter().enumerate() {
+                let pos = prompt.len() + d;
+                fed.push(tok);
+                cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+                cache.finish_decode_span(&mut pools, &mut tbl, &mut st, &fed, pos, || fake_cs(((pos + 1) / BLOCK) as u8));
+            }
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+            let starts = cache.retained_start_count();
+            let mut turn2 = fed[..prompt.len() + 110].to_vec();
+            turn2.extend(60000..60030u32);
+            let (at, cs) = cache.match_and_bind(&mut pools, &mut tbl, &mut st, &turn2).expect("turn 2 matches");
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+            cache.shutdown(&mut pools);
+            assert_zero_pool_leaks(&pools);
+            (at, cs, starts)
+        }
+        assert_eq!(turn(true), (192, fake_cs(3), 2), "prompt start at 64 and one reply head at 192");
+        assert_eq!(turn(false), (64, fake_cs(1), 1), "gate off: decode blocks stay private");
+    }
+
+    /// Findings from Emma Gemini's cold review (3): a LoopCD lane whose prompt ends on a block
+    /// boundary feeds its last prompt token through a decode step. With the gate on, its
+    /// decode-written blocks must stay private, and the prompt checkpoint must stay.
+    #[test]
+    fn loopcd_lane_keeps_its_prompt_checkpoint_and_seals_no_decode_block() {
+        let mut pools = BlockPools::with_capacities(64, 64, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_seal_reply(true);
+        let mut tbl = BlockTable::new(64).unwrap();
+        let mut st = LaneBlockState::default();
+        let prompt: Vec<u32> = (0..128u32).map(|i| i * 3 + 5).collect();
+        assert!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &prompt).is_none());
+        st.decode_private = true; // serve: `loopcd_omega > 0`
+        let last = prompt.len() - 1; // LoopCD prefills to the last prompt token, then decodes it.
+        let mut p = 0;
+        while p < last {
+            let next = effective_pf_target(p, last);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, p, next - p).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, p, next - p, || fake_cs(1));
+            p = next;
+        }
+        let mut fed = prompt[..last].to_vec();
+        for pos in last..192 {
+            fed.push(if pos < prompt.len() { prompt[pos] } else { 9000 + pos as u32 });
+            cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+            cache.finish_decode_span(&mut pools, &mut tbl, &mut st, &fed, pos, || fake_cs(2));
+        }
+        let mut starts: Vec<(usize, u8)> = cache.starts.values().map(|s| (s.pos, s.reasons)).collect();
+        starts.sort();
+        assert_eq!(starts, vec![(64, PROMPT)], "only the prefill-written prompt checkpoint");
+        assert_eq!(st.sealed.len(), 1, "decode-written blocks stay out of the tree");
+        cache.release_lane(&mut pools, &mut tbl, &mut st);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    /// Findings from Emma Gemini's cold review (4): sealing with a fed history shorter than the
+    /// block says so, instead of an index panic.
+    #[test]
+    #[should_panic(expected = "fed history")]
+    fn sealing_with_a_short_fed_history_fails_loudly() {
+        let mut pools = BlockPools::with_capacities(8, 8, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_seal_reply(true);
+        let mut tbl = BlockTable::new(8).unwrap();
+        let mut st = LaneBlockState::default();
+        let prompt: Vec<u32> = (0..10u32).collect();
+        assert!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &prompt).is_none());
+        cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 10).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, 0, 10, || fake_cs(1));
+        for pos in 10..64 {
+            cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+            cache.finish_decode_span(&mut pools, &mut tbl, &mut st, &prompt, pos, || fake_cs(2));
         }
     }
 
@@ -5644,7 +5863,7 @@ mod tests {
                     cache
                         .ensure_span_blocks(&mut pools, &mut l.tbl, l.n_past, 1)
                         .expect("admitted lane must never hit PoolExhausted during decode");
-                    cache.finish_decode_span(&mut pools, &mut l.tbl, &mut l.blocks, l.n_past);
+                    cache.finish_decode_span(&mut pools, &mut l.tbl, &mut l.blocks, &[], l.n_past, Vec::new);
                     l.n_past += 1;
                     l.gen += 1;
                 } else {
@@ -5780,7 +5999,7 @@ mod tests {
                 ServeStepPlan::Decode(need_dec) => {
                     for i in need_dec {
                         cache.ensure_span_blocks(&mut pools, &mut tbls[i], n_past[i], 1).unwrap();
-                        cache.finish_decode_span(&mut pools, &mut tbls[i], &mut blocks[i], n_past[i]);
+                        cache.finish_decode_span(&mut pools, &mut tbls[i], &mut blocks[i], &[], n_past[i], Vec::new);
                         n_past[i] += 1;
                         gen[i] += 1;
                         if gen[i] >= max_gen[i] {
@@ -6407,7 +6626,7 @@ mod tests {
             let plan = planner.plan_and_begin_step(&inputs, 2048, BLOCK).unwrap();
             assert_eq!(plan, crate::scheduler::ServeStepPlan::Decode(vec![0]));
             cache.ensure_span_blocks(&mut pools, &mut tbl0, dec_pos, 1).unwrap();
-            cache.finish_decode_span(&mut pools, &mut tbl0, &mut st0, dec_pos);
+            cache.finish_decode_span(&mut pools, &mut tbl0, &mut st0, &[], dec_pos, Vec::new);
             assert!(planner.complete_step().is_empty());
             max_step_overhead = max_step_overhead.max(t0.elapsed());
         }

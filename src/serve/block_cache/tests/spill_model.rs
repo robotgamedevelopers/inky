@@ -670,8 +670,8 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             );
             cb.commit();
             crate::serve::wait_committed_step(&cb, "kv4 2-lane decode").unwrap();
-            cache.finish_decode_span(&mut eng4.block_pool().borrow_mut(), &mut lane_a.block_table().borrow_mut(), &mut st_a, pos);
-            cache.finish_decode_span(&mut eng4.block_pool().borrow_mut(), &mut lane_b.block_table().borrow_mut(), &mut st_b, pos);
+            cache.finish_decode_span(&mut eng4.block_pool().borrow_mut(), &mut lane_a.block_table().borrow_mut(), &mut st_a, &[], pos, Vec::new);
+            cache.finish_decode_span(&mut eng4.block_pool().borrow_mut(), &mut lane_b.block_table().borrow_mut(), &mut st_b, &[], pos, Vec::new);
             l3_dec_rows_a.push(eng4.span_logits(0).to_vec());
             l3_dec_rows_b.push(eng4.span_logits(1).to_vec());
         }

@@ -6770,8 +6770,9 @@ impl Engine {
     /// Encode one decode step: one token for each lane in `spans` (every span has t = 1). Row-wise work runs through the
     /// batched tensor path as in `encode_spans`; each lane's attention is the decode path's fused kernel (K/V conv, cache
     /// write, split-K attention over its own cache). A decode step's arithmetic is its own: a token's numbers depend
-    /// neither on the other lanes in the step nor on how many there are, but differ from a prefill row's, so cache
-    /// blocks written by decode steps are never shared (docs/DESIGN.md).
+    /// neither on the other lanes in the step nor on how many there are, but differ from a prefill row's in the default
+    /// mode. Serve seals decode-written blocks for the next turn in the default mode only; `--exact` keeps them private
+    /// (`reply_kv_sealed` in src/serve.rs, docs/DESIGN.md).
     pub fn encode_decode(&self, cb: &CmdBuf, spans: &[Span], logits: bool, argmax: bool) {
         assert!(spans.iter().all(|s| s.t == 1));
         self.encode_spans_x(cb, spans, logits, None, argmax, true, None, None, None, 0);
