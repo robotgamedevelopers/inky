@@ -5272,6 +5272,10 @@ impl Engine {
     pub fn sync_lane_block_table(&self, lane: &Lane, p0: usize, t: usize) {
         let _ = self.sync_lane_block_table_counts(lane, p0, t);
     }
+    /// Reconcile and upload dirty Layer 3 block-table entries after a step or truncation commits `0..committed_len`.
+    pub fn sync_committed_lane_block_table(&self, lane: &Lane, committed_len: usize) {
+        let _ = sync_committed_blocked_lane_table(&self.block_pool.borrow(), lane, committed_len);
+    }
     /// Same as [`Engine::sync_lane_block_table`], returning `(full_words_written, window_words_written)`.
     pub fn sync_lane_block_table_counts(&self, lane: &Lane, p0: usize, t: usize) -> (usize, usize) {
         sync_blocked_lane_table(&self.block_pool.borrow(), lane, p0, t)
@@ -6762,9 +6766,7 @@ impl Engine {
                     }
                 }
             }
-            if from_pos > 0 {
-                self.sync_lane_block_table(lane, from_pos - 1, 1);
-            }
+            self.sync_committed_lane_block_table(lane, from_pos);
             return;
         }
         {
@@ -11211,39 +11213,21 @@ fn prefill_span_reads_logits(logits: bool, span_logits_mask: Option<&[bool]>, si
     logits && span_logits_mask.is_none_or(|mask| mask[si])
 }
 
-fn validate_lane_block_span(
+pub(crate) fn validate_lane_block_span(
     table: &crate::blocks::BlockTable,
     pools: &crate::blocks::BlockPools,
     p0: usize,
     t: usize,
 ) -> Result<(), String> {
-    use crate::blocks::{BlockIndex, BlockKind, BLOCK as KV_BLOCK, CLEARED_GPU_TABLE_ENTRY};
-    let n_blk = table.blocks_per_kind() as usize;
-    let end = p0.checked_add(t).ok_or_else(|| format!("Layer 3 span [{p0}, +{t}) overflows usize"))?;
-    if t == 0 || end > n_blk.saturating_mul(KV_BLOCK) {
-        return Err(format!("Layer 3 span [{p0}, {end}) exceeds block table ({n_blk} blocks)"));
-    }
-    let hi_blk = (end - 1) / KV_BLOCK;
-    let lo_win_blk = p0.saturating_sub(EXT - 1) / KV_BLOCK;
-    for (kind, lo) in [(BlockKind::Full, 0usize), (BlockKind::Window, lo_win_blk)] {
-        let pool = pools.of(kind);
-        for b in lo..=hi_blk {
-            let bi = BlockIndex::new(b as u32);
-            let entry = table
-                .get(kind, bi)
-                .map_err(|err| format!("Layer 3 {kind:?} block {b} out of range: {err}"))?
-                .ok_or_else(|| format!("Layer 3 span [{p0}, {end}) missing required {kind:?} block {b}"))?;
-            let word = pool.gpu_table_entry(entry).map_err(|err| {
-                format!(
-                    "Layer 3 {kind:?} block {b} entry invalid for slot {} gen {}: {err}",
-                    entry.slot().get(),
-                    entry.generation()
-                )
-            })?;
-            debug_assert_ne!(word, CLEARED_GPU_TABLE_ENTRY);
-        }
-    }
-    Ok(())
+    crate::blocks::validate_span_blocks_at(table, pools, p0, t, EXT, crate::blocks::BLOCK)
+}
+
+pub(crate) fn validate_committed_lane_blocks(
+    table: &crate::blocks::BlockTable,
+    pools: &crate::blocks::BlockPools,
+    committed_len: usize,
+) -> Result<(), String> {
+    crate::blocks::validate_committed_blocks_at(table, pools, committed_len, EXT, crate::blocks::BLOCK)
 }
 
 /// Write `half` directly from `k_attn_combine` / `k_attn_combine_dec` into `b.agh` on the fp16 decode path,
@@ -11822,6 +11806,90 @@ const GM_DEC_TOKENS: usize = 8;
 #[inline]
 fn use_fused_topk_route3(hgemm: bool, n: usize) -> bool {
     hgemm && n <= 64
+}
+
+fn sync_committed_blocked_lane_table(
+    pools: &crate::blocks::BlockPools,
+    lane: &Lane,
+    committed_len: usize,
+) -> (usize, usize) {
+    use crate::blocks::BlockKind;
+    assert!(lane.use_blocks.get(), "sync_committed_lane_block_table called on a Layer 2 lane");
+    let mut table = lane.block_table.borrow_mut();
+    let n_blk = table.blocks_per_kind() as usize;
+    validate_committed_lane_blocks(&table, pools, committed_len).unwrap_or_else(|err| panic!("{err}"));
+    let mut full_written = 0usize;
+    let mut win_written = 0usize;
+    for kind in [BlockKind::Full, BlockKind::Window] {
+        let pool = pools.of(kind);
+        if table.dirty_range(kind).is_some() {
+            let written = lane.with_bt_buf(kind == BlockKind::Window, |bt_buf, byte_off, cap_blk| {
+                assert!(n_blk <= cap_blk, "blocked lane GPU table smaller than BlockTable");
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (bt_buf.contents().as_ptr() as *mut u8).add(byte_off) as *mut u64,
+                        n_blk,
+                    )
+                };
+                table
+                    .sync_dirty_to_slice(kind, pool, dst)
+                    .unwrap_or_else(|err| panic!("Layer 3 {kind:?} dirty block-table sync failed: {err}"))
+            });
+            if kind == BlockKind::Window {
+                win_written = written;
+            } else {
+                full_written = written;
+            }
+        }
+    }
+    (full_written, win_written)
+}
+
+#[cfg(test)]
+pub(crate) fn sync_committed_table_slices(
+    table: &mut crate::blocks::BlockTable,
+    pools: &crate::blocks::BlockPools,
+    committed_len: usize,
+    full_dst: &mut [u64],
+    win_dst: &mut [u64],
+) -> Result<(usize, usize), String> {
+    use crate::blocks::BlockKind;
+    validate_committed_lane_blocks(table, pools, committed_len)?;
+    let fw = if table.dirty_range(BlockKind::Full).is_some() {
+        table.sync_dirty_to_slice(BlockKind::Full, &pools.full, full_dst).map_err(|e| format!("{e}"))?
+    } else {
+        0
+    };
+    let ww = if table.dirty_range(BlockKind::Window).is_some() {
+        table.sync_dirty_to_slice(BlockKind::Window, &pools.window, win_dst).map_err(|e| format!("{e}"))?
+    } else {
+        0
+    };
+    Ok((fw, ww))
+}
+
+#[cfg(test)]
+pub(crate) fn sync_span_table_slices(
+    table: &mut crate::blocks::BlockTable,
+    pools: &crate::blocks::BlockPools,
+    p0: usize,
+    t: usize,
+    full_dst: &mut [u64],
+    win_dst: &mut [u64],
+) -> Result<(usize, usize), String> {
+    use crate::blocks::BlockKind;
+    validate_lane_block_span(table, pools, p0, t)?;
+    let fw = if table.dirty_range(BlockKind::Full).is_some() {
+        table.sync_dirty_to_slice(BlockKind::Full, &pools.full, full_dst).map_err(|e| format!("{e}"))?
+    } else {
+        0
+    };
+    let ww = if table.dirty_range(BlockKind::Window).is_some() {
+        table.sync_dirty_to_slice(BlockKind::Window, &pools.window, win_dst).map_err(|e| format!("{e}"))?
+    } else {
+        0
+    };
+    Ok((fw, ww))
 }
 
 fn sync_blocked_lane_table(pools: &crate::blocks::BlockPools, lane: &Lane, p0: usize, t: usize) -> (usize, usize) {

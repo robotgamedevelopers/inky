@@ -1862,6 +1862,308 @@ pub fn kv4_dc_mean_offset(slot_pass: u32, head: u32) -> Result<u64, BlockError> 
     Ok((u64::from(slot_pass) * (NKV as u64) + u64::from(head)) * ((HD * 2) as u64))
 }
 
+/// Lowest 0-based `Window` block required by a query at stream position `pos`
+/// (`pos.saturating_sub(window - 1) / block`).
+///
+/// Shared by sliding-window pruning (as the exclusive upper bound of expired blocks at
+/// committed head `pos`) and by pre-step / post-step Layer 3 block-table validation.
+#[inline]
+pub const fn first_live_window_block_at(pos: usize, window: usize, block: usize) -> usize {
+    pos.saturating_sub(window.saturating_sub(1)) / block
+}
+
+/// Validate that every `Full` (`0..=hi_blk`) and `Window` (`first_live_window_block_at(p0)..=hi_blk`)
+/// block required to execute span `[p0, p0 + t)` is resident in `table` and live in `pools`.
+pub fn validate_span_blocks_at(
+    table: &BlockTable,
+    pools: &BlockPools,
+    p0: usize,
+    t: usize,
+    window: usize,
+    block: usize,
+) -> Result<(), String> {
+    let n_blk = table.blocks_per_kind() as usize;
+    let end = p0.checked_add(t).ok_or_else(|| format!("Layer 3 span [{p0}, +{t}) overflows usize"))?;
+    if t == 0 || end > n_blk.saturating_mul(block) {
+        return Err(format!("Layer 3 span [{p0}, {end}) exceeds block table ({n_blk} blocks)"));
+    }
+    let hi_blk = (end - 1) / block;
+    let lo_win_blk = first_live_window_block_at(p0, window, block);
+    for (kind, lo) in [(BlockKind::Full, 0usize), (BlockKind::Window, lo_win_blk)] {
+        let pool = pools.of(kind);
+        for b in lo..=hi_blk {
+            let bi = BlockIndex::new(b as u32);
+            let entry = table
+                .get(kind, bi)
+                .map_err(|err| format!("Layer 3 {kind:?} block {b} out of range: {err}"))?
+                .ok_or_else(|| format!("Layer 3 span [{p0}, {end}) missing required {kind:?} block {b}"))?;
+            let word = pool.gpu_table_entry(entry).map_err(|err| {
+                format!(
+                    "Layer 3 {kind:?} block {b} entry invalid for slot {} gen {}: {err}",
+                    entry.slot().get(),
+                    entry.generation()
+                )
+            })?;
+            debug_assert_ne!(word, CLEARED_GPU_TABLE_ENTRY);
+        }
+    }
+    Ok(())
+}
+
+/// Validate that every `Full` (`0..=hi_blk`) and `Window` (`first_live_window_block_at(committed_len)..=hi_blk`)
+/// block required for stream prefix `0..committed_len` after window pruning at `committed_len`
+/// is resident in `table` and live in `pools`.
+pub fn validate_committed_blocks_at(
+    table: &BlockTable,
+    pools: &BlockPools,
+    committed_len: usize,
+    window: usize,
+    block: usize,
+) -> Result<(), String> {
+    let n_blk = table.blocks_per_kind() as usize;
+    if committed_len > n_blk.saturating_mul(block) {
+        return Err(format!("Layer 3 committed_len {committed_len} exceeds block table ({n_blk} blocks)"));
+    }
+    if committed_len == 0 {
+        return Ok(());
+    }
+    let hi_blk = (committed_len - 1) / block;
+    let lo_win_blk = first_live_window_block_at(committed_len, window, block);
+    for (kind, lo) in [(BlockKind::Full, 0usize), (BlockKind::Window, lo_win_blk)] {
+        let pool = pools.of(kind);
+        if lo <= hi_blk {
+            for b in lo..=hi_blk {
+                let bi = BlockIndex::new(b as u32);
+                let entry = table
+                    .get(kind, bi)
+                    .map_err(|err| format!("Layer 3 {kind:?} block {b} out of range: {err}"))?
+                    .ok_or_else(|| {
+                        format!("Layer 3 committed prefix [0, {committed_len}) missing required {kind:?} block {b}")
+                    })?;
+                let word = pool.gpu_table_entry(entry).map_err(|err| {
+                    format!(
+                        "Layer 3 {kind:?} block {b} entry invalid for slot {} gen {}: {err}",
+                        entry.slot().get(),
+                        entry.generation()
+                    )
+                })?;
+                debug_assert_ne!(word, CLEARED_GPU_TABLE_ENTRY);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write the verify window-ring + post-verify prune/sync trace (`specs/VerifyWindowRingTraceData.tla`)
+/// checked by `VerifyWindowRingTrace.tla`.
+pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
+    const B: usize = 2;
+    const W: usize = 4; // 2 blocks, EXT - 1 = 3
+    const MAX_POS: usize = 12; // 6 blocks > 4 Window ring slots (wraps and recycles slots!)
+    const N_BLK: u32 = (MAX_POS / B) as u32;
+    const WIN_CAP: u32 = 4;
+    const FULL_CAP: u32 = 8;
+
+    let fmt_seq = |xs: &[u32]| -> String {
+        let inner: Vec<String> = xs.iter().map(u32::to_string).collect();
+        format!("<<{}>>", inner.join(", "))
+    };
+    let fmt_bools = |xs: &[bool]| -> String {
+        let inner: Vec<&str> = xs.iter().map(|&b| if b { "TRUE" } else { "FALSE" }).collect();
+        format!("<<{}>>", inner.join(", "))
+    };
+    let snap_state = |op: &str,
+                      phase: &str,
+                      pos: usize,
+                      vk: usize,
+                      n_keep: usize,
+                      span_t: usize,
+                      tbl: &BlockTable,
+                      pools: &BlockPools,
+                      win_gpu: &[u64]|
+     -> String {
+        let mut w_tbl = Vec::with_capacity(N_BLK as usize);
+        let mut w_gpu = Vec::with_capacity(N_BLK as usize);
+        for b in 0..N_BLK {
+            let s = tbl
+                .get(BlockKind::Window, BlockIndex::new(b))
+                .unwrap()
+                .map_or(0, |e| e.slot().get());
+            w_tbl.push(s);
+            let gs = if win_gpu[b as usize] == CLEARED_GPU_TABLE_ENTRY {
+                0
+            } else {
+                ((win_gpu[b as usize] / pools.window.stride) as u32) + 1
+            };
+            w_gpu.push(gs);
+        }
+        let mut used = Vec::with_capacity(WIN_CAP as usize);
+        for s in 1..=WIN_CAP {
+            let rec = pools.window.record(Slot::new(s).unwrap()).unwrap();
+            used.push(rec.refs() > 0);
+        }
+        format!(
+            r#"    [op |-> "{op}", phase |-> "{phase}", pos |-> {pos}, verifyK |-> {vk}, nKeep |-> {n_keep}, spanT |-> {span_t}, winTbl |-> {}, winGpu |-> {}, poolUsed |-> {}]"#,
+            fmt_seq(&w_tbl),
+            fmt_seq(&w_gpu),
+            fmt_bools(&used),
+        )
+    };
+
+    #[derive(Clone, Copy)]
+    enum Act {
+        Span(usize),
+        Verify { k: usize, n_keep: usize },
+    }
+    let scenarios: &[&[Act]] = &[
+        &[Act::Span(3), Act::Span(1), Act::Verify { k: 2, n_keep: 1 }, Act::Span(1), Act::Verify { k: 2, n_keep: 1 }, Act::Span(3)],
+        &[Act::Span(3), Act::Verify { k: 2, n_keep: 2 }, Act::Verify { k: 2, n_keep: 2 }, Act::Verify { k: 2, n_keep: 0 }, Act::Span(1)],
+        &[Act::Span(2), Act::Verify { k: 2, n_keep: 3 }, Act::Span(1), Act::Verify { k: 2, n_keep: 3 }, Act::Span(1)],
+        &[Act::Span(3), Act::Span(2), Act::Verify { k: 2, n_keep: 0 }, Act::Verify { k: 2, n_keep: 2 }, Act::Verify { k: 2, n_keep: 2 }, Act::Span(1)],
+    ];
+
+    let mut out = String::from(
+        "----------------------- MODULE VerifyWindowRingTraceData ---------------------\n\
+         \\* Generated by `inky verify-window-trace` from `src/blocks.rs` (`BlockPools`,\n\
+         \\* `BlockTable`, `first_live_window_block_at`, `validate_span_blocks_at`,\n\
+         \\* `validate_committed_blocks_at`, and `sync_dirty_to_slice`).\n\
+         \\* Do not edit this file by hand.\n\
+         EXTENDS Integers, Sequences\n\n\
+         VerifyWindowTraces == <<\n",
+    );
+
+    for (si, acts) in scenarios.iter().enumerate() {
+        let mut pools = BlockPools {
+            window: BlockPool::new(BlockKind::Window, WIN_CAP as usize),
+            full: BlockPool::new(BlockKind::Full, FULL_CAP as usize),
+        };
+        let mut tbl = BlockTable::new(N_BLK).unwrap();
+        let mut full_gpu = vec![CLEARED_GPU_TABLE_ENTRY; N_BLK as usize];
+        let mut win_gpu = vec![CLEARED_GPU_TABLE_ENTRY; N_BLK as usize];
+        let mut pos = 0usize;
+        let mut rows = Vec::new();
+        rows.push(snap_state("init", "ready", pos, 0, 0, 0, &tbl, &pools, &win_gpu));
+
+        for &act in *acts {
+            match act {
+                Act::Span(t) => {
+                    let lo_w = first_live_window_block_at(pos, W, B);
+                    let hi = (pos + t - 1) / B;
+                    for b in 0..=hi {
+                        let bi = BlockIndex::new(b as u32);
+                        if tbl.get(BlockKind::Full, bi).unwrap().is_none() {
+                            let (s, _) = pools.full.take_free().unwrap();
+                            let g = pools.full.record(s).unwrap().generation();
+                            tbl.fill(&mut pools.full, bi, s, g).unwrap();
+                        }
+                    }
+                    for b in lo_w..=hi {
+                        let bi = BlockIndex::new(b as u32);
+                        if tbl.get(BlockKind::Window, bi).unwrap().is_none() {
+                            let (s, _) = pools.window.take_free().unwrap();
+                            let g = pools.window.record(s).unwrap().generation();
+                            tbl.fill(&mut pools.window, bi, s, g).unwrap();
+                        }
+                    }
+                    validate_span_blocks_at(&tbl, &pools, pos, t, W, B).unwrap();
+                    if tbl.dirty_range(BlockKind::Full).is_some() {
+                        tbl.sync_dirty_to_slice(BlockKind::Full, &pools.full, &mut full_gpu).unwrap();
+                    }
+                    if tbl.dirty_range(BlockKind::Window).is_some() {
+                        tbl.sync_dirty_to_slice(BlockKind::Window, &pools.window, &mut win_gpu).unwrap();
+                    }
+                    let end = pos + t;
+                    for b in first_live_window_block_at(pos, W, B)..first_live_window_block_at(end, W, B) {
+                        let bi = BlockIndex::new(b as u32);
+                        if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
+                            tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
+                        }
+                    }
+                    pos = end;
+                    rows.push(snap_state("span", "ready", pos, 0, 0, t, &tbl, &pools, &win_gpu));
+                }
+                Act::Verify { k, n_keep } => {
+                    let t = 1 + k;
+                    let lo_w = first_live_window_block_at(pos, W, B);
+                    let hi = (pos + t - 1) / B;
+                    let mut draft_alloc: Vec<(BlockKind, BlockIndex)> = Vec::new();
+                    for b in 0..=hi {
+                        let bi = BlockIndex::new(b as u32);
+                        if tbl.get(BlockKind::Full, bi).unwrap().is_none() {
+                            let (s, _) = pools.full.take_free().unwrap();
+                            let g = pools.full.record(s).unwrap().generation();
+                            tbl.fill(&mut pools.full, bi, s, g).unwrap();
+                            draft_alloc.push((BlockKind::Full, bi));
+                        }
+                    }
+                    for b in lo_w..=hi {
+                        let bi = BlockIndex::new(b as u32);
+                        if tbl.get(BlockKind::Window, bi).unwrap().is_none() {
+                            let (s, _) = pools.window.take_free().unwrap();
+                            let g = pools.window.record(s).unwrap().generation();
+                            tbl.fill(&mut pools.window, bi, s, g).unwrap();
+                            draft_alloc.push((BlockKind::Window, bi));
+                        }
+                    }
+                    validate_span_blocks_at(&tbl, &pools, pos, t, W, B).unwrap();
+                    if tbl.dirty_range(BlockKind::Full).is_some() {
+                        tbl.sync_dirty_to_slice(BlockKind::Full, &pools.full, &mut full_gpu).unwrap();
+                    }
+                    if tbl.dirty_range(BlockKind::Window).is_some() {
+                        tbl.sync_dirty_to_slice(BlockKind::Window, &pools.window, &mut win_gpu).unwrap();
+                    }
+                    rows.push(snap_state("verify-start", "verified", pos, k, 0, t, &tbl, &pools, &win_gpu));
+
+                    let accepted_end = pos + n_keep;
+                    if n_keep == 0 {
+                        for &(kind, bi) in draft_alloc.iter().rev() {
+                            tbl.clear_kind_entry(pools.of_mut(kind), bi).unwrap();
+                        }
+                    } else {
+                        for &(kind, bi) in draft_alloc.iter().rev() {
+                            if (bi.get() as usize) * B >= accepted_end {
+                                tbl.clear_kind_entry(pools.of_mut(kind), bi).unwrap();
+                            }
+                        }
+                        for b in first_live_window_block_at(pos, W, B)..first_live_window_block_at(accepted_end, W, B) {
+                            let bi = BlockIndex::new(b as u32);
+                            if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
+                                tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
+                            }
+                        }
+                    }
+                    pos = accepted_end;
+                    rows.push(snap_state("verify-prune", "pruned", pos, k, n_keep, 0, &tbl, &pools, &win_gpu));
+
+                    validate_committed_blocks_at(&tbl, &pools, pos, W, B).unwrap();
+                    if tbl.dirty_range(BlockKind::Full).is_some() {
+                        tbl.sync_dirty_to_slice(BlockKind::Full, &pools.full, &mut full_gpu).unwrap();
+                    }
+                    if tbl.dirty_range(BlockKind::Window).is_some() {
+                        tbl.sync_dirty_to_slice(BlockKind::Window, &pools.window, &mut win_gpu).unwrap();
+                    }
+                    rows.push(snap_state("verify-sync", "ready", pos, 0, n_keep, 0, &tbl, &pools, &win_gpu));
+                }
+            }
+        }
+        if si > 0 {
+            out.push_str(",
+");
+        }
+        out.push_str("  <<
+");
+        out.push_str(&rows.join(",
+"));
+        out.push_str("
+  >>");
+    }
+    out.push_str("
+>>
+=============================================================================
+");
+    std::fs::write(path, out)
+}
+
 /// Write the `--kv4` layout trace (`specs/Kv4LayoutTraceData.tla`) checked by `Kv4LayoutTrace.tla`.
 pub fn write_kv4_layout_trace(path: &str) -> std::io::Result<()> {
     let mut out = String::from(
@@ -4498,6 +4800,16 @@ mod tests {
         let fresh = std::fs::read_to_string(&tmp).unwrap();
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(fresh, committed, "specs/Kv4LayoutTraceData.tla must stay in sync with write_kv4_layout_trace");
+
+        let committed_vw = include_str!("../specs/VerifyWindowRingTraceData.tla");
+        let tmp_vw = std::env::temp_dir().join(format!("inky-vw-trace-{}.tla", std::process::id()));
+        write_verify_window_trace(tmp_vw.to_str().unwrap()).unwrap();
+        let fresh_vw = std::fs::read_to_string(&tmp_vw).unwrap();
+        let _ = std::fs::remove_file(&tmp_vw);
+        assert_eq!(
+            fresh_vw, committed_vw,
+            "specs/VerifyWindowRingTraceData.tla must stay in sync with write_verify_window_trace"
+        );
 
         // Spot-check kv4_key_row and kv4_dc_mean_offset bounds and exact correspondence with Metal KV4 formula.
         assert_eq!(kv4_key_row(0, BlockKind::Full, 8, Kv::Key, 0, 0), Err(BlockError::OutOfRange));

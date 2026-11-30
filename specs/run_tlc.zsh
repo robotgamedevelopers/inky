@@ -88,6 +88,17 @@ prepare_kv4_trace() {
     "$dir/generate" "$dir/Kv4LayoutTraceData.tla"
 }
 
+# Use the same generator as "inky verify-window-trace", without linking Metal.
+prepare_verify_window_trace() {
+    local name=$1 dir=$2
+    cp "$root/VerifyWindowRing.tla" "$root/VerifyWindowRingTrace.tla" "$root/$name.cfg" "$dir/"
+    printf '%s\n' 'fn main() -> std::io::Result<()> {' \
+        '    blocks::write_verify_window_trace(&std::env::args().nth(1).unwrap())' '}' > "$dir/main.rs"
+    rustc --edition=2021 --extern blocks="$dir/libblocks.rlib" "$dir/main.rs" -o "$dir/generate"
+    rm -f "$dir/VerifyWindowRingTraceData.tla"
+    "$dir/generate" "$dir/VerifyWindowRingTraceData.tla"
+}
+
 # run_one NAME MODULE EXPECTED KIND: one TLC run; EXPECTED is - for a run that must pass. Its table row goes to
 # $output/NAME.result, which exists only when the run gave exactly the expected result.
 run_one() {
@@ -95,7 +106,7 @@ run_one() {
     local specdir=$root config=$name workers=1
     if [[ $name = PrefixTreeNightly ]]; then workers=${TLC_WORKERS:-1}; fi
     if [[ $expected = - ]]; then expected=; fi
-    if [[ $module = PrefixTreeTrace || $module = InBlockTrace || $module = Kv4LayoutTrace ]]; then
+    if [[ $module = PrefixTreeTrace || $module = InBlockTrace || $module = Kv4LayoutTrace || $module = VerifyWindowRingTrace ]]; then
         specdir=$output/$name-trace
         mkdir -p "$specdir"
         rustc --edition=2021 --cfg standalone_blocks --crate-type rlib \
@@ -105,6 +116,8 @@ run_one() {
             prepare_prefix_trace "$name" "$specdir"
         elif [[ $module = Kv4LayoutTrace ]]; then
             prepare_kv4_trace "$name" "$specdir"
+        elif [[ $module = VerifyWindowRingTrace ]]; then
+            prepare_verify_window_trace "$name" "$specdir"
         else
             prepare_inblock_trace "$name" "$specdir"
         fi
@@ -195,6 +208,10 @@ run_one() {
     fi
     if [[ $module = Kv4LayoutTrace ]] && ! cmp -s "$specdir/Kv4LayoutTraceData.tla" "$root/Kv4LayoutTraceData.tla"; then
         echo >&2 "Kv4LayoutTraceData.tla is stale; regenerate it with inky kv4-layout-trace. Fresh trace: $specdir/Kv4LayoutTraceData.tla"
+        exit 1
+    fi
+    if [[ $module = VerifyWindowRingTrace ]] && ! cmp -s "$specdir/VerifyWindowRingTraceData.tla" "$root/VerifyWindowRingTraceData.tla"; then
+        echo >&2 "VerifyWindowRingTraceData.tla is stale; regenerate it with inky verify-window-trace. Fresh trace: $specdir/VerifyWindowRingTraceData.tla"
         exit 1
     fi
     local counts
@@ -390,6 +407,12 @@ check GpuTimeoutRelease GpuStepTimeout NoReleaseInFlight
 check GpuTimeoutReuse GpuStepTimeout NoReuseInFlight
 check GpuTimeoutScratch GpuStepTimeout NoScratchReuseInFlight
 check GpuWaitForever GpuStepTimeout Settles temporal
+check VerifyWindowRing3 VerifyWindowRing
+check VerifyWindowRing4 VerifyWindowRing
+check VerifyWindowSyncPrevPos VerifyWindowRing SyncTargetResident
+check VerifyWindowSyncBeforePrune VerifyWindowRing GpuNoDanglingSlot
+check VerifyWindowOverPrune VerifyWindowRing NextStepWindowResident
+check VerifyWindowRingTrace VerifyWindowRingTrace
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then
