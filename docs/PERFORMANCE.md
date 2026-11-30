@@ -326,9 +326,9 @@ Earlier `8..128` lane exploration on Apple M5 Max (`115.23 GiB` working set unde
 
 ## 6. Memory, Compression, Speculative Decode & Effort Options
 
-By default, the raw `inky` CLI runs **exact FP16 KV cache** with **zero key pruning** and **zero extra weight quantization** beyond the GGUF, while the fleet wrapper [`scripts/inky-fleet-serve.sh`](../scripts/inky-fleet-serve.sh) enables **`--kv8` (`INKY_KV8=1`)** by default (`INKY_KV8=0` restores exact FP16):
+inky has two modes, on `inky chat`, `inky run`, `inky serve` and the fleet wrapper [`scripts/inky-fleet-serve.sh`](../scripts/inky-fleet-serve.sh) alike. The **default** is the fast one: a 4-bit K/V cache (`--kv4`), sparse full-attention retrieval past 64K tokens, tensor-core prefill attention and, on `serve`, shifted-span stitching, with no determinism guarantee. **`--exact`** (`INKY_EXACT=1` in the fleet wrapper) is lossless and fully deterministic: an exact FP16 K/V cache, **zero key pruning** and the pre-`v2.0.2` prefill attention kernels. Neither mode adds **weight quantization** beyond the GGUF. The options below are developer settings, not user-facing modes:
 
-- **`--kv8` (8-bit `Q8_0` K/V cache; default in `scripts/inky-fleet-serve.sh`, opt-in on `inky`)**: Stores 1 byte/element instead of 2, cutting per-lane KV footprint and KV read bandwidth in half. On Apple M5 Max, `--kv8` delivers **`430.8–433.8 tok/s`** at `20K/64L` (`2.75x` vs. `llama-server` FP16, `-25.1 GiB` vs. `inky` FP16), unlocks **`64` concurrent `42K` lanes** at **`322.4 tok/s`** (`65.63 GiB`) and **`96` concurrent `64K` lanes** inside macOS's default `107.52 GiB` working set, and shows zero coding/needle regressions vs. FP16 (`9/9` vs. `8/9` on `tools/quality`; `3/5` vs. `3/5` with `4/5` byte-identical outputs on `21K–24K` torture cards; see [QUALITY-REPLAY.md](QUALITY-REPLAY.md)).
+- **`--kv8` (8-bit `Q8_0` K/V cache; developer setting)**: Stores 1 byte/element instead of 2, cutting per-lane KV footprint and KV read bandwidth in half. On Apple M5 Max, `--kv8` delivers **`430.8–433.8 tok/s`** at `20K/64L` (`2.75x` vs. `llama-server` FP16, `-25.1 GiB` vs. `inky` FP16), unlocks **`64` concurrent `42K` lanes** at **`322.4 tok/s`** (`65.63 GiB`) and **`96` concurrent `64K` lanes** inside macOS's default `107.52 GiB` working set, and shows zero coding/needle regressions vs. FP16 (`9/9` vs. `8/9` on `tools/quality`; `3/5` vs. `3/5` with `4/5` byte-identical outputs on `21K–24K` torture cards; see [QUALITY-REPLAY.md](QUALITY-REPLAY.md)).
 - **`--kv-disk` (CLI exact bit-identical SSD KV tier)**: Keeps exact FP16 K/V precision while holding only the newest hot rings in memory and streaming older keys from an unlinked `0600` temp file, cutting resident KV memory by half above the one-split floor at SSD-read latency cost (incompatible with `--kv8` and `--loopcd`).
 - **`--full-attn-budget <tokens>` (opt-in, non-bit-exact far-key pruning, `>= 128`)**: Retains 64 sink tokens plus `(budget - 64)` recent keys across the 8 full-attention passes during prefill and Layer 2/3 decode while leaving requests shorter than `<tokens>` 100% bit-identical to unpruned default (`None`). See [releases/v0.2.14.md](releases/v0.2.14.md).
 - **Sub-4-bit weight quantizations (`Q3_K`, `Q2_K`, `Q3_0`)**: Opt-in non-bit-exact GGML formats supported across `tools/inkconvert`, `src/gguf.rs`, and Metal decode/prefill/MoE kernels (`Q3_K` `3.4375 bpw` / `-23.6%` vs. `Q4_K`; `Q2_K` `2.625 bpw` / `-41.7%` vs. `Q4_K`; compact `Q3_0` `3.50 bpw` / `-36.4%` vs. `Q5_0` for `K % 32 == 0` tensors such as `ffn_down_exps`). See [releases/v0.2.14.md](releases/v0.2.14.md).
@@ -359,7 +359,7 @@ Run the suites individually:
 
 # 3. Expert-grouped MoE decode A/B (0-bit diff check + wall/GPU timing)
 INK_DB_AB=1 INK_PF=512 INK_DECODE=8 INK_LANES=1,8,16,32,64 \
-  ./target/release/inky dbatch --ref ref/long.tokens -c 4096
+  ./target/release/inky dbatch --exact --ref ref/long.tokens -c 4096
 
 # 4. Multi-lane x context-length decode & memory envelope (FP16 and --kv8)
 ./target/release/inky perfgate --ref ref/long.tokens
@@ -367,7 +367,7 @@ INK_DB_AB=1 INK_PF=512 INK_DECODE=8 INK_LANES=1,8,16,32,64 \
 
 # 5. Layer 3 shared prompt-prefix KV savings & decode parity
 ./target/release/inky prefixbench --ref ref/long.tokens -c 10240
-./target/release/inky sharedkv --ref ref/long.tokens
+./target/release/inky sharedkv --exact --ref ref/long.tokens
 
 # 6. End-to-end streamed multi-turn serving sweep (synthetic fixture)
 INKY_SERVE_KEY="$YOUR_SECRET" ./target/release/inky serve \

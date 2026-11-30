@@ -76,20 +76,7 @@ options:
   --top-p P, --top-k K, --seed S
   --greedy          same as --temp 0
   --hide-thinking   do not print the reasoning stream
-  --exact           strict exact FP16 mode (disables default --kv4 and --sparse-topk on chat/run)
-  --fp16            use 16-bit FP16 K/V cache (overrides default --kv4 on chat/run)
-  --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
-                    temporary file and is read back for every token (slower generation)
-  --kv8             8-bit K/V cache: half the cache memory vs fp16 (NOT exact)
-  --kv4             4-bit WHT + Lloyd-Max K/V cache (~3.88x smaller than fp16; default on chat/run)
-  --full-attn-budget N
-                    opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
-  --sparse-topk N   dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (default 128 on chat/run above 64K)
-  --no-sparse-topk  disable dynamic WHT-2bit-sketch Top-K Full block retrieval
-  --sparse-anchors N
-                    pinned prefix 64-token Full blocks retained with --sparse-topk (default 16 on chat/run; 4 when --sparse-topk N is explicit)
-  --sparse-min-ctx N
-                    minimum sequence length in tokens before --sparse-topk activates (default 65536 on chat/run; 0 when --sparse-topk N is explicit)
+  --exact           lossless and fully deterministic inference (omit for default fast mode)
   --loopcd OMEGA    adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --raw             do not apply the chat template; print special tokens";
@@ -105,7 +92,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --allow-unauthenticated-non-loopback
                     explicitly allow a non-loopback bind without a key
   --lanes N         active inference lanes (defaults to this machine's tuning; at most the
-                    prefill chunk, INK_CHUNK, so one step can serve every lane)
+                    prefill chunk, so one step can serve every lane)
   --queue N         waiting requests (default 64)
   --response-timeout SECS
                     most time one response may take, from its request being read to its last byte,
@@ -126,31 +113,18 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --isolate-cache   give every request a distinct cache namespace (disables cross-request prefix reuse)
   --hide-cached-tokens
                     report 0 cached prompt tokens in API usage fields while keeping server cache reuse
-  --exact           strict exact FP16 mode (disables default --kv4, --sparse-topk, and --kv-stitch)
-  --fp16            use 16-bit FP16 K/V cache (overrides default --kv4)
-  --kv8             8-bit K/V cache: doubles BlockPool capacity and halves KV bandwidth vs fp16 (NOT exact)
-  --kv4             4-bit WHT + Lloyd-Max K/V cache (~3.88x BlockPool capacity, exact FP32 retained cs; default ON)
+  --exact           lossless and fully deterministic inference (omit for default fast mode)
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --dspark PATH     opt-in DSpark drafter GGUF for speculative decoding (default: off)
   --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
-  --full-attn-budget N
-                    opt-in far-key pruning on full-attention passes: keep 64 sink tokens + (N - 64) recent keys (N >= 128; default off = exact)
-  --sparse-topk N   dynamic WHT-2bit-sketch Top-K 64-token Full block retrieval per query step (default 128 above 64K)
-  --no-sparse-topk  disable dynamic WHT-2bit-sketch Top-K Full block retrieval
-  --sparse-anchors N
-                    pinned prefix 64-token Full blocks retained with --sparse-topk (default 16; 4 when --sparse-topk N is explicit)
-  --sparse-min-ctx N
-                    minimum sequence length in tokens before --sparse-topk activates (default 65536; 0 when --sparse-topk N is explicit)
-  --kv-stitch       Zero-RoPE shifted-span KV stitching across requests (default ON)
-  --no-kv-stitch    explicitly disable shifted-span KV stitching (even when --ikv-dir is set)
-  --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env; implies --kv-stitch unless --no-kv-stitch)
+  --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env)
   --ikv-key-env NAME
                     use a >= 32-byte HMAC-SHA256 secret key from the named environment variable (required with --ikv-dir)
   -n MAX            positive default Chat Completions reply budget (default 16384, or half of --ctx when --ctx is
                     16384 or less)";
 
 const IKV_USAGE: &str = "usage:
-  inky ikv pack -i <file_or_dir> -o <file.ikv_or_dir> --ikv-key-env <NAME> [-m PATH] [-c N] [--kv4|--kv8|--fp16|--exact] [--no-mpp]
+  inky ikv pack -i <file_or_dir> -o <file.ikv_or_dir> --ikv-key-env <NAME> [-m PATH] [-c N] [--no-mpp]
   inky ikv inspect <file.ikv> [--ikv-key-env <NAME>]
 
 subcommands:
@@ -164,10 +138,15 @@ pack options:
                     mandatory environment variable holding the >= 32-byte HMAC-SHA256 secret key
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
   -c, --ctx N       packing context cap (default auto, maximum 2097152, rounded up to a multiple of 64)
-  --kv4             pack 4-bit WHT-KV4 rows (kvb=66; default, matching inky serve)
-  --kv8             pack 8-bit K/V rows (kvb=1)
-  --fp16, --exact   pack exact 16-bit FP16 K/V rows (kvb=2)
   --no-mpp          disable Metal 4 MPP tensor kernels during packing";
+
+/// `--fp16` was a third setup (a 16-bit cache with tensor-core prefill); inky has two modes.
+const FP16_REMOVED: &str =
+    "--fp16 was removed in inky 2.0.3: inky has two modes. Pass --exact for the lossless 16-bit K/V cache, or omit it for the default";
+
+/// `.ikv` cartridges are stitched only by a default-mode server, so an exact cartridge would have no consumer.
+const IKV_PACK_EXACT_REFUSED: &str =
+    "inky ikv pack --exact is not supported: cartridges are used only by a default-mode server (serve --ikv-dir refuses --exact); omit --exact";
 
 fn cli_error(error: String) -> ! {
     eprintln!("{error}");
@@ -363,6 +342,7 @@ fn is_known_cli_command(cmd: &str) -> bool {
             | "spans"
             | "xcopy"
             | "poolgate"
+            | "defaultgate"
             | "loopcdgate"
             | "blockedinv"
             | "temp1"
@@ -396,6 +376,33 @@ fn is_known_cli_command(cmd: &str) -> bool {
     )
 }
 
+/// The strict gates: each checks a bit-for-bit property that only `--exact` promises (batch, lane, span and path
+/// invariance, cached-vs-recomputed equality). They refuse to run without `--exact`, so a CI line that loses its
+/// `--exact` fails loudly instead of testing a mode with no such guarantee. `defaultgate` checks the default mode.
+const STRICT_GATES: [&str; 12] = [
+    "binv",
+    "lanes",
+    "spans",
+    "xcopy",
+    "poolgate",
+    "loopcdgate",
+    "verify",
+    "crosspath",
+    "dbatch",
+    "blockedinv",
+    "sharedkv",
+    "temp1",
+];
+
+fn check_strict_gate_mode(cmd: &str, exact: bool) -> Result<(), String> {
+    if STRICT_GATES.contains(&cmd) && !exact {
+        return Err(format!(
+            "inky {cmd} is a strict bit-for-bit gate and runs only with --exact (the default mode makes no determinism guarantee; inky defaultgate checks it)"
+        ));
+    }
+    Ok(())
+}
+
 fn check_prompt_fits_ctx(prompt_tokens: usize, ctx: usize) -> Result<(), String> {
     if prompt_tokens == 0 {
         return Err("prompt encoded to 0 tokens".into());
@@ -417,6 +424,36 @@ fn entropy_seed() -> u64 {
 
 fn resolve_seed(seed: Option<u64>) -> u64 {
     seed.unwrap_or_else(entropy_seed)
+}
+
+/// The sampling seed for `run` and `chat`. `--seed` always wins. Without it the default mode draws a fresh seed every
+/// run, and `--exact`, which is reproducible, derives the seed from the command's inputs.
+fn cli_seed(o: &Opts, fresh: impl FnOnce() -> u64) -> u64 {
+    match o.seed {
+        Some(seed) => seed,
+        None if o.exact => input_seed(o),
+        None => fresh(),
+    }
+}
+
+/// FNV-1a over what decides a `run` or `chat` output besides the model: the prompt, system prompt, effort, template
+/// and sampling settings.
+fn input_seed(o: &Opts) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes.iter().chain(&[0xffu8]) {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+    };
+    eat(o.prompt.as_bytes());
+    eat(o.system.as_bytes());
+    eat(o.effort.as_bytes());
+    eat(&[u8::from(o.raw)]);
+    eat(&o.temp.to_bits().to_le_bytes());
+    eat(&o.top_p.to_bits().to_le_bytes());
+    eat(&(o.top_k as u64).to_le_bytes());
+    eat(&(o.n as u64).to_le_bytes());
+    h
 }
 
 fn default_model() -> String {
@@ -446,6 +483,7 @@ fn parse_serve(
         max_spill_bytes: spill::DEFAULT_MAX_SPILL_BYTES,
         isolate_cache: false,
         hide_cached_tokens: false,
+        exact: false,
         kv8: false,
         kv4: true,
         no_mpp: false,
@@ -466,7 +504,6 @@ fn parse_serve(
     let mut max_tokens_set = false;
     let mut explicit_kv8 = false;
     let mut explicit_kv4 = false;
-    let mut explicit_fp16 = false;
     let mut explicit_exact = false;
     let mut explicit_sparse_topk: Option<Option<usize>> = None;
     let mut sparse_anchors_set = false;
@@ -518,7 +555,8 @@ fn parse_serve(
             "--isolate-cache" => o.isolate_cache = true,
             "--hide-cached-tokens" => o.hide_cached_tokens = true,
             "--exact" => explicit_exact = true,
-            "--fp16" => explicit_fp16 = true,
+            "--fp16" => return Err(FP16_REMOVED.into()),
+            // Deprecated hidden per-feature flags; still accepted for fleet/test compatibility:
             "--kv8" => explicit_kv8 = true,
             "--kv4" => explicit_kv4 = true,
             "--no-mpp" => o.no_mpp = true,
@@ -553,19 +591,23 @@ fn parse_serve(
     if explicit_kv8 && explicit_kv4 {
         return Err("--kv4 cannot be combined with --kv8".into());
     }
-    if explicit_fp16 && (explicit_kv4 || explicit_kv8) {
-        return Err("--fp16 cannot be combined with --kv4 or --kv8".into());
-    }
     if explicit_exact && (explicit_kv4 || explicit_kv8) {
         return Err("--exact cannot be combined with --kv4 or --kv8".into());
     }
     if explicit_exact && matches!(explicit_sparse_topk, Some(Some(_))) {
         return Err("--exact cannot be combined with --sparse-topk".into());
     }
+    if explicit_exact && o.full_attn_budget.is_some() {
+        return Err("--exact cannot be combined with --full-attn-budget".into());
+    }
     if explicit_exact && explicit_kv_stitch == Some(true) {
         return Err("--exact cannot be combined with --kv-stitch".into());
     }
-    if explicit_exact || explicit_fp16 {
+    if explicit_exact && o.ikv_dir.is_some() {
+        return Err("--exact cannot be combined with --ikv-dir: .ikv cartridges are stitched only in the default mode".into());
+    }
+    o.exact = explicit_exact;
+    if explicit_exact {
         o.kv4 = false;
         o.kv8 = false;
     } else if explicit_kv8 {
@@ -641,6 +683,7 @@ enum IkvCliCmd {
         model: String,
         ctx: Option<usize>,
         kv_mode: blocks::KvMode,
+        exact: bool,
         no_mpp: bool,
         hmac_key: ikv::IkvHmacKey,
     },
@@ -669,7 +712,6 @@ fn parse_ikv_args(
             let mut ctx: Option<usize> = None;
             let mut explicit_kv4 = false;
             let mut explicit_kv8 = false;
-            let mut explicit_fp16 = false;
             let mut no_mpp = false;
             let mut hmac_key: Option<ikv::IkvHmacKey> = None;
             let mut it = args[1..].iter().map(String::as_str);
@@ -688,9 +730,11 @@ fn parse_ikv_args(
                     "-o" | "--output" => output = Some(std::path::PathBuf::from(val()?)),
                     "-m" | "--model" => model = val()?.into(),
                     "-c" | "--ctx" => ctx = Some(parse_context(flag, val()?)?),
+                    // Deprecated hidden per-feature flags; still accepted for fleet/test compatibility:
                     "--kv4" => explicit_kv4 = true,
                     "--kv8" => explicit_kv8 = true,
-                    "--fp16" | "--exact" => explicit_fp16 = true,
+                    "--fp16" => return Err(FP16_REMOVED.into()),
+                    "--exact" => return Err(IKV_PACK_EXACT_REFUSED.into()),
                     "--no-mpp" => no_mpp = true,
                     "--ikv-key-env" => {
                         let name = val()?;
@@ -702,12 +746,7 @@ fn parse_ikv_args(
             if explicit_kv4 && explicit_kv8 {
                 return Err("--kv4 cannot be combined with --kv8".into());
             }
-            if explicit_fp16 && (explicit_kv4 || explicit_kv8) {
-                return Err("--fp16/--exact cannot be combined with --kv4 or --kv8".into());
-            }
-            let kv_mode = if explicit_fp16 {
-                blocks::KvMode::Fp16
-            } else if explicit_kv8 {
+            let kv_mode = if explicit_kv8 {
                 blocks::KvMode::Kv8
             } else {
                 blocks::KvMode::Kv4
@@ -721,7 +760,8 @@ fn parse_ikv_args(
             let Some(hmac_key) = hmac_key else {
                 return Err(format!("inky ikv pack requires --ikv-key-env <NAME>\n\n{IKV_USAGE}"));
             };
-            Ok(IkvCliCmd::Pack { input, output, model, ctx, kv_mode, no_mpp, hmac_key })
+            // Packing runs in the default mode only (`IKV_PACK_EXACT_REFUSED`).
+            Ok(IkvCliCmd::Pack { input, output, model, ctx, kv_mode, exact: false, no_mpp, hmac_key })
         }
         "inspect" => {
             if args[1..].iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
@@ -772,6 +812,129 @@ fn parse_ikv_args(
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn default_tolerance_row_rejects_nonfinite_length_and_out_of_bound_logits() {
+        let base = [0.5f32, -1.0, 2.25, 0.0];
+        let close = [0.501f32, -0.999, 2.248, 0.002];
+        let (kl, abs) = check_logit_tolerance_row(&base, &close, 20.0, 1e-4, 0.01).unwrap();
+        assert!(kl < 1e-5 && abs < 0.003);
+        // Reject NaN and +/-Inf on either reference or candidate:
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_c = close;
+            bad_c[2] = bad_val;
+            assert!(check_logit_tolerance_row(&base, &bad_c, 20.0, 1.0, 100.0).is_err());
+            let mut bad_r = base;
+            bad_r[1] = bad_val;
+            assert!(check_logit_tolerance_row(&bad_r, &close, 20.0, 1.0, 100.0).is_err());
+        }
+        // Reject empty or mismatched lengths:
+        assert!(check_logit_tolerance_row(&[], &[], 20.0, 1.0, 100.0).is_err());
+        assert!(check_logit_tolerance_row(&base, &close[..3], 20.0, 1.0, 100.0).is_err());
+        // Reject finite drift exceeding either max_abs or max_kl:
+        let drifted = [3.5f32, -4.0, -2.0, 4.0];
+        assert!(check_logit_tolerance_row(&base, &drifted, 20.0, 0.05, 1.0).is_err());
+    }
+
+    #[test]
+    fn help_exposes_only_two_modes_while_deprecated_per_feature_flags_still_parse() {
+        for help in [USAGE, SERVE_USAGE, IKV_USAGE] {
+            // `ikv pack` runs in the default mode only, so its help has no --exact.
+            assert_eq!(help.contains("--exact"), help != IKV_USAGE, "only run/chat/serve help advertises --exact");
+            for hidden in [
+                "--kv4",
+                "--kv8",
+                "--fp16",
+                "--kv-disk",
+                "--sparse-topk",
+                "--no-sparse-topk",
+                "--sparse-anchors",
+                "--sparse-min-ctx",
+                "--full-attn-budget",
+                "--kv-stitch",
+                "--no-kv-stitch",
+            ] {
+                assert!(!help.contains(hidden), "help must not advertise deprecated flag {hidden}");
+            }
+        }
+        // Deprecated flags remain accepted so existing fleet/CI scripts do not break:
+        let cli = |args: &[&str]| parse_cli_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert!(cli(&["run", "--kv4", "--sparse-topk", "64", "--sparse-anchors", "8", "--sparse-min-ctx", "4096"]).is_ok());
+        assert!(cli(&["run", "--no-sparse-topk", "--full-attn-budget", "1024"]).is_ok());
+        assert!(cli(&["check", "--kv8"]).is_ok());
+        assert!(cli(&["check", "--kv-disk"]).is_ok());
+        assert!(serve_args(&["--kv4", "--sparse-topk", "64", "--kv-stitch"]).is_ok());
+        assert!(serve_args(&["--no-sparse-topk", "--no-kv-stitch", "--full-attn-budget", "1024"]).is_ok());
+    }
+
+    #[test]
+    fn fp16_is_refused_with_a_pointer_to_exact() {
+        let cli = |args: &[&str]| parse_cli_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let ikv = |args: &[&str]| {
+            parse_ikv_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), |_| {
+                Ok("configured-ikv-hmac-secret-32-bytes!!".to_string())
+            })
+        };
+        for err in [
+            cli(&["run", "--fp16"]).err().unwrap(),
+            cli(&["chat", "--fp16", "--no-sparse-topk"]).err().unwrap(),
+            cli(&["check", "--fp16"]).err().unwrap(),
+            serve_args(&["--fp16"]).err().unwrap(),
+            serve_args(&["--fp16", "--no-sparse-topk", "--no-kv-stitch"]).err().unwrap(),
+            ikv(&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "K", "--fp16"]).err().unwrap(),
+        ] {
+            assert_eq!(err, FP16_REMOVED);
+            assert!(err.contains("--exact"), "{err}");
+        }
+    }
+
+    #[test]
+    fn exact_has_no_cartridge_producer_or_consumer() {
+        let ikv = |args: &[&str]| {
+            parse_ikv_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), |_| {
+                Ok("configured-ikv-hmac-secret-32-bytes!!".to_string())
+            })
+        };
+        let err = ikv(&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "K", "--exact"]).err().unwrap();
+        assert_eq!(err, IKV_PACK_EXACT_REFUSED);
+        assert!(!IKV_USAGE.contains("--exact"), "ikv help must not offer --exact");
+        let err = serve_args(&["--exact", "--ikv-dir", "cartridges", "--ikv-key-env", "IKV_PRESENT"]).err().unwrap();
+        assert!(err.contains("--exact cannot be combined with --ikv-dir"), "{err}");
+        assert!(serve_args(&["--ikv-dir", "cartridges", "--ikv-key-env", "IKV_PRESENT"]).is_ok());
+    }
+
+    #[test]
+    fn strict_gates_refuse_to_run_without_exact() {
+        let cli = |args: &[&str]| parse_cli_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        for gate in STRICT_GATES {
+            assert!(is_known_cli_command(gate), "{gate}");
+            let err = cli(&[gate, "--ref", "ref/long.tokens"]).err().unwrap_or_else(|| panic!("{gate} ran without --exact"));
+            assert!(err.contains("runs only with --exact"), "{gate}: {err}");
+            assert!(cli(&[gate, "--kv4"]).is_err(), "{gate} must refuse the default-mode cache too");
+            let (_, o) = cli(&[gate, "--exact", "--ref", "ref/long.tokens"]).unwrap();
+            assert!(o.exact, "{gate}");
+        }
+        for not_strict in ["check", "defaultgate", "perfgate", "run", "chat", "bench"] {
+            assert!(cli(&[not_strict]).is_ok(), "{not_strict} must not require --exact");
+        }
+    }
+
+    #[test]
+    fn exact_flag_sets_lossless_deterministic_mode_and_rejects_lossy_combinations() {
+        let cli = |args: &[&str]| parse_cli_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        for ucmd in ["run", "chat"] {
+            let (_, def_u) = cli(&[ucmd]).unwrap();
+            assert!(!def_u.exact && def_u.kv4);
+            let (_, ex_u) = cli(&[ucmd, "--exact"]).unwrap();
+            assert!(ex_u.exact && !ex_u.kv4 && !ex_u.kv8 && ex_u.sparse_topk.is_none());
+            assert!(cli(&[ucmd, "--exact", "--full-attn-budget", "1024"]).is_err());
+        }
+        let def_s = serve_args(&[]).unwrap();
+        assert!(!def_s.exact && def_s.kv4);
+        let ex_s = serve_args(&["--exact"]).unwrap();
+        assert!(ex_s.exact && !ex_s.kv4 && !ex_s.kv8 && ex_s.sparse_topk.is_none() && !ex_s.kv_stitch);
+        assert!(serve_args(&["--exact", "--full-attn-budget", "1024"]).is_err());
+    }
 
     #[test]
     fn loopcd_weak_logits_require_both_finite_references() {
@@ -928,8 +1091,6 @@ mod cli_tests {
         assert!(serve_args(&[]).unwrap().kv4);
         assert!(serve_args(&["--kv8"]).unwrap().kv8);
         assert!(!serve_args(&["--kv8"]).unwrap().kv4);
-        assert!(!serve_args(&["--fp16"]).unwrap().kv4);
-        assert!(!serve_args(&["--fp16"]).unwrap().kv8);
         assert!(!serve_args(&["--exact"]).unwrap().kv4);
         assert!(!serve_args(&["--exact"]).unwrap().kv8);
         assert_eq!(serve_args(&[]).unwrap().dspark, None);
@@ -1111,6 +1272,26 @@ mod cli_tests {
             assert_eq!(s0_a.sample_next(&row), s0_b.sample_next(&row));
         }
 
+        // Without --seed, the default mode draws a fresh seed per run; --exact derives one from the inputs.
+        let draws = std::cell::Cell::new(0u64);
+        let fresh = || {
+            draws.set(draws.get() + 1);
+            1000 + draws.get()
+        };
+        let (_, def) = cli(&["run", "-p", "same"]).unwrap();
+        assert_eq!(cli_seed(&def, fresh), 1001);
+        assert_eq!(cli_seed(&def, fresh), 1002, "the default mode must not repeat a seed across runs");
+        let (_, ex) = cli(&["run", "--exact", "-p", "same"]).unwrap();
+        let never = || -> u64 { panic!("--exact must not draw a fresh seed") };
+        assert_eq!(cli_seed(&ex, never), cli_seed(&ex, never), "--exact must be reproducible");
+        let (_, ex_other) = cli(&["run", "--exact", "-p", "other"]).unwrap();
+        assert_ne!(cli_seed(&ex, never), cli_seed(&ex_other, never));
+        let (_, ex_temp) = cli(&["run", "--exact", "-p", "same", "--temp", "0.7"]).unwrap();
+        assert_ne!(cli_seed(&ex, never), cli_seed(&ex_temp, never));
+        assert_eq!(cli_seed(&cli(&["run", "--seed", "5"]).unwrap().1, never), 5);
+        assert_eq!(cli_seed(&cli(&["run", "--exact", "--seed", "5"]).unwrap().1, never), 5);
+        assert_eq!(draws.get(), 2);
+
         // --kv-disk + --kv8 and --kv4 mutual exclusions refused cleanly at CLI parse
         assert!(cli(&["run", "--kv-disk", "--kv8"]).err().unwrap().contains("--kv-disk cannot be combined with --kv8"));
         assert!(cli(&["check", "--kv8", "--kv-disk"])
@@ -1156,14 +1337,12 @@ mod cli_tests {
             assert!(!ex_u.kv4 && !ex_u.kv8);
             assert_eq!(ex_u.sparse_topk, None);
             assert_eq!(ex_u.sparse_min_ctx, 0);
-
-            let (_, fp_u) = cli(&[ucmd, "--fp16", "--no-sparse-topk"]).unwrap();
-            assert!(!fp_u.kv4 && !fp_u.kv8);
-            assert_eq!(fp_u.sparse_topk, None);
         }
         // Diagnostic/verification commands remain exact FP16 by default unless `--kv4` or `--kv8` is passed.
         for dcmd in ["check", "binv", "crosspath", "poolgate", "dbatch", "perfgate", "maxctx", "bench"] {
-            let (_, def_d) = cli(&[dcmd]).unwrap();
+            let gate_args = [dcmd, "--exact"];
+            let args: &[&str] = if STRICT_GATES.contains(&dcmd) { &gate_args } else { &gate_args[..1] };
+            let (_, def_d) = cli(args).unwrap();
             assert!(!def_d.kv4 && !def_d.kv8, "{dcmd} must stay exact FP16 by default");
             assert_eq!(def_d.sparse_topk, None, "{dcmd} must keep sparse_topk disabled by default");
             assert_eq!(def_d.ctx, 16_384, "{dcmd} must keep 16384 default ctx");
@@ -1242,8 +1421,6 @@ mod cli_tests {
         assert!(serve_args(&["--exact", "--kv8"]).is_err());
         assert!(serve_args(&["--exact", "--sparse-topk", "4"]).is_err());
         assert!(serve_args(&["--exact", "--kv-stitch"]).is_err());
-        assert!(serve_args(&["--fp16", "--kv4"]).is_err());
-        assert!(serve_args(&["--fp16", "--kv8"]).is_err());
         assert!(serve_args(&["--sparse-topk", "4", "--dspark", "mtp.gguf"])
             .err()
             .unwrap()
@@ -1268,9 +1445,9 @@ mod cli_tests {
         }
         assert_eq!(cli(&[]).unwrap().0, "help");
         assert_eq!(cli(&["--help"]).unwrap().0, "help");
-        assert_eq!(cli(&["crosspath", "--ref", "ref/long.tokens"]).unwrap().0, "crosspath");
+        assert_eq!(cli(&["crosspath", "--exact", "--ref", "ref/long.tokens"]).unwrap().0, "crosspath");
         let (cp_cmd, cp_o) = cli(&[
-            "crosspath",
+            "check",
             "--kv4",
             "--sparse-topk",
             "128",
@@ -1282,7 +1459,7 @@ mod cli_tests {
             "ref/long.tokens",
         ])
         .unwrap();
-        assert_eq!(cp_cmd, "crosspath");
+        assert_eq!(cp_cmd, "check");
         assert!(cp_o.kv4 && !cp_o.kv8);
         assert_eq!(cp_o.sparse_topk, Some(128));
         assert_eq!(cp_o.sparse_anchors, 16);
@@ -1298,8 +1475,8 @@ mod cli_tests {
         assert!(!cli(&["run", "-p", "hi"]).unwrap().1.no_mpp);
         assert!(cli(&["run", "--no-mpp", "-p", "hi"]).unwrap().1.no_mpp);
         assert!(cli(&["check", "--no-mpp"]).unwrap().1.no_mpp);
-        assert!(cli(&["dbatch", "--no-mpp"]).unwrap().1.no_mpp);
-        assert!(cli(&["sharedkv", "--no-mpp"]).unwrap().1.no_mpp);
+        assert!(cli(&["dbatch", "--exact", "--no-mpp"]).unwrap().1.no_mpp);
+        assert!(cli(&["sharedkv", "--exact", "--no-mpp"]).unwrap().1.no_mpp);
         assert!(cli(&["bench", "--no-mpp"]).unwrap().1.no_mpp);
         assert!(!serve_args(&[]).unwrap().no_mpp);
         assert!(serve_args(&["--no-mpp"]).unwrap().no_mpp);
@@ -1432,13 +1609,7 @@ mod cli_tests {
             IkvCliCmd::Pack { kv_mode, .. } => assert_eq!(kv_mode, blocks::KvMode::Kv4),
             other => panic!("expected default Kv4 Pack, got {other:?}"),
         }
-        match ikv(&["pack", "-i", "src/sampler.rs", "-o", "out/sf.ikv", "--ikv-key-env", "PRESENT", "--fp16"]).unwrap()
-        {
-            IkvCliCmd::Pack { kv_mode, .. } => assert_eq!(kv_mode, blocks::KvMode::Fp16),
-            other => panic!("expected --fp16 Pack, got {other:?}"),
-        }
         assert!(ikv(&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "PRESENT", "--kv4", "--kv8"]).is_err());
-        assert!(ikv(&["pack", "-i", "a.rs", "-o", "a.ikv", "--ikv-key-env", "PRESENT", "--fp16", "--kv4"]).is_err());
         assert!(matches!(
             ikv(&["inspect", "out/sampler.ikv"]).unwrap(),
             IkvCliCmd::Inspect { ref path, hmac_key: None } if path == std::path::Path::new("out/sampler.ikv")
@@ -1628,6 +1799,7 @@ struct Opts {
     hide_thinking: bool,
     n_set: bool,
     loopcd_omega: f32,
+    exact: bool,
     kv8: bool,
     kv4: bool,
     kv_disk: bool,
@@ -1667,6 +1839,7 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
         hide_thinking: false,
         n_set: false,
         loopcd_omega: 0.0,
+        exact: false,
         kv8: false,
         kv4: user_facing,
         kv_disk: false,
@@ -1680,7 +1853,6 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
     };
     let mut explicit_kv8 = false;
     let mut explicit_kv4 = false;
-    let mut explicit_fp16 = false;
     let mut explicit_exact = false;
     let mut explicit_sparse_topk: Option<Option<usize>> = None;
     let mut sparse_anchors_set = false;
@@ -1701,7 +1873,8 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
             "-c" | "--ctx" => o.ctx = parse_context(a, v()?)?,
             "--raw" => o.raw = true,
             "--exact" => explicit_exact = true,
-            "--fp16" => explicit_fp16 = true,
+            "--fp16" => return Err(FP16_REMOVED.into()),
+            // Deprecated hidden per-feature flags; still accepted for fleet/test compatibility:
             "--kv8" => explicit_kv8 = true,
             "--kv4" => explicit_kv4 = true,
             "--kv-disk" => o.kv_disk = true,
@@ -1738,22 +1911,24 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
     if explicit_kv8 && explicit_kv4 {
         return Err("--kv4 cannot be combined with --kv8".into());
     }
-    if explicit_fp16 && (explicit_kv4 || explicit_kv8) {
-        return Err("--fp16 cannot be combined with --kv4 or --kv8".into());
-    }
     if explicit_exact && (explicit_kv4 || explicit_kv8) {
         return Err("--exact cannot be combined with --kv4 or --kv8".into());
     }
     if explicit_exact && matches!(explicit_sparse_topk, Some(Some(_))) {
         return Err("--exact cannot be combined with --sparse-topk".into());
     }
+    if explicit_exact && o.full_attn_budget.is_some() {
+        return Err("--exact cannot be combined with --full-attn-budget".into());
+    }
+    o.exact = explicit_exact;
+    check_strict_gate_mode(&cmd, o.exact)?;
     if o.kv_disk && explicit_kv8 {
         return Err("--kv-disk cannot be combined with --kv8".into());
     }
     if o.kv_disk && explicit_kv4 {
         return Err("--kv-disk cannot be combined with --kv4".into());
     }
-    if explicit_exact || explicit_fp16 || o.kv_disk {
+    if explicit_exact || o.kv_disk {
         o.kv4 = false;
         o.kv8 = false;
     } else if explicit_kv8 {
@@ -1832,6 +2007,7 @@ fn parse() -> (String, Opts) {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let (cmd, mut o) = parse_cli_args(&raw).unwrap_or_else(|e| cli_error(e));
     if cmd != "help" {
+        engine::EXACT.store(o.exact, std::sync::atomic::Ordering::Relaxed);
         engine::KV8.store(o.kv8, std::sync::atomic::Ordering::Relaxed);
         engine::KV4.store(o.kv4, std::sync::atomic::Ordering::Relaxed);
         if o.kv_disk {
@@ -1844,7 +2020,7 @@ fn parse() -> (String, Opts) {
         engine::SPARSE_TOPK.store(o.sparse_topk.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
         engine::SPARSE_ANCHORS.store(o.sparse_anchors, std::sync::atomic::Ordering::Relaxed);
         engine::SPARSE_MIN_CTX.store(o.sparse_min_ctx, std::sync::atomic::Ordering::Relaxed);
-        o.seed = Some(resolve_seed(o.seed));
+        o.seed = Some(cli_seed(&o, entropy_seed));
     }
     (cmd, o)
 }
@@ -3291,7 +3467,7 @@ fn crosspath(o: &Opts) {
         println!("CROSSPATH MISMATCH");
         std::process::exit(1);
     }
-    println!("crosspath exact: tensor prefill and decode agree (contiguous and paged)");
+    println!("crosspath exact: prefill and decode agree bit for bit (contiguous and paged)");
 }
 
 /// dev, layer 1's gate: two lanes on one engine, interleaved, with the scratch arenas poisoned at every switch, must give
@@ -3560,6 +3736,494 @@ fn spans(o: &Opts) {
     );
     if !ok {
         std::process::exit(1);
+    }
+}
+
+/// Compare a candidate logit row (`cand`) against a reference logit row (`reference`) after `softcap`,
+/// returning `Ok((kl_ref_to_cand, max_abs_softcapped_diff))` when both rows are non-empty, equal-length,
+/// finite at every entry, and within `(max_kl, max_abs)`. Any `NaN`/`Inf` or length mismatch fails immediately.
+fn check_logit_tolerance_row(
+    reference: &[f32],
+    cand: &[f32],
+    softcap_c: f32,
+    max_kl: f64,
+    max_abs: f32,
+) -> Result<(f64, f32), String> {
+    if reference.is_empty() || reference.len() != cand.len() {
+        return Err(format!("logit length mismatch (ref={}, cand={})", reference.len(), cand.len()));
+    }
+    let mut ref_max = f64::NEG_INFINITY;
+    let mut cand_max = f64::NEG_INFINITY;
+    let mut worst_abs = 0.0f32;
+    for (idx, (&r_raw, &c_raw)) in reference.iter().zip(cand.iter()).enumerate() {
+        if !r_raw.is_finite() || !c_raw.is_finite() {
+            return Err(format!("nonfinite logit at vocab index {idx} (ref={r_raw}, cand={c_raw})"));
+        }
+        let r = softcap(r_raw, softcap_c);
+        let c = softcap(c_raw, softcap_c);
+        if !r.is_finite() || !c.is_finite() {
+            return Err(format!("nonfinite softcapped logit at vocab index {idx} (ref={r}, cand={c})"));
+        }
+        let d = (c - r).abs();
+        if d > worst_abs {
+            worst_abs = d;
+        }
+        ref_max = ref_max.max(r as f64);
+        cand_max = cand_max.max(c as f64);
+    }
+    let mut ref_z = 0.0f64;
+    let mut cand_z = 0.0f64;
+    for (&r_raw, &c_raw) in reference.iter().zip(cand.iter()) {
+        ref_z += ((softcap(r_raw, softcap_c) as f64) - ref_max).exp();
+        cand_z += ((softcap(c_raw, softcap_c) as f64) - cand_max).exp();
+    }
+    if !ref_z.is_finite() || ref_z <= 0.0 || !cand_z.is_finite() || cand_z <= 0.0 {
+        return Err(format!("nonfinite softmax partition (ref_z={ref_z}, cand_z={cand_z})"));
+    }
+    let log_ref_z = ref_max + ref_z.ln();
+    let log_cand_z = cand_max + cand_z.ln();
+    let mut kl = 0.0f64;
+    for (&r_raw, &c_raw) in reference.iter().zip(cand.iter()) {
+        let log_p = (softcap(r_raw, softcap_c) as f64) - log_ref_z;
+        let log_q = (softcap(c_raw, softcap_c) as f64) - log_cand_z;
+        let p = log_p.exp();
+        if p > 0.0 {
+            kl += p * (log_p - log_q);
+        }
+    }
+    let kl = kl.max(0.0);
+    if !kl.is_finite() {
+        return Err("nonfinite KL divergence".into());
+    }
+    if kl > max_kl || worst_abs > max_abs {
+        return Err(format!(
+            "tolerance exceeded: kl={kl:.6} (ceil {max_kl:.6}), max_abs={worst_abs:.4} (ceil {max_abs:.4})"
+        ));
+    }
+    Ok((kl, worst_abs))
+}
+
+/// Default-mode (`--kv4 --sparse-topk 128`, tensor-core prefill) tolerance, memory-safety, and sabotage gate:
+/// The default mode makes NO bit-determinism promise; instead it guarantees finite logits, verified GPU command
+/// completion, zero stray writes into poisoned/saved `ServeBlockCache` pool slots, cross-lane isolation, and tight
+/// KL / softcapped-logit tolerance against `--exact` across teacher-forced paged, multi-lane, and SWA-crossing runs.
+/// Bit-equality across runs and between paged `ServeBlockCache` and Layer 2 is logged as informational telemetry only.
+/// Negative controls:
+/// - `INK_DEFAULTGATE_SABOTAGE=1` swaps two decode lanes (`DEFAULTGATE LANE ISOLATION FAILED`, exit 1).
+/// - `INK_DEFAULTGATE_STRIDE_SABOTAGE=1` shifts a prompt stride by 1 token (`DEFAULTGATE TOLERANCE FAILED`, exit 1).
+fn defaultgate(o: &Opts) {
+    use engine::Span;
+    use std::sync::atomic::Ordering;
+
+    const DEFAULT_VS_EXACT_MEAN_KL: f64 = 0.15;
+    const DEFAULT_VS_EXACT_MAX_KL: f64 = 0.50;
+    const DEFAULT_VS_EXACT_MAX_ABS: f32 = 6.0;
+
+    let lane_sabotage = std::env::var("INK_DEFAULTGATE_SABOTAGE").is_ok_and(|v| !v.is_empty() && v != "0");
+    let stride_sabotage = std::env::var("INK_DEFAULTGATE_STRIDE_SABOTAGE").is_ok_and(|v| !v.is_empty() && v != "0");
+    let poison_sabotage = std::env::var("INK_DEFAULTGATE_POISON_SABOTAGE").is_ok_and(|v| !v.is_empty() && v != "0");
+    let long_toks: Vec<u32> = std::fs::read_to_string(&o.reference)
+        .expect("--ref FILE.tokens")
+        .lines()
+        .map(|l| l.trim().parse().unwrap())
+        .collect();
+    let haiku_path = std::path::Path::new("ref/haiku.tokens");
+    let haiku_toks: Vec<u32> = if haiku_path.exists() {
+        std::fs::read_to_string(haiku_path)
+            .expect("read ref/haiku.tokens")
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect()
+    } else {
+        long_toks[..16].to_vec()
+    };
+    assert!(long_toks.len() >= 1616 && o.ctx >= 2048, "defaultgate requires >= 1616 reference tokens and -c >= 2048");
+
+    let prompts: [(&str, &[u32], usize); 3] = [
+        ("haiku", &haiku_toks, 2),
+        ("long256", &long_toks[..256], 2),
+        ("long1600", &long_toks[..1600], 4),
+    ];
+    let iso_seq0 = &long_toks[..260];
+    let iso_seq1 = &long_toks[64..324];
+
+    // Save process-wide flags and restore before returning.
+    let saved = (
+        engine::EXACT.load(Ordering::Relaxed),
+        engine::KV4.load(Ordering::Relaxed),
+        engine::KV8.load(Ordering::Relaxed),
+        engine::SPARSE_TOPK.load(Ordering::Relaxed),
+        engine::SPARSE_ANCHORS.load(Ordering::Relaxed),
+        engine::SPARSE_MIN_CTX.load(Ordering::Relaxed),
+    );
+    let restore = || {
+        engine::EXACT.store(saved.0, Ordering::Relaxed);
+        engine::KV4.store(saved.1, Ordering::Relaxed);
+        engine::KV8.store(saved.2, Ordering::Relaxed);
+        engine::SPARSE_TOPK.store(saved.3, Ordering::Relaxed);
+        engine::SPARSE_ANCHORS.store(saved.4, Ordering::Relaxed);
+        engine::SPARSE_MIN_CTX.store(saved.5, Ordering::Relaxed);
+    };
+
+    // Phase 1: Collect lossless `--exact` teacher-forced reference logits across the 2 multi-lane isolation sequences
+    // and the 3 prompts + decode steps, then drop `eng_ex` so peak GPU footprint stays single-model (~19 GiB).
+    engine::EXACT.store(true, Ordering::Relaxed);
+    engine::KV4.store(false, Ordering::Relaxed);
+    engine::KV8.store(false, Ordering::Relaxed);
+    engine::SPARSE_TOPK.store(0, Ordering::Relaxed);
+    let softcap_c;
+    let mut exact_rows: Vec<(String, Vec<f32>)> = Vec::new();
+    {
+        let eng_ex = Engine::load(&o.model, o.ctx);
+        assert!(
+            eng_ex.exact && !eng_ex.kv4 && !eng_ex.kv8 && !eng_ex.arith_knobs().split_attn,
+            "defaultgate exact reference must run unsplit lossless FP16"
+        );
+        softcap_c = eng_ex.softcap;
+        eng_ex.ensure_batch(eng_ex.chunk);
+        eng_ex.ensure_dbatch(2);
+        let lane = Lane::new(&eng_ex);
+
+        for &(name, ptoks, ndec) in &prompts {
+            let r = eng_ex.on(&lane);
+            r.reset();
+            r.reserve(ptoks.len() + ndec + 2, false);
+            let mut full_seq = ptoks.to_vec();
+            for step in 0..ndec {
+                full_seq.push(long_toks[1600 + step]);
+            }
+            r.set_tokens(0, &full_seq);
+            let mut p = 0;
+            while p < ptoks.len() {
+                let t = (ptoks.len() - p).min(eng_ex.chunk);
+                let cb = eng_ex.gpu.cmd();
+                r.encode_prefill(&cb, p, t, p + t == ptoks.len(), false);
+                cb.commit();
+                wait_gate(&cb, "defaultgate exact prefill", p);
+                p += t;
+            }
+            exact_rows.push((format!("{name}:pf"), eng_ex.logits().to_vec()));
+            for step in 0..ndec {
+                let pos = ptoks.len() + step;
+                let cb = eng_ex.gpu.cmd();
+                eng_ex.encode_decode(&cb, &[Span { lane: &lane, p0: pos, t: 1 }], true, false);
+                cb.commit();
+                wait_gate(&cb, "defaultgate exact decode", pos);
+                exact_rows.push((format!("{name}:dec{step}"), eng_ex.span_logits(0).to_vec()));
+            }
+        }
+    }
+
+    // Phase 2: Load the user-facing default engine (`--kv4 --sparse-topk 128 --sparse-anchors 16`, TC prefill).
+    engine::EXACT.store(false, Ordering::Relaxed);
+    engine::KV4.store(true, Ordering::Relaxed);
+    engine::KV8.store(false, Ordering::Relaxed);
+    engine::SPARSE_TOPK.store(USER_DEFAULT_SPARSE_TOPK, Ordering::Relaxed);
+    engine::SPARSE_ANCHORS.store(USER_DEFAULT_SPARSE_ANCHORS, Ordering::Relaxed);
+    engine::SPARSE_MIN_CTX.store(engine::SPARSE_DEFAULT_MIN_CTX, Ordering::Relaxed);
+
+    let eng_def = Engine::load(&o.model, o.ctx);
+    assert!(
+        !eng_def.exact && eng_def.kv4 && !eng_def.kv8,
+        "defaultgate candidate must run default --kv4 mode"
+    );
+    let def_arith = eng_def.prefill_arith_mode();
+    eng_def.ensure_batch(eng_def.chunk);
+    eng_def.ensure_dbatch(4);
+
+    let mut bad: Vec<String> = Vec::new();
+    let mut lane_iso_failed = false;
+    let mut tol_failed = false;
+    let mut vacuous_poison_failed = false;
+    if eng_def.use_mpp && (def_arith != crate::blocks::PrefillArithMode::MppHalfTensorCore || !eng_def.arith_knobs().split_attn) {
+        bad.push(format!(
+            "defaultgate candidate on MPP GPU fell back from MppHalfTensorCore to {def_arith:?} (split_attn={})",
+            eng_def.arith_knobs().split_attn
+        ));
+    }
+
+    // 2a. Teacher-forced 3-lane paged `ServeBlockCache` with poisoned unused/saved pool slots vs unpoisoned Layer 2:
+    //     - Fails closed on any stray write into poisoned/saved slots, GPU command failure, nonfinite logit, or
+    //       teacher-forced row exceeding tolerance (`DEFAULT_VS_EXACT_MAX_KL`, `DEFAULT_VS_EXACT_MAX_ABS`).
+    //     - Reports run-to-run and paged-vs-Layer-2 bit-equality as informational telemetry only (never a failure).
+    let mut max_pg_kl = 0.0f64;
+    let mut max_pg_abs = 0.0f32;
+    {
+        let w = poolgate::Workload::from_tokens(&long_toks, 3, vec![31, 1, 23, 17], 6);
+        let forced_tail: Vec<Vec<u32>> = (0..3)
+            .map(|i| long_toks[800 + 37 * i..800 + 37 * i + 10].to_vec())
+            .collect();
+        let (want_l2_rec, want_l2_rows) =
+            poolgate::reference_teacher_forced(&poolgate::Layer2::new(&eng_def, 3), &w, &forced_tail);
+        if poison_sabotage {
+            println!("INK_DEFAULTGATE_POISON_SABOTAGE: skipping slot poisoning on run_a to test non-vacuous poison guard");
+        }
+        let cand_a = poolgate::ServePoolCandidate::new(&eng_def, 3, 96, false);
+        let (run_a, rows_a) = poolgate::poisoned_teacher_forced(&cand_a, &w, &forced_tail, poison_sabotage);
+        cand_a.shutdown();
+        let cand_b = poolgate::ServePoolCandidate::new(&eng_def, 3, 96, false);
+        let (run_b, rows_b) = poolgate::poisoned_teacher_forced(&cand_b, &w, &forced_tail, false);
+        cand_b.shutdown();
+
+        for (tag, rep) in [("run_a", &run_a), ("run_b", &run_b)] {
+            if rep.poisoned == 0 {
+                vacuous_poison_failed = true;
+            }
+            if let Err(errs) = poolgate::check_report_safety(rep) {
+                for sw in errs {
+                    bad.push(format!("defaultgate poisoned {tag} safety violation: {sw}"));
+                }
+            }
+        }
+        for (tag, cand_rows) in [("run_a", &rows_a), ("run_b", &rows_b)] {
+            for (lane_i, (ref_steps, got_steps)) in want_l2_rows.iter().zip(cand_rows.iter()).enumerate() {
+                assert_eq!(ref_steps.len(), got_steps.len(), "{tag} lane {lane_i} step count mismatch");
+                for (step_s, (ref_lg, got_lg)) in ref_steps.iter().zip(got_steps.iter()).enumerate() {
+                    match check_logit_tolerance_row(
+                        ref_lg,
+                        got_lg,
+                        softcap_c,
+                        DEFAULT_VS_EXACT_MAX_KL,
+                        DEFAULT_VS_EXACT_MAX_ABS,
+                    ) {
+                        Ok((kl, abs)) => {
+                            max_pg_kl = max_pg_kl.max(kl);
+                            max_pg_abs = max_pg_abs.max(abs);
+                        }
+                        Err(err) => {
+                            tol_failed = true;
+                            bad.push(format!("default paged {tag} lane {lane_i} step {step_s} vs Layer 2 failed: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+        let r2r_bit_eq = poolgate::compare(&run_a.records, &run_b).is_ok();
+        let l2_bit_eq = poolgate::compare(&want_l2_rec, &run_a).is_ok();
+        println!(
+            "  info (non-gating): run-to-run bit-equal={r2r_bit_eq}, paged-vs-layer2 bit-equal={l2_bit_eq}, poisoned_slots={}",
+            run_a.poisoned
+        );
+    }
+
+    // 2b. Multi-lane decode isolation check (2 distinct lanes at `long[..256]` and `long[64..320]`):
+    // Both lane 0 and lane 1 are compared within tolerance (`DEFAULT_VS_EXACT_MAX_KL`, `DEFAULT_VS_EXACT_MAX_ABS`)
+    // against their teacher-forced solo decode references (no bit-equality or 1e-5 batch-invariance requirement).
+    // Under `INK_DEFAULTGATE_SABOTAGE=1`, swap the two decode spans at step 0 (seeded finite cross-lane leak).
+    let mut max_iso_kl = 0.0f64;
+    let mut max_iso_abs = 0.0f32;
+    {
+        let solo_ref_for = |seq: &[u32]| -> Vec<f32> {
+            let l_solo = Lane::new(&eng_def);
+            let r = eng_def.on(&l_solo);
+            r.reset();
+            r.reserve(264, false);
+            r.set_tokens(0, seq);
+            let cb = eng_def.gpu.cmd();
+            r.encode_prefill(&cb, 0, 256, false, false);
+            cb.commit();
+            wait_gate(&cb, "defaultgate solo-ref prefill", 0);
+            let cb2 = eng_def.gpu.cmd();
+            eng_def.encode_decode(&cb2, &[Span { lane: &l_solo, p0: 256, t: 1 }], true, false);
+            cb2.commit();
+            wait_gate(&cb2, "defaultgate solo-ref decode", 256);
+            eng_def.span_logits(0).to_vec()
+        };
+        let want_solo0 = solo_ref_for(iso_seq0);
+        let want_solo1 = solo_ref_for(iso_seq1);
+
+        let l0 = Lane::new(&eng_def);
+        let l1 = Lane::new(&eng_def);
+        for (l, seq) in [(&l0, iso_seq0), (&l1, iso_seq1)] {
+            let r = eng_def.on(l);
+            r.reset();
+            r.reserve(264, false);
+            r.set_tokens(0, seq);
+            let cb = eng_def.gpu.cmd();
+            r.encode_prefill(&cb, 0, 256, false, false);
+            cb.commit();
+            wait_gate(&cb, "defaultgate batch-iso prefill", 0);
+        }
+        let spans = if lane_sabotage {
+            println!("INK_DEFAULTGATE_SABOTAGE: swapping lane 0 and lane 1 decode spans (finite cross-lane leak)");
+            [Span { lane: &l1, p0: 256, t: 1 }, Span { lane: &l0, p0: 256, t: 1 }]
+        } else {
+            [Span { lane: &l0, p0: 256, t: 1 }, Span { lane: &l1, p0: 256, t: 1 }]
+        };
+        let cb = eng_def.gpu.cmd();
+        eng_def.encode_decode(&cb, &spans, true, false);
+        cb.commit();
+        wait_gate(&cb, "defaultgate batch-iso decode", 256);
+        let got_batch0 = eng_def.span_logits(0).to_vec();
+        let got_batch1 = eng_def.span_logits(1).to_vec();
+        for (lane_idx, want_ex, got_batch) in [(0usize, &want_solo0, &got_batch0), (1usize, &want_solo1, &got_batch1)] {
+            match check_logit_tolerance_row(
+                want_ex,
+                got_batch,
+                softcap_c,
+                DEFAULT_VS_EXACT_MAX_KL,
+                DEFAULT_VS_EXACT_MAX_ABS,
+            ) {
+                Ok((kl, abs)) => {
+                    max_iso_kl = max_iso_kl.max(kl);
+                    max_iso_abs = max_iso_abs.max(abs);
+                }
+                Err(err) => {
+                    lane_iso_failed = true;
+                    bad.push(format!("default multi-lane isolation failed on lane {lane_idx}: {err}"));
+                }
+            }
+        }
+    }
+
+    // 2c. Per-prompt teacher-forced default prefill+decode vs `--exact` (including 1-step prefill+decode crosspath).
+    let mut max_ex_kl = 0.0f64;
+    let mut max_ex_abs = 0.0f32;
+    let lane_pf = Lane::new(&eng_def);
+    let lane_dec = Lane::new(&eng_def);
+    let mut row_cursor = 0usize;
+    let mut sum_ex_kl = 0.0f64;
+    let mut n_ex_rows = 0usize;
+    for &(name, ptoks, ndec) in &prompts {
+        let mut full_seq = if stride_sabotage && name == "long256" {
+            println!("INK_DEFAULTGATE_STRIDE_SABOTAGE: shifting long256 prompt stride by 1 token");
+            long_toks[1..1 + ptoks.len()].to_vec()
+        } else {
+            ptoks.to_vec()
+        };
+        for step in 0..ndec {
+            full_seq.push(long_toks[1600 + step]);
+        }
+        {
+            let r = eng_def.on(&lane_pf);
+            r.reset();
+            r.reserve(full_seq.len() + 2, false);
+            r.set_tokens(0, &full_seq);
+            let mut p = 0;
+            while p < ptoks.len() {
+                let t = (ptoks.len() - p).min(eng_def.chunk);
+                let cb = eng_def.gpu.cmd();
+                r.encode_prefill(&cb, p, t, p + t == ptoks.len(), false);
+                cb.commit();
+                wait_gate(&cb, "defaultgate pf", p);
+                p += t;
+            }
+        }
+        let def_pf = eng_def.logits().to_vec();
+
+        {
+            let r = eng_def.on(&lane_dec);
+            r.reset();
+            r.reserve(full_seq.len() + 2, false);
+            r.set_tokens(0, &full_seq);
+            let pre = ptoks.len() - 1;
+            let mut p = 0;
+            while p < pre {
+                let t = (pre - p).min(eng_def.chunk);
+                let cb = eng_def.gpu.cmd();
+                r.encode_prefill(&cb, p, t, false, false);
+                cb.commit();
+                wait_gate(&cb, "defaultgate cp pre", p);
+                p += t;
+            }
+            let cb = eng_def.gpu.cmd();
+            eng_def.encode_decode(&cb, &[Span { lane: &lane_dec, p0: pre, t: 1 }], true, false);
+            cb.commit();
+            wait_gate(&cb, "defaultgate cp dec", pre);
+        }
+        let def_cp_dec = eng_def.span_logits(0).to_vec();
+
+        let (ref lbl_pf, ref ex_pf) = exact_rows[row_cursor];
+        assert_eq!(lbl_pf, &format!("{name}:pf"));
+        row_cursor += 1;
+        let mut prompt_worst_kl = 0.0f64;
+        let mut prompt_worst_abs = 0.0f32;
+        for (sub_lbl, cand_row) in [("pf", &def_pf), ("cp_dec", &def_cp_dec)] {
+            match check_logit_tolerance_row(ex_pf, cand_row, softcap_c, DEFAULT_VS_EXACT_MAX_KL, DEFAULT_VS_EXACT_MAX_ABS) {
+                Ok((kl, abs)) => {
+                    if sub_lbl == "pf" {
+                        sum_ex_kl += kl;
+                        n_ex_rows += 1;
+                    }
+                    prompt_worst_kl = prompt_worst_kl.max(kl);
+                    prompt_worst_abs = prompt_worst_abs.max(abs);
+                }
+                Err(err) => {
+                    tol_failed = true;
+                    bad.push(format!("{name}:{sub_lbl} vs --exact failed: {err}"));
+                }
+            }
+        }
+
+        for step in 0..ndec {
+            let pos = ptoks.len() + step;
+            let cb = eng_def.gpu.cmd();
+            eng_def.encode_decode(&cb, &[Span { lane: &lane_pf, p0: pos, t: 1 }], true, false);
+            cb.commit();
+            wait_gate(&cb, "defaultgate def decode", pos);
+            let def_step = eng_def.span_logits(0).to_vec();
+            let (ref lbl_d, ref ex_d) = exact_rows[row_cursor];
+            assert_eq!(lbl_d, &format!("{name}:dec{step}"));
+            row_cursor += 1;
+            match check_logit_tolerance_row(
+                ex_d,
+                &def_step,
+                softcap_c,
+                DEFAULT_VS_EXACT_MAX_KL,
+                DEFAULT_VS_EXACT_MAX_ABS,
+            ) {
+                Ok((kl, abs)) => {
+                    sum_ex_kl += kl;
+                    n_ex_rows += 1;
+                    prompt_worst_kl = prompt_worst_kl.max(kl);
+                    prompt_worst_abs = prompt_worst_abs.max(abs);
+                }
+                Err(err) => {
+                    tol_failed = true;
+                    bad.push(format!("{name}:dec{step} vs --exact failed: {err}"));
+                }
+            }
+        }
+        max_ex_kl = max_ex_kl.max(prompt_worst_kl);
+        max_ex_abs = max_ex_abs.max(prompt_worst_abs);
+        println!(
+            "  {name} default vs --exact ({ndec} decode steps): worst_kl={prompt_worst_kl:.5} worst_abs={prompt_worst_abs:.4}"
+        );
+    }
+
+    let mean_ex_kl = if n_ex_rows > 0 { sum_ex_kl / n_ex_rows as f64 } else { f64::INFINITY };
+    if bad.is_empty() && mean_ex_kl > DEFAULT_VS_EXACT_MEAN_KL {
+        tol_failed = true;
+        bad.push(format!(
+            "default vs --exact mean_kl={mean_ex_kl:.5} exceeded ceiling {DEFAULT_VS_EXACT_MEAN_KL:.5}"
+        ));
+    }
+    restore();
+
+    if !bad.is_empty() {
+        for b in &bad {
+            println!("{b}");
+        }
+        if vacuous_poison_failed {
+            println!("DEFAULTGATE POISON CHECK VACUOUS");
+        }
+        if lane_iso_failed {
+            println!("DEFAULTGATE LANE ISOLATION FAILED");
+        }
+        if tol_failed {
+            println!("DEFAULTGATE TOLERANCE FAILED");
+        }
+        println!("DEFAULT TOLERANCE GATE FAILED");
+        std::process::exit(1);
+    }
+    if def_arith == crate::blocks::PrefillArithMode::MppHalfTensorCore {
+        println!(
+            "defaultgate within tolerance: paged max_kl={max_pg_kl:.5} max_abs={max_pg_abs:.4}, 2-lane max_kl={max_iso_kl:.5} max_abs={max_iso_abs:.4}, vs --exact mean_kl={mean_ex_kl:.5} max_kl={max_ex_kl:.5} max_abs={max_ex_abs:.4}"
+        );
+    } else {
+        println!(
+            "defaultgate fallback ({def_arith:?}) within tolerance: paged max_kl={max_pg_kl:.5} max_abs={max_pg_abs:.4}, 2-lane max_kl={max_iso_kl:.5} max_abs={max_iso_abs:.4}, vs --exact mean_kl={mean_ex_kl:.5} max_kl={max_ex_kl:.5} max_abs={max_ex_abs:.4}"
+        );
     }
 }
 
@@ -5156,7 +5820,7 @@ fn dbatch(o: &Opts) {
             let cb = eng.gpu.cmd();
             eng.encode_spans(&cb, &[Span { lane: &l, p0: p, t }], false, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            wait_gate(&cb, "dbatch prefill", p);
             p += t;
         }
         l
@@ -5645,7 +6309,7 @@ fn dbatch(o: &Opts) {
                 eng.encode_decode(&cb, &[Span { lane: &l, p0: pf + q, t: 1 }], true, false);
             }
             cb.commit();
-            cb.waitUntilCompleted();
+            wait_gate(&cb, "dbatch solo", pf + q);
             hs.push(fnv(&(if old { eng.logits() } else { eng.span_logits(0) })));
         }
         t_alone += t0.elapsed().as_secs_f64();
@@ -5681,7 +6345,7 @@ fn dbatch(o: &Opts) {
                 eng.encode_decode(&cb, &sp, true, false);
             }
             cb.commit();
-            cb.waitUntilCompleted();
+            wait_gate(&cb, "dbatch batch", pf + q);
             for (j, h) in hs.iter_mut().enumerate().take(n) {
                 h.push(fnv(&(if old { eng.dbatch_logits(j) } else { eng.span_logits(j) })));
             }
@@ -7749,8 +8413,9 @@ fn main() {
                     Ok(rep) => ikv::print_inspect_report(&rep),
                     Err(err) => report_cli_result("ikv inspect", Err(err.to_string())),
                 },
-                IkvCliCmd::Pack { input, output, model, ctx, kv_mode, no_mpp, hmac_key } => {
+                IkvCliCmd::Pack { input, output, model, ctx, kv_mode, exact, no_mpp, hmac_key } => {
                     let _lease = enter_inky_mode();
+                    engine::EXACT.store(exact && kv_mode == blocks::KvMode::Fp16, std::sync::atomic::Ordering::Relaxed);
                     match ikv::pack_path_with_mode(&input, &output, &model, ctx, kv_mode, no_mpp, MAX_CONTEXT, &hmac_key)
                     {
                         Ok(packed) => {
@@ -7803,6 +8468,7 @@ fn main() {
         "spans" => spans(&o),
         "xcopy" => xcopy(&o),
         "poolgate" => poolgate(&o),
+        "defaultgate" => defaultgate(&o),
         "loopcdgate" => loopcdgate(&o),
         "blockedinv" => blockedinv(&o),
         "temp1" => temp1(&o),

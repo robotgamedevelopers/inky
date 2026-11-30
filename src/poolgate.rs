@@ -325,6 +325,11 @@ pub fn reference(path: &dyn StepPath, w: &Workload) -> Vec<Record> {
         for &(p0, t, dec) in &work {
             if dec { path.decode(&[(l, p0)]); } else { path.prefill(&[(l, p0, t)]); }
             let lg = path.logits(0);
+            assert!(
+                lg.iter().all(|x| x.is_finite()),
+                "poolgate reference produced nonfinite logit at step {}",
+                r.steps.len()
+            );
             r.steps.push(fnv(&lg));
             if dec || p0 + t == toks.len() { let tok = argmax(&lg); r.tokens.push(tok); path.set_token(l, p0 + t, tok); }
         }
@@ -399,6 +404,9 @@ pub fn poisoned(cand: &dyn Candidate, w: &Workload, sabotage: bool) -> Report {
             for (k, &i) in who.iter().enumerate() {
                 let (p0, t, _) = work[next[i]];
                 let lg = cand.logits(k);
+                if !lg.iter().all(|x| x.is_finite()) && Some(i) != sabotaged {
+                    stray_writes.push(format!("lane {i}: nonfinite logit at step {}", rec[i].steps.len()));
+                }
                 rec[i].steps.push(fnv(&lg));
                 if dec || p0 + t == w.prompts[i].len() { let tok = argmax(&lg); rec[i].tokens.push(tok); cand.set_token(lane[i].unwrap(), p0 + t, tok); }
                 next[i] += 1;
@@ -408,6 +416,177 @@ pub fn poisoned(cand: &dyn Candidate, w: &Workload, sabotage: bool) -> Report {
         round += 1;
     }
     Report { records: rec, steps, poisoned, saved: saved_n, absent, sabotaged, stray_writes }
+}
+
+/// Teacher-forced solo reference: identical step schedule to [`reference`], except each post-prefill/decode token slot
+/// `p0 + t` is populated from `forced_tail[lane][tok_idx]` instead of `argmax(&lg)`, and every step's full `Vec<f32>`
+/// logit row is returned alongside `Record` so tolerance gates can compare logits without greedy-token cascade.
+pub fn reference_teacher_forced(
+    path: &dyn StepPath,
+    w: &Workload,
+    forced_tail: &[Vec<u32>],
+) -> (Vec<Record>, Vec<Vec<Vec<f32>>>) {
+    assert_eq!(forced_tail.len(), w.prompts.len(), "forced_tail lane count mismatch");
+    let work = w.work();
+    let mut records = Vec::with_capacity(w.prompts.len());
+    let mut all_rows = Vec::with_capacity(w.prompts.len());
+    for (lane_idx, toks) in w.prompts.iter().enumerate() {
+        assert!(
+            forced_tail[lane_idx].len() > w.decode,
+            "forced_tail[{lane_idx}] needs at least {} tokens",
+            w.decode + 1
+        );
+        let l = path.new_lane(toks, w.len() + 1);
+        let mut r = Record::default();
+        let mut lane_rows = Vec::with_capacity(work.len());
+        let mut tail_idx = 0usize;
+        for &(p0, t, dec) in &work {
+            if dec {
+                path.decode(&[(l, p0)]);
+            } else {
+                path.prefill(&[(l, p0, t)]);
+            }
+            let lg = path.logits(0);
+            assert!(
+                lg.iter().all(|x| x.is_finite()),
+                "poolgate reference_teacher_forced produced nonfinite logit at step {}",
+                r.steps.len()
+            );
+            r.steps.push(fnv(&lg));
+            if dec || p0 + t == toks.len() {
+                r.tokens.push(argmax(&lg));
+                let forced_tok = forced_tail[lane_idx][tail_idx];
+                tail_idx += 1;
+                path.set_token(l, p0 + t, forced_tok);
+            }
+            lane_rows.push(lg);
+        }
+        path.end_lane(l);
+        records.push(r);
+        all_rows.push(lane_rows);
+    }
+    (records, all_rows)
+}
+
+/// Teacher-forced poisoned candidate run: poisons every unreferenced/saved pool slot on every step and checks GPU
+/// completion, finite logits, and stray writes identically to [`poisoned`], while feeding `forced_tail[lane]` tokens
+/// and returning every step's `Vec<f32>` logit row per lane for tolerance comparison.
+pub fn poisoned_teacher_forced(
+    cand: &dyn Candidate,
+    w: &Workload,
+    forced_tail: &[Vec<u32>],
+    skip_poison: bool,
+) -> (Report, Vec<Vec<Vec<f32>>>) {
+    assert_eq!(forced_tail.len(), w.prompts.len(), "forced_tail lane count mismatch");
+    let work = w.work();
+    let n = w.prompts.len();
+    for (i, tail) in forced_tail.iter().enumerate() {
+        assert!(tail.len() > w.decode, "forced_tail[{i}] needs at least {} tokens", w.decode + 1);
+    }
+    let mut lane: Vec<Option<LaneId>> = vec![None; n];
+    let mut next = vec![0usize; n];
+    let mut tail_idx = vec![0usize; n];
+    let mut rec = vec![Record::default(); n];
+    let mut all_rows: Vec<Vec<Vec<f32>>> = vec![Vec::with_capacity(work.len()); n];
+    let (mut steps, mut poisoned_n, mut saved_n, mut absent) = (0, 0, 0, 0);
+    let mut stray_writes = Vec::new();
+    let mut round = 0;
+    while next.iter().any(|&k| k < work.len()) {
+        for i in 0..n {
+            if lane[i].is_none() && next[i] == 0 && round >= i % 3 {
+                lane[i] = Some(cand.new_lane(&w.prompts[i], w.len() + 1));
+            }
+        }
+        for dec in [false, true] {
+            let who: Vec<usize> = (0..n)
+                .filter(|&i| lane[i].is_some() && next[i] < work.len() && work[next[i]].2 == dec)
+                .collect();
+            if who.is_empty() {
+                continue;
+            }
+            let dec_spans: Vec<(LaneId, usize)> = if dec {
+                who.iter().map(|&i| (lane[i].unwrap(), work[next[i]].0)).collect()
+            } else {
+                Vec::new()
+            };
+            let pf_spans: Vec<(LaneId, usize, usize)> = if !dec {
+                who.iter().map(|&i| { let (p0, t, _) = work[next[i]]; (lane[i].unwrap(), p0, t) }).collect()
+            } else {
+                Vec::new()
+            };
+            if dec {
+                cand.prepare_decode(&dec_spans);
+            } else {
+                cand.prepare_prefill(&pf_spans);
+            }
+            let live: Vec<usize> = (0..n).filter(|&i| lane[i].is_some()).collect();
+            let tables: Vec<Vec<(BlockKind, Slot)>> = live.iter().map(|&i| cand.lane_slots(lane[i].unwrap())).collect();
+            let stepping: Vec<usize> = who.iter().map(|i| live.iter().position(|j| j == i).unwrap()).collect();
+            if skip_poison {
+                if dec {
+                    cand.decode(&dec_spans);
+                } else {
+                    cand.prefill(&pf_spans);
+                }
+            } else {
+                let ps = plans(cand, &tables, &stepping, true);
+                let (StepGuard { saved, checked_poison }, done) = apply_with_guard_ref(cand, &ps, None);
+                let stepping_ids: Vec<LaneId> = who.iter().map(|&i| lane[i].unwrap()).collect();
+                cand.note_applied(&stepping_ids, &saved);
+                poisoned_n += done.poisoned;
+                saved_n += done.saved;
+                absent += done.absent;
+                if dec {
+                    cand.decode(&dec_spans);
+                } else {
+                    cand.prefill(&pf_spans);
+                }
+                if let Err(errs) = restore_checked(cand, StepGuard { saved, checked_poison }) {
+                    for err in errs {
+                        stray_writes.push(format!("step {steps}: {err}"));
+                    }
+                }
+                cand.note_restored();
+            }
+            steps += 1;
+            for (k, &i) in who.iter().enumerate() {
+                let (p0, t, _) = work[next[i]];
+                let lg = cand.logits(k);
+                if !lg.iter().all(|x| x.is_finite()) {
+                    stray_writes.push(format!("lane {i}: nonfinite logit at step {}", rec[i].steps.len()));
+                }
+                rec[i].steps.push(fnv(&lg));
+                if dec || p0 + t == w.prompts[i].len() {
+                    rec[i].tokens.push(argmax(&lg));
+                    let forced_tok = forced_tail[i][tail_idx[i]];
+                    tail_idx[i] += 1;
+                    cand.set_token(lane[i].unwrap(), p0 + t, forced_tok);
+                }
+                all_rows[i].push(lg);
+                next[i] += 1;
+            }
+        }
+        for i in 0..n {
+            if next[i] == work.len() {
+                if let Some(l) = lane[i].take() {
+                    cand.end_lane(l);
+                }
+            }
+        }
+        round += 1;
+    }
+    (
+        Report {
+            records: rec,
+            steps,
+            poisoned: poisoned_n,
+            saved: saved_n,
+            absent,
+            sabotaged: None,
+            stray_writes,
+        },
+        all_rows,
+    )
 }
 
 /// The lanes other than lane poisoned whose records differ from the reference. A sabotaged run poisons one lane's own
@@ -420,11 +599,22 @@ pub fn leaked(want: &[Record], got: &Report, poisoned: usize) -> Vec<usize> {
 
 /// The reference against the poisoned candidate: Ok(lines) when every lane matches at every step, Err(lines) naming
 /// the first difference of each lane that differs.
+/// Verify that a poisoned candidate report actually poisoned at least one slot (`poisoned > 0`) and recorded
+/// zero stray writes or nonfinite logits.
+pub fn check_report_safety(got: &Report) -> Result<(), Vec<String>> {
+    let mut bad = Vec::new();
+    if got.poisoned == 0 {
+        bad.push("zero pool slots were poisoned (vacuous poison check)".into());
+    }
+    bad.extend(got.stray_writes.iter().cloned());
+    if bad.is_empty() { Ok(()) } else { Err(bad) }
+}
+
 pub fn compare(want: &[Record], got: &Report) -> Result<Vec<String>, Vec<String>> {
     if got.records.len() != want.len() {
         return Err(vec![format!("lane count mismatch: candidate returned {} lanes, reference has {}", got.records.len(), want.len())]);
     }
-    let mut bad = got.stray_writes.clone();
+    let mut bad = check_report_safety(got).err().unwrap_or_default();
     for (i, (a, b)) in want.iter().zip(&got.records).enumerate() {
         if let Some(s) = a.steps.iter().zip(&b.steps).position(|(x, y)| x != y) { bad.push(format!("lane {i}: logits differ from step {s}")); }
         else if a.steps.len() != b.steps.len() { bad.push(format!("lane {i}: {} steps, reference {}", b.steps.len(), a.steps.len())); }
@@ -460,14 +650,14 @@ impl StepPath for Layer2<'_> {
     fn prefill(&self, spans: &[(LaneId, usize, usize)]) {
         self.run(|v| {
             let sp: Vec<Span> = spans.iter().map(|&(l, p0, t)| Span { lane: v[l].as_ref().unwrap(), p0, t }).collect();
-            let cb = self.eng.gpu.cmd(); self.eng.encode_spans(&cb, &sp, true, false); cb.commit(); cb.waitUntilCompleted();
+            let cb = self.eng.gpu.cmd(); self.eng.encode_spans(&cb, &sp, true, false); cb.commit(); crate::metal::wait_completed(&cb, "poolgate", 0).expect("poolgate GPU command failed");
         });
         self.rows.set((spans.len(), false));
     }
     fn decode(&self, spans: &[(LaneId, usize)]) {
         self.run(|v| {
             let sp: Vec<Span> = spans.iter().map(|&(l, p0)| Span { lane: v[l].as_ref().unwrap(), p0, t: 1 }).collect();
-            let cb = self.eng.gpu.cmd(); self.eng.encode_decode(&cb, &sp, true, false); cb.commit(); cb.waitUntilCompleted();
+            let cb = self.eng.gpu.cmd(); self.eng.encode_decode(&cb, &sp, true, false); cb.commit(); crate::metal::wait_completed(&cb, "poolgate", 0).expect("poolgate GPU command failed");
         });
         self.rows.set((spans.len(), true));
     }
@@ -867,7 +1057,7 @@ impl<'a> Layer3Pool<'a> {
             let cb = self.eng.gpu.cmd();
             self.eng.encode_decode(&cb, &sp, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_completed(&cb, "poolgate", 0).expect("poolgate GPU command failed");
             (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
         };
         {
@@ -1028,7 +1218,7 @@ impl StepPath for Layer3Pool<'_> {
             let cb = self.eng.gpu.cmd();
             self.eng.encode_spans(&cb, &sp, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_completed(&cb, "poolgate", 0).expect("poolgate GPU command failed");
         }
         {
             let mut v = self.lanes.borrow_mut();
@@ -1052,7 +1242,7 @@ impl StepPath for Layer3Pool<'_> {
             let cb = self.eng.gpu.cmd();
             self.eng.encode_decode(&cb, &sp, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_completed(&cb, "poolgate", 0).expect("poolgate GPU command failed");
         }
         {
             let mut v = self.lanes.borrow_mut();
@@ -1334,7 +1524,7 @@ impl StepPath for ServePoolCandidate<'_> {
             let cb = self.eng.gpu.cmd();
             self.eng.encode_spans(&cb, &sp, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_completed(&cb, "poolgate", 0).expect("poolgate GPU command failed");
         }
         {
             let mut v = self.lanes.borrow_mut();
@@ -1418,7 +1608,7 @@ impl StepPath for ServePoolCandidate<'_> {
             let cb = self.eng.gpu.cmd();
             self.eng.encode_decode(&cb, &sp, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_completed(&cb, "poolgate", 0).expect("poolgate GPU command failed");
         }
         {
             let mut v = self.lanes.borrow_mut();
@@ -2198,5 +2388,104 @@ mod tests {
         let mut cs = vec![0u8; 16];
         corrupt_start_cs_for_sabotage(&mut cs);
         assert!(cs.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn poisoned_and_compare_reject_repeatable_nonfinite_logits() {
+        struct NanCand {
+            slot_mem: RefCell<Vec<u8>>,
+        }
+        impl StepPath for NanCand {
+            fn new_lane(&self, _toks: &[u32], _cap: usize) -> LaneId { 0 }
+            fn set_token(&self, _lane: LaneId, _pos: usize, _tok: u32) {}
+            fn prefill(&self, _spans: &[(LaneId, usize, usize)]) {}
+            fn decode(&self, _spans: &[(LaneId, usize)]) {}
+            fn logits(&self, _row: usize) -> Vec<f32> { vec![f32::NAN, 1.0, -0.5] }
+            fn end_lane(&self, _lane: LaneId) {}
+        }
+        impl PoisonPool for NanCand {
+            fn slot_count(&self, _kind: BlockKind) -> usize { 1 }
+            fn lane_slots(&self, _lane: LaneId) -> Vec<(BlockKind, Slot)> {
+                vec![(BlockKind::Window, Slot::new(1).unwrap()), (BlockKind::Full, Slot::new(1).unwrap())]
+            }
+            fn slot_bytes(&self, _kind: BlockKind, _slot: Slot) -> Option<(*mut u8, usize)> {
+                let mut m = self.slot_mem.borrow_mut();
+                Some((m.as_mut_ptr(), m.len()))
+            }
+        }
+        let w = Workload { prompts: vec![vec![1, 2, 3, 4]], chunks: vec![4], decode: 1 };
+        let cand_a = NanCand { slot_mem: RefCell::new(vec![0u8; 64]) };
+        let cand_b = NanCand { slot_mem: RefCell::new(vec![0u8; 64]) };
+        let run_a = poisoned(&cand_a, &w, false);
+        let run_b = poisoned(&cand_b, &w, false);
+        // Even though run_a.records and run_b.records have identical NaN bit hashes, compare MUST fail!
+        assert_eq!(run_a.records, run_b.records);
+        let err = compare(&run_a.records, &run_b).unwrap_err();
+        assert!(err.iter().any(|l| l.contains("nonfinite logit")), "expected nonfinite rejection, got {err:?}");
+    }
+
+    #[test]
+    fn vacuous_zero_poison_run_is_rejected_by_safety_and_compare() {
+        struct OneSlotCand {
+            slot_mem: RefCell<Vec<u8>>,
+        }
+        impl StepPath for OneSlotCand {
+            fn new_lane(&self, _toks: &[u32], _cap: usize) -> LaneId { 0 }
+            fn set_token(&self, _lane: LaneId, _pos: usize, _tok: u32) {}
+            fn prefill(&self, _spans: &[(LaneId, usize, usize)]) {}
+            fn decode(&self, _spans: &[(LaneId, usize)]) {}
+            fn logits(&self, _row: usize) -> Vec<f32> { vec![0.25, 0.75, -0.5, 0.1] }
+            fn end_lane(&self, _lane: LaneId) {}
+        }
+        impl PoisonPool for OneSlotCand {
+            fn slot_count(&self, _kind: BlockKind) -> usize { 1 }
+            fn lane_slots(&self, _lane: LaneId) -> Vec<(BlockKind, Slot)> {
+                vec![(BlockKind::Window, slot_at(0)), (BlockKind::Full, slot_at(0))]
+            }
+            fn slot_bytes(&self, _kind: BlockKind, _slot: Slot) -> Option<(*mut u8, usize)> {
+                let mut m = self.slot_mem.borrow_mut();
+                Some((m.as_mut_ptr(), m.len()))
+            }
+        }
+        let w = Workload { prompts: vec![vec![1, 2, 3, 4]], chunks: vec![4], decode: 1 };
+        let cand = OneSlotCand { slot_mem: RefCell::new(vec![0u8; 64]) };
+        let want = reference(&cand, &w);
+        let got_vacuous = poisoned(&cand, &w, false);
+        assert_eq!(got_vacuous.poisoned, 0);
+        let safety_err = check_report_safety(&got_vacuous).unwrap_err();
+        assert!(safety_err.iter().any(|e| e.contains("vacuous poison check")), "got: {safety_err:?}");
+        let cmp_err = compare(&want, &got_vacuous).unwrap_err();
+        assert!(cmp_err.iter().any(|e| e.contains("vacuous poison check")), "got: {cmp_err:?}");
+
+        // Also prove skip_poison=true sabotage on a multi-slot pool triggers vacuous poison rejection:
+        struct MultiSlotCand {
+            slots: RefCell<Vec<Vec<u8>>>,
+        }
+        impl StepPath for MultiSlotCand {
+            fn new_lane(&self, _toks: &[u32], _cap: usize) -> LaneId { 0 }
+            fn set_token(&self, _lane: LaneId, _pos: usize, _tok: u32) {}
+            fn prefill(&self, _spans: &[(LaneId, usize, usize)]) {}
+            fn decode(&self, _spans: &[(LaneId, usize)]) {}
+            fn logits(&self, _row: usize) -> Vec<f32> { vec![0.25, 0.75, -0.5, 0.1] }
+            fn end_lane(&self, _lane: LaneId) {}
+        }
+        impl PoisonPool for MultiSlotCand {
+            fn slot_count(&self, _kind: BlockKind) -> usize { 4 }
+            fn lane_slots(&self, _lane: LaneId) -> Vec<(BlockKind, Slot)> {
+                vec![(BlockKind::Window, slot_at(0)), (BlockKind::Full, slot_at(0))]
+            }
+            fn slot_bytes(&self, _kind: BlockKind, slot: Slot) -> Option<(*mut u8, usize)> {
+                let mut s = self.slots.borrow_mut();
+                let v = &mut s[slot.pool_index().get() as usize];
+                Some((v.as_mut_ptr(), v.len()))
+            }
+        }
+        let mc = MultiSlotCand { slots: RefCell::new(vec![vec![0u8; 64]; 4]) };
+        let tail = vec![vec![1u32, 2, 3]];
+        let (rep_ok, _) = poisoned_teacher_forced(&mc, &w, &tail, false);
+        assert!(rep_ok.poisoned > 0 && check_report_safety(&rep_ok).is_ok());
+        let (rep_sab, _) = poisoned_teacher_forced(&mc, &w, &tail, true);
+        assert_eq!(rep_sab.poisoned, 0);
+        assert!(check_report_safety(&rep_sab).unwrap_err().iter().any(|e| e.contains("vacuous poison check")));
     }
 }

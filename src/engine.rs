@@ -139,6 +139,27 @@ impl DecodeStep<'_> {
 pub static KV8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// process-wide default for `Engine::load`: the opt-in 4-bit WHT + Lloyd-Max K/V cache (`--kv4`; fleet default remains `--kv8` until full replay sweep)
 pub static KV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// process-wide default for `Engine::load`: lossless and fully deterministic mode (`--exact`),
+/// using the pre-v2.0.2 deterministic prefill path instead of tensor-core prefill attention.
+pub static EXACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test helper: sets [`EXACT`] for the engines loaded while it lives and puts the previous value back on drop.
+#[cfg(test)]
+pub struct ExactScope(bool);
+
+#[cfg(test)]
+impl ExactScope {
+    pub fn set(exact: bool) -> Self {
+        Self(EXACT.swap(exact, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ExactScope {
+    fn drop(&mut self) {
+        EXACT.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 /// process-wide override for `Engine::load`: force non-MPP Metal 3 simdgroup kernels (`--no-mpp` / `INKY_DISABLE_MPP=1`)
 pub static DISABLE_MPP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Number of initial sink tokens always retained when `--full-attn-budget` pruning is active.
@@ -1674,6 +1695,7 @@ pub struct Engine {
     dstart: Cell<u32>,
     pub kv8: bool,
     pub kv4: bool,
+    pub exact: bool,
     kvb: usize,
     kv_row_bytes: usize,
     k_dc_rot_off: u32,
@@ -3262,6 +3284,60 @@ impl Engine {
     pub fn model_fingerprint(&self) -> u64 {
         self.g.fingerprint_u64()
     }
+
+    /// Whether Metal 4 MPP kernels will be compiled for `(no_mpp_flag, tuning_use_mpp)` under the active env.
+    pub fn effective_use_mpp_for_tuning(no_mpp_flag: bool, tuning_use_mpp: bool) -> bool {
+        let disable_mpp = no_mpp_flag
+            || std::env::var("INKY_DISABLE_MPP").is_ok_and(|v| !v.is_empty() && v != "0")
+            || std::env::var_os("INK_NO_TENSOR").is_some()
+            || !tuning_use_mpp;
+        !disable_mpp
+    }
+
+    /// Whether Metal 4 MPP kernels will be compiled on this machine for `no_mpp_flag`.
+    pub fn effective_use_mpp(no_mpp_flag: bool) -> bool {
+        let (chip, mem) = crate::tuning::this_machine();
+        let tuning = crate::tuning::select(&chip, mem);
+        Self::effective_use_mpp_for_tuning(no_mpp_flag, tuning.use_mpp)
+    }
+
+    /// Resolve effective `hgemm` precision from `(use_mpp, no_hgemm_env, layout_ok)`, including the
+    /// `model.rs` accumulator-layout fallback (`layout_ok == false` -> `hgemm = false`).
+    #[inline]
+    pub const fn resolve_effective_hgemm(use_mpp: bool, no_hgemm_env: bool, layout_ok: bool) -> bool {
+        use_mpp && !no_hgemm_env && layout_ok
+    }
+
+    /// Pure classifier mapping post-init `(use_mpp, hgemm, kv8, exact, no_tc_attn)` to [`PrefillArithMode`].
+    #[inline]
+    pub const fn prefill_arith_mode_from_parts(
+        use_mpp: bool,
+        hgemm: bool,
+        kv8: bool,
+        exact: bool,
+        no_tc_attn: bool,
+    ) -> crate::blocks::PrefillArithMode {
+        let eff_hgemm = use_mpp && hgemm;
+        let tc_attn = eff_hgemm && !kv8 && !exact && !no_tc_attn;
+        crate::blocks::PrefillArithMode::from_effective_engine(use_mpp, eff_hgemm, tc_attn)
+    }
+
+    /// Effective prefill backend, GEMM precision, and attention arithmetic active on this `Engine`
+    /// (evaluated after `into_engine_mode` and any `layout_ok()` fallback).
+    pub fn prefill_arith_mode(&self) -> crate::blocks::PrefillArithMode {
+        Self::prefill_arith_mode_from_parts(
+            self.use_mpp,
+            self.hgemm,
+            self.kv8,
+            self.exact,
+            std::env::var_os("INK_NO_TC_ATTN").is_some(),
+        )
+    }
+
+    /// Persisted spill/cartridge model fingerprint combining the GGUF fingerprint with the active [`PrefillArithMode`].
+    pub fn persisted_model_fingerprint(&self) -> u64 {
+        self.prefill_arith_mode().persisted_model_fingerprint(self.model_fingerprint())
+    }
     /// Minimum `(window_slots, full_slots)` required for `serve` to hold one full request at
     /// `max_ctx` without degrading below `--ctx` or failing sliding-window rollover.
     pub fn serve_pool_floor_counts(chunk: usize, max_ctx: usize) -> (usize, usize) {
@@ -3632,6 +3708,7 @@ impl Engine {
             no_grp_moe: self.no_grp_moe.get(),
             split_attn: self.hgemm
                 && !self.kv8
+                && !self.exact
                 && split_attn_env(|name| std::env::var_os(name).is_some()),
             env_override: arith_env_override(|name| std::env::var_os(name).is_some()),
         }
@@ -3639,10 +3716,10 @@ impl Engine {
     /// Exclusive upper bound on decode position `pos` where a decode step writes the exact same K/V
     /// and convolution bits as a prefill row (`0` = never, `usize::MAX` = all positions).
     ///
-    /// With v2.0.0 defaults (`--kv4 --sparse-topk 128 --sparse-anchors 16 --sparse-min-ctx 65536`)
-    /// on M5 tensor kernels, this returns `65_536`: positions `0..65_536` run dense exact decode
-    /// (`sparse_plan_at(pos).passthrough == true`) and match prefill bit-for-bit, while positions
-    /// `>= 65_536` run approximate sparse attention (`k_attn_sparse_dec`) and stay private.
+    /// In the default mode this returns `0`: since v2.0.2 prefill attention runs on the tensor cores and decode
+    /// attention on the simdgroup kernels (`ArithKnobs::split_attn`), so decode never writes prefill's bits. With
+    /// `--exact` (16-bit cache, prefill attention on the decode kernels, no sparse retrieval) it returns
+    /// `usize::MAX`: every decode position matches prefill bit for bit, which `inky crosspath --exact` gates.
     pub fn decode_kv_exact_ceiling(&self) -> usize {
         self.arith_knobs().decode_exact_ceiling().unwrap_or(usize::MAX)
     }
@@ -7682,8 +7759,8 @@ impl Engine {
         let tt = t as u32;
         let es = E as u32;
         let hatt = self.hgemm; // fp16 path: k_attn_h, half q / gate, router on the fp16 FFN input
-        // prefill attention runs on the tensor cores
-        let tc_attn = hatt && !self.kv8 && std::env::var_os("INK_NO_TC_ATTN").is_none();
+        // Default prefill attention runs on the tensor cores; --exact uses the pre-v2.0.2 deterministic prefill path.
+        let tc_attn = hatt && !self.kv8 && !self.exact && std::env::var_os("INK_NO_TC_ATTN").is_none();
         // decode uses the tensor-core kernels only when INK_TC_ATTN_DEC is set: at 32 and 64 lanes they run about a
         // third as fast as the simdgroup kernels on an M5 Max
         let tc_dec = tc_attn && std::env::var_os("INK_TC_ATTN_DEC").is_some();
@@ -11004,7 +11081,8 @@ impl ArithKnobs {
         env_override: false,
     };
 
-    /// The KV4 configuration `inky crosspath --kv4` runs with in CI (`tests/ci.sh`, M5 tensor path).
+    /// The KV4 configuration with prefill attention moved off the tensor cores (`INK_NO_TC_ATTN=1 --kv4`), a dev setup
+    /// no user can reach; no CI gate runs it since v2.0.3, when the strict gates became `--exact`-only.
     pub const CROSSPATH_KV4: ArithKnobs = ArithKnobs {
         kv4: true,
         ..Self::CROSSPATH

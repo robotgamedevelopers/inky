@@ -89,7 +89,8 @@ fn fleet_serve_records_only_when_opted_in_and_fails_on_chmod_error() {
     assert!(args_default.iter().any(|a| a == "--kv-stitch"), "default invocation must pass --kv-stitch: {args_default:?}");
     assert!(!sandbox.0.join("logs").exists(), "default must not create <repo>/logs");
 
-    // 2b. INKY_KV4=0 (or INKY_EXACT=1) switches to exact FP16 serving cleanly.
+    // 2b. INKY_KV4=0 alone (the old 16-bit cache with tensor-core prefill, a third mode) is refused with a pointer to
+    //     INKY_EXACT=1, as is INKY_KV_MODE=fp16; INKY_EXACT=1 (with or without INKY_KV4=0) serves --exact.
     let out_fp16 = Command::new("bash")
         .arg(&script)
         .env_clear()
@@ -102,13 +103,45 @@ fn fleet_serve_records_only_when_opted_in_and_fails_on_chmod_error() {
         .env("INKY_KV4", "0")
         .output()
         .expect("run INKY_KV4=0");
-    assert!(out_fp16.status.success(), "stderr: {}", String::from_utf8_lossy(&out_fp16.stderr));
-    let args_fp16: Vec<String> = String::from_utf8_lossy(&out_fp16.stdout)
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    assert!(args_fp16.iter().any(|a| a == "--fp16"), "INKY_KV4=0 must pass --fp16: {args_fp16:?}");
-    assert!(!args_fp16.iter().any(|a| a == "--kv4" || a == "--kv8"), "INKY_KV4=0 must omit --kv4/--kv8: {args_fp16:?}");
+    assert_eq!(out_fp16.status.code(), Some(2), "INKY_KV4=0 alone must be refused");
+    assert!(out_fp16.stdout.is_empty(), "inky must not be exec'd for INKY_KV4=0 alone");
+    assert!(
+        String::from_utf8_lossy(&out_fp16.stderr).contains("set INKY_EXACT=1"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out_fp16.stderr)
+    );
+    let out_mode_fp16 = Command::new("bash")
+        .arg(&script)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &sandbox.0)
+        .env("INKY_BIN", &fake_inky)
+        .env("INKY_MODEL", "/fake/model.gguf")
+        .env("INKY_BIND", "127.0.0.1:18096")
+        .env("INKY_SERVE_KEY", "unit-test-secret")
+        .env("INKY_KV_MODE", "fp16")
+        .output()
+        .expect("run INKY_KV_MODE=fp16");
+    assert_eq!(out_mode_fp16.status.code(), Some(2), "INKY_KV_MODE=fp16 alone must be refused");
+    assert!(String::from_utf8_lossy(&out_mode_fp16.stderr).contains("set INKY_EXACT=1"));
+    let out_exact_kv4_off = Command::new("bash")
+        .arg(&script)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &sandbox.0)
+        .env("INKY_BIN", &fake_inky)
+        .env("INKY_MODEL", "/fake/model.gguf")
+        .env("INKY_BIND", "127.0.0.1:18096")
+        .env("INKY_SERVE_KEY", "unit-test-secret")
+        .env("INKY_EXACT", "1")
+        .env("INKY_KV4", "0")
+        .output()
+        .expect("run INKY_EXACT=1 INKY_KV4=0");
+    assert!(out_exact_kv4_off.status.success(), "stderr: {}", String::from_utf8_lossy(&out_exact_kv4_off.stderr));
+    let args_exact_kv4_off: Vec<String> =
+        String::from_utf8_lossy(&out_exact_kv4_off.stdout).lines().map(str::to_owned).collect();
+    assert!(args_exact_kv4_off.iter().any(|a| a == "--exact"), "{args_exact_kv4_off:?}");
+    assert!(!args_exact_kv4_off.iter().any(|a| a == "--fp16" || a == "--kv4"), "{args_exact_kv4_off:?}");
 
     let out_exact = Command::new("bash")
         .arg(&script)

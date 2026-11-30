@@ -8,6 +8,11 @@
 #[allow(non_camel_case_types, dead_code)]
 pub mod libc {
     pub type c_int = i32;
+
+    #[cfg(target_os = "macos")]
+    pub const O_NONBLOCK: c_int = 0x0004;
+    #[cfg(target_os = "linux")]
+    pub const O_NONBLOCK: c_int = 0x0800;
     pub type uid_t = u32;
 
     #[cfg(target_os = "macos")]

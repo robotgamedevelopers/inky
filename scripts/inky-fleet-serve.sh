@@ -14,10 +14,11 @@
 #   INKY_QUEUE           Bounded admission queue depth (default: 128, matching docs/LANE-SWEEP.md)
 #   INKY_EFFORT          Default reasoning effort (default: low)
 #   INKY_MAX_TOKENS      Default reply token budget (default: 16384)
-#   INKY_EXACT           Set to 1 to pass --exact (disables --kv4, --sparse-topk, and --kv-stitch; default: 0)
-#   INKY_KV4             4-bit WHT + Lloyd-Max KV cache: set to 1 to pass --kv4 (fleet default: 1); set to 0 for FP16
+#   INKY_EXACT           Set to 1 to pass --exact (lossless and fully deterministic; disables --kv4, --sparse-topk, and --kv-stitch; default: 0)
+#   INKY_KV4             4-bit WHT + Lloyd-Max KV cache: 1 passes --kv4 (fleet default: 1). 0 is refused outside
+#                        INKY_EXACT=1: the 16-bit cache is --exact's (use INKY_EXACT=1)
 #   INKY_KV8             Set to 1 to pass --kv8 (8-bit KV cache; default: 0)
-#   INKY_KV_MODE         Optional explicit KV mode override: fp16 | kv8 | kv4
+#   INKY_KV_MODE         Optional explicit KV mode override: kv8 | kv4 (fp16 is refused outside INKY_EXACT=1; use INKY_EXACT=1)
 #   INKY_SPARSE_TOPK     Dynamic WHT-2bit-sketch Top-K blocks (default: 128; set to 0 for --no-sparse-topk)
 #   INKY_SPARSE_ANCHORS  Pinned prefix Full blocks with --sparse-topk (default: 16)
 #   INKY_SPARSE_MIN_CTX  Minimum sequence length before --sparse-topk activates (default: 65536)
@@ -99,6 +100,8 @@ case "$INKY_KV_STITCH" in
         ;;
 esac
 
+# inky has two modes: the default, and --exact. The 16-bit cache without --exact (the old --fp16) was a third.
+FP16_REMOVED="[fleet-serve] the 16-bit K/V cache is --exact's: set INKY_EXACT=1 (INKY_KV4=0 and INKY_KV_MODE=fp16 alone are no longer accepted)"
 MODE_ARGS=()
 if [[ "$INKY_EXACT" == "1" ]]; then
     if [[ ("${INKY_KV4_WAS_SET:-}" == "1" && "$INKY_KV4" != "0") \
@@ -114,11 +117,8 @@ else
     if [[ -n "${INKY_KV_MODE:-}" ]]; then
         case "$INKY_KV_MODE" in
             fp16)
-                if [[ ("${INKY_KV4_WAS_SET:-}" == "1" && "$INKY_KV4" != "0") || ("${INKY_KV8_WAS_SET:-}" == "1" && "$INKY_KV8" != "0") ]]; then
-                    printf '%s\n' "[fleet-serve] INKY_KV_MODE=fp16 conflicts with INKY_KV8=${INKY_KV8} / INKY_KV4=${INKY_KV4}" >&2
-                    exit 2
-                fi
-                MODE_ARGS+=(--fp16)
+                printf '%s\n' "$FP16_REMOVED" >&2
+                exit 2
                 ;;
             kv8)
                 if [[ ("${INKY_KV4_WAS_SET:-}" == "1" && "$INKY_KV4" != "0") || ("${INKY_KV8_WAS_SET:-}" == "1" && "$INKY_KV8" != "1") ]]; then
@@ -135,7 +135,7 @@ else
                 MODE_ARGS+=(--kv4)
                 ;;
             *)
-                printf '%s\n' "[fleet-serve] INKY_KV_MODE must be fp16, kv8, or kv4 (got ${INKY_KV_MODE})" >&2
+                printf '%s\n' "[fleet-serve] INKY_KV_MODE must be kv8 or kv4 (got ${INKY_KV_MODE})" >&2
                 exit 2
                 ;;
         esac
@@ -149,7 +149,8 @@ else
         elif [[ "$INKY_KV4" == "1" ]]; then
             MODE_ARGS+=(--kv4)
         else
-            MODE_ARGS+=(--fp16)
+            printf '%s\n' "$FP16_REMOVED" >&2
+            exit 2
         fi
     fi
 

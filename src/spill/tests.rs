@@ -64,6 +64,28 @@ fn fresh_checkpoint_keys_skip_existing_blocks_after_restart() {
 }
 
 #[test]
+fn blocks_from_before_the_v2_0_3_format_are_refused_on_reopen() {
+    // v2.0.3 changed --exact's prefill arithmetic, so a block written by v2.0.2 (format 2) must never be restored.
+    assert_eq!(SPILL_FORMAT_VERSION, 3);
+    let scratch = ScratchTestDir::new("old-format");
+    let mut first = SpillStore::open(scratch.path(), 1 << 20).unwrap();
+    let old = first.fresh_key(SpillBlockKind::Full);
+    first.write_block(old, 1, b"v2.0.2 KV", None, &HashSet::new()).unwrap();
+    let current = first.fresh_key(SpillBlockKind::Full);
+    first.write_block(current, 1, b"v2.0.3 KV", None, &HashSet::new()).unwrap();
+    let old_path = first.block_path(old);
+    drop(first);
+    let mut raw = fs::read(&old_path).unwrap();
+    raw[8..12].copy_from_slice(&2u32.to_le_bytes());
+    fs::write(&old_path, &raw).unwrap();
+
+    let mut next = SpillStore::open(scratch.path(), 1 << 20).unwrap();
+    assert_eq!(next.read_block(old, None), ReadOutcome::Miss(MissReason::UnsupportedVersion));
+    assert!(!old_path.exists(), "a block in an older format must be removed, not kept for a later restore");
+    assert!(matches!(next.read_block(current, None), ReadOutcome::Hit(b) if b.kv_bytes == b"v2.0.3 KV"));
+}
+
+#[test]
 fn dropping_the_store_releases_ownership_even_with_a_duplicate_fd() {
     let scratch = ScratchTestDir::new("directory-lock-lifetime");
     let owner = SpillStore::open(scratch.path(), 1024).unwrap();
@@ -1584,4 +1606,180 @@ fn stale_spill_rotation_retains_exclusive_lock_across_rename_and_refuses_active_
         assert!(!scratch.path().join("spill-swap.stale-1700333000").exists());
         assert_eq!(fs::read(dir.join("bystander.txt")).unwrap(), b"do-not-rename-me");
     }
+}
+
+#[test]
+fn spill_enforces_effective_backend_precision_and_layout_fallback_compatibility() {
+    use crate::blocks::{KvMode, PrefillArithMode};
+    use crate::engine::Engine;
+    let scratch = ScratchTestDir::new("spill-effective-backend-arith");
+    let budget = 64 * 1024 * 1024;
+
+    // Verify `Engine` classifier binds `(use_mpp, hgemm, layout_ok, exact)` into distinct modes,
+    // including the `engine/model.rs` `layout_ok == false` fallback (`MppTensorF32Simd`).
+    let m_tc = Engine::prefill_arith_mode_from_parts(
+        true,
+        Engine::resolve_effective_hgemm(true, false, true),
+        false,
+        false,
+        false,
+    );
+    let m_exact_mpp = Engine::prefill_arith_mode_from_parts(
+        true,
+        Engine::resolve_effective_hgemm(true, false, true),
+        false,
+        true,
+        false,
+    );
+    let m_layout_fallback = Engine::prefill_arith_mode_from_parts(
+        true,
+        Engine::resolve_effective_hgemm(true, false, false),
+        false,
+        true,
+        false,
+    );
+    let m_no_hgemm_tc_req = Engine::prefill_arith_mode_from_parts(
+        true,
+        Engine::resolve_effective_hgemm(true, true, true),
+        false,
+        false,
+        false,
+    );
+    let m_non_mpp = Engine::prefill_arith_mode_from_parts(
+        false,
+        Engine::resolve_effective_hgemm(false, false, true),
+        false,
+        true,
+        false,
+    );
+    assert_eq!(m_tc, PrefillArithMode::MppHalfTensorCore);
+    assert_eq!(m_exact_mpp, PrefillArithMode::MppHalfSimd);
+    assert_eq!(m_layout_fallback, PrefillArithMode::MppTensorF32Simd);
+    assert_eq!(m_no_hgemm_tc_req, PrefillArithMode::MppTensorF32Simd);
+    assert_eq!(m_non_mpp, PrefillArithMode::Metal3SimdF32);
+
+    // Exhaustively test every ordered pair `(mode_a, mode_b)` across all 4 backend/precision modes:
+    // - Same-backend reopen (`mode_a -> mode_a`) restores the spilled block intact.
+    // - Cross-backend reopen (`mode_a -> mode_b` for `mode_a != mode_b`, covering both reopen directions)
+    //   fails closed with `ModeMismatch` and rotates cleanly via `verify_or_rotate_prefill_arith_at`.
+    let mut seq = 0u64;
+    for (i, &mode_a) in PrefillArithMode::ALL.iter().enumerate() {
+        for (j, &mode_b) in PrefillArithMode::ALL.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            seq += 1;
+            let dir = scratch.path().join(format!("pair-{i}-to-{j}"));
+            let k = SpillKey::full(100 + seq);
+            let payload = deterministic_kv(k, 4096);
+            {
+                let mut s = SpillStore::open_with_mode(&dir, budget, KvMode::Fp16).unwrap();
+                s.verify_or_stamp_prefill_arith(mode_a).unwrap();
+                s.write_block(k, 1, &payload, None, &HashSet::new()).unwrap();
+            }
+            // Same-backend reopen restores `k` intact:
+            {
+                let mut s_same = SpillStore::open_with_mode(&dir, budget, KvMode::Fp16).unwrap();
+                s_same.verify_or_stamp_prefill_arith(mode_a).unwrap();
+                assert!(s_same.contains(k), "same-backend reopen failed for {mode_a:?}");
+                assert!(matches!(s_same.read_block(k, None), ReadOutcome::Hit(b) if b.kv_bytes == payload));
+            }
+            // Cross-backend reopen refuses and rotates:
+            {
+                let mut s_cross = SpillStore::open_with_mode(&dir, budget, KvMode::Fp16).unwrap();
+                assert!(
+                    matches!(
+                        s_cross.verify_or_stamp_prefill_arith(mode_b),
+                        Err(SpillError::ModeMismatch { .. })
+                    ),
+                    "expected ModeMismatch reopening {mode_a:?} as {mode_b:?}"
+                );
+                let (mut fresh, rot) = s_cross
+                    .verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, mode_b, 1_700_400_000 + seq)
+                    .unwrap();
+                let rot = rot.unwrap_or_else(|| panic!("{mode_a:?} -> {mode_b:?} must rotate stale spill dir"));
+                assert!(rot.moved_to.exists());
+                assert!(!fresh.contains(k));
+                assert_eq!(fresh.entry_count(), 0);
+                // Subsequent write & same-backend reopen under `mode_b` succeeds:
+                let k_b = SpillKey::full(200 + seq);
+                let payload_b = deterministic_kv(k_b, 4096);
+                fresh.write_block(k_b, 1, &payload_b, None, &HashSet::new()).unwrap();
+                drop(fresh);
+                let mut s_b_same = SpillStore::open_with_mode(&dir, budget, KvMode::Fp16).unwrap();
+                s_b_same.verify_or_stamp_prefill_arith(mode_b).unwrap();
+                assert!(matches!(s_b_same.read_block(k_b, None), ReadOutcome::Hit(b) if b.kv_bytes == payload_b));
+            }
+        }
+    }
+
+    // Legacy untagged FP16 directory (has surviving `.blk` without `prefill.arith`) -> every backend refuses & rotates!
+    for (idx, &mode) in PrefillArithMode::ALL.iter().enumerate() {
+        let dir_legacy = scratch.path().join(format!("fp16-legacy-untagged-{idx}"));
+        let k_leg = SpillKey::full(500 + idx as u64);
+        {
+            let mut s = SpillStore::open_with_mode(&dir_legacy, budget, KvMode::Fp16).unwrap();
+            s.write_block(k_leg, 1, &deterministic_kv(k_leg, 4096), None, &HashSet::new()).unwrap();
+            assert!(!dir_legacy.join(SPILL_ARITH_MARKER_FILENAME).exists());
+        }
+        {
+            let mut s_reopen = SpillStore::open_with_mode(&dir_legacy, budget, KvMode::Fp16).unwrap();
+            assert!(matches!(
+                s_reopen.verify_or_stamp_prefill_arith(mode),
+                Err(SpillError::ModeMismatch { .. })
+            ));
+            let (fresh, rot) = s_reopen
+                .verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, mode, 1_700_401_000 + idx as u64)
+                .unwrap();
+            let rot = rot.expect("legacy untagged FP16 dir must rotate on reopen");
+            assert!(rot.old_mode_desc.contains("untagged-legacy-prefill"), "got: {}", rot.old_mode_desc);
+            assert!(!fresh.contains(k_leg));
+        }
+    }
+}
+
+#[test]
+fn oversized_prefill_marker_rotates_with_fixed_reason() {
+    use crate::blocks::{KvMode, PrefillArithMode};
+
+    let scratch = ScratchTestDir::new("oversized-prefill-marker");
+    let dir = scratch.path().join("fp16");
+    let store = SpillStore::open_with_mode(&dir, 1 << 20, KvMode::Fp16).unwrap();
+    let marker = [b'x'; 257];
+    fs::write(dir.join(SPILL_ARITH_MARKER_FILENAME), marker).unwrap();
+
+    let arith = PrefillArithMode::MppHalfSimd;
+    let (_fresh, rotation) = store.verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, arith, 123).unwrap();
+    let rotation = rotation.unwrap();
+    assert_eq!(rotation.old_mode_desc, "kvb=2 (fp16), invalid-prefill-arith");
+    assert_eq!(fs::read(rotation.moved_to.join(SPILL_ARITH_MARKER_FILENAME)).unwrap(), marker);
+    assert_eq!(fs::read_to_string(dir.join(SPILL_ARITH_MARKER_FILENAME)).unwrap().trim(), arith.spill_marker_line());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn rejected_prefill_marker_is_never_read_for_its_description() {
+    use crate::blocks::{KvMode, PrefillArithMode};
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::symlink;
+
+    let scratch = ScratchTestDir::new("nonregular-prefill-marker");
+    let dir = scratch.path().join("fp16");
+    let store = SpillStore::open_with_mode(&dir, 1 << 20, KvMode::Fp16).unwrap();
+
+    // Darwin's /dev/fd duplicates the pipe reader. A diagnostic reopen consumes
+    // these bytes and immediately reaches EOF, so the check needs no timeout.
+    let (mut reader, mut writer) = io::pipe().unwrap();
+    writer.write_all(b"still unread").unwrap();
+    drop(writer);
+    symlink(format!("/dev/fd/{}", reader.as_raw_fd()), dir.join(SPILL_ARITH_MARKER_FILENAME)).unwrap();
+
+    let (_, rotation) = store
+        .verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, PrefillArithMode::MppHalfTensorCore, 123)
+        .unwrap();
+    let mut remaining = Vec::new();
+    reader.read_to_end(&mut remaining).unwrap();
+    assert_eq!(remaining, b"still unread");
+    assert_eq!(rotation.unwrap().old_mode_desc, "kvb=2 (fp16), invalid-prefill-arith");
 }

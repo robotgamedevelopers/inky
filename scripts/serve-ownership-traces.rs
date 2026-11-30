@@ -11,6 +11,11 @@ pub mod libc {
     pub type c_int = i32;
 
     #[cfg(target_os = "macos")]
+    pub const O_NONBLOCK: c_int = 0x0004;
+    #[cfg(target_os = "linux")]
+    pub const O_NONBLOCK: c_int = 0x0800;
+
+    #[cfg(target_os = "macos")]
     pub const O_DIRECTORY: c_int = 0x0010_0000;
     #[cfg(target_os = "macos")]
     pub const O_NOFOLLOW: c_int = 0x0000_0100;

@@ -3,7 +3,7 @@
 //! `INKY_DISABLE_MPP=1`, matching the `tunings/m3-ultra-*.tuning` execution profile) against the
 //! default MPP tensor path and golden references on Apple Silicon Metal hardware:
 //! 1. Reference logit & argmax parity (`inky check` with `INK_PF=16 INK_DEC=1` under `INKY_DISABLE_MPP=1` and `--no-mpp`).
-//! 2. Batched decode (`inky dbatch --no-mpp`) and grouped shared-KV (`inky sharedkv --no-mpp`) parity.
+//! 2. Batched decode (`inky dbatch --exact --no-mpp`) and grouped shared-KV (`inky sharedkv --exact --no-mpp`) parity.
 //! 3. Live HTTP `inky serve --no-mpp` greedy generation + prefix-cache continuation parity vs MPP `inky serve`.
 //! 4. Micro-benchmark throughput comparison (`inky bench --no-mpp` vs MPP `inky bench`).
 
@@ -255,14 +255,14 @@ fn m5_non_tensor_no_mpp_matches_mpp_logits_batches_and_serve() {
     // 2. Non-MPP batched decode invariance (`dbatch`) and grouped shared-KV invariance (`sharedkv`).
     let (dbatch_out, _) = run_cli(
         &bin,
-        &["dbatch", "--no-mpp", "-m", model_s, "--ref", long_s],
+        &["dbatch", "--exact", "--no-mpp", "-m", model_s, "--ref", long_s],
         &[("INK_PF", "128"), ("INK_DECODE", "8"), ("INK_LANES", "1,4")],
     );
     println!("[dbatch --no-mpp]\n{}", dbatch_out.trim());
 
     let (sharedkv_out, _) = run_cli(
         &bin,
-        &["sharedkv", "--no-mpp", "-m", model_s, "--ref", long_s],
+        &["sharedkv", "--exact", "--no-mpp", "-m", model_s, "--ref", long_s],
         &[("INK_PREFIX", "256"), ("INK_DECODE", "4"), ("INK_LANES", "8")],
     );
     println!("[sharedkv --no-mpp]\n{}", sharedkv_out.trim());

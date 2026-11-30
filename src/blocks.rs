@@ -590,6 +590,86 @@ pub fn select_sparse_topk_wide_tournament_cpu(
     out
 }
 
+/// Effective prefill backend, GEMM precision, and attention arithmetic family that produced
+/// cached or persisted K/V and recurrent `cs` state (evaluated after `Engine` initialization,
+/// including any `layout_ok()` `hgemm` fallback).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PrefillArithMode {
+    /// Metal 3 non-MPP simdgroup kernels (`!use_mpp`): FP32 GEMMs and simdgroup prefill attention.
+    Metal3SimdF32,
+    /// Metal 4 MPP tensor FP32/BF16 GEMMs (`use_mpp && !hgemm`, e.g. `INK_NO_HGEMM` or `layout_ok()` fallback)
+    /// with simdgroup prefill attention.
+    MppTensorF32Simd,
+    /// Metal 4 MPP half-precision GEMMs (`use_mpp && hgemm`) with deterministic simdgroup prefill attention
+    /// (`--exact`, `--kv8`, or `INK_NO_TC_ATTN`).
+    MppHalfSimd,
+    /// Metal 4 MPP half-precision GEMMs (`use_mpp && hgemm`) with Apple M5 tensor-core prefill attention.
+    MppHalfTensorCore,
+}
+
+impl PrefillArithMode {
+    pub const ALL: [Self; 4] = [
+        Self::Metal3SimdF32,
+        Self::MppTensorF32Simd,
+        Self::MppHalfSimd,
+        Self::MppHalfTensorCore,
+    ];
+
+    /// Classify the effective engine prefill arithmetic from post-init `(use_mpp, hgemm, tc_attn)`.
+    #[inline]
+    pub const fn from_effective_engine(use_mpp: bool, hgemm: bool, tc_attn: bool) -> Self {
+        if !use_mpp {
+            Self::Metal3SimdF32
+        } else if !hgemm {
+            Self::MppTensorF32Simd
+        } else if tc_attn {
+            Self::MppHalfTensorCore
+        } else {
+            Self::MppHalfSimd
+        }
+    }
+
+    /// Non-zero 64-bit domain tag mixed into persisted spill/cartridge model fingerprints so:
+    /// (a) distinct `(use_mpp, hgemm, tc_attn)` backends/precisions never alias, and
+    /// (b) legacy untagged pre-v2.0.3 state (tag `0`) never matches any mode.
+    #[inline]
+    pub const fn fingerprint_tag(self) -> u64 {
+        match self {
+            Self::Metal3SimdF32 => 0x494E_4B59_4D33_4633,      // "INKYM3F3"
+            Self::MppTensorF32Simd => 0x494E_4B59_4D34_4633,   // "INKYM4F3"
+            Self::MppHalfSimd => 0x494E_4B59_4853_5632,        // "INKYHSV2" (distinct from v1 0x494E4B59534D3233)
+            Self::MppHalfTensorCore => 0x494E_4B59_4854_5632,  // "INKYHTV2" (distinct from v1 0x494E4B5954433233)
+        }
+    }
+
+    /// Canonical one-line marker written into `<spill-dir>/prefill.arith`.
+    #[inline]
+    pub const fn spill_marker_line(self) -> &'static str {
+        match self {
+            Self::Metal3SimdF32 => "prefill-arith-v2 metal3-simd-f32",
+            Self::MppTensorF32Simd => "prefill-arith-v2 mpp-f32-simd-attn",
+            Self::MppHalfSimd => "prefill-arith-v2 mpp-f16-simd-attn",
+            Self::MppHalfTensorCore => "prefill-arith-v2 m5-mpp-f16-tc-attn",
+        }
+    }
+
+    #[inline]
+    pub fn from_spill_marker_line(line: &str) -> Option<Self> {
+        match line.trim() {
+            "prefill-arith-v2 metal3-simd-f32" => Some(Self::Metal3SimdF32),
+            "prefill-arith-v2 mpp-f32-simd-attn" => Some(Self::MppTensorF32Simd),
+            "prefill-arith-v2 mpp-f16-simd-attn" => Some(Self::MppHalfSimd),
+            "prefill-arith-v2 m5-mpp-f16-tc-attn" => Some(Self::MppHalfTensorCore),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn persisted_model_fingerprint(self, raw_gguf_fp: u64) -> u64 {
+        raw_gguf_fp ^ self.fingerprint_tag()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum KvMode {
     /// Exact FP16 (`256` bytes per 128-dim row, `kvb = 2`).

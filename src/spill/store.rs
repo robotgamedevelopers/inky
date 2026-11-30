@@ -728,6 +728,140 @@ impl SpillStore {
         self.write_kv4_marker_atomic(stamped.as_bytes())
     }
 
+
+    fn write_arith_marker_atomic(&self, content: &[u8]) -> Result<(), SpillError> {
+        let final_path = self.dir.join(SPILL_ARITH_MARKER_FILENAME);
+        let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self.dir.join(format!("{SPILL_ARITH_MARKER_TMP_PREFIX}{}.{nonce}", std::process::id()));
+        let res = (|| -> io::Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(content)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &final_path)?;
+            fsync_dir(&self.dir)?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(SpillError::Io(e));
+        }
+        Ok(())
+    }
+
+    /// Verify that an existing spill directory's `prefill.arith` stamp matches `arith`,
+    /// or atomically stamp `arith.spill_marker_line()` when the directory is freshly created and empty.
+    /// Fails closed with [`SpillError::ModeMismatch`] if `prefill.arith` records a different arithmetic
+    /// family OR if pre-existing `.blk` / `spill.idx` files lack an arithmetic stamp (legacy untagged state).
+    pub fn verify_or_stamp_prefill_arith(&mut self, arith: crate::blocks::PrefillArithMode) -> Result<(), SpillError> {
+        match self.prefill_arith_mismatch(arith)? {
+            None => Ok(()),
+            Some(_) => Err(SpillError::ModeMismatch { expected: self.kvb, found: self.kvb }),
+        }
+    }
+
+    /// Stamp a fresh store or return a trusted description of the incompatible arithmetic.
+    fn prefill_arith_mismatch(&self, arith: crate::blocks::PrefillArithMode) -> Result<Option<&'static str>, SpillError> {
+        use std::io::Read;
+
+        const LIMIT: u64 = 256;
+        const INVALID: &str = "invalid-prefill-arith";
+        let marker = self.dir.join(SPILL_ARITH_MARKER_FILENAME);
+        match fs::symlink_metadata(&marker) {
+            Ok(meta) if !meta.is_file() || meta.len() > LIMIT => return Ok(Some(INVALID)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !self.entries.is_empty() || fs::symlink_metadata(self.dir.join(SPILL_INDEX_FILENAME)).is_ok() {
+                    return Ok(Some("untagged-legacy-prefill"));
+                }
+                let stamped = format!("{}\n", arith.spill_marker_line());
+                self.write_arith_marker_atomic(stamped.as_bytes())?;
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = opts.open(marker)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > LIMIT {
+            return Ok(Some(INVALID));
+        }
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        file.take(LIMIT + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > LIMIT {
+            return Ok(Some(INVALID));
+        }
+        let found = std::str::from_utf8(&buf).ok()
+            .and_then(crate::blocks::PrefillArithMode::from_spill_marker_line);
+        Ok(match found {
+            Some(mode) if mode == arith => None,
+            Some(mode) => Some(mode.spill_marker_line()),
+            None => Some(INVALID),
+        })
+    }
+
+    /// Verify or stamp `arith` on an opened [`SpillStore`], or on [`SpillError::ModeMismatch`]
+    /// rotate the incompatible/legacy directory aside intact while retaining the exclusive directory lock
+    /// across `fs::rename` and open a fresh stamped store at `self.dir`.
+    pub fn verify_or_rotate_prefill_arith(
+        self,
+        mode: crate::blocks::KvMode,
+        kv4_digest: Option<[u8; 32]>,
+        arith: crate::blocks::PrefillArithMode,
+    ) -> Result<(Self, Option<StaleSpillRotation>), SpillError> {
+        let unix_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.verify_or_rotate_prefill_arith_at(mode, kv4_digest, arith, unix_ts)
+    }
+
+    pub fn verify_or_rotate_prefill_arith_at(
+        self,
+        mode: crate::blocks::KvMode,
+        kv4_digest: Option<[u8; 32]>,
+        arith: crate::blocks::PrefillArithMode,
+        unix_ts: u64,
+    ) -> Result<(Self, Option<StaleSpillRotation>), SpillError> {
+        match self.prefill_arith_mismatch(arith)? {
+            None => Ok((self, None)),
+            Some(old_arith_desc) => {
+                let old_mode_desc = format!(
+                    "{}, {}",
+                    Self::describe_existing_spill_dir(&self.dir, self.kvb),
+                    old_arith_desc
+                );
+                let new_mode_desc = format!(
+                    "{}, {}",
+                    Self::describe_requested_mode(mode, kv4_digest),
+                    arith.spill_marker_line()
+                );
+                let Self { directory_lock, dir, max_bytes, .. } = self;
+                let moved_to = Self::rotate_stale_spill_dir_locked(&dir, directory_lock, unix_ts)?;
+                let mut fresh = match kv4_digest {
+                    Some(d) => Self::open_with_kv4_digest(&dir, max_bytes, d)?,
+                    None => Self::open_with_mode(&dir, max_bytes, mode)?,
+                };
+                fresh.verify_or_stamp_prefill_arith(arith)?;
+                Ok((fresh, Some(StaleSpillRotation { moved_to, old_mode_desc, new_mode_desc })))
+            }
+        }
+    }
+
     fn scan_and_sweep(&mut self) -> Result<(), SpillError> {
         let kv4_tag = crate::blocks::KVB_KV4;
         let kv4_marker = self.dir.join(SPILL_KV4_MARKER_FILENAME);
@@ -756,6 +890,7 @@ impl SpillStore {
             if SpillKey::parse_tmp_filename(&name).is_some()
                 || name.starts_with(SPILL_INDEX_TMP_PREFIX)
                 || name.starts_with(SPILL_KV4_MARKER_TMP_PREFIX)
+                || name.starts_with(SPILL_ARITH_MARKER_TMP_PREFIX)
             {
                 if meta.is_file() {
                     pending_orphan_tmps.push(path);

@@ -39,8 +39,9 @@ use std::os::unix::fs::PermissionsExt;
 
 /// Fixed 8-byte file magic for `.ikv` cartridges.
 pub const IKV_MAGIC: [u8; 8] = *b"INKYIKV1";
-/// Binary `.ikv` format version.
-pub const IKV_VERSION: u32 = 1;
+/// Binary `.ikv` format version. 2 since v2.0.3, whose prefill arithmetic differs from v2.0.2's, so no earlier
+/// cartridge is loaded.
+pub const IKV_VERSION: u32 = 2;
 /// Mandatory byte alignment for header and all payload sections (`F_NOCACHE` page alignment).
 pub const IKV_ALIGN: u64 = 4096;
 /// Flag bit indicating `CANONICAL_SINK_PREFIX` was prepended during prefill and stripped on write.
@@ -1795,7 +1796,7 @@ pub fn pack_path_with_mode(
     }
     let lane = if use_pooled { Lane::new_blocked(&eng, eff_ctx) } else { Lane::new(&eng) };
     let run = eng.on(&lane);
-    let mut model_fingerprint = eng.model_fingerprint();
+    let mut model_fingerprint = eng.persisted_model_fingerprint();
     if eng.kv4 {
         let kv4_digest = eng.kv4_codec_digest();
         model_fingerprint ^= u64::from_le_bytes(kv4_digest[0..8].try_into().unwrap());
@@ -2336,6 +2337,16 @@ mod tests {
         let e = inspect_ikv_file(&bad_ver, None).unwrap_err();
         assert!(matches!(e, IkvError::UnsupportedVersion(99)) && e.to_string().contains("rule version"), "{e}");
 
+        // v2.0.3 changed the prefill arithmetic, so a version-1 (v2.0.2 and earlier) cartridge is refused.
+        assert_eq!(IKV_VERSION, 2);
+        let mut v1 = orig_bytes.clone();
+        v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let v1_path = dir.path().join("v1.ikv");
+        fs::write(&v1_path, &v1).unwrap();
+        let e = inspect_ikv_file(&v1_path, None).unwrap_err();
+        assert!(matches!(e, IkvError::UnsupportedVersion(1)), "{e}");
+        assert!(inspect_ikv_file(&valid_path, None).is_ok(), "a current-version cartridge must still open");
+
         // 2. BOS-strip (`rule bos_strip`) & sink-prefix version (`rule sink_prefix`)
         for (flags_val, sink_val) in [
             (0u32, 16u32),
@@ -2549,5 +2560,75 @@ mod tests {
                 && inspect_forged_err.to_string().contains("rule hmac"),
             "expected HmacMismatch on keyed inspect of forged cartridge, got: {inspect_forged_err}"
         );
+    }
+
+        #[test]
+    fn ikv_cartridge_distinguishes_all_effective_backends_precisions_and_legacy_untagged() {
+        use crate::blocks::PrefillArithMode;
+        let dir = ScopedTestDir::new("ikv-arith-fp");
+        let key = IkvHmacKey::from_bytes(b"0123456789abcdef0123456789abcdef").unwrap();
+        let raw_gguf_fp = 0x1122_3344_5566_7788u64;
+
+        let legacy_cart = dir.path().join("legacy_untagged.ikv");
+        write_synthetic_cartridge_opts(&legacy_cart, 2, 65536, raw_gguf_fp, false, 64, Some(&key));
+        let v1_simd_cart = dir.path().join("v1_ambiguous_simd_fp16.ikv");
+        write_synthetic_cartridge_opts(&v1_simd_cart, 2, 65536, raw_gguf_fp ^ 0x494E_4B59_534D_3233, false, 64, Some(&key));
+        let v1_tc_cart = dir.path().join("v1_tc_fp16.ikv");
+        write_synthetic_cartridge_opts(&v1_tc_cart, 2, 65536, raw_gguf_fp ^ 0x494E_4B59_5443_3233, false, 64, Some(&key));
+        let v1_kv8_cart = dir.path().join("v1_ambiguous_simd_kv8.ikv");
+        write_synthetic_cartridge_opts(&v1_kv8_cart, 1, 65536, raw_gguf_fp ^ 0x494E_4B59_534D_3233, false, 64, Some(&key));
+        let legacy_kv8_cart = dir.path().join("legacy_untagged_kv8.ikv");
+        write_synthetic_cartridge_opts(&legacy_kv8_cart, 1, 65536, raw_gguf_fp, false, 64, Some(&key));
+
+        let mut mode_carts = Vec::new();
+        for (idx, &mode) in PrefillArithMode::ALL.iter().enumerate() {
+            let fp = mode.persisted_model_fingerprint(raw_gguf_fp);
+            assert_ne!(fp, raw_gguf_fp, "{mode:?} tag must never be zero");
+            let no_mpp = mode == PrefillArithMode::Metal3SimdF32;
+            let p = dir.path().join(format!("mode_{idx}.ikv"));
+            write_synthetic_cartridge_opts(&p, 2, 65536, fp, no_mpp, 64, Some(&key));
+            mode_carts.push((mode, fp, no_mpp, p));
+        }
+
+        for (i, &(mode_i, fp_i, no_mpp_i, ref path_i)) in mode_carts.iter().enumerate() {
+            // Same-backend open succeeds:
+            assert!(
+                MountedIkv::open_verified(path_i, Some(2), Some(65536), Some(fp_i), Some(no_mpp_i), Some(&key)).is_ok(),
+                "same-backend open failed for {mode_i:?}"
+            );
+            // Legacy untagged and pre-backend-split v1-tagged cartridges (both FP16 kvb=2 and KV8 kvb=1) are rejected:
+            for (kvb_expect, stale_cart) in [
+                (2u32, &legacy_cart),
+                (2u32, &v1_simd_cart),
+                (2u32, &v1_tc_cart),
+                (1u32, &v1_kv8_cart),
+                (1u32, &legacy_kv8_cart),
+            ] {
+                let stale_err =
+                    MountedIkv::open_verified(stale_cart, Some(kvb_expect), Some(65536), Some(fp_i), None, Some(&key))
+                        .unwrap_err();
+                assert!(
+                    matches!(stale_err, IkvError::ModelFingerprintMismatch { .. })
+                        && stale_err.to_string().contains("rule model_fingerprint"),
+                    "expected ModelFingerprintMismatch for {} under {mode_i:?}, got: {stale_err}",
+                    stale_cart.display()
+                );
+            }
+
+            // Every other backend/precision cartridge is rejected in both directions:
+            for (j, &(mode_j, fp_j, _no_mpp_j, ref path_j)) in mode_carts.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                assert_ne!(fp_i, fp_j, "{mode_i:?} and {mode_j:?} fingerprints must differ");
+                let err_fp =
+                    MountedIkv::open_verified(path_j, Some(2), Some(65536), Some(fp_i), None, Some(&key)).unwrap_err();
+                assert!(
+                    matches!(err_fp, IkvError::ModelFingerprintMismatch { .. })
+                        && err_fp.to_string().contains("rule model_fingerprint"),
+                    "expected ModelFingerprintMismatch opening {mode_j:?} under {mode_i:?}, got: {err_fp}"
+                );
+            }
+        }
     }
 }
