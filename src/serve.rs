@@ -1284,6 +1284,51 @@ fn span_exceeds_pool_capacity(pools: &crate::blocks::BlockPools, p0: usize, t: u
     need_blocks > usable(&pools.full) || need_blocks > usable(&pools.window)
 }
 
+/// One decode-step CPU fallback sampling job: a lane's own Sampler plus everything
+/// `Active::sample_cpu_token` reads, so the draw is identical to the serial one.
+struct CpuSampleJob {
+    lane: usize,
+    sampler: Sampler,
+    think: ThinkBudget,
+    grammar: Option<crate::json_grammar::ToolCallGrammar>,
+    logits: Vec<f32>,
+    softcap: f32,
+}
+
+/// Sample CPU fallback jobs on scoped threads, each job with its own lane's Sampler.
+/// Returns `(lane, sampler, result)` in job order; the caller restores each Sampler,
+/// so every lane's RNG stream advances exactly as the serial loop's would.
+fn sample_cpu_jobs_parallel(
+    mut jobs: Vec<CpuSampleJob>,
+    threads: usize,
+    sp: &Specials,
+    vocab: &crate::json_grammar::VocabBytes,
+) -> Vec<(usize, Sampler, Result<u32, &'static str>)> {
+    let chunk = jobs.len().div_ceil(threads.max(1));
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for part in jobs.chunks_mut(chunk) {
+            handles.push(scope.spawn(|| {
+                part.iter_mut()
+                    .map(|job| {
+                        let ban = job.think.ban_token(sp);
+                        let sampled = if let Some(grammar) = job.grammar.as_ref().filter(|g| g.is_in_json()) {
+                            job.sampler.sample_next_filtered(&job.logits, ban, job.softcap, |id| {
+                                grammar.allows_token(id, vocab, sp.end)
+                            })
+                        } else {
+                            job.sampler.sample_next_with_ban_and_softcap(&job.logits, ban, job.softcap)
+                        };
+                        let sampler = std::mem::replace(&mut job.sampler, Sampler::new(0.0, 0, 1.0, 0.0, 0));
+                        (job.lane, sampler, sampled)
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        handles.into_iter().flat_map(|h| h.join().expect("cpu sample thread")).collect()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scheduler(
     eng: &Engine,
@@ -2692,56 +2737,17 @@ fn scheduler(
                         }
                         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
                         if fallback.len() >= 4 && threads > 1 {
-                            struct CpuJob {
-                                lane: usize,
-                                sampler: crate::sampler::Sampler,
-                                think: ThinkBudget,
-                                grammar: Option<crate::json_grammar::ToolCallGrammar>,
-                                logits: Vec<f32>,
-                                softcap: f32,
-                            }
-                            let mut jobs: Vec<CpuJob> = Vec::with_capacity(fallback.len());
+                            let mut jobs: Vec<CpuSampleJob> = Vec::with_capacity(fallback.len());
                             for (lane, logits, softcap) in fallback {
                                 let a = lanes[lane].job.as_mut().expect("fallback lane has a job");
-                                let sampler = std::mem::replace(
-                                    &mut a.sampler,
-                                    crate::sampler::Sampler::new(0.0, 0, 1.0, 0.0, 0),
-                                );
+                                let sampler =
+                                    std::mem::replace(&mut a.sampler, Sampler::new(0.0, 0, 1.0, 0.0, 0));
                                 let think = a.think;
                                 // Read-only during sampling; cloned so jobs own their inputs.
                                 let grammar = a.tool_grammar.clone();
-                                jobs.push(CpuJob { lane, sampler, think, grammar, logits, softcap });
+                                jobs.push(CpuSampleJob { lane, sampler, think, grammar, logits, softcap });
                             }
-                            let chunk = jobs.len().div_ceil(threads);
-                            let done: Vec<(usize, crate::sampler::Sampler, Result<u32, &'static str>)> =
-                                std::thread::scope(|scope| {
-                                    let mut handles = Vec::new();
-                                    for part in jobs.chunks_mut(chunk) {
-                                        handles.push(scope.spawn(|| {
-                                            part.iter_mut()
-                                                .map(|job| {
-                                                    let ban = job.think.ban_token(&sp);
-                                                    let sampled =
-                                                        if let Some(grammar) = job.grammar.as_ref().filter(|g| g.is_in_json()) {
-                                                            job.sampler.sample_next_filtered(
-                                                                &job.logits,
-                                                                ban,
-                                                                job.softcap,
-                                                                |id| grammar.allows_token(id, &vocab_bytes, sp.end),
-                                                            )
-                                                        } else {
-                                                            job.sampler
-                                                                .sample_next_with_ban_and_softcap(&job.logits, ban, job.softcap)
-                                                        };
-                                                    let sampler =
-                                                        std::mem::replace(&mut job.sampler, crate::sampler::Sampler::new(0.0, 0, 1.0, 0.0, 0));
-                                                    (job.lane, sampler, sampled)
-                                                })
-                                                .collect::<Vec<_>>()
-                                        }));
-                                    }
-                                    handles.into_iter().flat_map(|h| h.join().expect("cpu sample thread")).collect()
-                                });
+                            let done = sample_cpu_jobs_parallel(jobs, threads, &sp, &vocab_bytes);
                             for (lane, sampler, sampled) in done {
                                 if let Some(a) = lanes[lane].job.as_mut() {
                                     a.sampler = sampler;
@@ -6464,6 +6470,53 @@ mod tests {
             c_tool: special(tk, "<|content_invoke_tool_json|>"),
             end: special(tk, "<|end_message|>"),
             end_sampling: special(tk, "<|content_model_end_sampling|>"),
+        }
+    }
+
+    #[test]
+    fn parallel_cpu_sampling_matches_serial_tokens_for_fixed_seeds() {
+        // >= 4 CPU fallback lanes sampled in parallel must draw exactly the tokens a
+        // serial loop draws with the same per-lane seeds, and leave each lane's Sampler
+        // in the same state (RNG streams stay per-lane, never shared or reordered).
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
+        let row = |lane: usize, salt: usize| -> Vec<f32> {
+            (0..512)
+                .map(|i| (((i * 37 + lane * 101 + salt * 13) % 97) as f32) / 9.0 - 5.0)
+                .collect()
+        };
+        let params = |lane: usize| (0.7 + 0.1 * lane as f32, [0usize, 16, 0, 64, 8, 0][lane], 0.95f32);
+        let make_sampler = |lane: usize| {
+            let (temp, top_k, top_p) = params(lane);
+            Sampler::new(temp, top_k, top_p, 30.0, 1000 + lane as u64)
+        };
+        let jobs: Vec<CpuSampleJob> = (0..6)
+            .map(|lane| CpuSampleJob {
+                lane,
+                sampler: make_sampler(lane),
+                think: ThinkBudget::default(),
+                grammar: None,
+                logits: row(lane, 0),
+                softcap: 30.0,
+            })
+            .collect();
+        let mut done = sample_cpu_jobs_parallel(jobs, 3, &sp, &vocab);
+        done.sort_by_key(|(lane, _, _)| *lane);
+        assert_eq!(done.len(), 6);
+        for (lane, mut sampler, sampled) in done {
+            let expected = make_sampler(lane)
+                .sample_next_with_ban_and_softcap(&row(lane, 0), None, 30.0)
+                .unwrap();
+            assert_eq!(sampled.unwrap(), expected, "lane {lane} parallel token differs from serial");
+            // The returned Sampler must be in the serial Sampler's state: the next draw matches too.
+            let mut serial_next = make_sampler(lane);
+            let _ = serial_next.sample_next_with_ban_and_softcap(&row(lane, 0), None, 30.0).unwrap();
+            assert_eq!(
+                sampler.sample_next_with_ban_and_softcap(&row(lane, 1), None, 30.0).unwrap(),
+                serial_next.sample_next_with_ban_and_softcap(&row(lane, 1), None, 30.0).unwrap(),
+                "lane {lane} sampler state after the parallel draw differs from serial"
+            );
         }
     }
 
