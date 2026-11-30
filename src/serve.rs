@@ -2670,12 +2670,93 @@ fn scheduler(
                     step::charge(&mut planner, elapsed);
                     health.record_share(&planner);
                     let p_sample = prof.now();
+                    // Parallel CPU sampling for fallback rows (experiment aurora/parallel-cpu-sampling):
+                    // rows that miss the GPU paths are scanned lane by lane on one thread while the
+                    // GPU waits. Fallback lanes are sampled on scoped threads, each with its own
+                    // lane's Sampler, so every lane keeps its own RNG stream and draws the same
+                    // token it would have drawn serially; commits stay in lane order below.
+                    let mut cpu_sampled: std::collections::HashMap<usize, Result<u32, &'static str>> =
+                        std::collections::HashMap::new();
+                    {
+                        let mut fallback: Vec<(usize, Vec<f32>, f32)> = Vec::new();
+                        for (k, &i) in live_dec.iter().enumerate() {
+                            let Some(a) = lanes[i].job.as_ref() else { continue };
+                            if a.job.out.cancelled()
+                                || planner.state(i) == crate::scheduler::LaneState::Cancelling
+                                || a.uses_gpu_gumbel()
+                                || (topk[k] && a.uses_gpu_topk())
+                            {
+                                continue;
+                            }
+                            fallback.push((i, eng.span_logits(k).to_vec(), eng.effective_sampler_softcap(k)));
+                        }
+                        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+                        if fallback.len() >= 4 && threads > 1 {
+                            struct CpuJob {
+                                lane: usize,
+                                sampler: crate::sampler::Sampler,
+                                think: ThinkBudget,
+                                grammar: Option<crate::json_grammar::ToolCallGrammar>,
+                                logits: Vec<f32>,
+                                softcap: f32,
+                            }
+                            let mut jobs: Vec<CpuJob> = Vec::with_capacity(fallback.len());
+                            for (lane, logits, softcap) in fallback {
+                                let a = lanes[lane].job.as_mut().expect("fallback lane has a job");
+                                let sampler = std::mem::replace(
+                                    &mut a.sampler,
+                                    crate::sampler::Sampler::new(0.0, 0, 1.0, 0.0, 0),
+                                );
+                                let think = a.think;
+                                // Read-only during sampling; cloned so jobs own their inputs.
+                                let grammar = a.tool_grammar.clone();
+                                jobs.push(CpuJob { lane, sampler, think, grammar, logits, softcap });
+                            }
+                            let chunk = jobs.len().div_ceil(threads);
+                            let done: Vec<(usize, crate::sampler::Sampler, Result<u32, &'static str>)> =
+                                std::thread::scope(|scope| {
+                                    let mut handles = Vec::new();
+                                    for part in jobs.chunks_mut(chunk) {
+                                        handles.push(scope.spawn(|| {
+                                            part.iter_mut()
+                                                .map(|job| {
+                                                    let ban = job.think.ban_token(&sp);
+                                                    let sampled =
+                                                        if let Some(grammar) = job.grammar.as_ref().filter(|g| g.is_in_json()) {
+                                                            job.sampler.sample_next_filtered(
+                                                                &job.logits,
+                                                                ban,
+                                                                job.softcap,
+                                                                |id| grammar.allows_token(id, &vocab_bytes, sp.end),
+                                                            )
+                                                        } else {
+                                                            job.sampler
+                                                                .sample_next_with_ban_and_softcap(&job.logits, ban, job.softcap)
+                                                        };
+                                                    let sampler =
+                                                        std::mem::replace(&mut job.sampler, crate::sampler::Sampler::new(0.0, 0, 1.0, 0.0, 0));
+                                                    (job.lane, sampler, sampled)
+                                                })
+                                                .collect::<Vec<_>>()
+                                        }));
+                                    }
+                                    handles.into_iter().flat_map(|h| h.join().expect("cpu sample thread")).collect()
+                                });
+                            for (lane, sampler, sampled) in done {
+                                if let Some(a) = lanes[lane].job.as_mut() {
+                                    a.sampler = sampler;
+                                }
+                                cpu_sampled.insert(lane, sampled);
+                            }
+                        }
+                    }
+                    let mut metrics_input = 0usize;
                     for (k, &i) in live_dec.iter().enumerate() {
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_mut() else { continue };
                         if a.n_past < a.pf_end {
                             a.timing.prefill.add(1, elapsed);
-                            metrics.lock().unwrap_or_else(|e| e.into_inner()).input += 1;
+                            metrics_input += 1;
                         } else {
                             a.timing.generation.add(1, elapsed);
                         }
@@ -2683,7 +2764,9 @@ fn scheduler(
                         if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
                             let _ = planner.request_cancel(i);
                         } else {
-                            let sampled = if a.uses_gpu_gumbel() {
+                            let sampled = if let Some(res) = cpu_sampled.remove(&i) {
+                                res
+                            } else if a.uses_gpu_gumbel() {
                                 eng.on(&l.lane).sampled_token_at(a.n_past)
                             } else if topk[k] && a.uses_gpu_topk() {
                                 a.sample_gpu_topk_token(eng, k, &sp, &vocab_bytes)
@@ -2703,6 +2786,9 @@ fn scheduler(
                                 }
                             }
                         }
+                    }
+                    if metrics_input > 0 {
+                        metrics.lock().unwrap_or_else(|e| e.into_inner()).input += metrics_input;
                     }
                     if prof.on() {
                         let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
