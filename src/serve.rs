@@ -4962,15 +4962,15 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
             return respond(s, 400, &json!({"error": {"message": e}}).to_string());
         }
     };
-    // Choice 0 takes the first permit; the other choices' permits follow their jobs.
-    let permit = permits.remove(0);
+    // All `n` permits stay together until the request is valid; a rejection drops them all before
+    // the 400 is written.
     let prompt_limit = cx.ctx.saturating_sub(3);
     let rendered = render_limited(&cx.tk, &cx.sp, req, &cx.effort, prompt_limit, &[]);
     drop(preprocess);
     let toks = match rendered {
         Ok(t) => t,
         Err(e) => {
-            drop(permit);
+            drop(permits);
             let message = match e {
                 RenderError::Invalid(message) => message,
                 RenderError::TooLong => format!("context full: more than {prompt_limit} maximum prompt tokens ({} per lane with at least 1 to generate and 2 reserved)", cx.ctx),
@@ -4982,10 +4982,12 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
     let max = match clamped_chat_max(prompt_len, requested_max, cx.ctx) {
         Ok(m) => m,
         Err(message) => {
-            drop(permit);
+            drop(permits);
             return respond(s, 400, &json!({"error": {"message": message}}).to_string());
         }
     };
+    // Choice 0 takes the first permit; the other choices' permits follow their jobs.
+    let permit = permits.remove(0);
     let seq = cx.seq.fetch_add(1, Ordering::Relaxed) + 1;
     let seeds = cx.sampling.choice_seeds(explicit_seed, &toks, temp, top_p, max, n);
     let seed = seeds[0];
@@ -5538,6 +5540,9 @@ fn chat_choices_stream_or_reply<W: ClientWrite + ?Sized>(
                     if matches!(ev, Ev::Err(_)) { (400, "invalid_request_error") } else { (500, "server_error") };
                 turn.status(code, kind);
                 let error = json!({"error": {"type": kind, "message": message}});
+                // Cancel the other choices now, before a slow or stalled client write: their
+                // lanes go back as soon as the scheduler next looks.
+                drop(rx);
                 if stream {
                     s.write_all(format!("data: {error}\n\n").as_bytes())?;
                     return s.flush();
@@ -14643,5 +14648,80 @@ mod tests {
         assert_eq!(toks, [JOB_OUTPUT_EVENTS; 3]);
         assert_eq!(terminal, [1; 3]);
         assert!(outs.iter().all(|o| o.queued() == 0));
+    }
+
+    /// A client whose first write records what `observe` sees at that moment.
+    struct ObservingWriter<'a, T> {
+        observe: Box<dyn FnMut() -> T + 'a>,
+        at_first_write: Option<T>,
+        buf: Vec<u8>,
+    }
+
+    impl<'a, T> ObservingWriter<'a, T> {
+        fn new(observe: impl FnMut() -> T + 'a) -> Self {
+            Self { observe: Box::new(observe), at_first_write: None, buf: Vec::new() }
+        }
+    }
+
+    impl<T> Write for ObservingWriter<'_, T> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if self.at_first_write.is_none() {
+                self.at_first_write = Some((self.observe)());
+            }
+            self.buf.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<T> ClientWrite for ObservingWriter<'_, T> {
+        fn client_gone(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_rejected_n_request_releases_every_permit_before_writing_the_400() {
+        let (cx, jrx) = admission_test_ctx_with(4, 0, Duration::from_millis(20), 1);
+        let long = "word ".repeat(200);
+        for req in [
+            json!({"n": 3, "messages": [{"role": "user", "content": long}]}),
+            json!({"n": 3, "messages": [{"role": "wizard", "content": "hi"}]}),
+        ] {
+            let gate = &cx.admission;
+            let mut w = ObservingWriter::new(|| (gate.inflight(), gate.group_stats().2));
+            chat(&cx, &req, &mut w).unwrap();
+            let resp = String::from_utf8(w.buf).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+            assert_eq!(w.at_first_write, Some((0, 0)), "all three permits are back before the 400 is written");
+        }
+        assert!(jrx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_failing_choice_cancels_its_siblings_before_the_error_is_written() {
+        let (cx, jrx) = admission_test_ctx_with(4, 0, Duration::from_millis(20), 1);
+        let sibling: Arc<Mutex<Option<Arc<JobOutputState>>>> = Default::default();
+        let seen = sibling.clone();
+        let sched = std::thread::spawn(move || {
+            let mut job = jrx.recv().unwrap();
+            let siblings = std::mem::take(&mut job.siblings);
+            *seen.lock().unwrap() = Some(job.out.state.clone());
+            siblings[0].out.send(Ev::Failed("lane 1 failed".into())).unwrap();
+            // the scheduler still holds every job; only the handler's drop can cancel them
+            (job, siblings)
+        });
+        let mut w = ObservingWriter::new(|| {
+            sibling.lock().unwrap().as_ref().map(|st| st.cancelled.load(Ordering::Acquire))
+        });
+        chat(&cx, &json!({"n": 3, "messages": [{"role": "user", "content": "hi"}]}), &mut w).unwrap();
+        let (job, siblings) = sched.join().unwrap();
+        let resp = String::from_utf8(w.buf).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 500 "), "{resp}");
+        assert!(resp.contains("lane 1 failed"));
+        assert_eq!(w.at_first_write, Some(Some(true)), "choice 0 is cancelled before the error is written");
+        assert!(job.out.cancelled() && siblings.iter().all(|s| s.out.cancelled()));
     }
 }
