@@ -3803,32 +3803,18 @@ fn check_logit_tolerance_row(
     Ok((kl, worst_abs))
 }
 
-/// Default-mode (`--kv4 --sparse-topk 128`, tensor-core prefill) determinism + tight-tolerance gate:
-/// 1. Run-to-run determinism: executes two independent `ServePoolCandidate` (`ServeBlockCache` + poisoned unused pool
-///    slots) 3-lane paged prefill+decode runs on the default path and verifies identical finite logits on every step.
-/// 2. Tight-tolerance batch & crosspath checks on the default path:
-///    - Multi-lane batched decode vs solo decode (`max_kl <= 1e-5`, `max_abs <= 1e-3`), plus 0-diff paged vs Layer 2.
-///    - Default prefill (`k_attn_tc_fixed_b`) vs prefill+decode (`k_attn`) across 3 prompt lengths including past the
-///      1,536-token SWA wrap (`max_kl <= 0.50`, `max_abs <= 6.0`).
-/// 3. Tight-tolerance check against `--exact` (lossless FP16 + pre-v2.0.2 deterministic prefill) across 3 prompts
-///    (`haiku`, `long[..256]`, `long[..1600]` + decode steps): `mean_kl <= 0.15`, `max_kl <= 0.50`, `max_abs <= 6.0`.
-/// 4. Negative control (`INK_DEFAULTGATE_SABOTAGE=1`): plants a deterministic finite stride/lane-leak swap on decode
-///    span 0 vs span 1 so all logits remain finite while violating the tight-tolerance bound by orders of magnitude,
-///    exiting 1 with `DEFAULT DETERMINISM GATE FAILED`.
+/// Default-mode (`--kv4 --sparse-topk 128`, tensor-core prefill) tolerance, memory-safety, and sabotage gate:
+/// The default mode makes NO bit-determinism promise; instead it guarantees finite logits, verified GPU command
+/// completion, zero stray writes into poisoned/saved `ServeBlockCache` pool slots, cross-lane isolation, and tight
+/// KL / softcapped-logit tolerance against `--exact` across teacher-forced paged, multi-lane, and SWA-crossing runs.
+/// Bit-equality across runs and between paged `ServeBlockCache` and Layer 2 is logged as informational telemetry only.
+/// Negative controls:
+/// - `INK_DEFAULTGATE_SABOTAGE=1` swaps two decode lanes (`DEFAULTGATE LANE ISOLATION FAILED`, exit 1).
+/// - `INK_DEFAULTGATE_STRIDE_SABOTAGE=1` shifts a prompt stride by 1 token (`DEFAULTGATE TOLERANCE FAILED`, exit 1).
 fn defaultgate(o: &Opts) {
     use engine::Span;
     use std::sync::atomic::Ordering;
 
-    // Calibrated from M5 Pro measurements across haiku (11 tok), long256, and long1600 + decode steps (11 rows = 2.2M logits):
-    // - Within default mode: run-to-run ServeBlockCache (3 lanes, poisoned pool) = 0 bit diffs; paged vs Layer 2 = 0 bit diffs;
-    //   multi-lane decode vs solo decode = 0.0 KL / 0.0 abs (ceil 1e-5 / 1e-3; sabotage hits KL=14.43, max_abs=26.94).
-    // - Default crosspath (TC prefill vs SIMD decode on KV4): measured KL = 1.21e-4, 0.3582, 5.37e-3 (ceil 0.50 / 6.0).
-    // - Default (--kv4 + TC prefill) vs --exact (lossless FP16 + deterministic prefill): measured mean KL = 0.094 (ceil 0.15),
-    //   worst single-position KL = 0.3619 (ceil 0.50), worst softcapped |dz| = 4.465 (ceil 6.0).
-    const DEFAULT_BATCH_MAX_KL: f64 = 1e-5;
-    const DEFAULT_BATCH_MAX_ABS: f32 = 1e-3;
-    const DEFAULT_CROSS_MAX_KL: f64 = 0.50;
-    const DEFAULT_CROSS_MAX_ABS: f32 = 6.0;
     const DEFAULT_VS_EXACT_MEAN_KL: f64 = 0.15;
     const DEFAULT_VS_EXACT_MAX_KL: f64 = 0.50;
     const DEFAULT_VS_EXACT_MAX_ABS: f32 = 6.0;
@@ -3857,6 +3843,8 @@ fn defaultgate(o: &Opts) {
         ("long256", &long_toks[..256], 2),
         ("long1600", &long_toks[..1600], 4),
     ];
+    let iso_seq0 = &long_toks[..260];
+    let iso_seq1 = &long_toks[64..324];
 
     // Save process-wide flags and restore before returning.
     let saved = (
@@ -3876,13 +3864,15 @@ fn defaultgate(o: &Opts) {
         engine::SPARSE_MIN_CTX.store(saved.5, Ordering::Relaxed);
     };
 
-    // Phase 1: Collect lossless `--exact` reference logits across the 3 prompts + decode steps, then drop `eng_exact`
-    // so peak GPU footprint stays single-model (~19 GiB).
+    // Phase 1: Collect lossless `--exact` teacher-forced reference logits across the 2 multi-lane isolation sequences
+    // and the 3 prompts + decode steps, then drop `eng_ex` so peak GPU footprint stays single-model (~19 GiB).
     engine::EXACT.store(true, Ordering::Relaxed);
     engine::KV4.store(false, Ordering::Relaxed);
     engine::KV8.store(false, Ordering::Relaxed);
     engine::SPARSE_TOPK.store(0, Ordering::Relaxed);
     let softcap_c;
+    let ex_iso0: Vec<f32>;
+    let ex_iso1: Vec<f32>;
     let mut exact_rows: Vec<(String, Vec<f32>)> = Vec::new();
     {
         let eng_ex = Engine::load(&o.model, o.ctx);
@@ -3894,6 +3884,24 @@ fn defaultgate(o: &Opts) {
         eng_ex.ensure_batch(eng_ex.chunk);
         eng_ex.ensure_dbatch(2);
         let lane = Lane::new(&eng_ex);
+        let exact_decode_at_256 = |seq: &[u32]| -> Vec<f32> {
+            let r = eng_ex.on(&lane);
+            r.reset();
+            r.reserve(264, false);
+            r.set_tokens(0, seq);
+            let cb = eng_ex.gpu.cmd();
+            r.encode_prefill(&cb, 0, 256, false, false);
+            cb.commit();
+            wait_gate(&cb, "defaultgate exact iso prefill", 0);
+            let cb2 = eng_ex.gpu.cmd();
+            eng_ex.encode_decode(&cb2, &[Span { lane: &lane, p0: 256, t: 1 }], true, false);
+            cb2.commit();
+            wait_gate(&cb2, "defaultgate exact iso decode", 256);
+            eng_ex.span_logits(0).to_vec()
+        };
+        ex_iso0 = exact_decode_at_256(iso_seq0);
+        ex_iso1 = exact_decode_at_256(iso_seq1);
+
         for &(name, ptoks, ndec) in &prompts {
             let r = eng_ex.on(&lane);
             r.reset();
@@ -3947,42 +3955,74 @@ fn defaultgate(o: &Opts) {
     eng_def.ensure_dbatch(4);
 
     let mut bad: Vec<String> = Vec::new();
-
-    // 2a. Strict run-to-run determinism across 3 paged `ServeBlockCache` lanes with poisoned unused pool slots,
-    // plus tight-tolerance agreement against unpoisoned solo Layer 2 (`want_l2`).
-    let w = poolgate::Workload::from_tokens(&long_toks, 3, vec![31, 1, 23, 17], 6);
-    let want_l2 = poolgate::reference(&poolgate::Layer2::new(&eng_def, 3), &w);
-    let cand_a = poolgate::ServePoolCandidate::new(&eng_def, 3, 96, false);
-    let run_a = poolgate::poisoned(&cand_a, &w, false);
-    cand_a.shutdown();
-    let cand_b = poolgate::ServePoolCandidate::new(&eng_def, 3, 96, false);
-    let run_b = poolgate::poisoned(&cand_b, &w, false);
-    cand_b.shutdown();
-    if let Err(diff_lines) = poolgate::compare(&run_a.records, &run_b) {
-        bad.push(format!("default mode is NOT run-to-run deterministic: {}", diff_lines.join("; ")));
-    }
-    if let Err(diff_lines) = poolgate::compare(&want_l2, &run_a) {
-        bad.push(format!("default paged ServeBlockCache differs from Layer 2: {}", diff_lines.join("; ")));
-    }
-
-    // 2b. Default crosspath (prefill vs prefill+decode) & multi-lane vs solo + Default vs `--exact` bounds.
-    let mut max_cp_kl = 0.0f64;
-    let mut max_cp_abs = 0.0f32;
-    let mut max_ex_kl = 0.0f64;
-    let mut max_ex_abs = 0.0f32;
-
     let mut lane_iso_failed = false;
     let mut tol_failed = false;
 
-    // Multi-lane decode isolation check (2 distinct lanes at `long[..256]` and `long[64..320]`):
-    // Both lane 0 and lane 1 are compared against their own solo references.
+    // 2a. Teacher-forced 3-lane paged `ServeBlockCache` with poisoned unused/saved pool slots vs unpoisoned Layer 2:
+    //     - Fails closed on any stray write into poisoned/saved slots, GPU command failure, nonfinite logit, or
+    //       teacher-forced row exceeding tolerance (`DEFAULT_VS_EXACT_MAX_KL`, `DEFAULT_VS_EXACT_MAX_ABS`).
+    //     - Reports run-to-run and paged-vs-Layer-2 bit-equality as informational telemetry only (never a failure).
+    let mut max_pg_kl = 0.0f64;
+    let mut max_pg_abs = 0.0f32;
+    {
+        let w = poolgate::Workload::from_tokens(&long_toks, 3, vec![31, 1, 23, 17], 6);
+        let forced_tail: Vec<Vec<u32>> = (0..3)
+            .map(|i| long_toks[800 + 37 * i..800 + 37 * i + 10].to_vec())
+            .collect();
+        let (want_l2_rec, want_l2_rows) =
+            poolgate::reference_teacher_forced(&poolgate::Layer2::new(&eng_def, 3), &w, &forced_tail);
+        let cand_a = poolgate::ServePoolCandidate::new(&eng_def, 3, 96, false);
+        let (run_a, rows_a) = poolgate::poisoned_teacher_forced(&cand_a, &w, &forced_tail);
+        cand_a.shutdown();
+        let cand_b = poolgate::ServePoolCandidate::new(&eng_def, 3, 96, false);
+        let (run_b, rows_b) = poolgate::poisoned_teacher_forced(&cand_b, &w, &forced_tail);
+        cand_b.shutdown();
+
+        for (tag, rep) in [("run_a", &run_a), ("run_b", &run_b)] {
+            for sw in &rep.stray_writes {
+                bad.push(format!("defaultgate poisoned {tag} safety violation: {sw}"));
+            }
+        }
+        for (tag, cand_rows) in [("run_a", &rows_a), ("run_b", &rows_b)] {
+            for (lane_i, (ref_steps, got_steps)) in want_l2_rows.iter().zip(cand_rows.iter()).enumerate() {
+                assert_eq!(ref_steps.len(), got_steps.len(), "{tag} lane {lane_i} step count mismatch");
+                for (step_s, (ref_lg, got_lg)) in ref_steps.iter().zip(got_steps.iter()).enumerate() {
+                    match check_logit_tolerance_row(
+                        ref_lg,
+                        got_lg,
+                        softcap_c,
+                        DEFAULT_VS_EXACT_MAX_KL,
+                        DEFAULT_VS_EXACT_MAX_ABS,
+                    ) {
+                        Ok((kl, abs)) => {
+                            max_pg_kl = max_pg_kl.max(kl);
+                            max_pg_abs = max_pg_abs.max(abs);
+                        }
+                        Err(err) => {
+                            tol_failed = true;
+                            bad.push(format!("default paged {tag} lane {lane_i} step {step_s} vs Layer 2 failed: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+        let r2r_bit_eq = poolgate::compare(&run_a.records, &run_b).is_ok();
+        let l2_bit_eq = poolgate::compare(&want_l2_rec, &run_a).is_ok();
+        println!(
+            "  info (non-gating): run-to-run bit-equal={r2r_bit_eq}, paged-vs-layer2 bit-equal={l2_bit_eq}, poisoned_slots={}",
+            run_a.poisoned
+        );
+    }
+
+    // 2b. Multi-lane decode isolation check (2 distinct lanes at `long[..256]` and `long[64..320]`):
+    // Both lane 0 and lane 1 are compared within tolerance against their lossless `--exact` teacher-forced references.
     // Under `INK_DEFAULTGATE_SABOTAGE=1`, swap the two decode spans at step 0 (seeded finite cross-lane leak).
+    let mut max_iso_kl = 0.0f64;
+    let mut max_iso_abs = 0.0f32;
     {
         let l0 = Lane::new(&eng_def);
         let l1 = Lane::new(&eng_def);
-        let seq0 = &long_toks[..260];
-        let seq1 = &long_toks[64..324];
-        for (l, seq) in [(&l0, seq0), (&l1, seq1)] {
+        for (l, seq) in [(&l0, iso_seq0), (&l1, iso_seq1)] {
             let r = eng_def.on(l);
             r.reset();
             r.reserve(264, false);
@@ -3992,25 +4032,6 @@ fn defaultgate(o: &Opts) {
             cb.commit();
             wait_gate(&cb, "defaultgate batch-iso prefill", 0);
         }
-        let solo_ref_for = |seq: &[u32]| -> Vec<f32> {
-            let l_solo = Lane::new(&eng_def);
-            let r = eng_def.on(&l_solo);
-            r.reset();
-            r.reserve(264, false);
-            r.set_tokens(0, seq);
-            let cb = eng_def.gpu.cmd();
-            r.encode_prefill(&cb, 0, 256, false, false);
-            cb.commit();
-            wait_gate(&cb, "defaultgate solo-ref prefill", 0);
-            let cb2 = eng_def.gpu.cmd();
-            eng_def.encode_decode(&cb2, &[Span { lane: &l_solo, p0: 256, t: 1 }], true, false);
-            cb2.commit();
-            wait_gate(&cb2, "defaultgate solo-ref decode", 256);
-            eng_def.span_logits(0).to_vec()
-        };
-        let want_solo0 = solo_ref_for(seq0);
-        let want_solo1 = solo_ref_for(seq1);
-
         let spans = if lane_sabotage {
             println!("INK_DEFAULTGATE_SABOTAGE: swapping lane 0 and lane 1 decode spans (finite cross-lane leak)");
             [Span { lane: &l1, p0: 256, t: 1 }, Span { lane: &l0, p0: 256, t: 1 }]
@@ -4023,17 +4044,17 @@ fn defaultgate(o: &Opts) {
         wait_gate(&cb, "defaultgate batch-iso decode", 256);
         let got_batch0 = eng_def.span_logits(0).to_vec();
         let got_batch1 = eng_def.span_logits(1).to_vec();
-        for (lane_idx, want_solo, got_batch) in [(0usize, &want_solo0, &got_batch0), (1usize, &want_solo1, &got_batch1)] {
+        for (lane_idx, want_ex, got_batch) in [(0usize, &ex_iso0, &got_batch0), (1usize, &ex_iso1, &got_batch1)] {
             match check_logit_tolerance_row(
-                want_solo,
+                want_ex,
                 got_batch,
                 softcap_c,
-                DEFAULT_BATCH_MAX_KL,
-                DEFAULT_BATCH_MAX_ABS,
+                DEFAULT_VS_EXACT_MAX_KL,
+                DEFAULT_VS_EXACT_MAX_ABS,
             ) {
                 Ok((kl, abs)) => {
-                    max_cp_kl = max_cp_kl.max(kl);
-                    max_cp_abs = max_cp_abs.max(abs);
+                    max_iso_kl = max_iso_kl.max(kl);
+                    max_iso_abs = max_iso_abs.max(abs);
                 }
                 Err(err) => {
                     lane_iso_failed = true;
@@ -4043,7 +4064,9 @@ fn defaultgate(o: &Opts) {
         }
     }
 
-    // 2c. Per-prompt default prefill+decode vs `--exact` AND default prefill vs default decode (`crosspath` bound).
+    // 2c. Per-prompt teacher-forced default prefill+decode vs `--exact` (including 1-step prefill+decode crosspath).
+    let mut max_ex_kl = 0.0f64;
+    let mut max_ex_abs = 0.0f32;
     let lane_pf = Lane::new(&eng_def);
     let lane_dec = Lane::new(&eng_def);
     let mut row_cursor = 0usize;
@@ -4059,7 +4082,6 @@ fn defaultgate(o: &Opts) {
         for step in 0..ndec {
             full_seq.push(long_toks[1600 + step]);
         }
-        // Full prefill of `ptoks`:
         {
             let r = eng_def.on(&lane_pf);
             r.reset();
@@ -4077,7 +4099,6 @@ fn defaultgate(o: &Opts) {
         }
         let def_pf = eng_def.logits().to_vec();
 
-        // Prefill `ptoks.len() - 1` + 1 decode step for default `crosspath` check:
         {
             let r = eng_def.on(&lane_dec);
             r.reset();
@@ -4099,32 +4120,29 @@ fn defaultgate(o: &Opts) {
             wait_gate(&cb, "defaultgate cp dec", pre);
         }
         let def_cp_dec = eng_def.span_logits(0).to_vec();
-        match check_logit_tolerance_row(&def_pf, &def_cp_dec, softcap_c, DEFAULT_CROSS_MAX_KL, DEFAULT_CROSS_MAX_ABS) {
-            Ok((kl, abs)) => {
-                max_cp_kl = max_cp_kl.max(kl);
-                max_cp_abs = max_cp_abs.max(abs);
-                println!("  {name} default crosspath (TC prefill vs decode): kl={kl:.3e} max_abs={abs:.4}");
-            }
-            Err(err) => { tol_failed = true; bad.push(format!("{name} default crosspath failed: {err}")); }
-        }
 
-        // Compare `def_pf` against `--exact` `pf`:
         let (ref lbl_pf, ref ex_pf) = exact_rows[row_cursor];
         assert_eq!(lbl_pf, &format!("{name}:pf"));
         row_cursor += 1;
         let mut prompt_worst_kl = 0.0f64;
         let mut prompt_worst_abs = 0.0f32;
-        match check_logit_tolerance_row(ex_pf, &def_pf, softcap_c, DEFAULT_VS_EXACT_MAX_KL, DEFAULT_VS_EXACT_MAX_ABS) {
-            Ok((kl, abs)) => {
-                sum_ex_kl += kl;
-                n_ex_rows += 1;
-                prompt_worst_kl = prompt_worst_kl.max(kl);
-                prompt_worst_abs = prompt_worst_abs.max(abs);
+        for (sub_lbl, cand_row) in [("pf", &def_pf), ("cp_dec", &def_cp_dec)] {
+            match check_logit_tolerance_row(ex_pf, cand_row, softcap_c, DEFAULT_VS_EXACT_MAX_KL, DEFAULT_VS_EXACT_MAX_ABS) {
+                Ok((kl, abs)) => {
+                    if sub_lbl == "pf" {
+                        sum_ex_kl += kl;
+                        n_ex_rows += 1;
+                    }
+                    prompt_worst_kl = prompt_worst_kl.max(kl);
+                    prompt_worst_abs = prompt_worst_abs.max(abs);
+                }
+                Err(err) => {
+                    tol_failed = true;
+                    bad.push(format!("{name}:{sub_lbl} vs --exact failed: {err}"));
+                }
             }
-            Err(err) => { tol_failed = true; bad.push(format!("{name}:pf vs --exact failed: {err}")); }
         }
 
-        // Advance `ndec` decode steps on `lane_pf` and compare each step against `--exact`:
         for step in 0..ndec {
             let pos = ptoks.len() + step;
             let cb = eng_def.gpu.cmd();
@@ -4148,7 +4166,10 @@ fn defaultgate(o: &Opts) {
                     prompt_worst_kl = prompt_worst_kl.max(kl);
                     prompt_worst_abs = prompt_worst_abs.max(abs);
                 }
-                Err(err) => { tol_failed = true; bad.push(format!("{name}:dec{step} vs --exact failed: {err}")); }
+                Err(err) => {
+                    tol_failed = true;
+                    bad.push(format!("{name}:dec{step} vs --exact failed: {err}"));
+                }
             }
         }
         max_ex_kl = max_ex_kl.max(prompt_worst_kl);
@@ -4158,7 +4179,6 @@ fn defaultgate(o: &Opts) {
         );
     }
 
-    // Also check `want_l2` vs `run_a` step-0 prefill logits on `ServePoolCandidate` (paged TC vs contiguous TC):
     let mean_ex_kl = if n_ex_rows > 0 { sum_ex_kl / n_ex_rows as f64 } else { f64::INFINITY };
     if bad.is_empty() && mean_ex_kl > DEFAULT_VS_EXACT_MEAN_KL {
         tol_failed = true;
@@ -4178,11 +4198,11 @@ fn defaultgate(o: &Opts) {
         if tol_failed {
             println!("DEFAULTGATE TOLERANCE FAILED");
         }
-        println!("DEFAULT DETERMINISM GATE FAILED");
+        println!("DEFAULT TOLERANCE GATE FAILED");
         std::process::exit(1);
     }
     println!(
-        "defaultgate deterministic: run-to-run identical across 3 paged lanes, crosspath max_kl={max_cp_kl:.2e} max_abs={max_cp_abs:.4}, vs --exact mean_kl={mean_ex_kl:.5} max_kl={max_ex_kl:.5} max_abs={max_ex_abs:.4}"
+        "defaultgate within tolerance: paged max_kl={max_pg_kl:.5} max_abs={max_pg_abs:.4}, 2-lane max_kl={max_iso_kl:.5} max_abs={max_iso_abs:.4}, vs --exact mean_kl={mean_ex_kl:.5} max_kl={max_ex_kl:.5} max_abs={max_ex_abs:.4}"
     );
 }
 

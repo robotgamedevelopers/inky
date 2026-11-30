@@ -418,6 +418,168 @@ pub fn poisoned(cand: &dyn Candidate, w: &Workload, sabotage: bool) -> Report {
     Report { records: rec, steps, poisoned, saved: saved_n, absent, sabotaged, stray_writes }
 }
 
+/// Teacher-forced solo reference: identical step schedule to [`reference`], except each post-prefill/decode token slot
+/// `p0 + t` is populated from `forced_tail[lane][tok_idx]` instead of `argmax(&lg)`, and every step's full `Vec<f32>`
+/// logit row is returned alongside `Record` so tolerance gates can compare logits without greedy-token cascade.
+pub fn reference_teacher_forced(
+    path: &dyn StepPath,
+    w: &Workload,
+    forced_tail: &[Vec<u32>],
+) -> (Vec<Record>, Vec<Vec<Vec<f32>>>) {
+    assert_eq!(forced_tail.len(), w.prompts.len(), "forced_tail lane count mismatch");
+    let work = w.work();
+    let mut records = Vec::with_capacity(w.prompts.len());
+    let mut all_rows = Vec::with_capacity(w.prompts.len());
+    for (lane_idx, toks) in w.prompts.iter().enumerate() {
+        assert!(
+            forced_tail[lane_idx].len() > w.decode,
+            "forced_tail[{lane_idx}] needs at least {} tokens",
+            w.decode + 1
+        );
+        let l = path.new_lane(toks, w.len() + 1);
+        let mut r = Record::default();
+        let mut lane_rows = Vec::with_capacity(work.len());
+        let mut tail_idx = 0usize;
+        for &(p0, t, dec) in &work {
+            if dec {
+                path.decode(&[(l, p0)]);
+            } else {
+                path.prefill(&[(l, p0, t)]);
+            }
+            let lg = path.logits(0);
+            assert!(
+                lg.iter().all(|x| x.is_finite()),
+                "poolgate reference_teacher_forced produced nonfinite logit at step {}",
+                r.steps.len()
+            );
+            r.steps.push(fnv(&lg));
+            if dec || p0 + t == toks.len() {
+                r.tokens.push(argmax(&lg));
+                let forced_tok = forced_tail[lane_idx][tail_idx];
+                tail_idx += 1;
+                path.set_token(l, p0 + t, forced_tok);
+            }
+            lane_rows.push(lg);
+        }
+        path.end_lane(l);
+        records.push(r);
+        all_rows.push(lane_rows);
+    }
+    (records, all_rows)
+}
+
+/// Teacher-forced poisoned candidate run: poisons every unreferenced/saved pool slot on every step and checks GPU
+/// completion, finite logits, and stray writes identically to [`poisoned`], while feeding `forced_tail[lane]` tokens
+/// and returning every step's `Vec<f32>` logit row per lane for tolerance comparison.
+pub fn poisoned_teacher_forced(
+    cand: &dyn Candidate,
+    w: &Workload,
+    forced_tail: &[Vec<u32>],
+) -> (Report, Vec<Vec<Vec<f32>>>) {
+    assert_eq!(forced_tail.len(), w.prompts.len(), "forced_tail lane count mismatch");
+    let work = w.work();
+    let n = w.prompts.len();
+    for (i, tail) in forced_tail.iter().enumerate() {
+        assert!(tail.len() > w.decode, "forced_tail[{i}] needs at least {} tokens", w.decode + 1);
+    }
+    let mut lane: Vec<Option<LaneId>> = vec![None; n];
+    let mut next = vec![0usize; n];
+    let mut tail_idx = vec![0usize; n];
+    let mut rec = vec![Record::default(); n];
+    let mut all_rows: Vec<Vec<Vec<f32>>> = vec![Vec::with_capacity(work.len()); n];
+    let (mut steps, mut poisoned_n, mut saved_n, mut absent) = (0, 0, 0, 0);
+    let mut stray_writes = Vec::new();
+    let mut round = 0;
+    while next.iter().any(|&k| k < work.len()) {
+        for i in 0..n {
+            if lane[i].is_none() && next[i] == 0 && round >= i % 3 {
+                lane[i] = Some(cand.new_lane(&w.prompts[i], w.len() + 1));
+            }
+        }
+        for dec in [false, true] {
+            let who: Vec<usize> = (0..n)
+                .filter(|&i| lane[i].is_some() && next[i] < work.len() && work[next[i]].2 == dec)
+                .collect();
+            if who.is_empty() {
+                continue;
+            }
+            let dec_spans: Vec<(LaneId, usize)> = if dec {
+                who.iter().map(|&i| (lane[i].unwrap(), work[next[i]].0)).collect()
+            } else {
+                Vec::new()
+            };
+            let pf_spans: Vec<(LaneId, usize, usize)> = if !dec {
+                who.iter().map(|&i| { let (p0, t, _) = work[next[i]]; (lane[i].unwrap(), p0, t) }).collect()
+            } else {
+                Vec::new()
+            };
+            if dec {
+                cand.prepare_decode(&dec_spans);
+            } else {
+                cand.prepare_prefill(&pf_spans);
+            }
+            let live: Vec<usize> = (0..n).filter(|&i| lane[i].is_some()).collect();
+            let tables: Vec<Vec<(BlockKind, Slot)>> = live.iter().map(|&i| cand.lane_slots(lane[i].unwrap())).collect();
+            let stepping: Vec<usize> = who.iter().map(|i| live.iter().position(|j| j == i).unwrap()).collect();
+            let ps = plans(cand, &tables, &stepping, true);
+            let (StepGuard { saved, checked_poison }, done) = apply_with_guard_ref(cand, &ps, None);
+            let stepping_ids: Vec<LaneId> = who.iter().map(|&i| lane[i].unwrap()).collect();
+            cand.note_applied(&stepping_ids, &saved);
+            poisoned_n += done.poisoned;
+            saved_n += done.saved;
+            absent += done.absent;
+            if dec {
+                cand.decode(&dec_spans);
+            } else {
+                cand.prefill(&pf_spans);
+            }
+            if let Err(errs) = restore_checked(cand, StepGuard { saved, checked_poison }) {
+                for err in errs {
+                    stray_writes.push(format!("step {steps}: {err}"));
+                }
+            }
+            cand.note_restored();
+            steps += 1;
+            for (k, &i) in who.iter().enumerate() {
+                let (p0, t, _) = work[next[i]];
+                let lg = cand.logits(k);
+                if !lg.iter().all(|x| x.is_finite()) {
+                    stray_writes.push(format!("lane {i}: nonfinite logit at step {}", rec[i].steps.len()));
+                }
+                rec[i].steps.push(fnv(&lg));
+                if dec || p0 + t == w.prompts[i].len() {
+                    rec[i].tokens.push(argmax(&lg));
+                    let forced_tok = forced_tail[i][tail_idx[i]];
+                    tail_idx[i] += 1;
+                    cand.set_token(lane[i].unwrap(), p0 + t, forced_tok);
+                }
+                all_rows[i].push(lg);
+                next[i] += 1;
+            }
+        }
+        for i in 0..n {
+            if next[i] == work.len() {
+                if let Some(l) = lane[i].take() {
+                    cand.end_lane(l);
+                }
+            }
+        }
+        round += 1;
+    }
+    (
+        Report {
+            records: rec,
+            steps,
+            poisoned: poisoned_n,
+            saved: saved_n,
+            absent,
+            sabotaged: None,
+            stray_writes,
+        },
+        all_rows,
+    )
+}
+
 /// The lanes other than lane poisoned whose records differ from the reference. A sabotaged run poisons one lane's own
 /// slots in one step; lanes share no unpoisoned cache with a sabotaged lane, so every other lane must still match, or
 /// something the engine shares across lanes carried the poison over (the sliding-window scratch tail, src/engine.rs,

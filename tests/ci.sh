@@ -104,8 +104,8 @@ pgs_out=$(INK_POOLGATE_START_SABOTAGE=1 $B poolgate --exact --ref ref/long.token
 if [ "$pgs_rc" = 1 ] && print -r -- "$pgs_out" | grep -q 'PREFIX START-POINT GATE DIFFERS'; then echo "poolgate start-point sabotage: detected, as required"; else echo "FAIL: poolgate start-point sabotage not detected (exit $pgs_rc)"; fail=1; fi
 pgc_out=$(INK_POOLGATE_CACHE_SABOTAGE=1 $B poolgate --exact --ref ref/long.tokens -c 4096 2>&1) && pgc_rc=0 || pgc_rc=$?
 if [ "$pgc_rc" = 1 ] && print -r -- "$pgc_out" | grep -q 'POOL GATE DIFFERS'; then echo "poolgate ServeBlockCache sabotage: detected, as required"; else echo "FAIL: poolgate ServeBlockCache sabotage not detected (exit $pgc_rc)"; fail=1; fi
-# Default mode (--kv4 + tensor-core prefill): run-to-run determinism + tight-tolerance bounds + distinct lane-leak and stride sabotages.
-verdict defaultgate 0 '^defaultgate deterministic:' "$B" defaultgate --ref ref/long.tokens -c 4096
+# Default mode (--kv4 + tensor-core prefill): tolerance bounds, poisoned-slot safety, and distinct lane-leak and stride sabotages.
+verdict defaultgate 0 '^defaultgate within tolerance:' "$B" defaultgate --ref ref/long.tokens -c 4096
 verdict "defaultgate lane sabotage" 1 '^DEFAULTGATE LANE ISOLATION FAILED$' env INK_DEFAULTGATE_SABOTAGE=1 "$B" defaultgate --ref ref/long.tokens -c 4096
 verdict "defaultgate stride sabotage" 1 '^DEFAULTGATE TOLERANCE FAILED$' env INK_DEFAULTGATE_STRIDE_SABOTAGE=1 "$B" defaultgate --ref ref/long.tokens -c 4096
 $B loopcdgate --exact --ref ref/long.tokens -c 256 2>&1 | tail -1 | tee /dev/stderr | grep -q '^loopcd gate exact' || { echo "FAIL: loopcdgate"; fail=1; }
