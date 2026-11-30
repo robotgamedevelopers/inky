@@ -682,7 +682,7 @@ struct PendingRestore {
 /// Only blocks leaving the sliding window during this span need their table entries cleared.
 /// A cached prefix binds the still-live window at its checkpoint, so the same range applies on a hit.
 fn newly_expired_window_blocks(start: usize, end: usize) -> std::ops::Range<usize> {
-    let first_needed = |pos: usize| pos.saturating_sub(EXT - 1) / BLOCK;
+    let first_needed = |pos: usize| crate::blocks::first_live_window_block_at(pos, EXT, BLOCK);
     first_needed(start)..first_needed(end)
 }
 

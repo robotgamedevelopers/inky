@@ -1648,6 +1648,16 @@ fn dspark_wide_verify_prune_and_sync_preserves_window_blocks_across_all_boundari
         cache.ensure_span_blocks(&mut pools, tbl, *p0, 1).unwrap();
         sync_span_table_slices(tbl, &pools, *p0, 1, fg, wg).unwrap();
     }
+
+    // 3. Negative control: clearing a STILL-REQUIRED Window block (>= first_live_window_block_at(1727) = 11)
+    // MUST be rejected by `sync_committed_table_slices`.
+    {
+        let (tbl, _, fg, wg, p0) = &mut lanes[0];
+        let req_win = crate::blocks::first_live_window_block_at(*p0, EXT, KV_BLOCK) as u32;
+        tbl.clear_kind_entry(&mut pools.window, crate::blocks::BlockIndex::new(req_win)).unwrap();
+        let err = sync_committed_table_slices(tbl, &pools, *p0, fg, wg).unwrap_err();
+        assert!(err.contains(&format!("missing required Window block {req_win}")), "unexpected error: {err}");
+    }
 }
 
 #[test]

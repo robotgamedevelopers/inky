@@ -2409,6 +2409,7 @@ fn scheduler(
                                                         0,
                                                     );
                                                 }
+                                                eng.sync_committed_lane_block_table(&l.lane, p0);
                                                 let _ = planner.request_cancel(i);
                                                 continue;
                                             }

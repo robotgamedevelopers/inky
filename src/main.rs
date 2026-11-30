@@ -8383,6 +8383,14 @@ fn main() {
             }
             return;
         }
+        Some("verify-window-trace") => {
+            let path = raw.get(2).map(|s| s.as_str()).unwrap_or("specs/VerifyWindowRingTraceData.tla");
+            if let Err(e) = blocks::write_verify_window_trace(path) {
+                eprintln!("verify-window-trace: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Some("tune-memory") => {
             memd::install(&raw[2..]);
             return;

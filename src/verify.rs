@@ -411,19 +411,17 @@ impl<'a> PagedVerifyLane<'a> {
             }
         }
         self.written = target_end;
-        // Sync any cleared draft-block GPU table entries back to `CLEARED_GPU_TABLE_ENTRY` (`u64::MAX`).
-        if target_end > 0 {
-            self.eng
-                .sync_lane_block_table(&self.lane, target_end - 1, 1);
-        }
+        // Prune expired window blocks first, then flush both released draft blocks and pruned
+        // window blocks to GPU `CLEARED_GPU_TABLE_ENTRY` (`u64::MAX`).
         self.prune_expired_window(target_end);
+        self.eng.sync_committed_lane_block_table(&self.lane, target_end);
     }
 
     pub fn prune_expired_window(&self, end_pos: usize) {
         if end_pos == 0 {
             return;
         }
-        let min_win_blk = end_pos.saturating_sub(WINDOW) / BLOCK;
+        let min_win_blk = crate::blocks::first_live_window_block_at(end_pos, WINDOW, BLOCK);
         if min_win_blk == 0 {
             return;
         }
