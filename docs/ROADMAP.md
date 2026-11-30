@@ -739,6 +739,7 @@ inky's definition of done, and the work that serves nova-sprint's width plan (ma
 | Shared prefix KV for lanes working the same card | ❌ |
 | Memory per lane, measured at nova-sprint's real contexts and cut where lanes are memory-bound | ❌ |
 | Reliability under load: hours at full width with no stall, drop or wrong reply | ❌ |
+| Floodgates: shallow-loop multi-token drafting for a looped model, judged at lane width | ❌ |
 | complete | 0% |
 
 [Source data](roadmap.sexp)
