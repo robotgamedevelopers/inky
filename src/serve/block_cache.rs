@@ -3827,7 +3827,7 @@ impl ServeBlockCache {
     /// - Updates unsealed `SlotRecord::length` for retained blocks in `[p0, p0 + n_keep)` without
     ///   ever sealing speculative/decode blocks into `EntryTree`.
     /// - Prunes expired `Window` blocks ONLY up to `p0 + n_keep` (never to the rejected draft end).
-    pub fn finish_verify_span(
+    fn finish_verify_span(
         &mut self,
         pools: &mut BlockPools,
         tbl: &mut BlockTable,

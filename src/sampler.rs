@@ -21,6 +21,7 @@ pub struct Sampler {
     pub top_k: usize,
     pub top_p: f32,
     pub softcap: f32,
+    pub draft_softcap: f32,
     state: u64,
     cand: Vec<(f32, u32)>,
 }
@@ -28,7 +29,22 @@ pub struct Sampler {
 impl Sampler {
     /// `top_k == 0` disables top-k truncation (full-vocab sampling with monotonic `atanh` logit cut).
     pub fn new(temp: f32, top_k: usize, top_p: f32, softcap: f32, seed: u64) -> Sampler {
-        Sampler { temp, top_k, top_p, softcap, state: seed ^ 0x9E37_79B9_7F4A_7C15, cand: Vec::with_capacity(256) }
+        Sampler {
+            temp,
+            top_k,
+            top_p,
+            softcap,
+            draft_softcap: softcap,
+            state: seed ^ 0x9E37_79B9_7F4A_7C15,
+            cand: Vec::with_capacity(256),
+        }
+    }
+
+    /// Override the logit softcap applied to speculative draft rows in [`Self::verify_round_with_ban`]
+    /// (`0.0` when draft logits are un-capped suffix log-weights rather than neural pre-tanh logits).
+    pub fn with_draft_softcap(mut self, draft_softcap: f32) -> Self {
+        self.draft_softcap = draft_softcap;
+        self
     }
 
     pub fn greedy(&self) -> bool { self.temp <= 0.0 }
@@ -432,7 +448,7 @@ impl Sampler {
                 by_token.insert(token, Mass { token, p: weight / target_total, q: 0.0 });
             }
         }
-        let draft_total = self.prepare_row(draft, None, self.softcap).expect("invalid draft sampling row");
+        let draft_total = self.prepare_row(draft, None, self.draft_softcap).expect("invalid draft sampling row");
         for &(weight, token) in &self.cand {
             if weight > 0.0 {
                 by_token.entry(token).or_insert(Mass { token, p: 0.0, q: 0.0 }).q = weight / draft_total;

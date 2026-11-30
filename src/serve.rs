@@ -1592,9 +1592,13 @@ fn scheduler(
                 eng.on(&lanes[i].lane).set_tokens(0, &j.toks);
                 health.end_step_ok(Instant::now());
                 timing.prep = prep_began.elapsed();
-                let sampler = Sampler::new(j.temp, j.top_k, j.top_p, eng.softcap, j.seed);
+                let draft_sc = dspark_rt
+                    .as_ref()
+                    .map_or(eng.softcap, |rt| rt.drafter.draft_softcap());
+                let sampler = Sampler::new(j.temp, j.top_k, j.top_p, eng.softcap, j.seed)
+                    .with_draft_softcap(draft_sc);
                 // once per request, not per round and not per emitted token
-                let draft_sampler = Sampler::draft(j.temp, j.top_k, j.top_p, eng.softcap, j.seed);
+                let draft_sampler = Sampler::draft(j.temp, j.top_k, j.top_p, draft_sc, j.seed);
                 let think = ThinkBudget::new(j.thinking_budget);
                 let tool_grammar =
                     j.tool_catalog.as_ref().map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()));
@@ -2129,18 +2133,23 @@ fn scheduler(
                             let p0 = a.n_past;
                             let rem_tokens = a.job.max.saturating_sub(a.gen);
                             let rem_ctx = eng.max_ctx.saturating_sub(p0 + 2);
-                            let max_k = rem_tokens.saturating_sub(1).min(rem_ctx).min(ds_rt.draft_k);
+                            let raw_max_k = rem_tokens.saturating_sub(1).min(rem_ctx).min(ds_rt.draft_k);
                             let think_ok = a.think.budget == 0
                                 || !a.think.in_think
                                 || a.think.used + ds_rt.draft_k < a.think.budget;
                             let grammar_ok = !a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
-                            let eligible = a.n_past >= a.pf_end
+                            let base_ok = a.n_past >= a.pf_end
                                 && a.pending.is_some()
                                 && a.job.loopcd_omega == 0.0
                                 && think_ok
                                 && grammar_ok
-                                && max_k >= 1;
-                            VerifyLaneEligibility { lane: i, p0, max_k, kv_cap: eng.max_ctx, eligible }
+                                && raw_max_k >= 1;
+                            let has_hit = base_ok
+                                && ds_rt
+                                    .drafter
+                                    .has_suffix_hit(&a.history, a.think.ban_token(&sp));
+                            let max_k = if has_hit { raw_max_k } else { 0 };
+                            VerifyLaneEligibility { lane: i, p0, max_k, kv_cap: eng.max_ctx, eligible: base_ok }
                         })
                         .collect();
                     match select_verify_or_decode_fallback(
@@ -2155,10 +2164,34 @@ fn scheduler(
                                 ds_rt.telemetry.capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                        DecodeStepDispatch::Verify { lanes: v_lanes, k } => {
-                            if eng.check_verify_capacity(v_lanes.len(), k).is_err() {
+                        DecodeStepDispatch::Verify { lanes: v_lanes, k: max_shared_k } => {
+                            let mut proposals = Vec::with_capacity(v_lanes.len());
+                            for &i in &v_lanes {
+                                let a = lanes[i].job.as_mut().unwrap();
+                                let p0 = a.n_past;
+                                let need_logits = !a.sampler.greedy();
+                                let ban = a.think.ban_token(&sp);
+                                let prop = ds_rt.drafter.propose(
+                                    &a.history,
+                                    max_shared_k,
+                                    need_logits,
+                                    ban,
+                                    &mut a.draft_sampler,
+                                );
+                                proposals.push((p0, ban, prop));
+                            }
+                            let k = proposals
+                                .iter()
+                                .map(|(_, _, p)| p.tokens.len())
+                                .min()
+                                .unwrap_or(0)
+                                .min(max_shared_k);
+                            if k >= 1 && eng.check_verify_capacity(v_lanes.len(), k).is_err() {
                                 ds_rt.telemetry.capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
-                            } else {
+                            } else if k >= 1 {
+                                for (_, _, prop) in &mut proposals {
+                                    prop.truncate(k, eng.n_vocab);
+                                }
                                 let mut allocated_per_lane: Vec<(
                                     usize,
                                     Vec<(crate::blocks::BlockKind, crate::blocks::BlockIndex)>,
@@ -2188,22 +2221,9 @@ fn scheduler(
                                     }
                                 }
                                 if alloc_ok {
-                                    let mut proposals = Vec::with_capacity(v_lanes.len());
-                                    for &i in &v_lanes {
-                                        let a = lanes[i].job.as_mut().unwrap();
-                                        let anchor = a.pending.unwrap();
-                                        let p0 = a.n_past;
-                                        let need_logits = !a.sampler.greedy();
-                                        let ban = a.think.ban_token(&sp);
-                                        let prop = ds_rt.drafter.propose(
-                                            &a.history,
-                                            k,
-                                            need_logits,
-                                            ban,
-                                            &mut a.draft_sampler,
-                                        );
+                                    for (&i, &(p0, _, _)) in v_lanes.iter().zip(&proposals) {
+                                        let anchor = lanes[i].job.as_ref().unwrap().pending.unwrap();
                                         eng.on(&lanes[i].lane).set_tokens(p0, &[anchor]);
-                                        proposals.push((p0, ban, prop));
                                     }
                                     let spans: Vec<Span> = v_lanes
                                         .iter()
@@ -2252,13 +2272,18 @@ fn scheduler(
                                                     let l = &mut lanes[i];
                                                     eng.rollback_verify(&l.lane, si, 0);
                                                     let mut tbl = l.lane.block_table().borrow_mut();
-                                                    cache.finish_verify_span(
+                                                    cache.finish_verify_span_and_sync(
                                                         &mut pools,
                                                         &mut tbl,
                                                         &mut l.blocks,
                                                         &alloc,
                                                         p0,
                                                         0,
+                                                        |pools, tbl, end| {
+                                                            eng.sync_committed_lane_block_table_with(
+                                                                pools, tbl, &l.lane, end,
+                                                            );
+                                                        },
                                                     );
                                                 }
                                             }
@@ -2335,7 +2360,7 @@ fn scheduler(
                                                     &dtoks_flat,
                                                     &dlg_flat,
                                                     &params,
-                                                    eng.softcap,
+                                                    ds_rt.drafter.draft_softcap(),
                                                 )
                                             }) {
                                                 Ok(outs) => {
@@ -2388,7 +2413,7 @@ fn scheduler(
                                                                 &prop.logits,
                                                                 &[param],
                                                                 eng.softcap,
-                                                                eng.softcap,
+                                                                ds_rt.drafter.draft_softcap(),
                                                             )
                                                         })
                                                         .map(|mut v| v.pop().unwrap().emitted);
@@ -2535,13 +2560,18 @@ fn scheduler(
                                                     {
                                                         let mut pools = eng.block_pool().borrow_mut();
                                                         let mut tbl = l.lane.block_table().borrow_mut();
-                                                        cache.finish_verify_span(
+                                                        cache.finish_verify_span_and_sync(
                                                             &mut pools,
                                                             &mut tbl,
                                                             &mut l.blocks,
                                                             &alloc,
                                                             p0,
                                                             0,
+                                                            |pools, tbl, end| {
+                                                                eng.sync_committed_lane_block_table_with(
+                                                                    pools, tbl, &l.lane, end,
+                                                                );
+                                                            },
                                                         );
                                                     }
                                                     l.fail(eng, &mut cache, err, metrics, &mut tick_seq);
