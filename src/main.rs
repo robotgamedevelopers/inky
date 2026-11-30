@@ -3821,6 +3821,7 @@ fn defaultgate(o: &Opts) {
 
     let lane_sabotage = std::env::var("INK_DEFAULTGATE_SABOTAGE").is_ok_and(|v| !v.is_empty() && v != "0");
     let stride_sabotage = std::env::var("INK_DEFAULTGATE_STRIDE_SABOTAGE").is_ok_and(|v| !v.is_empty() && v != "0");
+    let poison_sabotage = std::env::var("INK_DEFAULTGATE_POISON_SABOTAGE").is_ok_and(|v| !v.is_empty() && v != "0");
     let long_toks: Vec<u32> = std::fs::read_to_string(&o.reference)
         .expect("--ref FILE.tokens")
         .lines()
@@ -3871,8 +3872,6 @@ fn defaultgate(o: &Opts) {
     engine::KV8.store(false, Ordering::Relaxed);
     engine::SPARSE_TOPK.store(0, Ordering::Relaxed);
     let softcap_c;
-    let ex_iso0: Vec<f32>;
-    let ex_iso1: Vec<f32>;
     let mut exact_rows: Vec<(String, Vec<f32>)> = Vec::new();
     {
         let eng_ex = Engine::load(&o.model, o.ctx);
@@ -3884,23 +3883,6 @@ fn defaultgate(o: &Opts) {
         eng_ex.ensure_batch(eng_ex.chunk);
         eng_ex.ensure_dbatch(2);
         let lane = Lane::new(&eng_ex);
-        let exact_decode_at_256 = |seq: &[u32]| -> Vec<f32> {
-            let r = eng_ex.on(&lane);
-            r.reset();
-            r.reserve(264, false);
-            r.set_tokens(0, seq);
-            let cb = eng_ex.gpu.cmd();
-            r.encode_prefill(&cb, 0, 256, false, false);
-            cb.commit();
-            wait_gate(&cb, "defaultgate exact iso prefill", 0);
-            let cb2 = eng_ex.gpu.cmd();
-            eng_ex.encode_decode(&cb2, &[Span { lane: &lane, p0: 256, t: 1 }], true, false);
-            cb2.commit();
-            wait_gate(&cb2, "defaultgate exact iso decode", 256);
-            eng_ex.span_logits(0).to_vec()
-        };
-        ex_iso0 = exact_decode_at_256(iso_seq0);
-        ex_iso1 = exact_decode_at_256(iso_seq1);
 
         for &(name, ptoks, ndec) in &prompts {
             let r = eng_ex.on(&lane);
@@ -3945,18 +3927,20 @@ fn defaultgate(o: &Opts) {
         !eng_def.exact && eng_def.kv4 && !eng_def.kv8,
         "defaultgate candidate must run default --kv4 mode"
     );
-    if eng_def.hgemm {
-        assert!(
-            eng_def.arith_knobs().split_attn,
-            "defaultgate candidate on M5 must run tensor-core prefill (`split_attn == true`)"
-        );
-    }
+    let def_arith = eng_def.prefill_arith_mode();
     eng_def.ensure_batch(eng_def.chunk);
     eng_def.ensure_dbatch(4);
 
     let mut bad: Vec<String> = Vec::new();
     let mut lane_iso_failed = false;
     let mut tol_failed = false;
+    let mut vacuous_poison_failed = false;
+    if eng_def.use_mpp && (def_arith != crate::blocks::PrefillArithMode::MppHalfTensorCore || !eng_def.arith_knobs().split_attn) {
+        bad.push(format!(
+            "defaultgate candidate on MPP GPU fell back from MppHalfTensorCore to {def_arith:?} (split_attn={})",
+            eng_def.arith_knobs().split_attn
+        ));
+    }
 
     // 2a. Teacher-forced 3-lane paged `ServeBlockCache` with poisoned unused/saved pool slots vs unpoisoned Layer 2:
     //     - Fails closed on any stray write into poisoned/saved slots, GPU command failure, nonfinite logit, or
@@ -3971,16 +3955,24 @@ fn defaultgate(o: &Opts) {
             .collect();
         let (want_l2_rec, want_l2_rows) =
             poolgate::reference_teacher_forced(&poolgate::Layer2::new(&eng_def, 3), &w, &forced_tail);
+        if poison_sabotage {
+            println!("INK_DEFAULTGATE_POISON_SABOTAGE: skipping slot poisoning on run_a to test non-vacuous poison guard");
+        }
         let cand_a = poolgate::ServePoolCandidate::new(&eng_def, 3, 96, false);
-        let (run_a, rows_a) = poolgate::poisoned_teacher_forced(&cand_a, &w, &forced_tail);
+        let (run_a, rows_a) = poolgate::poisoned_teacher_forced(&cand_a, &w, &forced_tail, poison_sabotage);
         cand_a.shutdown();
         let cand_b = poolgate::ServePoolCandidate::new(&eng_def, 3, 96, false);
-        let (run_b, rows_b) = poolgate::poisoned_teacher_forced(&cand_b, &w, &forced_tail);
+        let (run_b, rows_b) = poolgate::poisoned_teacher_forced(&cand_b, &w, &forced_tail, false);
         cand_b.shutdown();
 
         for (tag, rep) in [("run_a", &run_a), ("run_b", &run_b)] {
-            for sw in &rep.stray_writes {
-                bad.push(format!("defaultgate poisoned {tag} safety violation: {sw}"));
+            if rep.poisoned == 0 {
+                vacuous_poison_failed = true;
+            }
+            if let Err(errs) = poolgate::check_report_safety(rep) {
+                for sw in errs {
+                    bad.push(format!("defaultgate poisoned {tag} safety violation: {sw}"));
+                }
             }
         }
         for (tag, cand_rows) in [("run_a", &rows_a), ("run_b", &rows_b)] {
@@ -4015,11 +4007,31 @@ fn defaultgate(o: &Opts) {
     }
 
     // 2b. Multi-lane decode isolation check (2 distinct lanes at `long[..256]` and `long[64..320]`):
-    // Both lane 0 and lane 1 are compared within tolerance against their lossless `--exact` teacher-forced references.
+    // Both lane 0 and lane 1 are compared within tolerance (`DEFAULT_VS_EXACT_MAX_KL`, `DEFAULT_VS_EXACT_MAX_ABS`)
+    // against their teacher-forced solo decode references (no bit-equality or 1e-5 batch-invariance requirement).
     // Under `INK_DEFAULTGATE_SABOTAGE=1`, swap the two decode spans at step 0 (seeded finite cross-lane leak).
     let mut max_iso_kl = 0.0f64;
     let mut max_iso_abs = 0.0f32;
     {
+        let solo_ref_for = |seq: &[u32]| -> Vec<f32> {
+            let l_solo = Lane::new(&eng_def);
+            let r = eng_def.on(&l_solo);
+            r.reset();
+            r.reserve(264, false);
+            r.set_tokens(0, seq);
+            let cb = eng_def.gpu.cmd();
+            r.encode_prefill(&cb, 0, 256, false, false);
+            cb.commit();
+            wait_gate(&cb, "defaultgate solo-ref prefill", 0);
+            let cb2 = eng_def.gpu.cmd();
+            eng_def.encode_decode(&cb2, &[Span { lane: &l_solo, p0: 256, t: 1 }], true, false);
+            cb2.commit();
+            wait_gate(&cb2, "defaultgate solo-ref decode", 256);
+            eng_def.span_logits(0).to_vec()
+        };
+        let want_solo0 = solo_ref_for(iso_seq0);
+        let want_solo1 = solo_ref_for(iso_seq1);
+
         let l0 = Lane::new(&eng_def);
         let l1 = Lane::new(&eng_def);
         for (l, seq) in [(&l0, iso_seq0), (&l1, iso_seq1)] {
@@ -4044,7 +4056,7 @@ fn defaultgate(o: &Opts) {
         wait_gate(&cb, "defaultgate batch-iso decode", 256);
         let got_batch0 = eng_def.span_logits(0).to_vec();
         let got_batch1 = eng_def.span_logits(1).to_vec();
-        for (lane_idx, want_ex, got_batch) in [(0usize, &ex_iso0, &got_batch0), (1usize, &ex_iso1, &got_batch1)] {
+        for (lane_idx, want_ex, got_batch) in [(0usize, &want_solo0, &got_batch0), (1usize, &want_solo1, &got_batch1)] {
             match check_logit_tolerance_row(
                 want_ex,
                 got_batch,
@@ -4192,6 +4204,9 @@ fn defaultgate(o: &Opts) {
         for b in &bad {
             println!("{b}");
         }
+        if vacuous_poison_failed {
+            println!("DEFAULTGATE POISON CHECK VACUOUS");
+        }
         if lane_iso_failed {
             println!("DEFAULTGATE LANE ISOLATION FAILED");
         }
@@ -4201,9 +4216,15 @@ fn defaultgate(o: &Opts) {
         println!("DEFAULT TOLERANCE GATE FAILED");
         std::process::exit(1);
     }
-    println!(
-        "defaultgate within tolerance: paged max_kl={max_pg_kl:.5} max_abs={max_pg_abs:.4}, 2-lane max_kl={max_iso_kl:.5} max_abs={max_iso_abs:.4}, vs --exact mean_kl={mean_ex_kl:.5} max_kl={max_ex_kl:.5} max_abs={max_ex_abs:.4}"
-    );
+    if def_arith == crate::blocks::PrefillArithMode::MppHalfTensorCore {
+        println!(
+            "defaultgate within tolerance: paged max_kl={max_pg_kl:.5} max_abs={max_pg_abs:.4}, 2-lane max_kl={max_iso_kl:.5} max_abs={max_iso_abs:.4}, vs --exact mean_kl={mean_ex_kl:.5} max_kl={max_ex_kl:.5} max_abs={max_ex_abs:.4}"
+        );
+    } else {
+        println!(
+            "defaultgate fallback ({def_arith:?}) within tolerance: paged max_kl={max_pg_kl:.5} max_abs={max_pg_abs:.4}, 2-lane max_kl={max_iso_kl:.5} max_abs={max_iso_abs:.4}, vs --exact mean_kl={mean_ex_kl:.5} max_kl={max_ex_kl:.5} max_abs={max_ex_abs:.4}"
+        );
+    }
 }
 
 /// dev, layer 3's output gate (src/poolgate.rs): lanes run together over production `ServeBlockCache` with every pool

@@ -475,6 +475,7 @@ pub fn poisoned_teacher_forced(
     cand: &dyn Candidate,
     w: &Workload,
     forced_tail: &[Vec<u32>],
+    skip_poison: bool,
 ) -> (Report, Vec<Vec<Vec<f32>>>) {
     assert_eq!(forced_tail.len(), w.prompts.len(), "forced_tail lane count mismatch");
     let work = w.work();
@@ -521,24 +522,32 @@ pub fn poisoned_teacher_forced(
             let live: Vec<usize> = (0..n).filter(|&i| lane[i].is_some()).collect();
             let tables: Vec<Vec<(BlockKind, Slot)>> = live.iter().map(|&i| cand.lane_slots(lane[i].unwrap())).collect();
             let stepping: Vec<usize> = who.iter().map(|i| live.iter().position(|j| j == i).unwrap()).collect();
-            let ps = plans(cand, &tables, &stepping, true);
-            let (StepGuard { saved, checked_poison }, done) = apply_with_guard_ref(cand, &ps, None);
-            let stepping_ids: Vec<LaneId> = who.iter().map(|&i| lane[i].unwrap()).collect();
-            cand.note_applied(&stepping_ids, &saved);
-            poisoned_n += done.poisoned;
-            saved_n += done.saved;
-            absent += done.absent;
-            if dec {
-                cand.decode(&dec_spans);
-            } else {
-                cand.prefill(&pf_spans);
-            }
-            if let Err(errs) = restore_checked(cand, StepGuard { saved, checked_poison }) {
-                for err in errs {
-                    stray_writes.push(format!("step {steps}: {err}"));
+            if skip_poison {
+                if dec {
+                    cand.decode(&dec_spans);
+                } else {
+                    cand.prefill(&pf_spans);
                 }
+            } else {
+                let ps = plans(cand, &tables, &stepping, true);
+                let (StepGuard { saved, checked_poison }, done) = apply_with_guard_ref(cand, &ps, None);
+                let stepping_ids: Vec<LaneId> = who.iter().map(|&i| lane[i].unwrap()).collect();
+                cand.note_applied(&stepping_ids, &saved);
+                poisoned_n += done.poisoned;
+                saved_n += done.saved;
+                absent += done.absent;
+                if dec {
+                    cand.decode(&dec_spans);
+                } else {
+                    cand.prefill(&pf_spans);
+                }
+                if let Err(errs) = restore_checked(cand, StepGuard { saved, checked_poison }) {
+                    for err in errs {
+                        stray_writes.push(format!("step {steps}: {err}"));
+                    }
+                }
+                cand.note_restored();
             }
-            cand.note_restored();
             steps += 1;
             for (k, &i) in who.iter().enumerate() {
                 let (p0, t, _) = work[next[i]];
@@ -590,11 +599,22 @@ pub fn leaked(want: &[Record], got: &Report, poisoned: usize) -> Vec<usize> {
 
 /// The reference against the poisoned candidate: Ok(lines) when every lane matches at every step, Err(lines) naming
 /// the first difference of each lane that differs.
+/// Verify that a poisoned candidate report actually poisoned at least one slot (`poisoned > 0`) and recorded
+/// zero stray writes or nonfinite logits.
+pub fn check_report_safety(got: &Report) -> Result<(), Vec<String>> {
+    let mut bad = Vec::new();
+    if got.poisoned == 0 {
+        bad.push("zero pool slots were poisoned (vacuous poison check)".into());
+    }
+    bad.extend(got.stray_writes.iter().cloned());
+    if bad.is_empty() { Ok(()) } else { Err(bad) }
+}
+
 pub fn compare(want: &[Record], got: &Report) -> Result<Vec<String>, Vec<String>> {
     if got.records.len() != want.len() {
         return Err(vec![format!("lane count mismatch: candidate returned {} lanes, reference has {}", got.records.len(), want.len())]);
     }
-    let mut bad = got.stray_writes.clone();
+    let mut bad = check_report_safety(got).err().unwrap_or_default();
     for (i, (a, b)) in want.iter().zip(&got.records).enumerate() {
         if let Some(s) = a.steps.iter().zip(&b.steps).position(|(x, y)| x != y) { bad.push(format!("lane {i}: logits differ from step {s}")); }
         else if a.steps.len() != b.steps.len() { bad.push(format!("lane {i}: {} steps, reference {}", b.steps.len(), a.steps.len())); }
@@ -2402,5 +2422,70 @@ mod tests {
         assert_eq!(run_a.records, run_b.records);
         let err = compare(&run_a.records, &run_b).unwrap_err();
         assert!(err.iter().any(|l| l.contains("nonfinite logit")), "expected nonfinite rejection, got {err:?}");
+    }
+
+    #[test]
+    fn vacuous_zero_poison_run_is_rejected_by_safety_and_compare() {
+        struct OneSlotCand {
+            slot_mem: RefCell<Vec<u8>>,
+        }
+        impl StepPath for OneSlotCand {
+            fn new_lane(&self, _toks: &[u32], _cap: usize) -> LaneId { 0 }
+            fn set_token(&self, _lane: LaneId, _pos: usize, _tok: u32) {}
+            fn prefill(&self, _spans: &[(LaneId, usize, usize)]) {}
+            fn decode(&self, _spans: &[(LaneId, usize)]) {}
+            fn logits(&self, _row: usize) -> Vec<f32> { vec![0.25, 0.75, -0.5, 0.1] }
+            fn end_lane(&self, _lane: LaneId) {}
+        }
+        impl PoisonPool for OneSlotCand {
+            fn slot_count(&self, _kind: BlockKind) -> usize { 1 }
+            fn lane_slots(&self, _lane: LaneId) -> Vec<(BlockKind, Slot)> {
+                vec![(BlockKind::Window, slot_at(0)), (BlockKind::Full, slot_at(0))]
+            }
+            fn slot_bytes(&self, _kind: BlockKind, _slot: Slot) -> Option<(*mut u8, usize)> {
+                let mut m = self.slot_mem.borrow_mut();
+                Some((m.as_mut_ptr(), m.len()))
+            }
+        }
+        let w = Workload { prompts: vec![vec![1, 2, 3, 4]], chunks: vec![4], decode: 1 };
+        let cand = OneSlotCand { slot_mem: RefCell::new(vec![0u8; 64]) };
+        let want = reference(&cand, &w);
+        let got_vacuous = poisoned(&cand, &w, false);
+        assert_eq!(got_vacuous.poisoned, 0);
+        let safety_err = check_report_safety(&got_vacuous).unwrap_err();
+        assert!(safety_err.iter().any(|e| e.contains("vacuous poison check")), "got: {safety_err:?}");
+        let cmp_err = compare(&want, &got_vacuous).unwrap_err();
+        assert!(cmp_err.iter().any(|e| e.contains("vacuous poison check")), "got: {cmp_err:?}");
+
+        // Also prove skip_poison=true sabotage on a multi-slot pool triggers vacuous poison rejection:
+        struct MultiSlotCand {
+            slots: RefCell<Vec<Vec<u8>>>,
+        }
+        impl StepPath for MultiSlotCand {
+            fn new_lane(&self, _toks: &[u32], _cap: usize) -> LaneId { 0 }
+            fn set_token(&self, _lane: LaneId, _pos: usize, _tok: u32) {}
+            fn prefill(&self, _spans: &[(LaneId, usize, usize)]) {}
+            fn decode(&self, _spans: &[(LaneId, usize)]) {}
+            fn logits(&self, _row: usize) -> Vec<f32> { vec![0.25, 0.75, -0.5, 0.1] }
+            fn end_lane(&self, _lane: LaneId) {}
+        }
+        impl PoisonPool for MultiSlotCand {
+            fn slot_count(&self, _kind: BlockKind) -> usize { 4 }
+            fn lane_slots(&self, _lane: LaneId) -> Vec<(BlockKind, Slot)> {
+                vec![(BlockKind::Window, slot_at(0)), (BlockKind::Full, slot_at(0))]
+            }
+            fn slot_bytes(&self, _kind: BlockKind, slot: Slot) -> Option<(*mut u8, usize)> {
+                let mut s = self.slots.borrow_mut();
+                let v = &mut s[slot.pool_index().get() as usize];
+                Some((v.as_mut_ptr(), v.len()))
+            }
+        }
+        let mc = MultiSlotCand { slots: RefCell::new(vec![vec![0u8; 64]; 4]) };
+        let tail = vec![vec![1u32, 2, 3]];
+        let (rep_ok, _) = poisoned_teacher_forced(&mc, &w, &tail, false);
+        assert!(rep_ok.poisoned > 0 && check_report_safety(&rep_ok).is_ok());
+        let (rep_sab, _) = poisoned_teacher_forced(&mc, &w, &tail, true);
+        assert_eq!(rep_sab.poisoned, 0);
+        assert!(check_report_safety(&rep_sab).unwrap_err().iter().any(|e| e.contains("vacuous poison check")));
     }
 }

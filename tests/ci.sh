@@ -108,6 +108,7 @@ if [ "$pgc_rc" = 1 ] && print -r -- "$pgc_out" | grep -q 'POOL GATE DIFFERS'; th
 verdict defaultgate 0 '^defaultgate within tolerance:' "$B" defaultgate --ref ref/long.tokens -c 4096
 verdict "defaultgate lane sabotage" 1 '^DEFAULTGATE LANE ISOLATION FAILED$' env INK_DEFAULTGATE_SABOTAGE=1 "$B" defaultgate --ref ref/long.tokens -c 4096
 verdict "defaultgate stride sabotage" 1 '^DEFAULTGATE TOLERANCE FAILED$' env INK_DEFAULTGATE_STRIDE_SABOTAGE=1 "$B" defaultgate --ref ref/long.tokens -c 4096
+verdict "defaultgate vacuous-poison sabotage" 1 '^DEFAULTGATE POISON CHECK VACUOUS$' env INK_DEFAULTGATE_POISON_SABOTAGE=1 "$B" defaultgate --ref ref/long.tokens -c 4096
 $B loopcdgate --exact --ref ref/long.tokens -c 256 2>&1 | tail -1 | tee /dev/stderr | grep -q '^loopcd gate exact' || { echo "FAIL: loopcdgate"; fail=1; }
 # negative control: perturbing one lane's blended LoopCD logit must exit 1 AND report LOOPCD GATE DIFFERS
 lc_out=$(INK_LOOPCDGATE_SABOTAGE=1 $B loopcdgate --exact --ref ref/long.tokens -c 256 2>&1) && lc_rc=0 || lc_rc=$?
