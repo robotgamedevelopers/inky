@@ -1,9 +1,9 @@
 ; docs/roadmap.sexp: the data the tables in ROADMAP.md are generated from (nova-roadmap render).
 (:schema 1
  :root "goal"
- :page (:roadmaps ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later" "research"))
+ :page (:roadmaps ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later" "research" "width" "modes"))
  :nodes
- ((:id "goal" :type :work-set :children ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later" "research"))
+ ((:id "goal" :type :work-set :children ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later" "research" "width" "modes"))
   (:id "audit-cache" :type :roadmap :title "Cache, admission and scheduler models"
    :rows (
      ("audit-cache-spill-identity" "P1 — Keep SSD checkpoint identities unique across restarts and concurrent opens ([#78](https://github.com/robotgamedevelopers/inky/pull/78))")
@@ -1591,4 +1591,53 @@
    :note "Added 2026-11-28 at Glenn's ask. He et al., Recursive Collective Intelligence (arXiv 2611.32606): teams of LLM agents are graded on an equal-budget ladder (beat one agent, a compute-matched majority vote, then compute-matched pass@n); interaction helps when it forwards information across agents (above pass@n at three scales, about a third at 27B), identical 27B agents self-organize into hubs (+18 points), and label-free generations improve their successors for four to six generations. Why it matters here: such teams are many concurrent small lanes sharing long prefixes and exchanging short messages, which is the shape inky serves; equal-budget means tokens per second per joule decide whether a local team beats one big model. A community report (austegard.com on Bluesky) pairs this with Eris's ErisInky fork through a local MCP driven by Haiku 5.5 and reports over 200 tok/s on an M5 Max (unverified by us). Not engine work today: a candidate workload for tools/replay --linked fixtures (fan-out, fact forwarding, hub topologies) and for capacity planning. Read so far: the abstract and the post.")
   (:id "t-research-molt" :type :task :title "Model-architecture watch: Mixture-of-Loops (MoLT) looped models" :state :todo
    :evidence ("https://arxiv.org/abs/2611.34923" "https://github.com/hustvl/MoLT")
-   :note "Layers read keys and values from earlier positions across loops instead of passing the residual between loops, allowing single-traversal decoding. Reported: U-MoLT matches non-looped latency at about 113M parameters. Training-time architecture (400B-token pretrain or 100B-token adaptation), so it applies only if a MoLT-style model ships; then it needs a cross-loop attention path and per-loop KV storage. Moved here from rowan/roadmap-molt @ 77ce37c. Proposed by Rowan, from the paper survey.")))
+   :note "Layers read keys and values from earlier positions across loops instead of passing the residual between loops, allowing single-traversal decoding. Reported: U-MoLT matches non-looped latency at about 113M parameters. Training-time architecture (400B-token pretrain or 100B-token adaptation), so it applies only if a MoLT-style model ships; then it needs a cross-loop attention path and per-loop KV storage. Moved here from rowan/roadmap-molt @ 77ce37c. Proposed by Rowan, from the paper survey.")
+  ; Width (Glenn, 2026-11-29): inky as the local model for nova-sprint's width plan, and the decided mode policy.
+  (:id "width" :type :roadmap :title "Width: the best local model for nova-sprint (2026-11-29)"
+   :rows (
+     ("width-done" "Definition of done: the best local model we can run on the MacBook Pro for nova-sprint, measured by the schema benchmark; frozen to maintenance when gains flatten")
+     ("width-prefill-admission" "Chunked-prefill admission tuned while other lanes decode, with no new kernels first")
+     ("width-card-prefix-kv" "Shared prefix KV for lanes working the same card")
+     ("width-lane-memory" "Memory per lane, measured at nova-sprint's real contexts and cut where lanes are memory-bound")
+     ("width-reliability" "Reliability under load: hours at full width with no stall, drop or wrong reply")
+     )
+   :columns (("done" "done"))
+   :cells (
+     ("width-done" "done" "t-width-done")
+     ("width-prefill-admission" "done" "t-width-prefill-admission")
+     ("width-card-prefix-kv" "done" "t-width-card-prefix-kv")
+     ("width-lane-memory" "done" "t-width-lane-memory")
+     ("width-reliability" "done" "t-width-reliability")
+     ))
+  (:id "modes" :type :roadmap :title "Mode policy (decided 2026-11-29)"
+   :rows (
+     ("mode-exact" "`--exact`: lossless and fully deterministic; the reference, frozen, no speed work")
+     ("mode-default" "Default: fast, lossy, deterministic from run to run, checked against `--exact` within a tolerance")
+     ("mode-sprint" "nova-sprint's mode chosen by measurement on the schema benchmark")
+     ("mode-erisinky" "Any ErisInky import only through the lane-width filter, after the baseline exists")
+     )
+   :columns (("done" "done"))
+   :cells (
+     ("mode-exact" "done" "t-mode-exact")
+     ("mode-default" "done" "t-mode-default")
+     ("mode-sprint" "done" "t-mode-sprint")
+     ("mode-erisinky" "done" "t-mode-erisinky")
+     ))
+  (:id "t-width-done" :type :task :title "Definition of done: the best local model on the MacBook Pro for nova-sprint" :state :todo
+   :note "Why: inky needs an end, or speed work never stops. Done means the best local model we can run on the MacBook Pro (M5 Max) for nova-sprint, measured by nova-sprint's schema benchmark (unique accepted cards merged per wall hour, the conformance curve, cost and the difficulty ceiling; nova-sprint docs/roadmap.sexp, width-measure). When successive changes stop moving that score, inky is frozen to maintenance.")
+  (:id "t-width-prefill-admission" :type :task :title "Chunked-prefill admission tuning while others decode" :state :todo
+   :note "Why: at width, new cards' long prompts arrive while other lanes decode, and today one 4K chunk every 17 decode steps gives TTFT p50 27.7 s at 64 lanes (t-research-prefill-share). Tune admission (chunk size, share, deadlines) with the kernels as they are before any new kernel work. Measure: TTFT p50/p95 for a newly admitted lane and decode tok/s of the running lanes, at the widths nova-sprint uses; the benchmark score.")
+  (:id "t-width-card-prefix-kv" :type :task :title "Shared prefix KV for lanes working the same card" :state :todo
+   :note "Why: nova-sprint's intelligence strategies (best-of-N, writer and reviewer, parallel readers) put several lanes on one card, with the same long prefix (system prompt, card, code read so far). The block cache shares matching prefix blocks; this makes sure lanes on one card actually hit it (aligned start points, the card's prefix kept warm while any of its lanes lives) and counts the misses. Kernel-level shared-prefix attention is t-research-shared-prefix-attn. Measure: prefix hit rate and prefill seconds per lane for N lanes on one card, against N separate cards.")
+  (:id "t-width-lane-memory" :type :task :title "Memory per lane" :state :todo
+   :note "Why: lanes are what width is made of, and memory caps them (docs/README.md: about 41 MiB plus 8.5 KiB per token in the default mode). Measure nova-sprint's real context lengths per lane, and cut per-lane memory (scratch, window pools, KV) where the lane count is memory-bound. Measure: lanes that fit in the MacBook Pro's memory at nova-sprint's context distribution, and the benchmark score at that width.")
+  (:id "t-width-reliability" :type :task :title "Reliability under load" :state :todo
+   :note "Why: a lane that stalls or a reply that comes back malformed costs nova-sprint a card, which erases speed gains. Measure: hours of nova-sprint's real traffic at full width with zero stalls, dropped requests, malformed tool calls or server restarts; every failure found becomes a test (the soak of layer 8 extended to nova-sprint's load).")
+  (:id "t-mode-exact" :type :task :title "--exact: lossless and fully deterministic; the reference, frozen" :state :todo
+   :note "Decided 2026-11-29. Why: one mode must be the truth the others are checked against. --exact (16-bit KV, no sparse top-k or kv-stitch) stays lossless and bit-for-bit deterministic, is frozen, and gets no speed work. Measure: crosspath and the golden checks stay exact on every release.")
+  (:id "t-mode-default" :type :task :title "Default: fast, lossy, run-to-run deterministic, with tolerance checks" :state :todo
+   :note "Decided 2026-11-29. Why: speed comes from lossy choices (kv4, sparse top-k), but results must still repeat and stay near the reference. The default is fast and lossy, gives the same output for the same input from run to run, and is checked against --exact within stated tolerances. Measure: repeat runs bit-identical; divergence from --exact within the tolerance on the quality replay.")
+  (:id "t-mode-sprint" :type :task :title "nova-sprint's mode chosen by measurement" :state :todo
+   :note "Decided 2026-11-29. Why: whether --exact's quality or the default's speed gives more accepted cards is an empirical question. Measure: both modes (and any candidates) on the schema benchmark, alternated on the same M5 Max; the higher scorecard wins.")
+  (:id "t-mode-erisinky" :type :task :title "Any ErisInky import only through the lane-width filter, after the baseline exists" :state :todo
+   :note "Decided 2026-11-29. Why: ErisInky (Eris's fork) reports high single-stream speed (t-research-rci-teams), but inky's job is many lanes. No import before inky's own benchmark baseline exists; then a change is taken only if it improves the score at nova-sprint's lane width, not at one lane. Measure: the scorecard with and without the change, at width.")))
