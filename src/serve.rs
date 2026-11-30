@@ -200,6 +200,12 @@ struct Job {
     cache_namespace: u64,
     tool_catalog: Option<Arc<crate::json_grammar::ToolCatalog>>,
     out: JobOutput,
+    /// Lanes this job's request takes together: `n` for an `n > 1` request (its choices share `seq`,
+    /// `toks` and `cache_namespace`), 1 otherwise.
+    group: usize,
+    /// The other choices of an `n > 1` request, carried inside the first so the scheduler receives the
+    /// whole group in one message and queues it contiguously (see [`push_queued`]).
+    siblings: Vec<Job>,
     // Capacity follows the job through the channel, the scheduler queue and its lane.
     _permit: LanePermit,
 }
@@ -238,8 +244,48 @@ impl Job {
             cache_namespace,
             tool_catalog: None,
             out,
+            group: 1,
+            siblings: Vec::new(),
             _permit: permit,
         }
+    }
+
+    /// Another choice of the same request: the same prompt (the same `Arc`s, so prefix matching between
+    /// the choices is a pointer comparison), sampling, namespace and catalog, with its own seed, output
+    /// and lane permit.
+    fn sibling(&self, seed: u64, out: JobOutput, permit: LanePermit) -> Self {
+        Self {
+            seq: self.seq,
+            queued_at: self.queued_at,
+            toks: self.toks.clone(),
+            block_hashes: self.block_hashes.clone(),
+            max: self.max,
+            temp: self.temp,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            seed,
+            thinking_budget: self.thinking_budget,
+            loopcd_omega: self.loopcd_omega,
+            cache_namespace: self.cache_namespace,
+            tool_catalog: self.tool_catalog.clone(),
+            out,
+            group: self.group,
+            siblings: Vec::new(),
+            _permit: permit,
+        }
+    }
+
+    /// Make this job the first choice of a group: `rest` are the other choices, in order, each with
+    /// its own seed, output and permit.
+    fn into_group(mut self, rest: impl IntoIterator<Item = (u64, JobOutput, LanePermit)>) -> Self {
+        let mut siblings: Vec<Job> =
+            rest.into_iter().map(|(seed, out, permit)| self.sibling(seed, out, permit)).collect();
+        self.group = 1 + siblings.len();
+        for sibling in &mut siblings {
+            sibling.group = self.group;
+        }
+        self.siblings = siblings;
+        self
     }
 
     fn with_tool_catalog(mut self, tool_catalog: Option<Arc<crate::json_grammar::ToolCatalog>>) -> Self {
@@ -382,20 +428,34 @@ struct JobOutputState {
 }
 
 struct JobOutput {
-    tx: SyncSender<Ev>,
+    tx: SyncSender<(usize, Ev)>,
+    /// The choice this job answers (`0` for a request without `n`).
+    index: usize,
     state: Arc<JobOutputState>,
 }
 
+/// The receiving end of one request: one choice, or the `n` choices of an `n > 1` request on one channel.
+/// Dropping it cancels every choice.
 struct JobEvents {
-    rx: Receiver<Ev>,
-    state: Arc<JobOutputState>,
+    rx: Receiver<(usize, Ev)>,
+    states: Vec<Arc<JobOutputState>>,
 }
 
 fn job_events() -> (JobOutput, JobEvents) {
-    // One extra slot guarantees delivery of the terminal event even when tokens fill the buffer.
-    let (tx, rx) = sync_channel(JOB_OUTPUT_EVENTS + 1);
-    let state = Arc::new(JobOutputState::default());
-    (JobOutput { tx, state: state.clone() }, JobEvents { rx, state })
+    let (mut outs, events) = job_group_events(1);
+    (outs.pop().expect("one output"), events)
+}
+
+/// `n` outputs sharing one channel. Each output keeps its own token budget of `JOB_OUTPUT_EVENTS`, and
+/// the channel holds one extra slot per output, so every choice's terminal event is delivered even when
+/// all of them fill their budgets.
+fn job_group_events(n: usize) -> (Vec<JobOutput>, JobEvents) {
+    let n = n.max(1);
+    let (tx, rx) = sync_channel(n * (JOB_OUTPUT_EVENTS + 1));
+    let states: Vec<Arc<JobOutputState>> = (0..n).map(|_| Arc::new(JobOutputState::default())).collect();
+    let outs =
+        states.iter().enumerate().map(|(index, state)| JobOutput { tx: tx.clone(), index, state: state.clone() }).collect();
+    (outs, JobEvents { rx, states })
 }
 
 impl JobOutput {
@@ -423,7 +483,7 @@ impl JobOutput {
             // Increment before publishing so the receiver never decrements an uncounted event.
             self.state.queued.fetch_add(1, Ordering::Relaxed);
         }
-        let result = self.tx.try_send(event).map_err(|_| ());
+        let result = self.tx.try_send((self.index, event)).map_err(|_| ());
         if counts && result.is_err() {
             self.state.queued.fetch_sub(1, Ordering::Relaxed);
         }
@@ -433,17 +493,26 @@ impl JobOutput {
 
 impl JobEvents {
     fn recv_timeout(&self, timeout: Duration) -> Result<Ev, RecvTimeoutError> {
-        let event = self.rx.recv_timeout(timeout)?;
+        self.recv_choice_timeout(timeout).map(|(_, event)| event)
+    }
+
+    /// The next event of any choice, with the index of the choice it belongs to.
+    fn recv_choice_timeout(&self, timeout: Duration) -> Result<(usize, Ev), RecvTimeoutError> {
+        let (index, event) = self.rx.recv_timeout(timeout)?;
         if matches!(event, Ev::Tok(_) | Ev::Alive) {
-            self.state.queued.fetch_sub(1, Ordering::Relaxed);
+            if let Some(state) = self.states.get(index) {
+                state.queued.fetch_sub(1, Ordering::Relaxed);
+            }
         }
-        Ok(event)
+        Ok((index, event))
     }
 }
 
 impl Drop for JobEvents {
     fn drop(&mut self) {
-        self.state.cancelled.store(true, Ordering::Release);
+        for state in &self.states {
+            state.cancelled.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -456,6 +525,28 @@ impl QueuedJob {
     fn new(job: Job) -> Self {
         Self { job, state: crate::scheduler::LaneState::Queued }
     }
+}
+
+/// Queue a job and the other choices of its request contiguously, in choice order.
+fn push_queued(queue: &mut VecDeque<QueuedJob>, mut job: Job) {
+    let siblings = std::mem::take(&mut job.siblings);
+    queue.push_back(QueuedJob::new(job));
+    queue.extend(siblings.into_iter().map(QueuedJob::new));
+}
+
+/// Whether the queue's front is an `n > 1` group with more live choices than there are free lanes.
+/// The scheduler then admits nothing this pass: the group's choices start together, so the first
+/// one's prefill leads and the others follow it as singleflight followers, and nobody behind the group
+/// overtakes it (it keeps its FIFO place, and only a free lane, never a partial group, can unblock it).
+fn group_waits_for_lanes(queue: &VecDeque<QueuedJob>, free_lanes: usize) -> bool {
+    let Some(front) = queue.front() else {
+        return false;
+    };
+    if front.job.group <= 1 {
+        return false;
+    }
+    let seq = front.job.seq;
+    queue.iter().take_while(|q| q.job.group > 1 && q.job.seq == seq).count() > free_lanes
 }
 
 fn discard_cancelled_jobs(queue: &mut VecDeque<QueuedJob>) -> usize {
@@ -932,7 +1023,7 @@ fn overlap_host_work_step<'a>(
 ) -> Vec<usize> {
     // Defer shutdown/cleanup until wait_committed_step finishes so GPU buffers are idle.
     while let Ok(j) = rx.try_recv() {
-        queue.push_back(QueuedJob::new(j));
+        push_queued(queue, j);
     }
     let dropped = discard_cancelled_jobs(queue);
     if dropped > 0 {
@@ -1373,7 +1464,7 @@ fn scheduler(
         if !busy && queue.is_empty() {
             health.mark_idle(Instant::now());
             match rx.recv() {
-                Ok(j) => queue.push_back(QueuedJob::new(j)),
+                Ok(j) => push_queued(&mut queue, j),
                 Err(_) => {
                     health.mark_stopped();
                     cleanup_scheduler(eng, &mut lanes, &mut cache);
@@ -1384,7 +1475,7 @@ fn scheduler(
         health.mark_idle(Instant::now());
         loop {
             match rx.try_recv() {
-                Ok(j) => queue.push_back(QueuedJob::new(j)),
+                Ok(j) => push_queued(&mut queue, j),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     health.mark_stopped();
@@ -1473,6 +1564,10 @@ fn scheduler(
             let mut q_cursor = 0usize;
             while let Some(queued) = queue.front() {
                 let j = &queued.job;
+                if !j.out.cancelled() && group_waits_for_lanes(&queue, lanes.iter().filter(|l| l.job.is_none()).count())
+                {
+                    break;
+                }
                 let Some(i) = lanes
                     .iter()
                     .enumerate()
@@ -2732,7 +2827,7 @@ fn scheduler(
                     cache.wait_restore_activity(Duration::from_micros(250));
                 } else if lanes.iter().any(|l| l.job.is_some()) {
                     match rx.recv_timeout(Duration::from_millis(2)) {
-                        Ok(job) => queue.push_back(QueuedJob::new(job)),
+                        Ok(job) => push_queued(&mut queue, job),
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => {
                             health.mark_stopped();
@@ -3743,6 +3838,8 @@ enum AdmissionReject {
     QueueFull,
     QueueTimeout,
     ClientGone,
+    /// An `n > 1` request asked for more lanes than the server ever admits at once.
+    GroupTooLarge { n: usize, max_lanes: usize },
 }
 
 struct AdmissionInner {
@@ -3751,6 +3848,10 @@ struct AdmissionInner {
     max_queue: usize,
     next_ticket: u64,
     waiters: VecDeque<u64>,
+    /// `n > 1` requests admitted since startup, the lanes they took, and the lanes they hold now.
+    group_requests: u64,
+    group_lanes_total: u64,
+    group_lanes_active: usize,
 }
 
 /// Server-side negative-control faults for `tests/servecheck`, strictly inert unless BOTH
@@ -3807,6 +3908,8 @@ struct AdmissionGate {
 struct LanePermit {
     inner: Arc<(Mutex<AdmissionInner>, Condvar)>,
     leak_first_release: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// One lane of an `n > 1` request.
+    group: bool,
 }
 
 impl Drop for LanePermit {
@@ -3819,6 +3922,9 @@ impl Drop for LanePermit {
         let (lock, cvar) = &*self.inner;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.admitted = st.admitted.saturating_sub(1);
+        if self.group {
+            st.group_lanes_active = st.group_lanes_active.saturating_sub(1);
+        }
         cvar.notify_all();
     }
 }
@@ -3881,6 +3987,9 @@ impl AdmissionGate {
                     max_queue,
                     next_ticket: 0,
                     waiters: VecDeque::new(),
+                    group_requests: 0,
+                    group_lanes_total: 0,
+                    group_lanes_active: 0,
                 }),
                 Condvar::new(),
             )),
@@ -3907,17 +4016,49 @@ impl AdmissionGate {
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         if st.admitted < st.max_lanes && st.waiters.is_empty() {
             st.admitted += 1;
-            return Some(LanePermit { inner: self.inner.clone(), leak_first_release: self.leak_first_release.clone() });
+            return Some(self.permit(false));
         }
         None
     }
 
+    fn permit(&self, group: bool) -> LanePermit {
+        LanePermit { inner: self.inner.clone(), leak_first_release: self.leak_first_release.clone(), group }
+    }
+
+    /// Take `n` lanes under the lock, all or none (the caller has checked that they fit).
+    fn take_lanes(&self, st: &mut AdmissionInner, n: usize) -> Vec<LanePermit> {
+        st.admitted += n;
+        let group = n > 1;
+        if group {
+            st.group_requests += 1;
+            st.group_lanes_total += n as u64;
+            st.group_lanes_active += n;
+        }
+        (0..n).map(|_| self.permit(group)).collect()
+    }
+
+    #[cfg(test)]
     fn acquire_with_cancel(&self, is_gone: impl Fn() -> bool) -> Result<LanePermit, AdmissionReject> {
+        self.acquire_group_with_cancel(1, is_gone).map(|mut permits| permits.pop().expect("one permit"))
+    }
+
+    /// Admit `n` lanes together or not at all. A request that cannot take all `n` now waits in FIFO
+    /// order holding none of them: the head of the queue is admitted only when `admitted + n` fits, and
+    /// nobody behind it overtakes it, so a group neither holds lanes others need while it waits nor
+    /// starves behind a stream of single requests (`specs/GroupAdmission.tla`).
+    fn acquire_group_with_cancel(
+        &self,
+        n: usize,
+        is_gone: impl Fn() -> bool,
+    ) -> Result<Vec<LanePermit>, AdmissionReject> {
+        let n = n.max(1);
         let (lock, cvar) = &*self.inner;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if st.admitted < st.max_lanes && st.waiters.is_empty() {
-            st.admitted += 1;
-            return Ok(LanePermit { inner: self.inner.clone(), leak_first_release: self.leak_first_release.clone() });
+        if n > st.max_lanes {
+            return Err(AdmissionReject::GroupTooLarge { n, max_lanes: st.max_lanes });
+        }
+        if st.admitted + n <= st.max_lanes && st.waiters.is_empty() {
+            return Ok(self.take_lanes(&mut st, n));
         }
         if st.waiters.len() >= st.max_queue {
             return Err(AdmissionReject::QueueFull);
@@ -3930,15 +4071,11 @@ impl AdmissionGate {
         let deadline = self.clock.now() + self.queue_timeout;
         let mut announced_park = false;
         loop {
-            if st.waiters.front() == Some(&ticket) && st.admitted < st.max_lanes {
+            if st.waiters.front() == Some(&ticket) && st.admitted + n <= st.max_lanes {
                 st.waiters.pop_front();
-                st.admitted += 1;
                 guard.armed = false;
                 cvar.notify_all();
-                return Ok(LanePermit {
-                    inner: self.inner.clone(),
-                    leak_first_release: self.leak_first_release.clone(),
-                });
+                return Ok(self.take_lanes(&mut st, n));
             }
             // Probe client socket outside the admission mutex so non-blocking syscalls never
             // serialize or stall other connection threads acquiring or releasing permits.
@@ -3953,7 +4090,7 @@ impl AdmissionGate {
                 return Err(AdmissionReject::QueueTimeout);
             }
             st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if st.waiters.front() == Some(&ticket) && st.admitted < st.max_lanes {
+            if st.waiters.front() == Some(&ticket) && st.admitted + n <= st.max_lanes {
                 continue;
             }
             if !announced_park {
@@ -3963,6 +4100,18 @@ impl AdmissionGate {
             let wait = rem.min(self.poll_interval);
             st = self.clock.wait_timeout(cvar, st, wait);
         }
+    }
+
+    fn max_lanes(&self) -> usize {
+        let (lock, _) = &*self.inner;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).max_lanes
+    }
+
+    /// `(n > 1 requests admitted, lanes they took, lanes they hold now)`.
+    fn group_stats(&self) -> (u64, u64, usize) {
+        let (lock, _) = &*self.inner;
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        (st.group_requests, st.group_lanes_total, st.group_lanes_active)
     }
 
     fn queued(&self) -> usize {
@@ -4199,6 +4348,8 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         let m = cx.metrics.lock().unwrap_or_else(|e| e.into_inner());
         (m.output as u64, m.starts_spilled)
     };
+    // `n > 1` requests admitted, the lanes they took, and the lanes they hold now.
+    let (n_requests, n_lanes_total, n_lanes_active) = cx.admission.group_stats();
     let mut obj = serde_json::Map::from_iter([
         ("ok".into(), json!(ok)),
         ("mode".into(), json!(cx.sampling.mode_name())),
@@ -4211,6 +4362,9 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         ("max_admitted_lanes".into(), json!(cx.budget.max_admitted_lanes)),
         ("starts_spilled".into(), json!(starts_spilled)),
         ("queued_requests".into(), json!(cx.admission.queued())),
+        ("n_requests".into(), json!(n_requests)),
+        ("n_request_lanes_total".into(), json!(n_lanes_total)),
+        ("n_request_lanes_active".into(), json!(n_lanes_active)),
         ("kv8".into(), json!(cx.kv8)),
         ("kv4".into(), json!(cx.kv4)),
         ("kv_mode".into(), json!(kv_mode)),
@@ -4335,17 +4489,47 @@ impl Drop for Permit {
 enum AdmitError {
     Overloaded(&'static str),
     ClientGone,
+    /// A request no amount of waiting can admit (`n` above the lane count).
+    Invalid(String),
 }
 
 impl Ctx {
     fn admit_for_render(&self, is_gone: impl Fn() -> bool) -> Result<(LanePermit, Permit), AdmitError> {
-        let job = self.admission.acquire_with_cancel(is_gone).map_err(|reject| match reject {
+        let (mut permits, preprocess) = self.admit_group_for_render(1, is_gone)?;
+        Ok((permits.pop().expect("one permit"), preprocess))
+    }
+
+    /// `n` lanes, all or none, then one prompt processor: the prompt renders once for every choice.
+    fn admit_group_for_render(
+        &self,
+        n: usize,
+        is_gone: impl Fn() -> bool,
+    ) -> Result<(Vec<LanePermit>, Permit), AdmitError> {
+        let jobs = self.admission.acquire_group_with_cancel(n, is_gone).map_err(|reject| match reject {
             AdmissionReject::QueueFull => AdmitError::Overloaded(QUEUE_FULL),
             AdmissionReject::QueueTimeout => AdmitError::Overloaded(QUEUE_TIMED_OUT),
             AdmissionReject::ClientGone => AdmitError::ClientGone,
+            AdmissionReject::GroupTooLarge { n, max_lanes } => AdmitError::Invalid(n_too_large(n, max_lanes)),
         })?;
         let preprocess = self.preprocess.acquire().ok_or(AdmitError::Overloaded(PREPROCESS_BUSY))?;
-        Ok((job, preprocess))
+        Ok((jobs, preprocess))
+    }
+}
+
+fn n_too_large(n: usize, max_lanes: usize) -> String {
+    format!("n is {n} but this server runs at most {max_lanes} lanes at once; ask for n between 1 and {max_lanes}")
+}
+
+/// The OpenAI `n`: how many choices to generate, each on its own lane. Capped by the lane count.
+fn parse_request_n(req: &Value, max_lanes: usize) -> Result<usize, String> {
+    let n = match req.get("n") {
+        None | Some(Value::Null) => return Ok(1),
+        Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&n| n >= 1),
+    };
+    match n {
+        Some(n) if n <= max_lanes => Ok(n),
+        Some(n) => Err(n_too_large(n, max_lanes)),
+        None => Err(format!("n must be an integer between 1 and {max_lanes}")),
     }
 }
 
@@ -4418,10 +4602,11 @@ fn clamped_messages_max(prompt: usize, max: usize, ctx: usize) -> Result<usize, 
 }
 
 fn enqueue(cx: &Ctx, job: Job) -> Result<(), ()> {
-    cx.metrics.lock().unwrap_or_else(|e| e.into_inner()).queued += 1;
+    let jobs = 1 + job.siblings.len();
+    cx.metrics.lock().unwrap_or_else(|e| e.into_inner()).queued += jobs;
     cx.jobs.send(job).map_err(|_| {
         let mut m = cx.metrics.lock().unwrap_or_else(|e| e.into_inner());
-        m.queued = m.queued.saturating_sub(1);
+        m.queued = m.queued.saturating_sub(jobs);
     })
 }
 
@@ -4604,6 +4789,32 @@ impl SamplingPolicy {
             None => (self.fresh_seed)(),
         }
     }
+
+    /// One seed per choice of an `n`-choice request. Choice 0 has [`Self::request_seed`], so `n = 1` is
+    /// unchanged and choice 0 of an `n`-choice request is the answer the same request without `n` gets.
+    /// A request with its own `seed`, and every request in `--exact`, derives choice `i`'s seed from the
+    /// request seed and `i`: the `n` choices differ and the same request gives the same `n` choices.
+    /// Without a `seed` the default mode gives every choice a fresh seed.
+    fn choice_seeds(&self, explicit: Option<u64>, toks: &[u32], temp: f64, top_p: f64, max: usize, n: usize) -> Vec<u64> {
+        let base = self.request_seed(explicit, toks, temp, top_p, max);
+        let derived = explicit.is_some() || self.exact;
+        (0..n.max(1))
+            .map(|i| match i {
+                0 => base,
+                _ if derived => choice_seed(base, i),
+                _ => (self.fresh_seed)(),
+            })
+            .collect()
+    }
+}
+
+/// Choice `i`'s seed from the request seed: a SplitMix64 finalizer over the seed and the index, so
+/// neighbouring indices (and neighbouring request seeds) give unrelated streams.
+fn choice_seed(base: u64, i: usize) -> u64 {
+    let mut z = base ^ (i as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
 }
 
 impl Default for SamplingPolicy {
@@ -4735,7 +4946,11 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
         },
         Some(_) => return bad("stream_options must be an object".into()),
     };
-    let (permit, preprocess) = match cx.admit_for_render(|| s.client_gone()) {
+    let n = match parse_request_n(req, cx.admission.max_lanes()) {
+        Ok(v) => v,
+        Err(e) => return bad(e),
+    };
+    let (mut permits, preprocess) = match cx.admit_group_for_render(n, || s.client_gone()) {
         Ok(permits) => permits,
         Err(AdmitError::Overloaded(e)) => {
             return openai_overloaded(s, cx.admission.retry_after_secs(), e);
@@ -4743,7 +4958,12 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
         Err(AdmitError::ClientGone) => {
             return Ok(());
         }
+        Err(AdmitError::Invalid(e)) => {
+            return respond(s, 400, &json!({"error": {"message": e}}).to_string());
+        }
     };
+    // Choice 0 takes the first permit; the other choices' permits follow their jobs.
+    let permit = permits.remove(0);
     let prompt_limit = cx.ctx.saturating_sub(3);
     let rendered = render_limited(&cx.tk, &cx.sp, req, &cx.effort, prompt_limit, &[]);
     drop(preprocess);
@@ -4767,7 +4987,10 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
         }
     };
     let seq = cx.seq.fetch_add(1, Ordering::Relaxed) + 1;
-    let seed = cx.sampling.request_seed(explicit_seed, &toks, temp, top_p, max);
+    let seeds = cx.sampling.choice_seeds(explicit_seed, &toks, temp, top_p, max, n);
+    let seed = seeds[0];
+    // One namespace for every choice (even under cache isolation, which keys on `seq`), so the
+    // choices share the prompt's blocks.
     let cache_namespace = derive_cache_namespace(
         cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce),
         cx.cache_policy.isolate_cache,
@@ -4775,7 +4998,8 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
         credential,
         tenant_ns,
     );
-    let (tx, rx) = job_events();
+    let (mut outs, rx) = job_group_events(n);
+    let tx = outs.remove(0);
     let job = Job::new(
         seq,
         req_start,
@@ -4791,12 +5015,17 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
         tx,
         permit,
     )
-    .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req));
+    .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
+    .into_group(seeds.into_iter().skip(1).zip(outs).zip(permits).map(|((seed, out), permit)| (seed, out, permit)));
     if enqueue(cx, job).is_err() {
         return respond(s, 503, &json!({"error": {"message": "the scheduler stopped"}}).to_string());
     }
     record_delivery(cx, req, card_id, "/v1/chat/completions", req_start, prompt_len, |turn| {
-        chat_stream_or_reply(cx, stream, &model, seq, include_usage, rx, s, turn)
+        if n == 1 {
+            chat_stream_or_reply(cx, stream, &model, seq, include_usage, rx, s, turn)
+        } else {
+            chat_choices_stream_or_reply(cx, stream, &model, seq, include_usage, n, rx, s, turn)
+        }
     })
 }
 
@@ -5031,6 +5260,294 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
     }
 }
 
+/// One choice's progress in an `n > 1` reply. Its token handling is [`chat_stream_or_reply`]'s, kept
+/// per choice: the channel and lane markers that open and close reasoning, text and tool spans.
+#[derive(Default)]
+struct ChoiceProgress {
+    gen: Vec<u32>,
+    mode: u8,
+    pend: Vec<u8>,
+    role_stopped: bool,
+    done: Option<ChoiceDone>,
+}
+
+struct ChoiceDone {
+    prompt: usize,
+    cached: usize,
+    gen: usize,
+    finish: &'static str,
+    timing: TimingSnapshot,
+    message: Value,
+}
+
+fn stream_key(mode: u8) -> Option<&'static str> {
+    match mode {
+        1 => Some("reasoning_content"),
+        2 => Some("content"),
+        _ => None,
+    }
+}
+
+impl ChoiceProgress {
+    /// Record a token and return the delta it completes, if any.
+    fn on_token(&mut self, t: u32, sp: &Specials, tk: &Tokenizer) -> Option<(&'static str, String)> {
+        self.gen.push(t);
+        if self.role_stopped {
+            return None;
+        }
+        let marker = sp.is_role_stop(t)
+            || t == sp.c_think
+            || t == sp.c_text
+            || t == sp.c_tool
+            || t == sp.msg_model
+            || t == sp.end
+            || t == sp.end_sampling
+            || t == tk.eos;
+        let mut delta = None;
+        if marker {
+            let text = take_stream_text(&mut self.pend, true);
+            if !text.is_empty() {
+                delta = stream_key(self.mode).map(|key| (key, text));
+            }
+        }
+        if sp.is_role_stop(t) {
+            self.mode = 0;
+            self.pend.clear();
+            self.role_stopped = true;
+        } else if t == sp.c_think {
+            self.mode = 1;
+        } else if t == sp.c_text {
+            self.mode = 2;
+        } else if t == sp.c_tool {
+            self.mode = 3;
+        } else if marker {
+            self.mode = 0;
+            self.pend.clear();
+        } else if let Some(key) = stream_key(self.mode) {
+            self.pend.extend(tk.decode_bytes(t));
+            let text = take_stream_text(&mut self.pend, false);
+            if !text.is_empty() {
+                delta = Some((key, text));
+            }
+        }
+        delta
+    }
+
+    /// The text still held back at the end of the choice.
+    fn flush(&mut self) -> Option<(&'static str, String)> {
+        let text = take_stream_text(&mut self.pend, true);
+        if text.is_empty() {
+            return None;
+        }
+        stream_key(self.mode).map(|key| (key, text))
+    }
+}
+
+/// The reply to an `n > 1` chat request: `n` choices in the OpenAI shape, streamed as chunks whose
+/// `choices[0].index` names the choice, or returned together once every choice is done. The first
+/// error from any choice ends the whole request, and returning (for any reason) drops `rx`, which
+/// cancels every choice's lane.
+#[allow(clippy::too_many_arguments)]
+fn chat_choices_stream_or_reply<W: ClientWrite + ?Sized>(
+    cx: &Ctx,
+    stream: bool,
+    model: &str,
+    seq: u64,
+    include_usage: bool,
+    n: usize,
+    rx: JobEvents,
+    s: &mut W,
+    turn: &mut TurnDelivery,
+) -> std::io::Result<()> {
+    let id = format!("chatcmpl-{seq}");
+    let chunk = |index: usize, delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "model": model, "choices": [{"index": index, "delta": delta, "finish_reason": finish}]});
+    let send_sse = |s: &mut W, payload: &Value| -> std::io::Result<()> {
+        s.write_all(format!("data: {payload}\n\n").as_bytes())?;
+        s.flush()
+    };
+    if stream {
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
+        for index in 0..n {
+            send_sse(s, &chunk(index, json!({"role": "assistant", "content": ""}), Value::Null))?;
+        }
+    }
+    let sp = cx.sp;
+    let poll_interval = cx.stream_poll_interval;
+    let mut last_sse_write = Instant::now();
+    let mut choices: Vec<ChoiceProgress> = (0..n).map(|_| ChoiceProgress::default()).collect();
+    let mut tokens = 0usize;
+    let mut remaining = n;
+    let keepalive = |s: &mut W, last: &mut Instant| -> std::io::Result<()> {
+        if stream {
+            s.write_all(b": keepalive\n\n")?;
+            s.flush()?;
+            *last = Instant::now();
+        }
+        Ok(())
+    };
+    loop {
+        let (index, ev) = match rx.recv_choice_timeout(poll_interval) {
+            Ok(x) => x,
+            Err(RecvTimeoutError::Timeout) => {
+                if s.client_gone() {
+                    turn.status(499, "cancelled");
+                    return Ok(());
+                }
+                keepalive(s, &mut last_sse_write)?;
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => (0, Ev::Failed("the request was dropped".into())),
+        };
+        let Some(choice) = choices.get_mut(index) else {
+            continue;
+        };
+        match ev {
+            Ev::Alive => {
+                if s.client_gone() {
+                    turn.status(499, "cancelled");
+                    return Ok(());
+                }
+                keepalive(s, &mut last_sse_write)?;
+            }
+            Ev::Tok(t) => {
+                turn.token();
+                tokens += 1;
+                let delta = choice.on_token(t, &sp, &cx.tk);
+                if tokens.is_multiple_of(16) && s.client_gone() {
+                    turn.status(499, "cancelled");
+                    return Ok(());
+                }
+                match delta {
+                    Some((key, text)) if stream => {
+                        // a failed write drops `rx`: the scheduler sees the client gone and cancels every lane
+                        send_sse(s, &chunk(index, json!({key: text}), Value::Null))?;
+                        last_sse_write = Instant::now();
+                    }
+                    _ if stream && last_sse_write.elapsed() >= poll_interval => {
+                        if s.client_gone() {
+                            turn.status(499, "cancelled");
+                            return Ok(());
+                        }
+                        keepalive(s, &mut last_sse_write)?;
+                    }
+                    _ => {}
+                }
+            }
+            Ev::Done { prompt, cached, gen: ng, reason, timing } => {
+                if choice.done.is_some() {
+                    continue;
+                }
+                let tail = choice.flush();
+                let p = parse(&cx.tk, &sp, &choice.gen);
+                let finish = if !p.calls.is_empty() {
+                    "tool_calls"
+                } else if reason == "length" {
+                    "length"
+                } else {
+                    "stop"
+                };
+                let calls: Vec<Value> = p
+                    .calls
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, args))| {
+                        json!({"index": i, "id": format!("call_{}_{seq}_{index}_{i}", cx.nonce), "type": "function",
+                    "function": {"name": name, "arguments": args.to_string()}})
+                    })
+                    .collect();
+                eprintln!(
+                    "[serve] #{seq} choice {index}/{n} prompt {prompt} (cached {cached}) gen {ng} finish {finish} calls [{}] {}",
+                    p.calls.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(","),
+                    timing.summary
+                );
+                let mut message = json!({"role": "assistant", "content": p.text});
+                if !p.thinking.is_empty() {
+                    message["reasoning_content"] = json!(p.thinking);
+                }
+                if !calls.is_empty() {
+                    message["tool_calls"] = json!(calls);
+                }
+                remaining -= 1;
+                if stream {
+                    if let Some((key, text)) = tail {
+                        send_sse(s, &chunk(index, json!({key: text}), Value::Null))?;
+                    }
+                    if !calls.is_empty() {
+                        send_sse(s, &chunk(index, json!({"tool_calls": calls}), Value::Null))?;
+                    }
+                }
+                choice.done = Some(ChoiceDone { prompt, cached, gen: ng, finish, timing, message });
+                if stream && remaining > 0 {
+                    send_sse(s, &chunk(index, json!({}), json!(finish)))?;
+                    last_sse_write = Instant::now();
+                }
+                if remaining > 0 {
+                    continue;
+                }
+                let done: Vec<&ChoiceDone> = choices.iter().filter_map(|c| c.done.as_ref()).collect();
+                let first = done[0];
+                let completion: usize = done.iter().map(|d| d.gen).sum();
+                // The prompt is counted once, as OpenAI does; its cached part is the least any choice
+                // found (the choice that prefilled it), which is what the prompt actually cost.
+                let cached = done.iter().map(|d| d.cached).min().unwrap_or(0);
+                let reported_cached = if cx.cache_policy.hide_cached_tokens { 0 } else { cached };
+                // One request-level timing for the headers, the recorder and `inky_replay`: each phase
+                // is the longest choice's, next to the summed completion tokens. Each choice's own
+                // timing goes to the log line above and to `inky_replay.choices`.
+                let timing = TimingSnapshot::request_total(done.iter().map(|d| &d.timing));
+                eprintln!("[serve] #{seq} {n} choices gen {completion} {}", timing.summary);
+                turn.completed(first.prompt, completion, &timing, first.finish);
+                let mut usage = json!({"prompt_tokens": first.prompt, "completion_tokens": completion, "total_tokens": first.prompt + completion, "prompt_tokens_details": {"cached_tokens": reported_cached}});
+                add_replay_timings(turn.replay_metrics, &mut usage, &timing, cx.cache_policy.hide_cached_tokens);
+                if turn.replay_metrics {
+                    usage["inky_replay"]["choices"] = done
+                        .iter()
+                        .enumerate()
+                        .map(|(i, d)| json!({"index": i, "completion_tokens": d.gen, "queue_ms": d.timing.queue_ms, "prefill_ms": d.timing.prefill_ms, "decode_ms": d.timing.decode_ms}))
+                        .collect();
+                }
+                if stream {
+                    let finish = done[index].finish;
+                    if include_usage {
+                        send_sse(s, &chunk(index, json!({}), json!(finish)))?;
+                        let usage_chunk = json!({"id": id, "object": "chat.completion.chunk", "model": model, "choices": [], "usage": usage});
+                        send_sse(s, &usage_chunk)?;
+                    } else {
+                        let mut last = chunk(index, json!({}), json!(finish));
+                        last["usage"] = usage;
+                        send_sse(s, &last)?;
+                    }
+                    s.write_all(b"data: [DONE]\n\n")?;
+                    return s.flush();
+                }
+                let out: Vec<Value> = done
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| json!({"index": i, "message": d.message, "finish_reason": d.finish}))
+                    .collect();
+                return respond_with_timing(
+                    s,
+                    200,
+                    &json!({"id": id, "object": "chat.completion", "model": model, "choices": out, "usage": usage})
+                        .to_string(),
+                    &timing,
+                );
+            }
+            Ev::Err(ref message) | Ev::Failed(ref message) => {
+                let (code, kind) =
+                    if matches!(ev, Ev::Err(_)) { (400, "invalid_request_error") } else { (500, "server_error") };
+                turn.status(code, kind);
+                let error = json!({"error": {"type": kind, "message": message}});
+                if stream {
+                    s.write_all(format!("data: {error}\n\n").as_bytes())?;
+                    return s.flush();
+                }
+                return respond(s, code, &error.to_string());
+            }
+        }
+    }
+}
+
 /// The route a request path names: the query string and trailing slashes are not part of it
 /// (Claude Code posts to `/v1/messages?beta=true`).
 fn route_path(p: &str) -> String {
@@ -5147,6 +5664,7 @@ fn messages_with_principal<W: ClientWrite + ?Sized>(
         Ok(permits) => permits,
         Err(AdmitError::Overloaded(e)) => return anthropic_overloaded(s, cx.admission.retry_after_secs(), e),
         Err(AdmitError::ClientGone) => return Ok(()),
+        Err(AdmitError::Invalid(e)) => return anthropic_error(s, 400, "invalid_request_error", &e),
     };
     let prompt_limit = cx.ctx.saturating_sub(3);
     let rendered = render_messages(cx, req, prompt_limit);
@@ -9030,6 +9548,12 @@ mod tests {
                 "per_lane_worst_case_bytes": b.per_lane_worst_case_bytes,
                 "max_admitted_lanes": b.max_admitted_lanes,
                 "queued_requests": 0,
+                "n_requests": 0,
+                "n_request_lanes_total": 0,
+                "n_request_lanes_active": 0,
+                "n_requests": 0,
+                "n_request_lanes_total": 0,
+                "n_request_lanes_active": 0,
                 "kv8": false,
                 "kv4": false,
                 "kv_mode": "fp16",
@@ -13765,5 +14289,359 @@ mod tests {
         assert!(corrupt_load.contains("rule sha256"), "got: {corrupt_load}");
         eprintln!("[scheduler + async ikv + corruption checks ok]");
         assert!(failures.is_empty(), "strict parity gate failed:\n{}", failures.join("\n"));
+    }
+
+    // ---- `n` choices in one request ----
+
+    /// The scheduler side of an `n`-choice request: answer choice `i` with `texts[i]`.
+    fn answer_group(cx_sp: Specials, tk: &Tokenizer, job: Job, texts: &[&str]) -> Vec<u64> {
+        let mut job = job;
+        let siblings = std::mem::take(&mut job.siblings);
+        let jobs: Vec<Job> = std::iter::once(job).chain(siblings).collect();
+        assert_eq!(jobs.len(), texts.len());
+        let seeds = jobs.iter().map(|j| j.seed).collect();
+        for (j, text) in jobs.iter().zip(texts) {
+            j.out.send(Ev::Alive).unwrap();
+            j.out.send(Ev::Tok(cx_sp.msg_model)).unwrap();
+            j.out.send(Ev::Tok(cx_sp.c_text)).unwrap();
+            let toks = tk.encode(text, false);
+            for &t in &toks {
+                j.out.send(Ev::Tok(t)).unwrap();
+            }
+            j.out.send(Ev::Tok(cx_sp.end)).unwrap();
+            j.out
+                .send(Ev::Done {
+                    prompt: j.toks.len(),
+                    cached: if j.out.index == 0 { 0 } else { j.toks.len() - 1 },
+                    gen: toks.len() + 3,
+                    reason: "stop",
+                    timing: TimingSnapshot {
+                        queue_ms: 2,
+                        prefill_ms: 10 * (j.out.index as u64 + 1),
+                        decode_ms: 30 - 5 * j.out.index as u64,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+        }
+        seeds
+    }
+
+    #[test]
+    fn n_choices_report_per_choice_timings_and_one_request_total() {
+        let (cx, jrx) = admission_test_ctx_with(4, 0, Duration::from_millis(20), 1);
+        let (sp, tk) = (cx.sp, cx.tk.clone());
+        let sched = std::thread::spawn(move || answer_group(sp, &tk, jrx.recv().unwrap(), &["a", "bb", "ccc"]));
+        let mut out = Vec::new();
+        chat(
+            &cx,
+            &json!({"n": 3, "inky_replay_metrics": true, "messages": [{"role": "user", "content": "hi"}]}),
+            &mut out,
+        )
+        .unwrap();
+        sched.join().unwrap();
+        let resp = String::from_utf8(out).unwrap();
+        // each phase of the request is its longest choice's: prefill 30 (choice 2), decode 30 (choice 0)
+        assert!(resp.contains("\r\nX-Inky-Queue-Ms: 2\r\n"), "{resp}");
+        assert!(resp.contains("\r\nX-Inky-Prefill-Ms: 30\r\n"), "{resp}");
+        assert!(resp.contains("\r\nX-Inky-Decode-Ms: 30\r\n"), "{resp}");
+        let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let replay = &body["usage"]["inky_replay"];
+        assert_eq!(replay["queue_ms"], 2);
+        assert_eq!(replay["prefill_ms"], 30);
+        let per: Vec<(u64, u64, u64)> = replay["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (c["prefill_ms"].as_u64().unwrap(), c["decode_ms"].as_u64().unwrap(), c["completion_tokens"].as_u64().unwrap())
+            })
+            .collect();
+        let gen = |t: &str| cx.tk.encode(t, false).len() as u64 + 3;
+        assert_eq!(per, [(10, 30, gen("a")), (20, 25, gen("bb")), (30, 20, gen("ccc"))]);
+        assert_eq!(body["usage"]["completion_tokens"], per.iter().map(|p| p.2).sum::<u64>(), "tokens add up");
+    }
+
+    #[test]
+    fn n_choices_come_back_in_the_openai_shape_with_distinct_seeds() {
+        let (cx, jrx) = admission_test_ctx_with(4, 0, Duration::from_millis(20), 1);
+        let (sp, tk) = (cx.sp, cx.tk.clone());
+        let sched = std::thread::spawn(move || {
+            let job = jrx.recv().unwrap();
+            assert_eq!(job.group, 3);
+            assert_eq!(job.siblings.len(), 2);
+            assert!(job.siblings.iter().all(|s| s.group == 3 && s.seq == job.seq));
+            answer_group(sp, &tk, job, &["alpha", "beta", "gamma"])
+        });
+        let mut out = Vec::new();
+        chat(&cx, &json!({"n": 3, "temperature": 1.0, "messages": [{"role": "user", "content": "hi"}]}), &mut out)
+            .unwrap();
+        let seeds = sched.join().unwrap();
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let choices = body["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 3);
+        for (i, (c, text)) in choices.iter().zip(["alpha", "beta", "gamma"]).enumerate() {
+            assert_eq!(c["index"], i);
+            assert_eq!(c["message"]["role"], "assistant");
+            assert_eq!(c["message"]["content"], text);
+            assert_eq!(c["finish_reason"], "stop");
+        }
+        // the prompt counts once; completions add up; the cached part is what the prompt cost
+        let prompt = body["usage"]["prompt_tokens"].as_u64().unwrap();
+        assert!(prompt > 0);
+        let gen: u64 = ["alpha", "beta", "gamma"].iter().map(|t| cx.tk.encode(t, false).len() as u64 + 3).sum();
+        assert_eq!(body["usage"]["completion_tokens"], gen);
+        assert_eq!(body["usage"]["total_tokens"], prompt + gen);
+        assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+        let distinct: std::collections::HashSet<u64> = seeds.iter().copied().collect();
+        assert_eq!(distinct.len(), 3, "every choice has its own seed: {seeds:?}");
+        assert_eq!(cx.admission.inflight(), 0, "every choice's permit is back");
+        let snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(snap["n_requests"], 1);
+        assert_eq!(snap["n_request_lanes_total"], 3);
+        assert_eq!(snap["n_request_lanes_active"], 0);
+    }
+
+    #[test]
+    fn n_choices_stream_as_indexed_chunks() {
+        let (cx, jrx) = admission_test_ctx_with(2, 0, Duration::from_millis(20), 1);
+        let (sp, tk) = (cx.sp, cx.tk.clone());
+        let sched = std::thread::spawn(move || answer_group(sp, &tk, jrx.recv().unwrap(), &["left", "right"]));
+        let mut out = Vec::new();
+        chat(&cx, &json!({"n": 2, "stream": true, "messages": [{"role": "user", "content": "hi"}]}), &mut out).unwrap();
+        sched.join().unwrap();
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.contains("text/event-stream"), "{resp}");
+        let frames: Vec<Value> = resp
+            .split_once("\r\n\r\n")
+            .unwrap()
+            .1
+            .split("\n\n")
+            .filter_map(|f| f.strip_prefix("data: "))
+            .filter(|f| *f != "[DONE]")
+            .map(|f| serde_json::from_str(f).unwrap())
+            .collect();
+        let mut text = [String::new(), String::new()];
+        let mut finished = [0, 0];
+        let mut roles = [0, 0];
+        for f in &frames {
+            let Some(c) = f["choices"].get(0) else { continue };
+            let i = c["index"].as_u64().unwrap() as usize;
+            if c["delta"]["role"] == "assistant" {
+                roles[i] += 1;
+            }
+            if let Some(t) = c["delta"]["content"].as_str() {
+                text[i].push_str(t);
+            }
+            if c["finish_reason"] == "stop" {
+                finished[i] += 1;
+            }
+        }
+        assert_eq!(text, ["left".to_string(), "right".to_string()]);
+        assert_eq!(roles, [1, 1]);
+        assert_eq!(finished, [1, 1], "each choice finishes once");
+        assert_eq!(resp.matches("data: [DONE]").count(), 1);
+        assert!(frames.last().unwrap()["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn n_above_the_lane_count_is_refused_with_a_clear_error() {
+        let (cx, jrx) = admission_test_ctx_with(4, 4, Duration::from_millis(20), 1);
+        for (n, want) in [
+            (json!(5), "n is 5 but this server runs at most 4 lanes at once; ask for n between 1 and 4"),
+            (json!(0), "n must be an integer between 1 and 4"),
+            (json!(1.5), "n must be an integer between 1 and 4"),
+            (json!("2"), "n must be an integer between 1 and 4"),
+        ] {
+            let mut out = Vec::new();
+            chat(&cx, &json!({"n": n, "messages": [{"role": "user", "content": "hi"}]}), &mut out).unwrap();
+            let resp = String::from_utf8(out).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+            let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(body["error"]["message"], want);
+        }
+        assert!(jrx.try_recv().is_err(), "refused requests never reach the scheduler");
+        assert_eq!(cx.admission.inflight(), 0);
+        // the gate refuses an oversized group on its own too
+        let gate = AdmissionGate::new(2, 0, Duration::ZERO);
+        assert!(matches!(
+            gate.acquire_group_with_cancel(3, || false),
+            Err(AdmissionReject::GroupTooLarge { n: 3, max_lanes: 2 })
+        ));
+    }
+
+    #[test]
+    fn a_group_is_admitted_all_at_once_and_nobody_overtakes_it() {
+        let (clock, parked) = FakeServeClock::parkable();
+        let gate = Arc::new(AdmissionGate::with_clock(3, 4, QUEUE_WAIT_TIMEOUT, QUEUE_POLL_INTERVAL, 1, clock));
+        let a = gate.try_acquire().unwrap();
+        let b = gate.try_acquire().unwrap();
+        // a group of 2 with one lane free waits holding nothing
+        let g = gate.clone();
+        let group = std::thread::spawn(move || g.acquire_group_with_cancel(2, || false).map(|p| p.len()));
+        parked.recv().unwrap();
+        assert_eq!(gate.queued(), 1);
+        assert_eq!(gate.inflight(), 3, "two held lanes and one waiting request");
+        {
+            let (lock, _) = &*gate.inner;
+            assert_eq!(lock.lock().unwrap().admitted, 2, "the waiting group holds no lane");
+        }
+        // a single request behind it does not take the free lane
+        assert!(gate.try_acquire().is_none(), "the free lane is the group's turn");
+        drop(a);
+        assert_eq!(group.join().unwrap().unwrap(), 2);
+        let (requests, lanes, active) = gate.group_stats();
+        assert_eq!((requests, lanes), (1, 2));
+        assert_eq!(active, 0, "the group's permits were dropped with the thread's result");
+        drop(b);
+        assert_eq!(gate.inflight(), 0);
+    }
+
+    #[test]
+    fn closing_the_request_cancels_every_choice_and_frees_every_lane() {
+        let gate = AdmissionGate::new(4, 0, Duration::ZERO);
+        let mut permits = gate.acquire_group_with_cancel(3, || false).unwrap();
+        assert_eq!(gate.group_stats(), (1, 3, 3));
+        let (mut outs, events) = job_group_events(3);
+        let job = Job::new(7, Instant::now(), vec![1, 2, 3], 4, 1.0, 64, 0.95, 11, 0, 0.0, 99, outs.remove(0), permits.remove(0))
+            .into_group([12u64, 13].into_iter().zip(outs).zip(permits).map(|((s, o), p)| (s, o, p)));
+        let mut queue = VecDeque::new();
+        push_queued(&mut queue, job);
+        assert_eq!(queue.len(), 3);
+        assert!(queue.iter().all(|q| q.job.seq == 7 && q.job.group == 3));
+        assert_eq!(queue.iter().map(|q| q.job.out.index).collect::<Vec<_>>(), [0, 1, 2]);
+        // one choice is on a lane already, two still queued
+        let running = queue.pop_front().unwrap();
+        drop(events);
+        assert!(running.job.out.cancelled());
+        assert_eq!(discard_cancelled_jobs(&mut queue), 2);
+        assert!(queue.is_empty());
+        assert_eq!(gate.group_stats(), (1, 3, 1), "the queued choices' lanes are back");
+        drop(running);
+        assert_eq!(gate.group_stats(), (1, 3, 0));
+        assert_eq!(gate.inflight(), 0);
+    }
+
+    #[test]
+    fn a_group_waits_for_a_free_lane_per_choice() {
+        let gate = AdmissionGate::new(8, 0, Duration::ZERO);
+        let mk = |seq: u64, n: usize| -> Job {
+            let mut permits = gate.acquire_group_with_cancel(n, || false).unwrap();
+            let (mut outs, events) = job_group_events(n);
+            std::mem::forget(events);
+            Job::new(seq, Instant::now(), vec![1, 2], 4, 1.0, 64, 0.95, seq, 0, 0.0, 0, outs.remove(0), permits.remove(0))
+                .into_group((1..n as u64).zip(outs).zip(permits).map(|((s, o), p)| (s, o, p)))
+        };
+        let mut queue = VecDeque::new();
+        push_queued(&mut queue, mk(1, 3));
+        push_queued(&mut queue, mk(2, 1));
+        assert!(group_waits_for_lanes(&queue, 2));
+        assert!(!group_waits_for_lanes(&queue, 3));
+        // after the first choice starts, the rest need one lane each
+        queue.pop_front();
+        assert!(!group_waits_for_lanes(&queue, 2));
+        assert!(group_waits_for_lanes(&queue, 1));
+        queue.pop_front();
+        queue.pop_front();
+        assert!(!group_waits_for_lanes(&queue, 0), "a single request is not a group");
+    }
+
+    #[test]
+    fn a_group_prefills_its_prompt_once() {
+        // The choices share one prompt allocation and namespace, so the existing singleflight election
+        // makes the first choice the only prefill leader and every other choice its follower.
+        let (cx, jrx) = admission_test_ctx_with(4, 0, Duration::from_millis(20), 1);
+        let mut cx = cx;
+        cx.cache_policy.isolate_cache = true;
+        let mut out = Vec::new();
+        let worker = std::thread::spawn(move || {
+            let mut job = jrx.recv().unwrap();
+            let siblings = std::mem::take(&mut job.siblings);
+            let jobs: Vec<Job> = std::iter::once(job).chain(siblings).collect();
+            for j in &jobs[1..] {
+                assert!(Arc::ptr_eq(&j.toks, &jobs[0].toks), "one prompt allocation for every choice");
+                assert!(Arc::ptr_eq(&j.block_hashes, &jobs[0].block_hashes));
+                assert_eq!(j.cache_namespace, jobs[0].cache_namespace, "one namespace even under cache isolation");
+            }
+            // dropping every choice's output ends the handler
+            jobs.len()
+        });
+        let mut messages = Vec::new();
+        messages.push(json!({"role": "user", "content": "hi"}));
+        chat_with_card(&cx, &json!({"n": 4, "max_tokens": 1, "messages": messages}), None, &mut out).unwrap();
+        assert_eq!(worker.join().unwrap(), 4);
+        assert!(String::from_utf8(out).unwrap().contains("the request was dropped"));
+
+        let toks: Arc<[u32]> = (0..300u32).collect::<Vec<_>>().into();
+        let hashes: Arc<[u64]> = compute_block_hashes(&toks).into();
+        let lanes: Vec<InflightPrefillLane<'_>> = (0..4)
+            .map(|lane| InflightPrefillLane {
+                lane,
+                namespace: 5,
+                toks: &toks,
+                block_hashes: Some(&hashes),
+                n_past: 0,
+                pf_end: toks.len(),
+                runnable: true,
+                eligible_follower: true,
+            })
+            .collect();
+        let leaders = find_prefill_leaders(&lanes);
+        assert_eq!(leaders, [None, Some(0), Some(0), Some(0)], "one prefill, three followers");
+    }
+
+    #[test]
+    fn choice_seeds_are_fresh_by_default_and_reproducible_in_exact() {
+        let counter = Arc::new(AtomicU64::new(100));
+        let c = counter.clone();
+        let default = SamplingPolicy { exact: false, fresh_seed: Arc::new(move || c.fetch_add(1, Ordering::Relaxed)) };
+        let toks = [1u32, 2, 3];
+        assert_eq!(default.choice_seeds(None, &toks, 1.0, 0.95, 8, 3), [100, 101, 102]);
+        assert_eq!(default.choice_seeds(None, &toks, 1.0, 0.95, 8, 3), [103, 104, 105], "fresh every time");
+        assert_eq!(default.choice_seeds(None, &toks, 1.0, 0.95, 8, 1), [106], "n = 1 is one fresh seed, as before");
+        // a request's own seed is reproducible in either mode, and the choices still differ
+        let explicit = default.choice_seeds(Some(42), &toks, 1.0, 0.95, 8, 4);
+        assert_eq!(explicit, default.choice_seeds(Some(42), &toks, 1.0, 0.95, 8, 4));
+        assert_eq!(explicit[0], 42);
+        assert_eq!(explicit.iter().collect::<std::collections::HashSet<_>>().len(), 4);
+
+        let exact = SamplingPolicy::new(true);
+        let a = exact.choice_seeds(None, &toks, 1.0, 0.95, 8, 4);
+        assert_eq!(a, exact.choice_seeds(None, &toks, 1.0, 0.95, 8, 4), "--exact: the same request, the same choices");
+        assert_eq!(a[0], request_hash_seed(&toks, 1.0, 0.95, 8), "choice 0 is the request without n");
+        assert_eq!(a.iter().collect::<std::collections::HashSet<_>>().len(), 4);
+        assert_eq!(a[1], choice_seed(a[0], 1));
+        // a longer n extends the list without changing the earlier choices
+        assert_eq!(exact.choice_seeds(None, &toks, 1.0, 0.95, 8, 6)[..4], a[..]);
+        assert_ne!(exact.choice_seeds(None, &[1, 2, 4], 1.0, 0.95, 8, 2), a[..2]);
+    }
+
+    #[test]
+    fn group_events_deliver_every_terminal_event_when_every_choice_is_full() {
+        let (outs, events) = job_group_events(3);
+        for out in &outs {
+            for t in 0..JOB_OUTPUT_EVENTS as u32 {
+                out.send(Ev::Tok(t)).unwrap();
+            }
+            assert!(out.backpressured());
+            assert!(out.send(Ev::Tok(0)).is_err(), "each choice keeps its own token budget");
+        }
+        for out in &outs {
+            out.send(Ev::Err("done".into())).unwrap();
+        }
+        let mut terminal = [0; 3];
+        let mut toks = [0; 3];
+        while let Ok((i, ev)) = events.recv_choice_timeout(Duration::ZERO) {
+            match ev {
+                Ev::Tok(_) => toks[i] += 1,
+                Ev::Err(_) => terminal[i] += 1,
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(toks, [JOB_OUTPUT_EVENTS; 3]);
+        assert_eq!(terminal, [1; 3]);
+        assert!(outs.iter().all(|o| o.queued() == 0));
     }
 }

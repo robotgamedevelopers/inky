@@ -53,6 +53,27 @@ impl RequestTiming {
     }
 }
 
+impl TimingSnapshot {
+    /// The request-level timing of an `n`-choice request whose choices ran side by side in the same
+    /// batches: each phase is the longest choice's (their wall time overlaps, so a sum would count the
+    /// shared batches `n` times). Completion tokens, by contrast, add up across choices.
+    pub(super) fn request_total<'a>(choices: impl IntoIterator<Item = &'a TimingSnapshot>) -> Self {
+        let mut total = TimingSnapshot::default();
+        let mut n = 0usize;
+        for c in choices {
+            total.queue_ms = total.queue_ms.max(c.queue_ms);
+            total.prefill_ms = total.prefill_ms.max(c.prefill_ms);
+            total.decode_ms = total.decode_ms.max(c.decode_ms);
+            n += 1;
+        }
+        total.summary = format!(
+            "choices={n} queue_ms={} prefill_ms={} decode_ms={} (longest choice per phase)",
+            total.queue_ms, total.prefill_ms, total.decode_ms
+        );
+        total
+    }
+}
+
 impl fmt::Display for RequestTiming {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

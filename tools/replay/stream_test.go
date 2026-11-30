@@ -24,6 +24,15 @@ func TestExecuteTurnMeasuresCompletedReplies(t *testing.T) {
 	usage := frame(`{"choices":[],"usage":{"completion_tokens":7}}`)
 	inline := frame(`{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":0}}`)
 	done := frame("[DONE]")
+	const twoChoices = `{"stream":true,"n":2}`
+	const twoChoicesUsage = `{"stream":true,"n":2,"stream_options":{"include_usage":true}}`
+	role0 := frame(`{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`)
+	role1 := frame(`{"choices":[{"index":1,"delta":{"role":"assistant","content":""}}]}`)
+	text0 := frame(`{"choices":[{"index":0,"delta":{"content":"left"}}]}`)
+	text1 := frame(`{"choices":[{"index":1,"delta":{"content":"right"}}]}`)
+	stop0 := frame(`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
+	stop1 := frame(`{"choices":[{"index":1,"delta":{},"finish_reason":"stop"}]}`)
+	inline2 := frame(`{"choices":[{"index":1,"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":9}}`)
 	start := frame(`{"type":"message_start","message":{"type":"message","role":"assistant","usage":{"output_tokens":0}}}`)
 	block := frame(`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
 	textDelta := frame(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}`)
@@ -53,6 +62,13 @@ func TestExecuteTurnMeasuresCompletedReplies(t *testing.T) {
 		{"chat missing requested usage envelope", chat, separateUsage, inline + done, -1, false},
 		{"chat unrecognized chunk", chat, stream, frame("{}") + inline + done, -1, false},
 		{"chat early DONE", chat, stream, done + inline, -1, false},
+		{"chat two choices interleaved through DONE", chat, twoChoices, role0 + role1 + text1 + text0 + stop1 + strings.Replace(inline2, `"index":1`, `"index":0`, 1) + done, 9, true},
+		{"chat two choices separate usage", chat, twoChoicesUsage, role0 + role1 + text0 + stop0 + text1 + stop1 + usage + done, 7, true},
+		{"chat two choices DONE after one finish", chat, twoChoices, text0 + stop0 + done, -1, false},
+		{"chat two choices usage before the last finish", chat, twoChoices, text0 + strings.Replace(inline2, `"index":1`, `"index":0`, 1) + stop1 + done, -1, false},
+		{"chat two choices one finishes twice", chat, twoChoices, stop0 + stop0 + inline2 + done, -1, false},
+		{"chat choice index beyond n", chat, twoChoices, stop0 + frame(`{"choices":[{"index":2,"delta":{},"finish_reason":"stop"}]}`) + inline2 + done, -1, false},
+		{"chat second choice without n", chat, stream, stop0 + inline2 + done, -1, false},
 		{"messages text", messages, stream, start + block + textDelta + closeBlock + delta + end, 3, true},
 		{"messages tool call", messages, stream, start + frame(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"run"}}`) + closeBlock + delta + end, 3, true},
 		{"messages event mismatch", messages, stream, "event: message_stop\n" + start + delta + end, -1, false},

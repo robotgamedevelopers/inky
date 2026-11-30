@@ -304,6 +304,30 @@ step, and lanes `Take` (zeroed), `Share`, and `Release` slots both between steps
   (`unguarded-stepping`, `no-save-live`, `owned-only-poison`, `skip-restore-copy`,
   `empty-stepping-action`).
 
+## Group admission and cancellation (`GroupAdmission`)
+
+`specs/GroupAdmission.tla` models `n`-choice chat requests in `src/serve.rs`. It covers
+`AdmissionGate::acquire_group_with_cancel` (one FIFO line, where the head is admitted only when all
+`n` lanes fit), `LanePermit` (one permit per choice, travelling with its job), `push_queued` and
+`group_waits_for_lanes` (the choices queue together and start together), and `job_group_events` with
+`JobEvents::drop` (one receiving end, so a single drop cancels every choice). Requests may come back
+after they finish, which gives a stream of single requests. Pool-pressure deferral and prefill sharing
+are outside the model.
+
+- **Checked properties**: `TypeOK`, `AllOrNothing` (no lane before admission), the action property
+  `AdmitAllAtOnce` (lanes go from 0 to `n` in one step), `WithinLanes`, `PermitsFollowJobs`,
+  `NoOrphanLane` (once the handler is gone, every live choice is marked cancelled), `GroupStartsTogether`,
+  `QueuedJobsFit`, and, under `SpecFair`, liveness `CancelFreesAll` and `GroupEventuallyAdmitted`.
+  `GroupAdmission` (2 lanes, one group of 2), `GroupAdmission3` (3 lanes, two groups of 2) and
+  `GroupAdmissionFull` (3 lanes, one group of 3) are exhaustive.
+- **Reversed witnesses (`4`)**: `GroupPartial` (the gate hands out lanes piecemeal: `AllOrNothing`),
+  `GroupCancelOne` (each choice has its own receiving end and only one is dropped: `NoOrphanLane`),
+  temporal `GroupBarge` (a later request whose lanes fit overtakes a waiting group: `GroupEventuallyAdmitted`),
+  and temporal `GroupNoReap` (cancelled lanes are never released: `CancelFreesAll`).
+- `QueuedJobsFit` shows why the scheduler's own group check never binds: every queued job holds a
+  permit, so the free lanes always cover the queue. The check stays in the code as a second line of
+  defence.
+
 ## Sliding-window scratch tail (`ScratchTail`)
 
 `ScratchTail` models the row layout of sliding-window K/V scratch across multi-span

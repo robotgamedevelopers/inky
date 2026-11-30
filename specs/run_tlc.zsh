@@ -163,7 +163,8 @@ run_one() {
                 [[ $(awk '/^PROPERTY / {print substr($0,10)}' "$root/$name.cfg") = "$expected" ]] || ok=false
             fi
             grep -Fxq "Error: The following behavior constitutes a counter-example:" "$log" || ok=false
-            grep -Eq '^State [0-9]+: Stuttering$' "$log" || ok=false
+            # The counterexample ends in stuttering or loops back (a lasso).
+            grep -Eq '^State [0-9]+: Stuttering$|^Back to state [0-9]+: ' "$log" || ok=false
         elif [[ $kind = initial ]]; then
             grep -Fxq "Error: Invariant $expected is violated by the initial state:" "$log" || ok=false
         else
@@ -383,6 +384,13 @@ check ChunkedCommitLastOnly ChunkedCommit OkImpliesAllDone
 check ChunkedCommitEarlyTail ChunkedCommit SampleAfterChunks
 check ChunkedCommitNoDrain ChunkedCommit DrainedBeforeEncode
 check ChunkedCommitLateWrite ChunkedCommit NoWriteRace
+check GroupAdmission GroupAdmission
+check GroupAdmission3 GroupAdmission
+check GroupAdmissionFull GroupAdmission
+check GroupPartial GroupAdmission AllOrNothing
+check GroupCancelOne GroupAdmission NoOrphanLane
+check GroupBarge GroupAdmission GroupEventuallyAdmitted temporal
+check GroupNoReap GroupAdmission CancelFreesAll temporal
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then

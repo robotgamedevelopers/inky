@@ -606,6 +606,7 @@ func executeTurnWithOptions(
 	reqBody := turn.Request
 	var options struct {
 		Stream        bool `json:"stream"`
+		N             int  `json:"n"`
 		StreamOptions struct {
 			IncludeUsage bool `json:"include_usage"`
 		} `json:"stream_options"`
@@ -672,7 +673,7 @@ func executeTurnWithOptions(
 
 		messages := strings.HasSuffix(strings.TrimRight(req.URL.Path, "/"), "/v1/messages")
 		if options.Stream {
-			toks, ttft, parseErr := consumeSSE(resp.Body, clk, reqStart, messages, options.StreamOptions.IncludeUsage)
+			toks, ttft, parseErr := consumeSSE(resp.Body, clk, reqStart, messages, newChatStreamOptions(options.StreamOptions.IncludeUsage, options.N))
 			resp.Body.Close()
 			return toks, ttft, retries429, parseErr
 		}
@@ -742,9 +743,30 @@ type streamReply struct {
 	blockOpen               bool
 	blockIndex              int
 	tokens                  *int
+	// Chat choices that have sent their finish reason. An `n`-choice stream
+	// interleaves its choices' chunks (each names its `index`) and finishes
+	// once every requested choice has finished.
+	choicesFinished map[int]bool
 }
 
-func (s *streamReply) chatChunk(payload string, separateUsage bool) (bool, error) {
+// chatStreamOptions are the parts of a chat request that shape its stream.
+type chatStreamOptions struct {
+	separateUsage bool // stream_options.include_usage: usage arrives in its own chunk
+	choices       int  // the request's `n`, 1 when absent
+}
+
+func newChatStreamOptions(separateUsage bool, n int) chatStreamOptions {
+	if n < 1 {
+		n = 1
+	}
+	return chatStreamOptions{separateUsage: separateUsage, choices: n}
+}
+
+func (s *streamReply) chatChunk(payload string, opts chatStreamOptions) (bool, error) {
+	separateUsage := opts.separateUsage
+	if opts.choices < 1 {
+		opts.choices = 1
+	}
 	if payload == "[DONE]" {
 		if !s.finished || s.tokens == nil {
 			return false, errors.New("chat stream ended without finish reason or usage")
@@ -754,6 +776,7 @@ func (s *streamReply) chatChunk(payload string, separateUsage bool) (bool, error
 	}
 	var chunk struct {
 		Choices []struct {
+			Index int `json:"index"`
 			Delta *struct {
 				Content   string            `json:"content"`
 				Reasoning string            `json:"reasoning_content"`
@@ -778,10 +801,17 @@ func (s *streamReply) chatChunk(payload string, separateUsage bool) (bool, error
 			return false, errors.New("misplaced or empty chat usage chunk")
 		}
 	} else {
-		if len(chunk.Choices) != 1 || s.finished || chunk.Choices[0].Delta == nil {
+		c := chunk.Choices[0]
+		if len(chunk.Choices) != 1 || s.finished || c.Delta == nil || c.Index < 0 || c.Index >= opts.choices || s.choicesFinished[c.Index] {
 			return false, errors.New("invalid chat stream choice")
 		}
-		s.finished = chunk.Choices[0].FinishReason != ""
+		if c.FinishReason != "" {
+			if s.choicesFinished == nil {
+				s.choicesFinished = map[int]bool{}
+			}
+			s.choicesFinished[c.Index] = true
+		}
+		s.finished = len(s.choicesFinished) == opts.choices
 	}
 	if chunk.Usage != nil {
 		if !s.finished || (separateUsage && len(chunk.Choices) != 0) {
@@ -879,11 +909,11 @@ func (s *streamReply) messageEvent(event, payload string) (bool, error) {
 	return false, nil
 }
 
-func consumeSSE(r io.Reader, clk Clock, reqStart time.Time, messages, separateUsage bool) (int, float64, error) {
-	return consumeObservedSSE(r, clk, reqStart, messages, separateUsage, nil)
+func consumeSSE(r io.Reader, clk Clock, reqStart time.Time, messages bool, chat chatStreamOptions) (int, float64, error) {
+	return consumeObservedSSE(r, clk, reqStart, messages, chat, nil)
 }
 
-func consumeObservedSSE(r io.Reader, clk Clock, reqStart time.Time, messages, separateUsage bool, observe func(string, bool) error) (int, float64, error) {
+func consumeObservedSSE(r io.Reader, clk Clock, reqStart time.Time, messages bool, chat chatStreamOptions, observe func(string, bool) error) (int, float64, error) {
 	const maxFrame = 4 * 1024 * 1024
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 16*1024), maxFrame)
@@ -921,7 +951,7 @@ func consumeObservedSSE(r io.Reader, clk Clock, reqStart time.Time, messages, se
 		if messages {
 			hasOutput, err = reply.messageEvent(event, payload)
 		} else {
-			hasOutput, err = reply.chatChunk(payload, separateUsage)
+			hasOutput, err = reply.chatChunk(payload, chat)
 		}
 		if err != nil {
 			return 0, -1, err

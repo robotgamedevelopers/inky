@@ -162,6 +162,6 @@ func readLinked(reader io.Reader, t *linkedTurn, returned time.Time) (linkedStre
 		}
 		return nil
 	}
-	_, _, err := consumeObservedSSE(reader, realClock{}, time.Now(), messages, t.separateUsage, observe)
+	_, _, err := consumeObservedSSE(reader, realClock{}, time.Now(), messages, t.chatStream, observe)
 	return m, err
 }

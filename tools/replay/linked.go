@@ -25,13 +25,13 @@ type turnLink struct {
 	ToolReturn *int64 `json:"tool_return_ms"`
 }
 type linkedTurn struct {
-	needsTool     bool
-	link          turnLink
-	parent        *linkedTurn
-	endpoint      string
-	body          []byte
-	schemas       map[string]*jsonschema.Schema
-	separateUsage bool
+	needsTool  bool
+	link       turnLink
+	parent     *linkedTurn
+	endpoint   string
+	body       []byte
+	schemas    map[string]*jsonschema.Schema
+	chatStream chatStreamOptions
 }
 type turnKey struct{ trajectory, id string }
 
@@ -87,6 +87,7 @@ func prepareLinked(cards []Card) ([]*linkedTurn, error) {
 						Parameters json.RawMessage
 					}
 				}
+				N             int `json:"n"`
 				StreamOptions struct {
 					Include bool `json:"include_usage"`
 				} `json:"stream_options"`
@@ -123,7 +124,7 @@ func prepareLinked(cards []Card) ([]*linkedTurn, error) {
 				}
 				t.schemas[name] = schema
 			}
-			t.separateUsage = params.StreamOptions.Include
+			t.chatStream = newChatStreamOptions(params.StreamOptions.Include, params.N)
 			turns = append(turns, t)
 			byID[key] = t
 		}
