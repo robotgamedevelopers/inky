@@ -5176,12 +5176,14 @@ mod tests {
         assert_eq!(reuse.saved_tokens(3 * epoch), 64);
 
         let mut cache = ServeBlockCache::new();
-        let mut pools = BlockPools::with_capacities(2, 2, 1).unwrap();
+        let mut pools = BlockPools::with_capacities(4, 4, 1).unwrap();
         let mut tbl = BlockTable::new(2).unwrap();
         let mut lane = LaneBlockState::default();
         let tokens: Vec<_> = (0..=64).collect();
         let tip = retain_test_prompt(&mut cache, &mut pools, &mut tbl, &mut lane, &tokens, 1);
-        cache.tick += epoch - 1;
+        cache.tick += epoch - 2;
+        let young_tokens: Vec<_> = (500..565).collect();
+        let young = retain_test_prompt(&mut cache, &mut pools, &mut tbl, &mut lane, &young_tokens, 2);
         assert!(cache.eviction_rank(&pools, tip, &cache.starts[&tip]).recent);
         // Publish the same checkpoint again from an independently computed span.
         // Updating its LRU tick at the grace boundary must not renew its grace.
@@ -5191,6 +5193,9 @@ mod tests {
         cache.release_lane(&mut pools, &mut tbl, &mut lane);
         assert_eq!(cache.starts[&tip].last_used_tick, cache.tick);
         assert!(!cache.eviction_rank(&pools, tip, &cache.starts[&tip]).recent);
+        // Both starts have zero reuse. LRU alone would discard the young start first.
+        assert!(cache.starts[&young].last_used_tick < cache.starts[&tip].last_used_tick);
+        assert_eq!(cache.first_eviction_victim(&pools, None), Some(tip));
         cache.shutdown(&mut pools);
         assert_zero_pool_leaks(&pools);
     }
