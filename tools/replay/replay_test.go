@@ -713,3 +713,34 @@ func TestNegativeServerPIDRejectedBeforeTraffic(t *testing.T) {
 		t.Fatalf("exit=%d requests=%d stderr=%s", code, calls.Load(), stderr.String())
 	}
 }
+
+func TestCompletionEventsCountWholeCards(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.tsv")
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/health" {
+			return memResponse(200, "application/json", `{"ok":true}`, nil), nil
+		}
+		return memResponse(200, "text/event-stream",
+			"data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":1}}\n\ndata: [DONE]\n\n", nil), nil
+	})}
+	var stderr bytes.Buffer
+	code := runCLIWithDeps([]string{"--input", "testdata/sample_cards.jsonl", "--force-stream",
+		"--lanes", "2", "--cards", "3", "--events", path}, func(string) string { return "" },
+		client, newFakeClock(time.Unix(0, 0)), io.Discard, &stderr)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, &stderr)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.FieldsFunc(string(data), func(r rune) bool { return r == '\n' })
+	if len(lines) != 5 || lines[0] != "start\t0" || !strings.HasPrefix(lines[4], "end\t") {
+		t.Fatalf("unexpected completion timeline: %q", data)
+	}
+	for _, line := range lines[1:4] {
+		if !strings.HasPrefix(line, "card\t") {
+			t.Fatalf("unexpected completion event: %q", line)
+		}
+	}
+}

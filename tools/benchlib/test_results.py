@@ -1,6 +1,6 @@
 import unittest
 
-from results import comparisons, health_metrics, replay_row, sweep_result
+from results import comparisons, health_metrics, hourly_rates, idle_interval, replay_row, sweep_result
 
 
 class ResultsTest(unittest.TestCase):
@@ -37,3 +37,16 @@ class ResultsTest(unittest.TestCase):
         rows = [dict(lanes=w, cards_per_hour=r) for w, r in [(8, 20), (16, 30), (32, 29)]]
         self.assertIn("Use 16", sweep_result(rows))
         self.assertIn("Highest tested width: 16", sweep_result(rows[:2]))
+
+    def test_hourly_completion_boundaries_and_partial_drain(self):
+        events = ["start\t0", "card\t3599999999999", "card\t3600000000000", "end\t5400000000000"]
+        report = hourly_rates(events, 9999)
+        self.assertEqual([h["cards_per_hour"] for h in report], [1, 2])
+        self.assertEqual(hourly_rates(events[:-1], 7200)[1]["cards_completed"], 1)
+        self.assertEqual(hourly_rates(["start\t0"], 4000)[1]["cards_per_hour"], 0)
+
+    def test_sampled_idle_coverage(self):
+        self.assertEqual(idle_interval(64, 64, 32, 10), 160)
+        self.assertIsNone(idle_interval(64, None, 32, 5))
+        with self.assertRaises(ValueError):
+            idle_interval(64, 65, 50, 1)

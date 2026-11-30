@@ -18,3 +18,13 @@ Run the pure parser and statistics tests with:
     python3 -m unittest discover -s tools/benchlib
 
 Starting a server, consuming a fleet capture, and measuring the MacBook are functional tests and require a reserved bench window.
+
+## Overnight soak
+
+    tools/bench soak --base ./inky-base --widths 64 --hours 8 --out ~/bench/overnight-01
+
+Choose the width established by the sweep. One server and one continuously fed replay run for the requested hours, then drain cards already in flight. The fixture must be present at `~/bench/fixtures/fleet-64k-temp1.jsonl`. Setup verifies its digest before starting a server.
+
+In `leg-1/`, `hourly.tsv` and `hourly.md` count successful cards by replay completion timestamp. Rates use the observed window length, including a partial final hour during drain. The raw completion timeline is written live. `samples.tsv` tracks sampled RSS bytes, active lanes, and cumulative estimated idle lane-seconds at approximately ten-second intervals. Idle time uses trapezoidal integration between consecutive healthy samples. The observed-seconds column excludes gaps. These samples span replay launch through completion and have their own monotonic clock.
+
+A server exit ends the leg and preserves the timeline and samples. The soak summary records unexpected exits and restart count (zero under this single-process policy). This makes a crash visible when comparing overnight totals. Interrupted runs use elapsed monitoring time for the partial window if the replay end marker is missing. Replay errors invalidate the leg even when the timed replay finishes.

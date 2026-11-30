@@ -17,7 +17,7 @@ import tempfile
 import time
 import urllib.request
 
-from benchlib.results import comparisons, health_metrics, replay_row, sweep_result
+from benchlib.results import comparisons, health_metrics, hourly_rates, idle_interval, replay_row, sweep_result
 
 TOOLS = Path(__file__).resolve().parent
 PROFILE = TOOLS / "benchlib/fleet.json"
@@ -84,6 +84,59 @@ def table(directory, name, rows, note=""):
                                            + "\n\n" + note + "\n")
 
 
+def soak(command, directory, hours, server, url, width):
+    events = directory / "completion-events.tsv"
+    command += ["--duration", f"{hours}h", "--events", events]
+    start = time.monotonic()
+    previous_time = start
+    previous_active = None
+    idle = observed = 0.0
+    status = "interrupted"
+    with (directory / "samples.tsv").open("w", buffering=1) as stream:
+        samples = csv.writer(stream, delimiter="\t")
+        samples.writerow(["elapsed_s", "server_pid", "rss_bytes", "active_lanes",
+                          "observed_s", "estimated_idle_lane_s"])
+        try:
+            with running(command) as client:
+                while True:
+                    if server.poll() is not None:
+                        status = f"server exited ({server.returncode})"
+                        raise RuntimeError(status)
+                    try:
+                        active = health(url)["active_lanes"]
+                    except (OSError, RuntimeError):
+                        active = None
+                    rss = subprocess.run(["ps", "-o", "rss=", "-p", str(server.pid)],
+                                         capture_output=True, text=True).stdout.strip()
+                    now = time.monotonic()
+                    interval = now - previous_time
+                    estimate = idle_interval(width, previous_active, active, interval)
+                    if estimate is not None:
+                        idle += estimate
+                        observed += interval
+                    samples.writerow([now - start, server.pid, int(rss) * 1024 if rss.isdigit() else "n/a",
+                                      active if active is not None else "n/a", observed, idle])
+                    previous_time, previous_active = now, active
+                    try:
+                        code = client.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        continue
+                    if code:
+                        status = f"replay exited ({code})"
+                        raise RuntimeError(status)
+                    status = "completed"
+                    break
+        finally:
+            if events.exists():
+                with events.open() as source:
+                    hours_report = hourly_rates(source, time.monotonic() - start)
+                if hours_report:
+                    table(directory, "hourly", hours_report)
+            table(directory, "soak", [dict(status=status, server_pid=server.pid,
+                                           unexpected_server_exits=int(server.poll() is not None),
+                                           restarts=0, observed_s=observed, estimated_idle_lane_s=idle)])
+
+
 def run_leg(args, profile, replay, directory, binary, width):
     directory.mkdir()
     bind = f"127.0.0.1:{profile['bench_port']}"
@@ -109,14 +162,20 @@ def run_leg(args, profile, replay, directory, binary, width):
             if initial["max_admitted_lanes"] < width:
                 raise RuntimeError(f"requested {width} lanes, server admits {initial['max_admitted_lanes']}")
             tsv = directory / "replay.tsv"
-            subprocess.run([replay, "--url", url, "--input", args.input, "--lanes", str(width),
-                            "--cards", str(target), "--server-pid", str(server.pid), "--out-tsv", tsv,
-                            "--out-md", directory / "replay.md", *profile["replay"]], check=True)
+            command = [replay, "--url", url, "--input", args.input, "--lanes", str(width),
+                       "--server-pid", str(server.pid), "--out-tsv", tsv,
+                       "--out-md", directory / "replay.md", *profile["replay"]]
+            if args.mode == "soak":
+                soak(command, directory, args.hours, server, url, width)
+            else:
+                subprocess.run(command + ["--cards", str(target)], check=True)
             final = health(url)
             (directory / "health-end.json").write_text(json.dumps(final, indent=2))
             row = replay_row(tsv.read_text(), width)
             row.update(health_metrics(final))
-            return row, int(row["cards_completed"]) == target and int(row["errors"]) == 0
+            completed = int(row["cards_completed"])
+            enough = completed > 0 if args.mode == "soak" else completed == target
+            return row, enough and int(row["errors"]) == 0
 
 
 def digest(path):
@@ -129,16 +188,17 @@ def digest(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("sweep", "ab"))
+    parser.add_argument("mode", choices=("sweep", "ab", "soak"))
     for name in ("base", "out"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--widths", help="comma-separated sweep widths, or one A/B width", required=True)
     parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--hours", type=int, help="positive whole hours for a single soak")
     args = parser.parse_args()
     profile = json.loads(PROFILE.read_text())
     args.model = Path(profile["model"]).expanduser()
-    args.input = Path(profile["fixture"])
+    args.input = Path(profile["fixture"]).expanduser()
     parts = args.widths.split(",")
     use_max = parts[-1] == "max" and args.mode == "sweep"
     try:
@@ -147,6 +207,11 @@ def main():
         parser.error("use numeric widths and an optional final max in sweep mode")
     if widths != sorted(set(widths)) or any(w < 1 or w > profile["max_spans"] for w in widths) or args.repeats < 1:
         parser.error("positive repeats and strictly increasing positive widths required")
+    if args.mode == "soak":
+        if len(widths) != 1 or args.repeats != 1 or not args.hours or args.hours < 1 or args.candidate:
+            parser.error("soak requires one width, one base binary, one leg, and positive --hours")
+    elif args.hours is not None:
+        parser.error("--hours is for soak mode")
     if use_max:
         widths.append("max")
     if args.mode == "ab" and (not args.candidate or len(widths) != 1):
@@ -164,7 +229,7 @@ def main():
     binaries = {"A": digest(args.base)}
     if args.candidate:
         binaries["B"] = digest(args.candidate)
-    manifest = dict(binaries=binaries, widths=widths, repeats=args.repeats, model=str(args.model),
+    manifest = dict(mode=args.mode, hours=args.hours, binaries=binaries, widths=widths, repeats=args.repeats, model=str(args.model),
                     fleet_input=str(args.input), fixture_sha256=fixture_digest, profile_sha256=digest(PROFILE))
     (args.out / "run.json").write_text(json.dumps(manifest, indent=2))
     rows = []

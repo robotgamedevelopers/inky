@@ -70,3 +70,42 @@ def sweep_result(rows):
             return f"First plateau at {width} lanes. Use {previous[0]} lanes."
         previous = width, rate
     return f"No plateau observed. Highest tested width: {widths[-1]}."
+
+
+def hourly_rates(events, fallback_seconds):
+    """Bucket successful cards by completion time, including the final drain."""
+    counts = {}
+    elapsed = fallback_seconds
+    started = False
+    for line in events:
+        kind, timestamp = line.rstrip().split("\t")
+        nanos = int(timestamp)
+        if kind == "start":
+            started = True
+        elif kind == "card":
+            hour = nanos // 3_600_000_000_000
+            counts[hour] = counts.get(hour, 0) + 1
+        elif kind == "end":
+            elapsed = nanos / 1e9
+        else:
+            raise ValueError(f"unknown replay event {kind}")
+    if not started:
+        return []
+    rows = []
+    for hour in range(math.ceil(elapsed / 3600)):
+        seconds = min(3600, elapsed - hour * 3600)
+        cards = counts.get(hour, 0)
+        # A completion exactly on the final boundary belongs to the final window.
+        if hour == math.ceil(elapsed / 3600) - 1:
+            cards += counts.get(hour + 1, 0)
+        rows.append(dict(hour=hour + 1, seconds=seconds, cards_completed=cards,
+                         cards_per_hour=cards * 3600 / seconds))
+    return rows
+
+
+def idle_interval(width, prev_active, active, seconds):
+    if prev_active is None or active is None:
+        return None
+    if not (0 <= active <= width and 0 <= prev_active <= width):
+        raise ValueError("active lanes outside admitted width")
+    return seconds * (width - (prev_active + active) / 2)
