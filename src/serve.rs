@@ -2461,7 +2461,7 @@ fn scheduler(
                                                             n_keep,
                                                         );
                                                     }
-                                                    eng.sync_lane_block_table(&l.lane, p0 + n_keep - 1, 1);
+                                                    eng.sync_committed_lane_block_table(&l.lane, p0 + n_keep);
                                                     a.timing.generation.add(n_keep, elapsed);
                                                     a.n_past = p0 + n_keep;
                                                     a.pending = final_emitted.last().copied();
