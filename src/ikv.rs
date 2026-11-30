@@ -39,8 +39,9 @@ use std::os::unix::fs::PermissionsExt;
 
 /// Fixed 8-byte file magic for `.ikv` cartridges.
 pub const IKV_MAGIC: [u8; 8] = *b"INKYIKV1";
-/// Binary `.ikv` format version.
-pub const IKV_VERSION: u32 = 1;
+/// Binary `.ikv` format version. 2 since v2.0.3, whose prefill arithmetic differs from v2.0.2's, so no earlier
+/// cartridge is loaded.
+pub const IKV_VERSION: u32 = 2;
 /// Mandatory byte alignment for header and all payload sections (`F_NOCACHE` page alignment).
 pub const IKV_ALIGN: u64 = 4096;
 /// Flag bit indicating `CANONICAL_SINK_PREFIX` was prepended during prefill and stripped on write.
@@ -2335,6 +2336,16 @@ mod tests {
         fs::write(&bad_ver, &bv).unwrap();
         let e = inspect_ikv_file(&bad_ver, None).unwrap_err();
         assert!(matches!(e, IkvError::UnsupportedVersion(99)) && e.to_string().contains("rule version"), "{e}");
+
+        // v2.0.3 changed the prefill arithmetic, so a version-1 (v2.0.2 and earlier) cartridge is refused.
+        assert_eq!(IKV_VERSION, 2);
+        let mut v1 = orig_bytes.clone();
+        v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let v1_path = dir.path().join("v1.ikv");
+        fs::write(&v1_path, &v1).unwrap();
+        let e = inspect_ikv_file(&v1_path, None).unwrap_err();
+        assert!(matches!(e, IkvError::UnsupportedVersion(1)), "{e}");
+        assert!(inspect_ikv_file(&valid_path, None).is_ok(), "a current-version cartridge must still open");
 
         // 2. BOS-strip (`rule bos_strip`) & sink-prefix version (`rule sink_prefix`)
         for (flags_val, sink_val) in [

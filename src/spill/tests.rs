@@ -64,6 +64,28 @@ fn fresh_checkpoint_keys_skip_existing_blocks_after_restart() {
 }
 
 #[test]
+fn blocks_from_before_the_v2_0_3_format_are_refused_on_reopen() {
+    // v2.0.3 changed --exact's prefill arithmetic, so a block written by v2.0.2 (format 2) must never be restored.
+    assert_eq!(SPILL_FORMAT_VERSION, 3);
+    let scratch = ScratchTestDir::new("old-format");
+    let mut first = SpillStore::open(scratch.path(), 1 << 20).unwrap();
+    let old = first.fresh_key(SpillBlockKind::Full);
+    first.write_block(old, 1, b"v2.0.2 KV", None, &HashSet::new()).unwrap();
+    let current = first.fresh_key(SpillBlockKind::Full);
+    first.write_block(current, 1, b"v2.0.3 KV", None, &HashSet::new()).unwrap();
+    let old_path = first.block_path(old);
+    drop(first);
+    let mut raw = fs::read(&old_path).unwrap();
+    raw[8..12].copy_from_slice(&2u32.to_le_bytes());
+    fs::write(&old_path, &raw).unwrap();
+
+    let mut next = SpillStore::open(scratch.path(), 1 << 20).unwrap();
+    assert_eq!(next.read_block(old, None), ReadOutcome::Miss(MissReason::UnsupportedVersion));
+    assert!(!old_path.exists(), "a block in an older format must be removed, not kept for a later restore");
+    assert!(matches!(next.read_block(current, None), ReadOutcome::Hit(b) if b.kv_bytes == b"v2.0.3 KV"));
+}
+
+#[test]
 fn dropping_the_store_releases_ownership_even_with_a_duplicate_fd() {
     let scratch = ScratchTestDir::new("directory-lock-lifetime");
     let owner = SpillStore::open(scratch.path(), 1024).unwrap();

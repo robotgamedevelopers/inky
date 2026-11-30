@@ -60,8 +60,9 @@ pub const MAX_KV_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Fixed 8-byte file magic for spilled block files.
 pub const SPILL_MAGIC: [u8; 8] = *b"INKYSPIL";
-/// Binary on-disk format version.
-pub const SPILL_FORMAT_VERSION: u32 = 2;
+/// Binary on-disk format version. 3 since v2.0.3, whose `--exact` prefill arithmetic differs from v2.0.2's, so no
+/// earlier block is restored.
+pub const SPILL_FORMAT_VERSION: u32 = 3;
 /// Fixed header length in bytes:
 /// magic(8) + version(4) + kind(2) + kvb(2) + block_id(8) + generation(8) + kv_len(8) + state_len(8) + sha256(32).
 pub const SPILL_HEADER_LEN: usize = 80;
