@@ -630,7 +630,7 @@ Hardening from a comprehensive audit (Aurora Muse, 2026-11-24, at be82ef3 v0.2.2
 | feature | done |
 |---|:---:|
 | The M3 Ultra tuning: decode steps on the non-tensor kernels (later) | ✅ |
-| Speculative decoding with Inkling's own DSpark drafter, exact verification: more tokens per cache read at long context (later) | ✅ |
+| Speculative decoding verify path with exact verification, run with a suffix n-gram placeholder drafter (the DSpark neural forward pass is not run yet) (later) | ✅ |
 | One attention kernel for every span, split over keys at positions fixed by the cache: decode spans near bus speed, bit-identical to prefill; gate on reference agreement, one reviewed golden rebaseline and bit-identical batch paths (later) | ✅ |
 | A kernel for decode-size batches that reads each touched expert once at full bandwidth: up to 2x at 16 to 32 lanes (later) | ✅ |
 | Shared-prefix design and measured overlap on four concurrent cards (later) | ✅ |
