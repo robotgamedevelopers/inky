@@ -1609,92 +1609,132 @@ fn stale_spill_rotation_retains_exclusive_lock_across_rename_and_refuses_active_
 }
 
 #[test]
-fn fp16_spill_enforces_prefill_arith_compatibility_and_rejects_legacy_untagged_state() {
+fn spill_enforces_effective_backend_precision_and_layout_fallback_compatibility() {
     use crate::blocks::{KvMode, PrefillArithMode};
-    let scratch = ScratchTestDir::new("spill-prefill-arith");
+    use crate::engine::Engine;
+    let scratch = ScratchTestDir::new("spill-effective-backend-arith");
     let budget = 64 * 1024 * 1024;
 
-    // 1. Ordinary tensor-core FP16 spill -> same-mode TensorCore reopen restores block,
-    //    then `--exact` (DeterministicSimd) reopen refuses & rotates!
-    let dir_tc = scratch.path().join("fp16-tc-to-exact");
-    let k1 = SpillKey::full(7);
-    let payload1 = deterministic_kv(k1, 4096);
-    {
-        let mut s = SpillStore::open_with_mode(&dir_tc, budget, KvMode::Fp16).unwrap();
-        s.verify_or_stamp_prefill_arith(PrefillArithMode::TensorCore).unwrap();
-        s.write_block(k1, 1, &payload1, None, &HashSet::new()).unwrap();
-    }
-    {
-        let mut s_same = SpillStore::open_with_mode(&dir_tc, budget, KvMode::Fp16).unwrap();
-        s_same.verify_or_stamp_prefill_arith(PrefillArithMode::TensorCore).unwrap();
-        assert!(s_same.contains(k1));
-        assert!(matches!(s_same.read_block(k1, None), ReadOutcome::Hit(b) if b.kv_bytes == payload1));
-    }
-    {
-        let mut s_cross = SpillStore::open_with_mode(&dir_tc, budget, KvMode::Fp16).unwrap();
-        assert!(matches!(
-            s_cross.verify_or_stamp_prefill_arith(PrefillArithMode::DeterministicSimd),
-            Err(SpillError::ModeMismatch { .. })
-        ));
-        let (fresh_exact, rot) = s_cross
-            .verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, PrefillArithMode::DeterministicSimd, 1_700_400_001)
-            .unwrap();
-        let rot = rot.expect("TensorCore -> DeterministicSimd must rotate stale spill dir");
-        assert!(rot.moved_to.exists());
-        assert!(!fresh_exact.contains(k1));
-        assert_eq!(fresh_exact.entry_count(), 0);
+    // Verify `Engine` classifier binds `(use_mpp, hgemm, layout_ok, exact)` into distinct modes,
+    // including the `engine/model.rs` `layout_ok == false` fallback (`MppTensorF32Simd`).
+    let m_tc = Engine::prefill_arith_mode_from_parts(
+        true,
+        Engine::resolve_effective_hgemm(true, false, true),
+        false,
+        false,
+        false,
+    );
+    let m_exact_mpp = Engine::prefill_arith_mode_from_parts(
+        true,
+        Engine::resolve_effective_hgemm(true, false, true),
+        false,
+        true,
+        false,
+    );
+    let m_layout_fallback = Engine::prefill_arith_mode_from_parts(
+        true,
+        Engine::resolve_effective_hgemm(true, false, false),
+        false,
+        true,
+        false,
+    );
+    let m_no_hgemm_tc_req = Engine::prefill_arith_mode_from_parts(
+        true,
+        Engine::resolve_effective_hgemm(true, true, true),
+        false,
+        false,
+        false,
+    );
+    let m_non_mpp = Engine::prefill_arith_mode_from_parts(
+        false,
+        Engine::resolve_effective_hgemm(false, false, true),
+        false,
+        true,
+        false,
+    );
+    assert_eq!(m_tc, PrefillArithMode::MppHalfTensorCore);
+    assert_eq!(m_exact_mpp, PrefillArithMode::MppHalfSimd);
+    assert_eq!(m_layout_fallback, PrefillArithMode::MppTensorF32Simd);
+    assert_eq!(m_no_hgemm_tc_req, PrefillArithMode::MppTensorF32Simd);
+    assert_eq!(m_non_mpp, PrefillArithMode::Metal3SimdF32);
+
+    // Exhaustively test every ordered pair `(mode_a, mode_b)` across all 4 backend/precision modes:
+    // - Same-backend reopen (`mode_a -> mode_a`) restores the spilled block intact.
+    // - Cross-backend reopen (`mode_a -> mode_b` for `mode_a != mode_b`, covering both reopen directions)
+    //   fails closed with `ModeMismatch` and rotates cleanly via `verify_or_rotate_prefill_arith_at`.
+    let mut seq = 0u64;
+    for (i, &mode_a) in PrefillArithMode::ALL.iter().enumerate() {
+        for (j, &mode_b) in PrefillArithMode::ALL.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            seq += 1;
+            let dir = scratch.path().join(format!("pair-{i}-to-{j}"));
+            let k = SpillKey::full(100 + seq);
+            let payload = deterministic_kv(k, 4096);
+            {
+                let mut s = SpillStore::open_with_mode(&dir, budget, KvMode::Fp16).unwrap();
+                s.verify_or_stamp_prefill_arith(mode_a).unwrap();
+                s.write_block(k, 1, &payload, None, &HashSet::new()).unwrap();
+            }
+            // Same-backend reopen restores `k` intact:
+            {
+                let mut s_same = SpillStore::open_with_mode(&dir, budget, KvMode::Fp16).unwrap();
+                s_same.verify_or_stamp_prefill_arith(mode_a).unwrap();
+                assert!(s_same.contains(k), "same-backend reopen failed for {mode_a:?}");
+                assert!(matches!(s_same.read_block(k, None), ReadOutcome::Hit(b) if b.kv_bytes == payload));
+            }
+            // Cross-backend reopen refuses and rotates:
+            {
+                let mut s_cross = SpillStore::open_with_mode(&dir, budget, KvMode::Fp16).unwrap();
+                assert!(
+                    matches!(
+                        s_cross.verify_or_stamp_prefill_arith(mode_b),
+                        Err(SpillError::ModeMismatch { .. })
+                    ),
+                    "expected ModeMismatch reopening {mode_a:?} as {mode_b:?}"
+                );
+                let (mut fresh, rot) = s_cross
+                    .verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, mode_b, 1_700_400_000 + seq)
+                    .unwrap();
+                let rot = rot.unwrap_or_else(|| panic!("{mode_a:?} -> {mode_b:?} must rotate stale spill dir"));
+                assert!(rot.moved_to.exists());
+                assert!(!fresh.contains(k));
+                assert_eq!(fresh.entry_count(), 0);
+                // Subsequent write & same-backend reopen under `mode_b` succeeds:
+                let k_b = SpillKey::full(200 + seq);
+                let payload_b = deterministic_kv(k_b, 4096);
+                fresh.write_block(k_b, 1, &payload_b, None, &HashSet::new()).unwrap();
+                drop(fresh);
+                let mut s_b_same = SpillStore::open_with_mode(&dir, budget, KvMode::Fp16).unwrap();
+                s_b_same.verify_or_stamp_prefill_arith(mode_b).unwrap();
+                assert!(matches!(s_b_same.read_block(k_b, None), ReadOutcome::Hit(b) if b.kv_bytes == payload_b));
+            }
+        }
     }
 
-    // 2. Reverse: `--exact` (DeterministicSimd) spill -> same-mode `--exact` reopen restores block,
-    //    then ordinary tensor-core FP16 reopen refuses & rotates!
-    let dir_ex = scratch.path().join("fp16-exact-to-tc");
-    let k2 = SpillKey::full(11);
-    let payload2 = deterministic_kv(k2, 4096);
-    {
-        let mut s = SpillStore::open_with_mode(&dir_ex, budget, KvMode::Fp16).unwrap();
-        s.verify_or_stamp_prefill_arith(PrefillArithMode::DeterministicSimd).unwrap();
-        s.write_block(k2, 1, &payload2, None, &HashSet::new()).unwrap();
-    }
-    {
-        let mut s_same = SpillStore::open_with_mode(&dir_ex, budget, KvMode::Fp16).unwrap();
-        s_same.verify_or_stamp_prefill_arith(PrefillArithMode::DeterministicSimd).unwrap();
-        assert!(s_same.contains(k2));
-        assert!(matches!(s_same.read_block(k2, None), ReadOutcome::Hit(b) if b.kv_bytes == payload2));
-    }
-    {
-        let mut s_cross = SpillStore::open_with_mode(&dir_ex, budget, KvMode::Fp16).unwrap();
-        assert!(matches!(
-            s_cross.verify_or_stamp_prefill_arith(PrefillArithMode::TensorCore),
-            Err(SpillError::ModeMismatch { .. })
-        ));
-        let (fresh_tc, rot) = s_cross
-            .verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, PrefillArithMode::TensorCore, 1_700_400_002)
-            .unwrap();
-        let rot = rot.expect("DeterministicSimd -> TensorCore must rotate stale spill dir");
-        assert!(rot.moved_to.exists());
-        assert!(!fresh_tc.contains(k2));
-    }
-
-    // 3. Legacy untagged FP16 directory (has surviving `.blk` without `prefill.arith`) -> `--exact` refuses & rotates!
-    let dir_legacy = scratch.path().join("fp16-legacy-untagged");
-    let k3 = SpillKey::full(19);
-    {
-        let mut s = SpillStore::open_with_mode(&dir_legacy, budget, KvMode::Fp16).unwrap();
-        s.write_block(k3, 1, &deterministic_kv(k3, 4096), None, &HashSet::new()).unwrap();
-        assert!(!dir_legacy.join(SPILL_ARITH_MARKER_FILENAME).exists());
-    }
-    {
-        let mut s_reopen = SpillStore::open_with_mode(&dir_legacy, budget, KvMode::Fp16).unwrap();
-        assert!(matches!(
-            s_reopen.verify_or_stamp_prefill_arith(PrefillArithMode::DeterministicSimd),
-            Err(SpillError::ModeMismatch { .. })
-        ));
-        let (fresh_ex, rot) = s_reopen
-            .verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, PrefillArithMode::DeterministicSimd, 1_700_400_003)
-            .unwrap();
-        let rot = rot.expect("legacy untagged FP16 dir must rotate on --exact reopen");
-        assert!(rot.old_mode_desc.contains("untagged-legacy-prefill"), "got: {}", rot.old_mode_desc);
-        assert!(!fresh_ex.contains(k3));
+    // Legacy untagged FP16 directory (has surviving `.blk` without `prefill.arith`) -> every backend refuses & rotates!
+    for (idx, &mode) in PrefillArithMode::ALL.iter().enumerate() {
+        let dir_legacy = scratch.path().join(format!("fp16-legacy-untagged-{idx}"));
+        let k_leg = SpillKey::full(500 + idx as u64);
+        {
+            let mut s = SpillStore::open_with_mode(&dir_legacy, budget, KvMode::Fp16).unwrap();
+            s.write_block(k_leg, 1, &deterministic_kv(k_leg, 4096), None, &HashSet::new()).unwrap();
+            assert!(!dir_legacy.join(SPILL_ARITH_MARKER_FILENAME).exists());
+        }
+        {
+            let mut s_reopen = SpillStore::open_with_mode(&dir_legacy, budget, KvMode::Fp16).unwrap();
+            assert!(matches!(
+                s_reopen.verify_or_stamp_prefill_arith(mode),
+                Err(SpillError::ModeMismatch { .. })
+            ));
+            let (fresh, rot) = s_reopen
+                .verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, mode, 1_700_401_000 + idx as u64)
+                .unwrap();
+            let rot = rot.expect("legacy untagged FP16 dir must rotate on reopen");
+            assert!(rot.old_mode_desc.contains("untagged-legacy-prefill"), "got: {}", rot.old_mode_desc);
+            assert!(!fresh.contains(k_leg));
+        }
     }
 }
 

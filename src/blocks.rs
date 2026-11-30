@@ -590,24 +590,55 @@ pub fn select_sparse_topk_wide_tournament_cpu(
     out
 }
 
-/// Prefill attention arithmetic family that produced cached or persisted K/V and recurrent `cs` state.
+/// Effective prefill backend, GEMM precision, and attention arithmetic family that produced
+/// cached or persisted K/V and recurrent `cs` state (evaluated after `Engine` initialization,
+/// including any `layout_ok()` `hgemm` fallback).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PrefillArithMode {
-    /// Pre-v2.0.2 lossless deterministic simdgroup prefill (`--exact`, `--no-mpp`, `--kv8`, or `INK_NO_TC_ATTN=1`).
-    DeterministicSimd,
-    /// v2.0.2+ Apple M5 Metal 4 tensor-core prefill (`!exact && hgemm && !kv8 && INK_NO_TC_ATTN unset`).
-    TensorCore,
+    /// Metal 3 non-MPP simdgroup kernels (`!use_mpp`): FP32 GEMMs and simdgroup prefill attention.
+    Metal3SimdF32,
+    /// Metal 4 MPP tensor FP32/BF16 GEMMs (`use_mpp && !hgemm`, e.g. `INK_NO_HGEMM` or `layout_ok()` fallback)
+    /// with simdgroup prefill attention.
+    MppTensorF32Simd,
+    /// Metal 4 MPP half-precision GEMMs (`use_mpp && hgemm`) with deterministic simdgroup prefill attention
+    /// (`--exact`, `--kv8`, or `INK_NO_TC_ATTN`).
+    MppHalfSimd,
+    /// Metal 4 MPP half-precision GEMMs (`use_mpp && hgemm`) with Apple M5 tensor-core prefill attention.
+    MppHalfTensorCore,
 }
 
 impl PrefillArithMode {
+    pub const ALL: [Self; 4] = [
+        Self::Metal3SimdF32,
+        Self::MppTensorF32Simd,
+        Self::MppHalfSimd,
+        Self::MppHalfTensorCore,
+    ];
+
+    /// Classify the effective engine prefill arithmetic from post-init `(use_mpp, hgemm, tc_attn)`.
+    #[inline]
+    pub const fn from_effective_engine(use_mpp: bool, hgemm: bool, tc_attn: bool) -> Self {
+        if !use_mpp {
+            Self::Metal3SimdF32
+        } else if !hgemm {
+            Self::MppTensorF32Simd
+        } else if tc_attn {
+            Self::MppHalfTensorCore
+        } else {
+            Self::MppHalfSimd
+        }
+    }
+
     /// Non-zero 64-bit domain tag mixed into persisted spill/cartridge model fingerprints so:
-    /// (a) `--exact` (`DeterministicSimd`) and tensor-core FP16 (`TensorCore`) never alias, and
-    /// (b) legacy untagged pre-v2.0.3 FP16 state (tag `0`) never matches either mode.
+    /// (a) distinct `(use_mpp, hgemm, tc_attn)` backends/precisions never alias, and
+    /// (b) legacy untagged pre-v2.0.3 state (tag `0`) never matches any mode.
     #[inline]
     pub const fn fingerprint_tag(self) -> u64 {
         match self {
-            Self::DeterministicSimd => 0x494E_4B59_534D_3233, // "INKYSM23"
-            Self::TensorCore => 0x494E_4B59_5443_3233,        // "INKYTC23"
+            Self::Metal3SimdF32 => 0x494E_4B59_4D33_4633,      // "INKYM3F3"
+            Self::MppTensorF32Simd => 0x494E_4B59_4D34_4633,   // "INKYM4F3"
+            Self::MppHalfSimd => 0x494E_4B59_534D_3233,        // "INKYSM23"
+            Self::MppHalfTensorCore => 0x494E_4B59_5443_3233,  // "INKYTC23"
         }
     }
 
@@ -615,16 +646,20 @@ impl PrefillArithMode {
     #[inline]
     pub const fn spill_marker_line(self) -> &'static str {
         match self {
-            Self::DeterministicSimd => "prefill-arith-v1 simd-deterministic",
-            Self::TensorCore => "prefill-arith-v1 m5-tensor-core",
+            Self::Metal3SimdF32 => "prefill-arith-v2 metal3-simd-f32",
+            Self::MppTensorF32Simd => "prefill-arith-v2 mpp-f32-simd-attn",
+            Self::MppHalfSimd => "prefill-arith-v2 mpp-f16-simd-attn",
+            Self::MppHalfTensorCore => "prefill-arith-v2 m5-mpp-f16-tc-attn",
         }
     }
 
     #[inline]
     pub fn from_spill_marker_line(line: &str) -> Option<Self> {
         match line.trim() {
-            "prefill-arith-v1 simd-deterministic" => Some(Self::DeterministicSimd),
-            "prefill-arith-v1 m5-tensor-core" => Some(Self::TensorCore),
+            "prefill-arith-v2 metal3-simd-f32" => Some(Self::Metal3SimdF32),
+            "prefill-arith-v2 mpp-f32-simd-attn" => Some(Self::MppTensorF32Simd),
+            "prefill-arith-v2 mpp-f16-simd-attn" => Some(Self::MppHalfSimd),
+            "prefill-arith-v2 m5-mpp-f16-tc-attn" => Some(Self::MppHalfTensorCore),
             _ => None,
         }
     }
