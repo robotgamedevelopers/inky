@@ -1697,3 +1697,49 @@ fn fp16_spill_enforces_prefill_arith_compatibility_and_rejects_legacy_untagged_s
         assert!(!fresh_ex.contains(k3));
     }
 }
+
+#[test]
+fn oversized_prefill_marker_rotates_with_fixed_reason() {
+    use crate::blocks::{KvMode, PrefillArithMode};
+
+    let scratch = ScratchTestDir::new("oversized-prefill-marker");
+    let dir = scratch.path().join("fp16");
+    let store = SpillStore::open_with_mode(&dir, 1 << 20, KvMode::Fp16).unwrap();
+    let marker = [b'x'; 257];
+    fs::write(dir.join(SPILL_ARITH_MARKER_FILENAME), marker).unwrap();
+
+    let arith = PrefillArithMode::DeterministicSimd;
+    let (_fresh, rotation) = store.verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, arith, 123).unwrap();
+    let rotation = rotation.unwrap();
+    assert_eq!(rotation.old_mode_desc, "kvb=2 (fp16), invalid-prefill-arith");
+    assert_eq!(fs::read(rotation.moved_to.join(SPILL_ARITH_MARKER_FILENAME)).unwrap(), marker);
+    assert_eq!(fs::read_to_string(dir.join(SPILL_ARITH_MARKER_FILENAME)).unwrap().trim(), arith.spill_marker_line());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn rejected_prefill_marker_is_never_read_for_its_description() {
+    use crate::blocks::{KvMode, PrefillArithMode};
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::symlink;
+
+    let scratch = ScratchTestDir::new("nonregular-prefill-marker");
+    let dir = scratch.path().join("fp16");
+    let store = SpillStore::open_with_mode(&dir, 1 << 20, KvMode::Fp16).unwrap();
+
+    // Darwin's /dev/fd duplicates the pipe reader. A diagnostic reopen consumes
+    // these bytes and immediately reaches EOF, so the check needs no timeout.
+    let (mut reader, mut writer) = io::pipe().unwrap();
+    writer.write_all(b"still unread").unwrap();
+    drop(writer);
+    symlink(format!("/dev/fd/{}", reader.as_raw_fd()), dir.join(SPILL_ARITH_MARKER_FILENAME)).unwrap();
+
+    let (_, rotation) = store
+        .verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, PrefillArithMode::TensorCore, 123)
+        .unwrap();
+    let mut remaining = Vec::new();
+    reader.read_to_end(&mut remaining).unwrap();
+    assert_eq!(remaining, b"still unread");
+    assert_eq!(rotation.unwrap().old_mode_desc, "kvb=2 (fp16), invalid-prefill-arith");
+}
