@@ -193,16 +193,26 @@ positive and other witness runs are unchanged by the `Budget` constant.
 
 ## Retention under resident checkpoint pressure
 
-`CacheSchedulerRetention.cfg` explores requests of two lengths and two namespace-qualified
+`CacheSchedulerRetention.cfg` explores one request length and three namespace-qualified
 prefix identities, starting with an empty cache. A successful resident bind credits each kept
 ancestor with the prefill positions it covers. At host pressure, `EvictRetainedStart` filters
 out a checkpoint needed for restore or in-flight I/O. Among the candidates it keeps live lane
-prefixes first, then those with greater saved tokens per unit of retained storage. Each
+prefixes first. Within a live class, checkpoints with recent reuse or creation grace survive ahead of expired checkpoints. Recent saved tokens per unit of retained storage break ties within those classes. Each
 checkpoint is charged its own state, token positions and full/window references, including
 shared references. Lane references and pins continue to protect underlying blocks when a
 checkpoint is removed.
 
-TLC bounds the saved-token counter at three and uses unit costs for state, tokens and blocks.
+In Rust, each epoch covers 64 cache-activity ticks. A successful bind credits the current
+bucket, the previous bucket counts at half weight, and older credit expires. A checkpoint
+also has 64 ticks of grace after publication, including while unpinned. Touching or
+republishing it leaves its original grace deadline intact.
+
+TLC bounds each credit bucket at two and uses unit costs for state, tokens and blocks.
+`AgeRetention` models epoch boundaries as nondeterministic events. All second-oldest
+credits expire together. A checkpoint remains young in its birth epoch, can leave grace
+during the following epoch and must leave by the next boundary. This abstracts the
+within-epoch birth tick and relative ordering of deadlines. Rust exercises the exact
+grace boundary and lazy bucket rotation.
 Equal scores within a live class permit either eviction in this model. The server uses its
 byte counts and resolves ties by recency, depth and identity. The model covers fresh request
 binds. Rust tests cover additional credit for a lane rebinding farther into its prompt.
@@ -211,7 +221,10 @@ carry zero retention credit and keep their existing writeback and disk policy.
 
 `ReusedBeforeOneOff.cfg` drops the retention guard. Three distinct prompts force pressure
 on two retained starts, and TLC reports `ActionKeepReusedBeforeOneOff` when a start with
-observed reuse is evicted ahead of an eligible one-off in the same live class.
+recent reuse is evicted ahead of an eligible one-off in the same live class.
+`FreshBeforeExpired.cfg` preserves reuse credit but removes creation grace from the
+rank. TLC rejects eviction of a young, zero-credit checkpoint before an equally live,
+expired one. All three runs start empty with the same bounds.
 
 ### Integration with reply sealing
 

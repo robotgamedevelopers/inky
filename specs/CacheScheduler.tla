@@ -66,7 +66,8 @@ ASSUME
            "share_starves_prefill",
            "share_starves_decode",
            "unconditional_share",
-           "evict_reused"
+           "evict_reused",
+           "no_start_grace"
        }
 
 \* Default false so existing atomic-restore configs keep identical state graphs;
@@ -143,8 +144,12 @@ EmptyBlock == [
     refCount |-> 0
 ]
 EmptyBlkMap == [i \in BlkIdx |-> NoBlock]
+\* The tiering traces have no retention metadata. A focused retention run uses
+\* two credit buckets and the number of epoch boundaries left in creation grace.
+EmptyCredit == IF SavedTokenCap = 0 THEN 0 ELSE [cur |-> 0, prev |-> 0, grace |-> 0]
+FreshCredit == IF SavedTokenCap = 0 THEN 0 ELSE [cur |-> 0, prev |-> 0, grace |-> 2]
 EmptyStart == [
-    saved     |-> 0,
+    saved     |-> EmptyCredit,
     kept      |-> FALSE,
     stateTier |-> "none",
     full      |-> {},
@@ -528,7 +533,7 @@ BeginRestore(l) ==
                                /\ (\A b \in sp.full \cup winKeep : InMemory(b))
                             THEN [pk \in DOMAIN startPoints |->
                                   IF pk[1] = p /\ pk[2] <= k /\ StateInMem(pk)
-                                  THEN [startPoints[pk] EXCEPT !.saved = Min(SavedTokenCap, @ + pk[2])]
+                                  THEN [startPoints[pk] EXCEPT !.saved.cur = Min(SavedTokenCap, @ + pk[2])]
                                   ELSE startPoints[pk]]
                             ELSE startPoints
     /\ UNCHANGED <<lanePrefix, laneTarget, admitBudget, waitTicks, ghostBypass,
@@ -658,10 +663,33 @@ ResidentCandidates == {pk \in ColdMemStates :
 LivePrefix(pk) == \E l \in {q \in Lanes : laneState[q] \in MemHoldingStates} : lanePrefix[l] = pk[1] /\ lanePos[l] >= pk[2]
 \* One fixed state unit, one per token, and one per referenced block (shared blocks charged in full).
 StartBytes(pk) == 1 + pk[2] + Cardinality(startPoints[pk].full) + Cardinality(startPoints[pk].win)
+SavedTokens(pk) == startPoints[pk].saved.cur + (startPoints[pk].saved.prev \div 2)
+Recent(pk) == SavedTokens(pk) > 0 \/ startPoints[pk].saved.grace > 0
+RankRecent(pk) == IF Bug = "no_start_grace" THEN SavedTokens(pk) > 0 ELSE Recent(pk)
 HigherRetention(a, b) ==
     \/ (LivePrefix(a) /\ ~LivePrefix(b))
     \/ (LivePrefix(a) = LivePrefix(b) /\
-        startPoints[a].saved * StartBytes(b) > startPoints[b].saved * StartBytes(a))
+        (\/ (RankRecent(a) /\ ~RankRecent(b))
+         \/ (RankRecent(a) = RankRecent(b) /\
+             SavedTokens(a) * StartBytes(b) > SavedTokens(b) * StartBytes(a))))
+
+\* Epoch boundaries are abstract scheduler events. Rust rotates lazily on lookup;
+\* synchronously rotating all resident buckets produces the same credit. A start's
+\* sliding creation grace expires during the epoch after its publication epoch.
+AgeRetention ==
+    /\ SavedTokenCap > 0
+    /\ \/ startPoints' = [pk \in DOMAIN startPoints |->
+              IF StateInMem(pk) THEN
+                [startPoints[pk] EXCEPT !.saved =
+                   [cur |-> 0, prev |-> @.cur, grace |-> IF @.grace > 0 THEN @.grace - 1 ELSE 0]]
+              ELSE startPoints[pk]]
+       \/ \E pk \in DOMAIN startPoints :
+            /\ StateInMem(pk) /\ startPoints[pk].saved.grace = 1
+            /\ startPoints' = [startPoints EXCEPT ![pk].saved.grace = 0]
+    /\ startPoints' # startPoints
+    /\ UNCHANGED <<blocks, laneState, lanePrefix, laneTarget, lanePos, laneFull, laneWin,
+                   reservation, admitBudget, waitTicks, ghostBypass, queueSeq,
+                   stepActive, stepLanes, stepSpan, stepPins, stepIO, gpuDone, restoreIO>>
 
 EvictRetainedStart ==
     /\ SavedTokenCap > 0
@@ -681,8 +709,15 @@ KeepReusedBeforeOneOff ==
     EvictRetainedStart =>
       \A gone, other \in ResidentCandidates :
         (~startPoints'[gone].kept /\ LivePrefix(gone) = LivePrefix(other)
-         /\ startPoints[other].saved = 0) => startPoints[gone].saved = 0
+         /\ SavedTokens(other) = 0) => SavedTokens(gone) = 0
 ActionKeepReusedBeforeOneOff == [][KeepReusedBeforeOneOff]_vars
+
+KeepFreshBeforeExpired ==
+    EvictRetainedStart =>
+      \A gone, other \in ResidentCandidates :
+        (~startPoints'[gone].kept /\ LivePrefix(gone) = LivePrefix(other)
+         /\ ~Recent(other) /\ SavedTokens(gone) = 0) => startPoints[gone].saved.grace = 0
+ActionKeepFreshBeforeExpired == [][KeepFreshBeforeExpired]_vars
 
 RetentionPriority ==
     EvictRetainedStart =>
@@ -690,7 +725,8 @@ RetentionPriority ==
         ~startPoints'[gone].kept =>
           /\ (LivePrefix(gone) => LivePrefix(other))
           /\ (LivePrefix(gone) = LivePrefix(other) =>
-               startPoints[gone].saved * StartBytes(other) <= startPoints[other].saved * StartBytes(gone))
+               /\ (Recent(gone) => Recent(other))
+               /\ SavedTokens(gone) * StartBytes(other) <= SavedTokens(other) * StartBytes(gone))
 ActionRetentionPriority == [][RetentionPriority]_vars
 
 EvictCleanOrUnrefMem ==
@@ -1094,7 +1130,7 @@ FinishStep ==
            nsp == [pk \in Prefixes \X Boundaries |->
                     IF \E l \in Surviving :
                         lanePrefix[l] = pk[1] /\ \E bi \in SealBlkIndices(l) : (bi + 1) * BlockSize = pk[2]
-                    THEN [saved     |-> IF StateInMem(pk) THEN startPoints[pk].saved ELSE 0,
+                    THEN [saved     |-> IF StateInMem(pk) THEN startPoints[pk].saved ELSE FreshCredit,
                           kept      |-> TRUE,
                           stateTier |-> IF startPoints[pk].stateTier \in {"disk", "both"} THEN "both" ELSE "memory",
                           full      |-> {<<"tree", pk[1], "full", i>>   : i \in Full(pk[2])},
@@ -1177,6 +1213,7 @@ MemReclaim ==
     /\ \/ EvictCleanOrUnrefMem
        \/ StartColdWriteback
        \/ EvictRetainedStart
+       \/ AgeRetention
        \/ EvictCleanStartState
        \/ SpillStartState
        \/ ReclaimColdDisk
@@ -1229,7 +1266,8 @@ TypeOK ==
         /\ blocks[b].refCount \in Nat
     /\ \A pk \in Prefixes \X Boundaries :
         /\ startPoints[pk].kept \in BOOLEAN
-        /\ startPoints[pk].saved \in 0..SavedTokenCap
+        /\ startPoints[pk].saved \in (IF SavedTokenCap = 0 THEN {0} ELSE
+            [cur : 0..SavedTokenCap, prev : 0..SavedTokenCap, grace : 0..2])
         /\ startPoints[pk].stateTier \in Tiers
         /\ startPoints[pk].full \subseteq TreeIds
         /\ startPoints[pk].win \subseteq TreeIds
