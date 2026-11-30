@@ -115,6 +115,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit",
+            ".github/workflows/nightly.yml",
+            "engine::tests::decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit",
+        ),
+        (
+            "src/engine/tests.rs",
             "full_attn_budget_default_bit_identical_and_pruned_4k_coherent_on_m5",
             "tests/nightly.sh",
             "engine::tests::full_attn_budget_default_bit_identical_and_pruned_4k_coherent_on_m5",
