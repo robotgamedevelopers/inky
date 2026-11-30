@@ -94,6 +94,9 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --lanes N         active inference lanes (defaults to this machine's tuning; at most the
                     prefill chunk, so one step can serve every lane)
   --queue N         waiting requests (default 64)
+  --overcommit-lanes
+                    experiment: admit up to --lanes beyond the per-lane worst-case memory
+                    budget; lanes share the paged pool and overflow defers at step granularity
   --response-timeout SECS
                     most time one response may take, from its request being read to its last byte,
                     queue wait included (default 3600)
@@ -471,6 +474,7 @@ fn parse_serve(
         ctx: default_ctx,
         bind: Vec::new(),
         lanes: default_lanes,
+        overcommit_lanes: false,
         effort: "low".into(),
         max_tokens: 16384,
         key: None,
@@ -544,6 +548,7 @@ fn parse_serve(
                 o.key = Some(key);
             }
             "--queue" => o.queue = parse_usize(flag, value()?)?,
+            "--overcommit-lanes" => o.overcommit_lanes = true,
             "--response-timeout" => o.response_timeout = parse_response_timeout(flag, value()?)?,
             "--prefill-share" => o.prefill_share = parse_prefill_share(flag, value()?)?,
             "--thinking-budget" => o.thinking_budget = parse_usize(flag, value()?)?,
@@ -1177,6 +1182,8 @@ mod cli_tests {
         let secs = std::time::Duration::from_secs;
         assert_eq!(serve_args(&[]).unwrap().response_timeout, secs(3600));
         assert_eq!(serve_args(&["--response-timeout", "7200"]).unwrap().response_timeout, secs(7200));
+        assert!(serve_args(&["--overcommit-lanes"]).unwrap().overcommit_lanes);
+        assert!(!serve_args(&[]).unwrap().overcommit_lanes);
         assert_eq!(serve_args(&["--response-timeout", "1"]).unwrap().response_timeout, secs(1));
         assert_eq!(serve_args(&["--response-timeout", "4294967295"]).unwrap().response_timeout, secs(4294967295));
         for bad in ["0", "-1", "abc", "1.5", "60s", "4294967296", "18446744073709551615", "18446744073709551616"] {

@@ -60,6 +60,9 @@ pub struct ServeOpts {
     pub ctx: usize,
     pub bind: Vec<SocketAddr>,
     pub lanes: usize,
+    /// experiment: admit up to `lanes` even beyond the per-lane worst-case memory budget,
+    /// relying on the shared paged pool and step deferral when lanes' actual use collides
+    pub overcommit_lanes: bool,
     pub effort: String,
     pub max_tokens: usize,
     /// a request must carry this key, as `x-api-key` or `Authorization: Bearer <this>` (from the environment variable --key-env names)
@@ -3713,6 +3716,17 @@ struct MemoryBudget {
 }
 
 impl MemoryBudget {
+    /// Lane cap to run with: the worst-case budget cap, or (experiment
+    /// `--overcommit-lanes`) the configured count, leaving overflow to the
+    /// shared pool's transactional allocation and step deferral.
+    fn admitted_lanes(&self, configured_lanes: usize, overcommit: bool) -> usize {
+        if overcommit {
+            configured_lanes.max(1)
+        } else {
+            self.max_admitted_lanes
+        }
+    }
+
     fn compute(
         recommended_working_set_bytes: u64,
         model_bytes: u64,
@@ -6079,7 +6093,13 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         eng.per_lane_paged_reserve_bytes(),
         o.lanes,
     );
-    let effective_lanes = budget.max_admitted_lanes;
+    let effective_lanes = budget.admitted_lanes(o.lanes, o.overcommit_lanes);
+    if o.overcommit_lanes && effective_lanes > budget.max_admitted_lanes {
+        eprintln!(
+            "[serve] --overcommit-lanes: admitting up to {effective_lanes} lanes beyond the worst-case budget cap {} (shared paged pool; overflow defers at step granularity)",
+            budget.max_admitted_lanes
+        );
+    }
     if let Err(e) = eng.check_serve_decode(effective_lanes) {
         eprintln!("{e}");
         std::process::exit(2);
@@ -9175,6 +9195,9 @@ mod tests {
 
         // Exhausted budget (working set <= model + headroom) saturates to 0 avail and floors at 1 admitted lane.
         let exhausted = MemoryBudget::compute(18 * gib, 16 * gib, 4 * gib, 2 * gib, 8);
+        assert_eq!(exhausted.admitted_lanes(8, false), exhausted.max_admitted_lanes);
+        assert_eq!(exhausted.admitted_lanes(8, true), 8, "overcommit admits the configured count");
+        assert_eq!(exhausted.admitted_lanes(0, true), 1, "overcommit still admits at least one lane");
         assert_eq!(exhausted.available_kv_budget_bytes, 0);
         assert_eq!(exhausted.max_admitted_lanes, 1);
 
@@ -12417,6 +12440,7 @@ mod tests {
             ctx: 4096,
             bind: vec!["127.0.0.1:0".parse().unwrap()],
             lanes: 4,
+            overcommit_lanes: false,
             effort: "medium".into(),
             max_tokens: 64,
             key: None,
