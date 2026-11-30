@@ -285,6 +285,7 @@ struct RetainedStart {
     pos: usize,
     cs: Vec<u8>,
     reasons: u8,
+    slot_bytes: u64, // Logical footprint of the immutable entry list, including shared slots.
     entries: Vec<(BlockKind, BlockIndex, BlockEntry)>,
     toks: Vec<u32>,
     reuse: RecentReuse,
@@ -2812,6 +2813,7 @@ impl ServeBlockCache {
                 pos,
                 cs,
                 reasons,
+                slot_bytes: Self::checkpoint_slot_bytes(pools, &final_entries),
                 entries: final_entries,
                 toks: prefix_toks.to_vec(),
                 reuse: RecentReuse::default(),
@@ -3308,17 +3310,13 @@ impl ServeBlockCache {
         avail
     }
 
-    fn checkpoint_slot_bytes(pools: &BlockPools, pos: usize, entries: usize) -> u64 {
-        // A partially occupied last Full block consumes a complete slot.
-        let full = pos.div_ceil(BLOCK);
-        let window = entries - full;
-        full as u64 * pools.full.stride_bytes() + window as u64 * pools.window.stride_bytes()
+    fn checkpoint_slot_bytes(pools: &BlockPools, entries: &[(BlockKind, BlockIndex, BlockEntry)]) -> u64 {
+        entries.iter().map(|(kind, _, _)| pools.of(*kind).stride_bytes()).sum()
     }
 
-    fn eviction_rank(&self, pools: &BlockPools, sid: SealedId, st: &RetainedStart) -> EvictionRank {
-        // Charge the checkpoint its logical footprint, including shared slots. The
-        // pressure simulation below separately accounts for what would actually free.
-        let bytes = st.host_bytes() + Self::checkpoint_slot_bytes(pools, st.pos, st.entries.len());
+    fn eviction_rank(&self, sid: SealedId, st: &RetainedStart) -> EvictionRank {
+        // The pressure simulation below separately accounts for what would actually free.
+        let bytes = st.host_bytes() + st.slot_bytes;
         let saved_tokens = st.reuse.saved_tokens(self.tick);
         EvictionRank {
             live: self.tree.pin_count(sid) != 0,
@@ -3384,7 +3382,7 @@ impl ServeBlockCache {
 
         let mut cands: Vec<_> = self.starts.iter()
             .filter(|(&sid, _)| Some(sid) != protected_start)
-            .map(|(&sid, st)| self.eviction_rank(pools, sid, st))
+            .map(|(&sid, st)| self.eviction_rank(sid, st))
             .collect();
         cands.sort_unstable_by(EvictionRank::compare);
 
@@ -3527,7 +3525,7 @@ impl ServeBlockCache {
                     self.slot_held_only_by_starts(pools, kind, e, 0) || !entry_is_live_sealed(pools, kind, e)
                 })
             })
-            .map(|(&sid, st)| self.eviction_rank(pools, sid, st))
+            .map(|(&sid, st)| self.eviction_rank(sid, st))
             .min_by(EvictionRank::compare)
             .map(|rank| rank.sid)
     }
@@ -3848,6 +3846,7 @@ impl ServeBlockCache {
                         pos: end,
                         cs,
                         reasons,
+                        slot_bytes: Self::checkpoint_slot_bytes(pools, &entries),
                         entries,
                         toks: if keep_toks { toks[..end].to_vec() } else { Vec::new() },
                         reuse: RecentReuse::default(),
@@ -5061,6 +5060,31 @@ mod tests {
     }
 
     #[test]
+    fn unaligned_checkpoint_charges_each_referenced_pool_slot() {
+        let mut pools = BlockPools::with_capacities(4, 4, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        let mut tbl = BlockTable::new(4).unwrap();
+        cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 100).unwrap();
+
+        let mut entries = Vec::new();
+        let mut expected = 0;
+        for kind in [BlockKind::Full, BlockKind::Window] {
+            for b in 0..2 {
+                let bi = BlockIndex::new(b);
+                let entry = tbl.get(kind, bi).unwrap().unwrap();
+                entries.push((kind, bi, entry));
+                expected += pools.of(kind).slot_bytes(entry.slot()).unwrap().len() as u64;
+            }
+        }
+        assert_eq!(ServeBlockCache::checkpoint_slot_bytes(&pools, &entries), expected);
+        // Equal entry counts from different pools must have different charges.
+        assert_ne!(
+            ServeBlockCache::checkpoint_slot_bytes(&pools, &entries[..2]),
+            ServeBlockCache::checkpoint_slot_bytes(&pools, &entries[2..]),
+        );
+    }
+
+    #[test]
     fn multiturn_reuse_and_cross_card_sharing_with_zero_leaks() {
         // Host pools: 512 full slots, 256 window slots.
         let mut pools = BlockPools::with_capacities(512, 256, 2).unwrap();
@@ -5096,15 +5120,7 @@ mod tests {
         let physical_bytes: u64 = head.entries.iter()
             .map(|&(kind, _, entry)| pools.of(kind).slot_bytes(entry.slot()).unwrap().len() as u64)
             .sum();
-        assert_eq!(cache.eviction_rank(&pools, tip, head).bytes, head.host_bytes() + physical_bytes);
-
-        // Production publishes aligned checkpoints today. Model a 100-token
-        // checkpoint with physical slots for both blocks in both pools.
-        let two_of_each: u64 = KINDS.iter().map(|&kind| {
-            let (_, _, entry) = head.entries.iter().find(|e| e.0 == kind).unwrap();
-            2 * pools.of(kind).slot_bytes(entry.slot()).unwrap().len() as u64
-        }).sum();
-        assert_eq!(ServeBlockCache::checkpoint_slot_bytes(&pools, 100, 4), two_of_each);
+        assert_eq!(cache.eviction_rank(tip, head).bytes, head.host_bytes() + physical_bytes);
 
         // Turn 2: extends Turn 1 by 140 tokens (8,406 total) -> must hit 8,256!
         let mut turn2 = turn1.clone();
@@ -5203,7 +5219,7 @@ mod tests {
         cache.tick += epoch - 2;
         let young_tokens: Vec<_> = (500..565).collect();
         let young = retain_test_prompt(&mut cache, &mut pools, &mut tbl, &mut lane, &young_tokens, 2);
-        assert!(cache.eviction_rank(&pools, tip, &cache.starts[&tip]).recent);
+        assert!(cache.eviction_rank(tip, &cache.starts[&tip]).recent);
         // Publish the same checkpoint again from an independently computed span.
         // Updating its LRU tick at the grace boundary must not renew its grace.
         lane.prompt_len = tokens.len();
@@ -5211,7 +5227,7 @@ mod tests {
         cache.finish_prefill_span(&mut pools, &mut tbl, &mut lane, &tokens, 0, BLOCK, || fake_cs(2));
         cache.release_lane(&mut pools, &mut tbl, &mut lane);
         assert_eq!(cache.starts[&tip].last_used_tick, cache.tick);
-        assert!(!cache.eviction_rank(&pools, tip, &cache.starts[&tip]).recent);
+        assert!(!cache.eviction_rank(tip, &cache.starts[&tip]).recent);
         // Both starts have zero reuse. LRU alone would discard the young start first.
         assert!(cache.starts[&young].last_used_tick < cache.starts[&tip].last_used_tick);
         assert_eq!(cache.first_eviction_victim(&pools, None), Some(tip));
