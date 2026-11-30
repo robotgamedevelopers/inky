@@ -3285,29 +3285,53 @@ impl Engine {
         self.g.fingerprint_u64()
     }
 
-    /// Prefill attention arithmetic family active on this `Engine`.
-    pub fn prefill_arith_mode(&self) -> crate::blocks::PrefillArithMode {
-        if self.hgemm && !self.kv8 && !self.exact && std::env::var_os("INK_NO_TC_ATTN").is_none() {
-            crate::blocks::PrefillArithMode::TensorCore
-        } else {
-            crate::blocks::PrefillArithMode::DeterministicSimd
-        }
+    /// Whether Metal 4 MPP kernels will be compiled for `(no_mpp_flag, tuning_use_mpp)` under the active env.
+    pub fn effective_use_mpp_for_tuning(no_mpp_flag: bool, tuning_use_mpp: bool) -> bool {
+        let disable_mpp = no_mpp_flag
+            || std::env::var("INKY_DISABLE_MPP").is_ok_and(|v| !v.is_empty() && v != "0")
+            || std::env::var_os("INK_NO_TENSOR").is_some()
+            || !tuning_use_mpp;
+        !disable_mpp
     }
 
-    /// Predict the prefill arithmetic family `serve` will run on this machine before `into_engine_mode` binds Metal.
-    pub fn prefill_arith_mode_for_serve(no_mpp: bool, kv8: bool, exact: bool) -> crate::blocks::PrefillArithMode {
+    /// Whether Metal 4 MPP kernels will be compiled on this machine for `no_mpp_flag`.
+    pub fn effective_use_mpp(no_mpp_flag: bool) -> bool {
         let (chip, mem) = crate::tuning::this_machine();
         let tuning = crate::tuning::select(&chip, mem);
-        let disable_mpp = no_mpp
-            || std::env::var("INKY_DISABLE_MPP").is_ok_and(|v| !v.is_empty() && v != "0")
-            || std::env::var("INK_NO_TENSOR").is_ok()
-            || !tuning.use_mpp;
-        let hgemm = !disable_mpp && std::env::var("INK_NO_HGEMM").is_err();
-        if hgemm && !kv8 && !exact && std::env::var_os("INK_NO_TC_ATTN").is_none() {
-            crate::blocks::PrefillArithMode::TensorCore
-        } else {
-            crate::blocks::PrefillArithMode::DeterministicSimd
-        }
+        Self::effective_use_mpp_for_tuning(no_mpp_flag, tuning.use_mpp)
+    }
+
+    /// Resolve effective `hgemm` precision from `(use_mpp, no_hgemm_env, layout_ok)`, including the
+    /// `model.rs` accumulator-layout fallback (`layout_ok == false` -> `hgemm = false`).
+    #[inline]
+    pub const fn resolve_effective_hgemm(use_mpp: bool, no_hgemm_env: bool, layout_ok: bool) -> bool {
+        use_mpp && !no_hgemm_env && layout_ok
+    }
+
+    /// Pure classifier mapping post-init `(use_mpp, hgemm, kv8, exact, no_tc_attn)` to [`PrefillArithMode`].
+    #[inline]
+    pub const fn prefill_arith_mode_from_parts(
+        use_mpp: bool,
+        hgemm: bool,
+        kv8: bool,
+        exact: bool,
+        no_tc_attn: bool,
+    ) -> crate::blocks::PrefillArithMode {
+        let eff_hgemm = use_mpp && hgemm;
+        let tc_attn = eff_hgemm && !kv8 && !exact && !no_tc_attn;
+        crate::blocks::PrefillArithMode::from_effective_engine(use_mpp, eff_hgemm, tc_attn)
+    }
+
+    /// Effective prefill backend, GEMM precision, and attention arithmetic active on this `Engine`
+    /// (evaluated after `into_engine_mode` and any `layout_ok()` fallback).
+    pub fn prefill_arith_mode(&self) -> crate::blocks::PrefillArithMode {
+        Self::prefill_arith_mode_from_parts(
+            self.use_mpp,
+            self.hgemm,
+            self.kv8,
+            self.exact,
+            std::env::var_os("INK_NO_TC_ATTN").is_some(),
+        )
     }
 
     /// Persisted spill/cartridge model fingerprint combining the GGUF fingerprint with the active [`PrefillArithMode`].

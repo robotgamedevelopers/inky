@@ -154,11 +154,10 @@ impl PreparedModel {
         let exact = !kv8 && !kv4 && EXACT.load(std::sync::atomic::Ordering::Relaxed);
         let (chip, mem) = crate::tuning::this_machine();
         let tuning = crate::tuning::select(&chip, mem);
-        let disable_mpp = DISABLE_MPP.load(std::sync::atomic::Ordering::Relaxed)
-            || std::env::var("INKY_DISABLE_MPP").is_ok_and(|v| !v.is_empty() && v != "0")
-            || std::env::var("INK_NO_TENSOR").is_ok()
-            || !tuning.use_mpp;
-        let use_mpp = !disable_mpp;
+        let use_mpp = Engine::effective_use_mpp_for_tuning(
+            DISABLE_MPP.load(std::sync::atomic::Ordering::Relaxed),
+            tuning.use_mpp,
+        );
         self.pb.data.extend(std::iter::repeat_n(0u8, 128 * NREL * 4)); // k_attn_h reads up to 95 rows past a relative-bias table
         let k_dc_rot_off = if kv4 {
             let align = (256 - (self.pb.data.len() % 256)) % 256;
@@ -232,7 +231,7 @@ impl PreparedModel {
             kv_window_pct: tuning.kv_window_pct,
             decode_splits: tuning.decode_splits,
             tensor: use_mpp,
-            hgemm: use_mpp && std::env::var("INK_NO_HGEMM").is_err(),
+            hgemm: Engine::resolve_effective_hgemm(use_mpp, std::env::var_os("INK_NO_HGEMM").is_some(), true),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(),
             sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
@@ -265,12 +264,13 @@ impl PreparedModel {
             l2_catchup_dispatches: Cell::new(0),
         };
         eng.ensure_batch(64);
-        let ok = !eng.hgemm || eng.layout_ok();
+        let layout_ok = !eng.hgemm || eng.layout_ok();
         eng.release_batch();
-        if !ok {
+        let eff_hgemm = Engine::resolve_effective_hgemm(eng.use_mpp, !eng.hgemm, layout_ok);
+        if eng.hgemm && !eff_hgemm {
             eprintln!("[inky] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
-            eng.hgemm = false;
         }
+        eng.hgemm = eff_hgemm;
         if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
         if eng.kv4 { eng.calibrate_kv4_dc_mean()?; }
         Ok(eng)

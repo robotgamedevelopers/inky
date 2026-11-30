@@ -5984,16 +5984,16 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
                 .ikv_hmac_key
                 .as_ref()
                 .ok_or_else(|| (2, "--ikv-dir requires --ikv-key-env <NAME>".to_string()))?;
-            let expected_arith = Engine::prefill_arith_mode_for_serve(o.no_mpp, o.kv8, o.exact);
-            let model_fp = expected_arith.persisted_model_fingerprint(prepared.g.fingerprint_u64());
             let expected_vocab = prepared.n_vocab as u32;
-            let effective_no_mpp =
-                o.no_mpp || std::env::var("INKY_DISABLE_MPP").is_ok_and(|v| !v.is_empty() && v != "0");
+            let effective_no_mpp = !Engine::effective_use_mpp(o.no_mpp);
+            // `expected_model_fp` is verified against `eng.persisted_model_fingerprint()` right after
+            // `into_engine_mode` completes so both KV4 calibration and any `layout_ok()` `hgemm` fallback
+            // are bound into cartridge acceptance before serving begins.
             let cat = crate::ikv::IkvCatalog::load_dir_optional_fp(
                 ikv_dir,
                 kvb,
                 expected_vocab,
-                if kv_mode == crate::blocks::KvMode::Kv4 { None } else { Some(model_fp) },
+                None,
                 effective_no_mpp,
                 hmac_key,
             )
