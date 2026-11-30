@@ -527,17 +527,28 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                                     // In default mode (split_attn == true), tensor-core prefill attention vs simdgroup
                                     // decode attention can shift downstream residuals by ~1 ULP; assert tight dequantized
                                     // row agreement rather than bit-equality.
-                                    let (pf_v, pf_sc) = crate::blocks::kv4_unpack_row_cpu(pf_row);
-                                    let (dec_v, dec_sc) = crate::blocks::kv4_unpack_row_cpu(dec_row);
+                                    let pf_sc_bits = u16::from_le_bytes([pf_row[64], pf_row[65]]);
+                                    let dec_sc_bits = u16::from_le_bytes([dec_row[64], dec_row[65]]);
+                                    let pf_sc_raw = crate::blocks::f16_bits_to_f32(pf_sc_bits);
+                                    let dec_sc_raw = crate::blocks::f16_bits_to_f32(dec_sc_bits);
                                     assert!(
-                                        pf_sc.is_finite() && dec_sc.is_finite(),
-                                        "nonfinite KV4 scale at {kind:?} pass={p} plane={plane:?} g={g}: pf={pf_sc} dec={dec_sc}"
+                                        pf_sc_raw.is_finite()
+                                            && dec_sc_raw.is_finite()
+                                            && pf_sc_raw >= 0.0
+                                            && dec_sc_raw >= 0.0,
+                                        "invalid raw KV4 scale at {kind:?} pass={p} plane={plane:?} g={g}: pf={pf_sc_raw} (0x{pf_sc_bits:04x}) dec={dec_sc_raw} (0x{dec_sc_bits:04x})"
                                     );
+                                    let denom_sc = pf_sc_raw.max(dec_sc_raw).max(1e-6);
+                                    assert!(
+                                        (pf_sc_raw - dec_sc_raw).abs() / denom_sc <= 0.02,
+                                        "KV4 raw scale drift at {kind:?} pass={p} plane={plane:?} g={g}: pf_sc={pf_sc_raw} dec_sc={dec_sc_raw}"
+                                    );
+                                    let (pf_v, _) = crate::blocks::kv4_unpack_row_cpu(pf_row);
+                                    let (dec_v, _) = crate::blocks::kv4_unpack_row_cpu(dec_row);
                                     let mut dot = 0.0f64;
                                     let mut na = 0.0f64;
                                     let mut nb = 0.0f64;
                                     let mut max_rel_diff = 0.0f32;
-                                    let denom_sc = pf_sc.abs().max(dec_sc.abs()).max(1e-6);
                                     for i in 0..crate::engine::HD {
                                         let a = pf_v[i];
                                         let b = dec_v[i];
@@ -546,6 +557,11 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                                         nb += (b as f64) * (b as f64);
                                         max_rel_diff = max_rel_diff.max((a - b).abs() / denom_sc);
                                     }
+                                    assert_eq!(
+                                        na == 0.0,
+                                        nb == 0.0,
+                                        "KV4 zero/nonzero mismatch at {kind:?} pass={p} plane={plane:?} g={g}: na={na} nb={nb}"
+                                    );
                                     let cos = if na > 0.0 && nb > 0.0 { dot / (na.sqrt() * nb.sqrt()) } else { 1.0 };
                                     assert!(
                                         cos >= 0.999 && max_rel_diff <= 0.60,

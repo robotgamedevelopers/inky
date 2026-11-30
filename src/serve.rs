@@ -13585,9 +13585,10 @@ mod tests {
                     cold_lgs.len()
                 ));
             }
-            // Calibrated for M5 tensor-core prefill + unaligned (+19/+37) Zero-RoPE stitch rounding
-            // (measured across prompt_1..3: mean_KL <= 2.92e-3, single-step worst_KL <= 2.26e-2):
-            // bound both mean KL (< 0.01 nats) and single-step worst KL (< 0.06 nats, ~2.6x measured noise).
+            // Discretionary ~2.65x guard band over the single observed 0.0226 worst-step KL
+            // (gated mean KL <= 0.0029, 8/8 greedy agreement) on M5 tensor-core prefill with
+            // unaligned (+19/+37) Zero-RoPE stitch; no repeated-run noise distribution or
+            // rounding-vs-stitch separation has been measured yet.
             if gate_content_kl && (!mean_kl.is_finite() || !worst_kl.is_finite() || mean_kl >= 0.01 || worst_kl >= 0.06) {
                 failures.push(format!(
                     "{label}: expected stitch mean KL < 0.01 and worst KL < 0.06 nats across {} steps, got mean={mean_kl:.4e} worst={worst_kl:.4e}",
