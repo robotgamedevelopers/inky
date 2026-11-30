@@ -82,9 +82,9 @@ pub struct ServeOpts {
     pub isolate_cache: bool,
     /// report `0` cached prompt tokens in HTTP usage fields (`--hide-cached-tokens`)
     pub hide_cached_tokens: bool,
-    /// 8-bit K/V cache (`--kv8`): doubles paged BlockPool capacity (NOT exact)
     /// Lossless and fully deterministic mode (`--exact`; uses pre-v2.0.2 deterministic prefill)
     pub exact: bool,
+    /// 8-bit K/V cache (`--kv8`): doubles paged BlockPool capacity (NOT exact)
     pub kv8: bool,
     /// Opt-in 4-bit WHT + Lloyd-Max K/V cache (`--kv4`): ~3.88x paged BlockPool capacity with exact FP32 retained `cs` (NOT exact KV)
     pub kv4: bool,
@@ -4029,6 +4029,8 @@ struct Ctx {
     sparse_topk_cfg: Option<(usize, usize)>,
     /// opt-in Zero-RoPE KV stitch & `.ikv` cartridge telemetry (`--kv-stitch` / `--ikv-dir`)
     stitch_telemetry: Option<Arc<StitchTelemetry>>,
+    /// the server's mode (`--exact` or default) and how it seeds requests without a `seed`
+    sampling: SamplingPolicy,
 }
 const MAX_CONNS: usize = 512;
 const MAX_PEER_CONNS: usize = 128;
@@ -4199,6 +4201,7 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     };
     let mut obj = serde_json::Map::from_iter([
         ("ok".into(), json!(ok)),
+        ("mode".into(), json!(cx.sampling.mode_name())),
         ("active_lanes".into(), json!(cx.active_lanes.load(Ordering::Relaxed))),
         ("inflight".into(), json!(cx.admission.inflight())),
         ("output_tokens".into(), json!(output_tokens)),
@@ -4571,6 +4574,63 @@ fn parse_request_model(req: &Value) -> Result<String, String> {
     }
 }
 
+/// How a request is seeded. A request's own `seed` always wins. Without one, `--exact` is reproducible: the seed is a
+/// hash of what decides the output (the rendered tokens and sampling), so an identical request gives an identical
+/// answer. The default mode gives every request without a seed a fresh one, so N identical requests at a temperature
+/// above 0 give N independent samples to choose from (best-of-N).
+#[derive(Clone)]
+struct SamplingPolicy {
+    exact: bool,
+    fresh_seed: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl SamplingPolicy {
+    fn new(exact: bool) -> Self {
+        Self { exact, fresh_seed: Arc::new(fresh_seed) }
+    }
+
+    fn mode_name(&self) -> &'static str {
+        if self.exact {
+            "exact"
+        } else {
+            "default"
+        }
+    }
+
+    fn request_seed(&self, explicit: Option<u64>, toks: &[u32], temp: f64, top_p: f64, max: usize) -> u64 {
+        match explicit {
+            Some(seed) => seed,
+            None if self.exact => request_hash_seed(toks, temp, top_p, max),
+            None => (self.fresh_seed)(),
+        }
+    }
+}
+
+impl Default for SamplingPolicy {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+/// FNV-1a over the rendered tokens and the sampling settings that decide the output.
+fn request_hash_seed(toks: &[u32], temp: f64, top_p: f64, max: usize) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for x in toks.iter().map(|&t| t as u64).chain([temp.to_bits(), top_p.to_bits(), max as u64]) {
+        h = (h ^ x).wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// A seed no other request in this process gets: a per-process randomly keyed SipHash of a counter (no clock).
+fn fresh_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static KEYS: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+    let mut h = KEYS.get_or_init(std::collections::hash_map::RandomState::new).build_hasher();
+    h.write_u64(NEXT.fetch_add(1, Ordering::Relaxed));
+    h.finish()
+}
+
 fn parse_request_seed(req: &Value) -> Result<Option<u64>, String> {
     match req.get("seed") {
         None | Some(Value::Null) => Ok(None),
@@ -4707,14 +4767,7 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
         }
     };
     let seq = cx.seq.fetch_add(1, Ordering::Relaxed) + 1;
-    // the seed is the request's own: its `seed`, or a hash of what decides the output (the rendered tokens and sampling)
-    let seed = explicit_seed.unwrap_or_else(|| {
-        let mut h = 0xcbf29ce484222325u64;
-        for x in toks.iter().map(|&t| t as u64).chain([temp.to_bits(), top_p.to_bits(), max as u64]) {
-            h = (h ^ x).wrapping_mul(0x100000001b3);
-        }
-        h
-    });
+    let seed = cx.sampling.request_seed(explicit_seed, &toks, temp, top_p, max);
     let cache_namespace = derive_cache_namespace(
         cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce),
         cx.cache_policy.isolate_cache,
@@ -5121,14 +5174,7 @@ fn messages_with_principal<W: ClientWrite + ?Sized>(
         }
     };
     let seq = cx.seq.fetch_add(1, Ordering::Relaxed) + 1;
-    // the seed is the request's own: its `seed`, or a hash of what decides the output, as on the chat path
-    let seed = explicit_seed.unwrap_or_else(|| {
-        let mut h = 0xcbf29ce484222325u64;
-        for x in toks.iter().map(|&t| t as u64).chain([temp.to_bits(), top_p.to_bits(), max as u64]) {
-            h = (h ^ x).wrapping_mul(0x100000001b3);
-        }
-        h
-    });
+    let seed = cx.sampling.request_seed(explicit_seed, &toks, temp, top_p, max);
     let cache_namespace = derive_cache_namespace(
         cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce),
         cx.cache_policy.isolate_cache,
@@ -6141,6 +6187,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         dspark_telemetry,
         sparse_topk_cfg: o.sparse_topk.map(|k| (k, o.sparse_anchors)),
         stitch_telemetry: stitch_telemetry.clone(),
+        sampling: SamplingPolicy::new(o.exact),
     });
     let reporter_cx = Arc::downgrade(&cx);
     std::thread::spawn(move || loop {
@@ -6420,6 +6467,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            sampling: SamplingPolicy::default(),
         };
         (cx, rx)
     }
@@ -7689,6 +7737,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            sampling: SamplingPolicy::default(),
         };
         for name in ["max_tokens", "max_completion_tokens"] {
             for value in [
@@ -7752,6 +7801,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            sampling: SamplingPolicy::default(),
         };
         let req = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 128000, "stream": false});
         let expected_prompt = render(&cx.tk, &sp, &req, &cx.effort).unwrap().len();
@@ -7848,6 +7898,7 @@ mod tests {
                 dspark_telemetry: None,
                 sparse_topk_cfg: None,
                 stitch_telemetry: None,
+                sampling: SamplingPolicy::default(),
             };
             let (done_tx, done_rx) = channel::<()>();
             let scheduler = std::thread::spawn(move || {
@@ -7959,6 +8010,7 @@ mod tests {
                 dspark_telemetry: None,
                 sparse_topk_cfg: None,
                 stitch_telemetry: None,
+                sampling: SamplingPolicy::default(),
             };
             let scheduler = std::thread::spawn(move || {
                 let job = jrx.recv().expect("messages request must reach scheduler");
@@ -8050,6 +8102,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            sampling: SamplingPolicy::default(),
         });
         let req = json!({"model": "m", "max_tokens": 64000, "messages": [{"role": "user", "content": "x".repeat(8)}]});
         let prompt = render(&cx.tk, &cx.sp, &anthropic_to_openai(&req).unwrap(), "medium").unwrap().len();
@@ -8114,6 +8167,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            sampling: SamplingPolicy::default(),
         };
         let long = "x".repeat(200);
         let mut out: Vec<u8> = Vec::new();
@@ -8311,6 +8365,7 @@ mod tests {
                     dspark_telemetry: None,
                     sparse_topk_cfg: None,
                     stitch_telemetry: None,
+                    sampling: SamplingPolicy::default(),
                 };
                 let scheduler = std::thread::spawn(move || {
                     let job = jrx.recv().expect("messages request must reach scheduler");
@@ -8864,6 +8919,79 @@ mod tests {
         assert_eq!(v["prefill_share"]["charged_us"]["decode"], 50_000);
     }
 
+    /// Send `req` through `handler` twice and return the two seeds the scheduler received.
+    fn seeds_of_two_identical_requests(
+        sampling: SamplingPolicy,
+        req: &Value,
+        handler: fn(&Ctx, &Value, &mut Vec<u8>) -> std::io::Result<()>,
+    ) -> [u64; 2] {
+        let (mut cx, jrx) = admission_test_ctx(4);
+        cx.sampling = sampling;
+        let scheduler = std::thread::spawn(move || {
+            let mut seeds = [0u64; 2];
+            for seed in &mut seeds {
+                let job = jrx.recv().expect("the request must reach the scheduler");
+                *seed = job.seed;
+                let _ = job.out.send(Ev::Done {
+                    prompt: job.toks.len(),
+                    cached: 0,
+                    gen: 1,
+                    reason: "stop",
+                    timing: Default::default(),
+                });
+            }
+            seeds
+        });
+        for _ in 0..2 {
+            let mut out = Vec::new();
+            handler(&cx, req, &mut out).unwrap();
+            let out = String::from_utf8_lossy(&out);
+            assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        }
+        scheduler.join().unwrap()
+    }
+
+    #[test]
+    fn default_serve_seeds_each_request_freshly_and_exact_serve_reproducibly() {
+        let draws = Arc::new(AtomicU64::new(100));
+        let policy = |exact: bool| {
+            let draws = draws.clone();
+            SamplingPolicy { exact, fresh_seed: Arc::new(move || draws.fetch_add(1, Ordering::Relaxed)) }
+        };
+        let chat_req = json!({"max_tokens": 8, "temperature": 1.0, "messages": [{"role": "user", "content": "hi"}]});
+        let msg_req = json!({"max_tokens": 8, "temperature": 1.0, "messages": [{"role": "user", "content": "hi"}]});
+        let with_seed = |req: &Value, seed: u64| {
+            let mut req = req.clone();
+            req["seed"] = json!(seed);
+            req
+        };
+
+        // Default mode: identical requests without `seed` get distinct fresh seeds (best-of-N), on both endpoints.
+        assert_eq!(seeds_of_two_identical_requests(policy(false), &chat_req, chat), [100, 101]);
+        assert_eq!(seeds_of_two_identical_requests(policy(false), &msg_req, messages), [102, 103]);
+        // A request's own `seed` is honoured, and draws nothing.
+        assert_eq!(seeds_of_two_identical_requests(policy(false), &with_seed(&chat_req, 7), chat), [7, 7]);
+        assert_eq!(seeds_of_two_identical_requests(policy(false), &with_seed(&msg_req, 9), messages), [9, 9]);
+        assert_eq!(draws.load(Ordering::Relaxed), 104, "an explicit seed must not draw a fresh one");
+
+        // --exact: identical requests get the same seed, derived from the request, and never draw a fresh one.
+        let [a, b] = seeds_of_two_identical_requests(policy(true), &chat_req, chat);
+        assert_eq!(a, b, "--exact must seed an identical request identically");
+        let [c, d] = seeds_of_two_identical_requests(policy(true), &msg_req, messages);
+        assert_eq!(c, d, "--exact must seed an identical request identically");
+        assert_eq!(seeds_of_two_identical_requests(policy(true), &with_seed(&chat_req, 7), chat), [7, 7]);
+        assert_eq!(draws.load(Ordering::Relaxed), 104, "--exact must never draw a fresh seed");
+        let other = json!({"max_tokens": 8, "temperature": 1.0, "messages": [{"role": "user", "content": "bye"}]});
+        let [e, _] = seeds_of_two_identical_requests(policy(true), &other, chat);
+        assert_ne!(a, e, "--exact derives the seed from the request, so a different request gets a different seed");
+    }
+
+    #[test]
+    fn fresh_seeds_do_not_repeat() {
+        let seeds: std::collections::HashSet<u64> = (0..1000).map(|_| fresh_seed()).collect();
+        assert_eq!(seeds.len(), 1000);
+    }
+
     #[test]
     fn health_body_reports_ok_active_lanes_and_inflight() {
         let (mut cx, _jrx) = admission_test_ctx_with(4, 2, Duration::from_secs(1), 4);
@@ -8875,6 +9003,7 @@ mod tests {
             idle,
             json!({
                 "ok": true,
+                "mode": "default",
                 "active_lanes": 0,
                 "inflight": 0,
                 "output_tokens": 0,
@@ -8916,6 +9045,10 @@ mod tests {
         assert_eq!(kv4_snap["kv_bytes_per_elem"], 1);
         assert!(kv4_snap["kv_bytes_per_elem"].is_u64());
         cx.kv4 = false;
+        cx.sampling = SamplingPolicy::new(true);
+        let exact_snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(exact_snap["mode"], "exact", "/health must tell an --exact server from a default one");
+        cx.sampling = SamplingPolicy::default();
         let p = cx.admission.try_acquire().unwrap();
         cx.active_lanes.store(1, Ordering::Relaxed);
         cx.metrics.lock().unwrap().starts_spilled = 2;
@@ -9209,6 +9342,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            sampling: SamplingPolicy::default(),
         };
 
         let raw_req = b"POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer secret-bearer-key\r\nCookie: s=secret\r\nX-Inky-Card-Id: card-multi-7\r\nContent-Length: 2\r\n\r\n{}";
@@ -9528,6 +9662,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            sampling: SamplingPolicy::default(),
         });
         let stream_toks = reply_stream(&cx.tk, &sp);
 
@@ -9629,6 +9764,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            sampling: SamplingPolicy::default(),
         });
 
         let req = json!({
@@ -12896,7 +13032,7 @@ mod tests {
         let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
         assert!(std::path::Path::new(&model).exists(), "model not found at {model}");
 
-        // Part 1: Deterministic inference FP16 and `--kv8` non-regression check (`--kv-stitch` off) against
+        // Part 1: Bit-exact FP16 (`--exact`) and `--kv8` non-regression check (`--kv-stitch` off) against
         // ground-truth SHA-256 digests captured on unmodified `main` (`f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`).
         //
         // Exact reproduction on `git checkout f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`:
@@ -12923,6 +13059,8 @@ mod tests {
         );
 
         let run_non_regression_mode = |kv8: bool| -> String {
+            // The FP16 digest predates v2.0.2's tensor-core prefill attention, which only `--exact` turns off.
+            let _mode = crate::engine::ExactScope::set(!kv8);
             crate::engine::KV8.store(kv8, Ordering::Relaxed);
             crate::engine::DISABLE_MPP.store(false, Ordering::Relaxed);
             crate::engine::FULL_ATTN_BUDGET.store(0, Ordering::Relaxed);

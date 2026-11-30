@@ -194,9 +194,11 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
     let tail_len = 32usize;
     let dec_steps = 8usize;
 
-    // ---- 1. Deterministic inference FP16 non-regression vs unmodified `main` (`f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`)
+    // ---- 1. Bit-exact FP16 (`--exact`) non-regression vs unmodified `main` (`f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`)
     //         + capture exact FP16 reference logits (one model loaded at a time, `-c <= 4096`, `lanes <= 2`).
     let (fp16_haiku_rows, fp16_dec_rows, prompt_a, seq_a, prompt_b, seq_b, softcap) = {
+        // The FP16 hashes predate v2.0.2's tensor-core prefill attention, which only `--exact` turns off.
+        let _mode = crate::engine::ExactScope::set(true);
         let eng = Engine::load_with_mode(&path, 4096, KvMode::Fp16, 4096).expect("load FP16 engine");
         assert!(eng.hgemm, "FP16 engine must use fast hgemm tensor path on M5");
         let cap = eng.effective_sampler_softcap(0);
@@ -316,7 +318,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
         (rows_haiku, dec_rows, prompt_a, seq_a, prompt_b, seq_b, cap)
     };
 
-    // ---- 2. Deterministic inference `--kv8` non-regression vs unmodified `main` (`93e09ccb61ac49f6` on M5 Pro & M5 Max).
+    // ---- 2. Bit-exact `--kv8` non-regression vs unmodified `main` (`93e09ccb61ac49f6` on M5 Pro & M5 Max).
     {
         let eng8 = Engine::load_with_mode(&path, 4096, KvMode::Kv8, 512).expect("load KV8 engine");
         let lane = Lane::new(&eng8);

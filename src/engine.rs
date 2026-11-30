@@ -142,6 +142,24 @@ pub static KV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// process-wide default for `Engine::load`: lossless and fully deterministic mode (`--exact`),
 /// using the pre-v2.0.2 deterministic prefill path instead of tensor-core prefill attention.
 pub static EXACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test helper: sets [`EXACT`] for the engines loaded while it lives and puts the previous value back on drop.
+#[cfg(test)]
+pub struct ExactScope(bool);
+
+#[cfg(test)]
+impl ExactScope {
+    pub fn set(exact: bool) -> Self {
+        Self(EXACT.swap(exact, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ExactScope {
+    fn drop(&mut self) {
+        EXACT.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 /// process-wide override for `Engine::load`: force non-MPP Metal 3 simdgroup kernels (`--no-mpp` / `INKY_DISABLE_MPP=1`)
 pub static DISABLE_MPP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Number of initial sink tokens always retained when `--full-attn-budget` pruning is active.
@@ -3644,10 +3662,10 @@ impl Engine {
     /// Exclusive upper bound on decode position `pos` where a decode step writes the exact same K/V
     /// and convolution bits as a prefill row (`0` = never, `usize::MAX` = all positions).
     ///
-    /// With v2.0.0 defaults (`--kv4 --sparse-topk 128 --sparse-anchors 16 --sparse-min-ctx 65536`)
-    /// on M5 tensor kernels, this returns `65_536`: positions `0..65_536` run dense exact decode
-    /// (`sparse_plan_at(pos).passthrough == true`) and match prefill bit-for-bit, while positions
-    /// `>= 65_536` run approximate sparse attention (`k_attn_sparse_dec`) and stay private.
+    /// In the default mode this returns `0`: since v2.0.2 prefill attention runs on the tensor cores and decode
+    /// attention on the simdgroup kernels (`ArithKnobs::split_attn`), so decode never writes prefill's bits. With
+    /// `--exact` (16-bit cache, prefill attention on the decode kernels, no sparse retrieval) it returns
+    /// `usize::MAX`: every decode position matches prefill bit for bit, which `inky crosspath --exact` gates.
     pub fn decode_kv_exact_ceiling(&self) -> usize {
         self.arith_knobs().decode_exact_ceiling().unwrap_or(usize::MAX)
     }
@@ -11009,7 +11027,8 @@ impl ArithKnobs {
         env_override: false,
     };
 
-    /// The KV4 configuration `inky crosspath --kv4` runs with in CI (`tests/ci.sh`, M5 tensor path).
+    /// The KV4 configuration with prefill attention moved off the tensor cores (`INK_NO_TC_ATTN=1 --kv4`), a dev setup
+    /// no user can reach; no CI gate runs it since v2.0.3, when the strict gates became `--exact`-only.
     pub const CROSSPATH_KV4: ArithKnobs = ArithKnobs {
         kv4: true,
         ..Self::CROSSPATH

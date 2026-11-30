@@ -107,7 +107,7 @@ if [ "$pgc_rc" = 1 ] && print -r -- "$pgc_out" | grep -q 'POOL GATE DIFFERS'; th
 # Default mode (--kv4 + tensor-core prefill): run-to-run determinism + tight-tolerance bounds + finite stride/lane-leak sabotage.
 verdict defaultgate 0 '^defaultgate deterministic:' "$B" defaultgate --ref ref/long.tokens -c 4096
 verdict "defaultgate sabotage" 1 '^DEFAULT DETERMINISM GATE FAILED$' env INK_DEFAULTGATE_SABOTAGE=1 "$B" defaultgate --ref ref/long.tokens -c 4096
-$B loopcdgate --exact --ref ref/long.tokens -c 256 2>&1 | tail -1 | tee /dev/stderr | grep -q '^loopcd gate deterministic' || { echo "FAIL: loopcdgate"; fail=1; }
+$B loopcdgate --exact --ref ref/long.tokens -c 256 2>&1 | tail -1 | tee /dev/stderr | grep -q '^loopcd gate exact' || { echo "FAIL: loopcdgate"; fail=1; }
 # negative control: perturbing one lane's blended LoopCD logit must exit 1 AND report LOOPCD GATE DIFFERS
 lc_out=$(INK_LOOPCDGATE_SABOTAGE=1 $B loopcdgate --exact --ref ref/long.tokens -c 256 2>&1) && lc_rc=0 || lc_rc=$?
 if [ "$lc_rc" = 1 ] && print -r -- "$lc_out" | grep -q 'LOOPCD GATE DIFFERS'; then echo "loopcdgate sabotage: detected, as required"; else print -r -- "$lc_out"; echo "FAIL: loopcdgate sabotage not detected (exit $lc_rc)"; fail=1; fi
@@ -135,19 +135,17 @@ fi
 # negative control: the sabotaged spans run (one span bound to the wrong lane's state) must exit 1 AND report SPANS NOT INVARIANT
 # (the exact line `inky spans` prints when its lanes differ, src/main.rs); a crash or any other status does not count
 verdict "spans sabotage" 1 '^SPANS NOT INVARIANT$' env INK_SPANS_SABOTAGE=1 INK_LANES=2 "$B" spans --exact --ref ref/long.tokens -c 4096
-# --exact uses the pre-v2.0.2 deterministic prefill path so prefill and decode agree deterministically with no env var.
-# Without --exact, prefill attention runs on the tensor cores and decode on simdgroup kernels (split_attn).
-verdict crosspath 0 '^crosspath deterministic:' "$B" crosspath --exact --ref ref/long.tokens -c 4096
-verdict "crosspath split attention" 1 '^CROSSPATH MISMATCH$' "$B" crosspath --ref ref/long.tokens -c 4096
+# crosspath compares prefill with decode bit for bit. --exact runs prefill attention on the same kernels as decode, so
+# it holds there. The default mode makes no such promise (its prefill attention runs on the tensor cores), and every
+# strict gate refuses to run without --exact, so dropping --exact from any line here fails it.
+verdict crosspath 0 '^crosspath exact:' "$B" crosspath --exact --ref ref/long.tokens -c 4096
 verdict "crosspath sabotage" 1 '^CROSSPATH MISMATCH$' env INK_CROSSPATH_SABOTAGE=1 "$B" crosspath --exact --ref ref/long.tokens -c 4096
-verdict "crosspath kv4" 0 '^crosspath deterministic:' env INK_NO_TC_ATTN=1 "$B" crosspath --kv4 --ref ref/long.tokens -c 4096
-verdict "crosspath kv4 sparse" 0 '^crosspath deterministic:' env INK_NO_TC_ATTN=1 "$B" crosspath --kv4 --sparse-topk 128 --sparse-anchors 16 --sparse-min-ctx 65536 --ref ref/long.tokens -c 4096
-verdict "crosspath kv4 sparse active" 1 '^CROSSPATH MISMATCH$' env INK_NO_TC_ATTN=1 INK_COMPARE_ENDS=65,257,1025,2049 "$B" crosspath --kv4 --sparse-topk 2 --sparse-anchors 2 --sparse-min-ctx 0 --ref ref/long.tokens -c 4096
-verdict dbatch 0 '^dbatch deterministic' env INK_LANES=1,8,33,64,65 INK_DECODE=8 "$B" dbatch --exact --ref ref/long.tokens -c 4096
+verdict "strict gate needs --exact" 2 'runs only with --exact' "$B" crosspath --ref ref/long.tokens -c 4096
+verdict dbatch 0 '^dbatch exact' env INK_LANES=1,8,33,64,65 INK_DECODE=8 "$B" dbatch --exact --ref ref/long.tokens -c 4096
 verdict "dbatch sabotage" 1 '^DBATCH NOT EXACT$' env INK_DBATCH_SABOTAGE=1 INK_LANES=2 INK_PF=128 INK_DECODE=2 "$B" dbatch --exact --ref ref/long.tokens -c 4096
-verdict blockedinv 0 '^blockedinv deterministic' "$B" blockedinv --exact --ref ref/long.tokens -c 4160
+verdict blockedinv 0 '^blockedinv exact' "$B" blockedinv --exact --ref ref/long.tokens -c 4160
 verdict "blockedinv sabotage" 1 '^BLOCKED NOT INVARIANT' env INK_BLOCKEDINV_SABOTAGE=1 "$B" blockedinv --exact --ref ref/long.tokens -c 1024
-verdict sharedkv 0 '^sharedkv deterministic:' env INK_PREFIX=1024 INK_LANES=4,10 INK_DECODE=4 "$B" sharedkv --exact --ref ref/long.tokens -c 2048
+verdict sharedkv 0 '^sharedkv exact:' env INK_PREFIX=1024 INK_LANES=4,10 INK_DECODE=4 "$B" sharedkv --exact --ref ref/long.tokens -c 2048
 verdict "sharedkv sabotage" 1 '^SHAREDKV PARITY FAILED$' env INK_SHAREDKV_SABOTAGE=1 INK_PREFIX=1024 INK_LANES=4 INK_DECODE=2 "$B" sharedkv --exact --ref ref/long.tokens -c 2048
 verdict temp1 0 '^temp1 equivalent:' env -u INK_TEMP1_SABOTAGE "$B" temp1 --exact --ref ref/long.tokens -c 4096
 verdict "temp1 sabotage" 1 '^TEMP1 NOT EQUIVALENT$' env INK_TEMP1_SABOTAGE=1 "$B" temp1 --exact --ref ref/long.tokens -c 4096
