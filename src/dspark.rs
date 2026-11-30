@@ -91,9 +91,6 @@ pub struct DsparkDrafter {
     meta: DsparkMeta,
     /// Optional Markov head bias vector (`[n_vocab]`, f32) loaded from `mtp.markov.fold_b` or `markov_w2.bias`.
     markov_bias: Option<Vec<f32>>,
-    /// Top bias token IDs validated at load time.
-    #[cfg_attr(not(test), allow(dead_code))]
-    top_prior_toks: Vec<(u32, f32)>,
 }
 
 fn kv_str<'a>(g: &'a Gguf, key: &str) -> Option<&'a str> {
@@ -161,7 +158,6 @@ impl DsparkDrafter {
                 _gguf: g,
                 meta,
                 markov_bias: None,
-                top_prior_toks: Vec::new(),
             });
         }
 
@@ -235,7 +231,6 @@ impl DsparkDrafter {
         if bias.iter().any(|x| !x.is_finite()) {
             return Err(err("mtp.markov.fold_b contains non-finite values".into()));
         }
-        let top_prior_toks = extract_top_prior(&bias, 64);
         let meta = DsparkMeta {
             format: DsparkFormat::InkserveMtpNeural,
             n_layers,
@@ -248,7 +243,6 @@ impl DsparkDrafter {
             _gguf: g,
             meta,
             markov_bias: Some(bias),
-            top_prior_toks,
         })
     }
 
@@ -288,7 +282,7 @@ impl DsparkDrafter {
                 }
             }
         }
-        let (markov_bias, top_prior_toks) = if let Some(bt) = g.opt("markov_w2.bias") {
+        let markov_bias = if let Some(bt) = g.opt("markov_w2.bias") {
             let blen = bt.ne.first().copied().unwrap_or(0);
             if bt.ne.len() != 1 || bt.ty != T_F32 || blen == 0 || blen > expected_vocab {
                 return Err(err(format!("markov_w2.bias has invalid shape {:?} / type {}", bt.ne, bt.ty)));
@@ -300,10 +294,9 @@ impl DsparkDrafter {
             if b.len() < expected_vocab {
                 b.resize(expected_vocab, -12.0);
             }
-            let top = extract_top_prior(&b, 64);
-            (Some(b), top)
+            Some(b)
         } else {
-            (None, Vec::new())
+            None
         };
         let meta = DsparkMeta {
             format: DsparkFormat::DflashNeural,
@@ -317,7 +310,6 @@ impl DsparkDrafter {
             _gguf: g,
             meta,
             markov_bias,
-            top_prior_toks,
         })
     }
 
@@ -456,17 +448,6 @@ impl DsparkDrafter {
         }
         scores
     }
-}
-
-fn extract_top_prior(bias: &[f32], limit: usize) -> Vec<(u32, f32)> {
-    let mut best: Vec<(u32, f32)> =
-        bias.iter().enumerate().filter(|&(_, &v)| v.is_finite()).map(|(i, &v)| (i as u32, v)).collect();
-    if best.len() > limit {
-        best.select_nth_unstable_by(limit - 1, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        best.truncate(limit);
-    }
-    best.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    best
 }
 
 /// Write a validated lightweight `dflash` (`draft_mode = "suffix"`) GGUF file suitable for
@@ -644,7 +625,7 @@ mod tests {
         let m = DsparkDrafter::load(&mtp_path, 64, 32, 1).unwrap();
         assert_eq!(m.meta().format, DsparkFormat::InkserveMtpNeural);
         assert_eq!(m.meta().n_layers, 1);
-        assert_eq!(m.top_prior_toks[0].0, 7);
+        assert_eq!(m.markov_bias.as_ref().unwrap()[7], 3.5);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
