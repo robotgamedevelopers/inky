@@ -667,6 +667,7 @@ Hardening from a comprehensive audit (Aurora Muse, 2026-11-24, at be82ef3 v0.2.2
 | Vertical KV axis — HMAC-authenticated .ikv pre-baked cartridges (ikv pack/inspect) and Zero-RoPE shifted-span KV stitching with left/right SWA boundary healing (--kv-stitch, default ON) ([#151](https://github.com/robotgamedevelopers/inky/pull/151)) (later) | ✅ |
 | Ultra-long 512K, 1M and 2M context scaling on block-pooled KV4 + Sparse Top-K: lift the 262,080 u32 contiguous cap and widen sketch scoring to 16,384–32,768 blocks (later) | ❌ |
 | Time/stride axis — Wide speculative verification (lg_rows >= 512, shared per-lane key-tile staging across 1+k rows) and DSpark neural drafter forward pass (later) | ❌ |
+| Per-lane span length in one decode/verify step: lanes with a draft verify 1 + k_i and lanes without decode t = 1 (later) | ❌ |
 | Time/stride axis — Tool-call grammar token fast-forwarding: advance deterministic forced JSON wrapper/schema token runs in one span instead of one step per token (later) | ❌ |
 | Weight/bus axis — Full 256-thread ring weight staging in k_moe_dec_sg8 / k_gemm_dec_sg8 (~50% -> >85% M5 Max bus, 0-bit dbatch diff) and lifting MAX_SPANS to 256 concurrent KV4 lanes (later) | ❌ |
 | Weight/tensor axis — M5 Max Int8 tensor-unit prefill GEMMs (W4A8, ~60 TOPS vs ~30 TFLOPS FP16), MMA fixed-split attention, and 3-bit WHT cold MoE expert quantization behind the quality gate (later) | ❌ |
@@ -677,7 +678,7 @@ Hardening from a comprehensive audit (Aurora Muse, 2026-11-24, at be82ef3 v0.2.2
 | Turn-to-turn memory axis — Seal decode-written reply K/V blocks into the prefix cache, mid-span ShortConv state capture (k_state_keep), and cheaper interior start-point window eviction (later) | ❌ |
 | Multi-Mac axis — Distributed MoE expert parallelism and sharded KV block pools across unified-memory Macs over Thunderbolt 5 RDMA (later) | ❌ |
 | Model-scale axis — Parameterize inky for Inkling 2 Small (594B / 17B active, 384 experts) and Inkling (975B / 41B active) on 512 GB M5 Ultra Mac Studio (and dual-Studio TB5) (later) | ❌ |
-| complete | 70% |
+| complete | 69% |
 
 [Source data](roadmap.sexp)
 
