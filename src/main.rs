@@ -107,7 +107,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --record-dir DIR  record requests and response metrics as cards-YYYYMMDD.jsonl in DIR
   --record-max-bytes N
                     max bytes per segment before rotating to .1 (default 104857600); larger rows are dropped
-  --spill-dir DIR   directory for lazy LRU SSD block spill (mode 0700; files 0600)
+  --spill-dir DIR   directory for lazy SSD block spill (mode 0700; files 0600)
   --max-spill-bytes N
                     maximum bytes kept in --spill-dir before LRU disk GC (default 64 GiB)
   --isolate-cache   give every request a distinct cache namespace (disables cross-request prefix reuse)

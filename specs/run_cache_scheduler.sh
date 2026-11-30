@@ -119,6 +119,8 @@ check_run CacheScheduler CacheScheduler pass
 check_run CacheSchedulerQueue CacheScheduler pass
 check_run CacheSchedulerQueue2 CacheScheduler pass
 check_run CacheSchedulerTwoPrefixes CacheScheduler pass
+check_run CacheSchedulerRetention CacheScheduler pass
+check_run ReusedBeforeOneOff CacheScheduler action ActionKeepReusedBeforeOneOff
 check_run CacheSchedulerMaxPos8 CacheScheduler pass
 check_run CacheSchedulerDecodePriority CacheScheduler pass
 check_run CacheSchedulerQueuedBypass CacheScheduler pass

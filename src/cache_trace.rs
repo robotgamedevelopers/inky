@@ -2607,7 +2607,8 @@ LiftBlock(r) ==
         refCount |-> r[6]]
 LiftStart(r) ==
   IF ~r[1] THEN EmptyStart
-  ELSE [kept      |-> TRUE,
+  ELSE [saved     |-> 0,
+        kept      |-> TRUE,
         stateTier |-> DecodeTier(r[2]),
         full      |-> DecodeBlockSet(r[3]),
         win       |-> DecodeBlockSet(r[4])]

@@ -374,7 +374,7 @@ pub fn render_cache_scheduler_tla_bundle(
              [pk \\in Prefixes \\X Boundaries |->\n\
                  IF \\E e \\in sps : e.prefix = pk[1] /\\ e.boundary = pk[2]\n\
                  THEN LET e == CHOOSE x \\in sps : x.prefix = pk[1] /\\ x.boundary = pk[2]\n\
-                      IN [kept |-> TRUE, stateTier |-> e.stateTier, full |-> e.full, win |-> e.win]\n\
+                      IN [saved |-> 0, kept |-> TRUE, stateTier |-> e.stateTier, full |-> e.full, win |-> e.win]\n\
                  ELSE EmptyStart]\n\
          \n\
          ApplyStep(s) ==\n\

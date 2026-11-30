@@ -190,3 +190,25 @@ lane, and `inky serve` refuses more `--lanes` than its prefill chunk (Stella Cod
 `d4d5544`: `INK_CHUNK=32` with 64 lanes bypassed lane 48 seventeen times in a row). The small
 budget runs are the witnesses that the scope is needed. Generated and distinct counts of the
 positive and other witness runs are unchanged by the `Budget` constant.
+
+## Retention under resident checkpoint pressure
+
+`CacheSchedulerRetention.cfg` explores requests of two lengths and two namespace-qualified
+prefix identities, starting with an empty cache. A successful resident bind credits each kept
+ancestor with the prefill positions it covers. At host pressure, `EvictRetainedStart` filters
+out a checkpoint needed for restore or in-flight I/O. Among the candidates it keeps live lane
+prefixes first, then those with greater saved tokens per unit of retained storage. Each
+checkpoint is charged its own state, token positions and full/window references, including
+shared references. Lane references and pins continue to protect underlying blocks when a
+checkpoint is removed.
+
+TLC bounds the saved-token counter at three and uses unit costs for state, tokens and blocks.
+Equal scores within a live class permit either eviction in this model. The server uses its
+byte counts and resolves ties by recency, depth and identity. The model covers fresh request
+binds. Rust tests cover additional credit for a lane rebinding farther into its prompt.
+Resident-only runs disable disk transitions. The scheduler twin and its tiering traces
+carry zero retention credit and keep their existing writeback and disk policy.
+
+`ReusedBeforeOneOff.cfg` drops the retention guard. Three distinct prompts force pressure
+on two retained starts, and TLC reports `ActionKeepReusedBeforeOneOff` when a start with
+observed reuse is evicted ahead of an eligible one-off in the same live class.
