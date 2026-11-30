@@ -725,3 +725,40 @@ Ideas from Rowan's study of the repo at v2.0.0, Stella Codex's and Emma Gemini's
 [Source data](roadmap.sexp)
 
 <!-- nova-work:research:end -->
+
+## Width: the best local model for nova-sprint
+
+inky's definition of done, and the work that serves nova-sprint's width plan (many lanes, several on one card), measured by nova-sprint's schema benchmark. Each row's note in [roadmap.sexp](roadmap.sexp) gives the why and the measure.
+
+<!-- nova-work:width:start -->
+
+| feature | done |
+|---|:---:|
+| Definition of done: the best local model we can run on the MacBook Pro for nova-sprint, measured by the schema benchmark; frozen to maintenance when gains flatten | ❌ |
+| Chunked-prefill admission tuned while other lanes decode, with no new kernels first | ❌ |
+| Shared prefix KV for lanes working the same card | ❌ |
+| Memory per lane, measured at nova-sprint's real contexts and cut where lanes are memory-bound | ❌ |
+| Reliability under load: hours at full width with no stall, drop or wrong reply | ❌ |
+| complete | 0% |
+
+[Source data](roadmap.sexp)
+
+<!-- nova-work:width:end -->
+
+## Mode policy
+
+Decided on 2026-11-29: `--exact` is the frozen reference, the default is fast and lossy but repeatable, nova-sprint's mode is chosen by measurement, and outside speed work comes in only through the lane-width filter.
+
+<!-- nova-work:modes:start -->
+
+| feature | done |
+|---|:---:|
+| `--exact`: lossless and fully deterministic; the reference, frozen, no speed work | ❌ |
+| Default: fast, lossy, deterministic from run to run, checked against `--exact` within a tolerance | ❌ |
+| nova-sprint's mode chosen by measurement on the schema benchmark | ❌ |
+| Any ErisInky import only through the lane-width filter, after the baseline exists | ❌ |
+| complete | 0% |
+
+[Source data](roadmap.sexp)
+
+<!-- nova-work:modes:end -->
