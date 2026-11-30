@@ -637,8 +637,8 @@ impl PrefillArithMode {
         match self {
             Self::Metal3SimdF32 => 0x494E_4B59_4D33_4633,      // "INKYM3F3"
             Self::MppTensorF32Simd => 0x494E_4B59_4D34_4633,   // "INKYM4F3"
-            Self::MppHalfSimd => 0x494E_4B59_534D_3233,        // "INKYSM23"
-            Self::MppHalfTensorCore => 0x494E_4B59_5443_3233,  // "INKYTC23"
+            Self::MppHalfSimd => 0x494E_4B59_4853_5632,        // "INKYHSV2" (distinct from v1 0x494E4B59534D3233)
+            Self::MppHalfTensorCore => 0x494E_4B59_4854_5632,  // "INKYHTV2" (distinct from v1 0x494E4B5954433233)
         }
     }
 

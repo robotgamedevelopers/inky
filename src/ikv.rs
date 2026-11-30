@@ -2571,6 +2571,14 @@ mod tests {
 
         let legacy_cart = dir.path().join("legacy_untagged.ikv");
         write_synthetic_cartridge_opts(&legacy_cart, 2, 65536, raw_gguf_fp, false, 64, Some(&key));
+        let v1_simd_cart = dir.path().join("v1_ambiguous_simd_fp16.ikv");
+        write_synthetic_cartridge_opts(&v1_simd_cart, 2, 65536, raw_gguf_fp ^ 0x494E_4B59_534D_3233, false, 64, Some(&key));
+        let v1_tc_cart = dir.path().join("v1_tc_fp16.ikv");
+        write_synthetic_cartridge_opts(&v1_tc_cart, 2, 65536, raw_gguf_fp ^ 0x494E_4B59_5443_3233, false, 64, Some(&key));
+        let v1_kv8_cart = dir.path().join("v1_ambiguous_simd_kv8.ikv");
+        write_synthetic_cartridge_opts(&v1_kv8_cart, 1, 65536, raw_gguf_fp ^ 0x494E_4B59_534D_3233, false, 64, Some(&key));
+        let legacy_kv8_cart = dir.path().join("legacy_untagged_kv8.ikv");
+        write_synthetic_cartridge_opts(&legacy_kv8_cart, 1, 65536, raw_gguf_fp, false, 64, Some(&key));
 
         let mut mode_carts = Vec::new();
         for (idx, &mode) in PrefillArithMode::ALL.iter().enumerate() {
@@ -2588,10 +2596,24 @@ mod tests {
                 MountedIkv::open_verified(path_i, Some(2), Some(65536), Some(fp_i), Some(no_mpp_i), Some(&key)).is_ok(),
                 "same-backend open failed for {mode_i:?}"
             );
-            // Legacy untagged cartridge is rejected:
-            let leg_err =
-                MountedIkv::open_verified(&legacy_cart, Some(2), Some(65536), Some(fp_i), None, Some(&key)).unwrap_err();
-            assert!(matches!(leg_err, IkvError::ModelFingerprintMismatch { .. }));
+            // Legacy untagged and pre-backend-split v1-tagged cartridges (both FP16 kvb=2 and KV8 kvb=1) are rejected:
+            for (kvb_expect, stale_cart) in [
+                (2u32, &legacy_cart),
+                (2u32, &v1_simd_cart),
+                (2u32, &v1_tc_cart),
+                (1u32, &v1_kv8_cart),
+                (1u32, &legacy_kv8_cart),
+            ] {
+                let stale_err =
+                    MountedIkv::open_verified(stale_cart, Some(kvb_expect), Some(65536), Some(fp_i), None, Some(&key))
+                        .unwrap_err();
+                assert!(
+                    matches!(stale_err, IkvError::ModelFingerprintMismatch { .. })
+                        && stale_err.to_string().contains("rule model_fingerprint"),
+                    "expected ModelFingerprintMismatch for {} under {mode_i:?}, got: {stale_err}",
+                    stale_cart.display()
+                );
+            }
 
             // Every other backend/precision cartridge is rejected in both directions:
             for (j, &(mode_j, fp_j, _no_mpp_j, ref path_j)) in mode_carts.iter().enumerate() {
