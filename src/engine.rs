@@ -11845,6 +11845,7 @@ fn sync_committed_blocked_lane_table(
     (full_written, win_written)
 }
 
+#[cfg(test)]
 pub(crate) fn sync_committed_table_slices(
     table: &mut crate::blocks::BlockTable,
     pools: &crate::blocks::BlockPools,
@@ -11867,6 +11868,7 @@ pub(crate) fn sync_committed_table_slices(
     Ok((fw, ww))
 }
 
+#[cfg(test)]
 pub(crate) fn sync_span_table_slices(
     table: &mut crate::blocks::BlockTable,
     pools: &crate::blocks::BlockPools,
