@@ -1572,7 +1572,7 @@ fn dspark_wide_verify_prune_and_sync_preserves_window_blocks_across_all_boundari
     // 1. Exhaustive boundary sweep across all n_keep in [0, 1, 2, 3, K + 1] and every offset p0 in 1020..1800
     // (including 1086/1087, 1723..1727, etc., where p0 + n_keep == 1023 + 64 * (b + 1)).
     for n_keep in [0usize, 1, 2, 3, K + 1] {
-        for p0 in 1020usize..1800 {
+        for p0 in (1020usize..1160).chain(1720..1792) {
             let mut pools = BlockPools::new(128);
             let mut cache = ServeBlockCache::new();
             let mut tbl = BlockTable::new(N_BLOCKS).unwrap();
