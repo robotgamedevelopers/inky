@@ -4,6 +4,19 @@ Status (2026-11-25): Layers 1–7 are built and running in CI — the multi-lane
 
 One process on one Apple M5 Mac serves Inkling 2 Mini to many low-priority coding-agent tasks (cards) at once. It starts from inkling, Eris's engine ([github.com/Eriskii/erisinky](https://github.com/Eriskii/erisinky), GPL-3.0-or-later). This repository is the fork: `main` builds and serves the multi-lane engine (`inky serve`), while the historical branch `tracer-serve` held the initial one-lane endpoint the tracer card ran on. The aim is the most cards landed per hour, not the fastest single card.
 
+## What inky is
+
+inky is a bulk worker at width (Glenn, 2026-11-30). Its job is to push the most cards through overnight, unattended, at the full width one machine can hold. Nobody chats with it interactively.
+
+Every change is judged by one number: successful cards per hour, meaning cards that land and pass their gate and judge, measured in a real nova-sprint run at maximum width on the M5 Max, with production flags. Card quality counts as much as speed: a change that runs faster but lands fewer good cards is a loss. That follows from the job:
+
+- Latency is not an objective. Time to first token and per-stream speed matter only through cards landed.
+- Width is the main lever: more concurrent cards at the same quality.
+- Staying up all night is part of throughput: no crash, leak or stall, recovering without a person when one happens, and lanes never left idle.
+- Mechanisms that exist for an interactive caller (streaming granularity, responsiveness-tuned prefill share and bypass bounds, per-request fairness) can be tuned or removed when that lands more cards. Bounds that prevent starvation or deadlock stay.
+- Exactness rules stay. A speedup that needs them relaxed is a quality question for the sprint run.
+- Anything that needs no new model training is in scope.
+
 ## What is measured (M5 Max, 128 GB, 2026-11-22)
 
 | | |
