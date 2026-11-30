@@ -3848,7 +3848,8 @@ struct AdmissionInner {
     max_queue: usize,
     next_ticket: u64,
     waiters: VecDeque<u64>,
-    /// `n > 1` requests admitted since startup, the lanes they took, and the lanes they hold now.
+    /// `n > 1` requests sent to the scheduler since startup (counted after validation), the lanes
+    /// they took, and the lanes `n > 1` requests hold now.
     group_requests: u64,
     group_lanes_total: u64,
     group_lanes_active: usize,
@@ -4030,11 +4031,20 @@ impl AdmissionGate {
         st.admitted += n;
         let group = n > 1;
         if group {
-            st.group_requests += 1;
-            st.group_lanes_total += n as u64;
             st.group_lanes_active += n;
         }
         (0..n).map(|_| self.permit(group)).collect()
+    }
+
+    /// Count an `n > 1` request in `/health` once it has passed validation and is going to the
+    /// scheduler; a group refused with a 400 after admission is not counted.
+    fn count_group(&self, n: usize) {
+        if n > 1 {
+            let (lock, _) = &*self.inner;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.group_requests += 1;
+            st.group_lanes_total += n as u64;
+        }
     }
 
     #[cfg(test)]
@@ -4988,6 +4998,7 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
     };
     // Choice 0 takes the first permit; the other choices' permits follow their jobs.
     let permit = permits.remove(0);
+    cx.admission.count_group(n);
     let seq = cx.seq.fetch_add(1, Ordering::Relaxed) + 1;
     let seeds = cx.sampling.choice_seeds(explicit_seed, &toks, temp, top_p, max, n);
     let seed = seeds[0];
@@ -5282,6 +5293,16 @@ struct ChoiceDone {
     message: Value,
 }
 
+/// How bad a choice's finish reason is, for the one reason an `n`-choice request records.
+fn finish_severity(reason: &str) -> u8 {
+    match reason {
+        "stop" => 0,
+        "tool_calls" => 1,
+        "length" => 2,
+        _ => 3,
+    }
+}
+
 fn stream_key(mode: u8) -> Option<&'static str> {
     match mode {
         1 => Some("reasoning_content"),
@@ -5498,7 +5519,11 @@ fn chat_choices_stream_or_reply<W: ClientWrite + ?Sized>(
                 // timing goes to the log line above and to `inky_replay.choices`.
                 let timing = TimingSnapshot::request_total(done.iter().map(|d| &d.timing));
                 eprintln!("[serve] #{seq} {n} choices gen {completion} {}", timing.summary);
-                turn.completed(first.prompt, completion, &timing, first.finish);
+                // The recorder keeps one finish reason per request: the most severe of the choices'
+                // (`length` over `tool_calls` over `stop`). A failed choice never gets here: it ends
+                // the request with its error status, which outranks every finish reason.
+                let finish = done.iter().map(|d| d.finish).max_by_key(|f| finish_severity(f)).unwrap_or(first.finish);
+                turn.completed(first.prompt, completion, &timing, finish);
                 let mut usage = json!({"prompt_tokens": first.prompt, "completion_tokens": completion, "total_tokens": first.prompt + completion, "prompt_tokens_details": {"cached_tokens": reported_cached}});
                 add_replay_timings(turn.replay_metrics, &mut usage, &timing, cx.cache_policy.hide_cached_tokens);
                 if turn.replay_metrics {
@@ -9553,9 +9578,6 @@ mod tests {
                 "per_lane_worst_case_bytes": b.per_lane_worst_case_bytes,
                 "max_admitted_lanes": b.max_admitted_lanes,
                 "queued_requests": 0,
-                "n_requests": 0,
-                "n_request_lanes_total": 0,
-                "n_request_lanes_active": 0,
                 "n_requests": 0,
                 "n_request_lanes_total": 0,
                 "n_request_lanes_active": 0,
@@ -14498,7 +14520,7 @@ mod tests {
         drop(a);
         assert_eq!(group.join().unwrap().unwrap(), 2);
         let (requests, lanes, active) = gate.group_stats();
-        assert_eq!((requests, lanes), (1, 2));
+        assert_eq!((requests, lanes), (0, 0), "the handler counts a group only after validation");
         assert_eq!(active, 0, "the group's permits were dropped with the thread's result");
         drop(b);
         assert_eq!(gate.inflight(), 0);
@@ -14508,6 +14530,7 @@ mod tests {
     fn closing_the_request_cancels_every_choice_and_frees_every_lane() {
         let gate = AdmissionGate::new(4, 0, Duration::ZERO);
         let mut permits = gate.acquire_group_with_cancel(3, || false).unwrap();
+        gate.count_group(3);
         assert_eq!(gate.group_stats(), (1, 3, 3));
         let (mut outs, events) = job_group_events(3);
         let job = Job::new(7, Instant::now(), vec![1, 2, 3], 4, 1.0, 64, 0.95, 11, 0, 0.0, 99, outs.remove(0), permits.remove(0))
@@ -14697,6 +14720,9 @@ mod tests {
             assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
             assert_eq!(w.at_first_write, Some((0, 0)), "all three permits are back before the 400 is written");
         }
+        let snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(snap["n_requests"], 0, "a group refused with a 400 is not counted");
+        assert_eq!(snap["n_request_lanes_total"], 0);
         assert!(jrx.try_recv().is_err());
     }
 
@@ -14723,5 +14749,43 @@ mod tests {
         assert!(resp.contains("lane 1 failed"));
         assert_eq!(w.at_first_write, Some(Some(true)), "choice 0 is cancelled before the error is written");
         assert!(job.out.cancelled() && siblings.iter().all(|s| s.out.cancelled()));
+    }
+
+    #[test]
+    fn an_n_request_records_its_most_severe_finish_reason() {
+        assert!(finish_severity("length") > finish_severity("tool_calls"));
+        assert!(finish_severity("tool_calls") > finish_severity("stop"));
+        let dir = std::env::temp_dir().join(format!("inky-record-n-{}-{}", std::process::id(), startup_nonce()));
+        let (mut cx, jrx) = admission_test_ctx_with(4, 0, Duration::from_millis(20), 1);
+        cx.recorder = Some(Arc::new(crate::record::Recorder::new(dir.clone())));
+        let sp = cx.sp;
+        let sched = std::thread::spawn(move || {
+            let mut job = jrx.recv().unwrap();
+            let siblings = std::mem::take(&mut job.siblings);
+            // choice 0 stops; choice 1 runs out of tokens; choice 2 stops
+            for (j, reason) in std::iter::once(&job).chain(&siblings).zip(["stop", "length", "stop"]) {
+                for t in [sp.msg_model, sp.c_text, sp.end] {
+                    j.out.send(Ev::Tok(t)).unwrap();
+                }
+                j.out.send(Ev::Done { prompt: j.toks.len(), cached: 0, gen: 3, reason, timing: Default::default() }).unwrap();
+            }
+        });
+        let mut out = Vec::new();
+        chat_with_card(&cx, &json!({"n": 3, "messages": [{"role": "user", "content": "hi"}]}), Some("card"), &mut out)
+            .unwrap();
+        sched.join().unwrap();
+        let body: Value = serde_json::from_str(String::from_utf8(out).unwrap().split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let reasons: Vec<&str> = body["choices"].as_array().unwrap().iter().map(|c| c["finish_reason"].as_str().unwrap()).collect();
+        assert_eq!(reasons, ["stop", "length", "stop"], "each choice keeps its own reason in the reply");
+        drop(cx); // join the recorder
+        let mut entries = Vec::new();
+        for f in std::fs::read_dir(&dir).unwrap() {
+            entries.extend(crate::record::parse_jsonl(&std::fs::read_to_string(f.unwrap().path()).unwrap()).unwrap());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].response.finish_reason, "length", "the recorder keeps the worst choice's reason");
+        assert_eq!(entries[0].response.generation_finish_reason.as_deref(), Some("length"));
+        assert_eq!(entries[0].response.completion_tokens, 9);
     }
 }
