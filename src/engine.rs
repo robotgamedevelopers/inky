@@ -4492,7 +4492,7 @@ impl Engine {
         assert!(b.cap > 0, "Engine::moe_dec_tiles requires an allocated batch arena");
         let tl_offs = if self.no_grp_moe.get() { [b.tl[0], b.sk] } else { b.tl };
         let cls = |c: usize| {
-            let ind = self.borrow_act_slice::<u32>(b.ind as usize + c * 4, 1, "Engine::moe_dec_tiles(ind)");
+            let ind = self.borrow_act_slice::<u32>(b.ind as usize + c * 4 + 3, 1, "Engine::moe_dec_tiles(ind)");
             let n = ind[0] as usize;
             drop(ind);
             let tiles = self.borrow_act_slice::<u32>(
