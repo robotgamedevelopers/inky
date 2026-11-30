@@ -383,6 +383,13 @@ check ChunkedCommitLastOnly ChunkedCommit OkImpliesAllDone
 check ChunkedCommitEarlyTail ChunkedCommit SampleAfterChunks
 check ChunkedCommitNoDrain ChunkedCommit DrainedBeforeEncode
 check ChunkedCommitLateWrite ChunkedCommit NoWriteRace
+# Committed GPU step deadline (src/serve.rs wait_step_or_exit): exit, never release or reuse, while the step may run.
+check GpuStepTimeout GpuStepTimeout
+check GpuStepTimeout4 GpuStepTimeout
+check GpuTimeoutRelease GpuStepTimeout NoReleaseInFlight
+check GpuTimeoutReuse GpuStepTimeout NoReuseInFlight
+check GpuTimeoutScratch GpuStepTimeout NoScratchReuseInFlight
+check GpuWaitForever GpuStepTimeout Settles temporal
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then
