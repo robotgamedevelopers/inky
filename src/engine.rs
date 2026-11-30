@@ -11840,12 +11840,12 @@ pub(crate) fn sync_committed_table_slices(
         validate_lane_block_span(table, pools, committed_len - 1, 1)?;
     }
     let fw = if table.dirty_range(BlockKind::Full).is_some() {
-        table.sync_dirty_to_slice(BlockKind::Full, &pools.full, full_dst)?
+        table.sync_dirty_to_slice(BlockKind::Full, &pools.full, full_dst).map_err(|e| format!("{e}"))?
     } else {
         0
     };
     let ww = if table.dirty_range(BlockKind::Window).is_some() {
-        table.sync_dirty_to_slice(BlockKind::Window, &pools.window, win_dst)?
+        table.sync_dirty_to_slice(BlockKind::Window, &pools.window, win_dst).map_err(|e| format!("{e}"))?
     } else {
         0
     };
@@ -11863,12 +11863,12 @@ pub(crate) fn sync_span_table_slices(
     use crate::blocks::BlockKind;
     validate_lane_block_span(table, pools, p0, t)?;
     let fw = if table.dirty_range(BlockKind::Full).is_some() {
-        table.sync_dirty_to_slice(BlockKind::Full, &pools.full, full_dst)?
+        table.sync_dirty_to_slice(BlockKind::Full, &pools.full, full_dst).map_err(|e| format!("{e}"))?
     } else {
         0
     };
     let ww = if table.dirty_range(BlockKind::Window).is_some() {
-        table.sync_dirty_to_slice(BlockKind::Window, &pools.window, win_dst)?
+        table.sync_dirty_to_slice(BlockKind::Window, &pools.window, win_dst).map_err(|e| format!("{e}"))?
     } else {
         0
     };
