@@ -55,12 +55,15 @@ type linkedUsage struct {
 
 func readLinked(reader io.Reader, t *linkedTurn, returned time.Time) (linkedStream, error) {
 	var m linkedStream
-	calls := map[int]*toolFragments{}
-	get := func(i int) *toolFragments {
-		if calls[i] == nil {
-			calls[i] = &toolFragments{}
+	// Fragments are keyed by (choice, tool index): an n-choice chat stream
+	// interleaves choices that each number their tool calls from 0.
+	type callKey struct{ choice, tool int }
+	calls := map[callKey]*toolFragments{}
+	get := func(k callKey) *toolFragments {
+		if calls[k] == nil {
+			calls[k] = &toolFragments{}
 		}
-		return calls[i]
+		return calls[k]
 	}
 	messages := t.endpoint == "/v1/messages"
 	elapsed := func(at time.Time) *float64 { ms := at.Sub(returned).Seconds() * 1000; return &ms }
@@ -96,6 +99,7 @@ func readLinked(reader io.Reader, t *linkedTurn, returned time.Time) (linkedStre
 				Partial string `json:"partial_json"`
 			}
 			Choices []struct {
+				Index int `json:"index"`
 				Delta struct {
 					Calls []struct {
 						Index    int
@@ -113,38 +117,48 @@ func readLinked(reader io.Reader, t *linkedTurn, returned time.Time) (linkedStre
 			switch e.Type {
 			case "content_block_start":
 				if e.Block.Type == "tool_use" {
-					f := get(e.Index)
+					f := get(callKey{0, e.Index})
 					f.name = e.Block.Name
 					f.initial = e.Block.Input
 
 				}
 			case "content_block_delta":
-				if f := calls[e.Index]; f != nil && e.Delta.Partial != "" {
+				if f := calls[callKey{0, e.Index}]; f != nil && e.Delta.Partial != "" {
 					f.text.WriteString(e.Delta.Partial)
 
 				}
 			case "content_block_stop":
-				if f := calls[e.Index]; f != nil {
+				if f := calls[callKey{0, e.Index}]; f != nil {
 					accept(f, now)
-					delete(calls, e.Index)
+					delete(calls, callKey{0, e.Index})
 				}
 			}
 		} else if len(e.Choices) == 1 {
+			choice := e.Choices[0].Index
 			for _, delta := range e.Choices[0].Delta.Calls {
 				if delta.Index < 0 {
 					return errors.New("negative tool index")
 				}
-				f := get(delta.Index)
+				f := get(callKey{choice, delta.Index})
 				f.name += delta.Function.Name
 				f.text.WriteString(delta.Function.Arguments)
 
 			}
-			if e.Choices[0].Finish == "tool_calls" {
-				if len(calls) == 0 {
-					m.invalidCall = true
+			if finish := e.Choices[0].Finish; finish != "" {
+				// Finalize only the finishing choice's calls; the others are still streaming.
+				found := false
+				for k, f := range calls {
+					if k.choice != choice {
+						continue
+					}
+					found = true
+					if finish == "tool_calls" {
+						accept(f, now)
+					}
+					delete(calls, k)
 				}
-				for _, f := range calls {
-					accept(f, now)
+				if finish == "tool_calls" && !found {
+					m.invalidCall = true
 				}
 			}
 		}

@@ -683,7 +683,7 @@ func executeTurnWithOptions(
 		if readErr != nil {
 			return 0, 0, retries429, readErr
 		}
-		toks, parseErr := parseNonStreamingUsage(body, messages)
+		toks, parseErr := parseNonStreamingUsage(body, messages, options.N)
 		return toks, -1, retries429, parseErr
 	}
 }
@@ -700,9 +700,12 @@ func requiredTokenCount(count *int) (int, error) {
 	return *count, nil
 }
 
-func parseNonStreamingUsage(body []byte, messages bool) (int, error) {
+// n is the chat request's `n` (0 or 1 when absent). A reply to n > 1 must carry
+// exactly n choices with distinct indices 0..n-1; n = 1 keeps the legacy check.
+func parseNonStreamingUsage(body []byte, messages bool, n int) (int, error) {
 	var reply struct {
 		Choices []struct {
+			Index        *int                  `json:"index"`
 			Message      struct{ Role string } `json:"message"`
 			FinishReason string                `json:"finish_reason"`
 		} `json:"choices"`
@@ -731,6 +734,18 @@ func parseNonStreamingUsage(body []byte, messages bool) (int, error) {
 	for _, choice := range reply.Choices {
 		if choice.Message.Role != "assistant" || choice.FinishReason == "" {
 			return 0, errors.New("incomplete chat completion choice")
+		}
+	}
+	if n > 1 {
+		if len(reply.Choices) != n {
+			return 0, fmt.Errorf("chat completion has %d choices, want n=%d", len(reply.Choices), n)
+		}
+		seen := make([]bool, n)
+		for _, choice := range reply.Choices {
+			if choice.Index == nil || *choice.Index < 0 || *choice.Index >= n || seen[*choice.Index] {
+				return 0, errors.New("chat completion choice indices are not 0..n-1")
+			}
+			seen[*choice.Index] = true
 		}
 	}
 	return requiredTokenCount(reply.Usage.CompletionTokens)

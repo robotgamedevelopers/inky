@@ -154,6 +154,39 @@ func TestLinkedArgsAndTruncatedStreams(t *testing.T) {
 		t.Fatalf("Messages %+v error %v", m, e)
 	}
 }
+func TestLinkedTwoChoicesEachCallingAtToolIndexZero(t *testing.T) {
+	turns, err := prepareLinked(linkedCards(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := turns[0]
+	turn.chatStream = newChatStreamOptions(false, 2)
+	call := func(choice int, name, args string) string {
+		return fmt.Sprintf(`{"choices":[{"index":%d,"delta":{"tool_calls":[{"index":0,"function":{"name":%q,"arguments":%q}}]}}]}`, choice, name, args)
+	}
+	frames := []string{
+		call(0, "read_file", `{"path":`),
+		call(1, "read_file", `{"pa`),
+		call(0, "", `"a"}`),
+		call(1, "", `th":"b"}`),
+		`{"choices":[{"index":1,"delta":{},"finish_reason":"tool_calls"}]}`,
+		`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"completion_tokens":4}}`,
+		"[DONE]",
+	}
+	stream := "data: " + strings.Join(frames, "\n\ndata: ") + "\n\n"
+	m, e := readLinked(strings.NewReader(stream), turn, time.Now())
+	if e != nil || !m.validCall || m.invalidCall || m.args == nil {
+		t.Fatalf("two valid choices: %+v %v", m, e)
+	}
+	// one choice with broken arguments is still caught
+	broken := strings.Replace(stream, `th\":\"b\"}`, `th\":9}`, 1)
+	if broken == stream {
+		t.Fatal("plant not applied")
+	}
+	if m, e = readLinked(strings.NewReader(broken), turn, time.Now()); e != nil || !m.validCall || !m.invalidCall {
+		t.Fatalf("one invalid choice: %+v %v", m, e)
+	}
+}
 func TestLinkedRejectsBrokenLinksBeforeSending(t *testing.T) {
 	for _, op := range []string{"missing", "cycle", "duplicate", "time", "legacy"} {
 		cards := linkedCards(t)

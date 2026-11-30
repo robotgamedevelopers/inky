@@ -17,6 +17,7 @@ func TestExecuteTurnMeasuresCompletedReplies(t *testing.T) {
 	const stream = `{"stream":true}`
 	const separateUsage = `{"stream":true,"stream_options":{"include_usage":true}}`
 	const chatBody = `{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"completion_tokens":2}}`
+	const twoChoiceBody = `{"choices":[{"index":1,"message":{"role":"assistant","content":"b"},"finish_reason":"stop"},{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"}],"usage":{"completion_tokens":5}}`
 	const msgBody = `{"type":"message","role":"assistant","content":[],"stop_reason":"end_turn","usage":{"output_tokens":0}}`
 	frame := func(payload string) string { return "data: " + payload + "\n\n" }
 	tool := frame(`{"choices":[{"delta":{"tool_calls":[{"function":{"name":"run"}}]}}]}`)
@@ -52,6 +53,13 @@ func TestExecuteTurnMeasuresCompletedReplies(t *testing.T) {
 		{"buffered wrong dialect", messages, buffered, chatBody, -1, false},
 		{"buffered missing usage", messages, buffered, strings.Replace(msgBody, "output_tokens", "completion_tokens", 1), -1, false},
 		{"buffered negative usage", chat, buffered, strings.Replace(chatBody, ":2", ":-1", 1), -1, false},
+		{"buffered two choices", chat, `{"n":2}`, twoChoiceBody, 5, false},
+		{"buffered two choices out of order", chat, `{"n":2}`, strings.Replace(strings.Replace(twoChoiceBody, `"index":0`, `"index":9`, 1), `"index":1`, `"index":0`, 1), -1, false},
+		{"buffered two choices truncated", chat, `{"n":2}`, `{"choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"}],"usage":{"completion_tokens":5}}`, -1, false},
+		{"buffered two choices duplicate index", chat, `{"n":2}`, strings.Replace(twoChoiceBody, `"index":1`, `"index":0`, 1), -1, false},
+		{"buffered two choices index beyond n", chat, `{"n":2}`, strings.Replace(twoChoiceBody, `"index":1`, `"index":2`, 1), -1, false},
+		{"buffered two choices missing index", chat, `{"n":2}`, strings.Replace(twoChoiceBody, `"index":1,`, ``, 1), -1, false},
+		{"buffered legacy chat without index", chat, `{"n":1}`, chatBody, 2, false},
 		{"chat tool call", chat, separateUsage, tool + stop + usage + done, 7, true},
 		{"chat empty zero", chat, stream, inline + done, 0, false},
 		{"chat CRLF and SSE comment", chat, stream, strings.ReplaceAll(": keepalive\n\n"+inline+done, "\n", "\r\n"), 0, false},
