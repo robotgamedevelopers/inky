@@ -20,6 +20,7 @@ class ResultsTest(unittest.TestCase):
         self.assertEqual(metrics["admit_deferrals"], 0)
         self.assertEqual(metrics["prefill_share.wall_us.decode"], 10)
         self.assertEqual(metrics["evictions"], "n/a")
+        self.assertEqual(health_metrics({"ok": True})["admit_deferrals"], "n/a")
 
     def test_drift_per_block(self):
         rows = [dict(build=b, repeat=1, rate=r) for b, r in zip("ABBA", [10, 12, 18, 12])]
@@ -28,6 +29,7 @@ class ResultsTest(unittest.TestCase):
         self.assertEqual(result["base_end_minus_start"], 2)
         rows[1]["rate"] = "n/a"
         self.assertEqual(comparisons(rows)[0]["candidate_minus_base"], "n/a")
+        self.assertEqual(comparisons(rows)[0]["base_end_minus_start"], 2)
         with self.assertRaises(ValueError):
             comparisons(rows[:-1])
 

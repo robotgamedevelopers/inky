@@ -21,8 +21,10 @@ def replay_row(tsv, width):
 
 
 def health_metrics(health):
-    data = {"admit_deferrals": health.get("admit_deferrals", 0),
-            "step_deferrals": health.get("step_deferrals", 0),
+    # Current servers omit both deferral counters at zero. Older health schemas lack them.
+    absent = 0 if "prefill_share" in health else "n/a"
+    data = {"admit_deferrals": health.get("admit_deferrals", absent),
+            "step_deferrals": health.get("step_deferrals", absent),
             "evictions": health.get("evictions", "n/a"),
             "restore_total_ms": "n/a"}
     if "spill_restore_us_total" in health:
@@ -49,10 +51,11 @@ def comparisons(rows):
         for key in sorted(keys):
             values = [row.get(key, "n/a") for row in group]
             delta = drift = "n/a"
+            if "n/a" not in (values[0], values[3]):
+                drift = float(values[3]) - float(values[0])
             if "n/a" not in values:
                 a1, b1, b2, a2 = map(float, values)
                 delta = mean([b1, b2]) - mean([a1, a2])
-                drift = a2 - a1
             results.append(dict(repeat=group[0]["repeat"], metric=key,
                                 candidate_minus_base=delta, base_end_minus_start=drift))
     return results
@@ -66,4 +69,4 @@ def sweep_result(rows):
         if previous and rate <= previous[1]:
             return f"First plateau at {width} lanes. Use {previous[0]} lanes."
         previous = width, rate
-    return f"Throughput still unbounded by this sweep. Highest tested width: {widths[-1]}."
+    return f"No plateau observed. Highest tested width: {widths[-1]}."

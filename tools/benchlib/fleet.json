@@ -2,6 +2,7 @@
   "model": "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf",
   "fixture": "/var/tmp/emma-inky-probe2/fleet-64k-temp1.jsonl",
   "fixture_sha256": null,
+  "wired_limit_mb": 118000,
   "production_port": 8096,
   "bench_port": 18096,
   "cards_per_lane": 1.5,

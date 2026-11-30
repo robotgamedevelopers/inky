@@ -100,6 +100,9 @@ def run_leg(args, profile, replay, directory, binary, width):
         with running([binary, *argv], stdout=log, stderr=subprocess.STDOUT, env=env) as server:
             initial = wait_ready(server, url)
             (directory / "health-start.json").write_text(json.dumps(initial, indent=2))
+            wired = int(subprocess.check_output(["sysctl", "-n", "iogpu.wired_limit_mb"], text=True))
+            if wired != profile["wired_limit_mb"]:
+                raise RuntimeError(f"unexpected wired limit {wired} MB after readiness")
             if width == "max":
                 width = initial["max_admitted_lanes"]
             target = math.ceil(profile["cards_per_lane"] * width)
