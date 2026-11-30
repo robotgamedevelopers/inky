@@ -175,9 +175,9 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
-            "sealed_reply_continuation_matches_reprefill_bit_for_bit_on_m5",
+            "forced_reply_seal_continuation_vs_reprefill_on_m5",
             "tests/nightly.sh",
-            "engine::tests::sealed_reply_continuation_matches_reprefill_bit_for_bit_on_m5",
+            "engine::tests::forced_reply_seal_continuation_vs_reprefill_on_m5",
         ),
         (
             "src/engine/tests.rs",

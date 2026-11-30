@@ -1376,7 +1376,6 @@ impl<'a> ServePoolCandidate<'a> {
     }
 
     /// See `ServeBlockCache::set_seal_reply`.
-    #[cfg(test)]
     pub fn set_seal_reply(&self, on: bool) {
         self.cache.borrow_mut().set_seal_reply(on);
     }

@@ -3803,6 +3803,68 @@ fn check_logit_tolerance_row(
     Ok((kl, worst_abs))
 }
 
+/// One agent card's two turns through serve's cache (`ServePoolCandidate`) with reply sealing as serve sets it for
+/// the mode: turn 1 prefills `prompt` and decodes a reply to position `reply_end`; turn 2's prompt is turn 1's
+/// prompt, that reply and `user`, matched against the cache and prefilled from where the match left off, then
+/// decoded `ndec` steps. Greedy where `forced` is `None` (the `--exact` reference); otherwise the reply and the
+/// continuation are teacher-forced to `forced = (reply, continuation)` so the default run's rows line up with the
+/// reference. Returns turn 2's start, the reply, the continuation and the logits row before each continuation step.
+fn reply_reuse_card(
+    eng: &Engine,
+    exact: bool,
+    prompt: &[u32],
+    reply_end: usize,
+    user: &[u32],
+    ndec: usize,
+    forced: Option<(&[u32], &[u32])>,
+) -> (usize, Vec<u32>, Vec<u32>, Vec<Vec<f32>>) {
+    use poolgate::{ServePoolCandidate, StepPath};
+    use serve::block_cache::effective_pf_target;
+    let argmax = |l: &[f32]| {
+        l.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32
+    };
+    let cap = reply_end + user.len() + ndec + 2;
+    let pool = ServePoolCandidate::new(eng, 2, cap.next_multiple_of(blocks::BLOCK), false);
+    pool.set_seal_reply(serve::reply_kv_sealed(exact, false));
+    let prefill = |lane, mut p: usize, end: usize| {
+        while p < end {
+            let next = effective_pf_target(p, end).min(p + eng.chunk);
+            pool.prefill(&[(lane, p, next - p)]);
+            p = next;
+        }
+    };
+    let (a, at) = pool.new_lane_matched(prompt, cap);
+    assert_eq!(at, 0, "turn 1 runs on an empty cache");
+    prefill(a, 0, prompt.len());
+    let mut reply = Vec::new();
+    let mut next = argmax(&pool.logits(0));
+    for pos in prompt.len()..reply_end {
+        let tok = forced.map_or(next, |(r, _)| r[pos - prompt.len()]);
+        pool.set_token(a, pos, tok);
+        reply.push(tok);
+        pool.decode(&[(a, pos)]);
+        next = argmax(&pool.logits(0));
+    }
+    pool.end_lane(a);
+    let mut turn2 = prompt.to_vec();
+    turn2.extend_from_slice(&reply);
+    turn2.extend_from_slice(user);
+    let (b, start) = pool.new_lane_matched(&turn2, cap);
+    prefill(b, start, turn2.len());
+    let (mut cont, mut rows) = (Vec::new(), Vec::new());
+    for (i, pos) in (turn2.len()..turn2.len() + ndec).enumerate() {
+        let logits = pool.logits(0);
+        let tok = forced.map_or_else(|| argmax(&logits), |(_, c)| c[i]);
+        rows.push(logits);
+        cont.push(tok);
+        pool.set_token(b, pos, tok);
+        pool.decode(&[(b, pos)]);
+    }
+    pool.end_lane(b);
+    pool.shutdown();
+    (start, reply, cont, rows)
+}
+
 /// Default-mode (`--kv4 --sparse-topk 128`, tensor-core prefill) tolerance, memory-safety, and sabotage gate:
 /// The default mode makes NO bit-determinism promise; instead it guarantees finite logits, verified GPU command
 /// completion, zero stray writes into poisoned/saved `ServeBlockCache` pool slots, cross-lane isolation, and tight
@@ -3811,6 +3873,10 @@ fn check_logit_tolerance_row(
 /// Negative controls:
 /// - `INK_DEFAULTGATE_SABOTAGE=1` swaps two decode lanes (`DEFAULTGATE LANE ISOLATION FAILED`, exit 1).
 /// - `INK_DEFAULTGATE_STRIDE_SABOTAGE=1` shifts a prompt stride by 1 token (`DEFAULTGATE TOLERANCE FAILED`, exit 1).
+///
+/// Reused reply (`reply_reuse_card`): an agent's second turn that starts past its first reply, on the reply's
+/// decode-written K/V (the default mode seals it), must stay inside the same bounds against `--exact`, whose second
+/// turn re-prefills the reply (`--exact` never seals it, and must not start past its first prompt).
 fn defaultgate(o: &Opts) {
     use engine::Span;
     use std::sync::atomic::Ordering;
@@ -3846,6 +3912,8 @@ fn defaultgate(o: &Opts) {
     ];
     let iso_seq0 = &long_toks[..260];
     let iso_seq1 = &long_toks[64..324];
+    // Reused-reply card: a 300-token prompt, a reply decoded to 499 (sealed blocks through 448), a 40-token turn.
+    let (rr_prompt, rr_reply_end, rr_user, rr_ndec) = (&long_toks[..300], 499usize, &long_toks[1000..1040], 8usize);
 
     // Save process-wide flags and restore before returning.
     let saved = (
@@ -3873,6 +3941,7 @@ fn defaultgate(o: &Opts) {
     engine::SPARSE_TOPK.store(0, Ordering::Relaxed);
     let softcap_c;
     let mut exact_rows: Vec<(String, Vec<f32>)> = Vec::new();
+    let exact_reply;
     {
         let eng_ex = Engine::load(&o.model, o.ctx);
         assert!(
@@ -3912,6 +3981,7 @@ fn defaultgate(o: &Opts) {
                 exact_rows.push((format!("{name}:dec{step}"), eng_ex.span_logits(0).to_vec()));
             }
         }
+        exact_reply = reply_reuse_card(&eng_ex, true, rr_prompt, rr_reply_end, rr_user, rr_ndec, None);
     }
 
     // Phase 2: Load the user-facing default engine (`--kv4 --sparse-topk 128 --sparse-anchors 16`, TC prefill).
@@ -4188,6 +4258,41 @@ fn defaultgate(o: &Opts) {
         max_ex_abs = max_ex_abs.max(prompt_worst_abs);
         println!(
             "  {name} default vs --exact ({ndec} decode steps): worst_kl={prompt_worst_kl:.5} worst_abs={prompt_worst_abs:.4}"
+        );
+    }
+
+    // Reused reply: the default mode's turn 2 starts on turn 1's sealed, decode-written reply blocks; `--exact`'s
+    // re-prefills the reply. Teacher-forced to the `--exact` tokens, every continuation row stays in bounds.
+    {
+        let (ex_start, ex_reply, ex_cont, ex_rows) = &exact_reply;
+        if *ex_start > rr_prompt.len() {
+            bad.push(format!("--exact turn 2 started at {ex_start}, past its first prompt ({}): it reused decode-written K/V", rr_prompt.len()));
+        }
+        let (def_start, _, _, def_rows) =
+            reply_reuse_card(&eng_def, false, rr_prompt, rr_reply_end, rr_user, rr_ndec, Some((ex_reply, ex_cont)));
+        if def_start <= rr_prompt.len() {
+            bad.push(format!("default turn 2 started at {def_start}, not past its first prompt ({}): reply K/V was not reused", rr_prompt.len()));
+        }
+        let mut worst_kl = 0.0f64;
+        let mut worst_abs = 0.0f32;
+        for (step, (ex, def)) in ex_rows.iter().zip(&def_rows).enumerate() {
+            match check_logit_tolerance_row(ex, def, softcap_c, DEFAULT_VS_EXACT_MAX_KL, DEFAULT_VS_EXACT_MAX_ABS) {
+                Ok((kl, abs)) => {
+                    sum_ex_kl += kl;
+                    n_ex_rows += 1;
+                    worst_kl = worst_kl.max(kl);
+                    worst_abs = worst_abs.max(abs);
+                }
+                Err(err) => {
+                    tol_failed = true;
+                    bad.push(format!("reused reply:cont{step} vs --exact failed: {err}"));
+                }
+            }
+        }
+        max_ex_kl = max_ex_kl.max(worst_kl);
+        max_ex_abs = max_ex_abs.max(worst_abs);
+        println!(
+            "  reused reply (turn 2 at {def_start} vs --exact {ex_start}, {rr_ndec} steps): worst_kl={worst_kl:.5} worst_abs={worst_abs:.4}"
         );
     }
 

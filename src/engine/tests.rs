@@ -6439,14 +6439,17 @@ fn tc_attn_cross_kernel_0ulp_m5() {
     }
 }
 
-/// Functional test (GPU and the real model), t-later-seal-reply-kv: a continuation turn that
-/// starts at a sealed reply head must give the logits (bit for bit) and greedy tokens of the
-/// re-prefill path, where the reply is prefilled again from the prompt checkpoint. Where
-/// `decode_kv_matches_prefill` is false (the M3 non-tensor path) serve keeps sealing off; the
-/// test then reports whether the forced-on path would have changed the answer.
+/// Functional test (GPU and the real model) of the sealing machinery, with sealing forced on
+/// and off in whatever mode the process loads: a continuation turn that starts at a sealed
+/// reply head against the re-prefill path, where the reply is prefilled again from the prompt
+/// checkpoint. Where decode writes prefill's bits (`decode_kv_matches_prefill`, true under
+/// `--exact`) the two must agree bit for bit, which proves the head's blocks and state are the
+/// right ones; elsewhere (the default mode) it reports the difference, and `inky defaultgate`
+/// holds the reused reply to its bounds against `--exact`. Serve itself never seals under
+/// `--exact` (`reply_kv_sealed`).
 #[test]
 #[ignore = "requires local Inkling-2-Mini GGUF on M5"]
-fn sealed_reply_continuation_matches_reprefill_bit_for_bit_on_m5() {
+fn forced_reply_seal_continuation_vs_reprefill_on_m5() {
     use crate::poolgate::{ServePoolCandidate, StepPath};
     use crate::serve::block_cache::effective_pf_target;
 
@@ -6510,9 +6513,9 @@ fn sealed_reply_continuation_matches_reprefill_bit_for_bit_on_m5() {
     let first_diff = bits_sealed.iter().zip(&bits_reprefill).position(|(a, b)| a != b);
     let same_tokens = out_sealed == out_reprefill;
     println!(
-        "sealed reply: start {at_sealed} vs {at_reprefill}; {} of 32 steps differ first at {first_diff:?}; tokens equal: {same_tokens}; gate {}",
+        "sealed reply: start {at_sealed} vs {at_reprefill}; {} of 32 steps differ first at {first_diff:?}; tokens equal: {same_tokens}; decode writes prefill's bits: {}",
         bits_sealed.iter().zip(&bits_reprefill).filter(|(a, b)| a != b).count(),
-        if eng.decode_kv_matches_prefill() { "on" } else { "off" },
+        eng.decode_kv_matches_prefill(),
     );
     if eng.decode_kv_matches_prefill() {
         assert_eq!(first_diff, None, "sealed reply blocks changed the continuation's logits");
@@ -6520,38 +6523,3 @@ fn sealed_reply_continuation_matches_reprefill_bit_for_bit_on_m5() {
     }
 }
 
-/// Findings from Emma Gemini's cold review (1): every knob that moves execution off the path
-/// `inky crosspath` covers in CI turns reply sealing off.
-#[test]
-fn every_arith_knob_off_the_crosspath_set_turns_reply_sealing_off() {
-    use crate::engine::{arith_env_override, ArithKnobs, ARITH_ENV};
-    let base = ArithKnobs::CROSSPATH;
-    assert!(base.matches_crosspath());
-    let flips: [(&str, fn(&mut ArithKnobs)); 11] = [
-        ("use_mpp", |k| k.use_mpp = false),
-        ("tensor", |k| k.tensor = false),
-        ("hgemm (INK_NO_HGEMM)", |k| k.hgemm = false),
-        ("sep_comb (INK_FUSE_COMB)", |k| k.sep_comb = false),
-        ("sep_topk (INK_SEP_TOPK)", |k| k.sep_topk = true),
-        ("tail (INK_NO_TAIL)", |k| k.tail = false),
-        ("kv8", |k| k.kv8 = true),
-        ("pruned (--full-attn-budget)", |k| k.pruned = true),
-        ("no_grp_dec (INK_NO_GRP_DEC)", |k| k.no_grp_dec = true),
-        ("no_grp_moe (INK_NO_GRP_MOE)", |k| k.no_grp_moe = true),
-        ("env_override", |k| k.env_override = true),
-    ];
-    let still_on: Vec<&str> = flips
-        .iter()
-        .filter(|(_, flip)| {
-            let mut k = base;
-            flip(&mut k);
-            k.matches_crosspath()
-        })
-        .map(|(name, _)| *name)
-        .collect();
-    assert!(still_on.is_empty(), "sealing stays on with {still_on:?}");
-    assert!(!arith_env_override(|_| false));
-    for name in ARITH_ENV {
-        assert!(arith_env_override(|n| n == name), "{name} must count as an override");
-    }
-}

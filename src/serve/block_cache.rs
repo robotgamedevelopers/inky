@@ -5182,11 +5182,11 @@ mod tests {
     }
 
     /// Turn 1 prefills a 100-token prompt and decodes a 120-token reply; turn 2's prompt repeats
-    /// both and adds a user message. With the gate on it starts at the reply's deepest block
-    /// boundary (192), carrying the state of that step; the superseded head at 128 is gone.
-    /// With the gate off it starts at the prompt checkpoint (64), as before.
+    /// both and adds a user message. Sealing on (the default mode) it starts at the reply's
+    /// deepest block boundary (192), carrying the state of that step; the superseded head at 128
+    /// is gone. Sealing off (`--exact`) it starts at the prompt checkpoint (64), as before.
     #[test]
-    fn continuation_turn_starts_at_sealed_reply_head_only_when_gated_on() {
+    fn continuation_turn_starts_at_sealed_reply_head_only_when_sealing() {
         fn turn(seal: bool) -> (usize, Vec<u8>, usize) {
             let mut pools = BlockPools::with_capacities(64, 64, 2).unwrap();
             let mut cache = ServeBlockCache::new();
@@ -5221,7 +5221,7 @@ mod tests {
             (at, cs, starts)
         }
         assert_eq!(turn(true), (192, fake_cs(3), 2), "prompt start at 64 and one reply head at 192");
-        assert_eq!(turn(false), (64, fake_cs(1), 1), "gate off: decode blocks stay private");
+        assert_eq!(turn(false), (64, fake_cs(1), 1), "sealing off: decode blocks stay private");
     }
 
     /// Findings from Emma Gemini's cold review (3): a LoopCD lane whose prompt ends on a block

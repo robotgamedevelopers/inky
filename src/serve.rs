@@ -4324,7 +4324,7 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
 /// `--exact`. `--exact` never does, so every token a request reuses was written by prefill
 /// exactly as a fresh prefill would write it (`ExactNeverReusesDecodeKv`). DSpark verify spans
 /// keep their own rollback bookkeeping (`finish_verify_span`) and never seal.
-fn reply_kv_sealed(exact: bool, dspark: bool) -> bool {
+pub(crate) fn reply_kv_sealed(exact: bool, dspark: bool) -> bool {
     !exact && !dspark
 }
 
@@ -9308,6 +9308,79 @@ mod tests {
         assert_eq!(cx.admission.queued(), 0, "timed-out waiters must leave queue clean");
         assert_eq!(cx.admission.inflight(), 1, "only the held lane remains inflight");
         assert!(jrx.try_recv().is_err(), "timed-out requests must never reach the scheduler");
+    }
+
+    #[test]
+    fn reply_kv_is_sealed_in_the_default_mode_only() {
+        assert!(reply_kv_sealed(false, false), "the default mode seals reply K/V");
+        assert!(!reply_kv_sealed(true, false), "--exact never seals reply K/V");
+        assert!(!reply_kv_sealed(true, true));
+        assert!(!reply_kv_sealed(false, true), "DSpark verify spans never seal");
+    }
+
+    /// A three-turn card through the cache as serve configures it. Each turn's prompt is the
+    /// previous prompt, the reply decoded for it, and a new user message. `--exact` never
+    /// reuses a decode-written block: every turn starts at or below its prompt's own
+    /// prefill-written blocks, and only prefill seals. The default mode starts each later turn
+    /// past the previous reply.
+    #[test]
+    fn exact_mode_never_seals_or_reuses_reply_kv_across_a_multi_turn_card() {
+        use crate::blocks::{BlockPools, BlockTable};
+        // (start of each later turn, the prefill-written prefix it could have reused, blocks sealed)
+        fn card(exact: bool) -> (Vec<usize>, Vec<usize>, u64) {
+            let mut pools = BlockPools::with_capacities(96, 96, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            assert_eq!(configure_reply_kv(&mut cache, exact, false), !exact);
+            let mut tbl = BlockTable::new(96).unwrap();
+            let mut st = LaneBlockState::default();
+            let mut prompt: Vec<u32> = (0..100u32).map(|i| i * 7 + 1).collect();
+            let (mut starts, mut prefilled) = (Vec::new(), Vec::new());
+            // positions written by prefill in some earlier turn, as a prefix of the current history
+            let mut prefill_prefix = 0usize;
+            for turn in 0..3u32 {
+                let start = match cache.match_and_bind(&mut pools, &mut tbl, &mut st, &prompt) {
+                    Some((at, _)) => at,
+                    None => 0,
+                };
+                if turn > 0 {
+                    starts.push(start);
+                    prefilled.push(prefill_prefix);
+                }
+                st.prompt_len = prompt.len();
+                let mut p = start;
+                while p < prompt.len() {
+                    let next = effective_pf_target(p, prompt.len());
+                    cache.ensure_span_blocks(&mut pools, &mut tbl, p, next - p).unwrap();
+                    cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, p, next - p, || vec![1]);
+                    p = next;
+                }
+                // what this turn wrote by prefill ends at its prompt end; anything after is decode
+                prefill_prefix = prompt.len();
+                let mut fed = prompt.clone();
+                for d in 0..90u32 {
+                    let pos = fed.len();
+                    fed.push(40000 + turn * 1000 + d);
+                    cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+                    cache.finish_decode_span(&mut pools, &mut tbl, &mut st, &fed, pos, || vec![2]);
+                }
+                cache.release_lane(&mut pools, &mut tbl, &mut st);
+                prompt = fed;
+                prompt.extend((0..30u32).map(|i| 60000 + turn * 100 + i));
+            }
+            let sealed = cache.stats().blocks_sealed;
+            cache.shutdown(&mut pools);
+            (starts, prefilled, sealed)
+        }
+
+        let (starts, prefilled, sealed) = card(true);
+        for (turn, (&at, &pf)) in starts.iter().zip(&prefilled).enumerate() {
+            assert!(at <= pf, "--exact turn {} started at {at}, past its prefill-written prefix {pf}", turn + 1);
+        }
+        let (dstarts, dprefilled, dsealed) = card(false);
+        for (turn, (&at, &pf)) in dstarts.iter().zip(&dprefilled).enumerate() {
+            assert!(at > pf, "default turn {} started at {at}, not past the previous reply's start {pf}", turn + 1);
+        }
+        assert!(dsealed > sealed, "the default mode seals reply blocks ({dsealed}) that --exact does not ({sealed})");
     }
 
     #[test]

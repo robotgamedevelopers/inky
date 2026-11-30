@@ -41,14 +41,16 @@ witness to fail on its exact named invariant, action property, or temporal prope
   `"memory"`, `"disk"`, and `"both"` (`"none"` when absent or dropped). `PrivIds`
   hold a lane's private unsealed tail (`<<"priv", lane, kind, idx>>`) in `"memory"`,
   zeroed past `length`, invisible to prefix matching, with reference count 1.
-  Matching Decision 4 of `docs/DESIGN.md`, by default **only prefill steps** (`pos <= PromptEnd(target)`)
-  seal full blocks into `TreeIds` or keep start points (`NoDecodeBlocksSealed`);
-  decode-written blocks stay private and unsealed until the lane finishes or cancels.
-  With `DecodeExact = TRUE` (`CacheSchedulerSealReply`, `CacheSchedulerSealReplyMaxPos8`;
-  `Engine::decode_kv_matches_prefill` in code) decode steps seal and keep start points up to
+  Matching Decision 4 of `docs/DESIGN.md`, under `Exact` (the default constant, `--exact`)
+  **only prefill steps** (`pos <= PromptEnd(target)`) seal full blocks into `TreeIds` or keep
+  start points (`ExactNeverReusesDecodeKv`, alias `NoDecodeBlocksSealed`); decode-written
+  blocks stay private and unsealed until the lane finishes or cancels. With `Exact = FALSE`
+  (the default mode: `CacheSchedulerSealReply`, `CacheSchedulerSealReplyMaxPos8`;
+  `reply_kv_sealed` in src/serve.rs) decode steps seal and keep start points up to
   `SealCeiling(t) = t`, while lookup stays inside the prompt (`MatchCeiling(t) = PromptEnd(t)`),
   so a longer request of the same prefix (the next turn) reuses the earlier reply.
-  `DecodeBlockSealed` (`seal_decode` with `DecodeExact = FALSE`) is the reversed witness.
+  `ExactReusesDecodeKv` and `DecodeBlockSealed` (`seal_decode` under `Exact`) are the reversed
+  witnesses.
 - **Start points and recurrent state tiers (`startPoints[prefix, boundary]`)**:
   created when a prefill step crosses or ends on a block boundary, retaining sealed
   `Full(boundary)`, sealed `History(boundary)`, and a recurrent state marker with its
@@ -207,3 +209,18 @@ hash above (the tag is a rolling build). Wall times are noisy: other builds shar
 | `CacheSchedulerSealReply` | `CacheScheduler` bounds, `DecodeExact = TRUE` | 872,385 | 150,416 | 130.5 | PASS |
 | `CacheSchedulerSealReplyMaxPos8` | `CacheSchedulerMaxPos8` bounds, `DecodeExact = TRUE` | 25,149 | 8,429 | 9.5 | PASS |
 | `DecodeBlockSealed` | `Bug="seal_decode"`, `DecodeExact = FALSE` | 733 | 263 | 0.7 | `NoDecodeBlocksSealed` violated |
+
+## Default-mode reply receipts (2026-11-29, Apple M3 Ultra, not the bench)
+
+`DecodeExact` became the mode: `Exact` (default TRUE, `--exact`) and `SealReply == ~Exact`.
+The default mode seals reply K/V; `--exact` never does (`ExactNeverReusesDecodeKv`).
+`tla2tools-v1.8.0` (SHA-256 `df7cef5d…`), 4 workers, `-Xmx3g`; the graphs are the seal-reply
+runs above with the constant renamed, and reproduce their counts exactly.
+
+| Run | Key bounds / witness `Bug` | Generated | Distinct | Wall seconds | Result |
+| --- | --- | ---: | ---: | ---: | --- |
+| `CacheScheduler` | unchanged, `Exact = TRUE` | 20,763 | 5,695 | 3.0 | PASS |
+| `CacheSchedulerSealReply` | `CacheScheduler` bounds, `Exact = FALSE` | 872,385 | 150,416 | 71.1 | PASS |
+| `CacheSchedulerSealReplyMaxPos8` | `CacheSchedulerMaxPos8` bounds, `Exact = FALSE` | 25,149 | 8,429 | 5.7 | PASS |
+| `ExactReusesDecodeKv` | `Bug="seal_decode"`, `Exact = TRUE` | 633 | 233 | <1 | `ExactNeverReusesDecodeKv` violated |
+| `DecodeBlockSealed` | `Bug="seal_decode"`, `Exact = TRUE` | 671 | 243 | <1 | `NoDecodeBlocksSealed` violated |

@@ -73,9 +73,11 @@ ASSUME
 \* `CancelInRestore.cfg`, and `TraceCheck.cfg` to model async disk restore I/O
 \* and cancellation during restore (`U88`).
 AsyncRestore == FALSE
-\* Default false (today's graphs unchanged); `DecodeExact = TRUE` in
-\* `CacheSchedulerSealReply.cfg` seals decode-written reply blocks (t-later-seal-reply-kv).
-DecodeExact == FALSE
+\* The serving mode. Default TRUE (`--exact`: reply K/V private; today's graphs unchanged).
+\* `Exact = FALSE` in `CacheSchedulerSealReply*.cfg` is the default mode, which seals
+\* decode-written reply blocks (`reply_kv_sealed` in src/serve.rs).
+Exact == TRUE
+SealReply == ~Exact
 
 \* Live serving step policy (`ServeStepPlanner` in `src/scheduler.rs`, replayed frame by frame in
 \* `ServeStepTrace.tla`): every step is all decode or all prefill. While both classes are runnable,
@@ -256,15 +258,16 @@ WindowPruned(l)     == \A i \in BlkIdx : laneWin[l][i] # NoBlock => i \in Histor
 \* Positions below PromptEnd(t) are prompt prefill (spans up to MaxSpan);
 \* positions at or above PromptEnd(t) are token-by-token decode (1-token spans).
 \* Decision 4: decode-written blocks are sealed into TreeIds and kept as start points only
-\* when `DecodeExact`, i.e. decode writes the same K/V and convolution bits as prefill
-\* (`inky crosspath`; `Engine::decode_kv_matches_prefill` in src/engine.rs). A request
+\* in the default mode (`SealReply`, i.e. `~Exact`): it makes no determinism guarantee, and a
+\* continuation over decode-written K/V stays inside `inky defaultgate`'s bounds against
+\* `--exact`. `--exact` never seals them (`ExactNeverReusesDecodeKv`). A request
 \* still matches only inside its own prompt (`MatchCeiling`): a continuation turn whose
 \* prompt holds an earlier turn's reply reuses that reply's sealed blocks.
-\* `Bug = "seal_decode"` seals decode blocks while `DecodeExact` is FALSE: the serving
-\* gate left off on a machine whose decode arithmetic differs (measured on M3 Ultra).
+\* `Bug = "seal_decode"` seals decode blocks under `Exact`: the gate keyed to anything but
+\* the mode (the old `decode_kv_matches_prefill` gate was TRUE only under `--exact`).
 PromptEnd(t)    == IF t > BlockSize THEN t - BlockSize ELSE 0
 MatchCeiling(t) == PromptEnd(t)
-SealCeiling(t)  == IF DecodeExact \/ Bug = "seal_decode" THEN t ELSE PromptEnd(t)
+SealCeiling(t)  == IF SealReply \/ Bug = "seal_decode" THEN t ELSE PromptEnd(t)
 IsPrefilling(l) == laneState[l] = "Ready" /\ lanePos[l] < PromptEnd(laneTarget[l])
 IsDecoding(l)   == laneState[l] = "Ready" /\ lanePos[l] >= PromptEnd(laneTarget[l]) /\ lanePos[l] < laneTarget[l]
 
@@ -1233,7 +1236,7 @@ MaxPrefillBoundary ==
     LET maxR == CHOOSE r \in RequestLengths : \A q \in RequestLengths : r >= q
     IN PromptEnd(maxR)
 
-\* Decision 4 (`docs/DESIGN.md`): unless `DecodeExact`, decode-written blocks (`>= PromptEnd`)
+\* Decision 4 (`docs/DESIGN.md`): under `Exact`, decode-written blocks (`>= PromptEnd`)
 \* are never sealed into shared `TreeIds` and never kept as start points.
 NoDecodeBlocksSealedExact ==
     /\ \A l \in Lanes :
@@ -1246,7 +1249,10 @@ NoDecodeBlocksSealedExact ==
         startPoints[pk].kept => pk[2] <= MaxPrefillBoundary
     /\ \A b \in TreeIds :
         Present(b) => (b[4] + 1) * BlockSize <= MaxPrefillBoundary
-NoDecodeBlocksSealed == DecodeExact \/ NoDecodeBlocksSealedExact
+\* `--exact` never reuses decode-written K/V: nothing at or past a prompt end is in the tree, a
+\* kept start point or a sealed lane block, so every match reuses prefill-written blocks only.
+ExactNeverReusesDecodeKv == Exact => NoDecodeBlocksSealedExact
+NoDecodeBlocksSealed == ExactNeverReusesDecodeKv
 
 SealedNeverWritten ==
     \A b \in BlockIds :
