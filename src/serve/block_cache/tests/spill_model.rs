@@ -5,6 +5,102 @@ use crate::prefix::PrefixMatch;
 use crate::tokenizer::Tokenizer;
 use objc2_metal::MTLCommandBuffer;
 
+fn check_kv4_split_attn_row_parity(pf_row: &[u8; 66], dec_row: &[u8; 66]) -> Result<(f32, f32, f64), String> {
+    let pf_sc_bits = u16::from_le_bytes([pf_row[64], pf_row[65]]);
+    let dec_sc_bits = u16::from_le_bytes([dec_row[64], dec_row[65]]);
+    let pf_sc_raw = crate::blocks::f16_bits_to_f32(pf_sc_bits);
+    let dec_sc_raw = crate::blocks::f16_bits_to_f32(dec_sc_bits);
+    if !pf_sc_raw.is_finite() || !dec_sc_raw.is_finite() || pf_sc_raw < 0.0 || dec_sc_raw < 0.0 {
+        return Err(format!(
+            "invalid raw KV4 scale: pf={pf_sc_raw} (0x{pf_sc_bits:04x}) dec={dec_sc_raw} (0x{dec_sc_bits:04x})"
+        ));
+    }
+    let (pf_v, _) = crate::blocks::kv4_unpack_row_cpu(pf_row);
+    let (dec_v, _) = crate::blocks::kv4_unpack_row_cpu(dec_row);
+    let denom_sc = pf_sc_raw.max(dec_sc_raw).max(1e-6);
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    let mut max_rel_diff = 0.0f32;
+    for i in 0..crate::engine::HD {
+        let a = pf_v[i];
+        let b = dec_v[i];
+        dot += (a as f64) * (b as f64);
+        na += (a as f64) * (a as f64);
+        nb += (b as f64) * (b as f64);
+        max_rel_diff = max_rel_diff.max((a - b).abs() / denom_sc);
+    }
+    if (na == 0.0) != (nb == 0.0) {
+        return Err(format!("KV4 zero/nonzero mismatch: na={na} nb={nb}"));
+    }
+    let scale_rel_drift = (pf_sc_raw - dec_sc_raw).abs() / denom_sc;
+    if scale_rel_drift > 0.02 {
+        return Err(format!(
+            "KV4 raw scale drift {scale_rel_drift:.6e} > 0.02: pf_sc={pf_sc_raw} dec_sc={dec_sc_raw}"
+        ));
+    }
+    let cos = if na > 0.0 && nb > 0.0 { dot / (na.sqrt() * nb.sqrt()) } else { 1.0 };
+    if !(cos >= 0.999 && max_rel_diff <= 0.60) {
+        return Err(format!(
+            "KV4 row tolerance exceeded: cos={cos:.6} max_rel_diff={max_rel_diff:.4} pf_sc={pf_sc_raw} dec_sc={dec_sc_raw}"
+        ));
+    }
+    Ok((scale_rel_drift, max_rel_diff, cos))
+}
+
+#[test]
+fn kv4_split_attn_row_parity_reversed_witnesses() {
+    let make_row = |nibbles: u8, sc_bits: u16| -> [u8; 66] {
+        let mut r = [nibbles; 66];
+        let [lo, hi] = sc_bits.to_le_bytes();
+        r[64] = lo;
+        r[65] = hi;
+        r
+    };
+    let mut valid = make_row(0x95, 0x3c00); // scale = 1.0
+    for (idx, slot) in valid[..64].iter_mut().enumerate() {
+        let lo = (idx as u8) & 0x0f;
+        let hi = ((idx as u8).wrapping_mul(3).wrapping_add(1)) & 0x0f;
+        *slot = lo | (hi << 4);
+    }
+    let (sd, mrd, cos) = check_kv4_split_attn_row_parity(&valid, &valid).expect("identical valid pair must pass");
+    assert_eq!(sd, 0.0);
+    assert_eq!(mrd, 0.0);
+    assert!((cos - 1.0).abs() < 1e-12);
+
+    // Nonfinite scales (NaN 0x7e00, +Inf 0x7c00, -Inf 0xfc00) and negative finite scale (0xbc00) must fail
+    // whether present on pf_row, dec_row, or both simultaneously.
+    for bad_bits in [0x7e00u16, 0x7c00, 0xfc00, 0xbc00] {
+        let bad = make_row(0x95, bad_bits);
+        for (a, b) in [(&bad, &valid), (&valid, &bad), (&bad, &bad)] {
+            let err = check_kv4_split_attn_row_parity(a, b).expect_err("bad scale must fail");
+            assert!(err.contains("invalid raw KV4 scale"), "unexpected error for 0x{bad_bits:04x}: {err}");
+        }
+    }
+
+    // Zero row against nonzero row must fail in both directions.
+    let zero = make_row(0x88, 0x0000);
+    for (a, b) in [(&zero, &valid), (&valid, &zero)] {
+        let err = check_kv4_split_attn_row_parity(a, b).expect_err("zero vs nonzero row must fail");
+        assert!(err.contains("KV4 zero/nonzero mismatch"), "unexpected error: {err}");
+    }
+    assert!(check_kv4_split_attn_row_parity(&zero, &zero).is_ok(), "matching zero rows must pass");
+
+    // Scale drift > 2% with identical nibbles (cos == 1.0) must fail.
+    let mut drifted_sc = valid;
+    let [lo, hi] = 0x3ca0u16.to_le_bytes(); // ~1.15625 vs 1.0
+    drifted_sc[64] = lo;
+    drifted_sc[65] = hi;
+    let err = check_kv4_split_attn_row_parity(&valid, &drifted_sc).expect_err("scale drift > 0.02 must fail");
+    assert!(err.contains("KV4 raw scale drift"), "unexpected error: {err}");
+
+    // Inverted nibbles with identical scale must fail cosine / max_rel_diff check.
+    let inverted = make_row(0x0f, 0x3c00);
+    let opposite = make_row(0xf0, 0x3c00);
+    let err = check_kv4_split_attn_row_parity(&inverted, &opposite).expect_err("opposite nibbles must fail");
+    assert!(err.contains("KV4 row tolerance exceeded"), "unexpected error: {err}");
+}
+
 // Run a serving lane through the actual paged prefill kernels. Fixed-size chunks give
 // the cold comparison the same floating-point reduction order at every shared position.
 fn prefill(eng: &Engine, cache: &mut ServeBlockCache, tokens: &[u32]) -> (usize, Vec<u32>) {
@@ -502,6 +598,9 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             let dec_win_slot = lane_dec0.block_table().borrow().get(BlockKind::Window, BlockIndex::new(0)).unwrap().unwrap().slot();
             let dec_full_slot = lane_dec0.block_table().borrow().get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap().slot();
 
+            let mut obs_max_scale_drift = 0.0f32;
+            let mut obs_max_rel_diff = 0.0f32;
+            let mut obs_min_cos = 1.0f64;
             {
                 let pools = eng4.block_pool().borrow();
                 for (kind, n_passes, pf_s, dec_s) in [
@@ -527,53 +626,24 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                                     // In default mode (split_attn == true), tensor-core prefill attention vs simdgroup
                                     // decode attention can shift downstream residuals by ~1 ULP; assert tight dequantized
                                     // row agreement rather than bit-equality.
-                                    let pf_sc_bits = u16::from_le_bytes([pf_row[64], pf_row[65]]);
-                                    let dec_sc_bits = u16::from_le_bytes([dec_row[64], dec_row[65]]);
-                                    let pf_sc_raw = crate::blocks::f16_bits_to_f32(pf_sc_bits);
-                                    let dec_sc_raw = crate::blocks::f16_bits_to_f32(dec_sc_bits);
-                                    assert!(
-                                        pf_sc_raw.is_finite()
-                                            && dec_sc_raw.is_finite()
-                                            && pf_sc_raw >= 0.0
-                                            && dec_sc_raw >= 0.0,
-                                        "invalid raw KV4 scale at {kind:?} pass={p} plane={plane:?} g={g}: pf={pf_sc_raw} (0x{pf_sc_bits:04x}) dec={dec_sc_raw} (0x{dec_sc_bits:04x})"
-                                    );
-                                    let denom_sc = pf_sc_raw.max(dec_sc_raw).max(1e-6);
-                                    assert!(
-                                        (pf_sc_raw - dec_sc_raw).abs() / denom_sc <= 0.02,
-                                        "KV4 raw scale drift at {kind:?} pass={p} plane={plane:?} g={g}: pf_sc={pf_sc_raw} dec_sc={dec_sc_raw}"
-                                    );
-                                    let (pf_v, _) = crate::blocks::kv4_unpack_row_cpu(pf_row);
-                                    let (dec_v, _) = crate::blocks::kv4_unpack_row_cpu(dec_row);
-                                    let mut dot = 0.0f64;
-                                    let mut na = 0.0f64;
-                                    let mut nb = 0.0f64;
-                                    let mut max_rel_diff = 0.0f32;
-                                    for i in 0..crate::engine::HD {
-                                        let a = pf_v[i];
-                                        let b = dec_v[i];
-                                        dot += (a as f64) * (b as f64);
-                                        na += (a as f64) * (a as f64);
-                                        nb += (b as f64) * (b as f64);
-                                        max_rel_diff = max_rel_diff.max((a - b).abs() / denom_sc);
-                                    }
-                                    assert_eq!(
-                                        na == 0.0,
-                                        nb == 0.0,
-                                        "KV4 zero/nonzero mismatch at {kind:?} pass={p} plane={plane:?} g={g}: na={na} nb={nb}"
-                                    );
-                                    let cos = if na > 0.0 && nb > 0.0 { dot / (na.sqrt() * nb.sqrt()) } else { 1.0 };
-                                    assert!(
-                                        cos >= 0.999 && max_rel_diff <= 0.60,
-                                        "GPU k_kvprep_b_blk vs k_kvprep_dec tolerance exceeded at {kind:?} pass={p} plane={plane:?} g={g}: cos={cos:.6} max_rel_diff={max_rel_diff:.4} pf_sc={pf_sc} dec_sc={dec_sc}"
-                                    );
+                                    let (scale_drift, max_rel_diff, cos) =
+                                        check_kv4_split_attn_row_parity(pf_row, dec_row).unwrap_or_else(|err| {
+                                            panic!(
+                                                "GPU k_kvprep_b_blk vs k_kvprep_dec mismatch at {kind:?} pass={p} plane={plane:?} g={g}: {err}"
+                                            )
+                                        });
+                                    obs_max_scale_drift = obs_max_scale_drift.max(scale_drift);
+                                    obs_max_rel_diff = obs_max_rel_diff.max(max_rel_diff);
+                                    obs_min_cos = obs_min_cos.min(cos);
                                 }
                             }
                         }
                     }
                 }
             }
-            eprintln!("[kv4-m5-gate] real-prompt pos=0 GPU prefill vs decode parity: pass=0 byte-exact, pass>=1 within split-attn tolerance");
+            eprintln!(
+                "[kv4-m5-gate] real-prompt pos=0 GPU prefill vs decode parity: pass=0 byte-exact, pass>=1 max_scale_rel_drift={obs_max_scale_drift:.6e} max_rel_diff={obs_max_rel_diff:.6e} min_cos={obs_min_cos:.8}"
+            );
             tmp_cache.release_lane(&mut eng4.block_pool().borrow_mut(), &mut lane_pf0.block_table().borrow_mut(), &mut st_pf0);
             tmp_cache.release_lane(&mut eng4.block_pool().borrow_mut(), &mut lane_dec0.block_table().borrow_mut(), &mut st_dec0);
             tmp_cache.shutdown(&mut eng4.block_pool().borrow_mut());
