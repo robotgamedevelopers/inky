@@ -1748,7 +1748,7 @@ fn oversized_prefill_marker_rotates_with_fixed_reason() {
     let marker = [b'x'; 257];
     fs::write(dir.join(SPILL_ARITH_MARKER_FILENAME), marker).unwrap();
 
-    let arith = PrefillArithMode::DeterministicSimd;
+    let arith = PrefillArithMode::MppHalfSimd;
     let (_fresh, rotation) = store.verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, arith, 123).unwrap();
     let rotation = rotation.unwrap();
     assert_eq!(rotation.old_mode_desc, "kvb=2 (fp16), invalid-prefill-arith");
@@ -1776,7 +1776,7 @@ fn rejected_prefill_marker_is_never_read_for_its_description() {
     symlink(format!("/dev/fd/{}", reader.as_raw_fd()), dir.join(SPILL_ARITH_MARKER_FILENAME)).unwrap();
 
     let (_, rotation) = store
-        .verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, PrefillArithMode::TensorCore, 123)
+        .verify_or_rotate_prefill_arith_at(KvMode::Fp16, None, PrefillArithMode::MppHalfTensorCore, 123)
         .unwrap();
     let mut remaining = Vec::new();
     reader.read_to_end(&mut remaining).unwrap();
