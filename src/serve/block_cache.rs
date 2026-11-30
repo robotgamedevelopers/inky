@@ -3308,14 +3308,17 @@ impl ServeBlockCache {
         avail
     }
 
+    fn checkpoint_slot_bytes(pools: &BlockPools, pos: usize, entries: usize) -> u64 {
+        // A partially occupied last Full block consumes a complete slot.
+        let full = pos.div_ceil(BLOCK);
+        let window = entries - full;
+        full as u64 * pools.full.stride_bytes() + window as u64 * pools.window.stride_bytes()
+    }
+
     fn eviction_rank(&self, pools: &BlockPools, sid: SealedId, st: &RetainedStart) -> EvictionRank {
         // Charge the checkpoint its logical footprint, including shared slots. The
         // pressure simulation below separately accounts for what would actually free.
-        let full = st.pos / BLOCK;
-        let window = st.entries.len() - full;
-        let bytes = st.host_bytes()
-            + full as u64 * pools.full.stride_bytes()
-            + window as u64 * pools.window.stride_bytes();
+        let bytes = st.host_bytes() + Self::checkpoint_slot_bytes(pools, st.pos, st.entries.len());
         let saved_tokens = st.reuse.saved_tokens(self.tick);
         EvictionRank {
             live: self.tree.pin_count(sid) != 0,
@@ -3328,6 +3331,15 @@ impl ServeBlockCache {
             pos: st.pos,
             sid,
         }
+    }
+
+    /// Cache-owned references may have to be released by several checkpoint evictions.
+    /// Lane, restore or other non-checkpoint ownership prevents reclaiming this slot.
+    fn slot_held_only_by_starts(&self, pools: &BlockPools, kind: BlockKind, e: BlockEntry, protected_refs: u32) -> bool {
+        let Ok(rec) = pools.of(kind).record(e.slot()) else { return false };
+        let idx = e.slot().pool_index().get() as usize;
+        let held = self.start_slot_refs[kind_idx(kind)].get(idx).copied().unwrap_or(0);
+        rec.generation() == e.generation() && rec.refs() > 0 && rec.refs() <= held.saturating_sub(protected_refs)
     }
 
     /// Upfront check + minimal ranked victim prefix selection (`U105`):
@@ -3384,15 +3396,8 @@ impl ServeBlockCache {
             let can_free_any = st.entries.iter().any(|&(kind, _, e)| {
                 let ki = kind_idx(kind);
                 let idx = e.slot().pool_index().get();
-                let Ok(rec) = pools.of(kind).record(e.slot()) else {
-                    return false;
-                };
-                if rec.generation() != e.generation() || rec.generation() == u32::MAX || rec.refs() == 0 {
-                    return false;
-                }
-                let sref = self.start_slot_refs[ki].get(idx as usize).copied().unwrap_or(0);
-                let pref = protected_slot_refs[ki].get(&idx).copied().unwrap_or(0);
-                rec.refs() <= sref.saturating_sub(pref)
+                let protected = protected_slot_refs[ki].get(&idx).copied().unwrap_or(0);
+                e.generation() < u32::MAX && self.slot_held_only_by_starts(pools, kind, e, protected)
             });
             if !can_free_any {
                 continue;
@@ -3516,7 +3521,12 @@ impl ServeBlockCache {
 
     fn first_eviction_victim(&self, pools: &BlockPools, protect: Option<SealedId>) -> Option<SealedId> {
         self.starts.iter()
-            .filter(|(&sid, _)| Some(sid) != protect)
+            .filter(|(&sid, st)| {
+                Some(sid) != protect && self.tree.pin_count(sid) == 0 && st.entries.iter().any(|&(kind, _, e)| {
+                    // A stale binding cannot be reused. Reclaim its host metadata too.
+                    self.slot_held_only_by_starts(pools, kind, e, 0) || !entry_is_live_sealed(pools, kind, e)
+                })
+            })
             .map(|(&sid, st)| self.eviction_rank(pools, sid, st))
             .min_by(EvictionRank::compare)
             .map(|rank| rank.sid)
@@ -3528,9 +3538,8 @@ impl ServeBlockCache {
         allow_spill: bool,
         restore: Option<&RestoreSource>,
     ) -> bool {
-        let Some(sid) = self.first_eviction_victim(pools, restore.and_then(|src| src.resident_start)) else {
-            return false;
-        };
+        let protect = restore.and_then(|src| src.resident_start);
+        let Some(&sid) = self.starts.keys().find(|&&sid| Some(sid) != protect) else { return false };
         self.evict_start_inner(pools, sid, allow_spill, restore)
     }
 
@@ -4715,6 +4724,8 @@ impl ServeBlockCache {
         state.written = 0;
         state.stitched_approx = false;
         self.stats.lanes_released += 1;
+        // Host pressure may have found only live starts. Retry after dropping the lane's last refs.
+        self.enforce_retained_host_budget(pools, None);
     }
 
     /// Evict every retained start point and cancel any in-flight restores so all pool
@@ -5086,6 +5097,14 @@ mod tests {
             .map(|&(kind, _, entry)| pools.of(kind).slot_bytes(entry.slot()).unwrap().len() as u64)
             .sum();
         assert_eq!(cache.eviction_rank(&pools, tip, head).bytes, head.host_bytes() + physical_bytes);
+
+        // Production publishes aligned checkpoints today. Model a 100-token
+        // checkpoint with physical slots for both blocks in both pools.
+        let two_of_each: u64 = KINDS.iter().map(|&kind| {
+            let (_, _, entry) = head.entries.iter().find(|e| e.0 == kind).unwrap();
+            2 * pools.of(kind).slot_bytes(entry.slot()).unwrap().len() as u64
+        }).sum();
+        assert_eq!(ServeBlockCache::checkpoint_slot_bytes(&pools, 100, 4), two_of_each);
 
         // Turn 2: extends Turn 1 by 140 tokens (8,406 total) -> must hit 8,256!
         let mut turn2 = turn1.clone();
@@ -6681,6 +6700,59 @@ mod tests {
         cache.release_lane(&mut pools, &mut tbl1, &mut st1);
         cache.release_lane(&mut pools, &mut tbl2, &mut st2);
         cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn host_trim_defers_pinned_and_externally_held_starts_until_lane_release() {
+        let mut cache = ServeBlockCache::new();
+        let mut pools = BlockPools::with_capacities(4, 4, 1).unwrap();
+        let mut tbl = BlockTable::new(4).unwrap();
+        let mut lane = LaneBlockState::default();
+        let tokens: Vec<_> = (0..=64).collect();
+        let tip = retain_test_prompt(&mut cache, &mut pools, &mut tbl, &mut lane, &tokens, 1);
+        let other: Vec<_> = (1000..=1064).collect();
+        let idle = retain_test_prompt(&mut cache, &mut pools, &mut tbl, &mut lane, &other, 2);
+        cache.match_and_bind(&mut pools, &mut tbl, &mut lane, &tokens).unwrap();
+        // A live path can outlast table refs, e.g. an older Window block gets pruned.
+        // Isolate that case while this lane still holds the EntryTree pin.
+        tbl.clear_entries(&mut pools).unwrap();
+        cache.set_max_retained_host_bytes(0);
+        cache.enforce_retained_host_budget(&mut pools, None);
+        assert!(!cache.starts.contains_key(&idle));
+        assert!(cache.starts.contains_key(&tip));
+
+        // Separately, a table may hold slots without holding the tip's tree pin.
+        let mut shared = BlockTable::new(4).unwrap();
+        for &(kind, bi, e) in &cache.starts[&tip].entries {
+            shared.fill(pools.of_mut(kind), bi, e.slot(), e.generation()).unwrap();
+        }
+        cache.release_lane(&mut pools, &mut tbl, &mut lane);
+        assert_eq!(cache.tree.pin_count(tip), 0);
+        assert!(cache.starts.contains_key(&tip), "the other table still holds every slot");
+        cache.release_lane(&mut pools, &mut shared, &mut LaneBlockState::default());
+        assert_eq!(cache.retained_host_bytes(), 0);
+        assert_eq!(cache.retained_start_count(), 0);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn host_trim_can_drop_metadata_for_terminal_generation_slots() {
+        let mut cache = ServeBlockCache::new();
+        let mut pools = BlockPools::with_capacities(1, 1, 1).unwrap();
+        for kind in KINDS {
+            pools.of_mut(kind).force_generation(Slot::new(1).unwrap(), u32::MAX - 1).unwrap();
+        }
+        let mut tbl = BlockTable::new(2).unwrap();
+        let mut lane = LaneBlockState::default();
+        let tokens: Vec<_> = (0..=64).collect();
+        let tip = retain_test_prompt(&mut cache, &mut pools, &mut tbl, &mut lane, &tokens, 1);
+        assert!(cache.starts[&tip].entries.iter().all(|(_, _, e)| e.generation() == u32::MAX));
+        assert_eq!(cache.select_eviction_victims(&pools, 0, 1, None), Err(CacheError::PoolExhausted(BlockKind::Full)));
+        cache.set_max_retained_host_bytes(0);
+        cache.enforce_retained_host_budget(&mut pools, None);
+        assert_eq!(cache.retained_host_bytes(), 0);
         assert_zero_pool_leaks(&pools);
     }
 

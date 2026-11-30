@@ -67,7 +67,8 @@ ASSUME
            "share_starves_decode",
            "unconditional_share",
            "evict_reused",
-           "no_start_grace"
+           "no_start_grace",
+           "host_trim_live"
        }
 
 \* Default false so existing atomic-restore configs keep identical state graphs;
@@ -657,21 +658,22 @@ StateMemPressure ==
 
 \* Resident-start eviction when a new checkpoint needs memory. Pins and active restore
 \* exclusions apply before ranking. Disk reclamation remains a separate transition.
+LivePrefix(pk) == \E l \in {q \in Lanes : laneState[q] \in MemHoldingStates} : lanePrefix[l] = pk[1] /\ lanePos[l] >= pk[2]
+CanFreeSlot(pk) == \E b \in startPoints[pk].full \cup startPoints[pk].win :
+    InMemory(b) /\ LaneReferrers(b) = {}
 ResidentCandidates == {pk \in ColdMemStates :
     startPoints[pk].stateTier = "memory" /\
+    (Bug = "host_trim_live" \/ (~LivePrefix(pk) /\ CanFreeSlot(pk))) /\
     ((startPoints[pk].full \cup startPoints[pk].win) \cap stepIO) = {}}
-LivePrefix(pk) == \E l \in {q \in Lanes : laneState[q] \in MemHoldingStates} : lanePrefix[l] = pk[1] /\ lanePos[l] >= pk[2]
 \* One fixed state unit, one per token, and one per referenced block (shared blocks charged in full).
 StartBytes(pk) == 1 + pk[2] + Cardinality(startPoints[pk].full) + Cardinality(startPoints[pk].win)
 SavedTokens(pk) == startPoints[pk].saved.cur + (startPoints[pk].saved.prev \div 2)
 Recent(pk) == SavedTokens(pk) > 0 \/ startPoints[pk].saved.grace > 0
 RankRecent(pk) == IF Bug = "no_start_grace" THEN SavedTokens(pk) > 0 ELSE Recent(pk)
 HigherRetention(a, b) ==
-    \/ (LivePrefix(a) /\ ~LivePrefix(b))
-    \/ (LivePrefix(a) = LivePrefix(b) /\
-        (\/ (RankRecent(a) /\ ~RankRecent(b))
-         \/ (RankRecent(a) = RankRecent(b) /\
-             SavedTokens(a) * StartBytes(b) > SavedTokens(b) * StartBytes(a))))
+    \/ (RankRecent(a) /\ ~RankRecent(b))
+    \/ (RankRecent(a) = RankRecent(b) /\
+        SavedTokens(a) * StartBytes(b) > SavedTokens(b) * StartBytes(a))
 
 \* Epoch boundaries are abstract scheduler events. Rust rotates lazily on lookup;
 \* synchronously rotating all resident buckets produces the same credit. A start's
@@ -703,30 +705,29 @@ EvictRetainedStart ==
                    reservation, admitBudget, waitTicks, ghostBypass, queueSeq,
                    stepActive, stepLanes, stepSpan, stepPins, stepIO, gpuDone, restoreIO>>
 
-\* Independent semantic witness: deleting a used checkpoint with an equally live, unused
-\* alternative is forbidden, even when their costs differ and the used checkpoint is older.
+HostTrimProtectsLive ==
+    EvictRetainedStart => \A pk \in DOMAIN startPoints :
+        (startPoints[pk].kept /\ (LivePrefix(pk) \/ ~CanFreeSlot(pk))) => startPoints'[pk].kept
+ActionHostTrimProtectsLive == [][HostTrimProtectsLive]_vars
+
 KeepReusedBeforeOneOff ==
     EvictRetainedStart =>
       \A gone, other \in ResidentCandidates :
-        (~startPoints'[gone].kept /\ LivePrefix(gone) = LivePrefix(other)
-         /\ SavedTokens(other) = 0) => SavedTokens(gone) = 0
+        (~startPoints'[gone].kept /\ SavedTokens(other) = 0) => SavedTokens(gone) = 0
 ActionKeepReusedBeforeOneOff == [][KeepReusedBeforeOneOff]_vars
 
 KeepFreshBeforeExpired ==
     EvictRetainedStart =>
       \A gone, other \in ResidentCandidates :
-        (~startPoints'[gone].kept /\ LivePrefix(gone) = LivePrefix(other)
-         /\ ~Recent(other) /\ SavedTokens(gone) = 0) => startPoints[gone].saved.grace = 0
+        (~startPoints'[gone].kept /\ ~Recent(other) /\ SavedTokens(gone) = 0) => startPoints[gone].saved.grace = 0
 ActionKeepFreshBeforeExpired == [][KeepFreshBeforeExpired]_vars
 
 RetentionPriority ==
     EvictRetainedStart =>
       \A gone, other \in ResidentCandidates :
         ~startPoints'[gone].kept =>
-          /\ (LivePrefix(gone) => LivePrefix(other))
-          /\ (LivePrefix(gone) = LivePrefix(other) =>
-               /\ (Recent(gone) => Recent(other))
-               /\ SavedTokens(gone) * StartBytes(other) <= SavedTokens(other) * StartBytes(gone))
+          /\ (Recent(gone) => Recent(other))
+          /\ SavedTokens(gone) * StartBytes(other) <= SavedTokens(other) * StartBytes(gone)
 ActionRetentionPriority == [][RetentionPriority]_vars
 
 EvictCleanOrUnrefMem ==

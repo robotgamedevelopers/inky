@@ -195,12 +195,19 @@ positive and other witness runs are unchanged by the `Budget` constant.
 
 `CacheSchedulerRetention.cfg` explores one request length and three namespace-qualified
 prefix identities, starting with an empty cache. A successful resident bind credits each kept
-ancestor with the prefill positions it covers. At host pressure, `EvictRetainedStart` filters
-out a checkpoint needed for restore or in-flight I/O. Among the candidates it keeps live lane
-prefixes first. Within a live class, checkpoints with recent reuse or creation grace survive ahead of expired checkpoints. Recent saved tokens per unit of retained storage break ties within those classes. Each
-checkpoint is charged its own state, token positions and full/window references, including
-shared references. Lane references and pins continue to protect underlying blocks when a
-checkpoint is removed.
+ancestor with the prefill positions it covers. At host pressure, `EvictRetainedStart` excludes live lane paths, starts needed for
+restore or in-flight I/O, and starts with no resident block that could be reclaimed.
+`CanFreeSlot` models this last condition with a resident block having no lane referrer.
+Multiple retained starts may share that block. Rust additionally checks the slot generation
+and reference counts and can discard unpinned metadata for a stale binding. Stale handles
+are outside this retention model. The model checks victim selection under pressure.
+The server can defer host trimming while every candidate is protected and retry after
+lane release.
+
+Among eligible starts, checkpoints with recent reuse or creation grace survive ahead of
+expired checkpoints. Recent saved tokens per unit of retained storage break ties within
+these classes. Each checkpoint is charged its own state, token positions and full/window
+references, including shared references.
 
 In Rust, each epoch covers 64 cache-activity ticks. A successful bind credits the current
 bucket, the previous bucket counts at half weight, and older credit expires. A checkpoint
@@ -213,7 +220,7 @@ credits expire together. A checkpoint remains young in its birth epoch, can leav
 during the following epoch and must leave by the next boundary. This abstracts the
 within-epoch birth tick and relative ordering of deadlines. Rust exercises the exact
 grace boundary and lazy bucket rotation.
-Equal scores within a live class permit either eviction in this model. The server uses its
+Equal scores among eligible starts permit either eviction in this model. The server uses its
 byte counts and resolves ties by recency, depth and identity. The model covers fresh request
 binds. Rust tests cover additional credit for a lane rebinding farther into its prompt.
 Resident-only runs disable disk transitions. The scheduler twin and its tiering traces
@@ -225,6 +232,8 @@ recent reuse is evicted ahead of an eligible one-off in the same live class.
 `FreshBeforeExpired.cfg` preserves reuse credit but removes creation grace from the
 rank. TLC rejects eviction of a young, zero-credit checkpoint before an equally live,
 expired one. All three runs start empty with the same bounds.
+`HostTrimLive.cfg` uses one four-position request so that host pressure can occur while
+its own prefix is still active. Removing host eligibility checks violates `ActionHostTrimProtectsLive`.
 
 ### Integration with reply sealing
 

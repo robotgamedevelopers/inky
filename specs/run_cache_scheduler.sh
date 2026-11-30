@@ -122,6 +122,7 @@ check_run CacheSchedulerTwoPrefixes CacheScheduler pass
 check_run CacheSchedulerRetention CacheScheduler pass
 check_run ReusedBeforeOneOff CacheScheduler action ActionKeepReusedBeforeOneOff
 check_run FreshBeforeExpired CacheScheduler action ActionKeepFreshBeforeExpired
+check_run HostTrimLive CacheScheduler action ActionHostTrimProtectsLive
 check_run CacheSchedulerMaxPos8 CacheScheduler pass
 check_run CacheSchedulerDecodePriority CacheScheduler pass
 check_run CacheSchedulerQueuedBypass CacheScheduler pass
