@@ -5,7 +5,23 @@ use crate::prefix::PrefixMatch;
 use crate::tokenizer::Tokenizer;
 use objc2_metal::MTLCommandBuffer;
 
-fn check_kv4_split_attn_row_parity(pf_row: &[u8; 66], dec_row: &[u8; 66]) -> Result<(f32, f32, f64), String> {
+const KV4_SPLIT_ATTN_MAX_SCALE_DRIFT: f32 = 0.02;
+/// Largest single-level centroid step in `KV4_LM4_VAL` (`KV4_LM4_VAL[15] - KV4_LM4_VAL[14] == 0.6635724`).
+const KV4_OUTER_CENTROID_STEP: f32 = crate::blocks::KV4_LM4_VAL[15] - crate::blocks::KV4_LM4_VAL[14];
+/// Maximum elements out of `HD` (128) allowed to shift by 1 quantization level in a row
+/// (M5 Pro observed max across all 752 post-layer-0 rows: 21 / 128 = 0.1641; 40 / 128 = 0.3125 gives ~1.9x headroom).
+const KV4_SPLIT_ATTN_MAX_ONE_LEVEL_COUNT: usize = 40;
+
+#[inline]
+fn kv4_one_level_step_at(level: usize) -> f32 {
+    use crate::blocks::KV4_LM4_VAL;
+    let down = if level > 0 { (KV4_LM4_VAL[level] - KV4_LM4_VAL[level - 1]).abs() } else { 0.0 };
+    let up = if level + 1 < KV4_LM4_VAL.len() { (KV4_LM4_VAL[level + 1] - KV4_LM4_VAL[level]).abs() } else { 0.0 };
+    down.max(up).min(KV4_OUTER_CENTROID_STEP)
+}
+
+fn check_kv4_split_attn_row_parity(pf_row: &[u8; 66], dec_row: &[u8; 66]) -> Result<(f32, usize, f32), String> {
+    use crate::blocks::KV4_LM4_VAL;
     let pf_sc_bits = u16::from_le_bytes([pf_row[64], pf_row[65]]);
     let dec_sc_bits = u16::from_le_bytes([dec_row[64], dec_row[65]]);
     let pf_sc_raw = crate::blocks::f16_bits_to_f32(pf_sc_bits);
@@ -17,39 +33,64 @@ fn check_kv4_split_attn_row_parity(pf_row: &[u8; 66], dec_row: &[u8; 66]) -> Res
     }
     let (pf_v, _) = crate::blocks::kv4_unpack_row_cpu(pf_row);
     let (dec_v, _) = crate::blocks::kv4_unpack_row_cpu(dec_row);
-    let denom_sc = pf_sc_raw.max(dec_sc_raw).max(1e-6);
-    let mut dot = 0.0f64;
     let mut na = 0.0f64;
     let mut nb = 0.0f64;
-    let mut max_rel_diff = 0.0f32;
     for i in 0..crate::engine::HD {
-        let a = pf_v[i];
-        let b = dec_v[i];
-        dot += (a as f64) * (b as f64);
-        na += (a as f64) * (a as f64);
-        nb += (b as f64) * (b as f64);
-        max_rel_diff = max_rel_diff.max((a - b).abs() / denom_sc);
+        na += (pf_v[i] as f64) * (pf_v[i] as f64);
+        nb += (dec_v[i] as f64) * (dec_v[i] as f64);
     }
     if (na == 0.0) != (nb == 0.0) {
         return Err(format!("KV4 zero/nonzero mismatch: na={na} nb={nb}"));
     }
+    let denom_sc = pf_sc_raw.max(dec_sc_raw).max(1e-6);
     let scale_rel_drift = (pf_sc_raw - dec_sc_raw).abs() / denom_sc;
-    if scale_rel_drift > 0.02 {
+    if scale_rel_drift > KV4_SPLIT_ATTN_MAX_SCALE_DRIFT {
         return Err(format!(
-            "KV4 raw scale drift {scale_rel_drift:.6e} > 0.02: pf_sc={pf_sc_raw} dec_sc={dec_sc_raw}"
+            "KV4 raw scale drift {scale_rel_drift:.6e} > {KV4_SPLIT_ATTN_MAX_SCALE_DRIFT}: pf_sc={pf_sc_raw} dec_sc={dec_sc_raw}"
         ));
     }
-    let cos = if na > 0.0 && nb > 0.0 { dot / (na.sqrt() * nb.sqrt()) } else { 1.0 };
-    if !(cos >= 0.99 && max_rel_diff <= 0.80) {
+    let mut one_level_moves = 0usize;
+    for i in 0..crate::engine::HD {
+        let byte_idx = i >> 1;
+        let shift = (i & 1) * 4;
+        let ia = ((pf_row[byte_idx] >> shift) & 0x0f) as usize;
+        let ib = ((dec_row[byte_idx] >> shift) & 0x0f) as usize;
+        let level_jump = ia.abs_diff(ib);
+        if level_jump >= 2 {
+            return Err(format!(
+                "KV4 element {i} moved {level_jump} levels ({ia} -> {ib}; at most 1 level allowed)"
+            ));
+        }
+        if level_jump == 1 {
+            one_level_moves += 1;
+        }
+        // Per-element dequantized difference bound from KV4_LM4_VAL (outer step = 0.6635724):
+        // |a - b| <= (step_at(level) * (1 + scale_drift_limit) + |level_val| * scale_drift_limit) * denom_sc.
+        let step = kv4_one_level_step_at(ia);
+        let level_abs = KV4_LM4_VAL[ia].abs();
+        let allowed_rel = step * (1.0 + KV4_SPLIT_ATTN_MAX_SCALE_DRIFT)
+            + level_abs * KV4_SPLIT_ATTN_MAX_SCALE_DRIFT
+            + 1e-6;
+        let actual_rel = (pf_v[i] - dec_v[i]).abs() / denom_sc;
+        if actual_rel > allowed_rel {
+            return Err(format!(
+                "KV4 element {i} dequantized diff {actual_rel:.6} exceeds 1-level bound {allowed_rel:.6} (ia={ia} ib={ib} step={step:.6})"
+            ));
+        }
+    }
+    let one_level_frac = (one_level_moves as f32) / (crate::engine::HD as f32);
+    if one_level_moves > KV4_SPLIT_ATTN_MAX_ONE_LEVEL_COUNT {
         return Err(format!(
-            "KV4 row tolerance exceeded: cos={cos:.6} max_rel_diff={max_rel_diff:.4} pf_sc={pf_sc_raw} dec_sc={dec_sc_raw}"
+            "KV4 row moved 1 level on {one_level_moves}/{} elements ({one_level_frac:.4}), exceeding limit {KV4_SPLIT_ATTN_MAX_ONE_LEVEL_COUNT}",
+            crate::engine::HD
         ));
     }
-    Ok((scale_rel_drift, max_rel_diff, cos))
+    Ok((scale_rel_drift, one_level_moves, one_level_frac))
 }
 
 #[test]
 fn kv4_split_attn_row_parity_reversed_witnesses() {
+    assert!((KV4_OUTER_CENTROID_STEP - 0.6635724).abs() < 1e-6);
     let make_row = |nibbles: u8, sc_bits: u16| -> [u8; 66] {
         let mut r = [nibbles; 66];
         let [lo, hi] = sc_bits.to_le_bytes();
@@ -63,10 +104,27 @@ fn kv4_split_attn_row_parity_reversed_witnesses() {
         let hi = ((idx as u8).wrapping_mul(3).wrapping_add(1)) & 0x0f;
         *slot = lo | (hi << 4);
     }
-    let (sd, mrd, cos) = check_kv4_split_attn_row_parity(&valid, &valid).expect("identical valid pair must pass");
+    let (sd, moves, frac) = check_kv4_split_attn_row_parity(&valid, &valid).expect("identical valid pair must pass");
     assert_eq!(sd, 0.0);
-    assert_eq!(mrd, 0.0);
-    assert!((cos - 1.0).abs() < 1e-12);
+    assert_eq!(moves, 0);
+    assert_eq!(frac, 0.0);
+
+    // 1-level move at the outer centroid (14 -> 15, step 0.6635724) on 1 element must pass.
+    let mut outer_one = valid;
+    let mut outer_two = valid;
+    outer_one[0] = (outer_one[0] & 0xf0) | 14;
+    outer_two[0] = (outer_two[0] & 0xf0) | 15;
+    let (_, moves1, _) = check_kv4_split_attn_row_parity(&outer_one, &outer_two).expect("single 1-level outer step must pass");
+    assert_eq!(moves1, 1);
+
+    // 2-level move on a SINGLE element (7 -> 9, even on inner centroids where |a-b| = 0.5164 < 0.6636)
+    // on an otherwise identical pair MUST fail outright.
+    let mut two_a = valid;
+    let mut two_b = valid;
+    two_a[0] = (two_a[0] & 0xf0) | 7;
+    two_b[0] = (two_b[0] & 0xf0) | 9;
+    let err = check_kv4_split_attn_row_parity(&two_a, &two_b).expect_err("single 2-level move must fail");
+    assert!(err.contains("moved 2 levels"), "unexpected error: {err}");
 
     // Nonfinite scales (NaN 0x7e00, +Inf 0x7c00, -Inf 0xfc00) and negative finite scale (0xbc00) must fail
     // whether present on pf_row, dec_row, or both simultaneously.
@@ -86,7 +144,7 @@ fn kv4_split_attn_row_parity_reversed_witnesses() {
     }
     assert!(check_kv4_split_attn_row_parity(&zero, &zero).is_ok(), "matching zero rows must pass");
 
-    // Scale drift > 2% with identical nibbles (cos == 1.0) must fail.
+    // Scale drift > 2% with identical nibbles must fail.
     let mut drifted_sc = valid;
     let [lo, hi] = 0x3ca0u16.to_le_bytes(); // ~1.15625 vs 1.0
     drifted_sc[64] = lo;
@@ -94,11 +152,14 @@ fn kv4_split_attn_row_parity_reversed_witnesses() {
     let err = check_kv4_split_attn_row_parity(&valid, &drifted_sc).expect_err("scale drift > 0.02 must fail");
     assert!(err.contains("KV4 raw scale drift"), "unexpected error: {err}");
 
-    // Inverted nibbles with identical scale must fail cosine / max_rel_diff check.
-    let inverted = make_row(0x0f, 0x3c00);
-    let opposite = make_row(0xf0, 0x3c00);
-    let err = check_kv4_split_attn_row_parity(&inverted, &opposite).expect_err("opposite nibbles must fail");
-    assert!(err.contains("KV4 row tolerance exceeded"), "unexpected error: {err}");
+    // Exceeding the 1-level-moved count limit (> 40 / 128 elements moved by 1 level) must fail.
+    let all_7 = make_row(0x77, 0x3c00);
+    let mut many_8 = all_7;
+    for slot in &mut many_8[..21] {
+        *slot = 0x88; // 42 elements moved by 1 level (> 40)
+    }
+    let err = check_kv4_split_attn_row_parity(&all_7, &many_8).expect_err("42 1-level moves must fail");
+    assert!(err.contains("exceeding limit"), "unexpected error: {err}");
 }
 
 // Run a serving lane through the actual paged prefill kernels. Fixed-size chunks give
@@ -599,8 +660,8 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             let dec_full_slot = lane_dec0.block_table().borrow().get(BlockKind::Full, BlockIndex::new(0)).unwrap().unwrap().slot();
 
             let mut obs_max_scale_drift = 0.0f32;
-            let mut obs_max_rel_diff = 0.0f32;
-            let mut obs_min_cos = 1.0f64;
+            let mut obs_max_one_level_moves = 0usize;
+            let mut obs_max_one_level_frac = 0.0f32;
             {
                 let pools = eng4.block_pool().borrow();
                 for (kind, n_passes, pf_s, dec_s) in [
@@ -627,15 +688,15 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                                     // In default mode (split_attn == true), tensor-core prefill attention vs simdgroup
                                     // decode attention can shift downstream residuals by ~1 ULP; assert tight dequantized
                                     // row agreement rather than bit-equality.
-                                    let (scale_drift, max_rel_diff, cos) =
+                                    let (scale_drift, one_moves, one_frac) =
                                         check_kv4_split_attn_row_parity(pf_row, dec_row).unwrap_or_else(|err| {
                                             panic!(
                                                 "GPU k_kvprep_b_blk vs k_kvprep_dec mismatch at {kind:?} pass={p} plane={plane:?} g={g}: {err}"
                                             )
                                         });
                                     obs_max_scale_drift = obs_max_scale_drift.max(scale_drift);
-                                    obs_max_rel_diff = obs_max_rel_diff.max(max_rel_diff);
-                                    obs_min_cos = obs_min_cos.min(cos);
+                                    obs_max_one_level_moves = obs_max_one_level_moves.max(one_moves);
+                                    obs_max_one_level_frac = obs_max_one_level_frac.max(one_frac);
                                 }
                             }
                         }
@@ -643,7 +704,8 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
                 }
             }
             eprintln!(
-                "[kv4-m5-gate] real-prompt pos=0 GPU prefill vs decode parity: pass=0 byte-exact, pass>=1 max_scale_rel_drift={obs_max_scale_drift:.6e} max_rel_diff={obs_max_rel_diff:.6e} min_cos={obs_min_cos:.8}"
+                "[kv4-m5-gate] real-prompt pos=0 GPU prefill vs decode parity: layer0 byte-exact, post-layer0 max_scale_rel_drift={obs_max_scale_drift:.6e} max_one_level_moves={obs_max_one_level_moves}/{} ({obs_max_one_level_frac:.4})",
+                crate::engine::HD
             );
             tmp_cache.release_lane(&mut eng4.block_pool().borrow_mut(), &mut lane_pf0.block_table().borrow_mut(), &mut st_pf0);
             tmp_cache.release_lane(&mut eng4.block_pool().borrow_mut(), &mut lane_dec0.block_table().borrow_mut(), &mut st_dec0);
