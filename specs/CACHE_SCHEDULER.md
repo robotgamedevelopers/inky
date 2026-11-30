@@ -212,3 +212,18 @@ carry zero retention credit and keep their existing writeback and disk policy.
 `ReusedBeforeOneOff.cfg` drops the retention guard. Three distinct prompts force pressure
 on two retained starts, and TLC reports `ActionKeepReusedBeforeOneOff` when a start with
 observed reuse is evicted ahead of an eligible one-off in the same live class.
+
+### Integration with reply sealing
+
+Prompt checkpoints and sealed reply heads share the resident start table and the same
+Full and Window pools. Rank every eligible start with the same live-pin and reuse-per-byte
+comparison. Publishing or advancing a reply head earns zero saved tokens. A later
+successful prefix bind earns credit for the positions skipped in that namespace.
+
+When replacing a reply head, publish the new start, transfer the lane's head claim, and
+release the old claim before enforcing the host budget. Preserve an old head that another
+lane or a finished turn still claims. Then enforce the budget on the resulting table using
+the common victim selector. For the integration regression, advance a head from 128 to
+192 with a prompt checkpoint at 64 and room for two checkpoints. The final resident set
+must contain 64 and 192 when the old head has no remaining claim. Under actual pool pressure,
+also exercise a reused reply competing with a one-off prompt and the reverse.
