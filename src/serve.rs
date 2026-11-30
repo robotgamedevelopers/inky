@@ -288,6 +288,8 @@ struct DsparkTelemetry {
     draft_k: AtomicUsize,
     verify_steps: AtomicU64,
     capacity_fallbacks: AtomicU64,
+    zero_draft_fallbacks: AtomicU64,
+    ineligible_fallbacks: AtomicU64,
     draft_tokens_proposed: AtomicU64,
     draft_tokens_accepted: AtomicU64,
     tokens_emitted_verify: AtomicU64,
@@ -2474,11 +2476,17 @@ fn scheduler(
                         eng.verify_row_capacity(),
                         eng.hgemm,
                     ) {
-                        DecodeStepDispatch::FallbackDecode { reason, .. } => {
-                            if matches!(reason, VerifyFallbackReason::CapacityExceeded { .. }) {
+                        DecodeStepDispatch::FallbackDecode { reason, .. } => match reason {
+                            VerifyFallbackReason::CapacityExceeded { .. } => {
                                 ds_rt.telemetry.capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
                             }
-                        }
+                            VerifyFallbackReason::ZeroDraftBudget => {
+                                ds_rt.telemetry.zero_draft_fallbacks.fetch_add(1, Ordering::Relaxed);
+                            }
+                            VerifyFallbackReason::IneligibleLane | VerifyFallbackReason::MultiSpanRequiresHgemm => {
+                                ds_rt.telemetry.ineligible_fallbacks.fetch_add(1, Ordering::Relaxed);
+                            }
+                        },
                         DecodeStepDispatch::Verify { lanes: v_lanes, k: max_shared_k } => {
                             let mut proposals = Vec::with_capacity(v_lanes.len());
                             for &i in &v_lanes {
@@ -2501,9 +2509,11 @@ fn scheduler(
                                 .min()
                                 .unwrap_or(0)
                                 .min(max_shared_k);
-                            if k >= 1 && eng.check_verify_capacity(v_lanes.len(), k).is_err() {
+                            if k == 0 {
+                                ds_rt.telemetry.zero_draft_fallbacks.fetch_add(1, Ordering::Relaxed);
+                            } else if eng.check_verify_capacity(v_lanes.len(), k).is_err() {
                                 ds_rt.telemetry.capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
-                            } else if k >= 1 {
+                            } else {
                                 for (_, _, prop) in &mut proposals {
                                     prop.truncate(k, eng.n_vocab);
                                 }
@@ -4721,6 +4731,8 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         obj.insert("dspark_draft_k".into(), json!(ds.draft_k.load(Ordering::Relaxed)));
         obj.insert("dspark_verify_steps".into(), json!(steps));
         obj.insert("dspark_capacity_fallbacks".into(), json!(ds.capacity_fallbacks.load(Ordering::Relaxed)));
+        obj.insert("dspark_zero_draft_fallbacks".into(), json!(ds.zero_draft_fallbacks.load(Ordering::Relaxed)));
+        obj.insert("dspark_ineligible_fallbacks".into(), json!(ds.ineligible_fallbacks.load(Ordering::Relaxed)));
         obj.insert("dspark_draft_tokens_proposed".into(), json!(proposed));
         obj.insert("dspark_draft_tokens_accepted".into(), json!(accepted));
         obj.insert("dspark_tokens_emitted_verify".into(), json!(emitted));
@@ -9521,6 +9533,8 @@ mod tests {
         let ds = Arc::new(DsparkTelemetry::new(3));
         ds.verify_steps.store(4, Ordering::Relaxed);
         ds.capacity_fallbacks.store(1, Ordering::Relaxed);
+        ds.zero_draft_fallbacks.store(2, Ordering::Relaxed);
+        ds.ineligible_fallbacks.store(5, Ordering::Relaxed);
         ds.draft_tokens_proposed.store(12, Ordering::Relaxed);
         ds.draft_tokens_accepted.store(9, Ordering::Relaxed);
         ds.tokens_emitted_verify.store(13, Ordering::Relaxed);
@@ -9530,6 +9544,8 @@ mod tests {
         assert_eq!(ds_snap["dspark_draft_k"], 3);
         assert_eq!(ds_snap["dspark_verify_steps"], 4);
         assert_eq!(ds_snap["dspark_capacity_fallbacks"], 1);
+        assert_eq!(ds_snap["dspark_zero_draft_fallbacks"], 2);
+        assert_eq!(ds_snap["dspark_ineligible_fallbacks"], 5);
         assert_eq!(ds_snap["dspark_draft_tokens_proposed"], 12);
         assert_eq!(ds_snap["dspark_draft_tokens_accepted"], 9);
         assert_eq!(ds_snap["dspark_tokens_emitted_verify"], 13);
