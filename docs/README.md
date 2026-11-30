@@ -6,7 +6,7 @@
 
 **The target is the Apple M5 Max MacBook Pro with 128 GB of memory**: inky is tuned and measured on it. The next target is an M5 Ultra Mac Studio. inky targets the M5 family specifically: its fast paths use the M5 GPU's neural accelerators (Metal 4), and the published performance numbers are measured on an M5 Max unless a table names another machine. Other Apple silicon Macs run inky on fallback kernels (CI and development use an M3 Ultra), but they are not tuned, benchmarked or supported targets.
 
-**The weights are used as the GGUF ships them.** No quantization beyond the GGUF's own (for example, the published `Q4_K_M` weights) and no int8 activations. The K/V cache is where inky compresses. By default `serve`, `chat` and `run` store keys and values in a 4-bit format (`--kv4`), and past 64K tokens of context each step reads only the most relevant full-attention blocks (`--sparse-topk`). Neither is exact. `--exact` turns both off and keeps a 16-bit cache. The speed comes from many lanes in one step, which turns many small operations into a few wide ones, from using everything the hardware offers, and from a cache small enough to hold many long contexts at once.
+**The weights are used as the GGUF ships them.** No quantization beyond the GGUF's own (for example, the published `Q4_K_M` weights) and no int8 activations. The K/V cache is where inky compresses. By default `serve`, `chat` and `run` store keys and values in a 4-bit format (`--kv4`), and past 64K tokens of context each step reads only the most relevant full-attention blocks (`--sparse-topk`). `--exact`: lossless and fully deterministic. Default: fast, lossy, run-to-run deterministic (`--exact` keeps a 16-bit cache and uses the lossless deterministic prefill path). The speed comes from many lanes in one step, which turns many small operations into a few wide ones, from using everything the hardware offers, and from a cache small enough to hold many long contexts at once.
 
 **Give the GPU the memory.** macOS lets the GPU wire about 107.5 GiB of a 128 GB Mac by default. More memory is more lanes at long context, so raise the limit:
 
@@ -207,7 +207,7 @@ floor at the measured ~290 GB/s is ~11 ms/token. The engine runs at ~15.9 ms; ll
   convolutions and residuals, MoE kernels with the activation and weighted expert sum fused in.
 - **Bandwidth-tuned quantized matvecs** (Q4_K/Q6_K/Q8_0/Q5_0/bf16): x read straight from cache (no threadgroup staging,
   no barriers), tuned rows-per-simdgroup: ~285 GB/s in isolation (98% of measured peak). Dense f32 router/controller
-  matrices are stored as bf16 — bit-exact, since they are bf16-representable — halving their traffic.
+  matrices are stored as bf16 — lossless for deterministic inference, since they are bf16-representable — halving their traffic.
 - **Barrier-free decode attention**: each simdgroup runs its own online softmax over 8-key blocks (4 lanes per key,
   shuffle reductions), merged once per threadgroup; adaptive split-K across threadgroups.
 - **GPU page pre-wiring**: a one-time GPU pass over the mmapped weights at load. Without it, the first use of every

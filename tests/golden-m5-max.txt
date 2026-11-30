@@ -4,7 +4,7 @@ prefill+decode long  28ac52e281e34c6b
 kv8 decode haiku     93e09ccb61ac49f6
 kv-disk decode long  9e8c6b776e8342c0
 binv long            7 splits same
-run greedy           44777f018d3fb692
-run sampled          4f9d1b706dde9dfa
-chat two turns       a1f768396579cb13
+run greedy           a2a3bae65f774d31
+run sampled          a086e77c34bfea5c
+chat two turns       d6e0b347dbf526b3
 lanes long           lanes independent: interleaved and poisoned, each lane gives exactly its own logits

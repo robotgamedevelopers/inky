@@ -104,7 +104,7 @@ Measured on **Apple M5 Pro (64 GiB)** at `reasoning_effort=medium`, `temperature
 | --- | ---: | ---: | ---: |
 | Cards passed | **8/9 (88.9%)** | **9/9 (100.0%)** | +1 card (`mech-add-field-tag`) |
 | Check parity rate | — | **88.9% (8/9)** | — |
-| Exact output match (`temp=0`) | — | **33.3% (3/9)** | Not bit-exact |
+| Exact output match (`temp=0`) | — | **33.3% (3/9)** | Lossy (run-to-run deterministic inference) |
 | Mean lexical token agreement (`temp=0`) | — | **57.3%** | Mean prefix match: **42.5%** |
 | KV cache element width (`/health`) | `2 B/elem` | `1 B/elem` | **2.0x reduction** |
 | Per-lane worst-case reserve (`-c 16384`) | `0.66 GiB` (`712,980,768 B`) | `0.34 GiB` (`360,659,232 B`) | **1.98x saving** |
@@ -127,7 +127,7 @@ Per-card `fp16` vs `--kv8` breakdown at `temp=0`, `seed=42`:
 | `algo-topo-sort` | `multi-step-algorithm` | PASS | PASS | false | 16.4% | 44,150.1 | 44,327.9 |
 | `algo-interval-merge-tool` | `multi-step-algorithm` | PASS | PASS | false | 21.1% | 35,749.1 | 35,194.6 |
 
-**Takeaway (`t-later-kv8`)**: `--kv8` cuts KV element storage and Layer 3 paged KV pool footprint by **2.00x** (`2.58 GiB` -> `1.29 GiB` at `118` window + `731` full slots; `0.66 GiB` -> `0.34 GiB` per-lane reserve). As documented in `inky`, `--kv8` is not bit-exact (`33.3%` byte-exact match and `57.3%` lexical token agreement at `temp=0`), yet preserves full coding/diff/tool-call functionality (`9/9` pass vs `8/9` in `fp16-medium`).
+**Takeaway (`t-later-kv8`)**: `--kv8` cuts KV element storage and Layer 3 paged KV pool footprint by **2.00x** (`2.58 GiB` -> `1.29 GiB` at `118` window + `731` full slots; `0.66 GiB` -> `0.34 GiB` per-lane reserve). As documented in `inky`, `--kv8` is lossy (run-to-run deterministic inference) (`33.3%` byte-exact match and `57.3%` lexical token agreement at `temp=0`), yet preserves full coding/diff/tool-call functionality (`9/9` pass vs `8/9` in `fp16-medium`).
 
 ## Thinking Effort Sweep (`t-later-effort`)
 

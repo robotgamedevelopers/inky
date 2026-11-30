@@ -14,7 +14,7 @@
 #   INKY_QUEUE           Bounded admission queue depth (default: 128, matching docs/LANE-SWEEP.md)
 #   INKY_EFFORT          Default reasoning effort (default: low)
 #   INKY_MAX_TOKENS      Default reply token budget (default: 16384)
-#   INKY_EXACT           Set to 1 to pass --exact (disables --kv4, --sparse-topk, and --kv-stitch; default: 0)
+#   INKY_EXACT           Set to 1 to pass --exact (lossless and fully deterministic; disables --kv4, --sparse-topk, and --kv-stitch; default: 0)
 #   INKY_KV4             4-bit WHT + Lloyd-Max KV cache: set to 1 to pass --kv4 (fleet default: 1); set to 0 for FP16
 #   INKY_KV8             Set to 1 to pass --kv8 (8-bit KV cache; default: 0)
 #   INKY_KV_MODE         Optional explicit KV mode override: fp16 | kv8 | kv4

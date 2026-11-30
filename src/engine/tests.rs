@@ -3933,7 +3933,7 @@ fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
     let ctx = 5120usize;
 
     // -------------------------------------------------------------------------
-    // Part 1: Bit-exact FP16 & `--kv8` non-regression (`None` AND passthrough `Some(4)` <= 1,536 tokens)
+    // Part 1: Deterministic inference FP16 & `--kv8` non-regression (`None` AND passthrough `Some(4)` <= 1,536 tokens)
     // across a fixed 3-prompt set on BOTH Layer 3 (`Layer3Pool`) and Layer 2 (`Layer2` / `encode_step`).
     // -------------------------------------------------------------------------
     let eval_fixed_prompt_hashes = |kv8: bool, sparse_topk: Option<usize>| -> (u64, u64) {

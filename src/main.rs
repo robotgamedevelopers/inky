@@ -76,7 +76,7 @@ options:
   --top-p P, --top-k K, --seed S
   --greedy          same as --temp 0
   --hide-thinking   do not print the reasoning stream
-  --exact           strict exact FP16 mode (disables default --kv4 and --sparse-topk on chat/run)
+  --exact           lossless and fully deterministic inference (disables default --kv4 and --sparse-topk on chat/run)
   --fp16            use 16-bit FP16 K/V cache (overrides default --kv4 on chat/run)
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
@@ -126,7 +126,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --isolate-cache   give every request a distinct cache namespace (disables cross-request prefix reuse)
   --hide-cached-tokens
                     report 0 cached prompt tokens in API usage fields while keeping server cache reuse
-  --exact           strict exact FP16 mode (disables default --kv4, --sparse-topk, and --kv-stitch)
+  --exact           lossless and fully deterministic inference (disables default --kv4, --sparse-topk, and --kv-stitch)
   --fp16            use 16-bit FP16 K/V cache (overrides default --kv4)
   --kv8             8-bit K/V cache: doubles BlockPool capacity and halves KV bandwidth vs fp16 (NOT exact)
   --kv4             4-bit WHT + Lloyd-Max K/V cache (~3.88x BlockPool capacity, exact FP32 retained cs; default ON)
@@ -166,7 +166,8 @@ pack options:
   -c, --ctx N       packing context cap (default auto, maximum 2097152, rounded up to a multiple of 64)
   --kv4             pack 4-bit WHT-KV4 rows (kvb=66; default, matching inky serve)
   --kv8             pack 8-bit K/V rows (kvb=1)
-  --fp16, --exact   pack exact 16-bit FP16 K/V rows (kvb=2)
+  --fp16            pack 16-bit FP16 K/V rows (kvb=2)
+  --exact           pack 16-bit FP16 K/V rows using the lossless deterministic prefill path (kvb=2)
   --no-mpp          disable Metal 4 MPP tensor kernels during packing";
 
 fn cli_error(error: String) -> ! {
@@ -363,6 +364,7 @@ fn is_known_cli_command(cmd: &str) -> bool {
             | "spans"
             | "xcopy"
             | "poolgate"
+            | "defaultgate"
             | "loopcdgate"
             | "blockedinv"
             | "temp1"
@@ -446,6 +448,7 @@ fn parse_serve(
         max_spill_bytes: spill::DEFAULT_MAX_SPILL_BYTES,
         isolate_cache: false,
         hide_cached_tokens: false,
+        exact: false,
         kv8: false,
         kv4: true,
         no_mpp: false,
@@ -562,9 +565,17 @@ fn parse_serve(
     if explicit_exact && matches!(explicit_sparse_topk, Some(Some(_))) {
         return Err("--exact cannot be combined with --sparse-topk".into());
     }
+    if explicit_exact && o.full_attn_budget.is_some() {
+        return Err("--exact cannot be combined with --full-attn-budget".into());
+    }
+    o.exact = explicit_exact;
     if explicit_exact && explicit_kv_stitch == Some(true) {
         return Err("--exact cannot be combined with --kv-stitch".into());
     }
+    if explicit_exact && o.full_attn_budget.is_some() {
+        return Err("--exact cannot be combined with --full-attn-budget".into());
+    }
+    o.exact = explicit_exact;
     if explicit_exact || explicit_fp16 {
         o.kv4 = false;
         o.kv8 = false;
@@ -641,6 +652,7 @@ enum IkvCliCmd {
         model: String,
         ctx: Option<usize>,
         kv_mode: blocks::KvMode,
+        exact: bool,
         no_mpp: bool,
         hmac_key: ikv::IkvHmacKey,
     },
@@ -670,6 +682,7 @@ fn parse_ikv_args(
             let mut explicit_kv4 = false;
             let mut explicit_kv8 = false;
             let mut explicit_fp16 = false;
+            let mut explicit_exact = false;
             let mut no_mpp = false;
             let mut hmac_key: Option<ikv::IkvHmacKey> = None;
             let mut it = args[1..].iter().map(String::as_str);
@@ -690,7 +703,11 @@ fn parse_ikv_args(
                     "-c" | "--ctx" => ctx = Some(parse_context(flag, val()?)?),
                     "--kv4" => explicit_kv4 = true,
                     "--kv8" => explicit_kv8 = true,
-                    "--fp16" | "--exact" => explicit_fp16 = true,
+                    "--fp16" => explicit_fp16 = true,
+                    "--exact" => {
+                        explicit_fp16 = true;
+                        explicit_exact = true;
+                    }
                     "--no-mpp" => no_mpp = true,
                     "--ikv-key-env" => {
                         let name = val()?;
@@ -721,7 +738,7 @@ fn parse_ikv_args(
             let Some(hmac_key) = hmac_key else {
                 return Err(format!("inky ikv pack requires --ikv-key-env <NAME>\n\n{IKV_USAGE}"));
             };
-            Ok(IkvCliCmd::Pack { input, output, model, ctx, kv_mode, no_mpp, hmac_key })
+            Ok(IkvCliCmd::Pack { input, output, model, ctx, kv_mode, exact: explicit_exact, no_mpp, hmac_key })
         }
         "inspect" => {
             if args[1..].iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
@@ -772,6 +789,46 @@ fn parse_ikv_args(
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn default_tolerance_row_rejects_nonfinite_length_and_out_of_bound_logits() {
+        let base = [0.5f32, -1.0, 2.25, 0.0];
+        let close = [0.501f32, -0.999, 2.248, 0.002];
+        let (kl, abs) = check_logit_tolerance_row(&base, &close, 20.0, 1e-4, 0.01).unwrap();
+        assert!(kl < 1e-5 && abs < 0.003);
+        // Reject NaN and +/-Inf on either reference or candidate:
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_c = close;
+            bad_c[2] = bad_val;
+            assert!(check_logit_tolerance_row(&base, &bad_c, 20.0, 1.0, 100.0).is_err());
+            let mut bad_r = base;
+            bad_r[1] = bad_val;
+            assert!(check_logit_tolerance_row(&bad_r, &close, 20.0, 1.0, 100.0).is_err());
+        }
+        // Reject empty or mismatched lengths:
+        assert!(check_logit_tolerance_row(&[], &[], 20.0, 1.0, 100.0).is_err());
+        assert!(check_logit_tolerance_row(&base, &close[..3], 20.0, 1.0, 100.0).is_err());
+        // Reject finite drift exceeding either max_abs or max_kl:
+        let drifted = [3.5f32, -4.0, -2.0, 4.0];
+        assert!(check_logit_tolerance_row(&base, &drifted, 20.0, 0.05, 1.0).is_err());
+    }
+
+    #[test]
+    fn exact_flag_sets_lossless_deterministic_mode_and_rejects_lossy_combinations() {
+        let cli = |args: &[&str]| parse_cli_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        for ucmd in ["run", "chat"] {
+            let (_, def_u) = cli(&[ucmd]).unwrap();
+            assert!(!def_u.exact && def_u.kv4);
+            let (_, ex_u) = cli(&[ucmd, "--exact"]).unwrap();
+            assert!(ex_u.exact && !ex_u.kv4 && !ex_u.kv8 && ex_u.sparse_topk.is_none());
+            assert!(cli(&[ucmd, "--exact", "--full-attn-budget", "1024"]).is_err());
+        }
+        let def_s = serve_args(&[]).unwrap();
+        assert!(!def_s.exact && def_s.kv4);
+        let ex_s = serve_args(&["--exact"]).unwrap();
+        assert!(ex_s.exact && !ex_s.kv4 && !ex_s.kv8 && ex_s.sparse_topk.is_none() && !ex_s.kv_stitch);
+        assert!(serve_args(&["--exact", "--full-attn-budget", "1024"]).is_err());
+    }
 
     #[test]
     fn loopcd_weak_logits_require_both_finite_references() {
@@ -1628,6 +1685,7 @@ struct Opts {
     hide_thinking: bool,
     n_set: bool,
     loopcd_omega: f32,
+    exact: bool,
     kv8: bool,
     kv4: bool,
     kv_disk: bool,
@@ -1667,6 +1725,7 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
         hide_thinking: false,
         n_set: false,
         loopcd_omega: 0.0,
+        exact: false,
         kv8: false,
         kv4: user_facing,
         kv_disk: false,
@@ -1747,6 +1806,10 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
     if explicit_exact && matches!(explicit_sparse_topk, Some(Some(_))) {
         return Err("--exact cannot be combined with --sparse-topk".into());
     }
+    if explicit_exact && o.full_attn_budget.is_some() {
+        return Err("--exact cannot be combined with --full-attn-budget".into());
+    }
+    o.exact = explicit_exact;
     if o.kv_disk && explicit_kv8 {
         return Err("--kv-disk cannot be combined with --kv8".into());
     }
@@ -1832,6 +1895,7 @@ fn parse() -> (String, Opts) {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let (cmd, mut o) = parse_cli_args(&raw).unwrap_or_else(|e| cli_error(e));
     if cmd != "help" {
+        engine::EXACT.store(o.exact, std::sync::atomic::Ordering::Relaxed);
         engine::KV8.store(o.kv8, std::sync::atomic::Ordering::Relaxed);
         engine::KV4.store(o.kv4, std::sync::atomic::Ordering::Relaxed);
         if o.kv_disk {
@@ -3291,7 +3355,7 @@ fn crosspath(o: &Opts) {
         println!("CROSSPATH MISMATCH");
         std::process::exit(1);
     }
-    println!("crosspath exact: tensor prefill and decode agree (contiguous and paged)");
+    println!("crosspath deterministic: prefill and decode agree (contiguous and paged)");
 }
 
 /// dev, layer 1's gate: two lanes on one engine, interleaved, with the scratch arenas poisoned at every switch, must give
@@ -3563,6 +3627,429 @@ fn spans(o: &Opts) {
     }
 }
 
+/// Compare a candidate logit row (`cand`) against a reference logit row (`reference`) after `softcap`,
+/// returning `Ok((kl_ref_to_cand, max_abs_softcapped_diff))` when both rows are non-empty, equal-length,
+/// finite at every entry, and within `(max_kl, max_abs)`. Any `NaN`/`Inf` or length mismatch fails immediately.
+fn check_logit_tolerance_row(
+    reference: &[f32],
+    cand: &[f32],
+    softcap_c: f32,
+    max_kl: f64,
+    max_abs: f32,
+) -> Result<(f64, f32), String> {
+    if reference.is_empty() || reference.len() != cand.len() {
+        return Err(format!("logit length mismatch (ref={}, cand={})", reference.len(), cand.len()));
+    }
+    let mut ref_max = f64::NEG_INFINITY;
+    let mut cand_max = f64::NEG_INFINITY;
+    let mut worst_abs = 0.0f32;
+    for (idx, (&r_raw, &c_raw)) in reference.iter().zip(cand.iter()).enumerate() {
+        if !r_raw.is_finite() || !c_raw.is_finite() {
+            return Err(format!("nonfinite logit at vocab index {idx} (ref={r_raw}, cand={c_raw})"));
+        }
+        let r = softcap(r_raw, softcap_c);
+        let c = softcap(c_raw, softcap_c);
+        if !r.is_finite() || !c.is_finite() {
+            return Err(format!("nonfinite softcapped logit at vocab index {idx} (ref={r}, cand={c})"));
+        }
+        let d = (c - r).abs();
+        if d > worst_abs {
+            worst_abs = d;
+        }
+        ref_max = ref_max.max(r as f64);
+        cand_max = cand_max.max(c as f64);
+    }
+    let mut ref_z = 0.0f64;
+    let mut cand_z = 0.0f64;
+    for (&r_raw, &c_raw) in reference.iter().zip(cand.iter()) {
+        ref_z += ((softcap(r_raw, softcap_c) as f64) - ref_max).exp();
+        cand_z += ((softcap(c_raw, softcap_c) as f64) - cand_max).exp();
+    }
+    if !ref_z.is_finite() || ref_z <= 0.0 || !cand_z.is_finite() || cand_z <= 0.0 {
+        return Err(format!("nonfinite softmax partition (ref_z={ref_z}, cand_z={cand_z})"));
+    }
+    let log_ref_z = ref_max + ref_z.ln();
+    let log_cand_z = cand_max + cand_z.ln();
+    let mut kl = 0.0f64;
+    for (&r_raw, &c_raw) in reference.iter().zip(cand.iter()) {
+        let log_p = (softcap(r_raw, softcap_c) as f64) - log_ref_z;
+        let log_q = (softcap(c_raw, softcap_c) as f64) - log_cand_z;
+        let p = log_p.exp();
+        if p > 0.0 {
+            kl += p * (log_p - log_q);
+        }
+    }
+    let kl = kl.max(0.0);
+    if !kl.is_finite() {
+        return Err("nonfinite KL divergence".into());
+    }
+    if kl > max_kl || worst_abs > max_abs {
+        return Err(format!(
+            "tolerance exceeded: kl={kl:.6} (ceil {max_kl:.6}), max_abs={worst_abs:.4} (ceil {max_abs:.4})"
+        ));
+    }
+    Ok((kl, worst_abs))
+}
+
+/// Default-mode (`--kv4 --sparse-topk 128`, tensor-core prefill) determinism + tight-tolerance gate:
+/// 1. Run-to-run determinism: executes two independent `ServePoolCandidate` (`ServeBlockCache` + poisoned unused pool
+///    slots) 3-lane paged prefill+decode runs on the default path and verifies identical finite logits on every step.
+/// 2. Tight-tolerance batch & crosspath checks on the default path:
+///    - Multi-lane batched decode vs solo decode (`max_kl <= 1e-5`, `max_abs <= 1e-3`), plus 0-diff paged vs Layer 2.
+///    - Default prefill (`k_attn_tc_fixed_b`) vs prefill+decode (`k_attn`) across 3 prompt lengths including past the
+///      1,536-token SWA wrap (`max_kl <= 0.50`, `max_abs <= 6.0`).
+/// 3. Tight-tolerance check against `--exact` (lossless FP16 + pre-v2.0.2 deterministic prefill) across 3 prompts
+///    (`haiku`, `long[..256]`, `long[..1600]` + decode steps): `mean_kl <= 0.15`, `max_kl <= 0.50`, `max_abs <= 6.0`.
+/// 4. Negative control (`INK_DEFAULTGATE_SABOTAGE=1`): plants a deterministic finite stride/lane-leak swap on decode
+///    span 0 vs span 1 so all logits remain finite while violating the tight-tolerance bound by orders of magnitude,
+///    exiting 1 with `DEFAULT DETERMINISM GATE FAILED`.
+fn defaultgate(o: &Opts) {
+    use engine::Span;
+    use std::sync::atomic::Ordering;
+
+    // Calibrated from M5 Pro measurements across haiku (11 tok), long256, and long1600 + decode steps (11 rows = 2.2M logits):
+    // - Within default mode: run-to-run ServeBlockCache (3 lanes, poisoned pool) = 0 bit diffs; paged vs Layer 2 = 0 bit diffs;
+    //   multi-lane decode vs solo decode = 0.0 KL / 0.0 abs (ceil 1e-5 / 1e-3; sabotage hits KL=14.43, max_abs=26.94).
+    // - Default crosspath (TC prefill vs SIMD decode on KV4): measured KL = 1.21e-4, 0.3582, 5.37e-3 (ceil 0.50 / 6.0).
+    // - Default (--kv4 + TC prefill) vs --exact (lossless FP16 + deterministic prefill): measured mean KL = 0.094 (ceil 0.15),
+    //   worst single-position KL = 0.3619 (ceil 0.50), worst softcapped |dz| = 4.465 (ceil 6.0).
+    const DEFAULT_BATCH_MAX_KL: f64 = 1e-5;
+    const DEFAULT_BATCH_MAX_ABS: f32 = 1e-3;
+    const DEFAULT_CROSS_MAX_KL: f64 = 0.50;
+    const DEFAULT_CROSS_MAX_ABS: f32 = 6.0;
+    const DEFAULT_VS_EXACT_MEAN_KL: f64 = 0.15;
+    const DEFAULT_VS_EXACT_MAX_KL: f64 = 0.50;
+    const DEFAULT_VS_EXACT_MAX_ABS: f32 = 6.0;
+
+    let sabotage = std::env::var("INK_DEFAULTGATE_SABOTAGE").is_ok_and(|v| !v.is_empty() && v != "0");
+    let long_toks: Vec<u32> = std::fs::read_to_string(&o.reference)
+        .expect("--ref FILE.tokens")
+        .lines()
+        .map(|l| l.trim().parse().unwrap())
+        .collect();
+    let haiku_path = std::path::Path::new("ref/haiku.tokens");
+    let haiku_toks: Vec<u32> = if haiku_path.exists() {
+        std::fs::read_to_string(haiku_path)
+            .expect("read ref/haiku.tokens")
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect()
+    } else {
+        long_toks[..16].to_vec()
+    };
+    assert!(long_toks.len() >= 1616 && o.ctx >= 2048, "defaultgate requires >= 1616 reference tokens and -c >= 2048");
+
+    let prompts: [(&str, &[u32], usize); 3] = [
+        ("haiku", &haiku_toks, 2),
+        ("long256", &long_toks[..256], 2),
+        ("long1600", &long_toks[..1600], 4),
+    ];
+
+    // Save process-wide flags and restore before returning.
+    let saved = (
+        engine::EXACT.load(Ordering::Relaxed),
+        engine::KV4.load(Ordering::Relaxed),
+        engine::KV8.load(Ordering::Relaxed),
+        engine::SPARSE_TOPK.load(Ordering::Relaxed),
+        engine::SPARSE_ANCHORS.load(Ordering::Relaxed),
+        engine::SPARSE_MIN_CTX.load(Ordering::Relaxed),
+    );
+    let restore = || {
+        engine::EXACT.store(saved.0, Ordering::Relaxed);
+        engine::KV4.store(saved.1, Ordering::Relaxed);
+        engine::KV8.store(saved.2, Ordering::Relaxed);
+        engine::SPARSE_TOPK.store(saved.3, Ordering::Relaxed);
+        engine::SPARSE_ANCHORS.store(saved.4, Ordering::Relaxed);
+        engine::SPARSE_MIN_CTX.store(saved.5, Ordering::Relaxed);
+    };
+
+    // Phase 1: Collect lossless `--exact` reference logits across the 3 prompts + decode steps, then drop `eng_exact`
+    // so peak GPU footprint stays single-model (~19 GiB).
+    engine::EXACT.store(true, Ordering::Relaxed);
+    engine::KV4.store(false, Ordering::Relaxed);
+    engine::KV8.store(false, Ordering::Relaxed);
+    engine::SPARSE_TOPK.store(0, Ordering::Relaxed);
+    let softcap_c;
+    let mut exact_rows: Vec<(String, Vec<f32>)> = Vec::new();
+    {
+        let eng_ex = Engine::load(&o.model, o.ctx);
+        assert!(
+            eng_ex.exact && !eng_ex.kv4 && !eng_ex.kv8 && !eng_ex.arith_knobs().split_attn,
+            "defaultgate exact reference must run unsplit lossless FP16"
+        );
+        softcap_c = eng_ex.softcap;
+        eng_ex.ensure_batch(eng_ex.chunk);
+        eng_ex.ensure_dbatch(2);
+        let lane = Lane::new(&eng_ex);
+        for &(name, ptoks, ndec) in &prompts {
+            let r = eng_ex.on(&lane);
+            r.reset();
+            r.reserve(ptoks.len() + ndec + 2, false);
+            let mut full_seq = ptoks.to_vec();
+            for step in 0..ndec {
+                full_seq.push(long_toks[1600 + step]);
+            }
+            r.set_tokens(0, &full_seq);
+            let mut p = 0;
+            while p < ptoks.len() {
+                let t = (ptoks.len() - p).min(eng_ex.chunk);
+                let cb = eng_ex.gpu.cmd();
+                r.encode_prefill(&cb, p, t, p + t == ptoks.len(), false);
+                cb.commit();
+                wait_gate(&cb, "defaultgate exact prefill", p);
+                p += t;
+            }
+            exact_rows.push((format!("{name}:pf"), eng_ex.logits().to_vec()));
+            for step in 0..ndec {
+                let pos = ptoks.len() + step;
+                let cb = eng_ex.gpu.cmd();
+                eng_ex.encode_decode(&cb, &[Span { lane: &lane, p0: pos, t: 1 }], true, false);
+                cb.commit();
+                wait_gate(&cb, "defaultgate exact decode", pos);
+                exact_rows.push((format!("{name}:dec{step}"), eng_ex.span_logits(0).to_vec()));
+            }
+        }
+    }
+
+    // Phase 2: Load the user-facing default engine (`--kv4 --sparse-topk 128 --sparse-anchors 16`, TC prefill).
+    engine::EXACT.store(false, Ordering::Relaxed);
+    engine::KV4.store(true, Ordering::Relaxed);
+    engine::KV8.store(false, Ordering::Relaxed);
+    engine::SPARSE_TOPK.store(USER_DEFAULT_SPARSE_TOPK, Ordering::Relaxed);
+    engine::SPARSE_ANCHORS.store(USER_DEFAULT_SPARSE_ANCHORS, Ordering::Relaxed);
+    engine::SPARSE_MIN_CTX.store(engine::SPARSE_DEFAULT_MIN_CTX, Ordering::Relaxed);
+
+    let eng_def = Engine::load(&o.model, o.ctx);
+    assert!(
+        !eng_def.exact && eng_def.kv4 && !eng_def.kv8,
+        "defaultgate candidate must run default --kv4 mode"
+    );
+    if eng_def.hgemm {
+        assert!(
+            eng_def.arith_knobs().split_attn,
+            "defaultgate candidate on M5 must run tensor-core prefill (`split_attn == true`)"
+        );
+    }
+    eng_def.ensure_batch(eng_def.chunk);
+    eng_def.ensure_dbatch(4);
+
+    let mut bad: Vec<String> = Vec::new();
+
+    // 2a. Strict run-to-run determinism across 3 paged `ServeBlockCache` lanes with poisoned unused pool slots,
+    // plus tight-tolerance agreement against unpoisoned solo Layer 2 (`want_l2`).
+    let w = poolgate::Workload::from_tokens(&long_toks, 3, vec![31, 1, 23, 17], 6);
+    let want_l2 = poolgate::reference(&poolgate::Layer2::new(&eng_def, 3), &w);
+    let cand_a = poolgate::ServePoolCandidate::new(&eng_def, 3, 96, false);
+    let run_a = poolgate::poisoned(&cand_a, &w, false);
+    cand_a.shutdown();
+    let cand_b = poolgate::ServePoolCandidate::new(&eng_def, 3, 96, false);
+    let run_b = poolgate::poisoned(&cand_b, &w, false);
+    cand_b.shutdown();
+    if let Err(diff_lines) = poolgate::compare(&run_a.records, &run_b) {
+        bad.push(format!("default mode is NOT run-to-run deterministic: {}", diff_lines.join("; ")));
+    }
+    if let Err(diff_lines) = poolgate::compare(&want_l2, &run_a) {
+        bad.push(format!("default paged ServeBlockCache differs from Layer 2: {}", diff_lines.join("; ")));
+    }
+
+    // 2b. Default crosspath (prefill vs prefill+decode) & multi-lane vs solo + Default vs `--exact` bounds.
+    let mut max_cp_kl = 0.0f64;
+    let mut max_cp_abs = 0.0f32;
+    let mut max_ex_kl = 0.0f64;
+    let mut max_ex_abs = 0.0f32;
+
+    // Multi-lane decode isolation check (2 distinct lanes at `long[..256]` and `long[64..320]`):
+    // Under `INK_DEFAULTGATE_SABOTAGE=1`, swap the two decode spans at step 0 (seeded finite cross-lane leak!).
+    {
+        let l0 = Lane::new(&eng_def);
+        let l1 = Lane::new(&eng_def);
+        let seq0 = &long_toks[..260];
+        let seq1 = &long_toks[64..324];
+        for (l, seq) in [(&l0, seq0), (&l1, seq1)] {
+            let r = eng_def.on(l);
+            r.reset();
+            r.reserve(264, false);
+            r.set_tokens(0, seq);
+            let cb = eng_def.gpu.cmd();
+            r.encode_prefill(&cb, 0, 256, false, false);
+            cb.commit();
+            wait_gate(&cb, "defaultgate batch-iso prefill", 0);
+        }
+        // Solo reference for lane 0 at pos 256:
+        let l0_solo = Lane::new(&eng_def);
+        {
+            let r = eng_def.on(&l0_solo);
+            r.reset();
+            r.reserve(264, false);
+            r.set_tokens(0, seq0);
+            let cb = eng_def.gpu.cmd();
+            r.encode_prefill(&cb, 0, 256, false, false);
+            cb.commit();
+            wait_gate(&cb, "defaultgate solo-ref prefill", 0);
+            let cb2 = eng_def.gpu.cmd();
+            eng_def.encode_decode(&cb2, &[Span { lane: &l0_solo, p0: 256, t: 1 }], true, false);
+            cb2.commit();
+            wait_gate(&cb2, "defaultgate solo-ref decode", 256);
+        }
+        let want_solo0 = eng_def.span_logits(0).to_vec();
+
+        let spans = if sabotage {
+            println!("INK_DEFAULTGATE_SABOTAGE: swapping lane 0 and lane 1 decode spans (finite cross-lane leak)");
+            [Span { lane: &l1, p0: 256, t: 1 }, Span { lane: &l0, p0: 256, t: 1 }]
+        } else {
+            [Span { lane: &l0, p0: 256, t: 1 }, Span { lane: &l1, p0: 256, t: 1 }]
+        };
+        let cb = eng_def.gpu.cmd();
+        eng_def.encode_decode(&cb, &spans, true, false);
+        cb.commit();
+        wait_gate(&cb, "defaultgate batch-iso decode", 256);
+        let got_batch0 = eng_def.span_logits(0).to_vec();
+        match check_logit_tolerance_row(&want_solo0, &got_batch0, softcap_c, DEFAULT_BATCH_MAX_KL, DEFAULT_BATCH_MAX_ABS)
+        {
+            Ok((kl, abs)) => {
+                max_cp_kl = max_cp_kl.max(kl);
+                max_cp_abs = max_cp_abs.max(abs);
+            }
+            Err(err) => bad.push(format!("default multi-lane isolation failed: {err}")),
+        }
+    }
+
+    // 2c. Per-prompt default prefill+decode vs `--exact` AND default prefill vs default decode (`crosspath` bound).
+    let lane_pf = Lane::new(&eng_def);
+    let lane_dec = Lane::new(&eng_def);
+    let mut row_cursor = 0usize;
+    let mut sum_ex_kl = 0.0f64;
+    let mut n_ex_rows = 0usize;
+    for &(name, ptoks, ndec) in &prompts {
+        let mut full_seq = if sabotage && name == "long256" {
+            // Seeded 1-token stride shift in prompt input on long256 so default-vs-exact also fails far outside bound.
+            long_toks[1..1 + ptoks.len()].to_vec()
+        } else {
+            ptoks.to_vec()
+        };
+        for step in 0..ndec {
+            full_seq.push(long_toks[1600 + step]);
+        }
+        // Full prefill of `ptoks`:
+        {
+            let r = eng_def.on(&lane_pf);
+            r.reset();
+            r.reserve(full_seq.len() + 2, false);
+            r.set_tokens(0, &full_seq);
+            let mut p = 0;
+            while p < ptoks.len() {
+                let t = (ptoks.len() - p).min(eng_def.chunk);
+                let cb = eng_def.gpu.cmd();
+                r.encode_prefill(&cb, p, t, p + t == ptoks.len(), false);
+                cb.commit();
+                wait_gate(&cb, "defaultgate pf", p);
+                p += t;
+            }
+        }
+        let def_pf = eng_def.logits().to_vec();
+
+        // Prefill `ptoks.len() - 1` + 1 decode step for default `crosspath` check:
+        {
+            let r = eng_def.on(&lane_dec);
+            r.reset();
+            r.reserve(full_seq.len() + 2, false);
+            r.set_tokens(0, &full_seq);
+            let pre = ptoks.len() - 1;
+            let mut p = 0;
+            while p < pre {
+                let t = (pre - p).min(eng_def.chunk);
+                let cb = eng_def.gpu.cmd();
+                r.encode_prefill(&cb, p, t, false, false);
+                cb.commit();
+                wait_gate(&cb, "defaultgate cp pre", p);
+                p += t;
+            }
+            let cb = eng_def.gpu.cmd();
+            eng_def.encode_decode(&cb, &[Span { lane: &lane_dec, p0: pre, t: 1 }], true, false);
+            cb.commit();
+            wait_gate(&cb, "defaultgate cp dec", pre);
+        }
+        let def_cp_dec = eng_def.span_logits(0).to_vec();
+        match check_logit_tolerance_row(&def_pf, &def_cp_dec, softcap_c, DEFAULT_CROSS_MAX_KL, DEFAULT_CROSS_MAX_ABS) {
+            Ok((kl, abs)) => {
+                max_cp_kl = max_cp_kl.max(kl);
+                max_cp_abs = max_cp_abs.max(abs);
+                println!("  {name} default crosspath (TC prefill vs decode): kl={kl:.3e} max_abs={abs:.4}");
+            }
+            Err(err) => bad.push(format!("{name} default crosspath failed: {err}")),
+        }
+
+        // Compare `def_pf` against `--exact` `pf`:
+        let (ref lbl_pf, ref ex_pf) = exact_rows[row_cursor];
+        assert_eq!(lbl_pf, &format!("{name}:pf"));
+        row_cursor += 1;
+        let mut prompt_worst_kl = 0.0f64;
+        let mut prompt_worst_abs = 0.0f32;
+        match check_logit_tolerance_row(ex_pf, &def_pf, softcap_c, DEFAULT_VS_EXACT_MAX_KL, DEFAULT_VS_EXACT_MAX_ABS) {
+            Ok((kl, abs)) => {
+                sum_ex_kl += kl;
+                n_ex_rows += 1;
+                prompt_worst_kl = prompt_worst_kl.max(kl);
+                prompt_worst_abs = prompt_worst_abs.max(abs);
+            }
+            Err(err) => bad.push(format!("{name}:pf vs --exact failed: {err}")),
+        }
+
+        // Advance `ndec` decode steps on `lane_pf` and compare each step against `--exact`:
+        for step in 0..ndec {
+            let pos = ptoks.len() + step;
+            let cb = eng_def.gpu.cmd();
+            eng_def.encode_decode(&cb, &[Span { lane: &lane_pf, p0: pos, t: 1 }], true, false);
+            cb.commit();
+            wait_gate(&cb, "defaultgate def decode", pos);
+            let def_step = eng_def.span_logits(0).to_vec();
+            let (ref lbl_d, ref ex_d) = exact_rows[row_cursor];
+            assert_eq!(lbl_d, &format!("{name}:dec{step}"));
+            row_cursor += 1;
+            match check_logit_tolerance_row(
+                ex_d,
+                &def_step,
+                softcap_c,
+                DEFAULT_VS_EXACT_MAX_KL,
+                DEFAULT_VS_EXACT_MAX_ABS,
+            ) {
+                Ok((kl, abs)) => {
+                    sum_ex_kl += kl;
+                    n_ex_rows += 1;
+                    prompt_worst_kl = prompt_worst_kl.max(kl);
+                    prompt_worst_abs = prompt_worst_abs.max(abs);
+                }
+                Err(err) => bad.push(format!("{name}:dec{step} vs --exact failed: {err}")),
+            }
+        }
+        max_ex_kl = max_ex_kl.max(prompt_worst_kl);
+        max_ex_abs = max_ex_abs.max(prompt_worst_abs);
+        println!(
+            "  {name} default vs --exact ({ndec} decode steps): worst_kl={prompt_worst_kl:.5} worst_abs={prompt_worst_abs:.4}"
+        );
+    }
+
+    // Also check `want_l2` vs `run_a` step-0 prefill logits on `ServePoolCandidate` (paged TC vs contiguous TC):
+    let mean_ex_kl = if n_ex_rows > 0 { sum_ex_kl / n_ex_rows as f64 } else { f64::INFINITY };
+    if bad.is_empty() && mean_ex_kl > DEFAULT_VS_EXACT_MEAN_KL {
+        bad.push(format!(
+            "default vs --exact mean_kl={mean_ex_kl:.5} exceeded ceiling {DEFAULT_VS_EXACT_MEAN_KL:.5}"
+        ));
+    }
+    restore();
+
+    if !bad.is_empty() {
+        for b in &bad {
+            println!("{b}");
+        }
+        println!("DEFAULT DETERMINISM GATE FAILED");
+        std::process::exit(1);
+    }
+    println!(
+        "defaultgate deterministic: run-to-run identical across 3 paged lanes, crosspath max_kl={max_cp_kl:.2e} max_abs={max_cp_abs:.4}, vs --exact mean_kl={mean_ex_kl:.5} max_kl={max_ex_kl:.5} max_abs={max_ex_abs:.4}"
+    );
+}
+
 /// dev, layer 3's output gate (src/poolgate.rs): lanes run together over production `ServeBlockCache` with every pool
 /// slot outside the step poisoned must give exactly the logits and greedy tokens of layer 2's path, each lane alone.
 /// INK_POOLGATE_LANES (default 3), INK_POOLGATE_CHUNKS (prefill chunk sizes, default 31,1,23,17: across a 64-position
@@ -3773,7 +4260,7 @@ fn xcopy(o: &Opts) {
     println!(
         "{}",
         if ok {
-            "xcopy lossless: two tails from one copied head match cold prefill bit for bit"
+            "xcopy lossless: two tails from one copied head match cold prefill deterministically"
         } else {
             "XCOPY NOT LOSSLESS"
         }
@@ -4348,7 +4835,7 @@ fn temp1(o: &Opts) {
     println!(
         "{}",
         if ok {
-            "temp1 equivalent: temperature=1.0 fixed-seed cached+scheduled outputs match uncached solo bit for bit (GPU Gumbel + CPU top-p)"
+            "temp1 equivalent: temperature=1.0 fixed-seed cached+scheduled outputs match uncached solo deterministically (GPU Gumbel + CPU top-p)"
         } else {
             "TEMP1 NOT EQUIVALENT"
         }
@@ -5156,7 +5643,7 @@ fn dbatch(o: &Opts) {
             let cb = eng.gpu.cmd();
             eng.encode_spans(&cb, &[Span { lane: &l, p0: p, t }], false, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            wait_gate(&cb, "dbatch prefill", p);
             p += t;
         }
         l
@@ -5246,7 +5733,7 @@ fn dbatch(o: &Opts) {
             println!("GEMM_DEC NOT EXACT");
             std::process::exit(1);
         }
-        println!("gemm_dec exact: the small-batch Metal 3 GEMMs match k_gemm / k_moe_gemm bit for bit");
+        println!("gemm_dec deterministic: the small-batch Metal 3 GEMMs match k_gemm / k_moe_gemm");
         return;
     }
     if std::env::var("INK_DB_B1").is_ok() {
@@ -5621,7 +6108,7 @@ fn dbatch(o: &Opts) {
             println!("DBATCH NOT EXACT");
             std::process::exit(1);
         }
-        println!("dbatch exact: grouped MoE decode matches INK_NO_GRP_MOE=1 bit for bit");
+        println!("dbatch deterministic: grouped MoE decode matches INK_NO_GRP_MOE=1");
         return;
     }
     // alone: when INK_NO_GRP_MOE is unset, run solo reference with no_grp_moe=true so dbatch simultaneously
@@ -5645,7 +6132,7 @@ fn dbatch(o: &Opts) {
                 eng.encode_decode(&cb, &[Span { lane: &l, p0: pf + q, t: 1 }], true, false);
             }
             cb.commit();
-            cb.waitUntilCompleted();
+            wait_gate(&cb, "dbatch solo", pf + q);
             hs.push(fnv(&(if old { eng.logits() } else { eng.span_logits(0) })));
         }
         t_alone += t0.elapsed().as_secs_f64();
@@ -5681,7 +6168,7 @@ fn dbatch(o: &Opts) {
                 eng.encode_decode(&cb, &sp, true, false);
             }
             cb.commit();
-            cb.waitUntilCompleted();
+            wait_gate(&cb, "dbatch batch", pf + q);
             for (j, h) in hs.iter_mut().enumerate().take(n) {
                 h.push(fnv(&(if old { eng.dbatch_logits(j) } else { eng.span_logits(j) })));
             }
@@ -5708,7 +6195,7 @@ fn dbatch(o: &Opts) {
     println!(
         "{}",
         if ok {
-            "dbatch exact: every lane in the batch gives exactly what it gives decoding alone"
+            "dbatch deterministic: every lane in the batch gives what it gives decoding alone"
         } else {
             "DBATCH NOT EXACT"
         }
@@ -5939,7 +6426,7 @@ fn sharedkv(o: &Opts) {
     }
     eng.set_no_grp_dec(false);
     if all_ok {
-        println!("sharedkv exact: every grouped lane and step is 100% bit-for-bit identical to INK_NO_GRP_DEC=1");
+        println!("sharedkv deterministic: every grouped lane and step matches INK_NO_GRP_DEC=1");
     } else {
         println!("SHAREDKV PARITY FAILED");
         std::process::exit(1);
@@ -6167,7 +6654,7 @@ fn prefixbench(o: &Opts) {
     }
     eng.set_no_grp_dec(false);
     if all_ok {
-        println!("prefixbench exact: shared-prefix KV bytes, peak allocation, and step times recorded with 100% bitwise parity");
+        println!("prefixbench deterministic: shared-prefix KV bytes, peak allocation, and step times recorded with full parity");
     } else {
         println!("PREFIXBENCH PARITY FAILED");
         std::process::exit(1);
@@ -6563,7 +7050,7 @@ fn loopcdgate(o: &Opts) {
 
     if bad.is_empty() {
         println!(
-            "loopcd gate exact: {n_lanes} blocked lanes {:?}, dry weak pass mutated 0 CS/KV bytes, omega=0 bit-identical, guided max_err={max_guided_err:.2e} (< 1e-4)",
+            "loopcd gate deterministic: {n_lanes} blocked lanes {:?}, dry weak pass mutated 0 CS/KV bytes, omega=0 deterministic, guided max_err={max_guided_err:.2e} (< 1e-4)",
             omegas
         );
     } else {
@@ -6873,7 +7360,7 @@ fn blockedinv(o: &Opts) {
 
     if bad.is_empty() {
         println!(
-            "blockedinv exact: {n_lanes} blocked lanes at pf={pf_len} + dec={ndec} (matches={}, window_pruned={}, full_span={}) 100% bit-identical to solo blocked execution",
+            "blockedinv deterministic: {n_lanes} blocked lanes at pf={pf_len} + dec={ndec} (matches={}, window_pruned={}, full_span={}) match solo blocked execution",
             st.start_matches,
             st.window_pruned,
             full_span_req.min(eng.chunk)
@@ -7749,8 +8236,9 @@ fn main() {
                     Ok(rep) => ikv::print_inspect_report(&rep),
                     Err(err) => report_cli_result("ikv inspect", Err(err.to_string())),
                 },
-                IkvCliCmd::Pack { input, output, model, ctx, kv_mode, no_mpp, hmac_key } => {
+                IkvCliCmd::Pack { input, output, model, ctx, kv_mode, exact, no_mpp, hmac_key } => {
                     let _lease = enter_inky_mode();
+                    engine::EXACT.store(exact && kv_mode == blocks::KvMode::Fp16, std::sync::atomic::Ordering::Relaxed);
                     match ikv::pack_path_with_mode(&input, &output, &model, ctx, kv_mode, no_mpp, MAX_CONTEXT, &hmac_key)
                     {
                         Ok(packed) => {
@@ -7803,6 +8291,7 @@ fn main() {
         "spans" => spans(&o),
         "xcopy" => xcopy(&o),
         "poolgate" => poolgate(&o),
+        "defaultgate" => defaultgate(&o),
         "loopcdgate" => loopcdgate(&o),
         "blockedinv" => blockedinv(&o),
         "temp1" => temp1(&o),

@@ -139,6 +139,9 @@ impl DecodeStep<'_> {
 pub static KV8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// process-wide default for `Engine::load`: the opt-in 4-bit WHT + Lloyd-Max K/V cache (`--kv4`; fleet default remains `--kv8` until full replay sweep)
 pub static KV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// process-wide default for `Engine::load`: lossless and fully deterministic mode (`--exact`),
+/// using the pre-v2.0.2 deterministic prefill path instead of tensor-core prefill attention.
+pub static EXACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// process-wide override for `Engine::load`: force non-MPP Metal 3 simdgroup kernels (`--no-mpp` / `INKY_DISABLE_MPP=1`)
 pub static DISABLE_MPP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Number of initial sink tokens always retained when `--full-attn-budget` pruning is active.
@@ -1674,6 +1677,7 @@ pub struct Engine {
     dstart: Cell<u32>,
     pub kv8: bool,
     pub kv4: bool,
+    pub exact: bool,
     kvb: usize,
     kv_row_bytes: usize,
     k_dc_rot_off: u32,
@@ -3632,6 +3636,7 @@ impl Engine {
             no_grp_moe: self.no_grp_moe.get(),
             split_attn: self.hgemm
                 && !self.kv8
+                && !self.exact
                 && split_attn_env(|name| std::env::var_os(name).is_some()),
             env_override: arith_env_override(|name| std::env::var_os(name).is_some()),
         }
@@ -7682,8 +7687,8 @@ impl Engine {
         let tt = t as u32;
         let es = E as u32;
         let hatt = self.hgemm; // fp16 path: k_attn_h, half q / gate, router on the fp16 FFN input
-        // prefill attention runs on the tensor cores
-        let tc_attn = hatt && !self.kv8 && std::env::var_os("INK_NO_TC_ATTN").is_none();
+        // Default prefill attention runs on the tensor cores; --exact uses the pre-v2.0.2 deterministic prefill path.
+        let tc_attn = hatt && !self.kv8 && !self.exact && std::env::var_os("INK_NO_TC_ATTN").is_none();
         // decode uses the tensor-core kernels only when INK_TC_ATTN_DEC is set: at 32 and 64 lanes they run about a
         // third as fast as the simdgroup kernels on an M5 Max
         let tc_dec = tc_attn && std::env::var_os("INK_TC_ATTN_DEC").is_some();

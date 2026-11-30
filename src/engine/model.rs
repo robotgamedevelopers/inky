@@ -151,6 +151,7 @@ impl PreparedModel {
     pub fn into_engine_mode(mut self, mode: crate::blocks::KvMode, chunk: usize) -> io::Result<Engine> {
         let kv8 = mode == crate::blocks::KvMode::Kv8;
         let kv4 = mode == crate::blocks::KvMode::Kv4;
+        let exact = !kv8 && !kv4 && EXACT.load(std::sync::atomic::Ordering::Relaxed);
         let (chip, mem) = crate::tuning::this_machine();
         let tuning = crate::tuning::select(&chip, mem);
         let disable_mpp = DISABLE_MPP.load(std::sync::atomic::Ordering::Relaxed)
@@ -225,7 +226,7 @@ impl PreparedModel {
             slot_kind: self.slot_kind, qcap: RefCell::new(None), ctr, layers: self.layers, loops: self.loops,
             tok_embd: self.tok_embd, tok_norm: self.tok_norm, output: self.output,
             output_norm: self.output_norm, output_res_query: self.output_res_query,
-            ar, abase: Cell::new(0), dstart: Cell::new(0), kv8, kv4, kvb, kv_row_bytes, k_dc_rot_off,
+            ar, abase: Cell::new(0), dstart: Cell::new(0), kv8, kv4, exact, kvb, kv_row_bytes, k_dc_rot_off,
             ba: Default::default(), chunk,
             use_mpp,
             kv_window_pct: tuning.kv_window_pct,

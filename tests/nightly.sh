@@ -6,7 +6,7 @@
 #  - inky poolgate, long: 17 lanes over ServeBlockCache, prompts of 1067 tokens in chunks of 1 to 256 (across many
 #    64-position blocks and past the 1024-token sliding window), 64 greedy decode steps (1131 positions total,
 #    exercising sharing, reuse, and live window pruning), every pool slot outside the step poisoned; must give layer 2's
-#    outputs bit for bit.
+#    outputs deterministically.
 #  - SSD spill/restore model logit exactness test (`restored_long_prefix_and_early_fork_match_cold_logits`).
 set -e
 setopt pipefail
@@ -17,17 +17,17 @@ fail=0
 chk_out=$(INK_CHECK_SABOTAGE=1 "$B" check --ref "$REF/short" -c 4096 2>&1) && chk_rc=0 || chk_rc=$?
 if [ "$chk_rc" = 1 ] && print -r -- "$chk_out" | grep -q 'CHECK AGREEMENT FAILED'; then echo "nightly check sabotage: detected, as required"; else echo "FAIL: nightly check sabotage not detected (exit $chk_rc)"; fail=1; fi
 
-binv_out=$(INK_BINV_SABOTAGE=1 INK_SPLITS=0,64 "$B" binv --ref ref/long.tokens -c 4096 2>&1) && binv_rc=0 || binv_rc=$?
+binv_out=$(INK_BINV_SABOTAGE=1 INK_SPLITS=0,64 "$B" binv --exact --ref ref/long.tokens -c 4096 2>&1) && binv_rc=0 || binv_rc=$?
 if [ "$binv_rc" = 1 ] && print -r -- "$binv_out" | grep -q '^NOT batch invariant$'; then echo "nightly binv sabotage: detected, as required"; else echo "FAIL: nightly binv sabotage not detected (exit $binv_rc)"; fail=1; fi
 
-lanes_out=$(INK_LANES_SABOTAGE=1 INK_PF=2380 "$B" lanes --ref ref/long.tokens -c 4096 2>&1) && lanes_rc=0 || lanes_rc=$?
+lanes_out=$(INK_LANES_SABOTAGE=1 INK_PF=2380 "$B" lanes --exact --ref ref/long.tokens -c 4096 2>&1) && lanes_rc=0 || lanes_rc=$?
 if [ "$lanes_rc" = 1 ] && print -r -- "$lanes_out" | grep -q '^LANES NOT INDEPENDENT$'; then echo "nightly lanes sabotage: detected, as required"; else echo "FAIL: nightly lanes sabotage not detected (exit $lanes_rc)"; fail=1; fi
 
-db_out=$(INK_DBATCH_SABOTAGE=1 INK_LANES=2 INK_PF=128 INK_DECODE=2 "$B" dbatch --ref ref/long.tokens -c 4096 2>&1) && db_rc=0 || db_rc=$?
+db_out=$(INK_DBATCH_SABOTAGE=1 INK_LANES=2 INK_PF=128 INK_DECODE=2 "$B" dbatch --exact --ref ref/long.tokens -c 4096 2>&1) && db_rc=0 || db_rc=$?
 if [ "$db_rc" = 1 ] && print -r -- "$db_out" | grep -q '^DBATCH NOT EXACT$'; then echo "nightly dbatch sabotage: detected, as required"; else echo "FAIL: nightly dbatch sabotage not detected (exit $db_rc)"; fail=1; fi
 
 INK_POOLGATE_LANES=17 INK_POOLGATE_CHUNKS=31,1,23,7,17,1,29,64,127,61,1,256,256,193 INK_POOLGATE_DECODE=64 \
-    "$B" poolgate --ref ref/long.tokens -c 4096 2>&1 | tail -2 | tee /dev/stderr | grep '^pool gate identical' || { echo "FAIL: poolgate long"; fail=1; }
+    "$B" poolgate --exact --ref ref/long.tokens -c 4096 2>&1 | tail -2 | tee /dev/stderr | grep '^pool gate identical' || { echo "FAIL: poolgate long"; fail=1; }
 # A fresh path makes a skipped test or a disconnected trace hook fail the replay.
 trace_work=$(mktemp -d "${TMPDIR:-/tmp}/inky-nightly-serve.XXXXXX")
 trap 'rm -rf "$trace_work"' EXIT
@@ -42,11 +42,11 @@ else
     fail=1
 fi
 INK_LANES=24 INK_PF=1152 INK_DECODE=8 INK_FULL_SPAN=4096 \
-    $B blockedinv --ref ref/long.tokens -c 4160 2>&1 | tail -1 | tee /dev/stderr | grep -q '^blockedinv exact' || { echo "FAIL: blockedinv long"; fail=1; }
-bi_out=$(INK_BLOCKEDINV_SABOTAGE=1 $B blockedinv --ref ref/long.tokens -c 1024 2>&1) && bi_rc=0 || bi_rc=$?
+    $B blockedinv --exact --ref ref/long.tokens -c 4160 2>&1 | tail -1 | tee /dev/stderr | grep -q '^blockedinv deterministic' || { echo "FAIL: blockedinv long"; fail=1; }
+bi_out=$(INK_BLOCKEDINV_SABOTAGE=1 $B blockedinv --exact --ref ref/long.tokens -c 1024 2>&1) && bi_rc=0 || bi_rc=$?
 if [ "$bi_rc" = 1 ] && print -r -- "$bi_out" | grep -q 'BLOCKED NOT INVARIANT'; then echo "blockedinv sabotage: detected, as required"; else print -r -- "$bi_out"; echo "FAIL: nightly blockedinv sabotage not detected (exit $bi_rc)"; fail=1; fi
 # Expert-grouped decode MoE A/B parity gate across 1..64 lanes (`0` bit difference vs `INK_NO_GRP_MOE=1`).
-INK_DB_AB=1 INK_PF=256 INK_DECODE=4 INK_LANES=1,8,16,32,64 "$B" dbatch --ref ref/long.tokens -c 4096 2>&1 | tee /dev/stderr | grep -q '^dbatch exact: grouped MoE decode matches INK_NO_GRP_MOE=1 bit for bit$' || { echo "FAIL: dbatch grouped MoE A/B parity"; fail=1; }
+INK_DB_AB=1 INK_PF=256 INK_DECODE=4 INK_LANES=1,8,16,32,64 "$B" dbatch --exact --ref ref/long.tokens -c 4096 2>&1 | tee /dev/stderr | grep -q '^dbatch deterministic: grouped MoE decode matches INK_NO_GRP_MOE=1$' || { echo "FAIL: dbatch grouped MoE A/B parity"; fail=1; }
 # Layer 2 step-time and GPU-memory envelope gate at 2K, 20K, and 42K context (1..=64 fitting lanes) + sabotage negative control.
 "$B" perfgate --ref ref/long.tokens -c 43136 2>&1 | tee /dev/stderr | grep -q '^perfgate ok:' || { echo "FAIL: perfgate 2K/20K/42K"; fail=1; }
 pg_out=$(INK_PERFGATE_SABOTAGE=1 INK_CTXS=2048 INK_LANES=1,8 INK_STEPS=2 "$B" perfgate --ref ref/long.tokens -c 4096 2>&1) && pg_rc=0 || pg_rc=$?

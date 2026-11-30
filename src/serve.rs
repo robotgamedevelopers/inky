@@ -83,6 +83,8 @@ pub struct ServeOpts {
     /// report `0` cached prompt tokens in HTTP usage fields (`--hide-cached-tokens`)
     pub hide_cached_tokens: bool,
     /// 8-bit K/V cache (`--kv8`): doubles paged BlockPool capacity (NOT exact)
+    /// Lossless and fully deterministic mode (`--exact`; uses pre-v2.0.2 deterministic prefill)
+    pub exact: bool,
     pub kv8: bool,
     /// Opt-in 4-bit WHT + Lloyd-Max K/V cache (`--kv4`): ~3.88x paged BlockPool capacity with exact FP32 retained `cs` (NOT exact KV)
     pub kv4: bool,
@@ -5914,6 +5916,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     let max_conns = crate::memd::raise_and_clamp_max_conns(MAX_CONNS, 64);
     let _mode_guard = enter_mode();
     let kv_mode = crate::blocks::KvMode::from_flags(o.kv8, o.kv4).expect("validated serve KV mode");
+    crate::engine::EXACT.store(o.exact, Ordering::Relaxed);
     crate::engine::KV8.store(o.kv8, Ordering::Relaxed);
     crate::engine::KV4.store(o.kv4, Ordering::Relaxed);
     crate::engine::DISABLE_MPP.store(o.no_mpp, Ordering::Relaxed);
@@ -12255,6 +12258,7 @@ mod tests {
             max_spill_bytes: crate::spill::DEFAULT_MAX_SPILL_BYTES,
             isolate_cache: false,
             hide_cached_tokens: false,
+            exact: false,
             kv8: false,
             kv4: false,
             no_mpp: false,
@@ -12892,7 +12896,7 @@ mod tests {
         let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
         assert!(std::path::Path::new(&model).exists(), "model not found at {model}");
 
-        // Part 1: Bit-exact FP16 and `--kv8` non-regression check (`--kv-stitch` off) against
+        // Part 1: Deterministic inference FP16 and `--kv8` non-regression check (`--kv-stitch` off) against
         // ground-truth SHA-256 digests captured on unmodified `main` (`f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`).
         //
         // Exact reproduction on `git checkout f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`:
