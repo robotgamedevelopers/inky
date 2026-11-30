@@ -12,8 +12,6 @@ With **inky**, you can:
 * Serve many coding-agent tasks at once over HTTP from one process
 * Gain additional throughput when using multiple lanes so you get done faster!
 
-**Two modes:** `--exact`: lossless and fully deterministic. Default: fast, lossy, run-to-run deterministic.
-
 [![Throughput vs. parallel lanes at 256K context on Apple M5 Max (128 GB)](docs/assets/readme-lanes-speed.svg)](docs/PERFORMANCE.md)
 
 Built by Glenn Fiedler ([yojimbo](https://github.com/mas-bandwidth/yojimbo), [netcode](https://github.com/mas-bandwidth/netcode)), Rowan Claude and [Eris](https://github.com/Eriskii/erisinky).

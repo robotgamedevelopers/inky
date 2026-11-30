@@ -2542,7 +2542,7 @@ kernel void k_attn_h_blk(device const uchar * PB [[buffer(1)]], device float * A
 // fixed-split loop in Layer 2 prefill (`k_attn_tc_fixed_b`), Layer 3 paged prefill (`k_attn_tc_fixed_blk`),
 // Layer 2 decode (`k_attn_tc_dec`), Layer 3 solo decode (`k_attn_tc_dec_solo`), Layer 3 grouped decode
 // (`k_attn_tc_grp_dec`), and sparse decode (`k_attn_tc_sparse_dec`) keeps `crosspath` (FP16 and KV4),
-// `binv`, and `blockedinv` deterministic inference.
+// `binv`, and `blockedinv` 0-ULP bit-exact.
 //
 // Softmax weights P stay in float through the `P x V` matmul2d (`float P x half V`, nq- and slot-invariant on M5)
 // in every kernel below (`sp_h` is a float tile despite its name), so `l` and `O` sum the same unrounded weights.

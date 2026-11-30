@@ -670,8 +670,8 @@ Hardening from a comprehensive audit (Aurora Muse, 2026-11-24, at be82ef3 v0.2.2
 | Time/stride axis — Tool-call grammar token fast-forwarding: advance deterministic forced JSON wrapper/schema token runs in one span instead of one step per token (later) | ❌ |
 | Weight/bus axis — Full 256-thread ring weight staging in k_moe_dec_sg8 / k_gemm_dec_sg8 (~50% -> >85% M5 Max bus, 0-bit dbatch diff) and lifting MAX_SPANS to 256 concurrent KV4 lanes (later) | ❌ |
 | Weight/tensor axis — M5 Max Int8 tensor-unit prefill GEMMs (W4A8, ~60 TOPS vs ~30 TFLOPS FP16), MMA fixed-split attention, and 3-bit WHT cold MoE expert quantization behind the quality gate (later) | ❌ |
-| Duty-cycle axis — Mixed prefill + decode steps in serve: piggyback ready decode rows onto prefill GEMM/MoE/router dispatches instead of interrupting prefill for narrow decode steps (deterministic inference) (later) | ❌ |
-| Duty-cycle/prefill axis — Dedicated ~256 MiB prefill split-partial scratch buffer and query-row K/V tile sharing in k_attn_fixed_b_blk (50–100x fewer barriered dispatches at 20K–256K+, deterministic inference) (later) | ❌ |
+| Duty-cycle axis — Mixed prefill + decode steps in serve: piggyback ready decode rows onto prefill GEMM/MoE/router dispatches instead of interrupting prefill for narrow decode steps (bit-exact) (later) | ❌ |
+| Duty-cycle/prefill axis — Dedicated ~256 MiB prefill split-partial scratch buffer and query-row K/V tile sharing in k_attn_fixed_b_blk (50–100x fewer barriered dispatches at 20K–256K+, bit-exact) (later) | ❌ |
 | Duty-cycle axis — Zero-dark-GPU step overlap: parallel/GPU top-64 candidate reduction for default top-k/top-p sampling, chunked multi-layer command-buffer commits, and GPU token pre-encoding (later) | ❌ |
 | Profile GPU waits between kernels in single-token decode on M5 Max (later) | ❌ |
 | Turn-to-turn memory axis — Seal decode-written reply K/V blocks into the prefix cache, mid-span ShortConv state capture (k_state_keep), and cheaper interior start-point window eviction (later) | ❌ |
