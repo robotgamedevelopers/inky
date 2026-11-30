@@ -120,6 +120,18 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "engine::tests::decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit",
         ),
         (
+            "src/engine/routed_decode_tests.rs",
+            "routed_sg4_decode_matches_token_order_reference",
+            ".github/workflows/nightly.yml",
+            "engine::routed_decode_tests::routed_sg4_decode_matches_token_order_reference",
+        ),
+        (
+            "src/engine/tests/lm_head.rs",
+            "decode_lm_head_matches_v203_gemm_h",
+            ".github/workflows/nightly.yml",
+            "engine::tests::lm_head::decode_lm_head_matches_v203_gemm_h",
+        ),
+        (
             "src/engine/tests.rs",
             "full_attn_budget_default_bit_identical_and_pruned_4k_coherent_on_m5",
             "tests/nightly.sh",

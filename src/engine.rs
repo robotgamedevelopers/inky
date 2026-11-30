@@ -11932,3 +11932,6 @@ mod sampling_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod routed_decode_tests;
