@@ -847,7 +847,11 @@ enum GpuStepEnd {
 }
 
 /// Poll a committed GPU step until it is terminal or `timeout` passes, with time an argument. Each round polls
-/// before reading the clock, so a terminal status observed at the deadline wins.
+/// before reading the clock, so a terminal status observed at the deadline wins. The clock starts here, at poll
+/// entry, after the step's commit and the host and spill work overlapped with it (`overlap_host_work_during_gpu`),
+/// not at the commit that specs/GpuStepTimeout.tla calls Submit: the step may have run on the GPU a little longer
+/// than `timeout` when it is declared wedged. That shifts wall-clock timing only; pool ownership is unaffected,
+/// since nothing is released before a terminal poll either way.
 fn wait_for_gpu_completion(
     stage: &str,
     timeout: Duration,
@@ -862,11 +866,11 @@ fn wait_for_gpu_completion(
         match status {
             MTLCommandBufferStatus::Completed => return GpuStepEnd::Done(Ok(())),
             MTLCommandBufferStatus::Error => {
-                if let Some(desc) = err_desc {
-                    eprintln!("[serve] Metal {stage} failed ({status:?}): {desc}");
-                } else {
-                    eprintln!("[serve] Metal {stage} failed ({status:?})");
-                }
+                // Fallible, like the deadline's diagnostic: a closed stderr must not panic the scheduler.
+                let _ = match err_desc {
+                    Some(desc) => writeln!(std::io::stderr(), "[serve] Metal {stage} failed ({status:?}): {desc}"),
+                    None => writeln!(std::io::stderr(), "[serve] Metal {stage} failed ({status:?})"),
+                };
                 return GpuStepEnd::Done(Err(format!("Metal {stage} failed")));
             }
             _ => {
@@ -902,7 +906,10 @@ fn wait_step_or_exit(
             res
         }
         GpuStepEnd::Deadline(status) => {
-            eprintln!(
+            // A fallible write: eprintln! panics when stderr is a pipe whose reader closed, and the exit must not
+            // depend on stderr.
+            let _ = writeln!(
+                std::io::stderr(),
                 "[serve] Metal {stage} still {status:?} after {}ms: exiting {EXIT_GPU_STEP_TIMEOUT} without releasing its lanes; the supervisor must restart inky",
                 timeout.as_millis()
             );
@@ -12048,8 +12055,13 @@ mod tests {
     /// stdout (a pipe to the parent) as an `EVENT` line before the next action, so the parent sees how far it got.
     /// `gpu` is when the fake GPU ends: `late` (Completed 5 s after the deadline), `completed` or `error` (on the
     /// deadline poll).
-    fn gpu_timeout_child(stage: &str, gpu: &str) {
+    fn gpu_timeout_child(stage: &str, gpu: &str, wait_for_stdin: bool) {
         use crate::blocks::{BlockIndex, BlockKind, BlockPools, BlockTable};
+        if wait_for_stdin {
+            // The parent closes its end of our stderr pipe, then releases us.
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+        }
         let event = |e: String| println!("EVENT {e}");
         let t0 = Instant::now();
         let timeout = DEFAULT_GPU_STEP_TIMEOUT;
@@ -12115,8 +12127,9 @@ mod tests {
     #[test]
     fn gpu_step_deadline_exits_before_release_or_reuse() {
         if let Ok(case) = std::env::var(GPU_TIMEOUT_CHILD) {
-            let (stage, gpu) = case.split_once(':').unwrap();
-            gpu_timeout_child(stage, gpu);
+            let mut parts = case.split(':');
+            let (stage, gpu) = (parts.next().unwrap(), parts.next().unwrap());
+            gpu_timeout_child(stage, gpu, parts.next() == Some("closed-stderr"));
             return;
         }
         let run = |stage: &str, gpu: &str| {
@@ -12133,7 +12146,30 @@ mod tests {
                 .collect();
             (out.status.code(), events, String::from_utf8_lossy(&out.stderr).into_owned())
         };
+        // stderr a pipe whose reader closed before the deadline: the diagnostic fails, the exit status must not.
+        let run_closed_stderr = |stage: &str| {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "serve::tests::gpu_step_deadline_exits_before_release_or_reuse", "--nocapture"])
+                .args(["--test-threads", "1"])
+                .env(GPU_TIMEOUT_CHILD, format!("{stage}:late:closed-stderr"))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            drop(child.stderr.take());
+            child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+            let out = child.wait_with_output().unwrap();
+            let events: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.split_once("EVENT ").map(|(_, e)| e.to_string()))
+                .collect();
+            (out.status.code(), events)
+        };
         for stage in ["prefill", "verify", "decode"] {
+            let (code, events) = run_closed_stderr(stage);
+            assert_eq!(code, Some(EXIT_GPU_STEP_TIMEOUT), "{stage} with a closed stderr: {events:?}");
+            assert_eq!(events, [format!("submit {stage} A")], "{stage} with a closed stderr");
             let (code, events, stderr) = run(stage, "late");
             assert_eq!(code, Some(EXIT_GPU_STEP_TIMEOUT), "{stage}: {events:?} {stderr}");
             assert_eq!(events, [format!("submit {stage} A")], "{stage}: nothing may follow the submit");

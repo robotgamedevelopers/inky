@@ -225,6 +225,12 @@ waiting, completed or faulted (settled), timed out, slots released and reused. T
 may end a step at any time, long after the deadline, or never. A terminal status seen on
 the deadline poll wins; a step still running at the deadline makes inky exit
 `EXIT_GPU_STEP_TIMEOUT` (`3`) at once, releasing nothing, for the supervisor to restart.
+The diagnostic is a fallible write, so a closed stderr cannot turn the exit into a panic.
+
+The model's clock starts at `Submit` (the commit). The code's starts at poll entry, after
+the commit and the host and spill work overlapped with the step, so a step may run on the
+GPU slightly longer than the timeout before it is declared wedged. That shifts wall-clock
+timing only: pool ownership is the same, since nothing is released before a terminal poll.
 
 - **Checked properties**: `TypeOK`, `NoReuseInFlight` (no slot is reused while a step
   that wrote it is in flight), `NoReleaseInFlight`, `NoScratchReuseInFlight` (no step
@@ -241,7 +247,8 @@ the deadline poll wins; a step still running at the deadline makes inky exit
   the production decision in a child test process with a fake GPU and fake clock, for each
   stage: a completion after the deadline must exit `3` with nothing after the submit (no
   return, rollback, release or reuse); completion or error on the deadline poll must
-  release only after that poll.
+  release only after that poll. With stderr a pipe whose reader closed before the deadline,
+  each stage must still exit `3` with nothing after the submit.
 
 ## Serve step bypass bound (`ServeStepBypass`)
 
