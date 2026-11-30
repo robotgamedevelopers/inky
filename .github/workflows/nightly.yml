@@ -311,6 +311,12 @@ jobs:
           out=$(cargo test --locked --bins --release engine::tests::k_attn_b_and_blk_are_split_invariant_across_sliding_window -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo 'k_attn_b split-invariance: expected exactly 1 passed; 0 failed' >&2; exit 1; }
+      - name: GPU 4 KiB specialized decode GEMM and MoE bit-identity
+        if: ${{ !cancelled() }}
+        run: |
+          out=$(cargo test --locked --bins --release engine::tests::decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo 'decode_sg4_4k bit-identity: expected exactly 1 passed; 0 failed' >&2; exit 1; }
       - name: GPU tensor-core fixed-split 0-ULP cross-kernel regression
         if: ${{ !cancelled() }}
         run: |
