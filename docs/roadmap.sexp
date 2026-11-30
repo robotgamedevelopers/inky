@@ -1600,6 +1600,7 @@
      ("width-card-prefix-kv" "Shared prefix KV for lanes working the same card")
      ("width-lane-memory" "Memory per lane, measured at nova-sprint's real contexts and cut where lanes are memory-bound")
      ("width-reliability" "Reliability under load: hours at full width with no stall, drop or wrong reply")
+     ("width-floodgates" "Floodgates: shallow-loop multi-token drafting for a looped model, judged at lane width")
      )
    :columns (("done" "done"))
    :cells (
@@ -1608,6 +1609,7 @@
      ("width-card-prefix-kv" "done" "t-width-card-prefix-kv")
      ("width-lane-memory" "done" "t-width-lane-memory")
      ("width-reliability" "done" "t-width-reliability")
+     ("width-floodgates" "done" "t-width-floodgates")
      ))
   (:id "modes" :type :roadmap :title "Mode policy (decided 2026-11-29)"
    :rows (
@@ -1633,6 +1635,7 @@
    :note "Why: lanes are what width is made of, and memory caps them (docs/README.md: about 41 MiB plus 8.5 KiB per token in the default mode). Measure nova-sprint's real context lengths per lane, and cut per-lane memory (scratch, window pools, KV) where the lane count is memory-bound. Measure: lanes that fit in the MacBook Pro's memory at nova-sprint's context distribution, and the benchmark score at that width.")
   (:id "t-width-reliability" :type :task :title "Reliability under load" :state :todo
    :note "Why: a lane that stalls or a reply that comes back malformed costs nova-sprint a card, which erases speed gains. Measure: hours of nova-sprint's real traffic at full width with zero stalls, dropped requests, malformed tool calls or server restarts; every failure found becomes a test (the soak of layer 8 extended to nova-sprint's load).")
+  (:id "t-width-floodgates" :type :task :title "Floodgates: shallow-loop multi-token drafting for a looped model, judged at lane width" :state :todo :note "Glenn, 2026-11-29. Paper: Suleymanzade et al., Looped Models are Fast Multi-Token Predictors, arXiv 2611.33896 (https://arxiv.org/abs/2611.33896). Inkling is a looped model, so its shallow loops could draft several tokens from the deep pass's prefix KV and the full depth verify them losslessly (up to 7.5x reported). Open questions: whether Inkling's loops draft usefully without the paper's all-depth training and LoRA drafter; whether the gain survives batched decode at 16-40 lanes; whether drafts can serve as cheap varied candidates for best-of-N and review lanes. Measured on the MacBook Pro M5 Max with the schema benchmark before any adoption; it fits a mode only if it is lossless in --exact or measured faster in the default.")
   (:id "t-mode-exact" :type :task :title "--exact: lossless and fully deterministic; the reference, frozen" :state :todo
    :note "Decided 2026-11-29. Why: one mode must be the truth the others are checked against. --exact (16-bit KV, no sparse top-k or kv-stitch) stays lossless and bit-for-bit deterministic, is frozen, and gets no speed work. Measure: crosspath and the golden checks stay exact on every release.")
   (:id "t-mode-default" :type :task :title "Default: fast, lossy, run-to-run deterministic, with tolerance checks" :state :todo
