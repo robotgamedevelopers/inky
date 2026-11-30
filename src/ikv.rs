@@ -2562,43 +2562,73 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ikv_fp16_cartridge_distinguishes_exact_tensor_core_and_legacy_untagged_fingerprints() {
+        #[test]
+    fn ikv_cartridge_distinguishes_all_effective_backends_precisions_and_legacy_untagged() {
         use crate::blocks::PrefillArithMode;
         let dir = ScopedTestDir::new("ikv-arith-fp");
         let key = IkvHmacKey::from_bytes(b"0123456789abcdef0123456789abcdef").unwrap();
         let raw_gguf_fp = 0x1122_3344_5566_7788u64;
-        let exact_fp = PrefillArithMode::DeterministicSimd.persisted_model_fingerprint(raw_gguf_fp);
-        let tc_fp = PrefillArithMode::TensorCore.persisted_model_fingerprint(raw_gguf_fp);
-        assert_ne!(exact_fp, tc_fp);
-        assert_ne!(exact_fp, raw_gguf_fp);
-        assert_ne!(tc_fp, raw_gguf_fp);
 
-        let exact_cart = dir.path().join("exact_packed.ikv");
-        let tc_cart = dir.path().join("tc_packed.ikv");
         let legacy_cart = dir.path().join("legacy_untagged.ikv");
-        write_synthetic_cartridge_opts(&exact_cart, 2, 65536, exact_fp, false, 64, Some(&key));
-        write_synthetic_cartridge_opts(&tc_cart, 2, 65536, tc_fp, false, 64, Some(&key));
         write_synthetic_cartridge_opts(&legacy_cart, 2, 65536, raw_gguf_fp, false, 64, Some(&key));
+        let v1_simd_cart = dir.path().join("v1_ambiguous_simd_fp16.ikv");
+        write_synthetic_cartridge_opts(&v1_simd_cart, 2, 65536, raw_gguf_fp ^ 0x494E_4B59_534D_3233, false, 64, Some(&key));
+        let v1_tc_cart = dir.path().join("v1_tc_fp16.ikv");
+        write_synthetic_cartridge_opts(&v1_tc_cart, 2, 65536, raw_gguf_fp ^ 0x494E_4B59_5443_3233, false, 64, Some(&key));
+        let v1_kv8_cart = dir.path().join("v1_ambiguous_simd_kv8.ikv");
+        write_synthetic_cartridge_opts(&v1_kv8_cart, 1, 65536, raw_gguf_fp ^ 0x494E_4B59_534D_3233, false, 64, Some(&key));
+        let legacy_kv8_cart = dir.path().join("legacy_untagged_kv8.ikv");
+        write_synthetic_cartridge_opts(&legacy_kv8_cart, 1, 65536, raw_gguf_fp, false, 64, Some(&key));
 
-        assert!(MountedIkv::open_verified(&exact_cart, Some(2), Some(65536), Some(exact_fp), Some(false), Some(&key)).is_ok());
-        assert!(MountedIkv::open_verified(&tc_cart, Some(2), Some(65536), Some(tc_fp), Some(false), Some(&key)).is_ok());
-
-        for bad_path in [&exact_cart, &legacy_cart] {
-            let err = MountedIkv::open_verified(bad_path, Some(2), Some(65536), Some(tc_fp), Some(false), Some(&key)).unwrap_err();
-            assert!(
-                matches!(err, IkvError::ModelFingerprintMismatch { .. }) && err.to_string().contains("rule model_fingerprint"),
-                "expected ModelFingerprintMismatch for {}, got: {err}",
-                bad_path.display()
-            );
+        let mut mode_carts = Vec::new();
+        for (idx, &mode) in PrefillArithMode::ALL.iter().enumerate() {
+            let fp = mode.persisted_model_fingerprint(raw_gguf_fp);
+            assert_ne!(fp, raw_gguf_fp, "{mode:?} tag must never be zero");
+            let no_mpp = mode == PrefillArithMode::Metal3SimdF32;
+            let p = dir.path().join(format!("mode_{idx}.ikv"));
+            write_synthetic_cartridge_opts(&p, 2, 65536, fp, no_mpp, 64, Some(&key));
+            mode_carts.push((mode, fp, no_mpp, p));
         }
-        for bad_path in [&tc_cart, &legacy_cart] {
-            let err = MountedIkv::open_verified(bad_path, Some(2), Some(65536), Some(exact_fp), Some(false), Some(&key)).unwrap_err();
+
+        for (i, &(mode_i, fp_i, no_mpp_i, ref path_i)) in mode_carts.iter().enumerate() {
+            // Same-backend open succeeds:
             assert!(
-                matches!(err, IkvError::ModelFingerprintMismatch { .. }) && err.to_string().contains("rule model_fingerprint"),
-                "expected ModelFingerprintMismatch for {}, got: {err}",
-                bad_path.display()
+                MountedIkv::open_verified(path_i, Some(2), Some(65536), Some(fp_i), Some(no_mpp_i), Some(&key)).is_ok(),
+                "same-backend open failed for {mode_i:?}"
             );
+            // Legacy untagged and pre-backend-split v1-tagged cartridges (both FP16 kvb=2 and KV8 kvb=1) are rejected:
+            for (kvb_expect, stale_cart) in [
+                (2u32, &legacy_cart),
+                (2u32, &v1_simd_cart),
+                (2u32, &v1_tc_cart),
+                (1u32, &v1_kv8_cart),
+                (1u32, &legacy_kv8_cart),
+            ] {
+                let stale_err =
+                    MountedIkv::open_verified(stale_cart, Some(kvb_expect), Some(65536), Some(fp_i), None, Some(&key))
+                        .unwrap_err();
+                assert!(
+                    matches!(stale_err, IkvError::ModelFingerprintMismatch { .. })
+                        && stale_err.to_string().contains("rule model_fingerprint"),
+                    "expected ModelFingerprintMismatch for {} under {mode_i:?}, got: {stale_err}",
+                    stale_cart.display()
+                );
+            }
+
+            // Every other backend/precision cartridge is rejected in both directions:
+            for (j, &(mode_j, fp_j, _no_mpp_j, ref path_j)) in mode_carts.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                assert_ne!(fp_i, fp_j, "{mode_i:?} and {mode_j:?} fingerprints must differ");
+                let err_fp =
+                    MountedIkv::open_verified(path_j, Some(2), Some(65536), Some(fp_i), None, Some(&key)).unwrap_err();
+                assert!(
+                    matches!(err_fp, IkvError::ModelFingerprintMismatch { .. })
+                        && err_fp.to_string().contains("rule model_fingerprint"),
+                    "expected ModelFingerprintMismatch opening {mode_j:?} under {mode_i:?}, got: {err_fp}"
+                );
+            }
         }
     }
 }

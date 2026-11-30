@@ -764,38 +764,54 @@ impl SpillStore {
     /// Fails closed with [`SpillError::ModeMismatch`] if `prefill.arith` records a different arithmetic
     /// family OR if pre-existing `.blk` / `spill.idx` files lack an arithmetic stamp (legacy untagged state).
     pub fn verify_or_stamp_prefill_arith(&mut self, arith: crate::blocks::PrefillArithMode) -> Result<(), SpillError> {
+        match self.prefill_arith_mismatch(arith)? {
+            None => Ok(()),
+            Some(_) => Err(SpillError::ModeMismatch { expected: self.kvb, found: self.kvb }),
+        }
+    }
+
+    /// Stamp a fresh store or return a trusted description of the incompatible arithmetic.
+    fn prefill_arith_mismatch(&self, arith: crate::blocks::PrefillArithMode) -> Result<Option<&'static str>, SpillError> {
+        use std::io::Read;
+
+        const LIMIT: u64 = 256;
+        const INVALID: &str = "invalid-prefill-arith";
         let marker = self.dir.join(SPILL_ARITH_MARKER_FILENAME);
-        if let Ok(meta) = fs::symlink_metadata(&marker) {
-            if !meta.file_type().is_file() || meta.len() > 256 {
-                return Err(SpillError::ModeMismatch { expected: self.kvb, found: self.kvb });
+        match fs::symlink_metadata(&marker) {
+            Ok(meta) if !meta.is_file() || meta.len() > LIMIT => return Ok(Some(INVALID)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !self.entries.is_empty() || fs::symlink_metadata(self.dir.join(SPILL_INDEX_FILENAME)).is_ok() {
+                    return Ok(Some("untagged-legacy-prefill"));
+                }
+                let stamped = format!("{}\n", arith.spill_marker_line());
+                self.write_arith_marker_atomic(stamped.as_bytes())?;
+                return Ok(None);
             }
-            let mut opts = OpenOptions::new();
-            opts.read(true);
-            #[cfg(unix)]
-            {
-                opts.custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut file = opts.open(&marker)?;
-            let mut buf = Vec::with_capacity(meta.len() as usize);
-            io::Read::read_to_end(&mut file, &mut buf)?;
-            let Ok(text) = std::str::from_utf8(&buf) else {
-                return Err(SpillError::ModeMismatch { expected: self.kvb, found: self.kvb });
-            };
-            let Some(found) = crate::blocks::PrefillArithMode::from_spill_marker_line(text) else {
-                return Err(SpillError::ModeMismatch { expected: self.kvb, found: self.kvb });
-            };
-            if found != arith {
-                return Err(SpillError::ModeMismatch { expected: self.kvb, found: self.kvb });
-            }
-            return Ok(());
+            Err(e) => return Err(e.into()),
         }
-        // Reject untagged legacy directories that already contain spilled blocks or an index.
-        if !self.entries.is_empty() || fs::symlink_metadata(self.dir.join(SPILL_INDEX_FILENAME)).is_ok() {
-            return Err(SpillError::ModeMismatch { expected: self.kvb, found: self.kvb });
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = opts.open(marker)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > LIMIT {
+            return Ok(Some(INVALID));
         }
-        let stamped = format!("{}
-", arith.spill_marker_line());
-        self.write_arith_marker_atomic(stamped.as_bytes())
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        file.take(LIMIT + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > LIMIT {
+            return Ok(Some(INVALID));
+        }
+        let found = std::str::from_utf8(&buf).ok()
+            .and_then(crate::blocks::PrefillArithMode::from_spill_marker_line);
+        Ok(match found {
+            Some(mode) if mode == arith => None,
+            Some(mode) => Some(mode.spill_marker_line()),
+            None => Some(INVALID),
+        })
     }
 
     /// Verify or stamp `arith` on an opened [`SpillStore`], or on [`SpillError::ModeMismatch`]
@@ -815,23 +831,18 @@ impl SpillStore {
     }
 
     pub fn verify_or_rotate_prefill_arith_at(
-        mut self,
+        self,
         mode: crate::blocks::KvMode,
         kv4_digest: Option<[u8; 32]>,
         arith: crate::blocks::PrefillArithMode,
         unix_ts: u64,
     ) -> Result<(Self, Option<StaleSpillRotation>), SpillError> {
-        match self.verify_or_stamp_prefill_arith(arith) {
-            Ok(()) => Ok((self, None)),
-            Err(SpillError::ModeMismatch { found, .. }) => {
-                let old_arith_desc = fs::read_to_string(self.dir.join(SPILL_ARITH_MARKER_FILENAME))
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "untagged-legacy-prefill".into());
+        match self.prefill_arith_mismatch(arith)? {
+            None => Ok((self, None)),
+            Some(old_arith_desc) => {
                 let old_mode_desc = format!(
                     "{}, {}",
-                    Self::describe_existing_spill_dir(&self.dir, found),
+                    Self::describe_existing_spill_dir(&self.dir, self.kvb),
                     old_arith_desc
                 );
                 let new_mode_desc = format!(
@@ -848,7 +859,6 @@ impl SpillStore {
                 fresh.verify_or_stamp_prefill_arith(arith)?;
                 Ok((fresh, Some(StaleSpillRotation { moved_to, old_mode_desc, new_mode_desc })))
             }
-            Err(e) => Err(e),
         }
     }
 
