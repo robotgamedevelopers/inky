@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Measure fleet replay with a fresh local Inky process for each leg."""
+import argparse
+import contextlib
+import csv
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import signal
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+from benchlib.results import comparisons, health_metrics, replay_row, sweep_result
+
+TOOLS = Path(__file__).resolve().parent
+PROFILE = TOOLS / "benchlib/fleet.json"
+
+
+def guard(profile):
+    if platform.system() != "Darwin" or "MacBook" not in subprocess.check_output(
+            ["system_profiler", "SPHardwareDataType"], text=True):
+        raise RuntimeError("run on the reserved MacBook")
+    if os.getloadavg()[0] > os.cpu_count() / 4:
+        raise RuntimeError("1-minute load exceeds one quarter of logical CPUs")
+    processes = subprocess.check_output(["ps", "-axo", "comm="], text=True)
+    if any(Path(line.strip()).name == "Runner.Worker" for line in processes.splitlines()):
+        raise RuntimeError("Runner.Worker is active")
+    for family, address in [(socket.AF_INET6, "::"), (socket.AF_INET, "0.0.0.0")]:
+        for port in [profile["production_port"], profile["bench_port"]]:
+            with socket.socket(family) as probe:
+                probe.bind((address, port))
+
+
+@contextlib.contextmanager
+def running(argv, **kwargs):
+    proc = subprocess.Popen(argv, **kwargs)
+    try:
+        yield proc
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def health(url):
+    with urllib.request.urlopen(url + "/health", timeout=3) as response:
+        info = json.load(response)
+    if info.get("ok") is not True:
+        raise RuntimeError("server unhealthy")
+    return info
+
+
+def wait_ready(server, url):
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        if server.poll() is not None:
+            raise RuntimeError(f"server exited with {server.returncode}")
+        try:
+            return health(url)
+        except (OSError, RuntimeError):
+            time.sleep(0.25)
+    raise TimeoutError("server readiness timed out")
+
+
+def table(directory, name, rows, note=""):
+    headers = list(dict.fromkeys(key for row in rows for key in row))
+    with (directory / (name + ".tsv")).open("w") as out:
+        writer = csv.DictWriter(out, headers, delimiter="\t", restval="n/a")
+        writer.writeheader()
+        writer.writerows(rows)
+    lines = [headers, ["---"] * len(headers)]
+    lines.extend([str(row.get(key, "n/a")) for key in headers] for row in rows)
+    (directory / (name + ".md")).write_text("\n".join("| " + " | ".join(line) + " |" for line in lines)
+                                           + "\n\n" + note + "\n")
+
+
+def run_leg(args, profile, replay, directory, binary, width):
+    directory.mkdir()
+    bind = f"127.0.0.1:{profile['bench_port']}"
+    url = "http://" + bind
+    with tempfile.TemporaryDirectory(dir=directory) as private, (directory / "server.log").open("w") as log:
+        spill = Path(private) / "spill"
+        records = Path(private) / "records"
+        spill.mkdir(mode=0o700)
+        records.mkdir(mode=0o700)
+        requested = profile["max_spans"] if width == "max" else width
+        substitutions = dict(width=requested, model=str(args.model), spill=spill, records=records, bind=bind)
+        argv = [item.format(**substitutions) for item in profile["serve"]]
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("INK_", "INKY_"))}
+        with running([binary, *argv], stdout=log, stderr=subprocess.STDOUT, env=env) as server:
+            initial = wait_ready(server, url)
+            (directory / "health-start.json").write_text(json.dumps(initial, indent=2))
+            if width == "max":
+                width = initial["max_admitted_lanes"]
+            target = math.ceil(profile["cards_per_lane"] * width)
+            if initial["max_admitted_lanes"] < width:
+                raise RuntimeError(f"requested {width} lanes, server admits {initial['max_admitted_lanes']}")
+            tsv = directory / "replay.tsv"
+            subprocess.run([replay, "--url", url, "--input", args.input, "--lanes", str(width),
+                            "--cards", str(target), "--server-pid", str(server.pid), "--out-tsv", tsv,
+                            "--out-md", directory / "replay.md", *profile["replay"]], check=True)
+            final = health(url)
+            (directory / "health-end.json").write_text(json.dumps(final, indent=2))
+            row = replay_row(tsv.read_text(), width)
+            row.update(health_metrics(final))
+            return row, int(row["cards_completed"]) == target and int(row["errors"]) == 0
+
+
+def digest(path):
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("sweep", "ab"))
+    for name in ("base", "out"):
+        parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--widths", help="comma-separated sweep widths, or one A/B width", required=True)
+    parser.add_argument("--repeats", type=int, default=1)
+    args = parser.parse_args()
+    profile = json.loads(PROFILE.read_text())
+    args.model = Path(profile["model"]).expanduser()
+    args.input = Path(profile["fixture"])
+    parts = args.widths.split(",")
+    use_max = parts[-1] == "max" and args.mode == "sweep"
+    try:
+        widths = [int(item) for item in (parts[:-1] if use_max else parts)]
+    except ValueError:
+        parser.error("use numeric widths and an optional final max in sweep mode")
+    if widths != sorted(set(widths)) or any(w < 1 or w > profile["max_spans"] for w in widths) or args.repeats < 1:
+        parser.error("positive repeats and strictly increasing positive widths required")
+    if use_max:
+        widths.append("max")
+    if args.mode == "ab" and (not args.candidate or len(widths) != 1):
+        parser.error("ab needs --candidate and one width")
+    for name in ("base", "candidate", "model", "input"):
+        if getattr(args, name):
+            setattr(args, name, getattr(args, name).resolve(strict=True))
+    guard(profile)
+    fixture_digest = digest(args.input)
+    if fixture_digest != profile["fixture_sha256"]:
+        parser.error("fleet capture differs from the checked-in SHA-256 pin")
+    args.out = args.out.resolve()
+    args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    (args.out / "profile.json").write_bytes(PROFILE.read_bytes())
+    binaries = {"A": digest(args.base)}
+    if args.candidate:
+        binaries["B"] = digest(args.candidate)
+    manifest = dict(binaries=binaries, widths=widths, repeats=args.repeats, model=str(args.model),
+                    fleet_input=str(args.input), fixture_sha256=fixture_digest, profile_sha256=digest(PROFILE))
+    (args.out / "run.json").write_text(json.dumps(manifest, indent=2))
+    rows = []
+    with running(["caffeinate", "-dimsu", "-w", str(os.getpid())]), tempfile.TemporaryDirectory() as scratch:
+        fixture = Path(scratch) / args.input.name
+        shutil.copyfile(args.input, fixture)
+        if digest(fixture) != fixture_digest:
+            raise RuntimeError("fleet capture changed during setup")
+        args.input = fixture
+        replay = Path(scratch) / "replay"
+        subprocess.run(["go", "build", "-o", replay, "."], cwd=TOOLS / "replay", check=True)
+        for repeat in range(1, args.repeats + 1):
+            for width in widths:
+                for build in ("ABBA" if args.mode == "ab" else "A"):
+                    leg = len(rows) + 1
+                    binary = args.base if build == "A" else args.candidate
+                    row, valid = run_leg(args, profile, replay, args.out / f"leg-{leg}", binary, width)
+                    rows.append(dict(leg=leg, repeat=repeat, build=build, **row))
+                    table(args.out, "legs", rows)
+                    if not valid:
+                        raise RuntimeError("incomplete or errored replay, see legs.tsv")
+            if args.mode == "ab":
+                table(args.out, "comparison", comparisons(rows))
+        if args.mode == "sweep":
+            table(args.out, "legs", rows, sweep_result(rows))
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: exit(143))
+    main()
