@@ -13586,7 +13586,7 @@ mod tests {
                 ));
             }
             // Discretionary ~2.65x guard band over the single observed 0.0226 worst-step KL
-            // (gated mean KL <= 0.0029, 8/8 greedy agreement) on M5 tensor-core prefill with
+            // (gated mean KL <= 0.00292, 8/8 greedy agreement) on M5 tensor-core prefill with
             // unaligned (+19/+37) Zero-RoPE stitch; no repeated-run noise distribution or
             // rounding-vs-stitch separation has been measured yet.
             if gate_content_kl && (!mean_kl.is_finite() || !worst_kl.is_finite() || mean_kl >= 0.01 || worst_kl >= 0.06) {
