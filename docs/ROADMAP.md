@@ -739,6 +739,8 @@ inky's definition of done, and the work that serves nova-sprint's width plan (ma
 | Shared prefix KV for lanes working the same card | ❌ |
 | Memory per lane, measured at nova-sprint's real contexts and cut where lanes are memory-bound | ❌ |
 | Reliability under load: hours at full width with no stall, drop or wrong reply | ❌ |
+| End a lane that has fallen into a repetition loop, so its slot and memory go to the next card | ❌ |
+| Measure KV stitching on cards at full width, and keep it the serve default only if the pass rate holds | ❌ |
 | complete | 0% |
 
 [Source data](roadmap.sexp)

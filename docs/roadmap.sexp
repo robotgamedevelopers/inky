@@ -1600,6 +1600,8 @@
      ("width-card-prefix-kv" "Shared prefix KV for lanes working the same card")
      ("width-lane-memory" "Memory per lane, measured at nova-sprint's real contexts and cut where lanes are memory-bound")
      ("width-reliability" "Reliability under load: hours at full width with no stall, drop or wrong reply")
+     ("width-loop-guard" "End a lane that has fallen into a repetition loop, so its slot and memory go to the next card")
+     ("width-stitch-cards" "Measure KV stitching on cards at full width, and keep it the serve default only if the pass rate holds")
      )
    :columns (("done" "done"))
    :cells (
@@ -1608,6 +1610,8 @@
      ("width-card-prefix-kv" "done" "t-width-card-prefix-kv")
      ("width-lane-memory" "done" "t-width-lane-memory")
      ("width-reliability" "done" "t-width-reliability")
+     ("width-loop-guard" "done" "t-width-loop-guard")
+     ("width-stitch-cards" "done" "t-width-stitch-cards")
      ))
   (:id "modes" :type :roadmap :title "Mode policy (decided 2026-11-29)"
    :rows (
@@ -1633,6 +1637,12 @@
    :note "Why: lanes are what width is made of, and memory caps them (docs/README.md: about 41 MiB plus 8.5 KiB per token in the default mode). Measure nova-sprint's real context lengths per lane, and cut per-lane memory (scratch, window pools, KV) where the lane count is memory-bound. Measure: lanes that fit in the MacBook Pro's memory at nova-sprint's context distribution, and the benchmark score at that width.")
   (:id "t-width-reliability" :type :task :title "Reliability under load" :state :todo
    :note "Why: a lane that stalls or a reply that comes back malformed costs nova-sprint a card, which erases speed gains. Measure: hours of nova-sprint's real traffic at full width with zero stalls, dropped requests, malformed tool calls or server restarts; every failure found becomes a test (the soak of layer 8 extended to nova-sprint's load).")
+  (:id "t-width-loop-guard" :type :task :title "End a lane that has fallen into a repetition loop" :state :todo
+   :evidence ("https://github.com/djkz/inkling-ikv")
+   :note "Why: inky has no repetition check, so a lane caught in a loop keeps its slot and its KV until max_tokens, which overnight can be hours of lost width. Idea from djkz/inkling-ikv (GPL-3.0-or-later, as inky), read 2026-11-30: a small detector over recent output that stops the generation. Risk: code is legitimately repetitive (tables, test vectors), so watch only the thinking span by default, or use a much looser threshold on code. Count every firing, and end the request with a stop reason the client can see. Measure: lane-hours lost to loops before and after, false stops found by reading every firing in a card run, and cards per hour at the same pass rate.")
+  (:id "t-width-stitch-cards" :type :task :title "Measure KV stitching on cards at full width" :state :todo
+   :evidence ("src/main.rs: serve_args (--kv-stitch, default on)" "src/serve/block_cache.rs: plan_stitches" "https://github.com/djkz/inkling-ikv")
+   :note "Why: cards share long spans (the schema spec docs, the briefs) past the point where their prefixes diverge, around the first 8K tokens, so without stitching each lane prefills the same spec text again. Serve enables Zero-RoPE stitching by default (t-later-kv-stitch-ikv) but it has only been checked by KL on short samples, never on card outcomes. djkz/inkling-ikv's own numbers for the same approach rest on tiny samples, and its 3-bit variant blurred which file a passage came from. Add counters for stitch hit rate, tokens reused and memory saved per lane, then run the card benchmark with --kv-stitch and --no-kv-stitch. Measure: cards per hour and pass rate, on and off; if on loses pass rate, the serve default becomes off.")
   (:id "t-mode-exact" :type :task :title "--exact: lossless and fully deterministic; the reference, frozen" :state :todo
    :note "Decided 2026-11-29. Why: one mode must be the truth the others are checked against. --exact (16-bit KV, no sparse top-k or kv-stitch) stays lossless and bit-for-bit deterministic, is frozen, and gets no speed work. Measure: crosspath and the golden checks stay exact on every release.")
   (:id "t-mode-default" :type :task :title "Default: fast, lossy, run-to-run deterministic, with tolerance checks" :state :todo
