@@ -1538,7 +1538,7 @@ impl ServeBlockCache {
         toks: &[u32],
         exact_at: usize,
     ) -> Option<(usize, Vec<u8>)> {
-        // INVARIANT (ApproxOwned): an approximate start serves only its own conversation in its own auth scope
+        // INVARIANT (ApproxOwned, specs/ApproxStarts.tla): an approximate start serves only its own conversation in its own auth scope
         // (`approx_namespace(namespace, owner)`), only with `approx_retain` (never `--exact`), and only on an exact
         // token-prefix match; a request without a conversation id (`owner == 0`) gets exact starts only.
         if !self.approx_retain || state.owner == 0 || toks.len() <= 1 {

@@ -377,6 +377,12 @@ check KvStitchShortHeal KvStitch HealingWindowCovered
 check KvStitchShortLeftHeal KvStitch HealingWindowCovered
 check KvStitchContaminate KvStitch ExactCacheUncontaminated
 check KvStitchNoQuarantine KvStitch QuarantinedIkvDisabled
+check ApproxStarts ApproxStarts
+check ApproxStartsIgnoreOwner ApproxStarts ApproxOwned
+check ApproxStartsIntoExact ApproxStarts ExactOnlyExact
+check ApproxStartsExactMode ApproxStarts ApproxOwned
+check ApproxStartsAnonymous ApproxStarts ApproxOwned
+check ApproxStartsRestitch ApproxStarts NoChainedStitch
 check ChunkedCommit ChunkedCommit
 check ChunkedCommit2 ChunkedCommit
 check ChunkedCommitLastOnly ChunkedCommit OkImpliesAllDone
