@@ -74,6 +74,8 @@ pub struct ResponseMetrics {
     pub delivery_status: Option<DeliveryStatus>,
     /// Where the request's saved work came from and what it saved (token counts and ms only; never prompt text).
     pub reuse: Option<Value>,
+    /// Per-request scheduler fairness (`response.sched`). Absent on records written before this field.
+    pub sched: Option<crate::fairness::SchedSnapshot>,
 }
 
 impl ResponseMetrics {
@@ -100,6 +102,9 @@ impl ResponseMetrics {
         }
         if let Some(reuse) = &self.reuse {
             response["reuse"] = reuse.clone();
+        }
+        if let Some(sched) = &self.sched {
+            response["sched"] = sched.to_json();
         }
         response
     }
@@ -150,6 +155,7 @@ impl ResponseMetrics {
             generation_finish_reason,
             delivery_status,
             reuse: obj.get("reuse").cloned(),
+            sched: obj.get("sched").map(crate::fairness::SchedSnapshot::from_json).transpose()?,
             prompt_tokens,
             completion_tokens,
             ttft_ms,
@@ -957,6 +963,7 @@ mod tests {
             prompt_tokens: 6564, completion_tokens: 5, ttft_ms: 1, total_ms: 2, queue_ms: 0, prefill_ms: 1, decode_ms: 1,
             finish_reason: "stop".into(), status_code: 200, generation_finish_reason: None, delivery_status: None,
             reuse: Some(reuse.clone()),
+            sched: None,
         };
         let v = m.to_json();
         assert_eq!(v["reuse"], reuse);
@@ -1010,6 +1017,7 @@ mod tests {
                 generation_finish_reason: None,
                 delivery_status: None,
                 reuse: None,
+            sched: None,
             },
         };
 
@@ -1114,6 +1122,7 @@ mod tests {
                 generation_finish_reason: None,
                 delivery_status: None,
                 reuse: None,
+            sched: None,
             },
         };
         let line = serde_json::to_string(&entry.to_json()).unwrap();
@@ -1156,6 +1165,7 @@ mod tests {
                 generation_finish_reason: None,
                 delivery_status: None,
                 reuse: None,
+            sched: None,
             },
         };
         let entries = vec![
@@ -1209,6 +1219,7 @@ mod tests {
                         generation_finish_reason: None,
                         delivery_status: None,
                         reuse: None,
+            sched: None,
                     },
                 }));
             }
@@ -1306,6 +1317,7 @@ mod tests {
                     generation_finish_reason: None,
                     delivery_status: None,
                     reuse: None,
+            sched: None,
                 },
             });
         }
@@ -1346,6 +1358,7 @@ mod tests {
                 generation_finish_reason: None,
                 delivery_status: None,
                 reuse: None,
+            sched: None,
             },
         });
         assert!(ok);
@@ -1396,6 +1409,7 @@ mod tests {
                 generation_finish_reason: None,
                 delivery_status: None,
                 reuse: None,
+            sched: None,
             },
         };
         assert!(rec.record(mk()));
@@ -1427,6 +1441,7 @@ mod tests {
                 generation_finish_reason: None,
                 delivery_status: None,
                 reuse: None,
+            sched: None,
             },
         };
         let sample_len = serde_json::to_vec(&mk(200).to_json()).unwrap().len() + 1;
@@ -1491,6 +1506,7 @@ mod tests {
                 generation_finish_reason: None,
                 delivery_status: None,
                 reuse: None,
+            sched: None,
             },
         };
         let mut raw = Vec::new();
@@ -1549,6 +1565,7 @@ mod tests {
                 generation_finish_reason: None,
                 delivery_status: None,
                 reuse: None,
+            sched: None,
             },
         };
         let mut valid_line = serde_json::to_vec(&valid_entry.to_json()).unwrap();
@@ -1605,6 +1622,7 @@ mod tests {
                 generation_finish_reason: None,
                 delivery_status: None,
                 reuse: None,
+            sched: None,
             },
         };
         let stats = {
@@ -1686,6 +1704,7 @@ mod tests {
                     generation_finish_reason: None,
                     delivery_status: None,
                     reuse: None,
+            sched: None,
                 },
             }));
         }

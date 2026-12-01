@@ -5,6 +5,7 @@ mod cache_scheduler;
 mod cache_trace;
 mod dspark;
 mod engine;
+mod fairness;
 mod gguf;
 mod ikv;
 mod json_grammar;
@@ -337,6 +338,17 @@ fn ink_file_reuse(value: Result<String, std::env::VarError>) -> Result<bool, Str
     Ok(ink_switch("INK_FILE_REUSE", value, parse)?.unwrap_or(false))
 }
 
+/// `INK_REQUEST_FAIRNESS`: internal experiment switch (AGENTS.md rule 2). 1: record per-request
+/// fairness on `response.sched`; unset or 0, off.
+fn ink_request_fairness(value: Result<String, std::env::VarError>) -> Result<bool, String> {
+    let parse = |name: &str, value: &str| match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("{name} must be 0 or 1")),
+    };
+    Ok(ink_switch("INK_REQUEST_FAIRNESS", value, parse)?.unwrap_or(false))
+}
+
 /// Apply the internal experiment switches to parsed serve options, reading each variable through `read`.
 fn apply_ink_switches(
     o: &mut serve::ServeOpts,
@@ -346,6 +358,7 @@ fn apply_ink_switches(
     o.max_retained_host_bytes = ink_max_retained_host_bytes(read("INK_MAX_RETAINED_HOST_BYTES"))?;
     o.card_lease = ink_card_lease_secs(read("INK_CARD_LEASE_SECS"))?;
     o.file_reuse = ink_file_reuse(read("INK_FILE_REUSE"))?;
+    o.request_fairness = ink_request_fairness(read("INK_REQUEST_FAIRNESS"))?;
     Ok(())
 }
 
@@ -629,6 +642,7 @@ fn parse_serve(
         prefill_share: serve::DEFAULT_PREFILL_SHARE,
         prefill_step_cap: None,
         file_reuse: false,
+        request_fairness: false,
         response_timeout: serve::DEFAULT_RESPONSE_TIMEOUT,
     };
     let mut bind = "127.0.0.1:8090";
@@ -1412,6 +1426,21 @@ mod cli_tests {
     }
 
     #[test]
+    fn ink_request_fairness_reader() {
+        assert_eq!(ink_request_fairness(unset()), Ok(false));
+        assert_eq!(ink_request_fairness(set("0")), Ok(false));
+        assert_eq!(ink_request_fairness(set("1")), Ok(true));
+        for bad in ["", "2", "true", "yes", " 1", "01"] {
+            assert_eq!(
+                ink_request_fairness(set(bad)).err().as_deref(),
+                Some("INK_REQUEST_FAIRNESS must be 0 or 1"),
+                "{bad:?}"
+            );
+        }
+        assert!(ink_request_fairness(non_unicode()).is_err());
+    }
+
+    #[test]
     fn ink_switches_apply_to_serve_options_and_default_off() {
         let mut o = serve_args(&[]).unwrap();
         apply_ink_switches(&mut o, |_| unset()).unwrap();
@@ -1419,6 +1448,7 @@ mod cli_tests {
         assert_eq!(o.max_retained_host_bytes, None);
         assert_eq!(o.card_lease, std::time::Duration::ZERO);
         assert!(!o.file_reuse);
+        assert!(!o.request_fairness);
 
         let mut o = serve_args(&["--kv-stitch"]).unwrap();
         apply_ink_switches(&mut o, |name| match name {
@@ -1426,6 +1456,7 @@ mod cli_tests {
             "INK_MAX_RETAINED_HOST_BYTES" => set("28GiB"),
             "INK_CARD_LEASE_SECS" => set("30"),
             "INK_FILE_REUSE" => set("1"),
+            "INK_REQUEST_FAIRNESS" => set("1"),
             _ => unset(),
         })
         .unwrap();
@@ -1433,6 +1464,7 @@ mod cli_tests {
         assert_eq!(o.max_retained_host_bytes, Some(28 << 30));
         assert_eq!(o.card_lease, std::time::Duration::from_secs(30));
         assert!(o.file_reuse);
+        assert!(o.request_fairness);
 
         let mut o = serve_args(&[]).unwrap();
         let err = apply_ink_switches(&mut o, |name| if name == "INK_CARD_LEASE_SECS" { set("3601") } else { unset() });

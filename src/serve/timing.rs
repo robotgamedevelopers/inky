@@ -43,13 +43,14 @@ pub(super) struct ReuseSnapshot {
 }
 
 /// Completed per-request phase timing carried to request handlers, logs, and the traffic recorder.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct TimingSnapshot {
     pub(super) queue_ms: u64,
     pub(super) prefill_ms: u64,
     pub(super) decode_ms: u64,
     pub(super) summary: String,
     pub(super) reuse: ReuseSnapshot,
+    pub(super) sched: Option<crate::fairness::SchedSnapshot>,
 }
 
 pub(super) struct RequestTiming {
@@ -74,6 +75,7 @@ impl RequestTiming {
                 restore_ms: self.prep.as_millis() as u64,
                 ..self.reuse
             },
+            sched: None,
         }
     }
 }
