@@ -115,6 +115,8 @@ pub struct ServeOpts {
     pub prefill_share: u32,
     /// most tokens in one prefill step while a decoder is also waiting (`--prefill-step-cap`; None = today's chunk)
     pub prefill_step_cap: Option<usize>,
+    /// same card's identical cartridge read binds that conversation's warm checkpoint (`--file-reuse`; default off)
+    pub file_reuse: bool,
     /// most time one response may take, from its request being read to its last byte, queue wait included (`--response-timeout`, default 3600 s)
     pub response_timeout: Duration,
 }
@@ -6221,6 +6223,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     // Any stitching (`--kv-stitch` or `.ikv` cartridges) makes approximate lanes; neither runs with `--exact`, and
     // approximate reuse never does.
     cache.set_approx_retain((o.kv_stitch || o.ikv_dir.is_some()) && !o.exact);
+    cache.set_file_reuse(o.file_reuse);
     if let Some(cat) = ikv_catalog {
         cache.set_ikv_catalog_for_namespace(cat, default_fleet_ns);
     }
@@ -6368,6 +6371,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     }
     if let Some(cap) = o.prefill_step_cap {
         eprintln!("[serve] contended prefill step capped at {cap} tokens (--prefill-step-cap)");
+    }
+    if o.file_reuse {
+        eprintln!("[serve] identical file repeats of the same card stay on the warm path (--file-reuse)");
     }
     scheduler(
         &eng,
@@ -12570,6 +12576,7 @@ mod tests {
             ikv_hmac_key: None,
             prefill_share: SERVE_PREFILL_SHARE,
             prefill_step_cap: None,
+            file_reuse: false,
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");

@@ -128,6 +128,8 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --dspark PATH     opt-in DSpark drafter GGUF for speculative decoding (default: off)
   --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
+  --file-reuse      after a cartridge file read, the same card's identical repeat uses
+                    that conversation's warm checkpoint (default off)
   --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env)
   --ikv-key-env NAME
                     use a >= 32-byte HMAC-SHA256 secret key from the named environment variable (required with --ikv-dir)
@@ -524,6 +526,7 @@ fn parse_serve(
         ikv_hmac_key: None,
         prefill_share: serve::DEFAULT_PREFILL_SHARE,
         prefill_step_cap: None,
+        file_reuse: false,
         response_timeout: serve::DEFAULT_RESPONSE_TIMEOUT,
     };
     let mut bind = "127.0.0.1:8090";
@@ -602,6 +605,7 @@ fn parse_serve(
                 o.sparse_min_ctx = parse_sparse_min_ctx(flag, value()?)?;
                 sparse_min_ctx_set = true;
             }
+            "--file-reuse" => o.file_reuse = true,
             "--kv-stitch" => explicit_kv_stitch = Some(true),
             "--no-kv-stitch" => explicit_kv_stitch = Some(false),
             "--ikv-dir" => o.ikv_dir = Some(std::path::PathBuf::from(value()?)),
@@ -1544,6 +1548,13 @@ mod cli_tests {
         assert!(cli(&["perfgate", "--max-lanes", "0"]).err().unwrap().contains("--max-lanes must be greater than 0"));
         assert!(cli(&["perfgate", "--max-lanes", "bad"]).err().unwrap().contains("--max-lanes requires a positive integer"));
         assert!(cli(&["perfgate", "--max-lanes"]).err().unwrap().contains("missing value for --max-lanes"));
+    }
+
+    #[test]
+    fn file_reuse_serve_flag_is_off_until_set() {
+        assert!(!serve_args(&[]).unwrap().file_reuse);
+        assert!(serve_args(&["--file-reuse"]).unwrap().file_reuse);
+        assert!(serve_args(&["--file-reuse", "--kv-stitch"]).unwrap().file_reuse);
     }
 
     #[test]
