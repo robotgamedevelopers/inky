@@ -5272,6 +5272,12 @@ impl Engine {
     pub fn sync_lane_block_table(&self, lane: &Lane, p0: usize, t: usize) {
         let _ = self.sync_lane_block_table_counts(lane, p0, t);
     }
+    /// Reconcile and upload dirty Layer 3 block-table entries after a step or truncation commits `0..committed_len`.
+    pub fn sync_committed_lane_block_table(&self, lane: &Lane, committed_len: usize) {
+        if committed_len > 0 {
+            let _ = self.sync_lane_block_table_counts(lane, committed_len - 1, 1);
+        }
+    }
     /// Same as [`Engine::sync_lane_block_table`], returning `(full_words_written, window_words_written)`.
     pub fn sync_lane_block_table_counts(&self, lane: &Lane, p0: usize, t: usize) -> (usize, usize) {
         sync_blocked_lane_table(&self.block_pool.borrow(), lane, p0, t)
@@ -6762,9 +6768,7 @@ impl Engine {
                     }
                 }
             }
-            if from_pos > 0 {
-                self.sync_lane_block_table(lane, from_pos - 1, 1);
-            }
+            self.sync_committed_lane_block_table(lane, from_pos);
             return;
         }
         {
@@ -11211,7 +11215,7 @@ fn prefill_span_reads_logits(logits: bool, span_logits_mask: Option<&[bool]>, si
     logits && span_logits_mask.is_none_or(|mask| mask[si])
 }
 
-fn validate_lane_block_span(
+pub(crate) fn validate_lane_block_span(
     table: &crate::blocks::BlockTable,
     pools: &crate::blocks::BlockPools,
     p0: usize,
@@ -11822,6 +11826,55 @@ const GM_DEC_TOKENS: usize = 8;
 #[inline]
 fn use_fused_topk_route3(hgemm: bool, n: usize) -> bool {
     hgemm && n <= 64
+}
+
+#[cfg(test)]
+pub(crate) fn sync_committed_table_slices(
+    table: &mut crate::blocks::BlockTable,
+    pools: &crate::blocks::BlockPools,
+    committed_len: usize,
+    full_dst: &mut [u64],
+    win_dst: &mut [u64],
+) -> Result<(usize, usize), String> {
+    use crate::blocks::BlockKind;
+    if committed_len > 0 {
+        validate_lane_block_span(table, pools, committed_len - 1, 1)?;
+    }
+    let fw = if table.dirty_range(BlockKind::Full).is_some() {
+        table.sync_dirty_to_slice(BlockKind::Full, &pools.full, full_dst).map_err(|e| format!("{e}"))?
+    } else {
+        0
+    };
+    let ww = if table.dirty_range(BlockKind::Window).is_some() {
+        table.sync_dirty_to_slice(BlockKind::Window, &pools.window, win_dst).map_err(|e| format!("{e}"))?
+    } else {
+        0
+    };
+    Ok((fw, ww))
+}
+
+#[cfg(test)]
+pub(crate) fn sync_span_table_slices(
+    table: &mut crate::blocks::BlockTable,
+    pools: &crate::blocks::BlockPools,
+    p0: usize,
+    t: usize,
+    full_dst: &mut [u64],
+    win_dst: &mut [u64],
+) -> Result<(usize, usize), String> {
+    use crate::blocks::BlockKind;
+    validate_lane_block_span(table, pools, p0, t)?;
+    let fw = if table.dirty_range(BlockKind::Full).is_some() {
+        table.sync_dirty_to_slice(BlockKind::Full, &pools.full, full_dst).map_err(|e| format!("{e}"))?
+    } else {
+        0
+    };
+    let ww = if table.dirty_range(BlockKind::Window).is_some() {
+        table.sync_dirty_to_slice(BlockKind::Window, &pools.window, win_dst).map_err(|e| format!("{e}"))?
+    } else {
+        0
+    };
+    Ok((fw, ww))
 }
 
 fn sync_blocked_lane_table(pools: &crate::blocks::BlockPools, lane: &Lane, p0: usize, t: usize) -> (usize, usize) {
