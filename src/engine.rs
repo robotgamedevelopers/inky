@@ -1715,21 +1715,20 @@ impl VecAlloc {
 #[cfg(test)]
 pub(crate) type TestLogitTarget = fn(usize) -> u32;
 
-#[cfg(test)]
-type TestTerminalWaitHook = Box<dyn FnOnce(&CmdBuf)>;
-
 pub(crate) struct PinnedNonterminalStep {
     early_cbs: Vec<CmdBuf>,
     cb: CmdBuf,
-    lanes: Vec<Lane>,
-    #[cfg(test)]
-    test_terminal_wait: Option<TestTerminalWaitHook>,
+    _lanes: Vec<Lane>,
 }
 
 #[cfg(test)]
 impl PinnedNonterminalStep {
+    pub(crate) fn cb(&self) -> &CmdBuf {
+        &self.cb
+    }
+
     pub(crate) fn lanes(&self) -> &[Lane] {
-        &self.lanes
+        &self._lanes
     }
 }
 
@@ -1747,11 +1746,23 @@ fn wait_committed_cmdbuf_terminal(cb: &CmdBuf) {
 }
 
 #[cfg(test)]
+pub(crate) type TestSharedEvent =
+    objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLSharedEvent>>;
+
+#[cfg(test)]
+struct TestHeldCmdBufState {
+    armed_verify_event: Option<TestSharedEvent>,
+    gated_cb: Option<(CmdBuf, TestSharedEvent)>,
+    rescued_nonterminal_status: Option<objc2_metal::MTLCommandBufferStatus>,
+}
+
+#[cfg(test)]
 pub(crate) struct TestTeardownWitness {
     events: std::sync::Mutex<Vec<&'static str>>,
     cvar: std::sync::Condvar,
     dropped_lanes: std::sync::atomic::AtomicUsize,
     engine_fields_dropped: std::sync::atomic::AtomicBool,
+    nonterminal_drops: std::sync::Mutex<Vec<String>>,
 }
 
 #[cfg(test)]
@@ -1762,12 +1773,25 @@ impl TestTeardownWitness {
             cvar: std::sync::Condvar::new(),
             dropped_lanes: std::sync::atomic::AtomicUsize::new(0),
             engine_fields_dropped: std::sync::atomic::AtomicBool::new(false),
+            nonterminal_drops: std::sync::Mutex::new(Vec::new()),
         })
     }
 
     pub(crate) fn record(&self, event: &'static str) {
         self.events.lock().unwrap_or_else(|e| e.into_inner()).push(event);
         self.cvar.notify_all();
+    }
+
+    fn record_nonterminal_drop(&self, detail: String) {
+        self.nonterminal_drops.lock().unwrap_or_else(|e| e.into_inner()).push(detail);
+    }
+
+    pub(crate) fn nonterminal_drops(&self) -> Vec<String> {
+        self.nonterminal_drops.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn violated_nonterminal_drop(&self) -> bool {
+        !self.nonterminal_drops.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     pub(crate) fn wait_for_event(&self, event: &'static str, timeout: std::time::Duration) {
@@ -1793,24 +1817,58 @@ impl TestTeardownWitness {
 }
 
 #[cfg(test)]
-pub(crate) struct TestLaneDropGuard(std::sync::Arc<TestTeardownWitness>);
+fn check_and_record_teardown_drop(
+    event: &'static str,
+    witness: &TestTeardownWitness,
+    held: &RefCell<TestHeldCmdBufState>,
+) {
+    use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLSharedEvent};
+    let mut state = held.borrow_mut();
+    if let Some(prev_st) = state.rescued_nonterminal_status {
+        witness.record_nonterminal_drop(format!(
+            "{event}: pinned MTLCommandBuffer was nonterminal ({prev_st:?}) during owner teardown"
+        ));
+    } else if let Some((cb, ev)) = state.gated_cb.as_ref().map(|(cb, ev)| (cb.clone(), ev.clone())) {
+        let st = cb.status();
+        if st != MTLCommandBufferStatus::Completed {
+            state.rescued_nonterminal_status = Some(st);
+            witness.record_nonterminal_drop(format!(
+                "{event}: pinned MTLCommandBuffer status was {st:?} (expected Completed)"
+            ));
+            // Signal and drain only AFTER recording the violation so a mutant deleting
+            // `step.cb.waitUntilCompleted()` fails RED cleanly without faulting unretained buffers.
+            ev.setSignaledValue(1);
+            cb.waitUntilCompleted();
+        }
+    }
+    witness.record(event);
+}
+
+#[cfg(test)]
+pub(crate) struct TestLaneDropGuard {
+    witness: std::sync::Arc<TestTeardownWitness>,
+    held: Rc<RefCell<TestHeldCmdBufState>>,
+}
 
 #[cfg(test)]
 impl Drop for TestLaneDropGuard {
     fn drop(&mut self) {
-        self.0.dropped_lanes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.0.record("lane_dropped");
+        self.witness.dropped_lanes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        check_and_record_teardown_drop("lane_dropped", &self.witness, &self.held);
     }
 }
 
 #[cfg(test)]
-struct TestEngineFieldsDropGuard(std::sync::Arc<TestTeardownWitness>);
+struct TestEngineFieldsDropGuard {
+    witness: std::sync::Arc<TestTeardownWitness>,
+    held: Rc<RefCell<TestHeldCmdBufState>>,
+}
 
 #[cfg(test)]
 impl Drop for TestEngineFieldsDropGuard {
     fn drop(&mut self) {
-        self.0.engine_fields_dropped.store(true, std::sync::atomic::Ordering::Release);
-        self.0.record("engine_fields_dropped");
+        self.witness.engine_fields_dropped.store(true, std::sync::atomic::Ordering::Release);
+        check_and_record_teardown_drop("engine_fields_dropped", &self.witness, &self.held);
     }
 }
 
@@ -1950,24 +2008,19 @@ impl Drop for Engine {
         #[cfg(test)]
         if record_teardown {
             if let Some(guard) = self.test_drop_witness.get_mut() {
-                guard.0.record("engine_drop_waiting_terminal");
+                guard.witness.record("engine_drop_waiting_terminal");
             }
         }
         for step in self.pinned_nonterminal_steps.get_mut().iter_mut() {
             for c in &step.early_cbs {
                 c.waitUntilCompleted();
             }
-            #[cfg(test)]
-            if let Some(wait_hook) = step.test_terminal_wait.take() {
-                wait_hook(&step.cb);
-            }
             step.cb.waitUntilCompleted();
-            let _ = step.lanes.len();
         }
         #[cfg(test)]
         if record_teardown {
             if let Some(guard) = self.test_drop_witness.get_mut() {
-                guard.0.record("terminal_drain_completed");
+                guard.witness.record("terminal_drain_completed");
             }
         }
     }
@@ -6615,36 +6668,32 @@ impl Engine {
         self.pinned_nonterminal_steps.borrow_mut().push(PinnedNonterminalStep {
             early_cbs,
             cb,
-            lanes,
-            #[cfg(test)]
-            test_terminal_wait: None,
+            _lanes: lanes,
         });
     }
 
     #[cfg(test)]
-    pub(crate) fn pin_nonterminal_step_with_test_wait(
+    pub(crate) fn arm_test_teardown_witness_with_verify_shared_event(
         &self,
-        cb: CmdBuf,
-        lanes: Vec<Lane>,
-        wait_fn: impl FnOnce(&CmdBuf) + 'static,
-    ) {
-        let early_cbs = std::mem::take(&mut *self.early_cbs.borrow_mut());
-        self.pinned_nonterminal_steps.borrow_mut().push(PinnedNonterminalStep {
-            early_cbs,
-            cb,
-            lanes,
-            test_terminal_wait: Some(Box::new(wait_fn)),
-        });
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_teardown_witness(&self, witness: std::sync::Arc<TestTeardownWitness>) {
-        *self.test_drop_witness.borrow_mut() = Some(TestEngineFieldsDropGuard(witness));
+        witness: std::sync::Arc<TestTeardownWitness>,
+    ) -> TestSharedEvent {
+        use objc2_metal::MTLDevice;
+        let ev = self.gpu.dev.newSharedEvent().expect("create Metal shared event");
+        let held = Rc::new(RefCell::new(TestHeldCmdBufState {
+            armed_verify_event: Some(ev.clone()),
+            gated_cb: None,
+            rescued_nonterminal_status: None,
+        }));
+        *self.test_drop_witness.borrow_mut() = Some(TestEngineFieldsDropGuard { witness, held });
+        ev
     }
 
     #[cfg(test)]
     fn lane_drop_guard(&self) -> Option<TestLaneDropGuard> {
-        self.test_drop_witness.borrow().as_ref().map(|g| TestLaneDropGuard(g.0.clone()))
+        self.test_drop_witness.borrow().as_ref().map(|g| TestLaneDropGuard {
+            witness: g.witness.clone(),
+            held: g.held.clone(),
+        })
     }
 
     #[cfg(test)]
@@ -7389,6 +7438,19 @@ impl Engine {
                                 solo_slice[want] = 25.0;
                             }
                         }
+                    }
+                }
+            }
+            if verify_k.is_some() {
+                if let Some(guard) = self.test_drop_witness.borrow().as_ref() {
+                    let mut held = guard.held.borrow_mut();
+                    if let Some(ev) = held.armed_verify_event.take() {
+                        use objc2_metal::MTLCommandBuffer;
+                        cb.encodeWaitForEvent_value(
+                            objc2::runtime::ProtocolObject::from_ref(&*ev),
+                            1,
+                        );
+                        held.gated_cb = Some((cb.clone(), ev));
                     }
                 }
             }

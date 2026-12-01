@@ -884,6 +884,7 @@ fn is_terminal_cb_status(status: MTLCommandBufferStatus) -> bool {
 #[cfg(test)]
 enum TestGpuSignal {
     PassThrough,
+    ObserveRealStatus,
     HoldScheduled,
     ReleaseCompletedOnce,
     TerminalErrorOnce(Option<String>),
@@ -897,7 +898,6 @@ struct TestGpuCompletionGate {
     stage: &'static str,
     held_timeout: Option<Duration>,
     signal: Mutex<TestGpuSignal>,
-    signal_cvar: Condvar,
     entered_pin_hold: (Mutex<bool>, Condvar),
     on_pin_hold: Mutex<Option<PinHoldInspector>>,
 }
@@ -913,9 +913,18 @@ impl TestGpuCompletionGate {
             stage,
             held_timeout: Some(held_timeout),
             signal: Mutex::new(TestGpuSignal::HoldScheduled),
-            signal_cvar: Condvar::new(),
             entered_pin_hold: (Mutex::new(false), Condvar::new()),
             on_pin_hold: Mutex::new(Some(Box::new(on_pin_hold))),
+        })
+    }
+
+    fn observe_real_status_with_timeout(stage: &'static str, timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            stage,
+            held_timeout: Some(timeout),
+            signal: Mutex::new(TestGpuSignal::ObserveRealStatus),
+            entered_pin_hold: (Mutex::new(false), Condvar::new()),
+            on_pin_hold: Mutex::new(None),
         })
     }
 
@@ -924,7 +933,6 @@ impl TestGpuCompletionGate {
             stage,
             held_timeout: None,
             signal: Mutex::new(TestGpuSignal::TerminalErrorOnce(desc)),
-            signal_cvar: Condvar::new(),
             entered_pin_hold: (Mutex::new(false), Condvar::new()),
             on_pin_hold: Mutex::new(None),
         })
@@ -935,7 +943,9 @@ impl TestGpuCompletionGate {
             return None;
         }
         let sig = self.signal.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(&*sig, TestGpuSignal::HoldScheduled).then_some(self.held_timeout).flatten()
+        matches!(&*sig, TestGpuSignal::HoldScheduled | TestGpuSignal::ObserveRealStatus)
+            .then_some(self.held_timeout)
+            .flatten()
     }
 
     fn poll(&self, cb: &CmdBuf, stage: &str) -> Option<(MTLCommandBufferStatus, Option<String>)> {
@@ -944,7 +954,7 @@ impl TestGpuCompletionGate {
         }
         let mut sig = self.signal.lock().unwrap_or_else(|e| e.into_inner());
         match &mut *sig {
-            TestGpuSignal::PassThrough => None,
+            TestGpuSignal::PassThrough | TestGpuSignal::ObserveRealStatus => None,
             TestGpuSignal::HoldScheduled => Some((MTLCommandBufferStatus::Scheduled, None)),
             TestGpuSignal::ReleaseCompletedOnce => {
                 *sig = TestGpuSignal::PassThrough;
@@ -989,27 +999,6 @@ impl TestGpuCompletionGate {
 
     fn release_completed(&self) {
         *self.signal.lock().unwrap_or_else(|e| e.into_inner()) = TestGpuSignal::ReleaseCompletedOnce;
-        self.signal_cvar.notify_all();
-    }
-
-    fn await_terminal_on_teardown(&self, cb: &CmdBuf, stage: &str) {
-        if stage != self.stage {
-            return;
-        }
-        let guard = self.signal.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut guard, wait_res) = self
-            .signal_cvar
-            .wait_timeout_while(guard, Duration::from_secs(5), |sig| matches!(sig, TestGpuSignal::HoldScheduled))
-            .unwrap_or_else(|e| e.into_inner());
-        assert!(
-            !wait_res.timed_out(),
-            "timed out waiting for controlled completion signal on Engine::drop teardown"
-        );
-        if matches!(&*guard, TestGpuSignal::ReleaseCompletedOnce | TestGpuSignal::TerminalErrorOnce(_)) {
-            *guard = TestGpuSignal::PassThrough;
-        }
-        drop(guard);
-        cb.waitUntilCompleted();
     }
 }
 
@@ -1353,15 +1342,7 @@ fn shutdown_with_nonterminal_gpu(
         }
     }
     active_lanes.store(0, Ordering::Relaxed);
-    let pinned_lanes: Vec<Lane> = lanes.into_iter().map(|l| l.lane).collect();
-    #[cfg(test)]
-    if let Some(gate) = health.test_gpu_gate() {
-        eng.pin_nonterminal_step_with_test_wait(cb, pinned_lanes, move |cb| {
-            gate.await_terminal_on_teardown(cb, stage);
-        });
-        return;
-    }
-    eng.pin_nonterminal_step(cb, pinned_lanes);
+    eng.pin_nonterminal_step(cb, lanes.into_iter().map(|l| l.lane).collect());
 }
 
 fn cleanup_scheduler(eng: &Engine, lanes: &mut [LaneS], cache: &mut ServeBlockCache) {
@@ -14718,17 +14699,19 @@ mod tests {
             }
         }
 
-        // 3. Nonterminal timeout -> hold `Scheduled` past deadline -> worker shutdown (`drop(jtx)`) while
-        //    STILL nonterminal -> scheduler exits with all slots, GPU block table, and BlockedSlot pinned ->
-        //    production owner teardown (`drop(eng)`) blocks inside `<Engine as Drop>::drop` on the controlled
-        //    completion signal BEFORE dropping any `Lane` or `Engine` field, and only releases `Lane` and
-        //    `Engine` resources AFTER terminal GPU completion.
+        // 3. Nonterminal timeout -> real Metal `MTLCommandBuffer` gated on `MTLSharedEvent`
+        //    (`encodeWaitForEvent_value(1)`) stays genuinely nonterminal past deadline -> worker shutdown
+        //    (`drop(jtx)`) while STILL nonterminal -> scheduler exits with all slots, GPU block table, and
+        //    BlockedSlot pinned -> production owner teardown (`drop(eng)`) blocks solely on
+        //    `step.cb.waitUntilCompleted()` inside `<Engine as Drop>::drop` BEFORE dropping any `Lane` or
+        //    `Engine` field, and both RAII drop guards verify `cb.status() == Completed` at resource drop.
         {
+            use objc2_metal::MTLSharedEvent;
             let witness = crate::engine::TestTeardownWitness::new();
             let eng = Engine::stub_for_scheduler_verify_test(256, n_vocab, 3, 3, target_verify_126);
-            eng.set_test_teardown_witness(witness.clone());
+            let shared_ev = eng.arm_test_teardown_witness_with_verify_shared_event(witness.clone());
             let health = Arc::new(SchedulerHealth::new(Instant::now()));
-            let gate = TestGpuCompletionGate::hold_scheduled("verify", Duration::from_millis(5), |_eng, _lanes| {});
+            let gate = TestGpuCompletionGate::observe_real_status_with_timeout("verify", Duration::from_millis(5));
             health.set_test_gpu_gate(Some(gate.clone()));
 
             let (jtx, jrx) = channel::<Job>();
@@ -14753,6 +14736,7 @@ mod tests {
 
             let gate_bg = gate.clone();
             let witness_bg = witness.clone();
+            let shared_ev_bg = shared_ev.clone();
             let controller = std::thread::spawn(move || {
                 assert!(matches!(recv_non_alive(&events), Ev::Tok(22)));
                 match recv_non_alive(&events) {
@@ -14760,30 +14744,26 @@ mod tests {
                     other => panic!("expected Ev::Failed at nonterminal deadline, got {}", ev_label(&other)),
                 }
                 gate_bg.wait_entered_pin_hold(Duration::from_secs(5));
-                // Drop `jtx` while the verify signal is STILL `HoldScheduled` (nonterminal!).
+                assert_eq!(shared_ev_bg.signaledValue(), 0);
+                // Drop `jtx` while the real Metal verify `cb` is STILL nonterminal on `MTLSharedEvent`.
                 drop(jtx);
 
-                // Wait until production `drop(eng)` enters `<Engine as Drop>::drop` and blocks on the
-                // controlled nonterminal completion signal.
+                // Wait until production `drop(eng)` enters `<Engine as Drop>::drop` and blocks on
+                // `step.cb.waitUntilCompleted()`. Give a mutant destructor missing `step.cb.waitUntilCompleted()`
+                // a brief window to race into field drops before signaling `MTLSharedEvent`.
                 witness_bg.wait_for_event("engine_drop_waiting_terminal", Duration::from_secs(5));
-                assert_eq!(
+                std::thread::sleep(Duration::from_millis(20));
+                let pre_signal = (
                     witness_bg.events(),
-                    vec!["scheduler_returned", "engine_drop_waiting_terminal"]
-                );
-                assert_eq!(
                     witness_bg.dropped_lanes(),
-                    0,
-                    "pinned Lane must NOT drop while Engine::drop is waiting for terminal GPU completion"
-                );
-                assert!(
-                    !witness_bg.engine_fields_dropped(),
-                    "Engine GPU-visible fields must NOT drop while Engine::drop is waiting for terminal GPU completion"
+                    witness_bg.engine_fields_dropped(),
                 );
 
-                // Release the controlled completion signal (`HoldScheduled -> Completed`) so `Engine::drop`
-                // finishes its terminal wait (`cb.waitUntilCompleted()`) and then drops `Lane` + `Engine` fields.
+                // Signal the real Metal shared event (`0 -> 1`) so `step.cb` finishes on the GPU and
+                // `step.cb.waitUntilCompleted()` unblocks inside `<Engine as Drop>::drop`.
                 witness_bg.record("signal_released");
-                gate_bg.release_completed();
+                shared_ev_bg.setSignaledValue(1);
+                pre_signal
             });
 
             let metrics = Mutex::new(Counters::new(Instant::now()));
@@ -14814,6 +14794,11 @@ mod tests {
             {
                 let pinned = eng.pinned_nonterminal_steps();
                 assert_eq!(pinned.len(), 1);
+                assert!(
+                    !is_terminal_cb_status(pinned[0].cb().status()),
+                    "pinned verify MTLCommandBuffer must still be genuinely nonterminal before Engine::drop, got {:?}",
+                    pinned[0].cb().status()
+                );
                 assert_eq!(pinned[0].lanes().len(), 1);
                 let pinned_lane = &pinned[0].lanes()[0];
                 assert!(pinned_lane.has_test_drop_witness());
@@ -14847,11 +14832,31 @@ mod tests {
             assert!(!witness.engine_fields_dropped());
             witness.record("scheduler_returned");
 
-            // Production owner teardown boundary (`serve_with_mode` dropping `eng`): relies 100% on
-            // `<Engine as Drop>::drop` with zero test-only drain helpers.
+            // Production owner teardown boundary (`serve_with_mode` dropping `eng`): relies solely on
+            // `step.cb.waitUntilCompleted()` inside `<Engine as Drop>::drop`.
             drop(eng);
-            controller.join().unwrap();
+            let (pre_signal_events, pre_signal_lanes, pre_signal_fields) = controller.join().unwrap();
 
+            assert!(
+                !witness.violated_nonterminal_drop(),
+                "resource drop ran before pinned MTLCommandBuffer reached Completed: {:?} (events: {:?})",
+                witness.nonterminal_drops(),
+                witness.events()
+            );
+            assert_eq!(
+                pre_signal_events,
+                vec!["scheduler_returned", "engine_drop_waiting_terminal"],
+                "Engine::drop must remain blocked on step.cb.waitUntilCompleted() until MTLSharedEvent is signaled"
+            );
+            assert_eq!(
+                pre_signal_lanes,
+                0,
+                "pinned Lane must NOT drop while Engine::drop is waiting on step.cb.waitUntilCompleted()"
+            );
+            assert!(
+                !pre_signal_fields,
+                "Engine GPU-visible fields must NOT drop while Engine::drop is waiting on step.cb.waitUntilCompleted()"
+            );
             assert_eq!(witness.dropped_lanes(), 1);
             assert!(witness.engine_fields_dropped());
             assert_eq!(
