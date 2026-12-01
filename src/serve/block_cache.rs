@@ -1711,7 +1711,6 @@ impl ServeBlockCache {
         self.max_retained_host_bytes = max_bytes;
     }
 
-    #[cfg(any(test, standalone_blocks))]
     pub fn retained_host_bytes(&self) -> u64 {
         self.retained_host_bytes
     }
@@ -2098,7 +2097,6 @@ impl ServeBlockCache {
         self.stats
     }
 
-    #[cfg(any(test, standalone_blocks))]
     pub fn retained_start_count(&self) -> usize {
         self.starts.len()
     }
@@ -2119,6 +2117,14 @@ impl ServeBlockCache {
         if idx < v.len() && v[idx] > 0 {
             v[idx] -= 1;
         }
+    }
+
+    /// `(slots referenced or retired, all slots)` of `kind`'s pool, retained start points included: an O(slots)
+    /// walk, for the operator metrics only.
+    pub fn pool_occupancy(&self, pools: &BlockPools, kind: BlockKind) -> (usize, usize) {
+        let pool = pools.of(kind);
+        let (_, free) = pool.count_usable_and_avail(&[]);
+        (pool.len().saturating_sub(free), pool.len())
     }
 
     /// Number of slots in `kind`'s pool that are currently free (`refs == 0`) OR held only by

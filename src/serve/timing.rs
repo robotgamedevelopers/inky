@@ -105,6 +105,10 @@ pub(super) struct Counters {
     pub(super) output: usize,
     pub(super) admit_deferrals: u64,
     pub(super) step_deferrals: u64,
+    // Cumulative since start, never reset by `summarize`: the operator metrics derive rates from their deltas.
+    input_total: u64,
+    output_total: u64,
+    lane_us_total: f64,
 }
 
 impl Counters {
@@ -120,11 +124,16 @@ impl Counters {
             output: 0,
             admit_deferrals: 0,
             step_deferrals: 0,
+            input_total: 0,
+            output_total: 0,
+            lane_us_total: 0.0,
         }
     }
 
     fn accrue(&mut self, now: Instant) {
-        self.lane_seconds += now.saturating_duration_since(self.last_change).as_secs_f64() * self.busy as f64;
+        let held = now.saturating_duration_since(self.last_change);
+        self.lane_seconds += held.as_secs_f64() * self.busy as f64;
+        self.lane_us_total += held.as_secs_f64() * 1e6 * self.busy as f64;
         self.last_change = now;
     }
 
@@ -140,6 +149,24 @@ impl Counters {
             generation: Phase::default(),
             reuse: ReuseSnapshot::default(),
         }
+    }
+
+    /// Prompt rows computed on the GPU (prefill spans and single-row prompt steps).
+    pub(super) fn add_input(&mut self, rows: usize) {
+        self.input += rows;
+        self.input_total += rows as u64;
+    }
+
+    /// Output tokens enqueued to their requests.
+    pub(super) fn add_output(&mut self, tokens: usize) {
+        self.output += tokens;
+        self.output_total += tokens as u64;
+    }
+
+    /// Cumulative `(prompt rows, output tokens, occupied lane-microseconds)` up to `now`.
+    pub(super) fn totals(&mut self, now: Instant) -> (u64, u64, u64) {
+        self.accrue(now);
+        (self.input_total, self.output_total, self.lane_us_total as u64)
     }
 
     pub(super) fn release(&mut self, now: Instant) {
