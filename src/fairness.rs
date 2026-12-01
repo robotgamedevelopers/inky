@@ -754,7 +754,8 @@ mod tests {
     }
 
     /// CPU cost of one `note_fairness` pass. Off is the gated return. On is `lane_membership`
-    /// across the lanes, which is the scan the gate skips. Not a GPU step.
+    /// across the lanes, which is the scan the gate skips. Each timed iteration black-boxes its
+    /// inputs and return value. Not a GPU step.
     #[test]
     fn fairness_note_pass_cost() {
         #[inline(never)]
@@ -772,15 +773,19 @@ mod tests {
         }
 
         fn time(collect: bool, lanes: usize, prefill: &[(usize, usize, usize)], decode: &[usize]) -> (u64, u128) {
-            let collect = std::hint::black_box(collect);
             let iters = 20_000u32;
             let mut sink = 0u64;
             let started = std::time::Instant::now();
             for _ in 0..iters {
-                sink = sink.wrapping_add(pass(collect, lanes, prefill, decode));
+                // Opaque inputs and return each iteration, so the pure pass cannot be hoisted.
+                let collect = std::hint::black_box(collect);
+                let lanes = std::hint::black_box(lanes);
+                let prefill = std::hint::black_box(prefill);
+                let decode = std::hint::black_box(decode);
+                sink = sink.wrapping_add(std::hint::black_box(pass(collect, lanes, prefill, decode)));
             }
             let ns = started.elapsed().as_nanos() / u128::from(iters);
-            (std::hint::black_box(sink), ns)
+            (sink, ns)
         }
 
         let prefill_24: Vec<(usize, usize, usize)> = (0..24).map(|i| (i, i * 64, 64)).collect();
