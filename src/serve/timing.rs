@@ -151,7 +151,10 @@ impl Counters {
     /// Charge occupied lanes up to `now`. Never rewinds: an event stamped before the last one charges nothing
     /// and leaves `last_change` where it is, so no interval is charged twice.
     fn accrue(&mut self, now: Instant) {
-        let held = now.saturating_duration_since(self.last_change);
+        if now <= self.last_change {
+            return;
+        }
+        let held = now - self.last_change;
         self.lane_seconds += held.as_secs_f64() * self.busy as f64;
         self.lane_us_total += held.as_secs_f64() * 1e6 * self.busy as f64;
         self.last_change = now;
@@ -176,7 +179,7 @@ impl Counters {
         self.input += rows;
         match phase {
             RowPhase::PrefillStep => self.totals.prompt_rows_prefill_step += rows as u64,
-            RowPhase::DecodeStep => self.totals.prompt_rows_prefill_step += rows as u64,
+            RowPhase::DecodeStep => self.totals.prompt_rows_decode_step += rows as u64,
         }
     }
 
@@ -184,14 +187,15 @@ impl Counters {
     /// log'"'"'s `output_tok_s` and `/health`'"'"'s `output_tokens` keep counting both, as before.
     pub(super) fn add_output(&mut self, enqueued: usize, failed: usize) {
         self.output += enqueued + failed;
-        self.totals.output_enqueued += (enqueued + failed) as u64;
+        self.totals.output_enqueued += enqueued as u64;
+        self.totals.output_failed += failed as u64;
     }
 
     /// Cumulative totals as of `now`, read-only: an observation never moves the accrual clock, so one stamped
     /// before the latest event reports what was charged by then and charges nothing twice.
-    pub(super) fn totals(&mut self, now: Instant) -> Totals {
-        self.accrue(now);
-        Totals { lane_us: self.lane_us_total as u64, ..self.totals }
+    pub(super) fn totals(&self, now: Instant) -> Totals {
+        let pending = now.saturating_duration_since(self.last_change).as_secs_f64() * 1e6 * self.busy as f64;
+        Totals { lane_us: (self.lane_us_total + pending) as u64, ..self.totals }
     }
 
     pub(super) fn release(&mut self, now: Instant) {

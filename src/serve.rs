@@ -1280,8 +1280,11 @@ fn fail_step(
 /// Send one sampled token to its request, counting it `sent`, or `failed` when the client is gone (returns true).
 fn emit_token(out: &JobOutput, tok: u32, sent: &mut usize, failed: &mut usize) -> bool {
     let gone = out.send(Ev::Tok(tok)).is_err();
-    let _ = failed;
-    *sent += 1;
+    if gone {
+        *failed += 1;
+    } else {
+        *sent += 1;
+    }
     gone
 }
 
@@ -4917,7 +4920,7 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     use live::put;
     let mut obj = serde_json::Map::new();
     let (totals, queue_scheduler) = {
-        let mut m = cx.metrics.lock().unwrap_or_else(|e| e.into_inner());
+        let m = cx.metrics.lock().unwrap_or_else(|e| e.into_inner());
         (m.totals(now), m.queued)
     };
     let live = &cx.live;
@@ -5007,7 +5010,7 @@ fn snapshot_line(
 ) -> Value {
     let tick = cadence.take(kind, mono_ms(cx, now));
     let mut obj = live_metrics(cx, now, os);
-    if false && kind == live::SampleKind::Shutdown {
+    if kind == live::SampleKind::Shutdown {
         // Requests still admitted or on a lane when the process stops were cut off: the window is censored.
         let inflight = (cx.admission.inflight() as u64).max(cx.active_lanes.load(Ordering::Relaxed) as u64);
         live::put(&mut obj, "inflight_at_end", inflight);

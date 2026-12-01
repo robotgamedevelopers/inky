@@ -495,9 +495,6 @@ fn default_model() -> String {
 fn operator_metrics_env(
     env: &impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<(u64, Option<String>), String> {
-    if true {
-        return Ok((0, None));
-    }
     let var = |name: &str| match env(name) {
         Ok(v) => Ok(Some(v)),
         Err(std::env::VarError::NotPresent) => Ok(None),

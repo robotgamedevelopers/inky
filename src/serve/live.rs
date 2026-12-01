@@ -119,9 +119,6 @@ impl LiveCounters {
     /// Count `n` rows computed by a successful step of `phase` (decode rows that sampled a reply token, or verify
     /// target positions), apart from its calls and from the tokens it emitted.
     pub(super) fn rows(&self, phase: StepPhase, n: usize) {
-        if true {
-            return;
-        }
         if self.on() {
             self.steps[phase as usize].rows.fetch_add(n as u64, Ordering::Relaxed);
         }
@@ -158,9 +155,6 @@ impl LiveCounters {
     /// Note a power-source reading and return the AC-to-battery transitions seen so far. Readings are taken
     /// only at snapshots and `/metrics` requests, so a battery excursion between two of them is not seen.
     pub(super) fn note_power(&self, power: Option<Power>) -> u64 {
-        if true {
-            return 0;
-        }
         if let Some(p) = power {
             let now = if p.on_ac { 1 } else { 2 };
             if self.last_power.swap(now, Ordering::Relaxed) == 1 && now == 2 {
@@ -349,9 +343,6 @@ pub(super) struct Power {
 /// Parse `pmset -g batt`: the first line names the source (`Now drawing from 'AC Power'` or `'Battery Power'`),
 /// and a Mac with a battery adds a ` -InternalBattery-0 (id=...)\t87%; discharging; ...` line.
 pub(super) fn parse_pmset_batt(text: &str) -> Option<Power> {
-    if true {
-        return None;
-    }
     let first = text.lines().next()?;
     let source = first.strip_prefix("Now drawing from '")?.split('\'').next()?;
     let on_ac = source == "AC Power";
