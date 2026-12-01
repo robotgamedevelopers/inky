@@ -263,6 +263,8 @@ pub struct LaneBlockState {
     pub(crate) approx_path: bool,
     /// This lane's conversation twin namespace ([`approx_twin`]); 0 keeps it out of approximate reuse.
     pub owner: u64,
+    pub(crate) admit_owner_turn: u64,
+    pub(crate) save_owner_turn: u64,
     /// The lane's last completed decode block boundary and its `cs` there: saved as one approximate start
     /// when the turn ends ([`ServeBlockCache::release_lane`]), so the next turn resumes past this reply.
     pub(crate) turn_ckpt: Option<(usize, Vec<u8>)>,
@@ -317,6 +319,9 @@ struct RetainedStart {
     entries: Vec<(BlockKind, BlockIndex, BlockEntry)>,
     toks: Vec<u32>,
     last_used_tick: u64,
+    last_owner: u64,
+    owner_turn: u64,
+    last_used_ms: u64,
 }
 
 impl RetainedStart {
@@ -1382,6 +1387,9 @@ pub struct ServeBlockCache {
     retained_host_bytes: u64,
     max_retained_host_bytes: u64,
     card_lease: Duration,
+    clock_origin: Instant,
+    next_owner_turn: u64,
+    latest_owner_turn: HashMap<u64, u64>,
     #[cfg(any(test, standalone_blocks))]
     test_clock_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
     spill_write_timeout: Duration,
@@ -1439,6 +1447,9 @@ impl ServeBlockCache {
             retained_host_bytes: 0,
             max_retained_host_bytes: DEFAULT_MAX_RETAINED_HOST_BYTES,
             card_lease: Duration::ZERO,
+            clock_origin: Instant::now(),
+            next_owner_turn: 0,
+            latest_owner_turn: HashMap::new(),
             #[cfg(any(test, standalone_blocks))]
             test_clock_ms: None,
             spill_write_timeout: DEFAULT_SPILL_WRITE_TIMEOUT,
@@ -1511,6 +1522,107 @@ impl ServeBlockCache {
 
     pub fn card_lease(&self) -> Duration {
         self.card_lease
+    }
+
+    fn now_ms(&self) -> u64 {
+        #[cfg(any(test, standalone_blocks))]
+        if let Some(clk) = &self.test_clock_ms {
+            return clk.load(Ordering::Relaxed);
+        }
+        self.clock_origin.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    fn alloc_owner_turn(&mut self) -> u64 {
+        self.next_owner_turn = self.next_owner_turn.saturating_add(1);
+        self.next_owner_turn
+    }
+
+    fn record_owner_turn(&mut self, owner: u64, turn: u64) {
+        if owner == 0 || turn == 0 {
+            return;
+        }
+        if self.latest_owner_turn.len() > self.starts.len().saturating_mul(2).saturating_add(64) {
+            let live_owners: HashSet<u64> =
+                self.starts.values().filter(|st| st.last_owner != 0).map(|st| st.last_owner).collect();
+            self.latest_owner_turn.retain(|o, _| live_owners.contains(o));
+        }
+        let entry = self.latest_owner_turn.entry(owner).or_insert(0);
+        if turn > *entry {
+            *entry = turn;
+        }
+    }
+
+    fn ensure_admit_owner_turn(&mut self, state: &mut LaneBlockState) -> u64 {
+        if state.owner == 0 {
+            state.admit_owner_turn = 0;
+            0
+        } else {
+            if state.admit_owner_turn == 0 {
+                let turn = self.alloc_owner_turn();
+                state.admit_owner_turn = turn;
+                self.record_owner_turn(state.owner, turn);
+            }
+            state.admit_owner_turn
+        }
+    }
+
+    fn ensure_save_owner_turn(&mut self, state: &mut LaneBlockState) -> u64 {
+        if state.owner == 0 {
+            state.save_owner_turn = 0;
+            0
+        } else {
+            if state.save_owner_turn == 0 {
+                let turn = self.alloc_owner_turn();
+                state.save_owner_turn = turn;
+                self.record_owner_turn(state.owner, turn);
+            }
+            state.save_owner_turn
+        }
+    }
+
+    fn is_start_leased_at(&self, st: &RetainedStart, now_ms: u64, lease_ms: u64) -> bool {
+        lease_ms > 0
+            && st.last_owner != 0
+            && st.owner_turn != 0
+            && self.latest_owner_turn.get(&st.last_owner) == Some(&st.owner_turn)
+            && now_ms < st.last_used_ms.saturating_add(lease_ms)
+    }
+
+    /// INVARIANT (NoFalseExhaustion / LeasedProtectedWhenUnleasedSuffices / PriorTurnImmediatelyUnleased,
+    /// specs/CardStartLease.tla): returns the set of resident `SealedId`s belonging to each card's latest
+    /// `owner_turn` whose soft lease (`card_lease`) has not yet expired. Returns an empty `HashSet` in `O(1)`
+    /// when `card_lease` is zero (default off). Never consulted by `reclaimable_slots`.
+    fn leased_starts(&self) -> HashSet<SealedId> {
+        let lease_ms = self.card_lease.as_millis().min(u64::MAX as u128) as u64;
+        if lease_ms == 0 || self.starts.is_empty() {
+            return HashSet::new();
+        }
+        let now_ms = self.now_ms();
+        self.starts
+            .iter()
+            .filter(|(_, st)| self.is_start_leased_at(st, now_ms, lease_ms))
+            .map(|(&sid, _)| sid)
+            .collect()
+    }
+
+    fn note_bound_start_owner(&mut self, sid: SealedId, state: &mut LaneBlockState) {
+        if state.owner == 0 {
+            return;
+        }
+        let turn = self.ensure_admit_owner_turn(state);
+        let now_ms = self.now_ms();
+        let lease_ms = self.card_lease.as_millis().min(u64::MAX as u128) as u64;
+        let can_claim = match self.starts.get(&sid) {
+            Some(st) => st.last_owner == state.owner || !self.is_start_leased_at(st, now_ms, lease_ms),
+            None => false,
+        };
+        if can_claim {
+            if let Some(st) = self.starts.get_mut(&sid) {
+                st.last_owner = state.owner;
+                st.owner_turn = turn;
+                st.last_used_ms = now_ms;
+            }
+        }
     }
 
     #[cfg(any(test, standalone_blocks))]
@@ -1647,6 +1759,7 @@ impl ServeBlockCache {
                     st.last_used_tick = now;
                 }
             }
+            self.note_bound_start_owner(sid, state);
             let (cs, entries) = {
                 let st = self.starts.get(&sid).expect("checked approximate start exists");
                 (st.cs.clone(), st.entries.clone())
@@ -2420,6 +2533,7 @@ impl ServeBlockCache {
                 st.last_used_tick = now;
             }
         }
+        self.note_bound_start_owner(sid, state);
         *tbl = staged;
         state.prompt_len = toks.len();
         state.sealed = pinned_ids;
@@ -2465,6 +2579,9 @@ impl ServeBlockCache {
         state.written = 0;
         state.stitched_approx = false;
         state.approx_path = false;
+        state.admit_owner_turn = 0;
+        state.save_owner_turn = 0;
+        let _ = self.ensure_admit_owner_turn(state);
         if toks.len() <= 1 {
             return None;
         }
@@ -2551,6 +2668,7 @@ impl ServeBlockCache {
                 st.last_used_tick = now;
             }
         }
+        self.note_bound_start_owner(sid, state);
         let (cs, entries) = {
             let st = self.starts.get(&sid).expect("checked start exists");
             (st.cs.clone(), st.entries.clone())
@@ -3046,6 +3164,9 @@ impl ServeBlockCache {
                 entries: final_entries,
                 toks: prefix_toks.to_vec(),
                 last_used_tick: now,
+                last_owner: 0,
+                owner_turn: 0,
+                last_used_ms: 0,
             };
             self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
             self.starts.insert(tip, st);
@@ -3098,6 +3219,9 @@ impl ServeBlockCache {
         state.stitched_approx = false;
         state.approx_path = false;
         state.bound_lane = Some(lane);
+        state.admit_owner_turn = 0;
+        state.save_owner_turn = 0;
+        let _ = self.ensure_admit_owner_turn(state);
         if toks.len() <= 1 {
             return AdmitBindOutcome::Immediate(None);
         }
@@ -3589,17 +3713,18 @@ impl ServeBlockCache {
             }
         }
 
-        let mut cands: Vec<(SealedId, u64, usize)> = self
+        let leased = self.leased_starts();
+        let mut cands: Vec<(SealedId, bool, u64, usize)> = self
             .starts
             .iter()
             .filter(|(&sid, _)| Some(sid) != protected_start)
-            .map(|(&sid, st)| (sid, st.last_used_tick, st.pos))
+            .map(|(&sid, st)| (sid, leased.contains(&sid), st.last_used_tick, st.pos))
             .collect();
-        cands.sort_by_key(|&(_, tick, pos)| (tick, std::cmp::Reverse(pos)));
+        cands.sort_by_key(|&(_, is_leased, tick, pos)| (is_leased, tick, std::cmp::Reverse(pos)));
 
         let mut dropped: [HashMap<u32, u32>; 2] = [HashMap::new(), HashMap::new()];
         let mut victims = Vec::new();
-        for (sid, _, _) in cands {
+        for (sid, _, _, _) in cands {
             let st = &self.starts[&sid];
             let can_free_any = st.entries.iter().any(|&(kind, _, e)| {
                 let ki = kind_idx(kind);
@@ -3736,11 +3861,12 @@ impl ServeBlockCache {
     /// `max_approx_starts_per_scope`. Scans only when the cap is exceeded.
     fn enforce_approx_scope_cap(&mut self, pools: &mut BlockPools, scope: u64, protect: Option<SealedId>) {
         while self.approx_per_scope.get(&scope).copied().unwrap_or(0) > self.max_approx_starts_per_scope {
+            let leased = self.leased_starts();
             let victim = self
                 .starts
                 .iter()
                 .filter(|(sid, st)| st.approx && st.scope == scope && Some(**sid) != protect)
-                .min_by_key(|(_, st)| (st.last_used_tick, std::cmp::Reverse(st.pos)))
+                .min_by_key(|(sid, st)| (leased.contains(sid), st.last_used_tick, std::cmp::Reverse(st.pos)))
                 .map(|(&sid, _)| sid);
             let Some(sid) = victim else { break };
             if !self.evict_start_inner(pools, sid, false, None) {
@@ -3756,22 +3882,14 @@ impl ServeBlockCache {
 
     fn enforce_retained_host_budget(&mut self, pools: &mut BlockPools, protect_sid: Option<SealedId>) {
         while self.retained_host_bytes > self.max_retained_host_bytes {
-            let mut victim: Option<(SealedId, u64, usize)> = None;
-            for (&sid, st) in &self.starts {
-                if protect_sid == Some(sid) && self.max_retained_host_bytes > 0 {
-                    continue;
-                }
-                let better = match victim {
-                    None => true,
-                    Some((_, best_tick, best_pos)) => {
-                        (st.last_used_tick, std::cmp::Reverse(st.pos)) < (best_tick, std::cmp::Reverse(best_pos))
-                    }
-                };
-                if better {
-                    victim = Some((sid, st.last_used_tick, st.pos));
-                }
-            }
-            let Some((sid, _, _)) = victim else {
+            let leased = self.leased_starts();
+            let victim = self
+                .starts
+                .iter()
+                .filter(|(&sid, _)| !(protect_sid == Some(sid) && self.max_retained_host_bytes > 0))
+                .min_by_key(|(sid, st)| (leased.contains(sid), st.last_used_tick, std::cmp::Reverse(st.pos)))
+                .map(|(&sid, _)| sid);
+            let Some(sid) = victim else {
                 break;
             };
             self.evict_start_inner(pools, sid, true, None);
@@ -3784,23 +3902,15 @@ impl ServeBlockCache {
         allow_spill: bool,
         restore: Option<&RestoreSource>,
     ) -> bool {
-        let mut victim: Option<(SealedId, u64, usize)> = None;
-        for (&sid, st) in &self.starts {
-            if restore.is_some_and(|source| source.resident_start == Some(sid)) {
-                continue;
-            }
-            let better = match victim {
-                None => true,
-                // Evict oldest LRU tick first; on a tie, evict deeper leaf before shallower shared root.
-                Some((_, best_tick, best_pos)) => {
-                    (st.last_used_tick, std::cmp::Reverse(st.pos)) < (best_tick, std::cmp::Reverse(best_pos))
-                }
-            };
-            if better {
-                victim = Some((sid, st.last_used_tick, st.pos));
-            }
-        }
-        let Some((sid, _, _)) = victim else {
+        let leased = self.leased_starts();
+        // Evict Tier-0 unleased before Tier-1 leased, oldest LRU tick first; on a tie, deeper leaf before shared root.
+        let victim = self
+            .starts
+            .iter()
+            .filter(|(&sid, _)| !restore.is_some_and(|source| source.resident_start == Some(sid)))
+            .min_by_key(|(sid, st)| (leased.contains(sid), st.last_used_tick, std::cmp::Reverse(st.pos)))
+            .map(|(&sid, _)| sid);
+        let Some(sid) = victim else {
             return false;
         };
         self.evict_start_inner(pools, sid, allow_spill, restore)
@@ -4083,12 +4193,25 @@ impl ServeBlockCache {
                 let tip = *state.sealed.last().unwrap();
                 self.tick += 1;
                 let now = self.tick;
+                let save_turn = self.ensure_save_owner_turn(state);
+                let now_ms = if save_turn != 0 { self.now_ms() } else { 0 };
+                let lease_ms = self.card_lease.as_millis().min(u64::MAX as u128) as u64;
+                let can_claim_existing = save_turn != 0
+                    && self
+                        .starts
+                        .get(&tip)
+                        .is_some_and(|st| st.last_owner == state.owner || !self.is_start_leased_at(st, now_ms, lease_ms));
                 // Approximate starts are never spilled or stitch donors, so they never need their tokens.
                 let keep_toks = (self.spill_store.is_some() || self.kv_stitch) && !state.approx_path;
                 let mut check_host_budget = false;
                 if let Some(existing) = self.starts.get_mut(&tip) {
                     existing.reasons |= reasons;
                     existing.last_used_tick = now;
+                    if can_claim_existing {
+                        existing.last_owner = state.owner;
+                        existing.owner_turn = save_turn;
+                        existing.last_used_ms = now_ms;
+                    }
                     if keep_toks && existing.toks.is_empty() {
                         let added = (end as u64).saturating_mul(4);
                         existing.toks = toks[..end].to_vec();
@@ -4127,6 +4250,9 @@ impl ServeBlockCache {
                         entries,
                         toks: if keep_toks { toks[..end].to_vec() } else { Vec::new() },
                         last_used_tick: now,
+                        last_owner: if save_turn != 0 { state.owner } else { 0 },
+                        owner_turn: save_turn,
+                        last_used_ms: now_ms,
                     };
                     self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
                     self.starts.insert(tip, st);
@@ -4260,8 +4386,13 @@ impl ServeBlockCache {
         let tip = state.sealed[end / BLOCK - 1];
         self.tick += 1;
         let now = self.tick;
+        let save_turn = self.ensure_save_owner_turn(state);
+        let now_ms = self.now_ms();
         if let Some(existing) = self.starts.get_mut(&tip) {
             existing.last_used_tick = now;
+            existing.last_owner = state.owner;
+            existing.owner_turn = save_turn;
+            existing.last_used_ms = now_ms;
             return;
         }
         let mut entries = Vec::with_capacity(end / BLOCK + WINDOW / BLOCK);
@@ -4293,6 +4424,9 @@ impl ServeBlockCache {
             entries,
             toks: Vec::new(),
             last_used_tick: now,
+            last_owner: state.owner,
+            owner_turn: save_turn,
+            last_used_ms: now_ms,
         };
         self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
         self.starts.insert(tip, st);
@@ -5202,6 +5336,8 @@ impl ServeBlockCache {
         state.stitched_approx = false;
         state.approx_path = false;
         state.owner = 0;
+        state.admit_owner_turn = 0;
+        state.save_owner_turn = 0;
         self.stats.lanes_released += 1;
     }
 
@@ -5210,6 +5346,7 @@ impl ServeBlockCache {
     pub fn shutdown(&mut self, pools: &mut BlockPools) {
         self.cancel_all_restores(pools);
         while self.evict_one_lru_start_inner(pools, false, None) {}
+        self.latest_owner_turn.clear();
     }
 }
 
