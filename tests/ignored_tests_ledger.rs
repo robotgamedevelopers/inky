@@ -60,6 +60,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
     // Canonical ledger of every `#[ignore]` test in `src/`: `(file, fn_name, runner_file, needle_in_runner)`.
     let ledger: &[(&str, &str, &str, &str)] = &[
         (
+            "src/serve/block_cache/tests/file_slice.rs",
+            "file_slice_cartridge_pairs",
+            ".github/workflows/nightly.yml",
+            "serve::block_cache::tests::file_slice::file_slice_cartridge_pairs",
+        ),
+        (
             "src/blocks.rs",
             "gpu_pool_zero_fills_a_taken_slot",
             ".github/workflows/nightly.yml",

@@ -105,6 +105,7 @@ jobs:
           for t in \
             gguf::tests::multi_layer_native_checkpoint_gguf_loads_nv4_gscale_and_mx8 \
             scheduler::tests::bimodal_2k_64k_tight_budget_with_mid_step_disconnects \
+            serve::block_cache::tests::file_slice::file_slice_cartridge_pairs \
             serve::block_cache::tests::spill_store_eviction_restore_and_corrupt_fallback \
             serve::block_cache::tests::long_spill_restore_keeps_source_and_accepts_early_fork \
             engine::tests::paged_verify_kv_snapshot_and_restore_covers_all_48_loop_passes \

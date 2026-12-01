@@ -27,6 +27,7 @@ impl Phase {
 /// Completed per-request phase timing carried to request handlers, logs, and the traffic recorder.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TimingSnapshot {
+    pub(super) prep_ms: u64,
     pub(super) queue_ms: u64,
     pub(super) prefill_ms: u64,
     pub(super) decode_ms: u64,
@@ -40,11 +41,14 @@ pub(super) struct RequestTiming {
     pub(super) prep: Duration,
     pub(super) prefill: Phase,
     pub(super) generation: Phase,
+    /// Set only after the scheduler has successfully enqueued a token (keepalives do not count).
+    pub(super) output_enqueued: bool,
 }
 
 impl RequestTiming {
     pub(super) fn snapshot(&self) -> TimingSnapshot {
         TimingSnapshot {
+            prep_ms: self.prep.as_millis() as u64,
             queue_ms: self.queue_wait.as_millis() as u64,
             prefill_ms: self.prefill.elapsed_ms(),
             decode_ms: self.generation.elapsed_ms(),
@@ -69,8 +73,84 @@ impl fmt::Display for RequestTiming {
     }
 }
 
+/// Scheduler command wall time, from host encode through observed completion or failure, once per
+/// logical batch (including overlapped host work). These are not GPU hardware busy timestamps.
+/// Deferrals, allocation-only attempts, CPU draft/sampling, and time between commands are excluded.
+#[derive(Copy, Clone)]
+pub(super) enum CommandPhase {
+    /// Rows of the live prefill spans, one work item per prompt token.
+    Prefill,
+    /// One target row per ordinary decode lane (including a guided final prompt row).
+    Decode,
+    /// All target rows scored: one anchor plus k draft rows per lane, regardless of acceptance.
+    Verify,
+    /// Lanes in a synchronous GPU rejection call; CPU rejection has no command to count.
+    VerifyReject,
+}
+
+#[derive(Default)]
+struct CommandTotals {
+    calls: u64,
+    work_items: u64,
+    wall: Duration,
+}
+
+impl CommandTotals {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({"calls": self.calls, "work_items": self.work_items, "wall_us": self.wall.as_micros() as u64})
+    }
+}
+
+#[derive(Default)]
+struct CommandOutcomes {
+    ok: CommandTotals,
+    error: CommandTotals,
+}
+
+impl CommandOutcomes {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({"ok": self.ok.json(), "error": self.error.json()})
+    }
+}
+
+impl CommandPhase {
+    /// A successful target command stays successful if a later reject or delivery fails. Errors
+    /// count attempted units only; no individual row in a failed logical batch receives credit.
+    /// Reject calls include the synchronous engine's argument checks, dispatch and result checks.
+    pub(super) fn record<T, E>(
+        self,
+        metrics: &std::sync::Mutex<Counters>,
+        work_items: usize,
+        elapsed: Duration,
+        result: Result<T, E>,
+    ) -> Result<T, E> {
+        let mut counters = metrics.lock().unwrap_or_else(|e| e.into_inner());
+        let phase = &mut counters.commands[self as usize];
+        let totals = if result.is_ok() { &mut phase.ok } else { &mut phase.error };
+        totals.calls += 1;
+        totals.work_items += work_items as u64;
+        totals.wall += elapsed;
+        result
+    }
+}
+
+#[derive(Default)]
+struct CancelledPrefill {
+    jobs: u64,
+    tokens: u64,
+    before_first_output_jobs: u64,
+    before_first_output_tokens: u64,
+}
+
 pub(super) struct Counters {
+    cancelled_prefill: CancelledPrefill,
+    pub(super) deliveries: super::work_log::Deliveries,
+    lifetime_lane_seconds: f64,
     start: Instant,
+    epoch: String,
+    commands: [CommandOutcomes; 4],
+    last_input: usize,
+    last_output: usize,
     last_change: Instant,
     busy: usize,
     lane_seconds: f64,
@@ -85,7 +165,18 @@ pub(super) struct Counters {
 impl Counters {
     pub(super) fn new(now: Instant) -> Self {
         Self {
+            cancelled_prefill: Default::default(),
+            deliveries: Default::default(),
+            lifetime_lane_seconds: 0.0,
             start: now,
+            epoch: format!(
+                "{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+            ),
+            commands: Default::default(),
+            last_input: 0,
+            last_output: 0,
             last_change: now,
             busy: 0,
             lane_seconds: 0.0,
@@ -98,9 +189,52 @@ impl Counters {
         }
     }
 
+    pub(super) fn record_cancelled(&mut self, timing: &RequestTiming) {
+        let totals = &mut self.cancelled_prefill;
+        let computed = timing.prefill.tokens as u64;
+        totals.jobs += 1;
+        totals.tokens += computed;
+        if !timing.output_enqueued {
+            totals.before_first_output_jobs += 1;
+            totals.before_first_output_tokens += computed;
+        }
+    }
+
+    pub(super) fn interval_output(&self) -> usize {
+        self.output - self.last_output
+    }
+
+    pub(super) fn scheduler_work(&self) -> serde_json::Value {
+        use CommandPhase::*;
+        serde_json::json!({
+            "epoch": self.epoch,
+            "input_tokens": self.input,
+            "output_tokens": self.output,
+            "cancelled_prefill": {
+                "jobs": self.cancelled_prefill.jobs,
+                "tokens": self.cancelled_prefill.tokens,
+                "before_first_output_jobs": self.cancelled_prefill.before_first_output_jobs,
+                "before_first_output_tokens": self.cancelled_prefill.before_first_output_tokens,
+            },
+            "phases": {
+                "prefill": self.commands[Prefill as usize].json(),
+                "decode": self.commands[Decode as usize].json(),
+                "verify": self.commands[Verify as usize].json(),
+                "verify_reject": self.commands[VerifyReject as usize].json(),
+            }
+        })
+    }
+
     fn accrue(&mut self, now: Instant) {
-        self.lane_seconds += now.saturating_duration_since(self.last_change).as_secs_f64() * self.busy as f64;
+        let seconds = now.saturating_duration_since(self.last_change).as_secs_f64() * self.busy as f64;
+        self.lane_seconds += seconds;
+        self.lifetime_lane_seconds += seconds;
         self.last_change = now;
+    }
+
+    pub(super) fn lane_time_us(&mut self, now: Instant) -> u64 {
+        self.accrue(now);
+        (self.lifetime_lane_seconds * 1e6) as u64
     }
 
     pub(super) fn admit(&mut self, now: Instant, queued_at: Instant) -> RequestTiming {
@@ -113,6 +247,7 @@ impl Counters {
             prep: Duration::ZERO,
             prefill: Phase::default(),
             generation: Phase::default(),
+            output_enqueued: false,
         }
     }
 
@@ -134,14 +269,14 @@ impl Counters {
             "[serve] summary interval_s={:.1} lanes_busy_avg={:.2} input_tok_s={:.2} output_tok_s={:.2} queue_depth={}",
             elapsed.as_secs_f64(),
             lanes_busy_avg,
-            rate(self.input, elapsed),
-            rate(self.output, elapsed),
+            rate(self.input - self.last_input, elapsed),
+            rate(self.interval_output(), elapsed),
             queue_depth,
         );
         self.start = now;
         self.lane_seconds = 0.0;
-        self.input = 0;
-        self.output = 0;
+        self.last_input = self.input;
+        self.last_output = self.output;
         line
     }
 }
@@ -253,6 +388,41 @@ mod tests {
         );
         let total = timing.queue_wait + timing.prep + timing.prefill.elapsed;
         assert_eq!(total, Duration::from_millis(85));
+    }
+
+    #[test]
+    fn scheduler_work_counts_batches_once_across_summary_windows() {
+        let start = Instant::now();
+        let metrics = std::sync::Mutex::new(Counters::new(start));
+        let us = Duration::from_micros;
+        CommandPhase::Prefill.record(&metrics, 1024, us(500), Ok::<_, ()>(())).unwrap();
+        CommandPhase::Decode.record(&metrics, 3, us(20), Ok::<_, ()>(())).unwrap();
+        {
+            let mut m = metrics.lock().unwrap();
+            m.input += 1024;
+            m.output += 3;
+            m.summarize(start + Duration::from_secs(60), 0);
+            assert_eq!(m.interval_output(), 0);
+        }
+        CommandPhase::Decode.record(&metrics, 2, us(90), Err::<(), _>("chunk fault")).unwrap_err();
+        CommandPhase::Verify.record(&metrics, 6, us(30), Ok::<_, ()>(())).unwrap();
+        CommandPhase::VerifyReject.record(&metrics, 2, us(5), Err::<(), _>("reject fault")).unwrap_err();
+        let mut m = metrics.lock().unwrap();
+        m.input += 4;
+        m.output += 1;
+        assert_eq!(m.interval_output(), 1);
+        let v = m.scheduler_work();
+        assert_eq!(v["input_tokens"], 1028);
+        assert_eq!(v["output_tokens"], 4);
+        assert_eq!(v["phases"]["prefill"]["ok"], serde_json::json!({"calls": 1, "work_items": 1024, "wall_us": 500}));
+        assert_eq!(v["phases"]["decode"]["ok"], serde_json::json!({"calls": 1, "work_items": 3, "wall_us": 20}));
+        assert_eq!(v["phases"]["decode"]["error"], serde_json::json!({"calls": 1, "work_items": 2, "wall_us": 90}));
+        assert_eq!(v["phases"]["verify"]["ok"], serde_json::json!({"calls": 1, "work_items": 6, "wall_us": 30}));
+        assert_eq!(v["phases"]["verify_reject"]["ok"]["work_items"], 0);
+        assert_eq!(v["phases"]["verify_reject"]["error"]["wall_us"], 5);
+        m.summarize(start + Duration::from_secs(120), 0);
+        assert_eq!(m.scheduler_work(), v);
+        assert_ne!(m.epoch, Counters::new(start).epoch);
     }
 
     #[test]
