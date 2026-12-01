@@ -263,7 +263,6 @@ pub struct LaneBlockState {
     pub(crate) approx_path: bool,
     /// This lane's conversation twin namespace ([`approx_twin`]); 0 keeps it out of approximate reuse.
     pub owner: u64,
-    pub(crate) admit_owner_turn: u64,
     pub(crate) save_owner_turn: u64,
     /// The lane's last completed decode block boundary and its `cs` there: saved as one approximate start
     /// when the turn ends ([`ServeBlockCache::release_lane`]), so the next turn resumes past this reply.
@@ -1552,22 +1551,8 @@ impl ServeBlockCache {
         }
     }
 
-    fn ensure_admit_owner_turn(&mut self, state: &mut LaneBlockState) -> u64 {
-        if state.owner == 0 {
-            state.admit_owner_turn = 0;
-            0
-        } else {
-            if state.admit_owner_turn == 0 {
-                let turn = self.alloc_owner_turn();
-                state.admit_owner_turn = turn;
-                self.record_owner_turn(state.owner, turn);
-            }
-            state.admit_owner_turn
-        }
-    }
-
     fn ensure_save_owner_turn(&mut self, state: &mut LaneBlockState) -> u64 {
-        if state.owner == 0 {
+        if self.card_lease.is_zero() || state.owner == 0 {
             state.save_owner_turn = 0;
             0
         } else {
@@ -1582,16 +1567,18 @@ impl ServeBlockCache {
 
     fn is_start_leased_at(&self, st: &RetainedStart, now_ms: u64, lease_ms: u64) -> bool {
         lease_ms > 0
+            && (st.reasons & PROMPT) != 0
             && st.last_owner != 0
             && st.owner_turn != 0
             && self.latest_owner_turn.get(&st.last_owner) == Some(&st.owner_turn)
             && now_ms < st.last_used_ms.saturating_add(lease_ms)
     }
 
-    /// INVARIANT (NoFalseExhaustion / LeasedProtectedWhenUnleasedSuffices / PriorTurnImmediatelyUnleased,
-    /// specs/CardStartLease.tla): returns the set of resident `SealedId`s belonging to each card's latest
-    /// `owner_turn` whose soft lease (`card_lease`) has not yet expired. Returns an empty `HashSet` in `O(1)`
-    /// when `card_lease` is zero (default off). Never consulted by `reclaimable_slots`.
+    /// INVARIANT (NoFalseExhaustion / LeasedProtectedWhenUnleasedSuffices / EveryOnlyNeverLeased /
+    /// NoSavePreservesPriorTurnLease / PriorTurnImmediatelyUnleased, specs/CardStartLease.tla): returns
+    /// the set of resident `PROMPT` / turn-end `SealedId`s belonging to each card's latest saved turn
+    /// whose soft lease (`card_lease`) has not yet expired. Returns an empty `HashSet` in `O(1)` when
+    /// `card_lease` is zero (default off). Never consulted by `reclaimable_slots`.
     fn leased_starts(&self) -> HashSet<SealedId> {
         let lease_ms = self.card_lease.as_millis().min(u64::MAX as u128) as u64;
         if lease_ms == 0 || self.starts.is_empty() {
@@ -1605,21 +1592,19 @@ impl ServeBlockCache {
             .collect()
     }
 
-    fn note_bound_start_owner(&mut self, sid: SealedId, state: &mut LaneBlockState) {
-        if state.owner == 0 {
+    fn note_bound_start_owner(&mut self, sid: SealedId, state: &LaneBlockState) {
+        if self.card_lease.is_zero() || state.owner == 0 {
             return;
         }
-        let turn = self.ensure_admit_owner_turn(state);
-        let now_ms = self.now_ms();
-        let lease_ms = self.card_lease.as_millis().min(u64::MAX as u128) as u64;
-        let can_claim = match self.starts.get(&sid) {
-            Some(st) => st.last_owner == state.owner || !self.is_start_leased_at(st, now_ms, lease_ms),
-            None => false,
-        };
-        if can_claim {
+        let refresh = self.starts.get(&sid).is_some_and(|st| {
+            st.last_owner == state.owner
+                && (st.reasons & PROMPT) != 0
+                && st.owner_turn != 0
+                && self.latest_owner_turn.get(&state.owner) == Some(&st.owner_turn)
+        });
+        if refresh {
+            let now_ms = self.now_ms();
             if let Some(st) = self.starts.get_mut(&sid) {
-                st.last_owner = state.owner;
-                st.owner_turn = turn;
                 st.last_used_ms = now_ms;
             }
         }
@@ -2579,9 +2564,7 @@ impl ServeBlockCache {
         state.written = 0;
         state.stitched_approx = false;
         state.approx_path = false;
-        state.admit_owner_turn = 0;
         state.save_owner_turn = 0;
-        let _ = self.ensure_admit_owner_turn(state);
         if toks.len() <= 1 {
             return None;
         }
@@ -3219,9 +3202,7 @@ impl ServeBlockCache {
         state.stitched_approx = false;
         state.approx_path = false;
         state.bound_lane = Some(lane);
-        state.admit_owner_turn = 0;
         state.save_owner_turn = 0;
-        let _ = self.ensure_admit_owner_turn(state);
         if toks.len() <= 1 {
             return AdmitBindOutcome::Immediate(None);
         }
@@ -4193,9 +4174,12 @@ impl ServeBlockCache {
                 let tip = *state.sealed.last().unwrap();
                 self.tick += 1;
                 let now = self.tick;
-                let save_turn = self.ensure_save_owner_turn(state);
-                let now_ms = if save_turn != 0 { self.now_ms() } else { 0 };
                 let lease_ms = self.card_lease.as_millis().min(u64::MAX as u128) as u64;
+                let (save_turn, now_ms) = if lease_ms > 0 && state.owner != 0 && (reasons & PROMPT) != 0 {
+                    (self.ensure_save_owner_turn(state), self.now_ms())
+                } else {
+                    (0, 0)
+                };
                 let can_claim_existing = save_turn != 0
                     && self
                         .starts
@@ -4386,13 +4370,21 @@ impl ServeBlockCache {
         let tip = state.sealed[end / BLOCK - 1];
         self.tick += 1;
         let now = self.tick;
-        let save_turn = self.ensure_save_owner_turn(state);
-        let now_ms = self.now_ms();
-        if let Some(existing) = self.starts.get_mut(&tip) {
-            existing.last_used_tick = now;
-            existing.last_owner = state.owner;
-            existing.owner_turn = save_turn;
-            existing.last_used_ms = now_ms;
+        if self.starts.contains_key(&tip) {
+            let (save_turn, now_ms) = if !self.card_lease.is_zero() && state.owner != 0 {
+                (self.ensure_save_owner_turn(state), self.now_ms())
+            } else {
+                (0, 0)
+            };
+            if let Some(existing) = self.starts.get_mut(&tip) {
+                existing.reasons |= PROMPT;
+                existing.last_used_tick = now;
+                if save_turn != 0 {
+                    existing.last_owner = state.owner;
+                    existing.owner_turn = save_turn;
+                    existing.last_used_ms = now_ms;
+                }
+            }
             return;
         }
         let mut entries = Vec::with_capacity(end / BLOCK + WINDOW / BLOCK);
@@ -4414,6 +4406,11 @@ impl ServeBlockCache {
             self.inc_start_slot_ref(kind, e.slot());
         }
         self.tree.retain_start(tip).expect("retain turn-end start in EntryTree");
+        let (save_turn, now_ms) = if !self.card_lease.is_zero() && state.owner != 0 {
+            (self.ensure_save_owner_turn(state), self.now_ms())
+        } else {
+            (0, 0)
+        };
         let st = RetainedStart {
             namespace: approx_namespace(state.namespace, state.owner),
             approx: true,
@@ -4424,7 +4421,7 @@ impl ServeBlockCache {
             entries,
             toks: Vec::new(),
             last_used_tick: now,
-            last_owner: state.owner,
+            last_owner: if save_turn != 0 { state.owner } else { 0 },
             owner_turn: save_turn,
             last_used_ms: now_ms,
         };
@@ -5336,7 +5333,6 @@ impl ServeBlockCache {
         state.stitched_approx = false;
         state.approx_path = false;
         state.owner = 0;
-        state.admit_owner_turn = 0;
         state.save_owner_turn = 0;
         self.stats.lanes_released += 1;
     }
