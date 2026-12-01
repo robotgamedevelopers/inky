@@ -5,10 +5,11 @@ EXTENDS Integers, Sequences, FiniteSets, ServeCacheTraceData
 \* The real cache seals a span at once, co-owns slots with lanes and start
 \* points, and can retain a node whose old window handle has expired.
 CONSTANTS B, W, Every, PromptReason, EveryReason
-VARIABLE at
+VARIABLES at, traceIdx
 
-Init == at = 1
-Next == /\ at < Len(Trace) /\ at' = at + 1
+Trace == Traces[traceIdx]
+Init == /\ traceIdx \in 1..Len(Traces) /\ at = 1
+Next == /\ at < Len(Trace) /\ at' = at + 1 /\ UNCHANGED traceIdx
 
 S == Trace[at]
 Prev == Trace[IF at > 1 THEN at - 1 ELSE 1]
@@ -127,6 +128,7 @@ StartPoints ==
                  + (IF periodic THEN EveryReason ELSE 0)
     IN
     CASE S.op = "init" -> S.starts = {}
+      [] S.op = "pressure" -> StartIds(S) \subseteq StartIds(Prev)
       [] S.op = "evict" ->
            /\ S.arg \in StartIds(Prev)
            /\ S.starts = {s \in Prev.starts : s[1] # S.arg}
@@ -149,10 +151,69 @@ LaneProgress ==
               [] S.op = "decode" ->
                    /\ lane[1] = old[1] + 1 /\ lane[1] = S.arg
                    /\ SubSeq(lane, 2, 4) = SubSeq(old, 2, 4)
-              [] S.op = "prefill" ->
+              [] S.op \in {"prefill", "pressure"} ->
                    /\ lane[1] > old[1] /\ lane[1] = S.arg /\ lane[1] <= lane[2]
                    /\ Len(lane[4]) = lane[1] \div B
                    /\ Prefix(old[4], lane[4])
                    /\ SubSeq(lane, 2, 3) = SubSeq(old, 2, 3)
               [] S.op = "bind" -> old = <<0,0,<<>>,<<>>,{}>>
+
+Rank(r,id) == CHOOSE rank \in r.ranks : rank.id = id
+
+\* Check the observed lazy buckets against the successful resident bind.
+\* Ancestor checkpoints earn only the length they contributed. These traces
+\* bind empty lanes, so the skipped work at an ancestor is its boundary.
+RetentionAccounting ==
+    /\ {r.id : r \in S.ranks} = StartIds(S)
+    /\ Cardinality(S.ranks) = Cardinality(S.starts)
+    /\ \A r \in S.ranks :
+        LET st == Start(S, r.id)
+            epoch == S.tick \div EpochTicks
+            effective == CASE epoch = r.epoch -> r.cur + (r.prev \div 2)
+                           [] epoch = r.epoch + 1 -> r.cur \div 2
+                           [] OTHER -> 0
+            bytes == r.host + Cardinality({e \in st[5] : e[1] = 1}) * SlotBytes[1]
+                            + Cardinality({e \in st[5] : e[1] = 2}) * SlotBytes[2]
+        IN /\ r.epoch <= epoch
+           /\ r.saved = effective
+           /\ r.recent = (effective > 0 \/ (r.born >= 0 /\ S.tick - r.born < EpochTicks))
+           /\ r.live = (Node(S, r.id)[4] > 0)
+           /\ r.bytes = bytes
+           /\ IF r.id \notin StartIds(Prev) THEN
+                  r.cur = 0 /\ r.prev = 0 /\ r.born = S.tick
+              ELSE LET old == Rank(Prev, r.id)
+                       hit == S.op = "bind" /\ r.id \in SeqSet(S.lanes[S.lane][4])
+                   IN /\ r.born = old.born
+                      /\ IF hit THEN
+                            /\ r.epoch = epoch
+                            /\ r.cur = (IF old.epoch = epoch THEN old.cur ELSE 0) + st[2]
+                            /\ r.prev = CASE old.epoch = epoch -> old.prev
+                                          [] old.epoch + 1 = epoch -> old.cur
+                                          [] OTHER -> 0
+                         ELSE <<r.epoch,r.cur,r.prev>> = <<old.epoch,old.cur,old.prev>>
+
+\* Exact rational comparison by Euclidean division keeps every integer within
+\* TLC's range, even when the cross-products of token counts and bytes overflow.
+RECURSIVE FractionLess(_,_,_,_)
+FractionLess(a,b,c,d) ==
+    IF a \div b # c \div d THEN a \div b < c \div d
+    ELSE IF a % b = 0 \/ c % d = 0 THEN a % b = 0 /\ c % d # 0
+    ELSE FractionLess(d,c % d,b,a % b)
+
+\* This write starts with both pools full. Each idle candidate owns a complete
+\* independent checkpoint and either can satisfy the one-slot-per-kind demand.
+\* The lower-density victim has more raw credit, so a raw-token ordering fails.
+MixedCreditPressure ==
+    /\ \E t \in 1..Len(Traces) : \E i \in 1..Len(Traces[t]) : Traces[t][i].op = "pressure"
+    /\ IF S.op # "pressure" THEN TRUE ELSE
+       LET lost == StartIds(Prev) \ StartIds(S)
+       IN /\ Cardinality(Prev.ranks) = 2 /\ Cardinality(lost) = 1
+          /\ \A k \in K : \A slot \in DOMAIN Prev.pools[k] : Prev.pools[k][slot][3] = 1
+          /\ \A r \in Prev.ranks : ~r.live /\ r.recent /\ r.saved > 0
+          /\ \A id \in lost : \A keep \in StartIds(S) :
+             LET gone == Rank(Prev,id)
+                 held == Rank(Prev,keep)
+             IN /\ gone.saved > held.saved
+                /\ FractionLess(gone.saved,gone.bytes,held.saved,held.bytes)
+
 ====

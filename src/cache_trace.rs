@@ -1606,6 +1606,8 @@ pub struct CacheSchedulerConfig {
     pub disk_budget: u32,
     pub max_queue: u32,
     pub max_bypass: u32,
+    /// Maximum value of each modeled credit bucket. The tiering reference uses zero.
+    pub saved_token_cap: u32,
 }
 
 impl CacheSchedulerConfig {
@@ -1701,6 +1703,7 @@ impl CacheSchedulerConfig {
         m.insert("disk_budget".into(), JsonVal::uint(self.disk_budget));
         m.insert("max_queue".into(), JsonVal::uint(self.max_queue));
         m.insert("max_bypass".into(), JsonVal::uint(self.max_bypass));
+        m.insert("saved_token_cap".into(), JsonVal::uint(self.saved_token_cap));
         JsonVal::Obj(m)
     }
 }
@@ -1743,6 +1746,8 @@ pub struct StartPointSnapshot {
     pub state_tier: String,
     pub full: Vec<CacheBlockId>,
     pub win: Vec<CacheBlockId>,
+    /// Current bucket, previous bucket, and remaining creation grace in the retention model.
+    pub saved: [u32; 3],
     pub last_used_tick: u64,
 }
 
@@ -1761,6 +1766,12 @@ impl StartPointSnapshot {
             "win".into(),
             JsonVal::Arr(self.win.iter().map(|b| JsonVal::str(b.encode())).collect()),
         );
+        let [cur, prev, grace] = self.saved;
+        m.insert("saved".into(), JsonVal::Obj(BTreeMap::from([
+            ("cur".into(), JsonVal::uint(cur)),
+            ("prev".into(), JsonVal::uint(prev)),
+            ("grace".into(), JsonVal::uint(grace)),
+        ])));
         m.insert("last_used_tick".into(), JsonVal::UInt(self.last_used_tick));
         JsonVal::Obj(m)
     }
@@ -1945,6 +1956,7 @@ pub fn parse_cache_scheduler_jsonl(input: &str) -> Result<CacheSchedulerTrace, T
         disk_budget: req_field(cfg_obj, "disk_budget")?.as_u32()?,
         max_queue: req_field(cfg_obj, "max_queue")?.as_u32()?,
         max_bypass: req_field(cfg_obj, "max_bypass")?.as_u32()?,
+        saved_token_cap: cfg_obj.get("saved_token_cap").map(JsonVal::as_u32).transpose()?.unwrap_or(0),
     };
     config.validate()?;
     let valid_ids: BTreeSet<CacheBlockId> = config.all_block_ids().into_iter().collect();
@@ -2064,11 +2076,29 @@ pub fn parse_cache_scheduler_jsonl(input: &str) -> Result<CacheSchedulerTrace, T
                 .iter()
                 .map(|v| parse_id(v.as_str()?))
                 .collect::<Result<Vec<_>, _>>()?;
+            // Older tiering-only v1 traces predate retention credit.
+            let saved = match sobj.get("saved") {
+                Some(value) => {
+                    let record = value.as_obj()?;
+                    let cur = req_field(record, "cur")?.as_u32()?;
+                    let prev = req_field(record, "prev")?.as_u32()?;
+                    let grace = req_field(record, "grace")?.as_u32()?;
+                    if cur > config.saved_token_cap || prev > config.saved_token_cap || grace > 2
+                        || (config.saved_token_cap == 0 && grace != 0)
+                    {
+                        return Err(TraceError::InvalidSchema("checkpoint credit out of range".into()));
+                    }
+                    [cur, prev, grace]
+                }
+                None if config.saved_token_cap == 0 => [0; 3],
+                None => return Err(TraceError::InvalidSchema("missing checkpoint credit".into())),
+            };
             start_points.push(StartPointSnapshot {
                 prefix,
                 boundary,
                 state_kept,
                 state_tier,
+                saved,
                 full,
                 win,
                 last_used_tick,
@@ -2231,7 +2261,7 @@ pub fn render_cache_scheduler_tla_bundle(
     let mut data = String::from("---------------------------- MODULE TraceData ----------------------------\n");
     let _ = writeln!(data, "ED == <<{empty_data}>>");
     data.push_str("EB == <<0, FALSE, 0, 0, ED, 0, 0>>\n");
-    data.push_str("ES == <<FALSE, 0, {}, {}, 0>>\n");
+    data.push_str("ES == <<FALSE, 0, {}, {}, 0, [cur |-> 0, prev |-> 0, grace |-> 0]>>\n");
     data.push_str("Traces == <<\n");
 
     let tier_code = |t: &str| -> u8 {
@@ -2407,9 +2437,10 @@ pub fn render_cache_scheduler_tla_bundle(
                             .map(|id| id_to_code[id].to_string())
                             .collect::<Vec<_>>()
                             .join(", ");
+                        let [cur, prev, grace] = sp.saved;
                         let _ = write!(
                             data,
-                            "<<TRUE, {st_code}, {{{f_codes}}}, {{{w_codes}}}, {}>>",
+                            "<<TRUE, {st_code}, {{{f_codes}}}, {{{w_codes}}}, {}, [cur |-> {cur}, prev |-> {prev}, grace |-> {grace}]>>",
                             sp.last_used_tick
                         );
                     } else {
@@ -2607,7 +2638,7 @@ LiftBlock(r) ==
         refCount |-> r[6]]
 LiftStart(r) ==
   IF ~r[1] THEN EmptyStart
-  ELSE [saved     |-> 0,
+  ELSE [saved     |-> TraceCredit(r[6]),
         kept      |-> TRUE,
         stateTier |-> DecodeTier(r[2]),
         full      |-> DecodeBlockSet(r[3]),
@@ -2777,6 +2808,7 @@ CONSTANTS
  MaxQueue = {}
  MaxBypass = {}
  AsyncRestore = TRUE
+ SavedTokenCap = {}
  Bug = \"none\"
 INVARIANTS
  TypeOK
@@ -2812,6 +2844,7 @@ PROPERTIES
         cfg.disk_budget,
         cfg.max_queue,
         cfg.max_bypass,
+        cfg.saved_token_cap,
     );
 
     Ok((data, check, cfg_file))
@@ -3339,6 +3372,7 @@ mod tests {
             disk_budget: 3,
             max_queue: 1,
             max_bypass: 2,
+            saved_token_cap: 8,
         };
         let mut sink = MemorySink::new();
         emit_cache_scheduler_config(&mut sink, &cfg).unwrap();
@@ -3372,6 +3406,7 @@ mod tests {
                 boundary: 2,
                 state_kept: true,
                 state_tier: "memory".into(),
+                saved: [5, 3, 1],
                 full: vec![bid],
                 win: vec![wbid],
                 last_used_tick: 7,
@@ -3418,7 +3453,18 @@ mod tests {
         )
         .unwrap();
         let valid = sink.to_jsonl();
-        assert!(parse_cache_scheduler_jsonl(&valid).is_ok());
+        let trace = parse_cache_scheduler_jsonl(&valid).unwrap();
+        assert_eq!(trace.steps[0].state.start_points[0].saved, [5, 3, 1]);
+        let (data, check, cfg_file) = render_cache_scheduler_tla_bundle(&[trace]).unwrap();
+        assert!(data.contains("[cur |-> 5, prev |-> 3, grace |-> 1]"));
+        assert!(check.contains("saved     |-> TraceCredit(r[6])"));
+        assert!(cfg_file.contains("SavedTokenCap = 8"));
+
+        let without_saved = valid.replace("\"saved\":{\"cur\":5,\"grace\":1,\"prev\":3},", "");
+        assert!(parse_cache_scheduler_jsonl(&without_saved).is_err());
+        let old = without_saved.replace("\"saved_token_cap\":8,", "");
+        let old_trace = parse_cache_scheduler_jsonl(&old).unwrap();
+        assert_eq!(old_trace.steps[0].state.start_points[0].saved, [0; 3]);
 
         for needle in [
             "\"last_used_tick\":7,",

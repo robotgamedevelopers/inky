@@ -147,7 +147,10 @@ EmptyBlock == [
 EmptyBlkMap == [i \in BlkIdx |-> NoBlock]
 \* The tiering traces have no retention metadata. A focused retention run uses
 \* two credit buckets and the number of epoch boundaries left in creation grace.
-EmptyCredit == IF SavedTokenCap = 0 THEN 0 ELSE [cur |-> 0, prev |-> 0, grace |-> 0]
+\* Preserve the scalar used in historical tiering runs only for their all-zero
+\* credit. A nonzero observation in a disabled trace remains visible to TypeOK.
+TraceCredit(c) == IF SavedTokenCap = 0 /\ c = [cur |-> 0, prev |-> 0, grace |-> 0] THEN 0 ELSE c
+EmptyCredit == TraceCredit([cur |-> 0, prev |-> 0, grace |-> 0])
 FreshCredit == IF SavedTokenCap = 0 THEN 0 ELSE [cur |-> 0, prev |-> 0, grace |-> 2]
 EmptyStart == [
     saved     |-> EmptyCredit,

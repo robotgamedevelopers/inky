@@ -2974,6 +2974,7 @@ impl CacheScheduler {
                 boundary: *bnd,
                 state_kept: sp.state_tier != "none",
                 state_tier: sp.state_tier.into(),
+                saved: [0; 3], // This tiering reference has no retention policy.
                 full: sp.full.iter().cloned().collect(),
                 win: sp.win.iter().cloned().collect(),
                 last_used_tick: sp.last_used_tick,

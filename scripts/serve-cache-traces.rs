@@ -16,6 +16,11 @@ mod engine {
 }
 
 fn main() {
-    let path = std::env::args_os().nth(1).expect("trace output path");
-    block_cache::trace::generate(std::path::Path::new(&path));
+    let mut args = std::env::args_os().skip(1);
+    let path = args.next().expect("trace output path");
+    if args.next().is_some_and(|arg| arg == "--host-trim") {
+        block_cache::trace::generate_host_trim(std::path::Path::new(&path));
+    } else {
+        block_cache::trace::generate(std::path::Path::new(&path));
+    }
 }

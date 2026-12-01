@@ -243,6 +243,13 @@ expired one. All three runs start empty with the same bounds.
 `HostTrimLive.cfg` uses one four-position request so that host pressure can occur while
 its own prefix is still active. Removing host eligibility checks violates `ActionHostTrimProtectsLive`.
 
+The CPU replay `ServeHostTrimTrace` records the host selector’s ranks and its first
+victim, then checks which starts remain after the production trim. It keeps one start
+tree-pinned and holds another start’s slots through a separate block table. The two
+idle candidates have opposite reuse-density orderings for host and pool bytes.
+Charging pool bytes or ignoring the external slot owners reverses the observed victim
+and violates `HostTrimSelection`.
+
 ### Deferred host trimming at lane width
 
 A checkpoint publication may take the retained host byte counter above its configured
