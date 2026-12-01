@@ -15005,4 +15005,254 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn scheduler_dspark_batch_counters_track_multilane_verify_zero_draft_and_alloc_fallbacks() {
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        assert_eq!(tk.eos, 10);
+
+        let dspark_path =
+            std::env::temp_dir().join(format!("inky-sched-dspark-{}.gguf", std::process::id()));
+        crate::dspark::write_suffix_dspark_gguf(&dspark_path, n_vocab, 64, 4).unwrap();
+        let drafter = crate::dspark::DsparkDrafter::load(&dspark_path, n_vocab, 64, 20).unwrap();
+        let _ = std::fs::remove_file(&dspark_path);
+
+        let telemetry = Arc::new(DsparkTelemetry::new(3));
+        let ds_rt = DsparkRuntime {
+            drafter,
+            draft_k: 3,
+            telemetry: telemetry.clone(),
+        };
+        let (mut cx, _unused_rx) = admission_test_ctx_with(4, 4, Duration::from_secs(5), 2);
+        cx.dspark_telemetry = Some(telemetry.clone());
+
+        let batch_outcome_sum = |snap: &Value| -> u64 {
+            snap["dspark_verify_batches"].as_u64().unwrap()
+                + snap["dspark_capacity_fallbacks"].as_u64().unwrap()
+                + snap["dspark_zero_draft_fallbacks"].as_u64().unwrap()
+                + snap["dspark_ineligible_fallbacks"].as_u64().unwrap()
+                + snap["dspark_alloc_fallbacks"].as_u64().unwrap()
+        };
+
+        let run_scheduler_batch = |eng: &Engine,
+                                   nlanes: usize,
+                                   prompts: Vec<Vec<u32>>,
+                                   max_tokens: usize,
+                                   id_base: u64|
+         -> Vec<Vec<u32>> {
+            let (jtx, jrx) = channel::<Job>();
+            let admission = AdmissionGate::new(nlanes, nlanes, Duration::from_secs(5));
+            let mut rxs = Vec::with_capacity(prompts.len());
+            for (idx, prompt) in prompts.into_iter().enumerate() {
+                let (out, events) = job_events();
+                jtx.send(Job::new(
+                    id_base + idx as u64,
+                    Instant::now(),
+                    prompt,
+                    max_tokens,
+                    1e-3,
+                    65, // CPU rejection path (`top_k == TOPK_CAND`)
+                    1.0,
+                    1000 + id_base + idx as u64,
+                    0,
+                    0.0,
+                    0,
+                    out,
+                    admission.try_acquire().unwrap(),
+                ))
+                .unwrap();
+                rxs.push(events);
+            }
+            // Keep `jtx` open until all queued batch jobs emit `Ev::Done`, then close `jtx` so
+            // `scheduler` exits cleanly after completing the batch.
+            let collector = std::thread::spawn(move || {
+                let mut outs = Vec::with_capacity(rxs.len());
+                for events in &rxs {
+                    let mut toks = Vec::new();
+                    loop {
+                        match events.recv_timeout(Duration::from_secs(10)).unwrap() {
+                            Ev::Tok(t) => toks.push(t),
+                            Ev::Alive => {}
+                            Ev::Done { .. } => break,
+                            Ev::Err(e) | Ev::Failed(e) => {
+                                panic!("scheduler batch job failed: {e}")
+                            }
+                        }
+                    }
+                    outs.push(toks);
+                }
+                drop(jtx);
+                outs
+            });
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            scheduler(
+                eng,
+                &tk,
+                sp,
+                nlanes,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                Arc::new(SchedulerHealth::new(Instant::now())),
+                Arc::new(DeferralCounters::default()),
+                Some(&ds_rt),
+                step::SERVE_PREFILL_SHARE,
+                None,
+                None,
+            );
+            collector.join().unwrap()
+        };
+
+        // (a) Multi-lane verify batch: 3 concurrent lanes with suffix-matching histories.
+        //     Prefill ends at pos 60 -> emits 22, history ends [20, 21, 22] -> suffix hit proposes [23, 24, 25].
+        //     Verify at [61..65) accepts all 3 drafts + bonus EOS (10), completing all 3 lanes in 1 verified batch!
+        fn target_verify(pos: usize) -> u32 {
+            match pos {
+                60 => 22,
+                61 => 23,
+                62 => 24,
+                63 => 25,
+                _ => 10, // tk.eos
+            }
+        }
+        {
+            let eng = Engine::stub_for_scheduler_dspark_test(
+                256,
+                n_vocab,
+                12,
+                12,
+                target_verify,
+                false,
+            );
+            let prompts: Vec<Vec<u32>> = (0..3u32)
+                .map(|lane_id| {
+                    let mut prompt: Vec<u32> =
+                        (0..53u32).map(|i| 30 + ((i + lane_id * 7) % 40)).collect();
+                    prompt.extend_from_slice(&[20, 21, 22, 23, 24, 25, 20, 21]);
+                    assert_eq!(prompt.len(), 61);
+                    prompt
+                })
+                .collect();
+            let outs = run_scheduler_batch(&eng, 3, prompts, 5, 1);
+            for toks in outs {
+                assert_eq!(toks, vec![22, 23, 24, 25, 10]);
+            }
+            assert_eq!(eng.test_verify_dispatches.get(), 1);
+            assert_eq!(eng.test_decode_dispatches.get(), 0);
+            let snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+            assert_eq!(snap["dspark_verify_batches"], 1);
+            assert_eq!(snap["dspark_verify_steps"], 3);
+            assert_eq!(snap["dspark_zero_draft_fallbacks"], 0);
+            assert_eq!(snap["dspark_alloc_fallbacks"], 0);
+            assert_eq!(snap["dspark_capacity_fallbacks"], 0);
+            assert_eq!(snap["dspark_ineligible_fallbacks"], 0);
+            assert_eq!(batch_outcome_sum(&snap), 1);
+            assert!(
+                (snap["dspark_accepted_tokens_per_verify_step"].as_f64().unwrap() - 4.0).abs()
+                    < 1e-9
+            );
+        }
+
+        // (b) Zero-draft batch: 2 concurrent lanes with strictly non-repeating histories -> suffix miss ->
+        //     ZeroDraftBudget fallback -> 1 ordinary decode batch.
+        fn target_zero_draft(pos: usize) -> u32 {
+            match pos {
+                60 => 90, // unique token not in prompt -> suffix miss!
+                _ => 10,  // tk.eos on ordinary decode step
+            }
+        }
+        {
+            let eng = Engine::stub_for_scheduler_dspark_test(
+                256,
+                n_vocab,
+                8,
+                8,
+                target_zero_draft,
+                false,
+            );
+            let prompts: Vec<Vec<u32>> = (0..2u32)
+                .map(|_| (0..61u32).map(|i| 15 + i).collect()) // 15..76 strictly unique
+                .collect();
+            let outs = run_scheduler_batch(&eng, 2, prompts, 5, 10);
+            for toks in outs {
+                assert_eq!(toks, vec![90, 10]);
+            }
+            assert_eq!(eng.test_verify_dispatches.get(), 0);
+            assert_eq!(eng.test_decode_dispatches.get(), 1);
+            let snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+            assert_eq!(snap["dspark_verify_batches"], 1);
+            assert_eq!(snap["dspark_verify_steps"], 3);
+            assert_eq!(snap["dspark_zero_draft_fallbacks"], 1);
+            assert_eq!(snap["dspark_alloc_fallbacks"], 0);
+            assert_eq!(batch_outcome_sum(&snap), 2);
+        }
+
+        // (c) Forced block-allocation failure batch: 2 concurrent lanes at p0 = 63 with k = 2
+        //     needing draft block 1 ([64, 66)). Pool has 4 slots (2 used by block 0, 1 pinned after prefill,
+        //     leaving only 1 free Full slot -> lane 0 allocates block 1, lane 1 fails, lane 0's block 1 rolls back,
+        //     dspark_alloc_fallbacks increments ONCE for the batch, and ordinary decode at pos 63 runs once in block 0!).
+        fn target_alloc_fallback(pos: usize) -> u32 {
+            match pos {
+                62 => 22, // completes [20, 21, 22] suffix hit -> proposes [23, 24]
+                _ => 10,  // tk.eos on ordinary decode at pos 63
+            }
+        }
+        {
+            let eng = Engine::stub_for_scheduler_dspark_test(
+                256,
+                n_vocab,
+                4,
+                4,
+                target_alloc_fallback,
+                true,
+            );
+            let prompts: Vec<Vec<u32>> = (0..2u32)
+                .map(|lane_id| {
+                    let mut prompt: Vec<u32> =
+                        (0..55u32).map(|i| 30 + ((i + lane_id * 3) % 40)).collect();
+                    prompt.extend_from_slice(&[20, 21, 22, 23, 24, 25, 20, 21]);
+                    assert_eq!(prompt.len(), 63);
+                    prompt
+                })
+                .collect();
+            let outs = run_scheduler_batch(&eng, 2, prompts, 4, 20);
+            for toks in outs {
+                assert_eq!(toks, vec![22, 10]);
+            }
+            assert_eq!(eng.test_verify_dispatches.get(), 0);
+            assert_eq!(eng.test_decode_dispatches.get(), 1);
+            if let Some(pinned) = eng.test_pinned_full_slot.take() {
+                eng.block_pool()
+                    .borrow_mut()
+                    .full
+                    .record_mut(pinned)
+                    .unwrap()
+                    .drop_ref()
+                    .unwrap();
+            }
+            let pools = eng.block_pool().borrow();
+            for s_idx in 1..=4u32 {
+                let s = crate::blocks::Slot::new(s_idx).unwrap();
+                assert_eq!(pools.full.record(s).unwrap().refs(), 0);
+                assert_eq!(pools.window.record(s).unwrap().refs(), 0);
+            }
+
+            let snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+            assert_eq!(snap["dspark_verify_batches"], 1);
+            assert_eq!(snap["dspark_verify_steps"], 3);
+            assert_eq!(snap["dspark_zero_draft_fallbacks"], 1);
+            assert_eq!(snap["dspark_alloc_fallbacks"], 1);
+            assert_eq!(snap["dspark_capacity_fallbacks"], 0);
+            assert_eq!(snap["dspark_ineligible_fallbacks"], 0);
+            assert_eq!(
+                batch_outcome_sum(&snap),
+                3,
+                "3 scheduler decode dispatches must contribute exactly 3 batch outcomes"
+            );
+        }
+    }
 }
