@@ -81,6 +81,8 @@ pub struct ServeOpts {
     /// host-RAM cap on retained start points' `cs` + token copies (`--max-retained-host-bytes`); `None` keeps the
     /// pool-derived default. Never carved out of the GPU KV pool.
     pub max_retained_host_bytes: Option<u64>,
+    /// soft lease protecting each card's latest turn starts from LRU eviction (`--card-lease-secs`; `Duration::ZERO` = off)
+    pub card_lease: Duration,
     /// isolate every request in its own fresh cache namespace (`--isolate-cache`)
     pub isolate_cache: bool,
     /// report `0` cached prompt tokens in HTTP usage fields (`--hide-cached-tokens`)
@@ -343,6 +345,7 @@ struct StitchTelemetry {
     // reuse depth and would defeat --hide-cached-tokens.
     approx_retain: AtomicBool,
     retained_host_budget_bytes: AtomicU64,
+    card_lease_secs: AtomicU64,
     kv_pool_bytes: AtomicU64,
 }
 
@@ -360,6 +363,7 @@ impl StitchTelemetry {
         self.stitched_tokens_total.store(cs.stitched_tokens_total, Ordering::Relaxed);
         self.approx_retain.store(cache.approx_retain_enabled(), Ordering::Relaxed);
         self.retained_host_budget_bytes.store(cache.max_retained_host_bytes(), Ordering::Relaxed);
+        self.card_lease_secs.store(cache.card_lease().as_secs(), Ordering::Relaxed);
     }
 }
 
@@ -3395,6 +3399,7 @@ const BODY_READ_TIMEOUT: Duration = REQUEST_READ_TIMEOUT;
 pub const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Largest `--response-timeout` in seconds; a deadline this far past any `Instant` is still representable.
 pub const MAX_RESPONSE_TIMEOUT_SECS: u64 = u32::MAX as u64;
+pub const MAX_CARD_LEASE_SECS: u64 = 3600;
 const MAX_STREAM_WRITE_TIME: Duration = Duration::from_secs(15);
 
 trait ServeClock: Send + Sync {
@@ -4815,6 +4820,7 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         obj.insert("ikv_cartridges_loaded".into(), json!(st.ikv_cartridges_loaded.load(Ordering::Relaxed)));
         obj.insert("approx_retain".into(), json!(st.approx_retain.load(Ordering::Relaxed)));
         obj.insert("retained_host_budget_bytes".into(), json!(st.retained_host_budget_bytes.load(Ordering::Relaxed)));
+        obj.insert("card_lease_secs".into(), json!(st.card_lease_secs.load(Ordering::Relaxed)));
         obj.insert("kv_pool_bytes".into(), json!(st.kv_pool_bytes.load(Ordering::Relaxed)));
         // Dynamic stitch counters are restricted strictly to authenticated `--key-env` operator requests
         // so unauthenticated `/health` polling can never diff substring stitch hits around a request.
@@ -6663,6 +6669,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     // approximate reuse never does.
     cache.set_approx_retain((o.kv_stitch || o.ikv_dir.is_some()) && !o.exact);
     cache.set_file_reuse(o.file_reuse);
+    cache.set_card_lease(o.card_lease);
     if let Some(cat) = ikv_catalog {
         cache.set_ikv_catalog_for_namespace(cat, default_fleet_ns);
     }
@@ -6777,11 +6784,17 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
                 .saturating_add((pool_full_slots as u64).saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Full)));
             stt.kv_pool_bytes.store(pool_bytes, Ordering::Relaxed);
         }
+        let card_lease_note = if o.card_lease.is_zero() {
+            String::new()
+        } else {
+            format!(", card lease {} s (--card-lease-secs)", o.card_lease.as_secs())
+        };
         eprintln!(
-            "[serve] saved-work host budget {:.2} GiB ({}), approximate reuse {}",
+            "[serve] saved-work host budget {:.2} GiB ({}), approximate reuse {}{}",
             gib(retained_host_budget_bytes),
             if o.max_retained_host_bytes.is_some() { "--max-retained-host-bytes" } else { "default" },
-            if cache.approx_retain_enabled() { "on (X-Inky-Card-Id)" } else { "off" }
+            if cache.approx_retain_enabled() { "on (X-Inky-Card-Id)" } else { "off" },
+            card_lease_note
         );
     }
     if o.loopcd_omega > 0.0 {
@@ -9699,6 +9712,13 @@ mod tests {
         assert_eq!(stt_authed["ikv_quarantined"], 1);
         assert_eq!(stt_authed["stitch_hits"], 5);
         assert_eq!(stt_authed["stitched_tokens_total"], 9216);
+        assert_eq!(stt_unauth["card_lease_secs"], 0);
+        assert_eq!(stt_authed["card_lease_secs"], 0);
+        let mut lease_cache = ServeBlockCache::new();
+        lease_cache.set_card_lease(Duration::from_secs(30));
+        cx.stitch_telemetry.as_ref().unwrap().sync_from(&lease_cache);
+        let stt_leased: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(stt_leased["card_lease_secs"], 30);
     }
 
     #[test]
@@ -13016,6 +13036,7 @@ mod tests {
             spill_dir: None,
             max_spill_bytes: crate::spill::DEFAULT_MAX_SPILL_BYTES,
             max_retained_host_bytes: None,
+            card_lease: Duration::ZERO,
             isolate_cache: false,
             hide_cached_tokens: false,
             exact: false,

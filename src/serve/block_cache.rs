@@ -1381,6 +1381,9 @@ pub struct ServeBlockCache {
     last_wake_seq: u64,
     retained_host_bytes: u64,
     max_retained_host_bytes: u64,
+    card_lease: Duration,
+    #[cfg(any(test, standalone_blocks))]
+    test_clock_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
     spill_write_timeout: Duration,
     spill_full_attn_budget: u64,
     spill_model_fingerprint: u64,
@@ -1435,6 +1438,9 @@ impl ServeBlockCache {
             last_wake_seq: 0,
             retained_host_bytes: 0,
             max_retained_host_bytes: DEFAULT_MAX_RETAINED_HOST_BYTES,
+            card_lease: Duration::ZERO,
+            #[cfg(any(test, standalone_blocks))]
+            test_clock_ms: None,
             spill_write_timeout: DEFAULT_SPILL_WRITE_TIMEOUT,
             spill_full_attn_budget: u64::MAX,
             spill_model_fingerprint: 0,
@@ -1497,6 +1503,31 @@ impl ServeBlockCache {
 
     pub fn max_retained_host_bytes(&self) -> u64 {
         self.max_retained_host_bytes
+    }
+
+    pub fn set_card_lease(&mut self, lease: Duration) {
+        self.card_lease = lease;
+    }
+
+    pub fn card_lease(&self) -> Duration {
+        self.card_lease
+    }
+
+    #[cfg(any(test, standalone_blocks))]
+    pub fn set_test_clock_ms(&mut self, now_ms: u64) {
+        self.test_clock_ms = Some(Arc::new(std::sync::atomic::AtomicU64::new(now_ms)));
+    }
+
+    #[cfg(any(test, standalone_blocks))]
+    pub fn advance_test_clock_ms(&mut self, delta_ms: u64) {
+        match &self.test_clock_ms {
+            Some(clk) => {
+                let _ = clk.fetch_add(delta_ms, Ordering::Relaxed);
+            }
+            None => {
+                self.test_clock_ms = Some(Arc::new(std::sync::atomic::AtomicU64::new(delta_ms)));
+            }
+        }
     }
 
     #[cfg(any(test, standalone_blocks))]
@@ -8945,6 +8976,229 @@ mod tests {
         cache.release_lane(&mut pools, &mut tbl2, &mut st2);
         cache.shutdown(&mut pools);
         assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn card_lease_protects_latest_turn_prompt_and_turn_end_starts_until_expiry() {
+        let mut pools = BlockPools::with_capacities(4, 4, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_approx_retain(true);
+        cache.set_card_lease(Duration::from_secs(30));
+        cache.set_test_clock_ms(1_000);
+
+        let owner_a = approx_twin("lease-salt", 1, Some("card-a"));
+
+        // Card A Turn 1 at t = 1_000 ms: stitch/enter approx path, save PROMPT start at 64 and turn-end start at 128.
+        // Together these hold 2 Full + 2 Window slots with older LRU ticks (1 and 2).
+        let prompt_a: Vec<u32> = (0..64u32).map(|i| 10_000 + i).collect();
+        let mut tbl_a = BlockTable::new(8).unwrap();
+        let mut st_a = LaneBlockState { namespace: 1, owner: owner_a, ..Default::default() };
+        let _ = cache.match_and_bind(&mut pools, &mut tbl_a, &mut st_a, &prompt_a);
+        st_a.stitched_approx = true;
+        cache.enter_approx_path(&pools, &tbl_a, &mut st_a, &prompt_a);
+        cache.ensure_span_blocks(&mut pools, &mut tbl_a, 0, 64).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_a, &mut st_a, &prompt_a, 0, 64, || fake_cs(0xA1));
+        assert_eq!(cache.stats().approx_starts_saved, 1);
+
+        let mut hist_a = prompt_a.clone();
+        hist_a.push(11_000);
+        for pos in 64usize..128 {
+            cache.ensure_span_blocks(&mut pools, &mut tbl_a, pos, 1).unwrap();
+            cache.finish_decode_span(&mut pools, &mut tbl_a, &mut st_a, pos);
+            cache.seal_decode_block(&mut pools, &tbl_a, &mut st_a, &hist_a, pos, || fake_cs(0xA2));
+            hist_a.push(11_001 + (pos - 64) as u32);
+        }
+        cache.release_lane(&mut pools, &mut tbl_a, &mut st_a);
+        assert_eq!(cache.stats().approx_starts_saved, 2, "both PROMPT@64 and turn_end@128 saved");
+
+        // At t = 5_000 ms (< 31_000 ms), anonymous request 1 saves a newer-tick unleased exact start (2 Full + 2 Window).
+        cache.advance_test_clock_ms(4_000);
+        let anon1: Vec<u32> = (0..128u32).map(|i| 20_000 + i).collect();
+        let mut tbl_u1 = BlockTable::new(8).unwrap();
+        let mut st_u1 = LaneBlockState { namespace: 1, owner: 0, ..Default::default() };
+        let _ = cache.match_and_bind(&mut pools, &mut tbl_u1, &mut st_u1, &anon1);
+        cache.ensure_span_blocks(&mut pools, &mut tbl_u1, 0, 128).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_u1, &mut st_u1, &anon1, 0, 128, || fake_cs(0xB1));
+        cache.release_lane(&mut pools, &mut tbl_u1, &mut st_u1);
+        assert_eq!(cache.retained_start_count(), 3);
+
+        // At t = 10_000 ms (still inside 30 s lease), anonymous request 2 needs 2 Full + 2 Window slots.
+        // LeasedProtectedWhenUnleasedSuffices: Tier-0 anon1 must be evicted, keeping BOTH of Card A's Turn 1 starts!
+        cache.advance_test_clock_ms(5_000);
+        let anon2: Vec<u32> = (0..128u32).map(|i| 30_000 + i).collect();
+        let mut tbl_u2 = BlockTable::new(8).unwrap();
+        let mut st_u2 = LaneBlockState { namespace: 1, owner: 0, ..Default::default() };
+        let _ = cache.match_and_bind(&mut pools, &mut tbl_u2, &mut st_u2, &anon2);
+        cache.ensure_span_blocks(&mut pools, &mut tbl_u2, 0, 128).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_u2, &mut st_u2, &anon2, 0, 128, || fake_cs(0xB2));
+        cache.release_lane(&mut pools, &mut tbl_u2, &mut st_u2);
+
+        let mut probe_anon1 = anon1.clone();
+        probe_anon1.push(99);
+        assert_eq!(cache.peek_match_len_in_namespace(&pools, 1, &probe_anon1), 0, "unleased anon1 must be evicted first");
+        let twin_a = approx_namespace(1, owner_a);
+        let mut a_positions: Vec<usize> =
+            cache.starts.values().filter(|st| st.namespace == twin_a).map(|st| st.pos).collect();
+        a_positions.sort_unstable();
+        assert_eq!(
+            a_positions,
+            vec![64, 128],
+            "both Card A PROMPT@64 and turn_end@128 starts must remain resident under active lease"
+        );
+
+        // Advance clock by 21_000 ms -> t = 31_000 ms (>= 1_000 + 30_000): Card A's lease has now expired!
+        // Card A's starts (ticks 1, 2) are now Tier-0 and older than anon2 (tick 4), so demanding 2 slots evicts Card A!
+        cache.advance_test_clock_ms(21_000);
+        let anon3: Vec<u32> = (0..128u32).map(|i| 40_000 + i).collect();
+        let mut tbl_u3 = BlockTable::new(8).unwrap();
+        let mut st_u3 = LaneBlockState { namespace: 1, owner: 0, ..Default::default() };
+        let _ = cache.match_and_bind(&mut pools, &mut tbl_u3, &mut st_u3, &anon3);
+        cache.ensure_span_blocks(&mut pools, &mut tbl_u3, 0, 128).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_u3, &mut st_u3, &anon3, 0, 128, || fake_cs(0xB3));
+        cache.release_lane(&mut pools, &mut tbl_u3, &mut st_u3);
+
+        let mut probe_anon2 = anon2.clone();
+        probe_anon2.push(99);
+        assert_eq!(cache.peek_match_len_in_namespace(&pools, 1, &probe_anon2), 128, "newer anon2 survives after Card A expiry");
+        assert_eq!(
+            cache.starts.values().filter(|st| st.namespace == twin_a).count(),
+            0,
+            "expired Card A starts are evicted by LRU"
+        );
+
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn card_lease_unleases_prior_turn_immediately_and_never_causes_false_exhaustion() {
+        // 1. PriorTurnImmediatelyUnleased + enforce_approx_scope_cap:
+        //    Card B Turn 1 saves S_B1 (tick 1), Card A Turn 1 saves S_A1 (tick 2), then 1 s later Card B Turn 2
+        //    binds S_B1 (bumping S_B1 to tick 3 > S_A1's tick 2!) and saves S_B2 (tick 4) under scope cap = 2.
+        //    S_B1 must be immediately unleased as soon as Turn 2 saves, so enforce_approx_scope_cap evicts S_B1
+        //    (Tier-0, tick 3) rather than Card A's actively leased S_A1 (Tier-1, tick 2)!
+        {
+            let mut pools = BlockPools::with_capacities(16, 16, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            cache.set_approx_retain(true);
+            cache.set_card_lease(Duration::from_secs(30));
+            cache.set_max_approx_starts_per_scope(2);
+            cache.set_test_clock_ms(1_000);
+
+            let owner_a = approx_twin("lease-salt", 7, Some("card-a"));
+            let owner_b = approx_twin("lease-salt", 7, Some("card-b"));
+
+            let pb1: Vec<u32> = (0..64u32).map(|i| 1_000 + i).collect();
+            let mut tbl = BlockTable::new(8).unwrap();
+            let mut stb1 = LaneBlockState { namespace: 7, owner: owner_b, ..Default::default() };
+            let _ = cache.match_and_bind(&mut pools, &mut tbl, &mut stb1, &pb1);
+            stb1.stitched_approx = true;
+            cache.enter_approx_path(&pools, &tbl, &mut stb1, &pb1);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut stb1, &pb1, 0, 64, || fake_cs(0x11));
+            cache.release_lane(&mut pools, &mut tbl, &mut stb1);
+
+            cache.advance_test_clock_ms(1_000);
+            let pa1: Vec<u32> = (0..64u32).map(|i| 2_000 + i).collect();
+            let mut sta1 = LaneBlockState { namespace: 7, owner: owner_a, ..Default::default() };
+            let _ = cache.match_and_bind(&mut pools, &mut tbl, &mut sta1, &pa1);
+            sta1.stitched_approx = true;
+            cache.enter_approx_path(&pools, &tbl, &mut sta1, &pa1);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut sta1, &pa1, 0, 64, || fake_cs(0x22));
+            cache.release_lane(&mut pools, &mut tbl, &mut sta1);
+
+            // At t = 3_000 ms (only 2 s after S_B1!), Card B Turn 2 binds S_B1 and saves S_B2 at 128.
+            cache.advance_test_clock_ms(1_000);
+            let mut pb2 = pb1.clone();
+            pb2.extend((0..64u32).map(|i| 3_000 + i));
+            let mut stb2 = LaneBlockState { namespace: 7, owner: owner_b, ..Default::default() };
+            let (bound_at, _) = cache.match_and_bind(&mut pools, &mut tbl, &mut stb2, &pb2).expect("bind S_B1");
+            assert_eq!(bound_at, 64);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 64, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut stb2, &pb2, 64, 64, || fake_cs(0x33));
+            cache.release_lane(&mut pools, &mut tbl, &mut stb2);
+
+            assert_eq!(cache.retained_start_count(), 2, "scope cap kept exactly 2 approx starts");
+            let mut probe_a = pa1.clone();
+            probe_a.push(99);
+            let mut sta2 = LaneBlockState { namespace: 7, owner: owner_a, ..Default::default() };
+            let bound_a = cache.match_and_bind(&mut pools, &mut tbl, &mut sta2, &probe_a);
+            assert_eq!(
+                bound_a.as_ref().map(|(at, _)| *at),
+                Some(64),
+                "Card A's leased S_A1 must survive when Card B's prior-turn S_B1 is unleased"
+            );
+            cache.release_lane(&mut pools, &mut tbl, &mut sta2);
+            cache.shutdown(&mut pools);
+            assert_zero_pool_leaks(&pools);
+        }
+
+        // 2. NoFalseExhaustion + host budget Tier-0-before-Tier-1:
+        //    When 100% of pool slots are occupied by actively leased starts (Card A @ tick 1, Card B @ tick 2),
+        //    can_satisfy_span and ensure_span_blocks MUST still succeed by evicting the oldest-tick Tier-1 start!
+        {
+            let mut pools = BlockPools::with_capacities(2, 2, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            cache.set_card_lease(Duration::from_secs(30));
+            cache.set_test_clock_ms(5_000);
+
+            let owner_a = approx_twin("lease-salt", 3, Some("card-a"));
+            let owner_b = approx_twin("lease-salt", 3, Some("card-b"));
+
+            let pa: Vec<u32> = (0..64u32).map(|i| 50_000 + i).collect();
+            let mut tbl = BlockTable::new(4).unwrap();
+            let mut sta = LaneBlockState { namespace: 3, owner: owner_a, ..Default::default() };
+            let _ = cache.match_and_bind(&mut pools, &mut tbl, &mut sta, &pa);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut sta, &pa, 0, 64, || vec![0xAA; 4096]);
+            cache.release_lane(&mut pools, &mut tbl, &mut sta);
+
+            cache.advance_test_clock_ms(1_000);
+            let pb: Vec<u32> = (0..64u32).map(|i| 60_000 + i).collect();
+            let mut stb = LaneBlockState { namespace: 3, owner: owner_b, ..Default::default() };
+            let _ = cache.match_and_bind(&mut pools, &mut tbl, &mut stb, &pb);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut stb, &pb, 0, 64, || vec![0xBB; 4096]);
+            cache.release_lane(&mut pools, &mut tbl, &mut stb);
+
+            // Both slots are now held by actively leased starts (t = 6_000 ms < 35_000 ms).
+            let mut tbl_c = BlockTable::new(4).unwrap();
+            assert!(cache.can_satisfy_span(&pools, &tbl_c, 0, 64), "leased starts must remain reclaimable");
+            cache
+                .ensure_span_blocks(&mut pools, &mut tbl_c, 0, 64)
+                .expect("soft lease must evict oldest-tick leased start rather than PoolExhausted");
+            tbl_c.clear_entries(&mut pools).unwrap();
+
+            let mut probe_b = pb.clone();
+            probe_b.push(1);
+            assert_eq!(
+                cache.peek_match_len_in_namespace(&pools, 3, &probe_b),
+                64,
+                "newer leased start Card B survives when oldest leased start Card A is reclaimed"
+            );
+
+            // Host budget Tier-0-before-Tier-1: add an unleased start (newer tick), then tighten host budget
+            // via a 3rd save so enforce_retained_host_budget must pick between leased Card B (older tick) and unleased!
+            let pu1: Vec<u32> = (0..64u32).map(|i| 70_000 + i).collect();
+            let mut stu1 = LaneBlockState { namespace: 3, owner: 0, ..Default::default() };
+            let _ = cache.match_and_bind(&mut pools, &mut tbl, &mut stu1, &pu1);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut stu1, &pu1, 0, 64, || vec![0xCC; 4096]);
+            cache.release_lane(&mut pools, &mut tbl, &mut stu1);
+
+            cache.set_max_retained_host_bytes(5_000);
+            cache.enforce_retained_host_budget(&mut pools, None);
+            assert_eq!(cache.retained_start_count(), 1);
+            assert_eq!(
+                cache.peek_match_len_in_namespace(&pools, 3, &probe_b),
+                64,
+                "enforce_retained_host_budget must evict unleased start before leased Card B"
+            );
+
+            cache.shutdown(&mut pools);
+            assert_zero_pool_leaks(&pools);
+        }
     }
 }
 
