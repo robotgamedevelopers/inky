@@ -606,4 +606,65 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn no_suffix_hit_returns_empty_proposal_and_temp_gt_zero_never_samples_floor() {
+        let dir = std::env::temp_dir().join(format!("inky-dspark-nonoise-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let suffix_path = dir.join("suffix.gguf");
+        write_suffix_dspark_gguf(&suffix_path, 4096, 32, 4).unwrap();
+        let d = DsparkDrafter::load(&suffix_path, 4096, 32, 1).unwrap();
+
+        // 1. No suffix hit -> empty proposal (k = 0, zero logit allocation) in both greedy and stochastic modes.
+        for &need_logits in &[false, true] {
+            for hist in [&[][..], &[42u32][..], &[10u32, 20, 30, 99][..]] {
+                let mut s = Sampler::draft(if need_logits { 1.0 } else { 0.0 }, 0, 1.0, 30.0, 77);
+                let prop = d.propose(hist, 3, need_logits, None, &mut s);
+                assert!(prop.tokens.is_empty(), "expected empty tokens for hist={hist:?} need_logits={need_logits}");
+                assert!(prop.logits.is_empty(), "expected empty logits for hist={hist:?} need_logits={need_logits}");
+            }
+            let banned_only = [10u32, 20, 30, 40, 99, 20, 30];
+            let mut sb = Sampler::draft(if need_logits { 1.0 } else { 0.0 }, 0, 1.0, 30.0, 88);
+            let pb = d.propose(&banned_only, 3, need_logits, Some(40), &mut sb);
+            assert!(pb.tokens.is_empty() && pb.logits.is_empty());
+        }
+
+        let mtp_path = dir.join("mtp.gguf");
+        write_synthetic_inkserve_mtp(&mtp_path, 1, 32, 64, 8);
+        let m = DsparkDrafter::load(&mtp_path, 64, 32, 1).unwrap();
+        let mut sm = Sampler::draft(1.0, 0, 1.0, 30.0, 99);
+        let pm = m.propose(&[1, 2, 3, 4], 3, true, None, &mut sm);
+        assert!(pm.tokens.is_empty() && pm.logits.is_empty());
+
+        // 2. Partial suffix continuation (< k) stops cleanly as soon as suffix hits run out.
+        let dead_end_after_1 = [5u32, 6, 77, 88, 99, 6];
+        let mut sg = Sampler::draft(0.0, 0, 1.0, 0.0, 1);
+        assert_eq!(d.propose(&dead_end_after_1, 3, false, Some(88), &mut sg).tokens, vec![77]);
+        let mut ss = Sampler::draft(1.0, 0, 1.0, 30.0, 1);
+        let ps = d.propose(&dead_end_after_1, 3, true, Some(88), &mut ss);
+        assert_eq!(ps.tokens, vec![77]);
+        assert_eq!(ps.logits.len(), 4096);
+
+        // 3. Across 256 seeded full-vocab draws at temp = 1.0, propose() draws strictly from boosted suffix tokens.
+        let two_hits = [9u32, 50, 101, 300, 8, 50, 202, 400, 7, 50];
+        let mut saw_101 = false;
+        let mut saw_202 = false;
+        for seed in 0..256u64 {
+            let mut sd = Sampler::draft(1.0, 0, 1.0, 30.0, seed);
+            let pr = d.propose(&two_hits, 2, true, None, &mut sd);
+            assert_eq!(pr.tokens.len(), 2);
+            assert!(matches!(pr.tokens[0], 101 | 202), "unexpected floor token {}", pr.tokens[0]);
+            if pr.tokens[0] == 101 {
+                saw_101 = true;
+                assert_eq!(pr.tokens[1], 300);
+            } else {
+                saw_202 = true;
+                assert_eq!(pr.tokens[1], 400);
+            }
+        }
+        assert!(saw_101 && saw_202, "both boosted suffix branches must be reachable at temp=1.0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
