@@ -1348,14 +1348,16 @@ fn arrivals_first_overrun(budget: usize) -> Option<(usize, usize, u32)> {
     None
 }
 
-/// Stella Codex's re-review of d4d5544: with `INK_CHUNK=32` and 64 lanes a prefill step cannot
-/// give each urgent prefiller its token, and lane 48 is bypassed 17 times in a row. The bound
-/// is scoped to a budget that covers every lane (`BypassSmallBudget` in ServeStepBypass.tla),
-/// and serve refuses more lanes than its chunk (`check_lanes_within_chunk`). At a budget of 64
-/// the same workload stays within W.
+/// Stella Codex's re-review of d4d5544, updated for aligned prefill spans. The bound holds
+/// when the budget can give every urgent prefiller an aligned block, not one token
+/// (`BypassSmallBudget` in ServeStepBypass.tla); serve still refuses more lanes than its chunk
+/// (`check_lanes_within_chunk`). A budget of 32 is below one block, so the one-token reservation
+/// remains and lane 48 is bypassed 17 times. A budget of 64 is one block, so one prefiller is
+/// served per prefill step and lane 17 is bypassed 17 times. A budget of 4096 covers the
+/// workload's prefillers at one block each and stays within W.
 #[test]
 fn chunk_smaller_than_the_lanes_is_outside_the_bypass_bound() {
     assert_eq!(arrivals_first_overrun(32), Some((18, 48, 17)));
-    assert_eq!(arrivals_first_overrun(64), None);
+    assert_eq!(arrivals_first_overrun(64), Some((18, 17, 17)));
     assert_eq!(arrivals_first_overrun(4096), None);
 }
