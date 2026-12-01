@@ -8929,6 +8929,151 @@ mod tests {
     }
 
     #[test]
+    fn render_preserves_raw_tool_call_arguments_whitespace_key_order_and_turn_prefix() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let decode_all = |toks: &[u32]| -> String {
+            let mut out = Vec::new();
+            for &id in toks {
+                out.extend_from_slice(&tk.decode_bytes(id));
+            }
+            String::from_utf8(out).unwrap()
+        };
+
+        // 1. Valid JSON string arguments keep exact caller key order and whitespace (no BTreeMap re-serialization).
+        let raw_args = "{\"timeout\": 10, \"command\": \"go test ./...\", \" nested \": {\"z\": 1, \"a\": 2}}";
+        let req = json!({
+            "reasoning_effort": "low",
+            "messages": [
+                {"role": "user", "content": "Run tests."},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": raw_args}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+            ]
+        });
+        let rendered = decode_all(&render(&tk, &sp, &req, "low").unwrap());
+        let expected_call = format!(
+            "<|message_model|>bash<|content_invoke_tool_json|>{{\"name\":\"bash\",\"args\":{raw_args}}}<|end_message|>"
+        );
+        assert!(
+            rendered.contains(&expected_call),
+            "rendered prompt altered valid JSON string tool arguments:\n  got: {rendered}\n  want substring: {expected_call}"
+        );
+
+        // 2. Two-turn render prefix byte-stability (both without thinking and with echoed reasoning_content):
+        //    Turn 1 prompt tokens + generated assistant tool-call tokens == exact token prefix of Turn 2 prompt.
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "description": "Run shell command",
+                "parameters": {"type": "object", "properties": {"timeout": {"type": "number"}, "command": {"type": "string"}}}
+            }
+        }]);
+        let turn1 = json!({
+            "reasoning_effort": "low",
+            "tools": tools,
+            "messages": [
+                {"role": "system", "content": "You are a coding agent."},
+                {"role": "user", "content": "Inspect workspace."}
+            ]
+        });
+        let t1_toks = render(&tk, &sp, &turn1, "low").unwrap();
+        let gen_args = "{\"timeout\": 10, \"command\": \"ls\"}";
+
+        for reasoning in [None, Some("Check directory contents first.")] {
+            let mut simulated_turn1_full = t1_toks.clone();
+            let mut gen_reply = String::new();
+            if let Some(r) = reasoning {
+                gen_reply.push_str(&format!("<|message_model|><|content_thinking|>{r}<|end_message|>"));
+            }
+            gen_reply.push_str(&format!(
+                "<|message_model|>bash<|content_invoke_tool_json|>{{\"name\":\"bash\",\"args\":{gen_args}}}<|end_message|><|content_model_end_sampling|>"
+            ));
+            simulated_turn1_full.extend_from_slice(&tk.encode(&gen_reply, true));
+
+            let mut asst_msg = json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{"id": "call_ls", "type": "function", "function": {"name": "bash", "arguments": gen_args}}]
+            });
+            if let Some(r) = reasoning {
+                asst_msg["reasoning_content"] = json!(r);
+            }
+            let turn2 = json!({
+                "reasoning_effort": "low",
+                "tools": tools,
+                "messages": [
+                    {"role": "system", "content": "You are a coding agent."},
+                    {"role": "user", "content": "Inspect workspace."},
+                    asst_msg,
+                    {"role": "tool", "tool_call_id": "call_ls", "content": "Cargo.toml\nsrc\n"}
+                ]
+            });
+            let t2_toks = render(&tk, &sp, &turn2, "low").unwrap();
+            assert!(
+                t2_toks.len() > simulated_turn1_full.len(),
+                "Turn 2 must extend Turn 1 + assistant reply with the tool result"
+            );
+            assert_eq!(
+                &t2_toks[..simulated_turn1_full.len()],
+                simulated_turn1_full.as_slice(),
+                "Turn 2 tokens must match Turn 1 + generated assistant tool call token-for-token (reasoning={reasoning:?})"
+            );
+        }
+
+        // 3. Malformed JSON strings still fail with "tool call arguments:", while empty/null/omitted and object fallbacks hold.
+        for bad in ["{\"unclosed\":", "{not_json}", "{\"a\":1} trailing"] {
+            let bad_req = json!({
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": bad}}]}
+                ]
+            });
+            let err = render(&tk, &sp, &bad_req, "low").unwrap_err();
+            match err {
+                RenderError::Invalid(msg) => assert!(
+                    msg.starts_with("tool call arguments:"),
+                    "unexpected error for {bad:?}: {msg}"
+                ),
+                other => panic!("expected Invalid for {bad:?}, got {other:?}"),
+            }
+        }
+
+        for empty_fn in [
+            json!({"name": "bash"}),
+            json!({"name": "bash", "arguments": null}),
+            json!({"name": "bash", "arguments": ""}),
+            json!({"name": "bash", "arguments": "   \t\n "}),
+        ] {
+            let empty_req = json!({
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": empty_fn}]}
+                ]
+            });
+            let text = decode_all(&render(&tk, &sp, &empty_req, "low").unwrap());
+            assert!(
+                text.contains("<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{}}<|end_message|>"),
+                "empty/null arguments fallback mismatch: {text}"
+            );
+        }
+
+        let obj_req = json!({
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": {"cmd": "pwd", "n": 1}}}]}
+            ]
+        });
+        let obj_text = decode_all(&render(&tk, &sp, &obj_req, "low").unwrap());
+        assert!(
+            obj_text.contains("<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"cmd\":\"pwd\",\"n\":1}}<|end_message|>"),
+            "object arguments fallback mismatch: {obj_text}"
+        );
+    }
+
+    #[test]
     fn header_read_enforces_total_deadline_across_trickled_reads() {
         struct Trickle<'a> {
             bytes: &'a [u8],
