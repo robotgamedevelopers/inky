@@ -34,12 +34,6 @@ struct OpenWait {
     since: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct SpanRec {
-    tokens: usize,
-    short_nontail: bool,
-}
-
 /// One request's fairness counters. The clock is an argument so a test can step it.
 #[derive(Clone, Debug)]
 pub(crate) struct RequestSched {
@@ -63,7 +57,12 @@ pub(crate) struct RequestSched {
     decode_wait_max_ms: u64,
     prefill_skips: u64,
     decode_skips: u64,
-    spans: Vec<SpanRec>,
+    /// Running prefill-span aggregates. The mean is derived at snapshot time.
+    span_count: u64,
+    span_sum: u64,
+    span_min: Option<u64>,
+    span_max: Option<u64>,
+    span_short: u64,
     computed: u64,
     in_flight: Option<usize>,
     output_enqueued: u64,
@@ -99,7 +98,11 @@ impl RequestSched {
             decode_wait_max_ms: 0,
             prefill_skips: 0,
             decode_skips: 0,
-            spans: Vec::new(),
+            span_count: 0,
+            span_sum: 0,
+            span_min: None,
+            span_max: None,
+            span_short: 0,
             computed: 0,
             in_flight: None,
             output_enqueued: 0,
@@ -173,15 +176,26 @@ impl RequestSched {
             self.first_dispatch = Some(now);
         }
         if phase == Phase::Prefill {
-            let short_nontail = tokens < self.align && !is_tail;
-            self.spans.push(SpanRec { tokens, short_nontail });
+            let n = tokens as u64;
+            self.span_count = self.span_count.saturating_add(1);
+            self.span_sum = self.span_sum.saturating_add(n);
+            self.span_min = Some(self.span_min.map_or(n, |m| m.min(n)));
+            self.span_max = Some(self.span_max.map_or(n, |m| m.max(n)));
+            if tokens < self.align && !is_tail {
+                self.span_short = self.span_short.saturating_add(1);
+            }
             self.in_flight = Some(tokens);
         }
     }
 
     /// The prefill span's rows were computed. Books them once. If prompt remains, the next wait opens.
+    /// After a terminal timestamp, a late success books the outstanding span once and does not
+    /// move that timestamp or reopen a wait. A second commit finds nothing in flight.
     pub(crate) fn commit_prefill(&mut self, tokens: usize, pos: usize, now: u64) {
         if self.terminal.is_some() {
+            if self.in_flight.take().is_some() {
+                self.computed = self.computed.saturating_add(tokens as u64);
+            }
             return;
         }
         self.pos = pos;
@@ -219,7 +233,8 @@ impl RequestSched {
     }
 
     /// Client gone or the lane dropped the request. An open wait is closed and marked censored.
-    /// In-flight prefill rows are booked once; a later commit does not add them again.
+    /// An in-flight prefill span stays outstanding: its rows are not computed without a successful
+    /// completion. The terminal timestamp is this instant.
     pub(crate) fn cancel(&mut self, phase: Phase, pos: usize, end: usize, now: u64) {
         if self.terminal.is_some() {
             return;
@@ -233,9 +248,6 @@ impl RequestSched {
         self.pos = pos;
         self.end = end;
         self.close_wait(now, true);
-        if let Some(tokens) = self.in_flight.take() {
-            self.computed = self.computed.saturating_add(tokens as u64);
-        }
         self.terminal = Some(now);
     }
 
@@ -257,7 +269,7 @@ impl RequestSched {
     }
 
     /// The stream ended without Done and without a client cancel. The open wait closes
-    /// without the censor flag. In-flight rows are booked once. A later commit does not add them again.
+    /// without the censor flag. An in-flight span stays outstanding, the same as cancel.
     pub(crate) fn seal(&mut self, now: u64) {
         if self.terminal.is_some() {
             return;
@@ -268,10 +280,31 @@ impl RequestSched {
             }
         }
         self.close_wait(now, false);
-        if let Some(tokens) = self.in_flight.take() {
-            self.computed = self.computed.saturating_add(tokens as u64);
-        }
         self.terminal = Some(now);
+    }
+
+    /// The in-flight prefill span failed. Those rows are not computed. Idempotent.
+    /// Does not move a terminal timestamp.
+    pub(crate) fn fail_inflight(&mut self) {
+        self.in_flight = None;
+    }
+
+    /// The lane stopped being runnable. Closes the open wait without a skip and without censoring,
+    /// so the blocked stretch is not runnable-unscheduled time.
+    pub(crate) fn block(&mut self, now: u64) {
+        if self.terminal.is_some() {
+            return;
+        }
+        self.close_wait(now, false);
+    }
+
+    /// Opens a wait that backpressure or deferral had closed, without resetting one that is already open.
+    /// No-op while a span is in flight or the request is terminal.
+    pub(crate) fn reopen_if_idle(&mut self, phase: Phase, pos: usize, end: usize, now: u64) {
+        if self.terminal.is_some() || self.in_flight.is_some() || self.open.is_some() {
+            return;
+        }
+        self.mark_runnable(phase, pos, end, now);
     }
 
     fn close_wait(&mut self, now: u64, censor: bool) {
@@ -294,17 +327,16 @@ impl RequestSched {
     }
 
     pub(crate) fn snapshot(&self) -> SchedSnapshot {
-        let steps = self.spans.len() as u64;
-        let dispatched: u64 = self.spans.iter().map(|s| s.tokens as u64).sum();
-        let short = self.spans.iter().filter(|s| s.short_nontail).count() as u64;
-        let (min, max, mean) = if self.spans.is_empty() {
+        let steps = self.span_count;
+        let dispatched = self.span_sum;
+        let short = self.span_short;
+        let (min, max, mean) = if steps == 0 {
             (None, None, None)
         } else {
-            let min = self.spans.iter().map(|s| s.tokens as u64).min();
-            let max = self.spans.iter().map(|s| s.tokens as u64).max();
             let mean = dispatched as f64 / steps as f64;
-            (min, max, Some(mean))
+            (self.span_min, self.span_max, Some(mean))
         };
+        let computed = if self.in_flight.is_some() { None } else { Some(self.computed) };
         SchedSnapshot {
             req: self.req,
             lane: self.lane,
@@ -325,7 +357,7 @@ impl RequestSched {
             prefill_tokens_max: max,
             prefill_short_nontail: short,
             prefill_tokens_dispatched: dispatched,
-            prefill_tokens_computed: self.computed,
+            prefill_tokens_computed: computed,
             censored: u64::from(self.censored),
             phase: u64::from(self.phase.code()),
             prefill_pos: self.pos as u64,
@@ -357,7 +389,7 @@ pub(crate) struct SchedSnapshot {
     pub(crate) prefill_tokens_max: Option<u64>,
     pub(crate) prefill_short_nontail: u64,
     pub(crate) prefill_tokens_dispatched: u64,
-    pub(crate) prefill_tokens_computed: u64,
+    pub(crate) prefill_tokens_computed: Option<u64>,
     pub(crate) censored: u64,
     pub(crate) phase: u64,
     pub(crate) prefill_pos: u64,
@@ -402,7 +434,7 @@ impl SchedSnapshot {
             "prefill_tokens_max": opt(self.prefill_tokens_max),
             "prefill_short_nontail": self.prefill_short_nontail,
             "prefill_tokens_dispatched": self.prefill_tokens_dispatched,
-            "prefill_tokens_computed": self.prefill_tokens_computed,
+            "prefill_tokens_computed": opt(self.prefill_tokens_computed),
             "censored": self.censored,
             "phase": self.phase,
             "prefill_pos": self.prefill_pos,
@@ -444,7 +476,7 @@ impl SchedSnapshot {
             prefill_tokens_max: opt_u64(obj.get("prefill_tokens_max"), "prefill_tokens_max")?,
             prefill_short_nontail: req_u64(obj, "prefill_short_nontail")?,
             prefill_tokens_dispatched: req_u64(obj, "prefill_tokens_dispatched")?,
-            prefill_tokens_computed: req_u64(obj, "prefill_tokens_computed")?,
+            prefill_tokens_computed: opt_u64(obj.get("prefill_tokens_computed"), "prefill_tokens_computed")?,
             censored: req_u64(obj, "censored")?,
             phase: req_u64(obj, "phase")?,
             prefill_pos: req_u64(obj, "prefill_pos")?,
@@ -452,6 +484,36 @@ impl SchedSnapshot {
             output_enqueued: req_u64(obj, "output_enqueued")?,
         })
     }
+}
+
+/// What one launched row should record. `prefill_span` and `in_decode` are the rows that
+/// actually ran. A planned row that was filtered out is a skip. A decode-plan row that still
+/// has prompt left is one prefill token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaneNote {
+    Prefill { tokens: usize, tail: bool },
+    Decode,
+    Skip,
+}
+
+pub(crate) fn note_for_lane(
+    n_past: usize,
+    pf_end: usize,
+    prefill_span: Option<(usize, usize)>,
+    in_decode: bool,
+) -> LaneNote {
+    if let Some((p0, tokens)) = prefill_span {
+        let tail = pf_end > 0 && p0.saturating_add(tokens) >= pf_end;
+        return LaneNote::Prefill { tokens, tail };
+    }
+    if in_decode && n_past < pf_end {
+        let tail = pf_end > 0 && n_past.saturating_add(1) >= pf_end;
+        return LaneNote::Prefill { tokens: 1, tail };
+    }
+    if in_decode {
+        return LaneNote::Decode;
+    }
+    LaneNote::Skip
 }
 
 fn numbers_only(v: &Value) {
@@ -490,12 +552,29 @@ mod tests {
         a.commit_prefill(64, 64, 5_001_050);
         a.enqueue_output(2, 5_001_080);
         a.dispatch(Phase::Prefill, 16, false, 5_001_100);
-        a.cancel(Phase::Prefill, 64, 400, 5_001_250);
-        // The in-flight 16 was booked by cancel. A late commit must not book it again.
-        a.commit_prefill(16, 80, 5_001_300);
-        a.cancel(Phase::Prefill, 80, 400, 5_001_400);
+        let outstanding = a.snapshot();
+        assert_eq!(outstanding.prefill_tokens_dispatched, 80);
+        assert_eq!(outstanding.prefill_tokens_computed, None, "in-flight rows are unknown");
+        assert!(outstanding.to_json()["prefill_tokens_computed"].is_null());
 
+        a.cancel(Phase::Prefill, 64, 400, 5_001_250);
+        let early = a.snapshot();
+        assert_eq!(early.prefill_tokens_computed, None, "disconnect does not book the failed span");
+        assert_eq!(early.t_terminal_ms, Some(5_001_250));
+        assert_eq!(early.prefill_pos, 64);
+
+        let mut late = a.clone();
+        a.fail_inflight();
+        a.fail_inflight();
         let snap = a.snapshot();
+        late.commit_prefill(16, 80, 5_001_300);
+        late.commit_prefill(16, 96, 5_001_350);
+        late.cancel(Phase::Prefill, 80, 400, 5_001_400);
+        let reconciled = late.snapshot();
+        assert_eq!(reconciled.prefill_tokens_computed, Some(80), "late success books the span once");
+        assert_eq!(reconciled.prefill_tokens_dispatched, 80);
+        assert_eq!(reconciled.t_terminal_ms, Some(5_001_250), "reconcile keeps the disconnect time");
+        assert_eq!(reconciled.prefill_pos, 64);
         assert_eq!(snap.req, 4, "ordinal, not the lane");
         assert_eq!(snap.lane, Some(1));
         assert_eq!(snap.queue_ms, 500, "admission queue");
@@ -513,7 +592,7 @@ mod tests {
         assert_eq!(snap.t_terminal_ms, Some(5_001_250));
         assert_eq!(snap.prefill_steps, 2);
         assert_eq!(snap.prefill_tokens_dispatched, 80);
-        assert_eq!(snap.prefill_tokens_computed, 80, "in-flight rows reconciled once");
+        assert_eq!(snap.prefill_tokens_computed, Some(64), "a failed span is not computed");
         assert_eq!(snap.prefill_short_nontail, 1, "16 is short and does not finish the prompt");
         assert_eq!(snap.prefill_tokens_min, Some(16));
         assert_eq!(snap.prefill_tokens_max, Some(64));
@@ -585,5 +664,82 @@ mod tests {
         numbers_only(&bare);
         assert!(bare["prefill_tokens_min"].is_null());
         assert_eq!(SchedSnapshot::from_json(&bare).unwrap(), other);
+    }
+
+    #[test]
+    fn fairness_blocked_interval_is_excluded_from_the_wait() {
+        let mut s = RequestSched::unbound();
+        s.arrive(1, 0);
+        s.admit(0, 0);
+        s.mark_runnable(Phase::Prefill, 0, 128, 100);
+        s.block(150);
+        s.block(400);
+        s.mark_runnable(Phase::Prefill, 0, 128, 400);
+        s.dispatch(Phase::Prefill, 64, false, 420);
+        let snap = s.snapshot();
+        assert_eq!(snap.runnable_unscheduled_ms, 70, "50 before the block plus 20 after it");
+        assert_eq!(snap.prefill_skips, 0, "a block is not a skip");
+        assert_eq!(snap.censored, 0);
+        assert_eq!(snap.prefill_wait_max_ms, 50);
+    }
+
+    #[test]
+    fn fairness_filtered_plan_and_one_prompt_row() {
+        assert_eq!(note_for_lane(100, 100, None, false), LaneNote::Skip, "dropped from the launched set");
+        assert_eq!(note_for_lane(100, 100, None, true), LaneNote::Decode);
+        assert_eq!(
+            note_for_lane(10, 11, None, true),
+            LaneNote::Prefill { tokens: 1, tail: true },
+            "one prompt row on the decode plan is prefill"
+        );
+
+        let mut launched = RequestSched::unbound();
+        launched.arrive(1, 0);
+        launched.admit(0, 0);
+        launched.mark_runnable(Phase::Decode, 100, 100, 0);
+        match note_for_lane(100, 100, None, true) {
+            LaneNote::Decode => launched.dispatch(Phase::Decode, 1, false, 10),
+            other => panic!("expected decode, got {other:?}"),
+        }
+        let mut filtered = RequestSched::unbound();
+        filtered.arrive(2, 0);
+        filtered.admit(1, 0);
+        filtered.mark_runnable(Phase::Decode, 100, 100, 0);
+        match note_for_lane(100, 100, None, false) {
+            LaneNote::Skip => filtered.skip(10),
+            other => panic!("expected skip, got {other:?}"),
+        }
+        assert_eq!(launched.snapshot().prefill_steps, 0);
+        assert_eq!(launched.snapshot().t_dispatch_ms, Some(10));
+        assert_eq!(filtered.snapshot().prefill_steps, 0);
+        assert_eq!(filtered.snapshot().prefill_tokens_dispatched, 0);
+        assert_eq!(filtered.snapshot().decode_skips, 1);
+        assert_eq!(filtered.snapshot().t_dispatch_ms, None);
+
+        let mut row = RequestSched::unbound();
+        row.arrive(3, 0);
+        row.admit(0, 0);
+        row.mark_runnable(Phase::Prefill, 10, 11, 0);
+        match note_for_lane(10, 11, None, true) {
+            LaneNote::Prefill { tokens, tail } => row.dispatch(Phase::Prefill, tokens, tail, 5),
+            other => panic!("expected one-row prefill, got {other:?}"),
+        }
+        row.commit_prefill(1, 11, 6);
+        let snap = row.snapshot();
+        assert_eq!(snap.prefill_tokens_dispatched, 1);
+        assert_eq!(snap.prefill_tokens_computed, Some(1), "commit_prefill sees the in-flight row");
+        assert_eq!(snap.prefill_steps, 1);
+
+        let mut missed = RequestSched::unbound();
+        missed.arrive(4, 0);
+        missed.admit(0, 0);
+        missed.mark_runnable(Phase::Prefill, 10, 11, 0);
+        missed.dispatch(Phase::Decode, 1, false, 5);
+        missed.commit_prefill(1, 11, 6);
+        assert_eq!(
+            missed.snapshot().prefill_tokens_computed,
+            Some(0),
+            "a decode dispatch leaves commit_prefill with nothing in flight"
+        );
     }
 }

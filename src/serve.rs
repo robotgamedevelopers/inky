@@ -122,6 +122,8 @@ pub struct ServeOpts {
     /// same card's identical cartridge read binds that conversation's warm checkpoint (`INK_FILE_REUSE=1`, internal
     /// experiment switch; default off)
     pub file_reuse: bool,
+    /// per-request fairness on `response.sched` (`INK_REQUEST_FAIRNESS=1`, internal experiment switch; default off)
+    pub request_fairness: bool,
     /// most time one response may take, from its request being read to its last byte, queue wait included (`--response-timeout`, default 3600 s)
     pub response_timeout: Duration,
 }
@@ -238,7 +240,7 @@ impl Job {
     ) -> Self {
         let block_hashes: Arc<[u64]> = compute_block_hashes(&toks).into();
         let toks: Arc<[u32]> = toks.into();
-        out.fair(|sched| sched.arrive(seq, crate::record::now_ms()));
+        out.fair(|sched, now| sched.arrive(seq, now));
         Self {
             seq,
             queued_at,
@@ -417,13 +419,43 @@ enum Ev {
 
 const JOB_OUTPUT_EVENTS: usize = 256;
 
-#[derive(Default)]
 struct JobOutputState {
     queued: AtomicUsize,
     cancelled: AtomicBool,
     terminal_sent: AtomicBool,
     /// Fairness for this request. The connection thread and the scheduler share it.
     sched: std::sync::Mutex<crate::fairness::RequestSched>,
+    /// Copied from `SchedulerHealth.origin` before any fairness timestamp. Unused while collection is off.
+    origin: std::sync::Mutex<Instant>,
+    collect: AtomicBool,
+}
+
+impl Default for JobOutputState {
+    fn default() -> Self {
+        Self {
+            queued: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(false),
+            terminal_sent: AtomicBool::new(false),
+            sched: std::sync::Mutex::new(crate::fairness::RequestSched::default()),
+            origin: std::sync::Mutex::new(Instant::now()),
+            collect: AtomicBool::new(false),
+        }
+    }
+}
+
+impl JobOutputState {
+    fn arm_fairness(&self, origin: Instant, collect: bool) {
+        if !collect {
+            return;
+        }
+        *self.origin.lock().unwrap_or_else(|e| e.into_inner()) = origin;
+        self.collect.store(true, Ordering::Release);
+    }
+
+    fn mono_ms(&self) -> u64 {
+        let origin = *self.origin.lock().unwrap_or_else(|e| e.into_inner());
+        Instant::now().saturating_duration_since(origin).as_nanos().min(u64::MAX as u128) as u64 / 1_000_000
+    }
 }
 
 struct JobOutput {
@@ -478,14 +510,26 @@ impl JobOutput {
             self.state.queued.fetch_sub(1, Ordering::Relaxed);
         }
         if result.is_ok() && is_tok {
-            self.fair(|sched| sched.enqueue_output(1, crate::record::now_ms()));
+            self.fair(|sched, now| sched.enqueue_output(1, now));
         }
         result
     }
 
-    fn fair<R>(&self, f: impl FnOnce(&mut crate::fairness::RequestSched) -> R) -> R {
+    fn fair(&self, f: impl FnOnce(&mut crate::fairness::RequestSched, u64)) {
+        if !self.state.collect.load(Ordering::Acquire) {
+            return;
+        }
+        let now = self.state.mono_ms();
         let mut sched = self.state.sched.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut sched)
+        f(&mut sched, now);
+    }
+
+    fn fair_snapshot(&self) -> Option<crate::fairness::SchedSnapshot> {
+        if !self.state.collect.load(Ordering::Acquire) {
+            return None;
+        }
+        let sched = self.state.sched.lock().unwrap_or_else(|e| e.into_inner());
+        sched.started().then(|| sched.snapshot())
     }
 }
 
@@ -560,6 +604,7 @@ impl LaneS {
         tick_seq: &mut u64,
     ) {
         if let Some(active) = self.release_job(eng, cache, metrics, tick_seq) {
+            active.job.out.fair(|sched, _now| sched.fail_inflight());
             let _ = active.job.out.send(Ev::Failed(message));
         }
     }
@@ -714,7 +759,7 @@ impl Active {
             crate::fairness::Phase::Decode
         };
         let (pos, end) = (self.n_past, self.pf_end);
-        self.job.out.fair(|sched| sched.cancel(phase, pos, end, crate::record::now_ms()));
+        self.job.out.fair(|sched, now| sched.cancel(phase, pos, end, now));
         if self.n_past < self.pf_end {
             eprintln!(
                 "[serve] lane {lane}: client gone during prefill ({} of {} prompt tokens); lane freed #{} {}",
@@ -847,6 +892,14 @@ impl SchedulerHealth {
 
     fn rel_ns(&self, now: Instant) -> u64 {
         now.saturating_duration_since(self.origin).as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    /// Milliseconds since `origin`. Test-only here: production fairness reads the same origin
+    /// through the copy on the job (`JobOutputState::mono_ms`), so the connection thread and the
+    /// scheduler share one process start.
+    #[cfg(test)]
+    fn mono_ms(&self) -> u64 {
+        self.rel_ns(Instant::now()) / 1_000_000
     }
 
     fn gpu_step_timeout(&self) -> Duration {
@@ -1480,7 +1533,7 @@ fn complete_ready_restores(
                 crate::fairness::Phase::Decode
             };
             let (pos, end) = (a.n_past, a.pf_end);
-            a.job.out.fair(|sched| sched.mark_runnable(phase, pos, end, crate::record::now_ms()));
+            a.job.out.fair(|sched, now| sched.mark_runnable(phase, pos, end, now));
             #[cfg(test)]
             if let Some(admissions) = admissions.as_mut() {
                 admissions.push([
@@ -1903,7 +1956,7 @@ fn scheduler(
                     break;
                 }
                 let QueuedJob { job: j, state } = queue.pop_front().unwrap();
-                j.out.fair(|sched| sched.admit(i, crate::record::now_ms()));
+                j.out.fair(|sched, now| sched.admit(i, now));
                 q_cursor += 1;
                 let j_max = j.max;
                 let j_len = j.toks.len();
@@ -2021,7 +2074,7 @@ fn scheduler(
                             crate::fairness::Phase::Decode
                         };
                         let (pos, end) = (active.n_past, active.pf_end);
-                        active.job.out.fair(|sched| sched.mark_runnable(phase, pos, end, crate::record::now_ms()));
+                        active.job.out.fair(|sched, now| sched.mark_runnable(phase, pos, end, now));
                     }
                     #[cfg(test)]
                     if let Some(admissions) = admissions.as_mut() {
@@ -2328,7 +2381,7 @@ fn scheduler(
                         planner.on_finish(i);
                     }
                 }
-                note_fairness(&lanes, &step_inputs, &live_sp, &[], crate::record::now_ms());
+                note_fairness(&lanes, &step_inputs, &live_sp, &[]);
                 if live_sp.is_empty() {
                     health.end_step_ok(Instant::now());
                     for cancelled_i in planner.complete_step() {
@@ -2484,7 +2537,7 @@ fn scheduler(
                     a.timing.prefill.add(t, elapsed);
                     a.n_past = p0 + t;
                     let (pos, rows) = (a.n_past, t);
-                    a.job.out.fair(|sched| sched.commit_prefill(rows, pos, crate::record::now_ms()));
+                    a.job.out.fair(|sched, now| sched.commit_prefill(rows, pos, now));
                     if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
                         // Cancel-in-step barrier: defer release until all step GPU work completes.
                         let _ = planner.request_cancel(i);
@@ -2526,7 +2579,6 @@ fn scheduler(
                 );
             }
             Some(crate::scheduler::ServeStepPlan::Decode(need_dec)) => {
-                note_fairness(&lanes, &step_inputs, &[], &need_dec, crate::record::now_ms());
                 health.begin_step(Instant::now());
                 // Opt-in DSpark speculative verification (`--dspark`):
                 // Enforces `check_verify_capacity` (`spans * (1 + k) <= lg_rows = 128`); any capacity
@@ -2668,6 +2720,7 @@ fn scheduler(
                                         ds_rt.telemetry.capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
                                     } else {
                                         ran_verify = true;
+                                        note_fairness(&lanes, &step_inputs, &[], &v_lanes);
                                         for (&i, &(p0, _, ref prop)) in v_lanes.iter().zip(&proposals) {
                                             eng.on(&lanes[i].lane).set_tokens(p0 + 1, &prop.tokens);
                                         }
@@ -2957,6 +3010,8 @@ fn scheduler(
                                                     debug_assert_eq!(fin.committed_len, p0 + n_keep);
                                                     a.timing.generation.add(n_keep, elapsed);
                                                     a.n_past = p0 + n_keep;
+                                                    let pos = a.n_past;
+                                                    a.job.out.fair(|sched, now| sched.commit_decode(pos, now));
                                                     a.pending = final_emitted.last().copied();
                                                     if a.track_history {
                                                         a.history.extend_from_slice(&final_emitted);
@@ -3089,6 +3144,7 @@ fn scheduler(
                             planner.on_finish(i);
                         }
                     }
+                    note_fairness(&lanes, &step_inputs, &[], &live_dec);
                     if live_dec.is_empty() {
                         health.end_step_ok(Instant::now());
                         for cancelled_i in planner.complete_step() {
@@ -3225,9 +3281,9 @@ fn scheduler(
                         a.n_past += 1;
                         let pos = a.n_past;
                         if was_prefill {
-                            a.job.out.fair(|sched| sched.commit_prefill(1, pos, crate::record::now_ms()));
+                            a.job.out.fair(|sched, now| sched.commit_prefill(1, pos, now));
                         } else {
-                            a.job.out.fair(|sched| sched.commit_decode(pos, crate::record::now_ms()));
+                            a.job.out.fair(|sched, now| sched.commit_decode(pos, now));
                         }
                         if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
                             let _ = planner.request_cancel(i);
@@ -3275,7 +3331,7 @@ fn scheduler(
                 }
             }
             None => {
-                note_fairness(&lanes, &step_inputs, &[], &[], crate::record::now_ms());
+                note_fairness(&lanes, &step_inputs, &[], &[]);
                 // No GPU work can proceed right now (e.g. cold SSD restore in flight or every
                 // Ready lane's output buffer is full). Wake immediately on restore completion.
                 if cache.has_inflight_restores() {
@@ -3352,9 +3408,9 @@ fn scheduler(
                     } else {
                         // Keep HTTP `cached_tokens` strictly equal to exact prefix-matched tokens (`a.cached`)
                         // so shifted-span stitching cannot leak cross-request substring matches via API usage.
-                        a.job.out.fair(|sched| sched.finish(crate::record::now_ms()));
+                        a.job.out.fair(|sched, now| sched.finish(now));
                         let mut timing = a.timing.snapshot();
-                        timing.sched = Some(a.job.out.fair(|sched| sched.snapshot()));
+                        timing.sched = a.job.out.fair_snapshot();
                         let _ = a.job.out.send(Ev::Done {
                             prompt: a.pf_end,
                             cached: a.cached,
@@ -3380,21 +3436,34 @@ fn note_fairness(
     inputs: &[crate::scheduler::ServeLaneInput],
     prefill: &[(usize, usize, usize)],
     decode: &[usize],
-    now: u64,
 ) {
     for (i, inp) in inputs.iter().enumerate() {
-        if !inp.runnable {
-            continue;
-        }
         let Some(active) = lanes.get(i).and_then(|l| l.job.as_ref()) else { continue };
-        if let Some(&(_, p0, t)) = prefill.iter().find(|sp| sp.0 == i) {
-            let tail = active.pf_end > 0 && p0.saturating_add(t) >= active.pf_end;
-            active.job.out.fair(|sched| sched.dispatch(crate::fairness::Phase::Prefill, t, tail, now));
-        } else if decode.contains(&i) {
-            active.job.out.fair(|sched| sched.dispatch(crate::fairness::Phase::Decode, 1, false, now));
+        let prefill_span = prefill.iter().find(|sp| sp.0 == i).map(|&(_, p0, t)| (p0, t));
+        let in_decode = decode.contains(&i);
+        let n_past = active.n_past;
+        let pf_end = active.pf_end;
+        let phase = if n_past < pf_end {
+            crate::fairness::Phase::Prefill
         } else {
-            active.job.out.fair(|sched| sched.skip(now));
-        }
+            crate::fairness::Phase::Decode
+        };
+        active.job.out.fair(|sched, now| {
+            if !inp.runnable {
+                sched.block(now);
+                return;
+            }
+            sched.reopen_if_idle(phase, n_past, pf_end, now);
+            match crate::fairness::note_for_lane(n_past, pf_end, prefill_span, in_decode) {
+                crate::fairness::LaneNote::Prefill { tokens, tail } => {
+                    sched.dispatch(crate::fairness::Phase::Prefill, tokens, tail, now);
+                }
+                crate::fairness::LaneNote::Decode => {
+                    sched.dispatch(crate::fairness::Phase::Decode, 1, false, now);
+                }
+                crate::fairness::LaneNote::Skip => sched.skip(now),
+            }
+        });
     }
 }
 
@@ -4612,6 +4681,8 @@ struct Ctx {
     stitch_telemetry: Option<Arc<StitchTelemetry>>,
     /// the server's mode (`--exact` or default) and how it seeds requests without a `seed`
     sampling: SamplingPolicy,
+    /// `INK_REQUEST_FAIRNESS`: record `response.sched`. Off unless the switch is 1.
+    request_fairness: bool,
 }
 const MAX_CONNS: usize = 512;
 const MAX_PEER_CONNS: usize = 128;
@@ -5095,9 +5166,10 @@ fn record_delivery(
         // later cancel or commit can move the numbers.
         if turn.sched.is_none() {
             if let Some(state) = turn.sched_state.take() {
+                // Origin lock before the sched lock, same order as `JobOutput::fair`.
+                let now = state.mono_ms();
                 let mut sched = state.sched.lock().unwrap_or_else(|e| e.into_inner());
                 if sched.started() {
-                    let now = crate::record::now_ms();
                     if turn.status_code == 499 {
                         sched.cancel_open(now);
                     } else {
@@ -5405,6 +5477,7 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
         tenant_ns,
     );
     let (tx, rx) = job_events();
+    tx.state.arm_fairness(cx.health.origin, cx.request_fairness);
     let job = Job::new(
         seq,
         req_start,
@@ -5815,6 +5888,7 @@ fn messages_with_principal<W: ClientWrite + ?Sized>(
         tenant_ns,
     );
     let (tx, rx) = job_events();
+    tx.state.arm_fairness(cx.health.origin, cx.request_fairness);
     let job = Job::new(
         seq,
         req_start,
@@ -6849,6 +6923,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         sparse_topk_cfg: o.sparse_topk.map(|k| (k, o.sparse_anchors)),
         stitch_telemetry: stitch_telemetry.clone(),
         sampling: SamplingPolicy::new(o.exact),
+        request_fairness: o.request_fairness,
     });
     let reporter_cx = Arc::downgrade(&cx);
     std::thread::spawn(move || loop {
@@ -6929,6 +7004,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     }
     if o.file_reuse {
         eprintln!("[serve] identical file repeats of the same card stay on the warm path (INK_FILE_REUSE)");
+    }
+    if o.request_fairness {
+        eprintln!("[serve] per-request fairness on response.sched (INK_REQUEST_FAIRNESS)");
     }
     scheduler(
         &eng,
@@ -7154,6 +7232,7 @@ mod tests {
             sparse_topk_cfg: None,
             stitch_telemetry: None,
             sampling: SamplingPolicy::default(),
+            request_fairness: false,
         };
         (cx, rx)
     }
@@ -8424,6 +8503,7 @@ mod tests {
             sparse_topk_cfg: None,
             stitch_telemetry: None,
             sampling: SamplingPolicy::default(),
+            request_fairness: false,
         };
         for name in ["max_tokens", "max_completion_tokens"] {
             for value in [
@@ -8488,6 +8568,7 @@ mod tests {
             sparse_topk_cfg: None,
             stitch_telemetry: None,
             sampling: SamplingPolicy::default(),
+            request_fairness: false,
         };
         let req = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 128000, "stream": false});
         let expected_prompt = render(&cx.tk, &sp, &req, &cx.effort).unwrap().len();
@@ -8585,6 +8666,7 @@ mod tests {
                 sparse_topk_cfg: None,
                 stitch_telemetry: None,
                 sampling: SamplingPolicy::default(),
+                request_fairness: false,
             };
             let (done_tx, done_rx) = channel::<()>();
             let scheduler = std::thread::spawn(move || {
@@ -8697,6 +8779,7 @@ mod tests {
                 sparse_topk_cfg: None,
                 stitch_telemetry: None,
                 sampling: SamplingPolicy::default(),
+                request_fairness: false,
             };
             let scheduler = std::thread::spawn(move || {
                 let job = jrx.recv().expect("messages request must reach scheduler");
@@ -8789,6 +8872,7 @@ mod tests {
             sparse_topk_cfg: None,
             stitch_telemetry: None,
             sampling: SamplingPolicy::default(),
+            request_fairness: false,
         });
         let req = json!({"model": "m", "max_tokens": 64000, "messages": [{"role": "user", "content": "x".repeat(8)}]});
         let prompt = render(&cx.tk, &cx.sp, &anthropic_to_openai(&req).unwrap(), "medium").unwrap().len();
@@ -8854,6 +8938,7 @@ mod tests {
             sparse_topk_cfg: None,
             stitch_telemetry: None,
             sampling: SamplingPolicy::default(),
+            request_fairness: false,
         };
         let long = "x".repeat(200);
         let mut out: Vec<u8> = Vec::new();
@@ -9052,6 +9137,7 @@ mod tests {
                     sparse_topk_cfg: None,
                     stitch_telemetry: None,
                     sampling: SamplingPolicy::default(),
+                    request_fairness: false,
                 };
                 let scheduler = std::thread::spawn(move || {
                     let job = jrx.recv().expect("messages request must reach scheduler");
@@ -10046,6 +10132,7 @@ mod tests {
             sparse_topk_cfg: None,
             stitch_telemetry: None,
             sampling: SamplingPolicy::default(),
+            request_fairness: false,
         };
 
         let raw_req = b"POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer secret-bearer-key\r\nCookie: s=secret\r\nX-Inky-Card-Id: card-multi-7\r\nContent-Length: 2\r\n\r\n{}";
@@ -10366,6 +10453,7 @@ mod tests {
             sparse_topk_cfg: None,
             stitch_telemetry: None,
             sampling: SamplingPolicy::default(),
+            request_fairness: false,
         });
         let stream_toks = reply_stream(&cx.tk, &sp);
 
@@ -10468,6 +10556,7 @@ mod tests {
             sparse_topk_cfg: None,
             stitch_telemetry: None,
             sampling: SamplingPolicy::default(),
+            request_fairness: false,
         });
 
         let req = json!({
@@ -10584,6 +10673,96 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn recorder_emits_response_sched_for_failed_inflight() {
+        let dir = std::path::Path::new("target").join(format!(
+            "inky-fair-sched-{}-{}",
+            std::process::id(),
+            startup_nonce()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = crate::record::Recorder::new(dir.clone());
+        let origin = Instant::now();
+        let health = SchedulerHealth::new(origin);
+        assert!(health.mono_ms() < 60_000, "scheduler clock shares the process origin");
+        let (out, _events) = job_events();
+        out.state.arm_fairness(health.origin, true);
+        out.fair(|sched, now| {
+            assert!(now < 60_000, "fairness clock is process-origin ms, got {now}");
+            sched.arrive(4, now);
+        });
+        {
+            let mut sched = out.state.sched.lock().unwrap_or_else(|e| e.into_inner());
+            *sched = crate::fairness::RequestSched::unbound();
+            sched.arrive(4, 5_000_000);
+            sched.admit(1, 5_000_500);
+            sched.mark_runnable(crate::fairness::Phase::Prefill, 0, 400, 5_000_560);
+            sched.dispatch(crate::fairness::Phase::Prefill, 64, false, 5_001_000);
+            sched.commit_prefill(64, 64, 5_001_050);
+            sched.dispatch(crate::fairness::Phase::Prefill, 16, false, 5_001_100);
+            sched.fail_inflight();
+            sched.cancel(crate::fairness::Phase::Prefill, 64, 400, 5_001_250);
+        }
+        let snap = out.fair_snapshot().expect("collection on");
+        assert_eq!(snap.req, 4);
+        assert_eq!(snap.prefill_tokens_dispatched, 80);
+        assert_eq!(snap.prefill_tokens_computed, Some(64));
+        assert_eq!(snap.t_terminal_ms, Some(5_001_250));
+
+        let mut bare = crate::fairness::RequestSched::unbound();
+        bare.arrive(9, 1);
+        bare.admit(1, 2);
+        bare.cancel(crate::fairness::Phase::Prefill, 0, 8, 3);
+        let bare_snap = bare.snapshot();
+        assert!(bare_snap.prefill_tokens_min.is_none());
+
+        let metrics = |sched: Option<crate::fairness::SchedSnapshot>| crate::record::ResponseMetrics {
+            prompt_tokens: 400,
+            completion_tokens: 0,
+            ttft_ms: 1,
+            total_ms: 2,
+            queue_ms: 0,
+            prefill_ms: 0,
+            decode_ms: 0,
+            finish_reason: "cancelled".into(),
+            status_code: 499,
+            generation_finish_reason: None,
+            delivery_status: None,
+            reuse: None,
+            sched,
+        };
+        let entry = |turn, response| crate::record::RecordEntry {
+            schema_version: crate::record::SCHEMA_VERSION,
+            recorded_at_ms: crate::record::now_ms(),
+            card_id: "fair-card".into(),
+            turn_index: turn,
+            endpoint: "/v1/chat/completions".into(),
+            request: serde_json::json!({}),
+            response,
+        };
+        assert!(rec.record(entry(0, metrics(Some(snap)))));
+        assert!(rec.record(entry(1, metrics(Some(bare_snap)))));
+        let (off, _off_events) = job_events();
+        off.fair(|_sched, _now| {});
+        assert!(off.fair_snapshot().is_none(), "collection stays off until armed");
+        assert!(rec.record(entry(2, metrics(None))));
+        drop(rec);
+        let mut text = String::new();
+        for f in std::fs::read_dir(&dir).unwrap() {
+            let path = f.unwrap().path();
+            text.push_str(&std::fs::read_to_string(&path).unwrap());
+        }
+        let entries = crate::record::parse_jsonl(&text).unwrap();
+        assert_eq!(entries.len(), 3);
+        let sched = entries[0].response.sched.as_ref().unwrap();
+        assert_eq!(sched.req, 4);
+        assert_eq!(sched.prefill_tokens_dispatched, 80);
+        assert_eq!(sched.prefill_tokens_computed, Some(64));
+        assert!(entries[1].response.sched.as_ref().unwrap().to_json()["prefill_tokens_min"].is_null());
+        assert!(entries[2].response.to_json().get("sched").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -13158,6 +13337,7 @@ mod tests {
             prefill_share: SERVE_PREFILL_SHARE,
             prefill_step_cap: None,
             file_reuse: false,
+            request_fairness: false,
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
