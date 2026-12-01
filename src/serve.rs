@@ -1038,6 +1038,40 @@ fn release_cancelled_waiting(
     }
 }
 
+/// Roll back `Engine` speculative KV/`cs`/tokens FIRST (without holding any `block_pool` or
+/// `block_table` borrow across `rollback_verify`!) and THEN acquire the pool/table borrows inside
+/// [`Engine::finalize_verify_lane`] to release rejected blocks, retire expired `Window` blocks,
+/// and upload dirty GPU table entries.
+fn rollback_and_finalize_verify_lane(
+    eng: &Engine,
+    cache: &mut ServeBlockCache,
+    lane: &Lane,
+    blocks: &mut LaneBlockState,
+    si: usize,
+    allocated: &[(crate::blocks::BlockKind, crate::blocks::BlockIndex)],
+    p0: usize,
+    n_keep: usize,
+) -> crate::blocks::VerifyBlockFinalize {
+    eng.rollback_verify(lane, si, n_keep);
+    eng.finalize_verify_lane(cache, lane, blocks, allocated, p0, n_keep)
+}
+
+/// Terminal verify-wait error cleanup: roll back every span before borrowing `block_pool` for
+/// cache finalization so a rejected paged tail never double-borrows `Engine::block_pool`.
+fn cleanup_failed_verify_wait(
+    eng: &Engine,
+    cache: &mut ServeBlockCache,
+    lanes: &mut [LaneS],
+    allocated_per_lane: Vec<(usize, Vec<(crate::blocks::BlockKind, crate::blocks::BlockIndex)>)>,
+    p0_of_span: impl Fn(usize) -> usize,
+) {
+    for (si, (i, alloc)) in allocated_per_lane.into_iter().enumerate() {
+        let p0 = p0_of_span(si);
+        let l = &mut lanes[i];
+        rollback_and_finalize_verify_lane(eng, cache, &l.lane, &mut l.blocks, si, &alloc, p0, 0);
+    }
+}
+
 fn fail_step(
     eng: &Engine,
     cache: &mut ServeBlockCache,
@@ -1587,9 +1621,13 @@ fn scheduler(
                 eng.on(&lanes[i].lane).set_tokens(0, &j.toks);
                 health.end_step_ok(Instant::now());
                 timing.prep = prep_began.elapsed();
-                let sampler = Sampler::new(j.temp, j.top_k, j.top_p, eng.softcap, j.seed);
+                let draft_sc = dspark_rt
+                    .as_ref()
+                    .map_or(eng.softcap, |rt| rt.drafter.draft_softcap());
+                let sampler = Sampler::new(j.temp, j.top_k, j.top_p, eng.softcap, j.seed)
+                    .with_draft_softcap(draft_sc);
                 // once per request, not per round and not per emitted token
-                let draft_sampler = Sampler::draft(j.temp, j.top_k, j.top_p, eng.softcap, j.seed);
+                let draft_sampler = Sampler::draft(j.temp, j.top_k, j.top_p, draft_sc, j.seed);
                 let think = ThinkBudget::new(j.thinking_budget);
                 let tool_grammar =
                     j.tool_catalog.as_ref().map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()));
@@ -2132,18 +2170,23 @@ fn scheduler(
                             let p0 = a.n_past;
                             let rem_tokens = a.job.max.saturating_sub(a.gen);
                             let rem_ctx = eng.max_ctx.saturating_sub(p0 + 2);
-                            let max_k = rem_tokens.saturating_sub(1).min(rem_ctx).min(ds_rt.draft_k);
+                            let raw_max_k = rem_tokens.saturating_sub(1).min(rem_ctx).min(ds_rt.draft_k);
                             let think_ok = a.think.budget == 0
                                 || !a.think.in_think
                                 || a.think.used + ds_rt.draft_k < a.think.budget;
                             let grammar_ok = !a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
-                            let eligible = a.n_past >= a.pf_end
+                            let base_ok = a.n_past >= a.pf_end
                                 && a.pending.is_some()
                                 && a.job.loopcd_omega == 0.0
                                 && think_ok
                                 && grammar_ok
-                                && max_k >= 1;
-                            VerifyLaneEligibility { lane: i, p0, max_k, kv_cap: eng.max_ctx, eligible }
+                                && raw_max_k >= 1;
+                            let has_hit = base_ok
+                                && ds_rt
+                                    .drafter
+                                    .has_suffix_hit(&a.history, a.think.ban_token(&sp));
+                            let max_k = if has_hit { raw_max_k } else { 0 };
+                            VerifyLaneEligibility { lane: i, p0, max_k, kv_cap: eng.max_ctx, eligible: base_ok }
                         })
                         .collect();
                     match select_verify_or_decode_fallback(
@@ -2158,10 +2201,34 @@ fn scheduler(
                                 ds_rt.telemetry.capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                        DecodeStepDispatch::Verify { lanes: v_lanes, k } => {
-                            if eng.check_verify_capacity(v_lanes.len(), k).is_err() {
+                        DecodeStepDispatch::Verify { lanes: v_lanes, k: max_shared_k } => {
+                            let mut proposals = Vec::with_capacity(v_lanes.len());
+                            for &i in &v_lanes {
+                                let a = lanes[i].job.as_mut().unwrap();
+                                let p0 = a.n_past;
+                                let need_logits = !a.sampler.greedy();
+                                let ban = a.think.ban_token(&sp);
+                                let prop = ds_rt.drafter.propose(
+                                    &a.history,
+                                    max_shared_k,
+                                    need_logits,
+                                    ban,
+                                    &mut a.draft_sampler,
+                                );
+                                proposals.push((p0, ban, prop));
+                            }
+                            let k = proposals
+                                .iter()
+                                .map(|(_, _, p)| p.tokens.len())
+                                .min()
+                                .unwrap_or(0)
+                                .min(max_shared_k);
+                            if k >= 1 && eng.check_verify_capacity(v_lanes.len(), k).is_err() {
                                 ds_rt.telemetry.capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
-                            } else {
+                            } else if k >= 1 {
+                                for (_, _, prop) in &mut proposals {
+                                    prop.truncate(k, eng.n_vocab);
+                                }
                                 let mut allocated_per_lane: Vec<(
                                     usize,
                                     Vec<(crate::blocks::BlockKind, crate::blocks::BlockIndex)>,
@@ -2191,22 +2258,9 @@ fn scheduler(
                                     }
                                 }
                                 if alloc_ok {
-                                    let mut proposals = Vec::with_capacity(v_lanes.len());
-                                    for &i in &v_lanes {
-                                        let a = lanes[i].job.as_mut().unwrap();
-                                        let anchor = a.pending.unwrap();
-                                        let p0 = a.n_past;
-                                        let need_logits = !a.sampler.greedy();
-                                        let ban = a.think.ban_token(&sp);
-                                        let prop = ds_rt.drafter.propose(
-                                            &a.history,
-                                            k,
-                                            need_logits,
-                                            ban,
-                                            &mut a.draft_sampler,
-                                        );
+                                    for (&i, &(p0, _, _)) in v_lanes.iter().zip(&proposals) {
+                                        let anchor = lanes[i].job.as_ref().unwrap().pending.unwrap();
                                         eng.on(&lanes[i].lane).set_tokens(p0, &[anchor]);
-                                        proposals.push((p0, ban, prop));
                                     }
                                     let spans: Vec<Span> = v_lanes
                                         .iter()
@@ -2248,23 +2302,13 @@ fn scheduler(
                                             health.gpu_step_timeout(),
                                             Some(&health),
                                         ) {
-                                            {
-                                                let mut pools = eng.block_pool().borrow_mut();
-                                                for (si, (i, alloc)) in allocated_per_lane.into_iter().enumerate() {
-                                                    let p0 = proposals[si].0;
-                                                    let l = &mut lanes[i];
-                                                    eng.rollback_verify(&l.lane, si, 0);
-                                                    let mut tbl = l.lane.block_table().borrow_mut();
-                                                    cache.finish_verify_span(
-                                                        &mut pools,
-                                                        &mut tbl,
-                                                        &mut l.blocks,
-                                                        &alloc,
-                                                        p0,
-                                                        0,
-                                                    );
-                                                }
-                                            }
+                                            cleanup_failed_verify_wait(
+                                                eng,
+                                                &mut cache,
+                                                &mut lanes,
+                                                allocated_per_lane,
+                                                |si| proposals[si].0,
+                                            );
                                             fail_step(
                                                 eng,
                                                 &mut cache,
@@ -2338,7 +2382,7 @@ fn scheduler(
                                                     &dtoks_flat,
                                                     &dlg_flat,
                                                     &params,
-                                                    eng.softcap,
+                                                    ds_rt.drafter.draft_softcap(),
                                                 )
                                             }) {
                                                 Ok(outs) => {
@@ -2391,7 +2435,7 @@ fn scheduler(
                                                                 &prop.logits,
                                                                 &[param],
                                                                 eng.softcap,
-                                                                eng.softcap,
+                                                                ds_rt.drafter.draft_softcap(),
                                                             )
                                                         })
                                                         .map(|mut v| v.pop().unwrap().emitted);
@@ -2437,8 +2481,7 @@ fn scheduler(
                                             let cancelled = a.job.out.cancelled()
                                                 || planner.state(i) == crate::scheduler::LaneState::Cancelling;
                                             if cancelled {
-                                                eng.rollback_verify(&l.lane, si, 0);
-                                                eng.finalize_verify_lane(&mut cache, &l.lane, &mut l.blocks, &alloc, p0, 0);
+                                                rollback_and_finalize_verify_lane(eng, &mut cache, &l.lane, &mut l.blocks, si, &alloc, p0, 0);
                                                 let _ = planner.request_cancel(i);
                                                 continue;
                                             }
@@ -2478,11 +2521,12 @@ fn scheduler(
                                                     }
                                                     let n_keep = final_emitted.len().clamp(1, 1 + k);
                                                     let n_acc_final = n_keep.saturating_sub(1);
-                                                    eng.rollback_verify(&l.lane, si, n_keep);
-                                                    let fin = eng.finalize_verify_lane(
+                                                    let fin = rollback_and_finalize_verify_lane(
+                                                        eng,
                                                         &mut cache,
                                                         &l.lane,
                                                         &mut l.blocks,
+                                                        si,
                                                         &alloc,
                                                         p0,
                                                         n_keep,
@@ -2522,11 +2566,12 @@ fn scheduler(
                                                         .fetch_add(n_keep as u64, Ordering::Relaxed);
                                                 }
                                                 Err(err) => {
-                                                    eng.rollback_verify(&l.lane, si, 0);
-                                                    eng.finalize_verify_lane(
+                                                    rollback_and_finalize_verify_lane(
+                                                        eng,
                                                         &mut cache,
                                                         &l.lane,
                                                         &mut l.blocks,
+                                                        si,
                                                         &alloc,
                                                         p0,
                                                         0,
@@ -13894,5 +13939,200 @@ mod tests {
         assert!(corrupt_load.contains("rule sha256"), "got: {corrupt_load}");
         eprintln!("[scheduler + async ikv + corruption checks ok]");
         assert!(failures.is_empty(), "strict parity gate failed:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn failed_completed_paged_verify_cleanup_rolls_back_before_pool_borrow_without_panic() {
+        use crate::blocks::{BlockIndex, BlockKind, CLEARED_GPU_TABLE_ENTRY};
+
+        const P0: usize = 62;
+        const K: usize = 3; // verify span [62, 66) allocates unsealed draft block 1 ([64, 66))
+
+        let make_fixture = || {
+            let eng = Engine::stub_for_paged_verify_test(256);
+            let mut cache = ServeBlockCache::new();
+            let admission = AdmissionGate::new(2, 2, Duration::from_secs(5));
+            let (out, events) = job_events();
+            let prompt: Vec<u32> = (0..P0 as u32).map(|x| x + 1).collect();
+            let job = Job::new(
+                1,
+                Instant::now(),
+                prompt.clone(),
+                32,
+                0.0,
+                0,
+                1.0,
+                7,
+                0,
+                0.0,
+                0,
+                out,
+                admission.try_acquire().unwrap(),
+            );
+            let lane = Lane::new_blocked(&eng, 256);
+            let mut blocks = LaneBlockState { prompt_len: P0, ..LaneBlockState::default() };
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane.block_table().borrow_mut();
+                cache.ensure_span_blocks(&mut pools, &mut tbl, 0, P0).unwrap();
+                cache.finish_prefill_span(&mut pools, &mut tbl, &mut blocks, &prompt, 0, P0, || vec![0u8; 16]);
+            }
+            eng.sync_lane_block_table(&lane, 0, P0);
+            let cs_orig = vec![0x5Au8; Engine::cs_image_bytes()];
+            eng.on(&lane).set_cs(&cs_orig);
+            eng.on(&lane).set_tokens(0, &prompt);
+            eng.on(&lane).set_tokens(P0, &[100, 101, 102, 103]);
+
+            // Stamp pre-verify KV byte pattern in block 0 so we can verify restore_kv_pos ran cleanly.
+            let blk0_full_slot = lane
+                .block_table()
+                .borrow()
+                .get(BlockKind::Full, BlockIndex::new(0))
+                .unwrap()
+                .unwrap()
+                .slot();
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                pools.full.slot_bytes_mut(blk0_full_slot).unwrap().fill(0x33);
+            }
+
+            let alloc = {
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane.block_table().borrow_mut();
+                cache.ensure_span_blocks_tracking(&mut pools, &mut tbl, P0, 1 + K).unwrap()
+            };
+            assert_eq!(
+                alloc.len(),
+                2,
+                "verify span [62, 66) must allocate Full + Window draft block 1"
+            );
+            eng.sync_lane_block_table(&lane, P0, 1 + K);
+            let active = Active {
+                job,
+                n_past: P0,
+                pf_end: P0,
+                cached: 0,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 1,
+                restoring_target: None,
+                timing: RequestTiming { queue_wait: Duration::ZERO, busy_at_start: 0, prep: Duration::ZERO, prefill: Default::default(), generation: Default::default(), reuse: Default::default() },
+                sampler: Sampler::new(0.0, 0, 1.0, 30.0, 7),
+                draft_sampler: Sampler::draft(0.0, 0, 1.0, 30.0, 7),
+                think: ThinkBudget::new(0),
+                tool_grammar: None,
+                pending: Some(100),
+                emit_q: VecDeque::new(),
+                history: prompt,
+                track_history: true,
+            };
+            let lanes = vec![LaneS {
+                lane,
+                blocks,
+                tick: 1,
+                job: Some(active),
+            }];
+            eng.record_verify_keep(&[Span { lane: &lanes[0].lane, p0: P0, t: 1 + K }], K).unwrap();
+
+            // Simulate a completed-but-failed GPU verify command buffer that dirtied KV, CS, tokens, and block 0 length.
+            let blk1_full_slot = lanes[0]
+                .lane
+                .block_table()
+                .borrow()
+                .get(BlockKind::Full, BlockIndex::new(1))
+                .unwrap()
+                .unwrap()
+                .slot();
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                pools.full.slot_bytes_mut(blk0_full_slot).unwrap().fill(0xAA);
+                pools.full.slot_bytes_mut(blk1_full_slot).unwrap().fill(0xBB);
+                pools.full.record_mut(blk0_full_slot).unwrap().set_length(64).unwrap();
+            }
+            eng.on(&lanes[0].lane).set_cs(&vec![0xEEu8; Engine::cs_image_bytes()]);
+            eng.on(&lanes[0].lane).set_tokens(P0, &[200, 201, 202, 203]);
+            (eng, cache, lanes, alloc, events, cs_orig, blk0_full_slot)
+        };
+
+        // 1. Negative control: holding `eng.block_pool().borrow_mut()` across `eng.rollback_verify(..., 0)`
+        //    panics with `BorrowMutError` when rolling back a rejected paged tail.
+        {
+            let (eng, _cache, lanes, _alloc, _events, _cs_orig, _blk0_slot) = make_fixture();
+            let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held_pools = eng.block_pool().borrow_mut();
+                eng.rollback_verify(&lanes[0].lane, 0, 0);
+            }));
+            let err_payload = bad.expect_err(
+                "holding block_pool().borrow_mut() across rollback_verify must panic on paged restore",
+            );
+            let panic_msg = err_payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| err_payload.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            assert!(
+                panic_msg.contains("already borrowed") || panic_msg.contains("BorrowMutError"),
+                "expected RefCell BorrowMutError panic, got: {panic_msg:?}"
+            );
+        }
+
+        // 2. Production verify-wait error path (`cleanup_failed_verify_wait` + `fail_step`) rolls back
+        //    BEFORE borrowing `block_pool`, releasing draft block 1 and restoring block 0 + CS + tokens cleanly.
+        let (eng, mut cache, mut lanes, alloc, events, cs_orig, blk0_slot) = make_fixture();
+        cleanup_failed_verify_wait(&eng, &mut cache, &mut lanes, vec![(0usize, alloc)], |_| P0);
+
+        assert_eq!(eng.on(&lanes[0].lane).get_cs(), cs_orig);
+        assert_eq!(eng.on(&lanes[0].lane).token_at(P0), 100);
+        assert_eq!(eng.on(&lanes[0].lane).token_at(P0 + 1), 101);
+        {
+            let pools = eng.block_pool().borrow();
+            let tbl = lanes[0].lane.block_table().borrow();
+            assert!(tbl.get(BlockKind::Full, BlockIndex::new(1)).unwrap().is_none());
+            assert!(tbl.get(BlockKind::Window, BlockIndex::new(1)).unwrap().is_none());
+            assert_eq!(tbl.dirty_range(BlockKind::Full), None);
+            assert_eq!(tbl.dirty_range(BlockKind::Window), None);
+            assert_eq!(pools.full.record(blk0_slot).unwrap().length(), 62);
+            let row_off = crate::blocks::metal_in_slot_byte_offset_mode(
+                BlockKind::Full,
+                crate::blocks::KvMode::Fp16,
+                0,
+                crate::blocks::Kv::Key,
+                0,
+                P0 as u32,
+            )
+            .unwrap() as usize;
+            let slot_bytes = pools.full.slot_bytes(blk0_slot).unwrap();
+            assert!(
+                slot_bytes[row_off..row_off + 256].iter().all(|&b| b == 0x33),
+                "rollback_verify must restore pre-verify KV row at P0={P0}"
+            );
+        }
+        // GPU block-table word for released draft block 1 must be CLEARED_GPU_TABLE_ENTRY.
+        for swa in [false, true] {
+            let w1 = lanes[0].lane.test_bt_word(swa, 1);
+            assert_eq!(w1, CLEARED_GPU_TABLE_ENTRY);
+        }
+
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        let mut tick_seq = 2u64;
+        fail_step(
+            &eng,
+            &mut cache,
+            &mut lanes,
+            [0usize],
+            "simulated terminal Metal command buffer error".into(),
+            &metrics,
+            &mut tick_seq,
+        );
+        match events.recv_timeout(Duration::from_secs(1)).unwrap() {
+            Ev::Failed(msg) => assert!(msg.contains("simulated terminal Metal"), "{msg}"),
+            _ => panic!("expected Ev::Failed"),
+        }
+        let pools = eng.block_pool().borrow();
+        for s_idx in 1..=8u32 {
+            let s = crate::blocks::Slot::new(s_idx).unwrap();
+            assert_eq!(pools.full.record(s).unwrap().refs(), 0);
+            assert_eq!(pools.window.record(s).unwrap().refs(), 0);
+        }
     }
 }
