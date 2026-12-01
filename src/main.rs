@@ -100,9 +100,6 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --prefill-share S share of step time for prompt prefill while replies are decoding, in [0, 1];
                     each step counts its measured time capped at 4 s, so steps over 4 s skew the
                     wall-time split (default 0.6; 0 = prefill only after 16 bypassed steps)
-  --prefill-step-cap N
-                    most tokens in one prefill step while a decoder is also waiting
-                    (absent: no extra limit, so the step stays the prefill chunk)
   --effort E        default reasoning effort (default low)
   --thinking-budget N
                     hard cap on thinking tokens before forcing <|end_message|> (default 0 = unlimited)
@@ -113,17 +110,6 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --spill-dir DIR   directory for lazy LRU SSD block spill (mode 0700; files 0600)
   --max-spill-bytes N
                     maximum bytes kept in --spill-dir before LRU disk GC (default 64 GiB)
-  --max-retained-host-bytes N
-                    host-RAM cap on saved start points' state copies (`cs` + tokens), in bytes or with a GiB
-                    suffix (e.g. 24GiB): plain system memory, not carved from the GPU KV pool, which keeps its
-                    default size (default: the pool-derived cap, at most 512 MiB). In default fast mode, a chat or
-                    messages request that sends X-Inky-Card-Id (the conversation id, on every turn, at most 128
-                    bytes) also resumes its own approximate saved work, within its auth namespace; without it, or
-                    with a longer id, exact starts only. The card id separates honest clients sharing a key and
-                    namespace; it is not a security boundary between them
-  --card-lease-secs N
-                    soft lease in seconds (0..=3600) protecting each X-Inky-Card-Id card's latest turn
-                    starts from LRU eviction before unleased starts (default 0, off)
   --isolate-cache   give every request a distinct cache namespace (disables cross-request prefix reuse)
   --hide-cached-tokens
                     report 0 cached prompt tokens in API usage fields while keeping server cache reuse
@@ -131,8 +117,6 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --dspark PATH     opt-in DSpark drafter GGUF for speculative decoding (default: off)
   --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
-  --file-reuse      after a cartridge file read, the same card's identical repeat uses
-                    that conversation's warm checkpoint (default off)
   --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env)
   --ikv-key-env NAME
                     use a >= 32-byte HMAC-SHA256 secret key from the named environment variable (required with --ikv-dir)
@@ -306,6 +290,63 @@ fn parse_card_lease_secs(flag: &str, value: &str) -> Result<std::time::Duration,
         return Err(err());
     }
     Ok(std::time::Duration::from_secs(secs))
+}
+
+// Internal experiment switches (AGENTS.md rule 2: no per-feature user flags). Each reader takes the variable's
+// value, so tests pass it in; unset keeps the default, and a set but invalid value refuses to start.
+
+/// An internal `INK_*` variable: `None` when unset, else the value (which must be UTF-8) passed to `parse`.
+fn ink_switch<T>(
+    name: &str,
+    value: Result<String, std::env::VarError>,
+    parse: impl FnOnce(&str, &str) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    match value {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must be valid UTF-8")),
+        Ok(value) => parse(name, &value).map(Some),
+    }
+}
+
+/// `INK_PREFILL_STEP_CAP`: internal experiment switch (AGENTS.md rule 2). Most tokens in one prefill step while a
+/// decoder is also waiting; unset, no extra limit, so the step stays the prefill chunk.
+fn ink_prefill_step_cap(value: Result<String, std::env::VarError>) -> Result<Option<usize>, String> {
+    ink_switch("INK_PREFILL_STEP_CAP", value, parse_usize_positive)
+}
+
+/// `INK_MAX_RETAINED_HOST_BYTES`: internal experiment switch (AGENTS.md rule 2). Host-RAM cap on saved start
+/// points' `cs` + token copies, in bytes or with a GiB suffix (e.g. 28GiB), never 0; unset, the pool-derived cap.
+fn ink_max_retained_host_bytes(value: Result<String, std::env::VarError>) -> Result<Option<u64>, String> {
+    ink_switch("INK_MAX_RETAINED_HOST_BYTES", value, parse_byte_size)
+}
+
+/// `INK_CARD_LEASE_SECS`: internal experiment switch (AGENTS.md rule 2). Soft lease in seconds (0..=3600)
+/// protecting each card's latest turn starts from LRU eviction; unset or 0, off.
+fn ink_card_lease_secs(value: Result<String, std::env::VarError>) -> Result<std::time::Duration, String> {
+    Ok(ink_switch("INK_CARD_LEASE_SECS", value, parse_card_lease_secs)?.unwrap_or(std::time::Duration::ZERO))
+}
+
+/// `INK_FILE_REUSE`: internal experiment switch (AGENTS.md rule 2). 1: the same card's identical cartridge
+/// file repeat binds that conversation's warm checkpoint; unset or 0, off.
+fn ink_file_reuse(value: Result<String, std::env::VarError>) -> Result<bool, String> {
+    let parse = |name: &str, value: &str| match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("{name} must be 0 or 1")),
+    };
+    Ok(ink_switch("INK_FILE_REUSE", value, parse)?.unwrap_or(false))
+}
+
+/// Apply the internal experiment switches to parsed serve options, reading each variable through `read`.
+fn apply_ink_switches(
+    o: &mut serve::ServeOpts,
+    read: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<(), String> {
+    o.prefill_step_cap = ink_prefill_step_cap(read("INK_PREFILL_STEP_CAP"))?;
+    o.max_retained_host_bytes = ink_max_retained_host_bytes(read("INK_MAX_RETAINED_HOST_BYTES"))?;
+    o.card_lease = ink_card_lease_secs(read("INK_CARD_LEASE_SECS"))?;
+    o.file_reuse = ink_file_reuse(read("INK_FILE_REUSE"))?;
+    Ok(())
 }
 
 fn parse_draft_k(flag: &str, value: &str) -> Result<usize, String> {
@@ -592,15 +633,12 @@ fn parse_serve(
             "--queue" => o.queue = parse_usize(flag, value()?)?,
             "--response-timeout" => o.response_timeout = parse_response_timeout(flag, value()?)?,
             "--prefill-share" => o.prefill_share = parse_prefill_share(flag, value()?)?,
-            "--prefill-step-cap" => o.prefill_step_cap = Some(parse_usize_positive(flag, value()?)?),
             "--thinking-budget" => o.thinking_budget = parse_usize(flag, value()?)?,
             "--loopcd" => o.loopcd_omega = parse_loopcd_omega(flag, value()?)?,
             "--record-dir" => o.record_dir = Some(std::path::PathBuf::from(value()?)),
             "--record-max-bytes" => o.record_max_bytes = parse_u64_positive(flag, value()?)?,
             "--spill-dir" => o.spill_dir = Some(std::path::PathBuf::from(value()?)),
             "--max-spill-bytes" => o.max_spill_bytes = parse_u64(flag, value()?)?,
-            "--max-retained-host-bytes" => o.max_retained_host_bytes = Some(parse_byte_size(flag, value()?)?),
-            "--card-lease-secs" => o.card_lease = parse_card_lease_secs(flag, value()?)?,
             "--isolate-cache" => o.isolate_cache = true,
             "--hide-cached-tokens" => o.hide_cached_tokens = true,
             "--exact" => explicit_exact = true,
@@ -622,7 +660,6 @@ fn parse_serve(
                 o.sparse_min_ctx = parse_sparse_min_ctx(flag, value()?)?;
                 sparse_min_ctx_set = true;
             }
-            "--file-reuse" => o.file_reuse = true,
             "--kv-stitch" => explicit_kv_stitch = Some(true),
             "--no-kv-stitch" => explicit_kv_stitch = Some(false),
             "--ikv-dir" => o.ikv_dir = Some(std::path::PathBuf::from(value()?)),
@@ -1137,23 +1174,8 @@ mod cli_tests {
         assert_eq!(serve_args(&["--record-max-bytes", "4096"]).unwrap().record_max_bytes, 4096);
         assert_eq!(serve_args(&[]).unwrap().spill_dir, None);
         assert_eq!(serve_args(&[]).unwrap().max_spill_bytes, spill::DEFAULT_MAX_SPILL_BYTES);
-        // --max-retained-host-bytes: default unset (v2.0.4's pool-derived cap), bytes or a GiB suffix, never 0.
         assert_eq!(serve_args(&[]).unwrap().max_retained_host_bytes, None);
-        assert_eq!(serve_args(&["--max-retained-host-bytes", "24GiB"]).unwrap().max_retained_host_bytes, Some(24 << 30));
-        assert_eq!(serve_args(&["--max-retained-host-bytes", "1048576"]).unwrap().max_retained_host_bytes, Some(1 << 20));
-        assert!(serve_args(&["--max-retained-host-bytes", "0"]).is_err());
-        assert!(serve_args(&["--max-retained-host-bytes", "24GB"]).is_err());
         assert_eq!(serve_args(&[]).unwrap().card_lease, std::time::Duration::ZERO);
-        assert_eq!(serve_args(&["--card-lease-secs", "0"]).unwrap().card_lease, std::time::Duration::ZERO);
-        assert_eq!(serve_args(&["--card-lease-secs", "30"]).unwrap().card_lease, std::time::Duration::from_secs(30));
-        assert_eq!(serve_args(&["--card-lease-secs", "3600"]).unwrap().card_lease, std::time::Duration::from_secs(3600));
-        assert!(serve_args(&["--card-lease-secs", "3601"]).is_err());
-        assert!(serve_args(&["--card-lease-secs", "-1"]).is_err());
-        assert!(serve_args(&["--card-lease-secs", "+30"]).is_err());
-        assert!(serve_args(&["--card-lease-secs", "1.5"]).is_err());
-        assert!(serve_args(&["--card-lease-secs", "abc"]).is_err());
-        assert!(serve_args(&["--card-lease-secs"]).is_err());
-        assert!(serve_args(&["--card-lease-secs", "--kv8"]).is_err());
         assert!(!serve_args(&[]).unwrap().kv8);
         assert!(serve_args(&[]).unwrap().kv4);
         assert!(serve_args(&["--kv8"]).unwrap().kv8);
@@ -1239,25 +1261,116 @@ mod cli_tests {
         assert_eq!(serve_args(&["--prefill-share"]).err().as_deref(), Some("missing value for --prefill-share"));
     }
 
+    fn unset() -> Result<String, std::env::VarError> {
+        Err(std::env::VarError::NotPresent)
+    }
+
+    fn set(value: &str) -> Result<String, std::env::VarError> {
+        Ok(value.into())
+    }
+
+    fn non_unicode() -> Result<String, std::env::VarError> {
+        Err(std::env::VarError::NotUnicode("\u{fffd}".into()))
+    }
+
     #[test]
-    fn prefill_step_cap_serve_flag_parsing() {
-        assert_eq!(serve_args(&[]).unwrap().prefill_step_cap, None);
-        assert_eq!(serve_args(&["--prefill-step-cap", "1024"]).unwrap().prefill_step_cap, Some(1024));
-        assert_eq!(serve_args(&["--prefill-step-cap", "1"]).unwrap().prefill_step_cap, Some(1));
-        assert_eq!(serve_args(&["--prefill-step-cap", "4096"]).unwrap().prefill_step_cap, Some(4096));
+    fn ink_prefill_step_cap_reader() {
+        assert_eq!(ink_prefill_step_cap(unset()), Ok(None));
+        assert_eq!(ink_prefill_step_cap(set("1024")), Ok(Some(1024)));
+        assert_eq!(ink_prefill_step_cap(set("1")), Ok(Some(1)));
+        assert_eq!(ink_prefill_step_cap(set("4096")), Ok(Some(4096)));
         assert_eq!(
-            serve_args(&["--prefill-step-cap", "0"]).err().as_deref(),
-            Some("--prefill-step-cap must be greater than 0"),
+            ink_prefill_step_cap(set("0")).err().as_deref(),
+            Some("INK_PREFILL_STEP_CAP must be greater than 0")
         );
-        for bad in ["-1", "abc", "1.5"] {
+        for bad in ["-1", "abc", "1.5", "", "--queue"] {
             assert_eq!(
-                serve_args(&["--prefill-step-cap", bad]).err().as_deref(),
-                Some("--prefill-step-cap requires a positive integer"),
-                "{bad}",
+                ink_prefill_step_cap(set(bad)).err().as_deref(),
+                Some("INK_PREFILL_STEP_CAP requires a positive integer"),
+                "{bad:?}",
             );
         }
-        for missing in [&["--prefill-step-cap"][..], &["--prefill-step-cap", ""], &["--prefill-step-cap", "--queue", "4"]] {
-            assert_eq!(serve_args(missing).err().as_deref(), Some("missing value for --prefill-step-cap"), "{missing:?}");
+        assert!(ink_prefill_step_cap(non_unicode()).is_err());
+    }
+
+    #[test]
+    fn ink_max_retained_host_bytes_reader() {
+        // default unset (v2.0.4's pool-derived cap), bytes or a GiB suffix, never 0
+        assert_eq!(ink_max_retained_host_bytes(unset()), Ok(None));
+        assert_eq!(ink_max_retained_host_bytes(set("28GiB")), Ok(Some(28 << 30)));
+        assert_eq!(ink_max_retained_host_bytes(set("24GiB")), Ok(Some(24 << 30)));
+        assert_eq!(ink_max_retained_host_bytes(set("1048576")), Ok(Some(1 << 20)));
+        for bad in ["0", "0GiB", "24GB", "", "abc", "-1"] {
+            assert!(ink_max_retained_host_bytes(set(bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            ink_max_retained_host_bytes(set("0")).err().as_deref(),
+            Some("INK_MAX_RETAINED_HOST_BYTES must be greater than 0")
+        );
+        assert!(ink_max_retained_host_bytes(non_unicode()).is_err());
+    }
+
+    #[test]
+    fn ink_card_lease_secs_reader() {
+        assert_eq!(ink_card_lease_secs(unset()), Ok(std::time::Duration::ZERO));
+        assert_eq!(ink_card_lease_secs(set("0")), Ok(std::time::Duration::ZERO));
+        assert_eq!(ink_card_lease_secs(set("30")), Ok(std::time::Duration::from_secs(30)));
+        assert_eq!(ink_card_lease_secs(set("3600")), Ok(std::time::Duration::from_secs(3600)));
+        for bad in ["3601", "-1", "+30", "1.5", "abc", "", "--kv8"] {
+            assert_eq!(
+                ink_card_lease_secs(set(bad)).err().as_deref(),
+                Some("INK_CARD_LEASE_SECS must be an integer between 0 and 3600 seconds"),
+                "{bad:?}",
+            );
+        }
+        assert!(ink_card_lease_secs(non_unicode()).is_err());
+    }
+
+    #[test]
+    fn ink_file_reuse_reader() {
+        assert_eq!(ink_file_reuse(unset()), Ok(false));
+        assert_eq!(ink_file_reuse(set("0")), Ok(false));
+        assert_eq!(ink_file_reuse(set("1")), Ok(true));
+        for bad in ["", "2", "true", "yes", " 1", "01"] {
+            assert_eq!(ink_file_reuse(set(bad)).err().as_deref(), Some("INK_FILE_REUSE must be 0 or 1"), "{bad:?}");
+        }
+        assert!(ink_file_reuse(non_unicode()).is_err());
+    }
+
+    #[test]
+    fn ink_switches_apply_to_serve_options_and_default_off() {
+        let mut o = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o, |_| unset()).unwrap();
+        assert_eq!(o.prefill_step_cap, None);
+        assert_eq!(o.max_retained_host_bytes, None);
+        assert_eq!(o.card_lease, std::time::Duration::ZERO);
+        assert!(!o.file_reuse);
+
+        let mut o = serve_args(&["--kv-stitch"]).unwrap();
+        apply_ink_switches(&mut o, |name| match name {
+            "INK_PREFILL_STEP_CAP" => set("1024"),
+            "INK_MAX_RETAINED_HOST_BYTES" => set("28GiB"),
+            "INK_CARD_LEASE_SECS" => set("30"),
+            "INK_FILE_REUSE" => set("1"),
+            _ => unset(),
+        })
+        .unwrap();
+        assert_eq!(o.prefill_step_cap, Some(1024));
+        assert_eq!(o.max_retained_host_bytes, Some(28 << 30));
+        assert_eq!(o.card_lease, std::time::Duration::from_secs(30));
+        assert!(o.file_reuse);
+
+        let mut o = serve_args(&[]).unwrap();
+        let err = apply_ink_switches(&mut o, |name| if name == "INK_CARD_LEASE_SECS" { set("3601") } else { unset() });
+        assert_eq!(err.err().as_deref(), Some("INK_CARD_LEASE_SECS must be an integer between 0 and 3600 seconds"));
+    }
+
+    #[test]
+    fn retired_experiment_flags_are_unknown_serve_options() {
+        for flag in ["--prefill-step-cap", "--max-retained-host-bytes", "--card-lease-secs", "--file-reuse"] {
+            let err = serve_args(&[flag, "1"]).err().unwrap();
+            assert!(err.starts_with(&format!("unknown serve option {flag}")), "{err}");
+            assert!(!SERVE_USAGE.contains(flag), "{flag} is still in serve --help");
         }
     }
 
@@ -1576,13 +1689,6 @@ mod cli_tests {
         assert!(cli(&["perfgate", "--max-lanes", "0"]).err().unwrap().contains("--max-lanes must be greater than 0"));
         assert!(cli(&["perfgate", "--max-lanes", "bad"]).err().unwrap().contains("--max-lanes requires a positive integer"));
         assert!(cli(&["perfgate", "--max-lanes"]).err().unwrap().contains("missing value for --max-lanes"));
-    }
-
-    #[test]
-    fn file_reuse_serve_flag_is_off_until_set() {
-        assert!(!serve_args(&[]).unwrap().file_reuse);
-        assert!(serve_args(&["--file-reuse"]).unwrap().file_reuse);
-        assert!(serve_args(&["--file-reuse", "--kv-stitch"]).unwrap().file_reuse);
     }
 
     #[test]
@@ -8502,8 +8608,10 @@ fn main() {
                 return;
             }
             let (chip, memory) = tuning::this_machine();
-            let options = parse_serve(args, tuning::select(&chip, memory).default_lanes, |name| std::env::var(name))
-                .unwrap_or_else(|e| cli_error(e));
+            let mut options =
+                parse_serve(args, tuning::select(&chip, memory).default_lanes, |name| std::env::var(name))
+                    .unwrap_or_else(|e| cli_error(e));
+            apply_ink_switches(&mut options, |name| std::env::var(name)).unwrap_or_else(|e| cli_error(e));
             serve::serve_with_mode(options, || enter_inky_mode_with(true));
             return;
         }

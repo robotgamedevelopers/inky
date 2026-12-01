@@ -1,5 +1,5 @@
 ---------------------------- MODULE CardStartLease ----------------------------
-\* TLA+ model of the soft card-turn start lease (`--card-lease-secs`, src/serve/block_cache.rs:
+\* TLA+ model of the soft card-turn start lease (`INK_CARD_LEASE_SECS`, src/serve/block_cache.rs:
 \* `leased_starts`, `select_eviction_victims`, `enforce_retained_host_budget`,
 \* `enforce_approx_scope_cap`, `evict_one_lru_start_inner`).
 \*

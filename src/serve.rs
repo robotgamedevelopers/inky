@@ -78,10 +78,11 @@ pub struct ServeOpts {
     pub spill_dir: Option<std::path::PathBuf>,
     /// disk budget in bytes for `--spill-dir` before LRU disk GC (`--max-spill-bytes`)
     pub max_spill_bytes: u64,
-    /// host-RAM cap on retained start points' `cs` + token copies (`--max-retained-host-bytes`); `None` keeps the
-    /// pool-derived default. Never carved out of the GPU KV pool.
+    /// host-RAM cap on retained start points' `cs` + token copies (`INK_MAX_RETAINED_HOST_BYTES`, internal experiment
+    /// switch); `None` keeps the pool-derived default. Never carved out of the GPU KV pool.
     pub max_retained_host_bytes: Option<u64>,
-    /// soft lease protecting each card's latest turn starts from LRU eviction (`--card-lease-secs`; `Duration::ZERO` = off)
+    /// soft lease protecting each card's latest turn starts from LRU eviction (`INK_CARD_LEASE_SECS`, internal
+    /// experiment switch; `Duration::ZERO` = off)
     pub card_lease: Duration,
     /// isolate every request in its own fresh cache namespace (`--isolate-cache`)
     pub isolate_cache: bool,
@@ -115,9 +116,11 @@ pub struct ServeOpts {
     pub ikv_hmac_key: Option<crate::ikv::IkvHmacKey>,
     /// percent of charged step time (each step capped at 4 s) prefill gets while decoders also wait (`--prefill-share`, default 0.6; 0 = W-tick policy only)
     pub prefill_share: u32,
-    /// most tokens in one prefill step while a decoder is also waiting (`--prefill-step-cap`; None = today's chunk)
+    /// most tokens in one prefill step while a decoder is also waiting (`INK_PREFILL_STEP_CAP`, internal experiment
+    /// switch; None = today's chunk)
     pub prefill_step_cap: Option<usize>,
-    /// same card's identical cartridge read binds that conversation's warm checkpoint (`--file-reuse`; default off)
+    /// same card's identical cartridge read binds that conversation's warm checkpoint (`INK_FILE_REUSE=1`, internal
+    /// experiment switch; default off)
     pub file_reuse: bool,
     /// most time one response may take, from its request being read to its last byte, queue wait included (`--response-timeout`, default 3600 s)
     pub response_timeout: Duration,
@@ -6603,7 +6606,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     let non_kv_serve_bytes = eng.serve_non_kv_bytes(effective_lanes);
     let after_non_kv_budget = budget.available_kv_budget_bytes.saturating_sub(non_kv_serve_bytes);
     // The GPU KV pool always keeps its v2.0.4 size (the pool-derived host reserve is still carved out). An explicit
-    // `--max-retained-host-bytes` sets only the host-RAM cap on saved `cs` + token copies, which are plain system
+    // `INK_MAX_RETAINED_HOST_BYTES` sets only the host-RAM cap on saved `cs` + token copies, which are plain system
     // memory outside Metal's working set; it never grows or shrinks the GPU pool.
     let default_host_budget_bytes = ServeBlockCache::recommended_host_budget_bytes(after_non_kv_budget);
     let retained_host_budget_bytes = o.max_retained_host_bytes.unwrap_or(default_host_budget_bytes);
@@ -6787,12 +6790,12 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         let card_lease_note = if o.card_lease.is_zero() {
             String::new()
         } else {
-            format!(", card lease {} s (--card-lease-secs)", o.card_lease.as_secs())
+            format!(", card lease {} s (INK_CARD_LEASE_SECS)", o.card_lease.as_secs())
         };
         eprintln!(
             "[serve] saved-work host budget {:.2} GiB ({}), approximate reuse {}{}",
             gib(retained_host_budget_bytes),
-            if o.max_retained_host_bytes.is_some() { "--max-retained-host-bytes" } else { "default" },
+            if o.max_retained_host_bytes.is_some() { "INK_MAX_RETAINED_HOST_BYTES" } else { "default" },
             if cache.approx_retain_enabled() { "on (X-Inky-Card-Id)" } else { "off" },
             card_lease_note
         );
@@ -6822,10 +6825,10 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         spawn_accept_loop(l, bound_non_loopback, cx.clone(), conn_cfg);
     }
     if let Some(cap) = o.prefill_step_cap {
-        eprintln!("[serve] contended prefill step capped at {cap} tokens (--prefill-step-cap)");
+        eprintln!("[serve] contended prefill step capped at {cap} tokens (INK_PREFILL_STEP_CAP)");
     }
     if o.file_reuse {
-        eprintln!("[serve] identical file repeats of the same card stay on the warm path (--file-reuse)");
+        eprintln!("[serve] identical file repeats of the same card stay on the warm path (INK_FILE_REUSE)");
     }
     scheduler(
         &eng,
