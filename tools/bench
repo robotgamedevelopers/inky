@@ -19,7 +19,7 @@ import urllib.request
 from benchlib.results import (comparisons, health_metrics, idle_interval, measurement_for,
                                 publish_metrics, replay_row, run_measured_legs, stage_inputs, sweep_result)
 from benchlib.soak import STILL_RUNNING, ServerExited, recovering_soak, stop_processes
-from benchlib.wrapper import serve_argv
+from benchlib.wrapper import live_serve_argv, service_gaps
 
 TOOLS = Path(__file__).resolve().parent
 PROFILE = TOOLS / "benchlib/fleet.json"
@@ -186,7 +186,7 @@ def summed_errors(directory, width):
     return total
 
 
-def run_soak(args, profile, replay, directory, binary, width, wrapper_text, url, bind):
+def run_soak(args, profile, replay, directory, binary, width, url, bind, records):
     """One wall-clock deadline. A serve exit restarts until the cap; partial events stay."""
     env = cleared_env()
     telemetry = {"observed_s": 0.0, "estimated_idle_lane_s": 0.0}
@@ -199,7 +199,7 @@ def run_soak(args, profile, replay, directory, binary, width, wrapper_text, url,
     outcome = None
 
     def launch_server():
-        argv = serve_argv(binary, args.model, bind, width, wrapper_text)
+        argv = live_serve_argv(binary, args.model, bind, width, profile["live_service"], records)
         proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env=env)
         TRACKED.append(proc)
         return proc
@@ -264,14 +264,15 @@ def run_leg(args, profile, replay, directory, binary, width):
     directory.mkdir()
     bind = f"127.0.0.1:{profile['bench_port']}"
     url = "http://" + bind
-    wrapper_text = WRAPPER.read_text()
+    records = directory / "records"
+    records.mkdir(mode=0o700)
     if args.mode == "soak":
-        return run_soak(args, profile, replay, directory, binary, width, wrapper_text, url, bind)
+        return run_soak(args, profile, replay, directory, binary, width, url, bind, records)
     env = cleared_env()
     requested = profile["max_spans"] if width == "max" else width
     measurement = measurement_for(profile)
     with (directory / "server.log").open("w") as log:
-        argv = serve_argv(binary, args.model, bind, requested, wrapper_text)
+        argv = live_serve_argv(binary, args.model, bind, requested, profile["live_service"], records)
         with running(argv, stdout=log, stderr=subprocess.STDOUT, env=env) as server:
             initial = wait_ready(server, url)
             (directory / "health-start.json").write_text(json.dumps(initial, indent=2))
@@ -339,7 +340,8 @@ def main():
     manifest = dict(
         mode=args.mode, hours=args.hours, binaries=binaries, widths=widths, repeats=args.repeats,
         model=str(args.model), fleet_input=str(args.input), fixture_sha256=fixture_digest,
-        profile_sha256=digest(PROFILE), measurement=measurement, inputs=staged)
+        profile_sha256=digest(PROFILE), measurement=measurement, inputs=staged,
+        wrapper_disagreement=service_gaps(WRAPPER.read_text(), profile["live_service"]))
     (args.out / "run.json").write_text(json.dumps(manifest, indent=2))
     items = []
     leg_number = 0

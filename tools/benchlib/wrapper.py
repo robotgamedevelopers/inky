@@ -33,21 +33,34 @@ def wrapper_defaults(text):
     }
 
 
-def serve_argv(binary, model, bind, lanes, text):
-    """Serve argv derived from the wrapper. No LoopCD, spill directory, or record directory."""
-    defaults = wrapper_defaults(text)
-    if defaults["loopcd"]:
-        raise ValueError("wrapper now passes --loopcd; derive that value before launching")
-    if defaults["spill"]:
-        raise ValueError("wrapper now passes --spill-dir; derive that value before launching")
-    argv = [str(binary), "serve", "-m", str(model), "-c", defaults["ctx"], "-n", defaults["tokens"],
-            "--lanes", str(lanes), "--queue", defaults["queue"], "--effort", defaults["effort"],
-            "--bind", str(bind)]
-    if defaults["kv4"]:
-        argv.append("--kv4")
-    if defaults["sparse_topk"] not in ("0", "off"):
-        argv += ["--sparse-topk", defaults["sparse_topk"], "--sparse-anchors", defaults["anchors"],
-                 "--sparse-min-ctx", defaults["min_ctx"]]
-    if defaults["stitch"]:
-        argv.append("--kv-stitch")
+def live_serve_argv(binary, model, bind, lanes, live, record_dir):
+    """Argv for the running v0.2.3 service. The fleet wrapper is a different command."""
+    for key in ("queue", "loopcd", "effort", "ctx", "tokens"):
+        if key not in live or str(live[key]).strip() == "":
+            raise ValueError(f"live service profile is missing {key}")
+    if live.get("spill"):
+        raise ValueError("live service does not use a spill directory")
+    argv = [str(binary), "serve", "-m", str(model), "-c", str(live["ctx"]), "-n", str(live["tokens"]),
+            "--lanes", str(lanes), "--queue", str(live["queue"]), "--loopcd", str(live["loopcd"]),
+            "--effort", str(live["effort"]), "--bind", str(bind)]
+    if live.get("record"):
+        if not record_dir:
+            raise ValueError("live service records cards; a record directory is required")
+        argv += ["--record-dir", str(record_dir)]
     return argv
+
+
+def service_gaps(wrapper_text, live):
+    """Name where the fleet wrapper disagrees with the running service."""
+    defaults = wrapper_defaults(wrapper_text)
+    gaps = []
+    if defaults["queue"] != str(live["queue"]):
+        gaps.append(f"queue: wrapper {defaults['queue']}, live service {live['queue']}")
+    live_loop = str(live.get("loopcd", "0"))
+    if live_loop not in ("0", "0.0", "") and not defaults["loopcd"]:
+        gaps.append(f"loopcd: wrapper omits it, live service {live_loop}")
+    if defaults["loopcd"] and live_loop in ("0", "0.0", ""):
+        gaps.append("loopcd: wrapper passes it, live service does not")
+    if live.get("record") and not defaults.get("record"):
+        gaps.append("record-dir: live service always records, wrapper records only when asked")
+    return gaps

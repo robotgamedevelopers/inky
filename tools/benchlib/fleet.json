@@ -11,5 +11,14 @@
     "--measure-headroom"
   ],
   "busy_window_s": 120,
-  "plateau_margin": 0.05
+  "plateau_margin": 0.05,
+  "live_service": {
+    "version": "v0.2.3",
+    "queue": "64",
+    "loopcd": "0.3",
+    "effort": "low",
+    "ctx": "131072",
+    "tokens": "16384",
+    "record": true
+  }
 }
