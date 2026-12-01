@@ -2100,14 +2100,13 @@ where
 }
 
 /// Write the verify window-ring + post-verify prune/sync trace (`specs/VerifyWindowRingTraceData.tla`)
-/// checked by `VerifyWindowRingTrace.tla`, routed through [`finalize_verify_blocks_to_slices_at`].
+/// checked by `VerifyWindowRingTrace.tla` at production `BLOCK = 64`, `WINDOW = 1024`, routed directly
+/// through [`finalize_verify_blocks_to_slices_at`] (compiled in both normal builds and `--cfg standalone_blocks`).
 pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
-    const B: usize = 2;
-    const W: usize = 4; // 2 blocks, EXT - 1 = 3
-    const MAX_POS: usize = 12; // 6 blocks > 4 Window ring slots (wraps and recycles slots!)
-    const N_BLK: u32 = (MAX_POS / B) as u32;
-    const WIN_CAP: u32 = 4;
-    const FULL_CAP: u32 = 8;
+    const MAX_POS: usize = 1280; // 20 blocks > 18 Window ring slots (wraps and recycles slots!)
+    const N_BLK: u32 = (MAX_POS / BLOCK) as u32;
+    const WIN_CAP: u32 = 18;
+    const FULL_CAP: u32 = 24;
 
     let fmt_seq = |xs: &[u32]| -> String {
         let inner: Vec<String> = xs.iter().map(u32::to_string).collect();
@@ -2129,26 +2128,27 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
      -> String {
         let mut w_tbl = Vec::with_capacity(N_BLK as usize);
         let mut w_gpu = Vec::with_capacity(N_BLK as usize);
+        let win_stride = pools.window.stride_bytes();
         for b in 0..N_BLK {
-            let s = tbl
-                .get(BlockKind::Window, BlockIndex::new(b))
-                .unwrap()
-                .map_or(0, |e| e.slot().get());
-            w_tbl.push(s);
-            let gs = if win_gpu[b as usize] == CLEARED_GPU_TABLE_ENTRY {
-                0
+            let entry = tbl.get(BlockKind::Window, BlockIndex::new(b)).unwrap();
+            w_tbl.push(entry.map_or(0, |e| e.slot().get()));
+            let gw = win_gpu[b as usize];
+            if gw == CLEARED_GPU_TABLE_ENTRY {
+                w_gpu.push(0);
             } else {
-                ((win_gpu[b as usize] / pools.window.stride) as u32) + 1
-            };
-            w_gpu.push(gs);
+                let (slab, off) = decode_gpu_table_entry(gw);
+                assert_eq!(slab, 0);
+                assert_eq!(off % win_stride, 0);
+                w_gpu.push((off / win_stride) as u32 + 1);
+            }
         }
         let mut used = Vec::with_capacity(WIN_CAP as usize);
-        for s in 1..=WIN_CAP {
-            let rec = pools.window.record(Slot::new(s).unwrap()).unwrap();
+        for s_idx in 1..=WIN_CAP {
+            let rec = pools.window.record(Slot::new(s_idx).unwrap()).unwrap();
             used.push(rec.refs() > 0);
         }
         format!(
-            r#"    [op |-> "{op}", phase |-> "{phase}", pos |-> {pos}, verifyK |-> {vk}, nKeep |-> {n_keep}, spanT |-> {span_t}, winTbl |-> {}, winGpu |-> {}, poolUsed |-> {}]"#,
+            "    [op |-> {op:?}, phase |-> {phase:?}, pos |-> {pos}, verifyK |-> {vk}, nKeep |-> {n_keep}, spanT |-> {span_t}, winTbl |-> {}, winGpu |-> {}, poolUsed |-> {}]",
             fmt_seq(&w_tbl),
             fmt_seq(&w_gpu),
             fmt_bools(&used),
@@ -2160,24 +2160,62 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
         Span(usize),
         Verify { k: usize, n_keep: usize },
     }
-    let scenarios: &[&[Act]] = &[
-        &[Act::Span(3), Act::Span(1), Act::Verify { k: 2, n_keep: 1 }, Act::Span(1), Act::Verify { k: 2, n_keep: 1 }, Act::Span(3)],
-        &[Act::Span(3), Act::Verify { k: 2, n_keep: 2 }, Act::Verify { k: 2, n_keep: 2 }, Act::Verify { k: 2, n_keep: 0 }, Act::Span(1)],
-        &[Act::Span(2), Act::Verify { k: 2, n_keep: 3 }, Act::Span(1), Act::Verify { k: 2, n_keep: 3 }, Act::Span(1)],
-        &[Act::Span(3), Act::Span(2), Act::Verify { k: 2, n_keep: 0 }, Act::Verify { k: 2, n_keep: 2 }, Act::Verify { k: 2, n_keep: 2 }, Act::Span(1)],
-    ];
+
+    let mut s0 = vec![Act::Span(64); 16];
+    s0.extend([
+        Act::Span(62), // -> 1086
+        Act::Verify { k: 3, n_keep: 1 }, // -> 1087 (retires Window block 0!)
+        Act::Span(63),
+        Act::Verify { k: 3, n_keep: 1 },
+        Act::Span(63),
+        Act::Verify { k: 3, n_keep: 1 },
+        Act::Span(1),
+    ]);
+
+    let mut s1 = vec![Act::Span(64); 16];
+    s1.extend([
+        Act::Span(61),
+        Act::Verify { k: 3, n_keep: 0 },
+        Act::Verify { k: 3, n_keep: 2 },
+        Act::Span(61),
+        Act::Verify { k: 2, n_keep: 3 },
+        Act::Span(60),
+        Act::Verify { k: 3, n_keep: 4 },
+        Act::Span(1),
+    ]);
+
+    let mut s2 = vec![Act::Span(64); 16];
+    s2.extend([
+        Act::Span(62),
+        Act::Verify { k: 3, n_keep: 3 },
+        Act::Span(61),
+        Act::Verify { k: 3, n_keep: 3 },
+        Act::Span(1),
+    ]);
+
+    let mut s3 = vec![Act::Span(64); 16];
+    s3.extend([
+        Act::Span(63),
+        Act::Verify { k: 3, n_keep: 0 },
+        Act::Span(63),
+        Act::Verify { k: 3, n_keep: 1 },
+        Act::Span(60),
+        Act::Verify { k: 3, n_keep: 4 },
+        Act::Span(1),
+    ]);
+
+    let scenarios: &[&[Act]] = &[&s0, &s1, &s2, &s3];
 
     let mut out = String::from(
         "----------------------- MODULE VerifyWindowRingTraceData ---------------------\n\
-         \\* Generated by `inky verify-window-trace` from `src/blocks.rs` (`BlockPools`,\n\
-         \\* `BlockTable`, `first_live_window_block_at`, `validate_span_blocks_at`,\n\
-         \\* `validate_committed_blocks_at`, and `sync_dirty_to_slice`).\n\
+         \\* Generated by `inky verify-window-trace` from `blocks::finalize_verify_blocks_at`\n\
+         \\* (`src/blocks.rs`) at production `BLOCK = 64`, `WINDOW = 1024`.\n\
          \\* Do not edit this file by hand.\n\
          EXTENDS Integers, Sequences\n\n\
          VerifyWindowTraces == <<\n",
     );
 
-    for (si, acts) in scenarios.iter().enumerate() {
+    for (si, &acts) in scenarios.iter().enumerate() {
         let mut pools = BlockPools::records_only_with_capacities(
             FULL_CAP as usize,
             WIN_CAP as usize,
@@ -2191,11 +2229,11 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
         let mut rows = Vec::new();
         rows.push(snap_state("init", "ready", pos, 0, 0, 0, &tbl, &pools, &win_gpu));
 
-        for &act in *acts {
+        for &act in acts {
             match act {
                 Act::Span(t) => {
-                    let lo_w = first_live_window_block_at(pos, W, B);
-                    let hi = (pos + t - 1) / B;
+                    let lo_w = first_live_window_block_at(pos, WINDOW, BLOCK);
+                    let hi = (pos + t - 1) / BLOCK;
                     for b in 0..=hi {
                         let bi = BlockIndex::new(b as u32);
                         if tbl.get(BlockKind::Full, bi).unwrap().is_none() {
@@ -2212,7 +2250,7 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
                             tbl.fill(&mut pools.window, bi, s, g).unwrap();
                         }
                     }
-                    validate_span_blocks_at(&tbl, &pools, pos, t, W, B).unwrap();
+                    validate_span_blocks_at(&tbl, &pools, pos, t, WINDOW, BLOCK).unwrap();
                     if tbl.dirty_range(BlockKind::Full).is_some() {
                         tbl.sync_dirty_to_slice(BlockKind::Full, &pools.full, &mut full_gpu).unwrap();
                     }
@@ -2220,7 +2258,17 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
                         tbl.sync_dirty_to_slice(BlockKind::Window, &pools.window, &mut win_gpu).unwrap();
                     }
                     let end = pos + t;
-                    for b in first_live_window_block_at(pos, W, B)..first_live_window_block_at(end, W, B) {
+                    for b in (pos / BLOCK)..=((end - 1) / BLOCK) {
+                        let bi = BlockIndex::new(b as u32);
+                        let blen = (end - b * BLOCK).min(BLOCK) as u32;
+                        for kind in [BlockKind::Full, BlockKind::Window] {
+                            let e = tbl.get(kind, bi).unwrap().unwrap();
+                            pools.of_mut(kind).record_mut(e.slot()).unwrap().set_length(blen).unwrap();
+                        }
+                    }
+                    for b in first_live_window_block_at(pos, WINDOW, BLOCK)
+                        ..first_live_window_block_at(end, WINDOW, BLOCK)
+                    {
                         let bi = BlockIndex::new(b as u32);
                         if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
                             tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
@@ -2231,8 +2279,8 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
                 }
                 Act::Verify { k, n_keep } => {
                     let t = 1 + k;
-                    let lo_w = first_live_window_block_at(pos, W, B);
-                    let hi = (pos + t - 1) / B;
+                    let lo_w = first_live_window_block_at(pos, WINDOW, BLOCK);
+                    let hi = (pos + t - 1) / BLOCK;
                     let mut draft_alloc: Vec<(BlockKind, BlockIndex)> = Vec::new();
                     for b in 0..=hi {
                         let bi = BlockIndex::new(b as u32);
@@ -2252,7 +2300,7 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
                             draft_alloc.push((BlockKind::Window, bi));
                         }
                     }
-                    validate_span_blocks_at(&tbl, &pools, pos, t, W, B).unwrap();
+                    validate_span_blocks_at(&tbl, &pools, pos, t, WINDOW, BLOCK).unwrap();
                     if tbl.dirty_range(BlockKind::Full).is_some() {
                         tbl.sync_dirty_to_slice(BlockKind::Full, &pools.full, &mut full_gpu).unwrap();
                     }
@@ -2270,8 +2318,8 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
                         &draft_alloc,
                         pos,
                         committed_len,
-                        W,
-                        B,
+                        WINDOW,
+                        BLOCK,
                         &mut full_gpu,
                         &mut win_gpu,
                         |pools_ref, tbl_ref, pruned_pos| {
@@ -2296,20 +2344,13 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
             }
         }
         if si > 0 {
-            out.push_str(",
-");
+            out.push_str(",\n");
         }
-        out.push_str("  <<
-");
-        out.push_str(&rows.join(",
-"));
-        out.push_str("
-  >>");
+        out.push_str("  <<\n");
+        out.push_str(&rows.join(",\n"));
+        out.push_str("\n  >>");
     }
-    out.push_str("
->>
-=============================================================================
-");
+    out.push_str("\n>>\n=============================================================================\n");
     std::fs::write(path, out)
 }
 

@@ -578,14 +578,14 @@ fn retire_session_pooled_window(
     ckpt_pin_end: Option<usize>,
     end_pos: usize,
 ) {
-    use crate::blocks::{BlockIndex, BlockKind, BLOCK, WINDOW};
+    use crate::blocks::{first_live_window_block_at, BlockIndex, BlockKind, BLOCK, WINDOW};
     if end_pos == 0 {
         return;
     }
-    let min_win_blk = end_pos.saturating_sub(WINDOW) / BLOCK;
+    let min_win_blk = first_live_window_block_at(end_pos, WINDOW, BLOCK);
     let pin_range = ckpt_pin_end
         .filter(|&p| p > 0)
-        .map(|p| (p.saturating_sub(WINDOW) / BLOCK, (p - 1) / BLOCK));
+        .map(|p| (first_live_window_block_at(p, WINDOW, BLOCK), (p - 1) / BLOCK));
     let stop_blk = match pin_range {
         Some((pin_lo, _)) => min_win_blk.min(pin_lo),
         None => min_win_blk,
