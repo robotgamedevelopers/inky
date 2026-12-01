@@ -341,19 +341,31 @@ struct NearTieMismatchDiag {
     cand_top2: usize,
     ref_top1: usize,
     ref_top2: usize,
+    cand_top1_softcap: f32,
+    ref_top1_softcap: f32,
+    ref_top2_softcap: f32,
     cand_top1_raw: f32,
     ref_top1_raw: f32,
     ref_top2_raw: f32,
     ref_raw_gap: f32,
     ref_softcap_gap: f32,
     cand_raw_gap: f32,
+    cand_softcap_gap: f32,
     kl: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Top2Logits {
-    top1: (usize, f32),
-    top2: (usize, f32),
+struct RankedLogit {
+    token: usize,
+    raw: f32,
+    softcap: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TopSoftcapLogits {
+    top1: RankedLogit,
+    top2: RankedLogit,
+    top3_softcap: Option<f32>,
 }
 
 #[derive(Debug)]
@@ -365,30 +377,53 @@ struct PagedDecodeSummary {
     near_ties: Vec<NearTieMismatchDiag>,
 }
 
-fn top2_tokens(row: &[f32]) -> Result<Top2Logits, String> {
+/// Ranks vocabulary tokens strictly by post-softcap `f32` value (`softcap_logit(val, softcap)`),
+/// breaking exact `f32` ties by smaller token index (`idx`), identical to `kl_and_argmax`.
+fn top_softcap_tokens(row: &[f32], softcap: f32) -> Result<TopSoftcapLogits, String> {
+    if !softcap.is_finite() {
+        return Err(format!("non-finite softcap {softcap}"));
+    }
     if row.len() < 2 {
         return Err(format!("expected >= 2 vocabulary logits, got {}", row.len()));
     }
-    let mut first: Option<(usize, f32)> = None;
-    let mut second: Option<(usize, f32)> = None;
-    for (idx, &val) in row.iter().enumerate() {
-        if !val.is_finite() {
-            return Err(format!("non-finite logit {val} at token {idx}"));
+    let mut first: Option<RankedLogit> = None;
+    let mut second: Option<RankedLogit> = None;
+    let mut third_softcap: Option<f32> = None;
+    for (idx, &raw) in row.iter().enumerate() {
+        if !raw.is_finite() {
+            return Err(format!("non-finite logit {raw} at token {idx}"));
         }
+        let sc = softcap_logit(raw, softcap);
+        if !sc.is_finite() {
+            return Err(format!("non-finite softcapped logit {sc} at token {idx}"));
+        }
+        let entry = RankedLogit { token: idx, raw, softcap: sc };
         match first {
-            None => first = Some((idx, val)),
-            Some((_, fval)) if val > fval => {
+            None => first = Some(entry),
+            Some(f) if sc > f.softcap => {
+                third_softcap = second.map(|s| s.softcap);
                 second = first;
-                first = Some((idx, val));
+                first = Some(entry);
             }
-            _ => {
-                if second.is_none_or(|(_, sval)| val > sval) {
-                    second = Some((idx, val));
+            _ => match second {
+                None => second = Some(entry),
+                Some(s) if sc > s.softcap => {
+                    third_softcap = Some(s.softcap);
+                    second = Some(entry);
                 }
-            }
+                _ => {
+                    if third_softcap.is_none_or(|t| sc > t) {
+                        third_softcap = Some(sc);
+                    }
+                }
+            },
         }
     }
-    Ok(Top2Logits { top1: first.unwrap(), top2: second.unwrap() })
+    Ok(TopSoftcapLogits {
+        top1: first.unwrap(),
+        top2: second.unwrap(),
+        top3_softcap: third_softcap,
+    })
 }
 
 fn check_kv4_paged_decode_parity<'a>(
@@ -404,30 +439,50 @@ fn check_kv4_paged_decode_parity<'a>(
         if cand_row.len() != ref_row.len() {
             return Err(format!("{lane} step={step}: logit len mismatch {} vs {}", cand_row.len(), ref_row.len()));
         }
-        let Top2Logits { top1: (cand_top1, cand_top1_raw), top2: (cand_top2, cand_top2_raw) } = top2_tokens(cand_row)?;
-        let Top2Logits { top1: (ref_top1, ref_top1_raw), top2: (ref_top2, ref_top2_raw) } = top2_tokens(ref_row)?;
+        let cand = top_softcap_tokens(cand_row, softcap)?;
+        let rref = top_softcap_tokens(ref_row, softcap)?;
         let (ac, ar, kl) = kl_and_argmax(cand_row, ref_row, softcap);
+        assert_eq!(
+            (cand.top1.token, rref.top1.token),
+            (ac, ar),
+            "{lane} step={step}: softcap ranking top-1 diverged from kl_and_argmax"
+        );
+        let cand_top1 = cand.top1.token;
+        let cand_top2 = cand.top2.token;
+        let ref_top1 = rref.top1.token;
+        let ref_top2 = rref.top2.token;
         total += 1;
         kl_sum += kl;
         kl_worst = kl_worst.max(kl);
-        if ac == ar && cand_top1 == ref_top1 {
+        if cand_top1 == ref_top1 {
             matched += 1;
             continue;
         }
-        let ref_raw_gap = ref_top1_raw - ref_top2_raw;
-        let ref_softcap_gap = softcap_logit(ref_top1_raw, softcap) - softcap_logit(ref_top2_raw, softcap);
-        let cand_raw_gap = cand_top1_raw - cand_top2_raw;
+        let ref_softcap_gap = rref.top1.softcap - rref.top2.softcap;
+        let cand_softcap_gap = cand.top1.softcap - cand.top2.softcap;
+        let ref_raw_gap = rref.top1.raw - rref.top2.raw;
+        let cand_raw_gap = cand.top1.raw - cand.top2.raw;
         if cand_top1 != ref_top2 {
             return Err(format!(
-                "{lane} step={step}: KV4 top-1 token {cand_top1} is not FP16 runner-up top-2 token {ref_top2} (fp16_top1={ref_top1}, fp16_raw_gap={ref_raw_gap:.5})"
+                "{lane} step={step}: KV4 top-1 token {cand_top1} is not FP16 runner-up top-2 token {ref_top2} (fp16_top1={ref_top1}, fp16_softcap_gap={ref_softcap_gap:.5})"
             ));
         }
         if ref_top1 != cand_top2 {
             return Err(format!(
-                "{lane} step={step}: FP16 top-1 token {ref_top1} is not KV4 runner-up top-2 token {cand_top2} (kv4_top1={cand_top1}, fp16_raw_gap={ref_raw_gap:.5})"
+                "{lane} step={step}: FP16 top-1 token {ref_top1} is not KV4 runner-up top-2 token {cand_top2} (kv4_top1={cand_top1}, fp16_softcap_gap={ref_softcap_gap:.5})"
             ));
         }
-        if ref_raw_gap > KV4_NEAR_TIE_MAX_RAW_REF_GAP {
+        if ref_softcap_gap <= 0.0 || rref.top3_softcap.is_some_and(|t3| t3 >= rref.top2.softcap) {
+            return Err(format!(
+                "{lane} step={step}: FP16 top-2 tokens ({ref_top1}, {ref_top2}) have a post-softcap tie (fp16_softcap_gap={ref_softcap_gap:.5})"
+            ));
+        }
+        if cand_softcap_gap <= 0.0 || cand.top3_softcap.is_some_and(|t3| t3 >= cand.top2.softcap) {
+            return Err(format!(
+                "{lane} step={step}: KV4 top-2 tokens ({cand_top1}, {cand_top2}) have a post-softcap tie (kv4_softcap_gap={cand_softcap_gap:.5})"
+            ));
+        }
+        if ref_raw_gap <= 0.0 || ref_raw_gap > KV4_NEAR_TIE_MAX_RAW_REF_GAP {
             return Err(format!(
                 "{lane} step={step}: FP16 raw top1-top2 margin {ref_raw_gap:.5} exceeds near-tie cap {KV4_NEAR_TIE_MAX_RAW_REF_GAP}"
             ));
@@ -444,12 +499,16 @@ fn check_kv4_paged_decode_parity<'a>(
             cand_top2,
             ref_top1,
             ref_top2,
-            cand_top1_raw,
-            ref_top1_raw,
-            ref_top2_raw,
+            cand_top1_softcap: cand.top1.softcap,
+            ref_top1_softcap: rref.top1.softcap,
+            ref_top2_softcap: rref.top2.softcap,
+            cand_top1_raw: cand.top1.raw,
+            ref_top1_raw: rref.top1.raw,
+            ref_top2_raw: rref.top2.raw,
             ref_raw_gap,
             ref_softcap_gap,
             cand_raw_gap,
+            cand_softcap_gap,
             kl,
         });
     }
@@ -503,6 +562,11 @@ fn kv4_near_tie_mismatch_reversed_witnesses() {
     cands[10][0] = 46.05;
     let s2 = run(&cands, &refs, 30.0).expect("2 valid step-2 near-tie swaps must pass");
     assert_eq!((s2.matched, s2.total, s2.near_ties.len()), (14, 16, 2));
+    for d in &s2.near_ties {
+        let (ac, ar, _) = kl_and_argmax(&cands[d.step], &refs[d.step], 30.0);
+        assert_eq!((d.cand_top1, d.cand_top2, d.ref_top1, d.ref_top2), (1, 0, 0, 1));
+        assert_eq!((d.cand_top1, d.ref_top1), (ac, ar));
+    }
 
     // Wide reference margin (raw gap 0.50 > 0.35) on even a SINGLE runner-up swap must fail.
     let mut wide_refs = (0..16).map(|_| base_row()).collect::<Vec<_>>();
@@ -551,6 +615,70 @@ fn kv4_near_tie_mismatch_reversed_witnesses() {
     cands[5][0] = 46.12;
     let err_three = run(&cands, &refs, 30.0).expect_err("3 near-tie mismatches must fail");
     assert!(err_three.contains("exceed cap"), "unexpected error: {err_three}");
+}
+
+#[test]
+fn kv4_softcap_three_way_rounding_tie_rejected() {
+    // Witness from PR #172 review: at softcap = 30.0, raw top-2 pairs are [2, 1] for `ref_row`
+    // and [1, 2] for `cand_row`, while all three `cand_row` values round to the exact same
+    // post-softcap f32 (`27.6500568`). Post-softcap argmax selects token 0 (third in `ref_row`),
+    // with KL ~ 7.55e-7; unified post-softcap ranking must reject it instead of admitting a
+    // raw-ranking [1, 2] <-> [2, 1] runner-up swap.
+    let ref_row = [48.0_f32, 48.01, 48.02];
+    // Exact IEEE-754 f32 witnesses (`48.0 + {1, 3, 2} ULPs`: 48.000003814697266, 48.0000114440918, 48.00000762939453).
+    let cand_row = [48.000_004_f32, 48.000_01, 48.000_008];
+    assert_eq!(cand_row.map(f32::to_bits), [0x4240_0001, 0x4240_0003, 0x4240_0002]);
+    assert!(ref_row[2] > ref_row[1] && ref_row[1] > ref_row[0]);
+    assert!(cand_row[1] > cand_row[2] && cand_row[2] > cand_row[0]);
+    let cand_sc0 = softcap_logit(cand_row[0], 30.0);
+    assert_eq!(cand_sc0.to_bits(), softcap_logit(cand_row[1], 30.0).to_bits());
+    assert_eq!(cand_sc0.to_bits(), softcap_logit(cand_row[2], 30.0).to_bits());
+    assert!(softcap_logit(ref_row[2], 30.0) > softcap_logit(ref_row[1], 30.0));
+    assert!(softcap_logit(ref_row[1], 30.0) > softcap_logit(ref_row[0], 30.0));
+
+    let (ac, ar, kl) = kl_and_argmax(&cand_row, &ref_row, 30.0);
+    assert_eq!((ac, ar), (0, 2));
+    assert!(kl < 1e-5, "expected tiny KL (~7.55e-7), got {kl}");
+
+    let err = check_kv4_paged_decode_parity(
+        [("lane", 0, cand_row.as_slice(), ref_row.as_slice())],
+        30.0,
+    )
+    .expect_err("three-way softcap rounding tie selecting FP16 rank-3 token 0 must fail");
+    assert!(
+        err.contains("KV4 top-1 token 0 is not FP16 runner-up top-2 token 1"),
+        "unexpected error: {err}"
+    );
+
+    // Also verify within a 16-step sequence (matching the M5 decode gate length).
+    let mut seq_refs = vec![[48.0_f32, 44.0, 40.0]; 16];
+    let mut seq_cands = seq_refs.clone();
+    seq_refs[2] = ref_row;
+    seq_cands[2] = cand_row;
+    let err_seq = check_kv4_paged_decode_parity(
+        seq_cands
+            .iter()
+            .zip(seq_refs.iter())
+            .enumerate()
+            .map(|(s, (c, r))| ("lane", s, c.as_slice(), r.as_slice())),
+        30.0,
+    )
+    .expect_err("16-step sequence containing three-way softcap tie at step 2 must fail");
+    assert!(
+        err_seq.contains("KV4 top-1 token 0 is not FP16 runner-up top-2 token 1"),
+        "unexpected error: {err_seq}"
+    );
+
+    // Permuted reference `[48.01, 48.02, 48.0]` has post-softcap top-2 `(1, 0)`, so `cand_row`'s
+    // first-index tie-break `(0, 1)` on `[cand_sc0; 3]` would match `(ref_top2, ref_top1)` as
+    // token IDs unless the 3-way post-softcap tie itself is rejected.
+    let permuted_ref = [48.01_f32, 48.02, 48.0];
+    let err_perm = check_kv4_paged_decode_parity(
+        [("lane", 0, cand_row.as_slice(), permuted_ref.as_slice())],
+        30.0,
+    )
+    .expect_err("permuted three-way softcap tie must also fail");
+    assert!(err_perm.contains("post-softcap tie"), "unexpected error: {err_perm}");
 }
 
 #[test]
@@ -1113,19 +1241,23 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             check_kv4_paged_decode_parity(step_iter, softcap).unwrap_or_else(|e| panic!("KV4 Layer3 paged decode parity failed: {e}"));
         for d in &near_ties {
             eprintln!(
-                "[kv4-m5-gate]   {} step={} near-tie swap: kv4_top1={} (raw={:.5}, kv4_top2={}, kv4_gap={:.5}) <-> fp16_top1={} (raw={:.5}) / fp16_top2={} (raw={:.5}, fp16_raw_gap={:.5}, fp16_softcap_gap={:.5}), KL={:.6}",
+                "[kv4-m5-gate]   {} step={} near-tie swap: kv4_top1={} (softcap={:.5}, raw={:.5}, kv4_top2={}, kv4_softcap_gap={:.5}, kv4_raw_gap={:.5}) <-> fp16_top1={} (softcap={:.5}, raw={:.5}) / fp16_top2={} (softcap={:.5}, raw={:.5}, fp16_softcap_gap={:.5}, fp16_raw_gap={:.5}), KL={:.6}",
                 d.lane,
                 d.step,
                 d.cand_top1,
+                d.cand_top1_softcap,
                 d.cand_top1_raw,
                 d.cand_top2,
+                d.cand_softcap_gap,
                 d.cand_raw_gap,
                 d.ref_top1,
+                d.ref_top1_softcap,
                 d.ref_top1_raw,
                 d.ref_top2,
+                d.ref_top2_softcap,
                 d.ref_top2_raw,
-                d.ref_raw_gap,
                 d.ref_softcap_gap,
+                d.ref_raw_gap,
                 d.kl,
             );
         }
