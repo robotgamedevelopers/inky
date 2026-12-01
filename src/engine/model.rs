@@ -239,6 +239,7 @@ impl PreparedModel {
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx: self.max_ctx, n_vocab: self.n_vocab,
             verify_keep: RefCell::new(None), verify_record: Cell::new(false),
+            pinned_nonterminal_steps: RefCell::new(Vec::new()),
             block_pool,
             blocked_slab,
             loopcd_omega: Cell::new(0.0),
@@ -262,6 +263,8 @@ impl PreparedModel {
             last_sparse_task_blks: RefCell::new(Vec::new()),
             pending_sketch_batches: RefCell::new(std::collections::VecDeque::new()),
             l2_catchup_dispatches: Cell::new(0),
+            #[cfg(test)]
+            test_logit_target: Cell::new(None),
         };
         eng.ensure_batch(64);
         let layout_ok = !eng.hgemm || eng.layout_ok();

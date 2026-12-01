@@ -379,6 +379,7 @@ const JOB_OUTPUT_EVENTS: usize = 256;
 struct JobOutputState {
     queued: AtomicUsize,
     cancelled: AtomicBool,
+    terminal_sent: AtomicBool,
 }
 
 struct JobOutput {
@@ -413,6 +414,10 @@ impl JobOutput {
 
     fn send(&self, event: Ev) -> Result<(), ()> {
         if self.cancelled() {
+            return Err(());
+        }
+        let is_terminal = matches!(event, Ev::Done { .. } | Ev::Err(_) | Ev::Failed(_));
+        if is_terminal && self.state.terminal_sent.swap(true, Ordering::AcqRel) {
             return Err(());
         }
         let counts = matches!(event, Ev::Tok(_) | Ev::Alive);
@@ -735,6 +740,8 @@ struct SchedulerHealth {
     last_error: Mutex<Option<String>>,
     /// `--prefill-share` percent and the planner's contended step time, after the latest charge.
     share: Mutex<(u32, crate::scheduler::ShareStats)>,
+    #[cfg(test)]
+    test_gpu_gate: Mutex<Option<Arc<TestGpuCompletionGate>>>,
 }
 
 impl Default for SchedulerHealth {
@@ -755,6 +762,8 @@ impl SchedulerHealth {
             gpu_step_timeout_ns: AtomicU64::new(DEFAULT_GPU_STEP_TIMEOUT.as_nanos() as u64),
             last_error: Mutex::new(None),
             share: Mutex::new((0, crate::scheduler::ShareStats::default())),
+            #[cfg(test)]
+            test_gpu_gate: Mutex::new(None),
         }
     }
 
@@ -764,6 +773,16 @@ impl SchedulerHealth {
         h.stall_threshold_ns.store(stall_threshold.as_nanos() as u64, Ordering::Relaxed);
         h.gpu_step_timeout_ns.store(gpu_step_timeout.as_nanos() as u64, Ordering::Relaxed);
         h
+    }
+
+    #[cfg(test)]
+    fn set_test_gpu_gate(&self, gate: Option<Arc<TestGpuCompletionGate>>) {
+        *self.test_gpu_gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
+    }
+
+    #[cfg(test)]
+    fn test_gpu_gate(&self) -> Option<Arc<TestGpuCompletionGate>> {
+        self.test_gpu_gate.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn rel_ns(&self, now: Instant) -> u64 {
@@ -839,13 +858,164 @@ struct DeferralCounters {
     step_pool_deferrals: AtomicU64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GpuWaitError {
+    /// Metal reported `MTLCommandBufferStatus::Error` (terminal — GPU is no longer writing).
+    Terminal(String),
+    /// Deadline expired while Metal still reported a nonterminal status
+    /// (`NotEnqueued | Enqueued | Committed | Scheduled`) — GPU may still be writing.
+    NonTerminalTimeout(String),
+}
+
+impl GpuWaitError {
+    #[cfg(test)]
+    fn into_message(self) -> String {
+        match self {
+            Self::Terminal(msg) | Self::NonTerminalTimeout(msg) => msg,
+        }
+    }
+}
+
+#[inline]
+fn is_terminal_cb_status(status: MTLCommandBufferStatus) -> bool {
+    matches!(status, MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
+}
+
+#[cfg(test)]
+enum TestGpuSignal {
+    PassThrough,
+    HoldScheduled,
+    ReleaseCompletedOnce,
+    TerminalErrorOnce(Option<String>),
+}
+
+#[cfg(test)]
+type PinHoldInspector = Box<dyn FnOnce(&Engine, &[LaneS]) + Send>;
+
+#[cfg(test)]
+struct TestGpuCompletionGate {
+    stage: &'static str,
+    held_timeout: Option<Duration>,
+    signal: Mutex<TestGpuSignal>,
+    entered_pin_hold: (Mutex<bool>, Condvar),
+    on_pin_hold: Mutex<Option<PinHoldInspector>>,
+}
+
+#[cfg(test)]
+impl TestGpuCompletionGate {
+    fn hold_scheduled(
+        stage: &'static str,
+        held_timeout: Duration,
+        on_pin_hold: impl FnOnce(&Engine, &[LaneS]) + Send + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            stage,
+            held_timeout: Some(held_timeout),
+            signal: Mutex::new(TestGpuSignal::HoldScheduled),
+            entered_pin_hold: (Mutex::new(false), Condvar::new()),
+            on_pin_hold: Mutex::new(Some(Box::new(on_pin_hold))),
+        })
+    }
+
+    fn terminal_error_once(stage: &'static str, desc: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            stage,
+            held_timeout: None,
+            signal: Mutex::new(TestGpuSignal::TerminalErrorOnce(desc)),
+            entered_pin_hold: (Mutex::new(false), Condvar::new()),
+            on_pin_hold: Mutex::new(None),
+        })
+    }
+
+    fn timeout_override(&self, stage: &str) -> Option<Duration> {
+        if stage != self.stage {
+            return None;
+        }
+        let sig = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(&*sig, TestGpuSignal::HoldScheduled).then_some(self.held_timeout).flatten()
+    }
+
+    fn poll(&self, cb: &CmdBuf, stage: &str) -> Option<(MTLCommandBufferStatus, Option<String>)> {
+        if stage != self.stage {
+            return None;
+        }
+        let mut sig = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *sig {
+            TestGpuSignal::PassThrough => None,
+            TestGpuSignal::HoldScheduled => Some((MTLCommandBufferStatus::Scheduled, None)),
+            TestGpuSignal::ReleaseCompletedOnce => {
+                *sig = TestGpuSignal::PassThrough;
+                drop(sig);
+                cb.waitUntilCompleted();
+                Some((MTLCommandBufferStatus::Completed, None))
+            }
+            TestGpuSignal::TerminalErrorOnce(desc) => {
+                let desc = desc.take();
+                *sig = TestGpuSignal::PassThrough;
+                drop(sig);
+                cb.waitUntilCompleted();
+                Some((MTLCommandBufferStatus::Error, desc))
+            }
+        }
+    }
+
+    fn notify_pin_hold(&self, stage: &str, eng: &Engine, lanes: &[LaneS]) {
+        if stage != self.stage {
+            return;
+        }
+        if let Some(inspect) = self.on_pin_hold.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            inspect(eng, lanes);
+        }
+        let (lock, cvar) = &self.entered_pin_hold;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+
+    fn entered_pin_hold(&self) -> bool {
+        *self.entered_pin_hold.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_entered_pin_hold(&self, timeout: Duration) {
+        let (lock, cvar) = &self.entered_pin_hold;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (_guard, wait_res) = cvar
+            .wait_timeout_while(guard, timeout, |entered| !*entered)
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(!wait_res.timed_out(), "timed out waiting for scheduler to enter nonterminal pin-hold");
+    }
+
+    fn release_completed(&self) {
+        *self.signal.lock().unwrap_or_else(|e| e.into_inner()) = TestGpuSignal::ReleaseCompletedOnce;
+    }
+}
+
+fn poll_committed_cb_status(
+    cb: &CmdBuf,
+    #[allow(unused_variables)] stage: &str,
+    #[allow(unused_variables)] health: Option<&SchedulerHealth>,
+) -> (MTLCommandBufferStatus, Option<String>) {
+    #[cfg(test)]
+    if let Some(gate) = health.and_then(SchedulerHealth::test_gpu_gate) {
+        if let Some(overridden) = gate.poll(cb, stage) {
+            return overridden;
+        }
+    }
+    let st = cb.status();
+    let desc = if st == MTLCommandBufferStatus::Error {
+        cb.error().map(|e| e.localizedDescription().to_string())
+    } else {
+        None
+    };
+    (st, desc)
+}
+
 fn wait_for_gpu_completion(
     stage: &str,
     timeout: Duration,
     mut now: impl FnMut() -> Instant,
     mut poll: impl FnMut() -> (MTLCommandBufferStatus, Option<String>),
     mut sleep_fn: impl FnMut(Duration),
-) -> Result<(), String> {
+) -> Result<(), GpuWaitError> {
     let start = now();
     let deadline = start + timeout;
     loop {
@@ -858,14 +1028,14 @@ fn wait_for_gpu_completion(
                 } else {
                     eprintln!("[serve] Metal {stage} failed ({status:?})");
                 }
-                return Err(format!("Metal {stage} failed"));
+                return Err(GpuWaitError::Terminal(format!("Metal {stage} failed")));
             }
             _ => {
                 let cur = now();
                 if cur >= deadline {
                     let msg = format!("Metal {stage} timed out after {}ms", timeout.as_millis());
                     eprintln!("[serve] {msg} ({status:?})");
-                    return Err(msg);
+                    return Err(GpuWaitError::NonTerminalTimeout(msg));
                 }
                 let rem = deadline.saturating_duration_since(cur);
                 sleep_fn(Duration::from_micros(100).min(rem));
@@ -877,36 +1047,33 @@ fn wait_for_gpu_completion(
 /// Wait for an already-committed `MTLCommandBuffer` up to `DEFAULT_GPU_STEP_TIMEOUT`.
 #[cfg(test)]
 fn wait_committed_step(cb: &CmdBuf, stage: &str) -> Result<(), String> {
-    wait_committed_step_bounded(cb, stage, DEFAULT_GPU_STEP_TIMEOUT, None)
+    wait_committed_step_bounded(cb, stage, DEFAULT_GPU_STEP_TIMEOUT, None).map_err(GpuWaitError::into_message)
 }
 
 /// Wait for an already-committed `MTLCommandBuffer` up to `timeout` and inspect its completion status.
 fn wait_committed_step_bounded(
     cb: &CmdBuf,
     stage: &str,
-    timeout: Duration,
+    #[allow(unused_mut)] mut timeout: Duration,
     health: Option<&SchedulerHealth>,
-) -> Result<(), String> {
+) -> Result<(), GpuWaitError> {
+    #[cfg(test)]
+    if let Some(gate) = health.and_then(SchedulerHealth::test_gpu_gate) {
+        if let Some(overridden) = gate.timeout_override(stage) {
+            timeout = overridden;
+        }
+    }
     let res = wait_for_gpu_completion(
         stage,
         timeout,
         Instant::now,
-        || {
-            let st = cb.status();
-            let desc = if st == MTLCommandBufferStatus::Error {
-                cb.error().map(|e| e.localizedDescription().to_string())
-            } else {
-                None
-            };
-            (st, desc)
-        },
+        || poll_committed_cb_status(cb, stage, health),
         std::thread::sleep,
     );
     if let Some(health) = health {
         match &res {
-            Ok(()) => health.end_step_ok(Instant::now()),
-            Err(msg) if msg.contains("timed out") => health.end_step_failed(Instant::now(), msg.clone()),
-            Err(_) => health.end_step_ok(Instant::now()),
+            Ok(()) | Err(GpuWaitError::Terminal(_)) => health.end_step_ok(Instant::now()),
+            Err(GpuWaitError::NonTerminalTimeout(msg)) => health.end_step_failed(Instant::now(), msg.clone()),
         }
     }
     res
@@ -1060,6 +1227,103 @@ fn fail_step(
     for i in affected {
         lanes[i].fail(eng, cache, error.clone(), metrics, tick_seq);
     }
+}
+
+fn notify_step_lanes_without_reclaim(
+    lanes: &[LaneS],
+    affected: impl IntoIterator<Item = usize>,
+    message: &str,
+) {
+    for i in affected {
+        if let Some(a) = lanes[i].job.as_ref() {
+            let _ = a.job.out.send(Ev::Failed(message.to_string()));
+        }
+    }
+}
+
+fn fail_queued_jobs(queue: &mut VecDeque<QueuedJob>, metrics: &Mutex<Counters>, message: &str) {
+    let count = queue.len();
+    if count == 0 {
+        return;
+    }
+    for queued in queue.drain(..) {
+        let _ = queued.job.out.send(Ev::Failed(message.to_string()));
+    }
+    let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner());
+    m.queued = m.queued.saturating_sub(count);
+}
+
+enum NonTerminalWaitOutcome {
+    ReachedTerminal,
+    WorkerShutdown,
+}
+
+/// Hold all `Lane`s, `BlockTable`s, draft allocations, and `BlockPools` slots strictly pinned
+/// while a timed-out `MTLCommandBuffer` remains in a nonterminal state, until either Metal
+/// reaches a terminal state (`Completed | Error`, safe to run rollback/release) or the worker's
+/// job channel disconnects (`WorkerShutdown`, exit without reclaiming live GPU resources).
+fn await_terminal_or_worker_shutdown(
+    cb: &CmdBuf,
+    stage: &str,
+    rx: &Receiver<Job>,
+    queue: &mut VecDeque<QueuedJob>,
+    metrics: &Mutex<Counters>,
+    health: &SchedulerHealth,
+    timeout_msg: &str,
+    #[cfg(test)] eng: &Engine,
+    #[cfg(test)] lanes: &[LaneS],
+) -> NonTerminalWaitOutcome {
+    fail_queued_jobs(queue, metrics, timeout_msg);
+    #[cfg(test)]
+    if let Some(gate) = health.test_gpu_gate() {
+        gate.notify_pin_hold(stage, eng, lanes);
+    }
+    loop {
+        let (status, err_desc) = poll_committed_cb_status(cb, stage, Some(health));
+        if is_terminal_cb_status(status) {
+            if let Some(desc) = err_desc {
+                eprintln!("[serve] Metal {stage} reached terminal {status:?} after timeout: {desc}");
+            } else {
+                eprintln!("[serve] Metal {stage} reached terminal {status:?} after timeout");
+            }
+            return NonTerminalWaitOutcome::ReachedTerminal;
+        }
+        loop {
+            match rx.try_recv() {
+                Ok(j) => queue.push_back(QueuedJob::new(j)),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    fail_queued_jobs(queue, metrics, timeout_msg);
+                    return NonTerminalWaitOutcome::WorkerShutdown;
+                }
+            }
+        }
+        fail_queued_jobs(queue, metrics, timeout_msg);
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// Exit the scheduler worker when `rx` disconnects while a timed-out GPU command buffer is still
+/// nonterminal: notify any remaining admitted clients, mark `/health` stopped, and pin `(cb, lanes)`
+/// on `Engine` without calling `cleanup_scheduler`, `rollback_verify`, or `release_lane`.
+fn shutdown_with_nonterminal_gpu(
+    eng: &Engine,
+    cb: CmdBuf,
+    mut lanes: Vec<LaneS>,
+    health: &SchedulerHealth,
+    active_lanes: &AtomicUsize,
+    metrics: &Mutex<Counters>,
+    message: &str,
+) {
+    health.mark_stopped();
+    for l in &mut lanes {
+        if let Some(active) = l.job.take() {
+            let _ = active.job.out.send(Ev::Failed(message.to_string()));
+            metrics.lock().unwrap_or_else(|e| e.into_inner()).release(Instant::now());
+        }
+    }
+    active_lanes.store(0, Ordering::Relaxed);
+    eng.pin_nonterminal_step(cb, lanes.into_iter().map(|l| l.lane).collect());
 }
 
 fn cleanup_scheduler(eng: &Engine, lanes: &mut [LaneS], cache: &mut ServeBlockCache) {
@@ -2019,13 +2283,48 @@ fn scheduler(
                 cb.commit();
                 let waiting_cancelled =
                     overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
-                if let Err(e) = wait_committed_step_bounded(&cb, "prefill", health.gpu_step_timeout(), Some(&health)) {
+                if let Err(wait_err) =
+                    wait_committed_step_bounded(&cb, "prefill", health.gpu_step_timeout(), Some(&health))
+                {
+                    let msg = match wait_err {
+                        GpuWaitError::Terminal(msg) => msg,
+                        GpuWaitError::NonTerminalTimeout(msg) => {
+                            notify_step_lanes_without_reclaim(&lanes, live_sp.iter().map(|&(i, _, _)| i), &msg);
+                            match await_terminal_or_worker_shutdown(
+                                &cb,
+                                "prefill",
+                                &rx,
+                                &mut queue,
+                                metrics,
+                                &health,
+                                &msg,
+                                #[cfg(test)]
+                                eng,
+                                #[cfg(test)]
+                                &lanes,
+                            ) {
+                                NonTerminalWaitOutcome::ReachedTerminal => msg,
+                                NonTerminalWaitOutcome::WorkerShutdown => {
+                                    shutdown_with_nonterminal_gpu(
+                                        eng,
+                                        cb,
+                                        lanes,
+                                        &health,
+                                        &active_lanes,
+                                        metrics,
+                                        &msg,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    };
                     fail_step(
                         eng,
                         &mut cache,
                         &mut lanes,
                         live_sp.iter().map(|&(i, _, _)| i),
-                        e,
+                        msg,
                         metrics,
                         &mut tick_seq,
                     );
@@ -2255,12 +2554,49 @@ fn scheduler(
                                             &mut cache,
                                             metrics,
                                         );
-                                        if let Err(e) = wait_committed_step_bounded(
+                                        if let Err(wait_err) = wait_committed_step_bounded(
                                             &cb,
                                             "verify",
                                             health.gpu_step_timeout(),
                                             Some(&health),
                                         ) {
+                                            let msg = match wait_err {
+                                                GpuWaitError::Terminal(msg) => msg,
+                                                GpuWaitError::NonTerminalTimeout(msg) => {
+                                                    notify_step_lanes_without_reclaim(
+                                                        &lanes,
+                                                        v_lanes.iter().copied(),
+                                                        &msg,
+                                                    );
+                                                    match await_terminal_or_worker_shutdown(
+                                                        &cb,
+                                                        "verify",
+                                                        &rx,
+                                                        &mut queue,
+                                                        metrics,
+                                                        &health,
+                                                        &msg,
+                                                        #[cfg(test)]
+                                                        eng,
+                                                        #[cfg(test)]
+                                                        &lanes,
+                                                    ) {
+                                                        NonTerminalWaitOutcome::ReachedTerminal => msg,
+                                                        NonTerminalWaitOutcome::WorkerShutdown => {
+                                                            shutdown_with_nonterminal_gpu(
+                                                                eng,
+                                                                cb,
+                                                                lanes,
+                                                                &health,
+                                                                &active_lanes,
+                                                                metrics,
+                                                                &msg,
+                                                            );
+                                                            return;
+                                                        }
+                                                    }
+                                                }
+                                            };
                                             cleanup_failed_verify_wait(
                                                 eng,
                                                 &mut cache,
@@ -2273,7 +2609,7 @@ fn scheduler(
                                                 &mut cache,
                                                 &mut lanes,
                                                 v_lanes.iter().copied(),
-                                                e,
+                                                msg,
                                                 metrics,
                                                 &mut tick_seq,
                                             );
@@ -2661,11 +2997,45 @@ fn scheduler(
                     let waiting_cancelled =
                         overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
                     let p_wait = prof.now();
-                    if let Err(e) = wait_committed_step_bounded(&cb, "decode", health.gpu_step_timeout(), Some(&health))
-                        .and_then(|()| eng.finish_decode_chunks().map(drop))
+                    if let Err(wait_err) =
+                        wait_committed_step_bounded(&cb, "decode", health.gpu_step_timeout(), Some(&health))
+                            .and_then(|()| eng.finish_decode_chunks().map(drop).map_err(GpuWaitError::Terminal))
                     {
+                        let msg = match wait_err {
+                            GpuWaitError::Terminal(msg) => msg,
+                            GpuWaitError::NonTerminalTimeout(msg) => {
+                                notify_step_lanes_without_reclaim(&lanes, live_dec.iter().copied(), &msg);
+                                match await_terminal_or_worker_shutdown(
+                                    &cb,
+                                    "decode",
+                                    &rx,
+                                    &mut queue,
+                                    metrics,
+                                    &health,
+                                    &msg,
+                                    #[cfg(test)]
+                                    eng,
+                                    #[cfg(test)]
+                                    &lanes,
+                                ) {
+                                    NonTerminalWaitOutcome::ReachedTerminal => msg,
+                                    NonTerminalWaitOutcome::WorkerShutdown => {
+                                        shutdown_with_nonterminal_gpu(
+                                            eng,
+                                            cb,
+                                            lanes,
+                                            &health,
+                                            &active_lanes,
+                                            metrics,
+                                            &msg,
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                        };
                         eng.discard_decode_chunks();
-                        fail_step(eng, &mut cache, &mut lanes, live_dec.iter().copied(), e, metrics, &mut tick_seq);
+                        fail_step(eng, &mut cache, &mut lanes, live_dec.iter().copied(), msg, metrics, &mut tick_seq);
                         let _ = planner.complete_step();
                         for i in live_dec {
                             planner.on_finish(i);
@@ -12081,17 +12451,27 @@ mod tests {
         cx.health.end_step_ok(t0 + Duration::from_millis(170));
         assert_eq!(health_response(&cx, t0 + Duration::from_millis(500)).0, 200);
 
-        // GPU step deadline helper times out deterministically with fake clock and zero real sleep:
+        // GPU step deadline helper distinguishes nonterminal timeout from terminal GPU error:
         let fake_now = std::cell::Cell::new(t0);
-        let timeout_err = wait_for_gpu_completion(
+        let timeout_err = match wait_for_gpu_completion(
             "prefill",
             Duration::from_millis(25),
             || fake_now.get(),
             || (MTLCommandBufferStatus::Committed, None),
             |_| fake_now.set(fake_now.get() + Duration::from_millis(10)),
-        )
-        .unwrap_err();
+        ) {
+            Err(GpuWaitError::NonTerminalTimeout(msg)) => msg,
+            other => panic!("expected NonTerminalTimeout, got {other:?}"),
+        };
         assert!(timeout_err.contains("Metal prefill timed out after 25ms"), "got: {timeout_err}");
+        let term_err = wait_for_gpu_completion(
+            "verify",
+            Duration::from_millis(25),
+            || fake_now.get(),
+            || (MTLCommandBufferStatus::Error, Some("gpu fault".into())),
+            |_| unreachable!("terminal status must not sleep"),
+        );
+        assert_eq!(term_err, Err(GpuWaitError::Terminal("Metal verify failed".into())));
         cx.health.end_step_failed(fake_now.get(), timeout_err);
         let (code_failed, body_failed) = health_response(&cx, fake_now.get());
         assert_eq!(code_failed, 503);
@@ -14003,6 +14383,400 @@ mod tests {
             let s = crate::blocks::Slot::new(s_idx).unwrap();
             assert_eq!(pools.full.record(s).unwrap().refs(), 0);
             assert_eq!(pools.window.record(s).unwrap().refs(), 0);
+        }
+    }
+
+    #[test]
+    fn scheduler_paged_verify_nonterminal_timeout_pins_slots_until_terminal_or_shutdown() {
+        use crate::blocks::{BlockIndex, BlockKind, CLEARED_GPU_TABLE_ENTRY};
+        let ev_label = |ev: &Ev| -> String {
+            match ev {
+                Ev::Tok(t) => format!("Tok({t})"),
+                Ev::Alive => "Alive".into(),
+                Ev::Done { reason, .. } => format!("Done({reason})"),
+                Ev::Err(e) => format!("Err({e})"),
+                Ev::Failed(e) => format!("Failed({e})"),
+            }
+        };
+        let recv_non_alive = |events: &JobEvents| -> Ev {
+            loop {
+                let ev = events.recv_timeout(Duration::from_secs(5)).unwrap();
+                if !matches!(ev, Ev::Alive) {
+                    return ev;
+                }
+            }
+        };
+
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        assert_eq!(tk.eos, 10);
+
+        let dspark_path =
+            std::env::temp_dir().join(format!("inky-verify-timeout-pin-{}.gguf", std::process::id()));
+        crate::dspark::write_suffix_dspark_gguf(&dspark_path, n_vocab, 64, 4).unwrap();
+        let drafter = crate::dspark::DsparkDrafter::load(&dspark_path, n_vocab, 64, 20).unwrap();
+        let _ = std::fs::remove_file(&dspark_path);
+        let ds_rt = DsparkRuntime {
+            drafter,
+            draft_k: 3,
+            telemetry: Arc::new(DsparkTelemetry::new(3)),
+        };
+
+        // 126-token multi-block prompt:
+        // - block 0 `[0, 64)`: sealed RetainedStart checkpoint
+        // - block 1 `[64, 126)`: unsealed prompt tail (`length == 62`)
+        // Prefill at pos 125 emits `22`, completing suffix `[20, 21, 22]` -> DSpark proposes `[23, 24, 25]`.
+        // Verify spans `[126, 130)` (`p0 = 126, k = 3`), allocating draft block 2 (`[128, 130)`) so all
+        // 3 Full slots and all 3 Window slots (`1..=3`) are live during verify!
+        let make_prompt = |seed_shift: u32| -> Vec<u32> {
+            let mut prompt: Vec<u32> = (0..118u32).map(|i| 30 + ((i + seed_shift) % 40)).collect();
+            prompt.extend_from_slice(&[20, 21, 22, 23, 24, 25, 20, 21]);
+            assert_eq!(prompt.len(), 126);
+            prompt
+        };
+        fn target_verify_126(pos: usize) -> u32 {
+            match pos {
+                125 => 22,
+                126 => 23,
+                127 => 24,
+                128 => 25,
+                _ => 10, // tk.eos
+            }
+        }
+
+        // 1. Terminal error control (`MTLCommandBufferStatus::Error`): immediate rollback + release without
+        //    entering nonterminal pin-hold.
+        {
+            let eng = Engine::stub_for_scheduler_verify_test(256, n_vocab, 3, 3, target_verify_126);
+            let health = Arc::new(SchedulerHealth::new(Instant::now()));
+            let gate = TestGpuCompletionGate::terminal_error_once("verify", Some("simulated GPU fault".into()));
+            health.set_test_gpu_gate(Some(gate.clone()));
+
+            let (jtx, jrx) = channel::<Job>();
+            let admission = Arc::new(AdmissionGate::new(1, 1, Duration::from_secs(5)));
+            let (out, events) = job_events();
+            jtx.send(Job::new(
+                1,
+                Instant::now(),
+                make_prompt(0),
+                8,
+                1e-3,
+                65,
+                1.0,
+                101,
+                0,
+                0.0,
+                1,
+                out,
+                admission.try_acquire().unwrap(),
+            ))
+            .unwrap();
+
+            let controller = std::thread::spawn(move || {
+                assert!(matches!(recv_non_alive(&events), Ev::Tok(22)));
+                match recv_non_alive(&events) {
+                    Ev::Failed(msg) => assert_eq!(msg, "Metal verify failed"),
+                    other => panic!("expected Ev::Failed on terminal GPU error, got {}", ev_label(&other)),
+                }
+                drop(jtx);
+            });
+
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            scheduler(
+                &eng,
+                &tk,
+                sp,
+                1,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                health,
+                Arc::new(DeferralCounters::default()),
+                Some(&ds_rt),
+                step::SERVE_PREFILL_SHARE,
+                None,
+            );
+            controller.join().unwrap();
+            assert!(!gate.entered_pin_hold(), "terminal error must not enter nonterminal pin-hold");
+            let pools = eng.block_pool().borrow();
+            for s_idx in 1..=3u32 {
+                let s = crate::blocks::Slot::new(s_idx).unwrap();
+                assert_eq!(pools.full.record(s).unwrap().refs(), 0);
+                assert_eq!(pools.window.record(s).unwrap().refs(), 0);
+            }
+        }
+
+        // 2. Nonterminal timeout -> hold `Scheduled` past deadline -> slots & lane state stay pinned ->
+        //    release to `Completed` -> draft & lane slots reclaimed without duplicate error, proven by a
+        //    tight 3-slot follow-up verify job succeeding end-to-end.
+        {
+            let eng = Engine::stub_for_scheduler_verify_test(256, n_vocab, 3, 3, target_verify_126);
+            let health = Arc::new(SchedulerHealth::new(Instant::now()));
+            let health_for_inspect = health.clone();
+            let inspected = Arc::new(AtomicBool::new(false));
+            let inspected_flag = inspected.clone();
+            let gate = TestGpuCompletionGate::hold_scheduled("verify", Duration::from_millis(5), move |eng, lanes| {
+                let (ok, reason) = health_for_inspect.check(Instant::now());
+                assert!(!ok, "/health must already be 503 at nonterminal verify deadline");
+                assert!(
+                    reason.as_deref().unwrap_or("").contains("Metal verify timed out after 5ms"),
+                    "unexpected health reason: {reason:?}"
+                );
+                assert!(lanes[0].job.is_some(), "active lane job must not be released while cb is nonterminal");
+                // Draft token at P0 + 1 == 127 must still be live (rollback_verify must NOT have run yet).
+                assert_eq!(eng.on(&lanes[0].lane).token_at(127), 23);
+                let pools = eng.block_pool().borrow();
+                let tbl = lanes[0].lane.block_table().borrow();
+                for b in 0..=2u32 {
+                    let bi = BlockIndex::new(b);
+                    let f_entry = tbl.get(BlockKind::Full, bi).unwrap().expect("Full block must stay mapped");
+                    let w_entry = tbl.get(BlockKind::Window, bi).unwrap().expect("Window block must stay mapped");
+                    assert!(pools.full.record(f_entry.slot()).unwrap().refs() >= 1);
+                    assert!(pools.window.record(w_entry.slot()).unwrap().refs() >= 1);
+                }
+                for swa in [false, true] {
+                    assert_ne!(
+                        lanes[0].lane.test_bt_word(swa, 2),
+                        CLEARED_GPU_TABLE_ENTRY,
+                        "draft block 2 GPU table word must stay live while verify cb is nonterminal"
+                    );
+                }
+                inspected_flag.store(true, Ordering::Release);
+            });
+            health.set_test_gpu_gate(Some(gate.clone()));
+
+            let (jtx, jrx) = channel::<Job>();
+            let admission = Arc::new(AdmissionGate::new(1, 2, Duration::from_secs(5)));
+            let (out1, events1) = job_events();
+            jtx.send(Job::new(
+                10,
+                Instant::now(),
+                make_prompt(0),
+                8,
+                1e-3,
+                65,
+                1.0,
+                201,
+                0,
+                0.0,
+                1,
+                out1,
+                admission.try_acquire().unwrap(),
+            ))
+            .unwrap();
+
+            let admission_bg = admission.clone();
+            let health_bg = health.clone();
+            let gate_bg = gate.clone();
+            let follow_up_prompt = make_prompt(5);
+            let controller = std::thread::spawn(move || {
+                // Prefill emitted 22; then verify timed out at 5ms while still `Scheduled`.
+                assert!(matches!(recv_non_alive(&events1), Ev::Tok(22)));
+                match recv_non_alive(&events1) {
+                    Ev::Failed(msg) => assert!(msg.contains("Metal verify timed out after 5ms"), "got: {msg}"),
+                    other => panic!("expected Ev::Failed at nonterminal deadline, got {}", ev_label(&other)),
+                }
+                gate_bg.wait_entered_pin_hold(Duration::from_secs(5));
+                // LanePermit and Active::job.out sender for lane 0 must still be held while `cb` is nonterminal.
+                assert!(admission_bg.try_acquire().is_none(), "LanePermit must stay pinned while cb is nonterminal");
+                assert!(matches!(events1.rx.try_recv(), Err(TryRecvError::Empty)));
+
+                // A newly arriving request queued while `cb` is nonterminal fails fast without touching GPU state.
+                let (out_q, events_q) = job_events();
+                let lone_gate_q = AdmissionGate::new(1, 1, Duration::from_secs(5));
+                jtx.send(Job::new(
+                    99,
+                    Instant::now(),
+                    vec![30, 31, 32],
+                    4,
+                    1e-3,
+                    65,
+                    1.0,
+                    299,
+                    0,
+                    0.0,
+                    9,
+                    out_q,
+                    lone_gate_q.try_acquire().unwrap(),
+                ))
+                .unwrap();
+                match recv_non_alive(&events_q) {
+                    Ev::Failed(msg) => assert!(msg.contains("Metal verify timed out after 5ms"), "got: {msg}"),
+                    other => panic!("expected fast-fail Ev::Failed for queued job, got {}", ev_label(&other)),
+                }
+
+                // Release completion gate (`Scheduled -> Completed`): terminal cleanup runs and frees LanePermit.
+                gate_bg.release_completed();
+                let permit2 = admission_bg.acquire_with_cancel(|| false).expect("acquire freed permit after terminal");
+                // Confirm `fail_step` dropped `JobOutput` cleanly without sending a duplicate terminal event.
+                assert!(matches!(events1.rx.try_recv(), Err(TryRecvError::Disconnected)));
+
+                // Submit a second 3-block verify job in a fresh namespace (`2`) on the tight 3-slot pool:
+                // succeeds ONLY if draft block 2 and unsealed block 1 were reclaimed upon terminal completion!
+                let (out2, events2) = job_events();
+                jtx.send(Job::new(
+                    11,
+                    Instant::now(),
+                    follow_up_prompt,
+                    5,
+                    1e-3,
+                    65,
+                    1.0,
+                    202,
+                    0,
+                    0.0,
+                    2,
+                    out2,
+                    permit2,
+                ))
+                .unwrap();
+                let mut toks2 = Vec::new();
+                loop {
+                    match events2.recv_timeout(Duration::from_secs(5)).unwrap() {
+                        Ev::Tok(t) => toks2.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { .. } => break,
+                        other => panic!("follow-up verify job failed: {}", ev_label(&other)),
+                    }
+                }
+                assert_eq!(toks2, vec![22, 23, 24, 25, 10]);
+                assert_eq!(health_bg.check(Instant::now()), (true, None));
+                drop(jtx);
+            });
+
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            scheduler(
+                &eng,
+                &tk,
+                sp,
+                1,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                health,
+                Arc::new(DeferralCounters::default()),
+                Some(&ds_rt),
+                step::SERVE_PREFILL_SHARE,
+                None,
+            );
+            controller.join().unwrap();
+            assert!(inspected.load(Ordering::Acquire), "pin-hold inspector must have run while nonterminal");
+            assert!(eng.pinned_nonterminal_steps().is_empty());
+            let pools = eng.block_pool().borrow();
+            for s_idx in 1..=3u32 {
+                let s = crate::blocks::Slot::new(s_idx).unwrap();
+                assert_eq!(pools.full.record(s).unwrap().refs(), 0);
+                assert_eq!(pools.window.record(s).unwrap().refs(), 0);
+            }
+        }
+
+        // 3. Nonterminal timeout -> hold `Scheduled` past deadline -> worker shutdown (`drop(jtx)`) while
+        //    STILL nonterminal -> scheduler exits promptly with all slots, GPU block table, and BlockedSlot
+        //    still pinned rather than reclaimed under a live GPU write.
+        {
+            let eng = Engine::stub_for_scheduler_verify_test(256, n_vocab, 3, 3, target_verify_126);
+            let health = Arc::new(SchedulerHealth::new(Instant::now()));
+            let gate = TestGpuCompletionGate::hold_scheduled("verify", Duration::from_millis(5), |_eng, _lanes| {});
+            health.set_test_gpu_gate(Some(gate.clone()));
+
+            let (jtx, jrx) = channel::<Job>();
+            let admission = AdmissionGate::new(1, 1, Duration::from_secs(5));
+            let (out, events) = job_events();
+            jtx.send(Job::new(
+                20,
+                Instant::now(),
+                make_prompt(9),
+                8,
+                1e-3,
+                65,
+                1.0,
+                301,
+                0,
+                0.0,
+                3,
+                out,
+                admission.try_acquire().unwrap(),
+            ))
+            .unwrap();
+
+            let gate_bg = gate.clone();
+            let controller = std::thread::spawn(move || {
+                assert!(matches!(recv_non_alive(&events), Ev::Tok(22)));
+                match recv_non_alive(&events) {
+                    Ev::Failed(msg) => assert!(msg.contains("Metal verify timed out after 5ms"), "got: {msg}"),
+                    other => panic!("expected Ev::Failed at nonterminal deadline, got {}", ev_label(&other)),
+                }
+                gate_bg.wait_entered_pin_hold(Duration::from_secs(5));
+                // Drop `jtx` while the verify signal is STILL `HoldScheduled` (nonterminal!).
+                drop(jtx);
+            });
+
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            scheduler(
+                &eng,
+                &tk,
+                sp,
+                1,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                health.clone(),
+                Arc::new(DeferralCounters::default()),
+                Some(&ds_rt),
+                step::SERVE_PREFILL_SHARE,
+                None,
+            );
+            controller.join().unwrap();
+
+            assert_eq!(health.check(Instant::now()), (false, Some("scheduler stopped".into())));
+            assert_eq!(
+                eng.test_blocked_slab_free_count(),
+                0,
+                "BlockedSlot must NOT be recycled onto free_slots on nonterminal worker shutdown"
+            );
+            {
+                let pinned = eng.pinned_nonterminal_steps();
+                assert_eq!(pinned.len(), 1);
+                assert_eq!(pinned[0].1.len(), 1);
+                let pinned_lane = &pinned[0].1[0];
+                // Draft token at P0 + 1 == 127 must remain untouched (`rollback_verify` never ran).
+                assert_eq!(eng.on(pinned_lane).token_at(127), 23);
+                let tbl = pinned_lane.block_table().borrow();
+                for b in 0..=2u32 {
+                    let bi = BlockIndex::new(b);
+                    assert!(tbl.get(BlockKind::Full, bi).unwrap().is_some());
+                    assert!(tbl.get(BlockKind::Window, bi).unwrap().is_some());
+                }
+                for swa in [false, true] {
+                    assert_ne!(pinned_lane.test_bt_word(swa, 2), CLEARED_GPU_TABLE_ENTRY);
+                }
+            }
+            {
+                let pools = eng.block_pool().borrow();
+                for s_idx in 1..=3u32 {
+                    let s = crate::blocks::Slot::new(s_idx).unwrap();
+                    assert!(
+                        pools.full.record(s).unwrap().refs() >= 1,
+                        "Full slot {s_idx} (including draft slot) must remain pinned across nonterminal shutdown"
+                    );
+                    assert!(
+                        pools.window.record(s).unwrap().refs() >= 1,
+                        "Window slot {s_idx} (including draft slot) must remain pinned across nonterminal shutdown"
+                    );
+                }
+            }
+            // Ensure the real underlying Metal `k_noop` command buffer is idle before `eng` drops.
+            eng.wait_pinned_nonterminal_cbs_for_test();
         }
     }
 }

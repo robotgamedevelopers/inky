@@ -1712,6 +1712,9 @@ impl VecAlloc {
     }
 }
 
+#[cfg(test)]
+pub(crate) type TestLogitTarget = fn(usize) -> u32;
+
 pub struct Engine {
     // Drop all Metal buffers (including the no-copy weights buffer `w`) before `gpu` and `g` (which unmaps the file).
     w: Buf,
@@ -1773,6 +1776,10 @@ pub struct Engine {
     verify_record: Cell<bool>,
     /// Layer 3 pools, one per kind. One contiguous GPU slab per kind, sized by `kvb`,
     /// splitting into at most four slabs at `maxBufferLength`. Attention does not read them yet. The table lives on the lane.
+    /// Command buffers and lanes retained when the serve worker shuts down while a timed-out GPU
+    /// command buffer is still nonterminal, keeping `BlockedSlot`s, `Lane` buffers, and `BlockPools`
+    /// slot references pinned rather than recycled under a live GPU write.
+    pinned_nonterminal_steps: RefCell<Vec<(CmdBuf, Vec<Lane>)>>,
     /// `RefCell` because a step mutates the pool through `&Engine`.
     block_pool: std::cell::RefCell<crate::blocks::BlockPools>,
     /// Shared GPU slab for all Layer 3 blocked lanes' `cs` and 64-bit GPU block tables (`full` + `win`),
@@ -1816,6 +1823,8 @@ pub struct Engine {
     pending_sketch_batches: RefCell<std::collections::VecDeque<PendingSketchBatch>>,
     /// Count of `k_build_full_sketch_l2` catch-up dispatches emitted by `catch_up_l2_sketch` (for pipelined CLI telemetry/tests).
     l2_catchup_dispatches: Cell<usize>,
+    #[cfg(test)]
+    pub(crate) test_logit_target: Cell<Option<TestLogitTarget>>,
     // Last fields so Metal device/pipelines and the mmapped GGUF outlive every Metal buffer on Engine.
     pub gpu: Gpu,
     pub g: Gguf,
@@ -6415,6 +6424,7 @@ impl Engine {
             softcap: 30.0,
             verify_keep: RefCell::new(None),
             verify_record: Cell::new(false),
+            pinned_nonterminal_steps: RefCell::new(Vec::new()),
             block_pool,
             blocked_slab,
             loopcd_omega: Cell::new(0.0),
@@ -6435,8 +6445,55 @@ impl Engine {
             last_sparse_task_blks: RefCell::new(Vec::new()),
             pending_sketch_batches: RefCell::new(std::collections::VecDeque::new()),
             l2_catchup_dispatches: Cell::new(0),
+            test_logit_target: Cell::new(None),
             gpu,
             g,
+        }
+    }
+
+    /// Retain a nonterminal GPU command buffer and the scheduler's lanes on `Engine` across
+    /// worker shutdown so neither `BlockedSlot`s nor `Lane` / `BlockPools` buffers are recycled
+    /// while Metal may still be writing.
+    pub(crate) fn pin_nonterminal_step(&self, cb: CmdBuf, lanes: Vec<Lane>) {
+        self.pinned_nonterminal_steps.borrow_mut().push((cb, lanes));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stub_for_scheduler_verify_test(
+        max_ctx: usize,
+        n_vocab: usize,
+        full_slots: usize,
+        window_slots: usize,
+        target_tok: TestLogitTarget,
+    ) -> Engine {
+        let mut eng = Self::stub_for_paged_verify_test(max_ctx);
+        eng.n_vocab = n_vocab;
+        eng.tok_embd.rows = n_vocab as u32;
+        eng.output.rows = n_vocab as u32;
+        eng.chunk = 256;
+        *eng.block_pool.borrow_mut() =
+            crate::blocks::BlockPools::gpu(&eng.gpu.dev, window_slots, full_slots, 2);
+        eng.ensure_batch(eng.chunk);
+        eng.ensure_dbatch(4);
+        eng.test_logit_target.set(Some(target_tok));
+        eng
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_nonterminal_steps(&self) -> std::cell::Ref<'_, [(CmdBuf, Vec<Lane>)]> {
+        std::cell::Ref::map(self.pinned_nonterminal_steps.borrow(), Vec::as_slice)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_blocked_slab_free_count(&self) -> usize {
+        self.blocked_slab.borrow().free_slots.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_pinned_nonterminal_cbs_for_test(&self) {
+        use objc2_metal::MTLCommandBuffer;
+        for (cb, _) in self.pinned_nonterminal_steps.borrow().iter() {
+            cb.waitUntilCompleted();
         }
     }
 
@@ -7113,6 +7170,52 @@ impl Engine {
                 "verify needs {need} vocabulary rows and this batch has {}; lg is not grown to one row per token",
                 self.ba.get().lg_rows
             );
+        }
+        #[cfg(test)]
+        if self.layers.is_empty() {
+            let b = self.ba.get();
+            let vp = self.vocab_pad();
+            if logits {
+                if let Some(pick) = self.test_logit_target.get() {
+                    let act = self.act.borrow();
+                    let base_ptr = unsafe { (act.contents().as_ptr() as *mut f32).add(b.lg as usize) };
+                    if let Some(k) = verify_k {
+                        for (si, sp) in spans.iter().enumerate() {
+                            for r in 0..=k {
+                                let row = si * (1 + k) + r;
+                                let row_slice = unsafe {
+                                    std::slice::from_raw_parts_mut(base_ptr.add(row * vp), self.n_vocab)
+                                };
+                                row_slice.fill(-25.0);
+                                let want = (pick(sp.p0 + r) as usize).min(self.n_vocab - 1);
+                                row_slice[want] = 25.0;
+                            }
+                        }
+                    } else {
+                        for (si, sp) in spans.iter().enumerate() {
+                            let want = (pick(sp.p0 + sp.t - 1) as usize).min(self.n_vocab - 1);
+                            let row_slice =
+                                unsafe { std::slice::from_raw_parts_mut(base_ptr.add(si * vp), self.n_vocab) };
+                            row_slice.fill(-25.0);
+                            row_slice[want] = 25.0;
+                            if !dec && spans.len() == 1 {
+                                let solo_ptr = unsafe {
+                                    (act.contents().as_ptr() as *mut f32).add(self.ar.logits as usize)
+                                };
+                                let solo_slice =
+                                    unsafe { std::slice::from_raw_parts_mut(solo_ptr, self.n_vocab) };
+                                solo_slice.fill(-25.0);
+                                solo_slice[want] = 25.0;
+                            }
+                        }
+                    }
+                }
+            }
+            let e = Enc::new(cb);
+            e.pso(&self.gpu.pso("k_noop"));
+            e.dispatch((1, 1, 1), 1);
+            e.end();
+            return;
         }
         let mut row0 = Vec::with_capacity(spans.len());
         {
