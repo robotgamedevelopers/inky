@@ -5,12 +5,11 @@
   "wired_limit_mb": 118000,
   "production_port": 8096,
   "bench_port": 18096,
-  "cards_per_lane": 1.5,
   "max_spans": 128,
-  "serve": [
-    "serve", "-m", "{model}", "-c", "131072", "-n", "16384",
-    "--lanes", "{width}", "--queue", "64", "--loopcd", "0.3",
-    "--effort", "low", "--bind", "{bind}", "--record-dir", "{records}", "--spill-dir", "{spill}"
+  "replay": [
+    "--force-stream",
+    "--measure-headroom"
   ],
-  "replay": ["--force-stream", "--measure-headroom"]
+  "busy_window_s": 120,
+  "plateau_margin": 0.05
 }

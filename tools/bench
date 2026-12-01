@@ -5,7 +5,6 @@ import contextlib
 import csv
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import platform
@@ -17,10 +16,14 @@ import tempfile
 import time
 import urllib.request
 
-from benchlib.results import comparisons, health_metrics, hourly_rates, idle_interval, replay_row, sweep_result
+from benchlib.results import (comparisons, health_metrics, idle_interval, measurement_for,
+                                publish_metrics, replay_row, run_measured_legs, stage_inputs, sweep_result)
+from benchlib.soak import STILL_RUNNING, ServerExited, recovering_soak, stop_processes
+from benchlib.wrapper import serve_argv
 
 TOOLS = Path(__file__).resolve().parent
 PROFILE = TOOLS / "benchlib/fleet.json"
+WRAPPER = TOOLS.parent / "scripts" / "inky-fleet-serve.sh"
 
 
 def guard(profile):
@@ -38,18 +41,22 @@ def guard(profile):
                 probe.bind((address, port))
 
 
+TRACKED = []
+
+
 @contextlib.contextmanager
 def running(argv, **kwargs):
     proc = subprocess.Popen(argv, **kwargs)
+    TRACKED.append(proc)
     try:
         yield proc
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+        stop_processes([proc])
+
+
+def on_hangup(signum, _frame):
+    stop_processes(TRACKED)
+    raise SystemExit(128 + signum)
 
 
 def health(url):
@@ -63,8 +70,9 @@ def health(url):
 def wait_ready(server, url):
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
-        if server.poll() is not None:
-            raise RuntimeError(f"server exited with {server.returncode}")
+        code = server.poll()
+        if code is not None:
+            raise ServerExited(code)
         try:
             return health(url)
         except (OSError, RuntimeError):
@@ -84,106 +92,197 @@ def table(directory, name, rows, note=""):
                                            + "\n\n" + note + "\n")
 
 
-def soak(command, directory, hours, server, url, width):
-    events = directory / "completion-events.tsv"
-    command += ["--duration", f"{hours}h", "--events", events]
-    start = time.monotonic()
-    previous_time = start
-    previous_active = None
-    idle = observed = 0.0
-    status = "interrupted"
-    with (directory / "samples.tsv").open("w", buffering=1) as stream:
-        samples = csv.writer(stream, delimiter="\t")
-        samples.writerow(["elapsed_s", "server_pid", "rss_bytes", "active_lanes",
-                          "observed_s", "estimated_idle_lane_s"])
-        try:
-            with running(command) as client:
-                while True:
-                    if server.poll() is not None:
-                        status = f"server exited ({server.returncode})"
-                        raise RuntimeError(status)
-                    try:
-                        active = health(url)["active_lanes"]
-                    except (OSError, RuntimeError):
-                        active = None
-                    rss = subprocess.run(["ps", "-o", "rss=", "-p", str(server.pid)],
-                                         capture_output=True, text=True).stdout.strip()
-                    now = time.monotonic()
-                    interval = now - previous_time
-                    estimate = idle_interval(width, previous_active, active, interval)
-                    if estimate is not None:
-                        idle += estimate
-                        observed += interval
-                    samples.writerow([now - start, server.pid, int(rss) * 1024 if rss.isdigit() else "n/a",
-                                      active if active is not None else "n/a", observed, idle])
-                    previous_time, previous_active = now, active
-                    try:
-                        code = client.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        continue
-                    if code:
-                        status = f"replay exited ({code})"
-                        raise RuntimeError(status)
-                    status = "completed"
-                    break
-        finally:
-            if events.exists():
-                with events.open() as source:
-                    hours_report = hourly_rates(source, time.monotonic() - start)
-                if hours_report:
-                    table(directory, "hourly", hours_report)
-            table(directory, "soak", [dict(status=status, server_pid=server.pid,
-                                           unexpected_server_exits=int(server.poll() is not None),
-                                           restarts=0, observed_s=observed, estimated_idle_lane_s=idle)])
-
-
-def run_leg(args, profile, replay, directory, binary, width):
-    directory.mkdir()
-    bind = f"127.0.0.1:{profile['bench_port']}"
-    url = "http://" + bind
-    with tempfile.TemporaryDirectory(dir=directory) as private, (directory / "server.log").open("w") as log:
-        spill = Path(private) / "spill"
-        records = Path(private) / "records"
-        spill.mkdir(mode=0o700)
-        records.mkdir(mode=0o700)
-        requested = profile["max_spans"] if width == "max" else width
-        substitutions = dict(width=requested, model=str(args.model), spill=spill, records=records, bind=bind)
-        argv = [item.format(**substitutions) for item in profile["serve"]]
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("INK_", "INKY_"))}
-        with running([binary, *argv], stdout=log, stderr=subprocess.STDOUT, env=env) as server:
-            initial = wait_ready(server, url)
-            (directory / "health-start.json").write_text(json.dumps(initial, indent=2))
-            wired = int(subprocess.check_output(["sysctl", "-n", "iogpu.wired_limit_mb"], text=True))
-            if wired != profile["wired_limit_mb"]:
-                raise RuntimeError(f"unexpected wired limit {wired} MB after readiness")
-            if width == "max":
-                width = initial["max_admitted_lanes"]
-            target = math.ceil(profile["cards_per_lane"] * width)
-            if initial["max_admitted_lanes"] < width:
-                raise RuntimeError(f"requested {width} lanes, server admits {initial['max_admitted_lanes']}")
-            tsv = directory / "replay.tsv"
-            command = [replay, "--url", url, "--input", args.input, "--lanes", str(width),
-                       "--server-pid", str(server.pid), "--out-tsv", tsv,
-                       "--out-md", directory / "replay.md", *profile["replay"]]
-            if args.mode == "soak":
-                soak(command, directory, args.hours, server, url, width)
-            else:
-                subprocess.run(command + ["--cards", str(target)], check=True)
-            final = health(url)
-            (directory / "health-end.json").write_text(json.dumps(final, indent=2))
-            row = replay_row(tsv.read_text(), width)
-            row.update(health_metrics(final))
-            completed = int(row["cards_completed"])
-            enough = completed > 0 if args.mode == "soak" else completed == target
-            return row, enough and int(row["errors"]) == 0
-
-
 def digest(path):
     hasher = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             hasher.update(chunk)
     return hasher.hexdigest()
+
+
+def card_count(path):
+    with path.open() as handle:
+        return sum(1 for line in handle if line.strip())
+
+
+def cleared_env():
+    return {key: value for key, value in os.environ.items() if not key.startswith(("INK_", "INKY_"))}
+
+
+def wired_limit(profile):
+    wired = int(subprocess.check_output(["sysctl", "-n", "iogpu.wired_limit_mb"], text=True))
+    if wired != profile["wired_limit_mb"]:
+        raise RuntimeError(f"unexpected wired limit {wired} MB after readiness")
+
+
+def admitted_width(initial, width):
+    if width == "max":
+        width = initial["max_admitted_lanes"]
+    if initial["max_admitted_lanes"] < width:
+        raise RuntimeError(f"requested {width} lanes, server admits {initial['max_admitted_lanes']}")
+    return width
+
+
+def replay_argv(replay, url, fixture, width, server, tsv, markdown, extra):
+    return [str(replay), "--url", url, "--input", str(fixture), "--lanes", str(width),
+            "--server-pid", str(server.pid), "--out-tsv", str(tsv), "--out-md", str(markdown), *extra]
+
+
+def row_from_replay(tsv, width, code):
+    path = Path(tsv)
+    if not path.exists():
+        return {"error": f"replay exited ({code}) without a summary", "lanes": width}, False
+    row = publish_metrics(replay_row(path.read_text(), width))
+    completed = int(row["replay_completions"])
+    errors = int(row["errors"])
+    return row, code == 0 and completed > 0 and errors == 0
+
+
+def attach_health(row, valid, url, directory):
+    try:
+        final = health(url)
+    except (OSError, RuntimeError, TimeoutError, json.JSONDecodeError) as exc:
+        row = dict(row)
+        row["health_error"] = str(exc)
+        return row, False
+    (directory / "health-end.json").write_text(json.dumps(final, indent=2))
+    row = dict(row)
+    row.update(health_metrics(final))
+    return row, valid
+
+
+def sample_once(url, server, width, state, telemetry, samples):
+    now = time.monotonic()
+    try:
+        active = health(url)["active_lanes"]
+    except (OSError, RuntimeError, TimeoutError, json.JSONDecodeError, KeyError):
+        active = None
+    rss = subprocess.run(["ps", "-o", "rss=", "-p", str(server.pid)],
+                         capture_output=True, text=True).stdout.strip()
+    estimate = None
+    if state["previous_time"] is not None and state["previous_active"] is not None and active is not None:
+        try:
+            estimate = idle_interval(width, state["previous_active"], active, now - state["previous_time"])
+        except ValueError:
+            estimate = None
+    if estimate is not None:
+        telemetry["estimated_idle_lane_s"] += estimate
+        telemetry["observed_s"] += now - state["previous_time"]
+    samples.writerow([
+        now - state["start"], server.pid, int(rss) * 1024 if rss.isdigit() else "n/a",
+        active if active is not None else "n/a", telemetry["observed_s"], telemetry["estimated_idle_lane_s"]])
+    state["previous_time"] = now
+    state["previous_active"] = active
+
+
+def summed_errors(directory, width):
+    total = 0
+    found = False
+    for path in sorted(directory.glob("replay-events-*.tsv")):
+        found = True
+        total += int(replay_row(path.read_text(), width)["errors"])
+    if not found:
+        return None
+    return total
+
+
+def run_soak(args, profile, replay, directory, binary, width, wrapper_text, url, bind):
+    """One wall-clock deadline. A serve exit restarts until the cap; partial events stay."""
+    env = cleared_env()
+    telemetry = {"observed_s": 0.0, "estimated_idle_lane_s": 0.0}
+    state = {"previous_time": None, "previous_active": None, "start": time.monotonic(), "ready": False}
+    log = (directory / "server.log").open("a")
+    samples_file = (directory / "samples.tsv").open("w", buffering=1)
+    samples = csv.writer(samples_file, delimiter="\t")
+    samples.writerow(["elapsed_s", "server_pid", "rss_bytes", "active_lanes",
+                      "observed_s", "estimated_idle_lane_s"])
+    outcome = None
+
+    def launch_server():
+        argv = serve_argv(binary, args.model, bind, width, wrapper_text)
+        proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env=env)
+        TRACKED.append(proc)
+        return proc
+
+    def wait_ready_cb(server):
+        info = wait_ready(server, url)
+        wired_limit(profile)
+        if not state["ready"]:
+            if info["max_admitted_lanes"] < width:
+                raise RuntimeError(
+                    f"requested {width} lanes, server admits {info['max_admitted_lanes']}")
+            (directory / "health-start.json").write_text(json.dumps(info, indent=2))
+            state["ready"] = True
+        return info
+
+    def launch_replay(remaining, events_path, server):
+        millis = max(1, int(remaining * 1000))
+        tsv = directory / f"replay-{events_path.stem}.tsv"
+        markdown = directory / f"replay-{events_path.stem}.md"
+        command = replay_argv(replay, url, args.input, width, server, tsv, markdown, profile["replay"])
+        command += ["--duration", f"{millis}ms", "--events", str(events_path)]
+        proc = subprocess.Popen(command)
+        TRACKED.append(proc)
+        return proc
+
+    def watch(server, replay):
+        if server.poll() is None:
+            sample_once(url, server, width, state, telemetry, samples)
+        try:
+            return replay.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            return STILL_RUNNING
+
+    try:
+        outcome = recovering_soak(
+            directory, args.hours * 3600, launch_server, wait_ready_cb, launch_replay, watch,
+            telemetry=telemetry, set_size=args.set_size)
+        with (directory / "soak.tsv").open() as handle:
+            summary = list(csv.DictReader(handle, delimiter="\t"))[0]
+        errors = summed_errors(directory, width)
+        row = {
+            "lanes": width,
+            "status": summary["status"],
+            "restarts": summary["restarts"],
+            "replay_completions": summary["replay_completions"],
+            "passes": summary["passes"],
+            "errors": "n/a" if errors is None else errors,
+        }
+        valid = (summary["status"] == "completed" and int(summary["replay_completions"]) > 0
+                 and errors == 0)
+        if outcome.server is not None and outcome.server.poll() is None:
+            row, valid = attach_health(row, valid, url, directory)
+        return row, valid
+    finally:
+        samples_file.close()
+        if outcome is not None and outcome.server is not None:
+            stop_processes([outcome.server])
+        log.close()
+
+
+def run_leg(args, profile, replay, directory, binary, width):
+    directory.mkdir()
+    bind = f"127.0.0.1:{profile['bench_port']}"
+    url = "http://" + bind
+    wrapper_text = WRAPPER.read_text()
+    if args.mode == "soak":
+        return run_soak(args, profile, replay, directory, binary, width, wrapper_text, url, bind)
+    env = cleared_env()
+    requested = profile["max_spans"] if width == "max" else width
+    measurement = measurement_for(profile)
+    with (directory / "server.log").open("w") as log:
+        argv = serve_argv(binary, args.model, bind, requested, wrapper_text)
+        with running(argv, stdout=log, stderr=subprocess.STDOUT, env=env) as server:
+            initial = wait_ready(server, url)
+            (directory / "health-start.json").write_text(json.dumps(initial, indent=2))
+            wired_limit(profile)
+            width = admitted_width(initial, width)
+            tsv = directory / "replay.tsv"
+            command = replay_argv(replay, url, args.input, width, server, tsv,
+                                  directory / "replay.md", profile["replay"])
+            completed = subprocess.run(command + ["--duration", f"{measurement['duration_s']}s"], check=False)
+            row, valid = row_from_replay(tsv, width, completed.returncode)
+            return attach_health(row, valid, url, directory)
 
 
 def main():
@@ -223,16 +322,35 @@ def main():
     fixture_digest = digest(args.input)
     if fixture_digest != profile["fixture_sha256"]:
         parser.error("fleet capture differs from the checked-in SHA-256 pin")
+    args.set_size = card_count(args.input)
+    if args.set_size < 1:
+        parser.error("fleet capture has no cards")
+    measurement = measurement_for(profile)
     args.out = args.out.resolve()
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     (args.out / "profile.json").write_bytes(PROFILE.read_bytes())
-    binaries = {"A": digest(args.base)}
+    sources = {"base": args.base, "model": args.model, "fixture": args.input}
     if args.candidate:
-        binaries["B"] = digest(args.candidate)
-    manifest = dict(mode=args.mode, hours=args.hours, binaries=binaries, widths=widths, repeats=args.repeats, model=str(args.model),
-                    fleet_input=str(args.input), fixture_sha256=fixture_digest, profile_sha256=digest(PROFILE))
+        sources["candidate"] = args.candidate
+    staged = stage_inputs(args.out / "inputs", sources)
+    binaries = {"A": staged["base"]["sha256"]}
+    if args.candidate:
+        binaries["B"] = staged["candidate"]["sha256"]
+    manifest = dict(
+        mode=args.mode, hours=args.hours, binaries=binaries, widths=widths, repeats=args.repeats,
+        model=str(args.model), fleet_input=str(args.input), fixture_sha256=fixture_digest,
+        profile_sha256=digest(PROFILE), measurement=measurement, inputs=staged)
     (args.out / "run.json").write_text(json.dumps(manifest, indent=2))
-    rows = []
+    items = []
+    leg_number = 0
+    builds = "ABBA" if args.mode == "ab" else "A"
+    for repeat in range(1, args.repeats + 1):
+        for width in widths:
+            for build in builds:
+                leg_number += 1
+                binary = args.base if build == "A" else args.candidate
+                items.append(dict(leg=leg_number, repeat=repeat, width=width, build=build, binary=binary))
+    seen = []
     with running(["caffeinate", "-dimsu", "-w", str(os.getpid())]), tempfile.TemporaryDirectory() as scratch:
         fixture = Path(scratch) / args.input.name
         shutil.copyfile(args.input, fixture)
@@ -241,22 +359,30 @@ def main():
         args.input = fixture
         replay = Path(scratch) / "replay"
         subprocess.run(["go", "build", "-o", replay, "."], cwd=TOOLS / "replay", check=True)
-        for repeat in range(1, args.repeats + 1):
-            for width in widths:
-                for build in ("ABBA" if args.mode == "ab" else "A"):
-                    leg = len(rows) + 1
-                    binary = args.base if build == "A" else args.candidate
-                    row, valid = run_leg(args, profile, replay, args.out / f"leg-{leg}", binary, width)
-                    rows.append(dict(leg=leg, repeat=repeat, build=build, **row))
-                    table(args.out, "legs", rows)
-                    if not valid:
-                        raise RuntimeError("incomplete or errored replay, see legs.tsv")
-            if args.mode == "ab":
-                table(args.out, "comparison", comparisons(rows))
-        if args.mode == "sweep":
-            table(args.out, "legs", rows, sweep_result(rows))
+
+        def start_leg(item):
+            row, valid = run_leg(args, profile, replay, args.out / f"leg-{item['leg']}",
+                                 item["binary"], item["width"])
+            full = dict(leg=item["leg"], repeat=item["repeat"], build=item["build"], **row)
+            seen.append(full)
+            table(args.out, "legs", seen)
+            if args.mode == "ab" and valid and len(seen) % 4 == 0:
+                table(args.out, "comparison", comparisons(seen))
+            return full, valid
+
+        rows, error = run_measured_legs(items, start_leg, lambda: guard(profile))
+    note = ""
+    if args.mode == "sweep" and error is None and rows:
+        note = sweep_result(rows, profile["plateau_margin"])
+    if rows:
+        table(args.out, "legs", rows, note)
+    if args.mode == "ab" and error is None:
+        table(args.out, "comparison", comparisons(rows))
+    if error:
+        raise RuntimeError(error)
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *_: exit(143))
+    signal.signal(signal.SIGHUP, on_hangup)
+    signal.signal(signal.SIGTERM, on_hangup)
     main()

@@ -1,3 +1,4 @@
+from pathlib import Path
 import csv
 import io
 import math
@@ -61,15 +62,86 @@ def comparisons(rows):
     return results
 
 
-def sweep_result(rows):
+def rate_of(row):
+    if "replay_completions_per_h" in row:
+        return float(row["replay_completions_per_h"])
+    return float(row["cards_per_hour"])
+
+
+def sweep_result(rows, margin=0.05):
+    """A rung is a plateau only when it falls by more than the noise margin."""
+    if not 0 <= margin < 1:
+        raise ValueError("plateau margin must be in [0, 1)")
     widths = sorted({row["lanes"] for row in rows}, key=int)
     previous = None
     for width in widths:
-        rate = median(float(row["cards_per_hour"]) for row in rows if row["lanes"] == width)
-        if previous and rate <= previous[1]:
+        rate = median(rate_of(row) for row in rows if row["lanes"] == width)
+        if previous and rate < previous[1] * (1 - margin):
             return f"First plateau at {width} lanes. Use {previous[0]} lanes."
         previous = width, rate
     return f"No plateau observed. Highest tested width: {widths[-1]}."
+
+
+def publish_metrics(row):
+    out = dict(row)
+    if "cards_per_hour" in out:
+        out["replay_completions_per_h"] = out.pop("cards_per_hour")
+    if "cards_completed" in out:
+        out["replay_completions"] = out.pop("cards_completed")
+    return out
+
+
+def soak_passes(completions, set_size):
+    if set_size <= 0:
+        raise ValueError("card set is empty")
+    return completions / set_size
+
+
+def measurement_for(profile):
+    """One fixed busy window and the full fixture, for every width."""
+    if "cards_per_lane" in profile or "serve" in profile:
+        raise ValueError("profile still carries a hand-copied serve or a width-scaled card count")
+    window = int(profile["busy_window_s"])
+    if window < 1:
+        raise ValueError("busy window must be positive")
+    return {"duration_s": window, "card_set": "fixture"}
+
+
+def run_measured_legs(items, start_leg, guard):
+    """Run each leg, re-check the guard, and keep a failing leg's row."""
+    rows = []
+    error = None
+    for index, item in enumerate(items, start=1):
+        try:
+            guard()
+            row, valid = start_leg(item)
+        except Exception as exc:
+            row, valid = {"error": str(exc)}, False
+        if isinstance(item, dict):
+            for key in ("leg", "repeat", "build"):
+                if key in item and key not in row:
+                    row[key] = item[key]
+            row.setdefault("leg", index)
+        rows.append(row)
+        if not valid:
+            error = row.get("error") or "incomplete or errored replay, see legs.tsv"
+            break
+    return rows, error
+
+
+def stage_inputs(directory, paths):
+    import hashlib
+    import shutil
+    directory = Path(directory)
+    directory.mkdir(mode=0o700)
+    staged = {}
+    for label, source in paths.items():
+        source = Path(source)
+        target = directory / f"{label}-{source.name}"
+        shutil.copy2(source, target)
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        staged[label] = {"sha256": digest, "file": target.name}
+    return staged
 
 
 def hourly_rates(events, fallback_seconds):
@@ -98,8 +170,8 @@ def hourly_rates(events, fallback_seconds):
         # A completion exactly on the final boundary belongs to the final window.
         if hour == math.ceil(elapsed / 3600) - 1:
             cards += counts.get(hour + 1, 0)
-        rows.append(dict(hour=hour + 1, seconds=seconds, cards_completed=cards,
-                         cards_per_hour=cards * 3600 / seconds))
+        rows.append(dict(hour=hour + 1, seconds=seconds, replay_completions=cards,
+                         replay_completions_per_h=cards * 3600 / seconds))
     return rows
 
 
