@@ -141,4 +141,134 @@ mod tests {
         }
         assert!(saw_prefill && saw_decode);
     }
+
+    const CAP: usize = 1024;
+    const CHUNK: usize = 4096;
+    const PREFILL_US_PER_TOKEN: u64 = 25; // synthetic: a 4096-token step is 102.4 ms
+    const DECODE_STEP_US: u64 = 10_000;
+
+    fn prefill_tokens(plan: &ServeStepPlan) -> usize {
+        match plan {
+            ServeStepPlan::Prefill(spans) => spans.iter().map(|&(_, _, n)| n).sum(),
+            ServeStepPlan::Decode(_) => 0,
+        }
+    }
+
+    /// One prefiller with a long prompt and one waiting decoder: the contended prefill step,
+    /// its tokens and the effective budget the planner returns, at the cap and without it.
+    #[test]
+    fn prefill_cap_bounds_the_contended_step_and_reports_its_budget() {
+        let prefill = ServeLaneInput { runnable: true, n_past: 0, pf_end: 16384, has_pending_decode: false };
+        let decode = ServeLaneInput { runnable: true, n_past: 128, pf_end: 128, has_pending_decode: true };
+        for (limit, want) in [(CAP, CAP), (usize::MAX, CHUNK)] {
+            let mut planner = ServeStepPlanner::new(2, SERVE_STEP_MAX_BYPASS).with_prefill_share(SERVE_PREFILL_SHARE);
+            planner.on_admit(0);
+            planner.on_admit(1);
+            let (plan, effective) = planner.plan_with_prefill_limit(&[prefill, decode], CHUNK, 64, limit);
+            let plan = plan.expect("both classes wait, so a step is planned");
+            assert!(matches!(plan, ServeStepPlan::Prefill(_)), "share starts at 0, so prefill goes first: {plan:?}");
+            assert_eq!(effective, want, "limit {limit}");
+            assert_eq!(prefill_tokens(&plan), want, "limit {limit}");
+        }
+        // Uncontended (no decoder waiting): the cap never applies.
+        let mut planner = ServeStepPlanner::new(1, SERVE_STEP_MAX_BYPASS).with_prefill_share(SERVE_PREFILL_SHARE);
+        planner.on_admit(0);
+        let (plan, effective) = planner.plan_with_prefill_limit(&[prefill], CHUNK, 64, CAP);
+        assert_eq!((prefill_tokens(&plan.unwrap()), effective), (CHUNK, CHUNK));
+    }
+
+    /// More runnable lanes than the cap: the effective budget rises to one token per runnable
+    /// lane, and every prefiller at the reservation threshold gets a span in each prefill step.
+    #[test]
+    fn prefill_cap_keeps_the_per_lane_floor_and_the_ceiling_reservation() {
+        let n = CAP + 6;
+        let w = 3;
+        let mut planner = ServeStepPlanner::new(n, w).with_prefill_share(SERVE_PREFILL_SHARE);
+        let mut inputs = vec![ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 20, has_pending_decode: false }; n];
+        inputs[0] = ServeLaneInput { runnable: true, n_past: 1, pf_end: 1, has_pending_decode: true };
+        for i in 0..n {
+            planner.on_admit(i);
+        }
+        let mut prefill_steps = 0;
+        let mut reserved_seen = 0;
+        for _ in 0..24 {
+            let dec_wait = planner.wait_ticks(0);
+            let reserve_at = if dec_wait + 1 >= w { w - 1 } else { w };
+            let at_ceiling: Vec<usize> = (1..n).filter(|&i| planner.wait_ticks(i) >= reserve_at).collect();
+            let (plan, effective) = planner.plan_with_prefill_limit(&inputs, CHUNK, 64, CAP);
+            let (micros, work) = match plan.unwrap() {
+                ServeStepPlan::Prefill(spans) => {
+                    prefill_steps += 1;
+                    assert_eq!(effective, n, "the floor lifts the cap to one token per runnable lane");
+                    let tokens: usize = spans.iter().map(|&(_, _, c)| c).sum();
+                    assert!(tokens <= n);
+                    let served: std::collections::BTreeSet<usize> = spans.iter().map(|&(i, _, _)| i).collect();
+                    for &i in &at_ceiling {
+                        assert!(served.contains(&i), "lane {i} at wait >= {reserve_at} got no span");
+                    }
+                    reserved_seen += at_ceiling.len();
+                    for (i, pos, c) in spans {
+                        assert_eq!(inputs[i].n_past, pos);
+                        inputs[i].n_past += c;
+                    }
+                    (tokens as u64 * PREFILL_US_PER_TOKEN, tokens)
+                }
+                ServeStepPlan::Decode(lanes) => {
+                    assert_eq!(effective, CHUNK, "a decode step is not shortened");
+                    inputs[0].n_past += 1;
+                    inputs[0].pf_end += 1;
+                    (DECODE_STEP_US, lanes.len())
+                }
+            };
+            charge(&mut planner, std::time::Duration::from_micros(micros), work);
+            planner.complete_step();
+        }
+        assert!(prefill_steps > 0 && reserved_seen > 0, "the reservation was exercised ({prefill_steps} steps, {reserved_seen} lanes)");
+    }
+
+    /// From the start of contention, the steps and the synthetic step time until the waiting
+    /// decoder is dispatched, at the cap and without it.
+    fn decoder_wait(limit: usize) -> (u32, u64) {
+        let mut planner = ServeStepPlanner::new(2, SERVE_STEP_MAX_BYPASS).with_prefill_share(SERVE_PREFILL_SHARE);
+        planner.on_admit(0);
+        planner.on_admit(1);
+        let mut inputs = [
+            ServeLaneInput { runnable: true, n_past: 0, pf_end: 30_000, has_pending_decode: false },
+            ServeLaneInput { runnable: true, n_past: 128, pf_end: 128, has_pending_decode: true },
+        ];
+        let (mut steps, mut waited_us) = (0, 0);
+        loop {
+            let (plan, _) = planner.plan_with_prefill_limit(&inputs, CHUNK, 64, limit);
+            match plan.unwrap() {
+                ServeStepPlan::Decode(lanes) => {
+                    assert_eq!(lanes, [1]);
+                    return (steps, waited_us);
+                }
+                ServeStepPlan::Prefill(spans) => {
+                    let tokens: usize = spans.iter().map(|&(_, _, c)| c).sum();
+                    for (i, _, c) in spans {
+                        inputs[i].n_past += c;
+                    }
+                    let us = tokens as u64 * PREFILL_US_PER_TOKEN;
+                    charge(&mut planner, std::time::Duration::from_micros(us), tokens);
+                    planner.complete_step();
+                    steps += 1;
+                    waited_us += us;
+                    assert!(steps <= SERVE_STEP_MAX_BYPASS, "decoder bypassed past W");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefill_cap_shortens_the_decoders_wait_not_its_step_count() {
+        let (capped_steps, capped_us) = decoder_wait(CAP);
+        let (open_steps, open_us) = decoder_wait(usize::MAX);
+        // The share decides how many prefill steps go first; the cap only makes each one shorter.
+        assert_eq!(capped_steps, open_steps);
+        assert_eq!(capped_steps, 1);
+        assert_eq!(capped_us, CAP as u64 * PREFILL_US_PER_TOKEN);
+        assert_eq!(open_us, CHUNK as u64 * PREFILL_US_PER_TOKEN);
+        assert!(capped_us < open_us);
+    }
 }
