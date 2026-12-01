@@ -1507,7 +1507,7 @@
    ))
   (:id "t-research-prefill-share" :type :task :title "Prefill share by GPU time or TTFT deadline, not ticks" :state :todo
    :evidence ("src/scheduler.rs:2490-2495" "docs/LANE-SWEEP.md (6C)")
-   :note "Give prefill lanes a GPU-time share or a TTFT deadline instead of one 4K chunk every 17 decode steps (W=16). Measured: TTFT p50 27.7 s, p95 74.5 s at 64 lanes on a 116:1 prompt-to-completion workload. Exact. Low cost. From Rowan's study of the repo.")
+   :note "The shipped controller targets 60% of capped contended step time for prefill, subject to the 16-step bypass ceiling. The earlier 64-client replay measured TTFT p50 27.7 s and p95 74.5 s on a 116:1 prompt-to-completion workload. Validate the controller under real tool-return traffic through t-width-prefill-admission.")
   (:id "t-research-prefill-bisect" :type :task :title "Bisect the v2.0.0 long-prefill gap (kv4 vs fp16 A/B)" :state :todo
    :evidence ("docs/PERFORMANCE.md:32" "docs/PERFORMANCE.md:146" "docs/DESIGN.md:90")
    :note "Same-harness A/B of kv4 vs fp16 cold prefill, then stack prefill-partials. Measured: 943 tok/s to 20K vs 3,611 tok/s exact; 89 vs 875 tok/s at 128K-256K. Measurement first, exact. Low cost. From Rowan's study of the repo.")
@@ -1596,6 +1596,9 @@
   (:id "width" :type :roadmap :title "Width: the best local model for nova-sprint (2026-11-29)"
    :rows (
      ("width-done" "Definition of done: the best local model we can run on the MacBook Pro for nova-sprint, measured by the schema benchmark; frozen to maintenance when gains flatten")
+     ("width-sprint-bench" "Gate serving changes on referee-passing sprint cards per wall hour and paired pass rate")
+     ("width-returning-prompts" "Measure how much of a returning tool turn can be reused and where reuse is lost")
+     ("width-returning-reuse" "Reduce repeated prompt processing across independent cards at production width")
      ("width-prefill-admission" "Chunked-prefill admission tuned while other lanes decode, with no new kernels first")
      ("width-card-prefix-kv" "Shared prefix KV for lanes working the same card")
      ("width-lane-memory" "Memory per lane, measured at nova-sprint's real contexts and cut where lanes are memory-bound")
@@ -1604,6 +1607,9 @@
    :columns (("done" "done"))
    :cells (
      ("width-done" "done" "t-width-done")
+     ("width-sprint-bench" "done" "t-width-sprint-bench")
+     ("width-returning-prompts" "done" "t-width-returning-prompts")
+     ("width-returning-reuse" "done" "t-width-returning-reuse")
      ("width-prefill-admission" "done" "t-width-prefill-admission")
      ("width-card-prefix-kv" "done" "t-width-card-prefix-kv")
      ("width-lane-memory" "done" "t-width-lane-memory")
@@ -1626,7 +1632,16 @@
   (:id "t-width-done" :type :task :title "Definition of done: the best local model on the MacBook Pro for nova-sprint" :state :todo
    :note "Why: inky needs an end, or speed work never stops. Done means the best local model we can run on the MacBook Pro (M5 Max) for nova-sprint, measured by nova-sprint's schema benchmark (unique accepted cards merged per wall hour, the conformance curve, cost and the difficulty ceiling; nova-sprint docs/roadmap.sexp, width-measure). When successive changes stop moving that score, inky is frozen to maintenance.")
   (:id "t-width-prefill-admission" :type :task :title "Chunked-prefill admission tuning while others decode" :state :todo
-   :note "Why: at width, new cards' long prompts arrive while other lanes decode, and today one 4K chunk every 17 decode steps gives TTFT p50 27.7 s at 64 lanes (t-research-prefill-share). Tune admission (chunk size, share, deadlines) with the kernels as they are before any new kernel work. Measure: TTFT p50/p95 for a newly admitted lane and decode tok/s of the running lanes, at the widths nova-sprint uses; the benchmark score.")
+   :note "In a v2.0.4 sprint-bench window, 28 forced prefill steps took 90.84 s while contended decode took 4.01 s. Measure completed batch sizes and phase times. On the same returning-tool trace, compare today's fixed chunk with a smaller prefill token budget when other lanes are ready to decode. Test short and long prompts, p95 first-token latency, gaps between emitted tokens, full-card timeouts and the existing runnable-lane starvation bound. Keep the step budget large enough to serve every runnable lane at its bypass ceiling. Keep a change only after the paired sprint-bench gate.")
+  (:id "t-width-sprint-bench" :type :task :title "Establish a paired, end-to-end sprint-bench performance gate" :state :todo
+   :evidence ("docs/FLEET-SPRINT.md")
+   :note "Pin cards, BASEs, graders, model, agent and wall budget. Run v2.0.4 default and exact as separate baselines at their observed admission widths. For changes to default, compare against default in mirrored rounds. Publish paired passes, losses and gains per language, wall-clock passing cards per hour, timeouts, and median card time. Separate ramp, sustained width and drain. Establish run-to-run variation before setting a regression threshold.")
+  (:id "t-width-returning-prompts" :type :task :title "Account for returning tool prompts at width" :state :todo
+   :evidence ("docs/FLEET-SPRINT.md" "src/serve/block_cache.rs" "src/scheduler.rs")
+   :note "Match successive requests from the same attempt. Measure eligible common prefix, credited exact reuse, actual shifted-span reuse, newly processed tokens, and cache pressure at return. Distinguish an early request change from an unavailable checkpoint. Alongside contended wall time record actual tokens and lanes per completed prefill and decode batch. Keep request contents within the recording boundary and operator cache counters restricted. Validate attribution with known unchanged, changed and cold-prefix controls.")
+  (:id "t-width-returning-reuse" :type :task :title "Reuse returning tool-turn prefixes under production pressure" :state :todo
+   :evidence ("https://github.com/robotgamedevelopers/inky/pull/173" "src/serve/block_cache.rs")
+   :note "Choose the experiment from matched returns. When stable token prefixes lose their checkpoint, evaluate the retention work in #173 at actual return intervals and within the existing memory budget. When an early prompt change defeats an otherwise stable prefix, repair the responsible serialization or harness path with equivalent model-visible semantics. Measure fresh prefill tokens per return and prefill wall time. Check changed-prefix correctness, cache namespace isolation, memory high-water and paired card outcomes before adopting a change.")
   (:id "t-width-card-prefix-kv" :type :task :title "Shared prefix KV for lanes working the same card" :state :todo
    :note "Why: nova-sprint's intelligence strategies (best-of-N, writer and reviewer, parallel readers) put several lanes on one card, with the same long prefix (system prompt, card, code read so far). The block cache shares matching prefix blocks; this makes sure lanes on one card actually hit it (aligned start points, the card's prefix kept warm while any of its lanes lives) and counts the misses. Kernel-level shared-prefix attention is t-research-shared-prefix-attn. Measure: prefix hit rate and prefill seconds per lane for N lanes on one card, against N separate cards.")
   (:id "t-width-lane-memory" :type :task :title "Memory per lane" :state :todo

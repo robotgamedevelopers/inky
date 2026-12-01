@@ -2,6 +2,20 @@
 
 `inky serve` runs on Apple M5 Mac hosts and serves OpenAI Chat Completions (`/v1/chat/completions`) and Anthropic Messages (`/v1/messages`) over loopback or authenticated private networks (RFC 1918, RFC 6598 CGNAT, and RFC 4193 IPv6 ULA, validated by `serve::is_private_ip` in [`src/serve.rs`](../src/serve.rs)).
 
+## Measuring real card throughput with sprint-bench
+
+Run the production agent on fresh copies of the proven card bases. The fleet workers host the agents, their tools, builds and graders. The M5 Max serves inference. Refill client seats as attempts finish, up to the admitted lane count. Record both client concurrency and observed service occupancy.
+
+The score is **distinct cards that pass the public gate and private referee per elapsed wall hour**, alongside **cards passed out of cards attempted**. Count timeouts and failed attempts. Record infrastructure failures and any excluded brief defects separately with their denominators. Report median card time and pass rate by language, plus passing cards per hour for the whole run and for the sustained-width interval. Preserve ramp and drain in the whole-run clock.
+
+For a candidate, pin the card roster and order, bases, harness, model, grader, budget and initial cache conditions. Compare baseline and candidate in mirrored order on the same M5 Max. Record binary revisions, actual admission, health, memory use and per-card verdict changes. The first 174-card default versus exact comparison establishes two mode baselines. A serving optimization needs a separate same-mode comparison. Keep it when throughput gains repeat beyond baseline variation and paired quality holds.
+
+During a slow run, first measure prompt processing and decoding over the same wall interval. Track completed batch size, forced prompt work, time to first token and stalls between output tokens. Compare returning prompts for exact or shifted reuse before changing retention or scheduling policy. A linked turn replay shortens iteration; the final comparison uses independently graded card attempts.
+
+For an opt-in recording, use one distinct `X-Inky-Card-Id` per serial agent attempt and verify the proxy preserves it. From one recorder run, with those confirmed IDs listed one per line, run `python3 tools/record_prefix.py --serial-card-ids ids.txt < recording.jsonl` inside the private recording workspace. It compares adjacent turns and reports whether leading messages, tool definitions or system instructions changed, alongside recorded timings. Its prefix measure counts equal JSON messages and bytes. Tokenizer-level equality and cache residency require separate engine observations.
+
+On the first v2.0.4 default run, a five-minute sample averaged **63.81 occupied lanes, 99% GPU utilization and 7.93 emitted tokens/s**. In a separate 97-second window, 28 forced prompt batches consumed **90.84 seconds**, with **4.01 seconds** of contended decode. In the 17-minute interval around those samples, all 75 requests matched to the detailed server log received zero exact-prefix credit. That count leaves both prompt divergence and checkpoint availability open. The [64-lane release profile](releases/v2.0.4.md) starts timing after prefill and remains a useful decode regression test.
+
 ## 1. Service Wrapper (`scripts/inky-fleet-serve.sh`)
 
 [`scripts/inky-fleet-serve.sh`](../scripts/inky-fleet-serve.sh) launches `inky serve` bound to `INKY_BIND` (default `127.0.0.1:8096`, or any private-network `IP:PORT` supplied by the operator) with `--key-env INKY_SERVE_KEY`, `--kv8` (`INKY_KV8=1` default; set `INKY_KV8=0` for exact FP16 KV), `--lanes 64` (the M5 Max profile default, configurable with `INKY_LANES`), `-c 16384`, `-n 8192`, `--queue 128`, `--effort low`, and opt-in `--record-dir` (`INKY_RECORD_CARDS=1`):
