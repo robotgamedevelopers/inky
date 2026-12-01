@@ -5,6 +5,7 @@ mod cache_scheduler;
 mod cache_trace;
 mod dspark;
 mod engine;
+mod fairness;
 mod gguf;
 mod ikv;
 mod json_grammar;

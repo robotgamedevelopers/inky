@@ -238,6 +238,7 @@ impl Job {
     ) -> Self {
         let block_hashes: Arc<[u64]> = compute_block_hashes(&toks).into();
         let toks: Arc<[u32]> = toks.into();
+        out.fair(|sched| sched.arrive(seq, crate::record::now_ms()));
         Self {
             seq,
             queued_at,
@@ -421,6 +422,8 @@ struct JobOutputState {
     queued: AtomicUsize,
     cancelled: AtomicBool,
     terminal_sent: AtomicBool,
+    /// Fairness for this request. The connection thread and the scheduler share it.
+    sched: std::sync::Mutex<crate::fairness::RequestSched>,
 }
 
 struct JobOutput {
@@ -469,11 +472,20 @@ impl JobOutput {
             // Increment before publishing so the receiver never decrements an uncounted event.
             self.state.queued.fetch_add(1, Ordering::Relaxed);
         }
+        let is_tok = matches!(event, Ev::Tok(_));
         let result = self.tx.try_send(event).map_err(|_| ());
         if counts && result.is_err() {
             self.state.queued.fetch_sub(1, Ordering::Relaxed);
         }
+        if result.is_ok() && is_tok {
+            self.fair(|sched| sched.enqueue_output(1, crate::record::now_ms()));
+        }
         result
+    }
+
+    fn fair<R>(&self, f: impl FnOnce(&mut crate::fairness::RequestSched) -> R) -> R {
+        let mut sched = self.state.sched.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut sched)
     }
 }
 
@@ -696,6 +708,13 @@ impl Active {
         }
     }
     fn log_cancellation(&self, lane: usize) {
+        let phase = if self.n_past < self.pf_end {
+            crate::fairness::Phase::Prefill
+        } else {
+            crate::fairness::Phase::Decode
+        };
+        let (pos, end) = (self.n_past, self.pf_end);
+        self.job.out.fair(|sched| sched.cancel(phase, pos, end, crate::record::now_ms()));
         if self.n_past < self.pf_end {
             eprintln!(
                 "[serve] lane {lane}: client gone during prefill ({} of {} prompt tokens); lane freed #{} {}",
@@ -1455,6 +1474,13 @@ fn complete_ready_restores(
         }
         if planner.state(c.lane) == crate::scheduler::LaneState::Restoring {
             planner.finish_restore(c.lane);
+            let phase = if a.n_past < a.pf_end {
+                crate::fairness::Phase::Prefill
+            } else {
+                crate::fairness::Phase::Decode
+            };
+            let (pos, end) = (a.n_past, a.pf_end);
+            a.job.out.fair(|sched| sched.mark_runnable(phase, pos, end, crate::record::now_ms()));
             #[cfg(test)]
             if let Some(admissions) = admissions.as_mut() {
                 admissions.push([
@@ -1877,6 +1903,7 @@ fn scheduler(
                     break;
                 }
                 let QueuedJob { job: j, state } = queue.pop_front().unwrap();
+                j.out.fair(|sched| sched.admit(i, crate::record::now_ms()));
                 q_cursor += 1;
                 let j_max = j.max;
                 let j_len = j.toks.len();
@@ -1987,6 +2014,15 @@ fn scheduler(
                         cohort.invalidate_headroom();
                     }
                     planner.finish_restore(i);
+                    if let Some(active) = lanes[i].job.as_ref() {
+                        let phase = if active.n_past < active.pf_end {
+                            crate::fairness::Phase::Prefill
+                        } else {
+                            crate::fairness::Phase::Decode
+                        };
+                        let (pos, end) = (active.n_past, active.pf_end);
+                        active.job.out.fair(|sched| sched.mark_runnable(phase, pos, end, crate::record::now_ms()));
+                    }
                     #[cfg(test)]
                     if let Some(admissions) = admissions.as_mut() {
                         admissions.push([state, admitted, restoring, planner.state(i)]);
@@ -2292,6 +2328,7 @@ fn scheduler(
                         planner.on_finish(i);
                     }
                 }
+                note_fairness(&lanes, &step_inputs, &live_sp, &[], crate::record::now_ms());
                 if live_sp.is_empty() {
                     health.end_step_ok(Instant::now());
                     for cancelled_i in planner.complete_step() {
@@ -2446,6 +2483,8 @@ fn scheduler(
                     let Some(a) = l.job.as_mut() else { continue };
                     a.timing.prefill.add(t, elapsed);
                     a.n_past = p0 + t;
+                    let (pos, rows) = (a.n_past, t);
+                    a.job.out.fair(|sched| sched.commit_prefill(rows, pos, crate::record::now_ms()));
                     if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
                         // Cancel-in-step barrier: defer release until all step GPU work completes.
                         let _ = planner.request_cancel(i);
@@ -2487,6 +2526,7 @@ fn scheduler(
                 );
             }
             Some(crate::scheduler::ServeStepPlan::Decode(need_dec)) => {
+                note_fairness(&lanes, &step_inputs, &[], &need_dec, crate::record::now_ms());
                 health.begin_step(Instant::now());
                 // Opt-in DSpark speculative verification (`--dspark`):
                 // Enforces `check_verify_capacity` (`spans * (1 + k) <= lg_rows = 128`); any capacity
@@ -3181,7 +3221,14 @@ fn scheduler(
                         } else {
                             a.timing.generation.add(1, elapsed);
                         }
+                        let was_prefill = a.n_past < a.pf_end;
                         a.n_past += 1;
+                        let pos = a.n_past;
+                        if was_prefill {
+                            a.job.out.fair(|sched| sched.commit_prefill(1, pos, crate::record::now_ms()));
+                        } else {
+                            a.job.out.fair(|sched| sched.commit_decode(pos, crate::record::now_ms()));
+                        }
                         if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
                             let _ = planner.request_cancel(i);
                         } else {
@@ -3228,6 +3275,7 @@ fn scheduler(
                 }
             }
             None => {
+                note_fairness(&lanes, &step_inputs, &[], &[], crate::record::now_ms());
                 // No GPU work can proceed right now (e.g. cold SSD restore in flight or every
                 // Ready lane's output buffer is full). Wake immediately on restore completion.
                 if cache.has_inflight_restores() {
@@ -3304,12 +3352,15 @@ fn scheduler(
                     } else {
                         // Keep HTTP `cached_tokens` strictly equal to exact prefix-matched tokens (`a.cached`)
                         // so shifted-span stitching cannot leak cross-request substring matches via API usage.
+                        a.job.out.fair(|sched| sched.finish(crate::record::now_ms()));
+                        let mut timing = a.timing.snapshot();
+                        timing.sched = Some(a.job.out.fair(|sched| sched.snapshot()));
                         let _ = a.job.out.send(Ev::Done {
                             prompt: a.pf_end,
                             cached: a.cached,
                             gen: a.gen,
                             reason: r,
-                            timing: a.timing.snapshot(),
+                            timing,
                         });
                         planner.on_finish(i);
                     }
@@ -3323,6 +3374,29 @@ fn scheduler(
 }
 
 // ------------------------------------------------------------------------------------------------- HTTP
+
+fn note_fairness(
+    lanes: &[LaneS],
+    inputs: &[crate::scheduler::ServeLaneInput],
+    prefill: &[(usize, usize, usize)],
+    decode: &[usize],
+    now: u64,
+) {
+    for (i, inp) in inputs.iter().enumerate() {
+        if !inp.runnable {
+            continue;
+        }
+        let Some(active) = lanes.get(i).and_then(|l| l.job.as_ref()) else { continue };
+        if let Some(&(_, p0, t)) = prefill.iter().find(|sp| sp.0 == i) {
+            let tail = active.pf_end > 0 && p0.saturating_add(t) >= active.pf_end;
+            active.job.out.fair(|sched| sched.dispatch(crate::fairness::Phase::Prefill, t, tail, now));
+        } else if decode.contains(&i) {
+            active.job.out.fair(|sched| sched.dispatch(crate::fairness::Phase::Decode, 1, false, now));
+        } else {
+            active.job.out.fair(|sched| sched.skip(now));
+        }
+    }
+}
 
 fn respond<W: Write + ?Sized>(s: &mut W, code: u16, body: &str) -> std::io::Result<()> {
     write!(
@@ -4954,6 +5028,9 @@ struct TurnDelivery {
     status_code: u16,
     generation_finish_reason: Option<&'static str>,
     reuse: Option<timing::ReuseSnapshot>,
+    sched: Option<crate::fairness::SchedSnapshot>,
+    /// Shared with the scheduler. Set when a job exists, so a record written before Done can close the wait.
+    sched_state: Option<Arc<JobOutputState>>,
 }
 
 impl TurnDelivery {
@@ -4972,6 +5049,7 @@ impl TurnDelivery {
         self.completion_tokens = generated;
         self.phase_ms = (timing.queue_ms, timing.prefill_ms, timing.decode_ms);
         self.reuse = Some(timing.reuse);
+        self.sched = timing.sched.clone();
         self.generation_finish_reason = Some(reason);
         self.status(200, reason);
     }
@@ -5003,12 +5081,31 @@ fn record_delivery(
         status_code: 499,
         generation_finish_reason: None,
         reuse: None,
+        sched: None,
+        sched_state: None,
     };
     let recording = cx.recorder.as_ref().map(|rec| (rec, rec.allocate_turn(card_id)));
     let result = respond(&mut turn);
     if let Some((rec, (card_id, turn_index))) = recording {
         if result.is_err() {
             turn.status(499, "cancelled");
+        }
+        // Done already copied its snapshot. A return before Done (client gone, or an error
+        // that never carried timing) closes the accountant here, before the scheduler's
+        // later cancel or commit can move the numbers.
+        if turn.sched.is_none() {
+            if let Some(state) = turn.sched_state.take() {
+                let mut sched = state.sched.lock().unwrap_or_else(|e| e.into_inner());
+                if sched.started() {
+                    let now = crate::record::now_ms();
+                    if turn.status_code == 499 {
+                        sched.cancel_open(now);
+                    } else {
+                        sched.seal(now);
+                    }
+                    turn.sched = Some(sched.snapshot());
+                }
+            }
         }
         let delivery = if turn.status_code == 499 {
             crate::record::DeliveryStatus::Failed
@@ -5047,6 +5144,7 @@ fn record_delivery(
                         "owner_bound": r.owner_bound,
                     })
                 }),
+                sched: turn.sched.clone(),
             },
         });
     }
@@ -5343,6 +5441,7 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
     s: &mut W,
     turn: &mut TurnDelivery,
 ) -> std::io::Result<()> {
+    turn.sched_state = Some(Arc::clone(&rx.state));
     let id = format!("chatcmpl-{seq}");
     let chunk = |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     let send_sse = |s: &mut W, payload: &Value, ignore_err: bool| -> std::io::Result<()> {
@@ -5752,6 +5851,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
     s: &mut W,
     turn: &mut TurnDelivery,
 ) -> std::io::Result<()> {
+    turn.sched_state = Some(Arc::clone(&rx.state));
     let id = format!("msg_{seq}");
     let sp = cx.sp;
     let poll_interval = cx.stream_poll_interval;
