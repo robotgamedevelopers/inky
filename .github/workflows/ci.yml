@@ -41,7 +41,9 @@ jobs:
       - name: release gate tests
         run: python3 tests/test_release_ci.py
       - name: returning prompt diagnostic tests
-        run: python3 -B tools/test_record_prefix.py
+        run: |
+          python3 -B tools/test_record_prefix.py
+          python3 -B tools/test_serve_work_report.py
   # smoke: build the binary and run it once. The crate links Metal through objc2-metal, so it builds only on macOS;
   # `inky --help` and `inky serve --help` print their usage before any Metal device or model is touched, and an
   # unknown command must fail.

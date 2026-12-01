@@ -54,12 +54,18 @@ impl<C: FnMut() -> std::time::Instant> StepTime<C> {
         self.total += interval;
     }
 
-    /// Run synchronous GPU work and add its wall time.
-    pub(super) fn time<T>(&mut self, work: impl FnOnce() -> T) -> T {
+    /// Time each synchronous GPU rejection call once for both share control and cumulative work.
+    pub(super) fn time_reject<T, E>(
+        &mut self,
+        metrics: &std::sync::Mutex<super::Counters>,
+        lanes: usize,
+        work: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         let start = (self.clock)();
         let out = work();
-        self.total += (self.clock)().saturating_duration_since(start);
-        out
+        let elapsed = (self.clock)().saturating_duration_since(start);
+        self.total += elapsed;
+        super::CommandPhase::VerifyReject.record(metrics, lanes, elapsed, out)
     }
 
     pub(super) fn total(&self) -> std::time::Duration {

@@ -34,6 +34,7 @@ mod reply;
 mod scheduler_trace;
 mod step;
 mod timing;
+mod work_log;
 use block_cache::{
     compute_block_hashes, effective_pf_target, find_prefill_leaders, AdmitBindOutcome, InflightLaneReserve,
     InflightPrefillLane, LaneBlockState, PreparedInflightCohort, ServeBlockCache,
@@ -52,7 +53,7 @@ use reply::{
 use step::{SERVE_PREFILL_SHARE, SERVE_STEP_MAX_BYPASS};
 /// Default `--prefill-share`, in percent of charged step time (each step capped at 4 s) while decoders also wait.
 pub const DEFAULT_PREFILL_SHARE: u32 = SERVE_PREFILL_SHARE;
-use timing::{Counters, RequestTiming, StepProf, TimingSnapshot};
+use timing::{CommandPhase, Counters, RequestTiming, StepProf, TimingSnapshot};
 
 #[derive(Clone)]
 pub struct ServeOpts {
@@ -649,7 +650,17 @@ impl Active {
             has_pending_decode: decode,
         }
     }
-    fn log_cancellation(&self, lane: usize) {
+    fn emit_token(&mut self, tok: u32) -> Result<(), ()> {
+        let result = self.job.out.send(Ev::Tok(tok));
+        self.timing.output_enqueued |= result.is_ok();
+        self.gen += 1;
+        result
+    }
+
+    /// Called once, after the cancelled job has been taken from its lane. Only successfully
+    /// computed prefill spans and guided final-prompt rows have reached this job's prefill phase.
+    fn finish_cancellation(self, lane: usize, metrics: &Mutex<Counters>) {
+        metrics.lock().unwrap_or_else(|e| e.into_inner()).record_cancelled(&self.timing);
         if self.n_past < self.pf_end {
             eprintln!(
                 "[serve] lane {lane}: client gone during prefill ({} of {} prompt tokens); lane freed #{} {}",
@@ -726,6 +737,7 @@ const DEFAULT_SCHEDULER_STALL_THRESHOLD: Duration = Duration::from_secs(30);
 /// (`in_step == true`) that has exceeded `stall_threshold`.
 struct SchedulerHealth {
     origin: Instant,
+    checkpoints: Mutex<work_log::Checkpoints>,
     in_step: AtomicBool,
     step_started_ns: AtomicU64,
     last_heartbeat_ns: AtomicU64,
@@ -747,6 +759,7 @@ impl SchedulerHealth {
     fn new(origin: Instant) -> Self {
         Self {
             origin,
+            checkpoints: Mutex::default(),
             in_step: AtomicBool::new(false),
             step_started_ns: AtomicU64::new(0),
             last_heartbeat_ns: AtomicU64::new(0),
@@ -1007,7 +1020,7 @@ fn release_cancelled_waiting(
                 cache.cancel_restore(&mut pools, i);
             }
             if let Some(a) = lanes[i].release_job(eng, cache, metrics, tick_seq) {
-                a.log_cancellation(i);
+                a.finish_cancellation(i, metrics);
             }
         }
     }
@@ -1340,6 +1353,7 @@ fn scheduler(
         let pools = eng.block_pool().borrow();
         PoolWakeSnapshot::capture(&cache, &pools)
     };
+    let mut last_checkpoints = work_log::Checkpoints::default();
     let mut prev_starts_spilled = 0u64;
     let mut checkpoints_sealed = false;
     loop {
@@ -1360,6 +1374,18 @@ fn scheduler(
             stt.sync_from(&cache);
         }
         let cur_stats = cache.stats();
+        let observed = work_log::Checkpoints {
+            saved: cur_stats.start_points_saved,
+            evicted: cur_stats.start_points_evicted,
+            matched: cur_stats.start_matches,
+            credited_tokens: cur_stats.cached_tokens_total,
+            live: cache.retained_start_count() as u64,
+            host_bytes: cache.retained_host_bytes(),
+        };
+        if observed != last_checkpoints {
+            *health.checkpoints.lock().unwrap_or_else(|e| e.into_inner()) = observed;
+            last_checkpoints = observed;
+        }
         deferrals.admit_pool_deferrals.store(cur_stats.admit_deferred_pool_pressure, Ordering::Relaxed);
         deferrals.step_pool_deferrals.store(cur_stats.step_deferred_pool_pressure, Ordering::Relaxed);
         if cur_stats.starts_spilled != prev_starts_spilled {
@@ -1407,7 +1433,7 @@ fn scheduler(
                         cache.cancel_restore(&mut pools, i);
                     }
                     if let Some(a) = lane.release_job(eng, &mut cache, metrics, &mut tick_seq) {
-                        a.log_cancellation(i);
+                        a.finish_cancellation(i, metrics);
                     }
                 }
             }
@@ -1918,7 +1944,7 @@ fn scheduler(
                     health.end_step_ok(Instant::now());
                     for cancelled_i in planner.complete_step() {
                         if let Some(a) = lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq) {
-                            a.log_cancellation(cancelled_i);
+                            a.finish_cancellation(cancelled_i, metrics);
                         }
                     }
                     continue;
@@ -1981,7 +2007,10 @@ fn scheduler(
                 cb.commit();
                 let waiting_cancelled =
                     overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
-                if let Err(e) = wait_committed_step_bounded(&cb, "prefill", health.gpu_step_timeout(), Some(&health)) {
+                let completion = wait_committed_step_bounded(&cb, "prefill", health.gpu_step_timeout(), Some(&health));
+                let command_wall = began.elapsed();
+                let prefill_tokens = live_sp.iter().map(|&(_, _, t)| t).sum::<usize>();
+                if let Err(e) = CommandPhase::Prefill.record(metrics, prefill_tokens, command_wall, completion) {
                     fail_step(
                         eng,
                         &mut cache,
@@ -2008,7 +2037,6 @@ fn scheduler(
                 }
                 eng.commit_sketch_updates_for(&cb);
                 let elapsed = began.elapsed();
-                let prefill_tokens = live_sp.iter().map(|&(_, _, t)| t).sum::<usize>();
                 step::charge(&mut planner, elapsed, prefill_tokens);
                 health.record_share(&planner);
                 let before_starts = cache.stats().start_points_saved;
@@ -2059,7 +2087,7 @@ fn scheduler(
                 }
                 for cancelled_i in planner.complete_step() {
                     if let Some(a) = lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq) {
-                        a.log_cancellation(cancelled_i);
+                        a.finish_cancellation(cancelled_i, metrics);
                     }
                 }
                 release_cancelled_waiting(
@@ -2201,11 +2229,14 @@ fn scheduler(
                                             &mut cache,
                                             metrics,
                                         );
-                                        if let Err(e) = wait_committed_step_bounded(
+                                        let completion = wait_committed_step_bounded(
                                             &cb,
                                             "verify",
                                             health.gpu_step_timeout(),
                                             Some(&health),
+                                        );
+                                        if let Err(e) = CommandPhase::Verify.record(
+                                            metrics, v_lanes.len() * (1 + k), began.elapsed(), completion,
                                         ) {
                                             {
                                                 let mut pools = eng.block_pool().borrow_mut();
@@ -2290,7 +2321,7 @@ fn scheduler(
                                                     temp: a.job.temp,
                                                 });
                                             }
-                                            match step_time.time(|| {
+                                            match step_time.time_reject(metrics, v_lanes.len(), || {
                                                 eng.reject_sample_verify_batch_gpu(
                                                     nv,
                                                     k,
@@ -2339,7 +2370,7 @@ fn scheduler(
                                                     };
                                                     let t_buf = eng.gpu.buffer_with(t_bytes);
                                                     let res = step_time
-                                                        .time(|| {
+                                                        .time_reject(metrics, 1, || {
                                                             eng.reject_sample_gpu_spans(
                                                                 &t_buf,
                                                                 0,
@@ -2506,7 +2537,7 @@ fn scheduler(
                                             if let Some(a) =
                                                 lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq)
                                             {
-                                                a.log_cancellation(cancelled_i);
+                                                a.finish_cancellation(cancelled_i, metrics);
                                             }
                                         }
                                         release_cancelled_waiting(
@@ -2591,7 +2622,7 @@ fn scheduler(
                         health.end_step_ok(Instant::now());
                         for cancelled_i in planner.complete_step() {
                             if let Some(a) = lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq) {
-                                a.log_cancellation(cancelled_i);
+                                a.finish_cancellation(cancelled_i, metrics);
                             }
                         }
                         continue;
@@ -2636,9 +2667,9 @@ fn scheduler(
                     let waiting_cancelled =
                         overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
                     let p_wait = prof.now();
-                    if let Err(e) = wait_committed_step_bounded(&cb, "decode", health.gpu_step_timeout(), Some(&health))
-                        .and_then(|()| eng.finish_decode_chunks().map(drop))
-                    {
+                    let completion = wait_committed_step_bounded(&cb, "decode", health.gpu_step_timeout(), Some(&health))
+                        .and_then(|()| eng.finish_decode_chunks().map(drop));
+                    if let Err(e) = CommandPhase::Decode.record(metrics, decode_lanes, began.elapsed(), completion) {
                         eng.discard_decode_chunks();
                         fail_step(eng, &mut cache, &mut lanes, live_dec.iter().copied(), e, metrics, &mut tick_seq);
                         let _ = planner.complete_step();
@@ -2712,7 +2743,7 @@ fn scheduler(
                     }
                     for cancelled_i in planner.complete_step() {
                         if let Some(a) = lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq) {
-                            a.log_cancellation(cancelled_i);
+                            a.finish_cancellation(cancelled_i, metrics);
                         }
                     }
                     release_cancelled_waiting(
@@ -2753,8 +2784,7 @@ fn scheduler(
                     let mut done_reason = None;
                     while !a.job.out.backpressured() {
                         let Some(tok) = a.emit_q.pop_front() else { break };
-                        let gone = a.job.out.send(Ev::Tok(tok)).is_err();
-                        a.gen += 1;
+                        let gone = a.emit_token(tok).is_err();
                         outputs += 1;
                         if gone {
                             a.emit_q.clear();
@@ -2781,8 +2811,7 @@ fn scheduler(
                     if !fresh || a.job.out.backpressured() {
                         continue;
                     }
-                    let gone = a.job.out.send(Ev::Tok(tok)).is_err();
-                    a.gen += 1;
+                    let gone = a.emit_token(tok).is_err();
                     outputs += 1;
                     if gone {
                         Some("cancelled")
@@ -2798,7 +2827,7 @@ fn scheduler(
             if let Some(r) = reason {
                 if let Some(a) = l.release_job(eng, &mut cache, metrics, &mut tick_seq) {
                     if r == "cancelled" {
-                        a.log_cancellation(i);
+                        a.finish_cancellation(i, metrics);
                         let _ = planner.request_cancel(i);
                     } else {
                         // Keep HTTP `cached_tokens` strictly equal to exact prefix-matched tokens (`a.cached`)
@@ -4213,7 +4242,7 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     };
     let (output_tokens, starts_spilled) = {
         let m = cx.metrics.lock().unwrap_or_else(|e| e.into_inner());
-        (m.output as u64, m.starts_spilled)
+        (m.interval_output() as u64, m.starts_spilled)
     };
     let admission = cx.admission.snapshot();
     let mut obj = serde_json::Map::from_iter([
@@ -4263,6 +4292,7 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     });
     // Exact prompt work can reveal prefix reuse when diffed around requests. Keep batch sizes operator-only.
     if authed_operator {
+        obj.insert("scheduler_work".into(), cx.scheduler_work());
         prefill_share["steps"] = json!({ "prefill": share.prefill_steps, "decode": share.decode_steps });
         prefill_share["prefill_tokens"] = json!(share.prefill_tokens);
         prefill_share["decode_lanes"] = json!(share.decode_lanes);
@@ -4359,6 +4389,12 @@ enum AdmitError {
 }
 
 impl Ctx {
+    /// Operator-only. Input is processed prompt tokens; output counts scheduler emission attempts
+    /// (including a send that discovers a disconnected client), independently of HTTP delivery.
+    fn scheduler_work(&self) -> Value {
+        self.metrics.lock().unwrap_or_else(|e| e.into_inner()).scheduler_work()
+    }
+
     fn admit_for_render(&self, is_gone: impl Fn() -> bool) -> Result<(LanePermit, Permit), AdmitError> {
         let job = self.admission.acquire_with_cancel(is_gone).map_err(|reject| match reject {
             AdmissionReject::QueueFull => AdmitError::Overloaded(QUEUE_FULL),
@@ -4455,6 +4491,7 @@ struct TurnDelivery {
     cached_tokens: Option<usize>,
     completion_tokens: usize,
     phase_ms: (u64, u64, u64),
+    prep_ms: u64,
     finish_reason: &'static str,
     status_code: u16,
     generation_finish_reason: Option<&'static str>,
@@ -4481,6 +4518,7 @@ impl TurnDelivery {
     fn completed(&mut self, prompt: usize, generated: usize, timing: &TimingSnapshot, reason: &'static str) {
         self.prompt_tokens = prompt;
         self.completion_tokens = generated;
+        self.prep_ms = timing.prep_ms;
         self.phase_ms = (timing.queue_ms, timing.prefill_ms, timing.decode_ms);
         self.generation_finish_reason = Some(reason);
         self.status(200, reason);
@@ -4510,22 +4548,25 @@ fn record_delivery(
         cached_tokens: None,
         completion_tokens: 0,
         phase_ms: (0, 0, 0),
+        prep_ms: 0,
         finish_reason: "cancelled",
         status_code: 499,
         generation_finish_reason: None,
     };
     let recording = cx.recorder.as_ref().map(|rec| (rec, rec.allocate_turn(card_id)));
     let result = respond(&mut turn);
+    if result.is_err() {
+        turn.status(499, "cancelled");
+    }
+    let elapsed = turn.start.elapsed();
+    cx.metrics.lock().unwrap_or_else(|e| e.into_inner()).deliveries.record(&turn, elapsed);
     if let Some((rec, (card_id, turn_index))) = recording {
-        if result.is_err() {
-            turn.status(499, "cancelled");
-        }
         let delivery = if turn.status_code == 499 {
             crate::record::DeliveryStatus::Failed
         } else {
             crate::record::DeliveryStatus::Written
         };
-        let total_ms = turn.start.elapsed().as_millis() as u64;
+        let total_ms = elapsed.as_millis() as u64;
         let ttft_ms = turn.first_token.map(|t| t.duration_since(turn.start).as_millis() as u64).unwrap_or(total_ms);
         let (queue_ms, prefill_ms, decode_ms) = turn.phase_ms;
         rec.record(crate::record::RecordEntry {
@@ -6237,6 +6278,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         stitch_telemetry: stitch_telemetry.clone(),
         sampling: SamplingPolicy::new(o.exact),
     });
+    work_log::emit(&cx, "start");
     let reporter_cx = Arc::downgrade(&cx);
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(60));
@@ -6244,6 +6286,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         let waiting = cx.admission.queued();
         let summary = cx.metrics.lock().unwrap_or_else(|e| e.into_inner()).summarize(Instant::now(), waiting);
         eprintln!("{summary}");
+        work_log::emit(&cx, "interval");
     });
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     if effective_lanes < o.lanes {
@@ -6311,6 +6354,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         #[cfg(test)]
         None,
     );
+    work_log::emit(&cx, "scheduler_exit");
 }
 #[cfg(test)]
 mod tests {
@@ -8948,11 +8992,12 @@ mod tests {
         let advance = |ms: u64| now.set(now.get() + Duration::from_millis(ms));
         let mut step_time = step::StepTime::new(|| now.get());
         step_time.add(Duration::from_millis(10)); // verify buffer, encode to completion
-        step_time.time(|| advance(30)); // batched reject, slow on the GPU
+        let reject = |ms, result| { advance(ms); result };
+        step_time.time_reject(&cx.metrics, 2, || reject(30, Ok::<_, &str>(()))).unwrap(); // batched reject
         advance(7); // host work between dispatches is not GPU time
-        step_time.time(|| advance(5)); // per-span reject (mixed path)
+        step_time.time_reject(&cx.metrics, 1, || reject(5, Ok(()))).unwrap(); // per-span reject (mixed path)
         advance(7);
-        step_time.time(|| advance(5));
+        step_time.time_reject(&cx.metrics, 1, || reject(5, Err("fault"))).unwrap_err();
         assert_eq!(step_time.total(), Duration::from_millis(50));
         step::charge(&mut planner, step_time.total(), 1);
         cx.health.record_share(&planner);
@@ -8967,6 +9012,12 @@ mod tests {
         assert!(v["prefill_share"].get("prefill_tokens").is_none());
         assert!(v["prefill_share"].get("decode_lanes").is_none());
         let operator: Value = serde_json::from_str(&health_response_with_auth(&cx, Instant::now(), true).1).unwrap();
+        assert!(v.get("scheduler_work").is_none());
+        assert_eq!(operator["scheduler_work"], cx.scheduler_work());
+        assert_eq!(operator["scheduler_work"]["phases"]["verify_reject"], json!({
+            "ok": {"calls": 2, "work_items": 3, "wall_us": 35_000},
+            "error": {"calls": 1, "work_items": 1, "wall_us": 5_000},
+        }));
         assert_eq!(operator["prefill_share"]["steps"], json!({ "prefill": 1, "decode": 1 }));
         assert_eq!(operator["prefill_share"]["prefill_tokens"], 512);
         assert_eq!(operator["prefill_share"]["decode_lanes"], 1);
@@ -9416,7 +9467,7 @@ mod tests {
                     cached: turn * 10,
                     gen: 2,
                     reason: "stop",
-                    timing: TimingSnapshot { queue_ms: 4, prefill_ms: 12, decode_ms: 18, summary: "queue_ms=4.0 prefill_ms=12.0 prefill_tok_s=1000.0 decode_ms=18.0 decode_tok_s=111.1 lanes_busy_start=1".into() },
+                    timing: TimingSnapshot { prep_ms: 0, queue_ms: 4, prefill_ms: 12, decode_ms: 18, summary: "queue_ms=4.0 prefill_ms=12.0 prefill_tok_s=1000.0 decode_ms=18.0 decode_tok_s=111.1 lanes_busy_start=1".into() },
                 });
             }
         });
@@ -10747,15 +10798,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&spill_dir);
     }
 
-    #[test]
-    fn overlap_host_work_keeps_live_lanes_and_pings_waiting_prefillers() {
-        use crate::blocks::BLOCK;
-        use crate::scheduler::{LaneState, ServeLaneInput, ServeStepPlan, ServeStepPlanner};
-
-        let admission = AdmissionGate::new(2, 2, Duration::from_secs(5));
-        let (out0, ev0) = job_events();
-        let (out1, ev1) = job_events();
-        let make_active = |seq: u64, n_past: usize, pf_end: usize, gen: usize, out: JobOutput| Active {
+    fn active_for_output_test(
+        admission: &AdmissionGate, seq: u64, n_past: usize, pf_end: usize, gen: usize, out: JobOutput,
+    ) -> Active {
+        Active {
             job: Job::new(
                 seq,
                 Instant::now(),
@@ -10787,7 +10833,56 @@ mod tests {
             emit_q: VecDeque::new(),
             history: Vec::new(),
             track_history: false,
-        };
+        }
+    }
+
+    #[test]
+    fn cancelled_prefill_counts_finished_rows_once_and_only_successful_output() {
+        use crate::scheduler::{ServeStepPlanner, ServeStepPlan};
+        let admission = AdmissionGate::new(1, 0, Duration::from_secs(1));
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        let mut planner = ServeStepPlanner::new(1, SERVE_STEP_MAX_BYPASS);
+
+        // The first 64 positions were restored or stitched. Cancel while the next 16 rows
+        // are in flight. Only their successful completion crosses the cancellation barrier.
+        let (out, stream) = job_events();
+        let mut a = active_for_output_test(&admission, 1, 64, 80, 0, out);
+        a.cached = 48;
+        a.stitched = 16;
+        planner.on_admit(0);
+        assert_eq!(step::plan(&mut planner, &[a.step_input(true)], 16, 1),
+                   Some(ServeStepPlan::Prefill(vec![(0, 64, 16)])));
+        drop(stream);
+        assert!(!planner.request_cancel(0));
+        assert_eq!(metrics.lock().unwrap().scheduler_work()["cancelled_prefill"]["jobs"], 0);
+        a.timing.prefill.add(16, Duration::from_millis(2));
+        assert_eq!(planner.complete_step(), [0]);
+        a.finish_cancellation(0, &metrics);
+
+        for (seq, first_delivered) in [(2, false), (3, true)] {
+            let (out, stream) = job_events();
+            let mut a = active_for_output_test(&admission, seq, 64, 64, 0, out);
+            a.timing.prefill.add(1, Duration::from_millis(1)); // guided final prompt row
+            if first_delivered {
+                a.emit_token(7).unwrap();
+            }
+            drop(stream);
+            assert!(a.emit_token(8).is_err()); // first failed send still increments the existing output counter
+            a.finish_cancellation(0, &metrics);
+        }
+        assert_eq!(metrics.lock().unwrap().scheduler_work()["cancelled_prefill"], json!({
+            "jobs": 3, "tokens": 18, "before_first_output_jobs": 2, "before_first_output_tokens": 17,
+        }));
+    }
+
+    #[test]
+    fn overlap_host_work_keeps_live_lanes_and_pings_waiting_prefillers() {
+        use crate::blocks::BLOCK;
+        use crate::scheduler::{LaneState, ServeLaneInput, ServeStepPlan, ServeStepPlanner};
+
+        let admission = AdmissionGate::new(2, 2, Duration::from_secs(5));
+        let (out0, ev0) = job_events();
+        let (out1, ev1) = job_events();
 
         let mut planner = ServeStepPlanner::new(2, SERVE_STEP_MAX_BYPASS);
         planner.on_admit(0);
@@ -10802,8 +10897,8 @@ mod tests {
         );
         assert_eq!(plan, Some(ServeStepPlan::Decode(vec![0])));
 
-        let a0 = make_active(1, 64, 64, 1, out0);
-        let a1 = make_active(2, 0, 128, 0, out1);
+        let a0 = active_for_output_test(&admission, 1, 64, 64, 1, out0);
+        let a1 = active_for_output_test(&admission, 2, 0, 128, 0, out1);
         let (_jtx, jrx) = channel::<Job>();
         let mut queue = VecDeque::new();
         let mut cache = ServeBlockCache::new();
@@ -11318,6 +11413,7 @@ mod tests {
                 let hv: Value = serde_json::from_str(body).unwrap();
                 assert_eq!(hv["kv_stitch"], true);
                 assert_eq!(hv["ikv_cartridges_loaded"], 2);
+                assert!(hv.get("scheduler_work").is_none());
                 assert!(hv.get("stitch_hits").is_none(), "unauthenticated /health leaked stitch_hits: {body}");
                 assert!(
                     hv.get("stitched_tokens_total").is_none(),
@@ -11332,6 +11428,7 @@ mod tests {
             let raw_ok = String::from_utf8(st_ok.lock().unwrap().written.clone()).unwrap();
             let body_ok = raw_ok.split_once("\r\n\r\n").unwrap().1;
             let hv_ok: Value = serde_json::from_str(body_ok).unwrap();
+            assert_eq!(hv_ok["scheduler_work"], cx.scheduler_work());
             assert_eq!(hv_ok["stitch_hits"], 7);
             assert_eq!(hv_ok["stitched_tokens_total"], 14336);
             assert_eq!(hv_ok["ikv_quarantined"], 1);

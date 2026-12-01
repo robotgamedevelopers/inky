@@ -1461,7 +1461,6 @@ impl ServeBlockCache {
         self.max_retained_host_bytes = max_bytes;
     }
 
-    #[cfg(any(test, standalone_blocks))]
     pub fn retained_host_bytes(&self) -> u64 {
         self.retained_host_bytes
     }
@@ -1848,7 +1847,6 @@ impl ServeBlockCache {
         self.stats
     }
 
-    #[cfg(any(test, standalone_blocks))]
     pub fn retained_start_count(&self) -> usize {
         self.starts.len()
     }
@@ -4940,6 +4938,8 @@ impl ServeBlockCache {
 mod tests {
     use super::*;
 
+    #[cfg(not(standalone_blocks))]
+    mod file_slice;
     mod spill_model;
 
     fn fake_cs(tag: u8) -> Vec<u8> {
