@@ -267,6 +267,14 @@ impl PreparedModel {
             l2_catchup_dispatches: Cell::new(0),
             #[cfg(test)]
             test_logit_target: Cell::new(None),
+            #[cfg(test)]
+            test_pin_full_after_prefill: Cell::new(false),
+            #[cfg(test)]
+            test_pinned_full_slot: Cell::new(None),
+            #[cfg(test)]
+            test_verify_dispatches: Cell::new(0),
+            #[cfg(test)]
+            test_decode_dispatches: Cell::new(0),
         };
         eng.ensure_batch(64);
         let layout_ok = !eng.hgemm || eng.layout_ok();

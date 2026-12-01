@@ -1985,6 +1985,14 @@ pub struct Engine {
     l2_catchup_dispatches: Cell<usize>,
     #[cfg(test)]
     pub(crate) test_logit_target: Cell<Option<TestLogitTarget>>,
+    #[cfg(test)]
+    pub(crate) test_pin_full_after_prefill: Cell<bool>,
+    #[cfg(test)]
+    pub(crate) test_pinned_full_slot: Cell<Option<crate::blocks::Slot>>,
+    #[cfg(test)]
+    pub(crate) test_verify_dispatches: Cell<usize>,
+    #[cfg(test)]
+    pub(crate) test_decode_dispatches: Cell<usize>,
     // Last fields so Metal device/pipelines and the mmapped GGUF outlive every Metal buffer on Engine.
     pub gpu: Gpu,
     pub g: Gguf,
@@ -6654,6 +6662,10 @@ impl Engine {
             pending_sketch_batches: RefCell::new(std::collections::VecDeque::new()),
             l2_catchup_dispatches: Cell::new(0),
             test_logit_target: Cell::new(None),
+            test_pin_full_after_prefill: Cell::new(false),
+            test_pinned_full_slot: Cell::new(None),
+            test_verify_dispatches: Cell::new(0),
+            test_decode_dispatches: Cell::new(0),
             gpu,
             g,
         }
@@ -6714,6 +6726,26 @@ impl Engine {
         eng.ensure_batch(eng.chunk);
         eng.ensure_dbatch(4);
         eng.test_logit_target.set(Some(target_tok));
+        eng
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stub_for_scheduler_dspark_test(
+        max_ctx: usize,
+        n_vocab: usize,
+        full_slots: usize,
+        window_slots: usize,
+        target_tok: TestLogitTarget,
+        pin_full_after_prefill: bool,
+    ) -> Engine {
+        let eng = Self::stub_for_scheduler_verify_test(
+            max_ctx,
+            n_vocab,
+            full_slots,
+            window_slots,
+            target_tok,
+        );
+        eng.test_pin_full_after_prefill.set(pin_full_after_prefill);
         eng
     }
 
@@ -7405,6 +7437,11 @@ impl Engine {
         if self.layers.is_empty() {
             let b = self.ba.get();
             let vp = self.vocab_pad();
+            if verify_k.is_some() {
+                self.test_verify_dispatches.set(self.test_verify_dispatches.get() + 1);
+            } else if dec {
+                self.test_decode_dispatches.set(self.test_decode_dispatches.get() + 1);
+            }
             if logits {
                 if let Some(pick) = self.test_logit_target.get() {
                     let act = self.act.borrow();
@@ -7452,6 +7489,14 @@ impl Engine {
                         );
                         held.gated_cb = Some((cb.clone(), ev));
                     }
+                }
+            }
+            if !dec && verify_k.is_none() && self.test_pin_full_after_prefill.replace(false) {
+                let mut pools = self.block_pool.borrow_mut();
+                if let Some(s) = pools.full.lowest_free() {
+                    let _ = pools.full.take_unzeroed(s).unwrap();
+                    pools.full.record_mut(s).unwrap().add_ref().unwrap();
+                    self.test_pinned_full_slot.set(Some(s));
                 }
             }
             let e = Enc::new(cb);
