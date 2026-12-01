@@ -146,15 +146,17 @@ type Sources struct {
 // ReturnReuse summarizes covered successful returns. A hit is a positive restore position; owner_bound alone is
 // not one. LaneReadyMs is the record's restore_ms (match, bind and prep).
 type ReturnReuse struct {
-	Returns       int     `json:"returns"`
-	BySource      Sources `json:"by_source"`
-	Hits          int     `json:"hits"`
-	HitFraction   float64 `json:"hit_fraction"`
-	OwnerBound    int     `json:"owner_bound"`
-	CommonPrefix  Dist    `json:"common_prefix"`
-	RestoreAt     Dist    `json:"restore_at"`
-	PrefilledRows Dist    `json:"prefilled_rows"`
-	LaneReadyMs   Dist    `json:"lane_ready_ms"`
+	Returns     int     `json:"returns"`
+	BySource    Sources `json:"by_source"`
+	Hits        int     `json:"hits"`
+	HitFraction float64 `json:"hit_fraction"`
+	OwnerBound  int     `json:"owner_bound"`
+	// The joint condition: source approx, owner_bound true and restore_at > 0 (BySource.Approx and Hits are marginals).
+	OwnerLocalRestores int  `json:"owner_local_restores"`
+	CommonPrefix       Dist `json:"common_prefix"`
+	RestoreAt          Dist `json:"restore_at"`
+	PrefilledRows      Dist `json:"prefilled_rows"`
+	LaneReadyMs        Dist `json:"lane_ready_ms"`
 	// Prompt rows avoided: sum(min(restore_at, prompt_tokens)) / sum(prompt_tokens), over returns carrying both.
 	RowsAvoidedReturns  int     `json:"rows_avoided_returns"`
 	PromptRows          int64   `json:"prompt_rows"`
@@ -302,6 +304,9 @@ func (c *Collector) Report() Report {
 		if ru.OwnerBound != nil && *ru.OwnerBound {
 			rr.OwnerBound++
 		}
+		if ru.Source == "approx" && ru.OwnerBound != nil && *ru.OwnerBound && ru.RestoreAt != nil && *ru.RestoreAt > 0 {
+			rr.OwnerLocalRestores++
+		}
 		prefix = appendSet(prefix, ru.CommonPrefix)
 		restore = appendSet(restore, ru.RestoreAt)
 		prefilled = appendSet(prefilled, ru.PrefilledRows)
@@ -359,6 +364,7 @@ func (r Report) TSV() string {
 	row("source_none", rr.BySource.None)
 	row("hits", rr.Hits)
 	row("hit_fraction", frac(rr.HitFraction))
+	row("owner_local_restores", rr.OwnerLocalRestores)
 	row("restore_at_p50", rr.RestoreAt.P50)
 	row("prefilled_rows_p50", rr.PrefilledRows.P50)
 	row("lane_ready_ms_p50", rr.LaneReadyMs.P50)
