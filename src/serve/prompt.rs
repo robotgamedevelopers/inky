@@ -259,16 +259,23 @@ pub(super) fn render_limited(tk: &Tokenizer, sp: &Specials, req: &Value, default
                     let tc_obj = tc.as_object().ok_or("each tool call must be an object")?;
                     let fn_obj = tc_obj.get("function").and_then(Value::as_object).ok_or("tool call function must be an object")?;
                     let name = fn_obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("tool call without a name")?;
-                    let args: Value = match fn_obj.get("arguments") {
-                        None | Some(Value::Null) => json!({}),
-                        Some(Value::String(s)) if s.trim().is_empty() => json!({}),
-                        Some(Value::String(s)) => serde_json::from_str(s).map_err(|e| format!("tool call arguments: {e}"))?,
-                        Some(v) => v.clone(),
+                    let owned_args: String;
+                    let raw_args: &str = match fn_obj.get("arguments") {
+                        None | Some(Value::Null) => "{}",
+                        Some(Value::String(s)) if s.trim().is_empty() => "{}",
+                        Some(Value::String(s)) => {
+                            let _: Value = serde_json::from_str(s).map_err(|e| format!("tool call arguments: {e}"))?;
+                            s.as_str()
+                        }
+                        Some(v) => {
+                            owned_args = v.to_string();
+                            owned_args.as_str()
+                        }
                     };
                     marks(&mut t, &[sp.msg_model])?;
                     text(&mut t, name)?;
                     marks(&mut t, &[sp.c_tool])?;
-                    text(&mut t, &format!("{{\"name\":{},\"args\":{}}}", Value::String(name.into()), args))?;
+                    text(&mut t, &format!("{{\"name\":{},\"args\":{raw_args}}}", Value::String(name.into())))?;
                     marks(&mut t, &[sp.end])?;
                 }
                 if continued_assistants.binary_search(&message_index).is_err() {
