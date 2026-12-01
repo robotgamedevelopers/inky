@@ -761,3 +761,11 @@ func TestRunRungTurnRateAndLatencyIncludeRetries(t *testing.T) {
 		}
 	}
 }
+
+func TestReplayHTTPClientHasNoOverallTimeout(t *testing.T) {
+	for _, lanes := range []int{1, 24, 64} {
+		if got := replayHTTPClient(lanes).Timeout; got != 0 {
+			t.Fatalf("replayHTTPClient(%d).Timeout = %v, want 0: a client deadline cancels slow server turns and ends runs at multiples of it", lanes, got)
+		}
+	}
+}

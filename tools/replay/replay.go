@@ -394,9 +394,13 @@ func RunSweep(ctx context.Context, cfg SweepConfig, cards []Card) ([]RungMetrics
 }
 
 // RunRung drives `lanes` concurrent card workers across multi-turn cards and collects metrics.
+//
+// The client sets no overall request timeout. A replay measures how long the server takes, so a
+// client-side deadline turns slow turns into cancelled ones and ends every run at a multiple of
+// the deadline (the 300 s and 600 s windows of the 2026-12-01 sprint-bench screens). A run is
+// bounded by --cards, --duration and the context instead.
 func replayHTTPClient(lanes int) *http.Client {
 	return &http.Client{
-		Timeout: 5 * time.Minute,
 		Transport: &http.Transport{
 			MaxIdleConns:        lanes * 2,
 			MaxIdleConnsPerHost: lanes * 2,
