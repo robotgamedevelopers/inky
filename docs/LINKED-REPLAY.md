@@ -49,3 +49,13 @@ Use one replay trajectory per card. For the controlled shared-head case, record 
 For a capture without known repeated-prefix lengths, run each revision once with ample cache as a reference and verify that checkpoint evictions stay at zero. For each pressure run, report excess prompt tokens evaluated per completed card as `(FreshTokens under pressure − FreshTokens with ample cache) / CompletedTrajectories`. This subtracts the first evaluation of the prompt and new text on later turns. Scheduling and shared prefill can also affect the estimate. Report raw fresh and reused tokens alongside it. Compare only rounds that completed the identical set of cards with usage for every turn, and report failed turns and 429s separately.
 
 Report admitted concurrency, p95 return-to-first-token latency, trajectories/hour, restore time and spill bytes for each round. Expect a benefit where a returning card can bind a checkpoint that LRU would have discarded. Use the paired excess-token and throughput results to decide whether that saving pays for eviction scoring. Confirm landed Flash and Pro cards/hour separately on live sprint work.
+
+On the real-card run, take two or more `/health` samples with monotonic timestamps
+during sustained maximum width on the same server process. Divide the change in
+`cache_activity_tick` by elapsed seconds. The 64-tick creation grace lasts
+approximately `64 / ticks_per_second` seconds at that load. Report the sample
+duration, observed active lanes, and rate alongside the measured card return
+times. A zero delta gives no finite estimate. Keep startup, drain and restarts
+out of the interval. `peak_retained_host_bytes` is the process-lifetime maximum
+of the cache's accounted retained host bytes, sampled before trim. Compare it
+with `retained_host_budget_bytes` and the process footprint on each leg.

@@ -206,13 +206,21 @@ lane release.
 
 Among eligible starts, checkpoints with recent reuse or creation grace survive ahead of
 expired checkpoints. Recent saved tokens per unit of retained storage break ties within
-these classes. Each checkpoint is charged its own state, token positions and full/window
-references, including shared references.
+these classes. Host-budget trimming charges the space occupied by recurrent state,
+copied tokens and block-entry metadata. Under physical pool pressure Rust also charges
+the logical Full and Window slot footprint, including shared slots. The separate
+reference-count simulation determines which slots each eviction can actually release.
 
-In Rust, each epoch covers 64 cache-activity ticks. A successful bind credits the current
-bucket, the previous bucket counts at half weight, and older credit expires. A checkpoint
+In Rust, each epoch covers 64 cache-activity ticks. A successful RAM bind credits the current
+bucket, the previous bucket counts at half weight, and older credit expires. A newly computed checkpoint
 also has 64 ticks of grace after publication, including while unpinned. Touching or
-republishing it leaves its original grace deadline intact.
+republishing a resident start leaves its original grace deadline intact.
+
+Eviction discards resident reuse history and grace. Restoring a checkpoint from SSD
+starts it at zero credit without fresh grace. The initiating SSD bind still reports
+the skipped prefill tokens to the caller. A later RAM bind earns reuse credit for the
+resident path, as does a shorter RAM fallback after an unsuccessful restore. Retention
+history is local to the resident cache and does not change the spill format.
 
 TLC bounds each credit bucket at two and uses unit costs for state, tokens and blocks.
 `AgeRetention` models epoch boundaries as nondeterministic events. All second-oldest
@@ -234,6 +242,44 @@ rank. TLC rejects eviction of a young, zero-credit checkpoint before an equally 
 expired one. All three runs start empty with the same bounds.
 `HostTrimLive.cfg` uses one four-position request so that host pressure can occur while
 its own prefix is still active. Removing host eligibility checks violates `ActionHostTrimProtectsLive`.
+
+### Deferred host trimming at lane width
+
+A checkpoint publication may take the retained host byte counter above its configured
+budget. While it is above budget, prefill can keep sealing lane blocks and updating
+existing start metadata, but skips new checkpoints and optional token copies. Admission
+uses a resident prefix or cold prefill if an SSD restore would add to the debt. If debt
+appears while an SSD read is in flight, completion releases its provisional slot references
+and preserves the disk checkpoint for a future request. Releasing a lane drops its table
+references and pins before retrying the trim, including when no new request arrives.
+A lane that keeps a shared prefix pinned can delay repayment.
+
+For a fixed budget set at startup, the largest excess is at most **one publication's
+growth across all lanes**. Each growth starts at or below budget on the single scheduler
+thread. Every subsequent growth checks the current counter, including at SSD completion.
+At a block-aligned context ceiling `C`, a checkpoint can charge one recurrent state,
+`4*C` bytes of copied tokens, and `32*(C/64 + min(C,1024)/64)` bytes of Full and Window
+entries on the 64-bit production target. A token-only upgrade costs at most `4*C`.
+The engine produces a 3,833,856-byte recurrent state. The SSD reader accepts payloads
+up to 16 MiB, which gives a separate conservative format bound.
+
+| Ceiling at 128 lanes | Maximum excess with engine-produced state | Maximum excess with any accepted SSD state |
+|---|---:|---:|
+| 131,072 tokens | 4,424,192 bytes | 17,367,552 bytes |
+| 2,097,152 tokens (pooled context limit) | 13,271,552 bytes | 26,214,912 bytes |
+
+These bounds apply to `retained_host_bytes`, the sum of recurrent state lengths, copied
+token lengths and entry-list lengths. Allocator capacity, tree/index overhead, worker
+staging, disk metadata and GPU pool storage have separate accounting.
+
+`DeferredHostTrim.tla` begins empty. Two lanes share a checkpoint and can publish private
+descendants. The model examines every eligible eviction order. Its liveness claim assumes
+each active lane eventually releases, as on completion or cancellation. TLC visited
+57 distinct states and checked the byte bound and eventual repayment from every debt state.
+The release-retry witness starts with both lanes holding private starts. Omitting the release retry violates `ContendedDebtDrains` after
+both lanes finish. Admitting new attachments while over budget violates `DebtBound`.
+The Rust tests exercise the same growth guard during token-copy upgrades, deeper
+prefill and completion of an asynchronous restore.
 
 ### Integration with reply sealing
 

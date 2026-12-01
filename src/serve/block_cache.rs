@@ -234,6 +234,14 @@ pub struct CacheStats {
     pub stitched_tokens_total: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetentionSnapshot {
+    pub activity_tick: u64,
+    pub host_bytes: u64,
+    pub peak_host_bytes: u64,
+    pub host_budget_bytes: u64,
+}
+
 /// Per-lane Layer 3 tracking state (lives alongside `Lane` inside `LaneS`).
 #[derive(Default, Debug)]
 pub struct LaneBlockState {
@@ -289,7 +297,7 @@ struct RetainedStart {
     entries: Vec<(BlockKind, BlockIndex, BlockEntry)>,
     toks: Vec<u32>,
     reuse: RecentReuse,
-    created_tick: u64,
+    created_tick: Option<u64>, // Only a newly computed checkpoint receives creation grace.
     last_used_tick: u64,
 }
 
@@ -1378,6 +1386,7 @@ pub struct ServeBlockCache {
     shared_wake: Arc<RestoreWake>,
     last_wake_seq: u64,
     retained_host_bytes: u64,
+    peak_retained_host_bytes: u64,
     max_retained_host_bytes: u64,
     spill_write_timeout: Duration,
     spill_full_attn_budget: u64,
@@ -1422,6 +1431,7 @@ impl ServeBlockCache {
             shared_wake: Arc::new(RestoreWake::new()),
             last_wake_seq: 0,
             retained_host_bytes: 0,
+            peak_retained_host_bytes: 0,
             max_retained_host_bytes: DEFAULT_MAX_RETAINED_HOST_BYTES,
             spill_write_timeout: DEFAULT_SPILL_WRITE_TIMEOUT,
             spill_full_attn_budget: u64::MAX,
@@ -1519,6 +1529,12 @@ impl ServeBlockCache {
 
     pub fn set_max_retained_host_bytes(&mut self, max_bytes: u64) {
         self.max_retained_host_bytes = max_bytes;
+    }
+
+    // The scheduler serializes publications. One checkpoint can cross the cap while
+    // pinned; subsequent publications wait for a trim to repay the excess.
+    fn can_grow_retained_host(&self) -> bool {
+        self.retained_host_bytes <= self.max_retained_host_bytes
     }
 
     #[cfg(any(test, standalone_blocks))]
@@ -1904,6 +1920,15 @@ impl ServeBlockCache {
         self.stats.step_deferred_pool_pressure += 1;
     }
 
+    pub fn retention_snapshot(&self) -> RetentionSnapshot {
+        RetentionSnapshot {
+            activity_tick: self.tick,
+            host_bytes: self.retained_host_bytes,
+            peak_host_bytes: self.peak_retained_host_bytes,
+            host_budget_bytes: self.max_retained_host_bytes,
+        }
+    }
+
     pub fn stats(&self) -> CacheStats {
         self.stats
     }
@@ -2259,18 +2284,17 @@ impl ServeBlockCache {
                 in_ram.at = 0;
             }
         }
-        let mut restored_from_disk = false;
-        if self.spill_store.is_some() && !self.spilled_starts.is_empty() {
+        let mut restored = None;
+        if self.can_grow_retained_host() && self.spill_store.is_some() && !self.spilled_starts.is_empty() {
             let on_disk = self.spilled_tree.deepest_start_in_namespace(namespace, search);
             if on_disk.at > in_ram.at {
                 if let Some(&spill_id) = on_disk.blocks.last() {
-                    restored_from_disk =
-                        self.try_restore_spilled_start(pools, namespace, toks, spill_id, &in_ram).is_some();
+                    restored = self.try_restore_spilled_start(pools, namespace, toks, spill_id, &in_ram);
                 }
             }
         }
-        let matched = if restored_from_disk { self.tree.deepest_start_in_namespace(namespace, search) } else { in_ram };
-        self.bind_matched_resident_start(pools, tbl, state, toks.len(), matched)
+        let matched = if restored.is_some() { self.tree.deepest_start_in_namespace(namespace, search) } else { in_ram };
+        self.bind_matched_resident_start(pools, tbl, state, toks.len(), matched, restored)
     }
 
     fn bind_resident_start(
@@ -2286,7 +2310,7 @@ impl ServeBlockCache {
             return None;
         }
         let matched = self.tree.deepest_start_in_namespace(state.namespace, &toks[..toks.len() - 1]);
-        self.bind_matched_resident_start(pools, tbl, state, toks.len(), matched)
+        self.bind_matched_resident_start(pools, tbl, state, toks.len(), matched, None)
     }
 
     fn bind_matched_resident_start(
@@ -2296,6 +2320,7 @@ impl ServeBlockCache {
         state: &mut LaneBlockState,
         prompt_len: usize,
         matched: crate::prefix::StartMatch<BlockHandles>,
+        restored: Option<SealedId>,
     ) -> Option<(usize, Vec<u8>)> {
         let namespace = state.namespace;
         state.prompt_len = prompt_len;
@@ -2321,7 +2346,11 @@ impl ServeBlockCache {
         for &id in &matched.ids {
             self.tree.pin(id).expect("pin matched prefix block");
         }
-        self.record_prefix_reuse(&matched.ids, 0);
+        // A return served from disk does not establish resident reuse. A shorter RAM
+        // fallback or a deeper resident head completed by another lane earns ordinary credit.
+        if Some(sid) != restored {
+            self.record_prefix_reuse(&matched.ids, 0);
+        }
         state.sealed = matched.ids;
         state.written = matched.at;
         state.stitched_approx = false;
@@ -2718,7 +2747,7 @@ impl ServeBlockCache {
             return None;
         }
         let elapsed_us = restore_began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-        Some(self.publish_restored_checkpoint(
+        self.publish_restored_checkpoint(
             pools,
             spill_id,
             namespace,
@@ -2728,7 +2757,7 @@ impl ServeBlockCache {
             &toks[..pos],
             held,
             elapsed_us,
-        ))
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2743,7 +2772,13 @@ impl ServeBlockCache {
         prefix_toks: &[u32],
         held: Vec<(BlockKind, BlockIndex, BlockEntry)>,
         elapsed_us: u64,
-    ) -> SealedId {
+    ) -> Option<SealedId> {
+        // Another lane may have incurred debt during the SSD read. Keep the disk
+        // checkpoint for a later request and let this lane bind its resident prefix.
+        if !self.can_grow_retained_host() {
+            Self::release_restore_refs(pools, held);
+            return None;
+        }
         // Publish the verified checkpoint, transferring its provisional refs to the retained start.
         let mut full_by_bi: HashMap<u32, BlockEntry> = HashMap::with_capacity(pos / BLOCK);
         let mut win_by_bi: HashMap<u32, BlockEntry> = HashMap::with_capacity(WINDOW / BLOCK);
@@ -2817,7 +2852,7 @@ impl ServeBlockCache {
                 entries: final_entries,
                 toks: prefix_toks.to_vec(),
                 reuse: RecentReuse::default(),
-                created_tick: now,
+                created_tick: None,
                 last_used_tick: now,
             };
             self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
@@ -2831,7 +2866,7 @@ impl ServeBlockCache {
         self.stats.starts_restored += 1;
         self.stats.last_restore_us = elapsed_us;
         self.stats.restore_us_total = self.stats.restore_us_total.saturating_add(elapsed_us);
-        tip
+        Some(tip)
     }
 
     pub fn begin_admit_bind_in_namespace(
@@ -2894,7 +2929,7 @@ impl ServeBlockCache {
             }
         }
 
-        if self.spill_store.is_none() || self.spilled_starts.is_empty() {
+        if !self.can_grow_retained_host() || self.spill_store.is_none() || self.spilled_starts.is_empty() {
             return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
         }
 
@@ -3150,7 +3185,7 @@ impl ServeBlockCache {
                         held.extend(pr.reserved_slots);
                         let elapsed_us = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
                         let cs = pr.loaded_cs.unwrap();
-                        let _ = self.publish_restored_checkpoint(
+                        let restored = self.publish_restored_checkpoint(
                             pools,
                             pr.spill_id,
                             pr.namespace,
@@ -3164,7 +3199,9 @@ impl ServeBlockCache {
                         let matched = if let Some((_, tbl_ptr, st_ptr)) = lane_tables(msg.lane) {
                             let (tbl, st) = unsafe { (&mut *tbl_ptr, &mut *st_ptr) };
                             st.namespace = pr.namespace;
-                            self.bind_resident_start(pools, tbl, st, &pr.full_toks)
+                            let search = &pr.full_toks[..pr.full_toks.len() - 1];
+                            let matched = self.tree.deepest_start_in_namespace(pr.namespace, search);
+                            self.bind_matched_resident_start(pools, tbl, st, pr.full_toks.len(), matched, restored)
                         } else {
                             None
                         };
@@ -3316,15 +3353,20 @@ impl ServeBlockCache {
 
     fn eviction_rank(&self, sid: SealedId, st: &RetainedStart) -> EvictionRank {
         // The pressure simulation below separately accounts for what would actually free.
-        let bytes = st.host_bytes() + st.slot_bytes;
+        let mut rank = self.host_eviction_rank(sid, st);
+        rank.bytes = rank.bytes.saturating_add(st.slot_bytes);
+        rank
+    }
+
+    fn host_eviction_rank(&self, sid: SealedId, st: &RetainedStart) -> EvictionRank {
         let saved_tokens = st.reuse.saved_tokens(self.tick);
         EvictionRank {
             live: self.tree.pin_count(sid) != 0,
             // Give a new, uncredited head a bounded opportunity to serve its first return.
             // A second save/touch of an existing start never renews its creation grace.
-            recent: saved_tokens != 0 || self.tick - st.created_tick < REUSE_EPOCH_TICKS,
+            recent: saved_tokens != 0 || st.created_tick.is_some_and(|created| self.tick - created < REUSE_EPOCH_TICKS),
             saved_tokens,
-            bytes,
+            bytes: st.host_bytes(),
             last_used_tick: st.last_used_tick,
             pos: st.pos,
             sid,
@@ -3508,6 +3550,8 @@ impl ServeBlockCache {
     }
 
     fn enforce_retained_host_budget(&mut self, pools: &mut BlockPools, protect_sid: Option<SealedId>) {
+        // Sample before trim so even short-lived overshoot between health polls is visible.
+        self.peak_retained_host_bytes = self.peak_retained_host_bytes.max(self.retained_host_bytes);
         while self.retained_host_bytes > self.max_retained_host_bytes {
             let protect = protect_sid.filter(|_| self.max_retained_host_bytes > 0);
             let Some(sid) = self.first_eviction_victim(pools, protect) else {
@@ -3525,20 +3569,9 @@ impl ServeBlockCache {
                     self.slot_held_only_by_starts(pools, kind, e, 0) || !entry_is_live_sealed(pools, kind, e)
                 })
             })
-            .map(|(&sid, st)| self.eviction_rank(sid, st))
+            .map(|(&sid, st)| self.host_eviction_rank(sid, st))
             .min_by(EvictionRank::compare)
             .map(|rank| rank.sid)
-    }
-
-    fn evict_one_start_inner(
-        &mut self,
-        pools: &mut BlockPools,
-        allow_spill: bool,
-        restore: Option<&RestoreSource>,
-    ) -> bool {
-        let protect = restore.and_then(|src| src.resident_start);
-        let Some(&sid) = self.starts.keys().find(|&&sid| Some(sid) != protect) else { return false };
-        self.evict_start_inner(pools, sid, allow_spill, restore)
     }
 
     /// Take one slot of `kind` without host-side full-slot CPU memset, evicting retained
@@ -3811,18 +3844,19 @@ impl ServeBlockCache {
                 self.tick += 1;
                 let now = self.tick;
                 let keep_toks = self.spill_store.is_some() || self.kv_stitch;
+                let can_grow = self.can_grow_retained_host();
                 let mut check_host_budget = false;
                 if let Some(existing) = self.starts.get_mut(&tip) {
                     existing.reasons |= reasons;
                     existing.last_used_tick = now;
-                    if keep_toks && existing.toks.is_empty() {
+                    if can_grow && keep_toks && existing.toks.is_empty() {
                         let added = (end as u64).saturating_mul(4);
                         existing.toks = toks[..end].to_vec();
                         self.retained_host_bytes = self.retained_host_bytes.saturating_add(added);
                         self.index_retained_start_for_stitch(tip);
                         check_host_budget = true;
                     }
-                } else {
+                } else if can_grow {
                     let cs = read_cs();
                     let mut entries = Vec::with_capacity(end / BLOCK + WINDOW / BLOCK);
                     for b in 0..(end / BLOCK) {
@@ -3850,7 +3884,7 @@ impl ServeBlockCache {
                         entries,
                         toks: if keep_toks { toks[..end].to_vec() } else { Vec::new() },
                         reuse: RecentReuse::default(),
-                        created_tick: now,
+                        created_tick: Some(now),
                         last_used_tick: now,
                     };
                     self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
@@ -4731,7 +4765,10 @@ impl ServeBlockCache {
     /// references drain cleanly on shutdown.
     pub fn shutdown(&mut self, pools: &mut BlockPools) {
         self.cancel_all_restores(pools);
-        while self.evict_one_start_inner(pools, false, None) {}
+        // Shutdown drops every start without spilling, so HashMap iteration order is immaterial.
+        while let Some(&sid) = self.starts.keys().next() {
+            self.evict_start_inner(pools, sid, false, None);
+        }
     }
 }
 
@@ -5114,13 +5151,18 @@ mod tests {
         // Should have retained EVERY starts at 2048, 4096, 6144, 8192 + PROMPT start at 8256 = 5 starts.
         assert_eq!(cache.retained_start_count(), 5);
 
-        // At 8,256 tokens the retained Window covers only its trailing 1,024 tokens.
-        // Validate the charge against each bound slot's actual byte range.
+        // At 8,256 tokens the fp16 geometry has 129 Full blocks (2 MiB each)
+        // and only the last 16 Window blocks (10 MiB each). Pin that layout
+        // independently of the stride calculation used by the eviction policy.
         let (&tip, head) = cache.starts.iter().max_by_key(|(_, st)| st.pos).unwrap();
-        let physical_bytes: u64 = head.entries.iter()
-            .map(|&(kind, _, entry)| pools.of(kind).slot_bytes(entry.slot()).unwrap().len() as u64)
-            .sum();
-        assert_eq!(cache.eviction_rank(tip, head).bytes, head.host_bytes() + physical_bytes);
+        assert_eq!(head.pos, 8256);
+        let window_indices: Vec<_> = head.entries.iter()
+            .filter(|(kind, _, _)| *kind == BlockKind::Window)
+            .map(|(_, bi, _)| bi.get())
+            .collect();
+        assert_eq!(window_indices, (113..129).collect::<Vec<_>>());
+        assert_eq!(head.entries.len() - window_indices.len(), 129);
+        assert_eq!(cache.eviction_rank(tip, head).bytes, head.host_bytes() + (418 << 20));
 
         // Turn 2: extends Turn 1 by 140 tokens (8,406 total) -> must hit 8,256!
         let mut turn2 = turn1.clone();
@@ -5193,6 +5235,44 @@ mod tests {
         cache.enforce_retained_host_budget(&mut pools, None);
         assert!(cache.starts.contains_key(&long));
         assert!(!cache.starts.contains_key(&short));
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn host_trim_ranks_by_host_bytes_while_pool_pressure_charges_slots() {
+        let mut cache = ServeBlockCache::new();
+        let mut pools = BlockPools::with_capacities(3, 3, 1).unwrap();
+        let mut tbl = BlockTable::new(3).unwrap();
+        let mut lane = LaneBlockState::default();
+        let short_prompt: Vec<_> = (0..=64).collect();
+        let long_prompt: Vec<_> = (1000..=1128).collect();
+
+        // Both heads retain the same model's recurrent-state payload.
+        let [short, long] = [&short_prompt, &long_prompt].map(|prompt| {
+            lane.prompt_len = prompt.len();
+            let end = prompt.len() - 1;
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, end).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut lane, prompt, 0, end, || vec![7; 4096]);
+            let tip = *lane.sealed.last().unwrap();
+            cache.release_lane(&mut pools, &mut tbl, &mut lane);
+            tip
+        });
+        for prompt in [&short_prompt, &short_prompt, &short_prompt, &long_prompt, &long_prompt] {
+            let (pos, _) = cache.match_and_bind(&mut pools, &mut tbl, &mut lane, prompt).unwrap();
+            assert_eq!(pos, prompt.len() - 1);
+            cache.release_lane(&mut pools, &mut tbl, &mut lane);
+        }
+        assert_eq!(cache.starts[&short].reuse.saved_tokens(cache.tick), 192);
+        assert_eq!(cache.starts[&long].reuse.saved_tokens(cache.tick), 256);
+
+        // The longer prefix costs a few more host entries but twice as many physical slots.
+        let host_limit = cache.starts[&long].host_bytes();
+        assert_eq!(cache.select_eviction_victims(&pools, 0, 1, None).unwrap(), [long]);
+        cache.set_max_retained_host_bytes(host_limit);
+        cache.enforce_retained_host_budget(&mut pools, None);
+        assert!(!cache.starts.contains_key(&short));
+        assert!(cache.starts.contains_key(&long));
         cache.shutdown(&mut pools);
         assert_zero_pool_leaks(&pools);
     }
@@ -6133,7 +6213,10 @@ mod tests {
         let (_, _, last_file) = *checkpoint.entries.last().unwrap();
         std::fs::remove_file(cache.spill_store().unwrap().block_path(last_file)).unwrap();
         let before = cache.stats().slots_taken;
+        let short_tip = cache.tree.deepest_start_in_namespace(0, &long).start.unwrap();
+        let before_reuse = cache.starts[&short_tip].reuse.saved_tokens(cache.tick);
         assert_eq!(cache.match_and_bind(&mut pools, &mut tbl, &mut state, &long), Some((BLOCK, fake_cs(1))));
+        assert_eq!(cache.starts[&short_tip].reuse.saved_tokens(cache.tick), before_reuse + BLOCK as u64);
         assert!(cache.stats().slots_taken > before, "earlier files used bounded provisional slots");
         assert_eq!(cache.stats().starts_restored, 0);
         assert_eq!(cache.retained_start_count(), 1);
@@ -6676,6 +6759,8 @@ mod tests {
         let c = finished.expect("restore must finish after barrier release");
         assert!(!c.corrupt_fallback);
         assert_eq!(c.matched, Some((512, fake_cs(0x5A))));
+        let tip = *st1.sealed.last().unwrap();
+        assert!(!cache.eviction_rank(tip, &cache.starts[&tip]).recent);
         planner.finish_restore(1);
         assert_eq!(planner.state(1), crate::scheduler::LaneState::Ready);
         assert_eq!(cache.stats().starts_restored, 1);
@@ -6715,6 +6800,102 @@ mod tests {
         cache.release_lane(&mut pools, &mut tbl0, &mut st0);
         cache.release_lane(&mut pools, &mut tbl1, &mut st1);
         cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn host_debt_bounds_publication_and_token_attachment_across_live_lanes() {
+        let mut cache = ServeBlockCache::new();
+        let mut pools = BlockPools::with_capacities(8, 8, 1).unwrap();
+        let mut a = LaneBlockState { prompt_len: 128, ..Default::default() };
+        let mut b = LaneBlockState { prompt_len: 64, ..Default::default() };
+        let mut ta = BlockTable::new(4).unwrap();
+        let mut tb = BlockTable::new(4).unwrap();
+        let toks_a: Vec<_> = (0..128).collect();
+        let toks_b: Vec<_> = (1000..1064).collect();
+
+        cache.ensure_span_blocks(&mut pools, &mut ta, 0, BLOCK).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut ta, &mut a, &toks_a, 0, BLOCK, || fake_cs(1));
+        let cap = cache.retained_host_bytes();
+        cache.set_max_retained_host_bytes(cap);
+        cache.ensure_span_blocks(&mut pools, &mut tb, 0, BLOCK).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tb, &mut b, &toks_b, 0, BLOCK, || fake_cs(2));
+        assert_eq!(cache.retained_host_bytes(), 2 * cap);
+
+        // A separate publication of the same tip would now attach a token copy.
+        let mut same = LaneBlockState { prompt_len: BLOCK, ..Default::default() };
+        let mut ts = BlockTable::new(4).unwrap();
+        cache.kv_stitch = true;
+        cache.ensure_span_blocks(&mut pools, &mut ts, 0, BLOCK).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut ts, &mut same, &toks_a, 0, BLOCK, || panic!("already saved"));
+        assert!(cache.starts[&a.sealed[0]].toks.is_empty());
+        // The original lane can still prefill its next block during debt.
+        cache.ensure_span_blocks(&mut pools, &mut ta, BLOCK, BLOCK).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut ta, &mut a, &toks_a, BLOCK, BLOCK, || panic!("over budget"));
+        assert_eq!(a.written, 2 * BLOCK);
+        assert!(!cache.starts.contains_key(&a.sealed[1]));
+        assert_eq!(cache.retained_host_bytes(), 2 * cap);
+
+        cache.release_lane(&mut pools, &mut tb, &mut b);
+        let retention = cache.retention_snapshot();
+        assert_eq!(retention.host_bytes, cap);
+        assert_eq!(retention.host_budget_bytes, cap);
+        assert_eq!(retention.peak_host_bytes, 2 * cap);
+        assert_eq!(retention.activity_tick, cache.tick);
+        assert!(cache.starts.contains_key(&a.sealed[0]));
+        cache.release_lane(&mut pools, &mut ta, &mut a);
+        cache.release_lane(&mut pools, &mut ts, &mut same);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn restore_finishing_during_host_debt_preserves_disk_source_and_releases_reservations() {
+        let dir = ScratchDir::new("restore-host-debt");
+        let store = SpillStore::open_with_kvb(&dir.0, 64 << 20, 1).unwrap();
+        let mut cache = ServeBlockCache::with_spill(store);
+        let mut pools = BlockPools::with_capacities(8, 8, 1).unwrap();
+        let mut tbl = BlockTable::new(4).unwrap();
+        let mut state = LaneBlockState::default();
+        let disk: Vec<_> = (0..=64).collect();
+        let tip = retain_test_prompt(&mut cache, &mut pools, &mut tbl, &mut state, &disk, 1);
+        cache.set_max_retained_host_bytes(cache.starts[&tip].host_bytes());
+        assert!(cache.evict_start(&mut pools, tip));
+        assert!(matches!(cache.begin_admit_bind(&mut pools, 0, &mut tbl, &mut state, &disk),
+            AdmitBindOutcome::Restoring { target_pos: BLOCK }));
+
+        // The worker can finish its reads at any point. Publication is serialized on poll.
+        let mut live = Vec::new();
+        for tag in [2u32, 3] {
+            let mut t = BlockTable::new(4).unwrap();
+            let mut l = LaneBlockState { prompt_len: BLOCK, ..Default::default() };
+            let toks: Vec<_> = (1000 * tag..1000 * tag + BLOCK as u32).collect();
+            cache.ensure_span_blocks(&mut pools, &mut t, 0, BLOCK).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut t, &mut l, &toks, 0, BLOCK, || fake_cs(tag as u8));
+            live.push((t, l));
+        }
+        let debt_bytes = cache.retained_host_bytes();
+        assert!(debt_bytes > cache.max_retained_host_bytes);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let completed = loop {
+            if let Some(done) = cache.poll_restores(&mut pools, |_| Some((&(), &mut tbl, &mut state))).pop() {
+                break done;
+            }
+            assert!(Instant::now() < deadline);
+            cache.wait_restore_activity(Duration::from_millis(20));
+        };
+        assert!(!completed.corrupt_fallback);
+        assert!(completed.matched.is_none());
+        assert_eq!(cache.stats().starts_restored, 0);
+        assert_eq!(cache.spilled_start_count(), 1);
+        assert_eq!(cache.retained_host_bytes(), debt_bytes);
+        cache.release_lane(&mut pools, &mut tbl, &mut state);
+        for (t, l) in &mut live {
+            cache.release_lane(&mut pools, t, l);
+        }
+        assert_eq!(cache.match_and_bind(&mut pools, &mut tbl, &mut state, &disk), Some((BLOCK, fake_cs(1))));
+        cache.release_lane(&mut pools, &mut tbl, &mut state);
         cache.shutdown(&mut pools);
         assert_zero_pool_leaks(&pools);
     }
@@ -6886,11 +7067,13 @@ mod tests {
             .expect("same-principal warm hit");
         assert_eq!(hit_a, 128);
         assert_eq!(cs_a, fake_cs(0x41));
+        let original_tip = *st_a.sealed.last().unwrap();
+        assert_eq!(cache.starts[&original_tip].reuse.saved_tokens(cache.tick), 128);
         cache.release_lane(&mut pools, &mut tbl_a, &mut st_a);
 
         // Spill Principal A's start point to SSD, then verify Principal B gets ZERO SSD restore hit
         // while Principal A restores 128 tokens cleanly from SSD.
-        assert!(cache.evict_one_start_inner(&mut pools, true, None));
+        assert!(cache.evict_start(&mut pools, original_tip));
         assert_eq!(cache.retained_start_count(), 0);
         assert_eq!(cache.spilled_start_count(), 1);
 
@@ -6908,6 +7091,15 @@ mod tests {
         assert_eq!(restored_a, 128);
         assert_eq!(restored_cs, fake_cs(0x41));
         assert_eq!(cache.stats().starts_restored, 1);
+        let tip = *st_a.sealed.last().unwrap();
+        assert!(!cache.eviction_rank(tip, &cache.starts[&tip]).recent);
+        cache.release_lane(&mut pools, &mut tbl_a, &mut st_a);
+
+        assert_eq!(
+            cache.match_and_bind_in_namespace(&mut pools, &mut tbl_a, &mut st_a, 0xAAAA, &short_ext),
+            Some((128, fake_cs(0x41)))
+        );
+        assert_eq!(cache.starts[&tip].reuse.saved_tokens(cache.tick), 128);
         cache.release_lane(&mut pools, &mut tbl_a, &mut st_a);
         cache.shutdown(&mut pools);
         assert_zero_pool_leaks(&pools);

@@ -99,6 +99,16 @@ check_run() {
             grep -Fq "$expected" "$log" || ok=false
             label="LiveRequestResolves violated"
             ;;
+        named-temporal)
+            [ "$rc" -ne 0 ] || ok=false
+            if ! grep -Fxq "Error: Temporal property $expected was violated." "$log"; then
+                # Older TLC omits the name. This config has exactly one temporal property.
+                grep -Fxq "Error: Temporal properties were violated." "$log" || ok=false
+                [ "$(awk '$1 == "PROPERTY" || $1 == "PROPERTIES" { print }' "$root/$name.cfg")" = "PROPERTY $expected" ] || ok=false
+            fi
+            grep -q '^State 2:' "$log" || ok=false
+            label="$expected violated"
+            ;;
         *)
             ok=false
             label="unknown"
@@ -123,6 +133,9 @@ check_run CacheSchedulerRetention CacheScheduler pass
 check_run ReusedBeforeOneOff CacheScheduler action ActionKeepReusedBeforeOneOff
 check_run FreshBeforeExpired CacheScheduler action ActionKeepFreshBeforeExpired
 check_run HostTrimLive CacheScheduler action ActionHostTrimProtectsLive
+check_run DeferredHostTrim DeferredHostTrim pass
+check_run HostTrimNoRetry DeferredHostTrim named-temporal ContendedDebtDrains
+check_run HostTrimUnboundedGrowth DeferredHostTrim invariant DebtBound
 check_run CacheSchedulerMaxPos8 CacheScheduler pass
 check_run CacheSchedulerDecodePriority CacheScheduler pass
 check_run CacheSchedulerQueuedBypass CacheScheduler pass
