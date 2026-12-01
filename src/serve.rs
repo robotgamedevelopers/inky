@@ -78,6 +78,9 @@ pub struct ServeOpts {
     pub spill_dir: Option<std::path::PathBuf>,
     /// disk budget in bytes for `--spill-dir` before LRU disk GC (`--max-spill-bytes`)
     pub max_spill_bytes: u64,
+    /// host-RAM cap on retained start points' `cs` + token copies (`--max-retained-host-bytes`); `None` keeps the
+    /// pool-derived default. Never carved out of the GPU KV pool.
+    pub max_retained_host_bytes: Option<u64>,
     /// isolate every request in its own fresh cache namespace (`--isolate-cache`)
     pub isolate_cache: bool,
     /// report `0` cached prompt tokens in HTTP usage fields (`--hide-cached-tokens`)
@@ -200,6 +203,9 @@ struct Job {
     thinking_budget: usize,
     loopcd_omega: f32,
     cache_namespace: u64,
+    /// The conversation that owns any approximate saved work this request makes or resumes: a hash of its
+    /// `X-Inky-Card-Id` (0 when it sent none, which keeps it out of approximate reuse entirely).
+    approx_owner: u64,
     tool_catalog: Option<Arc<crate::json_grammar::ToolCatalog>>,
     out: JobOutput,
     // Capacity follows the job through the channel, the scheduler queue and its lane.
@@ -238,10 +244,17 @@ impl Job {
             thinking_budget,
             loopcd_omega,
             cache_namespace,
+            approx_owner: 0,
             tool_catalog: None,
             out,
             _permit: permit,
         }
+    }
+
+    /// Bind this request's approximate saved work to its conversation (`X-Inky-Card-Id`).
+    fn with_approx_owner(mut self, card_id: Option<&str>) -> Self {
+        self.approx_owner = block_cache::approx_owner_of(card_id);
+        self
     }
 
     fn with_tool_catalog(mut self, tool_catalog: Option<Arc<crate::json_grammar::ToolCatalog>>) -> Self {
@@ -314,6 +327,17 @@ struct StitchTelemetry {
     ikv_quarantined: AtomicU64,
     stitch_hits: AtomicU64,
     stitched_tokens_total: AtomicU64,
+    // Saved-work reuse (`--max-retained-host-bytes`, approximate reuse): the config, then the dynamic totals.
+    approx_retain: AtomicBool,
+    retained_host_budget_bytes: AtomicU64,
+    kv_pool_bytes: AtomicU64,
+    retained_host_bytes: AtomicU64,
+    retained_starts: AtomicU64,
+    exact_start_matches: AtomicU64,
+    exact_cached_tokens_total: AtomicU64,
+    approx_starts_saved: AtomicU64,
+    approx_start_matches: AtomicU64,
+    approx_cached_tokens_total: AtomicU64,
 }
 
 impl StitchTelemetry {
@@ -328,6 +352,15 @@ impl StitchTelemetry {
         self.ikv_quarantined.store(cs.ikv_quarantined, Ordering::Relaxed);
         self.stitch_hits.store(cs.stitch_hits, Ordering::Relaxed);
         self.stitched_tokens_total.store(cs.stitched_tokens_total, Ordering::Relaxed);
+        self.approx_retain.store(cache.approx_retain_enabled(), Ordering::Relaxed);
+        self.retained_host_budget_bytes.store(cache.max_retained_host_bytes(), Ordering::Relaxed);
+        self.retained_host_bytes.store(cache.retained_host_bytes_now(), Ordering::Relaxed);
+        self.retained_starts.store(cache.retained_start_count() as u64, Ordering::Relaxed);
+        self.exact_start_matches.store(cs.start_matches, Ordering::Relaxed);
+        self.exact_cached_tokens_total.store(cs.cached_tokens_total, Ordering::Relaxed);
+        self.approx_starts_saved.store(cs.approx_starts_saved, Ordering::Relaxed);
+        self.approx_start_matches.store(cs.approx_start_matches, Ordering::Relaxed);
+        self.approx_cached_tokens_total.store(cs.approx_cached_tokens_total, Ordering::Relaxed);
     }
 }
 
@@ -1535,23 +1568,30 @@ fn scheduler(
                 #[cfg(test)]
                 let restoring = planner.state(i);
                 health.begin_step(prep_began);
+                let common_prefix = cache.ingress_common_prefix(j_ns, j.approx_owner, &j.toks);
                 let (start, restoring_target) = {
                     let l = &mut lanes[i];
                     let mut pools = eng.block_pool().borrow_mut();
                     let outcome = {
                         let mut tbl = l.lane.block_table().borrow_mut();
+                        l.blocks.owner = j.approx_owner;
                         cache.begin_admit_bind_in_namespace(&mut pools, i, &mut tbl, &mut l.blocks, j_ns, &j.toks)
                     };
                     match outcome {
                         AdmitBindOutcome::Immediate(Some((matched_at, cs))) => {
                             eng.on(&l.lane).set_cs(&cs);
+                            timing.reuse.source = if l.blocks.stitched_approx { "approx" } else { "exact" };
                             (matched_at, None)
                         }
                         AdmitBindOutcome::Immediate(None) => {
                             eng.on(&l.lane).reset();
+                            timing.reuse.source = "none";
                             (0, None)
                         }
-                        AdmitBindOutcome::Restoring { target_pos } => (0, Some(target_pos)),
+                        AdmitBindOutcome::Restoring { target_pos } => {
+                            timing.reuse.source = "spill";
+                            (0, Some(target_pos))
+                        }
                     }
                 };
                 eng.on(&lanes[i].lane).set_tokens(0, &j.toks);
@@ -1563,19 +1603,27 @@ fn scheduler(
                 let think = ThinkBudget::new(j.thinking_budget);
                 let tool_grammar =
                     j.tool_catalog.as_ref().map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()));
-                let track_history = dspark_rt.is_some();
+                // Approximate reuse seals decode-written blocks into the twin chain, which needs the generated tokens.
+                let track_history = dspark_rt.is_some() || (cache.approx_retain_enabled() && j.approx_owner != 0);
                 let history = if track_history { j.toks.to_vec() } else { Vec::new() };
                 let stitch_plans: VecDeque<block_cache::StitchSpanPlan> =
-                    if restoring_target.is_none() && cache.kv_stitch_enabled() {
+                    // A lane resumed from an approximate start never stitches again: stitches never chain.
+                    if restoring_target.is_none() && cache.kv_stitch_enabled() && !lanes[i].blocks.stitched_approx {
                         let pools = eng.block_pool().borrow();
                         cache.plan_stitches(&pools, j_ns, &j.toks, start).into()
                     } else {
                         VecDeque::new()
                     };
+                timing.reuse.common_prefix = common_prefix;
+                timing.reuse.restore_at = restoring_target.unwrap_or(start);
+                timing.reuse.owner_bound = j.approx_owner != 0;
+                // `cached` (and the API's `cached_tokens`) stays exact-only: an approximate resume reports 0, and is
+                // never a singleflight follower or rebind candidate.
+                let approx_resumed = timing.reuse.source == "approx";
                 lanes[i].job = Some(Active {
                     pf_end: j_len,
                     n_past: start,
-                    cached: start,
+                    cached: if approx_resumed { 0 } else { start },
                     stitched: 0,
                     stitch_plans,
                     gen: 0,
@@ -2667,6 +2715,11 @@ fn scheduler(
                             let Some(pos) = l.job.as_ref().map(|a| a.n_past) else { continue };
                             let mut tbl = l.lane.block_table().borrow_mut();
                             cache.finish_decode_span(&mut pools, &mut tbl, &mut l.blocks, pos);
+                            if let Some(a) = l.job.as_ref().filter(|a| a.track_history) {
+                                cache.seal_decode_block(&mut pools, &tbl, &mut l.blocks, &a.history, pos, || {
+                                    eng.on(&l.lane).get_cs()
+                                });
+                            }
                         }
                     }
                     let elapsed = began.elapsed();
@@ -4205,6 +4258,8 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     let mut obj = serde_json::Map::from_iter([
         ("ok".into(), json!(ok)),
         ("mode".into(), json!(cx.sampling.mode_name())),
+        ("inky_version".into(), json!(env!("CARGO_PKG_VERSION"))),
+        ("build_sha".into(), json!(option_env!("INKY_BUILD_SHA").unwrap_or("unknown"))),
         ("active_lanes".into(), json!(cx.active_lanes.load(Ordering::Relaxed))),
         ("inflight".into(), json!(cx.admission.inflight())),
         ("output_tokens".into(), json!(output_tokens)),
@@ -4311,12 +4366,22 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     if let Some(st) = &cx.stitch_telemetry {
         obj.insert("kv_stitch".into(), json!(st.kv_stitch.load(Ordering::Relaxed)));
         obj.insert("ikv_cartridges_loaded".into(), json!(st.ikv_cartridges_loaded.load(Ordering::Relaxed)));
+        obj.insert("approx_retain".into(), json!(st.approx_retain.load(Ordering::Relaxed)));
+        obj.insert("retained_host_budget_bytes".into(), json!(st.retained_host_budget_bytes.load(Ordering::Relaxed)));
+        obj.insert("kv_pool_bytes".into(), json!(st.kv_pool_bytes.load(Ordering::Relaxed)));
         // Dynamic stitch counters are restricted strictly to authenticated `--key-env` operator requests
         // so unauthenticated `/health` polling can never diff substring stitch hits around a request.
         if authed_operator {
             obj.insert("ikv_quarantined".into(), json!(st.ikv_quarantined.load(Ordering::Relaxed)));
             obj.insert("stitch_hits".into(), json!(st.stitch_hits.load(Ordering::Relaxed)));
             obj.insert("stitched_tokens_total".into(), json!(st.stitched_tokens_total.load(Ordering::Relaxed)));
+            obj.insert("retained_host_bytes".into(), json!(st.retained_host_bytes.load(Ordering::Relaxed)));
+            obj.insert("retained_starts".into(), json!(st.retained_starts.load(Ordering::Relaxed)));
+            obj.insert("reuse_exact_start_matches".into(), json!(st.exact_start_matches.load(Ordering::Relaxed)));
+            obj.insert("reuse_exact_cached_tokens_total".into(), json!(st.exact_cached_tokens_total.load(Ordering::Relaxed)));
+            obj.insert("reuse_approx_starts_saved".into(), json!(st.approx_starts_saved.load(Ordering::Relaxed)));
+            obj.insert("reuse_approx_start_matches".into(), json!(st.approx_start_matches.load(Ordering::Relaxed)));
+            obj.insert("reuse_approx_cached_tokens_total".into(), json!(st.approx_cached_tokens_total.load(Ordering::Relaxed)));
         }
     }
     (if ok { 200 } else { 503 }, Value::Object(obj).to_string())
@@ -4439,6 +4504,7 @@ struct TurnDelivery {
     finish_reason: &'static str,
     status_code: u16,
     generation_finish_reason: Option<&'static str>,
+    reuse: Option<timing::ReuseSnapshot>,
 }
 
 impl TurnDelivery {
@@ -4456,6 +4522,7 @@ impl TurnDelivery {
         self.prompt_tokens = prompt;
         self.completion_tokens = generated;
         self.phase_ms = (timing.queue_ms, timing.prefill_ms, timing.decode_ms);
+        self.reuse = Some(timing.reuse);
         self.generation_finish_reason = Some(reason);
         self.status(200, reason);
     }
@@ -4486,6 +4553,7 @@ fn record_delivery(
         finish_reason: "cancelled",
         status_code: 499,
         generation_finish_reason: None,
+        reuse: None,
     };
     let recording = cx.recorder.as_ref().map(|rec| (rec, rec.allocate_turn(card_id)));
     let result = respond(&mut turn);
@@ -4520,6 +4588,16 @@ fn record_delivery(
                 status_code: turn.status_code,
                 generation_finish_reason: turn.generation_finish_reason.map(str::to_owned),
                 delivery_status: Some(delivery),
+                reuse: turn.reuse.map(|r| {
+                    json!({
+                        "source": r.source,
+                        "common_prefix": r.common_prefix,
+                        "restore_at": r.restore_at,
+                        "prefilled_rows": r.prefilled_rows,
+                        "restore_ms": r.restore_ms,
+                        "owner_bound": r.owner_bound,
+                    })
+                }),
             },
         });
     }
@@ -4794,7 +4872,8 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
         tx,
         permit,
     )
-    .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req));
+    .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
+    .with_approx_owner(card_id);
     if enqueue(cx, job).is_err() {
         return respond(s, 503, &json!({"error": {"message": "the scheduler stopped"}}).to_string());
     }
@@ -6073,8 +6152,12 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     }
     let non_kv_serve_bytes = eng.serve_non_kv_bytes(effective_lanes);
     let after_non_kv_budget = budget.available_kv_budget_bytes.saturating_sub(non_kv_serve_bytes);
-    let retained_host_budget_bytes = ServeBlockCache::recommended_host_budget_bytes(after_non_kv_budget);
-    let kv_pool_budget_bytes = after_non_kv_budget.saturating_sub(retained_host_budget_bytes);
+    // The GPU KV pool always keeps its v2.0.4 size (the pool-derived host reserve is still carved out). An explicit
+    // `--max-retained-host-bytes` sets only the host-RAM cap on saved `cs` + token copies, which are plain system
+    // memory outside Metal's working set; it never grows or shrinks the GPU pool.
+    let default_host_budget_bytes = ServeBlockCache::recommended_host_budget_bytes(after_non_kv_budget);
+    let retained_host_budget_bytes = o.max_retained_host_bytes.unwrap_or(default_host_budget_bytes);
+    let kv_pool_budget_bytes = after_non_kv_budget.saturating_sub(default_host_budget_bytes);
     eng.ensure_dbatch(effective_lanes);
     let (pool_win_slots, pool_full_slots) = match eng.try_init_serve_block_pools(kv_pool_budget_bytes, effective_lanes)
     {
@@ -6132,6 +6215,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     };
     cache.set_max_retained_host_bytes(retained_host_budget_bytes);
     cache.set_kv_stitch(o.kv_stitch);
+    // `--kv-stitch` is refused with `--exact`, so approximate reuse never runs in exact mode.
+    cache.set_approx_retain(o.kv_stitch && !o.exact);
     if let Some(cat) = ikv_catalog {
         cache.set_ikv_catalog_for_namespace(cat, default_fleet_ns);
     }
@@ -6240,6 +6325,18 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             .saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Full)));
         let mode_label = if eng.kv4 { ", --kv4" } else if eng.kv8 { ", --kv8" } else { "" };
         eprintln!("[serve] Layer 3 paged KV pool (kvb={kvb}{mode_label}): {pool_win_slots} window slots ({win_gib:.2} GiB) + {pool_full_slots} full slots ({full_gib:.2} GiB)");
+        if let Some(stt) = &stitch_telemetry {
+            let pool_bytes = (pool_win_slots as u64)
+                .saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Window))
+                .saturating_add((pool_full_slots as u64).saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Full)));
+            stt.kv_pool_bytes.store(pool_bytes, Ordering::Relaxed);
+        }
+        eprintln!(
+            "[serve] saved-work host budget {:.2} GiB ({}), approximate reuse {}",
+            gib(retained_host_budget_bytes),
+            if o.max_retained_host_bytes.is_some() { "--max-retained-host-bytes" } else { "default" },
+            if cache.approx_retain_enabled() { "on (X-Inky-Card-Id)" } else { "off" }
+        );
     }
     if o.loopcd_omega > 0.0 {
         eprintln!("[serve] adaptive LoopCD-Logits enabled: default omega_max = {:.3}", o.loopcd_omega);
@@ -9027,6 +9124,8 @@ mod tests {
             idle,
             json!({
                 "ok": true,
+                "inky_version": env!("CARGO_PKG_VERSION"),
+                "build_sha": option_env!("INKY_BUILD_SHA").unwrap_or("unknown"),
                 "mode": "default",
                 "active_lanes": 0,
                 "inflight": 0,
@@ -9385,7 +9484,7 @@ mod tests {
                     cached: turn * 10,
                     gen: 2,
                     reason: "stop",
-                    timing: TimingSnapshot { queue_ms: 4, prefill_ms: 12, decode_ms: 18, summary: "queue_ms=4.0 prefill_ms=12.0 prefill_tok_s=1000.0 decode_ms=18.0 decode_tok_s=111.1 lanes_busy_start=1".into() },
+                    timing: TimingSnapshot { queue_ms: 4, prefill_ms: 12, decode_ms: 18, summary: "queue_ms=4.0 prefill_ms=12.0 prefill_tok_s=1000.0 decode_ms=18.0 decode_tok_s=111.1 lanes_busy_start=1".into(), ..Default::default() },
                 });
             }
         });
@@ -12417,6 +12516,7 @@ mod tests {
             record_max_bytes: crate::record::DEFAULT_MAX_FILE_BYTES,
             spill_dir: None,
             max_spill_bytes: crate::spill::DEFAULT_MAX_SPILL_BYTES,
+            max_retained_host_bytes: None,
             isolate_cache: false,
             hide_cached_tokens: false,
             exact: false,
