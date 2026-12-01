@@ -509,6 +509,11 @@ pub(crate) mod test_builder {
 }
 
 #[cfg(test)]
+pub(crate) fn valid_gguf_with_tokenizer_for_test() -> Vec<u8> {
+    self::test_builder::valid_gguf_with_tokenizer()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use super::test_builder::{push_raw_str, push_str, valid_gguf_with_tokenizer};
