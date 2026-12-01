@@ -25,11 +25,11 @@ pub(super) fn plan(
 
 /// The live scheduler calls this with the measured wall time of each step it executed.
 #[inline]
-pub(super) fn charge(planner: &mut ServeStepPlanner, elapsed: std::time::Duration) {
+pub(super) fn charge(planner: &mut ServeStepPlanner, elapsed: std::time::Duration, batch_size: usize) {
     let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
     #[cfg(test)]
     let before = super::scheduler_trace::charge_snapshot(planner);
-    planner.charge_step(elapsed_us);
+    planner.charge_step(elapsed_us, batch_size);
     #[cfg(test)]
     if let Some(before) = before {
         super::scheduler_trace::record_charge(planner, elapsed_us, before);

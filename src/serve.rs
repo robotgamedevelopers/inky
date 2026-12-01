@@ -2008,7 +2008,8 @@ fn scheduler(
                 }
                 eng.commit_sketch_updates_for(&cb);
                 let elapsed = began.elapsed();
-                step::charge(&mut planner, elapsed);
+                let prefill_tokens = live_sp.iter().map(|&(_, _, t)| t).sum::<usize>();
+                step::charge(&mut planner, elapsed, prefill_tokens);
                 health.record_share(&planner);
                 let before_starts = cache.stats().start_points_saved;
                 {
@@ -2025,8 +2026,7 @@ fn scheduler(
                 if cache.stats().start_points_saved > before_starts {
                     checkpoints_sealed = true;
                 }
-                metrics.lock().unwrap_or_else(|e| e.into_inner()).input +=
-                    live_sp.iter().map(|&(_, _, t)| t).sum::<usize>();
+                metrics.lock().unwrap_or_else(|e| e.into_inner()).input += prefill_tokens;
                 for (k, &(i, p0, t)) in live_sp.iter().enumerate() {
                     let l = &mut lanes[i];
                     let Some(a) = l.job.as_mut() else { continue };
@@ -2384,7 +2384,7 @@ fn scheduler(
                                             }
                                         }
 
-                                        step::charge(&mut planner, step_time.total());
+                                        step::charge(&mut planner, step_time.total(), v_lanes.len());
                                         health.record_share(&planner);
 
                                         for (si, ((i, alloc), decision)) in
@@ -2600,6 +2600,7 @@ fn scheduler(
                         .iter()
                         .filter_map(|&i| Some(Span { lane: &lanes[i].lane, p0: lanes[i].job.as_ref()?.n_past, t: 1 }))
                         .collect();
+                    let decode_lanes = spans.len();
                     let omegas: Vec<f32> =
                         live_dec.iter().filter_map(|&i| Some(lanes[i].job.as_ref()?.job.loopcd_omega)).collect();
                     let p_enc = prof.now();
@@ -2667,7 +2668,7 @@ fn scheduler(
                         }
                     }
                     let elapsed = began.elapsed();
-                    step::charge(&mut planner, elapsed);
+                    step::charge(&mut planner, elapsed, decode_lanes);
                     health.record_share(&planner);
                     let p_sample = prof.now();
                     for (k, &i) in live_dec.iter().enumerate() {
@@ -4240,29 +4241,33 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     // `wall_us` is raw measured step time; `charged_us` is what the share controller counts,
     // each step capped at SHARE_CHARGE_CAP_US. They differ only for steps above the cap.
     let (share_percent, share) = cx.health.share();
-    obj.insert(
-        "prefill_share".into(),
-        json!({
-            "percent": share_percent,
-            "charge_cap_us": crate::scheduler::SHARE_CHARGE_CAP_US,
-            "wall_us": {
-                "prefill": share.prefill_wall_us,
-                "decode": share.decode_wall_us,
-                "forced_prefill": share.forced_prefill_wall_us,
-                "forced_decode": share.forced_decode_wall_us,
-            },
-            "charged_us": {
-                "prefill": share.prefill_charged_us,
-                "decode": share.decode_charged_us,
-                "forced_prefill": share.forced_prefill_charged_us,
-                "forced_decode": share.forced_decode_charged_us,
-            },
-            "forced_steps": {
-                "prefill": share.forced_prefill_steps,
-                "decode": share.forced_decode_steps,
-            },
-        }),
-    );
+    let mut prefill_share = json!({
+        "percent": share_percent,
+        "charge_cap_us": crate::scheduler::SHARE_CHARGE_CAP_US,
+        "wall_us": {
+            "prefill": share.prefill_wall_us,
+            "decode": share.decode_wall_us,
+            "forced_prefill": share.forced_prefill_wall_us,
+            "forced_decode": share.forced_decode_wall_us,
+        },
+        "charged_us": {
+            "prefill": share.prefill_charged_us,
+            "decode": share.decode_charged_us,
+            "forced_prefill": share.forced_prefill_charged_us,
+            "forced_decode": share.forced_decode_charged_us,
+        },
+        "forced_steps": {
+            "prefill": share.forced_prefill_steps,
+            "decode": share.forced_decode_steps,
+        },
+    });
+    // Exact prompt work can reveal prefix reuse when diffed around requests. Keep batch sizes operator-only.
+    if authed_operator {
+        prefill_share["steps"] = json!({ "prefill": share.prefill_steps, "decode": share.decode_steps });
+        prefill_share["prefill_tokens"] = json!(share.prefill_tokens);
+        prefill_share["decode_lanes"] = json!(share.decode_lanes);
+    }
+    obj.insert("prefill_share".into(), prefill_share);
     let admit_def = cx.deferrals.admit_pool_deferrals.load(Ordering::Relaxed);
     let step_def = cx.deferrals.step_pool_deferrals.load(Ordering::Relaxed);
     if admit_def > 0 || step_def > 0 {
@@ -8924,7 +8929,7 @@ mod tests {
         ];
         // A charged prefill leaves the credit negative, so the next contended step decodes.
         assert!(matches!(step::plan(&mut planner, &inputs, 512, 64), Some(ServeStepPlan::Prefill(_))));
-        step::charge(&mut planner, Duration::from_millis(1));
+        step::charge(&mut planner, Duration::from_millis(1), 512);
         planner.complete_step();
         assert!(matches!(step::plan(&mut planner, &inputs, 512, 64), Some(ServeStepPlan::Decode(_))));
         let credit = planner.credit();
@@ -8939,7 +8944,7 @@ mod tests {
         advance(7);
         step_time.time(|| advance(5));
         assert_eq!(step_time.total(), Duration::from_millis(50));
-        step::charge(&mut planner, step_time.total());
+        step::charge(&mut planner, step_time.total(), 1);
         cx.health.record_share(&planner);
         planner.complete_step();
 
@@ -8948,6 +8953,13 @@ mod tests {
         assert_eq!(planner.credit(), credit + 60 * 50_000);
         assert_eq!(planner.pending(), None, "the step is charged exactly once");
         let v: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert!(v["prefill_share"].get("steps").is_none());
+        assert!(v["prefill_share"].get("prefill_tokens").is_none());
+        assert!(v["prefill_share"].get("decode_lanes").is_none());
+        let operator: Value = serde_json::from_str(&health_response_with_auth(&cx, Instant::now(), true).1).unwrap();
+        assert_eq!(operator["prefill_share"]["steps"], json!({ "prefill": 1, "decode": 1 }));
+        assert_eq!(operator["prefill_share"]["prefill_tokens"], 512);
+        assert_eq!(operator["prefill_share"]["decode_lanes"], 1);
         assert_eq!(v["prefill_share"]["wall_us"]["decode"], 50_000);
         assert_eq!(v["prefill_share"]["charged_us"]["decode"], 50_000);
     }
@@ -12096,7 +12108,7 @@ mod tests {
             crate::scheduler::ServeLaneInput { runnable: true, n_past: 0, pf_end: 4096, has_pending_decode: false },
         ];
         assert!(matches!(planner.plan_and_begin_step(&contended, 512, 64), Some(crate::scheduler::ServeStepPlan::Prefill(_))));
-        planner.charge_step(5_000_000);
+        planner.charge_step(5_000_000, 512);
         planner.complete_step();
         cx.health.record_share(&planner);
         let v_share: Value = serde_json::from_str(&health_response(&cx, fake_now.get()).1).unwrap();

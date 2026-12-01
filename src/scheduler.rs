@@ -2377,6 +2377,11 @@ pub const SHARE_CHARGE_CAP_US: u64 = 4_000_000;
 /// share took, and how many such steps there were.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShareStats {
+    pub prefill_steps: u64,
+    pub decode_steps: u64,
+    /// Prompt tokens and participating decode lanes in successfully executed contended steps.
+    pub prefill_tokens: u64,
+    pub decode_lanes: u64,
     pub prefill_wall_us: u64,
     pub decode_wall_us: u64,
     pub prefill_charged_us: u64,
@@ -2390,9 +2395,11 @@ pub struct ShareStats {
 }
 
 impl ShareStats {
-    fn record(&mut self, class: StepClass, forced: bool, wall_us: u64, charged_us: u64) {
-        let (wall, charged, forced_wall, forced_charged, forced_steps) = match class {
+    fn record(&mut self, class: StepClass, forced: bool, wall_us: u64, charged_us: u64, batch_size: usize) {
+        let (steps, work, wall, charged, forced_wall, forced_charged, forced_steps) = match class {
             StepClass::Prefill => (
+                &mut self.prefill_steps,
+                &mut self.prefill_tokens,
                 &mut self.prefill_wall_us,
                 &mut self.prefill_charged_us,
                 &mut self.forced_prefill_wall_us,
@@ -2400,6 +2407,8 @@ impl ShareStats {
                 &mut self.forced_prefill_steps,
             ),
             StepClass::Decode => (
+                &mut self.decode_steps,
+                &mut self.decode_lanes,
                 &mut self.decode_wall_us,
                 &mut self.decode_charged_us,
                 &mut self.forced_decode_wall_us,
@@ -2407,6 +2416,8 @@ impl ShareStats {
                 &mut self.forced_decode_steps,
             ),
         };
+        *steps = steps.saturating_add(1);
+        *work = work.saturating_add(batch_size as u64);
         *wall = wall.saturating_add(wall_us);
         *charged = charged.saturating_add(charged_us);
         if forced {
@@ -2505,12 +2516,13 @@ impl ServeStepPlanner {
     /// (for example 1 ms prefill chunks against 100 ms decode steps: 16 chunks take 16 ms, then
     /// a decoder reaches `W`), the shortfall is exactly the time of those forced steps, counted
     /// in [`ShareStats`] (raw and charged separately).
-    pub fn charge_step(&mut self, elapsed_us: u64) {
+    /// `batch_size` counts actual submitted prompt tokens for prefill or participating lanes for decode.
+    pub fn charge_step(&mut self, elapsed_us: u64, batch_size: usize) {
         let Some(class) = self.pending.take() else { return };
         let cap = SHARE_CHARGE_CAP_US as i64;
         let t = elapsed_us.clamp(1, SHARE_CHARGE_CAP_US) as i64;
         let forced = std::mem::take(&mut self.pending_forced);
-        self.stats.record(class, forced, elapsed_us, t as u64);
+        self.stats.record(class, forced, elapsed_us, t as u64, batch_size);
         let share = i64::from(self.prefill_share);
         let delta = match class {
             StepClass::Decode => share * t,
