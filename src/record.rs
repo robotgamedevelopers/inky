@@ -30,7 +30,7 @@ impl RecordFamily {
     fn prefix(self) -> &'static str {
         match self {
             RecordFamily::Cards => "cards-",
-            RecordFamily::Metrics => "cards-",
+            RecordFamily::Metrics => "metrics-",
         }
     }
 

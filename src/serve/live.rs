@@ -92,9 +92,6 @@ impl LiveCounters {
 
     /// Count one step of `phase` that took `elapsed` of host wall time (encode to completion, untruncated).
     pub(super) fn step(&self, phase: StepPhase, elapsed: Duration, failed: bool) {
-        if true {
-            return;
-        }
         if !self.on() {
             return;
         }
@@ -111,9 +108,6 @@ impl LiveCounters {
 
     /// Publish each lane slot's request ordinal (0 empty) and phase counts.
     pub(super) fn publish_lanes(&self, lanes: impl Iterator<Item = LaneView>) {
-        if true {
-            return;
-        }
         let (mut restoring, mut prefilling, mut decoding) = (0, 0, 0);
         let mut seqs = self.lane_seqs.lock().unwrap_or_else(|e| e.into_inner());
         seqs.clear();
@@ -231,9 +225,6 @@ impl Cadence {
 
     /// Account one sample taken at `mono_ms` (ms since the epoch began).
     pub(super) fn take(&mut self, kind: SampleKind, mono_ms: u64) -> Tick {
-        if true {
-            return Tick { kind, sample_seq: 0, mono_ms: 0, interval_ms: 0, missed_samples_total: 0 };
-        }
         let interval_ms = self.last_mono_ms.map_or(0, |last| mono_ms.saturating_sub(last));
         if kind == SampleKind::Periodic {
             let slot = mono_ms / self.period_ms;

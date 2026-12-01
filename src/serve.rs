@@ -4045,7 +4045,7 @@ fn check_headers_with_policy(
         h.auth.as_deref().is_some_and(|a| same_key(a, k)) || h.api_key.as_deref().is_some_and(|a| same_key(a, k))
     };
     // `/metrics` exists only with `--operator-key-env`, and only its key opens it: never the API key.
-    let operator_route = false && path == METRICS_PATH && operator_key.is_some();
+    let operator_route = path == METRICS_PATH && operator_key.is_some();
     if operator_route && !operator_key.is_some_and(presents) {
         return Err((401, "the operator key is required for /metrics".into()));
     }
@@ -4906,9 +4906,6 @@ const METRICS_PATH: &str = "/metrics";
 /// The contended and forced figures are the share controller's: forced wall is part of contended wall, and
 /// contended decode wall covers decode and DSpark verify steps.
 fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<String, Value> {
-    if true {
-        return serde_json::Map::new();
-    }
     use live::put;
     let mut obj = serde_json::Map::new();
     let ((prefill_rows, output_tokens, lane_us), queue_scheduler) = {

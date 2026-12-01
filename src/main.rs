@@ -591,6 +591,8 @@ fn parse_serve(
                 max_tokens_set = true;
             }
             "--key-env" | "--api-key-env" => o.key = Some(read_header_key(flag, value()?, &read_key)?),
+            "--operator-key-env" => o.operator_key = Some(read_header_key(flag, value()?, &read_key)?),
+            "--metrics-snapshot-secs" => o.metrics_snapshot_secs = parse_u64(flag, value()?)?,
             "--queue" => o.queue = parse_usize(flag, value()?)?,
             "--response-timeout" => o.response_timeout = parse_response_timeout(flag, value()?)?,
             "--prefill-share" => o.prefill_share = parse_prefill_share(flag, value()?)?,
