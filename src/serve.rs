@@ -4452,6 +4452,7 @@ struct TurnDelivery {
     start: Instant,
     first_token: Option<Instant>,
     prompt_tokens: usize,
+    cached_tokens: Option<usize>,
     completion_tokens: usize,
     phase_ms: (u64, u64, u64),
     finish_reason: &'static str,
@@ -4468,6 +4469,13 @@ impl TurnDelivery {
     fn token(&mut self) {
         self.first_token.get_or_insert_with(Instant::now);
         self.completion_tokens += 1;
+    }
+
+    /// Share the HTTP visibility decision with the private record. A hidden hit must
+    /// not become evidence of a measured zero in a later diagnostic.
+    fn report_cached_tokens(&mut self, cached: usize, hidden: bool) -> usize {
+        self.cached_tokens = (!hidden).then_some(cached);
+        self.cached_tokens.unwrap_or(0)
     }
 
     fn completed(&mut self, prompt: usize, generated: usize, timing: &TimingSnapshot, reason: &'static str) {
@@ -4499,6 +4507,7 @@ fn record_delivery(
         start,
         first_token: None,
         prompt_tokens,
+        cached_tokens: None,
         completion_tokens: 0,
         phase_ms: (0, 0, 0),
         finish_reason: "cancelled",
@@ -4528,6 +4537,7 @@ fn record_delivery(
             request: req.clone(),
             response: crate::record::ResponseMetrics {
                 prompt_tokens: turn.prompt_tokens,
+                cached_tokens: turn.cached_tokens,
                 completion_tokens: turn.completion_tokens,
                 ttft_ms,
                 total_ms,
@@ -4998,7 +5008,7 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                     "function": {"name": name, "arguments": args.to_string()}})
                     })
                     .collect();
-                let reported_cached = if cx.cache_policy.hide_cached_tokens { 0 } else { cached };
+                let reported_cached = turn.report_cached_tokens(cached, cx.cache_policy.hide_cached_tokens);
                 let mut usage = json!({"prompt_tokens": prompt, "completion_tokens": ng, "total_tokens": prompt + ng, "prompt_tokens_details": {"cached_tokens": reported_cached}});
                 add_replay_timings(turn.replay_metrics, &mut usage, &timing, cx.cache_policy.hide_cached_tokens);
                 eprintln!(
@@ -5318,7 +5328,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                         s.write_all(text.as_bytes())?;
                     }
                     let stop = anthropic_stop_reason(bs.calls > 0, reason);
-                    let reported_cached = if cx.cache_policy.hide_cached_tokens { 0 } else { cached };
+                    let reported_cached = turn.report_cached_tokens(cached, cx.cache_policy.hide_cached_tokens);
                     turn.completed(prompt, ng, &timing, stop);
                     eprintln!("[serve] #{seq} messages prompt {prompt} (cached {cached}) gen {ng} stop {stop} calls {calls} {}", timing.summary, calls = bs.calls);
                     let mut usage = streaming_delta_usage(prompt, reported_cached, ng);
@@ -5393,7 +5403,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                 let content = anthropic_content(&cx.tk, &sp, &gen, &cx.nonce, seq);
                 let calls: Vec<&str> = content.iter().filter_map(|block| block["name"].as_str()).collect();
                 let stop = anthropic_stop_reason(!calls.is_empty(), reason);
-                let reported_cached = if cx.cache_policy.hide_cached_tokens { 0 } else { cached };
+                let reported_cached = turn.report_cached_tokens(cached, cx.cache_policy.hide_cached_tokens);
                 turn.completed(prompt, ng, &timing, stop);
                 eprintln!(
                     "[serve] #{seq} messages prompt {prompt} (cached {cached}) gen {ng} stop {stop} calls [{}] {}",
@@ -9956,6 +9966,9 @@ mod tests {
                     let mut generated = vec![cx.sp.msg_model, cx.sp.c_text];
                     generated.extend(cx.tk.encode("Hello", false));
                     generated.push(cx.sp.end);
+                    // Exercise visible hits, visible cold starts and explicitly hidden hits.
+                    cx.cache_policy.hide_cached_tokens = !stream;
+                    let cached = if write.is_some() { 0 } else { 4 };
                     let (result, rprompt) = std::thread::scope(|scope| {
                         let handler = scope.spawn(|| {
                             if is_messages {
@@ -9971,7 +9984,7 @@ mod tests {
                         }
                         let _ = job.out.send(Ev::Done {
                             prompt,
-                            cached: 0,
+                            cached,
                             gen: generated.len(),
                             reason: "stop",
                             timing: TimingSnapshot { queue_ms: 1, prefill_ms: 2, decode_ms: 3, ..Default::default() },
@@ -9980,7 +9993,8 @@ mod tests {
                     });
                     let failed = write.is_some() || flush.is_some();
                     assert_eq!(result.is_err(), failed, "{endpoint} streaming={stream}");
-                    expected.push((endpoint, failed, rprompt, if finished { generated.len() } else { 3 }, finished));
+                    let credit = (finished && !cx.cache_policy.hide_cached_tokens).then_some(cached);
+                    expected.push((endpoint, failed, rprompt, if finished { generated.len() } else { 3 }, finished, credit));
                 }
             }
         }
@@ -9993,12 +10007,13 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         entries.sort_by_key(|e| e.turn_index);
         assert_eq!(entries.len(), expected.len());
-        for (i, (entry, (endpoint, failed, prompt, generated, finished))) in entries.iter().zip(expected).enumerate() {
+        for (i, (entry, (endpoint, failed, prompt, generated, finished, credit))) in entries.iter().zip(expected).enumerate() {
             assert_eq!(
                 (entry.card_id.as_str(), entry.turn_index, entry.endpoint.as_str()),
                 ("test-card", i as u64, endpoint)
             );
             let m = &entry.response;
+            assert_eq!(m.cached_tokens, credit);
             assert_eq!((m.prompt_tokens, m.completion_tokens), (prompt, generated));
             let reason = if failed {
                 "cancelled"

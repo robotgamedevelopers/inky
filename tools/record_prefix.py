@@ -10,8 +10,9 @@ alone cannot establish this provenance. No path discovery, network or replay.
 
 Reports exact leading whole-message matches in canonical JSON (sorted object
 keys, preserved array order, compact UTF-8). Bytes sum the matched objects,
-excluding array delimiters. Server templates, input tokens, cache hits and
-hardware reuse cannot be reconstructed from this representation.
+excluding array delimiters. Tokenized prefixes and hardware cache
+reuse cannot be reconstructed from this representation. When the recorder
+includes visible exact-prefix token credit, the report summarizes it separately.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -57,14 +58,21 @@ def read_turn(row):
         return None
     if not number(row.get("recorded_at_ms")) or not number(resp.get("total_ms")):
         return None
+    credit = resp.get("cached_tokens")
+    if credit is not None and not (number(credit) and number(resp.get("prompt_tokens"))
+                                   and credit <= resp["prompt_tokens"]):
+        raise ValueError("invalid recorded cache credit")
+    metrics = {k: resp[k] for k in METRICS if number(resp.get(k))}
+    if credit is not None:
+        metrics["cached_tokens"] = credit
+        metrics["prompt_tokens_with_known_credit"] = resp["prompt_tokens"]
     # Wrap named fields to keep a missing field distinct from an explicit null.
     comps = {k: fingerprint({k: req[k]} if k in req else {}) for k in COMPONENTS}
     comps["system_or_developer_messages"] = fingerprint(
         [m for m in msgs if m.get("role") in ("system", "developer")])
     comps["other_request_fields"] = fingerprint(
         {k: v for k, v in req.items() if k not in COMPONENTS and k != "messages"})
-    return Turn(endpoint, row["recorded_at_ms"],
-                {k: resp[k] for k in METRICS if number(resp.get(k))},
+    return Turn(endpoint, row["recorded_at_ms"], metrics,
                 tuple(fingerprint(m) for m in msgs), comps)
 
 
@@ -158,13 +166,19 @@ def diagnose(lines, serial_ids):
             ordered = sorted(items)
             stats[name] = {"n": len(items), "sum": sum(items),
                            "p50": ordered[(len(items) - 1) // 2]}
+        pairs = len(values["current_messages"])
+        credited = values.get("cached_tokens", [])
+        known_input = sum(values.get("prompt_tokens_with_known_credit", []))
         grouped.append({"message_history": history, "changed_request_components": changed,
-                        "pairs": len(values["current_messages"]), "measurements": stats})
+                        "pairs": pairs, "measurements": stats,
+                        "cache_credit": {"known_pairs": len(credited), "unavailable_pairs": pairs - len(credited),
+                                         "fraction_of_known_prompt_tokens": sum(credited) / known_input if known_input else None}})
     return {
         "scope": "only confirmed serial card IDs, adjacent turn indices, written 200 responses",
         "prefix_unit": "whole canonical JSON message objects and their UTF-8 bytes; object key order ignored",
         "timing": "current recorded response, milliseconds; each measurement reports its own sample count",
-        "unavailable": ["rendered token prefix", "credited cache-read tokens", "physical cache reuse"],
+        "cache_credit": "server-reported exact-prefix tokens; old rows and hidden credit are unavailable",
+        "unavailable": ["rendered token prefix", "physical cache reuse"],
         "coverage": dict(counts), "groups": grouped,
     }
 

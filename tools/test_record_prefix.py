@@ -47,6 +47,30 @@ class PrefixTest(unittest.TestCase):
         for secret in ("private-card", self.msg["content"], "private-tool-name", "private-model-name"):
             self.assertNotIn(secret, json.dumps(result, ensure_ascii=False))
 
+    def test_credit_correlates_only_with_known_current_responses(self):
+        rows = [record("private-card", i, [self.msg]) for i in range(4)]
+        rows[0]["response"]["cached_tokens"] = 80  # initial response is not in a pair
+        rows[1]["response"]["cached_tokens"] = 0
+        rows[3]["response"]["cached_tokens"] = 50
+        group, = run(rows)["groups"]
+        self.assertEqual(group["cache_credit"], {"known_pairs": 2, "unavailable_pairs": 1,
+                                                  "fraction_of_known_prompt_tokens": 50 / (107 + 121)})
+        self.assertEqual(group["measurements"]["cached_tokens"], {"n": 2, "sum": 50, "p50": 0})
+        self.assertEqual(group["measurements"]["prompt_tokens_with_known_credit"]["sum"], 228)
+        del rows[1]["response"]["cached_tokens"]
+        rows[3]["response"]["cached_tokens"] = None
+        group, = run(rows)["groups"]
+        self.assertEqual(group["cache_credit"], {"known_pairs": 0, "unavailable_pairs": 3,
+                                                  "fraction_of_known_prompt_tokens": None})
+        self.assertNotIn("cached_tokens", group["measurements"])
+
+    def test_refuses_invalid_credit_without_echoing_data(self):
+        for invalid in (-1, True, "private raw value", 101):
+            row = record("private-card", 0, [self.msg])
+            row["response"]["cached_tokens"] = invalid
+            with self.assertRaisesRegex(ValueError, "^invalid recorder input at line 1$"):
+                run([row])
+
     def test_changed_prompt_components_and_diverging_message_history(self):
         a = record("private-card", 8, [{"role": "system", "content": "A"}, self.msg],
                    tools=[self.tool], stream=True)

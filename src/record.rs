@@ -31,6 +31,8 @@ pub enum DeliveryStatus {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResponseMetrics {
     pub prompt_tokens: usize,
+    /// Exact-prefix credit at generation completion, when cache usage is visible.
+    pub cached_tokens: Option<usize>,
     pub completion_tokens: usize,
     pub ttft_ms: u64,
     pub total_ms: u64,
@@ -56,6 +58,9 @@ impl ResponseMetrics {
             "finish_reason": self.finish_reason,
             "status_code": self.status_code,
         });
+        if let Some(cached) = self.cached_tokens {
+            response["cached_tokens"] = json!(cached);
+        }
         if let Some(reason) = &self.generation_finish_reason {
             response["generation_finish_reason"] = json!(reason);
         }
@@ -75,6 +80,16 @@ impl ResponseMetrics {
             .and_then(|x| x.as_u64())
             .and_then(|x| usize::try_from(x).ok())
             .ok_or("response.prompt_tokens missing or invalid")?;
+        let cached_tokens = match obj.get("cached_tokens") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .and_then(|x| usize::try_from(x).ok())
+                    .filter(|&n| n <= prompt_tokens)
+                    .ok_or("invalid response.cached_tokens")?,
+            ),
+        };
         let completion_tokens = obj
             .get("completion_tokens")
             .and_then(|x| x.as_u64())
@@ -114,6 +129,7 @@ impl ResponseMetrics {
             generation_finish_reason,
             delivery_status,
             prompt_tokens,
+            cached_tokens,
             completion_tokens,
             ttft_ms,
             total_ms,
@@ -893,6 +909,7 @@ mod tests {
             endpoint: "/v1/chat/completions".into(),
             request: json!({"messages": [{"role": "user", "content": "hi"}]}),
             response: ResponseMetrics {
+                cached_tokens: None,
                 prompt_tokens: 4,
                 completion_tokens: 2,
                 ttft_ms: 10,
@@ -996,6 +1013,7 @@ mod tests {
                 "stream": true
             }),
             response: ResponseMetrics {
+                cached_tokens: Some(128),
                 prompt_tokens: 240,
                 completion_tokens: 64,
                 ttft_ms: 19,
@@ -1020,6 +1038,8 @@ mod tests {
             let old = json!({"prompt_tokens": 10, "completion_tokens": 4, "ttft_ms": 5, "total_ms": 12,
                 "status_code": code, "finish_reason": finish});
             let metrics = ResponseMetrics::from_json(&old).unwrap();
+            assert_eq!(metrics.cached_tokens, None);
+            assert!(metrics.to_json().get("cached_tokens").is_none());
             assert_eq!(metrics.delivery_status, None);
             assert_eq!(metrics.generation_finish_reason, None);
             assert!(metrics.to_json().get("delivery_status").is_none());
@@ -1037,6 +1057,7 @@ mod tests {
             endpoint: "/v1/chat/completions".into(),
             request: json!({"messages": [{"role": "user", "content": format!("{card}-{turn}")}]}),
             response: ResponseMetrics {
+                cached_tokens: None,
                 prompt_tokens: 10,
                 completion_tokens: 5,
                 ttft_ms: 1,
@@ -1089,6 +1110,7 @@ mod tests {
                     endpoint: "/v1/chat/completions".into(),
                     request: json!({"messages": [{"role": "user", "content": format!("turn {turn}")}], "stream": false}),
                     response: ResponseMetrics {
+                        cached_tokens: None,
                         prompt_tokens: 20,
                         completion_tokens: 10,
                         ttft_ms: 12,
@@ -1185,6 +1207,7 @@ mod tests {
                     "stream": false
                 }),
                 response: ResponseMetrics {
+                    cached_tokens: None,
                     prompt_tokens: 5,
                     completion_tokens: 3,
                     ttft_ms: 4,
@@ -1224,6 +1247,7 @@ mod tests {
             endpoint: "/v1/chat/completions".into(),
             request: json!({"messages": [{"role": "user", "content": "hi"}]}),
             response: ResponseMetrics {
+                cached_tokens: None,
                 prompt_tokens: 1,
                 completion_tokens: 1,
                 ttft_ms: 1,
@@ -1272,6 +1296,7 @@ mod tests {
             endpoint: "/v1/chat/completions".into(),
             request: json!({"messages": []}),
             response: ResponseMetrics {
+                cached_tokens: None,
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 ttft_ms: 0,
@@ -1302,6 +1327,7 @@ mod tests {
             endpoint: "/v1/chat/completions".into(),
             request: json!({"messages": [{"role": "user", "content": "x".repeat(pad)}]}),
             response: ResponseMetrics {
+                cached_tokens: None,
                 prompt_tokens: 1,
                 completion_tokens: 1,
                 ttft_ms: 1,
@@ -1364,6 +1390,7 @@ mod tests {
             endpoint: "/v1/chat/completions".into(),
             request: json!({"messages": [{"role": "user", "content": format!("turn {turn}")}]}),
             response: ResponseMetrics {
+                cached_tokens: None,
                 prompt_tokens: 4,
                 completion_tokens: 2,
                 ttft_ms: 1,
@@ -1421,6 +1448,7 @@ mod tests {
             endpoint: "/v1/chat/completions".into(),
             request: json!({"messages": [{"role": "user", "content": "hi"}]}),
             response: ResponseMetrics {
+                cached_tokens: None,
                 prompt_tokens: 4,
                 completion_tokens: 2,
                 ttft_ms: 1,
@@ -1476,6 +1504,7 @@ mod tests {
             endpoint: "/v1/chat/completions".into(),
             request: json!({"messages": [{"role": "user", "content": format!("rotation payload turn {turn} with padding text")}]}),
             response: ResponseMetrics {
+                cached_tokens: None,
                 prompt_tokens: 20,
                 completion_tokens: 10,
                 ttft_ms: 5,
@@ -1556,6 +1585,7 @@ mod tests {
                 endpoint: "/v1/chat/completions".into(),
                 request: json!({"messages": [{"role": "user", "content": "hi"}]}),
                 response: ResponseMetrics {
+                    cached_tokens: None,
                     prompt_tokens: 1,
                     completion_tokens: 1,
                     ttft_ms: 1,
