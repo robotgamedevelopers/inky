@@ -741,6 +741,7 @@ inky's definition of done, and the work that serves nova-sprint's width plan (ma
 | Reliability under load: hours at full width with no stall, drop or wrong reply | ❌ |
 | End a lane that has fallen into a repetition loop, so its slot and memory go to the next card | ❌ |
 | Measure KV stitching on cards at full width, and keep it the serve default only if the pass rate holds | ❌ |
+| Seeded 128K and 256K needle cards under each KV mode in the nightly quality suite | ❌ |
 | complete | 0% |
 
 [Source data](roadmap.sexp)
