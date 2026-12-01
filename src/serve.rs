@@ -9953,22 +9953,27 @@ mod tests {
                 } else {
                     b"[DONE]"
                 };
-                let mut failures = vec![(None, None, true), (Some(terminal), None, true), (None, Some(terminal), true)];
+                // Writer failure, observed completion, cache visibility, scheduler credit.
+                let mut cases = vec![
+                    (None, None, true, false, 4),
+                    (None, None, true, false, 0),
+                    (None, None, true, true, 4),
+                    (Some(terminal), None, true, false, 4),
+                    (None, Some(terminal), true, false, 4),
+                ];
                 if stream {
                     // The first visible character follows the two model/text markers.
                     let first_text: &[u8] = if is_messages { br#""text":"H""# } else { br#""content":"H""# };
-                    failures.push((Some(first_text), None, false));
+                    cases.push((Some(first_text), None, false, false, 4));
                 }
-                for (write, flush, finished) in failures {
+                for (write, flush, finished, hidden, cached) in cases {
                     let mut w = Writer { bytes: vec![], fail_on_write: write, fail_on_flush: flush };
                     let req =
                         json!({"max_tokens": 12, "stream": stream, "messages": [{"role": "user", "content": "Hi"}]});
                     let mut generated = vec![cx.sp.msg_model, cx.sp.c_text];
                     generated.extend(cx.tk.encode("Hello", false));
                     generated.push(cx.sp.end);
-                    // Exercise visible hits, visible cold starts and explicitly hidden hits.
-                    cx.cache_policy.hide_cached_tokens = !stream;
-                    let cached = if write.is_some() { 0 } else { 4 };
+                    cx.cache_policy.hide_cached_tokens = hidden;
                     let (result, rprompt) = std::thread::scope(|scope| {
                         let handler = scope.spawn(|| {
                             if is_messages {
@@ -9993,8 +9998,15 @@ mod tests {
                     });
                     let failed = write.is_some() || flush.is_some();
                     assert_eq!(result.is_err(), failed, "{endpoint} streaming={stream}");
-                    let credit = (finished && !cx.cache_policy.hide_cached_tokens).then_some(cached);
-                    expected.push((endpoint, failed, rprompt, if finished { generated.len() } else { 3 }, finished, credit));
+                    let credit = (finished && !hidden).then_some(cached);
+                    expected.push((
+                        endpoint,
+                        failed,
+                        rprompt,
+                        if finished { generated.len() } else { 3 },
+                        finished,
+                        credit,
+                    ));
                 }
             }
         }
@@ -10007,7 +10019,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         entries.sort_by_key(|e| e.turn_index);
         assert_eq!(entries.len(), expected.len());
-        for (i, (entry, (endpoint, failed, prompt, generated, finished, credit))) in entries.iter().zip(expected).enumerate() {
+        for (i, (entry, (endpoint, failed, prompt, generated, finished, credit))) in
+            entries.iter().zip(expected).enumerate()
+        {
             assert_eq!(
                 (entry.card_id.as_str(), entry.turn_index, entry.endpoint.as_str()),
                 ("test-card", i as u64, endpoint)

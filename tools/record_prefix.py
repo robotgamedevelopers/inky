@@ -169,10 +169,13 @@ def diagnose(lines, serial_ids):
         pairs = len(values["current_messages"])
         credited = values.get("cached_tokens", [])
         known_input = sum(values.get("prompt_tokens_with_known_credit", []))
+        credit_summary = {
+            "known_pairs": len(credited),
+            "unavailable_pairs": pairs - len(credited),
+            "fraction_of_known_prompt_tokens": sum(credited) / known_input if known_input else None,
+        }
         grouped.append({"message_history": history, "changed_request_components": changed,
-                        "pairs": pairs, "measurements": stats,
-                        "cache_credit": {"known_pairs": len(credited), "unavailable_pairs": pairs - len(credited),
-                                         "fraction_of_known_prompt_tokens": sum(credited) / known_input if known_input else None}})
+                        "pairs": pairs, "measurements": stats, "cache_credit": credit_summary})
     return {
         "scope": "only confirmed serial card IDs, adjacent turn indices, written 200 responses",
         "prefix_unit": "whole canonical JSON message objects and their UTF-8 bytes; object key order ignored",
