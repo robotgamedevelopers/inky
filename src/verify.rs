@@ -385,45 +385,31 @@ impl<'a> PagedVerifyLane<'a> {
         } else {
             accepted_end
         };
-        {
+        let p0 = pre_written.saturating_sub(1).min(target_end);
+        let fin = {
             let mut pools = self.eng.block_pool().borrow_mut();
             let mut tbl = self.lane.block_table().borrow_mut();
-            for &(kind, bi) in allocated {
-                let blk_start = (bi.get() as usize) * BLOCK;
-                if blk_start >= target_end {
-                    match kind {
-                        BlockKind::Full => tbl.clear_kind_entry(&mut pools.full, bi).unwrap(),
-                        BlockKind::Window => tbl.clear_kind_entry(&mut pools.window, bi).unwrap(),
-                    }
-                }
-            }
-            if target_end > 0 {
-                let active_b = (target_end - 1) / BLOCK;
-                let bi = BlockIndex::new(active_b as u32);
-                let block_len = (target_end - active_b * BLOCK).min(BLOCK) as u32;
-                for kind in [BlockKind::Full, BlockKind::Window] {
-                    if let Some(e) = tbl.get(kind, bi).unwrap() {
-                        let rec = pools.of_mut(kind).record_mut(e.slot()).unwrap();
-                        assert!(!rec.sealed(), "verify must never seal active/rejected block");
-                        rec.set_length(block_len).unwrap();
-                    }
-                }
-            }
-        }
-        self.written = target_end;
-        // Sync any cleared draft-block GPU table entries back to `CLEARED_GPU_TABLE_ENTRY` (`u64::MAX`).
-        if target_end > 0 {
-            self.eng
-                .sync_lane_block_table(&self.lane, target_end - 1, 1);
-        }
-        self.prune_expired_window(target_end);
+            crate::blocks::finalize_verify_blocks_at(
+                &mut pools,
+                &mut tbl,
+                allocated,
+                p0,
+                target_end,
+                WINDOW,
+                BLOCK,
+                |_, _, _| {},
+                |kind, pool, tbl| Engine::upload_dirty_lane_table_kind(&self.lane, kind, pool, tbl),
+            )
+            .unwrap_or_else(|err| panic!("{err}"))
+        };
+        self.written = fin.committed_len;
     }
 
     pub fn prune_expired_window(&self, end_pos: usize) {
         if end_pos == 0 {
             return;
         }
-        let min_win_blk = end_pos.saturating_sub(WINDOW) / BLOCK;
+        let min_win_blk = crate::blocks::first_live_window_block_at(end_pos, WINDOW, BLOCK);
         if min_win_blk == 0 {
             return;
         }
