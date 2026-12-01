@@ -19,6 +19,7 @@
     "effort": "low",
     "ctx": "131072",
     "tokens": "16384",
-    "record": true
+    "record": true,
+    "spill": true
   }
 }

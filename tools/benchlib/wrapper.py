@@ -33,13 +33,15 @@ def wrapper_defaults(text):
     }
 
 
-def live_serve_argv(binary, model, bind, lanes, live, record_dir):
-    """Argv for the running v0.2.3 service. The fleet wrapper is a different command."""
+def live_serve_argv(binary, model, bind, lanes, live, record_dir, spill_dir=None):
+    """Argv for the running v0.2.3 service. The fleet wrapper is a different command.
+
+    A loopback bench stays unauthenticated and does not pass --key-env.
+    Record and spill directories are private to the leg.
+    """
     for key in ("queue", "loopcd", "effort", "ctx", "tokens"):
         if key not in live or str(live[key]).strip() == "":
             raise ValueError(f"live service profile is missing {key}")
-    if live.get("spill"):
-        raise ValueError("live service does not use a spill directory")
     argv = [str(binary), "serve", "-m", str(model), "-c", str(live["ctx"]), "-n", str(live["tokens"]),
             "--lanes", str(lanes), "--queue", str(live["queue"]), "--loopcd", str(live["loopcd"]),
             "--effort", str(live["effort"]), "--bind", str(bind)]
@@ -47,6 +49,10 @@ def live_serve_argv(binary, model, bind, lanes, live, record_dir):
         if not record_dir:
             raise ValueError("live service records cards; a record directory is required")
         argv += ["--record-dir", str(record_dir)]
+    if live.get("spill"):
+        if not spill_dir:
+            raise ValueError("live service spills blocks; a spill directory is required")
+        argv += ["--spill-dir", str(spill_dir)]
     return argv
 
 
@@ -63,4 +69,8 @@ def service_gaps(wrapper_text, live):
         gaps.append("loopcd: wrapper passes it, live service does not")
     if live.get("record") and not defaults.get("record"):
         gaps.append("record-dir: live service always records, wrapper records only when asked")
+    if live.get("spill") and not defaults["spill"]:
+        gaps.append("spill-dir: live service always spills, wrapper does not")
+    if defaults["spill"] and not live.get("spill"):
+        gaps.append("spill-dir: wrapper passes it, live service does not")
     return gaps

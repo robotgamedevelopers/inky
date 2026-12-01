@@ -39,11 +39,24 @@ class ResultsTest(unittest.TestCase):
             comparisons(rows[:-1])
 
     def test_first_plateau(self):
-        noisy = [dict(lanes=w, replay_completions_per_h=r) for w, r in [(8, 20), (16, 30), (32, 29)]]
+        def rows(*pairs):
+            return [dict(lanes=w, replay_completions_per_h=r) for w, r in pairs]
+
+        # A dip inside the margin is noise, not a plateau.
+        noisy = rows((8, 20), (16, 30), (32, 29))
         self.assertIn("Highest tested width: 32", sweep_result(noisy))
-        dipped = [dict(lanes=w, replay_completions_per_h=r) for w, r in [(8, 20), (16, 30), (32, 20)]]
+        dipped = rows((8, 20), (16, 30), (32, 20))
         self.assertIn("Use 16", sweep_result(dipped))
         self.assertIn("Highest tested width: 16", sweep_result(noisy[:2]))
+        flat = rows((8, 20), (16, 30), (32, 30))
+        self.assertIn("First plateau at 32", sweep_result(flat))
+        self.assertIn("Use 16", sweep_result(flat))
+        small_gain = rows((8, 20), (16, 30), (32, 31))
+        self.assertIn("Use 16", sweep_result(small_gain))
+        meaningful = rows((8, 20), (16, 30), (32, 32))
+        self.assertIn("Highest tested width: 32", sweep_result(meaningful))
+        exact_margin = rows((8, 20), (16, 100), (32, 105))
+        self.assertIn("Highest tested width: 32", sweep_result(exact_margin))
 
     def test_hourly_completion_boundaries_and_partial_drain(self):
         events = ["start\t0", "card\t3599999999999", "card\t3600000000000", "end\t5400000000000"]

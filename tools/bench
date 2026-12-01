@@ -186,7 +186,7 @@ def summed_errors(directory, width):
     return total
 
 
-def run_soak(args, profile, replay, directory, binary, width, url, bind, records):
+def run_soak(args, profile, replay, directory, binary, width, url, bind, records, spill):
     """One wall-clock deadline. A serve exit restarts until the cap; partial events stay."""
     env = cleared_env()
     telemetry = {"observed_s": 0.0, "estimated_idle_lane_s": 0.0}
@@ -199,7 +199,7 @@ def run_soak(args, profile, replay, directory, binary, width, url, bind, records
     outcome = None
 
     def launch_server():
-        argv = live_serve_argv(binary, args.model, bind, width, profile["live_service"], records)
+        argv = live_serve_argv(binary, args.model, bind, width, profile["live_service"], records, spill)
         proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env=env)
         TRACKED.append(proc)
         return proc
@@ -266,13 +266,15 @@ def run_leg(args, profile, replay, directory, binary, width):
     url = "http://" + bind
     records = directory / "records"
     records.mkdir(mode=0o700)
+    spill = directory / "spill"
+    spill.mkdir(mode=0o700)
     if args.mode == "soak":
-        return run_soak(args, profile, replay, directory, binary, width, url, bind, records)
+        return run_soak(args, profile, replay, directory, binary, width, url, bind, records, spill)
     env = cleared_env()
     requested = profile["max_spans"] if width == "max" else width
     measurement = measurement_for(profile)
     with (directory / "server.log").open("w") as log:
-        argv = live_serve_argv(binary, args.model, bind, requested, profile["live_service"], records)
+        argv = live_serve_argv(binary, args.model, bind, requested, profile["live_service"], records, spill)
         with running(argv, stdout=log, stderr=subprocess.STDOUT, env=env) as server:
             initial = wait_ready(server, url)
             (directory / "health-start.json").write_text(json.dumps(initial, indent=2))

@@ -69,15 +69,24 @@ def rate_of(row):
 
 
 def sweep_result(rows, margin=0.05):
-    """A rung is a plateau only when it falls by more than the noise margin."""
+    """A wider rung plateaus unless it gains by at least the noise margin.
+
+    A flat rate or a smaller gain is a plateau. A drop larger than the margin
+    is a plateau. A drop inside the margin is noise and stays on the climbing
+    side. A gain of at least the margin leaves the plateau open.
+    """
     if not 0 <= margin < 1:
         raise ValueError("plateau margin must be in [0, 1)")
     widths = sorted({row["lanes"] for row in rows}, key=int)
     previous = None
     for width in widths:
         rate = median(rate_of(row) for row in rows if row["lanes"] == width)
-        if previous and rate < previous[1] * (1 - margin):
-            return f"First plateau at {width} lanes. Use {previous[0]} lanes."
+        if previous:
+            prior = previous[1]
+            flat_or_small_gain = prior <= rate < prior * (1 + margin)
+            sharp_drop = rate < prior * (1 - margin)
+            if flat_or_small_gain or sharp_drop:
+                return f"First plateau at {width} lanes. Use {previous[0]} lanes."
         previous = width, rate
     return f"No plateau observed. Highest tested width: {widths[-1]}."
 
