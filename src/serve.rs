@@ -251,9 +251,11 @@ impl Job {
         }
     }
 
-    /// Bind this request's approximate saved work to its conversation (`X-Inky-Card-Id`).
-    fn with_approx_owner(mut self, card_id: Option<&str>) -> Self {
-        self.approx_owner = block_cache::approx_owner_of(card_id);
+    /// Bind this request's approximate saved work to its conversation: the twin namespace `approx_twin` derives
+    /// from the secret namespace salt, this request's auth namespace and its full `X-Inky-Card-Id` (`owner_id`,
+    /// None when absent or over 128 bytes).
+    fn with_approx_owner(mut self, salt: &str, owner_id: Option<&str>) -> Self {
+        self.approx_owner = block_cache::approx_twin(salt, self.cache_namespace, owner_id);
         self
     }
 
@@ -327,17 +329,12 @@ struct StitchTelemetry {
     ikv_quarantined: AtomicU64,
     stitch_hits: AtomicU64,
     stitched_tokens_total: AtomicU64,
-    // Saved-work reuse (`--max-retained-host-bytes`, approximate reuse): the config, then the dynamic totals.
+    // Saved-work reuse config only. Per-request reuse is in the operator-side record line, never in /health,
+    // which every API key holder can read: dynamic reuse totals would let one tenant watch another's
+    // reuse depth and would defeat --hide-cached-tokens.
     approx_retain: AtomicBool,
     retained_host_budget_bytes: AtomicU64,
     kv_pool_bytes: AtomicU64,
-    retained_host_bytes: AtomicU64,
-    retained_starts: AtomicU64,
-    exact_start_matches: AtomicU64,
-    exact_cached_tokens_total: AtomicU64,
-    approx_starts_saved: AtomicU64,
-    approx_start_matches: AtomicU64,
-    approx_cached_tokens_total: AtomicU64,
 }
 
 impl StitchTelemetry {
@@ -354,13 +351,6 @@ impl StitchTelemetry {
         self.stitched_tokens_total.store(cs.stitched_tokens_total, Ordering::Relaxed);
         self.approx_retain.store(cache.approx_retain_enabled(), Ordering::Relaxed);
         self.retained_host_budget_bytes.store(cache.max_retained_host_bytes(), Ordering::Relaxed);
-        self.retained_host_bytes.store(cache.retained_host_bytes_now(), Ordering::Relaxed);
-        self.retained_starts.store(cache.retained_start_count() as u64, Ordering::Relaxed);
-        self.exact_start_matches.store(cs.start_matches, Ordering::Relaxed);
-        self.exact_cached_tokens_total.store(cs.cached_tokens_total, Ordering::Relaxed);
-        self.approx_starts_saved.store(cs.approx_starts_saved, Ordering::Relaxed);
-        self.approx_start_matches.store(cs.approx_start_matches, Ordering::Relaxed);
-        self.approx_cached_tokens_total.store(cs.approx_cached_tokens_total, Ordering::Relaxed);
     }
 }
 
@@ -2518,6 +2508,18 @@ fn scheduler(
                                                     a.pending = final_emitted.last().copied();
                                                     if a.track_history {
                                                         a.history.extend_from_slice(&final_emitted);
+                                                        // A verify step can cross a block boundary without landing on
+                                                        // it: seal what it completed, so later reply blocks keep sealing.
+                                                        let mut pools = eng.block_pool().borrow_mut();
+                                                        let tbl = l.lane.block_table().borrow();
+                                                        cache.seal_decode_block(
+                                                            &mut pools,
+                                                            &tbl,
+                                                            &mut l.blocks,
+                                                            &a.history,
+                                                            p0 + n_keep - 1,
+                                                            || eng.on(&l.lane).get_cs(),
+                                                        );
                                                     }
                                                     a.emit_q.extend(final_emitted);
                                                     ds_rt.telemetry.verify_steps.fetch_add(1, Ordering::Relaxed);
@@ -2926,6 +2928,9 @@ struct Head {
     auth: Option<String>,
     api_key: Option<String>,
     card_id: Option<String>,
+    /// The full `X-Inky-Card-Id` for approximate-reuse ownership: None when absent, invalid or over 128 bytes
+    /// (never truncated, so two ids that differ after byte 128 never share saved work).
+    owner_card_id: Option<String>,
     cache_namespace: Option<String>,
     chunked: bool,
     host: Option<String>,
@@ -3237,6 +3242,7 @@ fn read_head(r: &mut impl BufRead) -> std::io::Result<Head> {
             }
             if k.eq_ignore_ascii_case("x-inky-card-id") {
                 h.card_id = crate::record::sanitize_card_id(Some(v));
+                h.owner_card_id = crate::record::owner_card_id(Some(v));
             }
             if k.eq_ignore_ascii_case("x-inky-namespace") {
                 h.cache_namespace = Some(v.to_string());
@@ -4375,13 +4381,6 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
             obj.insert("ikv_quarantined".into(), json!(st.ikv_quarantined.load(Ordering::Relaxed)));
             obj.insert("stitch_hits".into(), json!(st.stitch_hits.load(Ordering::Relaxed)));
             obj.insert("stitched_tokens_total".into(), json!(st.stitched_tokens_total.load(Ordering::Relaxed)));
-            obj.insert("retained_host_bytes".into(), json!(st.retained_host_bytes.load(Ordering::Relaxed)));
-            obj.insert("retained_starts".into(), json!(st.retained_starts.load(Ordering::Relaxed)));
-            obj.insert("reuse_exact_start_matches".into(), json!(st.exact_start_matches.load(Ordering::Relaxed)));
-            obj.insert("reuse_exact_cached_tokens_total".into(), json!(st.exact_cached_tokens_total.load(Ordering::Relaxed)));
-            obj.insert("reuse_approx_starts_saved".into(), json!(st.approx_starts_saved.load(Ordering::Relaxed)));
-            obj.insert("reuse_approx_start_matches".into(), json!(st.approx_start_matches.load(Ordering::Relaxed)));
-            obj.insert("reuse_approx_cached_tokens_total".into(), json!(st.approx_cached_tokens_total.load(Ordering::Relaxed)));
         }
     }
     (if ok { 200 } else { 503 }, Value::Object(obj).to_string())
@@ -4730,13 +4729,14 @@ fn chat_with_card<W: ClientWrite + ?Sized>(
     card_id: Option<&str>,
     s: &mut W,
 ) -> std::io::Result<()> {
-    chat_with_principal(cx, req, card_id, None, None, s)
+    chat_with_principal(cx, req, card_id, card_id, None, None, s)
 }
 
 fn chat_with_principal<W: ClientWrite + ?Sized>(
     cx: &Ctx,
     req: &Value,
     card_id: Option<&str>,
+    owner_id: Option<&str>,
     credential: Option<&str>,
     tenant_ns: Option<&str>,
     s: &mut W,
@@ -4873,7 +4873,7 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
         permit,
     )
     .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
-    .with_approx_owner(card_id);
+    .with_approx_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id);
     if enqueue(cx, job).is_err() {
         return respond(s, 503, &json!({"error": {"message": "the scheduler stopped"}}).to_string());
     }
@@ -5140,13 +5140,14 @@ fn messages_with_card<W: ClientWrite + ?Sized>(
     card_id: Option<&str>,
     s: &mut W,
 ) -> std::io::Result<()> {
-    messages_with_principal(cx, req, card_id, None, None, s)
+    messages_with_principal(cx, req, card_id, card_id, None, None, s)
 }
 
 fn messages_with_principal<W: ClientWrite + ?Sized>(
     cx: &Ctx,
     req: &Value,
     card_id: Option<&str>,
+    owner_id: Option<&str>,
     credential: Option<&str>,
     tenant_ns: Option<&str>,
     s: &mut W,
@@ -5280,7 +5281,8 @@ fn messages_with_principal<W: ClientWrite + ?Sized>(
         tx,
         permit,
     )
-    .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req));
+    .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
+    .with_approx_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id);
     if enqueue(cx, job).is_err() {
         return anthropic_error(s, 503, "api_error", "the scheduler stopped");
     }
@@ -5772,12 +5774,13 @@ fn handle_connection_with_guard<S: ConnIo>(
         }
     };
     let card_id = h.card_id.as_deref();
+    let owner_id = h.owner_card_id.as_deref();
     let credential = h.auth.as_deref().or(h.api_key.as_deref());
     let tenant_ns = h.cache_namespace.as_deref();
     let mut writer = cfg.response_writer(&mut s);
     let result = match route {
-        Route::Chat => chat_with_principal(cx, &decoded.value, card_id, credential, tenant_ns, &mut writer),
-        Route::Messages => messages_with_principal(cx, &decoded.value, card_id, credential, tenant_ns, &mut writer),
+        Route::Chat => chat_with_principal(cx, &decoded.value, card_id, owner_id, credential, tenant_ns, &mut writer),
+        Route::Messages => messages_with_principal(cx, &decoded.value, card_id, owner_id, credential, tenant_ns, &mut writer),
         Route::CountTokens => count_tokens(cx, &decoded.value, &mut writer),
         _ => unreachable!("bodyless routes were handled above"),
     };
@@ -6215,8 +6218,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     };
     cache.set_max_retained_host_bytes(retained_host_budget_bytes);
     cache.set_kv_stitch(o.kv_stitch);
-    // `--kv-stitch` is refused with `--exact`, so approximate reuse never runs in exact mode.
-    cache.set_approx_retain(o.kv_stitch && !o.exact);
+    // Any stitching (`--kv-stitch` or `.ikv` cartridges) makes approximate lanes; neither runs with `--exact`, and
+    // approximate reuse never does.
+    cache.set_approx_retain((o.kv_stitch || o.ikv_dir.is_some()) && !o.exact);
     if let Some(cat) = ikv_catalog {
         cache.set_ikv_catalog_for_namespace(cat, default_fleet_ns);
     }
@@ -9975,6 +9979,38 @@ mod tests {
     }
 
     #[test]
+    fn chat_and_messages_both_bind_jobs_to_the_salted_conversation_twin() {
+        let (cx, jobs) = admission_test_ctx(1);
+        let salt = cx.cache_ns_salt.clone().unwrap_or_else(|| cx.nonce.clone());
+        for is_messages in [false, true] {
+            for card in [Some("card-a"), None] {
+                let req = json!({"max_tokens": 4, "messages": [{"role": "user", "content": "Hi"}]});
+                std::thread::scope(|scope| {
+                    let handler = scope.spawn(|| {
+                        let mut w: Vec<u8> = Vec::new();
+                        if is_messages {
+                            messages_with_principal(&cx, &req, card, card, Some("cred-1"), Some("ns-1"), &mut w)
+                        } else {
+                            chat_with_principal(&cx, &req, card, card, Some("cred-1"), Some("ns-1"), &mut w)
+                        }
+                    });
+                    let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let route = if is_messages { "/v1/messages" } else { "/v1/chat/completions" };
+                    assert_eq!(
+                        job.approx_owner,
+                        block_cache::approx_twin(&salt, job.cache_namespace, card),
+                        "{route} {card:?}"
+                    );
+                    assert_eq!(job.approx_owner != 0, card.is_some(), "{route} {card:?}");
+                    let prompt = job.toks.len();
+                    let _ = job.out.send(Ev::Done { prompt, cached: 0, gen: 0, reason: "stop", timing: Default::default() });
+                    let _ = handler.join();
+                });
+            }
+        }
+    }
+
+    #[test]
     fn recorder_tracks_delivery_failures_and_completed_responses() {
         struct Writer {
             bytes: Vec<u8>,
@@ -12261,9 +12297,9 @@ mod tests {
                             json!({"max_tokens": 8, "stream": stream, "stream_options": {"include_usage": true}, "messages": [{"role": "user", "content": "hello world"}]})
                         };
                         if is_msg {
-                            messages_with_principal(&cx2, &req, None, Some("cred-1"), Some("ns-1"), &mut out).unwrap();
+                            messages_with_principal(&cx2, &req, None, None, Some("cred-1"), Some("ns-1"), &mut out).unwrap();
                         } else {
-                            chat_with_principal(&cx2, &req, None, Some("cred-1"), Some("ns-1"), &mut out).unwrap();
+                            chat_with_principal(&cx2, &req, None, None, Some("cred-1"), Some("ns-1"), &mut out).unwrap();
                         }
                         out
                     });

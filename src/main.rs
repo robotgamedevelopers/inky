@@ -116,9 +116,11 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --max-retained-host-bytes N
                     host-RAM cap on saved start points' state copies (`cs` + tokens), in bytes or with a GiB
                     suffix (e.g. 24GiB): plain system memory, not carved from the GPU KV pool, which keeps its
-                    default size (default: the pool-derived cap, at most 512 MiB). In default fast mode, a request
-                    that sends X-Inky-Card-Id (the conversation id, sent on every turn) also resumes its own
-                    approximate saved work (default fast mode only), in its own auth namespace; without it, exact only
+                    default size (default: the pool-derived cap, at most 512 MiB). In default fast mode, a chat or
+                    messages request that sends X-Inky-Card-Id (the conversation id, on every turn, at most 128
+                    bytes) also resumes its own approximate saved work, within its auth namespace; without it, or
+                    with a longer id, exact starts only. The card id separates honest clients sharing a key and
+                    namespace; it is not a security boundary between them
   --isolate-cache   give every request a distinct cache namespace (disables cross-request prefix reuse)
   --hide-cached-tokens
                     report 0 cached prompt tokens in API usage fields while keeping server cache reuse

@@ -48,6 +48,9 @@ const MAX_SPILL_INDEX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Default host-RAM cap for retained checkpoint copies (`cs` + `toks` + `entries`).
 pub const DEFAULT_MAX_RETAINED_HOST_BYTES: u64 = 512 << 20;
+/// Default cap on live approximate starts per auth scope: generous (32 lanes saving a few per turn for hundreds
+/// of turns), and only there so one scope cannot crowd out the rest.
+pub const DEFAULT_MAX_APPROX_STARTS_PER_SCOPE: usize = 2048;
 
 /// Default wall-clock deadline for spilling one checkpoint to `--spill-dir` (aligned with
 /// `DEFAULT_GPU_STEP_TIMEOUT` / `DEFAULT_SCHEDULER_STALL_THRESHOLD` so multi-block fsyncs on
@@ -258,7 +261,7 @@ pub struct LaneBlockState {
     /// never an exact lookup, and never as a stitch donor. Set only by [`ServeBlockCache::enter_approx_path`]
     /// or by binding an approximate start, and only when [`ServeBlockCache::set_approx_retain`] is on.
     pub(crate) approx_path: bool,
-    /// The conversation this lane serves ([`approx_owner_of`]); 0 keeps it out of approximate reuse.
+    /// This lane's conversation twin namespace ([`approx_twin`]); 0 keeps it out of approximate reuse.
     pub owner: u64,
     /// The lane's last completed decode block boundary and its `cs` there: saved as one approximate start
     /// when the turn ends ([`ServeBlockCache::release_lane`]), so the next turn resumes past this reply.
@@ -269,34 +272,45 @@ pub struct LaneBlockState {
 /// The twin namespace an approximate lane (a stitched lane, or one resumed from an approximate start)
 /// seals into. `EntryTree` keeps every chain inside one namespace (a parent must share its child's
 /// namespace), so an exact lookup in `ns` can never walk into a block sealed here.
-pub(crate) const APPROX_NAMESPACE_MIX: u64 = 0x5A17_C0DE_A99E_0001;
-
-/// The twin of auth namespace `ns` for conversation `owner` ([`approx_owner_of`]). Approximate saved work is bound
-/// to both: a different conversation in the same namespace, or the same conversation under another key, derives
-/// another twin and so never finds it. `owner == 0` (no conversation header) never has a twin.
+///
+/// The lane's `owner` field holds this twin directly: [`approx_twin`] derives it from the server's secret
+/// namespace salt, the auth namespace and the full conversation id, so it is unforgeable without the salt.
 pub(crate) fn approx_namespace(ns: u64, owner: u64) -> u64 {
-    let mut h = ns.rotate_left(29) ^ APPROX_NAMESPACE_MIX;
-    h ^= owner.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h = (h ^ (h >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^ (h >> 29)
+    debug_assert_ne!(owner, ns, "a twin namespace never equals its exact namespace");
+    owner
 }
 
-/// The owner of a request's approximate saved work: a 64-bit FNV-1a hash of its sanitized `X-Inky-Card-Id`, never 0;
-/// 0 when the request sent none (it then gets exact starts only).
-pub fn approx_owner_of(card_id: Option<&str>) -> u64 {
+/// The twin namespace for conversation `card_id` (the full, untruncated `X-Inky-Card-Id`; see
+/// `crate::record::owner_card_id`) in auth namespace `ns`: SHA-256 over the same secret salt
+/// `derive_cache_namespace` uses, a domain tag, `ns`, the id's length and the id. 0 (no approximate reuse)
+/// when the request named no conversation. Never 0 and never `ns` otherwise.
+///
+/// The card id is not a boundary between users who share a key and namespace: anyone holding both can name
+/// another's conversation. It binds saved work to a conversation within one auth scope, never across scopes.
+pub fn approx_twin(salt: &str, ns: u64, card_id: Option<&str>) -> u64 {
     let Some(id) = card_id.filter(|s| !s.is_empty()) else { return 0 };
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in id.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
+    let mut hasher = crate::spill::Sha256::new();
+    hasher.update(b"inky-approx-twin-v1\0");
+    hasher.update(&(salt.len() as u64).to_le_bytes());
+    hasher.update(salt.as_bytes());
+    hasher.update(b"\0approx\0");
+    hasher.update(&ns.to_le_bytes());
+    hasher.update(&(id.len() as u64).to_le_bytes());
+    hasher.update(id.as_bytes());
+    let digest = hasher.finalize();
+    let mut twin = u64::from_le_bytes(digest[..8].try_into().unwrap()).max(1);
+    if twin == ns {
+        twin ^= 1;
     }
-    h.max(1)
+    twin.max(1)
 }
 
 struct RetainedStart {
     namespace: u64,
     /// Saved by an approximate lane into its namespace's twin: never spilled, never a stitch donor.
     approx: bool,
+    /// The auth namespace of the lane that saved it (for the per-scope cap on approximate starts).
+    scope: u64,
     pos: usize,
     cs: Vec<u8>,
     reasons: u8,
@@ -705,6 +719,8 @@ impl Drop for IkvStageWorker {
 struct PendingIkvStage {
     stage_seq: u64,
     plan: StitchSpanPlan,
+    /// The request's tokens, so a completed stage can move the lane onto its twin path (`enter_approx_path`).
+    toks: Vec<u32>,
     reserved_slots: Vec<(Slot, u32)>,
     loaded_blocks: usize,
     cancel_flag: Arc<AtomicBool>,
@@ -1371,6 +1387,10 @@ pub struct ServeBlockCache {
     kv_stitch: bool,
     /// Approximate lanes seal into their namespace twin so their own continuation can be resumed (`set_approx_retain`).
     approx_retain: bool,
+    /// Live approximate starts per auth scope, and the cap on them, so one tenant churning conversation ids
+    /// cannot evict every other tenant's approximate work.
+    approx_per_scope: HashMap<u64, usize>,
+    max_approx_starts_per_scope: usize,
     stitch_index: HashMap<(u64, u64), Vec<(SealedId, u32)>>,
     ikv_namespace: u64,
     ikv_catalog: Option<Arc<crate::ikv::IkvCatalog>>,
@@ -1416,6 +1436,8 @@ impl ServeBlockCache {
             spill_model_fingerprint: 0,
             kv_stitch: false,
             approx_retain: false,
+            approx_per_scope: HashMap::new(),
+            max_approx_starts_per_scope: DEFAULT_MAX_APPROX_STARTS_PER_SCOPE,
             stitch_index: HashMap::new(),
             ikv_namespace: 0,
             ikv_catalog: None,
@@ -1462,6 +1484,7 @@ impl ServeBlockCache {
         self.max_retained_host_bytes
     }
 
+    #[cfg(any(test, standalone_blocks))]
     pub fn retained_host_bytes_now(&self) -> u64 {
         self.retained_host_bytes
     }
@@ -1483,6 +1506,7 @@ impl ServeBlockCache {
             return;
         }
         let ns = approx_namespace(state.namespace, state.owner);
+        debug_assert_ne!(ns, state.namespace, "a twin never equals its exact namespace");
         let n = (state.written / BLOCK).min(toks.len() / BLOCK);
         let mut ids: Vec<SealedId> = Vec::with_capacity(n);
         let mut parent: Option<SealedId> = None;
@@ -1524,6 +1548,7 @@ impl ServeBlockCache {
             self.tree.prune_unreferenced(old_tip);
         }
         state.sealed = ids;
+        state.stitched_approx = true;
         state.approx_path = true;
     }
 
@@ -1562,7 +1587,11 @@ impl ServeBlockCache {
                 None => false,
             };
             if !live {
-                self.evict_start_inner(pools, sid, false, None);
+                // A start the tree names but the index cannot evict is a desync: give up on approximate reuse
+                // for this request rather than spin on the scheduler thread.
+                if !self.evict_start_inner(pools, sid, false, None) {
+                    return None;
+                }
                 continue;
             }
             self.tick += 1;
@@ -2054,6 +2083,7 @@ impl ServeBlockCache {
         self.stats
     }
 
+    #[cfg(any(test, standalone_blocks))]
     pub fn retained_start_count(&self) -> usize {
         self.starts.len()
     }
@@ -2094,7 +2124,7 @@ impl ServeBlockCache {
         let prefix = toks.get(..toks.len().checked_sub(1)?)?;
         let matched = self.tree.deepest_start_in_namespace(namespace, prefix);
         let st = self.starts.get(&matched.start?)?;
-        (st.namespace == namespace && st.entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e)))
+        (!st.approx && st.namespace == namespace && st.entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e)))
             .then_some(st)
     }
 
@@ -2285,7 +2315,7 @@ impl ServeBlockCache {
             let all_live = match self.starts.get(&sid) {
                 Some(st) => {
                     debug_assert_eq!(st.pos, matched.at);
-                    st.namespace == namespace
+                    !st.approx && st.namespace == namespace
                         && st.entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e))
                 }
                 None => false,
@@ -2399,7 +2429,7 @@ impl ServeBlockCache {
                 let all_live = match self.starts.get(&sid) {
                     Some(st) => {
                         debug_assert_eq!(st.pos, in_ram.at);
-                        st.namespace == namespace
+                        !st.approx && st.namespace == namespace
                             && st.entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e))
                     }
                     None => false,
@@ -2462,7 +2492,7 @@ impl ServeBlockCache {
         let st = self.starts.get(&sid)?;
         debug_assert_eq!(st.pos, matched.at);
         let all_live =
-            st.namespace == namespace && st.entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e));
+            !st.approx && st.namespace == namespace && st.entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e));
         if !all_live {
             self.evict_start_inner(pools, sid, false, None);
             return None;
@@ -2963,6 +2993,7 @@ impl ServeBlockCache {
             let st = RetainedStart {
                 namespace,
                 approx: false,
+                scope: namespace,
                 pos,
                 cs,
                 reasons,
@@ -3031,7 +3062,7 @@ impl ServeBlockCache {
                 let all_live = match self.starts.get(&sid) {
                     Some(st) => {
                         debug_assert_eq!(st.pos, in_ram.at);
-                        st.namespace == namespace
+                        !st.approx && st.namespace == namespace
                             && st.entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e))
                     }
                     None => false,
@@ -3628,6 +3659,14 @@ impl ServeBlockCache {
             return false;
         };
         self.unindex_retained_start_for_stitch(sid, st.namespace, &st.toks);
+        if st.approx {
+            if let Some(n) = self.approx_per_scope.get_mut(&st.scope) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.approx_per_scope.remove(&st.scope);
+                }
+            }
+        }
         self.retained_host_bytes = self.retained_host_bytes.saturating_sub(st.host_bytes());
         if allow_spill && self.spill_store.is_some() && !st.approx {
             self.spill_retained_start(pools, &st, restore);
@@ -3645,6 +3684,28 @@ impl ServeBlockCache {
         self.tree.prune_unreferenced(sid);
         self.stats.start_points_evicted += 1;
         true
+    }
+
+    /// Evict `scope`'s least recently used approximate starts (never `protect`) while it holds more than
+    /// `max_approx_starts_per_scope`. Scans only when the cap is exceeded.
+    fn enforce_approx_scope_cap(&mut self, pools: &mut BlockPools, scope: u64, protect: Option<SealedId>) {
+        while self.approx_per_scope.get(&scope).copied().unwrap_or(0) > self.max_approx_starts_per_scope {
+            let victim = self
+                .starts
+                .iter()
+                .filter(|(sid, st)| st.approx && st.scope == scope && Some(**sid) != protect)
+                .min_by_key(|(_, st)| (st.last_used_tick, std::cmp::Reverse(st.pos)))
+                .map(|(&sid, _)| sid);
+            let Some(sid) = victim else { break };
+            if !self.evict_start_inner(pools, sid, false, None) {
+                break;
+            }
+        }
+    }
+
+    #[cfg(any(test, standalone_blocks))]
+    pub fn set_max_approx_starts_per_scope(&mut self, cap: usize) {
+        self.max_approx_starts_per_scope = cap.max(1);
     }
 
     fn enforce_retained_host_budget(&mut self, pools: &mut BlockPools, protect_sid: Option<SealedId>) {
@@ -3966,14 +4027,18 @@ impl ServeBlockCache {
             if (prompt_ckpt > 0 && end == prompt_ckpt) || end == state.prompt_len {
                 reasons |= PROMPT;
             }
-            if is_every_checkpoint(end) {
+            // An approximate lane keeps only its PROMPT start (and the turn-end start `seal_decode_block` saves):
+            // intermediate EVERY starts would pin 16 Window blocks each across the card's tool gap, and Window
+            // slots, not Full, run out first on the MacBook.
+            if !state.approx_path && is_every_checkpoint(end) {
                 reasons |= EVERY;
             }
             if reasons != 0 {
                 let tip = *state.sealed.last().unwrap();
                 self.tick += 1;
                 let now = self.tick;
-                let keep_toks = self.spill_store.is_some() || self.kv_stitch;
+                // Approximate starts are never spilled or stitch donors, so they never need their tokens.
+                let keep_toks = (self.spill_store.is_some() || self.kv_stitch) && !state.approx_path;
                 let mut check_host_budget = false;
                 if let Some(existing) = self.starts.get_mut(&tip) {
                     existing.reasons |= reasons;
@@ -4009,6 +4074,7 @@ impl ServeBlockCache {
                     let st = RetainedStart {
                         namespace: seal_ns,
                         approx: state.approx_path,
+                        scope: state.namespace,
                         pos: end,
                         cs,
                         reasons,
@@ -4021,6 +4087,8 @@ impl ServeBlockCache {
                     if state.approx_path {
                         // Never a stitch donor: stitches never chain onto stitches.
                         self.stats.approx_starts_saved += 1;
+                        *self.approx_per_scope.entry(state.namespace).or_insert(0) += 1;
+                        self.enforce_approx_scope_cap(pools, state.namespace, Some(tip));
                     } else {
                         self.index_retained_start_for_stitch(tip);
                         self.stats.start_points_saved += 1;
@@ -4057,9 +4125,11 @@ impl ServeBlockCache {
         self.prune_expired_window(pools, tbl, pos, end);
     }
 
-    /// After a decode step wrote position `pos`: when that completes a 64-token block, seal it into the lane's
-    /// twin [`approx_namespace`] chain and keep the lane's `cs` at that boundary as its turn-end start. `toks` is
-    /// the lane's committed history (prompt then generated tokens, `toks[pos]` the token whose K/V `pos` holds).
+    /// After a decode or verify step wrote up to position `pos`: seal every reply block completed since the
+    /// lane's last sealed block into its twin [`approx_namespace`] chain, and, when `pos + 1` is a block boundary,
+    /// keep the lane's `cs` there as its turn-end start. `toks` is the lane's committed history (prompt then
+    /// generated tokens, `toks[p]` the token whose K/V `p` holds). Catching up from `state.sealed.len()` makes a
+    /// DSpark verify step, which can cross a boundary without landing on it, seal what it completed too.
     /// An exact lane enters the twin first: decode-written K/V is not prefill-exact, so it never enters the
     /// exact chain, and the lane is approximate from here on. A no-op without `approx_retain` or an owner.
     pub fn seal_decode_block<F>(
@@ -4074,45 +4144,62 @@ impl ServeBlockCache {
         F: FnOnce() -> Vec<u8>,
     {
         let end = pos + 1;
-        if !self.approx_retain || state.owner == 0 || !end.is_multiple_of(BLOCK) || toks.len() < end {
+        if !self.approx_retain || state.owner == 0 || toks.len() < end {
             return;
         }
-        let b = end / BLOCK - 1;
-        let bi = BlockIndex::new(b as u32);
-        let (Some(fe), Some(we)) =
-            (tbl.get(BlockKind::Full, bi).ok().flatten(), tbl.get(BlockKind::Window, bi).ok().flatten())
-        else {
-            return;
-        };
-        for (kind, e) in [(BlockKind::Full, fe), (BlockKind::Window, we)] {
-            let rec = pools.of_mut(kind).record_mut(e.slot()).unwrap();
-            if rec.length() != BLOCK as u32 {
-                return;
+        debug_assert_ne!(approx_namespace(state.namespace, state.owner), state.namespace);
+        // Seal the records of every completed block from the lane's sealed frontier to `end`.
+        let mut done = state.sealed.len();
+        let mut entries: Vec<(BlockEntry, BlockEntry)> = Vec::new();
+        while (done + 1) * BLOCK <= end {
+            let bi = BlockIndex::new(done as u32);
+            let (Some(fe), Some(we)) =
+                (tbl.get(BlockKind::Full, bi).ok().flatten(), tbl.get(BlockKind::Window, bi).ok().flatten())
+            else {
+                break;
+            };
+            let full = [(BlockKind::Full, fe), (BlockKind::Window, we)]
+                .iter()
+                .all(|&(kind, e)| pools.of(kind).record(e.slot()).is_ok_and(|r| r.length() == BLOCK as u32));
+            if !full {
+                break;
             }
-        }
-        for (kind, e) in [(BlockKind::Full, fe), (BlockKind::Window, we)] {
-            pools.of_mut(kind).record_mut(e.slot()).unwrap().seal();
+            for (kind, e) in [(BlockKind::Full, fe), (BlockKind::Window, we)] {
+                pools.of_mut(kind).record_mut(e.slot()).unwrap().seal();
+            }
+            entries.push((fe, we));
+            done += 1;
         }
         if !state.approx_path {
+            if entries.is_empty() {
+                return;
+            }
             state.stitched_approx = true;
             self.enter_approx_path(pools, tbl, state, toks);
             if !state.approx_path {
                 return;
             }
-        } else if state.sealed.len() == b {
+        } else {
             let ns = approx_namespace(state.namespace, state.owner);
-            let parent = if b == 0 { None } else { state.sealed.get(b - 1).copied() };
-            let Ok(id) =
-                self.tree.insert_in_namespace(ns, parent, b * BLOCK, &toks[b * BLOCK..end], BlockHandles::new(fe, Some(we)))
-            else {
-                return;
-            };
-            if self.tree.pin(id).is_err() {
-                return;
+            for (fe, we) in entries {
+                let b = state.sealed.len();
+                let parent = if b == 0 { None } else { state.sealed.get(b - 1).copied() };
+                let Ok(id) = self.tree.insert_in_namespace(
+                    ns,
+                    parent,
+                    b * BLOCK,
+                    &toks[b * BLOCK..(b + 1) * BLOCK],
+                    BlockHandles::new(fe, Some(we)),
+                ) else {
+                    return;
+                };
+                if self.tree.pin(id).is_err() {
+                    return;
+                }
+                state.sealed.push(id);
             }
-            state.sealed.push(id);
         }
-        if state.sealed.len() * BLOCK >= end {
+        if end.is_multiple_of(BLOCK) && state.sealed.len() * BLOCK >= end {
             state.turn_ckpt = Some((end, read_cs()));
         }
     }
@@ -4153,6 +4240,7 @@ impl ServeBlockCache {
         let st = RetainedStart {
             namespace: approx_namespace(state.namespace, state.owner),
             approx: true,
+            scope: state.namespace,
             pos: end,
             cs,
             reasons: PROMPT,
@@ -4163,6 +4251,8 @@ impl ServeBlockCache {
         self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
         self.starts.insert(tip, st);
         self.stats.approx_starts_saved += 1;
+        *self.approx_per_scope.entry(state.namespace).or_insert(0) += 1;
+        self.enforce_approx_scope_cap(pools, state.namespace, Some(tip));
         self.enforce_retained_host_budget(pools, Some(tip));
     }
 
@@ -4546,6 +4636,7 @@ impl ServeBlockCache {
             PendingIkvStage {
                 stage_seq,
                 plan: *plan,
+                toks: toks.to_vec(),
                 reserved_slots,
                 loaded_blocks: 0,
                 cancel_flag: cancel_flag.clone(),
@@ -4686,6 +4777,8 @@ impl ServeBlockCache {
                         pools.full.record_mut(slot).unwrap().drop_ref().expect("drop provisional ikv stage ref");
                     }
                     let stitched_tokens = self.finish_binding_stitched_lane(pools, tbl, state, &plan, missing_win_blks);
+                    // Same provenance as a RAM stitch: the lane seals into its twin from here on.
+                    self.enter_approx_path(pools, tbl, state, &ps.toks);
                     completed.push(CompletedIkvStage {
                         lane: msg.lane,
                         stitched_tokens: Some(stitched_tokens),
@@ -7153,7 +7246,7 @@ mod tests {
             let mut cache = ServeBlockCache::with_spill_compat(store, None, model_fp);
             assert_eq!(cache.spilled_start_count(), 1);
             let mut tbl = BlockTable::new(4).unwrap();
-            let mut st = LaneBlockState::default();
+            let mut st = LaneBlockState { prompt_len: 64, ..Default::default() };
             let (matched_ssd, cs_ssd) = cache.match_and_bind(&mut pools, &mut tbl, &mut st, &prompt).unwrap();
             assert_eq!(matched_ssd, 64);
             assert_eq!(cs_ssd, raw_cs);
@@ -8211,8 +8304,10 @@ mod tests {
 
     // ---- Approximate reuse: a returning turn resumes from its own conversation's saved work ----
 
-    const OWNER_A: u64 = 0xA11C_E000_0000_0001;
-    const OWNER_B: u64 = 0xB0B0_0000_0000_0002;
+    /// A conversation's twin in auth namespace `ns`, as serve derives it from the secret salt and the card id.
+    fn own(ns: u64, card: &str) -> u64 {
+        approx_twin("test-salt", ns, Some(card))
+    }
 
     /// A donor prompt whose file span a later conversation's prompt contains at another offset, so that
     /// conversation's lane stitches (becomes approximate). Returns the shared file span.
@@ -8298,10 +8393,10 @@ mod tests {
             cache.set_approx_retain(approx_retain);
             let ns = 7;
             let file_span = seed_stitch_donor(&mut cache, &mut pools, ns, kvb);
-            let (prompt, reply) = stitched_turn_one(&mut cache, &mut pools, ns, OWNER_A, &file_span, 100);
+            let (prompt, reply) = stitched_turn_one(&mut cache, &mut pools, ns, own(ns, "card-a"), &file_span, 100);
             let t2 = turn_two(&prompt, &reply);
             let mut tbl = BlockTable::new(160).unwrap();
-            let mut st = LaneBlockState { namespace: ns, owner: OWNER_A, ..Default::default() };
+            let mut st = LaneBlockState { namespace: ns, owner: own(ns, "card-a"), ..Default::default() };
             let bound = cache.match_and_bind(&mut pools, &mut tbl, &mut st, &t2);
             if !approx_retain {
                 assert!(bound.is_none(), "v2.0.4: a stitched turn leaves nothing to resume from");
@@ -8323,7 +8418,10 @@ mod tests {
             assert_eq!(s.approx_start_matches, 1);
             assert_eq!(s.approx_cached_tokens_total, at as u64);
             assert_eq!(s.cached_tokens_total, 0, "exact cached tokens never count an approximate resume");
-            assert!(s.approx_starts_saved >= 3, "PROMPT/EVERY starts and the turn-end start were saved in the twin");
+            assert_eq!(s.approx_starts_saved, 2, "the twin keeps PROMPT and the turn end only, never EVERY");
+            let mut approx_pos: Vec<usize> = cache.starts.values().filter(|s| s.approx).map(|s| s.pos).collect();
+            approx_pos.sort_unstable();
+            assert_eq!(approx_pos, vec![6144, 6208], "an approximate lane retains only its PROMPT and turn-end starts");
             cache.release_lane(&mut pools, &mut tbl, &mut st);
             cache.shutdown(&mut pools);
             assert_zero_pool_leaks(&pools);
@@ -8335,11 +8433,11 @@ mod tests {
         let kvb = 1u32;
         // (case, turn 2's owner, turn 2's namespace, approx_retain for turn 2, may it resume turn 1's work)
         let cases: [(&str, u64, u64, bool, bool); 5] = [
-            ("same conversation, same key", OWNER_A, 7, true, true),
-            ("another conversation in the same namespace", OWNER_B, 7, true, false),
-            ("the same conversation under another key", OWNER_A, 8, true, false),
+            ("same conversation, same key", own(7, "card-a"), 7, true, true),
+            ("another conversation in the same namespace", own(7, "card-b"), 7, true, false),
+            ("the same conversation under another key", own(8, "card-a"), 8, true, false),
             ("no conversation header", 0, 7, true, false),
-            ("exact mode (no approximate reuse)", OWNER_A, 7, false, false),
+            ("exact mode (no approximate reuse)", own(7, "card-a"), 7, false, false),
         ];
         for (name, owner, ns2, approx_retain2, expect) in cases {
             let mut pools = BlockPools::with_capacities(512, 160, kvb).unwrap();
@@ -8347,7 +8445,7 @@ mod tests {
             cache.set_kv_stitch(true);
             cache.set_approx_retain(true);
             let file_span = seed_stitch_donor(&mut cache, &mut pools, 7, kvb);
-            let (prompt, reply) = stitched_turn_one(&mut cache, &mut pools, 7, OWNER_A, &file_span, 100);
+            let (prompt, reply) = stitched_turn_one(&mut cache, &mut pools, 7, own(7, "card-a"), &file_span, 100);
             let t2 = turn_two(&prompt, &reply);
             cache.set_approx_retain(approx_retain2);
             let mut tbl = BlockTable::new(160).unwrap();
@@ -8373,7 +8471,7 @@ mod tests {
         cache.set_approx_retain(true);
         let file_span = seed_stitch_donor(&mut cache, &mut pools, 7, kvb);
         let exact_before = cache.starts.values().filter(|s| !s.approx).count();
-        let (prompt, reply) = stitched_turn_one(&mut cache, &mut pools, 7, OWNER_A, &file_span, 100);
+        let (prompt, reply) = stitched_turn_one(&mut cache, &mut pools, 7, own(7, "card-a"), &file_span, 100);
         assert_eq!(cache.starts.values().filter(|s| !s.approx).count(), exact_before, "no exact start from a stitched lane");
         assert_eq!(cache.tree.deepest_start_in_namespace(7, &prompt).at, 0, "an exact lookup never finds turn 1's work");
         assert!(cache.starts.values().any(|s| s.approx), "turn 1 saved approximate starts");
@@ -8384,7 +8482,7 @@ mod tests {
         }
         let t2 = turn_two(&prompt, &reply);
         let mut tbl = BlockTable::new(160).unwrap();
-        let mut st = LaneBlockState { namespace: 7, owner: OWNER_A, ..Default::default() };
+        let mut st = LaneBlockState { namespace: 7, owner: own(7, "card-a"), ..Default::default() };
         assert!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &t2).is_some());
         assert!(st.stitched_approx && st.approx_path);
         let at = st.written;
@@ -8406,7 +8504,7 @@ mod tests {
             cache.set_approx_retain(approx_retain);
             let turn1: Vec<u32> = (0..8266u32).map(|i| (i * 17 + 3) % 50000).collect();
             let mut tbl = BlockTable::new(512).unwrap();
-            let mut st = LaneBlockState { owner: OWNER_A, ..Default::default() };
+            let mut st = LaneBlockState { owner: own(0, "card-a"), ..Default::default() };
             assert!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &turn1).is_none());
             let mut p = 0;
             while p < turn1.len() {
@@ -8428,7 +8526,7 @@ mod tests {
             cache.release_lane(&mut pools, &mut tbl, &mut st);
             let mut turn2 = history.clone();
             turn2.extend((0..140u32).map(|i| 60000 + i));
-            let mut st2 = LaneBlockState { owner: OWNER_A, ..Default::default() };
+            let mut st2 = LaneBlockState { owner: own(0, "card-a"), ..Default::default() };
             let (at, _) = cache.match_and_bind(&mut pools, &mut tbl, &mut st2, &turn2).expect("a start");
             if approx_retain {
                 // 8266 + 200 = 8466; the reply's last full block ends at 8448.
@@ -8473,6 +8571,242 @@ mod tests {
             cache.shutdown(&mut pools);
             assert_zero_pool_leaks(&pools);
         }
+    }
+
+    #[test]
+    fn approx_twin_is_keyed_by_the_secret_salt_and_never_the_exact_namespace() {
+        // Unkeyed (the v1 FNV owner), a client could compute or collide another conversation's owner offline.
+        let a = approx_twin("salt-one", 7, Some("card-a"));
+        assert_ne!(a, approx_twin("salt-two", 7, Some("card-a")), "the twin depends on the server's secret salt");
+        assert_ne!(a, approx_twin("salt-one", 8, Some("card-a")), "and on the auth namespace");
+        assert_ne!(a, approx_twin("salt-one", 7, Some("card-b")), "and on the conversation id");
+        assert_ne!(a, 7);
+        assert_eq!(approx_twin("salt-one", 7, None), 0, "no conversation id, no twin");
+        assert_eq!(approx_twin("salt-one", 7, Some("")), 0);
+        // Length-prefixed: an id can't be shifted across the salt boundary.
+        assert_ne!(approx_twin("ab", 7, Some("c")), approx_twin("a", 7, Some("bc")));
+    }
+
+    #[test]
+    fn exact_bind_paths_refuse_an_approximate_start_even_in_their_own_namespace() {
+        // Defence in depth: a twin that coincided with an exact namespace must still never bind on an exact path.
+        let mut pools = BlockPools::with_capacities(512, 256, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        let toks: Vec<u32> = (0..2100u32).collect();
+        let mut tbl = BlockTable::new(512).unwrap();
+        let mut st = LaneBlockState { namespace: 5, ..Default::default() };
+        let mut p = 0;
+        while p < toks.len() {
+            let next = effective_pf_target(p, toks.len());
+            cache.ensure_span_blocks(&mut pools, &mut tbl, p, next - p).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &toks, p, next - p, || fake_cs(1));
+            p = next;
+        }
+        cache.release_lane(&mut pools, &mut tbl, &mut st);
+        // Force the coincidence: mark every start in namespace 5 approximate.
+        for s in cache.starts.values_mut() {
+            s.approx = true;
+        }
+        let mut st2 = LaneBlockState { namespace: 5, ..Default::default() };
+        let mut longer = toks.clone();
+        longer.extend(0..40u32);
+        assert!(cache.match_and_bind(&mut pools, &mut tbl, &mut st2, &longer).is_none(), "match_and_bind");
+        let mut st3 = LaneBlockState { namespace: 5, ..Default::default() };
+        assert!(
+            matches!(cache.begin_admit_bind(&mut pools, 0, &mut tbl, &mut st3, &longer), AdmitBindOutcome::Immediate(None)),
+            "begin_admit_bind"
+        );
+        cache.release_lane(&mut pools, &mut tbl, &mut st3);
+        for s in cache.starts.values_mut() {
+            s.approx = false;
+        }
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn approximate_bind_gives_up_rather_than_spin_on_an_index_desync() {
+        let kvb = 1u32;
+        let mut pools = BlockPools::with_capacities(512, 160, kvb).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_kv_stitch(true);
+        cache.set_approx_retain(true);
+        let file_span = seed_stitch_donor(&mut cache, &mut pools, 7, kvb);
+        let (prompt, reply) = stitched_turn_one(&mut cache, &mut pools, 7, own(7, "card-a"), &file_span, 100);
+        // Desync: drop the approximate starts from the index but leave the tree's start marks.
+        let approx: Vec<SealedId> = cache.starts.iter().filter(|(_, s)| s.approx).map(|(&id, _)| id).collect();
+        let removed: Vec<(SealedId, RetainedStart)> =
+            approx.iter().map(|id| (*id, cache.starts.remove(id).unwrap())).collect();
+        let t2 = turn_two(&prompt, &reply);
+        let mut tbl = BlockTable::new(160).unwrap();
+        let mut st = LaneBlockState { namespace: 7, owner: own(7, "card-a"), ..Default::default() };
+        assert!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &t2).is_none(), "returns, never spins");
+        for (id, s) in removed {
+            cache.starts.insert(id, s);
+        }
+        cache.release_lane(&mut pools, &mut tbl, &mut st);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn reply_sealing_resumes_after_a_step_that_skipped_a_boundary() {
+        // A DSpark verify step can write past a block boundary without a seal call landing on it. Sealing must
+        // catch up from the lane's sealed frontier, or every later reply block is lost.
+        let mut pools = BlockPools::with_capacities(512, 256, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_approx_retain(true);
+        let turn1: Vec<u32> = (0..8266u32).map(|i| (i * 17 + 3) % 50000).collect();
+        let mut tbl = BlockTable::new(512).unwrap();
+        let mut st = LaneBlockState { owner: own(0, "card-a"), ..Default::default() };
+        let mut p = 0;
+        while p < turn1.len() {
+            let next = effective_pf_target(p, turn1.len());
+            cache.ensure_span_blocks(&mut pools, &mut tbl, p, next - p).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &turn1, p, next - p, || fake_cs(2));
+            p = next;
+        }
+        let mut history = turn1.clone();
+        for d in 0..200u32 {
+            let pos = turn1.len() + d as usize;
+            history.push(90_000 + d);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+            cache.finish_decode_span(&mut pools, &mut tbl, &mut st, pos);
+            if pos == 8319 {
+                continue; // the boundary at 8320 is crossed inside a verify step: no seal call lands on it
+            }
+            cache.seal_decode_block(&mut pools, &tbl, &mut st, &history, pos, || fake_cs(0x56));
+        }
+        cache.release_lane(&mut pools, &mut tbl, &mut st);
+        let mut turn2 = history.clone();
+        turn2.extend((0..140u32).map(|i| 60000 + i));
+        let mut st2 = LaneBlockState { owner: own(0, "card-a"), ..Default::default() };
+        let (at, _) = cache.match_and_bind(&mut pools, &mut tbl, &mut st2, &turn2).expect("a start");
+        assert_eq!(at, 8448, "sealing caught up after the skipped boundary");
+        cache.release_lane(&mut pools, &mut tbl, &mut st2);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn one_scope_churning_conversations_cannot_evict_another_scopes_approximate_work() {
+        let kvb = 1u32;
+        let mut pools = BlockPools::with_capacities(2048, 640, kvb).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_kv_stitch(true);
+        cache.set_approx_retain(true);
+        cache.set_max_approx_starts_per_scope(8);
+        let file_span = seed_stitch_donor(&mut cache, &mut pools, 7, kvb);
+        let _ = seed_stitch_donor(&mut cache, &mut pools, 9, kvb);
+        let (prompt, reply) = stitched_turn_one(&mut cache, &mut pools, 9, own(9, "victim"), &file_span, 100);
+        let victim_starts = cache.approx_per_scope.get(&9).copied().unwrap_or(0);
+        assert!(victim_starts > 0);
+        for i in 0..6 {
+            let card = format!("churn-{i}");
+            stitched_turn_one(&mut cache, &mut pools, 7, own(7, &card), &file_span, 100);
+            assert!(cache.approx_per_scope.get(&7).copied().unwrap_or(0) <= 8, "scope 7 is held to its cap");
+        }
+        assert_eq!(cache.approx_per_scope.get(&9).copied().unwrap_or(0), victim_starts, "scope 9 is untouched");
+        let mut tbl = BlockTable::new(160).unwrap();
+        let mut st = LaneBlockState { namespace: 9, owner: own(9, "victim"), ..Default::default() };
+        assert!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &turn_two(&prompt, &reply)).is_some());
+        cache.release_lane(&mut pools, &mut tbl, &mut st);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn async_ikv_stitch_gets_the_same_approximate_provenance_as_a_ram_stitch() {
+        // A completed background .ikv install must enter the twin path like a RAM stitch: before this, the lane
+        // became approximate but never sealed, so its next turn had nothing to resume.
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let dir = ScratchDir::new("ikv-approx-provenance");
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let kvb = 1u32;
+        let vocab = 262_144u32;
+        let model_fp = 0xfeed_face_cafe_beefu64;
+        let hmac_key = crate::ikv::IkvHmacKey::from_bytes(b"block-cache-test-hmac-key-32byte").unwrap();
+        let page_bytes = crate::blocks::BlockKind::Full.stride_bytes(kvb).unwrap() as usize;
+        let cart_toks: Vec<u32> = (0..3200u32).map(|i| 120_000 + i).collect();
+        let mut full_pages: Vec<Vec<u8>> = Vec::with_capacity(50);
+        for p in 0..50usize {
+            let mut page = vec![0u8; page_bytes];
+            stamp_test_full_block_rows(&mut page, &cart_toks[p * BLOCK..(p + 1) * BLOCK], kvb);
+            full_pages.push(page);
+        }
+        let ikv_path = dir.0.join("sample.ikv");
+        crate::ikv::write_ikv_cartridge_raw(
+            &ikv_path,
+            "src/sample.rs",
+            kvb,
+            vocab,
+            model_fp,
+            false,
+            16,
+            &cart_toks,
+            &full_pages,
+            Some(&hmac_key),
+        )
+        .unwrap();
+        let cat =
+            Arc::new(crate::ikv::IkvCatalog::load_dir(&dir.0, kvb, vocab, model_fp, false, &hmac_key).unwrap());
+        let mut pools = BlockPools::with_capacities(256, 96, kvb).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_kv_stitch(true);
+        cache.set_approx_retain(true);
+        cache.set_ikv_catalog(cat);
+        let owner = own(0, "card-ikv");
+
+        let mut prompt: Vec<u32> = (0..83u32).map(|i| 4_000 + i).collect();
+        prompt.extend_from_slice(&cart_toks);
+        prompt.extend((0..128u32).map(|i| 90_000 + i)); // 3411 tokens; PROMPT start at 3392
+        let plans = cache.plan_stitches(&pools, 0, &prompt, 0);
+        assert_eq!(plans.len(), 1);
+        let mut tbl = BlockTable::new(96).unwrap();
+        let mut st = LaneBlockState { namespace: 0, owner, prompt_len: prompt.len(), ..Default::default() };
+        let _ = cache.begin_admit_bind(&mut pools, 0, &mut tbl, &mut st, &prompt);
+        cache.ensure_span_blocks(&mut pools, &mut tbl, 0, plans[0].stitch_start).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, 0, plans[0].stitch_start, || fake_cs(1));
+        assert_eq!(
+            cache.start_stitch_plan(&mut pools, 0, &mut tbl, &mut st, &prompt, &plans[0]),
+            StitchStartOutcome::Staging
+        );
+        let done = loop {
+            let tbl_ptr: *mut BlockTable = &mut tbl;
+            let st_ptr: *mut LaneBlockState = &mut st;
+            let mut batch = cache.poll_ikv_stages(&mut pools, |l| (l == 0).then_some((&(), tbl_ptr, st_ptr)));
+            if let Some(c) = batch.pop() {
+                break c;
+            }
+            cache.wait_restore_activity(Duration::from_millis(50));
+        };
+        assert!(done.stitched_tokens.is_some());
+        assert!(st.stitched_approx && st.approx_path, "a completed .ikv install enters the twin path");
+        let mut p = st.written;
+        while p < prompt.len() {
+            let next = effective_pf_target(p, prompt.len());
+            cache.ensure_span_blocks(&mut pools, &mut tbl, p, next - p).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, p, next - p, || fake_cs(0x44));
+            p = next;
+        }
+        cache.release_lane(&mut pools, &mut tbl, &mut st);
+        assert!(cache.starts.values().any(|s| s.approx && s.pos == 3392), "its PROMPT start was saved in the twin");
+        assert_eq!(cache.tree.deepest_start_in_namespace(0, &prompt).at, 0, "and never in the exact chain");
+
+        // Turn 2 resumes it exactly as a RAM-stitched turn does: an approximate start, so serve records
+        // `reuse.source = "approx"` (it reads `stitched_approx` after the bind).
+        let mut turn2 = prompt.clone();
+        turn2.extend((0..200u32).map(|i| 95_000 + i));
+        let mut tbl2 = BlockTable::new(96).unwrap();
+        let mut st2 = LaneBlockState { namespace: 0, owner, ..Default::default() };
+        let (at, _) = cache.match_and_bind(&mut pools, &mut tbl2, &mut st2, &turn2).expect("turn 2 resumes");
+        assert_eq!(at, 3392);
+        assert!(st2.stitched_approx && st2.approx_path, "classified approximate, as a RAM stitch is");
+        cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
     }
 }
 

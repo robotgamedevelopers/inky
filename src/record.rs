@@ -222,6 +222,17 @@ pub fn yyyymmdd_utc(recorded_at_ms: u64) -> String {
 }
 
 /// Validates and normalizes `X-Inky-Card-Id`; rejects empty or control-character values.
+/// The card id as an approximate-reuse owner: the whole trimmed id, or None when absent, empty, holding a
+/// control character, or over 128 bytes. Unlike `sanitize_card_id` (a display label for the record), it never
+/// truncates, so ids that differ after byte 128 are refused, never merged.
+pub fn owner_card_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CARD_ID_LEN || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 pub fn sanitize_card_id(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -865,6 +876,22 @@ mod tests {
             .join("target")
             .join("record-test-scratch")
             .join(format!("inky-record-{tag}-{pid}-{n}"))
+    }
+
+    #[test]
+    fn owner_card_id_refuses_rather_than_truncates() {
+        let at_cap = "a".repeat(MAX_CARD_ID_LEN);
+        assert_eq!(owner_card_id(Some(&at_cap)).as_deref(), Some(at_cap.as_str()));
+        let x = format!("{at_cap}x");
+        let y = format!("{at_cap}y");
+        assert_eq!(owner_card_id(Some(&x)), None, "over 128 bytes: no owner, so no approximate reuse");
+        assert_eq!(owner_card_id(Some(&y)), None);
+        assert_eq!(owner_card_id(Some("  card-1  ")).as_deref(), Some("card-1"));
+        assert_eq!(owner_card_id(Some("bad\nid")), None);
+        assert_eq!(owner_card_id(Some("")), None);
+        assert_eq!(owner_card_id(None), None);
+        // The record label still truncates, for display only.
+        assert_eq!(sanitize_card_id(Some(&x)), sanitize_card_id(Some(&y)));
     }
 
     #[test]
