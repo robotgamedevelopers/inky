@@ -1,7 +1,6 @@
 ------------------------ MODULE VerifyWindowRingTrace ------------------------
-\* Runtime trace conformance spec binding `ServeBlockCache::finish_verify_span_and_sync`
-\* (`src/serve/block_cache.rs`), `verify::finish_verify_rollback_and_sync` (`src/verify.rs`),
-\* and `engine::{sync_span_table_slices, sync_committed_table_slices}` (`src/engine.rs`)
+\* Runtime trace conformance spec binding `blocks::finalize_verify_blocks_at` (`src/blocks.rs`,
+\* shared by `ServeBlockCache::finish_verify_span_and_sync` and `PagedVerifyLane::finish_verify_rollback`)
 \* to `VerifyWindowRing.tla` at production `BlockSize = 64`, `Window = 1024`, `MaxK = 3`,
 \* `MaxPos = 1280`, `WinPoolCap = 18`.
 
@@ -38,7 +37,8 @@ TInit ==
 TNext ==
     \/ /\ step < Len(CurTrace)
        /\ LET row == CurTrace[step + 1]
-          IN /\ StepOp(row)
+          IN /\ Next
+             /\ StepOp(row)
              /\ MatchesRow(phase', pos', verifyK', winTbl', winGpu', poolUsed', row)
        /\ step' = step + 1
        /\ UNCHANGED traceIdx
