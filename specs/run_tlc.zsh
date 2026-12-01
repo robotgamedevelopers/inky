@@ -412,6 +412,10 @@ check VerifyWindowSyncPrevPos VerifyWindowRing SyncTargetResident
 check VerifyWindowSyncBeforePrune VerifyWindowRing GpuNoDanglingSlot
 check VerifyWindowOverPrune VerifyWindowRing NextStepWindowResident
 check VerifyWindowRingTrace VerifyWindowRingTrace
+check CardStartLease CardStartLease
+check CardStartLeaseHardPin CardStartLease NoFalseExhaustion
+check CardStartLeaseIgnoreLease CardStartLease LeasedProtectedWhenUnleasedSuffices
+check CardStartLeaseKeepOldTurns CardStartLease PriorTurnImmediatelyUnleased
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then
