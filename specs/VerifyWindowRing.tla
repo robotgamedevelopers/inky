@@ -195,7 +195,7 @@ SyncAfterVerify ==
           /\ UNCHANGED <<pos, draftAlloc, winTbl, poolUsed>>
 
 Next ==
-    \/ \E t \in 1..3 : AdvanceSpan(t)
+    \/ \E t \in 1..(BlockSize + 1) : AdvanceSpan(t)
     \/ \E k \in 1..MaxK : StartVerify(k)
     \/ \E nKeep \in 0..(1 + MaxK) : PruneAfterVerify(nKeep)
     \/ SyncAfterVerify

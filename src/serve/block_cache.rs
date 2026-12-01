@@ -5,7 +5,7 @@
 //! - Pool-pressure admission guard keeping GPU memory bounded inside Metal working set
 
 use crate::blockbook::{EVERY, PROMPT};
-use crate::blocks::{BlockEntry, BlockIndex, BlockKind, BlockPools, BlockTable, Slot, BLOCK, FULL_PASSES, NKV, WINDOW};
+use crate::blocks::{BlockEntry, BlockIndex, BlockKind, BlockPool, BlockPools, BlockTable, Slot, VerifyBlockFinalize, BLOCK, FULL_PASSES, NKV, WINDOW};
 use crate::engine::EXT;
 use crate::prefix::{BlockHandles, EntryTree, PrefixTree, SealedId};
 use crate::spill::{
@@ -3827,6 +3827,7 @@ impl ServeBlockCache {
     /// - Updates unsealed `SlotRecord::length` for retained blocks in `[p0, p0 + n_keep)` without
     ///   ever sealing speculative/decode blocks into `EntryTree`.
     /// - Prunes expired `Window` blocks ONLY up to `p0 + n_keep` (never to the rejected draft end).
+    #[cfg(test)]
     fn finish_verify_span(
         &mut self,
         pools: &mut BlockPools,
@@ -3865,10 +3866,11 @@ impl ServeBlockCache {
         self.prune_expired_window(pools, tbl, p0, accepted_end);
     }
 
-    /// Execute [`Self::finish_verify_span`] (prune/release first) and then invoke `sync_committed`
-    /// at `p0 + n_keep`, binding the post-verify prune-then-sync order in one function shared by
-    /// `src/serve.rs` and `blocks::write_verify_window_trace`.
-    pub fn finish_verify_span_and_sync<S>(
+    /// Execute post-verify draft release, retained block-length update, sliding-window retirement,
+    /// committed-head validation, and dirty GPU block-table upload through the single shared
+    /// [`crate::blocks::finalize_verify_blocks_at`] production helper.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_verify_span_and_sync<D>(
         &mut self,
         pools: &mut BlockPools,
         tbl: &mut BlockTable,
@@ -3876,13 +3878,48 @@ impl ServeBlockCache {
         allocated: &[(BlockKind, BlockIndex)],
         p0: usize,
         n_keep: usize,
-        sync_committed: S,
-    ) where
-        S: FnOnce(&BlockPools, &mut BlockTable, usize),
+        sync_dirty: D,
+    ) -> Result<VerifyBlockFinalize, String>
+    where
+        D: FnMut(BlockKind, &BlockPool, &mut BlockTable) -> Result<usize, String>,
     {
-        let committed_end = p0 + n_keep;
-        self.finish_verify_span(pools, tbl, state, allocated, p0, n_keep);
-        sync_committed(pools, tbl, committed_end);
+        let committed_len = p0 + n_keep;
+        let fin = crate::blocks::finalize_verify_blocks_at(
+            pools,
+            tbl,
+            allocated,
+            p0,
+            committed_len,
+            EXT,
+            BLOCK,
+            |_, _, _| {},
+            sync_dirty,
+        )?;
+        if n_keep > 0 {
+            state.written = fin.committed_len;
+        }
+        self.stats.window_pruned += fin.window_pruned;
+        Ok(fin)
+    }
+
+    /// Slice-backed wrapper around [`Self::finish_verify_span_and_sync`] for CPU/unit fixtures.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_verify_span_to_slices(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &mut BlockTable,
+        state: &mut LaneBlockState,
+        allocated: &[(BlockKind, BlockIndex)],
+        p0: usize,
+        n_keep: usize,
+        full_dst: &mut [u64],
+        win_dst: &mut [u64],
+    ) -> Result<VerifyBlockFinalize, String> {
+        self.finish_verify_span_and_sync(pools, tbl, state, allocated, p0, n_keep, |kind, pool, tbl| match kind {
+            BlockKind::Full => tbl.sync_dirty_to_slice(kind, pool, full_dst).map_err(|e| format!("{e}")),
+            BlockKind::Window => tbl.sync_dirty_to_slice(kind, pool, win_dst).map_err(|e| format!("{e}")),
+        })
     }
 
     /// Plan non-overlapping Zero-RoPE shifted-span `Full`-KV stitches (`>= MIN_STITCH_TOKENS` = `2,688`)

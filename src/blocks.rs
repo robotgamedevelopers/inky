@@ -1954,18 +1954,155 @@ pub fn validate_committed_blocks_at(
     Ok(())
 }
 
-/// Write the verify window-ring + post-verify prune/sync trace (`specs/VerifyWindowRingTraceData.tla`)
-/// checked by `VerifyWindowRingTrace.tla`, driven directly through `ServeBlockCache::finish_verify_span_and_sync`
-/// (`src/serve/block_cache.rs`) and `verify::finish_verify_rollback_and_sync` (`src/verify.rs`) at
-/// production `BLOCK = 64`, `WINDOW = 1024`.
-#[cfg(not(standalone_blocks))]
-pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
-    use crate::engine::{sync_committed_table_slices, sync_span_table_slices};
-    use crate::serve::block_cache::{LaneBlockState, ServeBlockCache};
-    use crate::verify::{
-        ensure_verify_span_blocks, finish_verify_rollback_and_sync, prune_verify_expired_window,
-    };
+/// Outcome of [`finalize_verify_blocks_at`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyBlockFinalize {
+    pub committed_len: usize,
+    pub window_pruned: u64,
+    pub full_words_written: usize,
+    pub window_words_written: usize,
+}
 
+/// Shared production post-verify Layer 3 finalization used by the HTTP scheduler
+/// (`ServeBlockCache::finish_verify_span_and_sync` / `Engine::finalize_verify_lane`),
+/// paged verify (`PagedVerifyLane::finish_verify_rollback`), the TLA+ trace generator
+/// (`write_verify_window_trace`), and engine regression tests.
+///
+/// Takes pre-verify stream position `p0` and post-verify committed sequence length
+/// `committed_len` (`committed_len == p0` on cancel/abort, `p0 + n_keep` on accepted commit),
+/// releases rejected draft blocks, updates retained unsealed block lengths, retires newly
+/// expired `Window` blocks, and internally derives the next query position
+/// (`next_query_pos = committed_len`) for [`validate_committed_blocks_at`] and dirty GPU
+/// block-table upload via `sync_dirty`.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_verify_blocks_at<P, D>(
+    pools: &mut BlockPools,
+    tbl: &mut BlockTable,
+    allocated: &[(BlockKind, BlockIndex)],
+    p0: usize,
+    committed_len: usize,
+    window: usize,
+    block: usize,
+    on_pruned: P,
+    mut sync_dirty: D,
+) -> Result<VerifyBlockFinalize, String>
+where
+    P: FnOnce(&BlockPools, &BlockTable, usize),
+    D: FnMut(BlockKind, &BlockPool, &mut BlockTable) -> Result<usize, String>,
+{
+    if committed_len < p0 {
+        return Err(format!("verify committed_len {committed_len} < p0 {p0}"));
+    }
+    if committed_len == p0 {
+        for &(kind, bi) in allocated.iter().rev() {
+            tbl.clear_kind_entry(pools.of_mut(kind), bi)
+                .map_err(|e| format!("release aborted verify draft block: {e}"))?;
+        }
+    } else {
+        for &(kind, bi) in allocated.iter().rev() {
+            let blk_start = (bi.get() as usize).saturating_mul(block);
+            if blk_start >= committed_len {
+                tbl.clear_kind_entry(pools.of_mut(kind), bi)
+                    .map_err(|e| format!("release rejected verify draft block: {e}"))?;
+            }
+        }
+    }
+    let mut window_pruned = 0u64;
+    if committed_len > p0 {
+        let lo_blk = p0 / block;
+        let hi_blk = (committed_len - 1) / block;
+        for b in lo_blk..=hi_blk {
+            let bi = BlockIndex::new(b as u32);
+            let block_len = (committed_len - b * block).min(block) as u32;
+            for kind in [BlockKind::Full, BlockKind::Window] {
+                let e = tbl
+                    .get(kind, bi)
+                    .map_err(|err| format!("retained verify {kind:?} block {b} out of range: {err}"))?
+                    .ok_or_else(|| format!("retained verify {kind:?} block {b} missing"))?;
+                let rec = pools
+                    .of_mut(kind)
+                    .record_mut(e.slot())
+                    .map_err(|err| format!("retained verify {kind:?} slot record: {err}"))?;
+                if rec.sealed() {
+                    return Err(format!("verify must never seal {kind:?} block {b}"));
+                }
+                rec.set_length(block_len)
+                    .map_err(|err| format!("set verify {kind:?} block {b} length {block_len}: {err}"))?;
+            }
+        }
+        for b in first_live_window_block_at(p0, window, block)
+            ..first_live_window_block_at(committed_len, window, block)
+        {
+            let bi = BlockIndex::new(b as u32);
+            if tbl
+                .get(BlockKind::Window, bi)
+                .map_err(|err| format!("window block {b} out of range: {err}"))?
+                .is_some()
+            {
+                tbl.clear_kind_entry(&mut pools.window, bi)
+                    .map_err(|err| format!("prune expired window block {b}: {err}"))?;
+                window_pruned += 1;
+            }
+        }
+    }
+    on_pruned(pools, tbl, committed_len);
+    let next_query_pos = committed_len;
+    validate_committed_blocks_at(tbl, pools, next_query_pos, window, block)?;
+    let full_words_written = if tbl.dirty_range(BlockKind::Full).is_some() {
+        sync_dirty(BlockKind::Full, &pools.full, tbl)?
+    } else {
+        0
+    };
+    let window_words_written = if tbl.dirty_range(BlockKind::Window).is_some() {
+        sync_dirty(BlockKind::Window, &pools.window, tbl)?
+    } else {
+        0
+    };
+    Ok(VerifyBlockFinalize {
+        committed_len,
+        window_pruned,
+        full_words_written,
+        window_words_written,
+    })
+}
+
+/// Convenience wrapper around [`finalize_verify_blocks_at`] uploading dirty words into CPU/test slices.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_verify_blocks_to_slices_at<P>(
+    pools: &mut BlockPools,
+    tbl: &mut BlockTable,
+    allocated: &[(BlockKind, BlockIndex)],
+    p0: usize,
+    committed_len: usize,
+    window: usize,
+    block: usize,
+    full_dst: &mut [u64],
+    win_dst: &mut [u64],
+    on_pruned: P,
+) -> Result<VerifyBlockFinalize, String>
+where
+    P: FnOnce(&BlockPools, &BlockTable, usize),
+{
+    finalize_verify_blocks_at(
+        pools,
+        tbl,
+        allocated,
+        p0,
+        committed_len,
+        window,
+        block,
+        on_pruned,
+        |kind, pool, tbl| match kind {
+            BlockKind::Full => tbl.sync_dirty_to_slice(kind, pool, full_dst).map_err(|e| format!("{e}")),
+            BlockKind::Window => tbl.sync_dirty_to_slice(kind, pool, win_dst).map_err(|e| format!("{e}")),
+        },
+    )
+}
+
+/// Write the verify window-ring + post-verify prune/sync trace (`specs/VerifyWindowRingTraceData.tla`)
+/// checked by `VerifyWindowRingTrace.tla` at production `BLOCK = 64`, `WINDOW = 1024`, routed directly
+/// through [`finalize_verify_blocks_to_slices_at`] (compiled in both normal builds and `--cfg standalone_blocks`).
+pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
     const MAX_POS: usize = 1280; // 20 blocks > 18 Window ring slots (wraps and recycles slots!)
     const N_BLK: u32 = (MAX_POS / BLOCK) as u32;
     const WIN_CAP: u32 = 18;
@@ -1991,37 +2128,33 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
      -> String {
         let mut w_tbl = Vec::with_capacity(N_BLK as usize);
         let mut w_gpu = Vec::with_capacity(N_BLK as usize);
+        let win_stride = pools.window.stride_bytes();
         for b in 0..N_BLK {
-            let s = tbl
-                .get(BlockKind::Window, BlockIndex::new(b))
-                .unwrap()
-                .map_or(0, |e| e.slot().get());
-            w_tbl.push(s);
-            let gs = if win_gpu[b as usize] == CLEARED_GPU_TABLE_ENTRY {
-                0
+            let entry = tbl.get(BlockKind::Window, BlockIndex::new(b)).unwrap();
+            w_tbl.push(entry.map_or(0, |e| e.slot().get()));
+            let gw = win_gpu[b as usize];
+            if gw == CLEARED_GPU_TABLE_ENTRY {
+                w_gpu.push(0);
             } else {
-                ((win_gpu[b as usize] / pools.window.stride) as u32) + 1
-            };
-            w_gpu.push(gs);
+                let (slab, off) = decode_gpu_table_entry(gw);
+                assert_eq!(slab, 0);
+                assert_eq!(off % win_stride, 0);
+                w_gpu.push((off / win_stride) as u32 + 1);
+            }
         }
         let mut used = Vec::with_capacity(WIN_CAP as usize);
-        for s in 1..=WIN_CAP {
-            let rec = pools.window.record(Slot::new(s).unwrap()).unwrap();
+        for s_idx in 1..=WIN_CAP {
+            let rec = pools.window.record(Slot::new(s_idx).unwrap()).unwrap();
             used.push(rec.refs() > 0);
         }
         format!(
-            r#"    [op |-> "{op}", phase |-> "{phase}", pos |-> {pos}, verifyK |-> {vk}, nKeep |-> {n_keep}, spanT |-> {span_t}, winTbl |-> {}, winGpu |-> {}, poolUsed |-> {}]"#,
+            "    [op |-> {op:?}, phase |-> {phase:?}, pos |-> {pos}, verifyK |-> {vk}, nKeep |-> {n_keep}, spanT |-> {span_t}, winTbl |-> {}, winGpu |-> {}, poolUsed |-> {}]",
             fmt_seq(&w_tbl),
             fmt_seq(&w_gpu),
             fmt_bools(&used),
         )
     };
 
-    #[derive(Clone, Copy)]
-    enum Driver {
-        ServeCache,
-        VerifyLane,
-    }
     #[derive(Clone, Copy)]
     enum Act {
         Span(usize),
@@ -2030,8 +2163,8 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
 
     let mut s0 = vec![Act::Span(64); 16];
     s0.extend([
-        Act::Span(62),
-        Act::Verify { k: 3, n_keep: 1 },
+        Act::Span(62), // -> 1086
+        Act::Verify { k: 3, n_keep: 1 }, // -> 1087 (retires Window block 0!)
         Act::Span(63),
         Act::Verify { k: 3, n_keep: 1 },
         Act::Span(63),
@@ -2071,34 +2204,25 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
         Act::Span(1),
     ]);
 
-    let scenarios: &[(Driver, &[Act])] = &[
-        (Driver::ServeCache, &s0),
-        (Driver::ServeCache, &s1),
-        (Driver::ServeCache, &s2),
-        (Driver::VerifyLane, &s3),
-    ];
+    let scenarios: &[&[Act]] = &[&s0, &s1, &s2, &s3];
 
     let mut out = String::from(
         "----------------------- MODULE VerifyWindowRingTraceData ---------------------\n\
-         \\* Generated by `inky verify-window-trace` from `ServeBlockCache::finish_verify_span_and_sync`,\n\
-         \\* `verify::finish_verify_rollback_and_sync`, and `engine::sync_*_table_slices`.\n\
+         \\* Generated by `inky verify-window-trace` from `blocks::finalize_verify_blocks_at`\n\
+         \\* (`src/blocks.rs`) at production `BLOCK = 64`, `WINDOW = 1024`.\n\
          \\* Do not edit this file by hand.\n\
          EXTENDS Integers, Sequences\n\n\
          VerifyWindowTraces == <<\n",
     );
 
-    for (si, &(driver, acts)) in scenarios.iter().enumerate() {
-        let mut pools = BlockPools {
-            window: BlockPool::new(BlockKind::Window, WIN_CAP as usize),
-            full: BlockPool::new(BlockKind::Full, FULL_CAP as usize),
-        };
+    for (si, &acts) in scenarios.iter().enumerate() {
+        let mut pools = BlockPools::records_only_with_capacities(
+            FULL_CAP as usize,
+            WIN_CAP as usize,
+            KVB_FP16,
+        )
+        .unwrap();
         let mut tbl = BlockTable::new(N_BLK).unwrap();
-        let mut cache = ServeBlockCache::new();
-        let mut state = LaneBlockState {
-            stitched_approx: true,
-            ..LaneBlockState::default()
-        };
-        let mut verify_written = 0usize;
         let mut full_gpu = vec![CLEARED_GPU_TABLE_ENTRY; N_BLK as usize];
         let mut win_gpu = vec![CLEARED_GPU_TABLE_ENTRY; N_BLK as usize];
         let mut pos = 0usize;
@@ -2106,132 +2230,116 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
         rows.push(snap_state("init", "ready", pos, 0, 0, 0, &tbl, &pools, &win_gpu));
 
         for &act in acts {
-            match (driver, act) {
-                (Driver::ServeCache, Act::Span(t)) => {
-                    cache.ensure_span_blocks(&mut pools, &mut tbl, pos, t).unwrap();
-                    sync_span_table_slices(&mut tbl, &pools, pos, t, &mut full_gpu, &mut win_gpu).unwrap();
-                    if t == 1 {
-                        cache.finish_decode_span(&mut pools, &mut tbl, &mut state, pos);
-                    } else {
-                        let toks = vec![0u32; pos + t];
-                        cache.finish_prefill_span(&mut pools, &mut tbl, &mut state, &toks, pos, t, || vec![0u8; 16]);
-                    }
-                    pos = state.written;
-                    rows.push(snap_state("span", "ready", pos, 0, 0, t, &tbl, &pools, &win_gpu));
-                }
-                (Driver::ServeCache, Act::Verify { k, n_keep }) => {
-                    let t = 1 + k;
-                    let alloc = cache.ensure_span_blocks_tracking(&mut pools, &mut tbl, pos, t).unwrap();
-                    sync_span_table_slices(&mut tbl, &pools, pos, t, &mut full_gpu, &mut win_gpu).unwrap();
-                    rows.push(snap_state("verify-start", "verified", pos, k, 0, t, &tbl, &pools, &win_gpu));
-                    cache.finish_verify_span_and_sync(
-                        &mut pools,
-                        &mut tbl,
-                        &mut state,
-                        &alloc,
-                        pos,
-                        n_keep,
-                        |pools_ref, tbl_mut, committed_end| {
-                            rows.push(snap_state(
-                                "verify-prune",
-                                "pruned",
-                                committed_end,
-                                k,
-                                n_keep,
-                                0,
-                                tbl_mut,
-                                pools_ref,
-                                &win_gpu,
-                            ));
-                            sync_committed_table_slices(
-                                tbl_mut,
-                                pools_ref,
-                                committed_end,
-                                &mut full_gpu,
-                                &mut win_gpu,
-                            )
-                            .unwrap();
-                            rows.push(snap_state(
-                                "verify-sync",
-                                "ready",
-                                committed_end,
-                                0,
-                                n_keep,
-                                0,
-                                tbl_mut,
-                                pools_ref,
-                                &win_gpu,
-                            ));
-                            pos = committed_end;
-                        },
-                    );
-                }
-                (Driver::VerifyLane, Act::Span(t)) => {
-                    let _ = ensure_verify_span_blocks(&mut pools, &mut tbl, pos, t);
-                    sync_span_table_slices(&mut tbl, &pools, pos, t, &mut full_gpu, &mut win_gpu).unwrap();
-                    let end = pos + t;
-                    let lo_blk = pos / BLOCK;
-                    let hi_blk = (end - 1) / BLOCK;
-                    for b in lo_blk..=hi_blk {
+            match act {
+                Act::Span(t) => {
+                    let lo_w = first_live_window_block_at(pos, WINDOW, BLOCK);
+                    let hi = (pos + t - 1) / BLOCK;
+                    for b in 0..=hi {
                         let bi = BlockIndex::new(b as u32);
-                        let block_len = (end - b * BLOCK).min(BLOCK) as u32;
-                        for kind in [BlockKind::Full, BlockKind::Window] {
-                            let e = tbl.get(kind, bi).unwrap().unwrap();
-                            pools.of_mut(kind).record_mut(e.slot()).unwrap().set_length(block_len).unwrap();
+                        if tbl.get(BlockKind::Full, bi).unwrap().is_none() {
+                            let (s, _) = pools.full.take_free().unwrap();
+                            let g = pools.full.record(s).unwrap().generation();
+                            tbl.fill(&mut pools.full, bi, s, g).unwrap();
                         }
                     }
-                    verify_written = end;
-                    prune_verify_expired_window(&mut pools, &mut tbl, end);
-                    pos = verify_written;
+                    for b in lo_w..=hi {
+                        let bi = BlockIndex::new(b as u32);
+                        if tbl.get(BlockKind::Window, bi).unwrap().is_none() {
+                            let (s, _) = pools.window.take_free().unwrap();
+                            let g = pools.window.record(s).unwrap().generation();
+                            tbl.fill(&mut pools.window, bi, s, g).unwrap();
+                        }
+                    }
+                    validate_span_blocks_at(&tbl, &pools, pos, t, WINDOW, BLOCK).unwrap();
+                    if tbl.dirty_range(BlockKind::Full).is_some() {
+                        tbl.sync_dirty_to_slice(BlockKind::Full, &pools.full, &mut full_gpu).unwrap();
+                    }
+                    if tbl.dirty_range(BlockKind::Window).is_some() {
+                        tbl.sync_dirty_to_slice(BlockKind::Window, &pools.window, &mut win_gpu).unwrap();
+                    }
+                    let end = pos + t;
+                    for b in (pos / BLOCK)..=((end - 1) / BLOCK) {
+                        let bi = BlockIndex::new(b as u32);
+                        let blen = (end - b * BLOCK).min(BLOCK) as u32;
+                        for kind in [BlockKind::Full, BlockKind::Window] {
+                            let e = tbl.get(kind, bi).unwrap().unwrap();
+                            pools.of_mut(kind).record_mut(e.slot()).unwrap().set_length(blen).unwrap();
+                        }
+                    }
+                    for b in first_live_window_block_at(pos, WINDOW, BLOCK)
+                        ..first_live_window_block_at(end, WINDOW, BLOCK)
+                    {
+                        let bi = BlockIndex::new(b as u32);
+                        if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
+                            tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
+                        }
+                    }
+                    pos = end;
                     rows.push(snap_state("span", "ready", pos, 0, 0, t, &tbl, &pools, &win_gpu));
                 }
-                (Driver::VerifyLane, Act::Verify { k, n_keep }) => {
+                Act::Verify { k, n_keep } => {
                     let t = 1 + k;
-                    let alloc = ensure_verify_span_blocks(&mut pools, &mut tbl, pos, t);
-                    sync_span_table_slices(&mut tbl, &pools, pos, t, &mut full_gpu, &mut win_gpu).unwrap();
+                    let lo_w = first_live_window_block_at(pos, WINDOW, BLOCK);
+                    let hi = (pos + t - 1) / BLOCK;
+                    let mut draft_alloc: Vec<(BlockKind, BlockIndex)> = Vec::new();
+                    for b in 0..=hi {
+                        let bi = BlockIndex::new(b as u32);
+                        if tbl.get(BlockKind::Full, bi).unwrap().is_none() {
+                            let (s, _) = pools.full.take_free().unwrap();
+                            let g = pools.full.record(s).unwrap().generation();
+                            tbl.fill(&mut pools.full, bi, s, g).unwrap();
+                            draft_alloc.push((BlockKind::Full, bi));
+                        }
+                    }
+                    for b in lo_w..=hi {
+                        let bi = BlockIndex::new(b as u32);
+                        if tbl.get(BlockKind::Window, bi).unwrap().is_none() {
+                            let (s, _) = pools.window.take_free().unwrap();
+                            let g = pools.window.record(s).unwrap().generation();
+                            tbl.fill(&mut pools.window, bi, s, g).unwrap();
+                            draft_alloc.push((BlockKind::Window, bi));
+                        }
+                    }
+                    validate_span_blocks_at(&tbl, &pools, pos, t, WINDOW, BLOCK).unwrap();
+                    if tbl.dirty_range(BlockKind::Full).is_some() {
+                        tbl.sync_dirty_to_slice(BlockKind::Full, &pools.full, &mut full_gpu).unwrap();
+                    }
+                    if tbl.dirty_range(BlockKind::Window).is_some() {
+                        tbl.sync_dirty_to_slice(BlockKind::Window, &pools.window, &mut win_gpu).unwrap();
+                    }
                     rows.push(snap_state("verify-start", "verified", pos, k, 0, t, &tbl, &pools, &win_gpu));
-                    let accepted_end = if n_keep == 0 { 0 } else { pos + n_keep };
-                    finish_verify_rollback_and_sync(
+
+                    let committed_len = pos + n_keep;
+                    let win_gpu_before_sync = win_gpu.clone();
+                    let mut pruned_row = String::new();
+                    let fin = finalize_verify_blocks_to_slices_at(
                         &mut pools,
                         &mut tbl,
-                        &mut verify_written,
-                        &alloc,
+                        &draft_alloc,
                         pos,
-                        accepted_end,
-                        |pools_ref, tbl_mut, target_end| {
-                            rows.push(snap_state(
+                        committed_len,
+                        WINDOW,
+                        BLOCK,
+                        &mut full_gpu,
+                        &mut win_gpu,
+                        |pools_ref, tbl_ref, pruned_pos| {
+                            pruned_row = snap_state(
                                 "verify-prune",
                                 "pruned",
-                                target_end,
+                                pruned_pos,
                                 k,
                                 n_keep,
                                 0,
-                                tbl_mut,
+                                tbl_ref,
                                 pools_ref,
-                                &win_gpu,
-                            ));
-                            sync_committed_table_slices(
-                                tbl_mut,
-                                pools_ref,
-                                target_end,
-                                &mut full_gpu,
-                                &mut win_gpu,
-                            )
-                            .unwrap();
-                            rows.push(snap_state(
-                                "verify-sync",
-                                "ready",
-                                target_end,
-                                0,
-                                n_keep,
-                                0,
-                                tbl_mut,
-                                pools_ref,
-                                &win_gpu,
-                            ));
-                            pos = target_end;
+                                &win_gpu_before_sync,
+                            );
                         },
-                    );
+                    )
+                    .unwrap_or_else(|e| panic!("trace post-verify finalize failed at pos={pos} n_keep={n_keep}: {e}"));
+                    pos = fin.committed_len;
+                    rows.push(pruned_row);
+                    rows.push(snap_state("verify-sync", "ready", pos, 0, n_keep, 0, &tbl, &pools, &win_gpu));
                 }
             }
         }
@@ -2573,8 +2681,7 @@ impl BlockPool {
     }
 
     /// Metadata-only pool for high-slot offset/table tests without multi-GiB host allocation.
-    #[cfg(test)]
-    pub(crate) fn records_only(kind: BlockKind, n_slots: usize, kvb: u32) -> Result<BlockPool, BlockError> {
+    pub fn records_only(kind: BlockKind, n_slots: usize, kvb: u32) -> Result<BlockPool, BlockError> {
         let stride = kind.stride_bytes(kvb)?;
         let slots_per_slab = slots_in_slab(stride, u64::MAX)?;
         Ok(BlockPool {
@@ -3265,7 +3372,9 @@ impl BlockPool {
         let i = self.index(slot)?;
         if self.slots[i].refs() != 0 { return Err(BlockError::Refs); }
         let _ = next_generation(self.slots[i].generation())?;
-        self.bytes_of_mut(i).fill(0);
+        if !self.slabs.is_empty() {
+            self.bytes_of_mut(i).fill(0);
+        }
         if let Some(sk) = self.sketch_bytes_of_mut(i) {
             sk.fill(0);
         }
@@ -3420,6 +3529,24 @@ impl BlockPools {
     /// Both pools with `n_slots` each at fp16 (`kvb = 2`, `0` sketch bytes).
     pub fn new(n_slots: usize) -> BlockPools {
         BlockPools { window: BlockPool::new(BlockKind::Window, n_slots), full: BlockPool::new(BlockKind::Full, n_slots) }
+    }
+
+    /// Metadata-only `Window` + `Full` pools with `n_slots` each at fp16 (`kvb = 2`) and zero slab backing.
+    #[cfg(test)]
+    pub(crate) fn records_only(n_slots: usize) -> BlockPools {
+        Self::records_only_with_capacities(n_slots, n_slots, KVB_FP16).expect("records-only block pools")
+    }
+
+    /// Metadata-only `Window` + `Full` pools with independent slot capacities at element width `kvb`.
+    pub fn records_only_with_capacities(
+        full_slots: usize,
+        window_slots: usize,
+        kvb: u32,
+    ) -> Result<BlockPools, BlockError> {
+        Ok(BlockPools {
+            window: BlockPool::records_only(BlockKind::Window, window_slots, kvb)?,
+            full: BlockPool::records_only(BlockKind::Full, full_slots, kvb)?,
+        })
     }
 
     /// Both pools with independent capacities at element width `kvb` (`1` or `2`, `0` sketch bytes).

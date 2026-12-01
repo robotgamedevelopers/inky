@@ -2391,6 +2391,14 @@ impl Lane {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_bt_word(&self, swa: bool, blk: usize) -> u64 {
+        self.with_bt_buf(swa, |bt_buf, byte_off, cap_blk| {
+            assert!(blk < cap_blk);
+            unsafe { *((bt_buf.contents().as_ptr() as *const u8).add(byte_off) as *const u64).add(blk) }
+        })
+    }
+
     /// Access `(buffer, byte_offset, n_blocks)` for this blocked lane's 64-bit GPU block table.
     #[inline]
     fn with_bt_buf<R>(&self, swa: bool, f: impl FnOnce(&Buf, usize, usize) -> R) -> R {
@@ -5274,20 +5282,48 @@ impl Engine {
     }
     /// Reconcile and upload dirty Layer 3 block-table entries after a step or truncation commits `0..committed_len`.
     pub fn sync_committed_lane_block_table(&self, lane: &Lane, committed_len: usize) {
-        let pools = self.block_pool.borrow();
-        let mut table = lane.block_table.borrow_mut();
-        let _ = sync_committed_blocked_lane_table_with(&pools, &mut table, lane, committed_len);
+        let _ = sync_committed_blocked_lane_table(&self.block_pool.borrow(), lane, committed_len);
     }
-    /// Same as [`Engine::sync_committed_lane_block_table`] when `pools` and `table` are already borrowed
-    /// inside a post-verify prune-then-sync callback.
-    pub fn sync_committed_lane_block_table_with(
-        &self,
-        pools: &crate::blocks::BlockPools,
-        table: &mut crate::blocks::BlockTable,
+    /// Upload one dirty block-table slice (`Full` or `Window`) from `table` into `lane`'s GPU `bt_buf`.
+    pub(crate) fn upload_dirty_lane_table_kind(
         lane: &Lane,
-        committed_len: usize,
-    ) {
-        let _ = sync_committed_blocked_lane_table_with(pools, table, lane, committed_len);
+        kind: crate::blocks::BlockKind,
+        pool: &crate::blocks::BlockPool,
+        table: &mut crate::blocks::BlockTable,
+    ) -> Result<usize, String> {
+        assert!(lane.use_blocks.get(), "upload_dirty_lane_table_kind called on a Layer 2 lane");
+        let n_blk = table.blocks_per_kind() as usize;
+        lane.with_bt_buf(kind == crate::blocks::BlockKind::Window, |bt_buf, byte_off, cap_blk| {
+            assert!(n_blk <= cap_blk, "blocked lane GPU table smaller than BlockTable");
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (bt_buf.contents().as_ptr() as *mut u8).add(byte_off) as *mut u64,
+                    n_blk,
+                )
+            };
+            table
+                .sync_dirty_to_slice(kind, pool, dst)
+                .map_err(|err| format!("Layer 3 {kind:?} dirty block-table sync failed: {err}"))
+        })
+    }
+    /// Finalize Layer 3 `ServeBlockCache` state, sliding-window retirement, and GPU `bt_buf` upload
+    /// after speculative verify at `p0` commits `n_keep` tokens via [`crate::blocks::finalize_verify_blocks_at`].
+    pub fn finalize_verify_lane(
+        &self,
+        cache: &mut crate::serve::block_cache::ServeBlockCache,
+        lane: &Lane,
+        state: &mut crate::serve::block_cache::LaneBlockState,
+        allocated: &[(crate::blocks::BlockKind, crate::blocks::BlockIndex)],
+        p0: usize,
+        n_keep: usize,
+    ) -> crate::blocks::VerifyBlockFinalize {
+        let mut pools = self.block_pool.borrow_mut();
+        let mut tbl = lane.block_table.borrow_mut();
+        cache
+            .finish_verify_span_and_sync(&mut pools, &mut tbl, state, allocated, p0, n_keep, |kind, pool, tbl| {
+                Self::upload_dirty_lane_table_kind(lane, kind, pool, tbl)
+            })
+            .unwrap_or_else(|err| panic!("{err}"))
     }
     /// Same as [`Engine::sync_lane_block_table`], returning `(full_words_written, window_words_written)`.
     pub fn sync_lane_block_table_counts(&self, lane: &Lane, p0: usize, t: usize) -> (usize, usize) {
@@ -6207,10 +6243,9 @@ impl Engine {
         Ok(total_rows)
     }
 
-    /// Fallible speculative verify step: checks arena row capacity (`spans.len() * (1 + k) <= lg_rows`),
-    /// span lengths, distinct non-tiered lanes, and Layer 2/3 block/KV preconditions BEFORE allocating
-    /// snapshots or encoding GPU work.
-    pub fn try_encode_verify(&self, cb: &CmdBuf, spans: &[Span], k: usize) -> Result<(), String> {
+    /// Validate verify preconditions and populate [`VerifyKeep`] (`cs`, `kv` undo rows, `tokens_before`,
+    /// and `paged_lengths_before`) prior to GPU command-buffer submission.
+    pub(crate) fn record_verify_keep(&self, spans: &[Span], k: usize) -> Result<(), String> {
         let _total_rows = self.check_verify_capacity(spans.len(), k)?;
         let t = 1 + k;
         if spans.iter().any(|s| s.t != t) {
@@ -6287,8 +6322,122 @@ impl Engine {
             });
         }
         *self.verify_keep.borrow_mut() = Some(VerifyKeep { cs, stride, t, spans: kept });
+        Ok(())
+    }
+
+    /// Fallible speculative verify step: checks arena row capacity (`spans.len() * (1 + k) <= lg_rows`),
+    /// span lengths, distinct non-tiered lanes, and Layer 2/3 block/KV preconditions BEFORE allocating
+    /// snapshots or encoding GPU work.
+    pub fn try_encode_verify(&self, cb: &CmdBuf, spans: &[Span], k: usize) -> Result<(), String> {
+        self.record_verify_keep(spans, k)?;
         self.encode_spans_x(cb, spans, true, None, false, false, Some(k), None, None, 0);
         Ok(())
+    }
+
+    /// Lightweight Metal-backed `Engine` for unit tests of Layer 3 paged `Lane::new_blocked`,
+    /// `record_verify_keep`, `rollback_verify`, `finalize_verify_lane`, and scheduler fallback paths
+    /// without requiring a multi-GiB GGUF model on disk.
+    #[cfg(test)]
+    pub(crate) fn stub_for_paged_verify_test(max_ctx: usize) -> Engine {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STUB_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let id = STUB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = std::env::temp_dir().join(format!("inky-stub-eng-{}-{id}.gguf", std::process::id()));
+        std::fs::write(&tmp_path, crate::gguf::valid_gguf_with_tokenizer_for_test()).expect("write tiny gguf");
+        let g = crate::gguf::Gguf::open(tmp_path.to_str().unwrap()).expect("open tiny gguf");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let gpu = crate::metal::Gpu::new_with_lang("kernel void k_noop() {}", &["k_noop"], false);
+        let w = gpu.buffer(4096);
+        let pb = gpu.buffer(4096);
+        let ctr = gpu.buffer(4096 * 4);
+        let max_split = split_scratch_slots(max_ctx);
+        let ar = Arena::new(max_split, 256);
+        let ba = BArena::new(0, 128, false, 2, 256, max_ctx);
+        let act = gpu.buffer((ba.end as usize + 4096) * 4);
+        let mut slot_kind = Vec::with_capacity(N_SLOT);
+        for i in 0..crate::blocks::WINDOW_PASSES {
+            slot_kind.push((true, i));
+        }
+        for i in 0..crate::blocks::FULL_PASSES {
+            slot_kind.push((false, i));
+        }
+        assert_eq!(slot_kind.len(), N_SLOT);
+        let block_pool = RefCell::new(crate::blocks::BlockPools::gpu(&gpu.dev, 8, 8, 2));
+        let blocked_slab = Rc::new(RefCell::new(BlockedSlab::new(max_ctx.div_ceil(crate::blocks::BLOCK).max(1))));
+        let zero_qw = model::QW { off: 0, row_bytes: 0, ty: 0, rows: 256, k: 0, expert_bytes: 0, gs: 0 };
+        Engine {
+            w,
+            pb,
+            ctr,
+            act: RefCell::new(act),
+            slot_kind,
+            qcap: RefCell::new(None),
+            layers: Vec::new(),
+            loops: Vec::new(),
+            tok_embd: zero_qw,
+            tok_norm: 0,
+            output: zero_qw,
+            output_norm: 0,
+            output_res_query: 0,
+            ar,
+            abase: Cell::new(0),
+            dstart: Cell::new(0),
+            kv8: false,
+            kv4: false,
+            exact: false,
+            kvb: 2,
+            kv_row_bytes: crate::blocks::KvMode::Fp16.row_bytes() as usize,
+            k_dc_rot_off: 0,
+            ba: Cell::new(ba),
+            chunk: 128,
+            use_mpp: true,
+            kv_window_pct: 15,
+            decode_splits: 8,
+            tensor: true,
+            hgemm: true,
+            sep_comb: true,
+            sep_topk: false,
+            tail: Cell::new(true),
+            skip: Cell::new(0),
+            stop: Cell::new(usize::MAX),
+            done: Cell::new(0),
+            last_out: Cell::new(0),
+            last_mid: Cell::new(0),
+            max_ctx,
+            n_vocab: 256,
+            eps: 1e-5,
+            log_alpha: 0.0,
+            log_floor: 1.0,
+            situ_beta: 0.0,
+            situ_lbeta: 0.0,
+            wscale: 1.0,
+            softcap: 30.0,
+            verify_keep: RefCell::new(None),
+            verify_record: Cell::new(false),
+            block_pool,
+            blocked_slab,
+            loopcd_omega: Cell::new(0.0),
+            early_cbs: RefCell::new(Vec::new()),
+            guided_logit_rows: Cell::new(0),
+            lg_weak: RefCell::new(None),
+            no_grp_dec: Cell::new(false),
+            no_grp_moe: Cell::new(false),
+            no_gemm_dec: Cell::new(false),
+            full_attn_budget: Cell::new(None),
+            sparse_topk: Cell::new(None),
+            sparse_anchors: Cell::new(4),
+            sparse_min_ctx: Cell::new(0),
+            force_sparse_4k_scorer: Cell::new(false),
+            force_sparse_wide_scorer: Cell::new(false),
+            sparse_buf: RefCell::new(None),
+            last_sparse_meta: Cell::new((0, 0, 0)),
+            last_sparse_task_blks: RefCell::new(Vec::new()),
+            pending_sketch_batches: RefCell::new(std::collections::VecDeque::new()),
+            l2_catchup_dispatches: Cell::new(0),
+            gpu,
+            g,
+        }
     }
 
     /// Verify step. Each span has length `1 + k` (the anchor token, then `k` drafts). `k` is the
@@ -11821,16 +11970,16 @@ fn use_fused_topk_route3(hgemm: bool, n: usize) -> bool {
     hgemm && n <= 64
 }
 
-fn sync_committed_blocked_lane_table_with(
+fn sync_committed_blocked_lane_table(
     pools: &crate::blocks::BlockPools,
-    table: &mut crate::blocks::BlockTable,
     lane: &Lane,
     committed_len: usize,
 ) -> (usize, usize) {
     use crate::blocks::BlockKind;
     assert!(lane.use_blocks.get(), "sync_committed_lane_block_table called on a Layer 2 lane");
+    let mut table = lane.block_table.borrow_mut();
     let n_blk = table.blocks_per_kind() as usize;
-    validate_committed_lane_blocks(table, pools, committed_len).unwrap_or_else(|err| panic!("{err}"));
+    validate_committed_lane_blocks(&table, pools, committed_len).unwrap_or_else(|err| panic!("{err}"));
     let mut full_written = 0usize;
     let mut win_written = 0usize;
     for kind in [BlockKind::Full, BlockKind::Window] {
@@ -11858,6 +12007,7 @@ fn sync_committed_blocked_lane_table_with(
     (full_written, win_written)
 }
 
+#[cfg(test)]
 pub(crate) fn sync_committed_table_slices(
     table: &mut crate::blocks::BlockTable,
     pools: &crate::blocks::BlockPools,
@@ -11880,6 +12030,7 @@ pub(crate) fn sync_committed_table_slices(
     Ok((fw, ww))
 }
 
+#[cfg(test)]
 pub(crate) fn sync_span_table_slices(
     table: &mut crate::blocks::BlockTable,
     pools: &crate::blocks::BlockPools,
