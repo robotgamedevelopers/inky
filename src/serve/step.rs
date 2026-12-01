@@ -28,11 +28,11 @@ pub(super) fn plan(
 
 /// The live scheduler calls this with the measured wall time of each step it executed.
 #[inline]
-pub(super) fn charge(planner: &mut ServeStepPlanner, elapsed: std::time::Duration) {
+pub(super) fn charge(planner: &mut ServeStepPlanner, elapsed: std::time::Duration, batch_size: usize) {
     let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
     #[cfg(test)]
     let before = super::scheduler_trace::charge_snapshot(planner);
-    planner.charge_step(elapsed_us);
+    planner.charge_step(elapsed_us, batch_size);
     #[cfg(test)]
     if let Some(before) = before {
         super::scheduler_trace::record_charge(planner, elapsed_us, before);
@@ -112,26 +112,27 @@ mod tests {
         let mut saw_decode = false;
         for _ in 0..20 {
             let mut served = vec![false; n];
-            let micros = match plan(&mut planner, &inputs, 4096, 64, false).unwrap() {
+            let (micros, work) = match plan(&mut planner, &inputs, 4096, 64, false).unwrap() {
                 ServeStepPlan::Prefill(spans) => {
                     saw_prefill = true;
-                    assert!(spans.iter().map(|&(_, _, count)| count).sum::<usize>() <= n);
+                    let tokens = spans.iter().map(|&(_, _, count)| count).sum::<usize>();
+                    assert!(tokens <= n);
                     for (i, pos, count) in spans {
                         assert_eq!(inputs[i].n_past, pos);
                         inputs[i].n_past += count;
                         served[i] = true;
                     }
-                    100_000
+                    (100_000, tokens)
                 }
                 ServeStepPlan::Decode(lanes) => {
                     saw_decode = true;
                     assert_eq!(lanes, [0]);
                     inputs[0].n_past += 1;
                     served[0] = true;
-                    10
+                    (10, lanes.len())
                 }
             };
-            charge(&mut planner, std::time::Duration::from_micros(micros));
+            charge(&mut planner, std::time::Duration::from_micros(micros), work);
             planner.complete_step();
             for (i, wait) in missed.iter_mut().enumerate() {
                 *wait = if served[i] { 0 } else { *wait + 1 };

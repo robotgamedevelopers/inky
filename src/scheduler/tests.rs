@@ -809,7 +809,7 @@ fn contended_run(share: u32, steps: usize, mut step_us: impl FnMut(bool) -> u64)
         } else {
             t_dec += us;
         }
-        p.charge_step(us);
+        p.charge_step(us, 1);
         assert!(p.complete_step().is_empty());
     }
     (t_dec, t_pf, max_dec_run, max_pf_run)
@@ -869,7 +869,7 @@ fn serve_step_share_zero_keeps_the_tick_policy() {
         ];
         let plan = p.plan_and_begin_step(&inputs, 4096, 64).unwrap();
         assert_eq!(matches!(plan, ServeStepPlan::Prefill(_)), step % 17 == 16, "step {step}");
-        p.charge_step(lcg(&mut seed) % 2_000_000);
+        p.charge_step(lcg(&mut seed) % 2_000_000, 1);
         p.complete_step();
     }
 }
@@ -901,27 +901,56 @@ fn serve_step_share_credit_is_charged_clamped_and_reset() {
     // Contended with credit 0: prefill is owed first.
     assert!(matches!(p.plan_and_begin_step(&both, 4096, 64), Some(ServeStepPlan::Prefill(_))));
     assert_eq!(p.pending(), Some(StepClass::Prefill));
-    p.charge_step(1_000);
+    p.charge_step(1_000, 1);
     assert_eq!(p.credit(), -40 * 1_000);
     assert_eq!(p.pending(), None);
-    p.charge_step(1_000); // no step pending: nothing charged twice
+    p.charge_step(1_000, 1); // no step pending: nothing charged twice
     assert_eq!(p.credit(), -40_000);
     p.complete_step();
     assert!(matches!(p.plan_and_begin_step(&both, 4096, 64), Some(ServeStepPlan::Decode(_))));
-    p.charge_step(0); // a step always charges at least 1 us
+    p.charge_step(0, 1); // a step always charges at least 1 us
     assert_eq!(p.credit(), -40_000 + 60);
     p.complete_step();
     assert!(matches!(p.plan_and_begin_step(&both, 4096, 64), Some(ServeStepPlan::Decode(_))));
-    p.charge_step(u64::MAX); // charged as one maximal step
+    p.charge_step(u64::MAX, 1); // charged as one maximal step
     assert_eq!(p.credit(), -40_000 + 60 + 60 * SHARE_CHARGE_CAP_US as i64);
     p.complete_step();
     // Decode alone: no contention, the credit resets and nothing is charged.
     let alone = [both[0], ServeLaneInput { runnable: false, ..both[1] }];
     assert!(matches!(p.plan_and_begin_step(&alone, 4096, 64), Some(ServeStepPlan::Decode(_))));
     assert_eq!((p.credit(), p.pending()), (0, None));
-    p.charge_step(5_000);
+    p.charge_step(5_000, 1);
     assert_eq!(p.credit(), 0);
     p.complete_step();
+}
+
+/// Cache pressure can make an executed batch smaller than the plan. Charge the actual batch once,
+/// after successful execution, and exclude empty/failed and uncontended steps from both denominators.
+#[test]
+fn contended_batch_counters_use_completed_work() {
+    let mut p = ServeStepPlanner::new(3, 16).with_prefill_share(60);
+    for i in 0..3 {
+        p.on_admit(i);
+    }
+    let decoder = ServeLaneInput { runnable: true, n_past: 8, pf_end: 8, has_pending_decode: true };
+    let prefiller = ServeLaneInput { runnable: true, n_past: 0, pf_end: 4096, has_pending_decode: false };
+    let all = [decoder, decoder, prefiller];
+    assert!(matches!(p.plan_and_begin_step(&all, 512, 64), Some(ServeStepPlan::Prefill(_))));
+    p.complete_step(); // submitted no work
+    assert_eq!(p.share_stats(), ShareStats::default());
+    assert!(matches!(p.plan_and_begin_step(&all, 512, 64), Some(ServeStepPlan::Prefill(_))));
+    p.charge_step(1_000, 512);
+    p.complete_step();
+    assert_eq!(p.plan_and_begin_step(&all, 512, 64), Some(ServeStepPlan::Decode(vec![0, 1])));
+    p.charge_step(600, 1); // one of the two planned lanes obtained its blocks
+    p.charge_step(600, 1); // repeated notification
+    p.complete_step();
+    let alone = [decoder, decoder, ServeLaneInput { runnable: false, ..prefiller }];
+    assert!(matches!(p.plan_and_begin_step(&alone, 512, 64), Some(ServeStepPlan::Decode(_))));
+    p.charge_step(600, 2);
+    let stats = p.share_stats();
+    assert_eq!((stats.prefill_steps, stats.prefill_tokens), (1, 512));
+    assert_eq!((stats.decode_steps, stats.decode_lanes), (1, 1));
 }
 
 /// A stand-in model whose next token is a function of a lane's whole token history, like the
@@ -990,13 +1019,13 @@ fn serve_hash_model(prompts: &[(usize, Vec<u32>)], lanes: usize, share: u32, gen
                     let h = slot[i].as_mut().unwrap();
                     h.feed(h.n_past, 1);
                 }
-                p.charge_step(100_000 + lcg(&mut seed) % 100_000);
+                p.charge_step(100_000 + lcg(&mut seed) % 100_000, 1);
             }
             Some(ServeStepPlan::Prefill(spans)) => {
                 for (i, p0, t) in spans {
                     slot[i].as_mut().unwrap().feed(p0, t);
                 }
-                p.charge_step(50_000 + lcg(&mut seed) % 900_000);
+                p.charge_step(50_000 + lcg(&mut seed) % 900_000, 1);
             }
             None => {}
         }
@@ -1048,7 +1077,7 @@ fn serve_step_share_credit_stays_within_one_capped_step() {
         let prefill = matches!(p.plan_and_begin_step(&inputs, 4096, 64), Some(ServeStepPlan::Prefill(_)));
         assert_eq!(prefill, step == 0 || step == 17, "step {step}");
         n_dec += usize::from(!prefill);
-        p.charge_step(if prefill { u64::MAX } else { 1 });
+        p.charge_step(if prefill { u64::MAX } else { 1 }, 1);
         assert!(p.credit() >= -99 * cap && p.credit() <= cap, "step {step}: credit {}", p.credit());
         p.complete_step();
     }
@@ -1080,7 +1109,7 @@ fn serve_step_share_infeasible_under_w_is_bounded_by_the_ceiling() {
         } else {
             n_dec += 1;
         }
-        p.charge_step(if prefill { 1_000 } else { 100_000 });
+        p.charge_step(if prefill { 1_000 } else { 100_000 }, 1);
         p.complete_step();
     }
     let s = p.share_stats();
@@ -1110,7 +1139,7 @@ fn serve_step_share_stats_separate_wall_from_capped_charge() {
         ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 20, has_pending_decode: false },
     ];
     p.plan_and_begin_step(&both, 4096, 64);
-    p.charge_step(3 * SHARE_CHARGE_CAP_US);
+    p.charge_step(3 * SHARE_CHARGE_CAP_US, 1);
     let s = p.share_stats();
     assert_eq!((s.prefill_wall_us, s.prefill_charged_us), (3 * SHARE_CHARGE_CAP_US, SHARE_CHARGE_CAP_US));
 }
@@ -1135,7 +1164,7 @@ fn continuous_ready_lane_respects_bypass_limit_after_arrivals() {
             ServeStepPlan::Decode(ids) => { for i in ids { served[i] = true; past[i] += 1; } 100_000 }
             ServeStepPlan::Prefill(spans) => { for (i, start, count) in spans { assert_eq!(start, past[i]); served[i] = true; past[i] += count; } 1_000 }
         };
-        p.charge_step(us);
+        p.charge_step(us, 1);
         p.complete_step();
         for i in 0..64 {
             if inputs[i].runnable && !served[i] {
@@ -1198,7 +1227,7 @@ fn scripted_bypass_run(w: u32, share: u32, budget: usize, steps: &[ScriptStep]) 
             None => {}
         }
         if let Some(us) = charge {
-            p.charge_step(us);
+            p.charge_step(us, 1);
         }
         p.complete_step();
         for i in 0..N {
@@ -1336,7 +1365,7 @@ fn arrivals_first_overrun(budget: usize) -> Option<(usize, usize, u32)> {
                 1_000
             }
         };
-        p.charge_step(us);
+        p.charge_step(us, 1);
         p.complete_step();
         for i in 0..LANES {
             missed[i] = if ready[i] && !served[i] { missed[i] + 1 } else { 0 };

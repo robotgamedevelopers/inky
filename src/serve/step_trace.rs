@@ -217,19 +217,19 @@ fn walk(mut seed: u64) -> Vec<String> {
                     for &i in &chosen {
                         inputs[i].n_past += 1;
                     }
-                    Some(cost(40_000, 500, chosen.len()))
+                    Some((cost(40_000, 500, chosen.len()), chosen.len()))
                 }
                 Some(ServeStepPlan::Prefill(spans)) => {
                     let tokens: usize = spans.iter().map(|&(_, _, len)| len).sum();
                     for (i, _, len) in spans {
                         inputs[i].n_past += len;
                     }
-                    Some(cost(20_000, 250, tokens))
+                    Some((cost(20_000, 250, tokens), tokens))
                 }
                 None => None,
             };
-            if let Some(us) = elapsed.filter(|_| next() % 10 != 0) {
-                charge(&mut planner, Duration::from_micros(us));
+            if let Some((us, work)) = elapsed.filter(|_| next() % 10 != 0) {
+                charge(&mut planner, Duration::from_micros(us), work);
             }
             planner.complete_step();
         }
@@ -270,22 +270,23 @@ fn arrivals() -> Vec<String> {
                     lane.runnable = true;
                 }
             }
-            let elapsed = match plan(&mut planner, &inputs, 4096, ALIGN, false) {
+            let (elapsed, work) = match plan(&mut planner, &inputs, 4096, ALIGN, false) {
                 Some(ServeStepPlan::Decode(chosen)) => {
                     for &i in &chosen {
                         inputs[i].n_past += 1;
                     }
-                    100_000
+                    (100_000, chosen.len())
                 }
                 Some(ServeStepPlan::Prefill(spans)) => {
+                    let tokens = spans.iter().map(|&(_, _, len)| len).sum();
                     for (i, _, len) in spans {
                         inputs[i].n_past += len;
                     }
-                    1_000
+                    (1_000, tokens)
                 }
                 None => unreachable!("lanes 0 and 1 are always runnable"),
             };
-            charge(&mut planner, Duration::from_micros(elapsed));
+            charge(&mut planner, Duration::from_micros(elapsed), work);
             planner.complete_step();
         }
     })
