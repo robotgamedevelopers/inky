@@ -1398,7 +1398,7 @@ pub struct ServeBlockCache {
     kv_stitch: bool,
     /// Approximate lanes seal into their namespace twin so their own continuation can be resumed (`set_approx_retain`).
     approx_retain: bool,
-    /// `--file-reuse`: a stitched file's prompt checkpoint lives in the conversation twin, so only
+    /// `INK_FILE_REUSE=1`: a stitched file's prompt checkpoint lives in the conversation twin, so only
     /// that card in that auth namespace can bind it. Off (and with approximate retain off), a mounted
     /// cartridge stitches every repeat. A request with no card id never gets one.
     file_reuse: bool,
@@ -1487,7 +1487,7 @@ impl ServeBlockCache {
         self.approx_retain = enabled;
     }
 
-    /// Keep a stitched file's prompt checkpoint in the conversation twin (`--file-reuse`).
+    /// Keep a stitched file's prompt checkpoint in the conversation twin (`INK_FILE_REUSE=1`).
     /// Default off. Does nothing for a request that names no card.
     pub fn set_file_reuse(&mut self, enabled: bool) {
         self.file_reuse = enabled;
