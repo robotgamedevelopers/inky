@@ -496,6 +496,16 @@ pub(crate) enum LaneNote {
     Skip,
 }
 
+pub(crate) fn lane_membership(
+    lane: usize,
+    prefill: &[(usize, usize, usize)],
+    decode: &[usize],
+) -> (Option<(usize, usize)>, bool) {
+    let prefill_span = prefill.iter().find(|sp| sp.0 == lane).map(|&(_, p0, t)| (p0, t));
+    let in_decode = decode.contains(&lane);
+    (prefill_span, in_decode)
+}
+
 pub(crate) fn note_for_lane(
     n_past: usize,
     pf_end: usize,
@@ -741,5 +751,51 @@ mod tests {
             Some(0),
             "a decode dispatch leaves commit_prefill with nothing in flight"
         );
+    }
+
+    /// CPU cost of one `note_fairness` pass. Off is the gated return. On is `lane_membership`
+    /// across the lanes, which is the scan the gate skips. Not a GPU step.
+    #[test]
+    fn fairness_note_pass_cost() {
+        #[inline(never)]
+        fn pass(collect: bool, lanes: usize, prefill: &[(usize, usize, usize)], decode: &[usize]) -> u64 {
+            if !collect {
+                return 0;
+            }
+            let mut sink = 0u64;
+            for i in 0..lanes {
+                let (span, inn) = super::lane_membership(i, prefill, decode);
+                sink = sink.wrapping_add(span.map(|(_, t)| t as u64).unwrap_or(0));
+                sink = sink.wrapping_add(u64::from(inn));
+            }
+            sink
+        }
+
+        fn time(collect: bool, lanes: usize, prefill: &[(usize, usize, usize)], decode: &[usize]) -> (u64, u128) {
+            let collect = std::hint::black_box(collect);
+            let iters = 20_000u32;
+            let mut sink = 0u64;
+            let started = std::time::Instant::now();
+            for _ in 0..iters {
+                sink = sink.wrapping_add(pass(collect, lanes, prefill, decode));
+            }
+            let ns = started.elapsed().as_nanos() / u128::from(iters);
+            (std::hint::black_box(sink), ns)
+        }
+
+        let prefill_24: Vec<(usize, usize, usize)> = (0..24).map(|i| (i, i * 64, 64)).collect();
+        let decode_64: Vec<usize> = (0..64).collect();
+        let empty_pf: Vec<(usize, usize, usize)> = Vec::new();
+        let empty_dec: Vec<usize> = Vec::new();
+        for lanes in [64usize, 96] {
+            let (off_sink, off_ns) = time(false, lanes, &prefill_24, &empty_dec);
+            let (on_pf, on_pf_ns) = time(true, lanes, &prefill_24, &empty_dec);
+            let (on_dec, on_dec_ns) = time(true, lanes, &empty_pf, &decode_64);
+            assert_eq!(off_sink, 0, "gated pass does no membership work");
+            assert!(on_pf > 0 && on_dec > 0);
+            eprintln!(
+                "note_fairness {lanes} lanes: off {off_ns} ns/step, prefill-24 {on_pf_ns} ns/step, decode-64 {on_dec_ns} ns/step"
+            );
+        }
     }
 }

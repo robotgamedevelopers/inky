@@ -845,6 +845,8 @@ struct SchedulerHealth {
     last_error: Mutex<Option<String>>,
     /// `--prefill-share` percent and the planner's contended step time, after the latest charge.
     share: Mutex<(u32, crate::scheduler::ShareStats)>,
+    /// Process-wide `INK_REQUEST_FAIRNESS`, set before the scheduler thread starts.
+    request_fairness: AtomicBool,
     #[cfg(test)]
     test_gpu_gate: Mutex<Option<Arc<TestGpuCompletionGate>>>,
 }
@@ -867,6 +869,7 @@ impl SchedulerHealth {
             gpu_step_timeout_ns: AtomicU64::new(DEFAULT_GPU_STEP_TIMEOUT.as_nanos() as u64),
             last_error: Mutex::new(None),
             share: Mutex::new((0, crate::scheduler::ShareStats::default())),
+            request_fairness: AtomicBool::new(false),
             #[cfg(test)]
             test_gpu_gate: Mutex::new(None),
         }
@@ -888,6 +891,14 @@ impl SchedulerHealth {
     #[cfg(test)]
     fn test_gpu_gate(&self) -> Option<Arc<TestGpuCompletionGate>> {
         self.test_gpu_gate.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set_request_fairness(&self, on: bool) {
+        self.request_fairness.store(on, Ordering::Relaxed);
+    }
+
+    fn request_fairness(&self) -> bool {
+        self.request_fairness.load(Ordering::Relaxed)
     }
 
     fn rel_ns(&self, now: Instant) -> u64 {
@@ -1780,6 +1791,8 @@ fn scheduler(
     };
     let mut prev_starts_spilled = 0u64;
     let mut checkpoints_sealed = false;
+    // Fixed for the process. Off skips the lane walk and the launched-span scans in note_fairness.
+    let collect_fairness = health.request_fairness();
     loop {
         complete_ready_restores(
             eng,
@@ -2381,7 +2394,7 @@ fn scheduler(
                         planner.on_finish(i);
                     }
                 }
-                note_fairness(&lanes, &step_inputs, &live_sp, &[]);
+                note_fairness(&lanes, &step_inputs, &live_sp, &[], collect_fairness);
                 if live_sp.is_empty() {
                     health.end_step_ok(Instant::now());
                     for cancelled_i in planner.complete_step() {
@@ -2720,7 +2733,7 @@ fn scheduler(
                                         ds_rt.telemetry.capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
                                     } else {
                                         ran_verify = true;
-                                        note_fairness(&lanes, &step_inputs, &[], &v_lanes);
+                                        note_fairness(&lanes, &step_inputs, &[], &v_lanes, collect_fairness);
                                         for (&i, &(p0, _, ref prop)) in v_lanes.iter().zip(&proposals) {
                                             eng.on(&lanes[i].lane).set_tokens(p0 + 1, &prop.tokens);
                                         }
@@ -3144,7 +3157,7 @@ fn scheduler(
                             planner.on_finish(i);
                         }
                     }
-                    note_fairness(&lanes, &step_inputs, &[], &live_dec);
+                    note_fairness(&lanes, &step_inputs, &[], &live_dec, collect_fairness);
                     if live_dec.is_empty() {
                         health.end_step_ok(Instant::now());
                         for cancelled_i in planner.complete_step() {
@@ -3331,7 +3344,7 @@ fn scheduler(
                 }
             }
             None => {
-                note_fairness(&lanes, &step_inputs, &[], &[]);
+                note_fairness(&lanes, &step_inputs, &[], &[], collect_fairness);
                 // No GPU work can proceed right now (e.g. cold SSD restore in flight or every
                 // Ready lane's output buffer is full). Wake immediately on restore completion.
                 if cache.has_inflight_restores() {
@@ -3436,11 +3449,14 @@ fn note_fairness(
     inputs: &[crate::scheduler::ServeLaneInput],
     prefill: &[(usize, usize, usize)],
     decode: &[usize],
+    collect: bool,
 ) {
+    if !collect {
+        return;
+    }
     for (i, inp) in inputs.iter().enumerate() {
         let Some(active) = lanes.get(i).and_then(|l| l.job.as_ref()) else { continue };
-        let prefill_span = prefill.iter().find(|sp| sp.0 == i).map(|&(_, p0, t)| (p0, t));
-        let in_decode = decode.contains(&i);
+        let (prefill_span, in_decode) = crate::fairness::lane_membership(i, prefill, decode);
         let n_past = active.n_past;
         let pf_end = active.pf_end;
         let phase = if n_past < pf_end {
@@ -7008,6 +7024,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     if o.request_fairness {
         eprintln!("[serve] per-request fairness on response.sched (INK_REQUEST_FAIRNESS)");
     }
+    health.set_request_fairness(o.request_fairness);
     scheduler(
         &eng,
         &tk,
