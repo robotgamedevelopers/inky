@@ -2397,19 +2397,7 @@ fn scheduler(
                                                 || planner.state(i) == crate::scheduler::LaneState::Cancelling;
                                             if cancelled {
                                                 eng.rollback_verify(&l.lane, si, 0);
-                                                {
-                                                    let mut pools = eng.block_pool().borrow_mut();
-                                                    let mut tbl = l.lane.block_table().borrow_mut();
-                                                    cache.finish_verify_span(
-                                                        &mut pools,
-                                                        &mut tbl,
-                                                        &mut l.blocks,
-                                                        &alloc,
-                                                        p0,
-                                                        0,
-                                                    );
-                                                }
-                                                eng.sync_committed_lane_block_table(&l.lane, p0);
+                                                eng.finalize_verify_lane(&mut cache, &l.lane, &mut l.blocks, &alloc, p0, 0);
                                                 let _ = planner.request_cancel(i);
                                                 continue;
                                             }
@@ -2450,19 +2438,15 @@ fn scheduler(
                                                     let n_keep = final_emitted.len().clamp(1, 1 + k);
                                                     let n_acc_final = n_keep.saturating_sub(1);
                                                     eng.rollback_verify(&l.lane, si, n_keep);
-                                                    {
-                                                        let mut pools = eng.block_pool().borrow_mut();
-                                                        let mut tbl = l.lane.block_table().borrow_mut();
-                                                        cache.finish_verify_span(
-                                                            &mut pools,
-                                                            &mut tbl,
-                                                            &mut l.blocks,
-                                                            &alloc,
-                                                            p0,
-                                                            n_keep,
-                                                        );
-                                                    }
-                                                    eng.sync_committed_lane_block_table(&l.lane, p0 + n_keep);
+                                                    let fin = eng.finalize_verify_lane(
+                                                        &mut cache,
+                                                        &l.lane,
+                                                        &mut l.blocks,
+                                                        &alloc,
+                                                        p0,
+                                                        n_keep,
+                                                    );
+                                                    debug_assert_eq!(fin.committed_len, p0 + n_keep);
                                                     a.timing.generation.add(n_keep, elapsed);
                                                     a.n_past = p0 + n_keep;
                                                     a.pending = final_emitted.last().copied();
@@ -2486,18 +2470,14 @@ fn scheduler(
                                                 }
                                                 Err(err) => {
                                                     eng.rollback_verify(&l.lane, si, 0);
-                                                    {
-                                                        let mut pools = eng.block_pool().borrow_mut();
-                                                        let mut tbl = l.lane.block_table().borrow_mut();
-                                                        cache.finish_verify_span(
-                                                            &mut pools,
-                                                            &mut tbl,
-                                                            &mut l.blocks,
-                                                            &alloc,
-                                                            p0,
-                                                            0,
-                                                        );
-                                                    }
+                                                    eng.finalize_verify_lane(
+                                                        &mut cache,
+                                                        &l.lane,
+                                                        &mut l.blocks,
+                                                        &alloc,
+                                                        p0,
+                                                        0,
+                                                    );
                                                     l.fail(eng, &mut cache, err, metrics, &mut tick_seq);
                                                     planner.on_finish(i);
                                                 }

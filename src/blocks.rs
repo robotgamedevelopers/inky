@@ -1954,8 +1954,153 @@ pub fn validate_committed_blocks_at(
     Ok(())
 }
 
+/// Outcome of [`finalize_verify_blocks_at`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyBlockFinalize {
+    pub committed_len: usize,
+    pub window_pruned: u64,
+    pub full_words_written: usize,
+    pub window_words_written: usize,
+}
+
+/// Shared production post-verify Layer 3 finalization used by the HTTP scheduler
+/// (`ServeBlockCache::finish_verify_span_and_sync` / `Engine::finalize_verify_lane`),
+/// paged verify (`PagedVerifyLane::finish_verify_rollback`), the TLA+ trace generator
+/// (`write_verify_window_trace`), and engine regression tests.
+///
+/// Takes pre-verify stream position `p0` and post-verify committed sequence length
+/// `committed_len` (`committed_len == p0` on cancel/abort, `p0 + n_keep` on accepted commit),
+/// releases rejected draft blocks, updates retained unsealed block lengths, retires newly
+/// expired `Window` blocks, and internally derives the next query position
+/// (`next_query_pos = committed_len`) for [`validate_committed_blocks_at`] and dirty GPU
+/// block-table upload via `sync_dirty`.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_verify_blocks_at<P, D>(
+    pools: &mut BlockPools,
+    tbl: &mut BlockTable,
+    allocated: &[(BlockKind, BlockIndex)],
+    p0: usize,
+    committed_len: usize,
+    window: usize,
+    block: usize,
+    on_pruned: P,
+    mut sync_dirty: D,
+) -> Result<VerifyBlockFinalize, String>
+where
+    P: FnOnce(&BlockPools, &BlockTable, usize),
+    D: FnMut(BlockKind, &BlockPool, &mut BlockTable) -> Result<usize, String>,
+{
+    if committed_len < p0 {
+        return Err(format!("verify committed_len {committed_len} < p0 {p0}"));
+    }
+    if committed_len == p0 {
+        for &(kind, bi) in allocated.iter().rev() {
+            tbl.clear_kind_entry(pools.of_mut(kind), bi)
+                .map_err(|e| format!("release aborted verify draft block: {e}"))?;
+        }
+    } else {
+        for &(kind, bi) in allocated.iter().rev() {
+            let blk_start = (bi.get() as usize).saturating_mul(block);
+            if blk_start >= committed_len {
+                tbl.clear_kind_entry(pools.of_mut(kind), bi)
+                    .map_err(|e| format!("release rejected verify draft block: {e}"))?;
+            }
+        }
+    }
+    let mut window_pruned = 0u64;
+    if committed_len > p0 {
+        let lo_blk = p0 / block;
+        let hi_blk = (committed_len - 1) / block;
+        for b in lo_blk..=hi_blk {
+            let bi = BlockIndex::new(b as u32);
+            let block_len = (committed_len - b * block).min(block) as u32;
+            for kind in [BlockKind::Full, BlockKind::Window] {
+                let e = tbl
+                    .get(kind, bi)
+                    .map_err(|err| format!("retained verify {kind:?} block {b} out of range: {err}"))?
+                    .ok_or_else(|| format!("retained verify {kind:?} block {b} missing"))?;
+                let rec = pools
+                    .of_mut(kind)
+                    .record_mut(e.slot())
+                    .map_err(|err| format!("retained verify {kind:?} slot record: {err}"))?;
+                if rec.sealed() {
+                    return Err(format!("verify must never seal {kind:?} block {b}"));
+                }
+                rec.set_length(block_len)
+                    .map_err(|err| format!("set verify {kind:?} block {b} length {block_len}: {err}"))?;
+            }
+        }
+        for b in first_live_window_block_at(p0, window, block)
+            ..first_live_window_block_at(committed_len, window, block)
+        {
+            let bi = BlockIndex::new(b as u32);
+            if tbl
+                .get(BlockKind::Window, bi)
+                .map_err(|err| format!("window block {b} out of range: {err}"))?
+                .is_some()
+            {
+                tbl.clear_kind_entry(&mut pools.window, bi)
+                    .map_err(|err| format!("prune expired window block {b}: {err}"))?;
+                window_pruned += 1;
+            }
+        }
+    }
+    on_pruned(pools, tbl, committed_len);
+    let next_query_pos = committed_len;
+    validate_committed_blocks_at(tbl, pools, next_query_pos, window, block)?;
+    let full_words_written = if tbl.dirty_range(BlockKind::Full).is_some() {
+        sync_dirty(BlockKind::Full, &pools.full, tbl)?
+    } else {
+        0
+    };
+    let window_words_written = if tbl.dirty_range(BlockKind::Window).is_some() {
+        sync_dirty(BlockKind::Window, &pools.window, tbl)?
+    } else {
+        0
+    };
+    Ok(VerifyBlockFinalize {
+        committed_len,
+        window_pruned,
+        full_words_written,
+        window_words_written,
+    })
+}
+
+/// Convenience wrapper around [`finalize_verify_blocks_at`] uploading dirty words into CPU/test slices.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_verify_blocks_to_slices_at<P>(
+    pools: &mut BlockPools,
+    tbl: &mut BlockTable,
+    allocated: &[(BlockKind, BlockIndex)],
+    p0: usize,
+    committed_len: usize,
+    window: usize,
+    block: usize,
+    full_dst: &mut [u64],
+    win_dst: &mut [u64],
+    on_pruned: P,
+) -> Result<VerifyBlockFinalize, String>
+where
+    P: FnOnce(&BlockPools, &BlockTable, usize),
+{
+    finalize_verify_blocks_at(
+        pools,
+        tbl,
+        allocated,
+        p0,
+        committed_len,
+        window,
+        block,
+        on_pruned,
+        |kind, pool, tbl| match kind {
+            BlockKind::Full => tbl.sync_dirty_to_slice(kind, pool, full_dst).map_err(|e| format!("{e}")),
+            BlockKind::Window => tbl.sync_dirty_to_slice(kind, pool, win_dst).map_err(|e| format!("{e}")),
+        },
+    )
+}
+
 /// Write the verify window-ring + post-verify prune/sync trace (`specs/VerifyWindowRingTraceData.tla`)
-/// checked by `VerifyWindowRingTrace.tla`.
+/// checked by `VerifyWindowRingTrace.tla`, routed through [`finalize_verify_blocks_to_slices_at`].
 pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
     const B: usize = 2;
     const W: usize = 4; // 2 blocks, EXT - 1 = 3
@@ -2033,10 +2178,12 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
     );
 
     for (si, acts) in scenarios.iter().enumerate() {
-        let mut pools = BlockPools {
-            window: BlockPool::new(BlockKind::Window, WIN_CAP as usize),
-            full: BlockPool::new(BlockKind::Full, FULL_CAP as usize),
-        };
+        let mut pools = BlockPools::records_only_with_capacities(
+            FULL_CAP as usize,
+            WIN_CAP as usize,
+            KVB_FP16,
+        )
+        .unwrap();
         let mut tbl = BlockTable::new(N_BLK).unwrap();
         let mut full_gpu = vec![CLEARED_GPU_TABLE_ENTRY; N_BLK as usize];
         let mut win_gpu = vec![CLEARED_GPU_TABLE_ENTRY; N_BLK as usize];
@@ -2114,34 +2261,36 @@ pub fn write_verify_window_trace(path: &str) -> std::io::Result<()> {
                     }
                     rows.push(snap_state("verify-start", "verified", pos, k, 0, t, &tbl, &pools, &win_gpu));
 
-                    let accepted_end = pos + n_keep;
-                    if n_keep == 0 {
-                        for &(kind, bi) in draft_alloc.iter().rev() {
-                            tbl.clear_kind_entry(pools.of_mut(kind), bi).unwrap();
-                        }
-                    } else {
-                        for &(kind, bi) in draft_alloc.iter().rev() {
-                            if (bi.get() as usize) * B >= accepted_end {
-                                tbl.clear_kind_entry(pools.of_mut(kind), bi).unwrap();
-                            }
-                        }
-                        for b in first_live_window_block_at(pos, W, B)..first_live_window_block_at(accepted_end, W, B) {
-                            let bi = BlockIndex::new(b as u32);
-                            if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
-                                tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
-                            }
-                        }
-                    }
-                    pos = accepted_end;
-                    rows.push(snap_state("verify-prune", "pruned", pos, k, n_keep, 0, &tbl, &pools, &win_gpu));
-
-                    validate_committed_blocks_at(&tbl, &pools, pos, W, B).unwrap();
-                    if tbl.dirty_range(BlockKind::Full).is_some() {
-                        tbl.sync_dirty_to_slice(BlockKind::Full, &pools.full, &mut full_gpu).unwrap();
-                    }
-                    if tbl.dirty_range(BlockKind::Window).is_some() {
-                        tbl.sync_dirty_to_slice(BlockKind::Window, &pools.window, &mut win_gpu).unwrap();
-                    }
+                    let committed_len = pos + n_keep;
+                    let win_gpu_before_sync = win_gpu.clone();
+                    let mut pruned_row = String::new();
+                    let fin = finalize_verify_blocks_to_slices_at(
+                        &mut pools,
+                        &mut tbl,
+                        &draft_alloc,
+                        pos,
+                        committed_len,
+                        W,
+                        B,
+                        &mut full_gpu,
+                        &mut win_gpu,
+                        |pools_ref, tbl_ref, pruned_pos| {
+                            pruned_row = snap_state(
+                                "verify-prune",
+                                "pruned",
+                                pruned_pos,
+                                k,
+                                n_keep,
+                                0,
+                                tbl_ref,
+                                pools_ref,
+                                &win_gpu_before_sync,
+                            );
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("trace post-verify finalize failed at pos={pos} n_keep={n_keep}: {e}"));
+                    pos = fin.committed_len;
+                    rows.push(pruned_row);
                     rows.push(snap_state("verify-sync", "ready", pos, 0, n_keep, 0, &tbl, &pools, &win_gpu));
                 }
             }
@@ -2491,8 +2640,7 @@ impl BlockPool {
     }
 
     /// Metadata-only pool for high-slot offset/table tests without multi-GiB host allocation.
-    #[cfg(test)]
-    pub(crate) fn records_only(kind: BlockKind, n_slots: usize, kvb: u32) -> Result<BlockPool, BlockError> {
+    pub fn records_only(kind: BlockKind, n_slots: usize, kvb: u32) -> Result<BlockPool, BlockError> {
         let stride = kind.stride_bytes(kvb)?;
         let slots_per_slab = slots_in_slab(stride, u64::MAX)?;
         Ok(BlockPool {
@@ -3183,7 +3331,9 @@ impl BlockPool {
         let i = self.index(slot)?;
         if self.slots[i].refs() != 0 { return Err(BlockError::Refs); }
         let _ = next_generation(self.slots[i].generation())?;
-        self.bytes_of_mut(i).fill(0);
+        if !self.slabs.is_empty() {
+            self.bytes_of_mut(i).fill(0);
+        }
         if let Some(sk) = self.sketch_bytes_of_mut(i) {
             sk.fill(0);
         }
@@ -3338,6 +3488,24 @@ impl BlockPools {
     /// Both pools with `n_slots` each at fp16 (`kvb = 2`, `0` sketch bytes).
     pub fn new(n_slots: usize) -> BlockPools {
         BlockPools { window: BlockPool::new(BlockKind::Window, n_slots), full: BlockPool::new(BlockKind::Full, n_slots) }
+    }
+
+    /// Metadata-only `Window` + `Full` pools with `n_slots` each at fp16 (`kvb = 2`) and zero slab backing.
+    #[cfg(test)]
+    pub(crate) fn records_only(n_slots: usize) -> BlockPools {
+        Self::records_only_with_capacities(n_slots, n_slots, KVB_FP16).expect("records-only block pools")
+    }
+
+    /// Metadata-only `Window` + `Full` pools with independent slot capacities at element width `kvb`.
+    pub fn records_only_with_capacities(
+        full_slots: usize,
+        window_slots: usize,
+        kvb: u32,
+    ) -> Result<BlockPools, BlockError> {
+        Ok(BlockPools {
+            window: BlockPool::records_only(BlockKind::Window, window_slots, kvb)?,
+            full: BlockPool::records_only(BlockKind::Full, full_slots, kvb)?,
+        })
     }
 
     /// Both pools with independent capacities at element width `kvb` (`1` or `2`, `0` sketch bytes).

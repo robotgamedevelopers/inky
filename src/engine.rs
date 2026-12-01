@@ -5276,6 +5276,47 @@ impl Engine {
     pub fn sync_committed_lane_block_table(&self, lane: &Lane, committed_len: usize) {
         let _ = sync_committed_blocked_lane_table(&self.block_pool.borrow(), lane, committed_len);
     }
+    /// Upload one dirty block-table slice (`Full` or `Window`) from `table` into `lane`'s GPU `bt_buf`.
+    pub(crate) fn upload_dirty_lane_table_kind(
+        lane: &Lane,
+        kind: crate::blocks::BlockKind,
+        pool: &crate::blocks::BlockPool,
+        table: &mut crate::blocks::BlockTable,
+    ) -> Result<usize, String> {
+        assert!(lane.use_blocks.get(), "upload_dirty_lane_table_kind called on a Layer 2 lane");
+        let n_blk = table.blocks_per_kind() as usize;
+        lane.with_bt_buf(kind == crate::blocks::BlockKind::Window, |bt_buf, byte_off, cap_blk| {
+            assert!(n_blk <= cap_blk, "blocked lane GPU table smaller than BlockTable");
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (bt_buf.contents().as_ptr() as *mut u8).add(byte_off) as *mut u64,
+                    n_blk,
+                )
+            };
+            table
+                .sync_dirty_to_slice(kind, pool, dst)
+                .map_err(|err| format!("Layer 3 {kind:?} dirty block-table sync failed: {err}"))
+        })
+    }
+    /// Finalize Layer 3 `ServeBlockCache` state, sliding-window retirement, and GPU `bt_buf` upload
+    /// after speculative verify at `p0` commits `n_keep` tokens via [`crate::blocks::finalize_verify_blocks_at`].
+    pub fn finalize_verify_lane(
+        &self,
+        cache: &mut crate::serve::block_cache::ServeBlockCache,
+        lane: &Lane,
+        state: &mut crate::serve::block_cache::LaneBlockState,
+        allocated: &[(crate::blocks::BlockKind, crate::blocks::BlockIndex)],
+        p0: usize,
+        n_keep: usize,
+    ) -> crate::blocks::VerifyBlockFinalize {
+        let mut pools = self.block_pool.borrow_mut();
+        let mut tbl = lane.block_table.borrow_mut();
+        cache
+            .finish_verify_span_and_sync(&mut pools, &mut tbl, state, allocated, p0, n_keep, |kind, pool, tbl| {
+                Self::upload_dirty_lane_table_kind(lane, kind, pool, tbl)
+            })
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
     /// Same as [`Engine::sync_lane_block_table`], returning `(full_words_written, window_words_written)`.
     pub fn sync_lane_block_table_counts(&self, lane: &Lane, p0: usize, t: usize) -> (usize, usize) {
         sync_blocked_lane_table(&self.block_pool.borrow(), lane, p0, t)
