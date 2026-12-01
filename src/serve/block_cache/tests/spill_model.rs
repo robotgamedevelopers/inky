@@ -325,6 +325,234 @@ fn kl_and_argmax(cand_raw: &[f32], ref_raw: &[f32], cap: f32) -> (usize, usize, 
     (arg_c, arg_r, kl.max(0.0))
 }
 
+const KV4_PAGED_MAX_NEAR_TIE_MISMATCHES: usize = 2;
+/// Maximum pre-softcap FP16 `top1 - top2` logit margin on an allowed near-tie flip
+/// (M5 observed step-2 near-ties: `0.13172` on `lane_b`, `0.29815` on `lane_a`).
+const KV4_NEAR_TIE_MAX_RAW_REF_GAP: f32 = 0.35;
+/// Maximum post-softcap FP16 `top1 - top2` log-odds margin (nats) on an allowed near-tie flip
+/// (M5 observed step-2 near-ties at `softcap = 30.0`: `0.02217` nats on `lane_b`, `0.04340` nats on `lane_a`).
+const KV4_NEAR_TIE_MAX_SOFTCAP_REF_GAP: f32 = 0.06;
+
+#[derive(Debug)]
+struct NearTieMismatchDiag {
+    lane: String,
+    step: usize,
+    cand_top1: usize,
+    cand_top2: usize,
+    ref_top1: usize,
+    ref_top2: usize,
+    cand_top1_raw: f32,
+    ref_top1_raw: f32,
+    ref_top2_raw: f32,
+    ref_raw_gap: f32,
+    ref_softcap_gap: f32,
+    cand_raw_gap: f32,
+    kl: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Top2Logits {
+    top1: (usize, f32),
+    top2: (usize, f32),
+}
+
+#[derive(Debug)]
+struct PagedDecodeSummary {
+    matched: usize,
+    total: usize,
+    kl_mean: f64,
+    kl_worst: f64,
+    near_ties: Vec<NearTieMismatchDiag>,
+}
+
+fn top2_tokens(row: &[f32]) -> Result<Top2Logits, String> {
+    if row.len() < 2 {
+        return Err(format!("expected >= 2 vocabulary logits, got {}", row.len()));
+    }
+    let mut first: Option<(usize, f32)> = None;
+    let mut second: Option<(usize, f32)> = None;
+    for (idx, &val) in row.iter().enumerate() {
+        if !val.is_finite() {
+            return Err(format!("non-finite logit {val} at token {idx}"));
+        }
+        match first {
+            None => first = Some((idx, val)),
+            Some((_, fval)) if val > fval => {
+                second = first;
+                first = Some((idx, val));
+            }
+            _ => {
+                if second.is_none_or(|(_, sval)| val > sval) {
+                    second = Some((idx, val));
+                }
+            }
+        }
+    }
+    Ok(Top2Logits { top1: first.unwrap(), top2: second.unwrap() })
+}
+
+fn check_kv4_paged_decode_parity<'a>(
+    steps: impl IntoIterator<Item = (&'a str, usize, &'a [f32], &'a [f32])>,
+    softcap: f32,
+) -> Result<PagedDecodeSummary, String> {
+    let mut matched = 0usize;
+    let mut total = 0usize;
+    let mut kl_sum = 0.0f64;
+    let mut kl_worst = 0.0f64;
+    let mut diags = Vec::new();
+    for (lane, step, cand_row, ref_row) in steps {
+        if cand_row.len() != ref_row.len() {
+            return Err(format!("{lane} step={step}: logit len mismatch {} vs {}", cand_row.len(), ref_row.len()));
+        }
+        let Top2Logits { top1: (cand_top1, cand_top1_raw), top2: (cand_top2, cand_top2_raw) } = top2_tokens(cand_row)?;
+        let Top2Logits { top1: (ref_top1, ref_top1_raw), top2: (ref_top2, ref_top2_raw) } = top2_tokens(ref_row)?;
+        let (ac, ar, kl) = kl_and_argmax(cand_row, ref_row, softcap);
+        total += 1;
+        kl_sum += kl;
+        kl_worst = kl_worst.max(kl);
+        if ac == ar && cand_top1 == ref_top1 {
+            matched += 1;
+            continue;
+        }
+        let ref_raw_gap = ref_top1_raw - ref_top2_raw;
+        let ref_softcap_gap = softcap_logit(ref_top1_raw, softcap) - softcap_logit(ref_top2_raw, softcap);
+        let cand_raw_gap = cand_top1_raw - cand_top2_raw;
+        if cand_top1 != ref_top2 {
+            return Err(format!(
+                "{lane} step={step}: KV4 top-1 token {cand_top1} is not FP16 runner-up top-2 token {ref_top2} (fp16_top1={ref_top1}, fp16_raw_gap={ref_raw_gap:.5})"
+            ));
+        }
+        if ref_top1 != cand_top2 {
+            return Err(format!(
+                "{lane} step={step}: FP16 top-1 token {ref_top1} is not KV4 runner-up top-2 token {cand_top2} (kv4_top1={cand_top1}, fp16_raw_gap={ref_raw_gap:.5})"
+            ));
+        }
+        if ref_raw_gap > KV4_NEAR_TIE_MAX_RAW_REF_GAP {
+            return Err(format!(
+                "{lane} step={step}: FP16 raw top1-top2 margin {ref_raw_gap:.5} exceeds near-tie cap {KV4_NEAR_TIE_MAX_RAW_REF_GAP}"
+            ));
+        }
+        if ref_softcap_gap > KV4_NEAR_TIE_MAX_SOFTCAP_REF_GAP {
+            return Err(format!(
+                "{lane} step={step}: FP16 softcapped top1-top2 margin {ref_softcap_gap:.5} exceeds near-tie cap {KV4_NEAR_TIE_MAX_SOFTCAP_REF_GAP}"
+            ));
+        }
+        diags.push(NearTieMismatchDiag {
+            lane: lane.to_string(),
+            step,
+            cand_top1,
+            cand_top2,
+            ref_top1,
+            ref_top2,
+            cand_top1_raw,
+            ref_top1_raw,
+            ref_top2_raw,
+            ref_raw_gap,
+            ref_softcap_gap,
+            cand_raw_gap,
+            kl,
+        });
+    }
+    if total == 0 {
+        return Err("no decode steps provided".to_string());
+    }
+    if diags.len() > KV4_PAGED_MAX_NEAR_TIE_MISMATCHES {
+        return Err(format!(
+            "KV4 Layer3 near-tie mismatches {} exceed cap {KV4_PAGED_MAX_NEAR_TIE_MISMATCHES} (matched {matched}/{total})",
+            diags.len()
+        ));
+    }
+    let kl_mean = kl_sum / (total as f64);
+    if !kl_mean.is_finite() || kl_mean >= 0.03 {
+        return Err(format!("KV4 Layer3 paged mean KL too high: {kl_mean}"));
+    }
+    if !kl_worst.is_finite() || kl_worst >= 0.08 {
+        return Err(format!("KV4 Layer3 paged worst KL too high: {kl_worst}"));
+    }
+    Ok(PagedDecodeSummary { matched, total, kl_mean, kl_worst, near_ties: diags })
+}
+
+#[test]
+fn kv4_near_tie_mismatch_reversed_witnesses() {
+    let base_row = || -> Vec<f32> {
+        let mut r = vec![-10.0f32; 8];
+        r[0] = 48.0;
+        r[1] = 44.0;
+        r[2] = 40.0;
+        r
+    };
+    let mut cands: Vec<Vec<f32>> = (0..16).map(|_| base_row()).collect();
+    let mut refs: Vec<Vec<f32>> = (0..16).map(|_| base_row()).collect();
+    let run = |cs: &[Vec<f32>], rs: &[Vec<f32>], cap: f32| {
+        check_kv4_paged_decode_parity(
+            cs.iter().zip(rs.iter()).enumerate().map(|(s, (c, r))| ("lane", s, c.as_slice(), r.as_slice())),
+            cap,
+        )
+    };
+    let s0 = run(&cands, &refs, 30.0).expect("16/16 exact agreement must pass");
+    assert_eq!((s0.matched, s0.total, s0.near_ties.len()), (16, 16, 0));
+
+    // Two M5-profile step-2 near-tie runner-up swaps (raw gaps 0.29815 and 0.13172 at softcap 30.0) must pass.
+    refs[2][0] = 48.69396;
+    refs[2][1] = 48.39581;
+    cands[2][1] = 50.86222;
+    cands[2][0] = 49.9;
+    refs[10][0] = 46.23536;
+    refs[10][1] = 46.10364;
+    cands[10][1] = 46.23238;
+    cands[10][0] = 46.05;
+    let s2 = run(&cands, &refs, 30.0).expect("2 valid step-2 near-tie swaps must pass");
+    assert_eq!((s2.matched, s2.total, s2.near_ties.len()), (14, 16, 2));
+
+    // Wide reference margin (raw gap 0.50 > 0.35) on even a SINGLE runner-up swap must fail.
+    let mut wide_refs = (0..16).map(|_| base_row()).collect::<Vec<_>>();
+    let mut wide_cands = (0..16).map(|_| base_row()).collect::<Vec<_>>();
+    wide_refs[2][0] = 48.80;
+    wide_refs[2][1] = 48.30; // gap 0.50 > 0.35
+    wide_cands[2][1] = 48.75;
+    wide_cands[2][0] = 48.65;
+    let err_wide = run(&wide_cands, &wide_refs, 30.0).expect_err("wide raw margin mismatch must fail");
+    assert!(err_wide.contains("exceeds near-tie cap"), "unexpected error: {err_wide}");
+
+    // Wide post-softcap margin (softcap=0.0, gap=0.10 > 0.06 even though raw gap 0.10 <= 0.35) must fail.
+    let mut wide_sc_refs = (0..16).map(|_| base_row()).collect::<Vec<_>>();
+    let mut wide_sc_cands = (0..16).map(|_| base_row()).collect::<Vec<_>>();
+    wide_sc_refs[2][0] = 50.10;
+    wide_sc_refs[2][1] = 50.00;
+    wide_sc_cands[2][1] = 50.08;
+    wide_sc_cands[2][0] = 50.02;
+    let err_sc = run(&wide_sc_cands, &wide_sc_refs, 0.0).expect_err("wide softcap margin mismatch must fail");
+    assert!(err_sc.contains("softcapped top1-top2 margin"), "unexpected error: {err_sc}");
+
+    // Non-runner-up token flip (KV4 top-1 == token 2 == FP16 rank-3, even with tiny 0.02 FP16 gap) must fail.
+    let mut rank3_refs = (0..16).map(|_| base_row()).collect::<Vec<_>>();
+    let mut rank3_cands = (0..16).map(|_| base_row()).collect::<Vec<_>>();
+    rank3_refs[2][0] = 48.02;
+    rank3_refs[2][1] = 48.00;
+    rank3_refs[2][2] = 47.95;
+    rank3_cands[2][2] = 48.05; // KV4 picks FP16 rank-3!
+    rank3_cands[2][0] = 48.01;
+    rank3_cands[2][1] = 47.99;
+    let err_r3 = run(&rank3_cands, &rank3_refs, 30.0).expect_err("non-runner-up KV4 top-1 must fail");
+    assert!(err_r3.contains("not FP16 runner-up top-2"), "unexpected error: {err_r3}");
+
+    // Asymmetric drop (KV4 top-1 == FP16 top-2, tiny 0.02 FP16 gap, but FP16 top-1 drops to KV4 rank-3) must fail.
+    let mut asym_cands = rank3_refs.clone();
+    asym_cands[2][1] = 48.05; // KV4 top-1 == token 1 (FP16 top-2)
+    asym_cands[2][2] = 48.03; // KV4 top-2 == token 2 (NOT FP16 top-1 token 0!)
+    asym_cands[2][0] = 48.00;
+    let err_asym = run(&asym_cands, &rank3_refs, 30.0).expect_err("FP16 top-1 dropping out of KV4 top-2 must fail");
+    assert!(err_asym.contains("not KV4 runner-up top-2"), "unexpected error: {err_asym}");
+
+    // Three valid near-tie swaps (> 2 allowed) must fail.
+    refs[5][0] = 46.20;
+    refs[5][1] = 46.10;
+    cands[5][1] = 46.18;
+    cands[5][0] = 46.12;
+    let err_three = run(&cands, &refs, 30.0).expect_err("3 near-tie mismatches must fail");
+    assert!(err_three.contains("exceed cap"), "unexpected error: {err_three}");
+}
+
 #[test]
 #[ignore = "requires an M5 Metal device and local Inkling-2-Mini GGUF"]
 fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
@@ -858,68 +1086,57 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
             l3_dec_rows_b.push(eng4.span_logits(1).to_vec());
         }
 
-        let mut paged_match = 0usize;
-        let mut paged_kl_sum = 0.0f64;
-        let mut paged_kl_worst = 0.0f64;
         for (step, row_a) in l3_dec_rows_a.iter().enumerate() {
             let row_a_bits: Vec<u32> = row_a.iter().map(|x| x.to_bits()).collect();
             let cold_a_bits: Vec<u32> = cold_kv4_dec_rows[step].iter().map(|x| x.to_bits()).collect();
             assert_same_logits(&row_a_bits, &cold_a_bits);
-            let (ac, ar, kl) = kl_and_argmax(row_a, &fp16_dec_rows[step], softcap);
-            if ac == ar {
-                paged_match += 1;
-            } else {
-                let mut ref_idx: Vec<(usize, f32)> = fp16_dec_rows[step].iter().copied().enumerate().collect();
-                ref_idx.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-                eprintln!(
-                    "[kv4-m5-gate]   lane_a step={step} mismatch: kv4_top1={ac} (logit={:.5}) vs fp16_top1={ar} (logit={:.5}), fp16_top2={} (logit={:.5}, fp16_gap={:.5}), KL={kl:.6}",
-                    row_a[ac],
-                    fp16_dec_rows[step][ar],
-                    ref_idx[1].0,
-                    ref_idx[1].1,
-                    ref_idx[0].1 - ref_idx[1].1,
-                );
-            }
-            paged_kl_sum += kl;
-            paged_kl_worst = paged_kl_worst.max(kl);
         }
         for (step, row_b) in l3_dec_rows_b.iter().enumerate() {
             let row_b_bits: Vec<u32> = row_b.iter().map(|x| x.to_bits()).collect();
             let cold_b_bits: Vec<u32> = cold_kv4_dec_rows[dec_steps + step].iter().map(|x| x.to_bits()).collect();
             assert_same_logits(&row_b_bits, &cold_b_bits);
-            let (ac, ar, kl) = kl_and_argmax(row_b, &fp16_dec_rows[dec_steps + step], softcap);
-            if ac == ar {
-                paged_match += 1;
-            } else {
-                let ref_row = &fp16_dec_rows[dec_steps + step];
-                let mut ref_idx: Vec<(usize, f32)> = ref_row.iter().copied().enumerate().collect();
-                ref_idx.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-                eprintln!(
-                    "[kv4-m5-gate]   lane_b step={step} mismatch: kv4_top1={ac} (logit={:.5}) vs fp16_top1={ar} (logit={:.5}), fp16_top2={} (logit={:.5}, fp16_gap={:.5}), KL={kl:.6}",
-                    row_b[ac],
-                    ref_row[ar],
-                    ref_idx[1].0,
-                    ref_idx[1].1,
-                    ref_idx[0].1 - ref_idx[1].1,
-                );
-            }
-            paged_kl_sum += kl;
-            paged_kl_worst = paged_kl_worst.max(kl);
         }
-        let total_paged = 2 * dec_steps;
-        let paged_kl_mean = paged_kl_sum / (total_paged as f64);
+        let step_iter = l3_dec_rows_a
+            .iter()
+            .enumerate()
+            .map(|(s, r)| ("lane_a", s, r.as_slice(), fp16_dec_rows[s].as_slice()))
+            .chain(
+                l3_dec_rows_b
+                    .iter()
+                    .enumerate()
+                    .map(|(s, r)| ("lane_b", s, r.as_slice(), fp16_dec_rows[dec_steps + s].as_slice())),
+            );
+        // Under M5 tensor-core prefill, each allowed top-1 mismatch (at most 2, observed on step=2 for
+        // lane_a and lane_b) must be a genuine 2-way runner-up swap (`kv4_top1 == fp16_top2` and
+        // `fp16_top1 == kv4_top2`) with small FP16 reference margin (`raw_gap <= 0.35`, `softcap_gap <= 0.06`).
+        let PagedDecodeSummary { matched: paged_match, total: total_paged, kl_mean: paged_kl_mean, kl_worst: paged_kl_worst, near_ties } =
+            check_kv4_paged_decode_parity(step_iter, softcap).unwrap_or_else(|e| panic!("KV4 Layer3 paged decode parity failed: {e}"));
+        for d in &near_ties {
+            eprintln!(
+                "[kv4-m5-gate]   {} step={} near-tie swap: kv4_top1={} (raw={:.5}, kv4_top2={}, kv4_gap={:.5}) <-> fp16_top1={} (raw={:.5}) / fp16_top2={} (raw={:.5}, fp16_raw_gap={:.5}, fp16_softcap_gap={:.5}), KL={:.6}",
+                d.lane,
+                d.step,
+                d.cand_top1,
+                d.cand_top1_raw,
+                d.cand_top2,
+                d.cand_raw_gap,
+                d.ref_top1,
+                d.ref_top1_raw,
+                d.ref_top2,
+                d.ref_top2_raw,
+                d.ref_raw_gap,
+                d.ref_softcap_gap,
+                d.kl,
+            );
+        }
         eprintln!(
             "[kv4-m5-gate] SSD-restored + warm RAM KV4 vs cold KV4: {total_paged}/{total_paged} (100.0%) EXACT bit-for-bit logit equality (0 ULP diff, KL == 0.0)"
         );
         eprintln!(
-            "[kv4-m5-gate] Layer3 ServeBlockCache+SpillStore 2-lane decode vs FP16: argmax {paged_match}/{total_paged} ({:.1}%), mean KL {paged_kl_mean:.6}, worst KL {paged_kl_worst:.6}, cs_f32_bytes={retained_cs_bytes}",
+            "[kv4-m5-gate] Layer3 ServeBlockCache+SpillStore 2-lane decode vs FP16: argmax {paged_match}/{total_paged} ({:.1}%, near_tie_swaps={}), mean KL {paged_kl_mean:.6}, worst KL {paged_kl_worst:.6}, cs_f32_bytes={retained_cs_bytes}",
             100.0 * (paged_match as f64) / (total_paged as f64),
+            near_ties.len(),
         );
-        // Under M5 tensor-core prefill, step=2 hits near-tie top-1/top-2 gaps (0.13 and 0.30 logit
-        // gap, KL 0.024 and 0.031), giving 14/16 argmax with mean KL 0.0216 < 0.03 and worst KL 0.0522 < 0.08.
-        assert!(paged_match >= 14, "KV4 Layer3 paged argmax match too low: {paged_match}/{total_paged}");
-        assert!(paged_kl_mean < 0.03, "KV4 Layer3 paged mean KL too high: {paged_kl_mean}");
-        assert!(paged_kl_worst < 0.08, "KV4 Layer3 paged worst KL too high: {paged_kl_worst}");
 
         // ---- 4. Three targeted sabotage negative controls (all run with `dry_state = true` against clean state):
         //      4a. Swap hi/lo nibbles `b.rotate_left(4)` across `lane_sab`'s blocks while keeping every `fp16` RMS scale `sc` intact!
