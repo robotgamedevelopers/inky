@@ -474,8 +474,8 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
 	var errCount atomic.Int64
 	var retry429Count atomic.Int64
 
-	var ttftMu sync.Mutex
-	var ttftsMs []float64
+	var latencyMu sync.Mutex
+	var ttftsMs, turnDurationsMs []float64
 
 	var deadline time.Time
 	if cfg.Duration > 0 {
@@ -502,7 +502,9 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
 				replayCardID := fmt.Sprintf("%s-r%d-c%d", template.ID, lanes, idx)
 				cardOK := true
 				for _, turn := range template.Turns {
+					turnStart := clk.Now()
 					toks, ttftMs, retries, err := executeTurnWithOptions(ctx, client, clk, baseURL, cfg.APIKey, replayCardID, turn, maxRetries, cfg.ForceStream)
+					turnElapsed := clk.Now().Sub(turnStart)
 					retry429Count.Add(int64(retries))
 					if !useRealTimers {
 						nowNs := clk.Now().UnixNano()
@@ -517,11 +519,12 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
 						break
 					}
 					totalTokens.Add(int64(toks))
+					latencyMu.Lock()
+					turnDurationsMs = append(turnDurationsMs, float64(turnElapsed)/float64(time.Millisecond))
 					if ttftMs >= 0 {
-						ttftMu.Lock()
 						ttftsMs = append(ttftsMs, ttftMs)
-						ttftMu.Unlock()
 					}
+					latencyMu.Unlock()
 				}
 				if cardOK {
 					completedCards.Add(1)
@@ -531,20 +534,28 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
 	}
 
 	wg.Wait()
+	// End the turn-throughput window before collecting the final health sample.
+	workSeconds := clk.Now().Sub(start).Seconds()
 	cancelHealth()
 	healthWG.Wait()
 	// Capture final post-rung memory snapshot if not yet sampled.
 	pollTelemetryOnce(ctx, client, baseURL, cfg.APIKey, cfg.ServerPID, rssSampler, headroomSampler, &memory)
 
+	// Retain the historical full-rung denominator for card and token rates.
 	wall := clk.Now().Sub(start).Seconds()
 	if wall <= 0 {
 		wall = 1e-9
 	}
 
 	sort.Float64s(ttftsMs)
+	sort.Float64s(turnDurationsMs)
 	totTok := float64(totalTokens.Load())
 	doneCards := int(completedCards.Load())
 	totalTokS := totTok / wall
+	var turnsPerHour float64
+	if workSeconds > 0 {
+		turnsPerHour = float64(len(turnDurationsMs)) / workSeconds * 3600
+	}
 	perLaneTokS := totalTokS / float64(lanes)
 
 	obsPeak, budPeak, rssPeak, rssCount, minHeadroom, hostMem, headroomCount := memory.peaks()
@@ -564,6 +575,11 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
 		HeadroomSamples:         headroomCount,
 		CardsCompleted:          doneCards,
 		CardsPerHour:            float64(doneCards) / wall * 3600.0,
+		ElapsedSeconds:          workSeconds,
+		TurnsCompleted:          len(turnDurationsMs),
+		TurnsPerHour:            turnsPerHour,
+		TurnP50Ms:               percentileMs(turnDurationsMs, 0.50),
+		TurnSamples:             len(turnDurationsMs),
 		Errors:                  int(errCount.Load()),
 		Retries429:              int(retry429Count.Load()),
 	}
