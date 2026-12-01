@@ -735,6 +735,9 @@ inky's definition of done, and the work that serves nova-sprint's width plan (ma
 | feature | done |
 |---|:---:|
 | Definition of done: the best local model we can run on the MacBook Pro for nova-sprint, measured by the schema benchmark; frozen to maintenance when gains flatten | ❌ |
+| Gate serving changes on referee-passing sprint cards per wall hour and paired pass rate | ❌ |
+| Measure how much of a returning tool turn can be reused and where reuse is lost | ❌ |
+| Reduce repeated prompt processing across independent cards at production width | ❌ |
 | Chunked-prefill admission tuned while other lanes decode, with no new kernels first | ❌ |
 | Shared prefix KV for lanes working the same card | ❌ |
 | Memory per lane, measured at nova-sprint's real contexts and cut where lanes are memory-bound | ❌ |
