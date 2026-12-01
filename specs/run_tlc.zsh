@@ -416,6 +416,8 @@ check CardStartLease CardStartLease
 check CardStartLeaseHardPin CardStartLease NoFalseExhaustion
 check CardStartLeaseIgnoreLease CardStartLease LeasedProtectedWhenUnleasedSuffices
 check CardStartLeaseKeepOldTurns CardStartLease PriorTurnImmediatelyUnleased
+check CardStartLeaseAdmitStrips CardStartLease NoSavePreservesPriorTurnLease
+check CardStartLeaseLeaseEvery CardStartLease EveryOnlyNeverLeased
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then

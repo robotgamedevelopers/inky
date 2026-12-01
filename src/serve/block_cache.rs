@@ -263,7 +263,6 @@ pub struct LaneBlockState {
     pub(crate) approx_path: bool,
     /// This lane's conversation twin namespace ([`approx_twin`]); 0 keeps it out of approximate reuse.
     pub owner: u64,
-    pub(crate) admit_owner_turn: u64,
     pub(crate) save_owner_turn: u64,
     /// The lane's last completed decode block boundary and its `cs` there: saved as one approximate start
     /// when the turn ends ([`ServeBlockCache::release_lane`]), so the next turn resumes past this reply.
@@ -1552,22 +1551,8 @@ impl ServeBlockCache {
         }
     }
 
-    fn ensure_admit_owner_turn(&mut self, state: &mut LaneBlockState) -> u64 {
-        if state.owner == 0 {
-            state.admit_owner_turn = 0;
-            0
-        } else {
-            if state.admit_owner_turn == 0 {
-                let turn = self.alloc_owner_turn();
-                state.admit_owner_turn = turn;
-                self.record_owner_turn(state.owner, turn);
-            }
-            state.admit_owner_turn
-        }
-    }
-
     fn ensure_save_owner_turn(&mut self, state: &mut LaneBlockState) -> u64 {
-        if state.owner == 0 {
+        if self.card_lease.is_zero() || state.owner == 0 {
             state.save_owner_turn = 0;
             0
         } else {
@@ -1582,16 +1567,18 @@ impl ServeBlockCache {
 
     fn is_start_leased_at(&self, st: &RetainedStart, now_ms: u64, lease_ms: u64) -> bool {
         lease_ms > 0
+            && (st.reasons & PROMPT) != 0
             && st.last_owner != 0
             && st.owner_turn != 0
             && self.latest_owner_turn.get(&st.last_owner) == Some(&st.owner_turn)
             && now_ms < st.last_used_ms.saturating_add(lease_ms)
     }
 
-    /// INVARIANT (NoFalseExhaustion / LeasedProtectedWhenUnleasedSuffices / PriorTurnImmediatelyUnleased,
-    /// specs/CardStartLease.tla): returns the set of resident `SealedId`s belonging to each card's latest
-    /// `owner_turn` whose soft lease (`card_lease`) has not yet expired. Returns an empty `HashSet` in `O(1)`
-    /// when `card_lease` is zero (default off). Never consulted by `reclaimable_slots`.
+    /// INVARIANT (NoFalseExhaustion / LeasedProtectedWhenUnleasedSuffices / EveryOnlyNeverLeased /
+    /// NoSavePreservesPriorTurnLease / PriorTurnImmediatelyUnleased, specs/CardStartLease.tla): returns
+    /// the set of resident `PROMPT` / turn-end `SealedId`s belonging to each card's latest saved turn
+    /// whose soft lease (`card_lease`) has not yet expired. Returns an empty `HashSet` in `O(1)` when
+    /// `card_lease` is zero (default off). Never consulted by `reclaimable_slots`.
     fn leased_starts(&self) -> HashSet<SealedId> {
         let lease_ms = self.card_lease.as_millis().min(u64::MAX as u128) as u64;
         if lease_ms == 0 || self.starts.is_empty() {
@@ -1605,21 +1592,19 @@ impl ServeBlockCache {
             .collect()
     }
 
-    fn note_bound_start_owner(&mut self, sid: SealedId, state: &mut LaneBlockState) {
-        if state.owner == 0 {
+    fn note_bound_start_owner(&mut self, sid: SealedId, state: &LaneBlockState) {
+        if self.card_lease.is_zero() || state.owner == 0 {
             return;
         }
-        let turn = self.ensure_admit_owner_turn(state);
-        let now_ms = self.now_ms();
-        let lease_ms = self.card_lease.as_millis().min(u64::MAX as u128) as u64;
-        let can_claim = match self.starts.get(&sid) {
-            Some(st) => st.last_owner == state.owner || !self.is_start_leased_at(st, now_ms, lease_ms),
-            None => false,
-        };
-        if can_claim {
+        let refresh = self.starts.get(&sid).is_some_and(|st| {
+            st.last_owner == state.owner
+                && (st.reasons & PROMPT) != 0
+                && st.owner_turn != 0
+                && self.latest_owner_turn.get(&state.owner) == Some(&st.owner_turn)
+        });
+        if refresh {
+            let now_ms = self.now_ms();
             if let Some(st) = self.starts.get_mut(&sid) {
-                st.last_owner = state.owner;
-                st.owner_turn = turn;
                 st.last_used_ms = now_ms;
             }
         }
@@ -2585,9 +2570,7 @@ impl ServeBlockCache {
         state.written = 0;
         state.stitched_approx = false;
         state.approx_path = false;
-        state.admit_owner_turn = 0;
         state.save_owner_turn = 0;
-        let _ = self.ensure_admit_owner_turn(state);
         if toks.len() <= 1 {
             return None;
         }
@@ -3225,9 +3208,7 @@ impl ServeBlockCache {
         state.stitched_approx = false;
         state.approx_path = false;
         state.bound_lane = Some(lane);
-        state.admit_owner_turn = 0;
         state.save_owner_turn = 0;
-        let _ = self.ensure_admit_owner_turn(state);
         if toks.len() <= 1 {
             return AdmitBindOutcome::Immediate(None);
         }
@@ -4199,9 +4180,12 @@ impl ServeBlockCache {
                 let tip = *state.sealed.last().unwrap();
                 self.tick += 1;
                 let now = self.tick;
-                let save_turn = self.ensure_save_owner_turn(state);
-                let now_ms = if save_turn != 0 { self.now_ms() } else { 0 };
                 let lease_ms = self.card_lease.as_millis().min(u64::MAX as u128) as u64;
+                let (save_turn, now_ms) = if lease_ms > 0 && state.owner != 0 && (reasons & PROMPT) != 0 {
+                    (self.ensure_save_owner_turn(state), self.now_ms())
+                } else {
+                    (0, 0)
+                };
                 let can_claim_existing = save_turn != 0
                     && self
                         .starts
@@ -4392,13 +4376,21 @@ impl ServeBlockCache {
         let tip = state.sealed[end / BLOCK - 1];
         self.tick += 1;
         let now = self.tick;
-        let save_turn = self.ensure_save_owner_turn(state);
-        let now_ms = self.now_ms();
-        if let Some(existing) = self.starts.get_mut(&tip) {
-            existing.last_used_tick = now;
-            existing.last_owner = state.owner;
-            existing.owner_turn = save_turn;
-            existing.last_used_ms = now_ms;
+        if self.starts.contains_key(&tip) {
+            let (save_turn, now_ms) = if !self.card_lease.is_zero() && state.owner != 0 {
+                (self.ensure_save_owner_turn(state), self.now_ms())
+            } else {
+                (0, 0)
+            };
+            if let Some(existing) = self.starts.get_mut(&tip) {
+                existing.reasons |= PROMPT;
+                existing.last_used_tick = now;
+                if save_turn != 0 {
+                    existing.last_owner = state.owner;
+                    existing.owner_turn = save_turn;
+                    existing.last_used_ms = now_ms;
+                }
+            }
             return;
         }
         let mut entries = Vec::with_capacity(end / BLOCK + WINDOW / BLOCK);
@@ -4420,6 +4412,11 @@ impl ServeBlockCache {
             self.inc_start_slot_ref(kind, e.slot());
         }
         self.tree.retain_start(tip).expect("retain turn-end start in EntryTree");
+        let (save_turn, now_ms) = if !self.card_lease.is_zero() && state.owner != 0 {
+            (self.ensure_save_owner_turn(state), self.now_ms())
+        } else {
+            (0, 0)
+        };
         let st = RetainedStart {
             namespace: approx_namespace(state.namespace, state.owner),
             approx: true,
@@ -4430,7 +4427,7 @@ impl ServeBlockCache {
             entries,
             toks: Vec::new(),
             last_used_tick: now,
-            last_owner: state.owner,
+            last_owner: if save_turn != 0 { state.owner } else { 0 },
             owner_turn: save_turn,
             last_used_ms: now_ms,
         };
@@ -5342,7 +5339,6 @@ impl ServeBlockCache {
         state.stitched_approx = false;
         state.approx_path = false;
         state.owner = 0;
-        state.admit_owner_turn = 0;
         state.save_owner_turn = 0;
         self.stats.lanes_released += 1;
     }
@@ -9342,6 +9338,251 @@ mod tests {
             cache.shutdown(&mut pools);
             assert_zero_pool_leaks(&pools);
         }
+    }
+
+    #[test]
+    fn card_lease_survives_same_owner_short_missed_and_unsaved_admissions() {
+        let mut pools = BlockPools::with_capacities(7, 7, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_approx_retain(true);
+        cache.set_card_lease(Duration::from_secs(30));
+        cache.set_test_clock_ms(1_000);
+
+        let owner_a = approx_twin("lease-salt", 1, Some("card-a"));
+        let owner_b = approx_twin("lease-salt", 1, Some("card-b"));
+        let owner_c = approx_twin("lease-salt", 1, Some("card-c"));
+        let twin_a = approx_namespace(1, owner_a);
+
+        // Card A Turn 1 at t = 1_000 ms saves PROMPT@64 and turn_end@128 (2 Full + 2 Window slots, ticks 1 & 2).
+        let prompt_a: Vec<u32> = (0..64u32).map(|i| 10_000 + i).collect();
+        let mut tbl_a = BlockTable::new(8).unwrap();
+        let mut st_a = LaneBlockState { namespace: 1, owner: owner_a, ..Default::default() };
+        let _ = cache.match_and_bind(&mut pools, &mut tbl_a, &mut st_a, &prompt_a);
+        st_a.stitched_approx = true;
+        cache.enter_approx_path(&pools, &tbl_a, &mut st_a, &prompt_a);
+        cache.ensure_span_blocks(&mut pools, &mut tbl_a, 0, 64).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_a, &mut st_a, &prompt_a, 0, 64, || fake_cs(0xA1));
+
+        let mut hist_a = prompt_a.clone();
+        hist_a.push(11_000);
+        for pos in 64usize..128 {
+            cache.ensure_span_blocks(&mut pools, &mut tbl_a, pos, 1).unwrap();
+            cache.finish_decode_span(&mut pools, &mut tbl_a, &mut st_a, pos);
+            cache.seal_decode_block(&mut pools, &tbl_a, &mut st_a, &hist_a, pos, || fake_cs(0xA2));
+            hist_a.push(11_001 + (pos - 64) as u32);
+        }
+        cache.release_lane(&mut pools, &mut tbl_a, &mut st_a);
+
+        // Card B saves Turn 1 (pb1@128, tick 3) then Turn 2 (pb2@128, tick 4), leaving pb1@128 prior-turn unleased
+        // with a newer LRU tick (3 > 1, 2) and 1 free slot remaining in the (7, 7) pools.
+        cache.advance_test_clock_ms(1_000);
+        let pb1: Vec<u32> = (0..128u32).map(|i| 20_000 + i).collect();
+        let mut tbl_b = BlockTable::new(8).unwrap();
+        let mut st_b1 = LaneBlockState { namespace: 1, owner: owner_b, ..Default::default() };
+        let _ = cache.match_and_bind(&mut pools, &mut tbl_b, &mut st_b1, &pb1);
+        cache.ensure_span_blocks(&mut pools, &mut tbl_b, 0, 128).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_b, &mut st_b1, &pb1, 0, 128, || fake_cs(0xB1));
+        cache.release_lane(&mut pools, &mut tbl_b, &mut st_b1);
+
+        cache.advance_test_clock_ms(1_000);
+        let pb2: Vec<u32> = (0..128u32).map(|i| 30_000 + i).collect();
+        let mut st_b2 = LaneBlockState { namespace: 1, owner: owner_b, ..Default::default() };
+        let _ = cache.match_and_bind(&mut pools, &mut tbl_b, &mut st_b2, &pb2);
+        cache.ensure_span_blocks(&mut pools, &mut tbl_b, 0, 128).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_b, &mut st_b2, &pb2, 0, 128, || fake_cs(0xB2));
+        cache.release_lane(&mut pools, &mut tbl_b, &mut st_b2);
+
+        // Same-owner (Card A) non-saving turns while TTL remains:
+        // (a) <= 1-token short requests via both begin_admit_bind_in_namespace and match_and_bind
+        cache.advance_test_clock_ms(1_000);
+        let mut tbl_short = BlockTable::new(8).unwrap();
+        let mut st_short = LaneBlockState { namespace: 1, owner: owner_a, ..Default::default() };
+        assert!(matches!(
+            cache.begin_admit_bind_in_namespace(&mut pools, 0, &mut tbl_short, &mut st_short, 1, &[777]),
+            AdmitBindOutcome::Immediate(None)
+        ));
+        cache.release_lane(&mut pools, &mut tbl_short, &mut st_short);
+        st_short.owner = owner_a;
+        assert!(cache.match_and_bind_in_namespace(&mut pools, &mut tbl_short, &mut st_short, 1, &[888]).is_none());
+        cache.release_lane(&mut pools, &mut tbl_short, &mut st_short);
+
+        // (b) Non-matching 20-token request (< 64 tokens, prefills unsealed block and releases without saving)
+        let miss_toks: Vec<u32> = (0..20u32).map(|i| 80_000 + i).collect();
+        let mut tbl_miss = BlockTable::new(8).unwrap();
+        let mut st_miss = LaneBlockState { namespace: 1, owner: owner_a, ..Default::default() };
+        assert!(cache.match_and_bind_in_namespace(&mut pools, &mut tbl_miss, &mut st_miss, 1, &miss_toks).is_none());
+        cache.ensure_span_blocks(&mut pools, &mut tbl_miss, 0, 20).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_miss, &mut st_miss, &miss_toks, 0, 20, || fake_cs(0xEE));
+        cache.release_lane(&mut pools, &mut tbl_miss, &mut st_miss);
+
+        // (c) Cancelled return at t = 20_000 ms that binds Card A's turn_end@128 and releases without saving:
+        //     refreshes turn_end@128's TTL to 20_000 ms without advancing latest_owner_turn or stripping PROMPT@64!
+        cache.set_test_clock_ms(20_000);
+        let mut hit_cancel = hist_a[..128].to_vec();
+        hit_cancel.extend_from_slice(&[90_001, 90_002]);
+        let mut tbl_hit = BlockTable::new(8).unwrap();
+        let mut st_hit = LaneBlockState { namespace: 1, owner: owner_a, ..Default::default() };
+        assert!(matches!(
+            cache.begin_admit_bind_in_namespace(&mut pools, 0, &mut tbl_hit, &mut st_hit, 1, &hit_cancel),
+            AdmitBindOutcome::Immediate(Some((128, _)))
+        ));
+        cache.release_lane(&mut pools, &mut tbl_hit, &mut st_hit);
+
+        // At t = 22_000 ms (< 31_000 ms), Card C demands 3 blocks (1 free + 2 reclaimed slots).
+        // Card A's Turn 1 starts (PROMPT@64 and turn_end@128) MUST remain leased and survive over unleased pb1@128!
+        cache.set_test_clock_ms(22_000);
+        let mut tbl_c = BlockTable::new(8).unwrap();
+        let mut st_c = LaneBlockState { namespace: 1, owner: owner_c, ..Default::default() };
+        let pc: Vec<u32> = (0..192u32).map(|i| 95_000 + i).collect();
+        let _ = cache.match_and_bind_in_namespace(&mut pools, &mut tbl_c, &mut st_c, 1, &pc);
+        cache.ensure_span_blocks(&mut pools, &mut tbl_c, 0, 192).unwrap();
+        cache.release_lane(&mut pools, &mut tbl_c, &mut st_c);
+
+        let mut a_positions: Vec<usize> =
+            cache.starts.values().filter(|st| st.namespace == twin_a).map(|st| st.pos).collect();
+        a_positions.sort_unstable();
+        assert_eq!(
+            a_positions,
+            vec![64, 128],
+            "Card A Turn 1 PROMPT@64 and turn_end@128 must stay leased across short, missed, and cancelled returns"
+        );
+
+        // At t = 35_000 ms (>= 1_000 + 30_000, < 20_000 + 30_000), PROMPT@64 expired while bound turn_end@128 stays leased.
+        cache.set_test_clock_ms(35_000);
+        let leased_at_35s = cache.leased_starts();
+        let sid_64 = *cache.starts.iter().find(|(_, st)| st.namespace == twin_a && st.pos == 64).unwrap().0;
+        let sid_128 = *cache.starts.iter().find(|(_, st)| st.namespace == twin_a && st.pos == 128).unwrap().0;
+        assert!(!leased_at_35s.contains(&sid_64), "PROMPT@64 expires 30 s after its 1_000 ms save");
+        assert!(leased_at_35s.contains(&sid_128), "turn_end@128 TTL was extended to 50_000 ms on the 20_000 ms bind");
+
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn card_lease_excludes_every_only_checkpoints_and_keeps_zero_lease_noop() {
+        // 2. Exact lane with owner != 0 on a 2200-token prompt + decode to 2240:
+        //    saves EVERY-only@2048 (tick 1), PROMPT@2176 (tick 2), and turn_end@2240 (tick 3).
+        //    Under competing eviction while TTL remains, EVERY-only@2048 is Tier-0 unleased (evicted even before a
+        //    newer-tick unleased start at tick 4!), while PROMPT@2176 and turn_end@2240 stay Tier-1 leased and survive!
+        {
+            let mut pools = BlockPools::with_capacities(64, 24, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            cache.set_approx_retain(true);
+            cache.set_card_lease(Duration::from_secs(30));
+            cache.set_test_clock_ms(1_000);
+
+            let owner_a = approx_twin("lease-salt", 1, Some("card-every"));
+            let owner_b = approx_twin("lease-salt", 1, Some("card-rival"));
+            let twin_a = approx_namespace(1, owner_a);
+
+            let prompt_a: Vec<u32> = (0..2200u32).map(|i| 10_000 + i).collect();
+            let mut tbl_a = BlockTable::new(64).unwrap();
+            let mut st_a = LaneBlockState { namespace: 1, owner: owner_a, ..Default::default() };
+            let _ = cache.match_and_bind(&mut pools, &mut tbl_a, &mut st_a, &prompt_a);
+            for b in 0..(2176 / BLOCK) {
+                cache.ensure_span_blocks(&mut pools, &mut tbl_a, b * BLOCK, BLOCK).unwrap();
+                cache.finish_prefill_span(&mut pools, &mut tbl_a, &mut st_a, &prompt_a, b * BLOCK, BLOCK, || {
+                    fake_cs((b & 0xff) as u8)
+                });
+            }
+            cache.ensure_span_blocks(&mut pools, &mut tbl_a, 2176, 2200 - 2176).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl_a, &mut st_a, &prompt_a, 2176, 2200 - 2176, || fake_cs(0xEE));
+
+            let mut hist_a = prompt_a.clone();
+            hist_a.push(30_000);
+            for pos in 2200usize..2240 {
+                cache.ensure_span_blocks(&mut pools, &mut tbl_a, pos, 1).unwrap();
+                cache.finish_decode_span(&mut pools, &mut tbl_a, &mut st_a, pos);
+                cache.seal_decode_block(&mut pools, &tbl_a, &mut st_a, &hist_a, pos, || fake_cs(0xFF));
+                hist_a.push(30_001 + (pos - 2200) as u32);
+            }
+            cache.release_lane(&mut pools, &mut tbl_a, &mut st_a);
+
+            let mut saved_pos: Vec<usize> = cache.starts.values().map(|st| st.pos).collect();
+            saved_pos.sort_unstable();
+            assert_eq!(saved_pos, vec![2048, 2176, 2240]);
+
+            // Add a newer-tick unleased start (128 tokens = 2 Window slots, tick 4 > EVERY@2048's tick 1).
+            cache.advance_test_clock_ms(1_000);
+            let unleased_toks: Vec<u32> = (0..128u32).map(|i| 50_000 + i).collect();
+            let mut tbl_u = BlockTable::new(8).unwrap();
+            let mut st_u = LaneBlockState { namespace: 1, owner: 0, ..Default::default() };
+            let _ = cache.match_and_bind(&mut pools, &mut tbl_u, &mut st_u, &unleased_toks);
+            cache.ensure_span_blocks(&mut pools, &mut tbl_u, 0, 128).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl_u, &mut st_u, &unleased_toks, 0, 128, || fake_cs(0xCC));
+            cache.release_lane(&mut pools, &mut tbl_u, &mut st_u);
+
+            // At t = 5_000 ms (< 31_000 ms), Card B demands free_win + 2 Window slots (reclaiming 2 Window slots).
+            // EVERY@2048 (tick 1, Tier-0 unleased) must be evicted BEFORE newer unleased_toks@128 (tick 4)!
+            cache.advance_test_clock_ms(3_000);
+            let free_win = ServeBlockCache::free_usable_slots(&pools.window);
+            assert!(free_win + 2 <= WINDOW / BLOCK);
+            let mut tbl_b1 = BlockTable::new(32).unwrap();
+            let mut st_b1 = LaneBlockState { namespace: 1, owner: owner_b, ..Default::default() };
+            let pb1: Vec<u32> = (0..((free_win + 2) * BLOCK) as u32).map(|i| 60_000 + i).collect();
+            let _ = cache.match_and_bind(&mut pools, &mut tbl_b1, &mut st_b1, &pb1);
+            cache.ensure_span_blocks(&mut pools, &mut tbl_b1, 0, (free_win + 2) * BLOCK).unwrap();
+
+            assert!(
+                !cache.starts.values().any(|st| st.pos == 2048),
+                "EVERY-only checkpoint at 2048 must be Tier-0 unleased and evicted first"
+            );
+            assert!(cache.starts.values().any(|st| st.pos == 128), "newer unleased start survives first eviction");
+            assert!(cache.starts.values().any(|st| st.namespace == 1 && st.pos == 2176), "PROMPT@2176 survives");
+            assert!(cache.starts.values().any(|st| st.namespace == twin_a && st.pos == 2240), "turn_end@2240 survives");
+
+            // Demand 2 more Window slots: remaining Tier-0 unleased@128 is evicted while PROMPT@2176 & turn_end@2240 survive!
+            let mut tbl_b2 = BlockTable::new(16).unwrap();
+            cache.ensure_span_blocks(&mut pools, &mut tbl_b2, 0, 2 * BLOCK).unwrap();
+            assert!(!cache.starts.values().any(|st| st.pos == 128), "Tier-0 unleased@128 evicted next");
+            assert!(cache.starts.values().any(|st| st.namespace == 1 && st.pos == 2176), "leased PROMPT@2176 survives");
+            assert!(
+                cache.starts.values().any(|st| st.namespace == twin_a && st.pos == 2240),
+                "leased turn_end@2240 survives"
+            );
+
+            tbl_b2.clear_entries(&mut pools).unwrap();
+            cache.release_lane(&mut pools, &mut tbl_b1, &mut st_b1);
+            cache.shutdown(&mut pools);
+            assert_zero_pool_leaks(&pools);
+        }
+
+        // 1. With card_lease == Duration::ZERO (default off), owned saves and binds do zero turn/clock bookkeeping.
+        {
+            let mut pools = BlockPools::with_capacities(8, 8, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            cache.set_approx_retain(true);
+            cache.set_test_clock_ms(5_000);
+            let owner = approx_twin("lease-salt", 1, Some("card-zero"));
+
+            let prompt: Vec<u32> = (0..64u32).map(|i| 1_000 + i).collect();
+            let mut tbl = BlockTable::new(8).unwrap();
+            let mut st = LaneBlockState { namespace: 1, owner, ..Default::default() };
+            let _ = cache.match_and_bind(&mut pools, &mut tbl, &mut st, &prompt);
+            st.stitched_approx = true;
+            cache.enter_approx_path(&pools, &tbl, &mut st, &prompt);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, 0, 64, || fake_cs(0x01));
+            let mut hist = prompt.clone();
+            hist.push(2_000);
+            for pos in 64usize..128 {
+                cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+                cache.finish_decode_span(&mut pools, &mut tbl, &mut st, pos);
+                cache.seal_decode_block(&mut pools, &tbl, &mut st, &hist, pos, || fake_cs(0x02));
+                hist.push(2_001 + (pos - 64) as u32);
+            }
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+            assert_eq!(cache.next_owner_turn, 0, "disabled card lease must not advance next_owner_turn");
+            assert!(cache.latest_owner_turn.is_empty(), "disabled card lease must not populate latest_owner_turn");
+            assert!(
+                cache.starts.values().all(|s| s.last_owner == 0 && s.owner_turn == 0 && s.last_used_ms == 0),
+                "disabled card lease must leave per-start lease fields zeroed"
+            );
+            cache.shutdown(&mut pools);
+            assert_zero_pool_leaks(&pools);
+        }
+
     }
 }
 
