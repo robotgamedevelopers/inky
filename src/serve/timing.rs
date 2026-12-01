@@ -105,6 +105,29 @@ pub(super) struct Counters {
     pub(super) output: usize,
     pub(super) admit_deferrals: u64,
     pub(super) step_deferrals: u64,
+    // Cumulative since start, never reset by `summarize`: the operator metrics derive rates from their deltas.
+    totals: Totals,
+    lane_us_total: f64,
+}
+
+/// Which step computed a prompt row: a prefill span, or a single-row step inside a decode batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RowPhase {
+    PrefillStep,
+    DecodeStep,
+}
+
+/// Cumulative work since start, for the operator metrics (`summarize` never resets it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Totals {
+    pub(super) prompt_rows_prefill_step: u64,
+    pub(super) prompt_rows_decode_step: u64,
+    /// Tokens sent to a live request.
+    pub(super) output_enqueued: u64,
+    /// Tokens sampled for a request whose client was gone: the send failed.
+    pub(super) output_failed: u64,
+    /// Occupied lane-microseconds.
+    pub(super) lane_us: u64,
 }
 
 impl Counters {
@@ -120,11 +143,20 @@ impl Counters {
             output: 0,
             admit_deferrals: 0,
             step_deferrals: 0,
+            totals: Totals::default(),
+            lane_us_total: 0.0,
         }
     }
 
+    /// Charge occupied lanes up to `now`. Never rewinds: an event stamped before the last one charges nothing
+    /// and leaves `last_change` where it is, so no interval is charged twice.
     fn accrue(&mut self, now: Instant) {
-        self.lane_seconds += now.saturating_duration_since(self.last_change).as_secs_f64() * self.busy as f64;
+        if now <= self.last_change {
+            return;
+        }
+        let held = now - self.last_change;
+        self.lane_seconds += held.as_secs_f64() * self.busy as f64;
+        self.lane_us_total += held.as_secs_f64() * 1e6 * self.busy as f64;
         self.last_change = now;
     }
 
@@ -140,6 +172,30 @@ impl Counters {
             generation: Phase::default(),
             reuse: ReuseSnapshot::default(),
         }
+    }
+
+    /// Prompt rows computed on the GPU by a successful step of `phase`.
+    pub(super) fn add_input(&mut self, rows: usize, phase: RowPhase) {
+        self.input += rows;
+        match phase {
+            RowPhase::PrefillStep => self.totals.prompt_rows_prefill_step += rows as u64,
+            RowPhase::DecodeStep => self.totals.prompt_rows_decode_step += rows as u64,
+        }
+    }
+
+    /// Output tokens sampled: `enqueued` reached their request, `failed` found the client gone. The summary
+    /// log'"'"'s `output_tok_s` and `/health`'"'"'s `output_tokens` keep counting both, as before.
+    pub(super) fn add_output(&mut self, enqueued: usize, failed: usize) {
+        self.output += enqueued + failed;
+        self.totals.output_enqueued += enqueued as u64;
+        self.totals.output_failed += failed as u64;
+    }
+
+    /// Cumulative totals as of `now`, read-only: an observation never moves the accrual clock, so one stamped
+    /// before the latest event reports what was charged by then and charges nothing twice.
+    pub(super) fn totals(&self, now: Instant) -> Totals {
+        let pending = now.saturating_duration_since(self.last_change).as_secs_f64() * 1e6 * self.busy as f64;
+        Totals { lane_us: (self.lane_us_total + pending) as u64, ..self.totals }
     }
 
     pub(super) fn release(&mut self, now: Instant) {
@@ -241,6 +297,33 @@ impl StepProf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_out_of_order_observation_never_double_charges_occupancy() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let mut c = Counters::new(base);
+        let _ = c.admit(at(10), at(10));
+        let _ = c.summarize(at(20), 0);
+        // A snapshot stamped 15 s is observed after the 20 s event.
+        assert_eq!(c.totals(at(15)).lane_us, 10_000_000, "charged up to the 20 s event, nothing more");
+        c.release(at(30));
+        assert_eq!(c.totals(at(30)).lane_us, 20_000_000, "one lane from 10 s to 30 s");
+        assert_eq!(c.totals(at(40)).lane_us, 20_000_000);
+    }
+
+    #[test]
+    fn output_and_prompt_rows_split_by_outcome_and_phase() {
+        let now = Instant::now();
+        let mut c = Counters::new(now);
+        c.add_output(1, 1);
+        c.add_input(64, RowPhase::PrefillStep);
+        c.add_input(1, RowPhase::DecodeStep);
+        let t = c.totals(now);
+        assert_eq!((t.output_enqueued, t.output_failed), (1, 1));
+        assert_eq!((t.prompt_rows_prefill_step, t.prompt_rows_decode_step), (64, 1));
+        assert_eq!((c.output, c.input), (2, 65), "the summary log keeps counting every sampled token and row");
+    }
 
     #[test]
     fn request_charges_only_its_prefill_and_decode_batches() {

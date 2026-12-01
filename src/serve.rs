@@ -32,8 +32,10 @@ mod reply;
 #[cfg(test)]
 #[path = "serve/step_trace.rs"]
 mod scheduler_trace;
+mod live;
 mod step;
 mod timing;
+use live::{LaneView, LiveCounters, StepPhase};
 use block_cache::{
     compute_block_hashes, effective_pf_target, find_prefill_leaders, AdmitBindOutcome, InflightLaneReserve,
     InflightPrefillLane, LaneBlockState, PreparedInflightCohort, ServeBlockCache,
@@ -52,7 +54,7 @@ use reply::{
 use step::{SERVE_PREFILL_SHARE, SERVE_STEP_MAX_BYPASS};
 /// Default `--prefill-share`, in percent of charged step time (each step capped at 4 s) while decoders also wait.
 pub const DEFAULT_PREFILL_SHARE: u32 = SERVE_PREFILL_SHARE;
-use timing::{Counters, RequestTiming, StepProf, TimingSnapshot};
+use timing::{Counters, RequestTiming, RowPhase, StepProf, TimingSnapshot};
 
 #[derive(Clone)]
 pub struct ServeOpts {
@@ -74,6 +76,11 @@ pub struct ServeOpts {
     pub record_dir: Option<std::path::PathBuf>,
     /// max bytes per cards-YYYYMMDD.jsonl file before rotating to `.1`
     pub record_max_bytes: u64,
+    /// every this many seconds append one operator metrics line to `<record_dir>/metrics-YYYYMMDD.jsonl`
+    /// (`INK_METRICS_SNAPSHOT_SECS`, 0 = off; needs `record_dir`)
+    pub metrics_snapshot_secs: u64,
+    /// the separate key that alone unlocks `GET /metrics` (`INK_OPERATOR_KEY_ENV`); `None`: no `/metrics`
+    pub operator_key: Option<String>,
     /// optional directory for Layer 4 lazy LRU SSD block spill (`--spill-dir`)
     pub spill_dir: Option<std::path::PathBuf>,
     /// disk budget in bytes for `--spill-dir` before LRU disk GC (`--max-spill-bytes`)
@@ -893,12 +900,6 @@ impl SchedulerHealth {
     }
 }
 
-#[derive(Default)]
-struct DeferralCounters {
-    admit_pool_deferrals: AtomicU64,
-    step_pool_deferrals: AtomicU64,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum GpuWaitError {
     /// Metal reported `MTLCommandBufferStatus::Error` (terminal — GPU is no longer writing).
@@ -1283,6 +1284,59 @@ fn fail_step(
     }
 }
 
+/// Send one sampled token to its request, counting it `sent`, or `failed` when the client is gone (returns true).
+fn emit_token(out: &JobOutput, tok: u32, sent: &mut usize, failed: &mut usize) -> bool {
+    let gone = out.send(Ev::Tok(tok)).is_err();
+    if gone {
+        *failed += 1;
+    } else {
+        *sent += 1;
+    }
+    gone
+}
+
+/// Each lane slot's request ordinal and phase, for the operator metrics (a no-op unless they are on).
+fn publish_live_lanes(live: &LiveCounters, lanes: &[LaneS]) {
+    if !live.on() {
+        return;
+    }
+    live.publish_lanes(lanes.iter().map(|l| match &l.job {
+        None => LaneView::Empty,
+        Some(a) if a.restoring_target.is_some() => LaneView::Restoring(a.job.seq),
+        Some(a) if a.n_past < a.pf_end => LaneView::Prefilling(a.job.seq),
+        Some(a) => LaneView::Decoding(a.job.seq),
+    }));
+}
+
+/// Cache totals and retained host memory for the operator metrics, and KV pool occupancy at most once per
+/// [`live::POOL_SCAN_EVERY`] (or now, when `force`: before the scheduler blocks idle). A no-op unless they are on.
+fn publish_live_cache(
+    live: &LiveCounters,
+    cache: &ServeBlockCache,
+    eng: &Engine,
+    last_scan: &mut Option<Instant>,
+    force: bool,
+) {
+    if !live.on() {
+        return;
+    }
+    live.publish_cache_stats(cache.stats());
+    live.retained_host_bytes.store(cache.retained_host_bytes(), Ordering::Relaxed);
+    live.retained_starts.store(cache.retained_start_count() as u64, Ordering::Relaxed);
+    let now = Instant::now();
+    if !force && last_scan.is_some_and(|t| now.saturating_duration_since(t) < live::POOL_SCAN_EVERY) {
+        return;
+    }
+    *last_scan = Some(now);
+    let pools = eng.block_pool().borrow();
+    let (window_used, window_cap) = cache.pool_occupancy(&pools, crate::blocks::BlockKind::Window);
+    let (full_used, full_cap) = cache.pool_occupancy(&pools, crate::blocks::BlockKind::Full);
+    live.kv_window_slots_used.store(window_used as u64, Ordering::Relaxed);
+    live.kv_window_slots_capacity.store(window_cap as u64, Ordering::Relaxed);
+    live.kv_full_slots_used.store(full_used as u64, Ordering::Relaxed);
+    live.kv_full_slots_capacity.store(full_cap as u64, Ordering::Relaxed);
+}
+
 fn notify_step_lanes_without_reclaim(
     lanes: &[LaneS],
     affected: impl IntoIterator<Item = usize>,
@@ -1655,7 +1709,7 @@ fn scheduler(
     spill_telemetry: Option<&SpillTelemetry>,
     stitch_telemetry: Option<&StitchTelemetry>,
     health: Arc<SchedulerHealth>,
-    deferrals: Arc<DeferralCounters>,
+    live: Arc<LiveCounters>,
     dspark_rt: Option<&DsparkRuntime>,
     prefill_share: u32,
     prefill_step_cap: Option<usize>,
@@ -1701,6 +1755,7 @@ fn scheduler(
     };
     let mut prev_starts_spilled = 0u64;
     let mut checkpoints_sealed = false;
+    let mut last_pool_scan: Option<Instant> = None;
     loop {
         complete_ready_restores(
             eng,
@@ -1719,18 +1774,21 @@ fn scheduler(
             stt.sync_from(&cache);
         }
         let cur_stats = cache.stats();
-        deferrals.admit_pool_deferrals.store(cur_stats.admit_deferred_pool_pressure, Ordering::Relaxed);
-        deferrals.step_pool_deferrals.store(cur_stats.step_deferred_pool_pressure, Ordering::Relaxed);
+        live.admit_pool_deferrals.store(cur_stats.admit_deferred_pool_pressure, Ordering::Relaxed);
+        live.step_pool_deferrals.store(cur_stats.step_deferred_pool_pressure, Ordering::Relaxed);
         if cur_stats.starts_spilled != prev_starts_spilled {
             metrics.lock().unwrap_or_else(|e| e.into_inner()).starts_spilled = cur_stats.starts_spilled;
             prev_starts_spilled = cur_stats.starts_spilled;
         }
         let busy_count = lanes.iter().filter(|l| l.job.is_some()).count();
         active_lanes.store(busy_count, Ordering::Relaxed);
+        publish_live_lanes(&live, &lanes);
+        publish_live_cache(&live, &cache, eng, &mut last_pool_scan, false);
         // take new requests: block only when there is nothing to do
         let busy = busy_count > 0;
         if !busy && queue.is_empty() {
             health.mark_idle(Instant::now());
+            publish_live_cache(&live, &cache, eng, &mut last_pool_scan, true);
             match rx.recv() {
                 Ok(j) => queue.push_back(QueuedJob::new(j)),
                 Err(_) => {
@@ -1872,7 +1930,7 @@ fn scheduler(
                 };
                 if !can_fit {
                     let c = cache.stats().admit_deferred_pool_pressure;
-                    deferrals.admit_pool_deferrals.store(c, Ordering::Relaxed);
+                    live.admit_pool_deferrals.store(c, Ordering::Relaxed);
                     metrics.lock().unwrap_or_else(|e| e.into_inner()).admit_deferrals = c;
                     break;
                 }
@@ -2008,6 +2066,7 @@ fn scheduler(
             }
         }
         active_lanes.store(lanes.iter().filter(|l| l.job.is_some()).count(), Ordering::Relaxed);
+        publish_live_lanes(&live, &lanes);
         complete_ready_restores(
             eng,
             &mut cache,
@@ -2167,7 +2226,7 @@ fn scheduler(
                             if other_active {
                                 cache.record_step_deferred_pool_pressure();
                                 let s = cache.stats().step_deferred_pool_pressure;
-                                deferrals.step_pool_deferrals.store(s, Ordering::Relaxed);
+                                live.step_pool_deferrals.store(s, Ordering::Relaxed);
                                 metrics.lock().unwrap_or_else(|e| e.into_inner()).step_deferrals = s;
                                 pool_deferred[i] = true;
                                 break;
@@ -2283,7 +2342,7 @@ fn scheduler(
                     for i in to_defer {
                         cache.record_step_deferred_pool_pressure();
                         let s = cache.stats().step_deferred_pool_pressure;
-                        deferrals.step_pool_deferrals.store(s, Ordering::Relaxed);
+                        live.step_pool_deferrals.store(s, Ordering::Relaxed);
                         metrics.lock().unwrap_or_else(|e| e.into_inner()).step_deferrals = s;
                         pool_deferred[i] = true;
                     }
@@ -2396,6 +2455,7 @@ fn scheduler(
                             }
                         }
                     };
+                    live.step(StepPhase::Prefill, began.elapsed(), true);
                     fail_step(
                         eng,
                         &mut cache,
@@ -2423,6 +2483,7 @@ fn scheduler(
                 eng.commit_sketch_updates_for(&cb);
                 let elapsed = began.elapsed();
                 step::charge(&mut planner, elapsed);
+                live.step(StepPhase::Prefill, elapsed, false);
                 health.record_share(&planner);
                 let before_starts = cache.stats().start_points_saved;
                 {
@@ -2439,8 +2500,7 @@ fn scheduler(
                 if cache.stats().start_points_saved > before_starts {
                     checkpoints_sealed = true;
                 }
-                metrics.lock().unwrap_or_else(|e| e.into_inner()).input +=
-                    live_sp.iter().map(|&(_, _, t)| t).sum::<usize>();
+                metrics.lock().unwrap_or_else(|e| e.into_inner()).add_input(live_sp.iter().map(|&(_, _, t)| t).sum::<usize>(), RowPhase::PrefillStep);
                 for (k, &(i, p0, t)) in live_sp.iter().enumerate() {
                     let l = &mut lanes[i];
                     let Some(a) = l.job.as_mut() else { continue };
@@ -2691,6 +2751,7 @@ fn scheduler(
                                                 allocated_per_lane,
                                                 |si| proposals[si].0,
                                             );
+                                            live.step(StepPhase::Verify, began.elapsed(), true);
                                             fail_step(
                                                 eng,
                                                 &mut cache,
@@ -2853,6 +2914,8 @@ fn scheduler(
                                         }
 
                                         step::charge(&mut planner, step_time.total());
+                                        live.step(StepPhase::Verify, step_time.total(), false);
+                                        live.rows(StepPhase::Verify, v_lanes.len() * (1 + k));
                                         health.record_share(&planner);
 
                                         for (si, ((i, alloc), decision)) in
@@ -3040,7 +3103,7 @@ fn scheduler(
                         for i in to_defer {
                             cache.record_step_deferred_pool_pressure();
                             let s = cache.stats().step_deferred_pool_pressure;
-                            deferrals.step_pool_deferrals.store(s, Ordering::Relaxed);
+                            live.step_pool_deferrals.store(s, Ordering::Relaxed);
                             metrics.lock().unwrap_or_else(|e| e.into_inner()).step_deferrals = s;
                             pool_deferred[i] = true;
                         }
@@ -3136,6 +3199,7 @@ fn scheduler(
                             }
                         };
                         eng.discard_decode_chunks();
+                        live.step(StepPhase::Decode, began.elapsed(), true);
                         fail_step(eng, &mut cache, &mut lanes, live_dec.iter().copied(), msg, metrics, &mut tick_seq);
                         let _ = planner.complete_step();
                         for i in live_dec {
@@ -3170,6 +3234,7 @@ fn scheduler(
                     }
                     let elapsed = began.elapsed();
                     step::charge(&mut planner, elapsed);
+                    live.step(StepPhase::Decode, elapsed, false);
                     health.record_share(&planner);
                     let p_sample = prof.now();
                     for (k, &i) in live_dec.iter().enumerate() {
@@ -3177,9 +3242,10 @@ fn scheduler(
                         let Some(a) = l.job.as_mut() else { continue };
                         if a.n_past < a.pf_end {
                             a.timing.prefill.add(1, elapsed);
-                            metrics.lock().unwrap_or_else(|e| e.into_inner()).input += 1;
+                            metrics.lock().unwrap_or_else(|e| e.into_inner()).add_input(1, RowPhase::DecodeStep);
                         } else {
                             a.timing.generation.add(1, elapsed);
+                            live.rows(StepPhase::Decode, 1);
                         }
                         a.n_past += 1;
                         if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
@@ -3246,7 +3312,7 @@ fn scheduler(
             }
         }
         // emit the tokens just sampled; finish lanes that stopped or whose client went away
-        let mut outputs = 0usize;
+        let (mut sent, mut failed) = (0usize, 0usize);
         for (i, l) in lanes.iter_mut().enumerate() {
             let reason = {
                 let Some(a) = l.job.as_mut() else { continue };
@@ -3254,9 +3320,8 @@ fn scheduler(
                     let mut done_reason = None;
                     while !a.job.out.backpressured() {
                         let Some(tok) = a.emit_q.pop_front() else { break };
-                        let gone = a.job.out.send(Ev::Tok(tok)).is_err();
+                        let gone = emit_token(&a.job.out, tok, &mut sent, &mut failed);
                         a.gen += 1;
-                        outputs += 1;
                         if gone {
                             a.emit_q.clear();
                             done_reason = Some("cancelled");
@@ -3282,9 +3347,8 @@ fn scheduler(
                     if !fresh || a.job.out.backpressured() {
                         continue;
                     }
-                    let gone = a.job.out.send(Ev::Tok(tok)).is_err();
+                    let gone = emit_token(&a.job.out, tok, &mut sent, &mut failed);
                     a.gen += 1;
-                    outputs += 1;
                     if gone {
                         Some("cancelled")
                     } else if stop.contains(&tok) {
@@ -3316,8 +3380,8 @@ fn scheduler(
                 }
             }
         }
-        if outputs > 0 {
-            metrics.lock().unwrap_or_else(|e| e.into_inner()).output += outputs;
+        if sent + failed > 0 {
+            metrics.lock().unwrap_or_else(|e| e.into_inner()).add_output(sent, failed);
         }
     }
 }
@@ -3885,6 +3949,8 @@ fn drain_unread_bounded(r: &mut impl Read, max_bytes: usize) -> usize {
 enum Route {
     Models,
     Health,
+    /// `GET /metrics`: operator-only, and absent without `INK_OPERATOR_KEY_ENV`.
+    Metrics,
     Chat,
     Messages,
     CountTokens,
@@ -3925,6 +3991,7 @@ fn route(method: &str, path: &str) -> Route {
     match (method, path) {
         ("GET", "/v1/models") => Route::Models,
         ("GET", "/health") => Route::Health,
+        ("GET", METRICS_PATH) => Route::Metrics,
         ("POST", "/v1/chat/completions") => Route::Chat,
         ("POST", "/v1/messages") => Route::Messages,
         ("POST", "/v1/messages/count_tokens") => Route::CountTokens,
@@ -3982,20 +4049,28 @@ fn has_json_content_type(ct: Option<&str>) -> bool {
 /// chunk in `read_chunked`, after this gate and after the key check.
 #[cfg(test)]
 fn check_headers(h: &Head, path: &str, key: Option<&str>, body_limit: usize) -> Result<(), (u16, String)> {
-    check_headers_with_policy(h, path, key, false, body_limit)
+    check_headers_with_policy(h, path, key, None, false, body_limit)
 }
 
 fn check_headers_with_policy(
     h: &Head,
     path: &str,
     key: Option<&str>,
+    operator_key: Option<&str>,
     allow_private_non_loopback: bool,
     body_limit: usize,
 ) -> Result<(), (u16, String)> {
+    let presents = |k: &str| {
+        h.auth.as_deref().is_some_and(|a| same_key(a, k)) || h.api_key.as_deref().is_some_and(|a| same_key(a, k))
+    };
+    // `/metrics` exists only with `INK_OPERATOR_KEY_ENV`, and only its key opens it: never the API key.
+    let operator_route = path == METRICS_PATH && operator_key.is_some();
+    if operator_route && !operator_key.is_some_and(presents) {
+        return Err((401, "the operator key is required for /metrics".into()));
+    }
     if let Some(k) = key {
-        let authed =
-            h.auth.as_deref().is_some_and(|a| same_key(a, k)) || h.api_key.as_deref().is_some_and(|a| same_key(a, k));
-        if path != "/health" && !authed {
+        let authed = presents(k);
+        if path != "/health" && !operator_route && !authed {
             return Err((401, "a valid x-api-key or Authorization: Bearer [REDACTED] is required".into()));
         }
     } else {
@@ -4477,6 +4552,11 @@ impl AdmissionGate {
         lock.lock().unwrap_or_else(|e| e.into_inner()).waiters.len()
     }
 
+    fn admitted(&self) -> usize {
+        let (lock, _) = &*self.inner;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).admitted
+    }
+
     fn inflight(&self) -> usize {
         let (lock, _) = &*self.inner;
         let st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -4503,6 +4583,8 @@ struct Ctx {
     nonce: String,
     cache_ns_salt: Option<String>,
     key: Option<String>,
+    /// the separate operator key that alone unlocks `GET /metrics` (`INK_OPERATOR_KEY_ENV`); `None`: no `/metrics`
+    operator_key: Option<String>,
     ctx: usize,
     /// Bounded lane admission and wait queue (admitted + queued <= max_admitted_lanes + max_queue).
     admission: AdmissionGate,
@@ -4521,7 +4603,7 @@ struct Ctx {
     /// scheduler step heartbeat and stall detector
     health: Arc<SchedulerHealth>,
     /// pool-pressure deferral telemetry
-    deferrals: Arc<DeferralCounters>,
+    live: Arc<LiveCounters>,
     /// SSE poll / keepalive interval (250ms in production; injectable in unit tests)
     stream_poll_interval: Duration,
     /// opt-in non-blocking JSONL card traffic recorder
@@ -4756,8 +4838,8 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
             },
         }),
     );
-    let admit_def = cx.deferrals.admit_pool_deferrals.load(Ordering::Relaxed);
-    let step_def = cx.deferrals.step_pool_deferrals.load(Ordering::Relaxed);
+    let admit_def = cx.live.admit_pool_deferrals.load(Ordering::Relaxed);
+    let step_def = cx.live.step_pool_deferrals.load(Ordering::Relaxed);
     if admit_def > 0 || step_def > 0 {
         obj.insert("admit_deferrals".into(), json!(admit_def));
         obj.insert("step_deferrals".into(), json!(step_def));
@@ -4834,6 +4916,217 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         }
     }
     (if ok { 200 } else { 503 }, Value::Object(obj).to_string())
+}
+
+const METRICS_PATH: &str = "/metrics";
+
+/// The live operator counters a snapshot line and `GET /metrics` share: numbers only, and cumulative wherever
+/// a count grows (rates come from deltas between lines of one `epoch`). Operator-only: never in `/health`.
+/// Step wall time is the scheduler's host wall per step, encode to completion; inky does not read GPU busy time.
+/// The contended and forced figures are the share controller's: forced wall is part of contended wall, and
+/// contended decode wall covers decode and DSpark verify steps.
+fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<String, Value> {
+    use live::put;
+    let mut obj = serde_json::Map::new();
+    let (totals, queue_scheduler) = {
+        let m = cx.metrics.lock().unwrap_or_else(|e| e.into_inner());
+        (m.totals(now), m.queued)
+    };
+    let live = &cx.live;
+    put(&mut obj, "lanes_configured", cx.budget.max_admitted_lanes as u64);
+    put(&mut obj, "lanes_admitted", cx.admission.admitted() as u64);
+    put(&mut obj, "lanes_active", cx.active_lanes.load(Ordering::Relaxed) as u64);
+    put(&mut obj, "lanes_restoring", live.lanes_restoring.load(Ordering::Relaxed) as u64);
+    put(&mut obj, "lanes_prefilling", live.lanes_prefilling.load(Ordering::Relaxed) as u64);
+    put(&mut obj, "lanes_decoding", live.lanes_decoding.load(Ordering::Relaxed) as u64);
+    put(&mut obj, "queue_waiting", cx.admission.queued() as u64);
+    put(&mut obj, "queue_scheduler", queue_scheduler as u64);
+    put(&mut obj, "request_seq_last", cx.seq.load(Ordering::Relaxed));
+    obj.insert("lane_seqs".into(), json!(live.lane_seqs()));
+    put(&mut obj, "prompt_rows_prefill_step_total", totals.prompt_rows_prefill_step);
+    put(&mut obj, "prompt_rows_decode_step_total", totals.prompt_rows_decode_step);
+    put(&mut obj, "output_tokens_enqueued_total", totals.output_enqueued);
+    put(&mut obj, "output_tokens_failed_total", totals.output_failed);
+    put(&mut obj, "lane_occupied_us_total", totals.lane_us);
+    live.insert_steps(&mut obj);
+    let (_, share) = cx.health.share();
+    put(&mut obj, "contended_prefill_host_wall_us_total", share.prefill_wall_us);
+    put(&mut obj, "contended_decode_host_wall_us_total", share.decode_wall_us);
+    put(&mut obj, "forced_prefill_steps_total", share.forced_prefill_steps);
+    put(&mut obj, "forced_prefill_host_wall_us_total", share.forced_prefill_wall_us);
+    put(&mut obj, "forced_decode_steps_total", share.forced_decode_steps);
+    put(&mut obj, "forced_decode_host_wall_us_total", share.forced_decode_wall_us);
+    put(&mut obj, "admit_deferrals_total", live.admit_pool_deferrals.load(Ordering::Relaxed));
+    put(&mut obj, "step_deferrals_total", live.step_pool_deferrals.load(Ordering::Relaxed));
+    if let Some(ds) = &cx.dspark_telemetry {
+        let proposed = ds.draft_tokens_proposed.load(Ordering::Relaxed);
+        let accepted = ds.draft_tokens_accepted.load(Ordering::Relaxed);
+        put(&mut obj, "dspark_verify_steps_total", ds.verify_steps.load(Ordering::Relaxed));
+        put(&mut obj, "dspark_draft_tokens_proposed_total", proposed);
+        put(&mut obj, "dspark_draft_tokens_accepted_total", accepted);
+        put(&mut obj, "dspark_draft_tokens_rejected_total", proposed.saturating_sub(accepted));
+        put(&mut obj, "dspark_tokens_emitted_total", ds.tokens_emitted_verify.load(Ordering::Relaxed));
+        let fallbacks = ds.capacity_fallbacks.load(Ordering::Relaxed)
+            + ds.zero_draft_fallbacks.load(Ordering::Relaxed)
+            + ds.ineligible_fallbacks.load(Ordering::Relaxed)
+            + ds.alloc_fallbacks.load(Ordering::Relaxed);
+        put(&mut obj, "dspark_fallbacks_total", fallbacks);
+    }
+    if let Some(bytes) = crate::process_footprint_bytes() {
+        put(&mut obj, "process_footprint_bytes", bytes);
+    }
+    put(&mut obj, "retained_host_bytes", live.retained_host_bytes.load(Ordering::Relaxed));
+    put(&mut obj, "retained_starts", live.retained_starts.load(Ordering::Relaxed));
+    put(&mut obj, "kv_window_slots_used", live.kv_window_slots_used.load(Ordering::Relaxed));
+    put(&mut obj, "kv_window_slots_capacity", live.kv_window_slots_capacity.load(Ordering::Relaxed));
+    put(&mut obj, "kv_full_slots_used", live.kv_full_slots_used.load(Ordering::Relaxed));
+    put(&mut obj, "kv_full_slots_capacity", live.kv_full_slots_capacity.load(Ordering::Relaxed));
+    if let Some(sp) = &cx.spill_telemetry {
+        put(&mut obj, "spill_bytes_used", sp.bytes_used.load(Ordering::Relaxed));
+        put(&mut obj, "spill_writes_total", sp.writes_committed.load(Ordering::Relaxed));
+        put(&mut obj, "spill_bytes_written_total", sp.bytes_written.load(Ordering::Relaxed));
+    }
+    live.insert_reuse(&mut obj);
+    os.insert(&mut obj);
+    put(&mut obj, "os_power_source_changes_total", live.note_power(os.power));
+    obj
+}
+
+fn mono_ms(cx: &Ctx, now: Instant) -> u64 {
+    cx.health.rel_ns(now) / 1_000_000
+}
+
+/// `GET /metrics`, for a request the header gate has already checked for the operator key.
+fn metrics_http_body(cx: &Ctx, now: Instant) -> String {
+    let mut obj = live_metrics(cx, now, live::OsMemory::read());
+    live::put(&mut obj, "schema_version", live::METRICS_SCHEMA_VERSION);
+    live::put(&mut obj, "epoch", cx.live.epoch.load(Ordering::Relaxed));
+    live::put(&mut obj, "mono_ms", mono_ms(cx, now));
+    live::put(&mut obj, "unix_ms", crate::record::now_ms());
+    Value::Object(obj).to_string()
+}
+
+/// One snapshot line: the header (`schema_version`, `epoch`, `sample_kind`, `sample_seq`, `mono_ms`, `unix_ms`,
+/// `interval_ms`, and the missed, dropped and failed line counts so far) and the live counters.
+fn snapshot_line(
+    cx: &Ctx,
+    cadence: &mut live::Cadence,
+    kind: live::SampleKind,
+    now: Instant,
+    unix_ms: u64,
+    os: live::OsMemory,
+    sink: &dyn live::MetricsSink,
+) -> Value {
+    let tick = cadence.take(kind, mono_ms(cx, now));
+    let mut obj = live_metrics(cx, now, os);
+    if kind == live::SampleKind::Shutdown {
+        // Requests still admitted or on a lane when the process stops were cut off: the window is censored.
+        let inflight = (cx.admission.inflight() as u64).max(cx.active_lanes.load(Ordering::Relaxed) as u64);
+        live::put(&mut obj, "inflight_at_end", inflight);
+        live::put(&mut obj, "end_censored", u64::from(inflight > 0));
+    }
+    live::insert_header(&mut obj, cx.live.epoch.load(Ordering::Relaxed), unix_ms, tick, sink);
+    Value::Object(obj)
+}
+
+/// The periodic snapshot writer: its own thread, reading counters the scheduler stores and offering each line
+/// to the bounded metrics recorder, which drops and counts rather than wait. A late wake counts the samples it
+/// skipped; the last line is written at scheduler drain or on SIGTERM / SIGINT.
+struct Snapshots {
+    cx: std::sync::Weak<Ctx>,
+    sink: Arc<dyn live::MetricsSink>,
+    cadence: Mutex<live::Cadence>,
+    done: AtomicBool,
+}
+
+impl Snapshots {
+    fn new(cx: &Arc<Ctx>, sink: Arc<dyn live::MetricsSink>, period: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            cx: Arc::downgrade(cx),
+            sink,
+            cadence: Mutex::new(live::Cadence::new(period)),
+            done: AtomicBool::new(false),
+        })
+    }
+
+    /// Take and offer one line at `now`; false once the shutdown line is out or the server is gone.
+    fn take(&self, kind: live::SampleKind, now: Instant, unix_ms: u64, os: live::OsMemory) -> bool {
+        let Some(cx) = self.cx.upgrade() else { return false };
+        let mut cadence = self.cadence.lock().unwrap_or_else(|e| e.into_inner());
+        if self.done.load(Ordering::Acquire) {
+            return false;
+        }
+        if kind == live::SampleKind::Shutdown {
+            self.done.store(true, Ordering::Release);
+        }
+        let line = snapshot_line(&cx, &mut cadence, kind, now, unix_ms, os, self.sink.as_ref());
+        // A full queue is counted by the sink and shows in the next line's `dropped_lines_total`.
+        let _ = self.sink.offer(unix_ms, &line);
+        true
+    }
+
+    fn take_now(&self, kind: live::SampleKind) -> bool {
+        self.take(kind, Instant::now(), crate::record::now_ms(), live::OsMemory::read())
+    }
+
+    /// The last line, then up to `wait` for the writer to put it on disk.
+    fn finish(&self, wait: Duration) {
+        if self.take_now(live::SampleKind::Shutdown) {
+            self.sink.drain(wait);
+        }
+    }
+
+    fn spawn_periodic(self: &Arc<Self>, origin: Instant) {
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("inky-metrics".into())
+            .spawn(move || loop {
+                let due_ms = me.cadence.lock().unwrap_or_else(|e| e.into_inner()).next_due_ms();
+                let due = origin + Duration::from_millis(due_ms);
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                if !me.take_now(live::SampleKind::Periodic) {
+                    break;
+                }
+            })
+            .expect("spawn the metrics snapshot thread");
+    }
+}
+
+/// Hold SIGTERM and SIGINT for one thread to take, so a stop writes the last snapshot line before the
+/// process ends the way it always has (the signal's default action, re-raised). Call before any thread starts.
+fn block_stop_signals() -> libc::sigset_t {
+    // SAFETY: plain sigset manipulation on a local set; pthread_sigmask affects this thread and those it starts.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    }
+}
+
+fn spawn_stop_signal_snapshot(set: libc::sigset_t, snapshots: Arc<Snapshots>) {
+    std::thread::Builder::new()
+        .name("inky-metrics-stop".into())
+        .spawn(move || {
+            let mut sig: libc::c_int = 0;
+            // SAFETY: `set` holds only SIGTERM and SIGINT, blocked in every serve thread.
+            if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
+                return;
+            }
+            snapshots.finish(Duration::from_secs(2));
+            // SAFETY: restore the default action and deliver the same signal, unblocked, to this thread.
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+                let mut one: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut one);
+                libc::sigaddset(&mut one, sig);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &one, std::ptr::null_mut());
+                libc::raise(sig);
+            }
+        })
+        .expect("spawn the metrics stop-signal thread");
 }
 
 #[cfg(test)]
@@ -6126,7 +6419,14 @@ fn handle_connection_with_guard<S: ConnIo>(
     // Header checks (auth, Origin/Host/Content-Type on unkeyed servers, fixed Content-Length cap)
     // execute strictly before reading any request body bytes.
     if let Err((code, message)) =
-        check_headers_with_policy(&h, &path, cx.key.as_deref(), cfg.allow_private_non_loopback_host, body_limit)
+        check_headers_with_policy(
+            &h,
+            &path,
+            cx.key.as_deref(),
+            cx.operator_key.as_deref(),
+            cfg.allow_private_non_loopback_host,
+            body_limit,
+        )
     {
         drop(r);
         drop(unauth_guard);
@@ -6138,7 +6438,7 @@ fn handle_connection_with_guard<S: ConnIo>(
     // authenticated sessions never consume `MAX_UNAUTH_CONNS`.
     unauth_guard.release_authenticated();
     // Routes that do not use a body can answer without waiting for one.
-    if matches!(route, Route::Models | Route::Health | Route::NotFound) {
+    if matches!(route, Route::Models | Route::Health | Route::Metrics | Route::NotFound) {
         drop(r);
         let result = match route {
             Route::Models => respond(&mut s, 200, &models_body()),
@@ -6154,6 +6454,11 @@ fn handle_connection_with_guard<S: ConnIo>(
                 });
                 let (code, body) = health_response_with_auth(cx, clock.now(), authed_operator);
                 respond(&mut s, code, &body)
+            }
+            // The header gate already demanded the operator key whenever one is configured.
+            Route::Metrics if cx.operator_key.is_some() => respond(&mut s, 200, &metrics_http_body(cx, clock.now())),
+            Route::Metrics => {
+                respond(&mut s, 404, &json!({"error": {"message": format!("no route {method} {path}")}}).to_string())
             }
             Route::NotFound if path.starts_with("/v1/messages") => {
                 anthropic_error(&mut s, 404, "not_found_error", &format!("no route {method} {path}"))
@@ -6483,6 +6788,8 @@ fn spawn_accept_loop(l: TcpListener, bound_non_loopback: bool, cx: Arc<Ctx>, con
 }
 
 pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
+    // Before any thread starts, so every serve thread inherits the mask and one thread takes the stop signal.
+    let stop_signals = (o.metrics_snapshot_secs > 0).then(block_stop_signals);
     let faults = ServeFaults::from_lookup(|k| std::env::var(k).ok()).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
@@ -6628,7 +6935,12 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     let effective_queue = o.queue.min(max_conns.saturating_sub(effective_lanes));
     let active_lanes = Arc::new(AtomicUsize::new(0));
     let health = Arc::new(SchedulerHealth::new(Instant::now()));
-    let deferrals = Arc::new(DeferralCounters::default());
+    let live = Arc::new(LiveCounters::default());
+    live.epoch.store(crate::record::now_ms(), Ordering::Relaxed);
+    if o.metrics_snapshot_secs > 0 || o.operator_key.is_some() {
+        live.enable();
+        live::spawn_power_watch(Arc::downgrade(&live));
+    }
     let metrics = Arc::new(Mutex::new(Counters::new(Instant::now())));
     let recorder = o.record_dir.as_ref().map(|d| {
         Arc::new(crate::record::Recorder::with_options(
@@ -6740,7 +7052,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         conns: ConnectionSlots::with_max_total(max_conns),
         unauth_conns: Default::default(),
         health: health.clone(),
-        deferrals: deferrals.clone(),
+        live: live.clone(),
         stream_poll_interval: STREAM_POLL_INTERVAL,
         recorder,
         spill_telemetry: spill_telemetry.clone(),
@@ -6748,8 +7060,26 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         dspark_telemetry,
         sparse_topk_cfg: o.sparse_topk.map(|k| (k, o.sparse_anchors)),
         stitch_telemetry: stitch_telemetry.clone(),
+        operator_key: o.operator_key.clone(),
         sampling: SamplingPolicy::new(o.exact),
     });
+    let snapshots = match (o.metrics_snapshot_secs, o.record_dir.as_ref()) {
+        (0, _) | (_, None) => None,
+        (secs, Some(dir)) => {
+            let sink: Arc<dyn live::MetricsSink> = Arc::new(crate::record::Recorder::metrics(dir.clone(), 64, o.record_max_bytes));
+            let snapshots = Snapshots::new(&cx, sink, Duration::from_secs(secs));
+            snapshots.take_now(live::SampleKind::Start);
+            snapshots.spawn_periodic(cx.health.origin);
+            if let Some(set) = stop_signals {
+                spawn_stop_signal_snapshot(set, snapshots.clone());
+            }
+            eprintln!("[serve] metrics snapshot every {secs} s to {}/metrics-YYYYMMDD.jsonl", dir.display());
+            Some(snapshots)
+        }
+    };
+    if o.operator_key.is_some() {
+        eprintln!("[serve] GET /metrics open to the operator key (INK_OPERATOR_KEY_ENV) only");
+    }
     let reporter_cx = Arc::downgrade(&cx);
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(60));
@@ -6842,13 +7172,16 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         spill_telemetry.as_deref(),
         stitch_telemetry.as_deref(),
         health,
-        deferrals,
+        live,
         dspark_rt.as_ref(),
         o.prefill_share,
         o.prefill_step_cap,
         #[cfg(test)]
         None,
     );
+    if let Some(snapshots) = snapshots {
+        snapshots.finish(Duration::from_secs(2));
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -6863,6 +7196,7 @@ mod tests {
     }
 
     include!("serve/physical_context_tests.rs");
+    include!("serve/metrics_tests.rs");
 
     #[test]
     fn serve_fault_injection_requires_explicit_allow_gate_and_leaks_once() {
@@ -7045,7 +7379,7 @@ mod tests {
             conns: Default::default(),
             unauth_conns: Default::default(),
             health: Default::default(),
-            deferrals: Default::default(),
+            live: Default::default(),
             stream_poll_interval: STREAM_POLL_INTERVAL,
             recorder: None,
             spill_telemetry: None,
@@ -7053,6 +7387,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            operator_key: None,
             sampling: SamplingPolicy::default(),
         };
         (cx, rx)
@@ -8315,7 +8650,7 @@ mod tests {
             conns: Default::default(),
             unauth_conns: Default::default(),
             health: Default::default(),
-            deferrals: Default::default(),
+            live: Default::default(),
             stream_poll_interval: STREAM_POLL_INTERVAL,
             recorder: None,
             spill_telemetry: None,
@@ -8323,6 +8658,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            operator_key: None,
             sampling: SamplingPolicy::default(),
         };
         for name in ["max_tokens", "max_completion_tokens"] {
@@ -8379,7 +8715,7 @@ mod tests {
             conns: Default::default(),
             unauth_conns: Default::default(),
             health: Default::default(),
-            deferrals: Default::default(),
+            live: Default::default(),
             stream_poll_interval: STREAM_POLL_INTERVAL,
             recorder: None,
             spill_telemetry: None,
@@ -8387,6 +8723,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            operator_key: None,
             sampling: SamplingPolicy::default(),
         };
         let req = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 128000, "stream": false});
@@ -8476,7 +8813,7 @@ mod tests {
                 conns: Default::default(),
                 unauth_conns: Default::default(),
                 health: Default::default(),
-                deferrals: Default::default(),
+                live: Default::default(),
                 stream_poll_interval: STREAM_POLL_INTERVAL,
                 recorder: None,
                 spill_telemetry: None,
@@ -8484,6 +8821,7 @@ mod tests {
                 dspark_telemetry: None,
                 sparse_topk_cfg: None,
                 stitch_telemetry: None,
+                operator_key: None,
                 sampling: SamplingPolicy::default(),
             };
             let (done_tx, done_rx) = channel::<()>();
@@ -8588,7 +8926,7 @@ mod tests {
                 conns: Default::default(),
                 unauth_conns: Default::default(),
                 health: Default::default(),
-                deferrals: Default::default(),
+                live: Default::default(),
                 stream_poll_interval: STREAM_POLL_INTERVAL,
                 recorder: None,
                 spill_telemetry: None,
@@ -8596,6 +8934,7 @@ mod tests {
                 dspark_telemetry: None,
                 sparse_topk_cfg: None,
                 stitch_telemetry: None,
+                operator_key: None,
                 sampling: SamplingPolicy::default(),
             };
             let scheduler = std::thread::spawn(move || {
@@ -8680,7 +9019,7 @@ mod tests {
             conns: Default::default(),
             unauth_conns: Default::default(),
             health: Default::default(),
-            deferrals: Default::default(),
+            live: Default::default(),
             stream_poll_interval: STREAM_POLL_INTERVAL,
             recorder: None,
             spill_telemetry: None,
@@ -8688,6 +9027,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            operator_key: None,
             sampling: SamplingPolicy::default(),
         });
         let req = json!({"model": "m", "max_tokens": 64000, "messages": [{"role": "user", "content": "x".repeat(8)}]});
@@ -8745,7 +9085,7 @@ mod tests {
             conns: Default::default(),
             unauth_conns: Default::default(),
             health: Default::default(),
-            deferrals: Default::default(),
+            live: Default::default(),
             stream_poll_interval: STREAM_POLL_INTERVAL,
             recorder: None,
             spill_telemetry: None,
@@ -8753,6 +9093,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            operator_key: None,
             sampling: SamplingPolicy::default(),
         };
         let long = "x".repeat(200);
@@ -8943,7 +9284,7 @@ mod tests {
                     conns: Default::default(),
                     unauth_conns: Default::default(),
                     health: Default::default(),
-                    deferrals: Default::default(),
+                    live: Default::default(),
                     stream_poll_interval: STREAM_POLL_INTERVAL,
                     recorder: None,
                     spill_telemetry: None,
@@ -8951,6 +9292,7 @@ mod tests {
                     dspark_telemetry: None,
                     sparse_topk_cfg: None,
                     stitch_telemetry: None,
+                    operator_key: None,
                     sampling: SamplingPolicy::default(),
                 };
                 let scheduler = std::thread::spawn(move || {
@@ -9937,7 +10279,7 @@ mod tests {
             conns: Default::default(),
             unauth_conns: Default::default(),
             health: Default::default(),
-            deferrals: Default::default(),
+            live: Default::default(),
             stream_poll_interval: STREAM_POLL_INTERVAL,
             recorder: Some(rec.clone()),
             spill_telemetry: None,
@@ -9945,6 +10287,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            operator_key: None,
             sampling: SamplingPolicy::default(),
         };
 
@@ -10257,7 +10600,7 @@ mod tests {
             conns: Default::default(),
             unauth_conns: Default::default(),
             health: Default::default(),
-            deferrals: Default::default(),
+            live: Default::default(),
             stream_poll_interval: STREAM_POLL_INTERVAL,
             recorder: None,
             spill_telemetry: None,
@@ -10265,6 +10608,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            operator_key: None,
             sampling: SamplingPolicy::default(),
         });
         let stream_toks = reply_stream(&cx.tk, &sp);
@@ -10359,7 +10703,7 @@ mod tests {
             conns: Default::default(),
             unauth_conns: Default::default(),
             health: Default::default(),
-            deferrals: Default::default(),
+            live: Default::default(),
             stream_poll_interval: STREAM_POLL_INTERVAL,
             recorder: None,
             spill_telemetry: None,
@@ -10367,6 +10711,7 @@ mod tests {
             dspark_telemetry: None,
             sparse_topk_cfg: None,
             stitch_telemetry: None,
+            operator_key: None,
             sampling: SamplingPolicy::default(),
         });
 
@@ -10910,7 +11255,7 @@ mod tests {
                 None,
                 None,
                 Arc::new(SchedulerHealth::new(Instant::now())),
-                Arc::new(DeferralCounters::default()),
+                Arc::new(LiveCounters::default()),
                 None,
                 step::SERVE_PREFILL_SHARE,
                 None,
@@ -12686,8 +13031,8 @@ mod tests {
 
         // Deferral counters appear in /health when non-zero, and non-KV + LoopCD bytes are counted once:
         cx.health.end_step_ok(fake_now.get());
-        cx.deferrals.admit_pool_deferrals.store(3, Ordering::Relaxed);
-        cx.deferrals.step_pool_deferrals.store(2, Ordering::Relaxed);
+        cx.live.admit_pool_deferrals.store(3, Ordering::Relaxed);
+        cx.live.step_pool_deferrals.store(2, Ordering::Relaxed);
         let (code_def, body_def) = health_response(&cx, fake_now.get());
         assert_eq!(code_def, 200);
         let v_def: Value = serde_json::from_str(&body_def).unwrap();
@@ -13036,6 +13381,8 @@ mod tests {
             loopcd_omega: 0.0,
             record_dir: None,
             record_max_bytes: crate::record::DEFAULT_MAX_FILE_BYTES,
+            metrics_snapshot_secs: 0,
+            operator_key: None,
             spill_dir: None,
             max_spill_bytes: crate::spill::DEFAULT_MAX_SPILL_BYTES,
             max_retained_host_bytes: None,
@@ -13809,7 +14156,7 @@ mod tests {
                 None,
                 None,
                 Arc::new(SchedulerHealth::new(Instant::now())),
-                Arc::new(DeferralCounters::default()),
+                Arc::new(LiveCounters::default()),
                 None,
                 step::SERVE_PREFILL_SHARE,
                 None,
@@ -14289,7 +14636,7 @@ mod tests {
             None,
             Some(&stt),
             Arc::new(SchedulerHealth::new(Instant::now())),
-            Arc::new(DeferralCounters::default()),
+            Arc::new(LiveCounters::default()),
             None,
             step::SERVE_PREFILL_SHARE,
             None,
@@ -14372,7 +14719,7 @@ mod tests {
             None,
             Some(&stt_ikv),
             Arc::new(SchedulerHealth::new(Instant::now())),
-            Arc::new(DeferralCounters::default()),
+            Arc::new(LiveCounters::default()),
             None,
             step::SERVE_PREFILL_SHARE,
             None,
@@ -14707,7 +15054,7 @@ mod tests {
                 None,
                 None,
                 health,
-                Arc::new(DeferralCounters::default()),
+                Arc::new(LiveCounters::default()),
                 Some(&ds_rt),
                 step::SERVE_PREFILL_SHARE,
                 None,
@@ -14874,7 +15221,7 @@ mod tests {
                 None,
                 None,
                 health,
-                Arc::new(DeferralCounters::default()),
+                Arc::new(LiveCounters::default()),
                 Some(&ds_rt),
                 step::SERVE_PREFILL_SHARE,
                 None,
@@ -14971,7 +15318,7 @@ mod tests {
                 None,
                 None,
                 health.clone(),
-                Arc::new(DeferralCounters::default()),
+                Arc::new(LiveCounters::default()),
                 Some(&ds_rt),
                 step::SERVE_PREFILL_SHARE,
                 None,
@@ -15159,7 +15506,7 @@ mod tests {
                 None,
                 None,
                 Arc::new(SchedulerHealth::new(Instant::now())),
-                Arc::new(DeferralCounters::default()),
+                Arc::new(LiveCounters::default()),
                 Some(&ds_rt),
                 step::SERVE_PREFILL_SHARE,
                 None,

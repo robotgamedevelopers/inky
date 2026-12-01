@@ -2,7 +2,8 @@
 //!
 //! Writes newline-delimited JSON (`cards-YYYYMMDD.jsonl`, mode `0600` on Unix) from a bounded
 //! background channel so request/decode threads never stall on disk I/O. Auth headers
-//! (`Authorization`, `Cookie`, `x-api-key`) are never recorded.
+//! (`Authorization`, `Cookie`, `x-api-key`) are never recorded. The same writer, rotation and
+//! permissions carry the operator metrics snapshots (`metrics-YYYYMMDD.jsonl`, `INK_METRICS_SNAPSHOT_SECS`).
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -16,6 +17,36 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Which dated JSONL family a recorder writes: request records or metrics snapshots. Each family
+/// rotates, prunes and repairs only its own files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordFamily {
+    Cards,
+    Metrics,
+}
+
+impl RecordFamily {
+    fn prefix(self) -> &'static str {
+        match self {
+            RecordFamily::Cards => "cards-",
+            RecordFamily::Metrics => "metrics-",
+        }
+    }
+
+    fn owns(self, name: &str) -> bool {
+        name.starts_with(self.prefix()) && (name.ends_with(".jsonl") || name.ends_with(".jsonl.1"))
+    }
+
+    /// Whether `line` (without its newline) is a whole row of this family.
+    fn valid_line(self, line: &[u8]) -> bool {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else { return false };
+        match self {
+            RecordFamily::Cards => RecordEntry::from_json(&v).is_ok(),
+            RecordFamily::Metrics => v.is_object(),
+        }
+    }
+}
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_QUEUE_CAPACITY: usize = 1024;
 pub const DEFAULT_MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
@@ -423,6 +454,7 @@ impl Drop for QueuedRecord {
 }
 
 pub struct Recorder {
+    family: RecordFamily,
     tx: Option<SyncSender<QueuedRecord>>,
     worker: Option<JoinHandle<()>>,
     anonymous_nonce: String,
@@ -449,6 +481,22 @@ impl Recorder {
         max_queue_bytes: usize,
         max_file_bytes: u64,
     ) -> Self {
+        Self::for_family(RecordFamily::Cards, dir, capacity, max_queue_bytes, max_file_bytes)
+    }
+
+    /// A recorder for metrics snapshot lines (`metrics-YYYYMMDD.jsonl`): the same bounded queue, writer
+    /// thread, `0600` files, `0700` directory, rotation and pruning as request records.
+    pub fn metrics(dir: PathBuf, capacity: usize, max_file_bytes: u64) -> Self {
+        Self::for_family(RecordFamily::Metrics, dir, capacity, DEFAULT_MAX_QUEUE_BYTES, max_file_bytes)
+    }
+
+    fn for_family(
+        family: RecordFamily,
+        dir: PathBuf,
+        capacity: usize,
+        max_queue_bytes: usize,
+        max_file_bytes: u64,
+    ) -> Self {
         let (tx, rx) = sync_channel::<QueuedRecord>(capacity.max(1));
         let stats = Arc::new(Stats::new());
         let queued_bytes = Arc::new(AtomicUsize::new(0));
@@ -459,7 +507,7 @@ impl Recorder {
                 if !dir_ready {
                     match ensure_private_record_dir(&dir) {
                         Ok(()) => {
-                            let _ = repair_existing_record_files(&dir);
+                            let _ = repair_existing_record_files(&dir, family);
                             dir_ready = true;
                         }
                         Err(e) => {
@@ -471,7 +519,9 @@ impl Recorder {
                         }
                     }
                 }
-                if let Err(e) = append_serialized_entry(&dir, item.recorded_at_ms, &item.bytes, max_file_bytes, &worker_stats) {
+                if let Err(e) =
+                    append_serialized_entry(&dir, family, item.recorded_at_ms, &item.bytes, max_file_bytes, &worker_stats)
+                {
                     let n = worker_stats.write_errors.fetch_add(1, Ordering::Relaxed) + 1;
                     if n == 1 || n.is_power_of_two() {
                         eprintln!("[record] write failed in {} (errors={n}): {e}", dir.display());
@@ -480,6 +530,7 @@ impl Recorder {
             }
         });
         Self {
+            family,
             tx: Some(tx),
             worker: Some(worker),
             anonymous_nonce: crate::serve::startup_nonce(),
@@ -534,9 +585,15 @@ impl Recorder {
     /// Enqueues an entry without blocking the caller. Returns `false` if the bounded channel or
     /// byte budget (`max_queue_bytes`) was full.
     pub fn record(&self, entry: RecordEntry) -> bool {
+        debug_assert_eq!(self.family, RecordFamily::Cards);
+        self.record_value(entry.recorded_at_ms, &entry.to_json())
+    }
+
+    /// Enqueues one JSON line dated `recorded_at_ms` without blocking the caller: `false`, and a
+    /// counted drop, when the bounded channel or byte budget is full.
+    pub fn record_value(&self, recorded_at_ms: u64, value: &Value) -> bool {
         let Some(tx) = &self.tx else { return false };
-        let recorded_at_ms = entry.recorded_at_ms;
-        let mut bytes = match serde_json::to_vec(&entry.to_json()) {
+        let mut bytes = match serde_json::to_vec(value) {
             Ok(b) => b,
             Err(_) => {
                 self.stats.write_errors.fetch_add(1, Ordering::Relaxed);
@@ -563,7 +620,6 @@ impl Recorder {
         }
     }
 
-    #[cfg(test)]
     pub fn queued_bytes(&self) -> usize {
         self.queued_bytes.load(Ordering::Acquire)
     }
@@ -592,10 +648,6 @@ impl Drop for Recorder {
             let _ = worker.join();
         }
     }
-}
-
-fn is_card_record_file(name: &str) -> bool {
-    name.starts_with("cards-") && (name.ends_with(".jsonl") || name.ends_with(".jsonl.1"))
 }
 
 fn ensure_private_record_dir(dir: &Path) -> std::io::Result<()> {
@@ -633,6 +685,7 @@ fn ensure_private_record_dir(dir: &Path) -> std::io::Result<()> {
 
 fn rotate_and_prune(
     dir: &Path,
+    family: RecordFamily,
     filename: &str,
     path: &Path,
     needed_bytes: u64,
@@ -677,7 +730,7 @@ fn rotate_and_prune(
     for item in fs::read_dir(dir)? {
         let item = item?;
         let name = item.file_name().to_string_lossy().into_owned();
-        if !is_card_record_file(&name) {
+        if !family.owns(&name) {
             continue;
         }
         let item_path = item.path();
@@ -691,7 +744,7 @@ fn rotate_and_prune(
             older.push((name, item_path, len));
         }
     }
-    // Older dated files sort chronologically by name (`cards-YYYYMMDD.jsonl*`),
+    // Older dated files sort chronologically by name (`<family>-YYYYMMDD.jsonl*`),
     // pruning `.1` before `.jsonl` for the same date.
     older.sort_by(|a, b| {
         let key = |n: &str| {
@@ -712,7 +765,12 @@ fn rotate_and_prune(
 
 /// Truncates any incomplete or invalid trailing JSONL fragment in `path` (such as a partial write
 /// left behind by `SIGKILL` or an earlier `ENOSPC`), returning the repaired byte length.
+#[cfg(test)]
 pub fn repair_torn_jsonl_file(path: &Path) -> std::io::Result<u64> {
+    repair_torn_family_file(path, RecordFamily::Cards)
+}
+
+fn repair_torn_family_file(path: &Path, family: RecordFamily) -> std::io::Result<u64> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => {}
         Ok(_) => {
@@ -760,11 +818,7 @@ pub fn repair_torn_jsonl_file(path: &Path) -> std::io::Result<u64> {
         let mut tail = vec![0u8; tail_len];
         file.seek(SeekFrom::Start(last_line_start))?;
         file.read_exact(&mut tail)?;
-        let valid_last_line = tail.ends_with(b"\n")
-            && serde_json::from_slice::<Value>(&tail[..tail.len() - 1])
-                .ok()
-                .and_then(|v| RecordEntry::from_json(&v).ok())
-                .is_some();
+        let valid_last_line = tail.ends_with(b"\n") && family.valid_line(&tail[..tail.len() - 1]);
         if valid_last_line {
             break;
         }
@@ -777,12 +831,12 @@ pub fn repair_torn_jsonl_file(path: &Path) -> std::io::Result<u64> {
     Ok(len)
 }
 
-fn repair_existing_record_files(dir: &Path) -> std::io::Result<()> {
+fn repair_existing_record_files(dir: &Path, family: RecordFamily) -> std::io::Result<()> {
     for item in fs::read_dir(dir)? {
         let item = item?;
         let name = item.file_name().to_string_lossy().into_owned();
-        if is_card_record_file(&name) {
-            let _ = repair_torn_jsonl_file(&item.path())?;
+        if family.owns(&name) {
+            let _ = repair_torn_family_file(&item.path(), family)?;
         }
     }
     Ok(())
@@ -810,11 +864,12 @@ fn append_entry(
     stats: &Stats,
 ) -> std::io::Result<()> {
     let line = format_jsonl_line(entry)?;
-    append_serialized_entry(dir, entry.recorded_at_ms, &line, max_file_bytes, stats)
+    append_serialized_entry(dir, RecordFamily::Cards, entry.recorded_at_ms, &line, max_file_bytes, stats)
 }
 
 fn append_serialized_entry(
     dir: &Path,
+    family: RecordFamily,
     recorded_at_ms: u64,
     line_with_nl: &[u8],
     max_file_bytes: u64,
@@ -829,10 +884,10 @@ fn append_serialized_entry(
         }
         return Ok(());
     }
-    let filename = format!("cards-{}.jsonl", yyyymmdd_utc(recorded_at_ms));
+    let filename = format!("{}{}.jsonl", family.prefix(), yyyymmdd_utc(recorded_at_ms));
     let path = dir.join(&filename);
-    let _ = repair_torn_jsonl_file(&path)?;
-    rotate_and_prune(dir, &filename, &path, needed_bytes, max_file_bytes, stats)?;
+    let _ = repair_torn_family_file(&path, family)?;
+    rotate_and_prune(dir, family, &filename, &path, needed_bytes, max_file_bytes, stats)?;
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true);
     #[cfg(unix)]
@@ -1311,6 +1366,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let (tx, _rx) = sync_channel::<QueuedRecord>(1);
         let rec = Recorder {
+            family: RecordFamily::Cards,
             tx: Some(tx),
             worker: None,
             anonymous_nonce: "test".into(),
@@ -1375,6 +1431,7 @@ mod tests {
         };
         let sample_len = serde_json::to_vec(&mk(200).to_json()).unwrap().len() + 1;
         let rec = Recorder {
+            family: RecordFamily::Cards,
             tx: Some(tx),
             worker: None,
             anonymous_nonce: "test".into(),
@@ -1636,5 +1693,39 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(stats.written.load(Ordering::Relaxed), 0);
         assert_eq!(stats.write_errors.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn metrics_family_writes_its_own_0600_files_and_leaves_cards_alone() {
+        let dir = temp_dir("metrics-family");
+        let _ = fs::remove_dir_all(&dir);
+        let day1 = 1_795_543_200_000u64; // 2026-11-24
+        fs::create_dir_all(&dir).unwrap();
+        let cards = dir.join("cards-20261120.jsonl");
+        fs::write(&cards, "{\"not\": \"a card\"}\n").unwrap();
+        // A torn tail from a killed writer is cut back to the last whole line before appending.
+        let metrics_day1 = dir.join("metrics-20261124.jsonl");
+        fs::write(&metrics_day1, "{\"sample_seq\":0}\n{\"sample_se").unwrap();
+        {
+            let rec = Recorder::metrics(dir.clone(), 64, 200);
+            for i in 0..12u64 {
+                assert!(rec.record_value(day1 + i, &json!({"sample_seq": i + 1, "pad": 1_000_000_000u64})));
+            }
+        }
+        let lines: Vec<Value> = fs::read_to_string(&metrics_day1)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(!lines.is_empty());
+        assert!(dir.join("metrics-20261124.jsonl.1").exists(), "metrics rotate like cards");
+        assert_eq!(fs::read_to_string(&cards).unwrap(), "{\"not\": \"a card\"}\n", "cards files are not touched");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&metrics_day1).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
