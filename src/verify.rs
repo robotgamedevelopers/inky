@@ -286,10 +286,103 @@ pub fn verify_step_sampled(
 /// Tracks newly allocated unsealed draft blocks so a rejected tail releases blocks strictly past
 /// `accepted_end`, keeps `Window` blocks live across `EXT = 1024` until `accepted_end` actually
 /// passes the window, and never seals a rejected block.
+pub(crate) fn ensure_verify_span_blocks(
+    pools: &mut BlockPools,
+    tbl: &mut crate::blocks::BlockTable,
+    p0: usize,
+    t: usize,
+) -> Vec<(BlockKind, BlockIndex)> {
+    let lo_blk = p0 / BLOCK;
+    let hi_blk = (p0 + t - 1) / BLOCK;
+    let mut allocated = Vec::new();
+    for b in lo_blk..=hi_blk {
+        let bi = BlockIndex::new(b as u32);
+        for kind in [BlockKind::Full, BlockKind::Window] {
+            if let Some(entry) = tbl.get(kind, bi).expect("block in table range") {
+                let rec = pools.of(kind).record(entry.slot()).expect("slot record");
+                assert_eq!(rec.generation(), entry.generation(), "stale block entry");
+                assert!(!rec.sealed(), "verify/step must never write into a sealed {kind:?} block");
+            } else {
+                let pool = pools.of_mut(kind);
+                let slot = match pool.lowest_free() {
+                    Some(s) => s,
+                    None => pool.grow().expect("grow Layer 3 block pool for verify"),
+                };
+                let _ = pool.take(slot).expect("take zeroed slot for verify");
+                let gen = pool.record(slot).unwrap().generation();
+                tbl.fill(pool, bi, slot, gen)
+                    .expect("fill newly allocated verify block");
+                allocated.push((kind, bi));
+            }
+        }
+    }
+    allocated
+}
+
+pub(crate) fn prune_verify_expired_window(
+    pools: &mut BlockPools,
+    tbl: &mut crate::blocks::BlockTable,
+    end_pos: usize,
+) {
+    if end_pos == 0 {
+        return;
+    }
+    let min_win_blk = crate::blocks::first_live_window_block_at(end_pos, WINDOW, BLOCK);
+    if min_win_blk == 0 {
+        return;
+    }
+    for b in 0..min_win_blk {
+        let bi = BlockIndex::new(b as u32);
+        if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
+            tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
+        }
+    }
+}
+
+pub(crate) fn record_verify_step_one_metadata<D>(
+    pools: &mut BlockPools,
+    tbl: &mut crate::blocks::BlockTable,
+    written: &mut usize,
+    window_pos: &mut usize,
+    pos: usize,
+    retain_window_at: usize,
+    mut sync_dirty: D,
+) -> Result<(), String>
+where
+    D: FnMut(BlockKind, &crate::blocks::BlockPool, &mut crate::blocks::BlockTable) -> Result<usize, String>,
+{
+    let end = pos + 1;
+    *written = end;
+    let b = pos / BLOCK;
+    let bi = BlockIndex::new(b as u32);
+    let block_len = (end - b * BLOCK).min(BLOCK) as u32;
+    for kind in [BlockKind::Full, BlockKind::Window] {
+        let e = tbl.get(kind, bi).unwrap().expect("active block entry");
+        pools
+            .of_mut(kind)
+            .record_mut(e.slot())
+            .unwrap()
+            .set_length(block_len)
+            .expect("set block length");
+    }
+    let eff_win_pos = retain_window_at.min(end);
+    prune_verify_expired_window(pools, tbl, eff_win_pos);
+    *window_pos = eff_win_pos;
+    crate::blocks::validate_committed_blocks_at(tbl, pools, eff_win_pos, WINDOW, BLOCK)?;
+    if tbl.dirty_range(BlockKind::Full).is_some() {
+        sync_dirty(BlockKind::Full, &pools.full, tbl)?;
+    }
+    if tbl.dirty_range(BlockKind::Window).is_some() {
+        sync_dirty(BlockKind::Window, &pools.window, tbl)?;
+    }
+    Ok(())
+}
+
 pub struct PagedVerifyLane<'a> {
     pub eng: &'a Engine,
     pub lane: Lane,
     pub written: usize,
+    pub window_pos: usize,
 }
 
 impl<'a> PagedVerifyLane<'a> {
@@ -299,81 +392,61 @@ impl<'a> PagedVerifyLane<'a> {
             eng,
             lane,
             written: 0,
+            window_pos: 0,
         }
-    }
-
-    fn take_slot(pools: &mut BlockPools, kind: BlockKind) -> (crate::blocks::Slot, u32) {
-        let pool = pools.of_mut(kind);
-        let slot = match pool.lowest_free() {
-            Some(s) => s,
-            None => pool.grow().expect("grow Layer 3 block pool for verify"),
-        };
-        let _ = pool.take(slot).expect("take zeroed slot for verify");
-        let gen = pool.record(slot).unwrap().generation();
-        (slot, gen)
     }
 
     /// Ensure unsealed `Full` and `Window` blocks exist in `self.lane.block_table` for `[p0, p0 + t)`,
     /// returning the list of `(kind, BlockIndex)` entries newly allocated for this span.
     pub fn ensure_span_blocks(&self, p0: usize, t: usize) -> Vec<(BlockKind, BlockIndex)> {
-        let lo_blk = p0 / BLOCK;
-        let hi_blk = (p0 + t - 1) / BLOCK;
-        let mut allocated = Vec::new();
         let mut pools = self.eng.block_pool().borrow_mut();
         let mut tbl = self.lane.block_table().borrow_mut();
-        for b in lo_blk..=hi_blk {
-            let bi = BlockIndex::new(b as u32);
-            for kind in [BlockKind::Full, BlockKind::Window] {
-                if let Some(entry) = tbl.get(kind, bi).expect("block in table range") {
-                    let rec = pools.of(kind).record(entry.slot()).expect("slot record");
-                    assert_eq!(rec.generation(), entry.generation(), "stale block entry");
-                    assert!(!rec.sealed(), "verify/step must never write into a sealed {kind:?} block");
-                } else {
-                    let (slot, gen) = Self::take_slot(&mut pools, kind);
-                    tbl.fill(pools.of_mut(kind), bi, slot, gen)
-                        .expect("fill newly allocated verify block");
-                    allocated.push((kind, bi));
-                }
-            }
-        }
-        allocated
+        ensure_verify_span_blocks(&mut pools, &mut tbl, p0, t)
     }
 
-    /// Run one 1-token reference/prefill step at `pos` (`encode_spans` of `t = 1`), updating
-    /// `SlotRecord::length` and pruning expired `Window` blocks past `WINDOW = 1024`.
-    pub fn step_one(&mut self, pos: usize, logits: bool) -> Result<(), String> {
+    fn step_one_retaining_window_at(
+        &mut self,
+        pos: usize,
+        retain_window_at: usize,
+        logits: bool,
+    ) -> Result<(), String> {
         let _ = self.ensure_span_blocks(pos, 1);
         let cb = self.eng.gpu.cmd();
         self.eng
             .encode_spans(&cb, &[Span { lane: &self.lane, p0: pos, t: 1 }], logits, false);
         cb.commit();
         wait_completed(&cb, "paged step1", pos)?;
-        let end = pos + 1;
-        self.written = end;
-        let b = pos / BLOCK;
-        let bi = BlockIndex::new(b as u32);
-        let block_len = (end - b * BLOCK).min(BLOCK) as u32;
-        {
-            let tbl = self.lane.block_table().borrow();
-            let mut pools = self.eng.block_pool().borrow_mut();
-            for kind in [BlockKind::Full, BlockKind::Window] {
-                let e = tbl.get(kind, bi).unwrap().expect("active block entry");
-                pools
-                    .of_mut(kind)
-                    .record_mut(e.slot())
-                    .unwrap()
-                    .set_length(block_len)
-                    .expect("set block length");
-            }
-        }
-        self.prune_expired_window(end);
-        Ok(())
+        let mut pools = self.eng.block_pool().borrow_mut();
+        let mut tbl = self.lane.block_table().borrow_mut();
+        record_verify_step_one_metadata(
+            &mut pools,
+            &mut tbl,
+            &mut self.written,
+            &mut self.window_pos,
+            pos,
+            retain_window_at,
+            |kind, pool, tbl| Engine::upload_dirty_lane_table_kind(&self.lane, kind, pool, tbl),
+        )
+    }
+
+    /// Run one 1-token reference/decode step at `pos` (`encode_spans` of `t = 1`), updating
+    /// `SlotRecord::length` and retiring expired `Window` blocks past `pos + 1`.
+    pub fn step_one(&mut self, pos: usize, logits: bool) -> Result<(), String> {
+        self.step_one_retaining_window_at(pos, pos + 1, logits)
+    }
+
+    /// Encode anchor token `anchor_pos` while preserving `anchor_pos`'s required sliding window
+    /// (e.g. `Window` block `0` at `anchor_pos = 1086`, where `pos + 1 = 1087` would otherwise
+    /// retire block `0` before replay of `[1086, 1086 + 1 + k)` runs) until
+    /// [`Self::finish_verify_rollback`] completes the replay.
+    pub fn step_replay_anchor(&mut self, anchor_pos: usize, logits: bool) -> Result<(), String> {
+        self.step_one_retaining_window_at(anchor_pos, anchor_pos, logits)
     }
 
     /// Reconcile `BlockTable` and `BlockPools` after `rollback_verify` commits `accepted_end`:
     /// releases any newly allocated draft blocks strictly past `accepted_end`, leaves retained
-    /// blocks unsealed with exact `SlotRecord::length`, and prunes expired `Window` blocks ONLY
-    /// up to `accepted_end` (never to the rejected draft end!).
+    /// blocks unsealed with exact `SlotRecord::length`, and retires expired `Window` blocks
+    /// from `self.window_pos` up to `target_end` once replay completes.
     pub fn finish_verify_rollback(
         &mut self,
         allocated: &[(BlockKind, BlockIndex)],
@@ -385,56 +458,32 @@ impl<'a> PagedVerifyLane<'a> {
         } else {
             accepted_end
         };
-        {
+        let p0 = self.window_pos.min(pre_written.saturating_sub(1)).min(target_end);
+        let fin = {
             let mut pools = self.eng.block_pool().borrow_mut();
             let mut tbl = self.lane.block_table().borrow_mut();
-            for &(kind, bi) in allocated {
-                let blk_start = (bi.get() as usize) * BLOCK;
-                if blk_start >= target_end {
-                    match kind {
-                        BlockKind::Full => tbl.clear_kind_entry(&mut pools.full, bi).unwrap(),
-                        BlockKind::Window => tbl.clear_kind_entry(&mut pools.window, bi).unwrap(),
-                    }
-                }
-            }
-            if target_end > 0 {
-                let active_b = (target_end - 1) / BLOCK;
-                let bi = BlockIndex::new(active_b as u32);
-                let block_len = (target_end - active_b * BLOCK).min(BLOCK) as u32;
-                for kind in [BlockKind::Full, BlockKind::Window] {
-                    if let Some(e) = tbl.get(kind, bi).unwrap() {
-                        let rec = pools.of_mut(kind).record_mut(e.slot()).unwrap();
-                        assert!(!rec.sealed(), "verify must never seal active/rejected block");
-                        rec.set_length(block_len).unwrap();
-                    }
-                }
-            }
-        }
-        self.written = target_end;
-        // Sync any cleared draft-block GPU table entries back to `CLEARED_GPU_TABLE_ENTRY` (`u64::MAX`).
-        if target_end > 0 {
-            self.eng
-                .sync_lane_block_table(&self.lane, target_end - 1, 1);
-        }
-        self.prune_expired_window(target_end);
+            crate::blocks::finalize_verify_blocks_at(
+                &mut pools,
+                &mut tbl,
+                allocated,
+                p0,
+                target_end,
+                WINDOW,
+                BLOCK,
+                |_, _, _| {},
+                |kind, pool, tbl| Engine::upload_dirty_lane_table_kind(&self.lane, kind, pool, tbl),
+            )
+            .unwrap_or_else(|err| panic!("{err}"))
+        };
+        self.written = fin.committed_len;
+        self.window_pos = fin.committed_len;
     }
 
-    pub fn prune_expired_window(&self, end_pos: usize) {
-        if end_pos == 0 {
-            return;
-        }
-        let min_win_blk = end_pos.saturating_sub(WINDOW) / BLOCK;
-        if min_win_blk == 0 {
-            return;
-        }
+    pub fn prune_expired_window(&mut self, end_pos: usize) {
         let mut pools = self.eng.block_pool().borrow_mut();
         let mut tbl = self.lane.block_table().borrow_mut();
-        for b in 0..min_win_blk {
-            let bi = BlockIndex::new(b as u32);
-            if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
-                tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
-            }
-        }
+        prune_verify_expired_window(&mut pools, &mut tbl, end_pos);
+        self.window_pos = end_pos;
     }
 
     pub fn release(self) {
@@ -536,5 +585,143 @@ mod tests {
         assert_eq!(prod.propose(&hist, 0), Vec::<u32>::new());
         // Unseen suffix falls back deterministically.
         assert_eq!(prod.propose(&[1, 2, 88], 2), vec![99, 99]);
+    }
+
+    #[test]
+    fn paged_verify_replay_retains_anchor_1086_window_until_replay_completes() {
+        use crate::blocks::{BlockTable, CLEARED_GPU_TABLE_ENTRY, KVB_FP16};
+        use crate::engine::{sync_span_table_slices, validate_lane_block_span};
+
+        const ANCHOR: usize = 1086;
+        const K: usize = 3;
+        const N_BLOCKS: u32 = 20;
+
+        let setup_prefilled = || {
+            let mut pools = BlockPools::records_only_with_capacities(24, 24, KVB_FP16).unwrap();
+            let mut tbl = BlockTable::new(N_BLOCKS).unwrap();
+            let mut fg = vec![CLEARED_GPU_TABLE_ENTRY; N_BLOCKS as usize];
+            let mut wg = vec![CLEARED_GPU_TABLE_ENTRY; N_BLOCKS as usize];
+            let _ = ensure_verify_span_blocks(&mut pools, &mut tbl, 0, ANCHOR);
+            sync_span_table_slices(&mut tbl, &pools, 0, ANCHOR, &mut fg, &mut wg).unwrap();
+            for b in 0..=(ANCHOR - 1) / BLOCK {
+                let bi = BlockIndex::new(b as u32);
+                let blen = (ANCHOR - b * BLOCK).min(BLOCK) as u32;
+                for kind in [BlockKind::Full, BlockKind::Window] {
+                    let e = tbl.get(kind, bi).unwrap().unwrap();
+                    pools.of_mut(kind).record_mut(e.slot()).unwrap().set_length(blen).unwrap();
+                }
+            }
+            prune_verify_expired_window(&mut pools, &mut tbl, ANCHOR);
+            assert!(
+                tbl.get(BlockKind::Window, BlockIndex::new(0)).unwrap().is_some(),
+                "Window block 0 must remain live at anchor 1086"
+            );
+            (pools, tbl, fg, wg, ANCHOR, ANCHOR)
+        };
+
+        // 1. Negative control: ordinary step_one (`retain_window_at = ANCHOR + 1 = 1087`) retires Window block 0,
+        //    so replaying `[1086, 1090)` immediately fails with `missing required Window block 0`.
+        {
+            let (mut pools, mut tbl, mut fg, mut wg, mut written, mut win_pos) = setup_prefilled();
+            let _ = ensure_verify_span_blocks(&mut pools, &mut tbl, ANCHOR, 1);
+            sync_span_table_slices(&mut tbl, &pools, ANCHOR, 1, &mut fg, &mut wg).unwrap();
+            record_verify_step_one_metadata(
+                &mut pools,
+                &mut tbl,
+                &mut written,
+                &mut win_pos,
+                ANCHOR,
+                ANCHOR + 1,
+                |kind, pool, tbl| match kind {
+                    BlockKind::Full => tbl.sync_dirty_to_slice(kind, pool, &mut fg).map_err(|e| format!("{e}")),
+                    BlockKind::Window => tbl.sync_dirty_to_slice(kind, pool, &mut wg).map_err(|e| format!("{e}")),
+                },
+            )
+            .unwrap();
+            let _ = ensure_verify_span_blocks(&mut pools, &mut tbl, ANCHOR, 1 + K);
+            let err = validate_lane_block_span(&tbl, &pools, ANCHOR, 1 + K).unwrap_err();
+            assert_eq!(err, "Layer 3 span [1086, 1090) missing required Window block 0");
+        }
+
+        // 2. Reference 1-token path (`1086`, `1087`, `1088`) vs replay candidate (`step_replay_anchor` at `1086`,
+        //    replay `[1086, 1090)` with `n_keep = 2` -> `accepted_end = 1088`, then `1088`).
+        let (mut ref_pools, mut ref_tbl, mut ref_fg, mut ref_wg, mut ref_written, mut ref_win) = setup_prefilled();
+        for pos in [ANCHOR, ANCHOR + 1] {
+            let _ = ensure_verify_span_blocks(&mut ref_pools, &mut ref_tbl, pos, 1);
+            sync_span_table_slices(&mut ref_tbl, &ref_pools, pos, 1, &mut ref_fg, &mut ref_wg).unwrap();
+            record_verify_step_one_metadata(
+                &mut ref_pools,
+                &mut ref_tbl,
+                &mut ref_written,
+                &mut ref_win,
+                pos,
+                pos + 1,
+                |kind, pool, tbl| match kind {
+                    BlockKind::Full => tbl.sync_dirty_to_slice(kind, pool, &mut ref_fg).map_err(|e| format!("{e}")),
+                    BlockKind::Window => tbl.sync_dirty_to_slice(kind, pool, &mut ref_wg).map_err(|e| format!("{e}")),
+                },
+            )
+            .unwrap();
+        }
+        assert!(ref_tbl.get(BlockKind::Window, BlockIndex::new(0)).unwrap().is_none());
+
+        let (mut cand_pools, mut cand_tbl, mut cand_fg, mut cand_wg, mut cand_written, mut cand_win) =
+            setup_prefilled();
+        let _ = ensure_verify_span_blocks(&mut cand_pools, &mut cand_tbl, ANCHOR, 1);
+        sync_span_table_slices(&mut cand_tbl, &cand_pools, ANCHOR, 1, &mut cand_fg, &mut cand_wg).unwrap();
+        // Replay anchor preserves `retain_window_at = ANCHOR` (`1086`), keeping Window block 0 resident!
+        record_verify_step_one_metadata(
+            &mut cand_pools,
+            &mut cand_tbl,
+            &mut cand_written,
+            &mut cand_win,
+            ANCHOR,
+            ANCHOR,
+            |kind, pool, tbl| match kind {
+                BlockKind::Full => tbl.sync_dirty_to_slice(kind, pool, &mut cand_fg).map_err(|e| format!("{e}")),
+                BlockKind::Window => tbl.sync_dirty_to_slice(kind, pool, &mut cand_wg).map_err(|e| format!("{e}")),
+            },
+        )
+        .unwrap();
+        assert_eq!(cand_written, 1087);
+        assert_eq!(cand_win, 1086);
+        assert!(cand_tbl.get(BlockKind::Window, BlockIndex::new(0)).unwrap().is_some());
+
+        let pre_written = cand_written;
+        let allocated = ensure_verify_span_blocks(&mut cand_pools, &mut cand_tbl, ANCHOR, 1 + K);
+        // Span `[1086, 1090)` now validates cleanly with Window block 0 still resident!
+        sync_span_table_slices(&mut cand_tbl, &cand_pools, ANCHOR, 1 + K, &mut cand_fg, &mut cand_wg)
+            .expect("replay span [1086, 1090) must retain Window block 0");
+
+        let accepted_end = ANCHOR + 2; // 1088: rejects block 17 AND retires Window block 0!
+        let p0 = cand_win.min(pre_written.saturating_sub(1)).min(accepted_end);
+        let fin = crate::blocks::finalize_verify_blocks_to_slices_at(
+            &mut cand_pools,
+            &mut cand_tbl,
+            &allocated,
+            p0,
+            accepted_end,
+            WINDOW,
+            BLOCK,
+            &mut cand_fg,
+            &mut cand_wg,
+            |_, _, _| {},
+        )
+        .unwrap();
+        cand_written = fin.committed_len;
+        cand_win = fin.committed_len;
+        assert_eq!(cand_written, 1088);
+        assert_eq!(cand_win, 1088);
+        assert!(
+            cand_tbl.get(BlockKind::Window, BlockIndex::new(0)).unwrap().is_none(),
+            "Window block 0 must be retired once replay completes at 1088"
+        );
+        assert_eq!(cand_wg[0], CLEARED_GPU_TABLE_ENTRY);
+        assert!(
+            cand_tbl.get(BlockKind::Full, BlockIndex::new(17)).unwrap().is_none(),
+            "rejected draft block 17 must be released"
+        );
+        assert_eq!(cand_fg, ref_fg);
+        assert_eq!(cand_wg, ref_wg);
     }
 }

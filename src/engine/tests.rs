@@ -1559,6 +1559,124 @@ fn validate_lane_block_span_checks_interior_blocks_in_all_profiles() {
 }
 
 #[test]
+fn dspark_wide_verify_prune_and_sync_preserves_window_blocks_across_all_boundaries_and_n_keep() {
+    use crate::blocks::{BlockKind, BlockPools, BlockTable, BLOCK as KV_BLOCK, CLEARED_GPU_TABLE_ENTRY};
+    use crate::serve::block_cache::{LaneBlockState, ServeBlockCache};
+
+    const N_LANES: usize = 32;
+    const K: usize = 3;
+    const VERIFY_ROWS: usize = N_LANES * (1 + K); // 128 == MAX_SPANS actual dispatch limit
+    const { assert!(VERIFY_ROWS <= MAX_SPANS) };
+    const N_BLOCKS: u32 = 32; // 2,048 positions
+
+    // 1. Exhaustive boundary sweep across all n_keep in [0, 1, 2, 3, K + 1] and every offset p0 in 1020..1800
+    // (including 1086/1087, 1723..1727, etc., where p0 + n_keep == 1023 + 64 * (b + 1)) using records-only metadata pools.
+    for n_keep in [0usize, 1, 2, 3, K + 1] {
+        for p0 in (1020usize..1160).chain(1720..1792) {
+            let mut pools = BlockPools::records_only(128);
+            let mut cache = ServeBlockCache::new();
+            let mut tbl = BlockTable::new(N_BLOCKS).unwrap();
+            let mut state = LaneBlockState::default();
+            let mut full_gpu = vec![CLEARED_GPU_TABLE_ENTRY; N_BLOCKS as usize];
+            let mut win_gpu = vec![CLEARED_GPU_TABLE_ENTRY; N_BLOCKS as usize];
+
+            // Prefill [0, p0) cleanly through ServeBlockCache + pre-step sync.
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, p0).unwrap();
+            sync_span_table_slices(&mut tbl, &pools, 0, p0, &mut full_gpu, &mut win_gpu).unwrap();
+            let toks: Vec<u32> = (0..p0 as u32).collect();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut state, &toks, 0, p0, || vec![0u8; 16]);
+
+            // Allocate and sync verify span [p0, p0 + 1 + K), then finalize via the shared production helper.
+            let alloc = cache.ensure_span_blocks_tracking(&mut pools, &mut tbl, p0, 1 + K).unwrap();
+            sync_span_table_slices(&mut tbl, &pools, p0, 1 + K, &mut full_gpu, &mut win_gpu).unwrap();
+            let fin = cache
+                .finish_verify_span_to_slices(
+                    &mut pools,
+                    &mut tbl,
+                    &mut state,
+                    &alloc,
+                    p0,
+                    n_keep,
+                    &mut full_gpu,
+                    &mut win_gpu,
+                )
+                .unwrap_or_else(|e| panic!("post-verify finalize failed at p0={p0} n_keep={n_keep}: {e}"));
+            let committed = fin.committed_len;
+
+            // GPU shadow table must have no dangling non-CLEARED word where BlockTable cleared an entry.
+            for b in 0..N_BLOCKS {
+                let bi = crate::blocks::BlockIndex::new(b);
+                if tbl.get(BlockKind::Full, bi).unwrap().is_none() {
+                    assert_eq!(full_gpu[b as usize], CLEARED_GPU_TABLE_ENTRY, "dangling Full GPU entry at block {b}");
+                }
+                if tbl.get(BlockKind::Window, bi).unwrap().is_none() {
+                    assert_eq!(win_gpu[b as usize], CLEARED_GPU_TABLE_ENTRY, "dangling Window GPU entry at block {b}");
+                }
+            }
+
+            // Subsequent 1-token decode at `committed` must find every required Full and Window block resident!
+            cache.ensure_span_blocks(&mut pools, &mut tbl, committed, 1).unwrap();
+            sync_span_table_slices(&mut tbl, &pools, committed, 1, &mut full_gpu, &mut win_gpu)
+                .unwrap_or_else(|e| panic!("next decode failed after p0={p0} n_keep={n_keep} committed={committed}: {e}"));
+        }
+    }
+
+    // 2. Max-width 32-lane (32 * 4 = 128 == MAX_SPANS) simultaneous verify + decode step on records-only metadata pools.
+    let mut pools = BlockPools::records_only(2048);
+    let mut cache = ServeBlockCache::new();
+    struct WideVerifyLane {
+        tbl: BlockTable,
+        st: LaneBlockState,
+        fg: Vec<u64>,
+        wg: Vec<u64>,
+        p0: usize,
+    }
+    let mut lanes: Vec<WideVerifyLane> = (0..N_LANES)
+        .map(|i| {
+            let p0 = 1712 + i; // 32 spans 1712..1744 straddle 1723..1728 boundary within 128-row dispatch cap!
+            let mut tbl = BlockTable::new(N_BLOCKS).unwrap();
+            let mut st = LaneBlockState::default();
+            let mut fg = vec![CLEARED_GPU_TABLE_ENTRY; N_BLOCKS as usize];
+            let mut wg = vec![CLEARED_GPU_TABLE_ENTRY; N_BLOCKS as usize];
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, p0).unwrap();
+            sync_span_table_slices(&mut tbl, &pools, 0, p0, &mut fg, &mut wg).unwrap();
+            let toks: Vec<u32> = (0..p0 as u32).map(|x| x + (i as u32) * 10_000).collect();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &toks, 0, p0, || vec![0u8; 16]);
+            assert!((p0 / KV_BLOCK) <= N_BLOCKS as usize);
+            WideVerifyLane { tbl, st, fg, wg, p0 }
+        })
+        .collect();
+
+    let mut allocs = Vec::with_capacity(N_LANES);
+    for l in &mut lanes {
+        let alloc = cache.ensure_span_blocks_tracking(&mut pools, &mut l.tbl, l.p0, 1 + K).unwrap();
+        sync_span_table_slices(&mut l.tbl, &pools, l.p0, 1 + K, &mut l.fg, &mut l.wg).unwrap();
+        allocs.push(alloc);
+    }
+    for (idx, (l, alloc)) in lanes.iter_mut().zip(allocs).enumerate() {
+        let n_keep = 1 + (idx % (1 + K)); // exercises n_keep = 1, 2, 3, 4 simultaneously across all 32 lanes
+        let fin = cache
+            .finish_verify_span_to_slices(&mut pools, &mut l.tbl, &mut l.st, &alloc, l.p0, n_keep, &mut l.fg, &mut l.wg)
+            .unwrap();
+        l.p0 = fin.committed_len;
+    }
+    for l in &mut lanes {
+        cache.ensure_span_blocks(&mut pools, &mut l.tbl, l.p0, 1).unwrap();
+        sync_span_table_slices(&mut l.tbl, &pools, l.p0, 1, &mut l.fg, &mut l.wg).unwrap();
+    }
+
+    // 3. Negative control: clearing a STILL-REQUIRED Window block (>= first_live_window_block_at(1727) = 11)
+    // MUST be rejected by `sync_committed_table_slices`.
+    {
+        let l = &mut lanes[0];
+        let req_win = crate::blocks::first_live_window_block_at(l.p0, EXT, KV_BLOCK) as u32;
+        l.tbl.clear_kind_entry(&mut pools.window, crate::blocks::BlockIndex::new(req_win)).unwrap();
+        let err = sync_committed_table_slices(&mut l.tbl, &pools, l.p0, &mut l.fg, &mut l.wg).unwrap_err();
+        assert!(err.contains(&format!("missing required Window block {req_win}")), "unexpected error: {err}");
+    }
+}
+
+#[test]
 fn engine_slice_bounds_and_refcell_borrow_lifetime_guard() {
     assert_eq!(checked_byte_end(0, 4, 4, 16, "t"), Ok(16));
     assert!(checked_byte_end(1, 4, 4, 16, "t").is_err());
@@ -2065,6 +2183,7 @@ fn sync_lane_block_table_64_decode_positions_writes_once_then_63_zero_steps() {
     let slab = Rc::new(RefCell::new(BlockedSlab::new(32)));
     let slot_idx = slab.borrow_mut().alloc_slot(&gpu, 32);
     let lane = Lane {
+        test_drop_witness: None,
         kv_swa: RefCell::new(gpu.buffer(16)),
         kv_full: RefCell::new(gpu.buffer(16)),
         swa_cap: Cell::new(0),

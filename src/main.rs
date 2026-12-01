@@ -2952,7 +2952,11 @@ fn verify(o: &Opts) {
         // 4. Layer 3 paged verification & rollback across BOTH 64-token block boundary (`p0=62, k=3`)
         //    and 1024-token sliding-window boundary (`p0=1022, k=3`, proving rejected drafts past 1024
         //    keep `Window` block 0 intact and match 1-token paged `lane_hash` across Full + Window + CS!).
-        for (bname, anchor_p0) in [("block-boundary-62", 62usize), ("window-boundary-1022", 1022usize)] {
+        for (bname, anchor_p0) in [
+            ("block-boundary-62", 62usize),
+            ("window-boundary-1022", 1022usize),
+            ("window-retire-boundary-1086", 1086usize),
+        ] {
             let stream: Vec<u32> = (0..anchor_p0 + k + 4).map(|i| ((i * 23 + 7) % 1000) as u32).collect();
             // Paged 1-token reference stopping after rejecting middle draft (`n_keep = 2`, then correction token).
             let mut ref_paged = PagedVerifyLane::new(&eng, anchor_p0 + k + 8);
@@ -3011,7 +3015,7 @@ fn verify(o: &Opts) {
             }
             let cs_cand = eng.on(&cand_paged.lane).get_cs();
             assert_eq!(cs_cand, cs_anchor);
-            cand_paged.step_one(anchor_p0, false).unwrap();
+            cand_paged.step_replay_anchor(anchor_p0, false).unwrap();
             let pre_written = cand_paged.written;
             let allocated = cand_paged.ensure_span_blocks(anchor_p0, 1 + k);
             let bad_drafts = [d0, (corr + 1) % eng.n_vocab as u32, (corr + 2) % eng.n_vocab as u32];
@@ -8447,6 +8451,14 @@ fn main() {
             let path = raw.get(2).map(|s| s.as_str()).unwrap_or("specs/Kv4LayoutTraceData.tla");
             if let Err(e) = blocks::write_kv4_layout_trace(path) {
                 eprintln!("kv4-layout-trace: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("verify-window-trace") => {
+            let path = raw.get(2).map(|s| s.as_str()).unwrap_or("specs/VerifyWindowRingTraceData.tla");
+            if let Err(e) = blocks::write_verify_window_trace(path) {
+                eprintln!("verify-window-trace: {e}");
                 std::process::exit(1);
             }
             return;

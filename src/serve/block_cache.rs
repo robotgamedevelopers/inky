@@ -5,7 +5,7 @@
 //! - Pool-pressure admission guard keeping GPU memory bounded inside Metal working set
 
 use crate::blockbook::{EVERY, PROMPT};
-use crate::blocks::{BlockEntry, BlockIndex, BlockKind, BlockPools, BlockTable, Slot, BLOCK, FULL_PASSES, NKV, WINDOW};
+use crate::blocks::{BlockEntry, BlockIndex, BlockKind, BlockPool, BlockPools, BlockTable, Slot, VerifyBlockFinalize, BLOCK, FULL_PASSES, NKV, WINDOW};
 use crate::engine::EXT;
 use crate::prefix::{BlockHandles, EntryTree, PrefixTree, SealedId};
 use crate::spill::{
@@ -744,7 +744,7 @@ struct PendingRestore {
 /// Only blocks leaving the sliding window during this span need their table entries cleared.
 /// A cached prefix binds the still-live window at its checkpoint, so the same range applies on a hit.
 fn newly_expired_window_blocks(start: usize, end: usize) -> std::ops::Range<usize> {
-    let first_needed = |pos: usize| pos.saturating_sub(EXT - 1) / BLOCK;
+    let first_needed = |pos: usize| crate::blocks::first_live_window_block_at(pos, EXT, BLOCK);
     first_needed(start)..first_needed(end)
 }
 
@@ -4278,7 +4278,8 @@ impl ServeBlockCache {
     /// - Updates unsealed `SlotRecord::length` for retained blocks in `[p0, p0 + n_keep)` without
     ///   ever sealing speculative/decode blocks into `EntryTree`.
     /// - Prunes expired `Window` blocks ONLY up to `p0 + n_keep` (never to the rejected draft end).
-    pub fn finish_verify_span(
+    #[cfg(test)]
+    fn finish_verify_span(
         &mut self,
         pools: &mut BlockPools,
         tbl: &mut BlockTable,
@@ -4314,6 +4315,62 @@ impl ServeBlockCache {
         }
         state.written = accepted_end;
         self.prune_expired_window(pools, tbl, p0, accepted_end);
+    }
+
+    /// Execute post-verify draft release, retained block-length update, sliding-window retirement,
+    /// committed-head validation, and dirty GPU block-table upload through the single shared
+    /// [`crate::blocks::finalize_verify_blocks_at`] production helper.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_verify_span_and_sync<D>(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &mut BlockTable,
+        state: &mut LaneBlockState,
+        allocated: &[(BlockKind, BlockIndex)],
+        p0: usize,
+        n_keep: usize,
+        sync_dirty: D,
+    ) -> Result<VerifyBlockFinalize, String>
+    where
+        D: FnMut(BlockKind, &BlockPool, &mut BlockTable) -> Result<usize, String>,
+    {
+        let committed_len = p0 + n_keep;
+        let fin = crate::blocks::finalize_verify_blocks_at(
+            pools,
+            tbl,
+            allocated,
+            p0,
+            committed_len,
+            EXT,
+            BLOCK,
+            |_, _, _| {},
+            sync_dirty,
+        )?;
+        if n_keep > 0 {
+            state.written = fin.committed_len;
+        }
+        self.stats.window_pruned += fin.window_pruned;
+        Ok(fin)
+    }
+
+    /// Slice-backed wrapper around [`Self::finish_verify_span_and_sync`] for CPU/unit fixtures.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_verify_span_to_slices(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &mut BlockTable,
+        state: &mut LaneBlockState,
+        allocated: &[(BlockKind, BlockIndex)],
+        p0: usize,
+        n_keep: usize,
+        full_dst: &mut [u64],
+        win_dst: &mut [u64],
+    ) -> Result<VerifyBlockFinalize, String> {
+        self.finish_verify_span_and_sync(pools, tbl, state, allocated, p0, n_keep, |kind, pool, tbl| match kind {
+            BlockKind::Full => tbl.sync_dirty_to_slice(kind, pool, full_dst).map_err(|e| format!("{e}")),
+            BlockKind::Window => tbl.sync_dirty_to_slice(kind, pool, win_dst).map_err(|e| format!("{e}")),
+        })
     }
 
     /// Plan non-overlapping Zero-RoPE shifted-span `Full`-KV stitches (`>= MIN_STITCH_TOKENS` = `2,688`)
@@ -8821,6 +8878,70 @@ mod tests {
         let (at, _) = cache.match_and_bind(&mut pools, &mut tbl2, &mut st2, &turn2).expect("turn 2 resumes");
         assert_eq!(at, 3392);
         assert!(st2.stitched_approx && st2.approx_path, "classified approximate, as a RAM stitch is");
+        cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+    #[test]
+    fn finalize_verify_span_then_seal_decode_block_across_boundary_retains_later_reply_start() {
+        let mut pools = BlockPools::with_capacities(64, 64, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_approx_retain(true);
+        let owner = approx_twin("srv-salt", 0, Some("card-verify-seal"));
+
+        let prompt: Vec<u32> = (0..60u32).map(|i| 5_000 + i).collect();
+        let mut tbl = BlockTable::new(16).unwrap();
+        let mut fg = vec![crate::blocks::CLEARED_GPU_TABLE_ENTRY; 16];
+        let mut wg = vec![crate::blocks::CLEARED_GPU_TABLE_ENTRY; 16];
+        let mut st = LaneBlockState { namespace: 0, owner, prompt_len: prompt.len(), ..Default::default() };
+
+        cache.ensure_span_blocks(&mut pools, &mut tbl, 0, prompt.len()).unwrap();
+        tbl.sync_dirty_to_slice(BlockKind::Full, &pools.full, &mut fg).unwrap();
+        tbl.sync_dirty_to_slice(BlockKind::Window, &pools.window, &mut wg).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt, 0, prompt.len(), || fake_cs(0x10));
+
+        let mut history = prompt.clone();
+        history.push(6_000); // sampled at prefill end (pos 60)
+        for pos in [60usize, 61] {
+            cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+            tbl.sync_dirty_to_slice(BlockKind::Full, &pools.full, &mut fg).unwrap();
+            tbl.sync_dirty_to_slice(BlockKind::Window, &pools.window, &mut wg).unwrap();
+            cache.finish_decode_span(&mut pools, &mut tbl, &mut st, pos);
+            cache.seal_decode_block(&mut pools, &tbl, &mut st, &history, pos, || fake_cs(0x20));
+            history.push(6_001 + (pos - 60) as u32);
+        }
+
+        // Speculative verify step at p0 = 62 with k = 3, n_keep = 4 -> committed_len = 66 (crosses 64 without landing on 64).
+        let alloc = cache.ensure_span_blocks_tracking(&mut pools, &mut tbl, 62, 4).unwrap();
+        tbl.sync_dirty_to_slice(BlockKind::Full, &pools.full, &mut fg).unwrap();
+        tbl.sync_dirty_to_slice(BlockKind::Window, &pools.window, &mut wg).unwrap();
+        let fin = cache
+            .finish_verify_span_to_slices(&mut pools, &mut tbl, &mut st, &alloc, 62, 4, &mut fg, &mut wg)
+            .expect("finalize_verify_blocks_at across block 0 -> 1");
+        assert_eq!(fin.committed_len, 66);
+        history.extend_from_slice(&[7_000, 7_001, 7_002, 7_003]);
+        cache.seal_decode_block(&mut pools, &tbl, &mut st, &history, 65, || fake_cs(0xAA));
+        assert!(st.approx_path, "crossing block 0 inside verify enters twin path and seals block 0");
+        assert_eq!(st.sealed.len(), 1);
+        assert!(st.turn_ckpt.is_none(), "non-aligned end=66 must not record a misaligned cs at 64");
+
+        // Continue decoding [66..128) to complete block 1 at pos = 127 (end = 128).
+        for pos in 66usize..128 {
+            cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+            cache.finish_decode_span(&mut pools, &mut tbl, &mut st, pos);
+            cache.seal_decode_block(&mut pools, &tbl, &mut st, &history, pos, || fake_cs(0xBB));
+            history.push(8_000 + pos as u32);
+        }
+        assert_eq!(st.sealed.len(), 2);
+        cache.release_lane(&mut pools, &mut tbl, &mut st);
+
+        let mut turn2 = history[..128].to_vec();
+        turn2.extend((0..40u32).map(|i| 9_000 + i));
+        let mut tbl2 = BlockTable::new(16).unwrap();
+        let mut st2 = LaneBlockState { namespace: 0, owner, ..Default::default() };
+        let (at, cs) = cache.match_and_bind(&mut pools, &mut tbl2, &mut st2, &turn2).expect("turn 2 resumes at 128");
+        assert_eq!(at, 128);
+        assert_eq!(cs, fake_cs(0xBB));
         cache.release_lane(&mut pools, &mut tbl2, &mut st2);
         cache.shutdown(&mut pools);
         assert_zero_pool_leaks(&pools);

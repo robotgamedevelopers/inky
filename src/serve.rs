@@ -305,8 +305,15 @@ impl SpillTelemetry {
 #[derive(Default)]
 struct DsparkTelemetry {
     draft_k: AtomicUsize,
+    /// Per-lane finalized verify count (retained as denominator for `dspark_accepted_tokens_per_verify_step`).
     verify_steps: AtomicU64,
+    /// Per-batch completed speculative verify dispatch count (same batch unit as the `*_fallbacks` counters).
+    verify_batches: AtomicU64,
     capacity_fallbacks: AtomicU64,
+    zero_draft_fallbacks: AtomicU64,
+    ineligible_fallbacks: AtomicU64,
+    /// Per-batch fallback count when `ensure_span_blocks_tracking` hits Layer 3 block-pool pressure.
+    alloc_fallbacks: AtomicU64,
     draft_tokens_proposed: AtomicU64,
     draft_tokens_accepted: AtomicU64,
     tokens_emitted_verify: AtomicU64,
@@ -406,6 +413,7 @@ const JOB_OUTPUT_EVENTS: usize = 256;
 struct JobOutputState {
     queued: AtomicUsize,
     cancelled: AtomicBool,
+    terminal_sent: AtomicBool,
 }
 
 struct JobOutput {
@@ -440,6 +448,10 @@ impl JobOutput {
 
     fn send(&self, event: Ev) -> Result<(), ()> {
         if self.cancelled() {
+            return Err(());
+        }
+        let is_terminal = matches!(event, Ev::Done { .. } | Ev::Err(_) | Ev::Failed(_));
+        if is_terminal && self.state.terminal_sent.swap(true, Ordering::AcqRel) {
             return Err(());
         }
         let counts = matches!(event, Ev::Tok(_) | Ev::Alive);
@@ -762,6 +774,8 @@ struct SchedulerHealth {
     last_error: Mutex<Option<String>>,
     /// `--prefill-share` percent and the planner's contended step time, after the latest charge.
     share: Mutex<(u32, crate::scheduler::ShareStats)>,
+    #[cfg(test)]
+    test_gpu_gate: Mutex<Option<Arc<TestGpuCompletionGate>>>,
 }
 
 impl Default for SchedulerHealth {
@@ -782,6 +796,8 @@ impl SchedulerHealth {
             gpu_step_timeout_ns: AtomicU64::new(DEFAULT_GPU_STEP_TIMEOUT.as_nanos() as u64),
             last_error: Mutex::new(None),
             share: Mutex::new((0, crate::scheduler::ShareStats::default())),
+            #[cfg(test)]
+            test_gpu_gate: Mutex::new(None),
         }
     }
 
@@ -791,6 +807,16 @@ impl SchedulerHealth {
         h.stall_threshold_ns.store(stall_threshold.as_nanos() as u64, Ordering::Relaxed);
         h.gpu_step_timeout_ns.store(gpu_step_timeout.as_nanos() as u64, Ordering::Relaxed);
         h
+    }
+
+    #[cfg(test)]
+    fn set_test_gpu_gate(&self, gate: Option<Arc<TestGpuCompletionGate>>) {
+        *self.test_gpu_gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
+    }
+
+    #[cfg(test)]
+    fn test_gpu_gate(&self) -> Option<Arc<TestGpuCompletionGate>> {
+        self.test_gpu_gate.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn rel_ns(&self, now: Instant) -> u64 {
@@ -866,13 +892,177 @@ struct DeferralCounters {
     step_pool_deferrals: AtomicU64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GpuWaitError {
+    /// Metal reported `MTLCommandBufferStatus::Error` (terminal — GPU is no longer writing).
+    Terminal(String),
+    /// Deadline expired while Metal still reported a nonterminal status
+    /// (`NotEnqueued | Enqueued | Committed | Scheduled`) — GPU may still be writing.
+    NonTerminalTimeout(String),
+}
+
+impl GpuWaitError {
+    #[cfg(test)]
+    fn into_message(self) -> String {
+        match self {
+            Self::Terminal(msg) | Self::NonTerminalTimeout(msg) => msg,
+        }
+    }
+}
+
+#[inline]
+fn is_terminal_cb_status(status: MTLCommandBufferStatus) -> bool {
+    matches!(status, MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
+}
+
+#[cfg(test)]
+enum TestGpuSignal {
+    PassThrough,
+    ObserveRealStatus,
+    HoldScheduled,
+    ReleaseCompletedOnce,
+    TerminalErrorOnce(Option<String>),
+}
+
+#[cfg(test)]
+type PinHoldInspector = Box<dyn FnOnce(&Engine, &[LaneS]) + Send>;
+
+#[cfg(test)]
+struct TestGpuCompletionGate {
+    stage: &'static str,
+    held_timeout: Option<Duration>,
+    signal: Mutex<TestGpuSignal>,
+    entered_pin_hold: (Mutex<bool>, Condvar),
+    on_pin_hold: Mutex<Option<PinHoldInspector>>,
+}
+
+#[cfg(test)]
+impl TestGpuCompletionGate {
+    fn hold_scheduled(
+        stage: &'static str,
+        held_timeout: Duration,
+        on_pin_hold: impl FnOnce(&Engine, &[LaneS]) + Send + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            stage,
+            held_timeout: Some(held_timeout),
+            signal: Mutex::new(TestGpuSignal::HoldScheduled),
+            entered_pin_hold: (Mutex::new(false), Condvar::new()),
+            on_pin_hold: Mutex::new(Some(Box::new(on_pin_hold))),
+        })
+    }
+
+    fn observe_real_status_with_timeout(stage: &'static str, timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            stage,
+            held_timeout: Some(timeout),
+            signal: Mutex::new(TestGpuSignal::ObserveRealStatus),
+            entered_pin_hold: (Mutex::new(false), Condvar::new()),
+            on_pin_hold: Mutex::new(None),
+        })
+    }
+
+    fn terminal_error_once(stage: &'static str, desc: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            stage,
+            held_timeout: None,
+            signal: Mutex::new(TestGpuSignal::TerminalErrorOnce(desc)),
+            entered_pin_hold: (Mutex::new(false), Condvar::new()),
+            on_pin_hold: Mutex::new(None),
+        })
+    }
+
+    fn timeout_override(&self, stage: &str) -> Option<Duration> {
+        if stage != self.stage {
+            return None;
+        }
+        let sig = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(&*sig, TestGpuSignal::HoldScheduled | TestGpuSignal::ObserveRealStatus)
+            .then_some(self.held_timeout)
+            .flatten()
+    }
+
+    fn poll(&self, cb: &CmdBuf, stage: &str) -> Option<(MTLCommandBufferStatus, Option<String>)> {
+        if stage != self.stage {
+            return None;
+        }
+        let mut sig = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *sig {
+            TestGpuSignal::PassThrough | TestGpuSignal::ObserveRealStatus => None,
+            TestGpuSignal::HoldScheduled => Some((MTLCommandBufferStatus::Scheduled, None)),
+            TestGpuSignal::ReleaseCompletedOnce => {
+                *sig = TestGpuSignal::PassThrough;
+                drop(sig);
+                cb.waitUntilCompleted();
+                Some((MTLCommandBufferStatus::Completed, None))
+            }
+            TestGpuSignal::TerminalErrorOnce(desc) => {
+                let desc = desc.take();
+                *sig = TestGpuSignal::PassThrough;
+                drop(sig);
+                cb.waitUntilCompleted();
+                Some((MTLCommandBufferStatus::Error, desc))
+            }
+        }
+    }
+
+    fn notify_pin_hold(&self, stage: &str, eng: &Engine, lanes: &[LaneS]) {
+        if stage != self.stage {
+            return;
+        }
+        if let Some(inspect) = self.on_pin_hold.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            inspect(eng, lanes);
+        }
+        let (lock, cvar) = &self.entered_pin_hold;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+
+    fn entered_pin_hold(&self) -> bool {
+        *self.entered_pin_hold.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_entered_pin_hold(&self, timeout: Duration) {
+        let (lock, cvar) = &self.entered_pin_hold;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (_guard, wait_res) = cvar
+            .wait_timeout_while(guard, timeout, |entered| !*entered)
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(!wait_res.timed_out(), "timed out waiting for scheduler to enter nonterminal pin-hold");
+    }
+
+    fn release_completed(&self) {
+        *self.signal.lock().unwrap_or_else(|e| e.into_inner()) = TestGpuSignal::ReleaseCompletedOnce;
+    }
+}
+
+fn poll_committed_cb_status(
+    cb: &CmdBuf,
+    #[allow(unused_variables)] stage: &str,
+    #[allow(unused_variables)] health: Option<&SchedulerHealth>,
+) -> (MTLCommandBufferStatus, Option<String>) {
+    #[cfg(test)]
+    if let Some(gate) = health.and_then(SchedulerHealth::test_gpu_gate) {
+        if let Some(overridden) = gate.poll(cb, stage) {
+            return overridden;
+        }
+    }
+    let st = cb.status();
+    let desc = if st == MTLCommandBufferStatus::Error {
+        cb.error().map(|e| e.localizedDescription().to_string())
+    } else {
+        None
+    };
+    (st, desc)
+}
+
 fn wait_for_gpu_completion(
     stage: &str,
     timeout: Duration,
     mut now: impl FnMut() -> Instant,
     mut poll: impl FnMut() -> (MTLCommandBufferStatus, Option<String>),
     mut sleep_fn: impl FnMut(Duration),
-) -> Result<(), String> {
+) -> Result<(), GpuWaitError> {
     let start = now();
     let deadline = start + timeout;
     loop {
@@ -885,14 +1075,14 @@ fn wait_for_gpu_completion(
                 } else {
                     eprintln!("[serve] Metal {stage} failed ({status:?})");
                 }
-                return Err(format!("Metal {stage} failed"));
+                return Err(GpuWaitError::Terminal(format!("Metal {stage} failed")));
             }
             _ => {
                 let cur = now();
                 if cur >= deadline {
                     let msg = format!("Metal {stage} timed out after {}ms", timeout.as_millis());
                     eprintln!("[serve] {msg} ({status:?})");
-                    return Err(msg);
+                    return Err(GpuWaitError::NonTerminalTimeout(msg));
                 }
                 let rem = deadline.saturating_duration_since(cur);
                 sleep_fn(Duration::from_micros(100).min(rem));
@@ -904,36 +1094,33 @@ fn wait_for_gpu_completion(
 /// Wait for an already-committed `MTLCommandBuffer` up to `DEFAULT_GPU_STEP_TIMEOUT`.
 #[cfg(test)]
 fn wait_committed_step(cb: &CmdBuf, stage: &str) -> Result<(), String> {
-    wait_committed_step_bounded(cb, stage, DEFAULT_GPU_STEP_TIMEOUT, None)
+    wait_committed_step_bounded(cb, stage, DEFAULT_GPU_STEP_TIMEOUT, None).map_err(GpuWaitError::into_message)
 }
 
 /// Wait for an already-committed `MTLCommandBuffer` up to `timeout` and inspect its completion status.
 fn wait_committed_step_bounded(
     cb: &CmdBuf,
     stage: &str,
-    timeout: Duration,
+    #[allow(unused_mut)] mut timeout: Duration,
     health: Option<&SchedulerHealth>,
-) -> Result<(), String> {
+) -> Result<(), GpuWaitError> {
+    #[cfg(test)]
+    if let Some(gate) = health.and_then(SchedulerHealth::test_gpu_gate) {
+        if let Some(overridden) = gate.timeout_override(stage) {
+            timeout = overridden;
+        }
+    }
     let res = wait_for_gpu_completion(
         stage,
         timeout,
         Instant::now,
-        || {
-            let st = cb.status();
-            let desc = if st == MTLCommandBufferStatus::Error {
-                cb.error().map(|e| e.localizedDescription().to_string())
-            } else {
-                None
-            };
-            (st, desc)
-        },
+        || poll_committed_cb_status(cb, stage, health),
         std::thread::sleep,
     );
     if let Some(health) = health {
         match &res {
-            Ok(()) => health.end_step_ok(Instant::now()),
-            Err(msg) if msg.contains("timed out") => health.end_step_failed(Instant::now(), msg.clone()),
-            Err(_) => health.end_step_ok(Instant::now()),
+            Ok(()) | Err(GpuWaitError::Terminal(_)) => health.end_step_ok(Instant::now()),
+            Err(GpuWaitError::NonTerminalTimeout(msg)) => health.end_step_failed(Instant::now(), msg.clone()),
         }
     }
     res
@@ -1040,6 +1227,40 @@ fn release_cancelled_waiting(
     }
 }
 
+/// Roll back `Engine` speculative KV/`cs`/tokens FIRST (without holding any `block_pool` or
+/// `block_table` borrow across `rollback_verify`!) and THEN acquire the pool/table borrows inside
+/// [`Engine::finalize_verify_lane`] to release rejected blocks, retire expired `Window` blocks,
+/// and upload dirty GPU table entries.
+fn rollback_and_finalize_verify_lane(
+    eng: &Engine,
+    cache: &mut ServeBlockCache,
+    lane: &Lane,
+    blocks: &mut LaneBlockState,
+    si: usize,
+    allocated: &[(crate::blocks::BlockKind, crate::blocks::BlockIndex)],
+    p0: usize,
+    n_keep: usize,
+) -> crate::blocks::VerifyBlockFinalize {
+    eng.rollback_verify(lane, si, n_keep);
+    eng.finalize_verify_lane(cache, lane, blocks, allocated, p0, n_keep)
+}
+
+/// Terminal verify-wait error cleanup: roll back every span before borrowing `block_pool` for
+/// cache finalization so a rejected paged tail never double-borrows `Engine::block_pool`.
+fn cleanup_failed_verify_wait(
+    eng: &Engine,
+    cache: &mut ServeBlockCache,
+    lanes: &mut [LaneS],
+    allocated_per_lane: Vec<(usize, Vec<(crate::blocks::BlockKind, crate::blocks::BlockIndex)>)>,
+    p0_of_span: impl Fn(usize) -> usize,
+) {
+    for (si, (i, alloc)) in allocated_per_lane.into_iter().enumerate() {
+        let p0 = p0_of_span(si);
+        let l = &mut lanes[i];
+        rollback_and_finalize_verify_lane(eng, cache, &l.lane, &mut l.blocks, si, &alloc, p0, 0);
+    }
+}
+
 fn fail_step(
     eng: &Engine,
     cache: &mut ServeBlockCache,
@@ -1053,6 +1274,109 @@ fn fail_step(
     for i in affected {
         lanes[i].fail(eng, cache, error.clone(), metrics, tick_seq);
     }
+}
+
+fn notify_step_lanes_without_reclaim(
+    lanes: &[LaneS],
+    affected: impl IntoIterator<Item = usize>,
+    message: &str,
+) {
+    for i in affected {
+        if let Some(a) = lanes[i].job.as_ref() {
+            let _ = a.job.out.send(Ev::Failed(message.to_string()));
+        }
+    }
+}
+
+fn fail_queued_jobs(queue: &mut VecDeque<QueuedJob>, metrics: &Mutex<Counters>, message: &str) {
+    let count = queue.len();
+    if count == 0 {
+        return;
+    }
+    for queued in queue.drain(..) {
+        let _ = queued.job.out.send(Ev::Failed(message.to_string()));
+    }
+    let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner());
+    m.queued = m.queued.saturating_sub(count);
+}
+
+enum NonTerminalWaitOutcome {
+    ReachedTerminal,
+    WorkerShutdown,
+}
+
+/// Hold all `Lane`s, `BlockTable`s, draft allocations, and `BlockPools` slots strictly pinned
+/// while a timed-out `MTLCommandBuffer` remains in a nonterminal state, until either Metal
+/// reaches a terminal state (`Completed | Error`, safe to run rollback/release) or the worker's
+/// job channel disconnects (`WorkerShutdown`, exit without reclaiming live GPU resources).
+fn await_terminal_or_worker_shutdown(
+    cb: &CmdBuf,
+    stage: &str,
+    rx: &Receiver<Job>,
+    queue: &mut VecDeque<QueuedJob>,
+    metrics: &Mutex<Counters>,
+    health: &SchedulerHealth,
+    timeout_msg: &str,
+    #[cfg(test)] eng: &Engine,
+    #[cfg(test)] lanes: &[LaneS],
+) -> NonTerminalWaitOutcome {
+    fail_queued_jobs(queue, metrics, timeout_msg);
+    #[cfg(test)]
+    if let Some(gate) = health.test_gpu_gate() {
+        gate.notify_pin_hold(stage, eng, lanes);
+    }
+    loop {
+        let (status, err_desc) = poll_committed_cb_status(cb, stage, Some(health));
+        if is_terminal_cb_status(status) {
+            if let Some(desc) = err_desc {
+                eprintln!("[serve] Metal {stage} reached terminal {status:?} after timeout: {desc}");
+            } else {
+                eprintln!("[serve] Metal {stage} reached terminal {status:?} after timeout");
+            }
+            return NonTerminalWaitOutcome::ReachedTerminal;
+        }
+        loop {
+            match rx.try_recv() {
+                Ok(j) => queue.push_back(QueuedJob::new(j)),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    fail_queued_jobs(queue, metrics, timeout_msg);
+                    return NonTerminalWaitOutcome::WorkerShutdown;
+                }
+            }
+        }
+        fail_queued_jobs(queue, metrics, timeout_msg);
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// Exit the scheduler worker when `rx` disconnects while a timed-out GPU command buffer is still
+/// nonterminal: notify any remaining admitted clients, mark `/health` stopped, and pin `(cb, lanes)`
+/// on `Engine` without calling `cleanup_scheduler`, `rollback_verify`, or `release_lane`.
+/// `<Engine as Drop>::drop` drains the pinned command buffer(s) to a terminal GPU state before any
+/// `Lane` or `Engine` buffer/pool/slab/mmap resource is released.
+fn shutdown_with_nonterminal_gpu(
+    eng: &Engine,
+    cb: CmdBuf,
+    stage: &'static str,
+    mut lanes: Vec<LaneS>,
+    health: &SchedulerHealth,
+    active_lanes: &AtomicUsize,
+    metrics: &Mutex<Counters>,
+    message: &str,
+) {
+    eprintln!(
+        "[serve] worker disconnected while Metal {stage} command buffer remained nonterminal; pinning resources until Engine teardown"
+    );
+    health.mark_stopped();
+    for l in &mut lanes {
+        if let Some(active) = l.job.take() {
+            let _ = active.job.out.send(Ev::Failed(message.to_string()));
+            metrics.lock().unwrap_or_else(|e| e.into_inner()).release(Instant::now());
+        }
+    }
+    active_lanes.store(0, Ordering::Relaxed);
+    eng.pin_nonterminal_step(cb, lanes.into_iter().map(|l| l.lane).collect());
 }
 
 fn cleanup_scheduler(eng: &Engine, lanes: &mut [LaneS], cache: &mut ServeBlockCache) {
@@ -1589,9 +1913,13 @@ fn scheduler(
                 eng.on(&lanes[i].lane).set_tokens(0, &j.toks);
                 health.end_step_ok(Instant::now());
                 timing.prep = prep_began.elapsed();
-                let sampler = Sampler::new(j.temp, j.top_k, j.top_p, eng.softcap, j.seed);
+                let draft_sc = dspark_rt
+                    .as_ref()
+                    .map_or(eng.softcap, |rt| rt.drafter.draft_softcap());
+                let sampler = Sampler::new(j.temp, j.top_k, j.top_p, eng.softcap, j.seed)
+                    .with_draft_softcap(draft_sc);
                 // once per request, not per round and not per emitted token
-                let draft_sampler = Sampler::draft(j.temp, j.top_k, j.top_p, eng.softcap, j.seed);
+                let draft_sampler = Sampler::draft(j.temp, j.top_k, j.top_p, draft_sc, j.seed);
                 let think = ThinkBudget::new(j.thinking_budget);
                 let tool_grammar =
                     j.tool_catalog.as_ref().map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()));
@@ -2024,13 +2352,49 @@ fn scheduler(
                 cb.commit();
                 let waiting_cancelled =
                     overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
-                if let Err(e) = wait_committed_step_bounded(&cb, "prefill", health.gpu_step_timeout(), Some(&health)) {
+                if let Err(wait_err) =
+                    wait_committed_step_bounded(&cb, "prefill", health.gpu_step_timeout(), Some(&health))
+                {
+                    let msg = match wait_err {
+                        GpuWaitError::Terminal(msg) => msg,
+                        GpuWaitError::NonTerminalTimeout(msg) => {
+                            notify_step_lanes_without_reclaim(&lanes, live_sp.iter().map(|&(i, _, _)| i), &msg);
+                            match await_terminal_or_worker_shutdown(
+                                &cb,
+                                "prefill",
+                                &rx,
+                                &mut queue,
+                                metrics,
+                                &health,
+                                &msg,
+                                #[cfg(test)]
+                                eng,
+                                #[cfg(test)]
+                                &lanes,
+                            ) {
+                                NonTerminalWaitOutcome::ReachedTerminal => msg,
+                                NonTerminalWaitOutcome::WorkerShutdown => {
+                                    shutdown_with_nonterminal_gpu(
+                                        eng,
+                                        cb,
+                                        "prefill",
+                                        lanes,
+                                        &health,
+                                        &active_lanes,
+                                        metrics,
+                                        &msg,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    };
                     fail_step(
                         eng,
                         &mut cache,
                         &mut lanes,
                         live_sp.iter().map(|&(i, _, _)| i),
-                        e,
+                        msg,
                         metrics,
                         &mut tick_seq,
                     );
@@ -2134,18 +2498,23 @@ fn scheduler(
                             let p0 = a.n_past;
                             let rem_tokens = a.job.max.saturating_sub(a.gen);
                             let rem_ctx = eng.max_ctx.saturating_sub(p0 + 2);
-                            let max_k = rem_tokens.saturating_sub(1).min(rem_ctx).min(ds_rt.draft_k);
+                            let raw_max_k = rem_tokens.saturating_sub(1).min(rem_ctx).min(ds_rt.draft_k);
                             let think_ok = a.think.budget == 0
                                 || !a.think.in_think
                                 || a.think.used + ds_rt.draft_k < a.think.budget;
                             let grammar_ok = !a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
-                            let eligible = a.n_past >= a.pf_end
+                            let base_ok = a.n_past >= a.pf_end
                                 && a.pending.is_some()
                                 && a.job.loopcd_omega == 0.0
                                 && think_ok
                                 && grammar_ok
-                                && max_k >= 1;
-                            VerifyLaneEligibility { lane: i, p0, max_k, kv_cap: eng.max_ctx, eligible }
+                                && raw_max_k >= 1;
+                            let has_hit = base_ok
+                                && ds_rt
+                                    .drafter
+                                    .has_suffix_hit(&a.history, a.think.ban_token(&sp));
+                            let max_k = if has_hit { raw_max_k } else { 0 };
+                            VerifyLaneEligibility { lane: i, p0, max_k, kv_cap: eng.max_ctx, eligible: base_ok }
                         })
                         .collect();
                     match select_verify_or_decode_fallback(
@@ -2155,15 +2524,47 @@ fn scheduler(
                         eng.verify_row_capacity(),
                         eng.hgemm,
                     ) {
-                        DecodeStepDispatch::FallbackDecode { reason, .. } => {
-                            if matches!(reason, VerifyFallbackReason::CapacityExceeded { .. }) {
+                        DecodeStepDispatch::FallbackDecode { reason, .. } => match reason {
+                            VerifyFallbackReason::CapacityExceeded { .. } => {
                                 ds_rt.telemetry.capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
                             }
-                        }
-                        DecodeStepDispatch::Verify { lanes: v_lanes, k } => {
-                            if eng.check_verify_capacity(v_lanes.len(), k).is_err() {
+                            VerifyFallbackReason::ZeroDraftBudget => {
+                                ds_rt.telemetry.zero_draft_fallbacks.fetch_add(1, Ordering::Relaxed);
+                            }
+                            VerifyFallbackReason::IneligibleLane | VerifyFallbackReason::MultiSpanRequiresHgemm => {
+                                ds_rt.telemetry.ineligible_fallbacks.fetch_add(1, Ordering::Relaxed);
+                            }
+                        },
+                        DecodeStepDispatch::Verify { lanes: v_lanes, k: max_shared_k } => {
+                            let mut proposals = Vec::with_capacity(v_lanes.len());
+                            for &i in &v_lanes {
+                                let a = lanes[i].job.as_mut().unwrap();
+                                let p0 = a.n_past;
+                                let need_logits = !a.sampler.greedy();
+                                let ban = a.think.ban_token(&sp);
+                                let prop = ds_rt.drafter.propose(
+                                    &a.history,
+                                    max_shared_k,
+                                    need_logits,
+                                    ban,
+                                    &mut a.draft_sampler,
+                                );
+                                proposals.push((p0, ban, prop));
+                            }
+                            let k = proposals
+                                .iter()
+                                .map(|(_, _, p)| p.tokens.len())
+                                .min()
+                                .unwrap_or(0)
+                                .min(max_shared_k);
+                            if k == 0 {
+                                ds_rt.telemetry.zero_draft_fallbacks.fetch_add(1, Ordering::Relaxed);
+                            } else if eng.check_verify_capacity(v_lanes.len(), k).is_err() {
                                 ds_rt.telemetry.capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
                             } else {
+                                for (_, _, prop) in &mut proposals {
+                                    prop.truncate(k, eng.n_vocab);
+                                }
                                 let mut allocated_per_lane: Vec<(
                                     usize,
                                     Vec<(crate::blocks::BlockKind, crate::blocks::BlockIndex)>,
@@ -2190,25 +2591,13 @@ fn scheduler(
                                                     .expect("rollback verify pool-pressure allocation");
                                             }
                                         }
+                                        ds_rt.telemetry.alloc_fallbacks.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
                                 if alloc_ok {
-                                    let mut proposals = Vec::with_capacity(v_lanes.len());
-                                    for &i in &v_lanes {
-                                        let a = lanes[i].job.as_mut().unwrap();
-                                        let anchor = a.pending.unwrap();
-                                        let p0 = a.n_past;
-                                        let need_logits = !a.sampler.greedy();
-                                        let ban = a.think.ban_token(&sp);
-                                        let prop = ds_rt.drafter.propose(
-                                            &a.history,
-                                            k,
-                                            need_logits,
-                                            ban,
-                                            &mut a.draft_sampler,
-                                        );
+                                    for (&i, &(p0, _, _)) in v_lanes.iter().zip(&proposals) {
+                                        let anchor = lanes[i].job.as_ref().unwrap().pending.unwrap();
                                         eng.on(&lanes[i].lane).set_tokens(p0, &[anchor]);
-                                        proposals.push((p0, ban, prop));
                                     }
                                     let spans: Vec<Span> = v_lanes
                                         .iter()
@@ -2244,35 +2633,63 @@ fn scheduler(
                                             &mut cache,
                                             metrics,
                                         );
-                                        if let Err(e) = wait_committed_step_bounded(
+                                        if let Err(wait_err) = wait_committed_step_bounded(
                                             &cb,
                                             "verify",
                                             health.gpu_step_timeout(),
                                             Some(&health),
                                         ) {
-                                            {
-                                                let mut pools = eng.block_pool().borrow_mut();
-                                                for (si, (i, alloc)) in allocated_per_lane.into_iter().enumerate() {
-                                                    let p0 = proposals[si].0;
-                                                    let l = &mut lanes[i];
-                                                    eng.rollback_verify(&l.lane, si, 0);
-                                                    let mut tbl = l.lane.block_table().borrow_mut();
-                                                    cache.finish_verify_span(
-                                                        &mut pools,
-                                                        &mut tbl,
-                                                        &mut l.blocks,
-                                                        &alloc,
-                                                        p0,
-                                                        0,
+                                            let msg = match wait_err {
+                                                GpuWaitError::Terminal(msg) => msg,
+                                                GpuWaitError::NonTerminalTimeout(msg) => {
+                                                    notify_step_lanes_without_reclaim(
+                                                        &lanes,
+                                                        v_lanes.iter().copied(),
+                                                        &msg,
                                                     );
+                                                    match await_terminal_or_worker_shutdown(
+                                                        &cb,
+                                                        "verify",
+                                                        &rx,
+                                                        &mut queue,
+                                                        metrics,
+                                                        &health,
+                                                        &msg,
+                                                        #[cfg(test)]
+                                                        eng,
+                                                        #[cfg(test)]
+                                                        &lanes,
+                                                    ) {
+                                                        NonTerminalWaitOutcome::ReachedTerminal => msg,
+                                                        NonTerminalWaitOutcome::WorkerShutdown => {
+                                                            shutdown_with_nonterminal_gpu(
+                                                                eng,
+                                                                cb,
+                                                                "verify",
+                                                                lanes,
+                                                                &health,
+                                                                &active_lanes,
+                                                                metrics,
+                                                                &msg,
+                                                            );
+                                                            return;
+                                                        }
+                                                    }
                                                 }
-                                            }
+                                            };
+                                            cleanup_failed_verify_wait(
+                                                eng,
+                                                &mut cache,
+                                                &mut lanes,
+                                                allocated_per_lane,
+                                                |si| proposals[si].0,
+                                            );
                                             fail_step(
                                                 eng,
                                                 &mut cache,
                                                 &mut lanes,
                                                 v_lanes.iter().copied(),
-                                                e,
+                                                msg,
                                                 metrics,
                                                 &mut tick_seq,
                                             );
@@ -2292,6 +2709,7 @@ fn scheduler(
                                             continue;
                                         }
                                         eng.commit_sketch_updates_for(&cb);
+                                        ds_rt.telemetry.verify_batches.fetch_add(1, Ordering::Relaxed);
                                         let elapsed = began.elapsed();
                                         // The decode step's GPU time is the verify buffer plus the
                                         // rejection dispatches below; it is charged once they finish.
@@ -2340,7 +2758,7 @@ fn scheduler(
                                                     &dtoks_flat,
                                                     &dlg_flat,
                                                     &params,
-                                                    eng.softcap,
+                                                    ds_rt.drafter.draft_softcap(),
                                                 )
                                             }) {
                                                 Ok(outs) => {
@@ -2393,7 +2811,7 @@ fn scheduler(
                                                                 &prop.logits,
                                                                 &[param],
                                                                 eng.softcap,
-                                                                eng.softcap,
+                                                                ds_rt.drafter.draft_softcap(),
                                                             )
                                                         })
                                                         .map(|mut v| v.pop().unwrap().emitted);
@@ -2439,19 +2857,7 @@ fn scheduler(
                                             let cancelled = a.job.out.cancelled()
                                                 || planner.state(i) == crate::scheduler::LaneState::Cancelling;
                                             if cancelled {
-                                                eng.rollback_verify(&l.lane, si, 0);
-                                                {
-                                                    let mut pools = eng.block_pool().borrow_mut();
-                                                    let mut tbl = l.lane.block_table().borrow_mut();
-                                                    cache.finish_verify_span(
-                                                        &mut pools,
-                                                        &mut tbl,
-                                                        &mut l.blocks,
-                                                        &alloc,
-                                                        p0,
-                                                        0,
-                                                    );
-                                                }
+                                                rollback_and_finalize_verify_lane(eng, &mut cache, &l.lane, &mut l.blocks, si, &alloc, p0, 0);
                                                 let _ = planner.request_cancel(i);
                                                 continue;
                                             }
@@ -2491,20 +2897,17 @@ fn scheduler(
                                                     }
                                                     let n_keep = final_emitted.len().clamp(1, 1 + k);
                                                     let n_acc_final = n_keep.saturating_sub(1);
-                                                    eng.rollback_verify(&l.lane, si, n_keep);
-                                                    {
-                                                        let mut pools = eng.block_pool().borrow_mut();
-                                                        let mut tbl = l.lane.block_table().borrow_mut();
-                                                        cache.finish_verify_span(
-                                                            &mut pools,
-                                                            &mut tbl,
-                                                            &mut l.blocks,
-                                                            &alloc,
-                                                            p0,
-                                                            n_keep,
-                                                        );
-                                                    }
-                                                    eng.sync_lane_block_table(&l.lane, p0 + n_keep - 1, 1);
+                                                    let fin = rollback_and_finalize_verify_lane(
+                                                        eng,
+                                                        &mut cache,
+                                                        &l.lane,
+                                                        &mut l.blocks,
+                                                        si,
+                                                        &alloc,
+                                                        p0,
+                                                        n_keep,
+                                                    );
+                                                    debug_assert_eq!(fin.committed_len, p0 + n_keep);
                                                     a.timing.generation.add(n_keep, elapsed);
                                                     a.n_past = p0 + n_keep;
                                                     a.pending = final_emitted.last().copied();
@@ -2539,19 +2942,16 @@ fn scheduler(
                                                         .fetch_add(n_keep as u64, Ordering::Relaxed);
                                                 }
                                                 Err(err) => {
-                                                    eng.rollback_verify(&l.lane, si, 0);
-                                                    {
-                                                        let mut pools = eng.block_pool().borrow_mut();
-                                                        let mut tbl = l.lane.block_table().borrow_mut();
-                                                        cache.finish_verify_span(
-                                                            &mut pools,
-                                                            &mut tbl,
-                                                            &mut l.blocks,
-                                                            &alloc,
-                                                            p0,
-                                                            0,
-                                                        );
-                                                    }
+                                                    rollback_and_finalize_verify_lane(
+                                                        eng,
+                                                        &mut cache,
+                                                        &l.lane,
+                                                        &mut l.blocks,
+                                                        si,
+                                                        &alloc,
+                                                        p0,
+                                                        0,
+                                                    );
                                                     l.fail(eng, &mut cache, err, metrics, &mut tick_seq);
                                                     planner.on_finish(i);
                                                 }
@@ -2690,11 +3090,46 @@ fn scheduler(
                     let waiting_cancelled =
                         overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
                     let p_wait = prof.now();
-                    if let Err(e) = wait_committed_step_bounded(&cb, "decode", health.gpu_step_timeout(), Some(&health))
-                        .and_then(|()| eng.finish_decode_chunks().map(drop))
+                    if let Err(wait_err) =
+                        wait_committed_step_bounded(&cb, "decode", health.gpu_step_timeout(), Some(&health))
+                            .and_then(|()| eng.finish_decode_chunks().map(drop).map_err(GpuWaitError::Terminal))
                     {
+                        let msg = match wait_err {
+                            GpuWaitError::Terminal(msg) => msg,
+                            GpuWaitError::NonTerminalTimeout(msg) => {
+                                notify_step_lanes_without_reclaim(&lanes, live_dec.iter().copied(), &msg);
+                                match await_terminal_or_worker_shutdown(
+                                    &cb,
+                                    "decode",
+                                    &rx,
+                                    &mut queue,
+                                    metrics,
+                                    &health,
+                                    &msg,
+                                    #[cfg(test)]
+                                    eng,
+                                    #[cfg(test)]
+                                    &lanes,
+                                ) {
+                                    NonTerminalWaitOutcome::ReachedTerminal => msg,
+                                    NonTerminalWaitOutcome::WorkerShutdown => {
+                                        shutdown_with_nonterminal_gpu(
+                                            eng,
+                                            cb,
+                                            "decode",
+                                            lanes,
+                                            &health,
+                                            &active_lanes,
+                                            metrics,
+                                            &msg,
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                        };
                         eng.discard_decode_chunks();
-                        fail_step(eng, &mut cache, &mut lanes, live_dec.iter().copied(), e, metrics, &mut tick_seq);
+                        fail_step(eng, &mut cache, &mut lanes, live_dec.iter().copied(), msg, metrics, &mut tick_seq);
                         let _ = planner.complete_step();
                         for i in live_dec {
                             planner.on_finish(i);
@@ -4352,7 +4787,11 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         obj.insert("dspark_enabled".into(), json!(true));
         obj.insert("dspark_draft_k".into(), json!(ds.draft_k.load(Ordering::Relaxed)));
         obj.insert("dspark_verify_steps".into(), json!(steps));
+        obj.insert("dspark_verify_batches".into(), json!(ds.verify_batches.load(Ordering::Relaxed)));
         obj.insert("dspark_capacity_fallbacks".into(), json!(ds.capacity_fallbacks.load(Ordering::Relaxed)));
+        obj.insert("dspark_zero_draft_fallbacks".into(), json!(ds.zero_draft_fallbacks.load(Ordering::Relaxed)));
+        obj.insert("dspark_ineligible_fallbacks".into(), json!(ds.ineligible_fallbacks.load(Ordering::Relaxed)));
+        obj.insert("dspark_alloc_fallbacks".into(), json!(ds.alloc_fallbacks.load(Ordering::Relaxed)));
         obj.insert("dspark_draft_tokens_proposed".into(), json!(proposed));
         obj.insert("dspark_draft_tokens_accepted".into(), json!(accepted));
         obj.insert("dspark_tokens_emitted_verify".into(), json!(emitted));
@@ -9202,7 +9641,11 @@ mod tests {
 
         let ds = Arc::new(DsparkTelemetry::new(3));
         ds.verify_steps.store(4, Ordering::Relaxed);
+        ds.verify_batches.store(2, Ordering::Relaxed);
         ds.capacity_fallbacks.store(1, Ordering::Relaxed);
+        ds.zero_draft_fallbacks.store(2, Ordering::Relaxed);
+        ds.ineligible_fallbacks.store(5, Ordering::Relaxed);
+        ds.alloc_fallbacks.store(3, Ordering::Relaxed);
         ds.draft_tokens_proposed.store(12, Ordering::Relaxed);
         ds.draft_tokens_accepted.store(9, Ordering::Relaxed);
         ds.tokens_emitted_verify.store(13, Ordering::Relaxed);
@@ -9211,7 +9654,11 @@ mod tests {
         assert_eq!(ds_snap["dspark_enabled"], true);
         assert_eq!(ds_snap["dspark_draft_k"], 3);
         assert_eq!(ds_snap["dspark_verify_steps"], 4);
+        assert_eq!(ds_snap["dspark_verify_batches"], 2);
         assert_eq!(ds_snap["dspark_capacity_fallbacks"], 1);
+        assert_eq!(ds_snap["dspark_zero_draft_fallbacks"], 2);
+        assert_eq!(ds_snap["dspark_ineligible_fallbacks"], 5);
+        assert_eq!(ds_snap["dspark_alloc_fallbacks"], 3);
         assert_eq!(ds_snap["dspark_draft_tokens_proposed"], 12);
         assert_eq!(ds_snap["dspark_draft_tokens_accepted"], 9);
         assert_eq!(ds_snap["dspark_tokens_emitted_verify"], 13);
@@ -12186,17 +12633,27 @@ mod tests {
         cx.health.end_step_ok(t0 + Duration::from_millis(170));
         assert_eq!(health_response(&cx, t0 + Duration::from_millis(500)).0, 200);
 
-        // GPU step deadline helper times out deterministically with fake clock and zero real sleep:
+        // GPU step deadline helper distinguishes nonterminal timeout from terminal GPU error:
         let fake_now = std::cell::Cell::new(t0);
-        let timeout_err = wait_for_gpu_completion(
+        let timeout_err = match wait_for_gpu_completion(
             "prefill",
             Duration::from_millis(25),
             || fake_now.get(),
             || (MTLCommandBufferStatus::Committed, None),
             |_| fake_now.set(fake_now.get() + Duration::from_millis(10)),
-        )
-        .unwrap_err();
+        ) {
+            Err(GpuWaitError::NonTerminalTimeout(msg)) => msg,
+            other => panic!("expected NonTerminalTimeout, got {other:?}"),
+        };
         assert!(timeout_err.contains("Metal prefill timed out after 25ms"), "got: {timeout_err}");
+        let term_err = wait_for_gpu_completion(
+            "verify",
+            Duration::from_millis(25),
+            || fake_now.get(),
+            || (MTLCommandBufferStatus::Error, Some("gpu fault".into())),
+            |_| unreachable!("terminal status must not sleep"),
+        );
+        assert_eq!(term_err, Err(GpuWaitError::Terminal("Metal verify failed".into())));
         cx.health.end_step_failed(fake_now.get(), timeout_err);
         let (code_failed, body_failed) = health_response(&cx, fake_now.get());
         assert_eq!(code_failed, 503);
@@ -13920,5 +14377,919 @@ mod tests {
         assert!(corrupt_load.contains("rule sha256"), "got: {corrupt_load}");
         eprintln!("[scheduler + async ikv + corruption checks ok]");
         assert!(failures.is_empty(), "strict parity gate failed:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn failed_completed_paged_verify_cleanup_rolls_back_before_pool_borrow_without_panic() {
+        use crate::blocks::{BlockIndex, BlockKind, CLEARED_GPU_TABLE_ENTRY};
+
+        const P0: usize = 62;
+        const K: usize = 3; // verify span [62, 66) allocates unsealed draft block 1 ([64, 66))
+
+        let make_fixture = || {
+            let eng = Engine::stub_for_paged_verify_test(256);
+            let mut cache = ServeBlockCache::new();
+            let admission = AdmissionGate::new(2, 2, Duration::from_secs(5));
+            let (out, events) = job_events();
+            let prompt: Vec<u32> = (0..P0 as u32).map(|x| x + 1).collect();
+            let job = Job::new(
+                1,
+                Instant::now(),
+                prompt.clone(),
+                32,
+                0.0,
+                0,
+                1.0,
+                7,
+                0,
+                0.0,
+                0,
+                out,
+                admission.try_acquire().unwrap(),
+            );
+            let lane = Lane::new_blocked(&eng, 256);
+            let mut blocks = LaneBlockState { prompt_len: P0, ..LaneBlockState::default() };
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane.block_table().borrow_mut();
+                cache.ensure_span_blocks(&mut pools, &mut tbl, 0, P0).unwrap();
+                cache.finish_prefill_span(&mut pools, &mut tbl, &mut blocks, &prompt, 0, P0, || vec![0u8; 16]);
+            }
+            eng.sync_lane_block_table(&lane, 0, P0);
+            let cs_orig = vec![0x5Au8; Engine::cs_image_bytes()];
+            eng.on(&lane).set_cs(&cs_orig);
+            eng.on(&lane).set_tokens(0, &prompt);
+            eng.on(&lane).set_tokens(P0, &[100, 101, 102, 103]);
+
+            // Stamp pre-verify KV byte pattern in block 0 so we can verify restore_kv_pos ran cleanly.
+            let blk0_full_slot = lane
+                .block_table()
+                .borrow()
+                .get(BlockKind::Full, BlockIndex::new(0))
+                .unwrap()
+                .unwrap()
+                .slot();
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                pools.full.slot_bytes_mut(blk0_full_slot).unwrap().fill(0x33);
+            }
+
+            let alloc = {
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane.block_table().borrow_mut();
+                cache.ensure_span_blocks_tracking(&mut pools, &mut tbl, P0, 1 + K).unwrap()
+            };
+            assert_eq!(
+                alloc.len(),
+                2,
+                "verify span [62, 66) must allocate Full + Window draft block 1"
+            );
+            eng.sync_lane_block_table(&lane, P0, 1 + K);
+            let active = Active {
+                job,
+                n_past: P0,
+                pf_end: P0,
+                cached: 0,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 1,
+                restoring_target: None,
+                timing: RequestTiming { queue_wait: Duration::ZERO, busy_at_start: 0, prep: Duration::ZERO, prefill: Default::default(), generation: Default::default(), reuse: Default::default() },
+                sampler: Sampler::new(0.0, 0, 1.0, 30.0, 7),
+                draft_sampler: Sampler::draft(0.0, 0, 1.0, 30.0, 7),
+                think: ThinkBudget::new(0),
+                tool_grammar: None,
+                pending: Some(100),
+                emit_q: VecDeque::new(),
+                history: prompt,
+                track_history: true,
+            };
+            let lanes = vec![LaneS {
+                lane,
+                blocks,
+                tick: 1,
+                job: Some(active),
+            }];
+            eng.record_verify_keep(&[Span { lane: &lanes[0].lane, p0: P0, t: 1 + K }], K).unwrap();
+
+            // Simulate a completed-but-failed GPU verify command buffer that dirtied KV, CS, tokens, and block 0 length.
+            let blk1_full_slot = lanes[0]
+                .lane
+                .block_table()
+                .borrow()
+                .get(BlockKind::Full, BlockIndex::new(1))
+                .unwrap()
+                .unwrap()
+                .slot();
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                pools.full.slot_bytes_mut(blk0_full_slot).unwrap().fill(0xAA);
+                pools.full.slot_bytes_mut(blk1_full_slot).unwrap().fill(0xBB);
+                pools.full.record_mut(blk0_full_slot).unwrap().set_length(64).unwrap();
+            }
+            eng.on(&lanes[0].lane).set_cs(&vec![0xEEu8; Engine::cs_image_bytes()]);
+            eng.on(&lanes[0].lane).set_tokens(P0, &[200, 201, 202, 203]);
+            (eng, cache, lanes, alloc, events, cs_orig, blk0_full_slot)
+        };
+
+        // 1. Negative control: holding `eng.block_pool().borrow_mut()` across `eng.rollback_verify(..., 0)`
+        //    panics with `BorrowMutError` when rolling back a rejected paged tail.
+        {
+            let (eng, _cache, lanes, _alloc, _events, _cs_orig, _blk0_slot) = make_fixture();
+            let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held_pools = eng.block_pool().borrow_mut();
+                eng.rollback_verify(&lanes[0].lane, 0, 0);
+            }));
+            let err_payload = bad.expect_err(
+                "holding block_pool().borrow_mut() across rollback_verify must panic on paged restore",
+            );
+            let panic_msg = err_payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| err_payload.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            assert!(
+                panic_msg.contains("already borrowed") || panic_msg.contains("BorrowMutError"),
+                "expected RefCell BorrowMutError panic, got: {panic_msg:?}"
+            );
+        }
+
+        // 2. Production verify-wait error path (`cleanup_failed_verify_wait` + `fail_step`) rolls back
+        //    BEFORE borrowing `block_pool`, releasing draft block 1 and restoring block 0 + CS + tokens cleanly.
+        let (eng, mut cache, mut lanes, alloc, events, cs_orig, blk0_slot) = make_fixture();
+        cleanup_failed_verify_wait(&eng, &mut cache, &mut lanes, vec![(0usize, alloc)], |_| P0);
+
+        assert_eq!(eng.on(&lanes[0].lane).get_cs(), cs_orig);
+        assert_eq!(eng.on(&lanes[0].lane).token_at(P0), 100);
+        assert_eq!(eng.on(&lanes[0].lane).token_at(P0 + 1), 101);
+        {
+            let pools = eng.block_pool().borrow();
+            let tbl = lanes[0].lane.block_table().borrow();
+            assert!(tbl.get(BlockKind::Full, BlockIndex::new(1)).unwrap().is_none());
+            assert!(tbl.get(BlockKind::Window, BlockIndex::new(1)).unwrap().is_none());
+            assert_eq!(tbl.dirty_range(BlockKind::Full), None);
+            assert_eq!(tbl.dirty_range(BlockKind::Window), None);
+            assert_eq!(pools.full.record(blk0_slot).unwrap().length(), 62);
+            let row_off = crate::blocks::metal_in_slot_byte_offset_mode(
+                BlockKind::Full,
+                crate::blocks::KvMode::Fp16,
+                0,
+                crate::blocks::Kv::Key,
+                0,
+                P0 as u32,
+            )
+            .unwrap() as usize;
+            let slot_bytes = pools.full.slot_bytes(blk0_slot).unwrap();
+            assert!(
+                slot_bytes[row_off..row_off + 256].iter().all(|&b| b == 0x33),
+                "rollback_verify must restore pre-verify KV row at P0={P0}"
+            );
+        }
+        // GPU block-table word for released draft block 1 must be CLEARED_GPU_TABLE_ENTRY.
+        for swa in [false, true] {
+            let w1 = lanes[0].lane.test_bt_word(swa, 1);
+            assert_eq!(w1, CLEARED_GPU_TABLE_ENTRY);
+        }
+
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        let mut tick_seq = 2u64;
+        fail_step(
+            &eng,
+            &mut cache,
+            &mut lanes,
+            [0usize],
+            "simulated terminal Metal command buffer error".into(),
+            &metrics,
+            &mut tick_seq,
+        );
+        match events.recv_timeout(Duration::from_secs(1)).unwrap() {
+            Ev::Failed(msg) => assert!(msg.contains("simulated terminal Metal"), "{msg}"),
+            _ => panic!("expected Ev::Failed"),
+        }
+        let pools = eng.block_pool().borrow();
+        for s_idx in 1..=8u32 {
+            let s = crate::blocks::Slot::new(s_idx).unwrap();
+            assert_eq!(pools.full.record(s).unwrap().refs(), 0);
+            assert_eq!(pools.window.record(s).unwrap().refs(), 0);
+        }
+    }
+
+    #[test]
+    fn scheduler_paged_verify_nonterminal_timeout_pins_slots_until_terminal_or_shutdown() {
+        use crate::blocks::{BlockIndex, BlockKind, CLEARED_GPU_TABLE_ENTRY};
+        let ev_label = |ev: &Ev| -> String {
+            match ev {
+                Ev::Tok(t) => format!("Tok({t})"),
+                Ev::Alive => "Alive".into(),
+                Ev::Done { reason, .. } => format!("Done({reason})"),
+                Ev::Err(e) => format!("Err({e})"),
+                Ev::Failed(e) => format!("Failed({e})"),
+            }
+        };
+        let recv_non_alive = |events: &JobEvents| -> Ev {
+            loop {
+                let ev = events.recv_timeout(Duration::from_secs(5)).unwrap();
+                if !matches!(ev, Ev::Alive) {
+                    return ev;
+                }
+            }
+        };
+
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        assert_eq!(tk.eos, 10);
+
+        let dspark_path =
+            std::env::temp_dir().join(format!("inky-verify-timeout-pin-{}.gguf", std::process::id()));
+        crate::dspark::write_suffix_dspark_gguf(&dspark_path, n_vocab, 64, 4).unwrap();
+        let drafter = crate::dspark::DsparkDrafter::load(&dspark_path, n_vocab, 64, 20).unwrap();
+        let _ = std::fs::remove_file(&dspark_path);
+        let ds_rt = DsparkRuntime {
+            drafter,
+            draft_k: 3,
+            telemetry: Arc::new(DsparkTelemetry::new(3)),
+        };
+
+        // 126-token multi-block prompt:
+        // - block 0 `[0, 64)`: sealed RetainedStart checkpoint
+        // - block 1 `[64, 126)`: unsealed prompt tail (`length == 62`)
+        // Prefill at pos 125 emits `22`, completing suffix `[20, 21, 22]` -> DSpark proposes `[23, 24, 25]`.
+        // Verify spans `[126, 130)` (`p0 = 126, k = 3`), allocating draft block 2 (`[128, 130)`) so all
+        // 3 Full slots and all 3 Window slots (`1..=3`) are live during verify!
+        let make_prompt = |seed_shift: u32| -> Vec<u32> {
+            let mut prompt: Vec<u32> = (0..118u32).map(|i| 30 + ((i + seed_shift) % 40)).collect();
+            prompt.extend_from_slice(&[20, 21, 22, 23, 24, 25, 20, 21]);
+            assert_eq!(prompt.len(), 126);
+            prompt
+        };
+        fn target_verify_126(pos: usize) -> u32 {
+            match pos {
+                125 => 22,
+                126 => 23,
+                127 => 24,
+                128 => 25,
+                _ => 10, // tk.eos
+            }
+        }
+
+        // 1. Terminal error control (`MTLCommandBufferStatus::Error`): immediate rollback + release without
+        //    entering nonterminal pin-hold.
+        {
+            let eng = Engine::stub_for_scheduler_verify_test(256, n_vocab, 3, 3, target_verify_126);
+            let health = Arc::new(SchedulerHealth::new(Instant::now()));
+            let gate = TestGpuCompletionGate::terminal_error_once("verify", Some("simulated GPU fault".into()));
+            health.set_test_gpu_gate(Some(gate.clone()));
+
+            let (jtx, jrx) = channel::<Job>();
+            let admission = Arc::new(AdmissionGate::new(1, 1, Duration::from_secs(5)));
+            let (out, events) = job_events();
+            jtx.send(Job::new(
+                1,
+                Instant::now(),
+                make_prompt(0),
+                8,
+                1e-3,
+                65,
+                1.0,
+                101,
+                0,
+                0.0,
+                1,
+                out,
+                admission.try_acquire().unwrap(),
+            ))
+            .unwrap();
+
+            let controller = std::thread::spawn(move || {
+                assert!(matches!(recv_non_alive(&events), Ev::Tok(22)));
+                match recv_non_alive(&events) {
+                    Ev::Failed(msg) => assert_eq!(msg, "Metal verify failed"),
+                    other => panic!("expected Ev::Failed on terminal GPU error, got {}", ev_label(&other)),
+                }
+                drop(jtx);
+            });
+
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            scheduler(
+                &eng,
+                &tk,
+                sp,
+                1,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                health,
+                Arc::new(DeferralCounters::default()),
+                Some(&ds_rt),
+                step::SERVE_PREFILL_SHARE,
+                None,
+                None,
+            );
+            controller.join().unwrap();
+            assert!(!gate.entered_pin_hold(), "terminal error must not enter nonterminal pin-hold");
+            let pools = eng.block_pool().borrow();
+            for s_idx in 1..=3u32 {
+                let s = crate::blocks::Slot::new(s_idx).unwrap();
+                assert_eq!(pools.full.record(s).unwrap().refs(), 0);
+                assert_eq!(pools.window.record(s).unwrap().refs(), 0);
+            }
+        }
+
+        // 2. Nonterminal timeout -> hold `Scheduled` past deadline -> slots & lane state stay pinned ->
+        //    release to `Completed` -> draft & lane slots reclaimed without duplicate error, proven by a
+        //    tight 3-slot follow-up verify job succeeding end-to-end.
+        {
+            let eng = Engine::stub_for_scheduler_verify_test(256, n_vocab, 3, 3, target_verify_126);
+            let health = Arc::new(SchedulerHealth::new(Instant::now()));
+            let health_for_inspect = health.clone();
+            let inspected = Arc::new(AtomicBool::new(false));
+            let inspected_flag = inspected.clone();
+            let gate = TestGpuCompletionGate::hold_scheduled("verify", Duration::from_millis(5), move |eng, lanes| {
+                let (ok, reason) = health_for_inspect.check(Instant::now());
+                assert!(!ok, "/health must already be 503 at nonterminal verify deadline");
+                assert!(
+                    reason.as_deref().unwrap_or("").contains("Metal verify timed out after 5ms"),
+                    "unexpected health reason: {reason:?}"
+                );
+                assert!(lanes[0].job.is_some(), "active lane job must not be released while cb is nonterminal");
+                // Draft token at P0 + 1 == 127 must still be live (rollback_verify must NOT have run yet).
+                assert_eq!(eng.on(&lanes[0].lane).token_at(127), 23);
+                let pools = eng.block_pool().borrow();
+                let tbl = lanes[0].lane.block_table().borrow();
+                for b in 0..=2u32 {
+                    let bi = BlockIndex::new(b);
+                    let f_entry = tbl.get(BlockKind::Full, bi).unwrap().expect("Full block must stay mapped");
+                    let w_entry = tbl.get(BlockKind::Window, bi).unwrap().expect("Window block must stay mapped");
+                    assert!(pools.full.record(f_entry.slot()).unwrap().refs() >= 1);
+                    assert!(pools.window.record(w_entry.slot()).unwrap().refs() >= 1);
+                }
+                for swa in [false, true] {
+                    assert_ne!(
+                        lanes[0].lane.test_bt_word(swa, 2),
+                        CLEARED_GPU_TABLE_ENTRY,
+                        "draft block 2 GPU table word must stay live while verify cb is nonterminal"
+                    );
+                }
+                inspected_flag.store(true, Ordering::Release);
+            });
+            health.set_test_gpu_gate(Some(gate.clone()));
+
+            let (jtx, jrx) = channel::<Job>();
+            let admission = Arc::new(AdmissionGate::new(1, 2, Duration::from_secs(5)));
+            let (out1, events1) = job_events();
+            jtx.send(Job::new(
+                10,
+                Instant::now(),
+                make_prompt(0),
+                8,
+                1e-3,
+                65,
+                1.0,
+                201,
+                0,
+                0.0,
+                1,
+                out1,
+                admission.try_acquire().unwrap(),
+            ))
+            .unwrap();
+
+            let admission_bg = admission.clone();
+            let health_bg = health.clone();
+            let gate_bg = gate.clone();
+            let follow_up_prompt = make_prompt(5);
+            let controller = std::thread::spawn(move || {
+                // Prefill emitted 22; then verify timed out at 5ms while still `Scheduled`.
+                assert!(matches!(recv_non_alive(&events1), Ev::Tok(22)));
+                match recv_non_alive(&events1) {
+                    Ev::Failed(msg) => assert!(msg.contains("Metal verify timed out after 5ms"), "got: {msg}"),
+                    other => panic!("expected Ev::Failed at nonterminal deadline, got {}", ev_label(&other)),
+                }
+                gate_bg.wait_entered_pin_hold(Duration::from_secs(5));
+                // LanePermit and Active::job.out sender for lane 0 must still be held while `cb` is nonterminal.
+                assert!(admission_bg.try_acquire().is_none(), "LanePermit must stay pinned while cb is nonterminal");
+                assert!(matches!(events1.rx.try_recv(), Err(TryRecvError::Empty)));
+
+                // A newly arriving request queued while `cb` is nonterminal fails fast without touching GPU state.
+                let (out_q, events_q) = job_events();
+                let lone_gate_q = AdmissionGate::new(1, 1, Duration::from_secs(5));
+                jtx.send(Job::new(
+                    99,
+                    Instant::now(),
+                    vec![30, 31, 32],
+                    4,
+                    1e-3,
+                    65,
+                    1.0,
+                    299,
+                    0,
+                    0.0,
+                    9,
+                    out_q,
+                    lone_gate_q.try_acquire().unwrap(),
+                ))
+                .unwrap();
+                match recv_non_alive(&events_q) {
+                    Ev::Failed(msg) => assert!(msg.contains("Metal verify timed out after 5ms"), "got: {msg}"),
+                    other => panic!("expected fast-fail Ev::Failed for queued job, got {}", ev_label(&other)),
+                }
+
+                // Release completion gate (`Scheduled -> Completed`): terminal cleanup runs and frees LanePermit.
+                gate_bg.release_completed();
+                let permit2 = admission_bg.acquire_with_cancel(|| false).expect("acquire freed permit after terminal");
+                // Confirm `fail_step` dropped `JobOutput` cleanly without sending a duplicate terminal event.
+                assert!(matches!(events1.rx.try_recv(), Err(TryRecvError::Disconnected)));
+
+                // Submit a second 3-block verify job in a fresh namespace (`2`) on the tight 3-slot pool:
+                // succeeds ONLY if draft block 2 and unsealed block 1 were reclaimed upon terminal completion!
+                let (out2, events2) = job_events();
+                jtx.send(Job::new(
+                    11,
+                    Instant::now(),
+                    follow_up_prompt,
+                    5,
+                    1e-3,
+                    65,
+                    1.0,
+                    202,
+                    0,
+                    0.0,
+                    2,
+                    out2,
+                    permit2,
+                ))
+                .unwrap();
+                let mut toks2 = Vec::new();
+                loop {
+                    match events2.recv_timeout(Duration::from_secs(5)).unwrap() {
+                        Ev::Tok(t) => toks2.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { .. } => break,
+                        other => panic!("follow-up verify job failed: {}", ev_label(&other)),
+                    }
+                }
+                assert_eq!(toks2, vec![22, 23, 24, 25, 10]);
+                assert_eq!(health_bg.check(Instant::now()), (true, None));
+                drop(jtx);
+            });
+
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            scheduler(
+                &eng,
+                &tk,
+                sp,
+                1,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                health,
+                Arc::new(DeferralCounters::default()),
+                Some(&ds_rt),
+                step::SERVE_PREFILL_SHARE,
+                None,
+                None,
+            );
+            controller.join().unwrap();
+            assert!(inspected.load(Ordering::Acquire), "pin-hold inspector must have run while nonterminal");
+            assert!(eng.pinned_nonterminal_steps().is_empty());
+            let pools = eng.block_pool().borrow();
+            for s_idx in 1..=3u32 {
+                let s = crate::blocks::Slot::new(s_idx).unwrap();
+                assert_eq!(pools.full.record(s).unwrap().refs(), 0);
+                assert_eq!(pools.window.record(s).unwrap().refs(), 0);
+            }
+        }
+
+        // 3. Nonterminal timeout -> real Metal `MTLCommandBuffer` gated on `MTLSharedEvent`
+        //    (`encodeWaitForEvent_value(1)`) stays genuinely nonterminal past deadline -> worker shutdown
+        //    (`drop(jtx)`) while STILL nonterminal -> scheduler exits with all slots, GPU block table, and
+        //    BlockedSlot pinned -> production owner teardown (`drop(eng)`) blocks solely on
+        //    `step.cb.waitUntilCompleted()` inside `<Engine as Drop>::drop` BEFORE dropping any `Lane` or
+        //    `Engine` field, and both RAII drop guards verify `cb.status() == Completed` at resource drop.
+        {
+            use objc2_metal::MTLSharedEvent;
+            let witness = crate::engine::TestTeardownWitness::new();
+            let eng = Engine::stub_for_scheduler_verify_test(256, n_vocab, 3, 3, target_verify_126);
+            let shared_ev = eng.arm_test_teardown_witness_with_verify_shared_event(witness.clone());
+            let health = Arc::new(SchedulerHealth::new(Instant::now()));
+            let gate = TestGpuCompletionGate::observe_real_status_with_timeout("verify", Duration::from_millis(5));
+            health.set_test_gpu_gate(Some(gate.clone()));
+
+            let (jtx, jrx) = channel::<Job>();
+            let admission = AdmissionGate::new(1, 1, Duration::from_secs(5));
+            let (out, events) = job_events();
+            jtx.send(Job::new(
+                20,
+                Instant::now(),
+                make_prompt(9),
+                8,
+                1e-3,
+                65,
+                1.0,
+                301,
+                0,
+                0.0,
+                3,
+                out,
+                admission.try_acquire().unwrap(),
+            ))
+            .unwrap();
+
+            let gate_bg = gate.clone();
+            let witness_bg = witness.clone();
+            let shared_ev_bg = shared_ev.clone();
+            let controller = std::thread::spawn(move || {
+                assert!(matches!(recv_non_alive(&events), Ev::Tok(22)));
+                match recv_non_alive(&events) {
+                    Ev::Failed(msg) => assert!(msg.contains("Metal verify timed out after 5ms"), "got: {msg}"),
+                    other => panic!("expected Ev::Failed at nonterminal deadline, got {}", ev_label(&other)),
+                }
+                gate_bg.wait_entered_pin_hold(Duration::from_secs(5));
+                assert_eq!(shared_ev_bg.signaledValue(), 0);
+                // Drop `jtx` while the real Metal verify `cb` is STILL nonterminal on `MTLSharedEvent`.
+                drop(jtx);
+
+                // Wait until production `drop(eng)` enters `<Engine as Drop>::drop` and blocks on
+                // `step.cb.waitUntilCompleted()`. Give a mutant destructor missing `step.cb.waitUntilCompleted()`
+                // a brief window to race into field drops before signaling `MTLSharedEvent`.
+                witness_bg.wait_for_event("engine_drop_waiting_terminal", Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(20));
+                let pre_signal = (
+                    witness_bg.events(),
+                    witness_bg.dropped_lanes(),
+                    witness_bg.engine_fields_dropped(),
+                );
+
+                // Signal the real Metal shared event (`0 -> 1`) so `step.cb` finishes on the GPU and
+                // `step.cb.waitUntilCompleted()` unblocks inside `<Engine as Drop>::drop`.
+                witness_bg.record("signal_released");
+                shared_ev_bg.setSignaledValue(1);
+                pre_signal
+            });
+
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            scheduler(
+                &eng,
+                &tk,
+                sp,
+                1,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                health.clone(),
+                Arc::new(DeferralCounters::default()),
+                Some(&ds_rt),
+                step::SERVE_PREFILL_SHARE,
+                None,
+                None,
+            );
+
+            assert_eq!(health.check(Instant::now()), (false, Some("scheduler stopped".into())));
+            assert_eq!(
+                eng.test_blocked_slab_free_count(),
+                0,
+                "BlockedSlot must NOT be recycled onto free_slots on nonterminal worker shutdown"
+            );
+            {
+                let pinned = eng.pinned_nonterminal_steps();
+                assert_eq!(pinned.len(), 1);
+                assert!(
+                    !is_terminal_cb_status(pinned[0].cb().status()),
+                    "pinned verify MTLCommandBuffer must still be genuinely nonterminal before Engine::drop, got {:?}",
+                    pinned[0].cb().status()
+                );
+                assert_eq!(pinned[0].lanes().len(), 1);
+                let pinned_lane = &pinned[0].lanes()[0];
+                assert!(pinned_lane.has_test_drop_witness());
+                // Draft token at P0 + 1 == 127 must remain untouched (`rollback_verify` never ran).
+                assert_eq!(eng.on(pinned_lane).token_at(127), 23);
+                let tbl = pinned_lane.block_table().borrow();
+                for b in 0..=2u32 {
+                    let bi = BlockIndex::new(b);
+                    assert!(tbl.get(BlockKind::Full, bi).unwrap().is_some());
+                    assert!(tbl.get(BlockKind::Window, bi).unwrap().is_some());
+                }
+                for swa in [false, true] {
+                    assert_ne!(pinned_lane.test_bt_word(swa, 2), CLEARED_GPU_TABLE_ENTRY);
+                }
+            }
+            {
+                let pools = eng.block_pool().borrow();
+                for s_idx in 1..=3u32 {
+                    let s = crate::blocks::Slot::new(s_idx).unwrap();
+                    assert!(
+                        pools.full.record(s).unwrap().refs() >= 1,
+                        "Full slot {s_idx} (including draft slot) must remain pinned across nonterminal shutdown"
+                    );
+                    assert!(
+                        pools.window.record(s).unwrap().refs() >= 1,
+                        "Window slot {s_idx} (including draft slot) must remain pinned across nonterminal shutdown"
+                    );
+                }
+            }
+            assert_eq!(witness.dropped_lanes(), 0);
+            assert!(!witness.engine_fields_dropped());
+            witness.record("scheduler_returned");
+
+            // Production owner teardown boundary (`serve_with_mode` dropping `eng`): relies solely on
+            // `step.cb.waitUntilCompleted()` inside `<Engine as Drop>::drop`.
+            drop(eng);
+            let (pre_signal_events, pre_signal_lanes, pre_signal_fields) = controller.join().unwrap();
+
+            assert!(
+                !witness.violated_nonterminal_drop(),
+                "resource drop ran before pinned MTLCommandBuffer reached Completed: {:?} (events: {:?})",
+                witness.nonterminal_drops(),
+                witness.events()
+            );
+            assert_eq!(
+                pre_signal_events,
+                vec!["scheduler_returned", "engine_drop_waiting_terminal"],
+                "Engine::drop must remain blocked on step.cb.waitUntilCompleted() until MTLSharedEvent is signaled"
+            );
+            assert_eq!(
+                pre_signal_lanes,
+                0,
+                "pinned Lane must NOT drop while Engine::drop is waiting on step.cb.waitUntilCompleted()"
+            );
+            assert!(
+                !pre_signal_fields,
+                "Engine GPU-visible fields must NOT drop while Engine::drop is waiting on step.cb.waitUntilCompleted()"
+            );
+            assert_eq!(witness.dropped_lanes(), 1);
+            assert!(witness.engine_fields_dropped());
+            assert_eq!(
+                witness.events(),
+                vec![
+                    "scheduler_returned",
+                    "engine_drop_waiting_terminal",
+                    "signal_released",
+                    "terminal_drain_completed",
+                    "lane_dropped",
+                    "engine_fields_dropped",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn scheduler_dspark_batch_counters_track_multilane_verify_zero_draft_and_alloc_fallbacks() {
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        assert_eq!(tk.eos, 10);
+
+        let dspark_path =
+            std::env::temp_dir().join(format!("inky-sched-dspark-{}.gguf", std::process::id()));
+        crate::dspark::write_suffix_dspark_gguf(&dspark_path, n_vocab, 64, 4).unwrap();
+        let drafter = crate::dspark::DsparkDrafter::load(&dspark_path, n_vocab, 64, 20).unwrap();
+        let _ = std::fs::remove_file(&dspark_path);
+
+        let telemetry = Arc::new(DsparkTelemetry::new(3));
+        let ds_rt = DsparkRuntime {
+            drafter,
+            draft_k: 3,
+            telemetry: telemetry.clone(),
+        };
+        let (mut cx, _unused_rx) = admission_test_ctx_with(4, 4, Duration::from_secs(5), 2);
+        cx.dspark_telemetry = Some(telemetry.clone());
+
+        let batch_outcome_sum = |snap: &Value| -> u64 {
+            snap["dspark_verify_batches"].as_u64().unwrap()
+                + snap["dspark_capacity_fallbacks"].as_u64().unwrap()
+                + snap["dspark_zero_draft_fallbacks"].as_u64().unwrap()
+                + snap["dspark_ineligible_fallbacks"].as_u64().unwrap()
+                + snap["dspark_alloc_fallbacks"].as_u64().unwrap()
+        };
+
+        let run_scheduler_batch = |eng: &Engine,
+                                   nlanes: usize,
+                                   prompts: Vec<Vec<u32>>,
+                                   max_tokens: usize,
+                                   id_base: u64|
+         -> Vec<Vec<u32>> {
+            let (jtx, jrx) = channel::<Job>();
+            let admission = AdmissionGate::new(nlanes, nlanes, Duration::from_secs(5));
+            let mut rxs = Vec::with_capacity(prompts.len());
+            for (idx, prompt) in prompts.into_iter().enumerate() {
+                let (out, events) = job_events();
+                jtx.send(Job::new(
+                    id_base + idx as u64,
+                    Instant::now(),
+                    prompt,
+                    max_tokens,
+                    1e-3,
+                    65, // CPU rejection path (`top_k == TOPK_CAND`)
+                    1.0,
+                    1000 + id_base + idx as u64,
+                    0,
+                    0.0,
+                    0,
+                    out,
+                    admission.try_acquire().unwrap(),
+                ))
+                .unwrap();
+                rxs.push(events);
+            }
+            // Keep `jtx` open until all queued batch jobs emit `Ev::Done`, then close `jtx` so
+            // `scheduler` exits cleanly after completing the batch.
+            let collector = std::thread::spawn(move || {
+                let mut outs = Vec::with_capacity(rxs.len());
+                for events in &rxs {
+                    let mut toks = Vec::new();
+                    loop {
+                        match events.recv_timeout(Duration::from_secs(10)).unwrap() {
+                            Ev::Tok(t) => toks.push(t),
+                            Ev::Alive => {}
+                            Ev::Done { .. } => break,
+                            Ev::Err(e) | Ev::Failed(e) => {
+                                panic!("scheduler batch job failed: {e}")
+                            }
+                        }
+                    }
+                    outs.push(toks);
+                }
+                drop(jtx);
+                outs
+            });
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            scheduler(
+                eng,
+                &tk,
+                sp,
+                nlanes,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                Arc::new(SchedulerHealth::new(Instant::now())),
+                Arc::new(DeferralCounters::default()),
+                Some(&ds_rt),
+                step::SERVE_PREFILL_SHARE,
+                None,
+                None,
+            );
+            collector.join().unwrap()
+        };
+
+        // (a) Multi-lane verify batch: 3 concurrent lanes with suffix-matching histories.
+        //     Prefill ends at pos 60 -> emits 22, history ends [20, 21, 22] -> suffix hit proposes [23, 24, 25].
+        //     Verify at [61..65) accepts all 3 drafts + bonus EOS (10), completing all 3 lanes in 1 verified batch!
+        fn target_verify(pos: usize) -> u32 {
+            match pos {
+                60 => 22,
+                61 => 23,
+                62 => 24,
+                63 => 25,
+                _ => 10, // tk.eos
+            }
+        }
+        {
+            let eng = Engine::stub_for_scheduler_dspark_test(
+                256,
+                n_vocab,
+                12,
+                12,
+                target_verify,
+                false,
+            );
+            let prompts: Vec<Vec<u32>> = (0..3u32)
+                .map(|lane_id| {
+                    let mut prompt: Vec<u32> =
+                        (0..53u32).map(|i| 30 + ((i + lane_id * 7) % 40)).collect();
+                    prompt.extend_from_slice(&[20, 21, 22, 23, 24, 25, 20, 21]);
+                    assert_eq!(prompt.len(), 61);
+                    prompt
+                })
+                .collect();
+            let outs = run_scheduler_batch(&eng, 3, prompts, 5, 1);
+            for toks in outs {
+                assert_eq!(toks, vec![22, 23, 24, 25, 10]);
+            }
+            assert_eq!(eng.test_verify_dispatches.get(), 1);
+            assert_eq!(eng.test_decode_dispatches.get(), 0);
+            let snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+            assert_eq!(snap["dspark_verify_batches"], 1);
+            assert_eq!(snap["dspark_verify_steps"], 3);
+            assert_eq!(snap["dspark_zero_draft_fallbacks"], 0);
+            assert_eq!(snap["dspark_alloc_fallbacks"], 0);
+            assert_eq!(snap["dspark_capacity_fallbacks"], 0);
+            assert_eq!(snap["dspark_ineligible_fallbacks"], 0);
+            assert_eq!(batch_outcome_sum(&snap), 1);
+            assert!(
+                (snap["dspark_accepted_tokens_per_verify_step"].as_f64().unwrap() - 4.0).abs()
+                    < 1e-9
+            );
+        }
+
+        // (b) Zero-draft batch: 2 concurrent lanes with strictly non-repeating histories -> suffix miss ->
+        //     ZeroDraftBudget fallback -> 1 ordinary decode batch.
+        fn target_zero_draft(pos: usize) -> u32 {
+            match pos {
+                60 => 90, // unique token not in prompt -> suffix miss!
+                _ => 10,  // tk.eos on ordinary decode step
+            }
+        }
+        {
+            let eng = Engine::stub_for_scheduler_dspark_test(
+                256,
+                n_vocab,
+                8,
+                8,
+                target_zero_draft,
+                false,
+            );
+            let prompts: Vec<Vec<u32>> = (0..2u32)
+                .map(|_| (0..61u32).map(|i| 15 + i).collect()) // 15..76 strictly unique
+                .collect();
+            let outs = run_scheduler_batch(&eng, 2, prompts, 5, 10);
+            for toks in outs {
+                assert_eq!(toks, vec![90, 10]);
+            }
+            assert_eq!(eng.test_verify_dispatches.get(), 0);
+            assert_eq!(eng.test_decode_dispatches.get(), 1);
+            let snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+            assert_eq!(snap["dspark_verify_batches"], 1);
+            assert_eq!(snap["dspark_verify_steps"], 3);
+            assert_eq!(snap["dspark_zero_draft_fallbacks"], 1);
+            assert_eq!(snap["dspark_alloc_fallbacks"], 0);
+            assert_eq!(batch_outcome_sum(&snap), 2);
+        }
+
+        // (c) Forced block-allocation failure batch: 2 concurrent lanes at p0 = 63 with k = 2
+        //     needing draft block 1 ([64, 66)). Pool has 4 slots (2 used by block 0, 1 pinned after prefill,
+        //     leaving only 1 free Full slot -> lane 0 allocates block 1, lane 1 fails, lane 0's block 1 rolls back,
+        //     dspark_alloc_fallbacks increments ONCE for the batch, and ordinary decode at pos 63 runs once in block 0!).
+        fn target_alloc_fallback(pos: usize) -> u32 {
+            match pos {
+                62 => 22, // completes [20, 21, 22] suffix hit -> proposes [23, 24]
+                _ => 10,  // tk.eos on ordinary decode at pos 63
+            }
+        }
+        {
+            let eng = Engine::stub_for_scheduler_dspark_test(
+                256,
+                n_vocab,
+                4,
+                4,
+                target_alloc_fallback,
+                true,
+            );
+            let prompts: Vec<Vec<u32>> = (0..2u32)
+                .map(|lane_id| {
+                    let mut prompt: Vec<u32> =
+                        (0..55u32).map(|i| 30 + ((i + lane_id * 3) % 40)).collect();
+                    prompt.extend_from_slice(&[20, 21, 22, 23, 24, 25, 20, 21]);
+                    assert_eq!(prompt.len(), 63);
+                    prompt
+                })
+                .collect();
+            let outs = run_scheduler_batch(&eng, 2, prompts, 4, 20);
+            for toks in outs {
+                assert_eq!(toks, vec![22, 10]);
+            }
+            assert_eq!(eng.test_verify_dispatches.get(), 0);
+            assert_eq!(eng.test_decode_dispatches.get(), 1);
+            if let Some(pinned) = eng.test_pinned_full_slot.take() {
+                eng.block_pool()
+                    .borrow_mut()
+                    .full
+                    .record_mut(pinned)
+                    .unwrap()
+                    .drop_ref()
+                    .unwrap();
+            }
+            let pools = eng.block_pool().borrow();
+            for s_idx in 1..=4u32 {
+                let s = crate::blocks::Slot::new(s_idx).unwrap();
+                assert_eq!(pools.full.record(s).unwrap().refs(), 0);
+                assert_eq!(pools.window.record(s).unwrap().refs(), 0);
+            }
+
+            let snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+            assert_eq!(snap["dspark_verify_batches"], 1);
+            assert_eq!(snap["dspark_verify_steps"], 3);
+            assert_eq!(snap["dspark_zero_draft_fallbacks"], 1);
+            assert_eq!(snap["dspark_alloc_fallbacks"], 1);
+            assert_eq!(snap["dspark_capacity_fallbacks"], 0);
+            assert_eq!(snap["dspark_ineligible_fallbacks"], 0);
+            assert_eq!(
+                batch_outcome_sum(&snap),
+                3,
+                "3 scheduler decode dispatches must contribute exactly 3 batch outcomes"
+            );
+        }
     }
 }
