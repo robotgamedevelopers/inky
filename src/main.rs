@@ -113,6 +113,14 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --spill-dir DIR   directory for lazy LRU SSD block spill (mode 0700; files 0600)
   --max-spill-bytes N
                     maximum bytes kept in --spill-dir before LRU disk GC (default 64 GiB)
+  --max-retained-host-bytes N
+                    host-RAM cap on saved start points' state copies (`cs` + tokens), in bytes or with a GiB
+                    suffix (e.g. 24GiB): plain system memory, not carved from the GPU KV pool, which keeps its
+                    default size (default: the pool-derived cap, at most 512 MiB). In default fast mode, a chat or
+                    messages request that sends X-Inky-Card-Id (the conversation id, on every turn, at most 128
+                    bytes) also resumes its own approximate saved work, within its auth namespace; without it, or
+                    with a longer id, exact starts only. The card id separates honest clients sharing a key and
+                    namespace; it is not a security boundary between them
   --isolate-cache   give every request a distinct cache namespace (disables cross-request prefix reuse)
   --hide-cached-tokens
                     report 0 cached prompt tokens in API usage fields while keeping server cache reuse
@@ -176,6 +184,20 @@ fn parse_usize(flag: &str, value: &str) -> Result<usize, String> {
 
 fn parse_u64(flag: &str, value: &str) -> Result<u64, String> {
     value.parse().map_err(|_| format!("{flag} requires a nonnegative integer"))
+}
+
+/// A byte count, plain or with a `GiB` suffix (binary gibibytes), greater than 0.
+fn parse_byte_size(flag: &str, value: &str) -> Result<u64, String> {
+    let (digits, scale) = match value.strip_suffix("GiB") {
+        Some(d) => (d, 1u64 << 30),
+        None => (value, 1),
+    };
+    let n: u64 = digits.parse().map_err(|_| format!("{flag} requires a byte count or N GiB, e.g. 24GiB"))?;
+    let v = n.checked_mul(scale).ok_or_else(|| format!("{flag} is too large"))?;
+    if v == 0 {
+        return Err(format!("{flag} must be greater than 0"));
+    }
+    Ok(v)
 }
 
 fn parse_u64_positive(flag: &str, value: &str) -> Result<u64, String> {
@@ -484,6 +506,7 @@ fn parse_serve(
         record_max_bytes: record::DEFAULT_MAX_FILE_BYTES,
         spill_dir: None,
         max_spill_bytes: spill::DEFAULT_MAX_SPILL_BYTES,
+        max_retained_host_bytes: None,
         isolate_cache: false,
         hide_cached_tokens: false,
         exact: false,
@@ -557,6 +580,7 @@ fn parse_serve(
             "--record-max-bytes" => o.record_max_bytes = parse_u64_positive(flag, value()?)?,
             "--spill-dir" => o.spill_dir = Some(std::path::PathBuf::from(value()?)),
             "--max-spill-bytes" => o.max_spill_bytes = parse_u64(flag, value()?)?,
+            "--max-retained-host-bytes" => o.max_retained_host_bytes = Some(parse_byte_size(flag, value()?)?),
             "--isolate-cache" => o.isolate_cache = true,
             "--hide-cached-tokens" => o.hide_cached_tokens = true,
             "--exact" => explicit_exact = true,
@@ -1092,6 +1116,12 @@ mod cli_tests {
         assert_eq!(serve_args(&["--record-max-bytes", "4096"]).unwrap().record_max_bytes, 4096);
         assert_eq!(serve_args(&[]).unwrap().spill_dir, None);
         assert_eq!(serve_args(&[]).unwrap().max_spill_bytes, spill::DEFAULT_MAX_SPILL_BYTES);
+        // --max-retained-host-bytes: default unset (v2.0.4's pool-derived cap), bytes or a GiB suffix, never 0.
+        assert_eq!(serve_args(&[]).unwrap().max_retained_host_bytes, None);
+        assert_eq!(serve_args(&["--max-retained-host-bytes", "24GiB"]).unwrap().max_retained_host_bytes, Some(24 << 30));
+        assert_eq!(serve_args(&["--max-retained-host-bytes", "1048576"]).unwrap().max_retained_host_bytes, Some(1 << 20));
+        assert!(serve_args(&["--max-retained-host-bytes", "0"]).is_err());
+        assert!(serve_args(&["--max-retained-host-bytes", "24GB"]).is_err());
         assert!(!serve_args(&[]).unwrap().kv8);
         assert!(serve_args(&[]).unwrap().kv4);
         assert!(serve_args(&["--kv8"]).unwrap().kv8);

@@ -406,6 +406,18 @@ impl<B: Copy> PrefixTree<B> {
         None
     }
 
+    /// How many leading tokens of `tokens` (whole blocks) are already sealed in `namespace`, start or not.
+    pub fn common_prefix_in_namespace(&self, namespace: u64, tokens: &[u32]) -> usize {
+        let mut parent = None;
+        let mut at = 0usize;
+        while tokens.len() - at >= BLOCK {
+            let Some(id) = self.child_in_namespace(namespace, parent, at, &tokens[at..at + BLOCK]) else { break };
+            at += BLOCK;
+            parent = Some(id);
+        }
+        at
+    }
+
     /// The deepest retained start point within `namespace` whose blocks are an
     /// exact prefix of `tokens`.
     pub fn deepest_start_in_namespace(&self, namespace: u64, tokens: &[u32]) -> StartMatch<B> {

@@ -24,6 +24,24 @@ impl Phase {
     }
 }
 
+/// Where a request's saved work came from, and what it saved: for the traffic record's `reuse` object and the
+/// `reuse_*` /health totals. Token counts only; never prompt text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReuseSnapshot {
+    /// "none", "exact" (an exact start), "approx" (this conversation's own approximate save) or "spill" (from SSD).
+    pub(super) source: &'static str,
+    /// Longest block-aligned prefix of the prompt already sealed in the cache at ingress, in tokens.
+    pub(super) common_prefix: usize,
+    /// The start the lane resumed from, in tokens (0: none).
+    pub(super) restore_at: usize,
+    /// Prompt rows this request actually prefilled on the GPU.
+    pub(super) prefilled_rows: usize,
+    /// Time readying the lane after admission (match, bind or restore), in ms.
+    pub(super) restore_ms: u64,
+    /// Whether the request named its conversation (`X-Inky-Card-Id`), the only way it can own approximate work.
+    pub(super) owner_bound: bool,
+}
+
 /// Completed per-request phase timing carried to request handlers, logs, and the traffic recorder.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TimingSnapshot {
@@ -31,6 +49,7 @@ pub(super) struct TimingSnapshot {
     pub(super) prefill_ms: u64,
     pub(super) decode_ms: u64,
     pub(super) summary: String,
+    pub(super) reuse: ReuseSnapshot,
 }
 
 pub(super) struct RequestTiming {
@@ -40,6 +59,7 @@ pub(super) struct RequestTiming {
     pub(super) prep: Duration,
     pub(super) prefill: Phase,
     pub(super) generation: Phase,
+    pub(super) reuse: ReuseSnapshot,
 }
 
 impl RequestTiming {
@@ -49,6 +69,11 @@ impl RequestTiming {
             prefill_ms: self.prefill.elapsed_ms(),
             decode_ms: self.generation.elapsed_ms(),
             summary: self.to_string(),
+            reuse: ReuseSnapshot {
+                prefilled_rows: self.prefill.tokens,
+                restore_ms: self.prep.as_millis() as u64,
+                ..self.reuse
+            },
         }
     }
 }
@@ -113,6 +138,7 @@ impl Counters {
             prep: Duration::ZERO,
             prefill: Phase::default(),
             generation: Phase::default(),
+            reuse: ReuseSnapshot::default(),
         }
     }
 

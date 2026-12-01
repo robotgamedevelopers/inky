@@ -41,6 +41,8 @@ pub struct ResponseMetrics {
     pub status_code: u16,
     pub generation_finish_reason: Option<String>,
     pub delivery_status: Option<DeliveryStatus>,
+    /// Where the request's saved work came from and what it saved (token counts and ms only; never prompt text).
+    pub reuse: Option<Value>,
 }
 
 impl ResponseMetrics {
@@ -64,6 +66,9 @@ impl ResponseMetrics {
                 DeliveryStatus::Written => "written",
                 DeliveryStatus::Failed => "failed",
             });
+        }
+        if let Some(reuse) = &self.reuse {
+            response["reuse"] = reuse.clone();
         }
         response
     }
@@ -113,6 +118,7 @@ impl ResponseMetrics {
         Ok(Self {
             generation_finish_reason,
             delivery_status,
+            reuse: obj.get("reuse").cloned(),
             prompt_tokens,
             completion_tokens,
             ttft_ms,
@@ -216,6 +222,17 @@ pub fn yyyymmdd_utc(recorded_at_ms: u64) -> String {
 }
 
 /// Validates and normalizes `X-Inky-Card-Id`; rejects empty or control-character values.
+/// The card id as an approximate-reuse owner: the whole trimmed id, or None when absent, empty, holding a
+/// control character, or over 128 bytes. Unlike `sanitize_card_id` (a display label for the record), it never
+/// truncates, so ids that differ after byte 128 are refused, never merged.
+pub fn owner_card_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CARD_ID_LEN || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 pub fn sanitize_card_id(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -862,6 +879,39 @@ mod tests {
     }
 
     #[test]
+    fn owner_card_id_refuses_rather_than_truncates() {
+        let at_cap = "a".repeat(MAX_CARD_ID_LEN);
+        assert_eq!(owner_card_id(Some(&at_cap)).as_deref(), Some(at_cap.as_str()));
+        let x = format!("{at_cap}x");
+        let y = format!("{at_cap}y");
+        assert_eq!(owner_card_id(Some(&x)), None, "over 128 bytes: no owner, so no approximate reuse");
+        assert_eq!(owner_card_id(Some(&y)), None);
+        assert_eq!(owner_card_id(Some("  card-1  ")).as_deref(), Some("card-1"));
+        assert_eq!(owner_card_id(Some("bad\nid")), None);
+        assert_eq!(owner_card_id(Some("")), None);
+        assert_eq!(owner_card_id(None), None);
+        // The record label still truncates, for display only.
+        assert_eq!(sanitize_card_id(Some(&x)), sanitize_card_id(Some(&y)));
+    }
+
+    #[test]
+    fn response_reuse_round_trips_and_carries_no_prompt_text() {
+        let reuse = json!({"source": "approx", "common_prefix": 6208, "restore_at": 6208, "prefilled_rows": 300,
+            "restore_ms": 2, "owner_bound": true});
+        let m = ResponseMetrics {
+            prompt_tokens: 6564, completion_tokens: 5, ttft_ms: 1, total_ms: 2, queue_ms: 0, prefill_ms: 1, decode_ms: 1,
+            finish_reason: "stop".into(), status_code: 200, generation_finish_reason: None, delivery_status: None,
+            reuse: Some(reuse.clone()),
+        };
+        let v = m.to_json();
+        assert_eq!(v["reuse"], reuse);
+        assert_eq!(ResponseMetrics::from_json(&v).unwrap(), m);
+        for (_, x) in v["reuse"].as_object().unwrap() {
+            assert!(x.is_number() || x.is_boolean() || x.as_str().is_some_and(|s| s.len() <= 8), "counts only");
+        }
+    }
+
+    #[test]
     fn yyyymmdd_utc_handles_epoch_leap_days_and_dates() {
         assert_eq!(yyyymmdd_utc(0), "19700101");
         // 2024-02-29 12:00:00 UTC (leap day)
@@ -904,6 +954,7 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
             },
         };
 
@@ -1007,6 +1058,7 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
             },
         };
         let line = serde_json::to_string(&entry.to_json()).unwrap();
@@ -1048,6 +1100,7 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
             },
         };
         let entries = vec![
@@ -1100,6 +1153,7 @@ mod tests {
                         status_code: 200,
                         generation_finish_reason: None,
                         delivery_status: None,
+                        reuse: None,
                     },
                 }));
             }
@@ -1196,6 +1250,7 @@ mod tests {
                     status_code: 200,
                     generation_finish_reason: None,
                     delivery_status: None,
+                    reuse: None,
                 },
             });
         }
@@ -1235,6 +1290,7 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
             },
         });
         assert!(ok);
@@ -1283,6 +1339,7 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
             },
         };
         assert!(rec.record(mk()));
@@ -1313,6 +1370,7 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
             },
         };
         let sample_len = serde_json::to_vec(&mk(200).to_json()).unwrap().len() + 1;
@@ -1375,6 +1433,7 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
             },
         };
         let mut raw = Vec::new();
@@ -1432,6 +1491,7 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
             },
         };
         let mut valid_line = serde_json::to_vec(&valid_entry.to_json()).unwrap();
@@ -1487,6 +1547,7 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
             },
         };
         let stats = {
@@ -1567,6 +1628,7 @@ mod tests {
                     status_code: 200,
                     generation_finish_reason: None,
                     delivery_status: None,
+                    reuse: None,
                 },
             }));
         }
