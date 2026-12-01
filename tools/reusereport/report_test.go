@@ -344,3 +344,36 @@ func TestCLIRefusesBadArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnerLocalRestores(t *testing.T) {
+	first := rec{at: 1, card: "sb-1-a", reuse: reuse("none", 0, 0, 10, 1, false)}
+	cases := []struct {
+		name  string
+		reuse string
+		want  int
+	}{
+		{"approx, owner_bound false", reuse("approx", 50, 50, 5, 2, false), 0},
+		{"approx at restore_at 0, owner_bound true", reuse("approx", 50, 0, 5, 2, true), 0},
+		{"exact hit, owner_bound true", reuse("exact", 100, 100, 5, 2, true), 0},
+		{"owner-local restore", reuse("approx", 50, 50, 5, 2, true), 1},
+	}
+	all := []rec{first}
+	for i, c := range cases {
+		r := run(t, Filter{IDPrefix: "sb-1-"}, lines(first, rec{at: 2, card: "sb-1-a", turn: 1, reuse: c.reuse}))
+		if got := r.Reuse.OwnerLocalRestores; got != c.want {
+			t.Errorf("%s: owner_local_restores = %d, want %d", c.name, got, c.want)
+		}
+		all = append(all, rec{at: int64(10 + i), card: "sb-1-a", turn: uint64(i + 1), reuse: c.reuse})
+	}
+	r := run(t, Filter{IDPrefix: "sb-1-"}, lines(all...))
+	if r.Reuse.OwnerLocalRestores != 1 || r.Reuse.BySource.Approx != 3 || r.Reuse.Hits != 3 || r.Reuse.OwnerBound != 3 {
+		t.Errorf("joint vs marginals: %+v", r.Reuse)
+	}
+	if !strings.Contains(r.TSV(), "owner_local_restores\t1\n") {
+		t.Errorf("TSV lacks owner_local_restores:\n%s", r.TSV())
+	}
+	js, _ := json.Marshal(r)
+	if !strings.Contains(string(js), `"owner_local_restores":1`) {
+		t.Errorf("JSON lacks owner_local_restores: %s", js)
+	}
+}
