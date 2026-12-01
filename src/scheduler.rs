@@ -2588,17 +2588,21 @@ impl ServeStepPlanner {
     ///    runnable prefiller reached `W` (`max_pf_w >= W`) while no runnable decoder is at/above it
     ///    (`max_dec_w < max_pf_w`). Otherwise the active 1-token decoding lanes (`need_dec`) run.
     ///    With `prefill_share == 0` decode always wins until the prefill ceiling (the tick policy).
-    /// 2. Otherwise prefill chunks sliced up to `step_token_budget` (aligned to 64-token
-    ///    boundaries unless finishing a prompt), longest-waiting first, reserving >= 1 token per
-    ///    prefiller at `W`, and per prefiller at `W - 1` when a decoder is at `W - 1`: that decoder
-    ///    reaches `W` in this step and must run next, so no prefiller may reach `W` with it.
+    /// 2. Otherwise prefill chunks sliced up to `step_token_budget`, longest-waiting first.
+    ///    With a block alignment, each full span takes at least one block, so the token budget
+    ///    limits how many of those run. A shorter final tail does not take a whole block.
+    ///    Each span ends on a block boundary, or is that tail. A start inside a block stops
+    ///    at the next boundary and does not run past it. A lane that does not fit waits;
+    ///    it is not given a 1-token span. Without alignment
+    ///    (the bypass-spec scripts), the step still reserves one token per prefiller at `W`,
+    ///    and per prefiller at `W - 1` when a decoder is at `W - 1`.
     ///
     /// Transitions chosen lanes `Ready -> InStep`, resets their `wait_ticks = 0`, and counts
     /// every bypassed runnable lane exactly (no saturation, so a late service would show). A lane
     /// that is not runnable is not bypassed: its age is kept but capped at `W - 1`, so it cannot
     /// come back at `W` against a lane that has waited `W` steps in a row. With the budget
-    /// covering every runnable lane (`step_token_budget` >= runnable lanes, each served lane
-    /// takes at least one token), no runnable lane is bypassed more than `W` consecutive steps
+    /// covering every runnable lane (one token each when unaligned, one block each when
+    /// aligned), no runnable lane is bypassed more than `W` consecutive steps
     /// (`specs/ServeStepBypass.tla`, `BypassBound`). A smaller budget is outside the bound.
     pub fn plan_and_begin_step(
         &mut self,
@@ -2692,33 +2696,85 @@ impl ServeStepPlanner {
             let mut pf = need_pf.clone();
             // Longest-waiting (and ceiling >= W) prefill lanes first.
             pf.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), i));
-            let reserve_at = match max_dec_w {
-                Some(dw) if dw + 1 >= self.max_bypass => self.max_bypass - 1,
-                _ => self.max_bypass,
-            };
-            let ceiling_cnt = pf.iter().filter(|&&i| self.wait_ticks[i] >= reserve_at).count();
-            let mut budget = budget.max(1);
+            // Largest span that ends on a block boundary, or the prompt's final tail.
+            // A start inside a block stops at the next boundary and does not run past it.
+            fn aligned_span(n_past: usize, pf_end: usize, max_tokens: usize, align: usize) -> Option<usize> {
+                let rem = pf_end.saturating_sub(n_past);
+                if rem == 0 || max_tokens == 0 || align == 0 {
+                    return None;
+                }
+                let mis = n_past % align;
+                if mis != 0 {
+                    let dist = align - mis;
+                    if rem <= dist {
+                        return (rem <= max_tokens).then_some(rem);
+                    }
+                    return (dist <= max_tokens).then_some(dist);
+                }
+                if rem <= max_tokens {
+                    return Some(rem);
+                }
+                let t = max_tokens.min(rem) / align * align;
+                (t >= align).then_some(t)
+            }
             let mut spans = Vec::new();
             let mut chosen = Vec::new();
-            for (idx, &i) in pf.iter().enumerate() {
-                if budget == 0 {
-                    break;
-                }
-                let inp = inputs[i];
-                let rem_ceiling_after = ceiling_cnt.saturating_sub(idx + 1);
-                let max_for_this = budget.saturating_sub(rem_ceiling_after).max(1);
-                let raw_t = (inp.pf_end - inp.n_past).min(max_for_this);
-                // Keep 64-token start-point alignment when chunk does not finish the prompt.
-                let t = if block_align > 0 && inp.n_past + raw_t < inp.pf_end && raw_t > block_align
-                {
-                    let aligned = raw_t - ((inp.n_past + raw_t) % block_align);
-                    if aligned > 0 { aligned } else { raw_t }
-                } else {
-                    raw_t
+            // A budget below one block cannot fund an aligned span. Keep the one-token
+            // ceiling reservation there; that budget is outside the bypass bound.
+            if block_align == 0 || budget < block_align {
+                let reserve_at = match max_dec_w {
+                    Some(dw) if dw + 1 >= self.max_bypass => self.max_bypass - 1,
+                    _ => self.max_bypass,
                 };
-                spans.push((i, inp.n_past, t));
-                chosen.push(i);
-                budget -= t;
+                let ceiling_cnt = pf.iter().filter(|&&i| self.wait_ticks[i] >= reserve_at).count();
+                let mut left = budget.max(1);
+                for (idx, &i) in pf.iter().enumerate() {
+                    if left == 0 {
+                        break;
+                    }
+                    let inp = inputs[i];
+                    let rem_ceiling_after = ceiling_cnt.saturating_sub(idx + 1);
+                    let max_for_this = left.saturating_sub(rem_ceiling_after).max(1);
+                    let raw_t = (inp.pf_end - inp.n_past).min(max_for_this);
+                    let t = if block_align > 0 && inp.n_past + raw_t < inp.pf_end && raw_t > block_align {
+                        let aligned = raw_t - ((inp.n_past + raw_t) % block_align);
+                        if aligned > 0 { aligned } else { raw_t }
+                    } else {
+                        raw_t
+                    };
+                    if t == 0 {
+                        break;
+                    }
+                    spans.push((i, inp.n_past, t));
+                    chosen.push(i);
+                    left -= t;
+                }
+            } else {
+                // A full block takes `align` tokens, so a step holds at most budget/align of those.
+                // A shorter final tail does not consume a block slot: two 16-token prompts
+                // still share a 64-token step.
+                let mut reserved = 0usize;
+                let mut picked: Vec<(usize, usize)> = Vec::new();
+                for &i in &pf {
+                    let inp = inputs[i];
+                    let Some(min_t) = aligned_span(inp.n_past, inp.pf_end, block_align, block_align) else {
+                        break;
+                    };
+                    if reserved + min_t > budget {
+                        break;
+                    }
+                    reserved += min_t;
+                    picked.push((i, min_t));
+                }
+                let mut leftover = budget - reserved;
+                for (i, min_t) in picked {
+                    let inp = inputs[i];
+                    let t = aligned_span(inp.n_past, inp.pf_end, min_t + leftover, block_align)
+                        .expect("the reserved minimum still fits");
+                    leftover -= t - min_t;
+                    spans.push((i, inp.n_past, t));
+                    chosen.push(i);
+                }
             }
             (ServeStepPlan::Prefill(spans), chosen)
         };
