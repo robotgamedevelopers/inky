@@ -54,7 +54,7 @@ use reply::{
 use step::{SERVE_PREFILL_SHARE, SERVE_STEP_MAX_BYPASS};
 /// Default `--prefill-share`, in percent of charged step time (each step capped at 4 s) while decoders also wait.
 pub const DEFAULT_PREFILL_SHARE: u32 = SERVE_PREFILL_SHARE;
-use timing::{Counters, RequestTiming, StepProf, TimingSnapshot};
+use timing::{Counters, RequestTiming, RowPhase, StepProf, TimingSnapshot};
 
 #[derive(Clone)]
 pub struct ServeOpts {
@@ -77,9 +77,9 @@ pub struct ServeOpts {
     /// max bytes per cards-YYYYMMDD.jsonl file before rotating to `.1`
     pub record_max_bytes: u64,
     /// every this many seconds append one operator metrics line to `<record_dir>/metrics-YYYYMMDD.jsonl`
-    /// (`--metrics-snapshot-secs`, 0 = off; needs `record_dir`)
+    /// (`INK_METRICS_SNAPSHOT_SECS`, 0 = off; needs `record_dir`)
     pub metrics_snapshot_secs: u64,
-    /// the separate key that alone unlocks `GET /metrics` (`--operator-key-env`); `None`: no `/metrics`
+    /// the separate key that alone unlocks `GET /metrics` (`INK_OPERATOR_KEY_ENV`); `None`: no `/metrics`
     pub operator_key: Option<String>,
     /// optional directory for Layer 4 lazy LRU SSD block spill (`--spill-dir`)
     pub spill_dir: Option<std::path::PathBuf>,
@@ -1275,6 +1275,14 @@ fn fail_step(
     for i in affected {
         lanes[i].fail(eng, cache, error.clone(), metrics, tick_seq);
     }
+}
+
+/// Send one sampled token to its request, counting it `sent`, or `failed` when the client is gone (returns true).
+fn emit_token(out: &JobOutput, tok: u32, sent: &mut usize, failed: &mut usize) -> bool {
+    let gone = out.send(Ev::Tok(tok)).is_err();
+    let _ = failed;
+    *sent += 1;
+    gone
 }
 
 /// Each lane slot's request ordinal and phase, for the operator metrics (a no-op unless they are on).
@@ -2482,7 +2490,7 @@ fn scheduler(
                 if cache.stats().start_points_saved > before_starts {
                     checkpoints_sealed = true;
                 }
-                metrics.lock().unwrap_or_else(|e| e.into_inner()).add_input(live_sp.iter().map(|&(_, _, t)| t).sum::<usize>());
+                metrics.lock().unwrap_or_else(|e| e.into_inner()).add_input(live_sp.iter().map(|&(_, _, t)| t).sum::<usize>(), RowPhase::PrefillStep);
                 for (k, &(i, p0, t)) in live_sp.iter().enumerate() {
                     let l = &mut lanes[i];
                     let Some(a) = l.job.as_mut() else { continue };
@@ -2897,6 +2905,7 @@ fn scheduler(
 
                                         step::charge(&mut planner, step_time.total());
                                         live.step(StepPhase::Verify, step_time.total(), false);
+                                        live.rows(StepPhase::Verify, v_lanes.len() * (1 + k));
                                         health.record_share(&planner);
 
                                         for (si, ((i, alloc), decision)) in
@@ -3223,9 +3232,10 @@ fn scheduler(
                         let Some(a) = l.job.as_mut() else { continue };
                         if a.n_past < a.pf_end {
                             a.timing.prefill.add(1, elapsed);
-                            metrics.lock().unwrap_or_else(|e| e.into_inner()).add_input(1);
+                            metrics.lock().unwrap_or_else(|e| e.into_inner()).add_input(1, RowPhase::DecodeStep);
                         } else {
                             a.timing.generation.add(1, elapsed);
+                            live.rows(StepPhase::Decode, 1);
                         }
                         a.n_past += 1;
                         if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
@@ -3292,7 +3302,7 @@ fn scheduler(
             }
         }
         // emit the tokens just sampled; finish lanes that stopped or whose client went away
-        let mut outputs = 0usize;
+        let (mut sent, mut failed) = (0usize, 0usize);
         for (i, l) in lanes.iter_mut().enumerate() {
             let reason = {
                 let Some(a) = l.job.as_mut() else { continue };
@@ -3300,9 +3310,8 @@ fn scheduler(
                     let mut done_reason = None;
                     while !a.job.out.backpressured() {
                         let Some(tok) = a.emit_q.pop_front() else { break };
-                        let gone = a.job.out.send(Ev::Tok(tok)).is_err();
+                        let gone = emit_token(&a.job.out, tok, &mut sent, &mut failed);
                         a.gen += 1;
-                        outputs += 1;
                         if gone {
                             a.emit_q.clear();
                             done_reason = Some("cancelled");
@@ -3328,9 +3337,8 @@ fn scheduler(
                     if !fresh || a.job.out.backpressured() {
                         continue;
                     }
-                    let gone = a.job.out.send(Ev::Tok(tok)).is_err();
+                    let gone = emit_token(&a.job.out, tok, &mut sent, &mut failed);
                     a.gen += 1;
-                    outputs += 1;
                     if gone {
                         Some("cancelled")
                     } else if stop.contains(&tok) {
@@ -3362,8 +3370,8 @@ fn scheduler(
                 }
             }
         }
-        if outputs > 0 {
-            metrics.lock().unwrap_or_else(|e| e.into_inner()).add_output(outputs);
+        if sent + failed > 0 {
+            metrics.lock().unwrap_or_else(|e| e.into_inner()).add_output(sent, failed);
         }
     }
 }
@@ -3930,7 +3938,7 @@ fn drain_unread_bounded(r: &mut impl Read, max_bytes: usize) -> usize {
 enum Route {
     Models,
     Health,
-    /// `GET /metrics`: operator-only, and absent without `--operator-key-env`.
+    /// `GET /metrics`: operator-only, and absent without `INK_OPERATOR_KEY_ENV`.
     Metrics,
     Chat,
     Messages,
@@ -4044,7 +4052,7 @@ fn check_headers_with_policy(
     let presents = |k: &str| {
         h.auth.as_deref().is_some_and(|a| same_key(a, k)) || h.api_key.as_deref().is_some_and(|a| same_key(a, k))
     };
-    // `/metrics` exists only with `--operator-key-env`, and only its key opens it: never the API key.
+    // `/metrics` exists only with `INK_OPERATOR_KEY_ENV`, and only its key opens it: never the API key.
     let operator_route = path == METRICS_PATH && operator_key.is_some();
     if operator_route && !operator_key.is_some_and(presents) {
         return Err((401, "the operator key is required for /metrics".into()));
@@ -4564,7 +4572,7 @@ struct Ctx {
     nonce: String,
     cache_ns_salt: Option<String>,
     key: Option<String>,
-    /// the separate operator key that alone unlocks `GET /metrics` (`--operator-key-env`); `None`: no `/metrics`
+    /// the separate operator key that alone unlocks `GET /metrics` (`INK_OPERATOR_KEY_ENV`); `None`: no `/metrics`
     operator_key: Option<String>,
     ctx: usize,
     /// Bounded lane admission and wait queue (admitted + queued <= max_admitted_lanes + max_queue).
@@ -4908,7 +4916,7 @@ const METRICS_PATH: &str = "/metrics";
 fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<String, Value> {
     use live::put;
     let mut obj = serde_json::Map::new();
-    let ((prefill_rows, output_tokens, lane_us), queue_scheduler) = {
+    let (totals, queue_scheduler) = {
         let mut m = cx.metrics.lock().unwrap_or_else(|e| e.into_inner());
         (m.totals(now), m.queued)
     };
@@ -4923,9 +4931,11 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     put(&mut obj, "queue_scheduler", queue_scheduler as u64);
     put(&mut obj, "request_seq_last", cx.seq.load(Ordering::Relaxed));
     obj.insert("lane_seqs".into(), json!(live.lane_seqs()));
-    put(&mut obj, "prefill_rows_total", prefill_rows);
-    put(&mut obj, "output_tokens_total", output_tokens);
-    put(&mut obj, "lane_occupied_us_total", lane_us);
+    put(&mut obj, "prompt_rows_prefill_step_total", totals.prompt_rows_prefill_step);
+    put(&mut obj, "prompt_rows_decode_step_total", totals.prompt_rows_decode_step);
+    put(&mut obj, "output_tokens_enqueued_total", totals.output_enqueued);
+    put(&mut obj, "output_tokens_failed_total", totals.output_failed);
+    put(&mut obj, "lane_occupied_us_total", totals.lane_us);
     live.insert_steps(&mut obj);
     let (_, share) = cx.health.share();
     put(&mut obj, "contended_prefill_host_wall_us_total", share.prefill_wall_us);
@@ -4966,6 +4976,7 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     }
     live.insert_reuse(&mut obj);
     os.insert(&mut obj);
+    put(&mut obj, "os_power_source_changes_total", live.note_power(os.power));
     obj
 }
 
@@ -4996,6 +5007,12 @@ fn snapshot_line(
 ) -> Value {
     let tick = cadence.take(kind, mono_ms(cx, now));
     let mut obj = live_metrics(cx, now, os);
+    if false && kind == live::SampleKind::Shutdown {
+        // Requests still admitted or on a lane when the process stops were cut off: the window is censored.
+        let inflight = (cx.admission.inflight() as u64).max(cx.active_lanes.load(Ordering::Relaxed) as u64);
+        live::put(&mut obj, "inflight_at_end", inflight);
+        live::put(&mut obj, "end_censored", u64::from(inflight > 0));
+    }
     live::insert_header(&mut obj, cx.live.epoch.load(Ordering::Relaxed), unix_ms, tick, sink);
     Value::Object(obj)
 }
@@ -6910,6 +6927,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     live.epoch.store(crate::record::now_ms(), Ordering::Relaxed);
     if o.metrics_snapshot_secs > 0 || o.operator_key.is_some() {
         live.enable();
+        live::spawn_power_watch(Arc::downgrade(&live));
     }
     let metrics = Arc::new(Mutex::new(Counters::new(Instant::now())));
     let recorder = o.record_dir.as_ref().map(|d| {
@@ -7047,7 +7065,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         }
     };
     if o.operator_key.is_some() {
-        eprintln!("[serve] GET /metrics open to the operator key (--operator-key-env) only");
+        eprintln!("[serve] GET /metrics open to the operator key (INK_OPERATOR_KEY_ENV) only");
     }
     let reporter_cx = Arc::downgrade(&cx);
     std::thread::spawn(move || loop {

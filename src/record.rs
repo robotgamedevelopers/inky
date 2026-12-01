@@ -3,7 +3,7 @@
 //! Writes newline-delimited JSON (`cards-YYYYMMDD.jsonl`, mode `0600` on Unix) from a bounded
 //! background channel so request/decode threads never stall on disk I/O. Auth headers
 //! (`Authorization`, `Cookie`, `x-api-key`) are never recorded. The same writer, rotation and
-//! permissions carry the operator metrics snapshots (`metrics-YYYYMMDD.jsonl`, `--metrics-snapshot-secs`).
+//! permissions carry the operator metrics snapshots (`metrics-YYYYMMDD.jsonl`, `INK_METRICS_SNAPSHOT_SECS`).
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};

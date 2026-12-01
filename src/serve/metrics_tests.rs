@@ -1,4 +1,4 @@
-// Operator metrics: snapshot lines (`--metrics-snapshot-secs`) and `GET /metrics` (`--operator-key-env`).
+// Operator metrics: snapshot lines (`INK_METRICS_SNAPSHOT_SECS`) and `GET /metrics` (`INK_OPERATOR_KEY_ENV`).
 // Every clock here is passed in: no sleeps, sockets or network.
 
 /// A sink that records what it was offered and can be set full, standing in for the metrics recorder.
@@ -51,8 +51,10 @@ const SNAPSHOT_FIELDS: &[&str] = &[
     "queue_scheduler",
     "request_seq_last",
     "lane_seqs",
-    "prefill_rows_total",
-    "output_tokens_total",
+    "prompt_rows_prefill_step_total",
+    "prompt_rows_decode_step_total",
+    "output_tokens_enqueued_total",
+    "output_tokens_failed_total",
     "lane_occupied_us_total",
     "prefill_calls_total",
     "prefill_host_wall_us_total",
@@ -66,6 +68,8 @@ const SNAPSHOT_FIELDS: &[&str] = &[
     "verify_host_wall_us_total",
     "verify_failed_calls_total",
     "verify_failed_host_wall_us_total",
+    "decode_rows_total",
+    "verify_target_positions_total",
     "contended_prefill_host_wall_us_total",
     "contended_decode_host_wall_us_total",
     "forced_prefill_steps_total",
@@ -100,6 +104,9 @@ const SNAPSHOT_FIELDS: &[&str] = &[
     "os_swapouts_pages_total",
     "os_swap_used_bytes",
     "os_memory_pressure_level",
+    "os_on_ac_power",
+    "os_battery_percent",
+    "os_power_source_changes_total",
 ];
 
 fn fixed_os() -> live::OsMemory {
@@ -109,6 +116,7 @@ fn fixed_os() -> live::OsMemory {
         swapouts_total: Some(20),
         swap_used_bytes: Some(0),
         memory_pressure_level: Some(1),
+        power: Some(live::Power { on_ac: true, battery_percent: None }),
     }
 }
 
@@ -139,7 +147,9 @@ fn snapshot_line_carries_every_field_as_numbers_and_cumulative_totals() {
     want.sort_unstable();
     assert_eq!(names, want);
     for (k, v) in obj {
-        let numeric = v.is_u64() || v.as_array().is_some_and(|a| a.iter().all(Value::is_u64));
+        let numeric = v.is_u64()
+            || v.as_array().is_some_and(|a| a.iter().all(Value::is_u64))
+            || (k == "os_battery_percent" && v.is_null());
         assert!(numeric, "{k} must be a number: {v}");
     }
     assert_eq!(obj["schema_version"], live::METRICS_SCHEMA_VERSION);
@@ -148,15 +158,17 @@ fn snapshot_line_carries_every_field_as_numbers_and_cumulative_totals() {
     assert_eq!(obj["sample_seq"], 0);
     assert_eq!(obj["mono_ms"], 0);
     assert_eq!(obj["interval_ms"], 0);
-    assert_eq!(obj["prefill_rows_total"], 0);
+    assert_eq!(obj["prompt_rows_prefill_step_total"], 0);
+    assert!(!obj.contains_key("end_censored"), "only the last line says how the epoch ended");
 
     // Ten seconds of work: two lanes busy for 4 s, one prefill step and a failed decode step.
     {
         let mut m = cx.metrics.lock().unwrap();
         let _ = m.admit(t0 + Duration::from_secs(2), t0);
         let _ = m.admit(t0 + Duration::from_secs(2), t0);
-        m.add_input(128);
-        m.add_output(9);
+        m.add_input(128, RowPhase::PrefillStep);
+        m.add_input(2, RowPhase::DecodeStep);
+        m.add_output(9, 1);
         m.release(t0 + Duration::from_secs(6));
         m.release(t0 + Duration::from_secs(6));
     }
@@ -171,8 +183,10 @@ fn snapshot_line_carries_every_field_as_numbers_and_cumulative_totals() {
     assert_eq!(p1["mono_ms"], 10_000);
     assert_eq!(p1["interval_ms"], 10_000);
     assert_eq!(p1["missed_samples_total"], 0);
-    assert_eq!(p1["prefill_rows_total"], 128);
-    assert_eq!(p1["output_tokens_total"], 9);
+    assert_eq!(p1["prompt_rows_prefill_step_total"], 128);
+    assert_eq!(p1["prompt_rows_decode_step_total"], 2);
+    assert_eq!(p1["output_tokens_enqueued_total"], 9);
+    assert_eq!(p1["output_tokens_failed_total"], 1);
     assert_eq!(p1["lane_occupied_us_total"], 8_000_000, "two lanes for 4 s");
     assert_eq!(p1["prefill_calls_total"], 1);
     assert_eq!(p1["prefill_host_wall_us_total"], 1_500);
@@ -183,13 +197,14 @@ fn snapshot_line_carries_every_field_as_numbers_and_cumulative_totals() {
     assert_eq!(p1["lane_seqs"], json!([41, 0]));
     assert_eq!(p1["request_seq_last"], 41);
     assert_eq!(p1["os_swapouts_pages_total"], 20);
+    assert_eq!((p1["os_on_ac_power"].as_u64(), p1["os_power_source_changes_total"].as_u64()), (Some(1), Some(0)));
 
     // The periodic summary log resets its own counts; the snapshot totals never go back.
     let _ = cx.metrics.lock().unwrap().summarize(t1, 0);
-    cx.metrics.lock().unwrap().add_input(64);
+    cx.metrics.lock().unwrap().add_input(64, RowPhase::PrefillStep);
     let t2 = t0 + Duration::from_secs(20);
     let p2 = snapshot_line(&cx, &mut cadence, live::SampleKind::Periodic, t2, 1_795_000_020_000, fixed_os(), &sink);
-    assert_eq!(p2["prefill_rows_total"], 192);
+    assert_eq!(p2["prompt_rows_prefill_step_total"], 192);
     assert_eq!(p2["lane_occupied_us_total"], 8_000_000);
 }
 
@@ -247,7 +262,7 @@ fn metrics_route_opens_only_to_the_operator_key() {
         let status = raw.get(9..12).unwrap_or_default().to_string();
         (status, raw.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
     };
-    // Without --operator-key-env there is no /metrics: the API key gets the same 404 as any unknown route.
+    // Without INK_OPERATOR_KEY_ENV there is no /metrics: the API key gets the same 404 as any unknown route.
     let health_before = get(&cx, "/health", "");
     assert_eq!(get(&cx, "/metrics", "Authorization: Bearer api-key\r\n").0, "404");
     assert_eq!(get(&cx, "/metrics", "").0, "401");
@@ -268,7 +283,7 @@ fn metrics_route_opens_only_to_the_operator_key() {
         let (status, body) = get(&cx, "/metrics", auth);
         assert_eq!(status, "200", "{auth:?}: {body}");
         let v: Value = serde_json::from_str(&body).unwrap();
-        for k in ["schema_version", "epoch", "mono_ms", "lanes_admitted", "prefill_rows_total", "reuse_stitch_hits_total"] {
+        for k in ["schema_version", "epoch", "mono_ms", "lanes_admitted", "prompt_rows_prefill_step_total", "reuse_stitch_hits_total"] {
             assert!(v[k].is_u64(), "{k} missing from /metrics: {body}");
         }
     }
@@ -288,3 +303,27 @@ fn metrics_route_opens_only_to_the_operator_key() {
     assert_eq!(get(&cx, "/metrics", "").0, "404");
 }
 
+
+#[test]
+fn a_closed_client_counts_its_token_failed_not_enqueued() {
+    let (tx, rx) = job_events();
+    let (mut sent, mut failed) = (0, 0);
+    assert!(!emit_token(&tx, 7, &mut sent, &mut failed), "the first token reaches a live request");
+    drop(rx);
+    assert!(emit_token(&tx, 8, &mut sent, &mut failed), "the client is gone");
+    assert_eq!((sent, failed), (1, 1));
+}
+
+#[test]
+fn a_last_line_with_requests_in_flight_is_marked_censored() {
+    let (cx, _clock, t0) = metrics_ctx();
+    let sink = FakeSink::default();
+    let mut cadence = live::Cadence::new(Duration::from_secs(10));
+    let _ = snapshot_line(&cx, &mut cadence, live::SampleKind::Start, t0, 1, fixed_os(), &sink);
+    let drained = snapshot_line(&cx, &mut cadence, live::SampleKind::Shutdown, t0, 2, fixed_os(), &sink);
+    assert_eq!((drained["end_censored"].as_u64(), drained["inflight_at_end"].as_u64()), (Some(0), Some(0)));
+    cx.active_lanes.store(2, Ordering::Relaxed);
+    let mut cadence = live::Cadence::new(Duration::from_secs(10));
+    let cut = snapshot_line(&cx, &mut cadence, live::SampleKind::Shutdown, t0, 3, fixed_os(), &sink);
+    assert_eq!((cut["end_censored"].as_u64(), cut["inflight_at_end"].as_u64()), (Some(1), Some(2)));
+}

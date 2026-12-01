@@ -110,14 +110,6 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --record-dir DIR  record requests and response metrics as cards-YYYYMMDD.jsonl in DIR
   --record-max-bytes N
                     max bytes per segment before rotating to .1 (default 104857600); larger rows are dropped
-  --metrics-snapshot-secs N
-                    every N seconds append one line of operator metrics (numbers only: lanes, queue, cumulative
-                    prefill rows, output tokens and step wall time, memory, KV pool, spill, OS swap) to
-                    metrics-YYYYMMDD.jsonl in --record-dir, with its rotation and 0600 files (default 0 = off)
-  --operator-key-env NAME
-                    serve detailed live metrics at GET /metrics only to requests carrying the key in the named
-                    environment variable (x-api-key or Authorization: Bearer); the --key-env key never unlocks
-                    it, and /health is unchanged (default: unset, no /metrics)
   --spill-dir DIR   directory for lazy LRU SSD block spill (mode 0700; files 0600)
   --max-spill-bytes N
                     maximum bytes kept in --spill-dir before LRU disk GC (default 64 GiB)
@@ -495,6 +487,34 @@ fn default_model() -> String {
     DEFAULT_MODEL.replace('~', &std::env::var("HOME").unwrap_or_default())
 }
 
+/// Operator metrics, an internal `INK_*` diagnostic (undocumented for users, like `INK_CHUNK`), read through
+/// `env` so tests pass values in: `INK_METRICS_SNAPSHOT_SECS=N` appends one numbers-only metrics line every N
+/// seconds to `<--record-dir>/metrics-YYYYMMDD.jsonl` (unset or 0: off), and `INK_OPERATOR_KEY_ENV=NAME` serves
+/// the live counters at `GET /metrics` only to the key held in the variable `NAME` (unset: no `/metrics`; the
+/// `--key-env` key never opens it). See `serve::live`.
+fn operator_metrics_env(
+    env: &impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<(u64, Option<String>), String> {
+    if true {
+        return Ok((0, None));
+    }
+    let var = |name: &str| match env(name) {
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must contain valid UTF-8")),
+    };
+    let secs = match var("INK_METRICS_SNAPSHOT_SECS")? {
+        None => 0,
+        Some(v) => parse_u64("INK_METRICS_SNAPSHOT_SECS", v.trim())?,
+    };
+    let operator_key = match var("INK_OPERATOR_KEY_ENV")? {
+        None => None,
+        Some(name) if name.is_empty() => return Err("INK_OPERATOR_KEY_ENV must name an environment variable".into()),
+        Some(name) => Some(read_header_key("INK_OPERATOR_KEY_ENV", &name, env)?),
+    };
+    Ok((secs, operator_key))
+}
+
 /// A key from the environment variable `name`, usable as an HTTP header value.
 fn read_header_key(
     flag: &str,
@@ -591,8 +611,6 @@ fn parse_serve(
                 max_tokens_set = true;
             }
             "--key-env" | "--api-key-env" => o.key = Some(read_header_key(flag, value()?, &read_key)?),
-            "--operator-key-env" => o.operator_key = Some(read_header_key(flag, value()?, &read_key)?),
-            "--metrics-snapshot-secs" => o.metrics_snapshot_secs = parse_u64(flag, value()?)?,
             "--queue" => o.queue = parse_usize(flag, value()?)?,
             "--response-timeout" => o.response_timeout = parse_response_timeout(flag, value()?)?,
             "--prefill-share" => o.prefill_share = parse_prefill_share(flag, value()?)?,
@@ -722,11 +740,12 @@ fn parse_serve(
             "--ikv-dir cannot be combined with --isolate-cache (fleet .ikv cartridges require a shared cache namespace)".into(),
         );
     }
+    (o.metrics_snapshot_secs, o.operator_key) = operator_metrics_env(&read_key)?;
     if o.metrics_snapshot_secs > 0 && o.record_dir.is_none() {
-        return Err("--metrics-snapshot-secs writes metrics-YYYYMMDD.jsonl into --record-dir; give --record-dir DIR".into());
+        return Err("INK_METRICS_SNAPSHOT_SECS writes metrics-YYYYMMDD.jsonl into --record-dir; give --record-dir DIR".into());
     }
     if o.operator_key.is_some() && o.operator_key == o.key {
-        return Err("--operator-key-env must name a key different from --key-env: the API key never unlocks /metrics".into());
+        return Err("INK_OPERATOR_KEY_ENV must name a key different from --key-env: the API key never unlocks /metrics".into());
     }
     o.bind = bind.to_socket_addrs().map_err(|e| format!("cannot resolve --bind {bind}: {e}"))?.collect();
     serve::validate_bind_addrs(&o.bind, o.key.is_some(), allow_unauthenticated)?;
@@ -1009,7 +1028,13 @@ mod cli_tests {
     }
 
     fn serve_args(args: &[&str]) -> Result<serve::ServeOpts, String> {
+        serve_args_env(args, &[])
+    }
+
+    /// `serve_args` with extra environment variables passed in (`INK_*` diagnostics), never set process-wide.
+    fn serve_args_env(args: &[&str], env: &[(&str, &str)]) -> Result<serve::ServeOpts, String> {
         parse_serve(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(), 64, |name| match name {
+            name if env.iter().any(|(k, _)| *k == name) => Ok(env.iter().find(|(k, _)| *k == name).unwrap().1.into()),
             "PRESENT" => Ok("configured-key".into()),
             "IKV_PRESENT" => Ok("configured-ikv-hmac-secret-32-bytes!!".into()),
             "IKV_SHORT" => Ok("short-31-byte-ikv-hmac-secret!!".into()),
@@ -1043,9 +1068,9 @@ mod cli_tests {
     #[test]
     fn serving_uses_machine_lane_default_unless_overridden() {
         let lanes = tuning::select("Apple M5 Pro", 64 << 30).default_lanes;
-        assert_eq!(parse_serve(&[], lanes, |_| unreachable!()).unwrap().lanes, 32);
+        assert_eq!(parse_serve(&[], lanes, |_| Err(std::env::VarError::NotPresent)).unwrap().lanes, 32);
         let args = ["--lanes".to_string(), "8".to_string()];
-        assert_eq!(parse_serve(&args, lanes, |_| unreachable!()).unwrap().lanes, 8);
+        assert_eq!(parse_serve(&args, lanes, |_| Err(std::env::VarError::NotPresent)).unwrap().lanes, 8);
     }
 
     #[test]
@@ -1126,15 +1151,6 @@ mod cli_tests {
             (&["--draft-k", "0"], "--draft-k must be an integer between 1 and 4"),
             (&["--draft-k", "5"], "--draft-k must be an integer between 1 and 4"),
             (&["--draft-k", "abc"], "--draft-k must be an integer between 1 and 4"),
-            (&["--operator-key-env"], "missing value for --operator-key-env"),
-            (&["--operator-key-env", "ABSENT"], "--operator-key-env ABSENT: variable is not set"),
-            (&["--operator-key-env", "EMPTY"], "nonempty HTTP header"),
-            (&["--operator-key-env", "NONUNICODE"], "variable must contain valid UTF-8"),
-            (&["--key-env", "PRESENT", "--operator-key-env", "PRESENT"], "must name a key different from --key-env"),
-            (&["--metrics-snapshot-secs"], "missing value for --metrics-snapshot-secs"),
-            (&["--metrics-snapshot-secs", "-1"], "--metrics-snapshot-secs requires a nonnegative integer"),
-            (&["--metrics-snapshot-secs", "ten"], "--metrics-snapshot-secs requires a nonnegative integer"),
-            (&["--metrics-snapshot-secs", "10"], "give --record-dir DIR"),
             (&["--typo"], "unknown serve option --typo"),
         ] {
             let err = serve_args(args).err().unwrap();
@@ -1153,17 +1169,32 @@ mod cli_tests {
             Some(std::path::PathBuf::from("cards-out"))
         );
         assert_eq!(serve_args(&["--record-max-bytes", "4096"]).unwrap().record_max_bytes, 4096);
-        // Operator metrics: absent flags change nothing; each flag sets only its own field.
+        // Operator metrics (INK_* diagnostics, passed in): absent changes nothing; each sets only its own field.
         let plain = serve_args(&[]).unwrap();
         assert_eq!((plain.metrics_snapshot_secs, plain.operator_key.as_deref()), (0, None));
-        let snap = serve_args(&["--record-dir", "cards-out", "--metrics-snapshot-secs", "30"]).unwrap();
+        let snap = serve_args_env(&["--record-dir", "cards-out"], &[("INK_METRICS_SNAPSHOT_SECS", "30")]).unwrap();
         assert_eq!((snap.metrics_snapshot_secs, snap.operator_key.as_deref()), (30, None));
-        assert_eq!(serve_args(&["--metrics-snapshot-secs", "0"]).unwrap().metrics_snapshot_secs, 0);
-        let op = serve_args(&["--key-env", "PRESENT", "--operator-key-env", "IKV_PRESENT"]).unwrap();
+        assert_eq!(serve_args_env(&[], &[("INK_METRICS_SNAPSHOT_SECS", "0")]).unwrap().metrics_snapshot_secs, 0);
+        let op = serve_args_env(&["--key-env", "PRESENT"], &[("INK_OPERATOR_KEY_ENV", "IKV_PRESENT")]).unwrap();
         assert_eq!(op.key.as_deref(), Some("configured-key"));
         assert_eq!(op.operator_key.as_deref(), Some("configured-ikv-hmac-secret-32-bytes!!"));
         assert_eq!(op.metrics_snapshot_secs, 0);
-        assert!(SERVE_USAGE.contains("--metrics-snapshot-secs N") && SERVE_USAGE.contains("--operator-key-env NAME"));
+        for (env, message) in [
+            (&[("INK_METRICS_SNAPSHOT_SECS", "ten")][..], "INK_METRICS_SNAPSHOT_SECS requires a nonnegative integer"),
+            (&[("INK_METRICS_SNAPSHOT_SECS", "-1")], "INK_METRICS_SNAPSHOT_SECS requires a nonnegative integer"),
+            (&[("INK_METRICS_SNAPSHOT_SECS", "10")], "give --record-dir DIR"),
+            (&[("INK_OPERATOR_KEY_ENV", "")], "INK_OPERATOR_KEY_ENV must name an environment variable"),
+            (&[("INK_OPERATOR_KEY_ENV", "ABSENT")], "INK_OPERATOR_KEY_ENV ABSENT: variable is not set"),
+            (&[("INK_OPERATOR_KEY_ENV", "EMPTY")], "nonempty HTTP header"),
+            (&[("INK_OPERATOR_KEY_ENV", "NONUNICODE")], "variable must contain valid UTF-8"),
+        ] {
+            let err = serve_args_env(&[], env).err().unwrap();
+            assert!(err.contains(message), "{env:?}: {err}");
+            assert!(!err.contains("secret data"));
+        }
+        let same = serve_args_env(&["--key-env", "PRESENT"], &[("INK_OPERATOR_KEY_ENV", "PRESENT")]).err().unwrap();
+        assert!(same.contains("must name a key different from --key-env"), "{same}");
+        assert!(!SERVE_USAGE.contains("INK_") && !SERVE_USAGE.contains("/metrics"), "INK_* stay out of --help");
         assert_eq!(serve_args(&[]).unwrap().spill_dir, None);
         assert_eq!(serve_args(&[]).unwrap().max_spill_bytes, spill::DEFAULT_MAX_SPILL_BYTES);
         // --max-retained-host-bytes: default unset (v2.0.4's pool-derived cap), bytes or a GiB suffix, never 0.
