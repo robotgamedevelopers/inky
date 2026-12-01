@@ -110,6 +110,8 @@ pub struct ServeOpts {
     pub ikv_hmac_key: Option<crate::ikv::IkvHmacKey>,
     /// percent of charged step time (each step capped at 4 s) prefill gets while decoders also wait (`--prefill-share`, default 0.6; 0 = W-tick policy only)
     pub prefill_share: u32,
+    /// most tokens in one prefill step while a decoder is also waiting (`--prefill-step-cap`; None = today's chunk)
+    pub prefill_step_cap: Option<usize>,
     /// most time one response may take, from its request being read to its last byte, queue wait included (`--response-timeout`, default 3600 s)
     pub response_timeout: Duration,
 }
@@ -1300,6 +1302,7 @@ fn scheduler(
     deferrals: Arc<DeferralCounters>,
     dspark_rt: Option<&DsparkRuntime>,
     prefill_share: u32,
+    prefill_step_cap: Option<usize>,
     #[cfg(test)] mut admissions: Option<&mut Vec<[crate::scheduler::LaneState; 4]>>,
 ) {
     let mut lanes: Vec<LaneS> = (0..nlanes)
@@ -1864,7 +1867,7 @@ fn scheduler(
         for input in &mut step_inputs {
             input.pf_end = input.pf_end.min(window_span_end(input.n_past, window_slots));
         }
-        let step_plan = step::plan(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK);
+        let step_plan = step::plan(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK, prefill_step_cap);
         match step_plan {
             Some(crate::scheduler::ServeStepPlan::Prefill(sp_list)) => {
                 health.begin_step(Instant::now());
@@ -6262,6 +6265,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         );
         spawn_accept_loop(l, bound_non_loopback, cx.clone(), conn_cfg);
     }
+    if let Some(cap) = o.prefill_step_cap {
+        eprintln!("[serve] contended prefill step capped at {cap} tokens (--prefill-step-cap)");
+    }
     scheduler(
         &eng,
         &tk,
@@ -6277,6 +6283,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         deferrals,
         dspark_rt.as_ref(),
         o.prefill_share,
+        o.prefill_step_cap,
         #[cfg(test)]
         None,
     );
@@ -8907,10 +8914,10 @@ mod tests {
             ServeLaneInput { runnable: true, n_past: 0, pf_end: 4096, has_pending_decode: false },
         ];
         // A charged prefill leaves the credit negative, so the next contended step decodes.
-        assert!(matches!(step::plan(&mut planner, &inputs, 512, 64), Some(ServeStepPlan::Prefill(_))));
+        assert!(matches!(step::plan(&mut planner, &inputs, 512, 64, None), Some(ServeStepPlan::Prefill(_))));
         step::charge(&mut planner, Duration::from_millis(1));
         planner.complete_step();
-        assert!(matches!(step::plan(&mut planner, &inputs, 512, 64), Some(ServeStepPlan::Decode(_))));
+        assert!(matches!(step::plan(&mut planner, &inputs, 512, 64, None), Some(ServeStepPlan::Decode(_))));
         let credit = planner.credit();
 
         let now = std::cell::Cell::new(Instant::now());
@@ -10295,6 +10302,7 @@ mod tests {
                 Arc::new(DeferralCounters::default()),
                 None,
                 step::SERVE_PREFILL_SHARE,
+                None,
                 Some(&mut admissions),
             )
         });
@@ -12425,6 +12433,7 @@ mod tests {
             ikv_dir: None,
             ikv_hmac_key: None,
             prefill_share: SERVE_PREFILL_SHARE,
+            prefill_step_cap: None,
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
@@ -13180,6 +13189,7 @@ mod tests {
                 None,
                 step::SERVE_PREFILL_SHARE,
                 None,
+                None,
             );
             client.join().unwrap()
         };
@@ -13659,6 +13669,7 @@ mod tests {
             None,
             step::SERVE_PREFILL_SHARE,
             None,
+            None,
         );
         let (ans_a, cached_a, ans_b, cached_b) = client.join().unwrap();
         assert_eq!(cached_a, 0);
@@ -13740,6 +13751,7 @@ mod tests {
             Arc::new(DeferralCounters::default()),
             None,
             step::SERVE_PREFILL_SHARE,
+            None,
             None,
         );
         let (ans_ikv, cached_ikv) = client2.join().unwrap();

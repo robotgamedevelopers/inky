@@ -100,6 +100,9 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --prefill-share S share of step time for prompt prefill while replies are decoding, in [0, 1];
                     each step counts its measured time capped at 4 s, so steps over 4 s skew the
                     wall-time split (default 0.6; 0 = prefill only after 16 bypassed steps)
+  --prefill-step-cap N
+                    most tokens in one prefill step while a decoder is also waiting
+                    (absent: no extra limit, so the step stays the prefill chunk)
   --effort E        default reasoning effort (default low)
   --thinking-budget N
                     hard cap on thinking tokens before forcing <|end_message|> (default 0 = unlimited)
@@ -497,6 +500,7 @@ fn parse_serve(
         ikv_dir: None,
         ikv_hmac_key: None,
         prefill_share: serve::DEFAULT_PREFILL_SHARE,
+        prefill_step_cap: None,
         response_timeout: serve::DEFAULT_RESPONSE_TIMEOUT,
     };
     let mut bind = "127.0.0.1:8090";
@@ -546,6 +550,7 @@ fn parse_serve(
             "--queue" => o.queue = parse_usize(flag, value()?)?,
             "--response-timeout" => o.response_timeout = parse_response_timeout(flag, value()?)?,
             "--prefill-share" => o.prefill_share = parse_prefill_share(flag, value()?)?,
+            "--prefill-step-cap" => o.prefill_step_cap = Some(parse_usize_positive(flag, value()?)?),
             "--thinking-budget" => o.thinking_budget = parse_usize(flag, value()?)?,
             "--loopcd" => o.loopcd_omega = parse_loopcd_omega(flag, value()?)?,
             "--record-dir" => o.record_dir = Some(std::path::PathBuf::from(value()?)),
@@ -1170,6 +1175,28 @@ mod cli_tests {
             );
         }
         assert_eq!(serve_args(&["--prefill-share"]).err().as_deref(), Some("missing value for --prefill-share"));
+    }
+
+    #[test]
+    fn prefill_step_cap_serve_flag_parsing() {
+        assert_eq!(serve_args(&[]).unwrap().prefill_step_cap, None);
+        assert_eq!(serve_args(&["--prefill-step-cap", "1024"]).unwrap().prefill_step_cap, Some(1024));
+        assert_eq!(serve_args(&["--prefill-step-cap", "1"]).unwrap().prefill_step_cap, Some(1));
+        assert_eq!(serve_args(&["--prefill-step-cap", "4096"]).unwrap().prefill_step_cap, Some(4096));
+        assert_eq!(
+            serve_args(&["--prefill-step-cap", "0"]).err().as_deref(),
+            Some("--prefill-step-cap must be greater than 0"),
+        );
+        for bad in ["-1", "abc", "1.5"] {
+            assert_eq!(
+                serve_args(&["--prefill-step-cap", bad]).err().as_deref(),
+                Some("--prefill-step-cap requires a positive integer"),
+                "{bad}",
+            );
+        }
+        for missing in [&["--prefill-step-cap"][..], &["--prefill-step-cap", ""], &["--prefill-step-cap", "--queue", "4"]] {
+            assert_eq!(serve_args(missing).err().as_deref(), Some("missing value for --prefill-step-cap"), "{missing:?}");
+        }
     }
 
     #[test]
