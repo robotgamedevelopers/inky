@@ -897,6 +897,7 @@ struct TestGpuCompletionGate {
     stage: &'static str,
     held_timeout: Option<Duration>,
     signal: Mutex<TestGpuSignal>,
+    signal_cvar: Condvar,
     entered_pin_hold: (Mutex<bool>, Condvar),
     on_pin_hold: Mutex<Option<PinHoldInspector>>,
 }
@@ -912,6 +913,7 @@ impl TestGpuCompletionGate {
             stage,
             held_timeout: Some(held_timeout),
             signal: Mutex::new(TestGpuSignal::HoldScheduled),
+            signal_cvar: Condvar::new(),
             entered_pin_hold: (Mutex::new(false), Condvar::new()),
             on_pin_hold: Mutex::new(Some(Box::new(on_pin_hold))),
         })
@@ -922,6 +924,7 @@ impl TestGpuCompletionGate {
             stage,
             held_timeout: None,
             signal: Mutex::new(TestGpuSignal::TerminalErrorOnce(desc)),
+            signal_cvar: Condvar::new(),
             entered_pin_hold: (Mutex::new(false), Condvar::new()),
             on_pin_hold: Mutex::new(None),
         })
@@ -986,6 +989,27 @@ impl TestGpuCompletionGate {
 
     fn release_completed(&self) {
         *self.signal.lock().unwrap_or_else(|e| e.into_inner()) = TestGpuSignal::ReleaseCompletedOnce;
+        self.signal_cvar.notify_all();
+    }
+
+    fn await_terminal_on_teardown(&self, cb: &CmdBuf, stage: &str) {
+        if stage != self.stage {
+            return;
+        }
+        let guard = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, wait_res) = self
+            .signal_cvar
+            .wait_timeout_while(guard, Duration::from_secs(5), |sig| matches!(sig, TestGpuSignal::HoldScheduled))
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !wait_res.timed_out(),
+            "timed out waiting for controlled completion signal on Engine::drop teardown"
+        );
+        if matches!(&*guard, TestGpuSignal::ReleaseCompletedOnce | TestGpuSignal::TerminalErrorOnce(_)) {
+            *guard = TestGpuSignal::PassThrough;
+        }
+        drop(guard);
+        cb.waitUntilCompleted();
     }
 }
 
@@ -1306,15 +1330,21 @@ fn await_terminal_or_worker_shutdown(
 /// Exit the scheduler worker when `rx` disconnects while a timed-out GPU command buffer is still
 /// nonterminal: notify any remaining admitted clients, mark `/health` stopped, and pin `(cb, lanes)`
 /// on `Engine` without calling `cleanup_scheduler`, `rollback_verify`, or `release_lane`.
+/// `<Engine as Drop>::drop` drains the pinned command buffer(s) to a terminal GPU state before any
+/// `Lane` or `Engine` buffer/pool/slab/mmap resource is released.
 fn shutdown_with_nonterminal_gpu(
     eng: &Engine,
     cb: CmdBuf,
+    stage: &'static str,
     mut lanes: Vec<LaneS>,
     health: &SchedulerHealth,
     active_lanes: &AtomicUsize,
     metrics: &Mutex<Counters>,
     message: &str,
 ) {
+    eprintln!(
+        "[serve] worker disconnected while Metal {stage} command buffer remained nonterminal; pinning resources until Engine teardown"
+    );
     health.mark_stopped();
     for l in &mut lanes {
         if let Some(active) = l.job.take() {
@@ -1323,7 +1353,15 @@ fn shutdown_with_nonterminal_gpu(
         }
     }
     active_lanes.store(0, Ordering::Relaxed);
-    eng.pin_nonterminal_step(cb, lanes.into_iter().map(|l| l.lane).collect());
+    let pinned_lanes: Vec<Lane> = lanes.into_iter().map(|l| l.lane).collect();
+    #[cfg(test)]
+    if let Some(gate) = health.test_gpu_gate() {
+        eng.pin_nonterminal_step_with_test_wait(cb, pinned_lanes, move |cb| {
+            gate.await_terminal_on_teardown(cb, stage);
+        });
+        return;
+    }
+    eng.pin_nonterminal_step(cb, pinned_lanes);
 }
 
 fn cleanup_scheduler(eng: &Engine, lanes: &mut [LaneS], cache: &mut ServeBlockCache) {
@@ -2308,6 +2346,7 @@ fn scheduler(
                                     shutdown_with_nonterminal_gpu(
                                         eng,
                                         cb,
+                                        "prefill",
                                         lanes,
                                         &health,
                                         &active_lanes,
@@ -2586,6 +2625,7 @@ fn scheduler(
                                                             shutdown_with_nonterminal_gpu(
                                                                 eng,
                                                                 cb,
+                                                                "verify",
                                                                 lanes,
                                                                 &health,
                                                                 &active_lanes,
@@ -3023,6 +3063,7 @@ fn scheduler(
                                         shutdown_with_nonterminal_gpu(
                                             eng,
                                             cb,
+                                            "decode",
                                             lanes,
                                             &health,
                                             &active_lanes,
@@ -14678,10 +14719,14 @@ mod tests {
         }
 
         // 3. Nonterminal timeout -> hold `Scheduled` past deadline -> worker shutdown (`drop(jtx)`) while
-        //    STILL nonterminal -> scheduler exits promptly with all slots, GPU block table, and BlockedSlot
-        //    still pinned rather than reclaimed under a live GPU write.
+        //    STILL nonterminal -> scheduler exits with all slots, GPU block table, and BlockedSlot pinned ->
+        //    production owner teardown (`drop(eng)`) blocks inside `<Engine as Drop>::drop` on the controlled
+        //    completion signal BEFORE dropping any `Lane` or `Engine` field, and only releases `Lane` and
+        //    `Engine` resources AFTER terminal GPU completion.
         {
+            let witness = crate::engine::TestTeardownWitness::new();
             let eng = Engine::stub_for_scheduler_verify_test(256, n_vocab, 3, 3, target_verify_126);
+            eng.set_test_teardown_witness(witness.clone());
             let health = Arc::new(SchedulerHealth::new(Instant::now()));
             let gate = TestGpuCompletionGate::hold_scheduled("verify", Duration::from_millis(5), |_eng, _lanes| {});
             health.set_test_gpu_gate(Some(gate.clone()));
@@ -14707,6 +14752,7 @@ mod tests {
             .unwrap();
 
             let gate_bg = gate.clone();
+            let witness_bg = witness.clone();
             let controller = std::thread::spawn(move || {
                 assert!(matches!(recv_non_alive(&events), Ev::Tok(22)));
                 match recv_non_alive(&events) {
@@ -14716,6 +14762,28 @@ mod tests {
                 gate_bg.wait_entered_pin_hold(Duration::from_secs(5));
                 // Drop `jtx` while the verify signal is STILL `HoldScheduled` (nonterminal!).
                 drop(jtx);
+
+                // Wait until production `drop(eng)` enters `<Engine as Drop>::drop` and blocks on the
+                // controlled nonterminal completion signal.
+                witness_bg.wait_for_event("engine_drop_waiting_terminal", Duration::from_secs(5));
+                assert_eq!(
+                    witness_bg.events(),
+                    vec!["scheduler_returned", "engine_drop_waiting_terminal"]
+                );
+                assert_eq!(
+                    witness_bg.dropped_lanes(),
+                    0,
+                    "pinned Lane must NOT drop while Engine::drop is waiting for terminal GPU completion"
+                );
+                assert!(
+                    !witness_bg.engine_fields_dropped(),
+                    "Engine GPU-visible fields must NOT drop while Engine::drop is waiting for terminal GPU completion"
+                );
+
+                // Release the controlled completion signal (`HoldScheduled -> Completed`) so `Engine::drop`
+                // finishes its terminal wait (`cb.waitUntilCompleted()`) and then drops `Lane` + `Engine` fields.
+                witness_bg.record("signal_released");
+                gate_bg.release_completed();
             });
 
             let metrics = Mutex::new(Counters::new(Instant::now()));
@@ -14736,7 +14804,6 @@ mod tests {
                 step::SERVE_PREFILL_SHARE,
                 None,
             );
-            controller.join().unwrap();
 
             assert_eq!(health.check(Instant::now()), (false, Some("scheduler stopped".into())));
             assert_eq!(
@@ -14747,8 +14814,9 @@ mod tests {
             {
                 let pinned = eng.pinned_nonterminal_steps();
                 assert_eq!(pinned.len(), 1);
-                assert_eq!(pinned[0].1.len(), 1);
-                let pinned_lane = &pinned[0].1[0];
+                assert_eq!(pinned[0].lanes().len(), 1);
+                let pinned_lane = &pinned[0].lanes()[0];
+                assert!(pinned_lane.has_test_drop_witness());
                 // Draft token at P0 + 1 == 127 must remain untouched (`rollback_verify` never ran).
                 assert_eq!(eng.on(pinned_lane).token_at(127), 23);
                 let tbl = pinned_lane.block_table().borrow();
@@ -14775,8 +14843,28 @@ mod tests {
                     );
                 }
             }
-            // Ensure the real underlying Metal `k_noop` command buffer is idle before `eng` drops.
-            eng.wait_pinned_nonterminal_cbs_for_test();
+            assert_eq!(witness.dropped_lanes(), 0);
+            assert!(!witness.engine_fields_dropped());
+            witness.record("scheduler_returned");
+
+            // Production owner teardown boundary (`serve_with_mode` dropping `eng`): relies 100% on
+            // `<Engine as Drop>::drop` with zero test-only drain helpers.
+            drop(eng);
+            controller.join().unwrap();
+
+            assert_eq!(witness.dropped_lanes(), 1);
+            assert!(witness.engine_fields_dropped());
+            assert_eq!(
+                witness.events(),
+                vec![
+                    "scheduler_returned",
+                    "engine_drop_waiting_terminal",
+                    "signal_released",
+                    "terminal_drain_completed",
+                    "lane_dropped",
+                    "engine_fields_dropped",
+                ]
+            );
         }
     }
 }

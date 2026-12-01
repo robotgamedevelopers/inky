@@ -1715,7 +1715,113 @@ impl VecAlloc {
 #[cfg(test)]
 pub(crate) type TestLogitTarget = fn(usize) -> u32;
 
+#[cfg(test)]
+type TestTerminalWaitHook = Box<dyn FnOnce(&CmdBuf)>;
+
+pub(crate) struct PinnedNonterminalStep {
+    early_cbs: Vec<CmdBuf>,
+    cb: CmdBuf,
+    lanes: Vec<Lane>,
+    #[cfg(test)]
+    test_terminal_wait: Option<TestTerminalWaitHook>,
+}
+
+#[cfg(test)]
+impl PinnedNonterminalStep {
+    pub(crate) fn lanes(&self) -> &[Lane] {
+        &self.lanes
+    }
+}
+
+#[inline]
+fn wait_committed_cmdbuf_terminal(cb: &CmdBuf) {
+    if matches!(
+        cb.status(),
+        objc2_metal::MTLCommandBufferStatus::Committed
+            | objc2_metal::MTLCommandBufferStatus::Scheduled
+            | objc2_metal::MTLCommandBufferStatus::Completed
+            | objc2_metal::MTLCommandBufferStatus::Error
+    ) {
+        cb.waitUntilCompleted();
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestTeardownWitness {
+    events: std::sync::Mutex<Vec<&'static str>>,
+    cvar: std::sync::Condvar,
+    dropped_lanes: std::sync::atomic::AtomicUsize,
+    engine_fields_dropped: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl TestTeardownWitness {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            events: std::sync::Mutex::new(Vec::new()),
+            cvar: std::sync::Condvar::new(),
+            dropped_lanes: std::sync::atomic::AtomicUsize::new(0),
+            engine_fields_dropped: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn record(&self, event: &'static str) {
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+        self.cvar.notify_all();
+    }
+
+    pub(crate) fn wait_for_event(&self, event: &'static str, timeout: std::time::Duration) {
+        let guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let (_guard, wait_res) = self
+            .cvar
+            .wait_timeout_while(guard, timeout, |evs| !evs.contains(&event))
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(!wait_res.timed_out(), "timed out waiting for teardown witness event {event:?}");
+    }
+
+    pub(crate) fn events(&self) -> Vec<&'static str> {
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn dropped_lanes(&self) -> usize {
+        self.dropped_lanes.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn engine_fields_dropped(&self) -> bool {
+        self.engine_fields_dropped.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestLaneDropGuard(std::sync::Arc<TestTeardownWitness>);
+
+#[cfg(test)]
+impl Drop for TestLaneDropGuard {
+    fn drop(&mut self) {
+        self.0.dropped_lanes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.0.record("lane_dropped");
+    }
+}
+
+#[cfg(test)]
+struct TestEngineFieldsDropGuard(std::sync::Arc<TestTeardownWitness>);
+
+#[cfg(test)]
+impl Drop for TestEngineFieldsDropGuard {
+    fn drop(&mut self) {
+        self.0.engine_fields_dropped.store(true, std::sync::atomic::Ordering::Release);
+        self.0.record("engine_fields_dropped");
+    }
+}
+
 pub struct Engine {
+    /// Command buffers and lanes retained when the serve worker shuts down while a timed-out GPU
+    /// command buffer is still nonterminal. Drained to terminal GPU completion inside
+    /// `<Engine as Drop>::drop` strictly before any `Lane` or `Engine` GPU buffer/pool/slab/mmap
+    /// field is released, and declared before `blocked_slab` so `BlockedSlot::drop` runs cleanly.
+    pinned_nonterminal_steps: RefCell<Vec<PinnedNonterminalStep>>,
+    #[cfg(test)]
+    test_drop_witness: RefCell<Option<TestEngineFieldsDropGuard>>,
     // Drop all Metal buffers (including the no-copy weights buffer `w`) before `gpu` and `g` (which unmaps the file).
     w: Buf,
     pub pb: Buf,
@@ -1776,10 +1882,6 @@ pub struct Engine {
     verify_record: Cell<bool>,
     /// Layer 3 pools, one per kind. One contiguous GPU slab per kind, sized by `kvb`,
     /// splitting into at most four slabs at `maxBufferLength`. Attention does not read them yet. The table lives on the lane.
-    /// Command buffers and lanes retained when the serve worker shuts down while a timed-out GPU
-    /// command buffer is still nonterminal, keeping `BlockedSlot`s, `Lane` buffers, and `BlockPools`
-    /// slot references pinned rather than recycled under a live GPU write.
-    pinned_nonterminal_steps: RefCell<Vec<(CmdBuf, Vec<Lane>)>>,
     /// `RefCell` because a step mutates the pool through `&Engine`.
     block_pool: std::cell::RefCell<crate::blocks::BlockPools>,
     /// Shared GPU slab for all Layer 3 blocked lanes' `cs` and 64-bit GPU block tables (`full` + `win`),
@@ -1828,6 +1930,47 @@ pub struct Engine {
     // Last fields so Metal device/pipelines and the mmapped GGUF outlive every Metal buffer on Engine.
     pub gpu: Gpu,
     pub g: Gguf,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Every `Engine` command buffer uses `commandBufferWithUnretainedReferences()`, so all
+        // committed command buffers (`early_cbs`, `pending_sketch_batches`, and any
+        // `pinned_nonterminal_steps` transferred across nonterminal worker shutdown) must reach a
+        // terminal Metal status (`Completed | Error`) here before Rust drops any `Lane` buffer,
+        // `BlockPools` slab, `BlockedSlab`, scratch arena, `Gpu`, or mmapped `Gguf`.
+        for c in self.early_cbs.get_mut().iter() {
+            c.waitUntilCompleted();
+        }
+        for b in self.pending_sketch_batches.get_mut().iter() {
+            wait_committed_cmdbuf_terminal(&b.cb);
+        }
+        #[cfg(test)]
+        let record_teardown = !self.pinned_nonterminal_steps.get_mut().is_empty();
+        #[cfg(test)]
+        if record_teardown {
+            if let Some(guard) = self.test_drop_witness.get_mut() {
+                guard.0.record("engine_drop_waiting_terminal");
+            }
+        }
+        for step in self.pinned_nonterminal_steps.get_mut().iter_mut() {
+            for c in &step.early_cbs {
+                c.waitUntilCompleted();
+            }
+            #[cfg(test)]
+            if let Some(wait_hook) = step.test_terminal_wait.take() {
+                wait_hook(&step.cb);
+            }
+            step.cb.waitUntilCompleted();
+            let _ = step.lanes.len();
+        }
+        #[cfg(test)]
+        if record_teardown {
+            if let Some(guard) = self.test_drop_witness.get_mut() {
+                guard.0.record("terminal_drain_completed");
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -2068,6 +2211,8 @@ impl Drop for BlockedSlot {
 /// One stream's state: everything a token's computation reads or writes besides the weights and the scratch arenas.
 /// Two lanes on one engine are independent streams; the engine works on one lane at a time (`Engine::on`).
 pub struct Lane {
+    #[cfg(test)]
+    pub(crate) test_drop_witness: Option<TestLaneDropGuard>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
     /// layers every key. Both buffers are sized to the context and grow with it.
     kv_swa: RefCell<Buf>,
@@ -2346,6 +2491,8 @@ impl Lane {
             None
         };
         Lane {
+            #[cfg(test)]
+            test_drop_witness: eng.lane_drop_guard(),
             kv_swa: RefCell::new(gpu.buffer(n_swa * 2 * NKV * cap0 * eng.kv_row_bytes)),
             kv_full: RefCell::new(gpu.buffer(n_full * 2 * NKV * cap0 * eng.kv_row_bytes)),
             swa_cap: Cell::new(cap0),
@@ -2371,6 +2518,8 @@ impl Lane {
         let blocks_u32 = u32::try_from(blocks).expect("block count fits u32");
         let slot_idx = eng.blocked_slab.borrow_mut().alloc_slot(gpu, blocks);
         Lane {
+            #[cfg(test)]
+            test_drop_witness: eng.lane_drop_guard(),
             kv_swa: RefCell::new(gpu.buffer(16)),
             kv_full: RefCell::new(gpu.buffer(16)),
             swa_cap: Cell::new(0),
@@ -2385,6 +2534,11 @@ impl Lane {
             full_sketch: RefCell::new(None),
             full_sketch_valid: Rc::new(RefCell::new(L2SketchTracker::default())),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_test_drop_witness(&self) -> bool {
+        self.test_drop_witness.is_some()
     }
 
     /// Access `(buffer, byte_offset, byte_len)` for this lane's convolution state.
@@ -6425,6 +6579,7 @@ impl Engine {
             verify_keep: RefCell::new(None),
             verify_record: Cell::new(false),
             pinned_nonterminal_steps: RefCell::new(Vec::new()),
+            test_drop_witness: RefCell::new(None),
             block_pool,
             blocked_slab,
             loopcd_omega: Cell::new(0.0),
@@ -6451,11 +6606,45 @@ impl Engine {
         }
     }
 
-    /// Retain a nonterminal GPU command buffer and the scheduler's lanes on `Engine` across
-    /// worker shutdown so neither `BlockedSlot`s nor `Lane` / `BlockPools` buffers are recycled
-    /// while Metal may still be writing.
+    /// Retain a nonterminal GPU command buffer (along with any committed chunked-decode
+    /// `early_cbs`) and the scheduler's lanes on `Engine` across worker shutdown so neither
+    /// `BlockedSlot`s nor `Lane` / `BlockPools` buffers are recycled while Metal may still be
+    /// writing, and so `<Engine as Drop>::drop` drains them to terminal completion on teardown.
     pub(crate) fn pin_nonterminal_step(&self, cb: CmdBuf, lanes: Vec<Lane>) {
-        self.pinned_nonterminal_steps.borrow_mut().push((cb, lanes));
+        let early_cbs = std::mem::take(&mut *self.early_cbs.borrow_mut());
+        self.pinned_nonterminal_steps.borrow_mut().push(PinnedNonterminalStep {
+            early_cbs,
+            cb,
+            lanes,
+            #[cfg(test)]
+            test_terminal_wait: None,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pin_nonterminal_step_with_test_wait(
+        &self,
+        cb: CmdBuf,
+        lanes: Vec<Lane>,
+        wait_fn: impl FnOnce(&CmdBuf) + 'static,
+    ) {
+        let early_cbs = std::mem::take(&mut *self.early_cbs.borrow_mut());
+        self.pinned_nonterminal_steps.borrow_mut().push(PinnedNonterminalStep {
+            early_cbs,
+            cb,
+            lanes,
+            test_terminal_wait: Some(Box::new(wait_fn)),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_teardown_witness(&self, witness: std::sync::Arc<TestTeardownWitness>) {
+        *self.test_drop_witness.borrow_mut() = Some(TestEngineFieldsDropGuard(witness));
+    }
+
+    #[cfg(test)]
+    fn lane_drop_guard(&self) -> Option<TestLaneDropGuard> {
+        self.test_drop_witness.borrow().as_ref().map(|g| TestLaneDropGuard(g.0.clone()))
     }
 
     #[cfg(test)]
@@ -6480,21 +6669,13 @@ impl Engine {
     }
 
     #[cfg(test)]
-    pub(crate) fn pinned_nonterminal_steps(&self) -> std::cell::Ref<'_, [(CmdBuf, Vec<Lane>)]> {
+    pub(crate) fn pinned_nonterminal_steps(&self) -> std::cell::Ref<'_, [PinnedNonterminalStep]> {
         std::cell::Ref::map(self.pinned_nonterminal_steps.borrow(), Vec::as_slice)
     }
 
     #[cfg(test)]
     pub(crate) fn test_blocked_slab_free_count(&self) -> usize {
         self.blocked_slab.borrow().free_slots.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn wait_pinned_nonterminal_cbs_for_test(&self) {
-        use objc2_metal::MTLCommandBuffer;
-        for (cb, _) in self.pinned_nonterminal_steps.borrow().iter() {
-            cb.waitUntilCompleted();
-        }
     }
 
     /// Verify step. Each span has length `1 + k` (the anchor token, then `k` drafts). `k` is the

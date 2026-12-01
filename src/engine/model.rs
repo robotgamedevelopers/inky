@@ -240,6 +240,8 @@ impl PreparedModel {
             max_ctx: self.max_ctx, n_vocab: self.n_vocab,
             verify_keep: RefCell::new(None), verify_record: Cell::new(false),
             pinned_nonterminal_steps: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            test_drop_witness: RefCell::new(None),
             block_pool,
             blocked_slab,
             loopcd_omega: Cell::new(0.0),
