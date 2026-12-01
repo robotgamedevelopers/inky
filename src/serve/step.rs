@@ -260,6 +260,59 @@ mod tests {
         }
     }
 
+    /// A planner where the share prefers decode (credit < 0) and the prefiller has been
+    /// bypassed W steps, so the next plan is prefill forced by the ceiling against the share.
+    /// Built with no cap, so both arms of the witness start from identical state.
+    fn at_the_bypass_ceiling() -> (ServeStepPlanner, [ServeLaneInput; 2]) {
+        let mut planner = ServeStepPlanner::new(2, SERVE_STEP_MAX_BYPASS).with_prefill_share(SERVE_PREFILL_SHARE);
+        planner.on_admit(0);
+        planner.on_admit(1);
+        let mut inputs = [
+            ServeLaneInput { runnable: true, n_past: 0, pf_end: 30_000, has_pending_decode: false },
+            ServeLaneInput { runnable: true, n_past: 128, pf_end: 128, has_pending_decode: true },
+        ];
+        // One share-selected prefill step charged at the 4 s limit drives the credit far below 0.
+        let (plan, _) = planner.plan_with_prefill_limit(&inputs, CHUNK, 64, usize::MAX);
+        let ServeStepPlan::Prefill(spans) = plan.unwrap() else { panic!("share starts at 0: prefill first") };
+        let tokens = spans.iter().map(|&(_, _, c)| c).sum();
+        for (i, _, c) in spans {
+            inputs[i].n_past += c;
+        }
+        charge(&mut planner, std::time::Duration::from_micros(crate::scheduler::SHARE_CHARGE_CAP_US), tokens);
+        planner.complete_step();
+        // Then decode W times: each step bypasses the prefiller, and 10 ms steps don't repay the credit.
+        for _ in 0..SERVE_STEP_MAX_BYPASS {
+            let (plan, _) = planner.plan_with_prefill_limit(&inputs, CHUNK, 64, usize::MAX);
+            assert_eq!(plan, Some(ServeStepPlan::Decode(vec![1])));
+            charge(&mut planner, std::time::Duration::from_micros(DECODE_STEP_US), 1);
+            planner.complete_step();
+        }
+        assert!(planner.credit() < 0, "the share still prefers decode");
+        assert_eq!(planner.wait_ticks(0), SERVE_STEP_MAX_BYPASS, "the prefiller is at the ceiling");
+        assert_eq!(planner.wait_ticks(1), 0);
+        (planner, inputs)
+    }
+
+    /// The witness: the ceiling forces prefill against the share's preference, and the cap
+    /// shortens that forced step exactly as it shortens a share-selected one.
+    #[test]
+    fn prefill_cap_bounds_a_step_the_bypass_ceiling_forced() {
+        let mut sizes = Vec::new();
+        for limit in [CAP, usize::MAX] {
+            let (mut planner, inputs) = at_the_bypass_ceiling();
+            let forced_before = planner.share_stats().forced_prefill_steps;
+            let (plan, effective) = planner.plan_with_prefill_limit(&inputs, CHUNK, 64, limit);
+            let plan = plan.unwrap();
+            assert!(matches!(plan, ServeStepPlan::Prefill(_)), "the ceiling forces prefill: {plan:?}");
+            assert_eq!(planner.pending(), Some(crate::scheduler::StepClass::Prefill));
+            let tokens = prefill_tokens(&plan);
+            charge(&mut planner, std::time::Duration::from_micros(tokens as u64 * PREFILL_US_PER_TOKEN), tokens);
+            assert_eq!(planner.share_stats().forced_prefill_steps, forced_before + 1, "counted as forced against the share");
+            sizes.push((limit, tokens, effective));
+        }
+        assert_eq!(sizes, [(CAP, CAP, CAP), (usize::MAX, CHUNK, CHUNK)]);
+    }
+
     #[test]
     fn prefill_cap_shortens_the_decoders_wait_not_its_step_count() {
         let (capped_steps, capped_us) = decoder_wait(CAP);
