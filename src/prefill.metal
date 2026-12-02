@@ -75,9 +75,16 @@ inline void deq16(device const uchar * row, uint wtype, uint k0, thread half * o
         device const uchar * b = row + (k0 / 32) * 18;
         const uint hp = (k0 % 32) / 16;
         const float s = e4m3f(b[hp]) * NV4_K;
-        device const packed_uchar4 * q4 = (device const packed_uchar4 *) (b + 2);
+        // four codes a word: the sign and magnitude bits of each placed into a half (as fp4f), two halves a word
+        // 16-bit loads: a block is 18 bytes, so its codes are only 2-byte aligned (a 32-bit load there reads the wrong bytes)
+        // Ported from chadlyb/erisinky 36c497fb by Chad: "My changes are Copyright (C) 2026 Rewt", GPL-3.0-or-later.
+        device const ushort * p = (device const ushort *) (b + 2);
         thread half4 * o = (thread half4 *) out;
-        for (int i = 0; i < 4; i++) { const uchar4 q = uchar4(q4[i]); o[i] = half4(fp4f4(hp ? q >> 4 : q & 0xF) * s); }
+        for (int i = 0; i < 4; i++) {
+            const uint u = (uint(p[2 * i]) | (uint(p[2 * i + 1]) << 16)) >> (hp * 4), lo = (u & 0xFu) | ((u & 0xF00u) << 8), hi = ((u >> 16) & 0xFu) | ((u >> 8) & 0xF0000u);
+            const half4 h = half4(as_type<half2>(((lo & 0x00080008u) << 12) | ((lo & 0x00070007u) << 9)), as_type<half2>(((hi & 0x00080008u) << 12) | ((hi & 0x00070007u) << 9)));
+            o[i] = half4(float4(h) * s);
+        }
         return;
     }
     if (wtype == 201) {         // MX8: e4m3 * a power of two
@@ -1727,7 +1734,7 @@ MOE_SG(8, "k_moe_sg8", 0, 0) MOE_SG(4, "k_moe_sg4", 0, 0)
 // Engine::moe_sg_kernel picks these by name: k_moe_sg<NSG>_<gu|dn>_<type>
 #define MOE_SG_T(WT, ty) MOE_SG(8, "k_moe_sg8_gu_" ty, WT, 1) MOE_SG(4, "k_moe_sg4_gu_" ty, WT, 1) \
                          MOE_SG(8, "k_moe_sg8_dn_" ty, WT, 0) MOE_SG(4, "k_moe_sg4_dn_" ty, WT, 0)
-MOE_SG_T(12, "q4k") MOE_SG_T(14, "q6k") MOE_SG_T(8, "q8_0") MOE_SG_T(6, "q5_0")
+MOE_SG_T(12, "q4k") MOE_SG_T(8, "q8_0") MOE_SG_T(6, "q5_0") MOE_SG_T(200, "nv4") MOE_SG_T(201, "mx8")
 
 // ---- Coalesced `16 rows x 128 k` tensor-core decode kernels (`k_moe_dec_sg` & `k_gemm_dec_sg`) + `k_gemm_bf16_dec`.
 // 1. In `k_moe_sg4` (`64 rows x 32 k`), only 2 threads stage each weight row (`16B` per thread, strided by `1.3..2.8 KB`

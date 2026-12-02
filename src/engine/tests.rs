@@ -6885,45 +6885,52 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
     }
 }
 
-/// `moe_sg_kernel` picks the per-format fp16 prefill MoE kernel for the formats it is compiled for, and the generic
-/// kernel of the same tile class for any other format. Every name it returns is instantiated in prefill.metal.
+/// `moe_sg_kernel` picks the per-format fp16 prefill MoE kernel for the formats it is compiled for (those of the expert
+/// tensors inky serves: Q4_K, Q8_0, Q5_0, NV4, MX8), and the generic kernel of the same tile class for any other.
 #[test]
 fn prefill_moe_sg_kernel_selects_per_format_variants() {
+    // the mixed Q4_K_M file: Q4_K gate/up in every layer, Q8_0 or Q5_0 down
     assert_eq!(moe_sg_kernel(0, T_Q4_K, true), "k_moe_sg8_gu_q4k");
     assert_eq!(moe_sg_kernel(1, T_Q4_K, true), "k_moe_sg4_gu_q4k");
     assert_eq!(moe_sg_kernel(0, T_Q8_0, false), "k_moe_sg8_dn_q8_0");
     assert_eq!(moe_sg_kernel(1, T_Q8_0, false), "k_moe_sg4_dn_q8_0");
-    assert_eq!(moe_sg_kernel(0, T_Q6_K, false), "k_moe_sg8_dn_q6k");
-    assert_eq!(moe_sg_kernel(1, T_Q5_0, true), "k_moe_sg4_gu_q5_0");
-    for cls in 0..NTC {
-        assert_eq!(moe_sg_kernel(cls, T_NV4, true), MOE_CLS[cls].0);
-        assert_eq!(moe_sg_kernel(cls, T_BF16, false), MOE_CLS[cls].0);
-    }
+    assert_eq!(moe_sg_kernel(0, T_Q5_0, false), "k_moe_sg8_dn_q5_0");
+    assert_eq!(moe_sg_kernel(1, T_Q5_0, false), "k_moe_sg4_dn_q5_0");
     // each name keeps its class's tile width and role, and the format it was asked for
     for (cls, prefix) in [(0, "k_moe_sg8_"), (1, "k_moe_sg4_")] {
-        for (wtype, ty) in [(T_Q4_K, "q4k"), (T_Q6_K, "q6k"), (T_Q8_0, "q8_0"), (T_Q5_0, "q5_0")] {
+        for (wtype, ty) in [(T_Q4_K, "q4k"), (T_Q8_0, "q8_0"), (T_Q5_0, "q5_0"), (T_NV4, "nv4"), (T_MX8, "mx8")] {
             assert_eq!(moe_sg_kernel(cls, wtype, true), format!("{prefix}gu_{ty}"));
             assert_eq!(moe_sg_kernel(cls, wtype, false), format!("{prefix}dn_{ty}"));
         }
+        // a format with no kernel of its own keeps the generic one
+        for wtype in [T_Q6_K, T_BF16, T_F32] {
+            assert_eq!(moe_sg_kernel(cls, wtype, true), MOE_CLS[cls].0);
+            assert_eq!(moe_sg_kernel(cls, wtype, false), MOE_CLS[cls].0);
+        }
     }
-    // the macro that instantiates them in prefill.metal names them the same way
+    // the macro that instantiates them in prefill.metal names them the same way, with the same type numbers
+    assert_eq!((T_Q4_K, T_Q8_0, T_Q5_0, T_NV4, T_MX8), (12, 8, 6, 200, 201));
     let src = include_str!("../prefill.metal");
-    assert!(src.contains("MOE_SG_T(12, \"q4k\") MOE_SG_T(14, \"q6k\") MOE_SG_T(8, \"q8_0\") MOE_SG_T(6, \"q5_0\")"));
-    assert!(src.contains("MOE_SG(8, \"k_moe_sg8_gu_\" ty, WT, 1)"));
+    assert!(src.contains(
+        "MOE_SG_T(12, \"q4k\") MOE_SG_T(8, \"q8_0\") MOE_SG_T(6, \"q5_0\") MOE_SG_T(200, \"nv4\") MOE_SG_T(201, \"mx8\")"
+    ));
+    assert!(src.contains("MOE_SG(8, \"k_moe_sg8_gu_\" ty, WT, 1) MOE_SG(4, \"k_moe_sg4_gu_\" ty, WT, 1)"));
+    assert!(src.contains("MOE_SG(8, \"k_moe_sg8_dn_\" ty, WT, 0) MOE_SG(4, \"k_moe_sg4_dn_\" ty, WT, 0)"));
 }
 
 /// GPU parity + sabotage: every per-format `k_moe_sg{8,4}_{gu,dn}_*` prefill MoE kernel writes the same bits as the
-/// generic `k_moe_sg8` / `k_moe_sg4` it replaces, for Q4_K, Q6_K, Q8_0 and Q5_0 experts, gate/up and down, on tiles of
-/// 1..=128 tokens. Both run on the same GPU, so this holds on any Metal 4 device (on GPUs whose accumulator layout
-/// differs from the M5's, `Engine::load` keeps these kernels off, but generic and specialized still agree bit for bit).
+/// generic `k_moe_sg8` / `k_moe_sg4` it replaces, for Q4_K, Q8_0, Q5_0, NV4 (with its per-expert scale) and MX8
+/// experts, gate/up and down, on tiles of 1..=128 tokens. Both run on the same GPU, so this holds on any Metal 4
+/// device; what differs off the M5 is said below.
 #[test]
 #[ignore = "requires a Metal 4 GPU"]
 fn prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit() {
-    use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
+    const FORMATS: [u32; 5] = [T_Q4_K, T_Q8_0, T_Q5_0, T_NV4, T_MX8];
     let src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
     let mut klist = vec!["k_moe_sg8", "k_moe_sg4"];
     for cls in 0..NTC {
-        for wtype in [T_Q4_K, T_Q6_K, T_Q8_0, T_Q5_0] {
+        for wtype in FORMATS {
             for situ in [false, true] {
                 klist.push(moe_sg_kernel(cls, wtype, situ));
             }
@@ -6933,7 +6940,7 @@ fn prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit() {
     // The register epilogues assume the M5's accumulator layout (k_layout_sg; Engine::load keeps these kernels off
     // elsewhere). On other GPUs the down epilogue still writes deterministically but leaves some outputs unwritten,
     // and the gate/up one races, so there only down is compared, with the same poison in both runs.
-    let m5 = { use objc2_metal::MTLDevice; gpu.dev.name().to_string().contains("M5") };
+    let m5 = gpu.dev.name().to_string().contains("M5");
     let seed = std::cell::Cell::new(0x2545_f491_4f6c_dd1du64);
     let rnd = || {
         let mut x = seed.get();
@@ -6943,12 +6950,13 @@ fn prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit() {
         seed.set(x);
         x
     };
-    let make_weights = |wtype: u32, rows: usize, k: usize| -> (Vec<u8>, usize) {
+    // (weights, bytes per row, offset of the per-expert scales (NV4))
+    let make_weights = |wtype: u32, rows: usize, k: usize, nexp: usize| -> (Vec<u8>, usize, u32) {
         let (blk, bytes) = match wtype {
-            T_Q8_0 => (32, 34),
+            T_Q8_0 | T_MX8 => (32, 34),
             T_Q5_0 => (32, 22),
             T_Q4_K => (256, 144),
-            T_Q6_K => (256, 210),
+            T_NV4 => (32, 18),
             _ => unreachable!(),
         };
         let row_bytes = (k / blk) * bytes;
@@ -6961,16 +6969,28 @@ fn prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit() {
                     b[0..2].copy_from_slice(&f16_scale(rnd()));
                     b[2..4].copy_from_slice(&f16_scale(rnd()));
                 }
-                T_Q6_K => {
-                    b[208..210].copy_from_slice(&f16_scale(rnd()));
-                    for sc in &mut b[192..208] {
-                        *sc = ((rnd() % 9) as i8 - 4) as u8;
+                T_NV4 => {
+                    // e4m3 scales of a small exponent, either sign; every code
+                    b[0] = 0x20 | (rnd() as u8 & 0x97);
+                    b[1] = 0x20 | ((rnd() >> 8) as u8 & 0x97);
+                }
+                T_MX8 => {
+                    // a half scale and e4m3 weights of exponent 0..=7, either sign
+                    b[0..2].copy_from_slice(&f16_scale(rnd()));
+                    for q in &mut b[2..34] {
+                        *q &= 0xbf;
                     }
                 }
                 _ => unreachable!(),
             }
         }
-        (w, row_bytes)
+        let gs_lo = w.len() as u32;
+        if wtype == T_NV4 {
+            for e_idx in 0..nexp {
+                w.extend_from_slice(&(0.0625f32 * (1.0 + 0.25 * e_idx as f32)).to_le_bytes());
+            }
+        }
+        (w, row_bytes, gs_lo)
     };
     const POISON_WANT: u32 = 0x7fc0_dead;
     const POISON_GOT: u32 = 0x7fc0_beef;
@@ -6978,7 +6998,7 @@ fn prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit() {
     const GUARD_LEN: usize = 64;
 
     for (cls, &(generic, max_cnt, threads)) in MOE_CLS.iter().enumerate() {
-        for wtype in [T_Q4_K, T_Q6_K, T_Q8_0, T_Q5_0] {
+        for wtype in FORMATS {
             for situ in [false, true] {
                 if situ && !m5 {
                     continue;
@@ -6989,7 +7009,7 @@ fn prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit() {
                 let nrows = if situ { 2 * FF } else { E };
                 let counts: Vec<usize> = if max_cnt > 64 { vec![65, 100, max_cnt] } else { vec![1, 17, max_cnt] };
                 let nexp = counts.len();
-                let (wbytes, row_bytes) = make_weights(wtype, nexp * nrows, k_moe);
+                let (wbytes, row_bytes, gs_lo) = make_weights(wtype, nexp * nrows, k_moe, nexp);
                 let expert_bytes = nrows * row_bytes;
                 let total_as: usize = counts.iter().sum();
                 let x_words = (total_as * k_moe).div_ceil(2);
@@ -7023,8 +7043,8 @@ fn prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit() {
                     ar[out_off + out_words..].fill(GUARD_WORD);
                     let mut wb = wbytes.clone();
                     if perturb_w {
-                        // the scale of the first block of expert 0's first row: every output of that tile moves
-                        wb[if wtype == T_Q6_K { 209 } else { 1 }] ^= 0x04;
+                        // the scale of the first block of expert 0's first row: every output of that row moves
+                        wb[if wtype == T_NV4 { 0 } else { 1 }] ^= 0x04;
                     }
                     let wbuf = gpu.buffer_with(&wb);
                     let abuf = gpu.buffer_with(unsafe { std::slice::from_raw_parts(ar.as_ptr() as *const u8, ar.len() * 4) });
@@ -7045,7 +7065,7 @@ fn prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit() {
                         aw_off: aw_off as u32,
                         beta: 4.0,
                         lbeta: 25.0,
-                        gs_lo: 0,
+                        gs_lo: if wtype == T_NV4 { gs_lo } else { 0 },
                         gs_hi: 0,
                         pad0: 0,
                         pad1: 0,
@@ -7070,12 +7090,126 @@ fn prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit() {
                     assert!(guard.iter().all(|&u| u == GUARD_WORD), "{kname} wrote past its output (wtype={wtype} situ={situ})");
                     out
                 };
+                let got_poison = if m5 { POISON_GOT } else { POISON_WANT };
                 let want = run(generic, POISON_WANT, false);
-                let got = run(spec, if m5 { POISON_GOT } else { POISON_WANT }, false);
+                let got = run(spec, got_poison, false);
                 assert_eq!(got, want, "{spec} differs from {generic} (wtype={wtype} situ={situ})");
-                let sab = run(spec, if m5 { POISON_GOT } else { POISON_WANT }, true);
+                let sab = run(spec, got_poison, true);
                 assert_ne!(sab, want, "sabotage: a changed weight scale must change {spec}'s output (wtype={wtype})");
             }
         }
     }
+}
+
+/// GPU exactness of the fp16 prefill path's NV4 unpack (`deq16`): every weight the kernel stages equals the value read
+/// byte by byte on the CPU, fp4 code times e4m3 scale (exact in half), for random blocks covering all 16 codes, both
+/// halves of a block, scale bytes of every exponent and sign, and blocks that are only 2-byte aligned (a block is 18
+/// bytes). One-hot inputs make the dense GEMM's float output the staged weight itself, so the test runs on any Metal 4
+/// GPU. Chad's check in chadlyb/erisinky 36c497fb ("an exact table read byte by byte").
+#[test]
+#[ignore = "requires a Metal 4 GPU"]
+fn prefill_nv4_unpack_matches_the_byte_table() {
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+    let src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let gpu = Gpu::new_with_lang(&src, &["k_gemm_sg4"], true);
+    let seed = std::cell::Cell::new(0xbb67_ae85_84ca_a73bu64);
+    let rnd = || {
+        let mut x = seed.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        seed.set(x);
+        x
+    };
+    // FP4 (E2M1): sign, then 0, 0.5, 1, 1.5, 2, 3, 4, 6
+    let fp4 = |n: u8| -> f32 {
+        let m = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(n & 7) as usize];
+        if n & 8 != 0 { -m } else { m }
+    };
+    // E4M3 (bias 7): sign, 4 exponent bits, 3 mantissa bits; exponent 0 is subnormal. Exponent 15 is read as a number,
+    // as the kernel reads it.
+    let e4m3 = |b: u8| -> f32 {
+        let (e, m) = (((b >> 3) & 15) as i32, (b & 7) as f32);
+        let v = if e == 0 { m / 8.0 * 2f32.powi(-6) } else { (1.0 + m / 8.0) * 2f32.powi(e - 7) };
+        if b & 0x80 != 0 { -v } else { v }
+    };
+    const K: usize = 64;
+    const ROWS: usize = 64;
+    const T: usize = 64;
+    const ROW_BYTES: usize = K / 32 * 18;
+    const GUARD_WORD: u32 = 0x7fc0_cafe;
+    const POISON: u32 = 0x7fc0_dead;
+    let x_words = T * K / 2;
+    let (mut codes_seen, mut exps_seen) = ([false; 16], [false; 32]);
+    for round in 0..24 {
+        let mut w: Vec<u8> = (0..ROWS * ROW_BYTES).map(|_| rnd() as u8).collect();
+        if round == 0 {
+            // every scale byte once, in both halves of a block
+            for (i, blk) in w.chunks_mut(18).enumerate() {
+                blk[0] = i as u8;
+                blk[1] = (255 - i) as u8;
+            }
+        }
+        let mut arena = vec![0u32; x_words + T * ROWS + 64];
+        for t in 0..T {
+            // X[t][k] = 1.0 (half 0x3c00) at k = t
+            arena[(t * K + t) / 2] |= 0x3c00 << (16 * ((t * K + t) % 2));
+        }
+        arena[x_words..x_words + T * ROWS].fill(POISON);
+        arena[x_words + T * ROWS..].fill(GUARD_WORD);
+        let wbuf = gpu.buffer_with(&w);
+        let abuf = gpu.buffer_with(unsafe { std::slice::from_raw_parts(arena.as_ptr() as *const u8, arena.len() * 4) });
+        let mut ga = GemmHArgs { nseg: 1, t: T as u32, ..Default::default() };
+        ga.seg[0] = HSeg {
+            w_lo: 0,
+            w_hi: 0,
+            row_bytes: ROW_BYTES as u32,
+            wtype: T_NV4,
+            nrows: ROWS as u32,
+            k: K as u32,
+            tile_start: 0,
+            xh_off: 0,
+            out_off: x_words as u32,
+            ldo: ROWS as u32,
+            wsrc: 0,
+            hout: 0,
+        };
+        let cb = gpu.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&gpu.pso("k_gemm_sg4"));
+        e.buf(&wbuf, 0, 0);
+        e.buf(&wbuf, 0, 1);
+        e.buf(&abuf, 0, 2);
+        e.bytes(&ga, 5);
+        e.dispatch((1, ROWS / 64, 1), 128);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        Engine::assert_cmd_ok(&cb, "k_gemm_sg4");
+        let ptr = abuf.contents().as_ptr() as *const u32;
+        let out = unsafe { std::slice::from_raw_parts(ptr.add(x_words), T * ROWS) };
+        let guard = unsafe { std::slice::from_raw_parts(ptr.add(x_words + T * ROWS), 64) };
+        assert!(guard.iter().all(|&u| u == GUARD_WORD), "k_gemm_sg4 wrote past its output");
+        for r in 0..ROWS {
+            for k in 0..K {
+                let blk = &w[r * ROW_BYTES + (k / 32) * 18..][..18];
+                let (hp, j) = ((k % 32) / 16, k % 16);
+                let code = if hp == 1 { blk[2 + j] >> 4 } else { blk[2 + j] & 15 };
+                let want = fp4(code) * e4m3(blk[hp]);
+                // the product is exact in half, so the staged half is the value itself
+                assert_eq!(crate::blocks::f16_bits_to_f32(crate::blocks::f32_to_f16_bits(want)), want);
+                let got = out[k * ROWS + r];
+                assert_ne!(got, POISON, "row {r} weight {k} was not written (round {round})");
+                assert!(
+                    f32::from_bits(got) == want,
+                    "NV4 weight (row {r}, k {k}, round {round}): code {code:#x} scale {:#04x} staged as {} ({got:#010x}), the bytes say {want}",
+                    blk[hp],
+                    f32::from_bits(got)
+                );
+                codes_seen[code as usize] = true;
+                exps_seen[(blk[hp] >> 3) as usize] = true;
+            }
+        }
+    }
+    assert!(codes_seen.iter().all(|&s| s) && exps_seen.iter().all(|&s| s), "the test must cover every code and scale exponent");
 }

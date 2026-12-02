@@ -257,24 +257,27 @@ const MOE_DEC_CLS: [(&str, usize, usize); NTC_DEC] = [
 
 /// The fp16 prefill MoE kernel of class `cls` (index into `MOE_CLS`) compiled for experts of type `wtype`, gate/up
 /// (`situ`) or down; the generic `k_moe_sg8` / `k_moe_sg4`, which reads any type, for other types or with
-/// `INK_GENERIC_MOE=1`. Same arithmetic, without the run-time format branches.
+/// `INK_GENERIC_MOE=1`. Same arithmetic, without the run-time format branches. The formats are those of the expert
+/// tensors of the files inky serves: Q4_K gate/up with Q8_0 and Q5_0 down (Q4_K_M and its Q8_0-attention mix), and the
+/// native NV4 and MX8.
 /// Ported from chadlyb/erisinky 36c497fb by Chad ("My changes are Copyright (C) 2026 Rewt", GPL-3.0-or-later).
 pub(crate) fn moe_sg_kernel(cls: usize, wtype: u32, situ: bool) -> &'static str {
-    const NAMES: [[[&str; 4]; 2]; NTC] = [
+    const NAMES: [[[&str; 5]; 2]; NTC] = [
         [
-            ["k_moe_sg8_dn_q4k", "k_moe_sg8_dn_q6k", "k_moe_sg8_dn_q8_0", "k_moe_sg8_dn_q5_0"],
-            ["k_moe_sg8_gu_q4k", "k_moe_sg8_gu_q6k", "k_moe_sg8_gu_q8_0", "k_moe_sg8_gu_q5_0"],
+            ["k_moe_sg8_dn_q4k", "k_moe_sg8_dn_q8_0", "k_moe_sg8_dn_q5_0", "k_moe_sg8_dn_nv4", "k_moe_sg8_dn_mx8"],
+            ["k_moe_sg8_gu_q4k", "k_moe_sg8_gu_q8_0", "k_moe_sg8_gu_q5_0", "k_moe_sg8_gu_nv4", "k_moe_sg8_gu_mx8"],
         ],
         [
-            ["k_moe_sg4_dn_q4k", "k_moe_sg4_dn_q6k", "k_moe_sg4_dn_q8_0", "k_moe_sg4_dn_q5_0"],
-            ["k_moe_sg4_gu_q4k", "k_moe_sg4_gu_q6k", "k_moe_sg4_gu_q8_0", "k_moe_sg4_gu_q5_0"],
+            ["k_moe_sg4_dn_q4k", "k_moe_sg4_dn_q8_0", "k_moe_sg4_dn_q5_0", "k_moe_sg4_dn_nv4", "k_moe_sg4_dn_mx8"],
+            ["k_moe_sg4_gu_q4k", "k_moe_sg4_gu_q8_0", "k_moe_sg4_gu_q5_0", "k_moe_sg4_gu_nv4", "k_moe_sg4_gu_mx8"],
         ],
     ];
     let ty = match wtype {
         T_Q4_K => 0,
-        T_Q6_K => 1,
-        T_Q8_0 => 2,
-        T_Q5_0 => 3,
+        T_Q8_0 => 1,
+        T_Q5_0 => 2,
+        T_NV4 => 3,
+        T_MX8 => 4,
         _ => return MOE_CLS[cls].0,
     };
     if generic_moe_forced() {
