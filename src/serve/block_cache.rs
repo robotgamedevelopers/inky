@@ -4454,33 +4454,55 @@ impl ServeBlockCache {
     /// Non-mutating check: returns `true` iff `ensure_span_blocks(pools, tbl, p0, t)` can
     /// currently be satisfied from free + evictable unpinned slots.
     pub fn can_satisfy_span(&self, pools: &BlockPools, tbl: &BlockTable, p0: usize, t: usize) -> bool {
+        self.span_shortfall(pools, tbl, p0, t) == Some([0, 0])
+    }
+
+    /// How many slots `ensure_span_blocks(pools, tbl, p0, t)` lacks, `[Window, Full]`, after every free and
+    /// evictable slot: `Some([0, 0])` exactly when the span can be satisfied now, `None` when the span lies
+    /// outside the lane's table. Non-mutating.
+    pub fn span_shortfall(&self, pools: &BlockPools, tbl: &BlockTable, p0: usize, t: usize) -> Option<[usize; 2]> {
         if t == 0 {
-            return true;
+            return Some([0, 0]);
         }
         let lo_blk = p0 / BLOCK;
         let hi_blk = (p0 + t - 1) / BLOCK;
-        let mut need_win = 0usize;
-        let mut need_full = 0usize;
+        let mut need = [0usize; 2];
         for b in lo_blk..=hi_blk {
             let bi = BlockIndex::new(b as u32);
-            let Ok(w) = tbl.get(BlockKind::Window, bi) else {
-                return false;
-            };
-            if w.is_none() {
-                need_win += 1;
-            }
-            let Ok(f) = tbl.get(BlockKind::Full, bi) else {
-                return false;
-            };
-            if f.is_none() {
-                need_full += 1;
+            for kind in KINDS {
+                if tbl.get(kind, bi).ok()?.is_none() {
+                    need[kind_idx(kind)] += 1;
+                }
             }
         }
-        if need_win == 0 && need_full == 0 {
-            return true;
+        for kind in KINDS {
+            let n = &mut need[kind_idx(kind)];
+            if *n > 0 {
+                *n = n.saturating_sub(self.reclaimable_slots(pools, kind, None));
+            }
         }
-        need_win <= self.reclaimable_slots(pools, BlockKind::Window, None)
-            && need_full <= self.reclaimable_slots(pools, BlockKind::Full, None)
+        Some(need)
+    }
+
+    /// Slots only this lane keeps from other lanes, `[Window, Full]`: its table entries that no other lane and
+    /// no restore references (retained start points may: they stay evictable). Releasing the lane makes exactly
+    /// these free or evictable, and their rows are the work a later resume has to compute again.
+    pub fn lane_exclusive_slots(&self, pools: &BlockPools, tbl: &BlockTable) -> [usize; 2] {
+        let mut exclusive = [0usize; 2];
+        for (_, e) in tbl.entries() {
+            let ki = kind_idx(e.kind());
+            let Ok(rec) = pools.of(e.kind()).record(e.slot()) else { continue };
+            let held_by_starts = self.start_slot_refs[ki].get(e.slot().pool_index().get() as usize).copied().unwrap_or(0);
+            if rec.generation() == e.generation() && rec.refs() == held_by_starts + 1 {
+                exclusive[ki] += 1;
+            }
+        }
+        exclusive
+    }
+
+    /// Index of `kind` in the `[Window, Full]` pairs [`Self::span_shortfall`] and [`Self::lane_exclusive_slots`] return.
+    pub fn kind_slot(kind: BlockKind) -> usize {
+        kind_idx(kind)
     }
 
     #[allow(dead_code)]

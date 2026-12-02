@@ -1430,3 +1430,46 @@ fn deferred_lane_woken_at_once_runs_next() {
     assert_eq!(p.wait_ticks(0), W);
     assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Prefill(_))));
 }
+
+/// A request serve preempted under pool pressure and admitted again takes the age its old lane had
+/// (`unserve`, then `wait_ticks`), capped at `W - 1` like any lane that sat out (`Rested` in
+/// specs/ServeStepBypass.tla): it runs within two steps, not `W + 1` steps behind the decoder again.
+#[test]
+fn resumed_lane_takes_the_age_of_the_lane_it_left() {
+    const W: u32 = 4;
+    let mut p = ServeStepPlanner::new(2, W);
+    p.on_admit(0);
+    p.on_admit(1);
+    let prefill = ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 16, has_pending_decode: false };
+    let decode = ServeLaneInput { runnable: true, n_past: 100, pf_end: 100, has_pending_decode: true };
+    let free = ServeLaneInput { runnable: false, n_past: 0, pf_end: 0, has_pending_decode: false };
+    for _ in 0..W {
+        assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Decode(_))));
+        p.complete_step();
+    }
+    // Picked at the ceiling, its blocks are not there and no lane can free one: serve preempts it.
+    assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Prefill(_))));
+    p.unserve(0);
+    let age = p.wait_ticks(0);
+    assert_eq!(age, W);
+    p.on_finish(0);
+    p.complete_step();
+    assert_eq!(p.state(0), LaneState::Finished, "the lane is free for the next admission");
+    // The decoder runs on while the request waits in the queue.
+    for _ in 0..3 {
+        assert!(matches!(p.plan_and_begin_step(&[free, decode], 4096, 64), Some(ServeStepPlan::Decode(_))));
+        p.complete_step();
+    }
+    // Admitted again: a fresh admission starts at 0, the resumed request at its age, capped at W - 1.
+    p.on_admit(0);
+    assert_eq!(p.wait_ticks(0), 0);
+    p.restore_age(0, age);
+    assert_eq!(p.wait_ticks(0), W - 1);
+    assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Decode(_))));
+    p.complete_step();
+    assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Prefill(_))));
+    // A lane that is not `Ready` (here in the step) is left alone.
+    p.restore_age(0, 2);
+    assert_eq!(p.wait_ticks(0), 0);
+    p.complete_step();
+}

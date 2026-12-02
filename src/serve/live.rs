@@ -68,6 +68,12 @@ pub(super) struct StepCounters {
 pub(super) struct LiveCounters {
     pub(super) admit_pool_deferrals: AtomicU64,
     pub(super) step_pool_deferrals: AtomicU64,
+    /// The pool livelock escape (no lane could take its next block and none could free one): requests it took
+    /// off a lane and queued to resume, preempted requests admitted again, and requests it failed (HTTP 500)
+    /// because no lane could be preempted.
+    pub(super) pool_preemptions: AtomicU64,
+    pub(super) pool_resumes: AtomicU64,
+    pub(super) pool_victims_failed: AtomicU64,
     pub(super) think_budget_hits: AtomicU64,
     /// Answer/tool body tokens emitted after a forced thinking close.
     pub(super) think_cap_answer_tokens: AtomicU64,
