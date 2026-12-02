@@ -40,18 +40,19 @@ go test -race tests/soak_client.go tests/soak_client_test.go
 
 ## 3. Linux or macOS: TLA+ Models, Reversed Witnesses, and Trace Mutants
 
-Requires Java `21+` (`scripts/check-tla.sh` downloads and verifies the SHA-256-pinned `tla2tools.jar`) and `rustc`:
+Requires Java `21+` (`scripts/check-tla.sh` downloads the SHA-256-pinned `tla2tools.jar` from this repository's `tla-tools-fdffef24` release and verifies it) and `rustc`:
 
 ```sh
 # Verify every TLA+ spec, witness, and trace mutant is wired into exactly one CI tier
 scripts/check-tla-tiers.sh
 scripts/check-tla-tiers.sh --self-test
 
-# The nightly `tla` matrix parts (MemMode, BlockLayout/InBlock, GroupedDecode, production traces + mutants)
+# The per-pull-request tier (.github/workflows/tla.yml runs each layout part and each trace script as a job of its own:
+# blocks, blocks-layout, blocks-wide, grouped, model-NAME, trace-NAME; layout and traces run them all here)
 TLA_JAR_CACHE="$HOME/.cache/inky-tla" scripts/check-tla.sh memmode
-TLA_JAR_CACHE="$HOME/.cache/inky-tla" scripts/check-tla.sh blocks
-TLA_JAR_CACHE="$HOME/.cache/inky-tla" scripts/check-tla.sh grouped
+TLA_JAR_CACHE="$HOME/.cache/inky-tla" scripts/check-tla.sh layout
 TLA_JAR_CACHE="$HOME/.cache/inky-tla" scripts/check-tla.sh traces
+TLA_JAR_CACHE="$HOME/.cache/inky-tla" scripts/check-tla.sh trace-serve-step   # one trace script alone
 
 # Nightly exhaustive models (requires >= 12 GiB RAM for -Xmx8g on scheduler)
 TLA_NIGHTLY=1 TLA_JAR_CACHE="$HOME/.cache/inky-tla" scripts/check-tla.sh layout-nightly
@@ -79,4 +80,4 @@ tests/serve-negative.sh tests/serve.sh
 
 `tests/ci.sh pr` runs the quicker subset of `tests/ci.sh full`.
 
-Every pull request, outside ones included, runs only the `unit` and `smoke` jobs of `.github/workflows/ci.yml` and the few-second `runner-trust` check, on GitHub-hosted runners, in about a minute. Everything else (the Go suites, every TLA+ part, the unit extras, the release-profile build and every GPU and serve gate) runs in `.github/workflows/nightly.yml` on the fleet's self-hosted runners, and the dependency audit runs daily; no self-hosted runner runs pull-request code. `.github/workflows/runner-trust.yml` keeps it that way: on `pull_request_target` it runs main's `tools/runnertrust` over the pull request's workflow files, on a GitHub-hosted runner, and fails when a job that may run on a self-hosted runner could be started by anything other than `schedule`, `workflow_dispatch` or `push` to main. A job-level `if:` does not count, because on `pull_request` the pull request supplies the workflow file.
+Every pull request, outside ones included, runs the `unit` and `smoke` jobs of `.github/workflows/ci.yml`, the TLA+ tier of `.github/workflows/tla.yml` (every trace check and every model check that fits a job of two minutes or less, one job per part, plus the tier-coverage check) and the few-second `runner-trust` check, all on GitHub-hosted runners. Everything else (the Go suites, the exhaustive `layout-nightly` and `scheduler` TLA+ parts, the unit extras, the release-profile build and every GPU and serve gate) runs in `.github/workflows/nightly.yml` on the fleet's self-hosted runners, on `main` and on `sprint-bench/fast`, and the dependency audit runs daily; no self-hosted runner runs pull-request code. `.github/workflows/runner-trust.yml` keeps it that way: on `pull_request_target` it runs main's `tools/runnertrust` over the pull request's workflow files, on a GitHub-hosted runner, and fails when a job that may run on a self-hosted runner could be started by anything other than `schedule`, `workflow_dispatch` or `push` to main. A job-level `if:` does not count, because on `pull_request` the pull request supplies the workflow file.
