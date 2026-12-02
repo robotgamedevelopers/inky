@@ -537,6 +537,25 @@ pub struct ToolCatalog {
     arena: SchemaArena,
     tools: Vec<ToolEntry>,
     fallback_wrapper_schema: u16,
+    /// Every tool name the request offered, as written in the template's header
+    /// (`<|message_model|>NAME<|content_invoke_tool_json|>`). Read from the request, not from `tools`, so a
+    /// tool whose schema did not fit the arena is still callable. Empty when `tool_choice` is `none`: the
+    /// header is then left unconstrained.
+    header_names: Vec<Box<[u8]>>,
+    /// Bytes the header may hold: the longest offered name, at least [`UNCONSTRAINED_HEADER_CAP`].
+    header_cap: usize,
+}
+
+/// Header bytes kept when the header is not masked (a longer header cannot name an offered tool anyway).
+const UNCONSTRAINED_HEADER_CAP: usize = 256;
+
+/// The tool name a header names: the template writes the name with no padding, so surrounding whitespace is
+/// not part of it. `serve::reply` uses the same reading, so the name sent out is the one the grammar matched.
+pub fn header_tool_name(header: &[u8]) -> std::borrow::Cow<'_, str> {
+    match String::from_utf8_lossy(header) {
+        std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(s.trim()),
+        std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s.trim().to_owned()),
+    }
 }
 
 /// The schema bound as a 400 names it.
@@ -575,6 +594,20 @@ impl ToolCatalog {
                 }
             }
         }
+        // `tool_choice: none` (OpenAI `"none"`, Anthropic `{"type":"none"}`): no call is wanted, so the header
+        // is not steered toward one. (Validation refuses it today; the grammar does not rely on that.)
+        let choice = req.get("tool_choice");
+        let choice_none = choice.is_some_and(|c| c == "none" || c.get("type").is_some_and(|t| t == "none"));
+        let mut header_names: Vec<Box<[u8]>> = Vec::new();
+        if !choice_none {
+            for (name, _) in &raw_tools {
+                let b: Box<[u8]> = name.as_bytes().into();
+                if !header_names.contains(&b) {
+                    header_names.push(b);
+                }
+            }
+        }
+        let header_cap = header_names.iter().map(|n| n.len()).max().unwrap_or(0).max(UNCONSTRAINED_HEADER_CAP);
         let mut tools = Vec::with_capacity(raw_tools.len());
         for (name, params) in raw_tools {
             if arena.schemas.len() + 2 >= MAX_SCHEMAS {
@@ -599,6 +632,8 @@ impl ToolCatalog {
             arena,
             tools,
             fallback_wrapper_schema,
+            header_names,
+            header_cap,
         }))
     }
 }
@@ -1639,6 +1674,11 @@ pub struct ToolCallGrammar {
     dynamic_arena: Option<SchemaArena>,
     mode: SpanMode,
     limits: GrammarLimits,
+    /// `[<|content_thinking|>, <|content_text|>, <|content_invoke_tool_json|>]`, taken from the
+    /// `observe_token` call that opened the header.
+    header_specials: [u32; 3],
+    /// Header draws whose unmasked top token the header mask refused (`note_header_draw`).
+    header_masked: u64,
 }
 
 impl ToolCallGrammar {
@@ -1649,6 +1689,8 @@ impl ToolCallGrammar {
             dynamic_arena: None,
             mode: SpanMode::Idle,
             limits: GrammarLimits::DEFAULT,
+            header_specials: [u32::MAX; 3],
+            header_masked: 0,
         }
     }
 
@@ -1664,6 +1706,64 @@ impl ToolCallGrammar {
         matches!(self.mode, SpanMode::Json(_))
     }
 
+    /// True while the next token is masked: inside a tool-call JSON body, or in a model message header
+    /// (between `<|message_model|>` and its content marker) of a request that offered tools.
+    /// Every sampling path that honours `allows_token` must treat this like `is_in_json`.
+    #[inline]
+    pub fn is_constrained(&self) -> bool {
+        match self.mode {
+            SpanMode::Json(_) => true,
+            SpanMode::Header => !self.catalog.header_names.is_empty(),
+            SpanMode::Idle => false,
+        }
+    }
+
+    /// Header draws so far whose unmasked top token the header mask refused: how often the model reached for a
+    /// tool the request never offered (or another header the template does not write).
+    #[inline]
+    pub fn header_masked(&self) -> u64 {
+        self.header_masked
+    }
+
+    /// Count a header draw: `raw_best` is the token the draw would have picked first with no grammar (the row's
+    /// argmax among tokens not banned for other reasons). Does nothing outside a masked header.
+    pub fn note_header_draw(&mut self, raw_best: Option<u32>, vocab: &VocabBytes) {
+        if !matches!(self.mode, SpanMode::Header) || self.catalog.header_names.is_empty() {
+            return;
+        }
+        if raw_best.is_some_and(|t| !self.header_allows(t, vocab)) {
+            self.header_masked += 1;
+        }
+    }
+
+    /// Header mask. After `<|message_model|>` the template writes either a content marker
+    /// (`<|content_thinking|>` / `<|content_text|>`) or an offered tool name then `<|content_invoke_tool_json|>`.
+    /// So: name bytes only while they stay a prefix of an offered name, the tool marker only on an exact
+    /// name, a content marker only before any name byte, and no other special token.
+    fn header_allows(&self, token_id: u32, vocab: &VocabBytes) -> bool {
+        let names = &self.catalog.header_names;
+        let buf = self.header_buf.as_slice();
+        let [c_think, c_text, c_tool] = self.header_specials;
+        if token_id == c_tool {
+            return names.iter().any(|n| **n == *buf);
+        }
+        if token_id == c_text || token_id == c_think {
+            // A header that is no longer any name's prefix can only come from a token forced past the mask;
+            // a content marker then keeps the turn alive.
+            return buf.is_empty() || !names.iter().any(|n| n.starts_with(buf));
+        }
+        let Some(bytes) = vocab.non_special_bytes(token_id) else {
+            return false;
+        };
+        if bytes.is_empty() {
+            return false;
+        }
+        let end = buf.len() + bytes.len();
+        names
+            .iter()
+            .any(|n| n.len() >= end && n.starts_with(buf) && n[buf.len()..end] == *bytes)
+    }
+
     #[inline]
     fn active_arena(&self) -> &SchemaArena {
         self.dynamic_arena.as_ref().unwrap_or(&self.catalog.arena)
@@ -1675,8 +1775,10 @@ impl ToolCallGrammar {
     /// common accepts and rejects in O(1) without copying `AutoState` (~260 bytes).
     #[inline]
     pub fn allows_token(&self, token_id: u32, vocab: &VocabBytes, end_tok: u32) -> bool {
-        let SpanMode::Json(state) = &self.mode else {
-            return true;
+        let state = match &self.mode {
+            SpanMode::Json(state) => state,
+            SpanMode::Header if !self.catalog.header_names.is_empty() => return self.header_allows(token_id, vocab),
+            _ => return true,
         };
         if token_id == end_tok {
             return state.is_complete();
@@ -1809,8 +1911,10 @@ impl ToolCallGrammar {
 
     #[cfg(test)]
     fn allows_token_ref(&self, token_id: u32, vocab: &VocabBytes, end_tok: u32) -> bool {
-        let SpanMode::Json(state) = &self.mode else {
-            return true;
+        let state = match &self.mode {
+            SpanMode::Json(state) => state,
+            SpanMode::Header if !self.catalog.header_names.is_empty() => return self.header_allows(token_id, vocab),
+            _ => return true,
         };
         if token_id == end_tok {
             return state.is_complete();
@@ -1849,6 +1953,7 @@ impl ToolCallGrammar {
             self.header_buf.clear();
             self.dynamic_arena = None;
             self.mode = SpanMode::Header;
+            self.header_specials = [c_think_tok, c_text_tok, c_tool_tok];
             return;
         }
         if tok == c_think_tok
@@ -1863,6 +1968,7 @@ impl ToolCallGrammar {
             return;
         }
         if tok == c_tool_tok {
+            // Same reading as `header_tool_name` (what `serve::reply` sends out); invalid UTF-8 names nothing.
             let header = std::str::from_utf8(&self.header_buf)
                 .ok()
                 .map(str::trim)
@@ -1885,7 +1991,7 @@ impl ToolCallGrammar {
             SpanMode::Idle => {}
             SpanMode::Header => {
                 if let Some(bytes) = vocab.non_special_bytes(tok) {
-                    if self.header_buf.len() + bytes.len() <= 256 {
+                    if self.header_buf.len() + bytes.len() <= self.catalog.header_cap {
                         self.header_buf.extend_from_slice(bytes);
                     }
                 }
@@ -2752,5 +2858,212 @@ mod tests {
         assert!(run(r#"{"name":"tool39","args":{"count":3}}"#));
         assert!(!run(r#"{"name":"tool39","args":{"count":"three"}}"#), "tool39's integer must be enforced");
         assert!(!run(r#"{"name":"tool39","args":{}}"#), "tool39's required key must be enforced");
+    }
+
+    /// A small vocabulary for the tool header: specials at 0..=7, then multi-byte name pieces.
+    mod header {
+        use super::*;
+
+        pub(super) const END: u32 = 0;
+        pub(super) const MSG_MODEL: u32 = 1;
+        pub(super) const C_THINK: u32 = 2;
+        pub(super) const C_TEXT: u32 = 3;
+        pub(super) const C_TOOL: u32 = 4;
+        pub(super) const END_SAMP: u32 = 5;
+        pub(super) const EOS: u32 = 6;
+        pub(super) const MSG_USER: u32 = 7;
+        pub(super) const PIECES: &[&[u8]] = &[
+            b"Read", b"File", b"Bash", b"Bash2", b"2", b" Read", b"R", b"ead", b"Re", b"ad", b"x", b"F", b"ile",
+            b"{", b"}", b"\"", b":", b",", b"name", b"args", b"Write", b"",
+        ];
+
+        pub(super) fn vocab() -> VocabBytes {
+            let mut entries: Vec<Option<&[u8]>> = vec![None; 8];
+            entries.extend(PIECES.iter().map(|p| Some(*p)));
+            VocabBytes::from_test_entries(&entries)
+        }
+
+        pub(super) fn id(piece: &[u8]) -> u32 {
+            8 + PIECES.iter().position(|p| *p == piece).expect("piece in test vocab") as u32
+        }
+
+        pub(super) fn n_vocab() -> u32 {
+            8 + PIECES.len() as u32
+        }
+
+        pub(super) fn step(g: &mut ToolCallGrammar, vocab: &VocabBytes, tok: u32) {
+            g.observe_token(tok, vocab, MSG_MODEL, C_THINK, C_TEXT, C_TOOL, END, END_SAMP, EOS);
+        }
+
+        pub(super) fn catalog(names: &[&str], extra: Value) -> Arc<ToolCatalog> {
+            let tools: Vec<Value> = names
+                .iter()
+                .map(|n| json!({"type": "function", "function": {"name": n, "parameters": {"type": "object"}}}))
+                .collect();
+            let mut req = json!({ "tools": tools });
+            if let (Some(obj), Some(more)) = (req.as_object_mut(), extra.as_object()) {
+                for (k, v) in more {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+            ToolCatalog::from_request(&req).expect("catalog")
+        }
+    }
+
+    #[test]
+    fn tool_header_admits_offered_names_and_their_shared_prefixes_only() {
+        use header::*;
+        let vocab = vocab();
+        let cat = catalog(&["Read", "ReadFile", "Bash"], json!({}));
+        let mut g = ToolCallGrammar::new(cat);
+        step(&mut g, &vocab, MSG_MODEL);
+        assert!(g.is_constrained() && !g.is_in_json(), "the header of a request with tools is masked");
+        let allows = |g: &ToolCallGrammar, t: u32| g.allows_token(t, &vocab, END);
+
+        // Empty header: a name's first piece or a content marker; never the tool marker, never another special.
+        for ok in [id(b"Read"), id(b"R"), id(b"Re"), id(b"Bash"), C_TEXT, C_THINK] {
+            assert!(allows(&g, ok), "empty header must allow {ok}");
+        }
+        for bad in [id(b"Bash2"), id(b" Read"), id(b"x"), id(b"File"), id(b"Write"), id(b""), C_TOOL, END, END_SAMP, EOS, MSG_USER, MSG_MODEL] {
+            assert!(!allows(&g, bad), "empty header must refuse {bad}");
+        }
+
+        // "Read" is a name and a prefix of "ReadFile": both the tool marker and the continuation stay open.
+        step(&mut g, &vocab, id(b"Read"));
+        assert!(allows(&g, C_TOOL) && allows(&g, id(b"File")) && allows(&g, id(b"F")));
+        for bad in [id(b"2"), id(b"Bash"), id(b"ead"), C_TEXT, C_THINK, END] {
+            assert!(!allows(&g, bad), "header \"Read\" must refuse {bad}");
+        }
+        let mut read_file = g.clone();
+        step(&mut read_file, &vocab, id(b"F"));
+        assert!(!allows(&read_file, C_TOOL), "\"ReadF\" names no tool");
+        assert!(allows(&read_file, id(b"ile")));
+        step(&mut read_file, &vocab, id(b"ile"));
+        assert!(allows(&read_file, C_TOOL));
+        step(&mut read_file, &vocab, C_TOOL);
+        assert!(read_file.is_in_json());
+        // The body is ReadFile's own wrapper: its fixed name is "ReadFile".
+        assert!(read_file.allows_token(id(b"{"), &vocab, END));
+
+        step(&mut g, &vocab, C_TOOL);
+        assert!(g.is_in_json(), "an exact offered name opens the JSON body");
+
+        // "Bash" is offered, "Bash2" is not: the piece that would make it is refused.
+        let mut g = ToolCallGrammar::new(catalog(&["Read", "ReadFile", "Bash"], json!({})));
+        step(&mut g, &vocab, MSG_MODEL);
+        step(&mut g, &vocab, id(b"Bash"));
+        assert!(!g.allows_token(id(b"2"), &vocab, END), "\"Bash2\" was never offered");
+        assert!(g.allows_token(C_TOOL, &vocab, END));
+    }
+
+    /// Every header the mask lets through, walked exhaustively over the test vocabulary: whenever the tool
+    /// marker is allowed the header is exactly an offered name, and every offered name is reachable.
+    #[test]
+    fn tool_header_mask_reaches_every_offered_name_and_nothing_else() {
+        use header::*;
+        let vocab = vocab();
+        let names = ["Read", "ReadFile", "Bash"];
+        let cat = catalog(&names, json!({}));
+        let mut start = ToolCallGrammar::new(cat);
+        step(&mut start, &vocab, MSG_MODEL);
+        let mut frontier = vec![(start, String::new())];
+        let mut reached = std::collections::BTreeSet::new();
+        for _depth in 0..8 {
+            let mut next = Vec::new();
+            for (g, text) in frontier {
+                for t in 0..n_vocab() {
+                    if !g.allows_token(t, &vocab, END) {
+                        continue;
+                    }
+                    if t == C_TOOL {
+                        assert!(names.contains(&text.as_str()), "tool marker allowed after {text:?}");
+                        reached.insert(text.clone());
+                        continue;
+                    }
+                    if t == C_TEXT || t == C_THINK {
+                        assert!(text.is_empty(), "content marker allowed after {text:?}");
+                        continue;
+                    }
+                    let bytes = vocab.non_special_bytes(t).expect("only name pieces remain");
+                    let mut g2 = g.clone();
+                    step(&mut g2, &vocab, t);
+                    let text2 = format!("{text}{}", std::str::from_utf8(bytes).unwrap());
+                    assert!(names.iter().any(|n| n.starts_with(&text2)), "header {text2:?} is no offered name's prefix");
+                    next.push((g2, text2));
+                }
+            }
+            frontier = next;
+        }
+        assert_eq!(reached.into_iter().collect::<Vec<_>>(), vec!["Bash", "Read", "ReadFile"]);
+    }
+
+    #[test]
+    fn tool_header_text_and_thinking_answers_stay_open() {
+        use header::*;
+        let vocab = vocab();
+        let cat = catalog(&["Read"], json!({}));
+        for marker in [C_TEXT, C_THINK] {
+            let mut g = ToolCallGrammar::new(cat.clone());
+            step(&mut g, &vocab, MSG_MODEL);
+            assert!(g.allows_token(marker, &vocab, END));
+            step(&mut g, &vocab, marker);
+            assert!(!g.is_constrained(), "a text or thinking message is not masked");
+            for t in 0..n_vocab() {
+                assert!(g.allows_token(t, &vocab, END), "text body must allow {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn tool_header_is_unconstrained_for_tool_choice_none_and_without_tools() {
+        use header::*;
+        let vocab = vocab();
+        assert!(ToolCatalog::from_request(&json!({"messages": []})).is_none(), "no tools: no grammar at all");
+        assert!(ToolCatalog::from_request(&json!({"tools": []})).is_none());
+        for choice in [json!("none"), json!({"type": "none"})] {
+            let mut g = ToolCallGrammar::new(catalog(&["Read"], json!({ "tool_choice": choice })));
+            step(&mut g, &vocab, MSG_MODEL);
+            assert!(!g.is_constrained(), "tool_choice {choice} leaves the header alone");
+            for t in 0..n_vocab() {
+                assert!(g.allows_token(t, &vocab, END), "tool_choice {choice}: header must allow {t}");
+            }
+        }
+        // `auto` (and no `tool_choice`) masks.
+        let mut g = ToolCallGrammar::new(catalog(&["Read"], json!({ "tool_choice": "auto" })));
+        step(&mut g, &vocab, MSG_MODEL);
+        assert!(g.is_constrained());
+    }
+
+    /// A thinking cap forces `<|end_message|><|message_model|>`; the header the model then picks is masked.
+    #[test]
+    fn tool_header_after_a_forced_thinking_close_is_masked() {
+        use header::*;
+        let vocab = vocab();
+        let mut g = ToolCallGrammar::new(catalog(&["Read", "Bash"], json!({})));
+        for t in [MSG_MODEL, C_THINK, id(b"x"), id(b"x"), END, MSG_MODEL] {
+            step(&mut g, &vocab, t);
+        }
+        assert!(g.is_constrained());
+        assert!(!g.allows_token(id(b"Bash2"), &vocab, END));
+        assert!(!g.allows_token(END, &vocab, END), "the turn must not close an empty model message");
+        assert!(g.allows_token(id(b"Bash"), &vocab, END) && g.allows_token(C_TEXT, &vocab, END));
+    }
+
+    #[test]
+    fn tool_header_counts_draws_whose_top_token_was_refused() {
+        use header::*;
+        let vocab = vocab();
+        let mut g = ToolCallGrammar::new(catalog(&["Read", "Bash"], json!({})));
+        g.note_header_draw(Some(id(b"Bash2")), &vocab);
+        assert_eq!(g.header_masked(), 0, "outside a header nothing is counted");
+        step(&mut g, &vocab, MSG_MODEL);
+        g.note_header_draw(Some(id(b"Bash2")), &vocab);
+        g.note_header_draw(Some(id(b"Bash")), &vocab);
+        g.note_header_draw(Some(C_TEXT), &vocab);
+        g.note_header_draw(None, &vocab);
+        assert_eq!(g.header_masked(), 1);
+        step(&mut g, &vocab, id(b"Bash"));
+        g.note_header_draw(Some(id(b"2")), &vocab);
+        assert_eq!(g.header_masked(), 2);
     }
 }
