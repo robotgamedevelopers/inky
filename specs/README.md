@@ -18,7 +18,8 @@ fleet's self-hosted runners:
   - `scripts/check-tla.sh memmode` — `specs/memmode/MemMode.tla` (`1` positive + `12` reversed witnesses, including temporal liveness `UnfairRestart`).
   - `scripts/check-tla.sh grouped` — the `GroupedLayout`, `PoisonGate`, `ScratchTail` and `SplitArena` checks of `specs/run_tlc.zsh`.
   - `scripts/check-tla.sh blocks-layout` — the `BlockLayout`, `KvStitch`, `StartTails`, `BlockedSlab` and `SlabWord` checks.
-  - `scripts/check-tla.sh blocks-wide` — the `PrefixTree`, `ServeStepBypass` and `SparseTopk` checks, less the heavy models.
+  - `scripts/check-tla.sh blocks-wide` — the `PrefixTree` and `SparseTopk` checks, less the heavy models.
+  - `scripts/check-tla.sh blocks-bypass` — the `ServeStepBypass` checks and reversed witnesses, less the heavy models.
   - `scripts/check-tla.sh model-NAME` — one heavy model alone with a TLC worker per core (`PrefixTreeFast`, `PrefixTreeEvictFast`, `ServeStepBypassW3`, `SparseTopk4`, `CardStartLease`).
   - `scripts/check-tla.sh blocks` — every other `specs/run_tlc.zsh` check; a new model lands here.
   - `scripts/check-tla.sh trace-NAME` — one CPU-only trace-conformance script per job (`memmode`, `blockbook`, `cache`, `scheduler`, `poisongate`, `serve-step`, `serve-cache`, `serve-ownership`, `sparsetopk`, `kv-stitch`), each pinning every single-line Rust mutation to the exact TLA+ invariant or action property it violates.
