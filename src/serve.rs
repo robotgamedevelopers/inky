@@ -37,7 +37,7 @@ mod live;
 mod step;
 mod think_cap;
 mod timing;
-use live::{LaneView, LiveCounters, StepPhase};
+use live::{classify_surviving_step_phase, LaneView, LiveCounters, StepPhase};
 use block_cache::{
     compute_block_hashes, effective_pf_target, find_prefill_leaders, AdmitBindOutcome, InflightLaneReserve,
     InflightPrefillLane, LaneBlockState, PreparedInflightCohort, ServeBlockCache,
@@ -151,6 +151,9 @@ pub struct ServeOpts {
     /// hard ceiling on a committed Metal GPU step before entering nonterminal pin-hold (`INK_GPU_STEP_TIMEOUT_SECS`,
     /// internal experiment switch; default 30 s)
     pub gpu_step_timeout: Duration,
+    /// piggyback runnable 1-token decode rows onto contended prefill steps (`INK_MIXED_STEPS=1`, internal experiment
+    /// switch; default off)
+    pub mixed_steps: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2804,8 +2807,50 @@ fn span_exceeds_pool_capacity(pools: &crate::blocks::BlockPools, p0: usize, t: u
     need_blocks > usable(&pools.full) || need_blocks > usable(&pools.window)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn scheduler(
+    eng: &Engine,
+    tk: &Tokenizer,
+    sp: Specials,
+    nlanes: usize,
+    rx: Receiver<Job>,
+    active_lanes: Arc<AtomicUsize>,
+    metrics: &Mutex<Counters>,
+    cache: ServeBlockCache,
+    spill_telemetry: Option<&SpillTelemetry>,
+    stitch_telemetry: Option<&StitchTelemetry>,
+    health: Arc<SchedulerHealth>,
+    live: Arc<LiveCounters>,
+    dspark_rt: Option<&DsparkRuntime>,
+    prefill_share: u32,
+    prefill_step_cap: Option<usize>,
+    #[cfg(test)] admissions: Option<&mut Vec<[crate::scheduler::LaneState; 4]>>,
+) {
+    scheduler_with_mixed(
+        eng,
+        tk,
+        sp,
+        nlanes,
+        rx,
+        active_lanes,
+        metrics,
+        cache,
+        spill_telemetry,
+        stitch_telemetry,
+        health,
+        live,
+        dspark_rt,
+        prefill_share,
+        prefill_step_cap,
+        false,
+        #[cfg(test)]
+        admissions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scheduler_with_mixed(
     eng: &Engine,
     tk: &Tokenizer,
     sp: Specials,
@@ -2821,6 +2866,7 @@ fn scheduler(
     dspark_rt: Option<&DsparkRuntime>,
     prefill_share: u32,
     prefill_step_cap: Option<usize>,
+    mixed_steps: bool,
     #[cfg(test)] mut admissions: Option<&mut Vec<[crate::scheduler::LaneState; 4]>>,
 ) {
     let mut lanes: Vec<LaneS> = (0..nlanes)
@@ -2850,7 +2896,9 @@ fn scheduler(
     });
     let mut prof = StepProf::from_env();
     let vocab_bytes = crate::json_grammar::VocabBytes::from_tokenizer(tk);
-    let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS).with_prefill_share(prefill_share);
+    let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS)
+        .with_prefill_share(prefill_share)
+        .with_mixed_steps(mixed_steps);
     health.record_share(&planner);
     /// Writes the trace's `end` line and drains it to the file however the scheduler returns.
     struct TraceEnd(Option<Arc<dispatch_trace::DispatchTrace>>);
@@ -3499,9 +3547,24 @@ fn scheduler(
                     .or(deferred_by_singleflight[i].then_some(dispatch_trace::WaitReason::Singleflight))
             })
             .collect();
+        let any_runnable_loopcd = lanes
+            .iter()
+            .enumerate()
+            .any(|(i, l)| step_inputs[i].runnable && l.job.as_ref().is_some_and(|a| a.job.loopcd_omega > 0.0));
+        let allow_mixed = mixed_steps && dspark_rt.is_none() && !any_runnable_loopcd;
         let planned_at = Instant::now();
-        let step_plan = step::plan(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK, prefill_step_cap);
+        let step_plan =
+            step::plan_with_mixed(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK, prefill_step_cap, allow_mixed);
         match step_plan {
+            Some(crate::scheduler::ServeStepPlan::Mixed { decode: dec_list, prefill: sp_list }) => {
+                // RED stub arm (wired so all symbols compile with 0 warnings; full unified Mixed execution lands in Commit 2).
+                let phase = classify_surviving_step_phase(dec_list.len(), sp_list.len()).unwrap_or(StepPhase::Mixed);
+                live.mixed_rows(dec_list.len(), sp_list.iter().map(|&(_, _, t)| t).sum());
+                let cb = eng.gpu.cmd();
+                eng.encode_mixed_logits(&cb, &[], 0, &[], &[]);
+                live.step(phase, Duration::ZERO, false);
+                let _ = planner.complete_step();
+            }
             Some(crate::scheduler::ServeStepPlan::Prefill(sp_list)) => {
                 health.begin_step(Instant::now());
                 let mut live_sp: Vec<(usize, usize, usize)> = Vec::with_capacity(sp_list.len());
@@ -4726,7 +4789,7 @@ fn note_fairness<'l>(
     why: &StepWhy<'_>,
 ) {
     let mut ready: Vec<dispatch_trace::Ready> = Vec::new();
-    let mut dispatched: Vec<(usize, u64)> = Vec::new();
+    let mut dispatched: Vec<(usize, u64, dispatch_trace::LaneStepKind)> = Vec::new();
     for (i, inp) in inputs.iter().enumerate() {
         let Some(active) = job(i) else { continue };
         let prefill_span = prefill.iter().find(|sp| sp.0 == i).map(|&(_, p0, t)| (p0, t));
@@ -4741,7 +4804,14 @@ fn note_fairness<'l>(
             });
         }
         if prefill_span.is_some() || in_decode {
-            dispatched.push((i, active.job.seq));
+            let lkind = if why.verify {
+                dispatch_trace::LaneStepKind::Verify
+            } else if prefill_span.is_some() {
+                dispatch_trace::LaneStepKind::Prefill
+            } else {
+                dispatch_trace::LaneStepKind::Decode
+            };
+            dispatched.push((i, active.job.seq, lkind));
         }
         let n_past = active.n_past;
         let pf_end = active.pf_end;
@@ -9765,7 +9835,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     if o.gpu_step_timeout != DEFAULT_GPU_STEP_TIMEOUT {
         eprintln!("[serve] GPU step timeout {} s (INK_GPU_STEP_TIMEOUT_SECS)", o.gpu_step_timeout.as_secs());
     }
-    scheduler(
+    scheduler_with_mixed(
         &eng,
         &tk,
         sp,
@@ -9781,6 +9851,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         dspark_rt.as_ref(),
         o.prefill_share,
         o.prefill_step_cap,
+        o.mixed_steps,
         #[cfg(test)]
         None,
     );
@@ -9868,6 +9939,7 @@ mod tests {
             let (prefill, decode) = match &plan {
                 crate::scheduler::ServeStepPlan::Prefill(sp) => (sp.clone(), Vec::new()),
                 crate::scheduler::ServeStepPlan::Decode(d) => (Vec::new(), d.clone()),
+                crate::scheduler::ServeStepPlan::Mixed { decode, prefill } => (prefill.clone(), decode.clone()),
             };
             let why = StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: false, begin: planned_at, live: &live };
             note_fairness(|i| lanes.get(i), &inputs, &prefill, &decode, &why);
@@ -15926,6 +15998,7 @@ mod tests {
                         }
                     }
                 }
+                ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
             }
             let _ = planner.complete_step();
         }
@@ -17531,6 +17604,7 @@ mod tests {
                         gen[i] += 1;
                     }
                 }
+                ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
             }
             assert!(planner.complete_step().is_empty());
             if gen[1] >= 1 {
@@ -18474,6 +18548,7 @@ mod tests {
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             queue_wait: DEFAULT_QUEUE_WAIT_TIMEOUT,
             gpu_step_timeout: DEFAULT_GPU_STEP_TIMEOUT,
+            mixed_steps: false,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
         assert_eq!(code, 1);
@@ -19025,6 +19100,7 @@ mod tests {
                             act.gen += 1;
                         }
                     }
+                    ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
                 }
                 assert!(planner.complete_step().is_empty());
             }
@@ -26514,5 +26590,519 @@ mod tests {
             Value::Null,
             "orphaned active wait must close in dispatch_trace"
         );
+    }
+
+    #[test]
+    fn mixed_steps_scheduler_piggybacks_decode_with_zero_skips_and_mixed_telemetry() {
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        fn target_tok(pos: usize) -> u32 {
+            20 + (pos % 40) as u32
+        }
+
+        let run_case = |omega: f32| -> (usize, crate::fairness::SchedSnapshot, serde_json::Map<String, Value>) {
+            let eng = Engine::stub_for_scheduler_dspark_test(1024, n_vocab, 32, 32, target_tok, false);
+            let (jtx, jrx) = channel::<Job>();
+            let admission = AdmissionGate::new(3, 8, Duration::from_secs(5));
+            let live = Arc::new(LiveCounters::default());
+            live.enable();
+
+            let (out0, ev0) = job_events();
+            out0.state.arm_fairness(Instant::now(), true, None);
+            let prompt0: Vec<u32> = (0..64u32).map(|i| 30 + (i % 30)).collect();
+            jtx.send(Job::new(
+                1,
+                Instant::now(),
+                prompt0,
+                12,
+                0.0,
+                65,
+                1.0,
+                101,
+                0,
+                omega,
+                0,
+                out0,
+                admission.try_acquire().unwrap(),
+            ))
+            .unwrap();
+
+            let collector = std::thread::spawn(move || {
+                let mut toks0 = Vec::new();
+                let done_sched0;
+                let first = ev0.recv_timeout(Duration::from_secs(10)).unwrap();
+                if let Ev::Tok(t) = first {
+                    toks0.push(t);
+                }
+                let (out1, ev1) = job_events();
+                let prompt1: Vec<u32> = (0..256u32).map(|i| 40 + (i % 30)).collect();
+                jtx.send(Job::new(
+                    2,
+                    Instant::now(),
+                    prompt1,
+                    2,
+                    0.0,
+                    65,
+                    1.0,
+                    102,
+                    0,
+                    0.0,
+                    0,
+                    out1,
+                    admission.try_acquire().unwrap(),
+                ))
+                .unwrap();
+                loop {
+                    match ev0.recv_timeout(Duration::from_secs(10)).unwrap() {
+                        Ev::Tok(t) => toks0.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { timing, .. } => {
+                            done_sched0 = timing.sched;
+                            break;
+                        }
+                        Ev::Err(e) | Ev::Failed(e) => panic!("job 1 failed: {e}"),
+                    }
+                }
+                let mut toks1 = Vec::new();
+                loop {
+                    match ev1.recv_timeout(Duration::from_secs(10)).unwrap() {
+                        Ev::Tok(t) => toks1.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { .. } => break,
+                        Ev::Err(e) | Ev::Failed(e) => panic!("job 2 failed: {e}"),
+                    }
+                }
+                drop(jtx);
+                (toks0, toks1, done_sched0)
+            });
+
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            scheduler_with_mixed(
+                &eng,
+                &tk,
+                sp,
+                3,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                Arc::new(SchedulerHealth::new(Instant::now())),
+                live.clone(),
+                None,
+                step::SERVE_PREFILL_SHARE,
+                Some(64),
+                true,
+                None,
+            );
+            let (toks0, toks1, sched0) = collector.join().unwrap();
+            assert_eq!(toks0.len(), 12);
+            assert_eq!(toks1.len(), 2);
+            let mut snap = serde_json::Map::new();
+            live.insert_steps(&mut snap);
+            (eng.test_mixed_dispatches.get(), sched0.expect("fairness snapshot collected"), snap)
+        };
+
+        // (a) Standard fast mode (`loopcd_omega == 0.0`): piggybacks decode onto prefill with 0 decode_skips!
+        let (mixed_dispatches, sched0, snap) = run_case(0.0);
+        assert!(
+            mixed_dispatches >= 1,
+            "expected >= 1 mixed dispatch while job 1 decoded alongside job 2 prefill, got 0"
+        );
+        assert_eq!(sched0.decode_skips, 0, "mixed steps must eliminate decode_skips when decoders fit");
+        assert!(snap["mixed_calls_total"].as_u64().unwrap() >= 1);
+        assert!(snap["mixed_decode_rows_total"].as_u64().unwrap() >= 1);
+        assert!(snap["mixed_prefill_rows_total"].as_u64().unwrap() >= 64);
+
+        // (b) LoopCD active (`loopcd_omega > 0.0`): dynamic `allow_mixed == false` forces homogeneous steps!
+        let (lcd_mixed_dispatches, _lcd_sched, lcd_snap) = run_case(0.5);
+        assert_eq!(
+            lcd_mixed_dispatches, 0,
+            "runnable LoopCD lane must force homogeneous fallback (0 mixed dispatches)"
+        );
+        assert_eq!(lcd_snap["mixed_calls_total"], 0);
+    }
+
+    #[test]
+    fn note_fairness_mixed_step_tags_one_token_prefill_tail_and_reclassifies_pool_exhausted_class() {
+        let origin = Instant::now();
+        let got = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = got.clone();
+        let trace = Arc::new(dispatch_trace::DispatchTrace::new(
+            origin,
+            Box::new(move |_, bytes| {
+                sink.lock().unwrap().extend_from_slice(&bytes);
+                true
+            }),
+        ));
+        let live = LiveCounters::default();
+        let _ = live.dispatch_trace.set(trace.clone());
+        let admission = AdmissionGate::new(4, 4, Duration::from_secs(5));
+        // Lane 0: 1-token decoder (n_past=64, pf_end=64).
+        // Lane 1: multi-token prefiller (n_past=0, pf_end=128).
+        // Lane 2: 1-token prefill tail (n_past=63, pf_end=64) -> MUST be tagged "prefill", never "decode"!
+        let specs = [(10u64, 64usize, 64usize, Some(7u32)), (11, 0, 128, None), (12, 63, 64, None)];
+        let mut outs = Vec::new();
+        let lanes: Vec<Active> = specs
+            .iter()
+            .map(|&(seq, n_past, pf_end, pending)| {
+                let (out, events) = job_events();
+                out.state.arm_fairness(origin, true, Some(&trace));
+                outs.push(events);
+                Active {
+                    job: Job::new(
+                        seq,
+                        Instant::now(),
+                        (0..pf_end as u32).collect(),
+                        16,
+                        0.0,
+                        0,
+                        1.0,
+                        1,
+                        0,
+                        0.0,
+                        0,
+                        out,
+                        admission.try_acquire().unwrap(),
+                    ),
+                    n_past,
+                    pf_end,
+                    cached: 0,
+                    stitched: 0,
+                    stitch_plans: VecDeque::new(),
+                    gen: usize::from(pending.is_some()),
+                    restoring_target: None,
+                    timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+                    sampler: Sampler::new(0.0, 0, 1.0, 0.0, 1),
+                    draft_sampler: Sampler::draft(0.0, 0, 1.0, 0.0, 1),
+                    think: ThinkBudget::new(0),
+                    tool_grammar: None,
+                    pending,
+                    emit_q: VecDeque::new(),
+                    history: Vec::new(),
+                    track_history: false,
+                }
+            })
+            .collect();
+
+        trace.start(3, SERVE_STEP_MAX_BYPASS, step::SERVE_PREFILL_SHARE);
+        let gates = vec![None, None, None];
+        let inputs: Vec<_> = lanes.iter().map(|a| a.step_input(true)).collect();
+
+        // Step 1: Mixed step with decoder (lane 0), 64-tok prefiller (lane 1), AND 1-tok prefill tail (lane 2).
+        let pool_ok = vec![false; 3];
+        note_fairness(
+            |i| lanes.get(i),
+            &inputs,
+            &[(1, 0, 64), (2, 63, 1)],
+            &[0],
+            &StepWhy { gates: &gates, skips: &[], pool_deferred: &pool_ok, verify: false, begin: Instant::now(), live: &live },
+        );
+        trace.launch();
+
+        // Step 2: Planned mixed step where pool_exhausted defers both prefill spans (lanes 1 and 2), leaving only decode (lane 0).
+        let pool_def = vec![false, true, true];
+        note_fairness(
+            |i| lanes.get(i),
+            &inputs,
+            &[],
+            &[0],
+            &StepWhy { gates: &gates, skips: &[], pool_deferred: &pool_def, verify: false, begin: Instant::now(), live: &live },
+        );
+        trace.launch();
+        trace.end();
+
+        let lines: Vec<Value> = String::from_utf8(got.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let steps: Vec<&Value> = lines.iter().filter(|l| l["t"] == "step").collect();
+        assert_eq!(steps.len(), 2);
+
+        assert_eq!(steps[0]["kind"], "mixed");
+        assert_eq!(
+            steps[0]["disp"],
+            json!([[0, 10, "decode"], [1, 11, "prefill"], [2, 12, "prefill"]]),
+            "mixed step must tag 1-token prefill tail as prefill and 1-token decoder as decode"
+        );
+        assert_eq!(steps[0]["skip"], json!([]));
+
+        assert_eq!(steps[1]["kind"], "decode", "pool_exhausted prefill class must reclassify step kind to decode");
+        assert_eq!(steps[1]["disp"], json!([[0, 10]]), "reclassified homogeneous step must emit 2-element disp");
+        assert_eq!(steps[1]["skip"], json!([[1, 11, "pool_exhausted"], [2, 12, "pool_exhausted"]]));
+    }
+
+    #[test]
+    fn dispatch_trace_mixed_steps_explain_every_skip_and_sum_to_response_sched() {
+        let origin = Instant::now();
+        let got = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = got.clone();
+        let trace = Arc::new(dispatch_trace::DispatchTrace::new(
+            origin,
+            Box::new(move |_, bytes| {
+                sink.lock().unwrap().extend_from_slice(&bytes);
+                true
+            }),
+        ));
+        let live = LiveCounters::default();
+        let _ = live.dispatch_trace.set(trace.clone());
+        let admission = AdmissionGate::new(5, 5, Duration::from_secs(5));
+        // Lane 0 (req 21): active decoder (`n_past = 64, pf_end = 64`).
+        // Lane 1 (req 22): 1-token prefill tail (`n_past = 63, pf_end = 64`) -> becomes decoder after step 1!
+        // Lane 2 (req 23): 192-token prefiller (`n_past = 0, pf_end = 192`).
+        // Lane 3 (req 24): 128-token prefiller (`n_past = 0, pf_end = 128`), waits on prefill_cap / budget first.
+        let specs = [
+            (21u64, 64usize, 64usize, Some(42u32)),
+            (22, 63, 64, None),
+            (23, 0, 192, None),
+            (24, 0, 128, None),
+        ];
+        let mut outs = Vec::new();
+        let mut lanes: Vec<Active> = specs
+            .iter()
+            .map(|&(seq, n_past, pf_end, pending)| {
+                let (out, events) = job_events();
+                out.state.arm_fairness(origin, true, Some(&trace));
+                outs.push(events);
+                Active {
+                    job: Job::new(
+                        seq,
+                        Instant::now(),
+                        (0..pf_end as u32).collect(),
+                        32,
+                        0.0,
+                        0,
+                        1.0,
+                        1,
+                        0,
+                        0.0,
+                        0,
+                        out,
+                        admission.try_acquire().unwrap(),
+                    ),
+                    n_past,
+                    pf_end,
+                    cached: 0,
+                    stitched: 0,
+                    stitch_plans: VecDeque::new(),
+                    gen: usize::from(pending.is_some()),
+                    restoring_target: None,
+                    timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+                    sampler: Sampler::new(0.0, 0, 1.0, 0.0, 1),
+                    draft_sampler: Sampler::draft(0.0, 0, 1.0, 0.0, 1),
+                    think: ThinkBudget::new(0),
+                    tool_grammar: None,
+                    pending,
+                    emit_q: VecDeque::new(),
+                    history: Vec::new(),
+                    track_history: false,
+                }
+            })
+            .collect();
+
+        trace.start(lanes.len(), SERVE_STEP_MAX_BYPASS, step::SERVE_PREFILL_SHARE);
+        let mut planner = crate::scheduler::ServeStepPlanner::new(lanes.len(), SERVE_STEP_MAX_BYPASS)
+            .with_prefill_share(step::SERVE_PREFILL_SHARE)
+            .with_mixed_steps(true);
+        for (i, a) in lanes.iter().enumerate() {
+            planner.on_admit(i);
+            a.job.out.fair("admit", |sched, now| sched.admit(i, now));
+            let phase = if a.n_past < a.pf_end { crate::fairness::Phase::Prefill } else { crate::fairness::Phase::Decode };
+            let (pos, end) = (a.n_past, a.pf_end);
+            a.job.out.fair("mark_runnable", |sched, now| sched.mark_runnable(phase, pos, end, now));
+        }
+
+        let pool_deferred = vec![false; lanes.len()];
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(1));
+            let gates: Vec<_> = lanes
+                .iter()
+                .enumerate()
+                .map(|(i, a)| dispatch_trace::gate(planner.state(i), a.job.out.cancelled(), a.job.out.backpressured(), false, false))
+                .collect();
+            let inputs: Vec<_> = lanes.iter().zip(&gates).map(|(a, g)| a.step_input(g.is_none())).collect();
+            let planned_at = Instant::now();
+            let Some(plan) = step::plan_with_mixed(&mut planner, &inputs, 128, crate::blocks::BLOCK, Some(66), true) else {
+                break;
+            };
+            let (prefill, decode) = match &plan {
+                crate::scheduler::ServeStepPlan::Prefill(sp) => (sp.clone(), Vec::new()),
+                crate::scheduler::ServeStepPlan::Decode(d) => (Vec::new(), d.clone()),
+                crate::scheduler::ServeStepPlan::Mixed { decode, prefill } => (prefill.clone(), decode.clone()),
+            };
+            let why = StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: false, begin: planned_at, live: &live };
+            note_fairness(|i| lanes.get(i), &inputs, &prefill, &decode, &why);
+            trace.launch();
+            std::thread::sleep(Duration::from_millis(1));
+            for &(i, _, t) in &prefill {
+                let a = &mut lanes[i];
+                a.n_past += t;
+                if a.n_past == a.pf_end && a.pending.is_none() {
+                    a.pending = Some(43);
+                    a.gen = 1;
+                }
+                let pos = a.n_past;
+                a.job.out.fair("commit_prefill", |sched, now| sched.commit_prefill(t, pos, now));
+            }
+            for &i in &decode {
+                let a = &mut lanes[i];
+                a.n_past += 1;
+                a.gen += 1;
+                let pos = a.n_past;
+                a.job.out.fair("commit_decode", |sched, now| sched.commit_decode(pos, now));
+            }
+            planner.complete_step();
+            step::charge(&mut planner, Duration::from_micros(1_000));
+        }
+
+        let mut scheds = Vec::new();
+        for a in &lanes {
+            a.job.out.fair("finish", |sched, now| sched.finish(now));
+            scheds.push((a.job.seq, a.job.out.fair_snapshot().expect("response.sched is on").to_json()));
+        }
+        trace.end();
+
+        let lines: Vec<Value> = String::from_utf8(got.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let steps: Vec<&Value> = lines.iter().filter(|l| l["t"] == "step").collect();
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0]["kind"], "mixed", "step 1 must run mixed decode + 1-tok prefill tail + 64-tok prefill");
+        assert_eq!(
+            steps[0]["disp"],
+            json!([[0, 21, "decode"], [1, 22, "prefill"], [2, 23, "prefill"]]),
+            "step 1 must tag 1-tok prefill tail [1, 22] as prefill"
+        );
+        assert_eq!(steps[0]["skip"], json!([[3, 24, "prefill_cap"]]));
+
+        for s in &steps {
+            let n = |k: &str| s[k].as_array().unwrap().len() as u64;
+            assert_eq!(s["ready"].as_u64().unwrap(), n("disp") + n("skip"));
+            assert!(s["begin_mono_us"].as_u64() <= s["launch_mono_us"].as_u64());
+        }
+
+        for (req_id, sched) in scheds {
+            let (mut prefill_ms, mut decode_ms) = (0u64, 0u64);
+            for w in lines.iter().filter(|l| l["t"] == "wait" && l["req"] == req_id) {
+                let was = &w["was"];
+                if was.is_null() || w["now"] == *was {
+                    continue;
+                }
+                let booked = w["sched_ms"].as_u64().unwrap() - was[1].as_u64().unwrap();
+                match was[0].as_str().unwrap() {
+                    "prefill" => prefill_ms += booked,
+                    "decode" => decode_ms += booked,
+                    _ => {}
+                }
+            }
+            assert_eq!(prefill_ms, sched["runnable_unscheduled_ms"].as_u64().unwrap(), "req {req_id} prefill wait mismatch");
+            assert_eq!(decode_ms, sched["decode_unscheduled_ms"].as_u64().unwrap(), "req {req_id} decode wait mismatch");
+        }
+    }
+
+    #[test]
+    fn mixed_step_think_forcing_skips_gpu_samplers_and_forces_close_cleanly() {
+        let tk = Tokenizer::for_test();
+        let sp = test_sp(&tk);
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
+        let admission = AdmissionGate::new(2, 2, Duration::from_secs(5));
+        let (out, _ev) = job_events();
+        let tok_a = tk.encode("a", false)[0];
+        let mut active = Active {
+            job: Job::new(
+                99,
+                Instant::now(),
+                vec![sp.msg_model, sp.c_think],
+                16,
+                0.8,
+                32,
+                0.95,
+                777,
+                1,
+                0.0,
+                0,
+                out,
+                admission.try_acquire().unwrap(),
+            ),
+            n_past: 2,
+            pf_end: 2,
+            cached: 0,
+            stitched: 0,
+            stitch_plans: VecDeque::new(),
+            gen: 0,
+            restoring_target: None,
+            timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+            sampler: Sampler::new(0.8, 32, 0.95, 0.0, 777),
+            draft_sampler: Sampler::draft(0.8, 32, 0.95, 0.0, 777),
+            think: ThinkBudget::new(1),
+            tool_grammar: None,
+            pending: None,
+            emit_q: VecDeque::new(),
+            history: Vec::new(),
+            track_history: false,
+        };
+        let live = LiveCounters::default();
+        active.commit_sampled_token_live(sp.msg_model, &sp, &vocab, tk.eos, &live);
+        active.commit_sampled_token_live(sp.c_think, &sp, &vocab, tk.eos, &live);
+        active.commit_sampled_token_live(tok_a, &sp, &vocab, tk.eos, &live);
+        // Next thinking token triggers cap: emits `sp.end`, leaving `sp.msg_model` in `forcing`.
+        active.commit_sampled_token_live(tok_a, &sp, &vocab, tk.eos, &live);
+        assert_eq!(active.pending, Some(sp.end));
+        assert!(active.think.is_forcing());
+        assert!(!active.uses_gpu_gumbel(), "forcing lane must skip GPU Gumbel");
+        assert!(!active.uses_gpu_topk(), "forcing lane must skip GPU top-k");
+
+        let mut greedy_active = Active {
+            sampler: Sampler::new(0.0, 0, 1.0, 0.0, 777),
+            think: active.think.clone(),
+            job: Job::new(
+                100,
+                Instant::now(),
+                vec![sp.msg_model],
+                16,
+                0.0,
+                0,
+                1.0,
+                777,
+                1,
+                0.0,
+                0,
+                job_events().0,
+                admission.try_acquire().unwrap(),
+            ),
+            n_past: 2,
+            pf_end: 2,
+            cached: 0,
+            stitched: 0,
+            stitch_plans: VecDeque::new(),
+            gen: 0,
+            restoring_target: None,
+            timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+            draft_sampler: Sampler::draft(0.0, 0, 1.0, 0.0, 777),
+            tool_grammar: None,
+            pending: None,
+            emit_q: VecDeque::new(),
+            history: Vec::new(),
+            track_history: false,
+        };
+        assert!(!greedy_active.uses_gpu_gumbel(), "greedy top_k=0 forcing lane must also skip GPU Gumbel");
+        assert!(!greedy_active.uses_gpu_topk());
+
+        let logits = vec![0.0f32; tk.vocab_len()];
+        let mut ref_sampler = Sampler::new(0.8, 32, 0.95, 0.0, 777);
+        let raw = active.sample_cpu_token(&logits, 0.0, &sp, &vocab).unwrap();
+        assert_eq!(
+            active.sampler.sample_next(&logits),
+            ref_sampler.sample_next(&logits),
+            "forcing step must not consume an extra RNG draw from active.sampler"
+        );
+        active.commit_sampled_token_live(raw, &sp, &vocab, tk.eos, &live);
+        assert_eq!(active.pending, Some(sp.msg_model));
+        assert!(!active.think.is_forcing());
     }
 }

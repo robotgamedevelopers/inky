@@ -37,17 +37,36 @@ pub(super) enum StepPhase {
     Prefill = 0,
     Decode = 1,
     Verify = 2,
+    Mixed = 3,
 }
 
 impl StepPhase {
-    pub(super) const ALL: [StepPhase; 3] = [StepPhase::Prefill, StepPhase::Decode, StepPhase::Verify];
+    pub(super) const ALL: [StepPhase; 4] = [
+        StepPhase::Prefill,
+        StepPhase::Decode,
+        StepPhase::Verify,
+        StepPhase::Mixed,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             StepPhase::Prefill => "prefill",
             StepPhase::Decode => "decode",
             StepPhase::Verify => "verify",
+            StepPhase::Mixed => "mixed",
         }
+    }
+}
+
+/// Classify a step's wall-time bucket from the surviving decode and prefill spans AFTER the KV pool check.
+#[inline]
+pub(super) fn classify_surviving_step_phase(n_dec: usize, n_pf_spans: usize) -> Option<StepPhase> {
+    match (n_dec > 0, n_pf_spans > 0) {
+        (false, false) => None,
+        (true, false) => Some(StepPhase::Decode),
+        (false, true) => Some(StepPhase::Prefill),
+        // RED stub: misclassifies surviving mixed work into Prefill until Commit 2.
+        (true, true) => Some(StepPhase::Prefill),
     }
 }
 
@@ -101,7 +120,9 @@ pub(super) struct LiveCounters {
     /// Per lane slot, the ordinal (`Job::seq`) of the request it holds, 0 when empty. A reused slot shows its
     /// new request's ordinal.
     lane_seqs: Mutex<Vec<u64>>,
-    steps: [StepCounters; 3],
+    steps: [StepCounters; 4],
+    mixed_decode_rows: AtomicU64,
+    mixed_prefill_rows: AtomicU64,
     pub(super) retained_host_bytes: AtomicU64,
     pub(super) retained_host_budget_bytes: AtomicU64,
     pub(super) retained_starts: AtomicU64,
@@ -148,6 +169,16 @@ impl LiveCounters {
         if self.on() {
             self.steps[phase as usize].rows.fetch_add(n as u64, Ordering::Relaxed);
         }
+    }
+
+    /// Record surviving decode and prefill token rows executed in a `StepPhase::Mixed` step.
+    pub(super) fn mixed_rows(&self, decode_rows: usize, prefill_rows: usize) {
+        let _ = (
+            &self.mixed_decode_rows,
+            &self.mixed_prefill_rows,
+            decode_rows,
+            prefill_rows,
+        );
     }
 
     /// Publish each lane slot's request ordinal (0 empty) and phase counts.
@@ -201,6 +232,9 @@ impl LiveCounters {
     /// Step call and wall totals as snapshot fields.
     pub(super) fn insert_steps(&self, obj: &mut Map<String, Value>) {
         for phase in StepPhase::ALL {
+            if phase == StepPhase::Mixed {
+                continue;
+            }
             let c = &self.steps[phase as usize];
             let n = phase.name();
             put(obj, &format!("{n}_calls_total"), c.calls.load(Ordering::Relaxed));
@@ -527,6 +561,35 @@ mod tests {
         let mut again = Cadence::new(Duration::from_secs(10));
         let s2 = again.take(SampleKind::Start, 0);
         assert_eq!((s2.sample_seq, s2.missed_samples_total), (0, 0));
+    }
+
+
+    #[test]
+    fn mixed_step_counters_partition_wall_and_reclassify_pool_deferral() {
+        assert_eq!(classify_surviving_step_phase(0, 0), None);
+        assert_eq!(classify_surviving_step_phase(3, 0), Some(StepPhase::Decode));
+        assert_eq!(classify_surviving_step_phase(0, 2), Some(StepPhase::Prefill));
+        assert_eq!(classify_surviving_step_phase(3, 2), Some(StepPhase::Mixed));
+
+        let live = LiveCounters::default();
+        live.enable();
+        live.step(StepPhase::Mixed, Duration::from_micros(1_250), false);
+        live.step(StepPhase::Mixed, Duration::from_micros(300), true);
+        live.mixed_rows(4, 192);
+        let mut obj = Map::new();
+        live.insert_steps(&mut obj);
+        assert_eq!(obj["mixed_calls_total"], 1);
+        assert_eq!(obj["mixed_host_wall_us_total"], 1_250);
+        assert_eq!(obj["mixed_failed_calls_total"], 1);
+        assert_eq!(obj["mixed_failed_host_wall_us_total"], 300);
+        assert_eq!(obj["mixed_decode_rows_total"], 4);
+        assert_eq!(obj["mixed_prefill_rows_total"], 192);
+        // Zero contamination of homogeneous prefill/decode counters (SingleWallCharge):
+        assert_eq!(obj["prefill_calls_total"], 0);
+        assert_eq!(obj["prefill_host_wall_us_total"], 0);
+        assert_eq!(obj["decode_calls_total"], 0);
+        assert_eq!(obj["decode_host_wall_us_total"], 0);
+        assert_eq!(obj["decode_rows_total"], 0);
     }
 
     #[test]

@@ -2059,6 +2059,8 @@ pub struct Engine {
     pub(crate) test_verify_dispatches: Cell<usize>,
     #[cfg(test)]
     pub(crate) test_decode_dispatches: Cell<usize>,
+    #[cfg(test)]
+    pub(crate) test_mixed_dispatches: Cell<usize>,
     // Last fields so Metal device/pipelines and the mmapped GGUF outlive every Metal buffer on Engine.
     pub gpu: Gpu,
     pub g: Gguf,
@@ -6670,6 +6672,27 @@ impl Engine {
         let any_logits = span_logits.iter().copied().any(|x| x);
         self.encode_spans_x(cb, spans, any_logits, Some(span_logits), argmax, false, None, None, None, 0);
     }
+    /// Encode one mixed step with leading 1-token decode rows `spans[0..n_dec]` and prefill spans `spans[n_dec..]`.
+    pub fn encode_mixed_logits(
+        &self,
+        cb: &CmdBuf,
+        spans: &[Span],
+        n_dec: usize,
+        span_logits: &[bool],
+        omegas: &[f32],
+    ) {
+        // RED stub: naive homogeneous prefill dispatch (`dec = false`, ignoring `n_dec`), replaced in Commit 2.
+        let _ = (n_dec, omegas);
+        #[cfg(test)]
+        if self.layers.is_empty() && n_dec > 0 && n_dec < spans.len() {
+            let _ = &self.test_mixed_dispatches;
+        }
+        self.encode_spans_logits(cb, spans, span_logits, false);
+    }
+    #[cfg(test)]
+    pub(crate) fn mixed_step_split_dispatch_enabled() -> bool {
+        false
+    }
     /// Validate that a speculative verify batch of `n_spans` spans with `k` draft tokens each
     /// (`n_spans * (1 + k)` total positions and logits rows) fits within `MAX_SPANS`, `chunk`,
     /// `ba.cap`, and the batch logits arena `ba.lg_rows` (`<= 128`).
@@ -6902,6 +6925,7 @@ impl Engine {
             test_pinned_full_slot: Cell::new(None),
             test_verify_dispatches: Cell::new(0),
             test_decode_dispatches: Cell::new(0),
+            test_mixed_dispatches: Cell::new(0),
             gpu,
             g,
         }

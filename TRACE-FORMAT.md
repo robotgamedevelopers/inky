@@ -31,11 +31,11 @@ Format version 1 (`start.v`). Source: `src/serve/dispatch_trace.rs`.
 | field | meaning |
 |---|---|
 | `step` | scheduler step number, from 1 |
-| `kind` | what ran: `prefill`, `decode`, `verify` (DSpark), or `none` (nothing was dispatched) |
-| `begin_mono_us` | when the planner was called for this step (just before `step::plan`) |
+| `kind` | what ran: `prefill`, `decode`, `mixed` (when `INK_MIXED_STEPS=1` dispatches both classes), `verify` (DSpark), or `none` (nothing was dispatched) |
+| `begin_mono_us` | when the planner was called for this step (just before `step::plan` / `step::plan_with_mixed`) |
 | `launch_mono_us` | when the step's command buffer was committed to the GPU (just after `cb.commit()`). With `INK_CB_CHUNK` a decode step commits earlier partial buffers, and this is the last one. `null` for `none`, and for a step whose launch never came (a failure between dispatch and commit) |
 | `ready` | lanes with work this step: a request holds the lane and it has prefill left, or a decode pending, whether or not a gate let it run |
-| `disp` | `[[lane, req], ...]`: what was actually dispatched, after every filter (span block allocation, verify fallback) |
+| `disp` | `[[lane, req], ...]` on homogeneous steps, or `[[lane, req, lane_kind], ...]` when `kind` is `"mixed"` (`lane_kind` is `"decode"` or `"prefill"`, sourced from the dispatched class so a 1-token prefill tail is `"prefill"`, never `"decode"`): what was actually dispatched, after every filter (span block allocation, verify fallback) |
 | `skip` | `[[lane, req, reason], ...]`: one entry for each ready lane not dispatched |
 
 A step line is written at its launch, so its `mono_us` is the launch time (or the write time when `launch_mono_us` is null). `ready == len(disp) + len(skip)` on every line. `req` is the request ordinal, the `Job::seq` that `response.sched` and the card record use. Lanes are reused, so use `req` to identify a request.
@@ -61,7 +61,7 @@ Reasons, in the order they are checked. Each one is a decision point in the code
 
 A span that fails (its blocks can never fit, or a failed allocation that is not deferred) fails its request before the step is noted. That request has left its lane, so it is not in `ready` for that step, and it does not appear as `dropped`.
 
-There is no mixed prefill and decode step on `sprint-bench/fast`, so there is no mixed-step reason.
+With `INK_MIXED_STEPS=1` (off by default), a contended step may dispatch leading 1-token decode rows alongside prefill spans in one GPU step. When both classes survive block allocation, `kind` is `"mixed"` and each `disp` entry carries its per-lane class (`[lane, req, "decode"]` or `[lane, req, "prefill"]`, sourced from the dispatched slice so even a 1-token prefill tail is tagged `"prefill"`). Because both classes ran, no lane waits on `share`, `ceiling`, or `tick_policy`: unchosen decoders get `budget`, and unchosen prefillers get `prefill_cap` (when `INK_PREFILL_STEP_CAP` shortened prefill room) or `budget`. If `pool_exhausted` defers an entire class, `kind` and `disp` reflect the surviving class (`"decode"`, `"prefill"`, or `"none"` with homogeneous 2-element `disp` entries).
 
 ## Where the emitter runs, and which interval a skip explains
 
