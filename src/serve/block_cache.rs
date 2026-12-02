@@ -6473,6 +6473,7 @@ mod tests {
     mod spill_model;
     #[cfg(not(standalone_blocks))]
     mod file_reuse;
+    mod turn_end_start;
 
     fn fake_cs(tag: u8) -> Vec<u8> {
         vec![tag; 16]
