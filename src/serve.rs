@@ -6090,12 +6090,13 @@ fn context_full_message(prompt: usize, max: usize, ctx: usize) -> String {
 }
 
 /// The reply budget of a `/v1/messages` request, adjusted to the lane: when
-/// prompt + budget overruns the context but the prompt itself fits with one
-/// token and the scheduler's two reserved tokens to spare, the budget clamps
-/// to what fits (Claude Code asks for 32,000 against a window it believes is
-/// 1M, so refusing here would kill every long card). When the prompt itself
-/// does not fit, the error is Anthropic's own over-long text, word for word,
-/// so the client's reactive compaction recognizes it.
+/// prompt + budget overruns the context but the prompt fits with the reply
+/// floor (`messages_reply_floor`) and the scheduler's two reserved tokens to
+/// spare, the budget clamps to what fits (Claude Code asks for 20,480 or
+/// 32,000 whatever the prompt, so refusing every overrun would end long cards
+/// 20K early). When the floor does not fit, the error is Anthropic's own
+/// over-long text, word for word, so the client's reactive compaction
+/// recognizes it and reads the gap off it.
 /// Maximum requested token budget accepted on `/v1/chat/completions` before clamping to the lane
 /// context. Real OpenAI coding-agent harnesses (such as `opencode` 1.x when a custom model omits
 /// a limit) send default budgets like `128000`; clamping positive budgets up to 1M matches
@@ -6115,14 +6116,35 @@ fn clamped_chat_max(prompt: usize, max: usize, ctx: usize) -> Result<usize, Stri
     Err(context_full_message(prompt, 1, ctx))
 }
 
+/// The least reply room a `/v1/messages` request is served with when its own `max_tokens` does not fit: below
+/// it the request is refused as over-long instead of clamped. A reply clamped to a few tokens cuts its tool
+/// call (or a compaction summary) off and returns 200, so the client never learns it must compact; Anthropic's
+/// over-long 400 is what makes Claude Code compact and retry. 4,096 is the answer room the production shape
+/// keeps (`-n 20480` less `--thinking-budget 16384`): a capped turn still closes its thinking and makes a call.
+const MESSAGES_MIN_REPLY_ROOM: usize = 4096;
+
+/// The reply room `/v1/messages` insists on for a request asking `max` tokens: all of a small request, the
+/// floor of a large one.
+fn messages_reply_floor(max: usize) -> usize {
+    max.min(MESSAGES_MIN_REPLY_ROOM)
+}
+
+/// The longest prompt `/v1/messages` serves for a request asking `max` tokens: the lane less the reply floor
+/// and the scheduler's two reserved tokens. The `M` of `prompt is too long: N tokens > M maximum`, so the gap
+/// Claude Code reads off the error (`N - M`) is what it has to drop to be served.
+fn messages_prompt_limit(max: usize, ctx: usize) -> usize {
+    ctx.saturating_sub(messages_reply_floor(max).saturating_add(2))
+}
+
 fn clamped_messages_max(prompt: usize, max: usize, ctx: usize) -> Result<usize, String> {
     if !context_over(prompt, max, ctx) {
         return Ok(max);
     }
-    if prompt.saturating_add(3) <= ctx {
+    let limit = messages_prompt_limit(max, ctx);
+    if prompt <= limit {
         return Ok(ctx - prompt - 2);
     }
-    Err(format!("prompt is too long: {prompt} tokens > {} maximum", ctx.saturating_sub(3)))
+    Err(format!("prompt is too long: {prompt} tokens > {limit} maximum"))
 }
 
 fn enqueue(cx: &Ctx, job: Job) -> Result<(), ()> {
@@ -7182,7 +7204,8 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
             return Ok(());
         }
     };
-    let prompt_limit = cx.ctx.saturating_sub(3);
+    // Refuse below the reply floor, not below one token: see `MESSAGES_MIN_REPLY_ROOM`.
+    let prompt_limit = messages_prompt_limit(max, cx.ctx);
     let overflow_cap = prompt_limit.saturating_add(OVERFLOW_PROMPT_MARGIN);
     let rendered = render_messages(cx, req, overflow_cap);
     let toks = match rendered {
@@ -10506,9 +10529,31 @@ mod tests {
             Ok(22_488),
             "131072 - 108582 - the two reserved tokens"
         );
-        assert_eq!(clamped_messages_max(61, 32, 64), Ok(1), "one token and the reserve exactly fit");
-        assert_eq!(clamped_messages_max(62, 32, 64), Err("prompt is too long: 62 tokens > 61 maximum".to_string()));
-        assert_eq!(clamped_messages_max(200, 8, 64), Err("prompt is too long: 200 tokens > 61 maximum".to_string()));
+        // The production shape (-c 131072, Claude Code's max_tokens 20480): the reply clamps down to the 4,096
+        // floor and no further. One prompt token more is the over-long error, with the floor in its maximum, so
+        // the gap the client reads off it is what it must drop.
+        assert_eq!(clamped_messages_max(110_590, 20_480, 131_072), Ok(20_480), "the last prompt that fits whole");
+        assert_eq!(clamped_messages_max(110_591, 20_480, 131_072), Ok(20_479));
+        assert_eq!(clamped_messages_max(126_974, 20_480, 131_072), Ok(4096), "the floor exactly fits");
+        assert_eq!(
+            clamped_messages_max(126_975, 20_480, 131_072),
+            Err("prompt is too long: 126975 tokens > 126974 maximum".to_string()),
+            "under the floor a clamped reply would cut its tool call off: refuse, so the client compacts"
+        );
+        assert_eq!(
+            clamped_messages_max(131_069, 20_480, 131_072),
+            Err("prompt is too long: 131069 tokens > 126974 maximum".to_string()),
+            "the old clamp served this with one token"
+        );
+        // A request asking less than the floor needs only what it asks for: served whole or refused.
+        assert_eq!(messages_reply_floor(1), 1);
+        assert_eq!(messages_reply_floor(4096), 4096);
+        assert_eq!(messages_reply_floor(1 << 20), 4096);
+        assert_eq!(clamped_messages_max(61, 1, 64), Ok(1), "one token and the reserve exactly fit");
+        assert_eq!(clamped_messages_max(62, 1, 64), Err("prompt is too long: 62 tokens > 61 maximum".to_string()));
+        assert_eq!(clamped_messages_max(54, 8, 64), Ok(8));
+        assert_eq!(clamped_messages_max(55, 8, 64), Err("prompt is too long: 55 tokens > 54 maximum".to_string()));
+        assert_eq!(clamped_messages_max(200, 8, 64), Err("prompt is too long: 200 tokens > 54 maximum".to_string()));
         // the handler really sends the clamped budget to the scheduler
         let tk0 = Tokenizer::for_test();
         let (jtx, jrx) = channel::<Job>();
@@ -10528,7 +10573,7 @@ mod tests {
             nonce: "test".into(),
             cache_ns_salt: None,
             key: None,
-            ctx: 64,
+            ctx: 8192,
             admission: AdmissionGate::new(4, 0, Duration::from_millis(20)),
             budget: test_budget(4),
             preprocess: PermitPool::new(PREPROCESS_LIMIT),
@@ -10551,8 +10596,9 @@ mod tests {
         });
         let req = json!({"model": "m", "max_tokens": 64000, "messages": [{"role": "user", "content": "x".repeat(8)}]});
         let prompt = render(&cx.tk, &cx.sp, &anthropic_to_openai(&req).unwrap(), "medium").unwrap().len();
-        let want = clamped_messages_max(prompt, 64000, 64).unwrap();
-        assert!(want < 63, "the test prompt must actually overrun with max_tokens 63 (prompt {prompt})");
+        let want = clamped_messages_max(prompt, 64000, 8192).unwrap();
+        assert_eq!(want, 8192 - prompt - 2, "the test prompt must overrun with max_tokens 64000 (prompt {prompt})");
+        assert!(want >= MESSAGES_MIN_REPLY_ROOM, "and still leave the reply floor (prompt {prompt})");
         let (cx2, req2) = (cx.clone(), req.clone());
         drop(cx);
         let worker = std::thread::spawn(move || {
@@ -10561,7 +10607,7 @@ mod tests {
             out
         });
         let job = jrx.recv().expect("messages request must reach scheduler");
-        assert_eq!(job.max, want, "the job carries the clamped budget, not the refused 63");
+        assert_eq!(job.max, want, "the job carries the clamped budget, not the 64000 asked for");
         job.out
             .send(Ev::Done { prompt: job.toks.len(), cached: 0, gen: 0, reason: "stop", timing: Default::default() })
             .unwrap();
@@ -10631,7 +10677,7 @@ mod tests {
         assert!(
             a.contains("invalid_request_error")
                 && a.contains("prompt is too long:")
-                && a.contains("tokens > 61 maximum"),
+                && a.contains("tokens > 54 maximum"),
             "a prompt that itself does not fit must read as Anthropic's over-long error, so Claude Code compacts: {a}"
         );
         assert!(!a.contains("text/event-stream"), "no SSE headers may precede the refusal: {a}");
@@ -10647,6 +10693,66 @@ mod tests {
         assert!(c.starts_with("HTTP/1.1 400"), "chat over-cap must be an HTTP 400, got: {}", &c[..c.len().min(80)]);
         assert!(c.contains("context full"), "chat over-cap body: {c}");
         assert!(!c.contains("text/event-stream"), "no SSE headers may precede the refusal: {c}");
+    }
+
+    /// Claude Code's request shape near the top of the lane (streamed, `max_tokens` 20480): with less than the
+    /// reply floor left, the handler answers Anthropic's over-long 400 before any SSE header and never queues
+    /// the job; the old clamp served it with the few tokens left, which cut the tool call off and returned 200.
+    /// At the floor it is still served, clamped.
+    #[test]
+    fn messages_under_the_reply_floor_are_refused_as_too_long_not_clamped_to_a_stub() {
+        let (mut cx, jrx) = admission_test_ctx(2);
+        cx.ctx = 8192;
+        let limit = messages_prompt_limit(20_480, cx.ctx);
+        assert_eq!(limit, 8192 - 4096 - 2);
+        let probe = json!({"model": "inkling-2-mini", "max_tokens": 20_480, "stream": true,
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"},
+            "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "y"}]}]});
+        let base = render_messages(&cx, &probe, usize::MAX).unwrap().len();
+        let of_len = |n: usize| {
+            let mut req = probe.clone();
+            req["messages"][0]["content"][0]["text"] = json!("y".repeat(1 + n - base));
+            assert_eq!(render_messages(&cx, &req, usize::MAX).unwrap().len(), n);
+            req
+        };
+
+        // 100 tokens of room: refused, with the floor in the maximum.
+        let over = of_len(cx.ctx - 2 - 100);
+        let mut out = Vec::new();
+        messages(&cx, &over, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 400 "), "under the floor is a refusal, not a 100-token reply: {out}");
+        assert!(!out.contains("text/event-stream"), "no SSE headers may precede the refusal: {out}");
+        let body: Value = serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["message"], format!("prompt is too long: {} tokens > {limit} maximum", cx.ctx - 102));
+        assert!(jrx.try_recv().is_err(), "a refused request never reaches the scheduler");
+        assert_eq!(cx.admission.admitted(), 0, "and holds no lane");
+
+        // One token over the limit is refused too; the gap the client reads off the error is 1.
+        let mut out = Vec::new();
+        messages(&cx, &of_len(limit + 1), &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(&format!("prompt is too long: {} tokens > {limit} maximum", limit + 1)), "{out}");
+
+        // At the limit the request is served with exactly the floor.
+        let at = of_len(limit);
+        let cx = Arc::new(cx);
+        let cx2 = cx.clone();
+        let worker = std::thread::spawn(move || {
+            let mut out: Vec<u8> = Vec::new();
+            messages(&cx2, &at, &mut out).unwrap();
+            out
+        });
+        let job = jrx.recv().expect("a request at the floor reaches the scheduler");
+        assert_eq!(job.max, MESSAGES_MIN_REPLY_ROOM, "clamped to the room left, which is the floor");
+        job.out
+            .send(Ev::Done { prompt: job.toks.len(), cached: 0, gen: 0, reason: "stop", timing: Default::default() })
+            .unwrap();
+        let out = String::from_utf8(worker.join().unwrap()).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200"), "{}", &out[..out.len().min(80)]);
     }
 
     #[test]
@@ -13220,7 +13326,8 @@ mod tests {
         messages(&cx, &over_msg, &mut out_over_msg).unwrap();
         let out_over_msg_s = String::from_utf8(out_over_msg).unwrap();
         assert!(out_over_msg_s.starts_with("HTTP/1.1 400 "), "{out_over_msg_s}");
-        assert!(out_over_msg_s.contains("prompt is too long: 1200 tokens > 1152 maximum"), "{out_over_msg_s}");
+        // max_tokens 4 is its own reply floor: 1152 + 3 - (4 + 2).
+        assert!(out_over_msg_s.contains("prompt is too long: 1200 tokens > 1149 maximum"), "{out_over_msg_s}");
         assert!(jrx.try_recv().is_err(), "over-pool request must never reach scheduler queue");
 
         // CPU `BlockPools` + `ServeBlockCache` sized from `plan`: 18 full + 18 window slots.
@@ -20199,13 +20306,14 @@ mod tests {
             "messages": [{"role": "user", "content": "y".repeat(200)}]
         });
         let expected_mod_msg_len = render_messages(&cx, &mod_msg, usize::MAX).unwrap().len();
-        assert!(expected_mod_msg_len > 61 && expected_mod_msg_len <= 4157);
+        // `/v1/messages` keeps the request's reply floor (its max_tokens 4) free: limit 64 - 4 - 2 = 58, cap 4154.
+        assert!(expected_mod_msg_len > 58 && expected_mod_msg_len <= 4154);
         let mut resp2 = Vec::new();
         messages(&cx, &mod_msg, &mut resp2).unwrap();
         let resp2_s = String::from_utf8(resp2).unwrap();
         assert!(resp2_s.starts_with("HTTP/1.1 400 "), "{resp2_s}");
         assert!(
-            resp2_s.contains(&format!("prompt is too long: {expected_mod_msg_len} tokens > 61 maximum")),
+            resp2_s.contains(&format!("prompt is too long: {expected_mod_msg_len} tokens > 58 maximum")),
             "moderate messages overflow must report exact prompt tokens: {resp2_s}"
         );
 
@@ -20237,8 +20345,8 @@ mod tests {
         let resp4_s = String::from_utf8(resp4).unwrap();
         assert!(resp4_s.starts_with("HTTP/1.1 400 "), "{resp4_s}");
         assert!(
-            resp4_s.contains("prompt is too long: over 4157 tokens > 61 maximum"),
-            "huge messages overflow must bound measurement at 4157 and report 'over 4157': {resp4_s}"
+            resp4_s.contains("prompt is too long: over 4154 tokens > 58 maximum"),
+            "huge messages overflow must bound measurement at 58 + 4096 and report 'over 4154': {resp4_s}"
         );
 
         // 3. Trailing malformed message past `overflow_cap + 1` is never reached because the
@@ -20279,7 +20387,7 @@ mod tests {
         assert_eq!(entries[2].response.prompt_tokens, 4158);
         assert_eq!(entries[3].response.status_code, 400);
         assert_eq!(entries[3].response.finish_reason, "context_overflow");
-        assert_eq!(entries[3].response.prompt_tokens, 4158);
+        assert_eq!(entries[3].response.prompt_tokens, 4155, "the messages cap sits on its reply-floor limit: 58 + 4096 + 1");
         assert_eq!(entries[4].response.status_code, 400);
         assert_eq!(entries[4].response.finish_reason, "context_overflow");
         assert_eq!(entries[4].response.prompt_tokens, 4158);
