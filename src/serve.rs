@@ -12668,6 +12668,437 @@ mod tests {
         cache.shutdown(&mut pools);
     }
 
+    #[test]
+    fn kv_pool_cap_sub_rollover_215_mib_pairs_17_slots_and_clamps_pooled_context() {
+        use crate::blocks::{BLOCK, KVB_FP16, KVB_KV4, WINDOW};
+        let gib = 1u64 << 30;
+        let min_rollover = (WINDOW / BLOCK) + 2;
+        assert_eq!(min_rollover, 18);
+
+        // 1. Direct `pooled_context` invariant across the rollover boundary:
+        // Below 18 window slots (`1..=17`), sliding rollover must stay locked (`<= w * 64 + 3`)
+        // even if `full_slots > window_slots`. At `>= 18` window slots, rollover unlocks `full_slots`.
+        for w in 1..min_rollover {
+            for f in w..=32 {
+                assert_eq!(
+                    pooled_context(8192, f, w),
+                    w * BLOCK + 3,
+                    "w={w} (< {min_rollover}) with f={f} must clamp to 1:1 window limit"
+                );
+            }
+        }
+        assert_eq!(pooled_context(8192, 32, min_rollover), 32 * BLOCK + 3);
+
+        // 2. Desk boundary `215 MiB` fp16 (`225,443,840` B < `18 * 12 MiB = 216 MiB`):
+        // Only 17 window slots fit, so `checked_capped_serve_block_pool_counts_for` must pair
+        // `17` window + `17` full (`context = 1,091`), never stranding unreachable full slots (`22`).
+        let plan_215 = plan_serve_pool_for_test(
+            48 * gib,
+            17 * gib,
+            4 * gib,
+            32 * gib,
+            KVB_FP16,
+            512,
+            4096,
+            2,
+            3_800_000,
+            200_704,
+            15,
+            false,
+            Some(215 << 20),
+        )
+        .unwrap();
+        assert_eq!((plan_215.pool_win_slots, plan_215.pool_full_slots), (17, 17));
+        assert_eq!(plan_215.context, 17 * BLOCK + 3);
+        assert!(plan_215.pool_total_bytes <= (215 << 20));
+
+        // 3. `216 MiB` fp16 (`18` window + `18` full, `context = 1,155`) and `56 GiB` `--kv4`
+        // (`3,336` window + `91,583` full, `context = 262,144`) remain unchanged.
+        let plan_216 = plan_serve_pool_for_test(
+            48 * gib,
+            17 * gib,
+            4 * gib,
+            32 * gib,
+            KVB_FP16,
+            512,
+            4096,
+            2,
+            3_800_000,
+            200_704,
+            15,
+            false,
+            Some(216 << 20),
+        )
+        .unwrap();
+        assert_eq!((plan_216.pool_win_slots, plan_216.pool_full_slots), (18, 18));
+        assert_eq!(plan_216.context, 18 * BLOCK + 3);
+
+        let plan_56g = plan_serve_pool_for_test(
+            111 * gib,
+            17 * gib,
+            4 * gib,
+            64 * gib,
+            KVB_KV4,
+            4096,
+            262_144,
+            32,
+            5_200_000,
+            200_704,
+            15,
+            true,
+            Some(56 * gib),
+        )
+        .unwrap();
+        assert_eq!((plan_56g.pool_win_slots, plan_56g.pool_full_slots), (3_336, 91_583));
+        assert_eq!(plan_56g.context, 262_144);
+    }
+
+    #[test]
+    fn kv_pool_cap_scheduler_refresh_pool_deferred_wakes_deferred_lane_and_queue() {
+        use crate::blocks::{BlockPools, BlockTable, BLOCK, KVB_KV4};
+        use crate::scheduler::{LaneState, ServeLaneInput, ServeStepPlan, ServeStepPlanner};
+        let gib = 1u64 << 30;
+        let cap_bytes = 240u64 << 20;
+        let chunk = 256usize;
+        let plan = plan_serve_pool_for_test(
+            48 * gib,
+            17 * gib,
+            4 * gib,
+            32 * gib,
+            KVB_KV4,
+            chunk,
+            16_384,
+            2,
+            3_800_000,
+            200_704,
+            15,
+            true,
+            Some(cap_bytes),
+        )
+        .unwrap();
+        assert_eq!(plan.effective_lanes, 2);
+        assert_eq!((plan.pool_win_slots, plan.pool_full_slots), (41, 252));
+        assert_eq!(plan.context, 252 * BLOCK + 3);
+
+        let (mut cx, jrx) = admission_test_ctx(plan.effective_lanes);
+        cx.ctx = plan.context;
+        cx.max_tokens = 8_192;
+        let stitch_tel = Arc::new(StitchTelemetry::default());
+        stitch_tel.kv_pool_bytes.store(plan.pool_total_bytes, Ordering::Relaxed);
+        cx.stitch_telemetry = Some(stitch_tel);
+        let (st_code, st_json) = status_body(&cx, true);
+        assert_eq!(st_code, 200);
+        let st_val: Value = serde_json::from_str(&st_json).unwrap();
+        assert_eq!(st_val["kv_pool_bytes"].as_u64(), Some(plan.pool_total_bytes));
+        let cx = Arc::new(cx);
+
+        let make_chat_of_len = |ch: char, target_len: usize, max_toks: usize| -> Value {
+            let probe = json!({
+                "max_tokens": max_toks,
+                "messages": [{"role": "user", "content": ch.to_string()}]
+            });
+            let base_len = render(&cx.tk, &cx.sp, &probe, &cx.effort).unwrap().len();
+            let pad = target_len - base_len;
+            let req = json!({
+                "max_tokens": max_toks,
+                "messages": [{"role": "user", "content": ch.to_string().repeat(1 + pad)}]
+            });
+            assert_eq!(render(&cx.tk, &cx.sp, &req, &cx.effort).unwrap().len(), target_len);
+            req
+        };
+
+        let mut pools = BlockPools::with_capacities(plan.pool_full_slots, plan.pool_win_slots, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        let mut planner = ServeStepPlanner::new(2, SERVE_STEP_MAX_BYPASS);
+        let mut tbls = [BlockTable::new(256).unwrap(), BlockTable::new(256).unwrap()];
+        let mut bstates = [LaneBlockState::default(), LaneBlockState::default()];
+        let mut pool_deferred = [false, false];
+        let mut wake_snap = PoolWakeSnapshot::capture(&cache, &pools);
+        let eos = cx.tk.eos;
+
+        struct SimLane {
+            job: Job,
+            n_past: usize,
+            pf_end: usize,
+            cached: usize,
+            gen: usize,
+        }
+        let mut lanes: [Option<SimLane>; 2] = [None, None];
+        let mut queue: VecDeque<Job> = VecDeque::new();
+
+        // Submit Request 1 (`72` prompt, `max_tokens = 7,988`) and Request 2 (`64` prompt, `max_tokens = 8,010`).
+        // Both pass `can_admit_with_cohort_in_namespace` (`MAX_ADMIT_DECODE_RESERVE` = `4,096`),
+        // then decode together until `252 / 252` full blocks are pinned: when Lane 1 reaches
+        // `pos == 8,064` (`gen == 8,000`) while Lane 0 is mid-block at `pos == 8,056`, Lane 0 succeeds
+        // and Lane 1 enters `pool_deferred[1] = true` (`step_deferrals == 1`, zero HTTP 500s).
+        let req1 = make_chat_of_len('a', 72, 7_988);
+        let req2 = make_chat_of_len('b', 64, 8_010);
+        let cx1 = cx.clone();
+        let cx2 = cx.clone();
+        let t1 = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            chat(&cx1, &req1, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        });
+        let j1 = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let t2 = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            chat(&cx2, &req2, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        });
+        let j2 = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue.push_back(j1);
+        queue.push_back(j2);
+
+        let mut saw_step_deferred = false;
+        let mut saw_stayed_deferred_while_pinned = false;
+        let mut saw_woken_by_refresh = false;
+        let mut t3_handle: Option<std::thread::JoinHandle<String>> = None;
+        let mut req3_enqueued = false;
+
+        for _tick in 0..9_500 {
+            if queue.is_empty() && lanes.iter().all(|l| l.is_none()) && req3_enqueued {
+                break;
+            }
+
+            // 1. Scheduler's `refresh_pool_deferred` wake pass before planning.
+            let was_deferred_1 = pool_deferred[1];
+            {
+                let iter = (0..2).filter_map(|i| {
+                    if planner.state(i) != LaneState::Ready {
+                        return None;
+                    }
+                    let l = lanes[i].as_ref()?;
+                    let pf_target = effective_pf_target(l.n_past, l.pf_end);
+                    let has_dec = l.n_past >= l.pf_end && l.gen < l.job.max;
+                    Some((i, &tbls[i], l.n_past, pf_target, has_dec))
+                });
+                refresh_pool_deferred(
+                    &cache,
+                    &pools,
+                    &mut wake_snap,
+                    &mut pool_deferred,
+                    plan.pool_win_slots,
+                    chunk,
+                    iter,
+                );
+            }
+            if was_deferred_1 {
+                if pool_deferred[1] {
+                    saw_stayed_deferred_while_pinned = true;
+                } else {
+                    saw_woken_by_refresh = true;
+                }
+            }
+
+            // 2. Queue admission via `PreparedInflightCohort` + `can_admit_with_cohort_in_namespace`.
+            while let Some(j) = queue.front() {
+                let Some(free_i) = (0..2).find(|&i| lanes[i].is_none()) else {
+                    break;
+                };
+                let can_fit = {
+                    let mut cohort = PreparedInflightCohort::empty();
+                    for i in 0..2 {
+                        if let Some(l) = lanes[i].as_ref() {
+                            cohort.push_admitted(InflightLaneReserve {
+                                lane: i,
+                                namespace: l.job.cache_namespace,
+                                toks: &l.job.toks,
+                                block_hashes: Some(&l.job.block_hashes),
+                                n_past: l.n_past,
+                                pf_end: l.pf_end,
+                                cached: l.cached,
+                                written: bstates[i].written,
+                                gen: l.gen,
+                                max_gen: l.job.max,
+                                runnable: !pool_deferred[i],
+                            });
+                        }
+                    }
+                    cache.can_admit_with_cohort_in_namespace(
+                        &pools,
+                        &cohort,
+                        free_i,
+                        j.cache_namespace,
+                        &j.toks,
+                        Some(&j.block_hashes),
+                        j.max,
+                        chunk,
+                    )
+                };
+                if !can_fit {
+                    let c = cache.stats().admit_deferred_pool_pressure;
+                    cx.live.admit_pool_deferrals.store(c, Ordering::Relaxed);
+                    cx.metrics.lock().unwrap().admit_deferrals = c;
+                    break;
+                }
+                let j = queue.pop_front().unwrap();
+                planner.on_admit(free_i);
+                let cached = cache
+                    .match_and_bind_in_namespace(
+                        &mut pools,
+                        &mut tbls[free_i],
+                        &mut bstates[free_i],
+                        j.cache_namespace,
+                        &j.toks,
+                    )
+                    .map(|(p, _)| p)
+                    .unwrap_or(0);
+                pool_deferred[free_i] = false;
+                let pf_end = j.toks.len();
+                lanes[free_i] = Some(SimLane { job: j, n_past: cached, pf_end, cached, gen: 0 });
+            }
+
+            // 3. Plan & execute one step across runnable (`!pool_deferred`) lanes.
+            let inputs: [ServeLaneInput; 2] = std::array::from_fn(|i| match lanes[i].as_ref() {
+                Some(l) if !pool_deferred[i] && planner.state(i) == LaneState::Ready => ServeLaneInput {
+                    runnable: true,
+                    n_past: l.n_past,
+                    pf_end: effective_pf_target(l.n_past, l.pf_end)
+                        .min(window_span_end(l.n_past, plan.pool_win_slots)),
+                    has_pending_decode: l.n_past >= l.pf_end && l.gen < l.job.max,
+                },
+                _ => ServeLaneInput {
+                    runnable: false,
+                    n_past: 0,
+                    pf_end: 0,
+                    has_pending_decode: false,
+                },
+            });
+            let Some(step_plan) = planner.plan_and_begin_step(&inputs, chunk, BLOCK) else {
+                panic!("scheduler stalled with work remaining");
+            };
+            match step_plan {
+                ServeStepPlan::Prefill(sps) => {
+                    let mut live_sp = Vec::new();
+                    let mut exhausted = Vec::new();
+                    for (i, p0, t) in sps {
+                        match cache.ensure_span_blocks(&mut pools, &mut tbls[i], p0, t) {
+                            Ok(()) => live_sp.push((i, p0, t)),
+                            Err(err) => exhausted.push((i, err.to_string())),
+                        }
+                    }
+                    if !exhausted.is_empty() {
+                        let other_prog = (0..2).any(|j| {
+                            !exhausted.iter().any(|&(k, _)| k == j)
+                                && lanes[j].is_some()
+                                && !pool_deferred[j]
+                        });
+                        let (to_defer, to_fail) =
+                            partition_pool_exhausted(exhausted, !live_sp.is_empty(), other_prog);
+                        assert!(to_fail.is_empty(), "must defer rather than fail: {to_fail:?}");
+                        for i in to_defer {
+                            cache.record_step_deferred_pool_pressure();
+                            let s = cache.stats().step_deferred_pool_pressure;
+                            cx.live.step_pool_deferrals.store(s, Ordering::Relaxed);
+                            cx.metrics.lock().unwrap().step_deferrals = s;
+                            pool_deferred[i] = true;
+                        }
+                    }
+                    for (i, p0, t) in live_sp {
+                        let l = lanes[i].as_mut().unwrap();
+                        cache.finish_prefill_span(
+                            &mut pools,
+                            &mut tbls[i],
+                            &mut bstates[i],
+                            &l.job.toks,
+                            p0,
+                            t,
+                            || vec![0u8; 16],
+                        );
+                        l.n_past += t;
+                    }
+                }
+                ServeStepPlan::Decode(dec_lanes) => {
+                    let mut live_dec = Vec::new();
+                    let mut exhausted = Vec::new();
+                    for i in dec_lanes {
+                        let pos = lanes[i].as_ref().unwrap().n_past;
+                        match cache.ensure_span_blocks(&mut pools, &mut tbls[i], pos, 1) {
+                            Ok(()) => live_dec.push(i),
+                            Err(err) => exhausted.push((i, err.to_string())),
+                        }
+                    }
+                    if !exhausted.is_empty() {
+                        let other_prog = (0..2).any(|j| {
+                            !exhausted.iter().any(|&(k, _)| k == j)
+                                && lanes[j].is_some()
+                                && !pool_deferred[j]
+                        });
+                        let (to_defer, to_fail) =
+                            partition_pool_exhausted(exhausted, !live_dec.is_empty(), other_prog);
+                        assert!(to_fail.is_empty(), "must defer rather than fail: {to_fail:?}");
+                        for i in to_defer {
+                            cache.record_step_deferred_pool_pressure();
+                            let s = cache.stats().step_deferred_pool_pressure;
+                            cx.live.step_pool_deferrals.store(s, Ordering::Relaxed);
+                            cx.metrics.lock().unwrap().step_deferrals = s;
+                            pool_deferred[i] = true;
+                            saw_step_deferred = true;
+                        }
+                    }
+                    for i in live_dec {
+                        let l = lanes[i].as_mut().unwrap();
+                        let pos = l.n_past;
+                        cache.finish_decode_span(&mut pools, &mut tbls[i], &mut bstates[i], pos);
+                        l.n_past += 1;
+                        l.gen += 1;
+                        if l.gen >= l.job.max {
+                            let done = lanes[i].take().unwrap();
+                            done.job.out.send(Ev::Tok(eos)).unwrap();
+                            done.job
+                                .out
+                                .send(Ev::Done {
+                                    prompt: done.pf_end,
+                                    cached: done.cached,
+                                    gen: done.gen,
+                                    reason: "length",
+                                    timing: Default::default(),
+                                })
+                                .unwrap();
+                            cache.release_lane(&mut pools, &mut tbls[i], &mut bstates[i]);
+                            planner.on_finish(i);
+
+                            // As soon as Lane 0 releases while Lane 1 is still `pool_deferred`,
+                            // enqueue Request 3 (`252` blocks = `16,120` tokens, `max_tokens = 2`) so across
+                            // Lane 1's remaining decode ticks Request 3 hits queue `admit_deferrals`, then
+                            // evicts cold retained blocks (`evictions_pool_pressure >= 1`) once Lane 1 finishes!
+                            if i == 0 && !req3_enqueued {
+                                req3_enqueued = true;
+                                let req3 = make_chat_of_len('c', 16_120, 2);
+                                let cx3 = cx.clone();
+                                t3_handle = Some(std::thread::spawn(move || {
+                                    let mut out = Vec::new();
+                                    chat(&cx3, &req3, &mut out).unwrap();
+                                    String::from_utf8(out).unwrap()
+                                }));
+                                let j3 = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                queue.push_back(j3);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = planner.complete_step();
+        }
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        let r3 = t3_handle.expect("req3 must have been submitted").join().unwrap();
+        assert!(r1.starts_with("HTTP/1.1 200 "), "{r1}");
+        assert!(r2.starts_with("HTTP/1.1 200 "), "{r2}");
+        assert!(r3.starts_with("HTTP/1.1 200 "), "{r3}");
+        assert!(saw_step_deferred, "Lane 1 must hit in-step pool_deferred at 252/252 full blocks");
+        assert!(saw_stayed_deferred_while_pinned, "refresh_pool_deferred must keep Lane 1 deferred while pool stays full");
+        assert!(saw_woken_by_refresh, "refresh_pool_deferred must wake Lane 1 as soon as Lane 0 releases");
+        assert_eq!(cx.live.step_pool_deferrals.load(Ordering::Relaxed), 1);
+        assert_eq!(cx.metrics.lock().unwrap().step_deferrals, 1);
+        assert!(cx.live.admit_pool_deferrals.load(Ordering::Relaxed) >= 1);
+        assert!(cx.metrics.lock().unwrap().admit_deferrals >= 1);
+        assert!(cache.stats().evictions_pool_pressure >= 1);
+        cache.shutdown(&mut pools);
+    }
+
     /// End-to-end Metal GPU integration test: 3-turn 10,000+-token conversation (>= EXT = 1024)
     /// through `serve::scheduler` verifies `cached >= 9,900` on Turn 2 & Turn 3 AND exact
     /// token-for-token greedy parity with cold uncached Layer 2 solo execution.
