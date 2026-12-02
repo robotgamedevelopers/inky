@@ -665,6 +665,7 @@ fn parse_serve(
         request_fairness: false,
         response_timeout: serve::DEFAULT_RESPONSE_TIMEOUT,
         queue_wait: serve::DEFAULT_QUEUE_WAIT_TIMEOUT,
+        gpu_step_timeout: serve::DEFAULT_GPU_STEP_TIMEOUT,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
@@ -1471,6 +1472,7 @@ mod cli_tests {
         assert!(!o.file_reuse);
         assert!(!o.request_fairness);
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(300));
+        assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(300));
 
         let mut o = serve_args(&["--kv-stitch"]).unwrap();
         apply_ink_switches(&mut o, |name| match name {
@@ -1480,6 +1482,7 @@ mod cli_tests {
             "INK_FILE_REUSE" => set("1"),
             "INK_REQUEST_FAIRNESS" => set("1"),
             "INK_QUEUE_WAIT_SECS" => set("120"),
+            "INK_GPU_STEP_TIMEOUT_SECS" => set("600"),
             _ => unset(),
         })
         .unwrap();
@@ -1489,6 +1492,7 @@ mod cli_tests {
         assert!(o.file_reuse);
         assert!(o.request_fairness);
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(120));
+        assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(600));
 
         let mut o = serve_args(&[]).unwrap();
         let err = apply_ink_switches(&mut o, |name| if name == "INK_CARD_LEASE_SECS" { set("3601") } else { unset() });
@@ -1530,6 +1534,46 @@ mod cli_tests {
         }
         assert!(!USAGE.contains("INK_QUEUE_WAIT_SECS"));
         assert!(!SERVE_USAGE.contains("INK_QUEUE_WAIT_SECS"));
+    }
+
+    #[test]
+    fn ink_gpu_step_timeout_secs_switch_defaults_to_300s_and_validates_bounds() {
+        let mut o = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o, |_| unset()).unwrap();
+        assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(300));
+
+        for (raw, secs) in [("1", 1), ("60", 60), ("120", 120), ("300", 300), ("86400", 86_400)] {
+            let mut o = serve_args(&[]).unwrap();
+            apply_ink_switches(&mut o, |name| if name == "INK_GPU_STEP_TIMEOUT_SECS" { set(raw) } else { unset() })
+                .unwrap();
+            assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(secs), "{raw:?}");
+        }
+
+        for bad in ["0", "86401", "-1", "+300", "1.5", "abc", "", "300s", "18446744073709551616"] {
+            let mut o = serve_args(&[]).unwrap();
+            let err = apply_ink_switches(&mut o, |name| {
+                if name == "INK_GPU_STEP_TIMEOUT_SECS" { set(bad) } else { unset() }
+            });
+            assert_eq!(
+                err.err().as_deref(),
+                Some("INK_GPU_STEP_TIMEOUT_SECS must be an integer between 1 and 86400"),
+                "{bad:?}",
+            );
+        }
+
+        let mut o = serve_args(&[]).unwrap();
+        let err = apply_ink_switches(&mut o, |name| {
+            if name == "INK_GPU_STEP_TIMEOUT_SECS" { non_unicode() } else { unset() }
+        });
+        assert_eq!(err.err().as_deref(), Some("INK_GPU_STEP_TIMEOUT_SECS must be valid UTF-8"));
+
+        for flag in ["--gpu-step-timeout", "--gpu-step-timeout-secs", "--gpu-timeout"] {
+            let err = serve_args(&[flag, "300"]).err().unwrap();
+            assert!(err.starts_with(&format!("unknown serve option {flag}")), "{err}");
+            assert!(!SERVE_USAGE.contains(flag), "{flag} must not appear in serve --help");
+        }
+        assert!(!USAGE.contains("INK_GPU_STEP_TIMEOUT_SECS"));
+        assert!(!SERVE_USAGE.contains("INK_GPU_STEP_TIMEOUT_SECS"));
     }
 
     #[test]

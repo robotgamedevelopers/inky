@@ -136,6 +136,9 @@ pub struct ServeOpts {
     /// wall-clock wait in the admission queue before returning 429 (`INK_QUEUE_WAIT_SECS`, internal experiment
     /// switch; default 300 s)
     pub queue_wait: Duration,
+    /// hard ceiling on a committed Metal GPU step before entering nonterminal pin-hold (`INK_GPU_STEP_TIMEOUT_SECS`,
+    /// internal experiment switch; default 300 s)
+    pub gpu_step_timeout: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -994,8 +997,9 @@ fn choose_lane(cands: &[LaneCand]) -> Option<Admission> {
     }
 }
 
-const DEFAULT_GPU_STEP_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_SCHEDULER_STALL_THRESHOLD: Duration = Duration::from_secs(30);
+pub const DEFAULT_GPU_STEP_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_GPU_STEP_TIMEOUT: Duration = Duration::from_secs(DEFAULT_GPU_STEP_TIMEOUT_SECS);
+const DEFAULT_SCHEDULER_STALL_THRESHOLD: Duration = DEFAULT_GPU_STEP_TIMEOUT;
 
 /// Shared atomic scheduler heartbeat and active-step stall monitor exposed through `/health`.
 /// Distinguishes idle waiting on `rx.recv()` (`in_step == false`) from an active GPU/spill step
@@ -1036,6 +1040,14 @@ impl SchedulerHealth {
             #[cfg(test)]
             test_gpu_gate: Mutex::new(None),
         }
+    }
+
+    fn with_gpu_step_timeout(origin: Instant, gpu_step_timeout: Duration) -> Self {
+        let h = Self::new(origin);
+        let ns = gpu_step_timeout.as_nanos().min(u64::MAX as u128) as u64;
+        h.stall_threshold_ns.store(ns, Ordering::Relaxed);
+        h.gpu_step_timeout_ns.store(ns, Ordering::Relaxed);
+        h
     }
 
     #[cfg(test)]
@@ -1272,6 +1284,10 @@ impl TestGpuCompletionGate {
 
     fn release_completed(&self) {
         *self.signal.lock().unwrap_or_else(|e| e.into_inner()) = TestGpuSignal::ReleaseCompletedOnce;
+    }
+
+    fn release_error(&self, desc: Option<String>) {
+        *self.signal.lock().unwrap_or_else(|e| e.into_inner()) = TestGpuSignal::TerminalErrorOnce(desc);
     }
 }
 
@@ -7784,7 +7800,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     let (jtx, jrx) = channel::<Job>();
     let effective_queue = o.queue.min(max_conns.saturating_sub(effective_lanes));
     let active_lanes = Arc::new(AtomicUsize::new(0));
-    let health = Arc::new(SchedulerHealth::new(Instant::now()));
+    let health = Arc::new(SchedulerHealth::with_gpu_step_timeout(Instant::now(), o.gpu_step_timeout));
     let live = Arc::new(LiveCounters::default());
     live.epoch.store(crate::record::now_ms(), Ordering::Relaxed);
     live.retained_host_budget_bytes.store(retained_host_budget_bytes, Ordering::Relaxed);
@@ -14558,6 +14574,7 @@ mod tests {
             request_fairness: false,
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             queue_wait: DEFAULT_QUEUE_WAIT_TIMEOUT,
+            gpu_step_timeout: DEFAULT_GPU_STEP_TIMEOUT,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
         assert_eq!(code, 1);
@@ -16098,6 +16115,196 @@ mod tests {
     }
 
     #[test]
+    fn gpu_step_timeout_defaults_to_300s_and_pin_hold_preserves_queue_on_completed_and_fails_on_error() {
+        assert_eq!(DEFAULT_GPU_STEP_TIMEOUT_SECS, 300);
+        assert_eq!(DEFAULT_GPU_STEP_TIMEOUT, Duration::from_secs(300));
+
+        // 1. Default SchedulerHealth ceiling is 300s: a 97s slow Metal step stays 200 OK and completes without
+        //    NonTerminalTimeout, whereas >300s reports 503 and raises NonTerminalTimeout.
+        let t0 = Instant::now();
+        let default_health = SchedulerHealth::new(t0);
+        assert_eq!(default_health.gpu_step_timeout(), Duration::from_secs(300));
+        default_health.begin_step(t0);
+        assert_eq!(default_health.check(t0 + Duration::from_secs(97)), (true, None));
+        let (ok_301, reason_301) = default_health.check(t0 + Duration::from_secs(301));
+        assert!(!ok_301 && reason_301.as_deref().unwrap_or("").contains("stalled in active step"));
+
+        let fake_now = std::cell::Cell::new(t0);
+        let slow_ok = wait_for_gpu_completion(
+            "decode",
+            default_health.gpu_step_timeout(),
+            || fake_now.get(),
+            || {
+                if fake_now.get().saturating_duration_since(t0) >= Duration::from_secs(97) {
+                    (MTLCommandBufferStatus::Completed, None)
+                } else {
+                    (MTLCommandBufferStatus::Scheduled, None)
+                }
+            },
+            |_| fake_now.set(fake_now.get() + Duration::from_secs(10)),
+        );
+        assert_eq!(slow_ok, Ok(()), "97s Metal step must complete normally under 300s default ceiling");
+
+        let fake_hung = std::cell::Cell::new(t0);
+        let hung_err = wait_for_gpu_completion(
+            "decode",
+            default_health.gpu_step_timeout(),
+            || fake_hung.get(),
+            || (MTLCommandBufferStatus::Scheduled, None),
+            |_| fake_hung.set(fake_hung.get() + Duration::from_secs(50)),
+        );
+        match hung_err {
+            Err(GpuWaitError::NonTerminalTimeout(msg)) => {
+                assert!(msg.contains("Metal decode timed out after 300000ms"), "got: {msg}");
+            }
+            other => panic!("expected NonTerminalTimeout at 300s hard ceiling, got {other:?}"),
+        }
+
+        // 2. Nonterminal prefill timeout -> queued request arriving while cb is nonterminal:
+        //    (a) When cb reaches MTLCommandBufferStatus::Completed, queued request is NOT fast-failed and succeeds!
+        //    (b) When cb reaches MTLCommandBufferStatus::Error, queued request fails cleanly with Ev::Failed!
+        let ev_label = |ev: &Ev| -> String {
+            match ev {
+                Ev::Tok(t) => format!("Tok({t})"),
+                Ev::Alive => "Alive".into(),
+                Ev::Done { reason, .. } => format!("Done({reason})"),
+                Ev::Err(e) => format!("Err({e})"),
+                Ev::Failed(e) => format!("Failed({e})"),
+            }
+        };
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        fn target_tok_simple(pos: usize) -> u32 {
+            if pos == 2 { 22 } else { 10 }
+        }
+
+        for expect_gpu_error in [false, true] {
+            let eng = Engine::stub_for_scheduler_verify_test(256, n_vocab, 4, 4, target_tok_simple);
+            let health = Arc::new(SchedulerHealth::with_thresholds(
+                Instant::now(),
+                Duration::from_millis(10),
+                Duration::from_millis(5),
+            ));
+            let gate = TestGpuCompletionGate::hold_scheduled("prefill", Duration::from_millis(5), |_, _| {});
+            health.set_test_gpu_gate(Some(gate.clone()));
+
+            let (jtx, jrx) = channel::<Job>();
+            let metrics = Arc::new(Mutex::new(Counters::new(Instant::now())));
+            let admission = Arc::new(AdmissionGate::new(2, 2, Duration::from_secs(5)));
+
+            let (out1, events1) = job_events();
+            metrics.lock().unwrap().queued += 1;
+            jtx.send(Job::new(
+                1,
+                Instant::now(),
+                vec![30, 31, 32],
+                4,
+                1e-3,
+                65,
+                1.0,
+                11,
+                0,
+                0.0,
+                1,
+                out1,
+                admission.try_acquire().unwrap(),
+            ))
+            .unwrap();
+
+            let metrics_bg = metrics.clone();
+            let admission_bg = admission.clone();
+            let gate_bg = gate.clone();
+            let controller = std::thread::spawn(move || {
+                loop {
+                    match events1.recv_timeout(Duration::from_secs(5)).unwrap() {
+                        Ev::Alive => {}
+                        Ev::Failed(msg) => {
+                            assert!(msg.contains("Metal prefill timed out after 5ms"), "got: {msg}");
+                            break;
+                        }
+                        other => panic!("expected active step victim Ev::Failed, got {}", ev_label(&other)),
+                    }
+                }
+                gate_bg.wait_entered_pin_hold(Duration::from_secs(5));
+
+                let (out2, events2) = job_events();
+                metrics_bg.lock().unwrap().queued += 1;
+                jtx.send(Job::new(
+                    2,
+                    Instant::now(),
+                    vec![30, 31, 32],
+                    4,
+                    1e-3,
+                    65,
+                    1.0,
+                    12,
+                    0,
+                    0.0,
+                    2,
+                    out2,
+                    admission_bg.try_acquire().unwrap(),
+                ))
+                .unwrap();
+
+                std::thread::sleep(Duration::from_millis(10));
+                assert!(
+                    matches!(events2.rx.try_recv(), Err(TryRecvError::Empty)),
+                    "newly queued request must not fast-fail while in-flight cb is still nonterminal"
+                );
+
+                if expect_gpu_error {
+                    gate_bg.release_error(Some("simulated GPU fault after timeout".into()));
+                    loop {
+                        match events2.recv_timeout(Duration::from_secs(5)).unwrap() {
+                            Ev::Alive => {}
+                            Ev::Failed(msg) => {
+                                assert!(msg.contains("Metal prefill"), "got: {msg}");
+                                break;
+                            }
+                            other => panic!("expected Ev::Failed when GPU cb terminates in Error, got {}", ev_label(&other)),
+                        }
+                    }
+                } else {
+                    gate_bg.release_completed();
+                    let mut toks = Vec::new();
+                    loop {
+                        match events2.recv_timeout(Duration::from_secs(5)).unwrap() {
+                            Ev::Tok(t) => toks.push(t),
+                            Ev::Alive => {}
+                            Ev::Done { .. } => break,
+                            other => panic!("expected queued request to complete on Completed cb, got {}", ev_label(&other)),
+                        }
+                    }
+                    assert_eq!(toks, vec![22, 10]);
+                }
+                drop(jtx);
+            });
+
+            scheduler(
+                &eng,
+                &tk,
+                sp,
+                2,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                health,
+                Arc::new(LiveCounters::default()),
+                None,
+                step::SERVE_PREFILL_SHARE,
+                None,
+                None,
+            );
+            controller.join().unwrap();
+            assert_eq!(metrics.lock().unwrap().queued, 0, "metrics.queued must return to 0");
+        }
+    }
+
+    #[test]
     fn scheduler_paged_verify_nonterminal_timeout_pins_slots_until_terminal_or_shutdown() {
         use crate::blocks::{BlockIndex, BlockKind, CLEARED_GPU_TABLE_ENTRY};
         let ev_label = |ev: &Ev| -> String {
@@ -16297,7 +16504,8 @@ mod tests {
                 assert!(admission_bg.try_acquire().is_none(), "LanePermit must stay pinned while cb is nonterminal");
                 assert!(matches!(events1.rx.try_recv(), Err(TryRecvError::Empty)));
 
-                // A newly arriving request queued while `cb` is nonterminal fails fast without touching GPU state.
+                // A newly arriving request queued while `cb` is nonterminal stays queued (neither fast-failed nor
+                // admitted while `cb` is nonterminal) and succeeds once `cb` reaches `Completed`.
                 let (out_q, events_q) = job_events();
                 let lone_gate_q = AdmissionGate::new(1, 1, Duration::from_secs(5));
                 jtx.send(Job::new(
@@ -16316,13 +16524,25 @@ mod tests {
                     lone_gate_q.try_acquire().unwrap(),
                 ))
                 .unwrap();
-                match recv_non_alive(&events_q) {
-                    Ev::Failed(msg) => assert!(msg.contains("Metal verify timed out after 5ms"), "got: {msg}"),
-                    other => panic!("expected fast-fail Ev::Failed for queued job, got {}", ev_label(&other)),
-                }
+                std::thread::sleep(Duration::from_millis(10));
+                assert!(
+                    matches!(events_q.rx.try_recv(), Err(TryRecvError::Empty)),
+                    "queued job arriving during nonterminal pin-hold must not fast-fail before terminal GPU status"
+                );
 
-                // Release completion gate (`Scheduled -> Completed`): terminal cleanup runs and frees LanePermit.
+                // Release completion gate (`Scheduled -> Completed`): terminal cleanup runs, frees LanePermit,
+                // and admits queued job 99 to normal completion before follow-up job 11 runs.
                 gate_bg.release_completed();
+                loop {
+                    match events_q.recv_timeout(Duration::from_secs(5)).unwrap() {
+                        Ev::Tok(_) | Ev::Alive => {}
+                        Ev::Done { .. } => break,
+                        other => panic!(
+                            "queued job during nonterminal pin-hold must succeed on Completed, got {}",
+                            ev_label(&other)
+                        ),
+                    }
+                }
                 let permit2 = admission_bg.acquire_with_cancel(|| false).expect("acquire freed permit after terminal");
                 // Confirm `fail_step` dropped `JobOutput` cleanly without sending a duplicate terminal event.
                 assert!(matches!(events1.rx.try_recv(), Err(TryRecvError::Disconnected)));
