@@ -523,6 +523,11 @@ pub struct LaneBlockState {
     pub(crate) bound_lane: Option<usize>,
     pub(crate) prompt_saved_pos: usize,
     pub(crate) prompt_saved_id: Option<SealedId>,
+    /// The start this lane bound (bind, restore or rebind). With `prompt_saved_id` it is held, and so leased,
+    /// while the lane is in flight, and its lease restarts at release ([`ServeBlockCache::release_lane`]).
+    pub(crate) bound_start_id: Option<SealedId>,
+    /// Starts this lane counts in [`ServeBlockCache`]'s `held_starts`; dropped at release and at the next bind.
+    pub(crate) lease_holds: Vec<SealedId>,
     pub(crate) reply_saved_pos: usize,
     pub(crate) reply_saved_id: Option<SealedId>,
     pub(crate) tail_toks: Vec<u32>,
@@ -1648,6 +1653,9 @@ pub struct ServeBlockCache {
     clock_origin: Instant,
     next_owner_turn: u64,
     latest_owner_turn: HashMap<u64, u64>,
+    /// In-flight lanes holding each start (`LaneBlockState::lease_holds`); a held latest-turn PROMPT start is
+    /// leased past `last_used_ms + card_lease`. Empty while `card_lease` is zero.
+    held_starts: HashMap<SealedId, u32>,
     #[cfg(any(test, standalone_blocks))]
     test_clock_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
     spill_write_timeout: Duration,
@@ -1711,6 +1719,7 @@ impl ServeBlockCache {
             clock_origin: Instant::now(),
             next_owner_turn: 0,
             latest_owner_turn: HashMap::new(),
+            held_starts: HashMap::new(),
             #[cfg(any(test, standalone_blocks))]
             test_clock_ms: None,
             spill_write_timeout: DEFAULT_SPILL_WRITE_TIMEOUT,
@@ -1830,13 +1839,57 @@ impl ServeBlockCache {
         }
     }
 
-    fn is_start_leased_at(&self, st: &RetainedStart, now_ms: u64, lease_ms: u64) -> bool {
+    fn is_start_leased_at(&self, sid: SealedId, st: &RetainedStart, now_ms: u64, lease_ms: u64) -> bool {
         lease_ms > 0
             && (st.reasons & PROMPT) != 0
             && st.last_owner != 0
             && st.owner_turn != 0
             && self.latest_owner_turn.get(&st.last_owner) == Some(&st.owner_turn)
-            && now_ms < st.last_used_ms.saturating_add(lease_ms)
+            && (now_ms < st.last_used_ms.saturating_add(lease_ms) || self.held_starts.contains_key(&sid))
+    }
+
+    /// Count `sid` as held by this in-flight lane (once per lane), so it stays leased until release.
+    fn hold_start(&mut self, state: &mut LaneBlockState, sid: SealedId) {
+        if self.card_lease.is_zero() || state.owner == 0 || state.lease_holds.contains(&sid) {
+            return;
+        }
+        state.lease_holds.push(sid);
+        *self.held_starts.entry(sid).or_insert(0) += 1;
+    }
+
+    /// Drop every hold this lane counts (release, or the next bind of a reused state).
+    fn drop_lease_holds(&mut self, state: &mut LaneBlockState) {
+        for sid in state.lease_holds.drain(..) {
+            if let Some(n) = self.held_starts.get_mut(&sid) {
+                *n -= 1;
+                if *n == 0 {
+                    self.held_starts.remove(&sid);
+                }
+            }
+        }
+    }
+
+    /// At release: restart the lease of the starts this turn used (`[reply, prompt, bound]`), so the window
+    /// counts from the end of the turn, or, for a cancelled card, drop its lease at once. Refreshes only a
+    /// start that is still its owner's latest saved turn (never `save_owner_turn`: a short turn saves none).
+    fn settle_lease_at_release(&mut self, state: &mut LaneBlockState, cancelled: bool) {
+        self.drop_lease_holds(state);
+        if self.card_lease.is_zero() || state.owner == 0 {
+            return;
+        }
+        if cancelled {
+            self.latest_owner_turn.remove(&state.owner);
+            return;
+        }
+        let now_ms = self.now_ms();
+        let latest = self.latest_owner_turn.get(&state.owner).copied();
+        for sid in [state.reply_saved_id, state.prompt_saved_id, state.bound_start_id].into_iter().flatten() {
+            if let Some(st) = self.starts.get_mut(&sid) {
+                if st.last_owner == state.owner && st.owner_turn != 0 && latest == Some(st.owner_turn) {
+                    st.last_used_ms = now_ms;
+                }
+            }
+        }
     }
 
     /// INVARIANT (NoFalseExhaustion / LeasedProtectedWhenUnleasedSuffices / EveryOnlyNeverLeased /
@@ -1852,7 +1905,7 @@ impl ServeBlockCache {
         let now_ms = self.now_ms();
         self.starts
             .iter()
-            .filter(|(_, st)| self.is_start_leased_at(st, now_ms, lease_ms))
+            .filter(|(&sid, st)| self.is_start_leased_at(sid, st, now_ms, lease_ms))
             .map(|(&sid, _)| sid)
             .collect()
     }
@@ -1869,6 +1922,10 @@ impl ServeBlockCache {
         }
         if self.card_lease.is_zero() || state.owner == 0 {
             return;
+        }
+        if self.starts.contains_key(&sid) {
+            state.bound_start_id = Some(sid);
+            self.hold_start(state, sid);
         }
         let refresh = self.starts.get(&sid).is_some_and(|st| {
             st.last_owner == state.owner
@@ -3079,6 +3136,8 @@ impl ServeBlockCache {
         state.save_owner_turn = 0;
         state.prompt_saved_pos = 0;
         state.prompt_saved_id = None;
+        state.bound_start_id = None;
+        self.drop_lease_holds(state);
         state.reply_saved_pos = 0;
         state.reply_saved_id = None;
         state.tail_toks.clear();
@@ -3733,6 +3792,8 @@ impl ServeBlockCache {
         state.save_owner_turn = 0;
         state.prompt_saved_pos = 0;
         state.prompt_saved_id = None;
+        state.bound_start_id = None;
+        self.drop_lease_holds(state);
         state.reply_saved_pos = 0;
         state.reply_saved_id = None;
         state.tail_toks.clear();
@@ -4777,7 +4838,9 @@ impl ServeBlockCache {
                     && self
                         .starts
                         .get(&tip)
-                        .is_some_and(|st| st.last_owner == state.owner || !self.is_start_leased_at(st, now_ms, lease_ms));
+                        .is_some_and(|st| {
+                            st.last_owner == state.owner || !self.is_start_leased_at(tip, st, now_ms, lease_ms)
+                        });
                 // Approximate starts are never spilled or stitch donors, so they never need their tokens.
                 let keep_toks = (self.spill_store.is_some() || self.kv_stitch) && !state.approx_path;
                 let mut check_host_budget = false;
@@ -4847,6 +4910,7 @@ impl ServeBlockCache {
                 if (reasons & PROMPT) != 0 && end >= state.prompt_saved_pos && self.starts.contains_key(&tip) {
                     state.prompt_saved_pos = end;
                     state.prompt_saved_id = Some(tip);
+                    self.hold_start(state, tip);
                 }
                 if check_host_budget {
                     self.enforce_retained_host_budget(pools, Some(tip));
@@ -5940,12 +6004,12 @@ impl ServeBlockCache {
         committed_toks: Option<&[u32]>,
         cancelled: bool,
     ) {
-        let _ = cancelled;
         if let Some(lane_idx) = state.bound_lane.take() {
             self.cancel_ikv_stage(pools, lane_idx);
         }
         self.retain_turn_end_start(pools, tbl, state);
         state.turn_ckpt = None;
+        self.settle_lease_at_release(state, cancelled);
         tbl.clear_entries(pools).expect("clear lane block table");
         let sealed_snapshot = std::mem::take(&mut state.sealed);
         let tip = sealed_snapshot.last().copied();
@@ -6033,6 +6097,7 @@ impl ServeBlockCache {
         state.save_owner_turn = 0;
         state.prompt_saved_pos = 0;
         state.prompt_saved_id = None;
+        state.bound_start_id = None;
         state.reply_saved_pos = 0;
         state.reply_saved_id = None;
         state.tail_toks.clear();
@@ -10324,7 +10389,13 @@ mod tests {
     }
 
     /// Save one anonymous (owner 0, never leased) start of `len` tokens and release its lane.
-    fn lease_save_anon(cache: &mut ServeBlockCache, pools: &mut BlockPools, base: u32, len: usize, tag: u8) -> Vec<u32> {
+    fn lease_save_anon(
+        cache: &mut ServeBlockCache,
+        pools: &mut BlockPools,
+        base: u32,
+        len: usize,
+        tag: u8,
+    ) -> Vec<u32> {
         let toks: Vec<u32> = (0..len as u32).map(|i| base + i).collect();
         let mut tbl = BlockTable::new(8).unwrap();
         let mut st = LaneBlockState { namespace: LEASE_NS, owner: 0, ..Default::default() };
@@ -10410,6 +10481,7 @@ mod tests {
         assert_eq!(lease_resident(&cache, &pools, &pa), 64, "the in-flight card's PROMPT start is held");
 
         cache.release_lane(&mut pools, &mut tbl_a, &mut sta);
+        assert!(cache.held_starts.is_empty() && sta.lease_holds.is_empty(), "release drops every hold");
         cache.shutdown(&mut pools);
         assert_zero_pool_leaks(&pools);
     }
