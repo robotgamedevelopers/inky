@@ -6096,7 +6096,7 @@ fn context_full_message(prompt: usize, max: usize, ctx: usize) -> String {
 /// 32,000 whatever the prompt, so refusing every overrun would end long cards
 /// 20K early). When the floor does not fit, the error is Anthropic's own
 /// over-long text, word for word, so the client's reactive compaction
-/// recognizes it and reads the gap off it.
+/// recognizes it, and its two numbers are the request's real size and limit.
 /// Maximum requested token budget accepted on `/v1/chat/completions` before clamping to the lane
 /// context. Real OpenAI coding-agent harnesses (such as `opencode` 1.x when a custom model omits
 /// a limit) send default budgets like `128000`; clamping positive budgets up to 1M matches
@@ -6130,8 +6130,8 @@ fn messages_reply_floor(max: usize) -> usize {
 }
 
 /// The longest prompt `/v1/messages` serves for a request asking `max` tokens: the lane less the reply floor
-/// and the scheduler's two reserved tokens. The `M` of `prompt is too long: N tokens > M maximum`, so the gap
-/// Claude Code reads off the error (`N - M`) is what it has to drop to be served.
+/// and the scheduler's two reserved tokens. The `M` of `prompt is too long: N tokens > M maximum`, so `N - M`
+/// is what a client has to drop to be served.
 fn messages_prompt_limit(max: usize, ctx: usize) -> usize {
     ctx.saturating_sub(messages_reply_floor(max).saturating_add(2))
 }
