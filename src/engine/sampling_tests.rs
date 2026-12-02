@@ -1,8 +1,24 @@
 use super::{ArgmaxArgs, DSparkRejectArgs, DSparkSpanDesc, SampArgs};
 use crate::metal::{Enc, Gpu};
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCreateSystemDefaultDevice,
+    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCreateSystemDefaultDevice, MTLDevice,
 };
+
+/// Real compute devices only. A missing device skips the shader tests. GitHub-hosted
+/// `macos-latest` returns an Apple Paravirtual device whose compute shaders no-op and
+/// leave zero-initialized buffers, which would look like token 0.
+fn metal_device_runs_compute() -> bool {
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        eprintln!("Metal shader regression skipped: no Metal device");
+        return false;
+    };
+    let name = dev.name().to_string();
+    if name.contains("Paravirtual") {
+        eprintln!("Metal shader regression skipped: {name} does not run compute shaders");
+        return false;
+    }
+    true
+}
 
 // Three partitions exercise both stages of the reduction, including a partial final group.
 const WIDTH: usize = 2049;
@@ -79,8 +95,7 @@ fn sample_rows_never(gpu: &Gpu, rows: &[[f32; WIDTH]; 2], temps: [f32; 2], bans:
 
 #[test]
 fn metal_sampling_validates_each_row_and_preserves_greedy_order() {
-    if MTLCreateSystemDefaultDevice().is_none() {
-        eprintln!("Metal sampling regression skipped: no Metal device");
+    if !metal_device_runs_compute() {
         return;
     }
     // Compile the production sampling region alone so this test also runs on GPUs without tensor ops.
@@ -149,8 +164,7 @@ fn sampling_region_src() -> String {
 /// and while `ban_tok` masks another token.
 #[test]
 fn metal_gumbel_never_draws_the_never_token() {
-    if MTLCreateSystemDefaultDevice().is_none() {
-        eprintln!("Metal sampling regression skipped: no Metal device");
+    if !metal_device_runs_compute() {
         return;
     }
     let gpu = Gpu::new(&sampling_region_src(), &["k_gumbel", "k_argmax1", "k_argmax2"]);
@@ -207,8 +221,7 @@ fn argmax_row(gpu: &Gpu, row: &[f32; WIDTH], never: u32) -> u32 {
 /// `never_tok`, wherever it sits in the row and whichever partition holds the runner-up.
 #[test]
 fn metal_argmax_never_returns_the_never_token() {
-    if MTLCreateSystemDefaultDevice().is_none() {
-        eprintln!("Metal sampling regression skipped: no Metal device");
+    if !metal_device_runs_compute() {
         return;
     }
     let gpu = Gpu::new(&sampling_region_src(), &["k_argmax1", "k_argmax2"]);
@@ -218,6 +231,30 @@ fn metal_argmax_never_returns_the_never_token() {
         row[runner_up] = 24.0;
         assert_eq!(argmax_row(&gpu, &row, u32::MAX), never, "control: unmasked argmax");
         assert_eq!(argmax_row(&gpu, &row, never), runner_up as u32, "never {never}");
+    }
+}
+
+/// Unchecked greedy argmax (session prefill and decode, `checked == 0`) must not invent token 0 when
+/// every unbanned logit is non-finite. The kernel writes `-1`, which the host reads as `u32::MAX`.
+#[test]
+fn metal_argmax_empty_row_does_not_emit_token_zero() {
+    if !metal_device_runs_compute() {
+        return;
+    }
+    let gpu = Gpu::new(&sampling_region_src(), &["k_argmax1", "k_argmax2"]);
+    let absent = u32::MAX;
+    let mut finite = [-20.0f32; WIDTH];
+    finite[0] = 9.0;
+    finite[5] = 1.0;
+    assert_eq!(argmax_row(&gpu, &finite, 5), 0, "finite token 0");
+    for never in [0u32, 5, 1999] {
+        let mut only_never = [f32::NEG_INFINITY; WIDTH];
+        only_never[never as usize] = 25.0;
+        assert_eq!(argmax_row(&gpu, &only_never, never), absent, "only never {never}");
+        let all_inf = [f32::NEG_INFINITY; WIDTH];
+        assert_eq!(argmax_row(&gpu, &all_inf, never), absent, "all -inf, never {never}");
+        let all_nan = [f32::NAN; WIDTH];
+        assert_eq!(argmax_row(&gpu, &all_nan, never), absent, "all NaN, never {never}");
     }
 }
 
@@ -292,8 +329,7 @@ fn dspark_reject(
 /// argmax at a draft position, or the target argmax at the bonus position.
 #[test]
 fn metal_dspark_reject_never_emits_the_never_token() {
-    if MTLCreateSystemDefaultDevice().is_none() {
-        eprintln!("Metal DSpark regression skipped: no Metal device");
+    if !metal_device_runs_compute() {
         return;
     }
     let all = include_str!("../kernels.metal");
@@ -399,8 +435,7 @@ fn topk_rows(gpu: &Gpu, rows: &[Vec<f32>]) -> Vec<(bool, Vec<(f32, u32)>)> {
 /// the full-row CPU sampler's for the same seeds.
 #[test]
 fn metal_topk_candidates_match_cpu_reference() {
-    if MTLCreateSystemDefaultDevice().is_none() {
-        eprintln!("Metal top-k regression skipped: no Metal device");
+    if !metal_device_runs_compute() {
         return;
     }
     let all = include_str!("../kernels.metal");

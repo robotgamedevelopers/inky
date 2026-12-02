@@ -344,6 +344,24 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         ("src/serve/step_trace.rs", "dump", ".github/workflows/nightly.yml", "serve::scheduler_trace::dump"),
         (
+            "src/main.rs",
+            "cli_engine_masks_endoftext",
+            "tests/nightly.sh",
+            "cli_tests::cli_engine_masks_endoftext",
+        ),
+        (
+            "src/main.rs",
+            "self_test_gates_mask_endoftext",
+            "tests/nightly.sh",
+            "cli_tests::self_test_gates_mask_endoftext",
+        ),
+        (
+            "src/session.rs",
+            "greedy_session_argmax_never_emits_the_never_token",
+            "tests/nightly.sh",
+            "session::tests::greedy_session_argmax_never_emits_the_never_token",
+        ),
+        (
             "src/session.rs",
             "cli_session_kv_disk_recovers_across_tier_entry_and_active_tier_rollback",
             "tests/nightly.sh",

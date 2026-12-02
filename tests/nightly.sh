@@ -46,7 +46,7 @@ INK_LANES=24 INK_PF=1152 INK_DECODE=8 INK_FULL_SPAN=4096 \
 bi_out=$(INK_BLOCKEDINV_SABOTAGE=1 $B blockedinv --exact --ref ref/long.tokens -c 1024 2>&1) && bi_rc=0 || bi_rc=$?
 if [ "$bi_rc" = 1 ] && print -r -- "$bi_out" | grep -q 'BLOCKED NOT INVARIANT'; then echo "blockedinv sabotage: detected, as required"; else print -r -- "$bi_out"; echo "FAIL: nightly blockedinv sabotage not detected (exit $bi_rc)"; fail=1; fi
 # Expert-grouped decode MoE A/B parity gate across 1..64 lanes (`0` bit difference vs `INK_NO_GRP_MOE=1`).
-INK_DB_AB=1 INK_PF=256 INK_DECODE=4 INK_LANES=1,8,16,32,64 "$B" dbatch --exact --ref ref/long.tokens -c 4096 2>&1 | tee /dev/stderr | grep -q '^dbatch exact: grouped MoE decode matches INK_NO_GRP_MOE=1 bit for bit$' || { echo "FAIL: dbatch grouped MoE A/B parity"; fail=1; }
+INK_DB_AB=1 INK_PF=256 INK_DECODE=4 INK_LANES=1,8,16,24,32,64 "$B" dbatch --exact --ref ref/long.tokens -c 4096 2>&1 | tee /dev/stderr | grep -q '^dbatch exact: grouped MoE decode matches INK_NO_GRP_MOE=1 bit for bit$' || { echo "FAIL: dbatch grouped MoE A/B parity"; fail=1; }
 # Layer 2 step-time and GPU-memory envelope gate at 2K, 20K, and 42K context (1..=64 fitting lanes) + sabotage negative control.
 "$B" perfgate --ref ref/long.tokens -c 43136 2>&1 | tee /dev/stderr | grep -q '^perfgate ok:' || { echo "FAIL: perfgate 2K/20K/42K"; fail=1; }
 pg_out=$(INK_PERFGATE_SABOTAGE=1 INK_CTXS=2048 INK_LANES=1,8 INK_STEPS=2 "$B" perfgate --ref ref/long.tokens -c 4096 2>&1) && pg_rc=0 || pg_rc=$?
@@ -77,6 +77,9 @@ for m5_test in \
     engine::tests::sub4bit_quant_real_model_lmhead_logits_cosine_and_top1_on_m5 \
     serve::block_cache::tests::spill_model::kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate \
     serve::tests::kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5 \
+    cli_tests::cli_engine_masks_endoftext \
+    cli_tests::self_test_gates_mask_endoftext \
+    session::tests::greedy_session_argmax_never_emits_the_never_token \
     session::tests::cli_session_kv_disk_recovers_across_tier_entry_and_active_tier_rollback \
     session::tests::cli_session_recovers_from_injected_prefill_and_decode_failures; do
     if m5_out=$(cargo test --locked --release --bin inky "$m5_test" -- --ignored --exact --nocapture 2>&1); then

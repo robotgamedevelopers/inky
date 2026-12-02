@@ -1506,7 +1506,7 @@ kernel void k_argmax1(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[
                       uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float bv[32]; threadgroup int bi[32];
-    float best = -INFINITY; int idx = 0;
+    float best = -INFINITY; int idx = 0x7fffffff;
     for (uint i = tg * 1024 + tid; i < a.n; i += ntg * 1024) { const float v = A[a.logits_off + i]; if (v > best && i != a.never_tok) { best = v; idx = i; } }
     const float m = simd_max(best);
     int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
@@ -1530,9 +1530,11 @@ kernel void k_argmax2(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[
     const float m = simd_max(best);
     int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
     if (lane == 0) {
-        // Checked Gumbel rows reserve +infinity for invalid logits and -infinity for masked tokens.
-        const bool invalid = a.checked && (as_type<uint>(m) & 0x7f800000u) == 0x7f800000u;
-        toks[a.out_index] = invalid ? -1 : (uint(c) < a.n ? c : 0);
+        // Fail closed for checked Gumbel and for unchecked greedy session argmax.
+        // An empty partial keeps idx at 0x7fffffff. Writing 0 there commits a real token id.
+        // `checked` stays in ArgmaxArgs so both callers share one struct.
+        const bool non_finite = (as_type<uint>(m) & 0x7f800000u) == 0x7f800000u;
+        toks[a.out_index] = (non_finite || uint(c) >= a.n) ? -1 : c;
     }
 }
 
