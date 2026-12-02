@@ -234,6 +234,9 @@ struct Job {
     top_p: f32,
     seed: u64,
     thinking_budget: usize,
+    /// The client turned thinking off for this turn: `<|content_thinking|>` is banned from the first token,
+    /// whatever `thinking_budget` says.
+    no_thinking: bool,
     /// Answer tokens kept free after a forced thinking close (`think_cap`).
     answer_room: usize,
     /// Forced thinking close sequence; empty means `[<|end_message|>, <|message_model|>]`.
@@ -282,6 +285,7 @@ impl Job {
             top_p,
             seed,
             thinking_budget,
+            no_thinking: false,
             answer_room: think_cap::DEFAULT_ANSWER_ROOM,
             think_close: Arc::from([]),
             loopcd_omega,
@@ -319,6 +323,21 @@ impl Job {
     fn with_tool_catalog(mut self, tool_catalog: Option<Arc<crate::json_grammar::ToolCatalog>>) -> Self {
         self.tool_catalog = tool_catalog;
         self
+    }
+
+    /// Thinking off for this turn (Anthropic `thinking: {type: disabled}`): see `ThinkBudget::no_thinking`.
+    fn with_no_thinking(mut self, no_thinking: bool) -> Self {
+        self.no_thinking = no_thinking;
+        self
+    }
+
+    /// The thinking state this request's turn starts with.
+    fn think_budget(&self) -> ThinkBudget {
+        if self.no_thinking {
+            ThinkBudget::no_thinking(self.think_close.clone())
+        } else {
+            ThinkBudget::with_policy(self.thinking_budget, self.max, self.answer_room, self.think_close.clone())
+        }
     }
 }
 
@@ -472,11 +491,14 @@ impl ThinkBudget {
         match think_cap::effective_budget(requested, max_gen, answer_room, close_len) {
             think_cap::Budget::Unlimited => Self { close, ..Self::default() },
             think_cap::Budget::Cap { tokens, clamped } => Self { budget: tokens, clamped, close, ..Self::default() },
-            // `<|content_thinking|>` is banned before the first token, so the turn never opens thinking.
-            think_cap::Budget::NoThinking => {
-                Self { budget: 1, banned: true, close, ..Self::default() }
-            }
+            think_cap::Budget::NoThinking => Self::no_thinking(close),
         }
+    }
+    /// A turn that never thinks: `<|content_thinking|>` is banned before the first token, so the reply goes
+    /// straight to its answer or tool call. For a turn too small to think in, and for one whose client turned
+    /// thinking off.
+    fn no_thinking(close: Arc<[u32]>) -> Self {
+        Self { budget: 1, banned: true, close, ..Self::default() }
     }
     fn ban_token(&self, sp: &Specials) -> Option<u32> {
         self.banned.then_some(sp.c_think)
@@ -2560,7 +2582,7 @@ fn scheduler(
                 // once per request, not per round and not per emitted token
                 let draft_sampler =
                     Sampler::draft(j.temp, j.top_k, j.top_p, draft_sc, j.seed).with_never(sp.endoftext);
-                let think = ThinkBudget::with_policy(j.thinking_budget, j.max, j.answer_room, j.think_close.clone());
+                let think = j.think_budget();
                 let tool_grammar =
                     j.tool_catalog.as_ref().map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()));
                 // Approximate reuse and owner prior-turn divergence tracking need the committed token sequence.
@@ -7153,14 +7175,22 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
     if let Err(e) = anthropic_effort(req) {
         return bad(e);
     }
-    let thinking_budget = match req.get("thinking").and_then(|t| t.as_object()) {
-        Some(obj) if obj.get("type").and_then(|v| v.as_str()) == Some("enabled") => obj
-            .get("budget_tokens")
-            .and_then(|v| v.as_u64())
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(cx.thinking_budget),
-        // Thinking off: no budget, so no answer-room clamp and no cap bookkeeping on a turn that does not think.
-        Some(obj) if obj.get("type").and_then(|v| v.as_str()) == Some("disabled") => 0,
+    // `adaptive` (what Claude Code sends) and no `thinking` at all take the server's budget; `enabled` takes its own
+    // `budget_tokens`. `disabled`, or a budget of 0, is no thinking at all: the turn never opens
+    // `<|content_thinking|>`. A budget of 0 alone means "uncapped" to the scheduler, which let a turn the client
+    // asked not to think spend its whole `max_tokens` on thinking this route never shows, and end at length with
+    // no content.
+    let thinking = req.get("thinking").and_then(Value::as_object);
+    let thinking_type = thinking.and_then(|obj| obj.get("type")).and_then(Value::as_str);
+    let budget_tokens = thinking
+        .and_then(|obj| obj.get("budget_tokens"))
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+    let no_thinking = thinking_type == Some("disabled") || (thinking_type == Some("enabled") && budget_tokens == Some(0));
+    let thinking_budget = match thinking_type {
+        Some("enabled") => budget_tokens.unwrap_or(cx.thinking_budget),
+        // No budget to keep answer room for or to count against: the turn does not think.
+        Some("disabled") => 0,
         _ => cx.thinking_budget,
     };
     let loopcd_omega = match req.get("loopcd_omega") {
@@ -7253,6 +7283,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
     )
     .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
     .with_think_cap(&cx.think_cap)
+    .with_no_thinking(no_thinking)
     .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, request_has_tools(req));
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
@@ -11013,39 +11044,58 @@ mod tests {
         assert_eq!(live.think_cap_tool_calls.load(Ordering::Relaxed), 0);
 
         // Verify both /v1/chat/completions and /v1/messages propagate thinking_budget onto Job; a server
-        // default budget does not apply to a /v1/messages turn with thinking disabled.
+        // default budget does not apply to a /v1/messages turn with thinking disabled, which does not think at all.
         let (mut cx, mut jrx) = admission_test_ctx(4);
         cx.thinking_budget = 512;
         let cx = Arc::new(cx);
-        for (is_msg, req, want_budget, want_top_k) in [
+        for (is_msg, req, want_budget, want_no_thinking, want_top_k) in [
             (
                 false,
                 json!({"max_tokens": 8, "thinking_budget": 128, "top_k": 0, "top_p": 1.0, "messages": [{"role": "user", "content": "hi"}]}),
                 128usize,
+                false,
                 0usize,
             ),
             (
                 true,
                 json!({"max_tokens": 8, "thinking": {"type": "enabled", "budget_tokens": 1024}, "top_k": 0, "top_p": 1.0, "messages": [{"role": "user", "content": "hi"}]}),
                 1024usize,
+                false,
                 0usize,
             ),
             (
                 true,
                 json!({"max_tokens": 8, "thinking": {"type": "disabled"}, "top_k": 0, "top_p": 1.0, "messages": [{"role": "user", "content": "hi"}]}),
                 0usize,
+                true,
+                0usize,
+            ),
+            (
+                true,
+                json!({"max_tokens": 8, "thinking": {"type": "enabled", "budget_tokens": 0}, "top_k": 0, "top_p": 1.0, "messages": [{"role": "user", "content": "hi"}]}),
+                0usize,
+                true,
+                0usize,
+            ),
+            (
+                true,
+                json!({"max_tokens": 8, "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}, "top_k": 0, "top_p": 1.0, "messages": [{"role": "user", "content": "hi"}]}),
+                512usize,
+                false,
                 0usize,
             ),
             (
                 true,
                 json!({"max_tokens": 8, "top_k": 0, "top_p": 1.0, "messages": [{"role": "user", "content": "hi"}]}),
                 512usize,
+                false,
                 0usize,
             ),
         ] {
             let scheduler = std::thread::spawn(move || {
                 let job = jrx.recv().expect("messages request must reach scheduler");
                 assert_eq!(job.thinking_budget, want_budget);
+                assert_eq!(job.no_thinking, want_no_thinking);
                 assert_eq!(job.top_k, want_top_k);
                 job.out
                     .send(Ev::Done {
@@ -11113,6 +11163,65 @@ mod tests {
             ],
             "scheduler sampling + ThinkBudget must cap thinking at 2 tokens, open the next model message and ban c_think re-entry"
         );
+    }
+
+    /// `thinking: {type: "disabled"}` on `/v1/messages` is no thinking, not uncapped thinking. From the request
+    /// to the scheduler's own sampling step: a model that scores `<|content_thinking|>` above every other header
+    /// still goes straight to its answer when the client turned thinking off, and thinks when it did not.
+    /// Before the fix `disabled` set the budget to 0, which the scheduler reads as "no cap": the turn thought.
+    #[test]
+    fn messages_thinking_disabled_never_opens_thinking() {
+        let (mut cx, mut jrx) = admission_test_ctx(4);
+        cx.thinking_budget = 16_384;
+        let cx = Arc::new(cx);
+        let sp = cx.sp;
+        let a = cx.tk.encode("a", false)[0];
+        let vocab = [sp.msg_model, sp.c_think, sp.c_text, sp.end, a].into_iter().max().unwrap() as usize + 1;
+        for (thinking, thinks) in [
+            (json!({"type": "disabled"}), false),
+            (json!({"type": "enabled", "budget_tokens": 0}), false),
+            (json!({"type": "adaptive"}), true),
+            (json!({"type": "enabled", "budget_tokens": 2048}), true),
+        ] {
+            let req = json!({"model": "inkling-2-mini", "max_tokens": 20, "thinking": thinking,
+                "messages": [{"role": "user", "content": "hi"}]});
+            let scheduler = std::thread::spawn(move || {
+                let job = jrx.recv().expect("the request reaches the scheduler");
+                // The scheduler's own start-of-turn state and sampling call (`ThinkBudget` + the sampler's ban).
+                let mut think = job.think_budget();
+                let mut sampler = Sampler::new(0.0, 64, 0.95, 30.0, 42);
+                let mut emitted = Vec::new();
+                for step in 0..4usize {
+                    let mut logits = vec![-20.0f32; vocab];
+                    match step {
+                        0 => logits[sp.msg_model as usize] = 15.0,
+                        1 => {
+                            logits[sp.c_think as usize] = 25.0;
+                            logits[sp.c_text as usize] = 12.0;
+                        }
+                        _ => logits[a as usize] = 15.0,
+                    }
+                    let raw = sampler.sample_next_with_ban_and_softcap(&logits, think.ban_token(&sp), 30.0).unwrap();
+                    emitted.push(think.observe(raw, &sp));
+                }
+                let used = think.used;
+                job.out
+                    .send(Ev::Done { prompt: job.toks.len(), cached: 0, gen: 0, reason: "stop", timing: Default::default() })
+                    .unwrap();
+                (jrx, emitted, used)
+            });
+            let mut out = Vec::new();
+            messages(&cx, &req, &mut out).unwrap();
+            let (rx, emitted, used) = scheduler.join().unwrap();
+            jrx = rx;
+            if thinks {
+                assert_eq!(emitted, vec![sp.msg_model, sp.c_think, a, a], "{}", req["thinking"]);
+                assert_eq!(used, 2, "{}", req["thinking"]);
+            } else {
+                assert_eq!(emitted, vec![sp.msg_model, sp.c_text, a, a], "thinking off must go straight to the answer: {}", req["thinking"]);
+                assert_eq!(used, 0, "{}", req["thinking"]);
+            }
+        }
     }
 
     #[test]
