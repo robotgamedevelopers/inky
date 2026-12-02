@@ -18135,4 +18135,100 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn multi_span_stitch_admit_reuse_bind_hits_prompt_and_reply_end_instead_of_miss_prior_unsealed() {
+        let ns = 9u64;
+        let mut pools = crate::blocks::BlockPools::with_capacities(640, 256, 1).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_kv_stitch(true);
+        cache.set_approx_retain(true);
+
+        let prefill_range = |cache: &mut ServeBlockCache,
+                             pools: &mut crate::blocks::BlockPools,
+                             tbl: &mut crate::blocks::BlockTable,
+                             st: &mut LaneBlockState,
+                             toks: &[u32],
+                             from: usize,
+                             to: usize| {
+            let mut p = from;
+            while p < to {
+                let next = effective_pf_target(p, to).min(p + 512);
+                cache.ensure_span_blocks(pools, tbl, p, next - p).unwrap();
+                cache.finish_prefill_span(pools, tbl, st, toks, p, next - p, || vec![0x33; 32]);
+                p = next;
+            }
+        };
+
+        let donor_a: Vec<u32> = (0..3200u32).map(|i| 100_000 + i).collect();
+        let donor_b: Vec<u32> = (0..3200u32).map(|i| 200_000 + i).collect();
+        for (lead_base, donor, tail_base) in [(10_000u32, &donor_a, 40_000u32), (20_000u32, &donor_b, 50_000u32)] {
+            let mut seed: Vec<u32> = (0..128u32).map(|i| lead_base + i).collect();
+            seed.extend_from_slice(donor);
+            seed.extend((0..129u32).map(|i| tail_base + i));
+            let mut tbl_s = crate::blocks::BlockTable::new(96).unwrap();
+            let mut st_s = LaneBlockState { namespace: ns, owner: 0, prompt_len: seed.len(), ..Default::default() };
+            prefill_range(&mut cache, &mut pools, &mut tbl_s, &mut st_s, &seed, 0, seed.len());
+            cache.release_lane(&mut pools, &mut tbl_s, &mut st_s);
+        }
+
+        for (card_name, prefix_base, reply_len, expected_at, expected_reason) in [
+            ("card-prompt", 300_000u32, 20usize, 6912usize, "hit_prompt_end"),
+            ("card-reply", 310_000u32, 100usize, 7040usize, "hit_reply_end"),
+        ] {
+            let owner = block_cache::approx_twin("serve-multi-stitch", ns, Some(card_name));
+            let mut prompt1: Vec<u32> = (0..256u32).map(|i| prefix_base + i).collect();
+            prompt1.extend_from_slice(&donor_a);
+            prompt1.extend((0..147u32).map(|i| 400_000 + i));
+            prompt1.extend_from_slice(&donor_b);
+            prompt1.extend((0..145u32).map(|i| 500_000 + i)); // 6,948 tokens
+
+            let mut tbl1 = crate::blocks::BlockTable::new(160).unwrap();
+            let mut st1 = LaneBlockState { owner, ..Default::default() };
+            let b1 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &prompt1);
+            assert_eq!(b1.start, 0);
+            let plans = cache.plan_stitches(&pools, ns, &prompt1, b1.start);
+            assert_eq!(plans.len(), 2);
+
+            prefill_range(&mut cache, &mut pools, &mut tbl1, &mut st1, &prompt1, 0, plans[0].stitch_start);
+            let _ = cache.apply_stitch_plan(&mut pools, &mut tbl1, &mut st1, &prompt1, &plans[0]);
+            prefill_range(
+                &mut cache,
+                &mut pools,
+                &mut tbl1,
+                &mut st1,
+                &prompt1,
+                plans[0].heal_start,
+                plans[1].stitch_start,
+            );
+            let _ = cache.apply_stitch_plan(&mut pools, &mut tbl1, &mut st1, &prompt1, &plans[1]);
+            prefill_range(&mut cache, &mut pools, &mut tbl1, &mut st1, &prompt1, plans[1].heal_start, prompt1.len());
+
+            let mut hist1 = prompt1.clone();
+            for step in 0..reply_len {
+                let pos = prompt1.len() + step;
+                hist1.push(800_000 + step as u32);
+                cache.ensure_span_blocks(&mut pools, &mut tbl1, pos, 1).unwrap();
+                cache.finish_decode_span(&mut pools, &mut tbl1, &mut st1, pos);
+                cache.seal_decode_block(&mut pools, &tbl1, &mut st1, &hist1, pos, || vec![0x34; 32]);
+            }
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&hist1), false);
+
+            let mut turn2 = hist1;
+            turn2.extend(900_000u32..900_080);
+            let mut tbl2 = crate::blocks::BlockTable::new(160).unwrap();
+            let mut st2 = LaneBlockState { owner, ..Default::default() };
+            let b2 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, ns, &turn2);
+            assert_eq!(b2.start, expected_at, "{card_name} must bind saved approx start");
+            assert_eq!(b2.reuse.restore_at, expected_at);
+            assert_eq!(b2.reuse.source, "approx");
+            assert!(b2.reuse.owner_bound);
+            assert_eq!(b2.reuse.miss_reason, expected_reason);
+            assert_eq!(b2.reuse.first_divergent_pos, None);
+            assert!(st2.stitched_approx, "approx-resumed Turn 2 must not re-stitch");
+            cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+        }
+
+        cache.shutdown(&mut pools);
+    }
 }
