@@ -1073,6 +1073,14 @@ mod cli_tests {
         // `--raw` is the caller's own template, so its control tokens are parsed
         let raw = cli(&["run", "--raw", "-p", "<|message_user|><|content_text|>hi<|end_message|>"]);
         assert_eq!(controls(&prompt_tokens(&tk, &raw)).len(), 3);
+
+        // `debug` encodes an untemplated span and parses control tokens only under `--raw`
+        let dbg_plain = cli(&["debug", "-p", EVIL]);
+        let dbg_got = debug_tokens(&tk, &dbg_plain);
+        assert!(controls(&dbg_got).is_empty(), "debug without --raw keeps control-token spellings as text");
+        assert_eq!(text(&dbg_got), EVIL);
+        let dbg_raw = cli(&["debug", "--raw", "-p", "<|message_user|><|content_text|>hi<|end_message|>"]);
+        assert_eq!(controls(&debug_tokens(&tk, &dbg_raw)).len(), 3);
     }
 
     #[test]
@@ -2641,6 +2649,11 @@ fn prompt_tokens(tk: &Tokenizer, o: &Opts) -> Vec<u32> {
     } else {
         first_turn_tokens(tk, o, &o.prompt)
     }
+}
+
+/// `debug` runs an untemplated span directly; control tokens are parsed only under `--raw`.
+fn debug_tokens(tk: &Tokenizer, o: &Opts) -> Vec<u32> {
+    tk.encode(&o.prompt, o.raw)
 }
 
 fn softcap(x: f32, c: f32) -> f32 {
@@ -8554,7 +8567,7 @@ fn debug(o: &Opts) {
     eng.reserve(o.ctx, false);
     eng.ensure_batch(eng.chunk); // dev tool: everything pre-allocated
     let tk = Tokenizer::load(&eng.g);
-    let toks = tk.encode(&o.prompt, true);
+    let toks = debug_tokens(&tk, o);
     check_prompt_fits_ctx(toks.len(), eng.max_ctx).unwrap_or_else(|e| cli_error(e));
     eng.reset();
     eng.set_tokens(0, &toks);
