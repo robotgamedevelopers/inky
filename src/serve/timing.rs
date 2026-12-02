@@ -40,6 +40,41 @@ pub(super) struct ReuseSnapshot {
     pub(super) restore_ms: u64,
     /// Whether the request named its conversation (`X-Inky-Card-Id`), the only way it can own approximate work.
     pub(super) owner_bound: bool,
+    /// Structured enum tag classifying hit vs miss cause (never prompt text).
+    pub(super) miss_reason: &'static str,
+    /// Exact first token index where `toks` diverged from this owner's still-live prior turn, or `None` when
+    /// no divergence occurred or prior-turn comparison is unavailable (evicted/missing).
+    pub(super) first_divergent_pos: Option<usize>,
+}
+
+impl ReuseSnapshot {
+    pub(super) fn to_json(self) -> serde_json::Value {
+        let source = if self.restore_at == 0 {
+            "none"
+        } else if self.source == "approx" && !self.owner_bound {
+            "exact"
+        } else {
+            self.source
+        };
+        let miss_reason = if self.miss_reason.is_empty() {
+            if self.restore_at == 0 { "miss_no_prior_turn" } else { "hit_shared_prefix" }
+        } else {
+            self.miss_reason
+        };
+        let mut obj = serde_json::json!({
+            "source": source,
+            "common_prefix": self.common_prefix,
+            "restore_at": self.restore_at,
+            "prefilled_rows": self.prefilled_rows,
+            "restore_ms": self.restore_ms,
+            "owner_bound": self.owner_bound,
+            "miss_reason": miss_reason,
+        });
+        if let Some(pos) = self.first_divergent_pos {
+            obj["first_divergent_pos"] = serde_json::json!(pos);
+        }
+        obj
+    }
 }
 
 /// Completed per-request phase timing carried to request handlers, logs, and the traffic recorder.

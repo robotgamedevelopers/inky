@@ -241,6 +241,259 @@ pub struct CacheStats {
     pub approx_start_matches: u64,
     /// Tokens those approximate starts covered (kept apart from the exact `cached_tokens_total`).
     pub approx_cached_tokens_total: u64,
+    pub evictions_pool_pressure: u64,
+    pub evictions_host_budget: u64,
+    pub evictions_approx_scope_cap: u64,
+    pub evictions_stale_invalid: u64,
+    pub evictions_shutdown: u64,
+    pub restores_failed: u64,
+    pub spill_reads_hit: u64,
+    pub spill_reads_miss: u64,
+    pub spill_bytes_read: u64,
+    pub spill_read_us_total: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvictCause {
+    PoolPressure,
+    HostBudget,
+    ApproxScopeCap,
+    StaleInvalid,
+    Shutdown,
+}
+
+pub const MAX_OWNER_PRIOR_ENTRIES: usize = 8_192;
+
+#[derive(Clone, Debug)]
+struct OwnerPriorTurn {
+    seq: u64,
+    prompt_saved_pos: usize,
+    prompt_len: usize,
+    reply_saved_pos: usize,
+    total_len: usize,
+    prompt_tip_id: Option<SealedId>,
+    reply_tip_id: Option<SealedId>,
+    tip_id: Option<SealedId>,
+    spilled_tip_id: Option<SealedId>,
+    spilled_prompt_tip_id: Option<SealedId>,
+    tail_toks: Vec<u32>,
+    truncated_tail: bool,
+    evicted: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObservedPrior {
+    pub has_prior: bool,
+    pub prompt_saved_pos: usize,
+    pub prompt_len: usize,
+    pub reply_saved_pos: usize,
+    pub total_len: usize,
+    pub prompt_tip_id: Option<SealedId>,
+    pub reply_tip_id: Option<SealedId>,
+    pub proven_common_len: usize,
+    pub evicted: bool,
+    pub any_saved_start_missing: bool,
+    pub first_divergent_pos: Option<usize>,
+}
+
+/// Numbers-only point-in-time occupancy and cumulative eviction/spill/restore telemetry.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheMemorySnapshot {
+    pub window_slots_used: usize,
+    pub window_slots_capacity: usize,
+    pub window_slots_bytes_used: u64,
+    pub window_slots_bytes_capacity: u64,
+    pub full_slots_used: usize,
+    pub full_slots_capacity: usize,
+    pub full_slots_bytes_used: u64,
+    pub full_slots_bytes_capacity: u64,
+    pub retained_host_bytes: u64,
+    pub retained_host_budget_bytes: u64,
+    pub retained_starts: usize,
+    pub approx_retained_starts: usize,
+    pub spilled_starts: usize,
+    pub evictions_pool_pressure: u64,
+    pub evictions_host_budget: u64,
+    pub evictions_approx_scope_cap: u64,
+    pub evictions_stale_invalid: u64,
+    pub evictions_shutdown: u64,
+    pub starts_spilled: u64,
+    pub spill_writes_committed: u64,
+    pub spill_bytes_written: u64,
+    pub spill_write_us_total: u64,
+    pub spill_write_timeouts: u64,
+    pub spill_disk_used_bytes: u64,
+    pub spill_disk_max_bytes: u64,
+    pub spill_disk_gc_evictions: u64,
+    pub spill_reads_hit: u64,
+    pub spill_reads_miss: u64,
+    pub spill_bytes_read: u64,
+    pub spill_read_us_total: u64,
+    pub starts_restored: u64,
+    pub restores_failed: u64,
+    pub restore_us_total: u64,
+}
+
+/// Numbers-only interval delta between two [`CacheMemorySnapshot`] captures.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheMemoryInterval {
+    pub window_slots_used: usize,
+    pub window_slots_capacity: usize,
+    pub window_slots_bytes_used: u64,
+    pub window_slots_bytes_capacity: u64,
+    pub full_slots_used: usize,
+    pub full_slots_capacity: usize,
+    pub full_slots_bytes_used: u64,
+    pub full_slots_bytes_capacity: u64,
+    pub retained_host_bytes: u64,
+    pub retained_host_budget_bytes: u64,
+    pub retained_starts: usize,
+    pub approx_retained_starts: usize,
+    pub spilled_starts: usize,
+    pub evictions_pool_pressure: u64,
+    pub evictions_host_budget: u64,
+    pub evictions_approx_scope_cap: u64,
+    pub evictions_stale_invalid: u64,
+    pub evictions_shutdown: u64,
+    pub starts_spilled: u64,
+    pub spill_writes_committed: u64,
+    pub spill_bytes_written: u64,
+    pub spill_write_us_total: u64,
+    pub spill_write_timeouts: u64,
+    pub spill_disk_used_bytes: u64,
+    pub spill_disk_max_bytes: u64,
+    pub spill_disk_gc_evictions: u64,
+    pub spill_reads_hit: u64,
+    pub spill_reads_miss: u64,
+    pub spill_bytes_read: u64,
+    pub spill_read_us_total: u64,
+    pub starts_restored: u64,
+    pub restores_failed: u64,
+    pub restore_us_total: u64,
+}
+
+#[cfg(test)]
+impl CacheMemorySnapshot {
+    pub fn delta_since(&self, prev: &Self) -> CacheMemoryInterval {
+        CacheMemoryInterval {
+            window_slots_used: self.window_slots_used,
+            window_slots_capacity: self.window_slots_capacity,
+            window_slots_bytes_used: self.window_slots_bytes_used,
+            window_slots_bytes_capacity: self.window_slots_bytes_capacity,
+            full_slots_used: self.full_slots_used,
+            full_slots_capacity: self.full_slots_capacity,
+            full_slots_bytes_used: self.full_slots_bytes_used,
+            full_slots_bytes_capacity: self.full_slots_bytes_capacity,
+            retained_host_bytes: self.retained_host_bytes,
+            retained_host_budget_bytes: self.retained_host_budget_bytes,
+            retained_starts: self.retained_starts,
+            approx_retained_starts: self.approx_retained_starts,
+            spilled_starts: self.spilled_starts,
+            evictions_pool_pressure: self.evictions_pool_pressure.saturating_sub(prev.evictions_pool_pressure),
+            evictions_host_budget: self.evictions_host_budget.saturating_sub(prev.evictions_host_budget),
+            evictions_approx_scope_cap: self.evictions_approx_scope_cap.saturating_sub(prev.evictions_approx_scope_cap),
+            evictions_stale_invalid: self.evictions_stale_invalid.saturating_sub(prev.evictions_stale_invalid),
+            evictions_shutdown: self.evictions_shutdown.saturating_sub(prev.evictions_shutdown),
+            starts_spilled: self.starts_spilled.saturating_sub(prev.starts_spilled),
+            spill_writes_committed: self.spill_writes_committed.saturating_sub(prev.spill_writes_committed),
+            spill_bytes_written: self.spill_bytes_written.saturating_sub(prev.spill_bytes_written),
+            spill_write_us_total: self.spill_write_us_total.saturating_sub(prev.spill_write_us_total),
+            spill_write_timeouts: self.spill_write_timeouts.saturating_sub(prev.spill_write_timeouts),
+            spill_disk_used_bytes: self.spill_disk_used_bytes,
+            spill_disk_max_bytes: self.spill_disk_max_bytes,
+            spill_disk_gc_evictions: self.spill_disk_gc_evictions.saturating_sub(prev.spill_disk_gc_evictions),
+            spill_reads_hit: self.spill_reads_hit.saturating_sub(prev.spill_reads_hit),
+            spill_reads_miss: self.spill_reads_miss.saturating_sub(prev.spill_reads_miss),
+            spill_bytes_read: self.spill_bytes_read.saturating_sub(prev.spill_bytes_read),
+            spill_read_us_total: self.spill_read_us_total.saturating_sub(prev.spill_read_us_total),
+            starts_restored: self.starts_restored.saturating_sub(prev.starts_restored),
+            restores_failed: self.restores_failed.saturating_sub(prev.restores_failed),
+            restore_us_total: self.restore_us_total.saturating_sub(prev.restore_us_total),
+        }
+    }
+
+    #[cfg(not(standalone_blocks))]
+    pub fn to_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "window_slots_used": self.window_slots_used,
+            "window_slots_capacity": self.window_slots_capacity,
+            "window_slots_bytes_used": self.window_slots_bytes_used,
+            "window_slots_bytes_capacity": self.window_slots_bytes_capacity,
+            "full_slots_used": self.full_slots_used,
+            "full_slots_capacity": self.full_slots_capacity,
+            "full_slots_bytes_used": self.full_slots_bytes_used,
+            "full_slots_bytes_capacity": self.full_slots_bytes_capacity,
+            "retained_host_bytes": self.retained_host_bytes,
+            "retained_host_budget_bytes": self.retained_host_budget_bytes,
+            "retained_starts": self.retained_starts,
+            "approx_retained_starts": self.approx_retained_starts,
+            "spilled_starts": self.spilled_starts,
+            "evictions_pool_pressure": self.evictions_pool_pressure,
+            "evictions_host_budget": self.evictions_host_budget,
+            "evictions_approx_scope_cap": self.evictions_approx_scope_cap,
+            "evictions_stale_invalid": self.evictions_stale_invalid,
+            "evictions_shutdown": self.evictions_shutdown,
+            "starts_spilled": self.starts_spilled,
+            "spill_writes_committed": self.spill_writes_committed,
+            "spill_bytes_written": self.spill_bytes_written,
+            "spill_write_us_total": self.spill_write_us_total,
+            "spill_write_timeouts": self.spill_write_timeouts,
+            "spill_disk_used_bytes": self.spill_disk_used_bytes,
+            "spill_disk_max_bytes": self.spill_disk_max_bytes,
+            "spill_disk_gc_evictions": self.spill_disk_gc_evictions,
+            "spill_reads_hit": self.spill_reads_hit,
+            "spill_reads_miss": self.spill_reads_miss,
+            "spill_bytes_read": self.spill_bytes_read,
+            "spill_read_us_total": self.spill_read_us_total,
+            "starts_restored": self.starts_restored,
+            "restores_failed": self.restores_failed,
+            "restore_us_total": self.restore_us_total,
+        })
+    }
+}
+
+#[cfg(test)]
+impl CacheMemoryInterval {
+    #[cfg(not(standalone_blocks))]
+    pub fn to_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "window_slots_used": self.window_slots_used,
+            "window_slots_capacity": self.window_slots_capacity,
+            "window_slots_bytes_used": self.window_slots_bytes_used,
+            "window_slots_bytes_capacity": self.window_slots_bytes_capacity,
+            "full_slots_used": self.full_slots_used,
+            "full_slots_capacity": self.full_slots_capacity,
+            "full_slots_bytes_used": self.full_slots_bytes_used,
+            "full_slots_bytes_capacity": self.full_slots_bytes_capacity,
+            "retained_host_bytes": self.retained_host_bytes,
+            "retained_host_budget_bytes": self.retained_host_budget_bytes,
+            "retained_starts": self.retained_starts,
+            "approx_retained_starts": self.approx_retained_starts,
+            "spilled_starts": self.spilled_starts,
+            "evictions_pool_pressure": self.evictions_pool_pressure,
+            "evictions_host_budget": self.evictions_host_budget,
+            "evictions_approx_scope_cap": self.evictions_approx_scope_cap,
+            "evictions_stale_invalid": self.evictions_stale_invalid,
+            "evictions_shutdown": self.evictions_shutdown,
+            "starts_spilled": self.starts_spilled,
+            "spill_writes_committed": self.spill_writes_committed,
+            "spill_bytes_written": self.spill_bytes_written,
+            "spill_write_us_total": self.spill_write_us_total,
+            "spill_write_timeouts": self.spill_write_timeouts,
+            "spill_disk_used_bytes": self.spill_disk_used_bytes,
+            "spill_disk_max_bytes": self.spill_disk_max_bytes,
+            "spill_disk_gc_evictions": self.spill_disk_gc_evictions,
+            "spill_reads_hit": self.spill_reads_hit,
+            "spill_reads_miss": self.spill_reads_miss,
+            "spill_bytes_read": self.spill_bytes_read,
+            "spill_read_us_total": self.spill_read_us_total,
+            "starts_restored": self.starts_restored,
+            "restores_failed": self.restores_failed,
+            "restore_us_total": self.restore_us_total,
+        })
+    }
 }
 
 /// Per-lane Layer 3 tracking state (lives alongside `Lane` inside `LaneS`).
@@ -268,6 +521,12 @@ pub struct LaneBlockState {
     /// when the turn ends ([`ServeBlockCache::release_lane`]), so the next turn resumes past this reply.
     pub(crate) turn_ckpt: Option<(usize, Vec<u8>)>,
     pub(crate) bound_lane: Option<usize>,
+    pub(crate) prompt_saved_pos: usize,
+    pub(crate) prompt_saved_id: Option<SealedId>,
+    pub(crate) reply_saved_pos: usize,
+    pub(crate) reply_saved_id: Option<SealedId>,
+    pub(crate) tail_toks: Vec<u32>,
+    pub(crate) observed_prior: ObservedPrior,
 }
 
 /// The twin namespace an approximate lane (a stitched lane, or one resumed from an approximate start)
@@ -1411,6 +1670,9 @@ pub struct ServeBlockCache {
     ikv_stage_worker: Option<IkvStageWorker>,
     pending_ikv_stages: HashMap<usize, PendingIkvStage>,
     next_ikv_stage_seq: u64,
+    owner_prior: HashMap<u64, OwnerPriorTurn>,
+    prior_checkpoint_owners: HashMap<SealedId, Vec<u64>>,
+    next_owner_prior_seq: u64,
 }
 
 impl Default for ServeBlockCache {
@@ -1465,6 +1727,9 @@ impl ServeBlockCache {
             ikv_stage_worker: None,
             pending_ikv_stages: HashMap::new(),
             next_ikv_stage_seq: 1,
+            owner_prior: HashMap::new(),
+            prior_checkpoint_owners: HashMap::new(),
+            next_owner_prior_seq: 1,
         }
     }
 
@@ -1592,7 +1857,16 @@ impl ServeBlockCache {
             .collect()
     }
 
-    fn note_bound_start_owner(&mut self, sid: SealedId, state: &LaneBlockState) {
+    fn note_bound_start_owner(&mut self, sid: SealedId, state: &mut LaneBlockState, prompt_len: usize, matched_at: usize) {
+        let prompt_ckpt = ((prompt_len.saturating_sub(1)) / BLOCK) * BLOCK;
+        if matched_at > 0
+            && (matched_at == prompt_ckpt || matched_at == prompt_len)
+            && matched_at >= state.prompt_saved_pos
+            && self.starts.contains_key(&sid)
+        {
+            state.prompt_saved_pos = matched_at;
+            state.prompt_saved_id = Some(sid);
+        }
         if self.card_lease.is_zero() || state.owner == 0 {
             return;
         }
@@ -1732,7 +2006,7 @@ impl ServeBlockCache {
             if !live {
                 // A start the tree names but the index cannot evict is a desync: give up on approximate reuse
                 // for this request rather than spin on the scheduler thread.
-                if !self.evict_start_inner(pools, sid, false, None) {
+                if !self.evict_start_inner(pools, sid, false, None, EvictCause::StaleInvalid) {
                     return None;
                 }
                 continue;
@@ -1744,7 +2018,7 @@ impl ServeBlockCache {
                     st.last_used_tick = now;
                 }
             }
-            self.note_bound_start_owner(sid, state);
+            self.note_bound_start_owner(sid, state, toks.len(), matched.at);
             let (cs, entries) = {
                 let st = self.starts.get(&sid).expect("checked approximate start exists");
                 (st.cs.clone(), st.entries.clone())
@@ -2223,7 +2497,239 @@ impl ServeBlockCache {
     }
 
     pub fn stats(&self) -> CacheStats {
-        self.stats
+        let mut s = self.stats;
+        if let Some(st) = &self.spill_store {
+            let ds = st.stats();
+            s.spill_reads_hit = ds.reads_hit;
+            s.spill_reads_miss = ds.reads_miss;
+            s.spill_bytes_read = ds.bytes_read;
+            s.spill_read_us_total = ds.read_us_total;
+        }
+        s
+    }
+
+    #[cfg(test)]
+    pub fn memory_snapshot(&self, pools: &BlockPools) -> CacheMemorySnapshot {
+        let (win_used, win_cap) = self.pool_occupancy(pools, BlockKind::Window);
+        let (full_used, full_cap) = self.pool_occupancy(pools, BlockKind::Full);
+        let win_stride = pools.window.stride_bytes();
+        let full_stride = pools.full.stride_bytes();
+        let approx_retained_starts: usize = self.approx_per_scope.values().copied().sum();
+        let cs = self.stats();
+        let (
+            spill_writes_committed,
+            spill_bytes_written,
+            spill_write_us_total,
+            spill_disk_used_bytes,
+            spill_disk_max_bytes,
+            spill_disk_gc_evictions,
+        ) = match &self.spill_store {
+            Some(store) => {
+                let ds = store.stats();
+                (
+                    ds.writes_committed,
+                    ds.bytes_written,
+                    ds.write_us_total,
+                    store.used_bytes(),
+                    store.max_bytes(),
+                    ds.disk_gc_evictions,
+                )
+            }
+            None => (0, 0, 0, 0, 0, 0),
+        };
+        CacheMemorySnapshot {
+            window_slots_used: win_used,
+            window_slots_capacity: win_cap,
+            window_slots_bytes_used: (win_used as u64).saturating_mul(win_stride),
+            window_slots_bytes_capacity: (win_cap as u64).saturating_mul(win_stride),
+            full_slots_used: full_used,
+            full_slots_capacity: full_cap,
+            full_slots_bytes_used: (full_used as u64).saturating_mul(full_stride),
+            full_slots_bytes_capacity: (full_cap as u64).saturating_mul(full_stride),
+            retained_host_bytes: self.retained_host_bytes,
+            retained_host_budget_bytes: self.max_retained_host_bytes,
+            retained_starts: self.starts.len(),
+            approx_retained_starts,
+            spilled_starts: self.spilled_starts.len(),
+            evictions_pool_pressure: cs.evictions_pool_pressure,
+            evictions_host_budget: cs.evictions_host_budget,
+            evictions_approx_scope_cap: cs.evictions_approx_scope_cap,
+            evictions_stale_invalid: cs.evictions_stale_invalid,
+            evictions_shutdown: cs.evictions_shutdown,
+            starts_spilled: cs.starts_spilled,
+            spill_writes_committed,
+            spill_bytes_written,
+            spill_write_us_total,
+            spill_write_timeouts: cs.spill_write_timeouts,
+            spill_disk_used_bytes,
+            spill_disk_max_bytes,
+            spill_disk_gc_evictions,
+            spill_reads_hit: cs.spill_reads_hit,
+            spill_reads_miss: cs.spill_reads_miss,
+            spill_bytes_read: cs.spill_bytes_read,
+            spill_read_us_total: cs.spill_read_us_total,
+            starts_restored: cs.starts_restored,
+            restores_failed: cs.restores_failed,
+            restore_us_total: cs.restore_us_total,
+        }
+    }
+
+    fn register_prior_checkpoint_ids(&mut self, owner: u64, prior: &OwnerPriorTurn) {
+        let mut registered: [Option<SealedId>; 3] = [None; 3];
+        let mut n = 0usize;
+        for id in [prior.prompt_tip_id, prior.reply_tip_id, prior.tip_id].into_iter().flatten() {
+            if registered[..n].contains(&Some(id)) {
+                continue;
+            }
+            registered[n] = Some(id);
+            n += 1;
+            let owners = self.prior_checkpoint_owners.entry(id).or_default();
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+    }
+
+    fn unregister_prior_checkpoint_ids(&mut self, owner: u64, prior: &OwnerPriorTurn) {
+        for id in [prior.prompt_tip_id, prior.reply_tip_id, prior.tip_id].into_iter().flatten() {
+            let empty = if let Some(owners) = self.prior_checkpoint_owners.get_mut(&id) {
+                owners.retain(|&o| o != owner);
+                owners.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.prior_checkpoint_owners.remove(&id);
+            }
+        }
+    }
+
+    pub fn observe_prior(&self, owner: u64, toks: &[u32]) -> ObservedPrior {
+        if owner == 0 {
+            return ObservedPrior::default();
+        }
+        let Some(p) = self.owner_prior.get(&owner) else {
+            return ObservedPrior::default();
+        };
+        let prompt_missing =
+            p.prompt_saved_pos > 0 && p.prompt_tip_id.is_none_or(|id| !self.starts.contains_key(&id));
+        let reply_missing =
+            p.reply_saved_pos > 0 && p.reply_tip_id.is_none_or(|id| !self.starts.contains_key(&id));
+        let any_saved_start_missing = p.evicted || prompt_missing || reply_missing;
+        let _ = p.truncated_tail;
+
+        let check_tail = |chain_len: usize| -> (Option<usize>, usize) {
+            for (i, &expected) in p.tail_toks.iter().enumerate() {
+                let idx = chain_len + i;
+                if toks.get(idx).copied() != Some(expected) {
+                    return (Some(idx), idx);
+                }
+            }
+            (None, chain_len + p.tail_toks.len())
+        };
+
+        let (first_divergent_pos, proven_common_len) = match p.tip_id {
+            Some(tip) => match self
+                .tree
+                .first_divergence_along_chain(tip, toks)
+                .or_else(|| p.spilled_tip_id.and_then(|stip| self.spilled_tree.first_divergence_along_chain(stip, toks)))
+            {
+                Some(Err(diff_idx)) => (Some(diff_idx), diff_idx),
+                Some(Ok(chain_len)) => check_tail(chain_len),
+                None => match p
+                    .prompt_tip_id
+                    .and_then(|ptip| self.tree.first_divergence_along_chain(ptip, toks))
+                    .or_else(|| {
+                        p.spilled_prompt_tip_id
+                            .and_then(|sptip| self.spilled_tree.first_divergence_along_chain(sptip, toks))
+                    }) {
+                    Some(Err(diff_idx)) => (Some(diff_idx), diff_idx),
+                    Some(Ok(chain_len)) => (None, chain_len),
+                    None => (None, 0),
+                },
+            },
+            None => {
+                if !p.evicted && !p.tail_toks.is_empty() {
+                    check_tail(0)
+                } else {
+                    (None, 0)
+                }
+            }
+        };
+
+        ObservedPrior {
+            has_prior: true,
+            prompt_saved_pos: p.prompt_saved_pos,
+            prompt_len: p.prompt_len,
+            reply_saved_pos: p.reply_saved_pos,
+            total_len: p.total_len,
+            prompt_tip_id: p.prompt_tip_id,
+            reply_tip_id: p.reply_tip_id,
+            proven_common_len,
+            evicted: p.evicted,
+            any_saved_start_missing,
+            first_divergent_pos,
+        }
+    }
+
+    pub fn classify_observed_reuse(
+        owner: u64,
+        restore_at: usize,
+        restore_failed: bool,
+        obs: ObservedPrior,
+        sealed: &[SealedId],
+    ) -> (&'static str, Option<usize>) {
+        let _ = (obs.total_len, obs.evicted);
+        if restore_at > 0 {
+            if owner != 0 && obs.has_prior {
+                let matched_prompt_ckpt = obs.prompt_saved_pos >= BLOCK
+                    && obs.prompt_saved_pos <= restore_at
+                    && obs
+                        .prompt_tip_id
+                        .is_some_and(|id| sealed.get(obs.prompt_saved_pos / BLOCK - 1) == Some(&id));
+                let matched_reply_ckpt = obs.reply_saved_pos >= BLOCK
+                    && obs.reply_saved_pos <= restore_at
+                    && obs
+                        .reply_tip_id
+                        .is_some_and(|id| sealed.get(obs.reply_saved_pos / BLOCK - 1) == Some(&id));
+                let reply_continuous = obs.reply_saved_pos > 0
+                    && restore_at >= obs.reply_saved_pos
+                    && (matched_reply_ckpt || obs.proven_common_len >= obs.reply_saved_pos)
+                    && obs.first_divergent_pos.is_none_or(|d| d >= restore_at);
+                let prompt_continuous = obs.prompt_saved_pos > 0
+                    && (matched_prompt_ckpt || obs.proven_common_len >= obs.prompt_saved_pos);
+
+                if reply_continuous {
+                    ("hit_reply_end", obs.first_divergent_pos)
+                } else if prompt_continuous
+                    && restore_at == obs.prompt_saved_pos
+                    && obs.first_divergent_pos.is_some_and(|d| d >= obs.prompt_len)
+                {
+                    ("hit_prompt_end_diverged", obs.first_divergent_pos)
+                } else if obs.first_divergent_pos.is_some() {
+                    ("hit_prefix_diverged", obs.first_divergent_pos)
+                } else if prompt_continuous
+                    && restore_at >= obs.prompt_saved_pos
+                    && obs.first_divergent_pos.is_none()
+                {
+                    ("hit_prompt_end", None)
+                } else {
+                    ("hit_shared_prefix", None)
+                }
+            } else {
+                ("hit_shared_prefix", None)
+            }
+        } else if restore_failed {
+            ("miss_restore_failed", obs.first_divergent_pos)
+        } else if owner == 0 || !obs.has_prior {
+            ("miss_no_prior_turn", None)
+        } else if obs.first_divergent_pos.is_some() {
+            ("miss_diverged", obs.first_divergent_pos)
+        } else if obs.any_saved_start_missing {
+            ("miss_evicted", None)
+        } else {
+            ("miss_prior_unsealed", None)
+        }
     }
 
     pub fn retained_start_count(&self) -> usize {
@@ -2473,7 +2979,7 @@ impl ServeBlockCache {
             if all_live {
                 break;
             }
-            self.evict_start_inner(pools, sid, false, None);
+            self.evict_start_inner(pools, sid, false, None, EvictCause::StaleInvalid);
             matched = self.tree.deepest_start_in_namespace(namespace, search);
         }
         let sid = matched.start.expect("validated live start id");
@@ -2524,7 +3030,7 @@ impl ServeBlockCache {
                 st.last_used_tick = now;
             }
         }
-        self.note_bound_start_owner(sid, state);
+        self.note_bound_start_owner(sid, state, toks.len(), matched.at);
         *tbl = staged;
         state.prompt_len = toks.len();
         state.sealed = pinned_ids;
@@ -2571,6 +3077,11 @@ impl ServeBlockCache {
         state.stitched_approx = false;
         state.approx_path = false;
         state.save_owner_turn = 0;
+        state.prompt_saved_pos = 0;
+        state.prompt_saved_id = None;
+        state.reply_saved_pos = 0;
+        state.reply_saved_id = None;
+        state.tail_toks.clear();
         if toks.len() <= 1 {
             return None;
         }
@@ -2587,7 +3098,7 @@ impl ServeBlockCache {
                     None => false,
                 };
                 if !all_live {
-                    self.evict_start_inner(pools, sid, false, None);
+                    self.evict_start_inner(pools, sid, false, None, EvictCause::StaleInvalid);
                     in_ram = self.tree.deepest_start_in_namespace(namespace, search);
                 }
             } else {
@@ -2646,7 +3157,7 @@ impl ServeBlockCache {
         let all_live =
             !st.approx && st.namespace == namespace && st.entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e));
         if !all_live {
-            self.evict_start_inner(pools, sid, false, None);
+            self.evict_start_inner(pools, sid, false, None, EvictCause::StaleInvalid);
             return None;
         }
         self.tick += 1;
@@ -2657,7 +3168,7 @@ impl ServeBlockCache {
                 st.last_used_tick = now;
             }
         }
-        self.note_bound_start_owner(sid, state);
+        self.note_bound_start_owner(sid, state, prompt_len, matched.at);
         let (cs, entries) = {
             let st = self.starts.get(&sid).expect("checked start exists");
             (st.cs.clone(), st.entries.clone())
@@ -2764,7 +3275,12 @@ impl ServeBlockCache {
         }
     }
 
-    fn spill_retained_start(&mut self, pools: &BlockPools, st: &RetainedStart, restore: Option<&RestoreSource>) {
+    fn spill_retained_start(
+        &mut self,
+        pools: &BlockPools,
+        st: &RetainedStart,
+        restore: Option<&RestoreSource>,
+    ) -> Option<SealedId> {
         if self.spill_store.is_none()
             || self.max_spilled_starts == 0
             || st.pos == 0
@@ -2772,17 +3288,17 @@ impl ServeBlockCache {
             || st.toks.len() != st.pos
             || st.entries.is_empty()
         {
-            return;
+            return None;
         }
         if self.spill_write_timeout.is_zero() {
             self.stats.spill_write_timeouts += 1;
-            return;
+            return None;
         }
         let deadline = Instant::now() + self.spill_write_timeout;
         for &(kind, _, e) in &st.entries {
             let pool = pools.of(kind);
             if !entry_is_live_sealed(pools, kind, e) || pool.slot_raw_region(e.slot()).is_none() {
-                return;
+                return None;
             }
         }
 
@@ -2818,7 +3334,7 @@ impl ServeBlockCache {
                 .map(|(&id, _)| id);
             let Some(oid) = oldest else {
                 self.abort_spill_claims(spill_id, &claimed_keys);
-                return;
+                return None;
             };
             self.remove_spilled_start(oid, true);
         }
@@ -2842,13 +3358,13 @@ impl ServeBlockCache {
             if Instant::now() >= deadline {
                 self.stats.spill_write_timeouts += 1;
                 self.abort_spill_claims(spill_id, &claimed_keys);
-                return;
+                return None;
             }
             let kv_bytes = match pools.of(kind).slot_bytes(e.slot()) {
                 Ok(b) => b,
                 Err(_) => {
                     self.abort_spill_claims(spill_id, &claimed_keys);
-                    return;
+                    return None;
                 }
             };
             let write_res = self.spill_store.as_mut().expect("checked spill_store").write_block(
@@ -2872,11 +3388,11 @@ impl ServeBlockCache {
                 Ok((WriteOutcome::OverBudget, gc_evicted)) => {
                     self.handle_disk_gc_evicted(&gc_evicted);
                     self.abort_spill_claims(spill_id, &claimed_keys);
-                    return;
+                    return None;
                 }
                 Err(_) => {
                     self.abort_spill_claims(spill_id, &claimed_keys);
-                    return;
+                    return None;
                 }
             }
         }
@@ -2884,7 +3400,7 @@ impl ServeBlockCache {
         if Instant::now() >= deadline {
             self.stats.spill_write_timeouts += 1;
             self.abort_spill_claims(spill_id, &claimed_keys);
-            return;
+            return None;
         }
         let cs_key = self.alloc_spill_key(BlockKind::Full);
         let cs_res = self.spill_store.as_mut().expect("checked spill_store").write_block(
@@ -2903,11 +3419,11 @@ impl ServeBlockCache {
             Ok((WriteOutcome::OverBudget, gc_evicted)) => {
                 self.handle_disk_gc_evicted(&gc_evicted);
                 self.abort_spill_claims(spill_id, &claimed_keys);
-                return;
+                return None;
             }
             Err(_) => {
                 self.abort_spill_claims(spill_id, &claimed_keys);
-                return;
+                return None;
             }
         }
 
@@ -2921,7 +3437,7 @@ impl ServeBlockCache {
             parent = Some(id);
         }
         let tip = parent.expect("non-empty spilled blocks");
-        if self.spilled_tree.start_holders(tip) > 0 {
+        let final_spilled_tip = if self.spilled_tree.start_holders(tip) > 0 {
             if let Some(old_id) = self.spilled_tree.handle(tip) {
                 let _ = self.remove_spilled_start_inner(old_id, true);
             }
@@ -2938,11 +3454,13 @@ impl ServeBlockCache {
             let _ = self.spilled_tree.set_handle(new_tip, spill_id);
             self.spilled_tree.retain_start(new_tip).expect("retain spilled start");
             self.spilled_tips.insert(spill_id, new_tip);
+            new_tip
         } else {
             let _ = self.spilled_tree.set_handle(tip, spill_id);
             self.spilled_tree.retain_start(tip).expect("retain spilled start");
             self.spilled_tips.insert(spill_id, tip);
-        }
+            tip
+        };
 
         self.spilled_starts.insert(
             spill_id,
@@ -2958,6 +3476,7 @@ impl ServeBlockCache {
         );
         self.stats.starts_spilled += 1;
         self.persist_spill_index();
+        Some(final_spilled_tip)
     }
 
     fn try_restore_spilled_start(
@@ -3025,12 +3544,14 @@ impl ServeBlockCache {
                 Some(cs) if !cs.is_empty() => cs,
                 _ => {
                     self.stats.corrupt_fallbacks += 1;
+                    self.stats.restores_failed += 1;
                     self.remove_spilled_start(spill_id, true);
                     return None;
                 }
             },
             ReadOutcome::Miss(_) => {
                 self.stats.corrupt_fallbacks += 1;
+                self.stats.restores_failed += 1;
                 self.remove_spilled_start(spill_id, true);
                 return None;
             }
@@ -3050,6 +3571,7 @@ impl ServeBlockCache {
         }
         if self.stage_restore_blocks(pools, &source, &disk_entries, &mut held).is_none() {
             Self::release_restore_refs(pools, held);
+            self.stats.restores_failed += 1;
             return None;
         }
         let elapsed_us = restore_began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
@@ -3209,6 +3731,11 @@ impl ServeBlockCache {
         state.approx_path = false;
         state.bound_lane = Some(lane);
         state.save_owner_turn = 0;
+        state.prompt_saved_pos = 0;
+        state.prompt_saved_id = None;
+        state.reply_saved_pos = 0;
+        state.reply_saved_id = None;
+        state.tail_toks.clear();
         if toks.len() <= 1 {
             return AdmitBindOutcome::Immediate(None);
         }
@@ -3225,7 +3752,7 @@ impl ServeBlockCache {
                     None => false,
                 };
                 if !all_live {
-                    self.evict_start_inner(pools, sid, false, None);
+                    self.evict_start_inner(pools, sid, false, None, EvictCause::StaleInvalid);
                     in_ram = self.tree.deepest_start_in_namespace(namespace, search);
                 }
             } else {
@@ -3308,6 +3835,7 @@ impl ServeBlockCache {
             Ok(v) => v,
             Err(_) => {
                 Self::release_restore_refs(pools, held_reused);
+                self.stats.restores_failed += 1;
                 return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
             }
         };
@@ -3317,7 +3845,7 @@ impl ServeBlockCache {
             RestoreSource { spill_id, keys: protected_vec.iter().copied().collect(), resident_start: in_ram.start };
         self.pin_inflight_restore_keys(spill_id, &protected_vec);
         for sid in victims {
-            self.evict_start_inner(pools, sid, true, Some(&source));
+            self.evict_start_inner(pools, sid, true, Some(&source), EvictCause::PoolPressure);
         }
 
         let mut reserved_slots = Vec::with_capacity(disk_entries.len());
@@ -3327,6 +3855,7 @@ impl ServeBlockCache {
                 Self::release_restore_refs(pools, reserved_slots);
                 Self::release_restore_refs(pools, held_reused);
                 self.unpin_inflight_restore_keys(spill_id, &protected_vec);
+                self.stats.restores_failed += 1;
                 return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
             };
             let pool = pools.of_mut(kind);
@@ -3465,6 +3994,16 @@ impl ServeBlockCache {
         for msg in ready_msgs {
             let is_current = self.pending_restores.get(&msg.lane).is_some_and(|pr| pr.restore_seq == msg.restore_seq);
             if !is_current {
+                match msg.payload {
+                    RestoreMsgPayload::RecurrentState { key, raw }
+                    | RestoreMsgPayload::Block { key, raw, .. }
+                    | RestoreMsgPayload::Aborted { key, raw } => {
+                        if let Some(store) = self.spill_store.as_mut() {
+                            let _ = store.apply_raw_read(key, raw);
+                        }
+                    }
+                    RestoreMsgPayload::Done { .. } => {}
+                }
                 continue;
             }
             match msg.payload {
@@ -3523,6 +4062,7 @@ impl ServeBlockCache {
                         Self::release_restore_refs(pools, pr.reserved_slots);
                         Self::release_restore_refs(pools, pr.held_reused);
                         self.stats.corrupt_fallbacks += 1;
+                        self.stats.restores_failed += 1;
                         self.remove_spilled_start(pr.spill_id, true);
                         let matched = if let Some((_, tbl_ptr, st_ptr)) = lane_tables(msg.lane) {
                             let (tbl, st) = unsafe { (&mut *tbl_ptr, &mut *st_ptr) };
@@ -3544,6 +4084,7 @@ impl ServeBlockCache {
                     Self::release_restore_refs(pools, pr.reserved_slots);
                     Self::release_restore_refs(pools, pr.held_reused);
                     self.stats.corrupt_fallbacks += 1;
+                    self.stats.restores_failed += 1;
                     self.remove_spilled_start(pr.spill_id, true);
                     let matched = if let Some((_, tbl_ptr, st_ptr)) = lane_tables(msg.lane) {
                         let (tbl, st) = unsafe { (&mut *tbl_ptr, &mut *st_ptr) };
@@ -3791,7 +4332,7 @@ impl ServeBlockCache {
 
     #[allow(dead_code)]
     fn evict_start(&mut self, pools: &mut BlockPools, sid: SealedId) -> bool {
-        self.evict_start_inner(pools, sid, true, None)
+        self.evict_start_inner(pools, sid, true, None, EvictCause::PoolPressure)
     }
 
     #[cfg(test)]
@@ -3812,6 +4353,7 @@ impl ServeBlockCache {
         sid: SealedId,
         allow_spill: bool,
         restore: Option<&RestoreSource>,
+        cause: EvictCause,
     ) -> bool {
         let Some(st) = self.starts.remove(&sid) else {
             return false;
@@ -3826,9 +4368,11 @@ impl ServeBlockCache {
             }
         }
         self.retained_host_bytes = self.retained_host_bytes.saturating_sub(st.host_bytes());
-        if allow_spill && self.spill_store.is_some() && !st.approx {
-            self.spill_retained_start(pools, &st, restore);
-        }
+        let spilled_tip = if allow_spill && self.spill_store.is_some() && !st.approx {
+            self.spill_retained_start(pools, &st, restore)
+        } else {
+            None
+        };
         let _ = self.tree.release_start(sid);
         for (kind, _, e) in st.entries {
             self.dec_start_slot_ref(kind, e.slot());
@@ -3840,7 +4384,39 @@ impl ServeBlockCache {
             }
         }
         self.tree.prune_unreferenced(sid);
+        if let Some(owners) = self.prior_checkpoint_owners.get(&sid).cloned() {
+            for owner in owners {
+                if let Some(p) = self.owner_prior.get_mut(&owner) {
+                    if let Some(stip) = spilled_tip {
+                        if p.tip_id == Some(sid) {
+                            p.spilled_tip_id = Some(stip);
+                        }
+                        if p.prompt_tip_id == Some(sid) {
+                            p.spilled_prompt_tip_id = Some(stip);
+                        }
+                    }
+                    if p.prompt_tip_id == Some(sid) || p.reply_tip_id == Some(sid) {
+                        p.evicted = true;
+                    }
+                    if p.tip_id.is_some_and(|id| !self.tree.contains_node(id))
+                        && p.spilled_tip_id.is_none_or(|stip| !self.spilled_tree.contains_node(stip))
+                    {
+                        p.tail_toks.clear();
+                    }
+                }
+            }
+            if !self.tree.contains_node(sid) {
+                self.prior_checkpoint_owners.remove(&sid);
+            }
+        }
         self.stats.start_points_evicted += 1;
+        match cause {
+            EvictCause::PoolPressure => self.stats.evictions_pool_pressure += 1,
+            EvictCause::HostBudget => self.stats.evictions_host_budget += 1,
+            EvictCause::ApproxScopeCap => self.stats.evictions_approx_scope_cap += 1,
+            EvictCause::StaleInvalid => self.stats.evictions_stale_invalid += 1,
+            EvictCause::Shutdown => self.stats.evictions_shutdown += 1,
+        }
         true
     }
 
@@ -3856,7 +4432,7 @@ impl ServeBlockCache {
                 .min_by_key(|(sid, st)| (leased.contains(sid), st.last_used_tick, std::cmp::Reverse(st.pos)))
                 .map(|(&sid, _)| sid);
             let Some(sid) = victim else { break };
-            if !self.evict_start_inner(pools, sid, false, None) {
+            if !self.evict_start_inner(pools, sid, false, None, EvictCause::ApproxScopeCap) {
                 break;
             }
         }
@@ -3879,15 +4455,26 @@ impl ServeBlockCache {
             let Some(sid) = victim else {
                 break;
             };
-            self.evict_start_inner(pools, sid, true, None);
+            self.evict_start_inner(pools, sid, true, None, EvictCause::HostBudget);
         }
     }
 
+    #[cfg(test)]
     fn evict_one_lru_start_inner(
         &mut self,
         pools: &mut BlockPools,
         allow_spill: bool,
         restore: Option<&RestoreSource>,
+    ) -> bool {
+        self.evict_one_lru_start_with_cause(pools, allow_spill, restore, EvictCause::PoolPressure)
+    }
+
+    fn evict_one_lru_start_with_cause(
+        &mut self,
+        pools: &mut BlockPools,
+        allow_spill: bool,
+        restore: Option<&RestoreSource>,
+        cause: EvictCause,
     ) -> bool {
         let leased = self.leased_starts();
         // Evict Tier-0 unleased before Tier-1 leased, oldest LRU tick first; on a tie, deeper leaf before shared root.
@@ -3900,7 +4487,7 @@ impl ServeBlockCache {
         let Some(sid) = victim else {
             return false;
         };
-        self.evict_start_inner(pools, sid, allow_spill, restore)
+        self.evict_start_inner(pools, sid, allow_spill, restore, cause)
     }
 
     /// Take one slot of `kind` without host-side full-slot CPU memset, evicting LRU retained
@@ -3932,7 +4519,7 @@ impl ServeBlockCache {
         let victims =
             self.select_eviction_victims(pools, need_win, need_full, restore.and_then(|r| r.resident_start))?;
         for sid in victims {
-            self.evict_start_inner(pools, sid, true, restore);
+            self.evict_start_inner(pools, sid, true, restore, EvictCause::PoolPressure);
         }
         let Some(slot) = pools.of(kind).lowest_free() else {
             return Err(CacheError::PoolExhausted(kind));
@@ -4047,7 +4634,7 @@ impl ServeBlockCache {
 
         if !deferred_after_eviction.is_empty() {
             for sid in victims {
-                self.evict_start_inner(pools, sid, true, None);
+                self.evict_start_inner(pools, sid, true, None, EvictCause::PoolPressure);
             }
             for (kind, bi) in deferred_after_eviction {
                 let Some(slot) = pools.of(kind).lowest_free() else {
@@ -4257,9 +4844,20 @@ impl ServeBlockCache {
                     }
                     check_host_budget = true;
                 }
+                if (reasons & PROMPT) != 0 && end >= state.prompt_saved_pos && self.starts.contains_key(&tip) {
+                    state.prompt_saved_pos = end;
+                    state.prompt_saved_id = Some(tip);
+                }
                 if check_host_budget {
                     self.enforce_retained_host_budget(pools, Some(tip));
                 }
+            }
+        }
+        if state.owner != 0 && end <= toks.len() {
+            let sealed_end = state.sealed.len() * BLOCK;
+            state.tail_toks.clear();
+            if end >= sealed_end && end - sealed_end < BLOCK {
+                state.tail_toks.extend_from_slice(&toks[sealed_end..end]);
             }
         }
         self.prune_expired_window(pools, tbl, p0, end);
@@ -4361,6 +4959,13 @@ impl ServeBlockCache {
                 state.sealed.push(id);
             }
         }
+        if state.owner != 0 && end <= toks.len() {
+            let sealed_end = state.sealed.len() * BLOCK;
+            state.tail_toks.clear();
+            if end >= sealed_end && end - sealed_end < BLOCK {
+                state.tail_toks.extend_from_slice(&toks[sealed_end..end]);
+            }
+        }
         if end.is_multiple_of(BLOCK) && state.sealed.len() * BLOCK >= end {
             state.turn_ckpt = Some((end, read_cs()));
         }
@@ -4390,6 +4995,8 @@ impl ServeBlockCache {
                     existing.owner_turn = save_turn;
                     existing.last_used_ms = now_ms;
                 }
+                state.reply_saved_pos = end;
+                state.reply_saved_id = Some(tip);
             }
             return;
         }
@@ -4433,6 +5040,8 @@ impl ServeBlockCache {
         };
         self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
         self.starts.insert(tip, st);
+        state.reply_saved_pos = end;
+        state.reply_saved_id = Some(tip);
         self.stats.approx_starts_saved += 1;
         *self.approx_per_scope.entry(state.namespace).or_insert(0) += 1;
         self.enforce_approx_scope_cap(pools, state.namespace, Some(tip));
@@ -4846,7 +5455,7 @@ impl ServeBlockCache {
             return StitchStartOutcome::PoolBusy;
         };
         for v in victims {
-            self.evict_start_inner(pools, v, true, None);
+            self.evict_start_inner(pools, v, true, None, EvictCause::PoolPressure);
         }
         let mut reserved_slots: Vec<(Slot, u32)> = Vec::with_capacity(n_stitch_blks);
         for _ in 0..n_stitch_blks {
@@ -4985,7 +5594,7 @@ impl ServeBlockCache {
                     if valid_tbl && need_win > 0 && pools.window.lowest_free().is_none() {
                         if let Ok(victims) = self.select_eviction_victims(pools, need_win, 0, None) {
                             for v in victims {
-                                self.evict_start_inner(pools, v, true, None);
+                                self.evict_start_inner(pools, v, true, None, EvictCause::PoolPressure);
                             }
                         } else {
                             valid_tbl = false;
@@ -5137,7 +5746,7 @@ impl ServeBlockCache {
                         return StitchApplyOutcome::PoolBusy;
                     };
                     for v in victims {
-                        self.evict_start_inner(pools, v, true, None);
+                        self.evict_start_inner(pools, v, true, None, EvictCause::PoolPressure);
                     }
                 }
                 self.tick += 1;
@@ -5193,7 +5802,7 @@ impl ServeBlockCache {
                     return StitchApplyOutcome::PoolBusy;
                 };
                 for v in victims {
-                    self.evict_start_inner(pools, v, true, None);
+                    self.evict_start_inner(pools, v, true, None, EvictCause::PoolPressure);
                 }
                 self.tick += 1;
                 if let Some(st) = self.starts.get_mut(&sid) {
@@ -5253,7 +5862,7 @@ impl ServeBlockCache {
                     return StitchApplyOutcome::PoolBusy;
                 };
                 for v in victims {
-                    self.evict_start_inner(pools, v, true, None);
+                    self.evict_start_inner(pools, v, true, None, EvictCause::PoolPressure);
                 }
                 let mut staged_slots: Vec<(Slot, u32)> = Vec::with_capacity(n_stitch_blks);
                 for _ in 0..n_stitch_blks {
@@ -5320,18 +5929,98 @@ impl ServeBlockCache {
     /// Release a lane's block-table references and unpin its `EntryTree` path so private/unsealed
     /// blocks immediately return to `refs == 0` while retained start points stay live.
     pub fn release_lane(&mut self, pools: &mut BlockPools, tbl: &mut BlockTable, state: &mut LaneBlockState) {
+        self.release_lane_with_toks(pools, tbl, state, None);
+    }
+
+    pub fn release_lane_with_toks(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &mut BlockTable,
+        state: &mut LaneBlockState,
+        committed_toks: Option<&[u32]>,
+    ) {
         if let Some(lane_idx) = state.bound_lane.take() {
             self.cancel_ikv_stage(pools, lane_idx);
         }
         self.retain_turn_end_start(pools, tbl, state);
         state.turn_ckpt = None;
         tbl.clear_entries(pools).expect("clear lane block table");
-        let tip = state.sealed.last().copied();
-        for id in state.sealed.drain(..) {
+        let sealed_snapshot = std::mem::take(&mut state.sealed);
+        let tip = sealed_snapshot.last().copied();
+        for &id in &sealed_snapshot {
             self.tree.unpin(id);
         }
         if let Some(tip) = tip {
             self.tree.prune_unreferenced(tip);
+        }
+        if state.owner != 0
+            && state.written > 0
+            && (state.written >= state.prompt_len || !self.owner_prior.contains_key(&state.owner))
+        {
+            let live_pos_and_tip = sealed_snapshot
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|&(_, &id)| self.tree.contains_node(id))
+                .map(|(idx, &id)| ((idx + 1) * BLOCK, id));
+            let (live_chain_len, live_tip) = match live_pos_and_tip {
+                Some((len, id)) => (len, Some(id)),
+                None => (0, None),
+            };
+            let prompt_tip_id = state.prompt_saved_id.filter(|&id| self.tree.contains_node(id));
+            let reply_tip_id = state.reply_saved_id.filter(|&id| self.tree.contains_node(id));
+            let prompt_saved_pos = if prompt_tip_id.is_some() { state.prompt_saved_pos } else { 0 };
+            let reply_saved_pos = if reply_tip_id.is_some() { state.reply_saved_pos } else { 0 };
+            let (tail_toks, total_len, truncated_tail) = match committed_toks {
+                Some(toks) if toks.len() >= live_chain_len => {
+                    let rem = toks.len() - live_chain_len;
+                    let take_n = rem.min(BLOCK - 1);
+                    (
+                        toks[live_chain_len..live_chain_len + take_n].to_vec(),
+                        toks.len(),
+                        rem >= BLOCK,
+                    )
+                }
+                _ => {
+                    if live_chain_len == sealed_snapshot.len() * BLOCK && state.tail_toks.len() < BLOCK {
+                        let tail = std::mem::take(&mut state.tail_toks);
+                        let tlen = live_chain_len + tail.len();
+                        (tail, state.written.max(tlen), state.written > tlen)
+                    } else {
+                        (Vec::new(), state.written.max(live_chain_len), state.written > live_chain_len)
+                    }
+                }
+            };
+            if !self.owner_prior.contains_key(&state.owner) && self.owner_prior.len() >= MAX_OWNER_PRIOR_ENTRIES {
+                if let Some((&oldest_owner, _)) = self.owner_prior.iter().min_by_key(|(_, v)| v.seq) {
+                    if let Some(evicted_prior) = self.owner_prior.remove(&oldest_owner) {
+                        self.unregister_prior_checkpoint_ids(oldest_owner, &evicted_prior);
+                    }
+                }
+            }
+            let seq = self.next_owner_prior_seq;
+            self.next_owner_prior_seq = self.next_owner_prior_seq.saturating_add(1);
+            let new_prior = OwnerPriorTurn {
+                seq,
+                prompt_saved_pos,
+                prompt_len: state.prompt_len,
+                reply_saved_pos,
+                total_len,
+                prompt_tip_id,
+                reply_tip_id,
+                tip_id: live_tip,
+                spilled_tip_id: None,
+                spilled_prompt_tip_id: None,
+                tail_toks,
+                truncated_tail,
+                evicted: state.prompt_saved_pos > prompt_saved_pos || state.reply_saved_pos > reply_saved_pos,
+            };
+            if let Some(old_prior) = self.owner_prior.insert(state.owner, new_prior) {
+                self.unregister_prior_checkpoint_ids(state.owner, &old_prior);
+            }
+            if let Some(cur_prior) = self.owner_prior.get(&state.owner).cloned() {
+                self.register_prior_checkpoint_ids(state.owner, &cur_prior);
+            }
         }
         state.namespace = 0;
         state.prompt_len = 0;
@@ -5340,6 +6029,12 @@ impl ServeBlockCache {
         state.approx_path = false;
         state.owner = 0;
         state.save_owner_turn = 0;
+        state.prompt_saved_pos = 0;
+        state.prompt_saved_id = None;
+        state.reply_saved_pos = 0;
+        state.reply_saved_id = None;
+        state.tail_toks.clear();
+        state.observed_prior = ObservedPrior::default();
         self.stats.lanes_released += 1;
     }
 
@@ -5347,8 +6042,10 @@ impl ServeBlockCache {
     /// references drain cleanly on shutdown.
     pub fn shutdown(&mut self, pools: &mut BlockPools) {
         self.cancel_all_restores(pools);
-        while self.evict_one_lru_start_inner(pools, false, None) {}
+        while self.evict_one_lru_start_with_cause(pools, false, None, EvictCause::Shutdown) {}
         self.latest_owner_turn.clear();
+        self.owner_prior.clear();
+        self.prior_checkpoint_owners.clear();
     }
 }
 

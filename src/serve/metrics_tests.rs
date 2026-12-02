@@ -80,6 +80,7 @@ const SNAPSHOT_FIELDS: &[&str] = &[
     "step_deferrals_total",
     "process_footprint_bytes",
     "retained_host_bytes",
+    "retained_host_budget_bytes",
     "retained_starts",
     "kv_window_slots_used",
     "kv_window_slots_capacity",
@@ -97,7 +98,14 @@ const SNAPSHOT_FIELDS: &[&str] = &[
     "reuse_ikv_quarantined_total",
     "reuse_starts_saved_total",
     "reuse_starts_evicted_total",
+    "reuse_evictions_pool_pressure_total",
+    "reuse_evictions_host_budget_total",
+    "reuse_evictions_approx_scope_cap_total",
+    "reuse_evictions_stale_invalid_total",
+    "reuse_evictions_shutdown_total",
     "spill_restores_total",
+    "spill_restores_failed_total",
+    "spill_restore_wall_us_total",
     "spill_starts_spilled_total",
     "os_page_size_bytes",
     "os_swapins_pages_total",
@@ -326,4 +334,206 @@ fn a_last_line_with_requests_in_flight_is_marked_censored() {
     let mut cadence = live::Cadence::new(Duration::from_secs(10));
     let cut = snapshot_line(&cx, &mut cadence, live::SampleKind::Shutdown, t0, 3, fixed_os(), &sink);
     assert_eq!((cut["end_censored"].as_u64(), cut["inflight_at_end"].as_u64()), (Some(1), Some(2)));
+}
+
+
+#[test]
+fn snapshot_and_metrics_expose_eviction_causes_budget_and_spill_io_without_touching_health() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("metrics-spill-io-{}-{}", std::process::id(), startup_nonce()));
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let (mut cx, clock, t0) = metrics_ctx();
+        let health_before_keys = {
+            let (_, b) = health_response_with_auth(&cx, t0, true);
+            let mut k: Vec<String> = serde_json::from_str::<Value>(&b).unwrap().as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+
+        let mut pools = crate::blocks::BlockPools::with_capacities(8, 8, 2).unwrap();
+        let max_spill_bytes = 64 * 1024 * 1024u64;
+        let store = crate::spill::SpillStore::open_with_kvb(&dir, max_spill_bytes, pools.full.kvb()).unwrap();
+        let mut cache = ServeBlockCache::with_spill_compat_sparse(store, None, None, 0, 0xBEEF);
+        cache.set_approx_retain(true);
+        cache.set_max_approx_starts_per_scope(1);
+        cache.set_max_retained_host_bytes(512 * 1024);
+
+        // 1. Spill an exact 256-token start (cs + 4 Full + 4 Window = 9 .blk writes), delete one window .blk,
+        //    and run async restore so early block reads hit disk while start restore itself fails.
+        let p_spill: Vec<u32> = (0..256u32).map(|i| 70_000 + i).collect();
+        let mut tbl_s1 = crate::blocks::BlockTable::new(16).unwrap();
+        let mut st_s1 = LaneBlockState::default();
+        let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_s1, &mut st_s1, 9, &p_spill);
+        cache.ensure_span_blocks(&mut pools, &mut tbl_s1, 0, 256).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_s1, &mut st_s1, &p_spill, 0, 256, || vec![0x51; 64]);
+        cache.release_lane(&mut pools, &mut tbl_s1, &mut st_s1);
+        assert_eq!(cache.evict_all_starts_for_test(&mut pools), 1);
+
+        let mut win_blks: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("blk-w-") && n.ends_with(".blk"))
+            })
+            .collect();
+        win_blks.sort();
+        assert_eq!(win_blks.len(), 4);
+        std::fs::remove_file(win_blks.last().unwrap()).unwrap();
+
+        let mut p_restore = p_spill.clone();
+        p_restore.extend(71_000u32..71_032);
+        let mut tbl_s2 = crate::blocks::BlockTable::new(16).unwrap();
+        let mut st_s2 = LaneBlockState::default();
+        let b_res = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_s2, &mut st_s2, 9, &p_restore);
+        assert_eq!(b_res.restoring_target, Some(256));
+        let mut completed = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while completed.is_empty() && Instant::now() < deadline {
+            cache.wait_restore_activity(Duration::from_millis(20));
+            let tp: *mut crate::blocks::BlockTable = &mut tbl_s2;
+            let sp_ptr: *mut LaneBlockState = &mut st_s2;
+            completed = cache.poll_restores(&mut pools, |idx| (idx == 0).then_some((&(), tp, sp_ptr)));
+        }
+        assert_eq!(completed.len(), 1);
+        assert!(completed[0].matched.is_none());
+        cache.release_lane(&mut pools, &mut tbl_s2, &mut st_s2);
+
+        // 2. Trigger ApproxScopeCap (1), HostBudget (2), and Shutdown (1) evictions on approximate starts.
+        for (idx, card) in [(0u32, "mc1"), (1u32, "mc2")] {
+            let owner = block_cache::approx_twin("msalt", 1, Some(card));
+            let p: Vec<u32> = (0..64u32).map(|i| 72_000 + idx * 1000 + i).collect();
+            let mut tbl = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl, &mut st, 1, &p);
+            st.stitched_approx = true;
+            cache.enter_approx_path(&pools, &tbl, &mut st, &p);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &p, 0, 64, || vec![0x61; 512]);
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+        }
+        cache.set_max_retained_host_bytes(0);
+        {
+            let owner = block_cache::approx_twin("msalt", 2, Some("mc3"));
+            let p: Vec<u32> = (0..64u32).map(|i| 75_000 + i).collect();
+            let mut tbl = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl, &mut st, 2, &p);
+            st.stitched_approx = true;
+            cache.enter_approx_path(&pools, &tbl, &mut st, &p);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &p, 0, 64, || vec![0x62; 512]);
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+        }
+        cache.set_max_retained_host_bytes(512 * 1024);
+        {
+            let owner = block_cache::approx_twin("msalt", 1, Some("mc4"));
+            let p: Vec<u32> = (0..64u32).map(|i| 76_000 + i).collect();
+            let mut tbl = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl, &mut st, 1, &p);
+            st.stitched_approx = true;
+            cache.enter_approx_path(&pools, &tbl, &mut st, &p);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &p, 0, 64, || vec![0x63; 512]);
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+        }
+        cache.shutdown(&mut pools);
+
+        cx.live.retained_host_budget_bytes.store(cache.max_retained_host_bytes(), Ordering::Relaxed);
+        cx.live.publish_cache_stats(cache.stats());
+
+        // Without spill_telemetry, /health key set is 100% identical to baseline.
+        let health_after_no_spill_keys = {
+            let (_, b) = health_response_with_auth(&cx, t0, true);
+            let mut k: Vec<String> = serde_json::from_str::<Value>(&b).unwrap().as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(health_after_no_spill_keys, health_before_keys);
+
+        let sp = Arc::new(SpillTelemetry::default());
+        sp.sync_from(&cache);
+        cx.spill_telemetry = Some(sp);
+        cx.operator_key = Some("operator-secret".into());
+
+        // Check both snapshot_line (metrics-YYYYMMDD.jsonl) and GET /metrics.
+        let sink = FakeSink::default();
+        let mut cadence = live::Cadence::new(Duration::from_secs(10));
+        let snap = snapshot_line(&cx, &mut cadence, live::SampleKind::Periodic, t0 + Duration::from_secs(10), 1_795_000_010_000, fixed_os(), &sink);
+
+        let cfg = test_conn_config(clock.clone());
+        let head = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nAuthorization: Bearer operator-secret\r\n\r\n".to_string();
+        let (io, st_io) = ScriptedConnIo::new(head, Vec::new(), clock);
+        serve_one_connection(&cx, io, &cfg);
+        let raw_http = String::from_utf8(st_io.lock().unwrap().written.clone()).unwrap();
+        assert!(raw_http.starts_with("HTTP/1.1 200"), "unexpected /metrics status: {raw_http}");
+        let http_body = raw_http.split_once("\r\n\r\n").unwrap().1;
+        let http_metrics: Value = serde_json::from_str(http_body).unwrap();
+
+        for (label, doc) in [("snapshot_line", &snap), ("GET /metrics", &http_metrics)] {
+            let obj = doc.as_object().unwrap();
+            for (k, v) in obj {
+                let numeric = v.is_u64()
+                    || v.as_array().is_some_and(|a| a.iter().all(Value::is_u64))
+                    || (matches!(k.as_str(), "os_on_ac_power" | "os_battery_percent") && v.is_null());
+                assert!(numeric, "{label}: {k} must be numeric, got {v}");
+            }
+            assert_eq!(obj["retained_host_budget_bytes"], 512 * 1024, "{label}");
+            assert_eq!(obj["reuse_evictions_pool_pressure_total"], 1, "{label}");
+            assert_eq!(obj["reuse_evictions_host_budget_total"], 2, "{label}");
+            assert_eq!(obj["reuse_evictions_approx_scope_cap_total"], 1, "{label}");
+            assert_eq!(obj["reuse_evictions_stale_invalid_total"], 0, "{label}");
+            assert_eq!(obj["reuse_evictions_shutdown_total"], 1, "{label}");
+            assert_eq!(obj["spill_starts_spilled_total"], 1, "{label}");
+            assert_eq!(obj["spill_restores_total"], 0, "{label}: start restore did not complete");
+            assert_eq!(obj["spill_restores_failed_total"], 1, "{label}: failed restore counted distinctly");
+            assert!(obj["spill_restore_wall_us_total"].is_u64(), "{label}");
+            assert_eq!(obj["spill_bytes_max"], max_spill_bytes, "{label}");
+            assert!(obj["spill_bytes_used"].is_u64(), "{label}");
+            assert_eq!(obj["spill_writes_total"], 9, "{label}");
+            assert!(obj["spill_bytes_written_total"].as_u64().unwrap() > 0, "{label}");
+            assert!(obj["spill_write_wall_us_total"].is_u64(), "{label}");
+            assert!(
+                obj["spill_reads_hit_total"].as_u64().unwrap() >= 5,
+                "{label}: early .blk reads hit disk while spill_restores_total == 0"
+            );
+            assert_eq!(obj["spill_reads_miss_total"], 1, "{label}");
+            assert!(obj["spill_bytes_read_total"].as_u64().unwrap() > 0, "{label}");
+            assert!(obj["spill_read_wall_us_total"].is_u64(), "{label}");
+        }
+
+        // /health must remain completely untouched by the new operator metrics fields.
+        for authed in [false, true] {
+            let (_, hbody) = health_response_with_auth(&cx, t0, authed);
+            let hobj = serde_json::from_str::<Value>(&hbody).unwrap();
+            let hmap = hobj.as_object().unwrap();
+            for forbidden in [
+                "retained_host_budget_bytes",
+                "reuse_evictions_pool_pressure_total",
+                "reuse_evictions_host_budget_total",
+                "reuse_evictions_approx_scope_cap_total",
+                "reuse_evictions_stale_invalid_total",
+                "reuse_evictions_shutdown_total",
+                "spill_restores_failed_total",
+                "spill_restore_wall_us_total",
+                "spill_bytes_max",
+                "spill_writes_total",
+                "spill_write_wall_us_total",
+                "spill_reads_hit_total",
+                "spill_reads_miss_total",
+                "spill_bytes_read_total",
+                "spill_read_wall_us_total",
+            ] {
+                assert!(
+                    !hmap.contains_key(forbidden),
+                    "/health (authed={authed}) must not expose operator metric {forbidden}: {hbody}"
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

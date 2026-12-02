@@ -292,9 +292,14 @@ struct SpillTelemetry {
     last_restore_us: AtomicU64,
     restore_us_total: AtomicU64,
     bytes_written: AtomicU64,
+    write_us_total: AtomicU64,
     writes_committed: AtomicU64,
     reads_hit: AtomicU64,
+    reads_miss: AtomicU64,
+    bytes_read: AtomicU64,
+    read_us_total: AtomicU64,
     bytes_used: AtomicU64,
+    bytes_max: AtomicU64,
 }
 
 impl SpillTelemetry {
@@ -306,13 +311,18 @@ impl SpillTelemetry {
         self.corrupt_fallbacks.store(cs.corrupt_fallbacks, Ordering::Relaxed);
         self.last_restore_us.store(cs.last_restore_us, Ordering::Relaxed);
         self.restore_us_total.store(cs.restore_us_total, Ordering::Relaxed);
+        self.reads_hit.store(cs.spill_reads_hit, Ordering::Relaxed);
+        self.reads_miss.store(cs.spill_reads_miss, Ordering::Relaxed);
+        self.bytes_read.store(cs.spill_bytes_read, Ordering::Relaxed);
+        self.read_us_total.store(cs.spill_read_us_total, Ordering::Relaxed);
         if let Some(store) = cache.spill_store() {
             let ss = store.stats();
             self.bytes_written.store(ss.bytes_written, Ordering::Relaxed);
+            self.write_us_total.store(ss.write_us_total, Ordering::Relaxed);
             self.corrupt_files_removed.store(ss.corrupt_files_removed, Ordering::Relaxed);
             self.writes_committed.store(ss.writes_committed, Ordering::Relaxed);
-            self.reads_hit.store(ss.reads_hit, Ordering::Relaxed);
             self.bytes_used.store(store.used_bytes(), Ordering::Relaxed);
+            self.bytes_max.store(store.max_bytes(), Ordering::Relaxed);
         }
     }
 }
@@ -416,6 +426,7 @@ impl ThinkBudget {
 }
 /// to a request's connection: a token, a sign of life after each prefill step (a send that fails means the client is gone),
 /// the end, or a refusal
+#[allow(clippy::large_enum_variant)]
 enum Ev {
     Tok(u32),
     Alive,
@@ -593,7 +604,15 @@ impl LaneS {
         {
             let mut pools = eng.block_pool().borrow_mut();
             let mut tbl = self.lane.block_table().borrow_mut();
-            cache.release_lane(&mut pools, &mut tbl, &mut self.blocks);
+            let committed_len = self.blocks.written;
+            let committed_toks = if !active.history.is_empty() && committed_len <= active.history.len() {
+                Some(&active.history[..committed_len])
+            } else if committed_len <= active.job.toks.len() {
+                Some(&active.job.toks[..committed_len])
+            } else {
+                None
+            };
+            cache.release_lane_with_toks(&mut pools, &mut tbl, &mut self.blocks, committed_toks);
         }
         eng.on(&self.lane).reset();
         metrics.lock().unwrap_or_else(|e| e.into_inner()).release(Instant::now());
@@ -1394,6 +1413,7 @@ fn publish_live_cache(
     }
     live.publish_cache_stats(cache.stats());
     live.retained_host_bytes.store(cache.retained_host_bytes(), Ordering::Relaxed);
+    live.retained_host_budget_bytes.store(cache.max_retained_host_bytes(), Ordering::Relaxed);
     live.retained_starts.store(cache.retained_start_count() as u64, Ordering::Relaxed);
     let now = Instant::now();
     if !force && last_scan.is_some_and(|t| now.saturating_duration_since(t) < live::POOL_SCAN_EVERY) {
@@ -1512,7 +1532,121 @@ fn shutdown_with_nonterminal_gpu(
     eng.pin_nonterminal_step(cb, lanes.into_iter().map(|l| l.lane).collect());
 }
 
-fn cleanup_scheduler(eng: &Engine, lanes: &mut [LaneS], cache: &mut ServeBlockCache) {
+struct AdmitReuseBind {
+    start: usize,
+    restoring_target: Option<usize>,
+    cs: Option<Vec<u8>>,
+    reuse: timing::ReuseSnapshot,
+}
+
+fn admit_reuse_bind(
+    cache: &mut ServeBlockCache,
+    pools: &mut crate::blocks::BlockPools,
+    lane: usize,
+    tbl: &mut crate::blocks::BlockTable,
+    blocks: &mut LaneBlockState,
+    ns: u64,
+    toks: &[u32],
+) -> AdmitReuseBind {
+    let owner = blocks.owner;
+    let common_prefix = cache.ingress_common_prefix(ns, owner, toks);
+    let observed_prior = cache.observe_prior(owner, toks);
+    let outcome = cache.begin_admit_bind_in_namespace(pools, lane, tbl, blocks, ns, toks);
+    blocks.observed_prior = observed_prior;
+    let (start, restoring_target, cs, source, restore_at) = match outcome {
+        AdmitBindOutcome::Immediate(Some((matched_at, cs))) => (
+            matched_at,
+            None,
+            Some(cs),
+            if blocks.stitched_approx { "approx" } else { "exact" },
+            matched_at,
+        ),
+        AdmitBindOutcome::Immediate(None) => (0, None, None, "none", 0),
+        AdmitBindOutcome::Restoring { target_pos } => (0, Some(target_pos), None, "none", 0),
+    };
+    let matched_sealed: &[crate::prefix::SealedId] = if restore_at > 0 { &blocks.sealed } else { &[] };
+    let (miss_reason, first_divergent_pos) =
+        ServeBlockCache::classify_observed_reuse(owner, restore_at, false, observed_prior, matched_sealed);
+    AdmitReuseBind {
+        start,
+        restoring_target,
+        cs,
+        reuse: timing::ReuseSnapshot {
+            source,
+            common_prefix,
+            restore_at,
+            prefilled_rows: 0,
+            restore_ms: 0,
+            owner_bound: owner != 0,
+            miss_reason,
+            first_divergent_pos,
+        },
+    }
+}
+
+fn apply_completed_restore_reuse(
+    reuse: &mut timing::ReuseSnapshot,
+    blocks: &LaneBlockState,
+    owner: u64,
+    c: &block_cache::CompletedRestore,
+) {
+    match c.matched {
+        Some((matched_at, _)) => {
+            reuse.source = if c.corrupt_fallback {
+                if blocks.stitched_approx { "approx" } else { "exact" }
+            } else {
+                "spill"
+            };
+            reuse.restore_at = matched_at;
+            let (mr, div) = ServeBlockCache::classify_observed_reuse(
+                owner,
+                matched_at,
+                false,
+                blocks.observed_prior,
+                &blocks.sealed,
+            );
+            reuse.miss_reason = mr;
+            reuse.first_divergent_pos = div;
+        }
+        None => {
+            reuse.source = "none";
+            reuse.restore_at = 0;
+            let (mr, div) =
+                ServeBlockCache::classify_observed_reuse(owner, 0, true, blocks.observed_prior, &[]);
+            reuse.miss_reason = mr;
+            reuse.first_divergent_pos = div;
+        }
+    }
+}
+
+fn apply_rebind_reuse(
+    reuse: &mut timing::ReuseSnapshot,
+    blocks: &LaneBlockState,
+    owner: u64,
+    matched_at: usize,
+) {
+    if matched_at > 0 {
+        reuse.source = if blocks.stitched_approx { "approx" } else { "exact" };
+        reuse.restore_at = matched_at;
+        let (mr, div) = ServeBlockCache::classify_observed_reuse(
+            owner,
+            matched_at,
+            false,
+            blocks.observed_prior,
+            &blocks.sealed,
+        );
+        reuse.miss_reason = mr;
+        reuse.first_divergent_pos = div;
+    }
+}
+
+fn cleanup_scheduler(
+    eng: &Engine,
+    lanes: &mut [LaneS],
+    cache: &mut ServeBlockCache,
+    live: &LiveCounters,
+    spill_telemetry: Option<&SpillTelemetry>,
+) {
     let mut pools = eng.block_pool().borrow_mut();
     cache.cancel_all_restores(&mut pools);
     for l in lanes.iter_mut() {
@@ -1521,6 +1655,11 @@ fn cleanup_scheduler(eng: &Engine, lanes: &mut [LaneS], cache: &mut ServeBlockCa
         cache.release_lane(&mut pools, &mut tbl, &mut l.blocks);
     }
     cache.shutdown(&mut pools);
+    drop(pools);
+    if let Some(st) = spill_telemetry {
+        st.sync_from(cache);
+    }
+    publish_live_cache(live, cache, eng, &mut None, true);
 }
 
 fn complete_ready_restores(
@@ -1562,11 +1701,12 @@ fn complete_ready_restores(
                 c.lane, a.job.seq
             );
         }
+        apply_completed_restore_reuse(&mut a.timing.reuse, &l.blocks, a.job.approx_owner, &c);
         match c.matched {
             Some((matched_at, cs)) => {
                 eng.on(&l.lane).set_cs(&cs);
                 a.n_past = matched_at;
-                a.cached = matched_at;
+                a.cached = if l.blocks.stitched_approx { 0 } else { matched_at };
                 *checkpoints_sealed = true;
             }
             None => {
@@ -1872,7 +2012,7 @@ fn scheduler(
                 Ok(j) => queue.push_back(QueuedJob::new(j)),
                 Err(_) => {
                     health.mark_stopped();
-                    cleanup_scheduler(eng, &mut lanes, &mut cache);
+                    cleanup_scheduler(eng, &mut lanes, &mut cache, &live, spill_telemetry);
                     return;
                 }
             }
@@ -1884,7 +2024,7 @@ fn scheduler(
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     health.mark_stopped();
-                    cleanup_scheduler(eng, &mut lanes, &mut cache);
+                    cleanup_scheduler(eng, &mut lanes, &mut cache, &live, spill_telemetry);
                     return;
                 }
             }
@@ -2029,31 +2169,21 @@ fn scheduler(
                 #[cfg(test)]
                 let restoring = planner.state(i);
                 health.begin_step(prep_began);
-                let common_prefix = cache.ingress_common_prefix(j_ns, j.approx_owner, &j.toks);
                 let (start, restoring_target) = {
                     let l = &mut lanes[i];
                     let mut pools = eng.block_pool().borrow_mut();
-                    let outcome = {
+                    let bound = {
                         let mut tbl = l.lane.block_table().borrow_mut();
                         l.blocks.owner = j.approx_owner;
-                        cache.begin_admit_bind_in_namespace(&mut pools, i, &mut tbl, &mut l.blocks, j_ns, &j.toks)
+                        admit_reuse_bind(&mut cache, &mut pools, i, &mut tbl, &mut l.blocks, j_ns, &j.toks)
                     };
-                    match outcome {
-                        AdmitBindOutcome::Immediate(Some((matched_at, cs))) => {
-                            eng.on(&l.lane).set_cs(&cs);
-                            timing.reuse.source = if l.blocks.stitched_approx { "approx" } else { "exact" };
-                            (matched_at, None)
-                        }
-                        AdmitBindOutcome::Immediate(None) => {
-                            eng.on(&l.lane).reset();
-                            timing.reuse.source = "none";
-                            (0, None)
-                        }
-                        AdmitBindOutcome::Restoring { target_pos } => {
-                            timing.reuse.source = "spill";
-                            (0, Some(target_pos))
-                        }
+                    if let Some(cs) = &bound.cs {
+                        eng.on(&l.lane).set_cs(cs);
+                    } else if bound.restoring_target.is_none() {
+                        eng.on(&l.lane).reset();
                     }
+                    timing.reuse = bound.reuse;
+                    (bound.start, bound.restoring_target)
                 };
                 eng.on(&lanes[i].lane).set_tokens(0, &j.toks);
                 health.end_step_ok(Instant::now());
@@ -2068,8 +2198,8 @@ fn scheduler(
                 let think = ThinkBudget::new(j.thinking_budget);
                 let tool_grammar =
                     j.tool_catalog.as_ref().map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()));
-                // Approximate reuse seals decode-written blocks into the twin chain, which needs the generated tokens.
-                let track_history = dspark_rt.is_some() || (cache.approx_retain_enabled() && j.approx_owner != 0);
+                // Approximate reuse and owner prior-turn divergence tracking need the committed token sequence.
+                let track_history = dspark_rt.is_some() || j.approx_owner != 0;
                 let history = if track_history { j.toks.to_vec() } else { Vec::new() };
                 let stitch_plans: VecDeque<block_cache::StitchSpanPlan> =
                     // A lane resumed from an approximate start never stitches again: stitches never chain.
@@ -2079,9 +2209,6 @@ fn scheduler(
                     } else {
                         VecDeque::new()
                     };
-                timing.reuse.common_prefix = common_prefix;
-                timing.reuse.restore_at = restoring_target.unwrap_or(start);
-                timing.reuse.owner_bound = j.approx_owner != 0;
                 // `cached` (and the API's `cached_tokens`) stays exact-only: an approximate resume reports 0, and is
                 // never a singleflight follower or rebind candidate.
                 let approx_resumed = timing.reuse.source == "approx";
@@ -2192,6 +2319,7 @@ fn scheduler(
                             eng.on(&l.lane).set_cs(&cs);
                             a.n_past = matched_at;
                             a.cached = matched_at;
+                            apply_rebind_reuse(&mut a.timing.reuse, &l.blocks, a.job.approx_owner, matched_at);
                             if cache.kv_stitch_enabled() {
                                 a.stitch_plans =
                                     cache.plan_stitches(&pools, a.job.cache_namespace, &a.job.toks, matched_at).into();
@@ -3408,7 +3536,7 @@ fn scheduler(
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => {
                             health.mark_stopped();
-                            cleanup_scheduler(eng, &mut lanes, &mut cache);
+                            cleanup_scheduler(eng, &mut lanes, &mut cache, &live, spill_telemetry);
                             return;
                         }
                     }
@@ -5121,6 +5249,7 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
         put(&mut obj, "process_footprint_bytes", bytes);
     }
     put(&mut obj, "retained_host_bytes", live.retained_host_bytes.load(Ordering::Relaxed));
+    put(&mut obj, "retained_host_budget_bytes", live.retained_host_budget_bytes.load(Ordering::Relaxed));
     put(&mut obj, "retained_starts", live.retained_starts.load(Ordering::Relaxed));
     put(&mut obj, "kv_window_slots_used", live.kv_window_slots_used.load(Ordering::Relaxed));
     put(&mut obj, "kv_window_slots_capacity", live.kv_window_slots_capacity.load(Ordering::Relaxed));
@@ -5128,8 +5257,14 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     put(&mut obj, "kv_full_slots_capacity", live.kv_full_slots_capacity.load(Ordering::Relaxed));
     if let Some(sp) = &cx.spill_telemetry {
         put(&mut obj, "spill_bytes_used", sp.bytes_used.load(Ordering::Relaxed));
+        put(&mut obj, "spill_bytes_max", sp.bytes_max.load(Ordering::Relaxed));
         put(&mut obj, "spill_writes_total", sp.writes_committed.load(Ordering::Relaxed));
         put(&mut obj, "spill_bytes_written_total", sp.bytes_written.load(Ordering::Relaxed));
+        put(&mut obj, "spill_write_wall_us_total", sp.write_us_total.load(Ordering::Relaxed));
+        put(&mut obj, "spill_reads_hit_total", sp.reads_hit.load(Ordering::Relaxed));
+        put(&mut obj, "spill_reads_miss_total", sp.reads_miss.load(Ordering::Relaxed));
+        put(&mut obj, "spill_bytes_read_total", sp.bytes_read.load(Ordering::Relaxed));
+        put(&mut obj, "spill_read_wall_us_total", sp.read_us_total.load(Ordering::Relaxed));
     }
     live.insert_reuse(&mut obj);
     os.insert(&mut obj);
@@ -5499,16 +5634,7 @@ fn record_delivery(
                 status_code: turn.status_code,
                 generation_finish_reason: turn.generation_finish_reason.map(str::to_owned),
                 delivery_status: Some(delivery),
-                reuse: turn.reuse.map(|r| {
-                    json!({
-                        "source": r.source,
-                        "common_prefix": r.common_prefix,
-                        "restore_at": r.restore_at,
-                        "prefilled_rows": r.prefilled_rows,
-                        "restore_ms": r.restore_ms,
-                        "owner_bound": r.owner_bound,
-                    })
-                }),
+                reuse: turn.reuse.map(timing::ReuseSnapshot::to_json),
                 sched: turn.sched.clone(),
             },
         });
@@ -7111,6 +7237,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     let health = Arc::new(SchedulerHealth::new(Instant::now()));
     let live = Arc::new(LiveCounters::default());
     live.epoch.store(crate::record::now_ms(), Ordering::Relaxed);
+    live.retained_host_budget_bytes.store(retained_host_budget_bytes, Ordering::Relaxed);
     if o.metrics_snapshot_secs > 0 || o.operator_key.is_some() {
         live.enable();
         live::spawn_power_watch(Arc::downgrade(&live));
@@ -15941,6 +16068,676 @@ mod tests {
                 3,
                 "3 scheduler decode dispatches must contribute exactly 3 batch outcomes"
             );
+        }
+    }
+
+    #[test]
+    fn reuse_telemetry_same_owner_continuation_and_prompt_end_diverged() {
+        // Scenario 1 (Same-owner return):
+        // 1a: Turn 2 continues Turn 1's prompt (6164 tokens, PROMPT start 6144) + reply (to 6220, turn-end start 6208)
+        //     cleanly -> source == "approx", owner_bound == true, restore_at == 6208 > 0, miss_reason == "hit_reply_end",
+        //     "first_divergent_pos" absent (None).
+        // 1b: Turn 2 matches Turn 1's prompt (6164 tokens, PROMPT start 6144) while diverging right at 6164
+        //     (simulated stripped reasoning_content) -> source == "approx", restore_at == 6144,
+        //     miss_reason == "hit_prompt_end_diverged", first_divergent_pos == Some(6164).
+        let mut pools = crate::blocks::BlockPools::with_capacities(128, 64, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_approx_retain(true);
+        let ns = 7u64;
+        let owner = block_cache::approx_twin("telemetry-salt", ns, Some("card-s1"));
+
+        let run_turn1 = |cache: &mut ServeBlockCache, pools: &mut crate::blocks::BlockPools| -> Vec<u32> {
+            let prompt1: Vec<u32> = (0..6164u32).map(|i| 10_000 + i).collect();
+            let mut tbl = crate::blocks::BlockTable::new(128).unwrap();
+            let mut st = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(cache, pools, 0, &mut tbl, &mut st, ns, &prompt1);
+            st.stitched_approx = true;
+            cache.enter_approx_path(pools, &tbl, &mut st, &prompt1);
+            let mut cur = 0usize;
+            while cur < prompt1.len() {
+                let step_len = (prompt1.len() - cur).min(crate::blocks::BLOCK);
+                cache.ensure_span_blocks(pools, &mut tbl, cur, step_len).unwrap();
+                cache.finish_prefill_span(pools, &mut tbl, &mut st, &prompt1, cur, step_len, || vec![0x41; 32]);
+                cur += step_len;
+            }
+            let mut hist = prompt1;
+            for pos in 6164usize..6220 {
+                hist.push(50_000 + (pos - 6164) as u32);
+                cache.ensure_span_blocks(pools, &mut tbl, pos, 1).unwrap();
+                cache.finish_decode_span(pools, &mut tbl, &mut st, pos);
+                cache.seal_decode_block(pools, &tbl, &mut st, &hist, pos, || vec![0x42; 32]);
+            }
+            cache.release_lane_with_toks(pools, &mut tbl, &mut st, Some(&hist));
+            hist
+        };
+
+        let hist1 = run_turn1(&mut cache, &mut pools);
+
+        // Subcase 1a: clean continuation past 6220
+        let mut turn2_clean = hist1.clone();
+        turn2_clean.extend(90_000u32..90_040);
+        let mut tbl2a = crate::blocks::BlockTable::new(128).unwrap();
+        let mut st2a = LaneBlockState { owner, ..Default::default() };
+        let b2a = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2a, &mut st2a, ns, &turn2_clean);
+        assert_eq!(b2a.reuse.source, "approx");
+        assert!(b2a.reuse.owner_bound);
+        assert_eq!(b2a.reuse.restore_at, 6208);
+        assert_eq!(b2a.reuse.miss_reason, "hit_reply_end");
+        assert_eq!(b2a.reuse.first_divergent_pos, None);
+        let j2a = b2a.reuse.to_json();
+        assert_eq!(j2a["source"], "approx");
+        assert_eq!(j2a["owner_bound"], true);
+        assert_eq!(j2a["restore_at"], 6208);
+        assert_eq!(j2a["miss_reason"], "hit_reply_end");
+        assert!(j2a.get("first_divergent_pos").is_none(), "clean continuation must omit first_divergent_pos: {j2a}");
+        cache.release_lane(&mut pools, &mut tbl2a, &mut st2a);
+
+        // Subcase 1b: Turn 2 matches prompt [0..6164) and diverges right at 6164 (stripped reasoning_content)
+        let mut turn2_stripped: Vec<u32> = hist1[..6164].to_vec();
+        turn2_stripped.push(77_777); // diverges right at 6164!
+        turn2_stripped.extend(91_000u32..91_060);
+        let mut tbl2b = crate::blocks::BlockTable::new(128).unwrap();
+        let mut st2b = LaneBlockState { owner, ..Default::default() };
+        let b2b = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2b, &mut st2b, ns, &turn2_stripped);
+        assert_eq!(b2b.reuse.source, "approx");
+        assert!(b2b.reuse.owner_bound);
+        assert_eq!(b2b.reuse.restore_at, 6144);
+        assert_eq!(b2b.reuse.miss_reason, "hit_prompt_end_diverged");
+        assert_eq!(b2b.reuse.first_divergent_pos, Some(6164));
+        let j2b = b2b.reuse.to_json();
+        assert_eq!(j2b["miss_reason"], "hit_prompt_end_diverged");
+        assert_eq!(j2b["first_divergent_pos"], 6164);
+        cache.release_lane(&mut pools, &mut tbl2b, &mut st2b);
+        cache.shutdown(&mut pools);
+    }
+
+    #[test]
+    fn reuse_telemetry_edited_return_reports_exact_first_divergent_pos() {
+        // Scenario 2 (Edited return):
+        // - Editing token 37 (< 64) of Turn 1's still-resident prompt -> source == "none", restore_at == 0,
+        //   miss_reason == "miss_diverged", first_divergent_pos == Some(37).
+        // - Editing token 150 after an exact/approx start at 128 -> restore_at == 128,
+        //   miss_reason == "hit_prefix_diverged", first_divergent_pos == Some(150).
+        let mut pools = crate::blocks::BlockPools::with_capacities(32, 32, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_approx_retain(true);
+        let ns = 3u64;
+        let owner = block_cache::approx_twin("edit-salt", ns, Some("card-s2"));
+
+        let p_early: Vec<u32> = (0..128u32).map(|i| 20_000 + i).collect();
+        let mut tbl0 = crate::blocks::BlockTable::new(16).unwrap();
+        let mut st0 = LaneBlockState { owner, ..Default::default() };
+        let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl0, &mut st0, ns, &p_early);
+        cache.ensure_span_blocks(&mut pools, &mut tbl0, 0, 128).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl0, &mut st0, &p_early, 0, 128, || vec![0x11; 16]);
+        cache.release_lane_with_toks(&mut pools, &mut tbl0, &mut st0, Some(&p_early));
+
+        let p_turn1: Vec<u32> = (0..256u32).map(|i| 20_000 + i).collect();
+        let mut tbl1 = crate::blocks::BlockTable::new(16).unwrap();
+        let mut st1 = LaneBlockState { owner, ..Default::default() };
+        let b1 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &p_turn1);
+        assert_eq!(b1.start, 128);
+        cache.ensure_span_blocks(&mut pools, &mut tbl1, 128, 128).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &p_turn1, 128, 128, || vec![0x22; 16]);
+        cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&p_turn1));
+
+        // Subcase 2a: edit token 37 (< 64)
+        let mut edited_37 = p_turn1.clone();
+        edited_37[37] = 999_999;
+        edited_37.extend(30_000u32..30_020);
+        let mut tbl2a = crate::blocks::BlockTable::new(16).unwrap();
+        let mut st2a = LaneBlockState { owner, ..Default::default() };
+        let b2a = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2a, &mut st2a, ns, &edited_37);
+        assert_eq!(b2a.reuse.source, "none");
+        assert_eq!(b2a.reuse.restore_at, 0);
+        assert_eq!(b2a.reuse.miss_reason, "miss_diverged");
+        assert_eq!(b2a.reuse.first_divergent_pos, Some(37));
+        let j2a = b2a.reuse.to_json();
+        assert_eq!(j2a["source"], "none");
+        assert_eq!(j2a["restore_at"], 0);
+        assert_eq!(j2a["miss_reason"], "miss_diverged");
+        assert_eq!(j2a["first_divergent_pos"], 37);
+        cache.release_lane(&mut pools, &mut tbl2a, &mut st2a);
+
+        // Subcase 2b: edit token 150 (after resident start at 128, before Turn 1's 256 end)
+        let mut edited_150 = p_turn1.clone();
+        edited_150[150] = 888_888;
+        edited_150.extend(31_000u32..31_020);
+        let mut tbl2b = crate::blocks::BlockTable::new(16).unwrap();
+        let mut st2b = LaneBlockState { owner, ..Default::default() };
+        let b2b = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2b, &mut st2b, ns, &edited_150);
+        assert_eq!(b2b.reuse.restore_at, 128);
+        assert_eq!(b2b.reuse.miss_reason, "hit_prefix_diverged");
+        assert_eq!(b2b.reuse.first_divergent_pos, Some(150));
+        let j2b = b2b.reuse.to_json();
+        assert_eq!(j2b["restore_at"], 128);
+        assert_eq!(j2b["miss_reason"], "hit_prefix_diverged");
+        assert_eq!(j2b["first_divergent_pos"], 150);
+        cache.release_lane(&mut pools, &mut tbl2b, &mut st2b);
+        cache.shutdown(&mut pools);
+    }
+
+    #[test]
+    fn reuse_telemetry_evicted_prior_turn_keeps_unknown_divergence_missing() {
+        // Scenario 3 (Evicted state with no previous comparison):
+        // Turn 1's saved starts are evicted under pool pressure (evictions_pool_pressure increments,
+        // evictions_host_budget and evictions_approx_scope_cap stay 0), removing Turn 1's chain from EntryTree;
+        // Turn 2 arrives -> source == "none", restore_at == 0, miss_reason == "miss_evicted",
+        // and first_divergent_pos is None (absent in JSON — unknown divergence stays missing!).
+        let mut pools = crate::blocks::BlockPools::with_capacities(2, 2, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_approx_retain(true);
+        let ns = 5u64;
+        let owner = block_cache::approx_twin("evict-salt", ns, Some("card-s3"));
+
+        let turn1: Vec<u32> = (0..128u32).map(|i| 40_000 + i).collect();
+        let mut tbl1 = crate::blocks::BlockTable::new(8).unwrap();
+        let mut st1 = LaneBlockState { owner, ..Default::default() };
+        let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &turn1);
+        st1.stitched_approx = true;
+        cache.enter_approx_path(&pools, &tbl1, &mut st1, &turn1);
+        cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 128).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &turn1, 0, 128, || vec![0x33; 16]);
+        cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&turn1));
+
+        let other: Vec<u32> = (0..128u32).map(|i| 60_000 + i).collect();
+        let mut tbl_other = crate::blocks::BlockTable::new(8).unwrap();
+        let mut st_other = LaneBlockState::default();
+        let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_other, &mut st_other, ns, &other);
+        cache.ensure_span_blocks(&mut pools, &mut tbl_other, 0, 128).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_other, &mut st_other, &other, 0, 128, || vec![0x44; 16]);
+        cache.release_lane(&mut pools, &mut tbl_other, &mut st_other);
+
+        let snap = cache.memory_snapshot(&pools);
+        assert_eq!(snap.evictions_pool_pressure, 1);
+        assert_eq!(snap.evictions_host_budget, 0);
+        assert_eq!(snap.evictions_approx_scope_cap, 0);
+
+        let mut turn2 = turn1.clone();
+        turn2[10] = 777_777;
+        turn2.extend(41_000u32..41_032);
+        let mut tbl2 = crate::blocks::BlockTable::new(8).unwrap();
+        let mut st2 = LaneBlockState { owner, ..Default::default() };
+        let b2 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, ns, &turn2);
+        assert_eq!(b2.reuse.source, "none");
+        assert_eq!(b2.reuse.restore_at, 0);
+        assert_eq!(b2.reuse.miss_reason, "miss_evicted");
+        assert_eq!(b2.reuse.first_divergent_pos, None);
+        let j2 = b2.reuse.to_json();
+        assert_eq!(j2["source"], "none");
+        assert_eq!(j2["restore_at"], 0);
+        assert_eq!(j2["miss_reason"], "miss_evicted");
+        assert!(
+            j2.get("first_divergent_pos").is_none(),
+            "evicted comparison must omit first_divergent_pos instead of inventing 0: {j2}"
+        );
+        cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+        cache.shutdown(&mut pools);
+    }
+
+    #[test]
+    fn reuse_telemetry_partial_disk_read_hit_with_failed_restore_and_singleflight_rebind() {
+        // Scenario 4 (Disk read-hit without successful restore + singleflight rebind actual outcome):
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("reuse-spill-fail-{}-{}", std::process::id(), startup_nonce()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut pools = crate::blocks::BlockPools::with_capacities(8, 8, 2).unwrap();
+            let store = crate::spill::SpillStore::open_with_kvb(&dir, 64 * 1024 * 1024, pools.full.kvb()).unwrap();
+            let mut cache = ServeBlockCache::with_spill_compat_sparse(store, None, None, 0, 0xCAFE);
+            let ns = 11u64;
+            let owner = block_cache::approx_twin("spill-salt", ns, Some("card-s4"));
+
+            let p1: Vec<u32> = (0..256u32).map(|i| 80_000 + i).collect();
+            let mut tbl1 = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st1 = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &p1);
+            cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 256).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &p1, 0, 256, || vec![0x55; 32]);
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&p1));
+
+            assert_eq!(cache.evict_all_starts_for_test(&mut pools), 1);
+            let snap_after_spill = cache.memory_snapshot(&pools);
+            assert_eq!(snap_after_spill.starts_spilled, 1);
+            assert!(snap_after_spill.spill_bytes_written > 0);
+            assert!(snap_after_spill.spill_writes_committed >= 8);
+
+            let mut blk_files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("blk-w-") && n.ends_with(".blk"))
+                })
+                .collect();
+            blk_files.sort();
+            assert_eq!(blk_files.len(), 4, "expected 4 window .blk files, got {}", blk_files.len());
+            std::fs::remove_file(blk_files.last().unwrap()).unwrap();
+
+            let mut p2 = p1.clone();
+            p2.extend(81_000u32..81_032);
+            let mut tbl2 = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st2 = LaneBlockState { owner, ..Default::default() };
+            let mut b2 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, ns, &p2);
+            assert_eq!(b2.restoring_target, Some(256));
+            assert_eq!(b2.reuse.source, "none");
+            assert_eq!(b2.reuse.restore_at, 0);
+
+            let mut completed = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while completed.is_empty() && Instant::now() < deadline {
+                cache.wait_restore_activity(Duration::from_millis(20));
+                let tp: *mut crate::blocks::BlockTable = &mut tbl2;
+                let sp_ptr: *mut LaneBlockState = &mut st2;
+                completed = cache.poll_restores(&mut pools, |idx| (idx == 0).then_some((&(), tp, sp_ptr)));
+            }
+            assert_eq!(completed.len(), 1);
+            assert!(completed[0].matched.is_none());
+            apply_completed_restore_reuse(&mut b2.reuse, &st2, owner, &completed[0]);
+            assert_eq!(b2.reuse.source, "none");
+            assert_eq!(b2.reuse.restore_at, 0);
+            assert_eq!(b2.reuse.miss_reason, "miss_restore_failed");
+
+            let snap_after_fail = cache.memory_snapshot(&pools);
+            assert!(snap_after_fail.spill_reads_hit > 0, "early .blk reads hit disk");
+            assert!(snap_after_fail.spill_bytes_read > 0, "early .blk bytes read > 0");
+            assert_eq!(snap_after_fail.starts_restored, 0, "start restore did NOT complete");
+            assert_eq!(snap_after_fail.restores_failed, 1, "failed start restore counted distinctly");
+            cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+
+            let sf_leader: Vec<u32> = (0..128u32).map(|i| 85_000 + i).collect();
+            let mut sf_follower = sf_leader.clone();
+            sf_follower.extend(86_000u32..86_016);
+            let mut tbl_l = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st_l = LaneBlockState::default();
+            let mut tbl_f = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st_f = LaneBlockState::default();
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_l, &mut st_l, ns, &sf_leader);
+            let mut bf = admit_reuse_bind(&mut cache, &mut pools, 1, &mut tbl_f, &mut st_f, ns, &sf_follower);
+            assert_eq!((bf.reuse.source, bf.reuse.restore_at), ("none", 0));
+            cache.ensure_span_blocks(&mut pools, &mut tbl_l, 0, 128).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl_l, &mut st_l, &sf_leader, 0, 128, || vec![0x66; 32]);
+            let (rebound_at, _) = cache
+                .rebind_if_deeper_match(&mut pools, &mut tbl_f, &mut st_f, &sf_follower, 0)
+                .expect("follower should rebind to 128");
+            apply_rebind_reuse(&mut bf.reuse, &st_f, 0, rebound_at);
+            assert_eq!(bf.reuse.source, "exact");
+            assert_eq!(bf.reuse.restore_at, 128);
+            assert_eq!(bf.reuse.miss_reason, "hit_shared_prefix");
+            cache.release_lane(&mut pools, &mut tbl_l, &mut st_l);
+            cache.release_lane(&mut pools, &mut tbl_f, &mut st_f);
+            cache.shutdown(&mut pools);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_snapshot_tracks_occupancy_eviction_causes_and_keeps_health_private() {
+        // Scenario 5 (Snapshot occupancy, evictions by cause, and /health privacy):
+        let mut pools = crate::blocks::BlockPools::with_capacities(4, 4, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_approx_retain(true);
+        cache.set_max_approx_starts_per_scope(1);
+        cache.set_max_retained_host_bytes(1024 * 1024);
+
+        let snap0 = cache.memory_snapshot(&pools);
+        assert_eq!(snap0.window_slots_used, 0);
+        assert_eq!(snap0.window_slots_capacity, 4);
+        assert_eq!(snap0.full_slots_used, 0);
+        assert_eq!(snap0.full_slots_capacity, 4);
+        assert_eq!(snap0.retained_host_budget_bytes, 1024 * 1024);
+
+        let owner1 = block_cache::approx_twin("s5", 1, Some("c1"));
+        let owner2 = block_cache::approx_twin("s5", 1, Some("c2"));
+        for (idx, owner) in [(0u32, owner1), (1u32, owner2)] {
+            let p: Vec<u32> = (0..64u32).map(|i| 95_000 + idx * 1000 + i).collect();
+            let mut tbl = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl, &mut st, 1, &p);
+            st.stitched_approx = true;
+            cache.enter_approx_path(&pools, &tbl, &mut st, &p);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &p, 0, 64, || vec![0x77; 2048]);
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+        }
+        let snap1 = cache.memory_snapshot(&pools);
+        assert_eq!(snap1.window_slots_used, 1);
+        assert_eq!(snap1.full_slots_used, 1);
+        assert!(snap1.window_slots_bytes_used > 0);
+        assert!(snap1.full_slots_bytes_used > 0);
+        assert!(snap1.retained_host_bytes >= 2048);
+        assert_eq!(snap1.retained_starts, 1);
+        assert_eq!(snap1.approx_retained_starts, 1);
+        assert_eq!(snap1.evictions_approx_scope_cap, 1);
+        assert_eq!(snap1.evictions_pool_pressure, 0);
+        assert_eq!(snap1.evictions_host_budget, 0);
+
+        cache.set_max_retained_host_bytes(0);
+        let p3: Vec<u32> = (0..64u32).map(|i| 98_000 + i).collect();
+        let mut tbl3 = crate::blocks::BlockTable::new(8).unwrap();
+        let mut st3 = LaneBlockState::default();
+        let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl3, &mut st3, 1, &p3);
+        cache.ensure_span_blocks(&mut pools, &mut tbl3, 0, 64).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl3, &mut st3, &p3, 0, 64, || vec![0x88; 512]);
+        cache.release_lane(&mut pools, &mut tbl3, &mut st3);
+
+        let snap2 = cache.memory_snapshot(&pools);
+        let delta = snap2.delta_since(&snap1);
+        assert_eq!(snap2.evictions_host_budget, 2);
+        assert_eq!(delta.evictions_host_budget, 2);
+        assert_eq!(delta.evictions_approx_scope_cap, 0);
+        assert!(snap2.to_json().is_object() && delta.to_json().is_object());
+
+        let (mut cx, _jrx) = admission_test_ctx_with(2, 1, Duration::from_secs(1), 2);
+        cx.key = Some("secret-k".into());
+        cx.stitch_telemetry = Some(Arc::new(StitchTelemetry::new(true)));
+        cx.live.enable();
+        cx.live.retained_host_budget_bytes.store(cache.max_retained_host_bytes(), Ordering::Relaxed);
+        cx.live.publish_cache_stats(cache.stats());
+        for authed in [false, true] {
+            let (_, body) = health_response_with_auth(&cx, Instant::now(), authed);
+            let hv: Value = serde_json::from_str(&body).unwrap();
+            let obj = hv.as_object().unwrap();
+            for forbidden in [
+                "window_slots_used",
+                "full_slots_used",
+                "retained_host_bytes",
+                "retained_starts",
+                "approx_retained_starts",
+                "evictions_pool_pressure",
+                "evictions_host_budget",
+                "evictions_approx_scope_cap",
+                "evictions_stale_invalid",
+                "evictions_shutdown",
+                "restores_failed",
+                "approx_start_matches",
+                "approx_cached_tokens_total",
+                "miss_reason",
+                "first_divergent_pos",
+            ] {
+                assert!(
+                    !obj.contains_key(forbidden),
+                    "/health (authed={authed}) must not expose dynamic reuse/memory field {forbidden}: {body}"
+                );
+            }
+        }
+        cache.shutdown(&mut pools);
+    }
+
+    #[test]
+    fn reuse_telemetry_diverged_request_hitting_deeper_shared_exact_start_is_hit_prefix_diverged() {
+        // Stella Finding 1a: owner prior turn saved reply_saved_pos = 128; incoming request for owner diverges at 37
+        // and binds to a shared exact start at 192 on that edited branch -> must report "hit_prefix_diverged" with
+        // first_divergent_pos == Some(37), never "hit_reply_end".
+        let mut pools = crate::blocks::BlockPools::with_capacities(32, 32, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_approx_retain(true);
+        let ns = 7u64;
+        let owner = block_cache::approx_twin("f1a-salt", ns, Some("card-f1a"));
+
+        let prompt1: Vec<u32> = (0..80u32).map(|i| 110_000 + i).collect();
+        let mut tbl1 = crate::blocks::BlockTable::new(16).unwrap();
+        let mut st1 = LaneBlockState { owner, ..Default::default() };
+        let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &prompt1);
+        st1.stitched_approx = true;
+        cache.enter_approx_path(&pools, &tbl1, &mut st1, &prompt1);
+        cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 64).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &prompt1, 0, 64, || vec![0x21; 32]);
+        cache.ensure_span_blocks(&mut pools, &mut tbl1, 64, 16).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &prompt1, 64, 16, || vec![0x22; 32]);
+        let mut hist1 = prompt1.clone();
+        for pos in 80usize..140 {
+            hist1.push(115_000 + (pos - 80) as u32);
+            cache.ensure_span_blocks(&mut pools, &mut tbl1, pos, 1).unwrap();
+            cache.finish_decode_span(&mut pools, &mut tbl1, &mut st1, pos);
+            cache.seal_decode_block(&mut pools, &tbl1, &mut st1, &hist1, pos, || vec![0x23; 32]);
+        }
+        cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&hist1));
+
+        let mut edited_192: Vec<u32> = prompt1[..37].to_vec();
+        edited_192.push(999_999);
+        edited_192.extend((38..192u32).map(|i| 120_000 + i));
+        let mut tbl_sh = crate::blocks::BlockTable::new(16).unwrap();
+        let mut st_sh = LaneBlockState::default();
+        let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_sh, &mut st_sh, ns, &edited_192);
+        cache.ensure_span_blocks(&mut pools, &mut tbl_sh, 0, 192).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_sh, &mut st_sh, &edited_192, 0, 192, || vec![0x24; 32]);
+        cache.release_lane(&mut pools, &mut tbl_sh, &mut st_sh);
+
+        let mut req = edited_192;
+        req.extend(130_000u32..130_028);
+        let mut tbl2 = crate::blocks::BlockTable::new(16).unwrap();
+        let mut st2 = LaneBlockState { owner, ..Default::default() };
+        let b2 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, ns, &req);
+        assert_eq!(b2.reuse.source, "exact");
+        assert_eq!(b2.reuse.restore_at, 192);
+        assert_eq!(b2.reuse.first_divergent_pos, Some(37));
+        assert_eq!(b2.reuse.miss_reason, "hit_prefix_diverged");
+        cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+        cache.shutdown(&mut pools);
+    }
+
+    #[test]
+    fn reuse_telemetry_evicted_prior_hitting_unrelated_exact_start_is_hit_shared_prefix_and_preserves_spill_continuity() {
+        // Stella Finding 1b: owner checkpoints at 64 / 128 are evicted & pruned (first_divergent_pos == None),
+        // then incoming request matches an unrelated exact start at 192 -> must report "hit_shared_prefix",
+        // while a genuine SSD spill restore of owner's own spilled checkpoint preserves "hit_prompt_end".
+        {
+            let mut pools = crate::blocks::BlockPools::with_capacities(3, 3, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            cache.set_approx_retain(true);
+            let ns = 11u64;
+            let owner = block_cache::approx_twin("f1b-salt", ns, Some("card-f1b"));
+
+            let prompt1: Vec<u32> = (0..80u32).map(|i| 140_000 + i).collect();
+            let mut tbl1 = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st1 = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &prompt1);
+            st1.stitched_approx = true;
+            cache.enter_approx_path(&pools, &tbl1, &mut st1, &prompt1);
+            cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &prompt1, 0, 64, || vec![0x31; 32]);
+            cache.ensure_span_blocks(&mut pools, &mut tbl1, 64, 16).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &prompt1, 64, 16, || vec![0x32; 32]);
+            let mut hist1 = prompt1;
+            for pos in 80usize..140 {
+                hist1.push(145_000 + (pos - 80) as u32);
+                cache.ensure_span_blocks(&mut pools, &mut tbl1, pos, 1).unwrap();
+                cache.finish_decode_span(&mut pools, &mut tbl1, &mut st1, pos);
+                cache.seal_decode_block(&mut pools, &tbl1, &mut st1, &hist1, pos, || vec![0x33; 32]);
+            }
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&hist1));
+
+            let unrelated_192: Vec<u32> = (0..192u32).map(|i| 150_000 + i).collect();
+            let mut tbl_u = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st_u = LaneBlockState::default();
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_u, &mut st_u, ns, &unrelated_192);
+            cache.ensure_span_blocks(&mut pools, &mut tbl_u, 0, 192).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl_u, &mut st_u, &unrelated_192, 0, 192, || vec![0x34; 32]);
+            cache.release_lane(&mut pools, &mut tbl_u, &mut st_u);
+
+            let mut req = unrelated_192;
+            req.extend(155_000u32..155_028);
+            let mut tbl2 = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st2 = LaneBlockState { owner, ..Default::default() };
+            let b2 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, ns, &req);
+            assert_eq!(b2.reuse.source, "exact");
+            assert_eq!(b2.reuse.restore_at, 192);
+            assert_eq!(b2.reuse.first_divergent_pos, None);
+            assert_eq!(b2.reuse.miss_reason, "hit_shared_prefix");
+            cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+            cache.shutdown(&mut pools);
+        }
+
+        // Genuine SSD spill restore of owner's own spilled checkpoint preserves "hit_prompt_end".
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("reuse-spill-cont-{}-{}", std::process::id(), startup_nonce()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut pools = crate::blocks::BlockPools::with_capacities(8, 8, 2).unwrap();
+            let store = crate::spill::SpillStore::open_with_kvb(&dir, 64 * 1024 * 1024, pools.full.kvb()).unwrap();
+            let mut cache = ServeBlockCache::with_spill_compat_sparse(store, None, None, 0, 0xABCD);
+            let ns = 12u64;
+            let owner = block_cache::approx_twin("f1b-spill", ns, Some("card-f1b-sp"));
+
+            let p_sp1: Vec<u32> = (0..128u32).map(|i| 158_000 + i).collect();
+            let mut tbl1 = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st1 = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &p_sp1);
+            cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 128).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &p_sp1, 0, 128, || vec![0x35; 32]);
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&p_sp1));
+            assert_eq!(cache.evict_all_starts_for_test(&mut pools), 1);
+
+            let mut p_sp2 = p_sp1;
+            p_sp2.extend(159_000u32..159_032);
+            let mut tbl2 = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st2 = LaneBlockState { owner, ..Default::default() };
+            let mut b2 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, ns, &p_sp2);
+            assert_eq!(b2.restoring_target, Some(128));
+            let mut completed = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while completed.is_empty() && Instant::now() < deadline {
+                cache.wait_restore_activity(Duration::from_millis(20));
+                let tp: *mut crate::blocks::BlockTable = &mut tbl2;
+                let sp_ptr: *mut LaneBlockState = &mut st2;
+                completed = cache.poll_restores(&mut pools, |idx| (idx == 0).then_some((&(), tp, sp_ptr)));
+            }
+            assert_eq!(completed.len(), 1);
+            assert!(completed[0].matched.is_some());
+            apply_completed_restore_reuse(&mut b2.reuse, &st2, owner, &completed[0]);
+            assert_eq!(b2.reuse.source, "spill");
+            assert_eq!(b2.reuse.restore_at, 128);
+            assert_eq!(b2.reuse.first_divergent_pos, None);
+            assert_eq!(b2.reuse.miss_reason, "hit_prompt_end");
+            cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+            cache.shutdown(&mut pools);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reuse_telemetry_evicting_older_checkpoint_preserves_unsealed_prior_turn() {
+        // Stella Finding 2c: Turn 1 saves checkpoint (both approx and card_lease > 0 exact, with ns != 0),
+        // Turn 2 runs an unsealed < 64-token turn, then Turn 1's old checkpoint is evicted:
+        // - Turn 3 continuing Turn 2 must report "miss_prior_unsealed" (never "miss_evicted")
+        // - Turn 3 diverging inside Turn 2's unsealed tokens must report "miss_diverged" with exact first_divergent_pos.
+        for approx_mode in [true, false] {
+            let mut pools = crate::blocks::BlockPools::with_capacities(8, 8, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            if approx_mode {
+                cache.set_approx_retain(true);
+            } else {
+                cache.set_card_lease(Duration::from_secs(60));
+            }
+            let ns = 13u64;
+            let owner = block_cache::approx_twin("f2c-salt", ns, Some("card-f2c"));
+
+            let turn1: Vec<u32> = (0..128u32).map(|i| 160_000 + i).collect();
+            let mut tbl1 = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st1 = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &turn1);
+            if approx_mode {
+                st1.stitched_approx = true;
+                cache.enter_approx_path(&pools, &tbl1, &mut st1, &turn1);
+            }
+            cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 128).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &turn1, 0, 128, || vec![0x41; 32]);
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&turn1));
+
+            let turn2: Vec<u32> = (0..40u32).map(|i| 170_000 + i).collect();
+            let mut tbl2 = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st2 = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, ns, &turn2);
+            if approx_mode {
+                st2.stitched_approx = true;
+                cache.enter_approx_path(&pools, &tbl2, &mut st2, &turn2);
+            }
+            cache.ensure_span_blocks(&mut pools, &mut tbl2, 0, 40).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl2, &mut st2, &turn2, 0, 40, || vec![0x42; 32]);
+            cache.release_lane_with_toks(&mut pools, &mut tbl2, &mut st2, Some(&turn2));
+
+            assert_eq!(cache.evict_all_starts_for_test(&mut pools), 1);
+
+            let mut turn3_cont = turn2.clone();
+            turn3_cont.extend(171_000u32..171_012);
+            let mut tbl3a = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st3a = LaneBlockState { owner, ..Default::default() };
+            let b3a = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl3a, &mut st3a, ns, &turn3_cont);
+            assert_eq!(b3a.reuse.restore_at, 0, "approx_mode={approx_mode}");
+            assert_eq!(b3a.reuse.first_divergent_pos, None, "approx_mode={approx_mode}");
+            assert_eq!(b3a.reuse.miss_reason, "miss_prior_unsealed", "approx_mode={approx_mode}");
+            cache.release_lane(&mut pools, &mut tbl3a, &mut st3a);
+
+            let mut turn3_div = turn2;
+            turn3_div[17] = 888_888;
+            turn3_div.extend(172_000u32..172_012);
+            let mut tbl3b = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st3b = LaneBlockState { owner, ..Default::default() };
+            let b3b = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl3b, &mut st3b, ns, &turn3_div);
+            assert_eq!(b3b.reuse.restore_at, 0, "approx_mode={approx_mode}");
+            assert_eq!(b3b.reuse.first_divergent_pos, Some(17), "approx_mode={approx_mode}");
+            assert_eq!(b3b.reuse.miss_reason, "miss_diverged", "approx_mode={approx_mode}");
+            cache.release_lane(&mut pools, &mut tbl3b, &mut st3b);
+            cache.shutdown(&mut pools);
+        }
+    }
+
+    #[test]
+    fn reuse_telemetry_evicting_superseded_checkpoint_keeps_surviving_prior_unevicted() {
+        // Stella Finding 2d: Turn 1 saves sid_old, Turn 2 saves sid_new on a diverged branch, then sid_old is evicted
+        // while sid_new survives -> observe_prior must report evicted == false and any_saved_start_missing == false.
+        for approx_mode in [true, false] {
+            let mut pools = crate::blocks::BlockPools::with_capacities(4, 4, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            if approx_mode {
+                cache.set_approx_retain(true);
+            } else {
+                cache.set_card_lease(Duration::from_secs(60));
+            }
+            let ns = 17u64;
+            let owner = block_cache::approx_twin("f2d-salt", ns, Some("card-f2d"));
+
+            let turn1: Vec<u32> = (0..128u32).map(|i| 180_000 + i).collect();
+            let mut tbl1 = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st1 = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &turn1);
+            if approx_mode {
+                st1.stitched_approx = true;
+                cache.enter_approx_path(&pools, &tbl1, &mut st1, &turn1);
+            }
+            cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 128).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &turn1, 0, 128, || vec![0x51; 32]);
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&turn1));
+
+            let turn2: Vec<u32> = (0..128u32).map(|i| 190_000 + i).collect();
+            let mut tbl2 = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st2 = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, ns, &turn2);
+            if approx_mode {
+                st2.stitched_approx = true;
+                cache.enter_approx_path(&pools, &tbl2, &mut st2, &turn2);
+            }
+            cache.ensure_span_blocks(&mut pools, &mut tbl2, 0, 128).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl2, &mut st2, &turn2, 0, 128, || vec![0x52; 32]);
+            cache.release_lane_with_toks(&mut pools, &mut tbl2, &mut st2, Some(&turn2));
+            assert_eq!(cache.retained_start_count(), 2);
+
+            let mut tbl_ev = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st_ev = LaneBlockState::default();
+            cache.ensure_span_blocks(&mut pools, &mut tbl_ev, 0, 128).unwrap();
+            cache.release_lane(&mut pools, &mut tbl_ev, &mut st_ev);
+            assert_eq!(cache.retained_start_count(), 1, "approx_mode={approx_mode}");
+
+            let mut turn2_cont = turn2;
+            turn2_cont.extend(191_000u32..191_016);
+            let obs = cache.observe_prior(owner, &turn2_cont);
+            assert!(!obs.evicted, "approx_mode={approx_mode}");
+            assert!(!obs.any_saved_start_missing, "approx_mode={approx_mode}");
+            cache.shutdown(&mut pools);
         }
     }
 }

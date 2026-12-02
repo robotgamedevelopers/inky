@@ -78,6 +78,7 @@ pub(super) struct LiveCounters {
     lane_seqs: Mutex<Vec<u64>>,
     steps: [StepCounters; 3],
     pub(super) retained_host_bytes: AtomicU64,
+    pub(super) retained_host_budget_bytes: AtomicU64,
     pub(super) retained_starts: AtomicU64,
     pub(super) kv_window_slots_used: AtomicU64,
     pub(super) kv_window_slots_capacity: AtomicU64,
@@ -206,7 +207,14 @@ impl LiveCounters {
             ("reuse_ikv_quarantined_total", cs.ikv_quarantined),
             ("reuse_starts_saved_total", cs.start_points_saved),
             ("reuse_starts_evicted_total", cs.start_points_evicted),
+            ("reuse_evictions_pool_pressure_total", cs.evictions_pool_pressure),
+            ("reuse_evictions_host_budget_total", cs.evictions_host_budget),
+            ("reuse_evictions_approx_scope_cap_total", cs.evictions_approx_scope_cap),
+            ("reuse_evictions_stale_invalid_total", cs.evictions_stale_invalid),
+            ("reuse_evictions_shutdown_total", cs.evictions_shutdown),
             ("spill_restores_total", cs.starts_restored),
+            ("spill_restores_failed_total", cs.restores_failed),
+            ("spill_restore_wall_us_total", cs.restore_us_total),
             ("spill_starts_spilled_total", cs.starts_spilled),
         ] {
             put(obj, k, v);

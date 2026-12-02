@@ -17,8 +17,11 @@ struct DiskEntry {
 pub struct SpillStoreStats {
     pub writes_committed: u64,
     pub bytes_written: u64,
+    pub write_us_total: u64,
     pub reads_hit: u64,
     pub reads_miss: u64,
+    pub bytes_read: u64,
+    pub read_us_total: u64,
     pub corrupt_files_removed: u64,
     pub disk_gc_evictions: u64,
     pub over_budget_drops: u64,
@@ -1059,6 +1062,7 @@ impl SpillStore {
         let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self.dir.join(key.tmp_filename(pid, nonce));
 
+        let write_began = std::time::Instant::now();
         let write_result = (|| -> io::Result<()> {
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);
@@ -1106,8 +1110,10 @@ impl SpillStore {
         let seq = self.next_lru();
         self.entries.insert(key, DiskEntry { bytes: total_bytes, lru_seq: seq });
         self.used_bytes = self.used_bytes.saturating_add(total_bytes);
+        let write_us = write_began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         self.stats.writes_committed += 1;
         self.stats.bytes_written = self.stats.bytes_written.saturating_add(total_bytes);
+        self.stats.write_us_total = self.stats.write_us_total.saturating_add(write_us);
 
         Ok((WriteOutcome::Written { on_disk_bytes: total_bytes }, evicted))
     }
@@ -1125,6 +1131,7 @@ impl SpillStore {
     /// Apply bookkeeping (LRU touch, hit/miss/corrupt counters, and unlinking corrupt `.blk`
     /// files) for a [`RawDiskRead`] completed by a background restore worker.
     pub fn apply_raw_read(&mut self, key: SpillKey, raw: RawDiskRead) -> ReadOutcome {
+        self.stats.read_us_total = self.stats.read_us_total.saturating_add(raw.elapsed_us);
         if let Some(file_len) = raw.observed_file_len {
             let entry = self.entries.entry(key).or_insert(DiskEntry { bytes: 0, lru_seq: 0 });
             self.used_bytes = self.used_bytes.saturating_sub(entry.bytes).saturating_add(file_len);
@@ -1136,6 +1143,9 @@ impl SpillStore {
                 let entry = self.entries.entry(key).or_insert(DiskEntry { bytes: 0, lru_seq: 0 });
                 entry.lru_seq = seq;
                 self.stats.reads_hit += 1;
+                if let Some(file_len) = raw.observed_file_len {
+                    self.stats.bytes_read = self.stats.bytes_read.saturating_add(file_len);
+                }
             }
             ReadOutcome::Miss(reason) => {
                 if raw.is_corrupt {
@@ -1264,11 +1274,24 @@ pub struct RawDiskRead {
     pub outcome: ReadOutcome,
     pub observed_file_len: Option<u64>,
     pub is_corrupt: bool,
+    pub elapsed_us: u64,
 }
 
 /// Standalone `pread` + SHA-256 verification of a `.blk` file inside `dir`.
 /// Safe to execute on a background restore worker thread without blocking the scheduler.
 pub fn read_block_from_dir(
+    dir: &Path,
+    kvb: u32,
+    key: SpillKey,
+    expected_kv_len: Option<usize>,
+) -> RawDiskRead {
+    let began = std::time::Instant::now();
+    let mut raw = read_block_from_dir_inner(dir, kvb, key, expected_kv_len);
+    raw.elapsed_us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    raw
+}
+
+fn read_block_from_dir_inner(
     dir: &Path,
     kvb: u32,
     key: SpillKey,
@@ -1293,6 +1316,7 @@ pub fn read_block_from_dir(
                     outcome: ReadOutcome::Miss(MissReason::NotRegularFile),
                     observed_file_len: None,
                     is_corrupt: true,
+                    elapsed_us: 0,
                 };
             }
             let reason = if e.kind() == io::ErrorKind::NotFound {
@@ -1304,6 +1328,7 @@ pub fn read_block_from_dir(
                 outcome: ReadOutcome::Miss(reason),
                 observed_file_len: None,
                 is_corrupt: false,
+                elapsed_us: 0,
             };
         }
     };
@@ -1317,6 +1342,7 @@ pub fn read_block_from_dir(
                 outcome: ReadOutcome::Miss(MissReason::IoReadError),
                 observed_file_len: None,
                 is_corrupt: true,
+                    elapsed_us: 0,
             };
         }
     };
@@ -1325,6 +1351,7 @@ pub fn read_block_from_dir(
             outcome: ReadOutcome::Miss(MissReason::NotRegularFile),
             observed_file_len: None,
             is_corrupt: true,
+                    elapsed_us: 0,
         };
     }
     let file_len = meta.len();
@@ -1332,6 +1359,7 @@ pub fn read_block_from_dir(
         outcome: ReadOutcome::Miss(reason),
         observed_file_len: Some(file_len),
         is_corrupt: true,
+                    elapsed_us: 0,
     };
     if file_len < SPILL_HEADER_LEN as u64 {
         return miss_corrupt(MissReason::TruncatedHeader);
@@ -1419,6 +1447,7 @@ pub fn read_block_from_dir(
         }),
         observed_file_len: Some(file_len),
         is_corrupt: false,
+                elapsed_us: 0,
     }
 }
 
