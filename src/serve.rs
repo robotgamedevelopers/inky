@@ -12535,8 +12535,8 @@ mod tests {
         let run_single_job = |job: Job, cache: &mut ServeBlockCache, pools: &mut BlockPools| {
             assert!(cache.can_admit_in_namespace(pools, &[], 0, job.cache_namespace, &job.toks, job.max, 512));
             let mut tbl = BlockTable::new(32).unwrap();
-            let mut st = LaneBlockState::default().with_namespace(job.cache_namespace);
-            let _ = cache.match_and_bind(pools, &mut tbl, &mut st, &job.toks);
+            let mut st = LaneBlockState::default();
+            let _ = cache.match_and_bind_in_namespace(pools, &mut tbl, &mut st, job.cache_namespace, &job.toks);
             cache.ensure_span_blocks(pools, &mut tbl, 0, pf_end).unwrap();
             cache.finish_prefill_span(pools, &mut tbl, &mut st, &job.toks, 0, pf_end, || vec![0u8; 16]);
             job.out.send(Ev::Tok(eos)).unwrap();
@@ -12608,8 +12608,8 @@ mod tests {
         // Admit & prefill Request A on Lane 0 (keep pinned in flight!).
         assert!(cache.can_admit_in_namespace(&pools, &[], 0, job_a.cache_namespace, &job_a.toks, job_a.max, 512));
         let mut tbl_a = BlockTable::new(32).unwrap();
-        let mut st_a = LaneBlockState::default().with_namespace(job_a.cache_namespace);
-        let _ = cache.match_and_bind(&mut pools, &mut tbl_a, &mut st_a, &job_a.toks);
+        let mut st_a = LaneBlockState::default();
+        let _ = cache.match_and_bind_in_namespace(&mut pools, &mut tbl_a, &mut st_a, job_a.cache_namespace, &job_a.toks);
         cache.ensure_span_blocks(&mut pools, &mut tbl_a, 0, pf_end).unwrap();
         cache.finish_prefill_span(&mut pools, &mut tbl_a, &mut st_a, &job_a.toks, 0, pf_end, || vec![0u8; 16]);
 
