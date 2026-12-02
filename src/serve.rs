@@ -17762,6 +17762,127 @@ mod tests {
     }
 
     #[test]
+    fn overlong_prompt_rejection_bounds_token_measurement_and_reports_over_cap() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-bounded-overflow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let (mut cx, _jrx) = admission_test_ctx(2);
+        cx.ctx = 64;
+        cx.preprocess = PermitPool::new(1);
+        cx.recorder = Some(rec.clone());
+        // prompt_limit = 64 - 3 = 61; bounded overflow cap = 61 + 4096 = 4157.
+
+        // 1. Moderate overflow (<= 4157 tokens) still reports exact token count on both routes.
+        let mod_chat = json!({
+            "max_tokens": 4,
+            "messages": [{"role": "user", "content": "x".repeat(200)}]
+        });
+        let expected_mod_chat_len = render(&cx.tk, &cx.sp, &mod_chat, &cx.effort).unwrap().len();
+        assert!(expected_mod_chat_len > 61 && expected_mod_chat_len <= 4157);
+        let mut resp1 = Vec::new();
+        chat_with_card(&cx, &mod_chat, Some("card-ovf-mod"), &mut resp1).unwrap();
+        let resp1_s = String::from_utf8(resp1).unwrap();
+        assert!(resp1_s.starts_with("HTTP/1.1 400 "), "{resp1_s}");
+        assert!(
+            resp1_s.contains(&format!("context full: {expected_mod_chat_len} prompt tokens exceeds 61 maximum")),
+            "moderate chat overflow must report exact prompt tokens: {resp1_s}"
+        );
+
+        let mod_msg = json!({
+            "max_tokens": 4,
+            "messages": [{"role": "user", "content": "y".repeat(200)}]
+        });
+        let expected_mod_msg_len = render_messages(&cx, &mod_msg, usize::MAX).unwrap().len();
+        assert!(expected_mod_msg_len > 61 && expected_mod_msg_len <= 4157);
+        let mut resp2 = Vec::new();
+        messages(&cx, &mod_msg, &mut resp2).unwrap();
+        let resp2_s = String::from_utf8(resp2).unwrap();
+        assert!(resp2_s.starts_with("HTTP/1.1 400 "), "{resp2_s}");
+        assert!(
+            resp2_s.contains(&format!("prompt is too long: {expected_mod_msg_len} tokens > 61 maximum")),
+            "moderate messages overflow must report exact prompt tokens: {resp2_s}"
+        );
+
+        // 2. Huge overflow (> 4157 tokens) bounds token measurement at 4157, reports `over 4157`,
+        // records `4158` (`overflow_cap + 1`), and releases preprocess + lane permits immediately.
+        let huge_chat = json!({
+            "max_tokens": 4,
+            "messages": [{"role": "user", "content": "x".repeat(6000)}]
+        });
+        let expected_huge_chat_len = render(&cx.tk, &cx.sp, &huge_chat, &cx.effort).unwrap().len();
+        assert!(expected_huge_chat_len > 6000);
+        let mut resp3 = Vec::new();
+        chat_with_card(&cx, &huge_chat, Some("card-ovf-huge"), &mut resp3).unwrap();
+        let resp3_s = String::from_utf8(resp3).unwrap();
+        assert!(resp3_s.starts_with("HTTP/1.1 400 "), "{resp3_s}");
+        assert!(
+            resp3_s.contains("context full: over 4157 prompt tokens exceeds 61 maximum (64 per lane with 1 to generate and 2 reserved)"),
+            "huge chat overflow must bound measurement at 4157 and report 'over 4157': {resp3_s}"
+        );
+
+        let huge_msg = json!({
+            "max_tokens": 4,
+            "messages": [{"role": "user", "content": "y".repeat(6000)}]
+        });
+        let expected_huge_msg_len = render_messages(&cx, &huge_msg, usize::MAX).unwrap().len();
+        assert!(expected_huge_msg_len > 6000);
+        let mut resp4 = Vec::new();
+        messages(&cx, &huge_msg, &mut resp4).unwrap();
+        let resp4_s = String::from_utf8(resp4).unwrap();
+        assert!(resp4_s.starts_with("HTTP/1.1 400 "), "{resp4_s}");
+        assert!(
+            resp4_s.contains("prompt is too long: over 4157 tokens > 61 maximum"),
+            "huge messages overflow must bound measurement at 4157 and report 'over 4157': {resp4_s}"
+        );
+
+        // 3. Trailing malformed message past `overflow_cap + 1` is never reached because the
+        // single bounded render aborts at 4158 tokens instead of scanning the full prompt.
+        let huge_chat_short_circuit = json!({
+            "max_tokens": 4,
+            "messages": [
+                {"role": "user", "content": "z".repeat(6000)},
+                {"role": "bogus"}
+            ]
+        });
+        let mut resp5 = Vec::new();
+        chat_with_card(&cx, &huge_chat_short_circuit, Some("card-ovf-huge"), &mut resp5).unwrap();
+        let resp5_s = String::from_utf8(resp5).unwrap();
+        assert!(resp5_s.starts_with("HTTP/1.1 400 "), "{resp5_s}");
+        assert!(
+            resp5_s.contains("context full: over 4157 prompt tokens exceeds 61 maximum (64 per lane with 1 to generate and 2 reserved)"),
+            "bounded render must stop before trailing message past 4157 tokens: {resp5_s}"
+        );
+
+        assert_eq!(cx.admission.admitted(), 0, "lane admission permit must be released on overflow");
+        assert!(cx.preprocess.acquire().is_some(), "single preprocess permit must be released immediately");
+
+        drop(cx);
+        drop(rec);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        assert_eq!(files.len(), 1);
+        let entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].response.status_code, 400);
+        assert_eq!(entries[0].response.finish_reason, "context_overflow");
+        assert_eq!(entries[0].response.prompt_tokens, expected_mod_chat_len);
+        assert_eq!(entries[1].response.status_code, 400);
+        assert_eq!(entries[1].response.finish_reason, "context_overflow");
+        assert_eq!(entries[1].response.prompt_tokens, expected_mod_msg_len);
+        assert_eq!(entries[2].response.status_code, 400);
+        assert_eq!(entries[2].response.finish_reason, "context_overflow");
+        assert_eq!(entries[2].response.prompt_tokens, 4158);
+        assert_eq!(entries[3].response.status_code, 400);
+        assert_eq!(entries[3].response.finish_reason, "context_overflow");
+        assert_eq!(entries[3].response.prompt_tokens, 4158);
+        assert_eq!(entries[4].response.status_code, 400);
+        assert_eq!(entries[4].response.finish_reason, "context_overflow");
+        assert_eq!(entries[4].response.prompt_tokens, 4158);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn thinking_and_answer_tokens_and_think_budget_are_recorded_per_turn_and_in_metrics() {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
