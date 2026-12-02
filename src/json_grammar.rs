@@ -10,8 +10,11 @@ use serde_json::Value;
 use std::sync::Arc;
 
 const MAX_DEPTH_CAP: usize = 32;
-const MAX_SCHEMAS: usize = 64;
-const MAX_FIXED_STRINGS: usize = 128;
+/// Compiled object schemas per request: each tool takes a wrapper, its arguments and one per nested
+/// object property, so an agent's 40-odd tools need well over 64. Indices are `u16`.
+const MAX_SCHEMAS: usize = 4096;
+/// One fixed string per tool name.
+const MAX_FIXED_STRINGS: usize = 1024;
 const MAX_SCHEMA_PROPS: usize = 64;
 const NO_SCHEMA: u16 = u16::MAX;
 const NO_FIXED_STR: u16 = u16::MAX;
@@ -780,16 +783,25 @@ impl StrSubState {
     }
 }
 
+/// Most integer digits a number may carry: 19 fit `u64` (and `i64` below 9.2e18), so serde_json
+/// reads them back exactly rather than as a rounded `f64`.
+const MAX_INT_DIGITS: u8 = 19;
+/// Largest decimal magnitude a number may reach: with `m` integer digits and exponent `e`, the
+/// value is below `10^(m + e)`, so `m + e <= 308` stays under `f64::MAX` (~1.8e308) and
+/// serde_json parses it (it refuses an overflowing literal, which would make the call unparsed).
+const MAX_DECIMAL_MAGNITUDE: u16 = 308;
+
+/// `mag` is the count of integer digits (0 for a leading `0`), carried so the exponent can be bounded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NumStage {
     Sign,
     Zero,
     Int { digits: u8 },
-    FracNeedDigit,
-    Frac { digits: u8 },
-    ExpSignOrDigit,
-    ExpNeedDigit,
-    Exp { digits: u8 },
+    FracNeedDigit { mag: u8 },
+    Frac { digits: u8, mag: u8 },
+    ExpSignOrDigit { mag: u8 },
+    ExpNeedDigit { mag: u8, neg: bool },
+    Exp { digits: u8, val: u16, mag: u8, neg: bool },
 }
 
 impl NumStage {
@@ -801,98 +813,73 @@ impl NumStage {
         )
     }
 
+    /// The exponent after appending digit `d`, if the number stays parseable.
+    #[inline]
+    fn exp_digit(digits: u8, val: u16, mag: u8, neg: bool, d: u8) -> Option<Self> {
+        if digits >= 4 {
+            return None;
+        }
+        let next = val * 10 + u16::from(d);
+        if !neg && u16::from(mag) + next > MAX_DECIMAL_MAGNITUDE {
+            return None;
+        }
+        Some(Self::Exp { digits: digits + 1, val: next, mag, neg })
+    }
+
     #[inline]
     fn step_digit_or_part(&mut self, b: u8, int_only: bool) -> bool {
-        match *self {
+        let next = match *self {
             Self::Sign => match b {
                 // Disallow `-0` for `int_only` so Rust `serde_json` `i64`/`as_i64` consumers never receive float `-0.0`.
-                b'0' if !int_only => {
-                    *self = Self::Zero;
-                    true
-                }
-                b'1'..=b'9' => {
-                    *self = Self::Int { digits: 1 };
-                    true
-                }
-                _ => false,
+                b'0' if !int_only => Some(Self::Zero),
+                b'1'..=b'9' => Some(Self::Int { digits: 1 }),
+                _ => None,
             },
-            Self::Zero => {
-                if int_only {
-                    return false;
-                }
-                match b {
-                    b'.' => {
-                        *self = Self::FracNeedDigit;
-                        true
-                    }
-                    b'e' | b'E' => {
-                        *self = Self::ExpSignOrDigit;
-                        true
-                    }
-                    _ => false,
-                }
-            }
+            Self::Zero => match b {
+                _ if int_only => None,
+                b'.' => Some(Self::FracNeedDigit { mag: 0 }),
+                b'e' | b'E' => Some(Self::ExpSignOrDigit { mag: 0 }),
+                _ => None,
+            },
             Self::Int { digits } => match b {
-                b'0'..=b'9' if digits < 18 => {
-                    *self = Self::Int { digits: digits + 1 };
-                    true
-                }
-                b'.' if !int_only => {
-                    *self = Self::FracNeedDigit;
-                    true
-                }
-                b'e' | b'E' if !int_only => {
-                    *self = Self::ExpSignOrDigit;
-                    true
-                }
-                _ => false,
+                b'0'..=b'9' if digits < MAX_INT_DIGITS => Some(Self::Int { digits: digits + 1 }),
+                b'.' if !int_only => Some(Self::FracNeedDigit { mag: digits }),
+                b'e' | b'E' if !int_only => Some(Self::ExpSignOrDigit { mag: digits }),
+                _ => None,
             },
-            Self::FracNeedDigit => {
+            Self::FracNeedDigit { mag } => b.is_ascii_digit().then_some(Self::Frac { digits: 1, mag }),
+            Self::Frac { digits, mag } => match b {
+                b'0'..=b'9' if digits < 16 => Some(Self::Frac { digits: digits + 1, mag }),
+                b'e' | b'E' => Some(Self::ExpSignOrDigit { mag }),
+                _ => None,
+            },
+            Self::ExpSignOrDigit { mag } => match b {
+                b'+' => Some(Self::ExpNeedDigit { mag, neg: false }),
+                b'-' => Some(Self::ExpNeedDigit { mag, neg: true }),
+                b'0'..=b'9' => Self::exp_digit(0, 0, mag, false, b - b'0'),
+                _ => None,
+            },
+            Self::ExpNeedDigit { mag, neg } => {
                 if b.is_ascii_digit() {
-                    *self = Self::Frac { digits: 1 };
-                    true
+                    Self::exp_digit(0, 0, mag, neg, b - b'0')
                 } else {
-                    false
+                    None
                 }
             }
-            Self::Frac { digits } => match b {
-                b'0'..=b'9' if digits < 16 => {
-                    *self = Self::Frac { digits: digits + 1 };
-                    true
-                }
-                b'e' | b'E' => {
-                    *self = Self::ExpSignOrDigit;
-                    true
-                }
-                _ => false,
-            },
-            Self::ExpSignOrDigit => match b {
-                b'+' | b'-' => {
-                    *self = Self::ExpNeedDigit;
-                    true
-                }
-                b'0'..=b'9' => {
-                    *self = Self::Exp { digits: 1 };
-                    true
-                }
-                _ => false,
-            },
-            Self::ExpNeedDigit => {
+            Self::Exp { digits, val, mag, neg } => {
                 if b.is_ascii_digit() {
-                    *self = Self::Exp { digits: 1 };
-                    true
+                    Self::exp_digit(digits, val, mag, neg, b - b'0')
                 } else {
-                    false
+                    None
                 }
             }
-            Self::Exp { digits } => {
-                if b.is_ascii_digit() && digits < 4 {
-                    *self = Self::Exp { digits: digits + 1 };
-                    true
-                } else {
-                    false
-                }
+        };
+        match next {
+            Some(stage) => {
+                *self = stage;
+                true
             }
+            None => false,
         }
     }
 }
@@ -2397,5 +2384,72 @@ mod tests {
         assert!(edge.allows_token(23, &vocab, END_TOK));
         assert!(edge.allows_token(36, &vocab, END_TOK));
         assert!(!edge.allows_token(18, &vocab, END_TOK));
+    }
+
+    /// Every number the grammar lets through must come back out of `parse_tool_call` (serde_json) as the
+    /// same number: an exponent that overflows f64 turns the whole call into `{"_unparsed": ...}`, and a
+    /// 19-digit integer (a nanosecond Unix time, a snowflake ID) must not be cut to 18 digits.
+    #[test]
+    fn accepted_numbers_parse_and_nineteen_digit_integers_fit() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"x": {"type": "number"}, "n": {"type": "integer"}},
+            "additionalProperties": false
+        });
+        let g = JsonObjectGrammar::with_schema(&schema);
+        let accepts = |s: &str| {
+            let mut c = g.clone();
+            c.advance_bytes(s.as_bytes()) && c.is_complete()
+        };
+        for doc in [
+            r#"{"x":1e400}"#,
+            r#"{"x":-9e9999}"#,
+            r#"{"x":123456789012345678e300}"#,
+            r#"{"x":1.5e308}"#,
+            r#"{"x":2e308}"#,
+            r#"{"x":0.5e309}"#,
+            r#"{"x":1e-400}"#,
+            r#"{"x":1e+0400}"#,
+            r#"{"x":1e308}"#,
+        ] {
+            if accepts(doc) {
+                assert!(serde_json::from_str::<Value>(doc).is_ok(), "grammar accepted {doc} but serde_json cannot parse it");
+            }
+        }
+        assert!(accepts(r#"{"x":9.9e307}"#), "magnitudes below 1e308 stay open");
+        assert!(accepts(r#"{"x":1e-308}"#));
+        assert!(accepts(r#"{"x":12.5e306}"#), "1.25e307 is a finite f64");
+        assert!(accepts(r#"{"n":1733100000000000000}"#), "19-digit integers fit u64 and must not be cut");
+        assert!(accepts(r#"{"x":1733100000000000000}"#));
+        assert!(!accepts(r#"{"n":17331000000000000000000000000000000}"#), "integers stay bounded");
+    }
+
+    /// A request with many tools must keep every tool in the catalog, with its argument schema:
+    /// a tool left out gets an unchecked dynamic wrapper, so its arguments are never constrained.
+    #[test]
+    fn catalog_keeps_every_tool_schema_past_sixty_four_schemas() {
+        let tools: Vec<Value> = (0..40)
+            .map(|i| {
+                json!({"type": "function", "function": {"name": format!("tool{i}"), "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "count": {"type": "integer"},
+                        "opts": {"type": "object", "properties": {"deep": {"type": "boolean"}}}
+                    },
+                    "required": ["count"],
+                    "additionalProperties": false
+                }}})
+            })
+            .collect();
+        let catalog = ToolCatalog::from_request(&json!({"tools": tools})).unwrap();
+        assert_eq!(catalog.tools.len(), 40, "every requested tool must be in the catalog");
+        let last = catalog.tools.iter().find(|t| t.name == "tool39").expect("tool39 in the catalog");
+        let run = |doc: &str| {
+            let mut st = AutoState::new(last.wrapper_schema);
+            doc.bytes().all(|b| st.step_byte(b, &catalog.arena, GrammarLimits::DEFAULT)) && st.is_complete()
+        };
+        assert!(run(r#"{"name":"tool39","args":{"count":3}}"#));
+        assert!(!run(r#"{"name":"tool39","args":{"count":"three"}}"#), "tool39's integer must be enforced");
+        assert!(!run(r#"{"name":"tool39","args":{}}"#), "tool39's required key must be enforced");
     }
 }
