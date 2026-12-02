@@ -77,6 +77,9 @@ for m5_test in \
     engine::tests::sub4bit_quant_real_model_lmhead_logits_cosine_and_top1_on_m5 \
     serve::block_cache::tests::spill_model::kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate \
     serve::tests::kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5 \
+    cli_tests::cli_engine_masks_endoftext \
+    cli_tests::self_test_gates_mask_endoftext \
+    session::tests::greedy_session_argmax_never_emits_the_never_token \
     session::tests::cli_session_kv_disk_recovers_across_tier_entry_and_active_tier_rollback \
     session::tests::cli_session_recovers_from_injected_prefill_and_decode_failures; do
     if m5_out=$(cargo test --locked --release --bin inky "$m5_test" -- --ignored --exact --nocapture 2>&1); then
