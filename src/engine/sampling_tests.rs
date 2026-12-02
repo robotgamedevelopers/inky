@@ -1,4 +1,4 @@
-use super::{ArgmaxArgs, SampArgs};
+use super::{ArgmaxArgs, DSparkRejectArgs, DSparkSpanDesc, SampArgs};
 use crate::metal::{Enc, Gpu};
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCreateSystemDefaultDevice,
@@ -9,6 +9,10 @@ const WIDTH: usize = 2049;
 const PARTS: usize = WIDTH.div_ceil(1024);
 
 fn sample_rows(gpu: &Gpu, rows: &[[f32; WIDTH]; 2], temps: [f32; 2], bans: [u32; 2]) -> [u32; 2] {
+    sample_rows_never(gpu, rows, temps, bans, u32::MAX)
+}
+
+fn sample_rows_never(gpu: &Gpu, rows: &[[f32; WIDTH]; 2], temps: [f32; 2], bans: [u32; 2], never: u32) -> [u32; 2] {
     let score_words = rows.len() * WIDTH;
     let arena = gpu.buffer((score_words + rows.len() * 2 * PARTS) * size_of::<f32>());
     let tokens = gpu.buffer(rows.len() * size_of::<u32>());
@@ -34,6 +38,7 @@ fn sample_rows(gpu: &Gpu, rows: &[[f32; WIDTH]; 2], temps: [f32; 2], bans: [u32;
             seed_hi: 0,
             pos: 3,
             ban_tok: bans[i],
+            never_tok: never,
             temp: temps[i],
             softcap: 30.0,
         };
@@ -130,6 +135,151 @@ fn metal_sampling_validates_each_row_and_preserves_greedy_order() {
         assert_eq!(gpu_pair[0], cpu_tok, "GPU batched near-zero mismatch at temp={temp}");
         assert_eq!(gpu_pair[1], 77, "finite ordinary-temperature control disturbed at temp={temp}");
     }
+}
+
+fn sampling_region_src() -> String {
+    let all = include_str!("../kernels.metal");
+    let start = all.find("// argmax over logits").unwrap();
+    let end = all[start..].find("// Adaptive LoopCD-Logits").unwrap();
+    format!("#include <metal_stdlib>\nusing namespace metal;\n{}", &all[start..start + end])
+}
+
+/// `k_gumbel` never draws `never_tok` (`<|endoftext|>`), greedy or sampled, even when it has the highest logit
+/// and while `ban_tok` masks another token.
+#[test]
+fn metal_gumbel_never_draws_the_never_token() {
+    if MTLCreateSystemDefaultDevice().is_none() {
+        eprintln!("Metal sampling regression skipped: no Metal device");
+        return;
+    }
+    let gpu = Gpu::new(&sampling_region_src(), &["k_gumbel", "k_argmax1", "k_argmax2"]);
+    const NEVER: u32 = 1999;
+    let mut rows = [[-20.0; WIDTH]; 2];
+    for row in &mut rows {
+        row[NEVER as usize] = 25.0;
+        row[5] = 24.0; // banned on row 0
+        row[1500] = 0.0;
+    }
+    for temp in [0.0, 1e-6, 0.7, 1.0] {
+        let tokens = sample_rows_never(&gpu, &rows, [temp, temp], [5, u32::MAX], NEVER);
+        assert_eq!(tokens[0], 1500, "row 0, temperature {temp}");
+        assert_ne!(tokens[1], NEVER, "row 1, temperature {temp}");
+    }
+    assert_eq!(sample_rows_never(&gpu, &rows, [0.0, 0.0], [5, u32::MAX], NEVER)[1], 5, "greedy row 1");
+    // Control: without the mask the same rows draw it.
+    assert_eq!(sample_rows(&gpu, &rows, [0.0, 0.0], [5, u32::MAX]), [NEVER, NEVER]);
+}
+
+/// One `k_dspark_reject` dispatch over one span (`k` drafts, rows of `n` logits), returning `(n_accepted, emitted)`.
+#[allow(clippy::too_many_arguments)]
+fn dspark_reject(
+    gpu: &Gpu,
+    n: usize,
+    target: &[f32],
+    draft_toks: &[u32],
+    draft: &[f32],
+    temp: f32,
+    seed: u64,
+    never: u32,
+) -> (usize, Vec<u32>) {
+    let k = draft_toks.len();
+    assert_eq!(target.len(), (k + 1) * n);
+    let bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).collect() };
+    let fbytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).collect() };
+    let desc = DSparkSpanDesc {
+        target_off: 0,
+        draft_lg_off: 0,
+        draft_tok_off: 0,
+        out_off: 0,
+        k: k as u32,
+        seed_lo: seed as u32,
+        seed_hi: (seed >> 32) as u32,
+        base_pos: 11,
+        ban_tok: u32::MAX,
+        temp,
+        never_tok: never,
+        pad2: 0,
+    };
+    let args = DSparkRejectArgs {
+        n_vocab: n as u32,
+        target_stride: n as u32,
+        draft_stride: n as u32,
+        temp,
+        target_softcap: 30.0,
+        draft_softcap: 30.0,
+        pad0: 0,
+        pad1: 0,
+    };
+    let desc_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts((&raw const desc).cast::<u8>(), size_of::<DSparkSpanDesc>()) };
+    let tbuf = gpu.buffer_with(&fbytes(target));
+    let dbuf = gpu.buffer_with(desc_bytes);
+    let tokbuf = gpu.buffer_with(&bytes(&[draft_toks, &[0]].concat()));
+    let dlg = gpu.buffer_with(&fbytes(&[draft, &[0.0]].concat()));
+    let out = gpu.buffer_with(&bytes(&vec![0u32; k + 3]));
+    let cb = gpu.cmd();
+    let e = Enc::new(&cb);
+    e.pso(&gpu.pso("k_dspark_reject"));
+    e.buf(&tbuf, 0, 2);
+    e.bytes(&args, 5);
+    e.buf(&dbuf, 0, 6);
+    e.buf(&tokbuf, 0, 8);
+    e.buf(&dlg, 0, 9);
+    e.buf(&out, 0, 10);
+    e.dispatch((1, 1, 1), 1024);
+    e.end();
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+    let raw = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), k + 3) };
+    assert_eq!(raw[0], 0, "k_dspark_reject status");
+    let acc = raw[1] as usize;
+    (acc, raw[2..3 + acc].to_vec())
+}
+
+/// `k_dspark_reject` never accepts or emits `never_tok`, greedy or stochastic, whether it is drafted, the target
+/// argmax at a draft position, or the target argmax at the bonus position.
+#[test]
+fn metal_dspark_reject_never_emits_the_never_token() {
+    if MTLCreateSystemDefaultDevice().is_none() {
+        eprintln!("Metal DSpark regression skipped: no Metal device");
+        return;
+    }
+    let all = include_str!("../kernels.metal");
+    let start = all.find("// DSpark speculative rejection sampling").unwrap();
+    let end = all[start..].find("// Dynamic WHT-2bit-Sketch").unwrap();
+    let src = format!("{}\n{}", sampling_region_src(), &all[start..start + end]);
+    let gpu = Gpu::new(&src, &["k_dspark_reject"]);
+    const N: usize = 64;
+    const NEVER: u32 = 40;
+    let row = |hi: u32| -> Vec<f32> {
+        let mut r = vec![-20.0f32; N];
+        r[NEVER as usize] = 25.0;
+        r[hi as usize] = 10.0;
+        r
+    };
+    // Draft position 0: the target and the draft both put almost all mass on NEVER; the bonus row too.
+    let target = [row(3), row(9)].concat();
+    let draft = row(3);
+    for temp in [0.0f32, 1.0] {
+        for seed in 0..16u64 {
+            // NEVER drafted: rejected, replaced by the best other token.
+            let (acc, emitted) = dspark_reject(&gpu, N, &target, &[NEVER], &draft, temp, seed, NEVER);
+            assert_eq!(acc, 0, "drafted NEVER, temp {temp} seed {seed}");
+            assert_ne!(emitted, [NEVER], "drafted NEVER, temp {temp} seed {seed}");
+            if temp == 0.0 {
+                assert_eq!(emitted, [3], "greedy replacement");
+            }
+            // Another token drafted and accepted: the bonus draw skips NEVER.
+            let (acc, emitted) = dspark_reject(&gpu, N, &target, &[3], &draft, temp, seed, NEVER);
+            assert!(!emitted.contains(&NEVER), "bonus, temp {temp} seed {seed}: {emitted:?}");
+            if temp == 0.0 {
+                assert_eq!((acc, emitted.as_slice()), (1, &[3, 9][..]), "greedy bonus");
+            }
+        }
+    }
+    // Control: without the mask NEVER is accepted.
+    assert_eq!(dspark_reject(&gpu, N, &target, &[NEVER], &draft, 0.0, 0, u32::MAX), (1, vec![NEVER, NEVER]));
 }
 
 /// Runs `k_topk_cand1` then `k_topk_cand2` over `rows` in one encoder, as `Engine::encode_topk_spans` does,

@@ -75,6 +75,14 @@ pub(super) struct LiveCounters {
     pub(super) think_cap_tool_calls: AtomicU64,
     /// Turns whose thinking budget was lowered to keep answer room inside `max_tokens`.
     pub(super) think_cap_room_clamped: AtomicU64,
+    /// `/health`, summed over finished turns: `<|endoftext|>` masked out of a greedy argmax / a sampled top-k set,
+    /// `<|endoftext|>` sent to a client (must stay 0), tool calls sent as `{"_unparsed": ...}`, and tool bodies a
+    /// length stop cut off.
+    pub(super) eot_masked_greedy: AtomicU64,
+    pub(super) eot_masked_sampled: AtomicU64,
+    pub(super) eot_emitted: AtomicU64,
+    pub(super) tool_call_parse_fallback: AtomicU64,
+    pub(super) tool_call_dropped_at_length: AtomicU64,
     /// A snapshot writer or `/metrics` is configured: the scheduler publishes the counters below.
     enabled: AtomicBool,
     pub(super) lanes_restoring: AtomicUsize,

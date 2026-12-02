@@ -116,6 +116,29 @@ pub struct ResponseMetrics {
     pub client_request_id: Option<String>,
     /// Whether HTTP response status + headers were written and flushed to the client socket (`Ok(())`).
     pub headers_sent: Option<bool>,
+    /// Draws where the `<|endoftext|>` mask removed it from the candidate set (greedy argmax or sampled top-k),
+    /// in total and split. Rows the GPU samples whole (`k_gumbel`, `k_dspark_reject`) are not counted.
+    pub eot_masked_opportunities: Option<u64>,
+    pub eot_masked_opportunities_greedy: Option<u64>,
+    pub eot_masked_opportunities_sampled: Option<u64>,
+    /// `<|endoftext|>` tokens sent to the client on any path; must be 0.
+    pub eot_selected_or_emitted: Option<u64>,
+    /// Tool calls whose arguments went out as `{"_unparsed": ...}`.
+    pub tool_call_parse_fallback: Option<u64>,
+    /// 1 when a length stop cut a tool body off, so it never became a call.
+    pub tool_call_dropped_at_length: Option<u64>,
+}
+
+/// The `ResponseMetrics` counters written as optional `u64` fields, by JSON key.
+macro_rules! response_counters {
+    ($m:ident) => {
+        $m!(eot_masked_opportunities);
+        $m!(eot_masked_opportunities_greedy);
+        $m!(eot_masked_opportunities_sampled);
+        $m!(eot_selected_or_emitted);
+        $m!(tool_call_parse_fallback);
+        $m!(tool_call_dropped_at_length);
+    };
 }
 
 impl ResponseMetrics {
@@ -185,6 +208,14 @@ impl ResponseMetrics {
         if let Some(headers_sent) = self.headers_sent {
             response["headers_sent"] = json!(headers_sent);
         }
+        macro_rules! put {
+            ($f:ident) => {
+                if let Some(n) = self.$f {
+                    response[stringify!($f)] = json!(n);
+                }
+            };
+        }
+        response_counters!(put);
         response
     }
 
@@ -273,7 +304,7 @@ impl ResponseMetrics {
             .get("headers_sent")
             .map(|x| x.as_bool().ok_or("invalid response.headers_sent"))
             .transpose()?;
-        Ok(Self {
+        let mut out = Self {
             generation_finish_reason,
             delivery_status,
             reuse: obj.get("reuse").cloned(),
@@ -300,7 +331,18 @@ impl ResponseMetrics {
             decode_ms,
             finish_reason,
             status_code,
-        })
+            ..Self::default()
+        };
+        macro_rules! get {
+            ($f:ident) => {
+                out.$f = obj
+                    .get(stringify!($f))
+                    .map(|x| x.as_u64().ok_or(concat!("invalid response.", stringify!($f))))
+                    .transpose()?;
+            };
+        }
+        response_counters!(get);
+        Ok(out)
     }
 }
 
@@ -1950,4 +1992,31 @@ mod tests {
         assert_eq!(v["headers_sent"].as_bool(), Some(true));
         assert_eq!(ResponseMetrics::from_json(&v).unwrap(), m);
     }
+
+    #[test]
+    fn eot_and_tool_call_counters_round_trip_and_stay_absent_when_unset() {
+        let m = ResponseMetrics {
+            finish_reason: "stop".into(),
+            status_code: 200,
+            eot_masked_opportunities: Some(5),
+            eot_masked_opportunities_greedy: Some(2),
+            eot_masked_opportunities_sampled: Some(3),
+            eot_selected_or_emitted: Some(0),
+            tool_call_parse_fallback: Some(1),
+            tool_call_dropped_at_length: Some(1),
+            ..ResponseMetrics::default()
+        };
+        let v = m.to_json();
+        assert_eq!(v["eot_masked_opportunities"], 5);
+        assert_eq!(v["eot_selected_or_emitted"], 0);
+        assert_eq!(ResponseMetrics::from_json(&v).unwrap(), m);
+        let bare = ResponseMetrics { finish_reason: "stop".into(), status_code: 200, ..ResponseMetrics::default() };
+        let v = bare.to_json();
+        assert!(v.get("eot_selected_or_emitted").is_none() && v.get("tool_call_parse_fallback").is_none());
+        assert_eq!(ResponseMetrics::from_json(&v).unwrap(), bare);
+        let mut bad = m.to_json();
+        bad["tool_call_dropped_at_length"] = json!("one");
+        assert!(ResponseMetrics::from_json(&bad).is_err());
+    }
+
 }

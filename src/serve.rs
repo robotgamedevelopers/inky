@@ -50,7 +50,7 @@ use prompt::{render_limited, request_effort, RenderError};
 use reply::tool_use_id;
 use reply::{
     anthropic_content, anthropic_stop_reason, anthropic_usage, parse, sse_text, streaming_delta_usage,
-    take_stream_text, BlockStream,
+    take_stream_text, tool_call_tally, BlockStream,
 };
 use step::{SERVE_PREFILL_SHARE, SERVE_STEP_MAX_BYPASS};
 /// Default `--prefill-share`, in percent of charged step time (each step capped at 4 s) while decoders also wait.
@@ -157,6 +157,8 @@ struct Specials {
     c_tool: u32,
     end: u32,
     end_sampling: u32,
+    /// `<|endoftext|>`, which nothing may sample (`Sampler::with_never`, `Engine::set_never_token`)
+    endoftext: Option<u32>,
 }
 
 fn try_special(tk: &Tokenizer, s: &str) -> Result<u32, String> {
@@ -186,6 +188,7 @@ impl Specials {
             c_tool: try_special(tk, "<|content_invoke_tool_json|>")?,
             end: try_special(tk, "<|end_message|>")?,
             end_sampling: try_special(tk, "<|content_model_end_sampling|>")?,
+            endoftext: tk.endoftext(),
         })
     }
 }
@@ -563,6 +566,9 @@ struct LiveJobProgress {
     think_budget_effective: usize,
     think_cap_answer_tokens: usize,
     think_cap_tool_call: bool,
+    /// The request sampler's `never_masked_greedy` / `never_masked_sampled` (`<|endoftext|>` masked out of a draw).
+    eot_masked_greedy: u64,
+    eot_masked_sampled: u64,
     reuse: Option<timing::ReuseSnapshot>,
     scheduler_touched: bool,
 }
@@ -584,6 +590,8 @@ impl Default for LiveJobProgress {
             think_budget_effective: 0,
             think_cap_answer_tokens: 0,
             think_cap_tool_call: false,
+            eot_masked_greedy: 0,
+            eot_masked_sampled: 0,
             reuse: None,
             scheduler_touched: false,
         }
@@ -938,6 +946,8 @@ impl Active {
             think_budget_effective: self.think.budget,
             think_cap_answer_tokens: self.think.cap_answer_tokens,
             think_cap_tool_call: self.think.cap_tool_call,
+            eot_masked_greedy: self.sampler.never_masked_greedy,
+            eot_masked_sampled: self.sampler.never_masked_sampled,
             reuse: Some(snap.reuse),
             scheduler_touched: true,
         });
@@ -2476,9 +2486,11 @@ fn scheduler(
                     .as_ref()
                     .map_or(eng.softcap, |rt| rt.drafter.draft_softcap());
                 let sampler = Sampler::new(j.temp, j.top_k, j.top_p, eng.softcap, j.seed)
-                    .with_draft_softcap(draft_sc);
+                    .with_draft_softcap(draft_sc)
+                    .with_never(sp.endoftext);
                 // once per request, not per round and not per emitted token
-                let draft_sampler = Sampler::draft(j.temp, j.top_k, j.top_p, draft_sc, j.seed);
+                let draft_sampler =
+                    Sampler::draft(j.temp, j.top_k, j.top_p, draft_sc, j.seed).with_never(sp.endoftext);
                 let think = ThinkBudget::with_policy(j.thinking_budget, j.max, j.answer_room, j.think_close.clone());
                 let tool_grammar =
                     j.tool_catalog.as_ref().map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()));
@@ -5528,6 +5540,19 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     obj.insert("thinking_cap_answer_tokens".into(), json!(cx.live.think_cap_answer_tokens.load(Ordering::Relaxed)));
     obj.insert("thinking_cap_tool_calls".into(), json!(cx.live.think_cap_tool_calls.load(Ordering::Relaxed)));
     obj.insert("thinking_cap_room_clamped".into(), json!(cx.live.think_cap_room_clamped.load(Ordering::Relaxed)));
+    // Monotonic since start, summed over finished turns. `eot_selected_or_emitted` must stay 0: it counts
+    // `<|endoftext|>` sent to a client, whatever path drew it.
+    let (eot_greedy, eot_sampled) =
+        (cx.live.eot_masked_greedy.load(Ordering::Relaxed), cx.live.eot_masked_sampled.load(Ordering::Relaxed));
+    obj.insert("eot_masked_opportunities".into(), json!(eot_greedy + eot_sampled));
+    obj.insert("eot_masked_opportunities_greedy".into(), json!(eot_greedy));
+    obj.insert("eot_masked_opportunities_sampled".into(), json!(eot_sampled));
+    obj.insert("eot_selected_or_emitted".into(), json!(cx.live.eot_emitted.load(Ordering::Relaxed)));
+    obj.insert("tool_call_parse_fallback".into(), json!(cx.live.tool_call_parse_fallback.load(Ordering::Relaxed)));
+    obj.insert(
+        "tool_call_dropped_at_length".into(),
+        json!(cx.live.tool_call_dropped_at_length.load(Ordering::Relaxed)),
+    );
     if let Some(reason) = reason {
         obj.insert("reason".into(), json!(reason));
     }
@@ -5962,6 +5987,10 @@ struct TurnDelivery {
     timed_out: bool,
     error_reason: Option<String>,
     reply_counter: ThinkBudget,
+    /// Every token sent to the client, for the tool-call tally at the end of the turn.
+    toks: Vec<u32>,
+    /// `<|endoftext|>` sent to the client: 0 unless something bypassed the sampler's mask.
+    eot_emitted: u64,
 }
 
 impl TurnDelivery {
@@ -5974,6 +6003,17 @@ impl TurnDelivery {
         self.first_token.get_or_insert_with(Instant::now);
         self.completion_tokens += 1;
         let _ = self.reply_counter.observe_eos(tok, sp, eos);
+        self.toks.push(tok);
+        self.eot_emitted += u64::from(Some(tok) == sp.endoftext);
+    }
+
+    /// `(tool_call_parse_fallback, tool_call_dropped_at_length)` for the tokens sent: calls that went out as
+    /// `{"_unparsed": ...}`, and 1 when a length stop cut a tool body off (it never becomes a call). A finished
+    /// reply can only end inside a tool body at a length stop (every stop token closes the body or the reply),
+    /// and its finish reason may say `tool_calls` when an earlier call completed, so the body is the test.
+    fn tool_tally(&self, tk: &Tokenizer, sp: &Specials) -> (u64, u64) {
+        let (unparsed, truncated) = tool_call_tally(tk, sp, &self.toks);
+        (unparsed, u64::from(truncated && self.generation_finish_reason.is_some()))
     }
 
     fn completed(&mut self, prompt: usize, generated: usize, timing: &TimingSnapshot, reason: &'static str) {
@@ -6061,6 +6101,7 @@ fn record_rejection(
             prefilled_tokens: (status_code == 499).then_some(0),
             client_request_id: crate::record::sanitize_client_request_id(client_request_id),
             headers_sent: Some(headers_sent),
+            ..crate::record::ResponseMetrics::default()
         },
     });
 }
@@ -6094,9 +6135,21 @@ fn record_delivery(
         timed_out: false,
         error_reason: None,
         reply_counter: ThinkBudget::new(0),
+        toks: Vec::new(),
+        eot_emitted: 0,
     };
     let recording = cx.recorder.as_ref().map(|rec| (rec, rec.allocate_turn(card_id)));
     let result = respond_fn(&mut turn);
+    let (eot_masked_greedy, eot_masked_sampled) = turn.sched_state.as_ref().map_or((0, 0), |st| {
+        let p = st.progress.lock().unwrap_or_else(|e| e.into_inner());
+        (p.eot_masked_greedy, p.eot_masked_sampled)
+    });
+    let (tool_fallbacks, tool_dropped) = turn.tool_tally(&cx.tk, &cx.sp);
+    cx.live.eot_masked_greedy.fetch_add(eot_masked_greedy, Ordering::Relaxed);
+    cx.live.eot_masked_sampled.fetch_add(eot_masked_sampled, Ordering::Relaxed);
+    cx.live.eot_emitted.fetch_add(turn.eot_emitted, Ordering::Relaxed);
+    cx.live.tool_call_parse_fallback.fetch_add(tool_fallbacks, Ordering::Relaxed);
+    cx.live.tool_call_dropped_at_length.fetch_add(tool_dropped, Ordering::Relaxed);
     if let Some((rec, (card_id, turn_index))) = recording {
         if let Err(ref e) = result {
             if turn.timed_out {
@@ -6221,6 +6274,12 @@ fn record_delivery(
                 prefilled_tokens,
                 client_request_id: crate::record::sanitize_client_request_id(client_request_id),
                 headers_sent: Some(turn.headers_sent),
+                eot_masked_opportunities: gen_tracked.then_some(eot_masked_greedy + eot_masked_sampled),
+                eot_masked_opportunities_greedy: gen_tracked.then_some(eot_masked_greedy),
+                eot_masked_opportunities_sampled: gen_tracked.then_some(eot_masked_sampled),
+                eot_selected_or_emitted: gen_tracked.then_some(turn.eot_emitted),
+                tool_call_parse_fallback: gen_tracked.then_some(tool_fallbacks),
+                tool_call_dropped_at_length: gen_tracked.then_some(tool_dropped),
             },
         });
     }
@@ -7957,6 +8016,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         eprintln!("[serve] non-MPP Metal 3 simdgroup path active (use_mpp=false)");
     }
     eng.set_loopcd_omega(o.loopcd_omega);
+    eng.set_never_token(sp.endoftext);
     eng.reserve_loopcd_weak(o.lanes);
     eng.ensure_batch(eng.chunk);
     let (chip, mem) = crate::tuning::this_machine();
@@ -8349,6 +8409,7 @@ mod tests {
             c_tool: special(tk, "<|content_invoke_tool_json|>"),
             end: special(tk, "<|end_message|>"),
             end_sampling: special(tk, "<|content_model_end_sampling|>"),
+            endoftext: tk.endoftext(),
         }
     }
 
@@ -11104,6 +11165,12 @@ mod tests {
                     "charged_us": { "prefill": 0, "decode": 0, "forced_prefill": 0, "forced_decode": 0 },
                     "forced_steps": { "prefill": 0, "decode": 0 },
                 },
+                "eot_masked_opportunities": 0,
+                "eot_masked_opportunities_greedy": 0,
+                "eot_masked_opportunities_sampled": 0,
+                "eot_selected_or_emitted": 0,
+                "tool_call_parse_fallback": 0,
+                "tool_call_dropped_at_length": 0,
             })
         );
         cx.kv8 = true;
@@ -13348,6 +13415,7 @@ mod tests {
             c_tool: special(&tk, "<|content_invoke_tool_json|>"),
             end: special(&tk, "<|end_message|>"),
             end_sampling: special(&tk, "<|content_model_end_sampling|>"),
+            endoftext: tk.endoftext(),
         };
 
         // Build a deterministic 10,050-token Turn 1 prompt (> 9x EXT = 1024) from valid token IDs.
@@ -19862,6 +19930,114 @@ mod tests {
         assert_eq!(entries[1].response.thinking_cap_answer_tokens, Some(2));
         assert_eq!(entries[1].response.thinking_cap_tool_call, Some(true));
         assert_eq!(entries[0].response.thinking_cap_answer_tokens, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eot_and_tool_call_counters_are_recorded_per_turn_and_in_health() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-eot-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let (mut cx, jrx) = admission_test_ctx(2);
+        cx.recorder = Some(rec.clone());
+        // The test vocabulary has no `<|endoftext|>`: stand one in.
+        let eot = cx.tk.encode("z", false)[0];
+        cx.sp.endoftext = Some(eot);
+        let cx = Arc::new(cx);
+
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&cx.tk);
+        let sp = cx.sp;
+        let eos = cx.tk.eos;
+        let n_vocab = cx.tk.vocab_len();
+        let body = |s: &str| cx.tk.encode(s, false);
+        let unparsed_call = body("not json");
+        let partial_call = body(r#"{"name":"f","args":{"p""#);
+        let tok_b = body("b")[0];
+        let sched_live = cx.live.clone();
+        let scheduler = std::thread::spawn(move || {
+            let run = |raw: Vec<u32>, reason: &'static str, seed: u64| {
+                let job = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let pf = job.toks.len();
+                let mut a = Active {
+                    pf_end: pf,
+                    n_past: pf,
+                    cached: 0,
+                    stitched: 0,
+                    stitch_plans: VecDeque::new(),
+                    gen: 0,
+                    restoring_target: None,
+                    timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+                    sampler: Sampler::new(0.0, 64, 0.95, 0.0, seed).with_never(sp.endoftext),
+                    draft_sampler: Sampler::draft(0.0, 64, 0.95, 0.0, seed),
+                    think: ThinkBudget::new(0),
+                    tool_grammar: None,
+                    pending: None,
+                    emit_q: VecDeque::new(),
+                    history: Vec::new(),
+                    track_history: false,
+                    job,
+                };
+                // One greedy draw where the mask removed the argmax.
+                let mut row = vec![0.0f32; n_vocab];
+                row[eot as usize] = 9.0;
+                row[tok_b as usize] = 5.0;
+                assert_eq!(a.sampler.sample_next(&row), Ok(tok_b));
+                for tok in raw {
+                    a.commit_sampled_token_live(tok, &sp, &vocab, eos, &sched_live);
+                    let obs = a.pending.unwrap();
+                    a.gen += 1;
+                    a.job.out.send(Ev::Tok(obs)).unwrap();
+                }
+                a.sync_live_progress();
+                let done = Ev::Done { prompt: pf, cached: 0, gen: a.gen, reason, timing: Default::default() };
+                a.job.out.send(done).unwrap();
+            };
+            // Turn 1: a call whose arguments don't parse, then `<|endoftext|>` emitted as if the mask were bypassed.
+            let mut raw1 = vec![sp.msg_model, sp.c_tool];
+            raw1.extend(&unparsed_call);
+            raw1.extend([sp.end, sp.msg_model, sp.c_text, tok_b, eot, sp.end]);
+            run(raw1, "stop", 1);
+            // Turn 2: a length stop inside a tool body.
+            let mut raw2 = vec![sp.msg_model, sp.c_tool];
+            raw2.extend(&partial_call);
+            run(raw2, "length", 2);
+        });
+
+        for _ in 0..2 {
+            let mut out = Vec::new();
+            let req = json!({"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]});
+            chat_with_card(&cx, &req, Some("card-eot"), &mut out).unwrap();
+        }
+        scheduler.join().unwrap();
+
+        let health: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(health["eot_masked_opportunities"], 2);
+        assert_eq!(health["eot_masked_opportunities_greedy"], 2);
+        assert_eq!(health["eot_masked_opportunities_sampled"], 0);
+        assert_eq!(health["eot_selected_or_emitted"], 1);
+        assert_eq!(health["tool_call_parse_fallback"], 1);
+        assert_eq!(health["tool_call_dropped_at_length"], 1);
+
+        drop(cx);
+        drop(rec);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        let entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(entries.len(), 2);
+        let r = |i: usize| {
+            let m = &entries[i].response;
+            [
+                m.eot_masked_opportunities,
+                m.eot_masked_opportunities_greedy,
+                m.eot_masked_opportunities_sampled,
+                m.eot_selected_or_emitted,
+                m.tool_call_parse_fallback,
+                m.tool_call_dropped_at_length,
+            ]
+        };
+        assert_eq!(r(0), [Some(1), Some(1), Some(0), Some(1), Some(1), Some(0)]);
+        assert_eq!(r(1), [Some(1), Some(1), Some(0), Some(0), Some(0), Some(1)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
