@@ -69,6 +69,12 @@ pub(super) struct LiveCounters {
     pub(super) admit_pool_deferrals: AtomicU64,
     pub(super) step_pool_deferrals: AtomicU64,
     pub(super) think_budget_hits: AtomicU64,
+    /// Answer/tool body tokens emitted after a forced thinking close.
+    pub(super) think_cap_answer_tokens: AtomicU64,
+    /// Capped turns whose forced close was followed by a tool call.
+    pub(super) think_cap_tool_calls: AtomicU64,
+    /// Turns whose thinking budget was lowered to keep answer room inside `max_tokens`.
+    pub(super) think_cap_room_clamped: AtomicU64,
     /// `/health`, summed over finished turns: `<|endoftext|>` masked out of a greedy argmax / a sampled top-k set,
     /// `<|endoftext|>` sent to a client (must stay 0), tool calls sent as `{"_unparsed": ...}`, and tool bodies a
     /// length stop cut off.
