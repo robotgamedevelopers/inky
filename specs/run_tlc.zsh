@@ -435,6 +435,16 @@ check KvPoolCapSubRolloverStranded KvPoolCap SubRolloverPaired
 check KvPoolCapHostOverride KvPoolCap
 check KvPoolCapIgnoreHostOverride KvPoolCap HostRetentionInsideBudget
 check KvPoolCapIgnoreHostOverrideCapped KvPoolCap HostRetentionInsideBudget
+check ServeMixedStep3 ServeMixedStep
+check ServeMixedStepCap4 ServeMixedStep
+check ServeMixedStepDyn4 ServeMixedStep
+check ServeMixedStepReach ServeMixedStep NoMixedStep
+check ServeMixedStepCapNoLift ServeMixedStep BypassBound
+check ServeMixedStepSmallChunk ServeMixedStep BypassBound
+check ServeMixedStepNoReserve ServeMixedStep BypassBound
+check ServeMixedStepStarvePf ServeMixedStep PrefillProgressOnMixed
+check ServeMixedStepOverChunk ServeMixedStep ChunkBound
+check ServeMixedStepDoubleWall ServeMixedStep SingleWallCharge
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then
