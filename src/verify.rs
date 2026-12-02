@@ -246,7 +246,7 @@ pub fn verify_step_sampled(
         }));
     }
     let target_refs: Vec<&[f32]> = logits.iter().map(Vec::as_slice).collect();
-    let raw_emitted = sampler.verify_round(&v.drafts[..k], &target_refs, &draft_logits[..k]);
+    let raw_emitted = sampler.verify_round_with_ban(&v.drafts[..k], &target_refs, &draft_logits[..k], v.ban);
     let mut emitted = Vec::with_capacity(raw_emitted.len());
     let mut rows = Vec::with_capacity(raw_emitted.len());
     let mut finished = false;
