@@ -17061,9 +17061,7 @@ mod tests {
         let scheduler = std::thread::spawn(move || {
             for _ in 0..4 {
                 let job = jrx.recv().unwrap();
-                let seq = job.seq;
                 job.out.fair(|sched, now| {
-                    sched.enqueue(seq, job.toks.len(), 0, now);
                     sched.admit(0, now);
                     sched.mark_runnable(crate::fairness::Phase::Decode, job.toks.len(), job.toks.len(), now);
                     sched.finish(now);
