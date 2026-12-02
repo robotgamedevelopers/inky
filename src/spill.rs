@@ -42,7 +42,12 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, Per
 use crate::libc;
 
 mod store;
-pub use store::{read_block_from_dir, RawDiskRead, SpillStore};
+mod writer;
+pub use store::{
+    read_block_from_dir, unlink_block_in_dir, write_block_to_dir, write_index_to_dir, RawDiskRead, RawDiskWrite,
+    SpillStore,
+};
+pub use writer::{SpillBytes, SpillIo, SpillIoDone, SpillWriter};
 
 /// Positions in one sealed block (`docs/DESIGN.md`, Blocks).
 pub const BLOCK_POSITIONS: usize = 64;

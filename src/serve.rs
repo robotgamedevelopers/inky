@@ -340,11 +340,29 @@ struct SpillTelemetry {
     read_us_total: AtomicU64,
     bytes_used: AtomicU64,
     bytes_max: AtomicU64,
+    writes_queued: AtomicU64,
+    writes_dropped_queue_full: AtomicU64,
+    writes_pending: AtomicU64,
+    write_bytes_pending: AtomicU64,
+    write_timeouts: AtomicU64,
+    starts_dropped: AtomicU64,
+    io_errors: AtomicU64,
+    evict_us_total: AtomicU64,
+    evict_us_max: AtomicU64,
 }
 
 impl SpillTelemetry {
     fn sync_from(&self, cache: &ServeBlockCache) {
         let cs = cache.stats();
+        self.writes_queued.store(cs.spill_writes_queued, Ordering::Relaxed);
+        self.writes_dropped_queue_full.store(cs.spill_writes_dropped_queue_full, Ordering::Relaxed);
+        self.writes_pending.store(cs.spill_writes_pending, Ordering::Relaxed);
+        self.write_bytes_pending.store(cs.spill_write_bytes_pending, Ordering::Relaxed);
+        self.write_timeouts.store(cs.spill_write_timeouts, Ordering::Relaxed);
+        self.starts_dropped.store(cs.spill_starts_dropped, Ordering::Relaxed);
+        self.io_errors.store(cs.spill_io_errors, Ordering::Relaxed);
+        self.evict_us_total.store(cs.evict_us_total, Ordering::Relaxed);
+        self.evict_us_max.store(cs.evict_us_max, Ordering::Relaxed);
         self.starts_spilled.store(cs.starts_spilled, Ordering::Relaxed);
         self.starts_restored.store(cs.starts_restored, Ordering::Relaxed);
         self.spilled_starts_indexed.store(cache.spilled_start_count() as u64, Ordering::Relaxed);
@@ -2341,6 +2359,8 @@ fn scheduler(
             &mut admissions,
         );
         complete_ready_ikv_stages(eng, &mut cache, &mut lanes);
+        // Collect what the spill writer landed since the last pass: its blocks are free again from here on.
+        cache.poll_spill_writes(&mut eng.block_pool().borrow_mut());
         if let Some(st) = spill_telemetry {
             st.sync_from(&cache);
         }
@@ -2366,7 +2386,23 @@ fn scheduler(
             if let Some(t) = live.dispatch_trace.get() {
                 t.idle(true);
             }
-            let next = rx.recv();
+            // Idle, but the spill writer may still be at work: keep collecting what it lands (so those
+            // spills commit and reach the index) until it owes nothing, then sleep on the queue.
+            let next = loop {
+                if !cache.has_pending_spill_io() {
+                    break rx.recv().map_err(|_| ());
+                }
+                match rx.recv_timeout(SPILL_IDLE_POLL) {
+                    Ok(j) => break Ok(j),
+                    Err(RecvTimeoutError::Disconnected) => break Err(()),
+                    Err(RecvTimeoutError::Timeout) => {
+                        cache.poll_spill_writes(&mut eng.block_pool().borrow_mut());
+                        if let Some(st) = spill_telemetry {
+                            st.sync_from(&cache);
+                        }
+                    }
+                }
+            };
             if let Some(t) = live.dispatch_trace.get() {
                 t.idle(false);
             }
@@ -2940,8 +2976,12 @@ fn scheduler(
                                     .as_ref()
                                     .is_some_and(|a| runnable(j, a, &planner, &cache) && !deferred_by_singleflight[j]))
                     });
-                    let (to_defer, to_fail) =
-                        partition_pool_exhausted(exhausted, !live_sp.is_empty(), other_progressing_exists);
+                    // Blocks a spill write holds come back when it lands: a lane short of them waits, never fails.
+                    let (to_defer, to_fail) = partition_pool_exhausted(
+                        exhausted,
+                        !live_sp.is_empty(),
+                        other_progressing_exists || cache.spill_writes_hold_blocks(),
+                    );
                     for i in to_defer {
                         cache.record_step_deferred_pool_pressure();
                         let s = cache.stats().step_deferred_pool_pressure;
@@ -3717,8 +3757,12 @@ fn scheduler(
                                         .as_ref()
                                         .is_some_and(|a| runnable(j, a, &planner, &cache) && !deferred_by_singleflight[j]))
                         });
-                        let (to_defer, to_fail) =
-                            partition_pool_exhausted(exhausted, !live_dec.is_empty(), other_progressing_exists);
+                        // Blocks a spill write holds come back when it lands: a lane short of them waits, never fails.
+                        let (to_defer, to_fail) = partition_pool_exhausted(
+                            exhausted,
+                            !live_dec.is_empty(),
+                            other_progressing_exists || cache.spill_writes_hold_blocks(),
+                        );
                         for i in to_defer {
                             cache.record_step_deferred_pool_pressure();
                             let s = cache.stats().step_deferred_pool_pressure;
@@ -3926,9 +3970,10 @@ fn scheduler(
             }
             None => {
                 note_fairness(|i| lanes.get(i).and_then(|l| l.job.as_ref()), &step_inputs, &[], &[], &StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: false, begin: planned_at, live: &live });
-                // No GPU work can proceed right now (e.g. cold SSD restore in flight or every
-                // Ready lane's output buffer is full). Wake immediately on restore completion.
-                if cache.has_inflight_restores() {
+                // No GPU work can proceed right now (e.g. cold SSD restore in flight, every Ready lane's
+                // output buffer is full, or every lane waits for blocks a spill write still holds). Wake
+                // immediately on restore completion or a landed spill write.
+                if cache.has_inflight_restores() || cache.spill_writes_hold_blocks() {
                     cache.wait_restore_activity(Duration::from_micros(250));
                 } else if lanes.iter().any(|l| l.job.is_some()) {
                     match rx.recv_timeout(Duration::from_millis(2)) {
@@ -5725,6 +5770,22 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         obj.insert("spill_writes_committed".into(), json!(sp.writes_committed.load(Ordering::Relaxed)));
         obj.insert("spill_reads_hit".into(), json!(sp.reads_hit.load(Ordering::Relaxed)));
         obj.insert("spill_bytes_used".into(), json!(sp.bytes_used.load(Ordering::Relaxed)));
+        // The spill writer. `queued` and `dropped_queue_full` count block writes, as `committed` does;
+        // `pending` is what is queued or being written now. A start evicted for spilling ends in exactly one
+        // of `spill_starts_spilled` and `spill_starts_dropped`.
+        obj.insert("spill_writes_queued".into(), json!(sp.writes_queued.load(Ordering::Relaxed)));
+        obj.insert(
+            "spill_writes_dropped_queue_full".into(),
+            json!(sp.writes_dropped_queue_full.load(Ordering::Relaxed)),
+        );
+        obj.insert("spill_writes_pending".into(), json!(sp.writes_pending.load(Ordering::Relaxed)));
+        obj.insert("spill_write_bytes_pending".into(), json!(sp.write_bytes_pending.load(Ordering::Relaxed)));
+        obj.insert("spill_write_timeouts".into(), json!(sp.write_timeouts.load(Ordering::Relaxed)));
+        obj.insert("spill_starts_dropped".into(), json!(sp.starts_dropped.load(Ordering::Relaxed)));
+        obj.insert("spill_io_errors".into(), json!(sp.io_errors.load(Ordering::Relaxed)));
+        // Scheduler-thread time spent evicting start points: the sum, and the longest single eviction.
+        obj.insert("evict_scheduler_us_total".into(), json!(sp.evict_us_total.load(Ordering::Relaxed)));
+        obj.insert("evict_scheduler_us_max".into(), json!(sp.evict_us_max.load(Ordering::Relaxed)));
     }
     if let Some(ds) = &cx.dspark_telemetry {
         let steps = ds.verify_steps.load(Ordering::Relaxed);
@@ -5975,6 +6036,24 @@ fn block_stop_signals() -> libc::sigset_t {
 
 /// How long a stop waits for the last metrics line and the dispatch trace's last batch to reach their files.
 const STOP_DRAIN: Duration = Duration::from_secs(2);
+/// How often an idle scheduler looks for spill writes that have landed, while the spill writer still owes any.
+const SPILL_IDLE_POLL: Duration = Duration::from_millis(5);
+
+/// The cap on spill writes queued and not yet on disk, for a `Full` pool of `full_pool_bytes`. Their blocks
+/// stay allocated until the write lands, so it is the default cap or a sixteenth of the pool, whichever is
+/// less. `INK_SPILL_QUEUE_MB` overrides it. Neither number is measured.
+fn spill_write_queue_bytes(full_pool_bytes: u64) -> u64 {
+    match std::env::var("INK_SPILL_QUEUE_MB") {
+        Ok(v) => match v.parse::<u64>() {
+            Ok(mb) => mb.saturating_mul(1 << 20),
+            Err(_) => {
+                eprintln!("[inky] INK_SPILL_QUEUE_MB={v:?} is not a size in MiB");
+                std::process::exit(2);
+            }
+        },
+        Err(_) => block_cache::DEFAULT_SPILL_WRITE_QUEUE_BYTES.min(full_pool_bytes / 16),
+    }
+}
 
 /// Whether serve must hold SIGTERM and SIGINT so a stop can finish its files: a metrics snapshot writer or
 /// the dispatch trace. `scheduler()` never returns on a signal, so this is the trace's only `end` then.
@@ -8304,6 +8383,13 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     cache.set_approx_retain((o.kv_stitch || o.ikv_dir.is_some()) && !o.exact);
     cache.set_file_reuse(o.file_reuse);
     cache.set_card_lease(o.card_lease);
+    // Spill writes run on the spill writer thread: an eviction only queues them, and the scheduler never waits
+    // for the disk.
+    let spill_queue_bytes = {
+        let pools = eng.block_pool().borrow();
+        spill_write_queue_bytes((pools.full.len() as u64).saturating_mul(pools.full.stride_bytes()))
+    };
+    cache.spill_in_background(spill_queue_bytes);
     if let Some(cat) = ikv_catalog {
         cache.set_ikv_catalog_for_namespace(cat, default_fleet_ns);
     }

@@ -432,6 +432,18 @@ check KvPoolCapStarveWindow KvPoolCap SlidingWindowUnlocked
 check KvPoolCapAdmitOverPool KvPoolCap QueuedAlwaysPoolSatisfiable
 check KvPoolCapDeferWithoutEvict KvPoolCap EvictBeforeDefer
 check KvPoolCapSubRolloverStranded KvPoolCap SubRolloverPaired
+# Spill write-behind (src/serve/block_cache.rs queue_spill .. commit_pending_spill, src/spill/writer.rs): the
+# scheduler pins, queues and never waits; the writer reads only pinned blocks.
+check SpillWriteBehind SpillWriteBehind
+check SpillWriteBehind2 SpillWriteBehind
+check SpillWriteBehindLive SpillWriteBehind
+check SpillWriteBehindEarlyUnpin SpillWriteBehind NoReuseWhileRead
+check SpillWriteBehindFlagCancel SpillWriteBehind NoReuseWhileRead
+check SpillWriteBehindSilentDrop SpillWriteBehind NoSilentLoss
+check SpillWriteBehindSyncWrite SpillWriteBehind SchedulerNeverWaits
+check SpillWriteBehindTrimAtQueue SpillWriteBehind ColdGivesWayOnlyToLanded
+check SpillWriteBehindUnbounded SpillWriteBehind QueueBounded
+check SpillWriteBehindNoDeadline SpillWriteBehind PendingSettles temporal
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then
