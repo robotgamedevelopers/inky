@@ -4722,10 +4722,14 @@ fn window_span_end(start: usize, window_slots: usize) -> usize {
 /// Both APIs reserve two logical lookahead tokens. A P-token prompt emitting G tokens
 /// writes P + G - 1 physical rows: the final sampled token is returned without another step.
 fn pooled_context(configured: usize, full_slots: usize, window_slots: usize) -> usize {
-    use crate::blocks::{BLOCK, WINDOW};
-    // At <= WINDOW / BLOCK slots the first rollover cannot allocate the next block
-    // while the oldest block is still live. Above that threshold the window can slide.
-    let hard_slots = if window_slots <= WINDOW / BLOCK { full_slots.min(window_slots) } else { full_slots };
+    use crate::blocks::{BLOCK, MIN_ROLLOVER_WINDOW_SLOTS};
+    // Below MIN_ROLLOVER_WINDOW_SLOTS ((WINDOW / BLOCK) + 2 = 18) rollover cannot
+    // guarantee two straddle blocks alongside the live window; clamp to 1:1 slots.
+    let hard_slots = if window_slots < MIN_ROLLOVER_WINDOW_SLOTS {
+        full_slots.min(window_slots)
+    } else {
+        full_slots
+    };
     configured.min(hard_slots * BLOCK + 3)
 }
 
@@ -12780,13 +12784,13 @@ mod tests {
         assert_eq!((plan.pool_win_slots, plan.pool_full_slots), (41, 252));
         assert_eq!(plan.context, 252 * BLOCK + 3);
 
-        let (mut cx, jrx) = admission_test_ctx(plan.effective_lanes);
+        let (mut cx, jrx) = admission_test_ctx_with(plan.effective_lanes, 4, Duration::from_secs(5), 4);
         cx.ctx = plan.context;
         cx.max_tokens = 8_192;
         let stitch_tel = Arc::new(StitchTelemetry::default());
         stitch_tel.kv_pool_bytes.store(plan.pool_total_bytes, Ordering::Relaxed);
         cx.stitch_telemetry = Some(stitch_tel);
-        let (st_code, st_json) = status_body(&cx, true);
+        let (st_code, st_json) = health_response(&cx, Instant::now());
         assert_eq!(st_code, 200);
         let st_val: Value = serde_json::from_str(&st_json).unwrap();
         assert_eq!(st_val["kv_pool_bytes"].as_u64(), Some(plan.pool_total_bytes));
@@ -13056,6 +13060,7 @@ mod tests {
                                     timing: Default::default(),
                                 })
                                 .unwrap();
+                            drop(done);
                             cache.release_lane(&mut pools, &mut tbls[i], &mut bstates[i]);
                             planner.on_finish(i);
 

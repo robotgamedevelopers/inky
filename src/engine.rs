@@ -3845,7 +3845,7 @@ impl Engine {
         kv_window_pct: u64,
         sparse_enabled: bool,
     ) -> Result<(usize, usize), String> {
-        use crate::blocks::{span_bound, BlockKind, KvMode, BLOCK, FULL_SKETCH_BYTES, MAX_SLABS, WINDOW};
+        use crate::blocks::{span_bound, BlockKind, KvMode, BLOCK, FULL_SKETCH_BYTES, MAX_SLABS, MIN_ROLLOVER_WINDOW_SLOTS};
         let mode = KvMode::from_kvb_tag(kvb).map_err(|_| format!("invalid kvb {kvb}"))?;
         let kvb_tag = mode.kvb_tag();
         let win_pct = kv_window_pct.clamp(1, 45);
@@ -3871,17 +3871,14 @@ impl Engine {
                 "Metal maxBufferLength ({max_slab_bytes} B) cannot hold 1 window + 1 full block"
             ));
         }
-        let sliding_win_floor = (WINDOW / BLOCK) + 2;
+        let sliding_win_floor = MIN_ROLLOVER_WINDOW_SLOTS;
         let sliding_threshold_bytes = (sliding_win_floor as u64).saturating_mul(min_pair_bytes);
-        let (n_window, n_full) = if kv_budget_bytes < sliding_threshold_bytes {
+        let (n_window, n_full) = if kv_budget_bytes < sliding_threshold_bytes || max_win_slab < sliding_win_floor {
             let pairs = ((kv_budget_bytes / min_pair_bytes) as usize)
                 .max(1)
                 .min(max_win_slab)
                 .min(max_full_slab);
-            let win_bytes = (pairs as u64).saturating_mul(win_stride);
-            let rem_bytes = kv_budget_bytes.saturating_sub(win_bytes);
-            let full = ((rem_bytes / full_slot_bytes) as usize).clamp(1, max_full_slab);
-            (pairs, full)
+            (pairs, pairs)
         } else {
             let min_win = sliding_win_floor.min(max_win_slab);
             let min_full = sliding_win_floor.min(max_full_slab);
