@@ -1676,6 +1676,13 @@ pub struct ServeBlockCache {
     approx_per_scope: HashMap<u64, usize>,
     max_approx_starts_per_scope: usize,
     stitch_index: HashMap<(u64, u64), Vec<(SealedId, u32)>>,
+    /// The zero-filled `Window` guard slots stitched lanes hold across their trailing window, as
+    /// `(slot, generation)` ([`Self::finish_binding_stitched_lane`]). A guard is sealed and live like a
+    /// block of K/V, but no lane computed it: it stands in for one lane's healing ramp only. So it is
+    /// never a block's `Window` handle in `EntryTree`, and never bound in place of a block a lane computed.
+    /// A released guard is dropped when the next one is taken; a generation is never reissued, so one that
+    /// lingers until then matches nothing.
+    stitch_guards: Vec<(Slot, u32)>,
     ikv_namespace: u64,
     ikv_catalog: Option<Arc<crate::ikv::IkvCatalog>>,
     ikv_stage_worker: Option<IkvStageWorker>,
@@ -1734,6 +1741,7 @@ impl ServeBlockCache {
             approx_per_scope: HashMap::new(),
             max_approx_starts_per_scope: DEFAULT_MAX_APPROX_STARTS_PER_SCOPE,
             stitch_index: HashMap::new(),
+            stitch_guards: Vec::new(),
             ikv_namespace: 0,
             ikv_catalog: None,
             ikv_stage_worker: None,
@@ -1966,6 +1974,11 @@ impl ServeBlockCache {
         self.retained_host_bytes
     }
 
+    /// Whether `e` is a stitch guard slot (`stitch_guards`): zeros no lane computed.
+    fn is_stitch_guard(&self, e: BlockEntry) -> bool {
+        e.kind() == BlockKind::Window && self.stitch_guards.contains(&(e.slot(), e.generation()))
+    }
+
     fn insert_and_pin_approx_block(
         &mut self,
         pools: &BlockPools,
@@ -1980,6 +1993,8 @@ impl ServeBlockCache {
         if !entry_is_live_sealed(pools, BlockKind::Full, fe) {
             return None;
         }
+        // After a stitch the lane's `Window` entry for a stitched block is its zero guard. The block is
+        // published with no `Window` handle then: a later lane that prefills the block installs its own.
         let we = tbl
             .get(BlockKind::Window, bi)
             .ok()
@@ -4862,9 +4877,11 @@ impl ServeBlockCache {
                         best_f = canon_f;
                         self.stats.shared_dedups += 1;
                     }
-                    if let Some(canon_w) =
-                        canon_w.filter(|&w| w != win_e && entry_is_live_sealed(pools, BlockKind::Window, w))
-                    {
+                    // Never a stitch guard: the lane keeps the block it just computed, and the handle
+                    // update below replaces the guard in the tree.
+                    if let Some(canon_w) = canon_w.filter(|&w| {
+                        w != win_e && !self.is_stitch_guard(w) && entry_is_live_sealed(pools, BlockKind::Window, w)
+                    }) {
                         tbl.fill(&mut pools.window, bi, canon_w.slot(), canon_w.generation())
                             .expect("share canonical window block");
                         best_w = canon_w;
@@ -5500,6 +5517,9 @@ impl ServeBlockCache {
                 w_rec.set_length(BLOCK as u32).expect("set zeroed window length");
                 w_rec.seal();
             }
+            let window = &pools.window;
+            self.stitch_guards.retain(|&(s, g)| window.record(s).is_ok_and(|r| r.generation() == g && r.refs() > 0));
+            self.stitch_guards.push((w_slot, w_gen));
             for bi in missing_win_blks {
                 tbl.fill(&mut pools.window, bi, w_slot, w_gen).expect("bind zeroed window slot for stitch healing");
             }
@@ -9398,21 +9418,34 @@ mod tests {
     /// A donor prompt whose file span a later conversation's prompt contains at another offset, so that
     /// conversation's lane stitches (becomes approximate). Returns the shared file span.
     fn seed_stitch_donor(cache: &mut ServeBlockCache, pools: &mut BlockPools, ns: u64, kvb: u32) -> Vec<u32> {
-        let file_span: Vec<u32> = (0..3200u32).map(|i| 10_000 + i).collect();
+        seed_stitch_donor_span(cache, pools, ns, kvb, 3200)
+    }
+
+    /// [`seed_stitch_donor`] with a file span of `span_len` tokens (`span_len + 385` a block multiple plus one).
+    fn seed_stitch_donor_span(
+        cache: &mut ServeBlockCache,
+        pools: &mut BlockPools,
+        ns: u64,
+        kvb: u32,
+        span_len: u32,
+    ) -> Vec<u32> {
+        let file_span: Vec<u32> = (0..span_len).map(|i| 10_000 + i).collect();
         let mut prompt_a: Vec<u32> = (0..128u32).map(|i| 1_000 + i).collect();
         prompt_a.extend_from_slice(&file_span);
         prompt_a.extend((0..257u32).map(|i| 40_000 + i));
+        let whole = prompt_a.len() / BLOCK;
+        assert_eq!(prompt_a.len(), whole * BLOCK + 1, "the donor prompt ends one token past a block boundary");
         let mut tbl = BlockTable::new(128).unwrap();
         let mut st = LaneBlockState { namespace: ns, prompt_len: prompt_a.len(), ..Default::default() };
-        for b in 0..56usize {
+        for b in 0..whole {
             let p0 = b * BLOCK;
             cache.ensure_span_blocks(pools, &mut tbl, p0, BLOCK).unwrap();
             let fe = tbl.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().unwrap();
             stamp_test_full_block_rows(pools.full.slot_bytes_mut(fe.slot()).unwrap(), &prompt_a[p0..p0 + BLOCK], kvb);
             cache.finish_prefill_span(pools, &mut tbl, &mut st, &prompt_a, p0, BLOCK, || fake_cs(0x11));
         }
-        cache.ensure_span_blocks(pools, &mut tbl, 3584, 1).unwrap();
-        cache.finish_prefill_span(pools, &mut tbl, &mut st, &prompt_a, 3584, 1, || fake_cs(0x12));
+        cache.ensure_span_blocks(pools, &mut tbl, whole * BLOCK, 1).unwrap();
+        cache.finish_prefill_span(pools, &mut tbl, &mut st, &prompt_a, whole * BLOCK, 1, || fake_cs(0x12));
         cache.release_lane(pools, &mut tbl, &mut st);
         file_span
     }
@@ -9578,6 +9611,181 @@ mod tests {
         cache.release_lane(&mut pools, &mut tbl, &mut st);
         cache.shutdown(&mut pools);
         assert_zero_pool_leaks(&pools);
+    }
+
+    /// Two lanes of one conversation, admitted cold together, whose prompts share a donor's file span to
+    /// different depths: lane A's holds all 4,096 tokens of it (`[147 .. 4243)`), lane B's leaves it at 2,880.
+    /// Both stitch from 1,216. A heals from 2,688 and holds its zero `Window` guard across blocks `26 .. 42`.
+    /// B heals from 1,344, so B's healing ramp `[1344 .. 2880)` prefills those same blocks itself.
+    struct SiblingStitch {
+        pools: BlockPools,
+        cache: ServeBlockCache,
+        prompt_a: Vec<u32>,
+        prompt_b: Vec<u32>,
+        tbl_a: BlockTable,
+        st_a: LaneBlockState,
+        tbl_b: BlockTable,
+        st_b: LaneBlockState,
+        guard_a: BlockEntry,
+        guard_b: BlockEntry,
+    }
+
+    fn sibling_lanes_stitched_to_different_depths() -> SiblingStitch {
+        let kvb = 1u32;
+        let ns = 7;
+        let owner = own(ns, "card-a");
+        let mut pools = BlockPools::with_capacities(512, 160, kvb).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_kv_stitch(true);
+        cache.set_approx_retain(true);
+        let file_span = seed_stitch_donor_span(&mut cache, &mut pools, ns, kvb, 4096);
+        let mut prompt_a: Vec<u32> = (0..147u32).map(|i| 3_000 + i).collect();
+        prompt_a.extend_from_slice(&file_span);
+        prompt_a.extend((0..2817u32).map(|i| 60_000 + i));
+        let mut prompt_b: Vec<u32> = prompt_a[..2880].to_vec();
+        prompt_b.extend((0..600u32).map(|i| 90_000 + i));
+
+        let mut tbl_a = BlockTable::new(160).unwrap();
+        let mut st_a = LaneBlockState { namespace: ns, owner, prompt_len: prompt_a.len(), ..Default::default() };
+        let mut tbl_b = BlockTable::new(160).unwrap();
+        let mut st_b = LaneBlockState { namespace: ns, owner, prompt_len: prompt_b.len(), ..Default::default() };
+        assert!(cache.match_and_bind(&mut pools, &mut tbl_a, &mut st_a, &prompt_a).is_none(), "lane A starts cold");
+        assert!(cache.match_and_bind(&mut pools, &mut tbl_b, &mut st_b, &prompt_b).is_none(), "lane B starts cold");
+        let plans_a = cache.plan_stitches(&pools, ns, &prompt_a, 0);
+        let plans_b = cache.plan_stitches(&pools, ns, &prompt_b, 0);
+        assert_eq!((plans_a.len(), plans_b.len()), (1, 1));
+        assert_eq!((plans_a[0].stitch_start, plans_a[0].heal_start, plans_a[0].span_end), (1216, 2688, 4243));
+        assert_eq!((plans_b[0].stitch_start, plans_b[0].heal_start, plans_b[0].span_end), (1216, 1344, 2880));
+
+        // Each prefills the left ramp `[0 .. 1216)` as an exact lane, then stitches and enters the twin.
+        for (tbl, st, prompt, plan) in
+            [(&mut tbl_a, &mut st_a, &prompt_a, &plans_a[0]), (&mut tbl_b, &mut st_b, &prompt_b, &plans_b[0])]
+        {
+            cache.ensure_span_blocks(&mut pools, tbl, 0, plan.stitch_start).unwrap();
+            cache.finish_prefill_span(&mut pools, tbl, st, prompt, 0, plan.stitch_start, || fake_cs(0x31));
+            let out = cache.apply_stitch_plan(&mut pools, tbl, st, prompt, plan);
+            assert!(matches!(out, StitchApplyOutcome::Applied { .. }));
+            assert!(st.stitched_approx && st.approx_path, "a stitched lane seals into its conversation's twin");
+        }
+        assert_eq!((st_a.written, st_b.written), (2688, 1344));
+
+        // A guard is one zero-filled, sealed, live `Window` slot bound across the stitched blocks of the
+        // lane's trailing window: `26 .. 42` for lane A, `19 .. 21` for lane B.
+        let win = |tbl: &BlockTable, b: u32| tbl.get(BlockKind::Window, BlockIndex::new(b)).unwrap();
+        let guard_a = win(&tbl_a, 41).expect("lane A's guard");
+        let guard_b = win(&tbl_b, 20).expect("lane B's guard");
+        assert_ne!(guard_a, guard_b);
+        for b in 0..42u32 {
+            assert_eq!(win(&tbl_a, b), (b >= 26).then_some(guard_a), "lane A window block {b}");
+        }
+        assert_eq!(win(&tbl_b, 19), Some(guard_b));
+        for g in [guard_a, guard_b] {
+            assert!(entry_is_live_sealed(&pools, BlockKind::Window, g));
+            assert!(pools.window.slot_bytes(g.slot()).unwrap().iter().all(|&x| x == 0), "a guard slot is zeros");
+        }
+        // The two twin chains are the same nodes as far as the prompts agree.
+        assert_eq!((st_a.sealed.len(), st_b.sealed.len()), (42, 21));
+        assert_eq!(st_a.sealed[..21], st_b.sealed[..]);
+        SiblingStitch { pools, cache, prompt_a, prompt_b, tbl_a, st_a, tbl_b, st_b, guard_a, guard_b }
+    }
+
+    /// The byte lane B stamps across each `Window` block it computes.
+    const LANE_B_WINDOW: u8 = 0xB1;
+
+    impl SiblingStitch {
+        /// Lane B prefills `blocks` of its healing ramp, one block a step, stamping the `Window` K/V it computes.
+        fn lane_b_heals(&mut self, blocks: std::ops::Range<usize>) {
+            for b in blocks {
+                let (p0, bi) = (b * BLOCK, BlockIndex::new(b as u32));
+                self.cache.ensure_span_blocks(&mut self.pools, &mut self.tbl_b, p0, BLOCK).unwrap();
+                let own = self.tbl_b.get(BlockKind::Window, bi).unwrap().expect("lane B's own window block");
+                self.pools.window.slot_bytes_mut(own.slot()).unwrap().fill(LANE_B_WINDOW);
+                let (tbl, st) = (&mut self.tbl_b, &mut self.st_b);
+                self.cache.finish_prefill_span(&mut self.pools, tbl, st, &self.prompt_b, p0, BLOCK, || fake_cs(0x41));
+            }
+        }
+
+        /// Lane B's `Window` entry for block `b`, which must be the K/V lane B computed and what the twin names.
+        fn assert_lane_b_reads_its_own_window(&self, b: usize) {
+            let bi = BlockIndex::new(b as u32);
+            let we = self.tbl_b.get(BlockKind::Window, bi).unwrap().expect("a live window block");
+            assert_ne!(we, self.guard_a, "block {b}: lane B bound lane A's zero guard slot");
+            assert!(
+                self.pools.window.slot_bytes(we.slot()).unwrap().iter().all(|&x| x == LANE_B_WINDOW),
+                "block {b}: lane B reads Window K/V it did not compute"
+            );
+            let twin = self.cache.tree.handle(self.st_b.sealed[b]).expect("lane B's twin block");
+            assert_eq!(twin.window(), Some(we), "block {b}: the twin names the K/V lane B computed");
+        }
+
+        fn release_both_and_check_leaks(mut self) {
+            self.cache.release_lane(&mut self.pools, &mut self.tbl_a, &mut self.st_a);
+            self.cache.release_lane(&mut self.pools, &mut self.tbl_b, &mut self.st_b);
+            self.cache.shutdown(&mut self.pools);
+            assert_zero_pool_leaks(&self.pools);
+        }
+    }
+
+    #[test]
+    fn a_stitch_never_publishes_its_zero_guard_slot_as_a_tree_window_handle() {
+        // Red before the fix: `enter_approx_path` stored the lane's table entry as each twin block's `Window`
+        // handle, and after a stitch that entry is the guard, so blocks 19 and 20 named lane B's guard and
+        // blocks `26 .. 42` lane A's. `finish_prefill_span` binds a live canonical `Window` handle in place
+        // of a lane's own block, so the handle must be K/V some lane computed for that block.
+        let s = sibling_lanes_stitched_to_different_depths();
+        for (b, &id) in s.st_a.sealed.iter().enumerate() {
+            let h = s.cache.tree.handle(id).expect("a pinned twin block");
+            assert_ne!(h.window(), Some(s.guard_a), "block {b}: lane A's zero guard is published as its Window K/V");
+            assert_ne!(h.window(), Some(s.guard_b), "block {b}: lane B's zero guard is published as its Window K/V");
+            // The stitched `Full` K/V is published as before: the twin still covers the stitched span.
+            let fe = s.tbl_a.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().expect("lane A full block");
+            assert_eq!(h.full(), fe, "block {b}: lane A's Full block is the twin's");
+        }
+        // Each lane still reads its own guard: what a stitch publishes changes, not the stitch.
+        for b in 26..42u32 {
+            assert_eq!(s.tbl_a.get(BlockKind::Window, BlockIndex::new(b)).unwrap(), Some(s.guard_a));
+        }
+        for b in 19..21u32 {
+            assert_eq!(s.tbl_b.get(BlockKind::Window, BlockIndex::new(b)).unwrap(), Some(s.guard_b));
+        }
+        s.release_both_and_check_leaks();
+    }
+
+    #[test]
+    fn a_lane_healing_across_a_siblings_stitch_guard_keeps_its_own_window_kv() {
+        // Red before the fix: sealing block 26, lane B found lane A's guard as the block's live canonical
+        // `Window` handle and bound it in place of the K/V it had just computed, and so on through block 41.
+        // At 2,880, where B's prompt leaves A's, 13 of the 16 blocks in B's window were zeros.
+        let mut s = sibling_lanes_stitched_to_different_depths();
+        s.lane_b_heals(21..45);
+        // Lane A has not moved: it still holds its guard, and the guard is still live.
+        assert_eq!(s.st_a.written, 2688);
+        assert!(entry_is_live_sealed(&s.pools, BlockKind::Window, s.guard_a));
+        // Lane B is where its prompt leaves lane A's. Its tail and its reply read `Window` blocks `29 ..= 44`.
+        assert_eq!(s.st_b.written, 2880);
+        assert_eq!(s.prompt_a[..2880], s.prompt_b[..2880]);
+        assert_ne!(s.prompt_a[2880], s.prompt_b[2880]);
+        let first_live = (s.st_b.written - (WINDOW - 1)) / BLOCK;
+        assert_eq!(first_live, 29);
+        for b in first_live..45 {
+            s.assert_lane_b_reads_its_own_window(b);
+        }
+        s.release_both_and_check_leaks();
+    }
+
+    #[test]
+    fn a_sealing_lane_never_binds_a_stitch_guard_the_tree_names() {
+        // The second check, with the tree as the old publish left it: lane A's guard named as block 26's
+        // `Window` handle. A lane sealing block 26 keeps the block it computed and replaces the guard in the
+        // tree. Red without the guard test in `finish_prefill_span`.
+        let mut s = sibling_lanes_stitched_to_different_depths();
+        let node = s.st_a.sealed[26];
+        let full = s.cache.tree.handle(node).expect("lane A's twin block 26").full();
+        assert!(s.cache.tree.set_handle(node, BlockHandles::new(full, Some(s.guard_a))));
+        s.lane_b_heals(21..27);
+        assert_eq!(s.st_b.sealed[26], node, "lane B sealed the block lane A published");
+        s.assert_lane_b_reads_its_own_window(26);
+        s.release_both_and_check_leaks();
     }
 
     #[test]
