@@ -686,6 +686,48 @@ impl JobOutputState {
         let origin = *self.origin.lock().unwrap_or_else(|e| e.into_inner());
         Instant::now().saturating_duration_since(origin).as_nanos().min(u64::MAX as u128) as u64 / 1_000_000
     }
+
+    /// Apply the `response.sched` transition `op`. With the dispatch trace on, a change to the open
+    /// wait is written as a `wait` line under the same lock, so the trace sees what was booked.
+    fn fair(&self, op: &'static str, f: impl FnOnce(&mut crate::fairness::RequestSched, u64)) {
+        let trace = self.trace.get();
+        if trace.is_none() && !self.collect.load(Ordering::Acquire) {
+            return;
+        }
+        let now = self.mono_ms();
+        let mut sched = self.sched.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(trace) = trace else {
+            f(&mut sched, now);
+            return;
+        };
+        let was = sched.trace_key().2;
+        f(&mut sched, now);
+        let (req, lane, open) = sched.trace_key();
+        if open != was {
+            trace.wait(op, (req, lane, was), open, now);
+        }
+    }
+
+    /// Closes any open fairness wait (`cancel` when `censor` is true, `seal` otherwise) under the
+    /// fairness + dispatch-trace lock and returns the final `response.sched` snapshot when collection is on.
+    fn close_open_fairness(&self, censor: bool) -> Option<crate::fairness::SchedSnapshot> {
+        let mut snap = None;
+        let collect = self.collect.load(Ordering::Acquire);
+        let op = if censor { "cancel" } else { "seal" };
+        self.fair(op, |sched, now| {
+            if sched.started() {
+                if censor {
+                    sched.cancel_open(now);
+                } else {
+                    sched.seal(now);
+                }
+                if collect {
+                    snap = Some(sched.snapshot());
+                }
+            }
+        });
+        snap
+    }
 }
 
 struct JobOutput {
@@ -745,25 +787,8 @@ impl JobOutput {
         result
     }
 
-    /// Apply the `response.sched` transition `op`. With the dispatch trace on, a change to the open
-    /// wait is written as a `wait` line under the same lock, so the trace sees what was booked.
     fn fair(&self, op: &'static str, f: impl FnOnce(&mut crate::fairness::RequestSched, u64)) {
-        let trace = self.state.trace.get();
-        if trace.is_none() && !self.state.collect.load(Ordering::Acquire) {
-            return;
-        }
-        let now = self.state.mono_ms();
-        let mut sched = self.state.sched.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(trace) = trace else {
-            f(&mut sched, now);
-            return;
-        };
-        let was = sched.trace_key().2;
-        f(&mut sched, now);
-        let (req, lane, open) = sched.trace_key();
-        if open != was {
-            trace.wait(op, (req, lane, was), open, now);
-        }
+        self.state.fair(op, f);
     }
 
     fn fair_snapshot(&self) -> Option<crate::fairness::SchedSnapshot> {
@@ -5455,6 +5480,8 @@ struct Ctx {
     sampling: SamplingPolicy,
     /// `INK_REQUEST_FAIRNESS`: record `response.sched`. Off unless the switch is 1.
     request_fairness: bool,
+    /// Queued and in-flight generation turns awaiting a terminal card record.
+    inflight_turns: InflightTurns,
 }
 const MAX_CONNS: usize = 512;
 const MAX_PEER_CONNS: usize = 128;
@@ -5973,23 +6000,29 @@ fn block_stop_signals() -> libc::sigset_t {
     }
 }
 
-/// How long a stop waits for the last metrics line and the dispatch trace's last batch to reach their files.
+/// How long a stop waits for terminal card records, the last metrics line, and the dispatch trace's last batch to reach their files.
 const STOP_DRAIN: Duration = Duration::from_secs(2);
 
-/// Whether serve must hold SIGTERM and SIGINT so a stop can finish its files: a metrics snapshot writer or
-/// the dispatch trace. `scheduler()` never returns on a signal, so this is the trace's only `end` then.
-fn stop_signals_needed(metrics_snapshot_secs: u64, dispatch_trace: bool, _record_cards: bool) -> bool {
-    metrics_snapshot_secs > 0 || dispatch_trace
+/// Whether serve must hold SIGTERM and SIGINT so a stop can finish its files: card recording (`--record-dir`),
+/// a metrics snapshot writer, or the dispatch trace. `scheduler()` never returns on a signal.
+fn stop_signals_needed(metrics_snapshot_secs: u64, dispatch_trace: bool, record_cards: bool) -> bool {
+    metrics_snapshot_secs > 0 || dispatch_trace || record_cards
 }
 
 /// What a stop signal does before the process ends: terminal card records for every queued or in-flight
 /// request, the last metrics line, the dispatch trace's `end` line, and a drain of every writer.
-fn on_stop_signal(_cx: Option<&Ctx>, snapshots: Option<&Snapshots>, trace: Option<&dispatch_trace::DispatchTrace>) {
+fn on_stop_signal(cx: Option<&Ctx>, snapshots: Option<&Snapshots>, trace: Option<&dispatch_trace::DispatchTrace>) {
+    if let Some(cx) = cx {
+        cx.flush_inflight_stop_records();
+    }
     if let Some(snapshots) = snapshots {
         snapshots.finish(STOP_DRAIN);
     }
     if let Some(trace) = trace {
         trace.finish(STOP_DRAIN);
+    }
+    if let Some(rec) = cx.and_then(|c| c.recorder.as_ref()) {
+        rec.finish(STOP_DRAIN);
     }
 }
 
@@ -6144,6 +6177,244 @@ fn context_full_overflow_message(over_tokens: usize, max: usize, ctx: usize) -> 
     format!("context full: over {over_tokens} prompt tokens exceeds {max_prompt} maximum ({ctx} per lane with {max} to generate and 2 reserved)")
 }
 
+#[derive(Default)]
+struct InflightDeliveryState {
+    prompt_tokens: usize,
+    headers_sent: bool,
+    first_token: Option<Instant>,
+    completion_tokens: usize,
+    reply_used: usize,
+    reply_answer: usize,
+    toks: Vec<u32>,
+    eot_emitted: u64,
+}
+
+type TurnRecordingSlot = (Arc<crate::record::Recorder>, (String, u64));
+
+struct InflightTurn {
+    seq: u64,
+    start: Instant,
+    endpoint: &'static str,
+    req: Value,
+    client_request_id: Option<String>,
+    replay_metrics: bool,
+    sched_state: Arc<JobOutputState>,
+    recording: Option<TurnRecordingSlot>,
+    delivery: Mutex<InflightDeliveryState>,
+    claimed: AtomicBool,
+}
+
+impl InflightTurn {
+    fn claim_once(&self) -> bool {
+        self.claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn set_prompt_tokens(&self, prompt_tokens: usize) {
+        self.delivery.lock().unwrap_or_else(|e| e.into_inner()).prompt_tokens = prompt_tokens;
+    }
+
+    fn note_headers_sent(&self) {
+        self.delivery.lock().unwrap_or_else(|e| e.into_inner()).headers_sent = true;
+    }
+
+    fn sync_token(
+        &self,
+        first_token: Option<Instant>,
+        completion_tokens: usize,
+        reply_used: usize,
+        reply_answer: usize,
+        tok: u32,
+        eot_emitted: u64,
+    ) {
+        let mut d = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
+        d.first_token = first_token;
+        d.completion_tokens = completion_tokens;
+        d.reply_used = reply_used;
+        d.reply_answer = reply_answer;
+        d.toks.push(tok);
+        d.eot_emitted = eot_emitted;
+    }
+}
+
+#[derive(Default)]
+struct InflightTurns {
+    active: Mutex<std::collections::BTreeMap<u64, Arc<InflightTurn>>>,
+}
+
+impl InflightTurns {
+    fn insert(&self, turn: Arc<InflightTurn>) {
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).insert(turn.seq, turn);
+    }
+
+    fn remove(&self, seq: u64) {
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&seq);
+    }
+
+    fn take_all(&self) -> std::collections::BTreeMap<u64, Arc<InflightTurn>> {
+        std::mem::take(&mut *self.active.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+struct RegisteredInflight<'a> {
+    cx: &'a Ctx,
+    turn: Arc<InflightTurn>,
+}
+
+struct InflightTurnGuard<'a> {
+    inner: Option<RegisteredInflight<'a>>,
+}
+
+impl<'a> InflightTurnGuard<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        cx: &'a Ctx,
+        seq: u64,
+        endpoint: &'static str,
+        req: &Value,
+        card_id: Option<&str>,
+        client_request_id: Option<&str>,
+        start: Instant,
+        sched_state: Arc<JobOutputState>,
+    ) -> Self {
+        if cx.recorder.is_none() && cx.live.dispatch_trace.get().is_none() {
+            return Self { inner: None };
+        }
+        let recording = cx.recorder.as_ref().map(|rec| (Arc::clone(rec), rec.allocate_turn(card_id)));
+        let turn = Arc::new(InflightTurn {
+            seq,
+            start,
+            endpoint,
+            req: req.clone(),
+            client_request_id: client_request_id.map(str::to_owned),
+            replay_metrics: req.get("inky_replay_metrics").and_then(Value::as_bool) == Some(true),
+            sched_state,
+            recording,
+            delivery: Mutex::new(InflightDeliveryState::default()),
+            claimed: AtomicBool::new(false),
+        });
+        cx.inflight_turns.insert(Arc::clone(&turn));
+        Self { inner: Some(RegisteredInflight { cx, turn }) }
+    }
+
+    fn set_prompt_tokens(&self, prompt_tokens: usize) {
+        if let Some(reg) = &self.inner {
+            reg.turn.set_prompt_tokens(prompt_tokens);
+        }
+    }
+
+    fn turn_arc(&self) -> Option<Arc<InflightTurn>> {
+        self.inner.as_ref().map(|reg| Arc::clone(&reg.turn))
+    }
+
+    fn record_rejection(
+        mut self,
+        prompt_tokens: usize,
+        status_code: u16,
+        finish_reason: &str,
+        error_reason: Option<String>,
+        cancel_phase: Option<&str>,
+        headers_sent: bool,
+    ) {
+        let Some(reg) = self.inner.take() else { return };
+        reg.cx.inflight_turns.remove(reg.turn.seq);
+        if !reg.turn.claim_once() {
+            return;
+        }
+        let Some((rec, (card_id, turn_index))) = &reg.turn.recording else { return };
+        write_rejection_entry(
+            rec,
+            card_id.clone(),
+            *turn_index,
+            reg.turn.endpoint,
+            reg.turn.client_request_id.as_deref(),
+            reg.turn.seq,
+            reg.turn.start,
+            reg.turn.req.clone(),
+            prompt_tokens,
+            status_code,
+            finish_reason,
+            error_reason,
+            cancel_phase,
+            headers_sent,
+        );
+    }
+
+    fn take_and_claim(mut self) -> Option<Option<TurnRecordingSlot>> {
+        let Some(reg) = self.inner.take() else {
+            return Some(None);
+        };
+        reg.cx.inflight_turns.remove(reg.turn.seq);
+        reg.turn.claim_once().then(|| reg.turn.recording.clone())
+    }
+}
+
+impl Drop for InflightTurnGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(reg) = self.inner.take() {
+            reg.cx.inflight_turns.remove(reg.turn.seq);
+        }
+    }
+}
+
+impl Ctx {
+    fn flush_inflight_stop_records(&self) {
+        for (seq, inflight) in self.inflight_turns.take_all() {
+            if !inflight.claim_once() {
+                continue;
+            }
+            let (prompt_tokens, headers_sent, first_token, completion_tokens, reply_used, reply_answer, toks, eot_emitted) = {
+                let d = inflight.delivery.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    d.prompt_tokens,
+                    d.headers_sent,
+                    d.first_token,
+                    d.completion_tokens,
+                    d.reply_used,
+                    d.reply_answer,
+                    d.toks.clone(),
+                    d.eot_emitted,
+                )
+            };
+            let mut reply_counter = ThinkBudget::new(0);
+            reply_counter.used = reply_used;
+            reply_counter.answer_tokens = reply_answer;
+            let turn = TurnDelivery {
+                replay_metrics: inflight.replay_metrics,
+                start: inflight.start,
+                first_token,
+                prompt_tokens,
+                completion_tokens,
+                phase_ms: (0, 0, 0),
+                finish_reason: "shutdown",
+                status_code: 499,
+                generation_finish_reason: None,
+                reuse: None,
+                sched: None,
+                sched_state: Some(Arc::clone(&inflight.sched_state)),
+                inflight: None,
+                headers_sent,
+                timed_out: false,
+                error_reason: Some("server shutdown".into()),
+                reply_counter,
+                toks,
+                eot_emitted,
+            };
+            finalize_turn_record(
+                self,
+                seq,
+                inflight.endpoint,
+                &inflight.req,
+                inflight.client_request_id.as_deref(),
+                inflight.recording.clone(),
+                turn,
+                true,
+            );
+        }
+    }
+}
+
 /// Keep the observed generation result across failures writing the response.
 struct TurnDelivery {
     replay_metrics: bool,
@@ -6159,6 +6430,7 @@ struct TurnDelivery {
     sched: Option<crate::fairness::SchedSnapshot>,
     /// Shared with the scheduler. Set when a job exists, so a record written before Done can close the wait.
     sched_state: Option<Arc<JobOutputState>>,
+    inflight: Option<Arc<InflightTurn>>,
     headers_sent: bool,
     timed_out: bool,
     error_reason: Option<String>,
@@ -6175,12 +6447,29 @@ impl TurnDelivery {
         self.finish_reason = reason;
     }
 
+    fn note_headers_sent(&mut self) {
+        self.headers_sent = true;
+        if let Some(inf) = &self.inflight {
+            inf.note_headers_sent();
+        }
+    }
+
     fn token_id(&mut self, tok: u32, sp: &Specials, eos: u32) {
         self.first_token.get_or_insert_with(Instant::now);
         self.completion_tokens += 1;
         let _ = self.reply_counter.observe_eos(tok, sp, eos);
         self.toks.push(tok);
         self.eot_emitted += u64::from(Some(tok) == sp.endoftext);
+        if let Some(inf) = &self.inflight {
+            inf.sync_token(
+                self.first_token,
+                self.completion_tokens,
+                self.reply_counter.used,
+                self.reply_counter.answer_tokens,
+                tok,
+                self.eot_emitted,
+            );
+        }
     }
 
     /// `(tool_call_parse_fallback, tool_call_dropped_at_length)` for the tokens sent: calls that went out as
@@ -6215,10 +6504,11 @@ fn format_serve_prompt_cache(prompt: usize, cached: usize, reuse: &timing::Reuse
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_rejection(
-    cx: &Ctx,
+fn write_rejection_entry(
+    rec: &crate::record::Recorder,
+    card_id: String,
+    turn_index: u64,
     endpoint: &str,
-    card_id: Option<&str>,
     client_request_id: Option<&str>,
     seq: u64,
     start: Instant,
@@ -6230,8 +6520,6 @@ fn record_rejection(
     cancel_phase: Option<&str>,
     headers_sent: bool,
 ) {
-    let Some(rec) = cx.recorder.as_ref() else { return };
-    let (card_id, turn_index) = rec.allocate_turn(card_id);
     let total_ms = start.elapsed().as_millis() as u64;
     let delivery = if status_code == 499 || !headers_sent {
         crate::record::DeliveryStatus::Failed
@@ -6283,15 +6571,195 @@ fn record_rejection(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_delivery(
+fn record_rejection(
     cx: &Ctx,
-    seq: u64,
-    req: &Value,
+    endpoint: &str,
     card_id: Option<&str>,
     client_request_id: Option<&str>,
+    seq: u64,
+    start: Instant,
+    req: Value,
+    prompt_tokens: usize,
+    status_code: u16,
+    finish_reason: &str,
+    error_reason: Option<String>,
+    cancel_phase: Option<&str>,
+    headers_sent: bool,
+) {
+    let Some(rec) = cx.recorder.as_ref() else { return };
+    let (card_id, turn_index) = rec.allocate_turn(card_id);
+    write_rejection_entry(
+        rec,
+        card_id,
+        turn_index,
+        endpoint,
+        client_request_id,
+        seq,
+        start,
+        req,
+        prompt_tokens,
+        status_code,
+        finish_reason,
+        error_reason,
+        cancel_phase,
+        headers_sent,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_turn_record(
+    cx: &Ctx,
+    seq: u64,
     endpoint: &str,
+    req: &Value,
+    client_request_id: Option<&str>,
+    recording: Option<TurnRecordingSlot>,
+    mut turn: TurnDelivery,
+    delivery_failed: bool,
+) {
+    let (eot_masked_greedy, eot_masked_sampled) = turn.sched_state.as_ref().map_or((0, 0), |st| {
+        let p = st.progress.lock().unwrap_or_else(|e| e.into_inner());
+        (p.eot_masked_greedy, p.eot_masked_sampled)
+    });
+    let (tool_fallbacks, tool_dropped) = turn.tool_tally(&cx.tk, &cx.sp);
+    cx.live.eot_masked_greedy.fetch_add(eot_masked_greedy, Ordering::Relaxed);
+    cx.live.eot_masked_sampled.fetch_add(eot_masked_sampled, Ordering::Relaxed);
+    cx.live.eot_emitted.fetch_add(turn.eot_emitted, Ordering::Relaxed);
+    cx.live.tool_call_parse_fallback.fetch_add(tool_fallbacks, Ordering::Relaxed);
+    cx.live.tool_call_dropped_at_length.fetch_add(tool_dropped, Ordering::Relaxed);
+    let shared_state = turn.sched_state.take();
+    // Done already copied its snapshot. A return before Done (client gone, server shutdown, or an
+    // error that never carried timing) closes the accountant under the fairness + dispatch-trace lock.
+    if turn.sched.is_none() {
+        if let Some(state) = &shared_state {
+            turn.sched = state.close_open_fairness(turn.status_code == 499);
+        }
+    }
+    let Some((rec, (card_id, turn_index))) = recording else { return };
+    if turn.status_code == 499 && turn.finish_reason == "cancelled" {
+        turn.error_reason = None;
+    }
+    let live_prog = shared_state
+        .as_ref()
+        .map(|st| st.progress.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let delivery = if turn.status_code == 499 || delivery_failed {
+        crate::record::DeliveryStatus::Failed
+    } else {
+        crate::record::DeliveryStatus::Written
+    };
+    let total_ms = turn.start.elapsed().as_millis() as u64;
+    let ttft_ms = turn.first_token.map(|t| t.duration_since(turn.start).as_millis() as u64).unwrap_or(total_ms);
+    let (mut queue_ms, mut prefill_ms, mut decode_ms) = turn.phase_ms;
+    let mut completion_tokens = turn.completion_tokens;
+    let mut reuse = turn.reuse;
+    let mut cancel_phase = None;
+    let done_reached = turn.generation_finish_reason.is_some();
+    let mut prefilled_tokens = (turn.status_code == 200 || done_reached).then_some(turn.prompt_tokens);
+    let mut thinking_tokens = turn.reply_counter.used;
+    let mut answer_tokens = turn.reply_counter.answer_tokens;
+    let mut think_budget_hit = false;
+    let mut think_budget_at = None;
+    let mut think_budget_effective = None;
+    let mut think_cap_answer_tokens = 0;
+    let mut think_cap_tool_call = false;
+    if let Some(prog) = live_prog {
+        // The scheduler's counts are exact: they never count forced bridge tokens as thinking. The reply-side
+        // counter only stands in for a turn the scheduler never touched.
+        if prog.scheduler_touched {
+            thinking_tokens = prog.thinking_tokens;
+            answer_tokens = prog.answer_tokens;
+        } else {
+            thinking_tokens = thinking_tokens.max(prog.thinking_tokens);
+            answer_tokens = answer_tokens.max(prog.answer_tokens);
+        }
+        think_budget_hit = prog.think_budget_hit;
+        think_budget_at = prog.think_budget_at;
+        think_budget_effective = prog.think_budget_effective;
+        think_cap_answer_tokens = prog.think_cap_answer_tokens;
+        think_cap_tool_call = prog.think_cap_tool_call;
+        if turn.status_code == 499 {
+            if done_reached {
+                cancel_phase = Some("decode".to_string());
+            } else {
+                cancel_phase = Some(prog.phase.to_string());
+                if prog.scheduler_touched {
+                    queue_ms = prog.queue_ms;
+                    prefill_ms = prog.prefill_ms;
+                    decode_ms = prog.decode_ms;
+                    completion_tokens = completion_tokens.max(prog.completion_tokens);
+                    prefilled_tokens = Some(prog.prefilled_tokens);
+                    if reuse.is_none() {
+                        reuse = prog.reuse;
+                    }
+                } else {
+                    queue_ms = prog
+                        .queued_at
+                        .map(|q| q.elapsed().as_millis() as u64)
+                        .unwrap_or(total_ms);
+                    prefilled_tokens = Some(0);
+                }
+            }
+        }
+    } else if turn.status_code == 499 && !done_reached {
+        cancel_phase = Some("queue".to_string());
+        prefilled_tokens = Some(0);
+    }
+    let gen_tracked = turn.status_code == 200 || turn.status_code == 499;
+    rec.record(crate::record::RecordEntry {
+        schema_version: crate::record::SCHEMA_VERSION,
+        recorded_at_ms: crate::record::now_ms(),
+        card_id,
+        turn_index,
+        endpoint: endpoint.to_string(),
+        request: req.clone(),
+        response: crate::record::ResponseMetrics {
+            prompt_tokens: turn.prompt_tokens,
+            completion_tokens,
+            ttft_ms,
+            total_ms,
+            queue_ms,
+            prefill_ms,
+            decode_ms,
+            finish_reason: turn.finish_reason.into(),
+            status_code: turn.status_code,
+            generation_finish_reason: turn.generation_finish_reason.map(str::to_owned),
+            delivery_status: Some(delivery),
+            reuse: reuse.map(timing::ReuseSnapshot::to_json),
+            sched: turn.sched.clone(),
+            request_id: Some(seq),
+            error_reason: turn.error_reason,
+            thinking_tokens: gen_tracked.then_some(thinking_tokens),
+            answer_tokens: gen_tracked.then_some(answer_tokens),
+            think_budget_hit: gen_tracked.then_some(think_budget_hit),
+            think_budget_at: if gen_tracked && think_budget_hit { think_budget_at } else { None },
+            think_budget_effective: think_budget_effective.filter(|_| gen_tracked),
+            thinking_cap_answer_tokens: (gen_tracked && think_budget_hit).then_some(think_cap_answer_tokens),
+            thinking_cap_tool_call: (gen_tracked && think_budget_hit).then_some(think_cap_tool_call),
+            cancel_phase,
+            prefilled_tokens,
+            client_request_id: crate::record::sanitize_client_request_id(client_request_id),
+            headers_sent: Some(turn.headers_sent),
+            eot_masked_opportunities: gen_tracked.then_some(eot_masked_greedy + eot_masked_sampled),
+            eot_masked_opportunities_greedy: gen_tracked.then_some(eot_masked_greedy),
+            eot_masked_opportunities_sampled: gen_tracked.then_some(eot_masked_sampled),
+            eot_selected_or_emitted: gen_tracked.then_some(turn.eot_emitted),
+            tool_call_parse_fallback: gen_tracked.then_some(tool_fallbacks),
+            tool_call_dropped_at_length: gen_tracked.then_some(tool_dropped),
+        },
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_delivery(
+    cx: &Ctx,
+    inflight: InflightTurnGuard<'_>,
+    seq: u64,
+    req: &Value,
+    client_request_id: Option<&str>,
+    endpoint: &'static str,
     start: Instant,
     prompt_tokens: usize,
+    sched_state: Arc<JobOutputState>,
     respond_fn: impl FnOnce(&mut TurnDelivery) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let mut turn = TurnDelivery {
@@ -6306,7 +6774,8 @@ fn record_delivery(
         generation_finish_reason: None,
         reuse: None,
         sched: None,
-        sched_state: None,
+        sched_state: Some(sched_state),
+        inflight: inflight.turn_arc(),
         headers_sent: false,
         timed_out: false,
         error_reason: None,
@@ -6314,158 +6783,20 @@ fn record_delivery(
         toks: Vec::new(),
         eot_emitted: 0,
     };
-    let recording = cx.recorder.as_ref().map(|rec| (rec, rec.allocate_turn(card_id)));
     let result = respond_fn(&mut turn);
-    let (eot_masked_greedy, eot_masked_sampled) = turn.sched_state.as_ref().map_or((0, 0), |st| {
-        let p = st.progress.lock().unwrap_or_else(|e| e.into_inner());
-        (p.eot_masked_greedy, p.eot_masked_sampled)
-    });
-    let (tool_fallbacks, tool_dropped) = turn.tool_tally(&cx.tk, &cx.sp);
-    cx.live.eot_masked_greedy.fetch_add(eot_masked_greedy, Ordering::Relaxed);
-    cx.live.eot_masked_sampled.fetch_add(eot_masked_sampled, Ordering::Relaxed);
-    cx.live.eot_emitted.fetch_add(turn.eot_emitted, Ordering::Relaxed);
-    cx.live.tool_call_parse_fallback.fetch_add(tool_fallbacks, Ordering::Relaxed);
-    cx.live.tool_call_dropped_at_length.fetch_add(tool_dropped, Ordering::Relaxed);
-    if let Some((rec, (card_id, turn_index))) = recording {
-        if let Err(ref e) = result {
-            if turn.timed_out {
-                turn.error_reason.get_or_insert_with(|| e.to_string());
-                turn.status(499, "response_timeout");
-            } else {
-                turn.error_reason = None;
-                turn.status(499, "cancelled");
-            }
-        } else if turn.status_code == 499 && !turn.timed_out {
-            turn.error_reason = None;
-        }
-        let shared_state = turn.sched_state.take();
-        let live_prog = shared_state
-            .as_ref()
-            .map(|st| st.progress.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        // Done already copied its snapshot. A return before Done (client gone, or an error
-        // that never carried timing) closes the accountant here, before the scheduler's
-        // later cancel or commit can move the numbers.
-        if turn.sched.is_none() {
-            if let Some(state) = shared_state {
-                // Origin lock before the sched lock, same order as `JobOutput::fair`.
-                let now = state.mono_ms();
-                let mut sched = state.sched.lock().unwrap_or_else(|e| e.into_inner());
-                if sched.started() {
-                    if turn.status_code == 499 {
-                        sched.cancel_open(now);
-                    } else {
-                        sched.seal(now);
-                    }
-                    turn.sched = Some(sched.snapshot());
-                }
-            }
-        }
-        let delivery = if turn.status_code == 499 || result.is_err() {
-            crate::record::DeliveryStatus::Failed
+    let Some(recording) = inflight.take_and_claim() else {
+        return result;
+    };
+    if let Err(ref e) = result {
+        if turn.timed_out {
+            turn.error_reason.get_or_insert_with(|| e.to_string());
+            turn.status(499, "response_timeout");
         } else {
-            crate::record::DeliveryStatus::Written
-        };
-        let total_ms = turn.start.elapsed().as_millis() as u64;
-        let ttft_ms = turn.first_token.map(|t| t.duration_since(turn.start).as_millis() as u64).unwrap_or(total_ms);
-        let (mut queue_ms, mut prefill_ms, mut decode_ms) = turn.phase_ms;
-        let mut completion_tokens = turn.completion_tokens;
-        let mut reuse = turn.reuse;
-        let mut cancel_phase = None;
-        let done_reached = turn.generation_finish_reason.is_some();
-        let mut prefilled_tokens = (turn.status_code == 200 || done_reached).then_some(turn.prompt_tokens);
-        let mut thinking_tokens = turn.reply_counter.used;
-        let mut answer_tokens = turn.reply_counter.answer_tokens;
-        let mut think_budget_hit = false;
-        let mut think_budget_at = None;
-        let mut think_budget_effective = None;
-        let mut think_cap_answer_tokens = 0;
-        let mut think_cap_tool_call = false;
-        if let Some(prog) = live_prog {
-            // The scheduler's counts are exact: they never count forced bridge tokens as thinking. The reply-side
-            // counter only stands in for a turn the scheduler never touched.
-            if prog.scheduler_touched {
-                thinking_tokens = prog.thinking_tokens;
-                answer_tokens = prog.answer_tokens;
-            } else {
-                thinking_tokens = thinking_tokens.max(prog.thinking_tokens);
-                answer_tokens = answer_tokens.max(prog.answer_tokens);
-            }
-            think_budget_hit = prog.think_budget_hit;
-            think_budget_at = prog.think_budget_at;
-            think_budget_effective = prog.think_budget_effective;
-            think_cap_answer_tokens = prog.think_cap_answer_tokens;
-            think_cap_tool_call = prog.think_cap_tool_call;
-            if turn.status_code == 499 {
-                if done_reached {
-                    cancel_phase = Some("decode".to_string());
-                } else {
-                    cancel_phase = Some(prog.phase.to_string());
-                    if prog.scheduler_touched {
-                        queue_ms = prog.queue_ms;
-                        prefill_ms = prog.prefill_ms;
-                        decode_ms = prog.decode_ms;
-                        completion_tokens = completion_tokens.max(prog.completion_tokens);
-                        prefilled_tokens = Some(prog.prefilled_tokens);
-                        if reuse.is_none() {
-                            reuse = prog.reuse;
-                        }
-                    } else {
-                        queue_ms = prog
-                            .queued_at
-                            .map(|q| q.elapsed().as_millis() as u64)
-                            .unwrap_or(total_ms);
-                        prefilled_tokens = Some(0);
-                    }
-                }
-            }
-        } else if turn.status_code == 499 && !done_reached {
-            cancel_phase = Some("queue".to_string());
-            prefilled_tokens = Some(0);
+            turn.error_reason = None;
+            turn.status(499, "cancelled");
         }
-        let gen_tracked = turn.status_code == 200 || turn.status_code == 499;
-        rec.record(crate::record::RecordEntry {
-            schema_version: crate::record::SCHEMA_VERSION,
-            recorded_at_ms: crate::record::now_ms(),
-            card_id,
-            turn_index,
-            endpoint: endpoint.to_string(),
-            request: req.clone(),
-            response: crate::record::ResponseMetrics {
-                prompt_tokens: turn.prompt_tokens,
-                completion_tokens,
-                ttft_ms,
-                total_ms,
-                queue_ms,
-                prefill_ms,
-                decode_ms,
-                finish_reason: turn.finish_reason.into(),
-                status_code: turn.status_code,
-                generation_finish_reason: turn.generation_finish_reason.map(str::to_owned),
-                delivery_status: Some(delivery),
-                reuse: reuse.map(timing::ReuseSnapshot::to_json),
-                sched: turn.sched.clone(),
-                request_id: Some(seq),
-                error_reason: turn.error_reason,
-                thinking_tokens: gen_tracked.then_some(thinking_tokens),
-                answer_tokens: gen_tracked.then_some(answer_tokens),
-                think_budget_hit: gen_tracked.then_some(think_budget_hit),
-                think_budget_at: if gen_tracked && think_budget_hit { think_budget_at } else { None },
-                think_budget_effective: think_budget_effective.filter(|_| gen_tracked),
-                thinking_cap_answer_tokens: (gen_tracked && think_budget_hit).then_some(think_cap_answer_tokens),
-                thinking_cap_tool_call: (gen_tracked && think_budget_hit).then_some(think_cap_tool_call),
-                cancel_phase,
-                prefilled_tokens,
-                client_request_id: crate::record::sanitize_client_request_id(client_request_id),
-                headers_sent: Some(turn.headers_sent),
-                eot_masked_opportunities: gen_tracked.then_some(eot_masked_greedy + eot_masked_sampled),
-                eot_masked_opportunities_greedy: gen_tracked.then_some(eot_masked_greedy),
-                eot_masked_opportunities_sampled: gen_tracked.then_some(eot_masked_sampled),
-                eot_selected_or_emitted: gen_tracked.then_some(turn.eot_emitted),
-                tool_call_parse_fallback: gen_tracked.then_some(tool_fallbacks),
-                tool_call_dropped_at_length: gen_tracked.then_some(tool_dropped),
-            },
-        });
     }
+    finalize_turn_record(cx, seq, endpoint, req, client_request_id, recording, turn, result.is_err());
     result
 }
 
@@ -6706,15 +7037,29 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         },
         Some(_) => return bad("stream_options must be an object".into()),
     };
+    let (tx, rx) = job_events();
+    tx.state.arm_fairness(cx.health.origin, cx.request_fairness, cx.live.dispatch_trace.get());
+    tx.note_queued(req_start);
+    tx.fair("arrive", |sched, now| sched.arrive(seq, now));
+    let inflight = InflightTurnGuard::register(
+        cx,
+        seq,
+        "/v1/chat/completions",
+        req,
+        card_id,
+        client_request_id,
+        req_start,
+        Arc::clone(&tx.state),
+    );
     let (permit, preprocess) = match cx.admit_for_render(|| s.client_gone()) {
         Ok(permits) => permits,
         Err(AdmitError::Overloaded(e)) => {
             let res = openai_overloaded(s, seq, cx.admission.retry_after_secs(), e);
-            record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), 0, 429, "overloaded", Some(e.into()), None, res.is_ok());
+            inflight.record_rejection(0, 429, "overloaded", Some(e.into()), None, res.is_ok());
             return res;
         }
         Err(AdmitError::ClientGone) => {
-            record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), 0, 499, "cancelled", None, Some("queue"), false);
+            inflight.record_rejection(0, 499, "cancelled", None, Some("queue"), false);
             return Ok(());
         }
     };
@@ -6728,7 +7073,7 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
             let full_len = t.len();
             let message = context_full_message(full_len, 1, cx.ctx);
             let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &message}}).to_string());
-            record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), full_len, 400, "context_overflow", Some(message), None, res.is_ok());
+            inflight.record_rejection(full_len, 400, "context_overflow", Some(message), None, res.is_ok());
             return res;
         }
         Ok(t) => {
@@ -6747,17 +7092,18 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
             };
             drop(permit);
             let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &message}}).to_string());
-            record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), prompt_tokens, 400, finish_reason, Some(message), None, res.is_ok());
+            inflight.record_rejection(prompt_tokens, 400, finish_reason, Some(message), None, res.is_ok());
             return res;
         }
     };
     let prompt_len = toks.len();
+    inflight.set_prompt_tokens(prompt_len);
     let max = match clamped_chat_max(prompt_len, requested_max, cx.ctx) {
         Ok(m) => m,
         Err(message) => {
             drop(permit);
             let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &message}}).to_string());
-            record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), prompt_len, 400, "context_overflow", Some(message), None, res.is_ok());
+            inflight.record_rejection(prompt_len, 400, "context_overflow", Some(message), None, res.is_ok());
             return res;
         }
     };
@@ -6769,8 +7115,7 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         credential,
         tenant_ns,
     );
-    let (tx, rx) = job_events();
-    tx.state.arm_fairness(cx.health.origin, cx.request_fairness, cx.live.dispatch_trace.get());
+    let sched_state = Arc::clone(&rx.state);
     let job = Job::new(
         seq,
         req_start,
@@ -6792,10 +7137,10 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
         let res = respond(s, seq, 503, &json!({"inky_request_id": seq, "error": {"message": msg}}).to_string());
-        record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), prompt_len, 503, "unavailable", Some(msg.into()), None, res.is_ok());
+        inflight.record_rejection(prompt_len, 503, "unavailable", Some(msg.into()), None, res.is_ok());
         return res;
     }
-    record_delivery(cx, seq, req, card_id, client_request_id, "/v1/chat/completions", req_start, prompt_len, |turn| {
+    record_delivery(cx, inflight, seq, req, client_request_id, "/v1/chat/completions", req_start, prompt_len, sched_state, |turn| {
         let res = chat_stream_or_reply(cx, stream, &model, seq, include_usage, rx, s, turn);
         if res.is_err() && s.response_timed_out() {
             turn.timed_out = true;
@@ -6834,7 +7179,7 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
         );
         s.write_all(hdr.as_bytes())?;
         s.flush()?;
-        turn.headers_sent = true;
+        turn.note_headers_sent();
         let mut first = chunk(json!({"role": "assistant", "content": ""}), Value::Null);
         first["inky_request_id"] = json!(seq);
         send_sse(s, &first, false)?;
@@ -7027,7 +7372,7 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                     msg["tool_calls"] = json!(calls);
                 }
                 respond_with_timing(s, seq, 200, &json!({"id": id, "inky_request_id": seq, "object": "chat.completion", "model": model, "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage}).to_string(), &timing)?;
-                turn.headers_sent = true;
+                turn.note_headers_sent();
                 return Ok(());
             }
             Ev::Err(ref message) | Ev::Failed(ref message) => {
@@ -7042,7 +7387,7 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                     return s.flush();
                 }
                 respond(s, seq, code, &error.to_string())?;
-                turn.headers_sent = true;
+                turn.note_headers_sent();
                 return Ok(());
             }
         }
@@ -7172,15 +7517,29 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
             _ => return bad("loopcd_omega must be a finite number between 0 and 4".into()),
         },
     };
+    let (tx, rx) = job_events();
+    tx.state.arm_fairness(cx.health.origin, cx.request_fairness, cx.live.dispatch_trace.get());
+    tx.note_queued(req_start);
+    tx.fair("arrive", |sched, now| sched.arrive(seq, now));
+    let inflight = InflightTurnGuard::register(
+        cx,
+        seq,
+        "/v1/messages",
+        req,
+        card_id,
+        client_request_id,
+        req_start,
+        Arc::clone(&tx.state),
+    );
     let (permit, preprocess) = match cx.admit_for_render(|| s.client_gone()) {
         Ok(permits) => permits,
         Err(AdmitError::Overloaded(e)) => {
             let res = anthropic_overloaded(s, seq, cx.admission.retry_after_secs(), e);
-            record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), 0, 429, "overloaded", Some(e.into()), None, res.is_ok());
+            inflight.record_rejection(0, 429, "overloaded", Some(e.into()), None, res.is_ok());
             return res;
         }
         Err(AdmitError::ClientGone) => {
-            record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), 0, 499, "cancelled", None, Some("queue"), false);
+            inflight.record_rejection(0, 499, "cancelled", None, Some("queue"), false);
             return Ok(());
         }
     };
@@ -7194,7 +7553,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
             let full_len = t.len();
             let message = format!("prompt is too long: {full_len} tokens > {prompt_limit} maximum");
             let res = anthropic_error(s, seq, 400, "invalid_request_error", &message);
-            record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), full_len, 400, "context_overflow", Some(message), None, res.is_ok());
+            inflight.record_rejection(full_len, 400, "context_overflow", Some(message), None, res.is_ok());
             return res;
         }
         Ok(t) => {
@@ -7214,17 +7573,18 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
             };
             drop(permit);
             let res = anthropic_error(s, seq, 400, "invalid_request_error", &message);
-            record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), prompt_tokens, 400, finish_reason, Some(message), None, res.is_ok());
+            inflight.record_rejection(prompt_tokens, 400, finish_reason, Some(message), None, res.is_ok());
             return res;
         }
     };
     let prompt_len = toks.len();
+    inflight.set_prompt_tokens(prompt_len);
     let max = match clamped_messages_max(prompt_len, max, cx.ctx) {
         Ok(m) => m,
         Err(e) => {
             drop(permit);
             let res = anthropic_error(s, seq, 400, "invalid_request_error", &e);
-            record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), prompt_len, 400, "context_overflow", Some(e), None, res.is_ok());
+            inflight.record_rejection(prompt_len, 400, "context_overflow", Some(e), None, res.is_ok());
             return res;
         }
     };
@@ -7236,8 +7596,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         credential,
         tenant_ns,
     );
-    let (tx, rx) = job_events();
-    tx.state.arm_fairness(cx.health.origin, cx.request_fairness, cx.live.dispatch_trace.get());
+    let sched_state = Arc::clone(&rx.state);
     let job = Job::new(
         seq,
         req_start,
@@ -7259,10 +7618,10 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
         let res = anthropic_error(s, seq, 503, "api_error", msg);
-        record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), prompt_len, 503, "unavailable", Some(msg.into()), None, res.is_ok());
+        inflight.record_rejection(prompt_len, 503, "unavailable", Some(msg.into()), None, res.is_ok());
         return res;
     }
-    record_delivery(cx, seq, req, card_id, client_request_id, "/v1/messages", req_start, prompt_len, |turn| {
+    record_delivery(cx, inflight, seq, req, client_request_id, "/v1/messages", req_start, prompt_len, sched_state, |turn| {
         let res = messages_stream_or_reply(cx, stream, &model, seq, prompt_len, rx, s, turn);
         if res.is_err() && s.response_timed_out() {
             turn.timed_out = true;
@@ -7292,7 +7651,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
         );
         s.write_all(hdr.as_bytes())?;
         s.flush()?;
-        turn.headers_sent = true;
+        turn.note_headers_sent();
         let start_ev = sse_text(
             "message_start",
             &json!({"type": "message_start", "inky_request_id": seq, "message": {"id": id, "type": "message", "role": "assistant",
@@ -7425,7 +7784,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                 turn.status(500, "api_error");
                 turn.error_reason = Some("the request was dropped".into());
                 anthropic_error(s, seq, 500, "api_error", "the request was dropped")?;
-                turn.headers_sent = true;
+                turn.note_headers_sent();
                 return Ok(());
             }
         };
@@ -7466,21 +7825,21 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     .to_string(),
                     &timing,
                 )?;
-                turn.headers_sent = true;
+                turn.note_headers_sent();
                 return Ok(());
             }
             Ev::Err(e) => {
                 turn.status(400, "invalid_request_error");
                 turn.error_reason = Some(e.clone());
                 anthropic_error(s, seq, 400, "invalid_request_error", &e)?;
-                turn.headers_sent = true;
+                turn.note_headers_sent();
                 return Ok(());
             }
             Ev::Failed(message) => {
                 turn.status(500, "api_error");
                 turn.error_reason = Some(message.clone());
                 anthropic_error(s, seq, 500, "api_error", &message)?;
-                turn.headers_sent = true;
+                turn.note_headers_sent();
                 return Ok(());
             }
         }
@@ -8386,6 +8745,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         operator_key: o.operator_key.clone(),
         sampling: SamplingPolicy::new(o.exact),
         request_fairness: o.request_fairness,
+        inflight_turns: InflightTurns::default(),
     });
     let snapshots = match (o.metrics_snapshot_secs, o.record_dir.as_ref()) {
         (0, _) | (_, None) => None,
@@ -8517,7 +8877,10 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         None,
     );
     if let Some(snapshots) = snapshots {
-        snapshots.finish(Duration::from_secs(2));
+        snapshots.finish(STOP_DRAIN);
+    }
+    if let Some(rec) = &cx.recorder {
+        rec.finish(STOP_DRAIN);
     }
 }
 #[cfg(test)]
@@ -8902,6 +9265,7 @@ mod tests {
             operator_key: None,
             sampling: SamplingPolicy::default(),
             request_fairness: false,
+            inflight_turns: InflightTurns::default(),
         };
         (cx, rx)
     }
@@ -10175,6 +10539,7 @@ mod tests {
             operator_key: None,
             sampling: SamplingPolicy::default(),
             request_fairness: false,
+            inflight_turns: InflightTurns::default(),
         };
         for name in ["max_tokens", "max_completion_tokens"] {
             for value in [
@@ -10242,6 +10607,7 @@ mod tests {
             operator_key: None,
             sampling: SamplingPolicy::default(),
             request_fairness: false,
+            inflight_turns: InflightTurns::default(),
         };
         let req = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 128000, "stream": false});
         let expected_prompt = render(&cx.tk, &sp, &req, &cx.effort).unwrap().len();
@@ -10342,6 +10708,7 @@ mod tests {
                 operator_key: None,
                 sampling: SamplingPolicy::default(),
                 request_fairness: false,
+                inflight_turns: InflightTurns::default(),
             };
             let (done_tx, done_rx) = channel::<()>();
             let scheduler = std::thread::spawn(move || {
@@ -10457,6 +10824,7 @@ mod tests {
                 operator_key: None,
                 sampling: SamplingPolicy::default(),
                 request_fairness: false,
+                inflight_turns: InflightTurns::default(),
             };
             let scheduler = std::thread::spawn(move || {
                 let job = jrx.recv().expect("messages request must reach scheduler");
@@ -10552,6 +10920,7 @@ mod tests {
             operator_key: None,
             sampling: SamplingPolicy::default(),
             request_fairness: false,
+            inflight_turns: InflightTurns::default(),
         });
         let req = json!({"model": "m", "max_tokens": 64000, "messages": [{"role": "user", "content": "x".repeat(8)}]});
         let prompt = render(&cx.tk, &cx.sp, &anthropic_to_openai(&req).unwrap(), "medium").unwrap().len();
@@ -10620,6 +10989,7 @@ mod tests {
             operator_key: None,
             sampling: SamplingPolicy::default(),
             request_fairness: false,
+            inflight_turns: InflightTurns::default(),
         };
         let long = "x".repeat(200);
         let mut out: Vec<u8> = Vec::new();
@@ -10821,6 +11191,7 @@ mod tests {
                     operator_key: None,
                     sampling: SamplingPolicy::default(),
                     request_fairness: false,
+                    inflight_turns: InflightTurns::default(),
                 };
                 let scheduler = std::thread::spawn(move || {
                     let job = jrx.recv().expect("messages request must reach scheduler");
@@ -12043,6 +12414,7 @@ mod tests {
             operator_key: None,
             sampling: SamplingPolicy::default(),
             request_fairness: false,
+            inflight_turns: InflightTurns::default(),
         };
 
         let raw_req = b"POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer secret-bearer-key\r\nCookie: s=secret\r\nX-Inky-Card-Id: card-multi-7\r\nContent-Length: 2\r\n\r\n{}";
@@ -12366,6 +12738,7 @@ mod tests {
             operator_key: None,
             sampling: SamplingPolicy::default(),
             request_fairness: false,
+            inflight_turns: InflightTurns::default(),
         });
         let stream_toks = reply_stream(&cx.tk, &sp);
 
@@ -12471,6 +12844,7 @@ mod tests {
             operator_key: None,
             sampling: SamplingPolicy::default(),
             request_fairness: false,
+            inflight_turns: InflightTurns::default(),
         });
 
         let req = json!({
