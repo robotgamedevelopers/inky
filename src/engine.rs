@@ -3593,7 +3593,8 @@ impl Engine {
     /// Pure predicate for whether prefill attention dispatches on Apple M5 tensor cores (`k_attn_tc_fixed_*`).
     #[inline]
     pub const fn effective_tc_attn(use_mpp: bool, hgemm: bool, kv8: bool, exact: bool, no_tc_attn: bool) -> bool {
-        (use_mpp && hgemm) && !kv8 && !exact && !no_tc_attn
+        let _ = kv8;
+        (use_mpp && hgemm) && !exact && !no_tc_attn
     }
 
     /// Pure classifier mapping post-init `(use_mpp, hgemm, kv8, exact, no_tc_attn)` to [`PrefillArithMode`].
@@ -4128,9 +4129,12 @@ impl Engine {
             no_grp_dec: self.no_grp_dec.get(),
             no_grp_moe: self.no_grp_moe.get(),
             split_attn: self.hgemm
-                && !self.kv8
                 && !self.exact
-                && split_attn_env(|name| std::env::var_os(name).is_some()),
+                && (if self.kv8 {
+                    std::env::var_os("INK_NO_TC_ATTN").is_none()
+                } else {
+                    split_attn_env(|name| std::env::var_os(name).is_some())
+                }),
             env_override: arith_env_override(|name| std::env::var_os(name).is_some()),
         }
     }
