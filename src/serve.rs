@@ -16454,5 +16454,279 @@ mod tests {
         }
         cache.shutdown(&mut pools);
     }
-}
 
+    #[test]
+    fn reuse_telemetry_diverged_request_hitting_deeper_shared_exact_start_is_hit_prefix_diverged() {
+        // Stella Finding 1a: owner prior turn saved reply_saved_pos = 128; incoming request for owner diverges at 37
+        // and binds to a shared exact start at 192 on that edited branch -> must report "hit_prefix_diverged" with
+        // first_divergent_pos == Some(37), never "hit_reply_end".
+        let mut pools = crate::blocks::BlockPools::with_capacities(32, 32, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_approx_retain(true);
+        let ns = 7u64;
+        let owner = block_cache::approx_twin("f1a-salt", ns, Some("card-f1a"));
+
+        let prompt1: Vec<u32> = (0..80u32).map(|i| 110_000 + i).collect();
+        let mut tbl1 = crate::blocks::BlockTable::new(16).unwrap();
+        let mut st1 = LaneBlockState { owner, ..Default::default() };
+        let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &prompt1);
+        st1.stitched_approx = true;
+        cache.enter_approx_path(&pools, &tbl1, &mut st1, &prompt1);
+        cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 64).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &prompt1, 0, 64, || vec![0x21; 32]);
+        cache.ensure_span_blocks(&mut pools, &mut tbl1, 64, 16).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &prompt1, 64, 16, || vec![0x22; 32]);
+        let mut hist1 = prompt1.clone();
+        for pos in 80usize..140 {
+            hist1.push(115_000 + (pos - 80) as u32);
+            cache.ensure_span_blocks(&mut pools, &mut tbl1, pos, 1).unwrap();
+            cache.finish_decode_span(&mut pools, &mut tbl1, &mut st1, pos);
+            cache.seal_decode_block(&mut pools, &tbl1, &mut st1, &hist1, pos, || vec![0x23; 32]);
+        }
+        cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&hist1));
+
+        let mut edited_192: Vec<u32> = prompt1[..37].to_vec();
+        edited_192.push(999_999);
+        edited_192.extend((38..192u32).map(|i| 120_000 + i));
+        let mut tbl_sh = crate::blocks::BlockTable::new(16).unwrap();
+        let mut st_sh = LaneBlockState::default();
+        let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_sh, &mut st_sh, ns, &edited_192);
+        cache.ensure_span_blocks(&mut pools, &mut tbl_sh, 0, 192).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_sh, &mut st_sh, &edited_192, 0, 192, || vec![0x24; 32]);
+        cache.release_lane(&mut pools, &mut tbl_sh, &mut st_sh);
+
+        let mut req = edited_192;
+        req.extend(130_000u32..130_028);
+        let mut tbl2 = crate::blocks::BlockTable::new(16).unwrap();
+        let mut st2 = LaneBlockState { owner, ..Default::default() };
+        let b2 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, ns, &req);
+        assert_eq!(b2.reuse.source, "exact");
+        assert_eq!(b2.reuse.restore_at, 192);
+        assert_eq!(b2.reuse.first_divergent_pos, Some(37));
+        assert_eq!(b2.reuse.miss_reason, "hit_prefix_diverged");
+        cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+        cache.shutdown(&mut pools);
+    }
+
+    #[test]
+    fn reuse_telemetry_evicted_prior_hitting_unrelated_exact_start_is_hit_shared_prefix_and_preserves_spill_continuity() {
+        // Stella Finding 1b: owner checkpoints at 64 / 128 are evicted & pruned (first_divergent_pos == None),
+        // then incoming request matches an unrelated exact start at 192 -> must report "hit_shared_prefix",
+        // while a genuine SSD spill restore of owner's own spilled checkpoint preserves "hit_prompt_end".
+        {
+            let mut pools = crate::blocks::BlockPools::with_capacities(3, 3, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            cache.set_approx_retain(true);
+            let ns = 11u64;
+            let owner = block_cache::approx_twin("f1b-salt", ns, Some("card-f1b"));
+
+            let prompt1: Vec<u32> = (0..80u32).map(|i| 140_000 + i).collect();
+            let mut tbl1 = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st1 = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &prompt1);
+            st1.stitched_approx = true;
+            cache.enter_approx_path(&pools, &tbl1, &mut st1, &prompt1);
+            cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 64).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &prompt1, 0, 64, || vec![0x31; 32]);
+            cache.ensure_span_blocks(&mut pools, &mut tbl1, 64, 16).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &prompt1, 64, 16, || vec![0x32; 32]);
+            let mut hist1 = prompt1;
+            for pos in 80usize..140 {
+                hist1.push(145_000 + (pos - 80) as u32);
+                cache.ensure_span_blocks(&mut pools, &mut tbl1, pos, 1).unwrap();
+                cache.finish_decode_span(&mut pools, &mut tbl1, &mut st1, pos);
+                cache.seal_decode_block(&mut pools, &tbl1, &mut st1, &hist1, pos, || vec![0x33; 32]);
+            }
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&hist1));
+
+            let unrelated_192: Vec<u32> = (0..192u32).map(|i| 150_000 + i).collect();
+            let mut tbl_u = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st_u = LaneBlockState::default();
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_u, &mut st_u, ns, &unrelated_192);
+            cache.ensure_span_blocks(&mut pools, &mut tbl_u, 0, 192).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl_u, &mut st_u, &unrelated_192, 0, 192, || vec![0x34; 32]);
+            cache.release_lane(&mut pools, &mut tbl_u, &mut st_u);
+
+            let mut req = unrelated_192;
+            req.extend(155_000u32..155_028);
+            let mut tbl2 = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st2 = LaneBlockState { owner, ..Default::default() };
+            let b2 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, ns, &req);
+            assert_eq!(b2.reuse.source, "exact");
+            assert_eq!(b2.reuse.restore_at, 192);
+            assert_eq!(b2.reuse.first_divergent_pos, None);
+            assert_eq!(b2.reuse.miss_reason, "hit_shared_prefix");
+            cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+            cache.shutdown(&mut pools);
+        }
+
+        // Genuine SSD spill restore of owner's own spilled checkpoint preserves "hit_prompt_end".
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("reuse-spill-cont-{}-{}", std::process::id(), startup_nonce()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut pools = crate::blocks::BlockPools::with_capacities(8, 8, 2).unwrap();
+            let store = crate::spill::SpillStore::open_with_kvb(&dir, 64 * 1024 * 1024, pools.full.kvb()).unwrap();
+            let mut cache = ServeBlockCache::with_spill_compat_sparse(store, None, None, 0, 0xABCD);
+            let ns = 12u64;
+            let owner = block_cache::approx_twin("f1b-spill", ns, Some("card-f1b-sp"));
+
+            let p_sp1: Vec<u32> = (0..128u32).map(|i| 158_000 + i).collect();
+            let mut tbl1 = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st1 = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &p_sp1);
+            cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 128).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &p_sp1, 0, 128, || vec![0x35; 32]);
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&p_sp1));
+            assert_eq!(cache.evict_all_starts_for_test(&mut pools), 1);
+
+            let mut p_sp2 = p_sp1;
+            p_sp2.extend(159_000u32..159_032);
+            let mut tbl2 = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st2 = LaneBlockState { owner, ..Default::default() };
+            let mut b2 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, ns, &p_sp2);
+            assert_eq!(b2.restoring_target, Some(128));
+            let mut completed = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while completed.is_empty() && Instant::now() < deadline {
+                cache.wait_restore_activity(Duration::from_millis(20));
+                let tp: *mut crate::blocks::BlockTable = &mut tbl2;
+                let sp_ptr: *mut LaneBlockState = &mut st2;
+                completed = cache.poll_restores(&mut pools, |idx| (idx == 0).then_some((&(), tp, sp_ptr)));
+            }
+            assert_eq!(completed.len(), 1);
+            assert!(completed[0].matched.is_some());
+            apply_completed_restore_reuse(&mut b2.reuse, &st2, owner, &completed[0]);
+            assert_eq!(b2.reuse.source, "spill");
+            assert_eq!(b2.reuse.restore_at, 128);
+            assert_eq!(b2.reuse.first_divergent_pos, None);
+            assert_eq!(b2.reuse.miss_reason, "hit_prompt_end");
+            cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+            cache.shutdown(&mut pools);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reuse_telemetry_evicting_older_checkpoint_preserves_unsealed_prior_turn() {
+        // Stella Finding 2c: Turn 1 saves checkpoint (both approx and card_lease > 0 exact, with ns != 0),
+        // Turn 2 runs an unsealed < 64-token turn, then Turn 1's old checkpoint is evicted:
+        // - Turn 3 continuing Turn 2 must report "miss_prior_unsealed" (never "miss_evicted")
+        // - Turn 3 diverging inside Turn 2's unsealed tokens must report "miss_diverged" with exact first_divergent_pos.
+        for approx_mode in [true, false] {
+            let mut pools = crate::blocks::BlockPools::with_capacities(8, 8, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            if approx_mode {
+                cache.set_approx_retain(true);
+            } else {
+                cache.set_card_lease(Duration::from_secs(60));
+            }
+            let ns = 13u64;
+            let owner = block_cache::approx_twin("f2c-salt", ns, Some("card-f2c"));
+
+            let turn1: Vec<u32> = (0..128u32).map(|i| 160_000 + i).collect();
+            let mut tbl1 = crate::blocks::BlockTable::new(16).unwrap();
+            let mut st1 = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &turn1);
+            if approx_mode {
+                st1.stitched_approx = true;
+                cache.enter_approx_path(&pools, &tbl1, &mut st1, &turn1);
+            }
+            cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 128).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &turn1, 0, 128, || vec![0x41; 32]);
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&turn1));
+
+            let turn2: Vec<u32> = (0..40u32).map(|i| 170_000 + i).collect();
+            let mut tbl2 = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st2 = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, ns, &turn2);
+            if approx_mode {
+                st2.stitched_approx = true;
+                cache.enter_approx_path(&pools, &tbl2, &mut st2, &turn2);
+            }
+            cache.ensure_span_blocks(&mut pools, &mut tbl2, 0, 40).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl2, &mut st2, &turn2, 0, 40, || vec![0x42; 32]);
+            cache.release_lane_with_toks(&mut pools, &mut tbl2, &mut st2, Some(&turn2));
+
+            assert_eq!(cache.evict_all_starts_for_test(&mut pools), 1);
+
+            let mut turn3_cont = turn2.clone();
+            turn3_cont.extend(171_000u32..171_012);
+            let mut tbl3a = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st3a = LaneBlockState { owner, ..Default::default() };
+            let b3a = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl3a, &mut st3a, ns, &turn3_cont);
+            assert_eq!(b3a.reuse.restore_at, 0, "approx_mode={approx_mode}");
+            assert_eq!(b3a.reuse.first_divergent_pos, None, "approx_mode={approx_mode}");
+            assert_eq!(b3a.reuse.miss_reason, "miss_prior_unsealed", "approx_mode={approx_mode}");
+            cache.release_lane(&mut pools, &mut tbl3a, &mut st3a);
+
+            let mut turn3_div = turn2;
+            turn3_div[17] = 888_888;
+            turn3_div.extend(172_000u32..172_012);
+            let mut tbl3b = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st3b = LaneBlockState { owner, ..Default::default() };
+            let b3b = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl3b, &mut st3b, ns, &turn3_div);
+            assert_eq!(b3b.reuse.restore_at, 0, "approx_mode={approx_mode}");
+            assert_eq!(b3b.reuse.first_divergent_pos, Some(17), "approx_mode={approx_mode}");
+            assert_eq!(b3b.reuse.miss_reason, "miss_diverged", "approx_mode={approx_mode}");
+            cache.release_lane(&mut pools, &mut tbl3b, &mut st3b);
+            cache.shutdown(&mut pools);
+        }
+    }
+
+    #[test]
+    fn reuse_telemetry_evicting_superseded_checkpoint_keeps_surviving_prior_unevicted() {
+        // Stella Finding 2d: Turn 1 saves sid_old, Turn 2 saves sid_new on a diverged branch, then sid_old is evicted
+        // while sid_new survives -> observe_prior must report evicted == false and any_saved_start_missing == false.
+        for approx_mode in [true, false] {
+            let mut pools = crate::blocks::BlockPools::with_capacities(4, 4, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            if approx_mode {
+                cache.set_approx_retain(true);
+            } else {
+                cache.set_card_lease(Duration::from_secs(60));
+            }
+            let ns = 17u64;
+            let owner = block_cache::approx_twin("f2d-salt", ns, Some("card-f2d"));
+
+            let turn1: Vec<u32> = (0..128u32).map(|i| 180_000 + i).collect();
+            let mut tbl1 = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st1 = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &turn1);
+            if approx_mode {
+                st1.stitched_approx = true;
+                cache.enter_approx_path(&pools, &tbl1, &mut st1, &turn1);
+            }
+            cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 128).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &turn1, 0, 128, || vec![0x51; 32]);
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&turn1));
+
+            let turn2: Vec<u32> = (0..128u32).map(|i| 190_000 + i).collect();
+            let mut tbl2 = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st2 = LaneBlockState { owner, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, ns, &turn2);
+            if approx_mode {
+                st2.stitched_approx = true;
+                cache.enter_approx_path(&pools, &tbl2, &mut st2, &turn2);
+            }
+            cache.ensure_span_blocks(&mut pools, &mut tbl2, 0, 128).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl2, &mut st2, &turn2, 0, 128, || vec![0x52; 32]);
+            cache.release_lane_with_toks(&mut pools, &mut tbl2, &mut st2, Some(&turn2));
+            assert_eq!(cache.retained_start_count(), 2);
+
+            let mut tbl_ev = crate::blocks::BlockTable::new(8).unwrap();
+            let mut st_ev = LaneBlockState::default();
+            cache.ensure_span_blocks(&mut pools, &mut tbl_ev, 0, 128).unwrap();
+            cache.release_lane(&mut pools, &mut tbl_ev, &mut st_ev);
+            assert_eq!(cache.retained_start_count(), 1, "approx_mode={approx_mode}");
+
+            let mut turn2_cont = turn2;
+            turn2_cont.extend(191_000u32..191_016);
+            let obs = cache.observe_prior(owner, &turn2_cont);
+            assert!(!obs.evicted, "approx_mode={approx_mode}");
+            assert!(!obs.any_saved_start_missing, "approx_mode={approx_mode}");
+            cache.shutdown(&mut pools);
+        }
+    }
+}
