@@ -292,9 +292,14 @@ struct SpillTelemetry {
     last_restore_us: AtomicU64,
     restore_us_total: AtomicU64,
     bytes_written: AtomicU64,
+    write_us_total: AtomicU64,
     writes_committed: AtomicU64,
     reads_hit: AtomicU64,
+    reads_miss: AtomicU64,
+    bytes_read: AtomicU64,
+    read_us_total: AtomicU64,
     bytes_used: AtomicU64,
+    bytes_max: AtomicU64,
 }
 
 impl SpillTelemetry {
@@ -306,13 +311,18 @@ impl SpillTelemetry {
         self.corrupt_fallbacks.store(cs.corrupt_fallbacks, Ordering::Relaxed);
         self.last_restore_us.store(cs.last_restore_us, Ordering::Relaxed);
         self.restore_us_total.store(cs.restore_us_total, Ordering::Relaxed);
+        self.reads_hit.store(cs.spill_reads_hit, Ordering::Relaxed);
+        self.reads_miss.store(cs.spill_reads_miss, Ordering::Relaxed);
+        self.bytes_read.store(cs.spill_bytes_read, Ordering::Relaxed);
+        self.read_us_total.store(cs.spill_read_us_total, Ordering::Relaxed);
         if let Some(store) = cache.spill_store() {
             let ss = store.stats();
             self.bytes_written.store(ss.bytes_written, Ordering::Relaxed);
+            self.write_us_total.store(ss.write_us_total, Ordering::Relaxed);
             self.corrupt_files_removed.store(ss.corrupt_files_removed, Ordering::Relaxed);
             self.writes_committed.store(ss.writes_committed, Ordering::Relaxed);
-            self.reads_hit.store(ss.reads_hit, Ordering::Relaxed);
             self.bytes_used.store(store.used_bytes(), Ordering::Relaxed);
+            self.bytes_max.store(store.max_bytes(), Ordering::Relaxed);
         }
     }
 }
@@ -1403,6 +1413,7 @@ fn publish_live_cache(
     }
     live.publish_cache_stats(cache.stats());
     live.retained_host_bytes.store(cache.retained_host_bytes(), Ordering::Relaxed);
+    live.retained_host_budget_bytes.store(cache.max_retained_host_bytes(), Ordering::Relaxed);
     live.retained_starts.store(cache.retained_start_count() as u64, Ordering::Relaxed);
     let now = Instant::now();
     if !force && last_scan.is_some_and(|t| now.saturating_duration_since(t) < live::POOL_SCAN_EVERY) {
@@ -1416,7 +1427,6 @@ fn publish_live_cache(
     live.kv_window_slots_capacity.store(window_cap as u64, Ordering::Relaxed);
     live.kv_full_slots_used.store(full_used as u64, Ordering::Relaxed);
     live.kv_full_slots_capacity.store(full_cap as u64, Ordering::Relaxed);
-    live.publish_memory_snapshot(cache.memory_snapshot(&pools));
 }
 
 fn notify_step_lanes_without_reclaim(
@@ -1619,7 +1629,13 @@ fn apply_rebind_reuse(
     }
 }
 
-fn cleanup_scheduler(eng: &Engine, lanes: &mut [LaneS], cache: &mut ServeBlockCache) {
+fn cleanup_scheduler(
+    eng: &Engine,
+    lanes: &mut [LaneS],
+    cache: &mut ServeBlockCache,
+    live: &LiveCounters,
+    spill_telemetry: Option<&SpillTelemetry>,
+) {
     let mut pools = eng.block_pool().borrow_mut();
     cache.cancel_all_restores(&mut pools);
     for l in lanes.iter_mut() {
@@ -1628,6 +1644,11 @@ fn cleanup_scheduler(eng: &Engine, lanes: &mut [LaneS], cache: &mut ServeBlockCa
         cache.release_lane(&mut pools, &mut tbl, &mut l.blocks);
     }
     cache.shutdown(&mut pools);
+    drop(pools);
+    if let Some(st) = spill_telemetry {
+        st.sync_from(cache);
+    }
+    publish_live_cache(live, cache, eng, &mut None, true);
 }
 
 fn complete_ready_restores(
@@ -1980,7 +2001,7 @@ fn scheduler(
                 Ok(j) => queue.push_back(QueuedJob::new(j)),
                 Err(_) => {
                     health.mark_stopped();
-                    cleanup_scheduler(eng, &mut lanes, &mut cache);
+                    cleanup_scheduler(eng, &mut lanes, &mut cache, &live, spill_telemetry);
                     return;
                 }
             }
@@ -1992,7 +2013,7 @@ fn scheduler(
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     health.mark_stopped();
-                    cleanup_scheduler(eng, &mut lanes, &mut cache);
+                    cleanup_scheduler(eng, &mut lanes, &mut cache, &live, spill_telemetry);
                     return;
                 }
             }
@@ -3504,7 +3525,7 @@ fn scheduler(
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => {
                             health.mark_stopped();
-                            cleanup_scheduler(eng, &mut lanes, &mut cache);
+                            cleanup_scheduler(eng, &mut lanes, &mut cache, &live, spill_telemetry);
                             return;
                         }
                     }
@@ -5217,6 +5238,7 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
         put(&mut obj, "process_footprint_bytes", bytes);
     }
     put(&mut obj, "retained_host_bytes", live.retained_host_bytes.load(Ordering::Relaxed));
+    put(&mut obj, "retained_host_budget_bytes", live.retained_host_budget_bytes.load(Ordering::Relaxed));
     put(&mut obj, "retained_starts", live.retained_starts.load(Ordering::Relaxed));
     put(&mut obj, "kv_window_slots_used", live.kv_window_slots_used.load(Ordering::Relaxed));
     put(&mut obj, "kv_window_slots_capacity", live.kv_window_slots_capacity.load(Ordering::Relaxed));
@@ -5224,8 +5246,14 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     put(&mut obj, "kv_full_slots_capacity", live.kv_full_slots_capacity.load(Ordering::Relaxed));
     if let Some(sp) = &cx.spill_telemetry {
         put(&mut obj, "spill_bytes_used", sp.bytes_used.load(Ordering::Relaxed));
+        put(&mut obj, "spill_bytes_max", sp.bytes_max.load(Ordering::Relaxed));
         put(&mut obj, "spill_writes_total", sp.writes_committed.load(Ordering::Relaxed));
         put(&mut obj, "spill_bytes_written_total", sp.bytes_written.load(Ordering::Relaxed));
+        put(&mut obj, "spill_write_wall_us_total", sp.write_us_total.load(Ordering::Relaxed));
+        put(&mut obj, "spill_reads_hit_total", sp.reads_hit.load(Ordering::Relaxed));
+        put(&mut obj, "spill_reads_miss_total", sp.reads_miss.load(Ordering::Relaxed));
+        put(&mut obj, "spill_bytes_read_total", sp.bytes_read.load(Ordering::Relaxed));
+        put(&mut obj, "spill_read_wall_us_total", sp.read_us_total.load(Ordering::Relaxed));
     }
     live.insert_reuse(&mut obj);
     os.insert(&mut obj);
@@ -5389,10 +5417,6 @@ enum AdmitError {
 }
 
 impl Ctx {
-    fn memory_snapshot(&self) -> block_cache::CacheMemorySnapshot {
-        self.live.memory_snapshot()
-    }
-
     fn admit_for_render(&self, is_gone: impl Fn() -> bool) -> Result<(LanePermit, Permit), AdmitError> {
         let job = self.admission.acquire_with_cancel(is_gone).map_err(|reject| match reject {
             AdmissionReject::QueueFull => AdmitError::Overloaded(QUEUE_FULL),
@@ -7202,6 +7226,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     let health = Arc::new(SchedulerHealth::new(Instant::now()));
     let live = Arc::new(LiveCounters::default());
     live.epoch.store(crate::record::now_ms(), Ordering::Relaxed);
+    live.retained_host_budget_bytes.store(retained_host_budget_bytes, Ordering::Relaxed);
     if o.metrics_snapshot_secs > 0 || o.operator_key.is_some() {
         live.enable();
         live::spawn_power_watch(Arc::downgrade(&live));
@@ -7354,47 +7379,6 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         let summary = cx.metrics.lock().unwrap_or_else(|e| e.into_inner()).summarize(Instant::now(), waiting);
         eprintln!("{summary}");
     });
-    let snapshot_secs: u64 = std::env::var("INK_RECORD_SNAPSHOT_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    if snapshot_secs > 0 {
-        if let Some(dir) = o.record_dir.clone() {
-            cx.live.enable();
-            let snap_rec = crate::record::Recorder::snapshots(
-                dir,
-                crate::record::DEFAULT_QUEUE_CAPACITY,
-                o.record_max_bytes,
-            );
-            let snap_cx = Arc::downgrade(&cx);
-            std::thread::spawn(move || {
-                let mut prev: Option<block_cache::CacheMemorySnapshot> = None;
-                let mut last_at = Instant::now();
-                loop {
-                    std::thread::sleep(Duration::from_secs(snapshot_secs));
-                    let Some(cx) = snap_cx.upgrade() else { break };
-                    let now = Instant::now();
-                    let interval_ms = now.saturating_duration_since(last_at).as_millis() as u64;
-                    last_at = now;
-                    let cur = cx.memory_snapshot();
-                    let interval = prev.map_or_else(|| cur.delta_since(&cur), |p| cur.delta_since(&p));
-                    prev = Some(cur);
-                    let at_ms = crate::record::now_ms();
-                    let mut row = cur.to_json();
-                    if let Some(obj) = row.as_object_mut() {
-                        obj.insert("recorded_at_ms".into(), json!(at_ms));
-                        obj.insert("interval_ms".into(), json!(interval_ms));
-                        if let Some(iv_obj) = interval.to_json().as_object() {
-                            for (k, v) in iv_obj {
-                                obj.insert(format!("delta_{k}"), v.clone());
-                            }
-                        }
-                    }
-                    let _ = snap_rec.record_memory_snapshot(at_ms, &row);
-                }
-            });
-        }
-    }
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     if effective_lanes < o.lanes {
         eprintln!(
@@ -16433,11 +16417,14 @@ mod tests {
         assert_eq!(snap2.evictions_host_budget, 2);
         assert_eq!(delta.evictions_host_budget, 2);
         assert_eq!(delta.evictions_approx_scope_cap, 0);
+        assert!(snap2.to_json().is_object() && delta.to_json().is_object());
 
         let (mut cx, _jrx) = admission_test_ctx_with(2, 1, Duration::from_secs(1), 2);
         cx.key = Some("secret-k".into());
         cx.stitch_telemetry = Some(Arc::new(StitchTelemetry::new(true)));
-        cx.live.publish_memory_snapshot(snap2);
+        cx.live.enable();
+        cx.live.retained_host_budget_bytes.store(cache.max_retained_host_bytes(), Ordering::Relaxed);
+        cx.live.publish_cache_stats(cache.stats());
         for authed in [false, true] {
             let (_, body) = health_response_with_auth(&cx, Instant::now(), authed);
             let hv: Value = serde_json::from_str(&body).unwrap();

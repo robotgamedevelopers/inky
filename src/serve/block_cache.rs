@@ -292,6 +292,7 @@ pub struct ObservedPrior {
 }
 
 /// Numbers-only point-in-time occupancy and cumulative eviction/spill/restore telemetry.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheMemorySnapshot {
     pub window_slots_used: usize,
@@ -330,6 +331,7 @@ pub struct CacheMemorySnapshot {
 }
 
 /// Numbers-only interval delta between two [`CacheMemorySnapshot`] captures.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheMemoryInterval {
     pub window_slots_used: usize,
@@ -367,6 +369,7 @@ pub struct CacheMemoryInterval {
     pub restore_us_total: u64,
 }
 
+#[cfg(test)]
 impl CacheMemorySnapshot {
     pub fn delta_since(&self, prev: &Self) -> CacheMemoryInterval {
         CacheMemoryInterval {
@@ -446,6 +449,7 @@ impl CacheMemorySnapshot {
     }
 }
 
+#[cfg(test)]
 impl CacheMemoryInterval {
     #[cfg(not(standalone_blocks))]
     pub fn to_json(self) -> serde_json::Value {
@@ -2497,6 +2501,7 @@ impl ServeBlockCache {
         s
     }
 
+    #[cfg(test)]
     pub fn memory_snapshot(&self, pools: &BlockPools) -> CacheMemorySnapshot {
         let (win_used, win_cap) = self.pool_occupancy(pools, BlockKind::Window);
         let (full_used, full_cap) = self.pool_occupancy(pools, BlockKind::Full);
