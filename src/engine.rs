@@ -587,6 +587,17 @@ struct AttnSparseDecArgs {
 }
 const _: () = assert!(std::mem::size_of::<KvPrepL2DecArgs>() == 96);
 const _: () = assert!(std::mem::size_of::<SparseDecTask>() == 80);
+/// Task slots of Layer 2 sparse decode steps at the start of `sparse_buf`. The CPU writes a step's `SparseDecTask`
+/// when it encodes the step; the GPU reads it when the step runs. `Session::generate` encodes a step while the one
+/// before it is in flight, so each step takes the next slot of a ring, and a slot is rewritten only after the
+/// command buffer that read it has finished ([`Engine::take_l2_sparse_task_slot`]).
+const L2_SPARSE_TASK_SLOTS: usize = 4;
+/// u32 words of one Layer 2 task slot.
+const L2_SPARSE_TASK_U32: usize = 32;
+/// u32 offset of a Layer 2 step's selected-block lists in `sparse_buf`: after the task slots. The GPU writes and
+/// reads them inside one step, and steps run in commit order, so steps in flight can share them.
+const L2_SPARSE_SEL_BASE: usize = L2_SPARSE_TASK_SLOTS * L2_SPARSE_TASK_U32;
+const _: () = assert!(std::mem::size_of::<SparseDecTask>() <= L2_SPARSE_TASK_U32 * 4);
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct EmbedArgs {
@@ -1987,6 +1998,12 @@ pub struct Engine {
     last_sparse_meta: Cell<(usize, usize, usize)>,
     /// `(sel_out_base, total_sel_blks)` per active sparse task from the most recent active sparse decode step.
     last_sparse_task_blks: RefCell<Vec<(usize, usize)>>,
+    /// Layer 2 sparse decode steps encoded so far: step `n` keeps its `SparseDecTask` in slot `n % L2_SPARSE_TASK_SLOTS`.
+    l2_sparse_task_seq: Cell<usize>,
+    /// The command buffer that reads each Layer 2 task slot, until a later step takes the slot.
+    l2_sparse_task_users: RefCell<[Option<CmdBuf>; L2_SPARSE_TASK_SLOTS]>,
+    /// u32 offset in `sparse_buf` of the task of the Layer 2 step being encoded.
+    l2_sparse_task_off: Cell<u32>,
     /// Staged `sketch_valid_len` updates encoded into in-flight GPU command buffers, committed only after GPU completion.
     pending_sketch_batches: RefCell<std::collections::VecDeque<PendingSketchBatch>>,
     /// Count of `k_build_full_sketch_l2` catch-up dispatches emitted by `catch_up_l2_sketch` (for pipelined CLI telemetry/tests).
@@ -4360,6 +4377,31 @@ impl Engine {
             *slot = Some(self.gpu.buffer(need_bytes));
         }
         slot.as_ref().unwrap().clone()
+    }
+    /// The u32 offset in `sparse_buf` where the Layer 2 sparse step being encoded into `cb` keeps its task.
+    /// A slot's last reader has finished before the caller rewrites it, and no step is in flight when `sparse_buf`
+    /// has to be replaced by one of `need_u32` words (command buffers do not retain the buffers they use).
+    fn take_l2_sparse_task_slot(&self, cb: Option<&CmdBuf>, need_u32: usize) -> usize {
+        // A buffer that was never committed cannot be waited for: it reads the slot only if it is committed later.
+        let finish = |user: &CmdBuf| {
+            use objc2_metal::MTLCommandBufferStatus as S;
+            if !matches!(user.status(), S::NotEnqueued | S::Completed | S::Error) {
+                user.waitUntilCompleted();
+            }
+        };
+        let seq = self.l2_sparse_task_seq.get();
+        self.l2_sparse_task_seq.set(seq.wrapping_add(1));
+        let slot = seq % L2_SPARSE_TASK_SLOTS;
+        let mut users = self.l2_sparse_task_users.borrow_mut();
+        let need_bytes = need_u32.max(64).div_ceil(64) * 256;
+        if self.sparse_buf.borrow().as_ref().is_some_and(|b| b.length() < need_bytes) {
+            users.iter().flatten().for_each(finish);
+        }
+        if let Some(user) = &users[slot] {
+            finish(user);
+        }
+        users[slot] = cb.cloned();
+        slot * L2_SPARSE_TASK_U32
     }
     fn ensure_l2_sketch_buf(&self, lane: &Lane, need_blocks: usize) -> Buf {
         let cap_blocks = need_blocks.max(1).max(self.max_ctx.div_ceil(crate::blocks::BLOCK).max(1));
@@ -6806,6 +6848,9 @@ impl Engine {
             sparse_buf: RefCell::new(None),
             last_sparse_meta: Cell::new((0, 0, 0)),
             last_sparse_task_blks: RefCell::new(Vec::new()),
+            l2_sparse_task_seq: Cell::new(0),
+            l2_sparse_task_users: RefCell::new(Default::default()),
+            l2_sparse_task_off: Cell::new(0),
             pending_sketch_batches: RefCell::new(std::collections::VecDeque::new()),
             l2_catchup_dispatches: Cell::new(0),
             test_logit_target: Cell::new(None),
@@ -11112,11 +11157,14 @@ impl<'a> Run<'a> {
                 flags: 2,
             };
             let pass_sel_stride = NKV * sp_plan_step.total_sel_blocks;
-            let sel_u32_base = 64usize;
-            let sbuf = self.ensure_sparse_buf(sel_u32_base + crate::blocks::FULL_PASSES * pass_sel_stride);
+            let sel_u32_base = L2_SPARSE_SEL_BASE;
+            let need_u32 = sel_u32_base + crate::blocks::FULL_PASSES * pass_sel_stride;
+            let task_u32_off = self.take_l2_sparse_task_slot(stage_cb, need_u32);
+            let sbuf = self.ensure_sparse_buf(need_u32);
             unsafe {
-                *(sbuf.contents().as_ptr() as *mut SparseDecTask) = task;
+                *((sbuf.contents().as_ptr() as *mut u32).add(task_u32_off) as *mut SparseDecTask) = task;
             }
+            self.l2_sparse_task_off.set(task_u32_off as u32);
             self.last_sparse_meta.set((1, pass_sel_stride, sel_u32_base));
             *self.last_sparse_task_blks.borrow_mut() = vec![(0, sp_plan_step.total_sel_blocks)];
             self.bind_kv(e, true);
@@ -11500,8 +11548,8 @@ impl<'a> Run<'a> {
                 slots_per_slab: 1,
                 n_tasks: 1,
                 is_paged: 0,
-                tasks_u32_off: 0,
-                sel_u32_base: 64,
+                tasks_u32_off: self.l2_sparse_task_off.get(),
+                sel_u32_base: L2_SPARSE_SEL_BASE as u32,
                 pass_sel_stride,
                 pad0: 0,
             };
@@ -11518,8 +11566,8 @@ impl<'a> Run<'a> {
                 n_tasks: 1,
                 is_paged: 0,
                 relbias_w: l.rel_bias,
-                tasks_u32_off: 0,
-                sel_u32_base: 64,
+                tasks_u32_off: self.l2_sparse_task_off.get(),
+                sel_u32_base: L2_SPARSE_SEL_BASE as u32,
                 pass_sel_stride,
                 pad0: 1,
             };

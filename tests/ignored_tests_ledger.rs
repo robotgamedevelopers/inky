@@ -169,6 +169,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "sparse_topk_layer2_step_encoded_ahead_matches_step_by_step_on_m5",
+            "tests/nightly.sh",
+            "engine::tests::sparse_topk_layer2_step_encoded_ahead_matches_step_by_step_on_m5",
+        ),
+        (
+            "src/engine/tests.rs",
             "sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5",
             "tests/nightly.sh",
             "engine::tests::sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5",
