@@ -6183,6 +6183,47 @@ impl ServeBlockCache {
         self.stats.lanes_released += 1;
     }
 
+    /// Release a lane whose step gave invalid logits (NaN or infinite), keeping nothing of it for a later request.
+    ///
+    /// The K/V the lane wrote, or the K/V it read, holds the values that made those logits, and attention does not
+    /// cancel them: a masked row is read with a zero weight, and zero times NaN is NaN. A start point kept over
+    /// such blocks would hand them to the next request with the same prefix, which would fail the same way, every
+    /// time, until the start happened to be evicted. So the lane keeps no turn-end start and no lease, and every
+    /// retained start that shares a block with it is evicted without spilling (the spill store never receives
+    /// suspect K/V). Starts that share no block with the lane stay. Returns how many starts were evicted.
+    ///
+    /// A block another in-flight lane still holds stays alive under that lane, which reads the same values and
+    /// fails here in its turn.
+    ///
+    /// The idea is from chadlyb/erisinky a317c508 (Chad, GPL-3.0-or-later), whose single-session engine zeroes its
+    /// K/V caches and drops its session and snapshot after invalid logits, "so the next request starts clean".
+    pub fn release_lane_invalid(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &mut BlockTable,
+        state: &mut LaneBlockState,
+    ) -> usize {
+        let key = |kind: BlockKind, e: BlockEntry| (kind == BlockKind::Full, e.slot().get(), e.generation());
+        let suspect: HashSet<(bool, u32, u32)> = tbl.entries().map(|(_, e)| key(e.kind(), e)).collect();
+        state.turn_ckpt = None;
+        self.release_lane_with_toks(pools, tbl, state, None, true);
+        // deepest first, then least recently used: a fixed order, whatever order the map yields them in
+        let mut victims: Vec<(std::cmp::Reverse<usize>, u64, SealedId)> = self
+            .starts
+            .iter()
+            .filter(|(_, st)| st.entries.iter().any(|&(kind, _, e)| suspect.contains(&key(kind, e))))
+            .map(|(&sid, st)| (std::cmp::Reverse(st.pos), st.last_used_tick, sid))
+            .collect();
+        victims.sort_by_key(|&(pos, tick, _)| (pos, tick));
+        let mut evicted = 0;
+        for (_, _, sid) in victims {
+            if self.evict_start_inner(pools, sid, false, None, EvictCause::StaleInvalid) {
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
     /// Evict every retained start point and cancel any in-flight restores so all pool
     /// references drain cleanly on shutdown.
     pub fn shutdown(&mut self, pools: &mut BlockPools) {
@@ -10732,6 +10773,70 @@ mod tests {
         lease_squeeze_to_one(&mut cache, &mut pools);
         assert_eq!(lease_resident(&cache, &pools, &pa), 0, "the cancelled card's start is evicted by plain LRU");
         assert_eq!(lease_resident(&cache, &pools, &anon1), 64);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn a_lane_failed_on_invalid_logits_leaves_no_start_over_its_blocks() {
+        // chadlyb/erisinky a317c508, in this cache's terms. `pa` fails with invalid logits after its prefill. `pb`
+        // has the same first 64 tokens, so the two share that block, and `pb` ended normally before. `pc` shares
+        // nothing with either.
+        let mut pools = BlockPools::with_capacities(16, 16, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        let head: Vec<u32> = (0..64u32).map(|i| 10_000 + i).collect();
+        let with_tail = |base: u32| -> Vec<u32> { head.iter().copied().chain((0..64u32).map(|i| base + i)).collect() };
+        let (pa, pb) = (with_tail(20_000), with_tail(30_000));
+        let full_slots = |tbl: &BlockTable| -> Vec<Slot> {
+            (0..2u32).map(|b| tbl.get(BlockKind::Full, BlockIndex::new(b)).unwrap().unwrap().slot()).collect()
+        };
+
+        let mut tbl_b = BlockTable::new(8).unwrap();
+        let mut stb = LaneBlockState { namespace: LEASE_NS, ..Default::default() };
+        lease_prefill(&mut cache, &mut pools, &mut tbl_b, &mut stb, &pb, 128, 0xB1);
+        let shared = full_slots(&tbl_b)[0];
+        cache.release_lane(&mut pools, &mut tbl_b, &mut stb);
+        let pc = lease_save_anon(&mut cache, &mut pools, 40_000, 128, 0xC1);
+        assert_eq!((lease_resident(&cache, &pools, &pb), lease_resident(&cache, &pools, &pc)), (128, 128));
+
+        // pa prefills its whole prompt and saves its PROMPT start, as a prefill step does before anything is sampled
+        let mut tbl_a = BlockTable::new(8).unwrap();
+        let mut sta = LaneBlockState { namespace: LEASE_NS, ..Default::default() };
+        assert_eq!(lease_prefill(&mut cache, &mut pools, &mut tbl_a, &mut sta, &pa, 128, 0xA1), 0);
+        let held = full_slots(&tbl_a);
+        let held_entries: Vec<BlockEntry> = tbl_a.entries().map(|(_, e)| e).collect();
+        assert_eq!(held[0], shared, "pa shares pb's first block");
+        assert_eq!(lease_resident(&cache, &pools, &pa), 128);
+        // the K/V behind the invalid logits: fp16 NaN in every word of both blocks pa read
+        for &s in &held {
+            for w in pools.full.slot_bytes_mut(s).unwrap().chunks_exact_mut(2) {
+                w.copy_from_slice(&0x7e00u16.to_le_bytes());
+            }
+        }
+
+        assert_eq!(cache.release_lane_invalid(&mut pools, &mut tbl_a, &mut sta), 2, "pa's start and pb's");
+        assert_eq!(lease_resident(&cache, &pools, &pa), 0, "the failed prompt has no start left to bind");
+        assert_eq!(lease_resident(&cache, &pools, &pb), 0, "nor has the prompt that shares a block with it");
+        assert_eq!(lease_resident(&cache, &pools, &pc), 128, "a start over other blocks stays");
+        assert_eq!(cache.stats().evictions_stale_invalid, 2);
+        for &s in &held {
+            assert_eq!(pools.full.record(s).unwrap().refs(), 0, "nothing holds the failed lane's blocks");
+        }
+
+        // the same prompt again: nothing cached, so it prefills from position 0 into blocks of its own, which the
+        // pool hands out as new generations (the engine zeroes or wholly overwrites a taken slot before it is read)
+        let mut tbl_r = BlockTable::new(8).unwrap();
+        let mut str_ = LaneBlockState { namespace: LEASE_NS, ..Default::default() };
+        assert!(cache.match_and_bind(&mut pools, &mut tbl_r, &mut str_, &pa).is_none());
+        cache.ensure_span_blocks(&mut pools, &mut tbl_r, 0, 128).unwrap();
+        for b in 0..2u32 {
+            let e = tbl_r.get(BlockKind::Full, BlockIndex::new(b)).unwrap().unwrap();
+            assert!(!held_entries.contains(&e), "the retry holds none of the failed lane's blocks");
+        }
+        cache.finish_prefill_span(&mut pools, &mut tbl_r, &mut str_, &pa, 0, 128, || vec![0xA2; LEASE_CS_BYTES]);
+        cache.release_lane(&mut pools, &mut tbl_r, &mut str_);
+        assert_eq!(lease_resident(&cache, &pools, &pa), 128, "and the retry's own start is kept as usual");
+
         cache.shutdown(&mut pools);
         assert_zero_pool_leaks(&pools);
     }

@@ -860,20 +860,40 @@ impl LaneS {
         metrics: &Mutex<Counters>,
         tick_seq: &mut u64,
     ) -> Option<Active> {
+        self.release_job_as(eng, cache, metrics, tick_seq, false)
+    }
+
+    /// `release_job`; with `invalid_logits`, nothing of the lane is kept (`ServeBlockCache::release_lane_invalid`).
+    fn release_job_as(
+        &mut self,
+        eng: &Engine,
+        cache: &mut ServeBlockCache,
+        metrics: &Mutex<Counters>,
+        tick_seq: &mut u64,
+        invalid_logits: bool,
+    ) -> Option<Active> {
         let active = self.job.take()?;
         {
             let mut pools = eng.block_pool().borrow_mut();
             let mut tbl = self.lane.block_table().borrow_mut();
-            let committed_len = self.blocks.written;
-            let committed_toks = if !active.history.is_empty() && committed_len <= active.history.len() {
-                Some(&active.history[..committed_len])
-            } else if committed_len <= active.job.toks.len() {
-                Some(&active.job.toks[..committed_len])
+            if invalid_logits {
+                let evicted = cache.release_lane_invalid(&mut pools, &mut tbl, &mut self.blocks);
+                eprintln!(
+                    "[serve] invalid logits: the lane's cached context is dropped and {evicted} start point(s) over its blocks evicted #{}",
+                    active.job.seq
+                );
             } else {
-                None
-            };
-            let cancelled = active.job.out.cancelled();
-            cache.release_lane_with_toks(&mut pools, &mut tbl, &mut self.blocks, committed_toks, cancelled);
+                let committed_len = self.blocks.written;
+                let committed_toks = if !active.history.is_empty() && committed_len <= active.history.len() {
+                    Some(&active.history[..committed_len])
+                } else if committed_len <= active.job.toks.len() {
+                    Some(&active.job.toks[..committed_len])
+                } else {
+                    None
+                };
+                let cancelled = active.job.out.cancelled();
+                cache.release_lane_with_toks(&mut pools, &mut tbl, &mut self.blocks, committed_toks, cancelled);
+            }
         }
         eng.on(&self.lane).reset();
         metrics.lock().unwrap_or_else(|e| e.into_inner()).release(Instant::now());
@@ -895,6 +915,37 @@ impl LaneS {
             let _ = active.job.out.send(Ev::Failed(message));
         }
     }
+
+    /// Fail a lane on its sampling step's error. When the error is invalid logits, the lane's K/V may hold what made
+    /// them, so the lane keeps nothing for a later request (chadlyb/erisinky a317c508: "the next request starts clean").
+    fn fail_sampling(
+        &mut self,
+        eng: &Engine,
+        cache: &mut ServeBlockCache,
+        message: String,
+        metrics: &Mutex<Counters>,
+        tick_seq: &mut u64,
+    ) {
+        let invalid = sampling_error_is_invalid_logits(&message);
+        if let Some(active) = self.release_job_as(eng, cache, metrics, tick_seq, invalid) {
+            active.job.out.fair("fail_inflight", |sched, _now| sched.fail_inflight());
+            let _ = active.job.out.send(Ev::Failed(message));
+        }
+    }
+}
+
+/// Whether a sampling step's error says the model's own numbers were bad: NaN or infinite logits, or probabilities
+/// made from them (`Engine::sampled_token_at`, `Sampler`, `Engine::reject_sample_gpu_spans`). The other sampling
+/// errors (no candidate left under a grammar or a ban, a malformed candidate list, bad draft logits) say nothing
+/// about the lane's K/V.
+fn sampling_error_is_invalid_logits(message: &str) -> bool {
+    [
+        "model returned invalid sampling logits",
+        "model returned non-finite logits",
+        "model returned invalid sampling probabilities",
+    ]
+    .iter()
+    .any(|m| message.ends_with(m))
 }
 
 struct Active {
@@ -3221,7 +3272,7 @@ fn scheduler(
                         match sampled {
                             Ok(tok) => a.commit_sampled_token_live(tok, &sp, &vocab_bytes, tk.eos, &live),
                             Err(e) => {
-                                l.fail(eng, &mut cache, e.into(), metrics, &mut tick_seq);
+                                l.fail_sampling(eng, &mut cache, e.into(), metrics, &mut tick_seq);
                                 planner.on_finish(i);
                             }
                         }
@@ -3729,7 +3780,7 @@ fn scheduler(
                                                         p0,
                                                         0,
                                                     );
-                                                    l.fail(eng, &mut cache, err, metrics, &mut tick_seq);
+                                                    l.fail_sampling(eng, &mut cache, err, metrics, &mut tick_seq);
                                                     planner.on_finish(i);
                                                 }
                                             }
@@ -3985,7 +4036,7 @@ fn scheduler(
                             match sampled {
                                 Ok(tok) => a.commit_sampled_token_live(tok, &sp, &vocab_bytes, tk.eos, &live),
                                 Err(e) => {
-                                    l.fail(eng, &mut cache, e.into(), metrics, &mut tick_seq);
+                                    l.fail_sampling(eng, &mut cache, e.into(), metrics, &mut tick_seq);
                                     planner.on_finish(i);
                                 }
                             }
@@ -18234,6 +18285,106 @@ mod tests {
             assert_eq!(pools.full.record(s).unwrap().refs(), 0);
             assert_eq!(pools.window.record(s).unwrap().refs(), 0);
         }
+    }
+
+    /// chadlyb/erisinky a317c508: after invalid logits the next request starts clean. A prefill step saves the
+    /// prompt's start point before anything is sampled, so a lane whose first sample then fails on invalid logits
+    /// has already left its K/V where the same prompt, sent again, would bind it and fail the same way.
+    #[test]
+    fn a_sampling_failure_on_invalid_logits_drops_the_lanes_cached_context() {
+        const N: usize = 128;
+        // the lane after its prefill step, failed with `message`: (start points left, slots still referenced, event)
+        let run = |message: &str| -> (usize, usize, String) {
+            let eng = Engine::stub_for_paged_verify_test(256);
+            let mut cache = ServeBlockCache::new();
+            let admission = AdmissionGate::new(2, 2, Duration::from_secs(5));
+            let (out, events) = job_events();
+            let prompt: Vec<u32> = (0..N as u32).map(|x| x + 1).collect();
+            let job = Job::new(
+                1,
+                Instant::now(),
+                prompt.clone(),
+                32,
+                0.0,
+                0,
+                1.0,
+                7,
+                0,
+                0.0,
+                0,
+                out,
+                admission.try_acquire().unwrap(),
+            );
+            let lane = Lane::new_blocked(&eng, 256);
+            let mut blocks = LaneBlockState { prompt_len: N, ..LaneBlockState::default() };
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = lane.block_table().borrow_mut();
+                cache.ensure_span_blocks(&mut pools, &mut tbl, 0, N).unwrap();
+                cache.finish_prefill_span(&mut pools, &mut tbl, &mut blocks, &prompt, 0, N, || vec![0u8; 16]);
+            }
+            assert_eq!(cache.retained_start_count(), 1, "the prefill step saved the prompt's start point");
+            let active = Active {
+                job,
+                n_past: N,
+                pf_end: N,
+                cached: 0,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 0,
+                restoring_target: None,
+                timing: RequestTiming { queue_wait: Duration::ZERO, busy_at_start: 0, prep: Duration::ZERO, prefill: Default::default(), generation: Default::default(), reuse: Default::default() },
+                sampler: Sampler::new(0.8, 0, 1.0, 30.0, 7),
+                draft_sampler: Sampler::draft(0.8, 0, 1.0, 30.0, 7),
+                think: ThinkBudget::new(0),
+                tool_grammar: None,
+                pending: None,
+                emit_q: VecDeque::new(),
+                history: Vec::new(),
+                track_history: false,
+            };
+            let mut l = LaneS { lane, blocks, tick: 1, job: Some(active) };
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            let mut tick_seq = 2u64;
+            l.fail_sampling(&eng, &mut cache, message.into(), &metrics, &mut tick_seq);
+            let event = match events.recv_timeout(Duration::from_secs(1)).unwrap() {
+                Ev::Failed(msg) => msg,
+                _ => panic!("expected Ev::Failed"),
+            };
+            let pools = eng.block_pool().borrow();
+            let referenced = (1..=8u32)
+                .map(|s| crate::blocks::Slot::new(s).unwrap())
+                .filter(|&s| pools.full.record(s).unwrap().refs() > 0 || pools.window.record(s).unwrap().refs() > 0)
+                .count();
+            (cache.retained_start_count(), referenced, event)
+        };
+
+        // every form the engine and the samplers report invalid logits in
+        let invalid = [
+            eng_invalid_sample_message(),
+            "model returned non-finite logits".to_string(),
+            "model returned invalid sampling probabilities".to_string(),
+            "span 0: target model returned non-finite logits".to_string(),
+        ];
+        for message in &invalid {
+            let (starts, referenced, event) = run(message);
+            assert_eq!(&event, message, "the client is told why");
+            assert_eq!(starts, 0, "{message}: the same prompt sent again must find nothing cached");
+            assert_eq!(referenced, 0, "{message}: no block of the failed lane stays referenced");
+        }
+        // a sampling error that says nothing about the K/V keeps the start, as before
+        let (starts, referenced, _) = run("no sampling candidates");
+        assert_eq!(starts, 1);
+        assert!(referenced > 0);
+    }
+
+    /// What `Engine::sampled_token_at` reports for a row the GPU marked invalid (token slot -1).
+    fn eng_invalid_sample_message() -> String {
+        let eng = Engine::stub_for_paged_verify_test(256);
+        use objc2_metal::MTLBuffer;
+        let lane = Lane::new_blocked(&eng, 256);
+        unsafe { *(lane.toks.contents().as_ptr() as *mut i32).add(5) = -1 };
+        eng.on(&lane).sampled_token_at(5).unwrap_err().to_string()
     }
 
     /// Serve loop, stub engine whose logits always want to think: `<|message_model|>`, `<|content_thinking|>`,
