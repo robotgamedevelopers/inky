@@ -102,7 +102,8 @@ pub struct ResponseMetrics {
     pub think_budget_hit: Option<bool>,
     /// Thinking token count at which `ThinkBudget` fired, when `think_budget_hit == Some(true)`.
     pub think_budget_at: Option<usize>,
-    /// Thinking budget the turn ran with after answer room lowered it (absent when unlimited).
+    /// Thinking budget the turn ran with after answer room lowered it; present only when the turn thought
+    /// under a budget.
     pub think_budget_effective: Option<usize>,
     /// Answer/tool body tokens emitted after the forced thinking close, when `think_budget_hit == Some(true)`.
     pub thinking_cap_answer_tokens: Option<usize>,

@@ -72,18 +72,37 @@ pub(super) fn close_sequence(bridge: &[u32], sp: &Specials) -> Vec<u32> {
     v
 }
 
-/// The thinking budget this turn actually runs with, and whether answer room lowered it.
+/// The thinking budget a turn runs with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Budget {
+    /// No budget (`0`): thinking is not capped.
+    Unlimited,
+    /// Cap thinking at this many tokens (`>= 1`); `clamped` when answer room lowered the requested budget.
+    Cap { tokens: usize, clamped: bool },
+    /// `max_gen` cannot hold the thinking open, one thinking token, the close and the answer room: thinking is
+    /// never opened (`<|content_thinking|>` is banned from the first token), so the turn goes to its answer.
+    NoThinking,
+}
+
+/// The thinking budget this turn actually runs with.
 ///
 /// `budget == 0` (unlimited) is left alone. Otherwise the budget is lowered so that the thinking open, the
 /// thinking itself, the forced close and `answer_room` answer tokens all fit in `max_gen`. When `max_gen` is
-/// too small for the full room, the answer gets half of what is left and thinking at least one token.
-pub(super) fn effective_budget(budget: usize, max_gen: usize, answer_room: usize, close_len: usize) -> (usize, bool) {
+/// too small for the full room, the answer gets half of it. When not even one thinking token fits, the turn
+/// does not think at all: a turn that opened thinking there would end at length inside it.
+pub(super) fn effective_budget(budget: usize, max_gen: usize, answer_room: usize, close_len: usize) -> Budget {
     if budget == 0 {
-        return (0, false);
+        return Budget::Unlimited;
     }
     let room = answer_room.min(max_gen / 2);
-    let limit = max_gen.saturating_sub(THINK_OPEN.saturating_add(close_len).saturating_add(room)).max(1);
-    if limit < budget { (limit, true) } else { (budget, false) }
+    let limit = max_gen.saturating_sub(THINK_OPEN.saturating_add(close_len).saturating_add(room));
+    if limit == 0 {
+        Budget::NoThinking
+    } else if limit < budget {
+        Budget::Cap { tokens: limit, clamped: true }
+    } else {
+        Budget::Cap { tokens: budget, clamped: false }
+    }
 }
 
 #[cfg(test)]
@@ -93,33 +112,40 @@ mod tests {
     #[test]
     fn production_pin_keeps_its_budget() {
         // -n 20480 with --thinking-budget 16384 leaves 4,096 - 2 - close for the answer: no lowering.
-        assert_eq!(effective_budget(16_384, 20_480, 1024, 30), (16_384, false));
+        assert_eq!(effective_budget(16_384, 20_480, 1024, 30), Budget::Cap { tokens: 16_384, clamped: false });
     }
 
     #[test]
     fn small_max_tokens_lowers_the_budget_to_keep_answer_room() {
         // Client sends max_tokens 4096 against a 16,384 budget: thinking stops at 4096 - 2 - 30 - 1024.
-        assert_eq!(effective_budget(16_384, 4096, 1024, 30), (3040, true));
+        assert_eq!(effective_budget(16_384, 4096, 1024, 30), Budget::Cap { tokens: 3040, clamped: true });
         // Exactly at the boundary: no lowering.
-        assert_eq!(effective_budget(3040, 4096, 1024, 30), (3040, false));
-        assert_eq!(effective_budget(3041, 4096, 1024, 30), (3040, true));
+        assert_eq!(effective_budget(3040, 4096, 1024, 30), Budget::Cap { tokens: 3040, clamped: false });
+        assert_eq!(effective_budget(3041, 4096, 1024, 30), Budget::Cap { tokens: 3040, clamped: true });
     }
 
     #[test]
     fn tiny_max_tokens_splits_what_is_left() {
         // max_tokens 100: room is 50, thinking gets 100 - 2 - 2 - 50 = 46.
-        assert_eq!(effective_budget(16_384, 100, 1024, 2), (46, true));
-        // Nothing left after the close: thinking still gets one token so the close fires at once.
-        assert_eq!(effective_budget(16_384, 3, 1024, 2), (1, true));
-        assert_eq!(effective_budget(16_384, 0, 1024, 2), (1, true));
+        assert_eq!(effective_budget(16_384, 100, 1024, 2), Budget::Cap { tokens: 46, clamped: true });
+        // The smallest turn that may think: 9 = open 2 + 1 thinking + close 2 + room 4.
+        assert_eq!(effective_budget(16_384, 9, 1024, 2), Budget::Cap { tokens: 1, clamped: true });
+        // Anything smaller does not think at all.
+        for max_gen in 0..=8 {
+            assert_eq!(effective_budget(16_384, max_gen, 1024, 2), Budget::NoThinking, "max_gen {max_gen}");
+        }
+        assert_eq!(effective_budget(1, 8, 1024, 2), Budget::NoThinking);
     }
 
     #[test]
     fn unlimited_budget_and_zero_room() {
-        assert_eq!(effective_budget(0, 100, 1024, 2), (0, false));
+        assert_eq!(effective_budget(0, 100, 1024, 2), Budget::Unlimited);
+        assert_eq!(effective_budget(0, 1, 1024, 2), Budget::Unlimited);
         // Room 0 still reserves the thinking open and the close.
-        assert_eq!(effective_budget(16_384, 1000, 0, 2), (996, true));
-        assert_eq!(effective_budget(usize::MAX, usize::MAX, usize::MAX, usize::MAX), (1, true));
+        assert_eq!(effective_budget(16_384, 1000, 0, 2), Budget::Cap { tokens: 996, clamped: true });
+        assert_eq!(effective_budget(16_384, 5, 0, 2), Budget::Cap { tokens: 1, clamped: true });
+        assert_eq!(effective_budget(16_384, 4, 0, 2), Budget::NoThinking);
+        assert_eq!(effective_budget(usize::MAX, usize::MAX, usize::MAX, usize::MAX), Budget::NoThinking);
     }
 
     #[test]
