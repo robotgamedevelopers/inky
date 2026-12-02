@@ -135,6 +135,9 @@ pub struct ServeOpts {
     /// same card's identical cartridge read binds that conversation's warm checkpoint (`INK_FILE_REUSE=1`, internal
     /// experiment switch; default off)
     pub file_reuse: bool,
+    /// a completed turn releases its conversation's earlier approximate starts, which each pin 16 window slots
+    /// (`INK_RELEASE_SUPERSEDED_STARTS=1`, internal experiment switch; default off)
+    pub release_superseded_starts: bool,
     /// per-request fairness on `response.sched` (`INK_REQUEST_FAIRNESS=1`, internal experiment switch; default off)
     pub request_fairness: bool,
     /// why each ready lane waited at each step, as JSONL in `--record-dir` (`INK_DISPATCH_TRACE=1`, internal
@@ -8938,6 +8941,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     // approximate reuse never does.
     cache.set_approx_retain((o.kv_stitch || o.ikv_dir.is_some()) && !o.exact);
     cache.set_file_reuse(o.file_reuse);
+    cache.set_release_superseded_starts(o.release_superseded_starts);
     cache.set_card_lease(o.card_lease);
     if let Some(cat) = ikv_catalog {
         cache.set_ikv_catalog_for_namespace(cat, default_fleet_ns);
@@ -9118,6 +9122,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     }
     if o.file_reuse {
         eprintln!("[serve] identical file repeats of the same card stay on the warm path (INK_FILE_REUSE)");
+    }
+    if o.release_superseded_starts {
+        eprintln!("[serve] a completed turn releases its conversation's earlier saved starts (INK_RELEASE_SUPERSEDED_STARTS)");
     }
     if o.request_fairness {
         eprintln!("[serve] per-request fairness on response.sched (INK_REQUEST_FAIRNESS)");
@@ -17699,6 +17706,7 @@ mod tests {
             prefill_share: SERVE_PREFILL_SHARE,
             prefill_step_cap: None,
             file_reuse: false,
+            release_superseded_starts: false,
             request_fairness: false,
             dispatch_trace: false,
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
@@ -21292,6 +21300,7 @@ mod tests {
         assert_eq!(snap1.evictions_approx_scope_cap, 1);
         assert_eq!(snap1.evictions_pool_pressure, 0);
         assert_eq!(snap1.evictions_host_budget, 0);
+        assert_eq!(snap1.evictions_superseded, 0);
 
         cache.set_max_retained_host_bytes(0);
         let p3: Vec<u32> = (0..64u32).map(|i| 98_000 + i).collect();
@@ -21330,6 +21339,7 @@ mod tests {
                 "evictions_approx_scope_cap",
                 "evictions_stale_invalid",
                 "evictions_shutdown",
+                "evictions_superseded",
                 "restores_failed",
                 "approx_start_matches",
                 "approx_cached_tokens_total",
