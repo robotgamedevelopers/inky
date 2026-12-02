@@ -1564,8 +1564,9 @@ fn admit_reuse_bind(
         AdmitBindOutcome::Immediate(None) => (0, None, None, "none", 0),
         AdmitBindOutcome::Restoring { target_pos } => (0, Some(target_pos), None, "none", 0),
     };
+    let matched_sealed: &[crate::prefix::SealedId] = if restore_at > 0 { &blocks.sealed } else { &[] };
     let (miss_reason, first_divergent_pos) =
-        ServeBlockCache::classify_observed_reuse(owner, restore_at, false, observed_prior);
+        ServeBlockCache::classify_observed_reuse(owner, restore_at, false, observed_prior, matched_sealed);
     AdmitReuseBind {
         start,
         restoring_target,
@@ -1597,8 +1598,13 @@ fn apply_completed_restore_reuse(
                 "spill"
             };
             reuse.restore_at = matched_at;
-            let (mr, div) =
-                ServeBlockCache::classify_observed_reuse(owner, matched_at, false, blocks.observed_prior);
+            let (mr, div) = ServeBlockCache::classify_observed_reuse(
+                owner,
+                matched_at,
+                false,
+                blocks.observed_prior,
+                &blocks.sealed,
+            );
             reuse.miss_reason = mr;
             reuse.first_divergent_pos = div;
         }
@@ -1606,7 +1612,7 @@ fn apply_completed_restore_reuse(
             reuse.source = "none";
             reuse.restore_at = 0;
             let (mr, div) =
-                ServeBlockCache::classify_observed_reuse(owner, 0, true, blocks.observed_prior);
+                ServeBlockCache::classify_observed_reuse(owner, 0, true, blocks.observed_prior, &[]);
             reuse.miss_reason = mr;
             reuse.first_divergent_pos = div;
         }
@@ -1622,8 +1628,13 @@ fn apply_rebind_reuse(
     if matched_at > 0 {
         reuse.source = if blocks.stitched_approx { "approx" } else { "exact" };
         reuse.restore_at = matched_at;
-        let (mr, div) =
-            ServeBlockCache::classify_observed_reuse(owner, matched_at, false, blocks.observed_prior);
+        let (mr, div) = ServeBlockCache::classify_observed_reuse(
+            owner,
+            matched_at,
+            false,
+            blocks.observed_prior,
+            &blocks.sealed,
+        );
         reuse.miss_reason = mr;
         reuse.first_divergent_pos = div;
     }

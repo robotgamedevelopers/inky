@@ -274,6 +274,8 @@ struct OwnerPriorTurn {
     prompt_tip_id: Option<SealedId>,
     reply_tip_id: Option<SealedId>,
     tip_id: Option<SealedId>,
+    spilled_tip_id: Option<SealedId>,
+    spilled_prompt_tip_id: Option<SealedId>,
     tail_toks: Vec<u32>,
     truncated_tail: bool,
     evicted: bool,
@@ -286,6 +288,9 @@ pub struct ObservedPrior {
     pub prompt_len: usize,
     pub reply_saved_pos: usize,
     pub total_len: usize,
+    pub prompt_tip_id: Option<SealedId>,
+    pub reply_tip_id: Option<SealedId>,
+    pub proven_common_len: usize,
     pub evicted: bool,
     pub any_saved_start_missing: bool,
     pub first_divergent_pos: Option<usize>,
@@ -1666,6 +1671,7 @@ pub struct ServeBlockCache {
     pending_ikv_stages: HashMap<usize, PendingIkvStage>,
     next_ikv_stage_seq: u64,
     owner_prior: HashMap<u64, OwnerPriorTurn>,
+    prior_checkpoint_owners: HashMap<SealedId, Vec<u64>>,
     next_owner_prior_seq: u64,
 }
 
@@ -1722,6 +1728,7 @@ impl ServeBlockCache {
             pending_ikv_stages: HashMap::new(),
             next_ikv_stage_seq: 1,
             owner_prior: HashMap::new(),
+            prior_checkpoint_owners: HashMap::new(),
             next_owner_prior_seq: 1,
         }
     }
@@ -2567,6 +2574,36 @@ impl ServeBlockCache {
         }
     }
 
+    fn register_prior_checkpoint_ids(&mut self, owner: u64, prior: &OwnerPriorTurn) {
+        let mut registered: [Option<SealedId>; 3] = [None; 3];
+        let mut n = 0usize;
+        for id in [prior.prompt_tip_id, prior.reply_tip_id, prior.tip_id].into_iter().flatten() {
+            if registered[..n].contains(&Some(id)) {
+                continue;
+            }
+            registered[n] = Some(id);
+            n += 1;
+            let owners = self.prior_checkpoint_owners.entry(id).or_default();
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+    }
+
+    fn unregister_prior_checkpoint_ids(&mut self, owner: u64, prior: &OwnerPriorTurn) {
+        for id in [prior.prompt_tip_id, prior.reply_tip_id, prior.tip_id].into_iter().flatten() {
+            let empty = if let Some(owners) = self.prior_checkpoint_owners.get_mut(&id) {
+                owners.retain(|&o| o != owner);
+                owners.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.prior_checkpoint_owners.remove(&id);
+            }
+        }
+    }
+
     pub fn observe_prior(&self, owner: u64, toks: &[u32]) -> ObservedPrior {
         if owner == 0 {
             return ObservedPrior::default();
@@ -2579,41 +2616,43 @@ impl ServeBlockCache {
         let reply_missing =
             p.reply_saved_pos > 0 && p.reply_tip_id.is_none_or(|id| !self.starts.contains_key(&id));
         let any_saved_start_missing = p.evicted || prompt_missing || reply_missing;
+        let _ = p.truncated_tail;
 
-        let first_divergent_pos = match p.tip_id {
-            Some(tip) => match self.tree.first_divergence_along_chain(tip, toks) {
-                Some(Err(diff_idx)) => Some(diff_idx),
-                Some(Ok(chain_len)) => {
-                    let mut tail_diff = None;
-                    for (i, &expected) in p.tail_toks.iter().enumerate() {
-                        let idx = chain_len + i;
-                        if toks.get(idx).copied() != Some(expected) {
-                            tail_diff = Some(idx);
-                            break;
-                        }
-                    }
-                    let _ = p.truncated_tail;
-                    tail_diff
+        let check_tail = |chain_len: usize| -> (Option<usize>, usize) {
+            for (i, &expected) in p.tail_toks.iter().enumerate() {
+                let idx = chain_len + i;
+                if toks.get(idx).copied() != Some(expected) {
+                    return (Some(idx), idx);
                 }
-                None => p
+            }
+            (None, chain_len + p.tail_toks.len())
+        };
+
+        let (first_divergent_pos, proven_common_len) = match p.tip_id {
+            Some(tip) => match self
+                .tree
+                .first_divergence_along_chain(tip, toks)
+                .or_else(|| p.spilled_tip_id.and_then(|stip| self.spilled_tree.first_divergence_along_chain(stip, toks)))
+            {
+                Some(Err(diff_idx)) => (Some(diff_idx), diff_idx),
+                Some(Ok(chain_len)) => check_tail(chain_len),
+                None => match p
                     .prompt_tip_id
-                    .and_then(|ptip| match self.tree.first_divergence_along_chain(ptip, toks) {
-                        Some(Err(diff_idx)) => Some(diff_idx),
-                        _ => None,
-                    }),
+                    .and_then(|ptip| self.tree.first_divergence_along_chain(ptip, toks))
+                    .or_else(|| {
+                        p.spilled_prompt_tip_id
+                            .and_then(|sptip| self.spilled_tree.first_divergence_along_chain(sptip, toks))
+                    }) {
+                    Some(Err(diff_idx)) => (Some(diff_idx), diff_idx),
+                    Some(Ok(chain_len)) => (None, chain_len),
+                    None => (None, 0),
+                },
             },
             None => {
                 if !p.evicted && !p.tail_toks.is_empty() {
-                    let mut tail_diff = None;
-                    for (i, &expected) in p.tail_toks.iter().enumerate() {
-                        if toks.get(i).copied() != Some(expected) {
-                            tail_diff = Some(i);
-                            break;
-                        }
-                    }
-                    tail_diff
+                    check_tail(0)
                 } else {
-                    None
+                    (None, 0)
                 }
             }
         };
@@ -2624,6 +2663,9 @@ impl ServeBlockCache {
             prompt_len: p.prompt_len,
             reply_saved_pos: p.reply_saved_pos,
             total_len: p.total_len,
+            prompt_tip_id: p.prompt_tip_id,
+            reply_tip_id: p.reply_tip_id,
+            proven_common_len,
             evicted: p.evicted,
             any_saved_start_missing,
             first_divergent_pos,
@@ -2635,21 +2677,41 @@ impl ServeBlockCache {
         restore_at: usize,
         restore_failed: bool,
         obs: ObservedPrior,
+        sealed: &[SealedId],
     ) -> (&'static str, Option<usize>) {
-        let _ = obs.total_len;
-        let _ = obs.evicted;
+        let _ = (obs.total_len, obs.evicted);
         if restore_at > 0 {
             if owner != 0 && obs.has_prior {
-                if obs.reply_saved_pos > 0 && restore_at >= obs.reply_saved_pos {
+                let matched_prompt_ckpt = obs.prompt_saved_pos >= BLOCK
+                    && obs.prompt_saved_pos <= restore_at
+                    && obs
+                        .prompt_tip_id
+                        .is_some_and(|id| sealed.get(obs.prompt_saved_pos / BLOCK - 1) == Some(&id));
+                let matched_reply_ckpt = obs.reply_saved_pos >= BLOCK
+                    && obs.reply_saved_pos <= restore_at
+                    && obs
+                        .reply_tip_id
+                        .is_some_and(|id| sealed.get(obs.reply_saved_pos / BLOCK - 1) == Some(&id));
+                let reply_continuous = obs.reply_saved_pos > 0
+                    && restore_at >= obs.reply_saved_pos
+                    && (matched_reply_ckpt || obs.proven_common_len >= obs.reply_saved_pos)
+                    && obs.first_divergent_pos.is_none_or(|d| d >= restore_at);
+                let prompt_continuous = obs.prompt_saved_pos > 0
+                    && (matched_prompt_ckpt || obs.proven_common_len >= obs.prompt_saved_pos);
+
+                if reply_continuous {
                     ("hit_reply_end", obs.first_divergent_pos)
-                } else if obs.prompt_saved_pos > 0
+                } else if prompt_continuous
                     && restore_at == obs.prompt_saved_pos
                     && obs.first_divergent_pos.is_some_and(|d| d >= obs.prompt_len)
                 {
                     ("hit_prompt_end_diverged", obs.first_divergent_pos)
                 } else if obs.first_divergent_pos.is_some() {
                     ("hit_prefix_diverged", obs.first_divergent_pos)
-                } else if obs.prompt_saved_pos > 0 && restore_at >= obs.prompt_saved_pos {
+                } else if prompt_continuous
+                    && restore_at >= obs.prompt_saved_pos
+                    && obs.first_divergent_pos.is_none()
+                {
                     ("hit_prompt_end", None)
                 } else {
                     ("hit_shared_prefix", None)
@@ -3213,7 +3275,12 @@ impl ServeBlockCache {
         }
     }
 
-    fn spill_retained_start(&mut self, pools: &BlockPools, st: &RetainedStart, restore: Option<&RestoreSource>) {
+    fn spill_retained_start(
+        &mut self,
+        pools: &BlockPools,
+        st: &RetainedStart,
+        restore: Option<&RestoreSource>,
+    ) -> Option<SealedId> {
         if self.spill_store.is_none()
             || self.max_spilled_starts == 0
             || st.pos == 0
@@ -3221,17 +3288,17 @@ impl ServeBlockCache {
             || st.toks.len() != st.pos
             || st.entries.is_empty()
         {
-            return;
+            return None;
         }
         if self.spill_write_timeout.is_zero() {
             self.stats.spill_write_timeouts += 1;
-            return;
+            return None;
         }
         let deadline = Instant::now() + self.spill_write_timeout;
         for &(kind, _, e) in &st.entries {
             let pool = pools.of(kind);
             if !entry_is_live_sealed(pools, kind, e) || pool.slot_raw_region(e.slot()).is_none() {
-                return;
+                return None;
             }
         }
 
@@ -3267,7 +3334,7 @@ impl ServeBlockCache {
                 .map(|(&id, _)| id);
             let Some(oid) = oldest else {
                 self.abort_spill_claims(spill_id, &claimed_keys);
-                return;
+                return None;
             };
             self.remove_spilled_start(oid, true);
         }
@@ -3291,13 +3358,13 @@ impl ServeBlockCache {
             if Instant::now() >= deadline {
                 self.stats.spill_write_timeouts += 1;
                 self.abort_spill_claims(spill_id, &claimed_keys);
-                return;
+                return None;
             }
             let kv_bytes = match pools.of(kind).slot_bytes(e.slot()) {
                 Ok(b) => b,
                 Err(_) => {
                     self.abort_spill_claims(spill_id, &claimed_keys);
-                    return;
+                    return None;
                 }
             };
             let write_res = self.spill_store.as_mut().expect("checked spill_store").write_block(
@@ -3321,11 +3388,11 @@ impl ServeBlockCache {
                 Ok((WriteOutcome::OverBudget, gc_evicted)) => {
                     self.handle_disk_gc_evicted(&gc_evicted);
                     self.abort_spill_claims(spill_id, &claimed_keys);
-                    return;
+                    return None;
                 }
                 Err(_) => {
                     self.abort_spill_claims(spill_id, &claimed_keys);
-                    return;
+                    return None;
                 }
             }
         }
@@ -3333,7 +3400,7 @@ impl ServeBlockCache {
         if Instant::now() >= deadline {
             self.stats.spill_write_timeouts += 1;
             self.abort_spill_claims(spill_id, &claimed_keys);
-            return;
+            return None;
         }
         let cs_key = self.alloc_spill_key(BlockKind::Full);
         let cs_res = self.spill_store.as_mut().expect("checked spill_store").write_block(
@@ -3352,11 +3419,11 @@ impl ServeBlockCache {
             Ok((WriteOutcome::OverBudget, gc_evicted)) => {
                 self.handle_disk_gc_evicted(&gc_evicted);
                 self.abort_spill_claims(spill_id, &claimed_keys);
-                return;
+                return None;
             }
             Err(_) => {
                 self.abort_spill_claims(spill_id, &claimed_keys);
-                return;
+                return None;
             }
         }
 
@@ -3370,7 +3437,7 @@ impl ServeBlockCache {
             parent = Some(id);
         }
         let tip = parent.expect("non-empty spilled blocks");
-        if self.spilled_tree.start_holders(tip) > 0 {
+        let final_spilled_tip = if self.spilled_tree.start_holders(tip) > 0 {
             if let Some(old_id) = self.spilled_tree.handle(tip) {
                 let _ = self.remove_spilled_start_inner(old_id, true);
             }
@@ -3387,11 +3454,13 @@ impl ServeBlockCache {
             let _ = self.spilled_tree.set_handle(new_tip, spill_id);
             self.spilled_tree.retain_start(new_tip).expect("retain spilled start");
             self.spilled_tips.insert(spill_id, new_tip);
+            new_tip
         } else {
             let _ = self.spilled_tree.set_handle(tip, spill_id);
             self.spilled_tree.retain_start(tip).expect("retain spilled start");
             self.spilled_tips.insert(spill_id, tip);
-        }
+            tip
+        };
 
         self.spilled_starts.insert(
             spill_id,
@@ -3407,6 +3476,7 @@ impl ServeBlockCache {
         );
         self.stats.starts_spilled += 1;
         self.persist_spill_index();
+        Some(final_spilled_tip)
     }
 
     fn try_restore_spilled_start(
@@ -4288,8 +4358,6 @@ impl ServeBlockCache {
         let Some(st) = self.starts.remove(&sid) else {
             return false;
         };
-        let evicted_approx_owner = st.approx.then_some(st.namespace);
-        let evicted_last_owner = (st.last_owner != 0).then_some(st.last_owner);
         self.unindex_retained_start_for_stitch(sid, st.namespace, &st.toks);
         if st.approx {
             if let Some(n) = self.approx_per_scope.get_mut(&st.scope) {
@@ -4300,9 +4368,11 @@ impl ServeBlockCache {
             }
         }
         self.retained_host_bytes = self.retained_host_bytes.saturating_sub(st.host_bytes());
-        if allow_spill && self.spill_store.is_some() && !st.approx {
-            self.spill_retained_start(pools, &st, restore);
-        }
+        let spilled_tip = if allow_spill && self.spill_store.is_some() && !st.approx {
+            self.spill_retained_start(pools, &st, restore)
+        } else {
+            None
+        };
         let _ = self.tree.release_start(sid);
         for (kind, _, e) in st.entries {
             self.dec_start_slot_ref(kind, e.slot());
@@ -4314,12 +4384,29 @@ impl ServeBlockCache {
             }
         }
         self.tree.prune_unreferenced(sid);
-        for owner in [evicted_approx_owner, evicted_last_owner].into_iter().flatten() {
-            if let Some(p) = self.owner_prior.get_mut(&owner) {
-                p.evicted = true;
-                if p.tip_id.is_none_or(|id| !self.tree.contains_node(id)) {
-                    p.tail_toks.clear();
+        if let Some(owners) = self.prior_checkpoint_owners.get(&sid).cloned() {
+            for owner in owners {
+                if let Some(p) = self.owner_prior.get_mut(&owner) {
+                    if let Some(stip) = spilled_tip {
+                        if p.tip_id == Some(sid) {
+                            p.spilled_tip_id = Some(stip);
+                        }
+                        if p.prompt_tip_id == Some(sid) {
+                            p.spilled_prompt_tip_id = Some(stip);
+                        }
+                    }
+                    if p.prompt_tip_id == Some(sid) || p.reply_tip_id == Some(sid) {
+                        p.evicted = true;
+                    }
+                    if p.tip_id.is_some_and(|id| !self.tree.contains_node(id))
+                        && p.spilled_tip_id.is_none_or(|stip| !self.spilled_tree.contains_node(stip))
+                    {
+                        p.tail_toks.clear();
+                    }
                 }
+            }
+            if !self.tree.contains_node(sid) {
+                self.prior_checkpoint_owners.remove(&sid);
             }
         }
         self.stats.start_points_evicted += 1;
@@ -5906,27 +5993,34 @@ impl ServeBlockCache {
             };
             if !self.owner_prior.contains_key(&state.owner) && self.owner_prior.len() >= MAX_OWNER_PRIOR_ENTRIES {
                 if let Some((&oldest_owner, _)) = self.owner_prior.iter().min_by_key(|(_, v)| v.seq) {
-                    self.owner_prior.remove(&oldest_owner);
+                    if let Some(evicted_prior) = self.owner_prior.remove(&oldest_owner) {
+                        self.unregister_prior_checkpoint_ids(oldest_owner, &evicted_prior);
+                    }
                 }
             }
             let seq = self.next_owner_prior_seq;
             self.next_owner_prior_seq = self.next_owner_prior_seq.saturating_add(1);
-            self.owner_prior.insert(
-                state.owner,
-                OwnerPriorTurn {
-                    seq,
-                    prompt_saved_pos,
-                    prompt_len: state.prompt_len,
-                    reply_saved_pos,
-                    total_len,
-                    prompt_tip_id,
-                    reply_tip_id,
-                    tip_id: live_tip,
-                    tail_toks,
-                    truncated_tail,
-                    evicted: state.prompt_saved_pos > prompt_saved_pos || state.reply_saved_pos > reply_saved_pos,
-                },
-            );
+            let new_prior = OwnerPriorTurn {
+                seq,
+                prompt_saved_pos,
+                prompt_len: state.prompt_len,
+                reply_saved_pos,
+                total_len,
+                prompt_tip_id,
+                reply_tip_id,
+                tip_id: live_tip,
+                spilled_tip_id: None,
+                spilled_prompt_tip_id: None,
+                tail_toks,
+                truncated_tail,
+                evicted: state.prompt_saved_pos > prompt_saved_pos || state.reply_saved_pos > reply_saved_pos,
+            };
+            if let Some(old_prior) = self.owner_prior.insert(state.owner, new_prior) {
+                self.unregister_prior_checkpoint_ids(state.owner, &old_prior);
+            }
+            if let Some(cur_prior) = self.owner_prior.get(&state.owner).cloned() {
+                self.register_prior_checkpoint_ids(state.owner, &cur_prior);
+            }
         }
         state.namespace = 0;
         state.prompt_len = 0;
@@ -5951,6 +6045,7 @@ impl ServeBlockCache {
         while self.evict_one_lru_start_with_cause(pools, false, None, EvictCause::Shutdown) {}
         self.latest_owner_turn.clear();
         self.owner_prior.clear();
+        self.prior_checkpoint_owners.clear();
     }
 }
 
