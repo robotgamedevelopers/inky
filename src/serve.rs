@@ -697,7 +697,8 @@ impl LaneS {
             } else {
                 None
             };
-            cache.release_lane_with_toks(&mut pools, &mut tbl, &mut self.blocks, committed_toks);
+            let cancelled = active.job.out.cancelled();
+            cache.release_lane_with_toks(&mut pools, &mut tbl, &mut self.blocks, committed_toks, cancelled);
         }
         eng.on(&self.lane).reset();
         metrics.lock().unwrap_or_else(|e| e.into_inner()).release(Instant::now());
@@ -16583,7 +16584,7 @@ mod tests {
                 cache.finish_decode_span(pools, &mut tbl, &mut st, pos);
                 cache.seal_decode_block(pools, &tbl, &mut st, &hist, pos, || vec![0x42; 32]);
             }
-            cache.release_lane_with_toks(pools, &mut tbl, &mut st, Some(&hist));
+            cache.release_lane_with_toks(pools, &mut tbl, &mut st, Some(&hist), false);
             hist
         };
 
@@ -16646,7 +16647,7 @@ mod tests {
         let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl0, &mut st0, ns, &p_early);
         cache.ensure_span_blocks(&mut pools, &mut tbl0, 0, 128).unwrap();
         cache.finish_prefill_span(&mut pools, &mut tbl0, &mut st0, &p_early, 0, 128, || vec![0x11; 16]);
-        cache.release_lane_with_toks(&mut pools, &mut tbl0, &mut st0, Some(&p_early));
+        cache.release_lane_with_toks(&mut pools, &mut tbl0, &mut st0, Some(&p_early), false);
 
         let p_turn1: Vec<u32> = (0..256u32).map(|i| 20_000 + i).collect();
         let mut tbl1 = crate::blocks::BlockTable::new(16).unwrap();
@@ -16655,7 +16656,7 @@ mod tests {
         assert_eq!(b1.start, 128);
         cache.ensure_span_blocks(&mut pools, &mut tbl1, 128, 128).unwrap();
         cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &p_turn1, 128, 128, || vec![0x22; 16]);
-        cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&p_turn1));
+        cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&p_turn1), false);
 
         // Subcase 2a: edit token 37 (< 64)
         let mut edited_37 = p_turn1.clone();
@@ -16714,7 +16715,7 @@ mod tests {
         cache.enter_approx_path(&pools, &tbl1, &mut st1, &turn1);
         cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 128).unwrap();
         cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &turn1, 0, 128, || vec![0x33; 16]);
-        cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&turn1));
+        cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&turn1), false);
 
         let other: Vec<u32> = (0..128u32).map(|i| 60_000 + i).collect();
         let mut tbl_other = crate::blocks::BlockTable::new(8).unwrap();
@@ -16771,7 +16772,7 @@ mod tests {
             let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &p1);
             cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 256).unwrap();
             cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &p1, 0, 256, || vec![0x55; 32]);
-            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&p1));
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&p1), false);
 
             assert_eq!(cache.evict_all_starts_for_test(&mut pools), 1);
             let snap_after_spill = cache.memory_snapshot(&pools);
@@ -16970,7 +16971,7 @@ mod tests {
             cache.finish_decode_span(&mut pools, &mut tbl1, &mut st1, pos);
             cache.seal_decode_block(&mut pools, &tbl1, &mut st1, &hist1, pos, || vec![0x23; 32]);
         }
-        cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&hist1));
+        cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&hist1), false);
 
         let mut edited_192: Vec<u32> = prompt1[..37].to_vec();
         edited_192.push(999_999);
@@ -17024,7 +17025,7 @@ mod tests {
                 cache.finish_decode_span(&mut pools, &mut tbl1, &mut st1, pos);
                 cache.seal_decode_block(&mut pools, &tbl1, &mut st1, &hist1, pos, || vec![0x33; 32]);
             }
-            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&hist1));
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&hist1), false);
 
             let unrelated_192: Vec<u32> = (0..192u32).map(|i| 150_000 + i).collect();
             let mut tbl_u = crate::blocks::BlockTable::new(16).unwrap();
@@ -17065,7 +17066,7 @@ mod tests {
             let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, ns, &p_sp1);
             cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 128).unwrap();
             cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &p_sp1, 0, 128, || vec![0x35; 32]);
-            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&p_sp1));
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&p_sp1), false);
             assert_eq!(cache.evict_all_starts_for_test(&mut pools), 1);
 
             let mut p_sp2 = p_sp1;
@@ -17122,7 +17123,7 @@ mod tests {
             }
             cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 128).unwrap();
             cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &turn1, 0, 128, || vec![0x41; 32]);
-            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&turn1));
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&turn1), false);
 
             let turn2: Vec<u32> = (0..40u32).map(|i| 170_000 + i).collect();
             let mut tbl2 = crate::blocks::BlockTable::new(8).unwrap();
@@ -17134,7 +17135,7 @@ mod tests {
             }
             cache.ensure_span_blocks(&mut pools, &mut tbl2, 0, 40).unwrap();
             cache.finish_prefill_span(&mut pools, &mut tbl2, &mut st2, &turn2, 0, 40, || vec![0x42; 32]);
-            cache.release_lane_with_toks(&mut pools, &mut tbl2, &mut st2, Some(&turn2));
+            cache.release_lane_with_toks(&mut pools, &mut tbl2, &mut st2, Some(&turn2), false);
 
             assert_eq!(cache.evict_all_starts_for_test(&mut pools), 1);
 
@@ -17187,7 +17188,7 @@ mod tests {
             }
             cache.ensure_span_blocks(&mut pools, &mut tbl1, 0, 128).unwrap();
             cache.finish_prefill_span(&mut pools, &mut tbl1, &mut st1, &turn1, 0, 128, || vec![0x51; 32]);
-            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&turn1));
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&turn1), false);
 
             let turn2: Vec<u32> = (0..128u32).map(|i| 190_000 + i).collect();
             let mut tbl2 = crate::blocks::BlockTable::new(8).unwrap();
@@ -17199,7 +17200,7 @@ mod tests {
             }
             cache.ensure_span_blocks(&mut pools, &mut tbl2, 0, 128).unwrap();
             cache.finish_prefill_span(&mut pools, &mut tbl2, &mut st2, &turn2, 0, 128, || vec![0x52; 32]);
-            cache.release_lane_with_toks(&mut pools, &mut tbl2, &mut st2, Some(&turn2));
+            cache.release_lane_with_toks(&mut pools, &mut tbl2, &mut st2, Some(&turn2), false);
             assert_eq!(cache.retained_start_count(), 2);
 
             let mut tbl_ev = crate::blocks::BlockTable::new(8).unwrap();

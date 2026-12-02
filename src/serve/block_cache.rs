@@ -523,6 +523,11 @@ pub struct LaneBlockState {
     pub(crate) bound_lane: Option<usize>,
     pub(crate) prompt_saved_pos: usize,
     pub(crate) prompt_saved_id: Option<SealedId>,
+    /// The start this lane bound (bind, restore or rebind). With `prompt_saved_id` it is held, and so leased,
+    /// while the lane is in flight, and its lease restarts at release ([`ServeBlockCache::release_lane`]).
+    pub(crate) bound_start_id: Option<SealedId>,
+    /// Starts this lane counts in [`ServeBlockCache`]'s `held_starts`; dropped at release and at the next bind.
+    pub(crate) lease_holds: Vec<SealedId>,
     pub(crate) reply_saved_pos: usize,
     pub(crate) reply_saved_id: Option<SealedId>,
     pub(crate) tail_toks: Vec<u32>,
@@ -1648,6 +1653,9 @@ pub struct ServeBlockCache {
     clock_origin: Instant,
     next_owner_turn: u64,
     latest_owner_turn: HashMap<u64, u64>,
+    /// In-flight lanes holding each start (`LaneBlockState::lease_holds`); a held latest-turn PROMPT start is
+    /// leased past `last_used_ms + card_lease`. Empty while `card_lease` is zero.
+    held_starts: HashMap<SealedId, u32>,
     #[cfg(any(test, standalone_blocks))]
     test_clock_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
     spill_write_timeout: Duration,
@@ -1711,6 +1719,7 @@ impl ServeBlockCache {
             clock_origin: Instant::now(),
             next_owner_turn: 0,
             latest_owner_turn: HashMap::new(),
+            held_starts: HashMap::new(),
             #[cfg(any(test, standalone_blocks))]
             test_clock_ms: None,
             spill_write_timeout: DEFAULT_SPILL_WRITE_TIMEOUT,
@@ -1830,13 +1839,57 @@ impl ServeBlockCache {
         }
     }
 
-    fn is_start_leased_at(&self, st: &RetainedStart, now_ms: u64, lease_ms: u64) -> bool {
+    fn is_start_leased_at(&self, sid: SealedId, st: &RetainedStart, now_ms: u64, lease_ms: u64) -> bool {
         lease_ms > 0
             && (st.reasons & PROMPT) != 0
             && st.last_owner != 0
             && st.owner_turn != 0
             && self.latest_owner_turn.get(&st.last_owner) == Some(&st.owner_turn)
-            && now_ms < st.last_used_ms.saturating_add(lease_ms)
+            && (now_ms < st.last_used_ms.saturating_add(lease_ms) || self.held_starts.contains_key(&sid))
+    }
+
+    /// Count `sid` as held by this in-flight lane (once per lane), so it stays leased until release.
+    fn hold_start(&mut self, state: &mut LaneBlockState, sid: SealedId) {
+        if self.card_lease.is_zero() || state.owner == 0 || state.lease_holds.contains(&sid) {
+            return;
+        }
+        state.lease_holds.push(sid);
+        *self.held_starts.entry(sid).or_insert(0) += 1;
+    }
+
+    /// Drop every hold this lane counts (release, or the next bind of a reused state).
+    fn drop_lease_holds(&mut self, state: &mut LaneBlockState) {
+        for sid in state.lease_holds.drain(..) {
+            if let Some(n) = self.held_starts.get_mut(&sid) {
+                *n -= 1;
+                if *n == 0 {
+                    self.held_starts.remove(&sid);
+                }
+            }
+        }
+    }
+
+    /// At release: restart the lease of the starts this turn used (`[reply, prompt, bound]`), so the window
+    /// counts from the end of the turn, or, for a cancelled card, drop its lease at once. Refreshes only a
+    /// start that is still its owner's latest saved turn (never `save_owner_turn`: a short turn saves none).
+    fn settle_lease_at_release(&mut self, state: &mut LaneBlockState, cancelled: bool) {
+        self.drop_lease_holds(state);
+        if self.card_lease.is_zero() || state.owner == 0 {
+            return;
+        }
+        if cancelled {
+            self.latest_owner_turn.remove(&state.owner);
+            return;
+        }
+        let now_ms = self.now_ms();
+        let latest = self.latest_owner_turn.get(&state.owner).copied();
+        for sid in [state.reply_saved_id, state.prompt_saved_id, state.bound_start_id].into_iter().flatten() {
+            if let Some(st) = self.starts.get_mut(&sid) {
+                if st.last_owner == state.owner && st.owner_turn != 0 && latest == Some(st.owner_turn) {
+                    st.last_used_ms = now_ms;
+                }
+            }
+        }
     }
 
     /// INVARIANT (NoFalseExhaustion / LeasedProtectedWhenUnleasedSuffices / EveryOnlyNeverLeased /
@@ -1852,7 +1905,7 @@ impl ServeBlockCache {
         let now_ms = self.now_ms();
         self.starts
             .iter()
-            .filter(|(_, st)| self.is_start_leased_at(st, now_ms, lease_ms))
+            .filter(|(&sid, st)| self.is_start_leased_at(sid, st, now_ms, lease_ms))
             .map(|(&sid, _)| sid)
             .collect()
     }
@@ -1869,6 +1922,10 @@ impl ServeBlockCache {
         }
         if self.card_lease.is_zero() || state.owner == 0 {
             return;
+        }
+        if self.starts.contains_key(&sid) {
+            state.bound_start_id = Some(sid);
+            self.hold_start(state, sid);
         }
         let refresh = self.starts.get(&sid).is_some_and(|st| {
             st.last_owner == state.owner
@@ -3079,6 +3136,8 @@ impl ServeBlockCache {
         state.save_owner_turn = 0;
         state.prompt_saved_pos = 0;
         state.prompt_saved_id = None;
+        state.bound_start_id = None;
+        self.drop_lease_holds(state);
         state.reply_saved_pos = 0;
         state.reply_saved_id = None;
         state.tail_toks.clear();
@@ -3733,6 +3792,8 @@ impl ServeBlockCache {
         state.save_owner_turn = 0;
         state.prompt_saved_pos = 0;
         state.prompt_saved_id = None;
+        state.bound_start_id = None;
+        self.drop_lease_holds(state);
         state.reply_saved_pos = 0;
         state.reply_saved_id = None;
         state.tail_toks.clear();
@@ -4777,7 +4838,9 @@ impl ServeBlockCache {
                     && self
                         .starts
                         .get(&tip)
-                        .is_some_and(|st| st.last_owner == state.owner || !self.is_start_leased_at(st, now_ms, lease_ms));
+                        .is_some_and(|st| {
+                            st.last_owner == state.owner || !self.is_start_leased_at(tip, st, now_ms, lease_ms)
+                        });
                 // Approximate starts are never spilled or stitch donors, so they never need their tokens.
                 let keep_toks = (self.spill_store.is_some() || self.kv_stitch) && !state.approx_path;
                 let mut check_host_budget = false;
@@ -4847,6 +4910,7 @@ impl ServeBlockCache {
                 if (reasons & PROMPT) != 0 && end >= state.prompt_saved_pos && self.starts.contains_key(&tip) {
                     state.prompt_saved_pos = end;
                     state.prompt_saved_id = Some(tip);
+                    self.hold_start(state, tip);
                 }
                 if check_host_budget {
                     self.enforce_retained_host_budget(pools, Some(tip));
@@ -5929,7 +5993,7 @@ impl ServeBlockCache {
     /// Release a lane's block-table references and unpin its `EntryTree` path so private/unsealed
     /// blocks immediately return to `refs == 0` while retained start points stay live.
     pub fn release_lane(&mut self, pools: &mut BlockPools, tbl: &mut BlockTable, state: &mut LaneBlockState) {
-        self.release_lane_with_toks(pools, tbl, state, None);
+        self.release_lane_with_toks(pools, tbl, state, None, false);
     }
 
     pub fn release_lane_with_toks(
@@ -5938,12 +6002,14 @@ impl ServeBlockCache {
         tbl: &mut BlockTable,
         state: &mut LaneBlockState,
         committed_toks: Option<&[u32]>,
+        cancelled: bool,
     ) {
         if let Some(lane_idx) = state.bound_lane.take() {
             self.cancel_ikv_stage(pools, lane_idx);
         }
         self.retain_turn_end_start(pools, tbl, state);
         state.turn_ckpt = None;
+        self.settle_lease_at_release(state, cancelled);
         tbl.clear_entries(pools).expect("clear lane block table");
         let sealed_snapshot = std::mem::take(&mut state.sealed);
         let tip = sealed_snapshot.last().copied();
@@ -6031,6 +6097,7 @@ impl ServeBlockCache {
         state.save_owner_turn = 0;
         state.prompt_saved_pos = 0;
         state.prompt_saved_id = None;
+        state.bound_start_id = None;
         state.reply_saved_pos = 0;
         state.reply_saved_id = None;
         state.tail_toks.clear();
@@ -10280,6 +10347,315 @@ mod tests {
             assert_zero_pool_leaks(&pools);
         }
 
+    }
+
+    // Card lease measured from the end of a turn, held while the card is in flight (INK_CARD_LEASE_SECS).
+    // Every test drives time through the test clock; none reads real time.
+
+    const LEASE_NS: u64 = 5;
+    const LEASE_CS_BYTES: usize = 4096;
+
+    /// Bind `toks` for `owner` and prefill `[p0, p0 + t)`; returns the bound position (0 on a miss).
+    fn lease_prefill(
+        cache: &mut ServeBlockCache,
+        pools: &mut BlockPools,
+        tbl: &mut BlockTable,
+        st: &mut LaneBlockState,
+        toks: &[u32],
+        t: usize,
+        tag: u8,
+    ) -> usize {
+        let at = cache.match_and_bind(pools, tbl, st, toks).map(|(at, _)| at).unwrap_or(0);
+        cache.ensure_span_blocks(pools, tbl, at, t).unwrap();
+        cache.finish_prefill_span(pools, tbl, st, toks, at, t, || vec![tag; LEASE_CS_BYTES]);
+        at
+    }
+
+    /// Decode `[from, to)` one token at a time, advancing the test clock `ms_per_token` per token.
+    fn lease_decode(
+        cache: &mut ServeBlockCache,
+        pools: &mut BlockPools,
+        tbl: &mut BlockTable,
+        st: &mut LaneBlockState,
+        from: usize,
+        to: usize,
+        ms_per_token: u64,
+    ) {
+        for pos in from..to {
+            cache.ensure_span_blocks(pools, tbl, pos, 1).unwrap();
+            cache.finish_decode_span(pools, tbl, st, pos);
+            cache.advance_test_clock_ms(ms_per_token);
+        }
+    }
+
+    /// Save one anonymous (owner 0, never leased) start of `len` tokens and release its lane.
+    fn lease_save_anon(
+        cache: &mut ServeBlockCache,
+        pools: &mut BlockPools,
+        base: u32,
+        len: usize,
+        tag: u8,
+    ) -> Vec<u32> {
+        let toks: Vec<u32> = (0..len as u32).map(|i| base + i).collect();
+        let mut tbl = BlockTable::new(8).unwrap();
+        let mut st = LaneBlockState { namespace: LEASE_NS, owner: 0, ..Default::default() };
+        let _ = lease_prefill(cache, pools, &mut tbl, &mut st, &toks, len, tag);
+        cache.release_lane(pools, &mut tbl, &mut st);
+        toks
+    }
+
+    fn lease_resident(cache: &ServeBlockCache, pools: &BlockPools, toks: &[u32]) -> usize {
+        let mut probe = toks.to_vec();
+        probe.push(7);
+        cache.peek_match_len_in_namespace(pools, LEASE_NS, &probe)
+    }
+
+    /// Host-budget pressure that keeps exactly one of the resident 64-token starts.
+    fn lease_squeeze_to_one(cache: &mut ServeBlockCache, pools: &mut BlockPools) {
+        cache.set_max_retained_host_bytes(LEASE_CS_BYTES as u64 + 1_000);
+        cache.enforce_retained_host_budget(pools, None);
+        assert_eq!(cache.retained_start_count(), 1);
+        cache.set_max_retained_host_bytes(DEFAULT_MAX_RETAINED_HOST_BYTES);
+    }
+
+    #[test]
+    fn card_lease_counts_from_release_so_a_card_back_after_a_long_decode_hits_its_prompt_start() {
+        // Regression (a): prefill ends at t = 1 s, the reply decodes 40 tokens over 40 s (longer than the
+        // 30 s lease) and seals no new 64-token block, the lane releases at t = 41 s and the card is back
+        // 4 s later. Pool pressure in between must take the unleased anonymous start, not the card's.
+        let mut pools = BlockPools::with_capacities(3, 3, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_card_lease(Duration::from_secs(30));
+        cache.set_test_clock_ms(1_000);
+        let owner_a = approx_twin("lease-salt", LEASE_NS, Some("card-a"));
+
+        let pa: Vec<u32> = (0..64u32).map(|i| 10_000 + i).collect();
+        let mut tbl_a = BlockTable::new(8).unwrap();
+        let mut sta = LaneBlockState { namespace: LEASE_NS, owner: owner_a, ..Default::default() };
+        lease_prefill(&mut cache, &mut pools, &mut tbl_a, &mut sta, &pa, 64, 0xA1);
+        assert_eq!(cache.retained_start_count(), 1, "PROMPT start @64 saved at t = 1 s");
+        lease_decode(&mut cache, &mut pools, &mut tbl_a, &mut sta, 64, 104, 1_000);
+        cache.release_lane(&mut pools, &mut tbl_a, &mut sta); // t = 41 s
+
+        cache.advance_test_clock_ms(2_000); // t = 43 s
+        let anon1 = lease_save_anon(&mut cache, &mut pools, 20_000, 128, 0xB1);
+        // The pool is now full (A: 1 + 1, anon1: 2 + 2); a second 128-token request must evict.
+        let _ = lease_save_anon(&mut cache, &mut pools, 30_000, 128, 0xB2);
+        assert_eq!(lease_resident(&cache, &pools, &anon1), 0, "unleased anon1 is evicted first");
+
+        cache.advance_test_clock_ms(2_000); // t = 45 s, 4 s after release
+        let mut turn2 = pa.clone();
+        turn2.extend((0..30u32).map(|i| 11_000 + i));
+        let mut tbl2 = BlockTable::new(8).unwrap();
+        let mut st2 = LaneBlockState { namespace: LEASE_NS, owner: owner_a, ..Default::default() };
+        let bound = cache.match_and_bind(&mut pools, &mut tbl2, &mut st2, &turn2);
+        assert_eq!(
+            bound.map(|(at, cs)| (at, cs == vec![0xA1; LEASE_CS_BYTES])),
+            Some((64, true)),
+            "the card's PROMPT start must survive: its lease counts from release, not from prefill"
+        );
+        cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn card_lease_holds_an_in_flight_lanes_prompt_start_past_the_lease_window() {
+        // Regression (b): the lane is still decoding 40 s after its prefill; under host-budget pressure the
+        // newer anonymous start goes, never the in-flight card's PROMPT start.
+        let mut pools = BlockPools::with_capacities(8, 8, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_card_lease(Duration::from_secs(30));
+        cache.set_test_clock_ms(1_000);
+        let owner_a = approx_twin("lease-salt", LEASE_NS, Some("card-a"));
+
+        let pa: Vec<u32> = (0..64u32).map(|i| 10_000 + i).collect();
+        let mut tbl_a = BlockTable::new(8).unwrap();
+        let mut sta = LaneBlockState { namespace: LEASE_NS, owner: owner_a, ..Default::default() };
+        lease_prefill(&mut cache, &mut pools, &mut tbl_a, &mut sta, &pa, 64, 0xA1);
+        lease_decode(&mut cache, &mut pools, &mut tbl_a, &mut sta, 64, 104, 1_000); // t = 41 s, still bound
+
+        let anon1 = lease_save_anon(&mut cache, &mut pools, 20_000, 64, 0xB1);
+        lease_squeeze_to_one(&mut cache, &mut pools);
+        assert_eq!(lease_resident(&cache, &pools, &anon1), 0, "the unleased anonymous start is evicted");
+        assert_eq!(lease_resident(&cache, &pools, &pa), 64, "the in-flight card's PROMPT start is held");
+
+        cache.release_lane(&mut pools, &mut tbl_a, &mut sta);
+        assert!(cache.held_starts.is_empty() && sta.lease_holds.is_empty(), "release drops every hold");
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn card_lease_holds_a_bound_start_while_prefill_has_not_reached_the_next_block() {
+        // Turn 2 binds turn 1's start @64 with a 70-token delta (prompt checkpoint 128 != 64, so the lane
+        // records no prompt_saved_id) and stalls 40 s before prefill crosses 128. The bound start stays held.
+        let mut pools = BlockPools::with_capacities(8, 8, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_card_lease(Duration::from_secs(30));
+        cache.set_test_clock_ms(1_000);
+        let owner_a = approx_twin("lease-salt", LEASE_NS, Some("card-a"));
+
+        let pa: Vec<u32> = (0..64u32).map(|i| 10_000 + i).collect();
+        let mut tbl = BlockTable::new(8).unwrap();
+        let mut st1 = LaneBlockState { namespace: LEASE_NS, owner: owner_a, ..Default::default() };
+        lease_prefill(&mut cache, &mut pools, &mut tbl, &mut st1, &pa, 64, 0xA1);
+        cache.release_lane(&mut pools, &mut tbl, &mut st1);
+
+        cache.advance_test_clock_ms(1_000); // t = 2 s
+        let mut turn2 = pa.clone();
+        turn2.extend((0..70u32).map(|i| 11_000 + i));
+        let mut st2 = LaneBlockState { namespace: LEASE_NS, owner: owner_a, ..Default::default() };
+        let at = lease_prefill(&mut cache, &mut pools, &mut tbl, &mut st2, &turn2, 36, 0xA2);
+        assert_eq!(at, 64);
+        assert_eq!(st2.prompt_saved_id, None, "no prompt checkpoint at the bound position");
+        cache.advance_test_clock_ms(40_000); // t = 42 s, prefill of [100, 134) not yet run
+
+        let anon1 = lease_save_anon(&mut cache, &mut pools, 20_000, 64, 0xB1);
+        lease_squeeze_to_one(&mut cache, &mut pools);
+        assert_eq!(lease_resident(&cache, &pools, &anon1), 0);
+        assert_eq!(lease_resident(&cache, &pools, &pa), 64, "the bound start is held while its lane is in flight");
+
+        cache.release_lane(&mut pools, &mut tbl, &mut st2);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn card_lease_short_turn_that_saves_nothing_refreshes_its_bound_start_at_release() {
+        // Turn 2 adds 20 prompt tokens and a 40-token reply: it seals nothing, so it never allocates a save
+        // turn. It decodes for 40 s; at release the bound start's lease must restart, so the card's turn 3,
+        // 4 s later and after pressure, still binds it.
+        let mut pools = BlockPools::with_capacities(8, 8, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_card_lease(Duration::from_secs(30));
+        cache.set_test_clock_ms(1_000);
+        let owner_a = approx_twin("lease-salt", LEASE_NS, Some("card-a"));
+
+        let pa: Vec<u32> = (0..64u32).map(|i| 10_000 + i).collect();
+        let mut tbl = BlockTable::new(8).unwrap();
+        let mut st1 = LaneBlockState { namespace: LEASE_NS, owner: owner_a, ..Default::default() };
+        lease_prefill(&mut cache, &mut pools, &mut tbl, &mut st1, &pa, 64, 0xA1);
+        cache.release_lane(&mut pools, &mut tbl, &mut st1);
+
+        cache.advance_test_clock_ms(1_000); // t = 2 s
+        let mut turn2 = pa.clone();
+        turn2.extend((0..20u32).map(|i| 11_000 + i));
+        let mut st2 = LaneBlockState { namespace: LEASE_NS, owner: owner_a, ..Default::default() };
+        assert_eq!(lease_prefill(&mut cache, &mut pools, &mut tbl, &mut st2, &turn2, 20, 0xA2), 64);
+        lease_decode(&mut cache, &mut pools, &mut tbl, &mut st2, 84, 124, 1_000);
+        assert_eq!(st2.save_owner_turn, 0, "the short turn saved nothing");
+        cache.release_lane(&mut pools, &mut tbl, &mut st2); // t = 42 s
+
+        cache.advance_test_clock_ms(2_000); // t = 44 s
+        let anon1 = lease_save_anon(&mut cache, &mut pools, 20_000, 64, 0xB1);
+        lease_squeeze_to_one(&mut cache, &mut pools);
+        assert_eq!(lease_resident(&cache, &pools, &anon1), 0);
+
+        cache.advance_test_clock_ms(2_000); // t = 46 s
+        let mut turn3 = turn2.clone();
+        turn3.extend((0..10u32).map(|i| 12_000 + i));
+        let mut st3 = LaneBlockState { namespace: LEASE_NS, owner: owner_a, ..Default::default() };
+        let bound = cache.match_and_bind(&mut pools, &mut tbl, &mut st3, &turn3).map(|(at, _)| at);
+        assert_eq!(bound, Some(64), "turn 3 binds the start turn 2 used");
+        cache.release_lane(&mut pools, &mut tbl, &mut st3);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn card_lease_admission_progresses_when_every_start_is_leased() {
+        // Regression (c): one start is held by an in-flight lane, the other was released 0 s ago (leased);
+        // a 128-token admission needs 2 + 2 slots with only 1 + 1 free. Leases are a tier, not a filter, so
+        // the released card's start yields and admission proceeds; the in-flight lane's start stays.
+        let mut pools = BlockPools::with_capacities(3, 3, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_card_lease(Duration::from_secs(30));
+        cache.set_test_clock_ms(1_000);
+        let owner_a = approx_twin("lease-salt", LEASE_NS, Some("card-a"));
+        let owner_b = approx_twin("lease-salt", LEASE_NS, Some("card-b"));
+
+        let pa: Vec<u32> = (0..64u32).map(|i| 10_000 + i).collect();
+        let mut tbl_a = BlockTable::new(8).unwrap();
+        let mut sta = LaneBlockState { namespace: LEASE_NS, owner: owner_a, ..Default::default() };
+        lease_prefill(&mut cache, &mut pools, &mut tbl_a, &mut sta, &pa, 64, 0xA1);
+        cache.advance_test_clock_ms(40_000); // t = 41 s, A still bound
+
+        let pb: Vec<u32> = (0..64u32).map(|i| 40_000 + i).collect();
+        let mut tbl_b = BlockTable::new(8).unwrap();
+        let mut stb = LaneBlockState { namespace: LEASE_NS, owner: owner_b, ..Default::default() };
+        lease_prefill(&mut cache, &mut pools, &mut tbl_b, &mut stb, &pb, 64, 0xB1);
+        cache.release_lane(&mut pools, &mut tbl_b, &mut stb);
+        assert_eq!(cache.leased_starts().len(), cache.retained_start_count(), "every resident start is leased");
+
+        let mut tbl_c = BlockTable::new(8).unwrap();
+        assert!(cache.can_satisfy_span(&pools, &tbl_c, 0, 128), "leased starts stay reclaimable");
+        cache.ensure_span_blocks(&mut pools, &mut tbl_c, 0, 128).expect("a lease never blocks admission");
+        tbl_c.clear_entries(&mut pools).unwrap();
+        assert_eq!(lease_resident(&cache, &pools, &pb), 0, "the released card's leased start yields");
+        assert_eq!(lease_resident(&cache, &pools, &pa), 64, "the in-flight card's start stays");
+
+        cache.release_lane(&mut pools, &mut tbl_a, &mut sta);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn card_lease_ends_one_lease_window_after_release() {
+        // Regression (d): released at t = 41 s, the start is leased until t = 71 s and evictable from then on.
+        let mut pools = BlockPools::with_capacities(8, 8, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_card_lease(Duration::from_secs(30));
+        cache.set_test_clock_ms(1_000);
+        let owner_a = approx_twin("lease-salt", LEASE_NS, Some("card-a"));
+
+        let pa: Vec<u32> = (0..64u32).map(|i| 10_000 + i).collect();
+        let mut tbl_a = BlockTable::new(8).unwrap();
+        let mut sta = LaneBlockState { namespace: LEASE_NS, owner: owner_a, ..Default::default() };
+        lease_prefill(&mut cache, &mut pools, &mut tbl_a, &mut sta, &pa, 64, 0xA1);
+        lease_decode(&mut cache, &mut pools, &mut tbl_a, &mut sta, 64, 104, 1_000);
+        cache.release_lane(&mut pools, &mut tbl_a, &mut sta); // t = 41 s
+
+        cache.advance_test_clock_ms(29_999); // t = 70.999 s: still leased
+        let anon1 = lease_save_anon(&mut cache, &mut pools, 20_000, 64, 0xB1);
+        lease_squeeze_to_one(&mut cache, &mut pools);
+        assert_eq!(lease_resident(&cache, &pools, &anon1), 0);
+        assert_eq!(lease_resident(&cache, &pools, &pa), 64, "leased until release + lease window");
+
+        let anon2 = lease_save_anon(&mut cache, &mut pools, 30_000, 64, 0xB2);
+        cache.advance_test_clock_ms(1); // t = 71 s: lease over
+        lease_squeeze_to_one(&mut cache, &mut pools);
+        assert_eq!(lease_resident(&cache, &pools, &pa), 0, "an expired lease no longer protects the start");
+        assert_eq!(lease_resident(&cache, &pools, &anon2), 64);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn card_lease_cancelled_release_drops_the_cards_lease() {
+        // A cancelled card (client gone, 499) neither keeps nor refreshes a lease: its start falls to the
+        // unleased tier at once, so dead cards do not hold memory against the cards that admit next.
+        let mut pools = BlockPools::with_capacities(8, 8, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_card_lease(Duration::from_secs(30));
+        cache.set_test_clock_ms(1_000);
+        let owner_a = approx_twin("lease-salt", LEASE_NS, Some("card-a"));
+
+        let pa: Vec<u32> = (0..64u32).map(|i| 10_000 + i).collect();
+        let mut tbl_a = BlockTable::new(8).unwrap();
+        let mut sta = LaneBlockState { namespace: LEASE_NS, owner: owner_a, ..Default::default() };
+        lease_prefill(&mut cache, &mut pools, &mut tbl_a, &mut sta, &pa, 64, 0xA1);
+        cache.advance_test_clock_ms(1_000);
+        cache.release_lane_with_toks(&mut pools, &mut tbl_a, &mut sta, None, true); // cancelled at t = 2 s
+        assert!(cache.leased_starts().is_empty(), "a cancelled card keeps no lease");
+
+        cache.advance_test_clock_ms(1_000); // t = 3 s, well inside what would have been the lease
+        let anon1 = lease_save_anon(&mut cache, &mut pools, 20_000, 64, 0xB1);
+        lease_squeeze_to_one(&mut cache, &mut pools);
+        assert_eq!(lease_resident(&cache, &pools, &pa), 0, "the cancelled card's start is evicted by plain LRU");
+        assert_eq!(lease_resident(&cache, &pools, &anon1), 64);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
     }
 }
 

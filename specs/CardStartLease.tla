@@ -16,6 +16,15 @@
 \*   Tier-0 unleased immediately (`PriorTurnImmediatelyUnleased`).
 \* - Eviction orders candidates by `(IsLeased(s), s.tick)` (`LeasedProtectedWhenUnleasedSuffices`)
 \*   while `reclaimable_slots` counts both Tier-0 and Tier-1 starts (`NoFalseExhaustion`).
+\* - In flight (`held_starts`, `LaneBlockState::lease_holds`): the start an owner's lane saved or bound
+\*   (`inflight[o]`) stays leased past its window while it is the owner's latest turn
+\*   (`HeldLatestStartLeased`); it still yields under pressure like any leased start.
+\* - Release (`settle_lease_at_release`): the held start's `last_used_ms` restarts at release, so the
+\*   lease runs one window from the end of the turn (`ReleasedStartLeasedForWindow`), and no longer
+\*   (`ExpiredOrAnonNeverLeased`). A cancelled release drops the owner's `latest_owner_turn`, so all
+\*   its starts fall to Tier-0 at once (`CancelledCardNeverLeased`).
+\*   The model treats one in-flight lane per owner and one held start per lane (the bound start or,
+\*   once saved, the prompt start); the Rust lane can hold both, which only adds leased starts.
 \*
 \* Reversed witnesses (`Bug`):
 \* - `"hard_pin"` (`CardStartLeaseHardPin.cfg`) -> violates `NoFalseExhaustion`
@@ -23,6 +32,9 @@
 \* - `"keep_old_turns"` (`CardStartLeaseKeepOldTurns.cfg`) -> violates `PriorTurnImmediatelyUnleased`
 \* - `"admit_strips"` (`CardStartLeaseAdmitStrips.cfg`) -> violates `NoSavePreservesPriorTurnLease`
 \* - `"lease_every"` (`CardStartLeaseLeaseEvery.cfg`) -> violates `EveryOnlyNeverLeased`
+\* - `"no_hold"` (`CardStartLeaseNoHold.cfg`) -> violates `HeldLatestStartLeased`
+\* - `"no_refresh"` (`CardStartLeaseNoRefresh.cfg`) -> violates `ReleasedStartLeasedForWindow`
+\* - `"cancel_keeps"` (`CardStartLeaseCancelKeeps.cfg`) -> violates `CancelledCardNeverLeased`
 
 EXTENDS Integers, FiniteSets
 
@@ -33,7 +45,8 @@ ASSUME /\ Owners \subseteq Nat /\ 0 \in Owners /\ Owners \ {0} # {}
        /\ LeaseTicks \in Nat \ {0}
        /\ MaxSteps \in Nat \ {0}
        /\ MaxClock \in Nat \ {0}
-       /\ Bug \in {"none", "hard_pin", "ignore_lease", "keep_old_turns", "admit_strips", "lease_every"}
+       /\ Bug \in {"none", "hard_pin", "ignore_lease", "keep_old_turns", "admit_strips", "lease_every",
+                  "no_hold", "no_refresh", "cancel_keeps"}
 
 Phases == {"anon", "every", "prompt", "turn_end"}
 LeasePhases == IF Bug = "lease_every" THEN {"every", "prompt", "turn_end"} ELSE {"prompt", "turn_end"}
@@ -55,9 +68,15 @@ VARIABLES
     lastSavedTurn,
     openTurn,
     brokeTierOrder,
-    falseExhausted
+    falseExhausted,
+    inflight,       \* id of the start each owner's in-flight lane holds (0: no lane in flight)
+    relId,          \* ghost: the start the owner's last uncancelled release held
+    relAt,          \* ghost: the clock at that release
+    cancelled       \* ghost: the owner's last release was a cancel and it has not been back since
 
-vars == <<starts, clock, nextTick, nextTurn, latestTurn, lastSavedTurn, openTurn, brokeTierOrder, falseExhausted>>
+vars == <<starts, clock, nextTick, nextTurn, latestTurn, lastSavedTurn, openTurn, brokeTierOrder, falseExhausted,
+          inflight, relId, relAt, cancelled>>
+holdVars == <<inflight, relId, relAt, cancelled>>
 
 TypeOK ==
     /\ starts \subseteq StartRecords
@@ -70,6 +89,10 @@ TypeOK ==
     /\ openTurn \in [Owners -> 0..(2 * MaxSteps)]
     /\ brokeTierOrder \in BOOLEAN
     /\ falseExhausted \in BOOLEAN
+    /\ inflight \in [Owners -> 0..MaxSteps]
+    /\ relId \in [Owners -> 0..MaxSteps]
+    /\ relAt \in [Owners -> 0..MaxClock]
+    /\ cancelled \in [Owners -> BOOLEAN]
 
 Init ==
     /\ starts = {}
@@ -81,6 +104,12 @@ Init ==
     /\ openTurn = [o \in Owners |-> 0]
     /\ brokeTierOrder = FALSE
     /\ falseExhausted = FALSE
+    /\ inflight = [o \in Owners |-> 0]
+    /\ relId = [o \in Owners |-> 0]
+    /\ relAt = [o \in Owners |-> 0]
+    /\ cancelled = [o \in Owners |-> FALSE]
+
+Held(st) == st.owner # 0 /\ st.id = inflight[st.owner] /\ Bug # "no_hold"
 
 IsLeasedAt(st, lt, now) ==
     /\ st.phase \in LeasePhases
@@ -88,7 +117,7 @@ IsLeasedAt(st, lt, now) ==
     /\ st.turn # 0
     /\ \/ st.turn = lt[st.owner]
        \/ Bug = "keep_old_turns"
-    /\ now < st.used_at + LeaseTicks
+    /\ now < st.used_at + LeaseTicks \/ Held(st)
 
 IsLeased(st) == IsLeasedAt(st, latestTurn, clock)
 
@@ -301,20 +330,57 @@ DemandScratchSlot ==
                /\ starts' = starts \ {v}
                /\ UNCHANGED <<clock, nextTick, nextTurn, latestTurn, lastSavedTurn, openTurn, falseExhausted>>
 
+\* The owner's lane leaves (`release_lane_with_toks`). Uncancelled: the start it held restarts its lease at
+\* release if it is still the owner's latest turn. Cancelled: the owner's lease is dropped at once.
+ReleaseCard(o, isCancel) ==
+    /\ o \in Owners \ {0}
+    /\ inflight[o] # 0
+    /\ inflight' = [inflight EXCEPT ![o] = 0]
+    /\ IF isCancel THEN
+           /\ latestTurn' = IF Bug = "cancel_keeps" THEN latestTurn ELSE [latestTurn EXCEPT ![o] = 0]
+           /\ lastSavedTurn' = IF Bug = "cancel_keeps" THEN lastSavedTurn ELSE [lastSavedTurn EXCEPT ![o] = 0]
+           /\ openTurn' = [openTurn EXCEPT ![o] = 0]
+           /\ cancelled' = [cancelled EXCEPT ![o] = TRUE]
+           /\ relId' = [relId EXCEPT ![o] = 0]
+           /\ UNCHANGED <<starts, clock, nextTick, nextTurn, brokeTierOrder, falseExhausted, relAt>>
+       ELSE
+           /\ starts' = { IF /\ s.id = inflight[o] /\ s.owner = o /\ s.turn # 0
+                             /\ s.turn = latestTurn[o] /\ Bug # "no_refresh"
+                          THEN [s EXCEPT !.used_at = clock]
+                          ELSE s : s \in starts }
+           /\ relId' = [relId EXCEPT ![o] = inflight[o]]
+           /\ relAt' = [relAt EXCEPT ![o] = clock]
+           /\ UNCHANGED <<clock, nextTick, nextTurn, latestTurn, lastSavedTurn, openTurn, brokeTierOrder,
+                          falseExhausted, cancelled>>
+
+\* Saving or binding puts the owner's lane in flight, holding that start.
+SaveCardPromptStartHeld(o) ==
+    /\ SaveCardPromptStart(o)
+    /\ inflight' = [inflight EXCEPT ![o] = nextTick]
+    /\ cancelled' = [cancelled EXCEPT ![o] = FALSE]
+    /\ UNCHANGED <<relId, relAt>>
+
+BindStartHeld(o, s) ==
+    /\ BindStart(o, s)
+    /\ inflight' = IF o = 0 THEN inflight ELSE [inflight EXCEPT ![o] = s.id]
+    /\ cancelled' = IF o = 0 THEN cancelled ELSE [cancelled EXCEPT ![o] = FALSE]
+    /\ UNCHANGED <<relId, relAt>>
+
 AdvanceClock ==
     /\ clock < MaxClock
     /\ clock' = clock + 1
     /\ UNCHANGED <<starts, nextTick, nextTurn, latestTurn, lastSavedTurn, openTurn, brokeTierOrder, falseExhausted>>
 
 Next ==
-    \/ SaveAnonStart
-    \/ \E o \in Owners : SaveEveryOnly(o)
-    \/ \E o \in Owners \ {0} : AdmitNoSave(o)
-    \/ \E o \in Owners \ {0} : SaveCardPromptStart(o)
-    \/ \E o \in Owners \ {0} : SaveCardTurnEndStart(o)
-    \/ \E o \in Owners, s \in starts : BindStart(o, s)
-    \/ DemandScratchSlot
-    \/ AdvanceClock
+    \/ SaveAnonStart /\ UNCHANGED holdVars
+    \/ \E o \in Owners : SaveEveryOnly(o) /\ UNCHANGED holdVars
+    \/ \E o \in Owners \ {0} : AdmitNoSave(o) /\ UNCHANGED holdVars
+    \/ \E o \in Owners \ {0} : SaveCardPromptStartHeld(o)
+    \/ \E o \in Owners \ {0} : SaveCardTurnEndStart(o) /\ UNCHANGED holdVars
+    \/ \E o \in Owners, s \in starts : BindStartHeld(o, s)
+    \/ \E o \in Owners \ {0}, c \in BOOLEAN : ReleaseCard(o, c)
+    \/ DemandScratchSlot /\ UNCHANGED holdVars
+    \/ AdvanceClock /\ UNCHANGED holdVars
 
 Spec == Init /\ [][Next]_vars
 
@@ -346,5 +412,27 @@ LatestTurnStartsCoLeased ==
 
 ExpiredOrAnonNeverLeased ==
     \A s \in starts :
-        (s.owner = 0 \/ clock >= s.used_at + LeaseTicks) => ~IsLeased(s)
+        (s.owner = 0 \/ (clock >= s.used_at + LeaseTicks /\ s.id # inflight[s.owner])) => ~IsLeased(s)
+
+HeldLatestStartLeased ==
+    \A s \in starts :
+        (/\ s.owner # 0
+         /\ s.phase \in {"prompt", "turn_end"}
+         /\ s.id = inflight[s.owner]
+         /\ s.turn # 0
+         /\ s.turn = latestTurn[s.owner])
+        => IsLeased(s)
+
+ReleasedStartLeasedForWindow ==
+    \A s \in starts :
+        (/\ s.owner # 0
+         /\ s.phase \in {"prompt", "turn_end"}
+         /\ s.id = relId[s.owner]
+         /\ s.turn # 0
+         /\ s.turn = latestTurn[s.owner]
+         /\ clock < relAt[s.owner] + LeaseTicks)
+        => IsLeased(s)
+
+CancelledCardNeverLeased ==
+    \A s \in starts : (s.owner # 0 /\ cancelled[s.owner]) => ~IsLeased(s)
 =============================================================================
