@@ -1031,6 +1031,28 @@ mod cli_tests {
         assert!(check_logit_tolerance_row(&base, &drifted, 20.0, 0.05, 1.0).is_err());
     }
 
+    /// `run`, `chat` and `bench` share `cli_engine`, which masks `<|endoftext|>` (199999 in Inkling-2-Mini) on the
+    /// engine's GPU argmax and samplers.
+    #[test]
+    #[ignore = "requires local Inkling-2-Mini GGUF"]
+    fn cli_engine_masks_endoftext() {
+        let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| default_model());
+        let (_, o) = parse_cli_args(&["run".into(), "-m".into(), model, "-c".into(), "256".into()]).unwrap();
+        let (eng, tk) = cli_engine(&o);
+        assert_eq!(tk.endoftext(), Some(199_999));
+        assert_eq!(eng.never_token(), Some(199_999));
+    }
+
+    /// `verify`, `temp1` and `dbatch` mask `<|endoftext|>` on the engine and on both CPU samplers they compare.
+    #[test]
+    #[ignore = "requires local Inkling-2-Mini GGUF"]
+    fn self_test_gates_mask_endoftext() {
+        let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| default_model());
+        let eng = Engine::load(&model, 256);
+        assert_eq!(mask_endoftext(&eng), Some(199_999));
+        assert_eq!(eng.never_token(), Some(199_999));
+    }
+
     #[test]
     fn help_exposes_only_two_modes_while_deprecated_per_feature_flags_still_parse() {
         for help in [USAGE, SERVE_USAGE, IKV_USAGE] {
@@ -2524,10 +2546,18 @@ fn token_rate(tokens: usize, elapsed: std::time::Duration) -> f64 {
     }
 }
 
-fn run(o: &Opts) -> Result<(), String> {
+/// The engine and tokenizer `run`, `chat` and `bench` decode with: pooled, LoopCD as asked, and `<|endoftext|>`
+/// masked on the GPU argmax and samplers (each CPU sampler takes it from `tk.endoftext()`).
+fn cli_engine(o: &Opts) -> (Engine, Tokenizer) {
     let eng = Engine::load_pooled(&o.model, o.ctx);
     eng.set_loopcd_omega(o.loopcd_omega);
     let tk = Tokenizer::load(&eng.g);
+    eng.set_never_token(tk.endoftext());
+    (eng, tk)
+}
+
+fn run(o: &Opts) -> Result<(), String> {
+    let (eng, tk) = cli_engine(o);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let toks = tk.encode(&text, true);
     check_prompt_fits_ctx(toks.len(), eng.max_ctx).unwrap_or_else(|e| cli_error(e));
@@ -2564,9 +2594,7 @@ fn run(o: &Opts) -> Result<(), String> {
 }
 
 fn chat(o: &Opts) -> Result<(), String> {
-    let eng = Engine::load_pooled(&o.model, o.ctx);
-    eng.set_loopcd_omega(o.loopcd_omega);
-    let tk = Tokenizer::load(&eng.g);
+    let (eng, tk) = cli_engine(o);
     let mut sess = Session::new(&eng, &tk);
     let mut sampler =
         Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, resolve_seed(o.seed)).with_never(tk.endoftext());
@@ -2630,17 +2658,15 @@ fn chat(o: &Opts) -> Result<(), String> {
 }
 
 fn bench(o: &Opts) -> Result<(), String> {
-    let eng = Engine::load_pooled(&o.model, o.ctx);
-    eng.set_loopcd_omega(o.loopcd_omega);
+    let (eng, tk) = cli_engine(o);
     if let Ok(v) = std::env::var("INK_SKIP") {
         eng.skip.set(v.parse().unwrap());
     }
-    let tk = Tokenizer::load(&eng.g);
     let n = if o.n_set { o.n } else { 128 };
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let toks = tk.encode(&text, true);
     check_prompt_fits_ctx(toks.len(), eng.max_ctx).unwrap_or_else(|e| cli_error(e));
-    let mut sampler = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
+    let mut sampler = Sampler::new(0.0, 1, 1.0, eng.softcap, 0).with_never(tk.endoftext());
     // warm-up pass (pipelines, page mappings)
     let warm = {
         let mut s = Session::new(&eng, &tk);
@@ -2680,6 +2706,14 @@ fn bench(o: &Opts) -> Result<(), String> {
 }
 
 /// the K/V cache as it is held right now (with --kv-disk: the part in memory and the part that is only in the file)
+/// Mask `<|endoftext|>` on the engine's GPU samplers and argmax, and return it for the CPU samplers
+/// (`Sampler::with_never`), so a self-test compares masked against masked, as `serve` runs.
+fn mask_endoftext(eng: &Engine) -> Option<u32> {
+    let eot = Tokenizer::load(&eng.g).endoftext();
+    eng.set_never_token(eot);
+    eot
+}
+
 fn kv_note(eng: engine::Run, n: usize) -> String {
     let mib = |b: usize| b as f64 / 1048576.0;
     if eng.tier_on() {
@@ -3123,6 +3157,7 @@ fn verify(o: &Opts) {
     let ctx = 1152usize;
     println!("verify gate: Layer 2 + Layer 3 paged + drafter, ctx {ctx}");
     let eng = Engine::load(&o.model, ctx);
+    let eot = mask_endoftext(&eng);
     eng.ensure_batch(eng.chunk);
     let prompt: Vec<u32> = (0..8).map(|i| ((i * 17 + 3) % 1000) as u32).collect();
     let p0 = prompt.len() - 1;
@@ -3456,8 +3491,8 @@ fn verify(o: &Opts) {
             );
 
             let (slane, scs) = prep(&prompt);
-            let mut draft_s = Sampler::draft(0.8, 64, 0.95, eng.softcap, 2026);
-            let mut target_s = Sampler::new(0.8, 64, 0.95, eng.softcap, 2026);
+            let mut draft_s = Sampler::draft(0.8, 64, 0.95, eng.softcap, 2026).with_never(eot);
+            let mut target_s = Sampler::new(0.8, 64, 0.95, eng.softcap, 2026).with_never(eot);
             let dummy_q = vec![0.0f32; eng.n_vocab];
             let s_drafts = [draft_s.sample_next(&dummy_q).unwrap(), draft_s.sample_next(&dummy_q).unwrap()];
             let skpt = verify_step_sampled(
@@ -4925,6 +4960,7 @@ fn temp1(o: &Opts) {
     use scheduler::{ServeLaneInput, ServeStepPlan, ServeStepPlanner};
 
     let eng = Engine::load(&o.model, o.ctx);
+    let eot = mask_endoftext(&eng);
     eng.ensure_batch(eng.chunk);
     eng.ensure_dbatch(4);
     eng.try_init_serve_block_pools(2u64 << 30, 4).unwrap_or_else(|e| {
@@ -4970,7 +5006,7 @@ fn temp1(o: &Opts) {
                 r.reset();
                 r.reserve(prompt.len() + ndec + 2, false);
                 r.set_tokens(0, prompt);
-                let mut sampler = Sampler::new(1.0, 0, top_p, eng.softcap, req_seed);
+                let mut sampler = Sampler::new(1.0, 0, top_p, eng.softcap, req_seed).with_never(eot);
                 let mut pos = 0usize;
                 for &chunk in &[128usize, 256, 192] {
                     eng.poison_scratch();
@@ -5064,7 +5100,7 @@ fn temp1(o: &Opts) {
                         n_past: start,
                         pf_end: prompt.len(),
                         seed: req_seed,
-                        sampler: Sampler::new(1.0, 0, top_p, eng.softcap, req_seed),
+                        sampler: Sampler::new(1.0, 0, top_p, eng.softcap, req_seed).with_never(eot),
                         toks: Vec::with_capacity(ndec),
                     }
                 })
@@ -5291,7 +5327,7 @@ fn temp1(o: &Opts) {
                         n_past: start,
                         pf_end: prompt.len(),
                         seed: req_seed,
-                        sampler: Sampler::new(1.0, 0, top_p, eng.softcap, req_seed),
+                        sampler: Sampler::new(1.0, 0, top_p, eng.softcap, req_seed).with_never(eot),
                         toks: Vec::with_capacity(ndec),
                     }
                 })
@@ -6263,6 +6299,7 @@ const MAX_SPANS_DB: usize = 128;
 fn dbatch(o: &Opts) {
     use engine::Span;
     let eng = Engine::load(&o.model, o.ctx);
+    let eot = mask_endoftext(&eng);
     eng.ensure_batch(eng.chunk);
     eng.ensure_dbatch(MAX_SPANS_DB);
     let base: Vec<u32> = std::fs::read_to_string(&o.reference)
@@ -6567,7 +6604,9 @@ fn dbatch(o: &Opts) {
             let lanes: Vec<Lane> = (0..n).map(prefilled).collect();
             let mut differ = 0usize;
             for gpu_topk in [false, true] {
-                let new = || -> Vec<Sampler> { (0..n).map(|j| Sampler::new(1.0, 64, 0.95, eng.softcap, 1000 + j as u64)).collect() };
+                let new = || -> Vec<Sampler> {
+                    (0..n).map(|j| Sampler::new(1.0, 64, 0.95, eng.softcap, 1000 + j as u64).with_never(eot)).collect()
+                };
                 let (mut samplers, mut refs) = (new(), new());
                 let mut drawn = vec![0u32; n];
                 let (mut wall, mut gpu, mut samp, mut enc) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());

@@ -56,7 +56,8 @@ fn sample_rows_never(gpu: &Gpu, rows: &[[f32; WIDTH]; 2], temps: [f32; 2], bans:
                 nparts: PARTS as u32,
                 out_index: i as u32,
                 checked: 1,
-                pad: [0; 2],
+                never_tok: u32::MAX,
+                pad: 0,
             };
             e.bytes(&args, 5);
             e.dispatch((groups, 1, 1), threads);
@@ -168,6 +169,56 @@ fn metal_gumbel_never_draws_the_never_token() {
     assert_eq!(sample_rows_never(&gpu, &rows, [0.0, 0.0], [5, u32::MAX], NEVER)[1], 5, "greedy row 1");
     // Control: without the mask the same rows draw it.
     assert_eq!(sample_rows(&gpu, &rows, [0.0, 0.0], [5, u32::MAX]), [NEVER, NEVER]);
+}
+
+/// `k_argmax1` + `k_argmax2` over one row, unchecked as greedy decode and prefill run them.
+fn argmax_row(gpu: &Gpu, row: &[f32; WIDTH], never: u32) -> u32 {
+    let arena = gpu.buffer((WIDTH + 2 * PARTS) * size_of::<f32>());
+    let tokens = gpu.buffer(size_of::<u32>());
+    unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), arena.contents().as_ptr().cast(), WIDTH) };
+    let cb = gpu.cmd();
+    let e = Enc::new(&cb);
+    e.buf(&arena, 0, 2);
+    e.buf(&tokens, 0, 6);
+    let args = ArgmaxArgs {
+        logits_off: 0,
+        n: WIDTH as u32,
+        part_off: WIDTH as u32,
+        nparts: PARTS as u32,
+        out_index: 0,
+        checked: 0,
+        never_tok: never,
+        pad: 0,
+    };
+    for (kernel, groups, threads) in [("k_argmax1", PARTS, 1024), ("k_argmax2", 1, 32)] {
+        e.pso(&gpu.pso(kernel));
+        e.bytes(&args, 5);
+        e.dispatch((groups, 1, 1), threads);
+        e.barrier();
+    }
+    e.end();
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+    unsafe { *tokens.contents().as_ptr().cast::<u32>() }
+}
+
+/// The greedy argmax (`k_argmax1`/`k_argmax2`: prefill's first token, pipelined greedy decode) never returns
+/// `never_tok`, wherever it sits in the row and whichever partition holds the runner-up.
+#[test]
+fn metal_argmax_never_returns_the_never_token() {
+    if MTLCreateSystemDefaultDevice().is_none() {
+        eprintln!("Metal sampling regression skipped: no Metal device");
+        return;
+    }
+    let gpu = Gpu::new(&sampling_region_src(), &["k_argmax1", "k_argmax2"]);
+    for (never, runner_up) in [(1999u32, 5usize), (0, 2048), (2048, 1024), (1023, 1024)] {
+        let mut row = [-20.0f32; WIDTH];
+        row[never as usize] = 25.0;
+        row[runner_up] = 24.0;
+        assert_eq!(argmax_row(&gpu, &row, u32::MAX), never, "control: unmasked argmax");
+        assert_eq!(argmax_row(&gpu, &row, never), runner_up as u32, "never {never}");
+    }
 }
 
 /// One `k_dspark_reject` dispatch over one span (`k` drafts, rows of `n` logits), returning `(n_accepted, emitted)`.

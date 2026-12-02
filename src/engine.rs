@@ -1417,7 +1417,9 @@ struct ArgmaxArgs {
     nparts: u32,
     out_index: u32,
     checked: u32,
-    pad: [u32; 2],
+    /// [`Engine::set_never_token`]'s token, never the argmax (`u32::MAX` = none)
+    never_tok: u32,
+    pad: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -4078,6 +4080,11 @@ impl Engine {
     pub fn set_never_token(&self, tok: Option<u32>) {
         self.never_tok.set(tok.unwrap_or(u32::MAX));
     }
+    /// The token [`Self::set_never_token`] masks, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn never_token(&self) -> Option<u32> {
+        Some(self.never_tok.get()).filter(|&t| t != u32::MAX)
+    }
     /// Current default adaptive LoopCD-Logits contrast weight (`0.0` = disabled).
     pub fn loopcd_omega(&self) -> f32 {
         self.loopcd_omega.get()
@@ -4509,7 +4516,8 @@ impl Engine {
             nparts,
             out_index: out_index as u32,
             checked: 1,
-            pad: [0; 2],
+            never_tok: self.never_tok.get(),
+            pad: 0,
         };
         let e = Enc::new(cb);
         self.bind_eng(&e);
@@ -4591,7 +4599,8 @@ impl Engine {
                 nparts,
                 out_index: item.out_index as u32,
                 checked: 1,
-                pad: [0; 2],
+                never_tok: self.never_tok.get(),
+                pad: 0,
             };
             self.go_nb(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
         }
@@ -4605,7 +4614,8 @@ impl Engine {
                 nparts,
                 out_index: item.out_index as u32,
                 checked: 1,
-                pad: [0; 2],
+                never_tok: self.never_tok.get(),
+                pad: 0,
             };
             e.buf(&item.lane.toks, 0, 6);
             self.go_nb(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
@@ -8346,7 +8356,8 @@ impl Engine {
                         nparts,
                         out_index: (sp.p0 + 1) as u32,
                         checked: 0,
-                        pad: [0; 2],
+                        never_tok: self.never_tok.get(),
+                        pad: 0,
                     };
                     e.buf(&sp.lane.toks, 0, 6);
                     self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
@@ -8375,7 +8386,8 @@ impl Engine {
                         nparts,
                         out_index: (sp.p0 + sp.t) as u32,
                         checked: 0,
-                        pad: [0; 2],
+                        never_tok: self.never_tok.get(),
+                        pad: 0,
                     };
                     e.buf(&sp.lane.toks, 0, 6);
                     self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
@@ -11213,7 +11225,8 @@ impl<'a> Run<'a> {
                 nparts,
                 out_index: pos as u32 + 1,
                 checked: 0,
-                pad: [0; 2],
+                never_tok: self.never_tok.get(),
+                pad: 0,
             };
             self.go(e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
             self.go(e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
