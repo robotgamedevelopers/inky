@@ -421,6 +421,11 @@ check CardStartLeaseLeaseEvery CardStartLease EveryOnlyNeverLeased
 check CardStartLeaseNoHold CardStartLease HeldLatestStartLeased
 check CardStartLeaseNoRefresh CardStartLease ReleasedStartLeasedForWindow
 check CardStartLeaseCancelKeeps CardStartLease CancelledCardNeverLeased
+check KvPoolCap KvPoolCap
+check KvPoolCapLanesClamp KvPoolCap LanesUnclampedWhenCapFits
+check KvPoolCapStarveWindow KvPoolCap SlidingWindowUnlocked
+check KvPoolCapAdmitOverPool KvPoolCap QueuedAlwaysPoolSatisfiable
+check KvPoolCapDeferWithoutEvict KvPoolCap EvictBeforeDefer
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then

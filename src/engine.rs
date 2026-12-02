@@ -3831,6 +3831,82 @@ impl Engine {
             useful_win.saturating_mul(win_stride).saturating_add(useful_full.saturating_mul(full_slot_bytes));
         kv_budget_bytes.min(useful_bytes)
     }
+    /// Checked Layer 3 block-pool sizing under an explicit `INK_KV_POOL_BYTES` byte cap,
+    /// sizing `(n_window, n_full)` independently of `lanes × -c` while unlocking sliding-window
+    /// rollover whenever `kv_budget_bytes` holds at least `(WINDOW / BLOCK) + 2` block pairs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn checked_capped_serve_block_pool_counts_for(
+        kv_budget_bytes: u64,
+        kvb: u32,
+        chunk: usize,
+        max_ctx: usize,
+        max_lanes: usize,
+        max_slab_bytes: u64,
+        kv_window_pct: u64,
+        sparse_enabled: bool,
+    ) -> Result<(usize, usize), String> {
+        use crate::blocks::{span_bound, BlockKind, KvMode, BLOCK, FULL_SKETCH_BYTES, MAX_SLABS, WINDOW};
+        let mode = KvMode::from_kvb_tag(kvb).map_err(|_| format!("invalid kvb {kvb}"))?;
+        let kvb_tag = mode.kvb_tag();
+        let win_pct = kv_window_pct.clamp(1, 45);
+        let win_stride = mode.stride_bytes(BlockKind::Window);
+        let full_raw_stride = mode.stride_bytes(BlockKind::Full);
+        let full_slot_bytes = Self::effective_full_slot_bytes(kvb, sparse_enabled)?;
+        let min_pair_bytes = win_stride.saturating_add(full_slot_bytes);
+        if kv_budget_bytes < min_pair_bytes {
+            let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+            return Err(format!(
+                "insufficient Metal K/V pool budget for INK_KV_POOL_BYTES (kvb={kvb_tag}): {:.1} MiB available, need at least {:.1} MiB for 1 window + 1 full block",
+                mib(kv_budget_bytes),
+                mib(min_pair_bytes),
+            ));
+        }
+        let max_win_slab = MAX_SLABS.saturating_mul((max_slab_bytes / win_stride) as usize);
+        let mut max_full_slab = MAX_SLABS.saturating_mul((max_slab_bytes / full_raw_stride) as usize);
+        if sparse_enabled {
+            max_full_slab = max_full_slab.min((max_slab_bytes / (FULL_SKETCH_BYTES as u64)) as usize);
+        }
+        if max_win_slab < 1 || max_full_slab < 1 {
+            return Err(format!(
+                "Metal maxBufferLength ({max_slab_bytes} B) cannot hold 1 window + 1 full block"
+            ));
+        }
+        let sliding_win_floor = (WINDOW / BLOCK) + 2;
+        let sliding_threshold_bytes = (sliding_win_floor as u64).saturating_mul(min_pair_bytes);
+        let (n_window, n_full) = if kv_budget_bytes < sliding_threshold_bytes {
+            let pairs = ((kv_budget_bytes / min_pair_bytes) as usize)
+                .max(1)
+                .min(max_win_slab)
+                .min(max_full_slab);
+            let win_bytes = (pairs as u64).saturating_mul(win_stride);
+            let rem_bytes = kv_budget_bytes.saturating_sub(win_bytes);
+            let full = ((rem_bytes / full_slot_bytes) as usize).clamp(1, max_full_slab);
+            (pairs, full)
+        } else {
+            let min_win = sliding_win_floor.min(max_win_slab);
+            let min_full = sliding_win_floor.min(max_full_slab);
+            let min_full_bytes = (min_full as u64).saturating_mul(full_slot_bytes);
+            let max_win_preserving_full =
+                ((kv_budget_bytes.saturating_sub(min_full_bytes)) / win_stride) as usize;
+            let win_upper = max_win_preserving_full.min(max_win_slab);
+            let lanes = max_lanes.max(1);
+            let target_win = ((kv_budget_bytes.saturating_mul(win_pct) / 100) / win_stride) as usize;
+            let active_span_win = span_bound(chunk.min(max_ctx.max(BLOCK)));
+            let desired_min_win = lanes
+                .saturating_mul(sliding_win_floor)
+                .saturating_add(active_span_win)
+                .saturating_add(256);
+            let budget_win_cap = ((kv_budget_bytes.saturating_mul(45) / 100) / win_stride) as usize;
+            let floor_win = desired_min_win.min(budget_win_cap.max(min_win));
+            let n_win = target_win.max(floor_win).clamp(min_win, win_upper);
+            let win_bytes = (n_win as u64).saturating_mul(win_stride);
+            let rem_bytes = kv_budget_bytes.saturating_sub(win_bytes);
+            let n_fl = ((rem_bytes / full_slot_bytes) as usize).clamp(1, max_full_slab);
+            (n_win, n_fl)
+        };
+        Ok((n_window, n_full))
+    }
+
     /// Plan `(n_window, n_full)` Layer 3 `BlockPools` slot counts for `serve`.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_serve_block_pools_for(
@@ -3842,26 +3918,39 @@ impl Engine {
         max_slab_bytes: u64,
         kv_window_pct: u64,
         sparse_enabled: bool,
-        _explicit_pool_cap: bool,
+        explicit_pool_cap: bool,
     ) -> Result<(usize, usize), String> {
-        let capped_budget = Self::capped_serve_kv_budget_for(
-            kv_budget_bytes,
-            kvb,
-            chunk,
-            max_ctx,
-            max_lanes,
-            sparse_enabled,
-        );
-        Self::checked_serve_block_pool_counts_for(
-            capped_budget,
-            kvb,
-            chunk,
-            max_ctx,
-            max_lanes,
-            max_slab_bytes,
-            kv_window_pct,
-            sparse_enabled,
-        )
+        if explicit_pool_cap {
+            Self::checked_capped_serve_block_pool_counts_for(
+                kv_budget_bytes,
+                kvb,
+                chunk,
+                max_ctx,
+                max_lanes,
+                max_slab_bytes,
+                kv_window_pct,
+                sparse_enabled,
+            )
+        } else {
+            let capped_budget = Self::capped_serve_kv_budget_for(
+                kv_budget_bytes,
+                kvb,
+                chunk,
+                max_ctx,
+                max_lanes,
+                sparse_enabled,
+            );
+            Self::checked_serve_block_pool_counts_for(
+                capped_budget,
+                kvb,
+                chunk,
+                max_ctx,
+                max_lanes,
+                max_slab_bytes,
+                kv_window_pct,
+                sparse_enabled,
+            )
+        }
     }
 
     /// Size and allocate GPU Layer 3 `BlockPools` for `serve` from `kv_budget_bytes` and `max_lanes`,

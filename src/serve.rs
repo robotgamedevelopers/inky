@@ -4820,19 +4820,27 @@ impl ServePoolBudget {
         model_bytes: u64,
         safety_headroom_bytes: u64,
         default_per_lane_reserve_bytes: u64,
-        _kvb: u32,
+        kvb: u32,
         configured_lanes: usize,
         non_kv_for_lanes: impl Fn(usize) -> u64,
-        _sparse_enabled: bool,
+        sparse_enabled: bool,
         max_retained_host_bytes: Option<u64>,
-        _kv_pool_bytes: Option<u64>,
+        kv_pool_bytes: Option<u64>,
     ) -> Result<Self, String> {
-        let _ = non_kv_for_lanes(1);
+        let per_lane_reserve_bytes = match kv_pool_bytes {
+            None => default_per_lane_reserve_bytes,
+            Some(_) => {
+                let mode = crate::blocks::KvMode::from_kvb_tag(kvb).map_err(|_| format!("invalid kvb {kvb}"))?;
+                let win_stride = mode.stride_bytes(crate::blocks::BlockKind::Window);
+                let full_slot_bytes = Engine::effective_full_slot_bytes(kvb, sparse_enabled)?;
+                non_kv_for_lanes(1).saturating_add(win_stride.saturating_add(full_slot_bytes))
+            }
+        };
         let budget = MemoryBudget::compute(
             recommended_working_set_bytes,
             model_bytes,
             safety_headroom_bytes,
-            default_per_lane_reserve_bytes,
+            per_lane_reserve_bytes,
             configured_lanes,
         );
         let effective_lanes = budget.max_admitted_lanes;
@@ -4840,7 +4848,11 @@ impl ServePoolBudget {
         let after_non_kv_budget = budget.available_kv_budget_bytes.saturating_sub(non_kv_serve_bytes);
         let default_host_budget_bytes = ServeBlockCache::recommended_host_budget_bytes(after_non_kv_budget);
         let retained_host_budget_bytes = max_retained_host_bytes.unwrap_or(default_host_budget_bytes);
-        let kv_pool_budget_bytes = after_non_kv_budget.saturating_sub(default_host_budget_bytes);
+        let auto_kv_pool_budget_bytes = after_non_kv_budget.saturating_sub(default_host_budget_bytes);
+        let kv_pool_budget_bytes = match kv_pool_bytes {
+            Some(cap_bytes) => cap_bytes.min(auto_kv_pool_budget_bytes),
+            None => auto_kv_pool_budget_bytes,
+        };
         Ok(Self {
             budget,
             effective_lanes,
@@ -8017,7 +8029,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         let full_gib = gib((pool_full_slots as u64)
             .saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Full)));
         let mode_label = if eng.kv4 { ", --kv4" } else if eng.kv8 { ", --kv8" } else { "" };
-        eprintln!("[serve] Layer 3 paged KV pool (kvb={kvb}{mode_label}): {pool_win_slots} window slots ({win_gib:.2} GiB) + {pool_full_slots} full slots ({full_gib:.2} GiB)");
+        let pool_source = if o.kv_pool_bytes.is_some() { ", INK_KV_POOL_BYTES" } else { "" };
+        eprintln!("[serve] Layer 3 paged KV pool (kvb={kvb}{mode_label}{pool_source}): {pool_win_slots} window slots ({win_gib:.2} GiB) + {pool_full_slots} full slots ({full_gib:.2} GiB)");
         if let Some(stt) = &stitch_telemetry {
             let pool_bytes = (pool_win_slots as u64)
                 .saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Window))

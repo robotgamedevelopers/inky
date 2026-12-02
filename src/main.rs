@@ -336,8 +336,8 @@ fn ink_max_retained_host_bytes(value: Result<String, std::env::VarError>) -> Res
 /// `INK_KV_POOL_BYTES`: internal experiment switch (AGENTS.md rule 2). Shared GPU K/V `BlockPools` byte cap,
 /// in bytes or with a GiB suffix (e.g. 56GiB), sizing the K/V pool independently of `lanes × -c`, never 0;
 /// unset, automatic working-set pool sizing.
-fn ink_kv_pool_bytes(_value: Result<String, std::env::VarError>) -> Result<Option<u64>, String> {
-    Ok(None)
+fn ink_kv_pool_bytes(value: Result<String, std::env::VarError>) -> Result<Option<u64>, String> {
+    ink_switch("INK_KV_POOL_BYTES", value, parse_byte_size)
 }
 
 /// `INK_CARD_LEASE_SECS`: internal experiment switch (AGENTS.md rule 2). Soft lease in seconds (0..=3600)
