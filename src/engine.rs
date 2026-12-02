@@ -255,6 +255,40 @@ const MOE_DEC_CLS: [(&str, usize, usize); NTC_DEC] = [
     ("k_moe_dec_sg4", 64, 128),
 ];
 
+/// The fp16 prefill MoE kernel of class `cls` (index into `MOE_CLS`) compiled for experts of type `wtype`, gate/up
+/// (`situ`) or down; the generic `k_moe_sg8` / `k_moe_sg4`, which reads any type, for other types or with
+/// `INK_GENERIC_MOE=1`. Same arithmetic, without the run-time format branches.
+/// Ported from chadlyb/erisinky 36c497fb by Chad ("My changes are Copyright (C) 2026 Rewt", GPL-3.0-or-later).
+pub(crate) fn moe_sg_kernel(cls: usize, wtype: u32, situ: bool) -> &'static str {
+    const NAMES: [[[&str; 4]; 2]; NTC] = [
+        [
+            ["k_moe_sg8_dn_q4k", "k_moe_sg8_dn_q6k", "k_moe_sg8_dn_q8_0", "k_moe_sg8_dn_q5_0"],
+            ["k_moe_sg8_gu_q4k", "k_moe_sg8_gu_q6k", "k_moe_sg8_gu_q8_0", "k_moe_sg8_gu_q5_0"],
+        ],
+        [
+            ["k_moe_sg4_dn_q4k", "k_moe_sg4_dn_q6k", "k_moe_sg4_dn_q8_0", "k_moe_sg4_dn_q5_0"],
+            ["k_moe_sg4_gu_q4k", "k_moe_sg4_gu_q6k", "k_moe_sg4_gu_q8_0", "k_moe_sg4_gu_q5_0"],
+        ],
+    ];
+    let ty = match wtype {
+        T_Q4_K => 0,
+        T_Q6_K => 1,
+        T_Q8_0 => 2,
+        T_Q5_0 => 3,
+        _ => return MOE_CLS[cls].0,
+    };
+    if generic_moe_forced() {
+        return MOE_CLS[cls].0;
+    }
+    NAMES[cls][situ as usize][ty]
+}
+
+/// `INK_GENERIC_MOE=1`: the prefill MoE takes the generic kernel (developer A/B of [`moe_sg_kernel`]).
+fn generic_moe_forced() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| std::env::var("INK_GENERIC_MOE").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
 #[inline]
 pub(crate) fn gemm_dec_sg4_kernel(wtype: u32, single_seg: bool) -> &'static str {
     if !single_seg {
@@ -5367,7 +5401,7 @@ impl Engine {
                 let e = Enc::new(&cb);
                 self.bind_eng(&e);
                 for l in &self.layers {
-                    for (c, (name, _, tg)) in MOE_CLS.iter().enumerate() {
+                    for (c, (_, _, tg)) in MOE_CLS.iter().enumerate() {
                         let g = if which == 0 {
                             MoeGemmHArgs {
                                 w_lo: l.gu.off as u32,
@@ -5415,7 +5449,7 @@ impl Engine {
                                 pad1: 0,
                             }
                         };
-                        e.pso(&self.gpu.pso(name));
+                        e.pso(&self.gpu.pso(moe_sg_kernel(c, if which == 0 { l.gu.ty } else { l.dn.ty }, which == 0)));
                         e.bytes(&g, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + which * 4 * NTC + c * 4) * 4, *tg);
                     }
@@ -9664,7 +9698,7 @@ impl Engine {
                 // Each token picks TOPK distinct experts, so when n <= 64 every expert receives <= 64 tokens and class 0 (65..128) is empty.
                 let cls_start = moe_class_start(n);
                 if self.skip.get() & (1 << C_GU) == 0 {
-                    for (c, (name, _, tg)) in MOE_CLS.iter().enumerate().skip(cls_start) {
+                    for (c, (_, _, tg)) in MOE_CLS.iter().enumerate().skip(cls_start) {
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32,
                             w_hi: (l.gu.off >> 32) as u32,
@@ -9687,14 +9721,14 @@ impl Engine {
                             pad0: 0,
                             pad1: 0,
                         };
-                        e.pso(&self.gpu.pso(name));
+                        e.pso(&self.gpu.pso(moe_sg_kernel(c, l.gu.ty, true)));
                         e.bytes(&g, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
                     }
                     e.barrier();
                 }
                 if self.skip.get() & (1 << C_DOWN) == 0 {
-                    for (c, (name, _, tg)) in MOE_CLS.iter().enumerate().skip(cls_start) {
+                    for (c, (_, _, tg)) in MOE_CLS.iter().enumerate().skip(cls_start) {
                         let d = MoeGemmHArgs {
                             w_lo: l.dn.off as u32,
                             w_hi: (l.dn.off >> 32) as u32,
@@ -9717,7 +9751,7 @@ impl Engine {
                             pad0: 0,
                             pad1: 0,
                         };
-                        e.pso(&self.gpu.pso(name));
+                        e.pso(&self.gpu.pso(moe_sg_kernel(c, l.dn.ty, false)));
                         e.bytes(&d, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC + c * 4) * 4, *tg);
                     }

@@ -1661,7 +1661,11 @@ struct MoeGemmHArgs {
     uint tiles_off, ntiles_off, out_off, ldo, situ, aw_off; float beta, lbeta;
     uint gs_lo, gs_hi, pad0, pad1;
 };
-template <int NSG>
+// WT: the weights' type, SITU: gate/up (1) or down (0), as compile-time constants. The staging loop is latency-bound, and
+// the code of formats a kernel never reads still costs it registers and branches (deq16 walks Q3_K, Q2_K, Q3_0, NV4 and MX8
+// before Q8_0). WT = 0: any type, either use, decided at run time from the arguments. The arithmetic is the same either way.
+// Ported from chadlyb/erisinky 36c497fb by Chad: "My changes are Copyright (C) 2026 Rewt", GPL-3.0-or-later.
+template <int NSG, uint WT, uint SITU>
 kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmHArgs & a [[buffer(5)]],
                      uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half sa[2][HB_M * HB_K];
@@ -1671,7 +1675,8 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
     const uint e = tl[0], as0 = tl[1], cnt = tl[2], ts0 = sg * 16;
     const bool on = ts0 < cnt;
     const int nt = on ? min(16, (int) (cnt - ts0)) : 0;
-    const uint K = a.K;
+    const uint K = a.K, wt = WT ? WT : a.wtype;
+    const bool situ = WT ? SITU != 0 : a.situ != 0;
     auto tA0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[0], dextents<int32_t, 2>(HB_K, HB_M));
     auto tA1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[1], dextents<int32_t, 2>(HB_K, HB_M));
     auto tX = tensor((device half *) (A + a.xh_off) + (ulong) (as0 + (on ? ts0 : 0)) * K, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
@@ -1679,23 +1684,23 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
     const bool wact = tid < 128;
     const uint widx = tid * 16, rr = widx / HB_K, hp = (widx % HB_K) / 16;
-    const uint wrow = a.situ ? ((rr < 32) ? cb * 32 + rr : FF + cb * 32 + (rr - 32)) : cb * HB_M + rr;
+    const uint wrow = situ ? ((rr < 32) ? cb * 32 + rr : FF + cb * 32 + (rr - 32)) : cb * HB_M + rr;
     device const uchar * wr = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) wrow * a.row_bytes;
     WHead wh; half4 wv[4];
-    if (wact) { wstage(wr, a.wtype, 0, hp, wh, wv); for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i]; }
+    if (wact) { wstage(wr, wt, 0, hp, wh, wv); for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint buf = 0;
     for (uint k0 = 0; k0 < K; k0 += HB_K) {
         const bool more = k0 + HB_K < K;
-        if (more && wact) wstage(wr, a.wtype, k0 + HB_K, hp, wh, wv);
+        if (more && wact) wstage(wr, wt, k0 + HB_K, hp, wh, wv);
         if (on) { auto sx = tX.slice(k0, 0); if (buf == 0) mm.run(sx, tA0, cT); else mm.run(sx, tA1, cT); }
         if (more && wact) for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[buf ^ 1] + widx))[i] = wv[i];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         buf ^= 1;
     }
     if (!on) return;
-    if (a.wtype == 200) { const float g = gscale_at(W, a.gs_lo, a.gs_hi, e); for (short i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] *= g; }
-    if (!a.situ) {
+    if (wt == 200) { const float g = gscale_at(W, a.gs_lo, a.gs_hi, e); for (short i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] *= g; }
+    if (!situ) {
         device half * yd = (device half *) (A + a.out_off);
         for (short q = 0; q < 8; ++q) {
             const auto ix = cT.get_multidimensional_index(4 * q);
@@ -1717,8 +1722,12 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
         }
     }
 }
-template [[host_name("k_moe_sg8")]] kernel void k_moe_sg<8>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
-template [[host_name("k_moe_sg4")]] kernel void k_moe_sg<4>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+#define MOE_SG(NSG, name, WT, SITU) template [[host_name(name)]] kernel void k_moe_sg<NSG, WT, SITU>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+MOE_SG(8, "k_moe_sg8", 0, 0) MOE_SG(4, "k_moe_sg4", 0, 0)
+// Engine::moe_sg_kernel picks these by name: k_moe_sg<NSG>_<gu|dn>_<type>
+#define MOE_SG_T(WT, ty) MOE_SG(8, "k_moe_sg8_gu_" ty, WT, 1) MOE_SG(4, "k_moe_sg4_gu_" ty, WT, 1) \
+                         MOE_SG(8, "k_moe_sg8_dn_" ty, WT, 0) MOE_SG(4, "k_moe_sg4_dn_" ty, WT, 0)
+MOE_SG_T(12, "q4k") MOE_SG_T(14, "q6k") MOE_SG_T(8, "q8_0") MOE_SG_T(6, "q5_0")
 
 // ---- Coalesced `16 rows x 128 k` tensor-core decode kernels (`k_moe_dec_sg` & `k_gemm_dec_sg`) + `k_gemm_bf16_dec`.
 // 1. In `k_moe_sg4` (`64 rows x 32 k`), only 2 threads stage each weight row (`16B` per thread, strided by `1.3..2.8 KB`

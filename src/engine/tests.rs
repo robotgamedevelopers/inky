@@ -6884,3 +6884,198 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
         }
     }
 }
+
+/// `moe_sg_kernel` picks the per-format fp16 prefill MoE kernel for the formats it is compiled for, and the generic
+/// kernel of the same tile class for any other format. Every name it returns is instantiated in prefill.metal.
+#[test]
+fn prefill_moe_sg_kernel_selects_per_format_variants() {
+    assert_eq!(moe_sg_kernel(0, T_Q4_K, true), "k_moe_sg8_gu_q4k");
+    assert_eq!(moe_sg_kernel(1, T_Q4_K, true), "k_moe_sg4_gu_q4k");
+    assert_eq!(moe_sg_kernel(0, T_Q8_0, false), "k_moe_sg8_dn_q8_0");
+    assert_eq!(moe_sg_kernel(1, T_Q8_0, false), "k_moe_sg4_dn_q8_0");
+    assert_eq!(moe_sg_kernel(0, T_Q6_K, false), "k_moe_sg8_dn_q6k");
+    assert_eq!(moe_sg_kernel(1, T_Q5_0, true), "k_moe_sg4_gu_q5_0");
+    for cls in 0..NTC {
+        assert_eq!(moe_sg_kernel(cls, T_NV4, true), MOE_CLS[cls].0);
+        assert_eq!(moe_sg_kernel(cls, T_BF16, false), MOE_CLS[cls].0);
+    }
+    // each name keeps its class's tile width and role, and the format it was asked for
+    for (cls, prefix) in [(0, "k_moe_sg8_"), (1, "k_moe_sg4_")] {
+        for (wtype, ty) in [(T_Q4_K, "q4k"), (T_Q6_K, "q6k"), (T_Q8_0, "q8_0"), (T_Q5_0, "q5_0")] {
+            assert_eq!(moe_sg_kernel(cls, wtype, true), format!("{prefix}gu_{ty}"));
+            assert_eq!(moe_sg_kernel(cls, wtype, false), format!("{prefix}dn_{ty}"));
+        }
+    }
+    // the macro that instantiates them in prefill.metal names them the same way
+    let src = include_str!("../prefill.metal");
+    assert!(src.contains("MOE_SG_T(12, \"q4k\") MOE_SG_T(14, \"q6k\") MOE_SG_T(8, \"q8_0\") MOE_SG_T(6, \"q5_0\")"));
+    assert!(src.contains("MOE_SG(8, \"k_moe_sg8_gu_\" ty, WT, 1)"));
+}
+
+/// GPU parity + sabotage: every per-format `k_moe_sg{8,4}_{gu,dn}_*` prefill MoE kernel writes the same bits as the
+/// generic `k_moe_sg8` / `k_moe_sg4` it replaces, for Q4_K, Q6_K, Q8_0 and Q5_0 experts, gate/up and down, on tiles of
+/// 1..=128 tokens. Both run on the same GPU, so this holds on any Metal 4 device (on GPUs whose accumulator layout
+/// differs from the M5's, `Engine::load` keeps these kernels off, but generic and specialized still agree bit for bit).
+#[test]
+#[ignore = "requires a Metal 4 GPU"]
+fn prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit() {
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+    let src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let mut klist = vec!["k_moe_sg8", "k_moe_sg4"];
+    for cls in 0..NTC {
+        for wtype in [T_Q4_K, T_Q6_K, T_Q8_0, T_Q5_0] {
+            for situ in [false, true] {
+                klist.push(moe_sg_kernel(cls, wtype, situ));
+            }
+        }
+    }
+    let gpu = Gpu::new_with_lang(&src, &klist, true);
+    // The register epilogues assume the M5's accumulator layout (k_layout_sg; Engine::load keeps these kernels off
+    // elsewhere). On other GPUs the down epilogue still writes deterministically but leaves some outputs unwritten,
+    // and the gate/up one races, so there only down is compared, with the same poison in both runs.
+    let m5 = { use objc2_metal::MTLDevice; gpu.dev.name().to_string().contains("M5") };
+    let seed = std::cell::Cell::new(0x2545_f491_4f6c_dd1du64);
+    let rnd = || {
+        let mut x = seed.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        seed.set(x);
+        x
+    };
+    let make_weights = |wtype: u32, rows: usize, k: usize| -> (Vec<u8>, usize) {
+        let (blk, bytes) = match wtype {
+            T_Q8_0 => (32, 34),
+            T_Q5_0 => (32, 22),
+            T_Q4_K => (256, 144),
+            T_Q6_K => (256, 210),
+            _ => unreachable!(),
+        };
+        let row_bytes = (k / blk) * bytes;
+        let mut w: Vec<u8> = (0..rows * row_bytes).map(|_| rnd() as u8).collect();
+        let f16_scale = |r: u64| (0x1800u16 | (r as u16 & 0x03ff) | (((r >> 11) as u16 & 1) << 15)).to_le_bytes();
+        for b in w.chunks_mut(bytes) {
+            match wtype {
+                T_Q8_0 | T_Q5_0 => b[0..2].copy_from_slice(&f16_scale(rnd())),
+                T_Q4_K => {
+                    b[0..2].copy_from_slice(&f16_scale(rnd()));
+                    b[2..4].copy_from_slice(&f16_scale(rnd()));
+                }
+                T_Q6_K => {
+                    b[208..210].copy_from_slice(&f16_scale(rnd()));
+                    for sc in &mut b[192..208] {
+                        *sc = ((rnd() % 9) as i8 - 4) as u8;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        (w, row_bytes)
+    };
+    const POISON_WANT: u32 = 0x7fc0_dead;
+    const POISON_GOT: u32 = 0x7fc0_beef;
+    const GUARD_WORD: u32 = 0x7fc0_cafe;
+    const GUARD_LEN: usize = 64;
+
+    for (cls, &(generic, max_cnt, threads)) in MOE_CLS.iter().enumerate() {
+        for wtype in [T_Q4_K, T_Q6_K, T_Q8_0, T_Q5_0] {
+            for situ in [false, true] {
+                if situ && !m5 {
+                    continue;
+                }
+                let spec = moe_sg_kernel(cls, wtype, situ);
+                assert_ne!(spec, generic);
+                let k_moe = if situ { E } else { FF };
+                let nrows = if situ { 2 * FF } else { E };
+                let counts: Vec<usize> = if max_cnt > 64 { vec![65, 100, max_cnt] } else { vec![1, 17, max_cnt] };
+                let nexp = counts.len();
+                let (wbytes, row_bytes) = make_weights(wtype, nexp * nrows, k_moe);
+                let expert_bytes = nrows * row_bytes;
+                let total_as: usize = counts.iter().sum();
+                let x_words = (total_as * k_moe).div_ceil(2);
+                let tl_off = x_words;
+                let ntiles_off = tl_off + nexp * 4;
+                let aw_off = ntiles_off + 4;
+                let out_off = aw_off + total_as;
+                let ldo = if situ { FF } else { E };
+                let out_words = (total_as * ldo).div_ceil(2);
+                let mut arena = vec![0u32; out_off + out_words + GUARD_LEN];
+                for w in arena.iter_mut().take(x_words) {
+                    let h0 = 0x3400u32 | (rnd() as u32 & 0x3ff);
+                    let h1 = 0x3400u32 | ((rnd() >> 16) as u32 & 0x3ff);
+                    *w = h0 | (h1 << 16);
+                }
+                let mut as0 = 0usize;
+                for (ti, &cnt) in counts.iter().enumerate() {
+                    arena[tl_off + ti * 4] = ti as u32;
+                    arena[tl_off + ti * 4 + 1] = as0 as u32;
+                    arena[tl_off + ti * 4 + 2] = cnt as u32;
+                    for j in 0..cnt {
+                        arena[aw_off + as0 + j] = (0.125f32 + 0.01f32 * j as f32).to_bits();
+                    }
+                    as0 += cnt;
+                }
+                arena[ntiles_off] = nexp as u32;
+                let col_blocks = if situ { FF / 32 } else { E / 64 };
+                let run = |kname: &str, poison: u32, perturb_w: bool| -> Vec<u32> {
+                    let mut ar = arena.clone();
+                    ar[out_off..out_off + out_words].fill(poison);
+                    ar[out_off + out_words..].fill(GUARD_WORD);
+                    let mut wb = wbytes.clone();
+                    if perturb_w {
+                        // the scale of the first block of expert 0's first row: every output of that tile moves
+                        wb[if wtype == T_Q6_K { 209 } else { 1 }] ^= 0x04;
+                    }
+                    let wbuf = gpu.buffer_with(&wb);
+                    let abuf = gpu.buffer_with(unsafe { std::slice::from_raw_parts(ar.as_ptr() as *const u8, ar.len() * 4) });
+                    let ma = MoeGemmHArgs {
+                        w_lo: 0,
+                        w_hi: 0,
+                        expert_bytes: expert_bytes as u32,
+                        row_bytes: row_bytes as u32,
+                        wtype,
+                        nrows: nrows as u32,
+                        k: k_moe as u32,
+                        xh_off: 0,
+                        tiles_off: tl_off as u32,
+                        ntiles_off: ntiles_off as u32,
+                        out_off: out_off as u32,
+                        ldo: ldo as u32,
+                        situ: situ as u32,
+                        aw_off: aw_off as u32,
+                        beta: 4.0,
+                        lbeta: 25.0,
+                        gs_lo: 0,
+                        gs_hi: 0,
+                        pad0: 0,
+                        pad1: 0,
+                    };
+                    let cb = gpu.cmd();
+                    let e = Enc::new(&cb);
+                    e.pso(&gpu.pso(kname));
+                    e.buf(&wbuf, 0, 0);
+                    e.buf(&abuf, 0, 2);
+                    e.bytes(&ma, 5);
+                    e.dispatch((nexp, col_blocks, 1), threads);
+                    e.end();
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    Engine::assert_cmd_ok(&cb, kname);
+                    let ptr = abuf.contents().as_ptr() as *const u32;
+                    let out = unsafe { std::slice::from_raw_parts(ptr.add(out_off), out_words).to_vec() };
+                    let guard = unsafe { std::slice::from_raw_parts(ptr.add(out_off + out_words), GUARD_LEN) };
+                    if m5 {
+                        assert!(out.iter().all(|&u| u != poison), "{kname} left a poisoned output word (wtype={wtype} situ={situ})");
+                    }
+                    assert!(guard.iter().all(|&u| u == GUARD_WORD), "{kname} wrote past its output (wtype={wtype} situ={situ})");
+                    out
+                };
+                let want = run(generic, POISON_WANT, false);
+                let got = run(spec, if m5 { POISON_GOT } else { POISON_WANT }, false);
+                assert_eq!(got, want, "{spec} differs from {generic} (wtype={wtype} situ={situ})");
+                let sab = run(spec, if m5 { POISON_GOT } else { POISON_WANT }, true);
+                assert_ne!(sab, want, "sabotage: a changed weight scale must change {spec}'s output (wtype={wtype})");
+            }
+        }
+    }
+}
