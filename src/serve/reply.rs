@@ -11,7 +11,12 @@ enum ReplyPart { Text(String), Thinking(String), Tool(String, Value, bool), Trun
 fn parse_tool_call(header: &[u8], body: &[u8]) -> (String, Value, bool) {
     let s = String::from_utf8_lossy(body);
     let v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
-    let name = v["name"].as_str().map(str::to_owned).unwrap_or_else(|| String::from_utf8_lossy(header).into_owned());
+    // The header is read as the grammar reads it (trimmed), so a call whose body omits `"name"` goes out under
+    // the tool the grammar matched, not ` Read`.
+    let name = v["name"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::json_grammar::header_tool_name(header).into_owned());
     let parsed = v["args"].is_object();
     let args = if parsed { v["args"].clone() } else { json!({"_unparsed": s}) };
     (name, args, !parsed)
@@ -240,6 +245,38 @@ impl BlockStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The grammar matches tool `Read` for the header ` Read`; a body without `"name"` must go out as `Read`.
+    #[test]
+    fn a_padded_header_without_a_body_name_goes_out_under_the_trimmed_name() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = Specials::try_from_tokenizer(&tk).unwrap();
+        let mut toks = vec![sp.msg_model];
+        toks.extend(tk.encode(" Read", false));
+        toks.push(sp.c_tool);
+        toks.extend(tk.encode(r#"{"args":{"path":"a"}}"#, false));
+        toks.push(sp.end);
+
+        let parsed = parse(&tk, &sp, &toks);
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].0, "Read");
+        assert_eq!(parsed.calls[0].1, json!({"path": "a"}));
+        let content = anthropic_content(&tk, &sp, &toks, "test", 1);
+        assert!(content.iter().any(|c| c["type"] == "tool_use" && c["name"] == "Read"), "{content:?}");
+
+        let mut bs = BlockStream::new("test", 1);
+        let mut names = Vec::new();
+        for &t in &toks {
+            for raw in bs.on_token(&tk, &sp, t) {
+                let data = raw.split("\ndata: ").nth(1).unwrap().trim_end();
+                let ev: Value = serde_json::from_str(data).unwrap();
+                if ev["content_block"]["type"] == "tool_use" {
+                    names.push(ev["content_block"]["name"].clone());
+                }
+            }
+        }
+        assert_eq!(names, vec![json!("Read")]);
+    }
 
     #[test]
     fn consecutive_content_text_flushes_incomplete_utf8_matching_block_stream() {

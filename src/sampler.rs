@@ -1279,6 +1279,58 @@ mod tests {
         assert!(fast_steps * 2 > total_steps, "expected >50% GPU fast-path hits, got {fast_steps}/{total_steps}");
     }
 
+    /// The masked tool header on the GPU top-k path: an unoffered name at the top of the list loses to an
+    /// offered one, and the top-k draw equals the full-row CPU draw.
+    #[test]
+    fn gpu_topk_tool_header_draw_matches_cpu_and_never_names_an_unoffered_tool() {
+        use crate::json_grammar::{ToolCallGrammar, ToolCatalog, VocabBytes};
+
+        const END_TOK: u32 = 0;
+        const MSG_MODEL: u32 = 1;
+        const C_TOOL: u32 = 2;
+        const C_TEXT: u32 = 3;
+        const C_THINK: u32 = 4;
+        const END_SAMP: u32 = 5;
+        const EOS: u32 = 6;
+        let mut entries: Vec<Option<&[u8]>> =
+            vec![None, None, None, None, None, None, None, Some(b"Read"), Some(b"File"), Some(b"Bash2"), Some(b"Bash")];
+        let fillers: Vec<Vec<u8>> = (0..96u8).map(|i| vec![b'a' + (i % 26), b'0' + (i % 10)]).collect();
+        entries.extend(fillers.iter().map(|f| Some(f.as_slice())));
+        let vocab = VocabBytes::from_test_entries(&entries);
+        let n = entries.len();
+        let req = serde_json::json!({"tools": [
+            {"type": "function", "function": {"name": "Read", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "ReadFile", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "Bash", "parameters": {"type": "object"}}},
+        ]});
+        let catalog = ToolCatalog::from_request(&req).expect("catalog");
+        for (temp, top_k) in [(0.0f32, 0usize), (0.0, 64), (0.7, 64), (1.0, 64)] {
+            let mut g = ToolCallGrammar::new(catalog.clone());
+            g.observe_token(MSG_MODEL, &vocab, MSG_MODEL, C_THINK, C_TEXT, C_TOOL, END_TOK, END_SAMP, EOS);
+            assert!(g.is_constrained());
+            // `Bash2` (never offered) and the fillers dominate; `Bash`, `Read` and `<|content_text|>` trail.
+            let mut logits: Vec<f32> = (0..n).map(|i| 20.0 - (i % 7) as f32 * 0.1).collect();
+            logits[9] = 40.0;
+            logits[10] = 12.0;
+            logits[7] = 11.0;
+            logits[C_TEXT as usize] = 2.0;
+            logits[END_TOK as usize] = 39.0;
+            let (nf, top) = topk_reference(&logits);
+            for seed in 0..8u64 {
+                let mut s_cpu = Sampler::new(temp, top_k, 0.95, 30.0, seed);
+                let mut s_gpu = Sampler::new(temp, top_k, 0.95, 30.0, seed);
+                let allow = |id: u32| g.allows_token(id, &vocab, END_TOK);
+                let cpu = s_cpu.sample_next_filtered(&logits, None, 30.0, allow).unwrap();
+                let gpu = match s_gpu.sample_next_filtered_from_topk(&top, n, nf, None, 30.0, allow).unwrap() {
+                    Some(t) => t,
+                    None => s_gpu.sample_next_filtered(&logits, None, 30.0, allow).unwrap(),
+                };
+                assert_eq!(gpu, cpu, "temp {temp} top_k {top_k} seed {seed}");
+                assert!([10, 7, C_TEXT, C_THINK].contains(&cpu), "temp {temp} top_k {top_k}: drew {cpu}");
+            }
+        }
+    }
+
     #[test]
     fn decode_topk_row_inverts_the_kernel_key() {
         let key = |x: f32| { let b = x.to_bits(); if b & 0x8000_0000 != 0 { !b } else { b | 0x8000_0000 } };
