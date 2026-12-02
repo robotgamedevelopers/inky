@@ -10657,6 +10657,343 @@ mod tests {
         cache.shutdown(&mut pools);
         assert_zero_pool_leaks(&pools);
     }
+
+    #[test]
+    fn multi_span_retained_stitches_retain_approx_prompt_and_reply_starts() {
+        let kvb = 1u32;
+        let ns = 5u64;
+        let mut pools = BlockPools::with_capacities(640, 256, kvb).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_kv_stitch(true);
+        cache.set_approx_retain(true);
+
+        let prefill_to = |cache: &mut ServeBlockCache,
+                          pools: &mut BlockPools,
+                          tbl: &mut BlockTable,
+                          st: &mut LaneBlockState,
+                          toks: &[u32],
+                          from: usize,
+                          to: usize,
+                          cs_tag: u8| {
+            let mut p = from;
+            while p < to {
+                let next = effective_pf_target(p, to).min(p + 512);
+                cache.ensure_span_blocks(pools, tbl, p, next - p).unwrap();
+                let lo_blk = p / BLOCK;
+                let hi_blk = (next - 1) / BLOCK;
+                for b in lo_blk..=hi_blk {
+                    let p0 = b * BLOCK;
+                    if p0 + BLOCK <= next {
+                        let fe = tbl.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().unwrap();
+                        stamp_test_full_block_rows(
+                            pools.full.slot_bytes_mut(fe.slot()).unwrap(),
+                            &toks[p0..p0 + BLOCK],
+                            kvb,
+                        );
+                    }
+                }
+                cache.finish_prefill_span(pools, tbl, st, toks, p, next - p, || fake_cs(cs_tag));
+                p = next;
+            }
+        };
+
+        // Seed 2 distinct exact stitch donors (`donor_a`, `donor_b`, each 3,200 tokens >= MIN_STITCH_TOKENS) in `ns`.
+        let donor_a: Vec<u32> = (0..3200u32).map(|i| 100_000 + i).collect();
+        let donor_b: Vec<u32> = (0..3200u32).map(|i| 200_000 + i).collect();
+        for (idx, (lead_base, donor, tail_base)) in
+            [(10_000u32, &donor_a, 40_000u32), (20_000u32, &donor_b, 50_000u32)].into_iter().enumerate()
+        {
+            let mut seed: Vec<u32> = (0..128u32).map(|i| lead_base + i).collect();
+            seed.extend_from_slice(donor);
+            seed.extend((0..129u32).map(|i| tail_base + i)); // 3,457 tokens -> exact PROMPT start at 3,456
+            let mut tbl_s = BlockTable::new(96).unwrap();
+            let mut st_s = LaneBlockState { namespace: ns, owner: 0, prompt_len: seed.len(), ..Default::default() };
+            prefill_to(&mut cache, &mut pools, &mut tbl_s, &mut st_s, &seed, 0, seed.len(), 0x10 + idx as u8);
+            cache.release_lane(&mut pools, &mut tbl_s, &mut st_s);
+        }
+        assert_eq!(cache.stats().start_points_saved, 4); // EVERY@2048 + PROMPT@3456 per seed
+
+        // Build 2-span prompt:
+        // - Span 1: `donor_a` at [256..3456) -> aligned shift (+128), zero-copy 10 blocks [1280..1920).
+        // - Span 2: `donor_b` at [3603..6803) -> unaligned shift (3603 % 64 == 19), row-copy 9 blocks [4672..5248).
+        // - Total prompt = 6,948 tokens -> `prompt_ckpt` = 6,912 (108 blocks + 36 tail tokens).
+        let build_prompt = |prefix_base: u32| -> Vec<u32> {
+            let mut p: Vec<u32> = (0..256u32).map(|i| prefix_base + i).collect();
+            p.extend_from_slice(&donor_a);
+            p.extend((0..147u32).map(|i| 400_000 + i));
+            p.extend_from_slice(&donor_b);
+            p.extend((0..145u32).map(|i| 500_000 + i));
+            p
+        };
+
+        let run_two_span_turn1 = |cache: &mut ServeBlockCache,
+                                  pools: &mut BlockPools,
+                                  owner: u64,
+                                  prompt: &[u32],
+                                  reply_len: usize|
+         -> Vec<u32> {
+            let plans = cache.plan_stitches(pools, ns, prompt, 0);
+            assert_eq!(plans.len(), 2, "must plan 2 disjoint stitch spans");
+            assert_eq!((plans[0].stitch_start, plans[0].heal_start), (1280, 1920));
+            assert_eq!((plans[1].stitch_start, plans[1].heal_start), (4672, 5248));
+
+            let mut tbl = BlockTable::new(160).unwrap();
+            let mut st = LaneBlockState { namespace: ns, owner, prompt_len: prompt.len(), ..Default::default() };
+            assert!(matches!(
+                cache.begin_admit_bind_in_namespace(pools, 0, &mut tbl, &mut st, ns, prompt),
+                AdmitBindOutcome::Immediate(None)
+            ));
+
+            prefill_to(cache, pools, &mut tbl, &mut st, prompt, 0, plans[0].stitch_start, 0x21);
+            let out1 = cache.apply_stitch_plan(pools, &mut tbl, &mut st, prompt, &plans[0]);
+            assert_eq!(out1, StitchApplyOutcome::Applied { stitched_tokens: 640, zero_copy_blocks: 10 });
+            assert!(st.stitched_approx && st.approx_path);
+            assert_eq!(st.sealed.len(), plans[0].heal_start / BLOCK);
+
+            prefill_to(cache, pools, &mut tbl, &mut st, prompt, plans[0].heal_start, plans[1].stitch_start, 0x22);
+            assert_eq!(st.sealed.len(), plans[1].stitch_start / BLOCK);
+
+            let out2 = cache.apply_stitch_plan(pools, &mut tbl, &mut st, prompt, &plans[1]);
+            assert_eq!(out2, StitchApplyOutcome::Applied { stitched_tokens: 576, zero_copy_blocks: 0 });
+            assert!(st.stitched_approx && st.approx_path);
+            assert_eq!(
+                st.sealed.len(),
+                plans[1].heal_start / BLOCK,
+                "second stitch span must extend state.sealed in twin approx_namespace"
+            );
+            for b in (plans[1].stitch_start / BLOCK)..(plans[1].heal_start / BLOCK) {
+                let fe = tbl.get(BlockKind::Full, BlockIndex::new(b as u32)).unwrap().unwrap();
+                assert_test_full_block_rows_match(
+                    pools.full.slot_bytes(fe.slot()).unwrap(),
+                    &prompt[b * BLOCK..(b + 1) * BLOCK],
+                    kvb,
+                );
+            }
+
+            prefill_to(cache, pools, &mut tbl, &mut st, prompt, plans[1].heal_start, prompt.len(), 0x23);
+            assert_eq!(st.prompt_saved_pos, 6912, "Turn 1 must retain PROMPT start at 6912 after 2 stitches");
+
+            let mut hist = prompt.to_vec();
+            for step in 0..reply_len {
+                let pos = prompt.len() + step;
+                hist.push(800_000 + step as u32);
+                cache.ensure_span_blocks(pools, &mut tbl, pos, 1).unwrap();
+                cache.finish_decode_span(pools, &mut tbl, &mut st, pos);
+                cache.seal_decode_block(pools, &tbl, &mut st, &hist, pos, || fake_cs(0x24));
+            }
+            cache.release_lane_with_toks(pools, &mut tbl, &mut st, Some(&hist), false);
+            hist
+        };
+
+        // Subcase 1a: < 64-token reply (20 tokens -> 6,968 < 6,976, zero decode blocks sealed) -> `hit_prompt_end`.
+        let owner_a = approx_twin("multi-stitch", ns, Some("card-a"));
+        let prompt_a1 = build_prompt(300_000);
+        let hist_a1 = run_two_span_turn1(&mut cache, &mut pools, owner_a, &prompt_a1, 20);
+        let mut turn_a2 = hist_a1.clone();
+        turn_a2.extend(900_000u32..900_080);
+        let obs_a2 = cache.observe_prior(owner_a, &turn_a2);
+        let mut tbl_a2 = BlockTable::new(160).unwrap();
+        let mut st_a2 = LaneBlockState { namespace: ns, owner: owner_a, ..Default::default() };
+        let out_a2 = cache.begin_admit_bind_in_namespace(&mut pools, 0, &mut tbl_a2, &mut st_a2, ns, &turn_a2);
+        let matched_a2 = match out_a2 {
+            AdmitBindOutcome::Immediate(Some((at, _))) => at,
+            other => panic!("expected Turn 2 approx bind at 6912, got {other:?}"),
+        };
+        assert_eq!(matched_a2, 6912);
+        assert!(st_a2.stitched_approx && st_a2.approx_path);
+        let (reason_a2, div_a2) =
+            ServeBlockCache::classify_observed_reuse(owner_a, matched_a2, false, obs_a2, &st_a2.sealed);
+        assert_eq!(reason_a2, "hit_prompt_end");
+        assert_eq!(div_a2, None);
+        cache.release_lane(&mut pools, &mut tbl_a2, &mut st_a2);
+
+        // Subcase 1b: >= 64-token reply (100 tokens -> 7,048, sealing decode blocks through 7,040) -> `hit_reply_end`.
+        let owner_b = approx_twin("multi-stitch", ns, Some("card-b"));
+        let prompt_b1 = build_prompt(310_000);
+        let hist_b1 = run_two_span_turn1(&mut cache, &mut pools, owner_b, &prompt_b1, 100);
+        let mut turn_b2 = hist_b1.clone();
+        turn_b2.extend(910_000u32..910_080);
+        let obs_b2 = cache.observe_prior(owner_b, &turn_b2);
+        let mut tbl_b2 = BlockTable::new(160).unwrap();
+        let mut st_b2 = LaneBlockState { namespace: ns, owner: owner_b, ..Default::default() };
+        let out_b2 = cache.begin_admit_bind_in_namespace(&mut pools, 0, &mut tbl_b2, &mut st_b2, ns, &turn_b2);
+        let matched_b2 = match out_b2 {
+            AdmitBindOutcome::Immediate(Some((at, _))) => at,
+            other => panic!("expected Turn 2 approx bind at 7040, got {other:?}"),
+        };
+        assert_eq!(matched_b2, 7040);
+        assert!(matched_b2 > prompt_b1.len());
+        assert!(st_b2.stitched_approx && st_b2.approx_path);
+        let (reason_b2, div_b2) =
+            ServeBlockCache::classify_observed_reuse(owner_b, matched_b2, false, obs_b2, &st_b2.sealed);
+        assert_eq!(reason_b2, "hit_reply_end");
+        assert_eq!(div_b2, None);
+        cache.release_lane(&mut pools, &mut tbl_b2, &mut st_b2);
+
+        // Exact namespace isolation: anonymous request sees zero approximate starts.
+        let mut tbl_exact = BlockTable::new(160).unwrap();
+        let mut st_exact = LaneBlockState { namespace: ns, owner: 0, ..Default::default() };
+        assert_eq!(cache.match_and_bind_in_namespace(&mut pools, &mut tbl_exact, &mut st_exact, ns, &turn_b2), None);
+
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    #[test]
+    fn multi_span_ikv_staged_stitches_extend_approx_chain_and_retain_reply_start() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = ScratchDir::new("ikv-multi-stitch");
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let kvb = 1u32;
+        let vocab = 262_144u32;
+        let model_fp = 0xfeed_face_cafe_beefu64;
+        let hmac_key = crate::ikv::IkvHmacKey::from_bytes(b"multi-stitch-ikv-hmac-key-32byte").unwrap();
+        let page_bytes = crate::blocks::BlockKind::Full.stride_bytes(kvb).unwrap() as usize;
+
+        let cart1_toks: Vec<u32> = (0..3200u32).map(|i| 120_000 + i).collect();
+        let cart2_toks: Vec<u32> = (0..3200u32).map(|i| 180_000 + i).collect();
+        for (fname, src_name, ctoks) in
+            [("alpha.ikv", "src/alpha.rs", &cart1_toks), ("beta.ikv", "src/beta.rs", &cart2_toks)]
+        {
+            let mut full_pages: Vec<Vec<u8>> = Vec::with_capacity(50);
+            for p in 0..50usize {
+                let mut page = vec![0u8; page_bytes];
+                stamp_test_full_block_rows(&mut page, &ctoks[p * BLOCK..(p + 1) * BLOCK], kvb);
+                full_pages.push(page);
+            }
+            crate::ikv::write_ikv_cartridge_raw(
+                &dir.0.join(fname),
+                src_name,
+                kvb,
+                vocab,
+                model_fp,
+                false,
+                16,
+                ctoks,
+                &full_pages,
+                Some(&hmac_key),
+            )
+            .unwrap();
+        }
+
+        let cat = Arc::new(crate::ikv::IkvCatalog::load_dir(&dir.0, kvb, vocab, model_fp, false, &hmac_key).unwrap());
+        assert_eq!(cat.len(), 2);
+
+        let mut pools = BlockPools::with_capacities(512, 192, kvb).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_kv_stitch(true);
+        cache.set_approx_retain(true);
+        cache.set_ikv_catalog(cat);
+        let owner = own(0, "card-ikv-multi");
+
+        let mut prompt: Vec<u32> = (0..83u32).map(|i| 4_000 + i).collect();
+        prompt.extend_from_slice(&cart1_toks);
+        prompt.extend((0..140u32).map(|i| 50_000 + i));
+        prompt.extend_from_slice(&cart2_toks);
+        prompt.extend((0..150u32).map(|i| 90_000 + i)); // 6,773 tokens; prompt_ckpt = 6,720
+
+        let plans = cache.plan_stitches(&pools, 0, &prompt, 0);
+        assert_eq!(plans.len(), 2, "must plan 2 staged .ikv stitch spans");
+        assert!(plans.iter().all(|p| matches!(p.source, StitchSource::Ikv { .. })));
+
+        let mut tbl = BlockTable::new(160).unwrap();
+        let mut st = LaneBlockState { namespace: 0, owner, prompt_len: prompt.len(), ..Default::default() };
+        let _ = cache.begin_admit_bind(&mut pools, 0, &mut tbl, &mut st, &prompt);
+
+        let prefill_step = |cache: &mut ServeBlockCache,
+                            pools: &mut BlockPools,
+                            tbl: &mut BlockTable,
+                            st: &mut LaneBlockState,
+                            from: usize,
+                            to: usize| {
+            let mut p = from;
+            while p < to {
+                let next = effective_pf_target(p, to).min(p + 512);
+                cache.ensure_span_blocks(pools, tbl, p, next - p).unwrap();
+                cache.finish_prefill_span(pools, tbl, st, &prompt, p, next - p, || fake_cs(0x55));
+                p = next;
+            }
+        };
+
+        prefill_step(&mut cache, &mut pools, &mut tbl, &mut st, 0, plans[0].stitch_start);
+        assert_eq!(
+            cache.start_stitch_plan(&mut pools, 0, &mut tbl, &mut st, &prompt, &plans[0]),
+            StitchStartOutcome::Staging
+        );
+        let done1 = loop {
+            let tbl_ptr: *mut BlockTable = &mut tbl;
+            let st_ptr: *mut LaneBlockState = &mut st;
+            let mut batch = cache.poll_ikv_stages(&mut pools, |l| (l == 0).then_some((&(), tbl_ptr, st_ptr)));
+            if let Some(c) = batch.pop() {
+                break c;
+            }
+            cache.wait_restore_activity(Duration::from_millis(50));
+        };
+        assert!(done1.stitched_tokens.is_some() && !done1.corrupt_fallback);
+        assert!(st.stitched_approx && st.approx_path);
+        assert_eq!(st.sealed.len(), plans[0].heal_start / BLOCK);
+
+        let resume1 = st.written;
+        prefill_step(&mut cache, &mut pools, &mut tbl, &mut st, resume1, plans[1].stitch_start);
+        assert_eq!(
+            cache.start_stitch_plan(&mut pools, 0, &mut tbl, &mut st, &prompt, &plans[1]),
+            StitchStartOutcome::Staging
+        );
+        let done2 = loop {
+            let tbl_ptr: *mut BlockTable = &mut tbl;
+            let st_ptr: *mut LaneBlockState = &mut st;
+            let mut batch = cache.poll_ikv_stages(&mut pools, |l| (l == 0).then_some((&(), tbl_ptr, st_ptr)));
+            if let Some(c) = batch.pop() {
+                break c;
+            }
+            cache.wait_restore_activity(Duration::from_millis(50));
+        };
+        assert!(done2.stitched_tokens.is_some() && !done2.corrupt_fallback);
+        assert!(st.stitched_approx && st.approx_path);
+        assert_eq!(
+            st.sealed.len(),
+            plans[1].heal_start / BLOCK,
+            "second staged .ikv stitch must extend state.sealed in twin approx_namespace"
+        );
+
+        let resume2 = st.written;
+        prefill_step(&mut cache, &mut pools, &mut tbl, &mut st, resume2, prompt.len());
+        assert_eq!(st.prompt_saved_pos, 6720);
+
+        let mut hist1 = prompt.clone();
+        for step in 0..90usize {
+            let pos = prompt.len() + step;
+            hist1.push(950_000 + step as u32);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+            cache.finish_decode_span(&mut pools, &mut tbl, &mut st, pos);
+            cache.seal_decode_block(&mut pools, &tbl, &mut st, &hist1, pos, || fake_cs(0x56));
+        }
+        cache.release_lane_with_toks(&mut pools, &mut tbl, &mut st, Some(&hist1), false);
+
+        let mut turn2 = hist1.clone();
+        turn2.extend(960_000u32..960_064);
+        let obs2 = cache.observe_prior(owner, &turn2);
+        let mut tbl2 = BlockTable::new(160).unwrap();
+        let mut st2 = LaneBlockState { namespace: 0, owner, ..Default::default() };
+        let out2 = cache.begin_admit_bind(&mut pools, 0, &mut tbl2, &mut st2, &turn2);
+        let matched2 = match out2 {
+            AdmitBindOutcome::Immediate(Some((at, _))) => at,
+            other => panic!("expected Turn 2 approx bind at 6848 after 2-span .ikv stitch, got {other:?}"),
+        };
+        assert_eq!(matched2, 6848);
+        assert!(st2.stitched_approx && st2.approx_path);
+        let (reason2, div2) = ServeBlockCache::classify_observed_reuse(owner, matched2, false, obs2, &st2.sealed);
+        assert_eq!(reason2, "hit_reply_end");
+        assert_eq!(div2, None);
+
+        cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
 }
 
 #[cfg(test)]
