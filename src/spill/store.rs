@@ -1130,18 +1130,25 @@ impl SpillStore {
 
     /// Apply bookkeeping (LRU touch, hit/miss/corrupt counters, and unlinking corrupt `.blk`
     /// files) for a [`RawDiskRead`] completed by a background restore worker.
+    ///
+    /// A read never adds a block to the index. The worker reads without the store, so its read
+    /// can arrive after the block was removed (a cancelled restore whose start was then restored
+    /// by another lane, trimmed, or collected): the file was open, the read succeeded, and the
+    /// file is gone. Only a block the index still holds has its size and LRU position updated.
     pub fn apply_raw_read(&mut self, key: SpillKey, raw: RawDiskRead) -> ReadOutcome {
         self.stats.read_us_total = self.stats.read_us_total.saturating_add(raw.elapsed_us);
         if let Some(file_len) = raw.observed_file_len {
-            let entry = self.entries.entry(key).or_insert(DiskEntry { bytes: 0, lru_seq: 0 });
-            self.used_bytes = self.used_bytes.saturating_sub(entry.bytes).saturating_add(file_len);
-            entry.bytes = file_len;
+            if let Some(entry) = self.entries.get_mut(&key) {
+                self.used_bytes = self.used_bytes.saturating_sub(entry.bytes).saturating_add(file_len);
+                entry.bytes = file_len;
+            }
         }
         match &raw.outcome {
             ReadOutcome::Hit(_) => {
                 let seq = self.next_lru();
-                let entry = self.entries.entry(key).or_insert(DiskEntry { bytes: 0, lru_seq: 0 });
-                entry.lru_seq = seq;
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.lru_seq = seq;
+                }
                 self.stats.reads_hit += 1;
                 if let Some(file_len) = raw.observed_file_len {
                     self.stats.bytes_read = self.stats.bytes_read.saturating_add(file_len);
