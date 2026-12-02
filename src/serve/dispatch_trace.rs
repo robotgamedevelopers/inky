@@ -298,42 +298,38 @@ impl DispatchTrace {
     /// [`Self::line`] with the line's `seq` and the dropped count so far passed to `body`, all in
     /// one critical section. `last` makes it the final line: nothing is written after it.
     fn line_at(&self, kind: &str, force: bool, last: bool, body: impl FnOnce(&mut Vec<u8>, u64, u64)) {
-        let batch = {
-            let mut b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
-            if b.ended {
-                return;
-            }
-            b.ended = last;
-            let seq = b.seq;
-            b.seq += 1;
-            let mono = self.origin.elapsed().as_micros() as u64;
-            if b.bytes.len() >= MAX_BUFFERED_BYTES {
-                b.dropped += 1;
-            } else {
-                let start = b.bytes.len();
-                let _ = write!(b.bytes, r#"{{"t":"{kind}","seq":{seq},"epoch_us":{},"mono_us":{mono}"#, epoch_us());
-                let dropped = b.dropped;
-                body(&mut b.bytes, seq, dropped);
-                b.bytes.extend_from_slice(b"}\n");
-                debug_assert!(b.bytes.len() > start);
-                b.batch_lines += 1;
-                b.oldest_us.get_or_insert(mono);
-            }
-            let due = force
-                || last
-                || b.bytes.len() >= FLUSH_BYTES
-                || b.oldest_us.is_some_and(|t| mono.saturating_sub(t) >= FLUSH_US);
-            if due && b.batch_lines > 0 {
-                b.oldest_us = None;
-                let lines = std::mem::take(&mut b.batch_lines);
-                Some((lines, std::mem::replace(&mut b.bytes, Vec::with_capacity(FLUSH_BYTES * 2))))
-            } else {
-                None
-            }
-        };
-        if let Some((lines, bytes)) = batch {
+        // The batch is handed to the sink under the same lock, so batches reach the file in `seq`
+        // order (the recorder's sink only enqueues, without blocking).
+        let mut b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        if b.ended {
+            return;
+        }
+        b.ended = last;
+        let seq = b.seq;
+        b.seq += 1;
+        let mono = self.origin.elapsed().as_micros() as u64;
+        if b.bytes.len() >= MAX_BUFFERED_BYTES {
+            b.dropped += 1;
+        } else {
+            let start = b.bytes.len();
+            let _ = write!(b.bytes, r#"{{"t":"{kind}","seq":{seq},"epoch_us":{},"mono_us":{mono}"#, epoch_us());
+            let dropped = b.dropped;
+            body(&mut b.bytes, seq, dropped);
+            b.bytes.extend_from_slice(b"}\n");
+            debug_assert!(b.bytes.len() > start);
+            b.batch_lines += 1;
+            b.oldest_us.get_or_insert(mono);
+        }
+        let due = force
+            || last
+            || b.bytes.len() >= FLUSH_BYTES
+            || b.oldest_us.is_some_and(|t| mono.saturating_sub(t) >= FLUSH_US);
+        if due && b.batch_lines > 0 {
+            b.oldest_us = None;
+            let lines = std::mem::take(&mut b.batch_lines);
+            let bytes = std::mem::replace(&mut b.bytes, Vec::with_capacity(FLUSH_BYTES * 2));
             if !(self.sink)(epoch_us() / 1000, bytes) {
-                self.buf.lock().unwrap_or_else(|e| e.into_inner()).dropped += lines;
+                b.dropped += lines;
             }
         }
     }
