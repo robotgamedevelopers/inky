@@ -2,11 +2,25 @@
 \* TLA+ model of `INK_KV_POOL_BYTES` (`ServePoolBudget::compute`,
 \* `Engine::checked_capped_serve_block_pool_counts_for`, `pooled_context`,
 \* HTTP 400 over-pool refusal, and eviction-before-deferral under a fixed shared pool).
+\*
+\* The pool's budget is what the working set has left after the lanes' non-KV bytes and the host bytes the block
+\* cache may fill with saved work (`INK_MAX_RETAINED_HOST_BYTES` when set, else the recommended carve). Host and GPU
+\* memory are one physical memory, so `HostRetentionInsideBudget` requires lanes, pool and host budget to fit
+\* `AvailBudget` together. A `PoolCapBytes` at or above `AvailBudget` never binds: the pool is the automatic budget.
+\*
+\* Reversed witnesses for the host budget:
+\* - `"ignore_host_override"` (`KvPoolCapIgnoreHostOverride.cfg`, automatic pool) -> violates `HostRetentionInsideBudget`
+\* - `"ignore_host_override"` (`KvPoolCapIgnoreHostOverrideCapped.cfg`, a cap above what the override leaves)
+\*   -> violates `HostRetentionInsideBudget`
+\* Before the fix the pool gave up only the recommended carve whatever the override said: on 2026-12-02 a 128 GB
+\* M5 Max with a 28 GiB override wired a 97 GB pool beside a 20 GB model and went to swap.
 
 EXTENDS Integers, FiniteSets, Sequences, TLC
 
 CONSTANTS
     AvailBudget,
+    RecommendedHost,
+    HostOverride,
     NonKvPerLane,
     WinCost,
     FullCost,
@@ -20,6 +34,8 @@ CONSTANTS
 
 ASSUME
     /\ AvailBudget >= 1
+    /\ RecommendedHost >= 0
+    /\ HostOverride >= 0
     /\ NonKvPerLane >= 1
     /\ WinCost >= 1
     /\ FullCost >= 1
@@ -32,6 +48,7 @@ ASSUME
     /\ Bug \in {
            "none",
            "lanes_times_ctx_clamp",
+           "ignore_host_override",
            "starve_window",
            "admit_over_pool",
            "defer_without_evict",
@@ -54,10 +71,26 @@ AfterNonKvBudget ==
     THEN AvailBudget - EffectiveLanes * NonKvPerLane
     ELSE 0
 
-EffectivePoolBudget == Min(PoolCapBytes, AfterNonKvBudget)
+\* Host bytes the block cache may fill: the override when set (`HostOverride > 0`), else the recommended carve
+\* (`ServeBlockCache::recommended_host_budget_bytes`: 1/32 of `AfterNonKvBudget`, between 16 MiB and 512 MiB).
+HostRetention == IF HostOverride > 0 THEN HostOverride ELSE RecommendedHost
+
+\* What the pool gives up for it. The bug took out the recommended carve whatever the override said.
+PoolHostCarve == IF Bug = "ignore_host_override" THEN RecommendedHost ELSE HostRetention
+
+AutoPoolBudget ==
+    IF AfterNonKvBudget > PoolHostCarve
+    THEN AfterNonKvBudget - PoolHostCarve
+    ELSE 0
+
+EffectivePoolBudget == Min(PoolCapBytes, AutoPoolBudget)
 
 SlidingWinFloor == WindowBlocks + 2
 PairCost == WinCost + FullCost
+
+\* A server whose host budget leaves no room for one window and one full block refuses to start
+\* (`Engine::plan_serve_block_pools_for` on the budget `ServePoolBudget::compute` hands it).
+ASSUME AfterNonKvBudget >= HostRetention + PairCost
 
 WinSlots ==
     IF Bug = "starve_window"
@@ -214,6 +247,10 @@ PoolCapRespected ==
     sized =>
         (/\ WinSlots * WinCost + FullSlots * FullCost <= EffectivePoolBudget
          /\ EffectiveLanes * NonKvPerLane + WinSlots * WinCost + FullSlots * FullCost <= AvailBudget)
+
+HostRetentionInsideBudget ==
+    sized =>
+        EffectiveLanes * NonKvPerLane + WinSlots * WinCost + FullSlots * FullCost + HostRetention <= AvailBudget
 
 LanesUnclampedWhenCapFits ==
     (sized /\ ConfiguredLanes * (NonKvPerLane + WinCost + FullCost) <= AvailBudget)
