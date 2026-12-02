@@ -3154,6 +3154,7 @@ fn scheduler(
                         live.step_pool_deferrals.store(s, Ordering::Relaxed);
                         metrics.lock().unwrap_or_else(|e| e.into_inner()).step_deferrals = s;
                         pool_deferred[i] = true;
+                        planner.unserve(i);
                     }
                     for (i, msg) in to_fail {
                         lanes[i].fail(eng, &mut cache, msg, metrics, &mut tick_seq);
@@ -3928,6 +3929,7 @@ fn scheduler(
                             live.step_pool_deferrals.store(s, Ordering::Relaxed);
                             metrics.lock().unwrap_or_else(|e| e.into_inner()).step_deferrals = s;
                             pool_deferred[i] = true;
+                            planner.unserve(i);
                         }
                         for (i, msg) in to_fail {
                             lanes[i].fail(eng, &mut cache, msg, metrics, &mut tick_seq);

@@ -2446,6 +2446,8 @@ pub enum StepClass {
 pub struct ServeStepPlanner {
     states: Vec<LaneState>,
     wait_ticks: Vec<u32>,
+    /// Each lane's age before the current plan picked it (read by `unserve`).
+    planned_age: Vec<u32>,
     in_step: Vec<usize>,
     max_bypass: u32,
     /// Target percent of charged step time (each step capped at 4 s) for prefill while both classes are runnable (0 = ticks only).
@@ -2468,6 +2470,7 @@ impl ServeStepPlanner {
         Self {
             states: vec![LaneState::Idle; nlanes],
             wait_ticks: vec![0; nlanes],
+            planned_age: vec![0; nlanes],
             in_step: Vec::new(),
             max_bypass,
             prefill_share: 0,
@@ -2607,9 +2610,15 @@ impl ServeStepPlanner {
         }
     }
 
-    /// Serve picked `lane` for this step but could not run it (its blocks were not there).
+    /// Serve picked `lane` for this step but could not run it (its blocks were not there, so it is
+    /// now pool-deferred). It was not served, so it counts as bypassed: its age before the plan
+    /// plus one, at most `W`, instead of restarting at 0 behind the lanes that did run. While it
+    /// stays deferred the next plan rests it at `W - 1` (`Rested` in specs/ServeStepBypass.tla);
+    /// woken, it is first in line. A lane outside the step is unchanged.
     pub fn unserve(&mut self, lane: usize) {
-        let _ = lane;
+        if self.states[lane] == LaneState::InStep && self.in_step.contains(&lane) {
+            self.wait_ticks[lane] = self.planned_age[lane].saturating_add(1).min(self.max_bypass);
+        }
     }
 
     /// Deterministically plan the next GPU step (GPU-time share with strict starvation ceiling `W`):
@@ -2828,6 +2837,7 @@ impl ServeStepPlanner {
         let chosen_set: BTreeSet<usize> = chosen.iter().copied().collect();
         for &i in &chosen {
             self.states[i] = LaneState::InStep;
+            self.planned_age[i] = self.wait_ticks[i];
             self.wait_ticks[i] = 0;
         }
         // Same-class lanes left out ran out of room: the prefill cap when it shortened this step.

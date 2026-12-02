@@ -1409,3 +1409,24 @@ fn unserve_ignores_lanes_outside_the_step() {
     p.complete_step();
     assert_eq!(p.state(0), LaneState::Ready);
 }
+
+/// Woken straight away (the blocks it lacked were freed by the step that ran), a deferred lane
+/// at the ceiling is still at the ceiling and runs next.
+#[test]
+fn deferred_lane_woken_at_once_runs_next() {
+    const W: u32 = 4;
+    let mut p = ServeStepPlanner::new(2, W);
+    p.on_admit(0);
+    p.on_admit(1);
+    let prefill = ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 16, has_pending_decode: false };
+    let decode = ServeLaneInput { runnable: true, n_past: 100, pf_end: 100, has_pending_decode: true };
+    for _ in 0..W {
+        p.plan_and_begin_step(&[prefill, decode], 4096, 64);
+        p.complete_step();
+    }
+    assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Prefill(_))));
+    p.unserve(0);
+    p.complete_step();
+    assert_eq!(p.wait_ticks(0), W);
+    assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Prefill(_))));
+}
