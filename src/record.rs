@@ -102,6 +102,12 @@ pub struct ResponseMetrics {
     pub think_budget_hit: Option<bool>,
     /// Thinking token count at which `ThinkBudget` fired, when `think_budget_hit == Some(true)`.
     pub think_budget_at: Option<usize>,
+    /// Thinking budget the turn ran with after answer room lowered it (absent when unlimited).
+    pub think_budget_effective: Option<usize>,
+    /// Answer/tool body tokens emitted after the forced thinking close, when `think_budget_hit == Some(true)`.
+    pub thinking_cap_answer_tokens: Option<usize>,
+    /// Whether a tool call followed the forced thinking close, when `think_budget_hit == Some(true)`.
+    pub thinking_cap_tool_call: Option<bool>,
     /// Active scheduler phase (`"queue"`, `"restore"`, `"prefill"`, `"decode"`) when a `499` turn stopped.
     pub cancel_phase: Option<String>,
     /// Prompt token positions ready (`n_past`) when the turn finished or was cancelled.
@@ -157,6 +163,15 @@ impl ResponseMetrics {
         }
         if let Some(think_budget_at) = self.think_budget_at {
             response["think_budget_at"] = json!(think_budget_at);
+        }
+        if let Some(v) = self.think_budget_effective {
+            response["think_budget_effective"] = json!(v);
+        }
+        if let Some(v) = self.thinking_cap_answer_tokens {
+            response["thinking_cap_answer_tokens"] = json!(v);
+        }
+        if let Some(v) = self.thinking_cap_tool_call {
+            response["thinking_cap_tool_call"] = json!(v);
         }
         if let Some(cancel_phase) = &self.cancel_phase {
             response["cancel_phase"] = json!(cancel_phase);
@@ -239,6 +254,12 @@ impl ResponseMetrics {
             .map(|x| x.as_bool().ok_or("invalid response.think_budget_hit"))
             .transpose()?;
         let think_budget_at = parse_opt_usize("think_budget_at")?;
+        let think_budget_effective = parse_opt_usize("think_budget_effective")?;
+        let thinking_cap_answer_tokens = parse_opt_usize("thinking_cap_answer_tokens")?;
+        let thinking_cap_tool_call = obj
+            .get("thinking_cap_tool_call")
+            .map(|x| x.as_bool().ok_or("invalid response.thinking_cap_tool_call"))
+            .transpose()?;
         let cancel_phase = obj
             .get("cancel_phase")
             .map(|x| x.as_str().map(str::to_owned).ok_or("invalid response.cancel_phase"))
@@ -263,6 +284,9 @@ impl ResponseMetrics {
             answer_tokens,
             think_budget_hit,
             think_budget_at,
+            think_budget_effective,
+            thinking_cap_answer_tokens,
+            thinking_cap_tool_call,
             cancel_phase,
             prefilled_tokens,
             client_request_id,

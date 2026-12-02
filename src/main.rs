@@ -103,7 +103,9 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     wall-time split (default 0.6; 0 = prefill only after 16 bypassed steps)
   --effort E        default reasoning effort (default low)
   --thinking-budget N
-                    hard cap on thinking tokens before forcing <|end_message|> (default 0 = unlimited)
+                    hard cap on thinking tokens; at the cap thinking is closed and the answer or tool
+                    call follows, and the cap is lowered to keep answer room in max_tokens
+                    (default 0 = unlimited)
   --loopcd OMEGA    default adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
   --record-dir DIR  record requests and response metrics as cards-YYYYMMDD.jsonl in DIR
   --record-max-bytes N

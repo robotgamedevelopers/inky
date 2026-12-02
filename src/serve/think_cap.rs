@@ -1,0 +1,135 @@
+//! What happens when a turn's thinking reaches its budget.
+//!
+//! The Inkling chat template writes each part of a model turn as its own message:
+//! `<|message_model|>[name]<|content_thinking|>...<|end_message|><|message_model|>[tool]<|content_invoke_tool_json|>...`.
+//! A forced close therefore ends the thinking message with `<|end_message|>` and opens the next model message
+//! with `<|message_model|>`, so the model picks the header (a tool name or `<|content_text|>`) itself and the
+//! tool grammar sees a normal tool span. An optional bridge, a short sentence written inside the thinking
+//! message before the close, tells the model to act rather than narrate a plan.
+//!
+//! Answer room: a budget the client's `max_tokens` (or `-n`) cannot honour while leaving `answer_room`
+//! tokens for the answer is lowered so the room exists, so a capped turn never ends at length inside thinking.
+
+use std::sync::Arc;
+
+use super::Specials;
+
+/// Answer tokens kept free after a forced close unless `INK_THINKING_ANSWER_ROOM` says otherwise.
+pub(super) const DEFAULT_ANSWER_ROOM: usize = 1024;
+
+/// Written inside the thinking message before the forced close (`INK_THINKING_CAP_BRIDGE`; empty disables).
+pub(super) const DEFAULT_BRIDGE: &str =
+    "\n\nThinking budget reached. I act now: call the needed tool directly, or answer if no tool is needed.";
+
+/// Tokens the model spends opening its thinking message (`<|message_model|><|content_thinking|>`), which
+/// count against `max_tokens` but not against the thinking budget.
+const THINK_OPEN: usize = 2;
+
+#[derive(Clone, Debug)]
+pub(super) struct ThinkCapPolicy {
+    pub(super) answer_room: usize,
+    /// The whole forced sequence: bridge tokens, then `<|end_message|>`, then `<|message_model|>`.
+    pub(super) close: Arc<[u32]>,
+}
+
+impl Default for ThinkCapPolicy {
+    /// Default room, no bridge; an empty `close` means `[<|end_message|>, <|message_model|>]`.
+    fn default() -> Self {
+        Self { answer_room: DEFAULT_ANSWER_ROOM, close: Arc::from([]) }
+    }
+}
+
+impl ThinkCapPolicy {
+    pub(super) fn new(answer_room: usize, bridge: &[u32], sp: &Specials) -> Self {
+        Self { answer_room, close: close_sequence(bridge, sp).into() }
+    }
+
+    /// Reads `INK_THINKING_ANSWER_ROOM` and `INK_THINKING_CAP_BRIDGE` (internal developer settings).
+    pub(super) fn from_env(tk: &crate::tokenizer::Tokenizer, sp: &Specials) -> Result<Self, String> {
+        let answer_room = match std::env::var("INK_THINKING_ANSWER_ROOM") {
+            Ok(v) => v
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("INK_THINKING_ANSWER_ROOM must be a whole number of tokens, got {v:?}"))?,
+            Err(_) => DEFAULT_ANSWER_ROOM,
+        };
+        let bridge_text = std::env::var("INK_THINKING_CAP_BRIDGE").unwrap_or_else(|_| DEFAULT_BRIDGE.to_string());
+        // Plain text only: a control-token spelling in the bridge stays ordinary text.
+        let bridge = tk.encode(&bridge_text, false);
+        Ok(Self::new(answer_room, &bridge, sp))
+    }
+}
+
+/// `bridge ++ [<|end_message|>, <|message_model|>]`: closes the thinking message as the template does and
+/// opens the next model message, so a tool call or a text answer follows and the turn cannot end empty.
+pub(super) fn close_sequence(bridge: &[u32], sp: &Specials) -> Vec<u32> {
+    let mut v = Vec::with_capacity(bridge.len() + 2);
+    v.extend_from_slice(bridge);
+    v.push(sp.end);
+    v.push(sp.msg_model);
+    v
+}
+
+/// The thinking budget this turn actually runs with, and whether answer room lowered it.
+///
+/// `budget == 0` (unlimited) is left alone. Otherwise the budget is lowered so that the thinking open, the
+/// thinking itself, the forced close and `answer_room` answer tokens all fit in `max_gen`. When `max_gen` is
+/// too small for the full room, the answer gets half of what is left and thinking at least one token.
+pub(super) fn effective_budget(budget: usize, max_gen: usize, answer_room: usize, close_len: usize) -> (usize, bool) {
+    if budget == 0 {
+        return (0, false);
+    }
+    let room = answer_room.min(max_gen / 2);
+    let limit = max_gen.saturating_sub(THINK_OPEN.saturating_add(close_len).saturating_add(room)).max(1);
+    if limit < budget { (limit, true) } else { (budget, false) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_pin_keeps_its_budget() {
+        // -n 20480 with --thinking-budget 16384 leaves 4,096 - 2 - close for the answer: no lowering.
+        assert_eq!(effective_budget(16_384, 20_480, 1024, 30), (16_384, false));
+    }
+
+    #[test]
+    fn small_max_tokens_lowers_the_budget_to_keep_answer_room() {
+        // Client sends max_tokens 4096 against a 16,384 budget: thinking stops at 4096 - 2 - 30 - 1024.
+        assert_eq!(effective_budget(16_384, 4096, 1024, 30), (3040, true));
+        // Exactly at the boundary: no lowering.
+        assert_eq!(effective_budget(3040, 4096, 1024, 30), (3040, false));
+        assert_eq!(effective_budget(3041, 4096, 1024, 30), (3040, true));
+    }
+
+    #[test]
+    fn tiny_max_tokens_splits_what_is_left() {
+        // max_tokens 100: room is 50, thinking gets 100 - 2 - 2 - 50 = 46.
+        assert_eq!(effective_budget(16_384, 100, 1024, 2), (46, true));
+        // Nothing left after the close: thinking still gets one token so the close fires at once.
+        assert_eq!(effective_budget(16_384, 3, 1024, 2), (1, true));
+        assert_eq!(effective_budget(16_384, 0, 1024, 2), (1, true));
+    }
+
+    #[test]
+    fn unlimited_budget_and_zero_room() {
+        assert_eq!(effective_budget(0, 100, 1024, 2), (0, false));
+        // Room 0 still reserves the thinking open and the close.
+        assert_eq!(effective_budget(16_384, 1000, 0, 2), (996, true));
+        assert_eq!(effective_budget(usize::MAX, usize::MAX, usize::MAX, usize::MAX), (1, true));
+    }
+
+    #[test]
+    fn close_sequence_ends_thinking_then_opens_the_next_model_message() {
+        let tk = crate::tokenizer::Tokenizer::for_byte_test();
+        let sp = Specials::try_from_tokenizer(&tk).unwrap();
+        assert_eq!(close_sequence(&[], &sp), vec![sp.end, sp.msg_model]);
+        let bridge = tk.encode("Act now.", false);
+        let seq = close_sequence(&bridge, &sp);
+        assert_eq!(&seq[..bridge.len()], &bridge[..]);
+        assert_eq!(&seq[bridge.len()..], &[sp.end, sp.msg_model]);
+        let text: Vec<u8> = seq.iter().flat_map(|&t| tk.decode_bytes(t)).collect();
+        assert_eq!(String::from_utf8(text).unwrap(), "Act now.<|end_message|><|message_model|>");
+    }
+}
