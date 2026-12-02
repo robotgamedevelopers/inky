@@ -375,8 +375,13 @@ fn ink_file_reuse(value: Result<String, std::env::VarError>) -> Result<bool, Str
 /// `INK_RELEASE_SUPERSEDED_STARTS`: internal experiment switch (AGENTS.md rule 2). 1: when a card's turn
 /// completes, the approximate starts of its earlier turns are released (each pins 16 window slots; the
 /// turn's own prompt-end and turn-end starts keep the K/V); unset or 0, off.
-fn ink_release_superseded_starts(_value: Result<String, std::env::VarError>) -> Result<bool, String> {
-    Ok(false)
+fn ink_release_superseded_starts(value: Result<String, std::env::VarError>) -> Result<bool, String> {
+    let parse = |name: &str, value: &str| match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("{name} must be 0 or 1")),
+    };
+    Ok(ink_switch("INK_RELEASE_SUPERSEDED_STARTS", value, parse)?.unwrap_or(false))
 }
 
 /// `INK_REQUEST_FAIRNESS`: internal experiment switch (AGENTS.md rule 2). 1: record per-request

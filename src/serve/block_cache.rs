@@ -5205,8 +5205,41 @@ impl ServeBlockCache {
     /// conversation under the same card id, every exact start, and the chain of a turn that was cancelled or
     /// never finished its prompt (its retry may need the turn before) are left to the LRU.
     /// specs/KvWindowPins.tla (`ChainPinsBounded`, `CompletedTurnKeepsItsStart`, `CancelledTurnKeepsItsStart`).
-    fn release_superseded_turn_starts(&mut self, _pools: &mut BlockPools, _state: &LaneBlockState, _cancelled: bool) {
-        let _ = (self.release_superseded_starts, EvictCause::Superseded);
+    fn release_superseded_turn_starts(&mut self, pools: &mut BlockPools, state: &LaneBlockState, cancelled: bool) {
+        if !self.release_superseded_starts
+            || cancelled
+            || !state.approx_path
+            || state.owner == 0
+            || state.written < state.prompt_len
+        {
+            return;
+        }
+        let ns = approx_namespace(state.namespace, state.owner);
+        let keep = [state.prompt_saved_id, state.reply_saved_id];
+        // The deepest start this turn keeps in the twin, and only when it is on this lane's chain.
+        let Some(kept_blocks) = keep
+            .iter()
+            .flatten()
+            .filter_map(|sid| {
+                let st = self.starts.get(sid)?;
+                let blocks = st.pos / BLOCK;
+                (st.approx && st.namespace == ns && blocks > 0 && state.sealed.get(blocks - 1) == Some(sid))
+                    .then_some(blocks)
+            })
+            .max()
+        else {
+            return;
+        };
+        let superseded: Vec<SealedId> = state.sealed[..kept_blocks - 1]
+            .iter()
+            .copied()
+            .filter(|sid| {
+                !keep.contains(&Some(*sid)) && self.starts.get(sid).is_some_and(|st| st.approx && st.namespace == ns)
+            })
+            .collect();
+        for sid in superseded {
+            self.evict_start_inner(pools, sid, false, None, EvictCause::Superseded);
+        }
     }
 
     /// Release a conversation's earlier approximate starts when its turn completes

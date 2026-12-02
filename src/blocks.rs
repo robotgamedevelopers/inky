@@ -3031,8 +3031,8 @@ impl BlockPool {
 
     /// Free slots (nothing references them and their generation can advance), counted lowest first and
     /// no further than `limit`: `min(limit, free slots)`. A caller that needs `limit` slots stops there.
-    pub fn count_free_up_to(&self, _limit: usize) -> usize {
-        0
+    pub fn count_free_up_to(&self, limit: usize) -> usize {
+        self.slots.iter().filter(|rec| rec.refs == 0 && rec.generation < u32::MAX).take(limit).count()
     }
 
     pub fn has_gpu_storage(&self) -> bool {
