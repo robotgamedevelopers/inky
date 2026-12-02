@@ -2535,7 +2535,8 @@ fn run(o: &Opts) -> Result<(), String> {
     if std::env::var("INK_KV_PREALLOC").is_ok() {
         sess.run().reserve(o.ctx, false);
     } // dev: no cache growth (to compare against)
-    let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, resolve_seed(o.seed));
+    let mut sampler =
+        Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, resolve_seed(o.seed)).with_never(tk.endoftext());
     sess.run().prepare(toks.len(), toks.len())?; // working memory for this prompt, mapped before the prefill starts
     let first = sess.prefill(&toks)?;
     let mut out = std::io::stdout();
@@ -2567,7 +2568,8 @@ fn chat(o: &Opts) -> Result<(), String> {
     eng.set_loopcd_omega(o.loopcd_omega);
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
-    let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, resolve_seed(o.seed));
+    let mut sampler =
+        Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, resolve_seed(o.seed)).with_never(tk.endoftext());
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     eprintln!(

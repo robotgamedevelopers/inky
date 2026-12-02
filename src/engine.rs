@@ -137,7 +137,8 @@ impl DecodeStep<'_> {
 
 /// process-wide default for `Engine::load`: the opt-in 8-bit K/V cache (`--kv8`)
 pub static KV8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// process-wide default for `Engine::load`: the opt-in 4-bit WHT + Lloyd-Max K/V cache (`--kv4`; fleet default remains `--kv8` until full replay sweep)
+/// process-wide default for `Engine::load`: the 4-bit WHT + Lloyd-Max K/V cache (`--kv4`), the default since v2.0.0
+/// (`--exact`, `--fp16` and `--kv8` override it)
 pub static KV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// process-wide default for `Engine::load`: lossless and fully deterministic mode (`--exact`),
 /// using the pre-v2.0.2 deterministic prefill path instead of tensor-core prefill attention.
@@ -1427,6 +1428,8 @@ struct SampArgs {
     seed_hi: u32,
     pos: u32,
     ban_tok: u32,
+    /// [`Engine::set_never_token`]'s token, masked like `ban_tok` (`u32::MAX` = none)
+    never_tok: u32,
     temp: f32,
     softcap: f32,
 }
@@ -1485,7 +1488,8 @@ struct DSparkSpanDesc {
     base_pos: u32,
     ban_tok: u32,
     temp: f32,
-    pad1: u32,
+    /// [`Engine::set_never_token`]'s token, masked like `ban_tok` (`u32::MAX` = none)
+    never_tok: u32,
     pad2: u32,
 }
 #[repr(C)]
@@ -1947,6 +1951,8 @@ pub struct Engine {
     blocked_slab: Rc<RefCell<BlockedSlab>>,
     /// Maximum adaptive LoopCD contrast weight (`0.0` = disabled, `0.0..=4.0`).
     loopcd_omega: Cell<f32>,
+    /// A token the GPU samplers (`k_gumbel`, `k_dspark_reject`) never draw (`<|endoftext|>`; `u32::MAX` = none).
+    never_tok: Cell<u32>,
     /// Command buffers `encode_decode_chunked` committed for the step in flight, in queue order; drained by
     /// `finish_decode_chunks` (specs/ChunkedCommit.tla).
     early_cbs: RefCell<Vec<CmdBuf>>,
@@ -4067,6 +4073,11 @@ impl Engine {
             self.reserve_loopcd_weak(1);
         }
     }
+    /// Never let the GPU samplers draw `tok` (`<|endoftext|>`), as [`crate::sampler::Sampler::with_never`] does on
+    /// the CPU.
+    pub fn set_never_token(&self, tok: Option<u32>) {
+        self.never_tok.set(tok.unwrap_or(u32::MAX));
+    }
     /// Current default adaptive LoopCD-Logits contrast weight (`0.0` = disabled).
     pub fn loopcd_omega(&self) -> f32 {
         self.loopcd_omega.get()
@@ -4486,6 +4497,7 @@ impl Engine {
             seed_hi: (seed >> 32) as u32,
             pos: pos as u32,
             ban_tok: ban_tok.unwrap_or(u32::MAX),
+            never_tok: self.never_tok.get(),
             temp,
             softcap: self.effective_sampler_softcap(row),
         };
@@ -4563,6 +4575,7 @@ impl Engine {
                 seed_hi: (item.seed >> 32) as u32,
                 pos: item.pos as u32,
                 ban_tok: item.ban_tok.unwrap_or(u32::MAX),
+                never_tok: self.never_tok.get(),
                 temp: item.temp,
                 softcap: self.effective_sampler_softcap(item.span_idx),
             };
@@ -6767,6 +6780,7 @@ impl Engine {
             block_pool,
             blocked_slab,
             loopcd_omega: Cell::new(0.0),
+            never_tok: Cell::new(u32::MAX),
             early_cbs: RefCell::new(Vec::new()),
             guided_logit_rows: Cell::new(0),
             lg_weak: RefCell::new(None),
@@ -6946,7 +6960,7 @@ impl Engine {
                 base_pos: s.base_pos,
                 ban_tok: s.ban_tok.unwrap_or(u32::MAX),
                 temp: s.temp,
-                pad1: 0,
+                never_tok: self.never_tok.get(),
                 pad2: 0,
             });
         }

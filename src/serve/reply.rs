@@ -3,14 +3,18 @@
 use super::{Specials, Tokenizer};
 use serde_json::{json, Value};
 
-enum ReplyPart { Text(String), Thinking(String), Tool(String, Value) }
+/// `Tool`'s flag: its arguments did not parse and went out as `{"_unparsed": ...}`. `Truncated`: the reply ended
+/// inside a tool body, which never becomes a call.
+enum ReplyPart { Text(String), Thinking(String), Tool(String, Value, bool), Truncated }
 
-fn parse_tool_call(header: &[u8], body: &[u8]) -> (String, Value) {
+/// The call's name and arguments, and whether the arguments fell back to `{"_unparsed": <text>}`.
+fn parse_tool_call(header: &[u8], body: &[u8]) -> (String, Value, bool) {
     let s = String::from_utf8_lossy(body);
     let v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
     let name = v["name"].as_str().map(str::to_owned).unwrap_or_else(|| String::from_utf8_lossy(header).into_owned());
-    let args = if v["args"].is_object() { v["args"].clone() } else { json!({"_unparsed": s}) };
-    (name, args)
+    let parsed = v["args"].is_object();
+    let args = if parsed { v["args"].clone() } else { json!({"_unparsed": s}) };
+    (name, args, !parsed)
 }
 
 /// Visit complete blocks in generation order. Final text is retained on length stops;
@@ -49,8 +53,8 @@ fn visit_reply(tk: &Tokenizer, sp: &Specials, toks: &[u32], mut emit: impl FnMut
             match mode {
                 M::Text | M::Think => flush_open(&mode, &mut cur, &mut text_acc, &mut emit),
                 M::Tool if ends => {
-                    let (name, args) = parse_tool_call(&header, &cur);
-                    emit(ReplyPart::Tool(name, args));
+                    let (name, args, unparsed) = parse_tool_call(&header, &cur);
+                    emit(ReplyPart::Tool(name, args, unparsed));
                     cur.clear();
                 }
                 _ => cur.clear(),
@@ -62,7 +66,22 @@ fn visit_reply(tk: &Tokenizer, sp: &Specials, toks: &[u32], mut emit: impl FnMut
             match mode { M::Header => header.extend(tk.decode_bytes(t)), M::None => {}, _ => cur.extend(tk.decode_bytes(t)) }
         }
     }
+    if mode == M::Tool {
+        emit(ReplyPart::Truncated);
+    }
     flush_open(&mode, &mut cur, &mut text_acc, &mut emit);
+}
+
+/// Tool calls in a finished reply: how many went out as `{"_unparsed": ...}`, and whether it ended inside a tool
+/// body (dropped, never a call). The same reading `parse`, `anthropic_content` and `BlockStream` make.
+pub(super) fn tool_call_tally(tk: &Tokenizer, sp: &Specials, toks: &[u32]) -> (u64, bool) {
+    let (mut unparsed, mut truncated) = (0, false);
+    visit_reply(tk, sp, toks, |part| match part {
+        ReplyPart::Tool(_, _, true) => unparsed += 1,
+        ReplyPart::Truncated => truncated = true,
+        _ => {}
+    });
+    (unparsed, truncated)
 }
 
 /// Chat represents text, reasoning and tool calls in separate fields.
@@ -72,7 +91,8 @@ pub(super) fn parse(tk: &Tokenizer, sp: &Specials, toks: &[u32]) -> Parsed {
     visit_reply(tk, sp, toks, |part| match part {
         ReplyPart::Text(s) => p.text.push_str(&s),
         ReplyPart::Thinking(s) => p.thinking.push_str(&s),
-        ReplyPart::Tool(name, args) => p.calls.push((name, args)),
+        ReplyPart::Tool(name, args, _) => p.calls.push((name, args)),
+        ReplyPart::Truncated => {}
     });
     p
 }
@@ -90,11 +110,11 @@ pub(super) fn anthropic_content(tk: &Tokenizer, sp: &Specials, toks: &[u32], non
     let mut calls = 0;
     visit_reply(tk, sp, toks, |part| match part {
         ReplyPart::Text(text) => content.push(json!({"type": "text", "text": text})),
-        ReplyPart::Tool(name, args) => {
+        ReplyPart::Tool(name, args, _) => {
             content.push(json!({"type": "tool_use", "id": tool_use_id(nonce, seq, calls), "name": name, "input": args}));
             calls += 1;
         }
-        ReplyPart::Thinking(_) => {}
+        ReplyPart::Thinking(_) | ReplyPart::Truncated => {}
     });
     content
 }
@@ -151,7 +171,7 @@ impl BlockStream {
         self.pend.clear();
     }
     fn emit_tool(&mut self, out: &mut Vec<String>) {
-        let (name, args) = parse_tool_call(&self.header, &self.tool);
+        let (name, args, _) = parse_tool_call(&self.header, &self.tool);
         let index = self.next; self.next += 1;
         let id = tool_use_id(&self.nonce, self.seq, self.calls); self.calls += 1;
         out.push(sse_text("content_block_start", &json!({"type": "content_block_start", "index": index,
