@@ -1963,12 +1963,53 @@ impl ServeBlockCache {
         self.retained_host_bytes
     }
 
+    fn insert_and_pin_approx_block(
+        &mut self,
+        pools: &BlockPools,
+        tbl: &BlockTable,
+        ns: u64,
+        parent: Option<SealedId>,
+        b: usize,
+        toks: &[u32],
+    ) -> Option<SealedId> {
+        let bi = BlockIndex::new(b as u32);
+        let fe = tbl.get(BlockKind::Full, bi).ok().flatten()?;
+        if !entry_is_live_sealed(pools, BlockKind::Full, fe) {
+            return None;
+        }
+        let we = tbl
+            .get(BlockKind::Window, bi)
+            .ok()
+            .flatten()
+            .filter(|&w| entry_is_live_sealed(pools, BlockKind::Window, w));
+        let blk_toks = &toks[b * BLOCK..(b + 1) * BLOCK];
+        let id = self.tree.insert_in_namespace(ns, parent, b * BLOCK, blk_toks, BlockHandles::new(fe, we)).ok()?;
+        if let Some(canon) = self.tree.handle(id) {
+            let full_stale = !entry_is_live_sealed(pools, BlockKind::Full, canon.full());
+            let win_stale = canon
+                .window()
+                .is_some_and(|cw| !entry_is_live_sealed(pools, BlockKind::Window, cw));
+            if full_stale || win_stale || (canon.window().is_none() && we.is_some()) {
+                let best_f = if full_stale { fe } else { canon.full() };
+                let _ = self.tree.set_handle(id, BlockHandles::new(best_f, we));
+            }
+        }
+        if self.tree.pin(id).is_err() {
+            self.tree.prune_unreferenced(id);
+            return None;
+        }
+        Some(id)
+    }
+
     /// Move an approximate lane's sealed chain into the twin [`approx_namespace`] and mark it
-    /// `approx_path`, so its later full blocks and start points are retained there. Re-inserts
-    /// blocks `0..written/BLOCK` (all sealed: the exact prefix and the stitched span) from the
-    /// lane's own table, pins the twin chain, then unpins the lane's exact chain. A no-op unless
-    /// `approx_retain` is on and the lane is approximate. Nothing exact is touched: the twin chain
-    /// shares slots, and `EntryTree` keeps each chain inside its own namespace.
+    /// `approx_path`, or extend an already-`approx_path` lane's twin chain across a subsequent
+    /// stitched span (`state.sealed.len() .. written/BLOCK`), so its later full blocks and start
+    /// points are retained there. On initial entry, inserts blocks `0..written/BLOCK` from the
+    /// lane's own table, pins the twin chain, then unpins and prunes the lane's exact chain. On
+    /// subsequent stitches on the same turn (`state.approx_path == true`), appends the newly
+    /// stitched blocks onto the existing twin chain. A no-op unless `approx_retain` is on and the
+    /// lane is approximate. Nothing exact is touched: the twin chain shares slots, and `EntryTree`
+    /// keeps each chain inside its own namespace.
     pub fn enter_approx_path(
         &mut self,
         pools: &BlockPools,
@@ -1976,33 +2017,66 @@ impl ServeBlockCache {
         state: &mut LaneBlockState,
         toks: &[u32],
     ) {
-        if !self.approx_reuse_enabled() || state.owner == 0 || !state.stitched_approx || state.approx_path {
+        if !self.approx_reuse_enabled() || state.owner == 0 || !state.stitched_approx {
             return;
         }
         let ns = approx_namespace(state.namespace, state.owner);
         debug_assert_ne!(ns, state.namespace, "a twin never equals its exact namespace");
         let n = (state.written / BLOCK).min(toks.len() / BLOCK);
+
+        if state.approx_path {
+            let start_blk = state.sealed.len();
+            if start_blk == n {
+                return;
+            }
+            if start_blk < n {
+                let mut parent = state.sealed.last().copied();
+                let mut added: Vec<SealedId> = Vec::with_capacity(n - start_blk);
+                for b in start_blk..n {
+                    let Some(id) = self.insert_and_pin_approx_block(pools, tbl, ns, parent, b, toks) else {
+                        break;
+                    };
+                    added.push(id);
+                    parent = Some(id);
+                }
+                if added.len() != n - start_blk {
+                    for id in added.into_iter().rev() {
+                        self.tree.unpin(id);
+                        self.tree.prune_unreferenced(id);
+                    }
+                    let old_tip = state.sealed.last().copied();
+                    for id in state.sealed.drain(..) {
+                        self.tree.unpin(id);
+                    }
+                    if let Some(old_tip) = old_tip {
+                        self.tree.prune_unreferenced(old_tip);
+                    }
+                    state.approx_path = false;
+                    return;
+                }
+                state.sealed.extend(added);
+                state.stitched_approx = true;
+                state.approx_path = true;
+                return;
+            }
+            // Defensive: `start_blk > n` cannot occur in normal forward flow; release the stale twin pins
+            // cleanly and rebuild `0..n` from `tbl` below.
+            let old_tip = state.sealed.last().copied();
+            for id in state.sealed.drain(..) {
+                self.tree.unpin(id);
+            }
+            if let Some(old_tip) = old_tip {
+                self.tree.prune_unreferenced(old_tip);
+            }
+            state.approx_path = false;
+        }
+
         let mut ids: Vec<SealedId> = Vec::with_capacity(n);
         let mut parent: Option<SealedId> = None;
         for b in 0..n {
-            let bi = BlockIndex::new(b as u32);
-            let Some(fe) = tbl.get(BlockKind::Full, bi).ok().flatten() else { break };
-            if !entry_is_live_sealed(pools, BlockKind::Full, fe) {
-                break;
-            }
-            let we = tbl
-                .get(BlockKind::Window, bi)
-                .ok()
-                .flatten()
-                .filter(|&w| entry_is_live_sealed(pools, BlockKind::Window, w));
-            let blk_toks = &toks[b * BLOCK..(b + 1) * BLOCK];
-            let Ok(id) = self.tree.insert_in_namespace(ns, parent, b * BLOCK, blk_toks, BlockHandles::new(fe, we))
-            else {
+            let Some(id) = self.insert_and_pin_approx_block(pools, tbl, ns, parent, b, toks) else {
                 break;
             };
-            if self.tree.pin(id).is_err() {
-                break;
-            }
             ids.push(id);
             parent = Some(id);
         }
