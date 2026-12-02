@@ -132,8 +132,10 @@ pub fn wht128_in_place(v: &mut [f32; HD]) {
     }
 }
 
+/// The scale of one stored KV8 row (`kv_vscale` in `src/kernels.metal`): its 8-bit code is the lowest bits of the
+/// row's first 8 bytes, bit `7 - i` of the code in byte `i`.
 #[inline]
-fn kv8_vscale_cpu(row: &[u8]) -> f32 {
+pub(crate) fn kv8_vscale_cpu(row: &[u8]) -> f32 {
     let w0 = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
     let w1 = u32::from_le_bytes([row[4], row[5], row[6], row[7]]);
     let hi = ((w0 & 0x0101_0101).wrapping_mul(0x0804_0201)) >> 24;
@@ -5679,5 +5681,25 @@ mod tests {
             }
         }
         assert_eq!(parses(), before, "an in-slot offset lookup parsed the Metal sources again");
+    }
+
+    #[test]
+    fn kv8_prefill_arith_mode_uses_tensor_core_until_exact_or_no_tc_attn() {
+        use crate::engine::{prefill_tc_attn, Engine};
+
+        assert!(prefill_tc_attn(true, false, false));
+        let kv8_tc = Engine::prefill_arith_mode_from_parts(true, true, false, false);
+        assert_eq!(kv8_tc, PrefillArithMode::MppHalfTensorCore);
+        assert_eq!(kv8_tc.fingerprint_tag(), 0x494E_4B59_4854_5632);
+        assert_eq!(kv8_tc.spill_marker_line(), "prefill-arith-v2 m5-mpp-f16-tc-attn");
+
+        assert!(!prefill_tc_attn(true, true, false));
+        assert_eq!(Engine::prefill_arith_mode_from_parts(true, true, true, false), PrefillArithMode::MppHalfSimd);
+        assert!(!prefill_tc_attn(true, false, true));
+        assert_eq!(Engine::prefill_arith_mode_from_parts(true, true, false, true), PrefillArithMode::MppHalfSimd);
+        assert_ne!(
+            PrefillArithMode::MppHalfTensorCore.persisted_model_fingerprint(0xCAFE_BABE_1234_5678),
+            PrefillArithMode::MppHalfSimd.persisted_model_fingerprint(0xCAFE_BABE_1234_5678)
+        );
     }
 }

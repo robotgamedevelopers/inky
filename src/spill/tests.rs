@@ -1622,19 +1622,22 @@ fn spill_enforces_effective_backend_precision_and_layout_fallback_compatibility(
         Engine::resolve_effective_hgemm(true, false, true),
         false,
         false,
-        false,
     );
     let m_exact_mpp = Engine::prefill_arith_mode_from_parts(
         true,
         Engine::resolve_effective_hgemm(true, false, true),
-        false,
         true,
         false,
+    );
+    let m_no_tc_attn = Engine::prefill_arith_mode_from_parts(
+        true,
+        Engine::resolve_effective_hgemm(true, false, true),
+        false,
+        true,
     );
     let m_layout_fallback = Engine::prefill_arith_mode_from_parts(
         true,
         Engine::resolve_effective_hgemm(true, false, false),
-        false,
         true,
         false,
     );
@@ -1643,16 +1646,15 @@ fn spill_enforces_effective_backend_precision_and_layout_fallback_compatibility(
         Engine::resolve_effective_hgemm(true, true, true),
         false,
         false,
-        false,
     );
     let m_non_mpp = Engine::prefill_arith_mode_from_parts(
         false,
         Engine::resolve_effective_hgemm(false, false, true),
-        false,
         true,
         false,
     );
     assert_eq!(m_tc, PrefillArithMode::MppHalfTensorCore);
+    assert_eq!(m_no_tc_attn, PrefillArithMode::MppHalfSimd);
     assert_eq!(m_exact_mpp, PrefillArithMode::MppHalfSimd);
     assert_eq!(m_layout_fallback, PrefillArithMode::MppTensorF32Simd);
     assert_eq!(m_no_hgemm_tc_req, PrefillArithMode::MppTensorF32Simd);

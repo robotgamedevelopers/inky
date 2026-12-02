@@ -1224,6 +1224,9 @@ fn metal_shader_declarations_and_compiler_validation() {
         let kv4_full_src = format!("#define KV4 1\n#define KV4_DC_OFF 256u\n{full_src}");
         compile_in_mem(MTLLanguageVersion::Version4_0, &kv4_full_src, true)
             .unwrap_or_else(|e| panic!("Metal 4.0 KV4 compile failed:\n{e}"));
+        let kv8_full_src = format!("#define KV8 1\n{full_src}");
+        compile_in_mem(MTLLanguageVersion::Version4_0, &kv8_full_src, true)
+            .unwrap_or_else(|e| panic!("Metal 4.0 KV8 compile failed:\n{e}"));
 
         // Verify the non-MPP Metal 3.2 shader path (`#define NO_MPP 1`, used on Apple M3 Ultra and `--no-mpp`)
         // compiles cleanly and exposes every kernel in `KERNELS_NON_MPP`.
@@ -4223,6 +4226,8 @@ fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
     let eval_fixed_prompt_hashes = |kv8: bool, sparse_topk: Option<usize>| -> (u64, u64) {
         // The FP16 hashes predate v2.0.2's tensor-core prefill attention, which only `--exact` turns off.
         let _mode = crate::engine::ExactScope::set(!kv8);
+        // The KV8 hashes predate KV8's tensor-core prefill attention; hold the scalar simdgroup path via `INK_NO_TC_ATTN`.
+        let _simd = kv8.then(crate::engine::NoTcAttnScope::set);
         let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
             .expect("prepare Inkling-2-Mini")
             .into_engine(kv8, 1024)
@@ -6071,9 +6076,27 @@ fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
     assert!(ARITH_ENV.contains(&"INK_NO_KV4_DC"));
 
     // prefill and decode attention share a kernel family only when one of the two switches is set
-    assert!(split_attn_env(|_| false));
-    assert!(!split_attn_env(|name| name == "INK_NO_TC_ATTN"));
-    assert!(!split_attn_env(|name| name == "INK_TC_ATTN_DEC"));
+    for kv8 in [false, true] {
+        assert!(split_attn(true, false, kv8, |_| false));
+        assert!(!split_attn(true, false, kv8, |name| name == "INK_NO_TC_ATTN"));
+        assert!(!split_attn(true, true, kv8, |_| false));
+        assert!(!split_attn(false, false, kv8, |_| false));
+    }
+    assert!(!split_attn(true, false, false, |name| name == "INK_TC_ATTN_DEC"));
+    assert!(split_attn(true, false, true, |name| name == "INK_TC_ATTN_DEC"));
+    assert!(prefill_tc_attn(true, false, false));
+    assert!(
+        !prefill_tc_attn(true, false, true)
+            && !prefill_tc_attn(true, true, false)
+            && !prefill_tc_attn(false, false, false)
+    );
+    assert_eq!(prefill_attn_grid(true, true, EXT, 0, 16), (TC_ATT_TG_ROWS, 16));
+    assert_eq!(prefill_attn_grid(true, true, EXT + 1, 0, 17), (TC_ATT_TG_ROWS, 18));
+    assert_eq!(prefill_attn_grid(true, false, 8192, 0, 32), (TC_ATT_TG_ROWS, 32));
+    assert_eq!(prefill_attn_grid(true, false, 8192, 2048, 32), (1, 32));
+    assert_eq!(prefill_attn_grid(false, true, EXT + 1, 0, 17), (1, 17));
+    assert_eq!(prefill_attn_grid(false, false, 8192, 0, 32), (ATT_TG_ROWS, 32));
+    assert_eq!(prefill_attn_grid(false, false, 8192, 2048, 32), (1, 32));
 }
 
 #[test]
@@ -7379,4 +7402,232 @@ fn prefill_nv4_unpack_matches_the_byte_table() {
         }
     }
     assert!(codes_seen.iter().all(|&s| s) && exps_seen.iter().all(|&s| s), "the test must cover every code and scale exponent");
+}
+
+#[test]
+fn kv8_tc_prefill_shader_staging_and_arith_knobs_invariants() {
+    use crate::blocks::PrefillArithMode;
+
+    for use_mpp in [false, true] {
+        for hgemm in [false, true] {
+            for exact in [false, true] {
+                for no_tc_attn in [false, true] {
+                    let eff_hgemm = use_mpp && hgemm;
+                    let want_tc = eff_hgemm && !exact && !no_tc_attn;
+                    assert_eq!(prefill_tc_attn(eff_hgemm, exact, no_tc_attn), want_tc);
+                    let want_mode = if !use_mpp {
+                        PrefillArithMode::Metal3SimdF32
+                    } else if !eff_hgemm {
+                        PrefillArithMode::MppTensorF32Simd
+                    } else if want_tc {
+                        PrefillArithMode::MppHalfTensorCore
+                    } else {
+                        PrefillArithMode::MppHalfSimd
+                    };
+                    assert_eq!(Engine::prefill_arith_mode_from_parts(use_mpp, hgemm, exact, no_tc_attn), want_mode);
+                }
+            }
+        }
+    }
+
+    let prefill_src = include_str!("../prefill.metal");
+    let slice_kernel = |kname: &str| -> &str {
+        let anchor = format!("kernel void {kname}(");
+        let idx = prefill_src.find(&anchor).expect("kernel must exist in prefill.metal");
+        let rest = &prefill_src[idx..];
+        let end = rest[1..].find("\nkernel void ").map_or(rest.len(), |p| p + 1);
+        &rest[..end]
+    };
+    for kname in ["k_attn_tc_fixed_blk", "k_attn_tc_fixed_b"] {
+        let ksrc = slice_kernel(kname);
+        assert!(
+            !ksrc.contains("(void) PB; (void) A;"),
+            "{kname} must not compile to an empty #ifdef KV8 no-op stub"
+        );
+        assert!(
+            ksrc.contains("tc_kv8_scores(") && ksrc.contains("tc_interior_bounds("),
+            "{kname} must dispatch direct-int8 tc_kv8_scores and universal tc_interior_bounds"
+        );
+    }
+    for dec_k in ["k_attn_tc_dec", "k_attn_tc_dec_solo", "k_attn_tc_grp_dec", "k_attn_tc_sparse_dec"] {
+        assert!(
+            slice_kernel(dec_k).contains("#ifdef KV8"),
+            "decode kernel {dec_k} must retain its #ifdef KV8 guard"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Apple M5 Metal 4 tensor-core GPU and local GGUF"]
+fn kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5() {
+    use crate::blocks::{KvMode, PrefillArithMode};
+    use crate::poolgate::{Layer3Pool, StepPath};
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
+
+    let dev = objc2_metal::MTLCreateSystemDefaultDevice().expect("Metal device required");
+    assert!(dev.name().to_string().contains("M5"), "M5 GPU required, got `{}`", dev.name());
+
+    // 1. Verify 0-ULP bit-identity of universal `tc_interior_bounds` fast path vs `TC_KV8_NO_INTERIOR` across FP16, KV8, and KV4.
+    let base_src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let kv8_src = format!("#define KV8 1\n{base_src}");
+    let kv4_src = format!("#define KV4 1\n#define KV4_DC_OFF 256u\n{base_src}");
+    for (mname, msrc) in [("fp16", base_src.as_str()), ("kv8", kv8_src.as_str()), ("kv4", kv4_src.as_str())] {
+        let no_int_src = format!("#define TC_KV8_NO_INTERIOR 1\n{msrc}");
+        let g_fast = Gpu::new(msrc, &["k_attn_tc_fixed_b"]);
+        let g_ref = Gpu::new(&no_int_src, &["k_attn_tc_fixed_b"]);
+        let pos0 = 2050usize;
+        let nrows = 17usize;
+        let total_keys = pos0 + nrows;
+        let cap = total_keys.div_ceil(64) * 64;
+        let nsplit = fixed_attn_nsplit(false, total_keys);
+        let row_b = match mname {
+            "kv4" => 66,
+            "kv8" => 128,
+            _ => 256,
+        };
+        let kv_bytes: Vec<u8> = (0..2 * NKV * cap * row_b).map(|i| ((i * 37 + 11) & 0x7f) as u8).collect();
+        let pb_bytes = vec![0u8; 4096 + EXT * NREL * 4];
+        let q_words = (nrows * NH * HD).div_ceil(2);
+        let r_words = nrows * NH * NREL;
+        let sink_words = nrows * NH;
+        let part_words = nrows * NH * nsplit * (HD + 2);
+        let mut act_words = vec![0x3800_3800u32; q_words + r_words + sink_words + part_words + 64];
+        for w in &mut act_words[q_words + r_words..q_words + r_words + sink_words] {
+            *w = 1.0f32.to_bits();
+        }
+        let run_one = |g: &Gpu| -> Vec<u32> {
+            let kv_b = g.buffer_with(&kv_bytes);
+            let pb_b = g.buffer_with(&pb_bytes);
+            let act_b = g.buffer_with(unsafe {
+                std::slice::from_raw_parts(act_words.as_ptr().cast::<u8>(), act_words.len() * 4)
+            });
+            let args = PreparedAttnArgs {
+                pos0: pos0 as u32,
+                window: 0,
+                cap: cap as u32,
+                idx0: 0,
+                k_base: 0,
+                v_base: if mname == "kv4" { (NKV * cap) as u32 } else { (NKV * cap * HD) as u32 },
+                q_off: 0,
+                r_off: q_words as u32,
+                sink_off: (q_words + r_words) as u32,
+                gate_off: 0,
+                out_off: 0,
+                relbias_w: 4096,
+                part_off: (q_words + r_words + sink_words) as u32,
+                kps: 256,
+                nsplit: nsplit as u32,
+                half_io: 1,
+                ring: 0,
+                full_budget: 0,
+                kv4_slot: 0,
+                tg_rows: TC_ATT_TG_ROWS as u32,
+                nrows: nrows as u32,
+                pad: [0; 3],
+            };
+            let cb = g.cmd();
+            let e = Enc::new(&cb);
+            e.buf(&pb_b, 0, 1);
+            e.buf(&act_b, 0, 2);
+            e.buf(&kv_b, 0, 3);
+            e.pso(&g.pso("k_attn_tc_fixed_b"));
+            e.bytes(&args, 5);
+            e.dispatch((nsplit, NKV, nrows.div_ceil(TC_ATT_TG_ROWS)), 96);
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            Engine::assert_cmd_ok(&cb, mname);
+            unsafe {
+                std::slice::from_raw_parts(
+                    act_b.contents().as_ptr().cast::<u32>().add(q_words + r_words + sink_words),
+                    part_words,
+                )
+                .to_vec()
+            }
+        };
+        assert_eq!(run_one(&g_fast), run_one(&g_ref), "interior-tile fast path must be 0-ULP identical in {mname}");
+    }
+
+    // 2. End-to-end real-model `--kv8` tensor-core vs `INK_NO_TC_ATTN=1` scalar KL & Layer 2/3 0-ULP parity.
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    let ctx = 2304usize;
+    let eng = Engine::prepare_model(&model, ctx, LaneStore::Pooled)
+        .and_then(|p| p.into_engine_mode(KvMode::Kv8, ctx))
+        .expect("load model in Kv8 mode");
+    eng.ensure_batch(eng.chunk);
+    assert_eq!(eng.prefill_arith_mode(), PrefillArithMode::MppHalfTensorCore);
+    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+    let base_toks = tk.encode(
+        "Explain how unified memory bandwidth and matrix coprocessors interact during transformer prefill. ",
+        true,
+    );
+    let mut prompt = Vec::with_capacity(2100);
+    while prompt.len() < 2060 {
+        prompt.extend_from_slice(&base_toks);
+    }
+    prompt.truncate(2060);
+
+    let tc_l3_logits = {
+        let pool = Layer3Pool::new(&eng, 1);
+        let l = pool.new_lane(&prompt, ctx);
+        pool.prefill(&[(l, 0, prompt.len())]);
+        pool.logits(0)
+    };
+    let tc_l2_logits = {
+        let eng_l2 = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
+            .and_then(|p| p.into_engine_mode(KvMode::Kv8, ctx))
+            .expect("load L2 Kv8");
+        eng_l2.ensure_batch(eng_l2.chunk);
+        let lane = Lane::new(&eng_l2);
+        let run = eng_l2.on(&lane);
+        run.reserve(ctx, false);
+        run.reset();
+        run.set_tokens(0, &prompt);
+        let cb = eng_l2.gpu.cmd();
+        run.encode_prefill(&cb, 0, prompt.len(), true, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let lg = eng_l2.logits().to_vec();
+        lg
+    };
+    assert_eq!(tc_l3_logits.len(), tc_l2_logits.len());
+    for (i, (&a, &b)) in tc_l3_logits.iter().zip(tc_l2_logits.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "KV8 TC Layer 3 != Layer 2 at vocab idx {i}");
+    }
+
+    let sc_logits = {
+        let _simd = crate::engine::NoTcAttnScope::set();
+        assert_eq!(eng.prefill_arith_mode(), PrefillArithMode::MppHalfSimd);
+        let pool = Layer3Pool::new(&eng, 1);
+        let l = pool.new_lane(&prompt, ctx);
+        pool.prefill(&[(l, 0, prompt.len())]);
+        pool.logits(0)
+    };
+
+    let softmax = |lg: &[f32]| -> (usize, Vec<f64>) {
+        let mut best_i = 0usize;
+        let mut mx = f32::NEG_INFINITY;
+        for (i, &v) in lg.iter().enumerate() {
+            if v > mx {
+                mx = v;
+                best_i = i;
+            }
+        }
+        let mut exps: Vec<f64> = lg.iter().map(|&v| ((v - mx) as f64).exp()).collect();
+        let sum: f64 = exps.iter().sum();
+        for p in &mut exps {
+            *p /= sum;
+        }
+        (best_i, exps)
+    };
+    let (top_tc, p_tc) = softmax(&tc_l3_logits);
+    let (top_sc, p_sc) = softmax(&sc_logits);
+    let kl: f64 = p_sc
+        .iter()
+        .zip(p_tc.iter())
+        .filter(|(&ps, _)| ps > 1e-12)
+        .map(|(&ps, &pt)| ps * (ps / pt.max(1e-30)).ln())
+        .sum();
+    assert_eq!(top_tc, top_sc, "KV8 TC vs scalar top-1 mismatch ({top_tc} vs {top_sc}, kl={kl})");
+    assert!(kl < 1e-4, "KV8 TC vs scalar KL {kl} >= 1e-4");
 }
