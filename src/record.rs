@@ -505,8 +505,8 @@ impl Recorder {
 
     /// Enqueues one numbers-only cache memory snapshot row into a `Snapshots` recorder without blocking.
     pub fn record_memory_snapshot(&self, recorded_at_ms: u64, snapshot: &Value) -> bool {
-        let _ = (self.family, recorded_at_ms, snapshot);
-        false
+        debug_assert_eq!(self.family, RecordFamily::Snapshots);
+        self.record_value(recorded_at_ms, snapshot)
     }
 
     fn for_family(

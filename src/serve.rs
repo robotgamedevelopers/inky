@@ -1552,7 +1552,7 @@ fn admit_reuse_bind(
             matched_at,
         ),
         AdmitBindOutcome::Immediate(None) => (0, None, None, "none", 0),
-        AdmitBindOutcome::Restoring { target_pos } => (0, Some(target_pos), None, "spill", target_pos),
+        AdmitBindOutcome::Restoring { target_pos } => (0, Some(target_pos), None, "none", 0),
     };
     let (miss_reason, first_divergent_pos) =
         ServeBlockCache::classify_observed_reuse(owner, restore_at, false, observed_prior);
@@ -1579,7 +1579,28 @@ fn apply_completed_restore_reuse(
     owner: u64,
     c: &block_cache::CompletedRestore,
 ) {
-    let _ = (reuse, blocks, owner, c);
+    match c.matched {
+        Some((matched_at, _)) => {
+            reuse.source = if c.corrupt_fallback {
+                if blocks.stitched_approx { "approx" } else { "exact" }
+            } else {
+                "spill"
+            };
+            reuse.restore_at = matched_at;
+            let (mr, div) =
+                ServeBlockCache::classify_observed_reuse(owner, matched_at, false, blocks.observed_prior);
+            reuse.miss_reason = mr;
+            reuse.first_divergent_pos = div;
+        }
+        None => {
+            reuse.source = "none";
+            reuse.restore_at = 0;
+            let (mr, div) =
+                ServeBlockCache::classify_observed_reuse(owner, 0, true, blocks.observed_prior);
+            reuse.miss_reason = mr;
+            reuse.first_divergent_pos = div;
+        }
+    }
 }
 
 fn apply_rebind_reuse(
@@ -1588,7 +1609,14 @@ fn apply_rebind_reuse(
     owner: u64,
     matched_at: usize,
 ) {
-    let _ = (reuse, blocks, owner, matched_at);
+    if matched_at > 0 {
+        reuse.source = if blocks.stitched_approx { "approx" } else { "exact" };
+        reuse.restore_at = matched_at;
+        let (mr, div) =
+            ServeBlockCache::classify_observed_reuse(owner, matched_at, false, blocks.observed_prior);
+        reuse.miss_reason = mr;
+        reuse.first_divergent_pos = div;
+    }
 }
 
 fn cleanup_scheduler(eng: &Engine, lanes: &mut [LaneS], cache: &mut ServeBlockCache) {

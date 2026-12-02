@@ -49,15 +49,31 @@ pub(super) struct ReuseSnapshot {
 
 impl ReuseSnapshot {
     pub(super) fn to_json(self) -> serde_json::Value {
-        let _ = (self.miss_reason, self.first_divergent_pos);
-        serde_json::json!({
-            "source": self.source,
+        let source = if self.restore_at == 0 {
+            "none"
+        } else if self.source == "approx" && !self.owner_bound {
+            "exact"
+        } else {
+            self.source
+        };
+        let miss_reason = if self.miss_reason.is_empty() {
+            if self.restore_at == 0 { "miss_no_prior_turn" } else { "hit_shared_prefix" }
+        } else {
+            self.miss_reason
+        };
+        let mut obj = serde_json::json!({
+            "source": source,
             "common_prefix": self.common_prefix,
             "restore_at": self.restore_at,
             "prefilled_rows": self.prefilled_rows,
             "restore_ms": self.restore_ms,
             "owner_bound": self.owner_bound,
-        })
+            "miss_reason": miss_reason,
+        });
+        if let Some(pos) = self.first_divergent_pos {
+            obj["first_divergent_pos"] = serde_json::json!(pos);
+        }
+        obj
     }
 }
 

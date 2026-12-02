@@ -455,8 +455,29 @@ impl<B: Copy> PrefixTree<B> {
     /// Walk the live ancestor chain from root (`pos = 0`) to `tip` and compare its block tokens
     /// against `toks`. Returns `None` if `tip` or any ancestor is no longer live in `self.nodes`.
     pub fn first_divergence_along_chain(&self, tip: SealedId, toks: &[u32]) -> Option<Result<usize, usize>> {
-        let _ = (self.node(tip), toks);
-        None
+        let mut chain: Vec<&Node<B>> = Vec::new();
+        let mut cur = Some(tip);
+        while let Some(id) = cur {
+            let n = self.node(id)?;
+            chain.push(n);
+            cur = n.parent;
+        }
+        chain.reverse();
+        let mut expected_pos = 0usize;
+        for n in chain {
+            if n.pos != expected_pos {
+                return None;
+            }
+            for (i, &expected_tok) in n.tokens.iter().enumerate() {
+                let idx = expected_pos + i;
+                match toks.get(idx) {
+                    Some(&actual) if actual == expected_tok => {}
+                    _ => return Some(Err(idx)),
+                }
+            }
+            expected_pos += n.tokens.len();
+        }
+        Some(Ok(expected_pos))
     }
 }
 
