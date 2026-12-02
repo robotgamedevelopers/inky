@@ -4,7 +4,7 @@
 use crate::blocks::{BlockIndex, BlockKind, BlockPools, BLOCK, WINDOW};
 use crate::engine::{Engine, Lane, Span};
 use crate::metal::wait_completed;
-use crate::sampler::{checked_argmax, Sampler};
+use crate::sampler::{checked_argmax_masked, Sampler};
 use crate::scheduler::{
     accept_greedy, logit_hash, plan_verify, SpecEmitState, VerifyCand,
 };
@@ -97,6 +97,8 @@ pub struct VerifyIn<'a> {
     pub p0: usize,
     pub cs_before: &'a [u8],
     pub drafts: &'a [u32],
+    /// Thinking-close id skipped by the greedy argmax, as `k_dspark_reject` skips `ban_tok`.
+    pub ban: Option<u32>,
 }
 
 /// Outcome of one lane in a completed verify step (`None` means the lane waited for a later step).
@@ -160,11 +162,14 @@ pub fn verify_step(
         let result = gpu.clone().and_then(|()| {
             let base = si * (1 + k);
             let logits: Vec<Vec<f32>> = (0..=k).map(|r| eng.span_logits(base + r).to_vec()).collect();
+            let lane_in = &lanes[p.lane];
             let argmaxes: Result<Vec<u32>, String> = logits
                 .iter()
-                .map(|row| checked_argmax(row).map_err(String::from))
+                .map(|row| {
+                    checked_argmax_masked(row, eng.never_token(), lane_in.ban).map_err(String::from)
+                })
                 .collect();
-            let keep = accept_greedy(&lanes[p.lane].drafts[..k], &argmaxes?, stop);
+            let keep = accept_greedy(&lane_in.drafts[..k], &argmaxes?, stop);
             let hashes = keep.rows.iter().map(|&r| logit_hash(&logits[r])).collect();
             Ok(VerifyKept {
                 p0: p.p0,
@@ -223,7 +228,7 @@ pub fn verify_step_sampled(
     let logits: Vec<Vec<f32>> = (0..=k).map(|r| eng.span_logits(r).to_vec()).collect();
     let argmaxes: Result<Vec<u32>, String> = logits
         .iter()
-        .map(|row| checked_argmax(row).map_err(String::from))
+        .map(|row| checked_argmax_masked(row, eng.never_token(), v.ban).map_err(String::from))
         .collect();
     let argmaxes = argmaxes?;
     if sampler.greedy() {
@@ -540,6 +545,7 @@ pub fn run_speculative_loop(
                 p0,
                 cs_before: &cs_before,
                 drafts: &drafts,
+                ban: None,
             }],
             stop,
         )
