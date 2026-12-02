@@ -606,9 +606,10 @@ pub enum PrefillArithMode {
     /// with simdgroup prefill attention.
     MppTensorF32Simd,
     /// Metal 4 MPP half-precision GEMMs (`use_mpp && hgemm`) with deterministic simdgroup prefill attention
-    /// (`--exact`, `--kv8`, or `INK_NO_TC_ATTN`).
+    /// (`--exact` or `INK_NO_TC_ATTN`).
     MppHalfSimd,
-    /// Metal 4 MPP half-precision GEMMs (`use_mpp && hgemm`) with Apple M5 tensor-core prefill attention.
+    /// Metal 4 MPP half-precision GEMMs (`use_mpp && hgemm`) with Apple M5 tensor-core prefill attention
+    /// (the default mode with any cache format: FP16, KV4, or KV8).
     MppHalfTensorCore,
 }
 

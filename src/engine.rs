@@ -8634,7 +8634,7 @@ impl Engine {
         let es = E as u32;
         let hatt = self.hgemm; // fp16 path: k_attn_h, half q / gate, router on the fp16 FFN input
         // Default prefill attention runs on the tensor cores across FP16, KV4, and KV8; --exact uses the deterministic path.
-        let tc_attn = prefill_tc_attn(hatt && !self.kv8, self.exact, std::env::var_os("INK_NO_TC_ATTN").is_some());
+        let tc_attn = prefill_tc_attn(hatt, self.exact, std::env::var_os("INK_NO_TC_ATTN").is_some());
         // decode uses the tensor-core kernels only when INK_TC_ATTN_DEC is set (FP16/KV4 only; KV8 decode stays on simdgroup).
         let tc_dec = tc_attn && !self.kv8 && std::env::var_os("INK_TC_ATTN_DEC").is_some();
         let (qgh, rth) = (hatt, hatt);
@@ -12128,10 +12128,11 @@ pub const ATT_TG_ROWS: usize = 4;
 /// Query rows per threadgroup sharing K/V reads in `k_attn_tc_fixed_b` and `k_attn_tc_fixed_blk` (`TC_ATT_ROWS` in `prefill.metal`).
 pub const TC_ATT_TG_ROWS: usize = 16;
 
-/// RED stub: returns `false` until Commit 2 enables tensor-core prefill attention across FP16, KV4, and KV8.
+/// Whether prefill attention runs on the tensor cores (`k_attn_tc_fixed_b`, `k_attn_tc_fixed_blk`): the fp16 path,
+/// outside `--exact`, unless `INK_NO_TC_ATTN` is set. Covers FP16, KV4, and KV8 alike.
 #[inline]
-pub const fn prefill_tc_attn(_hgemm: bool, _exact: bool, _no_tc_attn: bool) -> bool {
-    false
+pub const fn prefill_tc_attn(hgemm: bool, exact: bool, no_tc_attn: bool) -> bool {
+    hgemm && !exact && !no_tc_attn
 }
 
 /// Prefill attention grid `(tg_rows, nsplit_grid)` for a span ending at `span_end`.
