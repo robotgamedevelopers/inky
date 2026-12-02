@@ -934,6 +934,43 @@ mod tests {
         }
     }
 
+    /// Greedy `inky run`/`chat`/`bench` decode on the GPU argmax (prefill's first token, then pipelined decode),
+    /// not the CPU sampler. Masking each token an unmasked greedy run produced must remove it from the output, on
+    /// the pooled (blocked) lane the CLI uses and on a plain lane.
+    #[test]
+    #[ignore = "requires local Inkling-2-Mini GGUF"]
+    fn greedy_session_argmax_never_emits_the_never_token() {
+        let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+        for pooled in [true, false] {
+            let eng = if pooled { Engine::load_pooled(&model, 256) } else { Engine::load(&model, 256) };
+            let tk = Tokenizer::load(&eng.g);
+            let prompt =
+                tk.encode("<|message_user|><|content_text|>Count to three.<|end_message|><|message_model|>", true);
+            let greedy = |never: Option<u32>| -> Vec<u32> {
+                eng.set_never_token(never);
+                let mut sess = Session::new(&eng, &tk);
+                let first = sess.prefill(&prompt).unwrap();
+                // The CPU sampler is not told: only the GPU argmax can mask it.
+                let mut s = Sampler::new(0.0, 64, 0.95, eng.softcap, 1);
+                let mut out = Vec::new();
+                sess.generate(first, 4, &mut s, |t| {
+                    out.push(t);
+                    true
+                })
+                .unwrap();
+                out
+            };
+            let free = greedy(None);
+            assert_eq!(free.len(), 4, "pooled {pooled}: {free:?}");
+            // The first token comes from prefill's argmax, the second from the first decode step's.
+            for at in [0, 1] {
+                let masked = greedy(Some(free[at]));
+                assert!(!masked.contains(&free[at]), "pooled {pooled}, masked {}: {free:?} -> {masked:?}", free[at]);
+                assert_eq!(masked[..at], free[..at], "pooled {pooled}: tokens before the masked one are unchanged");
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires local Inkling-2-Mini GGUF"]
     fn cli_session_kv_disk_recovers_across_tier_entry_and_active_tier_rollback() {

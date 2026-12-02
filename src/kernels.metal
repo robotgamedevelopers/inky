@@ -1499,14 +1499,15 @@ kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar 
 
 // ---------------------------------------------------------------------------------------------
 // argmax over logits (two stages). stage 1: grid G TGs x 1024 threads -> partial (val, idx). stage 2: 1 TG.
-struct ArgmaxArgs { uint logits_off, n, part_off, nparts, out_index, checked; uint pad0, pad1; };
+// never_tok (<|endoftext|>, Engine::set_never_token; 0xFFFFFFFFu = none) is never the argmax.
+struct ArgmaxArgs { uint logits_off, n, part_off, nparts, out_index, checked, never_tok; uint pad1; };
 
 kernel void k_argmax1(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[buffer(5)]],
                       uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float bv[32]; threadgroup int bi[32];
     float best = -INFINITY; int idx = 0;
-    for (uint i = tg * 1024 + tid; i < a.n; i += ntg * 1024) { const float v = A[a.logits_off + i]; if (v > best) { best = v; idx = i; } }
+    for (uint i = tg * 1024 + tid; i < a.n; i += ntg * 1024) { const float v = A[a.logits_off + i]; if (v > best && i != a.never_tok) { best = v; idx = i; } }
     const float m = simd_max(best);
     int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
     if (lane == 0) { bv[sg] = m; bi[sg] = c; }
