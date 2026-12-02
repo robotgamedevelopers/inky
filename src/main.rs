@@ -395,6 +395,17 @@ fn ink_gpu_step_timeout_secs(value: Result<String, std::env::VarError>) -> Resul
         .unwrap_or(std::time::Duration::from_secs(serve::DEFAULT_GPU_STEP_TIMEOUT_SECS)))
 }
 
+/// `INK_MOE_PREFILL_5BUCKET`: internal experiment switch (AGENTS.md rule 2). 1: enable 5-bucket
+/// (`8/16/32/64/128`) prefill MoE tile decomposition; unset or 0, off.
+fn ink_moe_prefill_5bucket(value: Result<String, std::env::VarError>) -> Result<bool, String> {
+    let parse = |name: &str, value: &str| match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("{name} must be 0 or 1")),
+    };
+    Ok(ink_switch("INK_MOE_PREFILL_5BUCKET", value, parse)?.unwrap_or(false))
+}
+
 /// Apply the internal experiment switches to parsed serve options, reading each variable through `read`.
 fn apply_ink_switches(
     o: &mut serve::ServeOpts,
@@ -408,6 +419,7 @@ fn apply_ink_switches(
     o.request_fairness = ink_request_fairness(read("INK_REQUEST_FAIRNESS"))?;
     o.queue_wait = ink_queue_wait_secs(read("INK_QUEUE_WAIT_SECS"))?;
     o.gpu_step_timeout = ink_gpu_step_timeout_secs(read("INK_GPU_STEP_TIMEOUT_SECS"))?;
+    o.moe_prefill_5bucket = ink_moe_prefill_5bucket(read("INK_MOE_PREFILL_5BUCKET"))?;
     Ok(())
 }
 

@@ -599,6 +599,155 @@ kernel void k_moe_topk_route3(device const uchar * PB [[buffer(1)]], device floa
     }
 }
 
+// ---- opt-in 5-bucket (128, 64, 32, 16, 8) prefill MoE routing (`INK_MOE_PREFILL_5BUCKET=1`).
+// Multi-bucket token-dimension decomposition inspired by `chrispatil/inkling-2-mini-metal-kernel-tuning`
+// (Patches #20/#35/#36, MIT License, Copyright (c) 2026 Chris Patil), adapted to M5's 39-token MPP ridge point:
+//   - c <= 64 emits a single tile (class 4: 1..8, class 3: 9..16, class 2: 17..32, class 1: 33..64) so 4.81 MB
+//     expert weights are read once from DRAM without 64-row padding or 72-barrier 64x32 strided staging;
+//   - rem = c % 128 in 65..96 splits into 64 + {8, 16, 32}; rem in 97..127 stays a single 128-tile (class 0).
+#ifndef NTC_PF5
+#define NTC_PF5 5
+#endif
+struct Route5Args {
+    uint sel_off, T, perm_off, inv_off, aw_off, ind_off;
+    uint gu_y64, dn_y64, gu_y32, dn_y32, gu_y16, dn_y16;
+    uint tiles_off[NTC_PF5];
+    uint pad0, pad1, pad2;
+};
+
+inline void moe_route5_body(device float * A, uint sel_off, uint T, uint perm_off, uint inv_off, uint aw_off,
+                            uint ind_off, uint gu_y64, uint dn_y64, uint gu_y32, uint dn_y32, uint gu_y16, uint dn_y16,
+                            constant uint * tiles_off, ushort tid, threadgroup atomic_uint * cnt,
+                            threadgroup uint * off, threadgroup uint * toff, threadgroup atomic_uint * fill) {
+    const uint n = T * TOPK;
+    for (uint i = tid; i < n; i += 1024) {
+        const uint e = (uint) A[sel_off + (i / TOPK) * 16 + (i % TOPK)];
+        atomic_fetch_add_explicit(&cnt[e], 1, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint s = 0, ts[NTC_PF5] = {0, 0, 0, 0, 0};
+        for (int e = 0; e < NEXP; e++) {
+            const uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
+            off[e] = s;
+            s += c;
+            for (int k = 0; k < NTC_PF5; k++) toff[k * NEXP + e] = ts[k];
+            const uint n128 = c / 128, rem = c % 128;
+            if (rem > 96) {
+                ts[0] += n128 + 1;
+            } else {
+                ts[0] += n128;
+                uint r = rem;
+                if (r > 32) {
+                    ts[1] += 1;
+                    r -= min(r, 64u);
+                }
+                if (r > 16) ts[2] += 1;
+                else if (r > 8) ts[3] += 1;
+                else if (r > 0) ts[4] += 1;
+            }
+        }
+        device uint * ind = (device uint *) (A + ind_off);
+        for (int c = 0; c < NTC_PF5; c++) {
+            const uint tcnt = ts[c];
+            uint gx_gu, gy_gu, gx_dn, gy_dn;
+            if (c < 2) {
+                gx_gu = tcnt; gy_gu = gu_y64;
+                gx_dn = tcnt; gy_dn = dn_y64;
+            } else if (c == 2) {
+                gx_gu = tcnt > 0 ? gu_y32 : 0; gy_gu = tcnt;
+                gx_dn = tcnt > 0 ? dn_y32 : 0; gy_dn = tcnt;
+            } else {
+                gx_gu = tcnt > 0 ? gu_y16 : 0; gy_gu = tcnt;
+                gx_dn = tcnt > 0 ? dn_y16 : 0; gy_dn = tcnt;
+            }
+            ind[c * 4 + 0] = gx_gu; ind[c * 4 + 1] = gy_gu; ind[c * 4 + 2] = 1; ind[c * 4 + 3] = tcnt;
+            ind[4 * NTC_PF5 + c * 4 + 0] = gx_dn; ind[4 * NTC_PF5 + c * 4 + 1] = gy_dn; ind[4 * NTC_PF5 + c * 4 + 2] = 1; ind[4 * NTC_PF5 + c * 4 + 3] = tcnt;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device uint * perm = (device uint *) (A + perm_off);
+    device uint * inv = (device uint *) (A + inv_off);
+    for (uint i = tid; i < n; i += 1024) {
+        const uint t = i / TOPK, k = i % TOPK;
+        const uint e = (uint) A[sel_off + t * 16 + k];
+        const uint slot = off[e] + atomic_fetch_add_explicit(&fill[e], 1, memory_order_relaxed);
+        perm[slot] = t;
+        inv[i] = slot;
+        A[aw_off + slot] = A[sel_off + t * 16 + TOPK + k];
+    }
+    if (tid < NEXP) {
+        const uint c = atomic_load_explicit(&cnt[tid], memory_order_relaxed);
+        const uint base = off[tid], n128 = c / 128, rem = c % 128;
+        device uint * t0 = (device uint *) (A + tiles_off[0]) + toff[0 * NEXP + tid] * 4;
+        for (uint j = 0; j < n128; j++) {
+            t0[j * 4 + 0] = tid; t0[j * 4 + 1] = base + j * 128; t0[j * 4 + 2] = 128; t0[j * 4 + 3] = 0;
+        }
+        if (rem > 96) {
+            device uint * tt = t0 + n128 * 4;
+            tt[0] = tid; tt[1] = base + n128 * 128; tt[2] = rem; tt[3] = 0;
+        } else {
+            uint cur = base + n128 * 128, r = rem;
+            if (r > 32) {
+                const uint v64 = min(r, 64u);
+                device uint * tt = (device uint *) (A + tiles_off[1]) + toff[1 * NEXP + tid] * 4;
+                tt[0] = tid; tt[1] = cur; tt[2] = v64; tt[3] = 0;
+                cur += v64;
+                r -= v64;
+            }
+            if (r > 0) {
+                const int cls = (r > 16) ? 2 : ((r > 8) ? 3 : 4);
+                device uint * tt = (device uint *) (A + tiles_off[cls]) + toff[cls * NEXP + tid] * 4;
+                tt[0] = tid; tt[1] = cur; tt[2] = r; tt[3] = 0;
+            }
+        }
+    }
+}
+
+kernel void k_moe_route5(device float * A [[buffer(2)]], constant Route5Args & a [[buffer(5)]],
+                         ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint cnt[NEXP];
+    threadgroup uint off[NEXP], toff[NTC_PF5 * NEXP];
+    threadgroup atomic_uint fill[NEXP];
+    if (tid < NEXP) {
+        atomic_store_explicit(&cnt[tid], 0, memory_order_relaxed);
+        atomic_store_explicit(&fill[tid], 0, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    moe_route5_body(A, a.sel_off, a.T, a.perm_off, a.inv_off, a.aw_off, a.ind_off,
+                    a.gu_y64, a.dn_y64, a.gu_y32, a.dn_y32, a.gu_y16, a.dn_y16,
+                    a.tiles_off, tid, cnt, off, toff, fill);
+}
+
+struct TopkRoute5Args {
+    uint logits_off, bias_off, sel_off, T;
+    float wscale;
+    uint perm_off, inv_off, aw_off, ind_off;
+    uint gu_y64, dn_y64, gu_y32, dn_y32, gu_y16, dn_y16;
+    uint tiles_off[NTC_PF5];
+};
+
+kernel void k_moe_topk_route5(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                              constant TopkRoute5Args & a [[buffer(5)]],
+                              ushort tid [[thread_index_in_threadgroup]],
+                              ushort sg [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint cnt[NEXP];
+    threadgroup uint off[NEXP], toff[NTC_PF5 * NEXP];
+    threadgroup atomic_uint fill[NEXP];
+    if (tid < NEXP) {
+        atomic_store_explicit(&cnt[tid], 0, memory_order_relaxed);
+        atomic_store_explicit(&fill[tid], 0, memory_order_relaxed);
+    }
+    for (uint row = sg; row < a.T; row += 32) {
+        topk_sg(A, PB, a.logits_off + row * NEXP, a.bias_off, a.sel_off + row * 2 * TOPK, a.wscale, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    moe_route5_body(A, a.sel_off, a.T, a.perm_off, a.inv_off, a.aw_off, a.ind_off,
+                    a.gu_y64, a.dn_y64, a.gu_y32, a.dn_y32, a.gu_y16, a.dn_y16,
+                    a.tiles_off, tid, cnt, off, toff, fill);
+}
+
 // ---- fused top-k + expert grouping for decode-size batches (T <= 128):
 // Groups active (row, slot) assignments by expert_id into two width classes:
 //   class 0: 65..128 tokens -> k_moe_dec_sg8 (256 threads, 8 simdgroups)
@@ -2036,6 +2185,128 @@ template [[host_name("k_moe_dec_sg4_4k_dn_q4k")]]  kernel void k_moe_dec_sg<4, t
 template [[host_name("k_moe_dec_sg4_4k_dn_q5_0")]] kernel void k_moe_dec_sg<4, true,  6,   0>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort);
 template [[host_name("k_moe_dec_sg4_4k_dn_q8_0")]] kernel void k_moe_dec_sg<4, true,  8,   0>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort);
 template [[host_name("k_moe_dec_sg4_4k_dn_q6k")]]  kernel void k_moe_dec_sg<4, true,  14,  0>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort);
+
+// ---- Compact 2-simdgroup (64-thread) coalesced `16 rows x 128 k` prefill MoE sub-64 tile kernels (`k_moe_sg2_*`).
+// Multi-bucket token-dimension specialization inspired by `chrispatil/inkling-2-mini-metal-kernel-tuning`
+// (Patches #20/#35/#36, MIT License, Copyright (c) 2026 Chris Patil):
+//   - `BUCKET_T == 32` (`144` col blocks): both simdgroups share one `4 KiB` `16 x 128` staged weight tile across
+//     tokens `0..15` (`sg=0`) and `16..31` (`sg=1`), cutting barriers 4x (`72 -> 18`) vs `k_moe_sg4` with zero idle SGs.
+//   - `BUCKET_T == 16` / `8` (`72` col blocks): each simdgroup independently stages an adjacent `16 x 128` output-row
+//     block (`out_cb = cb * 2 + sg`) in its own `4 KiB` slice using `simdgroup_barrier` only, eliminating both token
+//     row padding and cross-simdgroup barrier stalls while remaining bit-identical to `k_moe_dec_sg4`.
+template <int BUCKET_T>
+kernel void k_moe_sg2(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmHArgs & a [[buffer(5)]],
+                      uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr uint SA_TILES = (BUCKET_T == 32) ? 1u : 2u;
+    threadgroup half sa[SA_TILES][DEC_M * DEC_K];
+    const uint cb = tgq.x, tile_idx = tgq.y;
+    if (tile_idx >= ((device const uint *) (A + a.ntiles_off))[0]) return;
+    device const uint * tl = (device const uint *) (A + a.tiles_off) + tile_idx * 4;
+    const uint e = tl[0], as0 = tl[1], cnt = tl[2], K = a.K;
+    const uint out_cb = (BUCKET_T == 32) ? cb : (cb * 2u + uint(sg));
+    const uint ts0 = (BUCKET_T == 32) ? (uint(sg) * 16u) : 0u;
+    constexpr int MAX_SG_T = (BUCKET_T < 16) ? BUCKET_T : 16;
+    const bool on = ts0 < cnt;
+    const int nt = on ? min(MAX_SG_T, (int) (cnt - ts0)) : 0;
+    const bool is_situ = a.situ != 0;
+    threadgroup half * my_sa = sa[(BUCKET_T == 32) ? 0u : uint(sg)];
+    auto tA0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(my_sa, dextents<int32_t, 2>(DEC_K, DEC_M));
+    auto tX = tensor((device half *) (A + a.xh_off) + (ulong) (as0 + (on ? ts0 : 0u)) * K,
+                     dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
+    DEC_SGOP(mm);
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
+    if constexpr (BUCKET_T == 32) {
+        const uint rr = uint(tid) >> 2, q = uint(tid) & 3u;
+        const uint sub0 = q * 2u, sub1 = sub0 + 1u;
+        const uint widx0 = uint(tid) * 32u, widx1 = widx0 + 16u;
+        const uint wrow = is_situ ? ((rr < 8u) ? out_cb * 8u + rr : FF + out_cb * 8u + (rr - 8u)) : out_cb * DEC_M + rr;
+        device const uchar * wr = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) wrow * a.row_bytes;
+        half4 wv0[4], wv1[4];
+        {
+            WHead h0 = {}, h1 = {};
+            wstage_16x128(wr, a.wtype, 0u, sub0, true, h0, wv0);
+            wstage_16x128(wr, a.wtype, 0u, sub1, true, h1, wv1);
+        }
+        for (int i = 0; i < 4; ++i) {
+            ((threadgroup half4 *) (my_sa + widx0))[i] = wv0[i];
+            ((threadgroup half4 *) (my_sa + widx1))[i] = wv1[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k0 = 0; k0 < K; k0 += DEC_K) {
+            const bool more = k0 + DEC_K < K;
+            if (more) {
+                WHead hn0 = {}, hn1 = {};
+                wstage_16x128(wr, a.wtype, k0 + DEC_K, sub0, true, hn0, wv0);
+                wstage_16x128(wr, a.wtype, k0 + DEC_K, sub1, true, hn1, wv1);
+            }
+            if (on) {
+                auto sx = tX.slice(k0, 0);
+                mm.run(sx, tA0, cT);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (more) {
+                for (int i = 0; i < 4; ++i) {
+                    ((threadgroup half4 *) (my_sa + widx0))[i] = wv0[i];
+                    ((threadgroup half4 *) (my_sa + widx1))[i] = wv1[i];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    } else {
+        (void) tid;
+        const uint rr = uint(lane) >> 1, sub0 = (uint(lane) & 1u) * 4u;
+        const uint wrow = is_situ ? ((rr < 8u) ? out_cb * 8u + rr : FF + out_cb * 8u + (rr - 8u)) : out_cb * DEC_M + rr;
+        device const uchar * wr = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) wrow * a.row_bytes;
+        for (uint k0 = 0; k0 < K; k0 += DEC_K) {
+            #pragma unroll
+            for (uint p = 0; p < 4u; ++p) {
+                half4 wv[4];
+                WHead h = {};
+                wstage_16x128(wr, a.wtype, k0, sub0 + p, true, h, wv);
+                const uint widx = rr * DEC_K + (sub0 + p) * 16u;
+                for (int i = 0; i < 4; ++i) ((threadgroup half4 *) (my_sa + widx))[i] = wv[i];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (on) {
+                auto sx = tX.slice(k0, 0);
+                mm.run(sx, tA0, cT);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (!on) return;
+    const float gsc = (a.wtype == 200) ? gscale_at(W, a.gs_lo, a.gs_hi, e) : 1.0f;
+    threadgroup float * my_out = (BUCKET_T == 32) ? (((threadgroup float *) sa[0]) + uint(sg) * 256u) : ((threadgroup float *) my_sa);
+    auto tOut = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(my_out, dextents<int32_t, 2>(DEC_M, 16));
+    cT.store(tOut);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (!is_situ) {
+        device half * yd = (device half *) (A + a.out_off);
+        const uint r4 = (uint(lane) & 3u) * 4u;
+        constexpr uint NPASS = (BUCKET_T <= 8) ? 1u : 2u;
+        for (uint pass = 0; pass < NPASS; ++pass) {
+            const uint t = (uint(lane) >> 2) + pass * 8u;
+            if (t < uint(nt)) {
+                const float4 v = *(threadgroup const float4 *) (my_out + t * DEC_M + r4) * gsc;
+                *(device half4 *) (yd + (ulong) (as0 + ts0 + t) * a.ldo + out_cb * DEC_M + r4) = half4(v);
+            }
+        }
+        return;
+    }
+    device half * act = (device half *) (A + a.out_off);
+    const uint t = uint(lane) >> 1, r4 = (uint(lane) & 1u) * 4u;
+    if (t < uint(nt)) {
+        const float4 gt = *(threadgroup const float4 *) (my_out + t * DEC_M + r4) * gsc;
+        const float4 up = *(threadgroup const float4 *) (my_out + t * DEC_M + 8u + r4) * gsc;
+        const float4 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
+        const float4 o = (A[a.aw_off + as0 + ts0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+        *(device half4 *) (act + (ulong) (as0 + ts0 + t) * FF + out_cb * 8u + r4) = half4(o);
+    }
+}
+template [[host_name("k_moe_sg2_t32")]] kernel void k_moe_sg2<32>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort);
+template [[host_name("k_moe_sg2_t16")]] kernel void k_moe_sg2<16>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort);
+template [[host_name("k_moe_sg2_t8")]]  kernel void k_moe_sg2<8>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort);
 
 #pragma clang fp contract(off) reassociate(off)
 template <int M>

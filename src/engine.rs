@@ -425,6 +425,9 @@ pub const KERNELS: &[&str] = &[
     "k_gemm_bf16_dec",
     "k_moe_sg8",
     "k_moe_sg4",
+    "k_moe_sg2_t32",
+    "k_moe_sg2_t16",
+    "k_moe_sg2_t8",
     "k_moe_dec_sg8",
     "k_moe_dec_sg4",
     "k_moe_dec_sg4_4k",
@@ -439,6 +442,8 @@ pub const KERNELS: &[&str] = &[
     "k_ctrl_gf",
     "k_moe_route3",
     "k_moe_topk_route3",
+    "k_moe_route5",
+    "k_moe_topk_route5",
     "k_moe_topk_route_dec",
     "k_moe_comb_h",
     "k_attn_h",
@@ -1458,10 +1463,17 @@ impl BArena {
         self.vec0 + (i * self.cap * E) as u32
     }
     /// Tile-descriptor list offsets `[128, 64, 32, 16, 8]` for 5-bucket prefill MoE (`INK_MOE_PREFILL_5BUCKET=1`).
+    /// Classes `0..=1` reuse `self.tl[0..=1]`; classes `2..=4` (`<= (NEXP + 1) * 4 = 516` words each, padded to
+    /// `PF5_SUB_TILE_WORDS = 576` for 256-byte alignment) alias dead `self.part` (`>= 798,720` words, unused after
+    /// `C_COMB`), keeping `BArena::end` byte-identical.
     pub(crate) fn moe_pf5_tile_offs(&self) -> [u32; NTC_PF5] {
-        let z = moe_prefill_5bucket_decompose(0);
-        debug_assert_eq!((z.n128_full, z.n128_tail, z.cls_tiles[0].1), (0, 0, 0));
-        [self.tl[0]; NTC_PF5]
+        [
+            self.tl[0],
+            self.tl[1],
+            self.part,
+            self.part + PF5_SUB_TILE_WORDS,
+            self.part + 2 * PF5_SUB_TILE_WORDS,
+        ]
     }
 }
 #[repr(C)]
@@ -5402,7 +5414,7 @@ impl Engine {
                 let cb = self.gpu.cmd();
                 let e = Enc::new(&cb);
                 self.bind_eng(&e);
-                let pf5 = self.moe_prefill_5bucket.get();
+                let pf5 = self.moe_prefill_5bucket.get() && !self.exact;
                 let pf5_tl = b.moe_pf5_tile_offs();
                 let cls_slice: &[(&str, usize, usize)] = if pf5 { &MOE_PF5_CLS } else { &MOE_CLS };
                 let ntc_cur = cls_slice.len();
@@ -9541,7 +9553,7 @@ impl Engine {
             };
             self.go(e, C_TOPK, "k_moe_topk_route_dec", &tra, (1, 1, 1), 1024);
         } else if use_fused_topk_route3(self.hgemm, n) {
-            if self.moe_prefill_5bucket.get() {
+            if self.moe_prefill_5bucket.get() && !self.exact {
                 let tra = TopkRoute5Args {
                     logits_off: b.rlog,
                     bias_off: l.exp_bias,
@@ -9590,7 +9602,7 @@ impl Engine {
             };
             self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
             if self.hgemm {
-                if self.moe_prefill_5bucket.get() {
+                if self.moe_prefill_5bucket.get() && !self.exact {
                     let ra = Route5Args {
                         sel_off: b.sel,
                         t: nn_,
@@ -9748,7 +9760,7 @@ impl Engine {
             } else {
                 // tiles in two width classes, sized on the GPU by the routing kernel (indirect dispatch); classes run concurrently.
                 // Each token picks TOPK distinct experts, so when n <= 64 every expert receives <= 64 tokens and class 0 (65..128) is empty.
-                let pf5 = self.moe_prefill_5bucket.get();
+                let pf5 = self.moe_prefill_5bucket.get() && !self.exact;
                 let pf5_tl = b.moe_pf5_tile_offs();
                 let (cls_slice, cls_start, ntc_cur): (&[(&str, usize, usize)], usize, usize) = if pf5 {
                     (&MOE_PF5_CLS, moe_prefill_5bucket_class_start(n), NTC_PF5)
@@ -12601,16 +12613,60 @@ pub(crate) struct Pf5Decomp {
     pub cls_tiles: [(u32, u32); 4],
 }
 
+/// Starting index in `MOE_PF5_CLS` (`[128, 64, 32, 16, 8]`): each token selects `TOPK` distinct experts, so no
+/// expert receives more than `n` tokens and classes above `n` are guaranteed to emit zero tiles.
 #[inline]
-pub(crate) const fn moe_prefill_5bucket_class_start(_n: usize) -> usize {
-    let _ = PF5_SUB_TILE_WORDS;
-    0
+pub(crate) const fn moe_prefill_5bucket_class_start(n: usize) -> usize {
+    if n <= 8 {
+        4
+    } else if n <= 16 {
+        3
+    } else if n <= 32 {
+        2
+    } else if n <= 96 {
+        1
+    } else {
+        0
+    }
 }
 
+/// M5-optimal 5-bucket (`128, 64, 32, 16, 8`) decomposition for an expert receiving `c` tokens:
+/// - `c <= 64`: emits a single tile (`8` for `1..=8`, `16` for `9..=16`, `32` for `17..=32`, `64` for `33..=64`) so
+///   `4.81 MB` expert weights are never read twice from DRAM below the 39-token M5 arithmetic-intensity ridge point.
+/// - `rem = c % 128 in 65..=96`: splits into `64 + {8, 16, 32}`, saving `32..56` padded token rows over `128`.
+/// - `rem in 97..=127`: emits one `128`-tile (`n128_tail = rem`).
 #[inline]
-pub(crate) const fn moe_prefill_5bucket_decompose(_c: u32) -> Pf5Decomp {
-    Pf5Decomp { n128_full: 0, n128_tail: 0, cls_tiles: [(0, 0); 4] }
+pub(crate) const fn moe_prefill_5bucket_decompose(c: u32) -> Pf5Decomp {
+    let n128_full = c / 128;
+    let rem = c % 128;
+    if rem > 96 {
+        return Pf5Decomp { n128_full, n128_tail: rem, cls_tiles: [(0, 0); 4] };
+    }
+    let mut cls_tiles = [(0u32, 0u32); 4];
+    let mut cur = n128_full * 128;
+    let mut r = rem;
+    if r > 32 {
+        let v64 = if r < 64 { r } else { 64 };
+        cls_tiles[0] = (cur, v64);
+        cur += v64;
+        r -= v64;
+    }
+    if r > 16 {
+        cls_tiles[1] = (cur, r);
+    } else if r > 8 {
+        cls_tiles[2] = (cur, r);
+    } else if r > 0 {
+        cls_tiles[3] = (cur, r);
+    }
+    Pf5Decomp { n128_full, n128_tail: 0, cls_tiles }
 }
+
+const _: () = {
+    let d65 = moe_prefill_5bucket_decompose(65);
+    let d97 = moe_prefill_5bucket_decompose(97);
+    assert!(d65.n128_full == 0 && d65.n128_tail == 0 && d65.cls_tiles[0].1 == 64 && d65.cls_tiles[3].1 == 1);
+    assert!(d97.n128_full == 0 && d97.n128_tail == 97);
+};
 
 /// Output rows of one `k_gemm_dec` / `k_moe_gemm_dec` threadgroup (`GM_RR` in prefill.metal).
 const GM_DEC_ROWS: u32 = 32;
