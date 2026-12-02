@@ -283,7 +283,7 @@ impl<'a> Session<'a> {
             self.n_past = end;
             self.stats.prompt_tokens += all.len();
             self.stats.prompt_time += t0.elapsed();
-            return Ok(self.run().token_at(end));
+            return self.run().sampled_token_at(end).map_err(|err| format!("model sampling failed: {err}"));
         }
         self.run().tier_leave(self.n_past);       // (--kv-disk) a prefill attends through the whole cache in memory
         self.run().set_tokens(self.n_past, &all);
@@ -311,7 +311,7 @@ impl<'a> Session<'a> {
         self.n_past = end;
         self.stats.prompt_tokens += all.len();
         self.stats.prompt_time += t0.elapsed();
-        Ok(self.run().token_at(end))
+        self.run().sampled_token_at(end).map_err(|err| format!("model sampling failed: {err}"))
     }
 
     /// Generate up to `max` tokens after a prefill. `on_token` returns false to stop early.
@@ -360,7 +360,7 @@ impl<'a> Session<'a> {
                 self.commit_pooled_span(pos, 1);
                 self.n_past = pos + 1;
                 tok = if sampler.greedy() {
-                    self.run().token_at(pos + 1)
+                    self.run().sampled_token_at(pos + 1).map_err(|err| format!("model sampling failed: {err}"))?
                 } else {
                     sampler
                         .sample_next_with_ban_and_softcap(
@@ -414,7 +414,7 @@ impl<'a> Session<'a> {
                     let Some((pos, cmd)) = inflight.pop_front() else { break };
                     wait_or_drain(&(pos, cmd), &inflight, |(pos, cmd)| cmd.wait(*pos))?;
                     self.n_past = pos + 1;
-                    tok = eng.token_at(pos + 1);
+                    tok = eng.sampled_token_at(pos + 1).map_err(|err| format!("model sampling failed: {err}"))?;
                     n += 1;
                     stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 3;
                     if stop {

@@ -221,6 +221,31 @@ fn metal_argmax_never_returns_the_never_token() {
     }
 }
 
+/// Unchecked greedy argmax (session prefill and decode, `checked == 0`) must not invent token 0 when
+/// every unbanned logit is non-finite. The kernel writes `-1`, which the host reads as `u32::MAX`.
+#[test]
+fn metal_argmax_empty_row_does_not_emit_token_zero() {
+    if MTLCreateSystemDefaultDevice().is_none() {
+        eprintln!("Metal sampling regression skipped: no Metal device");
+        return;
+    }
+    let gpu = Gpu::new(&sampling_region_src(), &["k_argmax1", "k_argmax2"]);
+    let absent = u32::MAX;
+    let mut finite = [-20.0f32; WIDTH];
+    finite[0] = 9.0;
+    finite[5] = 1.0;
+    assert_eq!(argmax_row(&gpu, &finite, 5), 0, "finite token 0");
+    for never in [0u32, 5, 1999] {
+        let mut only_never = [f32::NEG_INFINITY; WIDTH];
+        only_never[never as usize] = 25.0;
+        assert_eq!(argmax_row(&gpu, &only_never, never), absent, "only never {never}");
+        let all_inf = [f32::NEG_INFINITY; WIDTH];
+        assert_eq!(argmax_row(&gpu, &all_inf, never), absent, "all -inf, never {never}");
+        let all_nan = [f32::NAN; WIDTH];
+        assert_eq!(argmax_row(&gpu, &all_nan, never), absent, "all NaN, never {never}");
+    }
+}
+
 /// One `k_dspark_reject` dispatch over one span (`k` drafts, rows of `n` logits), returning `(n_accepted, emitted)`.
 #[allow(clippy::too_many_arguments)]
 fn dspark_reject(
