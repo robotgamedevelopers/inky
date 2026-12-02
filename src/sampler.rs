@@ -16,6 +16,38 @@ pub(crate) fn checked_argmax(logits: &[f32]) -> Result<u32, &'static str> {
     Ok(best.0)
 }
 
+/// Greedy argmax for `verify_step`, matching `k_dspark_reject`.
+///
+/// Skips `never` and `ban`. Ties keep the lowest id. Any non-finite logit is an error, including
+/// one that would have been skipped. No remaining candidate is an error.
+pub(crate) fn checked_argmax_masked(
+    logits: &[f32],
+    never: Option<u32>,
+    ban: Option<u32>,
+) -> Result<u32, &'static str> {
+    if logits.is_empty() {
+        return Err("model returned no logits");
+    }
+    let mut best: Option<(u32, f32)> = None;
+    for (i, &x) in logits.iter().enumerate() {
+        if !x.is_finite() {
+            return Err("model returned non-finite logits");
+        }
+        let tok = i as u32;
+        if Some(tok) == never || Some(tok) == ban {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((b_tok, b_val)) => x > b_val || (x == b_val && tok < b_tok),
+        };
+        if replace {
+            best = Some((tok, x));
+        }
+    }
+    best.map(|(tok, _)| tok).ok_or("model returned no sampling candidates")
+}
+
 pub struct Sampler {
     pub temp: f32,
     pub top_k: usize,
@@ -1315,6 +1347,27 @@ mod tests {
         }
         assert_eq!(checked_argmax(&[0.0, 2.0, 2.0]), Ok(1));
         assert!(sampler.sample_next(&[1.0, 2.0]).is_ok());
+    }
+
+    #[test]
+    fn greedy_verify_argmax_skips_never_and_ban() {
+        let mut row = vec![-1.0f32; 8];
+        row[7] = 50.0;
+        row[3] = 10.0;
+        row[1] = 9.0;
+        assert_eq!(checked_argmax(&row), Ok(7), "unmasked argmax still returns the raw maximum");
+        assert_eq!(checked_argmax_masked(&row, Some(7), None), Ok(3), "never");
+        assert_eq!(checked_argmax_masked(&row, Some(7), Some(3)), Ok(1), "never and ban");
+        assert_eq!(checked_argmax_masked(&row, None, Some(7)), Ok(3), "ban alone");
+        let mut tie = vec![-1.0f32; 8];
+        tie[0] = 10.0;
+        tie[2] = 10.0;
+        tie[4] = 10.0;
+        assert_eq!(checked_argmax_masked(&tie, Some(0), None), Ok(2), "lowest unmasked tie");
+        assert!(checked_argmax_masked(&[1.0, 2.0], Some(1), Some(0)).is_err(), "no unmasked logit");
+        let mut bad = row.clone();
+        bad[4] = f32::NAN;
+        assert!(checked_argmax_masked(&bad, Some(7), None).is_err(), "non-finite");
     }
 
     #[test]
