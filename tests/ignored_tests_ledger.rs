@@ -157,6 +157,18 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit",
+            ".github/workflows/nightly.yml",
+            "engine::tests::prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit",
+        ),
+        (
+            "src/engine/tests.rs",
+            "prefill_nv4_unpack_matches_the_byte_table",
+            ".github/workflows/nightly.yml",
+            "engine::tests::prefill_nv4_unpack_matches_the_byte_table",
+        ),
+        (
+            "src/engine/tests.rs",
             "private_prefill_clears_the_last_window_tile_between_lanes",
             "tests/ci.sh",
             "engine::tests::private_prefill_clears_the_last_window_tile_between_lanes",

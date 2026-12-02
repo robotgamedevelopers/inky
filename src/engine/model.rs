@@ -285,6 +285,15 @@ impl PreparedModel {
             eprintln!("[inky] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
         }
         eng.hgemm = eff_hgemm;
+        if eng.hgemm {
+            // build the prefill MoE kernels of this model's expert formats now, not in the first prefill
+            for l in &eng.layers {
+                for cls in 0..NTC {
+                    eng.gpu.pso(moe_sg_kernel(cls, l.gu.ty, true));
+                    eng.gpu.pso(moe_sg_kernel(cls, l.dn.ty, false));
+                }
+            }
+        }
         if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
         if eng.kv4 { eng.calibrate_kv4_dc_mean()?; }
         Ok(eng)
