@@ -279,14 +279,8 @@ impl DispatchTrace {
     pub(super) fn to_record_dir(origin: Instant, dir: std::path::PathBuf) -> Self {
         let rec = std::sync::Arc::new(crate::record::Recorder::dispatch(dir));
         let queue = rec.clone();
-        Self::new(origin, Box::new(move |epoch_ms, bytes| rec.record_bytes(epoch_ms, bytes))).with_drain(Box::new(
-            move |wait| {
-                let deadline = Instant::now() + wait;
-                while queue.queued_bytes() > 0 && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            },
-        ))
+        Self::new(origin, Box::new(move |epoch_ms, bytes| rec.record_bytes(epoch_ms, bytes)))
+            .with_drain(Box::new(move |wait| queue.finish(wait)))
     }
 
     /// Append one line, `{"t":kind,"seq":..,"epoch_us":..,"mono_us":..` then `body`, and flush the
