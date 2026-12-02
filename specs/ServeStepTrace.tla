@@ -41,10 +41,47 @@ Phase(f, decode, prefill) ==
 ReserveAt(f, decode) ==
     IF \E i \in decode : f.before[i] + 1 >= f.ceiling THEN f.ceiling - 1 ELSE f.ceiling
 
+\* The planner's aligned_span: the largest span of at most m tokens from n that ends on a block
+\* boundary, or is the prompt's final tail. A start inside a block stops at the next boundary.
+\* 0 when no such span fits.
+AlignedSpan(n, e, m, a) ==
+    LET rem == e - n
+    IN  IF rem <= 0 \/ m = 0 THEN 0
+        ELSE IF n % a # 0
+             THEN LET dist == a - (n % a)
+                  IN  IF rem <= dist THEN (IF rem <= m THEN rem ELSE 0)
+                      ELSE (IF dist <= m THEN dist ELSE 0)
+        ELSE IF rem <= m THEN rem
+        ELSE LET t == (Min(m, rem) \div a) * a
+             IN  IF t >= a THEN t ELSE 0
+
+\* The smallest span a prefiller can take in an aligned step: one block, or less to reach a boundary or its end.
+MinSpan(f, i) == AlignedSpan(f.pos[i], f.endPos[i], f.align, f.align)
+
+RECURSIVE SumMin(_, _)
+SumMin(f, lanes) ==
+    IF lanes = {} THEN 0 ELSE
+        LET i == CHOOSE lane \in lanes : TRUE
+        IN MinSpan(f, i) + SumMin(f, lanes \ {i})
+
+\* An aligned prefill step (align > 0, budget >= align) takes prefillers in priority order while
+\* their minimum spans fit the budget, and stops at the first that does not (it waits; it is not
+\* given a shorter span). The budget left after those minimums goes to the picked lanes in order.
+Picked(f, candidates) ==
+    {j \in candidates : SumMin(f, {k \in candidates : Before(f, k, j)} \cup {j}) <= f.budget}
+
+AlignedGrant(f, candidates, i) ==
+    LET picked == Picked(f, candidates)
+        earlier == {j \in picked : Before(f, j, i)}
+        leftover == f.budget - SumMin(f, picked) - (Tokens(f, earlier) - SumMin(f, earlier))
+    IN  IF i \notin picked THEN 0
+        ELSE AlignedSpan(f.pos[i], f.endPos[i], MinSpan(f, i) + leftover, f.align)
+
 \* Each earlier lane has a uniquely determined allocation. Use its observed
 \* span to compute the residual budget; its own equation is checked as well.
 Span(f, candidates, decode, i) ==
     IF i \notin candidates THEN 0 ELSE
+    IF f.mode = "prefill" /\ f.align > 0 /\ f.budget >= f.align THEN AlignedGrant(f, candidates, i) ELSE
         LET earlier == {j \in candidates : Before(f, j, i)}
             left == Max(1, f.budget) - Tokens(f, earlier)
             owed == {j \in candidates : Before(f, i, j) /\ f.before[j] >= ReserveAt(f, decode)}

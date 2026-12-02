@@ -247,7 +247,9 @@ fn arrivals() -> Vec<String> {
     use super::step::{charge, plan, SERVE_STEP_MAX_BYPASS};
     use std::time::Duration;
     const LANES: usize = SERVE_STEP_MAX_BYPASS as usize + 2;
-    const ALIGN: usize = 64;
+    // Unaligned: an aligned step reserves one block per prefiller in age order, so it never reaches
+    // the one-token reserve at W - 1 this workload exists to bind (the path a budget below one block takes).
+    const ALIGN: usize = 0;
     capture(|| {
         let mut planner = ServeStepPlanner::new(LANES, SERVE_STEP_MAX_BYPASS)
             .with_prefill_share(super::step::SERVE_PREFILL_SHARE);

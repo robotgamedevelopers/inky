@@ -112,6 +112,6 @@ check_mutant() {
 check_mutant never-preempt 0 'let prefill_ceiling = pw >= self.max_bypass && dw < pw;' 'let prefill_ceiling = false;' 31
 check_mutant frozen-age 0 'self.wait_ticks[i] = self.wait_ticks[i].saturating_add(1);' 'self.wait_ticks[i] = self.wait_ticks[i];' 1
 check_mutant late-reserve 18446744073709551614 'Some(dw) if dw + 1 >= self.max_bypass => self.max_bypass - 1,' 'Some(dw) if dw > self.max_bypass => self.max_bypass - 1,' 35
-check_mutant stale-age 7 '*wait = (*wait).min(rested);' 'let _ = rested;' 34
+check_mutant stale-age 127 '*wait = (*wait).min(rested);' 'let _ = rested;' 33
 check_mutant ignore-credit 1 'let share_owed = self.prefill_share > 0 && self.credit >= 0;' 'let share_owed = self.prefill_share > 0;' 4
 check_mutant unclamped-time 1 'let t = elapsed_us.clamp(1, SHARE_CHARGE_CAP_US) as i64;' 'let t = elapsed_us as i64;' 34
