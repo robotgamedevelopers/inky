@@ -6171,6 +6171,7 @@ impl ServeBlockCache {
         state.stitched_approx = false;
         state.approx_path = false;
         state.owner = 0;
+        state.side_call = false;
         state.save_owner_turn = 0;
         state.prompt_saved_pos = 0;
         state.prompt_saved_id = None;

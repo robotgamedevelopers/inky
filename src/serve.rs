@@ -274,8 +274,16 @@ impl Job {
     /// Bind this request's approximate saved work to its conversation: the twin namespace `approx_twin` derives
     /// from the secret namespace salt, this request's auth namespace and its full `X-Inky-Card-Id` (`owner_id`,
     /// None when absent or over 128 bytes).
-    fn with_card_owner(mut self, salt: &str, owner_id: Option<&str>, _has_tools: bool) -> Self {
-        self.approx_owner = block_cache::approx_twin(salt, self.cache_namespace, owner_id);
+    fn with_card_owner(mut self, salt: &str, owner_id: Option<&str>, has_tools: bool) -> Self {
+        let card_owner = block_cache::approx_twin(salt, self.cache_namespace, owner_id);
+        if card_owner != 0 {
+            if has_tools {
+                self.approx_owner = card_owner;
+            } else {
+                self.approx_owner = 0;
+                self.side_call = true;
+            }
+        }
         self
     }
 
@@ -1668,6 +1676,27 @@ struct AdmitReuseBind {
     reuse: timing::ReuseSnapshot,
 }
 
+fn classify_lane_reuse(
+    blocks: &LaneBlockState,
+    owner: u64,
+    restore_at: usize,
+    restore_failed: bool,
+    obs: block_cache::ObservedPrior,
+    matched_sealed: &[crate::prefix::SealedId],
+) -> (&'static str, Option<usize>) {
+    if blocks.side_call {
+        if restore_at > 0 {
+            ("hit_side_call", None)
+        } else if restore_failed {
+            ("miss_restore_failed", None)
+        } else {
+            ("miss_side_call", None)
+        }
+    } else {
+        ServeBlockCache::classify_observed_reuse(owner, restore_at, restore_failed, obs, matched_sealed)
+    }
+}
+
 fn admit_reuse_bind(
     cache: &mut ServeBlockCache,
     pools: &mut crate::blocks::BlockPools,
@@ -1678,7 +1707,6 @@ fn admit_reuse_bind(
     toks: &[u32],
 ) -> AdmitReuseBind {
     let owner = blocks.owner;
-    let _ = blocks.side_call;
     let common_prefix = cache.ingress_common_prefix(ns, owner, toks);
     let observed_prior = cache.observe_prior(owner, toks);
     let outcome = cache.begin_admit_bind_in_namespace(pools, lane, tbl, blocks, ns, toks);
@@ -1696,7 +1724,7 @@ fn admit_reuse_bind(
     };
     let matched_sealed: &[crate::prefix::SealedId] = if restore_at > 0 { &blocks.sealed } else { &[] };
     let (miss_reason, first_divergent_pos) =
-        ServeBlockCache::classify_observed_reuse(owner, restore_at, false, observed_prior, matched_sealed);
+        classify_lane_reuse(blocks, owner, restore_at, false, observed_prior, matched_sealed);
     AdmitReuseBind {
         start,
         restoring_target,
@@ -1728,21 +1756,15 @@ fn apply_completed_restore_reuse(
                 "spill"
             };
             reuse.restore_at = matched_at;
-            let (mr, div) = ServeBlockCache::classify_observed_reuse(
-                owner,
-                matched_at,
-                false,
-                blocks.observed_prior,
-                &blocks.sealed,
-            );
+            let (mr, div) =
+                classify_lane_reuse(blocks, owner, matched_at, false, blocks.observed_prior, &blocks.sealed);
             reuse.miss_reason = mr;
             reuse.first_divergent_pos = div;
         }
         None => {
             reuse.source = "none";
             reuse.restore_at = 0;
-            let (mr, div) =
-                ServeBlockCache::classify_observed_reuse(owner, 0, true, blocks.observed_prior, &[]);
+            let (mr, div) = classify_lane_reuse(blocks, owner, 0, true, blocks.observed_prior, &[]);
             reuse.miss_reason = mr;
             reuse.first_divergent_pos = div;
         }
@@ -1758,13 +1780,8 @@ fn apply_rebind_reuse(
     if matched_at > 0 {
         reuse.source = if blocks.stitched_approx { "approx" } else { "exact" };
         reuse.restore_at = matched_at;
-        let (mr, div) = ServeBlockCache::classify_observed_reuse(
-            owner,
-            matched_at,
-            false,
-            blocks.observed_prior,
-            &blocks.sealed,
-        );
+        let (mr, div) =
+            classify_lane_reuse(blocks, owner, matched_at, false, blocks.observed_prior, &blocks.sealed);
         reuse.miss_reason = mr;
         reuse.first_divergent_pos = div;
     }
@@ -6117,6 +6134,10 @@ fn chat_with_card<W: ClientWrite + ?Sized>(
     chat_with_principal(cx, req, card_id, card_id, None, None, s)
 }
 
+fn request_has_tools(req: &Value) -> bool {
+    req.get("tools").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+}
+
 #[cfg(test)]
 fn chat_with_principal<W: ClientWrite + ?Sized>(
     cx: &Ctx,
@@ -6295,7 +6316,7 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         permit,
     )
     .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
-    .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, req.get("tools").is_some());
+    .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, request_has_tools(req));
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
         let res = respond(s, seq, 503, &json!({"inky_request_id": seq, "error": {"message": msg}}).to_string());
@@ -6753,7 +6774,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         permit,
     )
     .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
-    .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, req.get("tools").is_some());
+    .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, request_has_tools(req));
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
         let res = anthropic_error(s, seq, 503, "api_error", msg);
