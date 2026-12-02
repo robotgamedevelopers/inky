@@ -15,7 +15,7 @@ use crate::scheduler::{LaneState, PlanSkip};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Version of the trace line format. Bump on a renamed or re-meant field.
 pub(super) const DISPATCH_TRACE_VERSION: u32 = 1;
@@ -58,7 +58,8 @@ pub(super) enum WaitReason {
     PrefillCap,
     /// Planned, but its span blocks could not be allocated, so it was deferred.
     PoolExhausted,
-    /// Planned, but left out of the dispatch for another reason (verify fallback or a failed span).
+    /// Planned, but left out of the dispatch for another reason (a DSpark verify fallback). A span
+    /// that fails is failed before the step is noted: its request is gone, so it is not ready.
     Dropped,
 }
 
@@ -234,11 +235,15 @@ struct Buf {
 /// Where a batch goes: the recorder's writer queue in serve, a vector in tests. `false` drops it.
 pub(super) type Sink = Box<dyn Fn(u64, Vec<u8>) -> bool + Send + Sync>;
 
+/// Waits up to the given time for the sink's queued batches to reach the file.
+pub(super) type Drain = Box<dyn Fn(Duration) + Send + Sync>;
+
 /// The buffered trace writer. Cheap to call from the scheduler and connection threads alike.
 pub(super) struct DispatchTrace {
     origin: Instant,
     buf: Mutex<Buf>,
     sink: Sink,
+    drain: Drain,
     /// A step line waiting for its GPU launch time (only the scheduler thread touches it).
     pending: Mutex<Option<Vec<u8>>>,
 }
@@ -260,24 +265,45 @@ impl DispatchTrace {
                 ended: false,
             }),
             sink,
+            drain: Box::new(|_| {}),
             pending: Mutex::new(None),
         }
     }
 
+    pub(super) fn with_drain(mut self, drain: Drain) -> Self {
+        self.drain = drain;
+        self
+    }
+
     /// A trace whose batches go to `dispatch-YYYYMMDD.jsonl` in `dir`.
     pub(super) fn to_record_dir(origin: Instant, dir: std::path::PathBuf) -> Self {
-        let rec = crate::record::Recorder::dispatch(dir);
-        Self::new(origin, Box::new(move |epoch_ms, bytes| rec.record_bytes(epoch_ms, bytes)))
+        let rec = std::sync::Arc::new(crate::record::Recorder::dispatch(dir));
+        let queue = rec.clone();
+        Self::new(origin, Box::new(move |epoch_ms, bytes| rec.record_bytes(epoch_ms, bytes))).with_drain(Box::new(
+            move |wait| {
+                let deadline = Instant::now() + wait;
+                while queue.queued_bytes() > 0 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            },
+        ))
     }
 
     /// Append one line, `{"t":kind,"seq":..,"epoch_us":..,"mono_us":..` then `body`, and flush the
     /// batch if it is due (`force` flushes now).
     fn line(&self, kind: &str, force: bool, body: impl FnOnce(&mut Vec<u8>)) {
+        self.line_at(kind, force, false, |o, _, _| body(o));
+    }
+
+    /// [`Self::line`] with the line's `seq` and the dropped count so far passed to `body`, all in
+    /// one critical section. `last` makes it the final line: nothing is written after it.
+    fn line_at(&self, kind: &str, force: bool, last: bool, body: impl FnOnce(&mut Vec<u8>, u64, u64)) {
         let batch = {
             let mut b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
             if b.ended {
                 return;
             }
+            b.ended = last;
             let seq = b.seq;
             b.seq += 1;
             let mono = self.origin.elapsed().as_micros() as u64;
@@ -286,13 +312,15 @@ impl DispatchTrace {
             } else {
                 let start = b.bytes.len();
                 let _ = write!(b.bytes, r#"{{"t":"{kind}","seq":{seq},"epoch_us":{},"mono_us":{mono}"#, epoch_us());
-                body(&mut b.bytes);
+                let dropped = b.dropped;
+                body(&mut b.bytes, seq, dropped);
                 b.bytes.extend_from_slice(b"}\n");
                 debug_assert!(b.bytes.len() > start);
                 b.batch_lines += 1;
                 b.oldest_us.get_or_insert(mono);
             }
             let due = force
+                || last
                 || b.bytes.len() >= FLUSH_BYTES
                 || b.oldest_us.is_some_and(|t| mono.saturating_sub(t) >= FLUSH_US);
             if due && b.batch_lines > 0 {
@@ -418,7 +446,8 @@ impl DispatchTrace {
     /// The scheduler blocks for new work (`begin`) or wakes with it (`end`).
     pub(super) fn idle(&self, begin: bool) {
         self.flush_pending(None);
-        self.line("idle", !begin, |o| {
+        // Forced both ways: the scheduler may block for a long time right after `begin`.
+        self.line("idle", true, |o| {
             let _ = write!(o, r#","ev":"{}""#, if begin { "begin" } else { "end" });
         });
     }
@@ -427,14 +456,16 @@ impl DispatchTrace {
     /// them were dropped. Later calls write nothing.
     pub(super) fn end(&self) {
         self.flush_pending(None);
-        let (lines, dropped) = {
-            let b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
-            (b.seq + 1, b.dropped)
-        };
-        self.line("end", true, |o| {
-            let _ = write!(o, r#","lines":{lines},"dropped":{dropped}"#);
+        self.line_at("end", true, true, |o, seq, dropped| {
+            let _ = write!(o, r#","lines":{},"dropped":{dropped}"#, seq + 1);
         });
-        self.buf.lock().unwrap_or_else(|e| e.into_inner()).ended = true;
+    }
+
+    /// [`Self::end`], then wait up to `wait` for the writer to put every batch in the file. For
+    /// scheduler exit and the stop signal, before the process ends.
+    pub(super) fn finish(&self, wait: Duration) {
+        self.end();
+        (self.drain)(wait);
     }
 
     pub(super) fn dropped(&self) -> u64 {
@@ -752,6 +783,111 @@ mod tests {
         }
         assert!(lines[0]["was"].is_null() && lines[0]["now"][0] == "prefill");
         assert!(lines[3]["was"][0] == "prefill" && lines[3]["now"].is_null());
+    }
+
+    /// A sink whose writer thread takes `delay` per batch, and a drain that waits for it, like the
+    /// recorder's queue. Returns the trace and what the writer has written so far.
+    fn slow_writer(delay: std::time::Duration) -> (DispatchTrace, Arc<Mutex<Vec<u8>>>) {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let queued = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (out, left) = (written.clone(), queued.clone());
+        std::thread::spawn(move || {
+            while let Ok(bytes) = rx.recv() {
+                std::thread::sleep(delay);
+                out.lock().unwrap().extend_from_slice(&bytes);
+                left.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        let tx = Mutex::new(tx);
+        let enq = queued.clone();
+        let t = DispatchTrace::new(
+            Instant::now(),
+            Box::new(move |_, bytes| {
+                enq.fetch_add(1, Ordering::SeqCst);
+                tx.lock().unwrap().send(bytes).is_ok()
+            }),
+        )
+        .with_drain(Box::new(move |wait| {
+            let deadline = Instant::now() + wait;
+            while queued.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+        }));
+        (t, written)
+    }
+
+    /// `finish` returns only once the end line is in the file, not merely queued for the writer.
+    #[test]
+    fn finish_drains_the_writer_before_returning() {
+        let (t, written) = slow_writer(std::time::Duration::from_millis(50));
+        t.start(1, 16, 0);
+        t.step(1, "none", Instant::now(), 0, &[], &[]);
+        t.finish(std::time::Duration::from_secs(10));
+        let lines = parse(&written.lock().unwrap());
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.last().unwrap()["t"], "end");
+    }
+
+    /// The scheduler blocks right after `idle begin`: everything before it, and the line itself,
+    /// must already be handed to the writer.
+    #[test]
+    fn idle_begin_and_end_both_flush() {
+        let (t, got) = captured(false);
+        t.wait("mark_runnable", (1, Some(0), None), Some((crate::fairness::Phase::Decode, 5)), 5);
+        t.step(1, "none", Instant::now(), 0, &[], &[]);
+        t.idle(true);
+        let lines = parse(&got.lock().unwrap());
+        assert_eq!(lines.iter().map(|l| l["t"].as_str().unwrap()).collect::<Vec<_>>(), ["wait", "step", "idle"]);
+        t.wait("mark_runnable", (2, Some(0), None), Some((crate::fairness::Phase::Decode, 9)), 9);
+        t.idle(false);
+        assert_eq!(parse(&got.lock().unwrap()).len(), 5);
+    }
+
+    /// `end` reads the count, writes its line and closes the trace in one critical section: with
+    /// other threads writing `wait` lines all the while, the end line is the last line, its `lines`
+    /// is its own `seq + 1`, and every line before it is numbered below it.
+    #[test]
+    fn end_is_atomic_against_concurrent_writers() {
+        for _ in 0..200 {
+            let (t, got) = captured(false);
+            let t = Arc::new(t);
+            t.start(1, 16, 0);
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writers: Vec<_> = (0..3)
+                .map(|w| {
+                    let (t, stop) = (t.clone(), stop.clone());
+                    std::thread::spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            t.wait("block", (w, Some(0), Some((crate::fairness::Phase::Decode, 1))), None, 2);
+                        }
+                    })
+                })
+                .collect();
+            while t.lines() < 20 {
+                std::thread::yield_now();
+            }
+            let enders: Vec<_> = (0..2)
+                .map(|_| {
+                    let t = t.clone();
+                    std::thread::spawn(move || t.end())
+                })
+                .collect();
+            for e in enders {
+                e.join().unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+            for w in writers {
+                w.join().unwrap();
+            }
+            let lines = parse(&got.lock().unwrap());
+            let ends: Vec<_> = lines.iter().filter(|l| l["t"] == "end").collect();
+            assert_eq!(ends.len(), 1, "one end line");
+            let end = lines.last().unwrap();
+            assert_eq!(end["t"], "end", "nothing after end");
+            assert_eq!(end["lines"].as_u64().unwrap(), end["seq"].as_u64().unwrap() + 1);
+            assert_eq!(end["lines"].as_u64().unwrap(), lines.len() as u64);
+        }
     }
 
     #[test]

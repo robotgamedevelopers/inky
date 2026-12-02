@@ -5,7 +5,9 @@ the trace runs the same `response.sched` transitions but leaves `response.sched`
 Neither one changes a scheduling decision.
 `inky serve` then writes `DIR/dispatch-YYYYMMDD.jsonl`, one JSON object per line. The file is dated by
 UTC day and rotated (`.jsonl.1`, `.2`, ...) like `cards-` and `metrics-`. Lines are batched in memory
-(64 KiB or 200 ms) and written by the recorder's thread, never by the step loop.
+(64 KiB or 200 ms, checked at each line) and written by the recorder's thread, never by the step loop.
+Batches are also flushed at `start`, at both `idle` lines (the scheduler may block right after `idle begin`),
+and at `end`.
 
 Format version 1 (`start.v`). Source: `src/serve/dispatch_trace.rs`.
 
@@ -55,7 +57,9 @@ Reasons, in the order they are checked. Each one is a decision point in the code
 | `budget` | planner: its class ran, but the step token budget or block slots filled first |
 | `prefill_cap` | planner: its class ran, but the contended prefill cap (`INK_PREFILL_STEP_CAP`) filled first |
 | `pool_exhausted` | planned, but its span blocks could not be allocated, so it was deferred |
-| `dropped` | planned, but left out of the dispatch for another reason (DSpark verify fallback, or a failed span) |
+| `dropped` | planned, but left out of the dispatch for another reason (a DSpark verify fallback) |
+
+A span that fails (its blocks can never fit, or a failed allocation that is not deferred) fails its request before the step is noted. That request has left its lane, so it is not in `ready` for that step, and it does not appear as `dropped`.
 
 There is no mixed prefill and decode step on `sprint-bench/fast`, so there is no mixed-step reason.
 
@@ -102,9 +106,9 @@ A `was` that closes or is replaced was booked from `since_ms` to `sched_ms`. Wit
 
 `ev`: `begin` when the scheduler blocks with no lanes busy and nothing queued, `end` when work wakes it.
 
-## `end` (last line, at scheduler exit)
+## `end` (last line, at scheduler exit or on SIGTERM/SIGINT)
 
-`lines` is the number of lines numbered, this one included. `dropped` is how many of them were dropped: the buffer was over 32 MiB, or the writer queue was full. Coverage is complete when `dropped == 0` and the file holds `lines` lines with `seq` running from 0 to `lines - 1`. A missing `end` means the process died without one.
+`lines` is the number of lines numbered, this one included. `dropped` is how many of them were dropped: the buffer was over 32 MiB, or the writer queue was full. Coverage is complete when `dropped == 0` and the file holds `lines` lines with `seq` running from 0 to `lines - 1`. A missing `end` means the process died without one (SIGKILL, a crash, power loss). On SIGTERM or SIGINT, serve writes `end` and waits up to 2 s for the writer before the signal ends the process. With the trace on, the stop handler is armed even when `INK_METRICS_SNAPSHOT_SECS` is 0. `end` is written in one critical section with its count, so no line follows it and `lines == seq + 1`.
 
 ## Always on: `/health` `dispatch_waits`
 

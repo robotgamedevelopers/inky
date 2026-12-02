@@ -2207,12 +2207,12 @@ fn scheduler(
     let vocab_bytes = crate::json_grammar::VocabBytes::from_tokenizer(tk);
     let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS).with_prefill_share(prefill_share);
     health.record_share(&planner);
-    /// Writes the trace's `end` line however the scheduler returns.
+    /// Writes the trace's `end` line and drains it to the file however the scheduler returns.
     struct TraceEnd(Option<Arc<dispatch_trace::DispatchTrace>>);
     impl Drop for TraceEnd {
         fn drop(&mut self) {
             if let Some(t) = &self.0 {
-                t.end();
+                t.finish(STOP_DRAIN);
             }
         }
     }
@@ -5871,7 +5871,31 @@ fn block_stop_signals() -> libc::sigset_t {
     }
 }
 
-fn spawn_stop_signal_snapshot(set: libc::sigset_t, snapshots: Arc<Snapshots>) {
+/// How long a stop waits for the last metrics line and the dispatch trace's last batch to reach their files.
+const STOP_DRAIN: Duration = Duration::from_secs(2);
+
+/// Whether serve must hold SIGTERM and SIGINT so a stop can finish its files: a metrics snapshot writer or
+/// the dispatch trace. `scheduler()` never returns on a signal, so this is the trace's only `end` then.
+fn stop_signals_needed(metrics_snapshot_secs: u64, dispatch_trace: bool) -> bool {
+    metrics_snapshot_secs > 0 || dispatch_trace
+}
+
+/// What a stop signal does before the process ends: the last metrics line, then the dispatch trace's `end`
+/// line and a drain of its writer.
+fn on_stop_signal(snapshots: Option<&Snapshots>, trace: Option<&dispatch_trace::DispatchTrace>) {
+    if let Some(snapshots) = snapshots {
+        snapshots.finish(STOP_DRAIN);
+    }
+    if let Some(trace) = trace {
+        trace.finish(STOP_DRAIN);
+    }
+}
+
+fn spawn_stop_signal_handler(
+    set: libc::sigset_t,
+    snapshots: Option<Arc<Snapshots>>,
+    trace: Option<Arc<dispatch_trace::DispatchTrace>>,
+) {
     std::thread::Builder::new()
         .name("inky-metrics-stop".into())
         .spawn(move || {
@@ -5880,7 +5904,7 @@ fn spawn_stop_signal_snapshot(set: libc::sigset_t, snapshots: Arc<Snapshots>) {
             if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
                 return;
             }
-            snapshots.finish(Duration::from_secs(2));
+            on_stop_signal(snapshots.as_deref(), trace.as_deref());
             // SAFETY: restore the default action and deliver the same signal, unblocked, to this thread.
             unsafe {
                 libc::signal(sig, libc::SIG_DFL);
@@ -7944,7 +7968,7 @@ fn spawn_accept_loop(l: TcpListener, bound_non_loopback: bool, cx: Arc<Ctx>, con
 
 pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     // Before any thread starts, so every serve thread inherits the mask and one thread takes the stop signal.
-    let stop_signals = (o.metrics_snapshot_secs > 0).then(block_stop_signals);
+    let stop_signals = stop_signals_needed(o.metrics_snapshot_secs, o.dispatch_trace).then(block_stop_signals);
     let faults = ServeFaults::from_lookup(|k| std::env::var(k).ok()).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
@@ -8239,13 +8263,13 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             let snapshots = Snapshots::new(&cx, sink, Duration::from_secs(secs));
             snapshots.take_now(live::SampleKind::Start);
             snapshots.spawn_periodic(cx.health.origin);
-            if let Some(set) = stop_signals {
-                spawn_stop_signal_snapshot(set, snapshots.clone());
-            }
             eprintln!("[serve] metrics snapshot every {secs} s to {}/metrics-YYYYMMDD.jsonl", dir.display());
             Some(snapshots)
         }
     };
+    if let Some(set) = stop_signals {
+        spawn_stop_signal_handler(set, snapshots.clone(), cx.live.dispatch_trace.get().cloned());
+    }
     if o.operator_key.is_some() {
         eprintln!("[serve] GET /metrics open to the operator key (INK_OPERATOR_KEY_ENV) only");
     }
@@ -8471,6 +8495,30 @@ mod tests {
         let raw = String::from_utf8(got.lock().unwrap().clone()).unwrap();
         let lines = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         (raw, lines, subject)
+    }
+
+    /// The dispatch trace alone arms the stop-signal handler, and a stop writes its `end` line and
+    /// drains it: `scheduler()` never returns on SIGTERM or SIGINT, so this is the trace's only end then.
+    #[test]
+    fn a_stop_signal_finishes_the_dispatch_trace() {
+        assert!(!stop_signals_needed(0, false));
+        assert!(stop_signals_needed(30, false));
+        assert!(stop_signals_needed(0, true), "the trace alone arms the handler");
+        let got = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = got.clone();
+        let trace = dispatch_trace::DispatchTrace::new(
+            Instant::now(),
+            Box::new(move |_, bytes| {
+                sink.lock().unwrap().extend_from_slice(&bytes);
+                true
+            }),
+        );
+        trace.start(1, SERVE_STEP_MAX_BYPASS, 0);
+        trace.step(1, "none", Instant::now(), 0, &[], &[]);
+        on_stop_signal(None, Some(&trace));
+        let raw = String::from_utf8(got.lock().unwrap().clone()).unwrap();
+        let last: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+        assert_eq!((last["t"].as_str(), last["lines"].as_u64()), (Some("end"), Some(3)));
     }
 
     #[test]
