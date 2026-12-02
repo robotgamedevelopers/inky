@@ -65,8 +65,7 @@ pub(super) fn classify_surviving_step_phase(n_dec: usize, n_pf_spans: usize) -> 
         (false, false) => None,
         (true, false) => Some(StepPhase::Decode),
         (false, true) => Some(StepPhase::Prefill),
-        // RED stub: misclassifies surviving mixed work into Prefill until Commit 2.
-        (true, true) => Some(StepPhase::Prefill),
+        (true, true) => Some(StepPhase::Mixed),
     }
 }
 
@@ -149,12 +148,10 @@ impl LiveCounters {
 
     /// Record surviving decode and prefill token rows executed in a `StepPhase::Mixed` step.
     pub(super) fn mixed_rows(&self, decode_rows: usize, prefill_rows: usize) {
-        let _ = (
-            &self.mixed_decode_rows,
-            &self.mixed_prefill_rows,
-            decode_rows,
-            prefill_rows,
-        );
+        if self.on() {
+            self.mixed_decode_rows.fetch_add(decode_rows as u64, Ordering::Relaxed);
+            self.mixed_prefill_rows.fetch_add(prefill_rows as u64, Ordering::Relaxed);
+        }
     }
 
     /// Publish each lane slot's request ordinal (0 empty) and phase counts.
@@ -208,9 +205,6 @@ impl LiveCounters {
     /// Step call and wall totals as snapshot fields.
     pub(super) fn insert_steps(&self, obj: &mut Map<String, Value>) {
         for phase in StepPhase::ALL {
-            if phase == StepPhase::Mixed {
-                continue;
-            }
             let c = &self.steps[phase as usize];
             let n = phase.name();
             put(obj, &format!("{n}_calls_total"), c.calls.load(Ordering::Relaxed));
@@ -224,6 +218,8 @@ impl LiveCounters {
             "verify_target_positions_total",
             self.steps[StepPhase::Verify as usize].rows.load(Ordering::Relaxed),
         );
+        put(obj, "mixed_decode_rows_total", self.mixed_decode_rows.load(Ordering::Relaxed));
+        put(obj, "mixed_prefill_rows_total", self.mixed_prefill_rows.load(Ordering::Relaxed));
     }
 
     /// Dynamic reuse totals: operator-only, never in `/health` (#187).
