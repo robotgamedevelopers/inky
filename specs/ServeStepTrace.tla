@@ -36,10 +36,15 @@ Phase(f, decode, prefill) ==
              shareOwed      == f.share > 0 /\ f.credit >= 0
          IN  IF prefillCeiling \/ (shareOwed /\ ~decodeCeiling) THEN "prefill" ELSE "decode"
 
-\* A prefill step reserves a token for every prefiller at the ceiling, and at the ceiling - 1
-\* when a decoder is at the ceiling - 1 (it reaches the ceiling in this step and runs next).
+\* A prefill step owes a span to every prefiller at the ceiling, and at the ceiling - 1 when a
+\* decoder is at the ceiling - 1 (it reaches the ceiling in this step and runs next).
 ReserveAt(f, decode) ==
     IF \E i \in decode : f.before[i] + 1 >= f.ceiling THEN f.ceiling - 1 ELSE f.ceiling
+Owed(f, candidates, decode) == {j \in candidates : f.before[j] >= ReserveAt(f, decode)}
+
+\* The lanes of S ahead of i in the step's order, and behind it.
+Ahead(f, S, i) == {j \in S : Before(f, j, i)}
+Behind(f, S, i) == {j \in S : Before(f, i, j)}
 
 \* The planner's aligned_span: the largest span of at most m tokens from n that ends on a block
 \* boundary, or is the prompt's final tail. A start inside a block stops at the next boundary.
@@ -55,7 +60,7 @@ AlignedSpan(n, e, m, a) ==
         ELSE LET t == (Min(m, rem) \div a) * a
              IN  IF t >= a THEN t ELSE 0
 
-\* The smallest span a prefiller can take in an aligned step: one block, or less to reach a boundary or its end.
+\* The smallest whole span a prefiller can take: one block, or less to reach a boundary or its end.
 MinSpan(f, i) == AlignedSpan(f.pos[i], f.endPos[i], f.align, f.align)
 
 RECURSIVE SumMin(_, _)
@@ -64,34 +69,66 @@ SumMin(f, lanes) ==
         LET i == CHOOSE lane \in lanes : TRUE
         IN MinSpan(f, i) + SumMin(f, lanes \ {i})
 
-\* An aligned prefill step (align > 0, budget >= align) takes prefillers in priority order while
-\* their minimum spans fit the budget, and stops at the first that does not (it waits; it is not
-\* given a shorter span). The budget left after those minimums goes to the picked lanes in order.
-Picked(f, candidates) ==
-    {j \in candidates : SumMin(f, {k \in candidates : Before(f, k, j)} \cup {j}) <= f.budget}
+\* With a block alignment and a budget of at least one block, whole spans go out in priority
+\* order: a lane is picked while its minimum fits the budget and still leaves one token for
+\* every owed lane behind it, and the first lane that does not fit ends the round.
+Fits(f, candidates, owed, k) ==
+    SumMin(f, Ahead(f, candidates, k) \cup {k}) + Cardinality(Behind(f, owed, k)) <= f.budget
+Picked(f, candidates, owed) ==
+    IF f.align > 0 /\ f.budget >= f.align
+    THEN {j \in candidates : \A k \in Ahead(f, candidates, j) \cup {j} : Fits(f, candidates, owed, k)}
+    ELSE {}
 
-AlignedGrant(f, candidates, i) ==
-    LET picked == Picked(f, candidates)
-        earlier == {j \in picked : Before(f, j, i)}
+\* Every owed lane has a whole span: the lanes left out wait (none is owed, and none is given a
+\* shorter span), and the budget the minimums left goes to the picked lanes in order. Each earlier
+\* lane has a uniquely determined allocation; its observed span gives the residual budget, and
+\* its own equation is checked as well.
+WholeGrant(f, picked, i) ==
+    LET earlier == Ahead(f, picked, i)
         leftover == f.budget - SumMin(f, picked) - (Tokens(f, earlier) - SumMin(f, earlier))
-    IN  IF i \notin picked THEN 0
-        ELSE AlignedSpan(f.pos[i], f.endPos[i], MinSpan(f, i) + leftover, f.align)
+    IN  AlignedSpan(f.pos[i], f.endPos[i], MinSpan(f, i) + leftover, f.align)
 
-\* Each earlier lane has a uniquely determined allocation. Use its observed
-\* span to compute the residual budget; its own equation is checked as well.
+\* A token grant: what is left, less one token for every owed lane behind, and at least a token.
+\* A grant of more than a block that does not finish the prompt is cut back to a block boundary.
+TokenGrant(f, candidates, owed, i) ==
+    LET left == Max(1, f.budget) - Tokens(f, Ahead(f, candidates, i))
+        remaining == f.endPos[i] - f.pos[i]
+        grant == Min(remaining, Max(1, left - Cardinality(Behind(f, owed, i))))
+    IN  IF left <= 0 THEN 0
+        ELSE IF /\ f.align > 0 /\ grant > f.align /\ grant < remaining
+             THEN grant - ((f.pos[i] + grant) % f.align)
+             ELSE grant
+
+\* The bound comes before alignment. When an owed lane is left without a whole span (and with no
+\* alignment, or a budget below one block, where nothing is picked), the picked lanes keep exactly
+\* their minimum and every other lane takes a token grant in order: an owed lane is never made to
+\* wait for a block.
+PrefillSpan(f, candidates, decode, i) ==
+    LET owed == Owed(f, candidates, decode)
+        picked == Picked(f, candidates, owed)
+        whole == f.align > 0 /\ f.budget >= f.align /\ owed \subseteq picked
+    IN  IF whole THEN (IF i \in picked THEN WholeGrant(f, picked, i) ELSE 0)
+        ELSE IF i \in picked THEN MinSpan(f, i)
+        ELSE TokenGrant(f, candidates, owed, i)
+
+\* A decode step takes the first Max(1, budget) decoders in order, one token each.
 Span(f, candidates, decode, i) ==
-    IF i \notin candidates THEN 0 ELSE
-    IF f.mode = "prefill" /\ f.align > 0 /\ f.budget >= f.align THEN AlignedGrant(f, candidates, i) ELSE
-        LET earlier == {j \in candidates : Before(f, j, i)}
-            left == Max(1, f.budget) - Tokens(f, earlier)
-            owed == {j \in candidates : Before(f, i, j) /\ f.before[j] >= ReserveAt(f, decode)}
-            remaining == f.endPos[i] - f.pos[i]
-            grant == Min(remaining, Max(1, left - Cardinality(owed)))
-        IN  IF left <= 0 THEN 0
-            ELSE IF f.mode = "decode" THEN 1
-            ELSE IF /\ f.align > 0 /\ grant > f.align /\ grant < remaining
-                 THEN grant - ((f.pos[i] + grant) % f.align)
-                 ELSE grant
+    IF i \notin candidates THEN 0
+    ELSE IF f.mode = "decode"
+         THEN (IF Max(1, f.budget) - Tokens(f, Ahead(f, candidates, i)) <= 0 THEN 0 ELSE 1)
+    ELSE PrefillSpan(f, candidates, decode, i)
+
+\* The contended prefill cap (0: none) shortens only a prefill step taken while a decoder waits,
+\* and never below one token for every runnable lane.
+EffectiveBudget(f, decode, prefill) ==
+    IF f.mode = "prefill" /\ decode # {} /\ f.prefillCap > 0
+    THEN Min(f.stepBudget, Max(f.prefillCap, Cardinality(decode) + Cardinality(prefill)))
+    ELSE f.stepBudget
+
+\* The bypass bound's one condition: the budget covers a token for every runnable lane. serve
+\* keeps it (it refuses more lanes than its prefill chunk, and the cap has the floor above).
+\* Alignment is no condition: the bound holds at every such budget, whole blocks or not.
+Covered(f, decode, prefill) == f.budget >= Cardinality(decode \cup prefill)
 
 ValidPlan(f) ==
     LET lanes == DOMAIN f.runnable
@@ -104,20 +141,27 @@ ValidPlan(f) ==
     IN  /\ lanes # {}
         /\ DOMAIN f.pending = lanes
         /\ \A s \in {f.before, f.after, f.pos, f.endPos, f.starts, f.spans} : DOMAIN s = lanes
-        /\ f.ceiling = 16 /\ f.budget \in Nat /\ f.align \in Nat
+        /\ f.ceiling = 16 /\ f.align \in Nat
+        /\ f.stepBudget \in Nat /\ f.prefillCap \in Nat
+        /\ f.budget = EffectiveBudget(f, decode, prefill)
         /\ f.share \in 0..100
         /\ f.mode = Phase(f, decode, prefill)
         \* A contended step leaves its class to be charged; otherwise the credit restarts at 0.
         /\ f.cls = IF contended THEN f.mode ELSE "none"
         /\ f.creditAfter = IF contended THEN f.credit ELSE 0
         /\ \A i \in lanes :
-               /\ f.before[i] \in 0..f.ceiling /\ f.after[i] \in 0..f.ceiling
+               \* The bypass bound: no lane is ever older than the ceiling after a covered step. A
+               \* step with fewer tokens than runnable lanes may pass one more time over a lane it
+               \* cannot fund; nothing is claimed after it, so it must be the last plan of its capture
+               \* (the next frame's `before` is within the ceiling again).
+               /\ f.before[i] \in 0..f.ceiling
+               /\ f.after[i] \in 0..(IF Covered(f, decode, prefill) THEN f.ceiling ELSE f.ceiling + 1)
                /\ f.runnable[i] \in BOOLEAN /\ f.pending[i] \in BOOLEAN
                /\ f.pos[i] \in Nat /\ f.endPos[i] \in Nat
                /\ f.spans[i] = Span(f, candidates, decode, i)
                /\ f.starts[i] = IF f.spans[i] > 0 THEN f.pos[i] ELSE 0
                \* The counter is exact; a lane that sits out the step keeps its age, capped at
-               \* the ceiling - 1. `before` in 0..ceiling on the next frame is the bypass bound.
+               \* the ceiling - 1.
                /\ f.after[i] = IF f.spans[i] > 0 THEN 0
                                ELSE IF i \in decode \cup prefill
                                     THEN f.before[i] + 1
@@ -141,7 +185,7 @@ Chained(f, g) ==
 
 ValidFrame(k) ==
     LET f == Frames[k]
-    IN  /\ f.version = 3
+    IN  /\ f.version = 4
         /\ f.seq \in Nat
         /\ f.seq = 0 => f.credit = 0
         /\ f.seq > 0 => k > 1 /\ Frames[k - 1].seq = f.seq - 1 /\ Chained(f, Frames[k - 1])

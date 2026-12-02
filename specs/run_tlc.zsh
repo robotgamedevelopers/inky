@@ -323,6 +323,7 @@ check BypassNeverPreempt ServeStepBypass BypassBound
 check BypassShareOverCeiling ServeStepBypass BypassBound
 check BypassSmallBudget ServeStepBypass BypassBound
 check BypassSmallBudgetW2 ServeStepBypass BypassBound
+check BypassAlignedWait ServeStepBypass BypassBound
 # Serve's block allocation after the plan (ServeStepPlanner::unserve): ServeStepBypass plus a deferral step.
 # Fold into ServeStepBypass once PR 222 lands.
 check ServeStepDeferW1 ServeStepDefer

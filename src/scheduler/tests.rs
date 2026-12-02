@@ -1165,6 +1165,12 @@ type ScriptStep<'a> = (&'a [(usize, Scripted)], Option<u64>);
 /// `charge` is the step time to charge, `None` for a step that failed before charging. Returns
 /// the largest run of consecutive bypasses.
 fn scripted_bypass_run(w: u32, share: u32, budget: usize, steps: &[ScriptStep]) -> u32 {
+    scripted_bypass_run_aligned(w, share, budget, 0, steps)
+}
+
+/// The same run with a block alignment (serve passes 64). Prefillers start inside a block on odd
+/// lanes, so minimum spans differ by lane.
+fn scripted_bypass_run_aligned(w: u32, share: u32, budget: usize, align: usize, steps: &[ScriptStep]) -> u32 {
     const N: usize = 4;
     let mut p = ServeStepPlanner::new(N, w).with_prefill_share(share);
     let mut live = [false; N];
@@ -1178,7 +1184,7 @@ fn scripted_bypass_run(w: u32, share: u32, budget: usize, steps: &[ScriptStep]) 
             let decoding = matches!(lane, Scripted::Decode | Scripted::HeldDecode);
             inputs[i] = ServeLaneInput {
                 runnable: matches!(lane, Scripted::Prefill | Scripted::Decode),
-                n_past: if decoding { 64 } else { 0 },
+                n_past: if decoding { 64 } else if align > 0 && i % 2 == 1 { 7 * i } else { 0 },
                 pf_end: if decoding { 64 } else { 100_000 },
                 has_pending_decode: decoding,
             };
@@ -1192,7 +1198,7 @@ fn scripted_bypass_run(w: u32, share: u32, budget: usize, steps: &[ScriptStep]) 
         }
         live = now;
         let mut served = [false; N];
-        match p.plan_and_begin_step(&inputs, budget, 0) {
+        match p.plan_and_begin_step(&inputs, budget, align) {
             Some(ServeStepPlan::Decode(ids)) => ids.into_iter().for_each(|i| served[i] = true),
             Some(ServeStepPlan::Prefill(spans)) => spans.into_iter().for_each(|(i, _, _)| served[i] = true),
             None => {}
@@ -1250,6 +1256,21 @@ fn held_back_lane_cannot_return_at_w_against_a_waiting_lane() {
 /// never under-counts.
 #[test]
 fn serve_step_bypass_bound_holds_under_random_holds_and_arrivals() {
+    random_holds_and_arrivals_stay_within_w(4, 0);
+}
+
+/// The same with serve's block alignment, at every kind of budget the server accepts for four
+/// lanes: one token per lane, under one block, one block and a part (the budgets where c2a26ce's
+/// aligned step left the second prefiller at the ceiling to a 17th bypass), two blocks and a part,
+/// and room for every lane's block.
+#[test]
+fn serve_step_bypass_bound_holds_with_block_alignment_at_every_budget() {
+    for budget in [4, 48, 64, 101, 104, 117, 130, 200, 4096] {
+        random_holds_and_arrivals_stay_within_w(budget, 64);
+    }
+}
+
+fn random_holds_and_arrivals_stay_within_w(budget: usize, align: usize) {
     use Scripted::*;
     for (w, share, seed) in [2u32, 3, 16].into_iter().flat_map(|w| [(w, 0u32, 1u64), (w, 35, 2), (w, 60, 3), (w, 100, 4)]) {
         let mut seed = seed;
@@ -1273,8 +1294,48 @@ fn serve_step_bypass_bound_holds_under_random_holds_and_arrivals() {
             steps.push((lanes.iter().enumerate().filter_map(|(i, l)| l.map(|l| (i, l))).collect::<Vec<_>>(), charge));
         }
         let borrowed: Vec<ScriptStep> = steps.iter().map(|(l, c)| (l.as_slice(), *c)).collect();
-        assert!(scripted_bypass_run(w, share, 4, &borrowed) <= w, "W {w} share {share}");
+        assert!(
+            scripted_bypass_run_aligned(w, share, budget, align, &borrowed) <= w,
+            "W {w} share {share} budget {budget} align {align}"
+        );
     }
+}
+
+/// The constructed case: W = 16, the tick policy, one decoder and two prefillers that reach the
+/// ceiling together, and a step budget of one block and a part (104 tokens, 64-token blocks).
+/// c2a26ce gave the first prefiller its block and made the second wait: a 17th bypass in a row.
+/// Both are owed this step. The first takes its block, the second what is left (a part-block
+/// span), and its next span stops at the block boundary.
+#[test]
+fn two_prefillers_at_the_ceiling_are_both_served_when_one_block_fits() {
+    const W: u32 = 16;
+    let mut p = ServeStepPlanner::new(3, W);
+    for i in 0..3 {
+        p.on_admit(i);
+    }
+    let mut inputs = [
+        ServeLaneInput { runnable: true, n_past: 128, pf_end: 128, has_pending_decode: true },
+        ServeLaneInput { runnable: true, n_past: 64, pf_end: 8_000, has_pending_decode: false },
+        ServeLaneInput { runnable: true, n_past: 64, pf_end: 8_000, has_pending_decode: false },
+    ];
+    for _ in 0..W {
+        assert_eq!(p.plan_and_begin_step(&inputs, 104, 64), Some(ServeStepPlan::Decode(vec![0])));
+        inputs[0].n_past += 1;
+        inputs[0].pf_end += 1;
+        p.complete_step();
+    }
+    assert_eq!((p.wait_ticks(1), p.wait_ticks(2)), (W, W), "both prefillers are at the ceiling");
+    let plan = p.plan_and_begin_step(&inputs, 104, 64);
+    assert_eq!(plan, Some(ServeStepPlan::Prefill(vec![(1, 64, 64), (2, 64, 40)])));
+    p.complete_step();
+    assert_eq!((p.wait_ticks(1), p.wait_ticks(2)), (0, 0), "neither was passed over a 17th time");
+    assert!((0..3).all(|i| p.wait_ticks(i) <= W));
+    // The lane left inside a block realigns: its next span stops at the boundary.
+    inputs[1].n_past += 64;
+    inputs[2].n_past += 40;
+    inputs[0].runnable = false;
+    let plan = p.plan_and_begin_step(&inputs, 104, 64);
+    assert_eq!(plan, Some(ServeStepPlan::Prefill(vec![(1, 128, 64), (2, 104, 24)])));
 }
 
 /// Stella Codex's three-lane W = 1 counterexample on 15d7e83 (TLC's `BypassOldRuleW1`): the
@@ -1348,17 +1409,18 @@ fn arrivals_first_overrun(budget: usize) -> Option<(usize, usize, u32)> {
     None
 }
 
-/// Stella Codex's re-review of d4d5544, updated for aligned prefill spans. The bound holds
-/// when the budget can give every urgent prefiller an aligned block, not one token
-/// (`BypassSmallBudget` in ServeStepBypass.tla); serve still refuses more lanes than its chunk
-/// (`check_lanes_within_chunk`). A budget of 32 is below one block, so the one-token reservation
-/// remains and lane 48 is bypassed 17 times. A budget of 64 is one block, so one prefiller is
-/// served per prefill step and lane 17 is bypassed 17 times. A budget of 4096 covers the
-/// workload's prefillers at one block each and stays within W.
+/// Stella Codex's re-review of d4d5544. The bound holds when the budget covers one token for
+/// every runnable lane, aligned or not (`BypassSmallBudget` in ServeStepBypass.tla is the witness
+/// below that); serve refuses more lanes than its chunk (`check_lanes_within_chunk`). A budget of
+/// 32 is below the 64 lanes, and lane 48 is bypassed 17 times. A budget of 64 is one token per
+/// lane and one block: c2a26ce's aligned step served one prefiller per step there and bypassed
+/// lane 17 seventeen times; the owed lanes now share the block. A budget of 4096 gives every
+/// prefiller a block.
 #[test]
 fn chunk_smaller_than_the_lanes_is_outside_the_bypass_bound() {
     assert_eq!(arrivals_first_overrun(32), Some((18, 48, 17)));
-    assert_eq!(arrivals_first_overrun(64), Some((18, 17, 17)));
+    assert_eq!(arrivals_first_overrun(64), None);
+    assert_eq!(arrivals_first_overrun(104), None);
     assert_eq!(arrivals_first_overrun(4096), None);
 }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Model-check decisions recorded at the serving scheduler's production planning entry point.
-# With --replay, check a v3 JSONL capture from the GPU-backed scheduler test.
+# With --replay, check a v4 JSONL capture from the GPU-backed scheduler test.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -87,9 +87,14 @@ cp "$root/src/scheduler.rs" "$work/scheduler.rs"
 cp -R "$root/src/scheduler" "$work/scheduler"
 compile
 "$work/driver" serve::scheduler_trace:: | tee "$work/driver.log"
-grep -Fq "2 passed; 0 failed" "$work/driver.log"
-# 18446744073709551614 is the arrivals workload (W + 2 lanes, src/serve/step_trace.rs).
-for seed in {0..31} 18446744073709551615 18446744073709551614; do dump_seed "$seed"; done
+grep -Fq "4 passed; 0 failed" "$work/driver.log"
+# Workloads of src/serve/step_trace.rs: the random walk on seeds 0..31 and u64::MAX, and on
+# 415, 567 and 597 (budgets of one block and a part with two prefillers at the ceiling: c2a26ce
+# passed the second over a 17th time); 18446744073709551614 the arrivals (W + 2 lanes, the full
+# chunk), ...612 the same arrivals at a 48-token budget (the reserve at W - 1), and ...611 the
+# built ceiling workload (a lane paused at W, two owed prefillers sharing one block and a part).
+arrivals=18446744073709551614 reserve=18446744073709551612 ceiling=18446744073709551611
+for seed in {0..31} 18446744073709551615 415 567 597 $arrivals $reserve $ceiling; do dump_seed "$seed"; done
 check_trace production "$(record_count "$work/frames.jsonl")"
 
 # Change only the scheduler source in the temporary build; keep the input generator,
@@ -111,7 +116,22 @@ check_mutant() {
 # Seed 0 runs the tick policy (share 0); seed 1 runs the default share.
 check_mutant never-preempt 0 'let prefill_ceiling = pw >= self.max_bypass && dw < pw;' 'let prefill_ceiling = false;' 31
 check_mutant frozen-age 0 'self.wait_ticks[i] = self.wait_ticks[i].saturating_add(1);' 'self.wait_ticks[i] = self.wait_ticks[i];' 1
-check_mutant late-reserve 18446744073709551614 'Some(dw) if dw + 1 >= self.max_bypass => self.max_bypass - 1,' 'Some(dw) if dw > self.max_bypass => self.max_bypass - 1,' 35
-check_mutant stale-age 127 '*wait = (*wait).min(rested);' 'let _ = rested;' 33
+check_mutant late-reserve $reserve 'Some(dw) if dw + 1 >= self.max_bypass => self.max_bypass - 1,' 'Some(dw) if dw > self.max_bypass => self.max_bypass - 1,' 35
+check_mutant stale-age $ceiling '*wait = (*wait).min(rested);' 'let _ = rested;' 33
 check_mutant ignore-credit 1 'let share_owed = self.prefill_share > 0 && self.credit >= 0;' 'let share_owed = self.prefill_share > 0;' 4
 check_mutant unclamped-time 1 'let t = elapsed_us.clamp(1, SHARE_CHARGE_CAP_US) as i64;' 'let t = elapsed_us as i64;' 34
+# The aligned path. c2a26ce's rule: whole spans only, and an owed lane without one waits.
+check_mutant owed-lane-waits $ceiling 'let every_owed_lane_has_a_whole_span = picked.len() >= ceiling_cnt;' 'let every_owed_lane_has_a_whole_span = true;' 33
+check_mutant no-owed-token $ceiling 'reserved + min_t + ceiling_cnt.saturating_sub(idx + 1) > budget {' 'reserved + min_t > budget {' 93
+check_mutant fit-at-budget 415 'reserved + min_t + ceiling_cnt.saturating_sub(idx + 1) > budget {' 'reserved + min_t + ceiling_cnt.saturating_sub(idx + 1) >= budget {' 1
+check_mutant skip-unfit 415 'ceiling_cnt.saturating_sub(idx + 1) > budget {
+                        break;' 'ceiling_cnt.saturating_sub(idx + 1) > budget {
+                        continue;' 35
+check_mutant block-short $ceiling 'let t = max_tokens.min(rem) / align * align;' 'let t = (max_tokens.min(rem) / align).saturating_sub(1) * align;' 37
+check_mutant one-block-unaligned 1 'let aligned = block_align > 0 && budget >= block_align;' 'let aligned = block_align > 0 && budget > block_align;' 85
+check_mutant leftover-youngest $arrivals 'for (i, min_t) in picked {' 'for (i, min_t) in picked.into_iter().rev() {' 5
+check_mutant leftover-kept $arrivals 'leftover -= t - min_t;' 'let _ = t - min_t;' 5
+# The contended prefill cap: the per-lane floor lifts it, and it never lengthens a step.
+check_mutant cap-below-floor $reserve 'contended_prefill_limit.max(' 'contended_prefill_limit.min(' 1
+check_mutant cap-ignored 11 'contended_prefill_limit.max(' 'usize::MAX.max(' 94
+check_mutant floor-dropped 597 'contended_prefill_limit.max(need_dec.len() + need_pf.len())' 'contended_prefill_limit.max(1)' 111
