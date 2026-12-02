@@ -34,6 +34,21 @@ pub const EARLY_EVERY_LIMIT: usize = 16384;
 /// Maximum decode tokens reserved per request in the admission pool-pressure guard.
 pub const MAX_ADMIT_DECODE_RESERVE: usize = 4096;
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the decode reserve on this thread, so a scheduler test reaches the end of a lane's
+    /// reservation in tens of steps instead of 4,096 (`None`: `MAX_ADMIT_DECODE_RESERVE`).
+    pub(crate) static TEST_ADMIT_DECODE_RESERVE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn admit_decode_reserve() -> usize {
+    #[cfg(test)]
+    if let Some(reserve) = TEST_ADMIT_DECODE_RESERVE.with(|r| r.get()) {
+        return reserve;
+    }
+    MAX_ADMIT_DECODE_RESERVE
+}
+
 /// Maximum retained spilled start-point metadata entries tracked on disk.
 pub const DEFAULT_MAX_SPILLED_STARTS: usize = 512;
 
@@ -1376,7 +1391,7 @@ impl<'a> InflightLaneReserve<'a> {
         let prompt_end = self.n_past.max(self.pf_end);
         // The first generated token comes from the final prompt row. For longer
         // replies, keep reserving the next bounded tranche after earlier tokens were emitted.
-        prompt_end + self.max_gen.saturating_sub(self.gen.max(1)).min(MAX_ADMIT_DECODE_RESERVE)
+        prompt_end + self.max_gen.saturating_sub(self.gen.max(1)).min(admit_decode_reserve())
     }
 
     fn as_prefill_lane(&self) -> Option<InflightPrefillLane<'a>> {

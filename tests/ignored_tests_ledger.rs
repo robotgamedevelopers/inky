@@ -266,6 +266,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/serve.rs",
+            "pool_exhausted_replies_resume_as_one_stream_at_the_production_reserve",
+            ".github/workflows/nightly.yml",
+            "serve::tests::pool_exhausted_replies_resume_as_one_stream_at_the_production_reserve",
+        ),
+        (
+            "src/serve.rs",
             "serve_layer3_three_turn_10k_cached_matches_cold_solo",
             "tests/nightly.sh",
             "serve::tests::serve_layer3_three_turn_10k_cached_matches_cold_solo",
