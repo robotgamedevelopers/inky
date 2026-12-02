@@ -395,9 +395,12 @@ impl DispatchTrace {
             self.mono_us(begin)
         );
         for (k, &(lane, req, lkind)) in dispatched.iter().enumerate() {
-            // RED stub: ignores `lkind.name()` until Commit 2 wires `"mixed"` 3-element entries.
-            let _ = lkind.name();
-            let _ = write!(o, "{}[{lane},{req}]", if k > 0 { "," } else { "" });
+            let sep = if k > 0 { "," } else { "" };
+            if kind == "mixed" {
+                let _ = write!(o, r#"{sep}[{lane},{req},"{}"]"#, lkind.name());
+            } else {
+                let _ = write!(o, "{sep}[{lane},{req}]");
+            }
         }
         o.extend_from_slice(br#"],"skip":["#);
         for (k, (lane, req, why)) in skipped.iter().enumerate() {

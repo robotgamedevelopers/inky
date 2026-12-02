@@ -412,8 +412,12 @@ fn ink_gpu_step_timeout_secs(value: Result<String, std::env::VarError>) -> Resul
 /// `INK_MIXED_STEPS`: internal experiment switch (AGENTS.md rule 2). 1: piggyback runnable 1-token
 /// decode rows onto contended prefill steps; unset or 0, off.
 fn ink_mixed_steps(value: Result<String, std::env::VarError>) -> Result<bool, String> {
-    let _ = value;
-    Ok(false)
+    let parse = |name: &str, value: &str| match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("{name} must be 0 or 1")),
+    };
+    Ok(ink_switch("INK_MIXED_STEPS", value, parse)?.unwrap_or(false))
 }
 
 /// Apply the internal experiment switches to parsed serve options, reading each variable through `read`.

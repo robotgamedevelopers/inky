@@ -902,7 +902,9 @@ struct Active {
 impl Active {
     #[inline]
     fn uses_gpu_gumbel(&self) -> bool {
-        self.sampler.uses_gpu_gumbel() && !self.tool_grammar.as_ref().is_some_and(|g| g.is_in_json())
+        !self.think.is_forcing()
+            && self.sampler.uses_gpu_gumbel()
+            && !self.tool_grammar.as_ref().is_some_and(|g| g.is_in_json())
     }
 
     /// Default top-k/top-p rows (`top_k <= 64`) sample from the GPU's exact top-65 list instead of a
@@ -911,7 +913,7 @@ impl Active {
     /// falling back to the full CPU scan only when unseen tokens could change the exact draw.
     #[inline]
     fn uses_gpu_topk(&self) -> bool {
-        if self.uses_gpu_gumbel() {
+        if self.think.is_forcing() || self.uses_gpu_gumbel() {
             return false;
         }
         if self.tool_grammar.as_ref().is_some_and(|g| g.is_in_json()) {
@@ -962,6 +964,13 @@ impl Active {
         sp: &Specials,
         vocab: &crate::json_grammar::VocabBytes,
     ) -> Result<u32, &'static str> {
+        if self.think.is_forcing() {
+            return if logits.iter().all(|x| x.is_finite()) {
+                Ok(0)
+            } else {
+                Err("model returned non-finite logits")
+            };
+        }
         let ban = self.think.ban_token(sp);
         if let Some(grammar) = &self.tool_grammar {
             if grammar.is_in_json() {
@@ -2961,13 +2970,370 @@ fn scheduler_with_mixed(
             step::plan_with_mixed(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK, prefill_step_cap, allow_mixed);
         match step_plan {
             Some(crate::scheduler::ServeStepPlan::Mixed { decode: dec_list, prefill: sp_list }) => {
-                // RED stub arm (wired so all symbols compile with 0 warnings; full unified Mixed execution lands in Commit 2).
-                let phase = classify_surviving_step_phase(dec_list.len(), sp_list.len()).unwrap_or(StepPhase::Mixed);
-                live.mixed_rows(dec_list.len(), sp_list.iter().map(|&(_, _, t)| t).sum());
+                health.begin_step(Instant::now());
+                let mut live_dec: Vec<usize> = Vec::with_capacity(dec_list.len());
+                let mut live_pf: Vec<(usize, usize, usize)> = Vec::with_capacity(sp_list.len());
+                let mut exhausted: Vec<(usize, String)> = Vec::new();
+                let mut impossible: Vec<(usize, String)> = Vec::new();
+                {
+                    let mut pools = eng.block_pool().borrow_mut();
+                    for &i in &dec_list {
+                        let Some(a) = lanes[i].job.as_ref() else { continue };
+                        let pos = a.n_past;
+                        let Some(tok) = a.pending else { continue };
+                        let mut tbl = lanes[i].lane.block_table().borrow_mut();
+                        match cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1) {
+                            Ok(()) => {
+                                eng.on(&lanes[i].lane).set_tokens(pos, &[tok]);
+                                live_dec.push(i);
+                            }
+                            Err(err) => {
+                                if span_exceeds_pool_capacity(&pools, pos, 1) {
+                                    impossible.push((i, err.to_string()));
+                                } else {
+                                    exhausted.push((i, err.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    for &(i, p0, t) in &sp_list {
+                        let mut tbl = lanes[i].lane.block_table().borrow_mut();
+                        match cache.ensure_span_blocks(&mut pools, &mut tbl, p0, t) {
+                            Ok(()) => live_pf.push((i, p0, t)),
+                            Err(err) => {
+                                if span_exceeds_pool_capacity(&pools, p0, t) {
+                                    impossible.push((i, err.to_string()));
+                                } else {
+                                    exhausted.push((i, err.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (i, msg) in impossible {
+                    lanes[i].fail(eng, &mut cache, msg, metrics, &mut tick_seq);
+                    planner.on_finish(i);
+                }
+                if !exhausted.is_empty() {
+                    let other_progressing_exists = lanes.iter().enumerate().any(|(j, l)| {
+                        !dec_list.contains(&j)
+                            && !sp_list.iter().any(|&(k, _, _)| k == j)
+                            && (planner.state(j) == crate::scheduler::LaneState::Restoring
+                                || cache.has_pending_ikv_stage(j)
+                                || l.job
+                                    .as_ref()
+                                    .is_some_and(|a| runnable(j, a, &planner, &cache) && !deferred_by_singleflight[j]))
+                    });
+                    let any_surviving = !live_dec.is_empty() || !live_pf.is_empty();
+                    let (to_defer, to_fail) =
+                        partition_pool_exhausted(exhausted, any_surviving, other_progressing_exists);
+                    for i in to_defer {
+                        cache.record_step_deferred_pool_pressure();
+                        let s = cache.stats().step_deferred_pool_pressure;
+                        live.step_pool_deferrals.store(s, Ordering::Relaxed);
+                        metrics.lock().unwrap_or_else(|e| e.into_inner()).step_deferrals = s;
+                        pool_deferred[i] = true;
+                    }
+                    for (i, msg) in to_fail {
+                        lanes[i].fail(eng, &mut cache, msg, metrics, &mut tick_seq);
+                        planner.on_finish(i);
+                    }
+                }
+                note_fairness(
+                    |i| lanes.get(i).and_then(|l| l.job.as_ref()),
+                    &step_inputs,
+                    &live_pf,
+                    &live_dec,
+                    &StepWhy {
+                        gates: &gates,
+                        skips: planner.skips(),
+                        pool_deferred: &pool_deferred,
+                        verify: false,
+                        begin: planned_at,
+                        live: &live,
+                    },
+                );
+                let Some(step_phase) = classify_surviving_step_phase(live_dec.len(), live_pf.len()) else {
+                    health.end_step_ok(Instant::now());
+                    for cancelled_i in planner.complete_step() {
+                        if let Some(a) = lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq) {
+                            a.log_cancellation(cancelled_i);
+                        }
+                    }
+                    continue;
+                };
+                let n_dec = live_dec.len();
+                let mut spans: Vec<Span> = Vec::with_capacity(n_dec + live_pf.len());
+                let mut want_logits: Vec<bool> = Vec::with_capacity(n_dec + live_pf.len());
+                for &i in &live_dec {
+                    spans.push(Span { lane: &lanes[i].lane, p0: lanes[i].job.as_ref().unwrap().n_past, t: 1 });
+                    want_logits.push(true);
+                }
+                for &(i, p0, t) in &live_pf {
+                    spans.push(Span { lane: &lanes[i].lane, p0, t });
+                    want_logits.push(p0 + t == lanes[i].job.as_ref().unwrap().pf_end);
+                }
+                let omegas = vec![0.0f32; n_dec];
+                let solo_prefill = n_dec == 0 && live_pf.len() == 1;
+                let began = Instant::now();
                 let cb = eng.gpu.cmd();
-                eng.encode_mixed_logits(&cb, &[], 0, &[], &[]);
-                live.step(phase, Duration::ZERO, false);
-                let _ = planner.complete_step();
+                eng.encode_mixed_logits(&cb, &spans, n_dec, &want_logits, &omegas);
+                if solo_prefill {
+                    let &(i, p0, t) = &live_pf[0];
+                    let l = &lanes[i];
+                    if let Some(a) = l.job.as_ref() {
+                        let next_pos = p0 + t;
+                        if next_pos == a.pf_end && !a.job.out.cancelled() && a.uses_gpu_gumbel() {
+                            eng.encode_gumbel_solo(
+                                &cb,
+                                &l.lane,
+                                next_pos,
+                                a.job.seed,
+                                next_pos,
+                                a.job.temp,
+                                a.think.ban_token(&sp),
+                            );
+                        }
+                    }
+                } else {
+                    let mut gumbels: Vec<crate::engine::GumbelSpan<'_>> = Vec::with_capacity(spans.len());
+                    for (k, &i) in live_dec.iter().enumerate() {
+                        let l = &lanes[i];
+                        if let Some(a) = l.job.as_ref().filter(|a| !a.job.out.cancelled() && a.uses_gpu_gumbel()) {
+                            let next_pos = a.n_past + 1;
+                            gumbels.push(crate::engine::GumbelSpan {
+                                span_idx: k,
+                                lane: &l.lane,
+                                out_index: next_pos,
+                                seed: a.job.seed,
+                                pos: next_pos,
+                                temp: a.job.temp,
+                                ban_tok: a.think.ban_token(&sp),
+                            });
+                        }
+                    }
+                    for (pk, &(i, p0, t)) in live_pf.iter().enumerate() {
+                        let l = &lanes[i];
+                        if let Some(a) = l.job.as_ref() {
+                            let next_pos = p0 + t;
+                            if next_pos == a.pf_end && !a.job.out.cancelled() && a.uses_gpu_gumbel() {
+                                gumbels.push(crate::engine::GumbelSpan {
+                                    span_idx: n_dec + pk,
+                                    lane: &l.lane,
+                                    out_index: next_pos,
+                                    seed: a.job.seed,
+                                    pos: next_pos,
+                                    temp: a.job.temp,
+                                    ban_tok: a.think.ban_token(&sp),
+                                });
+                            }
+                        }
+                    }
+                    eng.encode_gumbel_spans(&cb, &gumbels);
+                }
+                // Decode rows `0..n_dec` AND prompt-ending prefill rows in `b.lg` (`!solo_prefill`) use GPU top-k.
+                let topk = encode_topk_rows(
+                    eng,
+                    &cb,
+                    live_dec
+                        .iter()
+                        .map(|&i| lanes[i].job.as_ref())
+                        .chain(live_pf.iter().map(|&(i, p0, t)| {
+                            lanes[i].job.as_ref().filter(|a| !solo_prefill && p0 + t == a.pf_end)
+                        })),
+                );
+                cb.commit();
+                if let Some(t) = live.dispatch_trace.get() {
+                    t.launch();
+                }
+                let waiting_cancelled =
+                    overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
+                let stage_name = match step_phase {
+                    StepPhase::Mixed => "mixed",
+                    StepPhase::Decode => "decode",
+                    _ => "prefill",
+                };
+                if let Err(wait_err) =
+                    wait_committed_step_bounded(&cb, stage_name, health.gpu_step_timeout(), Some(&health))
+                {
+                    let surviving_lanes: Vec<usize> =
+                        live_dec.iter().copied().chain(live_pf.iter().map(|&(i, _, _)| i)).collect();
+                    let msg = match wait_err {
+                        GpuWaitError::Terminal(msg) => msg,
+                        GpuWaitError::NonTerminalTimeout(msg) => {
+                            notify_step_lanes_without_reclaim(&lanes, surviving_lanes.iter().copied(), &msg);
+                            match await_terminal_or_worker_shutdown(
+                                &cb,
+                                stage_name,
+                                &rx,
+                                &mut queue,
+                                metrics,
+                                &health,
+                                &msg,
+                                #[cfg(test)]
+                                eng,
+                                #[cfg(test)]
+                                &lanes,
+                            ) {
+                                NonTerminalWaitOutcome::ReachedTerminal => msg,
+                                NonTerminalWaitOutcome::WorkerShutdown => {
+                                    shutdown_with_nonterminal_gpu(
+                                        eng,
+                                        cb,
+                                        stage_name,
+                                        lanes,
+                                        &health,
+                                        &active_lanes,
+                                        metrics,
+                                        &msg,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    };
+                    live.step(step_phase, began.elapsed(), true);
+                    fail_step(
+                        eng,
+                        &mut cache,
+                        &mut lanes,
+                        surviving_lanes.iter().copied(),
+                        msg,
+                        metrics,
+                        &mut tick_seq,
+                    );
+                    let _ = planner.complete_step();
+                    for i in surviving_lanes {
+                        planner.on_finish(i);
+                    }
+                    release_cancelled_waiting(
+                        &waiting_cancelled,
+                        eng,
+                        &mut cache,
+                        &mut lanes,
+                        &mut planner,
+                        metrics,
+                        &mut tick_seq,
+                    );
+                    continue;
+                }
+                eng.commit_sketch_updates_for(&cb);
+                let elapsed = began.elapsed();
+                step::charge(&mut planner, elapsed);
+                live.step(step_phase, elapsed, false);
+                health.record_share(&planner);
+                let pf_tok_sum: usize = live_pf.iter().map(|&(_, _, t)| t).sum();
+                if step_phase == StepPhase::Mixed {
+                    live.mixed_rows(n_dec, pf_tok_sum);
+                }
+                let before_starts = cache.stats().start_points_saved;
+                {
+                    let mut pools = eng.block_pool().borrow_mut();
+                    // `0..n_dec` ONLY: finish_decode_span + seal_decode_block (never on prefill spans `n_dec..`).
+                    for &i in &live_dec {
+                        let l = &mut lanes[i];
+                        let Some(pos) = l.job.as_ref().map(|a| a.n_past) else { continue };
+                        let mut tbl = l.lane.block_table().borrow_mut();
+                        cache.finish_decode_span(&mut pools, &mut tbl, &mut l.blocks, pos);
+                        if let Some(a) = l.job.as_ref().filter(|a| a.track_history) {
+                            cache.seal_decode_block(&mut pools, &tbl, &mut l.blocks, &a.history, pos, || {
+                                eng.on(&l.lane).get_cs()
+                            });
+                        }
+                    }
+                    // `n_dec..` ONLY: finish_prefill_span.
+                    for &(i, p0, t) in &live_pf {
+                        let l = &mut lanes[i];
+                        let Some(a) = l.job.as_ref() else { continue };
+                        let mut tbl = l.lane.block_table().borrow_mut();
+                        cache.finish_prefill_span(&mut pools, &mut tbl, &mut l.blocks, &a.job.toks, p0, t, || {
+                            eng.on(&l.lane).get_cs()
+                        });
+                    }
+                }
+                if cache.stats().start_points_saved > before_starts {
+                    checkpoints_sealed = true;
+                }
+                if pf_tok_sum > 0 {
+                    metrics.lock().unwrap_or_else(|e| e.into_inner()).add_input(pf_tok_sum, RowPhase::PrefillStep);
+                }
+                for (k, &i) in live_dec.iter().enumerate() {
+                    let l = &mut lanes[i];
+                    let Some(a) = l.job.as_mut() else { continue };
+                    a.timing.generation.add(1, elapsed);
+                    if step_phase == StepPhase::Decode {
+                        live.rows(StepPhase::Decode, 1);
+                    }
+                    a.n_past += 1;
+                    a.sync_live_progress();
+                    let pos = a.n_past;
+                    a.job.out.fair("commit_decode", |sched, now| sched.commit_decode(pos, now));
+                    if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
+                        let _ = planner.request_cancel(i);
+                    } else {
+                        let sampled = if a.uses_gpu_gumbel() {
+                            eng.on(&l.lane).sampled_token_at(a.n_past)
+                        } else if topk[k] && a.uses_gpu_topk() {
+                            a.sample_gpu_topk_token(eng, k, &sp, &vocab_bytes)
+                        } else {
+                            a.sample_cpu_token(&eng.span_logits(k), eng.effective_sampler_softcap(k), &sp, &vocab_bytes)
+                        };
+                        match sampled {
+                            Ok(tok) => a.commit_sampled_token_live(tok, &sp, &vocab_bytes, tk.eos, &live),
+                            Err(e) => {
+                                l.fail(eng, &mut cache, e.into(), metrics, &mut tick_seq);
+                                planner.on_finish(i);
+                            }
+                        }
+                    }
+                }
+                for (pk, &(i, p0, t)) in live_pf.iter().enumerate() {
+                    let span_idx = n_dec + pk;
+                    let l = &mut lanes[i];
+                    let Some(a) = l.job.as_mut() else { continue };
+                    a.timing.prefill.add(t, elapsed);
+                    a.n_past = p0 + t;
+                    a.sync_live_progress();
+                    let (pos, rows) = (a.n_past, t);
+                    a.job.out.fair("commit_prefill", |sched, now| sched.commit_prefill(rows, pos, now));
+                    if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
+                        let _ = planner.request_cancel(i);
+                        continue;
+                    }
+                    if a.n_past == a.pf_end {
+                        let sampled = if a.uses_gpu_gumbel() {
+                            eng.on(&l.lane).sampled_token_at(a.n_past)
+                        } else if topk[span_idx] && a.uses_gpu_topk() {
+                            a.sample_gpu_topk_token(eng, span_idx, &sp, &vocab_bytes)
+                        } else {
+                            let lg = if solo_prefill { eng.logits() } else { eng.span_logits(span_idx) };
+                            a.sample_cpu_token(&lg, eng.effective_sampler_softcap(span_idx), &sp, &vocab_bytes)
+                        };
+                        match sampled {
+                            Ok(tok) => a.commit_sampled_token_live(tok, &sp, &vocab_bytes, tk.eos, &live),
+                            Err(e) => {
+                                l.fail(eng, &mut cache, e.into(), metrics, &mut tick_seq);
+                                planner.on_finish(i);
+                            }
+                        }
+                    } else if a.job.out.send(Ev::Alive).is_err() {
+                        let _ = planner.request_cancel(i);
+                    }
+                }
+                for cancelled_i in planner.complete_step() {
+                    if let Some(a) = lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq) {
+                        a.log_cancellation(cancelled_i);
+                    }
+                }
+                release_cancelled_waiting(
+                    &waiting_cancelled,
+                    eng,
+                    &mut cache,
+                    &mut lanes,
+                    &mut planner,
+                    metrics,
+                    &mut tick_seq,
+                );
             }
             Some(crate::scheduler::ServeStepPlan::Prefill(sp_list)) => {
                 health.begin_step(Instant::now());
@@ -4118,6 +4484,7 @@ fn note_fairness<'l>(
         let Some(active) = job(i) else { continue };
         let prefill_span = prefill.iter().find(|sp| sp.0 == i).map(|&(_, p0, t)| (p0, t));
         let in_decode = decode.contains(&i);
+        debug_assert!(!(prefill_span.is_some() && in_decode));
         let has_work = crate::scheduler::ServeLaneInput { runnable: true, ..*inp };
         if has_work.needs_prefill() || has_work.needs_decode() {
             ready.push(dispatch_trace::Ready {
@@ -4175,7 +4542,8 @@ fn note_fairness<'l>(
         let kind = match (why.verify, prefill.is_empty(), decode.is_empty()) {
             (_, true, true) => "none",
             (true, _, _) => "verify",
-            (false, false, _) => "prefill",
+            (false, false, false) => "mixed",
+            (false, false, true) => "prefill",
             (false, true, false) => "decode",
         };
         trace.step(why.live.dispatch.steps(), kind, why.begin, ready.len(), &dispatched, &skipped);
@@ -8563,6 +8931,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     }
     if o.gpu_step_timeout != DEFAULT_GPU_STEP_TIMEOUT {
         eprintln!("[serve] GPU step timeout {} s (INK_GPU_STEP_TIMEOUT_SECS)", o.gpu_step_timeout.as_secs());
+    }
+    if o.mixed_steps {
+        eprintln!("[serve] mixed prefill+decode steps enabled (INK_MIXED_STEPS=1)");
     }
     scheduler_with_mixed(
         &eng,
@@ -21927,7 +22298,7 @@ mod tests {
         assert!(!active.uses_gpu_gumbel(), "forcing lane must skip GPU Gumbel");
         assert!(!active.uses_gpu_topk(), "forcing lane must skip GPU top-k");
 
-        let mut greedy_active = Active {
+        let greedy_active = Active {
             sampler: Sampler::new(0.0, 0, 1.0, 0.0, 777),
             think: active.think.clone(),
             job: Job::new(
