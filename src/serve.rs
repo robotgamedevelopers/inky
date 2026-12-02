@@ -16828,6 +16828,9 @@ mod tests {
         let run_non_regression_mode = |kv8: bool| -> String {
             // The FP16 digest predates v2.0.2's tensor-core prefill attention, which only `--exact` turns off.
             let _mode = crate::engine::ExactScope::set(!kv8);
+            // The KV8 digest predates KV8's tensor-core prefill attention. `--kv8` has no `--exact`, so the
+            // simdgroup prefill kernels it was recorded on are held with `INK_NO_TC_ATTN`.
+            let _simd = kv8.then(crate::engine::NoTcAttnScope::set);
             crate::engine::KV8.store(kv8, Ordering::Relaxed);
             crate::engine::DISABLE_MPP.store(false, Ordering::Relaxed);
             crate::engine::FULL_ATTN_BUDGET.store(0, Ordering::Relaxed);

@@ -132,8 +132,10 @@ pub fn wht128_in_place(v: &mut [f32; HD]) {
     }
 }
 
+/// The scale of one stored KV8 row (`kv_vscale` in `src/kernels.metal`): its 8-bit code is the lowest bits of the
+/// row's first 8 bytes, bit `7 - i` of the code in byte `i`.
 #[inline]
-fn kv8_vscale_cpu(row: &[u8]) -> f32 {
+pub(crate) fn kv8_vscale_cpu(row: &[u8]) -> f32 {
     let w0 = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
     let w1 = u32::from_le_bytes([row[4], row[5], row[6], row[7]]);
     let hi = ((w0 & 0x0101_0101).wrapping_mul(0x0804_0201)) >> 24;
@@ -604,9 +606,10 @@ pub enum PrefillArithMode {
     /// with simdgroup prefill attention.
     MppTensorF32Simd,
     /// Metal 4 MPP half-precision GEMMs (`use_mpp && hgemm`) with deterministic simdgroup prefill attention
-    /// (`--exact`, `--kv8`, or `INK_NO_TC_ATTN`).
+    /// (`--exact` or `INK_NO_TC_ATTN`).
     MppHalfSimd,
-    /// Metal 4 MPP half-precision GEMMs (`use_mpp && hgemm`) with Apple M5 tensor-core prefill attention.
+    /// Metal 4 MPP half-precision GEMMs (`use_mpp && hgemm`) with Apple M5 tensor-core prefill attention
+    /// (the default mode with any cache format: FP16, KV4 or KV8).
     MppHalfTensorCore,
 }
 

@@ -325,6 +325,23 @@ jobs:
           out=$(cargo test --locked --bins --release engine::tests::tc_attn_cross_kernel_0ulp_m5 -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo 'tc_attn_cross_kernel_0ulp_m5: expected exactly 1 passed; 0 failed' >&2; exit 1; }
+      # KV8 prefill attention on the tensor cores, with no model file: the rows the writer stores, an exact census of
+      # the keys every row sees, the simdgroup kernels and a CPU reference on random data, planted kernel slips the
+      # checks must catch, three lanes in one batch, and the kernel timings (printed, for the log).
+      - name: GPU KV8 tensor-core prefill attention
+        if: ${{ !cancelled() }}
+        run: |
+          for t in \
+            engine::kv8_tc_tests::kv8_rows_written_by_prefill_decode_with_the_cpu_row_format \
+            engine::kv8_tc_tests::kv8_tc_prefill_attention_sees_exactly_the_keys_of_every_row \
+            engine::kv8_tc_tests::kv8_tc_prefill_attention_matches_the_simdgroup_kernels_and_a_cpu_reference \
+            engine::kv8_tc_tests::kv8_tc_gpu_checks_catch_planted_kernel_slips \
+            engine::kv8_tc_tests::kv8_tc_prefill_attention_runs_lanes_of_different_lengths_in_one_batch \
+            engine::kv8_tc_tests::kv8_tc_prefill_attention_microbench; do
+            out=$(cargo test --locked --bins --release "$t" -- --ignored --exact --nocapture 2>&1) || { printf '%s\n' "$out"; exit 1; }
+            printf '%s\n' "$out"
+            printf '%s\n' "$out" | grep -Eq 'test result: ok\. 1 passed; 0 failed;' || { echo "$t: expected exactly 1 passed; 0 failed" >&2; exit 1; }
+          done
       - name: GPU pool slot zero-fill on reuse
         if: ${{ !cancelled() }}
         run: |

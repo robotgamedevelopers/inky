@@ -161,6 +161,32 @@ impl Drop for ExactScope {
         EXACT.store(self.0, std::sync::atomic::Ordering::Relaxed);
     }
 }
+
+/// Test helper: sets `INK_NO_TC_ATTN` (prefill attention on the simdgroup kernels) while it lives and puts the
+/// previous value back on drop. `--kv8` has no `--exact`, so this is how a test holds the KV8 prefill path that
+/// hashes recorded before KV8's tensor-core prefill attention were taken on. The variable is process-wide: only
+/// tests that run alone (`--ignored --exact`) may use it.
+#[cfg(test)]
+pub struct NoTcAttnScope(Option<std::ffi::OsString>);
+
+#[cfg(test)]
+impl NoTcAttnScope {
+    pub fn set() -> Self {
+        let previous = std::env::var_os("INK_NO_TC_ATTN");
+        std::env::set_var("INK_NO_TC_ATTN", "1");
+        Self(previous)
+    }
+}
+
+#[cfg(test)]
+impl Drop for NoTcAttnScope {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(value) => std::env::set_var("INK_NO_TC_ATTN", value),
+            None => std::env::remove_var("INK_NO_TC_ATTN"),
+        }
+    }
+}
 /// process-wide override for `Engine::load`: force non-MPP Metal 3 simdgroup kernels (`--no-mpp` / `INKY_DISABLE_MPP=1`)
 pub static DISABLE_MPP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Number of initial sink tokens always retained when `--full-attn-budget` pruning is active.
@@ -3590,17 +3616,18 @@ impl Engine {
         use_mpp && !no_hgemm_env && layout_ok
     }
 
-    /// Pure classifier mapping post-init `(use_mpp, hgemm, kv8, exact, no_tc_attn)` to [`PrefillArithMode`].
+    /// Pure classifier mapping post-init `(use_mpp, hgemm, exact, no_tc_attn)` to [`PrefillArithMode`]. The cache
+    /// format is not an input: since KV8 prefill attention moved to the tensor cores, every format takes the same
+    /// attention family (a KV8 spill written by the simdgroup prefill kernels no longer matches and is rotated).
     #[inline]
     pub const fn prefill_arith_mode_from_parts(
         use_mpp: bool,
         hgemm: bool,
-        kv8: bool,
         exact: bool,
         no_tc_attn: bool,
     ) -> crate::blocks::PrefillArithMode {
         let eff_hgemm = use_mpp && hgemm;
-        let tc_attn = eff_hgemm && !kv8 && !exact && !no_tc_attn;
+        let tc_attn = prefill_tc_attn(eff_hgemm, exact, no_tc_attn);
         crate::blocks::PrefillArithMode::from_effective_engine(use_mpp, eff_hgemm, tc_attn)
     }
 
@@ -3610,7 +3637,6 @@ impl Engine {
         Self::prefill_arith_mode_from_parts(
             self.use_mpp,
             self.hgemm,
-            self.kv8,
             self.exact,
             std::env::var_os("INK_NO_TC_ATTN").is_some(),
         )
@@ -4121,10 +4147,7 @@ impl Engine {
             sparse_min_ctx: self.sparse_min_ctx(),
             no_grp_dec: self.no_grp_dec.get(),
             no_grp_moe: self.no_grp_moe.get(),
-            split_attn: self.hgemm
-                && !self.kv8
-                && !self.exact
-                && split_attn_env(|name| std::env::var_os(name).is_some()),
+            split_attn: split_attn(self.hgemm, self.exact, self.kv8, |name| std::env::var_os(name).is_some()),
             env_override: arith_env_override(|name| std::env::var_os(name).is_some()),
         }
     }
@@ -8507,11 +8530,12 @@ impl Engine {
         let tt = t as u32;
         let es = E as u32;
         let hatt = self.hgemm; // fp16 path: k_attn_h, half q / gate, router on the fp16 FFN input
-        // Default prefill attention runs on the tensor cores; --exact uses the pre-v2.0.2 deterministic prefill path.
-        let tc_attn = hatt && !self.kv8 && !self.exact && std::env::var_os("INK_NO_TC_ATTN").is_none();
+        // Default prefill attention runs on the tensor cores, for every cache format (the 8-bit cache hands its bytes
+        // to the tensor ops as they are); --exact uses the pre-v2.0.2 deterministic prefill path.
+        let tc_attn = prefill_tc_attn(hatt, self.exact, std::env::var_os("INK_NO_TC_ATTN").is_some());
         // decode uses the tensor-core kernels only when INK_TC_ATTN_DEC is set: at 32 and 64 lanes they run about a
-        // third as fast as the simdgroup kernels on an M5 Max
-        let tc_dec = tc_attn && std::env::var_os("INK_TC_ATTN_DEC").is_some();
+        // third as fast as the simdgroup kernels on an M5 Max. The 8-bit cache has no tensor-core decode kernels.
+        let tc_dec = tc_attn && !self.kv8 && std::env::var_os("INK_TC_ATTN_DEC").is_some();
         let (qgh, rth) = (hatt, hatt);
         // the query side (queries, attention, output projection, FFN) covers rows [ts, t); the key side always all rows
         assert!(ts == 0 || (ctl.is_none() && hatt));
@@ -9034,15 +9058,7 @@ impl Engine {
             let (nsplit, batch_rows) = fixed_attn_batch(l.swa, p0 + t, b.part_slots as usize);
             let attn_out = if hatt { b.agh } else { b.attn_g };
             let full_budget_arg = if l.swa { 0u32 } else { self.full_attn_budget().unwrap_or(0) as u32 };
-            // rows sharing each K/V read: 16 rows x 3 GQA heads (`TC_ATT_TG_ROWS`) on both Full and SWA for TC attention
-            let tg_rows = if tc_attn {
-                if full_budget_arg == 0 { TC_ATT_TG_ROWS } else { 1 }
-            } else if !l.swa && full_budget_arg == 0 {
-                ATT_TG_ROWS
-            } else {
-                1
-            };
-            let nsplit_grid = if tc_attn && l.swa && p0 + t > EXT { nsplit + 1 } else { nsplit };
+            let (tg_rows, nsplit_grid) = prefill_attn_grid(tc_attn, l.swa, p0 + t, full_budget_arg, nsplit);
             if blocked {
                 Self::bind_lane_bt(e, sp.lane, l.swa);
                 let ka = KvPrepArgs {
@@ -11888,10 +11904,13 @@ impl ArithKnobs {
 /// Dev variables, read by the engine at step or load time, that switch kernels away from the crosspath set.
 pub const ARITH_ENV: [&str; 4] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC"];
 
-/// Whether prefill and decode attention run on different kernel families: true unless `INK_NO_TC_ATTN` puts both on
-/// the simdgroup kernels or `INK_TC_ATTN_DEC` puts both on the tensor cores.
-pub fn split_attn_env(set: impl Fn(&str) -> bool) -> bool {
-    !set("INK_NO_TC_ATTN") && !set("INK_TC_ATTN_DEC")
+/// `ArithKnobs::split_attn` of an engine: whether prefill and decode attention run on different kernel families,
+/// which is prefill attention on the tensor cores (`prefill_tc_attn`) while decode attention is not. It is true
+/// unless `INK_NO_TC_ATTN` puts both on the simdgroup kernels or `INK_TC_ATTN_DEC` puts both on the tensor cores.
+/// KV8 has no tensor-core decode kernels, so there `INK_TC_ATTN_DEC` changes nothing and the families differ
+/// whenever prefill is on the tensor cores.
+pub fn split_attn(hgemm: bool, exact: bool, kv8: bool, set: impl Fn(&str) -> bool) -> bool {
+    prefill_tc_attn(hgemm, exact, set("INK_NO_TC_ATTN")) && (kv8 || !set("INK_TC_ATTN_DEC"))
 }
 
 pub fn arith_env_override(set: impl Fn(&str) -> bool) -> bool {
@@ -12007,6 +12026,38 @@ pub const PREFILL_PART_BYTES: usize = 256 << 20;
 pub const ATT_TG_ROWS: usize = 4;
 /// Query rows per threadgroup sharing K/V reads in `k_attn_tc_fixed_b` and `k_attn_tc_fixed_blk` (`TC_ATT_ROWS` in `prefill.metal`).
 pub const TC_ATT_TG_ROWS: usize = 16;
+
+/// Whether prefill attention runs on the tensor cores (`k_attn_tc_fixed_b`, `k_attn_tc_fixed_blk`): the fp16 path,
+/// outside `--exact`, unless `INK_NO_TC_ATTN` is set. The cache format does not enter: FP16, KV4 and KV8 all have
+/// tensor-core prefill kernels.
+#[inline]
+pub const fn prefill_tc_attn(hgemm: bool, exact: bool, no_tc_attn: bool) -> bool {
+    hgemm && !exact && !no_tc_attn
+}
+
+/// The prefill attention grid of a span ending at `span_end` whose partials have `nsplit` slots per row:
+/// `(query rows per threadgroup, split columns)`.
+/// - Tensor cores: 16 rows x 3 GQA heads share each K/V read (`TC_ATT_TG_ROWS`) on full and window passes, one row
+///   under far-key pruning. The rows of one threadgroup share its absolute split, and their windows start up to 15
+///   positions apart, so once the window slides (`span_end > EXT`) the grid needs one column more than a row has
+///   splits.
+/// - Simdgroup kernels: `ATT_TG_ROWS` rows on unpruned full passes, one row otherwise; one column per split.
+#[inline]
+pub const fn prefill_attn_grid(tc_attn: bool, swa: bool, span_end: usize, full_budget: u32, nsplit: usize) -> (usize, usize) {
+    let tg_rows = if tc_attn {
+        if full_budget == 0 {
+            TC_ATT_TG_ROWS
+        } else {
+            1
+        }
+    } else if !swa && full_budget == 0 {
+        ATT_TG_ROWS
+    } else {
+        1
+    };
+    let nsplit_grid = if tc_attn && swa && span_end > EXT { nsplit + 1 } else { nsplit };
+    (tg_rows, nsplit_grid)
+}
 
 /// Reserved split stride of a span ending at `span_end` (`specs/SplitArena.tla` `NSplitOf`), with the extra
 /// sliding-window edge split whenever `swa && span_end > EXT`.
@@ -12700,6 +12751,9 @@ pub fn loopcd_blend_row(z3: &mut [f32], z1: &[f32], softcap: f32, omega_max: f32
 
 #[cfg(test)]
 mod sampling_tests;
+
+#[cfg(test)]
+mod kv8_tc_tests;
 
 #[cfg(test)]
 mod tests;

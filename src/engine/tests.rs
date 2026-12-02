@@ -4058,6 +4058,9 @@ fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
     let eval_fixed_prompt_hashes = |kv8: bool, sparse_topk: Option<usize>| -> (u64, u64) {
         // The FP16 hashes predate v2.0.2's tensor-core prefill attention, which only `--exact` turns off.
         let _mode = crate::engine::ExactScope::set(!kv8);
+        // The KV8 hashes predate KV8's tensor-core prefill attention. `--kv8` has no `--exact`, so the simdgroup
+        // prefill kernels they were recorded on are held with `INK_NO_TC_ATTN`.
+        let _simd = kv8.then(crate::engine::NoTcAttnScope::set);
         let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
             .expect("prepare Inkling-2-Mini")
             .into_engine(kv8, 1024)
@@ -5906,9 +5909,26 @@ fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
     assert!(ARITH_ENV.contains(&"INK_NO_KV4_DC"));
 
     // prefill and decode attention share a kernel family only when one of the two switches is set
-    assert!(split_attn_env(|_| false));
-    assert!(!split_attn_env(|name| name == "INK_NO_TC_ATTN"));
-    assert!(!split_attn_env(|name| name == "INK_TC_ATTN_DEC"));
+    for kv8 in [false, true] {
+        assert!(split_attn(true, false, kv8, |_| false));
+        assert!(!split_attn(true, false, kv8, |name| name == "INK_NO_TC_ATTN"));
+        // --exact, and a GPU without the fp16 path, keep prefill on the decode kernels
+        assert!(!split_attn(true, true, kv8, |_| false));
+        assert!(!split_attn(false, false, kv8, |_| false));
+    }
+    assert!(!split_attn(true, false, false, |name| name == "INK_TC_ATTN_DEC"));
+    // KV8 has tensor-core prefill kernels and no tensor-core decode kernels: INK_TC_ATTN_DEC cannot join the two
+    assert!(split_attn(true, false, true, |name| name == "INK_TC_ATTN_DEC"));
+    assert!(prefill_tc_attn(true, false, false));
+    assert!(!prefill_tc_attn(true, false, true) && !prefill_tc_attn(true, true, false) && !prefill_tc_attn(false, false, false));
+    // the tensor-core grid: 16 rows per threadgroup, one more split column once the window slides
+    assert_eq!(prefill_attn_grid(true, true, EXT, 0, 16), (TC_ATT_TG_ROWS, 16));
+    assert_eq!(prefill_attn_grid(true, true, EXT + 1, 0, 17), (TC_ATT_TG_ROWS, 18));
+    assert_eq!(prefill_attn_grid(true, false, 8192, 0, 32), (TC_ATT_TG_ROWS, 32));
+    assert_eq!(prefill_attn_grid(true, false, 8192, 2048, 32), (1, 32));
+    assert_eq!(prefill_attn_grid(false, true, EXT + 1, 0, 17), (1, 17));
+    assert_eq!(prefill_attn_grid(false, false, 8192, 0, 32), (ATT_TG_ROWS, 32));
+    assert_eq!(prefill_attn_grid(false, false, 8192, 2048, 32), (1, 32));
 }
 
 #[test]

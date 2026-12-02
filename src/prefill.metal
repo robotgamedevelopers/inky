@@ -2638,6 +2638,34 @@ kernel void k_attn_h_blk(device const uchar * PB [[buffer(1)]], device float * A
 //
 // Softmax weights P stay in float through the `P x V` matmul2d (`float P x half V`, nq- and slot-invariant on M5)
 // in every kernel below (`sp_h` is a float tile despite its name), so `l` and `O` sum the same unrounded weights.
+//
+// KV8 (`--kv8`): the two prefill kernels, `k_attn_tc_fixed_blk` and `k_attn_tc_fixed_b`. The decode kernels below
+// stay empty under KV8, and KV8 decode runs the simdgroup kernels.
+//
+// A KV8 cache row is 128 signed bytes `q[0..128)` and stands for `q[d] * s(c)`: one scale per row, whose 8-bit code
+// `c` is the lowest bits of bytes 0..7 (bit `7 - i` of `c` in byte `i`; `kv_vscale` reads it). The tensor ops take
+// the bytes as they are: `S_int = Q x K_int^T` (half x int8 -> float) and `O += P' x V_int` (float x int8 -> float),
+// the tile's two tensors pointing straight into the cache, with no staging and no threadgroup barrier. The scales go
+// where the simdgroup kernels (`attn_split`, `k_attn_fixed_b_blk`) put them:
+// - the K row's scale multiplies its integer score, before the relative bias and the sink: `S_int[r][j] * ks(j)`;
+// - the V row's scale multiplies its softmax weight on the way into `P'`: `w[r][j] * vs(j)`; `l` sums `w` unscaled.
+// A tile is 32 keys and a simdgroup 32 lanes (`TC_ATT_AK`), so lane `j` reads the two scales of key `kc + j`.
+// The result differs from the simdgroup kernels by summation order alone, and these kernels never write the cache.
+// A masked key (outside a row's window, after its position, or a stale row of the window scratch) is multiplied
+// like any other, and for bytes that is safe: every byte and every scale code is a finite number, so a zero weight
+// times a masked row is zero.
+//
+// KV8 also takes an interior fast path. A full 32-key tile that every row of the threadgroup sees whole, and that
+// lies further back than the relative-bias table reaches, needs no mask and no bias: its scores skip both tests.
+// It performs the general path's float operations on the same values in the same order, so not one bit differs;
+// defining `TC_KV8_NO_INTERIOR` compiles it out, for the test that shows that.
+//
+// Ported from GPL-3.0-or-later sources, with thanks:
+// - int8 operands in the tensor ops with the scale applied to the scores and the weights: Eriskii/erisinky's
+//   `k_attn_h` under `KV8`, read in chadlyb/erisinky at `dd1bc5a` (`src/prefill.metal`; README: "the tensor units
+//   take int8 operands natively");
+// - the interior tile: orual/inkspren at `44eceee`, `crates/inkspren-gpu/src/kernels/tensor_attention.hip`
+//   (`tile_interior`), and chadlyb/erisinky `IDEAS.md` (chrispatil's measurement).
 
 #define TC_ATT_ROWS 16u
 #define TC_ATT_AK   32u
@@ -2661,6 +2689,91 @@ inline float tc_relbias_dot4(const float4 rq0, const float4 rq1, const float4 rq
     return (dot(rq0, bb[0]) + dot(rq1, bb[1])) + (dot(rq2, bb[2]) + dot(rq3, bb[3]));
 }
 
+#ifdef KV8
+// The keys every row of a threadgroup sees: `[k_lo, p_hi)` (the latest window start, the earliest end), empty
+// (`k_lo >= p_hi`) when a row is dead in this split or far-key pruning leaves a gap. A 32-key tile inside this range
+// and beyond the relative-bias table is an interior tile.
+struct TcInterior { uint k_lo, p_hi; };
+
+inline TcInterior tc_interior_bounds(thread const bool * live_r, thread const uint * p_lo_r, thread const uint * p_hi_r,
+                                     uint nr, uint gap_end) {
+    TcInterior t = { ~0u, 0u };
+#ifndef TC_KV8_NO_INTERIOR
+    if (gap_end == 0u) {
+        bool all_live = true;
+        uint lo = 0u, hi = ~0u;
+        for (uint r = 0u; r < nr; ++r) {
+            all_live = all_live && live_r[r];
+            lo = max(lo, p_lo_r[r]);
+            hi = min(hi, p_hi_r[r]);
+        }
+        if (all_live) { t.k_lo = lo; t.p_hi = hi; }
+    }
+#else
+    (void) live_r; (void) p_lo_r; (void) p_hi_r; (void) nr; (void) gap_end;
+#endif
+    return t;
+}
+
+// One row's step of the online softmax for this lane's key: `sc` is its score (`-INFINITY` when masked) and `vs` its
+// V scale. `sp_sg` receives the weight that multiplies the stored V bytes; `l_sg` sums the unscaled weight.
+inline void tc_kv8_weight(float sc, bool valid, float vs, uint r, ushort lane, threadgroup float * sp_sg,
+                          threadgroup float * m_sg, threadgroup float * l_sg, threadgroup float * alpha_sg) {
+    #pragma clang fp contract(off) reassociate(off)
+    const float m_old = m_sg[r];
+    const float m_new = max(m_old, simd_max(sc));
+    const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
+    const float w_p = (m_new == -INFINITY || !valid) ? 0.0f : exp(sc - m_new + 8.0f);
+    sp_sg[r * TC_ATT_AK + lane] = w_p * vs;
+    const float w_sum = simd_sum(w_p);
+    if (lane == 0u) {
+        m_sg[r] = m_new;
+        l_sg[r] = l_sg[r] * alpha + w_sum;
+        alpha_sg[r] = alpha;
+    }
+}
+
+// The scores and softmax weights of one 32-key tile for one query head (one simdgroup) and every row of the
+// threadgroup, from the integer scores `ss_sg = Q x K_int^T`. Lane `j` holds key `kc + j`, whose K row is
+// `kptr + j * HD` and V row `vptr + j * HD`.
+inline void tc_kv8_scores(device const float * A, device const float * relb, constant PreparedAttnArgs & p,
+                          device const kv_t * kptr, device const kv_t * vptr,
+                          threadgroup float * ss_sg, threadgroup float * sp_sg,
+                          threadgroup float * m_sg, threadgroup float * l_sg, threadgroup float * alpha_sg,
+                          thread const bool * live_r, thread const uint * p_lo_r, thread const uint * p_hi_r,
+                          thread const float * sink_r, const TcInterior interior_tg,
+                          uint row0, uint nr, uint h, uint kc, uint nk, uint gap_end, bool any_bias, ushort lane) {
+    #pragma clang fp contract(off) reassociate(off)
+    const bool in_tile = lane < nk;
+    const float ks = in_tile ? kv_vscale(kptr + uint(lane) * HD) : 0.0f;
+    const float vs = in_tile ? kv_vscale(vptr + uint(lane) * HD) : 0.0f;
+    const uint kp = kc + lane;
+    if (!any_bias && nk == TC_ATT_AK && kc >= interior_tg.k_lo && kc + TC_ATT_AK <= interior_tg.p_hi) {
+        // interior tile: every row sees every key and none is within reach of the relative bias
+        for (uint r = 0u; r < nr; ++r) {
+            const float raw_qk = ss_sg[r * TC_ATT_AK + lane] * ks;
+            tc_kv8_weight(raw_qk - sink_r[r], true, vs, r, lane, sp_sg, m_sg, l_sg, alpha_sg);
+        }
+        return;
+    }
+    for (uint r = 0u; r < nr; ++r) {
+        const uint pos = p.pos0 + row0 + r;
+        const bool valid = live_r[r] && in_tile && (kp >= p_lo_r[r]) && (kp < p_hi_r[r])
+            && (gap_end == 0u || kp < 64u || kp >= gap_end);
+        float sc = -INFINITY;
+        if (valid) {
+            float raw_qk = ss_sg[r * TC_ATT_AK + lane] * ks;
+            if (any_bias && (pos - kp) < EXT) {
+                device const float4 * rq = (device const float4 *) (A + p.r_off + ((row0 + r) * NH + h) * NREL);
+                raw_qk += tc_relbias_dot(rq, relb, pos - kp);
+            }
+            sc = raw_qk - sink_r[r];
+        }
+        tc_kv8_weight(sc, valid, vs, r, lane, sp_sg, m_sg, l_sg, alpha_sg);
+    }
+}
+#endif
+
 kernel void k_attn_tc_fixed_blk(
     device const uchar * PB [[buffer(1)]],
     device float * A [[buffer(2)]],
@@ -2675,10 +2788,6 @@ kernel void k_attn_tc_fixed_blk(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
-#ifdef KV8
-    (void) PB; (void) A; (void) KV0; (void) p; (void) BT; (void) KV1; (void) KV2; (void) KV3;
-    (void) tg; (void) tid; (void) sg; (void) lane;
-#else
 #ifndef KV4
     (void) tid;
 #endif
@@ -2742,6 +2851,9 @@ kernel void k_attn_tc_fixed_blk(
         }
     }
     if (p_max_tg == 0u) return;
+#ifdef KV8
+    const TcInterior interior_tg = tc_interior_bounds(live_r, p_lo_r, p_hi_r, nr, gap_end);
+#endif
 
     const ulong koff = ulong(p.k_base) * KV_PASS_BYTES + ulong(g) * KV_HEAD_BYTES;
     const ulong voff = koff + KV_PLANE_BYTES;
@@ -2785,6 +2897,8 @@ kernel void k_attn_tc_fixed_blk(
 
 #ifdef KV4
     auto tV0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(kv_sh, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
+#elif defined(KV8)
+    auto tV0 = tensor((device kv_t *) KV0, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
 #else
     auto tV0 = tensor((device half *) KV0, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
 #endif
@@ -2819,6 +2933,15 @@ kernel void k_attn_tc_fixed_blk(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         cS.store(tS);
         simdgroup_barrier(mem_flags::mem_threadgroup);
+#elif defined(KV8)
+        // the tile's 32 K rows and 32 V rows, in one block: `kc` is a multiple of 32 and a block holds 64 rows
+        device kv_t * kptr = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, koff) + (kc & KV_BLK_MASK) * HD;
+        device kv_t * vptr = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, voff) + (kc & KV_BLK_MASK) * HD;
+        auto tK = tensor(kptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
+        auto cS = mm_qk.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+        mm_qk.run(tQ, tK, cS);
+        cS.store(tS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 #else
         device half * kptr = (device half *) (kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, koff) + (kc & KV_BLK_MASK) * HD);
         auto tK = tensor(kptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
@@ -2829,6 +2952,10 @@ kernel void k_attn_tc_fixed_blk(
 #endif
 
         const bool any_bias = (int(p.pos0 + row0) - int(kc + nk - 1u)) < int(EXT);
+#ifdef KV8
+        tc_kv8_scores(A, relb, p, kptr, vptr, ss_sg, sp_h[sg], m_row[sg], l_row[sg], alpha_row[sg],
+                      live_r, p_lo_r, p_hi_r, sink_r, interior_tg, row0, nr, h, kc, nk, gap_end, any_bias, lane);
+#else
         for (uint r = 0u; r < nr; ++r) {
             const uint pos = p.pos0 + row0 + r;
             const uint kp = kc + lane;
@@ -2855,6 +2982,7 @@ kernel void k_attn_tc_fixed_blk(
                 alpha_row[sg][r] = alpha;
             }
         }
+#endif
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
         for (short i = 0; i < cO.get_capacity(); ++i) {
@@ -2880,6 +3008,10 @@ kernel void k_attn_tc_fixed_blk(
         auto tV = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(kv_sh, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
         mm_pv.run(tP, tV, cO);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#elif defined(KV8)
+        auto tV = tensor(vptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
+        mm_pv.run(tP, tV, cO);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 #else
         device half * vptr = (device half *) (kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, voff) + (kc & KV_BLK_MASK) * HD);
         auto tV = tensor(vptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
@@ -2908,7 +3040,6 @@ kernel void k_attn_tc_fixed_blk(
             A[part_off + (h * p.nsplit + local_sp_r[r]) * (HD + 2) + 2 + d] = (cO[i] * TC_INV_EXP8) + 0.0f;
         }
     }
-#endif
 }
 
 kernel void k_attn_tc_fixed_b(
@@ -2921,9 +3052,6 @@ kernel void k_attn_tc_fixed_b(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
-#ifdef KV8
-    (void) PB; (void) A; (void) KV; (void) p; (void) tg; (void) tid; (void) sg; (void) lane;
-#else
 #ifndef KV4
     (void) tid;
 #endif
@@ -2987,6 +3115,9 @@ kernel void k_attn_tc_fixed_b(
         }
     }
     if (p_max_tg == 0u) return;
+#ifdef KV8
+    const TcInterior interior_tg = tc_interior_bounds(live_r, p_lo_r, p_hi_r, nr, gap_end);
+#endif
 
     const uint h = g * 3u + uint(sg);
     device const float * relb = (device const float *) (PB + p.relbias_w);
@@ -3028,6 +3159,8 @@ kernel void k_attn_tc_fixed_b(
 
 #ifdef KV4
     auto tV0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(kv_sh, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
+#elif defined(KV8)
+    auto tV0 = tensor(KV, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
 #else
     auto tV0 = tensor((device half *) KV, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
 #endif
@@ -3063,6 +3196,16 @@ kernel void k_attn_tc_fixed_b(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         cS.store(tS);
         simdgroup_barrier(mem_flags::mem_threadgroup);
+#elif defined(KV8)
+        // row `k_idx0 + j` of head `g` is key `kc + j` (`idx0` is the position of row 0: 0 in a lane's full
+        // cache, `p0 - (EXT + KGUARD)` in the window scratch)
+        device kv_t * kptr = KV + p.k_base + (ulong(g) * ulong(p.cap) + ulong(k_idx0)) * HD;
+        device kv_t * vptr = KV + p.v_base + (ulong(g) * ulong(p.cap) + ulong(k_idx0)) * HD;
+        auto tK = tensor(kptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
+        auto cS = mm_qk.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+        mm_qk.run(tQ, tK, cS);
+        cS.store(tS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 #else
         device half * kptr = (device half *) (KV + p.k_base + (ulong(g) * ulong(p.cap) + ulong(k_idx0)) * HD);
         auto tK = tensor(kptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
@@ -3073,6 +3216,10 @@ kernel void k_attn_tc_fixed_b(
 #endif
 
         const bool any_bias = (int(p.pos0 + row0) - int(kc + nk - 1u)) < int(EXT);
+#ifdef KV8
+        tc_kv8_scores(A, relb, p, kptr, vptr, ss_sg, sp_h[sg], m_row[sg], l_row[sg], alpha_row[sg],
+                      live_r, p_lo_r, p_hi_r, sink_r, interior_tg, row0, nr, h, kc, nk, gap_end, any_bias, lane);
+#else
         for (uint r = 0u; r < nr; ++r) {
             const uint pos = p.pos0 + row0 + r;
             const uint kp = kc + lane;
@@ -3099,6 +3246,7 @@ kernel void k_attn_tc_fixed_b(
                 alpha_row[sg][r] = alpha;
             }
         }
+#endif
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
         for (short i = 0; i < cO.get_capacity(); ++i) {
@@ -3124,6 +3272,10 @@ kernel void k_attn_tc_fixed_b(
         auto tV = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(kv_sh, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
         mm_pv.run(tP, tV, cO);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#elif defined(KV8)
+        auto tV = tensor(vptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
+        mm_pv.run(tP, tV, cO);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 #else
         device half * vptr = (device half *) (KV + p.v_base + (ulong(g) * ulong(p.cap) + ulong(k_idx0)) * HD);
         auto tV = tensor(vptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
@@ -3152,7 +3304,6 @@ kernel void k_attn_tc_fixed_b(
             A[part_off + (h * p.nsplit + local_sp_r[r]) * (HD + 2) + 2 + d] = (cO[i] * TC_INV_EXP8) + 0.0f;
         }
     }
-#endif
 }
 
 // Layer 2 `encode_decode` split-K attention using the exact same `matmul2d` fixed-split arithmetic (128 threads = 4 SGs).
