@@ -17,8 +17,11 @@ struct DiskEntry {
 pub struct SpillStoreStats {
     pub writes_committed: u64,
     pub bytes_written: u64,
+    pub write_us_total: u64,
     pub reads_hit: u64,
     pub reads_miss: u64,
+    pub bytes_read: u64,
+    pub read_us_total: u64,
     pub corrupt_files_removed: u64,
     pub disk_gc_evictions: u64,
     pub over_budget_drops: u64,
@@ -1125,6 +1128,7 @@ impl SpillStore {
     /// Apply bookkeeping (LRU touch, hit/miss/corrupt counters, and unlinking corrupt `.blk`
     /// files) for a [`RawDiskRead`] completed by a background restore worker.
     pub fn apply_raw_read(&mut self, key: SpillKey, raw: RawDiskRead) -> ReadOutcome {
+        let _ = raw.elapsed_us;
         if let Some(file_len) = raw.observed_file_len {
             let entry = self.entries.entry(key).or_insert(DiskEntry { bytes: 0, lru_seq: 0 });
             self.used_bytes = self.used_bytes.saturating_sub(entry.bytes).saturating_add(file_len);
@@ -1264,6 +1268,7 @@ pub struct RawDiskRead {
     pub outcome: ReadOutcome,
     pub observed_file_len: Option<u64>,
     pub is_corrupt: bool,
+    pub elapsed_us: u64,
 }
 
 /// Standalone `pread` + SHA-256 verification of a `.blk` file inside `dir`.
@@ -1293,6 +1298,7 @@ pub fn read_block_from_dir(
                     outcome: ReadOutcome::Miss(MissReason::NotRegularFile),
                     observed_file_len: None,
                     is_corrupt: true,
+                    elapsed_us: 0,
                 };
             }
             let reason = if e.kind() == io::ErrorKind::NotFound {
@@ -1304,6 +1310,7 @@ pub fn read_block_from_dir(
                 outcome: ReadOutcome::Miss(reason),
                 observed_file_len: None,
                 is_corrupt: false,
+                elapsed_us: 0,
             };
         }
     };
@@ -1317,6 +1324,7 @@ pub fn read_block_from_dir(
                 outcome: ReadOutcome::Miss(MissReason::IoReadError),
                 observed_file_len: None,
                 is_corrupt: true,
+                    elapsed_us: 0,
             };
         }
     };
@@ -1325,6 +1333,7 @@ pub fn read_block_from_dir(
             outcome: ReadOutcome::Miss(MissReason::NotRegularFile),
             observed_file_len: None,
             is_corrupt: true,
+                    elapsed_us: 0,
         };
     }
     let file_len = meta.len();
@@ -1332,6 +1341,7 @@ pub fn read_block_from_dir(
         outcome: ReadOutcome::Miss(reason),
         observed_file_len: Some(file_len),
         is_corrupt: true,
+                    elapsed_us: 0,
     };
     if file_len < SPILL_HEADER_LEN as u64 {
         return miss_corrupt(MissReason::TruncatedHeader);
@@ -1419,6 +1429,7 @@ pub fn read_block_from_dir(
         }),
         observed_file_len: Some(file_len),
         is_corrupt: false,
+                elapsed_us: 0,
     }
 }
 

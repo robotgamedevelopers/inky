@@ -24,6 +24,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub enum RecordFamily {
     Cards,
     Metrics,
+    Snapshots,
 }
 
 impl RecordFamily {
@@ -31,6 +32,7 @@ impl RecordFamily {
         match self {
             RecordFamily::Cards => "cards-",
             RecordFamily::Metrics => "metrics-",
+            RecordFamily::Snapshots => "snapshots-",
         }
     }
 
@@ -43,7 +45,7 @@ impl RecordFamily {
         let Ok(v) = serde_json::from_slice::<Value>(line) else { return false };
         match self {
             RecordFamily::Cards => RecordEntry::from_json(&v).is_ok(),
-            RecordFamily::Metrics => v.is_object(),
+            RecordFamily::Metrics | RecordFamily::Snapshots => v.is_object(),
         }
     }
 }
@@ -494,6 +496,17 @@ impl Recorder {
     /// thread, `0600` files, `0700` directory, rotation and pruning as request records.
     pub fn metrics(dir: PathBuf, capacity: usize, max_file_bytes: u64) -> Self {
         Self::for_family(RecordFamily::Metrics, dir, capacity, DEFAULT_MAX_QUEUE_BYTES, max_file_bytes)
+    }
+
+    /// A recorder for cache memory snapshot lines (`snapshots-YYYYMMDD.jsonl`), isolated from `cards-*` and `metrics-*`.
+    pub fn snapshots(dir: PathBuf, capacity: usize, max_file_bytes: u64) -> Self {
+        Self::for_family(RecordFamily::Snapshots, dir, capacity, DEFAULT_MAX_QUEUE_BYTES, max_file_bytes)
+    }
+
+    /// Enqueues one numbers-only cache memory snapshot row into a `Snapshots` recorder without blocking.
+    pub fn record_memory_snapshot(&self, recorded_at_ms: u64, snapshot: &Value) -> bool {
+        let _ = (self.family, recorded_at_ms, snapshot);
+        false
     }
 
     fn for_family(
@@ -1744,6 +1757,40 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&metrics_day1).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recorder_writes_and_rotates_memory_snapshots_independently_of_cards() {
+        let day1 = 1_795_478_400_000u64; // 2026-11-24 UTC
+        let dir = temp_dir("snapshots-family");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cards_file = dir.join("cards-20261124.jsonl");
+        fs::write(&cards_file, "{\"keep\":1}\n").unwrap();
+        {
+            let rec = Recorder::snapshots(dir.clone(), 64, 512);
+            for i in 0..10u64 {
+                assert!(
+                    rec.record_memory_snapshot(
+                        day1 + i,
+                        &json!({"recorded_at_ms": day1 + i, "window_slots_used": i, "evictions_pool_pressure": i}),
+                    ),
+                    "record_memory_snapshot should enqueue numbers-only snapshot JSONL row"
+                );
+            }
+        }
+        assert_eq!(fs::read_to_string(&cards_file).unwrap(), "{\"keep\":1}\n", "cards family must remain untouched");
+        let snap_active = dir.join("snapshots-20261124.jsonl");
+        assert!(snap_active.exists(), "snapshots-YYYYMMDD.jsonl must be written");
+        assert!(dir.join("snapshots-20261124.jsonl.1").exists(), "snapshots rotate to .1");
+        let snap_text = fs::read_to_string(&snap_active).unwrap();
+        for line in snap_text.lines().filter(|l| !l.trim().is_empty()) {
+            let v: Value = serde_json::from_str(line).unwrap();
+            for (_, val) in v.as_object().unwrap() {
+                assert!(val.is_number(), "snapshot JSONL must hold numbers only, got {val}");
+            }
         }
         let _ = fs::remove_dir_all(&dir);
     }

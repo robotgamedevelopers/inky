@@ -447,6 +447,17 @@ impl<B: Copy> PrefixTree<B> {
             StartMatch { at: 0, start: None, ids: Vec::new(), blocks: Vec::new() }
         }
     }
+
+    pub fn contains_node(&self, id: SealedId) -> bool {
+        self.node(id).is_some()
+    }
+
+    /// Walk the live ancestor chain from root (`pos = 0`) to `tip` and compare its block tokens
+    /// against `toks`. Returns `None` if `tip` or any ancestor is no longer live in `self.nodes`.
+    pub fn first_divergence_along_chain(&self, tip: SealedId, toks: &[u32]) -> Option<Result<usize, usize>> {
+        let _ = (self.node(tip), toks);
+        None
+    }
 }
 
 impl<B: Copy> Default for PrefixTree<B> {

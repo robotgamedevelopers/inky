@@ -516,6 +516,7 @@ pub(crate) fn note_for_lane(
     LaneNote::Skip
 }
 
+#[cfg(test)]
 fn numbers_only(v: &Value) {
     match v {
         Value::Null | Value::Number(_) => {}

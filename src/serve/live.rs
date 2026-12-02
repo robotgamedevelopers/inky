@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use super::block_cache::CacheStats;
+use super::block_cache::{CacheMemorySnapshot, CacheStats};
 
 /// Version of the snapshot line and `/metrics` body. Bump on a renamed or re-meant field.
 pub(super) const METRICS_SCHEMA_VERSION: u64 = 1;
@@ -84,6 +84,7 @@ pub(super) struct LiveCounters {
     pub(super) kv_full_slots_used: AtomicU64,
     pub(super) kv_full_slots_capacity: AtomicU64,
     cache_stats: Mutex<CacheStats>,
+    memory_snapshot: Mutex<CacheMemorySnapshot>,
     /// This process epoch (Unix ms at serve start), the same on every snapshot line and `/metrics` body.
     pub(super) epoch: AtomicU64,
     /// The last power source seen: 0 unknown, 1 mains, 2 battery.
@@ -166,6 +167,14 @@ impl LiveCounters {
 
     pub(super) fn publish_cache_stats(&self, stats: CacheStats) {
         *self.cache_stats.lock().unwrap_or_else(|e| e.into_inner()) = stats;
+    }
+
+    pub(super) fn publish_memory_snapshot(&self, snap: CacheMemorySnapshot) {
+        *self.memory_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+    }
+
+    pub(super) fn memory_snapshot(&self) -> CacheMemorySnapshot {
+        *self.memory_snapshot.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(super) fn lane_seqs(&self) -> Vec<u64> {
