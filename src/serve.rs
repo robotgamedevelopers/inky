@@ -997,7 +997,7 @@ fn choose_lane(cands: &[LaneCand]) -> Option<Admission> {
     }
 }
 
-pub const DEFAULT_GPU_STEP_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_GPU_STEP_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_GPU_STEP_TIMEOUT: Duration = Duration::from_secs(DEFAULT_GPU_STEP_TIMEOUT_SECS);
 const DEFAULT_SCHEDULER_STALL_THRESHOLD: Duration = DEFAULT_GPU_STEP_TIMEOUT;
 
@@ -1618,6 +1618,8 @@ enum NonTerminalWaitOutcome {
 /// while a timed-out `MTLCommandBuffer` remains in a nonterminal state, until either Metal
 /// reaches a terminal state (`Completed | Error`, safe to run rollback/release) or the worker's
 /// job channel disconnects (`WorkerShutdown`, exit without reclaiming live GPU resources).
+/// Queued and newly arriving requests stay buffered in `queue` unless the command buffer
+/// terminates in `Error` or the worker shuts down.
 fn await_terminal_or_worker_shutdown(
     cb: &CmdBuf,
     stage: &str,
@@ -1629,7 +1631,6 @@ fn await_terminal_or_worker_shutdown(
     #[cfg(test)] eng: &Engine,
     #[cfg(test)] lanes: &[LaneS],
 ) -> NonTerminalWaitOutcome {
-    fail_queued_jobs(queue, metrics, timeout_msg);
     #[cfg(test)]
     if let Some(gate) = health.test_gpu_gate() {
         gate.notify_pin_hold(stage, eng, lanes);
@@ -1642,6 +1643,17 @@ fn await_terminal_or_worker_shutdown(
             } else {
                 eprintln!("[serve] Metal {stage} reached terminal {status:?} after timeout");
             }
+            if status == MTLCommandBufferStatus::Error {
+                while let Ok(j) = rx.try_recv() {
+                    queue.push_back(QueuedJob::new(j));
+                }
+                let dropped = discard_cancelled_jobs(queue);
+                if dropped > 0 {
+                    let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner());
+                    m.queued = m.queued.saturating_sub(dropped);
+                }
+                fail_queued_jobs(queue, metrics, &format!("Metal {stage} failed"));
+            }
             return NonTerminalWaitOutcome::ReachedTerminal;
         }
         loop {
@@ -1649,12 +1661,21 @@ fn await_terminal_or_worker_shutdown(
                 Ok(j) => queue.push_back(QueuedJob::new(j)),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    let dropped = discard_cancelled_jobs(queue);
+                    if dropped > 0 {
+                        let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner());
+                        m.queued = m.queued.saturating_sub(dropped);
+                    }
                     fail_queued_jobs(queue, metrics, timeout_msg);
                     return NonTerminalWaitOutcome::WorkerShutdown;
                 }
             }
         }
-        fail_queued_jobs(queue, metrics, timeout_msg);
+        let dropped = discard_cancelled_jobs(queue);
+        if dropped > 0 {
+            let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner());
+            m.queued = m.queued.saturating_sub(dropped);
+        }
         std::thread::sleep(Duration::from_micros(200));
     }
 }
@@ -3926,6 +3947,7 @@ pub const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(3600);
 pub const MAX_RESPONSE_TIMEOUT_SECS: u64 = u32::MAX as u64;
 pub const MAX_CARD_LEASE_SECS: u64 = 3600;
 pub const MAX_QUEUE_WAIT_SECS: u64 = 86_400;
+pub const MAX_GPU_STEP_TIMEOUT_SECS: u64 = 86_400;
 const MAX_STREAM_WRITE_TIME: Duration = Duration::from_secs(15);
 
 trait ServeClock: Send + Sync {
@@ -8033,6 +8055,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     }
     if o.queue_wait != QUEUE_WAIT_TIMEOUT {
         eprintln!("[serve] queue wait timeout {} s (INK_QUEUE_WAIT_SECS)", o.queue_wait.as_secs());
+    }
+    if o.gpu_step_timeout != DEFAULT_GPU_STEP_TIMEOUT {
+        eprintln!("[serve] GPU step timeout {} s (INK_GPU_STEP_TIMEOUT_SECS)", o.gpu_step_timeout.as_secs());
     }
     scheduler(
         &eng,

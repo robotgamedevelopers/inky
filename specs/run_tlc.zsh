@@ -421,6 +421,11 @@ check CardStartLeaseLeaseEvery CardStartLease EveryOnlyNeverLeased
 check CardStartLeaseNoHold CardStartLease HeldLatestStartLeased
 check CardStartLeaseNoRefresh CardStartLease ReleasedStartLeasedForWindow
 check CardStartLeaseCancelKeeps CardStartLease CancelledCardNeverLeased
+check GpuStepTimeout GpuStepTimeout
+check GpuStepTimeoutEarlyReclaim GpuStepTimeout PinSafety
+check GpuStepTimeoutFastFailQueue GpuStepTimeout QueuedPreservedAcrossCompletedPinHold
+check GpuStepTimeoutLeakQueueOnError GpuStepTimeout QueuedFailedOnGpuErrorOrShutdown
+check GpuStepTimeoutBadQueuedCount GpuStepTimeout MetricsQueuedExact
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then

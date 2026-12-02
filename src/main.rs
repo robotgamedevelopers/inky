@@ -305,6 +305,18 @@ fn parse_queue_wait_secs(flag: &str, value: &str) -> Result<std::time::Duration,
     Ok(std::time::Duration::from_secs(secs))
 }
 
+fn parse_gpu_step_timeout_secs(flag: &str, value: &str) -> Result<std::time::Duration, String> {
+    let err = || format!("{flag} must be an integer between 1 and {}", serve::MAX_GPU_STEP_TIMEOUT_SECS);
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(err());
+    }
+    let secs: u64 = value.parse().map_err(|_| err())?;
+    if !(1..=serve::MAX_GPU_STEP_TIMEOUT_SECS).contains(&secs) {
+        return Err(err());
+    }
+    Ok(std::time::Duration::from_secs(secs))
+}
+
 // Internal experiment switches (AGENTS.md rule 2: no per-feature user flags). Each reader takes the variable's
 // value, so tests pass it in; unset keeps the default, and a set but invalid value refuses to start.
 
@@ -368,6 +380,14 @@ fn ink_queue_wait_secs(value: Result<String, std::env::VarError>) -> Result<std:
         .unwrap_or(std::time::Duration::from_secs(serve::DEFAULT_QUEUE_WAIT_SECS)))
 }
 
+/// `INK_GPU_STEP_TIMEOUT_SECS`: internal experiment switch (AGENTS.md rule 2). Hard ceiling in seconds
+/// (1..=86400) on a committed Metal GPU step before entering nonterminal pin-hold; unset, 300 s
+/// (`DEFAULT_GPU_STEP_TIMEOUT_SECS`).
+fn ink_gpu_step_timeout_secs(value: Result<String, std::env::VarError>) -> Result<std::time::Duration, String> {
+    Ok(ink_switch("INK_GPU_STEP_TIMEOUT_SECS", value, parse_gpu_step_timeout_secs)?
+        .unwrap_or(std::time::Duration::from_secs(serve::DEFAULT_GPU_STEP_TIMEOUT_SECS)))
+}
+
 /// Apply the internal experiment switches to parsed serve options, reading each variable through `read`.
 fn apply_ink_switches(
     o: &mut serve::ServeOpts,
@@ -379,6 +399,7 @@ fn apply_ink_switches(
     o.file_reuse = ink_file_reuse(read("INK_FILE_REUSE"))?;
     o.request_fairness = ink_request_fairness(read("INK_REQUEST_FAIRNESS"))?;
     o.queue_wait = ink_queue_wait_secs(read("INK_QUEUE_WAIT_SECS"))?;
+    o.gpu_step_timeout = ink_gpu_step_timeout_secs(read("INK_GPU_STEP_TIMEOUT_SECS"))?;
     Ok(())
 }
 
