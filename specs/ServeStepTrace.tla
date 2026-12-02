@@ -2,7 +2,8 @@
 \* One frame per invocation of the step planner used by serve ("plan"), and one per step-time
 \* charge ("charge"). The workload supplies runnable and pending flags, both positions and the
 \* measured step times. The plan, wait counters and share credit on return are observations
-\* checked against the policy below (specs/CacheScheduler.tla, ServeSteps = TRUE).
+\* checked against the policy below (specs/CacheScheduler.tla, ServeSteps = TRUE;
+\* specs/ServeMixedStep.tla when f.mixed = TRUE).
 EXTENDS Integers, Sequences, FiniteSets, ServeStepTraceData
 
 VARIABLE frame
@@ -25,6 +26,46 @@ Tokens(f, lanes) ==
         LET i == CHOOSE lane \in lanes : TRUE
         IN f.spans[i] + Tokens(f, lanes \ {i})
 
+RECURSIVE SortLanes(_, _)
+SortLanes(f, S) ==
+    IF S = {} THEN <<>>
+    ELSE LET best == CHOOSE i \in S : \A j \in S \ {i} : Before(f, i, j)
+         IN  <<best>> \o SortLanes(f, S \ {best})
+
+\* Largest span ending on a block boundary, or the prompt's final tail (src/scheduler.rs:aligned_span).
+AlignedSpan(nPast, pfEnd, maxTok, align) ==
+    LET rem == IF pfEnd > nPast THEN pfEnd - nPast ELSE 0
+        mis == IF align > 0 THEN nPast % align ELSE 0
+        dist == align - mis
+        tBlk == (Min(maxTok, rem) \div align) * align
+    IN  IF rem = 0 \/ maxTok <= 0 \/ align = 0 THEN 0
+        ELSE IF mis # 0 THEN
+            IF rem <= dist THEN (IF rem <= maxTok THEN rem ELSE 0)
+            ELSE (IF dist <= maxTok THEN dist ELSE 0)
+        ELSE IF rem <= maxTok THEN rem
+        ELSE IF tBlk >= align THEN tBlk ELSE 0
+
+RECURSIVE PickedPrefix(_, _, _)
+PickedPrefix(f, seq, remBudget) ==
+    IF seq = <<>> THEN <<>>
+    ELSE LET i == Head(seq)
+             minT == AlignedSpan(f.pos[i], f.endPos[i], f.align, f.align)
+         IN  IF minT = 0 \/ minT > remBudget THEN <<>>
+             ELSE <<[lane |-> i, minT |-> minT]>> \o PickedPrefix(f, Tail(seq), remBudget - minT)
+
+RECURSIVE SumMinT(_)
+SumMinT(picked) ==
+    IF picked = <<>> THEN 0 ELSE Head(picked).minT + SumMinT(Tail(picked))
+
+RECURSIVE ExpandPicked(_, _, _)
+ExpandPicked(f, picked, leftover) ==
+    IF picked = <<>> THEN [x \in {} |-> 0]
+    ELSE LET h == Head(picked)
+             i == h.lane
+             t == AlignedSpan(f.pos[i], f.endPos[i], h.minT + leftover, f.align)
+             rest == ExpandPicked(f, Tail(picked), leftover - (t - h.minT))
+         IN  [x \in ({i} \cup DOMAIN rest) |-> IF x = i THEN t ELSE rest[x]]
+
 \* Both classes waiting: prefill when its share credit is >= 0 and no decoder is at the ceiling,
 \* or when a prefiller reached the ceiling ahead of every decoder. Share 0 is the tick policy.
 Phase(f, decode, prefill) ==
@@ -36,48 +77,77 @@ Phase(f, decode, prefill) ==
              shareOwed      == f.share > 0 /\ f.credit >= 0
          IN  IF prefillCeiling \/ (shareOwed /\ ~decodeCeiling) THEN "prefill" ELSE "decode"
 
-\* A prefill step reserves a token for every prefiller at the ceiling, and at the ceiling - 1
-\* when a decoder is at the ceiling - 1 (it reaches the ceiling in this step and runs next).
-ReserveAt(f, decode) ==
-    IF \E i \in decode : f.before[i] + 1 >= f.ceiling THEN f.ceiling - 1 ELSE f.ceiling
+\* Reserve a slot for every prefiller at the ceiling, and at the ceiling - 1 when an unserved
+\* decoder is at the ceiling - 1 (it reaches the ceiling in this step and runs next).
+ReserveAt(f, unservedDecode) ==
+    IF \E i \in unservedDecode : f.before[i] + 1 >= f.ceiling THEN f.ceiling - 1 ELSE f.ceiling
 
-\* Each earlier lane has a uniquely determined allocation. Use its observed
-\* span to compute the residual budget; its own equation is checked as well.
-Span(f, candidates, decode, i) ==
-    IF i \notin candidates THEN 0 ELSE
-        LET earlier == {j \in candidates : Before(f, j, i)}
-            left == Max(1, f.budget) - Tokens(f, earlier)
-            owed == {j \in candidates : Before(f, i, j) /\ f.before[j] >= ReserveAt(f, decode)}
-            remaining == f.endPos[i] - f.pos[i]
-            grant == Min(remaining, Max(1, left - Cardinality(owed)))
-        IN  IF left <= 0 THEN 0
-            ELSE IF f.mode = "decode" THEN 1
-            ELSE IF /\ f.align > 0 /\ grant > f.align /\ grant < remaining
-                 THEN grant - ((f.pos[i] + grant) % f.align)
-                 ELSE grant
+\* Unaligned or sub-block (< align) prefill fallback: one-token ceiling reservation.
+UnalignedPrefillSpan(f, prefill, unservedDecode, pfBudget, i) ==
+    LET earlier == {j \in prefill : Before(f, j, i)}
+        left == Max(1, pfBudget) - Tokens(f, earlier)
+        owed == {j \in prefill : Before(f, i, j) /\ f.before[j] >= ReserveAt(f, unservedDecode)}
+        remaining == f.endPos[i] - f.pos[i]
+        grant == Min(remaining, Max(1, left - Cardinality(owed)))
+    IN  IF left <= 0 THEN 0
+        ELSE IF /\ f.align > 0 /\ grant > f.align /\ grant < remaining
+             THEN grant - ((f.pos[i] + grant) % f.align)
+             ELSE grant
+
+PrefillSpansMap(f, prefill, unservedDecode, pfBudget) ==
+    IF prefill = {} THEN [x \in {} |-> 0]
+    ELSE IF f.align = 0 \/ pfBudget < f.align THEN
+        [i \in prefill |-> UnalignedPrefillSpan(f, prefill, unservedDecode, pfBudget, i)]
+    ELSE
+        LET pfSeq == SortLanes(f, prefill)
+            picked == PickedPrefix(f, pfSeq, pfBudget)
+            reserved == SumMinT(picked)
+            expanded == ExpandPicked(f, picked, pfBudget - reserved)
+        IN  [i \in prefill |-> IF i \in DOMAIN expanded THEN expanded[i] ELSE 0]
+
+MixedEnabled(f) == "mixed" \in DOMAIN f /\ f.mixed = TRUE
 
 ValidPlan(f) ==
     LET lanes == DOMAIN f.runnable
         decode == {i \in lanes : f.runnable[i] /\ f.pending[i] /\ f.pos[i] >= f.endPos[i]}
         prefill == {i \in lanes : f.runnable[i] /\ f.pos[i] < f.endPos[i]}
         contended == decode # {} /\ prefill # {}
-        candidates == CASE f.mode = "decode" -> decode
-                        [] f.mode = "prefill" -> prefill
-                        [] OTHER -> {}
+        rawPhase == Phase(f, decode, prefill)
+        firstPf == IF prefill # {} THEN Head(SortLanes(f, prefill)) ELSE 0
+        firstPfMin == IF prefill = {} THEN 0
+                      ELSE IF f.align > 0 THEN AlignedSpan(f.pos[firstPf], f.endPos[firstPf], f.align, f.align)
+                      ELSE 1
+        wantMode == IF rawPhase = "prefill" /\ decode # {} /\ MixedEnabled(f) /\ firstPfMin > 0 /\ f.budget > firstPfMin
+                    THEN "mixed"
+                    ELSE rawPhase
+        decCap == IF wantMode = "decode" THEN Max(1, f.budget)
+                  ELSE IF wantMode = "mixed" THEN f.budget - firstPfMin
+                  ELSE 0
+        decChosen == {i \in decode : Cardinality({j \in decode : Before(f, j, i)}) < decCap}
+        unservedDec == decode \ decChosen
+        pfBudget == IF wantMode = "prefill" THEN f.budget
+                    ELSE IF wantMode = "mixed" THEN f.budget - Cardinality(decChosen)
+                    ELSE 0
+        pfMap == IF wantMode \in {"prefill", "mixed"}
+                 THEN PrefillSpansMap(f, prefill, unservedDec, pfBudget)
+                 ELSE [x \in {} |-> 0]
+        wantSpan(i) == IF i \in decChosen THEN 1
+                       ELSE IF i \in DOMAIN pfMap THEN pfMap[i]
+                       ELSE 0
     IN  /\ lanes # {}
         /\ DOMAIN f.pending = lanes
         /\ \A s \in {f.before, f.after, f.pos, f.endPos, f.starts, f.spans} : DOMAIN s = lanes
         /\ f.ceiling = 16 /\ f.budget \in Nat /\ f.align \in Nat
         /\ f.share \in 0..100
-        /\ f.mode = Phase(f, decode, prefill)
-        \* A contended step leaves its class to be charged; otherwise the credit restarts at 0.
-        /\ f.cls = IF contended THEN f.mode ELSE "none"
+        /\ f.mode = wantMode
+        \* A homogeneous contended step leaves its class to be charged; mixed and uncontended steps leave "none" (0 credit delta on mixed).
+        /\ f.cls = IF contended /\ wantMode \in {"decode", "prefill"} THEN wantMode ELSE "none"
         /\ f.creditAfter = IF contended THEN f.credit ELSE 0
         /\ \A i \in lanes :
                /\ f.before[i] \in 0..f.ceiling /\ f.after[i] \in 0..f.ceiling
                /\ f.runnable[i] \in BOOLEAN /\ f.pending[i] \in BOOLEAN
                /\ f.pos[i] \in Nat /\ f.endPos[i] \in Nat
-               /\ f.spans[i] = Span(f, candidates, decode, i)
+               /\ f.spans[i] = wantSpan(i)
                /\ f.starts[i] = IF f.spans[i] > 0 THEN f.pos[i] ELSE 0
                \* The counter is exact; a lane that sits out the step keeps its age, capped at
                \* the ceiling - 1. `before` in 0..ceiling on the next frame is the bypass bound.
