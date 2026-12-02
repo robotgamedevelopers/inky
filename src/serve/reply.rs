@@ -1,33 +1,44 @@
 //! Decode model replies and build Anthropic response blocks.
 
 use super::{Specials, Tokenizer};
+use crate::json_grammar::{bind_call, CallName, ToolCatalog};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
-/// `Tool`'s flag: its arguments did not parse and went out as `{"_unparsed": ...}`. `Truncated`: the reply ended
-/// inside a tool body, which never becomes a call; it carries the call's header and the body's raw text.
-enum ReplyPart { Text(String), Thinking(String), Tool(String, Value, bool), Truncated(String, String) }
+/// A completed tool body as the wire sends it. `unparsed`: its arguments did not parse and went out as
+/// `{"_unparsed": ...}`. `offered` and `consistent`: see `json_grammar::CallName::Sent`.
+struct ToolPart { name: String, args: Value, unparsed: bool, offered: bool, consistent: bool }
 
-/// The call's name and arguments, and whether the arguments fell back to `{"_unparsed": <text>}`: a body that is
-/// not JSON, or has a number serde_json would not read exactly (`json_grammar::read_call_body`).
-fn parse_tool_call(header: &[u8], body: &[u8]) -> (String, Value, bool) {
+/// `Unoffered`: a completed tool body, in a request with tools, that names none of them; it is not sent.
+/// `Cut`: a role stop or another message marker arrived inside a tool body, which never becomes a call.
+/// `Truncated`: the reply ended inside a tool body, which never becomes a call; it carries the call's header and
+/// the body's raw text.
+enum ReplyPart { Text(String), Thinking(String), Tool(ToolPart), Unoffered, Cut, Truncated(String, String) }
+
+/// The call a completed tool body makes, or `None` when it must not be sent (`CallName::Unoffered`). `tools` is
+/// the request's catalog; `header` is the text between `<|message_model|>` and the tool marker, `None` when the
+/// marker did not directly follow a header. The name comes from `json_grammar::bind_call`, the same on every
+/// wire path, so a request with tools is only ever sent a name it offered. The arguments fall back to
+/// `{"_unparsed": <text>}` when the body is not JSON or has a number serde_json would not read exactly
+/// (`json_grammar::read_call_body`).
+fn parse_tool_call(tools: Option<&ToolCatalog>, header: Option<&[u8]>, body: &[u8]) -> Option<ToolPart> {
     let s = String::from_utf8_lossy(body);
     let v = crate::json_grammar::read_call_body(&s);
-    // The header is read as the grammar reads it (trimmed), so a call whose body omits `"name"` goes out under
-    // the tool the grammar matched, not ` Read`.
-    let name = v["name"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| crate::json_grammar::header_tool_name(header).into_owned());
+    let CallName::Sent { name, offered, consistent } = bind_call(tools, header, v["name"].as_str()) else {
+        return None;
+    };
     let parsed = v["args"].is_object();
     let args = if parsed { v["args"].clone() } else { json!({"_unparsed": s}) };
-    (name, args, !parsed)
+    Some(ToolPart { name, args, unparsed: !parsed, offered, consistent })
 }
 
 /// Visit complete blocks in generation order. Final text is retained on length stops;
 /// a truncated tool body must never become a call.
-fn visit_reply(tk: &Tokenizer, sp: &Specials, toks: &[u32], mut emit: impl FnMut(ReplyPart)) {
+fn visit_reply(tk: &Tokenizer, sp: &Specials, toks: &[u32], tools: Option<&ToolCatalog>, mut emit: impl FnMut(ReplyPart)) {
     #[derive(PartialEq)] enum M { Header, Think, Text, Tool, None }
     let (mut mode, mut cur, mut header, mut text_acc) = (M::None, Vec::<u8>::new(), Vec::<u8>::new(), String::new());
+    // The open tool body's marker directly followed a header (`header` is that header, not an earlier one).
+    let mut header_ok = false;
     let flush_open = |mode: &M, cur: &mut Vec<u8>, text_acc: &mut String, emit: &mut dyn FnMut(ReplyPart)| {
         match mode {
             M::Think => {
@@ -46,6 +57,9 @@ fn visit_reply(tk: &Tokenizer, sp: &Specials, toks: &[u32], mut emit: impl FnMut
     };
     for &t in toks {
         if sp.is_role_stop(t) {
+            if mode == M::Tool {
+                emit(ReplyPart::Cut);
+            }
             flush_open(&mode, &mut cur, &mut text_acc, &mut emit);
             mode = M::None;
             break;
@@ -59,11 +73,20 @@ fn visit_reply(tk: &Tokenizer, sp: &Specials, toks: &[u32], mut emit: impl FnMut
             match mode {
                 M::Text | M::Think => flush_open(&mode, &mut cur, &mut text_acc, &mut emit),
                 M::Tool if ends => {
-                    let (name, args, unparsed) = parse_tool_call(&header, &cur);
-                    emit(ReplyPart::Tool(name, args, unparsed));
+                    match parse_tool_call(tools, header_ok.then_some(header.as_slice()), &cur) {
+                        Some(part) => emit(ReplyPart::Tool(part)),
+                        None => emit(ReplyPart::Unoffered),
+                    }
+                    cur.clear();
+                }
+                M::Tool => {
+                    emit(ReplyPart::Cut);
                     cur.clear();
                 }
                 _ => cur.clear(),
+            }
+            if t == sp.c_tool {
+                header_ok = mode == M::Header;
             }
             mode = if t == sp.msg_model { header.clear(); M::Header }
                 else if t == sp.c_think { M::Think } else if t == sp.c_text { M::Text }
@@ -73,32 +96,57 @@ fn visit_reply(tk: &Tokenizer, sp: &Specials, toks: &[u32], mut emit: impl FnMut
         }
     }
     if mode == M::Tool {
-        emit(ReplyPart::Truncated(String::from_utf8_lossy(&header).into_owned(), String::from_utf8_lossy(&cur).into_owned()));
+        emit(ReplyPart::Truncated(if header_ok { String::from_utf8_lossy(&header).into_owned() } else { String::new() }, String::from_utf8_lossy(&cur).into_owned()));
     }
     flush_open(&mode, &mut cur, &mut text_acc, &mut emit);
 }
 
-/// Tool calls in a finished reply: how many went out as `{"_unparsed": ...}`, and whether it ended inside a tool
-/// body (dropped, never a call). The same reading `parse`, `anthropic_content` and `BlockStream` make.
-pub(super) fn tool_call_tally(tk: &Tokenizer, sp: &Specials, toks: &[u32]) -> (u64, bool) {
-    let (mut unparsed, mut truncated) = (0, false);
-    visit_reply(tk, sp, toks, |part| match part {
-        ReplyPart::Tool(_, _, true) => unparsed += 1,
-        ReplyPart::Truncated(..) => truncated = true,
-        _ => {}
+/// The tool calls of a finished reply, as `parse`, `anthropic_content` and `BlockStream` read it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ToolTally {
+    /// Calls sent as `{"_unparsed": ...}`.
+    pub(super) unparsed: u64,
+    /// The reply ended inside a tool body (dropped, never a call).
+    pub(super) truncated: bool,
+    /// Completed tool bodies under a name the request did not offer. With tools in the request the body is
+    /// dropped; with none it is sent as before.
+    pub(super) unoffered: u64,
+    /// Calls sent under an offered name the model's own text did not give consistently: the marker did not
+    /// follow a header that is exactly that name, or the body's `"name"` differs from it.
+    pub(super) malformed: u64,
+    /// Tool bodies a role stop or another message marker cut: never calls, and not a length stop.
+    pub(super) cut: u64,
+}
+
+pub(super) fn tool_call_tally(tk: &Tokenizer, sp: &Specials, toks: &[u32], tools: Option<&ToolCatalog>) -> ToolTally {
+    let mut tally = ToolTally::default();
+    visit_reply(tk, sp, toks, tools, |part| match part {
+        ReplyPart::Tool(call) => {
+            tally.unparsed += u64::from(call.unparsed);
+            tally.unoffered += u64::from(!call.offered);
+            tally.malformed += u64::from(call.offered && !call.consistent);
+        }
+        ReplyPart::Unoffered => tally.unoffered += 1,
+        ReplyPart::Cut => tally.cut += 1,
+        ReplyPart::Truncated(..) => tally.truncated = true,
+        ReplyPart::Text(_) | ReplyPart::Thinking(_) => {}
     });
-    (unparsed, truncated)
+    tally
 }
 
 /// Chat represents text, reasoning and tool calls in separate fields.
 pub(super) struct Parsed { pub(super) text: String, pub(super) thinking: String, pub(super) calls: Vec<(String, Value)> }
-pub(super) fn parse(tk: &Tokenizer, sp: &Specials, toks: &[u32]) -> Parsed {
+/// `parse_with_tools` for a request that offered no tools.
+#[cfg(test)]
+pub(super) fn parse(tk: &Tokenizer, sp: &Specials, toks: &[u32]) -> Parsed { parse_with_tools(tk, sp, toks, None) }
+/// `tools`: the request's catalog, which every call's name is bound to (`json_grammar::bind_call`).
+pub(super) fn parse_with_tools(tk: &Tokenizer, sp: &Specials, toks: &[u32], tools: Option<&ToolCatalog>) -> Parsed {
     let mut p = Parsed { text: String::new(), thinking: String::new(), calls: Vec::new() };
-    visit_reply(tk, sp, toks, |part| match part {
+    visit_reply(tk, sp, toks, tools, |part| match part {
         ReplyPart::Text(s) => p.text.push_str(&s),
         ReplyPart::Thinking(s) => p.thinking.push_str(&s),
-        ReplyPart::Tool(name, args, _) => p.calls.push((name, args)),
-        ReplyPart::Truncated(..) => {}
+        ReplyPart::Tool(call) => p.calls.push((call.name, call.args)),
+        ReplyPart::Unoffered | ReplyPart::Cut | ReplyPart::Truncated(..) => {}
     });
     p
 }
@@ -106,7 +154,7 @@ pub(super) fn parse(tk: &Tokenizer, sp: &Specials, toks: &[u32]) -> Parsed {
 /// `output.server_inserted[].cause` for the forced thinking close (`think_cap`).
 pub(super) const SERVER_INSERTED_THINK_CLOSE: &str = "think_budget_close";
 
-/// The reply as a schema v2 record output: the same reading `parse` makes, with a call whose arguments did not
+/// The reply as a schema v2 record output: the same reading `parse` makes (names bound to `tools`), with a call whose arguments did not
 /// parse kept as its raw body (not `{"_unparsed": ...}`), a length-cut tool body kept apart, and the token ids.
 /// `inserted` is `(start, len, cause)` of tokens the server put in the reply (the forced thinking close), kept
 /// only as far as `toks` reaches. Runs on the request thread after the reply went out, only when `--record-dir` is on.
@@ -116,6 +164,7 @@ pub(super) fn record_output(
     toks: &[u32],
     finish_reason: Option<&str>,
     inserted: Option<(usize, usize, &str)>,
+    tools: Option<&ToolCatalog>,
 ) -> crate::record::RecordedOutput {
     use crate::record::RecordedToolCall;
     let mut out = crate::record::RecordedOutput {
@@ -131,10 +180,10 @@ pub(super) fn record_output(
             .into(),
         ..Default::default()
     };
-    visit_reply(tk, sp, toks, |part| match part {
+    visit_reply(tk, sp, toks, tools, |part| match part {
         ReplyPart::Text(s) => out.content.push_str(&s),
         ReplyPart::Thinking(s) => out.reasoning.push_str(&s),
-        ReplyPart::Tool(name, mut args, unparsed) => out.tool_calls.push(if unparsed {
+        ReplyPart::Tool(ToolPart { name, mut args, unparsed, .. }) => out.tool_calls.push(if unparsed {
             let raw = match args.get_mut("_unparsed").map(Value::take) {
                 Some(Value::String(raw)) => raw,
                 _ => String::new(),
@@ -146,6 +195,8 @@ pub(super) fn record_output(
         ReplyPart::Truncated(name, raw) => {
             out.truncated_tool_call = Some(RecordedToolCall { name, arguments: None, arguments_raw: Some(raw) })
         }
+        // Never sent to the client, so never recorded as a call.
+        ReplyPart::Unoffered | ReplyPart::Cut => {}
     });
     out
 }
@@ -162,15 +213,20 @@ pub(super) fn tool_use_id(nonce: &str, seq: u64, i: usize) -> String { format!("
 /// the block's shape for a client that expects the field.
 pub(super) const THINKING_SIGNATURE: &str = "inky";
 
+/// `anthropic_content_with_tools` for a request that offered no tools.
+#[cfg(test)]
+pub(super) fn anthropic_content(tk: &Tokenizer, sp: &Specials, toks: &[u32], nonce: &str, seq: u64) -> Vec<Value> {
+    anthropic_content_with_tools(tk, sp, toks, nonce, seq, None)
+}
 /// Messages represents each thinking, text or tool block in generation order. A thinking part with no text
 /// is no block.
-pub(super) fn anthropic_content(tk: &Tokenizer, sp: &Specials, toks: &[u32], nonce: &str, seq: u64) -> Vec<Value> {
+pub(super) fn anthropic_content_with_tools(tk: &Tokenizer, sp: &Specials, toks: &[u32], nonce: &str, seq: u64, tools: Option<&ToolCatalog>) -> Vec<Value> {
     let mut content = Vec::new();
     let mut calls = 0;
-    visit_reply(tk, sp, toks, |part| match part {
+    visit_reply(tk, sp, toks, tools, |part| match part {
         ReplyPart::Text(text) => content.push(json!({"type": "text", "text": text})),
-        ReplyPart::Tool(name, args, _) => {
-            content.push(json!({"type": "tool_use", "id": tool_use_id(nonce, seq, calls), "name": name, "input": args}));
+        ReplyPart::Tool(call) => {
+            content.push(json!({"type": "tool_use", "id": tool_use_id(nonce, seq, calls), "name": call.name, "input": call.args}));
             calls += 1;
         }
         ReplyPart::Thinking(text) => {
@@ -178,7 +234,7 @@ pub(super) fn anthropic_content(tk: &Tokenizer, sp: &Specials, toks: &[u32], non
                 content.push(json!({"type": "thinking", "thinking": text, "signature": THINKING_SIGNATURE}));
             }
         }
-        ReplyPart::Truncated(..) => {}
+        ReplyPart::Unoffered | ReplyPart::Cut | ReplyPart::Truncated(..) => {}
     });
     content
 }
@@ -214,11 +270,19 @@ pub(super) fn take_stream_text(pend: &mut Vec<u8>, end: bool) -> String {
 /// thinking part with no text is no block, here as in `anthropic_content`.
 pub(super) struct BlockStream { nonce: String, seq: u64, next: usize, pub(super) calls: usize, text_index: usize, open_text: bool,
                      think_index: usize, open_think: bool,
-                     mode: u8, pend: Vec<u8>, header: Vec<u8>, tool: Vec<u8>, in_header: bool, stopped: bool }
+                     mode: u8, pend: Vec<u8>, header: Vec<u8>, tool: Vec<u8>, in_header: bool, stopped: bool,
+                     /// The open tool body's marker directly followed a header.
+                     header_ok: bool,
+                     /// The request's catalog, which every call's name is bound to (`json_grammar::bind_call`).
+                     tools: Option<Arc<ToolCatalog>> }
 impl BlockStream {
     pub(super) fn new(nonce: &str, seq: u64) -> BlockStream {
         BlockStream { nonce: nonce.to_string(), seq, next: 0, calls: 0, text_index: 0, open_text: false, think_index: 0, open_think: false,
-                      mode: 0, pend: vec![], header: vec![], tool: vec![], in_header: false, stopped: false }
+                      mode: 0, pend: vec![], header: vec![], tool: vec![], in_header: false, stopped: false, header_ok: false, tools: None }
+    }
+    pub(super) fn with_tools(mut self, tools: Option<Arc<ToolCatalog>>) -> BlockStream {
+        self.tools = tools;
+        self
     }
     /// Thinking text decoded so far, as a delta; opens the thinking block at the first of it.
     fn think_delta(&mut self, out: &mut Vec<String>, end: bool) {
@@ -271,7 +335,12 @@ impl BlockStream {
         self.pend.clear();
     }
     fn emit_tool(&mut self, out: &mut Vec<String>) {
-        let (name, args, _) = parse_tool_call(&self.header, &self.tool);
+        let header = self.header_ok.then_some(self.header.as_slice());
+        // A body that names no offered tool is not sent: no block, no call counted.
+        let Some(ToolPart { name, args, .. }) = parse_tool_call(self.tools.as_deref(), header, &self.tool) else {
+            self.tool.clear();
+            return;
+        };
         let index = self.next; self.next += 1;
         let id = tool_use_id(&self.nonce, self.seq, self.calls); self.calls += 1;
         out.push(sse_text("content_block_start", &json!({"type": "content_block_start", "index": index,
@@ -309,7 +378,7 @@ impl BlockStream {
             }
             self.mode = 2; self.in_header = false; return out;
         }
-        if t == sp.c_tool { self.close_open(&mut out); self.mode = 3; self.in_header = false; self.tool.clear(); return out; }
+        if t == sp.c_tool { self.close_open(&mut out); self.mode = 3; self.header_ok = self.in_header; self.in_header = false; self.tool.clear(); return out; }
         if t == sp.end || t == sp.end_sampling || t == tk.eos {
             if self.mode == 3 { self.emit_tool(&mut out); }
             self.close_open(&mut out);
@@ -341,8 +410,181 @@ impl BlockStream {
 // ------------------------------------------------------------------------------------------------- scheduler
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// A turn of eight tool bodies (`ping` and `pong` offered), most of them off the template: bodies with no
+    /// header, a body under a stale header, an unoffered header, a body that contradicts its header. Returns the
+    /// tokens. What may reach a client: `ping {n:1}`, `pong {n:4}`, `ping {n:5}`, `pong {n:8}`, and the text.
+    pub(in crate::serve) fn off_template_tool_turn(tk: &Tokenizer, sp: &Specials) -> Vec<u32> {
+        let mut toks = Vec::new();
+        let body = |toks: &mut Vec<u32>, header: Option<&str>, json: &str| {
+            if let Some(h) = header {
+                toks.push(sp.msg_model);
+                toks.extend(tk.encode(h, false));
+            }
+            toks.push(sp.c_tool);
+            toks.extend(tk.encode(json, false));
+            toks.push(sp.end);
+        };
+        // 1: the template's call.
+        body(&mut toks, Some("ping"), r#"{"name":"ping","args":{"n":1}}"#);
+        // 2: no header, an unoffered body name.
+        body(&mut toks, None, r#"{"name":"Evil","args":{"n":2}}"#);
+        // 3: no header, no body name; the header of call 1 is stale and must not name it.
+        body(&mut toks, None, r#"{"args":{"n":3}}"#);
+        // 4: no header, an offered body name: bound to it.
+        body(&mut toks, None, r#"{"name":"pong","args":{"n":4}}"#);
+        // 5: an offered header and a body that names something else: the header binds it.
+        body(&mut toks, Some("ping"), r#"{"name":"Evil","args":{"n":5}}"#);
+        // 6: the marker inside a text message.
+        toks.extend([sp.msg_model, sp.c_text]);
+        toks.extend(tk.encode("hi", false));
+        body(&mut toks, None, r#"{"name":"Evil","args":{"n":6}}"#);
+        // 7: an unoffered header with a matching body.
+        body(&mut toks, Some("Evil"), r#"{"name":"Evil","args":{"n":7}}"#);
+        // 8: an offered header, the body's name left out.
+        body(&mut toks, Some("pong"), r#"{"args":{"n":8}}"#);
+        toks.push(sp.end_sampling);
+        toks
+    }
+
+    pub(in crate::serve) fn ping_pong_catalog() -> Arc<ToolCatalog> {
+        ToolCatalog::from_request(&json!({"tools": [
+            {"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "pong", "parameters": {"type": "object"}}},
+        ]}))
+        .unwrap()
+    }
+
+    /// Every wire reading of a reply (`parse`, the Anthropic content, the Anthropic stream, the tally) sends a
+    /// request with tools only names it offered, also when the model's tokens are off the template.
+    #[test]
+    fn a_request_with_tools_is_only_sent_names_it_offered_on_every_reply_path() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = Specials::try_from_tokenizer(&tk).unwrap();
+        let toks = off_template_tool_turn(&tk, &sp);
+        let cat = ping_pong_catalog();
+        let want = vec![
+            ("ping".to_string(), json!({"n": 1})),
+            ("pong".to_string(), json!({"n": 4})),
+            ("ping".to_string(), json!({"n": 5})),
+            ("pong".to_string(), json!({"n": 8})),
+        ];
+
+        let parsed = parse_with_tools(&tk, &sp, &toks, Some(&cat));
+        assert_eq!(parsed.calls, want);
+        assert_eq!(parsed.text, "hi");
+
+        let content = anthropic_content_with_tools(&tk, &sp, &toks, "n", 1, Some(&cat));
+        let uses: Vec<(String, Value)> = content
+            .iter()
+            .filter(|c| c["type"] == "tool_use")
+            .map(|c| (c["name"].as_str().unwrap().to_string(), c["input"].clone()))
+            .collect();
+        assert_eq!(uses, want);
+
+        let mut bs = BlockStream::new("n", 1).with_tools(Some(cat.clone()));
+        let mut streamed: Vec<(String, Value)> = Vec::new();
+        let mut name = None;
+        let mut frames: Vec<String> = toks.iter().flat_map(|&t| bs.on_token(&tk, &sp, t)).collect();
+        frames.extend(bs.close_all());
+        for raw in frames {
+            let ev: Value = serde_json::from_str(raw.split("\ndata: ").nth(1).unwrap().trim_end()).unwrap();
+            if ev["content_block"]["type"] == "tool_use" {
+                name = ev["content_block"]["name"].as_str().map(str::to_owned);
+            } else if ev["delta"]["type"] == "input_json_delta" {
+                let input = serde_json::from_str(ev["delta"]["partial_json"].as_str().unwrap()).unwrap();
+                streamed.push((name.take().unwrap(), input));
+            }
+        }
+        assert_eq!(streamed, want);
+        assert_eq!(bs.calls, 4, "the stream's stop reason counts sent calls only");
+
+        // Bodies 2, 3, 6 and 7 name nothing offered; calls 4 and 5 were bound past the model's own text.
+        let tally = tool_call_tally(&tk, &sp, &toks, Some(&cat));
+        assert_eq!(tally, ToolTally { unparsed: 0, truncated: false, unoffered: 4, malformed: 2, cut: 0 });
+
+        // The template's own turn is clean.
+        let mut clean = Vec::new();
+        for (name, body) in [("ping", r#"{"name":"ping","args":{}}"#), ("pong", r#"{"args":{}}"#), ("ping", r#"{"args":{}}"#)] {
+            clean.push(sp.msg_model);
+            clean.extend(tk.encode(name, false));
+            clean.push(sp.c_tool);
+            clean.extend(tk.encode(body, false));
+            clean.push(sp.end);
+        }
+        assert_eq!(parse_with_tools(&tk, &sp, &clean, Some(&cat)).calls.len(), 3);
+        assert_eq!(tool_call_tally(&tk, &sp, &clean, Some(&cat)), ToolTally::default());
+
+        // A request without tools has no names to bind to: every body goes out, each counted as unoffered.
+        let loose = parse(&tk, &sp, &toks);
+        assert_eq!(loose.calls.len(), 8);
+        assert_eq!(loose.calls[2].0, "", "a body with no header and no name is not named by an earlier header");
+        assert_eq!(tool_call_tally(&tk, &sp, &toks, None).unoffered, 8);
+    }
+
+    /// A name offered with surrounding whitespace goes out exactly as offered, on every reply path: it is not
+    /// trimmed into a different identifier (here, into the other offered tool).
+    #[test]
+    fn a_name_offered_with_surrounding_whitespace_is_sent_as_offered() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = Specials::try_from_tokenizer(&tk).unwrap();
+        let cat = ToolCatalog::from_request(&json!({"tools": [
+            {"type": "function", "function": {"name": " Read", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "Read", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "Edit\n", "parameters": {"type": "object"}}},
+        ]}))
+        .unwrap();
+        let mut toks = Vec::new();
+        for (header, body) in [(" Read", r#"{"args":{"n":1}}"#), ("Read", r#"{"args":{"n":2}}"#), ("Edit\n", r#"{"name":"Edit\n","args":{"n":3}}"#)] {
+            toks.push(sp.msg_model);
+            toks.extend(tk.encode(header, false));
+            toks.push(sp.c_tool);
+            toks.extend(tk.encode(body, false));
+            toks.push(sp.end);
+        }
+        let want = vec![" Read", "Read", "Edit\n"];
+        let parsed = parse_with_tools(&tk, &sp, &toks, Some(&cat));
+        assert_eq!(parsed.calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), want);
+        let content = anthropic_content_with_tools(&tk, &sp, &toks, "n", 1, Some(&cat));
+        assert_eq!(content.iter().filter_map(|c| c["name"].as_str()).collect::<Vec<_>>(), want);
+        let mut bs = BlockStream::new("n", 1).with_tools(Some(cat.clone()));
+        let mut streamed = Vec::new();
+        for raw in toks.iter().flat_map(|&t| bs.on_token(&tk, &sp, t)) {
+            let ev: Value = serde_json::from_str(raw.split("\ndata: ").nth(1).unwrap().trim_end()).unwrap();
+            if ev["content_block"]["type"] == "tool_use" {
+                streamed.push(ev["content_block"]["name"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(streamed, want);
+        assert_eq!(tool_call_tally(&tk, &sp, &toks, Some(&cat)), ToolTally::default());
+    }
+
+    /// A tool body that a role stop or another message marker cuts never becomes a call, and is counted.
+    #[test]
+    fn a_tool_body_cut_by_a_role_stop_or_a_marker_is_counted() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = Specials::try_from_tokenizer(&tk).unwrap();
+        let cat = ping_pong_catalog();
+        let open = |cut: &[u32]| {
+            let mut toks = vec![sp.msg_model];
+            toks.extend(tk.encode("ping", false));
+            toks.push(sp.c_tool);
+            toks.extend(tk.encode(r#"{"args":"#, false));
+            toks.extend_from_slice(cut);
+            toks
+        };
+        for cut in [&[sp.msg_user][..], &[sp.msg_model, sp.c_text, sp.end][..], &[sp.c_text, sp.end][..]] {
+            let toks = open(cut);
+            assert!(parse_with_tools(&tk, &sp, &toks, Some(&cat)).calls.is_empty());
+            let tally = tool_call_tally(&tk, &sp, &toks, Some(&cat));
+            assert_eq!(tally, ToolTally { cut: 1, ..ToolTally::default() }, "cut by {cut:?}");
+        }
+        // A length stop is not a cut: it is `truncated`.
+        let tally = tool_call_tally(&tk, &sp, &open(&[]), Some(&cat));
+        assert_eq!(tally, ToolTally { truncated: true, ..ToolTally::default() });
+    }
 
     /// The grammar matches tool `Read` for the header ` Read`; a body without `"name"` must go out as `Read`.
     #[test]
@@ -433,7 +675,7 @@ mod tests {
         toks.extend(bytes("Done."));
         toks.extend([sp.end, sp.msg_model, sp.c_tool]);
         toks.extend(bytes(r#"{"name":"edit","ar"#));
-        let out = record_output(&tk, &sp, &toks, Some("length"), None);
+        let out = record_output(&tk, &sp, &toks, Some("length"), None, None);
         assert_eq!(out.reasoning, "Read it first.");
         assert_eq!(out.content, "Done.");
         assert_eq!(out.token_ids, toks);
@@ -450,10 +692,10 @@ mod tests {
         let p = parse(&tk, &sp, &toks);
         assert_eq!((p.text.as_str(), p.thinking.as_str(), p.calls.len()), ("Done.", "Read it first.", 2));
         // A turn that never finished records no finish reason.
-        assert_eq!(record_output(&tk, &sp, &toks[..3], None, None).finish_reason, None);
+        assert_eq!(record_output(&tk, &sp, &toks[..3], None, None, None).finish_reason, None);
         assert_eq!(out.server_inserted, Some(vec![]), "always written, empty when nothing was inserted");
         // A forced span is kept as far as the delivered tokens reach, and dropped past their end.
-        let cut = |start, len| record_output(&tk, &sp, &toks[..4], None, Some((start, len, SERVER_INSERTED_THINK_CLOSE))).server_inserted.unwrap();
+        let cut = |start, len| record_output(&tk, &sp, &toks[..4], None, Some((start, len, SERVER_INSERTED_THINK_CLOSE)), None).server_inserted.unwrap();
         assert_eq!(cut(2, 5).iter().map(|r| (r.start, r.len)).collect::<Vec<_>>(), [(2, 2)]);
         assert!(cut(4, 2).is_empty());
     }
@@ -504,7 +746,7 @@ mod tests {
         for m in &cases {
             let generated = assistant(m);
             assert_eq!(generated.last(), Some(&sp.end_sampling), "the reply ends on its stop token");
-            let out = record_output(&tk, &sp, &generated, Some("stop"), None);
+            let out = record_output(&tk, &sp, &generated, Some("stop"), None, None);
             assert_eq!(out.token_ids, generated);
             assert_eq!(assistant(&recorded_message(&out)), out.token_ids, "round trip of {m}");
         }
@@ -514,7 +756,7 @@ mod tests {
         let body_at = generated.iter().position(|&t| t == sp.c_tool).unwrap() + 1;
         let end_at = generated.iter().rposition(|&t| t == sp.end).unwrap();
         generated.splice(body_at..end_at, tk.encode(r#"{"name":"f","args":{"b":1,"a":2}}"#, false));
-        let out = record_output(&tk, &sp, &generated, Some("stop"), None);
+        let out = record_output(&tk, &sp, &generated, Some("stop"), None, None);
         assert_eq!(out.tool_calls[0].arguments, Some(json!({"a": 2, "b": 1})));
         assert_ne!(assistant(&recorded_message(&out)), out.token_ids);
     }
