@@ -12454,6 +12454,7 @@ mod tests {
 
     #[test]
     fn kv_pool_cap_refuses_over_pool_with_400_and_evicts_then_defers_under_pressure() {
+        use crate::blocks::{BlockPools, BlockTable};
         let gib = 1u64 << 30;
         // Capped fp16 pool of 216 MiB (`18` window slots + `18` full slots = `1,152` prompt tokens max)
         // at configured `-c 4096, --lanes 2`.
