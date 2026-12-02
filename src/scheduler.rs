@@ -2607,6 +2607,11 @@ impl ServeStepPlanner {
         }
     }
 
+    /// Serve picked `lane` for this step but could not run it (its blocks were not there).
+    pub fn unserve(&mut self, lane: usize) {
+        let _ = lane;
+    }
+
     /// Deterministically plan the next GPU step (GPU-time share with strict starvation ceiling `W`):
     /// 1. When both classes are runnable, prefill runs if the share credit is `>= 0` (prefill is
     ///    behind its `prefill_share` of measured step time) and no decoder has reached `W`, or if a
