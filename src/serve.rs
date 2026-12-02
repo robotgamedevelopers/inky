@@ -32,6 +32,7 @@ mod reply;
 #[cfg(test)]
 #[path = "serve/step_trace.rs"]
 mod scheduler_trace;
+mod decode_hist;
 mod live;
 mod step;
 mod timing;
@@ -2053,6 +2054,60 @@ fn partition_pool_exhausted(
     (to_defer, vec![victim])
 }
 
+/// One ordinary decode step while `INK_DECODE_BATCH_HIST` is on.
+/// Drop disarms a sampled profiler if the step returns before `end`, so a later batch is not split.
+/// Host wall is charged only from `end`, once, with the same duration the step already charged.
+struct DecodeHistCapture<'a> {
+    hist: &'a mut decode_hist::DecodeBatchHist,
+    armed: bool,
+    arm_ns: u128,
+    done: bool,
+}
+
+/// Sum of device tick spans. These ticks are not nanoseconds.
+fn phase_tick_span(segs: &[crate::metal::ProfSeg]) -> Option<u64> {
+    let mut sum = 0u64;
+    let mut any = false;
+    for seg in segs {
+        if let Some((start, end)) = seg.ticks {
+            any = true;
+            sum = sum.saturating_add(end.saturating_sub(start));
+        }
+    }
+    any.then_some(sum)
+}
+
+impl DecodeHistCapture<'_> {
+    fn end(&mut self, host_wall: std::time::Duration) {
+        self.hist.charge_host_wall(host_wall);
+        self.disarm();
+    }
+
+    fn disarm(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let t0 = Instant::now();
+        let segs = if self.armed { crate::metal::prof_take() } else { Vec::new() };
+        self.armed = false;
+        let collect_ns = self.arm_ns.saturating_add(t0.elapsed().as_nanos());
+        let collect = Duration::from_nanos(u64::try_from(collect_ns).unwrap_or(u64::MAX));
+        let phase_ticks = phase_tick_span(&segs);
+        let dispatches = segs.iter().map(|s| s.dispatches as u64).sum();
+        let phases = segs.iter().filter(|s| s.dispatches > 0).count() as u64;
+        if self.hist.finish_device_sample(phase_ticks, collect, phases, dispatches) {
+            eprintln!("{}", self.hist.summary_line());
+        }
+    }
+}
+
+impl Drop for DecodeHistCapture<'_> {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
 fn span_exceeds_pool_capacity(pools: &crate::blocks::BlockPools, p0: usize, t: usize) -> bool {
     let need_blocks = (p0 + t - 1) / crate::blocks::BLOCK - p0 / crate::blocks::BLOCK + 1;
     let usable = |pool: &crate::blocks::BlockPool| {
@@ -2111,6 +2166,7 @@ fn scheduler(
         })
     });
     let mut prof = StepProf::from_env();
+    let mut batch_hist = decode_hist::DecodeBatchHist::from_env();
     let vocab_bytes = crate::json_grammar::VocabBytes::from_tokenizer(tk);
     let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS).with_prefill_share(prefill_share);
     health.record_share(&planner);
@@ -3515,6 +3571,39 @@ fn scheduler(
                         live_dec.iter().filter_map(|&i| Some(lanes[i].job.as_ref()?.job.loopcd_omega)).collect();
                     let p_enc = prof.now();
                     let p_disp = crate::metal::DISPATCHES.load(Ordering::Relaxed);
+                    // Ordinary 1-token decode only. Verify already returned. Prefill is a different arm.
+                    // Off: no width, no context bins, no host-wall charge, no Metal capture.
+                    let mut hist_cap = if batch_hist.on() {
+                        let contexts: Vec<usize> = spans.iter().map(|s| s.p0).collect();
+                        let capture = batch_hist.begin_decode(&contexts);
+                        if contexts.is_empty() {
+                            None
+                        } else if capture {
+                            let t0 = Instant::now();
+                            let armed = match crate::metal::prof_arm(&eng.gpu.dev, decode_hist::METAL_PHASE_ENCODERS) {
+                                Ok(()) => true,
+                                Err(err) => {
+                                    batch_hist.note_unavailable(&err);
+                                    false
+                                }
+                            };
+                            Some(DecodeHistCapture {
+                                hist: &mut batch_hist,
+                                armed,
+                                arm_ns: t0.elapsed().as_nanos(),
+                                done: false,
+                            })
+                        } else {
+                            Some(DecodeHistCapture {
+                                hist: &mut batch_hist,
+                                armed: false,
+                                arm_ns: 0,
+                                done: false,
+                            })
+                        }
+                    } else {
+                        None
+                    };
                     let began = Instant::now();
                     let cb = eng.gpu.cmd();
                     eng.encode_decode_chunked(&cb, &spans, &omegas, cb_chunk);
@@ -3585,7 +3674,11 @@ fn scheduler(
                             }
                         };
                         eng.discard_decode_chunks();
-                        live.step(StepPhase::Decode, began.elapsed(), true);
+                        let elapsed = began.elapsed();
+                        live.step(StepPhase::Decode, elapsed, true);
+                        if let Some(cap) = hist_cap.as_mut() {
+                            cap.end(elapsed);
+                        }
                         fail_step(eng, &mut cache, &mut lanes, live_dec.iter().copied(), msg, metrics, &mut tick_seq);
                         let _ = planner.complete_step();
                         for i in live_dec {
@@ -3621,6 +3714,9 @@ fn scheduler(
                     let elapsed = began.elapsed();
                     step::charge(&mut planner, elapsed);
                     live.step(StepPhase::Decode, elapsed, false);
+                    if let Some(cap) = hist_cap.as_mut() {
+                        cap.end(elapsed);
+                    }
                     health.record_share(&planner);
                     let p_sample = prof.now();
                     for (k, &i) in live_dec.iter().enumerate() {
