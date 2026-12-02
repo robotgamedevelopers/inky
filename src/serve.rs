@@ -8483,6 +8483,11 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
     if let Err(message) = check_generation_controls(req, Route::Chat) {
         return bad(message);
     }
+    // Compiled once, here, so a request past the grammar's bounds is refused rather than left unchecked.
+    let tool_catalog = crate::json_grammar::ToolCatalog::from_request(req);
+    if let Some(message) = tool_catalog.as_deref().and_then(crate::json_grammar::ToolCatalog::over_limit) {
+        return bad(message);
+    }
     let mut budgets = [None, None];
     for (i, name) in ["max_tokens", "max_completion_tokens"].iter().enumerate() {
         if let Some(value) = req.get(*name) {
@@ -8659,7 +8664,7 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         tx,
         permit,
     )
-    .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
+    .with_tool_catalog(tool_catalog)
     .with_think_cap(&cx.think_cap)
     .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, request_has_tools(req));
     if enqueue(cx, job).is_err() {
@@ -9011,6 +9016,11 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
     if let Err(message) = check_generation_controls(req, Route::Messages) {
         return bad(message);
     }
+    // Compiled once, here, so a request past the grammar's bounds is refused rather than left unchecked.
+    let tool_catalog = crate::json_grammar::ToolCatalog::from_request(req);
+    if let Some(message) = tool_catalog.as_deref().and_then(crate::json_grammar::ToolCatalog::over_limit) {
+        return bad(message);
+    }
     let max = match req.get("max_tokens") {
         None | Some(Value::Null) => {
             return bad("max_tokens is required".into());
@@ -9178,7 +9188,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         tx,
         permit,
     )
-    .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
+    .with_tool_catalog(tool_catalog)
     .with_think_cap(&cx.think_cap)
     .with_no_thinking(no_thinking)
     .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, request_has_tools(req));
@@ -14066,6 +14076,32 @@ mod tests {
                 assert_eq!(emitted, vec![sp.msg_model, sp.c_text, a, a], "thinking off must go straight to the answer: {}", req["thinking"]);
                 assert_eq!(used, 0, "{}", req["thinking"]);
             }
+        }
+    }
+
+    #[test]
+    fn tools_past_the_grammar_bounds_are_refused_with_a_400_on_both_apis() {
+        let (cx, jrx) = admission_test_ctx(4);
+        let cx = Arc::new(cx);
+        let wide: serde_json::Map<String, Value> = (0..65).map(|i| (format!("p{i}"), json!({"type": "integer"}))).collect();
+        let params = json!({"type": "object", "properties": wide});
+        for is_msg in [false, true] {
+            let tool = if is_msg {
+                json!({"name": "wide", "input_schema": params})
+            } else {
+                json!({"type": "function", "function": {"name": "wide", "parameters": params}})
+            };
+            let req = json!({"max_tokens": 8, "tools": [tool], "messages": [{"role": "user", "content": "hi"}]});
+            let mut out = Vec::new();
+            if is_msg {
+                messages(&cx, &req, &mut out).unwrap();
+            } else {
+                chat(&cx, &req, &mut out).unwrap();
+            }
+            let resp = String::from_utf8(out).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 400"), "is_msg={is_msg}: {resp}");
+            assert!(resp.contains("more than 64 properties"), "the 400 names the bound: {resp}");
+            assert!(jrx.try_recv().is_err(), "nothing reaches the scheduler");
         }
     }
 
