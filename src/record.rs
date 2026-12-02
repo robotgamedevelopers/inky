@@ -106,6 +106,10 @@ pub struct ResponseMetrics {
     pub cancel_phase: Option<String>,
     /// Prompt token positions ready (`n_past`) when the turn finished or was cancelled.
     pub prefilled_tokens: Option<usize>,
+    /// Validated `X-Client-Request-Id` (`1..=128` printable ASCII bytes), omitted when absent or invalid.
+    pub client_request_id: Option<String>,
+    /// Whether HTTP response status + headers were written and flushed to the client socket (`Ok(())`).
+    pub headers_sent: Option<bool>,
 }
 
 impl ResponseMetrics {
@@ -159,6 +163,12 @@ impl ResponseMetrics {
         }
         if let Some(prefilled_tokens) = self.prefilled_tokens {
             response["prefilled_tokens"] = json!(prefilled_tokens);
+        }
+        if let Some(client_request_id) = &self.client_request_id {
+            response["client_request_id"] = json!(client_request_id);
+        }
+        if let Some(headers_sent) = self.headers_sent {
+            response["headers_sent"] = json!(headers_sent);
         }
         response
     }
@@ -234,6 +244,14 @@ impl ResponseMetrics {
             .map(|x| x.as_str().map(str::to_owned).ok_or("invalid response.cancel_phase"))
             .transpose()?;
         let prefilled_tokens = parse_opt_usize("prefilled_tokens")?;
+        let client_request_id = obj
+            .get("client_request_id")
+            .map(|x| x.as_str().map(str::to_owned).ok_or("invalid response.client_request_id"))
+            .transpose()?;
+        let headers_sent = obj
+            .get("headers_sent")
+            .map(|x| x.as_bool().ok_or("invalid response.headers_sent"))
+            .transpose()?;
         Ok(Self {
             generation_finish_reason,
             delivery_status,
@@ -247,6 +265,8 @@ impl ResponseMetrics {
             think_budget_at,
             cancel_phase,
             prefilled_tokens,
+            client_request_id,
+            headers_sent,
             prompt_tokens,
             completion_tokens,
             ttft_ms,
@@ -356,6 +376,19 @@ pub fn yyyymmdd_utc(recorded_at_ms: u64) -> String {
 pub fn owner_card_id(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_CARD_ID_LEN || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Validates `X-Client-Request-Id` after trimming outer ASCII spaces: requires `1..=128` printable
+/// ASCII bytes (`0x20..=0x7E`), rejecting empty/whitespace-only, control bytes, and non-ASCII UTF-8.
+pub fn sanitize_client_request_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim_matches(' ');
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CARD_ID_LEN
+        || !trimmed.bytes().all(|b| (0x20..=0x7E).contains(&b))
+    {
         return None;
     }
     Some(trimmed.to_owned())
@@ -1858,5 +1891,39 @@ mod tests {
             assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_client_request_id_accepts_printable_ascii_and_rejects_invalid_inputs() {
+        assert_eq!(sanitize_client_request_id(None), None);
+        assert_eq!(sanitize_client_request_id(Some("")), None);
+        assert_eq!(sanitize_client_request_id(Some("   ")), None);
+        assert_eq!(
+            sanitize_client_request_id(Some("  0123456789abcdef0123456789abcdef  ")),
+            Some("0123456789abcdef0123456789abcdef".into())
+        );
+        assert_eq!(sanitize_client_request_id(Some("req 123")), Some("req 123".into()));
+        let max_128 = "a".repeat(128);
+        assert_eq!(sanitize_client_request_id(Some(&max_128)), Some(max_128.clone()));
+        assert_eq!(sanitize_client_request_id(Some(&"a".repeat(129))), None);
+        for bad in ["abc\n", "abc\r", "abc\t", "\t", "abc\0", "abc\x07", "abc\x7f", "café", "\u{00A0}abc"] {
+            assert_eq!(sanitize_client_request_id(Some(bad)), None, "must reject {bad:?}");
+        }
+
+        let m = ResponseMetrics {
+            prompt_tokens: 10,
+            completion_tokens: 4,
+            ttft_ms: 2,
+            total_ms: 8,
+            finish_reason: "stop".into(),
+            status_code: 200,
+            client_request_id: Some(max_128.clone()),
+            headers_sent: Some(true),
+            ..ResponseMetrics::default()
+        };
+        let v = m.to_json();
+        assert_eq!(v["client_request_id"].as_str(), Some(max_128.as_str()));
+        assert_eq!(v["headers_sent"].as_bool(), Some(true));
+        assert_eq!(ResponseMetrics::from_json(&v).unwrap(), m);
     }
 }

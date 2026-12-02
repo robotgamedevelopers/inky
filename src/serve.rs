@@ -3856,6 +3856,7 @@ struct Head {
     /// The full `X-Inky-Card-Id` for approximate-reuse ownership: None when absent, invalid or over 128 bytes
     /// (never truncated, so two ids that differ after byte 128 never share saved work).
     owner_card_id: Option<String>,
+    client_request_id: Option<String>,
     cache_namespace: Option<String>,
     chunked: bool,
     host: Option<String>,
@@ -4177,8 +4178,8 @@ fn read_head(r: &mut impl BufRead) -> std::io::Result<Head> {
         if l == "\r\n" || l == "\n" {
             return Ok(h);
         }
-        if let Some((k, v)) = l.split_once(':') {
-            let v = v.trim();
+        if let Some((k, raw_v)) = l.split_once(':') {
+            let v = raw_v.trim();
             if k.eq_ignore_ascii_case("content-length") {
                 h.len = v.parse().unwrap_or(usize::MAX);
             }
@@ -4198,6 +4199,10 @@ fn read_head(r: &mut impl BufRead) -> std::io::Result<Head> {
             if k.eq_ignore_ascii_case("x-inky-card-id") {
                 h.card_id = crate::record::sanitize_card_id(Some(v));
                 h.owner_card_id = crate::record::owner_card_id(Some(v));
+            }
+            if k.eq_ignore_ascii_case("x-client-request-id") {
+                h.client_request_id =
+                    crate::record::sanitize_client_request_id(Some(raw_v.trim_end_matches(['\r', '\n'])));
             }
             if k.eq_ignore_ascii_case("x-inky-namespace") {
                 h.cache_namespace = Some(v.to_string());
@@ -5721,6 +5726,7 @@ struct TurnDelivery {
     sched: Option<crate::fairness::SchedSnapshot>,
     /// Shared with the scheduler. Set when a job exists, so a record written before Done can close the wait.
     sched_state: Option<Arc<JobOutputState>>,
+    headers_sent: bool,
     timed_out: bool,
     error_reason: Option<String>,
     reply_counter: ThinkBudget,
@@ -5765,23 +5771,29 @@ fn record_rejection(
     cx: &Ctx,
     endpoint: &str,
     card_id: Option<&str>,
+    client_request_id: Option<&str>,
     seq: u64,
     start: Instant,
     req: Value,
     prompt_tokens: usize,
     status_code: u16,
     finish_reason: &str,
-    error_reason: impl Into<String>,
+    error_reason: Option<String>,
     cancel_phase: Option<&str>,
-    delivery_ok: bool,
+    headers_sent: bool,
 ) {
     let Some(rec) = cx.recorder.as_ref() else { return };
     let (card_id, turn_index) = rec.allocate_turn(card_id);
     let total_ms = start.elapsed().as_millis() as u64;
-    let delivery = if status_code == 499 || !delivery_ok {
+    let delivery = if status_code == 499 || !headers_sent {
         crate::record::DeliveryStatus::Failed
     } else {
         crate::record::DeliveryStatus::Written
+    };
+    let clean_error_reason = if status_code == 499 && finish_reason == "cancelled" {
+        None
+    } else {
+        error_reason
     };
     rec.record(crate::record::RecordEntry {
         schema_version: crate::record::SCHEMA_VERSION,
@@ -5805,13 +5817,15 @@ fn record_rejection(
             reuse: None,
             sched: None,
             request_id: Some(seq),
-            error_reason: Some(error_reason.into()),
+            error_reason: clean_error_reason,
             thinking_tokens: None,
             answer_tokens: None,
             think_budget_hit: None,
             think_budget_at: None,
             cancel_phase: cancel_phase.map(str::to_owned),
             prefilled_tokens: (status_code == 499).then_some(0),
+            client_request_id: crate::record::sanitize_client_request_id(client_request_id),
+            headers_sent: Some(headers_sent),
         },
     });
 }
@@ -5822,6 +5836,7 @@ fn record_delivery(
     seq: u64,
     req: &Value,
     card_id: Option<&str>,
+    client_request_id: Option<&str>,
     endpoint: &str,
     start: Instant,
     prompt_tokens: usize,
@@ -5840,6 +5855,7 @@ fn record_delivery(
         reuse: None,
         sched: None,
         sched_state: None,
+        headers_sent: false,
         timed_out: false,
         error_reason: None,
         reply_counter: ThinkBudget::new(0),
@@ -5848,12 +5864,15 @@ fn record_delivery(
     let result = respond_fn(&mut turn);
     if let Some((rec, (card_id, turn_index))) = recording {
         if let Err(ref e) = result {
-            turn.error_reason.get_or_insert_with(|| e.to_string());
             if turn.timed_out {
+                turn.error_reason.get_or_insert_with(|| e.to_string());
                 turn.status(499, "response_timeout");
             } else {
+                turn.error_reason = None;
                 turn.status(499, "cancelled");
             }
+        } else if turn.status_code == 499 && !turn.timed_out {
+            turn.error_reason = None;
         }
         let shared_state = turn.sched_state.take();
         let live_prog = shared_state
@@ -5956,6 +5975,8 @@ fn record_delivery(
                 think_budget_at: if gen_tracked && think_budget_hit { think_budget_at } else { None },
                 cancel_phase,
                 prefilled_tokens,
+                client_request_id: crate::record::sanitize_client_request_id(client_request_id),
+                headers_sent: Some(turn.headers_sent),
             },
         });
     }
@@ -6102,7 +6123,7 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
     tenant_ns: Option<&str>,
     s: &mut W,
 ) -> std::io::Result<()> {
-    chat_with_principal_seq(cx, req, card_id, owner_id, credential, tenant_ns, None, s)
+    chat_with_principal_seq(cx, req, card_id, owner_id, credential, tenant_ns, None, None, s)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6113,14 +6134,15 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
     owner_id: Option<&str>,
     credential: Option<&str>,
     tenant_ns: Option<&str>,
+    client_request_id: Option<&str>,
     req_seq: Option<u64>,
     s: &mut W,
 ) -> std::io::Result<()> {
     let req_start = Instant::now();
     let seq = req_seq.unwrap_or_else(|| next_request_seq(cx));
     let mut bad = |m: String| {
-        let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": m}}).to_string());
-        record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), 0, 400, "invalid_request", m, None, res.is_ok());
+        let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &m}}).to_string());
+        record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), 0, 400, "invalid_request", Some(m), None, res.is_ok());
         res
     };
     if !req.is_object() {
@@ -6198,11 +6220,11 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         Ok(permits) => permits,
         Err(AdmitError::Overloaded(e)) => {
             let res = openai_overloaded(s, seq, cx.admission.retry_after_secs(), e);
-            record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), 0, 429, "overloaded", e, None, res.is_ok());
+            record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), 0, 429, "overloaded", Some(e.into()), None, res.is_ok());
             return res;
         }
         Err(AdmitError::ClientGone) => {
-            record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), 0, 499, "cancelled", "client disconnected in admission queue", Some("queue"), false);
+            record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), 0, 499, "cancelled", None, Some("queue"), false);
             return Ok(());
         }
     };
@@ -6229,7 +6251,7 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
             };
             drop(permit);
             let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &message}}).to_string());
-            record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), prompt_tokens, 400, finish_reason, message, None, res.is_ok());
+            record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), prompt_tokens, 400, finish_reason, Some(message), None, res.is_ok());
             return res;
         }
     };
@@ -6239,7 +6261,7 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         Err(message) => {
             drop(permit);
             let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &message}}).to_string());
-            record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), prompt_len, 400, "context_overflow", message, None, res.is_ok());
+            record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), prompt_len, 400, "context_overflow", Some(message), None, res.is_ok());
             return res;
         }
     };
@@ -6273,10 +6295,10 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
         let res = respond(s, seq, 503, &json!({"inky_request_id": seq, "error": {"message": msg}}).to_string());
-        record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), prompt_len, 503, "unavailable", msg, None, res.is_ok());
+        record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), prompt_len, 503, "unavailable", Some(msg.into()), None, res.is_ok());
         return res;
     }
-    record_delivery(cx, seq, req, card_id, "/v1/chat/completions", req_start, prompt_len, |turn| {
+    record_delivery(cx, seq, req, card_id, client_request_id, "/v1/chat/completions", req_start, prompt_len, |turn| {
         let res = chat_stream_or_reply(cx, stream, &model, seq, include_usage, rx, s, turn);
         if res.is_err() && s.response_timed_out() {
             turn.timed_out = true;
@@ -6314,6 +6336,8 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
             "HTTP/1.1 200 OK\r\nX-Inky-Request-Id: {seq}\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
         );
         s.write_all(hdr.as_bytes())?;
+        s.flush()?;
+        turn.headers_sent = true;
         let mut first = chunk(json!({"role": "assistant", "content": ""}), Value::Null);
         first["inky_request_id"] = json!(seq);
         send_sse(s, &first, false)?;
@@ -6505,7 +6529,9 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                 if !calls.is_empty() {
                     msg["tool_calls"] = json!(calls);
                 }
-                return respond_with_timing(s, seq, 200, &json!({"id": id, "inky_request_id": seq, "object": "chat.completion", "model": model, "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage}).to_string(), &timing);
+                respond_with_timing(s, seq, 200, &json!({"id": id, "inky_request_id": seq, "object": "chat.completion", "model": model, "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage}).to_string(), &timing)?;
+                turn.headers_sent = true;
+                return Ok(());
             }
             Ev::Err(ref message) | Ev::Failed(ref message) => {
                 let (code, kind) =
@@ -6518,7 +6544,9 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                     s.write_all(frame.as_bytes())?;
                     return s.flush();
                 }
-                return respond(s, seq, code, &error.to_string());
+                respond(s, seq, code, &error.to_string())?;
+                turn.headers_sent = true;
+                return Ok(());
             }
         }
     }
@@ -6564,7 +6592,7 @@ fn messages_with_principal<W: ClientWrite + ?Sized>(
     tenant_ns: Option<&str>,
     s: &mut W,
 ) -> std::io::Result<()> {
-    messages_with_principal_seq(cx, req, card_id, owner_id, credential, tenant_ns, None, s)
+    messages_with_principal_seq(cx, req, card_id, owner_id, credential, tenant_ns, None, None, s)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6575,6 +6603,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
     owner_id: Option<&str>,
     credential: Option<&str>,
     tenant_ns: Option<&str>,
+    client_request_id: Option<&str>,
     req_seq: Option<u64>,
     s: &mut W,
 ) -> std::io::Result<()> {
@@ -6582,7 +6611,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
     let seq = req_seq.unwrap_or_else(|| next_request_seq(cx));
     let mut bad = |m: String| {
         let res = anthropic_error(s, seq, 400, "invalid_request_error", &m);
-        record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), 0, 400, "invalid_request", m, None, res.is_ok());
+        record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), 0, 400, "invalid_request", Some(m), None, res.is_ok());
         res
     };
     if !req.is_object() {
@@ -6648,11 +6677,11 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         Ok(permits) => permits,
         Err(AdmitError::Overloaded(e)) => {
             let res = anthropic_overloaded(s, seq, cx.admission.retry_after_secs(), e);
-            record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), 0, 429, "overloaded", e, None, res.is_ok());
+            record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), 0, 429, "overloaded", Some(e.into()), None, res.is_ok());
             return res;
         }
         Err(AdmitError::ClientGone) => {
-            record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), 0, 499, "cancelled", "client disconnected in admission queue", Some("queue"), false);
+            record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), 0, 499, "cancelled", None, Some("queue"), false);
             return Ok(());
         }
     };
@@ -6680,7 +6709,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
             };
             drop(permit);
             let res = anthropic_error(s, seq, 400, "invalid_request_error", &message);
-            record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), prompt_tokens, 400, finish_reason, message, None, res.is_ok());
+            record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), prompt_tokens, 400, finish_reason, Some(message), None, res.is_ok());
             return res;
         }
     };
@@ -6690,7 +6719,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         Err(e) => {
             drop(permit);
             let res = anthropic_error(s, seq, 400, "invalid_request_error", &e);
-            record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), prompt_len, 400, "context_overflow", e, None, res.is_ok());
+            record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), prompt_len, 400, "context_overflow", Some(e), None, res.is_ok());
             return res;
         }
     };
@@ -6724,10 +6753,10 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
         let res = anthropic_error(s, seq, 503, "api_error", msg);
-        record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), prompt_len, 503, "unavailable", msg, None, res.is_ok());
+        record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), prompt_len, 503, "unavailable", Some(msg.into()), None, res.is_ok());
         return res;
     }
-    record_delivery(cx, seq, req, card_id, "/v1/messages", req_start, prompt_len, |turn| {
+    record_delivery(cx, seq, req, card_id, client_request_id, "/v1/messages", req_start, prompt_len, |turn| {
         let res = messages_stream_or_reply(cx, stream, &model, seq, prompt_len, rx, s, turn);
         if res.is_err() && s.response_timed_out() {
             turn.timed_out = true;
@@ -6756,6 +6785,8 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
             "HTTP/1.1 200 OK\r\nX-Inky-Request-Id: {seq}\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
         );
         s.write_all(hdr.as_bytes())?;
+        s.flush()?;
+        turn.headers_sent = true;
         let start_ev = sse_text(
             "message_start",
             &json!({"type": "message_start", "inky_request_id": seq, "message": {"id": id, "type": "message", "role": "assistant",
@@ -6887,7 +6918,9 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 turn.status(500, "api_error");
                 turn.error_reason = Some("the request was dropped".into());
-                return anthropic_error(s, seq, 500, "api_error", "the request was dropped");
+                anthropic_error(s, seq, 500, "api_error", "the request was dropped")?;
+                turn.headers_sent = true;
+                return Ok(());
             }
         };
         match ev {
@@ -6917,7 +6950,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     calls.join(","),
                     timing.summary
                 );
-                return respond_with_timing(
+                respond_with_timing(
                     s,
                     seq,
                     200,
@@ -6926,17 +6959,23 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     "usage": anthropic_usage(prompt, reported_cached, ng)})
                     .to_string(),
                     &timing,
-                );
+                )?;
+                turn.headers_sent = true;
+                return Ok(());
             }
             Ev::Err(e) => {
                 turn.status(400, "invalid_request_error");
                 turn.error_reason = Some(e.clone());
-                return anthropic_error(s, seq, 400, "invalid_request_error", &e);
+                anthropic_error(s, seq, 400, "invalid_request_error", &e)?;
+                turn.headers_sent = true;
+                return Ok(());
             }
             Ev::Failed(message) => {
                 turn.status(500, "api_error");
                 turn.error_reason = Some(message.clone());
-                return anthropic_error(s, seq, 500, "api_error", &message);
+                anthropic_error(s, seq, 500, "api_error", &message)?;
+                turn.headers_sent = true;
+                return Ok(());
             }
         }
     }
@@ -7171,7 +7210,7 @@ fn handle_connection_with_guard<S: ConnIo>(
             } else {
                 json!({"_invalid_header": true})
             };
-            record_rejection(cx, ep, h.card_id.as_deref(), seq, req_wall_start, marker, 0, code, "invalid_request", &message, None, res.is_ok());
+            record_rejection(cx, ep, h.card_id.as_deref(), h.client_request_id.as_deref(), seq, req_wall_start, marker, 0, code, "invalid_request", Some(message.clone()), None, res.is_ok());
         }
         s.drain_on_error(clock);
         return;
@@ -7261,7 +7300,7 @@ fn handle_connection_with_guard<S: ConnIo>(
                 openai_overloaded(&mut s, seq, retry, message)
             };
             if let Some(ep) = gen_endpoint {
-                record_rejection(cx, ep, h.card_id.as_deref(), seq, req_wall_start, json!({"_body_budget_busy": true}), 0, 429, "overloaded", message, None, res.is_ok());
+                record_rejection(cx, ep, h.card_id.as_deref(), h.client_request_id.as_deref(), seq, req_wall_start, json!({"_body_budget_busy": true}), 0, 429, "overloaded", Some(message.into()), None, res.is_ok());
             }
             return;
         }
@@ -7276,7 +7315,7 @@ fn handle_connection_with_guard<S: ConnIo>(
             };
             let res = respond_header_or_body_error(&mut s, seq, &path, code, &message);
             if let (Some(ep), 400 | 413) = (gen_endpoint, code) {
-                record_rejection(cx, ep, h.card_id.as_deref(), seq, req_wall_start, marker, 0, code, "invalid_request", &message, None, res.is_ok());
+                record_rejection(cx, ep, h.card_id.as_deref(), h.client_request_id.as_deref(), seq, req_wall_start, marker, 0, code, "invalid_request", Some(message.clone()), None, res.is_ok());
             }
             if let Err(e) = res {
                 eprintln!("[serve] client: {e}");
@@ -7287,12 +7326,13 @@ fn handle_connection_with_guard<S: ConnIo>(
     };
     let card_id = h.card_id.as_deref();
     let owner_id = h.owner_card_id.as_deref();
+    let client_req_id = h.client_request_id.as_deref();
     let credential = h.auth.as_deref().or(h.api_key.as_deref());
     let tenant_ns = h.cache_namespace.as_deref();
     let mut writer = cfg.response_writer(&mut s);
     let result = match route {
-        Route::Chat => chat_with_principal_seq(cx, &decoded.value, card_id, owner_id, credential, tenant_ns, Some(seq), &mut writer),
-        Route::Messages => messages_with_principal_seq(cx, &decoded.value, card_id, owner_id, credential, tenant_ns, Some(seq), &mut writer),
+        Route::Chat => chat_with_principal_seq(cx, &decoded.value, card_id, owner_id, credential, tenant_ns, client_req_id, Some(seq), &mut writer),
+        Route::Messages => messages_with_principal_seq(cx, &decoded.value, card_id, owner_id, credential, tenant_ns, client_req_id, Some(seq), &mut writer),
         Route::CountTokens => count_tokens_seq(cx, &decoded.value, Some(seq), &mut writer),
         _ => unreachable!("bodyless routes were handled above"),
     };
@@ -12618,6 +12658,8 @@ mod tests {
         flush_advance: Duration,
         forbid_body_read: bool,
         disconnected: bool,
+        fail_write_at: Option<(usize, i32)>,
+        writes_done: usize,
         clock: Arc<FakeServeClock>,
         state: Arc<Mutex<ScriptedConnState>>,
     }
@@ -12642,6 +12684,8 @@ mod tests {
                     flush_advance: Duration::ZERO,
                     forbid_body_read: false,
                     disconnected: false,
+                    fail_write_at: None,
+                    writes_done: 0,
                     clock,
                     state: state.clone(),
                 },
@@ -12688,6 +12732,13 @@ mod tests {
 
     impl Write for ScriptedConnIo {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let idx = self.writes_done;
+            self.writes_done += 1;
+            if let Some((fail_at, errno)) = self.fail_write_at {
+                if idx >= fail_at {
+                    return Err(std::io::Error::from_raw_os_error(errno));
+                }
+            }
             let cur_to = self.state.lock().unwrap().write_timeouts.last().copied().flatten();
             if let Some(limit) = cur_to {
                 if self.write_advance > limit {
@@ -17780,6 +17831,8 @@ mod tests {
         assert_eq!(entries[1].response.completion_tokens, 6);
         assert_eq!(entries[1].response.thinking_tokens, Some(1));
         assert_eq!(entries[1].response.answer_tokens, Some(1));
+        assert_eq!(entries[0].response.error_reason, None);
+        assert_eq!(entries[1].response.error_reason, None);
 
         assert_eq!(entries[2].response.status_code, 499);
         assert_eq!(entries[2].response.finish_reason, "response_timeout");
@@ -17835,5 +17888,251 @@ mod tests {
         let raw = String::from_utf8(resp).unwrap();
         let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    }
+
+    #[test]
+    fn client_request_id_headers_sent_and_clean_499_error_reason_controls() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-client-reqid-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let clock = FakeServeClock::auto_advancing();
+        let (mut cx, jrx) = admission_test_ctx_with_clock(2, 2, Duration::from_millis(50), 2, clock.clone());
+        let jrx = Mutex::new(jrx);
+        cx.key = Some("secret".into());
+        cx.recorder = Some(rec.clone());
+        let cfg = test_conn_config(clock.clone());
+
+        let send_conn = |path: &str, extra_hdrs: &str, body: &[u8], fail_write_at: Option<(usize, i32)>, disconnected: bool, custom_cfg: Option<&ConnConfig>| {
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nAuthorization: Bearer secret\r\nx-api-key: secret\r\nX-Inky-Card-Id: card-gate7\r\n{extra_hdrs}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let (mut io, _st) = ScriptedConnIo::new(head, body.to_vec(), clock.clone());
+            io.fail_write_at = fail_write_at;
+            io.disconnected = disconnected;
+            serve_one_connection(&cx, io, custom_cfg.unwrap_or(&cfg));
+        };
+
+        // === Control 1: 400 rejections carry valid X-Client-Request-Id, headers_sent reflects write success, invalid IDs omitted ===
+        send_conn(
+            "/v1/chat/completions",
+            "X-Client-Request-Id: 0123456789abcdef0123456789abcdef\r\n",
+            br#"{"max_tokens":0,"messages":[{"role":"user","content":"hi"}]}"#,
+            None,
+            false,
+            None,
+        );
+        send_conn(
+            "/v1/chat/completions",
+            "x-client-request-id: early-json-nonce\r\n",
+            b"{bad json",
+            None,
+            false,
+            None,
+        );
+        send_conn(
+            "/v1/chat/completions",
+            "X-Client-Request-Id: failed-400-write\r\n",
+            br#"{"max_tokens":0,"messages":[{"role":"user","content":"hi"}]}"#,
+            Some((0, 22)),
+            false,
+            None,
+        );
+        for invalid_hdr in [
+            "X-Client-Request-Id:    \r\n".to_string(),
+            format!("X-Client-Request-Id: {}\r\n", "x".repeat(129)),
+            "X-Client-Request-Id: bad\x07id\r\n".to_string(),
+            "X-Client-Request-Id: café\r\n".to_string(),
+        ] {
+            send_conn(
+                "/v1/chat/completions",
+                &invalid_hdr,
+                br#"{"max_tokens":0,"messages":[{"role":"user","content":"hi"}]}"#,
+                None,
+                false,
+                None,
+            );
+        }
+
+        // === Control 2: Accepted request closed before headers -> 499, headers_sent == Some(false), error_reason == None ===
+        // (2a) Non-streaming closed mid-turn before Ev::Done writes any HTTP headers.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let job = jrx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                let _ = job.out.send(Ev::Alive);
+            });
+            send_conn(
+                "/v1/chat/completions",
+                "X-Client-Request-Id: ctrl2-nonstream\r\n",
+                br#"{"max_tokens":4,"stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+                None,
+                true,
+                None,
+            );
+        });
+        // (2b) Streaming request whose initial HTTP header write itself fails with EINVAL (os error 22).
+        send_conn(
+            "/v1/chat/completions",
+            "X-Client-Request-Id: ctrl2-hdr-err22\r\n",
+            br#"{"max_tokens":4,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            Some((0, 22)),
+            false,
+            None,
+        );
+        drop(jrx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap());
+
+        // === Control 3: Streaming request closed after first output -> 499, headers_sent == Some(true), error_reason == None ===
+        let sp = cx.sp;
+        let tok_ok = cx.tk.encode("ok", false)[0];
+        // (3a) /v1/chat/completions SSE: write 0 (headers) and write 1 (first SSE chunk) succeed; write 2 fails with os error 22.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let job = jrx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                let _ = job.out.send(Ev::Tok(sp.msg_model));
+                let _ = job.out.send(Ev::Tok(sp.c_text));
+                let _ = job.out.send(Ev::Tok(tok_ok));
+            });
+            send_conn(
+                "/v1/chat/completions",
+                "X-Client-Request-Id: ctrl3-chat-err22\r\n",
+                br#"{"max_tokens":4,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+                Some((2, 22)),
+                false,
+                None,
+            );
+        });
+        // (3b) /v1/messages SSE: write 0 (headers) and write 1 (message_start) succeed; write 2 fails with BrokenPipe (os error 32).
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let job = jrx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                let _ = job.out.send(Ev::Tok(sp.msg_model));
+                let _ = job.out.send(Ev::Tok(sp.c_text));
+                let _ = job.out.send(Ev::Tok(tok_ok));
+            });
+            send_conn(
+                "/v1/messages",
+                "X-Client-Request-Id: ctrl3-msg-err32\r\n",
+                br#"{"max_tokens":4,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+                Some((2, 32)),
+                false,
+                None,
+            );
+        });
+
+        // === Control 4: 200 completed & response_timeout 499 ===
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let job = jrx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                job.out.send(Ev::Tok(sp.msg_model)).unwrap();
+                job.out.send(Ev::Tok(sp.c_text)).unwrap();
+                job.out.send(Ev::Tok(tok_ok)).unwrap();
+                job.out.send(Ev::Tok(sp.end)).unwrap();
+                job.out
+                    .send(Ev::Done { prompt: job.toks.len(), cached: 0, gen: 4, reason: "stop", timing: Default::default() })
+                    .unwrap();
+            });
+            send_conn(
+                "/v1/chat/completions",
+                "X-Client-Request-Id: ctrl4-ok-200\r\n",
+                br#"{"max_tokens":4,"stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+                None,
+                false,
+                None,
+            );
+        });
+
+        let mut timeout_cfg = test_conn_config(clock.clone());
+        timeout_cfg.stream_total_timeout = Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            let sched_clock = clock.clone();
+            let jrx_ref = &jrx;
+            scope.spawn(move || {
+                let job = jrx_ref.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                sched_clock.advance(Duration::from_secs(11));
+                let _ = job.out.send(Ev::Alive);
+            });
+            send_conn(
+                "/v1/chat/completions",
+                "X-Client-Request-Id: ctrl4-timeout\r\n",
+                br#"{"max_tokens":4,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+                None,
+                false,
+                Some(&timeout_cfg),
+            );
+        });
+
+        drop(cx);
+        drop(rec);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        assert_eq!(files.len(), 1);
+        let raw_text = std::fs::read_to_string(&files[0]).unwrap();
+        let entries = crate::record::parse_jsonl(&raw_text).unwrap();
+        assert_eq!(entries.len(), 13);
+
+        // Control 1 assertions (turns 0..=6):
+        assert_eq!(entries[0].response.status_code, 400);
+        assert_eq!(entries[0].response.client_request_id.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+        assert_eq!(entries[0].response.headers_sent, Some(true));
+        assert!(entries[0].response.error_reason.is_some());
+
+        assert_eq!(entries[1].response.status_code, 400);
+        assert_eq!(entries[1].response.client_request_id.as_deref(), Some("early-json-nonce"));
+        assert_eq!(entries[1].response.headers_sent, Some(true));
+        assert!(entries[1].response.error_reason.is_some());
+
+        assert_eq!(entries[2].response.status_code, 400);
+        assert_eq!(entries[2].response.client_request_id.as_deref(), Some("failed-400-write"));
+        assert_eq!(entries[2].response.headers_sent, Some(false));
+        assert!(entries[2].response.error_reason.is_some());
+
+        for idx in 3..=6 {
+            assert_eq!(entries[idx].response.status_code, 400);
+            assert_eq!(entries[idx].response.client_request_id, None, "turn {idx} must omit invalid client_request_id");
+            assert!(entries[idx].response.to_json().get("client_request_id").is_none());
+            assert_eq!(entries[idx].response.headers_sent, Some(true));
+        }
+
+        // Control 2 assertions (turns 7..=8):
+        assert_eq!(entries[7].response.status_code, 499);
+        assert_eq!(entries[7].response.finish_reason, "cancelled");
+        assert_eq!(entries[7].response.client_request_id.as_deref(), Some("ctrl2-nonstream"));
+        assert_eq!(entries[7].response.headers_sent, Some(false));
+        assert_eq!(entries[7].response.error_reason, None);
+        assert!(entries[7].response.to_json().get("error_reason").is_none());
+
+        assert_eq!(entries[8].response.status_code, 499);
+        assert_eq!(entries[8].response.finish_reason, "cancelled");
+        assert_eq!(entries[8].response.client_request_id.as_deref(), Some("ctrl2-hdr-err22"));
+        assert_eq!(entries[8].response.headers_sent, Some(false));
+        assert_eq!(entries[8].response.error_reason, None);
+
+        // Control 3 assertions (turns 9..=10):
+        assert_eq!(entries[9].response.status_code, 499);
+        assert_eq!(entries[9].response.finish_reason, "cancelled");
+        assert_eq!(entries[9].response.client_request_id.as_deref(), Some("ctrl3-chat-err22"));
+        assert_eq!(entries[9].response.headers_sent, Some(true));
+        assert_eq!(entries[9].response.error_reason, None);
+
+        assert_eq!(entries[10].response.status_code, 499);
+        assert_eq!(entries[10].response.finish_reason, "cancelled");
+        assert_eq!(entries[10].response.client_request_id.as_deref(), Some("ctrl3-msg-err32"));
+        assert_eq!(entries[10].response.headers_sent, Some(true));
+        assert_eq!(entries[10].response.error_reason, None);
+
+        // Control 4 assertions (turns 11..=12):
+        assert_eq!(entries[11].response.status_code, 200);
+        assert_eq!(entries[11].response.client_request_id.as_deref(), Some("ctrl4-ok-200"));
+        assert_eq!(entries[11].response.headers_sent, Some(true));
+        assert_eq!(entries[11].response.error_reason, None);
+
+        assert_eq!(entries[12].response.status_code, 499);
+        assert_eq!(entries[12].response.finish_reason, "response_timeout");
+        assert_eq!(entries[12].response.client_request_id.as_deref(), Some("ctrl4-timeout"));
+        assert!(entries[12].response.headers_sent.is_some());
+        assert!(entries[12].response.error_reason.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
