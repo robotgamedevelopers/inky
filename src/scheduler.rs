@@ -2363,6 +2363,11 @@ pub enum ServeStepPlan {
     Decode(Vec<usize>),
     /// Chunked prefill spans `(lane_idx, p0, len)` up to `step_token_budget`.
     Prefill(Vec<(usize, usize, usize)>),
+    /// Mixed step: leading 1-token decode lanes `0..decode.len()` riding alongside chunked prefill spans.
+    Mixed {
+        decode: Vec<usize>,
+        prefill: Vec<(usize, usize, usize)>,
+    },
 }
 
 /// Largest wall time, in microseconds, that one step may charge to the prefill share.
@@ -2441,6 +2446,8 @@ pub struct ServeStepPlanner {
     pending: Option<StepClass>,
     /// The pending step was chosen by the ceiling `W` against the share.
     pending_forced: bool,
+    /// Default mixed-step eligibility (`INK_MIXED_STEPS=1`); per-step callers may also override via `plan_step`.
+    mixed_steps: bool,
     stats: ShareStats,
 }
 
@@ -2456,8 +2463,19 @@ impl ServeStepPlanner {
             credit: 0,
             pending: None,
             pending_forced: false,
+            mixed_steps: false,
             stats: ShareStats::default(),
         }
+    }
+
+    /// Enable or disable mixed prefill + decode step planning (`INK_MIXED_STEPS`).
+    pub fn with_mixed_steps(mut self, enabled: bool) -> Self {
+        self.mixed_steps = enabled;
+        self
+    }
+
+    pub fn mixed_steps(&self) -> bool {
+        self.mixed_steps
     }
 
     /// Give prefill `percent` of GPU wall time while decoders are also runnable. `0` keeps
@@ -2621,6 +2639,20 @@ impl ServeStepPlanner {
         block_align: usize,
         contended_prefill_limit: usize,
     ) -> (Option<ServeStepPlan>, usize) {
+        self.plan_step(inputs, step_token_budget, block_align, contended_prefill_limit, self.mixed_steps)
+    }
+
+    /// Plan one step with explicit per-step `allow_mixed` eligibility (false when `INK_MIXED_STEPS=0`,
+    /// DSpark is active, or a runnable lane uses LoopCD).
+    pub(crate) fn plan_step(
+        &mut self,
+        inputs: &[ServeLaneInput],
+        step_token_budget: usize,
+        block_align: usize,
+        contended_prefill_limit: usize,
+        allow_mixed: bool,
+    ) -> (Option<ServeStepPlan>, usize) {
+        let _ = allow_mixed;
         debug_assert!(self.in_step.is_empty(), "previous step must complete before planning next");
         let need_dec: Vec<usize> = inputs
             .iter()

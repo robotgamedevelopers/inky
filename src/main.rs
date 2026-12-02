@@ -395,6 +395,13 @@ fn ink_gpu_step_timeout_secs(value: Result<String, std::env::VarError>) -> Resul
         .unwrap_or(std::time::Duration::from_secs(serve::DEFAULT_GPU_STEP_TIMEOUT_SECS)))
 }
 
+/// `INK_MIXED_STEPS`: internal experiment switch (AGENTS.md rule 2). 1: piggyback runnable 1-token
+/// decode rows onto contended prefill steps; unset or 0, off.
+fn ink_mixed_steps(value: Result<String, std::env::VarError>) -> Result<bool, String> {
+    let _ = value;
+    Ok(false)
+}
+
 /// Apply the internal experiment switches to parsed serve options, reading each variable through `read`.
 fn apply_ink_switches(
     o: &mut serve::ServeOpts,
@@ -408,6 +415,7 @@ fn apply_ink_switches(
     o.request_fairness = ink_request_fairness(read("INK_REQUEST_FAIRNESS"))?;
     o.queue_wait = ink_queue_wait_secs(read("INK_QUEUE_WAIT_SECS"))?;
     o.gpu_step_timeout = ink_gpu_step_timeout_secs(read("INK_GPU_STEP_TIMEOUT_SECS"))?;
+    o.mixed_steps = ink_mixed_steps(read("INK_MIXED_STEPS"))?;
     Ok(())
 }
 
@@ -696,6 +704,7 @@ fn parse_serve(
         response_timeout: serve::DEFAULT_RESPONSE_TIMEOUT,
         queue_wait: serve::DEFAULT_QUEUE_WAIT_TIMEOUT,
         gpu_step_timeout: serve::DEFAULT_GPU_STEP_TIMEOUT,
+        mixed_steps: false,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
@@ -1584,6 +1593,46 @@ mod cli_tests {
         }
         assert!(!USAGE.contains("INK_QUEUE_WAIT_SECS"));
         assert!(!SERVE_USAGE.contains("INK_QUEUE_WAIT_SECS"));
+    }
+
+
+    #[test]
+    fn ink_mixed_steps_internal_switch_and_no_cli_flags() {
+        let mut o = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o, |_| unset()).unwrap();
+        assert!(!o.mixed_steps, "INK_MIXED_STEPS defaults to false");
+
+        let mut o0 = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o0, |name| if name == "INK_MIXED_STEPS" { set("0") } else { unset() }).unwrap();
+        assert!(!o0.mixed_steps);
+
+        let mut o1 = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o1, |name| if name == "INK_MIXED_STEPS" { set("1") } else { unset() }).unwrap();
+        assert!(o1.mixed_steps, "INK_MIXED_STEPS=1 enables mixed steps");
+
+        for bad in ["", "2", "-1", "true", "false", "yes", "on"] {
+            let mut ob = serve_args(&[]).unwrap();
+            let err = apply_ink_switches(&mut ob, |name| if name == "INK_MIXED_STEPS" { set(bad) } else { unset() });
+            assert_eq!(err.err().as_deref(), Some("INK_MIXED_STEPS must be 0 or 1"), "{bad:?}");
+        }
+
+        let mut ou = serve_args(&[]).unwrap();
+        let err = apply_ink_switches(&mut ou, |name| if name == "INK_MIXED_STEPS" { non_unicode() } else { unset() });
+        assert_eq!(err.err().as_deref(), Some("INK_MIXED_STEPS must be valid UTF-8"));
+
+        for bad_cli in [
+            &["--mixed-steps"][..],
+            &["--mixed-steps", "1"],
+            &["--mix-budget"],
+            &["--mix-budget", "64"],
+        ] {
+            let err = serve_args(bad_cli).err().expect("CLI flags for mixed steps are forbidden");
+            assert!(err.starts_with("unknown serve option --mix"), "got: {err}");
+        }
+        for forbidden in ["INK_MIXED_STEPS", "--mixed-steps", "--mix-budget"] {
+            assert!(!USAGE.contains(forbidden), "{forbidden} must not appear in --help");
+            assert!(!SERVE_USAGE.contains(forbidden), "{forbidden} must not appear in serve --help");
+        }
     }
 
     #[test]
@@ -5174,6 +5223,7 @@ fn temp1(o: &Opts) {
                             reqs[i].toks.push(tok);
                         }
                     }
+                    ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
                 }
                 let _ = planner.complete_step();
             }
@@ -5440,6 +5490,7 @@ fn temp1(o: &Opts) {
                             breqs[i].toks.push(tok);
                         }
                     }
+                    ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
                 }
                 let _ = bplanner.complete_step();
             }

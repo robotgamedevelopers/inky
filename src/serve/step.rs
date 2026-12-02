@@ -5,7 +5,8 @@ pub(super) const SERVE_STEP_MAX_BYPASS: u32 = 16;
 /// Default `--prefill-share`: percent of charged step time (each step capped at 4 s) prefill gets while decoders also wait.
 pub(super) const SERVE_PREFILL_SHARE: u32 = 60;
 
-/// The live scheduler calls this after it has applied backpressure and cache deferrals.
+/// Convenience entry point for planner tests using `planner.mixed_steps()`.
+#[cfg(test)]
 #[inline]
 pub(super) fn plan(
     planner: &mut ServeStepPlanner,
@@ -14,15 +15,30 @@ pub(super) fn plan(
     align: usize,
     prefill_step_cap: Option<usize>,
 ) -> Option<ServeStepPlan> {
+    let allow_mixed = planner.mixed_steps();
+    plan_with_mixed(planner, inputs, budget, align, prefill_step_cap, allow_mixed)
+}
+
+/// Plan one serving step with explicit per-step `allow_mixed` eligibility (`false` when
+/// `INK_MIXED_STEPS=0`, DSpark is active, or a runnable lane uses LoopCD).
+#[inline]
+pub(super) fn plan_with_mixed(
+    planner: &mut ServeStepPlanner,
+    inputs: &[ServeLaneInput],
+    budget: usize,
+    align: usize,
+    prefill_step_cap: Option<usize>,
+    allow_mixed: bool,
+) -> Option<ServeStepPlan> {
     #[cfg(test)]
     let before = super::scheduler_trace::snapshot(planner, inputs.len());
     // Absent, or zero, is today's chunk: no extra limit on a contended prefill.
     let limit = prefill_step_cap.filter(|n| *n > 0).unwrap_or(usize::MAX);
-    let (decision, _effective_budget) = planner.plan_with_prefill_limit(inputs, budget, align, limit);
+    let (decision, _effective_budget) = planner.plan_step(inputs, budget, align, limit, allow_mixed);
     #[cfg(test)]
     if let Some(ages) = before {
         // Off, this is the incoming budget. On, it is the budget the cap actually used.
-        super::scheduler_trace::record(planner, inputs, _effective_budget, align, &ages, decision.as_ref());
+        super::scheduler_trace::record(planner, inputs, _effective_budget, align, allow_mixed, &ages, decision.as_ref());
     }
     decision
 }
@@ -82,7 +98,9 @@ mod tests {
 
     fn prefill_tokens(plan: &ServeStepPlan) -> usize {
         match plan {
-            ServeStepPlan::Prefill(spans) => spans.iter().map(|&(_, _, n)| n).sum(),
+            ServeStepPlan::Prefill(spans) | ServeStepPlan::Mixed { prefill: spans, .. } => {
+                spans.iter().map(|&(_, _, n)| n).sum()
+            }
             ServeStepPlan::Decode(_) => 0,
         }
     }
@@ -160,6 +178,7 @@ mod tests {
                     inputs[0].pf_end += 1;
                     DECODE_STEP_US
                 }
+                ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
             };
             charge(&mut planner, std::time::Duration::from_micros(micros));
             planner.complete_step();
@@ -197,6 +216,7 @@ mod tests {
                     waited_us += us;
                     assert!(steps <= SERVE_STEP_MAX_BYPASS, "decoder bypassed past W");
                 }
+                ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
             }
         }
     }
@@ -393,6 +413,7 @@ mod tests {
                             inputs[i].n_past += t;
                         }
                     }
+                    ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
                 }
                 planner.complete_step();
             }
@@ -420,5 +441,33 @@ mod tests {
             assert!(t >= 64 && t % 64 == 0 && t <= budget, "budget {budget}: next step is whole blocks, t={t}");
             assert_eq!((64 + t) % 64, 0);
         }
+    }
+
+    #[test]
+    fn mixed_step_cap_and_effective_budget_report_decode_plus_prefill() {
+        let prefill = ServeLaneInput { runnable: true, n_past: 0, pf_end: 16384, has_pending_decode: false };
+        let decode = ServeLaneInput { runnable: true, n_past: 128, pf_end: 128, has_pending_decode: true };
+        let mut planner = ServeStepPlanner::new(2, SERVE_STEP_MAX_BYPASS)
+            .with_prefill_share(SERVE_PREFILL_SHARE)
+            .with_mixed_steps(true);
+        planner.on_admit(0);
+        planner.on_admit(1);
+        let decision = plan_with_mixed(&mut planner, &[prefill, decode], CHUNK, 64, Some(CAP), true)
+            .expect("contended mixed step planned");
+        let ServeStepPlan::Mixed { decode: dec_ids, prefill: pf_spans } = decision else {
+            panic!("expected ServeStepPlan::Mixed, got {decision:?}");
+        };
+        assert_eq!(dec_ids, vec![1]);
+        assert_eq!(pf_spans, vec![(0, 0, CAP)]);
+        assert_eq!(planner.pending(), None);
+        charge(&mut planner, std::time::Duration::from_millis(50));
+        assert_eq!(planner.credit(), 0);
+        planner.complete_step();
+
+        // Explicit `allow_mixed = false` (e.g. LoopCD or DSpark active) must override `planner.mixed_steps() == true`!
+        let homog = plan_with_mixed(&mut planner, &[prefill, decode], CHUNK, 64, Some(CAP), false)
+            .expect("homogeneous fallback step planned");
+        assert_eq!(homog, ServeStepPlan::Prefill(vec![(0, 0, CAP)]));
+        planner.complete_step();
     }
 }
