@@ -16862,15 +16862,15 @@ mod tests {
         cx.recorder = Some(rec.clone());
         let cx = Arc::new(cx);
 
-        let sched_cx = cx.clone();
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&cx.tk);
+        let sp = cx.sp;
+        let eos = cx.tk.eos;
+        let tok_a = cx.tk.encode("a", false)[0];
+        let tok_b = cx.tk.encode("b", false)[0];
+        let sched_live = cx.live.clone();
         let scheduler = std::thread::spawn(move || {
-            let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&sched_cx.tk);
-            let sp = sched_cx.sp;
-            let tok_a = sched_cx.tk.encode("a", false)[0];
-            let tok_b = sched_cx.tk.encode("b", false)[0];
-
             // Turn 1: uncapped (thinking_budget = 0) -> 2 thinking body tokens + 3 answer body tokens.
-            let job1 = jrx.recv().unwrap();
+            let job1 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
             let pf1 = job1.toks.len();
             let tb1 = job1.thinking_budget;
             let mut active1 = Active {
@@ -16894,7 +16894,7 @@ mod tests {
             };
             let raw1 = [sp.msg_model, sp.c_think, tok_a, tok_a, sp.end, sp.msg_model, sp.c_text, tok_b, tok_b, tok_b, sp.end];
             for raw in raw1 {
-                active1.commit_sampled_token_live(raw, &sp, &vocab, sched_cx.tk.eos, &sched_cx.live);
+                active1.commit_sampled_token_live(raw, &sp, &vocab, eos, &sched_live);
                 let obs = active1.pending.unwrap();
                 active1.gen += 1;
                 active1.job.out.send(Ev::Tok(obs)).unwrap();
@@ -16905,9 +16905,10 @@ mod tests {
                 .out
                 .send(Ev::Done { prompt: pf1, cached: 0, gen: active1.gen, reason: "stop", timing: Default::default() })
                 .unwrap();
+            drop(active1);
 
             // Turn 2: capped at thinking_budget = 3 -> 4th thinking token forced to sp.end, then 2 answer tokens.
-            let job2 = jrx.recv().unwrap();
+            let job2 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
             let pf2 = job2.toks.len();
             let tb2 = job2.thinking_budget;
             let mut active2 = Active {
@@ -16931,7 +16932,7 @@ mod tests {
             };
             let raw2 = [sp.msg_model, sp.c_think, tok_a, tok_a, tok_a, tok_a, sp.msg_model, sp.c_text, tok_b, tok_b, sp.end];
             for raw in raw2 {
-                active2.commit_sampled_token_live(raw, &sp, &vocab, sched_cx.tk.eos, &sched_cx.live);
+                active2.commit_sampled_token_live(raw, &sp, &vocab, eos, &sched_live);
                 let obs = active2.pending.unwrap();
                 active2.gen += 1;
                 active2.job.out.send(Ev::Tok(obs)).unwrap();
@@ -16942,6 +16943,7 @@ mod tests {
                 .out
                 .send(Ev::Done { prompt: pf2, cached: 0, gen: active2.gen, reason: "stop", timing: Default::default() })
                 .unwrap();
+            drop(active2);
         });
 
         let mut out1 = Vec::new();
@@ -17060,7 +17062,7 @@ mod tests {
         let sched_tok = cx.tk.encode("ok", false)[0];
         let scheduler = std::thread::spawn(move || {
             for _ in 0..4 {
-                let job = jrx.recv().unwrap();
+                let Ok(job) = jrx.recv_timeout(Duration::from_secs(5)) else { break };
                 job.out.fair(|sched, now| {
                     sched.admit(0, now);
                     sched.mark_runnable(crate::fairness::Phase::Decode, job.toks.len(), job.toks.len(), now);
@@ -17170,15 +17172,15 @@ mod tests {
         let gone1_sched = gone1.clone();
         let gone2 = Arc::new(AtomicBool::new(false));
         let gone2_sched = gone2.clone();
-        let sched_cx = cx.clone();
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&cx.tk);
+        let sp = cx.sp;
+        let eos = cx.tk.eos;
+        let tok_a = cx.tk.encode("a", false)[0];
+        let tok_b = cx.tk.encode("b", false)[0];
+        let sched_live = cx.live.clone();
         let sched_clock = clock.clone();
         let scheduler = std::thread::spawn(move || {
-            let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&sched_cx.tk);
-            let sp = sched_cx.sp;
-            let tok_a = sched_cx.tk.encode("a", false)[0];
-            let tok_b = sched_cx.tk.encode("b", false)[0];
-
-            let job1 = jrx.recv().unwrap();
+            let job1 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
             let pf1 = job1.toks.len();
             assert!(pf1 >= 5);
             let q1 = Instant::now();
@@ -17217,9 +17219,10 @@ mod tests {
             active1.sync_live_progress();
             gone1_sched.store(true, Ordering::Release);
             let _ = active1.job.out.send(Ev::Alive);
+            drop(active1);
 
             // 2. Mid-decode client disconnect (`499`, `finish_reason: "cancelled"`, `cancel_phase: "decode"`).
-            let job2 = jrx.recv().unwrap();
+            let job2 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
             let pf2 = job2.toks.len();
             let q2 = Instant::now();
             let mut timing2 = Counters::new(q2).admit(q2 + Duration::from_millis(5), q2);
@@ -17245,7 +17248,7 @@ mod tests {
                 job: job2,
             };
             for raw in [sp.msg_model, sp.c_think, tok_a, sp.end, sp.c_text, tok_b] {
-                active2.commit_sampled_token_live(raw, &sp, &vocab, sched_cx.tk.eos, &sched_cx.live);
+                active2.commit_sampled_token_live(raw, &sp, &vocab, eos, &sched_live);
                 let obs = active2.pending.unwrap();
                 active2.gen += 1;
                 active2.job.out.send(Ev::Tok(obs)).unwrap();
@@ -17253,9 +17256,10 @@ mod tests {
             active2.sync_live_progress();
             gone2_sched.store(true, Ordering::Release);
             let _ = active2.job.out.send(Ev::Alive);
+            drop(active2);
 
             // 3. StreamDeadlineWriter `stream_total_timeout` expiry (`finish_reason: "response_timeout"`).
-            let job3 = jrx.recv().unwrap();
+            let job3 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
             let pf3 = job3.toks.len();
             let q3 = Instant::now();
             let mut timing3 = Counters::new(q3).admit(q3 + Duration::from_millis(2), q3);
