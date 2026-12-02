@@ -104,7 +104,13 @@ pub(super) fn anthropic_stop_reason(has_calls: bool, reason: &str) -> &'static s
 
 pub(super) fn tool_use_id(nonce: &str, seq: u64, i: usize) -> String { format!("toolu_{nonce}_{seq}_{i}") }
 
-/// Messages represents each visible text or tool block in generation order.
+/// The `signature` a thinking block carries. Anthropic's is an opaque token its API checks when the block comes
+/// back; inky checks nothing (thinking blocks in a sent history are dropped before rendering), so this only keeps
+/// the block's shape for a client that expects the field.
+pub(super) const THINKING_SIGNATURE: &str = "inky";
+
+/// Messages represents each thinking, text or tool block in generation order. A thinking part with no text
+/// is no block.
 pub(super) fn anthropic_content(tk: &Tokenizer, sp: &Specials, toks: &[u32], nonce: &str, seq: u64) -> Vec<Value> {
     let mut content = Vec::new();
     let mut calls = 0;
@@ -114,7 +120,12 @@ pub(super) fn anthropic_content(tk: &Tokenizer, sp: &Specials, toks: &[u32], non
             content.push(json!({"type": "tool_use", "id": tool_use_id(nonce, seq, calls), "name": name, "input": args}));
             calls += 1;
         }
-        ReplyPart::Thinking(_) | ReplyPart::Truncated => {}
+        ReplyPart::Thinking(text) => {
+            if !text.is_empty() {
+                content.push(json!({"type": "thinking", "thinking": text, "signature": THINKING_SIGNATURE}));
+            }
+        }
+        ReplyPart::Truncated => {}
     });
     content
 }
@@ -141,14 +152,50 @@ pub(super) fn take_stream_text(pend: &mut Vec<u8>, end: bool) -> String {
     text
 }
 
-/// A streamed reply as content blocks, fed one generated token at a time. Text streams as it
-/// decodes; a tool call is buffered to its end and sent whole, since its JSON wraps the arguments
-/// the block must stream on their own. Thinking tokens open no block.
+/// A streamed reply as content blocks, fed one generated token at a time. Thinking and text stream
+/// as they decode; a tool call is buffered to its end and sent whole, since its JSON wraps the
+/// arguments the block must stream on their own.
+///
+/// Thinking streams as a `thinking` block, so the client sees a thinking turn making progress as
+/// content events and not only as pings. The block opens at the first thinking text, so a
+/// thinking part with no text is no block, here as in `anthropic_content`.
 pub(super) struct BlockStream { nonce: String, seq: u64, next: usize, pub(super) calls: usize, text_index: usize, open_text: bool,
+                     think_index: usize, open_think: bool,
                      mode: u8, pend: Vec<u8>, header: Vec<u8>, tool: Vec<u8>, in_header: bool, stopped: bool }
 impl BlockStream {
     pub(super) fn new(nonce: &str, seq: u64) -> BlockStream {
-        BlockStream { nonce: nonce.to_string(), seq, next: 0, calls: 0, text_index: 0, open_text: false, mode: 0, pend: vec![], header: vec![], tool: vec![], in_header: false, stopped: false }
+        BlockStream { nonce: nonce.to_string(), seq, next: 0, calls: 0, text_index: 0, open_text: false, think_index: 0, open_think: false,
+                      mode: 0, pend: vec![], header: vec![], tool: vec![], in_header: false, stopped: false }
+    }
+    /// Thinking text decoded so far, as a delta; opens the thinking block at the first of it.
+    fn think_delta(&mut self, out: &mut Vec<String>, end: bool) {
+        let text = take_stream_text(&mut self.pend, end);
+        if text.is_empty() { return; }
+        if !self.open_think {
+            self.think_index = self.next; self.next += 1; self.open_think = true;
+            out.push(sse_text("content_block_start", &json!({"type": "content_block_start", "index": self.think_index,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""}})));
+        }
+        out.push(sse_text("content_block_delta", &json!({"type": "content_block_delta", "index": self.think_index,
+            "delta": {"type": "thinking_delta", "thinking": text}})));
+    }
+    /// Ends the thinking part the reply is in, if it is in one: its last text, its signature, its stop.
+    fn close_think(&mut self, out: &mut Vec<String>) {
+        if self.mode != 1 { return; }
+        self.think_delta(out, true);
+        if self.open_think {
+            out.push(sse_text("content_block_delta", &json!({"type": "content_block_delta", "index": self.think_index,
+                "delta": {"type": "signature_delta", "signature": THINKING_SIGNATURE}})));
+            out.push(sse_text("content_block_stop", &json!({"type": "content_block_stop", "index": self.think_index})));
+            self.open_think = false;
+        }
+        self.pend.clear();
+    }
+    /// Ends whichever of the thinking or the text block is open. Thinking first: `close_text` clears the bytes
+    /// both decode from.
+    fn close_open(&mut self, out: &mut Vec<String>) {
+        self.close_think(out);
+        self.close_text(out);
     }
     fn flush_text(&mut self, out: &mut Vec<String>) {
         if !self.open_text { self.pend.clear(); return; }
@@ -186,15 +233,16 @@ impl BlockStream {
         let mut out = Vec::new();
         if sp.is_role_stop(t) {
             if self.mode == 3 { self.tool.clear(); }
-            self.close_text(&mut out);
+            self.close_open(&mut out);
             self.mode = 0;
             self.in_header = false;
             self.stopped = true;
             return out;
         }
-        if t == sp.msg_model { self.close_text(&mut out); self.mode = 0; self.in_header = true; self.header.clear(); return out; }
-        if t == sp.c_think { self.close_text(&mut out); self.mode = 1; self.in_header = false; return out; }
+        if t == sp.msg_model { self.close_open(&mut out); self.mode = 0; self.in_header = true; self.header.clear(); return out; }
+        if t == sp.c_think { self.close_open(&mut out); self.mode = 1; self.in_header = false; return out; }
         if t == sp.c_text {
+            self.close_think(&mut out);
             if self.open_text {
                 let text = take_stream_text(&mut self.pend, true);
                 if !text.is_empty() {
@@ -208,14 +256,15 @@ impl BlockStream {
             }
             self.mode = 2; self.in_header = false; return out;
         }
-        if t == sp.c_tool { self.close_text(&mut out); self.mode = 3; self.in_header = false; self.tool.clear(); return out; }
+        if t == sp.c_tool { self.close_open(&mut out); self.mode = 3; self.in_header = false; self.tool.clear(); return out; }
         if t == sp.end || t == sp.end_sampling || t == tk.eos {
             if self.mode == 3 { self.emit_tool(&mut out); }
-            self.close_text(&mut out);
+            self.close_open(&mut out);
             self.mode = 0; self.in_header = false; return out;
         }
         let b = tk.decode_bytes(t);
         match self.mode {
+            1 => { self.pend.extend(&b); self.think_delta(&mut out, false); }
             2 => { self.pend.extend(&b); self.flush_text(&mut out); }
             3 => self.tool.extend(&b),
             _ if self.in_header => self.header.extend(&b),
@@ -230,7 +279,8 @@ impl BlockStream {
     pub(super) fn close_all(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         if self.mode == 3 { self.tool.clear(); self.mode = 0; }
-        self.close_text(&mut out);
+        self.close_open(&mut out);
+        self.mode = 0;
         out
     }
 }

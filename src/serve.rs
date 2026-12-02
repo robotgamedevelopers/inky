@@ -10074,9 +10074,11 @@ mod tests {
         assert_eq!(p.calls.len(), 1);
         assert_eq!(p.calls[0], ("get_weather".to_string(), json!({"city": "SF"})));
         let content = anthropic_content(&tk, &sp, &reply_stream(&tk, &sp), "abc123", 7);
-        assert_eq!(content[0], json!({"type": "text", "text": "Hello"}));
+        assert_eq!(content.len(), 3, "{content:?}");
+        assert_eq!(content[0], json!({"type": "thinking", "thinking": "hmm", "signature": "inky"}));
+        assert_eq!(content[1], json!({"type": "text", "text": "Hello"}));
         assert_eq!(
-            content[1],
+            content[2],
             json!({"type": "tool_use", "id": "toolu_abc123_7_0", "name": "get_weather", "input": {"city": "SF"}})
         );
         assert_eq!(anthropic_stop_reason(true, "stop"), "tool_use");
@@ -10106,9 +10108,29 @@ mod tests {
                 .iter()
                 .map(|text| serde_json::from_str(text.split("\ndata: ").nth(1).unwrap().trim_end()).unwrap()),
         );
-        // the thinking opens no block; the text streams (one delta per character token here), then the tool block
+        // the thinking streams as a thinking block (one delta per character token here), closed by its signature
+        // and stop; then the text block, then the tool block
         assert_eq!(events[0]["type"], "content_block_start");
-        assert_eq!(events[0]["content_block"], json!({"type": "text", "text": ""}));
+        assert_eq!(events[0]["index"], 0);
+        assert_eq!(events[0]["content_block"], json!({"type": "thinking", "thinking": "", "signature": ""}));
+        let thinking: String = events
+            .iter()
+            .filter(|e| e["delta"]["type"] == "thinking_delta")
+            .map(|e| {
+                assert_eq!(e["index"], 0, "thinking deltas belong to the thinking block");
+                e["delta"]["thinking"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(thinking, "hmm");
+        let text_at = events.iter().position(|e| e["content_block"]["type"] == "text").unwrap();
+        assert_eq!(events[text_at]["index"], 1);
+        assert_eq!(events[text_at]["content_block"], json!({"type": "text", "text": ""}));
+        assert_eq!(
+            events[text_at - 2]["delta"],
+            json!({"type": "signature_delta", "signature": "inky"}),
+            "the thinking block ends with its signature"
+        );
+        assert_eq!(events[text_at - 1], json!({"type": "content_block_stop", "index": 0}), "then stops before the text block starts");
         let text: String = events
             .iter()
             .filter(|e| e["delta"]["type"] == "text_delta")
@@ -10117,8 +10139,8 @@ mod tests {
         assert_eq!(text, "Hello");
         let tool_at = events.iter().position(|e| e["content_block"]["type"] == "tool_use").unwrap();
         assert!(
-            events[..tool_at].iter().all(|e| e["type"] != "content_block_start" || e["index"] == events[0]["index"]),
-            "only the text block opens before the tool block"
+            events[text_at..tool_at].iter().all(|e| e["type"] != "content_block_start" || e["index"] == events[text_at]["index"]),
+            "only the text block opens between the thinking block and the tool block"
         );
         assert_eq!(
             events[tool_at - 1]["type"],
@@ -10162,6 +10184,182 @@ mod tests {
         );
         assert_eq!(bs.calls, 0, "only completed calls count toward the stop reason");
         assert_eq!(anthropic_stop_reason(bs.calls > 0, "length"), "max_tokens");
+    }
+
+    /// The streamed reply and the whole (non-streaming) one are two encodings of the same generation, and Claude
+    /// Code falls back from the first to the second after a failed stream: they must agree block for block, on
+    /// the tool ids and on the stop reason. The stream must also be well formed (one block open at a time,
+    /// indices in order, every delta inside its own block, every block stopped once), and a thinking part must
+    /// show as content events, one for each thinking token here.
+    #[test]
+    fn streamed_and_whole_replies_agree_block_for_block() {
+        let tk = Tokenizer::for_test();
+        let sp = test_sp(&tk);
+        let text = |s: &str| tk.encode(s, false);
+        let think = |s: &str| {
+            let mut v = vec![sp.msg_model, sp.c_think];
+            v.extend(text(s));
+            v
+        };
+        let say = |s: &str| {
+            let mut v = vec![sp.msg_model, sp.c_text];
+            v.extend(text(s));
+            v.push(sp.end);
+            v
+        };
+        let call_open = |name: &str, body: &str| {
+            let mut v = vec![sp.msg_model];
+            v.extend(text(name));
+            v.push(sp.c_tool);
+            v.extend(text(body));
+            v
+        };
+        let call = |name: &str, args: &str| {
+            let mut v = call_open(name, &format!("{{\"name\":\"{name}\",\"args\":{args}}}"));
+            v.push(sp.end);
+            v
+        };
+        let cat = |parts: &[Vec<u32>]| parts.concat();
+        // (what, generated tokens, the scheduler's stop reason, block types, stop reason sent)
+        let cases: Vec<(&str, Vec<u32>, &'static str, Vec<&str>, &str)> = vec![
+            ("thinking, text, a call", reply_stream(&tk, &sp), "stop", vec!["thinking", "text", "tool_use"], "tool_use"),
+            (
+                "thinking cap: the forced close, then the call",
+                cat(&[think("plan"), vec![sp.end], call("bash", "{\"command\":\"ls\"}"), vec![sp.end_sampling]]),
+                "stop",
+                vec!["thinking", "tool_use"],
+                "tool_use",
+            ),
+            (
+                "parallel calls",
+                cat(&[call("read", "{\"path\":\"a\"}"), call("read", "{\"path\":\"b\"}"), vec![sp.end_sampling]]),
+                "stop",
+                vec!["tool_use", "tool_use"],
+                "tool_use",
+            ),
+            (
+                "a call cut off at length",
+                cat(&[say("ok"), call_open("bash", "{\"name\":\"bash\",\"args\":{\"comm")]),
+                "length",
+                vec!["text"],
+                "max_tokens",
+            ),
+            (
+                "a whole call, then one cut off at length",
+                cat(&[call("read", "{\"path\":\"a\"}"), call_open("bash", "{\"name\":\"bash\",\"ar")]),
+                "length",
+                vec!["tool_use"],
+                "tool_use",
+            ),
+            ("a turn that only thinks", cat(&[think("hmm"), vec![sp.end, sp.end_sampling]]), "stop", vec!["thinking"], "end_turn"),
+            ("length inside thinking", think("hmm"), "length", vec!["thinking"], "max_tokens"),
+            (
+                "a thinking part with no text is no block",
+                cat(&[vec![sp.msg_model, sp.c_think, sp.end], say("hi"), vec![sp.end_sampling]]),
+                "stop",
+                vec!["text"],
+                "end_turn",
+            ),
+            (
+                "text, more thinking, text",
+                cat(&[say("one"), think("why"), vec![sp.end], say("two"), vec![sp.end_sampling]]),
+                "stop",
+                vec!["text", "thinking", "text"],
+                "end_turn",
+            ),
+            (
+                "a role stop ends the reply",
+                cat(&[think("hmm"), vec![sp.msg_user], say("never sent")]),
+                "stop",
+                vec!["thinking"],
+                "end_turn",
+            ),
+        ];
+        for (what, toks, reason, kinds, stop) in cases {
+            let whole = anthropic_content(&tk, &sp, &toks, "n", 3);
+            let whole_calls = whole.iter().filter(|b| b["type"] == "tool_use").count();
+
+            let mut bs = BlockStream::new("n", 3);
+            let mut blocks: Vec<Value> = Vec::new();
+            let mut open: Option<usize> = None;
+            let mut content_events_in_thinking = 0;
+            let mut take = |raw: String, in_think: bool| {
+                let (event, data) = raw.strip_prefix("event: ").unwrap().split_once("\ndata: ").unwrap();
+                let e: Value = serde_json::from_str(data.trim_end()).unwrap();
+                assert_eq!(e["type"], event, "{what}: the event name is the payload's type");
+                content_events_in_thinking += usize::from(in_think);
+                let index = e["index"].as_u64().unwrap() as usize;
+                match event {
+                    "content_block_start" => {
+                        assert_eq!(open, None, "{what}: a block starts only when none is open");
+                        assert_eq!(index, blocks.len(), "{what}: indices run in order from 0");
+                        blocks.push(e["content_block"].clone());
+                        open = Some(index);
+                    }
+                    "content_block_delta" => {
+                        assert_eq!(open, Some(index), "{what}: a delta belongs to the open block");
+                        let (b, d) = (&mut blocks[index], &e["delta"]);
+                        let append = |b: &mut Value, key: &str| {
+                            b[key] = json!(format!("{}{}", b[key].as_str().unwrap(), d[key].as_str().unwrap()));
+                        };
+                        let (block_kind, delta_kind) =
+                            (b["type"].as_str().unwrap().to_string(), d["type"].as_str().unwrap().to_string());
+                        match (block_kind.as_str(), delta_kind.as_str()) {
+                            ("thinking", "thinking_delta") => append(b, "thinking"),
+                            ("thinking", "signature_delta") => append(b, "signature"),
+                            ("text", "text_delta") => append(b, "text"),
+                            ("tool_use", "input_json_delta") => {
+                                b["input"] = serde_json::from_str(d["partial_json"].as_str().unwrap()).unwrap();
+                            }
+                            other => panic!("{what}: delta {other:?} does not fit its block"),
+                        }
+                    }
+                    "content_block_stop" => {
+                        assert_eq!(open, Some(index), "{what}: a block stops once, while open");
+                        open = None;
+                    }
+                    other => panic!("{what}: unexpected event {other}"),
+                }
+            };
+            let mut in_think = false;
+            for &t in &toks {
+                let was_thinking = in_think && t != sp.end && t != sp.msg_user;
+                for raw in bs.on_token(&tk, &sp, t) {
+                    take(raw, was_thinking);
+                }
+                in_think = if t == sp.c_think { true } else if t == sp.end || t == sp.msg_model { false } else { in_think };
+            }
+            for raw in bs.close_all() {
+                take(raw, false);
+            }
+            assert_eq!(open, None, "{what}: nothing is left open at the end");
+            assert_eq!(Value::Array(blocks.clone()), Value::Array(whole.clone()), "{what}: streamed blocks equal the whole reply's");
+            assert_eq!(blocks.iter().map(|b| b["type"].as_str().unwrap()).collect::<Vec<_>>(), kinds, "{what}");
+            assert_eq!(bs.calls, whole_calls, "{what}: the same calls exist in both");
+            assert_eq!(anthropic_stop_reason(bs.calls > 0, reason), stop, "{what}");
+            assert_eq!(anthropic_stop_reason(whole_calls > 0, reason), stop, "{what}");
+            let thinking_tokens = {
+                let (mut n, mut on) = (0, false);
+                for &t in &toks {
+                    if sp.is_role_stop(t) {
+                        break;
+                    }
+                    if t == sp.c_think {
+                        on = true;
+                    } else if t == sp.end || t == sp.msg_model {
+                        on = false;
+                    } else if on {
+                        n += 1;
+                    }
+                }
+                n
+            };
+            // One thinking token is one character here: each must reach the client as a content event of its own.
+            assert!(
+                content_events_in_thinking >= thinking_tokens,
+                "{what}: {thinking_tokens} thinking tokens gave {content_events_in_thinking} content events"
+            );
+        }
     }
 
     #[test]
