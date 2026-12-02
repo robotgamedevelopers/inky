@@ -186,7 +186,7 @@ fn small_window_pool_keeps_enough_history_for_each_planned_prefill_and_decode() 
     use crate::serve::{pooled_context, window_span_end};
 
     for (windows, prompt_len, generated) in
-        [(1, 60, 5), (16, 1024, 1), (17, 2311, 138), (20, 3073, 81)]
+        [(1, 60, 5), (16, 1024, 1), (17, 1088, 1), (18, 2311, 138), (20, 3073, 81)]
     {
         assert!(pooled_context(8192, 128, windows) >= prompt_len + generated + 2);
         for guided in [false, true] {

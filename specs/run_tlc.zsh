@@ -426,6 +426,12 @@ check GpuStepTimeoutEarlyReclaim GpuStepTimeout PinSafety
 check GpuStepTimeoutFastFailQueue GpuStepTimeout QueuedPreservedAcrossCompletedPinHold
 check GpuStepTimeoutLeakQueueOnError GpuStepTimeout QueuedFailedOnGpuErrorOrShutdown
 check GpuStepTimeoutBadQueuedCount GpuStepTimeout MetricsQueuedExact
+check KvPoolCap KvPoolCap
+check KvPoolCapLanesClamp KvPoolCap LanesUnclampedWhenCapFits
+check KvPoolCapStarveWindow KvPoolCap SlidingWindowUnlocked
+check KvPoolCapAdmitOverPool KvPoolCap QueuedAlwaysPoolSatisfiable
+check KvPoolCapDeferWithoutEvict KvPoolCap EvictBeforeDefer
+check KvPoolCapSubRolloverStranded KvPoolCap SubRolloverPaired
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then

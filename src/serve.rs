@@ -88,6 +88,9 @@ pub struct ServeOpts {
     /// host-RAM cap on retained start points' `cs` + token copies (`INK_MAX_RETAINED_HOST_BYTES`, internal experiment
     /// switch); `None` keeps the pool-derived default. Never carved out of the GPU KV pool.
     pub max_retained_host_bytes: Option<u64>,
+    /// shared GPU K/V `BlockPools` byte cap (`INK_KV_POOL_BYTES`, internal experiment switch);
+    /// `None` keeps automatic working-set pool sizing.
+    pub kv_pool_bytes: Option<u64>,
     /// soft lease protecting each card's latest turn starts from LRU eviction (`INK_CARD_LEASE_SECS`, internal
     /// experiment switch; `Duration::ZERO` = off)
     pub card_lease: Duration,
@@ -4774,10 +4777,14 @@ fn window_span_end(start: usize, window_slots: usize) -> usize {
 /// Both APIs reserve two logical lookahead tokens. A P-token prompt emitting G tokens
 /// writes P + G - 1 physical rows: the final sampled token is returned without another step.
 fn pooled_context(configured: usize, full_slots: usize, window_slots: usize) -> usize {
-    use crate::blocks::{BLOCK, WINDOW};
-    // At <= WINDOW / BLOCK slots the first rollover cannot allocate the next block
-    // while the oldest block is still live. Above that threshold the window can slide.
-    let hard_slots = if window_slots <= WINDOW / BLOCK { full_slots.min(window_slots) } else { full_slots };
+    use crate::blocks::{BLOCK, MIN_ROLLOVER_WINDOW_SLOTS};
+    // Below MIN_ROLLOVER_WINDOW_SLOTS ((WINDOW / BLOCK) + 2 = 18) rollover cannot
+    // guarantee two straddle blocks alongside the live window; clamp to 1:1 slots.
+    let hard_slots = if window_slots < MIN_ROLLOVER_WINDOW_SLOTS {
+        full_slots.min(window_slots)
+    } else {
+        full_slots
+    };
     configured.min(hard_slots * BLOCK + 3)
 }
 
@@ -4854,6 +4861,63 @@ impl MemoryBudget {
             per_lane_worst_case_bytes,
             max_admitted_lanes,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ServePoolBudget {
+    budget: MemoryBudget,
+    effective_lanes: usize,
+    retained_host_budget_bytes: u64,
+    kv_pool_budget_bytes: u64,
+}
+
+impl ServePoolBudget {
+    #[allow(clippy::too_many_arguments)]
+    fn compute(
+        recommended_working_set_bytes: u64,
+        model_bytes: u64,
+        safety_headroom_bytes: u64,
+        default_per_lane_reserve_bytes: u64,
+        kvb: u32,
+        configured_lanes: usize,
+        non_kv_for_lanes: impl Fn(usize) -> u64,
+        sparse_enabled: bool,
+        max_retained_host_bytes: Option<u64>,
+        kv_pool_bytes: Option<u64>,
+    ) -> Result<Self, String> {
+        let per_lane_reserve_bytes = match kv_pool_bytes {
+            None => default_per_lane_reserve_bytes,
+            Some(_) => {
+                let mode = crate::blocks::KvMode::from_kvb_tag(kvb).map_err(|_| format!("invalid kvb {kvb}"))?;
+                let win_stride = mode.stride_bytes(crate::blocks::BlockKind::Window);
+                let full_slot_bytes = Engine::effective_full_slot_bytes(kvb, sparse_enabled)?;
+                non_kv_for_lanes(1).saturating_add(win_stride.saturating_add(full_slot_bytes))
+            }
+        };
+        let budget = MemoryBudget::compute(
+            recommended_working_set_bytes,
+            model_bytes,
+            safety_headroom_bytes,
+            per_lane_reserve_bytes,
+            configured_lanes,
+        );
+        let effective_lanes = budget.max_admitted_lanes;
+        let non_kv_serve_bytes = non_kv_for_lanes(effective_lanes);
+        let after_non_kv_budget = budget.available_kv_budget_bytes.saturating_sub(non_kv_serve_bytes);
+        let default_host_budget_bytes = ServeBlockCache::recommended_host_budget_bytes(after_non_kv_budget);
+        let retained_host_budget_bytes = max_retained_host_bytes.unwrap_or(default_host_budget_bytes);
+        let auto_kv_pool_budget_bytes = after_non_kv_budget.saturating_sub(default_host_budget_bytes);
+        let kv_pool_budget_bytes = match kv_pool_bytes {
+            Some(cap_bytes) => cap_bytes.min(auto_kv_pool_budget_bytes),
+            None => auto_kv_pool_budget_bytes,
+        };
+        Ok(Self {
+            budget,
+            effective_lanes,
+            retained_host_budget_bytes,
+            kv_pool_budget_bytes,
+        })
     }
 }
 
@@ -7803,29 +7867,36 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     let (chip, mem) = crate::tuning::this_machine();
     let safety_headroom_bytes =
         (crate::tuning::select(&chip, mem).lane_margin_gib * (1u64 << 30) as f64).round() as u64;
-    let mut budget = MemoryBudget::compute(
+    let pool_budget = match ServePoolBudget::compute(
         eng.gpu.recommended_max_working_set_size(),
         eng.model_and_scratch_bytes(),
         safety_headroom_bytes,
         eng.per_lane_paged_reserve_bytes(),
+        eng.kv_mode().kvb_tag(),
         o.lanes,
-    );
-    let effective_lanes = budget.max_admitted_lanes;
+        |lanes| eng.serve_non_kv_bytes(lanes),
+        eng.sparse_topk().is_some(),
+        o.max_retained_host_bytes,
+        o.kv_pool_bytes,
+    ) {
+        Ok(plan) => plan,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let mut budget = pool_budget.budget;
+    let effective_lanes = pool_budget.effective_lanes;
     if let Err(e) = eng.check_serve_decode(effective_lanes) {
         eprintln!("{e}");
         std::process::exit(2);
     }
-    let non_kv_serve_bytes = eng.serve_non_kv_bytes(effective_lanes);
-    let after_non_kv_budget = budget.available_kv_budget_bytes.saturating_sub(non_kv_serve_bytes);
-    // The GPU KV pool always keeps its v2.0.4 size (the pool-derived host reserve is still carved out). An explicit
-    // `INK_MAX_RETAINED_HOST_BYTES` sets only the host-RAM cap on saved `cs` + token copies, which are plain system
-    // memory outside Metal's working set; it never grows or shrinks the GPU pool.
-    let default_host_budget_bytes = ServeBlockCache::recommended_host_budget_bytes(after_non_kv_budget);
-    let retained_host_budget_bytes = o.max_retained_host_bytes.unwrap_or(default_host_budget_bytes);
-    let kv_pool_budget_bytes = after_non_kv_budget.saturating_sub(default_host_budget_bytes);
+    let retained_host_budget_bytes = pool_budget.retained_host_budget_bytes;
+    let kv_pool_budget_bytes = pool_budget.kv_pool_budget_bytes;
     eng.ensure_dbatch(effective_lanes);
-    let (pool_win_slots, pool_full_slots) = match eng.try_init_serve_block_pools(kv_pool_budget_bytes, effective_lanes)
-    {
+    let (pool_win_slots, pool_full_slots) =
+        match eng.try_init_serve_block_pools_with_cap(kv_pool_budget_bytes, effective_lanes, o.kv_pool_bytes.is_some())
+        {
         Ok(slots) => slots,
         Err(e) => {
             eprintln!("{e}");
@@ -8017,7 +8088,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         let full_gib = gib((pool_full_slots as u64)
             .saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Full)));
         let mode_label = if eng.kv4 { ", --kv4" } else if eng.kv8 { ", --kv8" } else { "" };
-        eprintln!("[serve] Layer 3 paged KV pool (kvb={kvb}{mode_label}): {pool_win_slots} window slots ({win_gib:.2} GiB) + {pool_full_slots} full slots ({full_gib:.2} GiB)");
+        let pool_source = if o.kv_pool_bytes.is_some() { ", INK_KV_POOL_BYTES" } else { "" };
+        eprintln!("[serve] Layer 3 paged KV pool (kvb={kvb}{mode_label}{pool_source}): {pool_win_slots} window slots ({win_gib:.2} GiB) + {pool_full_slots} full slots ({full_gib:.2} GiB)");
         if let Some(stt) = &stitch_telemetry {
             let pool_bytes = (pool_win_slots as u64)
                 .saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Window))
@@ -12228,6 +12300,868 @@ mod tests {
         assert!(probe_cap <= 5 * gib, "4-lane -c 6144 probe pool budget ({probe_cap}) must stay <= 5 GiB");
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct PlannedServePool {
+        effective_lanes: usize,
+        kv_pool_budget_bytes: u64,
+        pool_win_slots: usize,
+        pool_full_slots: usize,
+        pool_total_bytes: u64,
+        context: usize,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_serve_pool_for_test(
+        recommended_working_set_bytes: u64,
+        model_bytes: u64,
+        safety_headroom_bytes: u64,
+        max_slab_bytes: u64,
+        kvb: u32,
+        chunk: usize,
+        configured_ctx: usize,
+        configured_lanes: usize,
+        arena_floats: usize,
+        vocab_padded: usize,
+        kv_window_pct: u64,
+        sparse_enabled: bool,
+        kv_pool_bytes: Option<u64>,
+    ) -> Result<PlannedServePool, String> {
+        let kvb_for_worst = if kvb == crate::blocks::KVB_KV4 {
+            crate::blocks::KVB_KV4 as usize
+        } else {
+            kvb as usize
+        };
+        let working_ctx = configured_ctx.min(32768);
+        let default_per_lane_reserve =
+            Engine::lane_worst_case_bytes_for(40, 8, working_ctx, kvb_for_worst, arena_floats)
+                + ((configured_ctx.saturating_sub(working_ctx)) * 4) as u64
+                + (configured_ctx.div_ceil(64) * 16) as u64;
+        let sb = ServePoolBudget::compute(
+            recommended_working_set_bytes,
+            model_bytes,
+            safety_headroom_bytes,
+            default_per_lane_reserve,
+            kvb,
+            configured_lanes,
+            |lanes| Engine::serve_non_kv_bytes_for(lanes, configured_ctx, arena_floats, vocab_padded, false),
+            sparse_enabled,
+            None,
+            kv_pool_bytes,
+        )?;
+        let (pool_win_slots, pool_full_slots) = Engine::plan_serve_block_pools_for(
+            sb.kv_pool_budget_bytes,
+            kvb,
+            chunk,
+            configured_ctx,
+            sb.effective_lanes,
+            max_slab_bytes,
+            kv_window_pct,
+            sparse_enabled,
+            kv_pool_bytes.is_some(),
+        )?;
+        let mode = crate::blocks::KvMode::from_kvb_tag(kvb).unwrap();
+        let win_stride = mode.stride_bytes(crate::blocks::BlockKind::Window);
+        let full_slot_bytes = Engine::effective_full_slot_bytes(kvb, sparse_enabled)?;
+        let pool_total_bytes = (pool_win_slots as u64)
+            .saturating_mul(win_stride)
+            .saturating_add((pool_full_slots as u64).saturating_mul(full_slot_bytes));
+        let context = pooled_context(configured_ctx, pool_full_slots, pool_win_slots);
+        Ok(PlannedServePool {
+            effective_lanes: sb.effective_lanes,
+            kv_pool_budget_bytes: sb.kv_pool_budget_bytes,
+            pool_win_slots,
+            pool_full_slots,
+            pool_total_bytes,
+            context,
+        })
+    }
+
+    #[test]
+    fn kv_pool_cap_sizes_pool_independently_of_lanes_times_ctx() {
+        let gib = 1u64 << 30;
+        let cap_56_gib = 56 * gib;
+        let arena_floats = 3_800_000usize;
+        let vocab_padded = 200_704usize;
+
+        // 1. Default (`None`) on a 128 GiB host (`avail = 90 GiB`) at `W32, -c 262144` wires > 80 GiB,
+        // and on a 64 GiB Pro (`avail = 27 GiB`) in fp16 clamps 32 lanes down below 32.
+        let uncapped_kv4 = plan_serve_pool_for_test(
+            111 * gib,
+            17 * gib,
+            4 * gib,
+            64 * gib,
+            crate::blocks::KVB_KV4,
+            4096,
+            262_144,
+            32,
+            arena_floats,
+            vocab_padded,
+            15,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(
+            uncapped_kv4.pool_total_bytes > 80 * gib,
+            "default uncapped W32 -c 262144 must remain unchanged (>80 GiB), got {}",
+            uncapped_kv4.pool_total_bytes
+        );
+        let uncapped_pro_fp16 = plan_serve_pool_for_test(
+            48 * gib,
+            17 * gib,
+            4 * gib,
+            32 * gib,
+            crate::blocks::KVB_FP16,
+            4096,
+            262_144,
+            32,
+            arena_floats,
+            vocab_padded,
+            15,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(uncapped_pro_fp16.effective_lanes < 32);
+
+        // 2. With `INK_KV_POOL_BYTES = 56GiB` (`60,129,542,144`), all 32 lanes stay admitted,
+        // `context == 262_144`, total pool bytes <= 56 GiB, and slot counts under `--kv4` stay
+        // independent of `lanes × -c` across W24 / W28 / W32 and -c 131072 / -c 262144.
+        let mut seen_kv4_slots = None;
+        for ctx in [131_072usize, 262_144] {
+            for lanes in [24usize, 28, 32] {
+                let capped = plan_serve_pool_for_test(
+                    111 * gib,
+                    17 * gib,
+                    4 * gib,
+                    64 * gib,
+                    crate::blocks::KVB_KV4,
+                    4096,
+                    ctx,
+                    lanes,
+                    arena_floats,
+                    vocab_padded,
+                    15,
+                    true,
+                    Some(cap_56_gib),
+                )
+                .unwrap();
+                assert_eq!(capped.effective_lanes, lanes, "lanes={lanes} ctx={ctx}");
+                assert_eq!(capped.kv_pool_budget_bytes, cap_56_gib, "lanes={lanes} ctx={ctx}");
+                assert_eq!(capped.context, ctx, "lanes={lanes} ctx={ctx}");
+                assert!(
+                    capped.pool_total_bytes <= cap_56_gib,
+                    "pool bytes {} exceeded 56 GiB cap {}",
+                    capped.pool_total_bytes,
+                    cap_56_gib
+                );
+                let slots = (capped.pool_win_slots, capped.pool_full_slots);
+                if let Some(prev) = seen_kv4_slots {
+                    assert_eq!(slots, prev, "pool slots must be independent of lanes × -c");
+                } else {
+                    seen_kv4_slots = Some(slots);
+                }
+            }
+        }
+
+        let capped_fp16 = plan_serve_pool_for_test(
+            111 * gib,
+            17 * gib,
+            4 * gib,
+            64 * gib,
+            crate::blocks::KVB_FP16,
+            4096,
+            262_144,
+            32,
+            arena_floats,
+            vocab_padded,
+            15,
+            false,
+            Some(cap_56_gib),
+        )
+        .unwrap();
+        assert_eq!(capped_fp16.effective_lanes, 32);
+        assert_eq!(capped_fp16.context, 262_144);
+        assert!(capped_fp16.pool_total_bytes <= cap_56_gib);
+
+        // On 64 GiB M5 Pro (`avail = 27 GiB`), `INK_KV_POOL_BYTES = 20GiB` admits all 32 lanes
+        // and caps the pool <= 20 GiB even at `-c 262144` in fp16!
+        let pro_capped = plan_serve_pool_for_test(
+            48 * gib,
+            17 * gib,
+            4 * gib,
+            32 * gib,
+            crate::blocks::KVB_FP16,
+            4096,
+            262_144,
+            32,
+            arena_floats,
+            vocab_padded,
+            15,
+            false,
+            Some(20 * gib),
+        )
+        .unwrap();
+        assert_eq!(pro_capped.effective_lanes, 32);
+        assert!(pro_capped.pool_total_bytes <= 20 * gib);
+        assert_eq!(pro_capped.context, 262_144);
+
+        // Too-small cap (< 1 window + 1 full block) fails closed cleanly.
+        assert!(
+            plan_serve_pool_for_test(
+                111 * gib,
+                17 * gib,
+                4 * gib,
+                64 * gib,
+                crate::blocks::KVB_FP16,
+                4096,
+                262_144,
+                8,
+                arena_floats,
+                vocab_padded,
+                15,
+                false,
+                Some(1 << 20),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn kv_pool_cap_refuses_over_pool_with_400_and_evicts_then_defers_under_pressure() {
+        use crate::blocks::{BlockPools, BlockTable};
+        let gib = 1u64 << 30;
+        // Capped fp16 pool of 216 MiB (`18` window slots + `18` full slots = `1,152` prompt tokens max)
+        // at configured `-c 4096, --lanes 2`.
+        let plan = plan_serve_pool_for_test(
+            48 * gib,
+            17 * gib,
+            4 * gib,
+            32 * gib,
+            crate::blocks::KVB_FP16,
+            512,
+            4096,
+            2,
+            3_800_000,
+            200_704,
+            15,
+            false,
+            Some(216 << 20),
+        )
+        .unwrap();
+        assert_eq!(plan.effective_lanes, 2);
+        assert_eq!(plan.pool_win_slots, 18);
+        assert_eq!(plan.pool_full_slots, 18);
+        assert!(plan.pool_total_bytes <= (216 << 20));
+        assert_eq!(plan.context, 18 * crate::blocks::BLOCK + 3); // 1155 -> prompt_limit = 1152
+
+        let (mut cx, jrx) = admission_test_ctx(plan.effective_lanes);
+        cx.ctx = plan.context;
+        let cx = Arc::new(cx);
+
+        let make_chat_of_len = |ch: char, target_len: usize| -> Value {
+            let probe = json!({
+                "max_tokens": 4,
+                "messages": [{"role": "user", "content": ch.to_string()}]
+            });
+            let base_len = render(&cx.tk, &cx.sp, &probe, &cx.effort).unwrap().len();
+            let pad = target_len - base_len;
+            let req = json!({
+                "max_tokens": 4,
+                "messages": [{"role": "user", "content": ch.to_string().repeat(1 + pad)}]
+            });
+            assert_eq!(render(&cx.tk, &cx.sp, &req, &cx.effort).unwrap().len(), target_len);
+            req
+        };
+
+        // (a) Request bigger than the capped pool (`1200 > 1152`, though `< configured 4096`) gets a clean 400
+        // on both `/v1/chat/completions` and `/v1/messages`, never touching scheduler admission.
+        let over_chat = make_chat_of_len('x', 1200);
+        let mut out_over_chat = Vec::new();
+        chat(&cx, &over_chat, &mut out_over_chat).unwrap();
+        let out_over_chat_s = String::from_utf8(out_over_chat).unwrap();
+        assert!(out_over_chat_s.starts_with("HTTP/1.1 400 "), "{out_over_chat_s}");
+        assert!(
+            out_over_chat_s.contains("context full: 1200 prompt tokens exceeds 1152 maximum"),
+            "{out_over_chat_s}"
+        );
+
+        let probe_msg = json!({"model": "m", "max_tokens": 4, "messages": [{"role": "user", "content": "y"}]});
+        let base_msg_len = render_messages(&cx, &probe_msg, usize::MAX).unwrap().len();
+        let over_msg = json!({
+            "model": "m",
+            "max_tokens": 4,
+            "messages": [{"role": "user", "content": "y".repeat(1 + 1200 - base_msg_len)}]
+        });
+        assert_eq!(render_messages(&cx, &over_msg, usize::MAX).unwrap().len(), 1200);
+        let mut out_over_msg = Vec::new();
+        messages(&cx, &over_msg, &mut out_over_msg).unwrap();
+        let out_over_msg_s = String::from_utf8(out_over_msg).unwrap();
+        assert!(out_over_msg_s.starts_with("HTTP/1.1 400 "), "{out_over_msg_s}");
+        assert!(out_over_msg_s.contains("prompt is too long: 1200 tokens > 1152 maximum"), "{out_over_msg_s}");
+        assert!(jrx.try_recv().is_err(), "over-pool request must never reach scheduler queue");
+
+        // CPU `BlockPools` + `ServeBlockCache` sized from `plan`: 18 full + 18 window slots.
+        let mut pools = BlockPools::with_capacities(plan.pool_full_slots, plan.pool_win_slots, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        let eos = cx.tk.eos;
+        let prompt_len = 12 * crate::blocks::BLOCK + 1; // 769 tokens -> seals 12 blocks (768), leaves 6 free of 18
+        let pf_end = 12 * crate::blocks::BLOCK;
+
+        let run_single_job = |job: Job, cache: &mut ServeBlockCache, pools: &mut BlockPools| {
+            assert!(cache.can_admit_in_namespace(pools, &[], 0, job.cache_namespace, &job.toks, job.max, 512));
+            let mut tbl = BlockTable::new(32).unwrap();
+            let mut st = LaneBlockState::default();
+            let _ = cache.match_and_bind_in_namespace(pools, &mut tbl, &mut st, job.cache_namespace, &job.toks);
+            cache.ensure_span_blocks(pools, &mut tbl, 0, pf_end).unwrap();
+            cache.finish_prefill_span(pools, &mut tbl, &mut st, &job.toks, 0, pf_end, || vec![0u8; 16]);
+            job.out.send(Ev::Tok(eos)).unwrap();
+            job.out
+                .send(Ev::Done {
+                    prompt: job.toks.len(),
+                    cached: 0,
+                    gen: 1,
+                    reason: "stop",
+                    timing: Default::default(),
+                })
+                .unwrap();
+            cache.release_lane(pools, &mut tbl, &mut st);
+        };
+
+        // (b) Pool exhaustion evicts cold retained starts before deferring:
+        // Request 1 (`769` tokens) leaves a 12-block retained start (`6` free left in 18-slot pool);
+        // Request 2 (`769` tokens, distinct prefix) evicts Request 1's start and completes 200 OK.
+        let req1 = make_chat_of_len('a', prompt_len);
+        let cx1 = cx.clone();
+        let t1 = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            chat(&cx1, &req1, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        });
+        let job1 = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+        run_single_job(job1, &mut cache, &mut pools);
+        let resp1 = t1.join().unwrap();
+        assert!(resp1.starts_with("HTTP/1.1 200 "), "{resp1}");
+        assert!(cache.stats().start_points_saved >= 1);
+        assert_eq!(cache.stats().start_points_evicted, 0);
+
+        let req2 = make_chat_of_len('b', prompt_len);
+        let cx2 = cx.clone();
+        let t2 = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            chat(&cx2, &req2, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        });
+        let job2 = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+        run_single_job(job2, &mut cache, &mut pools);
+        let resp2 = t2.join().unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 200 "), "{resp2}");
+        assert!(cache.stats().start_points_evicted >= 1, "second 12-block request must evict prior retained start");
+        assert!(cache.stats().evictions_pool_pressure >= 1);
+        assert_eq!(cache.stats().admit_deferred_pool_pressure, 0, "eviction alone satisfied Request 2 without deferral");
+
+        // (c) Active pool exhaustion defers then wakes:
+        // Request A (`769` tokens) is pinned in flight on Lane 0 (`12` blocks); concurrent Request B (`769` tokens)
+        // cannot fit (`12 + 12 = 24 > 18`), defers (`admit_deferred_pool_pressure >= 1`), and immediately admits
+        // and completes once Request A releases Lane 0.
+        let req_a = make_chat_of_len('c', prompt_len);
+        let req_b = make_chat_of_len('d', prompt_len);
+        let cxa = cx.clone();
+        let cxb = cx.clone();
+        let ta = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            chat(&cxa, &req_a, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        });
+        let job_a = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let tb = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            chat(&cxb, &req_b, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        });
+        let job_b = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Admit & prefill Request A on Lane 0 (keep pinned in flight!).
+        assert!(cache.can_admit_in_namespace(&pools, &[], 0, job_a.cache_namespace, &job_a.toks, job_a.max, 512));
+        let mut tbl_a = BlockTable::new(32).unwrap();
+        let mut st_a = LaneBlockState::default();
+        let _ = cache.match_and_bind_in_namespace(&mut pools, &mut tbl_a, &mut st_a, job_a.cache_namespace, &job_a.toks);
+        cache.ensure_span_blocks(&mut pools, &mut tbl_a, 0, pf_end).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl_a, &mut st_a, &job_a.toks, 0, pf_end, || vec![0u8; 16]);
+
+        let active_a = [InflightLaneReserve {
+            lane: 0,
+            namespace: job_a.cache_namespace,
+            toks: &job_a.toks,
+            block_hashes: None,
+            n_past: pf_end,
+            pf_end,
+            cached: 0,
+            written: pf_end,
+            gen: 0,
+            max_gen: job_a.max,
+            runnable: true,
+        }];
+        assert!(
+            !cache.can_admit_in_namespace(&pools, &active_a, 1, job_b.cache_namespace, &job_b.toks, job_b.max, 512),
+            "Request B must defer while Request A holds 12 of 18 full blocks"
+        );
+        assert!(cache.stats().admit_deferred_pool_pressure >= 1);
+
+        // Complete & release Request A -> Request B immediately admits, evicts A's start, and completes!
+        job_a.out.send(Ev::Tok(eos)).unwrap();
+        job_a
+            .out
+            .send(Ev::Done {
+                prompt: job_a.toks.len(),
+                cached: 0,
+                gen: 1,
+                reason: "stop",
+                timing: Default::default(),
+            })
+            .unwrap();
+        cache.release_lane(&mut pools, &mut tbl_a, &mut st_a);
+
+        run_single_job(job_b, &mut cache, &mut pools);
+        let respa = ta.join().unwrap();
+        let respb = tb.join().unwrap();
+        assert!(respa.starts_with("HTTP/1.1 200 "), "{respa}");
+        assert!(respb.starts_with("HTTP/1.1 200 "), "{respb}");
+        cache.shutdown(&mut pools);
+    }
+
+    #[test]
+    fn kv_pool_cap_sub_rollover_215_mib_pairs_17_slots_and_clamps_pooled_context() {
+        use crate::blocks::{BLOCK, KVB_FP16, KVB_KV4, WINDOW};
+        let gib = 1u64 << 30;
+        let min_rollover = (WINDOW / BLOCK) + 2;
+        assert_eq!(min_rollover, 18);
+
+        // 1. Direct `pooled_context` invariant across the rollover boundary:
+        // Below 18 window slots (`1..=17`), sliding rollover must stay locked (`<= w * 64 + 3`)
+        // even if `full_slots > window_slots`. At `>= 18` window slots, rollover unlocks `full_slots`.
+        for w in 1..min_rollover {
+            for f in w..=32 {
+                assert_eq!(
+                    pooled_context(8192, f, w),
+                    w * BLOCK + 3,
+                    "w={w} (< {min_rollover}) with f={f} must clamp to 1:1 window limit"
+                );
+            }
+        }
+        assert_eq!(pooled_context(8192, 32, min_rollover), 32 * BLOCK + 3);
+
+        // 2. Desk boundary `215 MiB` fp16 (`225,443,840` B < `18 * 12 MiB = 216 MiB`):
+        // Only 17 window slots fit, so `checked_capped_serve_block_pool_counts_for` must pair
+        // `17` window + `17` full (`context = 1,091`), never stranding unreachable full slots (`22`).
+        let plan_215 = plan_serve_pool_for_test(
+            48 * gib,
+            17 * gib,
+            4 * gib,
+            32 * gib,
+            KVB_FP16,
+            512,
+            4096,
+            2,
+            3_800_000,
+            200_704,
+            15,
+            false,
+            Some(215 << 20),
+        )
+        .unwrap();
+        assert_eq!((plan_215.pool_win_slots, plan_215.pool_full_slots), (17, 17));
+        assert_eq!(plan_215.context, 17 * BLOCK + 3);
+        assert!(plan_215.pool_total_bytes <= (215 << 20));
+
+        // 3. `216 MiB` fp16 (`18` window + `18` full, `context = 1,155`) and `56 GiB` `--kv4`
+        // (`3,336` window + `91,583` full, `context = 262,144`) remain unchanged.
+        let plan_216 = plan_serve_pool_for_test(
+            48 * gib,
+            17 * gib,
+            4 * gib,
+            32 * gib,
+            KVB_FP16,
+            512,
+            4096,
+            2,
+            3_800_000,
+            200_704,
+            15,
+            false,
+            Some(216 << 20),
+        )
+        .unwrap();
+        assert_eq!((plan_216.pool_win_slots, plan_216.pool_full_slots), (18, 18));
+        assert_eq!(plan_216.context, 18 * BLOCK + 3);
+
+        let plan_56g = plan_serve_pool_for_test(
+            111 * gib,
+            17 * gib,
+            4 * gib,
+            64 * gib,
+            KVB_KV4,
+            4096,
+            262_144,
+            32,
+            5_200_000,
+            200_704,
+            15,
+            true,
+            Some(56 * gib),
+        )
+        .unwrap();
+        assert_eq!((plan_56g.pool_win_slots, plan_56g.pool_full_slots), (3_336, 91_583));
+        assert_eq!(plan_56g.context, 262_144);
+    }
+
+    #[test]
+    fn kv_pool_cap_scheduler_refresh_pool_deferred_wakes_deferred_lane_and_queue() {
+        use crate::blocks::{BlockPools, BlockTable, BLOCK, KVB_KV4};
+        use crate::scheduler::{LaneState, ServeLaneInput, ServeStepPlan, ServeStepPlanner};
+        let gib = 1u64 << 30;
+        let cap_bytes = 240u64 << 20;
+        let chunk = 256usize;
+        let plan = plan_serve_pool_for_test(
+            48 * gib,
+            17 * gib,
+            4 * gib,
+            32 * gib,
+            KVB_KV4,
+            chunk,
+            16_384,
+            2,
+            3_800_000,
+            200_704,
+            15,
+            true,
+            Some(cap_bytes),
+        )
+        .unwrap();
+        assert_eq!(plan.effective_lanes, 2);
+        assert_eq!((plan.pool_win_slots, plan.pool_full_slots), (41, 252));
+        assert_eq!(plan.context, 252 * BLOCK + 3);
+
+        let (mut cx, jrx) = admission_test_ctx_with(plan.effective_lanes, 4, Duration::from_secs(5), 4);
+        cx.ctx = plan.context;
+        cx.max_tokens = 8_192;
+        let stitch_tel = Arc::new(StitchTelemetry::default());
+        stitch_tel.kv_pool_bytes.store(plan.pool_total_bytes, Ordering::Relaxed);
+        cx.stitch_telemetry = Some(stitch_tel);
+        let (st_code, st_json) = health_response(&cx, Instant::now());
+        assert_eq!(st_code, 200);
+        let st_val: Value = serde_json::from_str(&st_json).unwrap();
+        assert_eq!(st_val["kv_pool_bytes"].as_u64(), Some(plan.pool_total_bytes));
+        let cx = Arc::new(cx);
+
+        let make_chat_of_len = |ch: char, target_len: usize, max_toks: usize| -> Value {
+            let probe = json!({
+                "max_tokens": max_toks,
+                "messages": [{"role": "user", "content": ch.to_string()}]
+            });
+            let base_len = render(&cx.tk, &cx.sp, &probe, &cx.effort).unwrap().len();
+            let pad = target_len - base_len;
+            let req = json!({
+                "max_tokens": max_toks,
+                "messages": [{"role": "user", "content": ch.to_string().repeat(1 + pad)}]
+            });
+            assert_eq!(render(&cx.tk, &cx.sp, &req, &cx.effort).unwrap().len(), target_len);
+            req
+        };
+
+        let mut pools = BlockPools::with_capacities(plan.pool_full_slots, plan.pool_win_slots, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        let mut planner = ServeStepPlanner::new(2, SERVE_STEP_MAX_BYPASS);
+        let mut tbls = [BlockTable::new(256).unwrap(), BlockTable::new(256).unwrap()];
+        let mut bstates = [LaneBlockState::default(), LaneBlockState::default()];
+        let mut pool_deferred = [false, false];
+        let mut wake_snap = PoolWakeSnapshot::capture(&cache, &pools);
+        let eos = cx.tk.eos;
+
+        struct SimLane {
+            job: Job,
+            n_past: usize,
+            pf_end: usize,
+            cached: usize,
+            gen: usize,
+        }
+        let mut lanes: [Option<SimLane>; 2] = [None, None];
+        let mut queue: VecDeque<Job> = VecDeque::new();
+
+        // Submit Request 1 (`72` prompt, `max_tokens = 7,988`) and Request 2 (`64` prompt, `max_tokens = 8,010`).
+        // Both pass `can_admit_with_cohort_in_namespace` (`MAX_ADMIT_DECODE_RESERVE` = `4,096`),
+        // then decode together until `252 / 252` full blocks are pinned: when Lane 1 reaches
+        // `pos == 8,064` (`gen == 8,000`) while Lane 0 is mid-block at `pos == 8,056`, Lane 0 succeeds
+        // and Lane 1 enters `pool_deferred[1] = true` (`step_deferrals == 1`, zero HTTP 500s).
+        let req1 = make_chat_of_len('a', 72, 7_988);
+        let req2 = make_chat_of_len('b', 64, 8_010);
+        let cx1 = cx.clone();
+        let cx2 = cx.clone();
+        let t1 = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            chat(&cx1, &req1, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        });
+        let j1 = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let t2 = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            chat(&cx2, &req2, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        });
+        let j2 = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue.push_back(j1);
+        queue.push_back(j2);
+
+        let mut saw_step_deferred = false;
+        let mut saw_stayed_deferred_while_pinned = false;
+        let mut saw_woken_by_refresh = false;
+        let mut t3_handle: Option<std::thread::JoinHandle<String>> = None;
+        let mut req3_enqueued = false;
+
+        for _tick in 0..9_500 {
+            if queue.is_empty() && lanes.iter().all(|l| l.is_none()) && req3_enqueued {
+                break;
+            }
+
+            // 1. Scheduler's `refresh_pool_deferred` wake pass before planning.
+            let was_deferred_1 = pool_deferred[1];
+            {
+                let iter = (0..2).filter_map(|i| {
+                    if planner.state(i) != LaneState::Ready {
+                        return None;
+                    }
+                    let l = lanes[i].as_ref()?;
+                    let pf_target = effective_pf_target(l.n_past, l.pf_end);
+                    let has_dec = l.n_past >= l.pf_end && l.gen < l.job.max;
+                    Some((i, &tbls[i], l.n_past, pf_target, has_dec))
+                });
+                refresh_pool_deferred(
+                    &cache,
+                    &pools,
+                    &mut wake_snap,
+                    &mut pool_deferred,
+                    plan.pool_win_slots,
+                    chunk,
+                    iter,
+                );
+            }
+            if was_deferred_1 {
+                if pool_deferred[1] {
+                    saw_stayed_deferred_while_pinned = true;
+                } else {
+                    saw_woken_by_refresh = true;
+                }
+            }
+
+            // 2. Queue admission via `PreparedInflightCohort` + `can_admit_with_cohort_in_namespace`.
+            while let Some(j) = queue.front() {
+                let Some(free_i) = (0..2).find(|&i| lanes[i].is_none()) else {
+                    break;
+                };
+                let can_fit = {
+                    let mut cohort = PreparedInflightCohort::empty();
+                    for i in 0..2 {
+                        if let Some(l) = lanes[i].as_ref() {
+                            cohort.push_admitted(InflightLaneReserve {
+                                lane: i,
+                                namespace: l.job.cache_namespace,
+                                toks: &l.job.toks,
+                                block_hashes: Some(&l.job.block_hashes),
+                                n_past: l.n_past,
+                                pf_end: l.pf_end,
+                                cached: l.cached,
+                                written: bstates[i].written,
+                                gen: l.gen,
+                                max_gen: l.job.max,
+                                runnable: !pool_deferred[i],
+                            });
+                        }
+                    }
+                    cache.can_admit_with_cohort_in_namespace(
+                        &pools,
+                        &cohort,
+                        free_i,
+                        j.cache_namespace,
+                        &j.toks,
+                        Some(&j.block_hashes),
+                        j.max,
+                        chunk,
+                    )
+                };
+                if !can_fit {
+                    let c = cache.stats().admit_deferred_pool_pressure;
+                    cx.live.admit_pool_deferrals.store(c, Ordering::Relaxed);
+                    cx.metrics.lock().unwrap().admit_deferrals = c;
+                    break;
+                }
+                let j = queue.pop_front().unwrap();
+                planner.on_admit(free_i);
+                let cached = cache
+                    .match_and_bind_in_namespace(
+                        &mut pools,
+                        &mut tbls[free_i],
+                        &mut bstates[free_i],
+                        j.cache_namespace,
+                        &j.toks,
+                    )
+                    .map(|(p, _)| p)
+                    .unwrap_or(0);
+                pool_deferred[free_i] = false;
+                let pf_end = j.toks.len();
+                lanes[free_i] = Some(SimLane { job: j, n_past: cached, pf_end, cached, gen: 0 });
+            }
+
+            // 3. Plan & execute one step across runnable (`!pool_deferred`) lanes.
+            let inputs: [ServeLaneInput; 2] = std::array::from_fn(|i| match lanes[i].as_ref() {
+                Some(l) if !pool_deferred[i] && planner.state(i) == LaneState::Ready => ServeLaneInput {
+                    runnable: true,
+                    n_past: l.n_past,
+                    pf_end: effective_pf_target(l.n_past, l.pf_end)
+                        .min(window_span_end(l.n_past, plan.pool_win_slots)),
+                    has_pending_decode: l.n_past >= l.pf_end && l.gen < l.job.max,
+                },
+                _ => ServeLaneInput {
+                    runnable: false,
+                    n_past: 0,
+                    pf_end: 0,
+                    has_pending_decode: false,
+                },
+            });
+            let Some(step_plan) = planner.plan_and_begin_step(&inputs, chunk, BLOCK) else {
+                panic!("scheduler stalled with work remaining");
+            };
+            match step_plan {
+                ServeStepPlan::Prefill(sps) => {
+                    let mut live_sp = Vec::new();
+                    let mut exhausted = Vec::new();
+                    for (i, p0, t) in sps {
+                        match cache.ensure_span_blocks(&mut pools, &mut tbls[i], p0, t) {
+                            Ok(()) => live_sp.push((i, p0, t)),
+                            Err(err) => exhausted.push((i, err.to_string())),
+                        }
+                    }
+                    if !exhausted.is_empty() {
+                        let other_prog = (0..2).any(|j| {
+                            !exhausted.iter().any(|&(k, _)| k == j)
+                                && lanes[j].is_some()
+                                && !pool_deferred[j]
+                        });
+                        let (to_defer, to_fail) =
+                            partition_pool_exhausted(exhausted, !live_sp.is_empty(), other_prog);
+                        assert!(to_fail.is_empty(), "must defer rather than fail: {to_fail:?}");
+                        for i in to_defer {
+                            cache.record_step_deferred_pool_pressure();
+                            let s = cache.stats().step_deferred_pool_pressure;
+                            cx.live.step_pool_deferrals.store(s, Ordering::Relaxed);
+                            cx.metrics.lock().unwrap().step_deferrals = s;
+                            pool_deferred[i] = true;
+                        }
+                    }
+                    for (i, p0, t) in live_sp {
+                        let l = lanes[i].as_mut().unwrap();
+                        cache.finish_prefill_span(
+                            &mut pools,
+                            &mut tbls[i],
+                            &mut bstates[i],
+                            &l.job.toks,
+                            p0,
+                            t,
+                            || vec![0u8; 16],
+                        );
+                        l.n_past += t;
+                    }
+                }
+                ServeStepPlan::Decode(dec_lanes) => {
+                    let mut live_dec = Vec::new();
+                    let mut exhausted = Vec::new();
+                    for i in dec_lanes {
+                        let pos = lanes[i].as_ref().unwrap().n_past;
+                        match cache.ensure_span_blocks(&mut pools, &mut tbls[i], pos, 1) {
+                            Ok(()) => live_dec.push(i),
+                            Err(err) => exhausted.push((i, err.to_string())),
+                        }
+                    }
+                    if !exhausted.is_empty() {
+                        let other_prog = (0..2).any(|j| {
+                            !exhausted.iter().any(|&(k, _)| k == j)
+                                && lanes[j].is_some()
+                                && !pool_deferred[j]
+                        });
+                        let (to_defer, to_fail) =
+                            partition_pool_exhausted(exhausted, !live_dec.is_empty(), other_prog);
+                        assert!(to_fail.is_empty(), "must defer rather than fail: {to_fail:?}");
+                        for i in to_defer {
+                            cache.record_step_deferred_pool_pressure();
+                            let s = cache.stats().step_deferred_pool_pressure;
+                            cx.live.step_pool_deferrals.store(s, Ordering::Relaxed);
+                            cx.metrics.lock().unwrap().step_deferrals = s;
+                            pool_deferred[i] = true;
+                            saw_step_deferred = true;
+                        }
+                    }
+                    for i in live_dec {
+                        let l = lanes[i].as_mut().unwrap();
+                        let pos = l.n_past;
+                        cache.finish_decode_span(&mut pools, &mut tbls[i], &mut bstates[i], pos);
+                        l.n_past += 1;
+                        l.gen += 1;
+                        if l.gen >= l.job.max {
+                            let done = lanes[i].take().unwrap();
+                            done.job.out.send(Ev::Tok(eos)).unwrap();
+                            done.job
+                                .out
+                                .send(Ev::Done {
+                                    prompt: done.pf_end,
+                                    cached: done.cached,
+                                    gen: done.gen,
+                                    reason: "length",
+                                    timing: Default::default(),
+                                })
+                                .unwrap();
+                            drop(done);
+                            cache.release_lane(&mut pools, &mut tbls[i], &mut bstates[i]);
+                            planner.on_finish(i);
+
+                            // As soon as Lane 0 releases while Lane 1 is still `pool_deferred`,
+                            // enqueue Request 3 (`252` blocks = `16,120` tokens, `max_tokens = 2`) so across
+                            // Lane 1's remaining decode ticks Request 3 hits queue `admit_deferrals`, then
+                            // evicts cold retained blocks (`evictions_pool_pressure >= 1`) once Lane 1 finishes!
+                            if i == 0 && !req3_enqueued {
+                                req3_enqueued = true;
+                                let req3 = make_chat_of_len('c', 16_120, 2);
+                                let cx3 = cx.clone();
+                                t3_handle = Some(std::thread::spawn(move || {
+                                    let mut out = Vec::new();
+                                    chat(&cx3, &req3, &mut out).unwrap();
+                                    String::from_utf8(out).unwrap()
+                                }));
+                                let j3 = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                queue.push_back(j3);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = planner.complete_step();
+        }
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        let r3 = t3_handle.expect("req3 must have been submitted").join().unwrap();
+        assert!(r1.starts_with("HTTP/1.1 200 "), "{r1}");
+        assert!(r2.starts_with("HTTP/1.1 200 "), "{r2}");
+        assert!(r3.starts_with("HTTP/1.1 200 "), "{r3}");
+        assert!(saw_step_deferred, "Lane 1 must hit in-step pool_deferred at 252/252 full blocks");
+        assert!(saw_stayed_deferred_while_pinned, "refresh_pool_deferred must keep Lane 1 deferred while pool stays full");
+        assert!(saw_woken_by_refresh, "refresh_pool_deferred must wake Lane 1 as soon as Lane 0 releases");
+        assert_eq!(cx.live.step_pool_deferrals.load(Ordering::Relaxed), 1);
+        assert_eq!(cx.metrics.lock().unwrap().step_deferrals, 1);
+        assert!(cx.live.admit_pool_deferrals.load(Ordering::Relaxed) >= 1);
+        assert!(cx.metrics.lock().unwrap().admit_deferrals >= 1);
+        assert!(cache.stats().evictions_pool_pressure >= 1);
+        cache.shutdown(&mut pools);
+    }
+
     /// End-to-end Metal GPU integration test: 3-turn 10,000+-token conversation (>= EXT = 1024)
     /// through `serve::scheduler` verifies `cached >= 9,900` on Turn 2 & Turn 3 AND exact
     /// token-for-token greedy parity with cold uncached Layer 2 solo execution.
@@ -14594,6 +15528,7 @@ mod tests {
             spill_dir: None,
             max_spill_bytes: crate::spill::DEFAULT_MAX_SPILL_BYTES,
             max_retained_host_bytes: None,
+            kv_pool_bytes: None,
             card_lease: Duration::ZERO,
             isolate_cache: false,
             hide_cached_tokens: false,

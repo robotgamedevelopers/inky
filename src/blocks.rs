@@ -30,6 +30,9 @@ use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
 pub const BLOCK: usize = 64;
 /// Sliding-window positions a start point keeps.
 pub const WINDOW: usize = 1024;
+/// Minimum sliding-window pool slots required to unlock rollover past `WINDOW`:
+/// `WINDOW / BLOCK` (`16`) steady live blocks plus `2` rollover/straddle blocks (`18`).
+pub const MIN_ROLLOVER_WINDOW_SLOTS: usize = (WINDOW / BLOCK) + 2;
 /// Bytes in one full-attention block at fp16 (`kvb = 2`). Eight passes, 2 MiB.
 pub const FULL_STRIDE: u64 = 2 * 1024 * 1024;
 /// Bytes in one sliding-window block at fp16 (`kvb = 2`). Forty passes, 10 MiB.
