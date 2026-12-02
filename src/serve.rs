@@ -88,7 +88,8 @@ pub struct ServeOpts {
     /// disk budget in bytes for `--spill-dir` before LRU disk GC (`--max-spill-bytes`)
     pub max_spill_bytes: u64,
     /// host-RAM cap on retained start points' `cs` + token copies (`INK_MAX_RETAINED_HOST_BYTES`, internal experiment
-    /// switch); `None` keeps the pool-derived default. Never carved out of the GPU KV pool.
+    /// switch); `None` keeps the pool-derived default. Either way it comes out of the GPU KV pool's budget: host and
+    /// GPU memory are the same physical memory.
     pub max_retained_host_bytes: Option<u64>,
     /// shared GPU K/V `BlockPools` byte cap (`INK_KV_POOL_BYTES`, internal experiment switch);
     /// `None` keeps automatic working-set pool sizing.
@@ -5095,11 +5096,24 @@ impl MemoryBudget {
     }
 }
 
+/// Where `serve` puts Metal's working set: model and scratch, the tuning's margin, the admitted lanes' non-KV
+/// buffers, the saved-work host budget and the shared K/V pool. On a tuned machine the working set is the wired
+/// limit, which is all the memory the machine has once macOS has its share, so the five must fit inside it together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ServePoolBudget {
     budget: MemoryBudget,
     effective_lanes: usize,
+    /// non-KV GPU bytes of the admitted lanes (`Engine::serve_non_kv_bytes`)
+    non_kv_serve_bytes: u64,
+    /// host bytes the block cache may fill with saved work: `INK_MAX_RETAINED_HOST_BYTES` when set, else the
+    /// recommended carve
     retained_host_budget_bytes: u64,
+    retained_host_overridden: bool,
+    /// what is left for the K/V pool once everything above is taken out
+    auto_kv_pool_budget_bytes: u64,
+    /// `INK_KV_POOL_BYTES` when set
+    kv_pool_cap_bytes: Option<u64>,
+    /// the K/V pool's budget: the automatic one, or an explicit cap that fits inside it
     kv_pool_budget_bytes: u64,
 }
 
@@ -5138,7 +5152,11 @@ impl ServePoolBudget {
         let after_non_kv_budget = budget.available_kv_budget_bytes.saturating_sub(non_kv_serve_bytes);
         let default_host_budget_bytes = ServeBlockCache::recommended_host_budget_bytes(after_non_kv_budget);
         let retained_host_budget_bytes = max_retained_host_bytes.unwrap_or(default_host_budget_bytes);
-        let auto_kv_pool_budget_bytes = after_non_kv_budget.saturating_sub(default_host_budget_bytes);
+        // The pool gives up the host budget the cache will really fill, not the recommended carve. Saved work is
+        // plain system memory, but on Apple silicon that is the same physical memory Metal wires: with a 28 GiB
+        // override and only the 512 MiB carve taken out, a 128 GB M5 Max wired a 97 GB pool beside a 20 GB model
+        // and went to swap as the cache filled. An explicit cap is held to the same corrected figure.
+        let auto_kv_pool_budget_bytes = after_non_kv_budget.saturating_sub(retained_host_budget_bytes);
         let kv_pool_budget_bytes = match kv_pool_bytes {
             Some(cap_bytes) => cap_bytes.min(auto_kv_pool_budget_bytes),
             None => auto_kv_pool_budget_bytes,
@@ -5146,9 +5164,56 @@ impl ServePoolBudget {
         Ok(Self {
             budget,
             effective_lanes,
+            non_kv_serve_bytes,
             retained_host_budget_bytes,
+            retained_host_overridden: max_retained_host_bytes.is_some(),
+            auto_kv_pool_budget_bytes,
+            kv_pool_cap_bytes: kv_pool_bytes,
             kv_pool_budget_bytes,
         })
+    }
+
+    /// Bytes the plan assigns out of the working set: everything but what an explicit pool cap leaves unused.
+    fn assigned_bytes(&self) -> u64 {
+        self.budget
+            .model_bytes
+            .saturating_add(self.budget.safety_headroom_bytes)
+            .saturating_add(self.non_kv_serve_bytes)
+            .saturating_add(self.retained_host_budget_bytes)
+            .saturating_add(self.kv_pool_budget_bytes)
+    }
+
+    /// The startup line that shows an operator the whole budget: each term, where it came from, and how the sum sits
+    /// in the working set. The pool figure is its budget; the line after it gives the slots really allocated.
+    fn breakdown_line(&self) -> String {
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let working_set = self.budget.recommended_working_set_bytes;
+        let assigned = self.assigned_bytes();
+        let retention_source = if self.retained_host_overridden { "INK_MAX_RETAINED_HOST_BYTES" } else { "default" };
+        let pool_source = match self.kv_pool_cap_bytes {
+            None => "automatic".to_string(),
+            Some(cap) if cap <= self.auto_kv_pool_budget_bytes => "INK_KV_POOL_BYTES".to_string(),
+            Some(cap) => format!("INK_KV_POOL_BYTES {:.2} GiB held to what is left", gib(cap)),
+        };
+        let fit = if assigned > working_set {
+            format!("over the {:.2} GiB Metal working set by {:.2} GiB", gib(working_set), gib(assigned - working_set))
+        } else {
+            format!(
+                "of the {:.2} GiB Metal working set ({:.2} GiB unassigned)",
+                gib(working_set),
+                gib(working_set - assigned)
+            )
+        };
+        format!(
+            "[serve] memory budget: model+scratch {:.2} GiB + margin {:.2} GiB + {} lanes {:.2} GiB + host retention {:.2} GiB ({retention_source}) + KV pool budget {:.2} GiB ({pool_source}) = {:.2} GiB {fit}",
+            gib(self.budget.model_bytes),
+            gib(self.budget.safety_headroom_bytes),
+            self.effective_lanes,
+            gib(self.non_kv_serve_bytes),
+            gib(self.retained_host_budget_bytes),
+            gib(self.kv_pool_budget_bytes),
+            gib(assigned),
+        )
     }
 }
 
@@ -8238,6 +8303,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         Ok(slots) => slots,
         Err(e) => {
             eprintln!("{e}");
+            // The pool budget is what the other terms leave, so show them: a large host budget is one way to get here.
+            eprintln!("{}", pool_budget.breakdown_line());
             std::process::exit(2);
         }
     };
@@ -8423,6 +8490,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             gib(budget.available_kv_budget_bytes), gib(budget.per_lane_worst_case_bytes), effective_lanes
         );
     }
+    eprintln!("{}", pool_budget.breakdown_line());
     {
         let mode = eng.kv_mode();
         let kvb = mode.kvb_tag();
@@ -8703,6 +8771,7 @@ mod tests {
 
     include!("serve/physical_context_tests.rs");
     include!("serve/metrics_tests.rs");
+    include!("serve/pool_budget_tests.rs");
 
     #[test]
     fn serve_fault_injection_requires_explicit_allow_gate_and_leaks_once() {

@@ -343,6 +343,7 @@ fn ink_prefill_step_cap(value: Result<String, std::env::VarError>) -> Result<Opt
 
 /// `INK_MAX_RETAINED_HOST_BYTES`: internal experiment switch (AGENTS.md rule 2). Host-RAM cap on saved start
 /// points' `cs` + token copies, in bytes or with a GiB suffix (e.g. 28GiB), never 0; unset, the pool-derived cap.
+/// The K/V pool's budget shrinks by it, so the two fit the working set together.
 fn ink_max_retained_host_bytes(value: Result<String, std::env::VarError>) -> Result<Option<u64>, String> {
     ink_switch("INK_MAX_RETAINED_HOST_BYTES", value, parse_byte_size)
 }
