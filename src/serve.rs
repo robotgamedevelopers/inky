@@ -32,6 +32,7 @@ mod reply;
 #[cfg(test)]
 #[path = "serve/step_trace.rs"]
 mod scheduler_trace;
+mod decode_hist;
 mod step;
 mod timing;
 use block_cache::{
@@ -1284,6 +1285,42 @@ fn span_exceeds_pool_capacity(pools: &crate::blocks::BlockPools, p0: usize, t: u
     need_blocks > usable(&pools.full) || need_blocks > usable(&pools.window)
 }
 
+
+/// Sampled Metal phase capture for one ordinary decode batch (`INK_DECODE_BATCH_HIST`).
+/// Drop disarms the profiler if the step fails before `end`, so a later batch is not split.
+struct DecodeHistCapture<'a> {
+    hist: &'a mut decode_hist::DecodeBatchHist,
+    armed: bool,
+    arm_ns: u128,
+    lanes: usize,
+    done: bool,
+}
+
+impl DecodeHistCapture<'_> {
+    fn end(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let t0 = Instant::now();
+        let segs = if self.armed { crate::metal::prof_take() } else { Vec::new() };
+        self.armed = false;
+        let overhead_ns = self.arm_ns.saturating_add(t0.elapsed().as_nanos());
+        let overhead = Duration::from_nanos(u64::try_from(overhead_ns).unwrap_or(u64::MAX));
+        let dispatches = segs.iter().map(|s| s.dispatches as u64).sum();
+        let phases = segs.iter().filter(|s| s.dispatches > 0).count() as u64;
+        if self.hist.finish_capture(phases, dispatches, overhead) {
+            eprintln!("{}", self.hist.summary_line(self.lanes));
+        }
+    }
+}
+
+impl Drop for DecodeHistCapture<'_> {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scheduler(
     eng: &Engine,
@@ -1328,6 +1365,7 @@ fn scheduler(
         })
     });
     let mut prof = StepProf::from_env();
+    let mut batch_hist = decode_hist::DecodeBatchHist::from_env();
     let vocab_bytes = crate::json_grammar::VocabBytes::from_tokenizer(tk);
     let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS).with_prefill_share(prefill_share);
     health.record_share(&planner);
@@ -2604,6 +2642,34 @@ fn scheduler(
                         live_dec.iter().filter_map(|&i| Some(lanes[i].job.as_ref()?.job.loopcd_omega)).collect();
                     let p_enc = prof.now();
                     let p_disp = crate::metal::DISPATCHES.load(Ordering::Relaxed);
+                    // Ordinary decode only (this arm is Decode, and verify already returned). Prefill
+                    // stays its own step. Off: no histogram update and no Metal capture.
+                    let mut hist_cap = if batch_hist.on() {
+                        let capture = batch_hist.begin_batch(
+                            live_dec.iter().filter_map(|&i| lanes[i].job.as_ref().map(|a| a.n_past)),
+                        );
+                        if capture {
+                            let t0 = Instant::now();
+                            let armed = match crate::metal::prof_arm(&eng.gpu.dev, decode_hist::METAL_PHASE_ENCODERS) {
+                                Ok(()) => true,
+                                Err(err) => {
+                                    batch_hist.note_unavailable(&err);
+                                    false
+                                }
+                            };
+                            Some(DecodeHistCapture {
+                                hist: &mut batch_hist,
+                                armed,
+                                arm_ns: t0.elapsed().as_nanos(),
+                                lanes: live_dec.len(),
+                                done: false,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let began = Instant::now();
                     let cb = eng.gpu.cmd();
                     eng.encode_decode_chunked(&cb, &spans, &omegas, cb_chunk);
@@ -2638,6 +2704,9 @@ fn scheduler(
                     if let Err(e) = wait_committed_step_bounded(&cb, "decode", health.gpu_step_timeout(), Some(&health))
                         .and_then(|()| eng.finish_decode_chunks().map(drop))
                     {
+                        if let Some(cap) = hist_cap.as_mut() {
+                            cap.end();
+                        }
                         eng.discard_decode_chunks();
                         fail_step(eng, &mut cache, &mut lanes, live_dec.iter().copied(), e, metrics, &mut tick_seq);
                         let _ = planner.complete_step();
@@ -2654,6 +2723,9 @@ fn scheduler(
                             &mut tick_seq,
                         );
                         continue;
+                    }
+                    if let Some(cap) = hist_cap.as_mut() {
+                        cap.end();
                     }
                     let p_post = prof.now();
                     eng.commit_sketch_updates_for(&cb);
