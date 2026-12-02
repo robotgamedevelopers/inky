@@ -644,6 +644,7 @@ fn parse_serve(
         file_reuse: false,
         request_fairness: false,
         response_timeout: serve::DEFAULT_RESPONSE_TIMEOUT,
+        queue_wait: serve::DEFAULT_QUEUE_WAIT_TIMEOUT,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
@@ -1449,6 +1450,7 @@ mod cli_tests {
         assert_eq!(o.card_lease, std::time::Duration::ZERO);
         assert!(!o.file_reuse);
         assert!(!o.request_fairness);
+        assert_eq!(o.queue_wait, std::time::Duration::from_secs(300));
 
         let mut o = serve_args(&["--kv-stitch"]).unwrap();
         apply_ink_switches(&mut o, |name| match name {
@@ -1457,6 +1459,7 @@ mod cli_tests {
             "INK_CARD_LEASE_SECS" => set("30"),
             "INK_FILE_REUSE" => set("1"),
             "INK_REQUEST_FAIRNESS" => set("1"),
+            "INK_QUEUE_WAIT_SECS" => set("120"),
             _ => unset(),
         })
         .unwrap();
@@ -1465,10 +1468,48 @@ mod cli_tests {
         assert_eq!(o.card_lease, std::time::Duration::from_secs(30));
         assert!(o.file_reuse);
         assert!(o.request_fairness);
+        assert_eq!(o.queue_wait, std::time::Duration::from_secs(120));
 
         let mut o = serve_args(&[]).unwrap();
         let err = apply_ink_switches(&mut o, |name| if name == "INK_CARD_LEASE_SECS" { set("3601") } else { unset() });
         assert_eq!(err.err().as_deref(), Some("INK_CARD_LEASE_SECS must be an integer between 0 and 3600 seconds"));
+    }
+
+    #[test]
+    fn ink_queue_wait_secs_switch_defaults_to_300s_and_validates_bounds() {
+        let mut o = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o, |_| unset()).unwrap();
+        assert_eq!(o.queue_wait, std::time::Duration::from_secs(300));
+
+        for (raw, secs) in [("1", 1), ("61", 61), ("120", 120), ("300", 300), ("86400", 86_400)] {
+            let mut o = serve_args(&[]).unwrap();
+            apply_ink_switches(&mut o, |name| if name == "INK_QUEUE_WAIT_SECS" { set(raw) } else { unset() }).unwrap();
+            assert_eq!(o.queue_wait, std::time::Duration::from_secs(secs), "{raw:?}");
+        }
+
+        for bad in ["0", "86401", "-1", "+60", "1.5", "abc", "", "60s", "18446744073709551616"] {
+            let mut o = serve_args(&[]).unwrap();
+            let err =
+                apply_ink_switches(&mut o, |name| if name == "INK_QUEUE_WAIT_SECS" { set(bad) } else { unset() });
+            assert_eq!(
+                err.err().as_deref(),
+                Some("INK_QUEUE_WAIT_SECS must be an integer between 1 and 86400"),
+                "{bad:?}",
+            );
+        }
+
+        let mut o = serve_args(&[]).unwrap();
+        let err =
+            apply_ink_switches(&mut o, |name| if name == "INK_QUEUE_WAIT_SECS" { non_unicode() } else { unset() });
+        assert_eq!(err.err().as_deref(), Some("INK_QUEUE_WAIT_SECS must be valid UTF-8"));
+
+        for flag in ["--queue-wait", "--queue-wait-secs", "--queue-timeout"] {
+            let err = serve_args(&[flag, "120"]).err().unwrap();
+            assert!(err.starts_with(&format!("unknown serve option {flag}")), "{err}");
+            assert!(!SERVE_USAGE.contains(flag), "{flag} must not appear in serve --help");
+        }
+        assert!(!USAGE.contains("INK_QUEUE_WAIT_SECS"));
+        assert!(!SERVE_USAGE.contains("INK_QUEUE_WAIT_SECS"));
     }
 
     #[test]
