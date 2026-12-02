@@ -1472,9 +1472,11 @@
      ("research-molt" "Model-architecture watch: Mixture-of-Loops (MoLT) looped models")
      ("research-rci-teams" "Workload watch: equal-budget multi-agent teams (Recursive Collective Intelligence) served from many inky lanes")
      ("research-int-exact-attn" "Order-independent exact attention from integer matrix pieces (Ozaki-style splitting)")
+     ("research-think-steer" "Thinking-length steering by a residual edit (effort/overthinking direction), skeptical, Pro-gated")
    )
    :columns (("done" "done"))
    :cells (
+     ("research-think-steer" "done" "t-research-think-steer")
      ("research-prefill-share" "done" "t-research-prefill-share")
      ("research-prefill-bisect" "done" "t-research-prefill-bisect")
      ("research-b1-solo" "done" "t-research-b1-solo")
@@ -1589,6 +1591,8 @@
   (:id "t-research-rci-teams" :type :task :title "Workload watch: equal-budget multi-agent teams served from many inky lanes" :state :todo
    :evidence ("https://arxiv.org/abs/2611.32606" "https://bsky.app/profile/austegard.com/post/3n3dt2gojbs2g")
    :note "Added 2026-11-28 at Glenn's ask. He et al., Recursive Collective Intelligence (arXiv 2611.32606): teams of LLM agents are graded on an equal-budget ladder (beat one agent, a compute-matched majority vote, then compute-matched pass@n); interaction helps when it forwards information across agents (above pass@n at three scales, about a third at 27B), identical 27B agents self-organize into hubs (+18 points), and label-free generations improve their successors for four to six generations. Why it matters here: such teams are many concurrent small lanes sharing long prefixes and exchanging short messages, which is the shape inky serves; equal-budget means tokens per second per joule decide whether a local team beats one big model. A community report (austegard.com on Bluesky) pairs this with Eris's ErisInky fork through a local MCP driven by Haiku 5.5 and reports over 200 tok/s on an M5 Max (unverified by us). Not engine work today: a candidate workload for tools/replay --linked fixtures (fan-out, fact forwarding, hub topologies) and for capacity planning. Read so far: the abstract and the post.")
+  (:id "t-research-think-steer" :type :task :title "Thinking-length steering by a residual edit, skeptical and Pro-gated" :state :todo
+   :note "Added 2026-12-02 (Glenn: skeptical, but worth a try). Why: thinking is about half of all output tokens and about two thirds on failed or timed-out cards. Eriskii found one direction in Inkling's Coda (L17 to L23 to fout; super-outlier channels 1896, 1219, 1449) shared by the trained effort setting, spontaneous overthinking and the thinking-exit decision, and steering along it shortens thinking without training (Eriskii/erisinky docs/mechinterp_effort_circuit.md, 89a39c34; Eriskii/inkling-ikv 77be5201 --think-compress, GPL-3.0-or-later, portable with credit). @iskamag.com announced neuron edits claimed to think even less with no reasoning gate (unpublished 2026-12-02). Doubts: 24 small tasks of evidence, thinking KL 0.15 to 0.23. Plan: port behind an INK_* switch, default off, thinking positions only, per-lane; unscored KL and top-1 check against the Q8_0 reference (thinking and answer positions separate); then a scored W24 arm against the effort sweep's best setting. Measure: Pro both-green rate (must not drop) and correct cards per hour; thinking tokens per turn.")
   (:id "t-research-molt" :type :task :title "Model-architecture watch: Mixture-of-Loops (MoLT) looped models" :state :todo
    :evidence ("https://arxiv.org/abs/2611.34923" "https://github.com/hustvl/MoLT")
    :note "Layers read keys and values from earlier positions across loops instead of passing the residual between loops, allowing single-traversal decoding. Reported: U-MoLT matches non-looped latency at about 113M parameters. Training-time architecture (400B-token pretrain or 100B-token adaptation), so it applies only if a MoLT-style model ships; then it needs a cross-loop attention path and per-loop KV storage. Moved here from rowan/roadmap-molt @ 77ce37c. Proposed by Rowan, from the paper survey.")
