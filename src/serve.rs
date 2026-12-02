@@ -142,6 +142,9 @@ pub struct ServeOpts {
     /// hard ceiling on a committed Metal GPU step before entering nonterminal pin-hold (`INK_GPU_STEP_TIMEOUT_SECS`,
     /// internal experiment switch; default 30 s)
     pub gpu_step_timeout: Duration,
+    /// 5-bucket (`8/16/32/64/128`) prefill MoE tile decomposition (`INK_MOE_PREFILL_5BUCKET=1`, internal
+    /// experiment switch; default off)
+    pub moe_prefill_5bucket: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -7782,6 +7785,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     crate::engine::SPARSE_TOPK.store(o.sparse_topk.unwrap_or(0), Ordering::Relaxed);
     crate::engine::SPARSE_ANCHORS.store(o.sparse_anchors, Ordering::Relaxed);
     crate::engine::SPARSE_MIN_CTX.store(o.sparse_min_ctx, Ordering::Relaxed);
+    crate::engine::MOE_PREFILL_5BUCKET.store(o.moe_prefill_5bucket, Ordering::Relaxed);
     let eng = match prepared.into_engine_mode(kv_mode, chunk) {
         Ok(eng) => eng,
         Err(err) => {
@@ -15552,6 +15556,7 @@ mod tests {
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             queue_wait: DEFAULT_QUEUE_WAIT_TIMEOUT,
             gpu_step_timeout: DEFAULT_GPU_STEP_TIMEOUT,
+            moe_prefill_5bucket: false,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
         assert_eq!(code, 1);

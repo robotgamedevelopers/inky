@@ -251,6 +251,10 @@ impl PreparedModel {
             no_grp_dec: Cell::new(std::env::var("INK_NO_GRP_DEC").is_ok_and(|v| !v.is_empty() && v != "0")),
             no_grp_moe: Cell::new(std::env::var("INK_NO_GRP_MOE").is_ok_and(|v| !v.is_empty() && v != "0")),
             no_gemm_dec: Cell::new(std::env::var("INK_NO_GEMM_DEC").is_ok_and(|v| !v.is_empty() && v != "0")),
+            moe_prefill_5bucket: Cell::new(
+                MOE_PREFILL_5BUCKET.load(std::sync::atomic::Ordering::Relaxed)
+                    || std::env::var("INK_MOE_PREFILL_5BUCKET").is_ok_and(|v| v == "1"),
+            ),
             full_attn_budget: Cell::new(match FULL_ATTN_BUDGET.load(std::sync::atomic::Ordering::Relaxed) {
                 0 => None,
                 b => Some(b),

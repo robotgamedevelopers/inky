@@ -6884,3 +6884,552 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
         }
     }
 }
+
+#[test]
+fn moe_prefill_5bucket_decomposition_and_arena_invariants() {
+    let caps = [128u32, 64, 32, 16, 8];
+    for (i, &(_, cap, tg)) in MOE_PF5_CLS.iter().enumerate() {
+        assert_eq!(cap as u32, caps[i]);
+        let want_tg = match i {
+            0 => 256,
+            1 => 128,
+            _ => 64,
+        };
+        assert_eq!(tg, want_tg, "unexpected threadgroup size for class {i}");
+    }
+
+    for c in 0u32..=4096 {
+        let d = moe_prefill_5bucket_decompose(c);
+        let mut ranges: Vec<(usize, u32, u32)> = Vec::new();
+        for j in 0..d.n128_full {
+            ranges.push((0, j * 128, 128));
+        }
+        if d.n128_tail > 0 {
+            assert!((97..=127).contains(&d.n128_tail), "bad n128_tail {} for c={c}", d.n128_tail);
+            ranges.push((0, d.n128_full * 128, d.n128_tail));
+        }
+        for (idx, &(rel_off, cnt)) in d.cls_tiles.iter().enumerate() {
+            if cnt > 0 {
+                let cls = idx + 1;
+                let cap = caps[cls];
+                let lo = match cls {
+                    1 => 33,
+                    2 => 17,
+                    3 => 9,
+                    4 => 1,
+                    _ => unreachable!(),
+                };
+                assert!((lo..=cap).contains(&cnt), "class {cls} tile cnt={cnt} outside {lo}..={cap} for c={c}");
+                ranges.push((cls, rel_off, cnt));
+            } else {
+                assert_eq!(rel_off, 0, "unused class {} must have rel_off=0 for c={c}", idx + 1);
+            }
+        }
+        if c == 0 {
+            assert!(ranges.is_empty(), "c=0 must emit 0 tiles, got {ranges:?}");
+            continue;
+        }
+        let mut cursor = 0u32;
+        let mut pad5 = 0u32;
+        for &(cls, start, cnt) in &ranges {
+            assert_eq!(start, cursor, "non-contiguous tile start at c={c}: {ranges:?}");
+            cursor += cnt;
+            pad5 += caps[cls];
+        }
+        assert_eq!(cursor, c, "tiles do not sum to c={c}: {ranges:?}");
+        if c <= 64 {
+            assert_eq!(ranges.len(), 1, "c={c} <= 64 must emit exactly 1 tile (no duplicate expert read)");
+        }
+        let rem2 = c % 128;
+        let pad2 = (c / 128) * 128
+            + if rem2 > 64 {
+                128
+            } else if rem2 > 0 {
+                64
+            } else {
+                0
+            };
+        assert!(pad5 <= pad2, "5-bucket padded rows {pad5} > 2-bucket {pad2} at c={c}");
+        if (1..=32).contains(&c) || (65..=96).contains(&rem2) {
+            assert!(pad5 < pad2, "5-bucket must strictly cut padding at c={c} ({pad5} vs {pad2})");
+        }
+    }
+
+    for n in 1usize..=512 {
+        let cls_start = moe_prefill_5bucket_class_start(n);
+        let want = if n <= 8 {
+            4
+        } else if n <= 16 {
+            3
+        } else if n <= 32 {
+            2
+        } else if n <= 96 {
+            1
+        } else {
+            0
+        };
+        assert_eq!(cls_start, want, "bad cls_start at n={n}");
+        for c in 0..=(n as u32) {
+            let d = moe_prefill_5bucket_decompose(c);
+            if cls_start > 0 {
+                assert_eq!(d.n128_full, 0, "class 0 non-empty at n={n}, c={c}");
+                assert_eq!(d.n128_tail, 0, "class 0 tail non-empty at n={n}, c={c}");
+            }
+            for skipped in 1..cls_start {
+                assert_eq!(d.cls_tiles[skipped - 1].1, 0, "skipped class {skipped} non-empty at n={n}, c={c}");
+            }
+        }
+    }
+
+    for &t in &[1usize, 8, 64, 512, 4096] {
+        for &kvb in &[2usize, 1, crate::blocks::KVB_KV4 as usize] {
+            let b = BArena::new(0, t, true, kvb, N_VOCAB_PAD, 32_768);
+            let offs = b.moe_pf5_tile_offs();
+            let lens = [
+                ((t * TOPK / 128 + NEXP + 1) * 4) as u32,
+                ((NEXP + 1) * 4) as u32,
+                ((NEXP + 1) * 4) as u32,
+                ((NEXP + 1) * 4) as u32,
+                ((NEXP + 1) * 4) as u32,
+            ];
+            for c in 0..NTC_PF5 {
+                assert_eq!(offs[c] % 64, 0, "unaligned tile_off[{c}]={} at t={t}", offs[c]);
+                assert!(offs[c] + lens[c] <= b.end, "tile_off[{c}] exceeds b.end at t={t}");
+                for d in (c + 1)..NTC_PF5 {
+                    assert!(
+                        offs[c] + lens[c] <= offs[d] || offs[d] + lens[d] <= offs[c],
+                        "tile lists {c} ({}..{}) and {d} ({}..{}) overlap at t={t}",
+                        offs[c],
+                        offs[c] + lens[c],
+                        offs[d],
+                        offs[d] + lens[d],
+                    );
+                }
+                for &(other, olen, label) in &[
+                    (b.ind, 64u32, "ind"),
+                    (b.perm, (t * TOPK) as u32, "perm"),
+                    (b.inv, (t * TOPK) as u32, "inv"),
+                    (b.aw, (t * TOPK) as u32, "aw"),
+                    (b.xgh, (t * TOPK * E / 2) as u32, "xgh"),
+                    (b.acth, (t * TOPK * FF / 2) as u32, "acth"),
+                    (b.yd, (t * TOPK * E / 2) as u32, "yd"),
+                    (b.lg, b.lg_rows * (N_VOCAB_PAD as u32), "lg"),
+                ] {
+                    assert!(
+                        offs[c] + lens[c] <= other || other + olen <= offs[c],
+                        "tile_off[{c}] overlaps {label} at t={t}",
+                    );
+                }
+            }
+        }
+    }
+
+    assert_eq!(std::mem::size_of::<Route5Args>(), 80);
+    assert_eq!(std::mem::size_of::<TopkRoute5Args>(), 80);
+    for req in ["k_moe_route5", "k_moe_topk_route5", "k_moe_sg2_t32", "k_moe_sg2_t16", "k_moe_sg2_t8"] {
+        assert!(KERNELS.contains(&req), "KERNELS missing `{req}`");
+    }
+
+    // In-memory Metal shader compilation check (zero GPU compute dispatch, safe on paravirtual CI runners).
+    if let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() {
+        use objc2_foundation::NSString;
+        use objc2_metal::{MTLCompileOptions, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLMathMode};
+        let kernels_src = include_str!("../kernels.metal");
+        let prefill_src = include_str!("../prefill.metal");
+        let non_mpp_src = format!("#define NO_MPP 1\n{kernels_src}\n{prefill_src}");
+        let base_opts = MTLCompileOptions::new();
+        base_opts.setMathMode(MTLMathMode::Fast);
+        let non_mpp_lib = dev
+            .newLibraryWithSource_options_error(&NSString::from_str(&non_mpp_src), Some(&base_opts))
+            .unwrap_or_else(|e| panic!("Metal NO_MPP compile failed:\n{}", e.localizedDescription()));
+        for req in ["k_moe_route5", "k_moe_topk_route5"] {
+            assert!(
+                non_mpp_lib.newFunctionWithName(&NSString::from_str(req)).is_some(),
+                "compiled Metal NO_MPP library missing `{req}`"
+            );
+        }
+        let probe_opts = MTLCompileOptions::new();
+        probe_opts.setMathMode(MTLMathMode::Fast);
+        probe_opts.setLanguageVersion(MTLLanguageVersion::Version4_0);
+        if dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str("#include <metal_stdlib>\nkernel void probe() {}\n"),
+                Some(&probe_opts),
+            )
+            .is_ok()
+        {
+            let full_src = format!("{kernels_src}\n{prefill_src}");
+            let lib = dev
+                .newLibraryWithSource_options_error(&NSString::from_str(&full_src), Some(&probe_opts))
+                .unwrap_or_else(|e| panic!("Metal 4.0 compile failed:\n{}", e.localizedDescription()));
+            for req in ["k_moe_route5", "k_moe_topk_route5", "k_moe_sg2_t32", "k_moe_sg2_t16", "k_moe_sg2_t8"] {
+                assert!(
+                    lib.newFunctionWithName(&NSString::from_str(req)).is_some(),
+                    "compiled Metal 4.0 library missing `{req}`"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Silicon Metal GPU"]
+fn moe_prefill_5bucket_metal_compile_and_gpu_route_parity() {
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCreateSystemDefaultDevice};
+
+    let Some(_dev) = MTLCreateSystemDefaultDevice() else {
+        eprintln!("skipping GPU route5 parity check: no Metal device");
+        return;
+    };
+
+    let kernels_src = include_str!("../kernels.metal");
+    let prefill_src = include_str!("../prefill.metal");
+    let route_src = format!("#define NO_MPP 1\n{kernels_src}\n{prefill_src}");
+    let gpu = Gpu::new_with_lang(&route_src, &["k_topk_b", "k_moe_route5", "k_moe_topk_route5"], false);
+
+    let b = BArena::new(0, 1024, true, 2, 256, 32_768);
+    let tl_offs = b.moe_pf5_tile_offs();
+    let mut bias_f32 = [0.0f32; NEXP];
+    for (e, v) in bias_f32.iter_mut().enumerate() {
+        *v = ((e as f32) * 0.137).sin() * 0.05;
+    }
+    let pb_bytes: Vec<u8> = bias_f32.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let pb_buf = gpu.buffer_with(&pb_bytes);
+    let act_buf = gpu.buffer(b.end as usize * 4);
+
+    let seed = std::cell::Cell::new(0x9e37_79b9_7f4a_7c15u64);
+    let rnd = || {
+        let mut x = seed.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        seed.set(x);
+        x
+    };
+
+    for &t in &[1usize, 7, 8, 15, 16, 25, 32, 64, 96, 256, 1024] {
+        // Skewed router logits so every bucket (8, 16, 32, 64, 128) is exercised across experts.
+        let mut logits = vec![0.0f32; t * NEXP];
+        for row in 0..t {
+            for e in 0..NEXP {
+                let hot = if e < 4 {
+                    3.5
+                } else if e < 12 {
+                    1.6
+                } else if e < 36 {
+                    0.4
+                } else {
+                    -1.5
+                };
+                logits[row * NEXP + e] = hot + (((rnd() & 0xffff) as f32) / 65535.0 - 0.5) * 2.2;
+            }
+        }
+        unsafe {
+            let dst = (act_buf.contents().as_ptr() as *mut f32).add(b.rlog as usize);
+            std::ptr::copy_nonoverlapping(logits.as_ptr(), dst, logits.len());
+        }
+
+        let modes: &[bool] = if t <= 64 { &[true, false] } else { &[false] };
+        for &fused in modes {
+            let cb = gpu.cmd();
+            let enc = Enc::new(&cb);
+            enc.buf(&pb_buf, 0, 1);
+            enc.buf(&act_buf, 0, 2);
+            if fused {
+                let tra = TopkRoute5Args {
+                    logits_off: b.rlog,
+                    bias_off: 0,
+                    sel_off: b.sel,
+                    t: t as u32,
+                    wscale: 1.25,
+                    perm_off: b.perm,
+                    inv_off: b.inv,
+                    aw_off: b.aw,
+                    ind_off: b.ind,
+                    gu_y64: (FF / 32) as u32,
+                    dn_y64: (E / 64) as u32,
+                    gu_y32: (FF / 8) as u32,
+                    dn_y32: (E / 16) as u32,
+                    gu_y16: (FF / 16) as u32,
+                    dn_y16: (E / 32) as u32,
+                    tiles_off: tl_offs,
+                };
+                enc.pso(&gpu.pso("k_moe_topk_route5"));
+                enc.bytes(&tra, 5);
+                enc.dispatch((1, 1, 1), 1024);
+            } else {
+                let ta = TopkBArgs {
+                    logits_off: b.rlog,
+                    bias_off: 0,
+                    sel_off: b.sel,
+                    t: t as u32,
+                    wscale: 1.25,
+                    pad: [0; 3],
+                };
+                enc.pso(&gpu.pso("k_topk_b"));
+                enc.bytes(&ta, 5);
+                enc.dispatch((t, 1, 1), 32);
+                enc.barrier();
+                let ra = Route5Args {
+                    sel_off: b.sel,
+                    t: t as u32,
+                    perm_off: b.perm,
+                    inv_off: b.inv,
+                    aw_off: b.aw,
+                    ind_off: b.ind,
+                    gu_y64: (FF / 32) as u32,
+                    dn_y64: (E / 64) as u32,
+                    gu_y32: (FF / 8) as u32,
+                    dn_y32: (E / 16) as u32,
+                    gu_y16: (FF / 16) as u32,
+                    dn_y16: (E / 32) as u32,
+                    tiles_off: tl_offs,
+                    pad: [0; 3],
+                };
+                enc.pso(&gpu.pso("k_moe_route5"));
+                enc.bytes(&ra, 5);
+                enc.dispatch((1, 1, 1), 1024);
+            }
+            enc.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            Engine::assert_cmd_ok(&cb, if fused { "k_moe_topk_route5" } else { "k_moe_route5" });
+
+            let words =
+                unsafe { std::slice::from_raw_parts(act_buf.contents().as_ptr() as *const u32, b.end as usize) };
+            let floats =
+                unsafe { std::slice::from_raw_parts(act_buf.contents().as_ptr() as *const f32, b.end as usize) };
+
+            let mut cnt = [0u32; NEXP];
+            let mut sel_exp = vec![0usize; t * TOPK];
+            let mut sel_wt = vec![0u32; t * TOPK];
+            for row in 0..t {
+                for k in 0..TOPK {
+                    let e = floats[b.sel as usize + row * 16 + k] as usize;
+                    let w = words[b.sel as usize + row * 16 + TOPK + k];
+                    cnt[e] += 1;
+                    sel_exp[row * TOPK + k] = e;
+                    sel_wt[row * TOPK + k] = w;
+                }
+            }
+            let mut off = [0u32; NEXP];
+            let mut s = 0u32;
+            let mut want_tiles: [Vec<[u32; 4]>; NTC_PF5] = Default::default();
+            for e in 0..NEXP {
+                off[e] = s;
+                let c = cnt[e];
+                s += c;
+                let d = moe_prefill_5bucket_decompose(c);
+                for j in 0..d.n128_full {
+                    want_tiles[0].push([e as u32, off[e] + j * 128, 128, 0]);
+                }
+                if d.n128_tail > 0 {
+                    want_tiles[0].push([e as u32, off[e] + d.n128_full * 128, d.n128_tail, 0]);
+                }
+                for (idx, &(rel, tcnt)) in d.cls_tiles.iter().enumerate() {
+                    if tcnt > 0 {
+                        want_tiles[idx + 1].push([e as u32, off[e] + rel, tcnt, 0]);
+                    }
+                }
+            }
+            assert_eq!(s, (t * TOPK) as u32);
+
+            for c in 0..NTC_PF5 {
+                let ts = want_tiles[c].len() as u32;
+                let gu_ind = &words[b.ind as usize + c * 4..b.ind as usize + c * 4 + 4];
+                let dn_ind = &words[b.ind as usize + 4 * NTC_PF5 + c * 4..b.ind as usize + 4 * NTC_PF5 + c * 4 + 4];
+                let want_ind = match c {
+                    0 | 1 => ([ts, (FF / 32) as u32, 1, ts], [ts, (E / 64) as u32, 1, ts]),
+                    2 => (
+                        [if ts > 0 { (FF / 8) as u32 } else { 0 }, ts, 1, ts],
+                        [if ts > 0 { (E / 16) as u32 } else { 0 }, ts, 1, ts],
+                    ),
+                    3 | 4 => (
+                        [if ts > 0 { (FF / 16) as u32 } else { 0 }, ts, 1, ts],
+                        [if ts > 0 { (E / 32) as u32 } else { 0 }, ts, 1, ts],
+                    ),
+                    _ => unreachable!(),
+                };
+                assert_eq!(gu_ind, want_ind.0, "GU ind mismatch at t={t} fused={fused} class={c}");
+                assert_eq!(dn_ind, want_ind.1, "DN ind mismatch at t={t} fused={fused} class={c}");
+                for (ti, want_tl) in want_tiles[c].iter().enumerate() {
+                    let base = tl_offs[c] as usize + ti * 4;
+                    assert_eq!(&words[base..base + 4], want_tl, "tile[{c}][{ti}] mismatch at t={t} fused={fused}");
+                }
+            }
+
+            let mut seen_slot = vec![false; t * TOPK];
+            for i in 0..(t * TOPK) {
+                let slot = words[b.inv as usize + i] as usize;
+                let e = sel_exp[i];
+                assert!(
+                    slot >= off[e] as usize && slot < (off[e] + cnt[e]) as usize,
+                    "inv[{i}]={slot} outside expert {e} range at t={t}"
+                );
+                assert!(!seen_slot[slot], "duplicate slot {slot} at t={t}");
+                seen_slot[slot] = true;
+                assert_eq!(words[b.perm as usize + slot] as usize, i / TOPK);
+                assert_eq!(words[b.aw as usize + slot], sel_wt[i]);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple M5 Metal 4 GPU"]
+fn prefill_5bucket_sg2_kernels_match_dec_sg4_bit_for_bit() {
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
+    let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+        eprintln!("skipping M5 5-bucket prefill MoE parity test: no Metal device");
+        return;
+    };
+    if !dev.name().to_string().contains("M5") {
+        eprintln!("skipping M5 5-bucket prefill MoE parity test on non-M5 device `{}`", dev.name());
+        return;
+    }
+    let src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let klist = ["k_moe_dec_sg4", "k_moe_sg2_t32", "k_moe_sg2_t16", "k_moe_sg2_t8"];
+    let gpu = Gpu::new_with_lang(&src, &klist, true);
+    let seed = std::cell::Cell::new(0x243f_6a88_85a3_08d3u64);
+    let rnd = || {
+        let mut x = seed.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        seed.set(x);
+        x
+    };
+    for wtype in [T_Q4_K, T_Q5_0, T_Q8_0, T_Q6_K, T_NV4] {
+        let (blk, bytes) = match wtype {
+            T_Q8_0 => (32, 34),
+            T_Q5_0 => (32, 22),
+            T_Q4_K => (256, 144),
+            T_Q6_K => (256, 210),
+            T_NV4 => (32, 18),
+            _ => unreachable!(),
+        };
+        for situ in [false, true] {
+            let k_moe = if situ { E } else { FF };
+            let nrows = if situ { 2 * FF } else { E };
+            let row_bytes = (k_moe / blk) * bytes;
+            let nexp = 3usize;
+            let mut w: Vec<u8> = (0..nexp * nrows * row_bytes).map(|_| rnd() as u8).collect();
+            let f16_scale = |r: u64| (0x1800u16 | (r as u16 & 0x03ff) | (((r >> 11) as u16 & 1) << 15)).to_le_bytes();
+            for chunk in w.chunks_mut(bytes) {
+                match wtype {
+                    T_Q8_0 | T_Q5_0 => chunk[0..2].copy_from_slice(&f16_scale(rnd())),
+                    T_Q4_K => {
+                        chunk[0..2].copy_from_slice(&f16_scale(rnd()));
+                        chunk[2..4].copy_from_slice(&f16_scale(rnd()));
+                    }
+                    T_Q6_K => {
+                        chunk[208..210].copy_from_slice(&f16_scale(rnd()));
+                        for sc in &mut chunk[192..208] {
+                            *sc = ((rnd() % 9) as i8 - 4) as u8;
+                        }
+                    }
+                    T_NV4 => {
+                        chunk[0] = 0x20 | (rnd() as u8 & 0x17);
+                        chunk[1] = 0x20 | ((rnd() >> 8) as u8 & 0x17);
+                        for q in &mut chunk[2..18] {
+                            if *q == 0 {
+                                *q = 0x21;
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let gs_lo = w.len() as u32;
+            if wtype == T_NV4 {
+                for e_idx in 0..nexp {
+                    let gs = 0.0625f32 * (1.0f32 + 0.25f32 * e_idx as f32);
+                    w.extend_from_slice(&gs.to_le_bytes());
+                }
+            }
+            let wbuf = gpu.buffer_with(&w);
+            let expert_bytes = nrows * row_bytes;
+
+            for (kname, cb_blocks, counts) in [
+                ("k_moe_sg2_t8", if situ { FF / 16 } else { E / 32 }, [1usize, 7, 8]),
+                ("k_moe_sg2_t16", if situ { FF / 16 } else { E / 32 }, [9usize, 15, 16]),
+                ("k_moe_sg2_t32", if situ { FF / 8 } else { E / 16 }, [17usize, 25, 32]),
+            ] {
+                let total_as: usize = counts.iter().sum();
+                let x_words = (total_as * k_moe).div_ceil(2);
+                let aw_off = x_words;
+                let tiles_off = aw_off + total_as;
+                let ntiles_off = tiles_off + counts.len() * 4;
+                let out_off = ntiles_off + 4;
+                let ldo = if situ { FF } else { E };
+                let out_words = (total_as * ldo).div_ceil(2);
+                let mut arena = vec![0u32; out_off + out_words + 64];
+                for word in arena.iter_mut().take(x_words) {
+                    let h0 = 0x3400u32 | (rnd() as u32 & 0x3ff);
+                    let h1 = 0x3400u32 | ((rnd() >> 16) as u32 & 0x3ff);
+                    *word = h0 | (h1 << 16);
+                }
+                for i in 0..total_as {
+                    arena[aw_off + i] = (0.125f32 + 0.03f32 * (i % 5) as f32).to_bits();
+                }
+                let mut as0 = 0usize;
+                for (ti, &cnt) in counts.iter().enumerate() {
+                    arena[tiles_off + ti * 4] = ti as u32;
+                    arena[tiles_off + ti * 4 + 1] = as0 as u32;
+                    arena[tiles_off + ti * 4 + 2] = cnt as u32;
+                    arena[tiles_off + ti * 4 + 3] = 0;
+                    as0 += cnt;
+                }
+                arena[ntiles_off] = counts.len() as u32;
+
+                let run = |pso: &str, cbs: usize, tg: usize, poison: u32| -> Vec<u32> {
+                    let mut ar = arena.clone();
+                    ar[out_off..out_off + out_words].fill(poison);
+                    ar[out_off + out_words..].fill(0x7fc0_cafe);
+                    let abuf =
+                        gpu.buffer_with(unsafe { std::slice::from_raw_parts(ar.as_ptr() as *const u8, ar.len() * 4) });
+                    let ma = MoeGemmHArgs {
+                        w_lo: 0,
+                        w_hi: 0,
+                        expert_bytes: expert_bytes as u32,
+                        row_bytes: row_bytes as u32,
+                        wtype,
+                        nrows: nrows as u32,
+                        k: k_moe as u32,
+                        xh_off: 0,
+                        tiles_off: tiles_off as u32,
+                        ntiles_off: ntiles_off as u32,
+                        out_off: out_off as u32,
+                        ldo: ldo as u32,
+                        situ: situ as u32,
+                        aw_off: aw_off as u32,
+                        beta: 1.5,
+                        lbeta: 25.0,
+                        gs_lo: if wtype == T_NV4 { gs_lo } else { 0 },
+                        gs_hi: 0,
+                        pad0: 0,
+                        pad1: 0,
+                    };
+                    let cb = gpu.cmd();
+                    let enc = Enc::new(&cb);
+                    enc.pso(&gpu.pso(pso));
+                    enc.buf(&wbuf, 0, 0);
+                    enc.buf(&abuf, 0, 2);
+                    enc.bytes(&ma, 5);
+                    enc.dispatch((cbs, counts.len(), 1), tg);
+                    enc.end();
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    Engine::assert_cmd_ok(&cb, pso);
+                    let ptr = abuf.contents().as_ptr() as *const u32;
+                    let guard = unsafe { std::slice::from_raw_parts(ptr.add(out_off + out_words), 64) };
+                    assert!(guard.iter().all(|&u| u == 0x7fc0_cafe), "{pso} overwrote guard word");
+                    unsafe { std::slice::from_raw_parts(ptr.add(out_off), out_words).to_vec() }
+                };
+                let want = run("k_moe_dec_sg4", if situ { FF / 8 } else { E / 16 }, 128, 0x7fc0_dead);
+                let got = run(kname, cb_blocks, 64, 0x7fc0_beef);
+                assert_eq!(got, want, "{kname} mismatch vs k_moe_dec_sg4 at wtype={wtype} situ={situ}");
+            }
+        }
+    }
+}

@@ -151,9 +151,21 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "moe_prefill_5bucket_metal_compile_and_gpu_route_parity",
+            "tests/nightly.sh",
+            "engine::tests::moe_prefill_5bucket_metal_compile_and_gpu_route_parity",
+        ),
+        (
+            "src/engine/tests.rs",
             "paged_verify_kv_snapshot_and_restore_covers_all_48_loop_passes",
             ".github/workflows/nightly.yml",
             "engine::tests::paged_verify_kv_snapshot_and_restore_covers_all_48_loop_passes",
+        ),
+        (
+            "src/engine/tests.rs",
+            "prefill_5bucket_sg2_kernels_match_dec_sg4_bit_for_bit",
+            "tests/nightly.sh",
+            "engine::tests::prefill_5bucket_sg2_kernels_match_dec_sg4_bit_for_bit",
         ),
         (
             "src/engine/tests.rs",

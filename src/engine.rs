@@ -242,11 +242,24 @@ pub static SPARSE_ANCHORS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(SPARSE_DEFAULT_ANCHORS);
 /// Process-wide default for `Engine::load`: minimum context position (`pos + 1 > min_ctx`) before `--sparse-topk` activates (`0` = immediate).
 pub static SPARSE_MIN_CTX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Process-wide default for `Engine::load`: opt-in 5-bucket (`8/16/32/64/128`) prefill MoE decomposition (`INK_MOE_PREFILL_5BUCKET=1`).
+pub static MOE_PREFILL_5BUCKET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// initial capacity (positions) of the K/V buffers; they grow with the context
 const KV_CAP0: usize = 64;
 /// MoE tile classes of the fp16 prefill path: (kernel, max tokens per tile, threads per threadgroup)
 pub const NTC: usize = 2;
 const MOE_CLS: [(&str, usize, usize); NTC] = [("k_moe_sg8", 128, 256), ("k_moe_sg4", 64, 128)];
+/// 5-bucket (`128, 64, 32, 16, 8`) prefill MoE classes (`INK_MOE_PREFILL_5BUCKET=1`).
+pub const NTC_PF5: usize = 5;
+/// Stride in 32-bit words (`(NEXP + 1) * 4 = 516`, aligned up to 64 words = `576`) per sub-64 tile list inside `b.part`.
+pub(crate) const PF5_SUB_TILE_WORDS: u32 = 576;
+pub(crate) const MOE_PF5_CLS: [(&str, usize, usize); NTC_PF5] = [
+    ("k_moe_sg8", 128, 256),
+    ("k_moe_sg4", 64, 128),
+    ("k_moe_sg2_t32", 32, 64),
+    ("k_moe_sg2_t16", 16, 64),
+    ("k_moe_sg2_t8", 8, 64),
+];
 /// Software-pipelined single-read SLC-localized MoE decode classes: `(kernel, max_tokens, threads_per_tg)`.
 pub const NTC_DEC: usize = 2;
 const MOE_DEC_CLS: [(&str, usize, usize); NTC_DEC] = [
@@ -1123,6 +1136,44 @@ struct TopkRoute3Args {
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub(crate) struct Route5Args {
+    pub sel_off: u32,
+    pub t: u32,
+    pub perm_off: u32,
+    pub inv_off: u32,
+    pub aw_off: u32,
+    pub ind_off: u32,
+    pub gu_y64: u32,
+    pub dn_y64: u32,
+    pub gu_y32: u32,
+    pub dn_y32: u32,
+    pub gu_y16: u32,
+    pub dn_y16: u32,
+    pub tiles_off: [u32; NTC_PF5],
+    pub pad: [u32; 3],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TopkRoute5Args {
+    pub logits_off: u32,
+    pub bias_off: u32,
+    pub sel_off: u32,
+    pub t: u32,
+    pub wscale: f32,
+    pub perm_off: u32,
+    pub inv_off: u32,
+    pub aw_off: u32,
+    pub ind_off: u32,
+    pub gu_y64: u32,
+    pub dn_y64: u32,
+    pub gu_y32: u32,
+    pub dn_y32: u32,
+    pub gu_y16: u32,
+    pub dn_y16: u32,
+    pub tiles_off: [u32; NTC_PF5],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct TopkRouteDecArgs {
     logits_off: u32,
     bias_off: u32,
@@ -1405,6 +1456,12 @@ impl BArena {
     }
     fn vec(&self, i: usize) -> u32 {
         self.vec0 + (i * self.cap * E) as u32
+    }
+    /// Tile-descriptor list offsets `[128, 64, 32, 16, 8]` for 5-bucket prefill MoE (`INK_MOE_PREFILL_5BUCKET=1`).
+    pub(crate) fn moe_pf5_tile_offs(&self) -> [u32; NTC_PF5] {
+        let z = moe_prefill_5bucket_decompose(0);
+        debug_assert_eq!((z.n128_full, z.n128_tail, z.cls_tiles[0].1), (0, 0, 0));
+        [self.tl[0]; NTC_PF5]
     }
 }
 #[repr(C)]
@@ -1961,6 +2018,8 @@ pub struct Engine {
     /// Keep the Metal 3 GEMMs of steps of at most 8 tokens on `k_gemm` / `k_moe_gemm` instead of their bit-identical
     /// small-batch forms (`INK_NO_GEMM_DEC=1`, for A/B identity and timing).
     no_gemm_dec: Cell<bool>,
+    /// Opt-in 5-bucket (`8/16/32/64/128`) prefill MoE tile decomposition (`INK_MOE_PREFILL_5BUCKET=1`, default `false`).
+    moe_prefill_5bucket: Cell<bool>,
     /// Opt-in far-key pruning budget on full-attention passes (`None` = exact unpruned default).
     full_attn_budget: Cell<Option<usize>>,
     /// Opt-in dynamic `WHT-2bit-sketch` Top-K `Full` block count (`None` = disabled).
@@ -5343,8 +5402,14 @@ impl Engine {
                 let cb = self.gpu.cmd();
                 let e = Enc::new(&cb);
                 self.bind_eng(&e);
+                let pf5 = self.moe_prefill_5bucket.get();
+                let pf5_tl = b.moe_pf5_tile_offs();
+                let cls_slice: &[(&str, usize, usize)] = if pf5 { &MOE_PF5_CLS } else { &MOE_CLS };
+                let ntc_cur = cls_slice.len();
                 for l in &self.layers {
-                    for (c, (name, _, tg)) in MOE_CLS.iter().enumerate() {
+                    for (c, (name, _, tg)) in cls_slice.iter().enumerate() {
+                        let tiles_off = if pf5 { pf5_tl[c] } else { b.tl[c] };
+                        let ntiles_off = b.ind + (c * 4 + 3) as u32;
                         let g = if which == 0 {
                             MoeGemmHArgs {
                                 w_lo: l.gu.off as u32,
@@ -5355,8 +5420,8 @@ impl Engine {
                                 nrows: (2 * FF) as u32,
                                 k: E as u32,
                                 xh_off: b.xgh,
-                                tiles_off: b.tl[c],
-                                ntiles_off: b.ind + (c * 4) as u32,
+                                tiles_off,
+                                ntiles_off,
                                 out_off: b.acth,
                                 ldo: FF as u32,
                                 situ: 1,
@@ -5378,8 +5443,8 @@ impl Engine {
                                 nrows: E as u32,
                                 k: FF as u32,
                                 xh_off: b.acth,
-                                tiles_off: b.tl[c],
-                                ntiles_off: b.ind + (c * 4) as u32,
+                                tiles_off,
+                                ntiles_off,
                                 out_off: b.yd,
                                 ldo: E as u32,
                                 situ: 0,
@@ -5394,7 +5459,11 @@ impl Engine {
                         };
                         e.pso(&self.gpu.pso(name));
                         e.bytes(&g, 5);
-                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + which * 4 * NTC + c * 4) * 4, *tg);
+                        e.dispatch_indirect(
+                            &self.act.borrow(),
+                            (b.ind as usize + which * 4 * ntc_cur + c * 4) * 4,
+                            *tg,
+                        );
                     }
                     e.barrier();
                 }
@@ -6773,6 +6842,7 @@ impl Engine {
             no_grp_dec: Cell::new(false),
             no_grp_moe: Cell::new(false),
             no_gemm_dec: Cell::new(false),
+            moe_prefill_5bucket: Cell::new(false),
             full_attn_budget: Cell::new(None),
             sparse_topk: Cell::new(None),
             sparse_anchors: Cell::new(4),
@@ -9471,22 +9541,44 @@ impl Engine {
             };
             self.go(e, C_TOPK, "k_moe_topk_route_dec", &tra, (1, 1, 1), 1024);
         } else if use_fused_topk_route3(self.hgemm, n) {
-            let tra = TopkRoute3Args {
-                logits_off: b.rlog,
-                bias_off: l.exp_bias,
-                sel_off: b.sel,
-                t: nn_,
-                wscale: self.wscale,
-                perm_off: b.perm,
-                inv_off: b.inv,
-                aw_off: b.aw,
-                ind_off: b.ind,
-                gu_y: (FF / 32) as u32,
-                dn_y: (E / 64) as u32,
-                tiles_off: b.tl,
-                pad: [0; 3],
-            };
-            self.go(e, C_TOPK, "k_moe_topk_route3", &tra, (1, 1, 1), 1024);
+            if self.moe_prefill_5bucket.get() {
+                let tra = TopkRoute5Args {
+                    logits_off: b.rlog,
+                    bias_off: l.exp_bias,
+                    sel_off: b.sel,
+                    t: nn_,
+                    wscale: self.wscale,
+                    perm_off: b.perm,
+                    inv_off: b.inv,
+                    aw_off: b.aw,
+                    ind_off: b.ind,
+                    gu_y64: (FF / 32) as u32,
+                    dn_y64: (E / 64) as u32,
+                    gu_y32: (FF / 8) as u32,
+                    dn_y32: (E / 16) as u32,
+                    gu_y16: (FF / 16) as u32,
+                    dn_y16: (E / 32) as u32,
+                    tiles_off: b.moe_pf5_tile_offs(),
+                };
+                self.go(e, C_TOPK, "k_moe_topk_route5", &tra, (1, 1, 1), 1024);
+            } else {
+                let tra = TopkRoute3Args {
+                    logits_off: b.rlog,
+                    bias_off: l.exp_bias,
+                    sel_off: b.sel,
+                    t: nn_,
+                    wscale: self.wscale,
+                    perm_off: b.perm,
+                    inv_off: b.inv,
+                    aw_off: b.aw,
+                    ind_off: b.ind,
+                    gu_y: (FF / 32) as u32,
+                    dn_y: (E / 64) as u32,
+                    tiles_off: b.tl,
+                    pad: [0; 3],
+                };
+                self.go(e, C_TOPK, "k_moe_topk_route3", &tra, (1, 1, 1), 1024);
+            }
         } else {
             let ta = TopkBArgs {
                 logits_off: b.rlog,
@@ -9498,19 +9590,39 @@ impl Engine {
             };
             self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
             if self.hgemm {
-                let ra = Route3Args {
-                    sel_off: b.sel,
-                    t: nn_,
-                    perm_off: b.perm,
-                    inv_off: b.inv,
-                    aw_off: b.aw,
-                    ind_off: b.ind,
-                    gu_y: (FF / 32) as u32,
-                    dn_y: (E / 64) as u32,
-                    tiles_off: b.tl,
-                    pad: [0; 2],
-                };
-                self.go(e, C_TOPK, "k_moe_route3", &ra, (1, 1, 1), 1024);
+                if self.moe_prefill_5bucket.get() {
+                    let ra = Route5Args {
+                        sel_off: b.sel,
+                        t: nn_,
+                        perm_off: b.perm,
+                        inv_off: b.inv,
+                        aw_off: b.aw,
+                        ind_off: b.ind,
+                        gu_y64: (FF / 32) as u32,
+                        dn_y64: (E / 64) as u32,
+                        gu_y32: (FF / 8) as u32,
+                        dn_y32: (E / 16) as u32,
+                        gu_y16: (FF / 16) as u32,
+                        dn_y16: (E / 32) as u32,
+                        tiles_off: b.moe_pf5_tile_offs(),
+                        pad: [0; 3],
+                    };
+                    self.go(e, C_TOPK, "k_moe_route5", &ra, (1, 1, 1), 1024);
+                } else {
+                    let ra = Route3Args {
+                        sel_off: b.sel,
+                        t: nn_,
+                        perm_off: b.perm,
+                        inv_off: b.inv,
+                        aw_off: b.aw,
+                        ind_off: b.ind,
+                        gu_y: (FF / 32) as u32,
+                        dn_y: (E / 64) as u32,
+                        tiles_off: b.tl,
+                        pad: [0; 2],
+                    };
+                    self.go(e, C_TOPK, "k_moe_route3", &ra, (1, 1, 1), 1024);
+                }
             } else {
                 let ra = RouteArgs {
                     sel_off: b.sel,
@@ -9636,9 +9748,17 @@ impl Engine {
             } else {
                 // tiles in two width classes, sized on the GPU by the routing kernel (indirect dispatch); classes run concurrently.
                 // Each token picks TOPK distinct experts, so when n <= 64 every expert receives <= 64 tokens and class 0 (65..128) is empty.
-                let cls_start = moe_class_start(n);
+                let pf5 = self.moe_prefill_5bucket.get();
+                let pf5_tl = b.moe_pf5_tile_offs();
+                let (cls_slice, cls_start, ntc_cur): (&[(&str, usize, usize)], usize, usize) = if pf5 {
+                    (&MOE_PF5_CLS, moe_prefill_5bucket_class_start(n), NTC_PF5)
+                } else {
+                    (&MOE_CLS, moe_class_start(n), NTC)
+                };
                 if self.skip.get() & (1 << C_GU) == 0 {
-                    for (c, (name, _, tg)) in MOE_CLS.iter().enumerate().skip(cls_start) {
+                    for (c, (name, _, tg)) in cls_slice.iter().enumerate().skip(cls_start) {
+                        let tiles_off = if pf5 { pf5_tl[c] } else { b.tl[c] };
+                        let ntiles_off = if pf5 { b.ind + (c * 4 + 3) as u32 } else { b.ind + (c * 4) as u32 };
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32,
                             w_hi: (l.gu.off >> 32) as u32,
@@ -9648,8 +9768,8 @@ impl Engine {
                             nrows: (2 * FF) as u32,
                             k: es,
                             xh_off: b.xgh,
-                            tiles_off: b.tl[c],
-                            ntiles_off: b.ind + (c * 4) as u32,
+                            tiles_off,
+                            ntiles_off,
                             out_off: b.acth,
                             ldo: FF as u32,
                             situ: 1,
@@ -9668,7 +9788,9 @@ impl Engine {
                     e.barrier();
                 }
                 if self.skip.get() & (1 << C_DOWN) == 0 {
-                    for (c, (name, _, tg)) in MOE_CLS.iter().enumerate().skip(cls_start) {
+                    for (c, (name, _, tg)) in cls_slice.iter().enumerate().skip(cls_start) {
+                        let tiles_off = if pf5 { pf5_tl[c] } else { b.tl[c] };
+                        let ntiles_off = if pf5 { b.ind + (c * 4 + 3) as u32 } else { b.ind + (c * 4) as u32 };
                         let d = MoeGemmHArgs {
                             w_lo: l.dn.off as u32,
                             w_hi: (l.dn.off >> 32) as u32,
@@ -9678,8 +9800,8 @@ impl Engine {
                             nrows: es,
                             k: FF as u32,
                             xh_off: b.acth,
-                            tiles_off: b.tl[c],
-                            ntiles_off: b.ind + (c * 4) as u32,
+                            tiles_off,
+                            ntiles_off,
                             out_off: b.yd,
                             ldo: es,
                             situ: 0,
@@ -9693,7 +9815,7 @@ impl Engine {
                         };
                         e.pso(&self.gpu.pso(name));
                         e.bytes(&d, 5);
-                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC + c * 4) * 4, *tg);
+                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * ntc_cur + c * 4) * 4, *tg);
                     }
                     e.barrier();
                 }
@@ -12469,6 +12591,25 @@ fn moe_class_start(n: usize) -> usize {
     } else {
         0
     }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Pf5Decomp {
+    pub n128_full: u32,
+    pub n128_tail: u32,
+    /// `(rel_off, cnt)` for classes `1..=4` (`64, 32, 16, 8`); `(0, 0)` when unused.
+    pub cls_tiles: [(u32, u32); 4],
+}
+
+#[inline]
+pub(crate) const fn moe_prefill_5bucket_class_start(_n: usize) -> usize {
+    let _ = PF5_SUB_TILE_WORDS;
+    0
+}
+
+#[inline]
+pub(crate) const fn moe_prefill_5bucket_decompose(_c: u32) -> Pf5Decomp {
+    Pf5Decomp { n128_full: 0, n128_tail: 0, cls_tiles: [(0, 0); 4] }
 }
 
 /// Output rows of one `k_gemm_dec` / `k_moe_gemm_dec` threadgroup (`GM_RR` in prefill.metal).

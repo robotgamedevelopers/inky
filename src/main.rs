@@ -696,6 +696,7 @@ fn parse_serve(
         response_timeout: serve::DEFAULT_RESPONSE_TIMEOUT,
         queue_wait: serve::DEFAULT_QUEUE_WAIT_TIMEOUT,
         gpu_step_timeout: serve::DEFAULT_GPU_STEP_TIMEOUT,
+        moe_prefill_5bucket: false,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
@@ -1521,6 +1522,7 @@ mod cli_tests {
         assert!(!o.request_fairness);
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(300));
         assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(30));
+        assert!(!o.moe_prefill_5bucket);
 
         let mut o = serve_args(&["--kv-stitch"]).unwrap();
         apply_ink_switches(&mut o, |name| match name {
@@ -1532,6 +1534,7 @@ mod cli_tests {
             "INK_REQUEST_FAIRNESS" => set("1"),
             "INK_QUEUE_WAIT_SECS" => set("120"),
             "INK_GPU_STEP_TIMEOUT_SECS" => set("300"),
+            "INK_MOE_PREFILL_5BUCKET" => set("1"),
             _ => unset(),
         })
         .unwrap();
@@ -1543,6 +1546,7 @@ mod cli_tests {
         assert!(o.request_fairness);
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(120));
         assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(300));
+        assert!(o.moe_prefill_5bucket);
 
         let mut o = serve_args(&[]).unwrap();
         let err = apply_ink_switches(&mut o, |name| if name == "INK_CARD_LEASE_SECS" { set("3601") } else { unset() });
@@ -1624,6 +1628,40 @@ mod cli_tests {
         }
         assert!(!USAGE.contains("INK_GPU_STEP_TIMEOUT_SECS"));
         assert!(!SERVE_USAGE.contains("INK_GPU_STEP_TIMEOUT_SECS"));
+    }
+
+    #[test]
+    fn ink_moe_prefill_5bucket_switch_defaults_off_and_validates_zero_or_one() {
+        let mut o = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o, |_| unset()).unwrap();
+        assert!(!o.moe_prefill_5bucket);
+
+        for (raw, want) in [("0", false), ("1", true)] {
+            let mut o = serve_args(&[]).unwrap();
+            apply_ink_switches(&mut o, |name| if name == "INK_MOE_PREFILL_5BUCKET" { set(raw) } else { unset() })
+                .unwrap();
+            assert_eq!(o.moe_prefill_5bucket, want, "{raw:?}");
+        }
+
+        for bad in ["2", "-1", "true", "false", "yes", "on", ""] {
+            let mut o = serve_args(&[]).unwrap();
+            let err =
+                apply_ink_switches(&mut o, |name| if name == "INK_MOE_PREFILL_5BUCKET" { set(bad) } else { unset() });
+            assert_eq!(err.err().as_deref(), Some("INK_MOE_PREFILL_5BUCKET must be 0 or 1"), "{bad:?}");
+        }
+
+        let mut o = serve_args(&[]).unwrap();
+        let err =
+            apply_ink_switches(&mut o, |name| if name == "INK_MOE_PREFILL_5BUCKET" { non_unicode() } else { unset() });
+        assert_eq!(err.err().as_deref(), Some("INK_MOE_PREFILL_5BUCKET must be valid UTF-8"));
+
+        for flag in ["--moe-prefill-5bucket", "--prefill-moe-5bucket"] {
+            let err = serve_args(&[flag]).err().unwrap();
+            assert!(err.starts_with(&format!("unknown serve option {flag}")), "{err}");
+            assert!(!SERVE_USAGE.contains(flag), "{flag} must not appear in serve --help");
+        }
+        assert!(!USAGE.contains("INK_MOE_PREFILL_5BUCKET"));
+        assert!(!SERVE_USAGE.contains("INK_MOE_PREFILL_5BUCKET"));
     }
 
     #[test]
