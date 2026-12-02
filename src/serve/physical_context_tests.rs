@@ -50,7 +50,19 @@ fn physical_context_clamps_both_apis_before_they_start_streaming() {
                     let submitted = scheduler.join().unwrap();
                     let response = String::from_utf8(out).unwrap();
                     let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-                    if let Some(budget) = expected_budget {
+                    if messages_api {
+                        // This lane is 67 tokens, under the messages reply floor, so the request is a
+                        // finished 400 and never a scheduler job. Chat still clamps below.
+                        assert_eq!(submitted, None, "refused messages request reached the scheduler");
+                        assert!(headers.starts_with("HTTP/1.1 400 "), "{headers}");
+                        assert!(headers.contains("application/json"), "{headers}");
+                        assert!(headers.contains("Content-Length:"), "{headers}");
+                        let message = serde_json::from_str::<Value>(body).unwrap()["error"]["message"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        assert!(message.contains("prompt is too long:"), "{message}");
+                    } else if let Some(budget) = expected_budget {
                         assert_eq!(submitted, Some((prompt_len, budget, 0.5)));
                         assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
                         assert_eq!(headers.contains("text/event-stream"), stream);
