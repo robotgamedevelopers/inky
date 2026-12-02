@@ -35,6 +35,7 @@ mod scheduler_trace;
 mod dispatch_trace;
 mod live;
 mod step;
+mod think_cap;
 mod timing;
 use live::{LaneView, LiveCounters, StepPhase};
 use block_cache::{
@@ -69,7 +70,7 @@ pub struct ServeOpts {
     pub key: Option<String>,
     /// requests waiting beyond this many are refused with 429
     pub queue: usize,
-    /// default hard cap on thinking tokens before forcing `<|end_message|>` (`0` = unlimited)
+    /// default hard cap on thinking tokens before the forced close in `think_cap` (`0` = unlimited)
     pub thinking_budget: usize,
     /// default adaptive LoopCD-Logits contrast weight in `[0, 4]` (`0.0` = disabled)
     pub loopcd_omega: f32,
@@ -233,6 +234,10 @@ struct Job {
     top_p: f32,
     seed: u64,
     thinking_budget: usize,
+    /// Answer tokens kept free after a forced thinking close (`think_cap`).
+    answer_room: usize,
+    /// Forced thinking close sequence; empty means `[<|end_message|>, <|message_model|>]`.
+    think_close: Arc<[u32]>,
     loopcd_omega: f32,
     cache_namespace: u64,
     /// The conversation that owns any approximate saved work this request makes or resumes: a hash of its
@@ -277,6 +282,8 @@ impl Job {
             top_p,
             seed,
             thinking_budget,
+            answer_room: think_cap::DEFAULT_ANSWER_ROOM,
+            think_close: Arc::from([]),
             loopcd_omega,
             cache_namespace,
             approx_owner: 0,
@@ -290,6 +297,12 @@ impl Job {
     /// Bind this request's approximate saved work to its conversation: the twin namespace `approx_twin` derives
     /// from the secret namespace salt, this request's auth namespace and its full `X-Inky-Card-Id` (`owner_id`,
     /// None when absent or over 128 bytes).
+    fn with_think_cap(mut self, policy: &think_cap::ThinkCapPolicy) -> Self {
+        self.answer_room = policy.answer_room;
+        self.think_close = policy.close.clone();
+        self
+    }
+
     fn with_card_owner(mut self, salt: &str, owner_id: Option<&str>, has_tools: bool) -> Self {
         let card_owner = block_cache::approx_twin(salt, self.cache_namespace, owner_id);
         if card_owner != 0 {
@@ -417,9 +430,10 @@ impl StitchTelemetry {
     }
 }
 
-/// Hard thinking-token budget state machine (chadlyb/erisinky): after `budget` tokens inside
-/// `<|content_thinking|>`, forces `<|end_message|>` and bans `<|content_thinking|>` for the rest of the reply.
-#[derive(Clone, Copy, Debug, Default)]
+/// Hard thinking-token budget state machine. After `budget` tokens inside `<|content_thinking|>` it forces the
+/// close sequence (see `think_cap`: optional bridge, `<|end_message|>`, `<|message_model|>`) one token per step,
+/// then bans `<|content_thinking|>` for the rest of the reply so the model continues into its answer or tool call.
+#[derive(Clone, Debug, Default)]
 struct ThinkBudget {
     budget: usize,
     in_think: bool,
@@ -430,22 +444,70 @@ struct ThinkBudget {
     mode: u8,
     role_stopped: bool,
     answer_tokens: usize,
+    /// Forced close sequence; empty means `[<|end_message|>, <|message_model|>]`.
+    close: Arc<[u32]>,
+    /// Tokens of `close` still to force (consumed from the front).
+    forcing: std::collections::VecDeque<u32>,
+    /// Answer/tool body tokens emitted after the forced close.
+    cap_answer_tokens: usize,
+    /// A `<|content_invoke_tool_json|>` followed the forced close.
+    cap_tool_call: bool,
+    /// Answer room lowered `budget`; published once, when the turn first enters thinking.
+    clamped: bool,
+    /// The turn opened `<|content_thinking|>` at least once.
+    entered_think: bool,
+    /// Counter deltas not yet published to `LiveCounters`.
+    unpublished_answer: u64,
+    unpublished_tool: bool,
+    unpublished_clamp: bool,
 }
 
 impl ThinkBudget {
     fn new(budget: usize) -> Self {
         Self { budget, ..Self::default() }
     }
+    /// The budget `requested` lowered for answer room within `max_gen` (see `think_cap::effective_budget`).
+    fn with_policy(requested: usize, max_gen: usize, answer_room: usize, close: Arc<[u32]>) -> Self {
+        let close_len = if close.is_empty() { 2 } else { close.len() };
+        match think_cap::effective_budget(requested, max_gen, answer_room, close_len) {
+            think_cap::Budget::Unlimited => Self { close, ..Self::default() },
+            think_cap::Budget::Cap { tokens, clamped } => Self { budget: tokens, clamped, close, ..Self::default() },
+            // `<|content_thinking|>` is banned before the first token, so the turn never opens thinking.
+            think_cap::Budget::NoThinking => {
+                Self { budget: 1, banned: true, close, ..Self::default() }
+            }
+        }
+    }
     fn ban_token(&self, sp: &Specials) -> Option<u32> {
         self.banned.then_some(sp.c_think)
+    }
+    /// A forced close is under way: the next token is decided, so drafting must not run.
+    fn is_forcing(&self) -> bool {
+        !self.forcing.is_empty()
     }
     #[cfg(test)]
     fn observe(&mut self, tok: u32, sp: &Specials) -> u32 {
         self.observe_eos(tok, sp, u32::MAX)
     }
     fn observe_eos(&mut self, mut tok: u32, sp: &Specials, eos: u32) -> u32 {
-        if self.in_think && self.budget > 0 && self.used >= self.budget {
-            tok = sp.end;
+        if let Some(forced) = self.forcing.pop_front() {
+            return forced;
+        }
+        let continues_thinking = !(sp.is_role_stop(tok)
+            || tok == sp.c_think
+            || tok == sp.c_text
+            || tok == sp.c_tool
+            || tok == sp.msg_model
+            || tok == sp.end
+            || tok == sp.end_sampling
+            || tok == eos);
+        if self.in_think && self.budget > 0 && self.used >= self.budget && continues_thinking {
+            if self.close.is_empty() {
+                self.forcing.extend([sp.end, sp.msg_model]);
+            } else {
+                self.forcing.extend(self.close.iter().copied());
+            }
+            tok = self.forcing.pop_front().unwrap_or(sp.end);
             self.in_think = false;
             self.mode = 0;
             self.banned = true;
@@ -465,12 +527,20 @@ impl ThinkBudget {
         } else if tok == sp.c_think {
             self.in_think = true;
             self.mode = 1;
+            if !self.entered_think {
+                self.entered_think = true;
+                self.unpublished_clamp = self.clamped;
+            }
         } else if tok == sp.c_text {
             self.in_think = false;
             self.mode = 2;
         } else if tok == sp.c_tool {
             self.in_think = false;
             self.mode = 3;
+            if self.hit_at.is_some() && !self.cap_tool_call {
+                self.cap_tool_call = true;
+                self.unpublished_tool = true;
+            }
         } else if tok == sp.msg_model || tok == sp.end || tok == sp.end_sampling || tok == eos {
             self.in_think = false;
             self.mode = 0;
@@ -478,11 +548,30 @@ impl ThinkBudget {
             self.used += 1;
         } else if self.mode == 2 || self.mode == 3 {
             self.answer_tokens += 1;
+            if self.hit_at.is_some() {
+                self.cap_answer_tokens += 1;
+                self.unpublished_answer += 1;
+            }
         }
         tok
     }
     fn take_newly_hit(&mut self) -> bool {
         std::mem::replace(&mut self.newly_hit, false)
+    }
+    /// Publishes this turn's new cap events to the `/health` counters.
+    fn publish(&mut self, live: &LiveCounters) {
+        if self.take_newly_hit() {
+            live.think_budget_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.unpublished_answer > 0 {
+            live.think_cap_answer_tokens.fetch_add(std::mem::take(&mut self.unpublished_answer), Ordering::Relaxed);
+        }
+        if std::mem::take(&mut self.unpublished_tool) {
+            live.think_cap_tool_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        if std::mem::take(&mut self.unpublished_clamp) {
+            live.think_cap_room_clamped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -499,6 +588,10 @@ struct LiveJobProgress {
     answer_tokens: usize,
     think_budget_hit: bool,
     think_budget_at: Option<usize>,
+    /// The thinking budget the turn ran with after answer room (0 = unlimited).
+    think_budget_effective: Option<usize>,
+    think_cap_answer_tokens: usize,
+    think_cap_tool_call: bool,
     /// The request sampler's `never_masked_greedy` / `never_masked_sampled` (`<|endoftext|>` masked out of a draw).
     eot_masked_greedy: u64,
     eot_masked_sampled: u64,
@@ -520,6 +613,9 @@ impl Default for LiveJobProgress {
             answer_tokens: 0,
             think_budget_hit: false,
             think_budget_at: None,
+            think_budget_effective: None,
+            think_cap_answer_tokens: 0,
+            think_cap_tool_call: false,
             eot_masked_greedy: 0,
             eot_masked_sampled: 0,
             reuse: None,
@@ -895,6 +991,10 @@ impl Active {
             answer_tokens: self.think.answer_tokens,
             think_budget_hit: self.think.hit_at.is_some(),
             think_budget_at: self.think.hit_at,
+            // Only for a turn that thought: side calls and effort-none turns stay out of the cap bookkeeping.
+            think_budget_effective: (self.think.entered_think && self.think.budget > 0).then_some(self.think.budget),
+            think_cap_answer_tokens: self.think.cap_answer_tokens,
+            think_cap_tool_call: self.think.cap_tool_call,
             eot_masked_greedy: self.sampler.never_masked_greedy,
             eot_masked_sampled: self.sampler.never_masked_sampled,
             reuse: Some(snap.reuse),
@@ -911,9 +1011,7 @@ impl Active {
         live: &LiveCounters,
     ) {
         self.commit_sampled_token(raw_tok, sp, vocab, eos);
-        if self.think.take_newly_hit() {
-            live.think_budget_hits.fetch_add(1, Ordering::Relaxed);
-        }
+        self.think.publish(live);
         self.sync_live_progress();
     }
 
@@ -2462,7 +2560,7 @@ fn scheduler(
                 // once per request, not per round and not per emitted token
                 let draft_sampler =
                     Sampler::draft(j.temp, j.top_k, j.top_p, draft_sc, j.seed).with_never(sp.endoftext);
-                let think = ThinkBudget::new(j.thinking_budget);
+                let think = ThinkBudget::with_policy(j.thinking_budget, j.max, j.answer_room, j.think_close.clone());
                 let tool_grammar =
                     j.tool_catalog.as_ref().map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()));
                 // Approximate reuse and owner prior-turn divergence tracking need the committed token sequence.
@@ -3078,9 +3176,10 @@ fn scheduler(
                             let rem_tokens = a.job.max.saturating_sub(a.gen);
                             let rem_ctx = eng.max_ctx.saturating_sub(p0 + 2);
                             let raw_max_k = rem_tokens.saturating_sub(1).min(rem_ctx).min(ds_rt.draft_k);
-                            let think_ok = a.think.budget == 0
-                                || !a.think.in_think
-                                || a.think.used + ds_rt.draft_k < a.think.budget;
+                            let think_ok = !a.think.is_forcing()
+                                && (a.think.budget == 0
+                                    || !a.think.in_think
+                                    || a.think.used + ds_rt.draft_k < a.think.budget);
                             let grammar_ok = !a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
                             let base_ok = a.n_past >= a.pf_end
                                 && a.pending.is_some()
@@ -3457,9 +3556,7 @@ fn scheduler(
                                                         .min(eng.max_ctx.saturating_sub(p0 + 1));
                                                     for &raw_tok in &raw_emitted {
                                                         let obs = a.think.observe_eos(raw_tok, &sp, tk.eos);
-                                                        if a.think.take_newly_hit() {
-                                                            live.think_budget_hits.fetch_add(1, Ordering::Relaxed);
-                                                        }
+                                                        a.think.publish(&live);
                                                         if let Some(grammar) = &mut a.tool_grammar {
                                                             grammar.observe_token(
                                                                 obs,
@@ -5311,6 +5408,7 @@ struct Ctx {
     effort: String,
     max_tokens: usize,
     thinking_budget: usize,
+    think_cap: think_cap::ThinkCapPolicy,
     loopcd_omega: f32,
     kv8: bool,
     kv4: bool,
@@ -5588,6 +5686,10 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         obj.insert("admit_deferrals".into(), json!(admit_def));
         obj.insert("step_deferrals".into(), json!(step_def));
     }
+    obj.insert("thinking_cap_hits".into(), json!(cx.live.think_budget_hits.load(Ordering::Relaxed)));
+    obj.insert("thinking_cap_answer_tokens".into(), json!(cx.live.think_cap_answer_tokens.load(Ordering::Relaxed)));
+    obj.insert("thinking_cap_tool_calls".into(), json!(cx.live.think_cap_tool_calls.load(Ordering::Relaxed)));
+    obj.insert("thinking_cap_room_clamped".into(), json!(cx.live.think_cap_room_clamped.load(Ordering::Relaxed)));
     // Monotonic since start, summed over finished turns. `eot_selected_or_emitted` must stay 0: it counts
     // `<|endoftext|>` sent to a client, whatever path drew it.
     let (eot_greedy, eot_sampled) =
@@ -6166,6 +6268,9 @@ fn record_rejection(
             answer_tokens: None,
             think_budget_hit: None,
             think_budget_at: None,
+            think_budget_effective: None,
+            thinking_cap_answer_tokens: None,
+            thinking_cap_tool_call: None,
             cancel_phase: cancel_phase.map(str::to_owned),
             prefilled_tokens: (status_code == 499).then_some(0),
             client_request_id: crate::record::sanitize_client_request_id(client_request_id),
@@ -6270,11 +6375,24 @@ fn record_delivery(
         let mut answer_tokens = turn.reply_counter.answer_tokens;
         let mut think_budget_hit = false;
         let mut think_budget_at = None;
+        let mut think_budget_effective = None;
+        let mut think_cap_answer_tokens = 0;
+        let mut think_cap_tool_call = false;
         if let Some(prog) = live_prog {
-            thinking_tokens = thinking_tokens.max(prog.thinking_tokens);
-            answer_tokens = answer_tokens.max(prog.answer_tokens);
+            // The scheduler's counts are exact: they never count forced bridge tokens as thinking. The reply-side
+            // counter only stands in for a turn the scheduler never touched.
+            if prog.scheduler_touched {
+                thinking_tokens = prog.thinking_tokens;
+                answer_tokens = prog.answer_tokens;
+            } else {
+                thinking_tokens = thinking_tokens.max(prog.thinking_tokens);
+                answer_tokens = answer_tokens.max(prog.answer_tokens);
+            }
             think_budget_hit = prog.think_budget_hit;
             think_budget_at = prog.think_budget_at;
+            think_budget_effective = prog.think_budget_effective;
+            think_cap_answer_tokens = prog.think_cap_answer_tokens;
+            think_cap_tool_call = prog.think_cap_tool_call;
             if turn.status_code == 499 {
                 if done_reached {
                     cancel_phase = Some("decode".to_string());
@@ -6330,6 +6448,9 @@ fn record_delivery(
                 answer_tokens: gen_tracked.then_some(answer_tokens),
                 think_budget_hit: gen_tracked.then_some(think_budget_hit),
                 think_budget_at: if gen_tracked && think_budget_hit { think_budget_at } else { None },
+                think_budget_effective: think_budget_effective.filter(|_| gen_tracked),
+                thinking_cap_answer_tokens: (gen_tracked && think_budget_hit).then_some(think_cap_answer_tokens),
+                thinking_cap_tool_call: (gen_tracked && think_budget_hit).then_some(think_cap_tool_call),
                 cancel_phase,
                 prefilled_tokens,
                 client_request_id: crate::record::sanitize_client_request_id(client_request_id),
@@ -6664,6 +6785,7 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         permit,
     )
     .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
+    .with_think_cap(&cx.think_cap)
     .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, request_has_tools(req));
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
@@ -7037,6 +7159,8 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
             .and_then(|v| v.as_u64())
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(cx.thinking_budget),
+        // Thinking off: no budget, so no answer-room clamp and no cap bookkeeping on a turn that does not think.
+        Some(obj) if obj.get("type").and_then(|v| v.as_str()) == Some("disabled") => 0,
         _ => cx.thinking_budget,
     };
     let loopcd_omega = match req.get("loopcd_omega") {
@@ -7128,6 +7252,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         permit,
     )
     .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
+    .with_think_cap(&cx.think_cap)
     .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, request_has_tools(req));
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
@@ -7754,6 +7879,7 @@ struct PreModeServe {
     prepared: crate::engine::PreparedModel,
     tk: Arc<Tokenizer>,
     sp: Specials,
+    think_cap: think_cap::ThinkCapPolicy,
     spill_store: Option<crate::spill::SpillStore>,
     ikv_catalog: Option<Arc<crate::ikv::IkvCatalog>>,
     listeners: Vec<(TcpListener, SocketAddr)>,
@@ -7854,6 +7980,7 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
     let tk =
         Arc::new(Tokenizer::try_load(&prepared.g).map_err(|e| (1, format!("[inky] could not load {}: {e}", o.model)))?);
     let sp = Specials::try_from_tokenizer(&tk).map_err(|e| (1, format!("[inky] could not load {}: {e}", o.model)))?;
+    let think_cap = think_cap::ThinkCapPolicy::from_env(&tk, &sp).map_err(|e| (2, format!("[inky] {e}")))?;
     let kvb = kv_mode.kvb_tag();
     let spill_store = if let Some(spill_dir) = &o.spill_dir {
         let (store, rotated) =
@@ -7908,7 +8035,7 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
         None
     };
     let listeners = bind_listeners(&o.bind).map_err(|e| (2, e))?;
-    Ok(PreModeServe { chunk, prepared, tk, sp, spill_store, ikv_catalog, listeners })
+    Ok(PreModeServe { chunk, prepared, tk, sp, think_cap, spill_store, ikv_catalog, listeners })
 }
 
 fn spawn_accept_loop(l: TcpListener, bound_non_loopback: bool, cx: Arc<Ctx>, conn_cfg: Arc<ConnConfig>) {
@@ -7973,7 +8100,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         eprintln!("{e}");
         std::process::exit(2);
     });
-    let PreModeServe { chunk, prepared, tk, sp, mut spill_store, ikv_catalog, listeners } =
+    let PreModeServe { chunk, prepared, tk, sp, think_cap, mut spill_store, ikv_catalog, listeners } =
         match validate_serve_pre_mode(&o) {
         Ok(ok) => ok,
         Err((code, msg)) => {
@@ -8228,6 +8355,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         effort: o.effort.clone(),
         max_tokens: o.max_tokens,
         thinking_budget: o.thinking_budget,
+        think_cap,
         loopcd_omega: o.loopcd_omega,
         kv8: eng.kv8,
         kv4: eng.kv4,
@@ -8735,6 +8863,7 @@ mod tests {
             effort: "medium".into(),
             max_tokens: 8,
             thinking_budget: 0,
+            think_cap: Default::default(),
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
@@ -10014,6 +10143,7 @@ mod tests {
             effort: "medium".into(),
             max_tokens: 8,
             thinking_budget: 0,
+            think_cap: Default::default(),
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
@@ -10080,6 +10210,7 @@ mod tests {
             effort: "medium".into(),
             max_tokens: 8,
             thinking_budget: 0,
+            think_cap: Default::default(),
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
@@ -10179,6 +10310,7 @@ mod tests {
                 effort: "none".into(),
                 max_tokens: 64,
                 thinking_budget: 0,
+                think_cap: Default::default(),
                 loopcd_omega: 0.0,
                 kv8: false,
                 kv4: false,
@@ -10293,6 +10425,7 @@ mod tests {
                 effort: "medium".into(),
                 max_tokens: 64,
                 thinking_budget: 0,
+                think_cap: Default::default(),
                 loopcd_omega: 0.0,
                 kv8: false,
                 kv4: false,
@@ -10387,6 +10520,7 @@ mod tests {
             effort: "medium".into(),
             max_tokens: 8,
             thinking_budget: 0,
+            think_cap: Default::default(),
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
@@ -10454,6 +10588,7 @@ mod tests {
             effort: "medium".into(),
             max_tokens: 8,
             thinking_budget: 0,
+            think_cap: Default::default(),
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
@@ -10654,6 +10789,7 @@ mod tests {
                     effort: "medium".into(),
                     max_tokens: 8,
                     thinking_budget: 0,
+                    think_cap: Default::default(),
                     loopcd_omega: 0.0,
                     kv8: false,
                     kv4: false,
@@ -10805,17 +10941,81 @@ mod tests {
         assert_eq!(tb.observe(a, &sp), a);
         assert_eq!(tb.observe(a, &sp), a);
         assert_eq!(tb.observe(a, &sp), a);
-        // 4th thinking token exceeds budget of 3 -> forced <|end_message|> + ban on <|content_thinking|>
+        // 4th thinking token exceeds budget of 3 -> the template's close: <|end_message|> then <|message_model|>,
+        // whatever the model sampled, and a ban on <|content_thinking|>.
         assert_eq!(tb.observe(a, &sp), sp.end);
+        assert!(tb.is_forcing(), "the next model message must be opened before the model samples again");
         assert_eq!(tb.ban_token(&sp), Some(sp.c_think));
-        // Subsequent text generation proceeds normally while <|content_thinking|> stays banned
-        assert_eq!(tb.observe(sp.msg_model, &sp), sp.msg_model);
+        assert_eq!(tb.observe(sp.end_sampling, &sp), sp.msg_model, "a forced close never lets the turn end empty");
+        assert!(!tb.is_forcing());
+        // The model picks the header itself: a tool call follows and is counted as after the cap.
+        assert_eq!(tb.observe(sp.c_tool, &sp), sp.c_tool);
+        assert_eq!(tb.observe(a, &sp), a);
+        assert_eq!(tb.observe(sp.end, &sp), sp.end);
+        assert_eq!(tb.ban_token(&sp), Some(sp.c_think));
+        assert_eq!((tb.cap_answer_tokens, tb.cap_tool_call, tb.hit_at), (1, true, Some(3)));
+
+        // A turn that thinks exactly `budget` tokens and then closes on its own is not a cap hit, and its own
+        // close is kept, also with a bridge set.
+        for stop in [sp.end, sp.end_sampling, sp.msg_user, sp.c_text, sp.c_tool] {
+            let mut tb = ThinkBudget::with_policy(3, 1 << 20, 1024, think_cap::close_sequence(&tk.encode("Act.", false), &sp).into());
+            for raw in [sp.msg_model, sp.c_think, a, a, a] {
+                assert_eq!(tb.observe(raw, &sp), raw);
+            }
+            assert_eq!(tb.observe(stop, &sp), stop, "a natural close at the budget is kept");
+            assert_eq!((tb.hit_at, tb.banned, tb.is_forcing()), (None, false, false), "not a cap hit");
+        }
+        // Answer room is counted only when the turn opens thinking: a turn that answers directly counts nothing.
+        let live = LiveCounters::default();
+        let mut tb = ThinkBudget::with_policy(16_384, 100, 1024, Arc::from([]));
+        for raw in [sp.msg_model, sp.c_text, a, sp.end] {
+            tb.observe(raw, &sp);
+            tb.publish(&live);
+        }
+        assert_eq!(live.think_cap_room_clamped.load(Ordering::Relaxed), 0);
+
+        // With a bridge, the bridge is written inside the thinking message, then the same close.
+        let bridge = tk.encode("Act.", false);
+        let close: Arc<[u32]> = think_cap::close_sequence(&bridge, &sp).into();
+        let mut tb = ThinkBudget::with_policy(2, 1 << 20, 1024, close.clone());
+        let mut seq = Vec::new();
+        for raw in [sp.msg_model, sp.c_think, a, a] {
+            seq.push(tb.observe(raw, &sp));
+        }
+        while seq.len() < 4 + close.len() {
+            seq.push(tb.observe(a, &sp));
+        }
+        let mut want = vec![sp.msg_model, sp.c_think, a, a];
+        want.extend_from_slice(&bridge);
+        want.extend([sp.end, sp.msg_model]);
+        assert_eq!(seq, want);
+        assert_eq!((tb.used, tb.cap_answer_tokens), (2, 0), "bridge tokens count as neither thinking nor answer");
         assert_eq!(tb.observe(sp.c_text, &sp), sp.c_text);
         assert_eq!(tb.observe(a, &sp), a);
-        assert_eq!(tb.ban_token(&sp), Some(sp.c_think));
+        assert_eq!((tb.cap_answer_tokens, tb.cap_tool_call), (1, false));
 
-        // Verify both /v1/chat/completions and /v1/messages propagate thinking_budget onto Job
-        let (cx, mut jrx) = admission_test_ctx(4);
+        // Answer room: a budget max_tokens cannot honour is lowered when the turn starts.
+        let tb = ThinkBudget::with_policy(16_384, 4096, 1024, close.clone());
+        assert_eq!((tb.budget, tb.clamped), (4096 - 2 - close.len() - 1024, true));
+        let tb = ThinkBudget::with_policy(16_384, 20_480, 1024, close.clone());
+        assert_eq!((tb.budget, tb.clamped), (16_384, false));
+        // Counters: a clamp and a hit are published once each.
+        let live = LiveCounters::default();
+        let mut tb = ThinkBudget::with_policy(16_384, 9, 1024, Arc::from([]));
+        assert_eq!(tb.budget, 1);
+        for raw in [sp.msg_model, sp.c_think, a, a, a, sp.c_text, a, a] {
+            tb.observe(raw, &sp);
+            tb.publish(&live);
+        }
+        assert_eq!(live.think_budget_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(live.think_cap_room_clamped.load(Ordering::Relaxed), 1);
+        assert_eq!(live.think_cap_answer_tokens.load(Ordering::Relaxed), 2);
+        assert_eq!(live.think_cap_tool_calls.load(Ordering::Relaxed), 0);
+
+        // Verify both /v1/chat/completions and /v1/messages propagate thinking_budget onto Job; a server
+        // default budget does not apply to a /v1/messages turn with thinking disabled.
+        let (mut cx, mut jrx) = admission_test_ctx(4);
+        cx.thinking_budget = 512;
         let cx = Arc::new(cx);
         for (is_msg, req, want_budget, want_top_k) in [
             (
@@ -10828,6 +11028,18 @@ mod tests {
                 true,
                 json!({"max_tokens": 8, "thinking": {"type": "enabled", "budget_tokens": 1024}, "top_k": 0, "top_p": 1.0, "messages": [{"role": "user", "content": "hi"}]}),
                 1024usize,
+                0usize,
+            ),
+            (
+                true,
+                json!({"max_tokens": 8, "thinking": {"type": "disabled"}, "top_k": 0, "top_p": 1.0, "messages": [{"role": "user", "content": "hi"}]}),
+                0usize,
+                0usize,
+            ),
+            (
+                true,
+                json!({"max_tokens": 8, "top_k": 0, "top_p": 1.0, "messages": [{"role": "user", "content": "hi"}]}),
+                512usize,
                 0usize,
             ),
         ] {
@@ -10865,15 +11077,16 @@ mod tests {
         let mut sampler = Sampler::new(0.0, 64, 0.95, 30.0, 42);
         let mut think = ThinkBudget::new(2);
         let mut emitted = Vec::new();
-        for step in 0..7usize {
+        for step in 0..8usize {
             let mut logits = vec![-20.0f32; vocab];
             match step {
                 0 => logits[sp.msg_model as usize] = 15.0,
                 1 => logits[sp.c_think as usize] = 15.0,
                 2..=4 => logits[tok_think_body] = 15.0, // step 4 is 3rd thinking token -> forced sp.end!
-                5 => {
+                5 | 6 => {
                     // Model tries to re-open <|content_thinking|> with higher logit than <|content_text|>,
-                    // which MUST be masked to -inf by `think.ban_token(&sp)`.
+                    // which MUST be masked to -inf by `think.ban_token(&sp)`. Step 5 is replaced by the forced
+                    // <|message_model|>; step 6 is the model's own header choice.
                     logits[sp.c_think as usize] = 25.0;
                     logits[sp.c_text as usize] = 12.0;
                 }
@@ -10894,10 +11107,11 @@ mod tests {
                 tok_think_body as u32,
                 tok_think_body as u32,
                 sp.end,
+                sp.msg_model,
                 sp.c_text,
                 tok_answer as u32,
             ],
-            "scheduler sampling + ThinkBudget must cap thinking at 2 tokens and ban c_think re-entry"
+            "scheduler sampling + ThinkBudget must cap thinking at 2 tokens, open the next model message and ban c_think re-entry"
         );
     }
 
@@ -11334,6 +11548,10 @@ mod tests {
                 "per_lane_worst_case_bytes": b.per_lane_worst_case_bytes,
                 "max_admitted_lanes": b.max_admitted_lanes,
                 "queued_requests": 0,
+                "thinking_cap_hits": 0,
+                "thinking_cap_answer_tokens": 0,
+                "thinking_cap_tool_calls": 0,
+                "thinking_cap_room_clamped": 0,
                 "kv8": false,
                 "kv4": false,
                 "kv_mode": "fp16",
@@ -11793,6 +12011,7 @@ mod tests {
             effort: "medium".into(),
             max_tokens: 8,
             thinking_budget: 0,
+            think_cap: Default::default(),
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
@@ -12115,6 +12334,7 @@ mod tests {
             effort: "medium".into(),
             max_tokens: 32,
             thinking_budget: 0,
+            think_cap: Default::default(),
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
@@ -12219,6 +12439,7 @@ mod tests {
             effort: "medium".into(),
             max_tokens: 32,
             thinking_budget: 0,
+            think_cap: Default::default(),
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
@@ -17494,6 +17715,106 @@ mod tests {
         }
     }
 
+    /// Serve loop, stub engine whose logits always want to think: `<|message_model|>`, `<|content_thinking|>`,
+    /// then thinking text forever. With a 16,384 budget and `max_tokens` 2..=10, no turn may end at length inside
+    /// thinking. Up to 8 tokens there is no room to think at all, so `<|content_thinking|>` never appears.
+    #[test]
+    fn tiny_max_tokens_never_end_a_turn_inside_thinking_through_the_scheduler() {
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        // Prompt [30, 31, 32]: the logits at position 2 pick the first reply token.
+        fn wants_to_think(pos: usize) -> u32 {
+            match pos {
+                2 => 1,  // <|message_model|>
+                3 => 5,  // <|content_thinking|>
+                _ => 76, // "a"
+            }
+        }
+        assert_eq!((sp.msg_model, sp.c_think, tk.encode("a", false)[0]), (1, 5, 76));
+        let eng = Engine::stub_for_scheduler_verify_test(256, n_vocab, 4, 4, wants_to_think);
+        let (jtx, jrx) = channel::<Job>();
+        let metrics = Arc::new(Mutex::new(Counters::new(Instant::now())));
+        let admission = Arc::new(AdmissionGate::new(1, 1, Duration::from_secs(5)));
+        let live = Arc::new(LiveCounters::default());
+        let metrics_bg = metrics.clone();
+        let controller = std::thread::spawn(move || {
+            let mut turns = Vec::new();
+            for max_gen in 2..=10usize {
+                let (out, events) = job_events();
+                metrics_bg.lock().unwrap().queued += 1;
+                jtx.send(Job::new(
+                    max_gen as u64,
+                    Instant::now(),
+                    vec![30, 31, 32],
+                    max_gen,
+                    1e-3,
+                    65,
+                    1.0,
+                    7,
+                    16_384,
+                    0.0,
+                    max_gen as u64,
+                    out,
+                    admission.try_acquire().unwrap(),
+                ))
+                .unwrap();
+                let mut toks = Vec::new();
+                loop {
+                    match events.recv_timeout(Duration::from_secs(10)).unwrap() {
+                        Ev::Tok(t) => toks.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { .. } => break,
+                        Ev::Err(e) | Ev::Failed(e) => panic!("max_gen {max_gen} failed: {e}"),
+                    }
+                }
+                turns.push((max_gen, toks));
+            }
+            drop(jtx);
+            turns
+        });
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            1,
+            jrx,
+            Arc::new(AtomicUsize::new(0)),
+            &metrics,
+            ServeBlockCache::new(),
+            None,
+            None,
+            Arc::new(SchedulerHealth::new(Instant::now())),
+            live.clone(),
+            None,
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        let turns = controller.join().unwrap();
+        for (max_gen, toks) in &turns {
+            assert!(toks.len() <= *max_gen, "max_gen {max_gen}: {toks:?}");
+            let mut in_think = false;
+            for &t in toks {
+                if t == sp.c_think {
+                    in_think = true;
+                } else if t == sp.end {
+                    in_think = false;
+                }
+            }
+            assert!(!in_think, "max_gen {max_gen}: the turn ended inside thinking: {toks:?}");
+            if *max_gen <= 8 {
+                assert!(!toks.contains(&sp.c_think), "max_gen {max_gen}: no room to think, yet it opened thinking: {toks:?}");
+            }
+        }
+        // 9 is the smallest turn with room to think: one thinking token, then the forced close.
+        let nine = &turns.iter().find(|(m, _)| *m == 9).unwrap().1;
+        assert_eq!(&nine[..5], &[sp.msg_model, sp.c_think, 76, sp.end, sp.msg_model], "{nine:?}");
+        // Only turns that entered thinking count a clamp: 9 and 10. 2..=8 never opened thinking.
+        assert_eq!(live.think_cap_room_clamped.load(Ordering::Relaxed), 2);
+        assert_eq!(live.think_budget_hits.load(Ordering::Relaxed), 2, "max_gen 9 and 10 hit the 1- and 2-token caps");
+    }
+
     #[test]
     fn gpu_step_timeout_defaults_to_30s_preserves_30s_stall_visibility_at_300s_and_handles_all_pin_hold_paths() {
         // (1) Default resolution = 30s; explicit 300s override extends hard GPU step ceiling while keeping
@@ -19965,6 +20286,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A capped tool turn through the chat route with the real `ToolCallGrammar` and `reply::parse`: the model
+    /// tries to end the turn at the cap; the forced close opens the next message, the model writes the header,
+    /// `<|content_invoke_tool_json|>` and grammar-valid JSON, and the reply carries the tool call.
+    #[test]
+    fn capped_turn_continues_into_a_parsed_tool_call_with_the_grammar_active() {
+        let (mut cx, jrx) = admission_test_ctx(2);
+        cx.ctx = 4096;
+        let cx = Arc::new(cx);
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&cx.tk);
+        let sp = cx.sp;
+        let eos = cx.tk.eos;
+        let tk = cx.tk.clone();
+        let live = cx.live.clone();
+        let scheduler = std::thread::spawn(move || {
+            let job = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let pf = job.toks.len();
+            let grammar = job.tool_catalog.as_ref().map(|c| crate::json_grammar::ToolCallGrammar::new(c.clone()));
+            assert!(grammar.is_some(), "the request's tools must reach the scheduler");
+            let mut active = Active {
+                pf_end: pf,
+                n_past: pf,
+                cached: 0,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 0,
+                restoring_target: None,
+                timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+                sampler: Sampler::new(1.0, 64, 0.95, 0.0, 1),
+                draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 1),
+                think: ThinkBudget::with_policy(job.thinking_budget, job.max, job.answer_room, job.think_close.clone()),
+                tool_grammar: grammar,
+                pending: None,
+                emit_q: VecDeque::new(),
+                history: Vec::new(),
+                track_history: false,
+                job,
+            };
+            let a = tk.encode("a", false)[0];
+            let mut raw = vec![sp.msg_model, sp.c_think, a, a, a, sp.end_sampling];
+            raw.extend(tk.encode("run", false));
+            raw.push(sp.c_tool);
+            let json_toks = tk.encode(r#"{"name":"run","args":{"cmd":"ls"}}"#, false);
+            raw.extend(&json_toks);
+            raw.extend([sp.end, sp.end_sampling]);
+            let stop = [eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool];
+            let mut reason = "length";
+            for t in raw {
+                if active.tool_grammar.as_ref().is_some_and(|g| g.is_in_json()) {
+                    assert!(active.tool_grammar.as_ref().unwrap().allows_token(t, &vocab, sp.end), "grammar must allow {t}");
+                }
+                active.commit_sampled_token_live(t, &sp, &vocab, eos, &live);
+                let obs = active.pending.unwrap();
+                active.gen += 1;
+                active.job.out.send(Ev::Tok(obs)).unwrap();
+                if stop.contains(&obs) {
+                    reason = "stop";
+                    break;
+                }
+            }
+            assert!(active.think.cap_tool_call, "a tool call followed the cap");
+            active
+                .job
+                .out
+                .send(Ev::Done { prompt: pf, cached: 0, gen: active.gen, reason, timing: Default::default() })
+                .unwrap();
+        });
+        let req = json!({
+            "max_tokens": 256, "thinking_budget": 2,
+            "tools": [{"type": "function", "function": {"name": "run", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}}],
+            "messages": [{"role": "user", "content": "list"}]
+        });
+        let mut out = Vec::new();
+        chat(&cx, &req, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        scheduler.join().unwrap();
+        let body: Value = serde_json::from_str(&text[text.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        let choice = &body["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls", "{body}");
+        let call = &choice["message"]["tool_calls"][0]["function"];
+        assert_eq!(call["name"], "run", "{body}");
+        assert_eq!(serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap(), json!({"cmd": "ls"}));
+        assert_eq!(cx.live.think_cap_tool_calls.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn thinking_and_answer_tokens_and_think_budget_are_recorded_per_turn_and_in_metrics() {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -19975,6 +20380,10 @@ mod tests {
         let (mut cx, jrx) = admission_test_ctx(2);
         cx.live.enable();
         cx.recorder = Some(rec.clone());
+        // A two-token bridge: the record must not count it as thinking.
+        let bridge = cx.tk.encode("go", false);
+        assert_eq!(bridge.len(), 2);
+        cx.think_cap = think_cap::ThinkCapPolicy::new(think_cap::DEFAULT_ANSWER_ROOM, &bridge, &cx.sp);
         let cx = Arc::new(cx);
 
         let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&cx.tk);
@@ -20037,7 +20446,7 @@ mod tests {
                 timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
                 sampler: Sampler::new(1.0, 64, 0.95, 0.0, 2),
                 draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 2),
-                think: ThinkBudget::new(tb2),
+                think: ThinkBudget::with_policy(tb2, job2.max, job2.answer_room, job2.think_close.clone()),
                 tool_grammar: None,
                 pending: None,
                 emit_q: VecDeque::new(),
@@ -20045,7 +20454,9 @@ mod tests {
                 track_history: false,
                 job: job2,
             };
-            let raw2 = [sp.msg_model, sp.c_think, tok_a, tok_a, tok_a, tok_a, sp.msg_model, sp.c_text, tok_b, tok_b, sp.end];
+            // The 4th thinking token starts the forced close: the 2 bridge tokens, <|end_message|>, then
+            // <|message_model|> over the model's attempt to end the turn; then a tool call with 2 body tokens.
+            let raw2 = [sp.msg_model, sp.c_think, tok_a, tok_a, tok_a, tok_a, tok_a, tok_a, sp.end_sampling, sp.c_tool, tok_b, tok_b, sp.end];
             for raw in raw2 {
                 active2.commit_sampled_token_live(raw, &sp, &vocab, eos, &sched_live);
                 let obs = active2.pending.unwrap();
@@ -20072,7 +20483,7 @@ mod tests {
         let mut out2 = Vec::new();
         chat_with_card(
             &cx,
-            &json!({"max_tokens": 16, "thinking_budget": 3, "messages": [{"role": "user", "content": "hi"}]}),
+            &json!({"max_tokens": 32, "thinking_budget": 3, "messages": [{"role": "user", "content": "hi"}]}),
             Some("card-think"),
             &mut out2,
         )
@@ -20083,6 +20494,11 @@ mod tests {
         let mut cadence = live::Cadence::new(Duration::from_secs(10));
         let snap = snapshot_line(&cx, &mut cadence, live::SampleKind::Start, Instant::now(), 1_795_000_000_000, fixed_os(), &sink);
         assert_eq!(snap["think_budget_hits_total"], 1);
+        let health: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(health["thinking_cap_hits"], 1);
+        assert_eq!(health["thinking_cap_answer_tokens"], 2);
+        assert_eq!(health["thinking_cap_tool_calls"], 1);
+        assert_eq!(health["thinking_cap_room_clamped"], 0);
 
         drop(cx);
         drop(rec);
@@ -20094,10 +20510,14 @@ mod tests {
         assert_eq!(entries[0].response.think_budget_hit, Some(false));
         assert_eq!(entries[0].response.think_budget_at, None);
 
-        assert_eq!(entries[1].response.thinking_tokens, Some(3));
+        assert_eq!(entries[1].response.thinking_tokens, Some(3), "the 2 forced bridge tokens are not thinking");
         assert_eq!(entries[1].response.answer_tokens, Some(2));
         assert_eq!(entries[1].response.think_budget_hit, Some(true));
         assert_eq!(entries[1].response.think_budget_at, Some(3));
+        assert_eq!(entries[1].response.think_budget_effective, Some(3));
+        assert_eq!(entries[1].response.thinking_cap_answer_tokens, Some(2));
+        assert_eq!(entries[1].response.thinking_cap_tool_call, Some(true));
+        assert_eq!(entries[0].response.thinking_cap_answer_tokens, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
