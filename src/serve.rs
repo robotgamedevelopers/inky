@@ -3888,6 +3888,7 @@ pub const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Largest `--response-timeout` in seconds; a deadline this far past any `Instant` is still representable.
 pub const MAX_RESPONSE_TIMEOUT_SECS: u64 = u32::MAX as u64;
 pub const MAX_CARD_LEASE_SECS: u64 = 3600;
+pub const MAX_QUEUE_WAIT_SECS: u64 = 86_400;
 const MAX_STREAM_WRITE_TIME: Duration = Duration::from_secs(15);
 
 trait ServeClock: Send + Sync {
@@ -5164,7 +5165,7 @@ fn generation_preprocess_limit(effective_lanes: usize) -> usize {
     effective_lanes.max(PREPROCESS_LIMIT)
 }
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-pub const DEFAULT_QUEUE_WAIT_SECS: u64 = 60;
+pub const DEFAULT_QUEUE_WAIT_SECS: u64 = 300;
 const QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(DEFAULT_QUEUE_WAIT_SECS);
 pub const DEFAULT_QUEUE_WAIT_TIMEOUT: Duration = QUEUE_WAIT_TIMEOUT;
 const QUEUE_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -7969,6 +7970,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     }
     if o.request_fairness {
         eprintln!("[serve] per-request fairness on response.sched (INK_REQUEST_FAIRNESS)");
+    }
+    if o.queue_wait != QUEUE_WAIT_TIMEOUT {
+        eprintln!("[serve] queue wait timeout {} s (INK_QUEUE_WAIT_SECS)", o.queue_wait.as_secs());
     }
     scheduler(
         &eng,
@@ -10992,7 +10996,7 @@ mod tests {
 
     #[test]
     fn admission_queue_timeout_returns_429_with_retry_after_for_stream_and_nonstream() {
-        // Auto-advancing FakeServeClock exercises the full 60s QUEUE_WAIT_TIMEOUT with zero real sleeping.
+        // Auto-advancing FakeServeClock exercises the full 300s QUEUE_WAIT_TIMEOUT with zero real sleeping.
         let clock = FakeServeClock::auto_advancing();
         let (cx, jrx) = admission_test_ctx_with_clock(1, 1, QUEUE_WAIT_TIMEOUT, 4, clock.clone());
         let _held = cx.admission.try_acquire().unwrap();

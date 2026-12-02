@@ -293,6 +293,18 @@ fn parse_card_lease_secs(flag: &str, value: &str) -> Result<std::time::Duration,
     Ok(std::time::Duration::from_secs(secs))
 }
 
+fn parse_queue_wait_secs(flag: &str, value: &str) -> Result<std::time::Duration, String> {
+    let err = || format!("{flag} must be an integer between 1 and {}", serve::MAX_QUEUE_WAIT_SECS);
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(err());
+    }
+    let secs: u64 = value.parse().map_err(|_| err())?;
+    if !(1..=serve::MAX_QUEUE_WAIT_SECS).contains(&secs) {
+        return Err(err());
+    }
+    Ok(std::time::Duration::from_secs(secs))
+}
+
 // Internal experiment switches (AGENTS.md rule 2: no per-feature user flags). Each reader takes the variable's
 // value, so tests pass it in; unset keeps the default, and a set but invalid value refuses to start.
 
@@ -349,6 +361,13 @@ fn ink_request_fairness(value: Result<String, std::env::VarError>) -> Result<boo
     Ok(ink_switch("INK_REQUEST_FAIRNESS", value, parse)?.unwrap_or(false))
 }
 
+/// `INK_QUEUE_WAIT_SECS`: internal experiment switch (AGENTS.md rule 2). Wall-clock wait in seconds
+/// (1..=86400) in the admission queue before returning 429; unset, 300 s (`DEFAULT_QUEUE_WAIT_SECS`).
+fn ink_queue_wait_secs(value: Result<String, std::env::VarError>) -> Result<std::time::Duration, String> {
+    Ok(ink_switch("INK_QUEUE_WAIT_SECS", value, parse_queue_wait_secs)?
+        .unwrap_or(std::time::Duration::from_secs(serve::DEFAULT_QUEUE_WAIT_SECS)))
+}
+
 /// Apply the internal experiment switches to parsed serve options, reading each variable through `read`.
 fn apply_ink_switches(
     o: &mut serve::ServeOpts,
@@ -359,6 +378,7 @@ fn apply_ink_switches(
     o.card_lease = ink_card_lease_secs(read("INK_CARD_LEASE_SECS"))?;
     o.file_reuse = ink_file_reuse(read("INK_FILE_REUSE"))?;
     o.request_fairness = ink_request_fairness(read("INK_REQUEST_FAIRNESS"))?;
+    o.queue_wait = ink_queue_wait_secs(read("INK_QUEUE_WAIT_SECS"))?;
     Ok(())
 }
 
