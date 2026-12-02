@@ -5887,7 +5887,8 @@ fn record_delivery(
         let mut completion_tokens = turn.completion_tokens;
         let mut reuse = turn.reuse;
         let mut cancel_phase = None;
-        let mut prefilled_tokens = (turn.status_code == 200).then_some(turn.prompt_tokens);
+        let done_reached = turn.generation_finish_reason.is_some();
+        let mut prefilled_tokens = (turn.status_code == 200 || done_reached).then_some(turn.prompt_tokens);
         let mut thinking_tokens = turn.reply_counter.used;
         let mut answer_tokens = turn.reply_counter.answer_tokens;
         let mut think_budget_hit = false;
@@ -5898,25 +5899,29 @@ fn record_delivery(
             think_budget_hit = prog.think_budget_hit;
             think_budget_at = prog.think_budget_at;
             if turn.status_code == 499 {
-                cancel_phase = Some(prog.phase.to_string());
-                if prog.scheduler_touched {
-                    queue_ms = prog.queue_ms;
-                    prefill_ms = prog.prefill_ms;
-                    decode_ms = prog.decode_ms;
-                    completion_tokens = completion_tokens.max(prog.completion_tokens);
-                    prefilled_tokens = Some(prog.prefilled_tokens);
-                    if reuse.is_none() {
-                        reuse = prog.reuse;
-                    }
+                if done_reached {
+                    cancel_phase = Some("decode".to_string());
                 } else {
-                    queue_ms = prog
-                        .queued_at
-                        .map(|q| q.elapsed().as_millis() as u64)
-                        .unwrap_or(total_ms);
-                    prefilled_tokens = Some(0);
+                    cancel_phase = Some(prog.phase.to_string());
+                    if prog.scheduler_touched {
+                        queue_ms = prog.queue_ms;
+                        prefill_ms = prog.prefill_ms;
+                        decode_ms = prog.decode_ms;
+                        completion_tokens = completion_tokens.max(prog.completion_tokens);
+                        prefilled_tokens = Some(prog.prefilled_tokens);
+                        if reuse.is_none() {
+                            reuse = prog.reuse;
+                        }
+                    } else {
+                        queue_ms = prog
+                            .queued_at
+                            .map(|q| q.elapsed().as_millis() as u64)
+                            .unwrap_or(total_ms);
+                        prefilled_tokens = Some(0);
+                    }
                 }
             }
-        } else if turn.status_code == 499 {
+        } else if turn.status_code == 499 && !done_reached {
             cancel_phase = Some("queue".to_string());
             prefilled_tokens = Some(0);
         }
@@ -6304,10 +6309,10 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
         }
     };
     if stream {
-        write!(
-            s,
+        let hdr = format!(
             "HTTP/1.1 200 OK\r\nX-Inky-Request-Id: {seq}\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-        )?;
+        );
+        s.write_all(hdr.as_bytes())?;
         let mut first = chunk(json!({"role": "assistant", "content": ""}), Value::Null);
         first["inky_request_id"] = json!(seq);
         send_sse(s, &first, false)?;
@@ -6746,10 +6751,10 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
     let sp = cx.sp;
     let poll_interval = cx.stream_poll_interval;
     if stream {
-        write!(
-            s,
+        let hdr = format!(
             "HTTP/1.1 200 OK\r\nX-Inky-Request-Id: {seq}\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-        )?;
+        );
+        s.write_all(hdr.as_bytes())?;
         let start_ev = sse_text(
             "message_start",
             &json!({"type": "message_start", "inky_request_id": seq, "message": {"id": id, "type": "message", "role": "assistant",
@@ -17252,6 +17257,7 @@ mod tests {
         );
 
         // 3. Scheduler stopped -> 503 `unavailable` recorded with exact non-zero prompt_tokens.
+        cx.ctx = 64;
         drop(jrx);
         let short_chat = json!({"max_tokens": 2, "messages": [{"role": "user", "content": "hi"}]});
         let expected_short_len = render(&cx.tk, &cx.sp, &short_chat, &cx.effort).unwrap().len();
