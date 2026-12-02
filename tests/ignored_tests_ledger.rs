@@ -139,6 +139,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5",
+            "tests/nightly.sh",
+            "engine::tests::kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5",
+        ),
+        (
+            "src/engine/tests.rs",
             "loopcd_mixed_batch_preserves_disabled_rows",
             "tests/loopcd-gate.sh",
             "engine::tests::loopcd_mixed_batch_preserves_disabled_rows",

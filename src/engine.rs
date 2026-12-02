@@ -3590,6 +3590,12 @@ impl Engine {
         use_mpp && !no_hgemm_env && layout_ok
     }
 
+    /// Pure predicate for whether prefill attention dispatches on Apple M5 tensor cores (`k_attn_tc_fixed_*`).
+    #[inline]
+    pub const fn effective_tc_attn(use_mpp: bool, hgemm: bool, kv8: bool, exact: bool, no_tc_attn: bool) -> bool {
+        (use_mpp && hgemm) && !kv8 && !exact && !no_tc_attn
+    }
+
     /// Pure classifier mapping post-init `(use_mpp, hgemm, kv8, exact, no_tc_attn)` to [`PrefillArithMode`].
     #[inline]
     pub const fn prefill_arith_mode_from_parts(
@@ -3600,7 +3606,7 @@ impl Engine {
         no_tc_attn: bool,
     ) -> crate::blocks::PrefillArithMode {
         let eff_hgemm = use_mpp && hgemm;
-        let tc_attn = eff_hgemm && !kv8 && !exact && !no_tc_attn;
+        let tc_attn = Self::effective_tc_attn(use_mpp, hgemm, kv8, exact, no_tc_attn);
         crate::blocks::PrefillArithMode::from_effective_engine(use_mpp, eff_hgemm, tc_attn)
     }
 
@@ -8508,10 +8514,16 @@ impl Engine {
         let es = E as u32;
         let hatt = self.hgemm; // fp16 path: k_attn_h, half q / gate, router on the fp16 FFN input
         // Default prefill attention runs on the tensor cores; --exact uses the pre-v2.0.2 deterministic prefill path.
-        let tc_attn = hatt && !self.kv8 && !self.exact && std::env::var_os("INK_NO_TC_ATTN").is_none();
-        // decode uses the tensor-core kernels only when INK_TC_ATTN_DEC is set: at 32 and 64 lanes they run about a
-        // third as fast as the simdgroup kernels on an M5 Max
-        let tc_dec = tc_attn && std::env::var_os("INK_TC_ATTN_DEC").is_some();
+        let tc_attn = Self::effective_tc_attn(
+            self.use_mpp,
+            hatt,
+            self.kv8,
+            self.exact,
+            std::env::var_os("INK_NO_TC_ATTN").is_some(),
+        );
+        // decode uses the tensor-core kernels only when INK_TC_ATTN_DEC is set (FP16/KV4 only; KV8 decode stays on simdgroup):
+        // at 32 and 64 lanes they run about a third as fast as the simdgroup kernels on an M5 Max
+        let tc_dec = tc_attn && !self.kv8 && std::env::var_os("INK_TC_ATTN_DEC").is_some();
         let (qgh, rth) = (hatt, hatt);
         // the query side (queries, attention, output projection, FFN) covers rows [ts, t); the key side always all rows
         assert!(ts == 0 || (ctl.is_none() && hatt));
