@@ -222,6 +222,7 @@ struct Job {
     /// The conversation that owns any approximate saved work this request makes or resumes: a hash of its
     /// `X-Inky-Card-Id` (0 when it sent none, which keeps it out of approximate reuse entirely).
     approx_owner: u64,
+    side_call: bool,
     tool_catalog: Option<Arc<crate::json_grammar::ToolCatalog>>,
     out: JobOutput,
     // Capacity follows the job through the channel, the scheduler queue and its lane.
@@ -263,6 +264,7 @@ impl Job {
             loopcd_omega,
             cache_namespace,
             approx_owner: 0,
+            side_call: false,
             tool_catalog: None,
             out,
             _permit: permit,
@@ -272,7 +274,7 @@ impl Job {
     /// Bind this request's approximate saved work to its conversation: the twin namespace `approx_twin` derives
     /// from the secret namespace salt, this request's auth namespace and its full `X-Inky-Card-Id` (`owner_id`,
     /// None when absent or over 128 bytes).
-    fn with_approx_owner(mut self, salt: &str, owner_id: Option<&str>) -> Self {
+    fn with_card_owner(mut self, salt: &str, owner_id: Option<&str>, _has_tools: bool) -> Self {
         self.approx_owner = block_cache::approx_twin(salt, self.cache_namespace, owner_id);
         self
     }
@@ -1676,6 +1678,7 @@ fn admit_reuse_bind(
     toks: &[u32],
 ) -> AdmitReuseBind {
     let owner = blocks.owner;
+    let _ = blocks.side_call;
     let common_prefix = cache.ingress_common_prefix(ns, owner, toks);
     let observed_prior = cache.observe_prior(owner, toks);
     let outcome = cache.begin_admit_bind_in_namespace(pools, lane, tbl, blocks, ns, toks);
@@ -2303,6 +2306,7 @@ fn scheduler(
                     let bound = {
                         let mut tbl = l.lane.block_table().borrow_mut();
                         l.blocks.owner = j.approx_owner;
+                        l.blocks.side_call = j.side_call;
                         admit_reuse_bind(&mut cache, &mut pools, i, &mut tbl, &mut l.blocks, j_ns, &j.toks)
                     };
                     if let Some(cs) = &bound.cs {
@@ -6291,7 +6295,7 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         permit,
     )
     .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
-    .with_approx_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id);
+    .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, req.get("tools").is_some());
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
         let res = respond(s, seq, 503, &json!({"inky_request_id": seq, "error": {"message": msg}}).to_string());
@@ -6749,7 +6753,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         permit,
     )
     .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
-    .with_approx_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id);
+    .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, req.get("tools").is_some());
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
         let res = anthropic_error(s, seq, 503, "api_error", msg);
@@ -11617,32 +11621,62 @@ mod tests {
 
     #[test]
     fn chat_and_messages_both_bind_jobs_to_the_salted_conversation_twin() {
-        let (cx, jobs) = admission_test_ctx(1);
+        let (mut cx, jobs) = admission_test_ctx(1);
+        cx.ctx = 4096;
+        let jobs = Mutex::new(jobs);
         let salt = cx.cache_ns_salt.clone().unwrap_or_else(|| cx.nonce.clone());
         for is_messages in [false, true] {
             for card in [Some("card-a"), None] {
-                let req = json!({"max_tokens": 4, "messages": [{"role": "user", "content": "Hi"}]});
-                std::thread::scope(|scope| {
-                    let handler = scope.spawn(|| {
-                        let mut w: Vec<u8> = Vec::new();
-                        if is_messages {
-                            messages_with_principal(&cx, &req, card, card, Some("cred-1"), Some("ns-1"), &mut w)
-                        } else {
-                            chat_with_principal(&cx, &req, card, card, Some("cred-1"), Some("ns-1"), &mut w)
+                for tools_mode in ["present", "empty", "absent"] {
+                    let mut req = json!({"max_tokens": 4, "messages": [{"role": "user", "content": "Hi"}]});
+                    match tools_mode {
+                        "present" => {
+                            req["tools"] = if is_messages {
+                                json!([{"name": "bash", "description": "run", "input_schema": {"type": "object"}}])
+                            } else {
+                                json!([{"type": "function", "function": {"name": "bash", "description": "run", "parameters": {"type": "object"}}}])
+                            };
                         }
+                        "empty" => {
+                            req["tools"] = json!([]);
+                        }
+                        "absent" => {}
+                        _ => unreachable!(),
+                    }
+                    std::thread::scope(|scope| {
+                        let handler = scope.spawn(|| {
+                            let mut w: Vec<u8> = Vec::new();
+                            if is_messages {
+                                messages_with_principal(&cx, &req, card, card, Some("cred-1"), Some("ns-1"), &mut w)
+                            } else {
+                                chat_with_principal(&cx, &req, card, card, Some("cred-1"), Some("ns-1"), &mut w)
+                            }
+                        });
+                        let job = jobs.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+                        let route = if is_messages { "/v1/messages" } else { "/v1/chat/completions" };
+                        if tools_mode == "present" {
+                            assert_eq!(
+                                job.approx_owner,
+                                block_cache::approx_twin(&salt, job.cache_namespace, card),
+                                "{route} {card:?} {tools_mode}"
+                            );
+                            assert_eq!(job.approx_owner != 0, card.is_some(), "{route} {card:?} {tools_mode}");
+                            assert!(!job.side_call, "{route} {card:?} {tools_mode}");
+                        } else {
+                            assert_eq!(job.approx_owner, 0, "{route} {card:?} {tools_mode} must isolate approx_owner");
+                            assert_eq!(job.side_call, card.is_some(), "{route} {card:?} {tools_mode} side_call flag");
+                        }
+                        let prompt = job.toks.len();
+                        let _ = job.out.send(Ev::Done {
+                            prompt,
+                            cached: 0,
+                            gen: 0,
+                            reason: "stop",
+                            timing: Default::default(),
+                        });
+                        let _ = handler.join();
                     });
-                    let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
-                    let route = if is_messages { "/v1/messages" } else { "/v1/chat/completions" };
-                    assert_eq!(
-                        job.approx_owner,
-                        block_cache::approx_twin(&salt, job.cache_namespace, card),
-                        "{route} {card:?}"
-                    );
-                    assert_eq!(job.approx_owner != 0, card.is_some(), "{route} {card:?}");
-                    let prompt = job.toks.len();
-                    let _ = job.out.send(Ev::Done { prompt, cached: 0, gen: 0, reason: "stop", timing: Default::default() });
-                    let _ = handler.join();
-                });
+                }
             }
         }
     }
@@ -17267,6 +17301,373 @@ mod tests {
             assert!(!obs.any_saved_start_missing, "approx_mode={approx_mode}");
             cache.shutdown(&mut pools);
         }
+    }
+
+    #[test]
+    fn side_call_tools_zero_isolates_owner_prior_and_card_lease_and_reports_side_call_reasons() {
+        let (mut cx, jobs) = admission_test_ctx(2);
+        cx.ctx = 4096;
+        let jobs = Mutex::new(jobs);
+
+        struct MadeJob {
+            toks: Arc<[u32]>,
+            cache_namespace: u64,
+            approx_owner: u64,
+            side_call: bool,
+        }
+        let make_job = |is_messages: bool, card: Option<&str>, req: &Value| -> MadeJob {
+            std::thread::scope(|scope| {
+                let handler = scope.spawn(|| {
+                    let mut w: Vec<u8> = Vec::new();
+                    if is_messages {
+                        messages_with_principal(&cx, req, card, card, Some("cred-sc"), Some("ns-sc"), &mut w).unwrap();
+                    } else {
+                        chat_with_principal(&cx, req, card, card, Some("cred-sc"), Some("ns-sc"), &mut w).unwrap();
+                    }
+                });
+                let job = jobs.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+                let prompt = job.toks.len();
+                let out = MadeJob {
+                    toks: job.toks.clone(),
+                    cache_namespace: job.cache_namespace,
+                    approx_owner: job.approx_owner,
+                    side_call: job.side_call,
+                };
+                let _ = job.out.send(Ev::Done {
+                    prompt,
+                    cached: 0,
+                    gen: 0,
+                    reason: "stop",
+                    timing: Default::default(),
+                });
+                drop(job);
+                handler.join().unwrap();
+                out
+            })
+        };
+
+        let prefill_full = |cache: &mut ServeBlockCache,
+                            pools: &mut crate::blocks::BlockPools,
+                            tbl: &mut crate::blocks::BlockTable,
+                            st: &mut LaneBlockState,
+                            toks: &[u32]| {
+            let mut p = 0usize;
+            while p < toks.len() {
+                let next = effective_pf_target(p, toks.len()).min(p + 512);
+                cache.ensure_span_blocks(pools, tbl, p, next - p).unwrap();
+                cache.finish_prefill_span(pools, tbl, st, toks, p, next - p, || vec![0x61; 32]);
+                p = next;
+            }
+        };
+
+        // === 1. Cold/warm tools==0 side calls, spill restore, follower rebind, and anonymous controls ===
+        let spill_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("side-call-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&spill_dir);
+        {
+            let mut pools = crate::blocks::BlockPools::with_capacities(64, 64, 2).unwrap();
+            let store = crate::spill::SpillStore::open_with_kvb(&spill_dir, 64 * 1024 * 1024, pools.full.kvb()).unwrap();
+            let mut cache = ServeBlockCache::with_spill_compat_sparse(store, None, None, 0, 0xBEEF);
+            cache.set_approx_retain(true);
+
+            // Pick system padding so `sc_ckpt = ((len - 1) / 64) * 64` falls strictly inside `shared_sys`,
+            // guaranteeing `sc_req_cold` and `sc_req_warm` share `[0..sc_ckpt)` identically.
+            let mut shared_sys = String::new();
+            for extra in 0..64usize {
+                let cand = format!("Summarize session: {}", "s".repeat(160 + extra));
+                let probe = make_job(
+                    false,
+                    Some("card-probe"),
+                    &json!({"max_tokens": 8, "tools": [], "messages": [{"role": "system", "content": cand}, {"role": "user", "content": "alpha"}]}),
+                );
+                if (probe.toks.len() - 1) % crate::blocks::BLOCK == 32 {
+                    shared_sys = cand;
+                    break;
+                }
+            }
+            assert!(!shared_sys.is_empty());
+            let sc_req_cold = json!({
+                "max_tokens": 8,
+                "tools": [],
+                "messages": [
+                    {"role": "system", "content": shared_sys},
+                    {"role": "user", "content": "alpha"}
+                ]
+            });
+            let sc_req_warm = json!({
+                "max_tokens": 8,
+                "messages": [
+                    {"role": "system", "content": shared_sys},
+                    {"role": "user", "content": "beta"}
+                ]
+            });
+            let sc_job1 = make_job(false, Some("card-sc"), &sc_req_cold);
+            let sc_ckpt = ((sc_job1.toks.len() - 1) / crate::blocks::BLOCK) * crate::blocks::BLOCK;
+            assert!(sc_ckpt >= 128, "expected >= 2 blocks, got {sc_ckpt}");
+            assert_eq!(sc_job1.approx_owner, 0);
+            assert!(sc_job1.side_call);
+
+            let mut tbl1 = crate::blocks::BlockTable::new(32).unwrap();
+            let mut st1 = LaneBlockState { owner: sc_job1.approx_owner, side_call: sc_job1.side_call, ..Default::default() };
+            let b1 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl1, &mut st1, sc_job1.cache_namespace, &sc_job1.toks);
+            assert_eq!(b1.start, 0);
+            assert_eq!(b1.reuse.source, "none");
+            assert!(!b1.reuse.owner_bound);
+            assert_eq!(b1.reuse.miss_reason, "miss_side_call");
+            assert_eq!(b1.reuse.first_divergent_pos, None);
+            prefill_full(&mut cache, &mut pools, &mut tbl1, &mut st1, &sc_job1.toks);
+            cache.release_lane_with_toks(&mut pools, &mut tbl1, &mut st1, Some(&sc_job1.toks), false);
+            assert!(!st1.side_call, "release_lane_with_toks must clear side_call");
+
+            // Warm side call matching exact shared system prefix (tools absent):
+            let sc_job2 = make_job(false, Some("card-sc"), &sc_req_warm);
+            let mut tbl2 = crate::blocks::BlockTable::new(32).unwrap();
+            let mut st2 = LaneBlockState { owner: sc_job2.approx_owner, side_call: sc_job2.side_call, ..Default::default() };
+            let b2 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, sc_job2.cache_namespace, &sc_job2.toks);
+            assert!(b2.start >= 128);
+            assert_eq!(b2.reuse.source, "exact");
+            assert!(!b2.reuse.owner_bound);
+            assert_eq!(b2.reuse.miss_reason, "hit_side_call");
+            assert_eq!(b2.reuse.first_divergent_pos, None);
+            cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+
+            // Anonymous control (no X-Inky-Card-Id, tools == 0): warm hit stays "hit_shared_prefix" and cold miss stays "miss_no_prior_turn"!
+            let anon_warm = make_job(false, None, &sc_req_warm);
+            assert_eq!(anon_warm.approx_owner, 0);
+            assert!(!anon_warm.side_call);
+            let mut tbl_aw = crate::blocks::BlockTable::new(32).unwrap();
+            let mut st_aw = LaneBlockState { owner: anon_warm.approx_owner, side_call: anon_warm.side_call, ..Default::default() };
+            let baw = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_aw, &mut st_aw, anon_warm.cache_namespace, &anon_warm.toks);
+            assert!(baw.start >= 128);
+            assert!(!baw.reuse.owner_bound);
+            assert_eq!(baw.reuse.miss_reason, "hit_shared_prefix");
+            cache.release_lane(&mut pools, &mut tbl_aw, &mut st_aw);
+
+            let anon_cold_req = json!({
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": format!("Unique cold prompt {}", "z".repeat(140))}]
+            });
+            let anon_cold = make_job(true, None, &anon_cold_req);
+            let mut tbl_ac = crate::blocks::BlockTable::new(32).unwrap();
+            let mut st_ac = LaneBlockState { owner: anon_cold.approx_owner, side_call: anon_cold.side_call, ..Default::default() };
+            let bac = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_ac, &mut st_ac, anon_cold.cache_namespace, &anon_cold.toks);
+            assert_eq!(bac.start, 0);
+            assert!(!bac.reuse.owner_bound);
+            assert_eq!(bac.reuse.miss_reason, "miss_no_prior_turn");
+            cache.release_lane(&mut pools, &mut tbl_ac, &mut st_ac);
+
+            // Spill restore of a tools == 0 side call -> source == "spill", miss_reason == "hit_side_call":
+            assert!(cache.evict_all_starts_for_test(&mut pools) >= 1);
+            let sc_job3 = make_job(false, Some("card-sc"), &sc_req_warm);
+            let mut tbl3 = crate::blocks::BlockTable::new(32).unwrap();
+            let mut st3 = LaneBlockState { owner: sc_job3.approx_owner, side_call: sc_job3.side_call, ..Default::default() };
+            let mut b3 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl3, &mut st3, sc_job3.cache_namespace, &sc_job3.toks);
+            assert!(b3.restoring_target.is_some());
+            let mut completed = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while completed.is_empty() && Instant::now() < deadline {
+                cache.wait_restore_activity(Duration::from_millis(20));
+                let tp: *mut crate::blocks::BlockTable = &mut tbl3;
+                let sp_ptr: *mut LaneBlockState = &mut st3;
+                completed = cache.poll_restores(&mut pools, |idx| (idx == 0).then_some((&(), tp, sp_ptr)));
+            }
+            assert_eq!(completed.len(), 1);
+            assert!(completed[0].matched.is_some());
+            apply_completed_restore_reuse(&mut b3.reuse, &st3, sc_job3.approx_owner, &completed[0]);
+            assert_eq!(b3.reuse.source, "spill");
+            assert!(b3.reuse.restore_at >= 128);
+            assert!(!b3.reuse.owner_bound);
+            assert_eq!(b3.reuse.miss_reason, "hit_side_call");
+            assert_eq!(b3.reuse.first_divergent_pos, None);
+            cache.release_lane(&mut pools, &mut tbl3, &mut st3);
+
+            // Singleflight follower rebind of a tools == 0 side call (/v1/messages) -> miss_reason == "hit_side_call":
+            let mut msg_sys = String::new();
+            for extra in 0..64usize {
+                let cand = format!("Generate title: {}", "m".repeat(160 + extra));
+                let probe = make_job(
+                    true,
+                    Some("card-probe"),
+                    &json!({"max_tokens": 8, "system": cand, "messages": [{"role": "user", "content": "LA"}]}),
+                );
+                if (probe.toks.len() - 1) % crate::blocks::BLOCK == 32 {
+                    msg_sys = cand;
+                    break;
+                }
+            }
+            assert!(!msg_sys.is_empty());
+            let msg_sc_leader = make_job(
+                true,
+                Some("card-sc"),
+                &json!({"max_tokens": 8, "system": msg_sys, "messages": [{"role": "user", "content": "LA"}]}),
+            );
+            let msg_sc_follower = make_job(
+                true,
+                Some("card-sc"),
+                &json!({"max_tokens": 8, "system": msg_sys, "messages": [{"role": "user", "content": "FB"}]}),
+            );
+            let leader_ckpt = ((msg_sc_leader.toks.len() - 1) / crate::blocks::BLOCK) * crate::blocks::BLOCK;
+            assert!(leader_ckpt >= 128);
+            assert_eq!(&msg_sc_leader.toks[..leader_ckpt], &msg_sc_follower.toks[..leader_ckpt]);
+            let mut tbl_l = crate::blocks::BlockTable::new(32).unwrap();
+            let mut st_l = LaneBlockState { owner: msg_sc_leader.approx_owner, side_call: msg_sc_leader.side_call, ..Default::default() };
+            let mut tbl_f = crate::blocks::BlockTable::new(32).unwrap();
+            let mut st_f = LaneBlockState { owner: msg_sc_follower.approx_owner, side_call: msg_sc_follower.side_call, ..Default::default() };
+            let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_l, &mut st_l, msg_sc_leader.cache_namespace, &msg_sc_leader.toks);
+            let mut bf = admit_reuse_bind(&mut cache, &mut pools, 1, &mut tbl_f, &mut st_f, msg_sc_follower.cache_namespace, &msg_sc_follower.toks);
+            assert_eq!(bf.reuse.miss_reason, "miss_side_call");
+            prefill_full(&mut cache, &mut pools, &mut tbl_l, &mut st_l, &msg_sc_leader.toks);
+            let (rebound_at, _) = cache
+                .rebind_if_deeper_match(&mut pools, &mut tbl_f, &mut st_f, &msg_sc_follower.toks, 0)
+                .expect("side-call follower must rebind to leader prefix");
+            apply_rebind_reuse(&mut bf.reuse, &st_f, msg_sc_follower.approx_owner, rebound_at);
+            assert_eq!(bf.reuse.source, "exact");
+            assert_eq!(bf.reuse.restore_at, leader_ckpt);
+            assert!(!bf.reuse.owner_bound);
+            assert_eq!(bf.reuse.miss_reason, "hit_side_call");
+            cache.release_lane(&mut pools, &mut tbl_l, &mut st_l);
+            cache.release_lane(&mut pools, &mut tbl_f, &mut st_f);
+            cache.shutdown(&mut pools);
+        }
+        let _ = std::fs::remove_dir_all(&spill_dir);
+
+        // === 2. Interleaved live OpenCode sequence: tools > 0 Turn 1 -> tools == 0 side call -> squeeze -> tools > 0 Turn 2 ===
+        // Verify BOTH < 64-token reply (hit_prompt_end + card_lease survival under squeeze) AND >= 64-token reply (hit_reply_end)!
+        let mut agent_req1 = Value::Null;
+        for extra in 0..64usize {
+            let cand = json!({
+                "max_tokens": 16,
+                "tools": [{"type": "function", "function": {"name": "bash", "description": "run shell", "parameters": {"type": "object"}}}],
+                "messages": [
+                    {"role": "system", "content": format!("You are an autonomous coding agent. {}", "r".repeat(160 + extra))},
+                    {"role": "user", "content": "Inspect the workspace"}
+                ]
+            });
+            if (make_job(false, Some("card-probe"), &cand).toks.len() - 1) % crate::blocks::BLOCK == 32 {
+                agent_req1 = cand;
+                break;
+            }
+        }
+        let mut side_req = Value::Null;
+        for extra in 0..64usize {
+            let cand = json!({
+                "max_tokens": 8,
+                "messages": [
+                    {"role": "system", "content": format!("Write a short chat title. {}", "h".repeat(160 + extra))},
+                    {"role": "user", "content": "Inspect the workspace"}
+                ]
+            });
+            if (make_job(false, Some("card-probe"), &cand).toks.len() - 1) % crate::blocks::BLOCK == 32 {
+                side_req = cand;
+                break;
+            }
+        }
+
+        // (2a) Prompt-start lease survival + owner_prior preservation across interleaved side call + Tier-0 squeeze:
+        let t1_job = make_job(false, Some("card-live"), &agent_req1);
+        let sc_job = make_job(false, Some("card-live"), &side_req);
+        assert_ne!(t1_job.toks[1], sc_job.toks[1], "tools>0 (<|tool_declare|>) and tools==0 (<|content_text|>) diverge at token 1");
+        let t1_ckpt = ((t1_job.toks.len() - 1) / crate::blocks::BLOCK) * crate::blocks::BLOCK;
+        let sc_ckpt = ((sc_job.toks.len() - 1) / crate::blocks::BLOCK) * crate::blocks::BLOCK;
+        let t1_blks = t1_ckpt / crate::blocks::BLOCK;
+        let sc_blks = sc_ckpt / crate::blocks::BLOCK;
+        assert!(t1_blks >= 2 && sc_blks >= 2);
+
+        let cap = t1_blks + sc_blks + 1; // +1 tail block headroom during prefill; squeeze demands sc_blks + 1!
+        let mut pools = crate::blocks::BlockPools::with_capacities(cap, cap, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_approx_retain(true);
+        cache.set_card_lease(Duration::from_secs(60));
+        cache.set_test_clock_ms(1_000);
+
+        // Step (a): tools > 0 Turn 1 at t = 1_000 ms (tick 1)
+        let mut tbl_t1 = crate::blocks::BlockTable::new(32).unwrap();
+        let mut st_t1 = LaneBlockState { owner: t1_job.approx_owner, side_call: t1_job.side_call, ..Default::default() };
+        let bt1 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_t1, &mut st_t1, t1_job.cache_namespace, &t1_job.toks);
+        assert_eq!(bt1.start, 0);
+        assert!(bt1.reuse.owner_bound);
+        assert_eq!(bt1.reuse.miss_reason, "miss_no_prior_turn");
+        prefill_full(&mut cache, &mut pools, &mut tbl_t1, &mut st_t1, &t1_job.toks);
+        let mut hist1 = t1_job.toks.to_vec();
+        hist1.push(77_001); // 1-token reply (stays inside tail block, PROMPT@t1_ckpt is the sole retained start)
+        cache.ensure_span_blocks(&mut pools, &mut tbl_t1, t1_job.toks.len(), 1).unwrap();
+        cache.finish_decode_span(&mut pools, &mut tbl_t1, &mut st_t1, t1_job.toks.len());
+        cache.seal_decode_block(&mut pools, &tbl_t1, &mut st_t1, &hist1, t1_job.toks.len(), || vec![0x71; 32]);
+        cache.release_lane_with_toks(&mut pools, &mut tbl_t1, &mut st_t1, Some(&hist1), false);
+
+        // Step (b): interleaved tools == 0 side call on SAME card-live at t = 5_000 ms (newer LRU tick 2!)
+        cache.advance_test_clock_ms(4_000);
+        let mut tbl_sc = crate::blocks::BlockTable::new(32).unwrap();
+        let mut st_sc = LaneBlockState { owner: sc_job.approx_owner, side_call: sc_job.side_call, ..Default::default() };
+        let bsc = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_sc, &mut st_sc, sc_job.cache_namespace, &sc_job.toks);
+        assert!(!bsc.reuse.owner_bound);
+        assert_eq!(bsc.reuse.miss_reason, "miss_side_call");
+        prefill_full(&mut cache, &mut pools, &mut tbl_sc, &mut st_sc, &sc_job.toks);
+        cache.release_lane_with_toks(&mut pools, &mut tbl_sc, &mut st_sc, Some(&sc_job.toks), false);
+
+        // Squeeze `(sc_blks + 1)` blocks at t = 10_000 ms (still inside 60s lease!):
+        // Unleased side-call start (tick 2) MUST yield while Turn 1's older-tick leased start (tick 1) SURVIVES!
+        cache.advance_test_clock_ms(5_000);
+        let squeeze_len = (sc_blks + 1) * crate::blocks::BLOCK;
+        let mut tbl_sq = crate::blocks::BlockTable::new(32).unwrap();
+        let mut st_sq = LaneBlockState { namespace: t1_job.cache_namespace, prompt_len: squeeze_len, ..Default::default() };
+        cache.ensure_span_blocks(&mut pools, &mut tbl_sq, 0, squeeze_len).unwrap();
+        cache.release_lane(&mut pools, &mut tbl_sq, &mut st_sq);
+
+        // Step (c): tools > 0 Turn 2 continuing hist1 + tool output -> MUST hit Turn 1's leased PROMPT@t1_ckpt with hit_prompt_end!
+        let mut turn2_toks = hist1.clone();
+        turn2_toks.extend(88_000u32..88_024);
+        let mut tbl_t2 = crate::blocks::BlockTable::new(32).unwrap();
+        let mut st_t2 = LaneBlockState { owner: t1_job.approx_owner, side_call: false, ..Default::default() };
+        let bt2 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_t2, &mut st_t2, t1_job.cache_namespace, &turn2_toks);
+        assert_eq!(bt2.start, t1_ckpt, "Turn 1 leased start must survive side call + pool squeeze");
+        assert!(bt2.reuse.owner_bound);
+        assert_eq!(bt2.reuse.miss_reason, "hit_prompt_end");
+        assert_eq!(bt2.reuse.first_divergent_pos, None);
+        cache.release_lane(&mut pools, &mut tbl_t2, &mut st_t2);
+        cache.shutdown(&mut pools);
+
+        // (2b) >= 64-token reply subcase: tools > 0 Turn 1 saves approx REPLY start -> tools == 0 side call -> Turn 2 hits hit_reply_end!
+        let mut pools_r = crate::blocks::BlockPools::with_capacities(32, 32, 2).unwrap();
+        let mut cache_r = ServeBlockCache::new();
+        cache_r.set_approx_retain(true);
+        cache_r.set_card_lease(Duration::from_secs(60));
+        let mut tbl_r1 = crate::blocks::BlockTable::new(32).unwrap();
+        let mut st_r1 = LaneBlockState { owner: t1_job.approx_owner, side_call: t1_job.side_call, ..Default::default() };
+        let _ = admit_reuse_bind(&mut cache_r, &mut pools_r, 0, &mut tbl_r1, &mut st_r1, t1_job.cache_namespace, &t1_job.toks);
+        prefill_full(&mut cache_r, &mut pools_r, &mut tbl_r1, &mut st_r1, &t1_job.toks);
+        let mut hist_r1 = t1_job.toks.to_vec();
+        for step in 0..96usize {
+            let pos = t1_job.toks.len() + step;
+            hist_r1.push(78_000 + step as u32);
+            cache_r.ensure_span_blocks(&mut pools_r, &mut tbl_r1, pos, 1).unwrap();
+            cache_r.finish_decode_span(&mut pools_r, &mut tbl_r1, &mut st_r1, pos);
+            cache_r.seal_decode_block(&mut pools_r, &tbl_r1, &mut st_r1, &hist_r1, pos, || vec![0x72; 32]);
+        }
+        let reply_ckpt = (hist_r1.len() / crate::blocks::BLOCK) * crate::blocks::BLOCK;
+        assert!(reply_ckpt > t1_job.toks.len());
+        cache_r.release_lane_with_toks(&mut pools_r, &mut tbl_r1, &mut st_r1, Some(&hist_r1), false);
+
+        let mut tbl_rsc = crate::blocks::BlockTable::new(32).unwrap();
+        let mut st_rsc = LaneBlockState { owner: sc_job.approx_owner, side_call: sc_job.side_call, ..Default::default() };
+        let brsc = admit_reuse_bind(&mut cache_r, &mut pools_r, 0, &mut tbl_rsc, &mut st_rsc, sc_job.cache_namespace, &sc_job.toks);
+        assert_eq!(brsc.reuse.miss_reason, "miss_side_call");
+        prefill_full(&mut cache_r, &mut pools_r, &mut tbl_rsc, &mut st_rsc, &sc_job.toks);
+        cache_r.release_lane_with_toks(&mut pools_r, &mut tbl_rsc, &mut st_rsc, Some(&sc_job.toks), false);
+
+        let mut turn2_r = hist_r1.clone();
+        turn2_r.extend(89_000u32..89_024);
+        let mut tbl_r2 = crate::blocks::BlockTable::new(32).unwrap();
+        let mut st_r2 = LaneBlockState { owner: t1_job.approx_owner, side_call: false, ..Default::default() };
+        let br2 = admit_reuse_bind(&mut cache_r, &mut pools_r, 0, &mut tbl_r2, &mut st_r2, t1_job.cache_namespace, &turn2_r);
+        assert_eq!(br2.start, reply_ckpt);
+        assert_eq!(br2.reuse.source, "approx");
+        assert!(br2.reuse.owner_bound);
+        assert_eq!(br2.reuse.miss_reason, "hit_reply_end");
+        assert_eq!(br2.reuse.first_divergent_pos, None);
+        cache_r.release_lane(&mut pools_r, &mut tbl_r2, &mut st_r2);
+        cache_r.shutdown(&mut pools_r);
     }
 
     #[test]
