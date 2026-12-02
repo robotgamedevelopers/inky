@@ -1,9 +1,9 @@
 ; docs/roadmap.sexp: the data the tables in ROADMAP.md are generated from (nova-roadmap render).
 (:schema 1
  :root "goal"
- :page (:roadmaps ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later" "research" "width" "modes"))
+ :page (:roadmaps ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later" "research" "width" "modes" "sprint-bench-ideas"))
  :nodes
- ((:id "goal" :type :work-set :children ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later" "research" "width" "modes"))
+ ((:id "goal" :type :work-set :children ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later" "research" "width" "modes" "sprint-bench-ideas"))
   (:id "audit-cache" :type :roadmap :title "Cache, admission and scheduler models"
    :rows (
      ("audit-cache-spill-identity" "P1 — Keep SSD checkpoint identities unique across restarts and concurrent opens ([#78](https://github.com/robotgamedevelopers/inky/pull/78))")
@@ -1623,6 +1623,40 @@
      ("mode-sprint" "done" "t-mode-sprint")
      ("mode-erisinky" "done" "t-mode-erisinky")
      ))
+  (:id "sprint-bench-ideas" :type :roadmap :title "Ideas from sprint-bench (2026-12-01)"
+   :rows (
+     ("sbi-llamacpp-paired" "Paired comparison against stock llama.cpp v1.1.0 at its best configuration (Johnny's pin), on Stella's frozen 24-card panel, scored as both-green cards/h")
+     ("sbi-loopcd-sweep" "LoopCD sweep on pro cards: omega 0 / 0.3 / 1 / 2, tuned on the tuning half and confirmed on the held-out half")
+     ("sbi-effort" "Effort low / medium / high on pro cards")
+     ("sbi-parallel-attempts" "Parallel attempts per card (n = 1 / 2 / 4) with distinct recorded seeds and forced divergence; pick by the card's own public checks only, never the referee")
+     ("sbi-retry-fast-fail" "Retry only cards that failed fast (not timeouts) with a new seed; measure the flip rate, which also measures how correlated attempts are")
+     ("sbi-worker-framing" "Worker framing variants (expert frame, plan-test-verify loop, stop when the gates pass), as fixed text early in the prompt")
+     ("sbi-long-context" "A larger context window per tier: the GGUF declares 1,048,576 tokens and inky serves 131,072; size KV for a few long pro cards (a mixed budget) and measure quality at depth")
+     ("sbi-decode-kv-bandwidth" "Decode KV-read bandwidth: about 1.9 ms per lane per step at about 210 GB/s effective against 565 peak; profile first (batch 1/4/8/16/24 histogram plus a phase profile)")
+     ("sbi-lanes-by-context" "Lane count chosen from summed context, not a fixed width (tier-aware serving)")
+     ("sbi-loops-4" "Loop count 4 against the trained 3 on pro cards (expected worse; a cheap check)")
+     ("sbi-harness-prefix" "Share the identical harness prefix (system prompt plus tool definitions, about 10K tokens) across cards, within the reuse isolation rules")
+     ("sbi-threshold-compaction" "Rare threshold compaction (for example, once at 64K context), keeping append-only reuse")
+     ("sbi-lora-solved" "Fine-tune (LoRA) Inkling on solved sprint-bench cards")
+     ("sbi-b1-drafter" "B=1 decode fast path, and a batched neural drafter (DSpark as tested lost: 2.9% acceptance)")
+     )
+   :columns (("done" "done"))
+   :cells (
+     ("sbi-llamacpp-paired" "done" "t-sbi-llamacpp-paired")
+     ("sbi-loopcd-sweep" "done" "t-sbi-loopcd-sweep")
+     ("sbi-effort" "done" "t-sbi-effort")
+     ("sbi-parallel-attempts" "done" "t-sbi-parallel-attempts")
+     ("sbi-retry-fast-fail" "done" "t-sbi-retry-fast-fail")
+     ("sbi-worker-framing" "done" "t-sbi-worker-framing")
+     ("sbi-long-context" "done" "t-sbi-long-context")
+     ("sbi-decode-kv-bandwidth" "done" "t-sbi-decode-kv-bandwidth")
+     ("sbi-lanes-by-context" "done" "t-sbi-lanes-by-context")
+     ("sbi-loops-4" "done" "t-sbi-loops-4")
+     ("sbi-harness-prefix" "done" "t-sbi-harness-prefix")
+     ("sbi-threshold-compaction" "done" "t-sbi-threshold-compaction")
+     ("sbi-lora-solved" "done" "t-sbi-lora-solved")
+     ("sbi-b1-drafter" "done" "t-sbi-b1-drafter")
+     ))
   (:id "t-width-done" :type :task :title "Definition of done: the best local model on the MacBook Pro for nova-sprint" :state :todo
    :note "Why: inky needs an end, or speed work never stops. Done means the best local model we can run on the MacBook Pro (M5 Max) for nova-sprint, measured by nova-sprint's schema benchmark (unique accepted cards merged per wall hour, the conformance curve, cost and the difficulty ceiling; nova-sprint docs/roadmap.sexp, width-measure). When successive changes stop moving that score, inky is frozen to maintenance.")
   (:id "t-width-prefill-admission" :type :task :title "Chunked-prefill admission tuning while others decode" :state :todo
@@ -1640,4 +1674,18 @@
   (:id "t-mode-sprint" :type :task :title "nova-sprint's mode chosen by measurement" :state :todo
    :note "Decided 2026-11-29. Why: whether --exact's quality or the default's speed gives more accepted cards is an empirical question. Measure: both modes (and any candidates) on the schema benchmark, alternated on the same M5 Max; the higher scorecard wins.")
   (:id "t-mode-erisinky" :type :task :title "Any ErisInky import only through the lane-width filter, after the baseline exists" :state :todo
-   :note "Decided 2026-11-29. Why: ErisInky (Eris's fork) reports high single-stream speed (t-research-rci-teams), but inky's job is many lanes. No import before inky's own benchmark baseline exists; then a change is taken only if it improves the score at nova-sprint's lane width, not at one lane. Measure: the scorecard with and without the change, at width.")))
+   :note "Decided 2026-11-29. Why: ErisInky (Eris's fork) reports high single-stream speed (t-research-rci-teams), but inky's job is many lanes. No import before inky's own benchmark baseline exists; then a change is taken only if it improves the score at nova-sprint's lane width, not at one lane. Measure: the scorecard with and without the change, at width.")
+  (:id "t-sbi-llamacpp-paired" :type :task :title "Paired comparison against stock llama.cpp v1.1.0 at its best configuration (Johnny's pin), on Stella's frozen 24-card panel, scored as both-green cards/h" :state :todo)
+  (:id "t-sbi-loopcd-sweep" :type :task :title "LoopCD sweep on pro cards: omega 0 / 0.3 / 1 / 2, tuned on the tuning half and confirmed on the held-out half" :state :todo)
+  (:id "t-sbi-effort" :type :task :title "Effort low / medium / high on pro cards" :state :todo)
+  (:id "t-sbi-parallel-attempts" :type :task :title "Parallel attempts per card (n = 1 / 2 / 4) with distinct recorded seeds and forced divergence; pick by the card's own public checks only, never the referee" :state :todo)
+  (:id "t-sbi-retry-fast-fail" :type :task :title "Retry only cards that failed fast (not timeouts) with a new seed; measure the flip rate, which also measures how correlated attempts are" :state :todo)
+  (:id "t-sbi-worker-framing" :type :task :title "Worker framing variants (expert frame, plan-test-verify loop, stop when the gates pass), as fixed text early in the prompt" :state :todo)
+  (:id "t-sbi-long-context" :type :task :title "A larger context window per tier: the GGUF declares 1,048,576 tokens and inky serves 131,072; size KV for a few long pro cards (a mixed budget) and measure quality at depth" :state :todo)
+  (:id "t-sbi-decode-kv-bandwidth" :type :task :title "Decode KV-read bandwidth: about 1.9 ms per lane per step at about 210 GB/s effective against 565 peak; profile first (batch 1/4/8/16/24 histogram plus a phase profile)" :state :todo)
+  (:id "t-sbi-lanes-by-context" :type :task :title "Lane count chosen from summed context, not a fixed width (tier-aware serving)" :state :todo)
+  (:id "t-sbi-loops-4" :type :task :title "Loop count 4 against the trained 3 on pro cards (expected worse; a cheap check)" :state :todo)
+  (:id "t-sbi-harness-prefix" :type :task :title "Share the identical harness prefix (system prompt plus tool definitions, about 10K tokens) across cards, within the reuse isolation rules" :state :todo)
+  (:id "t-sbi-threshold-compaction" :type :task :title "Rare threshold compaction (for example, once at 64K context), keeping append-only reuse" :state :todo)
+  (:id "t-sbi-lora-solved" :type :task :title "Fine-tune (LoRA) Inkling on solved sprint-bench cards" :state :todo)
+  (:id "t-sbi-b1-drafter" :type :task :title "B=1 decode fast path, and a batched neural drafter (DSpark as tested lost: 2.9% acceptance)" :state :todo)))
