@@ -98,11 +98,14 @@ start skip-restore-copy check_mutant skip-restore-copy \
     '{ let _ = (&v, p, n); }'
 
 # 5. Stuttering on `Restore` (`note_restored` fired without `restore` running while saved is empty,
-#    or `note_applied` passing empty stepping set) -> ActionConforms
+#    or `note_applied` passing empty stepping set) -> ActionConforms. The call is anchored to the line after it in
+#    `poisoned`, the walk the traces replay: `poisoned_teacher_forced` makes the same call.
 start empty-stepping-action check_mutant empty-stepping-action \
     'Action property ActionConforms is violated.' \
-    'cand.note_applied(&stepping_ids, &saved);' \
-    'cand.note_applied(&[], &saved);'
+    'cand.note_applied(&stepping_ids, &saved);
+            poisoned += done.poisoned;' \
+    'cand.note_applied(&[], &saved);
+            poisoned += done.poisoned;'
 
 failed=0
 for i in "${!pids[@]}"; do

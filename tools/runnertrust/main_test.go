@@ -264,9 +264,10 @@ func TestRepositoryWorkflowMutationsFail(t *testing.T) {
 		want  int
 	}{
 		{"ci.yml unit on the M5", mutate("ci.yml", "runs-on: macos-latest", "runs-on: [self-hosted, macOS, ARM64, m5]"), 1},
-		{"nightly.yml on pull_request", mutate("nightly.yml", "  workflow_dispatch:\n", "  workflow_dispatch:\n  pull_request:\n"), 9},
+		{"tla.yml per-pull-request TLA on the fleet", mutate("tla.yml", "  tla:\n    runs-on: ubuntu-latest", "  tla:\n    runs-on: [self-hosted, Linux, X64, fleet, tlc]"), 1},
+		{"nightly.yml on pull_request", mutate("nightly.yml", "  workflow_dispatch:\n", "  workflow_dispatch:\n  pull_request:\n"), 7},
 		{"dependency-audit.yml on pull_request_target", mutate("dependency-audit.yml", "  workflow_dispatch:\n", "  workflow_dispatch:\n  pull_request_target:\n"), 2},
-		{"nightly.yml on push to every branch", mutate("nightly.yml", "  workflow_dispatch:\n", "  workflow_dispatch:\n  push:\n"), 9},
+		{"nightly.yml on push to every branch", mutate("nightly.yml", "  workflow_dispatch:\n", "  workflow_dispatch:\n  push:\n"), 7},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if r := check(tc.files); r.policy != tc.want || len(r.violations) != tc.want {

@@ -5,8 +5,14 @@ name: nightly
 # [self-hosted, macOS, ARM64, m5]. No label set here can land on a studio-* host. Host packages come from Ansible,
 # never from a CI step, so a missing tool fails loudly with its name instead of being installed here.
 # Every job sets an explicit generous timeout-minutes bound, every job needs guard, and m5-online-check fails fast
-# if no M5 runner is online.
-# GitHub runs a schedule only from the default branch, so the cron starts once this file is on main;
+# if no M5 runner is online. guard, queue-watch and sprint-bench-fast run GitHub-hosted, so they always start:
+# queue-watch cancels the run, red and naming the labels, when a job waits 45 minutes for a runner, since
+# timeout-minutes counts only from a job's start (11-26 to 12-01 each nightly sat queued 24 hours on guard).
+# The TLA+ models, witnesses and trace checks that fit in two minutes run on every pull request and every push to
+# main and sprint-bench/fast (.github/workflows/tla.yml); only the slow exhaustive ones (tla-layout-nightly,
+# tla-scheduler) run here.
+# GitHub runs a schedule only from the default branch, so the cron starts once this file is on main, and main's run
+# starts sprint-bench/fast's own nightly (sprint-bench-fast below): production ships from sprint-bench/fast.
 # workflow_dispatch runs it on any branch by hand (gh workflow run nightly.yml --ref <branch>).
 on:
   schedule:
@@ -22,7 +28,7 @@ jobs:
   # Self-hosted runners serve this repository only. A run anywhere else (a fork's dispatch) fails here, loudly,
   # and every other job needs this one, so none of them runs on a fleet host for another repository.
   guard:
-    runs-on: [self-hosted, Linux, X64, fleet, tlc]
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: this repository owns the fleet runners
@@ -30,6 +36,38 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           test "$REPO" = robotgamedevelopers/inky || { echo "nightly runs only in robotgamedevelopers/inky, not $REPO" >&2; exit 1; }
+  # A job no runner takes would sit queued for 24 hours; this cancels the run after 45 minutes instead, once the jobs
+  # already running have finished, and fails naming each stuck job's labels (scripts/nightly_queue_watch.py).
+  queue-watch:
+    needs: guard
+    runs-on: ubuntu-latest
+    # 45 minutes of queue, then up to m5-full's 180 minutes for running jobs to finish, then the cancel.
+    timeout-minutes: 240
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: cancel the run if a job waits 45 minutes for a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/nightly_queue_watch.py --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --self queue-watch --max-queue-minutes 45
+  # Production ships from sprint-bench/fast, which runs ahead of main. The scheduled run (main's) starts the nightly
+  # on sprint-bench/fast too, with that branch's own nightly.yml. A workflow_dispatch made with GITHUB_TOKEN does
+  # start a run (GitHub's one exception, with repository_dispatch, to its no-recursion rule).
+  sprint-bench-fast:
+    needs: guard
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: start the nightly on sprint-bench/fast
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run nightly.yml --repo "$GITHUB_REPOSITORY" --ref sprint-bench/fast
   # The release-profile build and unit tests on an M5 Mac (the old cpu job's build and cargo test --release --bins),
   # and the crates.io package dry-run.
   release-cpu:
@@ -62,15 +100,6 @@ jobs:
       - name: soak qualification shell tests
         if: ${{ !cancelled() }}
         run: tests/soak_qualification_test.sh
-      # Every TLA check and trace mutant must sit in exactly one nightly part, and none in ci.yml; the self-test
-      # plants a dropped check, a dropped mutant, an unwired trace script, a doubled part and a TLA part back in
-      # pull-request CI, and needs each red. Runs here, on macOS, because it parses YAML with ruby (not on the
-      # Linux fleet hosts).
-      - name: TLA tier coverage
-        if: ${{ !cancelled() }}
-        run: |
-          scripts/check-tla-tiers.sh
-          scripts/check-tla-tiers.sh --self-test
       - name: branch hygiene and CI non-cancellation audit
         if: ${{ !cancelled() }}
         run: python3 scripts/check_branch_hygiene.py --offline-workflows
@@ -205,33 +234,6 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: tools/runnertrust
         run: go vet ./... && go test -race -count=1 ./...
-  # tla: the TLA+ models, witnesses and production traces, one part per job, in parallel. Moved from ci.yml on
-  # 2026-11-25. The trace scripts build their Rust standalone (no Metal), so they run on Linux.
-  tla:
-    needs: guard
-    runs-on: [self-hosted, Linux, X64, fleet, tlc]
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [memmode, blocks, grouped, traces]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: '21'
-      # The pinned tla2tools.jar, kept across runs; check-tla.sh still checks its SHA-256 every time.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/inky-tla
-          key: tla2tools-fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable 1.98.1
-        if: matrix.part == 'traces'
-        with:
-          toolchain: 1.98.1
-      - name: TLA ${{ matrix.part }}
-        run: TLA_JAR_CACHE="$HOME/.cache/inky-tla" scripts/check-tla.sh ${{ matrix.part }}
   # The slow layout models (PrefixTree full, StartTails3) and PrefixTree trace mutants on an M5 Mac.
   tla-layout-nightly:
     needs: guard

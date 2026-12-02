@@ -13,6 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_m5_runner
+import nightly_queue_watch
 import release_ci
 
 
@@ -222,22 +223,54 @@ class ReleaseCiTests(unittest.TestCase):
 
         linux = ["self-hosted", "Linux", "X64", "fleet", "tlc"]
         m5 = ["self-hosted", "macOS", "ARM64", "m5"]
+        # guard, queue-watch and sprint-bench-fast run GitHub-hosted so a run always starts and can always be cancelled.
+        hosted = "ubuntu-latest"
         nightly_jobs = workflow(ROOT / ".github/workflows/nightly.yml")["jobs"]
         dep_jobs = workflow(ROOT / ".github/workflows/dependency-audit.yml")["jobs"]
         for wf_name, wf_jobs in (("nightly.yml", nightly_jobs), ("dependency-audit.yml", dep_jobs)):
             for key, job in wf_jobs.items():
                 self.assertIn("timeout-minutes", job, f"{wf_name} job {key} missing timeout-minutes")
-                self.assertIn(job["runs-on"], (linux, m5), f"{wf_name} job {key} is not on a fleet runner")
-                self.assertFalse({"darwin", "services"} & set(job["runs-on"]), f"{wf_name} job {key} can land on a Studio")
+                if wf_name == "nightly.yml" and key in ("guard", "queue-watch", "sprint-bench-fast"):
+                    self.assertEqual(job["runs-on"], hosted, f"{wf_name} job {key} must run GitHub-hosted")
+                else:
+                    self.assertIn(job["runs-on"], (linux, m5), f"{wf_name} job {key} is not on a fleet runner")
+                    self.assertFalse({"darwin", "services"} & set(job["runs-on"]), f"{wf_name} job {key} can land on a Studio")
                 if key != "guard":
                     self.assertEqual(job.get("needs"), "guard", f"{wf_name} job {key} does not need guard")
                 for step in job["steps"]:
                     self.assertNotIn("apt-get", step.get("run", ""), f"{wf_name} job {key} installs packages")
             self.assertIn("robotgamedevelopers/inky", wf_jobs["guard"]["steps"][0]["run"])
-        expected = {"guard": linux, "go": linux, "tla": linux, "tla-scheduler": linux, "m5-online-check": linux,
+        expected = {"guard": hosted, "queue-watch": hosted, "sprint-bench-fast": hosted, "go": linux,
+                    "tla-scheduler": linux, "m5-online-check": linux,
                     "release-cpu": m5, "unit-extras": m5, "tla-layout-nightly": m5, "m5-full": m5}
         self.assertEqual({k: j["runs-on"] for k, j in nightly_jobs.items()}, expected)
-        self.assertEqual(nightly_jobs["tla"]["strategy"]["matrix"]["part"], ["memmode", "blocks", "grouped", "traces"])
+        # A job no runner takes cancels the run after 45 minutes, not GitHub's 24 hours.
+        watch = "\n".join(step.get("run", "") for step in nightly_jobs["queue-watch"]["steps"])
+        self.assertIn("scripts/nightly_queue_watch.py", watch)
+        self.assertIn("--self queue-watch --max-queue-minutes 45", watch)
+        self.assertEqual(nightly_jobs["queue-watch"]["permissions"], {"actions": "write", "contents": "read"})
+        # main's scheduled run starts sprint-bench/fast's nightly too: production ships from that branch.
+        fast = nightly_jobs["sprint-bench-fast"]
+        self.assertEqual(fast["if"], "github.event_name == 'schedule'")
+        self.assertIn("gh workflow run nightly.yml --repo \"$GITHUB_REPOSITORY\" --ref sprint-bench/fast",
+                      "\n".join(step.get("run", "") for step in fast["steps"]))
+        # Every per-pull-request TLA part runs GitHub-hosted on every pull request and every push to main and
+        # sprint-bench/fast, with no branch filter on pull_request.
+        tla_doc = workflow(ROOT / ".github/workflows/tla.yml")
+        tla_on = tla_doc["on"] if "on" in tla_doc else tla_doc["true"]
+        self.assertEqual(tla_on["push"], {"branches": ["main", "sprint-bench/fast"]})
+        self.assertIn("pull_request", tla_on)
+        self.assertFalse(tla_on["pull_request"])
+        for key, job in tla_doc["jobs"].items():
+            self.assertEqual(job["runs-on"], hosted, f"tla.yml job {key} must run GitHub-hosted")
+            self.assertLessEqual(job["timeout-minutes"], 5, f"tla.yml job {key} has more than a short-job budget")
+        parts = tla_doc["jobs"]["tla"]["strategy"]["matrix"]["part"]
+        for part in ("memmode", "blocks", "blocks-wide", "grouped", "trace-memmode", "trace-serve-step",
+                     "trace-poisongate", "model-PrefixTreeEvictFast"):
+            self.assertIn(part, parts)
+        self.assertNotIn("traces", parts)
+        self.assertIn("scripts/check-tla-tiers.sh --self-test",
+                      "\n".join(step.get("run", "") for step in tla_doc["jobs"]["tla-tiers"]["steps"]))
         go = nightly_jobs["go"]["steps"]
         self.assertTrue(any("go test -race ./servecheck" in step.get("run", "")
                             and step.get("working-directory") == "tests" for step in go))
@@ -273,7 +306,7 @@ class ReleaseCiTests(unittest.TestCase):
         import re
         sha_pin = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
         workflows = ROOT / ".github/workflows"
-        for wf_name in ("ci.yml", "nightly.yml", "dependency-audit.yml", "release.yml", "runner-trust.yml"):
+        for wf_name in ("ci.yml", "nightly.yml", "tla.yml", "dependency-audit.yml", "release.yml", "runner-trust.yml"):
             doc = workflow(workflows / wf_name)
             for job_name, job in doc["jobs"].items():
                 steps = job.get("steps", [])
@@ -501,6 +534,57 @@ class ReleaseCiTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     release_ci.validate_no_main_cancellation(bad_doc, label)
 
+
+
+class NightlyQueueWatchTests(unittest.TestCase):
+    """scripts/nightly_queue_watch.py cancels a run whose job no runner takes, after jobs already running end."""
+
+    def run_watch(self, polls, limit=45 * 60, step=600):
+        calls, now = [], [0.0]
+
+        def api(endpoint, method="GET"):
+            calls.append((method, endpoint))
+            if method == "POST":
+                return {}
+            return {"jobs": polls[min(len([c for c in calls if c[0] == "GET"]) - 1, len(polls) - 1)]}
+
+        def sleep_fn(seconds):
+            now[0] += step
+
+        out = io.StringIO()
+        code = nightly_queue_watch.watch("o/r", 7, "queue-watch", limit, api=api, clock=lambda: now[0],
+                                         sleep_fn=sleep_fn, out=out)
+        return code, calls, out.getvalue()
+
+    def job(self, name, status, labels=("self-hosted", "Linux", "X64", "fleet", "tlc")):
+        return dict(name=name, status=status, labels=list(labels))
+
+    def test_every_job_picked_up_passes_without_cancel(self):
+        polls = [[self.job("queue-watch", "in_progress"), self.job("go", "queued")],
+                 [self.job("queue-watch", "in_progress"), self.job("go", "in_progress")]]
+        code, calls, out = self.run_watch(polls)
+        self.assertEqual(code, 0)
+        self.assertNotIn("POST", [c[0] for c in calls])
+        self.assertIn("every job has a runner", out)
+
+    def test_job_queued_past_limit_cancels_red_and_names_labels(self):
+        polls = [[self.job("queue-watch", "in_progress"), self.job("go", "queued")]]
+        code, calls, out = self.run_watch(polls)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls[-1], ("POST", "repos/o/r/actions/runs/7/cancel"))
+        self.assertIn("::error::go waited 45 min and no runner took it", out)
+        self.assertIn("self-hosted, Linux, X64, fleet, tlc", out)
+
+    def test_running_jobs_finish_before_the_cancel(self):
+        stuck = self.job("m5-full", "queued", ("self-hosted", "macOS", "ARM64", "m5"))
+        polls = [[stuck, self.job("tla-scheduler", "in_progress")]] * 6 + \
+                [[stuck, self.job("tla-scheduler", "in_progress")], [stuck, self.job("tla-scheduler", "completed")]]
+        code, calls, out = self.run_watch(polls)
+        self.assertEqual(code, 1)
+        gets_before_cancel = [c for c in calls if c[0] == "GET"]
+        self.assertEqual(len(gets_before_cancel), 8)
+        self.assertEqual(calls[-1][0], "POST")
+        self.assertIn("waiting for running job(s) to finish before cancelling: tla-scheduler", out)
 
 if __name__ == "__main__":
     unittest.main()
