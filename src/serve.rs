@@ -1314,53 +1314,83 @@ enum TestGpuSignal {
 #[cfg(test)]
 type PinHoldInspector = Box<dyn FnOnce(&Engine, &[LaneS]) + Send>;
 
+/// Wall-clock bound on a test's wait for a scheduler that should already have moved. It only stops a
+/// hung test; no assertion measures it, so a loaded machine cannot turn it into a failure.
+#[cfg(test)]
+const TEST_HANG_GUARD: Duration = Duration::from_secs(60);
+
 #[cfg(test)]
 struct TestGpuCompletionGate {
     stage: &'static str,
     held_timeout: Option<Duration>,
     signal: Mutex<TestGpuSignal>,
-    entered_poll: (Mutex<bool>, Condvar),
+    /// The clock every bounded GPU wait reads while this gate is installed. Only `advance` moves it, so a
+    /// step reaches its `gpu_step_timeout` deadline when the test says so and never because the machine is slow.
+    clock: Mutex<Instant>,
+    /// When the gate was made, on the wall clock: the hang guard for waits that read `clock`.
+    created: Instant,
+    /// Polls of `stage` so far, from the bounded wait and from the pin-hold loop.
+    polls: (Mutex<u64>, Condvar),
     entered_pin_hold: (Mutex<bool>, Condvar),
     on_pin_hold: Mutex<Option<PinHoldInspector>>,
 }
 
 #[cfg(test)]
 impl TestGpuCompletionGate {
+    fn with_signal(
+        stage: &'static str,
+        held_timeout: Option<Duration>,
+        signal: TestGpuSignal,
+        on_pin_hold: Option<PinHoldInspector>,
+    ) -> Arc<Self> {
+        let created = Instant::now();
+        Arc::new(Self {
+            stage,
+            held_timeout,
+            signal: Mutex::new(signal),
+            clock: Mutex::new(created),
+            created,
+            polls: (Mutex::new(0), Condvar::new()),
+            entered_pin_hold: (Mutex::new(false), Condvar::new()),
+            on_pin_hold: Mutex::new(on_pin_hold),
+        })
+    }
+
     fn hold_scheduled(
         stage: &'static str,
         held_timeout: Duration,
         on_pin_hold: impl FnOnce(&Engine, &[LaneS]) + Send + 'static,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            stage,
-            held_timeout: Some(held_timeout),
-            signal: Mutex::new(TestGpuSignal::HoldScheduled),
-            entered_poll: (Mutex::new(false), Condvar::new()),
-            entered_pin_hold: (Mutex::new(false), Condvar::new()),
-            on_pin_hold: Mutex::new(Some(Box::new(on_pin_hold))),
-        })
+        Self::with_signal(stage, Some(held_timeout), TestGpuSignal::HoldScheduled, Some(Box::new(on_pin_hold)))
     }
 
     fn observe_real_status_with_timeout(stage: &'static str, timeout: Duration) -> Arc<Self> {
-        Arc::new(Self {
-            stage,
-            held_timeout: Some(timeout),
-            signal: Mutex::new(TestGpuSignal::ObserveRealStatus),
-            entered_poll: (Mutex::new(false), Condvar::new()),
-            entered_pin_hold: (Mutex::new(false), Condvar::new()),
-            on_pin_hold: Mutex::new(None),
-        })
+        Self::with_signal(stage, Some(timeout), TestGpuSignal::ObserveRealStatus, None)
     }
 
     fn terminal_error_once(stage: &'static str, desc: Option<String>) -> Arc<Self> {
-        Arc::new(Self {
-            stage,
-            held_timeout: None,
-            signal: Mutex::new(TestGpuSignal::TerminalErrorOnce(desc)),
-            entered_poll: (Mutex::new(false), Condvar::new()),
-            entered_pin_hold: (Mutex::new(false), Condvar::new()),
-            on_pin_hold: Mutex::new(None),
-        })
+        Self::with_signal(stage, None, TestGpuSignal::TerminalErrorOnce(desc), None)
+    }
+
+    /// The gate's clock: what a bounded GPU wait reads instead of `Instant::now` while the gate is installed.
+    fn now(&self) -> Instant {
+        *self.clock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Move the gate's clock forward. A step held `Scheduled` times out once the clock has moved its whole
+    /// timeout since the wait began, and not before.
+    fn advance(&self, dur: Duration) {
+        *self.clock.lock().unwrap_or_else(|e| e.into_inner()) += dur;
+    }
+
+    /// The pause between two polls of a bounded GPU wait. It waits for real, as production does, and leaves
+    /// the gate's clock alone; the wall clock here only stops a hung test.
+    fn sleep(&self, dur: Duration) {
+        assert!(
+            self.created.elapsed() < TEST_HANG_GUARD,
+            "hang guard: a GPU step was still nonterminal {TEST_HANG_GUARD:?} after its test gate was made"
+        );
+        std::thread::sleep(dur);
     }
 
     fn timeout_override(&self, stage: &str) -> Option<Duration> {
@@ -1377,15 +1407,15 @@ impl TestGpuCompletionGate {
         if stage != self.stage {
             return None;
         }
+        {
+            let (lock, cvar) = &self.polls;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            cvar.notify_all();
+        }
         let mut sig = self.signal.lock().unwrap_or_else(|e| e.into_inner());
         match &mut *sig {
             TestGpuSignal::PassThrough | TestGpuSignal::ObserveRealStatus => None,
-            TestGpuSignal::HoldScheduled => {
-                let (lock, cvar) = &self.entered_poll;
-                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                cvar.notify_all();
-                Some((MTLCommandBufferStatus::Scheduled, None))
-            }
+            TestGpuSignal::HoldScheduled => Some((MTLCommandBufferStatus::Scheduled, None)),
             TestGpuSignal::ReleaseCompletedOnce => {
                 *sig = TestGpuSignal::PassThrough;
                 drop(sig);
@@ -1418,13 +1448,26 @@ impl TestGpuCompletionGate {
         *self.entered_pin_hold.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Block until the scheduler has polled `stage` at least once: its bounded wait has begun, so the
+    /// deadline is fixed on the gate's clock and `advance` can be measured against it.
     fn wait_entered_poll(&self, timeout: Duration) {
-        let (lock, cvar) = &self.entered_poll;
+        self.wait_polls(1, timeout);
+    }
+
+    /// Block until the scheduler has polled `stage` `more` times after this call. In pin-hold each poll
+    /// opens one pass of the loop (poll, drain arrivals, drop cancelled jobs), so two more polls mean one
+    /// whole pass ran over everything the test sent or dropped before calling.
+    fn wait_more_polls(&self, more: u64, timeout: Duration) {
+        let seen = *self.polls.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_polls(seen + more, timeout);
+    }
+
+    fn wait_polls(&self, target: u64, timeout: Duration) {
+        let (lock, cvar) = &self.polls;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (_guard, wait_res) = cvar
-            .wait_timeout_while(guard, timeout, |entered| !*entered)
-            .unwrap_or_else(|e| e.into_inner());
-        assert!(!wait_res.timed_out(), "timed out waiting for scheduler to poll in-flight GPU step");
+        let (_guard, wait_res) =
+            cvar.wait_timeout_while(guard, timeout, |polls| *polls < target).unwrap_or_else(|e| e.into_inner());
+        assert!(!wait_res.timed_out(), "hang guard: the scheduler did not reach poll {target} of its GPU step");
     }
 
     fn wait_entered_pin_hold(&self, timeout: Duration) {
@@ -1500,6 +1543,25 @@ fn wait_for_gpu_completion(
     }
 }
 
+/// The clock a bounded GPU wait measures its deadline on: the wall clock, or a test gate's own clock.
+fn gpu_wait_now(#[allow(unused_variables)] health: Option<&SchedulerHealth>) -> Instant {
+    #[cfg(test)]
+    if let Some(gate) = health.and_then(SchedulerHealth::test_gpu_gate) {
+        return gate.now();
+    }
+    Instant::now()
+}
+
+/// The pause between two polls of a bounded GPU wait.
+fn gpu_wait_sleep(#[allow(unused_variables)] health: Option<&SchedulerHealth>, dur: Duration) {
+    #[cfg(test)]
+    if let Some(gate) = health.and_then(SchedulerHealth::test_gpu_gate) {
+        gate.sleep(dur);
+        return;
+    }
+    std::thread::sleep(dur);
+}
+
 /// Wait for an already-committed `MTLCommandBuffer` up to `DEFAULT_GPU_STEP_TIMEOUT`.
 #[cfg(test)]
 fn wait_committed_step(cb: &CmdBuf, stage: &str) -> Result<(), String> {
@@ -1522,9 +1584,9 @@ fn wait_committed_step_bounded(
     let res = wait_for_gpu_completion(
         stage,
         timeout,
-        Instant::now,
+        || gpu_wait_now(health),
         || poll_committed_cb_status(cb, stage, health),
-        std::thread::sleep,
+        |dur| gpu_wait_sleep(health, dur),
     );
     if let Some(health) = health {
         match &res {
@@ -17815,6 +17877,17 @@ mod tests {
         assert_eq!(live.think_budget_hits.load(Ordering::Relaxed), 2, "max_gen 9 and 10 hit the 1- and 2-token caps");
     }
 
+    /// Block until the scheduler has dropped this job's `JobOutput`, and fail if any event came first. The
+    /// scheduler drops the sender a few instructions after its terminal event, so "nothing follows the
+    /// terminal event" is read when the channel closes, not at the instant the test thread happens to look.
+    fn expect_closed_after_terminal(events: &JobEvents, label: &str) {
+        match events.rx.recv_timeout(TEST_HANG_GUARD) {
+            Err(RecvTimeoutError::Disconnected) => {}
+            Err(RecvTimeoutError::Timeout) => panic!("hang guard: {label}: the scheduler kept the job's output open"),
+            Ok(_) => panic!("{label}: an event followed the terminal event"),
+        }
+    }
+
     #[test]
     fn gpu_step_timeout_defaults_to_30s_preserves_30s_stall_visibility_at_300s_and_handles_all_pin_hold_paths() {
         // (1) Default resolution = 30s; explicit 300s override extends hard GPU step ceiling while keeping
@@ -17924,7 +17997,7 @@ mod tests {
             let admission_bg = admission.clone();
             let gate_bg = gate.clone();
             let controller = std::thread::spawn(move || {
-                gate_bg.wait_entered_poll(Duration::from_secs(5));
+                gate_bg.wait_entered_poll(TEST_HANG_GUARD);
                 let (out2, events2) = job_events();
                 metrics_bg.lock().unwrap().queued += 1;
                 jtx.send(Job::new(
@@ -17944,13 +18017,16 @@ mod tests {
                 ))
                 .unwrap();
 
-                std::thread::sleep(Duration::from_millis(5));
+                // The step is still `Scheduled` 1ms short of its 2s deadline on the gate's clock. Two more
+                // polls mean the scheduler checked that deadline against the moved clock; then it completes.
+                gate_bg.advance(Duration::from_millis(1999));
+                gate_bg.wait_more_polls(2, TEST_HANG_GUARD);
                 gate_bg.release_completed();
 
                 for (label, evs) in [("in-flight", &events1), ("queued", &events2)] {
                     let mut toks = Vec::new();
                     loop {
-                        match evs.recv_timeout(Duration::from_secs(5)).unwrap() {
+                        match evs.recv_timeout(TEST_HANG_GUARD).unwrap() {
                             Ev::Tok(t) => toks.push(t),
                             Ev::Alive => {}
                             Ev::Done { .. } => break,
@@ -17958,7 +18034,7 @@ mod tests {
                         }
                     }
                     assert_eq!(toks, vec![22, 10], "{label}");
-                    assert!(matches!(evs.rx.try_recv(), Err(TryRecvError::Disconnected)));
+                    expect_closed_after_terminal(evs, label);
                 }
                 drop(jtx);
             });
@@ -18005,12 +18081,16 @@ mod tests {
 
             let (jtx, jrx) = channel::<Job>();
             let metrics = Arc::new(Mutex::new(Counters::new(Instant::now())));
-            let admission = Arc::new(AdmissionGate::with_timings(
+            // The admission queue reads a clock only the test moves, so its 15ms queue_timeout is reached
+            // by `advance` and not by how long the controller thread takes between two lines.
+            let (adm_clock, adm_parked) = FakeServeClock::parkable();
+            let admission = Arc::new(AdmissionGate::with_clock(
                 3,
                 1,
                 Duration::from_millis(15),
                 Duration::from_millis(2),
                 1,
+                adm_clock.clone(),
             ));
 
             let (out1, events1) = job_events();
@@ -18036,8 +18116,11 @@ mod tests {
             let admission_bg = admission.clone();
             let gate_bg = gate.clone();
             let controller = std::thread::spawn(move || {
+                // The in-flight prefill is held `Scheduled`: move the gate's clock to its 5ms deadline.
+                gate_bg.wait_entered_poll(TEST_HANG_GUARD);
+                gate_bg.advance(Duration::from_millis(5));
                 loop {
-                    match events1.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    match events1.recv_timeout(TEST_HANG_GUARD).unwrap() {
                         Ev::Alive => {}
                         Ev::Failed(msg) => {
                             assert!(msg.contains("Metal prefill timed out after 5ms"), "got: {msg}");
@@ -18046,7 +18129,7 @@ mod tests {
                         other => panic!("expected active step victim Ev::Failed, got {}", ev_label(&other)),
                     }
                 }
-                gate_bg.wait_entered_pin_hold(Duration::from_secs(5));
+                gate_bg.wait_entered_pin_hold(TEST_HANG_GUARD);
                 assert_eq!(admission_bg.admitted(), 1, "in-flight victim permit must stay pinned");
 
                 let (out2, events2) = job_events();
@@ -18090,23 +18173,31 @@ mod tests {
 
                 let adm_waiter = admission_bg.clone();
                 let waiter_h = std::thread::spawn(move || adm_waiter.acquire_with_cancel(|| false));
-                while admission_bg.queued() < 1 {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                // The waiter says when it has parked in the queue; its clock has not moved.
+                adm_parked.recv_timeout(TEST_HANG_GUARD).expect("the waiter must park in the admission queue");
+                assert_eq!(admission_bg.queued(), 1);
                 assert!(
                     matches!(admission_bg.acquire_with_cancel(|| false), Err(AdmissionReject::QueueFull)),
                     "AdmissionGate max_queue bound must still reject overflow during pin-hold"
                 );
+                // Move the admission clock to the waiter's 15ms deadline and wake it to read the clock. A wake
+                // that lands between its clock read and its next park is lost, so repeat until it has returned.
+                adm_clock.advance(Duration::from_millis(15));
+                let waking_since = Instant::now();
+                while !waiter_h.is_finished() {
+                    assert!(waking_since.elapsed() < TEST_HANG_GUARD, "hang guard: the queued waiter never returned");
+                    admission_bg.inner.1.notify_all();
+                    std::thread::yield_now();
+                }
                 assert!(
                     matches!(waiter_h.join().unwrap(), Err(AdmissionReject::QueueTimeout)),
                     "AdmissionGate original queue_timeout deadline must still fire during pin-hold"
                 );
 
+                // Two more polls: one whole pin-hold pass ran after the client left, so the abandoned job
+                // has been dropped from the queue by now or it never will be.
                 drop(events3);
-                let cancel_deadline = Instant::now() + Duration::from_secs(2);
-                while admission_bg.admitted() != 2 && Instant::now() < cancel_deadline {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                gate_bg.wait_more_polls(2, TEST_HANG_GUARD);
                 assert_eq!(admission_bg.admitted(), 2, "abandoned queued job must free its LanePermit during pin-hold");
                 assert_eq!(metrics_bg.lock().unwrap().queued, 1, "metrics.queued must decrement once for abandoned job");
 
@@ -18129,7 +18220,9 @@ mod tests {
                 ))
                 .unwrap();
 
-                std::thread::sleep(Duration::from_millis(10));
+                // One whole pin-hold pass has taken job 4 into the queue beside job 2: neither is
+                // dispatched nor failed while the command buffer is nonterminal.
+                gate_bg.wait_more_polls(2, TEST_HANG_GUARD);
                 assert!(matches!(events2.rx.try_recv(), Err(TryRecvError::Empty)));
                 assert!(matches!(events4.rx.try_recv(), Err(TryRecvError::Empty)));
                 assert_eq!(metrics_bg.lock().unwrap().queued, 2);
@@ -18138,7 +18231,7 @@ mod tests {
                 for (label, evs) in [("job2", &events2), ("job4", &events4)] {
                     let mut toks = Vec::new();
                     loop {
-                        match evs.recv_timeout(Duration::from_secs(5)).unwrap() {
+                        match evs.recv_timeout(TEST_HANG_GUARD).unwrap() {
                             Ev::Tok(t) => toks.push(t),
                             Ev::Alive => {}
                             Ev::Done { .. } => break,
@@ -18146,9 +18239,9 @@ mod tests {
                         }
                     }
                     assert_eq!(toks, vec![22, 10], "{label}");
-                    assert!(matches!(evs.rx.try_recv(), Err(TryRecvError::Disconnected)), "{label} dispatched once");
+                    expect_closed_after_terminal(evs, &format!("{label} dispatched once"));
                 }
-                assert!(matches!(events1.rx.try_recv(), Err(TryRecvError::Disconnected)), "victim notified once");
+                expect_closed_after_terminal(&events1, "victim notified once");
                 drop(jtx);
             });
 
@@ -18214,8 +18307,11 @@ mod tests {
             let admission_bg = admission.clone();
             let gate_bg = gate.clone();
             let controller = std::thread::spawn(move || {
+                // The in-flight prefill is held `Scheduled`: move the gate's clock to its 5ms deadline.
+                gate_bg.wait_entered_poll(TEST_HANG_GUARD);
+                gate_bg.advance(Duration::from_millis(5));
                 loop {
-                    match events1.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    match events1.recv_timeout(TEST_HANG_GUARD).unwrap() {
                         Ev::Alive => {}
                         Ev::Failed(msg) => {
                             assert!(msg.contains("Metal prefill timed out after 5ms"), "got: {msg}");
@@ -18224,7 +18320,7 @@ mod tests {
                         other => panic!("expected active step victim Ev::Failed, got {}", ev_label(&other)),
                     }
                 }
-                gate_bg.wait_entered_pin_hold(Duration::from_secs(5));
+                gate_bg.wait_entered_pin_hold(TEST_HANG_GUARD);
 
                 let (out2, events2) = job_events();
                 let (out3, events3) = job_events();
@@ -18248,13 +18344,14 @@ mod tests {
                     .unwrap();
                 }
 
-                std::thread::sleep(Duration::from_millis(10));
+                // One whole pin-hold pass has taken both jobs into the queue: they stay counted, not failed.
+                gate_bg.wait_more_polls(2, TEST_HANG_GUARD);
                 assert_eq!(metrics_bg.lock().unwrap().queued, 2);
                 gate_bg.release_error(Some("simulated GPU fault after timeout".into()));
 
                 for evs in [&events2, &events3] {
                     loop {
-                        match evs.recv_timeout(Duration::from_secs(5)).unwrap() {
+                        match evs.recv_timeout(TEST_HANG_GUARD).unwrap() {
                             Ev::Alive => {}
                             Ev::Failed(msg) => {
                                 assert!(msg.contains("Metal prefill failed"), "got: {msg}");
@@ -18263,7 +18360,7 @@ mod tests {
                             other => panic!("expected Ev::Failed on GPU Error, got {}", ev_label(&other)),
                         }
                     }
-                    assert!(matches!(evs.rx.try_recv(), Err(TryRecvError::Disconnected)));
+                    expect_closed_after_terminal(evs, "waiting job failed once on GPU Error");
                 }
                 drop(jtx);
             });
@@ -18306,7 +18403,7 @@ mod tests {
         };
         let recv_non_alive = |events: &JobEvents| -> Ev {
             loop {
-                let ev = events.recv_timeout(Duration::from_secs(5)).unwrap();
+                let ev = events.recv_timeout(TEST_HANG_GUARD).unwrap();
                 if !matches!(ev, Ev::Alive) {
                     return ev;
                 }
@@ -18481,13 +18578,16 @@ mod tests {
             let gate_bg = gate.clone();
             let follow_up_prompt = make_prompt(5);
             let controller = std::thread::spawn(move || {
-                // Prefill emitted 22; then verify timed out at 5ms while still `Scheduled`.
+                // Prefill emitted 22; then verify is held `Scheduled` and the gate's clock moves to its 5ms
+                // deadline.
                 assert!(matches!(recv_non_alive(&events1), Ev::Tok(22)));
+                gate_bg.wait_entered_poll(TEST_HANG_GUARD);
+                gate_bg.advance(Duration::from_millis(5));
                 match recv_non_alive(&events1) {
                     Ev::Failed(msg) => assert!(msg.contains("Metal verify timed out after 5ms"), "got: {msg}"),
                     other => panic!("expected Ev::Failed at nonterminal deadline, got {}", ev_label(&other)),
                 }
-                gate_bg.wait_entered_pin_hold(Duration::from_secs(5));
+                gate_bg.wait_entered_pin_hold(TEST_HANG_GUARD);
                 // LanePermit and Active::job.out sender for lane 0 must still be held while `cb` is nonterminal.
                 assert!(admission_bg.try_acquire().is_none(), "LanePermit must stay pinned while cb is nonterminal");
                 assert!(matches!(events1.rx.try_recv(), Err(TryRecvError::Empty)));
@@ -18512,7 +18612,8 @@ mod tests {
                     lone_gate_q.try_acquire().unwrap(),
                 ))
                 .unwrap();
-                std::thread::sleep(Duration::from_millis(10));
+                // One whole pin-hold pass has taken job 99 into the queue.
+                gate_bg.wait_more_polls(2, TEST_HANG_GUARD);
                 assert!(
                     matches!(events_q.rx.try_recv(), Err(TryRecvError::Empty)),
                     "queued job arriving during nonterminal pin-hold must not fast-fail before terminal GPU status"
@@ -18522,7 +18623,7 @@ mod tests {
                 // and admits queued job 99 to normal completion before follow-up job 11 runs.
                 gate_bg.release_completed();
                 loop {
-                    match events_q.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    match events_q.recv_timeout(TEST_HANG_GUARD).unwrap() {
                         Ev::Tok(_) | Ev::Alive => {}
                         Ev::Done { .. } => break,
                         other => panic!(
@@ -18533,7 +18634,7 @@ mod tests {
                 }
                 let permit2 = admission_bg.acquire_with_cancel(|| false).expect("acquire freed permit after terminal");
                 // Confirm `fail_step` dropped `JobOutput` cleanly without sending a duplicate terminal event.
-                assert!(matches!(events1.rx.try_recv(), Err(TryRecvError::Disconnected)));
+                expect_closed_after_terminal(&events1, "timed-out verify job");
 
                 // Submit a second 3-block verify job in a fresh namespace (`2`) on the tight 3-slot pool:
                 // succeeds ONLY if draft block 2 and unsealed block 1 were reclaimed upon terminal completion!
@@ -18556,7 +18657,7 @@ mod tests {
                 .unwrap();
                 let mut toks2 = Vec::new();
                 loop {
-                    match events2.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    match events2.recv_timeout(TEST_HANG_GUARD).unwrap() {
                         Ev::Tok(t) => toks2.push(t),
                         Ev::Alive => {}
                         Ev::Done { .. } => break,
@@ -18642,11 +18743,15 @@ mod tests {
             let shared_ev_bg = shared_ev.clone();
             let controller = std::thread::spawn(move || {
                 assert!(matches!(recv_non_alive(&events), Ev::Tok(22)));
+                // The real verify command buffer waits on the unsignaled shared event; the gate's clock
+                // moves to its 5ms deadline.
+                gate_bg.wait_entered_poll(TEST_HANG_GUARD);
+                gate_bg.advance(Duration::from_millis(5));
                 match recv_non_alive(&events) {
                     Ev::Failed(msg) => assert!(msg.contains("Metal verify timed out after 5ms"), "got: {msg}"),
                     other => panic!("expected Ev::Failed at nonterminal deadline, got {}", ev_label(&other)),
                 }
-                gate_bg.wait_entered_pin_hold(Duration::from_secs(5));
+                gate_bg.wait_entered_pin_hold(TEST_HANG_GUARD);
                 assert_eq!(shared_ev_bg.signaledValue(), 0);
 
                 // Enqueue a waiting job during nonterminal pin-hold, then trigger WorkerShutdown (`drop(jtx)`):
@@ -18669,7 +18774,8 @@ mod tests {
                     admission_bg.try_acquire().unwrap(),
                 ))
                 .unwrap();
-                std::thread::sleep(Duration::from_millis(10));
+                // One whole pin-hold pass has taken job 21 into the queue: it is neither failed nor uncounted.
+                gate_bg.wait_more_polls(2, TEST_HANG_GUARD);
                 assert!(matches!(events_q.rx.try_recv(), Err(TryRecvError::Empty)));
                 assert_eq!(metrics_bg.lock().unwrap().queued, 1);
 
@@ -18679,12 +18785,12 @@ mod tests {
                     Ev::Failed(msg) => assert!(msg.contains("Metal verify timed out after 5ms"), "got: {msg}"),
                     other => panic!("expected waiting job Ev::Failed on WorkerShutdown, got {}", ev_label(&other)),
                 }
-                assert!(matches!(events_q.rx.try_recv(), Err(TryRecvError::Disconnected)));
+                expect_closed_after_terminal(&events_q, "waiting job failed once on WorkerShutdown");
 
                 // Wait until production `drop(eng)` enters `<Engine as Drop>::drop` and blocks on
                 // `step.cb.waitUntilCompleted()`. Give a mutant destructor missing `step.cb.waitUntilCompleted()`
                 // a brief window to race into field drops before signaling `MTLSharedEvent`.
-                witness_bg.wait_for_event("engine_drop_waiting_terminal", Duration::from_secs(5));
+                witness_bg.wait_for_event("engine_drop_waiting_terminal", TEST_HANG_GUARD);
                 std::thread::sleep(Duration::from_millis(20));
                 let pre_signal = (
                     witness_bg.events(),
