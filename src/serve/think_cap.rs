@@ -17,9 +17,11 @@ use super::Specials;
 /// Answer tokens kept free after a forced close unless `INK_THINKING_ANSWER_ROOM` says otherwise.
 pub(super) const DEFAULT_ANSWER_ROOM: usize = 1024;
 
-/// Written inside the thinking message before the forced close (`INK_THINKING_CAP_BRIDGE`; empty disables).
-pub(super) const DEFAULT_BRIDGE: &str =
-    "\n\nThinking budget reached. I act now: call the needed tool directly, or answer if no tool is needed.";
+/// Written inside the thinking message before the forced close (`INK_THINKING_CAP_BRIDGE`). Empty by default:
+/// with `<|message_model|>` forced after the close, studio smokes on Inkling-2-Mini made the tool call without
+/// one. Set it to A/B a nudge such as "\n\nThinking budget reached. I act now: call the needed tool directly,
+/// or answer if no tool is needed."
+pub(super) const DEFAULT_BRIDGE: &str = "";
 
 /// Tokens the model spends opening its thinking message (`<|message_model|><|content_thinking|>`), which
 /// count against `max_tokens` but not against the thinking budget.
