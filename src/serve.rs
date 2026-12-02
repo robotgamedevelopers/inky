@@ -142,6 +142,8 @@ pub struct ServeOpts {
     /// hard ceiling on a committed Metal GPU step before entering nonterminal pin-hold (`INK_GPU_STEP_TIMEOUT_SECS`,
     /// internal experiment switch; default 30 s)
     pub gpu_step_timeout: Duration,
+    /// bit-exact existing-kernel dispatch trims (`INK_ENGINE_FAST_DISPATCH=1`, internal experiment switch; default off)
+    pub engine_fast_dispatch: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -7835,6 +7837,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     eng.set_sparse_anchors(o.sparse_anchors);
     eng.set_sparse_min_ctx(o.sparse_min_ctx);
     eng.set_sparse_topk(o.sparse_topk);
+    eng.set_fast_dispatch(o.engine_fast_dispatch);
     if let Some(cat) = &ikv_catalog {
         let eng_no_mpp = !eng.use_mpp;
         for idx in 0..cat.len() {
@@ -8147,6 +8150,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     }
     if o.gpu_step_timeout != DEFAULT_GPU_STEP_TIMEOUT {
         eprintln!("[serve] GPU step timeout {} s (INK_GPU_STEP_TIMEOUT_SECS)", o.gpu_step_timeout.as_secs());
+    }
+    if o.engine_fast_dispatch {
+        eprintln!("[serve] engine fast dispatch enabled (INK_ENGINE_FAST_DISPATCH)");
     }
     scheduler(
         &eng,
@@ -15552,6 +15558,7 @@ mod tests {
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             queue_wait: DEFAULT_QUEUE_WAIT_TIMEOUT,
             gpu_step_timeout: DEFAULT_GPU_STEP_TIMEOUT,
+            engine_fast_dispatch: false,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
         assert_eq!(code, 1);

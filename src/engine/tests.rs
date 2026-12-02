@@ -1738,8 +1738,14 @@ fn loopcd_weak_buffer_sizing_and_budget_accounting() {
 
 #[test]
 fn wave2a_decode_dispatch_and_barrier_reduction_32_lanes() {
-    let count_step =
-        |n_lanes: usize, hgemm: bool, logits: bool, argmax: bool, skip: u32, wave2a: bool| -> (usize, usize) {
+    let count_step = |n_lanes: usize,
+                      hgemm: bool,
+                      logits: bool,
+                      argmax: bool,
+                      skip: u32,
+                      wave2a: bool,
+                      fast_dispatch: bool|
+     -> (usize, usize) {
             let mut dispatches = 0usize;
             let mut barriers = 0usize;
             let add_go = |d: &mut usize, b: &mut usize, cls: u32, count: usize| {
@@ -1797,7 +1803,7 @@ fn wave2a_decode_dispatch_and_barrier_reduction_32_lanes() {
                         add_go(&mut dispatches, &mut barriers, C_CTRLN, 1);
                     }
                     add_go(&mut dispatches, &mut barriers, C_ROUTER, 1);
-                    if wave2a && use_fused_topk_route3(hgemm, n_lanes) {
+                    if wave2a && use_fused_topk_route3(hgemm, n_lanes, fast_dispatch) {
                         add_go(&mut dispatches, &mut barriers, C_TOPK, 1);
                     } else {
                         add_go(&mut dispatches, &mut barriers, C_TOPK, 1);
@@ -1831,18 +1837,26 @@ fn wave2a_decode_dispatch_and_barrier_reduction_32_lanes() {
     //   Opt 3 (skip empty MoE class 0):     -96 indirect dispatches, 0 barriers (48 layers x [GU+DOWN])
     //   Opt 4 (fused k_moe_topk_route3):    -48 dispatches, -48 barriers
     //   Total reduction:                   -288 dispatches, -144 barriers
-    let (base_d, base_b) = count_step(32, true, true, false, 0, false);
-    let (opt_d, opt_b) = count_step(32, true, true, false, 0, true);
+    let (base_d, base_b) = count_step(32, true, true, false, 0, false, false);
+    let (opt_d, opt_b) = count_step(32, true, true, false, 0, true, false);
     assert_eq!((base_d, base_b), (1131, 963));
     assert_eq!((opt_d, opt_b), (843, 819));
     assert_eq!(base_d - opt_d, 288);
     assert_eq!(base_b - opt_b, 144);
 
-    // Same reduction holds across 1..=64 lanes; above 64 lanes, only Opt 1 + Opt 2 apply (-144 d, -96 b).
-    assert_eq!(count_step(1, true, true, false, 0, true), (843, 819));
-    assert_eq!(count_step(64, true, true, false, 0, true), (843, 819));
-    let (d65, b65) = count_step(65, true, true, false, 0, true);
+    // Same reduction holds across 1..=64 lanes; above 64 lanes with fast_dispatch=false, only Opt 1 + Opt 2 apply (-144 d, -96 b).
+    assert_eq!(count_step(1, true, true, false, 0, true, false), (843, 819));
+    assert_eq!(count_step(64, true, true, false, 0, true, false), (843, 819));
+    let (d65, b65) = count_step(65, true, true, false, 0, true, false);
     assert_eq!((base_d - d65, base_b - b65), (144, 96));
+
+    // With INK_ENGINE_FAST_DISPATCH=1 (fast_dispatch=true), fused k_moe_topk_route3 stays active through n = 4096 (-192 d, -144 b).
+    let (d65_fast, b65_fast) = count_step(65, true, true, false, 0, true, true);
+    assert_eq!((base_d - d65_fast, base_b - b65_fast), (192, 144));
+    let (d4096_fast, b4096_fast) = count_step(4096, true, true, false, 0, true, true);
+    assert_eq!((base_d - d4096_fast, base_b - b4096_fast), (192, 144));
+    let (d4097_fast, b4097_fast) = count_step(4097, true, true, false, 0, true, true);
+    assert_eq!((base_d - d4097_fast, base_b - b4097_fast), (144, 96));
 
     // Skip-mask semantics: isolating C_WO/C_COMB disables Opt 1 fusion; isolating C_CTRLD/C_CTRLA disables Opt 2 fusion.
     assert!(decode_combine_direct_half(true, 0));
@@ -1911,7 +1925,8 @@ fn moe_class0_empty_invariant_for_n_le_64() {
         let single = topk_pick(logits, bias);
         for n in 1..=64 {
             assert_eq!(moe_class_start(n), 1);
-            assert!(use_fused_topk_route3(true, n));
+            assert!(use_fused_topk_route3(true, n, false));
+            assert!(use_fused_topk_route3(true, n, true));
             let picks = vec![single; n];
             let ts = route3_class_tiles(&picks);
             assert_eq!(ts[0], 0, "class 0 (65..128) must be empty for n={n}");
@@ -1919,7 +1934,10 @@ fn moe_class0_empty_invariant_for_n_le_64() {
         }
         // Tightness check: at n = 65 with all tokens picking the same experts, class 0 becomes non-empty.
         assert_eq!(moe_class_start(65), 0);
-        assert!(!use_fused_topk_route3(true, 65));
+        assert!(!use_fused_topk_route3(true, 65, false));
+        assert!(use_fused_topk_route3(true, 65, true));
+        assert!(use_fused_topk_route3(true, 4096, true));
+        assert!(!use_fused_topk_route3(true, 4097, true));
         let picks_65 = vec![single; 65];
         let ts_65 = route3_class_tiles(&picks_65);
         assert_eq!(ts_65[0], TOPK);
@@ -6568,6 +6586,19 @@ fn decode_sg4_kernel_dispatch_selects_specialized_variants() {
     assert_eq!(gemm_dec_sg4_kernel(T_BF16, true), "k_gemm_dec_sg4_bf16");
     assert_eq!(gemm_dec_sg4_kernel(T_Q5_0, true), "k_gemm_dec_sg4");
 
+    let seg = |wtype: u32| HSeg { wtype, ..Default::default() };
+    let swa_q4k = [seg(T_Q4_K); 6];
+    let full_q4k = [seg(T_Q4_K); 8];
+    let mixed_qkv = [seg(T_Q4_K), seg(T_Q4_K), seg(T_Q4_K), seg(T_Q4_K), seg(T_Q4_K), seg(T_Q6_K)];
+    let ctrl_bf16 = [seg(T_BF16); 3];
+    assert_eq!(gemm_dec_sg4_segs_kernel(&swa_q4k, false), "k_gemm_dec_sg4");
+    assert_eq!(gemm_dec_sg4_segs_kernel(&swa_q4k, true), "k_gemm_dec_sg4_q4k");
+    assert_eq!(gemm_dec_sg4_segs_kernel(&full_q4k, true), "k_gemm_dec_sg4_q4k");
+    assert_eq!(gemm_dec_sg4_segs_kernel(&mixed_qkv, true), "k_gemm_dec_sg4");
+    assert_eq!(gemm_dec_sg4_segs_kernel(&ctrl_bf16, false), "k_gemm_dec_sg4");
+    assert_eq!(gemm_dec_sg4_segs_kernel(&ctrl_bf16, true), "k_gemm_dec_sg4_bf16");
+    assert_eq!(gemm_dec_sg4_segs_kernel(&[], true), "k_gemm_dec_sg4");
+
     assert_eq!(moe_dec_sg4_kernel(T_Q4_K, true), "k_moe_dec_sg4_4k_gu_q4k");
     assert_eq!(moe_dec_sg4_kernel(T_Q5_0, true), "k_moe_dec_sg4_4k_gu_q5_0");
     assert_eq!(moe_dec_sg4_kernel(T_Q8_0, true), "k_moe_dec_sg4_4k_gu_q8_0");
@@ -6883,4 +6914,419 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
             }
         }
     }
+
+    // 3. Multi-segment (6-segment C_QKV shape: mixed hout=[1,1,0,0,0,0], distinct xh_off, ragged nrows=24)
+    //    `k_gemm_dec_sg4_q4k` vs generic `k_gemm_dec_sg4`.
+    {
+        let k_qkv = 256usize;
+        let seg_rows = [64usize, 64, 32, 24, 48, 48];
+        let seg_hout = [1u32, 1, 0, 0, 0, 0];
+        let seg_xi = [0usize, 0, 0, 0, 1, 2];
+        let total_rows: usize = seg_rows.iter().sum();
+        let (wbytes, row_bytes, _) = make_weights(T_Q4_K, total_rows, k_qkv, 0);
+        let wbuf = gpu.buffer_with(&wbytes);
+        for t in [1usize, 17, 24, 64] {
+            let x_words_each = (t * k_qkv).div_ceil(2);
+            let x_total = 3 * x_words_each;
+            let mut out_offs = [0u32; 6];
+            let mut cur_out = x_total;
+            for i in 0..6 {
+                out_offs[i] = cur_out as u32;
+                let words = if seg_hout[i] != 0 { (t * seg_rows[i]).div_ceil(2) } else { t * seg_rows[i] };
+                cur_out += words;
+            }
+            let n_out = cur_out - x_total;
+            let mut arena = vec![0u32; cur_out + GUARD_LEN];
+            for w in arena.iter_mut().take(x_total) {
+                let h0 = 0x3400u32 | (rnd() as u32 & 0x3ff);
+                let h1 = 0x3400u32 | ((rnd() >> 16) as u32 & 0x3ff);
+                *w = h0 | (h1 << 16);
+            }
+            let mut hsegs = [HSeg::default(); 6];
+            let mut w_row_cursor = 0usize;
+            let mut tiles = 0u32;
+            for i in 0..6 {
+                let w_off = w_row_cursor * row_bytes;
+                hsegs[i] = HSeg {
+                    w_lo: w_off as u32,
+                    w_hi: (w_off >> 32) as u32,
+                    row_bytes: row_bytes as u32,
+                    wtype: T_Q4_K,
+                    nrows: seg_rows[i] as u32,
+                    k: k_qkv as u32,
+                    tile_start: tiles,
+                    xh_off: (seg_xi[i] * x_words_each) as u32,
+                    out_off: out_offs[i],
+                    ldo: seg_rows[i] as u32,
+                    wsrc: 0,
+                    hout: seg_hout[i],
+                };
+                tiles += (seg_rows[i] as u32).div_ceil(16);
+                w_row_cursor += seg_rows[i];
+            }
+            assert_eq!(gemm_dec_sg4_segs_kernel(&hsegs, true), "k_gemm_dec_sg4_q4k");
+            let run_qkv = |kname: &str, poison: u32| -> Vec<u32> {
+                let mut ar = arena.clone();
+                ar[x_total..x_total + n_out].fill(poison);
+                ar[x_total + n_out..x_total + n_out + GUARD_LEN].fill(GUARD_WORD);
+                let abuf =
+                    gpu.buffer_with(unsafe { std::slice::from_raw_parts(ar.as_ptr() as *const u8, ar.len() * 4) });
+                let mut ga = GemmHArgs { nseg: 6, t: t as u32, ..Default::default() };
+                for i in 0..6 {
+                    ga.seg[i] = hsegs[i];
+                }
+                let cb = gpu.cmd();
+                let e = Enc::new(&cb);
+                e.pso(&gpu.pso(kname));
+                e.buf(&wbuf, 0, 0);
+                e.buf(&wbuf, 0, 1);
+                e.buf(&abuf, 0, 2);
+                e.bytes(&ga, 5);
+                e.dispatch((1, tiles as usize, 1), 128);
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                Engine::assert_cmd_ok(&cb, kname);
+                let ptr = abuf.contents().as_ptr() as *const u32;
+                let out = unsafe { std::slice::from_raw_parts(ptr.add(x_total), n_out).to_vec() };
+                let guard = unsafe { std::slice::from_raw_parts(ptr.add(x_total + n_out), GUARD_LEN) };
+                assert!(guard.iter().all(|&u| u == GUARD_WORD), "{kname} overwrote guard at t={t}");
+                out
+            };
+            let want = run_qkv("k_gemm_dec_sg4", POISON_WANT);
+            let got = run_qkv("k_gemm_dec_sg4_q4k", POISON_GOT);
+            assert_eq!(got, want, "6-seg C_QKV k_gemm_dec_sg4_q4k mismatch at t={t}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Silicon Metal GPU"]
+fn topk_route3_4096_and_packed_omix_gpu_bit_parity() {
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+
+    let src = format!("#define NO_MPP 1
+{}
+{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let gpu = Gpu::new_with_lang(&src, &["k_topk_b", "k_moe_route3", "k_moe_topk_route3", "k_mix_b_2_1"], false);
+
+    let mut seed = 0x243f_6a88_85a3_08d3u64;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    // (A) Live GPU bit-parity of `k_moe_topk_route3` vs `k_topk_b` + `k_moe_route3` up to T = 4,096 (32,768 pairs).
+    let b = BArena::new(0, 4096, true, 2, 256, 32_768);
+    let pb = gpu.buffer(NEXP * 4);
+    unsafe {
+        let bias = std::slice::from_raw_parts_mut(pb.contents().as_ptr().cast::<f32>(), NEXP);
+        for (e, slot) in bias.iter_mut().enumerate() {
+            // Skew early experts upward so T = 4,096 exercises both class 0 (65..128) and class 1 (1..64) tiles.
+            *slot = if e < 12 { 0.35 } else { -0.05 + 0.001 * (e as f32) };
+        }
+    }
+    let mut rlog_host = vec![0.0f32; 4096 * NEXP];
+    for (idx, v) in rlog_host.iter_mut().enumerate() {
+        *v = match idx % 4099 {
+            0 => f32::NAN,
+            1 => f32::NEG_INFINITY,
+            _ => ((rnd() & 0xffff) as f32 / 32768.0) - 1.0,
+        };
+    }
+
+    for t in [65usize, 257, 4096] {
+        let act_ref = gpu.buffer(b.end as usize * 4);
+        let act_got = gpu.buffer(b.end as usize * 4);
+        for act in [&act_ref, &act_got] {
+            unsafe {
+                let base = act.contents().as_ptr().cast::<u32>();
+                std::slice::from_raw_parts_mut(base, b.end as usize).fill(0xdead_beef);
+                std::slice::from_raw_parts_mut(base.cast::<f32>().add(b.rlog as usize), t * NEXP)
+                    .copy_from_slice(&rlog_host[..t * NEXP]);
+            }
+        }
+
+        let ta = TopkBArgs { logits_off: b.rlog, bias_off: 0, sel_off: b.sel, t: t as u32, wscale: 1.25, pad: [0; 3] };
+        let ra = Route3Args {
+            sel_off: b.sel,
+            t: t as u32,
+            perm_off: b.perm,
+            inv_off: b.inv,
+            aw_off: b.aw,
+            ind_off: b.ind,
+            gu_y: (FF / 32) as u32,
+            dn_y: (E / 64) as u32,
+            tiles_off: b.tl,
+            pad: [0; 2],
+        };
+        let cb_ref = gpu.cmd();
+        let e_ref = Enc::new(&cb_ref);
+        e_ref.buf(&pb, 0, 1);
+        e_ref.buf(&act_ref, 0, 2);
+        e_ref.bytes(&ta, 5);
+        e_ref.pso(&gpu.pso("k_topk_b"));
+        e_ref.dispatch((t, 1, 1), 32);
+        e_ref.barrier();
+        e_ref.bytes(&ra, 5);
+        e_ref.pso(&gpu.pso("k_moe_route3"));
+        e_ref.dispatch((1, 1, 1), 1024);
+        e_ref.end();
+        cb_ref.commit();
+        cb_ref.waitUntilCompleted();
+        Engine::assert_cmd_ok(&cb_ref, "topk_route3_ref");
+
+        let tra = TopkRoute3Args {
+            logits_off: b.rlog,
+            bias_off: 0,
+            sel_off: b.sel,
+            t: t as u32,
+            wscale: 1.25,
+            perm_off: b.perm,
+            inv_off: b.inv,
+            aw_off: b.aw,
+            ind_off: b.ind,
+            gu_y: (FF / 32) as u32,
+            dn_y: (E / 64) as u32,
+            tiles_off: b.tl,
+            pad: [0; 3],
+        };
+        let cb_got = gpu.cmd();
+        let e_got = Enc::new(&cb_got);
+        e_got.buf(&pb, 0, 1);
+        e_got.buf(&act_got, 0, 2);
+        e_got.bytes(&tra, 5);
+        e_got.pso(&gpu.pso("k_moe_topk_route3"));
+        e_got.dispatch((1, 1, 1), 1024);
+        e_got.end();
+        cb_got.commit();
+        cb_got.waitUntilCompleted();
+        Engine::assert_cmd_ok(&cb_got, "topk_route3_got");
+
+        let r_u32 = unsafe { std::slice::from_raw_parts(act_ref.contents().as_ptr().cast::<u32>(), b.end as usize) };
+        let g_u32 = unsafe { std::slice::from_raw_parts(act_got.contents().as_ptr().cast::<u32>(), b.end as usize) };
+
+        assert_eq!(
+            &g_u32[b.sel as usize..b.sel as usize + t * 16],
+            &r_u32[b.sel as usize..b.sel as usize + t * 16],
+            "k_moe_topk_route3 sel bit mismatch at t={t}"
+        );
+        let ind_ref = &r_u32[b.ind as usize..b.ind as usize + 16];
+        let ind_got = &g_u32[b.ind as usize..b.ind as usize + 16];
+        assert_eq!(ind_got, ind_ref, "k_moe_topk_route3 ind mismatch at t={t}");
+        let n_t0 = ind_got[0] as usize;
+        let n_t1 = ind_got[4] as usize;
+        if t == 4096 {
+            assert!(n_t0 > 0 && n_t1 > 0, "t=4096 must populate both class 0 ({n_t0}) and class 1 ({n_t1}) tiles");
+        }
+        assert_eq!(
+            &g_u32[b.tl[0] as usize..b.tl[0] as usize + n_t0 * 4],
+            &r_u32[b.tl[0] as usize..b.tl[0] as usize + n_t0 * 4],
+            "class 0 tile descriptors mismatch at t={t}"
+        );
+        assert_eq!(
+            &g_u32[b.tl[1] as usize..b.tl[1] as usize + n_t1 * 4],
+            &r_u32[b.tl[1] as usize..b.tl[1] as usize + n_t1 * 4],
+            "class 1 tile descriptors mismatch at t={t}"
+        );
+
+        let n_pairs = t * TOPK;
+        let perm_ref = &r_u32[b.perm as usize..b.perm as usize + n_pairs];
+        let perm_got = &g_u32[b.perm as usize..b.perm as usize + n_pairs];
+        let inv_got = &g_u32[b.inv as usize..b.inv as usize + n_pairs];
+        let aw_ref = &r_u32[b.aw as usize..b.aw as usize + n_pairs];
+        let aw_got = &g_u32[b.aw as usize..b.aw as usize + n_pairs];
+        let sel_got = &g_u32[b.sel as usize..b.sel as usize + t * 16];
+        for i in 0..n_pairs {
+            let slot = inv_got[i] as usize;
+            assert!(slot < n_pairs, "inv[{i}]={slot} out of bounds at t={t}");
+            assert_eq!(perm_got[slot] as usize, i / TOPK, "perm[inv[{i}]] mismatch at t={t}");
+            assert_eq!(aw_got[slot], sel_got[(i / TOPK) * 16 + TOPK + (i % TOPK)], "aw[inv[{i}]] mismatch at t={t}");
+        }
+        let mut exp_span = [(usize::MAX, 0usize); NEXP];
+        for &(tl_base, n_tiles) in &[(b.tl[0] as usize, n_t0), (b.tl[1] as usize, n_t1)] {
+            for ti in 0..n_tiles {
+                let exp = g_u32[tl_base + ti * 4] as usize;
+                let start = g_u32[tl_base + ti * 4 + 1] as usize;
+                let cnt = g_u32[tl_base + ti * 4 + 2] as usize;
+                exp_span[exp].0 = exp_span[exp].0.min(start);
+                exp_span[exp].1 = exp_span[exp].1.max(start + cnt);
+            }
+        }
+        for (exp, &(lo, hi)) in exp_span.iter().enumerate() {
+            if lo >= hi {
+                continue;
+            }
+            let mut pairs_ref: Vec<(u32, u32)> = (lo..hi).map(|s| (perm_ref[s], aw_ref[s])).collect();
+            let mut pairs_got: Vec<(u32, u32)> = (lo..hi).map(|s| (perm_got[s], aw_got[s])).collect();
+            pairs_ref.sort_unstable();
+            pairs_got.sort_unstable();
+            assert_eq!(pairs_got, pairs_ref, "expert {exp} (range={lo}..{hi}) pairs mismatch at t={t}");
+        }
+    }
+
+    // (B) Live GPU bit-parity of multi-job packed terminal C_OMIX (`hout[0] = half_base + off * (E / 2)`) vs solo runs.
+    let bm = BArena::new(0, 64, true, 2, 256, 4096);
+    let pb_mix = gpu.buffer(2 * E * 4);
+    unsafe {
+        let w = std::slice::from_raw_parts_mut(pb_mix.contents().as_ptr().cast::<f32>(), 2 * E);
+        for v in w.iter_mut() {
+            *v = 0.5 + ((rnd() & 0x3ff) as f32) / 1024.0;
+        }
+    }
+    let act_solo = gpu.buffer(bm.end as usize * 4);
+    let act_pack = gpu.buffer(bm.end as usize * 4);
+    for act in [&act_solo, &act_pack] {
+        unsafe {
+            let f = std::slice::from_raw_parts_mut(act.contents().as_ptr().cast::<f32>(), bm.end as usize);
+            f.fill(0.0);
+            for r in 0..64 * E {
+                let val = (((r as u64).wrapping_mul(1103515245).wrapping_add(12345) >> 16) & 0x7ff) as f32 / 512.0 - 2.0;
+                f[bm.vec(0) as usize + r] = val;
+                f[bm.vec(1) as usize + r] = -0.5 * val + 0.125;
+            }
+        }
+    }
+    let last_rows = [0usize, 7, 23, 63];
+    let make_job = |row: usize, hout_off: u32| MixJob {
+        n_s: 2,
+        n_q: 1,
+        s_off: [bm.vec(0) + (row * E) as u32, bm.vec(1) + (row * E) as u32, 0, 0, 0, 0],
+        q_off: 0,
+        out_off: [bm.fin, 0, 0, 0],
+        norm_off: [(E * 4) as i32, -1, -1, -1],
+        eps: 1e-6,
+        tstride: 0,
+        ncopy: [[-1; 3]; 4],
+        ntok: 1,
+        hcopy: [[-1; 3]; 4],
+        hout: [hout_off as i32, -1, -1, -1],
+        hstride: (2 * E) as u32,
+        nof32: 1,
+    };
+
+    let mut want_words = Vec::with_capacity(last_rows.len() * (E / 2));
+    for &r in &last_rows {
+        let j = make_job(r, bm.xh[0]);
+        let cb = gpu.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&pb_mix, 0, 1);
+        e.buf(&act_solo, 0, 2);
+        e.pso(&gpu.pso("k_mix_b_2_1"));
+        e.bytes(&j, 5);
+        e.dispatch((1, 1, 1), 128);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        Engine::assert_cmd_ok(&cb, "packed_omix_solo");
+        let words = unsafe {
+            std::slice::from_raw_parts(act_solo.contents().as_ptr().cast::<u32>().add(bm.xh[0] as usize), E / 2)
+        };
+        want_words.extend_from_slice(words);
+    }
+
+    let guard_off = bm.xh[0] as usize + last_rows.len() * (E / 2);
+    unsafe {
+        std::slice::from_raw_parts_mut(act_pack.contents().as_ptr().cast::<u32>().add(guard_off), 16)
+            .fill(0x7fc0_cafe);
+    }
+    let cb_p = gpu.cmd();
+    let e_p = Enc::new(&cb_p);
+    e_p.buf(&pb_mix, 0, 1);
+    e_p.buf(&act_pack, 0, 2);
+    for (off, &r) in last_rows.iter().enumerate() {
+        let j = make_job(r, bm.xh[0] + (off * (E / 2)) as u32);
+        e_p.pso(&gpu.pso("k_mix_b_2_1"));
+        e_p.bytes(&j, 5);
+        e_p.dispatch((1, 1, 1), 128);
+    }
+    e_p.barrier();
+    e_p.end();
+    cb_p.commit();
+    cb_p.waitUntilCompleted();
+    Engine::assert_cmd_ok(&cb_p, "packed_omix_batch");
+    let got_words = unsafe {
+        std::slice::from_raw_parts(
+            act_pack.contents().as_ptr().cast::<u32>().add(bm.xh[0] as usize),
+            last_rows.len() * (E / 2),
+        )
+    };
+    let pack_guard =
+        unsafe { std::slice::from_raw_parts(act_pack.contents().as_ptr().cast::<u32>().add(guard_off), 16) };
+    assert_eq!(got_words, want_words.as_slice(), "packed multi-job C_OMIX half rows must match solo bit-for-bit");
+    assert!(pack_guard.iter().all(|&u| u == 0x7fc0_cafe), "packed C_OMIX overwrote trailing guard");
+}
+
+#[test]
+fn engine_fast_dispatch_zero_ulp_trims_routing_and_barriers() {
+    // 1. Terminal LM-head routing & contiguous-span run planner (`m <= 64`).
+    assert!(!terminal_lmhead_uses_dec_gemm(false, true, false));
+    assert!(!terminal_lmhead_uses_dec_gemm(true, false, false));
+    assert!(!terminal_lmhead_uses_dec_gemm(true, true, true));
+    assert!(terminal_lmhead_uses_dec_gemm(true, true, false));
+
+    assert!(plan_prefill_logit_runs(4, false, None, true, true).is_empty());
+    assert_eq!(plan_prefill_logit_runs(1, true, None, true, true), vec![(0, 1)]);
+    assert_eq!(plan_prefill_logit_runs(4, true, None, false, true), vec![(0, 1), (1, 1), (2, 1), (3, 1)]);
+    assert_eq!(plan_prefill_logit_runs(4, true, None, true, true), vec![(0, 4)]);
+
+    let mask = [false, true, true, false, true, false, true, true];
+    assert_eq!(plan_prefill_logit_runs(mask.len(), true, Some(&mask), true, true), vec![(1, 2), (4, 1), (6, 2)]);
+    assert_eq!(
+        plan_prefill_logit_runs(mask.len(), true, Some(&mask), false, true),
+        vec![(1, 1), (2, 1), (4, 1), (6, 1), (7, 1)]
+    );
+
+    // Runs larger than 64 spans split at 64 so every batch hits specialized `k_gemm_dec_sg4_q6k`.
+    assert_eq!(plan_prefill_logit_runs(70, true, None, true, true), vec![(0, 64), (64, 6)]);
+
+    // 2. Prefill barrier-elision safety guard & exact Layer 3 prefill barrier savings.
+    assert!(!prefill_elide_post_state_barriers(false, 0, false));
+    assert!(prefill_elide_post_state_barriers(true, 0, false));
+    assert!(!prefill_elide_post_state_barriers(true, 1 << C_ATTN, false));
+    assert!(!prefill_elide_post_state_barriers(true, 1 << C_MIXF, false));
+    assert!(!prefill_elide_post_state_barriers(true, 0, true));
+
+    let count_l3_prefill_barriers = |t: usize, sparse_sketch: bool, fast_dispatch: bool| -> usize {
+        let elide = prefill_elide_post_state_barriers(fast_dispatch, 0, false);
+        let tail_trim = t > 16;
+        let mut b = 1usize; // k_embed
+        for slot in 0..N_SLOT {
+            let is_last = slot + 1 == N_SLOT;
+            let n = if is_last && tail_trim { 8 } else { t };
+            let is_swa = slot % 6 != 5;
+            let controlled = (12..36).contains(&slot);
+            b += if controlled { 4 } else { 1 }; // C_MIXA + optional ctrl_b (C_CTRLD, C_CTRLA, C_CTRLN)
+            b += if is_last && tail_trim { 2 } else { 1 }; // C_QKV
+            b += 1; // k_kvprep_b_blk
+            if !is_swa && sparse_sketch && !elide {
+                b += 1; // k_build_full_sketch_blk
+            }
+            if !elide {
+                b += 2; // k_state_upd K + V
+            }
+            let (_, batch_rows) = fixed_attn_batch(is_swa, t, prefill_split_slots(32_768, t));
+            let n_sub = n.div_ceil(batch_rows);
+            b += 2 * n_sub; // k_attn_tc_fixed_blk + k_attn_fixed_combine
+            b += 1; // C_WO
+            b += if elide { 1 } else { 2 }; // C_WOPOST (k_postconv_b + optional post-k_state_upd)
+            b += if controlled { 4 } else { 1 }; // C_MIXF + optional ctrl_b
+            b += 1; // C_ROUTER
+            b += if use_fused_topk_route3(true, n, fast_dispatch) { 1 } else { 2 }; // C_TOPK
+            b += 1; // C_GATHER
+            b += 2; // C_GU + C_DOWN
+            b += 1; // C_COMB2
+            b += if elide { 1 } else { 2 }; // C_FFNPOST (k_postconv_b + optional post-k_state_upd)
+        }
+        b += 2; // C_OMIX + C_LMHEAD
+        b
+    };
+
+    assert_eq!(count_l3_prefill_barriers(1024, true, false), 1115);
+    assert_eq!(count_l3_prefill_barriers(1024, true, true), 1115 - 247);
+    assert_eq!(count_l3_prefill_barriers(4096, true, false), 1397);
+    assert_eq!(count_l3_prefill_barriers(4096, true, true), 1397 - 247);
+    assert_eq!(count_l3_prefill_barriers(4096, false, false) - count_l3_prefill_barriers(4096, false, true), 239);
 }

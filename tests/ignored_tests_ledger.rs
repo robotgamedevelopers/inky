@@ -192,6 +192,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "engine::tests::tc_attn_cross_kernel_0ulp_m5",
         ),
         (
+            "src/engine/tests.rs",
+            "topk_route3_4096_and_packed_omix_gpu_bit_parity",
+            "tests/nightly.sh",
+            "engine::tests::topk_route3_4096_and_packed_omix_gpu_bit_parity",
+        ),
+        (
             "src/gguf.rs",
             "multi_layer_native_checkpoint_gguf_loads_nv4_gscale_and_mx8",
             ".github/workflows/nightly.yml",

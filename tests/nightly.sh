@@ -75,6 +75,7 @@ for m5_test in \
     engine::tests::sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5 \
     engine::tests::sub4bit_quant_metal_kernels_match_cpu_and_save_bytes \
     engine::tests::sub4bit_quant_real_model_lmhead_logits_cosine_and_top1_on_m5 \
+    engine::tests::topk_route3_4096_and_packed_omix_gpu_bit_parity \
     serve::block_cache::tests::spill_model::kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate \
     serve::tests::kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5 \
     session::tests::cli_session_kv_disk_recovers_across_tier_entry_and_active_tier_rollback \

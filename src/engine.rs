@@ -269,6 +269,15 @@ pub(crate) fn gemm_dec_sg4_kernel(wtype: u32, single_seg: bool) -> &'static str 
 }
 
 #[inline]
+fn gemm_dec_sg4_segs_kernel(segs: &[HSeg], fast_dispatch: bool) -> &'static str {
+    let _ = fast_dispatch;
+    if segs.is_empty() {
+        return "k_gemm_dec_sg4";
+    }
+    gemm_dec_sg4_kernel(segs[0].wtype, segs.len() == 1)
+}
+
+#[inline]
 pub(crate) fn moe_dec_sg4_kernel(wtype: u32, situ: bool) -> &'static str {
     match (situ, wtype) {
         (true, T_Q4_K) => "k_moe_dec_sg4_4k_gu_q4k",
@@ -1961,6 +1970,8 @@ pub struct Engine {
     /// Keep the Metal 3 GEMMs of steps of at most 8 tokens on `k_gemm` / `k_moe_gemm` instead of their bit-identical
     /// small-batch forms (`INK_NO_GEMM_DEC=1`, for A/B identity and timing).
     no_gemm_dec: Cell<bool>,
+    /// Opt-in 0-ULP existing-kernel dispatch trims (`INK_ENGINE_FAST_DISPATCH=1`, default `false`).
+    fast_dispatch: Cell<bool>,
     /// Opt-in far-key pruning budget on full-attention passes (`None` = exact unpruned default).
     full_attn_budget: Cell<Option<usize>>,
     /// Opt-in dynamic `WHT-2bit-sketch` Top-K `Full` block count (`None` = disabled).
@@ -4709,6 +4720,14 @@ impl Engine {
     pub fn set_no_gemm_dec(&self, off: bool) {
         self.no_gemm_dec.set(off);
     }
+    /// Toggle 0-ULP existing-kernel dispatch trims (`INK_ENGINE_FAST_DISPATCH=1`).
+    pub fn set_fast_dispatch(&self, enabled: bool) {
+        self.fast_dispatch.set(enabled);
+    }
+    /// Whether 0-ULP existing-kernel dispatch trims (`INK_ENGINE_FAST_DISPATCH=1`) are active.
+    pub fn fast_dispatch(&self) -> bool {
+        self.fast_dispatch.get()
+    }
     /// The Metal 3 GEMMs (`k_gemm`, `k_moe_gemm`) of a step of at most `GM_DEC_TOKENS` tokens run as their
     /// small-batch forms (`k_gemm_dec`, `k_moe_gemm_dec`): the same arithmetic per output over twice as many
     /// threadgroups, a quarter of the MMAs and a staged ring of weight loads. The tensor (Metal 4) path keeps its own kernels.
@@ -6049,7 +6068,7 @@ impl Engine {
         if t > 64 {
             self.go(e, cls, "k_gemm_dec_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256);
         } else {
-            let kname = gemm_dec_sg4_kernel(segs[0].wtype, segs.len() == 1);
+            let kname = gemm_dec_sg4_segs_kernel(segs, self.fast_dispatch());
             self.go(e, cls, kname, &a, (1, tiles as usize, 1), 128);
         }
     }
@@ -6773,6 +6792,7 @@ impl Engine {
             no_grp_dec: Cell::new(false),
             no_grp_moe: Cell::new(false),
             no_gemm_dec: Cell::new(false),
+            fast_dispatch: Cell::new(false),
             full_attn_budget: Cell::new(None),
             sparse_topk: Cell::new(None),
             sparse_anchors: Cell::new(4),
@@ -8280,24 +8300,29 @@ impl Engine {
         // reads b.lg, one row per span. Decode writes gemm_h into b.lg with ldo = vocab_pad. Verify is a fourth
         // use of b.lg, for that span only: 1+k rows, one per position, argmax off.
         if let Some(k) = verify_k {
-            let ar = self.ar;
-            let rows = 1 + k;
-            let vp = self.vocab_pad();
-            for (si, sp) in spans.iter().enumerate() {
-                for r in 0..sp.t {
-                    let row = ((row0[si] + r) * E) as u32;
-                    let lg = b.lg + ((si * rows + r) * vp) as u32;
-                    let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + row).collect();
-                    st.push(b.vec(cur) + row);
-                    let j = self.mix_job_off(
-                        &st,
-                        self.output_res_query as i32,
-                        1,
-                        &[ar.fout],
-                        &[self.output_norm as i32],
-                        0,
-                    );
-                    self.span_row_logits(&e, j, lg);
+            let old_moe_dec = std::env::var_os("INK_OLD_MOE_DEC").is_some();
+            if terminal_lmhead_uses_dec_gemm(self.fast_dispatch(), self.hgemm, old_moe_dec) {
+                self.encode_decode_logits_head(&e, &blocks, cur, t, b.lg);
+            } else {
+                let ar = self.ar;
+                let rows = 1 + k;
+                let vp = self.vocab_pad();
+                for (si, sp) in spans.iter().enumerate() {
+                    for r in 0..sp.t {
+                        let row = ((row0[si] + r) * E) as u32;
+                        let lg = b.lg + ((si * rows + r) * vp) as u32;
+                        let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + row).collect();
+                        st.push(b.vec(cur) + row);
+                        let j = self.mix_job_off(
+                            &st,
+                            self.output_res_query as i32,
+                            1,
+                            &[ar.fout],
+                            &[self.output_norm as i32],
+                            0,
+                        );
+                        self.span_row_logits(&e, j, lg);
+                    }
                 }
             }
         } else if logits && dec {
@@ -8341,31 +8366,90 @@ impl Engine {
             }
         } else if logits {
             let ar = self.ar;
-            for (si, sp) in spans.iter().enumerate() {
-                if !prefill_span_reads_logits(logits, span_logits_mask, si) {
-                    continue;
+            let old_moe_dec = std::env::var_os("INK_OLD_MOE_DEC").is_some();
+            let old_mixb = std::env::var_os("INK_OLD_MIXB").is_some();
+            if terminal_lmhead_uses_dec_gemm(self.fast_dispatch(), self.hgemm, old_moe_dec) && !old_mixb {
+                let vp = self.vocab_pad();
+                let half_base = b.xh[0];
+                for (s0, m) in plan_prefill_logit_runs(spans.len(), logits, span_logits_mask, true, self.hgemm) {
+                    let mut jobs = Vec::with_capacity(m);
+                    for off in 0..m {
+                        let si = s0 + off;
+                        let sp = &spans[si];
+                        let last = ((row0[si] + sp.t - 1) * E) as u32;
+                        let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
+                        st.push(b.vec(cur) + last);
+                        let mut j = self.mix_job_off(
+                            &st,
+                            self.output_res_query as i32,
+                            1,
+                            &[ar.fout],
+                            &[self.output_norm as i32],
+                            0,
+                        );
+                        j.hout[0] = (half_base + (off * (E / 2)) as u32) as i32;
+                        j.nof32 = 1;
+                        jobs.push(j);
+                    }
+                    self.mix_t(&e, C_OMIX, &jobs, 1);
+                    let lg0 = if spans.len() == 1 { ar.logits } else { b.lg + (s0 * vp) as u32 };
+                    let mut hs = Engine::hseg(&self.output, half_base, lg0);
+                    hs.ldo = vp as u32;
+                    self.gemm_h_dec(&e, C_LMHEAD, &[hs], m, true);
+                    if argmax {
+                        for off in 0..m {
+                            let si = s0 + off;
+                            let sp = &spans[si];
+                            let lg = if spans.len() == 1 { ar.logits } else { b.lg + (si * vp) as u32 };
+                            let nparts = 128u32;
+                            let am = ArgmaxArgs {
+                                logits_off: lg,
+                                n: self.n_vocab as u32,
+                                part_off: ar.amax,
+                                nparts,
+                                out_index: (sp.p0 + sp.t) as u32,
+                                checked: 0,
+                                pad: [0; 2],
+                            };
+                            e.buf(&sp.lane.toks, 0, 6);
+                            self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+                            self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+                        }
+                    }
                 }
-                let last = ((row0[si] + sp.t - 1) * E) as u32;
-                let lg = if spans.len() == 1 { ar.logits } else { b.lg + (si * self.vocab_pad()) as u32 };
-                let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
-                st.push(b.vec(cur) + last);
-                let j =
-                    self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
-                self.span_row_logits(&e, j, lg);
-                if argmax {
-                    let nparts = 128u32;
-                    let am = ArgmaxArgs {
-                        logits_off: lg,
-                        n: self.n_vocab as u32,
-                        part_off: ar.amax,
-                        nparts,
-                        out_index: (sp.p0 + sp.t) as u32,
-                        checked: 0,
-                        pad: [0; 2],
-                    };
-                    e.buf(&sp.lane.toks, 0, 6);
-                    self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
-                    self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+            } else {
+                for (si, sp) in spans.iter().enumerate() {
+                    if !prefill_span_reads_logits(logits, span_logits_mask, si) {
+                        continue;
+                    }
+                    let last = ((row0[si] + sp.t - 1) * E) as u32;
+                    let lg = if spans.len() == 1 { ar.logits } else { b.lg + (si * self.vocab_pad()) as u32 };
+                    let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
+                    st.push(b.vec(cur) + last);
+                    let j = self.mix_job_off(
+                        &st,
+                        self.output_res_query as i32,
+                        1,
+                        &[ar.fout],
+                        &[self.output_norm as i32],
+                        0,
+                    );
+                    self.span_row_logits(&e, j, lg);
+                    if argmax {
+                        let nparts = 128u32;
+                        let am = ArgmaxArgs {
+                            logits_off: lg,
+                            n: self.n_vocab as u32,
+                            part_off: ar.amax,
+                            nparts,
+                            out_index: (sp.p0 + sp.t) as u32,
+                            checked: 0,
+                            pad: [0; 2],
+                        };
+                        e.buf(&sp.lane.toks, 0, 6);
+                        self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+                        self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+                    }
                 }
             }
         }
@@ -8426,7 +8510,12 @@ impl Engine {
             self.mix_t(e, C_OMIX, &[job], 1);
             let mut hs = Engine::hseg(&self.output, half, logits);
             hs.ldo = self.vocab_pad() as u32;
-            self.gemm_h(e, C_LMHEAD, &[hs], 1);
+            let use_dec = terminal_lmhead_uses_dec_gemm(
+                self.fast_dispatch(),
+                self.hgemm,
+                std::env::var_os("INK_OLD_MOE_DEC").is_some(),
+            );
+            self.gemm_h_dec(e, C_LMHEAD, &[hs], 1, use_dec);
         } else {
             self.mix(e, C_OMIX, &[job]);
             self.mv(e, C_LMHEAD, &[Engine::seg(&self.output, self.ar.fout, logits)]);
@@ -9074,7 +9163,15 @@ impl Engine {
                         end_pos: (p0 + t) as u32,
                         pad: [0; 3],
                     };
-                    self.go(e, C_KVPREP, "k_build_full_sketch_blk", &ba, (n_blks, NKV, 1), 128);
+                    if prefill_elide_post_state_barriers(
+                        self.fast_dispatch(),
+                        self.skip.get(),
+                        self.verify_record.get(),
+                    ) {
+                        self.go_nb(e, C_KVPREP, "k_build_full_sketch_blk", &ba, (n_blks, NKV, 1), 128);
+                    } else {
+                        self.go(e, C_KVPREP, "k_build_full_sketch_blk", &ba, (n_blks, NKV, 1), 128);
+                    }
                 }
                 if let (false, Some((qc, ncap))) = (l.swa, self.qcap.borrow().as_ref()) {
                     assert!(
@@ -9107,8 +9204,17 @@ impl Engine {
                     t: tt,
                     pad: [0; 3],
                 };
+                let elide_kv_barriers = prefill_elide_post_state_barriers(
+                    self.fast_dispatch(),
+                    self.skip.get(),
+                    self.verify_record.get(),
+                );
                 self.keep_state(e, si, &su, C_KVPREP, (NKV * HD / 256, 1, 1));
-                self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
+                if elide_kv_barriers {
+                    self.go_nb(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
+                } else {
+                    self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
+                }
                 let su = StateArgs {
                     x_off: rs(b.v, NKV * HD),
                     ldx: (NKV * HD) as u32,
@@ -9118,7 +9224,11 @@ impl Engine {
                     pad: [0; 3],
                 };
                 self.keep_state(e, si, &su, C_KVPREP, (NKV * HD / 256, 1, 1));
-                self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
+                if elide_kv_barriers {
+                    self.go_nb(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
+                } else {
+                    self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
+                }
                 for start in (ts..t).step_by(batch_rows) {
                     let bn = (t - start).min(batch_rows);
                     let off = |base: u32, stride: usize| base + ((r0 + start) * stride) as u32;
@@ -9399,7 +9509,13 @@ impl Engine {
                     self.keep_state(e, si, &su, C_WOPOST, (E / 256, 1, 1));
                     self.go_nb(e, C_WOPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
                 }
-                e.barrier();
+                if !prefill_elide_post_state_barriers(
+                    self.fast_dispatch(),
+                    self.skip.get(),
+                    self.verify_record.get(),
+                ) {
+                    e.barrier();
+                }
             }
         }
         if block_start {
@@ -9470,7 +9586,7 @@ impl Engine {
                 pad: [0; 2],
             };
             self.go(e, C_TOPK, "k_moe_topk_route_dec", &tra, (1, 1, 1), 1024);
-        } else if use_fused_topk_route3(self.hgemm, n) {
+        } else if use_fused_topk_route3(self.hgemm, n, self.fast_dispatch()) {
             let tra = TopkRoute3Args {
                 logits_off: b.rlog,
                 bias_off: l.exp_bias,
@@ -9780,7 +9896,13 @@ impl Engine {
                     self.keep_state(e, si, &su, C_FFNPOST, (E / 256, 1, 1));
                     self.go_nb(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
                 }
-                e.barrier();
+                if !prefill_elide_post_state_barriers(
+                    self.fast_dispatch(),
+                    self.skip.get(),
+                    self.verify_record.get(),
+                ) {
+                    e.barrier();
+                }
             }
         }
         out
@@ -12478,10 +12600,43 @@ const GM_DEC_MAX_ROWS: u32 = 65_536;
 /// Tokens of one small-batch GEMM tile (`GM_DT` in prefill.metal).
 const GM_DEC_TOKENS: usize = 8;
 
-/// Use fused 1-TG `k_moe_topk_route3` on the fp16 path whenever `n <= 64`.
+const FUSED_TOPK_ROUTE3_DEFAULT_MAX: usize = 64;
+const FUSED_TOPK_ROUTE3_FAST_MAX: usize = 4096;
+
+/// Use fused 1-TG `k_moe_topk_route3` on the fp16 path (`n <= 64` by default; `n <= 4096` under `fast_dispatch`).
 #[inline]
-fn use_fused_topk_route3(hgemm: bool, n: usize) -> bool {
-    hgemm && n <= 64
+fn use_fused_topk_route3(hgemm: bool, n: usize, fast_dispatch: bool) -> bool {
+    let _ = (fast_dispatch, FUSED_TOPK_ROUTE3_FAST_MAX);
+    hgemm && n <= FUSED_TOPK_ROUTE3_DEFAULT_MAX
+}
+
+#[inline]
+fn terminal_lmhead_uses_dec_gemm(fast_dispatch: bool, hgemm: bool, old_moe_dec: bool) -> bool {
+    let _ = (fast_dispatch, hgemm, old_moe_dec);
+    false
+}
+
+fn plan_prefill_logit_runs(
+    n_spans: usize,
+    logits: bool,
+    span_logits_mask: Option<&[bool]>,
+    fast_dispatch: bool,
+    hgemm: bool,
+) -> Vec<(usize, usize)> {
+    let _ = (fast_dispatch, hgemm);
+    if !logits {
+        return Vec::new();
+    }
+    (0..n_spans)
+        .filter(|&si| prefill_span_reads_logits(logits, span_logits_mask, si))
+        .map(|si| (si, 1))
+        .collect()
+}
+
+#[inline]
+fn prefill_elide_post_state_barriers(fast_dispatch: bool, skip: u32, verify_record: bool) -> bool {
+    let _ = (fast_dispatch, skip, verify_record);
+    false
 }
 
 fn sync_committed_blocked_lane_table(

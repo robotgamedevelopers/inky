@@ -696,6 +696,7 @@ fn parse_serve(
         response_timeout: serve::DEFAULT_RESPONSE_TIMEOUT,
         queue_wait: serve::DEFAULT_QUEUE_WAIT_TIMEOUT,
         gpu_step_timeout: serve::DEFAULT_GPU_STEP_TIMEOUT,
+        engine_fast_dispatch: false,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
@@ -1521,6 +1522,7 @@ mod cli_tests {
         assert!(!o.request_fairness);
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(300));
         assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(30));
+        assert!(!o.engine_fast_dispatch);
 
         let mut o = serve_args(&["--kv-stitch"]).unwrap();
         apply_ink_switches(&mut o, |name| match name {
@@ -1532,6 +1534,7 @@ mod cli_tests {
             "INK_REQUEST_FAIRNESS" => set("1"),
             "INK_QUEUE_WAIT_SECS" => set("120"),
             "INK_GPU_STEP_TIMEOUT_SECS" => set("300"),
+            "INK_ENGINE_FAST_DISPATCH" => set("1"),
             _ => unset(),
         })
         .unwrap();
@@ -1543,6 +1546,7 @@ mod cli_tests {
         assert!(o.request_fairness);
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(120));
         assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(300));
+        assert!(o.engine_fast_dispatch);
 
         let mut o = serve_args(&[]).unwrap();
         let err = apply_ink_switches(&mut o, |name| if name == "INK_CARD_LEASE_SECS" { set("3601") } else { unset() });
@@ -1624,6 +1628,45 @@ mod cli_tests {
         }
         assert!(!USAGE.contains("INK_GPU_STEP_TIMEOUT_SECS"));
         assert!(!SERVE_USAGE.contains("INK_GPU_STEP_TIMEOUT_SECS"));
+    }
+
+    #[test]
+    fn ink_engine_fast_dispatch_switch_defaults_off_and_validates_zero_or_one() {
+        let mut o = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o, |_| unset()).unwrap();
+        assert!(!o.engine_fast_dispatch);
+
+        let mut o = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o, |name| if name == "INK_ENGINE_FAST_DISPATCH" { set("0") } else { unset() })
+            .unwrap();
+        assert!(!o.engine_fast_dispatch);
+
+        let mut o = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o, |name| if name == "INK_ENGINE_FAST_DISPATCH" { set("1") } else { unset() })
+            .unwrap();
+        assert!(o.engine_fast_dispatch);
+
+        for bad in ["2", "-1", "", "true", "false", "yes", "01"] {
+            let mut o = serve_args(&[]).unwrap();
+            let err = apply_ink_switches(&mut o, |name| {
+                if name == "INK_ENGINE_FAST_DISPATCH" { set(bad) } else { unset() }
+            });
+            assert_eq!(err.err().as_deref(), Some("INK_ENGINE_FAST_DISPATCH must be 0 or 1"), "{bad:?}");
+        }
+
+        let mut o = serve_args(&[]).unwrap();
+        let err = apply_ink_switches(&mut o, |name| {
+            if name == "INK_ENGINE_FAST_DISPATCH" { non_unicode() } else { unset() }
+        });
+        assert_eq!(err.err().as_deref(), Some("INK_ENGINE_FAST_DISPATCH must be valid UTF-8"));
+
+        for flag in ["--engine-fast-dispatch", "--fast-dispatch"] {
+            let err = serve_args(&[flag]).err().unwrap();
+            assert!(err.starts_with(&format!("unknown serve option {flag}")), "{err}");
+            assert!(!SERVE_USAGE.contains(flag), "{flag} must not appear in serve --help");
+        }
+        assert!(!USAGE.contains("INK_ENGINE_FAST_DISPATCH"));
+        assert!(!SERVE_USAGE.contains("INK_ENGINE_FAST_DISPATCH"));
     }
 
     #[test]
