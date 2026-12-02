@@ -850,8 +850,12 @@ impl Recorder {
     }
 
     /// Waits up to `wait` for every queued record to be written and flushed to disk.
-    #[cfg(test)]
-    pub fn finish(&self, _wait: std::time::Duration) {}
+    pub fn finish(&self, wait: std::time::Duration) {
+        let deadline = std::time::Instant::now() + wait;
+        while self.queued_bytes() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
 
     pub fn written_count(&self) -> usize {
         self.stats.written.load(Ordering::Relaxed)
