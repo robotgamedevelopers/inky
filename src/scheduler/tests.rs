@@ -1545,3 +1545,53 @@ fn steady_pool_pressure_keeps_the_prefill_share() {
     assert!(hi - lo <= 1, "prefillers do not take turns: {served:?}");
     assert!(p.defer_stats().owed_first_plans > 0);
 }
+
+/// When a step's token budget or `contended_prefill_limit` cannot fit all same-class lanes at equal
+/// `wait_ticks`, an owed lane wins the equal-age tie over a lane that just ran, rather than being
+/// truncated out of `picked` or starved of leftover prefill tokens.
+#[test]
+fn owed_lanes_win_equal_age_ties_under_step_budget_caps() {
+    // 1. Decode budget cap: 3 decoders, step 1 picks [0, 1, 2] and leaves lane 2 unserved;
+    //    step 2 with budget 2 at equal wait_ticks (0) must include owed lane 2 -> [2, 0].
+    let mut p = ServeStepPlanner::new(3, 4);
+    for i in 0..3 {
+        p.on_admit(i);
+    }
+    let dec = [decoding(); 3];
+    assert_eq!(p.plan_and_begin_step(&dec, 3, 64), Some(ServeStepPlan::Decode(vec![0, 1, 2])));
+    p.unserve(2);
+    p.complete_step();
+    assert_eq!(p.plan_and_begin_step(&dec, 2, 64), Some(ServeStepPlan::Decode(vec![2, 0])));
+    p.complete_step();
+    assert!(!p.is_owed(2));
+    assert_eq!(p.defer_stats(), DeferStats { unserved_prefill: 0, unserved_decode: 1, owed_first_plans: 1 });
+
+    // 2. Contended prefill cap (`INK_PREFILL_STEP_CAP`): 2 prefillers + 1 decoder with share 60%.
+    //    Step 1 (cap 256) gives lane 0 192 tokens and lane 1 64 tokens, then leaves lane 1 unserved.
+    //    Step 2 (cap 256) at equal wait_ticks (0) must give owed lane 1 the 192 tokens and lane 0 64;
+    //    and if cap is 64 (room for 1 prefiller), owed lane 1 is picked rather than excluded.
+    let mut p2 = ServeStepPlanner::new(3, 4).with_prefill_share(60);
+    for i in 0..3 {
+        p2.on_admit(i);
+    }
+    let mut inputs = [prefilling(), prefilling(), decoding()];
+    assert_eq!(
+        p2.plan_with_prefill_limit(&inputs, 4096, 64, 256).0,
+        Some(ServeStepPlan::Prefill(vec![(0, 0, 192), (1, 0, 64)]))
+    );
+    inputs[0].n_past = 192;
+    p2.unserve(1);
+    p2.complete_step();
+    assert_eq!(
+        p2.plan_with_prefill_limit(&inputs, 4096, 64, 256).0,
+        Some(ServeStepPlan::Prefill(vec![(1, 0, 192), (0, 192, 64)]))
+    );
+    p2.unserve(1);
+    p2.complete_step();
+    assert_eq!(
+        p2.plan_with_prefill_limit(&inputs, 4096, 64, 64).0,
+        Some(ServeStepPlan::Prefill(vec![(1, 0, 64)]))
+    );
+    p2.complete_step();
+    assert!(!p2.is_owed(1));
+}
