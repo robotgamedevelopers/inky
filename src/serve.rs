@@ -9110,6 +9110,101 @@ mod tests {
         assert!(jobs.try_recv().is_err());
     }
 
+    /// `count_tokens` answers the length of exactly the prompt the generation route renders for the same request:
+    /// tool declarations, every system block, the effort line the thinking settings select, tool calls and
+    /// results in the history, with thinking blocks and `cache_control` ignored by both. Claude Code budgets
+    /// its context from these numbers, so the count, the queued prompt and the reply's usage must be one number.
+    #[test]
+    fn count_tokens_counts_exactly_the_prompt_generation_renders() {
+        let (mut cx, jobs) = admission_test_ctx(1);
+        cx.ctx = 8192;
+        let base = json!({
+            "model": "inkling-2-mini",
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "low"},
+            "tools": [
+                {"name": "Bash", "description": "Run a command", "input_schema": {"type": "object",
+                    "properties": {"command": {"type": "string"}}, "required": ["command"]}},
+                {"name": "Read", "description": "Read a file", "input_schema": {"type": "object",
+                    "properties": {"file_path": {"type": "string"}}}, "cache_control": {"type": "ephemeral"}}
+            ],
+            "system": [
+                {"type": "text", "text": "You are a coding agent."},
+                {"type": "text", "text": "Follow the repo rules.", "cache_control": {"type": "ephemeral"}}
+            ],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Fix the test."}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Look first.", "signature": "s"},
+                    {"type": "text", "text": "Looking."},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "src tests"}]},
+                    {"type": "text", "text": "Go on.", "cache_control": {"type": "ephemeral"}}]}
+            ]
+        });
+        let count_of = |req: &Value| -> usize {
+            let mut out = Vec::new();
+            count_tokens(&cx, req, &mut out).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+            let body: Value = serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            body["input_tokens"].as_u64().unwrap() as usize
+        };
+        let counted = count_of(&base);
+
+        // Each part of the request is in the count: taking it away makes the count smaller.
+        for part in ["tools", "system"] {
+            let mut without = base.clone();
+            without.as_object_mut().unwrap().remove(part);
+            assert!(count_of(&without) < counted, "{part} must be counted");
+        }
+        let mut shorter = base.clone();
+        shorter["messages"].as_array_mut().unwrap().truncate(1);
+        assert!(count_of(&shorter) < counted, "the history must be counted");
+        // Thinking in a sent history is dropped by both routes, so it is not in the count.
+        let mut no_thinking_block = base.clone();
+        no_thinking_block["messages"][1]["content"].as_array_mut().unwrap().remove(0);
+        assert_eq!(count_of(&no_thinking_block), counted);
+
+        // Generation, in both response modes: the queued prompt and the usage sum are the count.
+        for stream in [false, true] {
+            let mut req = base.clone();
+            req["max_tokens"] = json!(64);
+            req["stream"] = json!(stream);
+            let mut out = Vec::new();
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| messages(&cx, &req, &mut out));
+                let job = jobs.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(job.toks.len(), counted, "the queued prompt is what count_tokens counted (stream {stream})");
+                // 40 of the prompt's tokens came from a lane's kept prefix.
+                job.out
+                    .send(Ev::Done { prompt: job.toks.len(), cached: 40, gen: 0, reason: "stop", timing: Default::default() })
+                    .unwrap();
+                worker.join().unwrap().unwrap();
+            });
+            let body = std::str::from_utf8(&out).unwrap().split_once("\r\n\r\n").unwrap().1;
+            let usage: Value = if stream {
+                let delta = body
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data: "))
+                    .map(|d| serde_json::from_str::<Value>(d).unwrap())
+                    .find(|e| e["type"] == "message_delta")
+                    .unwrap();
+                delta["usage"].clone()
+            } else {
+                serde_json::from_str::<Value>(body).unwrap()["usage"].clone()
+            };
+            assert_eq!(usage["cache_read_input_tokens"], 40, "stream {stream}");
+            assert_eq!(usage["cache_creation_input_tokens"], 0, "stream {stream}");
+            assert_eq!(
+                usage["input_tokens"].as_u64().unwrap() + usage["cache_read_input_tokens"].as_u64().unwrap(),
+                counted as u64,
+                "the reply's input and cache-read tokens sum to the count (stream {stream})"
+            );
+        }
+    }
+
     #[test]
     fn count_tokens_uses_a_dedicated_http_preprocess_slot() {
         let (cx, jobs) = admission_test_ctx(1);
