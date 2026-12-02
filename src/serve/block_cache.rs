@@ -516,6 +516,9 @@ pub struct LaneBlockState {
     pub(crate) approx_path: bool,
     /// This lane's conversation twin namespace ([`approx_twin`]); 0 keeps it out of approximate reuse.
     pub owner: u64,
+    /// True when the request sent a valid `X-Inky-Card-Id` with zero tools (`tools` absent or `[]`):
+    /// isolated from `owner_prior` and `card_lease` (`owner == 0`) and classified as `*_side_call`.
+    pub(crate) side_call: bool,
     pub(crate) save_owner_turn: u64,
     /// The lane's last completed decode block boundary and its `cs` there: saved as one approximate start
     /// when the turn ends ([`ServeBlockCache::release_lane`]), so the next turn resumes past this reply.
@@ -6168,6 +6171,7 @@ impl ServeBlockCache {
         state.stitched_approx = false;
         state.approx_path = false;
         state.owner = 0;
+        state.side_call = false;
         state.save_owner_turn = 0;
         state.prompt_saved_pos = 0;
         state.prompt_saved_id = None;
