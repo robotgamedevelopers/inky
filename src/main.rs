@@ -382,6 +382,18 @@ fn ink_request_fairness(value: Result<String, std::env::VarError>) -> Result<boo
     Ok(ink_switch("INK_REQUEST_FAIRNESS", value, parse)?.unwrap_or(false))
 }
 
+/// `INK_DISPATCH_TRACE`: internal diagnostic (AGENTS.md rule 2). 1: write why each ready lane waited at
+/// each scheduler step to `<--record-dir>/dispatch-YYYYMMDD.jsonl`; unset or 0, off (the `/health`
+/// counters stay on).
+fn ink_dispatch_trace(value: Result<String, std::env::VarError>) -> Result<bool, String> {
+    let parse = |name: &str, value: &str| match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("{name} must be 0 or 1")),
+    };
+    Ok(ink_switch("INK_DISPATCH_TRACE", value, parse)?.unwrap_or(false))
+}
+
 /// `INK_QUEUE_WAIT_SECS`: internal experiment switch (AGENTS.md rule 2). Wall-clock wait in seconds
 /// (1..=86400) in the admission queue before returning 429; unset, 300 s (`DEFAULT_QUEUE_WAIT_SECS`).
 fn ink_queue_wait_secs(value: Result<String, std::env::VarError>) -> Result<std::time::Duration, String> {
@@ -408,6 +420,10 @@ fn apply_ink_switches(
     o.card_lease = ink_card_lease_secs(read("INK_CARD_LEASE_SECS"))?;
     o.file_reuse = ink_file_reuse(read("INK_FILE_REUSE"))?;
     o.request_fairness = ink_request_fairness(read("INK_REQUEST_FAIRNESS"))?;
+    o.dispatch_trace = ink_dispatch_trace(read("INK_DISPATCH_TRACE"))?;
+    if o.dispatch_trace && o.record_dir.is_none() {
+        return Err("INK_DISPATCH_TRACE writes dispatch-YYYYMMDD.jsonl into --record-dir; give --record-dir DIR".into());
+    }
     o.queue_wait = ink_queue_wait_secs(read("INK_QUEUE_WAIT_SECS"))?;
     o.gpu_step_timeout = ink_gpu_step_timeout_secs(read("INK_GPU_STEP_TIMEOUT_SECS"))?;
     Ok(())
@@ -695,6 +711,7 @@ fn parse_serve(
         prefill_step_cap: None,
         file_reuse: false,
         request_fairness: false,
+        dispatch_trace: false,
         response_timeout: serve::DEFAULT_RESPONSE_TIMEOUT,
         queue_wait: serve::DEFAULT_QUEUE_WAIT_TIMEOUT,
         gpu_step_timeout: serve::DEFAULT_GPU_STEP_TIMEOUT,
@@ -1509,6 +1526,23 @@ mod cli_tests {
             );
         }
         assert!(ink_request_fairness(non_unicode()).is_err());
+    }
+
+    #[test]
+    fn ink_dispatch_trace_needs_a_record_dir_only() {
+        assert_eq!(ink_dispatch_trace(unset()), Ok(false));
+        assert_eq!(ink_dispatch_trace(set("1")), Ok(true));
+        assert_eq!(ink_dispatch_trace(set("yes")).err().as_deref(), Some("INK_DISPATCH_TRACE must be 0 or 1"));
+        let on = |name: &str| if name == "INK_DISPATCH_TRACE" { set("1") } else { unset() };
+        let mut o = serve_args(&["--record-dir", "cards-out"]).unwrap();
+        apply_ink_switches(&mut o, on).unwrap();
+        assert!(o.dispatch_trace);
+        assert!(!o.request_fairness, "the trace does not turn on response.sched");
+        let mut o = serve_args(&[]).unwrap();
+        assert!(apply_ink_switches(&mut o, on).unwrap_err().contains("--record-dir"));
+        let mut o = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o, |_| unset()).unwrap();
+        assert!(!o.dispatch_trace);
     }
 
     #[test]

@@ -31,6 +31,8 @@ fn is_positive_segment_num(seg: &str) -> bool {
 pub enum RecordFamily {
     Cards,
     Metrics,
+    /// Scheduler dispatch trace lines (`dispatch-YYYYMMDD.jsonl`, `INK_DISPATCH_TRACE`).
+    Dispatch,
 }
 
 impl RecordFamily {
@@ -38,6 +40,7 @@ impl RecordFamily {
         match self {
             RecordFamily::Cards => "cards-",
             RecordFamily::Metrics => "metrics-",
+            RecordFamily::Dispatch => "dispatch-",
         }
     }
 
@@ -57,7 +60,7 @@ impl RecordFamily {
         let Ok(v) = serde_json::from_slice::<Value>(line) else { return false };
         match self {
             RecordFamily::Cards => RecordEntry::from_json(&v).is_ok(),
-            RecordFamily::Metrics => v.is_object(),
+            RecordFamily::Metrics | RecordFamily::Dispatch => v.is_object(),
         }
     }
 }
@@ -687,6 +690,11 @@ impl Recorder {
         Self::for_family(RecordFamily::Metrics, dir, capacity, DEFAULT_MAX_QUEUE_BYTES, max_file_bytes)
     }
 
+    /// A recorder for scheduler dispatch trace batches (`dispatch-YYYYMMDD.jsonl`, `INK_DISPATCH_TRACE`).
+    pub fn dispatch(dir: PathBuf) -> Self {
+        Self::for_family(RecordFamily::Dispatch, dir, DEFAULT_QUEUE_CAPACITY, DEFAULT_MAX_QUEUE_BYTES, DEFAULT_MAX_FILE_BYTES)
+    }
+
     fn for_family(
         family: RecordFamily,
         dir: PathBuf,
@@ -807,6 +815,26 @@ impl Recorder {
             bytes,
             queued_bytes: self.queued_bytes.clone(),
         };
+        match tx.try_send(item) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_item)) => {
+                self.note_drop("queue full");
+                false
+            }
+            Err(TrySendError::Disconnected(_item)) => false,
+        }
+    }
+
+    /// Enqueues already serialized newline-terminated lines (one batch, one write) without
+    /// blocking: `false`, and a counted drop, when the bounded channel or byte budget is full.
+    pub fn record_bytes(&self, recorded_at_ms: u64, bytes: Vec<u8>) -> bool {
+        debug_assert!(bytes.ends_with(b"\n"));
+        let Some(tx) = &self.tx else { return false };
+        if !self.try_reserve_bytes(bytes.len()) {
+            self.note_drop("queue byte budget full");
+            return false;
+        }
+        let item = QueuedRecord { recorded_at_ms, bytes, queued_bytes: self.queued_bytes.clone() };
         match tx.try_send(item) {
             Ok(()) => true,
             Err(TrySendError::Full(_item)) => {

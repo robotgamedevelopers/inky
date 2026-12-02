@@ -83,6 +83,10 @@ pub(super) struct LiveCounters {
     pub(super) eot_emitted: AtomicU64,
     pub(super) tool_call_parse_fallback: AtomicU64,
     pub(super) tool_call_dropped_at_length: AtomicU64,
+    /// Always on: ready, dispatched and per-reason skipped lanes per step (`/health` `dispatch_waits`).
+    pub(super) dispatch: super::dispatch_trace::DispatchCounters,
+    /// `INK_DISPATCH_TRACE=1`: the buffered per-step trace into `--record-dir`.
+    pub(super) dispatch_trace: std::sync::OnceLock<std::sync::Arc<super::dispatch_trace::DispatchTrace>>,
     /// A snapshot writer or `/metrics` is configured: the scheduler publishes the counters below.
     enabled: AtomicBool,
     pub(super) lanes_restoring: AtomicUsize,

@@ -118,6 +118,8 @@ jobs:
             serve::block_cache::tests::spill_retained_start_owns_reused_disk_blocks_across_trim_and_same_tip_overwrite \
             serve::block_cache::tests::spill_read_failure_releases_provisional_blocks_and_preserves_resident_match \
             serve::tests::overlap_host_work_drains_rx_preserves_cancel_in_step_pins_and_maintains_spill \
+            serve::tests::dispatch_trace_fixture_print \
+            serve::dispatch_trace::tests::bench_step_line_cost \
             serve::block_cache::tests::spill_index_rejects_full_attn_budget_and_model_fingerprint_mismatches; do
             out=$(cargo test --locked --bins "$t" -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; echo "::error::slow unit test $t failed" >&2; failed=1; continue; }
             printf '%s\n' "$out"

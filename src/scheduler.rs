@@ -2417,6 +2417,22 @@ impl ShareStats {
     }
 }
 
+/// Why the planner passed over a lane that was runnable for this step: the decision point in
+/// [`ServeStepPlanner::plan_with_prefill_limit`] that left it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanSkip {
+    /// Both classes waited and the prefill share credit picked the other class.
+    Share,
+    /// Both classes waited and a lane of the other class at the bypass ceiling `W` forced it.
+    Ceiling,
+    /// Share 0 (the tick policy): decode runs until a prefiller reaches `W`.
+    TickPolicy,
+    /// Its class ran, but the step token budget (or block slots) was full before this lane.
+    Budget,
+    /// Its class ran, but the contended prefill cap (`INK_PREFILL_STEP_CAP`) was full before this lane.
+    PrefillCap,
+}
+
 /// Which class a contended step served, so `charge_step` knows where its time goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepClass {
@@ -2442,6 +2458,8 @@ pub struct ServeStepPlanner {
     /// The pending step was chosen by the ceiling `W` against the share.
     pending_forced: bool,
     stats: ShareStats,
+    /// Runnable lanes the last plan passed over, and why (buffer reused across steps).
+    skips: Vec<(usize, PlanSkip)>,
 }
 
 impl ServeStepPlanner {
@@ -2457,6 +2475,7 @@ impl ServeStepPlanner {
             pending: None,
             pending_forced: false,
             stats: ShareStats::default(),
+            skips: Vec::new(),
         }
     }
 
@@ -2478,6 +2497,12 @@ impl ServeStepPlanner {
 
     pub fn pending(&self) -> Option<StepClass> {
         self.pending
+    }
+
+    /// Runnable lanes the last plan left out, each with the decision that left it out. Lanes
+    /// the plan chose, and lanes that were not runnable, are not listed.
+    pub fn skips(&self) -> &[(usize, PlanSkip)] {
+        &self.skips
     }
 
     /// Wall time measured and charged per class while contended, and the part the ceiling forced.
@@ -2637,6 +2662,7 @@ impl ServeStepPlanner {
 
         self.pending = None;
         self.pending_forced = false;
+        self.skips.clear();
         // A lane that is not runnable is not bypassed by this step: keep its age, capped at
         // W - 1 (`Rested` in specs/ServeStepBypass.tla).
         let rested = self.max_bypass - 1;
@@ -2663,6 +2689,8 @@ impl ServeStepPlanner {
         // - Once a prefiller reaches W (and no decoder is at/above pw), prefill preempts so wait_ticks <= W.
         // - Otherwise decode. With share 0 this is the pure W-tick policy.
         let share_owed = self.prefill_share > 0 && self.credit >= 0;
+        // Why the class that did not run was passed over (only when both classes wait).
+        let mut other_class = PlanSkip::Share;
         let choose_decode = match (max_dec_w, max_pf_w) {
             (Some(_), None) => true,
             (None, Some(_)) => false,
@@ -2670,6 +2698,19 @@ impl ServeStepPlanner {
                 let prefill_ceiling = pw >= self.max_bypass && dw < pw;
                 let share_turn = share_owed && dw < self.max_bypass;
                 let decode = !(prefill_ceiling || share_turn);
+                other_class = if decode {
+                    if share_owed {
+                        PlanSkip::Ceiling
+                    } else if self.prefill_share == 0 {
+                        PlanSkip::TickPolicy
+                    } else {
+                        PlanSkip::Share
+                    }
+                } else if share_turn {
+                    PlanSkip::Share
+                } else {
+                    PlanSkip::Ceiling
+                };
                 self.pending = Some(if decode { StepClass::Decode } else { StepClass::Prefill });
                 // Steps the ceiling forced against the share: excused from the share target.
                 self.pending_forced = if decode { share_owed && dw >= self.max_bypass } else { !share_turn };
@@ -2783,6 +2824,17 @@ impl ServeStepPlanner {
         for &i in &chosen {
             self.states[i] = LaneState::InStep;
             self.wait_ticks[i] = 0;
+        }
+        // Same-class lanes left out ran out of room: the prefill cap when it shortened this step.
+        let room = if !choose_decode && budget < step_token_budget { PlanSkip::PrefillCap } else { PlanSkip::Budget };
+        let (same, other) = if choose_decode { (&need_dec, &need_pf) } else { (&need_pf, &need_dec) };
+        for &i in same {
+            if !chosen_set.contains(&i) {
+                self.skips.push((i, room));
+            }
+        }
+        for &i in other {
+            self.skips.push((i, other_class));
         }
         for &i in need_dec.iter().chain(&need_pf) {
             if !chosen_set.contains(&i) {
