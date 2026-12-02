@@ -17797,12 +17797,16 @@ mod tests {
         let eng = Engine::stub_for_scheduler_verify_test(256, n_vocab, 4, 4, wants_to_think);
         let (jtx, jrx) = channel::<Job>();
         let metrics = Arc::new(Mutex::new(Counters::new(Instant::now())));
-        let admission = Arc::new(AdmissionGate::new(1, 1, Duration::from_secs(5)));
+        let admission = Arc::new(AdmissionGate::new(1, 1, TEST_HANG_GUARD));
         let live = Arc::new(LiveCounters::default());
         let metrics_bg = metrics.clone();
         let controller = std::thread::spawn(move || {
             let mut turns = Vec::new();
             for max_gen in 2..=10usize {
+                // The scheduler sends `Done` and releases that turn's lane permit a few instructions later, so
+                // the next turn waits for the one permit instead of expecting it free the moment `Done` is read.
+                let permit =
+                    admission.acquire_with_cancel(|| false).expect("the finished turn must release its lane permit");
                 let (out, events) = job_events();
                 metrics_bg.lock().unwrap().queued += 1;
                 jtx.send(Job::new(
@@ -17818,12 +17822,12 @@ mod tests {
                     0.0,
                     max_gen as u64,
                     out,
-                    admission.try_acquire().unwrap(),
+                    permit,
                 ))
                 .unwrap();
                 let mut toks = Vec::new();
                 loop {
-                    match events.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    match events.recv_timeout(TEST_HANG_GUARD).unwrap() {
                         Ev::Tok(t) => toks.push(t),
                         Ev::Alive => {}
                         Ev::Done { .. } => break,
