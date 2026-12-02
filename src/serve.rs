@@ -449,14 +449,23 @@ impl StitchTelemetry {
     }
 }
 
-/// Hard thinking-token budget state machine. After `budget` tokens inside `<|content_thinking|>` it forces the
+/// Hard thinking-token budget state machine. `budget` is the turn's total: thinking tokens of every
+/// `<|content_thinking|>` message in the turn count against it. When a token would take thinking past the budget,
+/// or past the output position where the close and the answer room still fit (`think_cap::Room`), it forces the
 /// close sequence (see `think_cap`: optional bridge, `<|end_message|>`, `<|message_model|>`) one token per step,
 /// then bans `<|content_thinking|>` for the rest of the reply so the model continues into its answer or tool call.
+/// A thinking message also may not open once the budget is spent or the room no longer allows it one token.
+/// Under a budget, a turn therefore never reaches its length stop inside a thinking message.
 #[derive(Clone, Debug, Default)]
 struct ThinkBudget {
     budget: usize,
     in_think: bool,
+    /// Thinking tokens so far, over all thinking messages of the turn.
     used: usize,
+    /// Output tokens observed so far: the index of the next one.
+    seen: usize,
+    /// Where thinking must stop for the close and the answer room (no limit without a policy).
+    room: think_cap::Room,
     banned: bool,
     hit_at: Option<usize>,
     newly_hit: bool,
@@ -488,9 +497,12 @@ impl ThinkBudget {
     /// The budget `requested` lowered for answer room within `max_gen` (see `think_cap::effective_budget`).
     fn with_policy(requested: usize, max_gen: usize, answer_room: usize, close: Arc<[u32]>) -> Self {
         let close_len = if close.is_empty() { 2 } else { close.len() };
+        let room = think_cap::Room::new(max_gen, answer_room, close_len);
         match think_cap::effective_budget(requested, max_gen, answer_room, close_len) {
             think_cap::Budget::Unlimited => Self { close, ..Self::default() },
-            think_cap::Budget::Cap { tokens, clamped } => Self { budget: tokens, clamped, close, ..Self::default() },
+            think_cap::Budget::Cap { tokens, clamped } => {
+                Self { budget: tokens, clamped, room, close, ..Self::default() }
+            }
             think_cap::Budget::NoThinking => Self::no_thinking(close),
         }
     }
@@ -500,30 +512,53 @@ impl ThinkBudget {
     fn no_thinking(close: Arc<[u32]>) -> Self {
         Self { budget: 1, banned: true, close, ..Self::default() }
     }
+    /// Whether the next output token may not be `<|content_thinking|>`: after a cap hit, once the turn's
+    /// thinking budget is spent, or when a thinking message opened here could not think one token before the
+    /// close and the answer room need the rest of the output.
+    fn think_banned(&self) -> bool {
+        self.banned || (self.budget > 0 && (self.used >= self.budget || !self.room.may_open(self.seen)))
+    }
     fn ban_token(&self, sp: &Specials) -> Option<u32> {
-        self.banned.then_some(sp.c_think)
+        self.think_banned().then_some(sp.c_think)
     }
     /// A forced close is under way: the next token is decided, so drafting must not run.
     fn is_forcing(&self) -> bool {
         !self.forcing.is_empty()
+    }
+    /// Whether a verify step may emit up to `1 + draft_k` tokens from here. The ban on `<|content_thinking|>`
+    /// is set once for the whole step, so the step must not reach a token where that ban would start: neither
+    /// the end of the budget inside thinking nor the last position a thinking message may open at.
+    fn draft_ok(&self, draft_k: usize) -> bool {
+        if self.is_forcing() {
+            return false;
+        }
+        if self.budget == 0 {
+            return true;
+        }
+        let within_budget = !self.in_think || self.used.saturating_add(draft_k) < self.budget;
+        within_budget && (self.think_banned() || self.room.may_open(self.seen.saturating_add(draft_k)))
     }
     #[cfg(test)]
     fn observe(&mut self, tok: u32, sp: &Specials) -> u32 {
         self.observe_eos(tok, sp, u32::MAX)
     }
     fn observe_eos(&mut self, mut tok: u32, sp: &Specials, eos: u32) -> u32 {
+        // This token's index in the turn's output.
+        let at = self.seen;
+        self.seen += 1;
         if let Some(forced) = self.forcing.pop_front() {
             return forced;
         }
+        // `<|content_thinking|>` inside a thinking message keeps the turn thinking, so it does not count as a close.
         let continues_thinking = !(sp.is_role_stop(tok)
-            || tok == sp.c_think
             || tok == sp.c_text
             || tok == sp.c_tool
             || tok == sp.msg_model
             || tok == sp.end
             || tok == sp.end_sampling
             || tok == eos);
-        if self.in_think && self.budget > 0 && self.used >= self.budget && continues_thinking {
+        let over = self.used >= self.budget || self.room.must_close(at);
+        if self.in_think && self.budget > 0 && over && continues_thinking {
             if self.close.is_empty() {
                 self.forcing.extend([sp.end, sp.msg_model]);
             } else {
@@ -3260,10 +3295,7 @@ fn scheduler(
                             let rem_tokens = a.job.max.saturating_sub(a.gen);
                             let rem_ctx = eng.max_ctx.saturating_sub(p0 + 2);
                             let raw_max_k = rem_tokens.saturating_sub(1).min(rem_ctx).min(ds_rt.draft_k);
-                            let think_ok = !a.think.is_forcing()
-                                && (a.think.budget == 0
-                                    || !a.think.in_think
-                                    || a.think.used + ds_rt.draft_k < a.think.budget);
+                            let think_ok = a.think.draft_ok(ds_rt.draft_k);
                             let grammar_ok = !a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
                             let base_ok = a.n_past >= a.pf_end
                                 && a.pending.is_some()
@@ -11421,6 +11453,337 @@ mod tests {
         );
     }
 
+    /// Drives a `ThinkBudget` as the serve loop does. `want(i)` is the token the model would sample as output
+    /// token `i`. A banned `<|content_thinking|>` is masked in the sampler, so the model writes
+    /// `<|content_text|>` instead. The turn ends at `max_gen` tokens or at a stop token.
+    fn drive_think_budget(tb: &mut ThinkBudget, sp: &Specials, max_gen: usize, want: impl Fn(usize) -> u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        while out.len() < max_gen {
+            let mut raw = want(out.len());
+            if tb.ban_token(sp) == Some(raw) {
+                raw = sp.c_text;
+            }
+            let tok = tb.observe(raw, sp);
+            out.push(tok);
+            if tok == sp.end_sampling || sp.is_role_stop(tok) {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Every token that ends a thinking message is kept when it arrives exactly at the budget or exactly where
+    /// the room runs out: none of them is a cap hit, none is overwritten by the close.
+    #[test]
+    fn every_closing_token_at_the_thinking_limit_is_kept() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let a = tk.encode("a", false)[0];
+        let bridge_close: Arc<[u32]> = think_cap::close_sequence(&tk.encode("Act.", false), &sp).into();
+        let closers = [
+            ("end_message", sp.end),
+            ("end_sampling", sp.end_sampling),
+            ("eos", tk.eos),
+            ("message_user", sp.msg_user),
+            ("message_system", sp.msg_system),
+            ("message_tool", sp.msg_tool),
+            ("content_text", sp.c_text),
+            ("content_invoke_tool_json", sp.c_tool),
+            ("message_model", sp.msg_model),
+        ];
+        for (name, closer) in closers {
+            // At the budget: 3 thinking tokens of a budget of 3.
+            let mut tb = ThinkBudget::with_policy(3, 1 << 20, 1024, bridge_close.clone());
+            for raw in [sp.msg_model, sp.c_think, a, a, a] {
+                assert_eq!(tb.observe_eos(raw, &sp, tk.eos), raw);
+            }
+            assert_eq!(tb.observe_eos(closer, &sp, tk.eos), closer, "{name}: a natural close at the budget is kept");
+            assert_eq!((tb.hit_at, tb.banned, tb.is_forcing(), tb.in_think), (None, false, false, false), "{name}");
+            // Where the room runs out: max_tokens 20, room 10, the 6-token close starts at output token 4.
+            let mut tb = ThinkBudget::with_policy(16_384, 20, 1024, bridge_close.clone());
+            for raw in [sp.msg_model, sp.c_think, a, a] {
+                assert_eq!(tb.observe_eos(raw, &sp, tk.eos), raw);
+            }
+            assert_eq!(tb.observe_eos(closer, &sp, tk.eos), closer, "{name}: a natural close at the room limit is kept");
+            assert_eq!((tb.hit_at, tb.banned, tb.is_forcing(), tb.in_think), (None, false, false, false), "{name}");
+        }
+        // A token that keeps the turn thinking is replaced at both limits, `<|content_thinking|>` included.
+        for cont in [a, sp.c_think, sp.c_xml] {
+            let mut tb = ThinkBudget::with_policy(3, 1 << 20, 1024, Arc::from([]));
+            for raw in [sp.msg_model, sp.c_think, a, a, a] {
+                tb.observe_eos(raw, &sp, tk.eos);
+            }
+            assert_eq!(tb.observe_eos(cont, &sp, tk.eos), sp.end, "token {cont} at the budget");
+            assert_eq!(tb.hit_at, Some(3));
+            let mut tb = ThinkBudget::with_policy(16_384, 20, 1024, Arc::from([]));
+            for raw in [sp.msg_model, sp.c_think, a, a, a, a, a, a] {
+                assert_eq!(tb.observe_eos(raw, &sp, tk.eos), raw, "tokens 0..=7 fit before the close at 8");
+            }
+            assert_eq!(tb.observe_eos(cont, &sp, tk.eos), sp.end, "token {cont} at the room limit");
+            assert_eq!(tb.hit_at, Some(6));
+        }
+    }
+
+    /// The budget and the answer room hold wherever a thinking message opens: after an earlier one closed on
+    /// its own, after text, and over several short ones.
+    #[test]
+    fn thinking_budget_and_answer_room_hold_across_thinking_messages() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let (a, b) = (tk.encode("a", false)[0], tk.encode("b", false)[0]);
+        let plain: Arc<[u32]> = Arc::from([]);
+        let count = |toks: &[u32], t: u32| toks.iter().filter(|&&x| x == t).count();
+
+        // Production constants, max_tokens 9: two empty thinking messages, then a third. Only the first opens.
+        let mut tb = ThinkBudget::with_policy(16_384, 9, 1024, plain.clone());
+        let script = [sp.msg_model, sp.c_think, sp.end, sp.msg_model, sp.c_think, sp.end, sp.msg_model, sp.c_think, a];
+        let out = drive_think_budget(&mut tb, &sp, 9, |i| script[i]);
+        assert_eq!(out, [sp.msg_model, sp.c_think, sp.end, sp.msg_model, sp.c_text, sp.end, sp.msg_model, sp.c_text, a]);
+        assert_eq!((tb.in_think, tb.answer_tokens, tb.hit_at), (false, 1, None));
+
+        // Production constants, max_tokens 100: 60 text tokens, then a thinking message. Room 50 and the close
+        // need output tokens 48..=99, so thinking may not open at token 64.
+        let mut tb = ThinkBudget::with_policy(16_384, 100, 1024, plain.clone());
+        let out = drive_think_budget(&mut tb, &sp, 100, |i| match i {
+            0 | 63 => sp.msg_model,
+            1 => sp.c_text,
+            2..=61 => b,
+            62 => sp.end,
+            64 => sp.c_think,
+            _ => a,
+        });
+        assert_eq!(out.len(), 100);
+        assert_eq!((count(&out, sp.c_think), tb.in_think, tb.used, tb.hit_at), (0, false, 0, None));
+        assert_eq!(tb.answer_tokens, 60 + 35, "the tokens after the refused thinking open are answer tokens");
+
+        // The same turn with 20 text tokens: thinking opens at token 24 and is closed at token 48, leaving the
+        // close (48, 49) and exactly the 50-token room.
+        let mut tb = ThinkBudget::with_policy(16_384, 100, 1024, plain.clone());
+        let out = drive_think_budget(&mut tb, &sp, 100, |i| match i {
+            0 | 23 => sp.msg_model,
+            1 | 50 => sp.c_text,
+            2..=21 => b,
+            22 => sp.end,
+            24 => sp.c_think,
+            25..=49 => a,
+            _ => b,
+        });
+        assert_eq!(&out[24..51], &[&[sp.c_think][..], &[a; 23][..], &[sp.end, sp.msg_model, sp.c_text][..]].concat()[..]);
+        assert_eq!((tb.used, tb.hit_at, tb.in_think), (23, Some(23), false));
+        assert_eq!(tb.cap_answer_tokens, 49, "tokens 51..=99 answer after the close");
+
+        // The last output token a thinking message may open at: 46 (one thinking token at 47, close at 48).
+        for (open_at, opens) in [(45usize, true), (46, true), (47, false), (48, false)] {
+            let mut tb = ThinkBudget::with_policy(16_384, 100, 1024, plain.clone());
+            let out = drive_think_budget(&mut tb, &sp, 100, |i| match i {
+                0 => sp.msg_model,
+                1 => sp.c_text,
+                i if i == open_at - 2 => sp.end,
+                i if i == open_at - 1 => sp.msg_model,
+                i if i == open_at => sp.c_think,
+                i if i < open_at => b,
+                _ => a,
+            });
+            assert_eq!(count(&out, sp.c_think) == 1, opens, "open at {open_at}");
+            if opens {
+                assert_eq!(&out[48..50], &[sp.end, sp.msg_model], "open at {open_at}: closed at 48");
+                assert_eq!(tb.used, 48 - open_at - 1, "open at {open_at}");
+            }
+            assert!(!tb.in_think, "open at {open_at}");
+        }
+
+        // A bridge is part of the close: with a 4-token bridge the close is 6 tokens and starts at token 44.
+        let bridge_close: Arc<[u32]> = think_cap::close_sequence(&tk.encode("Act.", false), &sp).into();
+        assert_eq!(bridge_close.len(), 6);
+        let mut tb = ThinkBudget::with_policy(16_384, 100, 1024, bridge_close.clone());
+        let out = drive_think_budget(&mut tb, &sp, 100, |i| match i {
+            0 => sp.msg_model,
+            1 => sp.c_think,
+            _ => a,
+        });
+        assert_eq!(&out[44..50], &bridge_close[..]);
+        assert_eq!((tb.used, tb.budget, tb.clamped), (42, 42, true));
+        // And a thinking message may open at token 42 at the latest.
+        for (open_at, opens) in [(42usize, true), (43, false)] {
+            let mut tb = ThinkBudget::with_policy(16_384, 100, 1024, bridge_close.clone());
+            let out = drive_think_budget(&mut tb, &sp, 100, |i| match i {
+                0 => sp.msg_model,
+                1 => sp.c_text,
+                i if i == open_at - 2 => sp.end,
+                i if i == open_at - 1 => sp.msg_model,
+                i if i == open_at => sp.c_think,
+                i if i < open_at => b,
+                _ => a,
+            });
+            assert_eq!(count(&out, sp.c_think) == 1, opens, "bridge, open at {open_at}");
+        }
+
+        // The budget is the turn's total. Budget 4, messages of 2 thinking tokens that close on their own: the
+        // third may not open, and nothing was capped.
+        let short = |i: usize| [sp.msg_model, sp.c_think, a, a, sp.end][i % 5];
+        let mut tb = ThinkBudget::with_policy(4, 1000, 1024, plain.clone());
+        let out = drive_think_budget(&mut tb, &sp, 40, short);
+        assert_eq!((count(&out, sp.c_think), tb.used, tb.hit_at, tb.in_think), (2, 4, None, false));
+        assert_eq!(&out[10..12], &[sp.msg_model, sp.c_text]);
+        // Budget 5: the third message thinks its one remaining token and is closed.
+        let mut tb = ThinkBudget::with_policy(5, 1000, 1024, plain.clone());
+        let out = drive_think_budget(&mut tb, &sp, 40, short);
+        assert_eq!(&out[10..15], &[sp.msg_model, sp.c_think, a, sp.end, sp.msg_model]);
+        assert_eq!((count(&out, sp.c_think), tb.used, tb.hit_at, tb.in_think), (3, 5, Some(5), false));
+
+        // Short messages against the room, production constants, max_tokens 58: the close starts at token 27
+        // at the latest, so the messages opening at 1, 6, 11, 16 and 21 run and the one at 26 may not open.
+        let mut tb = ThinkBudget::with_policy(16_384, 58, 1024, plain.clone());
+        let out = drive_think_budget(&mut tb, &sp, 58, short);
+        assert_eq!(out.len(), 58);
+        assert_eq!((count(&out, sp.c_think), tb.used, tb.hit_at, tb.in_think), (5, 10, None, false));
+        assert_eq!(out[26], sp.c_text);
+    }
+
+    /// The production pin, `-n 20480 --thinking-budget 16384`, with one thinking message that opens the turn:
+    /// thinking runs to exactly 16,384 tokens and is closed at output token 16,386, as before.
+    #[test]
+    fn production_pin_with_one_thinking_message_is_unchanged() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let (a, b) = (tk.encode("a", false)[0], tk.encode("b", false)[0]);
+        let mut tb = ThinkBudget::with_policy(16_384, 20_480, think_cap::DEFAULT_ANSWER_ROOM, Arc::from([]));
+        assert_eq!((tb.budget, tb.clamped, tb.banned), (16_384, false, false));
+        let out = drive_think_budget(&mut tb, &sp, 20_480, |i| match i {
+            0 => sp.msg_model,
+            1 => sp.c_think,
+            2..=16_387 => a,
+            16_388 => sp.c_text,
+            _ => b,
+        });
+        assert_eq!(out.len(), 20_480);
+        assert!(out[2..16_386].iter().all(|&t| t == a));
+        assert_eq!(&out[16_386..16_389], &[sp.end, sp.msg_model, sp.c_text]);
+        assert_eq!((tb.used, tb.hit_at, tb.in_think), (16_384, Some(16_384), false));
+        assert_eq!(tb.cap_answer_tokens, 20_480 - 16_389);
+        // A turn that thinks less and closes on its own is left alone, and may think again.
+        let mut tb = ThinkBudget::with_policy(16_384, 20_480, think_cap::DEFAULT_ANSWER_ROOM, Arc::from([]));
+        let out = drive_think_budget(&mut tb, &sp, 300, |i| match i {
+            0 | 103 => sp.msg_model,
+            1 | 104 => sp.c_think,
+            102 | 205 => sp.end,
+            206 => sp.end_sampling,
+            _ => a,
+        });
+        assert_eq!(out.len(), 207);
+        assert_eq!((tb.used, tb.hit_at, tb.banned), (200, None, false));
+    }
+
+    /// Every turn a model can produce, checked on the real `ThinkBudget`: the model may sample any token at any
+    /// time, except a banned `<|content_thinking|>`. Small `max_tokens`, rooms, budgets and both close lengths.
+    #[test]
+    fn no_reachable_turn_ends_inside_thinking_or_short_of_its_answer_room() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let a = tk.encode("a", false)[0];
+        let closes: [Arc<[u32]>; 2] = [Arc::from([]), think_cap::close_sequence(&[a], &sp).into()];
+        // Formats a failure's context only when an assertion prints it.
+        struct Lazy<F: Fn() -> String>(F);
+        impl<F: Fn() -> String> std::fmt::Display for Lazy<F> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&(self.0)())
+            }
+        }
+        let mut checked = 0usize;
+        for max_gen in 1..=18usize {
+            for answer_room in [0usize, 1, 2, 3, 1024] {
+                for budget in [1usize, 2, 3, 16_384] {
+                    for close in &closes {
+                        let close_len = if close.is_empty() { 2 } else { close.len() };
+                        let room = answer_room.min(max_gen / 2);
+                        let start = ThinkBudget::with_policy(budget, max_gen, answer_room, close.clone());
+                        let total = start.budget;
+                        // (budget state, thinking tokens in the open thinking message)
+                        let mut frontier = vec![(start, 0usize)];
+                        let mut visited = std::collections::HashSet::new();
+                        while let Some((tb, in_msg)) = frontier.pop() {
+                            let key = (tb.seen, tb.in_think, tb.used, tb.banned, tb.forcing.len(), in_msg.min(1));
+                            if !visited.insert(key) {
+                                continue;
+                            }
+                            checked += 1;
+                            let at = tb.seen;
+                            let what = Lazy(|| format!("max_gen {max_gen} room {answer_room} budget {budget} close {close_len} at {at}"));
+                            if at == max_gen {
+                                assert!(!tb.in_think, "{what}: the turn ended inside thinking");
+                                assert!(!tb.is_forcing(), "{what}: the turn ended inside the forced close");
+                                continue;
+                            }
+                            // The ban, from the rule itself: thinking may open at `at` only if the open, one
+                            // thinking token, the close and the room still fit, and the budget has a token left.
+                            let fits = at.max(1) + 2 + close_len + room <= max_gen;
+                            let allowed = !tb.banned && tb.used < total && fits;
+                            assert_eq!(tb.ban_token(&sp).is_none(), allowed, "{what}: ban on <|content_thinking|>");
+                            for raw in [sp.msg_model, sp.c_think, sp.c_text, sp.end, a] {
+                                if raw == sp.c_think && !allowed {
+                                    continue;
+                                }
+                                let mut next = tb.clone();
+                                let was_forcing = next.is_forcing();
+                                let tok = next.observe(raw, &sp);
+                                assert!(next.used <= total, "{what}: thinking past the budget");
+                                let mut next_in_msg = in_msg;
+                                if !was_forcing && tb.in_think && !next.in_think && tok != raw {
+                                    // A forced close started on this token.
+                                    assert!(at + close_len + room <= max_gen, "{what}: the close leaves less than the room");
+                                    assert!(in_msg >= 1, "{what}: a thinking message was closed before its first token");
+                                    if tb.used < total {
+                                        assert_eq!(at + close_len + room, max_gen, "{what}: closed for room too early");
+                                    }
+                                }
+                                if next.in_think {
+                                    next_in_msg = if tb.in_think { in_msg + usize::from(next.used > tb.used) } else { 0 };
+                                }
+                                frontier.push((next, next_in_msg));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 20_000, "the search covered {checked} states");
+    }
+
+    /// A verify step sets its `<|content_thinking|>` ban once for up to `1 + draft_k` tokens, so it may not run
+    /// across a token where that ban starts.
+    #[test]
+    fn drafting_stops_short_of_a_thinking_ban() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let a = tk.encode("a", false)[0];
+        // No budget: drafting is never held back.
+        assert!(ThinkBudget::new(0).draft_ok(8));
+        // max_tokens 100, room 50: thinking may open at token 46 at the latest.
+        let mut tb = ThinkBudget::with_policy(16_384, 100, 1024, Arc::from([]));
+        for i in 0..50usize {
+            // A step from token `i` emits tokens `i..=i + 4`: fine while 46 is past them, and again once
+            // thinking is banned at `i` itself.
+            assert_eq!(tb.draft_ok(4), i + 4 <= 46 || i >= 47, "at token {i}");
+            tb.observe(if i == 0 { sp.msg_model } else if i == 1 { sp.c_text } else { a }, &sp);
+        }
+        // Inside thinking the step may not reach the budget.
+        let mut tb = ThinkBudget::with_policy(10, 1 << 20, 1024, Arc::from([]));
+        for raw in [sp.msg_model, sp.c_think, a, a, a, a, a] {
+            tb.observe(raw, &sp);
+        }
+        assert_eq!(tb.used, 5);
+        assert!(tb.draft_ok(4), "5 + 1 + 4 thinking tokens reach the budget on the step's last token");
+        assert!(!tb.draft_ok(5));
+        // Nor run while the close is being forced.
+        for _ in 0..5 {
+            tb.observe(a, &sp);
+        }
+        assert_eq!(tb.observe(a, &sp), sp.end);
+        assert!(tb.is_forcing() && !tb.draft_ok(1));
+        assert_eq!(tb.observe(a, &sp), sp.msg_model);
+        assert!(tb.draft_ok(8), "after the close thinking is banned for good");
+    }
+
     #[test]
     fn thinking_budget_soft_closes_and_bans_reentry() {
         let tk = Tokenizer::for_byte_test();
@@ -18405,6 +18768,222 @@ mod tests {
             Err(RecvTimeoutError::Timeout) => panic!("hang guard: {label}: the scheduler kept the job's output open"),
             Ok(_) => panic!("{label}: an event followed the terminal event"),
         }
+    }
+
+    /// One stub turn's emitted tokens and its finish reason.
+    type StubTurn = (Vec<u32>, &'static str);
+
+    /// Runs one turn per `(max_tokens, thinking budget)` through the real scheduler on a stub engine whose
+    /// logits pick `script(position)`: the prompt is 3 tokens, so output token `i` comes from position `i + 2`.
+    /// Returns each turn's emitted tokens and its finish reason, and the live counters.
+    fn think_turns_on_stub(
+        script: crate::engine::TestLogitTarget,
+        turns: &[(usize, usize)],
+    ) -> (Vec<StubTurn>, Arc<LiveCounters>, Specials) {
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        assert_eq!((sp.msg_model, sp.c_text, sp.c_think, sp.end), (1, 4, 5, 8));
+        assert_eq!((tk.encode("a", false)[0], tk.encode("b", false)[0]), (76, 77));
+        let eng = Engine::stub_for_scheduler_verify_test(256, tk.vocab_len(), 4, 4, script);
+        let (jtx, jrx) = channel::<Job>();
+        let metrics = Arc::new(Mutex::new(Counters::new(Instant::now())));
+        // One permit per turn: a finished turn's permit may still be held when the next turn is sent.
+        let admission = Arc::new(AdmissionGate::new(turns.len(), turns.len(), Duration::from_secs(5)));
+        let live = Arc::new(LiveCounters::default());
+        let metrics_bg = metrics.clone();
+        let turns = turns.to_vec();
+        let controller = std::thread::spawn(move || {
+            let mut done = Vec::new();
+            for (n, (max_gen, budget)) in turns.into_iter().enumerate() {
+                let (out, events) = job_events();
+                metrics_bg.lock().unwrap().queued += 1;
+                jtx.send(Job::new(
+                    n as u64 + 1,
+                    Instant::now(),
+                    vec![30, 31, 32],
+                    max_gen,
+                    1e-3,
+                    65,
+                    1.0,
+                    7,
+                    budget,
+                    0.0,
+                    n as u64 + 1,
+                    out,
+                    admission.try_acquire().unwrap(),
+                ))
+                .unwrap();
+                let mut toks = Vec::new();
+                let reason = loop {
+                    match events.recv_timeout(Duration::from_secs(20)).unwrap() {
+                        Ev::Tok(t) => toks.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { reason, .. } => break reason,
+                        Ev::Err(e) | Ev::Failed(e) => panic!("max_gen {max_gen} failed: {e}"),
+                    }
+                };
+                done.push((toks, reason));
+            }
+            drop(jtx);
+            done
+        });
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            1,
+            jrx,
+            Arc::new(AtomicUsize::new(0)),
+            &metrics,
+            ServeBlockCache::new(),
+            None,
+            None,
+            Arc::new(SchedulerHealth::new(Instant::now())),
+            live.clone(),
+            None,
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        (controller.join().unwrap(), live, sp)
+    }
+
+    /// Whether a turn's tokens end inside a thinking message, and how many thinking messages it opened.
+    fn thinking_shape(toks: &[u32], sp: &Specials) -> (bool, usize) {
+        let (mut in_think, mut opens) = (false, 0);
+        for &t in toks {
+            if t == sp.c_think {
+                in_think = true;
+                opens += 1;
+            } else if t == sp.end || t == sp.msg_model || t == sp.c_text || t == sp.c_tool {
+                in_think = false;
+            }
+        }
+        (in_think, opens)
+    }
+
+    /// Serve loop: the model closes a thinking message on its own and opens another. Production budget and room.
+    #[test]
+    fn thinking_reopened_after_a_natural_close_keeps_the_answer_room_through_the_scheduler() {
+        // Two empty thinking messages, then a third that thinks: at max_tokens 9 only the first may open.
+        fn empty_thinking_messages(pos: usize) -> u32 {
+            match pos - 2 {
+                0 | 3 | 6 => 1,
+                1 | 4 | 7 => 5,
+                2 | 5 => 8,
+                _ => 76,
+            }
+        }
+        let (turns, live, sp) = think_turns_on_stub(empty_thinking_messages, &[(9, 16_384)]);
+        let (toks, _) = &turns[0];
+        assert_eq!(&toks[..4], &[sp.msg_model, sp.c_think, sp.end, sp.msg_model], "{toks:?}");
+        assert_eq!(thinking_shape(toks, &sp), (false, 1), "the turn ended inside thinking or reopened it: {toks:?}");
+        assert_eq!(live.think_budget_hits.load(Ordering::Relaxed), 0);
+
+        // 3 thinking tokens, a natural close, then a second message that thinks for as long as it may. At
+        // max_tokens 40 the room is 20: the second message is closed at token 18 and 20 tokens follow the close.
+        fn think_close_think(pos: usize) -> u32 {
+            match pos - 2 {
+                0 | 6 => 1,
+                1 | 7 => 5,
+                5 => 8,
+                20 => 4,
+                21.. => 77,
+                _ => 76,
+            }
+        }
+        let (turns, live, sp) = think_turns_on_stub(think_close_think, &[(40, 16_384)]);
+        let (toks, reason) = &turns[0];
+        let mut want = vec![sp.msg_model, sp.c_think, 76, 76, 76, sp.end, sp.msg_model, sp.c_think];
+        want.extend([76; 10]);
+        want.extend([sp.end, sp.msg_model, sp.c_text]);
+        want.extend([77; 19]);
+        assert_eq!((toks, *reason), (&want, "length"));
+        assert_eq!(live.think_budget_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(live.think_cap_answer_tokens.load(Ordering::Relaxed), 19);
+    }
+
+    /// Serve loop: the model writes text first and then opens a thinking message. Production budget and room.
+    #[test]
+    fn thinking_opened_after_text_keeps_the_answer_room_through_the_scheduler() {
+        // 60 text tokens, then a thinking message that never closes. At max_tokens 100 the close and the
+        // 50-token room need tokens 48..=99, so thinking may not open at token 64.
+        fn long_text_then_thinking(pos: usize) -> u32 {
+            match pos - 2 {
+                0 | 63 => 1,
+                1 => 4,
+                2..=61 => 77,
+                62 => 8,
+                64 => 5,
+                _ => 76,
+            }
+        }
+        // 20 text tokens: thinking opens at token 24 and is closed at token 48, with the whole room after it.
+        fn short_text_then_thinking(pos: usize) -> u32 {
+            match pos - 2 {
+                0 | 23 => 1,
+                1 | 50 => 4,
+                2..=21 => 77,
+                22 => 8,
+                24 => 5,
+                25..=49 => 76,
+                _ => 77,
+            }
+        }
+        let (turns, live, sp) = think_turns_on_stub(long_text_then_thinking, &[(100, 16_384)]);
+        let (toks, _) = &turns[0];
+        assert_eq!(&toks[62..64], &[sp.end, sp.msg_model], "{toks:?}");
+        assert_eq!(thinking_shape(toks, &sp), (false, 0), "thinking opened with no room left: {toks:?}");
+        assert_eq!(live.think_budget_hits.load(Ordering::Relaxed), 0);
+
+        let (turns, live, sp) = think_turns_on_stub(short_text_then_thinking, &[(100, 16_384)]);
+        let (toks, reason) = &turns[0];
+        let mut want = vec![sp.msg_model, sp.c_text];
+        want.extend([77; 20]);
+        want.extend([sp.end, sp.msg_model, sp.c_think]);
+        want.extend([76; 23]);
+        want.extend([sp.end, sp.msg_model, sp.c_text]);
+        want.extend([77; 49]);
+        assert_eq!((toks, *reason), (&want, "length"));
+        assert_eq!(live.think_budget_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(live.think_cap_answer_tokens.load(Ordering::Relaxed), 49);
+    }
+
+    /// Serve loop: the model writes short thinking messages one after another, 2 thinking tokens each. Their
+    /// thinking counts against one budget, and they stop opening when the room or the budget is used up.
+    #[test]
+    fn short_thinking_messages_share_one_budget_and_one_room_through_the_scheduler() {
+        fn short_thinking_messages(pos: usize) -> u32 {
+            [1, 5, 76, 76, 8][(pos - 2) % 5]
+        }
+        let (turns, live, sp) = think_turns_on_stub(short_thinking_messages, &[(58, 16_384), (200, 4)]);
+        // Production budget, max_tokens 58: room 29, so the close starts at token 27 at the latest. The messages
+        // opening at tokens 1, 6, 11, 16 and 21 run; the one at 26 may not open.
+        let (toks, _) = &turns[0];
+        assert_eq!(&toks[..25], &[1, 5, 76, 76, 8].repeat(5)[..], "{toks:?}");
+        assert_eq!(toks[25], sp.msg_model);
+        assert_eq!(thinking_shape(toks, &sp), (false, 5), "{toks:?}");
+        // Budget 4: two messages use it up, so a third may not open.
+        let (toks, _) = &turns[1];
+        assert_eq!(&toks[..11], &[1, 5, 76, 76, 8, 1, 5, 76, 76, 8, 1], "{toks:?}");
+        assert_eq!(thinking_shape(toks, &sp), (false, 2), "{toks:?}");
+        assert_eq!(live.think_budget_hits.load(Ordering::Relaxed), 0, "neither turn was capped");
+
+        // Budget 5: the third message thinks the one token left, is closed, and no fourth opens.
+        let (turns, live, sp) = think_turns_on_stub(short_thinking_messages, &[(200, 5)]);
+        let (toks, _) = &turns[0];
+        assert_eq!(&toks[..15], &[1, 5, 76, 76, 8, 1, 5, 76, 76, 8, 1, 5, 76, sp.end, sp.msg_model], "{toks:?}");
+        assert_eq!(thinking_shape(toks, &sp), (false, 3), "{toks:?}");
+        assert_eq!(live.think_budget_hits.load(Ordering::Relaxed), 1);
+
+        // Production budget, max_tokens 200: room 100, so the message that opens at token 96 thinks one token
+        // and is closed at token 98, leaving the close and the whole room.
+        let (turns, live, sp) = think_turns_on_stub(short_thinking_messages, &[(200, 16_384)]);
+        let (toks, _) = &turns[0];
+        assert_eq!(&toks[..95], &[1, 5, 76, 76, 8].repeat(19)[..], "{toks:?}");
+        assert_eq!(&toks[95..100], &[sp.msg_model, sp.c_think, 76, sp.end, sp.msg_model], "{toks:?}");
+        assert_eq!(thinking_shape(toks, &sp), (false, 20), "{toks:?}");
+        assert_eq!(live.think_budget_hits.load(Ordering::Relaxed), 1);
     }
 
     #[test]
