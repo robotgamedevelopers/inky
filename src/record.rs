@@ -18,8 +18,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
+fn is_positive_segment_num(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('0')
+        && seg.bytes().all(|b| b.is_ascii_digit())
+        && seg.parse::<u64>().is_ok()
+}
+
 /// Which dated JSONL family a recorder writes: request records or metrics snapshots. Each family
-/// rotates, prunes and repairs only its own files.
+/// rotates into numbered segments (`.jsonl.1`, `.2`, ...) and repairs only its own files, without pruning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordFamily {
     Cards,
@@ -35,7 +42,14 @@ impl RecordFamily {
     }
 
     fn owns(self, name: &str) -> bool {
-        name.starts_with(self.prefix()) && (name.ends_with(".jsonl") || name.ends_with(".jsonl.1"))
+        let Some(rest) = name.strip_prefix(self.prefix()) else { return false };
+        if rest.ends_with(".jsonl") {
+            return rest.len() > ".jsonl".len();
+        }
+        if let Some((stem, seg)) = rest.split_once(".jsonl.") {
+            return !stem.is_empty() && is_positive_segment_num(seg);
+        }
+        false
     }
 
     /// Whether `line` (without its newline) is a whole row of this family.
@@ -766,9 +780,8 @@ fn ensure_private_record_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-fn rotate_and_prune(
+fn rotate_if_needed(
     dir: &Path,
-    family: RecordFamily,
     filename: &str,
     path: &Path,
     needed_bytes: u64,
@@ -789,59 +802,41 @@ fn rotate_and_prune(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e),
     };
-    let backup_name = format!("{filename}.1");
     if existing_len > 0 && existing_len.saturating_add(needed_bytes) > max_file_bytes {
-        let backup = dir.join(&backup_name);
-        match fs::symlink_metadata(&backup) {
-            Ok(m) if !m.file_type().is_file() => {
+        let seg_prefix = format!("{filename}.");
+        let mut max_seg = 0u64;
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            let seg_num = name
+                .strip_prefix(&seg_prefix)
+                .filter(|seg| is_positive_segment_num(seg))
+                .and_then(|seg| seg.parse::<u64>().ok());
+            if let Some(n) = seg_num {
+                max_seg = max_seg.max(n);
+            }
+        }
+        let next_seg = max_seg
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("record rotation segment overflow"))?;
+        let rotated = dir.join(format!("{filename}.{next_seg}"));
+        match fs::symlink_metadata(&rotated) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
                 return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("backup record file {} is not a regular file", backup.display()),
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("rotated record segment {} already exists", rotated.display()),
                 ));
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        fs::rename(path, &backup)?;
+        fs::rename(path, &rotated)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600))?;
+        }
         stats.rotations.fetch_add(1, Ordering::Relaxed);
-    }
-
-    let max_total = max_file_bytes.saturating_mul(2);
-    let mut total: u64 = 0;
-    let mut older: Vec<(String, PathBuf, u64)> = Vec::new();
-    for item in fs::read_dir(dir)? {
-        let item = item?;
-        let name = item.file_name().to_string_lossy().into_owned();
-        if !family.owns(&name) {
-            continue;
-        }
-        let item_path = item.path();
-        let meta = fs::symlink_metadata(&item_path)?;
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        let len = meta.len();
-        total = total.saturating_add(len);
-        if name != filename && name != backup_name {
-            older.push((name, item_path, len));
-        }
-    }
-    // Older dated files sort chronologically by name (`<family>-YYYYMMDD.jsonl*`),
-    // pruning `.1` before `.jsonl` for the same date.
-    older.sort_by(|a, b| {
-        let key = |n: &str| {
-            let is_active = !n.ends_with(".1");
-            (n.trim_end_matches(".1").to_string(), is_active)
-        };
-        key(&a.0).cmp(&key(&b.0))
-    });
-    for (_name, old_path, old_len) in older {
-        if total.saturating_add(needed_bytes) <= max_total {
-            break;
-        }
-        fs::remove_file(&old_path)?;
-        total = total.saturating_sub(old_len);
     }
     Ok(())
 }
@@ -970,7 +965,7 @@ fn append_serialized_entry(
     let filename = format!("{}{}.jsonl", family.prefix(), yyyymmdd_utc(recorded_at_ms));
     let path = dir.join(&filename);
     let _ = repair_torn_family_file(&path, family)?;
-    rotate_and_prune(dir, family, &filename, &path, needed_bytes, max_file_bytes, stats)?;
+    rotate_if_needed(dir, &filename, &path, needed_bytes, max_file_bytes, stats)?;
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true);
     #[cfg(unix)]
