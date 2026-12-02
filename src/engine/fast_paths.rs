@@ -400,6 +400,16 @@ pub const fn prefill_through_checkpoints_gate(ckpt_split_env: bool) -> Gate {
     }
 }
 
+/// `/v1/messages` renders inky's own signed thinking blocks back into the prompt, so the next turn meets the lane's
+/// kept K/V to the end of the previous reply. `INK_MESSAGES_ECHO_THINKING=0` drops them, as before.
+pub const fn messages_echo_thinking_gate(echo_thinking: bool) -> Gate {
+    if echo_thinking {
+        Gate::On
+    } else {
+        Gate::Off(OffKind::OptOut, "INK_MESSAGES_ECHO_THINKING=0")
+    }
+}
+
 /// Serve-side settings the engine cannot see; `serve` fills them from its options ([`ServeFlags::default`] is
 /// `inky serve`'s default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,11 +418,13 @@ pub struct ServeFlags {
     pub mixed_steps: bool,
     /// A speculative verify runtime: `--dspark` or `INK_PROMPT_LOOKUP=1`.
     pub spec_verify: bool,
+    /// `INK_MESSAGES_ECHO_THINKING` (default on).
+    pub echo_thinking: bool,
 }
 
 impl Default for ServeFlags {
     fn default() -> ServeFlags {
-        ServeFlags { mixed_steps: true, spec_verify: false }
+        ServeFlags { mixed_steps: true, spec_verify: false, echo_thinking: true }
     }
 }
 
@@ -572,7 +584,7 @@ pub struct Report {
 }
 
 /// Every id the report can carry (`INK_FAST_PATH_OPT_OUT` accepts these).
-pub const IDS: [&str; 25] = [
+pub const IDS: [&str; 26] = [
     "mpp_tensor",
     "hgemm",
     "tc_prefill_attn",
@@ -598,6 +610,7 @@ pub const IDS: [&str; 25] = [
     "tc_lazy_rescale",
     "mixed_steps",
     "prefill_through_checkpoints",
+    "messages_echo_thinking",
 ];
 
 fn path(id: &'static str, what: &'static str, gate: Gate) -> FastPath {
@@ -801,6 +814,11 @@ pub fn report(i: &Inputs) -> Report {
         "prefill_through_checkpoints",
         "prefill spans run through start-point checkpoints (no lone tail steps)",
         prefill_through_checkpoints_gate(env.prefill_ckpt_split),
+    ));
+    paths.push(path(
+        "messages_echo_thinking",
+        "/v1/messages renders inky's own thinking back (whole-reply prefix reuse)",
+        messages_echo_thinking_gate(i.serve.echo_thinking),
     ));
     Report { paths }
 }
@@ -1229,7 +1247,7 @@ mod tests {
         assert_eq!(off(&report(&i), "mixed_steps"), (OffKind::OptOut, "INK_MIXED_STEPS=0".into()));
         assert!(report(&i).unaccepted(&Policy::default()).is_empty());
         // speculative verify mixes too (riders decode one plain token)
-        i.serve = ServeFlags { mixed_steps: true, spec_verify: true };
+        i.serve = ServeFlags { spec_verify: true, ..ServeFlags::default() };
         assert!(on(&report(&i), "mixed_steps"));
     }
 
@@ -1256,6 +1274,16 @@ mod tests {
         assert!(on(&report(&i), "moe_decode_rg"));
         i.env = EnvFlags::read(|name| (name == "INK_OLD_MOE_DEC").then(|| "1".to_string()));
         assert_eq!(off(&report(&i), "moe_decode_rg").0, OffKind::Mode);
+    }
+
+    #[test]
+    fn messages_echo_thinking_is_on_and_0_is_a_named_opt_out() {
+        let mut i = Inputs::serve_default();
+        assert!(on(&report(&i), "messages_echo_thinking"));
+        i.serve.echo_thinking = false;
+        let r = report(&i);
+        assert_eq!(off(&r, "messages_echo_thinking"), (OffKind::OptOut, "INK_MESSAGES_ECHO_THINKING=0".into()));
+        assert!(r.unaccepted(&Policy::default()).is_empty());
     }
 
     #[test]
