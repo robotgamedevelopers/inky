@@ -3029,6 +3029,12 @@ impl BlockPool {
         (usable, avail)
     }
 
+    /// Free slots (nothing references them and their generation can advance), counted lowest first and
+    /// no further than `limit`: `min(limit, free slots)`. A caller that needs `limit` slots stops there.
+    pub fn count_free_up_to(&self, limit: usize) -> usize {
+        self.slots.iter().filter(|rec| rec.refs == 0 && rec.generation < u32::MAX).take(limit).count()
+    }
+
     pub fn has_gpu_storage(&self) -> bool {
         #[cfg(not(standalone_blocks))]
         {
@@ -4013,6 +4019,22 @@ mod tests {
         assert_eq!(pool.record_mut(slot).unwrap().set_length(65), Err(BlockError::Length));
         pool.record_mut(slot).unwrap().add_ref().unwrap();
         assert_eq!(pool.take_unzeroed(slot), Err(BlockError::Refs));
+    }
+
+    #[test]
+    fn count_free_up_to_stops_at_the_limit_and_skips_held_and_retired_slots() {
+        let mut pool = BlockPool::records_only(BlockKind::Full, 9, KVB_KV8).unwrap();
+        // Slots 2 and 5 are held; slot 7's generation is spent, so it can never be taken again.
+        for held in [2u32, 5] {
+            pool.record_mut(Slot::new(held).unwrap()).unwrap().add_ref().unwrap();
+        }
+        pool.force_generation(Slot::new(7).unwrap(), u32::MAX).unwrap();
+        let free = pool.count_usable_and_avail(&[]).1;
+        assert_eq!(free, 6);
+        for limit in 0..=9 {
+            assert_eq!(pool.count_free_up_to(limit), limit.min(free), "limit {limit}");
+        }
+        assert_eq!(pool.count_free_up_to(usize::MAX), free);
     }
 
     #[test]

@@ -371,6 +371,18 @@ fn ink_file_reuse(value: Result<String, std::env::VarError>) -> Result<bool, Str
     Ok(ink_switch("INK_FILE_REUSE", value, parse)?.unwrap_or(false))
 }
 
+/// `INK_RELEASE_SUPERSEDED_STARTS`: internal experiment switch (AGENTS.md rule 2). 1: when a card's turn
+/// completes, the approximate starts of its earlier turns are released (each pins 16 window slots; the
+/// turn's own prompt-end and turn-end starts keep the K/V); unset or 0, off.
+fn ink_release_superseded_starts(value: Result<String, std::env::VarError>) -> Result<bool, String> {
+    let parse = |name: &str, value: &str| match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("{name} must be 0 or 1")),
+    };
+    Ok(ink_switch("INK_RELEASE_SUPERSEDED_STARTS", value, parse)?.unwrap_or(false))
+}
+
 /// `INK_REQUEST_FAIRNESS`: internal experiment switch (AGENTS.md rule 2). 1: record per-request
 /// fairness on `response.sched`; unset or 0, off.
 fn ink_request_fairness(value: Result<String, std::env::VarError>) -> Result<bool, String> {
@@ -419,6 +431,7 @@ fn apply_ink_switches(
     o.kv_pool_bytes = ink_kv_pool_bytes(read("INK_KV_POOL_BYTES"))?;
     o.card_lease = ink_card_lease_secs(read("INK_CARD_LEASE_SECS"))?;
     o.file_reuse = ink_file_reuse(read("INK_FILE_REUSE"))?;
+    o.release_superseded_starts = ink_release_superseded_starts(read("INK_RELEASE_SUPERSEDED_STARTS"))?;
     o.request_fairness = ink_request_fairness(read("INK_REQUEST_FAIRNESS"))?;
     o.dispatch_trace = ink_dispatch_trace(read("INK_DISPATCH_TRACE"))?;
     if o.dispatch_trace && o.record_dir.is_none() {
@@ -710,6 +723,7 @@ fn parse_serve(
         prefill_share: serve::DEFAULT_PREFILL_SHARE,
         prefill_step_cap: None,
         file_reuse: false,
+        release_superseded_starts: false,
         request_fairness: false,
         dispatch_trace: false,
         response_timeout: serve::DEFAULT_RESPONSE_TIMEOUT,
@@ -1536,6 +1550,21 @@ mod cli_tests {
     }
 
     #[test]
+    fn ink_release_superseded_starts_reader() {
+        assert_eq!(ink_release_superseded_starts(unset()), Ok(false));
+        assert_eq!(ink_release_superseded_starts(set("0")), Ok(false));
+        assert_eq!(ink_release_superseded_starts(set("1")), Ok(true));
+        for bad in ["", "2", "true", "yes", " 1", "01"] {
+            assert_eq!(
+                ink_release_superseded_starts(set(bad)).err().as_deref(),
+                Some("INK_RELEASE_SUPERSEDED_STARTS must be 0 or 1"),
+                "{bad:?}"
+            );
+        }
+        assert!(ink_release_superseded_starts(non_unicode()).is_err());
+    }
+
+    #[test]
     fn ink_request_fairness_reader() {
         assert_eq!(ink_request_fairness(unset()), Ok(false));
         assert_eq!(ink_request_fairness(set("0")), Ok(false));
@@ -1576,6 +1605,7 @@ mod cli_tests {
         assert_eq!(o.kv_pool_bytes, None);
         assert_eq!(o.card_lease, std::time::Duration::ZERO);
         assert!(!o.file_reuse);
+        assert!(!o.release_superseded_starts);
         assert!(!o.request_fairness);
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(300));
         assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(30));
@@ -1587,6 +1617,7 @@ mod cli_tests {
             "INK_KV_POOL_BYTES" => set("56GiB"),
             "INK_CARD_LEASE_SECS" => set("30"),
             "INK_FILE_REUSE" => set("1"),
+            "INK_RELEASE_SUPERSEDED_STARTS" => set("1"),
             "INK_REQUEST_FAIRNESS" => set("1"),
             "INK_QUEUE_WAIT_SECS" => set("120"),
             "INK_GPU_STEP_TIMEOUT_SECS" => set("300"),
@@ -1598,6 +1629,7 @@ mod cli_tests {
         assert_eq!(o.kv_pool_bytes, Some(56 << 30));
         assert_eq!(o.card_lease, std::time::Duration::from_secs(30));
         assert!(o.file_reuse);
+        assert!(o.release_superseded_starts);
         assert!(o.request_fairness);
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(120));
         assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(300));

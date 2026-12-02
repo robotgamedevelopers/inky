@@ -231,6 +231,7 @@ impl LiveCounters {
             ("reuse_evictions_approx_scope_cap_total", cs.evictions_approx_scope_cap),
             ("reuse_evictions_stale_invalid_total", cs.evictions_stale_invalid),
             ("reuse_evictions_shutdown_total", cs.evictions_shutdown),
+            ("reuse_evictions_superseded_total", cs.evictions_superseded),
             ("spill_restores_total", cs.starts_restored),
             ("spill_restores_failed_total", cs.restores_failed),
             ("spill_restore_wall_us_total", cs.restore_us_total),
