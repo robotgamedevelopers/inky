@@ -3,6 +3,8 @@
 // measurement for no gain. Clippy 0.1.100 widened needless_range_loop to loops that also index a second array,
 // which 1.98.1 did not flag, so the lint is allowed for the crate rather than per loop.
 #![allow(clippy::needless_range_loop)]
+// The /health snapshot test spells the whole body in one `json!`, which outgrew the default macro recursion limit.
+#![recursion_limit = "256"]
 
 #[allow(dead_code)]
 mod blockbook;
