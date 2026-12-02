@@ -1361,3 +1361,72 @@ fn chunk_smaller_than_the_lanes_is_outside_the_bypass_bound() {
     assert_eq!(arrivals_first_overrun(64), Some((18, 17, 17)));
     assert_eq!(arrivals_first_overrun(4096), None);
 }
+
+/// A lane the planner picks but serve then defers (its `ensure_span_blocks` hit pool pressure)
+/// was not served: it must keep its age, as a lane that sat the step out would
+/// (`Rested` in specs/ServeStepBypass.tla), not restart at 0 behind lanes that ran.
+#[test]
+fn deferred_after_planning_keeps_its_age() {
+    const W: u32 = 4;
+    let mut p = ServeStepPlanner::new(2, W);
+    p.on_admit(0);
+    p.on_admit(1);
+    let prefill = ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 16, has_pending_decode: false };
+    let decode = ServeLaneInput { runnable: true, n_past: 100, pf_end: 100, has_pending_decode: true };
+    let held = ServeLaneInput { runnable: false, ..prefill };
+    // Tick policy: decode runs until the prefiller reaches the ceiling W.
+    for _ in 0..W {
+        assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Decode(_))));
+        p.complete_step();
+    }
+    assert_eq!(p.wait_ticks(0), W);
+    // At W the prefiller is picked, but its blocks are not there: serve defers it unserved.
+    assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Prefill(_))));
+    p.unserve(0);
+    p.complete_step();
+    // Pool-deferred, it sits the next step out; then it is woken.
+    p.plan_and_begin_step(&[held, decode], 4096, 64);
+    p.complete_step();
+    assert_eq!(p.wait_ticks(0), W - 1, "a deferred lane keeps its age (capped at W - 1), as if it sat the step out");
+    // Woken, it runs within one more step instead of waiting W steps behind the decoder again.
+    p.plan_and_begin_step(&[prefill, decode], 4096, 64);
+    p.complete_step();
+    assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Prefill(_))));
+}
+
+/// `unserve` only touches a lane the current plan picked.
+#[test]
+fn unserve_ignores_lanes_outside_the_step() {
+    let mut p = ServeStepPlanner::new(2, 4);
+    p.on_admit(0);
+    p.on_admit(1);
+    let decode = ServeLaneInput { runnable: true, n_past: 100, pf_end: 100, has_pending_decode: true };
+    let idle = ServeLaneInput { runnable: false, n_past: 0, pf_end: 0, has_pending_decode: false };
+    p.plan_and_begin_step(&[decode, idle], 4096, 64);
+    p.unserve(1);
+    assert_eq!(p.wait_ticks(1), 0);
+    assert_eq!(p.state(1), LaneState::Ready);
+    p.complete_step();
+    assert_eq!(p.state(0), LaneState::Ready);
+}
+
+/// Woken straight away (the blocks it lacked were freed by the step that ran), a deferred lane
+/// at the ceiling is still at the ceiling and runs next.
+#[test]
+fn deferred_lane_woken_at_once_runs_next() {
+    const W: u32 = 4;
+    let mut p = ServeStepPlanner::new(2, W);
+    p.on_admit(0);
+    p.on_admit(1);
+    let prefill = ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 16, has_pending_decode: false };
+    let decode = ServeLaneInput { runnable: true, n_past: 100, pf_end: 100, has_pending_decode: true };
+    for _ in 0..W {
+        p.plan_and_begin_step(&[prefill, decode], 4096, 64);
+        p.complete_step();
+    }
+    assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Prefill(_))));
+    p.unserve(0);
+    p.complete_step();
+    assert_eq!(p.wait_ticks(0), W);
+    assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Prefill(_))));
+}
