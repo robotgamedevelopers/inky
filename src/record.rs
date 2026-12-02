@@ -381,8 +381,17 @@ pub fn owner_card_id(raw: Option<&str>) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-pub fn sanitize_client_request_id(_raw: Option<&str>) -> Option<String> {
-    None
+/// Validates `X-Client-Request-Id` after trimming outer ASCII spaces: requires `1..=128` printable
+/// ASCII bytes (`0x20..=0x7E`), rejecting empty/whitespace-only, control bytes, and non-ASCII UTF-8.
+pub fn sanitize_client_request_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim_matches(' ');
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CARD_ID_LEN
+        || !trimmed.bytes().all(|b| (0x20..=0x7E).contains(&b))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 pub fn sanitize_card_id(raw: Option<&str>) -> Option<String> {

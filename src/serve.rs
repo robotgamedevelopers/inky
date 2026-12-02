@@ -5726,6 +5726,7 @@ struct TurnDelivery {
     sched: Option<crate::fairness::SchedSnapshot>,
     /// Shared with the scheduler. Set when a job exists, so a record written before Done can close the wait.
     sched_state: Option<Arc<JobOutputState>>,
+    headers_sent: bool,
     timed_out: bool,
     error_reason: Option<String>,
     reply_counter: ThinkBudget,
@@ -5770,23 +5771,29 @@ fn record_rejection(
     cx: &Ctx,
     endpoint: &str,
     card_id: Option<&str>,
+    client_request_id: Option<&str>,
     seq: u64,
     start: Instant,
     req: Value,
     prompt_tokens: usize,
     status_code: u16,
     finish_reason: &str,
-    error_reason: impl Into<String>,
+    error_reason: Option<String>,
     cancel_phase: Option<&str>,
-    delivery_ok: bool,
+    headers_sent: bool,
 ) {
     let Some(rec) = cx.recorder.as_ref() else { return };
     let (card_id, turn_index) = rec.allocate_turn(card_id);
     let total_ms = start.elapsed().as_millis() as u64;
-    let delivery = if status_code == 499 || !delivery_ok {
+    let delivery = if status_code == 499 || !headers_sent {
         crate::record::DeliveryStatus::Failed
     } else {
         crate::record::DeliveryStatus::Written
+    };
+    let clean_error_reason = if status_code == 499 && finish_reason == "cancelled" {
+        None
+    } else {
+        error_reason
     };
     rec.record(crate::record::RecordEntry {
         schema_version: crate::record::SCHEMA_VERSION,
@@ -5810,15 +5817,15 @@ fn record_rejection(
             reuse: None,
             sched: None,
             request_id: Some(seq),
-            error_reason: Some(error_reason.into()),
+            error_reason: clean_error_reason,
             thinking_tokens: None,
             answer_tokens: None,
             think_budget_hit: None,
             think_budget_at: None,
             cancel_phase: cancel_phase.map(str::to_owned),
             prefilled_tokens: (status_code == 499).then_some(0),
-            client_request_id: None,
-            headers_sent: None,
+            client_request_id: crate::record::sanitize_client_request_id(client_request_id),
+            headers_sent: Some(headers_sent),
         },
     });
 }
@@ -5829,6 +5836,7 @@ fn record_delivery(
     seq: u64,
     req: &Value,
     card_id: Option<&str>,
+    client_request_id: Option<&str>,
     endpoint: &str,
     start: Instant,
     prompt_tokens: usize,
@@ -5847,6 +5855,7 @@ fn record_delivery(
         reuse: None,
         sched: None,
         sched_state: None,
+        headers_sent: false,
         timed_out: false,
         error_reason: None,
         reply_counter: ThinkBudget::new(0),
@@ -5855,12 +5864,15 @@ fn record_delivery(
     let result = respond_fn(&mut turn);
     if let Some((rec, (card_id, turn_index))) = recording {
         if let Err(ref e) = result {
-            turn.error_reason.get_or_insert_with(|| e.to_string());
             if turn.timed_out {
+                turn.error_reason.get_or_insert_with(|| e.to_string());
                 turn.status(499, "response_timeout");
             } else {
+                turn.error_reason = None;
                 turn.status(499, "cancelled");
             }
+        } else if turn.status_code == 499 && !turn.timed_out {
+            turn.error_reason = None;
         }
         let shared_state = turn.sched_state.take();
         let live_prog = shared_state
@@ -5963,8 +5975,8 @@ fn record_delivery(
                 think_budget_at: if gen_tracked && think_budget_hit { think_budget_at } else { None },
                 cancel_phase,
                 prefilled_tokens,
-                client_request_id: None,
-                headers_sent: None,
+                client_request_id: crate::record::sanitize_client_request_id(client_request_id),
+                headers_sent: Some(turn.headers_sent),
             },
         });
     }
@@ -6111,7 +6123,7 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
     tenant_ns: Option<&str>,
     s: &mut W,
 ) -> std::io::Result<()> {
-    chat_with_principal_seq(cx, req, card_id, owner_id, credential, tenant_ns, None, s)
+    chat_with_principal_seq(cx, req, card_id, owner_id, credential, tenant_ns, None, None, s)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6122,14 +6134,15 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
     owner_id: Option<&str>,
     credential: Option<&str>,
     tenant_ns: Option<&str>,
+    client_request_id: Option<&str>,
     req_seq: Option<u64>,
     s: &mut W,
 ) -> std::io::Result<()> {
     let req_start = Instant::now();
     let seq = req_seq.unwrap_or_else(|| next_request_seq(cx));
     let mut bad = |m: String| {
-        let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": m}}).to_string());
-        record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), 0, 400, "invalid_request", m, None, res.is_ok());
+        let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &m}}).to_string());
+        record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), 0, 400, "invalid_request", Some(m), None, res.is_ok());
         res
     };
     if !req.is_object() {
@@ -6207,11 +6220,11 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         Ok(permits) => permits,
         Err(AdmitError::Overloaded(e)) => {
             let res = openai_overloaded(s, seq, cx.admission.retry_after_secs(), e);
-            record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), 0, 429, "overloaded", e, None, res.is_ok());
+            record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), 0, 429, "overloaded", Some(e.into()), None, res.is_ok());
             return res;
         }
         Err(AdmitError::ClientGone) => {
-            record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), 0, 499, "cancelled", "client disconnected in admission queue", Some("queue"), false);
+            record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), 0, 499, "cancelled", None, Some("queue"), false);
             return Ok(());
         }
     };
@@ -6238,7 +6251,7 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
             };
             drop(permit);
             let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &message}}).to_string());
-            record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), prompt_tokens, 400, finish_reason, message, None, res.is_ok());
+            record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), prompt_tokens, 400, finish_reason, Some(message), None, res.is_ok());
             return res;
         }
     };
@@ -6248,7 +6261,7 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         Err(message) => {
             drop(permit);
             let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &message}}).to_string());
-            record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), prompt_len, 400, "context_overflow", message, None, res.is_ok());
+            record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), prompt_len, 400, "context_overflow", Some(message), None, res.is_ok());
             return res;
         }
     };
@@ -6282,10 +6295,10 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
         let res = respond(s, seq, 503, &json!({"inky_request_id": seq, "error": {"message": msg}}).to_string());
-        record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), prompt_len, 503, "unavailable", msg, None, res.is_ok());
+        record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), prompt_len, 503, "unavailable", Some(msg.into()), None, res.is_ok());
         return res;
     }
-    record_delivery(cx, seq, req, card_id, "/v1/chat/completions", req_start, prompt_len, |turn| {
+    record_delivery(cx, seq, req, card_id, client_request_id, "/v1/chat/completions", req_start, prompt_len, |turn| {
         let res = chat_stream_or_reply(cx, stream, &model, seq, include_usage, rx, s, turn);
         if res.is_err() && s.response_timed_out() {
             turn.timed_out = true;
@@ -6323,6 +6336,8 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
             "HTTP/1.1 200 OK\r\nX-Inky-Request-Id: {seq}\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
         );
         s.write_all(hdr.as_bytes())?;
+        s.flush()?;
+        turn.headers_sent = true;
         let mut first = chunk(json!({"role": "assistant", "content": ""}), Value::Null);
         first["inky_request_id"] = json!(seq);
         send_sse(s, &first, false)?;
@@ -6514,7 +6529,9 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                 if !calls.is_empty() {
                     msg["tool_calls"] = json!(calls);
                 }
-                return respond_with_timing(s, seq, 200, &json!({"id": id, "inky_request_id": seq, "object": "chat.completion", "model": model, "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage}).to_string(), &timing);
+                respond_with_timing(s, seq, 200, &json!({"id": id, "inky_request_id": seq, "object": "chat.completion", "model": model, "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage}).to_string(), &timing)?;
+                turn.headers_sent = true;
+                return Ok(());
             }
             Ev::Err(ref message) | Ev::Failed(ref message) => {
                 let (code, kind) =
@@ -6527,7 +6544,9 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                     s.write_all(frame.as_bytes())?;
                     return s.flush();
                 }
-                return respond(s, seq, code, &error.to_string());
+                respond(s, seq, code, &error.to_string())?;
+                turn.headers_sent = true;
+                return Ok(());
             }
         }
     }
@@ -6573,7 +6592,7 @@ fn messages_with_principal<W: ClientWrite + ?Sized>(
     tenant_ns: Option<&str>,
     s: &mut W,
 ) -> std::io::Result<()> {
-    messages_with_principal_seq(cx, req, card_id, owner_id, credential, tenant_ns, None, s)
+    messages_with_principal_seq(cx, req, card_id, owner_id, credential, tenant_ns, None, None, s)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6584,6 +6603,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
     owner_id: Option<&str>,
     credential: Option<&str>,
     tenant_ns: Option<&str>,
+    client_request_id: Option<&str>,
     req_seq: Option<u64>,
     s: &mut W,
 ) -> std::io::Result<()> {
@@ -6591,7 +6611,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
     let seq = req_seq.unwrap_or_else(|| next_request_seq(cx));
     let mut bad = |m: String| {
         let res = anthropic_error(s, seq, 400, "invalid_request_error", &m);
-        record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), 0, 400, "invalid_request", m, None, res.is_ok());
+        record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), 0, 400, "invalid_request", Some(m), None, res.is_ok());
         res
     };
     if !req.is_object() {
@@ -6657,11 +6677,11 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         Ok(permits) => permits,
         Err(AdmitError::Overloaded(e)) => {
             let res = anthropic_overloaded(s, seq, cx.admission.retry_after_secs(), e);
-            record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), 0, 429, "overloaded", e, None, res.is_ok());
+            record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), 0, 429, "overloaded", Some(e.into()), None, res.is_ok());
             return res;
         }
         Err(AdmitError::ClientGone) => {
-            record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), 0, 499, "cancelled", "client disconnected in admission queue", Some("queue"), false);
+            record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), 0, 499, "cancelled", None, Some("queue"), false);
             return Ok(());
         }
     };
@@ -6689,7 +6709,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
             };
             drop(permit);
             let res = anthropic_error(s, seq, 400, "invalid_request_error", &message);
-            record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), prompt_tokens, 400, finish_reason, message, None, res.is_ok());
+            record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), prompt_tokens, 400, finish_reason, Some(message), None, res.is_ok());
             return res;
         }
     };
@@ -6699,7 +6719,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         Err(e) => {
             drop(permit);
             let res = anthropic_error(s, seq, 400, "invalid_request_error", &e);
-            record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), prompt_len, 400, "context_overflow", e, None, res.is_ok());
+            record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), prompt_len, 400, "context_overflow", Some(e), None, res.is_ok());
             return res;
         }
     };
@@ -6733,10 +6753,10 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
         let res = anthropic_error(s, seq, 503, "api_error", msg);
-        record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), prompt_len, 503, "unavailable", msg, None, res.is_ok());
+        record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), prompt_len, 503, "unavailable", Some(msg.into()), None, res.is_ok());
         return res;
     }
-    record_delivery(cx, seq, req, card_id, "/v1/messages", req_start, prompt_len, |turn| {
+    record_delivery(cx, seq, req, card_id, client_request_id, "/v1/messages", req_start, prompt_len, |turn| {
         let res = messages_stream_or_reply(cx, stream, &model, seq, prompt_len, rx, s, turn);
         if res.is_err() && s.response_timed_out() {
             turn.timed_out = true;
@@ -6765,6 +6785,8 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
             "HTTP/1.1 200 OK\r\nX-Inky-Request-Id: {seq}\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
         );
         s.write_all(hdr.as_bytes())?;
+        s.flush()?;
+        turn.headers_sent = true;
         let start_ev = sse_text(
             "message_start",
             &json!({"type": "message_start", "inky_request_id": seq, "message": {"id": id, "type": "message", "role": "assistant",
@@ -6896,7 +6918,9 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 turn.status(500, "api_error");
                 turn.error_reason = Some("the request was dropped".into());
-                return anthropic_error(s, seq, 500, "api_error", "the request was dropped");
+                anthropic_error(s, seq, 500, "api_error", "the request was dropped")?;
+                turn.headers_sent = true;
+                return Ok(());
             }
         };
         match ev {
@@ -6926,7 +6950,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     calls.join(","),
                     timing.summary
                 );
-                return respond_with_timing(
+                respond_with_timing(
                     s,
                     seq,
                     200,
@@ -6935,17 +6959,23 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     "usage": anthropic_usage(prompt, reported_cached, ng)})
                     .to_string(),
                     &timing,
-                );
+                )?;
+                turn.headers_sent = true;
+                return Ok(());
             }
             Ev::Err(e) => {
                 turn.status(400, "invalid_request_error");
                 turn.error_reason = Some(e.clone());
-                return anthropic_error(s, seq, 400, "invalid_request_error", &e);
+                anthropic_error(s, seq, 400, "invalid_request_error", &e)?;
+                turn.headers_sent = true;
+                return Ok(());
             }
             Ev::Failed(message) => {
                 turn.status(500, "api_error");
                 turn.error_reason = Some(message.clone());
-                return anthropic_error(s, seq, 500, "api_error", &message);
+                anthropic_error(s, seq, 500, "api_error", &message)?;
+                turn.headers_sent = true;
+                return Ok(());
             }
         }
     }
@@ -7180,7 +7210,7 @@ fn handle_connection_with_guard<S: ConnIo>(
             } else {
                 json!({"_invalid_header": true})
             };
-            record_rejection(cx, ep, h.card_id.as_deref(), seq, req_wall_start, marker, 0, code, "invalid_request", &message, None, res.is_ok());
+            record_rejection(cx, ep, h.card_id.as_deref(), h.client_request_id.as_deref(), seq, req_wall_start, marker, 0, code, "invalid_request", Some(message.clone()), None, res.is_ok());
         }
         s.drain_on_error(clock);
         return;
@@ -7270,7 +7300,7 @@ fn handle_connection_with_guard<S: ConnIo>(
                 openai_overloaded(&mut s, seq, retry, message)
             };
             if let Some(ep) = gen_endpoint {
-                record_rejection(cx, ep, h.card_id.as_deref(), seq, req_wall_start, json!({"_body_budget_busy": true}), 0, 429, "overloaded", message, None, res.is_ok());
+                record_rejection(cx, ep, h.card_id.as_deref(), h.client_request_id.as_deref(), seq, req_wall_start, json!({"_body_budget_busy": true}), 0, 429, "overloaded", Some(message.into()), None, res.is_ok());
             }
             return;
         }
@@ -7285,7 +7315,7 @@ fn handle_connection_with_guard<S: ConnIo>(
             };
             let res = respond_header_or_body_error(&mut s, seq, &path, code, &message);
             if let (Some(ep), 400 | 413) = (gen_endpoint, code) {
-                record_rejection(cx, ep, h.card_id.as_deref(), seq, req_wall_start, marker, 0, code, "invalid_request", &message, None, res.is_ok());
+                record_rejection(cx, ep, h.card_id.as_deref(), h.client_request_id.as_deref(), seq, req_wall_start, marker, 0, code, "invalid_request", Some(message.clone()), None, res.is_ok());
             }
             if let Err(e) = res {
                 eprintln!("[serve] client: {e}");
@@ -7296,13 +7326,13 @@ fn handle_connection_with_guard<S: ConnIo>(
     };
     let card_id = h.card_id.as_deref();
     let owner_id = h.owner_card_id.as_deref();
-    let _client_req_id = h.client_request_id.as_deref();
+    let client_req_id = h.client_request_id.as_deref();
     let credential = h.auth.as_deref().or(h.api_key.as_deref());
     let tenant_ns = h.cache_namespace.as_deref();
     let mut writer = cfg.response_writer(&mut s);
     let result = match route {
-        Route::Chat => chat_with_principal_seq(cx, &decoded.value, card_id, owner_id, credential, tenant_ns, Some(seq), &mut writer),
-        Route::Messages => messages_with_principal_seq(cx, &decoded.value, card_id, owner_id, credential, tenant_ns, Some(seq), &mut writer),
+        Route::Chat => chat_with_principal_seq(cx, &decoded.value, card_id, owner_id, credential, tenant_ns, client_req_id, Some(seq), &mut writer),
+        Route::Messages => messages_with_principal_seq(cx, &decoded.value, card_id, owner_id, credential, tenant_ns, client_req_id, Some(seq), &mut writer),
         Route::CountTokens => count_tokens_seq(cx, &decoded.value, Some(seq), &mut writer),
         _ => unreachable!("bodyless routes were handled above"),
     };
