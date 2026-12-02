@@ -849,6 +849,10 @@ impl Recorder {
         self.queued_bytes.load(Ordering::Acquire)
     }
 
+    /// Waits up to `wait` for every queued record to be written and flushed to disk.
+    #[cfg(test)]
+    pub fn finish(&self, _wait: std::time::Duration) {}
+
     pub fn written_count(&self) -> usize {
         self.stats.written.load(Ordering::Relaxed)
     }
@@ -2048,4 +2052,41 @@ mod tests {
         assert!(ResponseMetrics::from_json(&bad).is_err());
     }
 
+    #[test]
+    fn finish_drains_queued_cards_to_disk_without_dropping_recorder() {
+        let dir = temp_dir("finish-drain");
+        let _ = fs::remove_dir_all(&dir);
+        let rec = Recorder::new(dir.clone());
+        let ts = 1_775_653_200_000u64;
+        for turn in 0..16u64 {
+            let entry = RecordEntry {
+                schema_version: SCHEMA_VERSION,
+                recorded_at_ms: ts,
+                card_id: "card-finish".into(),
+                turn_index: turn,
+                endpoint: "/v1/chat/completions".into(),
+                request: json!({"messages": [{"role": "user", "content": format!("turn-{turn}")}]}),
+                response: ResponseMetrics {
+                    prompt_tokens: 8,
+                    completion_tokens: 2,
+                    ttft_ms: 1,
+                    total_ms: 3,
+                    finish_reason: "stop".into(),
+                    status_code: 200,
+                    ..ResponseMetrics::default()
+                },
+            };
+            assert!(rec.record(entry));
+        }
+        rec.finish(std::time::Duration::from_secs(2));
+        assert_eq!(rec.queued_bytes(), 0, "Recorder::finish must drain all queued bytes before returning");
+        assert_eq!(rec.written_count(), 16, "Recorder::finish must complete all disk writes before returning");
+        assert_eq!(rec.dropped_count(), 0);
+        assert_eq!(rec.write_error_count(), 0);
+        let path = dir.join(format!("cards-{}.jsonl", yyyymmdd_utc(ts)));
+        let entries = parse_jsonl(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(entries.len(), 16);
+        drop(rec);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

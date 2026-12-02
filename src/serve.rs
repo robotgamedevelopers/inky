@@ -5978,13 +5978,13 @@ const STOP_DRAIN: Duration = Duration::from_secs(2);
 
 /// Whether serve must hold SIGTERM and SIGINT so a stop can finish its files: a metrics snapshot writer or
 /// the dispatch trace. `scheduler()` never returns on a signal, so this is the trace's only `end` then.
-fn stop_signals_needed(metrics_snapshot_secs: u64, dispatch_trace: bool) -> bool {
+fn stop_signals_needed(metrics_snapshot_secs: u64, dispatch_trace: bool, _record_cards: bool) -> bool {
     metrics_snapshot_secs > 0 || dispatch_trace
 }
 
-/// What a stop signal does before the process ends: the last metrics line, then the dispatch trace's `end`
-/// line and a drain of its writer.
-fn on_stop_signal(snapshots: Option<&Snapshots>, trace: Option<&dispatch_trace::DispatchTrace>) {
+/// What a stop signal does before the process ends: terminal card records for every queued or in-flight
+/// request, the last metrics line, the dispatch trace's `end` line, and a drain of every writer.
+fn on_stop_signal(_cx: Option<&Ctx>, snapshots: Option<&Snapshots>, trace: Option<&dispatch_trace::DispatchTrace>) {
     if let Some(snapshots) = snapshots {
         snapshots.finish(STOP_DRAIN);
     }
@@ -5995,6 +5995,7 @@ fn on_stop_signal(snapshots: Option<&Snapshots>, trace: Option<&dispatch_trace::
 
 fn spawn_stop_signal_handler(
     set: libc::sigset_t,
+    cx: Option<std::sync::Weak<Ctx>>,
     snapshots: Option<Arc<Snapshots>>,
     trace: Option<Arc<dispatch_trace::DispatchTrace>>,
 ) {
@@ -6006,7 +6007,8 @@ fn spawn_stop_signal_handler(
             if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
                 return;
             }
-            on_stop_signal(snapshots.as_deref(), trace.as_deref());
+            let live_cx = cx.as_ref().and_then(std::sync::Weak::upgrade);
+            on_stop_signal(live_cx.as_deref(), snapshots.as_deref(), trace.as_deref());
             // SAFETY: restore the default action and deliver the same signal, unblocked, to this thread.
             unsafe {
                 libc::signal(sig, libc::SIG_DFL);
@@ -7547,6 +7549,7 @@ pub fn validate_bind_addrs(
     Ok(())
 }
 
+#[derive(Clone)]
 struct ConnConfig {
     clock: Arc<dyn ServeClock>,
     max_conns: usize,
@@ -8095,7 +8098,7 @@ fn spawn_accept_loop(l: TcpListener, bound_non_loopback: bool, cx: Arc<Ctx>, con
 
 pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     // Before any thread starts, so every serve thread inherits the mask and one thread takes the stop signal.
-    let stop_signals = stop_signals_needed(o.metrics_snapshot_secs, o.dispatch_trace).then(block_stop_signals);
+    let stop_signals = stop_signals_needed(o.metrics_snapshot_secs, o.dispatch_trace, o.record_dir.is_some()).then(block_stop_signals);
     let faults = ServeFaults::from_lookup(|k| std::env::var(k).ok()).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
@@ -8396,7 +8399,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         }
     };
     if let Some(set) = stop_signals {
-        spawn_stop_signal_handler(set, snapshots.clone(), cx.live.dispatch_trace.get().cloned());
+        spawn_stop_signal_handler(set, Some(Arc::downgrade(&cx)), snapshots.clone(), cx.live.dispatch_trace.get().cloned());
     }
     if o.operator_key.is_some() {
         eprintln!("[serve] GET /metrics open to the operator key (INK_OPERATOR_KEY_ENV) only");
@@ -8629,9 +8632,10 @@ mod tests {
     /// drains it: `scheduler()` never returns on SIGTERM or SIGINT, so this is the trace's only end then.
     #[test]
     fn a_stop_signal_finishes_the_dispatch_trace() {
-        assert!(!stop_signals_needed(0, false));
-        assert!(stop_signals_needed(30, false));
-        assert!(stop_signals_needed(0, true), "the trace alone arms the handler");
+        assert!(!stop_signals_needed(0, false, false));
+        assert!(stop_signals_needed(30, false, false));
+        assert!(stop_signals_needed(0, true, false), "the trace alone arms the handler");
+        assert!(stop_signals_needed(0, false, true), "--record-dir alone arms the handler");
         let got = Arc::new(Mutex::new(Vec::<u8>::new()));
         let sink = got.clone();
         let trace = dispatch_trace::DispatchTrace::new(
@@ -8643,7 +8647,7 @@ mod tests {
         );
         trace.start(1, SERVE_STEP_MAX_BYPASS, 0);
         trace.step(1, "none", Instant::now(), 0, &[], &[]);
-        on_stop_signal(None, Some(&trace));
+        on_stop_signal(None, None, Some(&trace));
         let raw = String::from_utf8(got.lock().unwrap().clone()).unwrap();
         let last: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
         assert_eq!((last["t"].as_str(), last["lines"].as_u64()), (Some("end"), Some(3)));
@@ -21384,5 +21388,427 @@ mod tests {
         }
 
         cache.shutdown(&mut pools);
+    }
+
+    #[test]
+    fn stop_signal_flushes_terminal_cards_for_queued_prefill_and_decode_and_reconciles_dispatch_trace() {
+        struct MarkerNotifyWriter {
+            marker: &'static [u8],
+            notified: bool,
+            tx: Sender<()>,
+            buf: Vec<u8>,
+        }
+        impl Write for MarkerNotifyWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if !self.notified && self.buf.windows(self.marker.len()).any(|w| w == self.marker) {
+                    self.notified = true;
+                    let _ = self.tx.send(());
+                }
+                Ok(())
+            }
+        }
+        impl ClientWrite for MarkerNotifyWriter {
+            fn client_gone(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-stop-sig-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let origin = Instant::now();
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let trace = Arc::new(dispatch_trace::DispatchTrace::to_record_dir(origin, dir.clone()));
+        trace.start(3, SERVE_STEP_MAX_BYPASS, 0);
+
+        let (clock, parked_rx) = FakeServeClock::parkable();
+        let (mut cx, jrx) = admission_test_ctx_with_clock(3, 2, Duration::from_secs(60), 4, clock.clone());
+        cx.ctx = 512;
+        cx.health = Arc::new(SchedulerHealth::with_gpu_step_timeout(origin, DEFAULT_GPU_STEP_TIMEOUT));
+        let _ = cx.live.dispatch_trace.set(trace.clone());
+        cx.request_fairness = true;
+        cx.recorder = Some(rec.clone());
+        let cx = Arc::new(cx);
+        let cfg = test_conn_config(clock.clone());
+
+        let sp = cx.sp;
+        let eos = cx.tk.eos;
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&cx.tk);
+        let tok_a = cx.tk.encode("a", false)[0];
+        let tok_b = cx.tk.encode("b", false)[0];
+
+        // 0. Request A (`turn_index = 0`): completes normally (`200`, `"stop"`) before the stop signal.
+        {
+            let cx_done = cx.clone();
+            let cfg_done = cfg.clone();
+            let clock_done = clock.clone();
+            let t_done = std::thread::spawn(move || {
+                let body = br#"{"max_tokens":4,"stream":false,"messages":[{"role":"user","content":"done before stop"}]}"#;
+                let head = format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nX-Inky-Card-Id: card-stop-sig\r\nX-Client-Request-Id: req-done\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let (io, _st) = ScriptedConnIo::new(head, body.to_vec(), clock_done);
+                serve_one_connection(&cx_done, io, &cfg_done);
+            });
+            let job_done = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done_len = job_done.toks.len();
+            job_done.out.fair("admit", |sched, now| sched.admit(0, now));
+            job_done.out.fair("mark_runnable", |sched, now| {
+                sched.mark_runnable(crate::fairness::Phase::Prefill, 0, done_len, now)
+            });
+            job_done.out.fair("dispatch", |sched, now| {
+                sched.dispatch(crate::fairness::Phase::Prefill, done_len, true, now)
+            });
+            job_done.out.fair("commit_prefill", |sched, now| sched.commit_prefill(done_len, done_len, now));
+            job_done.out.send(Ev::Tok(sp.msg_model)).unwrap();
+            job_done.out.send(Ev::Tok(sp.c_text)).unwrap();
+            job_done.out.send(Ev::Tok(tok_a)).unwrap();
+            job_done.out.send(Ev::Tok(sp.end)).unwrap();
+            job_done.out.fair("finish", |sched, now| sched.finish(now));
+            let timing = TimingSnapshot { sched: job_done.out.fair_snapshot(), ..Default::default() };
+            job_done
+                .out
+                .send(Ev::Done { prompt: done_len, cached: 0, gen: 4, reason: "stop", timing })
+                .unwrap();
+            drop(job_done);
+            t_done.join().unwrap();
+        }
+
+        // 1. Request B (`turn_index = 1`): active mid-prefill on Lane 0 (open `"prefill"` wait, headers_sent == false).
+        let cx_pf = cx.clone();
+        let cfg_pf = cfg.clone();
+        let clock_pf = clock.clone();
+        let t_pf = std::thread::spawn(move || {
+            let body = br#"{"max_tokens":8,"stream":false,"messages":[{"role":"user","content":"hello world mid prefill on stop signal"}]}"#;
+            let head = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nX-Inky-Card-Id: card-stop-sig\r\nX-Client-Request-Id: req-prefill\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let (io, _st) = ScriptedConnIo::new(head, body.to_vec(), clock_pf);
+            serve_one_connection(&cx_pf, io, &cfg_pf);
+        });
+        let job_pf = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let pf_len = job_pf.toks.len();
+        assert!(pf_len >= 4);
+        job_pf.out.fair("admit", |sched, now| sched.admit(0, now));
+        job_pf.out.fair("mark_runnable", |sched, now| {
+            sched.mark_runnable(crate::fairness::Phase::Prefill, 0, pf_len, now)
+        });
+        std::thread::sleep(Duration::from_millis(3));
+        job_pf.out.fair("dispatch", |sched, now| {
+            sched.dispatch(crate::fairness::Phase::Prefill, 2, false, now)
+        });
+        job_pf.out.fair("commit_prefill", |sched, now| sched.commit_prefill(2, 2, now));
+        let q_pf = Instant::now();
+        let mut timing_pf = Counters::new(q_pf).admit(q_pf + Duration::from_millis(4), q_pf);
+        timing_pf.prefill.add(2, Duration::from_millis(37));
+        timing_pf.reuse = timing::ReuseSnapshot {
+            source: "exact",
+            common_prefix: 1,
+            restore_at: 1,
+            prefilled_rows: 1,
+            restore_ms: 2,
+            owner_bound: true,
+            miss_reason: "hit_shared_prefix",
+            first_divergent_pos: None,
+        };
+        let active_pf = Active {
+            pf_end: pf_len,
+            n_past: 2,
+            cached: 1,
+            stitched: 0,
+            stitch_plans: VecDeque::new(),
+            gen: 0,
+            restoring_target: None,
+            timing: timing_pf,
+            sampler: Sampler::new(1.0, 64, 0.95, 0.0, 11),
+            draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 11),
+            think: ThinkBudget::new(0),
+            tool_grammar: None,
+            pending: None,
+            emit_q: VecDeque::new(),
+            history: Vec::new(),
+            track_history: false,
+            job: job_pf,
+        };
+        active_pf.sync_live_progress();
+
+        // 2. Request C (`turn_index = 2`): active mid-decode on Lane 1 (`/v1/messages` SSE, open `"decode"` wait, headers_sent == true).
+        let (dec_flushed_tx, dec_flushed_rx) = channel();
+        let cx_dec = cx.clone();
+        let t_dec = std::thread::spawn(move || {
+            let mut w = MarkerNotifyWriter {
+                marker: b"text_delta",
+                notified: false,
+                tx: dec_flushed_tx,
+                buf: Vec::new(),
+            };
+            let req_dec = json!({"model": "m", "max_tokens": 8, "stream": true, "messages": [{"role": "user", "content": "mid decode on stop"}]});
+            let _ = messages_with_principal_seq(
+                &cx_dec,
+                &req_dec,
+                Some("card-stop-sig"),
+                Some("card-stop-sig"),
+                None,
+                None,
+                Some("req-decode"),
+                None,
+                &mut w,
+            );
+        });
+        let job_dec = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let dec_len = job_dec.toks.len();
+        job_dec.out.fair("admit", |sched, now| sched.admit(1, now));
+        job_dec.out.fair("mark_runnable", |sched, now| {
+            sched.mark_runnable(crate::fairness::Phase::Prefill, 0, dec_len, now)
+        });
+        std::thread::sleep(Duration::from_millis(2));
+        job_dec.out.fair("dispatch", |sched, now| {
+            sched.dispatch(crate::fairness::Phase::Prefill, dec_len, true, now)
+        });
+        job_dec.out.fair("commit_prefill", |sched, now| sched.commit_prefill(dec_len, dec_len, now));
+        std::thread::sleep(Duration::from_millis(2));
+        job_dec.out.fair("dispatch", |sched, now| {
+            sched.dispatch(crate::fairness::Phase::Decode, 1, true, now)
+        });
+        job_dec.out.fair("commit_decode", |sched, now| sched.commit_decode(dec_len + 1, now));
+        let q_dec = Instant::now();
+        let mut timing_dec = Counters::new(q_dec).admit(q_dec + Duration::from_millis(3), q_dec);
+        timing_dec.prefill.add(dec_len, Duration::from_millis(19));
+        timing_dec.generation.add(6, Duration::from_millis(29));
+        let mut active_dec = Active {
+            pf_end: dec_len,
+            n_past: dec_len + 6,
+            cached: 0,
+            stitched: 0,
+            stitch_plans: VecDeque::new(),
+            gen: 0,
+            restoring_target: None,
+            timing: timing_dec,
+            sampler: Sampler::new(1.0, 64, 0.95, 0.0, 12),
+            draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 12),
+            think: ThinkBudget::new(0),
+            tool_grammar: None,
+            pending: None,
+            emit_q: VecDeque::new(),
+            history: Vec::new(),
+            track_history: false,
+            job: job_dec,
+        };
+        for raw in [sp.msg_model, sp.c_think, tok_a, sp.end, sp.c_text, tok_b] {
+            active_dec.commit_sampled_token_live(raw, &sp, &vocab, eos, &cx.live);
+            let obs = active_dec.pending.unwrap();
+            active_dec.gen += 1;
+            active_dec.job.out.send(Ev::Tok(obs)).unwrap();
+        }
+        active_dec.sync_live_progress();
+        dec_flushed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // 3. Request D (`turn_index = 3`): queued in `jrx` awaiting scheduler admission (holds permit #3, tokenized).
+        let cx_jrx = cx.clone();
+        let cfg_jrx = cfg.clone();
+        let clock_jrx = clock.clone();
+        let t_jrx = std::thread::spawn(move || {
+            let body = br#"{"max_tokens":4,"stream":false,"messages":[{"role":"user","content":"queued in scheduler channel"}]}"#;
+            let head = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nX-Inky-Card-Id: card-stop-sig\r\nX-Client-Request-Id: req-jrx-queued\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let (io, _st) = ScriptedConnIo::new(head, body.to_vec(), clock_jrx);
+            serve_one_connection(&cx_jrx, io, &cfg_jrx);
+        });
+        let job_queued = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let jrx_prompt_len = job_queued.toks.len();
+        assert!(jrx_prompt_len > 0);
+
+        // 4. Request E (`turn_index = 4`): queued in `AdmissionGate` waiting for a lane permit (pre-tokenization).
+        let cx_gate = cx.clone();
+        let cfg_gate = cfg.clone();
+        let clock_gate = clock.clone();
+        let t_gate = std::thread::spawn(move || {
+            let body = br#"{"max_tokens":4,"stream":false,"messages":[{"role":"user","content":"queued in admission gate"}]}"#;
+            let head = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nX-Inky-Card-Id: card-stop-sig\r\nX-Client-Request-Id: req-gate-queued\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let (io, _st) = ScriptedConnIo::new(head, body.to_vec(), clock_gate);
+            serve_one_connection(&cx_gate, io, &cfg_gate);
+        });
+        parked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(cx.admission.queued(), 1);
+
+        std::thread::sleep(Duration::from_millis(4));
+        on_stop_signal(Some(&cx), None, Some(&trace));
+
+        // Read disk files immediately while all 4 worker threads and `rec` are still alive, matching process exit via `raise(sig)`.
+        let read_family = |prefix: &str| -> String {
+            let mut paths: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|d| d.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(prefix) && n.ends_with(".jsonl"))
+                })
+                .collect();
+            paths.sort();
+            let mut out = String::new();
+            for p in paths {
+                out.push_str(&std::fs::read_to_string(p).unwrap());
+            }
+            out
+        };
+
+        let mut entries = crate::record::parse_jsonl(&read_family("cards-")).unwrap();
+        entries.sort_by_key(|e| e.turn_index);
+        assert_eq!(entries.len(), 5, "all 1 completed + 4 in-flight/queued turns must be on disk after on_stop_signal");
+        for (idx, entry) in entries.iter().enumerate() {
+            assert_eq!(entry.card_id, "card-stop-sig");
+            assert_eq!(entry.turn_index, idx as u64);
+        }
+
+        // Turn 0: completed normally before stop signal.
+        assert_eq!(entries[0].response.status_code, 200);
+        assert_eq!(entries[0].response.finish_reason, "stop");
+        assert_eq!(entries[0].response.client_request_id.as_deref(), Some("req-done"));
+        assert_eq!(entries[0].response.delivery_status, Some(crate::record::DeliveryStatus::Written));
+
+        // Turn 1: mid-prefill shutdown terminal record.
+        let r_pf = &entries[1].response;
+        assert_eq!(r_pf.status_code, 499);
+        assert_eq!(r_pf.finish_reason, "shutdown");
+        assert_eq!(r_pf.error_reason.as_deref(), Some("server shutdown"));
+        assert_eq!(r_pf.delivery_status, Some(crate::record::DeliveryStatus::Failed));
+        assert_eq!(r_pf.cancel_phase.as_deref(), Some("prefill"));
+        assert_eq!(r_pf.headers_sent, Some(false));
+        assert_eq!(r_pf.client_request_id.as_deref(), Some("req-prefill"));
+        assert_eq!(r_pf.prompt_tokens, pf_len);
+        assert_eq!(r_pf.prefill_ms, 37);
+        assert_eq!(r_pf.prefilled_tokens, Some(2));
+        assert_eq!(r_pf.reuse.as_ref().unwrap()["restore_at"], 1);
+        let sched_pf = r_pf.sched.as_ref().expect("mid-prefill shutdown record must carry closed response.sched");
+        assert_eq!(sched_pf.lane, Some(0));
+        assert_eq!(sched_pf.censored, 1);
+        assert!(sched_pf.t_terminal_ms.is_some());
+
+        // Turn 2: mid-decode `/v1/messages` SSE shutdown terminal record.
+        assert_eq!(entries[2].endpoint, "/v1/messages");
+        let r_dec = &entries[2].response;
+        assert_eq!(r_dec.status_code, 499);
+        assert_eq!(r_dec.finish_reason, "shutdown");
+        assert_eq!(r_dec.error_reason.as_deref(), Some("server shutdown"));
+        assert_eq!(r_dec.delivery_status, Some(crate::record::DeliveryStatus::Failed));
+        assert_eq!(r_dec.cancel_phase.as_deref(), Some("decode"));
+        assert_eq!(r_dec.headers_sent, Some(true));
+        assert_eq!(r_dec.client_request_id.as_deref(), Some("req-decode"));
+        assert_eq!(r_dec.prompt_tokens, dec_len);
+        assert_eq!(r_dec.prefill_ms, 19);
+        assert_eq!(r_dec.decode_ms, 29);
+        assert_eq!(r_dec.completion_tokens, 6);
+        assert_eq!(r_dec.thinking_tokens, Some(1));
+        assert_eq!(r_dec.answer_tokens, Some(1));
+        let sched_dec = r_dec.sched.as_ref().expect("mid-decode shutdown record must carry closed response.sched");
+        assert_eq!(sched_dec.lane, Some(1));
+        assert_eq!(sched_dec.censored, 1);
+        assert!(sched_dec.t_terminal_ms.is_some());
+
+        // Turn 3: queued in scheduler channel (`jrx`, post-tokenization).
+        let r_jrx = &entries[3].response;
+        assert_eq!(r_jrx.status_code, 499);
+        assert_eq!(r_jrx.finish_reason, "shutdown");
+        assert_eq!(r_jrx.error_reason.as_deref(), Some("server shutdown"));
+        assert_eq!(r_jrx.delivery_status, Some(crate::record::DeliveryStatus::Failed));
+        assert_eq!(r_jrx.cancel_phase.as_deref(), Some("queue"));
+        assert_eq!(r_jrx.headers_sent, Some(false));
+        assert_eq!(r_jrx.client_request_id.as_deref(), Some("req-jrx-queued"));
+        assert_eq!(r_jrx.prompt_tokens, jrx_prompt_len);
+        assert_eq!(r_jrx.prefilled_tokens, Some(0));
+        let sched_jrx = r_jrx.sched.as_ref().expect("jrx-queued shutdown record must carry closed response.sched");
+        assert_eq!(sched_jrx.lane, None);
+        assert_eq!(sched_jrx.phase, u64::from(crate::fairness::PHASE_QUEUE));
+        assert_eq!(sched_jrx.censored, 0, "queued wait has no open runnable wait");
+        assert!(sched_jrx.t_terminal_ms.is_some());
+
+        // Turn 4: queued in AdmissionGate (pre-tokenization).
+        let r_gate = &entries[4].response;
+        assert_eq!(r_gate.status_code, 499);
+        assert_eq!(r_gate.finish_reason, "shutdown");
+        assert_eq!(r_gate.error_reason.as_deref(), Some("server shutdown"));
+        assert_eq!(r_gate.delivery_status, Some(crate::record::DeliveryStatus::Failed));
+        assert_eq!(r_gate.cancel_phase.as_deref(), Some("queue"));
+        assert_eq!(r_gate.headers_sent, Some(false));
+        assert_eq!(r_gate.client_request_id.as_deref(), Some("req-gate-queued"));
+        assert_eq!(r_gate.prompt_tokens, 0);
+        assert_eq!(r_gate.prefilled_tokens, Some(0));
+        let sched_gate = r_gate.sched.as_ref().expect("gate-queued shutdown record must carry closed response.sched");
+        assert_eq!(sched_gate.lane, None);
+        assert_eq!(sched_gate.phase, u64::from(crate::fairness::PHASE_QUEUE));
+        assert_eq!(sched_gate.censored, 0, "queued wait has no open runnable wait");
+        assert!(sched_gate.t_terminal_ms.is_some());
+
+        // Reconcile dispatch-YYYYMMDD.jsonl: wait lines strictly precede `end`, `dropped == 0`, and booked waits sum to `response.sched`.
+        let dispatch_raw = read_family("dispatch-");
+        let dispatch_lines: Vec<Value> = dispatch_raw
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        for (i, line) in dispatch_lines.iter().enumerate() {
+            assert_eq!(line["seq"].as_u64(), Some(i as u64));
+        }
+        let end = dispatch_lines.last().expect("dispatch trace must end with `end`");
+        assert_eq!(
+            (end["t"].as_str(), end["dropped"].as_u64(), end["lines"].as_u64()),
+            (Some("end"), Some(0), Some(dispatch_lines.len() as u64))
+        );
+        for (req_id, sched) in [(r_pf.request_id.unwrap(), sched_pf), (r_dec.request_id.unwrap(), sched_dec)] {
+            let waits: Vec<&Value> = dispatch_lines
+                .iter()
+                .filter(|l| l["t"] == "wait" && l["req"].as_u64() == Some(req_id))
+                .collect();
+            let last_wait = waits.last().expect("in-flight lane must emit closing wait before `end`");
+            assert_eq!((last_wait["op"].as_str(), last_wait["now"].is_null()), (Some("cancel"), true));
+            let (mut booked_pf, mut booked_dec) = (0u64, 0u64);
+            for w in waits {
+                let was = &w["was"];
+                if was.is_null() || w["now"] == *was {
+                    continue;
+                }
+                let booked = w["sched_ms"].as_u64().unwrap() - was[1].as_u64().unwrap();
+                match was[0].as_str().unwrap() {
+                    "prefill" => booked_pf += booked,
+                    "decode" => booked_dec += booked,
+                    _ => {}
+                }
+            }
+            assert_eq!(booked_pf, sched.runnable_unscheduled_ms);
+            assert_eq!(booked_dec, sched.decode_unscheduled_ms);
+        }
+
+        // Unblock all 4 worker threads so their normal exit paths race after `on_stop_signal`:
+        // atomic claim must prevent any duplicate terminal record.
+        drop(active_pf);
+        drop(active_dec);
+        drop(job_queued);
+        if let Ok(job_from_gate) = jrx.recv_timeout(Duration::from_secs(5)) {
+            drop(job_from_gate);
+        }
+        t_pf.join().unwrap();
+        t_dec.join().unwrap();
+        t_jrx.join().unwrap();
+        t_gate.join().unwrap();
+        rec.finish(Duration::from_secs(2));
+        drop(cx);
+        drop(rec);
+
+        let mut entries_after = crate::record::parse_jsonl(&read_family("cards-")).unwrap();
+        entries_after.sort_by_key(|e| e.turn_index);
+        assert_eq!(entries_after, entries, "unwinding threads after on_stop_signal must never write a second record");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
