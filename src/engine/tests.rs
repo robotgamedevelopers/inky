@@ -674,7 +674,7 @@ fn shader_arg_structs_match_metal_abi_sizes() {
     assert_eq!(std::mem::size_of::<AttnBArgs>(), 16 * 4);
     assert_eq!(std::mem::size_of::<KvCopyArgs>(), 12 * 4);
     assert_eq!(std::mem::size_of::<ArgmaxArgs>(), 8 * 4);
-    assert_eq!(std::mem::size_of::<SampArgs>(), 8 * 4);
+    assert_eq!(std::mem::size_of::<SampArgs>(), 9 * 4);
     assert_eq!(std::mem::size_of::<LoopCdArgs>(), 8 * 4);
     assert_eq!(std::mem::size_of::<BenchArgs>(), 8 * 4);
     assert_eq!(std::mem::size_of::<TouchArgs>(), 4 * 4);

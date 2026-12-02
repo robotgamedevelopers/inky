@@ -1537,8 +1537,9 @@ kernel void k_argmax2(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[
 
 // GPU Gumbel-max sampling (chadlyb/erisinky): argmax(softcap(l) / T + G), G = -log(-log(u)),
 // draws from softmax(softcap(l) / T) when top_k == 0 && top_p >= 1.0.
-// ban_tok != 0xFFFFFFFFu masks that token to -INFINITY (used by hard thinking_budget close).
-struct SampArgs { uint logits_off, n, seed_lo, seed_hi, pos, ban_tok; float temp, softcap; };
+// ban_tok != 0xFFFFFFFFu masks that token to -INFINITY (used by hard thinking_budget close); never_tok likewise
+// (<|endoftext|>, Engine::set_never_token).
+struct SampArgs { uint logits_off, n, seed_lo, seed_hi, pos, ban_tok, never_tok; float temp, softcap; };
 inline uint mix32(uint h) { h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16; return h; }
 kernel void k_gumbel(device float * A [[buffer(2)]], constant SampArgs & a [[buffer(5)]],
                      uint i [[thread_position_in_grid]]) {
@@ -1546,7 +1547,7 @@ kernel void k_gumbel(device float * A [[buffer(2)]], constant SampArgs & a [[buf
     float x = A[a.logits_off + i];
     // Check the raw value before either masking or softcapping can hide the fault.
     if ((as_type<uint>(x) & 0x7f800000u) == 0x7f800000u) { A[a.logits_off + i] = INFINITY; return; }
-    if (i == a.ban_tok) { A[a.logits_off + i] = -INFINITY; return; }
+    if (i == a.ban_tok || i == a.never_tok) { A[a.logits_off + i] = -INFINITY; return; }
     // Match the CPU sampler's raw argmax, including its tie rule, at near-zero temperatures.
     if (a.temp < 1e-5f) return;
     if (a.softcap > 0.0f) x = a.softcap * precise::tanh(x / a.softcap);
@@ -2643,8 +2644,11 @@ struct DSparkSpanDesc {
     uint  base_pos;
     uint  ban_tok;
     float temp;
-    uint  pad1, pad2;
+    uint  never_tok; // <|endoftext|> (Engine::set_never_token), masked like ban_tok
+    uint  pad2;
 };
+
+inline bool dspark_banned(const DSparkSpanDesc desc, uint v) { return v == desc.ban_tok || v == desc.never_tok; }
 
 struct DSparkRejectArgs {
     uint  n_vocab;
@@ -2735,7 +2739,7 @@ kernel void k_dspark_reject(
             for (uint v = tid; v < n; v += 1024u) {
                 const float raw = ZT[v];
                 if (isnan(raw) || isinf(raw)) { bad = 1u; continue; }
-                if (v == desc.ban_tok) continue;
+                if (dspark_banned(desc, v)) continue;
                 if (raw > best || (raw == best && int(v) < best_i)) { best = raw; best_i = int(v); }
             }
             const uint sg_bad = simd_or(bad);
@@ -2798,7 +2802,7 @@ kernel void k_dspark_reject(
             const float rt = ZT[v], rq = ZQ[v];
             if (isnan(rt) || isinf(rt)) { bad |= 1u; continue; }
             if (isnan(rq) || isinf(rq)) { bad |= 2u; continue; }
-            if (v == desc.ban_tok) continue;
+            if (dspark_banned(desc, v)) continue;
             mt = max(mt, dspark_softcap(rt, a.target_softcap) * inv_temp);
             mq = max(mq, dspark_softcap(rq, a.draft_softcap) * inv_temp);
         }
@@ -2826,7 +2830,7 @@ kernel void k_dspark_reject(
         // Pass 2: exact softmax partition sums Z_t and Z_q.
         float sum_t = 0.0f, sum_q = 0.0f;
         for (uint v = tid; v < n; v += 1024u) {
-            if (v == desc.ban_tok) continue;
+            if (dspark_banned(desc, v)) continue;
             const float st = dspark_softcap(ZT[v], a.target_softcap) * inv_temp;
             const float sq = dspark_softcap(ZQ[v], a.draft_softcap) * inv_temp;
             sum_t += precise::exp(st - max_t);
@@ -2846,10 +2850,10 @@ kernel void k_dspark_reject(
                     sh_u[0] = 1u;
                     sh_u[1] = 0u;
                 } else {
-                    const float ptx = (dx == desc.ban_tok)
+                    const float ptx = dspark_banned(desc, dx)
                         ? 0.0f
                         : (precise::exp(dspark_softcap(ZT[dx], a.target_softcap) * inv_temp - max_t) / zt);
-                    const float pqx = (dx == desc.ban_tok)
+                    const float pqx = dspark_banned(desc, dx)
                         ? 0.0f
                         : (precise::exp(dspark_softcap(ZQ[dx], a.draft_softcap) * inv_temp - max_q) / zq);
                     const float u_acc = dspark_uniform(0xA5A55A5Au ^ d, desc.base_pos + d, desc.seed_lo, desc.seed_hi);
@@ -2876,7 +2880,7 @@ kernel void k_dspark_reject(
         float best = -INFINITY;
         int best_i = 0x7fffffff;
         for (uint v = tid; v < n; v += 1024u) {
-            if (v == desc.ban_tok) continue;
+            if (dspark_banned(desc, v)) continue;
             const float st = dspark_softcap(ZT[v], a.target_softcap) * inv_temp;
             const float sq = dspark_softcap(ZQ[v], a.draft_softcap) * inv_temp;
             const float diff = precise::exp(st - max_t) * inv_zt - precise::exp(sq - max_q) * inv_zq;
@@ -2892,7 +2896,7 @@ kernel void k_dspark_reject(
             float fbest = -INFINITY;
             int fbest_i = 0x7fffffff;
             for (uint v = tid; v < n; v += 1024u) {
-                if (v == desc.ban_tok) continue;
+                if (dspark_banned(desc, v)) continue;
                 const float st = dspark_softcap(ZT[v], a.target_softcap) * inv_temp;
                 const float uv = dspark_uniform(v ^ 0x9e3779b9u, desc.base_pos + d, desc.seed_lo, desc.seed_hi);
                 const float g = st - precise::log(-precise::log(uv));
@@ -2916,7 +2920,7 @@ kernel void k_dspark_reject(
     for (uint v = tid; v < n; v += 1024u) {
         const float rt = ZTK[v];
         if (isnan(rt) || isinf(rt)) { bad = 1u; continue; }
-        if (v == desc.ban_tok) continue;
+        if (dspark_banned(desc, v)) continue;
         const float st = dspark_softcap(rt, a.target_softcap) * inv_temp;
         const float uv = dspark_uniform(v ^ 0x9e3779b9u, desc.base_pos + desc.k, desc.seed_lo, desc.seed_hi);
         const float g = st - precise::log(-precise::log(uv));

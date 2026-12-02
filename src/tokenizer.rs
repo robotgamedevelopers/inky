@@ -145,6 +145,12 @@ impl Tokenizer {
 
     pub fn is_special(&self, id: u32) -> bool { self.tok_type.get(id as usize) == Some(&3) }
 
+    /// `<|endoftext|>` by name, if the vocabulary has it (199999 in Inkling-2-Mini). Nothing may sample it.
+    pub fn endoftext(&self) -> Option<u32> {
+        const NAME: &str = "<|endoftext|>";
+        self.specials.iter().find(|s| s.0 == NAME).map(|s| s.1).or_else(|| self.tok_to_id.get(NAME).copied())
+    }
+
     /// Raw bytes of one token (special tokens rendered literally; out-of-range IDs return empty).
     pub fn decode_bytes(&self, id: u32) -> Vec<u8> {
         let Some(t) = self.id_to_tok.get(id as usize) else { return Vec::new(); };
@@ -584,6 +590,21 @@ mod tests {
         check_err(|g| { g.kv.remove("tokenizer.ggml.eos_token_id"); });
         check_err(|g| { g.kv.insert("tokenizer.ggml.eos_token_id".into(), Value::I(-1)); });
         check_err(|g| { g.kv.insert("tokenizer.ggml.eos_token_id".into(), Value::U(999_999)); });
+    }
+
+    #[test]
+    fn endoftext_is_resolved_by_name() {
+        let seed = crate::gguf::test_builder::valid_gguf_with_tokenizer();
+        let mut g = Gguf::open_bytes(&seed).unwrap();
+        assert_eq!(Tokenizer::try_load(&g).unwrap().endoftext(), None);
+        let Some(Value::AS(toks)) = g.kv.get_mut("tokenizer.ggml.tokens") else { panic!("tokens") };
+        toks.push("<|endoftext|>".into());
+        let id = toks.len() as u32 - 1;
+        let Some(Value::AI(types)) = g.kv.get_mut("tokenizer.ggml.token_type") else { panic!("token_type") };
+        types.push(3);
+        let tk = Tokenizer::try_load(&g).unwrap();
+        assert_eq!(tk.endoftext(), Some(id));
+        assert_eq!(tk.decode_bytes(id), b"<|endoftext|>", "the literal text it would stream if drawn");
     }
 
     #[test]

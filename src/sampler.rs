@@ -22,6 +22,12 @@ pub struct Sampler {
     pub top_p: f32,
     pub softcap: f32,
     pub draft_softcap: f32,
+    /// A token no draw may return, whatever its logit (`<|endoftext|>`), on top of each call's `ban`.
+    never: Option<u32>,
+    /// Draws where masking `never` changed the outcome's support: greedy rows where it was the argmax, sampled
+    /// rows where it would have been in the top-k candidate set. Rows the GPU samples whole are not counted.
+    pub never_masked_greedy: u64,
+    pub never_masked_sampled: u64,
     state: u64,
     cand: Vec<(f32, u32)>,
 }
@@ -35,6 +41,9 @@ impl Sampler {
             top_p,
             softcap,
             draft_softcap: softcap,
+            never: None,
+            never_masked_greedy: 0,
+            never_masked_sampled: 0,
             state: seed ^ 0x9E37_79B9_7F4A_7C15,
             cand: Vec::with_capacity(256),
         }
@@ -44,6 +53,12 @@ impl Sampler {
     /// (`0.0` when draft logits are un-capped suffix log-weights rather than neural pre-tanh logits).
     pub fn with_draft_softcap(mut self, draft_softcap: f32) -> Self {
         self.draft_softcap = draft_softcap;
+        self
+    }
+
+    /// Never draw `tok` (`<|endoftext|>`), in every path: full row, top-k list, grammar filter and verify.
+    pub fn with_never(mut self, tok: Option<u32>) -> Self {
+        self.never = tok;
         self
     }
 
@@ -171,9 +186,15 @@ impl Sampler {
         }
         let has_unseen = n_logits > top.len();
         self.cand.clear();
+        let never = self.never;
+        let mut never_val = None;
         let mut best: Option<(f32, u32)> = None;
         for &(val, tok) in top {
             if Some(tok) == ban || !allow(tok) {
+                continue;
+            }
+            if Some(tok) == never {
+                never_val = Some(val);
                 continue;
             }
             match &mut best {
@@ -191,6 +212,7 @@ impl Sampler {
         let Some(raw_cut) = self.raw_cut(best_val, softcap)? else {
             self.cand.clear();
             if unseen_max_tie { return Ok(None); }
+            self.note_never(never.zip(never_val), (best_val, best_tok), None);
             self.cand.push((1.0, best_tok));
             return Ok(Some(best_tok));
         };
@@ -239,6 +261,7 @@ impl Sampler {
                         let sum_upper = (w_known + w_tail) * (1.0 + 128.0 * f64::from(f32::EPSILON));
                         if w0 == 1.0 && sum_upper.is_finite() && (1.0f64 / sum_upper) > f64::from(self.top_p) {
                             let tok0 = self.cand[0].1;
+                            self.note_never(never.zip(never_val), (best_val, best_tok), Some(raw_cut));
                             if self.temp >= 1e-5 {
                                 let _ = self.next_f32();
                             }
@@ -252,6 +275,7 @@ impl Sampler {
                 }
             }
         }
+        self.note_never(never.zip(never_val), (best_val, best_tok), Some(raw_cut));
         let total = self.finish_row(best_val, best_tok, softcap)?;
         Ok(Some(self.draw_cand(total)))
     }
@@ -284,11 +308,17 @@ impl Sampler {
     ) -> Result<f32, &'static str> {
         if logits.is_empty() { return Err("model returned no logits"); }
         if !self.temp.is_finite() { return Err("invalid sampling temperature"); }
+        let never = self.never;
+        let mut never_val = None;
         let mut best: Option<(f32, u32)> = None;
         for (i, &x) in logits.iter().enumerate() {
             if !x.is_finite() { return Err("model returned non-finite logits"); }
             let tok = i as u32;
             if Some(tok) == ban { continue; }
+            if Some(tok) == never {
+                never_val = allow(tok).then_some(x);
+                continue;
+            }
             if best.is_none_or(|(b, _)| x > b) && allow(tok) {
                 best = Some((x, tok));
             }
@@ -296,16 +326,36 @@ impl Sampler {
         let Some((best_val, best_tok)) = best else { return Err("no sampling candidates") };
         self.cand.clear();
         let Some(raw_cut) = self.raw_cut(best_val, softcap)? else {
+            self.note_never(never.zip(never_val), (best_val, best_tok), None);
             self.cand.push((1.0, best_tok));
             return Ok(1.0);
         };
         for (i, &x) in logits.iter().enumerate() {
             let tok = i as u32;
-            if Some(tok) != ban && x >= raw_cut && (tok == best_tok || allow(tok)) {
+            if Some(tok) != ban && Some(tok) != never && x >= raw_cut && (tok == best_tok || allow(tok)) {
                 self.cand.push((x, tok));
             }
         }
+        self.note_never(never.zip(never_val), (best_val, best_tok), Some(raw_cut));
         self.finish_row(best_val, best_tok, softcap)
+    }
+
+    /// Count a draw that masking `never` changed: `never = (token, raw logit)`, allowed by any grammar. Greedy
+    /// (`raw_cut` `None`): it would have been the first-index argmax over `best`. Sampled: it passes `raw_cut`
+    /// and fewer than `top_k` of the raw candidates in `cand` rank ahead of it.
+    fn note_never(&mut self, never: Option<(u32, f32)>, best: (f32, u32), raw_cut: Option<f32>) {
+        let Some((tok, v)) = never else { return };
+        match raw_cut {
+            None if v > best.0 || (v == best.0 && tok < best.1) => self.never_masked_greedy += 1,
+            None => {}
+            Some(cut) if v >= cut => {
+                let ahead = self.cand.iter().filter(|c| cmp_cand(c, &(v, tok)).is_lt()).count();
+                if self.top_k == 0 || ahead < self.top_k {
+                    self.never_masked_sampled += 1;
+                }
+            }
+            Some(_) => {}
+        }
     }
 
     /// The raw-logit cutoff below the row maximum `best_val`, or `None` for a greedy (near-zero) temperature.
@@ -448,7 +498,10 @@ impl Sampler {
                 by_token.insert(token, Mass { token, p: weight / target_total, q: 0.0 });
             }
         }
+        // The draft row is not a draw: its masked `never` does not count.
+        let counted = (self.never_masked_greedy, self.never_masked_sampled);
         let draft_total = self.prepare_row(draft, None, self.draft_softcap).expect("invalid draft sampling row");
+        (self.never_masked_greedy, self.never_masked_sampled) = counted;
         for &(weight, token) in &self.cand {
             if weight > 0.0 {
                 by_token.entry(token).or_insert(Mass { token, p: 0.0, q: 0.0 }).q = weight / draft_total;
@@ -462,7 +515,7 @@ impl Sampler {
 pub const DRAFT_SEED_MIX: u64 = 0x85ebca6b;
 
 /// Entries in a GPU top-k candidate row (`TK_C` in `k_topk_cand1`/`k_topk_cand2`): `top_k <= 64` plus one
-/// for a banned token.
+/// for a banned token (when both `ban` and `never` are in the list, the sampler falls back to the full row).
 pub const TOPK_CAND: usize = 65;
 
 /// What `k_topk_cand2` must write for `row`: the finite logits in `cmp_cand` order, first `TOPK_CAND` of
@@ -1367,5 +1420,125 @@ mod tests {
             let out_acc = s.verify_round_with_ban(&[1], &[&target_bonus_ban, &target], &[&draft_accept], Some(2));
             assert!(out_acc.iter().all(|&tok| tok != 2), "banned token must never be emitted in bonus draw: {out_acc:?}");
         }
+    }
+
+    /// A row where the never token (7) has the highest logit, then 3, 4, 5, and a deep tail.
+    fn never_row() -> Vec<f32> {
+        let mut row = vec![-50.0f32; 300];
+        row[7] = 30.0;
+        row[3] = 12.0;
+        row[4] = 11.5;
+        row[5] = 11.0;
+        row
+    }
+    const NEVER: u32 = 7;
+
+    #[test]
+    fn never_token_is_not_drawn_on_the_full_row_greedy_or_sampled() {
+        let row = never_row();
+        for (temp, top_k, top_p) in [(0.0, 64, 0.95), (0.0, 0, 1.0), (1.0, 64, 0.95), (1.0, 0, 1.0), (2.0, 3, 1.0)] {
+            let mut s = Sampler::new(temp, top_k, top_p, SOFTCAP, 99).with_never(Some(NEVER));
+            for _ in 0..200 {
+                let tok = s.sample_next_with_ban_and_softcap(&row, None, SOFTCAP).unwrap();
+                assert_ne!(tok, NEVER, "temp {temp} top_k {top_k} top_p {top_p}");
+                // With a thinking-budget ban on 3 as well, both stay out.
+                let tok = s.sample_next_with_ban_and_softcap(&row, Some(3), SOFTCAP).unwrap();
+                assert!(tok != NEVER && tok != 3, "temp {temp} with ban: {tok}");
+            }
+            if temp == 0.0 {
+                assert_eq!(s.sample_next(&row), Ok(3), "greedy takes the next best");
+            }
+        }
+        // Control: the same row without the mask draws it.
+        assert_eq!(Sampler::new(0.0, 64, 0.95, SOFTCAP, 1).sample_next(&row), Ok(NEVER));
+        // The only candidate masked fails as a ban does, never returning it.
+        assert!(Sampler::new(0.0, 64, 0.95, SOFTCAP, 1).with_never(Some(0)).sample_next(&[1.0]).is_err());
+    }
+
+    #[test]
+    fn never_token_is_not_drawn_on_the_grammar_filtered_row() {
+        let row = never_row();
+        for temp in [0.0, 1.0] {
+            let mut s = Sampler::new(temp, 64, 0.95, SOFTCAP, 5).with_never(Some(NEVER));
+            for _ in 0..100 {
+                // A grammar that allows the never token and 5 only.
+                let tok = s.sample_next_filtered(&row, None, SOFTCAP, |t| t == NEVER || t == 5).unwrap();
+                assert_eq!(tok, 5, "temp {temp}");
+            }
+        }
+    }
+
+    #[test]
+    fn never_token_is_not_drawn_from_the_gpu_topk_list() {
+        let row = never_row();
+        let (bad, top) = topk_reference(&row);
+        for (temp, top_k) in [(0.0, 64), (1.0, 64), (1.0, 2), (0.5, 8)] {
+            let mut s = Sampler::new(temp, top_k, 0.95, SOFTCAP, 17).with_never(Some(NEVER));
+            for _ in 0..100 {
+                let tok = s.sample_next_from_topk(&top, row.len(), bad, None, SOFTCAP).unwrap();
+                assert!(tok.is_some_and(|t| t != NEVER), "temp {temp} top_k {top_k}: {tok:?}");
+                let tok = s.sample_next_from_topk(&top, row.len(), bad, Some(3), SOFTCAP).unwrap();
+                assert!(tok.is_none_or(|t| t != NEVER && t != 3), "temp {temp} top_k {top_k} with ban: {tok:?}");
+                let tok = s
+                    .sample_next_filtered_from_topk(&top, row.len(), bad, None, SOFTCAP, |t| t == NEVER || t == 4)
+                    .unwrap();
+                assert!(tok.is_none_or(|t| t == 4), "filtered, temp {temp} top_k {top_k}: {tok:?}");
+            }
+        }
+        let mut control = Sampler::new(0.0, 64, 0.95, SOFTCAP, 1);
+        assert_eq!(control.sample_next_from_topk(&top, row.len(), bad, None, SOFTCAP), Ok(Some(NEVER)));
+    }
+
+    #[test]
+    fn never_token_is_not_accepted_or_emitted_by_cpu_verify() {
+        let target = never_row();
+        let draft = never_row();
+        for seed in 0..50 {
+            let mut s = Sampler::new(1.0, 64, 0.95, SOFTCAP, seed).with_never(Some(NEVER));
+            // Drafted: rejected and replaced. Not drafted: the bonus draw skips it.
+            let out = s.verify_round_with_ban(&[NEVER], &[&target, &target], &[&draft], None);
+            assert!(!out.contains(&NEVER), "drafted, seed {seed}: {out:?}");
+            let out = s.verify_round_with_ban(&[3], &[&target, &target], &[&draft], None);
+            assert!(!out.contains(&NEVER), "bonus, seed {seed}: {out:?}");
+        }
+        let mut control = Sampler::new(1.0, 64, 0.95, SOFTCAP, 0);
+        assert_eq!(control.verify_round_with_ban(&[NEVER], &[&target, &target], &[&draft], None), [NEVER, NEVER]);
+    }
+
+    #[test]
+    fn never_mask_counts_only_draws_it_changed() {
+        let row = never_row();
+        // Greedy: it was the argmax.
+        let mut g = Sampler::new(0.0, 64, 0.95, SOFTCAP, 1).with_never(Some(NEVER));
+        g.sample_next(&row).unwrap();
+        assert_eq!((g.never_masked_greedy, g.never_masked_sampled), (1, 0));
+        // Greedy, but another token beats it: no count.
+        let mut low = row.clone();
+        low[NEVER as usize] = -50.0;
+        g.sample_next(&low).unwrap();
+        assert_eq!((g.never_masked_greedy, g.never_masked_sampled), (1, 0));
+        // Sampled: in the top-k set (ranked 1st), on the full row and on the GPU top-k list.
+        let mut s = Sampler::new(1.0, 2, 1.0, SOFTCAP, 3).with_never(Some(NEVER));
+        s.sample_next(&row).unwrap();
+        let (bad, top) = topk_reference(&row);
+        s.sample_next_from_topk(&top, row.len(), bad, None, SOFTCAP).unwrap().unwrap();
+        assert_eq!((s.never_masked_greedy, s.never_masked_sampled), (0, 2));
+        // Sampled, ranked 4th with top_k 2: outside the set, no count.
+        let mut fourth = row.clone();
+        fourth[NEVER as usize] = 10.0;
+        s.sample_next(&fourth).unwrap();
+        assert_eq!(s.never_masked_sampled, 2);
+        // A grammar that refuses it: no count.
+        s.sample_next_filtered(&row, None, SOFTCAP, |t| t != NEVER).unwrap();
+        assert_eq!(s.never_masked_sampled, 2);
+        // Verify counts each target row it masks it from, never the draft row.
+        let mut v = Sampler::new(1.0, 64, 0.95, SOFTCAP, 4).with_never(Some(NEVER));
+        let out = v.verify_round_with_ban(&[3], &[&low, &row], &[&row], None);
+        assert_eq!(out.len(), 2, "3 is accepted ({out:?})");
+        assert_eq!(v.never_masked_sampled, 1, "the bonus row only");
+        // No never token: nothing counted.
+        let mut none = Sampler::new(0.0, 64, 0.95, SOFTCAP, 1);
+        none.sample_next(&row).unwrap();
+        assert_eq!(none.never_masked_greedy, 0);
     }
 }
