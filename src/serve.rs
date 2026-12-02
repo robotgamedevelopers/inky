@@ -133,6 +133,9 @@ pub struct ServeOpts {
     pub request_fairness: bool,
     /// most time one response may take, from its request being read to its last byte, queue wait included (`--response-timeout`, default 3600 s)
     pub response_timeout: Duration,
+    /// wall-clock wait in the admission queue before returning 429 (`INK_QUEUE_WAIT_SECS`, internal experiment
+    /// switch; default 300 s)
+    pub queue_wait: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -3906,6 +3909,7 @@ pub const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Largest `--response-timeout` in seconds; a deadline this far past any `Instant` is still representable.
 pub const MAX_RESPONSE_TIMEOUT_SECS: u64 = u32::MAX as u64;
 pub const MAX_CARD_LEASE_SECS: u64 = 3600;
+pub const MAX_QUEUE_WAIT_SECS: u64 = 86_400;
 const MAX_STREAM_WRITE_TIME: Duration = Duration::from_secs(15);
 
 trait ServeClock: Send + Sync {
@@ -5182,7 +5186,9 @@ fn generation_preprocess_limit(effective_lanes: usize) -> usize {
     effective_lanes.max(PREPROCESS_LIMIT)
 }
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_QUEUE_WAIT_SECS: u64 = 300;
+const QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(DEFAULT_QUEUE_WAIT_SECS);
+pub const DEFAULT_QUEUE_WAIT_TIMEOUT: Duration = QUEUE_WAIT_TIMEOUT;
 const QUEUE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
@@ -7775,7 +7781,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             o.record_max_bytes,
         ))
     });
-    let admission = AdmissionGate::new(effective_lanes, effective_queue, QUEUE_WAIT_TIMEOUT).with_faults(faults);
+    let admission = AdmissionGate::new(effective_lanes, effective_queue, o.queue_wait).with_faults(faults);
     let cache_ns_salt = match spill_store.as_ref() {
         Some(store) => match load_or_create_spill_namespace_salt(store.dir()) {
             Ok(salt) => Some(salt),
@@ -7989,6 +7995,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     }
     if o.request_fairness {
         eprintln!("[serve] per-request fairness on response.sched (INK_REQUEST_FAIRNESS)");
+    }
+    if o.queue_wait != QUEUE_WAIT_TIMEOUT {
+        eprintln!("[serve] queue wait timeout {} s (INK_QUEUE_WAIT_SECS)", o.queue_wait.as_secs());
     }
     scheduler(
         &eng,
@@ -11012,7 +11021,7 @@ mod tests {
 
     #[test]
     fn admission_queue_timeout_returns_429_with_retry_after_for_stream_and_nonstream() {
-        // Auto-advancing FakeServeClock exercises the full 60s QUEUE_WAIT_TIMEOUT with zero real sleeping.
+        // Auto-advancing FakeServeClock exercises the full 300s QUEUE_WAIT_TIMEOUT with zero real sleeping.
         let clock = FakeServeClock::auto_advancing();
         let (cx, jrx) = admission_test_ctx_with_clock(1, 1, QUEUE_WAIT_TIMEOUT, 4, clock.clone());
         let _held = cx.admission.try_acquire().unwrap();
@@ -11048,6 +11057,139 @@ mod tests {
         assert_eq!(cx.admission.queued(), 0, "timed-out waiters must leave queue clean");
         assert_eq!(cx.admission.inflight(), 1, "only the held lane remains inflight");
         assert!(jrx.try_recv().is_err(), "timed-out requests must never reach the scheduler");
+    }
+
+    #[test]
+    fn admission_queue_wait_61s_is_admitted_and_300s_times_out() {
+        enum QueueWaitEvent {
+            ReachedTarget,
+            Finished(Vec<u8>),
+        }
+
+        struct HoldUntilClock {
+            start: Instant,
+            elapsed: Mutex<Duration>,
+            target: Duration,
+            ev_tx: Mutex<Option<Sender<QueueWaitEvent>>>,
+        }
+
+        impl HoldUntilClock {
+            fn new(target: Duration, ev_tx: Sender<QueueWaitEvent>) -> Arc<Self> {
+                Arc::new(Self {
+                    start: Instant::now(),
+                    elapsed: Mutex::new(Duration::ZERO),
+                    target,
+                    ev_tx: Mutex::new(Some(ev_tx)),
+                })
+            }
+
+            fn elapsed(&self) -> Duration {
+                *self.elapsed.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+
+        impl ServeClock for HoldUntilClock {
+            fn now(&self) -> Instant {
+                self.start + self.elapsed()
+            }
+
+            fn wait_timeout<'a>(
+                &self,
+                cvar: &Condvar,
+                guard: std::sync::MutexGuard<'a, AdmissionInner>,
+                dur: Duration,
+            ) -> std::sync::MutexGuard<'a, AdmissionInner> {
+                let reached = {
+                    let mut elapsed = self.elapsed.lock().unwrap_or_else(|e| e.into_inner());
+                    if *elapsed < self.target {
+                        let step = (self.target - *elapsed).min(dur);
+                        *elapsed += step;
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if !reached {
+                    return guard;
+                }
+                if let Some(tx) = self.ev_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send(QueueWaitEvent::ReachedTarget);
+                }
+                cvar.wait(guard).unwrap_or_else(|e| e.into_inner())
+            }
+        }
+
+        let (ev_tx, ev_rx) = channel();
+        let clock = HoldUntilClock::new(Duration::from_secs(61), ev_tx.clone());
+        let (cx, jrx) = admission_test_ctx_with_clock(1, 1, QUEUE_WAIT_TIMEOUT, 4, clock.clone());
+        let cx = Arc::new(cx);
+        let mut held = Some(cx.admission.try_acquire().unwrap());
+
+        let cx_q = cx.clone();
+        let worker = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            chat(
+                &cx_q,
+                &json!({"max_tokens": 4, "stream": false, "messages": [{"role": "user", "content": "wait-61s"}]}),
+                &mut out,
+            )
+            .unwrap();
+            let _ = ev_tx.send(QueueWaitEvent::Finished(out));
+        });
+
+        let out = loop {
+            match ev_rx.recv().expect("worker must report progress or completion") {
+                QueueWaitEvent::ReachedTarget => {
+                    drop(held.take());
+                    let job = jrx.recv().expect("61s waiter must reach scheduler once lane frees");
+                    job.out.send(Ev::Tok(cx.sp.msg_model)).unwrap();
+                    job.out.send(Ev::Tok(cx.sp.c_text)).unwrap();
+                    for tok in cx.tk.encode("ok", false) {
+                        job.out.send(Ev::Tok(tok)).unwrap();
+                    }
+                    job.out.send(Ev::Tok(cx.sp.end)).unwrap();
+                    job.out
+                        .send(Ev::Done {
+                            prompt: job.toks.len(),
+                            cached: 0,
+                            gen: 4,
+                            reason: "stop",
+                            timing: Default::default(),
+                        })
+                        .unwrap();
+                    drop(job);
+                }
+                QueueWaitEvent::Finished(out) => break out,
+            }
+        };
+        worker.join().unwrap();
+        drop(held);
+
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "61s queue wait must be admitted, not 429: {resp}");
+        assert_eq!(clock.elapsed(), Duration::from_secs(61));
+        assert_eq!(cx.admission.queued(), 0);
+        assert_eq!(cx.admission.inflight(), 0);
+
+        // Exceeding the 300s default queue wait still returns 429 with QUEUE_TIMED_OUT.
+        let timeout_clock = FakeServeClock::auto_advancing();
+        let timeout_t0 = timeout_clock.now();
+        let (timeout_cx, timeout_jrx) =
+            admission_test_ctx_with_clock(1, 1, QUEUE_WAIT_TIMEOUT, 4, timeout_clock.clone());
+        let _held_timeout = timeout_cx.admission.try_acquire().unwrap();
+        let mut timeout_out = Vec::new();
+        chat(
+            &timeout_cx,
+            &json!({"max_tokens": 4, "stream": false, "messages": [{"role": "user", "content": "wait-301s"}]}),
+            &mut timeout_out,
+        )
+        .unwrap();
+        let timeout_resp = String::from_utf8(timeout_out).unwrap();
+        assert!(timeout_resp.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "got: {timeout_resp}");
+        let body: Value = serde_json::from_str(timeout_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["error"]["message"], QUEUE_TIMED_OUT);
+        assert_eq!(timeout_clock.now().duration_since(timeout_t0), Duration::from_secs(300));
+        assert!(timeout_jrx.try_recv().is_err());
     }
 
     #[test]
@@ -14396,6 +14538,7 @@ mod tests {
             file_reuse: false,
             request_fairness: false,
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
+            queue_wait: DEFAULT_QUEUE_WAIT_TIMEOUT,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
         assert_eq!(code, 1);
