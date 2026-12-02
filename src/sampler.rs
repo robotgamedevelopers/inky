@@ -1,5 +1,6 @@
 //! CPU sampler over the GPU logits: softcap -> top-k -> temperature -> top-p -> draw.
 
+#[cfg(test)]
 pub(crate) fn checked_argmax(logits: &[f32]) -> Result<u32, &'static str> {
     if logits.is_empty() {
         return Err("model returned no logits");
