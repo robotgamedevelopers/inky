@@ -349,6 +349,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "serve::tests::dispatch_trace_fixture_print",
         ),
         (
+            "src/serve.rs",
+            "bench_tool_header_mask_wide_catalog",
+            ".github/workflows/nightly.yml",
+            "serve::tests::bench_tool_header_mask_wide_catalog",
+        ),
+        (
             "src/serve/dispatch_trace.rs",
             "bench_step_line_cost",
             ".github/workflows/nightly.yml",
