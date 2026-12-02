@@ -653,6 +653,7 @@ mod tests {
             delivery_status: None,
             reuse: None,
             sched: Some(snap.clone()),
+            ..ResponseMetrics::default()
         };
         let body = metrics.to_json();
         numbers_only(&body["sched"]);

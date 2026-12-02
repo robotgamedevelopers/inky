@@ -68,6 +68,7 @@ pub(super) struct StepCounters {
 pub(super) struct LiveCounters {
     pub(super) admit_pool_deferrals: AtomicU64,
     pub(super) step_pool_deferrals: AtomicU64,
+    pub(super) think_budget_hits: AtomicU64,
     /// A snapshot writer or `/metrics` is configured: the scheduler publishes the counters below.
     enabled: AtomicBool,
     pub(super) lanes_restoring: AtomicUsize,

@@ -181,7 +181,7 @@ if not rec_dir.exists():
     sys.exit(0)
 files = sorted(
     p for p in rec_dir.iterdir()
-    if p.is_file() and p.name.startswith("cards-") and (p.name.endswith(".jsonl") or p.name.endswith(".jsonl.1"))
+    if p.is_file() and p.name.startswith("cards-") and (p.name.endswith(".jsonl") or (".jsonl." in p.name and p.name.rsplit(".jsonl.", 1)[1].isdigit() and not p.name.rsplit(".jsonl.", 1)[1].startswith("0")))
 )
 required = {"schema_version", "recorded_at_ms", "card_id", "turn_index", "request", "response"}
 checked_lines = 0
@@ -234,7 +234,6 @@ start_serve "$rec1" 4096 "$log1"
     -disconnect-pct 25 \
     -server-pid "$serve_pid" \
     -record-dir "$rec1" \
-    -record-max-total-bytes 16384 \
     -max-rss-drift-pct 15 | tee "$work/soak1.out"
 grep -q '^drift_ok=1$' "$work/soak1.out" || { print -r -- "FAIL: longitudinal drift check failed"; exit 1 }
 epochs_steady=$(awk -F= '/^epochs_steady=/{print $2}' "$work/soak1.out")

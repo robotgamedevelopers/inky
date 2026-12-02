@@ -18,8 +18,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
+fn is_positive_segment_num(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('0')
+        && seg.bytes().all(|b| b.is_ascii_digit())
+        && seg.parse::<u64>().is_ok()
+}
+
 /// Which dated JSONL family a recorder writes: request records or metrics snapshots. Each family
-/// rotates, prunes and repairs only its own files.
+/// rotates into numbered segments (`.jsonl.1`, `.2`, ...) and repairs only its own files, without pruning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordFamily {
     Cards,
@@ -35,7 +42,14 @@ impl RecordFamily {
     }
 
     fn owns(self, name: &str) -> bool {
-        name.starts_with(self.prefix()) && (name.ends_with(".jsonl") || name.ends_with(".jsonl.1"))
+        let Some(rest) = name.strip_prefix(self.prefix()) else { return false };
+        if rest.ends_with(".jsonl") {
+            return rest.len() > ".jsonl".len();
+        }
+        if let Some((stem, seg)) = rest.split_once(".jsonl.") {
+            return !stem.is_empty() && is_positive_segment_num(seg);
+        }
+        false
     }
 
     /// Whether `line` (without its newline) is a whole row of this family.
@@ -59,7 +73,7 @@ pub enum DeliveryStatus {
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResponseMetrics {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
@@ -76,6 +90,22 @@ pub struct ResponseMetrics {
     pub reuse: Option<Value>,
     /// Per-request scheduler fairness (`response.sched`). Absent on records written before this field.
     pub sched: Option<crate::fairness::SchedSnapshot>,
+    /// Monotonic server request ordinal echoed in `X-Inky-Request-Id` and `"inky_request_id"`.
+    pub request_id: Option<u64>,
+    /// Error message when a request was rejected or timed out.
+    pub error_reason: Option<String>,
+    /// Thinking-channel body tokens emitted during generation.
+    pub thinking_tokens: Option<usize>,
+    /// Answer/tool body tokens emitted during generation.
+    pub answer_tokens: Option<usize>,
+    /// Whether `ThinkBudget` capped thinking on this turn.
+    pub think_budget_hit: Option<bool>,
+    /// Thinking token count at which `ThinkBudget` fired, when `think_budget_hit == Some(true)`.
+    pub think_budget_at: Option<usize>,
+    /// Active scheduler phase (`"queue"`, `"restore"`, `"prefill"`, `"decode"`) when a `499` turn stopped.
+    pub cancel_phase: Option<String>,
+    /// Prompt token positions ready (`n_past`) when the turn finished or was cancelled.
+    pub prefilled_tokens: Option<usize>,
 }
 
 impl ResponseMetrics {
@@ -106,11 +136,44 @@ impl ResponseMetrics {
         if let Some(sched) = &self.sched {
             response["sched"] = sched.to_json();
         }
+        if let Some(request_id) = self.request_id {
+            response["request_id"] = json!(request_id);
+        }
+        if let Some(error_reason) = &self.error_reason {
+            response["error_reason"] = json!(error_reason);
+        }
+        if let Some(thinking_tokens) = self.thinking_tokens {
+            response["thinking_tokens"] = json!(thinking_tokens);
+        }
+        if let Some(answer_tokens) = self.answer_tokens {
+            response["answer_tokens"] = json!(answer_tokens);
+        }
+        if let Some(think_budget_hit) = self.think_budget_hit {
+            response["think_budget_hit"] = json!(think_budget_hit);
+        }
+        if let Some(think_budget_at) = self.think_budget_at {
+            response["think_budget_at"] = json!(think_budget_at);
+        }
+        if let Some(cancel_phase) = &self.cancel_phase {
+            response["cancel_phase"] = json!(cancel_phase);
+        }
+        if let Some(prefilled_tokens) = self.prefilled_tokens {
+            response["prefilled_tokens"] = json!(prefilled_tokens);
+        }
         response
     }
 
     pub fn from_json(v: &Value) -> Result<Self, String> {
         let obj = v.as_object().ok_or("response must be a JSON object")?;
+        let parse_opt_usize = |key: &str| -> Result<Option<usize>, String> {
+            obj.get(key)
+                .map(|x| {
+                    x.as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| format!("invalid response.{key}"))
+                })
+                .transpose()
+        };
         let prompt_tokens = obj
             .get("prompt_tokens")
             .and_then(|x| x.as_u64())
@@ -151,11 +214,39 @@ impl ResponseMetrics {
             Some(v) if v == "failed" => Some(DeliveryStatus::Failed),
             Some(_) => return Err("invalid response.delivery_status".into()),
         };
+        let request_id = obj
+            .get("request_id")
+            .map(|x| x.as_u64().ok_or("invalid response.request_id"))
+            .transpose()?;
+        let error_reason = obj
+            .get("error_reason")
+            .map(|x| x.as_str().map(str::to_owned).ok_or("invalid response.error_reason"))
+            .transpose()?;
+        let thinking_tokens = parse_opt_usize("thinking_tokens")?;
+        let answer_tokens = parse_opt_usize("answer_tokens")?;
+        let think_budget_hit = obj
+            .get("think_budget_hit")
+            .map(|x| x.as_bool().ok_or("invalid response.think_budget_hit"))
+            .transpose()?;
+        let think_budget_at = parse_opt_usize("think_budget_at")?;
+        let cancel_phase = obj
+            .get("cancel_phase")
+            .map(|x| x.as_str().map(str::to_owned).ok_or("invalid response.cancel_phase"))
+            .transpose()?;
+        let prefilled_tokens = parse_opt_usize("prefilled_tokens")?;
         Ok(Self {
             generation_finish_reason,
             delivery_status,
             reuse: obj.get("reuse").cloned(),
             sched: obj.get("sched").map(crate::fairness::SchedSnapshot::from_json).transpose()?,
+            request_id,
+            error_reason,
+            thinking_tokens,
+            answer_tokens,
+            think_budget_hit,
+            think_budget_at,
+            cancel_phase,
+            prefilled_tokens,
             prompt_tokens,
             completion_tokens,
             ttft_ms,
@@ -689,9 +780,8 @@ fn ensure_private_record_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-fn rotate_and_prune(
+fn rotate_if_needed(
     dir: &Path,
-    family: RecordFamily,
     filename: &str,
     path: &Path,
     needed_bytes: u64,
@@ -712,59 +802,41 @@ fn rotate_and_prune(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e),
     };
-    let backup_name = format!("{filename}.1");
     if existing_len > 0 && existing_len.saturating_add(needed_bytes) > max_file_bytes {
-        let backup = dir.join(&backup_name);
-        match fs::symlink_metadata(&backup) {
-            Ok(m) if !m.file_type().is_file() => {
+        let seg_prefix = format!("{filename}.");
+        let mut max_seg = 0u64;
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            let seg_num = name
+                .strip_prefix(&seg_prefix)
+                .filter(|seg| is_positive_segment_num(seg))
+                .and_then(|seg| seg.parse::<u64>().ok());
+            if let Some(n) = seg_num {
+                max_seg = max_seg.max(n);
+            }
+        }
+        let next_seg = max_seg
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("record rotation segment overflow"))?;
+        let rotated = dir.join(format!("{filename}.{next_seg}"));
+        match fs::symlink_metadata(&rotated) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
                 return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("backup record file {} is not a regular file", backup.display()),
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("rotated record segment {} already exists", rotated.display()),
                 ));
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        fs::rename(path, &backup)?;
+        fs::rename(path, &rotated)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600))?;
+        }
         stats.rotations.fetch_add(1, Ordering::Relaxed);
-    }
-
-    let max_total = max_file_bytes.saturating_mul(2);
-    let mut total: u64 = 0;
-    let mut older: Vec<(String, PathBuf, u64)> = Vec::new();
-    for item in fs::read_dir(dir)? {
-        let item = item?;
-        let name = item.file_name().to_string_lossy().into_owned();
-        if !family.owns(&name) {
-            continue;
-        }
-        let item_path = item.path();
-        let meta = fs::symlink_metadata(&item_path)?;
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        let len = meta.len();
-        total = total.saturating_add(len);
-        if name != filename && name != backup_name {
-            older.push((name, item_path, len));
-        }
-    }
-    // Older dated files sort chronologically by name (`<family>-YYYYMMDD.jsonl*`),
-    // pruning `.1` before `.jsonl` for the same date.
-    older.sort_by(|a, b| {
-        let key = |n: &str| {
-            let is_active = !n.ends_with(".1");
-            (n.trim_end_matches(".1").to_string(), is_active)
-        };
-        key(&a.0).cmp(&key(&b.0))
-    });
-    for (_name, old_path, old_len) in older {
-        if total.saturating_add(needed_bytes) <= max_total {
-            break;
-        }
-        fs::remove_file(&old_path)?;
-        total = total.saturating_sub(old_len);
     }
     Ok(())
 }
@@ -893,7 +965,7 @@ fn append_serialized_entry(
     let filename = format!("{}{}.jsonl", family.prefix(), yyyymmdd_utc(recorded_at_ms));
     let path = dir.join(&filename);
     let _ = repair_torn_family_file(&path, family)?;
-    rotate_and_prune(dir, family, &filename, &path, needed_bytes, max_file_bytes, stats)?;
+    rotate_if_needed(dir, &filename, &path, needed_bytes, max_file_bytes, stats)?;
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true);
     #[cfg(unix)]
@@ -964,6 +1036,7 @@ mod tests {
             finish_reason: "stop".into(), status_code: 200, generation_finish_reason: None, delivery_status: None,
             reuse: Some(reuse.clone()),
             sched: None,
+                ..ResponseMetrics::default()
         };
         let v = m.to_json();
         assert_eq!(v["reuse"], reuse);
@@ -1018,6 +1091,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         };
 
@@ -1123,6 +1197,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let line = serde_json::to_string(&entry.to_json()).unwrap();
@@ -1166,6 +1241,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let entries = vec![
@@ -1220,6 +1296,7 @@ mod tests {
                         delivery_status: None,
                         reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
                     },
                 }));
             }
@@ -1318,6 +1395,7 @@ mod tests {
                     delivery_status: None,
                     reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
                 },
             });
         }
@@ -1359,6 +1437,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         });
         assert!(ok);
@@ -1410,6 +1489,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         };
         assert!(rec.record(mk()));
@@ -1442,6 +1522,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let sample_len = serde_json::to_vec(&mk(200).to_json()).unwrap().len() + 1;
@@ -1507,6 +1588,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let mut raw = Vec::new();
@@ -1566,6 +1648,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let mut valid_line = serde_json::to_vec(&valid_entry.to_json()).unwrap();
@@ -1595,7 +1678,17 @@ mod tests {
     }
 
     #[test]
-    fn recorder_rotates_bounded_jsonl_and_prunes_older_days() {
+    fn recorder_rotates_numbered_segments_and_retains_all_days() {
+        assert!(RecordFamily::Cards.owns("cards-20261124.jsonl"));
+        assert!(RecordFamily::Cards.owns("cards-20261124.jsonl.1"));
+        assert!(RecordFamily::Cards.owns("cards-20261124.jsonl.2"));
+        assert!(RecordFamily::Cards.owns("cards-20261124.jsonl.25"));
+        assert!(!RecordFamily::Cards.owns("cards-20261124.jsonl.0"));
+        assert!(!RecordFamily::Cards.owns("cards-20261124.jsonl.01"));
+        assert!(!RecordFamily::Cards.owns("cards-20261124.jsonl.abc"));
+        assert!(!RecordFamily::Cards.owns("metrics-20261124.jsonl.2"));
+        assert!(RecordFamily::Metrics.owns("metrics-20261124.jsonl.3"));
+
         let dir = temp_dir("rotate");
         let _ = fs::remove_dir_all(&dir);
         let max_bytes = 900u64;
@@ -1622,7 +1715,8 @@ mod tests {
                 generation_finish_reason: None,
                 delivery_status: None,
                 reuse: None,
-            sched: None,
+                sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let stats = {
@@ -1636,28 +1730,41 @@ mod tests {
         };
         assert_eq!(stats.write_errors.load(Ordering::Relaxed), 0);
         assert_eq!(stats.written.load(Ordering::Relaxed), 20);
-        assert!(stats.rotations.load(Ordering::Relaxed) >= 2, "expected rotations on day 1");
+        let day1_rotations = stats.rotations.load(Ordering::Relaxed);
+        assert!(day1_rotations >= 3, "expected >= 3 numbered rotations on day 1, got {day1_rotations}");
 
         let active = dir.join("cards-20261124.jsonl");
-        let backup = dir.join("cards-20261124.jsonl.1");
-        assert!(active.exists() && backup.exists(), "must keep active and .1 backup");
-        assert!(!dir.join("cards-20261124.jsonl.2").exists(), "must cap at single .1 backup");
+        let seg1 = dir.join("cards-20261124.jsonl.1");
+        let seg2 = dir.join("cards-20261124.jsonl.2");
+        let seg3 = dir.join("cards-20261124.jsonl.3");
+        assert!(active.exists() && seg1.exists() && seg2.exists() && seg3.exists(), "must retain numbered .1, .2, .3 segments plus active .jsonl");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&active).unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o600);
+            for p in [&active, &seg1, &seg2, &seg3] {
+                assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600);
+            }
         }
-        let dir_bytes = || -> u64 {
-            fs::read_dir(&dir)
+
+        let collect_turns = || -> Vec<u64> {
+            let mut turns = Vec::new();
+            let mut paths: Vec<_> = fs::read_dir(&dir)
                 .unwrap()
                 .filter_map(|e| e.ok())
-                .map(|e| e.metadata().unwrap().len())
-                .sum()
+                .filter(|e| RecordFamily::Cards.owns(&e.file_name().to_string_lossy()))
+                .map(|e| e.path())
+                .collect();
+            paths.sort();
+            for p in paths {
+                let entries = parse_jsonl(&fs::read_to_string(&p).unwrap()).unwrap();
+                turns.extend(entries.into_iter().map(|e| e.turn_index));
+            }
+            turns.sort_unstable();
+            turns
         };
-        assert!(dir_bytes() <= max_bytes * 2, "day 1 total bytes {} exceeded cap {}", dir_bytes(), max_bytes * 2);
+        assert_eq!(collect_turns(), (0..20u64).collect::<Vec<_>>(), "zero Day 1 records may be overwritten on rotation");
 
-        // Advance across days and verify older dated files are pruned to stay within 2*max_bytes.
+        // Advance across days and verify zero files or rows are ever pruned/deleted.
         {
             let rec = Recorder::with_options(dir.clone(), 64, max_bytes);
             for i in 0..8u64 {
@@ -1667,9 +1774,13 @@ mod tests {
                 assert!(rec.record(mk(day3 + i, 200 + i)));
             }
         }
-        assert!(dir_bytes() <= max_bytes * 2, "multi-day total bytes {} exceeded cap {}", dir_bytes(), max_bytes * 2);
-        assert!(!dir.join("cards-20261124.jsonl").exists(), "oldest day should be pruned");
-        assert!(dir.join("cards-20261126.jsonl").exists(), "latest day should remain");
+        assert!(dir.join("cards-20261124.jsonl").exists() && seg1.exists() && seg2.exists(), "oldest day segments must never be deleted");
+        assert!(dir.join("cards-20261125.jsonl").exists(), "day 2 must remain");
+        assert!(dir.join("cards-20261126.jsonl").exists(), "day 3 must remain");
+        let mut expected_all: Vec<u64> = (0..20u64).collect();
+        expected_all.extend(100..108u64);
+        expected_all.extend(200..208u64);
+        assert_eq!(collect_turns(), expected_all, "all 36 records across all 3 days must be preserved");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1705,6 +1816,7 @@ mod tests {
                     delivery_status: None,
                     reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
                 },
             }));
         }

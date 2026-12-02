@@ -247,6 +247,7 @@ impl Job {
     ) -> Self {
         let block_hashes: Arc<[u64]> = compute_block_hashes(&toks).into();
         let toks: Arc<[u32]> = toks.into();
+        out.note_queued(queued_at);
         out.fair(|sched, now| sched.arrive(seq, now));
         Self {
             seq,
@@ -398,30 +399,101 @@ struct ThinkBudget {
     in_think: bool,
     used: usize,
     banned: bool,
+    hit_at: Option<usize>,
+    newly_hit: bool,
+    mode: u8,
+    role_stopped: bool,
+    answer_tokens: usize,
 }
 
 impl ThinkBudget {
     fn new(budget: usize) -> Self {
-        Self { budget, in_think: false, used: 0, banned: false }
+        Self { budget, ..Self::default() }
     }
     fn ban_token(&self, sp: &Specials) -> Option<u32> {
         self.banned.then_some(sp.c_think)
     }
-    fn observe(&mut self, mut tok: u32, sp: &Specials) -> u32 {
+    #[cfg(test)]
+    fn observe(&mut self, tok: u32, sp: &Specials) -> u32 {
+        self.observe_eos(tok, sp, u32::MAX)
+    }
+    fn observe_eos(&mut self, mut tok: u32, sp: &Specials, eos: u32) -> u32 {
         if self.in_think && self.budget > 0 && self.used >= self.budget {
             tok = sp.end;
             self.in_think = false;
+            self.mode = 0;
             self.banned = true;
+            if self.hit_at.is_none() {
+                self.hit_at = Some(self.used);
+                self.newly_hit = true;
+            }
             return tok;
         }
-        if tok == sp.c_think {
-            self.in_think = true;
-        } else if tok == sp.end {
+        if self.role_stopped {
+            return tok;
+        }
+        if sp.is_role_stop(tok) {
             self.in_think = false;
-        } else if self.in_think {
+            self.mode = 0;
+            self.role_stopped = true;
+        } else if tok == sp.c_think {
+            self.in_think = true;
+            self.mode = 1;
+        } else if tok == sp.c_text {
+            self.in_think = false;
+            self.mode = 2;
+        } else if tok == sp.c_tool {
+            self.in_think = false;
+            self.mode = 3;
+        } else if tok == sp.msg_model || tok == sp.end || tok == sp.end_sampling || tok == eos {
+            self.in_think = false;
+            self.mode = 0;
+        } else if self.mode == 1 {
             self.used += 1;
+        } else if self.mode == 2 || self.mode == 3 {
+            self.answer_tokens += 1;
         }
         tok
+    }
+    fn take_newly_hit(&mut self) -> bool {
+        std::mem::replace(&mut self.newly_hit, false)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LiveJobProgress {
+    queued_at: Option<Instant>,
+    phase: &'static str,
+    queue_ms: u64,
+    prefill_ms: u64,
+    decode_ms: u64,
+    prefilled_tokens: usize,
+    completion_tokens: usize,
+    thinking_tokens: usize,
+    answer_tokens: usize,
+    think_budget_hit: bool,
+    think_budget_at: Option<usize>,
+    reuse: Option<timing::ReuseSnapshot>,
+    scheduler_touched: bool,
+}
+
+impl Default for LiveJobProgress {
+    fn default() -> Self {
+        Self {
+            queued_at: None,
+            phase: "queue",
+            queue_ms: 0,
+            prefill_ms: 0,
+            decode_ms: 0,
+            prefilled_tokens: 0,
+            completion_tokens: 0,
+            thinking_tokens: 0,
+            answer_tokens: 0,
+            think_budget_hit: false,
+            think_budget_at: None,
+            reuse: None,
+            scheduler_touched: false,
+        }
     }
 }
 /// to a request's connection: a token, a sign of life after each prefill step (a send that fails means the client is gone),
@@ -446,6 +518,8 @@ struct JobOutputState {
     /// Copied from `SchedulerHealth.origin` before any fairness timestamp. Unused while collection is off.
     origin: std::sync::Mutex<Instant>,
     collect: AtomicBool,
+    /// Live phase/timing/token progress shared with `record_delivery` so `499` cancellations record real work done.
+    progress: std::sync::Mutex<LiveJobProgress>,
 }
 
 impl Default for JobOutputState {
@@ -457,6 +531,7 @@ impl Default for JobOutputState {
             sched: std::sync::Mutex::new(crate::fairness::RequestSched::default()),
             origin: std::sync::Mutex::new(Instant::now()),
             collect: AtomicBool::new(false),
+            progress: std::sync::Mutex::new(LiveJobProgress::default()),
         }
     }
 }
@@ -548,6 +623,16 @@ impl JobOutput {
         }
         let sched = self.state.sched.lock().unwrap_or_else(|e| e.into_inner());
         sched.started().then(|| sched.snapshot())
+    }
+
+    fn note_queued(&self, queued_at: Instant) {
+        let mut prog = self.state.progress.lock().unwrap_or_else(|e| e.into_inner());
+        prog.queued_at = Some(queued_at);
+        prog.phase = "queue";
+    }
+
+    fn sync_progress(&self, next: LiveJobProgress) {
+        *self.state.progress.lock().unwrap_or_else(|e| e.into_inner()) = next;
     }
 }
 
@@ -735,8 +820,49 @@ impl Active {
         self.sampler.sample_next_with_ban_and_softcap(logits, ban, softcap)
     }
 
+    fn sync_live_progress(&self) {
+        let phase = if self.restoring_target.is_some() {
+            "restore"
+        } else if self.n_past < self.pf_end {
+            "prefill"
+        } else {
+            "decode"
+        };
+        let snap = self.timing.snapshot();
+        self.job.out.sync_progress(LiveJobProgress {
+            queued_at: Some(self.job.queued_at),
+            phase,
+            queue_ms: snap.queue_ms,
+            prefill_ms: snap.prefill_ms,
+            decode_ms: snap.decode_ms,
+            prefilled_tokens: self.n_past.min(self.pf_end),
+            completion_tokens: self.gen.max(usize::from(self.pending.is_some())),
+            thinking_tokens: self.think.used,
+            answer_tokens: self.think.answer_tokens,
+            think_budget_hit: self.think.hit_at.is_some(),
+            think_budget_at: self.think.hit_at,
+            reuse: Some(snap.reuse),
+            scheduler_touched: true,
+        });
+    }
+
+    fn commit_sampled_token_live(
+        &mut self,
+        raw_tok: u32,
+        sp: &Specials,
+        vocab: &crate::json_grammar::VocabBytes,
+        eos: u32,
+        live: &LiveCounters,
+    ) {
+        self.commit_sampled_token(raw_tok, sp, vocab, eos);
+        if self.think.take_newly_hit() {
+            live.think_budget_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        self.sync_live_progress();
+    }
+
     fn commit_sampled_token(&mut self, raw_tok: u32, sp: &Specials, vocab: &crate::json_grammar::VocabBytes, eos: u32) {
-        let tok = self.think.observe(raw_tok, sp);
+        let tok = self.think.observe_eos(raw_tok, sp, eos);
         if let Some(grammar) = &mut self.tool_grammar {
             grammar.observe_token(
                 tok,
@@ -1719,6 +1845,7 @@ fn complete_ready_restores(
             let pools = eng.block_pool().borrow();
             a.stitch_plans = cache.plan_stitches(&pools, a.job.cache_namespace, &a.job.toks, a.n_past).into();
         }
+        a.sync_live_progress();
         if planner.state(c.lane) == crate::scheduler::LaneState::Restoring {
             planner.finish_restore(c.lane);
             let phase = if a.n_past < a.pf_end {
@@ -2231,6 +2358,9 @@ fn scheduler(
                     track_history,
                     job: j,
                 });
+                if let Some(a) = lanes[i].job.as_ref() {
+                    a.sync_live_progress();
+                }
                 pool_deferred[i] = false;
                 if let Some(target_pos) = restoring_target {
                     cohort.invalidate_headroom();
@@ -2324,6 +2454,7 @@ fn scheduler(
                                 a.stitch_plans =
                                     cache.plan_stitches(&pools, a.job.cache_namespace, &a.job.toks, matched_at).into();
                             }
+                            a.sync_live_progress();
                         }
                         None => {
                             // Failed or skipped rebind must leave the lane's prior bindings consistent.
@@ -2429,6 +2560,7 @@ fn scheduler(
                             a.n_past = plan.heal_start;
                             a.stitched += stitched_tokens;
                             a.timing.prep += stitch_elapsed;
+                            a.sync_live_progress();
                             stitched_any = true;
                         }
                         block_cache::StitchStartOutcome::Staging => {
@@ -2724,6 +2856,7 @@ fn scheduler(
                     let Some(a) = l.job.as_mut() else { continue };
                     a.timing.prefill.add(t, elapsed);
                     a.n_past = p0 + t;
+                    a.sync_live_progress();
                     let (pos, rows) = (a.n_past, t);
                     a.job.out.fair(|sched, now| sched.commit_prefill(rows, pos, now));
                     if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
@@ -2741,7 +2874,7 @@ fn scheduler(
                             a.sample_cpu_token(&lg, eng.effective_sampler_softcap(k), &sp, &vocab_bytes)
                         };
                         match sampled {
-                            Ok(tok) => a.commit_sampled_token(tok, &sp, &vocab_bytes, tk.eos),
+                            Ok(tok) => a.commit_sampled_token_live(tok, &sp, &vocab_bytes, tk.eos, &live),
                             Err(e) => {
                                 l.fail(eng, &mut cache, e.into(), metrics, &mut tick_seq);
                                 planner.on_finish(i);
@@ -3161,7 +3294,10 @@ fn scheduler(
                                                         .saturating_sub(a.gen)
                                                         .min(eng.max_ctx.saturating_sub(p0 + 1));
                                                     for &raw_tok in &raw_emitted {
-                                                        let obs = a.think.observe(raw_tok, &sp);
+                                                        let obs = a.think.observe_eos(raw_tok, &sp, tk.eos);
+                                                        if a.think.take_newly_hit() {
+                                                            live.think_budget_hits.fetch_add(1, Ordering::Relaxed);
+                                                        }
                                                         if let Some(grammar) = &mut a.tool_grammar {
                                                             grammar.observe_token(
                                                                 obs,
@@ -3220,6 +3356,7 @@ fn scheduler(
                                                         );
                                                     }
                                                     a.emit_q.extend(final_emitted);
+                                                    a.sync_live_progress();
                                                     ds_rt.telemetry.verify_steps.fetch_add(1, Ordering::Relaxed);
                                                     ds_rt
                                                         .telemetry
@@ -3473,6 +3610,7 @@ fn scheduler(
                         }
                         let was_prefill = a.n_past < a.pf_end;
                         a.n_past += 1;
+                        a.sync_live_progress();
                         let pos = a.n_past;
                         if was_prefill {
                             a.job.out.fair(|sched, now| sched.commit_prefill(1, pos, now));
@@ -3495,7 +3633,7 @@ fn scheduler(
                                 )
                             };
                             match sampled {
-                                Ok(tok) => a.commit_sampled_token(tok, &sp, &vocab_bytes, tk.eos),
+                                Ok(tok) => a.commit_sampled_token_live(tok, &sp, &vocab_bytes, tk.eos, &live),
                                 Err(e) => {
                                     l.fail(eng, &mut cache, e.into(), metrics, &mut tick_seq);
                                     planner.on_finish(i);
@@ -3554,6 +3692,7 @@ fn scheduler(
                         let Some(tok) = a.emit_q.pop_front() else { break };
                         let gone = emit_token(&a.job.out, tok, &mut sent, &mut failed);
                         a.gen += 1;
+                        a.sync_live_progress();
                         if gone {
                             a.emit_q.clear();
                             done_reason = Some("cancelled");
@@ -3581,6 +3720,7 @@ fn scheduler(
                     }
                     let gone = emit_token(&a.job.out, tok, &mut sent, &mut failed);
                     a.gen += 1;
+                    a.sync_live_progress();
                     if gone {
                         Some("cancelled")
                     } else if stop.contains(&tok) {
@@ -3659,10 +3799,14 @@ fn note_fairness(
     }
 }
 
-fn respond<W: Write + ?Sized>(s: &mut W, code: u16, body: &str) -> std::io::Result<()> {
+fn next_request_seq(cx: &Ctx) -> u64 {
+    cx.seq.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+fn respond<W: Write + ?Sized>(s: &mut W, seq: u64, code: u16, body: &str) -> std::io::Result<()> {
     write!(
         s,
-        "HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {code} {}\r\nX-Inky-Request-Id: {seq}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         if code == 200 { "OK" } else { "Error" },
         body.len()
     )?;
@@ -3671,13 +3815,14 @@ fn respond<W: Write + ?Sized>(s: &mut W, code: u16, body: &str) -> std::io::Resu
 
 fn respond_with_timing<W: Write + ?Sized>(
     s: &mut W,
+    seq: u64,
     code: u16,
     body: &str,
     timing: &TimingSnapshot,
 ) -> std::io::Result<()> {
     write!(
         s,
-        "HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Inky-Queue-Ms: {}\r\nX-Inky-Prefill-Ms: {}\r\nX-Inky-Decode-Ms: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {code} {}\r\nX-Inky-Request-Id: {seq}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Inky-Queue-Ms: {}\r\nX-Inky-Prefill-Ms: {}\r\nX-Inky-Decode-Ms: {}\r\nConnection: close\r\n\r\n{body}",
         if code == 200 { "OK" } else { "Error" },
         body.len(),
         timing.queue_ms,
@@ -3904,6 +4049,7 @@ struct StreamDeadlineWriter<'a, S> {
     max_write_time: Duration,
     per_write_timeout: Duration,
     write_elapsed: Duration,
+    response_timed_out: bool,
 }
 
 impl<'a, S: ConnIo> StreamDeadlineWriter<'a, S> {
@@ -3922,12 +4068,20 @@ impl<'a, S: ConnIo> StreamDeadlineWriter<'a, S> {
             max_write_time,
             per_write_timeout,
             write_elapsed: Duration::ZERO,
+            response_timed_out: false,
         }
     }
 
     fn prepare_write_window(&mut self) -> std::io::Result<Instant> {
         let now = self.clock.now();
         let rem_total = self.stream_deadline.saturating_duration_since(now);
+        if rem_total.is_zero() {
+            self.response_timed_out = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "streaming response write deadline exceeded",
+            ));
+        }
         let rem_write = self.max_write_time.saturating_sub(self.write_elapsed);
         let rem = rem_total.min(rem_write).min(self.per_write_timeout);
         if rem.is_zero() {
@@ -3943,7 +4097,14 @@ impl<'a, S: ConnIo> StreamDeadlineWriter<'a, S> {
     fn finish_write_window(&mut self, started_at: Instant) -> std::io::Result<()> {
         let now = self.clock.now();
         self.write_elapsed = self.write_elapsed.saturating_add(now.saturating_duration_since(started_at));
-        if self.write_elapsed >= self.max_write_time || now >= self.stream_deadline {
+        if now >= self.stream_deadline {
+            self.response_timed_out = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "streaming response write deadline exceeded",
+            ));
+        }
+        if self.write_elapsed >= self.max_write_time {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "streaming response write deadline exceeded",
@@ -3959,9 +4120,17 @@ impl<S: ConnIo> Write for StreamDeadlineWriter<'_, S> {
         let n = match self.inner.write(buf) {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if self.clock.now() >= self.stream_deadline {
+                    self.response_timed_out = true;
+                }
                 return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, e));
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::TimedOut && self.clock.now() >= self.stream_deadline {
+                    self.response_timed_out = true;
+                }
+                return Err(e);
+            }
         };
         self.finish_write_window(started_at)?;
         Ok(n)
@@ -3970,6 +4139,11 @@ impl<S: ConnIo> Write for StreamDeadlineWriter<'_, S> {
     fn flush(&mut self) -> std::io::Result<()> {
         let started_at = self.prepare_write_window()?;
         if let Err(e) = self.inner.flush() {
+            if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+                && self.clock.now() >= self.stream_deadline
+            {
+                self.response_timed_out = true;
+            }
             if e.kind() == std::io::ErrorKind::WouldBlock {
                 return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, e));
             }
@@ -4537,10 +4711,16 @@ fn check_serve_shape(ctx: usize, max_tokens: usize) -> Result<(), String> {
 /// so a handler driven against a buffer never takes the gone path and needs no socket or timeout.
 trait ClientWrite: Write {
     fn client_gone(&self) -> bool;
+    fn response_timed_out(&self) -> bool {
+        false
+    }
 }
 impl<S: ConnIo> ClientWrite for StreamDeadlineWriter<'_, S> {
     fn client_gone(&self) -> bool {
         self.inner.peer_disconnected()
+    }
+    fn response_timed_out(&self) -> bool {
+        self.response_timed_out
     }
 }
 impl ClientWrite for TcpStream {
@@ -5231,6 +5411,7 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     put(&mut obj, "forced_decode_host_wall_us_total", share.forced_decode_wall_us);
     put(&mut obj, "admit_deferrals_total", live.admit_pool_deferrals.load(Ordering::Relaxed));
     put(&mut obj, "step_deferrals_total", live.step_pool_deferrals.load(Ordering::Relaxed));
+    put(&mut obj, "think_budget_hits_total", live.think_budget_hits.load(Ordering::Relaxed));
     if let Some(ds) = &cx.dspark_telemetry {
         let proposed = ds.draft_tokens_proposed.load(Ordering::Relaxed);
         let accepted = ds.draft_tokens_accepted.load(Ordering::Relaxed);
@@ -5439,23 +5620,30 @@ impl Ctx {
     }
 }
 
-fn overloaded<W: Write + ?Sized>(s: &mut W, retry_after_secs: u64, body: Value) -> std::io::Result<()> {
+fn overloaded<W: Write + ?Sized>(s: &mut W, seq: u64, retry_after_secs: u64, mut body: Value) -> std::io::Result<()> {
+    body["inky_request_id"] = json!(seq);
     let body = body.to_string();
     let retry = retry_after_secs.max(1);
-    write!(s, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+    write!(s, "HTTP/1.1 429 Too Many Requests\r\nX-Inky-Request-Id: {seq}\r\nRetry-After: {retry}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
     s.flush()
 }
 
-fn openai_overloaded<W: Write + ?Sized>(s: &mut W, retry_after_secs: u64, message: &str) -> std::io::Result<()> {
+fn openai_overloaded<W: Write + ?Sized>(s: &mut W, seq: u64, retry_after_secs: u64, message: &str) -> std::io::Result<()> {
     overloaded(
         s,
+        seq,
         retry_after_secs,
         json!({"error": {"type": "rate_limit_error", "code": "rate_limit_exceeded", "message": message}}),
     )
 }
 
-fn anthropic_overloaded<W: Write + ?Sized>(s: &mut W, retry_after_secs: u64, message: &str) -> std::io::Result<()> {
-    overloaded(s, retry_after_secs, json!({"type": "error", "error": {"type": "rate_limit_error", "message": message}}))
+fn anthropic_overloaded<W: Write + ?Sized>(s: &mut W, seq: u64, retry_after_secs: u64, message: &str) -> std::io::Result<()> {
+    overloaded(
+        s,
+        seq,
+        retry_after_secs,
+        json!({"type": "error", "error": {"type": "rate_limit_error", "message": message}}),
+    )
 }
 
 /// Whether a request can never fit a lane: prompt + generation + the two tokens the
@@ -5515,6 +5703,8 @@ fn enqueue(cx: &Ctx, job: Job) -> Result<(), ()> {
     })
 }
 
+const MAX_OVERFLOW_PROMPT_TOKENS: usize = 16 * 1024 * 1024;
+
 /// Keep the observed generation result across failures writing the response.
 struct TurnDelivery {
     replay_metrics: bool,
@@ -5530,6 +5720,9 @@ struct TurnDelivery {
     sched: Option<crate::fairness::SchedSnapshot>,
     /// Shared with the scheduler. Set when a job exists, so a record written before Done can close the wait.
     sched_state: Option<Arc<JobOutputState>>,
+    timed_out: bool,
+    error_reason: Option<String>,
+    reply_counter: ThinkBudget,
 }
 
 impl TurnDelivery {
@@ -5538,9 +5731,10 @@ impl TurnDelivery {
         self.finish_reason = reason;
     }
 
-    fn token(&mut self) {
+    fn token_id(&mut self, tok: u32, sp: &Specials, eos: u32) {
         self.first_token.get_or_insert_with(Instant::now);
         self.completion_tokens += 1;
+        let _ = self.reply_counter.observe_eos(tok, sp, eos);
     }
 
     fn completed(&mut self, prompt: usize, generated: usize, timing: &TimingSnapshot, reason: &'static str) {
@@ -5560,14 +5754,77 @@ fn add_replay_timings(enabled: bool, usage: &mut Value, timing: &TimingSnapshot,
     }
 }
 
+fn format_serve_prompt_cache(prompt: usize, cached: usize, reuse: &timing::ReuseSnapshot) -> String {
+    let reused = reuse.restore_at.max(cached);
+    format!("prompt {prompt} (cached {reused})")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_rejection(
+    cx: &Ctx,
+    endpoint: &str,
+    card_id: Option<&str>,
+    seq: u64,
+    start: Instant,
+    req: Value,
+    prompt_tokens: usize,
+    status_code: u16,
+    finish_reason: &str,
+    error_reason: impl Into<String>,
+    cancel_phase: Option<&str>,
+    delivery_ok: bool,
+) {
+    let Some(rec) = cx.recorder.as_ref() else { return };
+    let (card_id, turn_index) = rec.allocate_turn(card_id);
+    let total_ms = start.elapsed().as_millis() as u64;
+    let delivery = if status_code == 499 || !delivery_ok {
+        crate::record::DeliveryStatus::Failed
+    } else {
+        crate::record::DeliveryStatus::Written
+    };
+    rec.record(crate::record::RecordEntry {
+        schema_version: crate::record::SCHEMA_VERSION,
+        recorded_at_ms: crate::record::now_ms(),
+        card_id,
+        turn_index,
+        endpoint: endpoint.to_string(),
+        request: req,
+        response: crate::record::ResponseMetrics {
+            prompt_tokens,
+            completion_tokens: 0,
+            ttft_ms: total_ms,
+            total_ms,
+            queue_ms: if status_code == 499 { total_ms } else { 0 },
+            prefill_ms: 0,
+            decode_ms: 0,
+            finish_reason: finish_reason.to_string(),
+            status_code,
+            generation_finish_reason: None,
+            delivery_status: Some(delivery),
+            reuse: None,
+            sched: None,
+            request_id: Some(seq),
+            error_reason: Some(error_reason.into()),
+            thinking_tokens: None,
+            answer_tokens: None,
+            think_budget_hit: None,
+            think_budget_at: None,
+            cancel_phase: cancel_phase.map(str::to_owned),
+            prefilled_tokens: (status_code == 499).then_some(0),
+        },
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn record_delivery(
     cx: &Ctx,
+    seq: u64,
     req: &Value,
     card_id: Option<&str>,
     endpoint: &str,
     start: Instant,
     prompt_tokens: usize,
-    respond: impl FnOnce(&mut TurnDelivery) -> std::io::Result<()>,
+    respond_fn: impl FnOnce(&mut TurnDelivery) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let mut turn = TurnDelivery {
         replay_metrics: req.get("inky_replay_metrics").and_then(Value::as_bool) == Some(true),
@@ -5582,18 +5839,30 @@ fn record_delivery(
         reuse: None,
         sched: None,
         sched_state: None,
+        timed_out: false,
+        error_reason: None,
+        reply_counter: ThinkBudget::new(0),
     };
     let recording = cx.recorder.as_ref().map(|rec| (rec, rec.allocate_turn(card_id)));
-    let result = respond(&mut turn);
+    let result = respond_fn(&mut turn);
     if let Some((rec, (card_id, turn_index))) = recording {
-        if result.is_err() {
-            turn.status(499, "cancelled");
+        if let Err(ref e) = result {
+            turn.error_reason.get_or_insert_with(|| e.to_string());
+            if turn.timed_out {
+                turn.status(499, "response_timeout");
+            } else {
+                turn.status(499, "cancelled");
+            }
         }
+        let shared_state = turn.sched_state.take();
+        let live_prog = shared_state
+            .as_ref()
+            .map(|st| st.progress.lock().unwrap_or_else(|e| e.into_inner()).clone());
         // Done already copied its snapshot. A return before Done (client gone, or an error
         // that never carried timing) closes the accountant here, before the scheduler's
         // later cancel or commit can move the numbers.
         if turn.sched.is_none() {
-            if let Some(state) = turn.sched_state.take() {
+            if let Some(state) = shared_state {
                 // Origin lock before the sched lock, same order as `JobOutput::fair`.
                 let now = state.mono_ms();
                 let mut sched = state.sched.lock().unwrap_or_else(|e| e.into_inner());
@@ -5607,14 +5876,56 @@ fn record_delivery(
                 }
             }
         }
-        let delivery = if turn.status_code == 499 {
+        let delivery = if turn.status_code == 499 || result.is_err() {
             crate::record::DeliveryStatus::Failed
         } else {
             crate::record::DeliveryStatus::Written
         };
         let total_ms = turn.start.elapsed().as_millis() as u64;
         let ttft_ms = turn.first_token.map(|t| t.duration_since(turn.start).as_millis() as u64).unwrap_or(total_ms);
-        let (queue_ms, prefill_ms, decode_ms) = turn.phase_ms;
+        let (mut queue_ms, mut prefill_ms, mut decode_ms) = turn.phase_ms;
+        let mut completion_tokens = turn.completion_tokens;
+        let mut reuse = turn.reuse;
+        let mut cancel_phase = None;
+        let done_reached = turn.generation_finish_reason.is_some();
+        let mut prefilled_tokens = (turn.status_code == 200 || done_reached).then_some(turn.prompt_tokens);
+        let mut thinking_tokens = turn.reply_counter.used;
+        let mut answer_tokens = turn.reply_counter.answer_tokens;
+        let mut think_budget_hit = false;
+        let mut think_budget_at = None;
+        if let Some(prog) = live_prog {
+            thinking_tokens = thinking_tokens.max(prog.thinking_tokens);
+            answer_tokens = answer_tokens.max(prog.answer_tokens);
+            think_budget_hit = prog.think_budget_hit;
+            think_budget_at = prog.think_budget_at;
+            if turn.status_code == 499 {
+                if done_reached {
+                    cancel_phase = Some("decode".to_string());
+                } else {
+                    cancel_phase = Some(prog.phase.to_string());
+                    if prog.scheduler_touched {
+                        queue_ms = prog.queue_ms;
+                        prefill_ms = prog.prefill_ms;
+                        decode_ms = prog.decode_ms;
+                        completion_tokens = completion_tokens.max(prog.completion_tokens);
+                        prefilled_tokens = Some(prog.prefilled_tokens);
+                        if reuse.is_none() {
+                            reuse = prog.reuse;
+                        }
+                    } else {
+                        queue_ms = prog
+                            .queued_at
+                            .map(|q| q.elapsed().as_millis() as u64)
+                            .unwrap_or(total_ms);
+                        prefilled_tokens = Some(0);
+                    }
+                }
+            }
+        } else if turn.status_code == 499 && !done_reached {
+            cancel_phase = Some("queue".to_string());
+            prefilled_tokens = Some(0);
+        }
+        let gen_tracked = turn.status_code == 200 || turn.status_code == 499;
         rec.record(crate::record::RecordEntry {
             schema_version: crate::record::SCHEMA_VERSION,
             recorded_at_ms: crate::record::now_ms(),
@@ -5624,7 +5935,7 @@ fn record_delivery(
             request: req.clone(),
             response: crate::record::ResponseMetrics {
                 prompt_tokens: turn.prompt_tokens,
-                completion_tokens: turn.completion_tokens,
+                completion_tokens,
                 ttft_ms,
                 total_ms,
                 queue_ms,
@@ -5634,8 +5945,16 @@ fn record_delivery(
                 status_code: turn.status_code,
                 generation_finish_reason: turn.generation_finish_reason.map(str::to_owned),
                 delivery_status: Some(delivery),
-                reuse: turn.reuse.map(timing::ReuseSnapshot::to_json),
+                reuse: reuse.map(timing::ReuseSnapshot::to_json),
                 sched: turn.sched.clone(),
+                request_id: Some(seq),
+                error_reason: turn.error_reason,
+                thinking_tokens: gen_tracked.then_some(thinking_tokens),
+                answer_tokens: gen_tracked.then_some(answer_tokens),
+                think_budget_hit: gen_tracked.then_some(think_budget_hit),
+                think_budget_at: if gen_tracked && think_budget_hit { think_budget_at } else { None },
+                cancel_phase,
+                prefilled_tokens,
             },
         });
     }
@@ -5762,6 +6081,7 @@ fn parse_request_seed(req: &Value) -> Result<Option<u64>, String> {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 fn chat_with_card<W: ClientWrite + ?Sized>(
     cx: &Ctx,
     req: &Value,
@@ -5771,6 +6091,7 @@ fn chat_with_card<W: ClientWrite + ?Sized>(
     chat_with_principal(cx, req, card_id, card_id, None, None, s)
 }
 
+#[cfg(test)]
 fn chat_with_principal<W: ClientWrite + ?Sized>(
     cx: &Ctx,
     req: &Value,
@@ -5780,10 +6101,27 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
     tenant_ns: Option<&str>,
     s: &mut W,
 ) -> std::io::Result<()> {
+    chat_with_principal_seq(cx, req, card_id, owner_id, credential, tenant_ns, None, s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
+    cx: &Ctx,
+    req: &Value,
+    card_id: Option<&str>,
+    owner_id: Option<&str>,
+    credential: Option<&str>,
+    tenant_ns: Option<&str>,
+    req_seq: Option<u64>,
+    s: &mut W,
+) -> std::io::Result<()> {
     let req_start = Instant::now();
-    // every client-controlled field is checked here, never in the scheduler;
-    // refused requests (400 / 429 / pre-admission 499 / 503) never allocate a turn or clone `req` into the recorder.
-    let mut bad = |m: String| respond(s, 400, &json!({"error": {"message": m}}).to_string());
+    let seq = req_seq.unwrap_or_else(|| next_request_seq(cx));
+    let mut bad = |m: String| {
+        let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": m}}).to_string());
+        record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), 0, 400, "invalid_request", m, None, res.is_ok());
+        res
+    };
     if !req.is_object() {
         return bad("request body must be a JSON object".into());
     }
@@ -5858,24 +6196,40 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
     let (permit, preprocess) = match cx.admit_for_render(|| s.client_gone()) {
         Ok(permits) => permits,
         Err(AdmitError::Overloaded(e)) => {
-            return openai_overloaded(s, cx.admission.retry_after_secs(), e);
+            let res = openai_overloaded(s, seq, cx.admission.retry_after_secs(), e);
+            record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), 0, 429, "overloaded", e, None, res.is_ok());
+            return res;
         }
         Err(AdmitError::ClientGone) => {
+            record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), 0, 499, "cancelled", "client disconnected in admission queue", Some("queue"), false);
             return Ok(());
         }
     };
     let prompt_limit = cx.ctx.saturating_sub(3);
     let rendered = render_limited(&cx.tk, &cx.sp, req, &cx.effort, prompt_limit, &[]);
-    drop(preprocess);
     let toks = match rendered {
-        Ok(t) => t,
+        Ok(t) => {
+            drop(preprocess);
+            t
+        }
         Err(e) => {
-            drop(permit);
-            let message = match e {
-                RenderError::Invalid(message) => message,
-                RenderError::TooLong => format!("context full: more than {prompt_limit} maximum prompt tokens ({} per lane with at least 1 to generate and 2 reserved)", cx.ctx),
+            let (prompt_tokens, finish_reason, message) = match e {
+                RenderError::Invalid(message) => {
+                    drop(preprocess);
+                    (0, "invalid_request", message)
+                }
+                RenderError::TooLong => {
+                    let full_len = render_limited(&cx.tk, &cx.sp, req, &cx.effort, MAX_OVERFLOW_PROMPT_TOKENS, &[])
+                        .map(|v| v.len())
+                        .unwrap_or(prompt_limit + 1);
+                    drop(preprocess);
+                    (full_len, "context_overflow", context_full_message(full_len, 1, cx.ctx))
+                }
             };
-            return respond(s, 400, &json!({"error": {"message": message}}).to_string());
+            drop(permit);
+            let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &message}}).to_string());
+            record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), prompt_tokens, 400, finish_reason, message, None, res.is_ok());
+            return res;
         }
     };
     let prompt_len = toks.len();
@@ -5883,10 +6237,11 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
         Ok(m) => m,
         Err(message) => {
             drop(permit);
-            return respond(s, 400, &json!({"error": {"message": message}}).to_string());
+            let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &message}}).to_string());
+            record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), prompt_len, 400, "context_overflow", message, None, res.is_ok());
+            return res;
         }
     };
-    let seq = cx.seq.fetch_add(1, Ordering::Relaxed) + 1;
     let seed = cx.sampling.request_seed(explicit_seed, &toks, temp, top_p, max);
     let cache_namespace = derive_cache_namespace(
         cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce),
@@ -5915,10 +6270,17 @@ fn chat_with_principal<W: ClientWrite + ?Sized>(
     .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
     .with_approx_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id);
     if enqueue(cx, job).is_err() {
-        return respond(s, 503, &json!({"error": {"message": "the scheduler stopped"}}).to_string());
+        let msg = "the scheduler stopped";
+        let res = respond(s, seq, 503, &json!({"inky_request_id": seq, "error": {"message": msg}}).to_string());
+        record_rejection(cx, "/v1/chat/completions", card_id, seq, req_start, req.clone(), prompt_len, 503, "unavailable", msg, None, res.is_ok());
+        return res;
     }
-    record_delivery(cx, req, card_id, "/v1/chat/completions", req_start, prompt_len, |turn| {
-        chat_stream_or_reply(cx, stream, &model, seq, include_usage, rx, s, turn)
+    record_delivery(cx, seq, req, card_id, "/v1/chat/completions", req_start, prompt_len, |turn| {
+        let res = chat_stream_or_reply(cx, stream, &model, seq, include_usage, rx, s, turn);
+        if res.is_err() && s.response_timed_out() {
+            turn.timed_out = true;
+        }
+        res
     })
 }
 
@@ -5947,8 +6309,13 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
         }
     };
     if stream {
-        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
-        send_sse(s, &chunk(json!({"role": "assistant", "content": ""}), Value::Null), false)?;
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nX-Inky-Request-Id: {seq}\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(hdr.as_bytes())?;
+        let mut first = chunk(json!({"role": "assistant", "content": ""}), Value::Null);
+        first["inky_request_id"] = json!(seq);
+        send_sse(s, &first, false)?;
     }
     let sp = cx.sp;
     let skip_thinking_cancel = cx.admission.faults.skip_thinking_cancel;
@@ -5997,7 +6364,7 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                 }
             }
             Ev::Tok(t) => {
-                turn.token();
+                turn.token_id(t, &sp, cx.tk.eos);
                 gen.push(t);
                 if !(skip_thinking_cancel && saw_thinking) && gen.len().is_multiple_of(16) && s.client_gone() {
                     turn.status(499, "cancelled");
@@ -6104,7 +6471,8 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                 let mut usage = json!({"prompt_tokens": prompt, "completion_tokens": ng, "total_tokens": prompt + ng, "prompt_tokens_details": {"cached_tokens": reported_cached}});
                 add_replay_timings(turn.replay_metrics, &mut usage, &timing, cx.cache_policy.hide_cached_tokens);
                 eprintln!(
-                    "[serve] #{seq} prompt {prompt} (cached {cached}) gen {ng} finish {finish} calls [{}] {}",
+                    "[serve] #{seq} {} gen {ng} finish {finish} calls [{}] {}",
+                    format_serve_prompt_cache(prompt, cached, &timing.reuse),
                     p.calls.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(","),
                     timing.summary
                 );
@@ -6136,19 +6504,20 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                 if !calls.is_empty() {
                     msg["tool_calls"] = json!(calls);
                 }
-                return respond_with_timing(s, 200, &json!({"id": id, "object": "chat.completion", "model": model, "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage}).to_string(), &timing);
+                return respond_with_timing(s, seq, 200, &json!({"id": id, "inky_request_id": seq, "object": "chat.completion", "model": model, "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage}).to_string(), &timing);
             }
             Ev::Err(ref message) | Ev::Failed(ref message) => {
                 let (code, kind) =
                     if matches!(ev, Ev::Err(_)) { (400, "invalid_request_error") } else { (500, "server_error") };
                 turn.status(code, kind);
-                let error = json!({"error": {"type": kind, "message": message}});
+                turn.error_reason = Some(message.clone());
+                let error = json!({"inky_request_id": seq, "error": {"type": kind, "message": message}});
                 if stream {
                     let frame = format!("data: {error}\n\n");
                     s.write_all(frame.as_bytes())?;
                     return s.flush();
                 }
-                return respond(s, code, &error.to_string());
+                return respond(s, seq, code, &error.to_string());
             }
         }
     }
@@ -6160,8 +6529,8 @@ fn route_path(p: &str) -> String {
     p.split('?').next().unwrap_or("").trim_end_matches('/').to_string()
 }
 
-fn anthropic_error<W: Write + ?Sized>(s: &mut W, code: u16, kind: &str, msg: &str) -> std::io::Result<()> {
-    respond(s, code, &json!({"type": "error", "error": {"type": kind, "message": msg}}).to_string())
+fn anthropic_error<W: Write + ?Sized>(s: &mut W, seq: u64, code: u16, kind: &str, msg: &str) -> std::io::Result<()> {
+    respond(s, seq, code, &json!({"inky_request_id": seq, "type": "error", "error": {"type": kind, "message": msg}}).to_string())
 }
 
 fn render_messages(cx: &Ctx, req: &Value, limit: usize) -> Result<Vec<u32>, RenderError> {
@@ -6184,6 +6553,7 @@ fn messages_with_card<W: ClientWrite + ?Sized>(
     messages_with_principal(cx, req, card_id, card_id, None, None, s)
 }
 
+#[cfg(test)]
 fn messages_with_principal<W: ClientWrite + ?Sized>(
     cx: &Ctx,
     req: &Value,
@@ -6193,57 +6563,70 @@ fn messages_with_principal<W: ClientWrite + ?Sized>(
     tenant_ns: Option<&str>,
     s: &mut W,
 ) -> std::io::Result<()> {
+    messages_with_principal_seq(cx, req, card_id, owner_id, credential, tenant_ns, None, s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
+    cx: &Ctx,
+    req: &Value,
+    card_id: Option<&str>,
+    owner_id: Option<&str>,
+    credential: Option<&str>,
+    tenant_ns: Option<&str>,
+    req_seq: Option<u64>,
+    s: &mut W,
+) -> std::io::Result<()> {
     let req_start = Instant::now();
-    // every client-controlled field is checked here, never in the scheduler (the chat path's rule);
-    // refused requests (400 / 429 / pre-admission 499 / 503) never allocate a turn or clone `req` into the recorder.
+    let seq = req_seq.unwrap_or_else(|| next_request_seq(cx));
+    let mut bad = |m: String| {
+        let res = anthropic_error(s, seq, 400, "invalid_request_error", &m);
+        record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), 0, 400, "invalid_request", m, None, res.is_ok());
+        res
+    };
     if !req.is_object() {
-        return anthropic_error(s, 400, "invalid_request_error", "request body must be a JSON object");
+        return bad("request body must be a JSON object".into());
     }
     if let Err(message) = check_generation_controls(req, Route::Messages) {
-        return anthropic_error(s, 400, "invalid_request_error", &message);
+        return bad(message);
     }
     let max = match req.get("max_tokens") {
         None | Some(Value::Null) => {
-            return anthropic_error(s, 400, "invalid_request_error", "max_tokens is required");
+            return bad("max_tokens is required".into());
         }
         Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
             Some(n) if n > 0 && n <= MAX_CHAT_TOKEN_BUDGET => n,
             _ => {
-                return anthropic_error(
-                    s,
-                    400,
-                    "invalid_request_error",
-                    &format!("max_tokens must be between 1 and {MAX_CHAT_TOKEN_BUDGET}"),
-                );
+                return bad(format!("max_tokens must be between 1 and {MAX_CHAT_TOKEN_BUDGET}"));
             }
         },
     };
     let temp = match parse_request_temp(req) {
         Ok(v) => v,
-        Err(e) => return anthropic_error(s, 400, "invalid_request_error", &e),
+        Err(e) => return bad(e),
     };
     let top_p = match parse_request_top_p(req) {
         Ok(v) => v,
-        Err(e) => return anthropic_error(s, 400, "invalid_request_error", &e),
+        Err(e) => return bad(e),
     };
     let top_k = match parse_request_top_k(req) {
         Ok(v) => v,
-        Err(e) => return anthropic_error(s, 400, "invalid_request_error", &e),
+        Err(e) => return bad(e),
     };
     let stream = match parse_request_stream(req) {
         Ok(v) => v,
-        Err(e) => return anthropic_error(s, 400, "invalid_request_error", &e),
+        Err(e) => return bad(e),
     };
     let model = match parse_request_model(req) {
         Ok(v) => v,
-        Err(e) => return anthropic_error(s, 400, "invalid_request_error", &e),
+        Err(e) => return bad(e),
     };
     let explicit_seed = match parse_request_seed(req) {
         Ok(v) => v,
-        Err(e) => return anthropic_error(s, 400, "invalid_request_error", &e),
+        Err(e) => return bad(e),
     };
     if let Err(e) = anthropic_effort(req) {
-        return anthropic_error(s, 400, "invalid_request_error", &e);
+        return bad(e);
     }
     let thinking_budget = match req.get("thinking").and_then(|t| t.as_object()) {
         Some(obj) if obj.get("type").and_then(|v| v.as_str()) == Some("enabled") => obj
@@ -6257,36 +6640,47 @@ fn messages_with_principal<W: ClientWrite + ?Sized>(
         None | Some(Value::Null) => cx.loopcd_omega,
         Some(v) => match v.as_f64() {
             Some(w) if w.is_finite() && (0.0..=4.0).contains(&w) => w as f32,
-            _ => {
-                return anthropic_error(
-                    s,
-                    400,
-                    "invalid_request_error",
-                    "loopcd_omega must be a finite number between 0 and 4",
-                )
-            }
+            _ => return bad("loopcd_omega must be a finite number between 0 and 4".into()),
         },
     };
     let (permit, preprocess) = match cx.admit_for_render(|| s.client_gone()) {
         Ok(permits) => permits,
-        Err(AdmitError::Overloaded(e)) => return anthropic_overloaded(s, cx.admission.retry_after_secs(), e),
-        Err(AdmitError::ClientGone) => return Ok(()),
+        Err(AdmitError::Overloaded(e)) => {
+            let res = anthropic_overloaded(s, seq, cx.admission.retry_after_secs(), e);
+            record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), 0, 429, "overloaded", e, None, res.is_ok());
+            return res;
+        }
+        Err(AdmitError::ClientGone) => {
+            record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), 0, 499, "cancelled", "client disconnected in admission queue", Some("queue"), false);
+            return Ok(());
+        }
     };
     let prompt_limit = cx.ctx.saturating_sub(3);
     let rendered = render_messages(cx, req, prompt_limit);
-    drop(preprocess);
     let toks = match rendered {
-        Ok(t) => t,
+        Ok(t) => {
+            drop(preprocess);
+            t
+        }
         Err(e) => {
-            drop(permit);
-            let message = match e {
-                RenderError::Invalid(message) => message,
-                // Retain the numeric error format used by clients for reactive compaction.
+            let (prompt_tokens, finish_reason, message) = match e {
+                RenderError::Invalid(message) => {
+                    drop(preprocess);
+                    (0, "invalid_request", message)
+                }
+                // Retain the numeric error format used by clients for reactive compaction, with exact overflowing tokens.
                 RenderError::TooLong => {
-                    format!("prompt is too long: {} tokens > {prompt_limit} maximum", prompt_limit + 1)
+                    let full_len = render_messages(cx, req, MAX_OVERFLOW_PROMPT_TOKENS)
+                        .map(|v| v.len())
+                        .unwrap_or(prompt_limit + 1);
+                    drop(preprocess);
+                    (full_len, "context_overflow", format!("prompt is too long: {full_len} tokens > {prompt_limit} maximum"))
                 }
             };
-            return anthropic_error(s, 400, "invalid_request_error", &message);
+            drop(permit);
+            let res = anthropic_error(s, seq, 400, "invalid_request_error", &message);
+            record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), prompt_tokens, 400, finish_reason, message, None, res.is_ok());
+            return res;
         }
     };
     let prompt_len = toks.len();
@@ -6294,10 +6688,11 @@ fn messages_with_principal<W: ClientWrite + ?Sized>(
         Ok(m) => m,
         Err(e) => {
             drop(permit);
-            return anthropic_error(s, 400, "invalid_request_error", &e);
+            let res = anthropic_error(s, seq, 400, "invalid_request_error", &e);
+            record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), prompt_len, 400, "context_overflow", e, None, res.is_ok());
+            return res;
         }
     };
-    let seq = cx.seq.fetch_add(1, Ordering::Relaxed) + 1;
     let seed = cx.sampling.request_seed(explicit_seed, &toks, temp, top_p, max);
     let cache_namespace = derive_cache_namespace(
         cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce),
@@ -6326,10 +6721,17 @@ fn messages_with_principal<W: ClientWrite + ?Sized>(
     .with_tool_catalog(crate::json_grammar::ToolCatalog::from_request(req))
     .with_approx_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id);
     if enqueue(cx, job).is_err() {
-        return anthropic_error(s, 503, "api_error", "the scheduler stopped");
+        let msg = "the scheduler stopped";
+        let res = anthropic_error(s, seq, 503, "api_error", msg);
+        record_rejection(cx, "/v1/messages", card_id, seq, req_start, req.clone(), prompt_len, 503, "unavailable", msg, None, res.is_ok());
+        return res;
     }
-    record_delivery(cx, req, card_id, "/v1/messages", req_start, prompt_len, |turn| {
-        messages_stream_or_reply(cx, stream, &model, seq, prompt_len, rx, s, turn)
+    record_delivery(cx, seq, req, card_id, "/v1/messages", req_start, prompt_len, |turn| {
+        let res = messages_stream_or_reply(cx, stream, &model, seq, prompt_len, rx, s, turn);
+        if res.is_err() && s.response_timed_out() {
+            turn.timed_out = true;
+        }
+        res
     })
 }
 
@@ -6349,10 +6751,13 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
     let sp = cx.sp;
     let poll_interval = cx.stream_poll_interval;
     if stream {
-        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nX-Inky-Request-Id: {seq}\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(hdr.as_bytes())?;
         let start_ev = sse_text(
             "message_start",
-            &json!({"type": "message_start", "message": {"id": id, "type": "message", "role": "assistant",
+            &json!({"type": "message_start", "inky_request_id": seq, "message": {"id": id, "type": "message", "role": "assistant",
             "model": model, "content": [], "stop_reason": null, "stop_sequence": null,
             "usage": {"input_tokens": prompt_len, "output_tokens": 0}}}),
         );
@@ -6377,9 +6782,10 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     turn.status(500, "api_error");
+                    turn.error_reason = Some("the request was dropped".into());
                     let err_ev = sse_text(
                         "error",
-                        &json!({"type": "error", "error": {"type": "api_error", "message": "the request was dropped"}}),
+                        &json!({"inky_request_id": seq, "type": "error", "error": {"type": "api_error", "message": "the request was dropped"}}),
                     );
                     s.write_all(err_ev.as_bytes())?;
                     return s.flush();
@@ -6396,7 +6802,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     last_sse_write = Instant::now();
                 }
                 Ev::Tok(t) => {
-                    turn.token();
+                    turn.token_id(t, &sp, cx.tk.eos);
                     received += 1;
                     if received.is_multiple_of(16) && s.client_gone() {
                         turn.status(499, "cancelled");
@@ -6426,7 +6832,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     let stop = anthropic_stop_reason(bs.calls > 0, reason);
                     let reported_cached = if cx.cache_policy.hide_cached_tokens { 0 } else { cached };
                     turn.completed(prompt, ng, &timing, stop);
-                    eprintln!("[serve] #{seq} messages prompt {prompt} (cached {cached}) gen {ng} stop {stop} calls {calls} {}", timing.summary, calls = bs.calls);
+                    eprintln!("[serve] #{seq} messages {} gen {ng} stop {stop} calls {calls} {}", format_serve_prompt_cache(prompt, cached, &timing.reuse), timing.summary, calls = bs.calls);
                     let mut usage = streaming_delta_usage(prompt, reported_cached, ng);
                     add_replay_timings(turn.replay_metrics, &mut usage, &timing, cx.cache_policy.hide_cached_tokens);
                     let delta_ev = sse_text(
@@ -6442,21 +6848,23 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                 }
                 Ev::Err(e) => {
                     turn.status(400, "invalid_request_error");
+                    turn.error_reason = Some(e.clone());
                     for text in bs.close_all() {
                         s.write_all(text.as_bytes())?;
                     }
                     let err_ev = sse_text(
                         "error",
-                        &json!({"type": "error", "error": {"type": "invalid_request_error", "message": e}}),
+                        &json!({"inky_request_id": seq, "type": "error", "error": {"type": "invalid_request_error", "message": e}}),
                     );
                     s.write_all(err_ev.as_bytes())?;
                     return s.flush();
                 }
                 Ev::Failed(message) => {
                     turn.status(500, "api_error");
+                    turn.error_reason = Some(message.clone());
                     let err_ev = sse_text(
                         "error",
-                        &json!({"type": "error", "error": {"type": "api_error", "message": message}}),
+                        &json!({"inky_request_id": seq, "type": "error", "error": {"type": "api_error", "message": message}}),
                     );
                     s.write_all(err_ev.as_bytes())?;
                     return s.flush();
@@ -6477,7 +6885,8 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 turn.status(500, "api_error");
-                return anthropic_error(s, 500, "api_error", "the request was dropped");
+                turn.error_reason = Some("the request was dropped".into());
+                return anthropic_error(s, seq, 500, "api_error", "the request was dropped");
             }
         };
         match ev {
@@ -6488,7 +6897,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                 }
             }
             Ev::Tok(t) => {
-                turn.token();
+                turn.token_id(t, &sp, cx.tk.eos);
                 gen.push(t);
                 if gen.len().is_multiple_of(16) && s.client_gone() {
                     turn.status(499, "cancelled");
@@ -6502,14 +6911,16 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                 let reported_cached = if cx.cache_policy.hide_cached_tokens { 0 } else { cached };
                 turn.completed(prompt, ng, &timing, stop);
                 eprintln!(
-                    "[serve] #{seq} messages prompt {prompt} (cached {cached}) gen {ng} stop {stop} calls [{}] {}",
+                    "[serve] #{seq} messages {} gen {ng} stop {stop} calls [{}] {}",
+                    format_serve_prompt_cache(prompt, cached, &timing.reuse),
                     calls.join(","),
                     timing.summary
                 );
                 return respond_with_timing(
                     s,
+                    seq,
                     200,
-                    &json!({"id": id, "type": "message", "role": "assistant", "model": model,
+                    &json!({"id": id, "inky_request_id": seq, "type": "message", "role": "assistant", "model": model,
                     "content": content, "stop_reason": stop, "stop_sequence": null,
                     "usage": anthropic_usage(prompt, reported_cached, ng)})
                     .to_string(),
@@ -6518,23 +6929,32 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
             }
             Ev::Err(e) => {
                 turn.status(400, "invalid_request_error");
-                return anthropic_error(s, 400, "invalid_request_error", &e);
+                turn.error_reason = Some(e.clone());
+                return anthropic_error(s, seq, 400, "invalid_request_error", &e);
             }
             Ev::Failed(message) => {
                 turn.status(500, "api_error");
-                return anthropic_error(s, 500, "api_error", &message);
+                turn.error_reason = Some(message.clone());
+                return anthropic_error(s, seq, 500, "api_error", &message);
             }
         }
     }
 }
 
-/// The would-be prompt's token count; no lane is taken, nothing is generated.
+#[cfg(test)]
 fn count_tokens<W: Write + ?Sized>(cx: &Ctx, req: &Value, s: &mut W) -> std::io::Result<()> {
+    count_tokens_seq(cx, req, None, s)
+}
+
+/// The would-be prompt's token count; no lane is taken, nothing is generated.
+fn count_tokens_seq<W: Write + ?Sized>(cx: &Ctx, req: &Value, req_seq: Option<u64>, s: &mut W) -> std::io::Result<()> {
+    let seq = req_seq.unwrap_or_else(|| next_request_seq(cx));
     match render_messages(cx, req, MAX_COUNT_TOKENS) {
-        Ok(t) => respond(s, 200, &json!({"input_tokens": t.len()}).to_string()),
-        Err(RenderError::Invalid(e)) => anthropic_error(s, 400, "invalid_request_error", &e),
+        Ok(t) => respond(s, seq, 200, &json!({"input_tokens": t.len()}).to_string()),
+        Err(RenderError::Invalid(e)) => anthropic_error(s, seq, 400, "invalid_request_error", &e),
         Err(RenderError::TooLong) => anthropic_error(
             s,
+            seq,
             400,
             "invalid_request_error",
             &format!("prompt is too long to count: more than {MAX_COUNT_TOKENS} tokens"),
@@ -6627,9 +7047,10 @@ impl ConnConfig {
 #[cfg(test)]
 fn try_acquire_conn_slot<S: ConnIo>(cx: &Ctx, s: &mut S, cfg: &ConnConfig) -> Option<ConnectionSlot> {
     let Some(slot) = cx.conns.acquire_capped(s.peer_ip(), cfg.max_conns) else {
+        let seq = next_request_seq(cx);
         let _ = s.set_nonblocking_opt(true);
         let _ = s.set_write_timeout_opt(Some(cfg.client_write_timeout));
-        let _ = respond(s, 503, &json!({"error": {"message": "too many connections"}}).to_string());
+        let _ = respond(s, seq, 503, &json!({"inky_request_id": seq, "error": {"message": "too many connections"}}).to_string());
         return None;
     };
     if s.set_write_timeout_opt(Some(cfg.client_write_timeout)).is_err() {
@@ -6640,6 +7061,7 @@ fn try_acquire_conn_slot<S: ConnIo>(cx: &Ctx, s: &mut S, cfg: &ConnConfig) -> Op
 
 fn respond_header_or_body_error<W: Write + ?Sized>(
     s: &mut W,
+    seq: u64,
     path: &str,
     code: u16,
     message: &str,
@@ -6651,16 +7073,17 @@ fn respond_header_or_body_error<W: Write + ?Sized>(
             413 => "request_too_large",
             _ => "invalid_request_error",
         };
-        anthropic_error(s, code, kind, message)
+        anthropic_error(s, seq, code, kind, message)
     } else if code == 401 {
         respond(
             s,
+            seq,
             code,
-            &json!({"error": {"type": "authentication_error", "code": "invalid_api_key", "message": message}})
+            &json!({"inky_request_id": seq, "error": {"type": "authentication_error", "code": "invalid_api_key", "message": message}})
                 .to_string(),
         )
     } else {
-        respond(s, code, &json!({"error": {"message": message}}).to_string())
+        respond(s, seq, code, &json!({"inky_request_id": seq, "error": {"message": message}}).to_string())
     }
 }
 
@@ -6701,20 +7124,28 @@ fn handle_connection_with_guard<S: ConnIo>(
         Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
             drop(r);
             drop(unauth_guard);
-            let _ = respond(&mut s, 408, &json!({"error": {"message": "request header read timed out"}}).to_string());
+            let seq = next_request_seq(cx);
+            let _ = respond(&mut s, seq, 408, &json!({"inky_request_id": seq, "error": {"message": "request header read timed out"}}).to_string());
             return;
         }
         Err(_) => return,
     };
+    let seq = next_request_seq(cx);
+    let req_wall_start = Instant::now();
     if r.get_mut().remaining().is_err() {
         drop(r);
         drop(unauth_guard);
-        let _ = respond(&mut s, 408, &json!({"error": {"message": "request header read timed out"}}).to_string());
+        let _ = respond(&mut s, seq, 408, &json!({"inky_request_id": seq, "error": {"message": "request header read timed out"}}).to_string());
         return;
     }
     let path = route_path(&h.path);
     let method = h.method.clone();
     let route = route(&method, &path);
+    let gen_endpoint = match route {
+        Route::Chat => Some("/v1/chat/completions"),
+        Route::Messages => Some("/v1/messages"),
+        _ => None,
+    };
     let body_limit = if route == Route::CountTokens { cfg.max_count_body.min(cfg.max_body) } else { cfg.max_body };
     // Header checks (auth, Origin/Host/Content-Type on unkeyed servers, fixed Content-Length cap)
     // execute strictly before reading any request body bytes.
@@ -6730,7 +7161,17 @@ fn handle_connection_with_guard<S: ConnIo>(
     {
         drop(r);
         drop(unauth_guard);
-        let _ = respond_header_or_body_error(&mut s, &path, code, &message);
+        let res = respond_header_or_body_error(&mut s, seq, &path, code, &message);
+        // Unauthenticated 401/403/415 fail before authentication and never touch the recorder;
+        // authenticated 400 (bad namespace) and 413 (Content-Length > body_limit) on generation routes are recorded.
+        if let (Some(ep), 400 | 413) = (gen_endpoint, code) {
+            let marker = if code == 413 {
+                json!({"_body_too_large": true, "content_length": h.len})
+            } else {
+                json!({"_invalid_header": true})
+            };
+            record_rejection(cx, ep, h.card_id.as_deref(), seq, req_wall_start, marker, 0, code, "invalid_request", &message, None, res.is_ok());
+        }
         s.drain_on_error(clock);
         return;
     }
@@ -6741,9 +7182,10 @@ fn handle_connection_with_guard<S: ConnIo>(
     if matches!(route, Route::Models | Route::Health | Route::Metrics | Route::NotFound) {
         drop(r);
         let result = match route {
-            Route::Models => respond(&mut s, 200, &models_body()),
+            Route::Models => respond(&mut s, seq, 200, &models_body()),
             Route::Health if cx.admission.faults.health_status => respond(
                 &mut s,
+                seq,
                 503,
                 &json!({"ok": false, "error": {"message": "injected health-status fault"}}).to_string(),
             ),
@@ -6753,19 +7195,25 @@ fn handle_connection_with_guard<S: ConnIo>(
                         || h.api_key.as_deref().is_some_and(|a| same_key(a, k))
                 });
                 let (code, body) = health_response_with_auth(cx, clock.now(), authed_operator);
-                respond(&mut s, code, &body)
+                respond(&mut s, seq, code, &body)
             }
             // The header gate already demanded the operator key whenever one is configured.
-            Route::Metrics if cx.operator_key.is_some() => respond(&mut s, 200, &metrics_http_body(cx, clock.now())),
-            Route::Metrics => {
-                respond(&mut s, 404, &json!({"error": {"message": format!("no route {method} {path}")}}).to_string())
-            }
+            Route::Metrics if cx.operator_key.is_some() => respond(&mut s, seq, 200, &metrics_http_body(cx, clock.now())),
+            Route::Metrics => respond(
+                &mut s,
+                seq,
+                404,
+                &json!({"inky_request_id": seq, "error": {"message": format!("no route {method} {path}")}}).to_string(),
+            ),
             Route::NotFound if path.starts_with("/v1/messages") => {
-                anthropic_error(&mut s, 404, "not_found_error", &format!("no route {method} {path}"))
+                anthropic_error(&mut s, seq, 404, "not_found_error", &format!("no route {method} {path}"))
             }
-            Route::NotFound => {
-                respond(&mut s, 404, &json!({"error": {"message": format!("no route {method} {path}")}}).to_string())
-            }
+            Route::NotFound => respond(
+                &mut s,
+                seq,
+                404,
+                &json!({"inky_request_id": seq, "error": {"message": format!("no route {method} {path}")}}).to_string(),
+            ),
             _ => unreachable!("body routes are handled below"),
         };
         if let Err(e) = result {
@@ -6791,6 +7239,7 @@ fn handle_connection_with_guard<S: ConnIo>(
             None => {
                 let _ = anthropic_overloaded(
                     &mut s,
+                    seq,
                     cx.admission.retry_after_secs(),
                     "inky is busy: a token count is in progress",
                 );
@@ -6805,23 +7254,30 @@ fn handle_connection_with_guard<S: ConnIo>(
         Err(BodyError::Busy) => {
             let message = "inky is busy: the request body budget is full";
             let retry = cx.admission.retry_after_secs();
-            let _ = if anthropic {
-                anthropic_overloaded(&mut s, retry, message)
+            let res = if anthropic {
+                anthropic_overloaded(&mut s, seq, retry, message)
             } else {
-                openai_overloaded(&mut s, retry, message)
+                openai_overloaded(&mut s, seq, retry, message)
             };
+            if let Some(ep) = gen_endpoint {
+                record_rejection(cx, ep, h.card_id.as_deref(), seq, req_wall_start, json!({"_body_budget_busy": true}), 0, 429, "overloaded", message, None, res.is_ok());
+            }
             return;
         }
         Err(BodyError::Incomplete) => return,
         Err(e) => {
-            let (code, message) = match e {
-                BodyError::TooLarge => (413, format!("the body is over {body_limit} bytes")),
-                BodyError::TimedOut => (408, "request body read timed out".to_string()),
-                BodyError::Malformed(m) => (400, format!("malformed chunked body: {m}")),
-                BodyError::InvalidJson(e) => (400, e.to_string()),
+            let (code, marker, message) = match e {
+                BodyError::TooLarge => (413, json!({"_body_too_large": true}), format!("the body is over {body_limit} bytes")),
+                BodyError::TimedOut => (408, json!({"_body_timeout": true}), "request body read timed out".to_string()),
+                BodyError::Malformed(m) => (400, json!({"_invalid_body": true}), format!("malformed chunked body: {m}")),
+                BodyError::InvalidJson(e) => (400, json!({"_invalid_json": true}), e.to_string()),
                 BodyError::Busy | BodyError::Incomplete => unreachable!(),
             };
-            if let Err(e) = respond_header_or_body_error(&mut s, &path, code, &message) {
+            let res = respond_header_or_body_error(&mut s, seq, &path, code, &message);
+            if let (Some(ep), 400 | 413) = (gen_endpoint, code) {
+                record_rejection(cx, ep, h.card_id.as_deref(), seq, req_wall_start, marker, 0, code, "invalid_request", &message, None, res.is_ok());
+            }
+            if let Err(e) = res {
                 eprintln!("[serve] client: {e}");
             }
             s.drain_on_error(clock);
@@ -6834,9 +7290,9 @@ fn handle_connection_with_guard<S: ConnIo>(
     let tenant_ns = h.cache_namespace.as_deref();
     let mut writer = cfg.response_writer(&mut s);
     let result = match route {
-        Route::Chat => chat_with_principal(cx, &decoded.value, card_id, owner_id, credential, tenant_ns, &mut writer),
-        Route::Messages => messages_with_principal(cx, &decoded.value, card_id, owner_id, credential, tenant_ns, &mut writer),
-        Route::CountTokens => count_tokens(cx, &decoded.value, &mut writer),
+        Route::Chat => chat_with_principal_seq(cx, &decoded.value, card_id, owner_id, credential, tenant_ns, Some(seq), &mut writer),
+        Route::Messages => messages_with_principal_seq(cx, &decoded.value, card_id, owner_id, credential, tenant_ns, Some(seq), &mut writer),
+        Route::CountTokens => count_tokens_seq(cx, &decoded.value, Some(seq), &mut writer),
         _ => unreachable!("bodyless routes were handled above"),
     };
     drop(decoded);
@@ -7059,10 +7515,12 @@ fn spawn_accept_loop(l: TcpListener, bound_non_loopback: bool, cx: Arc<Ctx>, con
             let Some(unauth_guard) =
                 UnauthConnGuard::try_acquire(&cx.unauth_conns, enforce_unauth_cap, MAX_UNAUTH_CONNS)
             else {
+                let seq = next_request_seq(&cx);
                 let _ = respond(
                     &mut s,
+                    seq,
                     503,
-                    &json!({"error": {"message": "too many unauthenticated connections"}}).to_string(),
+                    &json!({"inky_request_id": seq, "error": {"message": "too many unauthenticated connections"}}).to_string(),
                 );
                 s.drain_on_error(conn_cfg.clock.as_ref());
                 continue;
@@ -7071,7 +7529,8 @@ fn spawn_accept_loop(l: TcpListener, bound_non_loopback: bool, cx: Arc<Ctx>, con
                 drop(unauth_guard);
                 // A rejected socket must never stall the listener while writing its reply.
                 if s.set_nonblocking(true).is_ok() {
-                    let _ = respond(&mut s, 503, &json!({"error": {"message": "too many connections"}}).to_string());
+                    let seq = next_request_seq(&cx);
+                    let _ = respond(&mut s, seq, 503, &json!({"inky_request_id": seq, "error": {"message": "too many connections"}}).to_string());
                 }
                 continue;
             };
@@ -11204,6 +11663,7 @@ mod tests {
             delivery_status: None,
             reuse: None,
             sched,
+            ..crate::record::ResponseMetrics::default()
         };
         let entry = |turn, response| crate::record::RecordEntry {
             schema_version: crate::record::SCHEMA_VERSION,
@@ -12696,7 +13156,7 @@ mod tests {
     }
 
     #[test]
-    fn recorder_ignores_refused_requests_and_preserves_contiguous_card_turns() {
+    fn recorder_records_authenticated_rejections_and_ignores_unauthenticated_401() {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(format!("serve-refused-rec-{}", std::process::id()));
@@ -12709,7 +13169,7 @@ mod tests {
         let mut cfg = test_conn_config(clock.clone());
         cfg.max_body = 256;
 
-        // Exercise 401, 413, 400 (malformed JSON), 400 (bad max_tokens), and 429 (queue full) with X-Inky-Card-Id.
+        // Unauthenticated 401 must NOT touch the recorder; authenticated 413/400/429 MUST be recorded.
         let post = |cx: &Ctx, auth: &str, body: &[u8]| {
             let head = format!(
                 "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8090\r\n{auth}X-Inky-Card-Id: card-clean\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -12721,6 +13181,9 @@ mod tests {
             String::from_utf8(written).unwrap()
         };
         assert!(post(&cx, "", b"{}").starts_with("HTTP/1.1 401 "));
+        assert_eq!(rec.queued_bytes(), 0);
+        assert_eq!(rec.written_count(), 0);
+
         assert!(post(&cx, "Authorization: Bearer secret\r\n", &vec![b'a'; 300]).starts_with("HTTP/1.1 413 "));
         assert!(post(&cx, "Authorization: Bearer secret\r\n", b"{not json").starts_with("HTTP/1.1 400 "));
         assert!(post(
@@ -12737,12 +13200,9 @@ mod tests {
         )
         .starts_with("HTTP/1.1 429 "));
         drop(held);
-
-        assert_eq!(rec.queued_bytes(), 0);
-        assert_eq!(rec.written_count(), 0);
         assert_eq!(rec.dropped_count(), 0);
 
-        // Now send two valid requests on `card-clean` and verify they record as turns 0 and 1.
+        // Send two valid 200 requests on `card-clean` and verify turns 0..5 are contiguous.
         let scheduler = std::thread::spawn(move || {
             for _ in 0..2 {
                 let job = jrx.recv().unwrap();
@@ -12772,10 +13232,26 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
         assert_eq!(files.len(), 1);
         let entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
-        assert_eq!(entries.len(), 2, "only admitted turns may be recorded");
-        assert_eq!(entries[0].card_id, "card-clean");
-        assert_eq!(entries[0].turn_index, 0);
-        assert_eq!(entries[1].turn_index, 1);
+        assert_eq!(entries.len(), 6, "4 authenticated rejections + 2 completed turns must be recorded");
+        for (idx, e) in entries.iter().enumerate() {
+            assert_eq!(e.card_id, "card-clean");
+            assert_eq!(e.turn_index, idx as u64);
+            assert!(e.response.request_id.is_some(), "missing request_id on turn {idx}");
+        }
+        assert_eq!(entries[0].response.status_code, 413);
+        assert_eq!(entries[0].response.finish_reason, "invalid_request");
+        assert!(entries[0].response.error_reason.is_some());
+        assert_eq!(entries[1].response.status_code, 400);
+        assert_eq!(entries[1].response.finish_reason, "invalid_request");
+        assert!(entries[1].response.error_reason.is_some());
+        assert_eq!(entries[2].response.status_code, 400);
+        assert_eq!(entries[2].response.finish_reason, "invalid_request");
+        assert!(entries[2].response.error_reason.as_deref().unwrap_or("").contains("max_tokens"));
+        assert_eq!(entries[3].response.status_code, 429);
+        assert_eq!(entries[3].response.finish_reason, "overloaded");
+        assert!(entries[3].response.error_reason.is_some());
+        assert_eq!(entries[4].response.status_code, 200);
+        assert_eq!(entries[5].response.status_code, 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16739,5 +17215,624 @@ mod tests {
             assert!(!obs.any_saved_start_missing, "approx_mode={approx_mode}");
             cache.shutdown(&mut pools);
         }
+    }
+
+    #[test]
+    fn rejected_context_overflow_and_stopped_scheduler_record_exact_prompt_tokens() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-overflow-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let (mut cx, jrx) = admission_test_ctx(2);
+        cx.ctx = 32;
+        cx.recorder = Some(rec.clone());
+
+        // 1. OpenAI /v1/chat/completions prompt exceeding `prompt_limit = 29` (hits `RenderError::TooLong`).
+        let long_chat = json!({
+            "max_tokens": 4,
+            "messages": [{"role": "user", "content": "alpha beta gamma ".repeat(16)}]
+        });
+        let expected_chat_len = render(&cx.tk, &cx.sp, &long_chat, &cx.effort).unwrap().len();
+        assert!(expected_chat_len > cx.ctx);
+        let mut resp1 = Vec::new();
+        chat_with_card(&cx, &long_chat, Some("card-ovf"), &mut resp1).unwrap();
+        let resp1_s = String::from_utf8(resp1).unwrap();
+        assert!(resp1_s.starts_with("HTTP/1.1 400 "), "{resp1_s}");
+
+        // 2. Anthropic /v1/messages prompt exceeding `prompt_limit = 29` (hits `RenderError::TooLong`).
+        let long_msg = json!({
+            "max_tokens": 4,
+            "messages": [{"role": "user", "content": "delta epsilon zeta ".repeat(16)}]
+        });
+        let expected_msg_len = render_messages(&cx, &long_msg, usize::MAX).unwrap().len();
+        assert!(expected_msg_len > cx.ctx);
+        let mut resp2 = Vec::new();
+        messages(&cx, &long_msg, &mut resp2).unwrap();
+        let resp2_s = String::from_utf8(resp2).unwrap();
+        assert!(resp2_s.starts_with("HTTP/1.1 400 "), "{resp2_s}");
+        assert!(
+            resp2_s.contains(&format!("{expected_msg_len} tokens >")),
+            "Anthropic overflow error must report real prompt token count: {resp2_s}"
+        );
+
+        // 3. Scheduler stopped -> 503 `unavailable` recorded with exact non-zero prompt_tokens.
+        cx.ctx = 64;
+        drop(jrx);
+        let short_chat = json!({"max_tokens": 2, "messages": [{"role": "user", "content": "hi"}]});
+        let expected_short_len = render(&cx.tk, &cx.sp, &short_chat, &cx.effort).unwrap().len();
+        let mut resp3 = Vec::new();
+        chat_with_card(&cx, &short_chat, Some("card-ovf"), &mut resp3).unwrap();
+        let resp3_s = String::from_utf8(resp3).unwrap();
+        assert!(resp3_s.starts_with("HTTP/1.1 503 "), "{resp3_s}");
+
+        drop(cx);
+        drop(rec);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        assert_eq!(files.len(), 1);
+        let entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].response.status_code, 400);
+        assert_eq!(entries[0].response.finish_reason, "context_overflow");
+        assert_eq!(entries[0].response.prompt_tokens, expected_chat_len);
+        assert!(entries[0].response.error_reason.is_some());
+        assert_eq!(entries[1].response.status_code, 400);
+        assert_eq!(entries[1].response.finish_reason, "context_overflow");
+        assert_eq!(entries[1].response.prompt_tokens, expected_msg_len);
+        assert!(entries[1].response.error_reason.is_some());
+        assert_eq!(entries[2].response.status_code, 503);
+        assert_eq!(entries[2].response.finish_reason, "unavailable");
+        assert_eq!(entries[2].response.prompt_tokens, expected_short_len);
+        assert_eq!(entries[2].response.error_reason.as_deref(), Some("the scheduler stopped"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thinking_and_answer_tokens_and_think_budget_are_recorded_per_turn_and_in_metrics() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-think-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let (mut cx, jrx) = admission_test_ctx(2);
+        cx.live.enable();
+        cx.recorder = Some(rec.clone());
+        let cx = Arc::new(cx);
+
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&cx.tk);
+        let sp = cx.sp;
+        let eos = cx.tk.eos;
+        let tok_a = cx.tk.encode("a", false)[0];
+        let tok_b = cx.tk.encode("b", false)[0];
+        let sched_live = cx.live.clone();
+        let scheduler = std::thread::spawn(move || {
+            // Turn 1: uncapped (thinking_budget = 0) -> 2 thinking body tokens + 3 answer body tokens.
+            let job1 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let pf1 = job1.toks.len();
+            let tb1 = job1.thinking_budget;
+            let mut active1 = Active {
+                pf_end: pf1,
+                n_past: pf1,
+                cached: 0,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 0,
+                restoring_target: None,
+                timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+                sampler: Sampler::new(1.0, 64, 0.95, 0.0, 1),
+                draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 1),
+                think: ThinkBudget::new(tb1),
+                tool_grammar: None,
+                pending: None,
+                emit_q: VecDeque::new(),
+                history: Vec::new(),
+                track_history: false,
+                job: job1,
+            };
+            let raw1 = [sp.msg_model, sp.c_think, tok_a, tok_a, sp.end, sp.msg_model, sp.c_text, tok_b, tok_b, tok_b, sp.end];
+            for raw in raw1 {
+                active1.commit_sampled_token_live(raw, &sp, &vocab, eos, &sched_live);
+                let obs = active1.pending.unwrap();
+                active1.gen += 1;
+                active1.job.out.send(Ev::Tok(obs)).unwrap();
+            }
+            active1.sync_live_progress();
+            active1
+                .job
+                .out
+                .send(Ev::Done { prompt: pf1, cached: 0, gen: active1.gen, reason: "stop", timing: Default::default() })
+                .unwrap();
+            drop(active1);
+
+            // Turn 2: capped at thinking_budget = 3 -> 4th thinking token forced to sp.end, then 2 answer tokens.
+            let job2 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let pf2 = job2.toks.len();
+            let tb2 = job2.thinking_budget;
+            let mut active2 = Active {
+                pf_end: pf2,
+                n_past: pf2,
+                cached: 0,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 0,
+                restoring_target: None,
+                timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+                sampler: Sampler::new(1.0, 64, 0.95, 0.0, 2),
+                draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 2),
+                think: ThinkBudget::new(tb2),
+                tool_grammar: None,
+                pending: None,
+                emit_q: VecDeque::new(),
+                history: Vec::new(),
+                track_history: false,
+                job: job2,
+            };
+            let raw2 = [sp.msg_model, sp.c_think, tok_a, tok_a, tok_a, tok_a, sp.msg_model, sp.c_text, tok_b, tok_b, sp.end];
+            for raw in raw2 {
+                active2.commit_sampled_token_live(raw, &sp, &vocab, eos, &sched_live);
+                let obs = active2.pending.unwrap();
+                active2.gen += 1;
+                active2.job.out.send(Ev::Tok(obs)).unwrap();
+            }
+            active2.sync_live_progress();
+            active2
+                .job
+                .out
+                .send(Ev::Done { prompt: pf2, cached: 0, gen: active2.gen, reason: "stop", timing: Default::default() })
+                .unwrap();
+            drop(active2);
+        });
+
+        let mut out1 = Vec::new();
+        chat_with_card(
+            &cx,
+            &json!({"max_tokens": 16, "thinking_budget": 0, "messages": [{"role": "user", "content": "hi"}]}),
+            Some("card-think"),
+            &mut out1,
+        )
+        .unwrap();
+        let mut out2 = Vec::new();
+        chat_with_card(
+            &cx,
+            &json!({"max_tokens": 16, "thinking_budget": 3, "messages": [{"role": "user", "content": "hi"}]}),
+            Some("card-think"),
+            &mut out2,
+        )
+        .unwrap();
+        scheduler.join().unwrap();
+
+        let sink = FakeSink::default();
+        let mut cadence = live::Cadence::new(Duration::from_secs(10));
+        let snap = snapshot_line(&cx, &mut cadence, live::SampleKind::Start, Instant::now(), 1_795_000_000_000, fixed_os(), &sink);
+        assert_eq!(snap["think_budget_hits_total"], 1);
+
+        drop(cx);
+        drop(rec);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        let entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].response.thinking_tokens, Some(2));
+        assert_eq!(entries[0].response.answer_tokens, Some(3));
+        assert_eq!(entries[0].response.think_budget_hit, Some(false));
+        assert_eq!(entries[0].response.think_budget_at, None);
+
+        assert_eq!(entries[1].response.thinking_tokens, Some(3));
+        assert_eq!(entries[1].response.answer_tokens, Some(2));
+        assert_eq!(entries[1].response.think_budget_hit, Some(true));
+        assert_eq!(entries[1].response.think_budget_at, Some(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_id_echoes_across_headers_sse_json_errors_and_recorder() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-reqid-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let clock = FakeServeClock::auto_advancing();
+        let (mut cx, jrx) = admission_test_ctx_with_clock(1, 0, Duration::from_millis(10), 2, clock.clone());
+        cx.key = Some("secret".into());
+        cx.request_fairness = true;
+        cx.recorder = Some(rec.clone());
+        let cx = Arc::new(cx);
+        let cfg = test_conn_config(clock.clone());
+
+        let send_http = |method: &str, path: &str, auth: &str, body: &[u8]| -> (String, String) {
+            let head = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:8090\r\n{auth}X-Inky-Card-Id: card-reqid\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let (io, st) = ScriptedConnIo::new(head, body.to_vec(), clock.clone());
+            serve_one_connection(&cx, io, &cfg);
+            let raw = String::from_utf8(st.lock().unwrap().written.clone()).unwrap();
+            let (hdrs, b) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+            (hdrs.to_string(), b.to_string())
+        };
+        let extract_header_id = |hdrs: &str| -> u64 {
+            hdrs.lines()
+                .find_map(|l| l.strip_prefix("X-Inky-Request-Id: "))
+                .expect("missing X-Inky-Request-Id header")
+                .trim()
+                .parse::<u64>()
+                .expect("numeric X-Inky-Request-Id")
+        };
+
+        // 1. /health carries X-Inky-Request-Id header while keeping /health JSON body free of inky_request_id.
+        let (h_hdrs, h_body) = send_http("GET", "/health", "", b"");
+        let id_health = extract_header_id(&h_hdrs);
+        assert!(id_health >= 1);
+        let h_json: Value = serde_json::from_str(&h_body).unwrap();
+        assert!(h_json.get("inky_request_id").is_none(), "/health body schema must stay untouched: {h_body}");
+
+        // 2. 401, 404, 400, and 429 JSON error bodies carry matching X-Inky-Request-Id and inky_request_id.
+        let (e401_h, e401_b) = send_http("POST", "/v1/chat/completions", "", b"{}");
+        let id_401 = extract_header_id(&e401_h);
+        assert_eq!(serde_json::from_str::<Value>(&e401_b).unwrap()["inky_request_id"].as_u64(), Some(id_401));
+
+        let (e404_h, e404_b) = send_http("GET", "/v1/unknown", "Authorization: Bearer secret\r\n", b"");
+        let id_404 = extract_header_id(&e404_h);
+        assert_eq!(serde_json::from_str::<Value>(&e404_b).unwrap()["inky_request_id"].as_u64(), Some(id_404));
+
+        let (e400_h, e400_b) = send_http(
+            "POST",
+            "/v1/chat/completions",
+            "Authorization: Bearer secret\r\n",
+            br#"{"max_tokens":0,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let id_400 = extract_header_id(&e400_h);
+        assert_eq!(serde_json::from_str::<Value>(&e400_b).unwrap()["inky_request_id"].as_u64(), Some(id_400));
+
+        let held = cx.admission.try_acquire().unwrap();
+        let (e429_h, e429_b) = send_http(
+            "POST",
+            "/v1/messages",
+            "x-api-key: secret\r\n",
+            br#"{"max_tokens":4,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        drop(held);
+        let id_429 = extract_header_id(&e429_h);
+        assert_eq!(serde_json::from_str::<Value>(&e429_b).unwrap()["inky_request_id"].as_u64(), Some(id_429));
+
+        // 3. Streaming + non-streaming 200 on both /v1/chat/completions and /v1/messages.
+        let sched_sp = cx.sp;
+        let sched_tok = cx.tk.encode("ok", false)[0];
+        let scheduler = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok(job) = jrx.recv_timeout(Duration::from_secs(5)) else { break };
+                job.out.fair(|sched, now| {
+                    sched.admit(0, now);
+                    sched.mark_runnable(crate::fairness::Phase::Decode, job.toks.len(), job.toks.len(), now);
+                    sched.finish(now);
+                });
+                job.out.send(Ev::Tok(sched_sp.msg_model)).unwrap();
+                job.out.send(Ev::Tok(sched_sp.c_text)).unwrap();
+                job.out.send(Ev::Tok(sched_tok)).unwrap();
+                job.out.send(Ev::Tok(sched_sp.end)).unwrap();
+                let timing = TimingSnapshot { sched: job.out.fair_snapshot(), ..Default::default() };
+                job.out
+                    .send(Ev::Done { prompt: job.toks.len(), cached: 0, gen: 4, reason: "stop", timing })
+                    .unwrap();
+            }
+        });
+
+        let (cs_h, cs_b) = send_http(
+            "POST",
+            "/v1/chat/completions",
+            "Authorization: Bearer secret\r\n",
+            br#"{"max_tokens":4,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let id_cs = extract_header_id(&cs_h);
+        let first_sse_line = cs_b.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+        let first_sse: Value = serde_json::from_str(first_sse_line).unwrap();
+        assert_eq!(first_sse["inky_request_id"].as_u64(), Some(id_cs));
+
+        let (cj_h, cj_b) = send_http(
+            "POST",
+            "/v1/chat/completions",
+            "Authorization: Bearer secret\r\n",
+            br#"{"max_tokens":4,"stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let id_cj = extract_header_id(&cj_h);
+        assert_eq!(serde_json::from_str::<Value>(&cj_b).unwrap()["inky_request_id"].as_u64(), Some(id_cj));
+
+        let (ms_h, ms_b) = send_http(
+            "POST",
+            "/v1/messages",
+            "x-api-key: secret\r\n",
+            br#"{"max_tokens":4,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let id_ms = extract_header_id(&ms_h);
+        let msg_start_line = ms_b.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+        let msg_start: Value = serde_json::from_str(msg_start_line).unwrap();
+        assert_eq!(msg_start["type"], "message_start");
+        assert_eq!(msg_start["inky_request_id"].as_u64(), Some(id_ms));
+
+        let (mj_h, mj_b) = send_http(
+            "POST",
+            "/v1/messages",
+            "x-api-key: secret\r\n",
+            br#"{"max_tokens":4,"stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let id_mj = extract_header_id(&mj_h);
+        assert_eq!(serde_json::from_str::<Value>(&mj_b).unwrap()["inky_request_id"].as_u64(), Some(id_mj));
+
+        scheduler.join().unwrap();
+        drop(cx);
+        drop(rec);
+
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        let entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[0].response.request_id, Some(id_400));
+        assert_eq!(entries[1].response.request_id, Some(id_429));
+        for (entry, want_id) in entries[2..].iter().zip([id_cs, id_cj, id_ms, id_mj]) {
+            assert_eq!(entry.response.request_id, Some(want_id));
+            assert_eq!(entry.response.sched.as_ref().unwrap().req, want_id);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_499_and_response_timeout_record_live_progress_and_named_cause() {
+        struct ControlledGoneWriter {
+            gone: Arc<AtomicBool>,
+            buf: Vec<u8>,
+        }
+        impl Write for ControlledGoneWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl ClientWrite for ControlledGoneWriter {
+            fn client_gone(&self) -> bool {
+                self.gone.load(Ordering::Acquire)
+            }
+        }
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-499-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let clock = FakeServeClock::auto_advancing();
+        let (mut cx, jrx) = admission_test_ctx_with_clock(2, 2, Duration::from_millis(50), 2, clock.clone());
+        cx.recorder = Some(rec.clone());
+        let cx = Arc::new(cx);
+
+        // 1. Mid-prefill client disconnect (`499`, `finish_reason: "cancelled"`, `cancel_phase: "prefill"`).
+        let gone1 = Arc::new(AtomicBool::new(false));
+        let gone1_sched = gone1.clone();
+        let gone2 = Arc::new(AtomicBool::new(false));
+        let gone2_sched = gone2.clone();
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&cx.tk);
+        let sp = cx.sp;
+        let eos = cx.tk.eos;
+        let tok_a = cx.tk.encode("a", false)[0];
+        let tok_b = cx.tk.encode("b", false)[0];
+        let sched_live = cx.live.clone();
+        let sched_clock = clock.clone();
+        let scheduler = std::thread::spawn(move || {
+            let job1 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let pf1 = job1.toks.len();
+            assert!(pf1 >= 5);
+            let q1 = Instant::now();
+            let mut timing1 = Counters::new(q1).admit(q1 + Duration::from_millis(7), q1);
+            timing1.prep = Duration::from_millis(3);
+            timing1.prefill.add(2, Duration::from_millis(42));
+            timing1.reuse = timing::ReuseSnapshot {
+                source: "exact",
+                common_prefix: 2,
+                restore_at: 2,
+                prefilled_rows: 2,
+                restore_ms: 3,
+                owner_bound: true,
+                miss_reason: "hit_shared_prefix",
+                first_divergent_pos: None,
+            };
+            let active1 = Active {
+                pf_end: pf1,
+                n_past: 4,
+                cached: 2,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 0,
+                restoring_target: None,
+                timing: timing1,
+                sampler: Sampler::new(1.0, 64, 0.95, 0.0, 1),
+                draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 1),
+                think: ThinkBudget::new(0),
+                tool_grammar: None,
+                pending: None,
+                emit_q: VecDeque::new(),
+                history: Vec::new(),
+                track_history: false,
+                job: job1,
+            };
+            active1.sync_live_progress();
+            gone1_sched.store(true, Ordering::Release);
+            let _ = active1.job.out.send(Ev::Alive);
+            drop(active1);
+
+            // 2. Mid-decode client disconnect (`499`, `finish_reason: "cancelled"`, `cancel_phase: "decode"`).
+            let job2 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let pf2 = job2.toks.len();
+            let q2 = Instant::now();
+            let mut timing2 = Counters::new(q2).admit(q2 + Duration::from_millis(5), q2);
+            timing2.prefill.add(pf2, Duration::from_millis(19));
+            timing2.generation.add(6, Duration::from_millis(33));
+            let mut active2 = Active {
+                pf_end: pf2,
+                n_past: pf2 + 6,
+                cached: 0,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 0,
+                restoring_target: None,
+                timing: timing2,
+                sampler: Sampler::new(1.0, 64, 0.95, 0.0, 2),
+                draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 2),
+                think: ThinkBudget::new(0),
+                tool_grammar: None,
+                pending: None,
+                emit_q: VecDeque::new(),
+                history: Vec::new(),
+                track_history: false,
+                job: job2,
+            };
+            for raw in [sp.msg_model, sp.c_think, tok_a, sp.end, sp.c_text, tok_b] {
+                active2.commit_sampled_token_live(raw, &sp, &vocab, eos, &sched_live);
+                let obs = active2.pending.unwrap();
+                active2.gen += 1;
+                active2.job.out.send(Ev::Tok(obs)).unwrap();
+            }
+            active2.sync_live_progress();
+            gone2_sched.store(true, Ordering::Release);
+            let _ = active2.job.out.send(Ev::Alive);
+            drop(active2);
+
+            // 3. StreamDeadlineWriter `stream_total_timeout` expiry (`finish_reason: "response_timeout"`).
+            let job3 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let pf3 = job3.toks.len();
+            let q3 = Instant::now();
+            let mut timing3 = Counters::new(q3).admit(q3 + Duration::from_millis(2), q3);
+            timing3.prefill.add(pf3, Duration::from_millis(11));
+            timing3.generation.add(1, Duration::from_millis(10_000));
+            let active3 = Active {
+                pf_end: pf3,
+                n_past: pf3 + 1,
+                cached: 0,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 1,
+                restoring_target: None,
+                timing: timing3,
+                sampler: Sampler::new(1.0, 64, 0.95, 0.0, 3),
+                draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 3),
+                think: ThinkBudget::new(0),
+                tool_grammar: None,
+                pending: None,
+                emit_q: VecDeque::new(),
+                history: Vec::new(),
+                track_history: false,
+                job: job3,
+            };
+            active3.sync_live_progress();
+            sched_clock.advance(Duration::from_secs(11));
+            let _ = active3.job.out.send(Ev::Alive);
+        });
+
+        let mut w1 = ControlledGoneWriter { gone: gone1, buf: Vec::new() };
+        chat_with_card(
+            &cx,
+            &json!({"max_tokens": 8, "stream": true, "messages": [{"role": "user", "content": "hello world mid prefill"}]}),
+            Some("card-499"),
+            &mut w1,
+        )
+        .unwrap();
+
+        let mut w2 = ControlledGoneWriter { gone: gone2, buf: Vec::new() };
+        chat_with_card(
+            &cx,
+            &json!({"max_tokens": 8, "stream": true, "messages": [{"role": "user", "content": "hello mid decode"}]}),
+            Some("card-499"),
+            &mut w2,
+        )
+        .unwrap();
+
+        let mut cfg = test_conn_config(clock.clone());
+        cfg.stream_total_timeout = Duration::from_secs(10);
+        let body3 = br#"{"max_tokens":8,"stream":true,"messages":[{"role":"user","content":"timeout test"}]}"#;
+        let head3 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nX-Inky-Card-Id: card-499\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body3.len()
+        );
+        let (io3, _st3) = ScriptedConnIo::new(head3, body3.to_vec(), clock.clone());
+        serve_one_connection(&cx, io3, &cfg);
+
+        scheduler.join().unwrap();
+        drop(cx);
+        drop(rec);
+
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        let entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(entries.len(), 3);
+
+        assert_eq!(entries[0].response.status_code, 499);
+        assert_eq!(entries[0].response.finish_reason, "cancelled");
+        assert_eq!(entries[0].response.cancel_phase.as_deref(), Some("prefill"));
+        assert!(entries[0].response.queue_ms >= 7, "got queue_ms={}", entries[0].response.queue_ms);
+        assert_eq!(entries[0].response.prefill_ms, 42);
+        assert_eq!(entries[0].response.prefilled_tokens, Some(4));
+        assert_eq!(entries[0].response.reuse.as_ref().unwrap()["restore_at"], 2);
+
+        assert_eq!(entries[1].response.status_code, 499);
+        assert_eq!(entries[1].response.finish_reason, "cancelled");
+        assert_eq!(entries[1].response.cancel_phase.as_deref(), Some("decode"));
+        assert!(entries[1].response.queue_ms >= 5);
+        assert_eq!(entries[1].response.prefill_ms, 19);
+        assert_eq!(entries[1].response.decode_ms, 33);
+        assert_eq!(entries[1].response.completion_tokens, 6);
+        assert_eq!(entries[1].response.thinking_tokens, Some(1));
+        assert_eq!(entries[1].response.answer_tokens, Some(1));
+
+        assert_eq!(entries[2].response.status_code, 499);
+        assert_eq!(entries[2].response.finish_reason, "response_timeout");
+        assert_eq!(entries[2].response.cancel_phase.as_deref(), Some("decode"));
+        assert!(entries[2].response.error_reason.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_log_cached_tokens_reports_reuse_restore_at_while_http_usage_stays_exact() {
+        let approx_reuse = timing::ReuseSnapshot {
+            source: "approx",
+            common_prefix: 0,
+            restore_at: 6208,
+            prefilled_rows: 1984,
+            restore_ms: 4,
+            owner_bound: true,
+            miss_reason: "hit_approx_branch",
+            first_divergent_pos: Some(4096),
+        };
+        assert_eq!(
+            format_serve_prompt_cache(8192, 0, &approx_reuse),
+            "prompt 8192 (cached 6208)"
+        );
+
+        let (cx, jrx) = admission_test_ctx(1);
+        let scheduler = std::thread::spawn(move || {
+            let job = jrx.recv().unwrap();
+            let timing = TimingSnapshot {
+                queue_ms: 1,
+                prefill_ms: 5,
+                decode_ms: 2,
+                summary: "test".into(),
+                reuse: timing::ReuseSnapshot {
+                    source: "approx",
+                    common_prefix: 0,
+                    restore_at: 24,
+                    prefilled_rows: 8,
+                    restore_ms: 1,
+                    owner_bound: true,
+                    miss_reason: "hit_approx_branch",
+                    first_divergent_pos: Some(12),
+                },
+                sched: None,
+            };
+            job.out
+                .send(Ev::Done { prompt: 32, cached: 0, gen: 1, reason: "stop", timing })
+                .unwrap();
+        });
+        let mut resp = Vec::new();
+        chat(&cx, &json!({"max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]}), &mut resp).unwrap();
+        scheduler.join().unwrap();
+        let raw = String::from_utf8(resp).unwrap();
+        let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
     }
 }
