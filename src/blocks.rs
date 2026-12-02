@@ -604,9 +604,10 @@ pub enum PrefillArithMode {
     /// with simdgroup prefill attention.
     MppTensorF32Simd,
     /// Metal 4 MPP half-precision GEMMs (`use_mpp && hgemm`) with deterministic simdgroup prefill attention
-    /// (`--exact`, `--kv8`, or `INK_NO_TC_ATTN`).
+    /// (`--exact` or `INK_NO_TC_ATTN`).
     MppHalfSimd,
-    /// Metal 4 MPP half-precision GEMMs (`use_mpp && hgemm`) with Apple M5 tensor-core prefill attention.
+    /// Metal 4 MPP half-precision GEMMs (`use_mpp && hgemm`) with Apple M5 tensor-core prefill attention
+    /// (FP16, `--kv8`, and `--kv4` unless `--exact` or `INK_NO_TC_ATTN` is active).
     MppHalfTensorCore,
 }
 
@@ -5657,5 +5658,31 @@ mod tests {
             }
         }
         assert_eq!(parses(), before, "an in-slot offset lookup parsed the Metal sources again");
+    }
+
+    #[test]
+    fn kv8_prefill_arith_mode_uses_tensor_core_until_exact_or_no_tc_attn() {
+        use crate::engine::Engine;
+
+        assert!(Engine::effective_tc_attn(true, true, true, false, false));
+        let kv8_tc = Engine::prefill_arith_mode_from_parts(true, true, true, false, false);
+        assert_eq!(kv8_tc, PrefillArithMode::MppHalfTensorCore);
+        assert_eq!(kv8_tc.fingerprint_tag(), 0x494E_4B59_4854_5632);
+        assert_eq!(kv8_tc.spill_marker_line(), "prefill-arith-v2 m5-mpp-f16-tc-attn");
+
+        assert!(!Engine::effective_tc_attn(true, true, true, true, false));
+        assert_eq!(
+            Engine::prefill_arith_mode_from_parts(true, true, true, true, false),
+            PrefillArithMode::MppHalfSimd
+        );
+        assert!(!Engine::effective_tc_attn(true, true, true, false, true));
+        assert_eq!(
+            Engine::prefill_arith_mode_from_parts(true, true, true, false, true),
+            PrefillArithMode::MppHalfSimd
+        );
+        assert_ne!(
+            PrefillArithMode::MppHalfTensorCore.persisted_model_fingerprint(0xCAFE_BABE_1234_5678),
+            PrefillArithMode::MppHalfSimd.persisted_model_fingerprint(0xCAFE_BABE_1234_5678)
+        );
     }
 }

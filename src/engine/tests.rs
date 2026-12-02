@@ -1214,6 +1214,9 @@ fn metal_shader_declarations_and_compiler_validation() {
         let kv4_full_src = format!("#define KV4 1\n#define KV4_DC_OFF 256u\n{full_src}");
         compile_in_mem(MTLLanguageVersion::Version4_0, &kv4_full_src, true)
             .unwrap_or_else(|e| panic!("Metal 4.0 KV4 compile failed:\n{e}"));
+        let kv8_full_src = format!("#define KV8 1\n{full_src}");
+        compile_in_mem(MTLLanguageVersion::Version4_0, &kv8_full_src, true)
+            .unwrap_or_else(|e| panic!("Metal 4.0 KV8 compile failed:\n{e}"));
 
         // Verify the non-MPP Metal 3.2 shader path (`#define NO_MPP 1`, used on Apple M3 Ultra and `--no-mpp`)
         // compiles cleanly and exposes every kernel in `KERNELS_NON_MPP`.
@@ -4056,7 +4059,19 @@ fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
     // across a fixed 3-prompt set on BOTH Layer 3 (`Layer3Pool`) and Layer 2 (`Layer2` / `encode_step`).
     // -------------------------------------------------------------------------
     let eval_fixed_prompt_hashes = |kv8: bool, sparse_topk: Option<usize>| -> (u64, u64) {
-        // The FP16 hashes predate v2.0.2's tensor-core prefill attention, which only `--exact` turns off.
+        // Both FP16 and KV8 hashes predate tensor-core prefill attention (`--exact` for FP16, `INK_NO_TC_ATTN=1` for KV8).
+        struct NoTcGuard(bool);
+        impl Drop for NoTcGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    std::env::remove_var("INK_NO_TC_ATTN");
+                }
+            }
+        }
+        if kv8 {
+            std::env::set_var("INK_NO_TC_ATTN", "1");
+        }
+        let _no_tc = NoTcGuard(kv8);
         let _mode = crate::engine::ExactScope::set(!kv8);
         let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
             .expect("prepare Inkling-2-Mini")
@@ -6883,4 +6898,655 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
             }
         }
     }
+}
+
+
+#[test]
+fn kv8_tc_prefill_shader_staging_and_arith_knobs_invariants() {
+    use crate::blocks::PrefillArithMode;
+
+    // 1. Exhaustively verify `effective_tc_attn` and `prefill_arith_mode_from_parts` across all 32 flag tuples.
+    for use_mpp in [false, true] {
+        for hgemm in [false, true] {
+            for kv8 in [false, true] {
+                for exact in [false, true] {
+                    for no_tc_attn in [false, true] {
+                        let want_tc = use_mpp && hgemm && !exact && !no_tc_attn;
+                        assert_eq!(
+                            Engine::effective_tc_attn(use_mpp, hgemm, kv8, exact, no_tc_attn),
+                            want_tc,
+                            "effective_tc_attn mismatch at ({use_mpp}, {hgemm}, {kv8}, {exact}, {no_tc_attn})"
+                        );
+                        let want_mode = if !use_mpp {
+                            PrefillArithMode::Metal3SimdF32
+                        } else if !hgemm {
+                            PrefillArithMode::MppTensorF32Simd
+                        } else if want_tc {
+                            PrefillArithMode::MppHalfTensorCore
+                        } else {
+                            PrefillArithMode::MppHalfSimd
+                        };
+                        assert_eq!(
+                            Engine::prefill_arith_mode_from_parts(use_mpp, hgemm, kv8, exact, no_tc_attn),
+                            want_mode
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Verify `k_attn_tc_fixed_blk` and `k_attn_tc_fixed_b` implement real `#elif defined(KV8)` tile staging
+    //    and the exact interior-tile fast path (no `#ifdef KV8` no-op stubs), while decode TC kernels keep stubs.
+    let prefill_src = include_str!("../prefill.metal");
+    let slice_kernel = |kname: &str| -> &str {
+        let anchor = format!("kernel void {kname}(");
+        let idx = prefill_src.find(&anchor).expect("kernel must exist in prefill.metal");
+        let rest = &prefill_src[idx..];
+        let end = rest[1..].find("\nkernel void ").map_or(rest.len(), |p| p + 1);
+        &rest[..end]
+    };
+    for kname in ["k_attn_tc_fixed_blk", "k_attn_tc_fixed_b"] {
+        let ksrc = slice_kernel(kname);
+        assert!(
+            !ksrc.contains("(void) PB; (void) A;"),
+            "{kname} must not compile to an empty #ifdef KV8 no-op stub"
+        );
+        assert!(
+            ksrc.contains("#elif defined(KV8)") && ksrc.contains("kv_vscale(") && ksrc.contains("packed_char4"),
+            "{kname} must stage KV8 rows via kv_vscale and packed_char4 into u_ks.kv4"
+        );
+        assert!(
+            ksrc.contains("const bool tile_interior = all_live_tg"),
+            "{kname} must include the exact interior-tile fast path"
+        );
+    }
+    for dec_k in ["k_attn_tc_dec", "k_attn_tc_dec_solo", "k_attn_tc_grp_dec", "k_attn_tc_sparse_dec"] {
+        assert!(
+            slice_kernel(dec_k).contains("#ifdef KV8"),
+            "decode kernel {dec_k} must retain its #ifdef KV8 guard"
+        );
+    }
+
+    // 3. Exhaustively verify on CPU that whenever `tile_interior` holds, every `(r, lane)` in `16 x 32` is unmasked.
+    for &nr in &[1u32, 15, 16] {
+        for &window in &[0u32, 1024] {
+            for &full_budget in &[0u32, 2048] {
+                if window != 0 && full_budget != 0 {
+                    continue;
+                }
+                for &pos0 in &[0u32, 48, 1020, 2045, 4096] {
+                    let kps = 256u32;
+                    for tg_x in 0u32..20 {
+                        let mut p_lo_r = [0u32; 16];
+                        let mut p_hi_r = [0u32; 16];
+                        let mut live_r = [false; 16];
+                        let split_start: u32;
+                        let mut gap_end = 0u32;
+                        let mut k_min_tg = u32::MAX;
+                        let mut p_max_tg = 0u32;
+                        if window == 0 && full_budget > 0 {
+                            let eff_nr = 1u32;
+                            let pos = pos0;
+                            let p_hi = pos + 1;
+                            if p_hi > full_budget {
+                                let recent_start = p_hi - (full_budget - 64);
+                                let rlo = recent_start / kps;
+                                let sp_hi = pos / kps;
+                                let count = if rlo == 0 { sp_hi + 1 } else { 1 + (sp_hi - rlo + 1) };
+                                if tg_x >= count {
+                                    continue;
+                                }
+                                let abs_sp = if rlo == 0 || tg_x == 0 { tg_x } else { rlo + tg_x - 1 };
+                                split_start = abs_sp * kps;
+                                p_lo_r[0] = if abs_sp > 0 { recent_start } else { 0 };
+                                p_hi_r[0] = if abs_sp == 0 && rlo > 0 { p_hi.min(64) } else { p_hi.min(split_start + kps) };
+                                if abs_sp == 0 && rlo == 0 {
+                                    gap_end = recent_start;
+                                }
+                                live_r[0] = split_start < p_hi_r[0];
+                            } else {
+                                split_start = tg_x * kps;
+                                if split_start >= p_hi {
+                                    continue;
+                                }
+                                p_lo_r[0] = 0;
+                                p_hi_r[0] = p_hi.min(split_start + kps);
+                                live_r[0] = true;
+                            }
+                            if live_r[0] {
+                                k_min_tg = p_lo_r[0];
+                                p_max_tg = p_hi_r[0];
+                            }
+                            let _ = eff_nr;
+                        } else {
+                            let p_hi_0 = pos0 + 1;
+                            let p_lo_0 = if window != 0 && p_hi_0 > window { p_hi_0 - window } else { 0 };
+                            let abs_sp = (p_lo_0 / kps) + tg_x;
+                            split_start = abs_sp * kps;
+                            let split_lim = split_start + kps;
+                            for r in 0..16u32 {
+                                if r < nr {
+                                    let pos = pos0 + r;
+                                    let p_hi = pos + 1;
+                                    let plo = if window != 0 && p_hi > window { p_hi - window } else { 0 };
+                                    let sp_base = plo / kps;
+                                    let lv = (abs_sp >= sp_base) && (split_start < p_hi);
+                                    live_r[r as usize] = lv;
+                                    p_lo_r[r as usize] = plo;
+                                    p_hi_r[r as usize] = p_hi.min(split_lim);
+                                    if lv {
+                                        k_min_tg = k_min_tg.min(plo);
+                                        p_max_tg = p_max_tg.max(p_hi_r[r as usize]);
+                                    }
+                                }
+                            }
+                        }
+                        if p_max_tg == 0 {
+                            continue;
+                        }
+                        let eff_nr = if window == 0 && full_budget > 0 { 1 } else { nr };
+                        let mut all_live_tg = eff_nr == 16;
+                        let mut max_p_lo_tg = 0u32;
+                        let mut min_p_hi_tg = u32::MAX;
+                        for r in 0..eff_nr as usize {
+                            if live_r[r] {
+                                max_p_lo_tg = max_p_lo_tg.max(p_lo_r[r]);
+                                min_p_hi_tg = min_p_hi_tg.min(p_hi_r[r]);
+                            } else {
+                                all_live_tg = false;
+                            }
+                        }
+                        let mut kc = split_start;
+                        while kc < p_max_tg {
+                            if kc + 32 > k_min_tg && !(gap_end > 0 && kc >= 64 && kc + 32 <= gap_end) {
+                                let nk = 32u32.min(p_max_tg - kc);
+                                let tile_interior = all_live_tg
+                                    && nk == 32
+                                    && kc >= max_p_lo_tg
+                                    && kc + 32 <= min_p_hi_tg
+                                    && (gap_end == 0 || kc + 32 <= 64 || kc >= gap_end);
+                                let mut all_valid = eff_nr == 16;
+                                for r in 0..eff_nr as usize {
+                                    for lane in 0..32u32 {
+                                        let kp = kc + lane;
+                                        let valid = live_r[r]
+                                            && lane < nk
+                                            && kp >= p_lo_r[r]
+                                            && kp < p_hi_r[r]
+                                            && (gap_end == 0 || kp < 64 || kp >= gap_end);
+                                        if !valid {
+                                            all_valid = false;
+                                        }
+                                    }
+                                }
+                                assert_eq!(
+                                    tile_interior, all_valid,
+                                    "tile_interior != all_valid at pos0={pos0} nr={eff_nr} win={window} fb={full_budget} kc={kc}"
+                                );
+                            }
+                            kc += 32;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. In-memory Metal 4.0 compilation of `#define KV8 1` when a real Metal 4.0 device is present.
+    if let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() {
+        use objc2_foundation::NSString;
+        use objc2_metal::{MTLCompileOptions, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLMathMode};
+        if !dev.name().to_string().contains("Paravirtual") {
+            let probe_opts = MTLCompileOptions::new();
+            probe_opts.setMathMode(MTLMathMode::Fast);
+            probe_opts.setLanguageVersion(MTLLanguageVersion::Version4_0);
+            if dev
+                .newLibraryWithSource_options_error(
+                    &NSString::from_str("#include <metal_stdlib>\nkernel void probe() {}\n"),
+                    Some(&probe_opts),
+                )
+                .is_ok()
+            {
+                let kv8_src = format!("#define KV8 1\n{}\n{prefill_src}", include_str!("../kernels.metal"));
+                let lib = dev
+                    .newLibraryWithSource_options_error(&NSString::from_str(&kv8_src), Some(&probe_opts))
+                    .unwrap_or_else(|e| panic!("Metal 4.0 KV8 compile failed:\n{}", e.localizedDescription()));
+                for kname in ["k_attn_tc_fixed_blk", "k_attn_tc_fixed_b"] {
+                    assert!(
+                        lib.newFunctionWithName(&NSString::from_str(kname)).is_some(),
+                        "compiled Metal 4.0 KV8 library missing `{kname}`"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple M5 Metal 4 tensor-core GPU and local GGUF"]
+fn kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5() {
+    use crate::blocks::{f32_to_f16_bits, KvMode, PrefillArithMode, CLEARED_GPU_TABLE_ENTRY};
+    use crate::poolgate::{Layer3Pool, StepPath};
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
+
+    let dev = objc2_metal::MTLCreateSystemDefaultDevice().expect("Metal device required");
+    assert!(dev.name().to_string().contains("M5"), "M5 GPU required, got `{}`", dev.name());
+
+    let base_src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let kv8_src = format!("#define KV8 1\n{base_src}");
+    let kv4_src = format!("#define KV4 1\n#define KV4_DC_OFF 256u\n{base_src}");
+    let gpu_kv8 = Gpu::new(
+        &kv8_src,
+        &["k_attn_tc_fixed_blk", "k_attn_tc_fixed_b", "k_attn_fixed_b_blk", "k_attn_fixed_b", "k_attn_fixed_combine"],
+    );
+
+    let encode_kv8_row = |vals: &[f32; HD]| -> [u8; HD] {
+        let mx = vals.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let code = if !(mx > 0.0) {
+            0u32
+        } else {
+            let t = mx / 126.0;
+            let mut ex = (t.log2().floor() as i32).clamp(-17, 14);
+            let mut m = ((t * (-ex as f32).exp2() * 8.0).ceil() as i32).clamp(8, 16);
+            if m == 16 {
+                m = 8;
+                ex += 1;
+            }
+            let mut c = (((ex + 17) << 3) | (m - 8)).min(255) as u32;
+            let sc_fn = |cc: u32| (8u32 + (cc & 7)) as f32 * f32::from_bits(((cc >> 3) + 107) << 23);
+            if sc_fn(c) * 126.0 < mx && c < 255 {
+                c += 1;
+            }
+            c
+        };
+        let sc = (8u32 + (code & 7)) as f32 * f32::from_bits(((code >> 3) + 107) << 23);
+        let mut out = [0u8; HD];
+        for i in 0..HD {
+            let y = vals[i] / sc;
+            let q = if i < 8 {
+                let b = ((code >> (7 - i)) & 1) as f32;
+                (2.0 * ((y - b) * 0.5).round_ties_even() + b).clamp(-127.0, 127.0) as i8
+            } else {
+                y.round_ties_even().clamp(-127.0, 127.0) as i8
+            };
+            out[i] = q as u8;
+        }
+        out
+    };
+
+    // Part 1: Direct kernel verification across 20K, 60K, SWA (window=1024), full_budget (2048), and 4-slab KV0..KV3.
+    for &(label, swa, pos0, nrows, full_budget) in &[
+        ("full_20k", false, 20_470usize, 19usize, 0u32),
+        ("full_60k", false, 60_020usize, 19usize, 0u32),
+        ("swa_4k", true, 4_090usize, 19usize, 0u32),
+        ("budget_8k", false, 8_180usize, 1usize, 2048u32),
+    ] {
+        let total_keys = pos0 + nrows;
+        let n_blks = total_keys.div_ceil(64);
+        let cap = n_blks * 64;
+        let kps = decode_split_kps(swa, total_keys.max(4096));
+        let nsplit = fixed_attn_nsplit(swa, total_keys);
+        let nsplit_grid = if swa && total_keys > EXT { nsplit + 1 } else { nsplit };
+        let pass_blk_bytes = 2 * NKV * 64 * HD;
+        let blocks_per_slab = n_blks.div_ceil(4).max(1);
+        let slabs = [
+            gpu_kv8.buffer(blocks_per_slab * pass_blk_bytes),
+            gpu_kv8.buffer(blocks_per_slab * pass_blk_bytes),
+            gpu_kv8.buffer(blocks_per_slab * pass_blk_bytes),
+            gpu_kv8.buffer(blocks_per_slab * pass_blk_bytes),
+        ];
+        let kv_l2_buf = gpu_kv8.buffer(2 * NKV * cap * HD);
+        let bt_buf = gpu_kv8.buffer(n_blks * 8);
+        let pb_buf = gpu_kv8.buffer(4096 + EXT * NREL * 4);
+
+        let q_words = (nrows * NH * HD).div_ceil(2);
+        let r_words = nrows * NH * NREL;
+        let sink_words = nrows * NH;
+        let gate_words = (nrows * NH * HD).div_ceil(2);
+        let out_words = (nrows * NH * HD).div_ceil(2);
+        let part_words = nrows * NH * nsplit * (HD + 2);
+        let total_act_words = q_words + r_words + sink_words + gate_words + 4 * part_words + 4 * out_words + 256;
+        let act_buf = gpu_kv8.buffer(total_act_words * 4);
+
+        let mut rng = 0x71E5_9A3C_4B2D_8F01u64 ^ (pos0 as u64);
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+
+        let recent_start = if full_budget > 0 && total_keys > full_budget as usize {
+            total_keys - (full_budget as usize - 64)
+        } else {
+            0
+        };
+        unsafe {
+            let bt = std::slice::from_raw_parts_mut(bt_buf.contents().as_ptr().cast::<u64>(), n_blks);
+            for (bi, slot) in bt.iter_mut().enumerate() {
+                if recent_start > 0 && bi >= 1 && (bi + 1) * 64 <= recent_start {
+                    *slot = CLEARED_GPU_TABLE_ENTRY;
+                } else {
+                    let si = (bi % 4) as u64;
+                    let idx_in_slab = bi / 4;
+                    *slot = (si << 62) | ((idx_in_slab * pass_blk_bytes) as u64);
+                }
+            }
+            let pb_f = std::slice::from_raw_parts_mut(pb_buf.contents().as_ptr().cast::<f32>(), 1024 + EXT * NREL);
+            for x in pb_f.iter_mut().skip(1024) {
+                *x = next_f32() * 0.2;
+            }
+            let l2_p = kv_l2_buf.contents().as_ptr().cast::<u8>();
+            let l2_v_base_bytes = NKV * cap * HD;
+            let blk_v_plane_bytes = NKV * 64 * HD;
+            for plane in 0..2usize {
+                for g in 0..NKV {
+                    for pos in 0..total_keys {
+                        let mut vals = [0.0f32; HD];
+                        for v in &mut vals {
+                            *v = next_f32() * 0.85;
+                        }
+                        let row_raw = encode_kv8_row(&vals);
+                        let bi = pos / 64;
+                        let ib = pos % 64;
+                        let si = bi % 4;
+                        let slab_p = slabs[si].contents().as_ptr().cast::<u8>();
+                        let blk_off = (bi / 4) * pass_blk_bytes + plane * blk_v_plane_bytes + (g * 64 + ib) * HD;
+                        std::ptr::copy_nonoverlapping(row_raw.as_ptr(), slab_p.add(blk_off), HD);
+                        let l2_off = plane * l2_v_base_bytes + (g * cap + pos) * HD;
+                        std::ptr::copy_nonoverlapping(row_raw.as_ptr(), l2_p.add(l2_off), HD);
+                    }
+                }
+            }
+            let act_p = act_buf.contents().as_ptr().cast::<u8>();
+            let q_h = std::slice::from_raw_parts_mut(act_p.cast::<u16>(), nrows * NH * HD);
+            for x in q_h.iter_mut() {
+                *x = f32_to_f16_bits(next_f32() * 0.5);
+            }
+            let r_f = std::slice::from_raw_parts_mut(act_p.add(q_words * 4).cast::<f32>(), nrows * NH * NREL);
+            for x in r_f.iter_mut() {
+                *x = next_f32() * 0.25;
+            }
+            let s_f = std::slice::from_raw_parts_mut(act_p.add((q_words + r_words) * 4).cast::<f32>(), nrows * NH);
+            for x in s_f.iter_mut() {
+                *x = 1.5 + next_f32() * 0.3;
+            }
+            let g_h = std::slice::from_raw_parts_mut(
+                act_p.add((q_words + r_words + sink_words) * 4).cast::<u16>(),
+                nrows * NH * HD,
+            );
+            for x in g_h.iter_mut() {
+                *x = f32_to_f16_bits(1.0);
+            }
+        }
+
+        let gate_off = (q_words + r_words + sink_words) as u32;
+        let part_base = gate_off + gate_words as u32;
+        let out_base = part_base + 4 * part_words as u32;
+        let tc_tg_rows = if full_budget == 0 { TC_ATT_TG_ROWS } else { 1 };
+        let sc_blk_tg_rows = if !swa && full_budget == 0 { ATT_TG_ROWS } else { 1 };
+
+        let run_arm = |arm: usize, is_blk: bool, is_tc: bool| -> Vec<u16> {
+            let part_off = part_base + (arm * part_words) as u32;
+            let out_off = out_base + (arm * out_words) as u32;
+            let tg_rows = if is_tc { tc_tg_rows } else if is_blk { sc_blk_tg_rows } else { 1 };
+            let args = PreparedAttnArgs {
+                pos0: pos0 as u32,
+                window: if swa { EXT as u32 } else { 0 },
+                cap: if is_blk { 0 } else { cap as u32 },
+                idx0: 0,
+                k_base: 0,
+                v_base: if is_blk { 0 } else { (NKV * cap * HD) as u32 },
+                q_off: 0,
+                r_off: q_words as u32,
+                sink_off: (q_words + r_words) as u32,
+                gate_off,
+                out_off,
+                relbias_w: 4096,
+                part_off,
+                kps: kps as u32,
+                nsplit: nsplit as u32,
+                half_io: 1,
+                ring: 0,
+                full_budget,
+                kv4_slot: 0,
+                tg_rows: tg_rows as u32,
+                nrows: nrows as u32,
+                pad: [0; 3],
+            };
+            let cb = gpu_kv8.cmd();
+            let e = Enc::new(&cb);
+            e.buf(&pb_buf, 0, 1);
+            e.buf(&act_buf, 0, 2);
+            if is_blk {
+                e.buf(&slabs[0], 0, 3);
+                e.buf(&bt_buf, 0, 8);
+                e.buf(&slabs[1], 0, 10);
+                e.buf(&slabs[2], 0, 11);
+                e.buf(&slabs[3], 0, 12);
+                let (kname, gx, th) = if is_tc {
+                    ("k_attn_tc_fixed_blk", nsplit_grid, 96)
+                } else {
+                    ("k_attn_fixed_b_blk", nsplit, 128)
+                };
+                e.pso(&gpu_kv8.pso(kname));
+                e.bytes(&args, 5);
+                e.dispatch((gx, NKV, nrows.div_ceil(tg_rows)), th);
+            } else {
+                e.buf(&kv_l2_buf, 0, 3);
+                let (kname, gx, gz, th) = if is_tc {
+                    ("k_attn_tc_fixed_b", nsplit_grid, nrows.div_ceil(tg_rows), 96)
+                } else {
+                    ("k_attn_fixed_b", nsplit, nrows, 128)
+                };
+                e.pso(&gpu_kv8.pso(kname));
+                e.bytes(&args, 5);
+                e.dispatch((gx, NKV, gz), th);
+            }
+            e.barrier();
+            e.pso(&gpu_kv8.pso("k_attn_fixed_combine"));
+            e.bytes(&args, 5);
+            e.dispatch((NH, nrows, 1), 128);
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            Engine::assert_cmd_ok(&cb, label);
+            unsafe {
+                std::slice::from_raw_parts(
+                    act_buf.contents().as_ptr().cast::<u8>().add(out_off as usize * 4).cast::<u16>(),
+                    nrows * NH * HD,
+                )
+                .to_vec()
+            }
+        };
+
+        let out_tc_blk = run_arm(0, true, true);
+        let out_tc_l2 = run_arm(1, false, true);
+        let out_sc_blk = run_arm(2, true, false);
+        let out_sc_l2 = run_arm(3, false, false);
+        assert_eq!(out_tc_blk, out_tc_l2, "{label}: KV8 TC Layer 3 multi-slab != Layer 2 contiguous (must be 0-ULP)");
+        assert_eq!(out_sc_blk, out_sc_l2, "{label}: KV8 scalar Layer 3 != Layer 2");
+
+        let h2f = |h: u16| crate::blocks::f16_bits_to_f32(h);
+        let mut dot_ab = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        let mut max_abs = 0.0f32;
+        for (&ha, &hb) in out_tc_blk.iter().zip(out_sc_blk.iter()) {
+            let a = h2f(ha);
+            let b = h2f(hb);
+            assert!(a.is_finite() && b.is_finite(), "{label}: non-finite output");
+            max_abs = max_abs.max((a - b).abs());
+            dot_ab += (a as f64) * (b as f64);
+            na += (a as f64) * (a as f64);
+            nb += (b as f64) * (b as f64);
+        }
+        let cos = dot_ab / (na.sqrt() * nb.sqrt());
+        assert!(max_abs < 2e-3 && cos > 0.999_999, "{label}: KV8 TC vs scalar drift max_abs={max_abs} cos={cos}");
+    }
+
+    // Verify 0-ULP bit-identity of `tile_interior` fast path vs `tile_interior = false` across FP16, KV8, and KV4.
+    for (mname, msrc) in [("fp16", base_src.as_str()), ("kv8", kv8_src.as_str()), ("kv4", kv4_src.as_str())] {
+        let no_int_src = msrc.replace("const bool tile_interior = all_live_tg", "const bool tile_interior = false && all_live_tg");
+        assert_ne!(no_int_src, msrc, "tile_interior needle must match in {mname}");
+        let g_fast = Gpu::new(msrc, &["k_attn_tc_fixed_b"]);
+        let g_ref = Gpu::new(&no_int_src, &["k_attn_tc_fixed_b"]);
+        let pos0 = 2050usize;
+        let nrows = 17usize;
+        let total_keys = pos0 + nrows;
+        let cap = total_keys.div_ceil(64) * 64;
+        let nsplit = fixed_attn_nsplit(false, total_keys);
+        let row_b = match mname {
+            "kv4" => 66,
+            "kv8" => 128,
+            _ => 256,
+        };
+        let kv_bytes: Vec<u8> = (0..2 * NKV * cap * row_b).map(|i| ((i * 37 + 11) & 0x7f) as u8).collect();
+        let pb_bytes = vec![0u8; 4096 + EXT * NREL * 4];
+        let q_words = (nrows * NH * HD).div_ceil(2);
+        let r_words = nrows * NH * NREL;
+        let sink_words = nrows * NH;
+        let part_words = nrows * NH * nsplit * (HD + 2);
+        let mut act_words = vec![0x3800_3800u32; q_words + r_words + sink_words + part_words + 64];
+        for w in &mut act_words[q_words + r_words..q_words + r_words + sink_words] {
+            *w = 1.0f32.to_bits();
+        }
+        let run_one = |g: &Gpu| -> Vec<u32> {
+            let kv_b = g.buffer_with(&kv_bytes);
+            let pb_b = g.buffer_with(&pb_bytes);
+            let act_b = g.buffer_with(unsafe {
+                std::slice::from_raw_parts(act_words.as_ptr().cast::<u8>(), act_words.len() * 4)
+            });
+            let args = PreparedAttnArgs {
+                pos0: pos0 as u32,
+                window: 0,
+                cap: cap as u32,
+                idx0: 0,
+                k_base: 0,
+                v_base: if mname == "kv4" { (NKV * cap) as u32 } else { (NKV * cap * HD) as u32 },
+                q_off: 0,
+                r_off: q_words as u32,
+                sink_off: (q_words + r_words) as u32,
+                gate_off: 0,
+                out_off: 0,
+                relbias_w: 4096,
+                part_off: (q_words + r_words + sink_words) as u32,
+                kps: 256,
+                nsplit: nsplit as u32,
+                half_io: 1,
+                ring: 0,
+                full_budget: 0,
+                kv4_slot: 0,
+                tg_rows: TC_ATT_TG_ROWS as u32,
+                nrows: nrows as u32,
+                pad: [0; 3],
+            };
+            let cb = g.cmd();
+            let e = Enc::new(&cb);
+            e.buf(&pb_b, 0, 1);
+            e.buf(&act_b, 0, 2);
+            e.buf(&kv_b, 0, 3);
+            e.pso(&g.pso("k_attn_tc_fixed_b"));
+            e.bytes(&args, 5);
+            e.dispatch((nsplit, NKV, nrows.div_ceil(TC_ATT_TG_ROWS)), 96);
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            Engine::assert_cmd_ok(&cb, mname);
+            unsafe {
+                std::slice::from_raw_parts(
+                    act_b.contents().as_ptr().cast::<u32>().add(q_words + r_words + sink_words),
+                    part_words,
+                )
+                .to_vec()
+            }
+        };
+        assert_eq!(run_one(&g_fast), run_one(&g_ref), "interior-tile fast path must be 0-ULP identical in {mname}");
+    }
+
+    // Part 2: End-to-end real-model `--kv8` tensor-core vs `INK_NO_TC_ATTN=1` scalar KL & Layer 2/3 0-ULP parity.
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    let ctx = 2304usize;
+    let eng = Engine::prepare_model(&model, ctx, LaneStore::Pooled)
+        .and_then(|p| p.into_engine_mode(KvMode::Kv8, 2048))
+        .expect("load model in Kv8 mode");
+    assert_eq!(eng.prefill_arith_mode(), PrefillArithMode::MppHalfTensorCore);
+    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+    let base_toks = tk.encode(
+        "Explain how unified memory bandwidth and matrix coprocessors interact during transformer prefill. ",
+        true,
+    );
+    let mut prompt = Vec::with_capacity(2100);
+    while prompt.len() < 2060 {
+        prompt.extend_from_slice(&base_toks);
+    }
+    prompt.truncate(2060);
+
+    let tc_l3_logits = {
+        let pool = Layer3Pool::new(&eng, 1);
+        let l = pool.new_lane(&prompt, ctx);
+        pool.prefill(&[(l, 0, prompt.len())]);
+        pool.logits(0)
+    };
+    let tc_l2_logits = {
+        let eng_l2 = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
+            .and_then(|p| p.into_engine_mode(KvMode::Kv8, 2048))
+            .expect("load L2 Kv8");
+        eng_l2.ensure_batch(2048);
+        let lane = Lane::new(&eng_l2);
+        let run = eng_l2.on(&lane);
+        run.reserve(ctx, false);
+        run.reset();
+        run.set_tokens(0, &prompt);
+        let cb = eng_l2.gpu.cmd();
+        run.encode_prefill(&cb, 0, prompt.len(), false, true);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let lg = eng_l2.logits().to_vec();
+        lg
+    };
+    assert_eq!(tc_l3_logits.len(), tc_l2_logits.len());
+    for (i, (&a, &b)) in tc_l3_logits.iter().zip(tc_l2_logits.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "KV8 TC Layer 3 != Layer 2 at vocab idx {i}");
+    }
+
+    std::env::set_var("INK_NO_TC_ATTN", "1");
+    assert_eq!(eng.prefill_arith_mode(), PrefillArithMode::MppHalfSimd);
+    let sc_logits = {
+        let pool = Layer3Pool::new(&eng, 1);
+        let l = pool.new_lane(&prompt, ctx);
+        pool.prefill(&[(l, 0, prompt.len())]);
+        pool.logits(0)
+    };
+    std::env::remove_var("INK_NO_TC_ATTN");
+
+    let softmax = |lg: &[f32]| -> (usize, Vec<f64>) {
+        let mut best_i = 0usize;
+        let mut mx = f32::NEG_INFINITY;
+        for (i, &v) in lg.iter().enumerate() {
+            if v > mx {
+                mx = v;
+                best_i = i;
+            }
+        }
+        let mut exps: Vec<f64> = lg.iter().map(|&v| ((v - mx) as f64).exp()).collect();
+        let sum: f64 = exps.iter().sum();
+        for p in &mut exps {
+            *p /= sum;
+        }
+        (best_i, exps)
+    };
+    let (top_tc, p_tc) = softmax(&tc_l3_logits);
+    let (top_sc, p_sc) = softmax(&sc_logits);
+    let kl: f64 = p_sc
+        .iter()
+        .zip(p_tc.iter())
+        .filter(|(&ps, _)| ps > 1e-12)
+        .map(|(&ps, &pt)| ps * (ps / pt.max(1e-30)).ln())
+        .sum();
+    assert_eq!(top_tc, top_sc, "KV8 TC vs scalar top-1 mismatch ({top_tc} vs {top_sc}, kl={kl})");
+    assert!(kl < 1e-4, "KV8 TC vs scalar KL {kl} >= 1e-4");
 }

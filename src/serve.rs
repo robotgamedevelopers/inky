@@ -16888,7 +16888,19 @@ mod tests {
         );
 
         let run_non_regression_mode = |kv8: bool| -> String {
-            // The FP16 digest predates v2.0.2's tensor-core prefill attention, which only `--exact` turns off.
+            // Both FP16 and KV8 digests predate tensor-core prefill attention (`--exact` for FP16, `INK_NO_TC_ATTN=1` for KV8).
+            struct NoTcGuard(bool);
+            impl Drop for NoTcGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        std::env::remove_var("INK_NO_TC_ATTN");
+                    }
+                }
+            }
+            if kv8 {
+                std::env::set_var("INK_NO_TC_ATTN", "1");
+            }
+            let _no_tc = NoTcGuard(kv8);
             let _mode = crate::engine::ExactScope::set(!kv8);
             crate::engine::KV8.store(kv8, Ordering::Relaxed);
             crate::engine::DISABLE_MPP.store(false, Ordering::Relaxed);
