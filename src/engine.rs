@@ -270,11 +270,12 @@ pub(crate) fn gemm_dec_sg4_kernel(wtype: u32, single_seg: bool) -> &'static str 
 
 #[inline]
 fn gemm_dec_sg4_segs_kernel(segs: &[HSeg], fast_dispatch: bool) -> &'static str {
-    let _ = fast_dispatch;
     if segs.is_empty() {
         return "k_gemm_dec_sg4";
     }
-    gemm_dec_sg4_kernel(segs[0].wtype, segs.len() == 1)
+    let w0 = segs[0].wtype;
+    let can_spec = if fast_dispatch { segs.iter().all(|s| s.wtype == w0) } else { segs.len() == 1 };
+    gemm_dec_sg4_kernel(w0, can_spec)
 }
 
 #[inline]
@@ -8371,7 +8372,9 @@ impl Engine {
             if terminal_lmhead_uses_dec_gemm(self.fast_dispatch(), self.hgemm, old_moe_dec) && !old_mixb {
                 let vp = self.vocab_pad();
                 let half_base = b.xh[0];
-                for (s0, m) in plan_prefill_logit_runs(spans.len(), logits, span_logits_mask, true, self.hgemm) {
+                for (s0, m) in
+                    plan_prefill_logit_runs(spans.len(), logits, span_logits_mask, self.fast_dispatch(), self.hgemm)
+                {
                     let mut jobs = Vec::with_capacity(m);
                     for off in 0..m {
                         let si = s0 + off;
@@ -12606,14 +12609,13 @@ const FUSED_TOPK_ROUTE3_FAST_MAX: usize = 4096;
 /// Use fused 1-TG `k_moe_topk_route3` on the fp16 path (`n <= 64` by default; `n <= 4096` under `fast_dispatch`).
 #[inline]
 fn use_fused_topk_route3(hgemm: bool, n: usize, fast_dispatch: bool) -> bool {
-    let _ = (fast_dispatch, FUSED_TOPK_ROUTE3_FAST_MAX);
-    hgemm && n <= FUSED_TOPK_ROUTE3_DEFAULT_MAX
+    let cap = if fast_dispatch { FUSED_TOPK_ROUTE3_FAST_MAX } else { FUSED_TOPK_ROUTE3_DEFAULT_MAX };
+    hgemm && n <= cap
 }
 
 #[inline]
 fn terminal_lmhead_uses_dec_gemm(fast_dispatch: bool, hgemm: bool, old_moe_dec: bool) -> bool {
-    let _ = (fast_dispatch, hgemm, old_moe_dec);
-    false
+    fast_dispatch && hgemm && !old_moe_dec
 }
 
 fn plan_prefill_logit_runs(
@@ -12623,20 +12625,30 @@ fn plan_prefill_logit_runs(
     fast_dispatch: bool,
     hgemm: bool,
 ) -> Vec<(usize, usize)> {
-    let _ = (fast_dispatch, hgemm);
     if !logits {
         return Vec::new();
     }
-    (0..n_spans)
-        .filter(|&si| prefill_span_reads_logits(logits, span_logits_mask, si))
-        .map(|si| (si, 1))
-        .collect()
+    let active: Vec<usize> = (0..n_spans).filter(|&si| prefill_span_reads_logits(logits, span_logits_mask, si)).collect();
+    if !fast_dispatch || !hgemm {
+        return active.into_iter().map(|si| (si, 1)).collect();
+    }
+    let mut runs = Vec::with_capacity(active.len());
+    let mut cur = 0usize;
+    while cur < active.len() {
+        let s0 = active[cur];
+        let mut m = 1usize;
+        while cur + m < active.len() && active[cur + m] == s0 + m && m < 64 {
+            m += 1;
+        }
+        runs.push((s0, m));
+        cur += m;
+    }
+    runs
 }
 
 #[inline]
 fn prefill_elide_post_state_barriers(fast_dispatch: bool, skip: u32, verify_record: bool) -> bool {
-    let _ = (fast_dispatch, skip, verify_record);
-    false
+    fast_dispatch && skip == 0 && !verify_record
 }
 
 fn sync_committed_blocked_lane_table(

@@ -1925,9 +1925,7 @@ kernel void k_gemm_dec_sg(device const uchar * W [[buffer(0)]], device const uch
                           ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup half sa[2 * (NSG / 4)][DEC_M * DEC_K];
     uint si = 0;
-    if constexpr (WTYPE == 0) {
-        while (si + 1 < args.nseg && tgq.y >= args.seg[si + 1].tile_start) si++;
-    }
+    while (si + 1 < args.nseg && tgq.y >= args.seg[si + 1].tile_start) si++;
     constant HSeg & S = args.seg[si];
     const uint r0 = (tgq.y - S.tile_start) * DEC_M, t0 = (tgq.x * NSG + sg) * 16, K = S.K, T = args.T;
     const bool on = t0 < T;

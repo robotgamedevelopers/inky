@@ -395,6 +395,18 @@ fn ink_gpu_step_timeout_secs(value: Result<String, std::env::VarError>) -> Resul
         .unwrap_or(std::time::Duration::from_secs(serve::DEFAULT_GPU_STEP_TIMEOUT_SECS)))
 }
 
+/// `INK_ENGINE_FAST_DISPATCH`: internal experiment switch (AGENTS.md rule 2). 1: enable 0-ULP existing-kernel
+/// dispatch trims (terminal LM-head `gemm_h_dec`, multi-segment specialized `k_gemm_dec_sg4_*`, Layer 3 prefill
+/// barrier elision, and fused `k_moe_topk_route3` up to `n <= 4096`); unset or 0, off.
+fn ink_engine_fast_dispatch(value: Result<String, std::env::VarError>) -> Result<bool, String> {
+    let parse = |name: &str, value: &str| match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("{name} must be 0 or 1")),
+    };
+    Ok(ink_switch("INK_ENGINE_FAST_DISPATCH", value, parse)?.unwrap_or(false))
+}
+
 /// Apply the internal experiment switches to parsed serve options, reading each variable through `read`.
 fn apply_ink_switches(
     o: &mut serve::ServeOpts,
@@ -408,6 +420,7 @@ fn apply_ink_switches(
     o.request_fairness = ink_request_fairness(read("INK_REQUEST_FAIRNESS"))?;
     o.queue_wait = ink_queue_wait_secs(read("INK_QUEUE_WAIT_SECS"))?;
     o.gpu_step_timeout = ink_gpu_step_timeout_secs(read("INK_GPU_STEP_TIMEOUT_SECS"))?;
+    o.engine_fast_dispatch = ink_engine_fast_dispatch(read("INK_ENGINE_FAST_DISPATCH"))?;
     Ok(())
 }
 
