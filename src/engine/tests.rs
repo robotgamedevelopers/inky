@@ -7225,3 +7225,400 @@ fn prefill_nv4_unpack_matches_the_byte_table() {
     }
     assert!(codes_seen.iter().all(|&s| s) && exps_seen.iter().all(|&s| s), "the test must cover every code and scale exponent");
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Last-layer tail trim over several spans (`INK_TAIL_SPANS`, `Engine::tail_plan`). The plan functions are ported
+// from orual/inkspren 9ca920e (`src/rocm/schedule/tail.rs`), GPL-3.0-or-later, Copyright (C) 2026 Eris and Orual;
+// the first three tests below follow that file's tests.
+
+/// A CPU model of what the last layer leaves behind for one span: its last row's output (the logits read it) and
+/// the two post-convolution states, with the query side run from row `q` on. A trimmed span's first rows see the
+/// states from before the span where their real predecessors would be, as `k_postconv_b` does.
+fn tail_model(t: usize, q: usize) -> (u32, [u32; 3], [u32; 3]) {
+    let attn = |r: usize| ((r * 37 + 11) % 101) as f32 * 0.03125 - 1.5; // the attention branch's raw output of row r
+    let conv = |x: [f32; 4]| (x[3] + 0.21 * x[0] - 0.32 * x[1] + 0.43 * x[2] + 0.54 * x[3]) * 0.4472136;
+    let (state_a, state_f) = ([17.25f32, -5.5, 3.75], [-2.125f32, 9.5, 0.625]);
+    let tap = |ys: &[f32], st: [f32; 3], j: usize, k: usize| if j + k >= 3 { ys[j + k - 3] } else { st[j + k] };
+    let (mut ya, mut yf, mut out) = (Vec::new(), Vec::new(), 0.0f32);
+    for (j, r) in (q..t).enumerate() {
+        ya.push(attn(r));
+        let mid = r as f32 * 0.5 + conv([tap(&ya, state_a, j, 0), tap(&ya, state_a, j, 1), tap(&ya, state_a, j, 2), ya[j]]);
+        yf.push((mid * 0.75).sin() + mid); // the FFN: a function of the row's own input
+        out = mid + conv([tap(&yf, state_f, j, 0), tap(&yf, state_f, j, 1), tap(&yf, state_f, j, 2), yf[j]]);
+    }
+    let last3 = |ys: &[f32], st: [f32; 3]| {
+        let seq: Vec<f32> = st.iter().chain(ys.iter()).copied().collect();
+        [0, 1, 2].map(|j| seq[seq.len() - 3 + j].to_bits())
+    };
+    (out.to_bits(), last3(&ya, state_a), last3(&yf, state_f))
+}
+
+#[test]
+fn tail_rows_keep_the_read_row_and_both_convolution_states() {
+    for t in [9usize, 16, 17, 24, 61, 64, 69, 256, 1984] {
+        let full = tail_model(t, 0);
+        for q in 1..=t - TAIL_ROWS {
+            assert_eq!(tail_model(t, q), full, "t={t} q={q}");
+        }
+        // The bounds are tight: the last row needs 6 rows before it, the FFN state needs the last 6.
+        assert_eq!(tail_model(t, t - 7), full, "t={t}: 7 rows are enough");
+        assert_ne!(tail_model(t, t - 6).0, full.0, "t={t}: the last row reads 6 rows back");
+        assert_eq!((tail_model(t, t - 6).1, tail_model(t, t - 6).2), (full.1, full.2), "t={t}: states need 6 rows");
+        assert_ne!(tail_model(t, t - 5).2, full.2, "t={t}: the FFN convolution state reads 5 rows back");
+    }
+}
+
+#[test]
+fn tail_query_start_keeps_the_warm_up_rows_and_the_attention_partition() {
+    for batch_rows in [1usize, 7, 16, 64, 109, 1344, 1536, 4096, 21_510] {
+        for tg_rows in [1usize, ATT_TG_ROWS, TC_ATT_TG_ROWS] {
+            for t in 1..=4200usize {
+                let q = tail_query_start(TAIL_ROWS, t, batch_rows, tg_rows);
+                if q == 0 {
+                    // nothing worth skipping: fewer than TAIL_MIN_SKIP rows once the start is on a threadgroup
+                    let want = t.saturating_sub(TAIL_ROWS);
+                    let batch = want / batch_rows * batch_rows;
+                    assert!(batch + (want - batch) / tg_rows * tg_rows < TAIL_MIN_SKIP, "t={t}");
+                    continue;
+                }
+                assert!(q >= TAIL_MIN_SKIP && q + TAIL_ROWS <= t, "t={t} q={q}");
+                // on a threadgroup of the batch that holds it, and the last such start that keeps TAIL_ROWS rows
+                assert!((q % batch_rows).is_multiple_of(tg_rows), "t={t} q={q} batch={batch_rows} tg={tg_rows}");
+                let next = q + tg_rows;
+                assert!(next + TAIL_ROWS > t || next / batch_rows != q / batch_rows, "t={t} q={q}: not the last start");
+            }
+        }
+    }
+    assert_eq!(tail_query_start(TAIL_ROWS, 64, 4096, 1), 56);
+    assert_eq!(tail_query_start(TAIL_ROWS, 64, 4096, ATT_TG_ROWS), 56);
+    assert_eq!(tail_query_start(TAIL_ROWS, 64, 4096, TC_ATT_TG_ROWS), 48);
+    assert_eq!(tail_query_start(TAIL_ROWS, 1984, 1536, TC_ATT_TG_ROWS), 1536 + 432);
+    assert_eq!(tail_query_start(TAIL_ROWS, 39, 4096, 1), 0, "31 rows are not worth a run of their own");
+    assert_eq!(tail_query_start(TAIL_ROWS, 40, 4096, 1), 32);
+    assert_eq!(tail_query_start(TAIL_ROWS, 55, 4096, TC_ATT_TG_ROWS), 32);
+    assert_eq!(tail_query_start(TAIL_ROWS, 47, 4096, TC_ATT_TG_ROWS), 32);
+    assert_eq!(tail_query_start(TAIL_ROWS, 39, 4096, TC_ATT_TG_ROWS), 0);
+}
+
+#[test]
+fn tail_attention_batches_keep_every_row_in_its_untrimmed_threadgroup() {
+    // (batch, first row of the threadgroup, slot in the threadgroup) of every row of a span's attention batches
+    let seats = |batches: &[(usize, usize)], batch_rows: usize, tg: usize| {
+        let mut m = std::collections::BTreeMap::new();
+        for &(start, bn) in batches {
+            for r in start..start + bn {
+                let tg0 = start + (r - start) / tg * tg;
+                assert!(m.insert(r, (r / batch_rows, tg0, r - tg0, (start + bn).min(tg0 + tg))).is_none());
+            }
+        }
+        m
+    };
+    for batch_rows in [5usize, 16, 64, 109, 1344] {
+        for tg in [1usize, ATT_TG_ROWS, TC_ATT_TG_ROWS] {
+            for t in 1..=600usize {
+                let full = TailPlan::spans(&[t], &[0]);
+                let all = seats(&full.attn_batches(0, t, batch_rows, tg), batch_rows, tg);
+                assert_eq!(all.len(), t);
+                let q = tail_query_start(TAIL_ROWS, t, batch_rows, tg);
+                let plan = TailPlan::spans(&[t], &[q]);
+                let kept = seats(&plan.attn_batches(0, t, batch_rows, tg), batch_rows, tg);
+                assert_eq!(kept.keys().copied().collect::<Vec<_>>(), (q..t).collect::<Vec<_>>());
+                for (r, seat) in &kept {
+                    assert_eq!(seat, &all[r], "t={t} batch={batch_rows} tg={tg}: row {r} moved");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tail_plan_packs_each_span_tail_and_joins_adjacent_runs() {
+    // every row: one run, branch rows are the batch rows
+    let full = TailPlan::spans(&[64, 100, 17, 1], &[0; 4]);
+    assert!(full.is_full());
+    assert_eq!((full.b0.as_slice(), full.runs.as_slice(), full.n, full.t, full.base), (&[0, 64, 164, 181][..], &[(0, 0, 182)][..], 182, 182, 0));
+    // two trimmed spans, then two short ones that join the second span's run
+    let p = TailPlan::spans(&[64, 100, 17, 1], &[48, 92, 0, 0]);
+    assert!(!p.is_full() && !p.from_tail);
+    assert_eq!(p.b0, [0, 16, 24, 41]);
+    assert_eq!(p.runs, [(48, 0, 16), (156, 16, 26)]);
+    assert_eq!((p.n, p.t, p.base), (42, 182, 0));
+    // a whole first span runs from batch row 0 and the trimmed span after it starts a new run
+    let p = TailPlan::spans(&[5, 64, 3], &[0, 56, 0]);
+    assert_eq!((p.b0.as_slice(), p.runs.as_slice(), p.n), (&[0, 5, 13][..], &[(0, 0, 5), (61, 5, 11)][..], 16));
+    // In general: runs tile the branch rows in order and cover exactly every span's rows from q on.
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |m: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % m
+    };
+    for _ in 0..2000 {
+        let lens: Vec<usize> = (0..1 + next(24)).map(|_| 1 + next(300)).collect();
+        let q: Vec<usize> = lens.iter().map(|&t| if t > 24 && next(3) > 0 { 16 + next(t - 23) } else { 0 }).collect();
+        let p = TailPlan::spans(&lens, &q);
+        let (mut row, mut want) = (0usize, Vec::new());
+        for (si, (&t, &q)) in lens.iter().zip(&q).enumerate() {
+            want.extend((q..t).map(|r| (row + r, p.b0[si] + r - q)));
+            row += t;
+        }
+        let got: Vec<(usize, usize)> =
+            p.runs.iter().flat_map(|&(r, b, n)| (0..n).map(move |i| (r + i, b + i))).collect();
+        assert_eq!(got, want);
+        assert_eq!((p.n, p.t), (want.len(), row));
+        assert!(want.iter().map(|x| x.1).eq(0..p.n), "branch rows are packed in order");
+        assert!(p.runs.windows(2).all(|w| w[0].0 + w[0].2 < w[1].0), "adjacent runs are joined");
+    }
+}
+
+#[test]
+fn single_span_tail_plan_is_the_trim_as_it_was_encoded() {
+    for (t, batch_rows) in [(17usize, 4096usize), (64, 4096), (2048, 1344), (4096, 109)] {
+        let ts = t - 8;
+        let p = TailPlan::single(ts, t);
+        assert_eq!((p.q.as_slice(), p.b0.as_slice(), p.runs.as_slice()), (&[ts][..], &[ts][..], &[(ts, ts, 8)][..]));
+        assert_eq!((p.n, p.t, p.base, p.from_tail), (8, t, ts, true));
+        // attention batches step from ts, whatever the threadgroup width
+        let old: Vec<(usize, usize)> = (ts..t).step_by(batch_rows).map(|s| (s, (t - s).min(batch_rows))).collect();
+        assert_eq!(p.attn_batches(0, t, batch_rows, TC_ATT_TG_ROWS), old);
+    }
+    assert_eq!(prefill_attn_tg_rows(true, false, false, true), TC_ATT_TG_ROWS);
+    assert_eq!(prefill_attn_tg_rows(true, false, true, false), 1);
+    assert_eq!(prefill_attn_tg_rows(false, false, false, true), ATT_TG_ROWS);
+    assert_eq!(prefill_attn_tg_rows(false, false, false, false), 1);
+    assert_eq!(prefill_attn_tg_rows(false, true, false, true), 1);
+    assert_eq!(prefill_attn_tg_rows(false, false, true, true), 1);
+}
+
+/// What one run of a prefill workload read and left behind, step by step.
+#[derive(Default, PartialEq, Eq)]
+struct TailTrace {
+    /// the bits of every logits row a step read, in step and span order
+    logits: Vec<Vec<u32>>,
+    /// `Engine::lane_hash` (the K/V of every pass and the convolution rows) of every lane a step ran, after it
+    lanes: Vec<u64>,
+    /// a hash of the sparse-retrieval sketches the run built (the same value in every run without them)
+    sketches: u64,
+    /// rows whose last-layer query side the run's steps skipped
+    skipped: usize,
+}
+
+fn tail_fnv(h: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(h, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
+}
+
+fn tail_logit_bits(row: &[f32]) -> Vec<u32> {
+    assert!(row.iter().all(|x| x.is_finite()), "a logits row holds a non-finite value");
+    row.iter().map(|x| x.to_bits()).collect()
+}
+
+/// `want` (trim off) against `got` (trim on): every lane state and every logits row that was read, bit for bit.
+fn assert_tail_traces_match(want: &TailTrace, got: &TailTrace, what: &str) {
+    assert_eq!(want.lanes.len(), got.lanes.len(), "{what}: lane states recorded");
+    if let Some(i) = want.lanes.iter().zip(&got.lanes).position(|(a, b)| a != b) {
+        panic!("{what}: K/V or convolution state differs at lane record {i} of {}", want.lanes.len());
+    }
+    assert_eq!(want.logits.len(), got.logits.len(), "{what}: logits rows read");
+    for (i, (a, b)) in want.logits.iter().zip(&got.logits).enumerate() {
+        if let Some(j) = a.iter().zip(b).position(|(x, y)| x != y) {
+            panic!("{what}: logits row {i} differs from vocabulary entry {j} ({:08x} != {:08x})", a[j], b[j]);
+        }
+    }
+    assert_eq!(want.sketches, got.sketches, "{what}: sparse-retrieval sketches");
+}
+
+/// Contiguous lanes (`Lane::new`), one per prompt. A step is a list of (lane, rows, whether its logits are read);
+/// each lane continues from where its last span ended. Then `decode` decode steps of every lane.
+fn tail_trace_layer2(eng: &Engine, prompts: &[Vec<u32>], steps: &[Vec<(usize, usize, bool)>], decode: usize) -> TailTrace {
+    let lanes: Vec<Lane> = prompts
+        .iter()
+        .map(|toks| {
+            let l = Lane::new(eng);
+            let r = eng.on(&l);
+            r.reserve(toks.len(), false);
+            r.set_tokens(0, toks);
+            l
+        })
+        .collect();
+    let mut pos = vec![0usize; lanes.len()];
+    let mut tr = TailTrace::default();
+    let skipped = eng.test_tail_skipped.get();
+    for step in steps {
+        let spans: Vec<Span> = step.iter().map(|&(i, t, _)| Span { lane: &lanes[i], p0: pos[i], t }).collect();
+        let read: Vec<bool> = step.iter().map(|s| s.2).collect();
+        let cb = eng.gpu.cmd();
+        eng.encode_spans_logits(&cb, &spans, &read, false);
+        cb.commit();
+        crate::metal::wait_completed(&cb, "tail trace prefill", pos[step[0].0]).unwrap();
+        for (k, &(i, t, read)) in step.iter().enumerate() {
+            if read {
+                // one span: the engine's logits row; several: one row per span
+                tr.logits.push(tail_logit_bits(&if step.len() == 1 { eng.logits() } else { eng.span_logits(k) }));
+            }
+            tr.lanes.push(eng.lane_hash(&lanes[i]));
+            pos[i] += t;
+        }
+    }
+    eng.ensure_dbatch(lanes.len());
+    for d in 0..decode {
+        let spans: Vec<Span> = lanes.iter().zip(&pos).map(|(l, &p)| Span { lane: l, p0: p + d, t: 1 }).collect();
+        let cb = eng.gpu.cmd();
+        eng.encode_decode(&cb, &spans, true, false);
+        cb.commit();
+        crate::metal::wait_completed(&cb, "tail trace decode", d).unwrap();
+        for (k, l) in lanes.iter().enumerate() {
+            tr.logits.push(tail_logit_bits(&eng.span_logits(k)));
+            tr.lanes.push(eng.lane_hash(l));
+        }
+    }
+    tr.sketches = lanes.iter().fold(0xcbf29ce484222325, |h, l| match l.full_sketch.borrow().as_ref() {
+        Some(b) => tail_fnv(h, unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const u8, b.length()) }),
+        None => h,
+    });
+    tr.skipped = eng.test_tail_skipped.get() - skipped;
+    tr
+}
+
+/// Pooled lanes through the serving block cache (`ServePoolCandidate`: `ServeBlockCache`, start points, shared
+/// blocks). Lane `a` reaches its last block boundary in a step of three spans, which saves a start point from the
+/// state that step left; lane `b` shares `a`'s first 256 tokens and continues from that start point. Lane `e` takes
+/// a span long enough for two attention batches. Every span's logits are read; one decode step of every lane ends it.
+fn tail_trace_serve_pool(eng: &Engine, base: &[u32]) -> TailTrace {
+    use crate::poolgate::{ServePoolCandidate, StepPath};
+    let rot = |k: usize, n: usize| -> Vec<u32> { (0..n).map(|i| base[(i + k) % base.len()]).collect() };
+    let cand = ServePoolCandidate::new(eng, 6, 3600, false);
+    let mut tr = TailTrace::default();
+    let skipped = eng.test_tail_skipped.get();
+    let step = |tr: &mut TailTrace, spans: &[(usize, usize, usize)]| {
+        cand.prefill(spans);
+        for (k, &(l, _, _)) in spans.iter().enumerate() {
+            tr.logits.push(tail_logit_bits(&cand.logits(k)));
+            tr.lanes.push(cand.lane_hash(l));
+        }
+    };
+    let a_toks = rot(0, 300);
+    let (a, c, d) = (cand.new_lane(&a_toks, 512), cand.new_lane(&rot(131, 200), 512), cand.new_lane(&rot(257, 150), 512));
+    step(&mut tr, &[(a, 0, 128), (c, 0, 100), (d, 0, 37)]);
+    step(&mut tr, &[(a, 128, 128), (c, 100, 28), (d, 37, 27)]);
+    let b_toks: Vec<u32> = a_toks[..256].iter().copied().chain(rot(977, 150)).collect();
+    let (b, matched) = cand.new_lane_matched(&b_toks, 512);
+    assert_eq!(matched, 256, "lane b must start from the start point lane a's block-aligned step saved");
+    step(&mut tr, &[(b, 256, 64), (a, 256, 44), (c, 128, 72), (d, 64, 64)]);
+    step(&mut tr, &[(b, 320, 86)]);
+    let e = cand.new_lane(&rot(389, 3436), 3600);
+    step(&mut tr, &[(e, 0, 1452)]);
+    step(&mut tr, &[(e, 1452, 1984), (d, 128, 22)]);
+    let ends = [(a, 300), (b, 406), (c, 200), (d, 150), (e, 3436)];
+    for &(l, end) in &ends {
+        cand.set_token(l, end, base[(7 * l + end) % base.len()]);
+    }
+    cand.decode(&ends);
+    for (k, &(l, _)) in ends.iter().enumerate() {
+        tr.logits.push(tail_logit_bits(&cand.logits(k)));
+        tr.lanes.push(cand.lane_hash(l));
+    }
+    tr.sketches = match eng.block_pool().borrow().full.gpu_sketch_buffer() {
+        Some(b) => tail_fnv(0xcbf29ce484222325, unsafe {
+            std::slice::from_raw_parts(b.contents().as_ptr() as *const u8, b.length())
+        }),
+        None => 0,
+    };
+    tr.skipped = eng.test_tail_skipped.get() - skipped;
+    cand.shutdown();
+    tr
+}
+
+/// `INK_TAIL_SPANS` is exact: with the per-span last-layer trim on and off, a multi-step prefill of several lanes
+/// leaves the same K/V and convolution state after every step, gives the same bits in every logits row that is read,
+/// and the decode steps after it give the same logits. Run in each cache mode (`--exact`, `--kv8`, and the default
+/// `--kv4` with its sparse-retrieval sketches), on contiguous lanes and on pooled lanes through the serving cache.
+/// The workloads cover what the trim must not break:
+/// - spans of different lengths in one step, some too short to trim (they join the run of the span before them);
+/// - spans in the middle of a prompt whose logits are not read, and spans that start inside a block;
+/// - a start point saved from the state a trimmed step left, and a lane that continues from it;
+/// - a span long enough for two attention batches, whose tail starts inside the second;
+/// - one span alone (the Metal 3 kernels take the new trim there; the fp16 path keeps its own);
+/// - verify and decode steps, which read every row: never trimmed.
+///
+/// The planted bug: a tail of 5 rows instead of `TAIL_ROWS` must change the state a step leaves.
+#[test]
+#[ignore = "requires local Inkling-2-Mini GGUF and a Metal GPU"]
+fn tail_spans_trim_leaves_kv_state_and_read_logits_bit_identical() {
+    use crate::blocks::KvMode;
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    let base: Vec<u32> = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ref/long.tokens"))
+        .expect("ref/long.tokens")
+        .lines()
+        .map(|l| l.trim().parse().expect("a token id"))
+        .collect();
+    let rot = |k: usize, n: usize| -> Vec<u32> { (0..n).map(|i| base[(i + k) % base.len()]).collect() };
+    // Contiguous lanes. Lane 5's span of 69 rows is the planted bug's target: 69 - 5 = 64 is on every attention
+    // threadgroup, so a 5-row tail is not widened back to an exact one by the alignment.
+    let lens = [578usize, 437, 180, 128, 3436, 69];
+    let prompts: Vec<Vec<u32>> = lens.iter().enumerate().map(|(i, &n)| rot(211 * i, n + 3)).collect();
+    let steps: Vec<Vec<(usize, usize, bool)>> = vec![
+        // different lengths; the 17-row and 1-row spans are not trimmed and join the run before them
+        vec![(0, 64, true), (1, 100, true), (2, 17, true), (3, 1, true)],
+        // mid-prompt spans whose logits nobody reads, starting inside a block
+        vec![(0, 192, false), (1, 28, false), (2, 47, true), (3, 63, false)],
+        vec![(5, 69, true), (0, 256, true), (3, 64, false), (2, 100, false)],
+        // one span alone, read and unread
+        vec![(1, 300, true)],
+        vec![(2, 16, false)],
+        // nothing long enough to trim
+        vec![(0, 2, true), (1, 9, true)],
+        // 1984 rows ending at 3436: two attention batches (1536 rows each at that depth), the tail in the second
+        vec![(4, 1452, false)],
+        vec![(4, 1984, true), (0, 64, false)],
+    ];
+    for (i, &n) in lens.iter().enumerate() {
+        let done: usize = steps.iter().flatten().filter(|s| s.0 == i).map(|s| s.1).sum();
+        assert_eq!(done, n, "lane {i}'s spans must add up to its prompt");
+    }
+    for (name, mode, exact) in [("exact", KvMode::Fp16, true), ("kv8", KvMode::Kv8, false), ("kv4", KvMode::Kv4, false)] {
+        let _exact = ExactScope::set(exact);
+        let eng = Engine::load_with_mode(&model, 4096, mode, 2048).expect("load the model");
+        eng.ensure_batch(eng.chunk);
+        if mode == KvMode::Kv4 {
+            eng.set_sparse_topk(Some(128)); // the default mode: prefill builds the sparse-retrieval sketches
+        }
+        assert!(eng.tail.get() && !eng.tail_spans.get(), "run without INK_NO_TAIL and INK_TAIL_SPANS");
+        let run = |on: bool, keep: usize, pooled: bool| {
+            eng.tail_spans.set(on);
+            eng.test_tail_keep.set(keep);
+            let tr = if pooled { tail_trace_serve_pool(&eng, &base) } else { tail_trace_layer2(&eng, &prompts, &steps, 2) };
+            eng.tail_spans.set(false);
+            eng.test_tail_keep.set(TAIL_ROWS);
+            tr
+        };
+        for pooled in [false, true] {
+            let what = format!("{name}, {} lanes", if pooled { "pooled" } else { "contiguous" });
+            let (off, on) = (run(false, TAIL_ROWS, pooled), run(true, TAIL_ROWS, pooled));
+            assert!(on.skipped >= off.skipped + 1500, "{what}: the trim skipped {} rows, {} without it", on.skipped, off.skipped);
+            assert_tail_traces_match(&off, &on, &what);
+            let again = run(true, TAIL_ROWS, pooled);
+            assert_tail_traces_match(&on, &again, &format!("{what}, repeated"));
+            println!(
+                "tail spans {what}: {} lane states and {} logits rows identical, {} of the last layer's query rows skipped ({} without the switch)",
+                on.lanes.len(),
+                on.logits.len(),
+                on.skipped,
+                off.skipped
+            );
+            if !pooled {
+                let short = run(true, 5, false);
+                assert!(short.skipped > on.skipped, "{what}: the planted 5-row tail was not taken");
+                assert!(short.lanes != off.lanes, "{what}: a 5-row tail must change the state a step leaves");
+                println!("tail spans {what}: a planted 5-row tail changes the state, as required");
+            }
+        }
+        // A verify step reads every row's logits and a decode step has one row: neither is ever trimmed.
+        eng.tail_spans.set(true);
+        let lanes: Vec<Lane> = (0..2).map(|_| Lane::new(&eng)).collect();
+        let spans: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: 0, t: 256 }).collect();
+        assert!(eng.tail_plan(&spans, false, false).is_some_and(|p| p.n < p.t));
+        assert!(eng.tail_plan(&spans, false, true).is_none(), "{name}: a verify step must run every row");
+        assert!(eng.tail_plan(&spans, true, false).is_none(), "{name}: a decode step must run every row");
+        eng.tail.set(false);
+        assert!(eng.tail_plan(&spans, false, false).is_none(), "{name}: tail off (dev tools) must run every row");
+    }
+}

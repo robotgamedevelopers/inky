@@ -67,6 +67,7 @@ else
 fi
 print -r -- "$spill_kill_out"
 # Verify M5 native Q8 debug decode, 32K disk-vs-resident split-resize parity, and CLI session error recovery.
+# tail_spans_trim_...: the per-span last-layer trim (INK_TAIL_SPANS) on and off leaves the same K/V, state and logits.
 for m5_test in \
     engine::tests::debug_single_token_decode_native_checkpoint \
     engine::tests::disk_tier_matches_resident_logits_across_32k_staging_resize_transition \
@@ -75,6 +76,7 @@ for m5_test in \
     engine::tests::sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5 \
     engine::tests::sub4bit_quant_metal_kernels_match_cpu_and_save_bytes \
     engine::tests::sub4bit_quant_real_model_lmhead_logits_cosine_and_top1_on_m5 \
+    engine::tests::tail_spans_trim_leaves_kv_state_and_read_logits_bit_identical \
     serve::block_cache::tests::spill_model::kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate \
     serve::tests::kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5 \
     cli_tests::cli_engine_masks_endoftext \

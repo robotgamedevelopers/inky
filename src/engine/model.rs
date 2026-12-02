@@ -235,6 +235,7 @@ impl PreparedModel {
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(),
             sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
+            tail_spans: Cell::new(std::env::var("INK_TAIL_SPANS").is_ok_and(|v| !v.is_empty() && v != "0")),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx: self.max_ctx, n_vocab: self.n_vocab,
@@ -276,6 +277,10 @@ impl PreparedModel {
             test_verify_dispatches: Cell::new(0),
             #[cfg(test)]
             test_decode_dispatches: Cell::new(0),
+            #[cfg(test)]
+            test_tail_keep: Cell::new(TAIL_ROWS),
+            #[cfg(test)]
+            test_tail_skipped: Cell::new(0),
         };
         eng.ensure_batch(64);
         let layout_ok = !eng.hgemm || eng.layout_ok();

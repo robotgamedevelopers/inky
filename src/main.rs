@@ -513,6 +513,7 @@ fn is_known_cli_command(cmd: &str) -> bool {
             | "prefixbench"
             | "perfgate"
             | "lanebench"
+            | "tailbench"
             | "dbatch"
             | "sharedkv"
             | "maxctx"
@@ -5755,6 +5756,116 @@ fn lanebench(o: &Opts) {
     println!("recommended GPU working set: {:.1} GiB", gib(ws));
 }
 
+/// dev, the last-layer tail trim over several spans (`INK_TAIL_SPANS`), measured: prefill rows per second of steps
+/// that append INK_T rows (default 64) to each of INK_LANES lanes (default 24) at the contexts in INK_CTXS, with the
+/// trim off and on in mirrored rounds (off, on, on, off; INK_STEPS rounds of 4 steps each). Each context is prefilled
+/// once and copied into every lane; lane i then appends its own tokens (the --ref tokens rotated by 97 i). Every
+/// round starts from that copy, and every lane's cache and state hash after an "on" round must equal the "off"
+/// round's (`TAILBENCH NOT EXACT`, exit 1, otherwise).
+fn tailbench(o: &Opts) {
+    use engine::Span;
+    let eng = Engine::load(&o.model, o.ctx);
+    eng.ensure_batch(eng.chunk);
+    let base: Vec<u32> = std::fs::read_to_string(&o.reference)
+        .expect("--ref FILE.tokens")
+        .lines()
+        .map(|l| l.trim().parse().unwrap())
+        .collect();
+    let env = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let ctxs_env = std::env::var("INK_CTXS");
+    let ctxs: Vec<usize> =
+        ctxs_env.as_deref().unwrap_or("2048,16384").split(',').map(|v| v.parse().unwrap()).collect();
+    let (n, t, rounds, steps) = (env("INK_LANES", 24), env("INK_T", 64), env("INK_STEPS", 3), 4usize);
+    assert!(n * t <= eng.chunk, "{n} lanes of {t} rows exceed the prefill chunk {}", eng.chunk);
+    println!(
+        "tailbench: {n} lanes x {t} rows a step, {} kernels, {:?} cache{}",
+        if eng.hgemm { "fp16 tensor" } else if eng.use_mpp { "f32 tensor" } else { "Metal 3" },
+        eng.kv_mode(),
+        if eng.exact { ", --exact" } else { "" }
+    );
+    println!("{:>7} {:>12} {:>12} {:>7}  {:>10} {:>10}", "ctx", "off rows/s", "on rows/s", "on/off", "off ms", "on ms");
+    let mut exact = true;
+    for &c in &ctxs {
+        assert!(c.is_multiple_of(64), "contexts are block-aligned");
+        let len = c + steps * t + 1;
+        let src = Lane::new(&eng);
+        {
+            let r = eng.on(&src);
+            r.reserve(len, false);
+            r.set_tokens(0, &(0..len).map(|i| base[i % base.len()]).collect::<Vec<u32>>());
+            let mut p = 0;
+            while p < c {
+                let k = (c - p).min(eng.chunk);
+                let cb = eng.gpu.cmd();
+                eng.encode_spans(&cb, &[Span { lane: &src, p0: p, t: k }], false, false);
+                cb.commit();
+                wait_gate(&cb, "tailbench context", p);
+                p += k;
+            }
+        }
+        let lanes: Vec<Lane> = (0..n)
+            .map(|i| {
+                let l = Lane::new(&eng);
+                let r = eng.on(&l);
+                r.reserve(len, false);
+                let toks: Vec<u32> =
+                    (0..len).map(|q| if q < c { base[q % base.len()] } else { base[(97 * i + q) % base.len()] }).collect();
+                r.set_tokens(0, &toks);
+                l
+            })
+            .collect();
+        // One round: every lane back to the context, then `steps` append steps. Returns (GPU ms, lane hashes).
+        let round = |on: bool| -> (f64, Vec<u64>) {
+            for l in &lanes {
+                eng.copy_lane(&src, l);
+            }
+            eng.tail_spans.set(on);
+            let mut ms = 0.0;
+            for s in 0..steps {
+                let sp: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: c + s * t, t }).collect();
+                // the last step ends every prompt: its logits are read, as a request's last prefill step's are
+                let read = vec![s + 1 == steps; n];
+                let cb = eng.gpu.cmd();
+                let t0 = std::time::Instant::now();
+                eng.encode_spans_logits(&cb, &sp, &read, false);
+                cb.commit();
+                wait_gate(&cb, "tailbench step", c + s * t);
+                ms += t0.elapsed().as_secs_f64() * 1e3;
+            }
+            (ms, lanes.iter().map(|l| eng.lane_hash(l)).collect())
+        };
+        round(false); // warm-up
+        let (mut off, mut on) = (Vec::new(), Vec::new());
+        let mut want: Option<Vec<u64>> = None;
+        for _ in 0..rounds {
+            for arm in [false, true, true, false] {
+                let (ms, hashes) = round(arm);
+                exact &= *want.get_or_insert_with(|| hashes.clone()) == hashes;
+                if arm { on.push(ms) } else { off.push(ms) }
+            }
+        }
+        eng.tail_spans.set(false);
+        let median = |v: &mut [f64]| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0
+        };
+        let (off_ms, on_ms) = (median(&mut off), median(&mut on));
+        let rows = (n * t * steps) as f64;
+        println!(
+            "{c:>7} {:>12.0} {:>12.0} {:>7.3}  {:>10.1} {:>10.1}",
+            rows * 1e3 / off_ms,
+            rows * 1e3 / on_ms,
+            off_ms / on_ms,
+            off_ms / steps as f64,
+            on_ms / steps as f64
+        );
+    }
+    println!("{}", if exact { "tailbench exact: every lane's cache and state identical with the trim on and off" } else { "TAILBENCH NOT EXACT" });
+    if !exact {
+        std::process::exit(1);
+    }
+}
+
 const PERFGATE_WS_MARGIN_BYTES: u64 = 1 << 30;
 
 fn perfgate_available_kv_budget_bytes(working_set_bytes: u64, model_and_scratch_bytes: u64) -> u64 {
@@ -9111,6 +9222,7 @@ fn main() {
         "temp1" => temp1(&o),
         "perfgate" => perfgate(&o),
         "lanebench" => lanebench(&o),
+        "tailbench" => tailbench(&o),
         "dbatch" => dbatch(&o),
         "sharedkv" => sharedkv(&o),
         "prefixbench" => prefixbench(&o),
