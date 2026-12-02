@@ -381,7 +381,7 @@ fn ink_queue_wait_secs(value: Result<String, std::env::VarError>) -> Result<std:
 }
 
 /// `INK_GPU_STEP_TIMEOUT_SECS`: internal experiment switch (AGENTS.md rule 2). Hard ceiling in seconds
-/// (1..=86400) on a committed Metal GPU step before entering nonterminal pin-hold; unset, 300 s
+/// (1..=86400) on a committed Metal GPU step before entering nonterminal pin-hold; unset, 30 s
 /// (`DEFAULT_GPU_STEP_TIMEOUT_SECS`).
 fn ink_gpu_step_timeout_secs(value: Result<String, std::env::VarError>) -> Result<std::time::Duration, String> {
     Ok(ink_switch("INK_GPU_STEP_TIMEOUT_SECS", value, parse_gpu_step_timeout_secs)?

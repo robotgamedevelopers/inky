@@ -9,7 +9,7 @@
 \*   participating lane's KV/draft slots and permit remain strictly pinned (`step_lanes \subseteq pinned`)
 \*   and disjoint from `queue` and `done`.
 \* - `SlowStepUnderCeilingSucceeds`: Any slow GPU step completing at `elapsed <= StepCeiling`
-\*   (e.g. 49-97 s under the 300 s default ceiling) finishes normally with zero failed step lanes.
+\*   (e.g. 49-97 s under an explicit INK_GPU_STEP_TIMEOUT_SECS=300 override; default 30 s) finishes normally with zero failed step lanes.
 \* - `QueuedPreservedAcrossCompletedPinHold`: Neither pre-existing queued requests nor requests
 \*   arriving during `phase = "pin_hold"` are fast-failed while `cb_status = "scheduled"` or when
 \*   the command buffer reaches `MTLCommandBufferStatus::Completed`; they remain in `queue` and

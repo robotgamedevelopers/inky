@@ -137,7 +137,7 @@ pub struct ServeOpts {
     /// switch; default 300 s)
     pub queue_wait: Duration,
     /// hard ceiling on a committed Metal GPU step before entering nonterminal pin-hold (`INK_GPU_STEP_TIMEOUT_SECS`,
-    /// internal experiment switch; default 300 s)
+    /// internal experiment switch; default 30 s)
     pub gpu_step_timeout: Duration,
 }
 
@@ -997,9 +997,9 @@ fn choose_lane(cands: &[LaneCand]) -> Option<Admission> {
     }
 }
 
-pub const DEFAULT_GPU_STEP_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_GPU_STEP_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_GPU_STEP_TIMEOUT: Duration = Duration::from_secs(DEFAULT_GPU_STEP_TIMEOUT_SECS);
-const DEFAULT_SCHEDULER_STALL_THRESHOLD: Duration = DEFAULT_GPU_STEP_TIMEOUT;
+const DEFAULT_SCHEDULER_STALL_THRESHOLD: Duration = Duration::from_secs(30);
 
 /// Shared atomic scheduler heartbeat and active-step stall monitor exposed through `/health`.
 /// Distinguishes idle waiting on `rx.recv()` (`in_step == false`) from an active GPU/spill step
@@ -1045,7 +1045,6 @@ impl SchedulerHealth {
     fn with_gpu_step_timeout(origin: Instant, gpu_step_timeout: Duration) -> Self {
         let h = Self::new(origin);
         let ns = gpu_step_timeout.as_nanos().min(u64::MAX as u128) as u64;
-        h.stall_threshold_ns.store(ns, Ordering::Relaxed);
         h.gpu_step_timeout_ns.store(ns, Ordering::Relaxed);
         h
     }
