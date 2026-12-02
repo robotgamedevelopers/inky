@@ -10436,7 +10436,7 @@ mod tests {
                 nonce: "test".into(),
             cache_ns_salt: None,
                 key: None,
-                ctx: 64,
+                ctx: 256,
                 admission: AdmissionGate::new(4, 0, Duration::from_millis(20)),
                 budget: test_budget(4),
                 preprocess: PermitPool::new(PREPROCESS_LIMIT),
@@ -14966,7 +14966,11 @@ mod tests {
             ),
         ] {
             let clock = FakeServeClock::auto_advancing();
-            let (cx, jrx) = admission_test_ctx_with_clock(1, 0, QUEUE_WAIT_TIMEOUT, 2, clock.clone());
+            let (mut cx, jrx) = admission_test_ctx_with_clock(1, 0, QUEUE_WAIT_TIMEOUT, 2, clock.clone());
+            // The 64-token fixture lane is under the messages reply floor, so /v1/messages
+            // would refuse and this recv would wait forever. The deadline check needs the
+            // job; 256 tokens leaves the floor room for this prompt on both APIs.
+            cx.ctx = 256;
             let tok_a = cx.tk.encode("a", false)[0];
             let sp = cx.sp;
             let cfg = test_conn_config(clock.clone());
@@ -14979,7 +14983,9 @@ mod tests {
             io.flush_advance = Duration::from_secs(4);
 
             let scheduler = std::thread::spawn(move || {
-                let job = jrx.recv().expect("streaming job must reach scheduler");
+                let job = jrx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("streaming job must reach scheduler");
                 let _ = job.out.send(Ev::Tok(sp.msg_model));
                 let _ = job.out.send(Ev::Tok(sp.c_text));
                 for _ in 0..12 {
