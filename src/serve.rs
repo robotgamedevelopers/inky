@@ -4722,10 +4722,14 @@ fn window_span_end(start: usize, window_slots: usize) -> usize {
 /// Both APIs reserve two logical lookahead tokens. A P-token prompt emitting G tokens
 /// writes P + G - 1 physical rows: the final sampled token is returned without another step.
 fn pooled_context(configured: usize, full_slots: usize, window_slots: usize) -> usize {
-    use crate::blocks::{BLOCK, WINDOW};
-    // At <= WINDOW / BLOCK slots the first rollover cannot allocate the next block
-    // while the oldest block is still live. Above that threshold the window can slide.
-    let hard_slots = if window_slots <= WINDOW / BLOCK { full_slots.min(window_slots) } else { full_slots };
+    use crate::blocks::{BLOCK, MIN_ROLLOVER_WINDOW_SLOTS};
+    // Below MIN_ROLLOVER_WINDOW_SLOTS ((WINDOW / BLOCK) + 2 = 18) rollover cannot
+    // guarantee two straddle blocks alongside the live window; clamp to 1:1 slots.
+    let hard_slots = if window_slots < MIN_ROLLOVER_WINDOW_SLOTS {
+        full_slots.min(window_slots)
+    } else {
+        full_slots
+    };
     configured.min(hard_slots * BLOCK + 3)
 }
 

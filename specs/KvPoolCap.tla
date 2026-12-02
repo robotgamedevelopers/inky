@@ -34,7 +34,8 @@ ASSUME
            "lanes_times_ctx_clamp",
            "starve_window",
            "admit_over_pool",
-           "defer_without_evict"
+           "defer_without_evict",
+           "sub_rollover_stranded"
        }
 
 Min(a, b) == IF a <= b THEN a ELSE b
@@ -55,21 +56,26 @@ AfterNonKvBudget ==
 
 EffectivePoolBudget == Min(PoolCapBytes, AfterNonKvBudget)
 
-SlidingWinFloor == WindowBlocks + 1
+SlidingWinFloor == WindowBlocks + 2
 PairCost == WinCost + FullCost
 
 WinSlots ==
     IF Bug = "starve_window"
-    THEN Min(WindowBlocks, Max(1, EffectivePoolBudget \div PairCost))
+    THEN Min(WindowBlocks + 1, Max(1, EffectivePoolBudget \div PairCost))
     ELSE IF EffectivePoolBudget >= SlidingWinFloor * PairCost
          THEN SlidingWinFloor
          ELSE Max(1, EffectivePoolBudget \div PairCost)
 
 FullSlots ==
-    Max(1, (EffectivePoolBudget - WinSlots * WinCost) \div FullCost)
+    IF WinSlots < SlidingWinFloor /\ Bug /= "sub_rollover_stranded"
+    THEN WinSlots
+    ELSE Max(1, (EffectivePoolBudget - WinSlots * WinCost) \div FullCost)
 
 PooledCtxBlocks ==
-    LET hardSlots == IF WinSlots <= WindowBlocks THEN Min(FullSlots, WinSlots) ELSE FullSlots
+    LET hardSlots ==
+            IF Bug = "sub_rollover_stranded"
+            THEN IF WinSlots <= WindowBlocks THEN Min(FullSlots, WinSlots) ELSE FullSlots
+            ELSE IF WinSlots < SlidingWinFloor THEN Min(FullSlots, WinSlots) ELSE FullSlots
     IN Min(ConfiguredCtxBlocks, hardSlots)
 
 Lanes == 1..EffectiveLanes
@@ -215,7 +221,11 @@ LanesUnclampedWhenCapFits ==
 
 SlidingWindowUnlocked ==
     (sized /\ EffectivePoolBudget >= SlidingWinFloor * PairCost)
-        => (WinSlots > WindowBlocks /\ PooledCtxBlocks = Min(ConfiguredCtxBlocks, FullSlots))
+        => (WinSlots >= SlidingWinFloor /\ PooledCtxBlocks = Min(ConfiguredCtxBlocks, FullSlots))
+
+SubRolloverPaired ==
+    (sized /\ WinSlots < SlidingWinFloor)
+        => (FullSlots = WinSlots /\ PooledCtxBlocks = Min(ConfiguredCtxBlocks, WinSlots))
 
 PoolNeverExceeded ==
     ActiveUsed + ColdUsed <= FullSlots
