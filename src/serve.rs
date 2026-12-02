@@ -32,6 +32,7 @@ mod reply;
 #[cfg(test)]
 #[path = "serve/step_trace.rs"]
 mod scheduler_trace;
+mod dispatch_trace;
 mod live;
 mod step;
 mod timing;
@@ -134,6 +135,9 @@ pub struct ServeOpts {
     pub file_reuse: bool,
     /// per-request fairness on `response.sched` (`INK_REQUEST_FAIRNESS=1`, internal experiment switch; default off)
     pub request_fairness: bool,
+    /// why each ready lane waited at each step, as JSONL in `--record-dir` (`INK_DISPATCH_TRACE=1`, internal
+    /// diagnostic; default off; needs `record_dir`)
+    pub dispatch_trace: bool,
     /// most time one response may take, from its request being read to its last byte, queue wait included (`--response-timeout`, default 3600 s)
     pub response_timeout: Duration,
     /// wall-clock wait in the admission queue before returning 429 (`INK_QUEUE_WAIT_SECS`, internal experiment
@@ -261,7 +265,7 @@ impl Job {
         let block_hashes: Arc<[u64]> = compute_block_hashes(&toks).into();
         let toks: Arc<[u32]> = toks.into();
         out.note_queued(queued_at);
-        out.fair(|sched, now| sched.arrive(seq, now));
+        out.fair("arrive", |sched, now| sched.arrive(seq, now));
         Self {
             seq,
             queued_at,
@@ -545,6 +549,8 @@ struct JobOutputState {
     /// Copied from `SchedulerHealth.origin` before any fairness timestamp. Unused while collection is off.
     origin: std::sync::Mutex<Instant>,
     collect: AtomicBool,
+    /// `INK_DISPATCH_TRACE`: every change to the open wait is also a trace line.
+    trace: std::sync::OnceLock<Arc<dispatch_trace::DispatchTrace>>,
     /// Live phase/timing/token progress shared with `record_delivery` so `499` cancellations record real work done.
     progress: std::sync::Mutex<LiveJobProgress>,
 }
@@ -558,18 +564,26 @@ impl Default for JobOutputState {
             sched: std::sync::Mutex::new(crate::fairness::RequestSched::default()),
             origin: std::sync::Mutex::new(Instant::now()),
             collect: AtomicBool::new(false),
+            trace: std::sync::OnceLock::new(),
             progress: std::sync::Mutex::new(LiveJobProgress::default()),
         }
     }
 }
 
 impl JobOutputState {
-    fn arm_fairness(&self, origin: Instant, collect: bool) {
-        if !collect {
+    /// `collect` reports `response.sched`; `trace` (the dispatch trace) runs the same transitions without
+    /// reporting them. Neither changes a scheduling decision.
+    fn arm_fairness(&self, origin: Instant, collect: bool, trace: Option<&Arc<dispatch_trace::DispatchTrace>>) {
+        if !collect && trace.is_none() {
             return;
         }
         *self.origin.lock().unwrap_or_else(|e| e.into_inner()) = origin;
-        self.collect.store(true, Ordering::Release);
+        if let Some(t) = trace {
+            let _ = self.trace.set(t.clone());
+        }
+        if collect {
+            self.collect.store(true, Ordering::Release);
+        }
     }
 
     fn mono_ms(&self) -> u64 {
@@ -630,18 +644,30 @@ impl JobOutput {
             self.state.queued.fetch_sub(1, Ordering::Relaxed);
         }
         if result.is_ok() && is_tok {
-            self.fair(|sched, now| sched.enqueue_output(1, now));
+            self.fair("enqueue_output", |sched, now| sched.enqueue_output(1, now));
         }
         result
     }
 
-    fn fair(&self, f: impl FnOnce(&mut crate::fairness::RequestSched, u64)) {
-        if !self.state.collect.load(Ordering::Acquire) {
+    /// Apply the `response.sched` transition `op`. With the dispatch trace on, a change to the open
+    /// wait is written as a `wait` line under the same lock, so the trace sees what was booked.
+    fn fair(&self, op: &'static str, f: impl FnOnce(&mut crate::fairness::RequestSched, u64)) {
+        let trace = self.state.trace.get();
+        if trace.is_none() && !self.state.collect.load(Ordering::Acquire) {
             return;
         }
         let now = self.state.mono_ms();
         let mut sched = self.state.sched.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(trace) = trace else {
+            f(&mut sched, now);
+            return;
+        };
+        let was = sched.trace_key().2;
         f(&mut sched, now);
+        let (req, lane, open) = sched.trace_key();
+        if open != was {
+            trace.wait(op, (req, lane, was), open, now);
+        }
     }
 
     fn fair_snapshot(&self) -> Option<crate::fairness::SchedSnapshot> {
@@ -743,7 +769,7 @@ impl LaneS {
         tick_seq: &mut u64,
     ) {
         if let Some(active) = self.release_job(eng, cache, metrics, tick_seq) {
-            active.job.out.fair(|sched, _now| sched.fail_inflight());
+            active.job.out.fair("fail_inflight", |sched, _now| sched.fail_inflight());
             let _ = active.job.out.send(Ev::Failed(message));
         }
     }
@@ -941,7 +967,7 @@ impl Active {
             crate::fairness::Phase::Decode
         };
         let (pos, end) = (self.n_past, self.pf_end);
-        self.job.out.fair(|sched, now| sched.cancel(phase, pos, end, now));
+        self.job.out.fair("cancel", |sched, now| sched.cancel(phase, pos, end, now));
         if self.n_past < self.pf_end {
             eprintln!(
                 "[serve] lane {lane}: client gone during prefill ({} of {} prompt tokens); lane freed #{} {}",
@@ -1945,7 +1971,7 @@ fn complete_ready_restores(
                 crate::fairness::Phase::Decode
             };
             let (pos, end) = (a.n_past, a.pf_end);
-            a.job.out.fair(|sched, now| sched.mark_runnable(phase, pos, end, now));
+            a.job.out.fair("mark_runnable", |sched, now| sched.mark_runnable(phase, pos, end, now));
             #[cfg(test)]
             if let Some(admissions) = admissions.as_mut() {
                 admissions.push([
@@ -2181,6 +2207,19 @@ fn scheduler(
     let vocab_bytes = crate::json_grammar::VocabBytes::from_tokenizer(tk);
     let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS).with_prefill_share(prefill_share);
     health.record_share(&planner);
+    /// Writes the trace's `end` line however the scheduler returns.
+    struct TraceEnd(Option<Arc<dispatch_trace::DispatchTrace>>);
+    impl Drop for TraceEnd {
+        fn drop(&mut self) {
+            if let Some(t) = &self.0 {
+                t.end();
+            }
+        }
+    }
+    let _trace_end = TraceEnd(live.dispatch_trace.get().cloned());
+    if let Some(t) = &_trace_end.0 {
+        t.start(nlanes, SERVE_STEP_MAX_BYPASS, prefill_share);
+    }
     let (context, window_slots) = {
         let pools = eng.block_pool().borrow();
         (pooled_context(eng.max_ctx, pools.full.len(), pools.window.len()), pools.window.len())
@@ -2226,7 +2265,14 @@ fn scheduler(
         if !busy && queue.is_empty() {
             health.mark_idle(Instant::now());
             publish_live_cache(&live, &cache, eng, &mut last_pool_scan, true);
-            match rx.recv() {
+            if let Some(t) = live.dispatch_trace.get() {
+                t.idle(true);
+            }
+            let next = rx.recv();
+            if let Some(t) = live.dispatch_trace.get() {
+                t.idle(false);
+            }
+            match next {
                 Ok(j) => queue.push_back(QueuedJob::new(j)),
                 Err(_) => {
                     health.mark_stopped();
@@ -2372,7 +2418,7 @@ fn scheduler(
                     break;
                 }
                 let QueuedJob { job: j, state } = queue.pop_front().unwrap();
-                j.out.fair(|sched, now| sched.admit(i, now));
+                j.out.fair("admit", |sched, now| sched.admit(i, now));
                 q_cursor += 1;
                 let j_max = j.max;
                 let j_len = j.toks.len();
@@ -2483,7 +2529,7 @@ fn scheduler(
                             crate::fairness::Phase::Decode
                         };
                         let (pos, end) = (active.n_past, active.pf_end);
-                        active.job.out.fair(|sched, now| sched.mark_runnable(phase, pos, end, now));
+                        active.job.out.fair("mark_runnable", |sched, now| sched.mark_runnable(phase, pos, end, now));
                     }
                     #[cfg(test)]
                     if let Some(admissions) = admissions.as_mut() {
@@ -2691,12 +2737,18 @@ fn scheduler(
         }
         // Starvation-bounded Layer 4 step selection: ceiling >= W, longest-waiting first,
         // active 1-token decoding lanes, then 64-aligned prefill spans capped at checkpoint boundaries.
+        // The first condition, in this order, that keeps a lane out of the planner (the dispatch trace's gate).
+        let lane_gate = |i: usize, a: &Active, p: &crate::scheduler::ServeStepPlanner, c: &ServeBlockCache| {
+            dispatch_trace::gate(
+                p.state(i),
+                a.job.out.cancelled(),
+                a.job.out.backpressured(),
+                pool_deferred[i],
+                c.has_pending_ikv_stage(i),
+            )
+        };
         let runnable = |i: usize, a: &Active, p: &crate::scheduler::ServeStepPlanner, c: &ServeBlockCache| {
-            p.state(i) == crate::scheduler::LaneState::Ready
-                && !a.job.out.cancelled()
-                && !a.job.out.backpressured()
-                && !pool_deferred[i]
-                && !c.has_pending_ikv_stage(i)
+            lane_gate(i, a, p, c).is_none()
         };
         let prefill_cands: Vec<InflightPrefillLane<'_>> = lanes
             .iter()
@@ -2744,6 +2796,16 @@ fn scheduler(
         for input in &mut step_inputs {
             input.pf_end = input.pf_end.min(window_span_end(input.n_past, window_slots));
         }
+        let gates: Vec<Option<dispatch_trace::WaitReason>> = lanes
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let a = l.job.as_ref()?;
+                lane_gate(i, a, &planner, &cache)
+                    .or(deferred_by_singleflight[i].then_some(dispatch_trace::WaitReason::Singleflight))
+            })
+            .collect();
+        let planned_at = Instant::now();
         let step_plan = step::plan(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK, prefill_step_cap);
         match step_plan {
             Some(crate::scheduler::ServeStepPlan::Prefill(sp_list)) => {
@@ -2794,7 +2856,7 @@ fn scheduler(
                         planner.on_finish(i);
                     }
                 }
-                note_fairness(&lanes, &step_inputs, &live_sp, &[]);
+                note_fairness(|i| lanes.get(i).and_then(|l| l.job.as_ref()), &step_inputs, &live_sp, &[], &StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: false, begin: planned_at, live: &live });
                 if live_sp.is_empty() {
                     health.end_step_ok(Instant::now());
                     for cancelled_i in planner.complete_step() {
@@ -2860,6 +2922,9 @@ fn scheduler(
                     live_sp.iter().map(|&(i, p0, t)| lanes[i].job.as_ref().filter(|a| many && p0 + t == a.pf_end)),
                 );
                 cb.commit();
+                if let Some(t) = live.dispatch_trace.get() {
+                    t.launch();
+                }
                 let waiting_cancelled =
                     overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
                 if let Err(wait_err) =
@@ -2952,7 +3017,7 @@ fn scheduler(
                     a.n_past = p0 + t;
                     a.sync_live_progress();
                     let (pos, rows) = (a.n_past, t);
-                    a.job.out.fair(|sched, now| sched.commit_prefill(rows, pos, now));
+                    a.job.out.fair("commit_prefill", |sched, now| sched.commit_prefill(rows, pos, now));
                     if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
                         // Cancel-in-step barrier: defer release until all step GPU work completes.
                         let _ = planner.request_cancel(i);
@@ -3135,11 +3200,14 @@ fn scheduler(
                                         ds_rt.telemetry.capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
                                     } else {
                                         ran_verify = true;
-                                        note_fairness(&lanes, &step_inputs, &[], &v_lanes);
+                                        note_fairness(|i| lanes.get(i).and_then(|l| l.job.as_ref()), &step_inputs, &[], &v_lanes, &StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: true, begin: planned_at, live: &live });
                                         for (&i, &(p0, _, ref prop)) in v_lanes.iter().zip(&proposals) {
                                             eng.on(&lanes[i].lane).set_tokens(p0 + 1, &prop.tokens);
                                         }
                                         cb.commit();
+                                        if let Some(t) = live.dispatch_trace.get() {
+                                            t.launch();
+                                        }
                                         let waiting_cancelled = overlap_host_work_during_gpu(
                                             &rx,
                                             &mut queue,
@@ -3432,7 +3500,7 @@ fn scheduler(
                                                     a.timing.generation.add(n_keep, elapsed);
                                                     a.n_past = p0 + n_keep;
                                                     let pos = a.n_past;
-                                                    a.job.out.fair(|sched, now| sched.commit_decode(pos, now));
+                                                    a.job.out.fair("commit_decode", |sched, now| sched.commit_decode(pos, now));
                                                     a.pending = final_emitted.last().copied();
                                                     if a.track_history {
                                                         a.history.extend_from_slice(&final_emitted);
@@ -3566,7 +3634,7 @@ fn scheduler(
                             planner.on_finish(i);
                         }
                     }
-                    note_fairness(&lanes, &step_inputs, &[], &live_dec);
+                    note_fairness(|i| lanes.get(i).and_then(|l| l.job.as_ref()), &step_inputs, &[], &live_dec, &StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: false, begin: planned_at, live: &live });
                     if live_dec.is_empty() {
                         health.end_step_ok(Instant::now());
                         for cancelled_i in planner.complete_step() {
@@ -3610,6 +3678,9 @@ fn scheduler(
                     eng.encode_gumbel_spans(&cb, &gumbels);
                     let topk = encode_topk_rows(eng, &cb, live_dec.iter().map(|&i| lanes[i].job.as_ref()));
                     cb.commit();
+                    if let Some(t) = live.dispatch_trace.get() {
+                        t.launch();
+                    }
                     let p_commit = prof.now();
                     let p_disp = crate::metal::DISPATCHES.load(Ordering::Relaxed) - p_disp;
                     let waiting_cancelled =
@@ -3707,9 +3778,9 @@ fn scheduler(
                         a.sync_live_progress();
                         let pos = a.n_past;
                         if was_prefill {
-                            a.job.out.fair(|sched, now| sched.commit_prefill(1, pos, now));
+                            a.job.out.fair("commit_prefill", |sched, now| sched.commit_prefill(1, pos, now));
                         } else {
-                            a.job.out.fair(|sched, now| sched.commit_decode(pos, now));
+                            a.job.out.fair("commit_decode", |sched, now| sched.commit_decode(pos, now));
                         }
                         if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
                             let _ = planner.request_cancel(i);
@@ -3757,7 +3828,7 @@ fn scheduler(
                 }
             }
             None => {
-                note_fairness(&lanes, &step_inputs, &[], &[]);
+                note_fairness(|i| lanes.get(i).and_then(|l| l.job.as_ref()), &step_inputs, &[], &[], &StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: false, begin: planned_at, live: &live });
                 // No GPU work can proceed right now (e.g. cold SSD restore in flight or every
                 // Ready lane's output buffer is full). Wake immediately on restore completion.
                 if cache.has_inflight_restores() {
@@ -3834,7 +3905,7 @@ fn scheduler(
                     } else {
                         // Keep HTTP `cached_tokens` strictly equal to exact prefix-matched tokens (`a.cached`)
                         // so shifted-span stitching cannot leak cross-request substring matches via API usage.
-                        a.job.out.fair(|sched, now| sched.finish(now));
+                        a.job.out.fair("finish", |sched, now| sched.finish(now));
                         let mut timing = a.timing.snapshot();
                         timing.sched = a.job.out.fair_snapshot();
                         let _ = a.job.out.send(Ev::Done {
@@ -3857,16 +3928,48 @@ fn scheduler(
 
 // ------------------------------------------------------------------------------------------------- HTTP
 
-fn note_fairness(
-    lanes: &[LaneS],
+/// What the step loop knew when it planned this step, for the dispatch counters and trace.
+struct StepWhy<'a> {
+    /// Per lane, the gate (or singleflight) that kept it out of the planner's inputs.
+    gates: &'a [Option<dispatch_trace::WaitReason>],
+    /// The planner's own reasons for the runnable lanes it left out.
+    skips: &'a [(usize, crate::scheduler::PlanSkip)],
+    /// `pool_deferred` after the step's span allocation.
+    pool_deferred: &'a [bool],
+    /// `verify` for a DSpark verify step; otherwise the kind follows the dispatched spans.
+    verify: bool,
+    /// When the planner was called for this step.
+    begin: Instant,
+    live: &'a LiveCounters,
+}
+
+/// Called once per planned step with what was actually dispatched: books `response.sched`, counts
+/// every ready lane as dispatched or skipped with its reason, and writes the step's trace line.
+fn note_fairness<'l>(
+    job: impl Fn(usize) -> Option<&'l Active>,
     inputs: &[crate::scheduler::ServeLaneInput],
     prefill: &[(usize, usize, usize)],
     decode: &[usize],
+    why: &StepWhy<'_>,
 ) {
+    let mut ready: Vec<dispatch_trace::Ready> = Vec::new();
+    let mut dispatched: Vec<(usize, u64)> = Vec::new();
     for (i, inp) in inputs.iter().enumerate() {
-        let Some(active) = lanes.get(i).and_then(|l| l.job.as_ref()) else { continue };
+        let Some(active) = job(i) else { continue };
         let prefill_span = prefill.iter().find(|sp| sp.0 == i).map(|&(_, p0, t)| (p0, t));
         let in_decode = decode.contains(&i);
+        let has_work = crate::scheduler::ServeLaneInput { runnable: true, ..*inp };
+        if has_work.needs_prefill() || has_work.needs_decode() {
+            ready.push(dispatch_trace::Ready {
+                lane: i,
+                req: active.job.seq,
+                gate: why.gates.get(i).copied().flatten(),
+                pool_deferred_after: why.pool_deferred.get(i).copied().unwrap_or(false),
+            });
+        }
+        if prefill_span.is_some() || in_decode {
+            dispatched.push((i, active.job.seq));
+        }
         let n_past = active.n_past;
         let pf_end = active.pf_end;
         let phase = if n_past < pf_end {
@@ -3874,13 +3977,19 @@ fn note_fairness(
         } else {
             crate::fairness::Phase::Decode
         };
-        active.job.out.fair(|sched, now| {
+        let note = crate::fairness::note_for_lane(n_past, pf_end, prefill_span, in_decode);
+        let op = match (inp.runnable, note) {
+            (false, _) => "block",
+            (true, crate::fairness::LaneNote::Skip) => "reopen_if_idle",
+            (true, _) => "dispatch",
+        };
+        active.job.out.fair(op, |sched, now| {
             if !inp.runnable {
                 sched.block(now);
                 return;
             }
             sched.reopen_if_idle(phase, n_past, pf_end, now);
-            match crate::fairness::note_for_lane(n_past, pf_end, prefill_span, in_decode) {
+            match note {
                 crate::fairness::LaneNote::Prefill { tokens, tail } => {
                     sched.dispatch(crate::fairness::Phase::Prefill, tokens, tail, now);
                 }
@@ -3890,6 +3999,19 @@ fn note_fairness(
                 crate::fairness::LaneNote::Skip => sched.skip(now),
             }
         });
+    }
+    let lanes_out: Vec<usize> = dispatched.iter().map(|d| d.0).collect();
+    let mut skipped = Vec::new();
+    dispatch_trace::explain(&ready, &lanes_out, why.skips, &mut skipped);
+    why.live.dispatch.note(ready.len(), dispatched.len(), &skipped);
+    if let Some(trace) = why.live.dispatch_trace.get() {
+        let kind = match (why.verify, prefill.is_empty(), decode.is_empty()) {
+            (_, true, true) => "none",
+            (true, _, _) => "verify",
+            (false, false, _) => "prefill",
+            (false, true, false) => "decode",
+        };
+        trace.step(why.live.dispatch.steps(), kind, why.begin, ready.len(), &dispatched, &skipped);
     }
 }
 
@@ -5455,6 +5577,11 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
             },
         }),
     );
+    obj.insert("dispatch_waits".into(), cx.live.dispatch.to_json());
+    if let Some(t) = cx.live.dispatch_trace.get() {
+        obj.insert("dispatch_trace_lines".into(), json!(t.lines()));
+        obj.insert("dispatch_trace_dropped".into(), json!(t.dropped()));
+    }
     let admit_def = cx.live.admit_pool_deferrals.load(Ordering::Relaxed);
     let step_def = cx.live.step_pool_deferrals.load(Ordering::Relaxed);
     if admit_def > 0 || step_def > 0 {
@@ -6496,7 +6623,7 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         tenant_ns,
     );
     let (tx, rx) = job_events();
-    tx.state.arm_fairness(cx.health.origin, cx.request_fairness);
+    tx.state.arm_fairness(cx.health.origin, cx.request_fairness, cx.live.dispatch_trace.get());
     let job = Job::new(
         seq,
         req_start,
@@ -6960,7 +7087,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         tenant_ns,
     );
     let (tx, rx) = job_events();
-    tx.state.arm_fairness(cx.health.origin, cx.request_fairness);
+    tx.state.arm_fairness(cx.health.origin, cx.request_fairness, cx.live.dispatch_trace.get());
     let job = Job::new(
         seq,
         req_start,
@@ -7972,6 +8099,10 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     let active_lanes = Arc::new(AtomicUsize::new(0));
     let health = Arc::new(SchedulerHealth::with_gpu_step_timeout(Instant::now(), o.gpu_step_timeout));
     let live = Arc::new(LiveCounters::default());
+    if let (true, Some(dir)) = (o.dispatch_trace, o.record_dir.as_ref()) {
+        let trace = dispatch_trace::DispatchTrace::to_record_dir(health.origin, dir.clone());
+        let _ = live.dispatch_trace.set(Arc::new(trace));
+    }
     live.epoch.store(crate::record::now_ms(), Ordering::Relaxed);
     live.retained_host_budget_bytes.store(retained_host_budget_bytes, Ordering::Relaxed);
     if o.metrics_snapshot_secs > 0 || o.operator_key.is_some() {
@@ -8202,6 +8333,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     if o.request_fairness {
         eprintln!("[serve] per-request fairness on response.sched (INK_REQUEST_FAIRNESS)");
     }
+    if o.dispatch_trace {
+        eprintln!("[serve] dispatch trace to dispatch-YYYYMMDD.jsonl in --record-dir (INK_DISPATCH_TRACE)");
+    }
     if o.queue_wait != QUEUE_WAIT_TIMEOUT {
         eprintln!("[serve] queue wait timeout {} s (INK_QUEUE_WAIT_SECS)", o.queue_wait.as_secs());
     }
@@ -8234,6 +8368,154 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dispatch trace fixture: the scheduler's own step pieces (`step::plan`, the serve gate,
+    /// `note_fairness`, the `response.sched` transitions and `launch`) in the scheduler's order over
+    /// three constructed lanes, without a GPU. Lane 2 (request 13) is skipped on `budget`, then on
+    /// `share`, then dispatched; its wait lines sum to its `response.sched` counters. `pause`
+    /// stands in for each step's GPU time.
+    fn dispatch_trace_fixture(pause: Duration) -> (String, Vec<Value>, Value) {
+        let origin = Instant::now();
+        let got = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = got.clone();
+        let trace = Arc::new(dispatch_trace::DispatchTrace::new(
+            origin,
+            Box::new(move |_, bytes| {
+                sink.lock().unwrap().extend_from_slice(&bytes);
+                true
+            }),
+        ));
+        let live = LiveCounters::default();
+        let _ = live.dispatch_trace.set(trace.clone());
+        let admission = AdmissionGate::new(4, 4, Duration::from_secs(5));
+        // (request, n_past, prompt end, pending decode): a long prefill, a decoder, the subject.
+        let specs = [(11u64, 0usize, 256usize, None), (12, 64, 64, Some(42u32)), (13, 0, 64, None)];
+        let mut outs = Vec::new();
+        let mut lanes: Vec<Active> = specs
+            .iter()
+            .map(|&(seq, n_past, pf_end, pending)| {
+                let (out, events) = job_events();
+                out.state.arm_fairness(origin, true, Some(&trace));
+                outs.push(events);
+                Active {
+                    job: Job::new(seq, Instant::now(), (0..pf_end as u32).collect(), 32, 0.0, 0, 1.0, 1, 0, 0.0, 0, out, admission.try_acquire().unwrap()),
+                    n_past,
+                    pf_end,
+                    cached: 0,
+                    stitched: 0,
+                    stitch_plans: VecDeque::new(),
+                    gen: usize::from(pending.is_some()),
+                    restoring_target: None,
+                    timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+                    sampler: Sampler::new(0.0, 0, 1.0, 0.0, 1),
+                    draft_sampler: Sampler::draft(0.0, 0, 1.0, 0.0, 1),
+                    think: ThinkBudget::new(0),
+                    tool_grammar: None,
+                    pending,
+                    emit_q: VecDeque::new(),
+                    history: Vec::new(),
+                    track_history: false,
+                }
+            })
+            .collect();
+        trace.start(lanes.len(), SERVE_STEP_MAX_BYPASS, step::SERVE_PREFILL_SHARE);
+        let mut planner = crate::scheduler::ServeStepPlanner::new(lanes.len(), SERVE_STEP_MAX_BYPASS)
+            .with_prefill_share(step::SERVE_PREFILL_SHARE);
+        for (i, a) in lanes.iter().enumerate() {
+            planner.on_admit(i);
+            a.job.out.fair("admit", |sched, now| sched.admit(i, now));
+            let phase = if a.n_past < a.pf_end { crate::fairness::Phase::Prefill } else { crate::fairness::Phase::Decode };
+            let (pos, end) = (a.n_past, a.pf_end);
+            a.job.out.fair("mark_runnable", |sched, now| sched.mark_runnable(phase, pos, end, now));
+        }
+        let pool_deferred = vec![false; lanes.len()];
+        for _ in 0..3 {
+            std::thread::sleep(pause);
+            let gates: Vec<_> = lanes
+                .iter()
+                .enumerate()
+                .map(|(i, a)| dispatch_trace::gate(planner.state(i), a.job.out.cancelled(), a.job.out.backpressured(), false, false))
+                .collect();
+            let inputs: Vec<_> = lanes.iter().zip(&gates).map(|(a, g)| a.step_input(g.is_none())).collect();
+            let planned_at = Instant::now();
+            let plan = step::plan(&mut planner, &inputs, 64, crate::blocks::BLOCK, None).expect("work waits");
+            let (prefill, decode) = match &plan {
+                crate::scheduler::ServeStepPlan::Prefill(sp) => (sp.clone(), Vec::new()),
+                crate::scheduler::ServeStepPlan::Decode(d) => (Vec::new(), d.clone()),
+            };
+            let why = StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: false, begin: planned_at, live: &live };
+            note_fairness(|i| lanes.get(i), &inputs, &prefill, &decode, &why);
+            trace.launch();
+            std::thread::sleep(pause);
+            for &(i, _, t) in &prefill {
+                let a = &mut lanes[i];
+                a.n_past += t;
+                let pos = a.n_past;
+                a.job.out.fair("commit_prefill", |sched, now| sched.commit_prefill(t, pos, now));
+            }
+            for &i in &decode {
+                let a = &mut lanes[i];
+                a.n_past += 1;
+                a.gen += 1;
+                let pos = a.n_past;
+                a.job.out.fair("commit_decode", |sched, now| sched.commit_decode(pos, now));
+            }
+            planner.complete_step();
+            // Synthetic step times, as the scheduler charges measured ones: equal, so the share
+            // owes decode after the first prefill and prefill again after one decode.
+            step::charge(&mut planner, Duration::from_micros(1_000));
+        }
+        lanes[2].job.out.fair("finish", |sched, now| sched.finish(now));
+        let subject = lanes[2].job.out.fair_snapshot().expect("response.sched is on").to_json();
+        trace.end();
+        let raw = String::from_utf8(got.lock().unwrap().clone()).unwrap();
+        let lines = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        (raw, lines, subject)
+    }
+
+    #[test]
+    fn dispatch_trace_fixture_explains_every_skip_and_sums_to_response_sched() {
+        let (_, lines, sched) = dispatch_trace_fixture(Duration::ZERO);
+        let steps: Vec<&Value> = lines.iter().filter(|l| l["t"] == "step").collect();
+        let of_13 = |l: &Value, key: &str| {
+            l[key].as_array().unwrap().iter().find(|e| e[1] == 13).cloned()
+        };
+        assert_eq!(of_13(steps[0], "skip"), Some(json!([2, 13, "budget"])));
+        assert_eq!(of_13(steps[1], "skip"), Some(json!([2, 13, "share"])));
+        assert_eq!(of_13(steps[2], "disp"), Some(json!([2, 13])));
+        for s in &steps {
+            let n = |k: &str| s[k].as_array().unwrap().len() as u64;
+            assert_eq!(s["ready"].as_u64().unwrap(), n("disp") + n("skip"));
+            assert!(s["begin_mono_us"].as_u64() <= s["launch_mono_us"].as_u64());
+        }
+        // Sum the booked intervals of request 13's wait lines, by phase.
+        let (mut prefill, mut decode) = (0u64, 0u64);
+        for w in lines.iter().filter(|l| l["t"] == "wait" && l["req"] == 13) {
+            let was = &w["was"];
+            if was.is_null() || w["now"] == *was {
+                continue;
+            }
+            let booked = w["sched_ms"].as_u64().unwrap() - was[1].as_u64().unwrap();
+            match was[0].as_str().unwrap() {
+                "prefill" => prefill += booked,
+                "decode" => decode += booked,
+                _ => {}
+            }
+        }
+        assert_eq!(prefill, sched["runnable_unscheduled_ms"].as_u64().unwrap());
+        assert_eq!(decode, sched["decode_unscheduled_ms"].as_u64().unwrap());
+        assert_eq!(sched["prefill_skips"], 2);
+        let end = lines.last().unwrap();
+        assert_eq!((end["t"].as_str(), end["dropped"].as_u64(), end["lines"].as_u64()), (Some("end"), Some(0), Some(lines.len() as u64)));
+    }
+
+    #[test]
+    #[ignore = "prints the TRACE-FORMAT.md fixture; sleeps for step times"]
+    fn dispatch_trace_fixture_print() {
+        let (raw, _, sched) = dispatch_trace_fixture(Duration::from_millis(3));
+        print!("{raw}");
+        println!("response.sched of request 13: {sched}");
+    }
     fn anthropic_to_openai(req: &Value) -> Result<Value, String> {
         translate_messages(req).map(|(chat, _)| chat)
     }
@@ -10996,6 +11278,10 @@ mod tests {
                 "output_tokens": 0,
                 "recommended_working_set_bytes": b.recommended_working_set_bytes,
                 "model_bytes": b.model_bytes,
+                "dispatch_waits": {
+                    "steps": 0, "no_dispatch_steps": 0, "ready": 0, "dispatched": 0,
+                    "skipped": dispatch_trace::WaitReason::ALL.iter().map(|r| (r.name().to_string(), json!(0))).collect::<serde_json::Map<_, _>>(),
+                },
                 "starts_spilled": 0,
                 "per_lane_worst_case_bytes": b.per_lane_worst_case_bytes,
                 "max_admitted_lanes": b.max_admitted_lanes,
@@ -12073,8 +12359,8 @@ mod tests {
         let health = SchedulerHealth::new(origin);
         assert!(health.mono_ms() < 60_000, "scheduler clock shares the process origin");
         let (out, _events) = job_events();
-        out.state.arm_fairness(health.origin, true);
-        out.fair(|sched, now| {
+        out.state.arm_fairness(health.origin, true, None);
+        out.fair("arrive", |sched, now| {
             assert!(now < 60_000, "fairness clock is process-origin ms, got {now}");
             sched.arrive(4, now);
         });
@@ -12131,7 +12417,7 @@ mod tests {
         assert!(rec.record(entry(0, metrics(Some(snap)))));
         assert!(rec.record(entry(1, metrics(Some(bare_snap)))));
         let (off, _off_events) = job_events();
-        off.fair(|_sched, _now| {});
+        off.fair("none", |_sched, _now| {});
         assert!(off.fair_snapshot().is_none(), "collection stays off until armed");
         assert!(rec.record(entry(2, metrics(None))));
         drop(rec);
@@ -15617,6 +15903,7 @@ mod tests {
             prefill_step_cap: None,
             file_reuse: false,
             request_fairness: false,
+            dispatch_trace: false,
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             queue_wait: DEFAULT_QUEUE_WAIT_TIMEOUT,
             gpu_step_timeout: DEFAULT_GPU_STEP_TIMEOUT,
@@ -19951,7 +20238,7 @@ mod tests {
         let scheduler = std::thread::spawn(move || {
             for _ in 0..4 {
                 let Ok(job) = jrx.recv_timeout(Duration::from_secs(5)) else { break };
-                job.out.fair(|sched, now| {
+                job.out.fair("finish", |sched, now| {
                     sched.admit(0, now);
                     sched.mark_runnable(crate::fairness::Phase::Decode, job.toks.len(), job.toks.len(), now);
                     sched.finish(now);

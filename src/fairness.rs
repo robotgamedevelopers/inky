@@ -19,6 +19,14 @@ pub(crate) enum Phase {
 }
 
 impl Phase {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Phase::Queue => "queue",
+            Phase::Prefill => "prefill",
+            Phase::Decode => "decode",
+        }
+    }
+
     fn code(self) -> u8 {
         match self {
             Phase::Queue => PHASE_QUEUE,
@@ -108,6 +116,12 @@ impl RequestSched {
             output_enqueued: 0,
             censored: false,
         }
+    }
+
+    /// The request ordinal, its lane once admitted, and the open wait (kind and start), for the
+    /// dispatch trace (`INK_DISPATCH_TRACE`) to log every change to what `close_wait` will book.
+    pub(crate) fn trace_key(&self) -> (u64, Option<usize>, Option<(Phase, u64)>) {
+        (self.req, self.lane, self.open.map(|o| (o.kind, o.since)))
     }
 
     pub(crate) fn started(&self) -> bool {
