@@ -330,6 +330,18 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "tests/nightly.sh",
             "serve::block_cache::tests::spill_model::restored_long_prefix_and_early_fork_match_cold_logits",
         ),
+        (
+            "src/serve.rs",
+            "dispatch_trace_fixture_print",
+            ".github/workflows/nightly.yml",
+            "serve::tests::dispatch_trace_fixture_print",
+        ),
+        (
+            "src/serve/dispatch_trace.rs",
+            "bench_step_line_cost",
+            ".github/workflows/nightly.yml",
+            "serve::dispatch_trace::tests::bench_step_line_cost",
+        ),
         ("src/serve/step_trace.rs", "dump", ".github/workflows/nightly.yml", "serve::scheduler_trace::dump"),
         (
             "src/session.rs",
