@@ -1925,6 +1925,9 @@ pub struct Engine {
     sep_topk: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
+    /// `INK_TAIL_SPANS` (dev, default off): the last-layer tail also in steps of several spans, each span keeping
+    /// its own tail, and on the Metal 3 kernels (`tail_plan`). Needs `tail`.
+    pub tail_spans: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
     pub stop: std::cell::Cell<usize>,
     done: std::cell::Cell<usize>,
@@ -2001,6 +2004,12 @@ pub struct Engine {
     pub(crate) test_verify_dispatches: Cell<usize>,
     #[cfg(test)]
     pub(crate) test_decode_dispatches: Cell<usize>,
+    /// rows `tail_plan` keeps of a trimmed span (`TAIL_ROWS`; a test plants fewer to see its comparison fail)
+    #[cfg(test)]
+    pub(crate) test_tail_keep: Cell<usize>,
+    /// rows whose last-layer query side the steps encoded so far skipped
+    #[cfg(test)]
+    pub(crate) test_tail_skipped: Cell<usize>,
     // Last fields so Metal device/pipelines and the mmapped GGUF outlive every Metal buffer on Engine.
     pub gpu: Gpu,
     pub g: Gguf,
@@ -6769,6 +6778,7 @@ impl Engine {
             sep_comb: true,
             sep_topk: false,
             tail: Cell::new(true),
+            tail_spans: Cell::new(false),
             skip: Cell::new(0),
             stop: Cell::new(usize::MAX),
             done: Cell::new(0),
@@ -6813,6 +6823,8 @@ impl Engine {
             test_pinned_full_slot: Cell::new(None),
             test_verify_dispatches: Cell::new(0),
             test_decode_dispatches: Cell::new(0),
+            test_tail_keep: Cell::new(TAIL_ROWS),
+            test_tail_skipped: Cell::new(0),
             gpu,
             g,
         }
@@ -8149,11 +8161,15 @@ impl Engine {
         // Last layer: nothing after the batch reads its outputs except the final token (logits) and the conv states (last 3
         // rows of the two branch outputs). It is a full-attention layer, so K/V still cover every token, but queries, attention,
         // output projection and FFN only run from row t-8: the conv/residual chain makes rows >= t-2 of the result exact.
-        let mut trim = [0usize; N_PHYS];
-        // Verify needs every row's logits, so it does not take the last-layer tail trim (single span, t > 16).
-        if verify_k.is_none() && spans.len() == 1 && self.hgemm && self.tail.get() && t > 16 {
-            trim[N_PHYS - 1] = t - 8;
+        // Verify needs every row's logits, so it does not take the last-layer tail trim (`tail_plan`).
+        let lens: Vec<usize> = spans.iter().map(|s| s.t).collect();
+        let full = TailPlan::spans(&lens, &vec![0; lens.len()]);
+        let tail = self.tail_plan(spans, dec, verify_k.is_some());
+        #[cfg(test)]
+        if let Some(p) = &tail {
+            self.test_tail_skipped.set(self.test_tail_skipped.get() + p.t - p.n);
         }
+        let plan_of = |ip: usize| if ip == N_PHYS - 1 { tail.as_ref().unwrap_or(&full) } else { &full };
         // After each layer: every `chunk` layers, commit what is encoded and continue in a new buffer, bound alike.
         let mut layers_done = 0usize;
         let mut flush = |e: &mut Enc, seg_cb: &mut CmdBuf| {
@@ -8180,7 +8196,7 @@ impl Engine {
         if verify_k.is_some() {
             self.verify_record.set(true);
         }
-        for (ip, &tr) in trim.iter().enumerate().take(LOOP_START) {
+        for ip in 0..LOOP_START {
             cur = self.layer_b_ex(
                 &e,
                 spans,
@@ -8195,7 +8211,7 @@ impl Engine {
                 None,
                 &mut va,
                 &[],
-                tr,
+                plan_of(ip),
                 false,
             );
             flush(&mut e, &mut seg_cb);
@@ -8237,7 +8253,7 @@ impl Engine {
                     msg,
                     &mut va,
                     &pinned,
-                    0,
+                    &full,
                     false,
                 );
                 flush(&mut e, &mut seg_cb);
@@ -8264,7 +8280,7 @@ impl Engine {
                         None,
                         &mut va,
                         &pinned_w,
-                        0,
+                        &full,
                         dry_weak_state,
                     );
                 }
@@ -8279,7 +8295,7 @@ impl Engine {
                 lg_weak_buf = Some(weak_buf);
             }
         }
-        for (ip, &tr) in trim.iter().enumerate().take(N_PHYS).skip(LOOP_END) {
+        for ip in LOOP_END..N_PHYS {
             cur = self.layer_b_ex(
                 &e,
                 spans,
@@ -8294,7 +8310,7 @@ impl Engine {
                 None,
                 &mut va,
                 &[],
-                tr,
+                plan_of(ip),
                 coda_dry,
             );
             flush(&mut e, &mut seg_cb);
@@ -8444,6 +8460,55 @@ impl Engine {
         }
     }
 
+    /// Whether prefill attention runs on the tensor cores (the default mode on the fp16 path).
+    fn tc_prefill_attn(&self) -> bool {
+        self.hgemm && !self.kv8 && !self.exact && std::env::var_os("INK_NO_TC_ATTN").is_none()
+    }
+
+    /// The last layer's query rows in a prefill step over `spans`, or `None` when it runs every row.
+    ///
+    /// Nothing after the step reads the last layer's output except each span's last row (its logits, when read) and
+    /// the two post-convolution states, so the layer's query side (queries, attention, output projection, router,
+    /// experts) runs only the tail of each span; its K/V projections, K/V convolutions and cache writes still cover
+    /// every row, because later rows and later steps attend to them. A decode step has no rows to skip, and a verify
+    /// step reads every row's logits.
+    ///
+    /// One span on the fp16 path keeps the trim it has always had (rows from `t - 8`). `INK_TAIL_SPANS` extends it:
+    /// a step of several spans trims each span to its own tail, and the Metal 3 kernels take the trim too.
+    ///
+    /// Ported from orual/inkspren f089bc4, 9ca920e and 69c7146 (`final_tail_start`, `first_query` and the expert
+    /// half), GPL-3.0-or-later, Copyright (C) 2026 Eris and Orual.
+    pub(crate) fn tail_plan(&self, spans: &[Span], dec: bool, verify: bool) -> Option<TailPlan> {
+        if dec || verify || !self.tail.get() {
+            return None;
+        }
+        if spans.len() == 1 && self.hgemm {
+            let t = spans[0].t;
+            return (t > 16).then(|| TailPlan::single(t - TAIL_ROWS, t));
+        }
+        // The tensor f32 fallback (Metal 4 without the fp16 path) keeps its own kernels: not trimmed.
+        let last = &self.layers[N_PHYS - 1];
+        if !self.tail_spans.get() || last.swa || !(self.hgemm || !self.tensor) || self.qcap.borrow().is_some() {
+            return None;
+        }
+        let slots = self.ba.get().part_slots as usize;
+        let blocked = spans[0].lane.use_blocks.get();
+        let pruned = self.full_attn_budget().unwrap_or(0) != 0;
+        let tg_rows = prefill_attn_tg_rows(self.tc_prefill_attn(), false, pruned, blocked);
+        // (a test plants a tail too short to be exact, to see its comparison fail)
+        #[cfg(test)]
+        let keep = self.test_tail_keep.get();
+        #[cfg(not(test))]
+        let keep = TAIL_ROWS;
+        let lens: Vec<usize> = spans.iter().map(|sp| sp.t).collect();
+        let q: Vec<usize> = spans
+            .iter()
+            .map(|sp| tail_query_start(keep, sp.t, fixed_attn_batch(false, sp.p0 + sp.t, slots).1, tg_rows))
+            .collect();
+        let plan = TailPlan::spans(&lens, &q);
+        (!plan.is_full()).then_some(plan)
+    }
+
     fn span_row_logits(&self, e: &Enc, mut job: MixJob, logits: u32) {
         if self.hgemm {
             let half = self.ba.get().xh[0];
@@ -8496,7 +8561,7 @@ impl Engine {
         msg: Option<(usize, usize)>,
         va: &mut VecAlloc,
         pinned: &[usize],
-        ts: usize,
+        plan: &TailPlan,
         dry_state: bool,
     ) -> usize {
         let l = &self.layers[ip];
@@ -8504,20 +8569,23 @@ impl Engine {
         let vo = |i: usize| b.vec(i);
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
         let cs_slot = (slot * NCH * 3) as u32;
-        let tt = t as u32;
         let es = E as u32;
         let hatt = self.hgemm; // fp16 path: k_attn_h, half q / gate, router on the fp16 FFN input
         // Default prefill attention runs on the tensor cores; --exact uses the pre-v2.0.2 deterministic prefill path.
-        let tc_attn = hatt && !self.kv8 && !self.exact && std::env::var_os("INK_NO_TC_ATTN").is_none();
+        let tc_attn = self.tc_prefill_attn();
         // decode uses the tensor-core kernels only when INK_TC_ATTN_DEC is set: at 32 and 64 lanes they run about a
         // third as fast as the simdgroup kernels on an M5 Max
         let tc_dec = tc_attn && std::env::var_os("INK_TC_ATTN_DEC").is_some();
         let (qgh, rth) = (hatt, hatt);
-        // the query side (queries, attention, output projection, FFN) covers rows [ts, t); the key side always all rows
-        assert!(ts == 0 || (ctl.is_none() && hatt));
-        let n = t - ts;
+        // The query side (queries, attention, output projection, FFN) covers `plan`'s rows; the key side always all
+        // rows. The buffers inside the two branches (attention output, branch outputs, FFN input, routing) hold the
+        // query rows packed from row `plan.base` on; the residual stream keeps every row at its own place.
+        let trimmed = !plan.is_full();
+        assert!(plan.t == t && plan.q.len() == spans.len(), "the tail plan is not this step's");
+        assert!(!trimmed || (ctl.is_none() && !dec && (hatt || !self.tensor)));
+        let n = plan.n;
         let nn_ = n as u32;
-        let sh = |off: u32, dim: usize| off + (ts * dim) as u32;
+        let sh = |off: u32, dim: usize| off + (plan.base * dim) as u32;
         // ---- attention inputs
         let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
         let mut st: Vec<u32> = blocks.iter().map(|&v| vo(v)).collect();
@@ -8605,20 +8673,35 @@ impl Engine {
                 hs.push(Engine::hseg(kp, b.xh[xi[1]], b.kdyn));
                 hs.push(Engine::hseg(vp, b.xh[xi[2]], b.vdyn));
             }
-            if ts == 0 {
+            if !trimmed {
                 hq.extend_from_slice(&hs);
                 self.gemm_h_dec(e, C_QKV, &hq, t, dec);
             } else {
-                // query-side projections for the tail rows only (the two GEMMs are independent)
-                for sg in hq.iter_mut() {
-                    sg.xh_off = sh(sg.xh_off, E / 2);
-                    sg.out_off = sh(sg.out_off, sg.nrows as usize / (1 + sg.hout as usize));
-                }
+                // query-side projections for the tail rows only, one GEMM for each run of adjacent rows (they and
+                // the K/V GEMM are independent); inputs and outputs stay at the rows' own places
                 self.gemm_h_dec(e, C_QKV, &hs, t, dec);
-                self.gemm_h_dec(e, C_QKV, &hq, n, dec);
+                for &(row, _, len) in &plan.runs {
+                    let mut hr = hq.clone();
+                    for sg in hr.iter_mut() {
+                        sg.xh_off += (row * (E / 2)) as u32;
+                        sg.out_off += (row * (sg.nrows as usize / (1 + sg.hout as usize))) as u32;
+                    }
+                    self.gemm_h_dec(e, C_QKV, &hr, len, dec);
+                }
             }
-        } else {
+        } else if !trimmed {
             self.gemm(e, C_QKV, &segs, t);
+        } else {
+            // the Metal 3 form of the same split: `segs[..4]` are the query side (q, gate, rel, sink)
+            self.gemm(e, C_QKV, &segs[4..], t);
+            for &(row, _, len) in &plan.runs {
+                let mut qr = segs[..4].to_vec();
+                for sg in qr.iter_mut() {
+                    sg.in_off += (row * E) as u32;
+                    sg.out_off += (row * sg.ldo as usize) as u32;
+                }
+                self.gemm(e, C_QKV, &qr, len);
+            }
         }
         // ---- K/V conv + cache write, Q/R prep, attention: span by span, each with its lane's cache and convolution rows.
         // Sliding-window layers: a span attends through a linear scratch [window history | span keys] in the arena (reused by
@@ -9043,6 +9126,10 @@ impl Engine {
                 1
             };
             let nsplit_grid = if tc_attn && l.swa && p0 + t > EXT { nsplit + 1 } else { nsplit };
+            // this span's attention batches: its query rows, on the batches and threadgroups of the whole span
+            let attn_tg = prefill_attn_tg_rows(tc_attn, l.swa, full_budget_arg != 0, blocked);
+            let attn_batches = plan.attn_batches(si, t, batch_rows, attn_tg);
+            let attn_row = |start: usize| plan.b0[si] + start - plan.q[si];
             if blocked {
                 Self::bind_lane_bt(e, sp.lane, l.swa);
                 let ka = KvPrepArgs {
@@ -9104,7 +9191,7 @@ impl Engine {
                 }
                 if let (false, Some((qc, ncap))) = (l.swa, self.qcap.borrow().as_ref()) {
                     assert!(
-                        spans.len() == 1 && hatt && ts == 0 && p0 + t <= *ncap,
+                        spans.len() == 1 && hatt && !trimmed && p0 + t <= *ncap,
                         "query capture needs one span, the fp16 attention path, no tail trimming and room"
                     );
                     let (fi, per) = (self.slot_kind[slot].1, ncap * (NH * HD / 2 + NH));
@@ -9145,8 +9232,7 @@ impl Engine {
                 };
                 self.keep_state(e, si, &su, C_KVPREP, (NKV * HD / 256, 1, 1));
                 self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
-                for start in (ts..t).step_by(batch_rows) {
-                    let bn = (t - start).min(batch_rows);
+                for &(start, bn) in &attn_batches {
                     let off = |base: u32, stride: usize| base + ((r0 + start) * stride) as u32;
                     let args = PreparedAttnArgs {
                         pos0: (p0 + start) as u32,
@@ -9159,7 +9245,7 @@ impl Engine {
                         r_off: off(b.rp, NH * NREL),
                         sink_off: off(b.sink, NH),
                         gate_off: off(b.gate, gd),
-                        out_off: off(attn_out, qpd),
+                        out_off: attn_out + (attn_row(start) * qpd) as u32,
                         relbias_w: l.rel_bias,
                         part_off: b.part,
                         kps: kps as u32,
@@ -9276,7 +9362,7 @@ impl Engine {
             }
             if let (false, Some((qc, ncap))) = (l.swa, self.qcap.borrow().as_ref()) {
                 assert!(
-                    spans.len() == 1 && hatt && ts == 0 && p0 + t <= *ncap,
+                    spans.len() == 1 && hatt && !trimmed && p0 + t <= *ncap,
                     "query capture needs one span, the fp16 attention path, no tail trimming and room"
                 );
                 let (fi, per) = (self.slot_kind[slot].1, ncap * (NH * HD / 2 + NH));
@@ -9329,8 +9415,7 @@ impl Engine {
             self.keep_state(e, si, &su, C_KVPREP, (NKV * HD / 256, 1, 1));
             self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
             // ---- cache-fixed-split attention (bit-identical across prefill and decode)
-            for start in (ts..t).step_by(batch_rows) {
-                let bn = (t - start).min(batch_rows);
+            for &(start, bn) in &attn_batches {
                 let off = |base: u32, stride: usize| base + ((r0 + start) * stride) as u32;
                 let args = PreparedAttnArgs {
                     pos0: (p0 + start) as u32,
@@ -9343,7 +9428,7 @@ impl Engine {
                     r_off: off(b.rp, NH * NREL),
                     sink_off: off(b.sink, NH),
                     gate_off: off(b.gate, gd),
-                    out_off: off(attn_out, qpd),
+                    out_off: attn_out + (attn_row(start) * qpd) as u32,
                     relbias_w: l.rel_bias,
                     part_off: b.part,
                     kps: kps as u32,
@@ -9372,7 +9457,7 @@ impl Engine {
             }
             self.gemm_h_dec(e, C_WO, &[Engine::hseg(&l.wo, sh(b.agh, NH * HD / 2), sh(b.wo_y, E))], n, dec);
         } else {
-            self.gemm(e, C_WO, &[Engine::gseg(&l.wo, b.attn_g, b.wo_y)], t);
+            self.gemm(e, C_WO, &[Engine::gseg(&l.wo, sh(b.attn_g, NH * HD), sh(b.wo_y, E))], n);
         }
         let block_start = ip.is_multiple_of(BLOCK);
         let mut live: Vec<usize> = blocks.clone();
@@ -9381,8 +9466,12 @@ impl Engine {
         let mid = va.alloc(&live);
         // (tail mode: the first 3 tail rows see the conv state instead of their real predecessors; they are never used)
         // post-conv and its state: fused single 2D dispatch for Layer 3 decode, span by span otherwise.
+        // A span's branch output starts at its first query row (`plan.b0`); the residual rows are at their own places.
+        let span_rows = |si: usize, sp: &Span| {
+            (((row0[si] + plan.q[si]) * E) as u32, (plan.b0[si] * E) as u32, sp.t - plan.q[si])
+        };
         if let Some(dm) = dec_meta {
-            debug_assert!(ts == 0 && !self.verify_record.get());
+            debug_assert!(!trimmed && !self.verify_record.get());
             let pc = PostConvDecArgs {
                 desc_off: dm.desc_off,
                 y_off: b.wo_y,
@@ -9396,10 +9485,10 @@ impl Engine {
             self.go(e, C_WOPOST, "k_postconv_state_dec", &pc, (E / 256, spans.len(), 1), 256);
         } else {
             for (si, sp) in spans.iter().enumerate() {
-                let (q0, qn) = (((row0[si] + ts) * E) as u32, sp.t - ts);
+                let (q0, y0, qn) = span_rows(si, sp);
                 sp.lane.with_cs_buf(|buf, off, _| e.buf(buf, off, 4));
                 let cv = ConvBArgs {
-                    y_off: b.wo_y + q0,
+                    y_off: b.wo_y + y0,
                     ldy: es,
                     res_off: vo(cur) + q0,
                     out_off: vo(mid) + q0,
@@ -9413,13 +9502,15 @@ impl Engine {
             e.barrier();
             if !dry_state {
                 for (si, sp) in spans.iter().enumerate() {
+                    // the state is the branch's last 3 rows: a trimmed span has at least `TAIL_ROWS` of them
+                    let (_, y0, qn) = span_rows(si, sp);
                     sp.lane.with_cs_buf(|buf, off, _| e.buf(buf, off, 4));
                     let su = StateArgs {
-                        x_off: b.wo_y + (row0[si] * E) as u32,
+                        x_off: b.wo_y + y0,
                         ldx: es,
                         cs_off: cs_slot + (2 * NKV * HD * 3) as u32,
                         nch: es,
-                        t: sp.t as u32,
+                        t: qn as u32,
                         pad: [0; 3],
                     };
                     self.keep_state(e, si, &su, C_WOPOST, (E / 256, 1, 1));
@@ -9432,8 +9523,8 @@ impl Engine {
             blocks.push(cur);
         }
         // ---- FFN input
-        let mut st: Vec<u32> = blocks.iter().map(|&v| sh(vo(v), E)).collect();
-        st.push(sh(vo(mid), E));
+        let mut st: Vec<u32> = blocks.iter().map(|&v| vo(v)).collect();
+        st.push(vo(mid));
         let x = if let Some(lw) = ctl {
             let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[], es);
             if self.hgemm {
@@ -9446,12 +9537,17 @@ impl Engine {
             self.ctrl_b(e, lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], t, &ho, dec);
             b.finc
         } else {
-            let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[sh(b.fin, E)], &[l.ffn_norm as i32], es);
-            if self.hgemm {
-                jf.hout[0] = sh(b.fh, E / 2) as i32;
-                jf.nof32 = rth as u32;
+            // one mix for each run of adjacent query rows: the residual rows in place, the FFN input packed
+            for &(row, brow, len) in &plan.runs {
+                let st_run: Vec<u32> = st.iter().map(|&o| o + (row * E) as u32).collect();
+                let fin = b.fin + (brow * E) as u32;
+                let mut jf = self.mix_job_off(&st_run, l.ffn_res_query as i32, 1, &[fin], &[l.ffn_norm as i32], es);
+                if self.hgemm {
+                    jf.hout[0] = (b.fh + (brow * (E / 2)) as u32) as i32;
+                    jf.nof32 = rth as u32;
+                }
+                self.mix_t(e, C_MIXF, &[jf], len);
             }
-            self.mix_t(e, C_MIXF, &[jf], n);
             b.fin
         };
         // ---- router + top-k + expert grouping
@@ -9540,7 +9636,7 @@ impl Engine {
             } else {
                 let ra = RouteArgs {
                     sel_off: b.sel,
-                    t: tt,
+                    t: nn_,
                     perm_off: b.perm,
                     inv_off: b.inv,
                     tiles_off: b.tiles,
@@ -9551,7 +9647,7 @@ impl Engine {
                 self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
             }
         }
-        let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
+        let max_tiles = (n * TOPK).div_ceil(tile) + NEXP;
         let gu = MoeGemmArgs {
             w_lo: l.gu.off as u32,
             w_hi: (l.gu.off >> 32) as u32,
@@ -9560,7 +9656,7 @@ impl Engine {
             wtype: l.gu.ty,
             nrows: (2 * FF) as u32,
             k: es,
-            x_off: x,
+            x_off: sh(x, E),
             gather: 1,
             perm_off: b.perm,
             tiles_off: b.tiles,
@@ -9574,7 +9670,7 @@ impl Engine {
             gs_lo: l.gu.gs as u32,
             gs_hi: (l.gu.gs >> 32) as u32,
         };
-        let small_moe = self.small_t_gemm(t);
+        let small_moe = self.small_t_gemm(n);
         let mg = if self.tensor {
             "k_moe_gemm_t"
         } else if small_moe {
@@ -9583,10 +9679,10 @@ impl Engine {
             "k_moe_gemm"
         };
         // (grid, threads) of the Metal 3 expert GEMMs over `rows` output rows. With a few tokens every routed expert
-        // holds one tile, so tiles past `t * TOPK` would only return.
+        // holds one tile, so tiles past `n * TOPK` would only return.
         let moe_grid = |rows: usize| {
             if small_moe {
-                ((rows / GM_DEC_ROWS as usize, max_tiles.min(t * TOPK), 1), 128)
+                ((rows / GM_DEC_ROWS as usize, max_tiles.min(n * TOPK), 1), 128)
             } else {
                 ((rows / 64, max_tiles, 1), 128)
             }
@@ -9756,14 +9852,14 @@ impl Engine {
         if self.hgemm {
             self.go(e, C_COMB2, "k_moe_comb_h", &ca, (n, E.div_ceil(1024), 1), 256);
         } else {
-            self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, t, 1), 256);
+            self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, n, 1), 256);
         }
         let mut live: Vec<usize> = blocks.clone();
         live.push(mid);
         live.extend_from_slice(pinned);
         let out = va.alloc(&live);
         if let Some(dm) = dec_meta {
-            debug_assert!(ts == 0 && !self.verify_record.get());
+            debug_assert!(!trimmed && !self.verify_record.get());
             let pc = PostConvDecArgs {
                 desc_off: dm.desc_off,
                 y_off: b.ffn_y,
@@ -9777,10 +9873,10 @@ impl Engine {
             self.go(e, C_FFNPOST, "k_postconv_state_dec", &pc, (E / 256, spans.len(), 1), 256);
         } else {
             for (si, sp) in spans.iter().enumerate() {
-                let (q0, qn) = (((row0[si] + ts) * E) as u32, sp.t - ts);
+                let (q0, y0, qn) = span_rows(si, sp);
                 sp.lane.with_cs_buf(|buf, off, _| e.buf(buf, off, 4));
                 let cv = ConvBArgs {
-                    y_off: b.ffn_y + q0,
+                    y_off: b.ffn_y + y0,
                     ldy: es,
                     res_off: vo(mid) + q0,
                     out_off: vo(out) + q0,
@@ -9794,13 +9890,14 @@ impl Engine {
             e.barrier();
             if !dry_state {
                 for (si, sp) in spans.iter().enumerate() {
+                    let (_, y0, qn) = span_rows(si, sp);
                     sp.lane.with_cs_buf(|buf, off, _| e.buf(buf, off, 4));
                     let su = StateArgs {
-                        x_off: b.ffn_y + (row0[si] * E) as u32,
+                        x_off: b.ffn_y + y0,
                         ldx: es,
                         cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
                         nch: es,
-                        t: sp.t as u32,
+                        t: qn as u32,
                         pad: [0; 3],
                     };
                     self.keep_state(e, si, &su, C_FFNPOST, (E / 256, 1, 1));
@@ -12041,6 +12138,119 @@ pub const fn prefill_split_slots(max_ctx: usize, t: usize) -> usize {
 pub const fn fixed_attn_batch(swa: bool, span_end: usize, slots: usize) -> (usize, usize) {
     let nsplit = fixed_attn_nsplit(swa, span_end);
     (nsplit, slots / nsplit)
+}
+
+/// Query rows that share one threadgroup of a prefill attention dispatch (`layer_b_ex`): 16 on the tensor cores,
+/// 4 in the block-addressed simdgroup kernel on a full-attention layer, otherwise 1.
+pub const fn prefill_attn_tg_rows(tc_attn: bool, swa: bool, pruned: bool, blocked: bool) -> usize {
+    if tc_attn {
+        if pruned {
+            1
+        } else {
+            TC_ATT_TG_ROWS
+        }
+    } else if blocked && !swa && !pruned {
+        ATT_TG_ROWS
+    } else {
+        1
+    }
+}
+
+/// Rows at the end of a span that keep the last layer's query side. The last row's logits read that layer's output
+/// through both 3-tap post-convolutions, so they need the six rows before it, and the two convolution states (the
+/// last three raw rows of each branch) need the last six. Eight leaves a row of margin, as the single-span trim has.
+pub const TAIL_ROWS: usize = 8;
+/// A span keeps its whole query side unless the trim skips at least this many of its rows: a trimmed span starts a
+/// run of its own, which costs one more query-projection GEMM and FFN-input mix.
+pub const TAIL_MIN_SKIP: usize = 32;
+
+/// The first row of a `t`-row span whose query side the last layer still runs (0: the whole span), when the span's
+/// attention runs in batches of `batch_rows` rows and threadgroups of `tg_rows` rows. The start is `keep` rows
+/// (`TAIL_ROWS`) before the span's end, moved down to the start of its attention threadgroup, so every row that is
+/// still computed sits in the batch, the threadgroup and the threadgroup slot it has in the untrimmed step.
+///
+/// Ported from orual/inkspren 9ca920e (`src/rocm/schedule/tail.rs`, `first_query`), GPL-3.0-or-later, Copyright (C)
+/// 2026 Eris and Orual: the retained suffix warms both residual-branch convolutions and keeps the query tile
+/// partition of the full visit. inkspren aligns to one fixed query tile; inky's attention batches differ per span.
+pub const fn tail_query_start(keep: usize, t: usize, batch_rows: usize, tg_rows: usize) -> usize {
+    if t <= keep || batch_rows == 0 || tg_rows == 0 {
+        return 0;
+    }
+    let want = t - keep;
+    let batch = want / batch_rows * batch_rows;
+    let q = batch + (want - batch) / tg_rows * tg_rows;
+    if q < TAIL_MIN_SKIP {
+        0
+    } else {
+        q
+    }
+}
+
+/// The rows of a step whose query side one layer execution runs (queries, attention, output projection, FFN): for
+/// every span the rows from `q` to its end. Every layer but the last runs every row (`q` all 0); the last layer of a
+/// prefill may run each span's tail only (`Engine::tail_plan`), because nothing reads the rest of its output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TailPlan {
+    /// first query row of each span, relative to the span (0: the whole span)
+    pub(crate) q: Vec<usize>,
+    /// row of each span's first query row in the branch buffers, where the query rows are packed
+    pub(crate) b0: Vec<usize>,
+    /// (first batch row, first branch row, rows) of each run of query rows that are adjacent in the batch
+    pub(crate) runs: Vec<(usize, usize, usize)>,
+    /// query rows of the step
+    pub(crate) n: usize,
+    /// rows of the step
+    pub(crate) t: usize,
+    /// first branch row
+    pub(crate) base: usize,
+    /// attention batches step from the first query row, not from the span's first row (`TailPlan::single`)
+    pub(crate) from_tail: bool,
+}
+
+impl TailPlan {
+    /// Spans of `lens` rows, each running its rows from `q` on, packed in span order from branch row 0. A span
+    /// that runs whole joins the run of the span before it: the two are adjacent in the batch.
+    pub(crate) fn spans(lens: &[usize], q: &[usize]) -> TailPlan {
+        assert_eq!(lens.len(), q.len());
+        let mut plan = TailPlan { q: q.to_vec(), b0: Vec::new(), runs: Vec::new(), n: 0, t: 0, base: 0, from_tail: false };
+        for (&t, &q) in lens.iter().zip(q) {
+            assert!(q == 0 || q + 3 <= t, "a trimmed span keeps the 3 rows its convolution states are read from");
+            plan.b0.push(plan.n);
+            match plan.runs.last_mut() {
+                Some(run) if q == 0 => run.2 += t,
+                _ => plan.runs.push((plan.t + q, plan.n, t - q)),
+            }
+            plan.t += t;
+            plan.n += t - q;
+        }
+        plan
+    }
+    /// The single-span trim on the fp16 path, as it has always been encoded: rows `[ts, t)`, left at their own rows
+    /// in the branch buffers, attention batches stepping from `ts`.
+    pub(crate) fn single(ts: usize, t: usize) -> TailPlan {
+        assert!(ts > 0 && ts + TAIL_ROWS <= t);
+        TailPlan { q: vec![ts], b0: vec![ts], runs: vec![(ts, ts, t - ts)], n: t - ts, t, base: ts, from_tail: true }
+    }
+    pub(crate) fn is_full(&self) -> bool {
+        self.n == self.t
+    }
+    /// (first row, rows) of each attention batch of span `si` (`t` rows, batches of `batch_rows`, threadgroups of
+    /// `tg_rows`), rows relative to the span. Batches before the first query row are dropped and the batch that
+    /// holds it starts there, on a threadgroup boundary of the untrimmed batch.
+    pub(crate) fn attn_batches(&self, si: usize, t: usize, batch_rows: usize, tg_rows: usize) -> Vec<(usize, usize)> {
+        let q = self.q[si];
+        let first = if self.from_tail { q } else { 0 };
+        let mut out = Vec::new();
+        for s in (first..t).step_by(batch_rows) {
+            let end = (s + batch_rows).min(t);
+            if end > q {
+                let start = s.max(q);
+                assert!((start - s).is_multiple_of(tg_rows), "the tail must start on an attention threadgroup");
+                out.push((start, end - start));
+            }
+        }
+        out
+    }
 }
 
 /// - Every `(si, abs_sp)` with `abs_sp in (first_pos / kps)..=(pos / kps)` appears in EXACTLY ONE group.

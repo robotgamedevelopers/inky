@@ -187,6 +187,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "tail_spans_trim_leaves_kv_state_and_read_logits_bit_identical",
+            "tests/nightly.sh",
+            "engine::tests::tail_spans_trim_leaves_kv_state_and_read_logits_bit_identical",
+        ),
+        (
+            "src/engine/tests.rs",
             "tc_attn_cross_kernel_0ulp_m5",
             ".github/workflows/nightly.yml",
             "engine::tests::tc_attn_cross_kernel_0ulp_m5",

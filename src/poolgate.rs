@@ -1379,6 +1379,12 @@ impl<'a> ServePoolCandidate<'a> {
         "ServeBlockCache + BlockPools + BlockTable + EntryTree"
     }
 
+    /// `Engine::lane_hash` of a live lane: its blocks (bytes, lengths, seals) and convolution rows.
+    #[cfg(test)]
+    pub fn lane_hash(&self, lane: LaneId) -> u64 {
+        self.eng.lane_hash(&self.lanes.borrow()[lane].as_ref().expect("live lane").lane)
+    }
+
     pub fn stats(&self) -> crate::serve::block_cache::CacheStats {
         self.cache.borrow().stats()
     }
