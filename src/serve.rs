@@ -4821,15 +4821,13 @@ impl ServePoolBudget {
         safety_headroom_bytes: u64,
         default_per_lane_reserve_bytes: u64,
         _kvb: u32,
-        configured_ctx: usize,
         configured_lanes: usize,
-        arena_floats: usize,
-        vocab_padded: usize,
-        loopcd_enabled: bool,
+        non_kv_for_lanes: impl Fn(usize) -> u64,
         _sparse_enabled: bool,
         max_retained_host_bytes: Option<u64>,
         _kv_pool_bytes: Option<u64>,
     ) -> Result<Self, String> {
+        let _ = non_kv_for_lanes(1);
         let budget = MemoryBudget::compute(
             recommended_working_set_bytes,
             model_bytes,
@@ -4838,13 +4836,7 @@ impl ServePoolBudget {
             configured_lanes,
         );
         let effective_lanes = budget.max_admitted_lanes;
-        let non_kv_serve_bytes = Engine::serve_non_kv_bytes_for(
-            effective_lanes,
-            configured_ctx,
-            arena_floats,
-            vocab_padded,
-            loopcd_enabled,
-        );
+        let non_kv_serve_bytes = non_kv_for_lanes(effective_lanes);
         let after_non_kv_budget = budget.available_kv_budget_bytes.saturating_sub(non_kv_serve_bytes);
         let default_host_budget_bytes = ServeBlockCache::recommended_host_budget_bytes(after_non_kv_budget);
         let retained_host_budget_bytes = max_retained_host_bytes.unwrap_or(default_host_budget_bytes);
@@ -7810,11 +7802,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         safety_headroom_bytes,
         eng.per_lane_paged_reserve_bytes(),
         eng.kv_mode().kvb_tag(),
-        eng.max_ctx,
         o.lanes,
-        eng.arena_total_floats(),
-        eng.vocab_pad(),
-        o.loopcd_omega > 0.0,
+        |lanes| eng.serve_non_kv_bytes(lanes),
         eng.sparse_topk().is_some(),
         o.max_retained_host_bytes,
         o.kv_pool_bytes,
@@ -12278,11 +12267,8 @@ mod tests {
             safety_headroom_bytes,
             default_per_lane_reserve,
             kvb,
-            configured_ctx,
             configured_lanes,
-            arena_floats,
-            vocab_padded,
-            false,
+            |lanes| Engine::serve_non_kv_bytes_for(lanes, configured_ctx, arena_floats, vocab_padded, false),
             sparse_enabled,
             None,
             kv_pool_bytes,

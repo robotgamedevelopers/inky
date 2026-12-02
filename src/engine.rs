@@ -3545,10 +3545,6 @@ impl Engine {
             .saturating_add(loopcd_bytes)
     }
     /// Non-KV GPU bytes consumed by `lanes` Layer 3 `serve` lanes beyond `model_and_scratch_bytes()`.
-    /// Per-lane activation arena stride in `f32` elements (`ar.total`).
-    pub fn arena_total_floats(&self) -> usize {
-        self.ar.total as usize
-    }
     pub fn serve_non_kv_bytes(&self, lanes: usize) -> u64 {
         Self::serve_non_kv_bytes_for(
             lanes,
