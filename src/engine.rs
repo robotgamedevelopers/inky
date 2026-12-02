@@ -3545,6 +3545,10 @@ impl Engine {
             .saturating_add(loopcd_bytes)
     }
     /// Non-KV GPU bytes consumed by `lanes` Layer 3 `serve` lanes beyond `model_and_scratch_bytes()`.
+    /// Per-lane activation arena stride in `f32` elements (`ar.total`).
+    pub fn arena_total_floats(&self) -> usize {
+        self.ar.total as usize
+    }
     pub fn serve_non_kv_bytes(&self, lanes: usize) -> u64 {
         Self::serve_non_kv_bytes_for(
             lanes,
@@ -3831,9 +3835,53 @@ impl Engine {
             useful_win.saturating_mul(win_stride).saturating_add(useful_full.saturating_mul(full_slot_bytes));
         kv_budget_bytes.min(useful_bytes)
     }
+    /// Plan `(n_window, n_full)` Layer 3 `BlockPools` slot counts for `serve`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_serve_block_pools_for(
+        kv_budget_bytes: u64,
+        kvb: u32,
+        chunk: usize,
+        max_ctx: usize,
+        max_lanes: usize,
+        max_slab_bytes: u64,
+        kv_window_pct: u64,
+        sparse_enabled: bool,
+        _explicit_pool_cap: bool,
+    ) -> Result<(usize, usize), String> {
+        let capped_budget = Self::capped_serve_kv_budget_for(
+            kv_budget_bytes,
+            kvb,
+            chunk,
+            max_ctx,
+            max_lanes,
+            sparse_enabled,
+        );
+        Self::checked_serve_block_pool_counts_for(
+            capped_budget,
+            kvb,
+            chunk,
+            max_ctx,
+            max_lanes,
+            max_slab_bytes,
+            kv_window_pct,
+            sparse_enabled,
+        )
+    }
+
     /// Size and allocate GPU Layer 3 `BlockPools` for `serve` from `kv_budget_bytes` and `max_lanes`,
     /// returning `Err` if `kv_budget_bytes` cannot satisfy the single-request pool floor.
     pub fn try_init_serve_block_pools(&self, kv_budget_bytes: u64, max_lanes: usize) -> Result<(usize, usize), String> {
+        self.try_init_serve_block_pools_with_cap(kv_budget_bytes, max_lanes, false)
+    }
+
+    /// Size and allocate GPU Layer 3 `BlockPools` for `serve`, optionally using an explicit
+    /// `INK_KV_POOL_BYTES` cap independent of `lanes × -c`.
+    pub fn try_init_serve_block_pools_with_cap(
+        &self,
+        kv_budget_bytes: u64,
+        max_lanes: usize,
+        explicit_pool_cap: bool,
+    ) -> Result<(usize, usize), String> {
         let mode = self.kv_mode();
         let sparse_enabled = self.sparse_topk().is_some();
         self.discard_pending_sketch_updates();
@@ -3855,16 +3903,8 @@ impl Engine {
             }
         }
         let max_slab = self.gpu.dev.maxBufferLength() as u64;
-        let capped_budget = Self::capped_serve_kv_budget_for(
+        let (n_window, n_full) = Self::plan_serve_block_pools_for(
             kv_budget_bytes,
-            mode.kvb_tag(),
-            self.chunk,
-            self.max_ctx,
-            max_lanes,
-            sparse_enabled,
-        );
-        let (n_window, n_full) = Self::checked_serve_block_pool_counts_for(
-            capped_budget,
             mode.kvb_tag(),
             self.chunk,
             self.max_ctx,
@@ -3872,6 +3912,7 @@ impl Engine {
             max_slab,
             self.kv_window_pct,
             sparse_enabled,
+            explicit_pool_cap,
         )?;
         let pools = crate::blocks::BlockPools::gpu_mode_with_sketches(
             &self.gpu.dev,

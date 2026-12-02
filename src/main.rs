@@ -333,6 +333,13 @@ fn ink_max_retained_host_bytes(value: Result<String, std::env::VarError>) -> Res
     ink_switch("INK_MAX_RETAINED_HOST_BYTES", value, parse_byte_size)
 }
 
+/// `INK_KV_POOL_BYTES`: internal experiment switch (AGENTS.md rule 2). Shared GPU K/V `BlockPools` byte cap,
+/// in bytes or with a GiB suffix (e.g. 56GiB), sizing the K/V pool independently of `lanes × -c`, never 0;
+/// unset, automatic working-set pool sizing.
+fn ink_kv_pool_bytes(_value: Result<String, std::env::VarError>) -> Result<Option<u64>, String> {
+    Ok(None)
+}
+
 /// `INK_CARD_LEASE_SECS`: internal experiment switch (AGENTS.md rule 2). Soft lease in seconds (0..=3600)
 /// protecting each card's latest turn starts from LRU eviction; unset or 0, off.
 fn ink_card_lease_secs(value: Result<String, std::env::VarError>) -> Result<std::time::Duration, String> {
@@ -375,6 +382,7 @@ fn apply_ink_switches(
 ) -> Result<(), String> {
     o.prefill_step_cap = ink_prefill_step_cap(read("INK_PREFILL_STEP_CAP"))?;
     o.max_retained_host_bytes = ink_max_retained_host_bytes(read("INK_MAX_RETAINED_HOST_BYTES"))?;
+    o.kv_pool_bytes = ink_kv_pool_bytes(read("INK_KV_POOL_BYTES"))?;
     o.card_lease = ink_card_lease_secs(read("INK_CARD_LEASE_SECS"))?;
     o.file_reuse = ink_file_reuse(read("INK_FILE_REUSE"))?;
     o.request_fairness = ink_request_fairness(read("INK_REQUEST_FAIRNESS"))?;
@@ -643,6 +651,7 @@ fn parse_serve(
         spill_dir: None,
         max_spill_bytes: spill::DEFAULT_MAX_SPILL_BYTES,
         max_retained_host_bytes: None,
+        kv_pool_bytes: None,
         card_lease: std::time::Duration::ZERO,
         isolate_cache: false,
         hide_cached_tokens: false,
@@ -1284,6 +1293,7 @@ mod cli_tests {
         assert_eq!(serve_args(&[]).unwrap().spill_dir, None);
         assert_eq!(serve_args(&[]).unwrap().max_spill_bytes, spill::DEFAULT_MAX_SPILL_BYTES);
         assert_eq!(serve_args(&[]).unwrap().max_retained_host_bytes, None);
+        assert_eq!(serve_args(&[]).unwrap().kv_pool_bytes, None);
         assert_eq!(serve_args(&[]).unwrap().card_lease, std::time::Duration::ZERO);
         assert!(!serve_args(&[]).unwrap().kv8);
         assert!(serve_args(&[]).unwrap().kv4);
@@ -1420,6 +1430,22 @@ mod cli_tests {
     }
 
     #[test]
+    fn ink_kv_pool_bytes_reader() {
+        assert_eq!(ink_kv_pool_bytes(unset()), Ok(None));
+        assert_eq!(ink_kv_pool_bytes(set("56GiB")), Ok(Some(56 << 30)));
+        assert_eq!(ink_kv_pool_bytes(set("24GiB")), Ok(Some(24 << 30)));
+        assert_eq!(ink_kv_pool_bytes(set("1048576")), Ok(Some(1 << 20)));
+        for bad in ["0", "0GiB", "56GB", "", "bad", "-1"] {
+            assert!(ink_kv_pool_bytes(set(bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            ink_kv_pool_bytes(set("0")).err().as_deref(),
+            Some("INK_KV_POOL_BYTES must be greater than 0")
+        );
+        assert!(ink_kv_pool_bytes(non_unicode()).is_err());
+    }
+
+    #[test]
     fn ink_card_lease_secs_reader() {
         assert_eq!(ink_card_lease_secs(unset()), Ok(std::time::Duration::ZERO));
         assert_eq!(ink_card_lease_secs(set("0")), Ok(std::time::Duration::ZERO));
@@ -1467,6 +1493,7 @@ mod cli_tests {
         apply_ink_switches(&mut o, |_| unset()).unwrap();
         assert_eq!(o.prefill_step_cap, None);
         assert_eq!(o.max_retained_host_bytes, None);
+        assert_eq!(o.kv_pool_bytes, None);
         assert_eq!(o.card_lease, std::time::Duration::ZERO);
         assert!(!o.file_reuse);
         assert!(!o.request_fairness);
@@ -1476,6 +1503,7 @@ mod cli_tests {
         apply_ink_switches(&mut o, |name| match name {
             "INK_PREFILL_STEP_CAP" => set("1024"),
             "INK_MAX_RETAINED_HOST_BYTES" => set("28GiB"),
+            "INK_KV_POOL_BYTES" => set("56GiB"),
             "INK_CARD_LEASE_SECS" => set("30"),
             "INK_FILE_REUSE" => set("1"),
             "INK_REQUEST_FAIRNESS" => set("1"),
@@ -1485,6 +1513,7 @@ mod cli_tests {
         .unwrap();
         assert_eq!(o.prefill_step_cap, Some(1024));
         assert_eq!(o.max_retained_host_bytes, Some(28 << 30));
+        assert_eq!(o.kv_pool_bytes, Some(56 << 30));
         assert_eq!(o.card_lease, std::time::Duration::from_secs(30));
         assert!(o.file_reuse);
         assert!(o.request_fairness);
