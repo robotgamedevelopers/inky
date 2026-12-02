@@ -36,6 +36,7 @@ mod dispatch_trace;
 mod live;
 mod step;
 mod think_cap;
+mod think_loop;
 mod timing;
 use live::{LaneView, LiveCounters, StepPhase};
 use block_cache::{
@@ -460,6 +461,11 @@ struct ThinkBudget {
     unpublished_answer: u64,
     unpublished_tool: bool,
     unpublished_clamp: bool,
+    /// `INK_THINK_LOOP_GUARD`: closes thinking that has fallen into a repeat (`think_loop`); `None` when off.
+    loop_guard: Option<think_loop::LoopGuard>,
+    /// Thinking tokens used when the loop guard closed thinking.
+    loop_closed_at: Option<usize>,
+    unpublished_loop_close: bool,
 }
 
 impl ThinkBudget {
@@ -468,6 +474,13 @@ impl ThinkBudget {
     }
     /// The budget `requested` lowered for answer room within `max_gen` (see `think_cap::effective_budget`).
     fn with_policy(requested: usize, max_gen: usize, answer_room: usize, close: Arc<[u32]>) -> Self {
+        let mut tb = Self::with_policy_no_guard(requested, max_gen, answer_room, close);
+        if think_loop::enabled_from_env() {
+            tb.loop_guard = Some(think_loop::LoopGuard::default());
+        }
+        tb
+    }
+    fn with_policy_no_guard(requested: usize, max_gen: usize, answer_room: usize, close: Arc<[u32]>) -> Self {
         let close_len = if close.is_empty() { 2 } else { close.len() };
         match think_cap::effective_budget(requested, max_gen, answer_room, close_len) {
             think_cap::Budget::Unlimited => Self { close, ..Self::default() },
@@ -501,7 +514,11 @@ impl ThinkBudget {
             || tok == sp.end
             || tok == sp.end_sampling
             || tok == eos);
-        if self.in_think && self.budget > 0 && self.used >= self.budget && continues_thinking {
+        let looped = self.in_think
+            && continues_thinking
+            && !self.role_stopped
+            && self.loop_guard.as_mut().is_some_and(|g| g.push(tok));
+        if self.in_think && continues_thinking && (looped || (self.budget > 0 && self.used >= self.budget)) {
             if self.close.is_empty() {
                 self.forcing.extend([sp.end, sp.msg_model]);
             } else {
@@ -511,7 +528,12 @@ impl ThinkBudget {
             self.in_think = false;
             self.mode = 0;
             self.banned = true;
-            if self.hit_at.is_none() {
+            if looped {
+                if self.loop_closed_at.is_none() {
+                    self.loop_closed_at = Some(self.used);
+                    self.unpublished_loop_close = true;
+                }
+            } else if self.hit_at.is_none() {
                 self.hit_at = Some(self.used);
                 self.newly_hit = true;
             }
@@ -527,6 +549,9 @@ impl ThinkBudget {
         } else if tok == sp.c_think {
             self.in_think = true;
             self.mode = 1;
+            if let Some(g) = self.loop_guard.as_mut() {
+                g.reset();
+            }
             if !self.entered_think {
                 self.entered_think = true;
                 self.unpublished_clamp = self.clamped;
@@ -571,6 +596,9 @@ impl ThinkBudget {
         }
         if std::mem::take(&mut self.unpublished_clamp) {
             live.think_cap_room_clamped.fetch_add(1, Ordering::Relaxed);
+        }
+        if std::mem::take(&mut self.unpublished_loop_close) {
+            live.think_loop_closes.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -5690,6 +5718,7 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     obj.insert("thinking_cap_answer_tokens".into(), json!(cx.live.think_cap_answer_tokens.load(Ordering::Relaxed)));
     obj.insert("thinking_cap_tool_calls".into(), json!(cx.live.think_cap_tool_calls.load(Ordering::Relaxed)));
     obj.insert("thinking_cap_room_clamped".into(), json!(cx.live.think_cap_room_clamped.load(Ordering::Relaxed)));
+    obj.insert("thinking_loop_closes".into(), json!(cx.live.think_loop_closes.load(Ordering::Relaxed)));
     // Monotonic since start, summed over finished turns. `eot_selected_or_emitted` must stay 0: it counts
     // `<|endoftext|>` sent to a client, whatever path drew it.
     let (eot_greedy, eot_sampled) =
@@ -10927,6 +10956,79 @@ mod tests {
             gone_from_nonblocking_read(script(vec![Err(Error::from(ErrorKind::ConnectionReset))])),
             "a hard error fails toward cancellation: gone"
         );
+    }
+
+    #[test]
+    fn thinking_loop_guard_closes_a_repeating_think_and_leaves_answers_alone() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let phrase = tk.encode("Wait, re-check.", false);
+        assert!(phrase.len() >= 4 && phrase.len() <= 48, "phrase period {}", phrase.len());
+        let varied: Vec<u32> = tk.encode("The parser splits tokens, then the checker walks every node once and records spans.", false);
+
+        // Guard on, no budget: the third copy of the phrase inside thinking is replaced by the forced close.
+        let live = LiveCounters::default();
+        let mut tb = ThinkBudget::with_policy_no_guard(0, 1 << 20, 1024, Arc::from([]));
+        tb.loop_guard = Some(think_loop::LoopGuard::default());
+        let mut out = Vec::new();
+        for raw in [sp.msg_model, sp.c_think] {
+            out.push(tb.observe(raw, &sp));
+        }
+        out.extend(varied.iter().map(|&t| tb.observe(t, &sp)));
+        let mut closed = None;
+        for (i, &t) in phrase.iter().cycle().take(phrase.len() * 6).enumerate() {
+            let got = tb.observe(t, &sp);
+            if got != t {
+                closed = Some(i);
+                assert_eq!(got, sp.end);
+                break;
+            }
+        }
+        let i = closed.expect("the repeating thinking is closed");
+        assert!(i >= 2 * phrase.len(), "not before the third copy starts, closed at {i}");
+        assert_eq!(tb.observe(phrase[0], &sp), sp.msg_model, "the close opens the next model message");
+        assert_eq!(tb.ban_token(&sp), Some(sp.c_think), "thinking cannot reopen in this reply");
+        assert!(tb.loop_closed_at.is_some() && tb.hit_at.is_none(), "a loop close is not a budget hit");
+        tb.publish(&live);
+        assert_eq!(live.think_loop_closes.load(Ordering::Relaxed), 1);
+        assert_eq!(live.think_budget_hits.load(Ordering::Relaxed), 0);
+
+        // The same repeat in the answer (text or tool body) passes untouched.
+        for header in [sp.c_text, sp.c_tool] {
+            let mut tb = ThinkBudget::with_policy_no_guard(0, 1 << 20, 1024, Arc::from([]));
+            tb.loop_guard = Some(think_loop::LoopGuard::default());
+            for raw in [sp.msg_model, header] {
+                assert_eq!(tb.observe(raw, &sp), raw);
+            }
+            for &t in phrase.iter().cycle().take(phrase.len() * 20) {
+                assert_eq!(tb.observe(t, &sp), t, "answers are never cut by the loop guard");
+            }
+        }
+
+        // Guard off (the default): the same thinking stream is passed through token for token.
+        let mut tb = ThinkBudget::with_policy_no_guard(0, 1 << 20, 1024, Arc::from([]));
+        for raw in [sp.msg_model, sp.c_think] {
+            assert_eq!(tb.observe(raw, &sp), raw);
+        }
+        for &t in phrase.iter().cycle().take(phrase.len() * 20) {
+            assert_eq!(tb.observe(t, &sp), t);
+        }
+        assert_eq!(tb.loop_closed_at, None);
+
+        // A new thinking span starts fresh: two copies before a close and two after do not add up to three.
+        let mut tb = ThinkBudget::with_policy_no_guard(0, 1 << 20, 1024, Arc::from([]));
+        tb.loop_guard = Some(think_loop::LoopGuard::default());
+        let mut seq = vec![sp.msg_model, sp.c_think];
+        seq.extend(varied.iter().copied());
+        seq.extend(phrase.iter().copied());
+        seq.extend(phrase.iter().copied());
+        seq.extend([sp.end, sp.msg_model, sp.c_think]);
+        seq.extend(varied.iter().copied());
+        seq.extend(phrase.iter().copied());
+        seq.extend(phrase.iter().copied());
+        for raw in seq {
+            assert_eq!(tb.observe(raw, &sp), raw);
+        }
     }
 
     #[test]

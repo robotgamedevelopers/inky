@@ -75,6 +75,8 @@ pub(super) struct LiveCounters {
     pub(super) think_cap_tool_calls: AtomicU64,
     /// Turns whose thinking budget was lowered to keep answer room inside `max_tokens`.
     pub(super) think_cap_room_clamped: AtomicU64,
+    /// Turns whose thinking the loop guard closed (`think_loop`, `INK_THINK_LOOP_GUARD`).
+    pub(super) think_loop_closes: AtomicU64,
     /// `/health`, summed over finished turns: `<|endoftext|>` masked out of a greedy argmax / a sampled top-k set,
     /// `<|endoftext|>` sent to a client (must stay 0), tool calls sent as `{"_unparsed": ...}`, and tool bodies a
     /// length stop cut off.
