@@ -735,6 +735,19 @@ impl Active {
         self.sampler.sample_next_with_ban_and_softcap(logits, ban, softcap)
     }
 
+    fn sync_live_progress(&self) {}
+
+    fn commit_sampled_token_live(
+        &mut self,
+        raw_tok: u32,
+        sp: &Specials,
+        vocab: &crate::json_grammar::VocabBytes,
+        eos: u32,
+        _live: &LiveCounters,
+    ) {
+        self.commit_sampled_token(raw_tok, sp, vocab, eos);
+    }
+
     fn commit_sampled_token(&mut self, raw_tok: u32, sp: &Specials, vocab: &crate::json_grammar::VocabBytes, eos: u32) {
         let tok = self.think.observe(raw_tok, sp);
         if let Some(grammar) = &mut self.tool_grammar {
@@ -2231,6 +2244,9 @@ fn scheduler(
                     track_history,
                     job: j,
                 });
+                if let Some(a) = lanes[i].job.as_ref() {
+                    a.sync_live_progress();
+                }
                 pool_deferred[i] = false;
                 if let Some(target_pos) = restoring_target {
                     cohort.invalidate_headroom();
@@ -2741,7 +2757,7 @@ fn scheduler(
                             a.sample_cpu_token(&lg, eng.effective_sampler_softcap(k), &sp, &vocab_bytes)
                         };
                         match sampled {
-                            Ok(tok) => a.commit_sampled_token(tok, &sp, &vocab_bytes, tk.eos),
+                            Ok(tok) => a.commit_sampled_token_live(tok, &sp, &vocab_bytes, tk.eos, &live),
                             Err(e) => {
                                 l.fail(eng, &mut cache, e.into(), metrics, &mut tick_seq);
                                 planner.on_finish(i);
@@ -3495,7 +3511,7 @@ fn scheduler(
                                 )
                             };
                             match sampled {
-                                Ok(tok) => a.commit_sampled_token(tok, &sp, &vocab_bytes, tk.eos),
+                                Ok(tok) => a.commit_sampled_token_live(tok, &sp, &vocab_bytes, tk.eos, &live),
                                 Err(e) => {
                                     l.fail(eng, &mut cache, e.into(), metrics, &mut tick_seq);
                                     planner.on_finish(i);
@@ -5560,6 +5576,10 @@ fn add_replay_timings(enabled: bool, usage: &mut Value, timing: &TimingSnapshot,
     }
 }
 
+fn format_serve_prompt_cache(prompt: usize, cached: usize, _reuse: &timing::ReuseSnapshot) -> String {
+    format!("prompt {prompt} (cached {cached})")
+}
+
 fn record_delivery(
     cx: &Ctx,
     req: &Value,
@@ -5636,6 +5656,7 @@ fn record_delivery(
                 delivery_status: Some(delivery),
                 reuse: turn.reuse.map(timing::ReuseSnapshot::to_json),
                 sched: turn.sched.clone(),
+                ..crate::record::ResponseMetrics::default()
             },
         });
     }
@@ -6104,7 +6125,8 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                 let mut usage = json!({"prompt_tokens": prompt, "completion_tokens": ng, "total_tokens": prompt + ng, "prompt_tokens_details": {"cached_tokens": reported_cached}});
                 add_replay_timings(turn.replay_metrics, &mut usage, &timing, cx.cache_policy.hide_cached_tokens);
                 eprintln!(
-                    "[serve] #{seq} prompt {prompt} (cached {cached}) gen {ng} finish {finish} calls [{}] {}",
+                    "[serve] #{seq} {} gen {ng} finish {finish} calls [{}] {}",
+                    format_serve_prompt_cache(prompt, cached, &timing.reuse),
                     p.calls.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(","),
                     timing.summary
                 );
@@ -6426,7 +6448,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     let stop = anthropic_stop_reason(bs.calls > 0, reason);
                     let reported_cached = if cx.cache_policy.hide_cached_tokens { 0 } else { cached };
                     turn.completed(prompt, ng, &timing, stop);
-                    eprintln!("[serve] #{seq} messages prompt {prompt} (cached {cached}) gen {ng} stop {stop} calls {calls} {}", timing.summary, calls = bs.calls);
+                    eprintln!("[serve] #{seq} messages {} gen {ng} stop {stop} calls {calls} {}", format_serve_prompt_cache(prompt, cached, &timing.reuse), timing.summary, calls = bs.calls);
                     let mut usage = streaming_delta_usage(prompt, reported_cached, ng);
                     add_replay_timings(turn.replay_metrics, &mut usage, &timing, cx.cache_policy.hide_cached_tokens);
                     let delta_ev = sse_text(
@@ -6502,7 +6524,8 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                 let reported_cached = if cx.cache_policy.hide_cached_tokens { 0 } else { cached };
                 turn.completed(prompt, ng, &timing, stop);
                 eprintln!(
-                    "[serve] #{seq} messages prompt {prompt} (cached {cached}) gen {ng} stop {stop} calls [{}] {}",
+                    "[serve] #{seq} messages {} gen {ng} stop {stop} calls [{}] {}",
+                    format_serve_prompt_cache(prompt, cached, &timing.reuse),
                     calls.join(","),
                     timing.summary
                 );
@@ -11204,6 +11227,7 @@ mod tests {
             delivery_status: None,
             reuse: None,
             sched,
+            ..crate::record::ResponseMetrics::default()
         };
         let entry = |turn, response| crate::record::RecordEntry {
             schema_version: crate::record::SCHEMA_VERSION,
@@ -12696,7 +12720,7 @@ mod tests {
     }
 
     #[test]
-    fn recorder_ignores_refused_requests_and_preserves_contiguous_card_turns() {
+    fn recorder_records_authenticated_rejections_and_ignores_unauthenticated_401() {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(format!("serve-refused-rec-{}", std::process::id()));
@@ -12709,7 +12733,7 @@ mod tests {
         let mut cfg = test_conn_config(clock.clone());
         cfg.max_body = 256;
 
-        // Exercise 401, 413, 400 (malformed JSON), 400 (bad max_tokens), and 429 (queue full) with X-Inky-Card-Id.
+        // Unauthenticated 401 must NOT touch the recorder; authenticated 413/400/429 MUST be recorded.
         let post = |cx: &Ctx, auth: &str, body: &[u8]| {
             let head = format!(
                 "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8090\r\n{auth}X-Inky-Card-Id: card-clean\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -12721,6 +12745,9 @@ mod tests {
             String::from_utf8(written).unwrap()
         };
         assert!(post(&cx, "", b"{}").starts_with("HTTP/1.1 401 "));
+        assert_eq!(rec.queued_bytes(), 0);
+        assert_eq!(rec.written_count(), 0);
+
         assert!(post(&cx, "Authorization: Bearer secret\r\n", &vec![b'a'; 300]).starts_with("HTTP/1.1 413 "));
         assert!(post(&cx, "Authorization: Bearer secret\r\n", b"{not json").starts_with("HTTP/1.1 400 "));
         assert!(post(
@@ -12737,12 +12764,9 @@ mod tests {
         )
         .starts_with("HTTP/1.1 429 "));
         drop(held);
-
-        assert_eq!(rec.queued_bytes(), 0);
-        assert_eq!(rec.written_count(), 0);
         assert_eq!(rec.dropped_count(), 0);
 
-        // Now send two valid requests on `card-clean` and verify they record as turns 0 and 1.
+        // Send two valid 200 requests on `card-clean` and verify turns 0..5 are contiguous.
         let scheduler = std::thread::spawn(move || {
             for _ in 0..2 {
                 let job = jrx.recv().unwrap();
@@ -12772,10 +12796,26 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
         assert_eq!(files.len(), 1);
         let entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
-        assert_eq!(entries.len(), 2, "only admitted turns may be recorded");
-        assert_eq!(entries[0].card_id, "card-clean");
-        assert_eq!(entries[0].turn_index, 0);
-        assert_eq!(entries[1].turn_index, 1);
+        assert_eq!(entries.len(), 6, "4 authenticated rejections + 2 completed turns must be recorded");
+        for (idx, e) in entries.iter().enumerate() {
+            assert_eq!(e.card_id, "card-clean");
+            assert_eq!(e.turn_index, idx as u64);
+            assert!(e.response.request_id.is_some(), "missing request_id on turn {idx}");
+        }
+        assert_eq!(entries[0].response.status_code, 413);
+        assert_eq!(entries[0].response.finish_reason, "invalid_request");
+        assert!(entries[0].response.error_reason.is_some());
+        assert_eq!(entries[1].response.status_code, 400);
+        assert_eq!(entries[1].response.finish_reason, "invalid_request");
+        assert!(entries[1].response.error_reason.is_some());
+        assert_eq!(entries[2].response.status_code, 400);
+        assert_eq!(entries[2].response.finish_reason, "invalid_request");
+        assert!(entries[2].response.error_reason.as_deref().unwrap_or("").contains("max_tokens"));
+        assert_eq!(entries[3].response.status_code, 429);
+        assert_eq!(entries[3].response.finish_reason, "overloaded");
+        assert!(entries[3].response.error_reason.is_some());
+        assert_eq!(entries[4].response.status_code, 200);
+        assert_eq!(entries[5].response.status_code, 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16739,5 +16779,621 @@ mod tests {
             assert!(!obs.any_saved_start_missing, "approx_mode={approx_mode}");
             cache.shutdown(&mut pools);
         }
+    }
+
+    #[test]
+    fn rejected_context_overflow_and_stopped_scheduler_record_exact_prompt_tokens() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-overflow-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let (mut cx, jrx) = admission_test_ctx(2);
+        cx.ctx = 32;
+        cx.recorder = Some(rec.clone());
+
+        // 1. OpenAI /v1/chat/completions prompt exceeding `prompt_limit = 29` (hits `RenderError::TooLong`).
+        let long_chat = json!({
+            "max_tokens": 4,
+            "messages": [{"role": "user", "content": "alpha beta gamma ".repeat(16)}]
+        });
+        let expected_chat_len = render(&cx.tk, &cx.sp, &long_chat, &cx.effort).unwrap().len();
+        assert!(expected_chat_len > cx.ctx);
+        let mut resp1 = Vec::new();
+        chat_with_card(&cx, &long_chat, Some("card-ovf"), &mut resp1).unwrap();
+        let resp1_s = String::from_utf8(resp1).unwrap();
+        assert!(resp1_s.starts_with("HTTP/1.1 400 "), "{resp1_s}");
+
+        // 2. Anthropic /v1/messages prompt exceeding `prompt_limit = 29` (hits `RenderError::TooLong`).
+        let long_msg = json!({
+            "max_tokens": 4,
+            "messages": [{"role": "user", "content": "delta epsilon zeta ".repeat(16)}]
+        });
+        let expected_msg_len = render_messages(&cx, &long_msg, usize::MAX).unwrap().len();
+        assert!(expected_msg_len > cx.ctx);
+        let mut resp2 = Vec::new();
+        messages(&cx, &long_msg, &mut resp2).unwrap();
+        let resp2_s = String::from_utf8(resp2).unwrap();
+        assert!(resp2_s.starts_with("HTTP/1.1 400 "), "{resp2_s}");
+        assert!(
+            resp2_s.contains(&format!("{expected_msg_len} tokens >")),
+            "Anthropic overflow error must report real prompt token count: {resp2_s}"
+        );
+
+        // 3. Scheduler stopped -> 503 `unavailable` recorded with exact non-zero prompt_tokens.
+        drop(jrx);
+        let short_chat = json!({"max_tokens": 2, "messages": [{"role": "user", "content": "hi"}]});
+        let expected_short_len = render(&cx.tk, &cx.sp, &short_chat, &cx.effort).unwrap().len();
+        let mut resp3 = Vec::new();
+        chat_with_card(&cx, &short_chat, Some("card-ovf"), &mut resp3).unwrap();
+        let resp3_s = String::from_utf8(resp3).unwrap();
+        assert!(resp3_s.starts_with("HTTP/1.1 503 "), "{resp3_s}");
+
+        drop(cx);
+        drop(rec);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        assert_eq!(files.len(), 1);
+        let entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].response.status_code, 400);
+        assert_eq!(entries[0].response.finish_reason, "context_overflow");
+        assert_eq!(entries[0].response.prompt_tokens, expected_chat_len);
+        assert!(entries[0].response.error_reason.is_some());
+        assert_eq!(entries[1].response.status_code, 400);
+        assert_eq!(entries[1].response.finish_reason, "context_overflow");
+        assert_eq!(entries[1].response.prompt_tokens, expected_msg_len);
+        assert!(entries[1].response.error_reason.is_some());
+        assert_eq!(entries[2].response.status_code, 503);
+        assert_eq!(entries[2].response.finish_reason, "unavailable");
+        assert_eq!(entries[2].response.prompt_tokens, expected_short_len);
+        assert_eq!(entries[2].response.error_reason.as_deref(), Some("the scheduler stopped"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thinking_and_answer_tokens_and_think_budget_are_recorded_per_turn_and_in_metrics() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-think-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let (mut cx, jrx) = admission_test_ctx(2);
+        cx.live.enable();
+        cx.recorder = Some(rec.clone());
+        let cx = Arc::new(cx);
+
+        let sched_cx = cx.clone();
+        let scheduler = std::thread::spawn(move || {
+            let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&sched_cx.tk);
+            let sp = sched_cx.sp;
+            let tok_a = sched_cx.tk.encode("a", false)[0];
+            let tok_b = sched_cx.tk.encode("b", false)[0];
+
+            // Turn 1: uncapped (thinking_budget = 0) -> 2 thinking body tokens + 3 answer body tokens.
+            let job1 = jrx.recv().unwrap();
+            let pf1 = job1.toks.len();
+            let tb1 = job1.thinking_budget;
+            let mut active1 = Active {
+                pf_end: pf1,
+                n_past: pf1,
+                cached: 0,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 0,
+                restoring_target: None,
+                timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+                sampler: Sampler::new(1.0, 64, 0.95, 0.0, 1),
+                draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 1),
+                think: ThinkBudget::new(tb1),
+                tool_grammar: None,
+                pending: None,
+                emit_q: VecDeque::new(),
+                history: Vec::new(),
+                track_history: false,
+                job: job1,
+            };
+            let raw1 = [sp.msg_model, sp.c_think, tok_a, tok_a, sp.end, sp.msg_model, sp.c_text, tok_b, tok_b, tok_b, sp.end];
+            for raw in raw1 {
+                active1.commit_sampled_token_live(raw, &sp, &vocab, sched_cx.tk.eos, &sched_cx.live);
+                let obs = active1.pending.unwrap();
+                active1.gen += 1;
+                active1.job.out.send(Ev::Tok(obs)).unwrap();
+            }
+            active1.sync_live_progress();
+            active1
+                .job
+                .out
+                .send(Ev::Done { prompt: pf1, cached: 0, gen: active1.gen, reason: "stop", timing: Default::default() })
+                .unwrap();
+
+            // Turn 2: capped at thinking_budget = 3 -> 4th thinking token forced to sp.end, then 2 answer tokens.
+            let job2 = jrx.recv().unwrap();
+            let pf2 = job2.toks.len();
+            let tb2 = job2.thinking_budget;
+            let mut active2 = Active {
+                pf_end: pf2,
+                n_past: pf2,
+                cached: 0,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 0,
+                restoring_target: None,
+                timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+                sampler: Sampler::new(1.0, 64, 0.95, 0.0, 2),
+                draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 2),
+                think: ThinkBudget::new(tb2),
+                tool_grammar: None,
+                pending: None,
+                emit_q: VecDeque::new(),
+                history: Vec::new(),
+                track_history: false,
+                job: job2,
+            };
+            let raw2 = [sp.msg_model, sp.c_think, tok_a, tok_a, tok_a, tok_a, sp.msg_model, sp.c_text, tok_b, tok_b, sp.end];
+            for raw in raw2 {
+                active2.commit_sampled_token_live(raw, &sp, &vocab, sched_cx.tk.eos, &sched_cx.live);
+                let obs = active2.pending.unwrap();
+                active2.gen += 1;
+                active2.job.out.send(Ev::Tok(obs)).unwrap();
+            }
+            active2.sync_live_progress();
+            active2
+                .job
+                .out
+                .send(Ev::Done { prompt: pf2, cached: 0, gen: active2.gen, reason: "stop", timing: Default::default() })
+                .unwrap();
+        });
+
+        let mut out1 = Vec::new();
+        chat_with_card(
+            &cx,
+            &json!({"max_tokens": 16, "thinking_budget": 0, "messages": [{"role": "user", "content": "hi"}]}),
+            Some("card-think"),
+            &mut out1,
+        )
+        .unwrap();
+        let mut out2 = Vec::new();
+        chat_with_card(
+            &cx,
+            &json!({"max_tokens": 16, "thinking_budget": 3, "messages": [{"role": "user", "content": "hi"}]}),
+            Some("card-think"),
+            &mut out2,
+        )
+        .unwrap();
+        scheduler.join().unwrap();
+
+        let sink = FakeSink::default();
+        let mut cadence = live::Cadence::new(Duration::from_secs(10));
+        let snap = snapshot_line(&cx, &mut cadence, live::SampleKind::Start, Instant::now(), 1_795_000_000_000, fixed_os(), &sink);
+        assert_eq!(snap["think_budget_hits_total"], 1);
+
+        drop(cx);
+        drop(rec);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        let entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].response.thinking_tokens, Some(2));
+        assert_eq!(entries[0].response.answer_tokens, Some(3));
+        assert_eq!(entries[0].response.think_budget_hit, Some(false));
+        assert_eq!(entries[0].response.think_budget_at, None);
+
+        assert_eq!(entries[1].response.thinking_tokens, Some(3));
+        assert_eq!(entries[1].response.answer_tokens, Some(2));
+        assert_eq!(entries[1].response.think_budget_hit, Some(true));
+        assert_eq!(entries[1].response.think_budget_at, Some(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_id_echoes_across_headers_sse_json_errors_and_recorder() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-reqid-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let clock = FakeServeClock::auto_advancing();
+        let (mut cx, jrx) = admission_test_ctx_with_clock(1, 0, Duration::from_millis(10), 2, clock.clone());
+        cx.key = Some("secret".into());
+        cx.request_fairness = true;
+        cx.recorder = Some(rec.clone());
+        let cx = Arc::new(cx);
+        let cfg = test_conn_config(clock.clone());
+
+        let send_http = |method: &str, path: &str, auth: &str, body: &[u8]| -> (String, String) {
+            let head = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:8090\r\n{auth}X-Inky-Card-Id: card-reqid\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let (io, st) = ScriptedConnIo::new(head, body.to_vec(), clock.clone());
+            serve_one_connection(&cx, io, &cfg);
+            let raw = String::from_utf8(st.lock().unwrap().written.clone()).unwrap();
+            let (hdrs, b) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+            (hdrs.to_string(), b.to_string())
+        };
+        let extract_header_id = |hdrs: &str| -> u64 {
+            hdrs.lines()
+                .find_map(|l| l.strip_prefix("X-Inky-Request-Id: "))
+                .expect("missing X-Inky-Request-Id header")
+                .trim()
+                .parse::<u64>()
+                .expect("numeric X-Inky-Request-Id")
+        };
+
+        // 1. /health carries X-Inky-Request-Id header while keeping /health JSON body free of inky_request_id.
+        let (h_hdrs, h_body) = send_http("GET", "/health", "", b"");
+        let id_health = extract_header_id(&h_hdrs);
+        assert!(id_health >= 1);
+        let h_json: Value = serde_json::from_str(&h_body).unwrap();
+        assert!(h_json.get("inky_request_id").is_none(), "/health body schema must stay untouched: {h_body}");
+
+        // 2. 401, 404, 400, and 429 JSON error bodies carry matching X-Inky-Request-Id and inky_request_id.
+        let (e401_h, e401_b) = send_http("POST", "/v1/chat/completions", "", b"{}");
+        let id_401 = extract_header_id(&e401_h);
+        assert_eq!(serde_json::from_str::<Value>(&e401_b).unwrap()["inky_request_id"].as_u64(), Some(id_401));
+
+        let (e404_h, e404_b) = send_http("GET", "/v1/unknown", "Authorization: Bearer secret\r\n", b"");
+        let id_404 = extract_header_id(&e404_h);
+        assert_eq!(serde_json::from_str::<Value>(&e404_b).unwrap()["inky_request_id"].as_u64(), Some(id_404));
+
+        let (e400_h, e400_b) = send_http(
+            "POST",
+            "/v1/chat/completions",
+            "Authorization: Bearer secret\r\n",
+            br#"{"max_tokens":0,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let id_400 = extract_header_id(&e400_h);
+        assert_eq!(serde_json::from_str::<Value>(&e400_b).unwrap()["inky_request_id"].as_u64(), Some(id_400));
+
+        let held = cx.admission.try_acquire().unwrap();
+        let (e429_h, e429_b) = send_http(
+            "POST",
+            "/v1/messages",
+            "x-api-key: secret\r\n",
+            br#"{"max_tokens":4,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        drop(held);
+        let id_429 = extract_header_id(&e429_h);
+        assert_eq!(serde_json::from_str::<Value>(&e429_b).unwrap()["inky_request_id"].as_u64(), Some(id_429));
+
+        // 3. Streaming + non-streaming 200 on both /v1/chat/completions and /v1/messages.
+        let sched_sp = cx.sp;
+        let sched_tok = cx.tk.encode("ok", false)[0];
+        let scheduler = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let job = jrx.recv().unwrap();
+                let seq = job.seq;
+                job.out.fair(|sched, now| {
+                    sched.enqueue(seq, job.toks.len(), 0, now);
+                    sched.admit(0, now);
+                    sched.mark_runnable(crate::fairness::Phase::Decode, job.toks.len(), job.toks.len(), now);
+                    sched.finish(now);
+                });
+                job.out.send(Ev::Tok(sched_sp.msg_model)).unwrap();
+                job.out.send(Ev::Tok(sched_sp.c_text)).unwrap();
+                job.out.send(Ev::Tok(sched_tok)).unwrap();
+                job.out.send(Ev::Tok(sched_sp.end)).unwrap();
+                let timing = TimingSnapshot { sched: job.out.fair_snapshot(), ..Default::default() };
+                job.out
+                    .send(Ev::Done { prompt: job.toks.len(), cached: 0, gen: 4, reason: "stop", timing })
+                    .unwrap();
+            }
+        });
+
+        let (cs_h, cs_b) = send_http(
+            "POST",
+            "/v1/chat/completions",
+            "Authorization: Bearer secret\r\n",
+            br#"{"max_tokens":4,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let id_cs = extract_header_id(&cs_h);
+        let first_sse_line = cs_b.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+        let first_sse: Value = serde_json::from_str(first_sse_line).unwrap();
+        assert_eq!(first_sse["inky_request_id"].as_u64(), Some(id_cs));
+
+        let (cj_h, cj_b) = send_http(
+            "POST",
+            "/v1/chat/completions",
+            "Authorization: Bearer secret\r\n",
+            br#"{"max_tokens":4,"stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let id_cj = extract_header_id(&cj_h);
+        assert_eq!(serde_json::from_str::<Value>(&cj_b).unwrap()["inky_request_id"].as_u64(), Some(id_cj));
+
+        let (ms_h, ms_b) = send_http(
+            "POST",
+            "/v1/messages",
+            "x-api-key: secret\r\n",
+            br#"{"max_tokens":4,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let id_ms = extract_header_id(&ms_h);
+        let msg_start_line = ms_b.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+        let msg_start: Value = serde_json::from_str(msg_start_line).unwrap();
+        assert_eq!(msg_start["type"], "message_start");
+        assert_eq!(msg_start["inky_request_id"].as_u64(), Some(id_ms));
+
+        let (mj_h, mj_b) = send_http(
+            "POST",
+            "/v1/messages",
+            "x-api-key: secret\r\n",
+            br#"{"max_tokens":4,"stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let id_mj = extract_header_id(&mj_h);
+        assert_eq!(serde_json::from_str::<Value>(&mj_b).unwrap()["inky_request_id"].as_u64(), Some(id_mj));
+
+        scheduler.join().unwrap();
+        drop(cx);
+        drop(rec);
+
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        let entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[0].response.request_id, Some(id_400));
+        assert_eq!(entries[1].response.request_id, Some(id_429));
+        for (entry, want_id) in entries[2..].iter().zip([id_cs, id_cj, id_ms, id_mj]) {
+            assert_eq!(entry.response.request_id, Some(want_id));
+            assert_eq!(entry.response.sched.as_ref().unwrap().req, want_id);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_499_and_response_timeout_record_live_progress_and_named_cause() {
+        struct ControlledGoneWriter {
+            gone: Arc<AtomicBool>,
+            buf: Vec<u8>,
+        }
+        impl Write for ControlledGoneWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl ClientWrite for ControlledGoneWriter {
+            fn client_gone(&self) -> bool {
+                self.gone.load(Ordering::Acquire)
+            }
+        }
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-499-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let clock = FakeServeClock::auto_advancing();
+        let (mut cx, jrx) = admission_test_ctx_with_clock(2, 2, Duration::from_millis(50), 2, clock.clone());
+        cx.recorder = Some(rec.clone());
+        let cx = Arc::new(cx);
+
+        // 1. Mid-prefill client disconnect (`499`, `finish_reason: "cancelled"`, `cancel_phase: "prefill"`).
+        let gone1 = Arc::new(AtomicBool::new(false));
+        let gone1_sched = gone1.clone();
+        let gone2 = Arc::new(AtomicBool::new(false));
+        let gone2_sched = gone2.clone();
+        let sched_cx = cx.clone();
+        let sched_clock = clock.clone();
+        let scheduler = std::thread::spawn(move || {
+            let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&sched_cx.tk);
+            let sp = sched_cx.sp;
+            let tok_a = sched_cx.tk.encode("a", false)[0];
+            let tok_b = sched_cx.tk.encode("b", false)[0];
+
+            let job1 = jrx.recv().unwrap();
+            let pf1 = job1.toks.len();
+            assert!(pf1 >= 5);
+            let q1 = Instant::now();
+            let mut timing1 = Counters::new(q1).admit(q1 + Duration::from_millis(7), q1);
+            timing1.prep = Duration::from_millis(3);
+            timing1.prefill.add(2, Duration::from_millis(42));
+            timing1.reuse = timing::ReuseSnapshot {
+                source: "exact",
+                common_prefix: 2,
+                restore_at: 2,
+                prefilled_rows: 2,
+                restore_ms: 3,
+                owner_bound: true,
+                miss_reason: "hit_shared_prefix",
+                first_divergent_pos: None,
+            };
+            let active1 = Active {
+                pf_end: pf1,
+                n_past: 4,
+                cached: 2,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 0,
+                restoring_target: None,
+                timing: timing1,
+                sampler: Sampler::new(1.0, 64, 0.95, 0.0, 1),
+                draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 1),
+                think: ThinkBudget::new(0),
+                tool_grammar: None,
+                pending: None,
+                emit_q: VecDeque::new(),
+                history: Vec::new(),
+                track_history: false,
+                job: job1,
+            };
+            active1.sync_live_progress();
+            gone1_sched.store(true, Ordering::Release);
+            let _ = active1.job.out.send(Ev::Alive);
+
+            // 2. Mid-decode client disconnect (`499`, `finish_reason: "cancelled"`, `cancel_phase: "decode"`).
+            let job2 = jrx.recv().unwrap();
+            let pf2 = job2.toks.len();
+            let q2 = Instant::now();
+            let mut timing2 = Counters::new(q2).admit(q2 + Duration::from_millis(5), q2);
+            timing2.prefill.add(pf2, Duration::from_millis(19));
+            timing2.generation.add(6, Duration::from_millis(33));
+            let mut active2 = Active {
+                pf_end: pf2,
+                n_past: pf2 + 6,
+                cached: 0,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 0,
+                restoring_target: None,
+                timing: timing2,
+                sampler: Sampler::new(1.0, 64, 0.95, 0.0, 2),
+                draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 2),
+                think: ThinkBudget::new(0),
+                tool_grammar: None,
+                pending: None,
+                emit_q: VecDeque::new(),
+                history: Vec::new(),
+                track_history: false,
+                job: job2,
+            };
+            for raw in [sp.msg_model, sp.c_think, tok_a, sp.end, sp.c_text, tok_b] {
+                active2.commit_sampled_token_live(raw, &sp, &vocab, sched_cx.tk.eos, &sched_cx.live);
+                let obs = active2.pending.unwrap();
+                active2.gen += 1;
+                active2.job.out.send(Ev::Tok(obs)).unwrap();
+            }
+            active2.sync_live_progress();
+            gone2_sched.store(true, Ordering::Release);
+            let _ = active2.job.out.send(Ev::Alive);
+
+            // 3. StreamDeadlineWriter `stream_total_timeout` expiry (`finish_reason: "response_timeout"`).
+            let job3 = jrx.recv().unwrap();
+            let pf3 = job3.toks.len();
+            let q3 = Instant::now();
+            let mut timing3 = Counters::new(q3).admit(q3 + Duration::from_millis(2), q3);
+            timing3.prefill.add(pf3, Duration::from_millis(11));
+            timing3.generation.add(1, Duration::from_millis(10_000));
+            let active3 = Active {
+                pf_end: pf3,
+                n_past: pf3 + 1,
+                cached: 0,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 1,
+                restoring_target: None,
+                timing: timing3,
+                sampler: Sampler::new(1.0, 64, 0.95, 0.0, 3),
+                draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 3),
+                think: ThinkBudget::new(0),
+                tool_grammar: None,
+                pending: None,
+                emit_q: VecDeque::new(),
+                history: Vec::new(),
+                track_history: false,
+                job: job3,
+            };
+            active3.sync_live_progress();
+            sched_clock.advance(Duration::from_secs(11));
+            let _ = active3.job.out.send(Ev::Alive);
+        });
+
+        let mut w1 = ControlledGoneWriter { gone: gone1, buf: Vec::new() };
+        chat_with_card(
+            &cx,
+            &json!({"max_tokens": 8, "stream": true, "messages": [{"role": "user", "content": "hello world mid prefill"}]}),
+            Some("card-499"),
+            &mut w1,
+        )
+        .unwrap();
+
+        let mut w2 = ControlledGoneWriter { gone: gone2, buf: Vec::new() };
+        chat_with_card(
+            &cx,
+            &json!({"max_tokens": 8, "stream": true, "messages": [{"role": "user", "content": "hello mid decode"}]}),
+            Some("card-499"),
+            &mut w2,
+        )
+        .unwrap();
+
+        let mut cfg = test_conn_config(clock.clone());
+        cfg.stream_total_timeout = Duration::from_secs(10);
+        let body3 = br#"{"max_tokens":8,"stream":true,"messages":[{"role":"user","content":"timeout test"}]}"#;
+        let head3 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nX-Inky-Card-Id: card-499\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body3.len()
+        );
+        let (io3, _st3) = ScriptedConnIo::new(head3, body3.to_vec(), clock.clone());
+        serve_one_connection(&cx, io3, &cfg);
+
+        scheduler.join().unwrap();
+        drop(cx);
+        drop(rec);
+
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        let entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(entries.len(), 3);
+
+        assert_eq!(entries[0].response.status_code, 499);
+        assert_eq!(entries[0].response.finish_reason, "cancelled");
+        assert_eq!(entries[0].response.cancel_phase.as_deref(), Some("prefill"));
+        assert!(entries[0].response.queue_ms >= 7, "got queue_ms={}", entries[0].response.queue_ms);
+        assert_eq!(entries[0].response.prefill_ms, 42);
+        assert_eq!(entries[0].response.prefilled_tokens, Some(4));
+        assert_eq!(entries[0].response.reuse.as_ref().unwrap()["restore_at"], 2);
+
+        assert_eq!(entries[1].response.status_code, 499);
+        assert_eq!(entries[1].response.finish_reason, "cancelled");
+        assert_eq!(entries[1].response.cancel_phase.as_deref(), Some("decode"));
+        assert!(entries[1].response.queue_ms >= 5);
+        assert_eq!(entries[1].response.prefill_ms, 19);
+        assert_eq!(entries[1].response.decode_ms, 33);
+        assert_eq!(entries[1].response.completion_tokens, 6);
+        assert_eq!(entries[1].response.thinking_tokens, Some(1));
+        assert_eq!(entries[1].response.answer_tokens, Some(1));
+
+        assert_eq!(entries[2].response.status_code, 499);
+        assert_eq!(entries[2].response.finish_reason, "response_timeout");
+        assert_eq!(entries[2].response.cancel_phase.as_deref(), Some("decode"));
+        assert!(entries[2].response.error_reason.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_log_cached_tokens_reports_reuse_restore_at_while_http_usage_stays_exact() {
+        let approx_reuse = timing::ReuseSnapshot {
+            source: "approx",
+            common_prefix: 0,
+            restore_at: 6208,
+            prefilled_rows: 1984,
+            restore_ms: 4,
+            owner_bound: true,
+            miss_reason: "hit_approx_branch",
+            first_divergent_pos: Some(4096),
+        };
+        assert_eq!(
+            format_serve_prompt_cache(8192, 0, &approx_reuse),
+            "prompt 8192 (cached 6208)"
+        );
+
+        let (cx, jrx) = admission_test_ctx(1);
+        let scheduler = std::thread::spawn(move || {
+            let job = jrx.recv().unwrap();
+            let timing = TimingSnapshot {
+                queue_ms: 1,
+                prefill_ms: 5,
+                decode_ms: 2,
+                summary: "test".into(),
+                reuse: timing::ReuseSnapshot {
+                    source: "approx",
+                    common_prefix: 0,
+                    restore_at: 24,
+                    prefilled_rows: 8,
+                    restore_ms: 1,
+                    owner_bound: true,
+                    miss_reason: "hit_approx_branch",
+                    first_divergent_pos: Some(12),
+                },
+                sched: None,
+            };
+            job.out
+                .send(Ev::Done { prompt: 32, cached: 0, gen: 1, reason: "stop", timing })
+                .unwrap();
+        });
+        let mut resp = Vec::new();
+        chat(&cx, &json!({"max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]}), &mut resp).unwrap();
+        scheduler.join().unwrap();
+        let raw = String::from_utf8(resp).unwrap();
+        let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
     }
 }

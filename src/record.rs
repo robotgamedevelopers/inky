@@ -59,7 +59,7 @@ pub enum DeliveryStatus {
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResponseMetrics {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
@@ -76,6 +76,22 @@ pub struct ResponseMetrics {
     pub reuse: Option<Value>,
     /// Per-request scheduler fairness (`response.sched`). Absent on records written before this field.
     pub sched: Option<crate::fairness::SchedSnapshot>,
+    /// Monotonic server request ordinal echoed in `X-Inky-Request-Id` and `"inky_request_id"`.
+    pub request_id: Option<u64>,
+    /// Error message when a request was rejected or timed out.
+    pub error_reason: Option<String>,
+    /// Thinking-channel body tokens emitted during generation.
+    pub thinking_tokens: Option<usize>,
+    /// Answer/tool body tokens emitted during generation.
+    pub answer_tokens: Option<usize>,
+    /// Whether `ThinkBudget` capped thinking on this turn.
+    pub think_budget_hit: Option<bool>,
+    /// Thinking token count at which `ThinkBudget` fired, when `think_budget_hit == Some(true)`.
+    pub think_budget_at: Option<usize>,
+    /// Active scheduler phase (`"queue"`, `"restore"`, `"prefill"`, `"decode"`) when a `499` turn stopped.
+    pub cancel_phase: Option<String>,
+    /// Prompt token positions ready (`n_past`) when the turn finished or was cancelled.
+    pub prefilled_tokens: Option<usize>,
 }
 
 impl ResponseMetrics {
@@ -106,11 +122,44 @@ impl ResponseMetrics {
         if let Some(sched) = &self.sched {
             response["sched"] = sched.to_json();
         }
+        if let Some(request_id) = self.request_id {
+            response["request_id"] = json!(request_id);
+        }
+        if let Some(error_reason) = &self.error_reason {
+            response["error_reason"] = json!(error_reason);
+        }
+        if let Some(thinking_tokens) = self.thinking_tokens {
+            response["thinking_tokens"] = json!(thinking_tokens);
+        }
+        if let Some(answer_tokens) = self.answer_tokens {
+            response["answer_tokens"] = json!(answer_tokens);
+        }
+        if let Some(think_budget_hit) = self.think_budget_hit {
+            response["think_budget_hit"] = json!(think_budget_hit);
+        }
+        if let Some(think_budget_at) = self.think_budget_at {
+            response["think_budget_at"] = json!(think_budget_at);
+        }
+        if let Some(cancel_phase) = &self.cancel_phase {
+            response["cancel_phase"] = json!(cancel_phase);
+        }
+        if let Some(prefilled_tokens) = self.prefilled_tokens {
+            response["prefilled_tokens"] = json!(prefilled_tokens);
+        }
         response
     }
 
     pub fn from_json(v: &Value) -> Result<Self, String> {
         let obj = v.as_object().ok_or("response must be a JSON object")?;
+        let parse_opt_usize = |key: &str| -> Result<Option<usize>, String> {
+            obj.get(key)
+                .map(|x| {
+                    x.as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| format!("invalid response.{key}"))
+                })
+                .transpose()
+        };
         let prompt_tokens = obj
             .get("prompt_tokens")
             .and_then(|x| x.as_u64())
@@ -151,11 +200,39 @@ impl ResponseMetrics {
             Some(v) if v == "failed" => Some(DeliveryStatus::Failed),
             Some(_) => return Err("invalid response.delivery_status".into()),
         };
+        let request_id = obj
+            .get("request_id")
+            .map(|x| x.as_u64().ok_or("invalid response.request_id"))
+            .transpose()?;
+        let error_reason = obj
+            .get("error_reason")
+            .map(|x| x.as_str().map(str::to_owned).ok_or("invalid response.error_reason"))
+            .transpose()?;
+        let thinking_tokens = parse_opt_usize("thinking_tokens")?;
+        let answer_tokens = parse_opt_usize("answer_tokens")?;
+        let think_budget_hit = obj
+            .get("think_budget_hit")
+            .map(|x| x.as_bool().ok_or("invalid response.think_budget_hit"))
+            .transpose()?;
+        let think_budget_at = parse_opt_usize("think_budget_at")?;
+        let cancel_phase = obj
+            .get("cancel_phase")
+            .map(|x| x.as_str().map(str::to_owned).ok_or("invalid response.cancel_phase"))
+            .transpose()?;
+        let prefilled_tokens = parse_opt_usize("prefilled_tokens")?;
         Ok(Self {
             generation_finish_reason,
             delivery_status,
             reuse: obj.get("reuse").cloned(),
             sched: obj.get("sched").map(crate::fairness::SchedSnapshot::from_json).transpose()?,
+            request_id,
+            error_reason,
+            thinking_tokens,
+            answer_tokens,
+            think_budget_hit,
+            think_budget_at,
+            cancel_phase,
+            prefilled_tokens,
             prompt_tokens,
             completion_tokens,
             ttft_ms,
@@ -964,6 +1041,7 @@ mod tests {
             finish_reason: "stop".into(), status_code: 200, generation_finish_reason: None, delivery_status: None,
             reuse: Some(reuse.clone()),
             sched: None,
+                ..ResponseMetrics::default()
         };
         let v = m.to_json();
         assert_eq!(v["reuse"], reuse);
@@ -1018,6 +1096,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         };
 
@@ -1123,6 +1202,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let line = serde_json::to_string(&entry.to_json()).unwrap();
@@ -1166,6 +1246,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let entries = vec![
@@ -1220,6 +1301,7 @@ mod tests {
                         delivery_status: None,
                         reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
                     },
                 }));
             }
@@ -1318,6 +1400,7 @@ mod tests {
                     delivery_status: None,
                     reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
                 },
             });
         }
@@ -1359,6 +1442,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         });
         assert!(ok);
@@ -1410,6 +1494,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         };
         assert!(rec.record(mk()));
@@ -1442,6 +1527,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let sample_len = serde_json::to_vec(&mk(200).to_json()).unwrap().len() + 1;
@@ -1507,6 +1593,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let mut raw = Vec::new();
@@ -1566,6 +1653,7 @@ mod tests {
                 delivery_status: None,
                 reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let mut valid_line = serde_json::to_vec(&valid_entry.to_json()).unwrap();
@@ -1595,7 +1683,17 @@ mod tests {
     }
 
     #[test]
-    fn recorder_rotates_bounded_jsonl_and_prunes_older_days() {
+    fn recorder_rotates_numbered_segments_and_retains_all_days() {
+        assert!(RecordFamily::Cards.owns("cards-20261124.jsonl"));
+        assert!(RecordFamily::Cards.owns("cards-20261124.jsonl.1"));
+        assert!(RecordFamily::Cards.owns("cards-20261124.jsonl.2"));
+        assert!(RecordFamily::Cards.owns("cards-20261124.jsonl.25"));
+        assert!(!RecordFamily::Cards.owns("cards-20261124.jsonl.0"));
+        assert!(!RecordFamily::Cards.owns("cards-20261124.jsonl.01"));
+        assert!(!RecordFamily::Cards.owns("cards-20261124.jsonl.abc"));
+        assert!(!RecordFamily::Cards.owns("metrics-20261124.jsonl.2"));
+        assert!(RecordFamily::Metrics.owns("metrics-20261124.jsonl.3"));
+
         let dir = temp_dir("rotate");
         let _ = fs::remove_dir_all(&dir);
         let max_bytes = 900u64;
@@ -1622,7 +1720,8 @@ mod tests {
                 generation_finish_reason: None,
                 delivery_status: None,
                 reuse: None,
-            sched: None,
+                sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let stats = {
@@ -1636,28 +1735,41 @@ mod tests {
         };
         assert_eq!(stats.write_errors.load(Ordering::Relaxed), 0);
         assert_eq!(stats.written.load(Ordering::Relaxed), 20);
-        assert!(stats.rotations.load(Ordering::Relaxed) >= 2, "expected rotations on day 1");
+        let day1_rotations = stats.rotations.load(Ordering::Relaxed);
+        assert!(day1_rotations >= 3, "expected >= 3 numbered rotations on day 1, got {day1_rotations}");
 
         let active = dir.join("cards-20261124.jsonl");
-        let backup = dir.join("cards-20261124.jsonl.1");
-        assert!(active.exists() && backup.exists(), "must keep active and .1 backup");
-        assert!(!dir.join("cards-20261124.jsonl.2").exists(), "must cap at single .1 backup");
+        let seg1 = dir.join("cards-20261124.jsonl.1");
+        let seg2 = dir.join("cards-20261124.jsonl.2");
+        let seg3 = dir.join("cards-20261124.jsonl.3");
+        assert!(active.exists() && seg1.exists() && seg2.exists() && seg3.exists(), "must retain numbered .1, .2, .3 segments plus active .jsonl");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&active).unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o600);
+            for p in [&active, &seg1, &seg2, &seg3] {
+                assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600);
+            }
         }
-        let dir_bytes = || -> u64 {
-            fs::read_dir(&dir)
+
+        let collect_turns = || -> Vec<u64> {
+            let mut turns = Vec::new();
+            let mut paths: Vec<_> = fs::read_dir(&dir)
                 .unwrap()
                 .filter_map(|e| e.ok())
-                .map(|e| e.metadata().unwrap().len())
-                .sum()
+                .filter(|e| RecordFamily::Cards.owns(&e.file_name().to_string_lossy()))
+                .map(|e| e.path())
+                .collect();
+            paths.sort();
+            for p in paths {
+                let entries = parse_jsonl(&fs::read_to_string(&p).unwrap()).unwrap();
+                turns.extend(entries.into_iter().map(|e| e.turn_index));
+            }
+            turns.sort_unstable();
+            turns
         };
-        assert!(dir_bytes() <= max_bytes * 2, "day 1 total bytes {} exceeded cap {}", dir_bytes(), max_bytes * 2);
+        assert_eq!(collect_turns(), (0..20u64).collect::<Vec<_>>(), "zero Day 1 records may be overwritten on rotation");
 
-        // Advance across days and verify older dated files are pruned to stay within 2*max_bytes.
+        // Advance across days and verify zero files or rows are ever pruned/deleted.
         {
             let rec = Recorder::with_options(dir.clone(), 64, max_bytes);
             for i in 0..8u64 {
@@ -1667,9 +1779,13 @@ mod tests {
                 assert!(rec.record(mk(day3 + i, 200 + i)));
             }
         }
-        assert!(dir_bytes() <= max_bytes * 2, "multi-day total bytes {} exceeded cap {}", dir_bytes(), max_bytes * 2);
-        assert!(!dir.join("cards-20261124.jsonl").exists(), "oldest day should be pruned");
-        assert!(dir.join("cards-20261126.jsonl").exists(), "latest day should remain");
+        assert!(dir.join("cards-20261124.jsonl").exists() && seg1.exists() && seg2.exists(), "oldest day segments must never be deleted");
+        assert!(dir.join("cards-20261125.jsonl").exists(), "day 2 must remain");
+        assert!(dir.join("cards-20261126.jsonl").exists(), "day 3 must remain");
+        let mut expected_all: Vec<u64> = (0..20u64).collect();
+        expected_all.extend(100..108u64);
+        expected_all.extend(200..208u64);
+        assert_eq!(collect_turns(), expected_all, "all 36 records across all 3 days must be preserved");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1705,6 +1821,7 @@ mod tests {
                     delivery_status: None,
                     reuse: None,
             sched: None,
+                ..ResponseMetrics::default()
                 },
             }));
         }

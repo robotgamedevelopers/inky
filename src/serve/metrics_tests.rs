@@ -78,6 +78,7 @@ const SNAPSHOT_FIELDS: &[&str] = &[
     "forced_decode_host_wall_us_total",
     "admit_deferrals_total",
     "step_deferrals_total",
+    "think_budget_hits_total",
     "process_footprint_bytes",
     "retained_host_bytes",
     "retained_host_budget_bytes",
