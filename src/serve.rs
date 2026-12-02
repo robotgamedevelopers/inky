@@ -2061,8 +2061,7 @@ fn shutdown_with_nonterminal_gpu(
     health.mark_stopped();
     for l in &mut lanes {
         if let Some(active) = l.job.take() {
-            let _ = active.job.out.send(Ev::Failed(message.to_string()));
-            metrics.lock().unwrap_or_else(|e| e.into_inner()).release(Instant::now());
+            abort_active_job_on_stop(active, metrics, message);
         }
     }
     active_lanes.store(0, Ordering::Relaxed);
@@ -2187,16 +2186,31 @@ fn apply_rebind_reuse(
     }
 }
 
-fn cleanup_scheduler_jobs_on_stop(
-    _queue: &mut VecDeque<QueuedJob>,
-    active_jobs: impl IntoIterator<Item = Active>,
-    _active_lanes: &AtomicUsize,
-    _metrics: &Mutex<Counters>,
-    _message: &str,
-) {
-    for active in active_jobs {
-        drop(active);
+fn abort_active_job_on_stop(active: Active, metrics: &Mutex<Counters>, message: &str) {
+    active.job.out.fair("fail_inflight", |sched, _now| sched.fail_inflight());
+    if active.job.out.send(Ev::Failed(message.to_string())).is_err() {
+        active.job.out.fair("cancel", |sched, now| sched.cancel_open(now));
     }
+    metrics.lock().unwrap_or_else(|e| e.into_inner()).release(Instant::now());
+}
+
+fn cleanup_scheduler_jobs_on_stop(
+    queue: &mut VecDeque<QueuedJob>,
+    active_jobs: impl IntoIterator<Item = Active>,
+    active_lanes: &AtomicUsize,
+    metrics: &Mutex<Counters>,
+    message: &str,
+) {
+    let dropped = discard_cancelled_jobs(queue);
+    if dropped > 0 {
+        let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner());
+        m.queued = m.queued.saturating_sub(dropped);
+    }
+    fail_queued_jobs(queue, metrics, message);
+    for active in active_jobs {
+        abort_active_job_on_stop(active, metrics, message);
+    }
+    active_lanes.store(0, Ordering::Relaxed);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5256,8 +5270,15 @@ fn check_serve_shape(ctx: usize, max_tokens: usize) -> Result<(), String> {
 /// What the handlers write to: the socket in production, a buffer in tests.
 /// `client_gone` is the socket's peek for a closed peer; a buffer's client never leaves,
 /// so a handler driven against a buffer never takes the gone path and needs no socket or timeout.
+fn response_deadline_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "streaming response write deadline exceeded")
+}
+
 trait ClientWrite: Write {
     fn client_gone(&self) -> bool;
+    fn deadline_exceeded(&mut self) -> bool {
+        false
+    }
     fn response_timed_out(&self) -> bool {
         false
     }
@@ -5265,6 +5286,12 @@ trait ClientWrite: Write {
 impl<S: ConnIo> ClientWrite for StreamDeadlineWriter<'_, S> {
     fn client_gone(&self) -> bool {
         self.inner.peer_disconnected()
+    }
+    fn deadline_exceeded(&mut self) -> bool {
+        if self.clock.now() >= self.stream_deadline {
+            self.response_timed_out = true;
+        }
+        self.response_timed_out
     }
     fn response_timed_out(&self) -> bool {
         self.response_timed_out
@@ -7500,6 +7527,10 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                         s.flush()?;
                     }
                     last_sse_write = Instant::now();
+                } else if s.deadline_exceeded() {
+                    turn.timed_out = true;
+                    drop(rx);
+                    return Err(response_deadline_error());
                 }
                 continue;
             }
@@ -7519,6 +7550,10 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                         s.flush()?;
                     }
                     last_sse_write = Instant::now();
+                } else if s.deadline_exceeded() {
+                    turn.timed_out = true;
+                    drop(rx);
+                    return Err(response_deadline_error());
                 }
             }
             Ev::Tok(t) => {
@@ -7529,6 +7564,11 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                     return Ok(());
                 }
                 if !stream {
+                    if s.deadline_exceeded() {
+                        turn.timed_out = true;
+                        drop(rx);
+                        return Err(response_deadline_error());
+                    }
                     continue;
                 }
                 if role_stopped {
@@ -8083,6 +8123,11 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     turn.status(499, "cancelled");
                     return Ok(());
                 }
+                if s.deadline_exceeded() {
+                    turn.timed_out = true;
+                    drop(rx);
+                    return Err(response_deadline_error());
+                }
                 continue;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -8099,6 +8144,11 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     turn.status(499, "cancelled");
                     return Ok(());
                 }
+                if s.deadline_exceeded() {
+                    turn.timed_out = true;
+                    drop(rx);
+                    return Err(response_deadline_error());
+                }
             }
             Ev::Tok(t) => {
                 turn.token_id(t, &sp, cx.tk.eos);
@@ -8106,6 +8156,11 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                 if gen.len().is_multiple_of(16) && s.client_gone() {
                     turn.status(499, "cancelled");
                     return Ok(());
+                }
+                if s.deadline_exceeded() {
+                    turn.timed_out = true;
+                    drop(rx);
+                    return Err(response_deadline_error());
                 }
             }
             Ev::Done { prompt, cached, gen: ng, reason, timing } => {
@@ -8475,18 +8530,66 @@ fn handle_connection_with_guard<S: ConnIo>(
             }
             return;
         }
-        Err(BodyError::Incomplete) => return,
+        Err(BodyError::Incomplete) => {
+            if let Some(ep) = gen_endpoint {
+                record_rejection(
+                    cx,
+                    ep,
+                    h.card_id.as_deref(),
+                    h.client_request_id.as_deref(),
+                    seq,
+                    req_wall_start,
+                    json!({"_body_incomplete": true}),
+                    0,
+                    499,
+                    "cancelled",
+                    None,
+                    Some("queue"),
+                    false,
+                );
+            }
+            return;
+        }
         Err(e) => {
-            let (code, marker, message) = match e {
-                BodyError::TooLarge => (413, json!({"_body_too_large": true}), format!("the body is over {body_limit} bytes")),
-                BodyError::TimedOut => (408, json!({"_body_timeout": true}), "request body read timed out".to_string()),
-                BodyError::Malformed(m) => (400, json!({"_invalid_body": true}), format!("malformed chunked body: {m}")),
-                BodyError::InvalidJson(e) => (400, json!({"_invalid_json": true}), e.to_string()),
+            let (code, finish_reason, marker, message) = match e {
+                BodyError::TooLarge => (
+                    413,
+                    "invalid_request",
+                    json!({"_body_too_large": true}),
+                    format!("the body is over {body_limit} bytes"),
+                ),
+                BodyError::TimedOut => (
+                    408,
+                    "request_timeout",
+                    json!({"_body_timeout": true}),
+                    "request body read timed out".to_string(),
+                ),
+                BodyError::Malformed(m) => (
+                    400,
+                    "invalid_request",
+                    json!({"_invalid_body": true}),
+                    format!("malformed chunked body: {m}"),
+                ),
+                BodyError::InvalidJson(e) => (400, "invalid_request", json!({"_invalid_json": true}), e.to_string()),
                 BodyError::Busy | BodyError::Incomplete => unreachable!(),
             };
             let res = respond_header_or_body_error(&mut s, seq, &path, code, &message);
-            if let (Some(ep), 400 | 413) = (gen_endpoint, code) {
-                record_rejection(cx, ep, h.card_id.as_deref(), h.client_request_id.as_deref(), seq, req_wall_start, marker, 0, code, "invalid_request", Some(message.clone()), None, res.is_ok());
+            if let (Some(ep), 400 | 408 | 413) = (gen_endpoint, code) {
+                record_rejection(
+                    cx,
+                    ep,
+                    h.card_id.as_deref(),
+                    h.client_request_id.as_deref(),
+                    seq,
+                    req_wall_start,
+                    marker,
+                    0,
+                    code,
+                    finish_reason,
+                    Some(message.clone()),
+                    None,
+                    res.is_ok(),
+                );
             }
             if let Err(e) = res {
                 eprintln!("[serve] client: {e}");
@@ -14376,7 +14479,12 @@ mod tests {
                 "stop"
             };
             assert_eq!((m.status_code, m.finish_reason.as_str()), (if failed { 499 } else { 200 }, reason));
-            assert_eq!((m.queue_ms, m.prefill_ms, m.decode_ms), if finished { (1, 2, 3) } else { (0, 0, 0) });
+            if finished {
+                assert_eq!((m.queue_ms, m.prefill_ms, m.decode_ms), (1, 2, 3));
+            } else {
+                assert!(m.queue_ms <= m.total_ms, "unscheduled mock turn queue_ms={} > total_ms={}", m.queue_ms, m.total_ms);
+                assert_eq!((m.prefill_ms, m.decode_ms), (0, 0));
+            }
             let response = m.to_json();
             assert_eq!(response["delivery_status"], if failed { "failed" } else { "written" });
             let model_reason = if endpoint == "/v1/messages" { "end_turn" } else { "stop" };
