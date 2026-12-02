@@ -1493,7 +1493,7 @@ mod cli_tests {
         assert!(!o.file_reuse);
         assert!(!o.request_fairness);
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(300));
-        assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(300));
+        assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(30));
 
         let mut o = serve_args(&["--kv-stitch"]).unwrap();
         apply_ink_switches(&mut o, |name| match name {
@@ -1503,7 +1503,7 @@ mod cli_tests {
             "INK_FILE_REUSE" => set("1"),
             "INK_REQUEST_FAIRNESS" => set("1"),
             "INK_QUEUE_WAIT_SECS" => set("120"),
-            "INK_GPU_STEP_TIMEOUT_SECS" => set("600"),
+            "INK_GPU_STEP_TIMEOUT_SECS" => set("300"),
             _ => unset(),
         })
         .unwrap();
@@ -1513,7 +1513,7 @@ mod cli_tests {
         assert!(o.file_reuse);
         assert!(o.request_fairness);
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(120));
-        assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(600));
+        assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(300));
 
         let mut o = serve_args(&[]).unwrap();
         let err = apply_ink_switches(&mut o, |name| if name == "INK_CARD_LEASE_SECS" { set("3601") } else { unset() });
@@ -1558,12 +1558,12 @@ mod cli_tests {
     }
 
     #[test]
-    fn ink_gpu_step_timeout_secs_switch_defaults_to_300s_and_validates_bounds() {
+    fn ink_gpu_step_timeout_secs_switch_defaults_to_30s_allows_300s_and_validates_bounds() {
         let mut o = serve_args(&[]).unwrap();
         apply_ink_switches(&mut o, |_| unset()).unwrap();
-        assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(300));
+        assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(30));
 
-        for (raw, secs) in [("1", 1), ("60", 60), ("120", 120), ("300", 300), ("86400", 86_400)] {
+        for (raw, secs) in [("1", 1), ("30", 30), ("60", 60), ("120", 120), ("300", 300), ("86400", 86_400)] {
             let mut o = serve_args(&[]).unwrap();
             apply_ink_switches(&mut o, |name| if name == "INK_GPU_STEP_TIMEOUT_SECS" { set(raw) } else { unset() })
                 .unwrap();
