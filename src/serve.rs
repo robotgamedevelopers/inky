@@ -10097,7 +10097,7 @@ mod tests {
     /// Code falls back from the first to the second after a failed stream: they must agree block for block, on
     /// the tool ids and on the stop reason. The stream must also be well formed (one block open at a time,
     /// indices in order, every delta inside its own block, every block stopped once), and a thinking part must
-    /// show as content events, since pings alone do not keep Claude Code's stream watchdog quiet.
+    /// show as content events, one for each thinking token here.
     #[test]
     fn streamed_and_whole_replies_agree_block_for_block() {
         let tk = Tokenizer::for_test();

@@ -156,11 +156,9 @@ pub(super) fn take_stream_text(pend: &mut Vec<u8>, end: bool) -> String {
 /// as they decode; a tool call is buffered to its end and sent whole, since its JSON wraps the
 /// arguments the block must stream on their own.
 ///
-/// Thinking streams as a `thinking` block so the client sees the turn making progress. Claude Code's
-/// stream watchdog counts only content events: pings stop resetting its idle timer after 5 minutes,
-/// and a stream that shows nothing else is aborted a few minutes later, which at a few tokens a
-/// second per lane is well inside one long think. The block opens at the first thinking text, so
-/// a thinking part with no text is no block, here as in `anthropic_content`.
+/// Thinking streams as a `thinking` block, so the client sees a thinking turn making progress as
+/// content events and not only as pings. The block opens at the first thinking text, so a
+/// thinking part with no text is no block, here as in `anthropic_content`.
 pub(super) struct BlockStream { nonce: String, seq: u64, next: usize, pub(super) calls: usize, text_index: usize, open_text: bool,
                      think_index: usize, open_think: bool,
                      mode: u8, pend: Vec<u8>, header: Vec<u8>, tool: Vec<u8>, in_header: bool, stopped: bool }
