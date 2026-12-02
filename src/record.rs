@@ -90,7 +90,7 @@ pub struct ResponseMetrics {
     pub reuse: Option<Value>,
     /// Per-request scheduler fairness (`response.sched`). Absent on records written before this field.
     pub sched: Option<crate::fairness::SchedSnapshot>,
-    /// Monotonic server request ordinal echoed in `X-Inky-Request-Id` and `"inky_request_id"`.
+    /// Monotonic server request ordinal (`response.request_id`), echoed on the wire in `X-Inky-Request-Id` and `"inky_request_id"`.
     pub request_id: Option<u64>,
     /// Error message when a request was rejected or timed out.
     pub error_reason: Option<String>,

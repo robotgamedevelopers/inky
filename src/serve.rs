@@ -5730,7 +5730,14 @@ fn enqueue(cx: &Ctx, job: Job) -> Result<(), ()> {
     })
 }
 
-const MAX_OVERFLOW_PROMPT_TOKENS: usize = 16 * 1024 * 1024;
+/// Extra tokens counted past `prompt_limit` when rejecting an overlong prompt so
+/// near-limit overflows still report an exact token count while bounded in a single pass.
+const OVERFLOW_PROMPT_MARGIN: usize = 4096;
+
+fn context_full_overflow_message(over_tokens: usize, max: usize, ctx: usize) -> String {
+    let max_prompt = ctx.saturating_sub(max.saturating_add(2));
+    format!("context full: over {over_tokens} prompt tokens exceeds {max_prompt} maximum ({ctx} per lane with {max} to generate and 2 reserved)")
+}
 
 /// Keep the observed generation result across failures writing the response.
 struct TurnDelivery {
@@ -6254,25 +6261,31 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         }
     };
     let prompt_limit = cx.ctx.saturating_sub(3);
-    let rendered = render_limited(&cx.tk, &cx.sp, req, &cx.effort, prompt_limit, &[]);
+    let overflow_cap = prompt_limit.saturating_add(OVERFLOW_PROMPT_MARGIN);
+    let rendered = render_limited(&cx.tk, &cx.sp, req, &cx.effort, overflow_cap, &[]);
     let toks = match rendered {
+        Ok(t) if t.len() > prompt_limit => {
+            drop(preprocess);
+            drop(permit);
+            let full_len = t.len();
+            let message = context_full_message(full_len, 1, cx.ctx);
+            let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &message}}).to_string());
+            record_rejection(cx, "/v1/chat/completions", card_id, client_request_id, seq, req_start, req.clone(), full_len, 400, "context_overflow", Some(message), None, res.is_ok());
+            return res;
+        }
         Ok(t) => {
             drop(preprocess);
             t
         }
         Err(e) => {
+            drop(preprocess);
             let (prompt_tokens, finish_reason, message) = match e {
-                RenderError::Invalid(message) => {
-                    drop(preprocess);
-                    (0, "invalid_request", message)
-                }
-                RenderError::TooLong => {
-                    let full_len = render_limited(&cx.tk, &cx.sp, req, &cx.effort, MAX_OVERFLOW_PROMPT_TOKENS, &[])
-                        .map(|v| v.len())
-                        .unwrap_or(prompt_limit + 1);
-                    drop(preprocess);
-                    (full_len, "context_overflow", context_full_message(full_len, 1, cx.ctx))
-                }
+                RenderError::Invalid(message) => (0, "invalid_request", message),
+                RenderError::TooLong => (
+                    overflow_cap.saturating_add(1),
+                    "context_overflow",
+                    context_full_overflow_message(overflow_cap, 1, cx.ctx),
+                ),
             };
             drop(permit);
             let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &message}}).to_string());
@@ -6711,26 +6724,32 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         }
     };
     let prompt_limit = cx.ctx.saturating_sub(3);
-    let rendered = render_messages(cx, req, prompt_limit);
+    let overflow_cap = prompt_limit.saturating_add(OVERFLOW_PROMPT_MARGIN);
+    let rendered = render_messages(cx, req, overflow_cap);
     let toks = match rendered {
+        Ok(t) if t.len() > prompt_limit => {
+            drop(preprocess);
+            drop(permit);
+            let full_len = t.len();
+            let message = format!("prompt is too long: {full_len} tokens > {prompt_limit} maximum");
+            let res = anthropic_error(s, seq, 400, "invalid_request_error", &message);
+            record_rejection(cx, "/v1/messages", card_id, client_request_id, seq, req_start, req.clone(), full_len, 400, "context_overflow", Some(message), None, res.is_ok());
+            return res;
+        }
         Ok(t) => {
             drop(preprocess);
             t
         }
         Err(e) => {
+            drop(preprocess);
             let (prompt_tokens, finish_reason, message) = match e {
-                RenderError::Invalid(message) => {
-                    drop(preprocess);
-                    (0, "invalid_request", message)
-                }
-                // Retain the numeric error format used by clients for reactive compaction, with exact overflowing tokens.
-                RenderError::TooLong => {
-                    let full_len = render_messages(cx, req, MAX_OVERFLOW_PROMPT_TOKENS)
-                        .map(|v| v.len())
-                        .unwrap_or(prompt_limit + 1);
-                    drop(preprocess);
-                    (full_len, "context_overflow", format!("prompt is too long: {full_len} tokens > {prompt_limit} maximum"))
-                }
+                RenderError::Invalid(message) => (0, "invalid_request", message),
+                // Retain Anthropic's over-long wording for reactive compaction while bounding the render pass.
+                RenderError::TooLong => (
+                    overflow_cap.saturating_add(1),
+                    "context_overflow",
+                    format!("prompt is too long: over {overflow_cap} tokens > {prompt_limit} maximum"),
+                ),
             };
             drop(permit);
             let res = anthropic_error(s, seq, 400, "invalid_request_error", &message);
