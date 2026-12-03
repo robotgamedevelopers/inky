@@ -3247,6 +3247,22 @@ fn check(o: &Opts) -> Result<(), String> {
     let mut worst = 0f32;
     let kv_disk = engine::KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
     let mut bits_hash = 0xcbf29ce484222325u64; // over the raw bits of every logit of every checked step
+    // dev: INK_CHECK_STOP=P,N runs positions 0..=P, stops position P after N layers and writes the decode arena
+    // (u32 LE words) to INK_CHECK_DUMP_RAW, to bisect run-to-run divergence by layer
+    if let Ok(v) = std::env::var("INK_CHECK_STOP") {
+        let (p, n) = v.split_once(',').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())).unwrap();
+        for pos in 0..=p {
+            eng.stop.set(if pos == p { n } else { usize::MAX });
+            let cb = eng.gpu.cmd();
+            eng.encode_step(&cb, pos, pos < p, false);
+            cb.commit();
+            metal::wait_completed(&cb, "decode", pos)?;
+        }
+        let words = eng.decode_arena_words();
+        let bytes: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(std::env::var("INK_CHECK_DUMP_RAW").unwrap(), bytes).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     for pos in 0..toks.len() {
         if pf > 0 && pos + 1 < pf {
             continue;
@@ -3292,6 +3308,17 @@ fn check(o: &Opts) -> Result<(), String> {
         }
         if dump.is_some() && pos >= first_dumped {
             dumped.extend(raw.iter().flat_map(|&x| softcap(x, eng.effective_sampler_softcap(0)).to_le_bytes()));
+        }
+        // dev: INK_CHECK_DUMP_RAW=FILE appends every checked step's raw logits (f32 LE, one row per step) to FILE
+        if let Ok(path) = std::env::var("INK_CHECK_DUMP_RAW") {
+            use std::io::Write;
+            let bytes: Vec<u8> = raw.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(&bytes))
+                .map_err(|err| format!("{path}: {err}"))?;
         }
         if !compare || pos < first_ref {
             continue;

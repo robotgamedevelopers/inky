@@ -4378,6 +4378,10 @@ impl Engine {
         );
         *self.block_pool.borrow_mut() = pools;
     }
+    /// dev: a copy of the decode arena words `[0, ar.total)` of the activation buffer (`check`'s `INK_CHECK_STOP`)
+    pub fn decode_arena_words(&self) -> Vec<u32> {
+        self.borrow_act_slice::<u32>(0, self.ar.total as usize, "Engine::decode_arena_words").to_vec()
+    }
     fn borrow_act_slice<T>(&self, off_elems: usize, len_elems: usize, who: &str) -> std::cell::Ref<'_, [T]> {
         borrow_buf_slice(&self.act, off_elems, len_elems, who)
     }
@@ -13720,6 +13724,9 @@ mod lora_tests;
 
 #[cfg(test)]
 mod verify_sparse_tests;
+
+#[cfg(test)]
+mod last_tg_tests;
 
 #[cfg(test)]
 mod tests;
