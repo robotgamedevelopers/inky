@@ -104,6 +104,7 @@ const SNAPSHOT_FIELDS: &[&str] = &[
     "reuse_evictions_approx_scope_cap_total",
     "reuse_evictions_stale_invalid_total",
     "reuse_evictions_shutdown_total",
+    "reuse_evictions_superseded_total",
     "spill_restores_total",
     "spill_restores_failed_total",
     "spill_restore_wall_us_total",
@@ -489,6 +490,7 @@ fn snapshot_and_metrics_expose_eviction_causes_budget_and_spill_io_without_touch
             assert_eq!(obj["reuse_evictions_approx_scope_cap_total"], 1, "{label}");
             assert_eq!(obj["reuse_evictions_stale_invalid_total"], 0, "{label}");
             assert_eq!(obj["reuse_evictions_shutdown_total"], 1, "{label}");
+            assert_eq!(obj["reuse_evictions_superseded_total"], 0, "{label}");
             assert_eq!(obj["spill_starts_spilled_total"], 1, "{label}");
             assert_eq!(obj["spill_restores_total"], 0, "{label}: start restore did not complete");
             assert_eq!(obj["spill_restores_failed_total"], 1, "{label}: failed restore counted distinctly");
@@ -519,6 +521,7 @@ fn snapshot_and_metrics_expose_eviction_causes_budget_and_spill_io_without_touch
                 "reuse_evictions_approx_scope_cap_total",
                 "reuse_evictions_stale_invalid_total",
                 "reuse_evictions_shutdown_total",
+                "reuse_evictions_superseded_total",
                 "spill_restores_failed_total",
                 "spill_restore_wall_us_total",
                 "spill_bytes_max",

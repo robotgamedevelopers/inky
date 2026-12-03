@@ -246,6 +246,9 @@ pub struct CacheStats {
     pub evictions_approx_scope_cap: u64,
     pub evictions_stale_invalid: u64,
     pub evictions_shutdown: u64,
+    /// Earlier-turn approximate starts released when their conversation's next turn completed
+    /// ([`ServeBlockCache::release_superseded_turn_starts`]): frees Window slots, loses no K/V.
+    pub evictions_superseded: u64,
     pub restores_failed: u64,
     pub spill_reads_hit: u64,
     pub spill_reads_miss: u64,
@@ -260,6 +263,7 @@ pub enum EvictCause {
     ApproxScopeCap,
     StaleInvalid,
     Shutdown,
+    Superseded,
 }
 
 pub const MAX_OWNER_PRIOR_ENTRIES: usize = 8_192;
@@ -318,6 +322,7 @@ pub struct CacheMemorySnapshot {
     pub evictions_approx_scope_cap: u64,
     pub evictions_stale_invalid: u64,
     pub evictions_shutdown: u64,
+    pub evictions_superseded: u64,
     pub starts_spilled: u64,
     pub spill_writes_committed: u64,
     pub spill_bytes_written: u64,
@@ -357,6 +362,7 @@ pub struct CacheMemoryInterval {
     pub evictions_approx_scope_cap: u64,
     pub evictions_stale_invalid: u64,
     pub evictions_shutdown: u64,
+    pub evictions_superseded: u64,
     pub starts_spilled: u64,
     pub spill_writes_committed: u64,
     pub spill_bytes_written: u64,
@@ -396,6 +402,7 @@ impl CacheMemorySnapshot {
             evictions_approx_scope_cap: self.evictions_approx_scope_cap.saturating_sub(prev.evictions_approx_scope_cap),
             evictions_stale_invalid: self.evictions_stale_invalid.saturating_sub(prev.evictions_stale_invalid),
             evictions_shutdown: self.evictions_shutdown.saturating_sub(prev.evictions_shutdown),
+            evictions_superseded: self.evictions_superseded.saturating_sub(prev.evictions_superseded),
             starts_spilled: self.starts_spilled.saturating_sub(prev.starts_spilled),
             spill_writes_committed: self.spill_writes_committed.saturating_sub(prev.spill_writes_committed),
             spill_bytes_written: self.spill_bytes_written.saturating_sub(prev.spill_bytes_written),
@@ -435,6 +442,7 @@ impl CacheMemorySnapshot {
             "evictions_approx_scope_cap": self.evictions_approx_scope_cap,
             "evictions_stale_invalid": self.evictions_stale_invalid,
             "evictions_shutdown": self.evictions_shutdown,
+            "evictions_superseded": self.evictions_superseded,
             "starts_spilled": self.starts_spilled,
             "spill_writes_committed": self.spill_writes_committed,
             "spill_bytes_written": self.spill_bytes_written,
@@ -477,6 +485,7 @@ impl CacheMemoryInterval {
             "evictions_approx_scope_cap": self.evictions_approx_scope_cap,
             "evictions_stale_invalid": self.evictions_stale_invalid,
             "evictions_shutdown": self.evictions_shutdown,
+            "evictions_superseded": self.evictions_superseded,
             "starts_spilled": self.starts_spilled,
             "spill_writes_committed": self.spill_writes_committed,
             "spill_bytes_written": self.spill_bytes_written,
@@ -1675,6 +1684,9 @@ pub struct ServeBlockCache {
     /// cannot evict every other tenant's approximate work.
     approx_per_scope: HashMap<u64, usize>,
     max_approx_starts_per_scope: usize,
+    /// `INK_RELEASE_SUPERSEDED_STARTS=1`: a completed turn releases the approximate starts of its
+    /// conversation's earlier turns ([`Self::release_superseded_turn_starts`]). Default off.
+    release_superseded_starts: bool,
     stitch_index: HashMap<(u64, u64), Vec<(SealedId, u32)>>,
     /// The zero-filled `Window` guard slots stitched lanes hold across their trailing window, as
     /// `(slot, generation)` ([`Self::finish_binding_stitched_lane`]). A guard is sealed and live like a
@@ -1740,6 +1752,7 @@ impl ServeBlockCache {
             file_reuse: false,
             approx_per_scope: HashMap::new(),
             max_approx_starts_per_scope: DEFAULT_MAX_APPROX_STARTS_PER_SCOPE,
+            release_superseded_starts: false,
             stitch_index: HashMap::new(),
             stitch_guards: Vec::new(),
             ikv_namespace: 0,
@@ -2711,6 +2724,7 @@ impl ServeBlockCache {
             evictions_approx_scope_cap: cs.evictions_approx_scope_cap,
             evictions_stale_invalid: cs.evictions_stale_invalid,
             evictions_shutdown: cs.evictions_shutdown,
+            evictions_superseded: cs.evictions_superseded,
             starts_spilled: cs.starts_spilled,
             spill_writes_committed,
             spill_bytes_written,
@@ -4317,18 +4331,6 @@ impl ServeBlockCache {
         }
     }
 
-    fn free_usable_slots(pool: &crate::blocks::BlockPool) -> usize {
-        let mut free = 0usize;
-        for i in 0..pool.len() {
-            let slot = Slot::new((i + 1) as u32).expect("valid pool slot");
-            let rec = pool.record(slot).expect("pool record");
-            if rec.refs() == 0 && rec.generation() < u32::MAX {
-                free += 1;
-            }
-        }
-        free
-    }
-
     /// Exact count of usable free + evictable slots in `kind`, excluding any slots pinned by
     /// active lanes or `protected_start`.
     fn reclaimable_slots(&self, pools: &BlockPools, kind: BlockKind, protected_start: Option<SealedId>) -> usize {
@@ -4374,22 +4376,18 @@ impl ServeBlockCache {
         need_full: usize,
         protected_start: Option<SealedId>,
     ) -> Result<Vec<SealedId>, CacheError> {
-        if need_win > 0 {
-            let avail_win = self.reclaimable_slots(pools, BlockKind::Window, protected_start);
-            if need_win > avail_win {
-                return Err(CacheError::PoolExhausted(BlockKind::Window));
-            }
-        }
-        if need_full > 0 {
-            let avail_full = self.reclaimable_slots(pools, BlockKind::Full, protected_start);
-            if need_full > avail_full {
-                return Err(CacheError::PoolExhausted(BlockKind::Full));
-            }
-        }
-
-        let mut sim_free = [Self::free_usable_slots(&pools.window), Self::free_usable_slots(&pools.full)];
+        // Free slots first: a span they already cover needs no victim, and each count stops once it has
+        // enough. Only a kind that is short pays for the whole-pool reclaimable count (free slots are
+        // reclaimable, so a kind that is not short cannot be exhausted).
+        let mut sim_free = [pools.window.count_free_up_to(need_win), pools.full.count_free_up_to(need_full)];
         if sim_free[0] >= need_win && sim_free[1] >= need_full {
             return Ok(Vec::new());
+        }
+        if sim_free[0] < need_win && need_win > self.reclaimable_slots(pools, BlockKind::Window, protected_start) {
+            return Err(CacheError::PoolExhausted(BlockKind::Window));
+        }
+        if sim_free[1] < need_full && need_full > self.reclaimable_slots(pools, BlockKind::Full, protected_start) {
+            return Err(CacheError::PoolExhausted(BlockKind::Full));
         }
 
         let mut protected_slot_refs: [HashMap<u32, u32>; 2] = [HashMap::new(), HashMap::new()];
@@ -4576,6 +4574,7 @@ impl ServeBlockCache {
             EvictCause::ApproxScopeCap => self.stats.evictions_approx_scope_cap += 1,
             EvictCause::StaleInvalid => self.stats.evictions_stale_invalid += 1,
             EvictCause::Shutdown => self.stats.evictions_shutdown += 1,
+            EvictCause::Superseded => self.stats.evictions_superseded += 1,
         }
         true
     }
@@ -5225,6 +5224,66 @@ impl ServeBlockCache {
         *self.approx_per_scope.entry(state.namespace).or_insert(0) += 1;
         self.enforce_approx_scope_cap(pools, state.namespace, Some(tip));
         self.enforce_retained_host_budget(pools, Some(tip));
+    }
+
+    /// `INK_RELEASE_SUPERSEDED_STARTS=1`: when a turn completes, release the approximate starts its own chain
+    /// passed through, the conversation's earlier turns. The turn's prompt-end and turn-end starts stay, and they
+    /// hold every `Full` block of the chain, so no K/V is lost. What goes is each earlier start's `cs` copy and
+    /// its trailing `Window` blocks.
+    ///
+    /// A start pins `WINDOW / BLOCK` (16) `Window` slots whatever the K/V mode, a card saves two a turn, and
+    /// binding one refreshes every older start of its chain, so they never age out on their own. Left alone a
+    /// chain pins about one `Window` slot for each `Full` slot it adds, at five times the bytes: no byte split of
+    /// the pool covers that. On 2026-12-02 (M5 Max, 24 lanes, `--kv8`, a 64 GiB pool of 1,966 window and 54,796
+    /// full slots) 214 starts, about 9 a card, wanted 3,424 window slots and held all but 2 while 63% of the full
+    /// slots sat free; pool pressure evicted 1,093 starts, the only useful start of cards waiting on a tool
+    /// among them.
+    ///
+    /// Only the lane's own chain is touched (`state.sealed`), and only below a start this turn keeps. Another
+    /// conversation under the same card id, every exact start, and the chain of a turn that was cancelled or
+    /// never finished its prompt (its retry may need the turn before) are left to the LRU.
+    /// specs/KvWindowPins.tla (`ChainPinsBounded`, `CompletedTurnKeepsItsStart`, `CancelledTurnKeepsItsStart`).
+    fn release_superseded_turn_starts(&mut self, pools: &mut BlockPools, state: &LaneBlockState, cancelled: bool) {
+        if !self.release_superseded_starts
+            || cancelled
+            || !state.approx_path
+            || state.owner == 0
+            || state.written < state.prompt_len
+        {
+            return;
+        }
+        let ns = approx_namespace(state.namespace, state.owner);
+        let keep = [state.prompt_saved_id, state.reply_saved_id];
+        // The deepest start this turn keeps in the twin, and only when it is on this lane's chain.
+        let Some(kept_blocks) = keep
+            .iter()
+            .flatten()
+            .filter_map(|sid| {
+                let st = self.starts.get(sid)?;
+                let blocks = st.pos / BLOCK;
+                (st.approx && st.namespace == ns && blocks > 0 && state.sealed.get(blocks - 1) == Some(sid))
+                    .then_some(blocks)
+            })
+            .max()
+        else {
+            return;
+        };
+        let superseded: Vec<SealedId> = state.sealed[..kept_blocks - 1]
+            .iter()
+            .copied()
+            .filter(|sid| {
+                !keep.contains(&Some(*sid)) && self.starts.get(sid).is_some_and(|st| st.approx && st.namespace == ns)
+            })
+            .collect();
+        for sid in superseded {
+            self.evict_start_inner(pools, sid, false, None, EvictCause::Superseded);
+        }
+    }
+
+    /// Release a conversation's earlier approximate starts when its turn completes
+    /// (`INK_RELEASE_SUPERSEDED_STARTS=1`). Default off: every start stays until the LRU evicts it.
+    pub fn set_release_superseded_starts(&mut self, enabled: bool) {
+        self.release_superseded_starts = enabled;
     }
 
     /// Post-verify bookkeeping after `Engine::rollback_verify(..., n_keep)`:
@@ -6129,6 +6188,7 @@ impl ServeBlockCache {
         }
         self.retain_turn_end_start(pools, tbl, state);
         state.turn_ckpt = None;
+        self.release_superseded_turn_starts(pools, state, cancelled);
         self.settle_lease_at_release(state, cancelled);
         tbl.clear_entries(pools).expect("clear lane block table");
         let sealed_snapshot = std::mem::take(&mut state.sealed);
@@ -10003,6 +10063,294 @@ mod tests {
         }
     }
 
+    // ---- Window slots: a completed turn releases its conversation's earlier starts (specs/KvWindowPins.tla) ----
+
+    /// One card turn on its own lane: bind, prefill to the prompt's end in the spans serve plans, decode
+    /// `reply_len` tokens with `seal_decode_block` as serve calls it, and stop before the release.
+    struct CardTurn {
+        tbl: BlockTable,
+        st: LaneBlockState,
+        history: Vec<u32>,
+        resumed_at: usize,
+    }
+
+    fn card_turn_open(
+        cache: &mut ServeBlockCache,
+        pools: &mut BlockPools,
+        ns: u64,
+        owner: u64,
+        prompt: &[u32],
+        reply_len: usize,
+    ) -> CardTurn {
+        let mut tbl = BlockTable::new(2048).unwrap();
+        let mut st = LaneBlockState { namespace: ns, owner, ..Default::default() };
+        let resumed_at = cache.match_and_bind(pools, &mut tbl, &mut st, prompt).map_or(0, |(at, _)| at);
+        let mut p = resumed_at;
+        while p < prompt.len() {
+            let next = effective_pf_target(p, prompt.len());
+            cache.ensure_span_blocks(pools, &mut tbl, p, next - p).unwrap();
+            cache.finish_prefill_span(pools, &mut tbl, &mut st, prompt, p, next - p, || fake_cs(1));
+            p = next;
+        }
+        let mut history = prompt.to_vec();
+        for _ in 0..reply_len {
+            let pos = history.len();
+            history.push(0x4000_0000 | pos as u32);
+            cache.ensure_span_blocks(pools, &mut tbl, pos, 1).unwrap();
+            cache.finish_decode_span(pools, &mut tbl, &mut st, pos);
+            cache.seal_decode_block(pools, &tbl, &mut st, &history, pos, || fake_cs(2));
+        }
+        CardTurn { tbl, st, history, resumed_at }
+    }
+
+    fn card_turn_close(cache: &mut ServeBlockCache, pools: &mut BlockPools, mut turn: CardTurn, cancelled: bool) -> Vec<u32> {
+        cache.release_lane_with_toks(pools, &mut turn.tbl, &mut turn.st, Some(&turn.history), cancelled);
+        turn.history
+    }
+
+    /// A whole turn. Returns (where it resumed, the history its next turn extends).
+    fn card_turn(
+        cache: &mut ServeBlockCache,
+        pools: &mut BlockPools,
+        owner: u64,
+        prompt: &[u32],
+        reply_len: usize,
+    ) -> (usize, Vec<u32>) {
+        let turn = card_turn_open(cache, pools, 0, owner, prompt, reply_len);
+        let resumed_at = turn.resumed_at;
+        (resumed_at, card_turn_close(cache, pools, turn, false))
+    }
+
+    fn start_positions(cache: &ServeBlockCache, approx: bool) -> Vec<usize> {
+        let mut pos: Vec<usize> = cache.starts.values().filter(|s| s.approx == approx).map(|s| s.pos).collect();
+        pos.sort_unstable();
+        pos
+    }
+
+    fn extended(history: &[u32], new_tokens: usize, tag: u32) -> Vec<u32> {
+        let mut prompt = history.to_vec();
+        prompt.extend((0..new_tokens as u32).map(|i| tag + i));
+        prompt
+    }
+
+    #[test]
+    fn completed_turn_releases_its_conversations_earlier_starts_and_no_kv() {
+        // (supersede, approximate starts after turns 2 and 3)
+        let cases: [(bool, [&[usize]; 2]); 2] =
+            [(true, [&[9536, 9664], &[10560, 10688]]), (false, [&[8448, 9536, 9664], &[8448, 9536, 9664, 10560, 10688]])];
+        let mut used = Vec::new();
+        for (supersede, want) in cases {
+            let mut pools = BlockPools::records_only_with_capacities(512, 256, 1).unwrap();
+            let mut cache = ServeBlockCache::new();
+            cache.set_approx_retain(true);
+            cache.set_release_superseded_starts(supersede);
+            let card = own(0, "card-a");
+            // Turn 1 is exact: EVERY starts to 8192 and its PROMPT start at 8256; the reply's last full block ends at 8448.
+            let turn1: Vec<u32> = (0..8266u32).map(|i| 1_000 + i).collect();
+            let (at1, h1) = card_turn(&mut cache, &mut pools, card, &turn1, 200);
+            assert_eq!(at1, 0);
+            assert_eq!(start_positions(&cache, false), [2048, 4096, 6144, 8192, 8256]);
+            assert_eq!(start_positions(&cache, true), [8448], "turn 1's turn-end start");
+            // Turn 2 resumes past turn 1's reply, saves its PROMPT start at 9536 and its turn-end start at 9664.
+            let (at2, h2) = card_turn(&mut cache, &mut pools, card, &extended(&h1, 1100, 200_000), 150);
+            assert_eq!(at2, 8448);
+            assert_eq!(start_positions(&cache, true), want[0], "supersede {supersede}");
+            let turn3 = extended(&h2, 900, 300_000);
+            let (at3, h3) = card_turn(&mut cache, &mut pools, card, &turn3, 100);
+            assert_eq!(at3, 9664);
+            assert_eq!(start_positions(&cache, true), want[1], "supersede {supersede}");
+            assert_eq!(start_positions(&cache, false), [2048, 4096, 6144, 8192, 8256], "exact starts are the LRU's");
+            assert_eq!(cache.stats().evictions_superseded, if supersede { 3 } else { 0 });
+            assert_eq!(cache.stats().evictions_pool_pressure, 0);
+            used.push((cache.pool_occupancy(&pools, BlockKind::Window).0, cache.pool_occupancy(&pools, BlockKind::Full).0));
+
+            // What a card's next request can be still resumes where it did: the same prompt again (a retry) at
+            // the turn's PROMPT start, and its continuation past the reply.
+            let mut tbl = BlockTable::new(2048).unwrap();
+            let mut st = LaneBlockState { owner: card, ..Default::default() };
+            assert_eq!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &turn3).map(|(at, _)| at), Some(10560));
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+            let (at4, _) = card_turn(&mut cache, &mut pools, card, &extended(&h3, 500, 400_000), 0);
+            assert_eq!(at4, 10688);
+            cache.shutdown(&mut pools);
+            assert_zero_pool_leaks(&pools);
+        }
+        // The earlier turns' windows are released (16 slots each where they do not overlap); every Full block stays.
+        let [(win_on, full_on), (win_off, full_off)] = used[..] else { unreachable!() };
+        assert_eq!(full_on, full_off, "the kept starts hold the whole chain");
+        assert_eq!(full_off, 10688 / BLOCK);
+        // Exact starts at 2048..8192 (16 each) and 8256 (one more block), then one window ending at 10688
+        // (PROMPT 10560 and turn-end 10688 overlap: 18 blocks). Left alone, turn 1's turn-end start pins 3 more
+        // and turn 2's two starts 16 more.
+        assert_eq!(win_on, 4 * 16 + 1 + 18);
+        assert_eq!(win_off, win_on + 3 + 16);
+    }
+
+    #[test]
+    fn superseded_starts_are_only_the_completed_turns_own_chain() {
+        let mut pools = BlockPools::records_only_with_capacities(512, 256, 1).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_approx_retain(true);
+        cache.set_release_superseded_starts(true);
+        let card = own(0, "card-a");
+        let turn1: Vec<u32> = (0..8266u32).map(|i| 1_000 + i).collect();
+        let (_, h1) = card_turn(&mut cache, &mut pools, card, &turn1, 200);
+        let (_, h2) = card_turn(&mut cache, &mut pools, card, &extended(&h1, 1100, 200_000), 150);
+        assert_eq!(start_positions(&cache, true), [9536, 9664]);
+
+        // A cancelled turn keeps the turn before it: its retry, or an edited last message, may resume there.
+        let turn3 = extended(&h2, 900, 300_000);
+        let open = card_turn_open(&mut cache, &mut pools, 0, card, &turn3, 100);
+        assert_eq!(open.resumed_at, 9664);
+        card_turn_close(&mut cache, &mut pools, open, true);
+        assert_eq!(start_positions(&cache, true), [9536, 9664, 10560, 10688], "a cancelled turn releases nothing");
+        assert_eq!(cache.stats().evictions_superseded, 1);
+        // Its retry completes: bound at the cancelled turn's PROMPT start, it releases everything below.
+        let (at3, h3) = card_turn(&mut cache, &mut pools, card, &turn3, 100);
+        assert_eq!(at3, 10560);
+        assert_eq!(start_positions(&cache, true), [10560, 10688]);
+        assert_eq!(cache.stats().evictions_superseded, 3);
+
+        // A turn that ends before its prompt is prefilled (a failed step) is not a completed turn either, though
+        // the start it bound sits at its prompt checkpoint.
+        let unfinished = extended(&h3, 20, 0x0045_0000);
+        let mut tbl = BlockTable::new(2048).unwrap();
+        let mut st = LaneBlockState { owner: card, ..Default::default() };
+        assert_eq!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &unfinished).map(|(at, _)| at), Some(10688));
+        assert!(st.prompt_saved_id.is_some() && st.written < st.prompt_len);
+        cache.release_lane_with_toks(&mut pools, &mut tbl, &mut st, None, false);
+        assert_eq!(start_positions(&cache, true), [10560, 10688]);
+        assert_eq!(cache.stats().evictions_superseded, 3);
+
+        // A second conversation under the same card id (the twin is per card) that leaves the first at turn 1's
+        // prompt end: it is another chain in the same twin, and neither conversation's turn releases the other's.
+        let sibling1 = extended(&turn1, 700, 500_000);
+        let (at_s1, hs1) = card_turn(&mut cache, &mut pools, card, &sibling1, 100);
+        assert_eq!(at_s1, 8256, "the sibling starts from turn 1's exact PROMPT start");
+        assert_eq!(start_positions(&cache, true), [9024, 10560, 10688]);
+        let (at4, h4) = card_turn(&mut cache, &mut pools, card, &extended(&h3, 500, 400_000), 70);
+        assert_eq!(at4, 10688);
+        assert_eq!(start_positions(&cache, true), [9024, 11200, 11264], "the sibling's start outlives the first's turn");
+        let (at_s2, _) = card_turn(&mut cache, &mut pools, card, &extended(&hs1, 300, 600_000), 0);
+        assert_eq!(at_s2, 9024);
+        let (at5, _) = card_turn(&mut cache, &mut pools, card, &extended(&h4, 200, 700_000), 0);
+        assert_eq!(at5, 11264);
+
+        // A request with no card id, and a card with approximate reuse off, save no approximate start to release.
+        let before = cache.stats().evictions_superseded;
+        let other: Vec<u32> = (0..3000u32).map(|i| 800_000 + i).collect();
+        let (_, ho) = card_turn(&mut cache, &mut pools, 0, &other, 200);
+        let (at_o, _) = card_turn(&mut cache, &mut pools, 0, &extended(&ho, 300, 900_000), 0);
+        assert_eq!(at_o, 2944, "an anonymous turn resumes at its exact PROMPT start");
+        assert_eq!(cache.stats().evictions_superseded, before);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
+    }
+
+    /// 2026-12-02, M5 Max 128 GB, 24 lanes, `--kv8 -c 131072`, `INK_KV_POOL_BYTES=64GiB`, sparse sketch on:
+    /// 1,966 window + 54,796 full slots. Thirty minutes in: 1,964 window slots used, 20,094 full slots used,
+    /// 214 retained starts, 1,093 starts evicted for pool pressure, no admission deferred.
+    #[test]
+    #[ignore = "slow: runs in nightly unit-extras"]
+    fn kv8_64_gib_window_slots_are_not_held_by_earlier_turns_while_full_slots_are_free() {
+        const LANES: usize = 24;
+        const ROUNDS: usize = 7;
+        const IDLE_FROM: usize = 3; // card 0 waits on a tool from this round on, while the other 23 keep working
+        #[cfg(not(standalone_blocks))]
+        let (n_window, n_full) = {
+            let gib = 1u64 << 30;
+            crate::engine::Engine::plan_serve_block_pools_for(
+                64 * gib,
+                crate::blocks::KVB_KV8,
+                4096,
+                131_072,
+                LANES,
+                64 * gib,
+                15,
+                true,
+                true,
+            )
+            .unwrap()
+        };
+        #[cfg(standalone_blocks)]
+        let (n_window, n_full) = (1_966usize, 54_796usize);
+        assert_eq!((n_window, n_full), (1_966, 54_796), "the 64 GiB --kv8 pool of 2026-12-02");
+        // 24 lanes at rest hold 17 window blocks each; the other 1,558 slots were held by retained starts alone.
+        assert_eq!(n_window - LANES * 17, 1_558);
+
+        let mut seen = Vec::new();
+        for supersede in [false, true] {
+            let mut pools = BlockPools::records_only_with_capacities(n_full, n_window, crate::blocks::KVB_KV8).unwrap();
+            let mut cache = ServeBlockCache::new();
+            cache.set_approx_retain(true);
+            cache.set_max_retained_host_bytes(28 << 30);
+            cache.set_release_superseded_starts(supersede);
+            // Every card shares the system prompt and tools (4,224 tokens), then has its own task.
+            let shared: Vec<u32> = (0..4_224u32).map(|i| 1_000 + i).collect();
+            let mut history: Vec<Vec<u32>> = (0..LANES as u32).map(|c| extended(&shared, 876, (c + 1) << 20)).collect();
+            let mut open: Vec<Option<CardTurn>> = (0..LANES).map(|_| None).collect();
+            let mut card0_turn_end = 0usize;
+            for round in 0..ROUNDS {
+                for c in 0..LANES {
+                    // Finish the turn in flight (a 134-token reply), then start the next: 800 new prompt tokens.
+                    if let Some(turn) = open[c].take() {
+                        history[c] = card_turn_close(&mut cache, &mut pools, turn, false);
+                        history[c] = extended(&history[c], 800, ((c as u32 + 1) << 20) | ((round as u32) << 12));
+                    }
+                    if c == 0 && round >= IDLE_FROM {
+                        continue;
+                    }
+                    let turn = card_turn_open(&mut cache, &mut pools, 0, own(0, &format!("card-{c}")), &history[c], 134);
+                    if c == 0 {
+                        card0_turn_end = (turn.history.len() / BLOCK) * BLOCK;
+                    }
+                    open[c] = Some(turn);
+                }
+            }
+            let (win_used, win_cap) = cache.pool_occupancy(&pools, BlockKind::Window);
+            let (full_used, full_cap) = cache.pool_occupancy(&pools, BlockKind::Full);
+            let stats = cache.stats();
+            // Card 0's tool returns: its next turn extends the history its last turn left.
+            let back = card_turn_open(&mut cache, &mut pools, 0, own(0, "card-0"), &history[0], 0);
+            let starts = cache.retained_start_count();
+            // What the lanes and the retained starts want, were no two windows to overlap.
+            let wanted = LANES * 17 + starts * (WINDOW / BLOCK);
+            seen.push((win_used, full_used, stats.evictions_pool_pressure, starts, back.resumed_at));
+            assert_eq!((win_cap, full_cap), (1_966, 54_796));
+            assert_eq!(stats.admit_deferred_pool_pressure, 0);
+            if supersede {
+                assert_eq!(back.resumed_at, card0_turn_end, "card 0 resumes where its last turn ended");
+                assert_eq!(stats.evictions_pool_pressure, 0, "no start is evicted for a window slot");
+                assert!(win_used * 100 <= win_cap * 75, "window slots {win_used} of {win_cap}");
+                assert!(stats.evictions_superseded > 0);
+                // A card keeps its turn's two starts, the two of the turn before while the next is in flight,
+                // and its first turn's exact starts.
+                assert!(starts <= 5 * LANES, "{starts} starts");
+                assert!(wanted <= win_cap + LANES * 2, "{wanted} window slots wanted of {win_cap}");
+            } else {
+                // The default is 2026-12-02's pattern (214 starts, about 9 a card, wanting 3,424 window slots of
+                // 1,966): the window pool is full, most of the full pool is free, starts are evicted for pool
+                // pressure, and the waiting card has lost its saved work.
+                assert!(starts >= 8 * LANES, "{starts} starts");
+                assert!(wanted > win_cap * 3 / 2, "{wanted} window slots wanted of {win_cap}");
+                assert!(win_used + 16 > win_cap, "window slots {win_used} of {win_cap}");
+                assert!(full_used * 100 < full_cap * 40, "full slots {full_used} of {full_cap}");
+                assert!(stats.evictions_pool_pressure > 0);
+                assert!(back.resumed_at < card0_turn_end, "card 0 resumed at {} of {card0_turn_end}", back.resumed_at);
+            }
+            card_turn_close(&mut cache, &mut pools, back, true);
+            for turn in open.into_iter().flatten() {
+                card_turn_close(&mut cache, &mut pools, turn, true);
+            }
+            cache.shutdown(&mut pools);
+            assert_zero_pool_leaks(&pools);
+        }
+        eprintln!(
+            "kv8 64 GiB, 24 cards (window used, full used, pool-pressure evictions, starts, card 0 resumed at): default {:?}, INK_RELEASE_SUPERSEDED_STARTS=1 {:?}",
+            seen[0], seen[1]
+        );
+    }
+
     #[test]
     fn a_large_retained_host_cap_keeps_starts_past_512_mib() {
         // v2.0.4 clamps the host cap to 512 MiB; an explicit cap keeps more.
@@ -10731,7 +11079,7 @@ mod tests {
             // At t = 5_000 ms (< 31_000 ms), Card B demands free_win + 2 Window slots (reclaiming 2 Window slots).
             // EVERY@2048 (tick 1, Tier-0 unleased) must be evicted BEFORE newer unleased_toks@128 (tick 4)!
             cache.advance_test_clock_ms(3_000);
-            let free_win = ServeBlockCache::free_usable_slots(&pools.window);
+            let free_win = pools.window.count_free_up_to(usize::MAX);
             assert!(free_win + 2 <= WINDOW / BLOCK);
             let mut tbl_b1 = BlockTable::new(32).unwrap();
             let mut st_b1 = LaneBlockState { namespace: 1, owner: owner_b, ..Default::default() };

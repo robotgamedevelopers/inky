@@ -290,6 +290,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/serve/block_cache.rs",
+            "kv8_64_gib_window_slots_are_not_held_by_earlier_turns_while_full_slots_are_free",
+            ".github/workflows/nightly.yml",
+            "serve::block_cache::tests::kv8_64_gib_window_slots_are_not_held_by_earlier_turns_while_full_slots_are_free",
+        ),
+        (
+            "src/serve/block_cache.rs",
             "long_spill_restore_keeps_source_and_accepts_early_fork",
             ".github/workflows/nightly.yml",
             "serve::block_cache::tests::long_spill_restore_keeps_source_and_accepts_early_fork",

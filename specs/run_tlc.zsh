@@ -435,6 +435,16 @@ check KvPoolCapSubRolloverStranded KvPoolCap SubRolloverPaired
 check KvPoolCapHostOverride KvPoolCap
 check KvPoolCapIgnoreHostOverride KvPoolCap HostRetentionInsideBudget
 check KvPoolCapIgnoreHostOverrideCapped KvPoolCap HostRetentionInsideBudget
+# The two K/V slot classes at the code's carve, and what holds the window class (src/serve/block_cache.rs
+# release_superseded_turn_starts, INK_RELEASE_SUPERSEDED_STARTS). KvWindowPins and the KeepSuperseded witness run
+# at the production slot ratio with 16 window slots a start; the rest at a small capacity.
+check KvWindowPins KvWindowPins
+check KvWindowPinsSmall KvWindowPins
+check KvWindowPinsKeepSuperseded KvWindowPins WaitingCardKeepsNewestStart
+check KvWindowPinsSmallKeepSuperseded KvWindowPins WaitingCardKeepsNewestStart
+check KvWindowPinsUnbounded KvWindowPins ChainPinsBounded
+check KvWindowPinsReleaseAll KvWindowPins CompletedTurnKeepsItsStart
+check KvWindowPinsCancelReleases KvWindowPins CancelledTurnKeepsItsStart
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then
