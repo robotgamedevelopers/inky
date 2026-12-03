@@ -554,12 +554,16 @@ impl SamplingSettings {
     }
 }
 
-/// One finished v2 turn as training data: the generated ids and, per id, whether it is in the loss (`false` for the
-/// tokens the server inserted). The prompt is not here: re-render `request` (see docs/RECORD-FORMAT.md).
+/// One finished v2 turn as training data: the generated ids, per id whether it is in the loss (`false` for the
+/// tokens the server inserted), and the adapter that generated them. The prompt is not here: re-render `request`
+/// (see docs/RECORD-FORMAT.md).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrainingSample<'a> {
     pub token_ids: &'a [u32],
     pub loss_mask: Vec<bool>,
+    /// `adapter_id`: `None` for a base-model trajectory, else the LoRA adapter's `<dir>@<fingerprint>`. A training
+    /// pipeline separates the two (an adapter's own samples are on-policy for it, not for the base).
+    pub adapter_id: Option<&'a str>,
 }
 
 impl RecordEntry {
@@ -587,7 +591,7 @@ impl RecordEntry {
             let span = loss_mask.get_mut(r.start..r.start + r.len).ok_or("output.server_inserted outside token_ids")?;
             span.fill(false);
         }
-        Ok(TrainingSample { token_ids: &out.token_ids, loss_mask })
+        Ok(TrainingSample { token_ids: &out.token_ids, loss_mask, adapter_id: self.adapter_id.as_deref() })
     }
     pub fn to_json(&self) -> Value {
         let mut v = json!({
@@ -1696,6 +1700,12 @@ mod tests {
         assert_eq!(sample.loss_mask, [true, false, false, true, true], "the forced close is out of the loss");
         let read = |v: Value| RecordEntry::from_json(&v).unwrap().training_sample().map(|s| s.loss_mask);
         assert_eq!(read(entry.to_json()).unwrap(), sample.loss_mask, "through the JSON row too");
+        // The adapter rides along, so base and adapter trajectories can be kept apart: null is the base model.
+        assert_eq!(sample.adapter_id, None);
+        let mut tuned = entry.clone();
+        tuned.adapter_id = Some("inkling-pi@00000000deadbeef".into());
+        let row = RecordEntry::from_json(&tuned.to_json()).unwrap();
+        assert_eq!(row.training_sample().unwrap().adapter_id, Some("inkling-pi@00000000deadbeef"));
 
         // Regression: a v2 row that lost `output.server_inserted` (here a cap hit) is refused for training,
         // never read as "nothing inserted".

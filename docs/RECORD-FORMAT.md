@@ -34,8 +34,16 @@ directory that spans an upgrade repairs and replays cleanly either way.
 
 ## v2 fields
 
-`adapter_id`: the LoRA adapter the turn ran under. Always written on v2 rows; `null` is the base model
-(the only value today; it is bound to the loaded adapter when runtime LoRA, #272, lands).
+`adapter_id`: the LoRA adapter the turn ran under, read from the lane the scheduler admitted the turn to
+(the lane's adapter id; after a preemption, the lane it ran on last). Always written on v2 rows:
+
+- `null`: the base model (lane adapter id 0), and any row no lane took (a request rejected or cancelled
+  before admission; such rows never train).
+- otherwise `"<dir>@<fingerprint>"`, e.g. `"inkling-pi@0123456789abcdef"`: the basename of the adapter's
+  directory (`INK_LORA`'s directory, or a weights file's parent) and the adapter's 64-bit fingerprint (scale
+  and every weight; the identity the prefix and spill caches key on) as 16 lowercase hex digits. The
+  fingerprint alone identifies the weights; two adapters with one name and different weights differ, and a
+  renamed copy of one adapter differs only before the `@`. See `lora::record_id`.
 
 `sampling` (absent on rejected requests, which never sampled):
 
@@ -70,7 +78,9 @@ not recorded: re-render `request` with the same tokenizer and effort.
   non-null `output.finish_reason`, and `response.think_budget_hit` true exactly when a `think_budget_close`
   span is there. Refuse anything else rather than default it: a row that lost `server_inserted` would
   otherwise train on a forced close as the model's own. `RecordEntry::training_sample` in `src/record.rs` is
-  the reference reader and returns the ids with their loss mask.
+  the reference reader and returns the ids with their loss mask and the row's `adapter_id`.
+- Keep base and adapter trajectories apart by `adapter_id` (`null` = base): an adapter's samples are
+  on-policy for that adapter, not for the base model or another adapter.
 - Train on `token_ids`, with the loss over the assistant tokens only, and mask out every `server_inserted`
   run: the model did not choose those tokens. The tokens after a forced close are the model's own again.
 - A null `finish_reason` is a cancel, a timeout or an error, cut wherever it stopped: never training data.

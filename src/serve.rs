@@ -911,6 +911,9 @@ struct JobOutputState {
     trace: std::sync::OnceLock<Arc<dispatch_trace::DispatchTrace>>,
     /// Live phase/timing/token progress shared with `record_delivery` so `499` cancellations record real work done.
     progress: std::sync::Mutex<LiveJobProgress>,
+    /// The record's `adapter_id`: the LoRA adapter of the lane the scheduler last admitted this request to
+    /// (`lora::Registry::record_id`); `None` for the base model or a request never admitted.
+    adapter_id: std::sync::Mutex<Option<Arc<str>>>,
 }
 
 impl Default for JobOutputState {
@@ -924,11 +927,21 @@ impl Default for JobOutputState {
             collect: AtomicBool::new(false),
             trace: std::sync::OnceLock::new(),
             progress: std::sync::Mutex::new(LiveJobProgress::default()),
+            adapter_id: std::sync::Mutex::new(None),
         }
     }
 }
 
 impl JobOutputState {
+    /// Bind the request to the adapter of the lane it was admitted to (again, after a preemption).
+    fn bind_adapter(&self, adapter_id: Option<Arc<str>>) {
+        *self.adapter_id.lock().unwrap_or_else(|e| e.into_inner()) = adapter_id;
+    }
+
+    fn adapter_id(&self) -> Option<String> {
+        self.adapter_id.lock().unwrap_or_else(|e| e.into_inner()).as_deref().map(str::to_owned)
+    }
+
     /// `collect` reports `response.sched`; `trace` (the dispatch trace) runs the same transitions without
     /// reporting them. Neither changes a scheduling decision.
     fn arm_fairness(&self, origin: Instant, collect: bool, trace: Option<&Arc<dispatch_trace::DispatchTrace>>) {
@@ -3428,6 +3441,7 @@ fn scheduler(
                     let prompt_len = j_len.saturating_sub(j.resumed.sent);
                     timing.prefill.seed_prompt_floor(start.min(prompt_len));
                 }
+                j.out.state.bind_adapter(eng.lora.record_id(lanes[i].lane.adapter.get()));
                 lanes[i].job = Some(Active {
                     pf_end: j_len,
                     n_past: start,
@@ -8188,9 +8202,8 @@ fn finalize_turn_record(
         endpoint: endpoint.to_string(),
         output,
         sampling: turn.sampling.take(),
-        // TODO(#272): bind to the adapter the turn ran under once runtime LoRA (INK_LORA) lands; until then every
-        // turn runs the base model, which `null` names.
-        adapter_id: None,
+        // The adapter of the lane the turn ran on: `null` for the base model (or a turn no lane took).
+        adapter_id: shared_state.as_ref().and_then(|st| st.adapter_id()),
         request: req.clone(),
         response: crate::record::ResponseMetrics {
             prompt_tokens: turn.prompt_tokens,
@@ -26304,6 +26317,54 @@ mod tests {
         // Exactly the forced tokens leave the loss: the model's own thinking before and its tool call after stay.
         let mask = entries[1].training_sample().unwrap().loss_mask;
         assert_eq!(mask.iter().enumerate().filter(|(_, &m)| !m).map(|(i, _)| i).collect::<Vec<_>>(), [5, 6, 7, 8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn records_name_the_adapter_of_the_lane_the_turn_ran_on() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-adapter-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let (mut cx, jrx) = admission_test_ctx(2);
+        cx.recorder = Some(rec.clone());
+        let cx = Arc::new(cx);
+        let sp = cx.sp;
+        let tok_b = cx.tk.encode("b", false)[0];
+        let tuned = crate::lora::record_id("inkling-pi", 0x0123_4567_89ab_cdef);
+        let tuned_lane = tuned.clone();
+        let scheduler = std::thread::spawn(move || {
+            // Turn 1 on a base lane (adapter id 0: no registry entry), turn 2 on a lane carrying an adapter.
+            for bound in [crate::lora::Registry::default().record_id(crate::lora::NO_ADAPTER), Some(tuned_lane.into())] {
+                let job = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
+                job.out.state.bind_adapter(bound);
+                let pf = job.toks.len();
+                for tok in [sp.msg_model, sp.c_text, tok_b, sp.end] {
+                    job.out.send(Ev::Tok(tok)).unwrap();
+                }
+                job.out.send(Ev::Done { prompt: pf, cached: 0, gen: 4, reason: "stop", timing: Default::default() }).unwrap();
+            }
+        });
+        for _ in 0..2 {
+            let mut out = Vec::new();
+            let req = json!({"max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]});
+            chat_with_card(&cx, &req, Some("card-adapter"), &mut out).unwrap();
+        }
+        scheduler.join().unwrap();
+        drop(cx);
+        drop(rec);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        let text = std::fs::read_to_string(&files[0]).unwrap();
+        let entries = crate::record::parse_jsonl(&text).unwrap();
+        assert_eq!(entries.len(), 2);
+        let rows: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(rows[0]["adapter_id"], Value::Null, "the base model is written as null");
+        assert_eq!(rows[1]["adapter_id"], json!("inkling-pi@0123456789abcdef"));
+        assert_eq!(entries[1].adapter_id.as_deref(), Some(tuned.as_str()));
+        // The strict training reader keeps the two trajectories apart.
+        assert_eq!(entries[0].training_sample().unwrap().adapter_id, None);
+        assert_eq!(entries[1].training_sample().unwrap().adapter_id, Some(tuned.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

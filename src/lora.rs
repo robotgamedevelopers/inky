@@ -397,14 +397,30 @@ pub struct LoraGpu {
     pub scale: f32,
     pub slots: Vec<[LoraSlot; 4]>,
     pub fingerprint: u64,
+    /// What a schema v2 record names this adapter by (`adapter_id`, [`record_id`]); set by whoever knows its path.
+    pub record_id: std::sync::Arc<str>,
 }
 
 impl LoraGpu {
     pub fn new(gpu: &crate::metal::Gpu, ad: &LoraAdapter) -> LoraGpu {
         let (img, slots) = ad.pack();
         let bytes: Vec<u8> = img.iter().flat_map(|x| x.to_le_bytes()).collect();
-        LoraGpu { w: gpu.buffer_with(&bytes), scale: ad.scale, slots, fingerprint: ad.fingerprint() }
+        let fingerprint = ad.fingerprint();
+        LoraGpu { w: gpu.buffer_with(&bytes), scale: ad.scale, slots, fingerprint, record_id: record_id("", fingerprint).into() }
     }
+}
+
+/// The adapter directory's basename for an `INK_LORA` value: the directory itself, or a weights file's parent.
+pub fn adapter_dir_name(path: &Path) -> String {
+    let dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new("")) };
+    dir.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+/// A loaded adapter's id in a schema v2 record (`adapter_id`, docs/RECORD-FORMAT.md): its directory's basename, `@`,
+/// and its [`LoraAdapter::fingerprint`] (the identity the caches key on) as 16 lowercase hex digits. The fingerprint
+/// alone identifies the weights; the name is for people. The base model has none (`null`).
+pub fn record_id(dir_name: &str, fingerprint: u64) -> String {
+    format!("{dir_name}@{fingerprint:016x}")
 }
 
 /// Every adapter loaded on one base model, by [`AdapterId`], and the rank-space scratch they share (buffer 16),
@@ -460,6 +476,10 @@ impl Registry {
     pub fn default_fingerprint(&self) -> u64 {
         self.get(self.default_id).map_or(0, |a| a.fingerprint)
     }
+    /// The record's `adapter_id` for a lane on `id`: `None` for the base model, else the adapter's [`record_id`].
+    pub fn record_id(&self, id: AdapterId) -> Option<std::sync::Arc<str>> {
+        self.get(id).map(|a| a.record_id.clone())
+    }
 
     /// The registry `INK_LORA` asks for, on a model whose layer `l` has projections of `(inputs, outputs)`
     /// `dims(l, proj)`: its adapter as id 1 and every lane's default, or an empty registry when it is unset or empty.
@@ -487,7 +507,8 @@ impl Registry {
                 }
             }
         }
-        let g = LoraGpu::new(gpu, &ad);
+        let mut g = LoraGpu::new(gpu, &ad);
+        g.record_id = record_id(&adapter_dir_name(Path::new(&path)), g.fingerprint).into();
         gpu.pso("k_lora_a");
         gpu.pso("k_lora_b");
         eprintln!(
@@ -673,6 +694,20 @@ mod tests {
             LoraAdapter::parse(CFG, &safetensors_f32(&t), 2, 16, 24, 8, "t").unwrap().fingerprint(),
             a.fingerprint()
         );
+    }
+
+    #[test]
+    fn record_id_is_the_dir_name_and_the_cache_fingerprint() {
+        let a = LoraAdapter::parse(CFG, &safetensors_f32(&tiny(peft_name)), 2, 16, 24, 8, "t").unwrap();
+        let id = record_id("inkling-pi", a.fingerprint());
+        assert_eq!(id, format!("inkling-pi@{:016x}", a.fingerprint()));
+        assert_eq!(record_id("x", 0xab), "x@00000000000000ab", "fixed width, lowercase");
+        // a weights file names its directory; a directory names itself
+        assert_eq!(adapter_dir_name(Path::new("/no/such/inkling-pi/adapter_model.safetensors")), "inkling-pi");
+        let dir = std::env::temp_dir().join(format!("inky-lora-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(adapter_dir_name(&dir), dir.file_name().unwrap().to_str().unwrap());
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
