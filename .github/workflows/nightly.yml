@@ -118,6 +118,7 @@ jobs:
             serve::block_cache::tests::spill_retained_start_owns_reused_disk_blocks_across_trim_and_same_tip_overwrite \
             serve::block_cache::tests::spill_read_failure_releases_provisional_blocks_and_preserves_resident_match \
             serve::tests::overlap_host_work_drains_rx_preserves_cancel_in_step_pins_and_maintains_spill \
+            serve::tests::pool_exhausted_replies_resume_as_one_stream_at_the_production_reserve \
             serve::tests::dispatch_trace_fixture_print \
             serve::dispatch_trace::tests::bench_step_line_cost \
             serve::block_cache::tests::kv8_64_gib_window_slots_are_not_held_by_earlier_turns_while_full_slots_are_free \

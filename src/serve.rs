@@ -20093,6 +20093,115 @@ mod tests {
         assert_eq!(v["step_unserved"]["prefill"], 0, "{v}");
     }
 
+    /// Serve loop over the stub engine: two replies each outgrow the `reserve` decode tokens admission reserved for
+    /// them until neither lane can take its next `Full` block and no other lane can free one. Neither request
+    /// may fail: each client must receive its whole reply once, in order, as one stream, with the usage of the
+    /// request it sent. The stub's token at a position is a function of the position alone, so a repeated,
+    /// skipped or restarted token shows. Returns the scheduler's counters.
+    fn two_replies_outgrow_their_admission_reserve(reserve: usize) -> Arc<LiveCounters> {
+        use crate::blocks::BLOCK;
+        const PROMPT: usize = 3;
+        fn reply_at(pos: usize) -> u32 {
+            20 + (pos % 50) as u32
+        }
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        // Admission reserves PROMPT + reserve tokens a lane; each reply writes PROMPT + max_gen - 1 rows, two
+        // blocks more. A pool of exactly the two reservations admits both, and both then need one more block.
+        let max_gen = reserve + 2 * BLOCK;
+        let reserved_blocks = (PROMPT + reserve).div_ceil(BLOCK);
+        assert_eq!((PROMPT + max_gen - 1).div_ceil(BLOCK), reserved_blocks + 2);
+        let full_slots = 2 * reserved_blocks;
+        // Past the sliding window each lane keeps 17 window blocks; a short reply needs only its own blocks.
+        let window_slots = if PROMPT + max_gen > crate::blocks::WINDOW { 48 } else { 16 };
+        let eng =
+            Engine::stub_for_scheduler_verify_test(PROMPT + max_gen + 2, n_vocab, full_slots, window_slots, reply_at);
+        let (jtx, jrx) = channel::<Job>();
+        let admission = AdmissionGate::new(2, 2, Duration::from_secs(5));
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        let mut clients = Vec::new();
+        for (seq, first) in [(1u64, 30u32), (2, 60)] {
+            let (out, events) = job_events();
+            metrics.lock().unwrap().queued += 1;
+            // Distinct prompts: the two lanes share no block.
+            let prompt: Vec<u32> = (0..PROMPT as u32).map(|i| first + i).collect();
+            jtx.send(Job::new(seq, Instant::now(), prompt, max_gen, 1e-3, 65, 1.0, seq, 0, 0.0, 0, out, admission.try_acquire().unwrap()))
+                .unwrap();
+            // One reader per request, so neither lane waits on the other's client.
+            clients.push(std::thread::spawn(move || {
+                let mut toks = Vec::new();
+                loop {
+                    match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+                        Ev::Tok(t) => toks.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { prompt, cached, gen, reason, .. } => return Ok((toks, prompt, cached, gen, reason)),
+                        Ev::Err(e) | Ev::Failed(e) => return Err((toks.len(), e)),
+                    }
+                }
+            }));
+        }
+        let closer = std::thread::spawn(move || {
+            let results: Vec<_> = clients.into_iter().map(|c| c.join().unwrap()).collect();
+            drop(jtx);
+            results
+        });
+        let live = Arc::new(LiveCounters::default());
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            2,
+            jrx,
+            Arc::new(AtomicUsize::new(0)),
+            &metrics,
+            ServeBlockCache::new(),
+            None,
+            None,
+            Arc::new(SchedulerHealth::new(Instant::now())),
+            live.clone(),
+            None,
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        let want: Vec<u32> = (0..max_gen).map(|i| reply_at(PROMPT - 1 + i)).collect();
+        for (i, result) in closer.join().unwrap().into_iter().enumerate() {
+            let (toks, prompt, cached, gen, reason) = match result {
+                Ok(done) => done,
+                Err((sent, e)) => panic!("request {} failed after {sent} reply tokens: {e}", i + 1),
+            };
+            assert_eq!(toks.len(), max_gen, "request {}: every reply token exactly once", i + 1);
+            if let Some(at) = toks.iter().zip(&want).position(|(got, want)| got != want) {
+                panic!("request {}: reply token {at} is {}, want {} (a repeated, skipped or restarted token)", i + 1, toks[at], want[at]);
+            }
+            assert_eq!((prompt, cached, gen, reason), (PROMPT, 0, max_gen, "length"), "request {}: usage is the request's own", i + 1);
+        }
+        assert_eq!(metrics.lock().unwrap().queued, 0);
+        let pools = eng.block_pool().borrow();
+        for s in 1..=full_slots as u32 {
+            assert_eq!(pools.full.record(crate::blocks::Slot::new(s).unwrap()).unwrap().refs(), 0, "full slot {s} leaked");
+        }
+        live
+    }
+
+    /// The pool livelock escape must not fail a request. Run with the admission reserve lowered to one block
+    /// (`TEST_ADMIT_DECODE_RESERVE`), so both replies outgrow it after 126 tokens.
+    #[test]
+    fn pool_exhausted_replies_resume_as_one_stream_and_neither_fails() {
+        block_cache::TEST_ADMIT_DECODE_RESERVE.with(|r| r.set(Some(crate::blocks::BLOCK)));
+        let _live = two_replies_outgrow_their_admission_reserve(crate::blocks::BLOCK);
+        block_cache::TEST_ADMIT_DECODE_RESERVE.with(|r| r.set(None));
+    }
+
+    /// The same at the production reserve, with no test seam: both replies run 4,158 tokens (finding 2 of the
+    /// 2026-12-02 review, where one of them then failed with "KV block pool exhausted (Full)").
+    #[test]
+    #[ignore = "slow: runs in nightly unit-extras"]
+    fn pool_exhausted_replies_resume_as_one_stream_at_the_production_reserve() {
+        let _live = two_replies_outgrow_their_admission_reserve(block_cache::MAX_ADMIT_DECODE_RESERVE);
+    }
+
     #[test]
     fn gpu_step_timeout_defaults_to_30s_preserves_30s_stall_visibility_at_300s_and_handles_all_pin_hold_paths() {
         // (1) Default resolution = 30s; explicit 300s override extends hard GPU step ceiling while keeping
