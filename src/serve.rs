@@ -94,6 +94,9 @@ pub struct ServeOpts {
     /// shared GPU K/V `BlockPools` byte cap (`INK_KV_POOL_BYTES`, internal experiment switch);
     /// `None` keeps automatic working-set pool sizing.
     pub kv_pool_bytes: Option<u64>,
+    /// K/V pool window share in percent (`INK_KV_WINDOW_PCT`, internal experiment switch, 1..=99);
+    /// `None` keeps the machine tuning's `kv_window_pct`.
+    pub kv_window_pct: Option<u64>,
     /// soft lease protecting each card's latest turn starts from LRU eviction (`INK_CARD_LEASE_SECS`, internal
     /// experiment switch; `Duration::ZERO` = off)
     pub card_lease: Duration,
@@ -5805,6 +5808,12 @@ struct ServePoolBudget {
     kv_pool_budget_bytes: u64,
 }
 
+/// The K/V pool window share `serve` plans with: `INK_KV_WINDOW_PCT` when set, else the machine tuning's
+/// `kv_window_pct` (itself 15 when the tuning file has none, and for an untuned machine).
+pub(crate) fn effective_kv_window_pct(env_override: Option<u64>, tuning_pct: u64) -> u64 {
+    env_override.unwrap_or(tuning_pct)
+}
+
 impl ServePoolBudget {
     #[allow(clippy::too_many_arguments)]
     fn compute(
@@ -6165,6 +6174,12 @@ struct Ctx {
     loopcd_omega: f32,
     kv8: bool,
     kv4: bool,
+    /// effective K/V pool window share in percent (`INK_KV_WINDOW_PCT`, else the tuning), shown on `/health`
+    kv_window_pct: u64,
+    /// window and full slots the K/V pool actually allocated at startup: `kv_window_pct` is only the planner's
+    /// target, before floors and slab limits
+    kv_pool_window_slots: usize,
+    kv_pool_full_slots: usize,
     seq: std::sync::atomic::AtomicU64,
     nonce: String,
     cache_ns_salt: Option<String>,
@@ -6397,6 +6412,9 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         ("kv8".into(), json!(cx.kv8)),
         ("kv4".into(), json!(cx.kv4)),
         ("kv_mode".into(), json!(kv_mode)),
+        ("kv_window_pct".into(), json!(cx.kv_window_pct)),
+        ("kv_pool_window_slots".into(), json!(cx.kv_pool_window_slots)),
+        ("kv_pool_full_slots".into(), json!(cx.kv_pool_full_slots)),
         ("kv_row_bytes".into(), json!(kv_row_bytes)),
         ("kv_bytes_per_elem".into(), json!(kv_bytes_per_elem)),
     ]);
@@ -9375,13 +9393,14 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     crate::engine::SPARSE_TOPK.store(o.sparse_topk.unwrap_or(0), Ordering::Relaxed);
     crate::engine::SPARSE_ANCHORS.store(o.sparse_anchors, Ordering::Relaxed);
     crate::engine::SPARSE_MIN_CTX.store(o.sparse_min_ctx, Ordering::Relaxed);
-    let eng = match prepared.into_engine_mode(kv_mode, chunk) {
+    let mut eng = match prepared.into_engine_mode(kv_mode, chunk) {
         Ok(eng) => eng,
         Err(err) => {
             eprintln!("[inky] could not load {}: {err}", o.model);
             std::process::exit(1);
         }
     };
+    eng.kv_window_pct = effective_kv_window_pct(o.kv_window_pct, eng.kv_window_pct);
     let prefill_arith = eng.prefill_arith_mode();
     let mut model_fingerprint = eng.persisted_model_fingerprint();
     if o.sparse_topk.is_some() && o.sparse_min_ctx > 0 {
@@ -9625,6 +9644,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         loopcd_omega: o.loopcd_omega,
         kv8: eng.kv8,
         kv4: eng.kv4,
+        kv_window_pct: eng.kv_window_pct,
+        kv_pool_window_slots: pool_win_slots,
+        kv_pool_full_slots: pool_full_slots,
         seq: Default::default(),
         nonce,
         cache_ns_salt,
@@ -9700,7 +9722,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             .saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Full)));
         let mode_label = if eng.kv4 { ", --kv4" } else if eng.kv8 { ", --kv8" } else { "" };
         let pool_source = if o.kv_pool_bytes.is_some() { ", INK_KV_POOL_BYTES" } else { "" };
-        eprintln!("[serve] Layer 3 paged KV pool (kvb={kvb}{mode_label}{pool_source}): {pool_win_slots} window slots ({win_gib:.2} GiB) + {pool_full_slots} full slots ({full_gib:.2} GiB)");
+        let window_source = if o.kv_window_pct.is_some() { "INK_KV_WINDOW_PCT" } else { "tuning" };
+        eprintln!("[serve] Layer 3 paged KV pool (kvb={kvb}{mode_label}{pool_source}): {pool_win_slots} window slots ({win_gib:.2} GiB) + {pool_full_slots} full slots ({full_gib:.2} GiB), kv_window_pct {}% ({window_source})", eng.kv_window_pct);
         if let Some(stt) = &stitch_telemetry {
             let pool_bytes = (pool_win_slots as u64)
                 .saturating_mul(mode.stride_bytes(crate::blocks::BlockKind::Window))
@@ -10143,6 +10166,9 @@ mod tests {
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
+            kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -11716,6 +11742,9 @@ mod tests {
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
+            kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -11784,6 +11813,9 @@ mod tests {
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
+            kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -11885,6 +11917,9 @@ mod tests {
                 loopcd_omega: 0.0,
                 kv8: false,
                 kv4: false,
+                kv_window_pct: 15,
+                kv_pool_window_slots: 0,
+                kv_pool_full_slots: 0,
                 seq: Default::default(),
                 nonce: "test".into(),
             cache_ns_salt: None,
@@ -12001,6 +12036,9 @@ mod tests {
                 loopcd_omega: 0.0,
                 kv8: false,
                 kv4: false,
+                kv_window_pct: 15,
+                kv_pool_window_slots: 0,
+                kv_pool_full_slots: 0,
                 seq: Default::default(),
                 nonce: "test".into(),
             cache_ns_salt: None,
@@ -12119,6 +12157,9 @@ mod tests {
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
+            kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -12189,6 +12230,9 @@ mod tests {
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
+            kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -12451,6 +12495,9 @@ mod tests {
                     loopcd_omega: 0.0,
                     kv8: false,
                     kv4: false,
+                    kv_window_pct: 15,
+                    kv_pool_window_slots: 0,
+                    kv_pool_full_slots: 0,
                     seq: Default::default(),
                     nonce: "test".into(),
             cache_ns_salt: None,
@@ -13709,6 +13756,9 @@ mod tests {
                 "kv8": false,
                 "kv4": false,
                 "kv_mode": "fp16",
+                "kv_window_pct": 15,
+                "kv_pool_window_slots": 0,
+                "kv_pool_full_slots": 0,
                 "kv_row_bytes": 256,
                 "kv_bytes_per_elem": 2,
                 "prefill_share": {
@@ -13735,6 +13785,12 @@ mod tests {
         assert_eq!(kv8_snap["kv_bytes_per_elem"], 1);
         assert!(kv8_snap["kv_bytes_per_elem"].is_u64());
         cx.kv8 = false;
+        (cx.kv_window_pct, cx.kv_pool_window_slots, cx.kv_pool_full_slots) = (30, 3_932, 45_126);
+        let pct_snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(pct_snap["kv_window_pct"], 30, "INK_KV_WINDOW_PCT's effective value reaches /health");
+        assert_eq!(pct_snap["kv_pool_window_slots"], 3_932, "the allocated split sits beside the target");
+        assert_eq!(pct_snap["kv_pool_full_slots"], 45_126);
+        (cx.kv_window_pct, cx.kv_pool_window_slots, cx.kv_pool_full_slots) = (15, 0, 0);
         cx.kv4 = true;
         let kv4_snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
         assert_eq!(kv4_snap["kv8"], false);
@@ -14169,6 +14225,9 @@ mod tests {
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
+            kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -14493,6 +14552,9 @@ mod tests {
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
+            kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -14599,6 +14661,9 @@ mod tests {
             loopcd_omega: 0.0,
             kv8: false,
             kv4: false,
+            kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "nonce123".into(),
             cache_ns_salt: None,
@@ -18449,6 +18514,7 @@ mod tests {
             max_spill_bytes: crate::spill::DEFAULT_MAX_SPILL_BYTES,
             max_retained_host_bytes: None,
             kv_pool_bytes: None,
+            kv_window_pct: None,
             card_lease: Duration::ZERO,
             isolate_cache: false,
             hide_cached_tokens: false,
