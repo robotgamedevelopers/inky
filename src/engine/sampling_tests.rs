@@ -258,6 +258,38 @@ fn metal_argmax_empty_row_does_not_emit_token_zero() {
     }
 }
 
+/// Unchecked greedy argmax (`checked == 0`) must also fail closed (`u32::MAX`) when any single logit is
+/// `NaN` or `+Inf` alongside finite competitors—including when that fault lands on `never_tok` or comes
+/// from `k_loopcd_blend`'s `0x7fc00000` poison value—while still ignoring `-Inf` masks.
+#[test]
+fn metal_argmax_partial_nan_or_masked_nonfinite_fails_closed() {
+    if !metal_device_runs_compute() {
+        return;
+    }
+    let gpu = Gpu::new(&sampling_region_src(), &["k_argmax1", "k_argmax2"]);
+    let absent = u32::MAX;
+    for never in [0u32, 5, 1999, u32::MAX] {
+        for bad_idx in [0usize, 5, 1024, 2048] {
+            for bad in [f32::NAN, f32::from_bits(0x7fc0_0000), f32::INFINITY] {
+                let mut row = [-20.0f32; WIDTH];
+                row[1] = 9.0;
+                row[1025] = 8.0;
+                row[bad_idx] = bad;
+                assert_eq!(
+                    argmax_row(&gpu, &row, never),
+                    absent,
+                    "partial non-finite {bad:?} at {bad_idx} (never={never}) must fail closed"
+                );
+            }
+        }
+    }
+    let mut masked_row = [-20.0f32; WIDTH];
+    masked_row[0] = f32::NEG_INFINITY;
+    masked_row[5] = 25.0;
+    masked_row[9] = 12.0;
+    assert_eq!(argmax_row(&gpu, &masked_row, 5), 9, "-inf mask and never_tok leave finite runner-up");
+}
+
 /// One `k_dspark_reject` dispatch over one span (`k` drafts, rows of `n` logits), returning `(n_accepted, emitted)`.
 #[allow(clippy::too_many_arguments)]
 fn dspark_reject(
