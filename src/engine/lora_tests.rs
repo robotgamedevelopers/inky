@@ -316,3 +316,88 @@ fn registry_ids_start_at_one_and_zero_is_the_base_model() {
     reg.default_id = id_a;
     assert_eq!(reg.default_fingerprint(), a.fingerprint());
 }
+
+/// Prefill `n` tokens then decode one more through the serving path; the two steps' logits.
+fn prefill_then_decode(eng: &Engine, toks: &[u32]) -> (Vec<f32>, Vec<f32>) {
+    use crate::poolgate::{Layer3Pool, StepPath};
+    let pool = Layer3Pool::new(eng, 1);
+    let n = toks.len() - 1;
+    let lane = pool.new_lane(toks, 256);
+    pool.prefill(&[(lane, 0, n)]);
+    let pf = pool.logits(0);
+    pool.decode(&[(lane, n)]);
+    let dec = pool.logits(0);
+    pool.end_lane(lane);
+    (pf, dec)
+}
+
+fn same_bits(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+}
+
+fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()))
+}
+
+/// On the real model, through the serving path (paged prefill, then a decode step):
+/// - no adapter, an adapter whose update is exactly zero, and an adapter loaded but not selected (lane id 0) give
+///   the same bits: the runtime LoRA is off bit for bit, and the extra dispatches add exactly zero;
+/// - a nonzero adapter moves the logits, and moves prefill and decode the same way: prefilling the decoded token
+///   instead gives logits within the engine's own prefill/decode spread, far below the adapter's effect (a path
+///   that skipped the update would differ by the whole effect). `INKY_TEST_LORA=<adapter dir>` uses that adapter
+///   (the harness-hub one) for the last part; otherwise a random one of the trained adapter's magnitudes.
+#[test]
+#[ignore = "requires local Inkling-2-Mini GGUF on M5"]
+fn lora_off_is_bit_identical_and_on_moves_prefill_and_decode_alike() {
+    use crate::lora::{LoraGpu, Registry};
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    let mut eng = Engine::load(&model, 256);
+    let toks: Vec<u32> = (0..41).map(|i| (i * 7919 + 13) % 50_000).collect();
+    let (off_pf, off_dec) = prefill_then_decode(&eng, &toks);
+    // the decode step's input, prefilled instead: the engine's own prefill/decode spread
+    let (off_pf41, _) = prefill_then_decode(&eng, &[&toks[..], &[toks[0]]].concat());
+    let spread = max_diff(&off_pf41, &off_dec);
+
+    let layers = |seed: u64, zero_b: bool| {
+        let one = adapter(seed);
+        let mut ad = LoraAdapter { layers: Vec::new(), ..one.clone() };
+        for l in 0..N_PHYS {
+            let mut m = adapter(seed + l as u64).layers.remove(0);
+            if zero_b {
+                m.iter_mut().for_each(|m| m.b.iter_mut().for_each(|b| *b = 0.0));
+            }
+            ad.layers.push(m);
+        }
+        ad
+    };
+    let install = |eng: &mut Engine, ad: &LoraAdapter, default: bool| {
+        let mut reg = Registry::default();
+        let id = reg.add(&eng.gpu, LoraGpu::new(&eng.gpu, ad), eng.ba.get().cap.max(256));
+        reg.default_id = if default { id } else { crate::lora::NO_ADAPTER };
+        eng.lora = reg;
+    };
+
+    install(&mut eng, &layers(11, true), true);
+    let (z_pf, z_dec) = prefill_then_decode(&eng, &toks);
+    assert!(same_bits(&z_pf, &off_pf) && same_bits(&z_dec, &off_dec), "a zero update must leave every bit");
+
+    let real = match std::env::var_os("INKY_TEST_LORA") {
+        Some(dir) => LoraAdapter::load(std::path::Path::new(&dir), N_PHYS, E, QD, KVD).expect("INKY_TEST_LORA"),
+        None => layers(29, false),
+    };
+    install(&mut eng, &real, false);
+    let (n_pf, n_dec) = prefill_then_decode(&eng, &toks);
+    assert!(same_bits(&n_pf, &off_pf) && same_bits(&n_dec, &off_dec), "lanes on adapter 0 must run the base model");
+
+    install(&mut eng, &real, true);
+    let (on_pf, on_dec) = prefill_then_decode(&eng, &toks);
+    let (on_pf41, _) = prefill_then_decode(&eng, &[&toks[..], &[toks[0]]].concat());
+    let effect = max_diff(&on_dec, &off_dec).max(max_diff(&on_pf, &off_pf));
+    let on_spread = max_diff(&on_pf41, &on_dec);
+    eprintln!("LoRA effect on logits {effect:.4}; prefill/decode spread off {spread:.4}, on {on_spread:.4}");
+    assert!(effect > 0.05, "the adapter must move the logits (moved {effect})");
+    assert!(
+        on_spread <= (4.0 * spread).max(0.1 * effect),
+        "prefill and decode disagree with the adapter on: {on_spread} (off {spread}, effect {effect})"
+    );
+}

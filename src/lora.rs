@@ -13,9 +13,10 @@
 //! the engine's own, bit for bit.
 //!
 //! `INK_LORA` names either the adapter directory (`adapter_config.json` + `adapter_model.safetensors`) or the
-//! `.safetensors` file itself (its `adapter_config.json` beside it). Both tensor namings the adapter ships are taken:
-//! PEFT's transformers names (`...language_model.layers.N.self_attn.q_proj.linear.lora_A.weight`) and the official
-//! checkpoint's names under `vllm/` (`...llm.layers.N.attn.wq_du.lora_A.weight`). Every tensor of the file must map,
+//! `.safetensors` file itself (its `adapter_config.json` beside it). The primary layout is the checkpoint's native
+//! names, F32 (`...llm.layers.N.attn.{wq_du,wk_dv,wv_dv,wo_ud}.lora_{A,B}.weight`, the harness-hub adapter's `vllm/`
+//! folder, which a directory's `vllm/` copy is taken from first, and how our own adapters are exported); PEFT's
+//! transformers names (`...language_model.layers.N.self_attn.q_proj.linear.lora_A.weight`) load too. Every tensor of the file must map,
 //! every (layer, projection) must be present once, and every shape must match the loaded GGUF.
 //!
 //! GGUF mapping (the GGUF stores each matrix as rows = outputs, row length = inputs, the same orientation as the
@@ -147,8 +148,13 @@ fn bad(msg: impl std::fmt::Display) -> io::Error {
 }
 
 /// The adapter's config and weights files for an `INK_LORA` value.
+/// A directory's native-name copy (`vllm/`, the checkpoint's own module names: the primary layout, and the one our
+/// adapters are exported in) wins over its PEFT-name root; the two hold the same numbers.
 pub fn adapter_files(path: &Path) -> (PathBuf, PathBuf) {
-    if path.is_dir() {
+    let native = path.join("vllm");
+    if native.join("adapter_model.safetensors").is_file() && native.join("adapter_config.json").is_file() {
+        (native.join("adapter_config.json"), native.join("adapter_model.safetensors"))
+    } else if path.is_dir() {
         (path.join("adapter_config.json"), path.join("adapter_model.safetensors"))
     } else {
         let dir = path.parent().unwrap_or(Path::new("."));
@@ -703,6 +709,25 @@ mod tests {
         let mut nan = ok;
         nan[3].2[1] = f32::NAN;
         assert!(parse(&nan).unwrap_err().to_string().contains("non-finite"));
+    }
+
+    #[test]
+    fn a_directory_prefers_its_native_name_copy() {
+        let d = std::env::temp_dir().join(format!("inky-lora-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("vllm")).unwrap();
+        for f in ["adapter_config.json", "adapter_model.safetensors"] {
+            std::fs::write(d.join(f), b"").unwrap();
+        }
+        assert_eq!(adapter_files(&d).1, d.join("adapter_model.safetensors"), "no native copy: the root");
+        for f in ["adapter_config.json", "adapter_model.safetensors"] {
+            std::fs::write(d.join("vllm").join(f), b"").unwrap();
+        }
+        assert_eq!(adapter_files(&d), (d.join("vllm/adapter_config.json"), d.join("vllm/adapter_model.safetensors")));
+        // a file names itself, its config beside it
+        let f = d.join("adapter_model.safetensors");
+        assert_eq!(adapter_files(&f), (d.join("adapter_config.json"), f.clone()));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
