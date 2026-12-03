@@ -6077,14 +6077,12 @@ fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
     assert!(ARITH_ENV.contains(&"INK_NO_KV4_DC"));
 
     // prefill and decode attention share a kernel family only when one of the two switches is set
-    for kv8 in [false, true] {
-        assert!(split_attn(true, false, kv8, |_| false));
-        assert!(!split_attn(true, false, kv8, |name| name == "INK_NO_TC_ATTN"));
-        assert!(!split_attn(true, true, kv8, |_| false));
-        assert!(!split_attn(false, false, kv8, |_| false));
-    }
-    assert!(!split_attn(true, false, false, |name| name == "INK_TC_ATTN_DEC"));
-    assert!(split_attn(true, false, true, |name| name == "INK_TC_ATTN_DEC"));
+    // (the same for every cache format: FP16, KV4, and KV8 all have tensor-core decode kernels)
+    assert!(split_attn(true, false, |_| false));
+    assert!(!split_attn(true, false, |name| name == "INK_NO_TC_ATTN"));
+    assert!(!split_attn(true, true, |_| false));
+    assert!(!split_attn(false, false, |_| false));
+    assert!(!split_attn(true, false, |name| name == "INK_TC_ATTN_DEC"));
     assert!(prefill_tc_attn(true, false, false));
     assert!(
         !prefill_tc_attn(true, false, true)
@@ -6436,7 +6434,7 @@ fn activation_arena_fits_u32_offsets_at_the_pooled_context_limit() {
 
 /// Verifies 0-ULP bit-identity on M5 across the production tensor-core kernels
 /// (`k_attn_tc_fixed_blk`, `k_attn_tc_fixed_b`, and `k_attn_tc_grp_dec` with grouped + solo splits)
-/// on both Full (`pos0=250, nrows=17`) and SWA (`pos0=2040, nrows=17, window=1024`) in FP16 and KV4.
+/// on both Full (`pos0=250, nrows=17`) and SWA (`pos0=2040, nrows=17, window=1024`) in FP16, KV4, and KV8.
 /// Run on M5 Max with:
 ///   cargo test --release --locked --bin inky tc_attn_cross_kernel_0ulp_m5 -- --ignored --nocapture
 #[test]
@@ -6444,9 +6442,14 @@ fn activation_arena_fits_u32_offsets_at_the_pooled_context_limit() {
 fn tc_attn_cross_kernel_0ulp_m5() {
     let base_src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
     let kv4_src = format!("#define KV4 1\n#define KV4_DC_OFF 256u\n{base_src}");
+    let kv8_src = format!("#define KV8 1\n{base_src}");
     let f32_to_f16 = |x: f32| -> u16 { crate::blocks::f32_to_f16_bits(x) };
 
-    for (mode_name, is_kv4, src) in [("fp16", false, base_src.as_str()), ("kv4", true, kv4_src.as_str())] {
+    for (mode_name, is_kv4, is_kv8, src) in [
+        ("fp16", false, false, base_src.as_str()),
+        ("kv4", true, false, kv4_src.as_str()),
+        ("kv8", false, true, kv8_src.as_str()),
+    ] {
         let gpu = Gpu::new(src, &["k_attn_tc_fixed_blk", "k_attn_tc_fixed_b", "k_attn_tc_dec_solo", "k_attn_tc_grp_dec"]);
         for (case_name, swa, pos0, kps) in [("full", false, 250usize, 256usize), ("swa", true, 2040usize, 64usize)] {
             let nrows = 17usize;
@@ -6455,7 +6458,13 @@ fn tc_attn_cross_kernel_0ulp_m5() {
             let cap = n_blks * 64;
             let nsplit = fixed_attn_nsplit(swa, total_keys);
             let nsplit_grid = if swa && total_keys > EXT { nsplit + 1 } else { nsplit };
-            let row_bytes = if is_kv4 { 66usize } else { HD * 2 };
+            let row_bytes = if is_kv4 {
+                66usize
+            } else if is_kv8 {
+                HD
+            } else {
+                HD * 2
+            };
             let pass_blk_bytes = 2 * NKV * 64 * row_bytes;
 
             let kv_blk_buf = gpu.buffer(n_blks * pass_blk_bytes);
@@ -6473,7 +6482,10 @@ fn tc_attn_cross_kernel_0ulp_m5() {
             let total_act_words = q_words + r_words + sink_words + 3 * part_words + desc_words + grp_words + 64;
             let act_buf = gpu.buffer(total_act_words * 4);
 
-            let mut rng = 0x1234_5678_9ABC_DEF0u64 ^ (if is_kv4 { 0x55 } else { 0 }) ^ (if swa { 0xAA00 } else { 0 });
+            let mut rng = 0x1234_5678_9ABC_DEF0u64
+                ^ (if is_kv4 { 0x55 } else { 0 })
+                ^ (if is_kv8 { 0x33_0000 } else { 0 })
+                ^ (if swa { 0xAA00 } else { 0 });
             let mut next_f32 = || -> f32 {
                 rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
                 let mut z = rng;
@@ -6507,6 +6519,13 @@ fn tc_attn_cross_kernel_0ulp_m5() {
                                 }
                                 let sc = f32_to_f16((next_f32().abs() + 0.05) * 0.8);
                                 row_raw[64..66].copy_from_slice(&sc.to_le_bytes());
+                            } else if is_kv8 {
+                                let mag = 0.1 + 2.0 * next_f32().abs();
+                                let x: Vec<f32> = (0..HD).map(|_| next_f32() * mag).collect();
+                                let q = super::kv8_tc_tests::kv8_quant_row(&x);
+                                for (b, &v) in row_raw.iter_mut().zip(q.iter()) {
+                                    *b = v as u8;
+                                }
                             } else {
                                 for c in 0..HD {
                                     let h = f32_to_f16(next_f32() * 0.9);
@@ -7450,12 +7469,25 @@ fn kv8_tc_prefill_shader_staging_and_arith_knobs_invariants() {
             "{kname} must dispatch direct-int8 tc_kv8_scores and universal tc_interior_bounds"
         );
     }
+    // every tensor-core decode kernel has a real KV8 path (no `#ifdef KV8` no-op stub), so `INK_TC_ATTN_DEC` holds under `--kv8`
     for dec_k in ["k_attn_tc_dec", "k_attn_tc_dec_solo", "k_attn_tc_grp_dec", "k_attn_tc_sparse_dec"] {
+        let ksrc = slice_kernel(dec_k);
+        assert!(!ksrc.contains("(void) PB; (void) A;"), "decode kernel {dec_k} must not compile to an empty KV8 stub");
+        assert!(ksrc.contains("defined(KV8)") || ksrc.contains("#ifdef KV8"), "decode kernel {dec_k} must carry a KV8 path");
+    }
+    for staged in ["k_attn_tc_dec", "k_attn_tc_sparse_dec"] {
+        assert!(slice_kernel(staged).contains("tc_kv8_deq4("), "{staged} must stage KV8 rows through tc_kv8_deq4");
+    }
+    for direct in ["k_attn_tc_dec_solo", "k_attn_tc_grp_dec"] {
         assert!(
-            slice_kernel(dec_k).contains("#ifdef KV8"),
-            "decode kernel {dec_k} must retain its #ifdef KV8 guard"
+            slice_kernel(direct).contains("tensor((device kv_t *) KV0"),
+            "{direct} must feed int8 K/V straight into matmul2d"
         );
     }
+    // the decode gate has no cache-format input: INK_TC_ATTN_DEC reaches the tensor-core decode kernels under --kv8 too
+    assert!(fast_paths::tc_decode_attn_gate(true, false, false, true).is_on());
+    assert!(!fast_paths::tc_decode_attn_gate(true, false, false, false).is_on(), "tensor-core decode stays opt-in");
+    assert!(!fast_paths::tc_decode_attn_gate(false, false, false, true).is_on());
 }
 
 #[test]
