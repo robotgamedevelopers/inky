@@ -29,6 +29,8 @@ pub mod tokenizer {
     pub const ID_TEXT_BODY: u32 = 14;
     pub const ID_HEADER_TOK: u32 = 15;
     pub const ID_JSON_BODY: u32 = 16;
+    pub const ID_NAME_HEAD: u32 = 17;
+    pub const ID_NAME_TAIL: u32 = 18;
 
     pub struct Tokenizer {
         entries: Vec<(Vec<u8>, bool)>,
@@ -44,6 +46,8 @@ pub mod tokenizer {
             entries.push((b"a".to_vec(), false));                        // 14: TextBody
             entries.push((b"fn".to_vec(), false));                       // 15: HeaderTok
             entries.push((br#"{"name":"fn","args":{}}"#.to_vec(), false)); // 16: JsonBody
+            entries.push((b"f".to_vec(), false));                        // 17: NameHead
+            entries.push((b"n".to_vec(), false));                        // 18: NameTail
             let eos = 11;
             Self { entries, eos }
         }
@@ -125,12 +129,33 @@ enum Tok {
     CText,
     TextBody,
     HeaderTok,
+    NameHead,
+    NameTail,
     CTool,
     JsonBody,
     End,
     EndSampling,
     RoleStop,
 }
+
+/// The one tool the walks' requests offer (`build_tool_catalog`), and the specs's `Tokens` in full.
+const OFFERED_NAME: &[u8] = b"fn";
+const ALL_TOKS: [Tok; 14] = [
+    Tok::MsgModel,
+    Tok::CThink,
+    Tok::ThinkBody,
+    Tok::BridgeTok,
+    Tok::CText,
+    Tok::TextBody,
+    Tok::HeaderTok,
+    Tok::NameHead,
+    Tok::NameTail,
+    Tok::CTool,
+    Tok::JsonBody,
+    Tok::End,
+    Tok::EndSampling,
+    Tok::RoleStop,
+];
 
 impl Tok {
     fn to_id(self, sp: &Specials) -> u32 {
@@ -142,6 +167,8 @@ impl Tok {
             Tok::CText => sp.c_text,
             Tok::TextBody => tokenizer::ID_TEXT_BODY,
             Tok::HeaderTok => tokenizer::ID_HEADER_TOK,
+            Tok::NameHead => tokenizer::ID_NAME_HEAD,
+            Tok::NameTail => tokenizer::ID_NAME_TAIL,
             Tok::CTool => sp.c_tool,
             Tok::JsonBody => tokenizer::ID_JSON_BODY,
             Tok::End => sp.end,
@@ -165,6 +192,10 @@ impl Tok {
             Tok::TextBody
         } else if id == tokenizer::ID_HEADER_TOK {
             Tok::HeaderTok
+        } else if id == tokenizer::ID_NAME_HEAD {
+            Tok::NameHead
+        } else if id == tokenizer::ID_NAME_TAIL {
+            Tok::NameTail
         } else if id == sp.c_tool {
             Tok::CTool
         } else if id == tokenizer::ID_JSON_BODY {
@@ -189,6 +220,8 @@ impl Tok {
             Tok::CText => "CText",
             Tok::TextBody => "TextBody",
             Tok::HeaderTok => "HeaderTok",
+            Tok::NameHead => "NameHead",
+            Tok::NameTail => "NameTail",
             Tok::CTool => "CTool",
             Tok::JsonBody => "JsonBody",
             Tok::End => "End",
@@ -233,11 +266,19 @@ fn build_tool_catalog() -> Arc<json_grammar::ToolCatalog> {
     json_grammar::ToolCatalog::from_request(&Value::Object(root)).expect("valid tool catalog")
 }
 
-fn inspect_real_grammar(
-    g: &json_grammar::ToolCallGrammar,
-    vocab: &json_grammar::VocabBytes,
-    sp: &Specials,
-) -> (&'static str, bool, bool) {
+struct GrammarView {
+    mode: &'static str,
+    header_name: &'static str,
+    body_open: bool,
+    json_ready: bool,
+    marker_rewrites: u64,
+    /// The spec's `Tokens` the real `allows_token` accepts now.
+    allows: Vec<Tok>,
+}
+
+/// The real grammar's state, read through its `Debug` (the span fields are private) and its public queries.
+/// The header bytes are classified against the name the request offered, independently of the grammar.
+fn inspect_real_grammar(g: &json_grammar::ToolCallGrammar, vocab: &json_grammar::VocabBytes, sp: &Specials) -> GrammarView {
     let dbg = format!("{g:?}");
     let mode = if g.is_in_json() {
         "Json"
@@ -246,9 +287,31 @@ fn inspect_real_grammar(
     } else {
         "Idle"
     };
-    let header_has_tok = mode == "Header" && !dbg.contains("header_buf: []");
+    let hb_s = dbg.find("header_buf: [").expect("ToolCallGrammar Debug names header_buf") + "header_buf: [".len();
+    let hb_e = hb_s + dbg[hb_s..].find(']').expect("header_buf closes");
+    let header: Vec<u8> = dbg[hb_s..hb_e]
+        .split(", ")
+        .filter(|b| !b.is_empty())
+        .map(|b| b.parse::<u8>().expect("header_buf byte"))
+        .collect();
+    let header_name = if header.is_empty() {
+        "empty"
+    } else if header == OFFERED_NAME {
+        "exact"
+    } else if OFFERED_NAME.starts_with(&header) {
+        "prefix"
+    } else {
+        "off"
+    };
+    let body_open = if dbg.contains("body_open: true") {
+        true
+    } else {
+        assert!(dbg.contains("body_open: false"), "ToolCallGrammar Debug names body_open");
+        false
+    };
     let json_ready = g.is_in_json() && g.allows_token(sp.end, vocab, sp.end);
-    (mode, header_has_tok, json_ready)
+    let allows = ALL_TOKS.iter().copied().filter(|t| g.allows_token(t.to_id(sp), vocab, sp.end)).collect();
+    GrammarView { mode, header_name, body_open, json_ready, marker_rewrites: g.marker_rewrites(), allows }
 }
 
 struct VerifyJobStub {
@@ -261,6 +324,8 @@ struct VerifyLaneStub {
     think: ThinkBudget,
     tool_grammar: Option<json_grammar::ToolCallGrammar>,
 }
+
+include!("verify_lane_extracted.rs");
 
 struct VerifyEngineStub {
     max_ctx: usize,
@@ -306,8 +371,18 @@ struct Harness {
     cont_at_cap: bool,
     last_committed_close_msg_model: bool,
     post_close_tokens: usize,
+    last_raw: Option<Tok>,
+    last_drawn: Option<Tok>,
+    /// Proposals committed through the extracted verify loop (not token-by-token decode).
+    verify_rounds: usize,
+    /// A walk token the real mask refused in a masked state (`drive_verify_or_decode`): the walk stops there.
+    refused: bool,
     done_reason: &'static str,
 }
+
+/// Set when any walk stopped on a token the real mask refused. Production walks never do (a COVERAGE GAP); a
+/// mutant can, after its divergence, which the trace up to that point already shows TLC.
+static WALK_REFUSED: AtomicBool = AtomicBool::new(false);
 
 impl Harness {
     fn new(
@@ -325,7 +400,8 @@ impl Harness {
         let bridge: Vec<u32> = vec![Tok::BridgeTok.to_id(&sp); bridge_len];
         let pol = think_cap::ThinkCapPolicy::new(answer_room, &bridge, &sp);
         let think = ThinkBudget::with_policy(req_budget, max_gen, pol.answer_room, pol.close);
-        let grammar = json_grammar::ToolCallGrammar::new(build_tool_catalog());
+        // As the scheduler builds it (`with_marks`): the grammar masks and rewrites with the served specials.
+        let grammar = json_grammar::ToolCallGrammar::new(build_tool_catalog()).with_marks(sp.span_marks());
         Self {
             tk,
             sp,
@@ -346,6 +422,10 @@ impl Harness {
             cont_at_cap: false,
             last_committed_close_msg_model: false,
             post_close_tokens: 0,
+            last_raw: None,
+            last_drawn: None,
+            verify_rounds: 0,
+            refused: false,
             done_reason: "none",
         }
     }
@@ -364,51 +444,51 @@ impl Harness {
         unbounded
     }
 
-    fn step_raw(&mut self, raw_tok: Tok) {
+    /// Commits one drawn token as production does (`Active::observe_drawn_token`: the marker rewrite, then
+    /// `ThinkBudget`, then the grammar), returning the committed token.
+    fn step_raw(&mut self, raw_tok: Tok) -> u32 {
         assert_eq!(self.done_reason, "none");
         assert!(self.gen < self.max_gen);
-        if self.grammar.is_in_json() {
-            let rid = raw_tok.to_id(&self.sp);
-            assert!(
-                self.grammar.allows_token(rid, &self.vocab, self.sp.end),
-                "raw token {raw_tok:?} rejected by real ToolCallGrammar in Json mode"
-            );
-        }
+        let rid = raw_tok.to_id(&self.sp);
         let was_forcing = self.think.is_forcing();
         let was_hit = self.think.hit_at.is_some();
         let pre_in_think = self.think.in_think;
         let pre_role_stopped = self.think.role_stopped;
         let pre_seen = self.think.seen;
         let pre_used = self.think.used;
+        let pre_rewrites = self.grammar.marker_rewrites();
         let over = pre_used >= self.think.budget || self.think.room.must_close(pre_seen);
+        // The rewrite `committed_token` would make here (the real function, on a copy of the grammar).
+        let rewrite_to = Tok::from_id(self.grammar.clone().committed_token(rid), &self.sp);
 
-        if !was_forcing && pre_in_think && self.req_budget > 0 && over && !raw_tok.is_closer() {
+        let mut lane = VerifyLaneStub {
+            job: VerifyJobStub { max: self.max_gen },
+            gen: self.gen,
+            think: std::mem::replace(&mut self.think, ThinkBudget::new(0)),
+            tool_grammar: Some(self.grammar.clone()),
+        };
+        let obs_id = lane.observe_drawn_token(rid, &self.sp, &self.vocab, self.tk.eos);
+        self.think = lane.think;
+        self.grammar = lane.tool_grammar.take().expect("the lane keeps its grammar");
+        // What `observe_drawn_token` handed `ThinkBudget`: the rewrite when the commit made one (its counter moved),
+        // else the draw itself. Read from the commit, so a commit that skips the rewrite shows as one.
+        let drawn = if self.grammar.marker_rewrites() > pre_rewrites { rewrite_to } else { raw_tok };
+        if !was_forcing && pre_in_think && self.req_budget > 0 && over && !drawn.is_closer() {
             self.cont_at_cap = true;
         }
-
-        let obs_id = self.think.observe_eos(raw_tok.to_id(&self.sp), &self.sp, self.tk.eos);
         self.think.publish(&self.live);
         let _ = self.reply_counter.observe_eos(obs_id, &self.sp, self.tk.eos);
-        self.grammar.observe_token(
-            obs_id,
-            &self.vocab,
-            self.sp.msg_model,
-            self.sp.c_think,
-            self.sp.c_text,
-            self.sp.c_tool,
-            self.sp.end,
-            self.sp.end_sampling,
-            self.tk.eos,
-        );
         let obs_tok = Tok::from_id(obs_id, &self.sp);
         let fired_cap_now = !was_forcing && !was_hit && self.think.hit_at.is_some();
-        let forced_rehit = !was_forcing && was_hit && obs_tok != raw_tok;
+        let forced_rehit = !was_forcing && was_hit && obs_tok != drawn;
 
-        if !was_forcing && !fired_cap_now && !forced_rehit && !pre_role_stopped && pre_in_think && !raw_tok.is_closer() {
+        if !was_forcing && !fired_cap_now && !forced_rehit && !pre_role_stopped && pre_in_think && !drawn.is_closer() {
             self.think_span_emitted += 1;
         }
 
         self.gen += 1;
+        self.last_raw = Some(raw_tok);
+        self.last_drawn = Some(drawn);
         self.last_committed_close_msg_model =
             (was_forcing || fired_cap_now || forced_rehit) && !self.think.is_forcing() && obs_tok == Tok::MsgModel;
         if !was_forcing && !fired_cap_now && !forced_rehit && was_hit {
@@ -420,6 +500,7 @@ impl Harness {
         } else if self.gen >= self.max_gen {
             self.done_reason = "length";
         }
+        obs_id
     }
 
     fn post_role_stop_observe(&mut self, raw_tok: Tok) {
@@ -436,9 +517,14 @@ impl Harness {
     /// Otherwise falls back to single-token decode (re-evaluating `ban_token` per step).
     fn drive_verify_or_decode(&mut self, proposed: &[Tok], states: &mut Vec<String>) {
         assert!(!proposed.is_empty());
+        if self.refused {
+            return;
+        }
         let draft_k = proposed.len() - 1;
         let rem = self.max_gen.saturating_sub(self.gen);
-        if draft_k >= 1 && rem > draft_k && !self.grammar.is_in_json() && self.think.draft_ok(draft_k) {
+        // DSpark drafts only where the next token is unmasked (`grammar_ok = next_token_unmasked()`).
+        if draft_k >= 1 && rem > draft_k && !self.grammar.is_constrained() && self.think.draft_ok(draft_k) {
+            self.verify_rounds += 1;
             let step_ban = self.think.ban_token(&self.sp);
             let raw_emitted: Vec<u32> = proposed
                 .iter()
@@ -465,9 +551,9 @@ impl Harness {
                 &self.stop_ids,
             );
             assert!(!final_emitted.is_empty());
-            for &rid in &raw_emitted[..final_emitted.len()] {
+            for (&rid, &committed) in raw_emitted.iter().zip(&final_emitted) {
                 let chosen = Tok::from_id(rid, &self.sp);
-                self.step_raw(chosen);
+                assert_eq!(self.step_raw(chosen), committed, "the walk commits what the verify loop committed");
                 states.push(self.format_state("Step", Some(chosen)));
             }
             assert_eq!(self.think.seen, lane_clone.think.seen);
@@ -494,6 +580,17 @@ impl Harness {
                 } else {
                     t
                 };
+                // A masked header or JSON body samples through the mask on every decode path (no Gumbel): a walk
+                // token the real mask refuses cannot be drawn, so the walk stops.
+                if self.grammar.is_constrained()
+                    && !self.think.is_forcing()
+                    && !self.grammar.allows_token(chosen.to_id(&self.sp), &self.vocab, self.sp.end)
+                {
+                    eprintln!("walk stopped: the real ToolCallGrammar mask refuses {chosen:?} at gen {}", self.gen);
+                    WALK_REFUSED.store(true, Ordering::Relaxed);
+                    self.refused = true;
+                    return;
+                }
                 self.step_raw(chosen);
                 states.push(self.format_state("Step", Some(chosen)));
             }
@@ -521,9 +618,15 @@ impl Harness {
             answer_tokens: self.think.answer_tokens,
         };
         let (rec_think, rec_ans) = delivery_counts(&self.reply_counter, &prog);
-        let (gm, hht_b, jr_b) = inspect_real_grammar(&self.grammar, &self.vocab, &self.sp);
-        let hht = b(hht_b);
-        let jr = b(jr_b);
+        let gv = inspect_real_grammar(&self.grammar, &self.vocab, &self.sp);
+        let gm = gv.mode;
+        let hn = gv.header_name;
+        let bo = b(gv.body_open);
+        let mr = gv.marker_rewrites;
+        let jr = b(gv.json_ready);
+        let ga = gv.allows.iter().map(|t| format!("\"{}\"", t.tla_name())).collect::<Vec<_>>().join(", ");
+        let lr = self.last_raw.map_or("None", |t| t.tla_name());
+        let ld = self.last_drawn.map_or("None", |t| t.tla_name());
         let hits = self.live.think_budget_hits.load(Ordering::Relaxed);
         let clamp = self.live.think_cap_room_clamped.load(Ordering::Relaxed);
         let p_tool = self.live.think_cap_tool_calls.load(Ordering::Relaxed);
@@ -537,7 +640,9 @@ impl Harness {
              used |-> {used}, think_span_emitted |-> {tse}, recorded_thinking |-> {rt}, \
              hard_banned |-> {hb}, think_banned |-> {tb}, draft_ok_vec |-> <<{draft_str}>>, \
              hit_at |-> {hit}, cont_at_cap |-> {cac}, mode |-> {mode}, forcing |-> <<{forcing_str}>>, \
-             grammar_mode |-> \"{gm}\", header_has_tok |-> {hht}, json_ready |-> {jr}, \
+             grammar_mode |-> \"{gm}\", header_name |-> \"{hn}\", body_open |-> {bo}, \
+             marker_rewrites |-> {mr}, last_raw |-> \"{lr}\", last_drawn |-> \"{ld}\", \
+             grammar_allows |-> {{{ga}}}, json_ready |-> {jr}, \
              last_committed_close_msg_model |-> {lcc}, post_close_tokens |-> {pct}, \
              answer_tokens |-> {at}, cap_answer_tokens |-> {cat}, cap_tool_call |-> {ctc}, \
              published_hits |-> {ph}, published_clamp |-> {pc}, \
@@ -608,6 +713,11 @@ fn main() {
     let mut saw_verify = false;
     let mut saw_role_stop_freeze = false;
     let mut saw_tiny_ban = false;
+    let mut saw_rewrite_in_body = false;
+    let mut saw_rewrite_between = false;
+    let mut saw_verify_rewrite = false;
+    let mut saw_verify_mask_stop = false;
+    let mut saw_split_name = false;
 
     // 1. Cap hit + bridge=0 + real ToolCallGrammar HeaderTok("fn") -> CTool -> JsonBody -> End
     let (h1, t1) = record_walk(
@@ -654,10 +764,11 @@ fn main() {
     saw_clamp_entered |= h2.live.think_cap_room_clamped.load(Ordering::Relaxed) == 1;
     traces.push(t2);
 
-    // 3. Non-empty bridge=2 (`req_budget=1, max_gen=8, answer_room=0`) -> forced [Bridge, Bridge, End, MsgModel] -> CTool -> JsonBody
+    // 3. Non-empty bridge=2 (`req_budget=1, max_gen=10, answer_room=0`) -> forced [Bridge, Bridge, End, MsgModel]
+    //    -> the masked header names the offered tool -> CTool -> JsonBody
     let (h3, t3) = record_walk(
         1,
-        8,
+        10,
         0,
         2,
         &[
@@ -668,7 +779,9 @@ fn main() {
             Tok::ThinkBody,
             Tok::ThinkBody,
             Tok::EndSampling,
+            Tok::HeaderTok,
             Tok::CTool,
+            Tok::JsonBody,
         ],
     );
     saw_bridge |= h3.live.think_budget_hits.load(Ordering::Relaxed) == 1 && h3.bridge_len == 2;
@@ -686,8 +799,12 @@ fn main() {
             st.push(h.format_state("PostRoleStopObserve", Some(Tok::CText)));
             saw_role_stop_freeze = h.think.role_stopped && h.think.mode == 0 && h.think.answer_tokens == 0;
         } else if closer == Tok::CTool {
-            h.drive_verify_or_decode(&[Tok::JsonBody], &mut st);
-            h.drive_verify_or_decode(&[Tok::End], &mut st);
+            // #224: a tool marker drawn inside thinking (an unmasked path) is committed as `<|end_message|>`;
+            // the tool call then goes through the masked header.
+            saw_rewrite_in_body |= h.last_drawn == Some(Tok::End) && h.grammar.marker_rewrites() == 1;
+            for t in [Tok::MsgModel, Tok::HeaderTok, Tok::CTool, Tok::JsonBody] {
+                h.drive_verify_or_decode(&[t], &mut st);
+            }
         } else if closer == Tok::CText {
             h.drive_verify_or_decode(&[Tok::TextBody], &mut st);
             h.drive_verify_or_decode(&[Tok::EndSampling], &mut st);
@@ -830,16 +947,23 @@ fn main() {
 
     // 10. Multi-token speculative verify (`draft_k = 2` & `draft_k = 4`, Hole A + Hole B + `entered_json` break)
     {
-        // 10a: Allowed `draft_k = 2` verify step `[MsgModel, CThink, ThinkBody]`, natural close, then verify stopping on `CTool` (`entered_json`)
+        // 10a: Allowed `draft_k = 1` verify step `[ThinkBody, End]` inside thinking (a header is masked, so
+        // no round starts or runs through one), then a verify round that stops on entering the masked header.
         let mut h = Harness::new(4, 14, 2, 0, DOMAIN_MAX_GEN);
         let mut st = vec![h.format_state("Init", None)];
-        h.drive_verify_or_decode(&[Tok::MsgModel, Tok::CThink, Tok::ThinkBody], &mut st);
-        h.drive_verify_or_decode(&[Tok::End], &mut st);
-        // Batch `[MsgModel, HeaderTok, CTool, ThinkBody]` (`draft_k = 3`): verify loop MUST break right after `CTool` (`entered_json`)!
-        h.drive_verify_or_decode(&[Tok::MsgModel, Tok::HeaderTok, Tok::CTool, Tok::ThinkBody], &mut st);
-        h.drive_verify_or_decode(&[Tok::JsonBody], &mut st);
-        h.drive_verify_or_decode(&[Tok::End], &mut st);
-        saw_verify |= h.grammar.allows_token(h.sp.msg_model, &h.vocab, h.sp.end) && h.gen == 9;
+        h.drive_verify_or_decode(&[Tok::MsgModel], &mut st);
+        h.drive_verify_or_decode(&[Tok::CThink], &mut st);
+        h.drive_verify_or_decode(&[Tok::ThinkBody, Tok::End], &mut st);
+        let verified_in_think = h.gen == 4 && !h.think.in_think && h.verify_rounds == 1;
+        // Batch `[MsgModel, NameHead, CTool, ThinkBody]` (`draft_k = 3`, a draft that names no offered tool): the verify
+        // loop MUST break right after `MsgModel` (#224: the lane entered a masked header, `entered_mask`); the header
+        // is then sampled masked.
+        h.drive_verify_or_decode(&[Tok::MsgModel, Tok::NameHead, Tok::CTool, Tok::ThinkBody], &mut st);
+        saw_verify_mask_stop |= h.gen == 5 && h.verify_rounds == 2 && h.grammar.is_in_masked_header();
+        for t in [Tok::HeaderTok, Tok::CTool, Tok::JsonBody, Tok::End] {
+            h.drive_verify_or_decode(&[t], &mut st);
+        }
+        saw_verify |= verified_in_think && h.grammar.allows_token(h.sp.msg_model, &h.vocab, h.sp.end) && h.gen == 9;
         traces.push(st);
 
         // 10b (Hole A): `used = 3, budget = 4, in_think = false` -> 5-token (`draft_k = 4`) proposal `[CThink, ThinkBody, End, MsgModel, CThink]`
@@ -906,6 +1030,57 @@ fn main() {
     );
     traces.push(t12);
 
+    // 13. #224: a tool marker drawn between messages (token 0, an unmasked GPU draw) is committed as
+    //     `<|message_model|>`; the masked header then spells the offered name in two tokens ("f", "n").
+    let (h13, t13) = record_walk(
+        0,
+        8,
+        2,
+        0,
+        &[Tok::CTool, Tok::NameHead, Tok::NameTail, Tok::CTool, Tok::JsonBody, Tok::End, Tok::EndSampling],
+    );
+    saw_rewrite_between |= h13.grammar.marker_rewrites() == 1 && h13.think.cap_answer_tokens == 0;
+    saw_split_name |= h13.gen == 7 && h13.done_reason == "stop";
+    traces.push(t13);
+
+    // 14. #224: a DSpark round drafts a tool marker inside a text message; the verify loop commits it as
+    //     `<|end_message|>` and stops there (`obs != raw_tok`). The call then goes through the masked header.
+    {
+        let mut h = Harness::new(0, 12, 2, 0, DOMAIN_MAX_GEN);
+        let mut st = vec![h.format_state("Init", None)];
+        for t in [Tok::MsgModel, Tok::CText, Tok::TextBody] {
+            h.drive_verify_or_decode(&[t], &mut st);
+        }
+        h.drive_verify_or_decode(&[Tok::TextBody, Tok::CTool, Tok::TextBody], &mut st);
+        saw_verify_rewrite |= h.gen == 5 && h.verify_rounds == 1 && h.last_drawn == Some(Tok::End) && h.grammar.marker_rewrites() == 1;
+        for t in [Tok::MsgModel, Tok::HeaderTok, Tok::CTool, Tok::JsonBody, Tok::End] {
+            h.drive_verify_or_decode(&[t], &mut st);
+        }
+        traces.push(st);
+    }
+
+    // 15. #224 under a thinking cap: the forced close lands in the masked header, whose content marker opens
+    //     text; a tool marker drawn in that text is committed as `<|end_message|>`, then text again.
+    let (_, t15) = record_walk(
+        1,
+        10,
+        2,
+        0,
+        &[
+            Tok::MsgModel,
+            Tok::CThink,
+            Tok::ThinkBody,
+            Tok::ThinkBody,   // cap: forced End
+            Tok::ThinkBody,   // forced MsgModel
+            Tok::CText,
+            Tok::TextBody,
+            Tok::CTool,       // committed as End
+            Tok::MsgModel,
+            Tok::CText,
+        ],
+    );
+    traces.push(t15);
+
     println!("-------------------------- MODULE ThinkCapTraceData --------------------------");
     println!("EXTENDS Integers");
     println!("Traces == <<");
@@ -922,7 +1097,7 @@ fn main() {
     println!("=============================================================================");
 
     eprintln!(
-        "thinkcap walks: {} traces (hit={}, closers={}, bridge={}, clamp_in={}, clamp_skip={}, reentry={}, nested_cthink={}, verify={}, role_stop={}, tiny_ban={})",
+        "thinkcap walks: {} traces (hit={}, closers={}, bridge={}, clamp_in={}, clamp_skip={}, reentry={}, nested_cthink={}, verify={}, role_stop={}, tiny_ban={}, rewrite_in_body={}, rewrite_between={}, verify_rewrite={}, verify_mask_stop={}, split_name={})",
         traces.len(),
         saw_hit,
         saw_natural_closers,
@@ -934,6 +1109,11 @@ fn main() {
         saw_verify,
         saw_role_stop_freeze,
         saw_tiny_ban,
+        saw_rewrite_in_body,
+        saw_rewrite_between,
+        saw_verify_rewrite,
+        saw_verify_mask_stop,
+        saw_split_name,
     );
     if !(saw_hit
         && saw_natural_closers
@@ -945,7 +1125,13 @@ fn main() {
         && saw_nested_cthink
         && saw_verify
         && saw_role_stop_freeze
-        && saw_tiny_ban)
+        && saw_tiny_ban
+        && saw_rewrite_in_body
+        && saw_rewrite_between
+        && saw_verify_rewrite
+        && saw_verify_mask_stop
+        && saw_split_name
+        && !WALK_REFUSED.load(Ordering::Relaxed))
     {
         eprintln!("COVERAGE GAP in thinkcap walks");
     }

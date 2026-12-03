@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Bind the real `src/serve/think_cap.rs`, `src/json_grammar.rs` (`ToolCallGrammar`),
 # `Specials`, `LiveCounters`, `ThinkBudget`, multi-token speculative verify loop,
-# and `TurnDelivery` count reconciliation in `src/serve.rs` directly to
-# `specs/ThinkCap.tla` (`U64, U158, U179`), and reject 16 single-line mutations
-# across `src/serve/think_cap.rs` and `src/serve.rs`. CPU-only: rustc and Java.
+# the drawn-token commit (`observe_drawn_token`, #224's marker rewrite), and
+# `TurnDelivery` count reconciliation in `src/serve.rs` directly to
+# `specs/ThinkCap.tla` (`U64, U158, U179`), and reject 24 single-line mutations
+# across `src/serve/think_cap.rs`, `src/serve.rs` and `src/json_grammar.rs`.
+# CPU-only: rustc and Java.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 : "${TLA2TOOLS_JAR:?set TLA2TOOLS_JAR to the pinned tla2tools.jar}"
@@ -53,6 +55,18 @@ impl Value {
     }
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.as_object()?.get(key)
+    }
+}
+
+/// serde_json compares a `Value` with a string as the string it holds (`tool_choice == "none"`).
+impl PartialEq<str> for Value {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == Some(other)
+    }
+}
+impl PartialEq<&str> for Value {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == Some(*other)
     }
 }
 
@@ -120,6 +134,13 @@ vc_s = sv.index("let rem_budget = a\n")
 vc_e = sv.index("let n_keep = final_emitted.len().clamp(1, 1 + k);", vc_s)
 (dir_p / "verify_commit_extracted.rs").write_text("{\n" + sv[vc_s:vc_e] + "}\n")
 
+# The lane methods the verify loop calls (the commit of a drawn token, the mask test), as methods of the stub.
+nu_s = sv.index("    fn next_token_unmasked(&self) -> bool {")
+nu_e = sv.index("\n    }\n", nu_s) + len("\n    }\n")
+od_s = sv.index("    fn observe_drawn_token(")
+od_e = sv.index("\n    }\n", od_s) + len("\n    }\n")
+(dir_p / "verify_lane_extracted.rs").write_text("impl VerifyLaneStub {\n" + sv[nu_s:nu_e] + sv[od_s:od_e] + "}\n")
+
 dm_s = sv.index("// The scheduler\x27s counts are exact:")
 dm_e = sv.index("think_budget_hit = prog.think_budget_hit;", dm_s)
 (dir_p / "delivery_merge_extracted.rs").write_text("{\n" + sv[dm_s:dm_e] + "}\n")
@@ -135,7 +156,6 @@ run_trace() {
     mkdir -p "$dir/javatmp"
     cp "$root"/specs/{ThinkCap.tla,ThinkCapTrace.tla,ThinkCapTrace.cfg} "$dir/"
     cp "$root/scripts/thinkcap-traces.rs" "$dir/main.rs"
-    cp "$orig_jg" "$dir/json_grammar.rs"
     extract_slices "$dir/serve.rs" "$orig_lv" "$dir"
     : > "$dir/tlc.log"
     : > "$dir/walk.log"
@@ -154,6 +174,7 @@ check_production() {
     mkdir "$dir"
     cp "$orig_tc" "$dir/think_cap.rs"
     cp "$orig_sv" "$dir/serve.rs"
+    cp "$orig_jg" "$dir/json_grammar.rs"
     if ! run_trace "$dir" "-D warnings"; then cat "$dir/tlc.log" "$dir/walk.log" >&2; return 1; fi
     grep -Fq 'Model checking completed. No error has been found.' "$dir/tlc.log" || { cat "$dir/tlc.log" >&2; return 1; }
     if grep -q 'COVERAGE GAP' "$dir/walk.log"; then cat "$dir/walk.log" >&2; return 1; fi
@@ -165,6 +186,7 @@ check_mutant() {
     mkdir "$dir"
     cp "$orig_tc" "$dir/think_cap.rs"
     cp "$orig_sv" "$dir/serve.rs"
+    cp "$orig_jg" "$dir/json_grammar.rs"
     python3 -c '
 import pathlib, sys
 dst, old, new = sys.argv[1:4]
@@ -316,6 +338,54 @@ queue_job cap-tool-without-hit check_mutant cap-tool-without-hit serve.rs \
     '            if self.hit_at.is_some() && !self.cap_tool_call {' \
     '            if !self.cap_tool_call {'
 
+# 17. #224: `committed_token` never rewrites a misplaced tool marker (`src/json_grammar.rs`)
+queue_job no-marker-rewrite check_mutant no-marker-rewrite json_grammar.rs \
+    'Invariant ToolHeaderOffered is violated.' \
+    '        if tok != m.c_tool || !self.catalog.mask {' \
+    '        if true {'
+
+# 18. #224: the header mask lets the tool marker follow any header, not only an exact offered name (`src/json_grammar.rs`)
+queue_job header-marker-any-name check_mutant header-marker-any-name json_grammar.rs \
+    'Invariant MaskConforms is violated.' \
+    '            return self.header_is_offered_name();' \
+    '            return true;'
+
+# 19. #224: the header mask lets a content marker follow name bytes (`src/json_grammar.rs`)
+queue_job header-content-after-name check_mutant header-content-after-name json_grammar.rs \
+    'Invariant MaskConforms is violated.' \
+    '            return pos == 0 || lo == hi;' \
+    '            return true;'
+
+# 20. #224: the header mask lets any bytes into the header (`src/json_grammar.rs`)
+queue_job header-any-bytes check_mutant header-any-bytes json_grammar.rs \
+    'Invariant MaskConforms is violated.' \
+    '        !bytes.is_empty() && lo < hi && self.catalog.continues(lo, hi, pos, bytes)' \
+    '        !bytes.is_empty()'
+
+# 21. #224: the drawn-token commit skips the marker rewrite (`src/serve.rs`, `observe_drawn_token`)
+queue_job commit-skips-rewrite check_mutant commit-skips-rewrite serve.rs \
+    'Invariant ToolHeaderOffered is violated.' \
+    '            Some(grammar) if !self.think.is_forcing() => grammar.committed_token(raw_tok),' \
+    '            Some(_) if !self.think.is_forcing() => raw_tok,'
+
+# 22. #224: a verify round runs on past a rewritten marker (`src/serve.rs`)
+queue_job verify-past-rewrite check_mutant verify-past-rewrite serve.rs \
+    'ActionConforms' \
+    '                                                        if obs != raw_tok' \
+    '                                                        if false'
+
+# 23. #224: a verify round runs on into a masked header or JSON body (`src/serve.rs`)
+queue_job verify-into-mask check_mutant verify-into-mask serve.rs \
+    'ActionConforms' \
+    'let entered_mask = !json_lanes[si] && !a.next_token_unmasked();' \
+    'let entered_mask = false;'
+
+# 24. #224: a masked header counts as unmasked (only JSON is constrained) (`src/serve.rs`)
+queue_job header-unmasked-lane check_mutant header-unmasked-lane serve.rs \
+    'ActionConforms' \
+    '        !self.tool_grammar.as_ref().is_some_and(|g| g.is_constrained())' \
+    '        !self.tool_grammar.as_ref().is_some_and(|g| g.is_in_json())'
+
 max_jobs=6
 failed=0
 total=${#names[@]}
@@ -345,4 +415,4 @@ for j in "${!names[@]}"; do
 done
 
 [[ $failed = 0 ]] || exit 1
-echo "thinkcap traces conform to ThinkCap.tla; all $(( total - 1 )) pinned mutations of src/serve/think_cap.rs & src/serve.rs rejected."
+echo "thinkcap traces conform to ThinkCap.tla; all $(( total - 1 )) pinned mutations of src/serve/think_cap.rs, src/serve.rs & src/json_grammar.rs rejected."

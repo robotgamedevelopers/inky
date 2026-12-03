@@ -35,10 +35,30 @@
 \* 5. `role_stopped` freeze on `ThinkBudget` (`PostRoleStopObserve`), forced
 \*    `bridge ++ [<|end_message|>, <|message_model|>]` queue drain into
 \*    `ToolCallGrammar` `"Header"` mode, and deferred `think_cap_room_clamped`.
+\* 6. PR #224's tool-call header mask and marker rewrite (`ToolCallGrammar::header_allows`,
+\*    `idle_allows`, `committed_token`, `Active::observe_drawn_token`). The request offers one
+\*    tool, `fn`; the vocabulary spells it as one token (`HeaderTok` = "fn") or as two
+\*    (`NameHead` = "f", `NameTail` = "n"). `header_name` abstracts the grammar's header bytes
+\*    against the offered names: "empty", "prefix" (a proper prefix of an offered name),
+\*    "exact" (an offered name), "off" (no offered name's prefix).
+\*    - Masked header: name bytes only while they stay a prefix of an offered name, the tool
+\*      marker only on an exact name, a content marker only before any name byte, no other
+\*      special token.
+\*    - Outside a header or JSON body the grammar refuses the tool marker, but the paths that
+\*      draw without the mask (GPU Gumbel, DSpark verify) can still draw it (`IdleDraws`).
+\*      Every path commits through `committed_token`: a marker that does not follow an exactly
+\*      offered header becomes `End` inside an open text/thinking message, `MsgModel` between
+\*      messages, `CText` in a header that is no name (unreachable). A forced close's tokens
+\*      are never rewritten.
 
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS Budgets, MaxGens, AnswerRooms, BridgeLens, Bug
+
+\* Bug values for #224 (the others are the thinking-cap witnesses):
+\*   "pre_224"           the code before #224: header unmasked, no marker rewrite
+\*   "no_header_mask"    the marker rewrite without the header mask
+\*   "no_marker_rewrite" the header mask without the marker rewrite
 
 ASSUME MaxGens # {} /\ \A mg \in MaxGens : mg >= 1
 ASSUME Budgets # {} /\ \A b \in Budgets : b >= 0
@@ -70,7 +90,11 @@ VARIABLES
   mode,
   forcing,
   grammar_mode,
-  header_has_tok,
+  header_name,
+  body_open,
+  marker_rewrites,
+  last_raw,
+  last_drawn,
   json_ready,
   last_committed_close_msg_model,
   post_close_tokens,
@@ -88,7 +112,8 @@ vars == <<
   room_clamped, seen, gen, in_think, entered_think, role_stopped,
   post_stop_checked, used, think_span_emitted, recorded_thinking,
   hard_banned, think_banned, draft_ok_vec, hit_at, cont_at_cap, mode,
-  forcing, grammar_mode, header_has_tok, json_ready,
+  forcing, grammar_mode, header_name, body_open, marker_rewrites,
+  last_raw, last_drawn, json_ready,
   last_committed_close_msg_model, post_close_tokens, answer_tokens,
   cap_answer_tokens, cap_tool_call, published_hits, published_clamp,
   published_tool, published_cap_answer, done_reason
@@ -132,12 +157,20 @@ FirstMsgLimit == SpecFirstMsgLimitFor(max_gen, answer_room, bridge_len)
 
 Tokens == {
   "MsgModel", "CThink", "ThinkBody", "BridgeTok", "CText", "TextBody",
-  "HeaderTok", "CTool", "JsonBody", "End", "EndSampling", "RoleStop"
+  "HeaderTok", "NameHead", "NameTail", "CTool", "JsonBody", "End",
+  "EndSampling", "RoleStop"
 }
+
+\* Tokens with bytes (`VocabBytes::non_special_bytes`); the rest are special tokens.
+ByteTokens == {"ThinkBody", "BridgeTok", "TextBody", "HeaderTok", "NameHead", "NameTail", "JsonBody"}
+HeaderNames == {"empty", "prefix", "exact", "off"}
+\* What a rewritten tool marker may become (`committed_token`).
+RewriteTargets == {"End", "MsgModel", "CText"}
 
 StopTokens   == {"EndSampling", "RoleStop"}
 CloserTokens == {"RoleStop", "CText", "CTool", "MsgModel", "End", "EndSampling"}
 GrammarModes == {"Idle", "Header", "Json"}
+LastToks     == Tokens \cup {"None"}
 DoneReasons  == {"none", "stop", "length"}
 
 ImplRoomFor(mg, ar) ==
@@ -214,7 +247,11 @@ InitFor(rb, mg, ar, bl) ==
   /\ mode = 0
   /\ forcing = <<>>
   /\ grammar_mode = "Idle"
-  /\ header_has_tok = FALSE
+  /\ header_name = "empty"
+  /\ body_open = FALSE
+  /\ marker_rewrites = 0
+  /\ last_raw = "None"
+  /\ last_drawn = "None"
   /\ json_ready = FALSE
   /\ last_committed_close_msg_model = FALSE
   /\ post_close_tokens = 0
@@ -231,27 +268,63 @@ Init ==
   \E rb \in Budgets, mg \in MaxGens, ar \in AnswerRooms, bl \in BridgeLens :
     InitFor(rb, mg, ar, bl)
 
+HeaderMasked ==
+  IF Bug \in {"no_header_mask", "pre_224"} THEN FALSE ELSE TRUE
+
+MarkerRewritten ==
+  IF Bug \in {"no_marker_rewrite", "pre_224"} THEN FALSE ELSE TRUE
+
+\* `ToolCallGrammar::allows_token` in a JSON body: the one body token, then `End` once complete.
+JsonAllowed == IF json_ready THEN {"End"} ELSE {"JsonBody"}
+
+\* `ToolCallGrammar::header_allows` (a request with tools, `with_marks`).
+HeaderAllowed ==
+  CASE header_name = "empty"  -> {"CText", "CThink", "HeaderTok", "NameHead"}
+    [] header_name = "prefix" -> {"NameTail"}
+    [] header_name = "exact"  -> {"CTool"}
+    [] OTHER                  -> {"CText", "CThink"}
+
+\* Every token the real grammar allows now (`allows_token` over `Tokens`); the trace check
+\* binds the code's answer to this in every replayed state (`ThinkCapTrace!MaskConforms`).
+GrammarAllowed ==
+  IF grammar_mode = "Json" THEN JsonAllowed
+  ELSE IF grammar_mode = "Header" THEN HeaderAllowed
+  ELSE Tokens \ {"CTool"}
+
+\* A header before #224: the template's markers and name bytes, unchecked.
+UnmaskedHeaderDraws ==
+  {"CText", "CThink", "HeaderTok", "NameHead", "NameTail", "TextBody", "CTool",
+   "End", "EndSampling", "RoleStop"}
+
+\* Outside a header or JSON body. A raw tool marker is the draw of a path without the mask.
+IdleDraws ==
+  IF seen = 0 THEN
+    {"MsgModel", "CText", "CThink", "CTool", "EndSampling", "RoleStop"}
+  ELSE IF in_think THEN
+    {"ThinkBody", "End", "MsgModel", "CText", "CThink", "CTool", "EndSampling", "RoleStop"}
+  ELSE IF mode = 2 THEN
+    {"TextBody", "End", "MsgModel", "CTool", "EndSampling", "RoleStop"}
+  ELSE
+    {"MsgModel", "CText", "CTool", "EndSampling", "RoleStop"}
+
 LegalRawTokens ==
   IF Len(forcing) > 0 THEN
     {"ThinkBody", "End", "EndSampling", "RoleStop"}
-  ELSE IF seen = 0 THEN
-    {"MsgModel", "CText", "EndSampling", "RoleStop"}
-      \cup (IF ~think_banned THEN {"CThink"} ELSE {})
-  ELSE IF in_think THEN
-    {"ThinkBody", "End", "MsgModel", "CText", "CTool", "EndSampling", "RoleStop"}
-      \cup (IF ~think_banned THEN {"CThink"} ELSE {})
-  ELSE IF grammar_mode = "Json" THEN
-    IF json_ready THEN {"JsonBody", "End"} ELSE {"JsonBody"}
-  ELSE IF grammar_mode = "Header" THEN
-    IF header_has_tok THEN
-      {"CTool", "End", "EndSampling", "RoleStop"}
-    ELSE
-      {"CText", "HeaderTok", "CTool", "End", "EndSampling", "RoleStop"}
-        \cup (IF ~think_banned THEN {"CThink"} ELSE {})
-  ELSE IF mode = 2 THEN
-    {"TextBody", "End", "MsgModel", "EndSampling", "RoleStop"}
   ELSE
-    {"MsgModel", "CText", "EndSampling", "RoleStop"}
+    (IF grammar_mode = "Json" THEN JsonAllowed
+     ELSE IF grammar_mode = "Header" THEN
+       (IF HeaderMasked THEN HeaderAllowed ELSE UnmaskedHeaderDraws)
+     ELSE IdleDraws)
+      \ (IF think_banned THEN {"CThink"} ELSE {})
+
+\* `ToolCallGrammar::committed_token`: a tool marker that does not follow an exactly offered
+\* header goes back onto the template; every other draw is committed as drawn.
+CommittedTok(raw) ==
+  IF ~MarkerRewritten \/ raw # "CTool" THEN raw
+  ELSE IF grammar_mode = "Json" THEN raw
+  ELSE IF grammar_mode = "Header" THEN (IF header_name = "exact" THEN raw ELSE "CText")
+  ELSE IF body_open THEN "End"
+  ELSE "MsgModel"
 
 GrammarAfter(tok) ==
   IF tok = "MsgModel" THEN "Header"
@@ -259,10 +332,24 @@ GrammarAfter(tok) ==
   ELSE IF tok = "CTool" THEN "Json"
   ELSE grammar_mode
 
-HeaderHasTokAfter(tok) ==
-  IF tok = "HeaderTok" /\ grammar_mode = "Header" THEN TRUE
-  ELSE IF tok \in {"MsgModel", "CThink", "CText", "CTool", "End", "EndSampling"} THEN FALSE
-  ELSE header_has_tok
+\* The header bytes after one more name token, against the offered name "fn".
+NameStep(tok) ==
+  IF header_name = "empty" /\ tok = "HeaderTok" THEN "exact"
+  ELSE IF header_name = "empty" /\ tok = "NameHead" THEN "prefix"
+  ELSE IF header_name = "prefix" /\ tok = "NameTail" THEN "exact"
+  ELSE "off"
+
+\* `observe_token`: `<|message_model|>` and the content/end markers clear the header, the tool
+\* marker keeps it (the JSON body is bound to it), byte tokens extend it only in a header.
+HeaderNameAfter(tok) ==
+  IF tok \in {"MsgModel", "CThink", "CText", "End", "EndSampling"} THEN "empty"
+  ELSE IF grammar_mode = "Header" /\ tok \in ByteTokens THEN NameStep(tok)
+  ELSE header_name
+
+BodyOpenAfter(tok) ==
+  IF tok \in {"CThink", "CText"} THEN TRUE
+  ELSE IF tok \in {"MsgModel", "CTool", "End", "EndSampling"} THEN FALSE
+  ELSE body_open
 
 JsonReadyAfter(tok) ==
   IF tok = "JsonBody" /\ grammar_mode = "Json" THEN TRUE
@@ -275,12 +362,12 @@ ContinuesThinking(raw_tok) ==
   ELSE
     ~(raw_tok \in CloserTokens)
 
-CapFires(raw_tok) ==
+CapFires(drawn) ==
   /\ Len(forcing) = 0
   /\ in_think
   /\ req_budget > 0
   /\ (used >= eff_budget \/ MustCloseAt(close_from, seen))
-  /\ ContinuesThinking(raw_tok)
+  /\ ContinuesThinking(drawn)
 
 ImplCloseSeq ==
   IF Bug = "close_no_msg_model" THEN
@@ -295,13 +382,19 @@ Step(raw_tok) ==
   /\ UNCHANGED <<req_budget, max_gen, answer_room, bridge_len, eff_budget, close_from, room_clamped, post_stop_checked>>
   /\ seen' = seen + 1
   /\ gen' = gen + 1
+  /\ last_raw' = raw_tok
+  \* `observe_drawn_token`: a forced close discards the draw, so nothing is rewritten then.
+  /\ LET drawn == IF Len(forcing) > 0 THEN raw_tok ELSE CommittedTok(raw_tok) IN
+     /\ last_drawn' = drawn
+     /\ marker_rewrites' = (IF drawn # raw_tok THEN marker_rewrites + 1 ELSE marker_rewrites)
   /\ IF Len(forcing) > 0 THEN
        LET tok == Head(forcing)
            rem == Tail(forcing)
            tb1 == ImplThinkBanned(hard_banned, req_budget, used, eff_budget, close_from, seen + 1) IN
        /\ forcing' = rem
        /\ grammar_mode' = GrammarAfter(tok)
-       /\ header_has_tok' = HeaderHasTokAfter(tok)
+       /\ header_name' = HeaderNameAfter(tok)
+       /\ body_open' = BodyOpenAfter(tok)
        /\ json_ready' = JsonReadyAfter(tok)
        /\ last_committed_close_msg_model' = (Len(rem) = 0)
        /\ think_banned' = tb1
@@ -320,7 +413,7 @@ Step(raw_tok) ==
             answer_tokens, cap_answer_tokens, cap_tool_call, published_hits,
             published_clamp, published_tool, published_cap_answer
           >>
-     ELSE IF CapFires(raw_tok) THEN
+     ELSE IF CapFires(CommittedTok(raw_tok)) THEN
        LET seq == ImplCloseSeq
            tok == Head(seq)
            rem == Tail(seq)
@@ -333,9 +426,10 @@ Step(raw_tok) ==
        /\ draft_ok_vec' = ImplDraftVec(Len(rem), req_budget, FALSE, used, eff_budget, tb1, close_from, seen + 1)
        /\ hit_at' = (IF hit_at = -1 THEN used ELSE hit_at)
        /\ published_hits' = (IF hit_at = -1 THEN published_hits + 1 ELSE published_hits)
-       /\ cont_at_cap' = (cont_at_cap \/ ~(raw_tok \in CloserTokens))
+       /\ cont_at_cap' = (cont_at_cap \/ ~(CommittedTok(raw_tok) \in CloserTokens))
        /\ grammar_mode' = GrammarAfter(tok)
-       /\ header_has_tok' = HeaderHasTokAfter(tok)
+       /\ header_name' = HeaderNameAfter(tok)
+       /\ body_open' = BodyOpenAfter(tok)
        /\ json_ready' = JsonReadyAfter(tok)
        /\ last_committed_close_msg_model' = (Len(rem) = 0)
        /\ recorded_thinking' =
@@ -353,7 +447,7 @@ Step(raw_tok) ==
             published_cap_answer
           >>
      ELSE
-       LET tok       == raw_tok
+       LET tok       == CommittedTok(raw_tok)
            opens_th  == (tok = "CThink" /\ (~in_think \/ Bug = "nested_cthink_free"))
            think_inc == ~role_stopped /\ mode = 1 /\ ~opens_th /\ ~(tok \in CloserTokens)
            new_used  == IF think_inc THEN used + 1 ELSE used
@@ -374,7 +468,8 @@ Step(raw_tok) ==
        /\ hit_at' = hit_at
        /\ published_hits' = published_hits
        /\ grammar_mode' = GrammarAfter(tok)
-       /\ header_has_tok' = HeaderHasTokAfter(tok)
+       /\ header_name' = HeaderNameAfter(tok)
+       /\ body_open' = BodyOpenAfter(tok)
        /\ json_ready' = JsonReadyAfter(tok)
        /\ role_stopped' = (role_stopped \/ tok = "RoleStop")
        /\ in_think' = next_it
@@ -423,7 +518,8 @@ PostRoleStopObserve(raw_tok) ==
        req_budget, max_gen, answer_room, bridge_len, eff_budget, close_from,
        room_clamped, gen, in_think, entered_think, role_stopped, used,
        think_span_emitted, recorded_thinking, hard_banned, hit_at, cont_at_cap,
-       mode, forcing, grammar_mode, header_has_tok, json_ready,
+       mode, forcing, grammar_mode, header_name, body_open, marker_rewrites,
+       last_raw, last_drawn, json_ready,
        last_committed_close_msg_model, post_close_tokens, answer_tokens,
        cap_answer_tokens, cap_tool_call, published_hits, published_clamp,
        published_tool, published_cap_answer, done_reason
@@ -469,7 +565,11 @@ TypeOK ==
   /\ mode \in 0..3
   /\ Len(forcing) <= MAX_BRIDGE + 2
   /\ grammar_mode \in GrammarModes
-  /\ header_has_tok \in BOOLEAN
+  /\ header_name \in HeaderNames
+  /\ body_open \in BOOLEAN
+  /\ marker_rewrites \in 0..max_gen
+  /\ last_raw \in LastToks
+  /\ last_drawn \in LastToks
   /\ json_ready \in BOOLEAN
   /\ last_committed_close_msg_model \in BOOLEAN
   /\ post_close_tokens \in 0..max_gen
@@ -551,6 +651,23 @@ GrammarHeaderOnCloseDone ==
     /\ hard_banned
     /\ Len(forcing) = 0
 
+\* 7. #224: an emitted tool-call header only ever names an offered tool. Whenever the grammar is
+\*    in a tool-call JSON body, the header that opened it is exactly an offered name
+\*    (`ThinkCapPre224`, `ThinkCapNoMarkerRewrite`).
+ToolHeaderOffered ==
+  grammar_mode = "Json" => header_name = "exact"
+
+\* 8. #224: a header only ever holds a prefix of an offered name (`ThinkCapNoHeaderMask`).
+HeaderIsNamePrefix ==
+  header_name # "off"
+
+\* 9. #224: the marker rewrite changes nothing but a tool marker, and only into a marker that puts
+\*    the turn back on the template; message content (and every forced token) is committed as drawn.
+RewriteOnlyMisplacedMarker ==
+  last_drawn # last_raw =>
+    /\ last_raw = "CTool"
+    /\ last_drawn \in RewriteTargets
+
 \* Non-vacuity reachability witness negated in `ThinkCapReach.cfg`: reaches a
 \* multi-message turn that opens after text under a clamped budget with a
 \* non-empty bridge, hits the cap, opens a tool call, and emits JSON body tokens.
@@ -561,4 +678,9 @@ NoCapToolAnswerReached ==
     /\ cap_answer_tokens >= 1
     /\ published_clamp = 1
     /\ answer_tokens > cap_answer_tokens)
+
+\* Non-vacuity reachability witness negated in `ThinkCapRewriteReach.cfg`: a misplaced tool marker
+\* is rewritten, and the turn still reaches a tool call to the offered name afterwards.
+NoRewriteThenToolReached ==
+  ~(marker_rewrites >= 1 /\ grammar_mode = "Json")
 =============================================================================
