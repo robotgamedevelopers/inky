@@ -185,9 +185,15 @@ pub(crate) struct SparsePrefillState {
     /// the plan of the most recent sparse dispatch (for [`Engine::sparse_prefill_last_masks`])
     last_plan: Cell<Option<SparsePrefillPlan>>,
     warned: Cell<bool>,
+    /// sparse *decode* tasks (`--sparse-topk` lane-steps that ran the top-k scorer), counted at encode time: the
+    /// exposure counter `inky sparsecheck` reads for the decode arms
+    decode_tasks: Cell<u64>,
 }
 
 impl SparsePrefillState {
+    pub(crate) fn count_decode_tasks(&self, n: usize) {
+        self.decode_tasks.set(self.decode_tasks.get() + n as u64);
+    }
     pub(crate) fn from_env() -> SparsePrefillState {
         let cfg = sparse_prefill_cfg_from(|k| std::env::var(k).ok()).unwrap_or_else(|e| panic!("{e}"));
         if let Some(c) = cfg {
@@ -253,6 +259,10 @@ impl Engine {
     }
     pub fn sparse_prefill_stats(&self) -> SparsePrefillStats {
         self.sparse_prefill.stats.get()
+    }
+    /// Sparse decode tasks encoded since load (one per lane-step that ran the `--sparse-topk` scorer).
+    pub fn sparse_decode_tasks(&self) -> u64 {
+        self.sparse_prefill.decode_tasks.get()
     }
     pub fn reset_sparse_prefill_stats(&self) {
         self.sparse_prefill.stats.set(SparsePrefillStats::default());

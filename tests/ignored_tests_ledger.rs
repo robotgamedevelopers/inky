@@ -90,6 +90,24 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "cache_scheduler::tests::walk_cache_scheduler_propagates_trace_errors_on_every_action_and_reaches_drop_slide_spill",
         ),
         (
+            "src/engine/kv8_tc_tests/sparse_prefill.rs",
+            "sparse_prefill_with_every_block_kept_is_bit_identical_to_dense",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::sparse_prefill::sparse_prefill_with_every_block_kept_is_bit_identical_to_dense",
+        ),
+        (
+            "src/engine/kv8_tc_tests/sparse_prefill.rs",
+            "sparse_prefill_attention_is_exact_over_the_selected_keys",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::sparse_prefill::sparse_prefill_attention_is_exact_over_the_selected_keys",
+        ),
+        (
+            "src/engine/kv8_tc_tests/sparse_prefill.rs",
+            "sparse_prefill_selection_finds_planted_needles_and_matches_the_cpu_geometry",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::sparse_prefill::sparse_prefill_selection_finds_planted_needles_and_matches_the_cpu_geometry",
+        ),
+        (
             "src/engine/kv8_tc_tests.rs",
             "kv8_prefill_and_decode_writers_store_identical_rows",
             "tests/nightly.sh",

@@ -11,10 +11,9 @@ use std::rc::Rc;
 mod model;
 pub mod fast_paths;
 mod sparse_prefill;
-pub use sparse_prefill::{
-    sparse_prefill_cfg_from, sparse_prefill_plan, sparse_prefill_task_cpu, SparsePrefillCfg, SparsePrefillPlan,
-    SparsePrefillStats, SparsePrefillTask,
-};
+pub use sparse_prefill::{sparse_prefill_cfg_from, SparsePrefillCfg};
+#[cfg(test)]
+pub use sparse_prefill::{sparse_prefill_plan, sparse_prefill_task_cpu, SparsePrefillPlan};
 pub use model::{Layer, LoopW, PreparedModel, QW};
 
 pub const E: usize = 2304;
@@ -8103,6 +8102,7 @@ impl Engine {
                 sparse_tasks_u32_off = tasks_off as u32;
                 sparse_sel_u32_base = sel_base as u32;
                 self.last_sparse_meta.set((sparse_tasks.len(), pass_sel_stride, sel_base));
+                self.sparse_prefill.count_decode_tasks(sparse_tasks.len());
                 *self.last_sparse_task_blks.borrow_mut() = sparse_task_blks;
                 if !dirty_slots.is_empty() {
                     let (slots_per_slab, sketch_buf) = {
@@ -8285,6 +8285,7 @@ impl Engine {
                         );
                     }
                     self.last_sparse_meta.set((l2_tasks.len(), pass_sel_stride, sel_base));
+                self.sparse_prefill.count_decode_tasks(l2_tasks.len());
                     *self.last_sparse_task_blks.borrow_mut() = l2_task_blks;
                 }
             }
@@ -11305,6 +11306,7 @@ impl<'a> Run<'a> {
             }
             self.l2_sparse_task_off.set(task_u32_off as u32);
             self.last_sparse_meta.set((1, pass_sel_stride, sel_u32_base));
+                self.sparse_prefill.count_decode_tasks(1);
             *self.last_sparse_task_blks.borrow_mut() = vec![(0, sp_plan_step.total_sel_blocks)];
             self.bind_kv(e, true);
         }
