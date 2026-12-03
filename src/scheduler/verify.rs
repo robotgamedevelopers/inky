@@ -195,7 +195,7 @@ pub fn plan_prompt_lookup_step(
         let needed_rows = lanes.len() * 2;
         return fallback(VerifyFallbackReason::CapacityExceeded { spans: lanes.len(), k: 1, needed_rows, lg_rows });
     }
-    DecodeStepDispatch::Verify { lanes: ids, k }
+    DecodeStepDispatch::Verify { lanes: ids, k, decode_lanes: Vec::new() }
 }
 
 /// FNV-1a over the raw IEEE-754 bits of one vocabulary row.
@@ -611,7 +611,7 @@ mod verify_planner_tests {
         let unmatched = PlLaneRole::Draft { matched: false };
         // One lane without a match and one pinned (tool grammar) lane: the matched lane still drafts.
         let lanes = [lane(0, matched), lane(3, unmatched), lane(5, PlLaneRole::Pinned)];
-        assert_eq!(plan_prompt_lookup_step(&lanes, 4, 128, true), DecodeStepDispatch::Verify { lanes: vec![0, 3, 5], k: 4 });
+        assert_eq!(plan_prompt_lookup_step(&lanes, 4, 128, true), DecodeStepDispatch::Verify { lanes: vec![0, 3, 5], k: 4, decode_lanes: vec![] });
         // The DSpark rule this replaces fell back for the whole batch on the same lanes.
         let elig = [
             VerifyLaneEligibility { lane: 0, p0: 100, max_k: 4, kv_cap: 4096, eligible: true },
@@ -642,9 +642,9 @@ mod verify_planner_tests {
             .map(|i| PlLane { lane: i, p0: 10, kv_cap: 1 << 16, role: PlLaneRole::Draft { matched: i == 0 } })
             .collect();
         // 24 lanes: 128 / 24 = 5 rows each -> k = 4 even when 8 is asked.
-        assert_eq!(plan_prompt_lookup_step(&lanes, 8, 128, true), DecodeStepDispatch::Verify { lanes: (0..24).collect(), k: 4 });
+        assert_eq!(plan_prompt_lookup_step(&lanes, 8, 128, true), DecodeStepDispatch::Verify { lanes: (0..24).collect(), k: 4, decode_lanes: vec![] });
         let wide: Vec<PlLane> = (0..64).map(|i| PlLane { lane: i, ..lanes[0] }).collect();
-        assert_eq!(plan_prompt_lookup_step(&wide, 8, 128, true), DecodeStepDispatch::Verify { lanes: (0..64).collect(), k: 1 });
+        assert_eq!(plan_prompt_lookup_step(&wide, 8, 128, true), DecodeStepDispatch::Verify { lanes: (0..64).collect(), k: 1, decode_lanes: vec![] });
         let too_wide: Vec<PlLane> = (0..65).map(|i| PlLane { lane: i, ..lanes[0] }).collect();
         assert!(matches!(
             plan_prompt_lookup_step(&too_wide, 8, 128, true),
@@ -653,7 +653,7 @@ mod verify_planner_tests {
         // A lane near its K/V end clamps the shared k.
         let mut tight = lanes[..2].to_vec();
         tight[1].p0 = tight[1].kv_cap - 3;
-        assert_eq!(plan_prompt_lookup_step(&tight, 8, 128, true), DecodeStepDispatch::Verify { lanes: vec![0, 1], k: 2 });
+        assert_eq!(plan_prompt_lookup_step(&tight, 8, 128, true), DecodeStepDispatch::Verify { lanes: vec![0, 1], k: 2, decode_lanes: vec![] });
         assert!(matches!(
             plan_prompt_lookup_step(&lanes[..2], 8, 128, false),
             DecodeStepDispatch::FallbackDecode { reason: VerifyFallbackReason::MultiSpanRequiresHgemm, .. }
