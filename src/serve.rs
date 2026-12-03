@@ -20671,6 +20671,121 @@ mod tests {
         assert_eq!(live.pool_victims_failed.load(Ordering::Relaxed), 0);
     }
 
+    /// Serve loop over the stub engine with `--kv-stitch` on: a lane reaches a stitch the pool cannot hold (ten
+    /// `Full` blocks at once, beside its donor, with eight or fewer free) while another lane decodes. The stitch
+    /// is an optimisation: the lane must prefill the span instead and go on at once. It must not be held back
+    /// until the decoder ends, deferred again on every step (Emma's review, 2026-12-02).
+    #[test]
+    fn stitch_the_pool_cannot_hold_gives_way_to_prefill_at_once() {
+        fn reply_at(pos: usize) -> u32 {
+            20 + (pos % 50) as u32
+        }
+        // Distinct plain tokens (11..=105), so the only long match between prompts is the planted one.
+        fn stream(seed: u64, n: usize) -> Vec<u32> {
+            let mut x = seed;
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    11 + ((x >> 33) % 95) as u32
+                })
+                .collect()
+        }
+        const DECODER_REPLY: usize = 200;
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        // The donor's prompt seals 51 blocks (3,264 tokens) under its PROMPT start. The stitched request holds
+        // those tokens 19 positions later: one match of 3,264 tokens, stitched over [1088, 1728), ten blocks,
+        // copied (the shift is not block-aligned), so it needs ten `Full` blocks of its own.
+        let donor = stream(1, 3300);
+        let mut stitched = stream(2, 19);
+        stitched.extend_from_slice(&donor[..3264]);
+        stitched.extend(stream(3, 5));
+        // 77 `Full` slots: the donor's 51, the 17 the stitched lane holds at the stitch, and the decoder's 1 to
+        // 4 leave 8 down to 5 free. Never 10, always enough for an ordinary span (the donor's start is evictable
+        // for a span, not for a stitch from it).
+        let eng = Engine::stub_for_scheduler_verify_test(3400, n_vocab, 77, 48, reply_at);
+        let mut cache = ServeBlockCache::new();
+        cache.set_kv_stitch(true);
+        let (jtx, jrx) = channel::<Job>();
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        let decoder_done = Arc::new(AtomicBool::new(false));
+        let client = {
+            let decoder_done = decoder_done.clone();
+            std::thread::spawn(move || {
+                let admission = AdmissionGate::new(2, 2, Duration::from_secs(5));
+                let send = |seq: u64, prompt: Vec<u32>, max_gen: usize| {
+                    let (out, events) = job_events();
+                    jtx.send(Job::new(seq, Instant::now(), prompt, max_gen, 1e-3, 65, 1.0, seq, 0, 0.0, 0, out, admission.try_acquire().unwrap()))
+                        .unwrap();
+                    events
+                };
+                // What the decoder had done when this request's first reply token arrived, then its token count.
+                let read = |events: JobEvents, done: Option<Arc<AtomicBool>>, watch: Arc<AtomicBool>| {
+                    let (mut n, mut decoder_done_at_first) = (0usize, None);
+                    loop {
+                        match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+                            Ev::Tok(_) => {
+                                decoder_done_at_first.get_or_insert(watch.load(Ordering::SeqCst));
+                                n += 1;
+                            }
+                            Ev::Alive => {}
+                            Ev::Done { .. } => break,
+                            Ev::Err(e) | Ev::Failed(e) => panic!("request failed: {e}"),
+                        }
+                    }
+                    if let Some(done) = done {
+                        done.store(true, Ordering::SeqCst);
+                    }
+                    (n, decoder_done_at_first)
+                };
+                // The donor runs alone and leaves its start points behind.
+                read(send(1, donor, 2), None, decoder_done.clone());
+                let decoder = send(2, vec![30, 31, 32], DECODER_REPLY);
+                let stitched = send(3, stitched, 2);
+                let d = {
+                    let (done, watch) = (decoder_done.clone(), decoder_done.clone());
+                    std::thread::spawn(move || read(decoder, Some(done), watch))
+                };
+                let s = read(stitched, None, decoder_done.clone());
+                let d = d.join().unwrap();
+                drop(jtx);
+                (d, s)
+            })
+        };
+        let live = Arc::new(LiveCounters::default());
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            2,
+            jrx,
+            Arc::new(AtomicUsize::new(0)),
+            &metrics,
+            cache,
+            None,
+            None,
+            Arc::new(SchedulerHealth::new(Instant::now())),
+            live.clone(),
+            None,
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        let ((decoder_toks, _), (stitched_toks, decoder_done_at_first)) = client.join().unwrap();
+        assert_eq!((decoder_toks, stitched_toks), (DECODER_REPLY, 2));
+        assert_eq!(
+            live.step_pool_deferrals.load(Ordering::Relaxed),
+            0,
+            "a stitch that does not fit is given up; it must not defer its lane on every step"
+        );
+        assert_eq!(
+            decoder_done_at_first,
+            Some(false),
+            "the stitched request must reach its reply while the other lane still decodes, not after it"
+        );
+    }
+
     /// The same at the production reserve, with no test seam: both replies run 4,158 tokens (finding 2 of the
     /// 2026-12-02 review, where one of them then failed with "KV block pool exhausted (Full)").
     #[test]
