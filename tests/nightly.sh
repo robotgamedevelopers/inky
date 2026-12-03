@@ -72,6 +72,13 @@ for m5_test in \
     engine::tests::disk_tier_matches_resident_logits_across_32k_staging_resize_transition \
     engine::tests::full_attn_budget_default_bit_identical_and_pruned_4k_coherent_on_m5 \
     engine::tests::kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5 \
+    engine::kv8_tc_tests::kv8_rows_written_by_prefill_decode_with_the_cpu_row_format \
+    engine::kv8_tc_tests::kv8_tc_prefill_attention_sees_exactly_the_keys_of_every_row \
+    engine::kv8_tc_tests::kv8_tc_prefill_attention_matches_the_simdgroup_kernels_and_a_cpu_reference \
+    engine::kv8_tc_tests::kv8_tc_gpu_checks_catch_planted_kernel_slips \
+    engine::kv8_tc_tests::kv8_tc_prefill_attention_runs_lanes_of_different_lengths_in_one_batch \
+    engine::kv8_tc_tests::kv8_tc_prefill_attention_microbench \
+    engine::tests::kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5 \
     engine::tests::sparse_topk_layer2_step_encoded_ahead_matches_step_by_step_on_m5 \
     engine::tests::sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5 \
     engine::tests::sub4bit_quant_metal_kernels_match_cpu_and_save_bytes \

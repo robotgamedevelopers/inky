@@ -90,6 +90,42 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "cache_scheduler::tests::walk_cache_scheduler_propagates_trace_errors_on_every_action_and_reaches_drop_slide_spill",
         ),
         (
+            "src/engine/kv8_tc_tests.rs",
+            "kv8_rows_written_by_prefill_decode_with_the_cpu_row_format",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::kv8_rows_written_by_prefill_decode_with_the_cpu_row_format",
+        ),
+        (
+            "src/engine/kv8_tc_tests.rs",
+            "kv8_tc_gpu_checks_catch_planted_kernel_slips",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::kv8_tc_gpu_checks_catch_planted_kernel_slips",
+        ),
+        (
+            "src/engine/kv8_tc_tests.rs",
+            "kv8_tc_prefill_attention_matches_the_simdgroup_kernels_and_a_cpu_reference",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::kv8_tc_prefill_attention_matches_the_simdgroup_kernels_and_a_cpu_reference",
+        ),
+        (
+            "src/engine/kv8_tc_tests.rs",
+            "kv8_tc_prefill_attention_microbench",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::kv8_tc_prefill_attention_microbench",
+        ),
+        (
+            "src/engine/kv8_tc_tests.rs",
+            "kv8_tc_prefill_attention_runs_lanes_of_different_lengths_in_one_batch",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::kv8_tc_prefill_attention_runs_lanes_of_different_lengths_in_one_batch",
+        ),
+        (
+            "src/engine/kv8_tc_tests.rs",
+            "kv8_tc_prefill_attention_sees_exactly_the_keys_of_every_row",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::kv8_tc_prefill_attention_sees_exactly_the_keys_of_every_row",
+        ),
+        (
             "src/engine/tests.rs",
             "debug_single_token_decode_native_checkpoint",
             "tests/nightly.sh",
@@ -136,6 +172,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5",
             "tests/nightly.sh",
             "engine::tests::kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5",
+        ),
+        (
+            "src/engine/tests.rs",
+            "kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5",
+            "tests/nightly.sh",
+            "engine::tests::kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5",
         ),
         (
             "src/engine/tests.rs",
