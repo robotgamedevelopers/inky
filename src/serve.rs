@@ -6850,7 +6850,7 @@ fn fast_path_startup(
     o: &ServeOpts,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<(serde_json::Value, Vec<String>), (Vec<String>, String)> {
-    let inputs = eng.fast_path_inputs(o.no_mpp, o.dspark.is_some(), o.kv_stitch);
+    let inputs = eng.fast_path_inputs(o.dspark.is_some(), o.kv_stitch);
     fast_path_verdict(&crate::engine::fast_paths::report(&inputs), get)
 }
 

@@ -24,7 +24,9 @@ reported.
 - `/health` -> `fast_paths`: `{"paths": {id: {"on", "kind", "reason"}}, "off": N, "unaccepted": [ids], "require",
   "opt_out"}`. `kind` is `opt_out` (a switch naming the path), `default_off` (measured default, turning it on is an
   arm), `mode` (another setting, mode or the hardware rules it out) or `missing` (not implemented for this
-  combination or weight format). A gate checks `unaccepted == []`.
+  combination or weight format). A gate checks `unaccepted == []`; a `/health` without `fast_paths` is a binary
+  older than the report and fails the gate. The object is computed once at startup and does not change while the
+  server runs; ids are stable (`engine::fast_paths::IDS`), `reason` is prose for people, not for matching.
 - `INK_REQUIRE_FAST_PATHS=1`: refuse to start (exit 2) while `unaccepted` is non-empty. Default: a `WARNING` line in
   the startup block and the server starts (existing tests unchanged).
 - `INK_FAST_PATH_OPT_OUT=id,id`: accept these ids as deliberate (e.g. `--exact` runs:

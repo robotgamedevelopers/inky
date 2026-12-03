@@ -12032,7 +12032,9 @@ pub const ARITH_ENV: [&str; 4] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC
 /// KV8 has no tensor-core decode kernels, so `INK_TC_ATTN_DEC` cannot join them and the families differ
 /// whenever prefill runs on the tensor cores.
 pub fn split_attn(hgemm: bool, exact: bool, kv8: bool, set: impl Fn(&str) -> bool) -> bool {
-    prefill_tc_attn(hgemm, exact, set("INK_NO_TC_ATTN")) && (kv8 || !set("INK_TC_ATTN_DEC"))
+    let no_tc_attn = set("INK_NO_TC_ATTN");
+    prefill_tc_attn(hgemm, exact, no_tc_attn)
+        && !fast_paths::tc_decode_attn_gate(hgemm, exact, no_tc_attn, kv8, set("INK_TC_ATTN_DEC")).is_on()
 }
 
 pub fn arith_env_override(set: impl Fn(&str) -> bool) -> bool {

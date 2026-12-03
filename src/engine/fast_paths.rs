@@ -313,11 +313,12 @@ impl Inputs {
 
 impl crate::engine::Engine {
     /// The report inputs of this loaded engine, read the way the engine reads them: its resolved settings, the
-    /// process environment, and the serve options it cannot see (`--no-mpp`, `--dspark`, `--kv-stitch`).
-    pub fn fast_path_inputs(&self, no_mpp_flag: bool, dspark: bool, kv_stitch: bool) -> Inputs {
+    /// process environment, and the serve options it cannot see (`--dspark`, `--kv-stitch`). `--no-mpp` is read from
+    /// `DISABLE_MPP`, the switch `into_engine_mode` itself read when it chose `use_mpp`.
+    pub fn fast_path_inputs(&self, dspark: bool, kv_stitch: bool) -> Inputs {
         let (chip, mem) = crate::tuning::this_machine();
         Inputs {
-            no_mpp_flag,
+            no_mpp_flag: crate::engine::DISABLE_MPP.load(std::sync::atomic::Ordering::Relaxed),
             tuning_use_mpp: crate::tuning::select(&chip, mem).use_mpp,
             use_mpp: self.use_mpp,
             hgemm: self.hgemm,
@@ -743,7 +744,8 @@ mod tests {
         ] {
             assert_eq!(off(&r, id), (OffKind::OptOut, why.to_string()), "{id}");
         }
-        // INK_NO_TC_ATTN takes TC decode with it even if INK_TC_ATTN_DEC asks for it; the cascade is not an opt-out
+        // INK_NO_TC_ATTN takes TC decode with it even if INK_TC_ATTN_DEC asks for it, and the report names that switch:
+        // it opts out of tensor-core attention, prefill and decode alike
         i.env.tc_attn_dec = true;
         assert_eq!(off(&report(&i), "tc_decode_attn"), (OffKind::OptOut, "INK_NO_TC_ATTN".into()));
     }
@@ -774,6 +776,12 @@ mod tests {
                 crate::engine::prefill_tc_attn(hgemm, exact, no_tc) && !kv8 && dec
             );
             assert_eq!(hgemm_gate(b(0), b(1), b(2)).is_on(), crate::engine::Engine::resolve_effective_hgemm(b(0), b(1), b(2)));
+            // `ArithKnobs::split_attn` now derives from the decode gate; it keeps its old formula
+            let set = |name: &str| (name == "INK_NO_TC_ATTN" && no_tc) || (name == "INK_TC_ATTN_DEC" && dec);
+            assert_eq!(
+                crate::engine::split_attn(hgemm, exact, kv8, set),
+                crate::engine::prefill_tc_attn(hgemm, exact, no_tc) && (kv8 || !dec)
+            );
         }
     }
 
