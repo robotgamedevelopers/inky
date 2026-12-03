@@ -1676,6 +1676,13 @@ pub struct ServeBlockCache {
     approx_per_scope: HashMap<u64, usize>,
     max_approx_starts_per_scope: usize,
     stitch_index: HashMap<(u64, u64), Vec<(SealedId, u32)>>,
+    /// The zero-filled `Window` guard slots stitched lanes hold across their trailing window, as
+    /// `(slot, generation)` ([`Self::finish_binding_stitched_lane`]). A guard is sealed and live like a
+    /// block of K/V, but no lane computed it: it stands in for one lane's healing ramp only. So it is
+    /// never a block's `Window` handle in `EntryTree`, never retained in `starts` or `spill_store`, and
+    /// never bound in place of a block a lane computed. A released guard is dropped when the next one is
+    /// taken or on shutdown; a generation is never reissued, so one that lingers until then matches nothing.
+    stitch_guards: Vec<(Slot, u32)>,
     ikv_namespace: u64,
     ikv_catalog: Option<Arc<crate::ikv::IkvCatalog>>,
     ikv_stage_worker: Option<IkvStageWorker>,
@@ -1734,6 +1741,7 @@ impl ServeBlockCache {
             approx_per_scope: HashMap::new(),
             max_approx_starts_per_scope: DEFAULT_MAX_APPROX_STARTS_PER_SCOPE,
             stitch_index: HashMap::new(),
+            stitch_guards: Vec::new(),
             ikv_namespace: 0,
             ikv_catalog: None,
             ikv_stage_worker: None,
@@ -1966,6 +1974,16 @@ impl ServeBlockCache {
         self.retained_host_bytes
     }
 
+    /// Whether `e` is a stitch guard slot (`stitch_guards`): zeros no lane computed.
+    fn is_stitch_guard(&self, e: BlockEntry) -> bool {
+        e.kind() == BlockKind::Window && self.stitch_guards.contains(&(e.slot(), e.generation()))
+    }
+
+    /// Live, sealed, and computed by a lane (never a zero stitch guard).
+    fn entry_is_valid_kv(&self, pools: &BlockPools, kind: BlockKind, e: BlockEntry) -> bool {
+        !self.is_stitch_guard(e) && entry_is_live_sealed(pools, kind, e)
+    }
+
     fn insert_and_pin_approx_block(
         &mut self,
         pools: &BlockPools,
@@ -1977,24 +1995,27 @@ impl ServeBlockCache {
     ) -> Option<SealedId> {
         let bi = BlockIndex::new(b as u32);
         let fe = tbl.get(BlockKind::Full, bi).ok().flatten()?;
-        if !entry_is_live_sealed(pools, BlockKind::Full, fe) {
+        if !self.entry_is_valid_kv(pools, BlockKind::Full, fe) {
             return None;
         }
+        // After a stitch the lane's `Window` entry for a stitched block is its zero guard. The block is
+        // published with no `Window` handle then: a later lane that prefills the block installs its own.
         let we = tbl
             .get(BlockKind::Window, bi)
             .ok()
             .flatten()
-            .filter(|&w| entry_is_live_sealed(pools, BlockKind::Window, w));
+            .filter(|&w| self.entry_is_valid_kv(pools, BlockKind::Window, w));
         let blk_toks = &toks[b * BLOCK..(b + 1) * BLOCK];
         let id = self.tree.insert_in_namespace(ns, parent, b * BLOCK, blk_toks, BlockHandles::new(fe, we)).ok()?;
         if let Some(canon) = self.tree.handle(id) {
-            let full_stale = !entry_is_live_sealed(pools, BlockKind::Full, canon.full());
+            let full_stale = !self.entry_is_valid_kv(pools, BlockKind::Full, canon.full());
             let win_stale = canon
                 .window()
-                .is_some_and(|cw| !entry_is_live_sealed(pools, BlockKind::Window, cw));
+                .is_some_and(|cw| !self.entry_is_valid_kv(pools, BlockKind::Window, cw));
             if full_stale || win_stale || (canon.window().is_none() && we.is_some()) {
                 let best_f = if full_stale { fe } else { canon.full() };
-                let _ = self.tree.set_handle(id, BlockHandles::new(best_f, we));
+                let best_w = if win_stale || canon.window().is_none() { we } else { canon.window() };
+                let _ = self.tree.set_handle(id, BlockHandles::new(best_f, best_w));
             }
         }
         if self.tree.pin(id).is_err() {
@@ -2133,7 +2154,7 @@ impl ServeBlockCache {
                     st.approx
                         && st.namespace == ns
                         && st.pos == matched.at
-                        && st.entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e))
+                        && st.entries.iter().all(|&(kind, _, e)| self.entry_is_valid_kv(pools, kind, e))
                 }
                 None => false,
             };
@@ -2914,7 +2935,7 @@ impl ServeBlockCache {
         let prefix = toks.get(..toks.len().checked_sub(1)?)?;
         let matched = self.tree.deepest_start_in_namespace(namespace, prefix);
         let st = self.starts.get(&matched.start?)?;
-        (!st.approx && st.namespace == namespace && st.entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e)))
+        (!st.approx && st.namespace == namespace && st.entries.iter().all(|&(kind, _, e)| self.entry_is_valid_kv(pools, kind, e)))
             .then_some(st)
     }
 
@@ -3106,7 +3127,7 @@ impl ServeBlockCache {
                 Some(st) => {
                     debug_assert_eq!(st.pos, matched.at);
                     !st.approx && st.namespace == namespace
-                        && st.entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e))
+                        && st.entries.iter().all(|&(kind, _, e)| self.entry_is_valid_kv(pools, kind, e))
                 }
                 None => false,
             };
@@ -3229,7 +3250,7 @@ impl ServeBlockCache {
                     Some(st) => {
                         debug_assert_eq!(st.pos, in_ram.at);
                         !st.approx && st.namespace == namespace
-                            && st.entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e))
+                            && st.entries.iter().all(|&(kind, _, e)| self.entry_is_valid_kv(pools, kind, e))
                     }
                     None => false,
                 };
@@ -3291,7 +3312,7 @@ impl ServeBlockCache {
         let st = self.starts.get(&sid)?;
         debug_assert_eq!(st.pos, matched.at);
         let all_live =
-            !st.approx && st.namespace == namespace && st.entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e));
+            !st.approx && st.namespace == namespace && st.entries.iter().all(|&(kind, _, e)| self.entry_is_valid_kv(pools, kind, e));
         if !all_live {
             self.evict_start_inner(pools, sid, false, None, EvictCause::StaleInvalid);
             return None;
@@ -3418,6 +3439,7 @@ impl ServeBlockCache {
         restore: Option<&RestoreSource>,
     ) -> Option<SealedId> {
         if self.spill_store.is_none()
+            || st.approx
             || self.max_spilled_starts == 0
             || st.pos == 0
             || !st.pos.is_multiple_of(BLOCK)
@@ -3433,7 +3455,7 @@ impl ServeBlockCache {
         let deadline = Instant::now() + self.spill_write_timeout;
         for &(kind, _, e) in &st.entries {
             let pool = pools.of(kind);
-            if !entry_is_live_sealed(pools, kind, e) || pool.slot_raw_region(e.slot()).is_none() {
+            if !self.entry_is_valid_kv(pools, kind, e) || pool.slot_raw_region(e.slot()).is_none() {
                 return None;
             }
         }
@@ -3772,9 +3794,9 @@ impl ServeBlockCache {
                 full_e
             };
             let best_w = match (win_e_opt, canon.window()) {
-                (Some(we), Some(cw)) if cw != we && entry_is_live_sealed(pools, BlockKind::Window, cw) => Some(cw),
+                (Some(we), Some(cw)) if cw != we && self.entry_is_valid_kv(pools, BlockKind::Window, cw) => Some(cw),
                 (Some(we), _) => Some(we),
-                (None, Some(cw)) if entry_is_live_sealed(pools, BlockKind::Window, cw) => Some(cw),
+                (None, Some(cw)) if self.entry_is_valid_kv(pools, BlockKind::Window, cw) => Some(cw),
                 (None, _) => None,
             };
             if best_f != canon_f || best_w != canon.window() {
@@ -3885,7 +3907,7 @@ impl ServeBlockCache {
                     Some(st) => {
                         debug_assert_eq!(st.pos, in_ram.at);
                         !st.approx && st.namespace == namespace
-                            && st.entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e))
+                            && st.entries.iter().all(|&(kind, _, e)| self.entry_is_valid_kv(pools, kind, e))
                     }
                     None => false,
                 };
@@ -4862,8 +4884,10 @@ impl ServeBlockCache {
                         best_f = canon_f;
                         self.stats.shared_dedups += 1;
                     }
+                    // Never a stitch guard: the lane keeps the block it just computed, and the handle
+                    // update below replaces the guard in the tree.
                     if let Some(canon_w) =
-                        canon_w.filter(|&w| w != win_e && entry_is_live_sealed(pools, BlockKind::Window, w))
+                        canon_w.filter(|&w| w != win_e && self.entry_is_valid_kv(pools, BlockKind::Window, w))
                     {
                         tbl.fill(&mut pools.window, bi, canon_w.slot(), canon_w.generation())
                             .expect("share canonical window block");
@@ -4939,7 +4963,6 @@ impl ServeBlockCache {
                         check_host_budget = true;
                     }
                 } else {
-                    let cs = read_cs();
                     let mut entries = Vec::with_capacity(end / BLOCK + WINDOW / BLOCK);
                     for b in 0..(end / BLOCK) {
                         let bi = BlockIndex::new(b as u32);
@@ -4952,37 +4975,40 @@ impl ServeBlockCache {
                         let we = tbl.get(BlockKind::Window, bi).unwrap().expect("start point window block");
                         entries.push((BlockKind::Window, bi, we));
                     }
-                    for &(kind, _, e) in &entries {
-                        pools.of_mut(kind).record_mut(e.slot()).unwrap().add_ref().expect("retain start point ref");
-                        self.inc_start_slot_ref(kind, e.slot()); // MUTANT_ANCHOR_START_SLOT_REF
+                    if entries.iter().all(|&(kind, _, e)| self.entry_is_valid_kv(pools, kind, e)) {
+                        let cs = read_cs();
+                        for &(kind, _, e) in &entries {
+                            pools.of_mut(kind).record_mut(e.slot()).unwrap().add_ref().expect("retain start point ref");
+                            self.inc_start_slot_ref(kind, e.slot()); // MUTANT_ANCHOR_START_SLOT_REF
+                        }
+                        self.tree.retain_start(tip).expect("retain start in EntryTree");
+                        let st = RetainedStart {
+                            namespace: seal_ns,
+                            approx: state.approx_path,
+                            scope: state.namespace,
+                            pos: end,
+                            cs,
+                            reasons,
+                            entries,
+                            toks: if keep_toks { toks[..end].to_vec() } else { Vec::new() },
+                            last_used_tick: now,
+                            last_owner: if save_turn != 0 { state.owner } else { 0 },
+                            owner_turn: save_turn,
+                            last_used_ms: now_ms,
+                        };
+                        self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
+                        self.starts.insert(tip, st);
+                        if state.approx_path {
+                            // Never a stitch donor: stitches never chain onto stitches.
+                            self.stats.approx_starts_saved += 1;
+                            *self.approx_per_scope.entry(state.namespace).or_insert(0) += 1;
+                            self.enforce_approx_scope_cap(pools, state.namespace, Some(tip));
+                        } else {
+                            self.index_retained_start_for_stitch(tip);
+                            self.stats.start_points_saved += 1;
+                        }
+                        check_host_budget = true;
                     }
-                    self.tree.retain_start(tip).expect("retain start in EntryTree");
-                    let st = RetainedStart {
-                        namespace: seal_ns,
-                        approx: state.approx_path,
-                        scope: state.namespace,
-                        pos: end,
-                        cs,
-                        reasons,
-                        entries,
-                        toks: if keep_toks { toks[..end].to_vec() } else { Vec::new() },
-                        last_used_tick: now,
-                        last_owner: if save_turn != 0 { state.owner } else { 0 },
-                        owner_turn: save_turn,
-                        last_used_ms: now_ms,
-                    };
-                    self.retained_host_bytes = self.retained_host_bytes.saturating_add(st.host_bytes());
-                    self.starts.insert(tip, st);
-                    if state.approx_path {
-                        // Never a stitch donor: stitches never chain onto stitches.
-                        self.stats.approx_starts_saved += 1;
-                        *self.approx_per_scope.entry(state.namespace).or_insert(0) += 1;
-                        self.enforce_approx_scope_cap(pools, state.namespace, Some(tip));
-                    } else {
-                        self.index_retained_start_for_stitch(tip);
-                        self.stats.start_points_saved += 1;
-                    }
-                    check_host_budget = true;
                 }
                 if (reasons & PROMPT) != 0 && end >= state.prompt_saved_pos && self.starts.contains_key(&tip) {
                     state.prompt_saved_pos = end;
@@ -5085,15 +5111,27 @@ impl ServeBlockCache {
             for (fe, we) in entries {
                 let b = state.sealed.len();
                 let parent = if b == 0 { None } else { state.sealed.get(b - 1).copied() };
+                let we_opt = self.entry_is_valid_kv(pools, BlockKind::Window, we).then_some(we);
                 let Ok(id) = self.tree.insert_in_namespace(
                     ns,
                     parent,
                     b * BLOCK,
                     &toks[b * BLOCK..(b + 1) * BLOCK],
-                    BlockHandles::new(fe, Some(we)),
+                    BlockHandles::new(fe, we_opt),
                 ) else {
                     return;
                 };
+                if let Some(canon) = self.tree.handle(id) {
+                    let full_stale = !self.entry_is_valid_kv(pools, BlockKind::Full, canon.full());
+                    let win_stale = canon
+                        .window()
+                        .is_some_and(|cw| !self.entry_is_valid_kv(pools, BlockKind::Window, cw));
+                    if full_stale || win_stale || (canon.window().is_none() && we_opt.is_some()) {
+                        let best_f = if full_stale { fe } else { canon.full() };
+                        let best_w = if win_stale || canon.window().is_none() { we_opt } else { canon.window() };
+                        let _ = self.tree.set_handle(id, BlockHandles::new(best_f, best_w));
+                    }
+                }
                 if self.tree.pin(id).is_err() {
                     return;
                 }
@@ -5152,7 +5190,7 @@ impl ServeBlockCache {
             let Some(we) = tbl.get(BlockKind::Window, bi).ok().flatten() else { return };
             entries.push((BlockKind::Window, bi, we));
         }
-        if !entries.iter().all(|&(kind, _, e)| entry_is_live_sealed(pools, kind, e)) {
+        if !entries.iter().all(|&(kind, _, e)| self.entry_is_valid_kv(pools, kind, e)) {
             return;
         }
         for &(kind, _, e) in &entries {
@@ -5396,7 +5434,7 @@ impl ServeBlockCache {
                     let Some(st) = self.starts.get(&sid) else {
                         continue;
                     };
-                    if st.namespace != namespace || src_anchor + BLOCK > st.toks.len() {
+                    if st.approx || st.namespace != namespace || src_anchor + BLOCK > st.toks.len() {
                         continue;
                     }
                     if st.toks[src_anchor..src_anchor + BLOCK] != toks[i..i + BLOCK] {
@@ -5500,6 +5538,9 @@ impl ServeBlockCache {
                 w_rec.set_length(BLOCK as u32).expect("set zeroed window length");
                 w_rec.seal();
             }
+            let window = &pools.window;
+            self.stitch_guards.retain(|&(s, g)| window.record(s).is_ok_and(|r| r.generation() == g && r.refs() > 0));
+            self.stitch_guards.push((w_slot, w_gen));
             for bi in missing_win_blks {
                 tbl.fill(&mut pools.window, bi, w_slot, w_gen).expect("bind zeroed window slot for stitch healing");
             }
@@ -5862,6 +5903,7 @@ impl ServeBlockCache {
                     let src_end = src_start + n_stitch_blks * BLOCK;
                     let full_cnt = st.pos / BLOCK;
                     if st.namespace != state.namespace // MUTANT_ANCHOR_STITCH_APPLY_NS_ZC
+                        || st.approx
                         || src_end > st.toks.len()
                         || st.entries.len() < full_cnt
                         || st.toks[src_start..src_end] != toks[plan.stitch_start..plan.heal_start]
@@ -5918,6 +5960,7 @@ impl ServeBlockCache {
                     let src_end = src_start + n_stitch_blks * BLOCK;
                     let full_cnt = st.pos / BLOCK;
                     if st.namespace != state.namespace
+                        || st.approx
                         || src_end > st.toks.len()
                         || st.entries.len() < full_cnt
                         || st.toks[src_start..src_end] != toks[plan.stitch_start..plan.heal_start]
@@ -6188,6 +6231,8 @@ impl ServeBlockCache {
     pub fn shutdown(&mut self, pools: &mut BlockPools) {
         self.cancel_all_restores(pools);
         while self.evict_one_lru_start_with_cause(pools, false, None, EvictCause::Shutdown) {}
+        let window = &pools.window;
+        self.stitch_guards.retain(|&(s, g)| window.record(s).is_ok_and(|r| r.generation() == g && r.refs() > 0));
         self.latest_owner_turn.clear();
         self.owner_prior.clear();
         self.prior_checkpoint_owners.clear();
@@ -6276,7 +6321,7 @@ impl ServeBlockCache {
                 all_start_entries_live_sealed = false;
             }
             for &(kind, _, e) in &st.entries {
-                if !entry_is_live_sealed(pools, kind, e) {
+                if !self.entry_is_valid_kv(pools, kind, e) {
                     all_start_entries_live_sealed = false;
                 }
                 let idx = e.slot().pool_index().get() as usize;
