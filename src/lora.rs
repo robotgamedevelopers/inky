@@ -344,6 +344,80 @@ impl LoraAdapter {
     }
 }
 
+/// The adapter on the GPU: its packed fp32 image (buffer 15 of `k_lora_a` / `k_lora_b`) and the rank-space scratch
+/// (buffer 16), grown with the batch arena (`Engine::ensure_batch`, when nothing is in flight).
+pub struct LoraGpu {
+    pub w: crate::metal::Buf,
+    pub scratch: std::cell::RefCell<crate::metal::Buf>,
+    /// floats the scratch holds
+    pub scratch_cap: std::cell::Cell<usize>,
+    pub scale: f32,
+    pub slots: Vec<[LoraSlot; 4]>,
+    pub fingerprint: u64,
+}
+
+impl LoraGpu {
+    pub fn new(gpu: &crate::metal::Gpu, ad: &LoraAdapter, rows: usize) -> LoraGpu {
+        let (img, slots) = ad.pack();
+        let bytes: Vec<u8> = img.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let cap = scratch_floats(rows);
+        LoraGpu {
+            w: gpu.buffer_with(&bytes),
+            scratch: std::cell::RefCell::new(gpu.buffer(cap * 4)),
+            scratch_cap: std::cell::Cell::new(cap),
+            scale: ad.scale,
+            slots,
+            fingerprint: ad.fingerprint(),
+        }
+    }
+
+    /// Grow the scratch for batches of `rows` rows. Nothing may be in flight on the GPU (command buffers do not
+    /// retain it).
+    pub fn reserve_rows(&self, gpu: &crate::metal::Gpu, rows: usize) {
+        let need = scratch_floats(rows);
+        if need > self.scratch_cap.get() {
+            *self.scratch.borrow_mut() = gpu.buffer(need * 4);
+            self.scratch_cap.set(need);
+        }
+    }
+
+    /// `INK_LORA`'s adapter for a model whose layer `l` has projections of `(inputs, outputs)` `dims(l, proj)`, or
+    /// `None` when `INK_LORA` is unset or empty.
+    pub fn from_env(
+        gpu: &crate::metal::Gpu,
+        n_layers: usize,
+        dims: impl Fn(usize, Proj) -> (usize, usize),
+        rows: usize,
+    ) -> io::Result<Option<LoraGpu>> {
+        let Some(path) = std::env::var_os("INK_LORA").filter(|p| !p.is_empty()) else { return Ok(None) };
+        let (e, q_dim) = dims(0, Proj::Q);
+        let (_, kv_dim) = dims(0, Proj::K);
+        let ad = LoraAdapter::load(Path::new(&path), n_layers, e, q_dim, kv_dim)?;
+        for (l, ms) in ad.layers.iter().enumerate() {
+            for (p, m) in PROJS.iter().zip(ms) {
+                let (k, nout) = dims(l, *p);
+                if (m.k, m.nout) != (k, nout) {
+                    return Err(bad(format!("{}: the GGUF has {k} inputs x {nout} outputs, the adapter {} x {}", p.gguf_name(l), m.k, m.nout)));
+                }
+            }
+        }
+        let g = LoraGpu::new(gpu, &ad, rows);
+        gpu.pso("k_lora_a");
+        gpu.pso("k_lora_b");
+        eprintln!(
+            "[inky] INK_LORA: {} (rank {}, alpha {}, scale {}, {} matrices, {:.1} MiB fp32) on q/k/v/o of {} layers",
+            ad.source,
+            ad.rank,
+            ad.alpha,
+            ad.scale,
+            4 * ad.layers.len() * 2,
+            (g.slots.iter().flatten().map(|s| (s.k + s.nout) as usize).sum::<usize>() * MAX_RANK * 4) as f64 / (1 << 20) as f64,
+            ad.layers.len()
+        );
+        Ok(Some(g))
+    }
+}
+
 /// Where one matrix pair lives in the packed image (offsets in floats).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoraSlot {
@@ -353,6 +427,7 @@ pub struct LoraSlot {
     pub nout: u32,
 }
 
+#[cfg(test)]
 /// CPU reference of one projection's update on `rows` rows of `x` (`[rows][k]`): `scale * B (A x)` in f64.
 pub fn reference_delta(m: &LoraMat, rank: usize, scale: f64, x: &[f32], rows: usize) -> Vec<f64> {
     let mut out = vec![0.0f64; rows * m.nout];
@@ -532,7 +607,7 @@ mod tests {
 
     #[test]
     fn scratch_holds_four_jobs_of_partials() {
-        for rows in [1, 7, 8, 9, 63, 64, 65, 200, 4096] {
+        for rows in [1usize, 7, 8, 9, 63, 64, 65, 200, 4096] {
             assert!(4 * rows.div_ceil(ROWS_PER_TG) * ROWS_PER_TG * MAX_RANK * KSPLIT <= scratch_floats(rows));
         }
         assert!(2304 % (8 * KSPLIT) == 0 && 3072 % (8 * KSPLIT) == 0);

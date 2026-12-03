@@ -176,12 +176,13 @@ impl PreparedModel {
             String::new()
         };
         let src = format!(
-            "{}{}{}\n{}\n{}",
+            "{}{}{}\n{}\n{}\n{}",
             kv_header,
             if !use_mpp { "#define NO_MPP 1\n" } else { "" },
             include_str!("../kernels.metal"),
             include_str!("../prefill.metal"),
-            include_str!("../bench_kernels.metal")
+            include_str!("../bench_kernels.metal"),
+            include_str!("../lora.metal")
         );
         let kvb = mode.kvb_tag() as usize;
         let kv_row_bytes = mode.row_bytes() as usize;
@@ -191,6 +192,24 @@ impl PreparedModel {
         }
         let w = gpu.buffer_nocopy(self.g.ptr(), self.g.map_len());
         let pbuf = gpu.buffer_with(&self.pb.data);
+        let lora = {
+            use crate::lora::Proj;
+            let layers = &self.layers;
+            crate::lora::LoraGpu::from_env(
+                &gpu,
+                layers.len(),
+                |l, p| {
+                    let w = match p {
+                        Proj::Q => &layers[l].wq,
+                        Proj::K => &layers[l].wk,
+                        Proj::V => &layers[l].wv,
+                        Proj::O => &layers[l].wo,
+                    };
+                    (w.k as usize, w.rows as usize)
+                },
+                64,
+            )?
+        };
 
         let max_split = super::split_scratch_slots(self.max_ctx);
         let ar = Arena::new(max_split, N_VOCAB_PAD);
@@ -232,6 +251,7 @@ impl PreparedModel {
             decode_splits: tuning.decode_splits,
             tensor: use_mpp,
             hgemm: Engine::resolve_effective_hgemm(use_mpp, std::env::var_os("INK_NO_HGEMM").is_some(), true),
+            lora,
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(),
             sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),

@@ -1047,6 +1047,120 @@ struct HSeg {
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+struct LoraAJob {
+    at_off: u32,
+    x_off: u32,
+    x_stride: u32,
+    x_half: u32,
+    k: u32,
+    rows: u32,
+    rows_pad: u32,
+    u_off: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LoraAArgs {
+    njobs: u32,
+    ksplit: u32,
+    pad: [u32; 2],
+    job: [LoraAJob; 4],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LoraBJob {
+    b_off: u32,
+    u_off: u32,
+    y_off: u32,
+    y_stride: u32,
+    y_half: u32,
+    nout: u32,
+    rows: u32,
+    rows_pad: u32,
+    tile0: u32,
+    pad: [u32; 3],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LoraBArgs {
+    njobs: u32,
+    ksplit: u32,
+    scale: f32,
+    pad: u32,
+    job: [LoraBJob; 4],
+}
+/// One runtime-LoRA update (`Engine::lora_apply`): projection `proj` of the layer reads `rows` rows of `x` (row stride
+/// `x_stride` elements, half when `x_half`) and adds into `y` (row stride `y_stride` elements, half when `y_half`).
+/// Offsets are in floats of the activation arena.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LoraJob {
+    pub proj: crate::lora::Proj,
+    pub x_off: u32,
+    pub x_stride: u32,
+    pub x_half: bool,
+    pub y_off: u32,
+    pub y_stride: u32,
+    pub y_half: bool,
+    pub rows: usize,
+}
+/// The two dispatches of one runtime-LoRA update (`Engine::lora_apply`).
+pub(crate) struct LoraPlan {
+    a: LoraAArgs,
+    b: LoraBArgs,
+    row_tiles: usize,
+    out_tiles: usize,
+    njobs: usize,
+    /// rank-space scratch floats the jobs' partials take
+    u_floats: usize,
+}
+
+impl LoraPlan {
+    fn new(slots: &[crate::lora::LoraSlot; 4], scale: f32, jobs: &[LoraJob]) -> LoraPlan {
+        use crate::lora::{KSPLIT, MAX_RANK, ROWS_PER_TG};
+        assert!(!jobs.is_empty() && jobs.len() <= 4);
+        let mut a = LoraAArgs { njobs: jobs.len() as u32, ksplit: KSPLIT as u32, ..Default::default() };
+        let mut b = LoraBArgs { njobs: jobs.len() as u32, ksplit: KSPLIT as u32, scale, ..Default::default() };
+        let (mut u, mut tiles, mut row_tiles) = (0usize, 0u32, 0usize);
+        for (i, j) in jobs.iter().enumerate() {
+            let s = slots[j.proj.index()];
+            assert!(s.k as usize % (8 * KSPLIT) == 0, "LoRA: k = {} does not split into {} slices", s.k, 8 * KSPLIT);
+            let rows_pad = j.rows.div_ceil(ROWS_PER_TG) * ROWS_PER_TG;
+            a.job[i] = LoraAJob {
+                at_off: s.at_off,
+                x_off: j.x_off,
+                x_stride: j.x_stride,
+                x_half: j.x_half as u32,
+                k: s.k,
+                rows: j.rows as u32,
+                rows_pad: rows_pad as u32,
+                u_off: u as u32,
+            };
+            b.job[i] = LoraBJob {
+                b_off: s.b_off,
+                u_off: u as u32,
+                y_off: j.y_off,
+                y_stride: j.y_stride,
+                y_half: j.y_half as u32,
+                nout: s.nout,
+                rows: j.rows as u32,
+                rows_pad: rows_pad as u32,
+                tile0: tiles,
+                pad: [0; 3],
+            };
+            u += KSPLIT * rows_pad * MAX_RANK;
+            tiles += s.nout.div_ceil(256);
+            row_tiles = row_tiles.max(rows_pad / ROWS_PER_TG);
+        }
+        LoraPlan { a, b, row_tiles, out_tiles: tiles as usize, njobs: jobs.len(), u_floats: u }
+    }
+    fn grid_a(&self) -> (usize, usize, usize) {
+        (self.row_tiles, self.njobs, crate::lora::KSPLIT)
+    }
+    fn grid_b(&self) -> (usize, usize, usize) {
+        (self.out_tiles, self.row_tiles, 1)
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct GemmHArgs {
     nseg: u32,
     t: u32,
@@ -2003,6 +2117,9 @@ pub struct Engine {
     pub decode_splits: usize,
     pub tensor: bool,
     pub hgemm: bool,
+    /// `INK_LORA`: a runtime LoRA added beside the attention projections of the batched path (`lora.rs`); `None`
+    /// dispatches nothing extra.
+    pub(crate) lora: Option<crate::lora::LoraGpu>,
     sep_comb: bool,
     sep_topk: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
@@ -3674,8 +3791,12 @@ impl Engine {
         )
     }
     /// Deterministic 64-bit GGUF identity fingerprint of this loaded model.
+    /// With `INK_LORA`, the adapter's identity is mixed in: no cache made without it (or with another) is reused.
     pub fn model_fingerprint(&self) -> u64 {
-        self.g.fingerprint_u64()
+        match &self.lora {
+            None => self.g.fingerprint_u64(),
+            Some(lo) => self.g.fingerprint_u64() ^ lo.fingerprint.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17),
+        }
     }
 
     /// Whether Metal 4 MPP kernels will be compiled for `(no_mpp_flag, tuning_use_mpp)` under the active env.
@@ -4929,6 +5050,9 @@ impl Engine {
         let nb = BArena::new(self.ar.total, t, self.hgemm, self.kv_mode().kvb_tag() as usize, self.vocab_pad(), self.max_ctx);
         self.realloc_act(nb.end as usize * 4);
         self.ba.set(nb);
+        if let Some(lo) = &self.lora {
+            lo.reserve_rows(&self.gpu, t);
+        }
     }
     /// Give the batch arena back (the decode arena and the last logits stay). Nothing may be in flight on the GPU.
     pub fn release_batch(&self) {
@@ -6213,6 +6337,28 @@ impl Engine {
             self.go(e, cls, kname, &a, (1, tiles as usize, 1), 128);
         }
     }
+    /// Runtime LoRA (`INK_LORA`): `y += scale * B (A x)` for each job, on layer `ip`'s adapter, in two dispatches
+    /// (`k_lora_a`: the rank-32 projections as fixed-order k-slice partials; `k_lora_b`: their sum, `B`, the add)
+    /// with a barrier after each. Nothing without an adapter.
+    pub(crate) fn lora_apply(&self, e: &Enc, cls: u32, ip: usize, jobs: &[LoraJob]) {
+        let Some(lo) = &self.lora else { return };
+        let plan = LoraPlan::new(&lo.slots[ip], lo.scale, jobs);
+        assert!(
+            plan.u_floats <= lo.scratch_cap.get(),
+            "LoRA scratch holds {} floats, a batch of {} row tiles needs {}",
+            lo.scratch_cap.get(),
+            plan.row_tiles,
+            plan.u_floats
+        );
+        if plan.row_tiles == 0 || self.skip.get() & (1 << cls) != 0 {
+            return;
+        }
+        e.buf(&lo.w, 0, 15);
+        e.buf(&lo.scratch.borrow(), 0, 16);
+        self.go(e, cls, "k_lora_a", &plan.a, plan.grid_a(), 256);
+        self.go(e, cls, "k_lora_b", &plan.b, plan.grid_b(), 256);
+    }
+
     fn hseg(w: &QW, xh: u32, out: u32) -> HSeg {
         HSeg {
             w_lo: w.off as u32,
@@ -6393,6 +6539,10 @@ impl Engine {
         va: &mut VecAlloc,
         pinned: &[usize],
     ) -> usize {
+        assert!(
+            self.lora.is_none(),
+            "INK_LORA applies on the batched span path (encode_spans / encode_decode / verify); the single-stream path has no LoRA"
+        );
         let n = lanes.len();
         let tot = self.ar.total;
         let at = |j: usize| self.abase.set(start + j as u32 * tot);
@@ -6903,6 +7053,7 @@ impl Engine {
             decode_splits: 8,
             tensor: true,
             hgemm: true,
+            lora: None,
             sep_comb: true,
             sep_topk: false,
             tail: Cell::new(true),
@@ -8785,6 +8936,29 @@ impl Engine {
         } else {
             self.gemm(e, C_QKV, &segs, t);
         }
+        if self.lora.is_some() {
+            // runtime LoRA beside q (query rows [ts, t)), k and v (all rows), on the inputs and outputs the GEMMs used
+            use crate::lora::Proj;
+            let (qd, kvd) = ((NH * HD) as u32, (NKV * HD) as u32);
+            let jobs = if self.hgemm {
+                let xi: [usize; 3] = if ctl.is_some() || !l.swa { [0, 1, 2] } else { [0, 0, 0] };
+                let qh = hatt && qgh;
+                let x = |j: usize, rows0: usize| b.xh[xi[j]] + (rows0 * E / 2) as u32;
+                [
+                    LoraJob { proj: Proj::Q, x_off: x(0, ts), x_stride: es, x_half: true, y_off: if qh { sh(b.q, NH * HD / 2) } else { sh(b.q, NH * HD) }, y_stride: qd, y_half: qh, rows: n },
+                    LoraJob { proj: Proj::K, x_off: x(1, 0), x_stride: es, x_half: true, y_off: b.k, y_stride: kvd, y_half: false, rows: t },
+                    LoraJob { proj: Proj::V, x_off: x(2, 0), x_stride: es, x_half: true, y_off: b.v, y_stride: kvd, y_half: false, rows: t },
+                ]
+            } else {
+                debug_assert!(ts == 0);
+                [
+                    LoraJob { proj: Proj::Q, x_off: xin[0], x_stride: es, x_half: false, y_off: b.q, y_stride: qd, y_half: false, rows: t },
+                    LoraJob { proj: Proj::K, x_off: xin[1], x_stride: es, x_half: false, y_off: b.k, y_stride: kvd, y_half: false, rows: t },
+                    LoraJob { proj: Proj::V, x_off: xin[2], x_stride: es, x_half: false, y_off: b.v, y_stride: kvd, y_half: false, rows: t },
+                ]
+            };
+            self.lora_apply(e, C_QKV, ip, &jobs);
+        }
         // ---- K/V conv + cache write, Q/R prep, attention: span by span, each with its lane's cache and convolution rows.
         // Sliding-window layers: a span attends through a linear scratch [window history | span keys] in the arena (reused by
         // the next span: every dispatch ends with a barrier), and the ring (exactly one window) only receives the last window
@@ -9530,6 +9704,16 @@ impl Engine {
             self.gemm_h_dec(e, C_WO, &[Engine::hseg(&l.wo, sh(b.agh, NH * HD / 2), sh(b.wo_y, E))], n, Self::want_decode_sized(dec, self.verify_record.get(), n));
         } else {
             self.gemm(e, C_WO, &[Engine::gseg(&l.wo, b.attn_g, b.wo_y)], t);
+        }
+        if self.lora.is_some() {
+            use crate::lora::Proj;
+            let qd = (NH * HD) as u32;
+            let job = if self.hgemm {
+                LoraJob { proj: Proj::O, x_off: sh(b.agh, NH * HD / 2), x_stride: qd, x_half: true, y_off: sh(b.wo_y, E), y_stride: es, y_half: false, rows: n }
+            } else {
+                LoraJob { proj: Proj::O, x_off: b.attn_g, x_stride: qd, x_half: false, y_off: b.wo_y, y_stride: es, y_half: false, rows: t }
+            };
+            self.lora_apply(e, C_WO, ip, &[job]);
         }
         let block_start = ip.is_multiple_of(BLOCK);
         let mut live: Vec<usize> = blocks.clone();
@@ -11423,6 +11607,10 @@ impl<'a> Run<'a> {
         pinned: &[usize],
         dry_state: bool,
     ) -> usize {
+        assert!(
+            self.lora.is_none(),
+            "INK_LORA applies on the batched span path (encode_spans / encode_decode / verify); the single-stream path has no LoRA"
+        );
         if !dry_state {
             if self.done.get() >= self.stop.get() {
                 return cur;
@@ -12905,6 +13093,9 @@ mod sampling_tests;
 
 #[cfg(test)]
 mod kv8_tc_tests;
+
+#[cfg(test)]
+mod lora_tests;
 
 #[cfg(test)]
 mod tests;
