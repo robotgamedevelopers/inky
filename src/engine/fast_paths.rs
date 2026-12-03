@@ -733,6 +733,20 @@ mod tests {
     }
 
     #[test]
+    fn tail_trim_step_is_the_gate_on_prefill_steps() {
+        for (hgemm, tail) in [(true, true), (true, false), (false, true), (false, false)] {
+            let on = tail_trim_gate(hgemm, tail).is_on();
+            assert_eq!(tail_trim_step(hgemm, tail, false, false), on);
+            assert!(!tail_trim_step(hgemm, tail, true, false), "a decode step");
+            assert!(!tail_trim_step(hgemm, tail, false, true), "verify needs every row");
+        }
+        assert_eq!(tail_trim_start(1), 0);
+        assert_eq!(tail_trim_start(TAIL_MIN_T), 0);
+        assert_eq!(tail_trim_start(TAIL_MIN_T + 1), TAIL_MIN_T + 1 - TAIL_ROWS);
+        assert_eq!(tail_trim_start(4096), 4096 - TAIL_ROWS);
+    }
+
+    #[test]
     fn layout_probe_failure_is_named() {
         let mut i = Inputs::serve_default();
         i.hgemm = false;
