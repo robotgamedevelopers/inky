@@ -343,7 +343,8 @@ pub fn expected_accepted(r: f64, k: usize) -> f64 {
 /// where `E_i` is [`expected_accepted`] at lane `i`'s recent rate (lanes without a draft add nothing); a
 /// decode step emits `L`. The gate picks the smallest `k` in `1..=k_max` with the most tokens per unit cost,
 /// and verifies only when that beats decode. After [`PROBE_EVERY`] declines in a row it verifies anyway at
-/// that `k`, so lanes whose drafts were judged too weak are measured again.
+/// that `k`, so lanes whose drafts were judged too weak are measured again. `row_cost == 0` is the gate off:
+/// every planned step verifies at the planner's `k`.
 #[derive(Clone, Debug)]
 pub struct CostGate {
     pub row_cost: f64,
@@ -353,17 +354,6 @@ pub struct CostGate {
 impl CostGate {
     pub fn new(row_cost: f64) -> Self {
         Self { row_cost, declined: 0 }
-    }
-
-    /// `INK_PL_ROW_COST`: unset is [`DEFAULT_ROW_COST`]; otherwise a finite number `>= 0`.
-    pub fn row_cost_from_env(v: Result<String, std::env::VarError>) -> Result<f64, String> {
-        match v {
-            Err(_) => Ok(DEFAULT_ROW_COST),
-            Ok(s) => match s.trim().parse::<f64>() {
-                Ok(c) if c.is_finite() && c >= 0.0 => Ok(c),
-                _ => Err(format!("INK_PL_ROW_COST={s:?} is not a number >= 0")),
-            },
-        }
     }
 
     /// Tokens per decode-step cost of a verify step at `k` (`1.0` per lane is what decode gives).
@@ -378,6 +368,10 @@ impl CostGate {
     pub fn decide(&mut self, rates: &[Option<f64>], k_max: usize) -> Option<usize> {
         if k_max == 0 || rates.is_empty() {
             return None;
+        }
+        if self.row_cost == 0.0 {
+            // Gate off: every planned verify runs at the planner's k (the behaviour before the gate).
+            return Some(k_max);
         }
         let mut best = (1, self.yield_at(rates, 1));
         for k in 2..=k_max {
@@ -716,6 +710,110 @@ mod tests {
         // A subtler slip (accept with p(d) squared-root, i.e. too often) is caught as well.
         let lenient = |pd: f32, u: f32| u < pd.sqrt();
         assert!(tvd(&onehot_output_dist(&p, 0, 400, lenient), &p) > 0.1);
+    }
+
+    #[test]
+    fn accept_stats_start_at_the_prior_and_follow_recent_rounds() {
+        let mut st = AcceptStats::default();
+        assert_eq!(st.rate(), 0.75);
+        // Full rounds raise it, empty rounds lower it.
+        st.record(4, 4);
+        assert_eq!(st.rate(), 7.0 / 8.0);
+        st.record(0, 4);
+        assert_eq!(st.rate(), 7.0 / 9.0);
+        // A long run of misses drives it towards 0, the window halves the counts, and it never reaches 0
+        // (so a zero-cost gate always verifies); a run of hits brings it back within the window.
+        for _ in 0..500 {
+            st.record(0, 4);
+        }
+        assert!(st.acc + st.rej <= ACCEPT_WINDOW && st.rate() > 0.0 && st.rate() < 0.05, "{st:?}");
+        for _ in 0..40 {
+            st.record(4, 4);
+        }
+        assert!(st.rate() > 0.9, "{st:?}");
+    }
+
+    #[test]
+    fn lane_lookup_is_owned_by_one_request_and_released_empty() {
+        let mut l = LaneLookup::default();
+        let a = [1, 2, 3, 1, 2];
+        assert_eq!(l.propose(7, &a, 1).unwrap().tokens, vec![3]);
+        l.record(0, 4);
+        l.record(0, 4);
+        assert!(l.rate() < 0.75);
+        // Another request on the lane whose history extends `a` token for token: nothing of request 7 carries
+        // over (a fresh index finds the same match from the history alone, and the estimate is the prior).
+        let b = [1, 2, 3, 1, 2, 9, 9];
+        let p = l.propose(8, &b, 1);
+        assert_eq!(l.owner(), Some(8));
+        assert_eq!(l.rate(), AcceptStats::default().rate());
+        let mut fresh = PromptLookup::new();
+        fresh.sync(&b);
+        assert_eq!(p, fresh.propose(&b, 1));
+        assert!(l.table_bytes() > 0);
+        l.release();
+        assert_eq!((l.owner(), l.table_bytes()), (None, 0));
+        assert_eq!(l.rate(), AcceptStats::default().rate());
+    }
+
+    #[test]
+    fn expected_accepted_is_the_geometric_partial_sum() {
+        assert_eq!(expected_accepted(0.5, 0), 0.0);
+        assert_eq!(expected_accepted(0.5, 3), 0.5 + 0.25 + 0.125);
+        assert_eq!(expected_accepted(1.0, 4), 4.0);
+        assert_eq!(expected_accepted(0.0, 4), 0.0);
+    }
+
+    #[test]
+    fn cost_gate_free_rows_always_verify_at_full_k() {
+        // Row cost 0 (INK_PL_ROW_COST=0) is #259: every planned verify runs at the planner's k.
+        let mut g = CostGate::new(0.0);
+        for rates in [vec![Some(0.01)], vec![Some(0.9), None, None], vec![None, Some(1e-6)]] {
+            for k in 1..=MAX_K {
+                assert_eq!(g.decide(&rates, k), Some(k), "{rates:?} k {k}");
+            }
+        }
+        assert_eq!(g.decide(&[], 4), None);
+        assert_eq!(g.decide(&[Some(0.5)], 0), None);
+    }
+
+    #[test]
+    fn cost_gate_verifies_only_when_expected_acceptance_pays_and_picks_k() {
+        let mut g = CostGate::new(0.125);
+        // One lane at 0.9: E(k) - 0.125 k peaks at the largest k (0.9^k > 0.125 up to k = 19).
+        assert_eq!(g.decide(&[Some(0.9)], 4), Some(4));
+        // One lane at 0.3: E(1) = 0.3 > 0.125, but each further row costs more than it returns.
+        let y = |k| g.yield_at(&[Some(0.3)], k);
+        assert!(y(1) > 1.0 && y(1) > y(2) && y(2) > y(3));
+        assert_eq!(g.decide(&[Some(0.3)], 4), Some(1));
+        // One lane at 0.1 does not pay even at k = 1.
+        assert_eq!(g.decide(&[Some(0.1)], 4), None);
+        // Riders dilute: a 0.5 lane pays alone, not among 7 rider lanes whose rows cost the same.
+        assert_eq!(g.decide(&[Some(0.5)], 4), Some(2));
+        let mut riders = vec![None; 7];
+        riders.push(Some(0.5));
+        assert_eq!(g.decide(&riders, 4), None);
+        // Several good lanes pay for the riders.
+        let mixed = [Some(0.8), Some(0.8), Some(0.8), None];
+        assert!(g.decide(&mixed, 4).is_some());
+    }
+
+    #[test]
+    fn cost_gate_probes_after_a_run_of_declines() {
+        let mut g = CostGate::new(0.5);
+        let weak = [Some(0.2)];
+        for step in 1..PROBE_EVERY {
+            assert_eq!(g.decide(&weak, 4), None, "step {step}");
+        }
+        // The 16th decline in a row runs as a probe at the best (cheapest) k, and the count starts again.
+        assert_eq!(g.decide(&weak, 4), Some(1));
+        assert_eq!(g.decide(&weak, 4), None);
+        // A step that pays resets the run too.
+        assert_eq!(g.decide(&[Some(0.99)], 4).map(|k| k >= 1), Some(true));
+        for _ in 1..PROBE_EVERY {
+            assert_eq!(g.decide(&weak, 4), None);
+        }
+        assert_eq!(g.decide(&weak, 4), Some(1));
     }
 
     #[test]
