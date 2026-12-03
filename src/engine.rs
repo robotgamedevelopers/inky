@@ -11704,7 +11704,7 @@ impl<'a> Run<'a> {
                             std::slice::from_raw_parts_mut(base.add(b as usize + (g * cap as usize + idx) * HD), HD)
                         };
                         let v: Vec<f32> = row.iter().map(|&h| h2f(h)).collect();
-                        if bits >= 100 {
+                        if (100..300).contains(&bits) {
                             // floating formats: 100 + m = round every value to m mantissa bits; 200 + m = the same with a 3-bit exponent
                             // (binades [0.25, 32), fixed step 2^-(m+2) below)
                             let (m, lim) = ((bits % 100) as i32, bits >= 200);

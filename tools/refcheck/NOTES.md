@@ -34,8 +34,8 @@
 - The model amplifies small perturbations. --exact prefill vs --exact decode (3e-4 relative differences in slot 0) grow
   to 14% p99 relative K/V difference by slot 11. KV8's ~1% grows to 35-40% p99. At a few positions this flips a
   confident prediction. Which positions flip depends on the rounding realization: KV8 prefill (any chunk, even 1) and
-  pooled decode flip row 1023; contiguous `check --kv8` decode and the fp16 path with emulated KV8 rounding
-  (INK_KVQ=800,800) do not.
+  pooled decode flip row 1023; contiguous `check --kv8` decode does not. (An earlier note also cited INK_KVQ=800,800 here. That run went through the
+  float-format branch of kv_quant_sim, not the KV8 emulation, so it is withdrawn; see 15:05 below.)
 - Dense check, 1100 real-text positions of long2k, pooled decode. Mean NLL of the real next token: llama.cpp 2.503,
   inky --exact 2.522, inky --kv8 2.516. KL>1 vs llama.cpp: exact 22 rows, kv8 32 rows; on those rows each side is
   right about half the time.
@@ -68,3 +68,17 @@ kv4                  16.66       12.41       13.94       12.29           -
 - llama.cpp Metal is the outlier on the long-range rows. Its CPU backend agrees with inky: row 4223 NLL Metal 5.62 /
   CPU 0.27 / inky exact 0.0002; row 7295 Metal 3.18 / CPU 0.0069; row 7167 Metal 3.13 / CPU 0.39. llama.cpp Metal vs
   CPU strided KL max 11 @7295.
+
+## 15:05 ET: fix screening by simulation is NOT usable yet
+- `kv_quant_sim` (INK_KVQ) had a dispatch bug: every code >= 100 went to the float-format branch, so the earlier
+  INK_KVQ=800 / 300+b runs were not what they claimed. Fixed: the float branch is 100..300 now.
+- With the dispatch fixed, the KV8-format variants (800 current format, 801 scale beside the row, 802 WHT + 801,
+  803 WHT + current format) hit non-finite logits partway through the decode on the --exact contiguous path, and not
+  always at the same position (run to run). 801 ran clean once and failed later. Some rows the sim touches hold
+  fp16 inf/NaN words (slot 18 pos 95: a constant vector of ~1e5 in every head), so kv_quant_sim probably addresses
+  rows that are not live K/V for some slots. It needs fixing before any fix candidate can be scored this way.
+- Because the 8K dense result (14:35) puts KV8 inside the implementation-noise envelope, the case for a format
+  change rests on the 2K sample alone. Re-score at 8K and 16K before investing in the kernels.
+- Memory cost of the candidates (analytic): scale beside the row = +2 bytes per 128-byte row (+1.6% of the KV8
+  cache; +0.8% with a 1-byte code); WHT rotation in the current format = 0 bytes (rotate K and V on write, q before
+  attention, the attention output back once per head; KV4 already does exactly this with its Rademacher signs).
