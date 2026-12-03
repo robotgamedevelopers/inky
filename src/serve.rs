@@ -23741,6 +23741,163 @@ mod tests {
         assert!(spec_steps < plain_steps, "{spec_steps} steps with drafting vs {plain_steps} without");
     }
 
+    /// One scheduler run on the stub engine (`target` decides every row's argmax): each prompt is a job
+    /// with `max` tokens at `temp` / `top_k`, run on `nlanes` lanes, and the tokens and finish reason of each.
+    /// Returns those and the verify and decode dispatch counts.
+    #[allow(clippy::type_complexity)]
+    fn run_lanes(
+        prompts: &[Vec<u32>],
+        nlanes: usize,
+        max: usize,
+        temp: f32,
+        top_k: usize,
+        target: crate::engine::TestLogitTarget,
+        rt: Option<&DsparkRuntime>,
+    ) -> (Vec<(Vec<u32>, &'static str)>, usize, usize) {
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let eng = Engine::stub_for_scheduler_dspark_test(256, tk.vocab_len(), 12, 12, target, false);
+        let (jtx, jrx) = channel::<Job>();
+        let admission = AdmissionGate::new(prompts.len(), prompts.len(), TEST_HANG_GUARD);
+        let mut rxs = Vec::new();
+        for (idx, prompt) in prompts.iter().enumerate() {
+            let (out, events) = job_events();
+            jtx.send(Job::new(
+                1 + idx as u64,
+                Instant::now(),
+                prompt.clone(),
+                max,
+                temp,
+                top_k,
+                1.0,
+                77 + idx as u64,
+                0,
+                0.0,
+                0,
+                out,
+                admission.try_acquire().unwrap(),
+            ))
+            .unwrap();
+            rxs.push(events);
+        }
+        let collector = std::thread::spawn(move || {
+            let mut outs = Vec::new();
+            for events in &rxs {
+                let mut toks = Vec::new();
+                let reason = loop {
+                    match events.recv_timeout(TEST_HANG_GUARD).unwrap() {
+                        Ev::Tok(t) => toks.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { reason, .. } => break reason,
+                        Ev::Err(e) | Ev::Failed(e) => panic!("job failed: {e}"),
+                    }
+                };
+                outs.push((toks, reason));
+            }
+            drop(jtx);
+            outs
+        });
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            nlanes,
+            jrx,
+            Arc::new(AtomicUsize::new(0)),
+            &metrics,
+            ServeBlockCache::new(),
+            None,
+            None,
+            Arc::new(SchedulerHealth::new(Instant::now())),
+            Arc::new(LiveCounters::default()),
+            rt,
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        (collector.join().unwrap(), eng.test_verify_dispatches.get(), eng.test_decode_dispatches.get())
+    }
+
+    /// The stream `pl_target` follows from position 60: repeats of `[20..=25]` with two detours, then EOS.
+    const PL_S: [u32; 25] =
+        [22, 23, 24, 25, 20, 21, 22, 23, 24, 25, 40, 41, 20, 21, 22, 23, 26, 27, 20, 21, 22, 23, 24, 25, 10];
+    fn pl_target(pos: usize) -> u32 {
+        pos.checked_sub(60).and_then(|i| PL_S.get(i).copied()).unwrap_or(10)
+    }
+    /// Three 61-token prompts: two end in a repeat of `PL_S`'s pattern (they match at once), one never matches.
+    fn pl_prompts() -> Vec<Vec<u32>> {
+        (0..3u32)
+            .map(|lane_id| {
+                if lane_id == 2 {
+                    return (0..61u32).map(|i| 44 + i).collect();
+                }
+                let mut prompt: Vec<u32> = (0..53u32).map(|i| 30 + ((i + lane_id * 7) % 40)).collect();
+                prompt.extend_from_slice(&[20, 21, 22, 23, 24, 25, 20, 21]);
+                prompt
+            })
+            .collect()
+    }
+
+    /// With `INK_PROMPT_LOOKUP` unset the scheduler is bit-identical to before prompt lookup's follow-ups
+    /// (cost gate, per-lane index retention, the shared stop list): plain decode and `--dspark` alone emit
+    /// the same tokens, finish reasons, dispatch counts and DSpark counters as the values pinned here, which
+    /// were taken on `sprint-bench/fast` at db68d85 before any of those changes. Sampled (`temp 0.8`) and
+    /// greedy runs both, so the sampler streams are covered too.
+    #[test]
+    fn prompt_lookup_unset_is_bit_identical_to_the_pinned_base() {
+        let tk = Tokenizer::for_test();
+        let n_vocab = tk.vocab_len();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("test-scratch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("pl-unset-dspark-{}.gguf", std::process::id()));
+        crate::dspark::write_suffix_dspark_gguf(&path, n_vocab, 64, 4).unwrap();
+        let drafter = crate::dspark::DsparkDrafter::load(&path, n_vocab, 64, 20).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let ds_tel = Arc::new(DsparkTelemetry::new(3));
+        let ds_rt = DsparkRuntime { drafter: Some(drafter), draft_k: 3, telemetry: ds_tel.clone(), prompt_lookup: None };
+        let prompts = pl_prompts();
+        let mut got = Vec::new();
+        // The stub engine has no GPU rejection kernel, so `--dspark` runs take the CPU path (`top_k = 65`).
+        let runs = [
+            (0.0f32, None, 30usize),
+            (1e-3, None, 30),
+            (1e-3, Some(&ds_rt), 30),
+            (0.8, None, 30),
+            (0.8, Some(&ds_rt), 30),
+            (1e-3, None, 12),
+            (1e-3, Some(&ds_rt), 12),
+        ];
+        for (temp, rt, max) in runs {
+            let (outs, verify, decode) = run_lanes(&prompts, 3, max, temp, 65, pl_target, rt);
+            let n = PL_S.len().min(max);
+            for (toks, _) in &outs {
+                assert_eq!(toks.as_slice(), &PL_S[..n], "temp {temp}, dspark {}, max {max}", rt.is_some());
+            }
+            let reasons: Vec<&str> = outs.iter().map(|o| o.1).collect();
+            got.push(format!("temp={temp} dspark={} max={max} verify={verify} decode={decode} {reasons:?}", rt.is_some()));
+        }
+        let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        got.push(format!(
+            "dspark verify_steps={} proposed={} accepted={} emitted={}",
+            ld(&ds_tel.verify_steps),
+            ld(&ds_tel.draft_tokens_proposed),
+            ld(&ds_tel.draft_tokens_accepted),
+            ld(&ds_tel.tokens_emitted_verify)
+        ));
+        let want = [
+            r#"temp=0 dspark=false max=30 verify=0 decode=24 ["stop", "stop", "stop"]"#,
+            r#"temp=0.001 dspark=false max=30 verify=0 decode=24 ["stop", "stop", "stop"]"#,
+            r#"temp=0.001 dspark=true max=30 verify=7 decode=12 ["stop", "stop", "stop"]"#,
+            r#"temp=0.8 dspark=false max=30 verify=0 decode=24 ["stop", "stop", "stop"]"#,
+            r#"temp=0.8 dspark=true max=30 verify=10 decode=11 ["stop", "stop", "stop"]"#,
+            r#"temp=0.001 dspark=false max=12 verify=0 decode=11 ["length", "length", "length"]"#,
+            r#"temp=0.001 dspark=true max=12 verify=4 decode=7 ["length", "length", "length"]"#,
+            "dspark verify_steps=39 proposed=115 accepted=86 emitted=125",
+        ];
+        assert_eq!(got, want);
+    }
+
     #[test]
     fn scheduler_dspark_batch_counters_track_multilane_verify_zero_draft_and_alloc_fallbacks() {
         let tk = Arc::new(Tokenizer::for_test());
