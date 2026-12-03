@@ -1,0 +1,85 @@
+# Fast-path audit (sprint-bench/fast @ db68d85)
+
+Every place where one setting, mode, model property or environment variable switches a speed path off, checked
+against the code on `sprint-bench/fast` at `db68d85` (2026-12-03), not against PR descriptions. Line numbers are
+for that commit.
+
+`inky serve` defaults: non-exact, **KV4** cache (`src/main.rs:895-905`: no `--kv8` and no `--exact` means
+`kv4 = true`), `--sparse-topk 128` from 64K tokens (`src/main.rs:53`, `src/engine.rs:263`), `--kv-stitch` on,
+Metal 4 tensor (MPP) kernels on M5.
+
+Column "Kind": **real** = a correctness or arithmetic constraint (the fast path would change results the mode
+promises, or cannot exist); **missing** = nobody wrote the kernel or the wiring yet; **measured** = the fast path
+exists and was measured slower, so off is the right default; **dev** = a developer A/B switch that should never be
+set in a scored run.
+
+The runtime report (`fast_paths` on `/health`, startup block in `inky serve`) is computed by
+`engine::fast_paths::report` from the same predicates the engine calls; the ids in the first column are the ids in
+that report.
+
+## 1. Gates that switch a speed path off
+
+| id | Where | Fast path lost | Switched off by | Kind | Cost when off | Fix |
+|---|---|---|---|---|---|---|
+| `mpp_tensor` | `src/engine.rs:3660` `effective_use_mpp_for_tuning`; `src/tuning.rs:80` | Every Metal 4 tensor kernel: `k_gemm_t`, `k_moe_gemm_t`, fp16 prefill (`hgemm`), tensor-core attention, grouped MoE decode | `--no-mpp`, `INKY_DISABLE_MPP=1`, `INK_NO_TENSOR`, tuning `use_mpp = false` (M1-M4, both m3-ultra tunings) | real off M5 (no tensor units); dev on M5 | everything below; whole-model multiples | none on M5; report it |
+| `hgemm` | `src/engine/model.rs:234`, `:276-282` (`layout_ok` fallback, `src/engine.rs:4999`) | fp16 prefill GEMMs, half q/gate, and everything gated on `hgemm`: TC prefill attention, tail trim, grouped MoE decode, prefill MoE specialisations | `INK_NO_HGEMM`; MPP off; tensor accumulator layout probe failing on this GPU/OS (prints one line, "using the slower prefill path") | dev / real (layout) | large; prefill path is the slow fallback | already logs; now in the report |
+| `tc_prefill_attn` | `src/engine.rs:12149` `prefill_tc_attn`, used at `:8652` and `:3694` | Tensor-core prefill attention `k_attn_tc_fixed_b` / `_blk` | `--exact`; `INK_NO_TC_ATTN`; `hgemm` off. **Not** `--kv8` any more: #234 (`ab40d02`) added KV8; the brief's `tc_attn = hatt && !kv8` is stale | real for `--exact` (prefill must write decode's bits, `decode_kv_exact_ceiling`) | +46..66 % prefill on a 21K prompt (`2c39775`); ~2.5x on KV8 before #234 | none for exact; report it |
+| `tc_decode_attn` | `src/engine.rs:8654` `tc_dec = tc_attn && !self.kv8 && INK_TC_ATTN_DEC` | Tensor-core decode attention `k_attn_tc_dec`, `_solo`, `k_attn_tc_sparse_dec`, `k_attn_tc_grp_dec` | Off by default for every cache mode (opt-in `INK_TC_ATTN_DEC`). With `--kv8` it cannot be turned on: the KV8 bodies are stubs (`src/prefill.metal:3432`, `:3715`, `:3971`, `:4211`, `#ifdef KV8 (void)...`) | **measured** (off by default: 124 vs 372 tok/s at 64 lanes, 20K, M5 Max, `2c39775`, 2026-11-29, before the solo/grouped TC decode kernels); **missing** for KV8 | none at today's default; KV8 cannot run an arm on it | KV8 bodies are being written on `rowan/fast-kv8-tc-decode` (not here). Re-measure FP16/KV4 TC decode at 16-64 lanes: the 1/3 number predates `k_attn_tc_dec_solo` / `k_attn_tc_grp_dec` |
+| `tail_trim` | `src/engine.rs:8295` | Last-layer tail trim (queries/attention/O-proj/FFN of the last layer only from row `t-8`) | `INK_NO_TAIL`; `hgemm` off; any verify step (`verify_k`, DSpark / prompt lookup: needs every row's logits, real); **a prefill step with more than one span** (`spans.len() == 1`); `t <= 16` | real for verify; **missing** for multi-span | one layer's query side of each multi-span step; under serve at width most prefill steps carry several lanes | per-span trim (each span's last 8 rows); not done here |
+| `sep_comb` | `src/engine/model.rs:235`; serve refuses at `src/engine.rs:4816` | Separate split-combine pass (needed by batched decode) | `INK_FUSE_COMB` | dev; serve refuses to start | n/a (refused) | none |
+| `fused_topk` | `src/engine/model.rs:236`, `src/engine.rs:11759`, `:11778` | Router top-k fused into the router kernel | `INK_SEP_TOPK` | dev | small | none |
+| `grouped_decode_attn` | `src/engine.rs:7957`, `build_decode_groups` `:12240` | Shared-K/V grouped decode attention (`k_attn_grp_dec`: one K/V tile read for up to 8 lanes) | `INK_NO_GRP_DEC`; a single decoding lane (`n <= 1`, nothing to share) | dev | grows with lanes sharing a prefix (`4e5d9bd`) | none |
+| `grouped_moe_decode` | `src/engine.rs:9609-9611`, `:6176` `want_decode_sized` | Right-sized single-read grouped MoE decode (`k_moe_dec_sg4/sg8`) | `INK_OLD_MOE_DEC`; `INK_NO_GRP_MOE` (cnt=1 tiles); `hgemm` off; more than `MAX_SPANS` (128) rows in the step | dev; 128 rows is a buffer bound | `41fe720`: 1.82x at 16 lanes, 2.94x at 32, 3.75x at 64 | none |
+| `decode_gemm` | `src/engine.rs:6179` `gemm_h_dec` | Decode-sized dense fp16 GEMMs (`k_gemm_dec_sg4*`) | `INK_OLD_MOE_DEC`; rows > 128; **controller-down GEMM on a verify step** (`:6044` passes `dec`, not `want_decode_sized`, so DSpark / prompt-lookup verify rows take the padded prefill GEMM there) | dev / **missing** (verify) | small (one GEMM per loop) | pass `want_decode_sized(dec, verify_record, t)` at `:6044`, after a bit-identity check |
+| `small_t_gemm` | `src/engine.rs:4851` | Metal 3 small-batch GEMMs (`k_gemm_dec`, `k_moe_gemm_dec`) | Only on the non-tensor path; `INK_NO_GEMM_DEC` | n/a on M5 (tensor path has its own kernels) | none on M5 | none |
+| `batched_mix` | `src/engine.rs:5924` | Concurrent batched mixer jobs (`k_mix_b_*`) | `INK_OLD_MIXB` | dev | unknown | none |
+| `moe_prefill_specialised` | `src/engine.rs:293-317` `moe_sg_kernel_for` | Format-specialised prefill MoE (`k_moe_sg8_gu_q4k`, ...) | `INK_GENERIC_MOE=1`; an expert tensor type outside Q4_K / Q8_0 / Q5_0 / NV4 / MX8 (**Q6_K experts fall to the generic kernel**) | dev / **missing** (Q6_K) | per-token format branches in the hottest prefill kernel | add Q6_K instances if a served file has Q6_K experts |
+| `moe_decode_specialised` | `src/engine.rs:339` `moe_dec_sg4_kernel` | Format-specialised sg4 decode MoE | expert type outside Q4_K / Q5_0 / Q8_0 / Q6_K: **NV4 and MX8 (the native formats) fall to the generic `k_moe_dec_sg4_4k`** | **missing** | unknown; decode MoE is the decode hot path | add NV4 / MX8 instances |
+| `gemm_decode_specialised` | `src/engine.rs:325` `gemm_dec_sg4_kernel` | Format-specialised dense decode GEMM | more than one segment in the GEMM (fused QKV), or a type outside Q4_K / Q6_K / Q8_0 / BF16 | **missing** | unknown | multi-segment specialisation when all segments share a type |
+| `sparse_topk` | `src/main.rs:910-934`, `:944`; `src/serve.rs:9746-9749`; `src/engine.rs:8539` | Sparse top-k full attention above `--sparse-min-ctx` (65,536) | `--exact` (real); `--full-attn-budget`; **`--dspark` silently drops the default `--sparse-topk 128`** (only an explicit `--sparse-topk` with `--dspark` is refused); verify steps never update sketches | real for exact; **missing** for DSpark (`508efef` refused it rather than wiring sketches through verify) | long-context decode attention beyond 64K: O(ctx) instead of O(budget) | wire sketch maintenance through the verify path, then allow the pair |
+| `tc_attn_row_blocks` | `src/engine.rs:12155` `prefill_attn_grid` | 16 query rows per tensor-core attention threadgroup (shared K/V reads) | `--full-attn-budget` (any value) drops to 1 row per threadgroup | **missing** | 16x more K/V reads in TC prefill attention | budget-aware row blocks |
+| `kv_stitch` | `src/main.rs:890`, `:953`; `src/serve.rs:10115` | Approximate Zero-RoPE stitched K/V reuse across turns / cartridges | `--exact` (real: approximate), `--no-kv-stitch` | real / explicit opt-out | whole-prefix re-prefill on reuse | none |
+| `kv4_dc` | `src/engine.rs:2764` | KV4 key DC-mean calibration | `INK_NO_KV4_DC` | dev (quality, not speed) | quality | none |
+| `decode_splits` | `src/engine.rs:4781` | Tuned decode split target | `INK_SPLITS` | dev | unknown | none |
+| `prefill_chunk` | `src/engine/model.rs:308` | Default prefill chunk | `INK_CHUNK` | dev | unknown | none |
+
+Things that look like gates but are not speed losses at today's defaults:
+
+- `--kv4` + `--kv8`, `--exact` + `--kv4/--kv8`: mutually exclusive cache formats, real.
+- `tc_attn_dispatch_grid` (`src/engine.rs:12177`): KV4 keeps the split-major grid because the row-major grid measured
+  slower for KV4 (#258). A per-mode choice, not a lost path.
+- `MAX_SPANS = 128` (`src/engine.rs:54`): the batch-arena bound; `--lanes` above `decode_span_limit` is refused at
+  start (`check_serve_decode`), never silently slowed.
+- `--kv-disk` exclusions (`--kv8`, `--kv4`, `--sparse-topk`, `--loopcd`, `--full-attn-budget`): `inky run` / `check`
+  only; serve has no `--kv-disk`.
+- `INK_DEC_SPLITK` (named in the brief): does not exist on this branch.
+
+## 2. Speed features that are default OFF
+
+| Switch | Read at | What it does | Evidence for | Evidence against | Verdict |
+|---|---|---|---|---|---|
+| `INK_TC_ATTN_DEC` | `src/engine.rs:8654` | Tensor-core decode attention (FP16/KV4) | none since | 124 vs 372 tok/s at 64 lanes, 20K, M5 Max (`2c39775`, 2026-11-29); predates `k_attn_tc_dec_solo` (3 TGs/core) and `k_attn_tc_grp_dec` | Re-measure at 16/32/64 lanes with the new kernels; the number is old |
+| `INK_PROMPT_LOOKUP` | `src/main.rs:442`, `src/prompt_lookup.rs` | n-gram drafting on the verify path, incl. open tool-call JSON | #259 replay: 41-46 % acceptance at k=1..4, matching the DSpark suffix drafter; 59-68 % on tool-call JSON (37 % of tokens) | #259: "No M5 measurement yet" | Needs an M5 correct-cards/h arm |
+| `INK_FILE_REUSE` | `src/main.rs:395` | Identical cartridge file re-reads of a card stay on the warm path | arm switch (#198) | no merged measurement found | Arm it |
+| `INK_RELEASE_SUPERSEDED_STARTS` | `src/main.rs:407` | Frees 16 window slots per superseded approximate start | #246 unit fixture, KV8 64 GiB 24 lanes: window use 1,963 -> 1,146 of 1,966, pool-pressure evictions 105 -> 0, card 0 resumes at 7,040 instead of 0 | no M5 run | Strong cache-pressure case for KV8; arm it |
+| `INK_PREFILL_STEP_CAP` | `src/main.rs`, `apply_ink_switches` | Caps contended prefill steps while a decoder waits | arm switch (#198, #217) | latency/throughput trade, no merged verdict | Arm it |
+| `INK_CARD_LEASE_SECS` | `apply_ink_switches` | Lease protects a card's latest starts from LRU | #195/#199/#203 | none merged | Arm it |
+| `INK_KV_WINDOW_PCT` | `apply_ink_switches` | Window/full pool split (default 15 % from tuning) | #257 fixtures: 1,966 / 3,276 / 3,932 window slots at 15/25/30 % | none on M5 | Arm with `INK_RELEASE_SUPERSEDED_STARTS` |
+| `--dspark` (flag) | `src/serve.rs:10142` | DSpark speculative decode | DSPARK.md | turns default sparse top-k off (above) | Arm only with the sparse loss in view |
+
+Diagnostics that are off by default and should stay off in scored runs: `INK_DISPATCH_TRACE`,
+`INK_REQUEST_FAIRNESS`, `INK_SERVE_PROF`, `INK_PROF_KERNELS`, every `INK_*_SABOTAGE`, `INK_DB_*`.
+
+## 3. Biggest findings
+
+1. The brief's KV8 example is fixed (#234): KV8 prefill is on the tensor cores. The live KV8 exclusion is TC
+   **decode**, which is off for every mode by default, so KV8 loses nothing at default today; it only cannot join a
+   TC-decode arm (being fixed on `rowan/fast-kv8-tc-decode`).
+2. `--dspark` silently switches off the default sparse top-k attention (`src/main.rs:926`). Any DSpark arm at
+   > 64K context runs dense full attention. Missing implementation, not a constraint.
+3. Native NV4 / MX8 expert formats take the generic decode MoE kernel (`src/engine.rs:339`), and Q6_K experts take the
+   generic prefill MoE kernel (`:310`). If the served file's experts are NV4/MX8, every decode step is on the generic
+   path.
+4. Multi-span prefill steps never take the last-layer tail trim (`src/engine.rs:8295`).
+5. `--full-attn-budget` drops TC prefill attention to 1 row per threadgroup (`src/engine.rs:12156`).
+6. `INK_TC_ATTN_DEC`'s "a third as fast" verdict predates the solo/grouped TC decode kernels.
