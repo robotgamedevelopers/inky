@@ -355,6 +355,28 @@ fn ink_kv_pool_bytes(value: Result<String, std::env::VarError>) -> Result<Option
     ink_switch("INK_KV_POOL_BYTES", value, parse_byte_size)
 }
 
+/// Most a `INK_KV_WINDOW_PCT` window share may be: the planner still keeps the single-request full-block floor.
+const MAX_KV_WINDOW_PCT: u64 = 99;
+
+fn parse_kv_window_pct(name: &str, value: &str) -> Result<u64, String> {
+    let err = || format!("{name} must be an integer between 1 and {MAX_KV_WINDOW_PCT}");
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(err());
+    }
+    let pct: u64 = value.parse().map_err(|_| err())?;
+    if !(1..=MAX_KV_WINDOW_PCT).contains(&pct) {
+        return Err(err());
+    }
+    Ok(pct)
+}
+
+/// `INK_KV_WINDOW_PCT`: internal experiment switch (AGENTS.md rule 2). Percent (1..=99) of the K/V pool budget
+/// given to sliding-window blocks, the rest to full blocks; unset, the machine's tuning (`kv_window_pct`, 15 when
+/// the tuning has none).
+fn ink_kv_window_pct(value: Result<String, std::env::VarError>) -> Result<Option<u64>, String> {
+    ink_switch("INK_KV_WINDOW_PCT", value, parse_kv_window_pct)
+}
+
 /// `INK_CARD_LEASE_SECS`: internal experiment switch (AGENTS.md rule 2). Soft lease in seconds (0..=3600)
 /// protecting each card's latest turn starts from LRU eviction; unset or 0, off.
 fn ink_card_lease_secs(value: Result<String, std::env::VarError>) -> Result<std::time::Duration, String> {
@@ -430,6 +452,7 @@ fn apply_ink_switches(
     o.prefill_step_cap = ink_prefill_step_cap(read("INK_PREFILL_STEP_CAP"))?;
     o.max_retained_host_bytes = ink_max_retained_host_bytes(read("INK_MAX_RETAINED_HOST_BYTES"))?;
     o.kv_pool_bytes = ink_kv_pool_bytes(read("INK_KV_POOL_BYTES"))?;
+    o.kv_window_pct = ink_kv_window_pct(read("INK_KV_WINDOW_PCT"))?;
     o.card_lease = ink_card_lease_secs(read("INK_CARD_LEASE_SECS"))?;
     o.file_reuse = ink_file_reuse(read("INK_FILE_REUSE"))?;
     o.release_superseded_starts = ink_release_superseded_starts(read("INK_RELEASE_SUPERSEDED_STARTS"))?;
@@ -705,6 +728,7 @@ fn parse_serve(
         max_spill_bytes: spill::DEFAULT_MAX_SPILL_BYTES,
         max_retained_host_bytes: None,
         kv_pool_bytes: None,
+        kv_window_pct: None,
         card_lease: std::time::Duration::ZERO,
         isolate_cache: false,
         hide_cached_tokens: false,
@@ -1580,6 +1604,48 @@ mod cli_tests {
     }
 
     #[test]
+    fn ink_kv_window_pct_reader() {
+        assert_eq!(ink_kv_window_pct(unset()), Ok(None));
+        assert_eq!(ink_kv_window_pct(set("1")), Ok(Some(1)));
+        assert_eq!(ink_kv_window_pct(set("15")), Ok(Some(15)));
+        assert_eq!(ink_kv_window_pct(set("25")), Ok(Some(25)));
+        assert_eq!(ink_kv_window_pct(set("30")), Ok(Some(30)));
+        assert_eq!(ink_kv_window_pct(set("99")), Ok(Some(99)));
+        for bad in ["0", "100", "250", "-1", "+25", "25%", "2.5", " 25", "", "abc", "18446744073709551616"] {
+            assert_eq!(
+                ink_kv_window_pct(set(bad)).err().as_deref(),
+                Some("INK_KV_WINDOW_PCT must be an integer between 1 and 99"),
+                "{bad:?}",
+            );
+        }
+        assert!(ink_kv_window_pct(non_unicode()).is_err());
+    }
+
+    #[test]
+    fn kv_window_pct_precedence_env_over_tuning_over_default() {
+        // unset: serve options carry no override, so the engine keeps the tuning's value
+        let mut o = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o, |_| unset()).unwrap();
+        assert_eq!(o.kv_window_pct, None);
+        let base = "name = t\nchip = c\nmemory_gb = 64\nwired_limit_mb = 1\nlane_margin_gib = 1\n";
+        let tuned = tuning::parse(&format!("{base}kv_window_pct = 20\n")).unwrap().kv_window_pct;
+        let untuned = tuning::parse(base).unwrap().kv_window_pct;
+        assert_eq!((tuned, untuned), (20, 15), "tuning file over the built-in default");
+        assert_eq!(serve::effective_kv_window_pct(o.kv_window_pct, tuned), 20);
+        assert_eq!(serve::effective_kv_window_pct(o.kv_window_pct, untuned), 15);
+        // set: INK_KV_WINDOW_PCT over the tuning file and the default
+        let mut o = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o, |name| if name == "INK_KV_WINDOW_PCT" { set("30") } else { unset() }).unwrap();
+        assert_eq!(o.kv_window_pct, Some(30));
+        assert_eq!(serve::effective_kv_window_pct(o.kv_window_pct, tuned), 30);
+        assert_eq!(serve::effective_kv_window_pct(o.kv_window_pct, untuned), 30);
+        // invalid: refused before serve starts (main's cli_error exits 2 with this message)
+        let mut o = serve_args(&[]).unwrap();
+        let err = apply_ink_switches(&mut o, |name| if name == "INK_KV_WINDOW_PCT" { set("100") } else { unset() });
+        assert_eq!(err.err().as_deref(), Some("INK_KV_WINDOW_PCT must be an integer between 1 and 99"));
+    }
+
+    #[test]
     fn ink_card_lease_secs_reader() {
         assert_eq!(ink_card_lease_secs(unset()), Ok(std::time::Duration::ZERO));
         assert_eq!(ink_card_lease_secs(set("0")), Ok(std::time::Duration::ZERO));
@@ -1660,6 +1726,7 @@ mod cli_tests {
         assert_eq!(o.prefill_step_cap, None);
         assert_eq!(o.max_retained_host_bytes, None);
         assert_eq!(o.kv_pool_bytes, None);
+        assert_eq!(o.kv_window_pct, None);
         assert_eq!(o.card_lease, std::time::Duration::ZERO);
         assert!(!o.file_reuse);
         assert!(!o.release_superseded_starts);

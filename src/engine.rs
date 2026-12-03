@@ -3753,7 +3753,7 @@ impl Engine {
         })
     }
 
-    /// Checked Layer 3 block-pool sizing parameterized by target sliding-window budget share (`kv_window_pct` in `1..=45`).
+    /// Checked Layer 3 block-pool sizing parameterized by target sliding-window budget share (`kv_window_pct` in `1..=99`; tuning files allow `1..=45`, `INK_KV_WINDOW_PCT` up to 99).
     #[cfg(test)]
     pub fn checked_serve_block_pool_counts_with_window_pct(
         kv_budget_bytes: u64,
@@ -3816,7 +3816,7 @@ impl Engine {
         use crate::blocks::{span_bound, BlockKind, KvMode, FULL_SKETCH_BYTES, MAX_SLABS};
         let mode = KvMode::from_kvb_tag(kvb).map_err(|_| format!("invalid kvb {kvb}"))?;
         let kvb_tag = mode.kvb_tag();
-        let win_pct = kv_window_pct.clamp(1, 45);
+        let win_pct = kv_window_pct.clamp(1, 99);
         let win_stride = mode.stride_bytes(BlockKind::Window);
         let full_raw_stride = mode.stride_bytes(BlockKind::Full);
         let full_slot_bytes = Self::effective_full_slot_bytes(kvb, sparse_enabled)?;
@@ -3942,7 +3942,7 @@ impl Engine {
         use crate::blocks::{span_bound, BlockKind, KvMode, BLOCK, FULL_SKETCH_BYTES, MAX_SLABS, MIN_ROLLOVER_WINDOW_SLOTS};
         let mode = KvMode::from_kvb_tag(kvb).map_err(|_| format!("invalid kvb {kvb}"))?;
         let kvb_tag = mode.kvb_tag();
-        let win_pct = kv_window_pct.clamp(1, 45);
+        let win_pct = kv_window_pct.clamp(1, 99);
         let win_stride = mode.stride_bytes(BlockKind::Window);
         let full_raw_stride = mode.stride_bytes(BlockKind::Full);
         let full_slot_bytes = Self::effective_full_slot_bytes(kvb, sparse_enabled)?;
