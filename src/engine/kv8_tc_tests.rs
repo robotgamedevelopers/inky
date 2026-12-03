@@ -2059,7 +2059,7 @@ fn tc_prefill_softmax_is_bit_identical_to_the_per_row_softmax() {
     // KV8, both layers, every case: the engine build against the per-row softmax.
     let tc = ["k_attn_tc_fixed_blk", "k_attn_tc_fixed_b"];
     let (now, was) = (kv8_gpu("", &tc), kv8_gpu(EAGER_SOFTMAX, &tc));
-    let mut rng = Rng::new(0x50f7_3a8);
+    let mut rng = Rng::new(0x050f_73a8);
     let relb = random_relbias(&mut rng);
     let pb = relbias_buffer(&now, &relb);
     let deeper = Case::full("full: 12,000 keys deep", 12000, 48);
