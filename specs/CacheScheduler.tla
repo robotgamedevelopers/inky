@@ -336,9 +336,9 @@ Init ==
 \*      or `Cardinality(QueuedLanes) = MaxQueue` without direct-admit headroom -> `"Refused"`).
 \*      Inside this untimed scheduler model, `ActionNoQueuedRefusal` proves that capacity
 \*      accounting never retroactively evicts an accepted `"Queued"` request to `"Refused"`.
-\*   2. Wall-clock queue-wait timeout: `src/serve.rs` (`AdmissionGate`, `QUEUE_WAIT_TIMEOUT = 60s`)
-\*      also returns HTTP 429 (`QUEUE_TIMED_OUT`) if a waiter's 60 s wall-clock deadline expires
-\*      before a lane permit opens; real-time HTTP deadlines live outside this untimed spec
+\*   2. Wall-clock queue-wait timeout: `src/serve.rs` (`AdmissionGate`) also returns HTTP 429
+\*      (`QUEUE_TIMED_OUT`) if a waiter's response deadline (`--response-timeout` from the
+\*      request read) passes before a lane permit opens; real-time HTTP deadlines live outside this untimed spec
 \*      (and drop the waiter from the queue just like client `Cancel`).
 
 DiskStartCount(p, reqLen) ==
