@@ -13,6 +13,7 @@
 //   OUT.meta    n_prompt, n_gen, n_vocab, settings
 // options: --gen N (64) --stride S (256) --batch B (2048) --ubatch U (512) --kv f16|q8_0 (f16) --fa on|off|auto (auto)
 //          --ctx C (prompt + gen + 64, at least 4096)
+//          --cpu 1  run on the CPU backend (no Metal): an independent arithmetic path, for the noise floor
 //          --force TOKENS  follow the continuation in TOKENS (an OUT.tokens) instead of greedy, so rows line up
 #include "llama.h"
 #include <algorithm>
@@ -36,9 +37,9 @@ static std::vector<llama_token> read_ids(const char * path) {
     return v;
 }
 
-static llama_model * load(const char * path, bool vocab_only) {
+static llama_model * load(const char * path, bool vocab_only, bool cpu = false) {
     auto mp = llama_model_default_params();
-    mp.n_gpu_layers = 999;
+    mp.n_gpu_layers = cpu ? 0 : 999;
     mp.vocab_only = vocab_only;
     llama_model * m = llama_model_load_from_file(path, mp);
     if (!m) {
@@ -97,6 +98,7 @@ int main(int argc, char ** argv) {
     std::string out = argv[4];
     int n_gen = 64, stride = 256, n_batch = 2048, n_ubatch = 512, n_ctx_arg = 0;
     std::string kv = "f16", fa = "auto", force;
+    bool cpu = false;
     for (int i = 5; i + 1 < argc; i += 2) {
         std::string k = argv[i], v = argv[i + 1];
         if (k == "--gen") n_gen = std::atoi(v.c_str());
@@ -107,6 +109,7 @@ int main(int argc, char ** argv) {
         else if (k == "--fa") fa = v;
         else if (k == "--ctx") n_ctx_arg = std::atoi(v.c_str());
         else if (k == "--force") force = v;
+        else if (k == "--cpu") cpu = v == "1";
         else {
             std::fprintf(stderr, "ref_dump: unknown option %s\n", k.c_str());
             return 2;
@@ -126,7 +129,7 @@ int main(int argc, char ** argv) {
             return 2;
         }
     }
-    llama_model * model = load(argv[2], false);
+    llama_model * model = load(argv[2], false, cpu);
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int nv = llama_vocab_n_tokens(vocab);
     auto cp = llama_context_default_params();
@@ -134,6 +137,10 @@ int main(int argc, char ** argv) {
     cp.n_batch = static_cast<uint32_t>(n_batch);
     cp.n_ubatch = static_cast<uint32_t>(n_ubatch);
     cp.n_seq_max = 1;
+    if (cpu) {
+        cp.n_threads = 16;
+        cp.n_threads_batch = 16;
+    }
     if (kv == "q8_0") {
         cp.type_k = GGML_TYPE_Q8_0;
         cp.type_v = GGML_TYPE_Q8_0;
@@ -211,7 +218,7 @@ int main(int argc, char ** argv) {
     for (llama_token t : toks) ft << t << "\n";
     for (int p : pos) fp << p << "\n";
     fm << "n_prompt " << n << "\nn_gen " << n_gen << "\nn_vocab " << nv << "\nstride " << stride << "\nbatch " << n_batch
-       << "\nubatch " << n_ubatch << "\nkv " << kv << "\nfa " << fa << "\nforced " << (force.empty() ? 0 : 1) << "\nn_ctx " << cp.n_ctx << "\n";
+       << "\nubatch " << n_ubatch << "\nkv " << kv << "\nfa " << fa << "\ncpu " << (cpu ? 1 : 0) << "\nforced " << (force.empty() ? 0 : 1) << "\nn_ctx " << cp.n_ctx << "\n";
     fg << text;
     std::fprintf(stderr, "ref_dump: %zu rows of %d, %d prompt + %d generated\n", pos.size(), nv, n, n_gen);
     llama_batch_ext_free(batch);
