@@ -15,7 +15,7 @@ pub enum OffKind {
     OptOut,
     /// Off by default because it measured slower; turning it on is an experiment arm.
     Default,
-    /// Another setting, the mode or the hardware rules it out (`--exact`, `--kv8`, `--dspark`, no tensor units).
+    /// Another setting, the mode or the hardware rules it out (`--exact`, `--kv8`, no tensor units).
     Mode,
     /// Nobody has written the kernel or the wiring for this combination or weight format yet.
     Missing,
@@ -210,12 +210,11 @@ pub const fn tc_attn_row_blocks_gate(full_attn_budget: bool) -> Gate {
 }
 
 /// The setting that drops the default `--sparse-topk` when the user did not name it, if any. `parse_serve` and
-/// `inky run` call this to decide; the report calls it to say why.
-pub const fn default_sparse_topk_dropped_by(exact: bool, dspark: bool, full_attn_budget: bool) -> Option<Gate> {
+/// `inky run` call this to decide; the report calls it to say why. `--dspark` (and prompt lookup) keep it: verify
+/// rows past the activation attend on the sparse decode kernels (`Engine::encode_verify_sparse_rows`).
+pub const fn default_sparse_topk_dropped_by(exact: bool, full_attn_budget: bool) -> Option<Gate> {
     if exact {
         Some(Gate::Off(OffKind::Mode, "--exact: sparse retrieval is approximate"))
-    } else if dspark {
-        Some(Gate::Off(OffKind::Missing, "--dspark: the verify path does not maintain sparse sketches"))
     } else if full_attn_budget {
         Some(Gate::Off(OffKind::Mode, "--full-attn-budget: one far-key pruning scheme at a time"))
     } else {
@@ -224,11 +223,11 @@ pub const fn default_sparse_topk_dropped_by(exact: bool, dspark: bool, full_attn
 }
 
 /// Sparse top-k full attention (above `--sparse-min-ctx`).
-pub const fn sparse_topk_gate(sparse_topk: bool, exact: bool, dspark: bool, full_attn_budget: bool) -> Gate {
+pub const fn sparse_topk_gate(sparse_topk: bool, exact: bool, full_attn_budget: bool) -> Gate {
     if sparse_topk {
         return Gate::On;
     }
-    match default_sparse_topk_dropped_by(exact, dspark, full_attn_budget) {
+    match default_sparse_topk_dropped_by(exact, full_attn_budget) {
         Some(g) => g,
         None => Gate::Off(OffKind::OptOut, "--sparse-topk off"),
     }
@@ -331,7 +330,6 @@ pub struct Inputs {
     pub sparse_topk: bool,
     /// `INK_SPARSE_PREFILL` as the engine parsed it at load.
     pub sparse_prefill: bool,
-    pub dspark: bool,
     pub kv_stitch: bool,
     /// a runtime LoRA adapter is loaded (`INK_LORA`)
     pub lora: bool,
@@ -359,7 +357,6 @@ impl Inputs {
             full_attn_budget: false,
             sparse_topk: true,
             sparse_prefill: false,
-            dspark: false,
             kv_stitch: true,
             lora: false,
             expert_types: vec![(T_Q4_K, T_Q8_0); 2],
@@ -370,9 +367,9 @@ impl Inputs {
 
 impl crate::engine::Engine {
     /// The report inputs of this loaded engine, read the way the engine reads them: its resolved settings, the
-    /// process environment, and the serve options it cannot see (`--dspark`, `--kv-stitch`). `--no-mpp` is read from
+    /// process environment, and the serve option it cannot see (`--kv-stitch`). `--no-mpp` is read from
     /// `DISABLE_MPP`, the switch `into_engine_mode` itself read when it chose `use_mpp`.
-    pub fn fast_path_inputs(&self, dspark: bool, kv_stitch: bool) -> Inputs {
+    pub fn fast_path_inputs(&self, kv_stitch: bool) -> Inputs {
         let (chip, mem) = crate::tuning::this_machine();
         Inputs {
             no_mpp_flag: crate::engine::DISABLE_MPP.load(std::sync::atomic::Ordering::Relaxed),
@@ -389,7 +386,6 @@ impl crate::engine::Engine {
             full_attn_budget: self.full_attn_budget().is_some(),
             sparse_topk: self.sparse_topk().is_some(),
             sparse_prefill: self.sparse_prefill().is_some(),
-            dspark,
             kv_stitch,
             lora: !self.lora.is_empty(),
             expert_types: self.layers.iter().map(|l| (l.gu.ty, l.dn.ty)).collect(),
@@ -555,7 +551,7 @@ pub fn report(i: &Inputs) -> Report {
     paths.push(path(
         "sparse_topk",
         "sparse top-k full attention past --sparse-min-ctx",
-        sparse_topk_gate(i.sparse_topk, i.exact, i.dspark, i.full_attn_budget),
+        sparse_topk_gate(i.sparse_topk, i.exact, i.full_attn_budget),
     ));
     paths.push(path(
         "sparse_prefill",
@@ -765,15 +761,14 @@ mod tests {
     }
 
     #[test]
-    fn dspark_silently_dropping_sparse_is_a_missing_implementation() {
+    fn dspark_keeps_sparse_and_only_exact_or_budget_drop_it() {
+        // --dspark no longer drops the default: the parser and the report call the same function
+        assert!(default_sparse_topk_dropped_by(false, false).is_none());
+        let i = Inputs::serve_default();
+        assert!(on(&report(&i), "sparse_topk"));
+        // without --exact or --full-attn-budget, sparse off can only be the user's own choice
         let mut i = Inputs::serve_default();
-        i.dspark = true;
         i.sparse_topk = false;
-        let (kind, why) = off(&report(&i), "sparse_topk");
-        assert_eq!(kind, OffKind::Missing);
-        assert!(why.contains("--dspark"), "{why}");
-        // without --dspark, --exact or --full-attn-budget, sparse off can only be the user's own choice
-        i.dspark = false;
         assert_eq!(off(&report(&i), "sparse_topk").0, OffKind::OptOut);
     }
 
@@ -920,20 +915,20 @@ mod tests {
     #[test]
     fn json_and_log_block_name_every_off_path() {
         let mut i = Inputs::serve_default();
-        i.dspark = true;
+        i.full_attn_budget = true;
         i.sparse_topk = false;
         let r = report(&i);
         let policy = Policy::default();
         let j = r.to_json(&policy);
         assert_eq!(j["paths"]["sparse_topk"]["on"], false);
-        assert_eq!(j["paths"]["sparse_topk"]["kind"], "missing");
+        assert_eq!(j["paths"]["sparse_topk"]["kind"], "mode");
+        assert_eq!(j["paths"]["tc_attn_row_blocks"]["kind"], "missing");
         assert_eq!(j["paths"]["tc_prefill_attn"]["on"], true);
-        // tc decode and sparse prefill are measured / unmeasured defaults, sparse top-k is the unaccepted one
-        assert_eq!(j["off"], 3);
-        assert_eq!(j["unaccepted"], serde_json::json!(["sparse_topk"]));
+        assert_eq!(j["off"], 4);
+        assert_eq!(j["unaccepted"], serde_json::json!(["tc_attn_row_blocks", "sparse_topk"]));
         let lines = r.log_lines(&policy);
-        assert!(lines[0].contains("3 off, 1 off without an opt-out"), "{}", lines[0]);
-        assert!(lines.iter().any(|l| l.contains("!! OFF  sparse_topk") && l.contains("--dspark")), "{lines:?}");
+        assert!(lines[0].contains("4 off, 2 off without an opt-out"), "{}", lines[0]);
+        assert!(lines.iter().any(|l| l.contains("!! OFF  sparse_topk") && l.contains("--full-attn-budget")), "{lines:?}");
         assert!(lines.last().unwrap().contains("WARNING") && lines.last().unwrap().contains("sparse_topk"));
     }
 }
