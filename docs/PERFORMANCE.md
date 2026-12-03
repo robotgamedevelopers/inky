@@ -26,7 +26,7 @@ Not yet measured: the M5 Pro (64 GB), which is supported with its own tuning.
 | inky v3.0.0 (anchor) | «sha» | «x.x (a–b)» | «p / n» | «…» |
 | stock llama.cpp, best configuration | «commit, argv» | «x.x (a–b)» | «p / n» | «…» |
 
-Whether the difference is significant, and how llama.cpp's configuration was chosen, are in the [v3.0.0 release notes](releases/v3.0.0.md#comparison-inky-v300-against-stock-llamacpp). Earlier inky releases are not a baseline (see the notes' "Earlier releases").
+Whether the difference is significant, and how llama.cpp's configuration was chosen, are in the [v3.0.0 release notes](releases/v3.0.0.md#comparison-inky-v300-against-stock-llamacpp). Earlier sprint-bench-era builds measured on the same setup (6.00 correct cards/h, 95% interval 3.10–10.48, `cc474897` / `c6c2360`; 6.50/h, R4) are listed in the notes as context, with their conditions. The v2.0.0 graphs were synthetic and are withdrawn.
 
 ## The dataset
 
