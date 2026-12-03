@@ -906,12 +906,6 @@ fn parse_serve(
     match explicit_sparse_topk {
         Some(Some(k)) => {
             o.sparse_topk = Some(k);
-            if !sparse_anchors_set {
-                o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
-            }
-            if !sparse_min_ctx_set {
-                o.sparse_min_ctx = 0;
-            }
         }
         Some(None) => {
             o.sparse_topk = None;
@@ -2767,12 +2761,6 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
     match explicit_sparse_topk {
         Some(Some(k)) => {
             o.sparse_topk = Some(k);
-            if !sparse_anchors_set {
-                o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
-            }
-            if !sparse_min_ctx_set {
-                o.sparse_min_ctx = 0;
-            }
         }
         Some(None) => {
             o.sparse_topk = None;
