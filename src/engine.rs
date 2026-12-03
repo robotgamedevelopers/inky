@@ -6274,7 +6274,9 @@ impl Engine {
                     sg
                 })
                 .collect();
-            self.gemm_h_dec(e, C_CTRLD, &down, t, dec);
+            // A verify step (DSpark / prompt lookup, `dec == false`, 1 + k rows) takes the decode-sized GEMM like the
+            // QKV, output and router projections do; `k_gemm_dec_sg4*` writes each row's bits independently of `t`.
+            self.gemm_h_dec(e, C_CTRLD, &down, t, Self::want_decode_sized(dec, self.verify_record.get(), t));
             if !fuse_down_half {
                 for &(c, _, _, _, _) in jobs {
                     self.tohalf(e, C_CTRLA, b.ctrlg[c], 64, b.gh[c], 64, 64, t, None);
