@@ -7631,3 +7631,242 @@ fn kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5() {
     assert_eq!(top_tc, top_sc, "KV8 TC vs scalar top-1 mismatch ({top_tc} vs {top_sc}, kl={kl})");
     assert!(kl < 1e-4, "KV8 TC vs scalar KL {kl} >= 1e-4");
 }
+
+/// Measurement, not a gate: what reusing decode-written K/V costs under `--kv8` (the approximate reply-end start
+/// `--kv-stitch` binds). Turn 1 is a long code prompt and a greedy reply; turn 2 appends a user message. Three lanes
+/// then run turn 2's generation, all teacher-forced on the cold lane's greedy tokens:
+/// - cold: turn 2's whole prompt prefilled from position 0 (the reference),
+/// - exact reuse: turn 1's prompt prefilled, then the reply and the new message prefilled (what an exact start gives),
+/// - approximate reuse: turn 1's prompt prefilled, the reply decoded token by token (as it was served), then the new
+///   message prefilled (what the decode-written reply-end start gives).
+/// Prints per-step KL(cold || lane) and top-1 agreement. `INK_REUSE_T1` sets turn 1's prompt length (default 2,000;
+/// above 65,536 sparse decode is active, with the serve defaults topk 128, anchors 16), `INK_REUSE_KV8=0` runs fp16.
+#[test]
+#[ignore = "requires local Inkling-2-Mini GGUF model on Metal GPU; prints a measurement"]
+fn kv8_decode_written_reuse_kl_against_cold() {
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    assert!(std::path::Path::new(&model).exists(), "model not found at {model}");
+    let t1_len: usize = std::env::var("INK_REUSE_T1").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000);
+    let kv8 = std::env::var("INK_REUSE_KV8").map(|v| v != "0").unwrap_or(true);
+    let (n_reply, n_gen) = (96usize, 64usize);
+    let prev_kv8 = KV8.swap(kv8, std::sync::atomic::Ordering::Relaxed);
+    let prev_kv4 = KV4.swap(false, std::sync::atomic::Ordering::Relaxed);
+    let ctx = (t1_len + 1024).next_multiple_of(1024);
+    let eng = Engine::load(&model, ctx);
+    KV8.store(prev_kv8, std::sync::atomic::Ordering::Relaxed);
+    KV4.store(prev_kv4, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(eng.kv8, kv8);
+    eng.set_sparse_topk(Some(128));
+    eng.set_sparse_anchors(16);
+    eng.set_sparse_min_ctx(SPARSE_DEFAULT_MIN_CTX);
+    eng.ensure_batch(eng.chunk);
+    eng.ensure_dbatch(1);
+    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+    let enc = |s: &str| tk.encode(s, true);
+
+    // Turn 1: varied real text (this crate's own source), cut to `t1_len` tokens.
+    let mut code = String::new();
+    for f in ["src/engine.rs", "src/serve.rs", "src/serve/block_cache.rs", "src/main.rs", "src/blocks.rs"] {
+        code.push_str(&std::fs::read_to_string(f).expect("read source"));
+    }
+    let head = enc("<|message_system|><|content_text|>You are a careful code reviewer.<|end_message|><|message_user|><|content_text|>");
+    let tail = enc("\n\nExplain in detail what the code above does, function by function.<|end_message|><|message_model|><|content_text|>");
+    let mut body = tk.encode(&code, false);
+    body.truncate(t1_len - head.len() - tail.len());
+    let turn1: Vec<u32> = [head, body, tail].concat();
+    let stops = [tk.eos, enc("<|content_model_end_sampling|>")[0], enc("<|end_message|>")[0]];
+
+    let prefill = |lane: &Lane, toks: &[u32], from: usize| {
+        let run = eng.on(lane);
+        run.set_tokens(from, &toks[from..]);
+        let mut p = from;
+        while p < toks.len() {
+            let c = eng.chunk.min(toks.len() - p);
+            let cb = eng.gpu.cmd();
+            eng.encode_spans(&cb, &[Span { lane, p0: p, t: c }], p + c == toks.len(), false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            p += c;
+        }
+        eng.logits().to_vec()
+    };
+    let decode = |lane: &Lane, pos: usize, tok: u32| -> Vec<f32> {
+        eng.on(lane).set_tokens(pos, &[tok]);
+        let cb = eng.gpu.cmd();
+        eng.encode_decode(&cb, &[Span { lane, p0: pos, t: 1 }], true, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+        eng.span_logits(0).to_vec()
+    };
+    let argmax = |v: &[f32]| crate::sampler::checked_argmax(v).unwrap();
+    let new_lane = |n: usize| {
+        let lane = Lane::new(&eng);
+        eng.on(&lane).reserve(n, true);
+        lane
+    };
+    let total = turn1.len() + n_reply + 64 + n_gen + 8;
+
+    // Approximate lane: turn 1 as served (prefill, then decode the reply greedily).
+    let approx = new_lane(total);
+    let mut lg = prefill(&approx, &turn1, 0);
+    let mut reply = Vec::new();
+    let mut pos = turn1.len();
+    loop {
+        let tok = argmax(&lg) as u32;
+        reply.push(tok);
+        if reply.len() == n_reply || stops.contains(&tok) {
+            break;
+        }
+        lg = decode(&approx, pos, tok);
+        pos += 1;
+    }
+    // `pos` now holds the last reply token, sampled and not yet written.
+    let mut turn2 = turn1.clone();
+    turn2.extend_from_slice(&reply);
+    turn2.extend(enc("<|end_message|><|message_user|><|content_text|>Now list three concrete bugs or risks in that code and how to fix each.<|end_message|><|message_model|><|content_text|>"));
+    eprintln!("[reuse] kv8={kv8} turn1={} reply={} (decode-written {}) turn2={}", turn1.len(), reply.len(), pos - turn1.len(), turn2.len());
+
+    let cold = new_lane(total);
+    let exact = new_lane(total);
+    let lg_cold0 = prefill(&cold, &turn2, 0);
+    prefill(&exact, &turn1, 0);
+    let lg_exact0 = prefill(&exact, &turn2, turn1.len());
+    let lg_approx0 = prefill(&approx, &turn2, pos);
+
+    // The reply rows themselves on full layers: decode-written (approx) against prefill-written (exact).
+    if kv8 {
+        let full_passes: std::collections::BTreeSet<usize> =
+            eng.slot_kind.iter().filter(|k| !k.0).map(|k| k.1).collect();
+        let (ka, ke) = (approx.kv_full.borrow(), exact.kv_full.borrow());
+        let cap = approx.full_cap.get();
+        assert_eq!(cap, exact.full_cap.get());
+        let (ba, be) = unsafe {
+            (
+                std::slice::from_raw_parts(ka.contents().as_ptr() as *const u8, ka.length()),
+                std::slice::from_raw_parts(ke.contents().as_ptr() as *const u8, ke.length()),
+            )
+        };
+        let (mut rows, mut rows_diff, mut code_diff, mut vals, mut vals_diff, mut max_rel) = (0, 0, 0, 0, 0, 0.0f32);
+        let mut by_pass = Vec::new();
+        let mut big = 0usize;
+        let mut rel_sum = 0.0f64;
+        for &i in &full_passes {
+            let before = vals_diff;
+            for g in 0..NKV {
+                let off = (((i * 2) * NKV + g) * cap + turn1.len() - 1) * HD;
+                assert_eq!(&ba[off..off + HD], &be[off..off + HD], "prompt rows are prefill-written on both lanes");
+            }
+            for plane in 0..2 {
+                for g in 0..NKV {
+                    for p in turn1.len()..pos {
+                        let off = (((i * 2 + plane) * NKV + g) * cap + p) * HD;
+                        let (ra, re) = (&ba[off..off + HD], &be[off..off + HD]);
+                        let (sa, se) = (crate::blocks::kv8_vscale_cpu(ra), crate::blocks::kv8_vscale_cpu(re));
+                        rows += 1;
+                        rows_diff += usize::from(ra != re);
+                        code_diff += usize::from(sa != se);
+                        let mx = re.iter().map(|&b| (b as i8 as f32 * se).abs()).fold(0.0f32, f32::max).max(1e-12);
+                        for (&a, &b) in ra.iter().zip(re) {
+                            vals += 1;
+                            vals_diff += usize::from(a != b);
+                            let rel = (a as i8 as f32 * sa - b as i8 as f32 * se).abs() / mx;
+                            max_rel = max_rel.max(rel);
+                            rel_sum += rel as f64;
+                            big += usize::from(rel > 0.05);
+                        }
+                    }
+                }
+            }
+            by_pass.push(format!("{i}:{:.0}%", 100.0 * (vals_diff - before) as f64 / (2 * NKV * (pos - turn1.len()) * HD) as f64));
+        }
+        eprintln!("[reuse] int8 values differing per full pass: {}; mean |diff| {:.4} of the row max, {big} values off by > 5%", by_pass.join(" "), rel_sum / vals as f64);
+        eprintln!(
+            "[reuse] decode- vs prefill-written reply rows (full layers): {rows_diff}/{rows} rows differ, {code_diff} scale codes differ, {vals_diff}/{vals} int8 values differ ({:.1}%), max |diff| {:.3} of the row's max",
+            100.0 * vals_diff as f64 / vals as f64,
+            max_rel
+        );
+    }
+
+    let kl = |p: &[f32], q: &[f32]| -> f64 {
+        let sc = eng.softcap as f64;
+        let cap = |x: f32| if sc > 0.0 { sc * (x as f64 / sc).tanh() } else { x as f64 };
+        let lse = |v: &[f32]| {
+            let m = v.iter().map(|&x| cap(x)).fold(f64::NEG_INFINITY, f64::max);
+            m + v.iter().map(|&x| (cap(x) - m).exp()).sum::<f64>().ln()
+        };
+        let (lp, lq) = (lse(p), lse(q));
+        p.iter().zip(q).map(|(&a, &b)| { let la = cap(a) - lp; la.exp() * (la - (cap(b) - lq)) }).sum::<f64>().max(0.0)
+    };
+    let (mut kl_e, mut kl_a) = (Vec::new(), Vec::new());
+    let (mut top_e, mut top_a) = (0usize, 0usize);
+    let (mut lc, mut le, mut la) = (lg_cold0, lg_exact0, lg_approx0);
+    let mut p = turn2.len();
+    let mut cold_logits = Vec::new();
+    let mut forced = Vec::new();
+    for step in 0..n_gen {
+        let want = argmax(&lc);
+        cold_logits.push(lc.clone());
+        forced.push(want);
+        kl_e.push(kl(&lc, &le));
+        kl_a.push(kl(&lc, &la));
+        top_e += usize::from(argmax(&le) == want);
+        top_a += usize::from(argmax(&la) == want);
+        if step + 1 == n_gen {
+            break;
+        }
+        let t = want as u32;
+        lc = decode(&cold, p, t);
+        le = decode(&exact, p, t);
+        la = decode(&approx, p, t);
+        p += 1;
+    }
+    let stats = |v: &[f64]| (v.iter().cloned().fold(0.0, f64::max), v.iter().sum::<f64>() / v.len() as f64, v[0]);
+    let (we, me, fe) = stats(&kl_e);
+    let (wa, ma, fa) = stats(&kl_a);
+    eprintln!("[reuse] exact-reuse  vs cold: KL worst {we:.3e} mean {me:.3e} first {fe:.3e}, top-1 {top_e}/{n_gen}");
+    eprintln!("[reuse] approx-reuse vs cold: KL worst {wa:.3e} mean {ma:.3e} first {fa:.3e}, top-1 {top_a}/{n_gen}");
+    assert!(kl_a.iter().chain(&kl_e).all(|k| k.is_finite()));
+
+    // Scale: what the 8-bit cache itself costs, as KL(fp16 cold || kv8 cold) on the same forced tokens.
+    if kv8 && std::env::var_os("INK_REUSE_FP16_REF").is_some() {
+        let prev = KV8.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let e16 = Engine::load(&model, ctx);
+        KV8.store(prev, std::sync::atomic::Ordering::Relaxed);
+        e16.set_sparse_topk(Some(128));
+        e16.set_sparse_anchors(16);
+        e16.set_sparse_min_ctx(SPARSE_DEFAULT_MIN_CTX);
+        e16.ensure_batch(e16.chunk);
+        e16.ensure_dbatch(1);
+        let lane = Lane::new(&e16);
+        let run = e16.on(&lane);
+        run.reserve(total, true);
+        run.set_tokens(0, &turn2);
+        let mut p = 0;
+        while p < turn2.len() {
+            let c = e16.chunk.min(turn2.len() - p);
+            let cb = e16.gpu.cmd();
+            e16.encode_spans(&cb, &[Span { lane: &lane, p0: p, t: c }], p + c == turn2.len(), false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            p += c;
+        }
+        let mut l16 = e16.logits().to_vec();
+        let (mut ks, mut top) = (Vec::new(), 0usize);
+        for step in 0..n_gen {
+            ks.push(kl(&l16, &cold_logits[step]));
+            top += usize::from(argmax(&l16) == forced[step]);
+            if step + 1 == n_gen {
+                break;
+            }
+            run.set_tokens(p, &[forced[step]]);
+            let cb = e16.gpu.cmd();
+            e16.encode_decode(&cb, &[Span { lane: &lane, p0: p, t: 1 }], true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            l16 = e16.span_logits(0).to_vec();
+            p += 1;
+        }
+        let (w, m, f) = stats(&ks);
+        eprintln!("[reuse] kv8 cold vs fp16 cold:  KL worst {w:.3e} mean {m:.3e} first {f:.3e}, top-1 {top}/{n_gen}");
+    }
+}

@@ -456,7 +456,7 @@ fn kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate() {
         }
 
         let (parity_rows, byte_exact_rows, exact_nibbles, max_sc_ulp) =
-            eng4.verify_kv4_multi_layer_fp32_encoder_parity(&[0, 5, 6, 11, 17, 23, 35, 47], 8);
+            eng4.verify_quant_kv_writer_parity(&[0, 5, 6, 11, 17, 23, 35, 47], 8, None);
         let total_nibbles = parity_rows * 128;
         eprintln!(
             "[kv4-m5-gate] multi-layer FP32-input CPU vs GPU WHT-KV4 parity (8 layers x 8 pos): byte_exact_rows={byte_exact_rows}/{parity_rows} ({:.2}%), exact_nibbles={exact_nibbles}/{total_nibbles} ({:.4}%), max_sc_ulp={max_sc_ulp}",
