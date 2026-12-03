@@ -535,8 +535,15 @@ impl ThinkBudget {
         if self.budget == 0 {
             return true;
         }
-        let within_budget = !self.in_think || self.used.saturating_add(draft_k) < self.budget;
-        within_budget && (self.think_banned() || self.room.may_open(self.seen.saturating_add(draft_k)))
+        if self.in_think {
+            self.used.saturating_add(draft_k) < self.budget
+                && !self.room.must_close(self.seen.saturating_add(draft_k))
+                && (self.think_banned() || self.room.may_open(self.seen.saturating_add(draft_k)))
+        } else {
+            self.think_banned()
+                || (self.used.saturating_add(draft_k.saturating_sub(1)) < self.budget
+                    && self.room.may_open(self.seen.saturating_add(draft_k)))
+        }
     }
     #[cfg(test)]
     fn observe(&mut self, tok: u32, sp: &Specials) -> u32 {
@@ -581,7 +588,7 @@ impl ThinkBudget {
             self.in_think = false;
             self.mode = 0;
             self.role_stopped = true;
-        } else if tok == sp.c_think {
+        } else if tok == sp.c_think && !self.in_think {
             self.in_think = true;
             self.mode = 1;
             if !self.entered_think {
