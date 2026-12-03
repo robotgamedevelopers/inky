@@ -7281,6 +7281,21 @@ impl Engine {
         }
         Ok(outs)
     }
+    /// Convolution rows of span `si` of the last `encode_verify` after its `kept`th position (`1..=1+k`),
+    /// read before [`Self::rollback_verify`] clears the verify buffer.
+    pub fn verify_cs_after(&self, lane: &Lane, si: usize, kept: usize) -> Vec<u8> {
+        let slot = self.verify_keep.borrow();
+        let g = slot.as_ref().expect("verify_cs_after without encode_verify");
+        assert!(si < g.spans.len(), "verify span {si} is out of range");
+        assert!(kept >= 1 && kept <= g.t, "kept {kept} is outside 1..={}", g.t);
+        let rec = &g.spans[si];
+        assert!(std::ptr::eq(rec.lane, lane), "verify_cs_after lane is not the lane encode_verify ran");
+        let bytes = g.stride * 4;
+        unsafe {
+            let src = (g.cs.contents().as_ptr() as *const u8).add((si * g.t + (kept - 1)) * bytes);
+            std::slice::from_raw_parts(src, bytes).to_vec()
+        }
+    }
     /// Put span `si` of the last `encode_verify` back to its first `n_keep` positions (`0..=1+k`).
     /// `0` aborts the entire span and restores `cs_before`, `tokens_before`, and all `1+k` K/V positions.
     /// The convolution image at `n_keep - 1` replaces `cs` when `n_keep >= 1`. K/V rows past `p0 + n_keep`

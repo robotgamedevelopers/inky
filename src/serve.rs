@@ -939,7 +939,7 @@ impl LaneS {
         tick_seq: &mut u64,
         invalid_logits: bool,
     ) -> Option<Active> {
-        let active = self.job.take()?;
+        let mut active = self.job.take()?;
         {
             let mut pools = eng.block_pool().borrow_mut();
             let mut tbl = self.lane.block_table().borrow_mut();
@@ -959,7 +959,8 @@ impl LaneS {
                     None
                 };
                 let cancelled = active.job.out.cancelled();
-                cache.release_lane_with_toks(&mut pools, &mut tbl, &mut self.blocks, committed_toks, cancelled);
+                active.timing.reuse.turn_end_start =
+                    cache.release_lane_with_toks(&mut pools, &mut tbl, &mut self.blocks, committed_toks, cancelled);
             }
         }
         eng.on(&self.lane).reset();
@@ -2149,6 +2150,7 @@ fn admit_reuse_bind(
             owner_bound: owner != 0,
             miss_reason,
             first_divergent_pos,
+            turn_end_start: block_cache::TurnEndStart::NotDue,
         },
     }
 }
@@ -3834,6 +3836,17 @@ fn scheduler(
                                                     }
                                                     let n_keep = final_emitted.len().clamp(1, 1 + k);
                                                     let n_acc_final = n_keep.saturating_sub(1);
+                                                    let end = p0 + n_keep;
+                                                    let boundary = end / crate::blocks::BLOCK * crate::blocks::BLOCK;
+                                                    let crossed = if a.track_history
+                                                        && cache.keeps_turn_end_start(&l.blocks)
+                                                        && !end.is_multiple_of(crate::blocks::BLOCK)
+                                                        && boundary > p0
+                                                    {
+                                                        Some((boundary, eng.verify_cs_after(&l.lane, si, boundary - p0)))
+                                                    } else {
+                                                        None
+                                                    };
                                                     let fin = rollback_and_finalize_verify_lane(
                                                         eng,
                                                         &mut cache,
@@ -3844,24 +3857,25 @@ fn scheduler(
                                                         p0,
                                                         n_keep,
                                                     );
-                                                    debug_assert_eq!(fin.committed_len, p0 + n_keep);
+                                                    debug_assert_eq!(fin.committed_len, end);
                                                     a.timing.generation.add(n_keep, elapsed);
-                                                    a.n_past = p0 + n_keep;
+                                                    a.n_past = end;
                                                     let pos = a.n_past;
                                                     a.job.out.fair("commit_decode", |sched, now| sched.commit_decode(pos, now));
                                                     a.pending = final_emitted.last().copied();
                                                     if a.track_history {
                                                         a.history.extend_from_slice(&final_emitted);
                                                         // A verify step can cross a block boundary without landing on
-                                                        // it: seal what it completed, so later reply blocks keep sealing.
+                                                        // it: seal what it completed and checkpoint the crossed boundary.
                                                         let mut pools = eng.block_pool().borrow_mut();
                                                         let tbl = l.lane.block_table().borrow();
-                                                        cache.seal_decode_block(
+                                                        cache.seal_verify_step(
                                                             &mut pools,
                                                             &tbl,
                                                             &mut l.blocks,
                                                             &a.history,
-                                                            p0 + n_keep - 1,
+                                                            end - 1,
+                                                            crossed,
                                                             || eng.on(&l.lane).get_cs(),
                                                         );
                                                     }
@@ -23052,6 +23066,7 @@ mod tests {
                 owner_bound: true,
                 miss_reason: "hit_shared_prefix",
                 first_divergent_pos: None,
+                turn_end_start: block_cache::TurnEndStart::NotDue,
             };
             let active1 = Active {
                 pf_end: pf1,
@@ -23219,6 +23234,7 @@ mod tests {
             owner_bound: true,
             miss_reason: "hit_approx_branch",
             first_divergent_pos: Some(4096),
+            turn_end_start: block_cache::TurnEndStart::NotDue,
         };
         assert_eq!(
             format_serve_prompt_cache(8192, 0, &approx_reuse),
@@ -23242,6 +23258,7 @@ mod tests {
                     owner_bound: true,
                     miss_reason: "hit_approx_branch",
                     first_divergent_pos: Some(12),
+                    turn_end_start: block_cache::TurnEndStart::NotDue,
                 },
                 sched: None,
             };
@@ -23726,6 +23743,7 @@ mod tests {
             owner_bound: true,
             miss_reason: "hit_shared_prefix",
             first_divergent_pos: None,
+            turn_end_start: block_cache::TurnEndStart::NotDue,
         };
         let active_pf = Active {
             pf_end: pf_len,
