@@ -349,9 +349,15 @@ jobs:
       - name: GPU 4 KiB specialized decode GEMM and MoE bit-identity
         if: ${{ !cancelled() }}
         run: |
-          out=$(cargo test --locked --bins --release engine::tests::decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
-          printf '%s\n' "$out"
-          printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo 'decode_sg4_4k bit-identity: expected exactly 1 passed; 0 failed' >&2; exit 1; }
+          for test_name in \
+            engine::tests::decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit \
+            engine::routed_decode_tests::routed_sg4_decode_matches_token_order_reference \
+            engine::tests::lm_head::decode_lm_head_matches_v203_gemm_h
+          do
+            out=$(cargo test --locked --bins --release "$test_name" -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
+            printf '%s\n' "$out"
+            printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo "$test_name: expected one pass" >&2; exit 1; }
+          done
       - name: GPU tensor-core fixed-split 0-ULP cross-kernel regression
         if: ${{ !cancelled() }}
         run: |

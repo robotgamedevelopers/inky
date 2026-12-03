@@ -1,3 +1,5 @@
+mod lm_head;
+
 use super::model::{check_vocab_lengths, configured_prefill_chunk};
 use super::*;
 
@@ -6572,10 +6574,19 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
         (w, row_bytes, gs_lo)
     };
 
-    const POISON_WANT: u32 = 0x7fc0_dead;
-    const POISON_GOT: u32 = 0x7fc0_beef;
+    // Distinct quiet NaNs as FP32 words and in each packed FP16 position.
+    const POISON_WANT: u32 = 0x7fc1_7e11;
+    const POISON_GOT: u32 = 0x7fc2_7e22;
     const GUARD_WORD: u32 = 0x7fc0_cafe;
     const GUARD_LEN: usize = 64;
+
+    fn overwritten(word: u32, poison: u32, packed_fp16: bool) -> bool {
+        if packed_fp16 {
+            word as u16 != poison as u16 && word >> 16 != poison >> 16
+        } else {
+            word != poison
+        }
+    }
 
     // 1. Dense single-segment `k_gemm_dec_sg4_*` vs generic `k_gemm_dec_sg4`
     let k = 512usize;
@@ -6634,8 +6645,8 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
                     let out = unsafe { std::slice::from_raw_parts(ptr.add(x_words), n_out).to_vec() };
                     let guard = unsafe { std::slice::from_raw_parts(ptr.add(x_words + n_out), GUARD_LEN) };
                     assert!(
-                        out.iter().all(|&u| u != poison),
-                        "{kname} left poisoned output word at wtype={wtype} t={t} hout={hout}"
+                        out.iter().all(|&u| overwritten(u, poison, hout != 0)),
+                        "{kname} left poisoned output element at wtype={wtype} t={t} hout={hout}"
                     );
                     assert!(
                         guard.iter().all(|&u| u == GUARD_WORD),
@@ -6746,8 +6757,8 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
                 let out = unsafe { std::slice::from_raw_parts(ptr.add(out_off), out_words).to_vec() };
                 let guard = unsafe { std::slice::from_raw_parts(ptr.add(out_off + out_words), GUARD_LEN) };
                 assert!(
-                    out.iter().all(|&u| u != poison),
-                    "{kname} left poisoned output word at wtype={wtype} situ={situ}"
+                    out.iter().all(|&u| overwritten(u, poison, true)),
+                    "{kname} left poisoned output element at wtype={wtype} situ={situ}"
                 );
                 assert!(
                     guard.iter().all(|&u| u == GUARD_WORD),
