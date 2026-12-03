@@ -149,6 +149,30 @@ func TestLoadReplaySetKeepsGenerationAndDeliveryOutcomes(t *testing.T) {
 	}
 }
 
+// Schema v2 rows add output, sampling and adapter_id; replay loads them, mixed with v1 rows, exactly as v1.
+func TestLoadReplaySetAcceptsSchemaV2Rows(t *testing.T) {
+	const rows = `{"schema_version":1,"recorded_at_ms":1000,"card_id":"mixed","turn_index":0,"endpoint":"/v1/chat/completions","request":{"messages":[{"role":"user","content":"t0"}]},"response":{"prompt_tokens":5,"completion_tokens":5,"ttft_ms":1,"total_ms":2,"finish_reason":"stop","status_code":200}}
+{"schema_version":2,"recorded_at_ms":2000,"card_id":"mixed","turn_index":1,"endpoint":"/v1/chat/completions","request":{"messages":[{"role":"user","content":"t1"}]},"response":{"prompt_tokens":9,"completion_tokens":6,"ttft_ms":1,"total_ms":2,"finish_reason":"tool_calls","status_code":200,"generation_finish_reason":"tool_calls","delivery_status":"written"},"adapter_id":null,"sampling":{"temperature":0.7,"top_p":0.95,"top_k":64,"seed":18446744073709551615,"seed_source":"fresh","max_tokens":8192},"output":{"content":"","reasoning":"read it first","tool_calls":[{"name":"read_file","arguments":{"path":"a.rs"}},{"name":"run","arguments":null,"arguments_raw":"{\"name\":\"run\",\"args\":"}],"finish_reason":"tool_calls","token_ids":[200005,12,7]}}`
+	path := filepath.Join(t.TempDir(), "cards.jsonl")
+	if err := os.WriteFile(path, []byte(rows), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cards, err := LoadReplaySet(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cards) != 1 || len(cards[0].Turns) != 2 {
+		t.Fatalf("unexpected replay set: %+v", cards)
+	}
+	v2 := cards[0].Turns[1]
+	if v2.SchemaVersion != 2 || v2.TurnIndex != 1 || v2.Response.FinishReason != "tool_calls" || v2.Response.DeliveryStatus != "written" {
+		t.Fatalf("v2 turn read wrong: %+v", v2)
+	}
+	if !strings.Contains(string(v2.Request), `"t1"`) {
+		t.Fatalf("v2 request not kept: %s", v2.Request)
+	}
+}
+
 func TestParseRetryAfter(t *testing.T) {
 	now := time.Date(2026, 11, 24, 18, 0, 0, 0, time.UTC)
 	if d, ok := ParseRetryAfter("5", now); !ok || d != 5*time.Second {

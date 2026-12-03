@@ -33,7 +33,9 @@ type ResponseMetrics struct {
 	DeliveryStatus         string `json:"delivery_status,omitempty"`
 }
 
-// RecordedEntry mirrors one JSONL line written by `inky serve --record-dir`.
+// RecordedEntry mirrors one JSONL line written by `inky serve --record-dir`, schema v1 or v2
+// (docs/RECORD-FORMAT.md). Replay sends the recorded request; v2's generated output, sampling and
+// adapter_id are training data, not replay input, so they are left unread.
 type RecordedEntry struct {
 	SchemaVersion uint32          `json:"schema_version"`
 	RecordedAtMs  uint64          `json:"recorded_at_ms"`

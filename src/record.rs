@@ -4,6 +4,7 @@
 //! background channel so request/decode threads never stall on disk I/O. Auth headers
 //! (`Authorization`, `Cookie`, `x-api-key`) are never recorded. The same writer, rotation and
 //! permissions carry the operator metrics snapshots (`metrics-YYYYMMDD.jsonl`, `INK_METRICS_SNAPSHOT_SECS`).
+//! The card row format, schema v1 and v2, is documented in `docs/RECORD-FORMAT.md`.
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -16,7 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION: u32 = 1;
+/// The schema `inky serve` writes today. v2 adds the generated assistant output (`output`), the effective sampling
+/// settings (`sampling`) and the adapter id (`adapter_id`) to every v1 field; v1 rows still parse (the three are
+/// absent). See `docs/RECORD-FORMAT.md`.
+pub const SCHEMA_VERSION: u32 = 2;
 
 fn is_positive_segment_num(seg: &str) -> bool {
     !seg.is_empty()
@@ -359,11 +363,234 @@ pub struct RecordEntry {
     pub endpoint: String,
     pub request: Value,
     pub response: ResponseMetrics,
+    /// v2: the assistant output exactly as generated. Absent on v1 rows and on turns that never generated.
+    pub output: Option<RecordedOutput>,
+    /// v2: the sampling settings the turn ran with. Absent on v1 rows and on requests rejected before sampling.
+    pub sampling: Option<SamplingSettings>,
+    /// v2: the LoRA adapter the turn ran under; `None` (written as `null`) for the base model.
+    pub adapter_id: Option<String>,
+}
+
+/// One tool call in a recorded output. A call whose arguments parsed carries them as the JSON object in
+/// `arguments`; one whose did not (sent to the client as `{"_unparsed": ...}`) has `arguments: None` and the
+/// model's raw tool body in `arguments_raw`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecordedToolCall {
+    pub name: String,
+    pub arguments: Option<Value>,
+    pub arguments_raw: Option<String>,
+}
+
+impl RecordedToolCall {
+    fn to_json(&self) -> Value {
+        let mut v = json!({"name": self.name, "arguments": self.arguments});
+        if let Some(raw) = &self.arguments_raw {
+            v["arguments_raw"] = json!(raw);
+        }
+        v
+    }
+
+    fn from_json(v: &Value, what: &str) -> Result<Self, String> {
+        let name = v["name"].as_str().ok_or_else(|| format!("{what}.name missing or invalid"))?.to_owned();
+        let arguments = match v.get("arguments") {
+            None | Some(Value::Null) => None,
+            Some(a) if a.is_object() => Some(a.clone()),
+            Some(_) => return Err(format!("{what}.arguments must be an object or null")),
+        };
+        let arguments_raw = v
+            .get("arguments_raw")
+            .map(|r| r.as_str().map(str::to_owned).ok_or_else(|| format!("invalid {what}.arguments_raw")))
+            .transpose()?;
+        if arguments.is_none() && arguments_raw.is_none() {
+            return Err(format!("{what} needs arguments or arguments_raw"));
+        }
+        Ok(Self { name, arguments, arguments_raw })
+    }
+}
+
+/// A run of output tokens the server put in the reply itself rather than the model sampling them: `len` token ids
+/// from `token_ids[start]`, and why (`"think_budget_close"`: the forced thinking close of `think_cap`). Training
+/// must mask them out of the loss; the model did not choose them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InsertedSpan {
+    pub start: usize,
+    pub len: usize,
+    pub cause: String,
+}
+
+/// The assistant output of one turn, as generated: the answer text, the thinking text, the tool calls, the
+/// generation's finish reason and the generated token ids (control tokens included; the prompt is not).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecordedOutput {
+    pub content: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<RecordedToolCall>,
+    /// A tool body a length stop cut off. It never became a call and was not sent as one.
+    pub truncated_tool_call: Option<RecordedToolCall>,
+    /// The generation's own finish reason (`response.generation_finish_reason`); `None` when it never finished.
+    pub finish_reason: Option<String>,
+    pub token_ids: Vec<u32>,
+    /// The tokens in `token_ids` the server inserted (in order, not overlapping); empty when the model sampled all.
+    /// inky always writes it (`Some`); `None` is a row that lacks the key (damaged, hand-edited or exported), which
+    /// the lenient reader accepts and [`RecordEntry::training_sample`] refuses.
+    pub server_inserted: Option<Vec<InsertedSpan>>,
+}
+
+impl RecordedOutput {
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({
+            "content": self.content,
+            "reasoning": self.reasoning,
+            "tool_calls": self.tool_calls.iter().map(RecordedToolCall::to_json).collect::<Vec<_>>(),
+            "finish_reason": self.finish_reason,
+            "token_ids": self.token_ids,
+        });
+        if let Some(spans) = &self.server_inserted {
+            v["server_inserted"] =
+                spans.iter().map(|r| json!({"start": r.start, "len": r.len, "cause": r.cause})).collect::<Vec<_>>().into();
+        }
+        if let Some(t) = &self.truncated_tool_call {
+            v["truncated_tool_call"] = t.to_json();
+        }
+        v
+    }
+
+    pub fn from_json(v: &Value) -> Result<Self, String> {
+        let obj = v.as_object().ok_or("output must be a JSON object")?;
+        let text = |key: &str| -> Result<String, String> {
+            obj.get(key).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| format!("output.{key} missing or invalid"))
+        };
+        let tool_calls = obj
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .ok_or("output.tool_calls missing or invalid")?
+            .iter()
+            .map(|c| RecordedToolCall::from_json(c, "output.tool_calls[]"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let truncated_tool_call = obj
+            .get("truncated_tool_call")
+            .map(|c| RecordedToolCall::from_json(c, "output.truncated_tool_call"))
+            .transpose()?;
+        let finish_reason = match obj.get("finish_reason") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err("invalid output.finish_reason".into()),
+        };
+        let token_ids = obj
+            .get("token_ids")
+            .and_then(Value::as_array)
+            .ok_or("output.token_ids missing or invalid")?
+            .iter()
+            .map(|t| t.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("invalid output.token_ids[]"))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Optional on read (a row without it is `None`); inky always writes it, and training requires it.
+        let mut server_inserted = None;
+        if let Some(spans) = obj.get("server_inserted") {
+            let found = server_inserted.insert(Vec::new());
+            let mut next = 0usize;
+            for r in spans.as_array().ok_or("output.server_inserted must be an array")? {
+                let n = |key: &str| {
+                    r[key].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| format!("invalid output.server_inserted[].{key}"))
+                };
+                let (start, len) = (n("start")?, n("len")?);
+                let cause = r["cause"].as_str().ok_or("invalid output.server_inserted[].cause")?.to_owned();
+                if len == 0 || start < next || start.checked_add(len).is_none_or(|end| end > token_ids.len()) {
+                    return Err("output.server_inserted[] out of order or outside token_ids".into());
+                }
+                next = start + len;
+                found.push(InsertedSpan { start, len, cause });
+            }
+        }
+        Ok(Self {
+            content: text("content")?,
+            reasoning: text("reasoning")?,
+            tool_calls,
+            truncated_tool_call,
+            finish_reason,
+            token_ids,
+            server_inserted,
+        })
+    }
+}
+
+/// The sampling settings a turn ran with, after defaults and clamps: what a replay needs to draw the same way.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SamplingSettings {
+    pub temperature: f64,
+    pub top_p: f64,
+    /// `0` means no top-k cut.
+    pub top_k: usize,
+    pub seed: u64,
+    /// Where the seed came from: `"request"` (the request's own `seed`), `"exact"` (`--exact`'s hash of the
+    /// prompt and settings) or `"fresh"` (a per-request random seed).
+    pub seed_source: String,
+    /// The generation cap the turn ran with, after the context clamp.
+    pub max_tokens: usize,
+}
+
+impl SamplingSettings {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "seed": self.seed,
+            "seed_source": self.seed_source,
+            "max_tokens": self.max_tokens,
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Result<Self, String> {
+        let num = |key: &str| v[key].as_f64().ok_or_else(|| format!("sampling.{key} missing or invalid"));
+        let uint = |key: &str| v[key].as_u64().ok_or_else(|| format!("sampling.{key} missing or invalid"));
+        Ok(Self {
+            temperature: num("temperature")?,
+            top_p: num("top_p")?,
+            top_k: usize::try_from(uint("top_k")?).map_err(|_| "invalid sampling.top_k")?,
+            seed: uint("seed")?,
+            seed_source: v["seed_source"].as_str().ok_or("sampling.seed_source missing or invalid")?.to_owned(),
+            max_tokens: usize::try_from(uint("max_tokens")?).map_err(|_| "invalid sampling.max_tokens")?,
+        })
+    }
+}
+
+/// One finished v2 turn as training data: the generated ids and, per id, whether it is in the loss (`false` for the
+/// tokens the server inserted). The prompt is not here: re-render `request` (see docs/RECORD-FORMAT.md).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrainingSample<'a> {
+    pub token_ids: &'a [u32],
+    pub loss_mask: Vec<bool>,
 }
 
 impl RecordEntry {
+    /// The strict reader for training: a v2 row that finished (status 200, a generation finish reason) with its
+    /// `output.server_inserted` present (`[]` or spans) and consistent with `response.think_budget_hit`. Anything
+    /// else is refused, never guessed at: a row missing the field could otherwise train on a forced close as if the
+    /// model had chosen it. Replay and the metrics readers stay lenient (`from_json`). The reference for an
+    /// external training reader; inky itself does not train.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn training_sample(&self) -> Result<TrainingSample<'_>, String> {
+        if self.schema_version < 2 {
+            return Err(format!("schema_version {} has no generated output", self.schema_version));
+        }
+        let out = self.output.as_ref().ok_or("no output")?;
+        let spans = out.server_inserted.as_ref().ok_or("output.server_inserted missing: the forced tokens are unknown")?;
+        if self.response.status_code != 200 || out.finish_reason.is_none() {
+            return Err(format!("unfinished turn (status {}, finish_reason {:?})", self.response.status_code, out.finish_reason));
+        }
+        let closed = spans.iter().any(|r| r.cause == "think_budget_close");
+        if self.response.think_budget_hit.unwrap_or(false) != closed {
+            return Err("response.think_budget_hit disagrees with output.server_inserted".into());
+        }
+        let mut loss_mask = vec![true; out.token_ids.len()];
+        for r in spans {
+            let span = loss_mask.get_mut(r.start..r.start + r.len).ok_or("output.server_inserted outside token_ids")?;
+            span.fill(false);
+        }
+        Ok(TrainingSample { token_ids: &out.token_ids, loss_mask })
+    }
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "schema_version": self.schema_version,
             "recorded_at_ms": self.recorded_at_ms,
             "card_id": self.card_id,
@@ -371,7 +598,17 @@ impl RecordEntry {
             "endpoint": self.endpoint,
             "request": sanitize_request_body(&self.request),
             "response": self.response.to_json(),
-        })
+        });
+        if self.schema_version >= 2 {
+            v["adapter_id"] = json!(self.adapter_id);
+            if let Some(sampling) = &self.sampling {
+                v["sampling"] = sampling.to_json();
+            }
+            if let Some(output) = &self.output {
+                v["output"] = output.to_json();
+            }
+        }
+        v
     }
 
     pub fn from_json(v: &Value) -> Result<Self, String> {
@@ -404,6 +641,14 @@ impl RecordEntry {
             .cloned()
             .ok_or("request missing")?;
         let response = ResponseMetrics::from_json(obj.get("response").ok_or("response missing")?)?;
+        // v1 rows have none of the v2 fields; a v2 field on any row is read whatever its version says.
+        let output = obj.get("output").filter(|o| !o.is_null()).map(RecordedOutput::from_json).transpose()?;
+        let sampling = obj.get("sampling").filter(|o| !o.is_null()).map(SamplingSettings::from_json).transpose()?;
+        let adapter_id = match obj.get("adapter_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err("invalid adapter_id".into()),
+        };
         Ok(Self {
             schema_version,
             recorded_at_ms,
@@ -412,6 +657,9 @@ impl RecordEntry {
             endpoint,
             request,
             response,
+            output,
+            sampling,
+            adapter_id,
         })
     }
 }
@@ -1212,6 +1460,9 @@ mod tests {
             card_id: "card-sec".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": "hi"}]}),
             response: ResponseMetrics {
                 prompt_tokens: 4,
@@ -1305,6 +1556,9 @@ mod tests {
             card_id: "card-abc".into(),
             turn_index: 2,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({
                 "model": "inkling-2-mini",
                 "messages": [
@@ -1341,6 +1595,158 @@ mod tests {
         assert_eq!(parsed, vec![entry]);
     }
 
+    fn v2_entry() -> RecordEntry {
+        RecordEntry {
+            schema_version: SCHEMA_VERSION,
+            recorded_at_ms: 1_795_543_200_123,
+            card_id: "card-v2".into(),
+            turn_index: 3,
+            endpoint: "/v1/chat/completions".into(),
+            request: json!({"messages": [{"role": "user", "content": "fix the test"}], "reasoning_effort": "low"}),
+            response: ResponseMetrics {
+                prompt_tokens: 900,
+                completion_tokens: 40,
+                finish_reason: "tool_calls".into(),
+                generation_finish_reason: Some("tool_calls".into()),
+                status_code: 200,
+                think_budget_hit: Some(true),
+                ..ResponseMetrics::default()
+            },
+            output: Some(RecordedOutput {
+                content: "Running the tests.".into(),
+                reasoning: "The test fails on line 3; read it first.\n\"quoted\" \u{1F600}".into(),
+                tool_calls: vec![
+                    RecordedToolCall {
+                        name: "read_file".into(),
+                        arguments: Some(json!({"path": "src/lib.rs", "range": [1, 40]})),
+                        arguments_raw: None,
+                    },
+                    RecordedToolCall { name: "run_test".into(), arguments: None, arguments_raw: Some("{\"name\":\"run_test\",\"args\":".into()) },
+                ],
+                truncated_tool_call: Some(RecordedToolCall {
+                    name: String::new(),
+                    arguments: None,
+                    arguments_raw: Some("{\"name\":\"edit_file\",\"args\":{\"pa".into()),
+                }),
+                finish_reason: Some("tool_calls".into()),
+                token_ids: vec![200_005, 12, 0, u32::MAX, 7],
+                server_inserted: Some(vec![InsertedSpan { start: 1, len: 2, cause: "think_budget_close".into() }]),
+            }),
+            sampling: Some(SamplingSettings {
+                temperature: 0.7,
+                top_p: 0.95,
+                top_k: 64,
+                seed: u64::MAX,
+                seed_source: "fresh".into(),
+                max_tokens: 8192,
+            }),
+            adapter_id: None,
+        }
+    }
+
+    #[test]
+    fn v2_round_trips_output_reasoning_tool_calls_parse_failures_and_sampling() {
+        let entry = v2_entry();
+        let line = serde_json::to_string(&entry.to_json()).unwrap();
+        let parsed = parse_jsonl(&format!("{line}\n")).unwrap();
+        assert_eq!(parsed, vec![entry.clone()]);
+        // The wire shape readers rely on: arguments as an object, a parse failure as null plus its raw text,
+        // the adapter written even when there is none, every token id exact.
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["schema_version"], 2);
+        assert_eq!(v["adapter_id"], Value::Null);
+        assert_eq!(v["output"]["tool_calls"][0]["arguments"]["range"][1], 40);
+        assert!(v["output"]["tool_calls"][0].get("arguments_raw").is_none());
+        assert_eq!(v["output"]["tool_calls"][1]["arguments"], Value::Null);
+        assert_eq!(v["output"]["tool_calls"][1]["arguments_raw"], "{\"name\":\"run_test\",\"args\":");
+        assert_eq!(v["output"]["token_ids"][3], u64::from(u32::MAX));
+        assert_eq!(v["sampling"]["seed"], u64::MAX);
+        assert_eq!(v["output"]["server_inserted"], json!([{"start": 1, "len": 2, "cause": "think_budget_close"}]));
+        assert!(cards_line_valid(&line));
+        // An adapter id round-trips too.
+        let mut tuned = entry;
+        tuned.adapter_id = Some("lora-sb-0001".into());
+        assert_eq!(RecordEntry::from_json(&tuned.to_json()).unwrap(), tuned);
+        // Malformed v2 fields are refused, not guessed at.
+        for (path, bad) in [
+            ("token_ids", json!([1, -2])),
+            ("tool_calls", json!([{"name": "f"}])),
+            ("tool_calls", json!([{"name": "f", "arguments": "{}"}])),
+            ("reasoning", json!(null)),
+            ("server_inserted", json!([{"start": 4, "len": 2, "cause": "x"}])),
+            ("server_inserted", json!([{"start": 0, "len": 0, "cause": "x"}])),
+            ("server_inserted", json!([{"start": 2, "len": 1, "cause": "x"}, {"start": 1, "len": 1, "cause": "x"}])),
+            ("server_inserted", json!([{"start": 0, "len": 1}])),
+        ] {
+            let mut v = v2_entry().to_json();
+            v["output"][path] = bad;
+            assert!(RecordEntry::from_json(&v).is_err(), "output.{path} {}", v["output"][path]);
+        }
+        // A row without `server_inserted` still reads (replay and metrics are lenient), as `None`.
+        let mut v = v2_entry().to_json();
+        v["output"].as_object_mut().unwrap().remove("server_inserted");
+        assert_eq!(RecordEntry::from_json(&v).unwrap().output.unwrap().server_inserted, None);
+    }
+
+    #[test]
+    fn training_reads_only_finished_v2_rows_with_their_inserted_tokens_masked() {
+        let entry = v2_entry();
+        let sample = entry.training_sample().unwrap();
+        assert_eq!(sample.token_ids, entry.output.as_ref().unwrap().token_ids);
+        assert_eq!(sample.loss_mask, [true, false, false, true, true], "the forced close is out of the loss");
+        let read = |v: Value| RecordEntry::from_json(&v).unwrap().training_sample().map(|s| s.loss_mask);
+        assert_eq!(read(entry.to_json()).unwrap(), sample.loss_mask, "through the JSON row too");
+
+        // Regression: a v2 row that lost `output.server_inserted` (here a cap hit) is refused for training,
+        // never read as "nothing inserted".
+        let mut v = entry.to_json();
+        v["output"].as_object_mut().unwrap().remove("server_inserted");
+        assert!(read(v).unwrap_err().contains("server_inserted missing"));
+        // An explicit [] trains, all of it in the loss, when no cap was hit; [] on a cap hit is refused.
+        let mut v = entry.to_json();
+        v["output"]["server_inserted"] = json!([]);
+        assert!(read(v.clone()).unwrap_err().contains("disagrees"));
+        v["response"]["think_budget_hit"] = json!(false);
+        assert_eq!(read(v).unwrap(), [true; 5]);
+        // Unfinished turns, v1 rows and rows without output are refused.
+        let mut v = entry.to_json();
+        v["output"]["finish_reason"] = Value::Null;
+        assert!(read(v).is_err());
+        let mut v = entry.to_json();
+        v["response"]["status_code"] = json!(500);
+        assert!(read(v).is_err());
+        let mut v = entry.to_json();
+        v["schema_version"] = json!(1);
+        assert!(read(v).is_err());
+        let mut v = entry.to_json();
+        v.as_object_mut().unwrap().remove("output");
+        assert!(read(v).is_err());
+    }
+
+    #[test]
+    fn v1_rows_still_parse_and_v1_entries_write_no_v2_fields() {
+        // A row exactly as a v1 server wrote it (tools/replay/testdata/sample_cards.jsonl's shape).
+        let v1 = r#"{"schema_version":1,"recorded_at_ms":1000,"card_id":"c","turn_index":0,"endpoint":"/v1/chat/completions","request":{"messages":[{"role":"user","content":"hi"}]},"response":{"prompt_tokens":5,"completion_tokens":5,"ttft_ms":1,"total_ms":2,"finish_reason":"stop","status_code":200}}"#;
+        let parsed = parse_jsonl(v1).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let e = &parsed[0];
+        assert_eq!(e.schema_version, 1);
+        assert!(e.output.is_none() && e.sampling.is_none() && e.adapter_id.is_none());
+        assert!(cards_line_valid(v1));
+        let back = e.to_json();
+        for key in ["output", "sampling", "adapter_id"] {
+            assert!(back.get(key).is_none(), "a v1 entry writes no {key}");
+        }
+        // v1 and v2 rows mix in one file (a day that spans the upgrade).
+        let v2 = serde_json::to_string(&v2_entry().to_json()).unwrap();
+        let both = parse_jsonl(&format!("{v1}\n{v2}\n")).unwrap();
+        assert_eq!(both.iter().map(|e| e.schema_version).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    fn cards_line_valid(line: &str) -> bool {
+        RecordFamily::Cards.valid_line(line.as_bytes())
+    }
+
     #[test]
     fn historical_metrics_do_not_infer_outcomes_from_the_http_status() {
         for (code, finish) in [(200, "stop"), (499, "cancelled")] {
@@ -1362,6 +1768,9 @@ mod tests {
             card_id: card.into(),
             turn_index: turn,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": format!("{card}-{turn}")}]}),
             response: ResponseMetrics {
                 prompt_tokens: 10,
@@ -1417,6 +1826,9 @@ mod tests {
                     card_id: cid,
                     turn_index: turn,
                     endpoint: "/v1/chat/completions".into(),
+                    output: None,
+                    sampling: None,
+                    adapter_id: None,
                     request: json!({"messages": [{"role": "user", "content": format!("turn {turn}")}], "stream": false}),
                     response: ResponseMetrics {
                         prompt_tokens: 20,
@@ -1471,6 +1883,9 @@ mod tests {
             card_id: "limit".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"text": ""}),
             response: ResponseMetrics::from_json(&json!({
                 "prompt_tokens": 1, "completion_tokens": 1, "ttft_ms": 1, "total_ms": 1,
@@ -1510,6 +1925,9 @@ mod tests {
                 card_id: cid,
                 turn_index: turn,
                 endpoint: "/v1/chat/completions".into(),
+                output: None,
+                sampling: None,
+                adapter_id: None,
                 request: json!({
                     "Authorization": "Bearer leaked-in-body",
                     "Cookie": "secret=cookie",
@@ -1558,6 +1976,9 @@ mod tests {
             card_id: "card-err".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": "hi"}]}),
             response: ResponseMetrics {
                 prompt_tokens: 1,
@@ -1610,6 +2031,9 @@ mod tests {
             card_id: "c".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": []}),
             response: ResponseMetrics {
                 prompt_tokens: 0,
@@ -1643,6 +2067,9 @@ mod tests {
             card_id: "card-bytes".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": "x".repeat(pad)}]}),
             response: ResponseMetrics {
                 prompt_tokens: 1,
@@ -1709,6 +2136,9 @@ mod tests {
             card_id: "card-torn".into(),
             turn_index: turn,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": format!("turn {turn}")}]}),
             response: ResponseMetrics {
                 prompt_tokens: 4,
@@ -1769,6 +2199,9 @@ mod tests {
             card_id: "card-multi".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": "hi"}]}),
             response: ResponseMetrics {
                 prompt_tokens: 4,
@@ -1837,6 +2270,9 @@ mod tests {
             card_id: "card-rot".into(),
             turn_index: turn,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": format!("rotation payload turn {turn} with padding text")}]}),
             response: ResponseMetrics {
                 prompt_tokens: 20,
@@ -1937,6 +2373,9 @@ mod tests {
                 card_id: "card-blocked".into(),
                 turn_index: i,
                 endpoint: "/v1/chat/completions".into(),
+                output: None,
+                sampling: None,
+                adapter_id: None,
                 request: json!({"messages": [{"role": "user", "content": "hi"}]}),
                 response: ResponseMetrics {
                     prompt_tokens: 1,
@@ -2069,6 +2508,9 @@ mod tests {
                 card_id: "card-finish".into(),
                 turn_index: turn,
                 endpoint: "/v1/chat/completions".into(),
+                output: None,
+                sampling: None,
+                adapter_id: None,
                 request: json!({"messages": [{"role": "user", "content": format!("turn-{turn}")}]}),
                 response: ResponseMetrics {
                     prompt_tokens: 8,

@@ -377,3 +377,49 @@ func TestOwnerLocalRestores(t *testing.T) {
 		t.Errorf("JSON lacks owner_local_restores: %s", js)
 	}
 }
+
+// Schema v2 rows (src/record.rs SCHEMA_VERSION 2) add output, sampling and adapter_id; the report reads them as
+// it reads v1 rows and never carries the generated text out.
+func TestSchemaV2RowsCountLikeV1(t *testing.T) {
+	v2 := func(r rec) string {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(r.line()), &m); err != nil {
+			t.Fatal(err)
+		}
+		m["schema_version"] = 2
+		m["adapter_id"] = nil
+		m["sampling"] = map[string]any{"temperature": 0.7, "top_p": 0.95, "top_k": 64, "seed": uint64(1) << 63, "seed_source": "fresh", "max_tokens": 8192}
+		m["output"] = map[string]any{
+			"content": "secret answer", "reasoning": "secret reasoning", "finish_reason": "tool_calls",
+			"tool_calls": []any{
+				map[string]any{"name": "read_file", "arguments": map[string]any{"path": "a.rs"}},
+				map[string]any{"name": "run", "arguments": nil, "arguments_raw": "{\"name\":\"run\",\"args\":"},
+			},
+			"token_ids": []any{200005, 12, 7},
+		}
+		b, _ := json.Marshal(m)
+		return string(b) + "\n"
+	}
+	ex := reuse("exact", 100, 100, 20, 3, true)
+	rows := []rec{{at: 1, card: "sb-a", prompt: 120}, {at: 2, card: "sb-a", prompt: 140, reuse: ex}, {at: 3, card: "sb-b", status: 499}}
+	var mixed strings.Builder
+	for i, r := range rows {
+		if i%2 == 0 {
+			mixed.WriteString(v2(r))
+		} else {
+			mixed.WriteString(r.line())
+		}
+	}
+	got, want := run(t, Filter{}, mixed.String()), run(t, Filter{}, lines(rows...))
+	if got.Input.Malformed != 0 {
+		t.Fatalf("v2 rows read as malformed: %+v", got.Input)
+	}
+	gb, _ := json.Marshal(got)
+	wb, _ := json.Marshal(want)
+	if !bytes.Equal(gb, wb) {
+		t.Fatalf("v2 report differs from v1:\n got %s\nwant %s", gb, wb)
+	}
+	if bytes.Contains(gb, []byte("secret")) {
+		t.Fatalf("report carries generated text: %s", gb)
+	}
+}

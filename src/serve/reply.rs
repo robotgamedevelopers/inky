@@ -4,8 +4,8 @@ use super::{Specials, Tokenizer};
 use serde_json::{json, Value};
 
 /// `Tool`'s flag: its arguments did not parse and went out as `{"_unparsed": ...}`. `Truncated`: the reply ended
-/// inside a tool body, which never becomes a call.
-enum ReplyPart { Text(String), Thinking(String), Tool(String, Value, bool), Truncated }
+/// inside a tool body, which never becomes a call; it carries the call's header and the body's raw text.
+enum ReplyPart { Text(String), Thinking(String), Tool(String, Value, bool), Truncated(String, String) }
 
 /// The call's name and arguments, and whether the arguments fell back to `{"_unparsed": <text>}`.
 fn parse_tool_call(header: &[u8], body: &[u8]) -> (String, Value, bool) {
@@ -67,7 +67,7 @@ fn visit_reply(tk: &Tokenizer, sp: &Specials, toks: &[u32], mut emit: impl FnMut
         }
     }
     if mode == M::Tool {
-        emit(ReplyPart::Truncated);
+        emit(ReplyPart::Truncated(String::from_utf8_lossy(&header).into_owned(), String::from_utf8_lossy(&cur).into_owned()));
     }
     flush_open(&mode, &mut cur, &mut text_acc, &mut emit);
 }
@@ -78,7 +78,7 @@ pub(super) fn tool_call_tally(tk: &Tokenizer, sp: &Specials, toks: &[u32]) -> (u
     let (mut unparsed, mut truncated) = (0, false);
     visit_reply(tk, sp, toks, |part| match part {
         ReplyPart::Tool(_, _, true) => unparsed += 1,
-        ReplyPart::Truncated => truncated = true,
+        ReplyPart::Truncated(..) => truncated = true,
         _ => {}
     });
     (unparsed, truncated)
@@ -92,9 +92,56 @@ pub(super) fn parse(tk: &Tokenizer, sp: &Specials, toks: &[u32]) -> Parsed {
         ReplyPart::Text(s) => p.text.push_str(&s),
         ReplyPart::Thinking(s) => p.thinking.push_str(&s),
         ReplyPart::Tool(name, args, _) => p.calls.push((name, args)),
-        ReplyPart::Truncated => {}
+        ReplyPart::Truncated(..) => {}
     });
     p
+}
+
+/// `output.server_inserted[].cause` for the forced thinking close (`think_cap`).
+pub(super) const SERVER_INSERTED_THINK_CLOSE: &str = "think_budget_close";
+
+/// The reply as a schema v2 record output: the same reading `parse` makes, with a call whose arguments did not
+/// parse kept as its raw body (not `{"_unparsed": ...}`), a length-cut tool body kept apart, and the token ids.
+/// `inserted` is `(start, len, cause)` of tokens the server put in the reply (the forced thinking close), kept
+/// only as far as `toks` reaches. Runs on the request thread after the reply went out, only when `--record-dir` is on.
+pub(super) fn record_output(
+    tk: &Tokenizer,
+    sp: &Specials,
+    toks: &[u32],
+    finish_reason: Option<&str>,
+    inserted: Option<(usize, usize, &str)>,
+) -> crate::record::RecordedOutput {
+    use crate::record::RecordedToolCall;
+    let mut out = crate::record::RecordedOutput {
+        finish_reason: finish_reason.map(str::to_owned),
+        token_ids: toks.to_vec(),
+        server_inserted: inserted
+            .and_then(|(start, len, cause)| {
+                let len = len.min(toks.len().saturating_sub(start));
+                (len > 0).then(|| crate::record::InsertedSpan { start, len, cause: cause.to_owned() })
+            })
+            .into_iter()
+            .collect::<Vec<_>>()
+            .into(),
+        ..Default::default()
+    };
+    visit_reply(tk, sp, toks, |part| match part {
+        ReplyPart::Text(s) => out.content.push_str(&s),
+        ReplyPart::Thinking(s) => out.reasoning.push_str(&s),
+        ReplyPart::Tool(name, mut args, unparsed) => out.tool_calls.push(if unparsed {
+            let raw = match args.get_mut("_unparsed").map(Value::take) {
+                Some(Value::String(raw)) => raw,
+                _ => String::new(),
+            };
+            RecordedToolCall { name, arguments: None, arguments_raw: Some(raw) }
+        } else {
+            RecordedToolCall { name, arguments: Some(args), arguments_raw: None }
+        }),
+        ReplyPart::Truncated(name, raw) => {
+            out.truncated_tool_call = Some(RecordedToolCall { name, arguments: None, arguments_raw: Some(raw) })
+        }
+    });
+    out
 }
 
 /// The reply's stop reason: a tool call outranks the length stop, as the chat path's finish reason does.
@@ -125,7 +172,7 @@ pub(super) fn anthropic_content(tk: &Tokenizer, sp: &Specials, toks: &[u32], non
                 content.push(json!({"type": "thinking", "thinking": text, "signature": THINKING_SIGNATURE}));
             }
         }
-        ReplyPart::Truncated => {}
+        ReplyPart::Truncated(..) => {}
     });
     content
 }
@@ -331,6 +378,107 @@ mod tests {
         let ascii_toks = [sp.c_text, byte_tok(b'H'), byte_tok(b'i'), sp.c_text, byte_tok(b'!'), sp.end];
         assert_eq!(parse(&tk, &sp, &ascii_toks).text, "Hi!");
         assert_eq!(anthropic_content(&tk, &sp, &ascii_toks, "test", 2), vec![json!({"type": "text", "text": "Hi!"})]);
+    }
+
+    #[test]
+    fn record_output_keeps_reasoning_calls_parse_failures_and_a_cut_tool_body() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = Specials::try_from_tokenizer(&tk).unwrap();
+        let bytes = |s: &str| s.bytes().map(|b| tk.eos + 1 + u32::from(b)).collect::<Vec<_>>();
+        let mut toks = vec![sp.c_think];
+        toks.extend(bytes("Read it first."));
+        toks.extend([sp.end, sp.msg_model, sp.c_tool]);
+        toks.extend(bytes(r#"{"name":"read_file","args":{"path":"a.rs"}}"#));
+        toks.extend([sp.end, sp.msg_model, sp.c_tool]);
+        toks.extend(bytes(r#"{"name":"run","args":[1"#));
+        toks.extend([sp.end, sp.msg_model, sp.c_text]);
+        toks.extend(bytes("Done."));
+        toks.extend([sp.end, sp.msg_model, sp.c_tool]);
+        toks.extend(bytes(r#"{"name":"edit","ar"#));
+        let out = record_output(&tk, &sp, &toks, Some("length"), None);
+        assert_eq!(out.reasoning, "Read it first.");
+        assert_eq!(out.content, "Done.");
+        assert_eq!(out.token_ids, toks);
+        assert_eq!(out.finish_reason.as_deref(), Some("length"));
+        assert_eq!(out.tool_calls.len(), 2);
+        assert_eq!(out.tool_calls[0].name, "read_file");
+        assert_eq!(out.tool_calls[0].arguments, Some(json!({"path": "a.rs"})));
+        assert_eq!(out.tool_calls[0].arguments_raw, None);
+        assert_eq!(out.tool_calls[1].arguments, None);
+        assert_eq!(out.tool_calls[1].arguments_raw.as_deref(), Some(r#"{"name":"run","args":[1"#));
+        let cut = out.truncated_tool_call.expect("cut tool body");
+        assert_eq!((cut.arguments, cut.arguments_raw.as_deref()), (None, Some(r#"{"name":"edit","ar"#)));
+        // The record reads the reply the way the chat reply does.
+        let p = parse(&tk, &sp, &toks);
+        assert_eq!((p.text.as_str(), p.thinking.as_str(), p.calls.len()), ("Done.", "Read it first.", 2));
+        // A turn that never finished records no finish reason.
+        assert_eq!(record_output(&tk, &sp, &toks[..3], None, None).finish_reason, None);
+        assert_eq!(out.server_inserted, Some(vec![]), "always written, empty when nothing was inserted");
+        // A forced span is kept as far as the delivered tokens reach, and dropped past their end.
+        let cut = |start, len| record_output(&tk, &sp, &toks[..4], None, Some((start, len, SERVER_INSERTED_THINK_CLOSE))).server_inserted.unwrap();
+        assert_eq!(cut(2, 5).iter().map(|r| (r.start, r.len)).collect::<Vec<_>>(), [(2, 2)]);
+        assert!(cut(4, 2).is_empty());
+    }
+
+    /// The record's assistant message, as a client sends it back next turn (docs/RECORD-FORMAT.md, "Rendering
+    /// an output back"): `reasoning` as `reasoning_content`, `content`, each call's `arguments` as its JSON text.
+    fn recorded_message(out: &crate::record::RecordedOutput) -> Value {
+        let mut m = json!({"role": "assistant", "content": out.content});
+        if !out.reasoning.is_empty() {
+            m["reasoning_content"] = json!(out.reasoning);
+        }
+        if !out.tool_calls.is_empty() {
+            m["tool_calls"] = out
+                .tool_calls
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let args = c.arguments.as_ref().expect("a parsed call").to_string();
+                    json!({"id": format!("call_{i}"), "type": "function", "function": {"name": c.name, "arguments": args}})
+                })
+                .collect();
+        }
+        m
+    }
+
+    /// Round trip: a reply as the model writes it (the chat template's own rendering of an assistant message,
+    /// stop token included) is recorded, the record is rendered back through the template, and the tokens are
+    /// the recorded `token_ids` exactly. Where the reading is lossy, the doc says so; this pins what is exact.
+    #[test]
+    fn recorded_output_renders_back_through_the_chat_template_to_its_token_ids() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = Specials::try_from_tokenizer(&tk).unwrap();
+        let user = json!({"role": "user", "content": "fix the failing test"});
+        let prefix = super::super::prompt::render(&tk, &sp, &json!({"messages": [user]}), "low").unwrap();
+        let assistant = |m: &Value| {
+            let full = super::super::prompt::render(&tk, &sp, &json!({"messages": [user, m]}), "low").unwrap();
+            assert_eq!(full[..prefix.len()], prefix[..], "the assistant turn renders after the prompt");
+            full[prefix.len()..].to_vec()
+        };
+        let call = |name: &str, args: Value| json!({"id": "c", "type": "function", "function": {"name": name, "arguments": args.to_string()}});
+        let cases = [
+            json!({"role": "assistant", "content": "Done."}),
+            json!({"role": "assistant", "content": "It passes now.", "reasoning_content": "The assert is off by one.\n\"x\" \u{e9}\u{1F600}"}),
+            json!({"role": "assistant", "content": null, "reasoning_content": "Read it first.", "tool_calls": [call("read_file", json!({"path": "src/lib.rs"}))]}),
+            json!({"role": "assistant", "content": "Two calls.", "reasoning_content": "Plan.",
+                   "tool_calls": [call("read_file", json!({"path": "a.rs", "range": [1, 40]})), call("run_test", json!({"name": "t", "opts": {"q": true}}))]}),
+        ];
+        for m in &cases {
+            let generated = assistant(m);
+            assert_eq!(generated.last(), Some(&sp.end_sampling), "the reply ends on its stop token");
+            let out = record_output(&tk, &sp, &generated, Some("stop"), None);
+            assert_eq!(out.token_ids, generated);
+            assert_eq!(assistant(&recorded_message(&out)), out.token_ids, "round trip of {m}");
+        }
+        // Not exact, by construction: tool arguments are re-serialized with sorted keys, so a model that wrote
+        // them in another order renders back differently. `token_ids` stays the exact sequence to train on.
+        let mut generated = assistant(&json!({"role": "assistant", "content": null, "tool_calls": [call("f", json!({}))]}));
+        let body_at = generated.iter().position(|&t| t == sp.c_tool).unwrap() + 1;
+        let end_at = generated.iter().rposition(|&t| t == sp.end).unwrap();
+        generated.splice(body_at..end_at, tk.encode(r#"{"name":"f","args":{"b":1,"a":2}}"#, false));
+        let out = record_output(&tk, &sp, &generated, Some("stop"), None);
+        assert_eq!(out.tool_calls[0].arguments, Some(json!({"a": 2, "b": 1})));
+        assert_ne!(assistant(&recorded_message(&out)), out.token_ids);
     }
 
     #[test] fn stream_utf8_recovers_and_flushes_incomplete_sequences() {
