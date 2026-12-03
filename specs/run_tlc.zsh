@@ -483,6 +483,20 @@ check SpillWriteBehindSyncWrite SpillWriteBehind SchedulerNeverWaits
 check SpillWriteBehindTrimAtQueue SpillWriteBehind ColdGivesWayOnlyToLanded
 check SpillWriteBehindUnbounded SpillWriteBehind QueueBounded
 check SpillWriteBehindNoDeadline SpillWriteBehind PendingSettles temporal
+# KV pool livelock escape: preempt and requeue (src/serve.rs preempt_for_pool, choose_preempt_victim).
+check PoolPreempt PoolPreempt
+check PoolPreempt3 PoolPreempt
+check PoolPreempt3Lanes PoolPreempt
+check PoolPreemptStall PoolPreempt
+check PoolPreemptStitch PoolPreempt
+check PoolPreemptFailVictim PoolPreempt FailOnlyAsLastResort
+check PoolPreemptResendPending PoolPreempt NoTokenTwice
+check PoolPreemptRestartReply PoolPreempt NoTokenTwice
+check PoolPreemptQueueBehind PoolPreempt QueueOrder
+check PoolPreemptDropRequeue PoolPreempt PreemptedResumes temporal
+check PoolPreemptResumeUnchecked PoolPreempt NoRequestFailed
+check PoolPreemptIgnoreClient PoolPreempt EscapeOnlyAtLivelock
+check PoolPreemptStitchDefer PoolPreempt NoFalseDeferral
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then
