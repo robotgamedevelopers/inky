@@ -8188,6 +8188,8 @@ fn finalize_turn_record(
         endpoint: endpoint.to_string(),
         output,
         sampling: turn.sampling.take(),
+        // TODO(#272): bind to the adapter the turn ran under once runtime LoRA (INK_LORA) lands; until then every
+        // turn runs the base model, which `null` names.
         adapter_id: None,
         request: req.clone(),
         response: crate::record::ResponseMetrics {
@@ -13804,10 +13806,12 @@ mod tests {
         // 4th thinking token exceeds budget of 3 -> the template's close: <|end_message|> then <|message_model|>,
         // whatever the model sampled, and a ban on <|content_thinking|>.
         assert_eq!(tb.observe(a, &sp), sp.end);
+        assert_eq!(tb.forced_span, Some((5, 2)), "the replacement at index 5 starts the inserted span");
         assert!(tb.is_forcing(), "the next model message must be opened before the model samples again");
         assert_eq!(tb.ban_token(&sp), Some(sp.c_think));
         assert_eq!(tb.observe(sp.end_sampling, &sp), sp.msg_model, "a forced close never lets the turn end empty");
         assert!(!tb.is_forcing());
+        assert_eq!(tb.forced_span, Some((5, 2)), "set once: the model's own tokens after it are not in it");
         // The model picks the header itself: a tool call follows and is counted as after the cap.
         assert_eq!(tb.observe(sp.c_tool, &sp), sp.c_tool);
         assert_eq!(tb.observe(a, &sp), a);
@@ -13824,6 +13828,7 @@ mod tests {
             }
             assert_eq!(tb.observe(stop, &sp), stop, "a natural close at the budget is kept");
             assert_eq!((tb.hit_at, tb.banned, tb.is_forcing()), (None, false, false), "not a cap hit");
+            assert_eq!(tb.forced_span, None, "a natural close inserts nothing");
         }
         // Answer room is counted only when the turn opens thinking: a turn that answers directly counts nothing.
         let live = LiveCounters::default();
@@ -13849,6 +13854,7 @@ mod tests {
         want.extend_from_slice(&bridge);
         want.extend([sp.end, sp.msg_model]);
         assert_eq!(seq, want);
+        assert_eq!(tb.forced_span, Some((4, close.len())), "the bridge and the close, all of it");
         assert_eq!((tb.used, tb.cap_answer_tokens), (2, 0), "bridge tokens count as neither thinking nor answer");
         assert_eq!(tb.observe(sp.c_text, &sp), sp.c_text);
         assert_eq!(tb.observe(a, &sp), a);
@@ -26285,15 +26291,19 @@ mod tests {
         assert_eq!(entries[0].response.thinking_cap_answer_tokens, None);
         // Schema v2: the forced close (bridge, <|end_message|>, <|message_model|>) is in token_ids where the
         // client got it, and marked as the server's, not the model's; the uncapped turn has nothing inserted.
-        assert!(entries[0].output.as_ref().unwrap().server_inserted.is_empty());
+        assert_eq!(entries[0].output.as_ref().unwrap().server_inserted, Some(vec![]));
+        assert!(entries[0].training_sample().unwrap().loss_mask.iter().all(|&m| m));
         let out = entries[1].output.as_ref().unwrap();
         let mut close = bridge.clone();
         close.extend([sp.end, sp.msg_model]);
         assert_eq!(&out.token_ids[5..9], &close[..]);
         assert_eq!(
             out.server_inserted,
-            [crate::record::InsertedSpan { start: 5, len: 4, cause: reply::SERVER_INSERTED_THINK_CLOSE.into() }]
+            Some(vec![crate::record::InsertedSpan { start: 5, len: 4, cause: reply::SERVER_INSERTED_THINK_CLOSE.into() }])
         );
+        // Exactly the forced tokens leave the loss: the model's own thinking before and its tool call after stay.
+        let mask = entries[1].training_sample().unwrap().loss_mask;
+        assert_eq!(mask.iter().enumerate().filter(|(_, &m)| !m).map(|(i, _)| i).collect::<Vec<_>>(), [5, 6, 7, 8]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

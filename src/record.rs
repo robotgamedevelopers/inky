@@ -431,7 +431,9 @@ pub struct RecordedOutput {
     pub finish_reason: Option<String>,
     pub token_ids: Vec<u32>,
     /// The tokens in `token_ids` the server inserted (in order, not overlapping); empty when the model sampled all.
-    pub server_inserted: Vec<InsertedSpan>,
+    /// inky always writes it (`Some`); `None` is a row that lacks the key (damaged, hand-edited or exported), which
+    /// the lenient reader accepts and [`RecordEntry::training_sample`] refuses.
+    pub server_inserted: Option<Vec<InsertedSpan>>,
 }
 
 impl RecordedOutput {
@@ -442,10 +444,11 @@ impl RecordedOutput {
             "tool_calls": self.tool_calls.iter().map(RecordedToolCall::to_json).collect::<Vec<_>>(),
             "finish_reason": self.finish_reason,
             "token_ids": self.token_ids,
-            "server_inserted": self.server_inserted.iter()
-                .map(|r| json!({"start": r.start, "len": r.len, "cause": r.cause}))
-                .collect::<Vec<_>>(),
         });
+        if let Some(spans) = &self.server_inserted {
+            v["server_inserted"] =
+                spans.iter().map(|r| json!({"start": r.start, "len": r.len, "cause": r.cause})).collect::<Vec<_>>().into();
+        }
         if let Some(t) = &self.truncated_tool_call {
             v["truncated_tool_call"] = t.to_json();
         }
@@ -480,9 +483,10 @@ impl RecordedOutput {
             .iter()
             .map(|t| t.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("invalid output.token_ids[]"))
             .collect::<Result<Vec<_>, _>>()?;
-        // Optional on read; inky always writes it.
-        let mut server_inserted = Vec::new();
+        // Optional on read (a row without it is `None`); inky always writes it, and training requires it.
+        let mut server_inserted = None;
         if let Some(spans) = obj.get("server_inserted") {
+            let found = server_inserted.insert(Vec::new());
             let mut next = 0usize;
             for r in spans.as_array().ok_or("output.server_inserted must be an array")? {
                 let n = |key: &str| {
@@ -494,7 +498,7 @@ impl RecordedOutput {
                     return Err("output.server_inserted[] out of order or outside token_ids".into());
                 }
                 next = start + len;
-                server_inserted.push(InsertedSpan { start, len, cause });
+                found.push(InsertedSpan { start, len, cause });
             }
         }
         Ok(Self {
@@ -550,7 +554,41 @@ impl SamplingSettings {
     }
 }
 
+/// One finished v2 turn as training data: the generated ids and, per id, whether it is in the loss (`false` for the
+/// tokens the server inserted). The prompt is not here: re-render `request` (see docs/RECORD-FORMAT.md).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrainingSample<'a> {
+    pub token_ids: &'a [u32],
+    pub loss_mask: Vec<bool>,
+}
+
 impl RecordEntry {
+    /// The strict reader for training: a v2 row that finished (status 200, a generation finish reason) with its
+    /// `output.server_inserted` present (`[]` or spans) and consistent with `response.think_budget_hit`. Anything
+    /// else is refused, never guessed at: a row missing the field could otherwise train on a forced close as if the
+    /// model had chosen it. Replay and the metrics readers stay lenient (`from_json`). The reference for an
+    /// external training reader; inky itself does not train.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn training_sample(&self) -> Result<TrainingSample<'_>, String> {
+        if self.schema_version < 2 {
+            return Err(format!("schema_version {} has no generated output", self.schema_version));
+        }
+        let out = self.output.as_ref().ok_or("no output")?;
+        let spans = out.server_inserted.as_ref().ok_or("output.server_inserted missing: the forced tokens are unknown")?;
+        if self.response.status_code != 200 || out.finish_reason.is_none() {
+            return Err(format!("unfinished turn (status {}, finish_reason {:?})", self.response.status_code, out.finish_reason));
+        }
+        let closed = spans.iter().any(|r| r.cause == "think_budget_close");
+        if self.response.think_budget_hit.unwrap_or(false) != closed {
+            return Err("response.think_budget_hit disagrees with output.server_inserted".into());
+        }
+        let mut loss_mask = vec![true; out.token_ids.len()];
+        for r in spans {
+            let span = loss_mask.get_mut(r.start..r.start + r.len).ok_or("output.server_inserted outside token_ids")?;
+            span.fill(false);
+        }
+        Ok(TrainingSample { token_ids: &out.token_ids, loss_mask })
+    }
     pub fn to_json(&self) -> Value {
         let mut v = json!({
             "schema_version": self.schema_version,
@@ -1571,6 +1609,7 @@ mod tests {
                 finish_reason: "tool_calls".into(),
                 generation_finish_reason: Some("tool_calls".into()),
                 status_code: 200,
+                think_budget_hit: Some(true),
                 ..ResponseMetrics::default()
             },
             output: Some(RecordedOutput {
@@ -1591,7 +1630,7 @@ mod tests {
                 }),
                 finish_reason: Some("tool_calls".into()),
                 token_ids: vec![200_005, 12, 0, u32::MAX, 7],
-                server_inserted: vec![InsertedSpan { start: 1, len: 2, cause: "think_budget_close".into() }],
+                server_inserted: Some(vec![InsertedSpan { start: 1, len: 2, cause: "think_budget_close".into() }]),
             }),
             sampling: Some(SamplingSettings {
                 temperature: 0.7,
@@ -1643,10 +1682,45 @@ mod tests {
             v["output"][path] = bad;
             assert!(RecordEntry::from_json(&v).is_err(), "output.{path} {}", v["output"][path]);
         }
-        // A row without `server_inserted` (optional on read) has none.
+        // A row without `server_inserted` still reads (replay and metrics are lenient), as `None`.
         let mut v = v2_entry().to_json();
         v["output"].as_object_mut().unwrap().remove("server_inserted");
-        assert!(RecordEntry::from_json(&v).unwrap().output.unwrap().server_inserted.is_empty());
+        assert_eq!(RecordEntry::from_json(&v).unwrap().output.unwrap().server_inserted, None);
+    }
+
+    #[test]
+    fn training_reads_only_finished_v2_rows_with_their_inserted_tokens_masked() {
+        let entry = v2_entry();
+        let sample = entry.training_sample().unwrap();
+        assert_eq!(sample.token_ids, entry.output.as_ref().unwrap().token_ids);
+        assert_eq!(sample.loss_mask, [true, false, false, true, true], "the forced close is out of the loss");
+        let read = |v: Value| RecordEntry::from_json(&v).unwrap().training_sample().map(|s| s.loss_mask);
+        assert_eq!(read(entry.to_json()).unwrap(), sample.loss_mask, "through the JSON row too");
+
+        // Regression: a v2 row that lost `output.server_inserted` (here a cap hit) is refused for training,
+        // never read as "nothing inserted".
+        let mut v = entry.to_json();
+        v["output"].as_object_mut().unwrap().remove("server_inserted");
+        assert!(read(v).unwrap_err().contains("server_inserted missing"));
+        // An explicit [] trains, all of it in the loss, when no cap was hit; [] on a cap hit is refused.
+        let mut v = entry.to_json();
+        v["output"]["server_inserted"] = json!([]);
+        assert!(read(v.clone()).unwrap_err().contains("disagrees"));
+        v["response"]["think_budget_hit"] = json!(false);
+        assert_eq!(read(v).unwrap(), [true; 5]);
+        // Unfinished turns, v1 rows and rows without output are refused.
+        let mut v = entry.to_json();
+        v["output"]["finish_reason"] = Value::Null;
+        assert!(read(v).is_err());
+        let mut v = entry.to_json();
+        v["response"]["status_code"] = json!(500);
+        assert!(read(v).is_err());
+        let mut v = entry.to_json();
+        v["schema_version"] = json!(1);
+        assert!(read(v).is_err());
+        let mut v = entry.to_json();
+        v.as_object_mut().unwrap().remove("output");
+        assert!(read(v).is_err());
     }
 
     #[test]

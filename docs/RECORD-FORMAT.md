@@ -35,7 +35,7 @@ directory that spans an upgrade repairs and replays cleanly either way.
 ## v2 fields
 
 `adapter_id`: the LoRA adapter the turn ran under. Always written on v2 rows; `null` is the base model
-(the only value today).
+(the only value today; it is bound to the loaded adapter when runtime LoRA, #272, lands).
 
 `sampling` (absent on rejected requests, which never sampled):
 
@@ -58,7 +58,7 @@ mid-reply 500 keeps the tokens it got to, with `finish_reason` null; absent on r
 | `truncated_tool_call` | only when a length stop cut a tool body off: `{"name", "arguments": null, "arguments_raw"}`. It was never sent as a call |
 | `finish_reason` | the generation's own reason (as `response.generation_finish_reason`); `null` when the turn was cancelled before it finished |
 | `token_ids` | every generated token id in order, as the client received it: control tokens included (message, thinking/text/tool channel markers, end tokens, the stop token), the prompt not included. Tokens accepted from DSpark or prompt-lookup drafts are in it like any other; drafts that were rejected are not |
-| `server_inserted` | `[{"start", "len", "cause"}]`: runs of `token_ids` the server put in the reply in place of what the model sampled, in order. Today one cause, `think_budget_close`: the forced thinking close (`think_cap`: the optional bridge, `<\|end_message\|>`, `<\|message_model\|>`) when a turn hits its thinking budget. Empty when the model sampled every token. Optional on read |
+| `server_inserted` | `[{"start", "len", "cause"}]`: runs of `token_ids` the server put in the reply in place of what the model sampled, in order. Today one cause, `think_budget_close`: the forced thinking close (`think_cap`: the optional bridge, `<\|end_message\|>`, `<\|message_model\|>`) when a turn hits its thinking budget. `[]` when the model sampled every token. Always written; lenient readers (replay, metrics) accept a row without it, training does not (below) |
 
 `content`, `reasoning` and `tool_calls` are the same reading of the tokens the chat reply makes
 (`serve::reply::parse`); `token_ids` is the exact sequence, the one to train on. The prompt's token ids are
@@ -66,10 +66,14 @@ not recorded: re-render `request` with the same tokenizer and effort.
 
 ## Training on records
 
+- Read strictly: a v2 row with `output`, `output.server_inserted` present (`[]` or spans), status 200, a
+  non-null `output.finish_reason`, and `response.think_budget_hit` true exactly when a `think_budget_close`
+  span is there. Refuse anything else rather than default it: a row that lost `server_inserted` would
+  otherwise train on a forced close as the model's own. `RecordEntry::training_sample` in `src/record.rs` is
+  the reference reader and returns the ids with their loss mask.
 - Train on `token_ids`, with the loss over the assistant tokens only, and mask out every `server_inserted`
   run: the model did not choose those tokens. The tokens after a forced close are the model's own again.
-- Keep only finished turns: `output.finish_reason` not null, `response.status_code` 200. A null
-  `finish_reason` is a cancel, a timeout or an error, cut wherever it stopped.
+- A null `finish_reason` is a cancel, a timeout or an error, cut wherever it stopped: never training data.
 - Sampling constraints are not insertions: the `<|content_thinking|>` ban after a cap, the tool-call JSON
   grammar and the `<|endoftext|>` mask narrow what the model could sample, but every token outside
   `server_inserted` is one it sampled.

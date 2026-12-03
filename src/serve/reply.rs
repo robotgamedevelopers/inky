@@ -121,7 +121,8 @@ pub(super) fn record_output(
                 (len > 0).then(|| crate::record::InsertedSpan { start, len, cause: cause.to_owned() })
             })
             .into_iter()
-            .collect(),
+            .collect::<Vec<_>>()
+            .into(),
         ..Default::default()
     };
     visit_reply(tk, sp, toks, |part| match part {
@@ -412,9 +413,9 @@ mod tests {
         assert_eq!((p.text.as_str(), p.thinking.as_str(), p.calls.len()), ("Done.", "Read it first.", 2));
         // A turn that never finished records no finish reason.
         assert_eq!(record_output(&tk, &sp, &toks[..3], None, None).finish_reason, None);
-        assert!(out.server_inserted.is_empty());
+        assert_eq!(out.server_inserted, Some(vec![]), "always written, empty when nothing was inserted");
         // A forced span is kept as far as the delivered tokens reach, and dropped past their end.
-        let cut = |start, len| record_output(&tk, &sp, &toks[..4], None, Some((start, len, SERVER_INSERTED_THINK_CLOSE))).server_inserted;
+        let cut = |start, len| record_output(&tk, &sp, &toks[..4], None, Some((start, len, SERVER_INSERTED_THINK_CLOSE))).server_inserted.unwrap();
         assert_eq!(cut(2, 5).iter().map(|r| (r.start, r.len)).collect::<Vec<_>>(), [(2, 2)]);
         assert!(cut(4, 2).is_empty());
     }
