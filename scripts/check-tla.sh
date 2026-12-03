@@ -107,7 +107,11 @@ case $section in
         ;;
 esac
 
-jar_url=https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+# The jar is this repository's own release asset, never upstream's: upstream v1.8.0 is a rolling prerelease and
+# was republished with a different jar on 2026-12-01. tla-tools-fdffef24 holds tlaplus build bc1b506 (2026-11-19),
+# the jar this SHA-256 has pinned since November. To move TLC, publish a new tla-tools-<sha> release and change both
+# lines; never replace an asset in place.
+jar_url=https://github.com/RobotGameDevelopers/inky/releases/download/tla-tools-fdffef24/tla2tools.jar
 jar_sha256=fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
 work=$(mktemp -d "${TMPDIR:-/tmp}/inky-tla.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
