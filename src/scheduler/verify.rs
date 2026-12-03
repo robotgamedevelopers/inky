@@ -21,6 +21,8 @@ pub enum VerifyFallbackReason {
     IneligibleLane,
     ZeroDraftBudget,
     MultiSpanRequiresHgemm,
+    /// `INK_PROMPT_LOOKUP`: the drafts' expected acceptance does not pay for the verify rows.
+    CostGate,
 }
 
 /// Per-lane eligibility snapshot for speculative verification on a planned decode batch.

@@ -520,6 +520,8 @@ fn prompt_lookup_health(pl: &PromptLookupTelemetry) -> Value {
         "match_len_hist": pl.match_len_hist.iter().map(ld).collect::<Vec<_>>(),
         "no_match_fallbacks": ld(&pl.no_match_fallbacks),
         "blocked_fallbacks": ld(&pl.blocked_fallbacks),
+        "cost_gate_fallbacks": ld(&pl.cost_gate_fallbacks),
+        "cost_gate_shortened": ld(&pl.cost_gate_shortened),
     })
 }
 
@@ -549,6 +551,10 @@ struct PromptLookupTelemetry {
     /// Decode steps that fell back to 1-token decode, by reason.
     no_match_fallbacks: AtomicU64,
     blocked_fallbacks: AtomicU64,
+    /// Steps the cost gate sent to decode (expected acceptance did not pay for the verify rows), and verify
+    /// steps it ran at a shorter `k` than the planner allowed.
+    cost_gate_fallbacks: AtomicU64,
+    cost_gate_shortened: AtomicU64,
 }
 
 impl PromptLookupTelemetry {
@@ -568,6 +574,8 @@ impl PromptLookupTelemetry {
             match_len_hist: std::array::from_fn(|_| AtomicU64::new(0)),
             no_match_fallbacks: AtomicU64::new(0),
             blocked_fallbacks: AtomicU64::new(0),
+            cost_gate_fallbacks: AtomicU64::new(0),
+            cost_gate_shortened: AtomicU64::new(0),
         }
     }
 }
@@ -1197,7 +1205,7 @@ fn grammar_verify_round(
             break;
         }
         let obs = th.observe_eos(tok, sp, eos);
-        if obs != tok || [eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool].contains(&obs) {
+        if obs != tok || stop_tokens(sp, eos).contains(&obs) {
             break;
         }
         g.observe_token(obs, vocab, sp.msg_model, sp.c_think, sp.c_text, sp.c_tool, sp.end, sp.end_sampling, eos);
@@ -1205,11 +1213,46 @@ fn grammar_verify_round(
     Ok(out)
 }
 
+/// Apply the prompt-lookup [`CostGate`](crate::prompt_lookup::CostGate) to a planned verify step: verify at
+/// the gate's `k` (never above the planner's), or decode when expected acceptance does not pay for the rows.
+/// A planned fallback passes through untouched. `rates` follows the planned lanes' order.
+fn gate_prompt_lookup_step(
+    d: crate::scheduler::DecodeStepDispatch,
+    rates: &[Option<f64>],
+    gate: &mut crate::prompt_lookup::CostGate,
+    tel: &PromptLookupTelemetry,
+) -> crate::scheduler::DecodeStepDispatch {
+    use crate::scheduler::{DecodeStepDispatch, VerifyFallbackReason};
+    let DecodeStepDispatch::Verify { lanes, k, decode_lanes } = d else { return d };
+    debug_assert_eq!(lanes.len() + decode_lanes.len(), rates.len());
+    match gate.decide(rates, k) {
+        Some(gk) => {
+            if gk < k {
+                tel.cost_gate_shortened.fetch_add(1, Ordering::Relaxed);
+            }
+            DecodeStepDispatch::Verify { lanes, k: gk.min(k), decode_lanes }
+        }
+        None => {
+            let mut all = lanes;
+            all.extend(decode_lanes);
+            DecodeStepDispatch::FallbackDecode { lanes: all, reason: VerifyFallbackReason::CostGate }
+        }
+    }
+}
+
+/// The tokens that end a reply: EOS, the end-of-sampling marker and the start of another role's turn. The one
+/// list decode, speculative verify and `grammar_verify_round` stop on.
+fn stop_tokens(sp: &Specials, eos: u32) -> [u32; 5] {
+    [eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool]
+}
+
 struct LaneS {
     lane: Lane,
     blocks: LaneBlockState,
     tick: u64,
     job: Option<Active>,
+    /// `INK_PROMPT_LOOKUP`: the running request's n-gram index and recent acceptance, dropped when it leaves.
+    pl: crate::prompt_lookup::LaneLookup,
 }
 impl LaneS {
     fn release_job(
@@ -1244,6 +1287,7 @@ impl LaneS {
         preempted: bool,
     ) -> Option<Active> {
         let mut active = self.job.take()?;
+        self.pl.release();
         {
             let mut pools = eng.block_pool().borrow_mut();
             let mut tbl = self.lane.block_table().borrow_mut();
@@ -3026,11 +3070,17 @@ fn scheduler(
             blocks: LaneBlockState::default(),
             tick: i as u64,
             job: None,
+            pl: Default::default(),
         })
         .collect();
-    // `INK_PROMPT_LOOKUP`: one n-gram index per lane, keyed by the request it indexed.
-    let mut pl_index: Vec<(u64, crate::prompt_lookup::PromptLookup)> =
-        (0..nlanes).map(|_| (u64::MAX, crate::prompt_lookup::PromptLookup::new())).collect();
+    // `INK_PROMPT_LOOKUP`: the step-level cost gate (`INK_PL_ROW_COST`, internal). Read once; unused when off.
+    let mut pl_gate = dspark_rt.and_then(|rt| rt.prompt_lookup.as_ref()).map(|_| {
+        let c = crate::prompt_lookup::CostGate::row_cost_from_env(std::env::var("INK_PL_ROW_COST")).unwrap_or_else(|e| {
+            eprintln!("[inky] {e}");
+            std::process::exit(2);
+        });
+        crate::prompt_lookup::CostGate::new(c)
+    });
     if let Some(st) = spill_telemetry {
         st.sync_from(&cache);
     }
@@ -3039,7 +3089,7 @@ fn scheduler(
     }
     let mut tick_seq = nlanes as u64;
     let mut queue: VecDeque<QueuedJob> = VecDeque::new();
-    let stop = [tk.eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool];
+    let stop = stop_tokens(&sp, tk.eos);
     // INK_CB_CHUNK=<layers>: commit decode steps every that many layers (Engine::encode_decode_chunked); 0 or unset: off.
     let cb_chunk: usize = std::env::var("INK_CB_CHUNK").map_or(0, |v| {
         v.parse().unwrap_or_else(|_| {
@@ -4007,8 +4057,11 @@ fn scheduler(
                     let mut pl_props: Vec<Option<crate::prompt_lookup::Proposal>> = Vec::new();
                     let dispatch = if let Some(pl_tel) = &ds_rt.prompt_lookup {
                         let mut roles = Vec::with_capacity(need_dec.len());
+                        // Each lane's recent acceptance when it drafts, for the cost gate.
+                        let mut pl_rates: Vec<Option<f64>> = Vec::with_capacity(need_dec.len());
                         for &i in &need_dec {
-                            let a = lanes[i].job.as_ref().unwrap();
+                            let l = &mut lanes[i];
+                            let a = l.job.as_ref().unwrap();
                             let p0 = a.n_past;
                             let role = if a.n_past < a.pf_end || a.pending.is_none() || a.job.loopcd_omega != 0.0 {
                                 PlLaneRole::Blocker
@@ -4017,29 +4070,28 @@ fn scheduler(
                                 let rem_tokens = a.job.max.saturating_sub(a.gen);
                                 let think_ok = a.think.draft_ok(ds_rt.draft_k);
                                 if think_ok && rem_tokens >= 2 {
-                                    let slot = &mut pl_index[i];
-                                    if slot.0 != a.job.seq {
-                                        *slot = (a.job.seq, crate::prompt_lookup::PromptLookup::new());
-                                    }
-                                    slot.1.sync(&a.history);
-                                    let prop = slot.1.propose(&a.history, ds_rt.draft_k);
+                                    let prop = l.pl.propose(a.job.seq, &a.history, ds_rt.draft_k);
                                     let in_json = a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
                                     let matched = prop.is_some()
                                         || (!in_json
                                             && ds_rt.drafter.as_ref().is_some_and(|d| d.has_suffix_hit(&a.history, a.think.ban_token(&sp))));
                                     pl_props.push(prop);
+                                    pl_rates.push(matched.then(|| l.pl.rate()));
                                     roles.push(PlLane { lane: i, p0, kv_cap: eng.max_ctx, role: PlLaneRole::Draft { matched } });
                                     continue;
                                 }
                                 PlLaneRole::Pinned
                             };
                             pl_props.push(None);
+                            pl_rates.push(None);
                             roles.push(PlLane { lane: i, p0, kv_cap: eng.max_ctx, role });
                         }
                         let d = plan_prompt_lookup_step(&roles, ds_rt.draft_k, eng.verify_row_capacity(), eng.hgemm);
+                        let d = gate_prompt_lookup_step(d, &pl_rates, pl_gate.as_mut().expect("prompt lookup has a cost gate"), pl_tel);
                         if let DecodeStepDispatch::FallbackDecode { reason, .. } = &d {
                             match reason {
                                 VerifyFallbackReason::IneligibleLane => &pl_tel.blocked_fallbacks,
+                                VerifyFallbackReason::CostGate => &pl_tel.cost_gate_fallbacks,
                                 _ => &pl_tel.no_match_fallbacks,
                             }
                             .fetch_add(1, Ordering::Relaxed);
@@ -4084,6 +4136,8 @@ fn scheduler(
                             VerifyFallbackReason::ZeroDraftBudget => {
                                 ds_rt.telemetry.zero_draft_fallbacks.fetch_add(1, Ordering::Relaxed);
                             }
+                            // Counted in the `prompt_lookup` object only.
+                            VerifyFallbackReason::CostGate => {}
                             VerifyFallbackReason::IneligibleLane | VerifyFallbackReason::MultiSpanRequiresHgemm => {
                                 ds_rt.telemetry.ineligible_fallbacks.fetch_add(1, Ordering::Relaxed);
                             }
@@ -4647,6 +4701,10 @@ fn scheduler(
                                                         .tokens_emitted_verify
                                                         .fetch_add(n_keep as u64, Ordering::Relaxed);
                                                     if let Some(pl) = &ds_rt.prompt_lookup {
+                                                        // The cost gate's input: this request's own rounds.
+                                                        if matches!(kinds[si], SpecKind::Lookup { .. } | SpecKind::Model) {
+                                                            l.pl.record(n_acc_final, k);
+                                                        }
                                                         let acc = n_acc_final as u64;
                                                         match kinds[si] {
                                                             SpecKind::Lookup { order } => {
@@ -20838,6 +20896,7 @@ mod tests {
                 blocks,
                 tick: 1,
                 job: Some(active),
+                pl: Default::default(),
             }];
             eng.record_verify_keep(&[Span { lane: &lanes[0].lane, p0: P0, t: 1 + K }], K).unwrap();
 
@@ -20999,7 +21058,7 @@ mod tests {
                 history: Vec::new(),
                 track_history: false,
             };
-            let mut l = LaneS { lane, blocks, tick: 1, job: Some(active) };
+            let mut l = LaneS { lane, blocks, tick: 1, job: Some(active), pl: Default::default() };
             let metrics = Mutex::new(Counters::new(Instant::now()));
             let mut tick_seq = 2u64;
             l.fail_sampling(&eng, &mut cache, message.into(), &metrics, &mut tick_seq);
@@ -25703,7 +25762,7 @@ mod tests {
             let json_toks = tk.encode(r#"{"name":"run","args":{"cmd":"ls"}}"#, false);
             raw.extend(&json_toks);
             raw.extend([sp.end, sp.end_sampling]);
-            let stop = [eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool];
+            let stop = stop_tokens(&sp, eos);
             let mut reason = "length";
             for t in raw {
                 if active.tool_grammar.as_ref().is_some_and(|g| g.is_in_json()) {

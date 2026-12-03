@@ -233,6 +233,169 @@ impl PromptLookup {
     }
 }
 
+/// Recent per-position acceptance of one lane's drafts: accepted drafts and rejections (a round that kept
+/// fewer drafts than it verified ended on one rejection). The rate `acc / (acc + rej)` is the maximum
+/// likelihood per-position acceptance of a geometric run. It starts at the optimistic prior
+/// [`PRIOR_ACC`] / [`PRIOR_REJ`] so a new request drafts and learns, and both counts halve once they pass
+/// [`ACCEPT_WINDOW`], so the rate follows the request's recent rounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcceptStats {
+    acc: u32,
+    rej: u32,
+}
+
+/// Prior accepted drafts and rejections of a lane with no rounds yet (rate 3/4).
+pub const PRIOR_ACC: u32 = 3;
+pub const PRIOR_REJ: u32 = 1;
+/// Past this many accepted plus rejected, both counts halve.
+pub const ACCEPT_WINDOW: u32 = 64;
+
+impl Default for AcceptStats {
+    fn default() -> Self {
+        Self { acc: PRIOR_ACC, rej: PRIOR_REJ }
+    }
+}
+
+impl AcceptStats {
+    /// One verified round of `k` drafts that kept `accepted` of them.
+    pub fn record(&mut self, accepted: usize, k: usize) {
+        self.acc += accepted.min(k) as u32;
+        self.rej += u32::from(accepted < k);
+        while self.acc + self.rej > ACCEPT_WINDOW {
+            self.acc = self.acc.div_ceil(2);
+            self.rej = self.rej.div_ceil(2);
+        }
+    }
+
+    /// Per-position acceptance in `(0, 1)`.
+    pub fn rate(&self) -> f64 {
+        f64::from(self.acc) / f64::from(self.acc + self.rej)
+    }
+}
+
+/// One decode lane's prompt-lookup state: its n-gram index and its recent acceptance, both owned by the
+/// request (`owner`, the job's sequence number) running on the lane. A different owner starts both from
+/// scratch, so nothing from one request can propose for, or gate, another; [`Self::release`] drops the
+/// index's memory when the request leaves the lane.
+#[derive(Default)]
+pub struct LaneLookup {
+    owner: Option<u64>,
+    index: PromptLookup,
+    stats: AcceptStats,
+}
+
+impl LaneLookup {
+    /// Sync the index to `hist` (the owner's committed history) and propose up to `k` drafts.
+    pub fn propose(&mut self, owner: u64, hist: &[u32], k: usize) -> Option<Proposal> {
+        if self.owner != Some(owner) {
+            self.release();
+            self.owner = Some(owner);
+        }
+        self.index.sync(hist);
+        self.index.propose(hist, k)
+    }
+
+    /// The owner's recent per-position acceptance (the prior before its first round).
+    pub fn rate(&self) -> f64 {
+        self.stats.rate()
+    }
+
+    /// One verified round of the owner's drafts.
+    pub fn record(&mut self, accepted: usize, k: usize) {
+        self.stats.record(accepted, k);
+    }
+
+    /// The request left the lane: forget it and free the index.
+    pub fn release(&mut self) {
+        *self = Self::default();
+    }
+
+    #[cfg(test)]
+    pub fn owner(&self) -> Option<u64> {
+        self.owner
+    }
+
+    #[cfg(test)]
+    pub fn table_bytes(&self) -> usize {
+        self.index.slots.capacity() * std::mem::size_of::<Slot>()
+    }
+}
+
+/// Default cost of one extra verify row per lane, as a share of a 1-token decode step
+/// (`INK_PL_ROW_COST` overrides it; `0` turns the gate off).
+pub const DEFAULT_ROW_COST: f64 = 0.125;
+/// After this many verify steps in a row declined, the next one runs anyway, so lanes measure again.
+pub const PROBE_EVERY: u32 = 16;
+
+/// Expected accepted drafts in a round of `k` at per-position acceptance `r`: `r + r^2 + ... + r^k`.
+pub fn expected_accepted(r: f64, k: usize) -> f64 {
+    let mut sum = 0.0;
+    let mut p = 1.0;
+    for _ in 0..k {
+        p *= r;
+        sum += p;
+    }
+    sum
+}
+
+/// The step-level cost gate for prompt-lookup verify. A verify step of `L` lanes and shared draft length `k`
+/// costs `1 + row_cost * k` decode steps (each lane reads `k` more rows) and emits `L + sum_i E_i(k)` tokens,
+/// where `E_i` is [`expected_accepted`] at lane `i`'s recent rate (lanes without a draft add nothing); a
+/// decode step emits `L`. The gate picks the smallest `k` in `1..=k_max` with the most tokens per unit cost,
+/// and verifies only when that beats decode. After [`PROBE_EVERY`] declines in a row it verifies anyway at
+/// that `k`, so lanes whose drafts were judged too weak are measured again.
+#[derive(Clone, Debug)]
+pub struct CostGate {
+    pub row_cost: f64,
+    declined: u32,
+}
+
+impl CostGate {
+    pub fn new(row_cost: f64) -> Self {
+        Self { row_cost, declined: 0 }
+    }
+
+    /// `INK_PL_ROW_COST`: unset is [`DEFAULT_ROW_COST`]; otherwise a finite number `>= 0`.
+    pub fn row_cost_from_env(v: Result<String, std::env::VarError>) -> Result<f64, String> {
+        match v {
+            Err(_) => Ok(DEFAULT_ROW_COST),
+            Ok(s) => match s.trim().parse::<f64>() {
+                Ok(c) if c.is_finite() && c >= 0.0 => Ok(c),
+                _ => Err(format!("INK_PL_ROW_COST={s:?} is not a number >= 0")),
+            },
+        }
+    }
+
+    /// Tokens per decode-step cost of a verify step at `k` (`1.0` per lane is what decode gives).
+    pub fn yield_at(&self, rates: &[Option<f64>], k: usize) -> f64 {
+        let lanes = rates.len() as f64;
+        let gain: f64 = rates.iter().flatten().map(|&r| expected_accepted(r, k)).sum();
+        (lanes + gain) / (1.0 + self.row_cost * k as f64)
+    }
+
+    /// The `k` to verify at, or `None` to decode. `rates[i]` is lane `i`'s recent acceptance when it has a
+    /// draft, `None` when it rides with a filler or is pinned to one token.
+    pub fn decide(&mut self, rates: &[Option<f64>], k_max: usize) -> Option<usize> {
+        if k_max == 0 || rates.is_empty() {
+            return None;
+        }
+        let mut best = (1, self.yield_at(rates, 1));
+        for k in 2..=k_max {
+            let y = self.yield_at(rates, k);
+            if y > best.1 {
+                best = (k, y);
+            }
+        }
+        if best.1 > rates.len() as f64 || self.declined + 1 >= PROBE_EVERY {
+            self.declined = 0;
+            Some(best.0)
+        } else {
+            self.declined += 1;
+            None
+        }
+    }
+}
+
 /// The acceptance rule for a one-hot draft: `q(d) = 1`, so accept with probability `min(1, p(d) / q(d))
 /// = p(d)`. `u` is uniform on `[0, 1)`; `p >= 1` accepts without a draw.
 #[inline]
