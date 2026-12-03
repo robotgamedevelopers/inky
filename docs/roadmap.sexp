@@ -1,9 +1,9 @@
 ; docs/roadmap.sexp: the data the tables in ROADMAP.md are generated from (nova-roadmap render).
 (:schema 1
  :root "goal"
- :page (:roadmaps ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later" "research" "width" "modes" "sprint-bench-ideas"))
+ :page (:roadmaps ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later" "research" "width" "modes" "sprint-bench-ideas" "anchor"))
  :nodes
- ((:id "goal" :type :work-set :children ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later" "research" "width" "modes" "sprint-bench-ideas"))
+ ((:id "goal" :type :work-set :children ("audit-cache" "audit-engine" "audit-operations" "audit-prs" "audit-prior" "audit-checks" "audit-serve" "audit-models" "audit-gates" "audit-ci" "audit-docs" "audit-small" "evaluation" "revision" "layer-1" "layer-2" "layer-3" "layer-4" "layer-6" "layer-7" "layer-8" "layer-9" "later" "research" "width" "modes" "sprint-bench-ideas" "anchor"))
   (:id "audit-cache" :type :roadmap :title "Cache, admission and scheduler models"
    :rows (
      ("audit-cache-spill-identity" "P1 — Keep SSD checkpoint identities unique across restarts and concurrent opens ([#78](https://github.com/robotgamedevelopers/inky/pull/78))")
@@ -1669,6 +1669,27 @@
      ("sbi-lora-grpo" "done" "t-sbi-lora-grpo")
      ("sbi-b1-drafter" "done" "t-sbi-b1-drafter")
      ))
+  (:id "anchor" :type :roadmap :title "The anchor: a proven baseline to clip in to (2026-12-03)"
+   :rows (("anchor-build" "The anchor build: one commit of sprint-bench/fast with #274, #271 and #276 landed")
+     ("anchor-fast-paths" "Fast-path report recorded: every path on, or off with a stated reason (#263)")
+     ("anchor-determinism" "Determinism on the M5: repeat runs bit-identical, single-stream and batched (#276)")
+     ("anchor-refcheck" "Reference check: next-token distributions match llama.cpp on the same GGUF within measured noise, prefill and decode, default and --kv8")
+     ("anchor-toolcalls" "Tool-call correctness: the grammar and prompt fixes landed or judged (#221, #224, #194, #239)")
+     ("anchor-manifest" "Anchor manifest in the repo: binary hash, model hash, server settings, fast_paths, and every check's receipt")
+     ("anchor-headline" "One scored headline on the anchor: correct cards/h with every card's end cause")
+     ("anchor-tag" "Tagged through inky's release tooling")
+     ("anchor-rule" "After the anchor: every change is a delta against it, faster on the M5 and better on cards or it is reverted"))
+   :columns (("done" "done"))
+   :cells (("anchor-build" "done" "t-anchor-build") ("anchor-fast-paths" "done" "t-anchor-fast-paths") ("anchor-determinism" "done" "t-anchor-determinism") ("anchor-refcheck" "done" "t-anchor-refcheck") ("anchor-toolcalls" "done" "t-anchor-toolcalls") ("anchor-manifest" "done" "t-anchor-manifest") ("anchor-headline" "done" "t-anchor-headline") ("anchor-tag" "done" "t-anchor-tag") ("anchor-rule" "done" "t-anchor-rule")))
+  (:id "t-anchor-build" :type :task :title "The anchor build: one commit of sprint-bench/fast with #274, #271 and #276 landed" :state :todo :note "Glenn, 2026-12-03: \"I hope we can get to the basically, we are confident that what we have is not broken in some significant way, or some big optimization is turned off.\" and \"We stand *here* now what is next, but we clip in here.\"")
+  (:id "t-anchor-fast-paths" :type :task :title "Fast-path report recorded: every path on, or off with a stated reason (#263)" :state :todo :note "Glenn, 2026-12-03: \"I hope we can get to the basically, we are confident that what we have is not broken in some significant way, or some big optimization is turned off.\" and \"We stand *here* now what is next, but we clip in here.\"")
+  (:id "t-anchor-determinism" :type :task :title "Determinism on the M5: repeat runs bit-identical, single-stream and batched (#276)" :state :todo :note "Glenn, 2026-12-03: \"I hope we can get to the basically, we are confident that what we have is not broken in some significant way, or some big optimization is turned off.\" and \"We stand *here* now what is next, but we clip in here.\"")
+  (:id "t-anchor-refcheck" :type :task :title "Reference check: next-token distributions match llama.cpp on the same GGUF within measured noise, prefill and decode, default and --kv8" :state :todo :note "Glenn, 2026-12-03: \"I hope we can get to the basically, we are confident that what we have is not broken in some significant way, or some big optimization is turned off.\" and \"We stand *here* now what is next, but we clip in here.\"")
+  (:id "t-anchor-toolcalls" :type :task :title "Tool-call correctness: the grammar and prompt fixes landed or judged (#221, #224, #194, #239)" :state :todo :note "Glenn, 2026-12-03: \"I hope we can get to the basically, we are confident that what we have is not broken in some significant way, or some big optimization is turned off.\" and \"We stand *here* now what is next, but we clip in here.\"")
+  (:id "t-anchor-manifest" :type :task :title "Anchor manifest in the repo: binary hash, model hash, server settings, fast_paths, and every check's receipt" :state :todo :note "Glenn, 2026-12-03: \"I hope we can get to the basically, we are confident that what we have is not broken in some significant way, or some big optimization is turned off.\" and \"We stand *here* now what is next, but we clip in here.\"")
+  (:id "t-anchor-headline" :type :task :title "One scored headline on the anchor: correct cards/h with every card's end cause" :state :todo :note "Glenn, 2026-12-03: \"I hope we can get to the basically, we are confident that what we have is not broken in some significant way, or some big optimization is turned off.\" and \"We stand *here* now what is next, but we clip in here.\"")
+  (:id "t-anchor-tag" :type :task :title "Tagged through inky's release tooling" :state :todo :note "Glenn, 2026-12-03: \"I hope we can get to the basically, we are confident that what we have is not broken in some significant way, or some big optimization is turned off.\" and \"We stand *here* now what is next, but we clip in here.\"")
+  (:id "t-anchor-rule" :type :task :title "After the anchor: every change is a delta against it, faster on the M5 and better on cards or it is reverted" :state :todo :note "Glenn, 2026-12-03: \"I hope we can get to the basically, we are confident that what we have is not broken in some significant way, or some big optimization is turned off.\" and \"We stand *here* now what is next, but we clip in here.\"")
   (:id "t-width-done" :type :task :title "Definition of done: the best local model on the MacBook Pro for nova-sprint" :state :todo
    :note "Why: inky needs an end, or speed work never stops. Done means the best local model we can run on the MacBook Pro (M5 Max) for nova-sprint, measured by nova-sprint's schema benchmark (unique accepted cards merged per wall hour, the conformance curve, cost and the difficulty ceiling; nova-sprint docs/roadmap.sexp, width-measure). When successive changes stop moving that score, inky is frozen to maintenance.")
   (:id "t-width-prefill-admission" :type :task :title "Chunked-prefill admission tuning while others decode" :state :todo
