@@ -1461,7 +1461,7 @@ type PinHoldInspector = Box<dyn FnOnce(&Engine, &[LaneS]) + Send>;
 /// Wall-clock bound on a test's wait for a scheduler that should already have moved. It only stops a
 /// hung test; no assertion measures it, so a loaded machine cannot turn it into a failure.
 #[cfg(test)]
-const TEST_HANG_GUARD: Duration = Duration::from_secs(60);
+pub(crate) const TEST_HANG_GUARD: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 struct TestGpuCompletionGate {
@@ -9686,7 +9686,7 @@ mod tests {
     fn open_http_test_connection() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        client.set_read_timeout(Some(TEST_HANG_GUARD)).unwrap();
         let (server, _) = listener.accept().unwrap();
         (client, server)
     }
@@ -9708,7 +9708,7 @@ mod tests {
         let (mut client, server) = open_http_test_connection();
         let budget = &BodyBudget::new(MAX_IN_FLIGHT_BODY_BYTES);
         std::thread::scope(|scope| {
-            scope.spawn(move || handle_test_tcp_connection(cx, budget, server, Instant::now(), REQUEST_READ_TIMEOUT));
+            scope.spawn(move || handle_test_tcp_connection(cx, budget, server, Instant::now(), TEST_HANG_GUARD));
             client.write_all(request).unwrap();
             let mut response = String::new();
             client.read_to_string(&mut response).unwrap();
@@ -9813,7 +9813,7 @@ mod tests {
             let mut out = Vec::new();
             std::thread::scope(|scope| {
                 let worker = scope.spawn(|| messages(&cx, &req, &mut out));
-                let job = jobs.recv_timeout(Duration::from_secs(5)).unwrap();
+                let job = jobs.recv_timeout(TEST_HANG_GUARD).unwrap();
                 assert_eq!(job.toks.len(), counted, "the queued prompt is what count_tokens counted (stream {stream})");
                 // 40 of the prompt's tokens came from a lane's kept prefix.
                 job.out
@@ -9869,7 +9869,7 @@ mod tests {
 
     #[test]
     fn count_tokens_flood_never_starves_concurrent_chat_or_messages_preprocessing() {
-        let (cx, jobs) = admission_test_ctx_with(8, 8, Duration::from_secs(2), generation_preprocess_limit(8));
+        let (cx, jobs) = admission_test_ctx_with(8, 8, TEST_HANG_GUARD, generation_preprocess_limit(8));
         let cx = Arc::new(cx);
         let worker_tk = cx.tk.clone();
         let worker_sp = cx.sp;
@@ -9883,7 +9883,7 @@ mod tests {
                 worker_sp.end_sampling,
             ];
             for _ in 0..8 {
-                let job = jobs.recv_timeout(Duration::from_secs(5)).expect("generation job arrived");
+                let job = jobs.recv_timeout(TEST_HANG_GUARD).expect("generation job arrived");
                 for &tok in &reply {
                     job.out.send(Ev::Tok(tok)).unwrap();
                 }
@@ -9995,28 +9995,27 @@ mod tests {
     #[test]
     fn partial_http_bodies_expire_within_the_request_read_deadline() {
         let (cx, jobs) = admission_test_ctx(1);
-        for framing in ["Content-Length: 8\r\n\r\n{", "Transfer-Encoding: chunked\r\n\r\n8\r\n{"] {
-            let (mut client, server) = open_http_test_connection();
-            write!(
-                client,
-                "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n{framing}"
-            )
-            .unwrap();
-            let budget = &BodyBudget::new(MAX_IN_FLIGHT_BODY_BYTES);
-            std::thread::scope(|scope| {
-                let cx = &cx;
-                // Start with most of the request budget already spent so a fresh
-                // body budget would outlast the client's two-second read timeout.
-                let accepted_at = Instant::now() - Duration::from_millis(2800);
-                scope
-                    .spawn(move || handle_test_tcp_connection(cx, budget, server, accepted_at, Duration::from_secs(3)));
-                let mut response = String::new();
-                // Keep the write side open, so only the server deadline ends the request.
-                let result = client.read_to_string(&mut response);
-                let _ = client.shutdown(std::net::Shutdown::Both);
-                result.unwrap();
-                assert!(response.starts_with("HTTP/1.1 408"), "got: {response}");
-            });
+        let budget = BodyBudget::new(MAX_IN_FLIGHT_BODY_BYTES);
+        for (hdr, partial_body) in [
+            ("Content-Length: 8\r\n\r\n", &b"{"[..]),
+            ("Transfer-Encoding: chunked\r\n\r\n", &b"8\r\n{"[..]),
+        ] {
+            let (clock, _) = FakeServeClock::parkable();
+            let mut cfg = test_conn_config(clock.clone());
+            cfg.body_read_timeout = Duration::from_secs(3);
+            let head = format!(
+                "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n{hdr}"
+            );
+            let (mut io, st) = ScriptedConnIo::new(head, partial_body.to_vec(), clock.clone());
+            // Keep the peer open after the partial prefix for 2s on the fake clock: with 2.8s of the
+            // 3s request budget already spent (200ms left), only the original `accepted_at` deadline
+            // expires the read; a reset to a fresh 3s budget would not time out at 2s.
+            io.eof_stall_advance = Duration::from_secs(2);
+            let accepted_at = clock.now() - Duration::from_millis(2800);
+            let slot = try_acquire_conn_slot(&cx, &mut io, &cfg).expect("test connection slot");
+            handle_connection(&cx, &budget, io, slot, accepted_at, &cfg);
+            let response = String::from_utf8(st.lock().unwrap().written.clone()).unwrap();
+            assert!(response.starts_with("HTTP/1.1 408"), "got: {response}");
         }
         assert!(jobs.try_recv().is_err());
     }
@@ -10676,7 +10675,7 @@ mod tests {
             let mut output = Vec::new();
             std::thread::scope(|scope| {
                 let worker = scope.spawn(|| messages(&cx, &req, &mut output));
-                let job = jobs.recv_timeout(Duration::from_secs(5)).unwrap();
+                let job = jobs.recv_timeout(TEST_HANG_GUARD).unwrap();
                 let tokens = cx.tk.encode(wire, true);
                 for &id in &tokens {
                     job.out.send(Ev::Tok(id)).unwrap();
@@ -11298,7 +11297,7 @@ mod tests {
             };
             let (done_tx, done_rx) = channel::<()>();
             let scheduler = std::thread::spawn(move || {
-                let job = jrx.recv_timeout(Duration::from_secs(5)).expect("request must reach scheduler");
+                let job = jrx.recv_timeout(TEST_HANG_GUARD).expect("request must reach scheduler");
                 // Pre-buffer 24 hidden thinking tokens immediately while holding `job` alive until the
                 // handler exits: neither RecvTimeoutError::Timeout nor Disconnected can fire, so ONLY
                 // the every-16-tokens Ev::Tok poll can notice disconnect and abort at token 16!
@@ -11307,7 +11306,7 @@ mod tests {
                     let _ = job.out.send(Ev::Tok(payload_tok));
                 }
                 done_rx
-                    .recv_timeout(Duration::from_secs(2))
+                    .recv_timeout(TEST_HANG_GUARD)
                     .expect("stream handler must abort via Ev::Tok poll without waiting on sender drop");
                 let cancelled_on_poll = job.out.cancelled() && job.out.send(Ev::Tok(payload_tok)).is_err();
                 let queued_left = job.out.queued();
@@ -14125,7 +14124,7 @@ mod tests {
                                 chat_with_principal(&cx, &req, card, card, Some("cred-1"), Some("ns-1"), &mut w)
                             }
                         });
-                        let job = jobs.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+                        let job = jobs.lock().unwrap().recv_timeout(TEST_HANG_GUARD).unwrap();
                         let route = if is_messages { "/v1/messages" } else { "/v1/chat/completions" };
                         if tools_mode == "present" {
                             assert_eq!(
@@ -14313,7 +14312,7 @@ mod tests {
                                 chat_with_card(&cx, &req, Some("test-card"), &mut w)
                             }
                         });
-                        let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                        let job = jobs.recv_timeout(TEST_HANG_GUARD).unwrap();
                         let prompt = job.toks.len();
                         for &t in &generated {
                             let _ = job.out.send(Ev::Tok(t));
@@ -14800,7 +14799,7 @@ mod tests {
             chat(&cx1, &req1, &mut out).unwrap();
             String::from_utf8(out).unwrap()
         });
-        let job1 = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let job1 = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
         run_single_job(job1, &mut cache, &mut pools);
         let resp1 = t1.join().unwrap();
         assert!(resp1.starts_with("HTTP/1.1 200 "), "{resp1}");
@@ -14814,7 +14813,7 @@ mod tests {
             chat(&cx2, &req2, &mut out).unwrap();
             String::from_utf8(out).unwrap()
         });
-        let job2 = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let job2 = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
         run_single_job(job2, &mut cache, &mut pools);
         let resp2 = t2.join().unwrap();
         assert!(resp2.starts_with("HTTP/1.1 200 "), "{resp2}");
@@ -14835,13 +14834,13 @@ mod tests {
             chat(&cxa, &req_a, &mut out).unwrap();
             String::from_utf8(out).unwrap()
         });
-        let job_a = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let job_a = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
         let tb = std::thread::spawn(move || {
             let mut out = Vec::new();
             chat(&cxb, &req_b, &mut out).unwrap();
             String::from_utf8(out).unwrap()
         });
-        let job_b = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let job_b = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
 
         // Admit & prefill Request A on Lane 0 (keep pinned in flight!).
         assert!(cache.can_admit_in_namespace(&pools, &[], 0, job_a.cache_namespace, &job_a.toks, job_a.max, 512));
@@ -15004,7 +15003,7 @@ mod tests {
         assert_eq!((plan.pool_win_slots, plan.pool_full_slots), (41, 252));
         assert_eq!(plan.context, 252 * BLOCK + 3);
 
-        let (mut cx, jrx) = admission_test_ctx_with(plan.effective_lanes, 4, Duration::from_secs(5), 4);
+        let (mut cx, jrx) = admission_test_ctx_with(plan.effective_lanes, 4, TEST_HANG_GUARD, 4);
         cx.ctx = plan.context;
         cx.max_tokens = 8_192;
         let stitch_tel = Arc::new(StitchTelemetry::default());
@@ -15064,13 +15063,13 @@ mod tests {
             chat(&cx1, &req1, &mut out).unwrap();
             String::from_utf8(out).unwrap()
         });
-        let j1 = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let j1 = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
         let t2 = std::thread::spawn(move || {
             let mut out = Vec::new();
             chat(&cx2, &req2, &mut out).unwrap();
             String::from_utf8(out).unwrap()
         });
-        let j2 = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let j2 = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
         queue.push_back(j1);
         queue.push_back(j2);
 
@@ -15297,7 +15296,7 @@ mod tests {
                                     chat(&cx3, &req3, &mut out).unwrap();
                                     String::from_utf8(out).unwrap()
                                 }));
-                                let j3 = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                let j3 = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
                                 queue.push_back(j3);
                             }
                         }
@@ -16025,6 +16024,7 @@ mod tests {
         read_chunk_max: usize,
         read_advance: Duration,
         body_read_advance: Duration,
+        eof_stall_advance: Duration,
         write_advance: Duration,
         flush_advance: Duration,
         forbid_body_read: bool,
@@ -16051,6 +16051,7 @@ mod tests {
                     read_chunk_max: usize::MAX,
                     read_advance: Duration::ZERO,
                     body_read_advance: Duration::ZERO,
+                    eof_stall_advance: Duration::ZERO,
                     write_advance: Duration::ZERO,
                     flush_advance: Duration::ZERO,
                     forbid_body_read: false,
@@ -16082,6 +16083,19 @@ mod tests {
             assert!(!self.forbid_body_read, "handle_connection must not read body bytes before check_headers rejects");
             self.state.lock().unwrap().body_reads += 1;
             if self.body_pos >= self.body.len() {
+                if !self.eof_stall_advance.is_zero() {
+                    let cur_to = self.state.lock().unwrap().read_timeouts.last().copied().flatten();
+                    if let Some(limit) = cur_to {
+                        if self.eof_stall_advance > limit {
+                            self.clock.advance(limit);
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "simulated socket read timeout on stalled partial body",
+                            ));
+                        }
+                    }
+                    self.clock.advance(self.eof_stall_advance);
+                }
                 return Ok(0);
             }
             let cur_to = self.state.lock().unwrap().read_timeouts.last().copied().flatten();
@@ -16322,7 +16336,7 @@ mod tests {
 
             let scheduler = std::thread::spawn(move || {
                 let job = jrx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(TEST_HANG_GUARD)
                     .expect("streaming job must reach scheduler");
                 let _ = job.out.send(Ev::Tok(sp.msg_model));
                 let _ = job.out.send(Ev::Tok(sp.c_text));
@@ -16988,7 +17002,7 @@ mod tests {
                 .unwrap();
                 out
             });
-            let job = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let job = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
             for &t in &toks {
                 job.out.send(Ev::Tok(t)).unwrap();
             }
@@ -17037,11 +17051,13 @@ mod tests {
         struct CountingWriter {
             buf: Vec<u8>,
             writes: Vec<Vec<u8>>,
+            write_tx: Sender<String>,
         }
         impl Write for CountingWriter {
             fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
                 self.writes.push(data.to_vec());
                 self.buf.extend_from_slice(data);
+                let _ = self.write_tx.send(String::from_utf8_lossy(data).into_owned());
                 Ok(data.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -17054,15 +17070,31 @@ mod tests {
             }
         }
 
-        let (mut cx, jrx) = admission_test_ctx_with(4, 0, Duration::from_millis(20), 4);
+        let wait_for_write = |rx: &Receiver<String>, pred: &dyn Fn(&str) -> bool, label: &str| {
+            let began = Instant::now();
+            loop {
+                let Some(rem) = TEST_HANG_GUARD.checked_sub(began.elapsed()) else {
+                    panic!("hang guard: timed out waiting for SSE write ({label})");
+                };
+                let frame = rx
+                    .recv_timeout(rem)
+                    .unwrap_or_else(|_| panic!("hang guard: timed out waiting for SSE write ({label})"));
+                if pred(&frame) {
+                    return;
+                }
+            }
+        };
+
+        let (mut cx, jrx) = admission_test_ctx_with(4, 0, TEST_HANG_GUARD, 4);
         cx.ctx = 512;
-        cx.stream_poll_interval = Duration::from_millis(5);
+        cx.stream_poll_interval = Duration::from_millis(2);
         let cx = Arc::new(cx);
 
         // 1. OpenAI Chat SSE: 1 write per SSE event + `: keepalive\n\n` during prefill, silent header/thinking, and buffered tool calls!
         let cx_chat = cx.clone();
+        let (chat_wtx, chat_wrx) = channel::<String>();
         let chat_worker = std::thread::spawn(move || {
-            let mut cw = CountingWriter { buf: Vec::new(), writes: Vec::new() };
+            let mut cw = CountingWriter { buf: Vec::new(), writes: Vec::new(), write_tx: chat_wtx };
             chat(
                 &cx_chat,
                 &json!({"stream": true, "stream_options": {"include_usage": true}, "max_tokens": 32, "messages": [{"role": "user", "content": "ping?"}]}),
@@ -17071,11 +17103,13 @@ mod tests {
             .unwrap();
             cw
         });
-        let job = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
-        // Prefill keepalive via Ev::Alive AND via poll timeout:
+        let job = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
+        wait_for_write(&chat_wrx, &|f| f.starts_with("data: "), "initial chat role chunk");
+        // Prefill keepalive via Ev::Alive AND via poll timeout (wait for both before sending tokens):
         job.out.send(Ev::Alive).unwrap();
-        std::thread::sleep(Duration::from_millis(12));
-        // Buffered tool-call phase (`c_tool` + silent JSON tokens taking > poll_interval):
+        wait_for_write(&chat_wrx, &|f| f == ": keepalive\n\n", "chat prefill keepalive #1");
+        wait_for_write(&chat_wrx, &|f| f == ": keepalive\n\n", "chat prefill poll-timeout keepalive #2");
+        // Buffered tool-call phase (`c_tool` + silent JSON tokens awaiting poll timeout):
         job.out.send(Ev::Tok(cx.sp.msg_model)).unwrap();
         job.out.send(Ev::Tok(cx.sp.c_text)).unwrap();
         for tok in cx.tk.encode("ok", false) {
@@ -17084,8 +17118,9 @@ mod tests {
         job.out.send(Ev::Tok(cx.sp.end)).unwrap();
         job.out.send(Ev::Tok(cx.sp.msg_model)).unwrap();
         job.out.send(Ev::Tok(cx.sp.c_tool)).unwrap();
+        wait_for_write(&chat_wrx, &|f| f.contains("\"content\":\"k\""), "chat text delta before tool buffering");
+        wait_for_write(&chat_wrx, &|f| f == ": keepalive\n\n", "chat buffered tool-call keepalive #3");
         let tool_toks = cx.tk.encode("{\"name\":\"fn1\",\"args\":{\"a\":1}}", false);
-        std::thread::sleep(Duration::from_millis(8));
         for tok in tool_toks {
             job.out.send(Ev::Tok(tok)).unwrap();
         }
@@ -17119,31 +17154,35 @@ mod tests {
         );
 
         // 2. Anthropic Messages SSE: emits `event: ping` during prefill, hidden thinking (`mode == 1`), and buffered tool call (`mode == 3`)!
+        const MSG_PING: &str = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
         let cx_msg = cx.clone();
+        let (msg_wtx, msg_wrx) = channel::<String>();
         let msg_worker = std::thread::spawn(move || {
-            let mut out = Vec::new();
+            let mut cw = CountingWriter { buf: Vec::new(), writes: Vec::new(), write_tx: msg_wtx };
             messages(
                 &cx_msg,
                 &json!({"stream": true, "max_tokens": 32, "messages": [{"role": "user", "content": "ping?"}]}),
-                &mut out,
+                &mut cw,
             )
             .unwrap();
-            out
+            cw.buf
         });
-        let job2 = jrx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let job2 = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
+        wait_for_write(&msg_wrx, &|f| f.starts_with("event: message_start"), "messages message_start");
         job2.out.send(Ev::Alive).unwrap();
+        wait_for_write(&msg_wrx, &|f| f == MSG_PING, "messages prefill Alive ping #1");
         // Hidden thinking phase (tokens arrive without opening any Anthropic block):
         job2.out.send(Ev::Tok(cx.sp.msg_model)).unwrap();
         job2.out.send(Ev::Tok(cx.sp.c_think)).unwrap();
-        std::thread::sleep(Duration::from_millis(8));
         for tok in cx.tk.encode("long hidden thought", false) {
             job2.out.send(Ev::Tok(tok)).unwrap();
         }
+        wait_for_write(&msg_wrx, &|f| f == MSG_PING, "messages hidden thinking ping #2");
         job2.out.send(Ev::Tok(cx.sp.end)).unwrap();
         // Buffered tool-call phase:
         job2.out.send(Ev::Tok(cx.sp.msg_model)).unwrap();
         job2.out.send(Ev::Tok(cx.sp.c_tool)).unwrap();
-        std::thread::sleep(Duration::from_millis(8));
+        wait_for_write(&msg_wrx, &|f| f == MSG_PING, "messages buffered tool-call ping #3");
         for tok in cx.tk.encode("{\"name\":\"fn2\",\"args\":{}}", false) {
             job2.out.send(Ev::Tok(tok)).unwrap();
         }
@@ -17153,7 +17192,7 @@ mod tests {
             .unwrap();
 
         let msg_resp = String::from_utf8(msg_worker.join().unwrap()).unwrap();
-        let ping_count = msg_resp.matches("event: ping\ndata: {\"type\":\"ping\"}\n\n").count();
+        let ping_count = msg_resp.matches(MSG_PING).count();
         assert!(
             ping_count >= 3,
             "expected >= 3 Messages pings across Alive, hidden thinking, and buffered tool call; got {ping_count}"
@@ -17213,12 +17252,13 @@ mod tests {
 
         // 2. U287 + U288: `is_gone` runs OUTSIDE `AdmissionGate` mutex (re-entering `gate.queued()` / `gate.inflight()`
         //    inside `is_gone` does not deadlock!) and >= 8 queued waiters preserve strict FIFO across mid-queue cancels!
-        let gate = Arc::new(AdmissionGate::with_timings(1, 16, Duration::from_secs(5), Duration::from_millis(2), 5));
+        let gate = Arc::new(AdmissionGate::with_timings(1, 16, TEST_HANG_GUARD, Duration::from_millis(2), 5));
         let initial_permit = gate.try_acquire().unwrap();
         let n_waiters = 10usize;
         let cancel_flags: Arc<Vec<AtomicBool>> = Arc::new((0..n_waiters).map(|_| AtomicBool::new(false)).collect());
         let lock_free_probed = Arc::new(AtomicUsize::new(0));
         let admitted_order = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let (admitted_tx, admitted_rx) = std::sync::mpsc::channel::<usize>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = Arc::new(Mutex::new(release_rx));
 
@@ -17228,6 +17268,7 @@ mod tests {
             let cf = cancel_flags.clone();
             let probed = lock_free_probed.clone();
             let order = admitted_order.clone();
+            let atx = admitted_tx.clone();
             let rx = release_rx.clone();
             handles.push(std::thread::spawn(move || {
                 let res = g.acquire_with_cancel(|| {
@@ -17240,39 +17281,39 @@ mod tests {
                 });
                 if let Ok(permit) = res {
                     order.lock().unwrap().push(idx);
-                    rx.lock().unwrap().recv().unwrap();
+                    atx.send(idx).unwrap();
+                    rx.lock().unwrap().recv_timeout(TEST_HANG_GUARD).unwrap();
                     drop(permit);
                     true
                 } else {
                     false
                 }
             }));
-            let wait_deadline = Instant::now() + Duration::from_secs(2);
+            let wait_began = Instant::now();
             while gate.queued() < idx + 1 {
-                assert!(Instant::now() < wait_deadline, "waiter {idx} did not enqueue in time");
+                assert!(wait_began.elapsed() < TEST_HANG_GUARD, "hang guard: waiter {idx} did not enqueue");
                 std::thread::yield_now();
             }
         }
+        drop(admitted_tx);
         assert!(lock_free_probed.load(Ordering::Relaxed) >= n_waiters);
 
         // Cancel mid-queue waiters 2, 5, and 7 while initial_permit is still held:
         for &c in &[2usize, 5, 7] {
             cancel_flags[c].store(true, Ordering::Release);
         }
-        let cancel_deadline = Instant::now() + Duration::from_secs(2);
+        let cancel_began = Instant::now();
         while gate.queued() != n_waiters - 3 {
-            assert!(Instant::now() < cancel_deadline, "cancelled waiters did not drain from queue");
-            std::thread::sleep(Duration::from_millis(1));
+            assert!(cancel_began.elapsed() < TEST_HANG_GUARD, "hang guard: cancelled waiters did not drain from queue");
+            std::thread::yield_now();
         }
 
         // Release initial_permit and step each remaining waiter through in strict FIFO order!
         drop(initial_permit);
         for expected_len in 1..=(n_waiters - 3) {
-            let step_deadline = Instant::now() + Duration::from_secs(2);
-            while admitted_order.lock().unwrap().len() < expected_len {
-                assert!(Instant::now() < step_deadline, "waiter #{expected_len} did not wake");
-                std::thread::yield_now();
-            }
+            admitted_rx
+                .recv_timeout(TEST_HANG_GUARD)
+                .unwrap_or_else(|_| panic!("hang guard: waiter #{expected_len} did not wake"));
             release_tx.send(()).unwrap();
         }
         for (idx, h) in handles.into_iter().enumerate() {
@@ -17445,7 +17486,7 @@ mod tests {
                         }
                         out
                     });
-                    let job = jrx.recv_timeout(Duration::from_secs(5)).expect("request must enqueue");
+                    let job = jrx.recv_timeout(TEST_HANG_GUARD).expect("request must enqueue");
                     assert_eq!(
                         job.cache_namespace,
                         derive_cache_namespace(&cx.nonce, false, job.seq, Some("cred-1"), Some("ns-1"))
@@ -17811,7 +17852,7 @@ mod tests {
         assert_eq!(bound.len(), if multi.len() == 3 { 2 } else { 1 });
         for (listener, local) in &bound {
             assert_eq!(listener.local_addr().unwrap(), *local);
-            let _ = std::net::TcpStream::connect_timeout(local, Duration::from_secs(1))
+            let _ = std::net::TcpStream::connect_timeout(local, TEST_HANG_GUARD)
                 .expect("bound listener must accept TCP connect");
         }
         let _ = std::fs::remove_dir_all(&g_dir);
@@ -18396,7 +18437,7 @@ mod tests {
             let metrics = Arc::new(Mutex::new(Counters::new(Instant::now())));
             let tk_c = tk.clone();
             let client = std::thread::spawn(move || {
-                let admission = AdmissionGate::new(2, 2, Duration::from_secs(10));
+                let admission = AdmissionGate::new(2, 2, TEST_HANG_GUARD);
                 let run_req = |seq: u64, req: Value| -> (String, String, usize, usize, usize) {
                     let toks = render(&tk_c, &sp, &req, "none").unwrap();
                     let (out, events) = job_events();
@@ -18413,7 +18454,7 @@ mod tests {
                         0.0,
                         0,
                         out,
-                        admission.try_acquire().unwrap(),
+                        admission.acquire_with_cancel(|| false).unwrap(),
                     ))
                     .unwrap();
                     let mut gen_toks = Vec::new();
@@ -18905,7 +18946,7 @@ mod tests {
         let a_toks = base_a.clone();
         let b_toks = sched_b1.clone();
         let client = std::thread::spawn(move || {
-            let admission = AdmissionGate::new(2, 2, Duration::from_secs(10));
+            let admission = AdmissionGate::new(2, 2, TEST_HANG_GUARD);
             let send_one = |seq: u64, toks: Vec<u32>| -> (String, usize) {
                 let (out, events) = job_events();
                 jtx.send(Job::new(
@@ -18921,7 +18962,7 @@ mod tests {
                     0.0,
                     0,
                     out,
-                    admission.try_acquire().unwrap(),
+                    admission.acquire_with_cancel(|| false).unwrap(),
                 ))
                 .unwrap();
                 let mut gen_toks = Vec::new();
@@ -18993,7 +19034,7 @@ mod tests {
         let tk_c2 = tk.clone();
         let b2_toks = sched_b1.clone();
         let client2 = std::thread::spawn(move || {
-            let admission = AdmissionGate::new(2, 2, Duration::from_secs(10));
+            let admission = AdmissionGate::new(2, 2, TEST_HANG_GUARD);
             let (out, events) = job_events();
             jtx2.send(Job::new(
                 1,
@@ -19250,7 +19291,7 @@ mod tests {
             &metrics,
             &mut tick_seq,
         );
-        match events.recv_timeout(Duration::from_secs(1)).unwrap() {
+        match events.recv_timeout(TEST_HANG_GUARD).unwrap() {
             Ev::Failed(msg) => assert!(msg.contains("simulated terminal Metal"), "{msg}"),
             _ => panic!("expected Ev::Failed"),
         }
@@ -20737,7 +20778,7 @@ mod tests {
             draft_k: 3,
             telemetry: telemetry.clone(),
         };
-        let (mut cx, _unused_rx) = admission_test_ctx_with(4, 4, Duration::from_secs(5), 2);
+        let (mut cx, _unused_rx) = admission_test_ctx_with(4, 4, TEST_HANG_GUARD, 2);
         cx.dspark_telemetry = Some(telemetry.clone());
 
         let batch_outcome_sum = |snap: &Value| -> u64 {
@@ -20755,7 +20796,7 @@ mod tests {
                                    id_base: u64|
          -> Vec<Vec<u32>> {
             let (jtx, jrx) = channel::<Job>();
-            let admission = AdmissionGate::new(nlanes, nlanes, Duration::from_secs(5));
+            let admission = AdmissionGate::new(nlanes, nlanes, TEST_HANG_GUARD);
             let mut rxs = Vec::with_capacity(prompts.len());
             for (idx, prompt) in prompts.into_iter().enumerate() {
                 let (out, events) = job_events();
@@ -20784,7 +20825,7 @@ mod tests {
                 for events in &rxs {
                     let mut toks = Vec::new();
                     loop {
-                        match events.recv_timeout(Duration::from_secs(10)).unwrap() {
+                        match events.recv_timeout(TEST_HANG_GUARD).unwrap() {
                             Ev::Tok(t) => toks.push(t),
                             Ev::Alive => {}
                             Ev::Done { .. } => break,
@@ -21173,6 +21214,29 @@ mod tests {
         cache.shutdown(&mut pools);
     }
 
+    fn poll_restore_lane_0_until_done(
+        cache: &mut ServeBlockCache,
+        pools: &mut crate::blocks::BlockPools,
+        tbl: &mut crate::blocks::BlockTable,
+        st: &mut LaneBlockState,
+    ) -> block_cache::CompletedRestore {
+        let began = Instant::now();
+        loop {
+            let tp: *mut crate::blocks::BlockTable = tbl;
+            let sp_ptr: *mut LaneBlockState = st;
+            let mut completed = cache.poll_restores(pools, |idx| (idx == 0).then_some((&(), tp, sp_ptr)));
+            if let Some(done) = completed.pop() {
+                assert!(completed.is_empty(), "expected exactly 1 completed restore");
+                return done;
+            }
+            assert!(
+                began.elapsed() < TEST_HANG_GUARD,
+                "hang guard: background spill restore did not finish within {TEST_HANG_GUARD:?}"
+            );
+            cache.wait_restore_activity(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn reuse_telemetry_partial_disk_read_hit_with_failed_restore_and_singleflight_rebind() {
         // Scenario 4 (Disk read-hit without successful restore + singleflight rebind actual outcome):
@@ -21223,17 +21287,9 @@ mod tests {
             assert_eq!(b2.reuse.source, "none");
             assert_eq!(b2.reuse.restore_at, 0);
 
-            let mut completed = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while completed.is_empty() && Instant::now() < deadline {
-                cache.wait_restore_activity(Duration::from_millis(20));
-                let tp: *mut crate::blocks::BlockTable = &mut tbl2;
-                let sp_ptr: *mut LaneBlockState = &mut st2;
-                completed = cache.poll_restores(&mut pools, |idx| (idx == 0).then_some((&(), tp, sp_ptr)));
-            }
-            assert_eq!(completed.len(), 1);
-            assert!(completed[0].matched.is_none());
-            apply_completed_restore_reuse(&mut b2.reuse, &st2, owner, &completed[0]);
+            let done = poll_restore_lane_0_until_done(&mut cache, &mut pools, &mut tbl2, &mut st2);
+            assert!(done.matched.is_none());
+            apply_completed_restore_reuse(&mut b2.reuse, &st2, owner, &done);
             assert_eq!(b2.reuse.source, "none");
             assert_eq!(b2.reuse.restore_at, 0);
             assert_eq!(b2.reuse.miss_reason, "miss_restore_failed");
@@ -21498,17 +21554,9 @@ mod tests {
             let mut st2 = LaneBlockState { owner, ..Default::default() };
             let mut b2 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl2, &mut st2, ns, &p_sp2);
             assert_eq!(b2.restoring_target, Some(128));
-            let mut completed = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while completed.is_empty() && Instant::now() < deadline {
-                cache.wait_restore_activity(Duration::from_millis(20));
-                let tp: *mut crate::blocks::BlockTable = &mut tbl2;
-                let sp_ptr: *mut LaneBlockState = &mut st2;
-                completed = cache.poll_restores(&mut pools, |idx| (idx == 0).then_some((&(), tp, sp_ptr)));
-            }
-            assert_eq!(completed.len(), 1);
-            assert!(completed[0].matched.is_some());
-            apply_completed_restore_reuse(&mut b2.reuse, &st2, owner, &completed[0]);
+            let done = poll_restore_lane_0_until_done(&mut cache, &mut pools, &mut tbl2, &mut st2);
+            assert!(done.matched.is_some());
+            apply_completed_restore_reuse(&mut b2.reuse, &st2, owner, &done);
             assert_eq!(b2.reuse.source, "spill");
             assert_eq!(b2.reuse.restore_at, 128);
             assert_eq!(b2.reuse.first_divergent_pos, None);
@@ -21663,7 +21711,7 @@ mod tests {
                         chat_with_principal(&cx, req, card, card, Some("cred-sc"), Some("ns-sc"), &mut w).unwrap();
                     }
                 });
-                let job = jobs.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+                let job = jobs.lock().unwrap().recv_timeout(TEST_HANG_GUARD).unwrap();
                 let prompt = job.toks.len();
                 let out = MadeJob {
                     toks: job.toks.clone(),
@@ -21802,17 +21850,9 @@ mod tests {
             let mut st3 = LaneBlockState { owner: sc_job3.approx_owner, side_call: sc_job3.side_call, ..Default::default() };
             let mut b3 = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl3, &mut st3, sc_job3.cache_namespace, &sc_job3.toks);
             assert!(b3.restoring_target.is_some());
-            let mut completed = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while completed.is_empty() && Instant::now() < deadline {
-                cache.wait_restore_activity(Duration::from_millis(20));
-                let tp: *mut crate::blocks::BlockTable = &mut tbl3;
-                let sp_ptr: *mut LaneBlockState = &mut st3;
-                completed = cache.poll_restores(&mut pools, |idx| (idx == 0).then_some((&(), tp, sp_ptr)));
-            }
-            assert_eq!(completed.len(), 1);
-            assert!(completed[0].matched.is_some());
-            apply_completed_restore_reuse(&mut b3.reuse, &st3, sc_job3.approx_owner, &completed[0]);
+            let done = poll_restore_lane_0_until_done(&mut cache, &mut pools, &mut tbl3, &mut st3);
+            assert!(done.matched.is_some());
+            apply_completed_restore_reuse(&mut b3.reuse, &st3, sc_job3.approx_owner, &done);
             assert_eq!(b3.reuse.source, "spill");
             assert!(b3.reuse.restore_at >= 128);
             assert!(!b3.reuse.owner_bound);
@@ -22214,7 +22254,7 @@ mod tests {
         let tk = cx.tk.clone();
         let live = cx.live.clone();
         let scheduler = std::thread::spawn(move || {
-            let job = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let job = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
             let pf = job.toks.len();
             let grammar = job.tool_catalog.as_ref().map(|c| crate::json_grammar::ToolCallGrammar::new(c.clone()));
             assert!(grammar.is_some(), "the request's tools must reach the scheduler");
@@ -22308,7 +22348,7 @@ mod tests {
         let sched_live = cx.live.clone();
         let scheduler = std::thread::spawn(move || {
             // Turn 1: uncapped (thinking_budget = 0) -> 2 thinking body tokens + 3 answer body tokens.
-            let job1 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let job1 = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
             let pf1 = job1.toks.len();
             let tb1 = job1.thinking_budget;
             let mut active1 = Active {
@@ -22346,7 +22386,7 @@ mod tests {
             drop(active1);
 
             // Turn 2: capped at thinking_budget = 3 -> 4th thinking token forced to sp.end, then 2 answer tokens.
-            let job2 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let job2 = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
             let pf2 = job2.toks.len();
             let tb2 = job2.thinking_budget;
             let mut active2 = Active {
@@ -22460,7 +22500,7 @@ mod tests {
         let sched_live = cx.live.clone();
         let scheduler = std::thread::spawn(move || {
             let run = |raw: Vec<u32>, reason: &'static str, seed: u64| {
-                let job = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let job = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
                 let pf = job.toks.len();
                 let mut a = Active {
                     pf_end: pf,
@@ -22619,7 +22659,7 @@ mod tests {
         let sched_tok = cx.tk.encode("ok", false)[0];
         let scheduler = std::thread::spawn(move || {
             for _ in 0..4 {
-                let Ok(job) = jrx.recv_timeout(Duration::from_secs(5)) else { break };
+                let Ok(job) = jrx.recv_timeout(TEST_HANG_GUARD) else { break };
                 job.out.fair("finish", |sched, now| {
                     sched.admit(0, now);
                     sched.mark_runnable(crate::fairness::Phase::Decode, job.toks.len(), job.toks.len(), now);
@@ -22737,7 +22777,7 @@ mod tests {
         let sched_live = cx.live.clone();
         let sched_clock = clock.clone();
         let scheduler = std::thread::spawn(move || {
-            let job1 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let job1 = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
             let pf1 = job1.toks.len();
             assert!(pf1 >= 5);
             let q1 = Instant::now();
@@ -22779,7 +22819,7 @@ mod tests {
             drop(active1);
 
             // 2. Mid-decode client disconnect (`499`, `finish_reason: "cancelled"`, `cancel_phase: "decode"`).
-            let job2 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let job2 = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
             let pf2 = job2.toks.len();
             let q2 = Instant::now();
             let mut timing2 = Counters::new(q2).admit(q2 + Duration::from_millis(5), q2);
@@ -22816,7 +22856,7 @@ mod tests {
             drop(active2);
 
             // 3. StreamDeadlineWriter `stream_total_timeout` expiry (`finish_reason: "response_timeout"`).
-            let job3 = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let job3 = jrx.recv_timeout(TEST_HANG_GUARD).unwrap();
             let pf3 = job3.toks.len();
             let q3 = Instant::now();
             let mut timing3 = Counters::new(q3).admit(q3 + Duration::from_millis(2), q3);
@@ -23028,7 +23068,7 @@ mod tests {
         // (2a) Non-streaming closed mid-turn before Ev::Done writes any HTTP headers.
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let job = jrx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                let job = jrx.lock().unwrap().recv_timeout(TEST_HANG_GUARD).unwrap();
                 let _ = job.out.send(Ev::Alive);
             });
             send_conn(
@@ -23049,7 +23089,7 @@ mod tests {
             false,
             None,
         );
-        drop(jrx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap());
+        drop(jrx.lock().unwrap().recv_timeout(TEST_HANG_GUARD).unwrap());
 
         // === Control 3: Streaming request closed after first output -> 499, headers_sent == Some(true), error_reason == None ===
         let sp = cx.sp;
@@ -23057,7 +23097,7 @@ mod tests {
         // (3a) /v1/chat/completions SSE: write 0 (headers) and write 1 (first SSE chunk) succeed; write 2 fails with os error 22.
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let job = jrx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                let job = jrx.lock().unwrap().recv_timeout(TEST_HANG_GUARD).unwrap();
                 let _ = job.out.send(Ev::Tok(sp.msg_model));
                 let _ = job.out.send(Ev::Tok(sp.c_text));
                 let _ = job.out.send(Ev::Tok(tok_ok));
@@ -23074,7 +23114,7 @@ mod tests {
         // (3b) /v1/messages SSE: write 0 (headers) and write 1 (message_start) succeed; write 2 fails with BrokenPipe (os error 32).
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let job = jrx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                let job = jrx.lock().unwrap().recv_timeout(TEST_HANG_GUARD).unwrap();
                 let _ = job.out.send(Ev::Tok(sp.msg_model));
                 let _ = job.out.send(Ev::Tok(sp.c_text));
                 let _ = job.out.send(Ev::Tok(tok_ok));
@@ -23092,7 +23132,7 @@ mod tests {
         // === Control 4: 200 completed & response_timeout 499 ===
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let job = jrx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                let job = jrx.lock().unwrap().recv_timeout(TEST_HANG_GUARD).unwrap();
                 job.out.send(Ev::Tok(sp.msg_model)).unwrap();
                 job.out.send(Ev::Tok(sp.c_text)).unwrap();
                 job.out.send(Ev::Tok(tok_ok)).unwrap();
@@ -23117,7 +23157,7 @@ mod tests {
             let sched_clock = clock.clone();
             let jrx_ref = &jrx;
             scope.spawn(move || {
-                let job = jrx_ref.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                let job = jrx_ref.lock().unwrap().recv_timeout(TEST_HANG_GUARD).unwrap();
                 sched_clock.advance(Duration::from_secs(11));
                 let _ = job.out.send(Ev::Alive);
             });

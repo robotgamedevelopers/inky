@@ -775,18 +775,26 @@ mod tests {
         assert!(lines[3]["was"][0] == "prefill" && lines[3]["now"].is_null());
     }
 
-    /// A sink whose writer thread takes `delay` per batch, and a drain that waits for it, like the
-    /// recorder's queue. Returns the trace and what the writer has written so far.
-    fn slow_writer(delay: std::time::Duration) -> (DispatchTrace, Arc<Mutex<Vec<u8>>>) {
+    /// A sink whose writer thread stays held on a latch until `drain` runs, proving `finish` returns
+    /// only after the background writer has written every queued batch.
+    fn held_writer() -> (DispatchTrace, Arc<Mutex<Vec<u8>>>) {
         let written = Arc::new(Mutex::new(Vec::new()));
-        let queued = Arc::new(AtomicU64::new(0));
+        let (queued, queued_cvar) = (Arc::new(Mutex::new(0u64)), Arc::new(std::sync::Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        let (out, left) = (written.clone(), queued.clone());
+        let (out, left, left_cvar, gate_bg) = (written.clone(), queued.clone(), queued_cvar.clone(), gate.clone());
         std::thread::spawn(move || {
             while let Ok(bytes) = rx.recv() {
-                std::thread::sleep(delay);
+                let g = gate_bg.0.lock().unwrap();
+                let (_g, timeout) = gate_bg
+                    .1
+                    .wait_timeout_while(g, crate::serve::TEST_HANG_GUARD, |open| !*open)
+                    .unwrap();
+                assert!(!timeout.timed_out(), "hang guard: held_writer latch never opened");
                 out.lock().unwrap().extend_from_slice(&bytes);
-                left.fetch_sub(1, Ordering::SeqCst);
+                let mut q = left.lock().unwrap();
+                *q -= 1;
+                left_cvar.notify_all();
             }
         });
         let tx = Mutex::new(tx);
@@ -794,15 +802,16 @@ mod tests {
         let t = DispatchTrace::new(
             Instant::now(),
             Box::new(move |_, bytes| {
-                enq.fetch_add(1, Ordering::SeqCst);
+                *enq.lock().unwrap() += 1;
                 tx.lock().unwrap().send(bytes).is_ok()
             }),
         )
         .with_drain(Box::new(move |wait| {
-            let deadline = Instant::now() + wait;
-            while queued.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
-                std::thread::yield_now();
-            }
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+            let q = queued.lock().unwrap();
+            let (_q, timeout) = queued_cvar.wait_timeout_while(q, wait, |rem| *rem > 0).unwrap();
+            assert!(!timeout.timed_out(), "hang guard: writer did not drain within {wait:?}");
         }));
         (t, written)
     }
@@ -810,10 +819,11 @@ mod tests {
     /// `finish` returns only once the end line is in the file, not merely queued for the writer.
     #[test]
     fn finish_drains_the_writer_before_returning() {
-        let (t, written) = slow_writer(std::time::Duration::from_millis(50));
+        let (t, written) = held_writer();
         t.start(1, 16, 0);
         t.step(1, "none", Instant::now(), 0, &[], &[]);
-        t.finish(std::time::Duration::from_secs(10));
+        assert!(written.lock().unwrap().is_empty(), "writer must still be held before finish drains it");
+        t.finish(crate::serve::TEST_HANG_GUARD);
         let lines = parse(&written.lock().unwrap());
         assert_eq!(lines.len(), 3);
         assert_eq!(lines.last().unwrap()["t"], "end");
