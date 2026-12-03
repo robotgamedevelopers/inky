@@ -6176,6 +6176,10 @@ struct Ctx {
     kv4: bool,
     /// effective K/V pool window share in percent (`INK_KV_WINDOW_PCT`, else the tuning), shown on `/health`
     kv_window_pct: u64,
+    /// window and full slots the K/V pool actually allocated at startup: `kv_window_pct` is only the planner's
+    /// target, before floors and slab limits
+    kv_pool_window_slots: usize,
+    kv_pool_full_slots: usize,
     seq: std::sync::atomic::AtomicU64,
     nonce: String,
     cache_ns_salt: Option<String>,
@@ -6409,6 +6413,8 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         ("kv4".into(), json!(cx.kv4)),
         ("kv_mode".into(), json!(kv_mode)),
         ("kv_window_pct".into(), json!(cx.kv_window_pct)),
+        ("kv_pool_window_slots".into(), json!(cx.kv_pool_window_slots)),
+        ("kv_pool_full_slots".into(), json!(cx.kv_pool_full_slots)),
         ("kv_row_bytes".into(), json!(kv_row_bytes)),
         ("kv_bytes_per_elem".into(), json!(kv_bytes_per_elem)),
     ]);
@@ -9639,6 +9645,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         kv8: eng.kv8,
         kv4: eng.kv4,
         kv_window_pct: eng.kv_window_pct,
+        kv_pool_window_slots: pool_win_slots,
+        kv_pool_full_slots: pool_full_slots,
         seq: Default::default(),
         nonce,
         cache_ns_salt,
@@ -10159,6 +10167,8 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -11733,6 +11743,8 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -11802,6 +11814,8 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -11904,6 +11918,8 @@ mod tests {
                 kv8: false,
                 kv4: false,
                 kv_window_pct: 15,
+                kv_pool_window_slots: 0,
+                kv_pool_full_slots: 0,
                 seq: Default::default(),
                 nonce: "test".into(),
             cache_ns_salt: None,
@@ -12021,6 +12037,8 @@ mod tests {
                 kv8: false,
                 kv4: false,
                 kv_window_pct: 15,
+                kv_pool_window_slots: 0,
+                kv_pool_full_slots: 0,
                 seq: Default::default(),
                 nonce: "test".into(),
             cache_ns_salt: None,
@@ -12140,6 +12158,8 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -12211,6 +12231,8 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -12474,6 +12496,8 @@ mod tests {
                     kv8: false,
                     kv4: false,
                     kv_window_pct: 15,
+                    kv_pool_window_slots: 0,
+                    kv_pool_full_slots: 0,
                     seq: Default::default(),
                     nonce: "test".into(),
             cache_ns_salt: None,
@@ -13733,6 +13757,8 @@ mod tests {
                 "kv4": false,
                 "kv_mode": "fp16",
                 "kv_window_pct": 15,
+                "kv_pool_window_slots": 0,
+                "kv_pool_full_slots": 0,
                 "kv_row_bytes": 256,
                 "kv_bytes_per_elem": 2,
                 "prefill_share": {
@@ -13759,10 +13785,12 @@ mod tests {
         assert_eq!(kv8_snap["kv_bytes_per_elem"], 1);
         assert!(kv8_snap["kv_bytes_per_elem"].is_u64());
         cx.kv8 = false;
-        cx.kv_window_pct = 30;
+        (cx.kv_window_pct, cx.kv_pool_window_slots, cx.kv_pool_full_slots) = (30, 3_932, 45_126);
         let pct_snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
         assert_eq!(pct_snap["kv_window_pct"], 30, "INK_KV_WINDOW_PCT's effective value reaches /health");
-        cx.kv_window_pct = 15;
+        assert_eq!(pct_snap["kv_pool_window_slots"], 3_932, "the allocated split sits beside the target");
+        assert_eq!(pct_snap["kv_pool_full_slots"], 45_126);
+        (cx.kv_window_pct, cx.kv_pool_window_slots, cx.kv_pool_full_slots) = (15, 0, 0);
         cx.kv4 = true;
         let kv4_snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
         assert_eq!(kv4_snap["kv8"], false);
@@ -14198,6 +14226,8 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -14523,6 +14553,8 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "test".into(),
             cache_ns_salt: None,
@@ -14630,6 +14662,8 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            kv_pool_window_slots: 0,
+            kv_pool_full_slots: 0,
             seq: Default::default(),
             nonce: "nonce123".into(),
             cache_ns_salt: None,

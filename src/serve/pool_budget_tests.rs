@@ -235,3 +235,32 @@ fn kv_window_pct_override_moves_the_64gib_kv8_pool_split() {
     }
     assert_eq!(split(effective_kv_window_pct(None, 15)), (1_966, 54_796), "unset keeps the tuning's split");
 }
+
+/// Shares above the tuning files' old 45% ceiling reach both planners: the automatic one (`kv_pool_bytes` unset) and
+/// the explicit-cap one (`INK_KV_POOL_BYTES`). 60% gives more window slots than 45%, the pool stays inside its budget,
+/// and even 99% keeps each planner's full-slot floor. A return of either `clamp(1, 45)` makes 60 equal 45 and fails.
+#[test]
+fn kv_window_pct_above_45_reaches_auto_and_explicit_planners() {
+    use crate::blocks::{BlockKind, KvMode, KVB_KV8, MIN_ROLLOVER_WINDOW_SLOTS};
+    let budget = 64 * POOL_BUDGET_GIB;
+    let (chunk, ctx, lanes, slab) = (4096, 262_144, 24, 32 * POOL_BUDGET_GIB);
+    let mode = KvMode::from_kvb_tag(KVB_KV8).unwrap();
+    let full_slot_bytes = Engine::effective_full_slot_bytes(KVB_KV8, true).unwrap();
+    let auto_floor_full = Engine::serve_pool_floor_counts(chunk, ctx).1;
+    for (explicit, floor_full) in [(false, auto_floor_full), (true, MIN_ROLLOVER_WINDOW_SLOTS)] {
+        let planned_budget =
+            if explicit { budget } else { Engine::capped_serve_kv_budget_for(budget, KVB_KV8, chunk, ctx, lanes, true) };
+        let split = |pct: u64| {
+            Engine::plan_serve_block_pools_for(budget, KVB_KV8, chunk, ctx, lanes, slab, pct, true, explicit).unwrap()
+        };
+        let (w45, f45) = split(45);
+        let (w60, f60) = split(60);
+        assert!(w60 > w45 && f60 < f45, "explicit={explicit}: 45% ({w45}, {f45}) vs 60% ({w60}, {f60})");
+        for pct in [45, 60, 99] {
+            let (n_window, n_full) = split(pct);
+            let bytes = n_window as u64 * mode.stride_bytes(BlockKind::Window) + n_full as u64 * full_slot_bytes;
+            assert!(bytes <= planned_budget, "explicit={explicit} pct={pct}: {bytes} > {planned_budget}");
+            assert!(n_full >= floor_full, "explicit={explicit} pct={pct}: {n_full} full < floor {floor_full}");
+        }
+    }
+}
