@@ -6931,7 +6931,7 @@ fn fast_path_startup(
     o: &ServeOpts,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<(serde_json::Value, Vec<String>), (Vec<String>, String)> {
-    let inputs = eng.fast_path_inputs(o.dspark.is_some(), o.kv_stitch);
+    let inputs = eng.fast_path_inputs(o.kv_stitch);
     fast_path_verdict(&crate::engine::fast_paths::report(&inputs), get)
 }
 
@@ -9924,9 +9924,6 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
         }
         if o.full_attn_budget.is_some() {
             return Err((2, "--sparse-topk cannot be combined with --full-attn-budget".into()));
-        }
-        if o.dspark.is_some() {
-            return Err((2, "--sparse-topk cannot be combined with --dspark".into()));
         }
     } else if o.sparse_anchors != crate::engine::SPARSE_DEFAULT_ANCHORS {
         return Err((2, "--sparse-anchors requires --sparse-topk".into()));
@@ -14482,16 +14479,16 @@ mod tests {
     fn health_carries_the_startup_fast_path_report() {
         let (mut cx, _jrx) = admission_test_ctx_with(4, 2, Duration::from_secs(1), 4);
         let mut i = crate::engine::fast_paths::Inputs::serve_default();
-        i.dspark = true;
+        i.exact = true;
         i.sparse_topk = false;
         let (report, lines) = fast_path_verdict(&crate::engine::fast_paths::report(&i), |_| None).unwrap();
         assert!(lines.iter().any(|l| l.contains("WARNING") && l.contains("sparse_topk")), "{lines:?}");
         cx.fast_paths = report;
         let h: Value = serde_json::from_str(&health_body(&cx)).unwrap();
         assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["on"], false);
-        assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["kind"], "missing");
-        assert_eq!(h["fast_paths"]["paths"]["tc_prefill_attn"]["on"], true);
-        assert_eq!(h["fast_paths"]["unaccepted"], json!(["sparse_topk"]));
+        assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["kind"], "mode");
+        assert_eq!(h["fast_paths"]["paths"]["tc_prefill_attn"]["on"], false);
+        assert_eq!(h["fast_paths"]["unaccepted"], json!(["tc_prefill_attn", "sparse_topk"]));
         assert_eq!(h["fast_paths"]["require"], false);
     }
 
@@ -19375,15 +19372,16 @@ mod tests {
         assert_eq!(code, 1);
         assert!(msg.contains("could not load"), "got: {msg}");
 
-        // Reject --sparse-topk + --dspark and --sparse-anchors without --sparse-topk with exit code 2 before model load.
+        // --sparse-topk + --dspark passes the pre-mode checks (it fails later only on the missing model); --sparse-anchors
+        // without --sparse-topk is rejected with exit code 2 before model load.
         let mut bad_dspark = ServeOpts {
             dspark: Some(std::path::PathBuf::from("mtp.gguf")),
             sparse_topk: Some(128),
             ..opts.clone()
         };
         let (code, msg) = validate_serve_pre_mode(&bad_dspark).err().unwrap();
-        assert_eq!(code, 2);
-        assert!(msg.contains("--sparse-topk cannot be combined with --dspark"), "got: {msg}");
+        assert_eq!(code, 1, "got: {msg}");
+        assert!(msg.contains("could not load"), "got: {msg}");
 
         bad_dspark.dspark = None;
         bad_dspark.sparse_topk = None;

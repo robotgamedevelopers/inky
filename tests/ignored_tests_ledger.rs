@@ -162,6 +162,30 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "engine::kv8_tc_tests::kv8_tc_prefill_attention_sees_exactly_the_keys_of_every_row",
         ),
         (
+            "src/engine/verify_sparse_tests.rs",
+            "sparse_verify_is_lossless_against_sparse_decode_and_keeps_sketches_exact_on_m5",
+            "tests/nightly.sh",
+            "engine::verify_sparse_tests::sparse_verify_is_lossless_against_sparse_decode_and_keeps_sketches_exact_on_m5",
+        ),
+        (
+            "src/engine/verify_sparse_tests.rs",
+            "sparse_verify_rows_are_bit_identical_however_many_share_a_step",
+            "tests/nightly.sh",
+            "engine::verify_sparse_tests::sparse_verify_rows_are_bit_identical_however_many_share_a_step",
+        ),
+        (
+            "src/engine/verify_sparse_tests.rs",
+            "verify_controller_down_gemm_decode_sized_matches_prefill_bit_for_bit",
+            "tests/nightly.sh",
+            "engine::verify_sparse_tests::verify_controller_down_gemm_decode_sized_matches_prefill_bit_for_bit",
+        ),
+        (
+            "src/engine/verify_sparse_tests.rs",
+            "verify_row_combine_matches_the_decode_combine_bit_for_bit",
+            "tests/nightly.sh",
+            "engine::verify_sparse_tests::verify_row_combine_matches_the_decode_combine_bit_for_bit",
+        ),
+        (
             "src/engine/kv8_tc_tests.rs",
             "kv8_writer_parity_catches_a_planted_decode_slip",
             "tests/nightly.sh",

@@ -933,7 +933,7 @@ fn parse_serve(
             }
         }
         None => {
-            if engine::fast_paths::default_sparse_topk_dropped_by(explicit_exact, o.dspark.is_some(), o.full_attn_budget.is_some()).is_some() {
+            if engine::fast_paths::default_sparse_topk_dropped_by(explicit_exact, o.full_attn_budget.is_some()).is_some() {
                 o.sparse_topk = None;
                 if !sparse_anchors_set {
                     o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
@@ -949,9 +949,6 @@ fn parse_serve(
     }
     if sparse_min_ctx_set && o.sparse_topk.is_none() {
         return Err("--sparse-min-ctx requires --sparse-topk".into());
-    }
-    if o.sparse_topk.is_some() && o.dspark.is_some() {
-        return Err("--sparse-topk cannot be combined with --dspark".into());
     }
     if o.dspark.is_some() {
         check_draft_k(o.draft_k, false, true)?;
@@ -1518,7 +1515,8 @@ mod cli_tests {
         let dspark = serve_args(&["--dspark", "mtp.gguf", "--draft-k", "4"]).unwrap();
         assert_eq!(dspark.dspark, Some(std::path::PathBuf::from("mtp.gguf")));
         assert_eq!(dspark.draft_k, 4);
-        assert_eq!(dspark.sparse_topk, None);
+        // DSpark keeps the default sparse top-k: verify rows past the activation attend on the sparse decode kernels.
+        assert_eq!(dspark.sparse_topk, serve_args(&[]).unwrap().sparse_topk);
         assert_eq!(serve_args(&["--draft-k", "1"]).unwrap().draft_k, 1);
         // Prompt lookup is the internal INK_PROMPT_LOOKUP switch, not a flag (AGENTS.md rule 2).
         assert!(serve_args(&["--prompt-lookup"]).is_err());
@@ -1551,7 +1549,7 @@ mod cli_tests {
         for bad in ["-0.1", "5", "nan", "inf", "cheap"] {
             assert!(cost_env(Some(bad)).err().unwrap().contains("INK_PL_ROW_COST must be a number from 0 to 4"), "{bad}");
         }
-        // Prompt lookup leaves the default sparse top-k on (DSpark turns it off).
+        // Prompt lookup leaves the default sparse top-k on, as DSpark does.
         assert_eq!(pl.sparse_topk, serve_args(&[]).unwrap().sparse_topk);
         let spilled = serve_args(&["--spill-dir", "spill-out", "--max-spill-bytes", "1048576", "--kv8"]).unwrap();
         assert_eq!(spilled.spill_dir, Some(std::path::PathBuf::from("spill-out")));
@@ -2185,10 +2183,7 @@ mod cli_tests {
         assert!(serve_args(&["--exact", "--kv8"]).is_err());
         assert!(serve_args(&["--exact", "--sparse-topk", "4"]).is_err());
         assert!(serve_args(&["--exact", "--kv-stitch"]).is_err());
-        assert!(serve_args(&["--sparse-topk", "4", "--dspark", "mtp.gguf"])
-            .err()
-            .unwrap()
-            .contains("--sparse-topk cannot be combined with --dspark"));
+        assert_eq!(serve_args(&["--sparse-topk", "4", "--dspark", "mtp.gguf"]).unwrap().sparse_topk, Some(4));
         assert!(cli(&["run", "--sparse-topk", "4", "--kv-disk"])
             .err()
             .unwrap()
@@ -2588,7 +2583,7 @@ mod cli_tests {
         let dspark_sv = serve_args(&["--dspark", "mtp.gguf"]).unwrap();
         assert_eq!(
             (dspark_sv.sparse_topk, dspark_sv.sparse_anchors, dspark_sv.sparse_min_ctx),
-            (None, engine::SPARSE_DEFAULT_ANCHORS, 0)
+            (Some(USER_DEFAULT_SPARSE_TOPK), USER_DEFAULT_SPARSE_ANCHORS, engine::SPARSE_DEFAULT_MIN_CTX)
         );
         let (_, kvd_run) = cli(&["run", "--kv-disk"]).unwrap();
         assert_eq!(
@@ -2607,8 +2602,9 @@ mod cli_tests {
                 assert!(cli(&run_flags).is_err(), "run must reject {run_flags:?}");
             }
         }
-        assert!(serve_args(&["--dspark", "mtp.gguf", "--sparse-anchors", "4"]).is_err());
-        assert!(serve_args(&["--dspark", "mtp.gguf", "--sparse-min-ctx", "0"]).is_err());
+        assert_eq!(serve_args(&["--dspark", "mtp.gguf", "--sparse-anchors", "4"]).unwrap().sparse_anchors, 4);
+        assert_eq!(serve_args(&["--dspark", "mtp.gguf", "--sparse-min-ctx", "0"]).unwrap().sparse_min_ctx, 0);
+        assert!(serve_args(&["--dspark", "mtp.gguf", "--no-sparse-topk", "--sparse-anchors", "4"]).is_err());
 
         // Diagnostic subcommands (`bench`, `check`) keep sparse off by default and use 4 anchors / 0 min_ctx when opted in:
         for dcmd in ["bench", "check"] {

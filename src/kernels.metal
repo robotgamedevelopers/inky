@@ -4407,4 +4407,42 @@ kernel void k_attn_sparse_dec(
         P[2 + tid] = O;
     }
 }
+
+// Split combine of verify rows that ran `k_attn_sparse_dec` (`--sparse-topk` with DSpark / prompt-lookup verify).
+// One task per query row: the task's own `part_off` and `nsplit`, exactly as `k_attn_combine_dec` reads them from a
+// decode span's `DecodeSpanDesc`, and the same arithmetic in the same order, so a verify row combines to the bits a
+// decode step at that position writes. Row `task.pos - a.pos0` of the span's gate / output rows.
+// grid: (NH, n_tasks, 1) x 128 threads. hout bit 0: write half; bit 1: read gate as half. pad0: KV4 slot.
+struct CombineSparseRowsArgs { uint tasks_u32_off, n_tasks, pos0, gate_off; uint out_off, hout, pad0, pad1; };
+kernel void k_attn_combine_sparse_rows(device float * A [[buffer(2)]], constant CombineSparseRowsArgs & a [[buffer(5)]],
+                                       device const uint * SPARSE_BUF [[buffer(14)]],
+                                       uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint h = tgp.x, u_task = tgp.y;
+    if (u_task >= a.n_tasks) return;
+    device const SparseDecTask & task = ((device const SparseDecTask *) (SPARSE_BUF + a.tasks_u32_off))[u_task];
+    const uint nsplit = task.nsplit;
+    device const float * P = A + task.part_off + h * nsplit * (HD + 2);
+    float M = 0.0f;  // sink logit
+    for (uint s = 0; s < nsplit; s++) M = max(M, P[s * (HD + 2)]);
+    float L = exp(-M), o = 0;
+    for (uint s = 0; s < nsplit; s++) {
+        const float w = exp(P[s * (HD + 2)] - M);
+        L += w * P[s * (HD + 2) + 1];
+        o += w * P[s * (HD + 2) + 2 + tid];
+    }
+    float o_val = o / L;
+#ifdef KV4
+    threadgroup float wht_sh[128];
+    o_val = kv4_rademacher(a.pad0 * 2u + 1u, h / 3u, tid) * wht128_tg(o_val, tid, sg, lane, wht_sh);
+#else
+    (void) sg; (void) lane;
+#endif
+    const uint row = task.pos - a.pos0;
+    const uint i = row * (NH * HD) + h * HD + tid;
+    const float gate = (a.hout & 2u) ? float(((device const half *) (A + a.gate_off))[i]) : A[a.gate_off + i];
+    const float val = o_val * sigm(gate);
+    if (a.hout & 1u) ((device half *) (A + a.out_off))[i] = half(val);
+    else A[a.out_off + i] = val;
+}
 #pragma clang fp contract(off) reassociate(off)

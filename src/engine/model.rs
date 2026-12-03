@@ -290,6 +290,8 @@ impl PreparedModel {
             pending_sketch_batches: RefCell::new(std::collections::VecDeque::new()),
             l2_catchup_dispatches: Cell::new(0),
             sparse_prefill: sparse_prefill::SparsePrefillState::from_env(),
+            verify_sparse: RefCell::new(None),
+            verify_sparse_bufs: RefCell::new(Vec::new()),
             #[cfg(test)]
             test_logit_target: Cell::new(None),
             #[cfg(test)]
