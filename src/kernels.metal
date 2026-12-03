@@ -1507,7 +1507,16 @@ kernel void k_argmax1(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float bv[32]; threadgroup int bi[32];
     float best = -INFINITY; int idx = 0x7fffffff;
-    for (uint i = tg * 1024 + tid; i < a.n; i += ntg * 1024) { const float v = A[a.logits_off + i]; if (v > best && i != a.never_tok) { best = v; idx = i; } }
+    for (uint i = tg * 1024 + tid; i < a.n; i += ntg * 1024) {
+        const uint bits = ((device const uint *) A)[a.logits_off + i];
+        // Any NaN or +Inf (even at `never_tok`) poisons `best` to +Inf so `k_argmax2` fails closed (-1);
+        // `-Inf` (0xff800000u) stays masked out for `k_gumbel` and empty-row callers.
+        if ((bits & 0x7f800000u) == 0x7f800000u && bits != 0xff800000u) { best = INFINITY; idx = int(i); }
+        else if (i != a.never_tok) {
+            const float v = as_type<float>(bits);
+            if (v > best) { best = v; idx = int(i); }
+        }
+    }
     const float m = simd_max(best);
     int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
     if (lane == 0) { bv[sg] = m; bi[sg] = c; }
@@ -1547,9 +1556,10 @@ inline uint mix32(uint h) { h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0
 kernel void k_gumbel(device float * A [[buffer(2)]], constant SampArgs & a [[buffer(5)]],
                      uint i [[thread_position_in_grid]]) {
     if (i >= a.n) return;
-    float x = A[a.logits_off + i];
+    const uint raw = ((device const uint *) A)[a.logits_off + i];
     // Check the raw value before either masking or softcapping can hide the fault.
-    if ((as_type<uint>(x) & 0x7f800000u) == 0x7f800000u) { A[a.logits_off + i] = INFINITY; return; }
+    if ((raw & 0x7f800000u) == 0x7f800000u) { A[a.logits_off + i] = INFINITY; return; }
+    float x = as_type<float>(raw);
     if (i == a.ban_tok || i == a.never_tok) { A[a.logits_off + i] = -INFINITY; return; }
     // Match the CPU sampler's raw argmax, including its tie rule, at near-zero temperatures.
     if (a.temp < 1e-5f) return;
