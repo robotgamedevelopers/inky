@@ -99,8 +99,9 @@ pub const fn tc_decode_attn_gate(hgemm: bool, exact: bool, no_tc_attn_env: bool,
     }
 }
 
-/// Last-layer tail trim, configuration part. Per step it also needs a single span, no verify, and `t > 16`
-/// (`Engine::encode_spans`).
+/// Last-layer tail trim, configuration part. Per step ([`tail_trim_step`]) it also needs a prefill step that is not
+/// verify; then each span longer than `TAIL_MIN_T` is trimmed ([`tail_trim_start`]), one span in place, several
+/// through `TailPlan` (compact rows).
 pub const fn tail_trim_gate(hgemm: bool, tail: bool) -> Gate {
     if !hgemm {
         Gate::Off(OffKind::Mode, "the fp16 path is off (hgemm)")
@@ -108,6 +109,28 @@ pub const fn tail_trim_gate(hgemm: bool, tail: bool) -> Gate {
         Gate::Off(OffKind::OptOut, "INK_NO_TAIL")
     } else {
         Gate::On
+    }
+}
+
+/// Rows of a span the last layer's query side keeps when the span is trimmed. The first three see the post-conv
+/// state instead of their real predecessors and the next three inherit that through the FFN post-conv, so rows
+/// `>= t - 2` are exact: the final row (logits) and the last three rows of both branch outputs (conv states).
+pub const TAIL_ROWS: usize = 8;
+/// A span is trimmed only when it is longer than this.
+pub const TAIL_MIN_T: usize = 16;
+
+/// The engine's per-step tail-trim predicate: [`tail_trim_gate`], on a prefill step (a decode step has one row per
+/// span) that is not verify (it needs every row's logits). Any number of spans.
+pub const fn tail_trim_step(hgemm: bool, tail: bool, dec: bool, verify: bool) -> bool {
+    tail_trim_gate(hgemm, tail).is_on() && !dec && !verify
+}
+
+/// Local first row of a span's last-layer query side: `t - TAIL_ROWS` for a span longer than `TAIL_MIN_T`, else 0.
+pub const fn tail_trim_start(t: usize) -> usize {
+    if t > TAIL_MIN_T {
+        t - TAIL_ROWS
+    } else {
+        0
     }
 }
 
@@ -458,7 +481,7 @@ pub fn report(i: &Inputs) -> Report {
         "tensor-core decode attention",
         tc_decode_attn_gate(i.hgemm, i.exact, env.no_tc_attn, i.kv8, env.tc_attn_dec),
     ));
-    paths.push(path("tail_trim", "last-layer tail trim (single-span prefill)", tail_trim_gate(i.hgemm, i.tail)));
+    paths.push(path("tail_trim", "last-layer tail trim (prefill, one or many spans)", tail_trim_gate(i.hgemm, i.tail)));
     paths.push(path("sep_comb", "separate split-attention combine", sep_comb_gate(i.sep_comb)));
     paths.push(path("fused_topk", "router top-k fused into the router", fused_topk_gate(i.sep_topk)));
     paths.push(path("grouped_decode_attn", "shared-K/V grouped decode attention", grouped_decode_attn_gate(i.no_grp_dec)));
@@ -759,6 +782,20 @@ mod tests {
         for id in ["hgemm", "tc_prefill_attn", "tail_trim", "grouped_moe_decode", "moe_prefill_specialised", "moe_decode_specialised"] {
             assert_eq!(off(&r, id).0, OffKind::Mode, "{id}");
         }
+    }
+
+    #[test]
+    fn tail_trim_step_is_the_gate_on_prefill_steps() {
+        for (hgemm, tail) in [(true, true), (true, false), (false, true), (false, false)] {
+            let on = tail_trim_gate(hgemm, tail).is_on();
+            assert_eq!(tail_trim_step(hgemm, tail, false, false), on);
+            assert!(!tail_trim_step(hgemm, tail, true, false), "a decode step");
+            assert!(!tail_trim_step(hgemm, tail, false, true), "verify needs every row");
+        }
+        assert_eq!(tail_trim_start(1), 0);
+        assert_eq!(tail_trim_start(TAIL_MIN_T), 0);
+        assert_eq!(tail_trim_start(TAIL_MIN_T + 1), TAIL_MIN_T + 1 - TAIL_ROWS);
+        assert_eq!(tail_trim_start(4096), 4096 - TAIL_ROWS);
     }
 
     #[test]

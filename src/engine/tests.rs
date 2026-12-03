@@ -7870,3 +7870,104 @@ fn kv8_decode_written_reuse_kl_against_cold() {
         eprintln!("[reuse] kv8 cold vs fp16 cold:  KL worst {w:.3e} mean {m:.3e} first {f:.3e}, top-1 {top}/{n_gen}");
     }
 }
+
+/// The multi-span tail trim keeps each long span's last `TAIL_ROWS` rows and every row of a short one, packed in
+/// span order; one span, or no span long enough to trim, takes no plan.
+#[test]
+fn tail_plan_keeps_each_spans_tail_in_compact_rows() {
+    use fast_paths::{TAIL_MIN_T, TAIL_ROWS};
+    assert_eq!(TailPlan::new(&[]), None);
+    assert_eq!(TailPlan::new(&[4096]), None, "one span trims in place");
+    assert_eq!(TailPlan::new(&[1, 7, 16, 1]), None, "nothing longer than TAIL_MIN_T");
+    assert_eq!(TailPlan::new(&vec![17; MAX_SPANS + 1]), None, "more spans than one copy table holds");
+    let lens = [31, 1, 23, 7, 17, 1, 29, TAIL_MIN_T, TAIL_MIN_T + 1];
+    let p = TailPlan::new(&lens).expect("long spans trim");
+    let mut c0 = 0;
+    for (s, &t) in p.spans.iter().zip(&lens) {
+        let rows = if t > TAIL_MIN_T { TAIL_ROWS } else { t };
+        assert_eq!(*s, TailSpan { ts: t - rows, rows, c0 }, "t={t}");
+        // the conv-state update reads the last three rows: a trimmed span keeps at least three
+        assert!(s.rows == t || s.rows >= 3);
+        c0 += rows;
+    }
+    assert_eq!(p.n, c0);
+    assert!(p.n < lens.iter().sum::<usize>());
+    let p = TailPlan::new(&vec![TAIL_MIN_T + 1; MAX_SPANS]).expect("a full batch");
+    assert_eq!(p.n, MAX_SPANS * TAIL_ROWS);
+}
+
+/// The gather table maps each span's batch rows `row0 + ts ..` to its compact rows `c0 ..`; the scatter table is its
+/// mirror, so a gather followed by a scatter puts every kept row back where it was.
+#[test]
+fn tail_plan_copy_tables_mirror_each_other() {
+    let lens = [40usize, 3, 100, 1];
+    let row0: Vec<usize> = lens.iter().scan(0, |r, &t| Some(std::mem::replace(r, *r + t))).collect();
+    let p = TailPlan::new(&lens).unwrap();
+    let g = p.copy_table(&row0, true);
+    let s = p.copy_table(&row0, false);
+    let rc = |src_row, dst_row, rows| RowCopySpan { src_row, dst_row, rows, pad: 0 };
+    assert_eq!(g, vec![rc(32, 0, 8), rc(40, 8, 3), rc(135, 11, 8), rc(143, 19, 1)]);
+    for (a, b) in g.iter().zip(&s) {
+        assert_eq!((a.src_row, a.dst_row, a.rows), (b.dst_row, b.src_row, b.rows));
+    }
+    // emulate k_rowcopy on a word arena: batch rows are their row index, gather then scatter into a clean batch
+    let words = 3usize;
+    let t: usize = lens.iter().sum();
+    let batch: Vec<u32> = (0..t * words).map(|i| (i / words) as u32).collect();
+    let mut compact = vec![u32::MAX; p.n * words];
+    for c in &g {
+        for r in 0..c.rows as usize {
+            for w in 0..words {
+                compact[(c.dst_row as usize + r) * words + w] = batch[(c.src_row as usize + r) * words + w];
+            }
+        }
+    }
+    let mut back = vec![u32::MAX; t * words];
+    for c in &s {
+        for r in 0..c.rows as usize {
+            for w in 0..words {
+                back[(c.dst_row as usize + r) * words + w] = compact[(c.src_row as usize + r) * words + w];
+            }
+        }
+    }
+    for (si, sp) in p.spans.iter().enumerate() {
+        for r in 0..lens[si] {
+            let row = row0[si] + r;
+            let want = if r >= sp.ts { row as u32 } else { u32::MAX };
+            assert_eq!(back[row * words], want, "span {si} row {r}");
+        }
+    }
+    assert!(compact.iter().all(|&v| v != u32::MAX), "every compact row is written");
+}
+
+/// `RowCopyArgs` is inline constants: it matches the shader's layout and fits `setBytes` (4 KiB).
+#[test]
+fn row_copy_args_match_the_kernel() {
+    assert_eq!(std::mem::size_of::<RowCopySpan>(), 16);
+    assert_eq!(std::mem::size_of::<RowCopyArgs>(), 32 + 16 * MAX_SPANS);
+    assert!(std::mem::size_of::<RowCopyArgs>() <= 4096);
+    let src = include_str!("../prefill.metal");
+    assert!(src.contains(&format!("RowCopySpan sp[{MAX_SPANS}];")));
+    assert!(KERNELS.contains(&"k_rowcopy") && KERNELS_NON_MPP.contains(&"k_rowcopy"));
+}
+
+/// The kept rows cover the two width-4 post-convs: the first three compact rows of a trimmed span read the conv state in
+/// place of their real predecessors, the attention post-conv passes that to `mid` rows `ts..ts+3`, and the FFN post-conv
+/// to output rows `ts..ts+6`. The logits row `t - 1` is exact only when `ts + 6 <= t - 1`, so at least 7 rows are kept
+/// (a 6-row plant fails `inky spans --exact` on an M5, a 7-row one passes; review of #270). Every compact scratch array
+/// (`msg`, `gain_o`, `inp`: the arena's row count of E f32 words) also holds the widest row gathered into it.
+#[test]
+fn tail_trim_keeps_enough_rows_and_fits_its_scratch() {
+    use fast_paths::{TAIL_MIN_T, TAIL_ROWS};
+    const CONV_HISTORY: usize = 3; // k_postconv_b: x[t-3..=t]
+    const {
+        assert!(TAIL_ROWS > 2 * CONV_HISTORY, "the logits row must be past both post-convs' wrong rows");
+        assert!(TAIL_ROWS >= CONV_HISTORY, "the conv-state update reads each span's last three compact rows");
+        assert!(TAIL_MIN_T >= TAIL_ROWS, "a trimmed span is longer than the rows it keeps");
+    }
+    // widest row per scratch array, in 32-bit words: half x (E / 2), half attention output (NH * HD / 2), half q and
+    // gate (NH * HD / 2), f32 rel (NH * NREL) and sink (NH), f32 block and layer outputs (E)
+    const {
+        assert!(E / 2 <= E && NH * HD / 2 <= E && NH * NREL <= E && NH <= E);
+    }
+}

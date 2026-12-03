@@ -4486,7 +4486,8 @@ fn lanes(o: &Opts) {
 /// 17 i; it prefills in prime-sized chunks with one-token chunks among them, then decodes; lanes start staggered, so a step
 /// mixes prefill spans of several sizes with decode spans. INK_LANES lists the lane counts to try (including 64, matching
 /// serve's M5 Max default; counts up to engine::MAX_SPANS = 128 run in one encode_spans call, and larger counts such as 129
-/// dispatch in waves of at most MAX_SPANS spans).
+/// dispatch in waves of at most MAX_SPANS spans). The lanes alone run without the last-layer tail trim, so every batch
+/// (one span trimmed in place, several through compact rows) must also match the untrimmed layer bit for bit.
 /// INK_SPANS_SABOTAGE=1 is the negative control: one span is bound to the next lane's state, and the gate must then
 /// fail; tests/ci.sh runs it and requires that failure, so the gate is known to catch a wrong-lane binding.
 fn spans(o: &Opts) {
@@ -4536,7 +4537,9 @@ fn spans(o: &Opts) {
         .collect();
     let sabotage = std::env::var("INK_SPANS_SABOTAGE").is_ok();
     let nmax = *counts.iter().max().unwrap();
-    // each lane alone: one span per step
+    // each lane alone: one span per step, without the last-layer tail trim, so the batches below (which trim one span
+    // in place and several through compact rows) are checked against the untrimmed layer too
+    let tail = eng.tail.replace(false);
     let mut alone: Vec<(Vec<u64>, u64)> = Vec::new();
     for i in 0..nmax {
         let l = fresh(i);
@@ -4550,6 +4553,7 @@ fn spans(o: &Opts) {
         }
         alone.push((hs, eng.lane_hash(&l)));
     }
+    eng.tail.set(tail);
     let mut ok = true;
     for &n in &counts {
         let mut sabotaged = false;
