@@ -4045,6 +4045,161 @@ fn sparse_topk_pipelined_a_error_b_completed_never_jumps_committed_valid() {
     assert_eq!(tracker_ok.borrow().encoded_valid[0], 17);
 }
 
+/// Encoding Layer 2 sparse decode steps ahead of GPU completion (`Session::generate` / pipelined `encode_step`)
+/// must place each step's `SparseDecTask` in its own ring slot rather than overwriting slot 0 in `sparse_buf`,
+/// and growing `sparse_buf` while earlier steps are still uncommitted must keep their bound `MTLBuffer` alive.
+#[test]
+fn l2_sparse_pipelined_encode_step_preserves_distinct_task_descriptors() {
+    if objc2_metal::MTLCreateSystemDefaultDevice().is_none() {
+        return;
+    }
+    let mut eng = Engine::stub_for_paged_verify_test(5120);
+    eng.gpu = crate::metal::Gpu::new_with_lang(
+        "kernel void k_embed() {}\nkernel void k_build_full_sketch_l2() {}",
+        &["k_embed", "k_build_full_sketch_l2"],
+        false,
+    );
+    eng.stop.set(0);
+    eng.set_sparse_anchors(1);
+    eng.set_sparse_topk(Some(2));
+    let lane = Lane::new(&eng);
+    eng.on(&lane).reserve(2048, false);
+    assert!(!eng.sparse_plan_at(1280).passthrough);
+
+    let cb_a = eng.gpu.cmd();
+    eng.on(&lane).encode_step(&cb_a, 1280, false, false);
+    let cb_b = eng.gpu.cmd();
+    eng.on(&lane).encode_step(&cb_b, 1281, false, false);
+
+    let sbuf_ab = eng.sparse_buf.borrow().as_ref().expect("sparse_buf allocated").clone();
+    let (_, _, sel_u32_base) = eng.last_sparse_meta.get();
+    assert!(
+        sel_u32_base * 4 >= 2 * std::mem::size_of::<SparseDecTask>(),
+        "sel_u32_base ({sel_u32_base}) must leave room for multiple pipelined SparseDecTask slots"
+    );
+    let task0 = unsafe { *(sbuf_ab.contents().as_ptr() as *const SparseDecTask) };
+    assert_eq!(
+        task0.pos, 1280,
+        "encoding step 1281 while step 1280 is uncommitted/in-flight overwrote step 1280's SparseDecTask in slot 0"
+    );
+    let stride_u32 = std::mem::size_of::<SparseDecTask>().div_ceil(4).next_power_of_two();
+    let task1 = unsafe { *((sbuf_ab.contents().as_ptr() as *const u32).add(stride_u32) as *const SparseDecTask) };
+    assert_eq!(task1.pos, 1281, "step 1281's SparseDecTask must occupy slot 1");
+    let initial_len = sbuf_ab.length();
+    drop(sbuf_ab);
+
+    eng.set_sparse_topk(Some(12));
+    assert!(!eng.sparse_plan_at(1900).passthrough);
+    let cb_c = eng.gpu.cmd();
+    eng.on(&lane).encode_step(&cb_c, 1900, false, false);
+    let sbuf_c = eng.sparse_buf.borrow().as_ref().expect("grown sparse_buf").clone();
+    assert!(sbuf_c.length() > initial_len, "higher sparse_topk must grow sparse_buf");
+    let task2 = unsafe { *((sbuf_c.contents().as_ptr() as *const u32).add(2 * stride_u32) as *const SparseDecTask) };
+    assert_eq!(task2.pos, 1900, "step 1900's SparseDecTask must occupy slot 2 in grown sparse_buf");
+    drop(sbuf_c);
+
+    for cb in [&cb_a, &cb_b, &cb_c] {
+        cb.commit();
+    }
+    for cb in [&cb_a, &cb_b, &cb_c] {
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), objc2_metal::MTLCommandBufferStatus::Completed);
+    }
+}
+
+/// `Session::generate` keeps two greedy steps in flight on a contiguous lane: step `p + 1` is encoded while step `p`
+/// may not have run yet. What a step computes must not depend on that. Encoding both steps before committing either
+/// makes the order certain, so the test does not depend on timing.
+#[test]
+#[ignore = "loads full Inkling-2-Mini GGUF on M5 GPU; run in nightly M5 qualification"]
+fn sparse_topk_layer2_step_encoded_ahead_matches_step_by_step_on_m5() {
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    std::env::set_var("INK_NO_WARM", "1");
+    // Exact mode: the default mode's tensor-core prefill attention does not repeat its bits from run to run.
+    let _mode = crate::engine::ExactScope::set(true);
+    let ctx = 5120usize;
+    let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
+        .expect("prepare Inkling-2-Mini")
+        .into_engine(false, 1024)
+        .expect("load Inkling-2-Mini");
+    eng.ensure_batch(1024);
+    eng.ensure_dbatch(2);
+    eng.set_sparse_anchors(4);
+    eng.set_sparse_topk(Some(4));
+    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+    let mut prompt = tk.encode("System specification header: verify deterministic attention arithmetic. ", true);
+    let filler = tk.encode("Cache block alignment preserves exact floating point reduction order. ", false);
+    while prompt.len() < 1700 {
+        prompt.extend_from_slice(&filler);
+    }
+    prompt.truncate(1700);
+    let pf_end = prompt.len() - 1;
+    // (4 anchors + 4 top-k + 16 recent) * 64 = 1,536 keys pass through; every step below is past that.
+    assert!(!eng.sparse_plan_at(pf_end).passthrough, "the sparse plan must be active at {pf_end}");
+
+    const STEPS: usize = 4;
+    let completed = |cb: &CmdBuf| {
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), objc2_metal::MTLCommandBufferStatus::Completed);
+    };
+    // The greedy tokens of STEPS steps after the prompt, and the bits of the last step's logits.
+    let decode_on = |lane: &Lane, ahead: bool| -> (Vec<u32>, Vec<u32>) {
+        let run = eng.on(lane);
+        run.reset();
+        eng.clear_kv_tail(lane, 0);
+        run.set_tokens(0, &prompt);
+        let mut p0 = 0usize;
+        while p0 < pf_end {
+            let n = (pf_end - p0).min(1024);
+            let cb = eng.gpu.cmd();
+            run.encode_prefill(&cb, p0, n, false, false);
+            cb.commit();
+            completed(&cb);
+            p0 += n;
+        }
+        for pos in (pf_end..pf_end + STEPS).step_by(2) {
+            let a = eng.gpu.cmd();
+            run.encode_step(&a, pos, true, true);
+            if !ahead {
+                a.commit();
+                completed(&a);
+            }
+            let b = eng.gpu.cmd();
+            run.encode_step(&b, pos + 1, true, true);
+            if ahead {
+                a.commit();
+            }
+            b.commit();
+            completed(&a);
+            completed(&b);
+        }
+        let toks = (pf_end + 1..=pf_end + STEPS).map(|p| run.token_at(p)).collect();
+        let bits = eng.logits().iter().map(|x| x.to_bits()).collect();
+        (toks, bits)
+    };
+    // Every run gets a lane of its own, so nothing but the encode order differs between them.
+    let decode = |ahead: bool| {
+        let lane = Lane::new(&eng);
+        eng.on(&lane).reserve(2048, false);
+        (decode_on(&lane, ahead), lane)
+    };
+    let differing = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+    let (want, _) = decode(false);
+    let (again, _) = decode(false);
+    let (got, _) = decode(true);
+    eprintln!(
+        "[sparse_l2_ahead] step-by-step {:?}, again {:?} ({} logits differ), ahead {:?} ({} logits differ)",
+        want.0,
+        again.0,
+        differing(&again.1, &want.1),
+        got.0,
+        differing(&got.1, &want.1)
+    );
+    assert!(again == want, "step-by-step decode must repeat itself bit for bit");
+    assert_eq!(got.0, want.0, "a step encoded ahead changed the greedy tokens");
+    assert!(got.1 == want.1, "a step encoded ahead changed the logits of the last step");
+}
+
 #[test]
 #[ignore = "loads full Inkling-2-Mini GGUF on M5 GPU; run in nightly M5 qualification"]
 fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {

@@ -264,6 +264,9 @@ impl PreparedModel {
             sparse_buf: RefCell::new(None),
             last_sparse_meta: Cell::new((0, 0, 0)),
             last_sparse_task_blks: RefCell::new(Vec::new()),
+            l2_sparse_task_seq: Cell::new(0),
+            l2_sparse_task_users: RefCell::new(Default::default()),
+            l2_sparse_task_off: Cell::new(0),
             pending_sketch_batches: RefCell::new(std::collections::VecDeque::new()),
             l2_catchup_dispatches: Cell::new(0),
             #[cfg(test)]
