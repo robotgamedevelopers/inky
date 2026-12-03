@@ -319,6 +319,18 @@ jobs:
           out=$(cargo test --locked --bins --release engine::tests::decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo 'decode_sg4_4k bit-identity: expected exactly 1 passed; 0 failed' >&2; exit 1; }
+      - name: GPU per-format prefill MoE kernels bit-identity
+        if: ${{ !cancelled() }}
+        run: |
+          out=$(cargo test --locked --bins --release engine::tests::prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo 'prefill_moe_sg per-format bit-identity: expected exactly 1 passed; 0 failed' >&2; exit 1; }
+      - name: GPU prefill NV4 unpack against the byte table
+        if: ${{ !cancelled() }}
+        run: |
+          out=$(cargo test --locked --bins --release engine::tests::prefill_nv4_unpack_matches_the_byte_table -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo 'prefill_nv4_unpack byte table: expected exactly 1 passed; 0 failed' >&2; exit 1; }
       - name: GPU tensor-core fixed-split 0-ULP cross-kernel regression
         if: ${{ !cancelled() }}
         run: |
