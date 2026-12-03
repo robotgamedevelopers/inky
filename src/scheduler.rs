@@ -2682,6 +2682,13 @@ impl ServeStepPlanner {
         true
     }
 
+    fn owed_rank(&self, lane: usize) -> u64 {
+        match self.owed[lane] {
+            0 => u64::MAX,
+            seq => seq,
+        }
+    }
+
     fn clear_owed(&mut self, lane: usize) {
         self.owed[lane] = 0;
         self.unserved_now[lane] = false;
@@ -2809,14 +2816,14 @@ impl ServeStepPlanner {
 
         let (mut plan, chosen): (ServeStepPlan, Vec<usize>) = if choose_decode {
             let mut dec = need_dec.clone();
-            dec.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), i));
+            dec.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), self.owed_rank(i), i));
             let cap = budget.max(1);
             dec.truncate(cap);
             (ServeStepPlan::Decode(dec.clone()), dec)
         } else {
             let mut pf = need_pf.clone();
-            // Longest-waiting (and ceiling >= W) prefill lanes first.
-            pf.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), i));
+            // Longest-waiting (and ceiling >= W) prefill lanes first; equal-age ties go to owed lanes.
+            pf.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), self.owed_rank(i), i));
             // Largest span that ends on a block boundary, or the prompt's final tail.
             // A start inside a block stops at the next boundary and does not run past it.
             fn aligned_span(n_past: usize, pf_end: usize, max_tokens: usize, align: usize) -> Option<usize> {
@@ -2907,17 +2914,23 @@ impl ServeStepPlanner {
         }
         // The lanes, their spans and every counter are decided. Only the order they are listed in
         // changes: serve allocates blocks in it, and a lane it left unserved before goes first.
+        let (same, other) = if choose_decode { (&need_dec, &need_pf) } else { (&need_pf, &need_dec) };
+        let age_tie_won = chosen.iter().any(|&i| {
+            self.owed[i] != 0
+                && same.iter().any(|&j| {
+                    self.wait_ticks[j] == self.wait_ticks[i] && j < i && self.owed_rank(i) < self.owed_rank(j)
+                })
+        });
         let reordered = match &mut plan {
             ServeStepPlan::Decode(lanes) => Self::owed_first(&self.owed, lanes, |&i| i),
             ServeStepPlan::Prefill(spans) => Self::owed_first(&self.owed, spans, |&(i, _, _)| i),
         };
-        if reordered {
+        if age_tie_won || reordered {
             self.defer_stats.owed_first_plans += 1;
         }
         self.step_class = Some(if choose_decode { StepClass::Decode } else { StepClass::Prefill });
         // Same-class lanes left out ran out of room: the prefill cap when it shortened this step.
         let room = if !choose_decode && budget < step_token_budget { PlanSkip::PrefillCap } else { PlanSkip::Budget };
-        let (same, other) = if choose_decode { (&need_dec, &need_pf) } else { (&need_pf, &need_dec) };
         for &i in same {
             if !chosen_set.contains(&i) {
                 self.skips.push((i, room));
