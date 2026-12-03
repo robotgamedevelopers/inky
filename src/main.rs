@@ -3205,8 +3205,10 @@ fn reftok(o: &Opts) -> Result<(), String> {
 /// is a prefill row), then the continuation goes through the pooled decode step one forced token at a time (each
 /// row is a decode row). Rows are the sampler's view (softcapped), little-endian f32, `n_vocab` wide, written to
 /// `INK_REFDUMP_OUT.logits` (default `PREFIX.inky.logits`). `INK_REFDUMP_CHUNK=C` also cuts every prefill slice
-/// at C tokens (a different batching of the same prompt, for the noise floor). The cache mode is the CLI's
-/// (`--kv4` serving default, `--kv8`, `--exact`).
+/// at C tokens (a different batching of the same prompt, for the noise floor). `INK_REFDUMP_NLL=FILE` also writes
+/// `pos nll` for every computed row whose next token is known (every decode row, each prefill slice's last row): the
+/// NLL of that token. With `n_prompt 1` every row is a decode row, a dense per-position NLL of the text. The cache
+/// mode is the CLI's (`--kv4` serving default, `--kv8`, `--exact`).
 fn refdump(o: &Opts) -> Result<(), String> {
     if o.reference.is_empty() {
         return Err("expected --ref PREFIX".into());
@@ -3239,6 +3241,16 @@ fn refdump(o: &Opts) -> Result<(), String> {
     let lane = Lane::new_blocked(&eng, eng.max_ctx);
     let mut sess = Session::with_lane(&eng, &tk, lane);
     let mut rows: Vec<u8> = Vec::with_capacity(pos.len() * nv * 4);
+    let nll_path = std::env::var("INK_REFDUMP_NLL").ok();
+    let mut nll_out = String::new();
+    let mut nll = |row: &[f32], cap: f32, p: usize| {
+        if nll_path.is_some() && p + 1 < toks.len() {
+            let lg: Vec<f64> = row[..nv].iter().map(|&x| softcap(x, cap) as f64).collect();
+            let m = lg.iter().cloned().fold(f64::MIN, f64::max);
+            let lse = m + lg.iter().map(|x| (x - m).exp()).sum::<f64>().ln();
+            nll_out.push_str(&format!("{p} {:.6}\n", lse - lg[toks[p + 1] as usize]));
+        }
+    };
     let mut push = |row: &[f32], cap: f32, p: usize| -> Result<(), String> {
         if let Some(t) = row[..nv].iter().position(|x| !x.is_finite()) {
             return Err(format!("non-finite engine logit at position {p}, token {t}"));
@@ -3260,19 +3272,27 @@ fn refdump(o: &Opts) -> Result<(), String> {
             }
             t_pf += t.elapsed().as_secs_f64();
             let cap = eng.effective_sampler_softcap(0);
+            nll(&sess.run().logits(), cap, p);
             push(&sess.run().logits(), cap, p)?;
         } else {
             while next <= p {
                 sess.decode_forced(toks[next])?;
+                if next < p {
+                    nll(&eng.span_logits(0), eng.effective_sampler_softcap(0), next);
+                }
                 next += 1;
             }
             t_dec += t.elapsed().as_secs_f64();
             let cap = eng.effective_sampler_softcap(0);
+            nll(&eng.span_logits(0), cap, p);
             push(&eng.span_logits(0), cap, p)?;
         }
     }
     let path = format!("{out}.logits");
     std::fs::write(&path, &rows).map_err(|e| format!("{path}: {e}"))?;
+    if let Some(np) = &nll_path {
+        std::fs::write(np, &nll_out).map_err(|e| format!("{np}: {e}"))?;
+    }
     let mode = if o.exact { "exact" } else if o.kv8 { "kv8" } else if o.kv4 { "kv4" } else { "fp16" };
     eprintln!(
         "refdump: {} rows of {nv} to {path}; mode {mode}; {} tokens ({n_prompt} prompt); prefill {t_pf:.1} s, decode {t_dec:.1} s, total {:.1} s",

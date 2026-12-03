@@ -14,9 +14,11 @@
 // options: --gen N (64) --stride S (256) --batch B (2048) --ubatch U (512) --kv f16|q8_0 (f16) --fa on|off|auto (auto)
 //          --ctx C (prompt + gen + 64, at least 4096)
 //          --cpu 1  run on the CPU backend (no Metal): an independent arithmetic path, for the noise floor
+//          --nll FILE  also write "pos nll" for every prompt position: the NLL of the real next prompt token
 //          --force TOKENS  follow the continuation in TOKENS (an OUT.tokens) instead of greedy, so rows line up
 #include "llama.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -97,7 +99,7 @@ int main(int argc, char ** argv) {
     }
     std::string out = argv[4];
     int n_gen = 64, stride = 256, n_batch = 2048, n_ubatch = 512, n_ctx_arg = 0;
-    std::string kv = "f16", fa = "auto", force;
+    std::string kv = "f16", fa = "auto", force, nll_path;
     bool cpu = false;
     for (int i = 5; i + 1 < argc; i += 2) {
         std::string k = argv[i], v = argv[i + 1];
@@ -109,6 +111,7 @@ int main(int argc, char ** argv) {
         else if (k == "--fa") fa = v;
         else if (k == "--ctx") n_ctx_arg = std::atoi(v.c_str());
         else if (k == "--force") force = v;
+        else if (k == "--nll") nll_path = v;
         else if (k == "--cpu") cpu = v == "1";
         else {
             std::fprintf(stderr, "ref_dump: unknown option %s\n", k.c_str());
@@ -168,6 +171,8 @@ int main(int argc, char ** argv) {
     }
     llama_batch_ext * batch = llama_batch_ext_init(ctx);
     std::vector<float> last(static_cast<size_t>(nv));
+    std::FILE * fn = nll_path.empty() ? nullptr : std::fopen(nll_path.c_str(), "w");
+    const std::vector<llama_token> prompt = toks;
     auto run = [&](int p0, int cnt, const llama_token * t, bool all_rows) -> bool {
         llama_batch_ext_clear(batch);
         std::vector<std::pair<int, int>> outs;
@@ -175,7 +180,7 @@ int main(int argc, char ** argv) {
             int idx = llama_batch_ext_add_token(batch, 0, t[i]);
             llama_pos p = p0 + i;
             llama_batch_ext_set_pos(batch, idx, &p);
-            bool o = all_rows || want[static_cast<size_t>(p0 + i)];
+            bool o = all_rows || want[static_cast<size_t>(p0 + i)] || (fn && p0 + i + 1 < n);
             if (o) {
                 llama_batch_ext_set_output_logits(batch, idx, true);
                 outs.push_back({idx, p0 + i});
@@ -191,6 +196,14 @@ int main(int argc, char ** argv) {
                 std::fprintf(stderr, "ref_dump: no logits for position %d\n", p);
                 return false;
             }
+            if (fn && p + 1 < n) {
+                double m = row[0];
+                for (int v = 1; v < nv; v++) m = std::max(m, static_cast<double>(row[v]));
+                double se = 0;
+                for (int v = 0; v < nv; v++) se += std::exp(row[v] - m);
+                std::fprintf(fn, "%d %.6f\n", p, m + std::log(se) - row[prompt[static_cast<size_t>(p + 1)]]);
+            }
+            if (!all_rows && !want[static_cast<size_t>(p)]) continue;
             std::fwrite(row, sizeof(float), static_cast<size_t>(nv), fl);
             std::memcpy(last.data(), row, sizeof(float) * static_cast<size_t>(nv));
         }
@@ -214,6 +227,7 @@ int main(int argc, char ** argv) {
         if (!run(n + g, 1, &toks[static_cast<size_t>(n + g)], true)) return 1;
     }
     std::fclose(fl);
+    if (fn) std::fclose(fn);
     std::ofstream ft(out + ".tokens"), fp(out + ".pos"), fm(out + ".meta"), fg(out + ".gen.txt");
     for (llama_token t : toks) ft << t << "\n";
     for (int p : pos) fp << p << "\n";
