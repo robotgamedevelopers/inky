@@ -6858,6 +6858,7 @@ mod tests {
     use super::*;
 
     mod spill_model;
+    mod spill_writer;
     #[cfg(not(standalone_blocks))]
     mod file_reuse;
     mod turn_end_start;
