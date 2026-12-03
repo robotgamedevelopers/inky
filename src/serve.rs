@@ -6617,6 +6617,7 @@ impl Ctx {
                 sched_state: Some(Arc::clone(&inflight.sched_state)),
                 inflight: None,
                 headers_sent,
+                sse_started: false,
                 timed_out: false,
                 error_reason: Some("server shutdown".into()),
                 reply_counter,
@@ -6654,6 +6655,7 @@ struct TurnDelivery {
     sched_state: Option<Arc<JobOutputState>>,
     inflight: Option<Arc<InflightTurn>>,
     headers_sent: bool,
+    sse_started: bool,
     timed_out: bool,
     error_reason: Option<String>,
     reply_counter: ThinkBudget,
@@ -6864,7 +6866,10 @@ fn finalize_turn_record(
     let live_prog = shared_state
         .as_ref()
         .map(|st| st.progress.lock().unwrap_or_else(|e| e.into_inner()).clone());
-    let delivery = if turn.status_code == 499 || delivery_failed {
+    let delivery = if turn.status_code == 499
+        || (turn.sse_started && turn.status_code >= 400)
+        || delivery_failed
+    {
         crate::record::DeliveryStatus::Failed
     } else {
         crate::record::DeliveryStatus::Written
@@ -6999,6 +7004,7 @@ fn record_delivery(
         sched_state: Some(sched_state),
         inflight: inflight.turn_arc(),
         headers_sent: false,
+        sse_started: false,
         timed_out: false,
         error_reason: None,
         reply_counter: ThinkBudget::new(0),
@@ -7402,6 +7408,7 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
         s.write_all(hdr.as_bytes())?;
         s.flush()?;
         turn.note_headers_sent();
+        turn.sse_started = true;
         let mut first = chunk(json!({"role": "assistant", "content": ""}), Value::Null);
         first["inky_request_id"] = json!(seq);
         send_sse(s, &first, false)?;
@@ -7604,6 +7611,13 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                 turn.error_reason = Some(message.clone());
                 let error = json!({"inky_request_id": seq, "error": {"type": kind, "message": message}});
                 if stream {
+                    let text = take_stream_text(&mut pend, true);
+                    if !text.is_empty() && (mode == 1 || mode == 2) {
+                        let key = if mode == 1 { "reasoning_content" } else { "content" };
+                        send_sse(s, &chunk(json!({key: text}), Value::Null), false)?;
+                    }
+                    // Mid-stream errors intentionally omit `data: [DONE]\n\n` (mirroring `/v1/messages`
+                    // omitting `message_stop`) so SSE clients do not treat a truncated reply as complete.
                     let frame = format!("data: {error}\n\n");
                     s.write_all(frame.as_bytes())?;
                     return s.flush();
@@ -7884,6 +7898,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
         s.write_all(hdr.as_bytes())?;
         s.flush()?;
         turn.note_headers_sent();
+        turn.sse_started = true;
         let start_ev = sse_text(
             "message_start",
             &json!({"type": "message_start", "inky_request_id": seq, "message": {"id": id, "type": "message", "role": "assistant",
@@ -7910,14 +7925,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     continue;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    turn.status(500, "api_error");
-                    turn.error_reason = Some("the request was dropped".into());
-                    let err_ev = sse_text(
-                        "error",
-                        &json!({"inky_request_id": seq, "type": "error", "error": {"type": "api_error", "message": "the request was dropped"}}),
-                    );
-                    s.write_all(err_ev.as_bytes())?;
-                    return s.flush();
+                    Ev::Failed("the request was dropped".into())
                 }
             };
             match ev {
@@ -7991,6 +7999,9 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                 Ev::Failed(message) => {
                     turn.status(500, "api_error");
                     turn.error_reason = Some(message.clone());
+                    for text in bs.close_all() {
+                        s.write_all(text.as_bytes())?;
+                    }
                     let err_ev = sse_text(
                         "error",
                         &json!({"inky_request_id": seq, "type": "error", "error": {"type": "api_error", "message": message}}),
