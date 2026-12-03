@@ -3373,6 +3373,9 @@ fn check(o: &Opts) -> Result<(), String> {
     let mut worst = 0f32;
     let kv_disk = engine::KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
     let mut bits_hash = 0xcbf29ce484222325u64; // over the raw bits of every logit of every checked step
+    // INK_CHECK_NLL=FILE: `pos nll` of the real next token at every computed position (dense, with the decode path)
+    let check_nll_path = std::env::var("INK_CHECK_NLL").ok();
+    let mut check_nll = check_nll_path.as_ref().map(|_| String::new());
     for pos in 0..toks.len() {
         if pf > 0 && pos + 1 < pf {
             continue;
@@ -3416,6 +3419,15 @@ fn check(o: &Opts) -> Result<(), String> {
         for &x in &*raw {
             bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3);
         }
+        if let Some(acc) = check_nll.as_mut() {
+            if pos + 1 < toks.len() {
+                let cap = eng.effective_sampler_softcap(0);
+                let lg: Vec<f64> = raw.iter().map(|&x| softcap(x, cap) as f64).collect();
+                let m = lg.iter().cloned().fold(f64::MIN, f64::max);
+                let lse = m + lg.iter().map(|x| (x - m).exp()).sum::<f64>().ln();
+                acc.push_str(&format!("{pos} {:.6}\n", lse - lg[toks[pos + 1] as usize]));
+            }
+        }
         if dump.is_some() && pos >= first_dumped {
             dumped.extend(raw.iter().flat_map(|&x| softcap(x, eng.effective_sampler_softcap(0)).to_le_bytes()));
         }
@@ -3453,6 +3465,9 @@ fn check(o: &Opts) -> Result<(), String> {
             eprintln!("logit bits hash {bits_hash:016x}");
             return Ok(());
         }
+    }
+    if let (Some(path), Some(acc)) = (&check_nll_path, &check_nll) {
+        std::fs::write(path, acc).map_err(|e| format!("{path}: {e}"))?;
     }
     println!("argmax agreement {agree}/{compared} worst KL {worst:.9}");
     eprintln!("logit bits hash {bits_hash:016x}");

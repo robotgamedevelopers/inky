@@ -11725,20 +11725,58 @@ impl<'a> Run<'a> {
                             }
                             continue;
                         }
-                        // 800: the --kv8 row format exactly (`kv_code`/`kv_quant` in kernels.metal), stored then read back
-                        if bits == 800 {
+                        // 800: the --kv8 row format exactly (`kv_code`/`kv_quant` in kernels.metal), stored then read back.
+                        // 801: int8 with the scale stored beside the row (mx / 127 as fp16, no parity-coded bytes).
+                        // 802 / 803: 801 / 800 after the orthonormal Walsh-Hadamard rotation, rotated back on read.
+                        if (800..=803).contains(&bits) {
+                            let fwht = |x: &mut [f32]| {
+                                let mut h = 1;
+                                while h < x.len() {
+                                    for i in (0..x.len()).step_by(2 * h) {
+                                        for j in i..i + h {
+                                            let (a, b) = (x[j], x[j + h]);
+                                            x[j] = a + b;
+                                            x[j + h] = a - b;
+                                        }
+                                    }
+                                    h *= 2;
+                                }
+                                let n = (x.len() as f32).sqrt();
+                                x.iter_mut().for_each(|y| *y /= n);
+                            };
+                            let rot = bits >= 802;
+                            let mut v = v.clone();
+                            if rot {
+                                fwht(&mut v);
+                            }
                             let mx = v.iter().fold(0f32, |a, x| a.max(x.abs()));
-                            let c = kv8_emul_code(mx);
-                            let sc = kv8_emul_scale(c);
-                            for (i, (r, &x)) in row.iter_mut().zip(&v).enumerate() {
-                                let y = x / sc;
-                                let q = if i < 8 {
-                                    let b = ((c >> (7 - i)) & 1) as f32;
-                                    2.0 * ((y - b) * 0.5).round_ties_even() + b
-                                } else {
-                                    y.round_ties_even()
-                                };
-                                *r = f2h(q.clamp(-127.0, 127.0) * sc);
+                            let mut out = vec![0f32; v.len()];
+                            if bits == 801 || bits == 802 {
+                                let sc = h2f(f2h(mx / 127.0));
+                                if sc > 0.0 {
+                                    for (o, &x) in out.iter_mut().zip(&v) {
+                                        *o = (x / sc).round_ties_even().clamp(-127.0, 127.0) * sc;
+                                    }
+                                }
+                            } else {
+                                let c = kv8_emul_code(mx);
+                                let sc = kv8_emul_scale(c);
+                                for (i, (o, &x)) in out.iter_mut().zip(&v).enumerate() {
+                                    let y = x / sc;
+                                    let q = if i < 8 {
+                                        let b = ((c >> (7 - i)) & 1) as f32;
+                                        2.0 * ((y - b) * 0.5).round_ties_even() + b
+                                    } else {
+                                        y.round_ties_even()
+                                    };
+                                    *o = q.clamp(-127.0, 127.0) * sc;
+                                }
+                            }
+                            if rot {
+                                fwht(&mut out);
+                            }
+                            for (r, x) in row.iter_mut().zip(&out) {
+                                *r = f2h(*x);
                             }
                             continue;
                         }

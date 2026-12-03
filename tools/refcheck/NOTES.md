@@ -45,3 +45,26 @@
 - Fix candidates, to measure by collapses per 1000 positions and mean NLL vs --exact: WHT-rotate K/V before int8 (as KV4
   does; KV4 holds row 1023); per-32-dim-group scales; a scale stored outside the bytes (frees the parity-coded first 8
   dims). V error (2.3%) is 2.6x K's, so V first.
+
+## 14:35 ET: 8K dense NLL and the llama.cpp CPU backend (exp/d8k)
+8,464 real-text positions of long8k; inky rows from the pooled decode step at every position.
+```
+band           llama-metal   llama-cpu       exact         kv8         kv4
+[0,1024)            2.5319      2.5389      2.5506      2.5355      2.5477
+[1024,2048)         3.4238      3.4610      3.4356      3.3926      3.4581
+[2048,4096)         2.0413      1.9938      1.9911      1.9628      2.0838
+[4096,8192)         1.6311      1.6080      1.6160      1.5598      1.5823
+[8192,8464)         0.5970      0.4853      0.5304      0.4834      0.5512
+all                 2.0230      2.0021      2.0051      1.9625      2.0143
+collapses per 1000 (row from, column to)
+llama-metal              -        7.80        6.85        8.03       12.29
+llama-cpu            11.70           -       10.63       10.28       13.11
+exact                10.99       10.04           -        9.81       13.59
+kv8                  15.12       12.29       13.82           -       15.71
+kv4                  16.66       12.41       13.94       12.29           -
+```
+- Two correct implementations (llama.cpp CPU vs inky --exact) collapse ~10 per 1000 each way at 8K. exact->kv8 (9.8)
+  sits inside that envelope; kv8's mean NLL is the lowest of all. At 8K, KV8 is not measurably worse than fp16.
+- llama.cpp Metal is the outlier on the long-range rows. Its CPU backend agrees with inky: row 4223 NLL Metal 5.62 /
+  CPU 0.27 / inky exact 0.0002; row 7295 Metal 3.18 / CPU 0.0069; row 7167 Metal 3.13 / CPU 0.39. llama.cpp Metal vs
+  CPU strided KL max 11 @7295.
