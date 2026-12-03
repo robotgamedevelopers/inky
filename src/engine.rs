@@ -424,6 +424,7 @@ pub const KERNELS_NON_MPP: &[&str] = &[
     "k_build_full_sketch_l2", "k_kvprep_l2_dec",
     "k_score_full_sketch_dec", "k_score_full_sketch_dec_1k", "k_score_full_sketch_dec_wide", "k_attn_sparse_dec",
     "k_sparse_pf_prep", "k_sparse_pf_mask",
+    "k_attn_combine_sparse_rows",
 ];
 
 pub const KERNELS: &[&str] = &[
@@ -544,6 +545,7 @@ pub const KERNELS: &[&str] = &[
     "k_attn_sparse_dec",
     "k_sparse_pf_prep",
     "k_sparse_pf_mask",
+    "k_attn_combine_sparse_rows",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -659,6 +661,19 @@ struct AttnSparseDecArgs {
     sel_u32_base: u32,
     pass_sel_stride: u32,
     pad0: u32,
+}
+/// `k_attn_combine_sparse_rows`: the split combine of verify rows that ran `k_attn_sparse_dec` (one task per row).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CombineSparseRowsArgs {
+    tasks_u32_off: u32,
+    n_tasks: u32,
+    pos0: u32,
+    gate_off: u32,
+    out_off: u32,
+    hout: u32,
+    pad0: u32,
+    pad1: u32,
 }
 const _: () = assert!(std::mem::size_of::<KvPrepL2DecArgs>() == 96);
 const _: () = assert!(std::mem::size_of::<SparseDecTask>() == 80);
@@ -2284,6 +2299,11 @@ pub struct Engine {
     l2_catchup_dispatches: Cell<usize>,
     /// Sparse prefill (`INK_SPARSE_PREFILL`, off by default): settings, scratch and counters.
     sparse_prefill: sparse_prefill::SparsePrefillState,
+    /// Sparse top-k rows of the verify step being encoded ([`plan_verify_sparse_rows`]); set only while its layers run.
+    verify_sparse: RefCell<Option<VerifySparseStep>>,
+    /// Task / selected-block buffers of encoded verify steps with the command buffer that reads each, reused once
+    /// that command buffer is terminal (command buffers do not retain their buffers).
+    verify_sparse_bufs: RefCell<Vec<(CmdBuf, Buf)>>,
     #[cfg(test)]
     pub(crate) test_logit_target: Cell<Option<TestLogitTarget>>,
     #[cfg(test)]
@@ -2313,6 +2333,9 @@ impl Drop for Engine {
             wait_committed_cmdbuf_terminal(&b.cb);
         }
         for (cb, _) in self.l2_sparse_task_users.get_mut().iter().flatten() {
+            wait_committed_cmdbuf_terminal(cb);
+        }
+        for (cb, _) in self.verify_sparse_bufs.get_mut().iter() {
             wait_committed_cmdbuf_terminal(cb);
         }
         #[cfg(test)]
@@ -7235,6 +7258,8 @@ impl Engine {
             pending_sketch_batches: RefCell::new(std::collections::VecDeque::new()),
             l2_catchup_dispatches: Cell::new(0),
             sparse_prefill: Default::default(),
+            verify_sparse: RefCell::new(None),
+            verify_sparse_bufs: RefCell::new(Vec::new()),
             test_logit_target: Cell::new(None),
             test_pin_full_after_prefill: Cell::new(false),
             test_pinned_full_slot: Cell::new(None),
@@ -7963,6 +7988,225 @@ impl Engine {
         self.encode_spans_x(cb, spans, true, None, false, true, None, Some(&vec![0.0; spans.len()]), Some(dry_coda), 0);
     }
     #[allow(clippy::too_many_arguments)]
+    /// A verify step with `--sparse-topk`: plan its sparse rows ([`plan_verify_sparse_rows`]), upload their decode
+    /// tasks, and bring every far block's sketch up to date first, as a decode step does before it scores. Far blocks
+    /// lie wholly before each span's `p0`, so their rows are final; the blocks the span writes are rebuilt by every
+    /// layer pass (`k_build_full_sketch_blk` / `_l2`) and sit in the pinned recent window, which the scorer never ranks.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_verify_sparse(
+        &self,
+        cb: &CmdBuf,
+        e: &Enc,
+        spans: &[Span],
+        row0: &[usize],
+        blocked: bool,
+        paged_updates: &mut Vec<PagedSketchUpd>,
+        l2_updates: &mut Vec<L2SketchUpd>,
+    ) {
+        let b = self.ba.get();
+        let span_rows: Vec<(usize, usize)> = spans.iter().map(|sp| (sp.p0, sp.t)).collect();
+        let (rows, layout, pass_sel_stride) =
+            plan_verify_sparse_rows(&span_rows, |pos| self.sparse_plan_at(pos), b.part_slots as usize);
+        if rows.is_empty() {
+            return;
+        }
+        // Far-block catch-up (the dirty-slot rebuild of a Layer 3 decode step, `catch_up_l2_sketch` on Layer 2).
+        let mut dirty_slots: Vec<[u32; 2]> = Vec::new();
+        for (si, sp) in spans.iter().enumerate() {
+            if layout[si].chunks.is_empty() {
+                continue;
+            }
+            if !blocked {
+                self.catch_up_l2_sketch(e, sp.lane, sp.p0, l2_updates);
+                continue;
+            }
+            let pools = self.block_pool.borrow();
+            let tbl = sp.lane.block_table.borrow();
+            for blk in 0..sp.p0 / crate::blocks::BLOCK {
+                let bi = crate::blocks::BlockIndex::new(blk as u32);
+                let Some(entry) = tbl.get(crate::blocks::BlockKind::Full, bi).ok().flatten() else { continue };
+                let slot = entry.slot();
+                let full = crate::blocks::BLOCK as u8;
+                let staged = paged_updates.iter().any(|u| u.0 == slot && u.4 >= full);
+                if staged || pools.full.slot_sketch_valid_len(slot).unwrap_or(0) >= full {
+                    continue;
+                }
+                dirty_slots.push([slot.pool_index().get(), u32::from(full)]);
+                let sk_epoch = pools.full.slot_sketch_epoch(slot).unwrap_or(0);
+                paged_updates.push((slot, entry.generation(), sk_epoch, 0, full));
+            }
+        }
+        let task_u32 = std::mem::size_of::<SparseDecTask>() / 4;
+        let tasks_u32_off = (dirty_slots.len() * 2).div_ceil(64) * 64;
+        let sel_u32_base = (tasks_u32_off + rows.len() * task_u32).div_ceil(64) * 64;
+        let need_bytes = (sel_u32_base + crate::blocks::FULL_PASSES * pass_sel_stride) * 4;
+        let buf = self.take_verify_sparse_buf(cb, need_bytes);
+        let qstride = if self.hgemm { NH * HD / 2 } else { NH * HD };
+        let tasks: Vec<SparseDecTask> = rows
+            .iter()
+            .map(|vr| {
+                let sp = &spans[vr.span];
+                let row = row0[vr.span] + vr.row;
+                let p = vr.plan;
+                SparseDecTask {
+                    span_idx: vr.span as u32,
+                    pos: (sp.p0 + vr.row) as u32,
+                    // Layer 3: the lane's own `Full` table is bound at buffer 8 (`bind_lane_bt`); Layer 2: unused.
+                    bt_full_base: 0,
+                    anchor_blks: p.anchor_blocks as u32,
+                    far_start_blk: p.far_start_blk as u32,
+                    n_far_blks: p.n_far_blocks as u32,
+                    recent_start_blk: p.recent_start_blk as u32,
+                    total_blks: p.total_blocks as u32,
+                    top_k: p.top_k as u32,
+                    total_sel_blks: p.total_sel_blocks as u32,
+                    blks_per_split: p.blks_per_split as u32,
+                    nsplit: p.nsplit as u32,
+                    sel_out_base: vr.sel_out_base as u32,
+                    qp_off: b.qp + (row * qstride) as u32,
+                    rp_off: b.rp + (row * (NH * NREL)) as u32,
+                    sink_off: b.sink + (row * NH) as u32,
+                    // The row's own key and value come from the cache, which `k_kvprep_b*` wrote this layer.
+                    kv_cur_off: 0,
+                    part_off: b.part + (vr.part_slot * NH * (HD + 2)) as u32,
+                    kv_cap: if blocked { 0 } else { sp.lane.full_cap.get() as u32 },
+                    flags: self.hgemm as u32,
+                }
+            })
+            .collect();
+        unsafe {
+            let base = buf.contents().as_ptr() as *mut u32;
+            if !dirty_slots.is_empty() {
+                std::ptr::copy_nonoverlapping(dirty_slots.as_ptr() as *const u32, base, dirty_slots.len() * 2);
+            }
+            std::ptr::copy_nonoverlapping(tasks.as_ptr(), base.add(tasks_u32_off) as *mut SparseDecTask, tasks.len());
+        }
+        if !dirty_slots.is_empty() {
+            let (slots_per_slab, sketch_buf) = {
+                let pools = self.block_pool.borrow();
+                let sk = pools.full.gpu_sketch_buffer().expect("Layer 3 Full pool missing GPU sketch buffer").clone();
+                (pools.full.slots_per_slab() as u32, sk)
+            };
+            self.bind_pool_slabs(e, false);
+            e.buf(&sketch_buf, 0, 13);
+            e.buf(&buf, 0, 14);
+            let ba = BuildSketchSlotsArgs { n_slots: dirty_slots.len() as u32, slots_per_slab, pad: [0; 2] };
+            self.go(
+                e,
+                C_KVPREP,
+                "k_build_full_sketch_slots",
+                &ba,
+                (dirty_slots.len(), NKV, crate::blocks::FULL_PASSES),
+                128,
+            );
+        }
+        self.bind_eng(e);
+        *self.verify_sparse.borrow_mut() =
+            Some(VerifySparseStep { buf, tasks_u32_off, sel_u32_base, pass_sel_stride, spans: layout });
+    }
+
+    /// A buffer of at least `need_bytes` for the verify step encoded into `cb`, reusing one whose reader is terminal.
+    fn take_verify_sparse_buf(&self, cb: &CmdBuf, need_bytes: usize) -> Buf {
+        use objc2_metal::MTLCommandBufferStatus;
+        let mut bufs = self.verify_sparse_bufs.borrow_mut();
+        let terminal =
+            |c: &CmdBuf| matches!(c.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error);
+        if let Some(i) = bufs.iter().position(|(c, b)| terminal(c) && b.length() >= need_bytes) {
+            bufs[i].0 = cb.clone();
+            return bufs[i].1.clone();
+        }
+        bufs.retain(|(c, _)| !terminal(c));
+        let buf = self.gpu.buffer(need_bytes.max(4096).next_power_of_two());
+        bufs.push((cb.clone(), buf.clone()));
+        buf
+    }
+
+    /// Full-attention rows `dense_rows..t` of verify span `si` on the sparse decode kernels: score the far blocks with
+    /// each row's query, attend over the selected, anchor and recent blocks, and combine, exactly as a decode step at
+    /// that row's position does. The span's K/V, queries and sketches for this pass are already written.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_verify_sparse_rows(
+        &self,
+        e: &Enc,
+        si: usize,
+        sp: &Span,
+        r0: usize,
+        pass_idx: u32,
+        rel_bias: u32,
+        slot: usize,
+        tc_dec: bool,
+        blocked: bool,
+    ) {
+        let vs = self.verify_sparse.borrow();
+        let Some(vs) = vs.as_ref() else { return };
+        let span = &vs.spans[si];
+        if span.chunks.is_empty() {
+            return;
+        }
+        let b = self.ba.get();
+        let hatt = self.hgemm;
+        let (qd, gd) = (if hatt { NH * HD / 2 } else { NH * HD }, if hatt { NH * HD / 2 } else { NH * HD });
+        let attn_out = if hatt { b.agh } else { b.attn_g };
+        let slots_per_slab = if blocked {
+            let pools = self.block_pool.borrow();
+            e.buf(pools.full.gpu_sketch_buffer().expect("Layer 3 Full pool missing GPU sketch buffer"), 0, 13);
+            pools.full.slots_per_slab() as u32
+        } else {
+            let sk = self.ensure_l2_sketch_buf(sp.lane, (sp.p0 + sp.t).div_ceil(crate::blocks::BLOCK));
+            e.buf(&sk, 0, 13);
+            e.buf(&sp.lane.kv_full.borrow(), 0, 3);
+            for idx in [8, 10, 11, 12] {
+                e.buf(&self.ctr, 0, idx);
+            }
+            1
+        };
+        e.buf(&vs.buf, 0, 14);
+        let task_u32 = std::mem::size_of::<SparseDecTask>() / 4;
+        for c in &span.chunks {
+            let tasks_u32_off = (vs.tasks_u32_off + c.task_lo * task_u32) as u32;
+            let sa = ScoreFullSketchArgs {
+                pass_idx,
+                slots_per_slab,
+                n_tasks: c.n_tasks as u32,
+                is_paged: blocked as u32,
+                tasks_u32_off,
+                sel_u32_base: vs.sel_u32_base as u32,
+                pass_sel_stride: vs.pass_sel_stride as u32,
+                pad0: 0,
+            };
+            self.go(e, C_KVPREP, self.sparse_scorer_kernel(c.max_total_blks), &sa, (NKV, c.n_tasks, 1), 256);
+            let aa = AttnSparseDecArgs {
+                pass_idx,
+                n_tasks: c.n_tasks as u32,
+                is_paged: blocked as u32,
+                relbias_w: rel_bias,
+                tasks_u32_off,
+                sel_u32_base: vs.sel_u32_base as u32,
+                pass_sel_stride: vs.pass_sel_stride as u32,
+                pad0: 0,
+            };
+            self.go(
+                e,
+                C_ATTN,
+                if tc_dec { "k_attn_tc_sparse_dec" } else { "k_attn_sparse_dec" },
+                &aa,
+                (c.max_nsplit, NKV, c.n_tasks),
+                if tc_dec { 96 } else { 128 },
+            );
+            let ca = CombineSparseRowsArgs {
+                tasks_u32_off,
+                n_tasks: c.n_tasks as u32,
+                pos0: sp.p0 as u32,
+                gate_off: b.gate + (r0 * gd) as u32,
+                out_off: attn_out + (r0 * qd) as u32,
+                hout: (hatt as u32) | ((hatt as u32) << 1),
+                pad0: if self.kv4 { slot as u32 } else { 0 },
+                pad1: 0,
+            };
+            self.go(e, C_COMB, "k_attn_combine_sparse_rows", &ca, (NH, c.n_tasks, 1), 128);
+        }
+    }
+
     fn encode_spans_x(
         &self,
         cb: &CmdBuf,
@@ -8156,6 +8400,9 @@ impl Engine {
         }
         self.bind_eng(&e);
         let b = self.ba.get();
+        if verify_k.is_some() && self.sparse_topk().is_some() {
+            self.prepare_verify_sparse(cb, &e, spans, &row0, blocked, &mut paged_sketch_updates, &mut l2_sketch_updates);
+        }
         let dec_meta = if dec && blocked {
             let n = spans.len();
             let align64 = |x: usize| x.div_ceil(64) * 64;
@@ -8761,6 +9008,7 @@ impl Engine {
             flush(&mut e, &mut seg_cb);
         }
         self.verify_record.set(false);
+        *self.verify_sparse.borrow_mut() = None;
         // Three logit destinations stay as they are. A single-span prefill reads ar.logits. A multi-span prefill
         // reads b.lg, one row per span. Decode writes gemm_h into b.lg with ldo = vocab_pad. Verify is a fourth
         // use of b.lg, for that span only: 1+k rows, one per position, argmax off.
@@ -8856,7 +9104,9 @@ impl Engine {
                 }
             }
         }
-        if !dec && verify_k.is_none() && self.sparse_topk().is_some() && one_pass_dry.is_none() {
+        // Verify spans record their blocks like prefill: on full acceptance every row is final; any rejected row is
+        // restored by `rollback_verify`, which marks its block's sketch dirty (bumping the epoch past this batch).
+        if !dec && self.sparse_topk().is_some() && one_pass_dry.is_none() {
             if blocked {
                 let pools = self.block_pool.borrow();
                 for sp in spans {
@@ -9548,6 +9798,12 @@ impl Engine {
             // this span's first query row: K/V prep covers all its rows, attention only [ts, t)
             let ts = mt.map_or(ts, |p| p.spans[si].ts);
             let tt = t as u32;
+            // A verify span's rows past the sparse activation attend on the sparse decode kernels (`dense_end..t`).
+            let dense_end = if l.swa {
+                t
+            } else {
+                self.verify_sparse.borrow().as_ref().map_or(t, |vs| vs.spans[si].dense_rows.max(ts))
+            };
             // a row-major region shifted to this span's first row
             let rs = |off: u32, dim: usize| off + (r0 * dim) as u32;
             sp.lane.with_cs_buf(|buf, off, _| e.buf(buf, off, 4));
@@ -9681,8 +9937,8 @@ impl Engine {
                     .is_on();
                     self.encode_sparse_prefill_select(e, pass_idx, &rows, available)
                 };
-                for start in (ts..t).step_by(batch_rows) {
-                    let bn = (t - start).min(batch_rows);
+                for start in (ts..dense_end).step_by(batch_rows) {
+                    let bn = (dense_end - start).min(batch_rows);
                     let off = |base: u32, stride: usize| base + ((r0 + start) * stride) as u32;
                     let args = PreparedAttnArgs {
                         pos0: (p0 + start) as u32,
@@ -9715,6 +9971,9 @@ impl Engine {
                         self.go(e, C_ATTN, "k_attn_fixed_b_blk", &args, (nsplit, NKV, bn.div_ceil(tg_rows)), 128);
                     }
                     self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
+                }
+                if dense_end < t {
+                    self.encode_verify_sparse_rows(e, si, sp, r0, pass_idx, l.rel_bias, slot, tc_dec, true);
                 }
                 continue;
             }
@@ -9866,8 +10125,8 @@ impl Engine {
             self.keep_state(e, si, &su, C_KVPREP, (NKV * HD / 256, 1, 1));
             self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
             // ---- cache-fixed-split attention (bit-identical across prefill and decode)
-            for start in (ts..t).step_by(batch_rows) {
-                let bn = (t - start).min(batch_rows);
+            for start in (ts..dense_end).step_by(batch_rows) {
+                let bn = (dense_end - start).min(batch_rows);
                 let off = |base: u32, stride: usize| base + ((r0 + start) * stride) as u32;
                 let args = PreparedAttnArgs {
                     pos0: (p0 + start) as u32,
@@ -9899,6 +10158,9 @@ impl Engine {
                     self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
                 }
                 self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
+            }
+            if dense_end < t {
+                self.encode_verify_sparse_rows(e, si, sp, r0, pass_idx, l.rel_bias, slot, tc_dec, false);
             }
         }
         // ---- output projection + post-conv (+ residual)
@@ -12969,6 +13231,89 @@ pub fn sparse_full_decode_plan_with_min_ctx(
         blks_per_split,
         nsplit,
     }
+}
+
+/// Verify rows of one span that run sparse decode attention, in one dispatch of the scorer, `k_attn_sparse_dec`
+/// and `k_attn_combine_sparse_rows`: tasks `task_lo..task_lo + n_tasks` of the step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VerifySparseChunk {
+    pub task_lo: usize,
+    pub n_tasks: usize,
+    pub max_nsplit: usize,
+    pub max_total_blks: usize,
+}
+
+/// One verify span's full-attention rows: `0..dense_rows` take the prefill attention (passthrough, dense in decode
+/// too), `dense_rows..t` take the sparse decode attention a decode step at that position would.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VerifySparseSpan {
+    pub dense_rows: usize,
+    pub chunks: Vec<VerifySparseChunk>,
+}
+
+/// One sparse verify row: span `span`, row `row` of it, its decode plan, the first split-partials slot of its
+/// chunk's region (`NH * (HD + 2)` floats a slot), and its selected-block list offset within a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VerifySparseRow {
+    pub span: usize,
+    pub row: usize,
+    pub plan: SparseDecodePlan,
+    pub part_slot: usize,
+    pub sel_out_base: usize,
+}
+
+/// Plan the sparse top-k rows of a verify step (DSpark / prompt lookup with `--sparse-topk`).
+///
+/// A decode step at position `p` attends with `plan_at(p)`; a verify row at `p` must attend the same way to be a
+/// lossless speculation of it, so each row whose plan is active becomes one sparse decode task. Activation is
+/// monotone in the position, so a span's sparse rows are a suffix. Each chunk's split partials fit the batch arena's
+/// `part_slots` (one span's chunks run one after another, reusing the region). Returns the rows in task order, the
+/// per-span layout, and the per-pass selected-block stride.
+pub(crate) fn plan_verify_sparse_rows(
+    spans: &[(usize, usize)],
+    plan_at: impl Fn(usize) -> SparseDecodePlan,
+    part_slots: usize,
+) -> (Vec<VerifySparseRow>, Vec<VerifySparseSpan>, usize) {
+    let mut rows = Vec::new();
+    let mut out = Vec::with_capacity(spans.len());
+    let mut sel_stride = 0usize;
+    for (si, &(p0, t)) in spans.iter().enumerate() {
+        let plans: Vec<SparseDecodePlan> = (0..t).map(|r| plan_at(p0 + r)).collect();
+        let dense_rows = plans.iter().take_while(|p| p.passthrough).count();
+        assert!(
+            plans[dense_rows..].iter().all(|p| !p.passthrough),
+            "sparse activation is monotone in the position: span at {p0} turns dense again"
+        );
+        let mut chunks: Vec<VerifySparseChunk> = Vec::new();
+        let mut used = 0usize;
+        for (r, plan) in plans.iter().enumerate().skip(dense_rows) {
+            assert!(plan.nsplit <= part_slots, "one sparse row needs {} split slots of {part_slots}", plan.nsplit);
+            let task = rows.len();
+            let open = chunks.last().is_some_and(|c| c.task_lo + c.n_tasks == task) && used + plan.nsplit <= part_slots;
+            if !open {
+                chunks.push(VerifySparseChunk { task_lo: task, n_tasks: 0, max_nsplit: 0, max_total_blks: 0 });
+                used = 0;
+            }
+            let c = chunks.last_mut().unwrap();
+            c.n_tasks += 1;
+            c.max_nsplit = c.max_nsplit.max(plan.nsplit);
+            c.max_total_blks = c.max_total_blks.max(plan.total_blocks);
+            rows.push(VerifySparseRow { span: si, row: r, plan: *plan, part_slot: used, sel_out_base: sel_stride });
+            used += plan.nsplit;
+            sel_stride += NKV * plan.total_sel_blocks;
+        }
+        out.push(VerifySparseSpan { dense_rows, chunks });
+    }
+    (rows, out, sel_stride)
+}
+
+/// The sparse verify rows of the step being encoded: their tasks, dirty-slot list and selected blocks live in `buf`.
+pub(crate) struct VerifySparseStep {
+    buf: Buf,
+    tasks_u32_off: usize,
+    sel_u32_base: usize,
+    pass_sel_stride: usize,
+    spans: Vec<VerifySparseSpan>,
 }
 
 /// Split sizing for the Layer 2 `k_attn` recent-range dispatch when `fp.recent_start > 0`,
