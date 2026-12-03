@@ -3183,7 +3183,7 @@ fn rollback(o: &Opts) {
 /// - Multi-step speculative generation driven by `NgramDraftProducer`, plus stochastic `verify_step_sampled`.
 fn verify(o: &Opts) {
     use engine::Span;
-    use sampler::checked_argmax;
+    use sampler::checked_argmax_masked;
     use scheduler::logit_hash;
     use verify::{
         run_speculative_loop, verify_step, verify_step_sampled, NgramDraftProducer, PagedVerifyLane, VerifyIn,
@@ -3222,7 +3222,7 @@ fn verify(o: &Opts) {
         step1(&base, pos, true);
         let lg = eng.logits().to_vec();
         gen_hash.push(logit_hash(&lg));
-        gen_toks.push(checked_argmax(&lg).expect("reference logits"));
+        gen_toks.push(checked_argmax_masked(&lg, eng.never_token(), None).expect("reference logits"));
         hash_after.push(eng.lane_hash(&base));
     }
 
@@ -3243,7 +3243,7 @@ fn verify(o: &Opts) {
     {
         let (lane, cs) = prep(&prompt);
         let drafts = gen_toks[..k].to_vec();
-        let kept = verify_step(&eng, &[VerifyIn { lane: &lane, p0, cs_before: &cs, drafts: &drafts }], &[])
+        let kept = verify_step(&eng, &[VerifyIn { lane: &lane, p0, cs_before: &cs, drafts: &drafts, ban: None }], &[])
             .pop()
             .unwrap()
             .transpose()
@@ -3286,12 +3286,12 @@ fn verify(o: &Opts) {
             }
             step1(&reference, pos, true);
             let row = eng.logits();
-            right_toks.push(checked_argmax(&row).expect("reference logits"));
+            right_toks.push(checked_argmax_masked(&row, eng.never_token(), None).expect("reference logits"));
             right_hashes.push(logit_hash(&row));
         }
         let input = [
-            VerifyIn { lane: &left, p0, cs_before: &left_cs, drafts: &gen_toks[..k] },
-            VerifyIn { lane: &right, p0, cs_before: &right_cs, drafts: &right_toks[..k] },
+            VerifyIn { lane: &left, p0, cs_before: &left_cs, drafts: &gen_toks[..k], ban: None },
+            VerifyIn { lane: &right, p0, cs_before: &right_cs, drafts: &right_toks[..k], ban: None },
         ];
         let kept = verify_step(&eng, &input, &[]);
         let same = kept.into_iter().zip([(&gen_toks, &gen_hash), (&right_toks, &right_hashes)]).all(
@@ -3333,7 +3333,7 @@ fn verify(o: &Opts) {
             let (lane, cs) = prep(&prompt);
             let mut drafts = gen_toks[..k].to_vec();
             drafts[at] = (drafts[at] + 1) % eng.n_vocab as u32;
-            let kept = verify_step(&eng, &[VerifyIn { lane: &lane, p0, cs_before: &cs, drafts: &drafts }], &[])
+            let kept = verify_step(&eng, &[VerifyIn { lane: &lane, p0, cs_before: &cs, drafts: &drafts, ban: None }], &[])
                 .pop()
                 .unwrap()
                 .transpose()
@@ -3356,7 +3356,7 @@ fn verify(o: &Opts) {
             let stop_tok = gen_toks[1];
             let (lane, cs) = prep(&prompt);
             let drafts = gen_toks[..k].to_vec();
-            let kept = verify_step(&eng, &[VerifyIn { lane: &lane, p0, cs_before: &cs, drafts: &drafts }], &[stop_tok])
+            let kept = verify_step(&eng, &[VerifyIn { lane: &lane, p0, cs_before: &cs, drafts: &drafts, ban: None }], &[stop_tok])
                 .pop()
                 .unwrap()
                 .transpose()
@@ -3403,7 +3403,7 @@ fn verify(o: &Opts) {
             let p0b = n - 1;
             let want = 7usize;
             let drafts = vec![1u32; want];
-            let kept = verify_step(&eng, &[VerifyIn { lane: &lane, p0: p0b, cs_before: &cs, drafts: &drafts }], &[])
+            let kept = verify_step(&eng, &[VerifyIn { lane: &lane, p0: p0b, cs_before: &cs, drafts: &drafts, ban: None }], &[])
                 .pop()
                 .unwrap()
                 .transpose()
@@ -3451,10 +3451,10 @@ fn verify(o: &Opts) {
             }
             let cs_anchor = eng.on(&ref_paged.lane).get_cs();
             ref_paged.step_one(anchor_p0, true).unwrap();
-            let d0 = checked_argmax(&eng.logits()).unwrap();
+            let d0 = checked_argmax_masked(&eng.logits(), eng.never_token(), None).unwrap();
             eng.on(&ref_paged.lane).set_tokens(anchor_p0 + 1, &[d0]);
             ref_paged.step_one(anchor_p0 + 1, true).unwrap();
-            let corr = checked_argmax(&eng.logits()).unwrap();
+            let corr = checked_argmax_masked(&eng.logits(), eng.never_token(), None).unwrap();
             let want_pref_hash = eng.lane_hash(&ref_paged.lane);
             eng.on(&ref_paged.lane).set_tokens(anchor_p0 + 2, &[corr]);
             ref_paged.step_one(anchor_p0 + 2, false).unwrap();
@@ -3490,7 +3490,7 @@ fn verify(o: &Opts) {
             let bad_drafts = [d0, (corr + 1) % eng.n_vocab as u32, (corr + 2) % eng.n_vocab as u32];
             let kept = verify_step(
                 &eng,
-                &[VerifyIn { lane: &cand_paged.lane, p0: anchor_p0, cs_before: &cs_cand, drafts: &bad_drafts }],
+                &[VerifyIn { lane: &cand_paged.lane, p0: anchor_p0, cs_before: &cs_cand, drafts: &bad_drafts, ban: None }],
                 &[],
             )
             .pop()
@@ -3534,7 +3534,7 @@ fn verify(o: &Opts) {
             let s_drafts = [draft_s.sample_next(&dummy_q).unwrap(), draft_s.sample_next(&dummy_q).unwrap()];
             let skpt = verify_step_sampled(
                 &eng,
-                &VerifyIn { lane: &slane, p0, cs_before: &scs, drafts: &s_drafts },
+                &VerifyIn { lane: &slane, p0, cs_before: &scs, drafts: &s_drafts, ban: None },
                 &[&dummy_q, &dummy_q],
                 &mut target_s,
                 &[],
