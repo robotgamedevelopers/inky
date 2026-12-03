@@ -85,6 +85,7 @@ for m5_test in \
     engine::kv8_tc_tests::sparse_prefill::sparse_prefill_off_is_bit_identical_to_the_kernel_without_it \
     engine::kv8_tc_tests::sparse_prefill::sparse_prefill_with_every_block_kept_is_bit_identical_to_dense \
     engine::kv8_tc_tests::sparse_prefill::sparse_prefill_attention_is_exact_over_the_selected_keys \
+    engine::kv8_tc_tests::sparse_prefill::sparse_prefill_softmax_is_bit_identical_to_the_per_row_softmax \
     engine::kv8_tc_tests::sparse_prefill::sparse_prefill_selection_finds_planted_needles_and_matches_the_cpu_geometry \
     engine::kv8_tc_tests::tc_prefill_softmax_is_bit_identical_to_the_per_row_softmax \
     engine::kv8_tc_tests::tc_prefill_softmax_reorderings_stay_within_float_rounding_of_the_exact_order \

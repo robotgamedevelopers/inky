@@ -281,6 +281,44 @@ fn sparse_prefill_off_is_bit_identical_to_the_kernel_without_it() {
     }
 }
 
+/// Requirement: the row-parallel softmax with its skipped passes (#271) is the per-row softmax, bit for bit, under
+/// masks: random per-(query block, KV head) selections leave rows of a threadgroup (on both sides of a query-block
+/// boundary) with no visible key in a tile while the other rows see keys, rows that see their first key only in a
+/// later tile, and tiles no row sees. Every cache format against its `TC_ATT_EAGER_SOFTMAX` build.
+#[test]
+#[ignore = "requires a Metal 4 GPU with MetalPerformancePrimitives"]
+fn sparse_prefill_softmax_is_bit_identical_to_the_per_row_softmax() {
+    let mut rng = Rng::new(0x50f7_0271);
+    for (name, defines, row_b) in FORMATS {
+        let now = gpu_for(defines, &["k_attn_tc_fixed_blk"]);
+        let was = gpu_for(&format!("{defines}{}", super::EAGER_SOFTMAX), &["k_attn_tc_fixed_blk"]);
+        let kv4 = name == "kv4";
+        for (pos0, nrows) in SHAPES {
+            let case = Case::full("softmax", pos0, nrows);
+            let relb = random_relbias(&mut rng);
+            let pb = relbias_buffer(&now, &relb);
+            let slab = random_slab(&now, case.end(), row_b, &mut rng);
+            let mut qr = Rng::new(0x271 + pos0 as u64);
+            let qv: Vec<f32> = (0..nrows * NH * HD).map(|_| qr.unit() * 0.25).collect();
+            let act = Act::new(&now, case, 2, |row, h, d| qv[(row * NH + h) * HD + d], &mut rng);
+            // about a third of the blocks, the diagonal block kept only for odd query blocks: a query block whose
+            // causal blocks all drop has rows with no visible key at all (their partials stay at the empty state)
+            let keep = |qb: usize, g: usize, kb: usize| {
+                let x = (qb as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ ((g as u64) << 40)
+                    ^ (kb as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                (kb == qb && !qb.is_multiple_of(2)) || (x >> 29).is_multiple_of(3)
+            };
+            let (m, words, qb0) = masks_of(&now, &case, keep);
+            attend_tc(&now, kv4, &pb, &act, &slab, 0, Some((&m, 0, words, qb0)));
+            attend_tc(&was, kv4, &pb, &act, &slab, 1, Some((&m, 0, words, qb0)));
+            let n = differing_values(&case, act.part(0), act.part(1), act.nsplit);
+            assert_eq!(n, 0, "{name} {pos0}+{nrows}: {n} partial values differ from the per-row softmax under masks");
+        }
+        eprintln!("[sparse-prefill] {name}: masked softmax bit-identical to the per-row softmax");
+    }
+}
+
 /// The attention output in double precision over the keys `keep(row_pos, g, key_pos)` lets each row see (FP16 cache).
 fn reference_kept(act: &Act, slab: &Slab, relb: &[f32], keep: impl Fn(usize, usize, usize) -> bool) -> Vec<f64> {
     let case = &act.case;

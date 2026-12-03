@@ -103,6 +103,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/kv8_tc_tests/sparse_prefill.rs",
+            "sparse_prefill_softmax_is_bit_identical_to_the_per_row_softmax",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::sparse_prefill::sparse_prefill_softmax_is_bit_identical_to_the_per_row_softmax",
+        ),
+        (
+            "src/engine/kv8_tc_tests/sparse_prefill.rs",
             "sparse_prefill_attention_is_exact_over_the_selected_keys",
             "tests/nightly.sh",
             "engine::kv8_tc_tests::sparse_prefill::sparse_prefill_attention_is_exact_over_the_selected_keys",

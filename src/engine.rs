@@ -12878,12 +12878,15 @@ pub const TC_ATT_TG_ROWS: usize = 16;
 /// for `exp`) and `INK_TC_LAZY_RESCALE` (`TC_ATT_LAZY_RESCALE`: a row's reference max moves only when the tile max
 /// passes it by more than 8). They change the order of float operations, so they apply under `--kv8` only, which
 /// promises no bits; the tensor-core prefill kernels never run in `--exact` (`prefill_tc_attn`).
+///
+/// The gates are `fast_paths::tc_exp2_gate` and `tc_lazy_rescale_gate` (the fast-path report reads the same ones); the
+/// defines only change `k_attn_tc_fixed_b` / `_blk`, so they are compiled whatever `tc_prefill_attn` resolves to.
 pub fn tc_softmax_defines(kv8: bool, exp2: bool, lazy_rescale: bool) -> String {
     let mut d = String::new();
-    if kv8 && exp2 {
+    if fast_paths::tc_exp2_gate(exp2, kv8, true).is_on() {
         d.push_str("#define TC_ATT_EXP2 1\n");
     }
-    if kv8 && lazy_rescale {
+    if fast_paths::tc_lazy_rescale_gate(lazy_rescale, kv8, true).is_on() {
         d.push_str("#define TC_ATT_LAZY_RESCALE 1\n");
     }
     d
