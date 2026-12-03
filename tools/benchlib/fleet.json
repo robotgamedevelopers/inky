@@ -1,0 +1,25 @@
+{
+  "model": "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf",
+  "fixture": "~/bench/fixtures/fleet-64k-temp1.jsonl",
+  "fixture_sha256": "9361cc72d7f4357c4d836dcb70f2b4a04faa61a810dea6ca50b1aa348c011b34",
+  "wired_limit_mb": 118000,
+  "production_port": 8096,
+  "bench_port": 18096,
+  "max_spans": 128,
+  "replay": [
+    "--force-stream",
+    "--measure-headroom"
+  ],
+  "busy_window_s": 120,
+  "plateau_margin": 0.05,
+  "live_service": {
+    "version": "v0.2.3",
+    "queue": "64",
+    "loopcd": "0.3",
+    "effort": "low",
+    "ctx": "131072",
+    "tokens": "16384",
+    "record": true,
+    "spill": true
+  }
+}

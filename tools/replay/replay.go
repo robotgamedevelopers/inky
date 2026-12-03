@@ -63,6 +63,8 @@ func (realClock) Sleep(d time.Duration) { time.Sleep(d) }
 
 // SweepConfig configures a replay lane-count sweep.
 type SweepConfig struct {
+	// Event receives elapsed time from rung start. Concurrent card workers may call it.
+	Event           func(string, time.Duration)
 	BaseURL         string
 	APIKey          string
 	LaneCounts      []int
@@ -437,6 +439,9 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
 	pollTelemetryOnce(ctx, client, baseURL, cfg.APIKey, cfg.ServerPID, rssSampler, headroomSampler, &memory)
 
 	start := clk.Now()
+	if cfg.Event != nil {
+		cfg.Event("start", 0)
+	}
 	_, useRealTimers := clk.(realClock)
 	healthCtx, cancelHealth := context.WithCancel(ctx)
 	var healthWG sync.WaitGroup
@@ -525,6 +530,9 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
 				}
 				if cardOK {
 					completedCards.Add(1)
+					if cfg.Event != nil {
+						cfg.Event("card", clk.Now().Sub(start))
+					}
 				}
 			}
 		}()
@@ -536,7 +544,11 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
 	// Capture final post-rung memory snapshot if not yet sampled.
 	pollTelemetryOnce(ctx, client, baseURL, cfg.APIKey, cfg.ServerPID, rssSampler, headroomSampler, &memory)
 
-	wall := clk.Now().Sub(start).Seconds()
+	elapsed := clk.Now().Sub(start)
+	if cfg.Event != nil {
+		cfg.Event("end", elapsed)
+	}
+	wall := elapsed.Seconds()
 	if wall <= 0 {
 		wall = 1e-9
 	}

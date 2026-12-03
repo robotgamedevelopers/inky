@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -56,6 +57,7 @@ func runCLIWithDeps(args []string, getenv func(string) string, client *http.Clie
 	minPerLaneTokS := fs.Float64("min-per-lane-tok-s", 0, "optional per-lane tok/s floor (0 = disabled)")
 	keyEnv := fs.String("key-env", "", "optional environment variable holding bearer API key")
 	outTSV := fs.String("out-tsv", "", "optional path to write TSV summary")
+	events := fs.String("events", "", "optional single-rung completion timeline (event and elapsed nanoseconds)")
 	outMD := fs.String("out-md", "", "optional path to write Markdown summary")
 
 	if err := fs.Parse(args); err != nil {
@@ -93,7 +95,7 @@ func runCLIWithDeps(args []string, getenv func(string) string, client *http.Clie
 	}
 
 	if *linked {
-		if *duration != 0 || *cardsPerRung != 0 || *outTSV != "" || *outMD != "" {
+		if *events != "" || *duration != 0 || *cardsPerRung != 0 || *outTSV != "" || *outMD != "" {
 			fmt.Fprintln(stderr, "linked replay uses complete trajectories and JSONL stdout")
 			return 2
 		}
@@ -123,7 +125,33 @@ func runCLIWithDeps(args []string, getenv func(string) string, client *http.Clie
 		Clock:  clk,
 	}
 
+	var eventErr error
+	if *events != "" {
+		if len(lanes) != 1 {
+			fmt.Fprintln(stderr, "--events requires one rung")
+			return 2
+		}
+		f, err := os.OpenFile(*events, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		defer f.Close()
+		var mu sync.Mutex
+		cfg.Event = func(kind string, elapsed time.Duration) {
+			mu.Lock()
+			defer mu.Unlock()
+			if eventErr == nil {
+				_, eventErr = fmt.Fprintf(f, "%s\t%d\n", kind, elapsed.Nanoseconds())
+			}
+		}
+	}
+
 	rungs, knee, err := RunSweep(context.Background(), cfg, cards)
+	if eventErr != nil {
+		fmt.Fprintln(stderr, eventErr)
+		return 1
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "sweep failed: %v\n", err)
 		if len(rungs) == 0 {
