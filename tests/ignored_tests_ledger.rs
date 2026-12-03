@@ -91,6 +91,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/kv8_tc_tests.rs",
+            "kv8_prefill_and_decode_writers_store_identical_rows",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::kv8_prefill_and_decode_writers_store_identical_rows",
+        ),
+        (
+            "src/engine/kv8_tc_tests.rs",
             "kv8_rows_written_by_prefill_decode_with_the_cpu_row_format",
             "tests/nightly.sh",
             "engine::kv8_tc_tests::kv8_rows_written_by_prefill_decode_with_the_cpu_row_format",
@@ -130,6 +136,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "kv8_tc_prefill_attention_sees_exactly_the_keys_of_every_row",
             "tests/nightly.sh",
             "engine::kv8_tc_tests::kv8_tc_prefill_attention_sees_exactly_the_keys_of_every_row",
+        ),
+        (
+            "src/engine/kv8_tc_tests.rs",
+            "kv8_writer_parity_catches_a_planted_decode_slip",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::kv8_writer_parity_catches_a_planted_decode_slip",
         ),
         (
             "src/engine/tests.rs",
@@ -178,6 +190,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5",
             "tests/nightly.sh",
             "engine::tests::kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5",
+        ),
+        (
+            "src/engine/tests.rs",
+            "kv8_decode_written_reuse_kl_against_cold",
+            "tests/nightly.sh",
+            "engine::tests::kv8_decode_written_reuse_kl_against_cold",
         ),
         (
             "src/engine/tests.rs",
