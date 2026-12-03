@@ -2879,6 +2879,14 @@ inline void tc_kv8_scores(device const float * A, device const float * relb, con
 }
 #endif
 
+#ifdef KV8
+// One staged K or V quad of a KV8 row as fp16 with the row's scale folded in. `int8 x kv_scale` carries at most
+// 11 significant bits (7 + 4), so the product is exact in fp16 whenever it lands in fp16's normal range.
+inline half4 tc_kv8_deq4(device const kv_t * row, uint col4) {
+    return half4(float4(char4(*(device const packed_char4 *) (row + col4 * 4u))) * kv_vscale(row));
+}
+#endif
+
 kernel void k_attn_tc_fixed_blk(
     device const uchar * PB [[buffer(1)]],
     device float * A [[buffer(2)]],
@@ -3508,10 +3516,6 @@ kernel void k_attn_tc_dec(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
-#ifdef KV8
-    (void) PB; (void) A; (void) KV; (void) CS; (void) a; (void) CTR;
-    (void) tgp; (void) tid; (void) sg; (void) lane;
-#else
     (void) CTR;
     threadgroup float  red[4][8];
     threadgroup half4  q_sh4[3][TC_ATT_ROWS * (HD / 4)];
@@ -3572,6 +3576,10 @@ kernel void k_attn_tc_dec(
         const float s0 = simd_sum(q[0] * q[0]), s1 = simd_sum(q[1] * q[1]), s2 = simd_sum(q[2] * q[2]);
         const float s3 = simd_sum(kx * kx), s4 = simd_sum(vx * vx);
         if (lane == 0u) { red[sg][0] = s0; red[sg][1] = s1; red[sg][2] = s2; red[sg][3] = s3; red[sg][4] = s4; }
+#ifdef KV8
+        const float s5 = simd_max(fabs(kx)), s6 = simd_max(fabs(vx));
+        if (lane == 0u) { red[sg][5] = s5; red[sg][6] = s6; }
+#endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float tot[5];
@@ -3609,6 +3617,18 @@ kernel void k_attn_tc_dec(
         const float v_deq = kv4_pack_row(v_rot, tid, sg, lane, wht_sh, KV + a.v_base + KVROW(g, idx), !dry);
         ((threadgroup half *) cur_k4)[tid] = half(k_deq);
         ((threadgroup half *) cur_v4)[tid] = half(v_deq);
+#elif defined(KV8)
+        // the same codes as `k_attn` / `k_kvprep_dec`; attention reads the row back as `int8 x scale`
+        const uint ck = kv_code(max(max(red[0][5], red[1][5]), max(red[2][5], red[3][5])) * kf);
+        const uint cv = kv_code(max(max(red[0][6], red[1][6]), max(red[2][6], red[3][6])) * vf);
+        const float sk = kv_scale(ck), sv = kv_scale(cv);
+        const float qk = kv_quant(k, sk, ck, tid), qv = kv_quant(v, sv, cv, tid);
+        ((threadgroup half *) cur_k4)[tid] = half(qk * sk);
+        ((threadgroup half *) cur_v4)[tid] = half(qv * sv);
+        if (!dry) {
+            KV[a.k_base + KVROW(g, idx) + tid] = (kv_t) (int) qk;
+            KV[a.v_base + KVROW(g, idx) + tid] = (kv_t) (int) qv;
+        }
 #else
         ((threadgroup half *) cur_k4)[tid] = half(k);
         ((threadgroup half *) cur_v4)[tid] = half(v);
@@ -3675,6 +3695,8 @@ kernel void k_attn_tc_dec(
                     device const kv4_row * krow = KV + a.k_base + KVROW(g, kidx);
                     const ushort u = ((device const ushort *) krow->qs)[col4];
                     u_ks.kv4[idx] = half4(kv4_u16_to_f4(u) * float(krow->sc));
+#elif defined(KV8)
+                    u_ks.kv4[idx] = tc_kv8_deq4(KV + a.k_base + KVROW(g, kidx), col4);
 #else
                     u_ks.kv4[idx] = *(device const half4 *) (KV + a.k_base + KVROW(g, kidx) + col4 * 4u);
 #endif
@@ -3737,6 +3759,8 @@ kernel void k_attn_tc_dec(
                     device const kv4_row * vrow = KV + a.v_base + KVROW(g, kidx);
                     const ushort u = ((device const ushort *) vrow->qs)[col4];
                     u_ks.kv4[idx] = half4(kv4_u16_to_f4(u) * float(vrow->sc));
+#elif defined(KV8)
+                    u_ks.kv4[idx] = tc_kv8_deq4(KV + a.v_base + KVROW(g, kidx), col4);
 #else
                     u_ks.kv4[idx] = *(device const half4 *) (KV + a.v_base + KVROW(g, kidx) + col4 * 4u);
 #endif
@@ -3772,7 +3796,6 @@ kernel void k_attn_tc_dec(
             if (ix[1] == 0) P[2 + uint(ix[0])] = (cO[i] * TC_INV_EXP8) + 0.0f;
         }
     }
-#endif
 }
 
 // High-occupancy singleton (`count == 1`) Layer 3 paged decode attention (96 threads = 3 SGs, 9.04 KiB FP16 / 11.04 KiB KV4).
@@ -3791,10 +3814,6 @@ kernel void k_attn_tc_dec_solo(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
-#ifdef KV8
-    (void) PB; (void) A; (void) KV0; (void) a; (void) BT_ALL; (void) KV1; (void) KV2; (void) KV3;
-    (void) tgp; (void) tid; (void) sg; (void) lane;
-#else
     if (sg >= 3u) return;
     const uint gi = tgp.x, g = tgp.y;
     const bool is_swa = (a.swa & 1u) != 0u;
@@ -3856,6 +3875,19 @@ kernel void k_attn_tc_dec_solo(
     for (short i = 0; i < cO.get_capacity(); ++i) cO[i] = 0.0f;
     const uint kc_off = a.kv_cur_off + si0 * (2u * NKV * HD) + g * HD;
     const uint vc_off = kc_off + NKV * HD;
+#elif defined(KV8)
+    auto tDev0 = tensor((device kv_t *) KV0, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
+    auto cO = mm_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tDev0), float>();
+    for (short i = 0; i < cO.get_capacity(); ++i) cO[i] = 0.0f;
+    const uint kc_off = a.kv_cur_off + si0 * (2u * NKV * HD) + g * HD;
+    const uint vc_off = kc_off + NKV * HD;
+    // q . k of the current row in a dry step, whose K/V live only in the `kv_cur` buffer (dequantized floats)
+    float cur_qk = 0.0f;
+    if (dry) {
+        const float4 qf = float4(((device const half4 *) ((device const half *) (A + a.qp_off) + (si0 * NH + h) * HD))[lane]);
+        cur_qk = simd_sum(dot(qf, *(device const float4 *) (A + kc_off + uint(lane) * 4u)));
+    }
+    (void) tid;
 #else
     auto tDev0 = tensor((device half *) KV0, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
     auto cO = mm_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tDev0), float>();
@@ -3895,6 +3927,26 @@ kernel void k_attn_tc_dec_solo(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         cS.store(tS);
         simdgroup_barrier(mem_flags::mem_threadgroup);
+#elif defined(KV8)
+        // int8 rows straight into `matmul2d`, as `k_attn_tc_fixed_blk`: S_int = Q x K_int^T, then K's row scale.
+        // In a dry step the current row's slot holds stale codes: its score comes from `cur_qk` and its V weight
+        // is added from `kv_cur` after the P x V matmul, so the stale codes are multiplied by zero.
+        device kv_t * kptr = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, koff) + (kc & KV_BLK_MASK) * HD;
+        device kv_t * vptr = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, voff) + (kc & KV_BLK_MASK) * HD;
+        // `p_hi <= pos + 1`, so the current row is always the tile's last (`kc + nk - 1`): the matmuls stop short
+        // of it and never touch its slot (which may not even be backed when it opens a block).
+        const bool cur_tile = dry && kc <= pos && pos < kc + nk;
+        const bool cur_lane = cur_tile && (kc + lane == pos);
+        const uint nk_mat = cur_tile ? (nk - 1u) : nk;
+        if (nk_mat > 0u) {
+            auto tK = tensor(kptr, dextents<int32_t, 2>(HD, (int) nk_mat), array<int, 2>({1, HD}));
+            auto cS = mm_qk.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+            mm_qk.run(tQ, tK, cS);
+            cS.store(tS);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const float ks = (lane < nk_mat) ? kv_vscale(kptr + uint(lane) * HD) : 1.0f;
+        const float vs = (lane < nk_mat) ? kv_vscale(vptr + uint(lane) * HD) : 0.0f;
 #else
         if (dry && kc <= pos && pos < kc + nk) {
             device const half4 * kblk4 = (device const half4 *) (kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, koff) + (kc & KV_BLK_MASK) * HD);
@@ -3928,7 +3980,11 @@ kernel void k_attn_tc_dec_solo(
         const bool valid = (lane < nk) && (kp >= p_lo) && (kp < p_hi) && (gap_end == 0u || kp < 64u || kp >= gap_end);
         float sc = -INFINITY;
         if (valid) {
+#ifdef KV8
+            float raw_qk = cur_lane ? cur_qk : (u_ks.ss[sg][lane] * ks);
+#else
             float raw_qk = u_ks.ss[sg][lane];
+#endif
             if ((pos - kp) < EXT) {
                 raw_qk += tc_relbias_dot(rq, relb, pos - kp);
             }
@@ -3938,7 +3994,12 @@ kernel void k_attn_tc_dec_solo(
         const float m_new = max(m_old, simd_max(sc));
         const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
         const float w_p = (m_new == -INFINITY || !valid) ? 0.0f : exp(sc - m_new + 8.0f);
+#ifdef KV8
+        sp_h[sg][lane] = w_p * vs;
+        const float cur_w = cur_tile ? simd_shuffle(w_p, ushort(pos - kc)) : 0.0f;
+#else
         sp_h[sg][lane] = w_p;
+#endif
         const float w_sum = simd_sum(w_p);
         if (lane == 0u) {
             m_row[sg] = m_new;
@@ -3976,6 +4037,18 @@ kernel void k_attn_tc_dec_solo(
         auto tV = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(kv_sh, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
         mm_pv.run(tP, tV, cO);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#elif defined(KV8)
+        if (nk_mat > 0u) {
+            auto tV = tensor(vptr, dextents<int32_t, 2>(HD, (int) nk_mat), array<int, 2>({1, HD}));
+            mm_pv.run(tP, tV, cO);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (cur_tile) {
+            for (short i = 0; i < cO.get_capacity(); ++i) {
+                const auto ix = cO.get_multidimensional_index(i);
+                if (ix[1] == 0) cO[i] += cur_w * A[vc_off + uint(ix[0])];
+            }
+        }
 #else
         if (dry && kc <= pos && pos < kc + nk) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4028,7 +4101,6 @@ kernel void k_attn_tc_dec_solo(
         const auto ix = cO.get_multidimensional_index(i);
         if (ix[1] == 0) P[2 + uint(ix[0])] = (cO[i] * TC_INV_EXP8) + 0.0f;
     }
-#endif
 }
 
 // Layer 3 multi-query shared-KV grouped (`count in 2..=8`) decode attention (96 threads = 3 SGs).
@@ -4047,10 +4119,6 @@ kernel void k_attn_tc_grp_dec(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
-#ifdef KV8
-    (void) PB; (void) A; (void) KV0; (void) a; (void) BT_ALL; (void) KV1; (void) KV2; (void) KV3;
-    (void) tgp; (void) tid; (void) sg; (void) lane;
-#else
 #ifndef KV4
     (void) tid;
 #endif
@@ -4138,6 +4206,8 @@ kernel void k_attn_tc_grp_dec(
 
 #ifdef KV4
     auto tV0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(kv_sh, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
+#elif defined(KV8)
+    auto tV0 = tensor((device kv_t *) KV0, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
 #else
     auto tV0 = tensor((device half *) KV0, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
 #endif
@@ -4167,6 +4237,17 @@ kernel void k_attn_tc_grp_dec(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         cS.store(tS);
         simdgroup_barrier(mem_flags::mem_threadgroup);
+#elif defined(KV8)
+        // sealed interior splits: int8 rows straight into `matmul2d`, as `k_attn_tc_fixed_blk`
+        device kv_t * kptr = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, koff) + (kc & KV_BLK_MASK) * HD;
+        device kv_t * vptr = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, voff) + (kc & KV_BLK_MASK) * HD;
+        auto tK = tensor(kptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
+        auto cS = mm_qk.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+        mm_qk.run(tQ, tK, cS);
+        cS.store(tS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const float ks = (lane < nk) ? kv_vscale(kptr + uint(lane) * HD) : 0.0f;
+        const float vs = (lane < nk) ? kv_vscale(vptr + uint(lane) * HD) : 0.0f;
 #else
         device half * kptr = (device half *) (kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, koff) + (kc & KV_BLK_MASK) * HD);
         auto tK = tensor(kptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
@@ -4182,7 +4263,11 @@ kernel void k_attn_tc_grp_dec(
             const bool valid = (lane < nk) && (kp >= p_lo_r[r]) && (kp < p_hi_r[r]);
             float sc = -INFINITY;
             if (valid) {
+#ifdef KV8
+                float raw_qk = ss_sg[r * TC_ATT_AK + lane] * ks;
+#else
                 float raw_qk = ss_sg[r * TC_ATT_AK + lane];
+#endif
                 if ((pos - kp) < EXT) {
                     const uint si = uint(grp.span_idx[r]);
                     device const float4 * rq = (device const float4 *) (A + a.rp_off + (si * NH + h) * NREL);
@@ -4194,7 +4279,11 @@ kernel void k_attn_tc_grp_dec(
             const float m_new = max(m_old, simd_max(sc));
             const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
             const float w_p = (m_new == -INFINITY || !valid) ? 0.0f : exp(sc - m_new + 8.0f);
+#ifdef KV8
+            sp_h[sg][r * TC_ATT_AK + lane] = w_p * vs;
+#else
             sp_h[sg][r * TC_ATT_AK + lane] = w_p;
+#endif
             const float w_sum = simd_sum(w_p);
             if (lane == 0u) {
                 m_row[sg][r] = m_new;
@@ -4226,6 +4315,10 @@ kernel void k_attn_tc_grp_dec(
         auto tV = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(kv_sh, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
         mm_pv.run(tP, tV, cO);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#elif defined(KV8)
+        auto tV = tensor(vptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
+        mm_pv.run(tP, tV, cO);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 #else
         device half * vptr = (device half *) (kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, voff) + (kc & KV_BLK_MASK) * HD);
         auto tV = tensor(vptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
@@ -4268,7 +4361,6 @@ kernel void k_attn_tc_grp_dec(
             A[d.part_off + (h * nsplit + local_sp) * (HD + 2) + 2 + d_col] = (cO[i] * TC_INV_EXP8) + 0.0f;
         }
     }
-#endif
 }
 
 // Sparse Top-K decode attention (`--sparse-topk` L2 & L3) using the identical `matmul2d` sub-tile math (96 threads = 3 SGs).
@@ -4287,10 +4379,6 @@ kernel void k_attn_tc_sparse_dec(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
-#ifdef KV8
-    (void) PB; (void) A; (void) KV0; (void) a; (void) BT_ALL; (void) KV1; (void) KV2; (void) KV3;
-    (void) SPARSE_BUF; (void) tgp; (void) tid; (void) sg; (void) lane;
-#else
     if (sg >= 3u) return;
     const uint sp = tgp.x, g = tgp.y, u_task = tgp.z;
     if (u_task >= a.n_tasks) return;
@@ -4379,6 +4467,8 @@ kernel void k_attn_tc_sparse_dec(
                         device const kv_t * krow = k_blk + ib;
                         const ushort u = ((device const ushort *) krow->qs)[col4];
                         u_ks.kv4[idx] = half4(kv4_u16_to_f4(u) * float(krow->sc));
+#elif defined(KV8)
+                        u_ks.kv4[idx] = tc_kv8_deq4(k_blk + ib * HD, col4);
 #else
                         u_ks.kv4[idx] = *(device const half4 *) (k_blk + ib * HD + col4 * 4u);
 #endif
@@ -4438,6 +4528,8 @@ kernel void k_attn_tc_sparse_dec(
                         device const kv_t * vrow = v_blk + ib;
                         const ushort u = ((device const ushort *) vrow->qs)[col4];
                         u_ks.kv4[idx] = half4(kv4_u16_to_f4(u) * float(vrow->sc));
+#elif defined(KV8)
+                        u_ks.kv4[idx] = tc_kv8_deq4(v_blk + ib * HD, col4);
 #else
                         u_ks.kv4[idx] = *(device const half4 *) (v_blk + ib * HD + col4 * 4u);
 #endif
@@ -4470,6 +4562,5 @@ kernel void k_attn_tc_sparse_dec(
         const auto ix = cO.get_multidimensional_index(i);
         if (ix[1] == 0) P[2 + uint(ix[0])] = (cO[i] * TC_INV_EXP8) + 0.0f;
     }
-#endif
 }
 #endif // NO_MPP

@@ -87,16 +87,13 @@ pub const fn tc_prefill_attn_gate(hgemm: bool, exact: bool, no_tc_attn_env: bool
     }
 }
 
-/// Tensor-core decode attention (`k_attn_tc_dec`, `_solo`, `k_attn_tc_sparse_dec`): opt-in `INK_TC_ATTN_DEC`,
-/// FP16 and KV4 only (the KV8 kernel bodies are stubs).
-pub const fn tc_decode_attn_gate(hgemm: bool, exact: bool, no_tc_attn_env: bool, kv8: bool, tc_attn_dec_env: bool) -> Gate {
+/// Tensor-core decode attention (`k_attn_tc_dec`, `_solo`, `k_attn_tc_grp_dec`, `k_attn_tc_sparse_dec`): opt-in
+/// `INK_TC_ATTN_DEC`, every cache format (FP16, KV4, KV8).
+pub const fn tc_decode_attn_gate(hgemm: bool, exact: bool, no_tc_attn_env: bool, tc_attn_dec_env: bool) -> Gate {
     if !tc_attn_dec_env {
         return Gate::Off(OffKind::Default, "off by default (measured slower at 32-64 lanes); INK_TC_ATTN_DEC=1 opts in");
     }
-    match tc_prefill_attn_gate(hgemm, exact, no_tc_attn_env) {
-        Gate::On if kv8 => Gate::Off(OffKind::Missing, "--kv8: no tensor-core KV8 decode kernels"),
-        g => g,
-    }
+    tc_prefill_attn_gate(hgemm, exact, no_tc_attn_env)
 }
 
 /// Last-layer tail trim, configuration part. Per step ([`tail_trim_step`]) it also needs a prefill step that is not
@@ -533,7 +530,7 @@ pub fn report(i: &Inputs) -> Report {
     paths.push(path(
         "tc_decode_attn",
         "tensor-core decode attention",
-        tc_decode_attn_gate(i.hgemm, i.exact, env.no_tc_attn, i.kv8, env.tc_attn_dec),
+        tc_decode_attn_gate(i.hgemm, i.exact, env.no_tc_attn, env.tc_attn_dec),
     ));
     paths.push(path("tail_trim", "last-layer tail trim (prefill, one or many spans)", tail_trim_gate(i.hgemm, i.tail)));
     paths.push(path("sep_comb", "separate split-attention combine", sep_comb_gate(i.sep_comb)));
@@ -778,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn kv8_keeps_tc_prefill_and_blocks_tc_decode_only_when_asked_for() {
+    fn kv8_keeps_tc_prefill_and_takes_tc_decode_when_asked_for() {
         let mut i = Inputs::serve_default();
         i.kv8 = true;
         let r = report(&i);
@@ -786,10 +783,8 @@ mod tests {
         assert_eq!(off(&r, "tc_decode_attn").0, OffKind::Default);
         i.env.tc_attn_dec = true;
         let r = report(&i);
-        let (kind, why) = off(&r, "tc_decode_attn");
-        assert_eq!(kind, OffKind::Missing);
-        assert!(why.contains("--kv8"), "{why}");
-        assert_eq!(r.unaccepted(&Policy::default()).iter().map(|p| p.id).collect::<Vec<_>>(), ["tc_decode_attn"]);
+        assert!(on(&r, "tc_decode_attn"), "KV8 has tensor-core decode kernels: INK_TC_ATTN_DEC reaches them");
+        assert!(r.unaccepted(&Policy::default()).is_empty());
         i.kv8 = false;
         let r = report(&i);
         assert!(on(&r, "tc_decode_attn"));
@@ -978,15 +973,16 @@ mod tests {
             let (hgemm, exact, no_tc, kv8, dec) = (b(0), b(1), b(2), b(3), b(4));
             assert_eq!(tc_prefill_attn_gate(hgemm, exact, no_tc).is_on(), crate::engine::prefill_tc_attn(hgemm, exact, no_tc));
             assert_eq!(
-                tc_decode_attn_gate(hgemm, exact, no_tc, kv8, dec).is_on(),
-                crate::engine::prefill_tc_attn(hgemm, exact, no_tc) && !kv8 && dec
+                tc_decode_attn_gate(hgemm, exact, no_tc, dec).is_on(),
+                crate::engine::prefill_tc_attn(hgemm, exact, no_tc) && dec,
+                "the cache format (kv8={kv8}) no longer enters the decode gate"
             );
             assert_eq!(hgemm_gate(b(0), b(1), b(2)).is_on(), crate::engine::Engine::resolve_effective_hgemm(b(0), b(1), b(2)));
-            // `ArithKnobs::split_attn` now derives from the decode gate; it keeps its old formula
+            // `ArithKnobs::split_attn` derives from the decode gate, the same for every cache format
             let set = |name: &str| (name == "INK_NO_TC_ATTN" && no_tc) || (name == "INK_TC_ATTN_DEC" && dec);
             assert_eq!(
-                crate::engine::split_attn(hgemm, exact, kv8, set),
-                crate::engine::prefill_tc_attn(hgemm, exact, no_tc) && (kv8 || !dec)
+                crate::engine::split_attn(hgemm, exact, set),
+                crate::engine::prefill_tc_attn(hgemm, exact, no_tc) && !dec
             );
         }
     }
