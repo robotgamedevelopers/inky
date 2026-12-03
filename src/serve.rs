@@ -445,6 +445,18 @@ struct DsparkTelemetry {
     draft_tokens_proposed: AtomicU64,
     draft_tokens_accepted: AtomicU64,
     tokens_emitted_verify: AtomicU64,
+    /// Selector returned Verify with a non-empty peel, before the cost gate.
+    split_opportunities: AtomicU64,
+    /// That opportunity declined by the cost gate. One decode of the whole batch.
+    split_gate_fallbacks: AtomicU64,
+    /// Verify was committed and the peeled decode command buffer was built.
+    splits_executed: AtomicU64,
+    /// Gate passed, then verify capacity or verify encode failed.
+    split_capacity_fallbacks: AtomicU64,
+    /// Verify block alloc failed, or every peeled lane missed the pool.
+    split_pool_fallbacks: AtomicU64,
+    /// Gate passed, then the verify subset proposed k = 0.
+    split_zero_draft: AtomicU64,
 }
 
 impl DsparkTelemetry {
@@ -3792,14 +3804,18 @@ fn scheduler(
             Some(crate::scheduler::ServeStepPlan::Decode(need_dec)) => {
                 health.begin_step(Instant::now());
                 // Opt-in DSpark speculative verification (`--dspark`):
-                // Enforces `check_verify_capacity` (`spans * (1 + k) <= lg_rows = 128`); any capacity
-                // overflow, ineligible lane, or block-pool pressure falls back cleanly to standard
-                // 1-token `encode_decode` for that step without failing or dropping any lane.
+                // Eligible lanes verify together (`verify_lanes * (1 + k) <= lg_rows`).
+                // An ineligible lane (tool grammar, LoopCD, no draft) 1-token decodes in the same step.
+                // Capacity overflow, a step where every lane is ineligible, or block-pool pressure
+                // falls back to 1-token decode for the whole step without failing or dropping a lane.
                 let mut ran_verify = false;
+                let mut peeled_dec: Vec<usize> = Vec::new();
+                let mut split_open = false;
+                let mut verify_charge: Option<std::time::Duration> = None;
                 if let Some(ds_rt) = dspark_rt {
                     use crate::scheduler::{
-                        select_verify_or_decode_fallback, DecodeStepDispatch, VerifyFallbackReason,
-                        VerifyLaneEligibility,
+                        select_verify_or_decode_fallback, split_pays, DecodeStepDispatch,
+                        VerifyFallbackReason, VerifyLaneEligibility,
                     };
                     let elig: Vec<VerifyLaneEligibility> = need_dec
                         .iter()
@@ -3843,7 +3859,24 @@ fn scheduler(
                                 ds_rt.telemetry.ineligible_fallbacks.fetch_add(1, Ordering::Relaxed);
                             }
                         },
-                        DecodeStepDispatch::Verify { lanes: v_lanes, k: max_shared_k } => {
+                        DecodeStepDispatch::Verify { lanes: v_lanes, k: max_shared_k, decode_lanes } => {
+                            peeled_dec = decode_lanes;
+                            let mut gate_declined = false;
+                            // A non-empty peel reads the weights a second time. Split only
+                            // when measured accepted drafts pay for that pass.
+                            if !peeled_dec.is_empty() {
+                                ds_rt.telemetry.split_opportunities.fetch_add(1, Ordering::Relaxed);
+                                let accepted = ds_rt.telemetry.draft_tokens_accepted.load(Ordering::Relaxed);
+                                let steps = ds_rt.telemetry.verify_steps.load(Ordering::Relaxed);
+                                if !split_pays(v_lanes.len(), peeled_dec.len(), accepted, steps) {
+                                    ds_rt.telemetry.split_gate_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                    peeled_dec.clear();
+                                    gate_declined = true;
+                                } else {
+                                    split_open = true;
+                                }
+                            }
+                            if !gate_declined {
                             let mut proposals = Vec::with_capacity(v_lanes.len());
                             for &i in &v_lanes {
                                 let a = lanes[i].job.as_mut().unwrap();
@@ -3867,8 +3900,14 @@ fn scheduler(
                                 .min(max_shared_k);
                             if k == 0 {
                                 ds_rt.telemetry.zero_draft_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                if split_open {
+                                    ds_rt.telemetry.split_zero_draft.fetch_add(1, Ordering::Relaxed);
+                                }
                             } else if eng.check_verify_capacity(v_lanes.len(), k).is_err() {
                                 ds_rt.telemetry.capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                if split_open {
+                                    ds_rt.telemetry.split_capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                }
                             } else {
                                 for (_, _, prop) in &mut proposals {
                                     prop.truncate(k, eng.n_vocab);
@@ -3900,6 +3939,9 @@ fn scheduler(
                                             }
                                         }
                                         ds_rt.telemetry.alloc_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                        if split_open {
+                                            ds_rt.telemetry.split_pool_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                        }
                                     }
                                 }
                                 if alloc_ok {
@@ -3927,6 +3969,9 @@ fn scheduler(
                                             }
                                         }
                                         ds_rt.telemetry.capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                        if split_open {
+                                            ds_rt.telemetry.split_capacity_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                        }
                                     } else {
                                         ran_verify = true;
                                         note_fairness(|i| lanes.get(i).and_then(|l| l.job.as_ref()), &step_inputs, &[], &v_lanes, &StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: true, begin: planned_at, live: &live });
@@ -3989,6 +4034,7 @@ fn scheduler(
                                                     }
                                                 }
                                             };
+                                            // A verify wait that fails after commit is not a split counter.
                                             cleanup_failed_verify_wait(
                                                 eng,
                                                 &mut cache,
@@ -4006,7 +4052,13 @@ fn scheduler(
                                                 metrics,
                                                 &mut tick_seq,
                                             );
-                                            let _ = planner.complete_step();
+                                            for cancelled_i in planner.complete_step() {
+                                                if let Some(a) = lanes[cancelled_i].release_job(
+                                                    eng, &mut cache, metrics, &mut tick_seq,
+                                                ) {
+                                                    a.log_cancellation(cancelled_i);
+                                                }
+                                            }
                                             for i in v_lanes {
                                                 planner.on_finish(i);
                                             }
@@ -4158,7 +4210,11 @@ fn scheduler(
                                             }
                                         }
 
-                                        step::charge(&mut planner, step_time.total());
+                                        if peeled_dec.is_empty() {
+                                            step::charge(&mut planner, step_time.total());
+                                        } else {
+                                            verify_charge = Some(step_time.total());
+                                        }
                                         live.step(StepPhase::Verify, step_time.total(), false);
                                         live.rows(StepPhase::Verify, v_lanes.len() * (1 + k));
                                         health.record_share(&planner);
@@ -4288,11 +4344,13 @@ fn scheduler(
                                                 }
                                             }
                                         }
-                                        for cancelled_i in planner.complete_step() {
-                                            if let Some(a) =
-                                                lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq)
-                                            {
-                                                a.log_cancellation(cancelled_i);
+                                        if peeled_dec.is_empty() {
+                                            for cancelled_i in planner.complete_step() {
+                                                if let Some(a) = lanes[cancelled_i].release_job(
+                                                    eng, &mut cache, metrics, &mut tick_seq,
+                                                ) {
+                                                    a.log_cancellation(cancelled_i);
+                                                }
                                             }
                                         }
                                         release_cancelled_waiting(
@@ -4307,18 +4365,20 @@ fn scheduler(
                                     }
                                 }
                             }
+                            }
                         }
                     }
                 }
-                if !ran_verify {
+                if !ran_verify || !peeled_dec.is_empty() {
+                    let dec_ids: &[usize] = if ran_verify { &peeled_dec } else { need_dec.as_slice() };
                     let p_pre = prof.now();
-                    let mut live_dec: Vec<usize> = Vec::with_capacity(need_dec.len());
+                    let mut live_dec: Vec<usize> = Vec::with_capacity(dec_ids.len());
                     let mut exhausted: Vec<(usize, String)> = Vec::new();
                     let mut exhausted_spans: Vec<(usize, usize, usize)> = Vec::new();
                     let mut impossible: Vec<(usize, String)> = Vec::new();
                     {
                         let mut pools = eng.block_pool().borrow_mut();
-                        for &i in &need_dec {
+                        for &i in dec_ids {
                             let Some(a) = lanes[i].job.as_ref() else { continue };
                             let pos = a.n_past;
                             // Admission already installed the last prompt token for a first guided draw (`pos < a.pf_end`).
@@ -4348,6 +4408,7 @@ fn scheduler(
                             }
                         }
                     }
+                    let peel_pool_miss = !exhausted.is_empty() || !impossible.is_empty();
                     for (i, msg) in impossible {
                         lanes[i].fail(eng, &mut cache, msg, metrics, &mut tick_seq);
                         planner.on_finish(i);
@@ -4355,7 +4416,7 @@ fn scheduler(
                     if !exhausted.is_empty() {
                         let other_progressing_exists = lanes.iter().enumerate().any(|(j, l)| {
                             client_gated(j, l, &planner)
-                                || (!need_dec.contains(&j)
+                                || (!dec_ids.contains(&j)
                                     && (planner.state(j) == crate::scheduler::LaneState::Restoring
                                         || cache.has_pending_ikv_stage(j)
                                         || l.job.as_ref().is_some_and(|a| {
@@ -4408,14 +4469,27 @@ fn scheduler(
                     }
                     note_fairness(|i| lanes.get(i).and_then(|l| l.job.as_ref()), &step_inputs, &[], &live_dec, &StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: false, begin: planned_at, live: &live });
                     if live_dec.is_empty() {
+                        if ran_verify && split_open && peel_pool_miss {
+                            if let Some(ds) = dspark_rt {
+                                ds.telemetry.split_pool_fallbacks.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        if let Some(verify_elapsed) = verify_charge.take() {
+                            step::charge(&mut planner, verify_elapsed);
+                        }
                         health.end_step_ok(Instant::now());
                         for cancelled_i in planner.complete_step() {
                             if let Some(a) = lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq) {
                                 a.log_cancellation(cancelled_i);
                             }
                         }
-                        continue;
-                    }
+                        // A verify step already queued tokens. Falling out of this
+                        // arm emits them. Continuing here retries the peeled lanes forever
+                        // and never sends the accepted tokens.
+                        if !ran_verify {
+                            continue;
+                        }
+                    } else {
                     let spans: Vec<Span> = live_dec
                         .iter()
                         .filter_map(|&i| Some(Span { lane: &lanes[i].lane, p0: lanes[i].job.as_ref()?.n_past, t: 1 }))
@@ -4450,6 +4524,11 @@ fn scheduler(
                     eng.encode_gumbel_spans(&cb, &gumbels);
                     let topk = encode_topk_rows(eng, &cb, live_dec.iter().map(|&i| lanes[i].job.as_ref()));
                     cb.commit();
+                    if ran_verify {
+                        if let Some(ds) = dspark_rt {
+                            ds.telemetry.splits_executed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     if let Some(t) = live.dispatch_trace.get() {
                         t.launch();
                     }
@@ -4497,9 +4576,18 @@ fn scheduler(
                             }
                         };
                         eng.discard_decode_chunks();
+                        if let Some(verify_elapsed) = verify_charge.take() {
+                            step::charge(&mut planner, verify_elapsed + began.elapsed());
+                        }
                         live.step(StepPhase::Decode, began.elapsed(), true);
                         fail_step(eng, &mut cache, &mut lanes, live_dec.iter().copied(), msg, metrics, &mut tick_seq);
-                        let _ = planner.complete_step();
+                        for cancelled_i in planner.complete_step() {
+                            if let Some(a) = lanes[cancelled_i].release_job(
+                                eng, &mut cache, metrics, &mut tick_seq,
+                            ) {
+                                a.log_cancellation(cancelled_i);
+                            }
+                        }
                         for i in live_dec {
                             planner.on_finish(i);
                         }
@@ -4512,8 +4600,10 @@ fn scheduler(
                             metrics,
                             &mut tick_seq,
                         );
-                        continue;
-                    }
+                        if !ran_verify {
+                            continue;
+                        }
+                    } else {
                     let p_post = prof.now();
                     eng.commit_sketch_updates_for(&cb);
                     {
@@ -4531,7 +4621,11 @@ fn scheduler(
                         }
                     }
                     let elapsed = began.elapsed();
-                    step::charge(&mut planner, elapsed);
+                    if let Some(verify_elapsed) = verify_charge.take() {
+                        step::charge(&mut planner, verify_elapsed + elapsed);
+                    } else {
+                        step::charge(&mut planner, elapsed);
+                    }
                     live.step(StepPhase::Decode, elapsed, false);
                     health.record_share(&planner);
                     let p_sample = prof.now();
@@ -4598,6 +4692,8 @@ fn scheduler(
                         metrics,
                         &mut tick_seq,
                     );
+                    } // decode wait succeeded
+                    } // peeled lanes encoded, or skipped so a finished verify can emit
                 }
             }
             None => {
@@ -6547,6 +6643,12 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         obj.insert("dspark_tokens_emitted_verify".into(), json!(emitted));
         obj.insert("dspark_accepted_tokens_per_verify_step".into(), json!(tokens_per_step));
         obj.insert("dspark_draft_acceptance_rate".into(), json!(accept_rate));
+        obj.insert("dspark_split_opportunities".into(), json!(ds.split_opportunities.load(Ordering::Relaxed)));
+        obj.insert("dspark_split_gate_fallbacks".into(), json!(ds.split_gate_fallbacks.load(Ordering::Relaxed)));
+        obj.insert("dspark_splits_executed".into(), json!(ds.splits_executed.load(Ordering::Relaxed)));
+        obj.insert("dspark_split_capacity_fallbacks".into(), json!(ds.split_capacity_fallbacks.load(Ordering::Relaxed)));
+        obj.insert("dspark_split_pool_fallbacks".into(), json!(ds.split_pool_fallbacks.load(Ordering::Relaxed)));
+        obj.insert("dspark_split_zero_draft".into(), json!(ds.split_zero_draft.load(Ordering::Relaxed)));
     }
     if let Some((topk, anchors)) = cx.sparse_topk_cfg {
         let passthrough_tokens =
@@ -6632,6 +6734,12 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
             + ds.ineligible_fallbacks.load(Ordering::Relaxed)
             + ds.alloc_fallbacks.load(Ordering::Relaxed);
         put(&mut obj, "dspark_fallbacks_total", fallbacks);
+        put(&mut obj, "dspark_split_opportunities_total", ds.split_opportunities.load(Ordering::Relaxed));
+        put(&mut obj, "dspark_split_gate_fallbacks_total", ds.split_gate_fallbacks.load(Ordering::Relaxed));
+        put(&mut obj, "dspark_splits_executed_total", ds.splits_executed.load(Ordering::Relaxed));
+        put(&mut obj, "dspark_split_capacity_fallbacks_total", ds.split_capacity_fallbacks.load(Ordering::Relaxed));
+        put(&mut obj, "dspark_split_pool_fallbacks_total", ds.split_pool_fallbacks.load(Ordering::Relaxed));
+        put(&mut obj, "dspark_split_zero_draft_total", ds.split_zero_draft.load(Ordering::Relaxed));
     }
     if let Some(bytes) = crate::process_footprint_bytes() {
         put(&mut obj, "process_footprint_bytes", bytes);
@@ -13832,6 +13940,12 @@ mod tests {
         ds.draft_tokens_proposed.store(12, Ordering::Relaxed);
         ds.draft_tokens_accepted.store(9, Ordering::Relaxed);
         ds.tokens_emitted_verify.store(13, Ordering::Relaxed);
+        ds.split_opportunities.store(7, Ordering::Relaxed);
+        ds.split_gate_fallbacks.store(6, Ordering::Relaxed);
+        ds.splits_executed.store(5, Ordering::Relaxed);
+        ds.split_capacity_fallbacks.store(4, Ordering::Relaxed);
+        ds.split_pool_fallbacks.store(3, Ordering::Relaxed);
+        ds.split_zero_draft.store(2, Ordering::Relaxed);
         cx.dspark_telemetry = Some(ds);
         let ds_snap: Value = serde_json::from_str(&health_body(&cx)).unwrap();
         assert_eq!(ds_snap["dspark_enabled"], true);
@@ -13847,6 +13961,12 @@ mod tests {
         assert_eq!(ds_snap["dspark_tokens_emitted_verify"], 13);
         assert!((ds_snap["dspark_accepted_tokens_per_verify_step"].as_f64().unwrap() - 3.25).abs() < 1e-9);
         assert!((ds_snap["dspark_draft_acceptance_rate"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+        assert_eq!(ds_snap["dspark_split_opportunities"], 7);
+        assert_eq!(ds_snap["dspark_split_gate_fallbacks"], 6);
+        assert_eq!(ds_snap["dspark_splits_executed"], 5);
+        assert_eq!(ds_snap["dspark_split_capacity_fallbacks"], 4);
+        assert_eq!(ds_snap["dspark_split_pool_fallbacks"], 3);
+        assert_eq!(ds_snap["dspark_split_zero_draft"], 2);
         assert!(ds_snap.get("sparse_topk_enabled").is_none());
         assert!(ds_snap.get("kv_stitch").is_none());
 
@@ -22920,6 +23040,280 @@ mod tests {
                 3,
                 "3 scheduler decode dispatches must contribute exactly 3 batch outcomes"
             );
+        }
+    }
+
+    fn suffix_prompt_61() -> Vec<u32> {
+        let mut prompt: Vec<u32> = (0..53u32).map(|i| 30 + (i % 40)).collect();
+        prompt.extend_from_slice(&[20, 21, 22, 23, 24, 25, 20, 21]);
+        assert_eq!(prompt.len(), 61);
+        prompt
+    }
+
+    fn target_mixed_step(pos: usize) -> u32 {
+        match pos {
+            60 => 22,
+            61 => 23,
+            62 => 24,
+            63 => 25,
+            _ => 10,
+        }
+    }
+
+    fn open_split_telemetry() -> (DsparkRuntime, Arc<DsparkTelemetry>) {
+        // Parallel tests share a process id. A per-call sequence keeps each GGUF path private.
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let tk = Tokenizer::for_test();
+        let n_vocab = tk.vocab_len();
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "inky-mixed-dspark-{}-{}.gguf",
+            std::process::id(),
+            n
+        ));
+        crate::dspark::write_suffix_dspark_gguf(&path, n_vocab, 64, 4).unwrap();
+        let drafter = crate::dspark::DsparkDrafter::load(&path, n_vocab, 64, 20).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let telemetry = Arc::new(DsparkTelemetry::new(3));
+        // 3 accepted drafts over 1 finished verify pays for one verify lane plus one peel: 3 > 2.
+        telemetry.verify_steps.store(1, Ordering::Relaxed);
+        telemetry.draft_tokens_accepted.store(3, Ordering::Relaxed);
+        let ds_rt = DsparkRuntime { drafter, draft_k: 3, telemetry: telemetry.clone() };
+        (ds_rt, telemetry)
+    }
+
+    fn collect_until_done(events: &JobEvents) -> Vec<u32> {
+        let mut toks = Vec::new();
+        loop {
+            match events.recv_timeout(TEST_HANG_GUARD).unwrap() {
+                Ev::Tok(t) => toks.push(t),
+                Ev::Alive => {}
+                Ev::Done { .. } => break,
+                Ev::Err(e) | Ev::Failed(e) => panic!("mixed-step job failed: {e}"),
+            }
+        }
+        toks
+    }
+
+    #[test]
+    fn scheduler_dspark_mixed_step_emits_each_lane() {
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        let (ds_rt, telemetry) = open_split_telemetry();
+        let eng = Engine::stub_for_scheduler_dspark_test(256, n_vocab, 8, 8, target_mixed_step, false);
+        let (jtx, jrx) = channel::<Job>();
+        let admission = AdmissionGate::new(2, 2, TEST_HANG_GUARD);
+        let (out_verify, ev_verify) = job_events();
+        let (out_peel, ev_peel) = job_events();
+        jtx.send(Job::new(
+            1,
+            Instant::now(),
+            suffix_prompt_61(),
+            5,
+            1e-3,
+            65,
+            1.0,
+            1001,
+            0,
+            0.0,
+            0,
+            out_verify,
+            admission.try_acquire().unwrap(),
+        ))
+        .unwrap();
+        jtx.send(Job::new(
+            2,
+            Instant::now(),
+            (0..61u32).map(|i| 15 + i).collect(),
+            // Prefill emits 22 at position 60 and spends one token. One more remains for the peel decode.
+            2,
+            1e-3,
+            65,
+            1.0,
+            1002,
+            0,
+            0.0,
+            0,
+            out_peel,
+            admission.try_acquire().unwrap(),
+        ))
+        .unwrap();
+        let collector = std::thread::spawn(move || {
+            let verify_toks = collect_until_done(&ev_verify);
+            let peel_toks = collect_until_done(&ev_peel);
+            drop(jtx);
+            (verify_toks, peel_toks)
+        });
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            2,
+            jrx,
+            Arc::new(AtomicUsize::new(0)),
+            &metrics,
+            ServeBlockCache::new(),
+            None,
+            None,
+            Arc::new(SchedulerHealth::new(Instant::now())),
+            Arc::new(LiveCounters::default()),
+            Some(&ds_rt),
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        let (verify_toks, peel_toks) = collector.join().unwrap();
+        // Position 60 is the prefill emission. The verify step then emits the accepted drafts and the bonus.
+        assert_eq!(&verify_toks[..1], &[22]);
+        assert_eq!(&verify_toks[1..], &[23, 24, 25, 10]);
+        // The peeled lane has no suffix hit. 22 is its prefill token; 23 is the one-token decode at position 61.
+        assert_eq!(&peel_toks[..1], &[22]);
+        assert_eq!(&peel_toks[1..], &[23]);
+        assert_eq!(eng.test_verify_dispatches.get(), 1);
+        assert_eq!(eng.test_decode_dispatches.get(), 1);
+        assert_eq!(telemetry.split_opportunities.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.split_gate_fallbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(telemetry.splits_executed.load(Ordering::Relaxed), 1);
+        let pools = eng.block_pool().borrow();
+        for s_idx in 1..=8u32 {
+            let s = crate::blocks::Slot::new(s_idx).unwrap();
+            assert_eq!(pools.full.record(s).unwrap().refs(), 0);
+            assert_eq!(pools.window.record(s).unwrap().refs(), 0);
+        }
+    }
+
+    #[test]
+    fn scheduler_dspark_cancel_peeled_lane_during_verify_keeps_verified_tokens() {
+        use objc2_metal::MTLSharedEvent;
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        let (ds_rt, telemetry) = open_split_telemetry();
+        let witness = crate::engine::TestTeardownWitness::new();
+        let eng = Engine::stub_for_scheduler_dspark_test(256, n_vocab, 8, 8, target_mixed_step, false);
+        let shared_ev = eng.arm_test_teardown_witness_with_verify_shared_event(witness);
+        let health = Arc::new(SchedulerHealth::new(Instant::now()));
+        let gate = TestGpuCompletionGate::observe_real_status_with_timeout("verify", Duration::from_secs(30));
+        health.set_test_gpu_gate(Some(gate.clone()));
+        let (jtx, jrx) = channel::<Job>();
+        let admission = AdmissionGate::new(2, 2, TEST_HANG_GUARD);
+        let (out_verify, ev_verify) = job_events();
+        let (out_peel, ev_peel) = job_events();
+        jtx.send(Job::new(
+            11,
+            Instant::now(),
+            suffix_prompt_61(),
+            5,
+            1e-3,
+            65,
+            1.0,
+            1101,
+            0,
+            0.0,
+            0,
+            out_verify,
+            admission.try_acquire().unwrap(),
+        ))
+        .unwrap();
+        jtx.send(Job::new(
+            12,
+            Instant::now(),
+            (0..61u32).map(|i| 15 + i).collect(),
+            // Prefill emits 22 at position 60 and spends one token. One more remains for the peel decode.
+            2,
+            1e-3,
+            65,
+            1.0,
+            1102,
+            0,
+            0.0,
+            0,
+            out_peel,
+            admission.try_acquire().unwrap(),
+        ))
+        .unwrap();
+        let gate_bg = gate.clone();
+        let shared_ev_bg = shared_ev.clone();
+        let controller = std::thread::spawn(move || {
+            // Unblock a verify wait that never starts, so a failed gate cannot leave the scheduler parked.
+            struct Release(crate::engine::TestSharedEvent);
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    self.0.setSignaledValue(1);
+                }
+            }
+            let release = Release(shared_ev_bg);
+            gate_bg.wait_entered_poll(TEST_HANG_GUARD);
+            // Prefill already sent 22. A decode token is sampled only after this wait.
+            let mut prefill = Vec::new();
+            loop {
+                match ev_peel.rx.try_recv() {
+                    Ok(Ev::Alive) => {}
+                    Ok(Ev::Tok(t)) => {
+                        assert_eq!(t, 22, "only the prefill token is queued before cancel");
+                        prefill.push(t);
+                    }
+                    Ok(Ev::Done { .. }) => panic!("peeled lane finished before cancel"),
+                    Ok(Ev::Err(e) | Ev::Failed(e)) => panic!("peeled lane failed before cancel: {e}"),
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+                }
+            }
+            assert_eq!(prefill, vec![22], "prefill emission");
+            // Cancel during the verify wait. The receiver stays open until the scheduler has exited.
+            ev_peel.state.cancelled.store(true, Ordering::Release);
+            release.0.setSignaledValue(1);
+            let verify_toks = collect_until_done(&ev_verify);
+            drop(jtx);
+            (verify_toks, ev_peel)
+        });
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            2,
+            jrx,
+            Arc::new(AtomicUsize::new(0)),
+            &metrics,
+            ServeBlockCache::new(),
+            None,
+            None,
+            health,
+            Arc::new(LiveCounters::default()),
+            Some(&ds_rt),
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        let (verify_toks, ev_peel) = controller.join().unwrap();
+        // The scheduler has returned. A late peel token would still be in this receiver.
+        let mut after = Vec::new();
+        loop {
+            match ev_peel.rx.try_recv() {
+                Ok(Ev::Alive) => {}
+                Ok(Ev::Tok(t)) => after.push(t),
+                Ok(Ev::Done { .. }) => panic!("peeled lane finished after cancel"),
+                Ok(Ev::Err(e) | Ev::Failed(e)) => panic!("peeled lane failed after cancel: {e}"),
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        assert!(after.is_empty(), "post-cancel decode token: {after:?}");
+        drop(ev_peel);
+        assert_eq!(&verify_toks[..1], &[22]);
+        assert_eq!(&verify_toks[1..], &[23, 24, 25, 10]);
+        assert_eq!(eng.test_verify_dispatches.get(), 1);
+        // The peel buffer is committed before the cancel is observed. Sampling then sees the cancel and sends nothing.
+        assert_eq!(eng.test_decode_dispatches.get(), 1);
+        assert_eq!(telemetry.split_opportunities.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.split_gate_fallbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(telemetry.splits_executed.load(Ordering::Relaxed), 1);
+        let pools = eng.block_pool().borrow();
+        for s_idx in 1..=8u32 {
+            let s = crate::blocks::Slot::new(s_idx).unwrap();
+            assert_eq!(pools.full.record(s).unwrap().refs(), 0, "full slot {s_idx} still held");
+            assert_eq!(pools.window.record(s).unwrap().refs(), 0, "window slot {s_idx} still held");
         }
     }
 
