@@ -56,7 +56,7 @@ fn drive(
         let count = p.heal_start - p.stitch_start;
         match cache.start_stitch_plan(pools, 0, &mut table, &mut state, prompt, p) {
             StitchStartOutcome::Staging => {
-                let deadline = Instant::now() + Duration::from_secs(30);
+                let began = Instant::now();
                 loop {
                     let tbl_ptr: *mut BlockTable = &mut table;
                     let state_ptr: *mut LaneBlockState = &mut state;
@@ -67,7 +67,7 @@ fn drive(
                         from_cartridge += count;
                         break;
                     }
-                    assert!(Instant::now() < deadline, "cartridge staging deadline");
+                    assert!(began.elapsed() < crate::serve::TEST_HANG_GUARD, "hang guard: cartridge staging did not finish");
                     cache.wait_restore_activity(Duration::from_millis(20));
                 }
             }

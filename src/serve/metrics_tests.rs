@@ -391,16 +391,8 @@ fn snapshot_and_metrics_expose_eviction_causes_budget_and_spill_io_without_touch
         let mut st_s2 = LaneBlockState::default();
         let b_res = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl_s2, &mut st_s2, 9, &p_restore);
         assert_eq!(b_res.restoring_target, Some(256));
-        let mut completed = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while completed.is_empty() && Instant::now() < deadline {
-            cache.wait_restore_activity(Duration::from_millis(20));
-            let tp: *mut crate::blocks::BlockTable = &mut tbl_s2;
-            let sp_ptr: *mut LaneBlockState = &mut st_s2;
-            completed = cache.poll_restores(&mut pools, |idx| (idx == 0).then_some((&(), tp, sp_ptr)));
-        }
-        assert_eq!(completed.len(), 1);
-        assert!(completed[0].matched.is_none());
+        let done = poll_restore_lane_0_until_done(&mut cache, &mut pools, &mut tbl_s2, &mut st_s2);
+        assert!(done.matched.is_none());
         cache.release_lane(&mut pools, &mut tbl_s2, &mut st_s2);
 
         // 2. Trigger ApproxScopeCap (1), HostBudget (2), and Shutdown (1) evictions on approximate starts.

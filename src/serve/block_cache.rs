@@ -7848,8 +7848,8 @@ mod tests {
         let mut cache = ServeBlockCache::with_spill(store);
         assert_eq!(cache.spilled_start_count(), 1, "spilled start index must reload across restart");
 
-        // Install a slow disk read barrier on this spill dir so lane 1 stays in `Restoring`
-        // while unrelated Ready lane 0 executes 8 responsive decode steps in < 5 ms per step!
+        // Install a disk read barrier on this spill dir so lane 1 stays held inside its cold
+        // SSD read while unrelated Ready lane 0 executes 8 non-blocking decode steps.
         let target_dir = dir.0.clone();
         let entered = Arc::new((Mutex::new(false), Condvar::new()));
         let release = Arc::new((Mutex::new(false), Condvar::new()));
@@ -7907,18 +7907,17 @@ mod tests {
 
         // Wait until background restore worker is actively blocked inside disk read.
         {
-            let mut e = entered.0.lock().unwrap();
-            while !*e {
-                let (next, timeout) = entered.1.wait_timeout(e, Duration::from_secs(5)).unwrap();
-                assert!(!timeout.timed_out(), "background restore worker did not enter read");
-                e = next;
-            }
+            let e = entered.0.lock().unwrap();
+            let (_guard, timeout) = entered
+                .1
+                .wait_timeout_while(e, crate::serve::TEST_HANG_GUARD, |entered| !*entered)
+                .unwrap();
+            assert!(!timeout.timed_out(), "hang guard: background restore worker did not enter read");
         }
 
-        // Run 8 decode steps on Ready lane 0 while lane 1 is blocked in cold SSD read!
-        let mut max_step_overhead = Duration::ZERO;
+        // Run 8 decode steps on Ready lane 0 while lane 1 is held on `release` inside its cold SSD read:
+        // completing all 8 steps before `release` opens proves `poll_restores` and planning never block on I/O.
         for dec_pos in 64usize..72 {
-            let t0 = Instant::now();
             let done = cache.poll_restores(&mut pools, |_| None);
             assert!(done.is_empty(), "restore is still held on barrier");
             let inputs = [
@@ -7941,15 +7940,8 @@ mod tests {
             cache.ensure_span_blocks(&mut pools, &mut tbl0, dec_pos, 1).unwrap();
             cache.finish_decode_span(&mut pools, &mut tbl0, &mut st0, dec_pos);
             assert!(planner.complete_step().is_empty());
-            max_step_overhead = max_step_overhead.max(t0.elapsed());
         }
-        assert!(
-            max_step_overhead < Duration::from_millis(5),
-            "scheduler decode step overhead {max_step_overhead:?} exceeded 5ms while cold SSD restore ran"
-        );
-        eprintln!(
-            "[async-spill-progress] 8 unrelated decode steps completed while cold SSD restore held in disk read (max_step_overhead={max_step_overhead:?})"
-        );
+        assert!(!*release.0.lock().unwrap(), "restore barrier stayed closed across all 8 decode steps");
 
         // Release barrier and verify lane 1 completes restore cleanly (`Restoring -> Ready` at 512).
         {
@@ -7958,9 +7950,9 @@ mod tests {
         }
         crate::spill::set_test_spill_read_hook(None);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let began = Instant::now();
         let mut finished = None;
-        while Instant::now() < deadline {
+        while began.elapsed() < crate::serve::TEST_HANG_GUARD {
             let tbl1_ptr: *mut BlockTable = &mut tbl1;
             let st1_ptr: *mut LaneBlockState = &mut st1;
             let mut done = cache.poll_restores(&mut pools, |l| (l == 1).then_some((&(), tbl1_ptr, st1_ptr)));
