@@ -1095,6 +1095,48 @@ impl TailPlan {
             .collect()
     }
 }
+/// One LM-head GEMM of a batched multi-span prefill head ([`span_logits_gemms`]): logits rows `[k0, k0 + rows)` of
+/// the wanted spans, read from those half rows of `xh[0]`. `direct`: the GEMM writes `b.lg` rows `k0..` itself (the
+/// wanted spans are `0..m`); otherwise it writes scratch rows `0..rows` and `copies` scatter them to each span's row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LogitsGemm {
+    k0: usize,
+    rows: usize,
+    direct: bool,
+    copies: Vec<RowCopySpan>,
+}
+
+/// The LM-head GEMMs for the logits rows of spans `want` (increasing span indices; row `k` is span `want[k]`) with
+/// `scratch_rows` vocabulary rows of scratch: one GEMM when the spans are `0..m`, else one per `scratch_rows` rows
+/// (at most `MAX_SPANS`, one `k_rowcopy` table), runs of consecutive spans merged into one copy. `None` when there
+/// is no scratch row: the caller then runs one GEMM per span.
+fn span_logits_gemms(want: &[usize], scratch_rows: usize) -> Option<Vec<LogitsGemm>> {
+    assert!(want.windows(2).all(|w| w[0] < w[1]), "wanted spans in increasing order");
+    if want.iter().enumerate().all(|(k, &si)| k == si) {
+        return Some(vec![LogitsGemm { k0: 0, rows: want.len(), direct: true, copies: Vec::new() }]);
+    }
+    let per = scratch_rows.min(MAX_SPANS);
+    if per == 0 {
+        return None;
+    }
+    let gemms = want
+        .chunks(per)
+        .enumerate()
+        .map(|(g, chunk)| {
+            let mut copies: Vec<RowCopySpan> = Vec::new();
+            for (j, &si) in chunk.iter().enumerate() {
+                let (j, si) = (j as u32, si as u32);
+                match copies.last_mut() {
+                    Some(c) if c.src_row + c.rows == j && c.dst_row + c.rows == si => c.rows += 1,
+                    _ => copies.push(RowCopySpan { src_row: j, dst_row: si, rows: 1, pad: 0 }),
+                }
+            }
+            LogitsGemm { k0: g * per, rows: chunk.len(), direct: false, copies }
+        })
+        .collect();
+    Some(gemms)
+}
+
 /// dev (key eviction experiments): the far keys of the full-attention slots replaced by a selection (`rows` per group,
 /// the last one a summary of the evicted keys with score bias `lastbias`); keys from position `r0` on are untouched
 pub struct Prune {
@@ -2289,6 +2331,9 @@ pub struct Engine {
     sep_topk: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
+    /// one LM-head GEMM per span in a multi-span prefill step instead of one for all their logits rows
+    /// (`INK_PER_SPAN_LOGITS`; [`fast_paths::batched_span_logits_gate`]); tests switch it to compare the two
+    pub per_span_logits: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
     pub stop: std::cell::Cell<usize>,
     done: std::cell::Cell<usize>,
@@ -7448,6 +7493,7 @@ impl Engine {
             sep_comb: true,
             sep_topk: false,
             tail: Cell::new(true),
+            per_span_logits: Cell::new(switches::env("INK_PER_SPAN_LOGITS")),
             skip: Cell::new(0),
             stop: Cell::new(usize::MAX),
             done: Cell::new(0),
@@ -9418,23 +9464,31 @@ impl Engine {
                 }
             }
             if n_dec < spans.len() {
-                for (si, sp) in spans.iter().enumerate().skip(n_dec) {
-                    if !prefill_span_reads_logits(logits, span_logits_mask, si) {
-                        continue;
-                    }
-                    let last = ((row0[si] + sp.t - 1) * E) as u32;
+                // Prefill spans `n_dec..` that read logits. Several spans (decode rows of a mixed step count, they
+                // put the prefill rows in `b.lg`): their logits rows through one LM-head GEMM, the output matrix read
+                // once, not once a span ([`Self::span_logits_batched`]).
+                let want: Vec<usize> =
+                    (n_dec..spans.len()).filter(|&si| prefill_span_reads_logits(logits, span_logits_mask, si)).collect();
+                let batched =
+                    fast_paths::span_logits_batch_step(self.hgemm, self.per_span_logits.get(), spans.len(), want.len())
+                        && self.span_logits_batched(&e, spans, &row0, &blocks, cur, &want);
+                for &si in &want {
+                    let sp = &spans[si];
                     let lg = if spans.len() == 1 { ar.logits } else { b.lg + (si * self.vocab_pad()) as u32 };
-                    let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
-                    st.push(b.vec(cur) + last);
-                    let j = self.mix_job_off(
-                        &st,
-                        self.output_res_query as i32,
-                        1,
-                        &[ar.fout],
-                        &[self.output_norm as i32],
-                        0,
-                    );
-                    self.span_row_logits(&e, j, lg);
+                    if !batched {
+                        let last = ((row0[si] + sp.t - 1) * E) as u32;
+                        let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
+                        st.push(b.vec(cur) + last);
+                        let j = self.mix_job_off(
+                            &st,
+                            self.output_res_query as i32,
+                            1,
+                            &[ar.fout],
+                            &[self.output_norm as i32],
+                            0,
+                        );
+                        self.span_row_logits(&e, j, lg);
+                    }
                     if argmax {
                         let nparts = 128u32;
                         let am = ArgmaxArgs {
@@ -9518,6 +9572,60 @@ impl Engine {
             self.mix(e, C_OMIX, &[job]);
             self.mv(e, C_LMHEAD, &[Engine::seg(&self.output, self.ar.fout, logits)]);
         }
+    }
+
+    /// The logits rows of a multi-span prefill step in one LM-head pass: span `want[k]`'s last row through the output
+    /// mix into half row `k` of `xh[0]` (the same mix job [`Self::span_row_logits`] runs, so the same bits), then the
+    /// GEMMs [`span_logits_gemms`] plans over those rows. A GEMM's rows are independent of how many it runs (each
+    /// simdgroup owns its 16 tokens), so every row matches the one-span GEMM bit for bit. Rows land at `b.lg` row
+    /// `want[k]`: straight there when `want` is `0..m`, else through the MoE output scratch (`b.yd`, idle after the
+    /// last layer) and a `k_rowcopy` scatter. False, with nothing encoded, when that scratch holds no vocabulary row.
+    fn span_logits_batched(&self, e: &Enc, spans: &[Span], row0: &[usize], blocks: &[usize], cur: usize, want: &[usize]) -> bool {
+        let b = self.ba.get();
+        let vp = self.vocab_pad();
+        let Some(gemms) = span_logits_gemms(want, (b.part - b.yd) as usize / vp) else {
+            return false;
+        };
+        let half = b.xh[0];
+        let jobs: Vec<MixJob> = want
+            .iter()
+            .enumerate()
+            .map(|(k, &si)| {
+                let last = ((row0[si] + spans[si].t - 1) * E) as u32;
+                let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
+                st.push(b.vec(cur) + last);
+                let mut j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[self.ar.fout], &[self.output_norm as i32], 0);
+                j.hout[0] = (half + (k * E / 2) as u32) as i32;
+                j.nof32 = 1;
+                j
+            })
+            .collect();
+        // inline constants hold 4 KiB: the `k_mix` fallback (INK_OLD_MIXB) passes its jobs as one array
+        for c in jobs.chunks(4096 / std::mem::size_of::<MixJob>()) {
+            self.mix_t(e, C_OMIX, c, 1);
+        }
+        for g in &gemms {
+            let mut hs = Engine::hseg(&self.output, half + (g.k0 * E / 2) as u32, if g.direct { b.lg + (g.k0 * vp) as u32 } else { b.yd });
+            hs.ldo = vp as u32;
+            self.gemm_h(e, C_LMHEAD, &[hs], g.rows);
+            if !g.direct {
+                let mut a = RowCopyArgs {
+                    src_off: b.yd,
+                    dst_off: b.lg,
+                    words: vp as u32,
+                    src_stride: vp as u32,
+                    dst_stride: vp as u32,
+                    nspan: g.copies.len() as u32,
+                    pad: [0; 2],
+                    sp: [RowCopySpan::default(); MAX_SPANS],
+                };
+                a.sp[..g.copies.len()].copy_from_slice(&g.copies);
+                let max_rows = g.copies.iter().map(|c| c.rows as usize).max().unwrap_or(0);
+                // barrier after: argmax reads b.lg, and the next GEMM rewrites the scratch
+                self.go(e, C_LMHEAD, "k_rowcopy", &a, (vp.div_ceil(256), max_rows, g.copies.len()), 256);
+            }
+        }
+        true
     }
 
     /// Output depth-mix + LM-head projection for `n` decode lanes into `lg_off` (`ldo = vocab_pad`).

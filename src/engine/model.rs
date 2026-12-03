@@ -271,6 +271,7 @@ impl PreparedModel {
             sep_comb: !super::switches::env("INK_FUSE_COMB"),
             sep_topk: super::switches::env("INK_SEP_TOPK"),
             tail: std::cell::Cell::new(!super::switches::env("INK_NO_TAIL")),
+            per_span_logits: std::cell::Cell::new(super::switches::env("INK_PER_SPAN_LOGITS")),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx: self.max_ctx, n_vocab: self.n_vocab,
