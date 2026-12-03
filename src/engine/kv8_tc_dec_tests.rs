@@ -91,11 +91,14 @@ fn scaled_row(fmt: Fmt, rng: &mut Rng, mag: f32) -> (Vec<u8>, Vec<f32>) {
     }
 }
 
-fn floats<'a>(b: &'a Buf, off: usize, n: usize) -> &'a mut [f32] {
+/// `n` floats of a shared-storage buffer from word `off` (the GPU is idle between dispatches here).
+#[allow(clippy::mut_from_ref)]
+fn floats(b: &Buf, off: usize, n: usize) -> &mut [f32] {
     unsafe { std::slice::from_raw_parts_mut(b.contents().as_ptr().cast::<f32>().add(off), n) }
 }
 
-fn bytes_of<'a>(b: &'a Buf, off: usize, n: usize) -> &'a mut [u8] {
+#[allow(clippy::mut_from_ref)]
+fn bytes_of(b: &Buf, off: usize, n: usize) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(b.contents().as_ptr().cast::<u8>().add(off), n) }
 }
 
@@ -397,7 +400,7 @@ fn kv8_tc_dec_layer2_matches_k_attn_and_stores_the_same_row() {
         let gpu = fmt.gpu();
         let rb = fmt.row_bytes();
         for (case, pos, window, kps) in [("full", 777usize, false, 256usize), ("window", 2100, true, 64)] {
-            let mut rng = Rng(0x4c32_6465_63 ^ pos as u64 ^ ((fmt == Fmt::Kv8) as u64) << 40);
+            let mut rng = Rng(0x004c_3264_6563 ^ pos as u64 ^ ((fmt == Fmt::Kv8) as u64) << 40);
             let first_pos = if window { pos + 1 - EXT } else { 0 };
             let cap = (pos + 1).div_ceil(64) * 64;
             let nsplit = pos / kps - first_pos / kps + 1;
