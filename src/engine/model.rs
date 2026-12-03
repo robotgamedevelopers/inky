@@ -171,7 +171,12 @@ impl PreparedModel {
         let kv_header = if kv4 {
             format!("#define KV4 1\n#define KV4_DC_OFF {k_dc_rot_off}u\n")
         } else if kv8 {
-            "#define KV8 1\n".to_string()
+            let on = |name: &str| super::dev_switch(std::env::var(name).ok().as_deref());
+            let softmax = super::tc_softmax_defines(kv8, on("INK_TC_EXP2"), on("INK_TC_LAZY_RESCALE"));
+            if !softmax.is_empty() {
+                eprintln!("[inky] tensor-core prefill softmax reordered: {}", softmax.trim_end().replace('\n', ", "));
+            }
+            format!("#define KV8 1\n{softmax}")
         } else {
             String::new()
         };

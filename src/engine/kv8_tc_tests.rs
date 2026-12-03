@@ -1519,6 +1519,54 @@ fn kv8_tc_prefill_attention_is_bit_identical_to_the_split_major_grid_and_separat
     }
 }
 
+// ---- FP16 and KV4 caches for `k_attn_tc_fixed_blk`, model-free
+
+/// A paged FP16 or KV4 (`kv4`) cache of `n` positions of random rows, every block in one slab: (slab, block table).
+fn other_format_slab(gpu: &Gpu, n: usize, kv4: bool, rng: &mut Rng) -> (Buf, Buf) {
+    let row_bytes = if kv4 { crate::blocks::KV4_ROW_BYTES as usize } else { 2 * HD };
+    let n_blks = n.div_ceil(BLOCK);
+    let pass_bytes = 2 * NKV * BLOCK * row_bytes;
+    let (slab, bt) = (gpu.buffer(n_blks * pass_bytes), gpu.buffer(n_blks * 8));
+    unsafe {
+        let table = std::slice::from_raw_parts_mut(bt.contents().as_ptr().cast::<u64>(), n_blks);
+        table.iter_mut().enumerate().for_each(|(b, e)| *e = (b * pass_bytes) as u64);
+        let bytes = std::slice::from_raw_parts_mut(slab.contents().as_ptr().cast::<u8>(), n_blks * pass_bytes);
+        for row in bytes.chunks_mut(row_bytes) {
+            if kv4 {
+                row[..64].iter_mut().for_each(|b| *b = rng.next() as u8);
+                row[64..].copy_from_slice(&f32_to_f16_bits(0.05 + rng.unit().abs() * 0.8).to_le_bytes());
+            } else {
+                row.chunks_mut(2).for_each(|h| h.copy_from_slice(&f32_to_f16_bits(rng.unit() * 0.9).to_le_bytes()));
+            }
+        }
+    }
+    (slab, bt)
+}
+
+/// One `k_attn_tc_fixed_blk` batch over an `other_format_slab` cache into partial region `part`, on the grid the
+/// engine dispatches for the format. Returns the GPU seconds of the command buffer.
+fn attend_other_format(gpu: &Gpu, pb: &Buf, arena: &Arena, part: usize, case: &Case, kv4: bool, slab: &(Buf, Buf)) -> f64 {
+    let (tg_rows, grid_x) = prefill_attn_grid(true, case.swa, case.end(), case.budget as u32, arena.nsplit);
+    let args = PreparedAttnArgs { k_base: 0, tg_rows: tg_rows as u32, ..arena.args(case, part) };
+    let cb = gpu.cmd();
+    let e = Enc::new(&cb);
+    e.buf(pb, 0, 1);
+    e.buf(&arena.buf, 0, 2);
+    e.buf(&slab.0, 0, 3);
+    e.bytes(&args, 5);
+    e.buf(&slab.1, 0, 8);
+    for i in [10, 11, 12] {
+        e.buf(&slab.0, 0, i);
+    }
+    e.pso(&gpu.pso("k_attn_tc_fixed_blk"));
+    e.dispatch(tc_attn_dispatch_grid(kv4, grid_x, case.nrows, tg_rows), 96);
+    e.end();
+    cb.commit();
+    cb.waitUntilCompleted();
+    Engine::assert_cmd_ok(&cb, "k_attn_tc_fixed_blk");
+    cb.GPUEndTime() - cb.GPUStartTime()
+}
+
 // ---- planted slips: the checks above have to object to each
 
 /// `text` with its one occurrence of `find` replaced. A slip that no longer applies is a failure, not a pass.
@@ -1887,46 +1935,12 @@ fn kv8_tc_prefill_attention_microbench() {
         assert_eq!(differing_values(&case, arena.part(1), arena.part(2), arena.nsplit), 0, "bench at {depth}: interior path");
 
         // the same shape for the other cache formats, for scale: random rows in their own layouts
-        let other = |gpu: &Gpu, row_bytes: usize, fill: &mut dyn FnMut(&mut [u8])| -> f64 {
-            let n_blks = n.div_ceil(BLOCK);
-            let pass_bytes = 2 * NKV * BLOCK * row_bytes;
-            let (slab, bt) = (gpu.buffer(n_blks * pass_bytes), gpu.buffer(n_blks * 8));
-            unsafe {
-                let table = std::slice::from_raw_parts_mut(bt.contents().as_ptr().cast::<u64>(), n_blks);
-                table.iter_mut().enumerate().for_each(|(b, e)| *e = (b * pass_bytes) as u64);
-                let bytes = std::slice::from_raw_parts_mut(slab.contents().as_ptr().cast::<u8>(), n_blks * pass_bytes);
-                bytes.chunks_mut(row_bytes).for_each(&mut *fill);
-            }
-            let (tg_rows, grid_x) = prefill_attn_grid(true, swa, case.end(), 0, arena.nsplit);
-            let args = PreparedAttnArgs { k_base: 0, tg_rows: tg_rows as u32, ..arena.args(&case, 2) };
-            best(&mut || {
-                let cb = gpu.cmd();
-                let e = Enc::new(&cb);
-                e.buf(&pb, 0, 1);
-                e.buf(&arena.buf, 0, 2);
-                e.buf(&slab, 0, 3);
-                e.bytes(&args, 5);
-                e.buf(&bt, 0, 8);
-                for i in [10, 11, 12] {
-                    e.buf(&slab, 0, i);
-                }
-                e.pso(&gpu.pso("k_attn_tc_fixed_blk"));
-                e.dispatch(tc_attn_dispatch_grid(row_bytes == crate::blocks::KV4_ROW_BYTES as usize, grid_x, nrows, tg_rows), 96);
-                e.end();
-                cb.commit();
-                cb.waitUntilCompleted();
-                Engine::assert_cmd_ok(&cb, "k_attn_tc_fixed_blk");
-                cb.GPUEndTime() - cb.GPUStartTime()
-            })
-        };
         let mut r4 = Rng::new(depth as u64);
-        let t_kv4 = other(&kv4, 66, &mut |row| {
-            row[..64].iter_mut().for_each(|b| *b = r4.next() as u8);
-            row[64..].copy_from_slice(&f32_to_f16_bits(0.05 + r4.unit().abs() * 0.8).to_le_bytes());
-        });
-        let t_fp16 = other(&fp16, 2 * HD, &mut |row| {
-            row.chunks_mut(2).for_each(|h| h.copy_from_slice(&f32_to_f16_bits(r4.unit() * 0.9).to_le_bytes()));
-        });
+        let slab4 = other_format_slab(&kv4, n, true, &mut r4);
+        let t_kv4 = best(&mut || attend_other_format(&kv4, &pb, &arena, 2, &case, true, &slab4));
+        drop(slab4);
+        let slab16 = other_format_slab(&fp16, n, false, &mut r4);
+        let t_fp16 = best(&mut || attend_other_format(&fp16, &pb, &arena, 2, &case, false, &slab16));
         let cell = |t: f64| format!("{:.2} ({:.0})", t * 1e3, nrows as f64 / t);
         eprintln!(
             "[kv8-tc bench] {:<22} {:>18} {:>18} {:>18} {:>18} {:>18}   kv8 tensor/simdgroup speed x{:.2}",
@@ -2001,3 +2015,224 @@ fn kv8_writer_parity_catches_a_planted_decode_slip() {
     assert!(msg.contains("k_kvprep_b_blk vs k_kvprep_dec mismatch"), "caught for another reason: {msg}");
 }
 mod sparse_prefill;
+
+
+// ---- the online softmax of the tensor-core kernels (`tc_softmax_row`, `tc_softmax_finish` in `prefill.metal`)
+
+/// The per-row softmax the kernels ran before the row bookkeeping moved to one lane per row: every lane works out
+/// every row's `alpha`, and the `O *= alpha` and zeroing passes always run.
+const EAGER_SOFTMAX: &str = "#define TC_ATT_EAGER_SOFTMAX 1\n";
+
+/// The KV8 builds of the two float reorderings, each alone and both together, as `model.rs` compiles them.
+fn softmax_reorderings() -> [(&'static str, String); 3] {
+    [
+        ("exp2", tc_softmax_defines(true, true, false)),
+        ("lazy rescale", tc_softmax_defines(true, false, true)),
+        ("exp2 + lazy rescale", tc_softmax_defines(true, true, true)),
+    ]
+}
+
+#[test]
+fn tc_softmax_reorderings_are_kv8_only_off_by_default_and_one_define_each() {
+    assert_eq!(tc_softmax_defines(true, false, false), "", "the default build reorders nothing");
+    for (exp2, lazy) in [(false, false), (true, false), (false, true), (true, true)] {
+        assert_eq!(tc_softmax_defines(false, exp2, lazy), "", "FP16 and KV4 never take a reordering");
+    }
+    assert_eq!(tc_softmax_defines(true, true, false), "#define TC_ATT_EXP2 1\n");
+    assert_eq!(tc_softmax_defines(true, false, true), "#define TC_ATT_LAZY_RESCALE 1\n");
+    assert_eq!(tc_softmax_defines(true, true, true), "#define TC_ATT_EXP2 1\n#define TC_ATT_LAZY_RESCALE 1\n");
+    for (v, on) in [(None, false), (Some(""), false), (Some("0"), false), (Some("1"), true), (Some("yes"), true)] {
+        assert_eq!(dev_switch(v), on, "{v:?}");
+    }
+    // the kernels refuse a reordering outside KV8, and the exact softmax sits behind none of these defines
+    let src = include_str!("../prefill.metal");
+    assert!(src.contains("#if (defined(TC_ATT_EXP2) || defined(TC_ATT_LAZY_RESCALE)) && !defined(KV8)\n#error"));
+    let model = include_str!("model.rs");
+    assert_eq!(model.matches("INK_TC_EXP2").count(), 1);
+    assert_eq!(model.matches("INK_TC_LAZY_RESCALE").count(), 1);
+    assert!(prefill_tc_attn(true, false, false) && !prefill_tc_attn(true, true, false), "no tensor-core prefill in --exact");
+}
+
+#[test]
+#[ignore = "requires a Metal 4 GPU with MetalPerformancePrimitives"]
+fn tc_prefill_softmax_is_bit_identical_to_the_per_row_softmax() {
+    // KV8, both layers, every case: the engine build against the per-row softmax.
+    let tc = ["k_attn_tc_fixed_blk", "k_attn_tc_fixed_b"];
+    let (now, was) = (kv8_gpu("", &tc), kv8_gpu(EAGER_SOFTMAX, &tc));
+    let mut rng = Rng::new(0x50f7_3a8);
+    let relb = random_relbias(&mut rng);
+    let pb = relbias_buffer(&now, &relb);
+    let deeper = Case::full("full: 12,000 keys deep", 12000, 48);
+    let window_deep = Case::window("window: 9,000 keys deep", 9000, 40);
+    let mut compared = 0usize;
+    for case in CASES.iter().chain([&DEEP, &deeper, &window_deep]) {
+        let cache = Cache::random(case.end(), &mut rng);
+        let qs = Queries::random(case.nrows, &mut rng);
+        let (paged, flat) = (Paged::new(&now, &cache, case), Flat::new(&now, &cache, case));
+        let arena = Arena::new(&now, case, &qs, 4);
+        for layer in 0..2 {
+            let store = if layer == 0 { Store::Paged(&paged) } else { Store::Flat(&flat) };
+            attend(&now, &pb, &arena, layer, case, &store, true);
+            attend(&was, &pb, &arena, 2 + layer, case, &store, true);
+            assert_slots_written("now", case, arena.part(layer), arena.nsplit);
+            assert_slots_written("per-row softmax", case, arena.part(2 + layer), arena.nsplit);
+            let n = differing_values(case, arena.part(layer), arena.part(2 + layer), arena.nsplit);
+            assert_eq!(n, 0, "kv8 {}: Layer {}: {n} values differ from the per-row softmax", case.name, 3 - layer);
+            compared += case.nrows;
+        }
+    }
+    eprintln!("[tc softmax] kv8: {compared} rows x layers bit-identical to the per-row softmax");
+
+    // FP16 and KV4 through the Layer 3 kernel, on their own grids.
+    let base = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    for kv4 in [false, true] {
+        let fmt = if kv4 { "#define KV4 1\n#define KV4_DC_OFF 256u\n" } else { "" };
+        let mname = if kv4 { "kv4" } else { "fp16" };
+        let now = Gpu::new(&format!("{fmt}{base}"), &["k_attn_tc_fixed_blk"]);
+        let was = Gpu::new(&format!("{fmt}{EAGER_SOFTMAX}{base}"), &["k_attn_tc_fixed_blk"]);
+        for case in [CASES[2], CASES[5], CASES[6], CASES[10], CASES[11], DEEP, deeper, window_deep] {
+            let qs = Queries::random(case.nrows, &mut rng);
+            let arena = Arena::new(&now, &case, &qs, 2);
+            let slab = other_format_slab(&now, case.end(), kv4, &mut rng);
+            attend_other_format(&now, &pb, &arena, 0, &case, kv4, &slab);
+            attend_other_format(&was, &pb, &arena, 1, &case, kv4, &slab);
+            assert_slots_written(mname, &case, arena.part(0), arena.nsplit);
+            let n = differing_values(&case, arena.part(0), arena.part(1), arena.nsplit);
+            assert_eq!(n, 0, "{mname} {}: {n} values differ from the per-row softmax", case.name);
+        }
+        eprintln!("[tc softmax] {mname}: bit-identical to the per-row softmax");
+    }
+    // FP16 and KV4 through the Layer 2 kernel: `k_attn_tc_fixed_b` runs the same softmax text (one helper), and the
+    // grid test above runs it against its own old build; the census below shows the two kernels carry the same calls.
+    let src = include_str!("../prefill.metal");
+    assert_eq!(src.matches("tc_softmax_finish(acc, nr, lane, m_row[sg], l_row[sg], alpha_row[sg]);").count(), 2);
+    assert_eq!(src.matches("if (passes & 1u) {").count(), 2);
+    assert_eq!(src.matches("if (passes & 2u) {").count(), 2);
+}
+
+/// Largest distance in units in the last place between two attention outputs rounded to `f32`.
+fn max_ulp(a: &[f64], b: &[f64]) -> u64 {
+    let ordered = |x: f64| {
+        let b = (x as f32).to_bits() as i64;
+        if b < 0x8000_0000 { b } else { 0x8000_0000 - b }
+    };
+    a.iter().zip(b).map(|(&a, &b)| ordered(a).abs_diff(ordered(b))).max().unwrap_or(0)
+}
+
+#[test]
+#[ignore = "requires a Metal 4 GPU with MetalPerformancePrimitives"]
+fn tc_prefill_softmax_reorderings_stay_within_float_rounding_of_the_exact_order() {
+    // Each reordering against the engine's KV8 build on the attention output after the split combine, and both
+    // against the double-precision reference. Bounds: max relative difference 2e-6 of a row's largest output, the
+    // reference bound the kernels already meet (`MAX_REL`).
+    let tc = ["k_attn_tc_fixed_blk", "k_attn_tc_fixed_b"];
+    let now = kv8_gpu("", &tc);
+    let builds: Vec<(&str, Gpu)> = softmax_reorderings().into_iter().map(|(name, d)| (name, kv8_gpu(&d, &tc))).collect();
+    let mut rng = Rng::new(0xe4b2);
+    let relb = random_relbias(&mut rng);
+    let pb = relbias_buffer(&now, &relb);
+    let mut worst = vec![(0.0f64, 0.0f64, 0u64); builds.len()];
+    let deeper = Case::full("full: 12,000 keys deep", 12000, 48);
+    for (ci, case) in CASES.iter().chain([&DEEP, &deeper]).enumerate() {
+        let cache = Cache::random(case.end(), &mut rng);
+        let qs = Queries::random(case.nrows, &mut rng);
+        let (paged, flat) = (Paged::new(&now, &cache, case), Flat::new(&now, &cache, case));
+        let arena = Arena::new(&now, case, &qs, 2 * (builds.len() + 1));
+        let want = (ci <= CASES.len()).then(|| reference(case, &cache, &qs, &relb));
+        for layer in 0..2 {
+            let store = if layer == 0 { Store::Paged(&paged) } else { Store::Flat(&flat) };
+            attend(&now, &pb, &arena, layer, case, &store, true);
+            let base = combine(case, arena.part(layer), arena.nsplit);
+            for (b, (name, gpu)) in builds.iter().enumerate() {
+                let part = 2 * (b + 1) + layer;
+                attend(gpu, &pb, &arena, part, case, &store, true);
+                assert_slots_written(name, case, arena.part(part), arena.nsplit);
+                let got = combine(case, arena.part(part), arena.nsplit);
+                let (abs, rel) = difference(&got, &base);
+                let ulp = max_ulp(&got, &base);
+                assert!(rel <= 2e-6, "{name}: {}: Layer {}: {rel:.3e} rel ({abs:.3e} abs, {ulp} ULP) from the exact order", case.name, 3 - layer);
+                if let Some(want) = &want {
+                    let (_, rel_ref) = difference(&got, want);
+                    assert!(rel_ref <= MAX_REL, "{name}: {}: {rel_ref:.3e} rel from the reference", case.name);
+                }
+                let w = &mut worst[b];
+                *w = (w.0.max(abs), w.1.max(rel), w.2.max(ulp));
+            }
+        }
+    }
+    for ((name, _), (abs, rel, ulp)) in builds.iter().zip(&worst) {
+        eprintln!("[tc softmax] {name:<20} vs the exact order: max abs {abs:.3e}, max rel {rel:.3e}, max {ulp} ULP");
+        assert!(*ulp > 0, "{name}: no bit moved, so the build did not take the define");
+    }
+}
+
+/// GPU time of the tensor-core prefill attention under each softmax build, model-free, mirrored rounds (A B C .. then
+/// .. C B A), the median of each build. 64 query rows x 24 heads at the depths of a long prompt's last chunk. Run with
+/// `--nocapture`. The numbers say which change pays on the GPU it runs on; M5 numbers come from an M5.
+#[test]
+#[ignore = "requires a Metal 4 GPU with MetalPerformancePrimitives"]
+fn tc_prefill_softmax_microbench() {
+    let tc = ["k_attn_tc_fixed_blk"];
+    let mut kv8_builds: Vec<(String, Gpu)> = vec![("per-row (before)".into(), kv8_gpu(EAGER_SOFTMAX, &tc)), ("row-parallel (now)".into(), kv8_gpu("", &tc))];
+    for (name, d) in softmax_reorderings() {
+        kv8_builds.push((name.to_string(), kv8_gpu(&d, &tc)));
+    }
+    let base = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let fp16_builds = [("fp16 per-row".to_string(), Gpu::new(&format!("{EAGER_SOFTMAX}{base}"), &tc)), ("fp16 now".to_string(), Gpu::new(&base, &tc))];
+    let rounds: usize = std::env::var("INK_SOFTMAX_BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
+    let mut rng = Rng::new(0x50f7);
+    let relb: Vec<f32> = (0..(EXT + 1) * NREL).map(|_| rng.unit() * 0.25).collect();
+    let pb = relbias_buffer(&kv8_builds[0].1, &relb);
+    let nrows = 64;
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    // mirrored rounds over `n` builds: each round runs every build once, odd rounds in reverse
+    let mirrored = |n: usize, run: &mut dyn FnMut(usize) -> f64| -> Vec<f64> {
+        let mut t = vec![Vec::new(); n];
+        for round in 0..rounds {
+            for k in 0..n {
+                let b = if round % 2 == 0 { k } else { n - 1 - k };
+                t[b].push(run(b));
+            }
+        }
+        t.into_iter().map(median).collect()
+    };
+    for (swa, depth) in [(false, 4096usize), (false, 20480), (false, 32768), (false, 61440), (false, 102400), (true, 20480)] {
+        let case = Case { name: "bench", swa, pos0: depth - nrows, nrows, budget: 0 };
+        let n = case.end();
+        let mut cache = Cache::new(n);
+        let lo = case.first_live_key() / BLOCK * BLOCK;
+        for chunk in cache.kv.chunks_mut(8) {
+            chunk.copy_from_slice(&rng.next().to_le_bytes().map(|b| b as i8));
+        }
+        for plane in 0..2 {
+            for g in 0..NKV {
+                for pos in lo..n {
+                    let code = 88 + (rng.next() % 24) as u32;
+                    let at = ((plane * NKV + g) * n + pos) * HD;
+                    for (i, b) in cache.kv[at..at + 8].iter_mut().enumerate() {
+                        *b = (*b & !1) | ((code >> (7 - i)) & 1) as i8;
+                    }
+                }
+            }
+        }
+        let qs = Queries::random(nrows, &mut rng);
+        let arena = Arena::new(&kv8_builds[0].1, &case, &qs, kv8_builds.len());
+        let paged = Paged::new(&kv8_builds[0].1, &cache, &case);
+        let store = Store::Paged(&paged);
+        let t8 = mirrored(kv8_builds.len(), &mut |b| attend(&kv8_builds[b].1, &pb, &arena, b, &case, &store, true));
+        assert_eq!(differing_values(&case, arena.part(0), arena.part(1), arena.nsplit), 0, "bench at {depth}: now vs per-row");
+        drop(paged);
+        let slab = other_format_slab(&fp16_builds[0].1, n, false, &mut rng);
+        let t16 = mirrored(2, &mut |b| attend_other_format(&fp16_builds[b].1, &pb, &arena, b, &case, false, &slab));
+        let at = format!("{} at {depth}", if swa { "window" } else { "full" });
+        for (b, (name, _)) in kv8_builds.iter().enumerate() {
+            eprintln!("[tc softmax bench] {at:<16} kv8 {name:<22} {:>8.3} ms  x{:.3} vs per-row", t8[b] * 1e3, t8[0] / t8[b]);
+        }
+        for (b, (name, _)) in fp16_builds.iter().enumerate() {
+            eprintln!("[tc softmax bench] {at:<16} {name:<26} {:>8.3} ms  x{:.3} vs per-row", t16[b] * 1e3, t16[0] / t16[b]);
+        }
+    }
+}

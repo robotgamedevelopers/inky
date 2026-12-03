@@ -204,6 +204,24 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "engine::lora_tests::lora_off_is_bit_identical_and_on_moves_prefill_and_decode_alike",
         ),
         (
+            "src/engine/kv8_tc_tests.rs",
+            "tc_prefill_softmax_is_bit_identical_to_the_per_row_softmax",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::tc_prefill_softmax_is_bit_identical_to_the_per_row_softmax",
+        ),
+        (
+            "src/engine/kv8_tc_tests.rs",
+            "tc_prefill_softmax_microbench",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::tc_prefill_softmax_microbench",
+        ),
+        (
+            "src/engine/kv8_tc_tests.rs",
+            "tc_prefill_softmax_reorderings_stay_within_float_rounding_of_the_exact_order",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::tc_prefill_softmax_reorderings_stay_within_float_rounding_of_the_exact_order",
+        ),
+        (
             "src/engine/tests.rs",
             "debug_single_token_decode_native_checkpoint",
             "tests/nightly.sh",
