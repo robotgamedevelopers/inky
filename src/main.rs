@@ -3293,6 +3293,17 @@ fn check(o: &Opts) -> Result<(), String> {
         if dump.is_some() && pos >= first_dumped {
             dumped.extend(raw.iter().flat_map(|&x| softcap(x, eng.effective_sampler_softcap(0)).to_le_bytes()));
         }
+        // dev: INK_CHECK_DUMP_RAW=FILE appends every checked step's raw logits (f32 LE, one row per step) to FILE
+        if let Ok(path) = std::env::var("INK_CHECK_DUMP_RAW") {
+            use std::io::Write;
+            let bytes: Vec<u8> = raw.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(&bytes))
+                .map_err(|err| format!("{path}: {err}"))?;
+        }
         if !compare || pos < first_ref {
             continue;
         }
