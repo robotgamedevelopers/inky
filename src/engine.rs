@@ -11716,12 +11716,42 @@ impl<'a> Run<'a> {
                             }
                             continue;
                         }
+                        // 300 + b: rotate by the orthonormal Walsh-Hadamard transform, round per vector to b bits, rotate back
+                        // (what a rotated per-vector cache would cost; dot products survive the rotation)
+                        let (rot, lv) = if (300..400).contains(&bits) {
+                            (true, ((1u32 << (bits - 301)) - 1) as f32)
+                        } else {
+                            (false, lv)
+                        };
+                        let fwht = |x: &mut [f32]| {
+                            let mut h = 1;
+                            while h < x.len() {
+                                for i in (0..x.len()).step_by(2 * h) {
+                                    for j in i..i + h {
+                                        let (a, b) = (x[j], x[j + h]);
+                                        x[j] = a + b;
+                                        x[j + h] = a - b;
+                                    }
+                                }
+                                h *= 2;
+                            }
+                            let n = (x.len() as f32).sqrt();
+                            x.iter_mut().for_each(|y| *y /= n);
+                        };
+                        let mut v = v;
+                        if rot {
+                            fwht(&mut v);
+                        }
                         let mx = v.iter().fold(0f32, |a, x| a.max(x.abs()));
                         if mx == 0.0 {
                             continue;
                         }
-                        for (r, x) in row.iter_mut().zip(&v) {
-                            *r = f2h((x / mx * lv).round() * mx / lv);
+                        let mut q: Vec<f32> = v.iter().map(|x| (x / mx * lv).round() * mx / lv).collect();
+                        if rot {
+                            fwht(&mut q);
+                        }
+                        for (r, x) in row.iter_mut().zip(&q) {
+                            *r = f2h(*x);
                         }
                     }
                 }
