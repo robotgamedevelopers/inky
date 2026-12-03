@@ -586,7 +586,7 @@ fn sparse_verify_is_lossless_against_sparse_decode_and_keeps_sketches_exact_on_m
     // (4 anchors + 4 top-k + 16 recent) * 64 = 1,536 keys pass through; every row below is past that.
     assert!(!eng.sparse_plan_at(pf_end).passthrough);
     const GEN: usize = 96;
-    let argmax = |v: &[f32]| crate::sampler::checked_argmax(v).unwrap() as u32;
+    let argmax = |v: &[f32]| crate::sampler::checked_argmax(v).unwrap();
     let mut failures: Vec<String> = Vec::new();
 
     for paged in [false, true] {
@@ -810,7 +810,7 @@ fn sparse_verify_rows_are_bit_identical_however_many_share_a_step() {
         eng.wait_step(&cb, "verify 1", pos).unwrap();
         let lg = eng.span_logits(0).to_vec();
         eng.rollback_verify(&a, 0, 1);
-        let t = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+        let t = crate::sampler::checked_argmax(&lg).unwrap();
         eng.on(&a).set_tokens(pos + 1, &[t]);
         toks.push(t);
         chain.push(lg);

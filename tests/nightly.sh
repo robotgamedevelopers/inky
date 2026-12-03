@@ -90,6 +90,10 @@ for m5_test in \
     engine::tests::sparse_topk_layer2_step_encoded_ahead_matches_step_by_step_on_m5 \
     engine::tests::sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5 \
     engine::tests::sub4bit_quant_metal_kernels_match_cpu_and_save_bytes \
+    engine::verify_sparse_tests::sparse_verify_is_lossless_against_sparse_decode_and_keeps_sketches_exact_on_m5 \
+    engine::verify_sparse_tests::sparse_verify_rows_are_bit_identical_however_many_share_a_step \
+    engine::verify_sparse_tests::verify_controller_down_gemm_decode_sized_matches_prefill_bit_for_bit \
+    engine::verify_sparse_tests::verify_row_combine_matches_the_decode_combine_bit_for_bit \
     engine::tests::sub4bit_quant_real_model_lmhead_logits_cosine_and_top1_on_m5 \
     serve::block_cache::tests::spill_model::kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate \
     serve::tests::kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5 \

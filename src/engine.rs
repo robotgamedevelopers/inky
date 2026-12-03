@@ -7987,7 +7987,6 @@ impl Engine {
         assert!(spans.iter().all(|s| s.t == 1));
         self.encode_spans_x(cb, spans, true, None, false, true, None, Some(&vec![0.0; spans.len()]), Some(dry_coda), 0);
     }
-    #[allow(clippy::too_many_arguments)]
     /// A verify step with `--sparse-topk`: plan its sparse rows ([`plan_verify_sparse_rows`]), upload their decode
     /// tasks, and bring every far block's sketch up to date first, as a decode step does before it scores. Far blocks
     /// lie wholly before each span's `p0`, so their rows are final; the blocks the span writes are rebuilt by every
@@ -8207,6 +8206,7 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_spans_x(
         &self,
         cb: &CmdBuf,
