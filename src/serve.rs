@@ -14674,19 +14674,23 @@ mod tests {
         };
         // the default configuration starts under the requirement: only the measured TC-decode default is off
         assert!(fast_path_verdict(&crate::engine::fast_paths::report(&i), env(&[("INK_REQUIRE_FAST_PATHS", "1")])).is_ok());
+        // --kv8 with tensor-core decode asked for has its kernels and starts under the requirement too
         i.kv8 = true;
         i.env.tc_attn_dec = true;
+        assert!(fast_path_verdict(&crate::engine::fast_paths::report(&i), env(&[("INK_REQUIRE_FAST_PATHS", "1")])).is_ok());
+        // an expert format without specialised decode kernels is a gated path
+        i.expert_types = vec![(crate::gguf::T_NV4, crate::gguf::T_NV4)];
         let r = crate::engine::fast_paths::report(&i);
         let (lines, err) = fast_path_verdict(&r, env(&[("INK_REQUIRE_FAST_PATHS", "1")])).unwrap_err();
-        assert!(err.contains("refusing to start") && err.contains("tc_decode_attn"), "{err}");
-        assert!(lines.iter().any(|l| l.contains("!! OFF  tc_decode_attn")), "{lines:?}");
+        assert!(err.contains("refusing to start") && err.contains("moe_decode_specialised"), "{err}");
+        assert!(lines.iter().any(|l| l.contains("!! OFF  moe_decode_specialised")), "{lines:?}");
         let (json, _) = fast_path_verdict(
             &r,
-            env(&[("INK_REQUIRE_FAST_PATHS", "1"), ("INK_FAST_PATH_OPT_OUT", "tc_decode_attn")]),
+            env(&[("INK_REQUIRE_FAST_PATHS", "1"), ("INK_FAST_PATH_OPT_OUT", "moe_decode_specialised")]),
         )
         .unwrap();
         assert_eq!(json["unaccepted"], json!([]));
-        assert_eq!(json["opt_out"], json!(["tc_decode_attn"]));
+        assert_eq!(json["opt_out"], json!(["moe_decode_specialised"]));
         // without the requirement it warns and starts
         assert!(fast_path_verdict(&r, env(&[])).is_ok());
         let (_, err) = fast_path_verdict(&r, env(&[("INK_FAST_PATH_OPT_OUT", "nope")])).unwrap_err();
