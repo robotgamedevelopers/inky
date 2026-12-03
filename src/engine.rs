@@ -9290,7 +9290,7 @@ impl Engine {
                         pad: [0; 3],
                     };
                     if tc_attn {
-                        self.go(e, C_ATTN, "k_attn_tc_fixed_blk", &args, tc_attn_dispatch_grid(nsplit_grid, bn, tg_rows), 96);
+                        self.go(e, C_ATTN, "k_attn_tc_fixed_blk", &args, tc_attn_dispatch_grid(self.kv4, nsplit_grid, bn, tg_rows), 96);
                     } else {
                         self.go(e, C_ATTN, "k_attn_fixed_b_blk", &args, (nsplit, NKV, bn.div_ceil(tg_rows)), 128);
                     }
@@ -9474,7 +9474,7 @@ impl Engine {
                     pad: [0; 3],
                 };
                 if tc_attn {
-                    self.go(e, C_ATTN, "k_attn_tc_fixed_b", &args, tc_attn_dispatch_grid(nsplit_grid, bn, tg_rows), 96);
+                    self.go(e, C_ATTN, "k_attn_tc_fixed_b", &args, tc_attn_dispatch_grid(self.kv4, nsplit_grid, bn, tg_rows), 96);
                 } else {
                     self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
                 }
@@ -12153,12 +12153,18 @@ pub const fn prefill_attn_grid(tc_attn: bool, swa: bool, span_end: usize, full_b
     (tg_rows, nsplit_grid)
 }
 
-/// Threadgroup grid of `k_attn_tc_fixed_b` / `k_attn_tc_fixed_blk`: (query row blocks, KV heads, split columns).
-/// The row block is the fastest axis, so the row blocks that read one K/V split of a head run together and share
-/// it through the cache. Threadgroups write disjoint partial slots, so the order is free: bit-identical output.
+/// Threadgroup grid of `k_attn_tc_fixed_b` / `k_attn_tc_fixed_blk`. FP16 and KV8: (query row blocks, KV heads,
+/// split columns), the row block fastest so the row blocks that read one K/V split of a head run together and share
+/// it through the cache. KV4 (`kv4`): (split columns, KV heads, query row blocks), where the row-major grid measured
+/// slower on M5; the kernels decode `threadgroup_position_in_grid` to match (`#if ... defined(KV4)`).
+/// Threadgroups write disjoint partial slots, so the order is free: bit-identical output either way.
 #[inline]
-pub const fn tc_attn_dispatch_grid(nsplit_grid: usize, nrows: usize, tg_rows: usize) -> (usize, usize, usize) {
-    (nrows.div_ceil(tg_rows), NKV, nsplit_grid)
+pub const fn tc_attn_dispatch_grid(kv4: bool, nsplit_grid: usize, nrows: usize, tg_rows: usize) -> (usize, usize, usize) {
+    if kv4 {
+        (nsplit_grid, NKV, nrows.div_ceil(tg_rows))
+    } else {
+        (nrows.div_ceil(tg_rows), NKV, nsplit_grid)
+    }
 }
 
 /// Reserved split stride of a span ending at `span_end` (`specs/SplitArena.tla` `NSplitOf`), with the extra

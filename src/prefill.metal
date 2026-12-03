@@ -2662,12 +2662,14 @@ kernel void k_attn_h_blk(device const uchar * PB [[buffer(1)]], device float * A
 // All three cache modes (`FP16`, `KV8`, `KV4`) share `tc_interior_bounds` (`#define TC_KV8_NO_INTERIOR` compiles it
 // out for 0-ULP equivalence tests).
 //
-// Grid of `k_attn_tc_fixed_blk` / `k_attn_tc_fixed_b`: (query row block `x`, KV head `y`, split column `z`)
-// (`tc_attn_dispatch_grid` in `engine.rs`). Row blocks are the fastest axis so the row blocks that read the same
-// K/V split of a head are dispatched together and share it through the cache instead of re-reading it from DRAM.
-// Threadgroups never communicate: each writes its own partial slots and `k_attn_fixed_combine` (a later dispatch)
-// folds them in slot order, so the order the grid runs in cannot change a bit. `#define TC_ATT_GRID_SPLIT_X`
-// restores the old split-major grid (`x` split, `z` row block) for the 0-ULP before/after test.
+// Grid of `k_attn_tc_fixed_blk` / `k_attn_tc_fixed_b` (`tc_attn_dispatch_grid` in `engine.rs`), per cache format:
+// FP16 and KV8 run (query row block `x`, KV head `y`, split column `z`): row blocks are the fastest axis so the row
+// blocks that read the same K/V split of a head are dispatched together and share it through the cache instead of
+// re-reading it from DRAM (1.08-1.09x on M5 at 20K-60K under KV8). KV4 keeps the split-major grid (split column
+// `x`, KV head `y`, row block `z`): it stages and dequantizes its K/V in threadgroup memory, and the row-major grid
+// measured 2-2.4% slower there. Threadgroups never communicate: each writes its own partial slots and
+// `k_attn_fixed_combine` (a later dispatch) folds them in slot order, so the order the grid runs in cannot change a
+// bit. `#define TC_ATT_GRID_SPLIT_X` puts FP16 and KV8 back on the split-major grid for the 0-ULP before/after test.
 //
 // Outside `KV4`, the score tile S and the weight tile P share one `float [16][32]` tile per simdgroup (6.7 KB of
 // threadgroup memory instead of 12.9 KB): lane `j` reads S[r][j] and then writes P[r][j] to the same word, no
@@ -2798,7 +2800,7 @@ kernel void k_attn_tc_fixed_blk(
 #ifndef KV4
     (void) tid;
 #endif
-#ifdef TC_ATT_GRID_SPLIT_X
+#if defined(TC_ATT_GRID_SPLIT_X) || defined(KV4)
     const uint sx = tg.x, row0 = tg.z * p.tg_rows;
 #else
     const uint sx = tg.z, row0 = tg.x * p.tg_rows;
@@ -3115,7 +3117,7 @@ kernel void k_attn_tc_fixed_b(
 #ifndef KV4
     (void) tid;
 #endif
-#ifdef TC_ATT_GRID_SPLIT_X
+#if defined(TC_ATT_GRID_SPLIT_X) || defined(KV4)
     const uint sx = tg.x, row0 = tg.z * p.tg_rows;
 #else
     const uint sx = tg.z, row0 = tg.x * p.tg_rows;

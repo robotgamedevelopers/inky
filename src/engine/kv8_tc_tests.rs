@@ -141,8 +141,9 @@ fn kv8_scale_code_rides_in_the_low_bits_of_the_first_eight_bytes() {
 //    its last 18 blocks; older entries are cleared). Layer 2 finds it at row `kp - idx0` of one array: `idx0` is 0
 //    in a lane's full cache and `p0 - (EXT + KGUARD)` in the window scratch.
 //
-//    A threadgroup is (split column, KV head, 16 query rows); the GPU grid is (row block `x`, KV head `y`, split
-//    column `z`: `tc_attn_dispatch_grid`), rows fastest so the row blocks of one K/V split run together. Its
+//    A threadgroup is (split column, KV head, 16 query rows); the GPU grid (`tc_attn_dispatch_grid`) is (row block
+//    `x`, KV head `y`, split column `z`) for FP16 and KV8, rows fastest so the row blocks of one K/V split run
+//    together, and (split column `x`, KV head `y`, row block `z`) for KV4. Its
 //    absolute split is the first row's first split plus its split column; each of its rows files that split under
 //    its own local index (absolute split minus the row's first split), so the 16 rows of one threadgroup may write
 //    local slots that differ by one. Within a tile, lane `j` of each simdgroup holds key `kc + j`: column `j` of
@@ -490,12 +491,10 @@ type SlotKeys = ((usize, usize), Vec<(usize, bool)>);
 type TgWork = (Vec<(usize, usize, bool)>, Vec<SlotKeys>);
 
 /// Every threadgroup of one batch on one KV head, in the order the GPU is handed them (a grid is numbered `x`
-/// fastest, then `y`, then `z`), decoded the way the kernels decode `threadgroup_position_in_grid`: on the
-/// row-major grid (`tc_attn_dispatch_grid`) `x` is the row block and `z` the split column; on the old
-/// split-major grid (`TC_ATT_GRID_SPLIT_X`) the other way round. Returns (split column, row block, its work).
-fn tc_dispatch(g: &TcGeom, pos0: usize, nrows: usize, split_major: bool) -> Vec<(usize, usize, Option<TgWork>)> {
-    let grid_x = g.grid_x(pos0 + nrows, Plant::None);
-    let grid = if split_major { (grid_x, NKV, nrows.div_ceil(g.tg_rows)) } else { tc_attn_dispatch_grid(grid_x, nrows, g.tg_rows) };
+/// fastest, then `y`, then `z`), decoded the way the kernels decode `threadgroup_position_in_grid`: row-major
+/// (FP16, KV8) `x` is the row block and `z` the split column; split-major (KV4, or `TC_ATT_GRID_SPLIT_X`) the
+/// other way round. Returns (split column, row block, its work).
+fn tc_dispatch(g: &TcGeom, pos0: usize, nrows: usize, grid: (usize, usize, usize), split_major: bool) -> Vec<(usize, usize, Option<TgWork>)> {
     let mut out = Vec::new();
     for z in 0..grid.2 {
         for y in 0..grid.1 {
@@ -520,7 +519,7 @@ fn tc_dispatch(g: &TcGeom, pos0: usize, nrows: usize, split_major: bool) -> Vec<
 }
 
 #[test]
-fn kv8_tc_row_major_grid_runs_the_same_threadgroups_with_the_row_blocks_of_a_split_together() {
+fn tc_grid_per_format_runs_the_same_threadgroups_row_major_for_fp16_kv8_and_split_major_for_kv4() {
     use std::collections::BTreeMap;
     let (mut grouped_by_old_grid, mut shared_splits) = (0, 0);
     for (g, spans) in [
@@ -531,8 +530,13 @@ fn kv8_tc_row_major_grid_runs_the_same_threadgroups_with_the_row_blocks_of_a_spl
     ] {
         for (pos0, nrows) in spans {
             let what = format!("{g:?} pos0 {pos0} rows {nrows}");
-            let old = tc_dispatch(&g, pos0, nrows, true);
-            let new = tc_dispatch(&g, pos0, nrows, false);
+            let (grid_x, rbs) = (g.grid_x(pos0 + nrows, Plant::None), nrows.div_ceil(g.tg_rows));
+            // the old grid, and the engine's grid per format with the kernels' decode per format
+            let old = tc_dispatch(&g, pos0, nrows, (grid_x, NKV, rbs), true);
+            let new = tc_dispatch(&g, pos0, nrows, tc_attn_dispatch_grid(false, grid_x, nrows, g.tg_rows), false);
+            let kv4 = tc_dispatch(&g, pos0, nrows, tc_attn_dispatch_grid(true, grid_x, nrows, g.tg_rows), true);
+            // KV4 keeps the old grid: the same threadgroups in the same order, doing the same work
+            assert!(kv4 == old, "{what}: KV4 must run the split-major grid unchanged");
             // the same threadgroups, each once: only the order differs
             let by_tg = |d: &[(usize, usize, Option<TgWork>)]| {
                 let mut m = BTreeMap::new();
@@ -556,11 +560,10 @@ fn kv8_tc_row_major_grid_runs_the_same_threadgroups_with_the_row_blocks_of_a_spl
             };
             assert!(by_slot(&old_tgs) == by_slot(&new_tgs), "{what}: a slot's work differs between the grids");
             // on the row-major grid the row blocks of one split column are consecutive threadgroups
-            let rbs = nrows.div_ceil(g.tg_rows);
             for (i, &(sx, rb, _)) in new.iter().enumerate() {
                 assert_eq!((sx, rb), (i / rbs, i % rbs), "{what}");
             }
-            let columns = g.grid_x(pos0 + nrows, Plant::None);
+            let columns = grid_x;
             shared_splits += usize::from(rbs > 1 && columns > 1);
             grouped_by_old_grid += usize::from(rbs > 1 && columns > 1 && old.iter().enumerate().all(|(i, &(sx, rb, _))| (sx, rb) == (i / rbs, i % rbs)));
         }
@@ -929,7 +932,7 @@ fn attend_on_grid(gpu: &Gpu, pb: &Buf, arena: &Arena, part: usize, case: &Case, 
         if split_major {
             (grid_x, NKV, nrows.div_ceil(tg_rows))
         } else {
-            tc_attn_dispatch_grid(grid_x, nrows, tg_rows)
+            tc_attn_dispatch_grid(false, grid_x, nrows, tg_rows)
         }
     };
     let mut args = arena.args(case, part);
@@ -1389,6 +1392,7 @@ fn kv8_tc_prefill_attention_is_bit_identical_to_the_split_major_grid_and_separat
     // The tensor-core kernels as the engine builds them against the layout they replaced: the split-major grid
     // (`TC_ATT_GRID_SPLIT_X`) and a score tile apart from the weight tile (`TC_ATT_SEPARATE_SP`), each alone and
     // both together (the kernels before the change). Every partial slot must match bit for bit, on both layers.
+    // Then FP16 and KV4 on their own grids (below).
     let tc = ["k_attn_tc_fixed_blk", "k_attn_tc_fixed_b"];
     let now = kv8_gpu("", &tc);
     let builds: [(&str, Gpu, bool); 3] = [
@@ -1420,6 +1424,99 @@ fn kv8_tc_prefill_attention_is_bit_identical_to_the_split_major_grid_and_separat
         }
     }
     eprintln!("[kv8-tc grid] {compared} rows x builds x layers bit-identical over {} cases", CASES.len() + 1);
+
+    // FP16 and KV4 through `k_attn_tc_fixed_b`, each on the grid the engine dispatches for it
+    // (`tc_attn_dispatch_grid`: row-major for FP16, split-major for KV4), against the build with both old-layout
+    // switches on the split-major grid. A control dispatches each engine build on the other format's grid: the
+    // kernels decode the grid per format, so that must not match.
+    let base = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let old = "#define TC_ATT_GRID_SPLIT_X 1\n#define TC_ATT_SEPARATE_SP 1\n";
+    for kv4 in [false, true] {
+        let fmt = if kv4 { "#define KV4 1\n#define KV4_DC_OFF 256u\n" } else { "" };
+        let mname = if kv4 { "kv4" } else { "fp16" };
+        let now = Gpu::new(&format!("{fmt}{base}"), &["k_attn_tc_fixed_b"]);
+        let was = Gpu::new(&format!("{fmt}{old}{base}"), &["k_attn_tc_fixed_b"]);
+        for (pos0, nrows) in [(250usize, 17usize), (3006, 70), (5000, 40)] {
+            let end = pos0 + nrows;
+            let cap = end.div_ceil(BLOCK) * BLOCK;
+            let nsplit = fixed_attn_nsplit(false, end);
+            let row_b = if kv4 { crate::blocks::KV4_ROW_BYTES as usize } else { 2 * HD };
+            let mut kv = vec![0u8; 2 * NKV * cap * row_b];
+            for row in kv.chunks_mut(row_b) {
+                if kv4 {
+                    row[..64].iter_mut().for_each(|b| *b = rng.next() as u8);
+                    row[64..].copy_from_slice(&f32_to_f16_bits(0.02 + 0.06 * rng.unit().abs()).to_le_bytes());
+                } else {
+                    row.chunks_mut(2).for_each(|h| h.copy_from_slice(&f32_to_f16_bits(rng.unit()).to_le_bytes()));
+                }
+            }
+            let q_words = nrows * NH * HD / 2;
+            let (r_words, sink_words, part_words) = (nrows * NH * NREL, nrows * NH, nrows * NH * nsplit * (HD + 2));
+            let mut act = vec![UNWRITTEN; q_words + r_words + sink_words + part_words];
+            for w in &mut act[..q_words] {
+                *w = u32::from(f32_to_f16_bits(rng.unit())) | (u32::from(f32_to_f16_bits(rng.unit())) << 16);
+            }
+            act[q_words..q_words + r_words].iter_mut().for_each(|w| *w = (rng.unit() * 0.25).to_bits());
+            act[q_words + r_words..q_words + r_words + sink_words].iter_mut().for_each(|w| *w = rng.unit().to_bits());
+            let relb = random_relbias(&mut rng);
+            let run = |g: &Gpu, grid: (usize, usize, usize)| -> Vec<u32> {
+                let (kv_b, pb_b) = (g.buffer_with(&kv), relbias_buffer(g, &relb));
+                let act_b = g.buffer_with(unsafe { std::slice::from_raw_parts(act.as_ptr().cast::<u8>(), act.len() * 4) });
+                let args = PreparedAttnArgs {
+                    pos0: pos0 as u32,
+                    window: 0,
+                    cap: cap as u32,
+                    idx0: 0,
+                    k_base: 0,
+                    v_base: if kv4 { (NKV * cap) as u32 } else { (NKV * cap * HD) as u32 },
+                    q_off: 0,
+                    r_off: q_words as u32,
+                    sink_off: (q_words + r_words) as u32,
+                    gate_off: 0,
+                    out_off: 0,
+                    relbias_w: 0,
+                    part_off: (q_words + r_words + sink_words) as u32,
+                    kps: decode_split_kps(false, 0) as u32,
+                    nsplit: nsplit as u32,
+                    half_io: 1,
+                    ring: 0,
+                    full_budget: 0,
+                    kv4_slot: 0,
+                    tg_rows: TC_ATT_TG_ROWS as u32,
+                    nrows: nrows as u32,
+                    pad: [0; 3],
+                };
+                let cb = g.cmd();
+                let e = Enc::new(&cb);
+                e.buf(&pb_b, 0, 1);
+                e.buf(&act_b, 0, 2);
+                e.buf(&kv_b, 0, 3);
+                e.bytes(&args, 5);
+                e.pso(&g.pso("k_attn_tc_fixed_b"));
+                e.dispatch(grid, 96);
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                Engine::assert_cmd_ok(&cb, mname);
+                let out = unsafe { std::slice::from_raw_parts(act_b.contents().as_ptr().cast::<u32>(), act.len()) };
+                out[q_words + r_words + sink_words..].to_vec()
+            };
+            let split_major = (nsplit, NKV, nrows.div_ceil(TC_ATT_TG_ROWS));
+            let row_major = (nrows.div_ceil(TC_ATT_TG_ROWS), NKV, nsplit);
+            let engine_grid = tc_attn_dispatch_grid(kv4, nsplit, nrows, TC_ATT_TG_ROWS);
+            assert_eq!(engine_grid, if kv4 { split_major } else { row_major }, "{mname}: the engine's grid");
+            let want = run(&was, split_major);
+            assert!(want.iter().filter(|&&w| w != UNWRITTEN).count() > part_words / 2, "{mname} {pos0}+{nrows}: too few slots written");
+            let got = run(&now, engine_grid);
+            let n = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            assert_eq!(n, 0, "{mname} {pos0}+{nrows}: {n} partial words differ from the old layout on the split-major grid");
+            if split_major != row_major {
+                let other = run(&now, if kv4 { row_major } else { split_major });
+                assert!(other != want, "{mname} {pos0}+{nrows}: the other format's grid must not match (the control)");
+            }
+            eprintln!("[tc grid] {mname} {pos0}+{nrows}: {part_words} partial words bit-identical to the old layout");
+        }
+    }
 }
 
 // ---- planted slips: the checks above have to object to each
@@ -1581,7 +1678,7 @@ fn kv8_tc_prefill_attention_runs_lanes_of_different_lengths_in_one_batch() {
                 lane.bind(&e);
                 e.bytes(&args, 5);
                 e.pso(&gpu.pso(if tc { "k_attn_tc_fixed_blk" } else { "k_attn_fixed_b_blk" }));
-                e.dispatch(if tc { tc_attn_dispatch_grid(grid_x, case.nrows, tg_rows) } else { (grid_x, NKV, case.nrows.div_ceil(tg_rows)) }, if tc { 96 } else { 128 });
+                e.dispatch(if tc { tc_attn_dispatch_grid(false, grid_x, case.nrows, tg_rows) } else { (grid_x, NKV, case.nrows.div_ceil(tg_rows)) }, if tc { 96 } else { 128 });
                 e.barrier();
                 // the combine reads the queries' precision from `half_io`: here a float gate and a float output
                 let combine_args = PreparedAttnArgs { half_io: 0, ..args };
@@ -1814,7 +1911,7 @@ fn kv8_tc_prefill_attention_microbench() {
                     e.buf(&slab, 0, i);
                 }
                 e.pso(&gpu.pso("k_attn_tc_fixed_blk"));
-                e.dispatch(tc_attn_dispatch_grid(grid_x, nrows, tg_rows), 96);
+                e.dispatch(tc_attn_dispatch_grid(row_bytes == crate::blocks::KV4_ROW_BYTES as usize, grid_x, nrows, tg_rows), 96);
                 e.end();
                 cb.commit();
                 cb.waitUntilCompleted();
