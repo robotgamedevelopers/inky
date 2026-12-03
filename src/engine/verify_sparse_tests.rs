@@ -578,11 +578,9 @@ fn sparse_verify_is_lossless_against_sparse_decode_and_keeps_sketches_exact_on_m
     eng.set_sparse_topk(Some(4));
     let kvb = eng.kv_mode().kvb_tag();
     let tk = crate::tokenizer::Tokenizer::load(&eng.g);
-    let mut prompt = tk.encode("System specification header: verify deterministic attention arithmetic. ", true);
-    let filler = tk.encode("Cache block alignment preserves exact floating point reduction order. ", false);
-    while prompt.len() < 1700 {
-        prompt.extend_from_slice(&filler);
-    }
+    // Real, varied text (this crate's block-pool source), so the top-k picks matter to the next token.
+    let mut prompt = tk.encode("Explain this code.\n", true);
+    prompt.extend(tk.encode(include_str!("../blocks.rs"), false));
     prompt.truncate(1700);
     let pf_end = prompt.len() - 1;
     // (4 anchors + 4 top-k + 16 recent) * 64 = 1,536 keys pass through; every row below is past that.
@@ -634,6 +632,7 @@ fn sparse_verify_is_lossless_against_sparse_decode_and_keeps_sketches_exact_on_m
         let ref_lane: &Lane = ref_pl.as_ref().map(|p| &p.lane).or(ref_l2.as_ref()).unwrap();
         let mut ref_tok = vec![0u32; pf_end + GEN + 2];
         let mut ref_hash = vec![0u64; pf_end + GEN + 2];
+        let mut ref_logits: Vec<Vec<f32>> = vec![Vec::new(); pf_end + GEN + 2];
         ref_tok[pf_end] = prompt[pf_end];
         for pos in pf_end..pf_end + GEN + 1 {
             if paged {
@@ -648,6 +647,7 @@ fn sparse_verify_is_lossless_against_sparse_decode_and_keeps_sketches_exact_on_m
             }
             let lg = eng.span_logits(0).to_vec();
             ref_hash[pos] = logit_hash(&lg);
+            ref_logits[pos] = lg.clone();
             ref_tok[pos + 1] = argmax(&lg);
             eng.on(ref_lane).set_tokens(pos + 1, &[ref_tok[pos + 1]]);
         }
@@ -661,6 +661,7 @@ fn sparse_verify_is_lossless_against_sparse_decode_and_keeps_sketches_exact_on_m
         let mut cs_before = eng.on(lane_of(&spec_pl, &spec_l2)).get_cs();
         let (mut rounds, mut accepted_all, mut rejected_first, mut emitted_n, mut hash_diff, mut tok_diff) =
             (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut max_dlogit = 0.0f32;
         while p0 < pf_end + GEN - 9 {
             let k = [4usize, 8, 3, 8, 1, 6][rounds % 6];
             let bad = [k, 0, 1, k, 0, 4, 2, k][rounds % 8];
@@ -683,6 +684,10 @@ fn sparse_verify_is_lossless_against_sparse_decode_and_keeps_sketches_exact_on_m
             for (i, (&tok, &h)) in kept.emitted.iter().zip(&kept.hashes).enumerate() {
                 tok_diff += usize::from(tok != ref_tok[p0 + 1 + i]);
                 hash_diff += usize::from(h != ref_hash[p0 + i]);
+                // the verify rows are still in `b.lg` (rollback does not touch them)
+                let row = eng.span_logits(i);
+                let d = row.iter().zip(&ref_logits[p0 + i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                max_dlogit = max_dlogit.max(d);
             }
             accepted_all += usize::from(kept.n_keep == 1 + k);
             rejected_first += usize::from(kept.n_keep == 1);
@@ -696,10 +701,12 @@ fn sparse_verify_is_lossless_against_sparse_decode_and_keeps_sketches_exact_on_m
         }
         eprintln!(
             "[sparse_verify {layer}] {rounds} rounds, {emitted_n} tokens, {accepted_all} all accepted, {rejected_first} first rejected; \
-             {tok_diff} tokens and {hash_diff} logit rows differ from sparse decode"
+             {tok_diff} tokens and {hash_diff} logit rows differ from sparse decode, largest logit difference {max_dlogit:.3e}"
         );
         assert!(accepted_all > 0 && rejected_first > 0, "{layer}: rounds must both accept all and reject the first");
-        if tok_diff != 0 {
+        // Off the M5 (no `hgemm`), a decode step attends to its own row from the float32 `kv_cur` and a verify row
+        // from the cache, so only the M5 is held to the bits (and the tokens they make).
+        if m5 && tok_diff != 0 {
             failures.push(format!("{layer}: {tok_diff} emitted tokens differ from sparse decode"));
         }
         if m5 && hash_diff != 0 {
@@ -758,4 +765,70 @@ fn set_paged_lengths(eng: &Engine, lane: &Lane, end: usize) {
             }
         }
     }
+}
+
+/// A verify row's arithmetic does not depend on the rows beside it: greedy generation by 1-row verify steps and the
+/// same tokens re-verified 8 rows a step (chunks, task offsets, split partials and selected-block lists shared by
+/// the rows of one step) give the same logits bits, past the sparse activation. Holds on any Metal GPU.
+#[test]
+#[ignore = "loads full Inkling-2-Mini GGUF on a Metal GPU"]
+fn sparse_verify_rows_are_bit_identical_however_many_share_a_step() {
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    std::env::set_var("INK_NO_WARM", "1");
+    let _mode = crate::engine::ExactScope::set(true);
+    let ctx = 4096usize;
+    let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous).unwrap().into_engine(false, 1024).unwrap();
+    eng.ensure_batch(1024);
+    eng.set_sparse_anchors(4);
+    eng.set_sparse_topk(Some(4));
+    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+    let mut prompt = tk.encode("Explain this code.\n", true);
+    prompt.extend(tk.encode(include_str!("../blocks.rs"), false));
+    prompt.truncate(1700);
+    let pf_end = prompt.len() - 1;
+    assert!(!eng.sparse_plan_at(pf_end).passthrough);
+    let lane_at = || {
+        let lane = Lane::new(&eng);
+        eng.on(&lane).reserve(ctx, false);
+        eng.on(&lane).set_tokens(0, &prompt);
+        for (p, t) in [(0usize, 1024usize), (1024, pf_end - 1024)] {
+            let cb = eng.gpu.cmd();
+            eng.encode_spans(&cb, &[Span { lane: &lane, p0: p, t }], false, false);
+            cb.commit();
+            eng.wait_step(&cb, "prefill", p).unwrap();
+        }
+        lane
+    };
+    const N: usize = 48;
+    let a = lane_at();
+    let mut toks = vec![prompt[pf_end]];
+    let mut chain = Vec::new();
+    for pos in pf_end..pf_end + N {
+        let cb = eng.gpu.cmd();
+        eng.encode_verify(&cb, &[Span { lane: &a, p0: pos, t: 1 }], 0);
+        cb.commit();
+        eng.wait_step(&cb, "verify 1", pos).unwrap();
+        let lg = eng.span_logits(0).to_vec();
+        eng.rollback_verify(&a, 0, 1);
+        let t = crate::sampler::checked_argmax(&lg).unwrap() as u32;
+        eng.on(&a).set_tokens(pos + 1, &[t]);
+        toks.push(t);
+        chain.push(lg);
+    }
+    let b = lane_at();
+    let mut differ = Vec::new();
+    for p0 in (pf_end..pf_end + N).step_by(8) {
+        eng.on(&b).set_tokens(p0, &toks[p0 - pf_end..p0 - pf_end + 8]);
+        let cb = eng.gpu.cmd();
+        eng.encode_verify(&cb, &[Span { lane: &b, p0, t: 8 }], 7);
+        cb.commit();
+        eng.wait_step(&cb, "verify 8", p0).unwrap();
+        for r in 0..8 {
+            if *eng.span_logits(r) != *chain[p0 - pf_end + r] {
+                differ.push(p0 + r);
+            }
+        }
+        eng.rollback_verify(&b, 0, 8);
+    }
+    assert!(differ.is_empty(), "8-row verify rows differ from 1-row verify rows at {differ:?}");
 }
