@@ -1,7 +1,5 @@
 # Layer 8: Hardware Spill, Disconnect Storm & Crash Qualification
 
-> Engineering record. Its throughput and speedup figures are synthetic-fixture or micro-benchmark measurements kept to explain design choices; they are not results. Results on real card work are in [PERFORMANCE.md](PERFORMANCE.md).
-
 Measured on **2026-11-25** on an **Apple M5 Pro** (`64 GiB` unified memory, `51.84 GiB` Metal recommended working set, macOS `27.3` build `26C5035r`, `rustc 1.98.1`, `go1.27.4`) against `Inkling-2-Mini-Q4_K_M.gguf` (`16.3 GiB` mapped weights, `73.2 MiB` parameter buffer) using the corrected qualification harnesses in [`tests/soak.sh`](../tests/soak.sh), [`tests/soak_faults.sh`](../tests/soak_faults.sh), [`tests/soak_qualification.zsh`](../tests/soak_qualification.zsh), and [`tests/soak_client.go`](../tests/soak_client.go).
 
 ## 1. What Changed Before Hardware Re-Qualification

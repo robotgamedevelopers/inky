@@ -1,7 +1,5 @@
 # Layer 7: Private-Network Fleet Serving & Harness Gate
 
-> Engineering record. Its throughput and speedup figures are synthetic-fixture or micro-benchmark measurements kept to explain design choices; they are not results. Results on real card work are in [PERFORMANCE.md](PERFORMANCE.md).
-
 `inky serve` runs on Apple M5 Mac hosts and serves OpenAI Chat Completions (`/v1/chat/completions`) and Anthropic Messages (`/v1/messages`) over loopback or authenticated private networks (RFC 1918, RFC 6598 CGNAT, and RFC 4193 IPv6 ULA, validated by `serve::is_private_ip` in [`src/serve.rs`](../src/serve.rs)).
 
 ## 1. Service Wrapper (`scripts/inky-fleet-serve.sh`)

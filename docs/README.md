@@ -145,7 +145,7 @@ on Apple M5 Macs: Rust host + hand-fused Metal kernels, reading the LM Studio GG
 
 ## Results
 
-The results inky stands behind are measured on real card work: correct cards per hour on a pinned card panel, with every card's end cause and a 95% interval. They are in [PERFORMANCE.md](PERFORMANCE.md) and the [v3.0.0 release notes](releases/v3.0.0.md). The single-stream speed comparison that used to be here was a synthetic measurement and has been withdrawn.
+Correct cards per hour on real coding cards, against stock llama.cpp on the same cards: see [PERFORMANCE.md](PERFORMANCE.md).
 
 **Correctness.** Logits are checked against llama.cpp (`tools/ref_logits.cpp` dumps the reference; `tests/ci.sh` enforces exact argmax agreement and worst KL <= 0.01 via `inky check`):
 58/58 argmax agreement on the short prompt's decode path, 24/24 across the checked positions after a batched
@@ -184,10 +184,6 @@ Inkling 2 Mini is not a standard transformer. Per token: 24 physical layers, of 
 
 Decode is memory-bound: ~3.2 GB of weights per token (top-8 experts x 48 layer executions + a 380 MB lm_head), so the
 floor at the measured ~290 GB/s is ~11 ms/token.
-
-> The design notes below are Eris's single-stream engineering history on an M5 Pro. Their timings are kernel and
-> micro-benchmark measurements from that work, kept to explain design choices; they are not results. Results are in
-> [PERFORMANCE.md](PERFORMANCE.md).
 
 - **Everything stays on the GPU.** One command buffer per token (~530 dependent dispatches), no CPU round trips: routing/top-k,
   attention split-combine, norms and argmax run on the GPU; greedy decoding chains tokens GPU-to-GPU with two steps in

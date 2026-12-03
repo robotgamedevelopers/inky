@@ -10,11 +10,17 @@ With **inky**, you can:
 
 * Run Thinking Machines' Inkling 2 Mini on an M5 Mac
 * Serve many coding-agent tasks at once over HTTP from one process
-* Run many lanes in one process
 
-## Results on real work
+## Performance
 
-inky v3.0.0 is measured on real coding cards, not synthetic benchmarks: «x.x» correct cards per hour (95% interval «a–b») on «machine», «lanes» lanes, over «n» cards from a pinned card panel. Every card's end cause is counted. See [PERFORMANCE.md](docs/PERFORMANCE.md) for the method and the dataset, and the [v3.0.0 release notes](docs/releases/v3.0.0.md) for what changed and how it was checked.
+Measured on real coding cards on «machine», `inky serve` at «lanes» lanes:
+
+| Engine | Correct cards/h (95% interval) | Pass rate |
+|---|---|---|
+| **inky v3.0.0** | **«x.x» («a–b»)** | «p / n» |
+| stock llama.cpp, best configuration, same cards and GGUF | «x.x» («a–b») | «p / n» |
+
+Cards: «n» from «sprint-bench» at «sha». Every card's end cause is counted. To rerun it, and for the receipts, see the [v3.0.0 release notes](docs/releases/v3.0.0.md).
 
 Built by Glenn Fiedler ([yojimbo](https://github.com/mas-bandwidth/yojimbo), [netcode](https://github.com/mas-bandwidth/netcode)), Rowan Claude and [Eris](https://github.com/Eriskii/erisinky).
 

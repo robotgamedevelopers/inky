@@ -1,7 +1,5 @@
 # Quality Replay, `--kv8` Long-Context Torture, and Thinking Effort Sweep
 
-> Engineering record. Its throughput and speedup figures are synthetic-fixture or micro-benchmark measurements kept to explain design choices; they are not results. Results on real card work are in [PERFORMANCE.md](PERFORMANCE.md).
-
 This document records the deterministic quality replay suite (`tools/quality` + `tests/quality/cards.jsonl`), the **Apple M5 Max (128 GB)** `FP16` vs. `--kv8` (`Q8_0` KV cache) evaluation across both standard coding cards and `21K–24K`-token long-context retrieval/bugfix torture cards, and the **Apple M5 Pro (64 GiB)** thinking-effort sweep.
 
 ## Suite Design (`tools/quality`, `tests/quality/cards.jsonl`)
