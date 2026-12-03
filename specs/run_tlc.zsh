@@ -482,6 +482,10 @@ check ThinkCapBridgeCounted ThinkCap BridgeCountedAsNeither
 check ThinkCapEagerClamp ThinkCap ClampCountedOnlyOnThinking
 check ThinkCapToolWithoutHit ThinkCap CapHitOnlyOnContinuedThinking
 check ThinkCapCloseNoMsgModel ThinkCap GrammarHeaderOnCloseDone
+check ThinkCapRewriteReach ThinkCap NoRewriteThenToolReached
+check ThinkCapPre224 ThinkCap ToolHeaderOffered
+check ThinkCapNoMarkerRewrite ThinkCap ToolHeaderOffered
+check ThinkCapNoHeaderMask ThinkCap HeaderIsNamePrefix
 # Spill write-behind (src/serve/block_cache.rs queue_spill .. commit_pending_spill, src/spill/writer.rs): the
 # scheduler pins, queues and never waits; the writer reads only pinned blocks.
 check SpillWriteBehind SpillWriteBehind
