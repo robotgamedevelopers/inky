@@ -1642,6 +1642,7 @@
      ("sbi-lora-merge-loss" "Measure how much of a LoRA update survives a merge and requantise to Q8_0, against runtime application")
      ("sbi-lora-solved" "Rejection-sampling fine-tuning (RFT): a QLoRA trained on our exact quantised weights from passed, efficient sprint-bench trajectories, on the studio")
      ("sbi-lora-iterate" "Expert iteration: repeat RFT rounds (serve the adapter, keep its new winners, retrain), stepping toward RL")
+     ("sbi-lora-reviewer" "A separate reviewer LoRA beside the coder LoRA on one base, chosen per request (coder lanes and reader lanes), trained on reader findings that led to fixes plus clean passes")
      ("sbi-lora-grpo" "Real RL (GRPO, verifiable rewards) on short verifiable tasks locally, or on rented GPUs only if Glenn asks")
      ("sbi-b1-drafter" "B=1 decode fast path, and a batched neural drafter (DSpark as tested lost: 2.9% acceptance)")
      )
@@ -1664,6 +1665,7 @@
      ("sbi-lora-merge-loss" "done" "t-sbi-lora-merge-loss")
      ("sbi-lora-solved" "done" "t-sbi-lora-solved")
      ("sbi-lora-iterate" "done" "t-sbi-lora-iterate")
+     ("sbi-lora-reviewer" "done" "t-sbi-lora-reviewer")
      ("sbi-lora-grpo" "done" "t-sbi-lora-grpo")
      ("sbi-b1-drafter" "done" "t-sbi-b1-drafter")
      ))
@@ -1707,6 +1709,8 @@
    :note "Added 2026-12-01, sharpened 2026-12-03. Why: online RL needs thousands of fresh rollouts, and ours take up to 2 hours, so it is out of reach locally; RFT keeps the passed, efficient trajectories we already record and trains on them once (supervised, assistant tokens only). Trained as a QLoRA against our exact quantised weights, so it corrects the model we actually serve. Feasibility (stack support for the MoE layers, memory, tokens/s at 4K-64K on the studio) is being measured first. Held out (Glenn, 2026-12-03: sprint-bench is what makes this measurable, so protect it): before any training, freeze a held-out card set that is never trained on and is the only set scored; train on public checks only, and keep the hidden referee hidden, so a model that learns to game the public checks is caught. Measure: an on/off pair on the held-out set; correct cards/h.")
   (:id "t-sbi-lora-iterate" :type :task :title "Expert iteration" :state :todo
    :note "Added 2026-12-03. Why: each round serves the adapter, keeps its new winners and retrains; repeated, RFT approaches RL. Only after a first RFT round moves correct cards/h.")
+  (:id "t-sbi-lora-reviewer" :type :task :title "Reviewer LoRA, separate from the coder LoRA" :state :todo
+   :note "Decided 2026-12-03 (Glenn asked; Rowan decided yes, separate). Why: a coder is rewarded for finishing with less work and a reviewer for thorough scepticism; one adapter trained on both blurs them, while two adapters on one base cost almost nothing and are chosen per lane. Data: nova-sprint reader findings that led to a fix and prax review threads (positives), plus diffs readers passed that held up (negatives), so it does not learn to always find something; training repos from the public allowlist only. Order: after the coder RFT adapter shows a gain. Measure: precision and recall on held-out cards with planted defects and clean controls, then correct cards/h with the reviewer adapter in reader lanes.")
   (:id "t-sbi-lora-grpo" :type :task :title "GRPO with verifiable rewards" :state :todo
    :note "Added 2026-12-03. Why: the real thing harness-hub did. Locally only on short verifiable tasks (minutes, not hours), with both M5s rolling out and the studio training; at scale only on rented GPUs, and only when Glenn asks for them.")
   (:id "t-sbi-b1-drafter" :type :task :title "B=1 decode fast path, and a batched neural drafter (DSpark as tested lost: 2.9% acceptance)" :state :todo)))
