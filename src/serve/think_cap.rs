@@ -7,8 +7,12 @@
 //! tool grammar sees a normal tool span. An optional bridge, a short sentence written inside the thinking
 //! message before the close, tells the model to act rather than narrate a plan.
 //!
-//! Answer room: a budget the client's `max_tokens` (or `-n`) cannot honour while leaving `answer_room`
-//! tokens for the answer is lowered so the room exists, so a capped turn never ends at length inside thinking.
+//! The budget is the turn's total: thinking tokens of every thinking message in the turn count against it.
+//!
+//! Answer room is kept by output position, not by a count fixed when the turn starts, because a turn may open
+//! a thinking message anywhere: first, after an earlier thinking message closed, or after text. [`Room`] says
+//! from which output token thinking must be closed, and from which one a thinking message may no longer open.
+//! Under a budget, a turn therefore never reaches its `max_tokens` (or `-n`) inside a thinking message.
 
 use std::sync::Arc;
 
@@ -72,6 +76,48 @@ pub(super) fn close_sequence(bridge: &[u32], sp: &Specials) -> Vec<u32> {
     v
 }
 
+/// Where in a turn's output thinking has to stop so the forced close and the answer room still fit.
+///
+/// Output tokens are numbered from 0 in the order they are sampled, whatever they are. The answer room is
+/// `answer_room`, or half of `max_gen` when that is smaller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Room {
+    /// `max_gen - close_len - room`: a token at this index or later that would continue a thinking message is
+    /// replaced by the forced close, which then ends with exactly the room left.
+    close_from: usize,
+}
+
+impl Default for Room {
+    /// No limit: thinking is never closed or refused for room.
+    fn default() -> Self {
+        Self { close_from: usize::MAX }
+    }
+}
+
+impl Room {
+    pub(super) fn new(max_gen: usize, answer_room: usize, close_len: usize) -> Self {
+        let room = answer_room.min(max_gen / 2);
+        Self { close_from: max_gen.saturating_sub(close_len.saturating_add(room)) }
+    }
+
+    /// Whether output token `at`, continuing a thinking message, must give way to the forced close.
+    pub(super) fn must_close(&self, at: usize) -> bool {
+        at >= self.close_from
+    }
+
+    /// Whether `<|content_thinking|>` may be sampled as output token `at`: the token after it must still be
+    /// allowed to think, or the message would be closed before its first token. A turn's first token is
+    /// charged like its second, so a thinking message opened without `<|message_model|>` gets no extra token.
+    pub(super) fn may_open(&self, at: usize) -> bool {
+        !self.must_close(at.max(THINK_OPEN - 1).saturating_add(1))
+    }
+
+    /// Thinking tokens that fit when thinking is the turn's first message.
+    fn first_message_limit(&self) -> usize {
+        self.close_from.saturating_sub(THINK_OPEN)
+    }
+}
+
 /// The thinking budget a turn runs with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Budget {
@@ -84,18 +130,19 @@ pub(super) enum Budget {
     NoThinking,
 }
 
-/// The thinking budget this turn actually runs with.
+/// The most a turn can think: its total budget, lowered to what fits when thinking is the turn's first message.
 ///
 /// `budget == 0` (unlimited) is left alone. Otherwise the budget is lowered so that the thinking open, the
 /// thinking itself, the forced close and `answer_room` answer tokens all fit in `max_gen`. When `max_gen` is
 /// too small for the full room, the answer gets half of it. When not even one thinking token fits, the turn
 /// does not think at all: a turn that opened thinking there would end at length inside it.
+///
+/// A turn that opens thinking later, or more than once, has less room than this: [`Room`] holds it to that.
 pub(super) fn effective_budget(budget: usize, max_gen: usize, answer_room: usize, close_len: usize) -> Budget {
     if budget == 0 {
         return Budget::Unlimited;
     }
-    let room = answer_room.min(max_gen / 2);
-    let limit = max_gen.saturating_sub(THINK_OPEN.saturating_add(close_len).saturating_add(room));
+    let limit = Room::new(max_gen, answer_room, close_len).first_message_limit();
     if limit == 0 {
         Budget::NoThinking
     } else if limit < budget {
