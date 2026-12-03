@@ -11678,8 +11678,17 @@ impl<'a> Run<'a> {
                 sign | h as u16
             }
         };
+        // dev: INK_KVQ_SLOTS=lo-hi limits the rounding to those cache slots (INK_KVQ_SWA=0/1: only full / only window slots)
+        let slots = std::env::var("INK_KVQ_SLOTS").ok().and_then(|v| {
+            let (a, b) = v.split_once('-')?;
+            Some(a.parse::<usize>().ok()?..=b.parse::<usize>().ok()?)
+        });
+        let kind = std::env::var("INK_KVQ_SWA").ok().map(|v| v == "1");
         for slot in 0..N_SLOT {
             let (is_swa, _) = self.slot_kind[slot];
+            if slots.as_ref().is_some_and(|r| !r.contains(&slot)) || kind.is_some_and(|k| k != is_swa) {
+                continue;
+            }
             let (kb, vb, cap) = self.kv_slot(slot);
             let buf = if is_swa { self.lane.kv_swa.borrow() } else { self.lane.kv_full.borrow() };
             let base = buf.contents().as_ptr() as *mut u16;
@@ -11713,6 +11722,23 @@ impl<'a> Run<'a> {
                                     y = y.clamp(-(2f32.powi(5) - q), 2f32.powi(5) - q);
                                 }
                                 *r = f2h(y);
+                            }
+                            continue;
+                        }
+                        // 800: the --kv8 row format exactly (`kv_code`/`kv_quant` in kernels.metal), stored then read back
+                        if bits == 800 {
+                            let mx = v.iter().fold(0f32, |a, x| a.max(x.abs()));
+                            let c = kv8_emul_code(mx);
+                            let sc = kv8_emul_scale(c);
+                            for (i, (r, &x)) in row.iter_mut().zip(&v).enumerate() {
+                                let y = x / sc;
+                                let q = if i < 8 {
+                                    let b = ((c >> (7 - i)) & 1) as f32;
+                                    2.0 * ((y - b) * 0.5).round_ties_even() + b
+                                } else {
+                                    y.round_ties_even()
+                                };
+                                *r = f2h(q.clamp(-127.0, 127.0) * sc);
                             }
                             continue;
                         }
@@ -11760,7 +11786,8 @@ impl<'a> Run<'a> {
     }
     /// dev: raw bytes of the K/V cache holding real keys after `n` positions: (sliding-window rings, full-attention rows)
     pub fn kv_dump(&self, n: usize) -> (Vec<u8>, Vec<u8>) {
-        assert!(!self.kv8 && !self.kv4, "this dev tool reads the fp16 cache");
+        assert!(!self.kv4, "this dev tool reads the fp16 or KV8 cache");
+        let eb = if self.kv8 { 1 } else { 2 };
         let (mut swa, mut full) = (Vec::new(), Vec::new());
         for slot in 0..N_SLOT {
             let (is_swa, _) = self.slot_kind[slot];
@@ -11771,7 +11798,7 @@ impl<'a> Run<'a> {
             for b in [kb, vb] {
                 for g in 0..NKV {
                     let sl = unsafe {
-                        std::slice::from_raw_parts(base.add((b as usize + g * cap as usize * HD) * 2), rows * HD * 2)
+                        std::slice::from_raw_parts(base.add((b as usize + g * cap as usize * HD) * eb), rows * HD * eb)
                     };
                     if is_swa {
                         swa.extend_from_slice(sl);
@@ -13768,4 +13795,28 @@ mod decode_sized_moe {
         assert!(Engine::want_decode_sized(true, false, 1));
         assert!(!Engine::want_decode_sized(true, false, super::MAX_SPANS + 1));
     }
+}
+
+/// dev (`INK_KVQ=800`): `kv_scale` of `kernels.metal`.
+fn kv8_emul_scale(c: u32) -> f32 {
+    (8 + (c & 7)) as f32 * f32::from_bits(((c >> 3) + 107) << 23)
+}
+
+/// dev (`INK_KVQ=800`): `kv_code` of `kernels.metal`, the smallest step that holds `mx` in 126 steps.
+fn kv8_emul_code(mx: f32) -> u32 {
+    if mx.is_nan() || mx <= 0.0 {
+        return 0;
+    }
+    let t = mx / 126.0;
+    let mut ex = (t.log2().floor() as i32).clamp(-17, 14);
+    let mut m = ((t * 2f32.powi(-ex) * 8.0).ceil() as i32).clamp(8, 16);
+    if m == 16 {
+        m = 8;
+        ex += 1;
+    }
+    let mut c = (((ex + 17) << 3) | (m - 8)).min(255) as u32;
+    if kv8_emul_scale(c) * 126.0 < mx && c < 255 {
+        c += 1;
+    }
+    c
 }

@@ -9847,11 +9847,36 @@ fn main() {
             let lane = Lane::new(&eng);
             let eng = eng.on(&lane);
             let tk = Tokenizer::load(&eng.g);
-            let pt = first_turn_tokens(&tk, &o, &o.prompt);
+            // INK_KVDUMP_IDS=FILE: these token ids (one per line) instead of the templated prompt
+            let pt = match std::env::var("INK_KVDUMP_IDS") {
+                Ok(f) => std::fs::read_to_string(&f)
+                    .unwrap_or_else(|e| cli_error(format!("{f}: {e}")))
+                    .lines()
+                    .map(|l| l.trim().parse().unwrap_or_else(|_| cli_error(format!("{f}: bad id {l:?}"))))
+                    .collect(),
+                Err(_) => first_turn_tokens(&tk, &o, &o.prompt),
+            };
             check_prompt_fits_ctx(pt.len(), eng.max_ctx).unwrap_or_else(|e| cli_error(e));
-            let mut sess = Session::new(&eng, &tk);
-            report_cli_result(&cmd, sess.prefill(&pt).map(|_| ()));
-            let (swa, full) = eng.kv_dump(pt.len());
+            // INK_KVDUMP_DECODE=1: build the cache one token at a time through the single-stream decode step
+            // (`encode_step`, as `inky check` does) instead of the session prefill
+            let (swa, full) = if std::env::var("INK_KVDUMP_DECODE").is_ok() {
+                eng.try_set_tokens(0, &pt).unwrap_or_else(|e| cli_error(e));
+                eng.reserve(o.ctx, false);
+                eng.ensure_batch(eng.chunk);
+                eng.reset();
+                for pos in 0..pt.len() {
+                    let cb = eng.gpu.cmd();
+                    eng.encode_step(&cb, pos, false, false);
+                    cb.commit();
+                    metal::wait_completed(&cb, "kvdump decode", pos).unwrap_or_else(|e| cli_error(e));
+                }
+                eng.kv_dump(pt.len())
+            } else {
+                let mut sess = Session::new(&eng, &tk);
+                report_cli_result(&cmd, sess.prefill(&pt).map(|_| ()));
+                // the session's own lane holds the cache (not `lane` above)
+                sess.run().kv_dump(pt.len())
+            };
             std::fs::write(format!("{}.swa", o.reference), &swa).unwrap();
             std::fs::write(format!("{}.full", o.reference), &full).unwrap();
             println!(
