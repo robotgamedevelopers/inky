@@ -1571,8 +1571,8 @@ fn kv8_tc_gpu_checks_catch_planted_kernel_slips() {
         ),
         (
             "a tile taken as interior inside the relative-bias table",
-            "if (!any_bias && nk == TC_ATT_AK &&",
-            "if (nk == TC_ATT_AK &&",
+            "if (sel_rows == ~0u && !any_bias && nk == TC_ATT_AK &&",
+            "if (sel_rows == ~0u && nk == TC_ATT_AK &&",
             key_census,
             full,
         ),
