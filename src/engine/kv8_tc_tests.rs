@@ -47,7 +47,7 @@ fn kv8_code(mx: f32) -> u32 {
 }
 
 /// `kv_quant` over one vector: the stored bytes of `x`.
-fn kv8_quant_row(x: &[f32]) -> [i8; HD] {
+pub(super) fn kv8_quant_row(x: &[f32]) -> [i8; HD] {
     let mx = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let c = kv8_code(mx);
     let s = kv8_scale(c);
@@ -1939,4 +1939,64 @@ fn kv8_tc_prefill_attention_microbench() {
             simd / tc
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 4. The KV8 writers on the model's own conv weights and clips: given the same projections and conv state, the
+//    prefill writers (`k_kvprep_b`, `k_kvprep_b_blk`) and the decode writer (`k_kvprep_dec`) store the same bytes,
+//    and those bytes are the CPU codec's. So under `--kv8` a decode-written row differs from a prefill-written one
+//    only when the hidden state feeding the K/V projection differs, never through the write or the quantiser.
+// ---------------------------------------------------------------------------------------------------------------
+
+fn kv8_model_engine() -> Engine {
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    assert!(std::path::Path::new(&model).exists(), "model not found at {model}");
+    let prev = (KV8.swap(true, std::sync::atomic::Ordering::Relaxed), KV4.swap(false, std::sync::atomic::Ordering::Relaxed));
+    let eng = Engine::load(&model, 4096);
+    KV8.store(prev.0, std::sync::atomic::Ordering::Relaxed);
+    KV4.store(prev.1, std::sync::atomic::Ordering::Relaxed);
+    assert!(eng.kv8 && !eng.kv4);
+    eng
+}
+
+/// Window and full layers, from the first physical layer to the last looped pass.
+const KV8_PARITY_SLOTS: [usize; 8] = [0, 5, 6, 11, 17, 23, 35, 47];
+
+#[test]
+#[ignore = "requires local Inkling-2-Mini GGUF model on Metal GPU"]
+fn kv8_prefill_and_decode_writers_store_identical_rows() {
+    let eng = kv8_model_engine();
+    let kinds: Vec<bool> = KV8_PARITY_SLOTS.iter().map(|&s| eng.slot_kind[s].0).collect();
+    assert!(kinds.contains(&true) && kinds.contains(&false), "the slots must cover window and full layers: {kinds:?}");
+    let (rows, exact_rows, exact_bytes, _) = eng.verify_quant_kv_writer_parity(&KV8_PARITY_SLOTS, 16, None);
+    eprintln!("[kv8-writers] {exact_rows}/{rows} rows and {exact_bytes}/{} bytes identical across k_kvprep_b, k_kvprep_b_blk, k_kvprep_dec and the CPU codec", rows * HD);
+    assert_eq!(rows, KV8_PARITY_SLOTS.len() * 16 * 2 * NKV);
+    assert_eq!((exact_rows, exact_bytes), (rows, rows * HD));
+}
+
+/// Negative control: a decode writer that rounds its input to fp16 before quantising (the kind of precision slip
+/// that would make decode-written rows drift from prefill's) is caught.
+#[test]
+#[ignore = "requires local Inkling-2-Mini GGUF model on Metal GPU"]
+fn kv8_writer_parity_catches_a_planted_decode_slip() {
+    let eng = kv8_model_engine();
+    let kernels = include_str!("../kernels.metal");
+    let at = kernels.find("kernel void k_kvprep_dec(").expect("k_kvprep_dec");
+    let honest = "const float qk = kv_quant(k, sk, ck, tid), qv = kv_quant(v, sv, cv, tid);";
+    let slip = "const float qk = kv_quant(float(half(k)), sk, ck, tid), qv = kv_quant(v, sv, cv, tid);";
+    let rel = kernels[at..].find(honest).expect("k_kvprep_dec KV8 quantise");
+    let edited = format!("{}{}{}", &kernels[..at + rel], slip, &kernels[at + rel + honest.len()..]);
+    let no_mpp = if eng.use_mpp { "" } else { "#define NO_MPP 1\n" };
+    let gpu = Gpu::new(&format!("#define KV8 1\n{no_mpp}{edited}"), &["k_kvprep_dec"]);
+    let slipped = gpu.pso("k_kvprep_dec");
+    // The same source unedited passes, so a catch below is the slip and not the separate compile.
+    let honest_gpu = Gpu::new(&format!("#define KV8 1\n{no_mpp}{kernels}"), &["k_kvprep_dec"]);
+    let (rows, exact_rows, _, _) = eng.verify_quant_kv_writer_parity(&KV8_PARITY_SLOTS, 16, Some(&honest_gpu.pso("k_kvprep_dec")));
+    assert_eq!(exact_rows, rows);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eng.verify_quant_kv_writer_parity(&KV8_PARITY_SLOTS, 16, Some(&slipped))
+    }))
+    .expect_err("the planted fp16 rounding in k_kvprep_dec must be caught");
+    let msg = caught.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(msg.contains("k_kvprep_b_blk vs k_kvprep_dec mismatch"), "caught for another reason: {msg}");
 }
