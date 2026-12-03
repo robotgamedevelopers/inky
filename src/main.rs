@@ -9636,9 +9636,15 @@ fn main() {
             let lane = Lane::new(&eng);
             let eng = eng.on(&lane);
             if std::env::var("INK_KB_DEC").is_ok() {
-                for t in [1, 32, 64, 65, 96, 128] {
+                // INK_KB_DEC_T=8,16,20,24,32 picks the token counts (a decode step at width W runs W tokens)
+                let ts: Vec<usize> = match std::env::var("INK_KB_DEC_T") {
+                    Ok(v) => v.split(',').map(|x| x.trim().parse().expect("INK_KB_DEC_T: comma-separated token counts")).collect(),
+                    Err(_) => vec![1, 32, 64, 65, 96, 128],
+                };
+                let mode = format!("splitk={} diag={:?}", engine::dec_splitk() as u8, engine::kb_dec_diag_suffix());
+                for t in ts {
                     let (gd, gm, h) = eng.kbench_dec(t);
-                    println!("dec t={t:>3}: dense {gd:6.1} GB/s, experts {gm:6.1} GB/s, outputs {h:016x}");
+                    println!("dec t={t:>3}: dense {gd:6.1} GB/s, experts {gm:6.1} GB/s, outputs {h:016x}  [{mode}]");
                 }
                 return;
             }

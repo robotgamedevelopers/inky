@@ -241,6 +241,18 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "decode_splitk_tiles_match_one_simdgroup_chain_within_fp32_reorder",
+            "tests/nightly.sh",
+            "engine::tests::decode_splitk_tiles_match_one_simdgroup_chain_within_fp32_reorder",
+        ),
+        (
+            "src/engine/tests.rs",
+            "decode_splitk_greedy_kl_and_top1_match_off",
+            "tests/nightly.sh",
+            "engine::tests::decode_splitk_greedy_kl_and_top1_match_off",
+        ),
+        (
+            "src/engine/tests.rs",
             "sub4bit_quant_metal_kernels_match_cpu_and_save_bytes",
             "tests/nightly.sh",
             "engine::tests::sub4bit_quant_metal_kernels_match_cpu_and_save_bytes",

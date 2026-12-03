@@ -7631,3 +7631,317 @@ fn kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5() {
     assert_eq!(top_tc, top_sc, "KV8 TC vs scalar top-1 mismatch ({top_tc} vs {top_sc}, kl={kl})");
     assert!(kl < 1e-4, "KV8 TC vs scalar KL {kl} >= 1e-4");
 }
+
+/// Deterministic quantized weights for the decode-tile tests: random bytes with finite, small block scales.
+fn dec_test_weights(rnd: &mut dyn FnMut() -> u64, wtype: u32, rows: usize, k: usize) -> (Vec<u8>, usize) {
+    let (blk, bytes) = match wtype {
+        T_Q8_0 => (32, 34),
+        T_Q5_0 => (32, 22),
+        T_Q4_K => (256, 144),
+        T_Q6_K => (256, 210),
+        T_BF16 => (1, 2),
+        _ => unreachable!(),
+    };
+    let row_bytes = (k / blk) * bytes;
+    let mut w: Vec<u8> = (0..rows * row_bytes).map(|_| rnd() as u8).collect();
+    let mut f16_scale = || (0x1800u16 | (rnd() as u16 & 0x03ff) | (((rnd() >> 11) as u16 & 1) << 15)).to_le_bytes();
+    for b in w.chunks_mut(bytes) {
+        match wtype {
+            T_Q8_0 | T_Q5_0 => b[0..2].copy_from_slice(&f16_scale()),
+            T_Q4_K => {
+                b[0..2].copy_from_slice(&f16_scale());
+                b[2..4].copy_from_slice(&f16_scale());
+            }
+            T_Q6_K => {
+                b[208..210].copy_from_slice(&f16_scale());
+                for (i, sc) in b[192..208].iter_mut().enumerate() {
+                    *sc = (((i * 7 + 3) % 9) as i8 - 4) as u8;
+                }
+            }
+            T_BF16 => {
+                let r = u16::from_le_bytes([b[0], b[1]]);
+                let bf = 0x3dc0u16.wrapping_add(r & 0x3f) | ((r >> 8) & 1) << 15;
+                b.copy_from_slice(&bf.to_le_bytes());
+            }
+            _ => unreachable!(),
+        }
+    }
+    (w, row_bytes)
+}
+
+/// Max abs and max relative (to the output RMS, floored per element by |want|) differences of two decode outputs,
+/// read as f32 words (`half == false`) or packed halves.
+fn dec_out_diff(want: &[u32], got: &[u32], half: bool) -> (f64, f64) {
+    let vals = |w: &[u32]| -> Vec<f64> {
+        if half {
+            w.iter()
+                .flat_map(|&u| [u as u16, (u >> 16) as u16])
+                .map(|h| crate::blocks::f16_bits_to_f32(h) as f64)
+                .collect()
+        } else {
+            w.iter().map(|&u| f32::from_bits(u) as f64).collect()
+        }
+    };
+    let (a, b) = (vals(want), vals(got));
+    let rms = (a.iter().map(|x| x * x).sum::<f64>() / a.len().max(1) as f64).sqrt().max(1e-30);
+    let mut mx = (0.0f64, 0.0f64);
+    for (x, y) in a.iter().zip(&b) {
+        assert!(x.is_finite() && y.is_finite(), "non-finite decode output ({x} vs {y})");
+        let d = (x - y).abs();
+        mx.0 = mx.0.max(d);
+        mx.1 = mx.1.max(d / x.abs().max(rms));
+    }
+    mx
+}
+
+/// `INK_DEC_SPLITK=1` reference gate: the split-K decode tiles (`k_gemm_dec_sg4*_sk`, `k_moe_dec_sg4_4k*_sk`) against
+/// the one-simdgroup kernels serve runs today, across Q4_K, Q6_K, Q8_0, Q5_0 and BF16, 1..=32 tokens (4-way at
+/// <= 16, 2-way at <= 32) plus 33..64 (no split: must be bit-identical), float and half dense outputs, and both MoE
+/// projections (gate/up with the SiTU epilogue, down). Split-K changes the fp32 summation order only, so every output
+/// must sit within a few fp32 ulps of the reference for float outputs and one half ulp for half ones, and two runs must
+/// be bit-identical. A planted slip (`INK_DEC_SPLITK_SLIP`: the reduction drops the last partial) must fail the same
+/// check. Runs on any Metal 4 MPP GPU (the tensor ops differ by chip; the M5 numbers come from kbench).
+#[test]
+#[ignore = "requires a Metal 4 MPP GPU"]
+fn decode_splitk_tiles_match_one_simdgroup_chain_within_fp32_reorder() {
+    let base = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let gpu = Gpu::new_with_lang(&base, &[], true);
+    let slip = Gpu::new_with_lang(&format!("#define INK_DEC_SPLITK_SLIP 1\n{base}"), &[], true);
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let halves = |n_words: usize, rnd: &mut dyn FnMut() -> u64| -> Vec<u32> {
+        (0..n_words)
+            .map(|_| {
+                let r = rnd();
+                let h0 = 0x3400u32 | (r as u32 & 0x3ff) | ((r >> 40) as u32 & 1) << 15;
+                let h1 = 0x3400u32 | ((r >> 16) as u32 & 0x3ff) | ((r >> 41) as u32 & 1) << 15;
+                h0 | (h1 << 16)
+            })
+            .collect()
+    };
+    const GUARD: u32 = 0x7fc0_cafe;
+    const GUARD_LEN: usize = 64;
+    // Relative to the larger of |want| and the output RMS. Float outputs: 1e-5 (~84 fp32 ulps; a reordered sum of
+    // 1152..2304 products of random sign measured 4.7e-6 on M3 Ultra). Half outputs: one half ulp (2^-10), the most
+    // a reorder that small can move a rounding. The planted slip moves outputs by O(1).
+    let (tol_f32, tol_f16) = (1e-5, 1.0 / 1024.0);
+    let run = |g: &Gpu, kname: &str, w: &[u8], arena: &[u32], out: (usize, usize), args: &dyn Fn(&Enc), grid: (usize, usize, usize)| {
+        let wbuf = g.buffer_with(w);
+        let mut ar = arena.to_vec();
+        ar[out.0..out.0 + out.1].fill(0x7fc0_dead);
+        ar[out.0 + out.1..out.0 + out.1 + GUARD_LEN].fill(GUARD);
+        let abuf = g.buffer_with(unsafe { std::slice::from_raw_parts(ar.as_ptr() as *const u8, ar.len() * 4) });
+        let cb = g.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&g.pso(kname));
+        e.buf(&wbuf, 0, 0);
+        e.buf(&wbuf, 0, 1);
+        e.buf(&abuf, 0, 2);
+        args(&e);
+        e.dispatch(grid, 128);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        Engine::assert_cmd_ok(&cb, kname);
+        let p = abuf.contents().as_ptr() as *const u32;
+        let o = unsafe { std::slice::from_raw_parts(p.add(out.0), out.1 + GUARD_LEN).to_vec() };
+        assert!(o[out.1..].iter().all(|&u| u == GUARD), "{kname} wrote past its output");
+        assert!(o[..out.1].iter().all(|&u| u != 0x7fc0_dead), "{kname} left an output word unwritten");
+        o[..out.1].to_vec()
+    };
+    let mut worst = [(0.0f64, 0.0f64); 2]; // [float, half] (max abs, max rel)
+    let mut slips = 0usize;
+    let mut check = |what: &str, want: &[u32], got: &[u32], again: &[u32], slipped: &[u32], half: bool, split: bool| {
+        assert_eq!(got, again, "{what}: split-K is not deterministic");
+        let (abs, rel) = dec_out_diff(want, got, half);
+        let tol = if half { tol_f16 } else { tol_f32 };
+        if split {
+            let w = &mut worst[half as usize];
+            *w = (w.0.max(abs), w.1.max(rel));
+            assert!(rel <= tol, "{what}: split-K max rel diff {rel:.3e} (abs {abs:.3e}) over {tol:.3e}");
+            let (_, srel) = dec_out_diff(want, slipped, half);
+            assert!(srel > 1e-2, "{what}: the planted slip passed (rel {srel:.3e})");
+            slips += 1;
+        } else {
+            assert_eq!(got, want, "{what}: without a split (> 32 tokens) split-K must be bit-identical");
+        }
+    };
+
+    // 1. Dense: every typed kernel and the generic one, K = E (18 k-steps: 4 full groups + 2) and FF (9: 2 + 1)
+    let rows = 48usize;
+    for (kname, wtype) in [
+        ("k_gemm_dec_sg4_q4k", T_Q4_K),
+        ("k_gemm_dec_sg4_q6k", T_Q6_K),
+        ("k_gemm_dec_sg4_q8_0", T_Q8_0),
+        ("k_gemm_dec_sg4_bf16", T_BF16),
+        ("k_gemm_dec_sg4", T_Q5_0),
+        ("k_gemm_dec_sg4", T_Q4_K),
+    ] {
+        let sk = dec_sg4_sk_kernel(kname);
+        for k in [E, FF] {
+            let (w, row_bytes) = dec_test_weights(&mut rnd, wtype, rows, k);
+            for t in (1..=32).chain([33, 48, 64]) {
+                for hout in [0u32, 1] {
+                    let xw = (t * k).div_ceil(2);
+                    let n_out = if hout != 0 { (t * rows).div_ceil(2) } else { t * rows };
+                    let mut arena = halves(xw, &mut rnd);
+                    arena.resize(xw + n_out + GUARD_LEN, 0);
+                    let mut ga = GemmHArgs { nseg: 1, t: t as u32, ..Default::default() };
+                    ga.seg[0] = HSeg {
+                        row_bytes: row_bytes as u32,
+                        wtype,
+                        nrows: rows as u32,
+                        k: k as u32,
+                        out_off: xw as u32,
+                        ldo: rows as u32,
+                        hout,
+                        ..Default::default()
+                    };
+                    let args = |e: &Enc| e.bytes(&ga, 5);
+                    let grid = (1, rows / 16, 1);
+                    let want = run(&gpu, kname, &w, &arena, (xw, n_out), &args, grid);
+                    let got = run(&gpu, sk, &w, &arena, (xw, n_out), &args, grid);
+                    let again = run(&gpu, sk, &w, &arena, (xw, n_out), &args, grid);
+                    let slipped = run(&slip, sk, &w, &arena, (xw, n_out), &args, grid);
+                    let what = format!("dense {sk} wtype={wtype} K={k} t={t} hout={hout}");
+                    check(&what, &want, &got, &again, &slipped, hout != 0, t <= 32);
+                }
+            }
+        }
+    }
+
+    // 2. MoE: gate/up (SiTU epilogue) and down for each expert format, one tile per token count 1..=32, 33, 48, 64
+    let counts: Vec<usize> = (1..=32).chain([33, 48, 64]).collect();
+    for wtype in [T_Q4_K, T_Q5_0, T_Q8_0, T_Q6_K] {
+        for situ in [true, false] {
+            for kname in [moe_dec_sg4_kernel(wtype, situ), "k_moe_dec_sg4_4k"] {
+                let sk = dec_sg4_sk_kernel(kname);
+                let (k, nrows, ldo) = if situ { (E, 2 * FF, FF) } else { (FF, E, E) };
+                let nexp = 3usize;
+                let (w, row_bytes) = dec_test_weights(&mut rnd, wtype, nexp * nrows, k);
+                let total: usize = counts.iter().sum();
+                let xw = (total * k).div_ceil(2);
+                let (tl, ntl) = (xw, xw + counts.len() * 4);
+                let aw = ntl + 4;
+                let out = aw + total;
+                let n_out = (total * ldo).div_ceil(2);
+                let mut arena = halves(xw, &mut rnd);
+                arena.resize(out + n_out + GUARD_LEN, 0);
+                let mut as0 = 0usize;
+                for (i, &cnt) in counts.iter().enumerate() {
+                    arena[tl + i * 4..tl + i * 4 + 4].copy_from_slice(&[(i % nexp) as u32, as0 as u32, cnt as u32, 0]);
+                    for j in 0..cnt {
+                        arena[aw + as0 + j] = (0.125f32 + 0.03 * j as f32).to_bits();
+                    }
+                    as0 += cnt;
+                }
+                arena[ntl] = counts.len() as u32;
+                let ma = MoeGemmHArgs {
+                    expert_bytes: (nrows * row_bytes) as u32,
+                    row_bytes: row_bytes as u32,
+                    wtype,
+                    nrows: nrows as u32,
+                    k: k as u32,
+                    tiles_off: tl as u32,
+                    ntiles_off: ntl as u32,
+                    out_off: out as u32,
+                    ldo: ldo as u32,
+                    situ: situ as u32,
+                    aw_off: aw as u32,
+                    beta: 4.0,
+                    lbeta: 25.0,
+                    ..Default::default()
+                };
+                let args = |e: &Enc| e.bytes(&ma, 5);
+                let grid = (if situ { FF / 8 } else { E / 16 }, counts.len(), 1);
+                let want = run(&gpu, kname, &w, &arena, (out, n_out), &args, grid);
+                let got = run(&gpu, sk, &w, &arena, (out, n_out), &args, grid);
+                let again = run(&gpu, sk, &w, &arena, (out, n_out), &args, grid);
+                let slipped = run(&slip, sk, &w, &arena, (out, n_out), &args, grid);
+                // per tile: split tiles within tolerance, unsplit ones bit-identical
+                let mut a0 = 0usize;
+                for &cnt in &counts {
+                    let (lo, hi) = ((a0 * ldo) / 2, ((a0 + cnt) * ldo) / 2);
+                    let what = format!("MoE {sk} wtype={wtype} situ={situ} cnt={cnt}");
+                    check(&what, &want[lo..hi], &got[lo..hi], &again[lo..hi], &slipped[lo..hi], true, cnt <= 32);
+                    a0 += cnt;
+                }
+            }
+        }
+    }
+    eprintln!(
+        "[splitk] {slips} split cases caught their planted slip; max diff float abs {:.3e} rel {:.3e}, half abs {:.3e} rel {:.3e}",
+        worst[0].0, worst[0].1, worst[1].0, worst[1].1
+    );
+}
+
+/// `INK_DEC_SPLITK=1` against off on the real model: a reference lane (off) decodes 300 greedy tokens after a short
+/// prompt, one decode token per step, keeping its logits; a second lane (on) is forced onto the same tokens, and its
+/// next-token distribution must agree on top-1 at >= 99% of steps with mean KL(off || on) < 1e-4. Meaningful where the
+/// decode tensor tiles run (hgemm on: M5); elsewhere both arms take the same kernels and the test is an identity check.
+#[test]
+#[ignore = "requires INKY_TEST_MODEL (Inkling-2-Mini GGUF); the A/B means something on M5"]
+fn decode_splitk_greedy_kl_and_top1_match_off() {
+    let model = std::env::var("INKY_TEST_MODEL").expect("INKY_TEST_MODEL");
+    let steps = 300usize;
+    let prompt: Vec<u32> = vec![101, 2054, 2003, 1996, 3007, 1997, 2605, 1029];
+    let eng = Engine::load(&model, 1024);
+    eng.ensure_batch(eng.chunk);
+    if !eng.hgemm {
+        eprintln!("[splitk-kl] hgemm is off on this GPU: both arms run the same kernels (an identity check here)");
+    }
+    // one arm: prefill the prompt, then decode one token per step; `forced` replays the reference tokens
+    let arm = |on: bool, forced: Option<&[u32]>| -> (Vec<u32>, Vec<Vec<f32>>) {
+        set_dec_splitk(on);
+        let lane = Lane::new(&eng);
+        let r = eng.on(&lane);
+        r.reserve(prompt.len() + steps + 8, true);
+        r.set_tokens(0, &prompt);
+        let (mut toks, mut lgs) = (Vec::new(), Vec::new());
+        let (mut p0, mut t) = (0usize, prompt.len());
+        while toks.len() < steps {
+            let cb = eng.gpu.cmd();
+            eng.encode_spans(&cb, &[Span { lane: &lane, p0, t }], true, true);
+            cb.commit();
+            crate::metal::wait_completed(&cb, "splitk-kl step", p0).unwrap();
+            let pos = p0 + t - 1;
+            let lg = r.logits().to_vec();
+            let bad: Vec<String> = lg.iter().enumerate().filter(|(_, x)| !x.is_finite()).map(|(i, x)| format!("{i}:{x}")).take(8).collect();
+            assert!(bad.is_empty(), "non-finite logit at pos={pos} splitk={on}: {bad:?} of {}", lg.len());
+            let next = match forced {
+                Some(f) => f[toks.len()],
+                None => r.token_at(pos + 1),
+            };
+            r.set_tokens(pos + 1, &[next]);
+            toks.push(next);
+            lgs.push(lg);
+            (p0, t) = (pos + 1, 1);
+        }
+        set_dec_splitk(false);
+        (toks, lgs)
+    };
+    let (toks, ref_lgs) = arm(false, None);
+    let (_, sk_lgs) = arm(true, Some(&toks));
+    let log_softmax = |lg: &[f32]| -> Vec<f64> {
+        let m = lg.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) as f64;
+        let z = lg.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln() + m;
+        lg.iter().map(|&x| x as f64 - z).collect()
+    };
+    let (mut kl_sum, mut kl_max, mut top1) = (0.0f64, 0.0f64, 0usize);
+    for (a, b) in ref_lgs.iter().zip(&sk_lgs) {
+        top1 += (crate::sampler::checked_argmax(b).unwrap() == crate::sampler::checked_argmax(a).unwrap()) as usize;
+        let (pa, pb) = (log_softmax(a), log_softmax(b));
+        let kl: f64 = pa.iter().zip(&pb).map(|(&x, &y)| x.exp() * (x - y)).sum();
+        kl_sum += kl;
+        kl_max = kl_max.max(kl);
+    }
+    let n = steps as f64;
+    eprintln!("[splitk-kl] {steps} steps: top-1 {top1}/{steps}, mean KL {:.3e}, max KL {kl_max:.3e}", kl_sum / n);
+    assert!(top1 as f64 >= 0.99 * n, "split-K top-1 agreement {top1}/{steps} under 99%");
+    assert!(kl_sum / n < 1e-4, "split-K mean KL {:.3e} >= 1e-4", kl_sum / n);
+}

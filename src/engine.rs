@@ -335,6 +335,88 @@ pub(crate) fn gemm_dec_sg4_kernel(wtype: u32, single_seg: bool) -> &'static str 
     }
 }
 
+/// `INK_DEC_SPLITK=1` (developer A/B, default off): the sg4 decode tiles (`k_gemm_dec_sg4*`, `k_moe_dec_sg4_4k*`) take
+/// their `_sk` split-K variants, which spread one token column's k-steps over the 4 simdgroups of a threadgroup and sum
+/// the partials in a fixed order (deterministic, not bit-identical to the one-simdgroup chain). Read from the
+/// environment once; tests set it with [`set_dec_splitk`].
+static DEC_SPLITK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn dec_splitk() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match DEC_SPLITK.load(Relaxed) {
+        0 => {
+            let on = std::env::var("INK_DEC_SPLITK").is_ok_and(|v| v == "1");
+            DEC_SPLITK.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+        v => v == 2,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_dec_splitk(on: bool) {
+    DEC_SPLITK.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The split-K (`_sk`) twin of a `gemm_dec_sg4_kernel` / `moe_dec_sg4_kernel` name.
+pub(crate) fn dec_sg4_sk_kernel(name: &str) -> &'static str {
+    match name {
+        "k_gemm_dec_sg4" => "k_gemm_dec_sg4_sk",
+        "k_gemm_dec_sg4_q4k" => "k_gemm_dec_sg4_q4k_sk",
+        "k_gemm_dec_sg4_q6k" => "k_gemm_dec_sg4_q6k_sk",
+        "k_gemm_dec_sg4_q8_0" => "k_gemm_dec_sg4_q8_0_sk",
+        "k_gemm_dec_sg4_bf16" => "k_gemm_dec_sg4_bf16_sk",
+        "k_moe_dec_sg4_4k" => "k_moe_dec_sg4_4k_sk",
+        "k_moe_dec_sg4_4k_gu_q4k" => "k_moe_dec_sg4_4k_gu_q4k_sk",
+        "k_moe_dec_sg4_4k_gu_q5_0" => "k_moe_dec_sg4_4k_gu_q5_0_sk",
+        "k_moe_dec_sg4_4k_gu_q8_0" => "k_moe_dec_sg4_4k_gu_q8_0_sk",
+        "k_moe_dec_sg4_4k_gu_q6k" => "k_moe_dec_sg4_4k_gu_q6k_sk",
+        "k_moe_dec_sg4_4k_dn_q4k" => "k_moe_dec_sg4_4k_dn_q4k_sk",
+        "k_moe_dec_sg4_4k_dn_q5_0" => "k_moe_dec_sg4_4k_dn_q5_0_sk",
+        "k_moe_dec_sg4_4k_dn_q8_0" => "k_moe_dec_sg4_4k_dn_q8_0_sk",
+        "k_moe_dec_sg4_4k_dn_q6k" => "k_moe_dec_sg4_4k_dn_q6k_sk",
+        _ => panic!("no split-K decode kernel for {name}"),
+    }
+}
+
+/// Every split-K decode kernel, pre-built at load when [`dec_splitk`] is on.
+pub(crate) const DEC_SK_KERNELS: &[&str] = &[
+    "k_gemm_dec_sg4_sk",
+    "k_gemm_dec_sg4_q4k_sk",
+    "k_gemm_dec_sg4_q6k_sk",
+    "k_gemm_dec_sg4_q8_0_sk",
+    "k_gemm_dec_sg4_bf16_sk",
+    "k_moe_dec_sg4_4k_sk",
+    "k_moe_dec_sg4_4k_gu_q4k_sk",
+    "k_moe_dec_sg4_4k_gu_q5_0_sk",
+    "k_moe_dec_sg4_4k_gu_q8_0_sk",
+    "k_moe_dec_sg4_4k_gu_q6k_sk",
+    "k_moe_dec_sg4_4k_dn_q4k_sk",
+    "k_moe_dec_sg4_4k_dn_q5_0_sk",
+    "k_moe_dec_sg4_4k_dn_q8_0_sk",
+    "k_moe_dec_sg4_4k_dn_q6k_sk",
+];
+
+/// The sg4 MoE decode kernel a decode step dispatches: [`moe_dec_sg4_kernel`], or its split-K twin under
+/// `INK_DEC_SPLITK=1`.
+pub(crate) fn moe_dec_sg4_kernel_live(wtype: u32, situ: bool) -> &'static str {
+    let k = moe_dec_sg4_kernel(wtype, situ);
+    if dec_splitk() { dec_sg4_sk_kernel(k) } else { k }
+}
+
+/// kbench-only decode diagnostics (`INK_KB_DEC_SKIP_MM=1`: stage and dequantize but skip mm.run; `INK_KB_DEC_SKIP_DQ=1`:
+/// load the same weight bytes but store them raw): the kernel-name suffix, `""` when neither is set. The `_xmm` / `_xdq`
+/// kernels exist only in a library compiled with `INK_DEC_DIAG` (see `model.rs`), so serve never holds them.
+pub(crate) fn kb_dec_diag_suffix() -> &'static str {
+    let on = |n: &str| std::env::var(n).is_ok_and(|v| v == "1");
+    match (on("INK_KB_DEC_SKIP_MM"), on("INK_KB_DEC_SKIP_DQ")) {
+        (true, true) => panic!("INK_KB_DEC_SKIP_MM and INK_KB_DEC_SKIP_DQ are separate runs"),
+        (true, false) => "_xmm",
+        (false, true) => "_xdq",
+        (false, false) => "",
+    }
+}
+
 #[inline]
 pub(crate) fn moe_dec_sg4_kernel(wtype: u32, situ: bool) -> &'static str {
     match (situ, wtype) {
@@ -5139,6 +5221,8 @@ impl Engine {
                 unsafe { *a.add(b.aw as usize + i) = 0.125f32.to_bits() };
             }
         }
+        // INK_KB_DEC_SKIP_MM / _SKIP_DQ: the diagnostic variants of the sg4 tiles (t <= 64; sg8 has none)
+        let diag = if cls == 1 { kb_dec_diag_suffix() } else { "" };
         let moe = |e: &Enc, w: &QW, situ: bool| {
             let g = MoeGemmHArgs {
                 w_lo: w.off as u32,
@@ -5162,16 +5246,16 @@ impl Engine {
                 pad0: 0,
                 pad1: 0,
             };
-            let kname = if cls == 1 { moe_dec_sg4_kernel(w.ty, situ) } else { MOE_DEC_CLS[cls].0 };
-            e.pso(&self.gpu.pso(kname));
+            let kname = if cls == 1 { moe_dec_sg4_kernel_live(w.ty, situ) } else { MOE_DEC_CLS[cls].0 };
+            e.pso(&self.gpu.pso(&format!("{kname}{diag}")));
             e.bytes(&g, 5);
             e.dispatch((if situ { FF / 8 } else { E / 16 }, 8, 1), tg);
             e.barrier();
         };
         let dense = |e: &Enc, l: &Layer| {
             let segs = [Engine::hseg(&l.wk, b.xh[0], b.k), Engine::hseg(&l.wv, b.xh[0], b.v)];
-            self.gemm_h_dec(e, C_QKV, &segs, t, true);
-            self.gemm_h_dec(e, C_WO, &[Engine::hseg(&l.wo, b.agh, b.wo_y)], t, true);
+            self.gemm_h_dec_v(e, C_QKV, &segs, t, true, diag);
+            self.gemm_h_dec_v(e, C_WO, &[Engine::hseg(&l.wo, b.agh, b.wo_y)], t, true, diag);
         };
         let run = |f: &dyn Fn(&Enc)| {
             let cb = self.gpu.cmd();
@@ -6177,6 +6261,10 @@ impl Engine {
     }
 
     fn gemm_h_dec(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize, dec: bool) {
+        self.gemm_h_dec_v(e, cls, segs, t, dec, "");
+    }
+    /// [`Self::gemm_h_dec`] with a kbench diagnostic kernel suffix (`diag`, [`kb_dec_diag_suffix`]) on the sg4 tiles.
+    fn gemm_h_dec_v(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize, dec: bool, diag: &str) {
         if !dec || t > MAX_SPANS || std::env::var_os("INK_OLD_MOE_DEC").is_some() {
             self.gemm_h(e, cls, segs, t);
             return;
@@ -6191,8 +6279,16 @@ impl Engine {
         if t > 64 {
             self.go(e, cls, "k_gemm_dec_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256);
         } else {
-            let kname = gemm_dec_sg4_kernel(segs[0].wtype, segs.len() == 1);
-            self.go(e, cls, kname, &a, (1, tiles as usize, 1), 128);
+            let mut kname = gemm_dec_sg4_kernel(segs[0].wtype, segs.len() == 1);
+            // split-K splits only at <= 32 tokens; above, its 16 KiB ring and second barrier only cost (M3 sanity run)
+            if t <= 32 && dec_splitk() {
+                kname = dec_sg4_sk_kernel(kname);
+            }
+            if diag.is_empty() {
+                self.go(e, cls, kname, &a, (1, tiles as usize, 1), 128);
+            } else {
+                self.go(e, cls, &format!("{kname}{diag}"), &a, (1, tiles as usize, 1), 128);
+            }
         }
     }
     fn hseg(w: &QW, xh: u32, out: u32) -> HSeg {
@@ -9731,7 +9827,7 @@ impl Engine {
                 let cls_start = if self.no_grp_moe.get() || n <= 64 { 1 } else { 0 };
                 if self.skip.get() & (1 << C_GU) == 0 {
                     for (c, (name, _, tg)) in MOE_DEC_CLS.iter().enumerate().skip(cls_start) {
-                        let kname = if c == 1 { moe_dec_sg4_kernel(l.gu.ty, true) } else { *name };
+                        let kname = if c == 1 { moe_dec_sg4_kernel_live(l.gu.ty, true) } else { *name };
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32,
                             w_hi: (l.gu.off >> 32) as u32,
@@ -9762,7 +9858,7 @@ impl Engine {
                 }
                 if self.skip.get() & (1 << C_DOWN) == 0 {
                     for (c, (name, _, tg)) in MOE_DEC_CLS.iter().enumerate().skip(cls_start) {
-                        let kname = if c == 1 { moe_dec_sg4_kernel(l.dn.ty, false) } else { *name };
+                        let kname = if c == 1 { moe_dec_sg4_kernel_live(l.dn.ty, false) } else { *name };
                         let d = MoeGemmHArgs {
                             w_lo: l.dn.off as u32,
                             w_hi: (l.dn.off >> 32) as u32,

@@ -83,6 +83,8 @@ for m5_test in \
     engine::tests::sparse_topk_layer2_step_encoded_ahead_matches_step_by_step_on_m5 \
     engine::tests::sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5 \
     engine::tests::sub4bit_quant_metal_kernels_match_cpu_and_save_bytes \
+    engine::tests::decode_splitk_tiles_match_one_simdgroup_chain_within_fp32_reorder \
+    engine::tests::decode_splitk_greedy_kl_and_top1_match_off \
     engine::tests::sub4bit_quant_real_model_lmhead_logits_cosine_and_top1_on_m5 \
     serve::block_cache::tests::spill_model::kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate \
     serve::tests::kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5 \

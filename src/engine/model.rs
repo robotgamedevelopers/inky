@@ -175,10 +175,13 @@ impl PreparedModel {
         } else {
             String::new()
         };
+        // kbench's INK_KB_DEC_SKIP_MM / _SKIP_DQ variants are compiled only when asked for (never in serve)
+        let diag = !super::kb_dec_diag_suffix().is_empty();
         let src = format!(
-            "{}{}{}\n{}\n{}",
+            "{}{}{}{}\n{}\n{}",
             kv_header,
             if !use_mpp { "#define NO_MPP 1\n" } else { "" },
+            if diag && use_mpp { "#define INK_DEC_DIAG 1\n" } else { "" },
             include_str!("../kernels.metal"),
             include_str!("../prefill.metal"),
             include_str!("../bench_kernels.metal")
@@ -186,6 +189,11 @@ impl PreparedModel {
         let kvb = mode.kvb_tag() as usize;
         let kv_row_bytes = mode.row_bytes() as usize;
         let gpu = Gpu::new_with_lang(&src, if use_mpp { KERNELS } else { KERNELS_NON_MPP }, use_mpp);
+        if use_mpp && super::dec_splitk() {
+            for k in super::DEC_SK_KERNELS {
+                gpu.pso(k);
+            }
+        }
         if self.g.map_len() > gpu.dev.maxBufferLength() {
             return Err(invalid_model("GGUF exceeds the Metal buffer size limit"));
         }
