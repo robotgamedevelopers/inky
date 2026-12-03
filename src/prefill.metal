@@ -2673,6 +2673,10 @@ kernel void k_attn_h_blk(device const uchar * PB [[buffer(1)]], device float * A
 // (`S_int = Q x K_int^T` in `half x int8 -> float` and `O += P' x V_int` in `float x int8 -> float`), with zero
 // threadgroup staging and zero `threadgroup_barrier`s: K's per-row `kv_vscale` multiplies `S_int` before relative
 // bias/sink, and V's per-row `kv_vscale` multiplies `w_p` into `P'` while `l` sums unscaled `w_p`.
+// The decode kernels (`INK_TC_ATTN_DEC`) take KV8 too: `k_attn_tc_dec_solo` and `k_attn_tc_grp_dec` read the int8 rows
+// the same way (0 ULP from `k_attn_tc_fixed_blk` on sealed rows); in a dry step the solo kernel's last tile stops
+// short of the current row and folds its `kv_cur` K/V in by hand. `k_attn_tc_dec` and `k_attn_tc_sparse_dec`, which
+// stage every tile in threadgroup memory as FP16 does, stage KV8 rows as `int8 x scale` in fp16 (`tc_kv8_deq4`).
 // All three cache modes (`FP16`, `KV8`, `KV4`) share `tc_interior_bounds` (`#define TC_KV8_NO_INTERIOR` compiles it
 // out for 0-ULP equivalence tests).
 //

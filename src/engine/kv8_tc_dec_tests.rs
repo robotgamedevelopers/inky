@@ -633,3 +633,102 @@ fn kv8_tc_dec_sparse_matches_k_attn_sparse_dec() {
         moved(&format!("{name}: tensor cores reading the planted slot"), difference(&attend(true, 1), &tc));
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The real model on the M5: `--kv8` decode with and without `INK_TC_ATTN_DEC`, teacher-forced on one token stream.
+
+/// Sets `INK_TC_ATTN_DEC` while it lives and puts the previous value back on drop.
+struct TcAttnDecScope(Option<std::ffi::OsString>);
+
+impl TcAttnDecScope {
+    fn set() -> Self {
+        let previous = std::env::var_os("INK_TC_ATTN_DEC");
+        std::env::set_var("INK_TC_ATTN_DEC", "1");
+        Self(previous)
+    }
+}
+
+impl Drop for TcAttnDecScope {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(v) => std::env::set_var("INK_TC_ATTN_DEC", v),
+            None => std::env::remove_var("INK_TC_ATTN_DEC"),
+        }
+    }
+}
+
+fn softmax(lg: &[f32]) -> (usize, Vec<f64>) {
+    let (best, mx) = lg.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |(bi, m), (i, &v)| if v > m { (i, v) } else { (bi, m) });
+    let mut p: Vec<f64> = lg.iter().map(|&v| f64::from(v - mx).exp()).collect();
+    let sum: f64 = p.iter().sum();
+    p.iter_mut().for_each(|x| *x /= sum);
+    (best, p)
+}
+
+fn kl(p: &[f64], q: &[f64]) -> f64 {
+    p.iter().zip(q).filter(|(&p, _)| p > 1e-12).map(|(&p, &q)| p * (p / q.max(1e-30)).ln()).sum()
+}
+
+#[test]
+#[ignore = "requires Apple M5 Metal 4 tensor-core GPU and local GGUF"]
+fn kv8_tc_dec_real_model_kl_against_simdgroup_decode_on_m5() {
+    use crate::blocks::KvMode;
+    use crate::poolgate::{Layer3Pool, StepPath};
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    let ctx = 8192usize;
+    let eng = Engine::prepare_model(&model, ctx, LaneStore::Pooled)
+        .and_then(|p| p.into_engine_mode(KvMode::Kv8, ctx))
+        .expect("load model in Kv8 mode");
+    eng.ensure_batch(eng.chunk);
+    assert!(eng.arith_knobs().split_attn, "the default --kv8 decode runs the simdgroup kernels");
+    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+    let base = tk.encode("Explain how unified memory bandwidth and matrix coprocessors interact during transformer decode. ", true);
+    let prompt: Vec<u32> = base.iter().copied().cycle().take(6000).collect();
+    let steps = 48usize;
+
+    // greedy tokens of the simdgroup run, replayed into the tensor-core run
+    let arm = |forced: Option<&[u32]>| -> (Vec<u32>, Vec<Vec<f32>>) {
+        let pool = Layer3Pool::new(&eng, 1);
+        let lane = pool.new_lane(&prompt, ctx);
+        let mut p0 = 0usize;
+        while p0 < prompt.len() {
+            let n = (prompt.len() - p0).min(eng.chunk);
+            pool.prefill(&[(lane, p0, n)]);
+            p0 += n;
+        }
+        let mut toks = Vec::with_capacity(steps);
+        let mut logits = Vec::with_capacity(steps);
+        let mut lg = pool.logits(0);
+        for step in 0..steps {
+            let tok = forced.map_or_else(|| crate::sampler::checked_argmax(&lg).unwrap() as u32, |f| f[step]);
+            toks.push(tok);
+            pool.set_token(lane, prompt.len() + step, tok);
+            pool.decode(&[(lane, prompt.len() + step)]);
+            lg = pool.logits(0);
+            assert!(lg.iter().all(|x| x.is_finite()), "non-finite logit at decode step {step}");
+            logits.push(lg.clone());
+        }
+        (toks, logits)
+    };
+    let (toks, simd) = arm(None);
+    let tc = {
+        let _tc = TcAttnDecScope::set();
+        assert!(!eng.arith_knobs().split_attn, "INK_TC_ATTN_DEC puts --kv8 decode on the tensor cores");
+        arm(Some(&toks)).1
+    };
+    let (mut worst, mut sum, mut top1) = (0.0f64, 0.0f64, 0usize);
+    for (a, b) in simd.iter().zip(&tc) {
+        let ((ta, pa), (tb, pb)) = (softmax(a), softmax(b));
+        let d = kl(&pa, &pb);
+        worst = worst.max(d);
+        sum += d;
+        top1 += usize::from(ta == tb);
+    }
+    eprintln!(
+        "[kv8-tc-dec m5] {} prompt tokens, {steps} teacher-forced steps: KL(simd || tc) worst {worst:.3e} mean {:.3e}, top-1 {top1}/{steps}",
+        prompt.len(),
+        sum / steps as f64
+    );
+    assert!(worst < 1e-3 && sum / (steps as f64) < 1e-4, "KV8 tensor-core decode KL worst {worst:.3e} mean {:.3e}", sum / steps as f64);
+    assert!(top1 + 1 >= steps, "KV8 tensor-core decode top-1 agrees on {top1}/{steps} steps");
+}
