@@ -195,7 +195,7 @@ impl PreparedModel {
         let lora = {
             use crate::lora::Proj;
             let layers = &self.layers;
-            crate::lora::LoraGpu::from_env(
+            crate::lora::Registry::from_env(
                 &gpu,
                 layers.len(),
                 |l, p| {

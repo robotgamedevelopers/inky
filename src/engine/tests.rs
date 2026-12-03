@@ -2196,6 +2196,7 @@ fn sync_lane_block_table_64_decode_positions_writes_once_then_63_zero_steps() {
     let slab = Rc::new(RefCell::new(BlockedSlab::new(32)));
     let slot_idx = slab.borrow_mut().alloc_slot(&gpu, 32);
     let lane = Lane {
+        adapter: Cell::new(crate::lora::NO_ADAPTER),
         test_drop_witness: None,
         kv_swa: RefCell::new(gpu.buffer(16)),
         kv_full: RefCell::new(gpu.buffer(16)),

@@ -2117,9 +2117,9 @@ pub struct Engine {
     pub decode_splits: usize,
     pub tensor: bool,
     pub hgemm: bool,
-    /// `INK_LORA`: a runtime LoRA added beside the attention projections of the batched path (`lora.rs`); `None`
-    /// dispatches nothing extra.
-    pub(crate) lora: Option<crate::lora::LoraGpu>,
+    /// Runtime LoRA adapters by id (`lora.rs`; `INK_LORA` loads id 1). A lane's `adapter` picks one for its rows of the
+    /// batched path; id 0 (and an empty registry) dispatches nothing extra.
+    pub(crate) lora: crate::lora::Registry,
     sep_comb: bool,
     sep_topk: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
@@ -2490,6 +2490,9 @@ impl Drop for BlockedSlot {
 pub struct Lane {
     #[cfg(test)]
     pub(crate) test_drop_witness: Option<TestLaneDropGuard>,
+    /// The runtime-LoRA adapter this lane's rows run with (`crate::lora::AdapterId`, 0 = the base model). Starts at
+    /// the engine's default (`INK_LORA`'s adapter, or none); a request's adapter would be set here at admission.
+    pub(crate) adapter: Cell<crate::lora::AdapterId>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
     /// layers every key. Both buffers are sized to the context and grow with it.
     kv_swa: RefCell<Buf>,
@@ -2770,6 +2773,7 @@ impl Lane {
         Lane {
             #[cfg(test)]
             test_drop_witness: eng.lane_drop_guard(),
+            adapter: Cell::new(eng.lora.default_id),
             kv_swa: RefCell::new(gpu.buffer(n_swa * 2 * NKV * cap0 * eng.kv_row_bytes)),
             kv_full: RefCell::new(gpu.buffer(n_full * 2 * NKV * cap0 * eng.kv_row_bytes)),
             swa_cap: Cell::new(cap0),
@@ -2797,6 +2801,7 @@ impl Lane {
         Lane {
             #[cfg(test)]
             test_drop_witness: eng.lane_drop_guard(),
+            adapter: Cell::new(eng.lora.default_id),
             kv_swa: RefCell::new(gpu.buffer(16)),
             kv_full: RefCell::new(gpu.buffer(16)),
             swa_cap: Cell::new(0),
@@ -3793,9 +3798,9 @@ impl Engine {
     /// Deterministic 64-bit GGUF identity fingerprint of this loaded model.
     /// With `INK_LORA`, the adapter's identity is mixed in: no cache made without it (or with another) is reused.
     pub fn model_fingerprint(&self) -> u64 {
-        match &self.lora {
-            None => self.g.fingerprint_u64(),
-            Some(lo) => self.g.fingerprint_u64() ^ lo.fingerprint.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17),
+        match self.lora.default_fingerprint() {
+            0 => self.g.fingerprint_u64(),
+            f => self.g.fingerprint_u64() ^ f.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17),
         }
     }
 
@@ -5050,9 +5055,7 @@ impl Engine {
         let nb = BArena::new(self.ar.total, t, self.hgemm, self.kv_mode().kvb_tag() as usize, self.vocab_pad(), self.max_ctx);
         self.realloc_act(nb.end as usize * 4);
         self.ba.set(nb);
-        if let Some(lo) = &self.lora {
-            lo.reserve_rows(&self.gpu, t);
-        }
+        self.lora.reserve_rows(&self.gpu, t);
     }
     /// Give the batch arena back (the decode arena and the last logits stay). Nothing may be in flight on the GPU.
     pub fn release_batch(&self) {
@@ -6337,16 +6340,27 @@ impl Engine {
             self.go(e, cls, kname, &a, (1, tiles as usize, 1), 128);
         }
     }
+    /// The adapter of a batch's rows: every span's lane must carry the same one today. Per-row adapters (lanes of one
+    /// batch on different adapters) need a row -> adapter table read by `k_lora_a` / `k_lora_b` (see `lora.rs`).
+    fn batch_adapter(&self, spans: &[Span]) -> crate::lora::AdapterId {
+        let id = spans.first().map_or(crate::lora::NO_ADAPTER, |s| s.lane.adapter.get());
+        assert!(
+            spans.iter().all(|s| s.lane.adapter.get() == id),
+            "lanes on different LoRA adapters in one batch: per-row adapter selection is not wired yet"
+        );
+        id
+    }
+
     /// Runtime LoRA (`INK_LORA`): `y += scale * B (A x)` for each job, on layer `ip`'s adapter, in two dispatches
     /// (`k_lora_a`: the rank-32 projections as fixed-order k-slice partials; `k_lora_b`: their sum, `B`, the add)
     /// with a barrier after each. Nothing without an adapter.
-    pub(crate) fn lora_apply(&self, e: &Enc, cls: u32, ip: usize, jobs: &[LoraJob]) {
-        let Some(lo) = &self.lora else { return };
+    pub(crate) fn lora_apply(&self, e: &Enc, cls: u32, adapter: crate::lora::AdapterId, ip: usize, jobs: &[LoraJob]) {
+        let Some(lo) = self.lora.get(adapter) else { return };
         let plan = LoraPlan::new(&lo.slots[ip], lo.scale, jobs);
         assert!(
-            plan.u_floats <= lo.scratch_cap.get(),
+            plan.u_floats <= self.lora.scratch_cap.get(),
             "LoRA scratch holds {} floats, a batch of {} row tiles needs {}",
-            lo.scratch_cap.get(),
+            self.lora.scratch_cap.get(),
             plan.row_tiles,
             plan.u_floats
         );
@@ -6354,7 +6368,7 @@ impl Engine {
             return;
         }
         e.buf(&lo.w, 0, 15);
-        e.buf(&lo.scratch.borrow(), 0, 16);
+        e.buf(self.lora.scratch.borrow().as_ref().expect("LoRA scratch"), 0, 16);
         self.go(e, cls, "k_lora_a", &plan.a, plan.grid_a(), 256);
         self.go(e, cls, "k_lora_b", &plan.b, plan.grid_b(), 256);
     }
@@ -6540,7 +6554,7 @@ impl Engine {
         pinned: &[usize],
     ) -> usize {
         assert!(
-            self.lora.is_none(),
+            self.lora.is_empty(),
             "INK_LORA applies on the batched span path (encode_spans / encode_decode / verify); the single-stream path has no LoRA"
         );
         let n = lanes.len();
@@ -7053,7 +7067,7 @@ impl Engine {
             decode_splits: 8,
             tensor: true,
             hgemm: true,
-            lora: None,
+            lora: Default::default(),
             sep_comb: true,
             sep_topk: false,
             tail: Cell::new(true),
@@ -8936,7 +8950,8 @@ impl Engine {
         } else {
             self.gemm(e, C_QKV, &segs, t);
         }
-        if self.lora.is_some() {
+        let adapter = self.batch_adapter(spans);
+        if adapter != crate::lora::NO_ADAPTER {
             // runtime LoRA beside q (query rows [ts, t)), k and v (all rows), on the inputs and outputs the GEMMs used
             use crate::lora::Proj;
             let (qd, kvd) = ((NH * HD) as u32, (NKV * HD) as u32);
@@ -8957,7 +8972,7 @@ impl Engine {
                     LoraJob { proj: Proj::V, x_off: xin[2], x_stride: es, x_half: false, y_off: b.v, y_stride: kvd, y_half: false, rows: t },
                 ]
             };
-            self.lora_apply(e, C_QKV, ip, &jobs);
+            self.lora_apply(e, C_QKV, adapter, ip, &jobs);
         }
         // ---- K/V conv + cache write, Q/R prep, attention: span by span, each with its lane's cache and convolution rows.
         // Sliding-window layers: a span attends through a linear scratch [window history | span keys] in the arena (reused by
@@ -9705,7 +9720,7 @@ impl Engine {
         } else {
             self.gemm(e, C_WO, &[Engine::gseg(&l.wo, b.attn_g, b.wo_y)], t);
         }
-        if self.lora.is_some() {
+        if adapter != crate::lora::NO_ADAPTER {
             use crate::lora::Proj;
             let qd = (NH * HD) as u32;
             let job = if self.hgemm {
@@ -9713,7 +9728,7 @@ impl Engine {
             } else {
                 LoraJob { proj: Proj::O, x_off: b.attn_g, x_stride: qd, x_half: false, y_off: b.wo_y, y_stride: es, y_half: false, rows: t }
             };
-            self.lora_apply(e, C_WO, ip, &[job]);
+            self.lora_apply(e, C_WO, adapter, ip, &[job]);
         }
         let block_start = ip.is_multiple_of(BLOCK);
         let mut live: Vec<usize> = blocks.clone();
@@ -11608,7 +11623,7 @@ impl<'a> Run<'a> {
         dry_state: bool,
     ) -> usize {
         assert!(
-            self.lora.is_none(),
+            self.lora.is_empty(),
             "INK_LORA applies on the batched span path (encode_spans / encode_decode / verify); the single-stream path has no LoRA"
         );
         if !dry_state {

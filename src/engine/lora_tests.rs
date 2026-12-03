@@ -292,3 +292,27 @@ fn lora_plan_lays_out_partials_and_tiles() {
     assert!(p.u_floats <= crate::lora::scratch_floats(13));
     assert_eq!(p.b.scale, 2.0);
 }
+
+#[test]
+fn registry_ids_start_at_one_and_zero_is_the_base_model() {
+    use crate::lora::{LoraGpu, Registry, NO_ADAPTER};
+    let g = gpu();
+    let mut reg = Registry::default();
+    assert!(reg.is_empty() && reg.get(NO_ADAPTER).is_none() && reg.default_fingerprint() == 0);
+    // an empty registry allocates no scratch
+    reg.reserve_rows(&g, 4096);
+    assert!(reg.scratch.borrow().is_none());
+    let (a, b) = (adapter(1), adapter(2));
+    let id_a = reg.add(&g, LoraGpu::new(&g, &a), 64);
+    let id_b = reg.add(&g, LoraGpu::new(&g, &b), 64);
+    assert_eq!((id_a, id_b), (1, 2));
+    assert_eq!(reg.get(id_b).unwrap().fingerprint, b.fingerprint());
+    assert_ne!(reg.get(id_a).unwrap().fingerprint, reg.get(id_b).unwrap().fingerprint);
+    // one scratch for every adapter, grown with the batch
+    assert_eq!(reg.scratch_cap.get(), crate::lora::scratch_floats(64));
+    reg.reserve_rows(&g, 512);
+    assert_eq!(reg.scratch_cap.get(), crate::lora::scratch_floats(512));
+    assert_eq!(reg.default_fingerprint(), 0, "no default until one is chosen");
+    reg.default_id = id_a;
+    assert_eq!(reg.default_fingerprint(), a.fingerprint());
+}

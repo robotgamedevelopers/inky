@@ -29,6 +29,19 @@
 //! | o          | `self_attn.o_proj`   | `attn.wo_ud`    | `blk.N.attn_output`  | [r, 3072]  | [2304, r]  |
 //!
 //! The looped layers (6..18, three passes) apply their layer's adapter on every pass, as the checkpoint's module does.
+//!
+//! Several adapters on one base (design; today `INK_LORA` loads one and every lane uses it): adapters live in a
+//! [`Registry`] by [`AdapterId`] (0 = the base model, `i` = `adapters[i - 1]`), sharing one scratch; each `Lane`
+//! carries the id its rows run with. A batch whose lanes all carry one id runs that adapter's two dispatches; mixed
+//! batches are refused for now (`Engine::batch_adapter`). Per-row selection is the next step: the kernels take a
+//! per-row adapter id (a `u16` table beside the row offsets, as the MoE gather does), `k_lora_a` reads its
+//! threadgroup's row tile's adapter (tiles never straddle lanes: pad each span to `ROWS_PER_TG` rows, or split the
+//! tile), and `k_lora_b` the same; rows on id 0 skip both. Requests would pick an adapter through the API as a model
+//! alias (`"model": "inkling-pi"` -> id 1, the way vLLM's `--lora-modules name=path` serves them, which every
+//! OpenAI / Anthropic client already sends) with an optional request field for tools that cannot change the model
+//! name; the server resolves it at admission and sets the lane's id. Cache identity then has to carry the id:
+//! prefix and spill keys must include the adapter's fingerprint (today the model fingerprint mixes in the default
+//! adapter, which is exact while every lane shares it).
 
 use std::collections::HashMap;
 use std::io;
@@ -367,52 +380,91 @@ impl LoraAdapter {
     }
 }
 
-/// The adapter on the GPU: its packed fp32 image (buffer 15 of `k_lora_a` / `k_lora_b`) and the rank-space scratch
-/// (buffer 16), grown with the batch arena (`Engine::ensure_batch`, when nothing is in flight).
+/// Adapter id of a lane or a request: 0 is the base model (no adapter), `i > 0` is `Registry::adapters[i - 1]`.
+pub type AdapterId = u16;
+/// The base model, no adapter.
+pub const NO_ADAPTER: AdapterId = 0;
+
+/// One adapter on the GPU: its packed fp32 image (buffer 15 of `k_lora_a` / `k_lora_b`).
 pub struct LoraGpu {
     pub w: crate::metal::Buf,
-    pub scratch: std::cell::RefCell<crate::metal::Buf>,
-    /// floats the scratch holds
-    pub scratch_cap: std::cell::Cell<usize>,
     pub scale: f32,
     pub slots: Vec<[LoraSlot; 4]>,
     pub fingerprint: u64,
 }
 
 impl LoraGpu {
-    pub fn new(gpu: &crate::metal::Gpu, ad: &LoraAdapter, rows: usize) -> LoraGpu {
+    pub fn new(gpu: &crate::metal::Gpu, ad: &LoraAdapter) -> LoraGpu {
         let (img, slots) = ad.pack();
         let bytes: Vec<u8> = img.iter().flat_map(|x| x.to_le_bytes()).collect();
-        let cap = scratch_floats(rows);
-        LoraGpu {
-            w: gpu.buffer_with(&bytes),
-            scratch: std::cell::RefCell::new(gpu.buffer(cap * 4)),
-            scratch_cap: std::cell::Cell::new(cap),
-            scale: ad.scale,
-            slots,
-            fingerprint: ad.fingerprint(),
+        LoraGpu { w: gpu.buffer_with(&bytes), scale: ad.scale, slots, fingerprint: ad.fingerprint() }
+    }
+}
+
+/// Every adapter loaded on one base model, by [`AdapterId`], and the rank-space scratch they share (buffer 16),
+/// grown with the batch arena (`Engine::ensure_batch`, when nothing is in flight). Today `INK_LORA` loads at most
+/// one adapter (id 1) and every lane takes it; the ids are there so lanes (requests) can pick different adapters.
+pub struct Registry {
+    pub adapters: Vec<LoraGpu>,
+    pub scratch: std::cell::RefCell<Option<crate::metal::Buf>>,
+    /// floats the scratch holds
+    pub scratch_cap: std::cell::Cell<usize>,
+    /// the adapter a new lane starts with
+    pub default_id: AdapterId,
+}
+
+impl Default for Registry {
+    fn default() -> Registry {
+        Registry {
+            adapters: Vec::new(),
+            scratch: Default::default(),
+            scratch_cap: Default::default(),
+            default_id: NO_ADAPTER,
         }
     }
+}
 
-    /// Grow the scratch for batches of `rows` rows. Nothing may be in flight on the GPU (command buffers do not
-    /// retain it).
+impl Registry {
+    pub fn is_empty(&self) -> bool {
+        self.adapters.is_empty()
+    }
+    /// The adapter of `id`; `None` for the base model. An id past the registry is a caller bug.
+    pub fn get(&self, id: AdapterId) -> Option<&LoraGpu> {
+        match id {
+            NO_ADAPTER => None,
+            i => Some(self.adapters.get(i as usize - 1).unwrap_or_else(|| panic!("no LoRA adapter {i} loaded"))),
+        }
+    }
+    /// Register an adapter; returns its id.
+    pub fn add(&mut self, gpu: &crate::metal::Gpu, g: LoraGpu, rows: usize) -> AdapterId {
+        self.adapters.push(g);
+        self.reserve_rows(gpu, rows);
+        AdapterId::try_from(self.adapters.len()).expect("adapter ids fit u16")
+    }
+    /// Grow the shared scratch for batches of `rows` rows. Nothing may be in flight on the GPU (command buffers do not
+    /// retain it). Nothing without an adapter.
     pub fn reserve_rows(&self, gpu: &crate::metal::Gpu, rows: usize) {
         let need = scratch_floats(rows);
-        if need > self.scratch_cap.get() {
-            *self.scratch.borrow_mut() = gpu.buffer(need * 4);
+        if !self.is_empty() && need > self.scratch_cap.get() {
+            *self.scratch.borrow_mut() = Some(gpu.buffer(need * 4));
             self.scratch_cap.set(need);
         }
     }
+    /// A 64-bit identity of the default adapter (0 without one), mixed into the model fingerprint.
+    pub fn default_fingerprint(&self) -> u64 {
+        self.get(self.default_id).map_or(0, |a| a.fingerprint)
+    }
 
-    /// `INK_LORA`'s adapter for a model whose layer `l` has projections of `(inputs, outputs)` `dims(l, proj)`, or
-    /// `None` when `INK_LORA` is unset or empty.
+    /// The registry `INK_LORA` asks for, on a model whose layer `l` has projections of `(inputs, outputs)`
+    /// `dims(l, proj)`: its adapter as id 1 and every lane's default, or an empty registry when it is unset or empty.
     pub fn from_env(
         gpu: &crate::metal::Gpu,
         n_layers: usize,
         dims: impl Fn(usize, Proj) -> (usize, usize),
         rows: usize,
-    ) -> io::Result<Option<LoraGpu>> {
-        let Some(path) = std::env::var_os("INK_LORA").filter(|p| !p.is_empty()) else { return Ok(None) };
+    ) -> io::Result<Registry> {
+        let mut reg = Registry::default();
+        let Some(path) = std::env::var_os("INK_LORA").filter(|p| !p.is_empty()) else { return Ok(reg) };
         let (e, q_dim) = dims(0, Proj::Q);
         let (_, kv_dim) = dims(0, Proj::K);
         let ad = LoraAdapter::load(Path::new(&path), n_layers, e, q_dim, kv_dim)?;
@@ -429,11 +481,11 @@ impl LoraGpu {
                 }
             }
         }
-        let g = LoraGpu::new(gpu, &ad, rows);
+        let g = LoraGpu::new(gpu, &ad);
         gpu.pso("k_lora_a");
         gpu.pso("k_lora_b");
         eprintln!(
-            "[inky] INK_LORA: {} (rank {}, alpha {}, scale {}, {} matrices, {:.1} MiB fp32) on q/k/v/o of {} layers",
+            "[inky] INK_LORA: adapter 1 = {} (rank {}, alpha {}, scale {}, {} matrices, {:.1} MiB fp32) on q/k/v/o of {} layers, every lane",
             ad.source,
             ad.rank,
             ad.alpha,
@@ -443,7 +495,8 @@ impl LoraGpu {
                 / (1 << 20) as f64,
             ad.layers.len()
         );
-        Ok(Some(g))
+        reg.default_id = reg.add(gpu, g, rows);
+        Ok(reg)
     }
 }
 

@@ -346,7 +346,7 @@ impl crate::engine::Engine {
             sparse_topk: self.sparse_topk().is_some(),
             dspark,
             kv_stitch,
-            lora: self.lora.is_some(),
+            lora: !self.lora.is_empty(),
             expert_types: self.layers.iter().map(|l| (l.gu.ty, l.dn.ty)).collect(),
             env: EnvFlags::from_process(),
         }
