@@ -252,9 +252,27 @@ struct Job {
     approx_owner: u64,
     side_call: bool,
     tool_catalog: Option<Arc<crate::json_grammar::ToolCatalog>>,
+    /// What the request carries from the lanes the scheduler preempted it on (`LaneS::preempt`); all zero otherwise.
+    resumed: Resumed,
     out: JobOutput,
     // Capacity follows the job through the channel, the scheduler queue and its lane.
     _permit: LanePermit,
+}
+
+/// A request the scheduler preempted under KV pool pressure resumes as a continuation of itself: its `toks` become
+/// the prompt followed by the reply tokens already sent, and its `max` what is left of the request's `max_tokens`.
+/// These are the totals that continuation no longer shows.
+#[derive(Clone, Copy, Debug, Default)]
+struct Resumed {
+    /// Times the scheduler took the request off a lane to free KV blocks.
+    preemptions: u32,
+    /// Reply tokens sent to the client before the current admission.
+    sent: usize,
+    /// `cached_tokens` of the admission that started the reply (`Some` once `sent > 0`).
+    cached: Option<usize>,
+    /// The step-planner age and unserved (`owed`) place of the lane the request was last preempted on.
+    age: u32,
+    owed: bool,
 }
 
 impl Job {
@@ -297,6 +315,7 @@ impl Job {
             approx_owner: 0,
             side_call: false,
             tool_catalog: None,
+            resumed: Resumed::default(),
             out,
             _permit: permit,
         }
@@ -664,6 +683,7 @@ impl ThinkBudget {
 #[derive(Clone, Debug)]
 struct LiveJobProgress {
     queued_at: Option<Instant>,
+    requeued_at: Option<Instant>,
     phase: &'static str,
     queue_ms: u64,
     prefill_ms: u64,
@@ -689,6 +709,7 @@ impl Default for LiveJobProgress {
     fn default() -> Self {
         Self {
             queued_at: None,
+            requeued_at: None,
             phase: "queue",
             queue_ms: 0,
             prefill_ms: 0,
@@ -891,6 +912,12 @@ impl JobOutput {
         prog.phase = "queue";
     }
 
+    fn note_requeued(&self, requeued_at: Instant) {
+        let mut prog = self.state.progress.lock().unwrap_or_else(|e| e.into_inner());
+        prog.phase = "queue";
+        prog.requeued_at = Some(requeued_at);
+    }
+
     fn sync_progress(&self, next: LiveJobProgress) {
         *self.state.progress.lock().unwrap_or_else(|e| e.into_inner()) = next;
     }
@@ -915,11 +942,25 @@ impl Drop for JobEvents {
 struct QueuedJob {
     job: Job,
     state: crate::scheduler::LaneState,
+    /// `Some` for a request the scheduler preempted: the state its next lane continues from.
+    resume: Option<Box<ResumeState>>,
+}
+
+/// The per-request state a preempted request takes through the queue and puts back on its next lane, so its
+/// reply continues exactly where it stopped: the same sampler stream, thinking budget and tool-call grammar, and
+/// one timing record for the whole request.
+struct ResumeState {
+    sampler: Sampler,
+    draft_sampler: Sampler,
+    think: ThinkBudget,
+    tool_grammar: Option<crate::json_grammar::ToolCallGrammar>,
+    timing: RequestTiming,
+    requeued_at: Instant,
 }
 
 impl QueuedJob {
     fn new(job: Job) -> Self {
-        Self { job, state: crate::scheduler::LaneState::Queued }
+        Self { job, state: crate::scheduler::LaneState::Queued, resume: None }
     }
 }
 
@@ -927,6 +968,61 @@ fn discard_cancelled_jobs(queue: &mut VecDeque<QueuedJob>) -> usize {
     let before = queue.len();
     queue.retain(|queued| !queued.job.out.cancelled());
     before - queue.len()
+}
+
+/// Put a preempted request back at the head of the queue: ahead of every request that has not run yet, and
+/// behind preempted requests that arrived before it, so the oldest resumes first and no new admission passes it.
+fn requeue_preempted(queue: &mut VecDeque<QueuedJob>, preempted: QueuedJob) {
+    let at = queue
+        .iter()
+        .position(|q| q.resume.is_none() || q.job.seq > preempted.job.seq)
+        .unwrap_or(queue.len());
+    queue.insert(at, preempted);
+}
+
+/// The most times one request is preempted. Past it the request keeps its lane and another gives way; with
+/// none left, the escape fails a lane as it did before preemption (`pool_victims_failed`).
+const POOL_PREEMPT_MAX: u32 = 4;
+
+/// A lane the pool livelock escape may preempt: it holds a resumable request, it is stuck on the pool
+/// (exhausted in this step, or pool-deferred earlier), and `frees` is what releasing it returns to the pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreemptCandidate {
+    lane: usize,
+    seq: u64,
+    preemptions: u32,
+    /// `ServeBlockCache::lane_exclusive_slots`: `[Window, Full]` slots no other lane holds.
+    frees: [usize; 2],
+}
+
+/// Choose the lane to preempt when no lane can take its next block and none can free one.
+/// `lacks` lists the lanes exhausted in this step with the slots each still lacks (`span_shortfall`), and
+/// `busy_lanes` counts the lanes holding a request.
+///
+/// The victim loses the least work: among the lanes whose release lets another exhausted lane run, the one
+/// with the fewest `Full` slots of its own (64 rows each to compute again on resume). A request preempted
+/// before gives way after one that never was, and on a tie the youngest request does. When no single lane
+/// frees enough for another, the lane that frees the most goes, and the next step asks again.
+/// `None` when preemption cannot help: a lane alone has nobody to give its blocks to, a request at
+/// `POOL_PREEMPT_MAX` is not preempted again, and a lane with no slot of its own frees nothing.
+fn choose_preempt_victim(
+    cands: &[PreemptCandidate],
+    lacks: &[(usize, [usize; 2])],
+    busy_lanes: usize,
+) -> Option<usize> {
+    if busy_lanes < 2 {
+        return None;
+    }
+    let full = ServeBlockCache::kind_slot(crate::blocks::BlockKind::Full);
+    let eligible = || cands.iter().filter(|c| c.preemptions < POOL_PREEMPT_MAX && c.frees != [0, 0]);
+    let unblocks = |c: &&PreemptCandidate| {
+        lacks.iter().any(|&(lane, lack)| lane != c.lane && c.frees[0] >= lack[0] && c.frees[1] >= lack[1])
+    };
+    eligible()
+        .filter(unblocks)
+        .min_by_key(|c| (c.preemptions, c.frees[full], std::cmp::Reverse(c.seq)))
+        .or_else(|| eligible().max_by_key(|c| (c.frees[0] + c.frees[1], std::cmp::Reverse(c.preemptions), c.seq)))
+        .map(|c| c.lane)
 }
 
 /// A Layer 3 paged lane: reusable blocked `Lane` on GPU plus its `EntryTree` pin state.
@@ -945,7 +1041,7 @@ impl LaneS {
         metrics: &Mutex<Counters>,
         tick_seq: &mut u64,
     ) -> Option<Active> {
-        self.release_job_as(eng, cache, metrics, tick_seq, false)
+        self.release_job_mode(eng, cache, metrics, tick_seq, false, false)
     }
 
     /// `release_job`; with `invalid_logits`, nothing of the lane is kept (`ServeBlockCache::release_lane_invalid`).
@@ -957,6 +1053,18 @@ impl LaneS {
         tick_seq: &mut u64,
         invalid_logits: bool,
     ) -> Option<Active> {
+        self.release_job_mode(eng, cache, metrics, tick_seq, invalid_logits, false)
+    }
+
+    fn release_job_mode(
+        &mut self,
+        eng: &Engine,
+        cache: &mut ServeBlockCache,
+        metrics: &Mutex<Counters>,
+        tick_seq: &mut u64,
+        invalid_logits: bool,
+        preempted: bool,
+    ) -> Option<Active> {
         let mut active = self.job.take()?;
         {
             let mut pools = eng.block_pool().borrow_mut();
@@ -967,6 +1075,8 @@ impl LaneS {
                     "[serve] invalid logits: the lane's cached context is dropped and {evicted} start point(s) over its blocks evicted #{}",
                     active.job.seq
                 );
+            } else if preempted {
+                cache.release_lane_preempted(&mut pools, &mut tbl, &mut self.blocks);
             } else {
                 let committed_len = self.blocks.written;
                 let committed_toks = if !active.history.is_empty() && committed_len <= active.history.len() {
@@ -1018,6 +1128,64 @@ impl LaneS {
             let _ = active.job.out.send(Ev::Failed(message));
         }
     }
+
+    /// Take the request off this lane without ending it, to free the lane's KV blocks for lanes that cannot
+    /// step otherwise. The lane is released as at a turn end (its sealed prefix stays in the cache as start
+    /// points the pool may evict or spill, its private blocks are free at once), and the request comes back as
+    /// a queue entry for `requeue_preempted`. The client sees nothing: no event is sent, and the reply goes on
+    /// from the next token when the request is admitted again.
+    ///
+    /// A request still prefilling goes back as it is. A request in its reply goes back as a continuation of
+    /// itself: its prompt becomes every committed token (the request's prompt, then the reply so far, ending
+    /// with the token sampled last, which was sent but not yet fed), and its budget what is left. Prefilling
+    /// that prompt puts the new lane where the decode step would have, and the logits of its last row draw
+    /// the next reply token with the sampler, thinking budget and grammar carried in `ResumeState`. No token
+    /// is drawn or sent twice.
+    ///
+    /// `age` is the lane's step-planner age (`ServeStepPlanner::unserve`, then `wait_ticks`), given to the
+    /// request's next lane. `None`, with the lane untouched, unless the request is `Active::resumable`.
+    fn preempt(
+        &mut self,
+        eng: &Engine,
+        cache: &mut ServeBlockCache,
+        metrics: &Mutex<Counters>,
+        tick_seq: &mut u64,
+        age: u32,
+        owed: bool,
+    ) -> Option<QueuedJob> {
+        if !self.job.as_ref().is_some_and(Active::resumable) {
+            return None;
+        }
+        self.job.as_ref().unwrap().sync_live_progress();
+        let Active { mut job, cached, gen, timing, sampler, draft_sampler, think, tool_grammar, pending, history, .. } =
+            self.release_job_mode(eng, cache, metrics, tick_seq, false, true)?;
+        job.resumed.cached.get_or_insert(cached);
+        if pending.is_some() {
+            job.resumed.sent += gen;
+            job.max -= gen;
+            job.block_hashes = compute_block_hashes(&history).into();
+            job.toks = history.into();
+        }
+        job.resumed.preemptions += 1;
+        job.resumed.age = age;
+        job.resumed.owed = owed;
+        let requeued_at = Instant::now();
+        job.out.note_requeued(requeued_at);
+        job.out.fair("block", |sched, now| sched.block(now));
+        metrics.lock().unwrap_or_else(|e| e.into_inner()).queued += 1;
+        Some(QueuedJob {
+            job,
+            state: crate::scheduler::LaneState::Queued,
+            resume: Some(Box::new(ResumeState {
+                sampler,
+                draft_sampler,
+                think,
+                tool_grammar,
+                timing,
+                requeued_at,
+            })),
+        })
+    }
 }
 
 /// Whether a sampling step's error says the model's own numbers were bad: NaN or infinite logits, or probabilities
@@ -1033,6 +1201,7 @@ fn sampling_error_is_invalid_logits(message: &str) -> bool {
     .iter()
     .any(|m| message.ends_with(m))
 }
+
 
 struct Active {
     job: Job,
@@ -1054,12 +1223,42 @@ struct Active {
     /// Multi-token output queue populated by speculative verify steps (`1..=1+k` tokens).
     /// Empty on standard 1-token decode.
     emit_q: VecDeque<u32>,
-    /// Committed token history `[prompt..., generated...]` tracked only when `--dspark` is enabled.
+    /// Committed token history `[prompt..., generated...]`: the scheduler tracks it for every request (DSpark
+    /// drafts from it, reply sealing reads it, and a preempted reply resumes from it).
     history: Vec<u32>,
     track_history: bool,
 }
 
 impl Active {
+    /// The request's own prompt length. A resumed request's `pf_end` also covers the reply tokens it had sent
+    /// before the scheduler preempted it (`LaneS::preempt`).
+    fn prompt_tokens(&self) -> usize {
+        self.pf_end - self.job.resumed.sent
+    }
+
+    /// Reply tokens sent to the client over every admission of this request.
+    fn reply_tokens(&self) -> usize {
+        self.job.resumed.sent + self.gen
+    }
+
+    /// Between steps, the request is in a state `LaneS::preempt` can carry to another lane: still prefilling
+    /// with nothing sampled, or in its reply with the token sampled last already sent, nothing waiting to be
+    /// sent, and every committed token on record. A cancelled request is released, not preempted.
+    fn resumable(&self) -> bool {
+        if self.restoring_target.is_some() || !self.emit_q.is_empty() || self.job.out.cancelled() {
+            return false;
+        }
+        match self.pending {
+            None => self.gen == 0 && self.n_past < self.pf_end,
+            Some(tok) => {
+                self.gen < self.job.max
+                    && self.n_past + 1 == self.pf_end + self.gen
+                    && self.history.len() == self.n_past + 1
+                    && self.history.last() == Some(&tok)
+            }
+        }
+    }
+
     #[inline]
     fn uses_gpu_gumbel(&self) -> bool {
         self.sampler.uses_gpu_gumbel() && !self.tool_grammar.as_ref().is_some_and(|g| g.is_in_json())
@@ -1144,12 +1343,13 @@ impl Active {
         let snap = self.timing.snapshot();
         self.job.out.sync_progress(LiveJobProgress {
             queued_at: Some(self.job.queued_at),
+            requeued_at: None,
             phase,
             queue_ms: snap.queue_ms,
             prefill_ms: snap.prefill_ms,
             decode_ms: snap.decode_ms,
-            prefilled_tokens: self.n_past.min(self.pf_end),
-            completion_tokens: self.gen.max(usize::from(self.pending.is_some())),
+            prefilled_tokens: self.n_past.min(self.prompt_tokens()),
+            completion_tokens: self.job.resumed.sent + self.gen.max(usize::from(self.pending.is_some())),
             thinking_tokens: self.think.used,
             answer_tokens: self.think.answer_tokens,
             think_budget_hit: self.think.hit_at.is_some(),
@@ -1237,7 +1437,9 @@ impl Active {
         } else {
             eprintln!(
                 "[serve] client gone after {} generated tokens; lane freed #{} {}",
-                self.gen, self.job.seq, self.timing
+                self.reply_tokens(),
+                self.job.seq,
+                self.timing
             );
         }
     }
@@ -2137,8 +2339,13 @@ fn admit_reuse_bind(
     toks: &[u32],
 ) -> AdmitReuseBind {
     let owner = blocks.owner;
-    let common_prefix = cache.ingress_common_prefix(ns, owner, toks);
-    let observed_prior = cache.observe_prior(owner, toks);
+    let prompt_toks = &toks[..toks.len().saturating_sub(blocks.resume_reply_tokens)];
+    let common_prefix = if blocks.internal_resume { 0 } else { cache.ingress_common_prefix(ns, owner, prompt_toks) };
+    let observed_prior = if blocks.internal_resume {
+        block_cache::ObservedPrior::default()
+    } else {
+        cache.observe_prior(owner, prompt_toks)
+    };
     let outcome = cache.begin_admit_bind_in_namespace(pools, lane, tbl, blocks, ns, toks);
     blocks.observed_prior = observed_prior;
     let (start, restoring_target, cs, source, restore_at) = match outcome {
@@ -2314,12 +2521,18 @@ fn complete_ready_restores(
                 c.lane, a.job.seq
             );
         }
-        apply_completed_restore_reuse(&mut a.timing.reuse, &l.blocks, a.job.approx_owner, &c);
+        if a.job.resumed.preemptions == 0 {
+            apply_completed_restore_reuse(&mut a.timing.reuse, &l.blocks, a.job.approx_owner, &c);
+        }
         match c.matched {
             Some((matched_at, cs)) => {
                 eng.on(&l.lane).set_cs(&cs);
                 a.n_past = matched_at;
                 a.cached = if l.blocks.stitched_approx { 0 } else { matched_at };
+                if a.job.resumed.preemptions == 0 {
+                    let prompt_len = a.prompt_tokens();
+                    a.timing.prefill.seed_prompt_floor(matched_at.min(prompt_len));
+                }
                 *checkpoints_sealed = true;
             }
             None => {
@@ -2335,6 +2548,9 @@ fn complete_ready_restores(
         a.sync_live_progress();
         if planner.state(c.lane) == crate::scheduler::LaneState::Restoring {
             planner.finish_restore(c.lane);
+            if a.job.resumed.preemptions > 0 {
+                planner.restore_preempted(c.lane, a.job.resumed.age, a.job.resumed.owed);
+            }
             let phase = if a.n_past < a.pf_end {
                 crate::fairness::Phase::Prefill
             } else {
@@ -2514,6 +2730,65 @@ fn partition_pool_exhausted(
     };
     let to_defer = to_fail.into_iter().map(|(i, _)| i).collect();
     (to_defer, vec![victim])
+}
+
+/// The livelock escape `partition_pool_exhausted` asks for, without ending a request: preempt one lane that is
+/// stuck on the pool (`choose_preempt_victim` over the lanes exhausted in this step, `exhausted_spans` as
+/// `(lane, p0, t)`, and the lanes pool-deferred before it) and put its request back at the head of the queue.
+/// The lanes left can then take the blocks it held; the request resumes, on any lane, when admission finds
+/// room for it again (`LaneS::preempt`). Returns the preempted lane, or `None` with nothing changed when no
+/// lane can be preempted, and the caller fails its victim as before.
+///
+/// Called between steps only: no lane is on the GPU, so the lane is released at once, as a failed one is.
+#[allow(clippy::too_many_arguments)]
+fn preempt_for_pool(
+    eng: &Engine,
+    cache: &mut ServeBlockCache,
+    lanes: &mut [LaneS],
+    planner: &mut crate::scheduler::ServeStepPlanner,
+    queue: &mut VecDeque<QueuedJob>,
+    pool_deferred: &mut [bool],
+    metrics: &Mutex<Counters>,
+    tick_seq: &mut u64,
+    exhausted_spans: &[(usize, usize, usize)],
+) -> Option<usize> {
+    let victim = {
+        let pools = eng.block_pool().borrow();
+        let lacks: Vec<(usize, [usize; 2])> = exhausted_spans
+            .iter()
+            .filter_map(|&(i, p0, t)| {
+                let tbl = lanes[i].lane.block_table().borrow();
+                Some((i, cache.span_shortfall(&pools, &tbl, p0, t)?))
+            })
+            .collect();
+        let cands: Vec<PreemptCandidate> = lanes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                let a = l.job.as_ref()?;
+                let stuck = pool_deferred[i] || exhausted_spans.iter().any(|&(k, _, _)| k == i);
+                (stuck && a.resumable()).then(|| PreemptCandidate {
+                    lane: i,
+                    seq: a.job.seq,
+                    preemptions: a.job.resumed.preemptions,
+                    frees: cache.lane_exclusive_slots(&pools, &l.lane.block_table().borrow()),
+                })
+            })
+            .collect();
+        choose_preempt_victim(&cands, &lacks, lanes.iter().filter(|l| l.job.is_some()).count())?
+    };
+    // Its age as a lane that was picked and did not run (`unserve`), or the age it kept while deferred.
+    planner.unserve(victim);
+    let (age, owed) = (planner.wait_ticks(victim), planner.is_owed(victim));
+    let preempted = lanes[victim].preempt(eng, cache, metrics, tick_seq, age, owed)?;
+    eprintln!(
+        "[serve] lane {victim}: KV pool exhausted and no lane could step; #{} preempted after {} reply tokens, queued to resume (preemption {})",
+        preempted.job.seq, preempted.job.resumed.sent, preempted.job.resumed.preemptions
+    );
+    planner.on_finish(victim);
+    pool_deferred[victim] = false;
+    requeue_preempted(queue, preempted);
+    Some(victim)
 }
 
 fn span_exceeds_pool_capacity(pools: &crate::blocks::BlockPools, p0: usize, t: usize) -> bool {
@@ -2805,7 +3080,7 @@ fn scheduler(
                     metrics.lock().unwrap_or_else(|e| e.into_inner()).admit_deferrals = c;
                     break;
                 }
-                let QueuedJob { job: j, state } = queue.pop_front().unwrap();
+                let QueuedJob { job: j, state, resume } = queue.pop_front().unwrap();
                 j.out.fair("admit", |sched, now| sched.admit(i, now));
                 q_cursor += 1;
                 let j_max = j.max;
@@ -2815,7 +3090,9 @@ fn scheduler(
                 #[cfg(test)]
                 let admitted = planner.state(i);
                 // queue wait ends at admission; readying the lane is its own phase, before any prefill batch
-                let mut timing = metrics.lock().unwrap_or_else(|e| e.into_inner()).admit(Instant::now(), j.queued_at);
+                // (a preempted request's second wait began when it was put back on the queue)
+                let waiting_since = resume.as_ref().map_or(j.queued_at, |r| r.requeued_at);
+                let mut timing = metrics.lock().unwrap_or_else(|e| e.into_inner()).admit(Instant::now(), waiting_since);
                 let prep_began = Instant::now();
                 planner.start_restore(i);
                 #[cfg(test)]
@@ -2828,6 +3105,8 @@ fn scheduler(
                         let mut tbl = l.lane.block_table().borrow_mut();
                         l.blocks.owner = j.approx_owner;
                         l.blocks.side_call = j.side_call;
+                        l.blocks.internal_resume = j.resumed.preemptions > 0;
+                        l.blocks.resume_reply_tokens = j.resumed.sent;
                         admit_reuse_bind(&mut cache, &mut pools, i, &mut tbl, &mut l.blocks, j_ns, &j.toks)
                     };
                     if let Some(cs) = &bound.cs {
@@ -2841,21 +3120,35 @@ fn scheduler(
                 eng.on(&lanes[i].lane).set_tokens(0, &j.toks);
                 health.end_step_ok(Instant::now());
                 timing.prep = prep_began.elapsed();
-                let draft_sc = dspark_rt
-                    .as_ref()
-                    .map_or(eng.softcap, |rt| rt.drafter.draft_softcap());
-                let sampler = Sampler::new(j.temp, j.top_k, j.top_p, eng.softcap, j.seed)
-                    .with_draft_softcap(draft_sc)
-                    .with_never(sp.endoftext);
-                // once per request, not per round and not per emitted token
-                let draft_sampler =
-                    Sampler::draft(j.temp, j.top_k, j.top_p, draft_sc, j.seed).with_never(sp.endoftext);
-                let think = j.think_budget();
-                let tool_grammar =
-                    j.tool_catalog.as_ref().map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()));
-                // Approximate reuse and owner prior-turn divergence tracking need the committed token sequence.
-                let track_history = dspark_rt.is_some() || j.approx_owner != 0;
-                let history = if track_history { j.toks.to_vec() } else { Vec::new() };
+                // A preempted request goes on with the sampler stream, thinking budget and grammar it left its
+                // lane with (`LaneS::preempt`); any other request starts them here, once.
+                let resume_place = resume.as_ref().map(|_| (j.resumed.age, j.resumed.owed));
+                let (sampler, draft_sampler, think, tool_grammar, carried_timing) = match resume {
+                    Some(r) => {
+                        let ResumeState { sampler, draft_sampler, think, tool_grammar, timing, requeued_at: _ } = *r;
+                        live.pool_resumes.fetch_add(1, Ordering::Relaxed);
+                        (sampler, draft_sampler, think, tool_grammar, Some(timing))
+                    }
+                    None => {
+                        let draft_sc = dspark_rt
+                            .as_ref()
+                            .map_or(eng.softcap, |rt| rt.drafter.draft_softcap());
+                        let sampler = Sampler::new(j.temp, j.top_k, j.top_p, eng.softcap, j.seed)
+                            .with_draft_softcap(draft_sc)
+                            .with_never(sp.endoftext);
+                        // once per request, not per round and not per emitted token
+                        let draft_sampler =
+                            Sampler::draft(j.temp, j.top_k, j.top_p, draft_sc, j.seed).with_never(sp.endoftext);
+                        let think = j.think_budget();
+                        let tool_grammar =
+                            j.tool_catalog.as_ref().map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()));
+                        (sampler, draft_sampler, think, tool_grammar, None)
+                    }
+                };
+                // Every request keeps its committed tokens: approximate reuse and owner prior-turn divergence
+                // tracking read them, and a request preempted in its reply resumes from them.
+                let track_history = true;
+                let history = j.toks.to_vec();
                 let stitch_plans: VecDeque<block_cache::StitchSpanPlan> =
                     // A lane resumed from an approximate start never stitches again: stitches never chain.
                     if restoring_target.is_none() && cache.kv_stitch_enabled() && !lanes[i].blocks.stitched_approx {
@@ -2867,6 +3160,16 @@ fn scheduler(
                 // `cached` (and the API's `cached_tokens`) stays exact-only: an approximate resume reports 0, and is
                 // never a singleflight follower or rebind candidate.
                 let approx_resumed = timing.reuse.source == "approx";
+                // One timing record for a preempted request: this wait and preparation add to its first. A
+                // request preempted in its reply also keeps the reuse its own prompt was served with.
+                if let Some(mut first) = carried_timing {
+                    first.queue_wait += timing.queue_wait;
+                    first.prep += timing.prep;
+                    timing = first;
+                } else {
+                    let prompt_len = j_len.saturating_sub(j.resumed.sent);
+                    timing.prefill.seed_prompt_floor(start.min(prompt_len));
+                }
                 lanes[i].job = Some(Active {
                     pf_end: j_len,
                     n_past: start,
@@ -2910,6 +3213,9 @@ fn scheduler(
                         cohort.invalidate_headroom();
                     }
                     planner.finish_restore(i);
+                    if let Some((age, owed)) = resume_place {
+                        planner.restore_preempted(i, age, owed);
+                    }
                     if let Some(active) = lanes[i].job.as_ref() {
                         let phase = if active.n_past < active.pf_end {
                             crate::fairness::Phase::Prefill
@@ -2977,7 +3283,11 @@ fn scheduler(
                             eng.on(&l.lane).set_cs(&cs);
                             a.n_past = matched_at;
                             a.cached = matched_at;
-                            apply_rebind_reuse(&mut a.timing.reuse, &l.blocks, a.job.approx_owner, matched_at);
+                            if a.job.resumed.preemptions == 0 {
+                                let prompt_len = a.prompt_tokens();
+                                a.timing.prefill.seed_prompt_floor(matched_at.min(prompt_len));
+                                apply_rebind_reuse(&mut a.timing.reuse, &l.blocks, a.job.approx_owner, matched_at);
+                            }
                             if cache.kv_stitch_enabled() {
                                 a.stitch_plans =
                                     cache.plan_stitches(&pools, a.job.cache_namespace, &a.job.toks, matched_at).into();
@@ -3048,17 +3358,6 @@ fn scheduler(
                 if !can_try {
                     continue;
                 }
-                let other_active = (0..num_lanes).any(|j| {
-                    j != i
-                        && (planner.state(j) == crate::scheduler::LaneState::Restoring
-                            || cache.has_pending_ikv_stage(j)
-                            || lanes[j].job.as_ref().is_some_and(|aj| {
-                                planner.state(j) == crate::scheduler::LaneState::Ready
-                                    && !aj.job.out.cancelled()
-                                    && !aj.job.out.backpressured()
-                                    && !pool_deferred[j]
-                            }))
-                });
                 while let Some(plan) = lanes[i].job.as_ref().and_then(|a| a.stitch_plans.front().copied()) {
                     let cur_past = lanes[i].job.as_ref().unwrap().n_past;
                     if plan.stitch_start < cur_past {
@@ -3099,17 +3398,13 @@ fn scheduler(
                             lanes[i].job.as_mut().unwrap().stitch_plans.pop_front();
                             stitched_any = true;
                         }
+                        // The pool cannot hold this stitch now: give it up, and the lane prefills the span. The
+                        // lane is not pool-deferred for it. A stitch needs all its blocks at once and may not
+                        // evict its donor, while `refresh_pool_deferred` wakes a lane as soon as its next
+                        // ordinary span fits, so a deferred lane was woken into the same refusal on every step
+                        // while another lane ran, and never prefilled.
                         block_cache::StitchStartOutcome::PoolBusy => {
-                            if other_active {
-                                cache.record_step_deferred_pool_pressure();
-                                let s = cache.stats().step_deferred_pool_pressure;
-                                live.step_pool_deferrals.store(s, Ordering::Relaxed);
-                                metrics.lock().unwrap_or_else(|e| e.into_inner()).step_deferrals = s;
-                                pool_deferred[i] = true;
-                                break;
-                            } else {
-                                lanes[i].job.as_mut().unwrap().stitch_plans.pop_front();
-                            }
+                            lanes[i].job.as_mut().unwrap().stitch_plans.pop_front();
                         }
                     }
                 }
@@ -3137,6 +3432,17 @@ fn scheduler(
         };
         let runnable = |i: usize, a: &Active, p: &crate::scheduler::ServeStepPlanner, c: &ServeBlockCache| {
             lane_gate(i, a, p, c).is_none()
+        };
+        // A lane that waits only for its client is not stuck on the pool, so the pool livelock escape waits
+        // for it: a cancelled request is released at the top of the next pass, and a backpressured one steps
+        // (or is cancelled) once its client reads, which the client write timeout bounds.
+        let client_gated = |i: usize, l: &LaneS, p: &crate::scheduler::ServeStepPlanner| {
+            l.job.as_ref().is_some_and(|a| {
+                a.job.out.cancelled()
+                    || (p.state(i) == crate::scheduler::LaneState::Ready
+                        && a.job.out.backpressured()
+                        && !pool_deferred[i])
+            })
         };
         let prefill_cands: Vec<InflightPrefillLane<'_>> = lanes
             .iter()
@@ -3200,6 +3506,7 @@ fn scheduler(
                 health.begin_step(Instant::now());
                 let mut live_sp: Vec<(usize, usize, usize)> = Vec::with_capacity(sp_list.len());
                 let mut exhausted: Vec<(usize, String)> = Vec::new();
+                let mut exhausted_spans: Vec<(usize, usize, usize)> = Vec::new();
                 let mut impossible: Vec<(usize, String)> = Vec::new();
                 {
                     let mut pools = eng.block_pool().borrow_mut();
@@ -3212,6 +3519,7 @@ fn scheduler(
                                     impossible.push((i, err.to_string()));
                                 } else {
                                     exhausted.push((i, err.to_string()));
+                                    exhausted_spans.push((i, p0, t));
                                 }
                             }
                         }
@@ -3223,19 +3531,48 @@ fn scheduler(
                 }
                 if !exhausted.is_empty() {
                     let other_progressing_exists = lanes.iter().enumerate().any(|(j, l)| {
-                        !sp_list.iter().any(|&(k, _, _)| k == j)
-                            && (planner.state(j) == crate::scheduler::LaneState::Restoring
-                                || cache.has_pending_ikv_stage(j)
-                                || l.job
-                                    .as_ref()
-                                    .is_some_and(|a| runnable(j, a, &planner, &cache) && !deferred_by_singleflight[j]))
+                        client_gated(j, l, &planner)
+                            || (!sp_list.iter().any(|&(k, _, _)| k == j)
+                                && (planner.state(j) == crate::scheduler::LaneState::Restoring
+                                    || cache.has_pending_ikv_stage(j)
+                                    || l.job.as_ref().is_some_and(|a| {
+                                        runnable(j, a, &planner, &cache) && !deferred_by_singleflight[j]
+                                    })))
                     });
                     // Blocks a spill write holds come back when it lands: a lane short of them waits, never fails.
-                    let (to_defer, to_fail) = partition_pool_exhausted(
+                    let (mut to_defer, to_fail) = partition_pool_exhausted(
                         exhausted,
                         !live_sp.is_empty(),
                         other_progressing_exists || cache.spill_writes_hold_blocks(),
                     );
+                    // No lane can step and none can free a block: one gives way. Preempt, do not fail.
+                    for (i, msg) in to_fail {
+                        match preempt_for_pool(
+                            eng,
+                            &mut cache,
+                            &mut lanes,
+                            &mut planner,
+                            &mut queue,
+                            &mut pool_deferred,
+                            metrics,
+                            &mut tick_seq,
+                            &exhausted_spans,
+                        ) {
+                            Some(victim) => {
+                                live.pool_preemptions.fetch_add(1, Ordering::Relaxed);
+                                to_defer.retain(|&d| d != victim);
+                                if victim != i {
+                                    to_defer.push(i);
+                                }
+                            }
+                            None => {
+                                live.pool_victims_failed.fetch_add(1, Ordering::Relaxed);
+                                eprintln!("[serve] lane {i}: {msg} and no lane could be preempted; request failed");
+                                lanes[i].fail(eng, &mut cache, msg, metrics, &mut tick_seq);
+                                planner.on_finish(i);
+                            }
+                        }
+                    }
                     for i in to_defer {
                         cache.record_step_deferred_pool_pressure();
                         let s = cache.stats().step_deferred_pool_pressure;
@@ -3245,10 +3582,6 @@ fn scheduler(
                         planner.unserve(i);
                     }
                     health.record_defers(&planner);
-                    for (i, msg) in to_fail {
-                        lanes[i].fail(eng, &mut cache, msg, metrics, &mut tick_seq);
-                        planner.on_finish(i);
-                    }
                 }
                 note_fairness(|i| lanes.get(i).and_then(|l| l.job.as_ref()), &step_inputs, &live_sp, &[], &StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: false, begin: planned_at, live: &live });
                 if live_sp.is_empty() {
@@ -3407,7 +3740,8 @@ fn scheduler(
                 for (k, &(i, p0, t)) in live_sp.iter().enumerate() {
                     let l = &mut lanes[i];
                     let Some(a) = l.job.as_mut() else { continue };
-                    a.timing.prefill.add(t, elapsed);
+                    let prompt_len = a.prompt_tokens();
+                    a.timing.prefill.add_span(p0, t, prompt_len, elapsed);
                     a.n_past = p0 + t;
                     a.sync_live_progress();
                     let (pos, rows) = (a.n_past, t);
@@ -3977,6 +4311,7 @@ fn scheduler(
                     let p_pre = prof.now();
                     let mut live_dec: Vec<usize> = Vec::with_capacity(need_dec.len());
                     let mut exhausted: Vec<(usize, String)> = Vec::new();
+                    let mut exhausted_spans: Vec<(usize, usize, usize)> = Vec::new();
                     let mut impossible: Vec<(usize, String)> = Vec::new();
                     {
                         let mut pools = eng.block_pool().borrow_mut();
@@ -4004,6 +4339,7 @@ fn scheduler(
                                         impossible.push((i, err.to_string()));
                                     } else {
                                         exhausted.push((i, err.to_string()));
+                                        exhausted_spans.push((i, pos, 1));
                                     }
                                 }
                             }
@@ -4015,19 +4351,48 @@ fn scheduler(
                     }
                     if !exhausted.is_empty() {
                         let other_progressing_exists = lanes.iter().enumerate().any(|(j, l)| {
-                            !need_dec.contains(&j)
-                                && (planner.state(j) == crate::scheduler::LaneState::Restoring
-                                    || cache.has_pending_ikv_stage(j)
-                                    || l.job
-                                        .as_ref()
-                                        .is_some_and(|a| runnable(j, a, &planner, &cache) && !deferred_by_singleflight[j]))
+                            client_gated(j, l, &planner)
+                                || (!need_dec.contains(&j)
+                                    && (planner.state(j) == crate::scheduler::LaneState::Restoring
+                                        || cache.has_pending_ikv_stage(j)
+                                        || l.job.as_ref().is_some_and(|a| {
+                                            runnable(j, a, &planner, &cache) && !deferred_by_singleflight[j]
+                                        })))
                         });
                         // Blocks a spill write holds come back when it lands: a lane short of them waits, never fails.
-                        let (to_defer, to_fail) = partition_pool_exhausted(
+                        let (mut to_defer, to_fail) = partition_pool_exhausted(
                             exhausted,
                             !live_dec.is_empty(),
                             other_progressing_exists || cache.spill_writes_hold_blocks(),
                         );
+                        // No lane can step and none can free a block: one gives way. Preempt, do not fail.
+                        for (i, msg) in to_fail {
+                            match preempt_for_pool(
+                                eng,
+                                &mut cache,
+                                &mut lanes,
+                                &mut planner,
+                                &mut queue,
+                                &mut pool_deferred,
+                                metrics,
+                                &mut tick_seq,
+                                &exhausted_spans,
+                            ) {
+                                Some(victim) => {
+                                    live.pool_preemptions.fetch_add(1, Ordering::Relaxed);
+                                    to_defer.retain(|&d| d != victim);
+                                    if victim != i {
+                                        to_defer.push(i);
+                                    }
+                                }
+                                None => {
+                                    live.pool_victims_failed.fetch_add(1, Ordering::Relaxed);
+                                    eprintln!("[serve] lane {i}: {msg} and no lane could be preempted; request failed");
+                                    lanes[i].fail(eng, &mut cache, msg, metrics, &mut tick_seq);
+                                    planner.on_finish(i);
+                                }
+                            }
+                        }
                         for i in to_defer {
                             cache.record_step_deferred_pool_pressure();
                             let s = cache.stats().step_deferred_pool_pressure;
@@ -4037,10 +4402,6 @@ fn scheduler(
                             planner.unserve(i);
                         }
                         health.record_defers(&planner);
-                        for (i, msg) in to_fail {
-                            lanes[i].fail(eng, &mut cache, msg, metrics, &mut tick_seq);
-                            planner.on_finish(i);
-                        }
                     }
                     note_fairness(|i| lanes.get(i).and_then(|l| l.job.as_ref()), &step_inputs, &[], &live_dec, &StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: false, begin: planned_at, live: &live });
                     if live_dec.is_empty() {
@@ -4175,7 +4536,8 @@ fn scheduler(
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_mut() else { continue };
                         if a.n_past < a.pf_end {
-                            a.timing.prefill.add(1, elapsed);
+                            let (p0, prompt_len) = (a.n_past, a.prompt_tokens());
+                            a.timing.prefill.add_span(p0, 1, prompt_len, elapsed);
                             metrics.lock().unwrap_or_else(|e| e.into_inner()).add_input(1, RowPhase::DecodeStep);
                         } else {
                             a.timing.generation.add(1, elapsed);
@@ -4317,10 +4679,12 @@ fn scheduler(
                         a.job.out.fair("finish", |sched, now| sched.finish(now));
                         let mut timing = a.timing.snapshot();
                         timing.sched = a.job.out.fair_snapshot();
+                        // A request the scheduler preempted in its reply reports its own prompt, the reuse that
+                        // prompt was served with, and its whole reply: the continuation is not the client's.
                         let _ = a.job.out.send(Ev::Done {
-                            prompt: a.pf_end,
-                            cached: a.cached,
-                            gen: a.gen,
+                            prompt: a.prompt_tokens(),
+                            cached: a.job.resumed.cached.unwrap_or(a.cached),
+                            gen: a.reply_tokens(),
                             reason: r,
                             timing,
                         });
@@ -6084,6 +6448,11 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
             json!({ "prefill": d.unserved_prefill, "decode": d.unserved_decode, "owed_first_plans": d.owed_first_plans }),
         );
     }
+    // The pool livelock escape, always present so a zero is a measured zero: requests preempted and queued to
+    // resume, preempted requests admitted again, and requests failed because no lane could be preempted.
+    obj.insert("pool_preemptions".into(), json!(cx.live.pool_preemptions.load(Ordering::Relaxed)));
+    obj.insert("pool_resumes".into(), json!(cx.live.pool_resumes.load(Ordering::Relaxed)));
+    obj.insert("pool_victims_failed".into(), json!(cx.live.pool_victims_failed.load(Ordering::Relaxed)));
     obj.insert("thinking_cap_hits".into(), json!(cx.live.think_budget_hits.load(Ordering::Relaxed)));
     obj.insert("thinking_cap_answer_tokens".into(), json!(cx.live.think_cap_answer_tokens.load(Ordering::Relaxed)));
     obj.insert("thinking_cap_tool_calls".into(), json!(cx.live.think_cap_tool_calls.load(Ordering::Relaxed)));
@@ -7115,7 +7484,8 @@ fn finalize_turn_record(
             } else {
                 cancel_phase = Some(prog.phase.to_string());
                 if prog.scheduler_touched {
-                    queue_ms = prog.queue_ms;
+                    let extra_queue_ms = prog.requeued_at.map_or(0, |rq| rq.elapsed().as_millis() as u64);
+                    queue_ms = prog.queue_ms.saturating_add(extra_queue_ms);
                     prefill_ms = prog.prefill_ms;
                     decode_ms = prog.decode_ms;
                     completion_tokens = completion_tokens.max(prog.completion_tokens);
@@ -13329,6 +13699,9 @@ mod tests {
                 "per_lane_worst_case_bytes": b.per_lane_worst_case_bytes,
                 "max_admitted_lanes": b.max_admitted_lanes,
                 "queued_requests": 0,
+                "pool_preemptions": 0,
+                "pool_resumes": 0,
+                "pool_victims_failed": 0,
                 "thinking_cap_hits": 0,
                 "thinking_cap_answer_tokens": 0,
                 "thinking_cap_tool_calls": 0,
@@ -15974,6 +16347,92 @@ mod tests {
         assert!(defer.is_empty());
         assert_eq!(fail.len(), 1);
         assert_eq!(fail[0].0, 0);
+    }
+
+    /// `choose_preempt_victim`: plan order does not pick the lane that gives way.
+    #[test]
+    fn preempt_victim_loses_the_least_work_and_is_not_picked_by_plan_order() {
+        let c = |lane: usize, seq: u64, preemptions: u32, window: usize, full: usize| PreemptCandidate {
+            lane,
+            seq,
+            preemptions,
+            frees: [window, full],
+        };
+        // Three decoders each lack one Full block. Lane 2 is last in plan order (the lane that used to fail)
+        // and 900 blocks into its card; lane 0 holds 3 blocks of its own and gives way.
+        let one_full = |lane: usize| (lane, [0usize, 1usize]);
+        let lacks = [one_full(0), one_full(1), one_full(2)];
+        let cands = [c(0, 7, 0, 2, 3), c(1, 5, 0, 17, 400), c(2, 6, 0, 17, 900)];
+        assert_eq!(choose_preempt_victim(&cands, &lacks, 3), Some(0));
+        // A request preempted before gives way after one that never was, whatever it holds.
+        let cands = [c(0, 7, 1, 2, 3), c(1, 5, 0, 17, 400), c(2, 6, 0, 17, 900)];
+        assert_eq!(choose_preempt_victim(&cands, &lacks, 3), Some(1));
+        // Equal on both counts: the youngest request (highest ordinal) gives way.
+        let cands = [c(0, 9, 0, 2, 65), c(1, 8, 0, 2, 65)];
+        assert_eq!(choose_preempt_victim(&cands, &[one_full(0), one_full(1)], 2), Some(0));
+        // The victim must free what another exhausted lane lacks: lane 0's one block unblocks neither prefill
+        // span (4 blocks each), so the cheaper of the two lanes that do goes.
+        let cands = [c(0, 1, 0, 1, 1), c(1, 2, 0, 17, 300), c(2, 3, 0, 17, 500)];
+        assert_eq!(choose_preempt_victim(&cands, &[(1, [0, 4]), (2, [0, 4])], 3), Some(1));
+        // Both kinds count: a lane short of a Window block is not helped by Full blocks alone.
+        let cands = [c(0, 1, 0, 0, 5), c(1, 2, 0, 0, 0), c(2, 3, 0, 2, 9)];
+        assert_eq!(choose_preempt_victim(&cands, &[(1, [1, 0])], 3), Some(2));
+        // No single lane frees enough for another: the lane that frees the most goes, and the next step asks again.
+        let cands = [c(0, 1, 0, 1, 2), c(1, 2, 0, 2, 3)];
+        assert_eq!(choose_preempt_victim(&cands, &[(0, [0, 8]), (1, [0, 8])], 2), Some(1));
+        // Preemption cannot help: a lane alone, a request at the cap, a lane with no slot of its own.
+        let lone = [c(0, 1, 0, 17, 300)];
+        assert_eq!(choose_preempt_victim(&lone, &[one_full(0)], 1), None);
+        let capped = [c(0, 1, POOL_PREEMPT_MAX, 17, 300), c(1, 2, POOL_PREEMPT_MAX, 17, 300)];
+        assert_eq!(choose_preempt_victim(&capped, &[one_full(0), one_full(1)], 2), None);
+        let one_capped = [c(0, 1, POOL_PREEMPT_MAX, 2, 3), c(1, 2, 0, 17, 300)];
+        assert_eq!(choose_preempt_victim(&one_capped, &[one_full(0), one_full(1)], 2), Some(1));
+        let shares_everything = [c(0, 1, 0, 0, 0), c(1, 2, 0, 0, 0)];
+        assert_eq!(choose_preempt_victim(&shares_everything, &[one_full(0), one_full(1)], 2), None);
+        assert_eq!(choose_preempt_victim(&[], &[one_full(0)], 2), None);
+    }
+
+    /// `requeue_preempted`: a preempted request waits ahead of every request that has not run, behind
+    /// preempted requests that arrived before it.
+    #[test]
+    fn preempted_requests_wait_ahead_of_new_ones_oldest_first() {
+        let admission = AdmissionGate::new(8, 8, Duration::from_secs(5));
+        let job = |seq: u64| {
+            let (out, _events) = job_events();
+            // The reader is gone at once; `requeue_preempted` orders by `seq` and `resume` alone.
+            Job::new(seq, Instant::now(), vec![30, 31, 32], 8, 0.0, 0, 1.0, seq, 0, 0.0, 0, out, admission.try_acquire().unwrap())
+        };
+        let preempted = |seq: u64| {
+            let mut counters = Counters::new(Instant::now());
+            QueuedJob {
+                job: job(seq),
+                state: crate::scheduler::LaneState::Queued,
+                resume: Some(Box::new(ResumeState {
+                    sampler: Sampler::new(0.0, 0, 1.0, 30.0, seq),
+                    draft_sampler: Sampler::draft(0.0, 0, 1.0, 30.0, seq),
+                    think: ThinkBudget::default(),
+                    tool_grammar: None,
+                    timing: counters.admit(Instant::now(), Instant::now()),
+                    requeued_at: Instant::now(),
+                })),
+            }
+        };
+        let order = |q: &VecDeque<QueuedJob>| q.iter().map(|j| (j.job.seq, j.resume.is_some())).collect::<Vec<_>>();
+        let mut queue: VecDeque<QueuedJob> = VecDeque::new();
+        queue.push_back(QueuedJob::new(job(10)));
+        queue.push_back(QueuedJob::new(job(11)));
+        requeue_preempted(&mut queue, preempted(7));
+        assert_eq!(order(&queue), [(7, true), (10, false), (11, false)]);
+        requeue_preempted(&mut queue, preempted(4));
+        requeue_preempted(&mut queue, preempted(9));
+        assert_eq!(order(&queue), [(4, true), (7, true), (9, true), (10, false), (11, false)]);
+        // A request that arrived after one still waiting, and was admitted and preempted first, still goes ahead.
+        requeue_preempted(&mut queue, preempted(12));
+        queue.push_back(QueuedJob::new(job(13)));
+        assert_eq!(order(&queue), [(4, true), (7, true), (9, true), (12, true), (10, false), (11, false), (13, false)]);
+        let mut empty: VecDeque<QueuedJob> = VecDeque::new();
+        requeue_preempted(&mut empty, preempted(3));
+        assert_eq!(order(&empty), [(3, true)]);
     }
 
     #[test]
@@ -20091,6 +20550,1033 @@ mod tests {
         assert_eq!(v["step_deferrals"], 1, "{v}");
         assert_eq!(v["step_unserved"]["decode"], 1, "the decode arm must call ServeStepPlanner::unserve: {v}");
         assert_eq!(v["step_unserved"]["prefill"], 0, "{v}");
+    }
+
+    /// Serve loop over the stub engine: two replies each outgrow the `reserve` decode tokens admission reserved for
+    /// them until neither lane can take its next `Full` block and no other lane can free one. Neither request
+    /// may fail: each client must receive its whole reply once, in order, as one stream, with the usage of the
+    /// request it sent. The stub's token at a position is a function of the position alone, so a repeated,
+    /// skipped or restarted token shows. Returns the scheduler's counters.
+    fn two_replies_outgrow_their_admission_reserve(reserve: usize) -> Arc<LiveCounters> {
+        use crate::blocks::BLOCK;
+        const PROMPT: usize = 3;
+        fn reply_at(pos: usize) -> u32 {
+            20 + (pos % 50) as u32
+        }
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        // Admission reserves PROMPT + reserve tokens a lane; each reply writes PROMPT + max_gen - 1 rows, two
+        // blocks more. A pool of exactly the two reservations admits both, and both then need one more block.
+        let max_gen = reserve + 2 * BLOCK;
+        let reserved_blocks = (PROMPT + reserve).div_ceil(BLOCK);
+        assert_eq!((PROMPT + max_gen - 1).div_ceil(BLOCK), reserved_blocks + 2);
+        let full_slots = 2 * reserved_blocks;
+        // Past the sliding window each lane keeps 17 window blocks; a short reply needs only its own blocks.
+        let window_slots = if PROMPT + max_gen > crate::blocks::WINDOW { 48 } else { 16 };
+        let eng =
+            Engine::stub_for_scheduler_verify_test(PROMPT + max_gen + 2, n_vocab, full_slots, window_slots, reply_at);
+        let (jtx, jrx) = channel::<Job>();
+        let admission = AdmissionGate::new(2, 2, Duration::from_secs(5));
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        let mut clients = Vec::new();
+        for (seq, first) in [(1u64, 30u32), (2, 60)] {
+            let (out, events) = job_events();
+            metrics.lock().unwrap().queued += 1;
+            // Distinct prompts: the two lanes share no block.
+            let prompt: Vec<u32> = (0..PROMPT as u32).map(|i| first + i).collect();
+            jtx.send(Job::new(seq, Instant::now(), prompt, max_gen, 1e-3, 65, 1.0, seq, 0, 0.0, 0, out, admission.try_acquire().unwrap()))
+                .unwrap();
+            // One reader per request, so neither lane waits on the other's client.
+            clients.push(std::thread::spawn(move || {
+                let mut toks = Vec::new();
+                loop {
+                    match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+                        Ev::Tok(t) => toks.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { prompt, cached, gen, reason, .. } => return Ok((toks, prompt, cached, gen, reason)),
+                        Ev::Err(e) | Ev::Failed(e) => return Err((toks.len(), e)),
+                    }
+                }
+            }));
+        }
+        let closer = std::thread::spawn(move || {
+            let results: Vec<_> = clients.into_iter().map(|c| c.join().unwrap()).collect();
+            drop(jtx);
+            results
+        });
+        let live = Arc::new(LiveCounters::default());
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            2,
+            jrx,
+            Arc::new(AtomicUsize::new(0)),
+            &metrics,
+            ServeBlockCache::new(),
+            None,
+            None,
+            Arc::new(SchedulerHealth::new(Instant::now())),
+            live.clone(),
+            None,
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        let want: Vec<u32> = (0..max_gen).map(|i| reply_at(PROMPT - 1 + i)).collect();
+        for (i, result) in closer.join().unwrap().into_iter().enumerate() {
+            let (toks, prompt, cached, gen, reason) = match result {
+                Ok(done) => done,
+                Err((sent, e)) => panic!("request {} failed after {sent} reply tokens: {e}", i + 1),
+            };
+            assert_eq!(toks.len(), max_gen, "request {}: every reply token exactly once", i + 1);
+            if let Some(at) = toks.iter().zip(&want).position(|(got, want)| got != want) {
+                panic!("request {}: reply token {at} is {}, want {} (a repeated, skipped or restarted token)", i + 1, toks[at], want[at]);
+            }
+            assert_eq!((prompt, cached, gen, reason), (PROMPT, 0, max_gen, "length"), "request {}: usage is the request's own", i + 1);
+        }
+        assert_eq!(metrics.lock().unwrap().queued, 0);
+        let pools = eng.block_pool().borrow();
+        for s in 1..=full_slots as u32 {
+            assert_eq!(pools.full.record(crate::blocks::Slot::new(s).unwrap()).unwrap().refs(), 0, "full slot {s} leaked");
+        }
+        live
+    }
+
+    /// The pool livelock escape preempts and resumes; it does not fail a request. Run with the admission
+    /// reserve lowered to one block (`TEST_ADMIT_DECODE_RESERVE`), so both replies outgrow it after 126 tokens.
+    #[test]
+    fn pool_exhausted_replies_resume_as_one_stream_and_neither_fails() {
+        block_cache::TEST_ADMIT_DECODE_RESERVE.with(|r| r.set(Some(crate::blocks::BLOCK)));
+        let live = two_replies_outgrow_their_admission_reserve(crate::blocks::BLOCK);
+        block_cache::TEST_ADMIT_DECODE_RESERVE.with(|r| r.set(None));
+        assert_eq!(live.pool_preemptions.load(Ordering::Relaxed), 1, "one lane gave way, once");
+        assert_eq!(live.pool_resumes.load(Ordering::Relaxed), 1);
+        assert_eq!(live.pool_victims_failed.load(Ordering::Relaxed), 0);
+    }
+
+    /// Serve loop over the stub engine with `--kv-stitch` on: a lane reaches a stitch the pool cannot hold (ten
+    /// `Full` blocks at once, beside its donor, with eight or fewer free) while another lane decodes. The stitch
+    /// is an optimisation: the lane must prefill the span instead and go on at once. It must not be held back
+    /// until the decoder ends, deferred again on every step (Emma's review, 2026-12-02).
+    #[test]
+    fn stitch_the_pool_cannot_hold_gives_way_to_prefill_at_once() {
+        fn reply_at(pos: usize) -> u32 {
+            20 + (pos % 50) as u32
+        }
+        // Distinct plain tokens (11..=105), so the only long match between prompts is the planted one.
+        fn stream(seed: u64, n: usize) -> Vec<u32> {
+            let mut x = seed;
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    11 + ((x >> 33) % 95) as u32
+                })
+                .collect()
+        }
+        const DECODER_REPLY: usize = 200;
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        // The donor's prompt seals 51 blocks (3,264 tokens) under its PROMPT start. The stitched request holds
+        // those tokens 19 positions later: one match of 3,264 tokens, stitched over [1088, 1728), ten blocks,
+        // copied (the shift is not block-aligned), so it needs ten `Full` blocks of its own.
+        let donor = stream(1, 3300);
+        let mut stitched = stream(2, 19);
+        stitched.extend_from_slice(&donor[..3264]);
+        stitched.extend(stream(3, 5));
+        // 77 `Full` slots: the donor's 51, the 17 the stitched lane holds at the stitch, and the decoder's 1 to
+        // 4 leave 8 down to 5 free. Never 10, always enough for an ordinary span (the donor's start is evictable
+        // for a span, not for a stitch from it).
+        let eng = Engine::stub_for_scheduler_verify_test(3400, n_vocab, 77, 48, reply_at);
+        let mut cache = ServeBlockCache::new();
+        cache.set_kv_stitch(true);
+        let (jtx, jrx) = channel::<Job>();
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        let decoder_done = Arc::new(AtomicBool::new(false));
+        let client = {
+            let decoder_done = decoder_done.clone();
+            std::thread::spawn(move || {
+                let admission = AdmissionGate::new(2, 2, Duration::from_secs(5));
+                let send = |seq: u64, prompt: Vec<u32>, max_gen: usize| {
+                    let (out, events) = job_events();
+                    jtx.send(Job::new(seq, Instant::now(), prompt, max_gen, 1e-3, 65, 1.0, seq, 0, 0.0, 0, out, admission.try_acquire().unwrap()))
+                        .unwrap();
+                    events
+                };
+                // What the decoder had done when this request's first reply token arrived, then its token count.
+                let read = |events: JobEvents, done: Option<Arc<AtomicBool>>, watch: Arc<AtomicBool>| {
+                    let (mut n, mut decoder_done_at_first) = (0usize, None);
+                    loop {
+                        match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+                            Ev::Tok(_) => {
+                                decoder_done_at_first.get_or_insert(watch.load(Ordering::SeqCst));
+                                n += 1;
+                            }
+                            Ev::Alive => {}
+                            Ev::Done { .. } => break,
+                            Ev::Err(e) | Ev::Failed(e) => panic!("request failed: {e}"),
+                        }
+                    }
+                    if let Some(done) = done {
+                        done.store(true, Ordering::SeqCst);
+                    }
+                    (n, decoder_done_at_first)
+                };
+                // The donor runs alone and leaves its start points behind.
+                read(send(1, donor, 2), None, decoder_done.clone());
+                let decoder = send(2, vec![30, 31, 32], DECODER_REPLY);
+                let stitched = send(3, stitched, 2);
+                let d = {
+                    let (done, watch) = (decoder_done.clone(), decoder_done.clone());
+                    std::thread::spawn(move || read(decoder, Some(done), watch))
+                };
+                let s = read(stitched, None, decoder_done.clone());
+                let d = d.join().unwrap();
+                drop(jtx);
+                (d, s)
+            })
+        };
+        let live = Arc::new(LiveCounters::default());
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            2,
+            jrx,
+            Arc::new(AtomicUsize::new(0)),
+            &metrics,
+            cache,
+            None,
+            None,
+            Arc::new(SchedulerHealth::new(Instant::now())),
+            live.clone(),
+            None,
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        let ((decoder_toks, _), (stitched_toks, decoder_done_at_first)) = client.join().unwrap();
+        assert_eq!((decoder_toks, stitched_toks), (DECODER_REPLY, 2));
+        assert_eq!(
+            live.step_pool_deferrals.load(Ordering::Relaxed),
+            0,
+            "a stitch that does not fit is given up; it must not defer its lane on every step"
+        );
+        assert_eq!(
+            decoder_done_at_first,
+            Some(false),
+            "the stitched request must reach its reply while the other lane still decodes, not after it"
+        );
+    }
+
+    /// The same at the production reserve, with no test seam: both replies run 4,158 tokens (finding 2 of the
+    /// 2026-12-02 review, where one of them then failed with "KV block pool exhausted (Full)").
+    #[test]
+    #[ignore = "slow: runs in nightly unit-extras"]
+    fn pool_exhausted_replies_resume_as_one_stream_at_the_production_reserve() {
+        let live = two_replies_outgrow_their_admission_reserve(block_cache::MAX_ADMIT_DECODE_RESERVE);
+        assert_eq!(live.pool_preemptions.load(Ordering::Relaxed), 1, "one lane gave way, once");
+        assert_eq!(live.pool_resumes.load(Ordering::Relaxed), 1);
+        assert_eq!(live.pool_victims_failed.load(Ordering::Relaxed), 0);
+    }
+
+    /// Live HTTP SSE streaming (`/v1/chat/completions` and `/v1/messages`) and `INK_DISPATCH_TRACE` wait
+    /// accounting across mid-reply KV pool preemption and continuation resume: once `200 OK` headers and
+    /// partial thinking/text deltas are already on the wire, preempting and resuming a lane must never
+    /// duplicate `pending` text, restart the reply, corrupt SSE/Messages block framing, or leave unbalanced
+    /// `wait` intervals or `dispatch_waits` counts.
+    #[test]
+    fn streaming_sse_and_dispatch_trace_stay_intact_across_pool_preemption() {
+        use crate::blocks::BLOCK;
+        const PROMPT: usize = 60;
+        fn reply_at(pos: usize) -> u32 {
+            match pos {
+                59 => 5, // <|content_thinking|>
+                60..=69 => 44 + (pos - 60) as u32, // "ABCDEFGHIJ"
+                70 => 8, // <|end_message|>
+                71 => 1, // <|message_model|>
+                72 => 4, // <|content_text|>
+                _ => 76 + ((pos - 73) % 26) as u32, // 'a'..'z'
+            }
+        }
+        let reserve = BLOCK;
+        let max_gen = reserve + 2 * BLOCK;
+        let want_thinking = "ABCDEFGHIJ";
+        let want_text: String = (0..(max_gen - 14)).map(|k| (b'a' + (k % 26) as u8) as char).collect();
+        let reserved_blocks = (PROMPT + reserve).div_ceil(BLOCK);
+        let full_slots = 2 * reserved_blocks;
+
+        for is_messages in [false, true] {
+            block_cache::TEST_ADMIT_DECODE_RESERVE.with(|r| r.set(Some(reserve)));
+            let (mut cx, jrx) =
+                admission_test_ctx_with_clock(2, 2, Duration::from_secs(10), 2, Arc::new(SystemServeClock));
+            cx.ctx = PROMPT + max_gen + 16;
+            cx.max_tokens = max_gen;
+            cx.request_fairness = true;
+            let got_trace = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let sink = got_trace.clone();
+            let trace = Arc::new(dispatch_trace::DispatchTrace::new(
+                cx.health.origin,
+                Box::new(move |_, bytes| {
+                    sink.lock().unwrap().extend_from_slice(&bytes);
+                    true
+                }),
+            ));
+            trace.start(2, SERVE_STEP_MAX_BYPASS, step::SERVE_PREFILL_SHARE);
+            let _ = cx.live.dispatch_trace.set(trace.clone());
+
+            let base_len = render_limited(
+                &cx.tk,
+                &cx.sp,
+                &json!({"messages": [{"role": "user", "content": "A"}]}),
+                &cx.effort,
+                cx.ctx,
+                &[],
+            )
+            .unwrap()
+            .len();
+            assert!(base_len < PROMPT);
+            let pad = PROMPT - base_len;
+            let user_a = format!("A{}", "x".repeat(pad));
+            let user_b = format!("B{}", "y".repeat(pad));
+            for u in [&user_a, &user_b] {
+                let len = render_limited(
+                    &cx.tk,
+                    &cx.sp,
+                    &json!({"messages": [{"role": "user", "content": u}]}),
+                    &cx.effort,
+                    cx.ctx,
+                    &[],
+                )
+                .unwrap()
+                .len();
+                assert_eq!(len, PROMPT);
+            }
+
+            let tk = cx.tk.clone();
+            let sp = cx.sp;
+            let active_lanes = cx.active_lanes.clone();
+            let metrics = cx.metrics.clone();
+            let health = cx.health.clone();
+            let live = cx.live.clone();
+            let eng =
+                Engine::stub_for_scheduler_verify_test(PROMPT + max_gen + 2, tk.vocab_len(), full_slots, 16, reply_at);
+
+            let cx = Arc::new(cx);
+            let mut clients = Vec::new();
+            for user in [user_a, user_b] {
+                let cx_c = cx.clone();
+                clients.push(std::thread::spawn(move || {
+                    let mut raw = Vec::new();
+                    if is_messages {
+                        let req = json!({
+                            "model": "inkling",
+                            "stream": true,
+                            "max_tokens": max_gen,
+                            "temperature": 0.001,
+                            "top_k": 65,
+                            "top_p": 1.0,
+                            "messages": [{"role": "user", "content": user}],
+                        });
+                        messages(&cx_c, &req, &mut raw).unwrap();
+                    } else {
+                        let req = json!({
+                            "stream": true,
+                            "max_tokens": max_gen,
+                            "temperature": 0.001,
+                            "top_k": 65,
+                            "top_p": 1.0,
+                            "stream_options": {"include_usage": true},
+                            "messages": [{"role": "user", "content": user}],
+                        });
+                        chat(&cx_c, &req, &mut raw).unwrap();
+                    }
+                    String::from_utf8(raw).unwrap()
+                }));
+            }
+            let closer = std::thread::spawn(move || {
+                let outs: Vec<String> = clients.into_iter().map(|h| h.join().unwrap()).collect();
+                drop(cx);
+                outs
+            });
+            scheduler(
+                &eng,
+                &tk,
+                sp,
+                2,
+                jrx,
+                active_lanes,
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                health,
+                live.clone(),
+                None,
+                step::SERVE_PREFILL_SHARE,
+                None,
+                None,
+            );
+            block_cache::TEST_ADMIT_DECODE_RESERVE.with(|r| r.set(None));
+            let outputs = closer.join().unwrap();
+
+            assert_eq!(live.pool_preemptions.load(Ordering::Relaxed), 1);
+            assert_eq!(live.pool_resumes.load(Ordering::Relaxed), 1);
+            assert_eq!(live.pool_victims_failed.load(Ordering::Relaxed), 0);
+
+            for http_out in &outputs {
+                let (head, body) = http_out.split_once("\r\n\r\n").unwrap();
+                assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "expected 200 OK: {head}");
+                let mut got_thinking = String::new();
+                let mut got_text = String::new();
+                if is_messages {
+                    let mut open_block: Option<(u64, String)> = None;
+                    let mut saw_stop = false;
+                    let mut out_toks = None;
+                    for raw in body.split("\n\n").filter(|b| !b.is_empty()) {
+                        let (ev_line, data_line) = raw.split_once('\n').unwrap();
+                        let ev_name = ev_line.strip_prefix("event: ").unwrap();
+                        let v: Value = serde_json::from_str(data_line.strip_prefix("data: ").unwrap()).unwrap();
+                        match ev_name {
+                            "ping" | "message_start" => {}
+                            "content_block_start" => {
+                                assert!(open_block.is_none());
+                                open_block = Some((
+                                    v["index"].as_u64().unwrap(),
+                                    v["content_block"]["type"].as_str().unwrap().to_string(),
+                                ));
+                            }
+                            "content_block_delta" => {
+                                let (idx, kind) = open_block.as_ref().unwrap();
+                                assert_eq!(v["index"].as_u64().unwrap(), *idx);
+                                match (kind.as_str(), v["delta"]["type"].as_str().unwrap()) {
+                                    ("thinking", "thinking_delta") => {
+                                        got_thinking.push_str(v["delta"]["thinking"].as_str().unwrap());
+                                    }
+                                    ("thinking", "signature_delta") => {}
+                                    ("text", "text_delta") => {
+                                        got_text.push_str(v["delta"]["text"].as_str().unwrap());
+                                    }
+                                    other => panic!("unexpected messages delta {other:?}"),
+                                }
+                            }
+                            "content_block_stop" => {
+                                let (idx, _) = open_block.take().unwrap();
+                                assert_eq!(v["index"].as_u64().unwrap(), idx);
+                            }
+                            "message_delta" => {
+                                assert_eq!(v["delta"]["stop_reason"].as_str(), Some("max_tokens"));
+                                out_toks = v["usage"]["output_tokens"].as_u64();
+                            }
+                            "message_stop" => {
+                                assert!(open_block.is_none());
+                                saw_stop = true;
+                            }
+                            other => panic!("unexpected messages event {other}"),
+                        }
+                    }
+                    assert!(saw_stop);
+                    assert_eq!(out_toks, Some(max_gen as u64));
+                } else {
+                    let mut saw_done = false;
+                    let mut usage = None;
+                    for raw in body.split("\n\n").filter(|b| !b.is_empty()) {
+                        if raw == ": keepalive" {
+                            continue;
+                        }
+                        if raw == "data: [DONE]" {
+                            saw_done = true;
+                            continue;
+                        }
+                        let v: Value = serde_json::from_str(raw.strip_prefix("data: ").unwrap()).unwrap();
+                        assert!(v.get("error").is_none(), "unexpected SSE error: {v}");
+                        if let Some(d) = v["choices"].as_array().and_then(|c| c.first()).and_then(|c| c.get("delta")) {
+                            if let Some(r) = d["reasoning_content"].as_str() {
+                                got_thinking.push_str(r);
+                            }
+                            if let Some(t) = d["content"].as_str() {
+                                got_text.push_str(t);
+                            }
+                        }
+                        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+                            usage = Some(u.clone());
+                        }
+                    }
+                    assert!(saw_done);
+                    let u = usage.expect("usage chunk");
+                    assert_eq!(
+                        (u["prompt_tokens"].as_u64(), u["completion_tokens"].as_u64()),
+                        (Some(PROMPT as u64), Some(max_gen as u64))
+                    );
+                }
+                assert_eq!(got_thinking, want_thinking);
+                assert_eq!(got_text, want_text);
+            }
+
+            let dw = live.dispatch.to_json();
+            let skipped_sum: u64 = dw["skipped"].as_object().unwrap().values().map(|v| v.as_u64().unwrap()).sum();
+            assert_eq!(dw["ready"].as_u64().unwrap(), dw["dispatched"].as_u64().unwrap() + skipped_sum);
+            assert!(dw["skipped"]["pool_exhausted"].as_u64().unwrap() >= 1);
+
+            trace.end();
+            assert_eq!(trace.dropped(), 0);
+            let raw_trace = String::from_utf8(got_trace.lock().unwrap().clone()).unwrap();
+            let mut open_wait: std::collections::HashMap<u64, Value> = std::collections::HashMap::new();
+            for (expect_seq, line) in raw_trace.lines().enumerate() {
+                let v: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(v["seq"].as_u64(), Some(expect_seq as u64));
+                if v["t"].as_str() == Some("wait") {
+                    let req = v["req"].as_u64().unwrap();
+                    let prev = open_wait.entry(req).or_insert(Value::Null);
+                    assert_eq!(&v["was"], prev, "unbalanced wait transition on req {req}: {v}");
+                    *prev = v["now"].clone();
+                }
+            }
+            assert_eq!(open_wait.len(), 2);
+            for (req, st) in &open_wait {
+                assert!(st.is_null(), "req {req} left open wait {st}");
+            }
+        }
+    }
+
+    /// Cold review Bug A: when a cold request prefills past a 2,048-token `EVERY` checkpoint and is preempted
+    /// mid-prefill (`pending.is_none()`), resuming from its own saved start must still report `cached_tokens = 0`
+    /// and `reuse = { source: "none", restore_at: 0, prefilled_rows: prompt }` on `Ev::Done`, without inflating
+    /// external turn-level `reuse_start_matches_total` / `reuse_cached_tokens_total` or `reuse_approx_*`.
+    #[test]
+    fn mid_prefill_preemption_preserves_cold_cached_tokens_and_reuse_counters() {
+        fn reply_at(pos: usize) -> u32 {
+            20 + (pos % 50) as u32
+        }
+        fn distinct_prompt(seed: u64, n: usize) -> Vec<u32> {
+            let mut x = seed;
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    11 + ((x >> 33) % 95) as u32
+                })
+                .collect()
+        }
+        const DEC_PROMPT: usize = 2497; // 40 Full blocks (0..=39); 64 buffered tokens stay at <= 2560 (still 40 blocks)
+        const DEC_GEN: usize = 200; // reaches 2696 -> needs blocks 40, 41, 42 (43 Full blocks total)
+        const PROMPT: usize = 2400; // 38 Full blocks; seals EVERY at 2048 (32 blocks) + 4 private blocks at 2304
+        const COLD_GEN: usize = 4;
+
+        block_cache::TEST_ADMIT_DECODE_RESERVE.with(|r| r.set(Some(0)));
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        // 78 Full slots: at token 1 (backpressured at <= 2560), decoder holds 40 Full blocks so cold prefiller
+        // (need 38) is guaranteed admitted; advancing decoder by 5 tokens allocates block 40 (41 held), leaving 37
+        // slots so cold prefiller runs 9 chunks (36 blocks at n_past = 2304, sealing 2,048 EVERY) and defers on its
+        // 2-block final span [2304..2400); draining decoder then hits livelock at 42 + 36 = 78 and preempts the
+        // 36-block mid-prefiller (< 42), keeping its 2,048 EVERY start resident.
+        let eng = Engine::stub_for_scheduler_verify_test(DEC_PROMPT + DEC_GEN + 8, tk.vocab_len(), 78, 48, reply_at);
+        let (jtx, jrx) = channel::<Job>();
+        let admission = Arc::new(AdmissionGate::new(2, 2, Duration::from_secs(5)));
+        let metrics = Arc::new(Mutex::new(Counters::new(Instant::now())));
+        let live = Arc::new(LiveCounters::default());
+        live.enable();
+
+        let metrics_bg = metrics.clone();
+        let admission_bg = admission.clone();
+        let driver = std::thread::spawn(move || {
+            let (out1, ev1) = job_events();
+            metrics_bg.lock().unwrap().queued += 1;
+            jtx.send(Job::new(
+                1,
+                Instant::now(),
+                distinct_prompt(101, DEC_PROMPT),
+                DEC_GEN,
+                1e-3,
+                65,
+                1.0,
+                1,
+                0,
+                0.0,
+                0,
+                out1,
+                admission_bg.try_acquire().unwrap(),
+            ))
+            .unwrap();
+            let mut n1 = 0usize;
+            loop {
+                match ev1.recv_timeout(Duration::from_secs(30)).unwrap() {
+                    Ev::Tok(_) => {
+                        n1 += 1;
+                        break;
+                    }
+                    Ev::Alive => {}
+                    Ev::Done { .. } => panic!("decoder ended too early"),
+                    Ev::Err(e) | Ev::Failed(e) => panic!("decoder failed: {e}"),
+                }
+            }
+
+            let (out2, ev2) = job_events();
+            metrics_bg.lock().unwrap().queued += 1;
+            jtx.send(Job::new(
+                2,
+                Instant::now(),
+                distinct_prompt(202, PROMPT),
+                COLD_GEN,
+                1e-3,
+                65,
+                1.0,
+                2,
+                0,
+                0.0,
+                0,
+                out2,
+                admission_bg.try_acquire().unwrap(),
+            ))
+            .unwrap();
+            // Drain decoder in parallel while prefill_share = 0 (tick policy W=16: 16 decode steps per prefill
+            // chunk) advances decoder from 40 to 42+ Full blocks well before cold prefiller reaches chunk 10,
+            // hitting livelock at 42 + 36 = 78 with cold prefiller at n_past = 2304 (2,048 EVERY sealed).
+            let reader1 = std::thread::spawn(move || {
+                let mut total = n1;
+                loop {
+                    match ev1.recv_timeout(Duration::from_secs(30)).unwrap() {
+                        Ev::Tok(_) => total += 1,
+                        Ev::Alive => {}
+                        Ev::Done { .. } => return total,
+                        Ev::Err(e) | Ev::Failed(e) => panic!("decoder failed: {e}"),
+                    }
+                }
+            });
+            let done2 = loop {
+                match ev2.recv_timeout(Duration::from_secs(30)).unwrap() {
+                    Ev::Tok(_) | Ev::Alive => {}
+                    Ev::Done { prompt, cached, gen, reason, timing } => break (prompt, cached, gen, reason, timing),
+                    Ev::Err(e) | Ev::Failed(e) => panic!("cold prefiller failed: {e}"),
+                }
+            };
+            let total1 = reader1.join().unwrap();
+            drop(jtx);
+            (total1, done2)
+        });
+
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            2,
+            jrx,
+            Arc::new(AtomicUsize::new(0)),
+            &metrics,
+            ServeBlockCache::new(),
+            None,
+            None,
+            Arc::new(SchedulerHealth::new(Instant::now())),
+            live.clone(),
+            None,
+            0, // tick policy (W=16): 16 decode steps per prefill chunk
+            None,
+            None,
+        );
+        block_cache::TEST_ADMIT_DECODE_RESERVE.with(|r| r.set(None));
+
+        let (dec_toks, (prompt, cached, gen, reason, timing)) = driver.join().unwrap();
+        assert_eq!(dec_toks, DEC_GEN);
+        assert_eq!(live.pool_preemptions.load(Ordering::Relaxed), 1, "mid-prefiller preempted once");
+        assert_eq!(live.pool_resumes.load(Ordering::Relaxed), 1);
+        assert_eq!((prompt, cached, gen, reason), (PROMPT, 0, COLD_GEN, "length"));
+        assert_eq!(timing.reuse.source, "none");
+        assert_eq!(timing.reuse.restore_at, 0);
+        assert_eq!(timing.reuse.prefilled_rows, PROMPT);
+
+        let mut reuse_map = serde_json::Map::new();
+        live.insert_reuse(&mut reuse_map);
+        assert!(reuse_map["reuse_starts_saved_total"].as_u64().unwrap() >= 1, "2048 EVERY start was saved");
+        assert_eq!(reuse_map["reuse_start_matches_total"].as_u64(), Some(0));
+        assert_eq!(reuse_map["reuse_cached_tokens_total"].as_u64(), Some(0));
+
+        // Direct check that `internal_resume` also suppresses approximate start match counters.
+        let mut pools = crate::blocks::BlockPools::with_capacities(32, 32, 2).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_approx_retain(true);
+        let approx_toks: Vec<u32> = (0..128).map(|k| 20 + (k % 50)).collect();
+        let mut tbl = crate::blocks::BlockTable::new(16).unwrap();
+        let mut st = LaneBlockState { owner: 77, ..Default::default() };
+        let _ = admit_reuse_bind(&mut cache, &mut pools, 0, &mut tbl, &mut st, 0, &approx_toks[..64]);
+        st.stitched_approx = true;
+        cache.enter_approx_path(&pools, &tbl, &mut st, &approx_toks[..64]);
+        cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 64).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &approx_toks[..64], 0, 64, || vec![1; 16]);
+        cache.release_lane_with_toks(&mut pools, &mut tbl, &mut st, Some(&approx_toks[..64]), false);
+        let mut st_resume = LaneBlockState { owner: 77, internal_resume: true, resume_reply_tokens: 64, ..Default::default() };
+        let out = cache.begin_admit_bind_in_namespace(&mut pools, 0, &mut tbl, &mut st_resume, 0, &approx_toks);
+        assert!(matches!(out, AdmitBindOutcome::Immediate(Some((64, _)))));
+        assert_eq!(st_resume.prompt_len, 64);
+        assert_eq!(cache.stats().approx_start_matches, 0);
+        assert_eq!(cache.stats().approx_cached_tokens_total, 0);
+        cache.release_lane(&mut pools, &mut tbl, &mut st_resume);
+        cache.shutdown(&mut pools);
+    }
+
+    /// Cold review Bug B: mid-reply preemption (`sent > 0`) must keep `LaneBlockState::prompt_len == prompt`,
+    /// skip intermediate `owner_prior` updates on `preempt`, count only prompt rows (`< prompt`) into
+    /// `ReuseSnapshot::prefilled_rows`, and classify Turn 2 diverging in the reply as `"hit_prompt_end_diverged"`.
+    #[test]
+    fn mid_reply_preemption_preserves_prompt_len_owner_prior_and_prompt_prefilled_rows() {
+        use crate::blocks::BLOCK;
+        const PROMPT: usize = 340; // prompt_ckpt = 320 (5 Full blocks)
+        fn reply_at(pos: usize) -> u32 {
+            if pos == PROMPT - 1 {
+                4 // <|content_text|>
+            } else {
+                76 + (pos.saturating_sub(PROMPT) % 26) as u32 // 'a'..'z'
+            }
+        }
+        let reserve = BLOCK;
+        let max_gen = reserve + 2 * BLOCK; // 192 tokens -> 340 + 191 = 531 rows (9 Full blocks needed vs 6 reserved)
+        let reserved_blocks = (PROMPT + reserve).div_ceil(BLOCK); // 7 Full blocks reserved per lane
+        let full_slots = 2 * reserved_blocks; // 14 Full slots
+        assert!((PROMPT + max_gen - 1).div_ceil(BLOCK) > reserved_blocks + 1);
+
+        let dir = std::env::temp_dir().join(format!("inky-preempt-bug-b-{}-{}", std::process::id(), startup_nonce()));
+        let _ = std::fs::remove_dir_all(&dir);
+        block_cache::TEST_ADMIT_DECODE_RESERVE.with(|r| r.set(Some(reserve)));
+        let (mut cx, jrx) =
+            admission_test_ctx_with_clock(2, 2, Duration::from_secs(10), 2, Arc::new(SystemServeClock));
+        cx.ctx = PROMPT + max_gen + 128;
+        cx.max_tokens = max_gen;
+        cx.recorder = Some(Arc::new(crate::record::Recorder::new(dir.clone())));
+
+        let tool = json!({"type": "function", "function": {"name": "noop", "parameters": {"type": "object"}}});
+        let base_len = render_limited(
+            &cx.tk,
+            &cx.sp,
+            &json!({"tools": [tool.clone()], "messages": [{"role": "user", "content": "A"}]}),
+            &cx.effort,
+            cx.ctx,
+            &[],
+        )
+        .unwrap()
+        .len();
+        assert!(base_len < PROMPT, "base_len {base_len} >= {PROMPT}");
+        let pad = PROMPT - base_len;
+        let user_other = format!("A{}", "x".repeat(pad));
+        let user_card = format!("B{}", "y".repeat(pad));
+        let want_text: String = (0..(max_gen - 1)).map(|k| (b'a' + (k % 26) as u8) as char).collect();
+
+        let tk = cx.tk.clone();
+        let sp = cx.sp;
+        let active_lanes = cx.active_lanes.clone();
+        let metrics = cx.metrics.clone();
+        let health = cx.health.clone();
+        let live = cx.live.clone();
+        let eng =
+            Engine::stub_for_scheduler_verify_test(PROMPT + max_gen + 128, tk.vocab_len(), full_slots, 32, reply_at);
+
+        let cx = Arc::new(cx);
+        let driver = {
+            let cx = cx.clone();
+            std::thread::spawn(move || {
+                let cx1 = cx.clone();
+                let t_other = tool.clone();
+                let u_other = user_other.clone();
+                let h1 = std::thread::spawn(move || {
+                    let req = json!({
+                        "stream": false,
+                        "max_tokens": max_gen,
+                        "temperature": 0.001,
+                        "top_k": 65,
+                        "top_p": 1.0,
+                        "tools": [t_other],
+                        "messages": [{"role": "user", "content": u_other}],
+                    });
+                    let mut out = Vec::new();
+                    chat_with_principal_seq(&cx1, &req, Some("card-other"), Some("card-other"), None, None, None, Some(1), &mut out).unwrap();
+                });
+                let cx2 = cx.clone();
+                let t_card = tool.clone();
+                let u_card = user_card.clone();
+                let h2 = std::thread::spawn(move || {
+                    let req = json!({
+                        "stream": false,
+                        "max_tokens": max_gen,
+                        "temperature": 0.001,
+                        "top_k": 65,
+                        "top_p": 1.0,
+                        "tools": [t_card],
+                        "messages": [{"role": "user", "content": u_card}],
+                    });
+                    let mut out = Vec::new();
+                    chat_with_principal_seq(&cx2, &req, Some("card-preempt-b"), Some("card-preempt-b"), None, None, None, Some(2), &mut out).unwrap();
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+
+                // Turn 2 on "card-preempt-b": matches Turn 1's 340-token prompt + 12 reply tokens, then diverges at 353 >= 340.
+                let req_turn2 = json!({
+                    "stream": false,
+                    "max_tokens": 8,
+                    "temperature": 0.001,
+                    "top_k": 65,
+                    "top_p": 1.0,
+                    "tools": [tool],
+                    "messages": [
+                        {"role": "user", "content": user_card},
+                        {"role": "assistant", "content": &want_text[..12]},
+                        {"role": "user", "content": "next"}
+                    ],
+                });
+                let mut out2 = Vec::new();
+                chat_with_principal_seq(&cx, &req_turn2, Some("card-preempt-b"), Some("card-preempt-b"), None, None, None, Some(3), &mut out2).unwrap();
+            })
+        };
+        let closer = std::thread::spawn(move || {
+            driver.join().unwrap();
+            drop(cx);
+        });
+        while metrics.lock().unwrap().queued < 2 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            2,
+            jrx,
+            active_lanes,
+            &metrics,
+            ServeBlockCache::new(),
+            None,
+            None,
+            health,
+            live.clone(),
+            None,
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        block_cache::TEST_ADMIT_DECODE_RESERVE.with(|r| r.set(None));
+        closer.join().unwrap();
+
+        assert_eq!(live.pool_preemptions.load(Ordering::Relaxed), 1, "seq 2 (card-preempt-b) preempted once");
+        assert_eq!(live.pool_resumes.load(Ordering::Relaxed), 1);
+
+        let mut entries = Vec::new();
+        for f in std::fs::read_dir(&dir).unwrap() {
+            let file = std::fs::read_to_string(f.unwrap().path()).unwrap();
+            entries.extend(crate::record::parse_jsonl(&file).unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut card_b: Vec<_> = entries.into_iter().filter(|e| e.card_id == "card-preempt-b").collect();
+        card_b.sort_by_key(|e| e.turn_index);
+        assert_eq!(card_b.len(), 2);
+
+        let r1 = card_b[0].response.reuse.as_ref().unwrap();
+        assert_eq!(card_b[0].response.prompt_tokens, PROMPT);
+        assert_eq!(card_b[0].response.completion_tokens, max_gen);
+        assert_eq!(r1["restore_at"].as_u64(), Some(0));
+        assert_eq!(r1["prefilled_rows"].as_u64(), Some(PROMPT as u64), "continuation reply rows must not inflate prefilled_rows: {r1}");
+
+        let r2 = card_b[1].response.reuse.as_ref().unwrap();
+        assert_eq!(r2["restore_at"].as_u64(), Some(320));
+        assert_eq!(r2["miss_reason"].as_str(), Some("hit_prompt_end_diverged"), "OwnerPriorTurn must keep true prompt_len=340 and prompt_saved_pos=320: {r2}");
+        assert_eq!(
+            r2["prefilled_rows"].as_u64(),
+            Some((card_b[1].response.prompt_tokens - 320) as u64),
+            "Turn 2 prefilled_rows: {r2}"
+        );
+    }
+
+    /// Cold review Bug C: a client disconnect (`499`) while a preempted request sits in `queue` waiting to
+    /// resume must record `cancel_phase = "queue"` and include the post-preemption `requeued_at` wait in `queue_ms`.
+    #[test]
+    fn client_cancel_while_preempted_in_queue_records_queue_phase_and_requeued_wait() {
+        use crate::blocks::BLOCK;
+        const PROMPT: usize = 60;
+        fn reply_at(pos: usize) -> u32 {
+            if pos == PROMPT - 1 {
+                4 // <|content_text|>
+            } else {
+                76 + (pos.saturating_sub(PROMPT) % 26) as u32
+            }
+        }
+        struct HoldOnPreemptWriter {
+            live: Arc<LiveCounters>,
+            release_rx: Mutex<Option<Receiver<()>>>,
+            buf: Vec<u8>,
+        }
+        impl std::io::Write for HoldOnPreemptWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if self.live.pool_preemptions.load(Ordering::Relaxed) >= 1 {
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl ClientWrite for HoldOnPreemptWriter {
+            fn client_gone(&self) -> bool {
+                false
+            }
+        }
+
+        struct CancelInQueueWriter {
+            live: Arc<LiveCounters>,
+            saw_preempt_at: Mutex<Option<Instant>>,
+            buf: Vec<u8>,
+        }
+        impl std::io::Write for CancelInQueueWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl ClientWrite for CancelInQueueWriter {
+            fn client_gone(&self) -> bool {
+                if self.live.pool_preemptions.load(Ordering::Relaxed) >= 1 {
+                    let mut guard = self.saw_preempt_at.lock().unwrap();
+                    let t0 = *guard.get_or_insert_with(Instant::now);
+                    return t0.elapsed() >= Duration::from_millis(15);
+                }
+                false
+            }
+        }
+
+        let reserve = BLOCK;
+        let max_gen_keep = reserve + 2 * BLOCK; // 192: fits in 4 Full blocks, and 192 - 68 = 124 > JOB_OUTPUT_EVENTS
+        let max_gen_cancel = reserve + 2 * BLOCK;
+        let reserved_blocks = (PROMPT + reserve).div_ceil(BLOCK);
+        let full_slots = 2 * reserved_blocks;
+
+        let dir = std::env::temp_dir().join(format!("inky-preempt-bug-c-{}-{}", std::process::id(), startup_nonce()));
+        let _ = std::fs::remove_dir_all(&dir);
+        block_cache::TEST_ADMIT_DECODE_RESERVE.with(|r| r.set(Some(reserve)));
+        let (mut cx, jrx) =
+            admission_test_ctx_with_clock(2, 2, Duration::from_secs(10), 2, Arc::new(SystemServeClock));
+        cx.ctx = PROMPT + max_gen_keep + 16;
+        cx.max_tokens = max_gen_keep;
+        cx.stream_poll_interval = Duration::from_millis(2);
+        cx.recorder = Some(Arc::new(crate::record::Recorder::new(dir.clone())));
+
+        let base_len = render_limited(
+            &cx.tk,
+            &cx.sp,
+            &json!({"messages": [{"role": "user", "content": "A"}]}),
+            &cx.effort,
+            cx.ctx,
+            &[],
+        )
+        .unwrap()
+        .len();
+        let pad = PROMPT - base_len;
+        let user_keep = format!("A{}", "x".repeat(pad));
+        let user_cancel = format!("B{}", "y".repeat(pad));
+
+        let tk = cx.tk.clone();
+        let sp = cx.sp;
+        let active_lanes = cx.active_lanes.clone();
+        let metrics = cx.metrics.clone();
+        let health = cx.health.clone();
+        let live = cx.live.clone();
+        let eng = Engine::stub_for_scheduler_verify_test(
+            PROMPT + max_gen_keep + 8,
+            tk.vocab_len(),
+            full_slots,
+            16,
+            reply_at,
+        );
+
+        let (release_tx, release_rx) = channel::<()>();
+        let cx = Arc::new(cx);
+        let closer = {
+            let cx = cx.clone();
+            let live = live.clone();
+            std::thread::spawn(move || {
+                let cx1 = cx.clone();
+                let live1 = live.clone();
+                let h1 = std::thread::spawn(move || {
+                    let req = json!({
+                        "stream": true,
+                        "max_tokens": max_gen_keep,
+                        "temperature": 0.001,
+                        "top_k": 65,
+                        "top_p": 1.0,
+                        "messages": [{"role": "user", "content": user_keep}],
+                    });
+                    let mut w = HoldOnPreemptWriter { live: live1, release_rx: Mutex::new(Some(release_rx)), buf: Vec::new() };
+                    chat_with_principal_seq(&cx1, &req, Some("card-keep"), Some("card-keep"), None, None, None, Some(1), &mut w).unwrap();
+                });
+                let cx2 = cx.clone();
+                let live2 = live.clone();
+                let h2 = std::thread::spawn(move || {
+                    let req = json!({
+                        "stream": true,
+                        "max_tokens": max_gen_cancel,
+                        "temperature": 0.001,
+                        "top_k": 65,
+                        "top_p": 1.0,
+                        "messages": [{"role": "user", "content": user_cancel}],
+                    });
+                    let mut w = CancelInQueueWriter { live: live2, saw_preempt_at: Mutex::new(None), buf: Vec::new() };
+                    chat_with_principal_seq(&cx2, &req, Some("card-cancel"), Some("card-cancel"), None, None, None, Some(2), &mut w).unwrap();
+                });
+                h2.join().unwrap();
+                let _ = release_tx.send(());
+                h1.join().unwrap();
+            })
+        };
+        let drop_cx = std::thread::spawn(move || {
+            closer.join().unwrap();
+            drop(cx);
+        });
+        while metrics.lock().unwrap().queued < 2 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            2,
+            jrx,
+            active_lanes,
+            &metrics,
+            ServeBlockCache::new(),
+            None,
+            None,
+            health,
+            live.clone(),
+            None,
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        block_cache::TEST_ADMIT_DECODE_RESERVE.with(|r| r.set(None));
+        drop_cx.join().unwrap();
+
+        assert_eq!(live.pool_preemptions.load(Ordering::Relaxed), 1);
+        assert_eq!(live.pool_resumes.load(Ordering::Relaxed), 0, "cancelled while still waiting in queue");
+
+        let mut entries = Vec::new();
+        for f in std::fs::read_dir(&dir).unwrap() {
+            let file = std::fs::read_to_string(f.unwrap().path()).unwrap();
+            entries.extend(crate::record::parse_jsonl(&file).unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let cancelled = entries.iter().find(|e| e.card_id == "card-cancel").expect("card-cancel record");
+        assert_eq!(cancelled.response.status_code, 499);
+        assert_eq!(cancelled.response.finish_reason, "cancelled");
+        assert_eq!(cancelled.response.cancel_phase.as_deref(), Some("queue"));
+        assert!(cancelled.response.queue_ms >= 12, "expected requeued wait >= 12ms, got {}", cancelled.response.queue_ms);
+        assert!(cancelled.response.completion_tokens > 0);
     }
 
     #[test]

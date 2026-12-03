@@ -11,12 +11,32 @@ fn rate(tokens: usize, elapsed: Duration) -> f64 {
 pub(super) struct Phase {
     tokens: usize,
     elapsed: Duration,
+    max_prompt_end: usize,
+    non_prompt_rows: usize,
 }
 
 impl Phase {
     pub(super) fn add(&mut self, tokens: usize, elapsed: Duration) {
         self.tokens += tokens;
         self.elapsed += elapsed;
+    }
+
+    pub(super) fn seed_prompt_floor(&mut self, floor: usize) {
+        self.max_prompt_end = self.max_prompt_end.max(floor);
+    }
+
+    pub(super) fn add_span(&mut self, p0: usize, rows: usize, prompt_len: usize, elapsed: Duration) {
+        self.tokens += rows;
+        self.elapsed += elapsed;
+        let lo = p0.max(self.max_prompt_end).min(prompt_len);
+        let hi = (p0 + rows).min(prompt_len);
+        let new_prompt = hi.saturating_sub(lo);
+        self.max_prompt_end = self.max_prompt_end.max(hi);
+        self.non_prompt_rows += rows - new_prompt;
+    }
+
+    pub(super) fn prompt_rows(&self) -> usize {
+        self.tokens.saturating_sub(self.non_prompt_rows)
     }
 
     pub(super) fn elapsed_ms(&self) -> u64 {
@@ -109,7 +129,7 @@ impl RequestTiming {
             decode_ms: self.generation.elapsed_ms(),
             summary: self.to_string(),
             reuse: ReuseSnapshot {
-                prefilled_rows: self.prefill.tokens,
+                prefilled_rows: self.prefill.prompt_rows(),
                 restore_ms: self.prep.as_millis() as u64,
                 ..self.reuse
             },

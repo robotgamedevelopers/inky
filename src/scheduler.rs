@@ -2694,6 +2694,21 @@ impl ServeStepPlanner {
         self.unserved_now[lane] = false;
     }
 
+    /// A request serve preempted under pool pressure is back on a lane (`lane`, now `Ready`): the lane takes
+    /// the age the request had when it left its old lane (`unserve`, then `wait_ticks`), instead of 0 behind
+    /// every lane that kept running. The request sat out while it was queued, so the age is capped at `W - 1`
+    /// as for any lane that sits a step out (`Rested` in specs/ServeStepBypass.tla): it cannot come back at `W`
+    /// against a lane that waited `W` steps in a row. A lane in any other state is unchanged.
+    pub fn restore_preempted(&mut self, lane: usize, age: u32, owed: bool) {
+        if self.states[lane] == LaneState::Ready {
+            self.wait_ticks[lane] = age.min(self.max_bypass - 1);
+            if owed && self.owed[lane] == 0 {
+                self.owed_seq += 1;
+                self.owed[lane] = self.owed_seq;
+            }
+        }
+    }
+
     /// Deterministically plan the next GPU step (GPU-time share with strict starvation ceiling `W`):
     /// 1. When both classes are runnable, prefill runs if the share credit is `>= 0` (prefill is
     ///    behind its `prefill_share` of measured step time) and no decoder has reached `W`, or if a

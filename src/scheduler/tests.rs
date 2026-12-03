@@ -1595,3 +1595,63 @@ fn owed_lanes_win_equal_age_ties_under_step_budget_caps() {
     p2.complete_step();
     assert!(!p2.is_owed(1));
 }
+
+/// A request serve preempted under pool pressure and admitted again takes the age its old lane had
+/// (`unserve`, then `wait_ticks`), capped at `W - 1` like any lane that sat out (`Rested` in
+/// specs/ServeStepBypass.tla): it runs within two steps, not `W + 1` steps behind the decoder again.
+#[test]
+fn resumed_lane_takes_the_age_and_owed_place_of_the_lane_it_left() {
+    const W: u32 = 4;
+    let mut p = ServeStepPlanner::new(2, W);
+    p.on_admit(0);
+    p.on_admit(1);
+    let prefill = ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 16, has_pending_decode: false };
+    let decode = ServeLaneInput { runnable: true, n_past: 100, pf_end: 100, has_pending_decode: true };
+    let free = ServeLaneInput { runnable: false, n_past: 0, pf_end: 0, has_pending_decode: false };
+    // (1) A non-picked deferred lane at age W preempted for another keeps age capped at W - 1 (`Rested`).
+    for _ in 0..W {
+        assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Decode(_))));
+        p.complete_step();
+    }
+    let (age, owed) = (p.wait_ticks(0), p.is_owed(0));
+    assert_eq!((age, owed), (W, false));
+    p.on_finish(0);
+    assert_eq!(p.state(0), LaneState::Finished, "the lane is free for the next admission");
+    for _ in 0..3 {
+        assert!(matches!(p.plan_and_begin_step(&[free, decode], 4096, 64), Some(ServeStepPlan::Decode(_))));
+        p.complete_step();
+    }
+    p.on_admit(0);
+    assert_eq!(p.wait_ticks(0), 0);
+    p.restore_preempted(0, age, owed);
+    assert_eq!(p.wait_ticks(0), W - 1);
+    assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Decode(_))));
+    p.complete_step();
+    assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Prefill(_))));
+    // A lane that is not `Ready` (here in the step) is left alone.
+    p.restore_preempted(0, 2, true);
+    assert_eq!((p.wait_ticks(0), p.is_owed(0)), (0, false));
+    p.complete_step();
+
+    // (2) A picked lane left unserved (`owed`) and preempted restores its `owed` place in line on its new lane.
+    let mut p2 = ServeStepPlanner::new(2, W);
+    p2.on_admit(0);
+    p2.on_admit(1);
+    assert_eq!(
+        p2.plan_with_prefill_limit(&[prefill, prefill], 128, 64, 64).0,
+        Some(ServeStepPlan::Prefill(vec![(0, 0, 64), (1, 0, 64)]))
+    );
+    p2.unserve(1);
+    let (age2, owed2) = (p2.wait_ticks(1), p2.is_owed(1));
+    assert_eq!((age2, owed2), (0, true));
+    p2.on_finish(1);
+    p2.complete_step();
+    p2.on_admit(1);
+    p2.restore_preempted(1, age2, owed2);
+    assert!(p2.is_owed(1));
+    assert_eq!(
+        p2.plan_with_prefill_limit(&[prefill, prefill], 64, 64, 64).0,
+        Some(ServeStepPlan::Prefill(vec![(1, 0, 64)]))
+    );
+    p2.complete_step();
+}
