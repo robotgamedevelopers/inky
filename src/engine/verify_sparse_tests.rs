@@ -100,8 +100,11 @@ fn verify_sparse_rows_respect_the_min_ctx_floor() {
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|r| r.plan == at(65_530 + r.row)));
     // no sparse top-k: every row dense, no tasks
-    let (rows, layout, stride) =
-        plan_verify_sparse_rows(&[(300_000, 9)], |p| sparse_full_decode_plan_with_min_ctx(p, 400_000, None, 16, 0), 4096);
+    let (rows, layout, stride) = plan_verify_sparse_rows(
+        &[(300_000, 9)],
+        |p| sparse_full_decode_plan_with_min_ctx(p, 400_000, None, 16, 0),
+        4096,
+    );
     assert!(rows.is_empty() && stride == 0 && layout[0].dense_rows == 9);
 }
 
@@ -166,7 +169,12 @@ impl Model {
     }
     fn recompute(&self, blk: usize, valid: usize) -> Vec<u8> {
         let mut out = vec![0u8; FULL_SKETCH_BYTES];
-        compute_full_slot_wht2_sketch_cpu(self.pools.full.slot_bytes(self.slots[blk]).unwrap(), self.kvb, valid, &mut out);
+        compute_full_slot_wht2_sketch_cpu(
+            self.pools.full.slot_bytes(self.slots[blk]).unwrap(),
+            self.kvb,
+            valid,
+            &mut out,
+        );
         out
     }
     fn set_sketch(&mut self, blk: usize, valid: usize) {
@@ -194,7 +202,9 @@ impl Model {
     }
     fn apply(&mut self, staged: &[(crate::blocks::Slot, u64, u8)]) {
         for &(s, epoch, valid) in staged {
-            if (self.ignore_epoch || self.pools.full.slot_sketch_epoch(s).unwrap() == epoch) && valid > self.pools.full.slot_sketch_valid_len(s).unwrap() {
+            if (self.ignore_epoch || self.pools.full.slot_sketch_epoch(s).unwrap() == epoch)
+                && valid > self.pools.full.slot_sketch_valid_len(s).unwrap()
+            {
                 self.pools.full.set_slot_sketch_valid_len(s, valid).unwrap();
             }
         }
@@ -503,7 +513,8 @@ fn verify_controller_down_gemm_decode_sized_matches_prefill_bit_for_bit() {
                 *v = (0x3400u32 | (rnd() as u32 & 0x3ff)) | ((0x3400u32 | ((rnd() >> 16) as u32 & 0x3ff)) << 16);
             }
             let run = |kernel: &str, tile_rows: usize, grid_x: usize, tg: usize| -> Vec<u32> {
-                let abuf = gpu.buffer_with(unsafe { std::slice::from_raw_parts(arena.as_ptr() as *const u8, arena.len() * 4) });
+                let abuf = gpu
+                    .buffer_with(unsafe { std::slice::from_raw_parts(arena.as_ptr() as *const u8, arena.len() * 4) });
                 let mut ga = GemmHArgs { nseg: 1, t: t as u32, ..Default::default() };
                 ga.seg[0] = HSeg {
                     w_lo: 0,
@@ -536,7 +547,8 @@ fn verify_controller_down_gemm_decode_sized_matches_prefill_bit_for_bit() {
             };
             // gemm_h (what a verify step ran) and gemm_h_dec (what it runs now)
             let want = if t > 64 { run("k_gemm_sg8", 64, t.div_ceil(128), 256) } else { run("k_gemm_sg4", 64, 1, 128) };
-            let got = if t > 64 { run("k_gemm_dec_sg8", 16, t.div_ceil(128), 256) } else { run(dec_kernel, 16, 1, 128) };
+            let got =
+                if t > 64 { run("k_gemm_dec_sg8", 16, t.div_ceil(128), 256) } else { run(dec_kernel, 16, 1, 128) };
             assert!(got == want, "controller-down t={t} hout={hout}: decode-sized GEMM differs from the prefill GEMM");
         }
     }
@@ -565,187 +577,218 @@ fn sparse_verify_is_lossless_against_sparse_decode_and_keeps_sketches_exact_on_m
     use objc2_metal::{MTLBuffer, MTLDevice};
     let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
     std::env::set_var("INK_NO_WARM", "1");
-    let _mode = crate::engine::ExactScope::set(true);
     let m5 = objc2_metal::MTLCreateSystemDefaultDevice().is_some_and(|d| d.name().to_string().contains("M5"));
-    let ctx = 4096usize;
-    let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
-        .expect("prepare Inkling-2-Mini")
-        .into_engine(false, 1024)
-        .expect("load Inkling-2-Mini");
-    eng.ensure_batch(1024);
-    eng.ensure_dbatch(1);
-    eng.set_sparse_anchors(4);
-    eng.set_sparse_topk(Some(4));
-    let kvb = eng.kv_mode().kvb_tag();
-    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
-    // Real, varied text (this crate's block-pool source), so the top-k picks matter to the next token.
-    let mut prompt = tk.encode("Explain this code.\n", true);
-    prompt.extend(tk.encode(include_str!("../blocks.rs"), false));
-    prompt.truncate(1700);
-    let pf_end = prompt.len() - 1;
-    // (4 anchors + 4 top-k + 16 recent) * 64 = 1,536 keys pass through; every row below is past that.
-    assert!(!eng.sparse_plan_at(pf_end).passthrough);
-    const GEN: usize = 96;
-    let argmax = |v: &[f32]| crate::sampler::checked_argmax(v).unwrap();
     let mut failures: Vec<String> = Vec::new();
-
-    for paged in [false, true] {
-        let layer = if paged { "Layer 3" } else { "Layer 2" };
-        // A lane of the kind, its prompt prefilled to `pf_end` (the token at `pf_end` not yet run).
-        let new_lane = || -> (Option<PagedVerifyLane<'_>>, Option<Lane>) {
-            if paged {
-                let mut pl = PagedVerifyLane::new(&eng, ctx);
-                eng.on(&pl.lane).set_tokens(0, &prompt);
-                let _ = pl.ensure_span_blocks(0, pf_end);
-                let mut p = 0;
-                while p < pf_end {
-                    let c = (pf_end - p).min(1024);
-                    let cb = eng.gpu.cmd();
-                    eng.encode_spans(&cb, &[Span { lane: &pl.lane, p0: p, t: c }], false, false);
-                    cb.commit();
-                    eng.wait_step(&cb, "prefill", p).unwrap();
-                    p += c;
-                }
-                set_paged_lengths(&eng, &pl.lane, pf_end);
-                pl.written = pf_end;
-                pl.prune_expired_window(pf_end);
-                (Some(pl), None)
-            } else {
-                let lane = Lane::new(&eng);
-                eng.on(&lane).reserve(ctx, false);
-                eng.on(&lane).set_tokens(0, &prompt);
-                let mut p = 0;
-                while p < pf_end {
-                    let c = (pf_end - p).min(1024);
-                    let cb = eng.gpu.cmd();
-                    eng.encode_spans(&cb, &[Span { lane: &lane, p0: p, t: c }], false, false);
-                    cb.commit();
-                    eng.wait_step(&cb, "prefill", p).unwrap();
-                    p += c;
-                }
-                (None, Some(lane))
-            }
-        };
-
-        // Reference: non-speculative sparse decode, one token a step.
-        let (ref_pl, ref_l2) = new_lane();
-        let ref_lane: &Lane = ref_pl.as_ref().map(|p| &p.lane).or(ref_l2.as_ref()).unwrap();
-        let mut ref_tok = vec![0u32; pf_end + GEN + 2];
-        let mut ref_hash = vec![0u64; pf_end + GEN + 2];
-        let mut ref_logits: Vec<Vec<f32>> = vec![Vec::new(); pf_end + GEN + 2];
-        ref_tok[pf_end] = prompt[pf_end];
-        for pos in pf_end..pf_end + GEN + 1 {
-            if paged {
-                let _ = ref_pl.as_ref().unwrap().ensure_span_blocks(pos, 1);
-            }
-            let cb = eng.gpu.cmd();
-            eng.encode_decode(&cb, &[Span { lane: ref_lane, p0: pos, t: 1 }], true, false);
-            cb.commit();
-            eng.wait_step(&cb, "decode", pos).unwrap();
-            if paged {
-                set_paged_lengths(&eng, ref_lane, pos + 1);
-            }
-            let lg = eng.span_logits(0).to_vec();
-            ref_hash[pos] = logit_hash(&lg);
-            ref_logits[pos] = lg.clone();
-            ref_tok[pos + 1] = argmax(&lg);
-            eng.on(ref_lane).set_tokens(pos + 1, &[ref_tok[pos + 1]]);
+    // The two crosspath configurations: FP16 `--exact`, and KV4 with prefill attention off the tensor cores
+    // (`ArithKnobs::CROSSPATH_KV4`, `INK_NO_TC_ATTN=1`), the serve default's cache format.
+    for (mode, exact) in [(crate::blocks::KvMode::Fp16, true), (crate::blocks::KvMode::Kv4, false)] {
+        let _mode = crate::engine::ExactScope::set(exact);
+        if exact {
+            std::env::remove_var("INK_NO_TC_ATTN");
+        } else {
+            std::env::set_var("INK_NO_TC_ATTN", "1");
         }
+        let ctx = 4096usize;
+        let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
+            .expect("prepare Inkling-2-Mini")
+            .into_engine_mode(mode, 1024)
+            .expect("load Inkling-2-Mini");
+        eng.ensure_batch(1024);
+        eng.ensure_dbatch(1);
+        eng.set_sparse_anchors(4);
+        eng.set_sparse_topk(Some(4));
+        let kvb = eng.kv_mode().kvb_tag();
+        let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+        // Real, varied text (this crate's block-pool source), so the top-k picks matter to the next token.
+        let mut prompt = tk.encode("Explain this code.\n", true);
+        prompt.extend(tk.encode(include_str!("../blocks.rs"), false));
+        prompt.truncate(1700);
+        let pf_end = prompt.len() - 1;
+        // (4 anchors + 4 top-k + 16 recent) * 64 = 1,536 keys pass through; every row below is past that.
+        assert!(!eng.sparse_plan_at(pf_end).passthrough);
+        const GEN: usize = 96;
+        let argmax = |v: &[f32]| crate::sampler::checked_argmax(v).unwrap();
 
-        // Speculative: drafts from the reference, corrupted at a moving index.
-        let (mut spec_pl, spec_l2) = new_lane();
-        fn lane_of<'a>(pl: &'a Option<PagedVerifyLane<'_>>, l2: &'a Option<Lane>) -> &'a Lane {
-            pl.as_ref().map(|p| &p.lane).or(l2.as_ref()).unwrap()
-        }
-        let mut p0 = pf_end;
-        let mut cs_before = eng.on(lane_of(&spec_pl, &spec_l2)).get_cs();
-        let (mut rounds, mut accepted_all, mut rejected_first, mut emitted_n, mut hash_diff, mut tok_diff) =
-            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-        let mut max_dlogit = 0.0f32;
-        while p0 < pf_end + GEN - 9 {
-            let k = [4usize, 8, 3, 8, 1, 6][rounds % 6];
-            let bad = [k, 0, 1, k, 0, 4, 2, k][rounds % 8];
-            let drafts: Vec<u32> =
-                (0..k).map(|j| if j < bad { ref_tok[p0 + 1 + j] } else { (ref_tok[p0 + 1 + j] + 1) % eng.n_vocab as u32 }).collect();
-            let (pre_written, allocated) = match &spec_pl {
-                Some(pl) => (pl.written, pl.ensure_span_blocks(p0, 1 + k)),
-                None => (0, Vec::new()),
+        for paged in [false, true] {
+            let layer = format!("{mode:?} {}", if paged { "Layer 3" } else { "Layer 2" });
+            // A lane of the kind, its prompt prefilled to `pf_end` (the token at `pf_end` not yet run).
+            let new_lane = || -> (Option<PagedVerifyLane<'_>>, Option<Lane>) {
+                if paged {
+                    let mut pl = PagedVerifyLane::new(&eng, ctx);
+                    eng.on(&pl.lane).set_tokens(0, &prompt);
+                    let _ = pl.ensure_span_blocks(0, pf_end);
+                    let mut p = 0;
+                    while p < pf_end {
+                        let c = (pf_end - p).min(1024);
+                        let cb = eng.gpu.cmd();
+                        eng.encode_spans(&cb, &[Span { lane: &pl.lane, p0: p, t: c }], false, false);
+                        cb.commit();
+                        eng.wait_step(&cb, "prefill", p).unwrap();
+                        p += c;
+                    }
+                    set_paged_lengths(&eng, &pl.lane, pf_end);
+                    pl.written = pf_end;
+                    pl.prune_expired_window(pf_end);
+                    (Some(pl), None)
+                } else {
+                    let lane = Lane::new(&eng);
+                    eng.on(&lane).reserve(ctx, false);
+                    eng.on(&lane).set_tokens(0, &prompt);
+                    let mut p = 0;
+                    while p < pf_end {
+                        let c = (pf_end - p).min(1024);
+                        let cb = eng.gpu.cmd();
+                        eng.encode_spans(&cb, &[Span { lane: &lane, p0: p, t: c }], false, false);
+                        cb.commit();
+                        eng.wait_step(&cb, "prefill", p).unwrap();
+                        p += c;
+                    }
+                    (None, Some(lane))
+                }
             };
-            let kept = verify_step(&eng, &[VerifyIn { lane: lane_of(&spec_pl, &spec_l2), p0, cs_before: &cs_before, drafts: &drafts, ban: None }], &[])
+
+            // Reference: non-speculative sparse decode, one token a step.
+            let (ref_pl, ref_l2) = new_lane();
+            let ref_lane: &Lane = ref_pl.as_ref().map(|p| &p.lane).or(ref_l2.as_ref()).unwrap();
+            let mut ref_tok = vec![0u32; pf_end + GEN + 2];
+            let mut ref_hash = vec![0u64; pf_end + GEN + 2];
+            let mut ref_logits: Vec<Vec<f32>> = vec![Vec::new(); pf_end + GEN + 2];
+            ref_tok[pf_end] = prompt[pf_end];
+            for pos in pf_end..pf_end + GEN + 1 {
+                if paged {
+                    let _ = ref_pl.as_ref().unwrap().ensure_span_blocks(pos, 1);
+                }
+                let cb = eng.gpu.cmd();
+                eng.encode_decode(&cb, &[Span { lane: ref_lane, p0: pos, t: 1 }], true, false);
+                cb.commit();
+                eng.wait_step(&cb, "decode", pos).unwrap();
+                if paged {
+                    set_paged_lengths(&eng, ref_lane, pos + 1);
+                }
+                let lg = eng.span_logits(0).to_vec();
+                ref_hash[pos] = logit_hash(&lg);
+                ref_logits[pos] = lg.clone();
+                ref_tok[pos + 1] = argmax(&lg);
+                eng.on(ref_lane).set_tokens(pos + 1, &[ref_tok[pos + 1]]);
+            }
+
+            // Speculative: drafts from the reference, corrupted at a moving index.
+            let (mut spec_pl, spec_l2) = new_lane();
+            fn lane_of<'a>(pl: &'a Option<PagedVerifyLane<'_>>, l2: &'a Option<Lane>) -> &'a Lane {
+                pl.as_ref().map(|p| &p.lane).or(l2.as_ref()).unwrap()
+            }
+            let mut p0 = pf_end;
+            let mut cs_before = eng.on(lane_of(&spec_pl, &spec_l2)).get_cs();
+            let (mut rounds, mut accepted_all, mut rejected_first, mut emitted_n, mut hash_diff, mut tok_diff) =
+                (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+            let mut max_dlogit = 0.0f32;
+            while p0 < pf_end + GEN - 9 {
+                let k = [4usize, 8, 3, 8, 1, 6][rounds % 6];
+                let bad = [k, 0, 1, k, 0, 4, 2, k][rounds % 8];
+                let drafts: Vec<u32> = (0..k)
+                    .map(|j| if j < bad { ref_tok[p0 + 1 + j] } else { (ref_tok[p0 + 1 + j] + 1) % eng.n_vocab as u32 })
+                    .collect();
+                let (pre_written, allocated) = match &spec_pl {
+                    Some(pl) => (pl.written, pl.ensure_span_blocks(p0, 1 + k)),
+                    None => (0, Vec::new()),
+                };
+                let kept = verify_step(
+                    &eng,
+                    &[VerifyIn {
+                        lane: lane_of(&spec_pl, &spec_l2),
+                        p0,
+                        cs_before: &cs_before,
+                        drafts: &drafts,
+                        ban: None,
+                    }],
+                    &[],
+                )
                 .pop()
                 .unwrap()
                 .transpose()
                 .expect("verify")
                 .expect("verify ran");
-            assert_eq!(kept.k, k, "{layer}: the planner clamped k");
-            if let Some(pl) = spec_pl.as_mut() {
-                pl.finish_verify_rollback(&allocated, pre_written, p0 + kept.n_keep);
+                assert_eq!(kept.k, k, "{layer}: the planner clamped k");
+                if let Some(pl) = spec_pl.as_mut() {
+                    pl.finish_verify_rollback(&allocated, pre_written, p0 + kept.n_keep);
+                }
+                for (i, (&tok, &h)) in kept.emitted.iter().zip(&kept.hashes).enumerate() {
+                    tok_diff += usize::from(tok != ref_tok[p0 + 1 + i]);
+                    hash_diff += usize::from(h != ref_hash[p0 + i]);
+                    // the verify rows are still in `b.lg` (rollback does not touch them)
+                    let row = eng.span_logits(i);
+                    let d = row.iter().zip(&ref_logits[p0 + i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    max_dlogit = max_dlogit.max(d);
+                }
+                accepted_all += usize::from(kept.n_keep == 1 + k);
+                rejected_first += usize::from(kept.n_keep == 1);
+                emitted_n += kept.emitted.len();
+                rounds += 1;
+                let next = p0 + kept.n_keep;
+                let spec_lane = lane_of(&spec_pl, &spec_l2);
+                eng.on(spec_lane).set_tokens(next, &[kept.bonus.expect("bonus")]);
+                cs_before = eng.on(spec_lane).get_cs();
+                p0 = next;
             }
-            for (i, (&tok, &h)) in kept.emitted.iter().zip(&kept.hashes).enumerate() {
-                tok_diff += usize::from(tok != ref_tok[p0 + 1 + i]);
-                hash_diff += usize::from(h != ref_hash[p0 + i]);
-                // the verify rows are still in `b.lg` (rollback does not touch them)
-                let row = eng.span_logits(i);
-                let d = row.iter().zip(&ref_logits[p0 + i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                max_dlogit = max_dlogit.max(d);
-            }
-            accepted_all += usize::from(kept.n_keep == 1 + k);
-            rejected_first += usize::from(kept.n_keep == 1);
-            emitted_n += kept.emitted.len();
-            rounds += 1;
-            let next = p0 + kept.n_keep;
-            let spec_lane = lane_of(&spec_pl, &spec_l2);
-            eng.on(spec_lane).set_tokens(next, &[kept.bonus.expect("bonus")]);
-            cs_before = eng.on(spec_lane).get_cs();
-            p0 = next;
-        }
-        eprintln!(
+            eprintln!(
             "[sparse_verify {layer}] {rounds} rounds, {emitted_n} tokens, {accepted_all} all accepted, {rejected_first} first rejected; \
              {tok_diff} tokens and {hash_diff} logit rows differ from sparse decode, largest logit difference {max_dlogit:.3e}"
         );
-        assert!(accepted_all > 0 && rejected_first > 0, "{layer}: rounds must both accept all and reject the first");
-        // Off the M5 (no `hgemm`), a decode step attends to its own row from the float32 `kv_cur` and a verify row
-        // from the cache, so only the M5 is held to the bits (and the tokens they make).
-        if m5 && tok_diff != 0 {
-            failures.push(format!("{layer}: {tok_diff} emitted tokens differ from sparse decode"));
-        }
-        if m5 && hash_diff != 0 {
-            failures.push(format!("{layer}: {hash_diff} verify logit rows differ in bits from the sparse decode rows"));
-        }
+            assert!(
+                accepted_all > 0 && rejected_first > 0,
+                "{layer}: rounds must both accept all and reject the first"
+            );
+            // Off the M5 (no `hgemm`), a decode step attends to its own row from the float32 `kv_cur` and a verify row
+            // from the cache, so only the M5 is held to the bits (and the tokens they make).
+            if m5 && tok_diff != 0 {
+                failures.push(format!("{layer}: {tok_diff} emitted tokens differ from sparse decode"));
+            }
+            if m5 && hash_diff != 0 {
+                failures
+                    .push(format!("{layer}: {hash_diff} verify logit rows differ in bits from the sparse decode rows"));
+            }
 
-        // Every block finished by the end, on both lanes, equals the CPU recompute from its rows.
-        let spec_lane = lane_of(&spec_pl, &spec_l2);
-        for (who, lane, end) in [("decode", ref_lane, pf_end + GEN + 1), ("verify", spec_lane, p0)] {
-            let mut bad_blocks = Vec::new();
-            for blk in 0..end / BLOCK_T {
-                let ok = if paged {
-                    let tbl = lane.block_table.borrow();
-                    let pools = eng.block_pool.borrow();
-                    let e = tbl.get(BlockKind::Full, BlockIndex::new(blk as u32)).unwrap().unwrap();
-                    sketch_matches(pools.full.slot_sketch_bytes(e.slot()).unwrap(), pools.full.slot_bytes(e.slot()).unwrap(), kvb)
-                } else {
-                    let mut page = vec![0u8; crate::blocks::FULL_PASSES * 2 * NKV * BLOCK_T * eng.kv_row_bytes];
-                    eng.on(lane).extract_full_page_into(blk * BLOCK_T, BLOCK_T, &mut page);
-                    let sk = lane.full_sketch.borrow();
-                    let sk = sk.as_ref().expect("Layer 2 sketch");
-                    let all = unsafe { std::slice::from_raw_parts(sk.contents().as_ptr() as *const u8, sk.length()) };
-                    sketch_matches(&all[blk * FULL_SKETCH_BYTES..(blk + 1) * FULL_SKETCH_BYTES], &page, kvb)
-                };
-                if !ok {
-                    bad_blocks.push(blk);
+            // Every block finished by the end, on both lanes, equals the CPU recompute from its rows.
+            let spec_lane = lane_of(&spec_pl, &spec_l2);
+            for (who, lane, end) in [("decode", ref_lane, pf_end + GEN + 1), ("verify", spec_lane, p0)] {
+                let mut bad_blocks = Vec::new();
+                for blk in 0..end / BLOCK_T {
+                    let ok = if paged {
+                        let tbl = lane.block_table.borrow();
+                        let pools = eng.block_pool.borrow();
+                        let e = tbl.get(BlockKind::Full, BlockIndex::new(blk as u32)).unwrap().unwrap();
+                        sketch_matches(
+                            pools.full.slot_sketch_bytes(e.slot()).unwrap(),
+                            pools.full.slot_bytes(e.slot()).unwrap(),
+                            kvb,
+                        )
+                    } else {
+                        let mut page = vec![0u8; crate::blocks::FULL_PASSES * 2 * NKV * BLOCK_T * eng.kv_row_bytes];
+                        eng.on(lane).extract_full_page_into(blk * BLOCK_T, BLOCK_T, &mut page);
+                        let sk = lane.full_sketch.borrow();
+                        let sk = sk.as_ref().expect("Layer 2 sketch");
+                        let all =
+                            unsafe { std::slice::from_raw_parts(sk.contents().as_ptr() as *const u8, sk.length()) };
+                        sketch_matches(&all[blk * FULL_SKETCH_BYTES..(blk + 1) * FULL_SKETCH_BYTES], &page, kvb)
+                    };
+                    if !ok {
+                        bad_blocks.push(blk);
+                    }
+                }
+                if !bad_blocks.is_empty() {
+                    failures
+                        .push(format!("{layer} {who}: finished blocks {bad_blocks:?} differ from the CPU recompute"));
                 }
             }
-            if !bad_blocks.is_empty() {
-                failures.push(format!("{layer} {who}: finished blocks {bad_blocks:?} differ from the CPU recompute"));
+            if let Some(pl) = spec_pl {
+                pl.release();
+            }
+            if let Some(pl) = ref_pl {
+                pl.release();
             }
         }
-        if let Some(pl) = spec_pl {
-            pl.release();
-        }
-        if let Some(pl) = ref_pl {
-            pl.release();
-        }
     }
+    std::env::remove_var("INK_NO_TC_ATTN");
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
@@ -782,7 +825,8 @@ fn sparse_verify_rows_are_bit_identical_however_many_share_a_step() {
     for mode in [crate::blocks::KvMode::Fp16, crate::blocks::KvMode::Kv8, crate::blocks::KvMode::Kv4] {
         let _exact = crate::engine::ExactScope::set(mode == crate::blocks::KvMode::Fp16);
         let ctx = 4096usize;
-        let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous).unwrap().into_engine_mode(mode, 1024).unwrap();
+        let eng =
+            Engine::prepare_model(&model, ctx, LaneStore::Contiguous).unwrap().into_engine_mode(mode, 1024).unwrap();
         eng.ensure_batch(1024);
         eng.set_sparse_anchors(4);
         eng.set_sparse_topk(Some(4));
