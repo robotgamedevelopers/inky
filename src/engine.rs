@@ -13726,6 +13726,9 @@ mod lora_tests;
 mod verify_sparse_tests;
 
 #[cfg(test)]
+mod last_tg_tests;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
