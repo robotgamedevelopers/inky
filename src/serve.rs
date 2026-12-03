@@ -14479,16 +14479,16 @@ mod tests {
     fn health_carries_the_startup_fast_path_report() {
         let (mut cx, _jrx) = admission_test_ctx_with(4, 2, Duration::from_secs(1), 4);
         let mut i = crate::engine::fast_paths::Inputs::serve_default();
-        i.dspark = true;
+        i.exact = true;
         i.sparse_topk = false;
         let (report, lines) = fast_path_verdict(&crate::engine::fast_paths::report(&i), |_| None).unwrap();
         assert!(lines.iter().any(|l| l.contains("WARNING") && l.contains("sparse_topk")), "{lines:?}");
         cx.fast_paths = report;
         let h: Value = serde_json::from_str(&health_body(&cx)).unwrap();
         assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["on"], false);
-        assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["kind"], "missing");
-        assert_eq!(h["fast_paths"]["paths"]["tc_prefill_attn"]["on"], true);
-        assert_eq!(h["fast_paths"]["unaccepted"], json!(["sparse_topk"]));
+        assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["kind"], "mode");
+        assert_eq!(h["fast_paths"]["paths"]["tc_prefill_attn"]["on"], false);
+        assert_eq!(h["fast_paths"]["unaccepted"], json!(["tc_prefill_attn", "sparse_topk"]));
         assert_eq!(h["fast_paths"]["require"], false);
     }
 
