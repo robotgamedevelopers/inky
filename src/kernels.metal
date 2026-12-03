@@ -243,14 +243,12 @@ inline float tg_max(float v, threadgroup float * sh, ushort sg, ushort lane, ush
 }
 
 // "last threadgroup done" detection: every TG bumps a device counter after its writes; the TG that observes
-// count == total-1 knows all others finished (device-scope seq_cst fences make their writes visible) and resets it.
-// `mem_device | mem_threadgroup` at exit ensures non-zero threads in the winning TG acquire other TGs' device writes.
-// The last of `total` threadgroups to arrive at `ctr` gets true (and resets `ctr` to zero). The counter orders the
-// arrivals but does not by itself make other threadgroups' plain device stores visible: device memory is coherent only
-// within a threadgroup unless the pointer is `coherent(device)`. Every value one threadgroup stores and the last one
-// reads must therefore go through a `coherent(device)` pointer on both sides. Plain pointers race: on the M3 Ultra the
-// last threadgroup of `k_ctrl_apply` read whole 32-channel blocks as their stale zeros and wrote them back over the
-// fresh values, so single-stream decode logits differed from run to run (KL up to 30).
+// count == total-1 is the last to arrive, and resets the counter. The counter and the device-scope fences order the
+// arrivals, but they do not by themselves make other TGs' plain device stores visible: device memory is coherent only
+// within a threadgroup unless the pointer is `coherent(device)`. Every value one TG stores and the last one reads must
+// therefore go through a `coherent(device)` pointer on both sides. Plain pointers race: on the M3 Ultra the last TG of
+// `k_ctrl_apply` read whole 32-channel blocks as their stale zeros and wrote them back over the fresh values, so
+// single-stream decode logits differed from run to run (KL up to 30).
 inline bool last_tg(device atomic_uint * ctr, uint total, ushort tid, threadgroup uint * flag) {
     threadgroup_barrier(mem_flags::mem_device);
     if (tid == 0) {
