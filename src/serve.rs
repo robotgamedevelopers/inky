@@ -22977,6 +22977,244 @@ mod tests {
         }
     }
 
+    fn suffix_prompt_61() -> Vec<u32> {
+        let mut prompt: Vec<u32> = (0..53u32).map(|i| 30 + (i % 40)).collect();
+        prompt.extend_from_slice(&[20, 21, 22, 23, 24, 25, 20, 21]);
+        assert_eq!(prompt.len(), 61);
+        prompt
+    }
+
+    fn target_mixed_step(pos: usize) -> u32 {
+        match pos {
+            60 => 22,
+            61 => 23,
+            62 => 24,
+            63 => 25,
+            _ => 10,
+        }
+    }
+
+    fn open_split_telemetry() -> (DsparkRuntime, Arc<DsparkTelemetry>) {
+        let tk = Tokenizer::for_test();
+        let n_vocab = tk.vocab_len();
+        let path = std::env::temp_dir().join(format!("inky-mixed-dspark-{}.gguf", std::process::id()));
+        crate::dspark::write_suffix_dspark_gguf(&path, n_vocab, 64, 4).unwrap();
+        let drafter = crate::dspark::DsparkDrafter::load(&path, n_vocab, 64, 20).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let telemetry = Arc::new(DsparkTelemetry::new(3));
+        // 3 accepted drafts over 1 finished verify pays for one verify lane plus one peel: 3 > 2.
+        telemetry.verify_steps.store(1, Ordering::Relaxed);
+        telemetry.draft_tokens_accepted.store(3, Ordering::Relaxed);
+        let ds_rt = DsparkRuntime { drafter, draft_k: 3, telemetry: telemetry.clone() };
+        (ds_rt, telemetry)
+    }
+
+    fn collect_until_done(events: &JobEvents) -> Vec<u32> {
+        let mut toks = Vec::new();
+        loop {
+            match events.recv_timeout(TEST_HANG_GUARD).unwrap() {
+                Ev::Tok(t) => toks.push(t),
+                Ev::Alive => {}
+                Ev::Done { .. } => break,
+                Ev::Err(e) | Ev::Failed(e) => panic!("mixed-step job failed: {e}"),
+            }
+        }
+        toks
+    }
+
+    #[test]
+    fn scheduler_dspark_mixed_step_emits_each_lane() {
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        let (ds_rt, telemetry) = open_split_telemetry();
+        let eng = Engine::stub_for_scheduler_dspark_test(256, n_vocab, 8, 8, target_mixed_step, false);
+        let (jtx, jrx) = channel::<Job>();
+        let admission = AdmissionGate::new(2, 2, TEST_HANG_GUARD);
+        let (out_verify, ev_verify) = job_events();
+        let (out_peel, ev_peel) = job_events();
+        jtx.send(Job::new(
+            1,
+            Instant::now(),
+            suffix_prompt_61(),
+            5,
+            1e-3,
+            65,
+            1.0,
+            1001,
+            0,
+            0.0,
+            0,
+            out_verify,
+            admission.try_acquire().unwrap(),
+        ))
+        .unwrap();
+        jtx.send(Job::new(
+            2,
+            Instant::now(),
+            (0..61u32).map(|i| 15 + i).collect(),
+            1,
+            1e-3,
+            65,
+            1.0,
+            1002,
+            0,
+            0.0,
+            0,
+            out_peel,
+            admission.try_acquire().unwrap(),
+        ))
+        .unwrap();
+        let collector = std::thread::spawn(move || {
+            let verify_toks = collect_until_done(&ev_verify);
+            let peel_toks = collect_until_done(&ev_peel);
+            drop(jtx);
+            (verify_toks, peel_toks)
+        });
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            2,
+            jrx,
+            Arc::new(AtomicUsize::new(0)),
+            &metrics,
+            ServeBlockCache::new(),
+            None,
+            None,
+            Arc::new(SchedulerHealth::new(Instant::now())),
+            Arc::new(LiveCounters::default()),
+            Some(&ds_rt),
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        let (verify_toks, peel_toks) = collector.join().unwrap();
+        assert_eq!(verify_toks, vec![22, 23, 24, 25, 10]);
+        assert_eq!(peel_toks, vec![22]);
+        assert_eq!(eng.test_verify_dispatches.get(), 1);
+        assert_eq!(eng.test_decode_dispatches.get(), 1);
+        assert_eq!(telemetry.split_opportunities.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.split_gate_fallbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(telemetry.splits_executed.load(Ordering::Relaxed), 1);
+        let pools = eng.block_pool().borrow();
+        for s_idx in 1..=8u32 {
+            let s = crate::blocks::Slot::new(s_idx).unwrap();
+            assert_eq!(pools.full.record(s).unwrap().refs(), 0);
+            assert_eq!(pools.window.record(s).unwrap().refs(), 0);
+        }
+    }
+
+    #[test]
+    fn scheduler_dspark_cancel_peeled_lane_during_verify_keeps_verified_tokens() {
+        use objc2_metal::MTLSharedEvent;
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        let (ds_rt, telemetry) = open_split_telemetry();
+        let witness = crate::engine::TestTeardownWitness::new();
+        let eng = Engine::stub_for_scheduler_dspark_test(256, n_vocab, 8, 8, target_mixed_step, false);
+        let shared_ev = eng.arm_test_teardown_witness_with_verify_shared_event(witness);
+        let health = Arc::new(SchedulerHealth::new(Instant::now()));
+        let gate = TestGpuCompletionGate::observe_real_status_with_timeout("verify", Duration::from_secs(30));
+        health.set_test_gpu_gate(Some(gate.clone()));
+        let (jtx, jrx) = channel::<Job>();
+        let admission = AdmissionGate::new(2, 2, TEST_HANG_GUARD);
+        let (out_verify, ev_verify) = job_events();
+        let (out_peel, ev_peel) = job_events();
+        jtx.send(Job::new(
+            11,
+            Instant::now(),
+            suffix_prompt_61(),
+            5,
+            1e-3,
+            65,
+            1.0,
+            1101,
+            0,
+            0.0,
+            0,
+            out_verify,
+            admission.try_acquire().unwrap(),
+        ))
+        .unwrap();
+        jtx.send(Job::new(
+            12,
+            Instant::now(),
+            (0..61u32).map(|i| 15 + i).collect(),
+            1,
+            1e-3,
+            65,
+            1.0,
+            1102,
+            0,
+            0.0,
+            0,
+            out_peel,
+            admission.try_acquire().unwrap(),
+        ))
+        .unwrap();
+        let gate_bg = gate.clone();
+        let shared_ev_bg = shared_ev.clone();
+        let controller = std::thread::spawn(move || {
+            // Unblock a verify wait that never starts, so a failed gate cannot leave the scheduler parked.
+            struct Release(crate::engine::TestSharedEvent);
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    self.0.setSignaledValue(1);
+                }
+            }
+            let release = Release(shared_ev_bg);
+            gate_bg.wait_entered_poll(TEST_HANG_GUARD);
+            loop {
+                match ev_peel.rx.try_recv() {
+                    Ok(Ev::Alive) => {}
+                    Ok(Ev::Tok(t)) => panic!("peeled lane emitted {t} before cancel"),
+                    Ok(Ev::Done { .. }) => panic!("peeled lane finished before cancel"),
+                    Ok(Ev::Err(e) | Ev::Failed(e)) => panic!("peeled lane failed before cancel: {e}"),
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+                }
+            }
+            drop(ev_peel);
+            release.0.setSignaledValue(1);
+            let verify_toks = collect_until_done(&ev_verify);
+            drop(jtx);
+            verify_toks
+        });
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            2,
+            jrx,
+            Arc::new(AtomicUsize::new(0)),
+            &metrics,
+            ServeBlockCache::new(),
+            None,
+            None,
+            health,
+            Arc::new(LiveCounters::default()),
+            Some(&ds_rt),
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        let verify_toks = controller.join().unwrap();
+        assert_eq!(verify_toks, vec![22, 23, 24, 25, 10]);
+        assert_eq!(eng.test_verify_dispatches.get(), 1);
+        assert_eq!(telemetry.split_opportunities.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.split_gate_fallbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(telemetry.splits_executed.load(Ordering::Relaxed), 1);
+        let pools = eng.block_pool().borrow();
+        for s_idx in 1..=8u32 {
+            let s = crate::blocks::Slot::new(s_idx).unwrap();
+            assert_eq!(pools.full.record(s).unwrap().refs(), 0, "full slot {s_idx} still held");
+            assert_eq!(pools.window.record(s).unwrap().refs(), 0, "window slot {s_idx} still held");
+        }
+    }
+
     #[test]
     fn reuse_telemetry_same_owner_continuation_and_prompt_end_diverged() {
         // Scenario 1 (Same-owner return):
