@@ -2753,7 +2753,8 @@ inline TcInterior tc_interior_bounds(thread const bool * live_r, thread const ui
 // every `alpha` is exactly 1 and the `O *= alpha` pass would multiply every element by 1) and whether any row still
 // has no visible key (else the zeroing pass after `P x V` changes nothing); the kernels skip a pass that would leave
 // every bit as it is. Rows `nr..16` are never written out. `#define TC_ATT_EAGER_SOFTMAX` restores the per-row form
-// with both passes always run, for the 0-ULP before/after test.
+// with both passes always run, for the 0-ULP before/after test; `#define TC_ATT_ALWAYS_PASSES` keeps the row-parallel
+// bookkeeping but runs both passes, so the microbenchmark can price the two changes apart.
 //
 // Two reorderings of the float math, KV8 only, each behind its own define (default off; `INK_TC_EXP2` and
 // `INK_TC_LAZY_RESCALE` in `model.rs` set them):
@@ -2830,7 +2831,12 @@ inline uint tc_softmax_finish(thread const TcRowAcc & acc, uint nr, ushort lane,
         unseen = acc.m_new == -INFINITY;
         rescale = !unseen && alpha != 1.0f;
     }
+#ifdef TC_ATT_ALWAYS_PASSES
+    (void) rescale; (void) unseen;
+    return 3u;
+#else
     return (simd_any(rescale) ? 1u : 0u) | (simd_any(unseen) ? 2u : 0u);
+#endif
 #endif
 }
 

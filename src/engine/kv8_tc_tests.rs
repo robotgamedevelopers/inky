@@ -2177,18 +2177,26 @@ fn tc_prefill_softmax_reorderings_stay_within_float_rounding_of_the_exact_order(
 }
 
 /// GPU time of the tensor-core prefill attention under each softmax build, model-free, mirrored rounds (A B C .. then
-/// .. C B A), the median of each build. 64 query rows x 24 heads at the depths of a long prompt's last chunk. Run with
+/// .. C B A, `INK_SOFTMAX_BENCH_ROUNDS`, default 9): the median of each build and its median paired speedup. 64 query rows x 24 heads at the depths of a long prompt's last chunk. Run with
 /// `--nocapture`. The numbers say which change pays on the GPU it runs on; M5 numbers come from an M5.
 #[test]
 #[ignore = "requires a Metal 4 GPU with MetalPerformancePrimitives"]
 fn tc_prefill_softmax_microbench() {
     let tc = ["k_attn_tc_fixed_blk"];
-    let mut kv8_builds: Vec<(String, Gpu)> = vec![("per-row (before)".into(), kv8_gpu(EAGER_SOFTMAX, &tc)), ("row-parallel (now)".into(), kv8_gpu("", &tc))];
+    let mut kv8_builds: Vec<(String, Gpu)> = vec![
+        ("per-row (before)".into(), kv8_gpu(EAGER_SOFTMAX, &tc)),
+        ("row-parallel, both passes".into(), kv8_gpu("#define TC_ATT_ALWAYS_PASSES 1\n", &tc)),
+        ("row-parallel + skips (now)".into(), kv8_gpu("", &tc)),
+    ];
     for (name, d) in softmax_reorderings() {
         kv8_builds.push((name.to_string(), kv8_gpu(&d, &tc)));
     }
     let base = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
-    let fp16_builds = [("fp16 per-row".to_string(), Gpu::new(&format!("{EAGER_SOFTMAX}{base}"), &tc)), ("fp16 now".to_string(), Gpu::new(&base, &tc))];
+    let fp16_builds = [
+        ("fp16 per-row".to_string(), Gpu::new(&format!("{EAGER_SOFTMAX}{base}"), &tc)),
+        ("fp16 row-parallel, both passes".to_string(), Gpu::new(&format!("#define TC_ATT_ALWAYS_PASSES 1\n{base}"), &tc)),
+        ("fp16 now".to_string(), Gpu::new(&base, &tc)),
+    ];
     let rounds: usize = std::env::var("INK_SOFTMAX_BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
     let mut rng = Rng::new(0x50f7);
     let relb: Vec<f32> = (0..(EXT + 1) * NREL).map(|_| rng.unit() * 0.25).collect();
@@ -2198,8 +2206,10 @@ fn tc_prefill_softmax_microbench() {
         v.sort_by(f64::total_cmp);
         v[v.len() / 2]
     };
-    // mirrored rounds over `n` builds: each round runs every build once, odd rounds in reverse
-    let mirrored = |n: usize, run: &mut dyn FnMut(usize) -> f64| -> Vec<f64> {
+    // mirrored rounds over `n` builds: each round runs every build once, odd rounds in reverse. Per build: the median
+    // time, and the median over rounds of the first build's time over this build's in the same round (a paired
+    // speedup, steadier than a ratio of medians when the GPU is shared).
+    let mirrored = |n: usize, run: &mut dyn FnMut(usize) -> f64| -> Vec<(f64, f64)> {
         let mut t = vec![Vec::new(); n];
         for round in 0..rounds {
             for k in 0..n {
@@ -2207,7 +2217,8 @@ fn tc_prefill_softmax_microbench() {
                 t[b].push(run(b));
             }
         }
-        t.into_iter().map(median).collect()
+        let speedups: Vec<f64> = (0..n).map(|b| median((0..rounds).map(|r| t[0][r] / t[b][r]).collect())).collect();
+        t.into_iter().map(median).zip(speedups).collect()
     };
     for (swa, depth) in [(false, 4096usize), (false, 20480), (false, 32768), (false, 61440), (false, 102400), (true, 20480)] {
         let case = Case { name: "bench", swa, pos0: depth - nrows, nrows, budget: 0 };
@@ -2233,16 +2244,18 @@ fn tc_prefill_softmax_microbench() {
         let paged = Paged::new(&kv8_builds[0].1, &cache, &case);
         let store = Store::Paged(&paged);
         let t8 = mirrored(kv8_builds.len(), &mut |b| attend(&kv8_builds[b].1, &pb, &arena, b, &case, &store, true));
-        assert_eq!(differing_values(&case, arena.part(0), arena.part(1), arena.nsplit), 0, "bench at {depth}: now vs per-row");
+        for b in [1, 2] {
+            assert_eq!(differing_values(&case, arena.part(0), arena.part(b), arena.nsplit), 0, "bench at {depth}: {} vs per-row", kv8_builds[b].0);
+        }
         drop(paged);
         let slab = other_format_slab(&fp16_builds[0].1, n, false, &mut rng);
-        let t16 = mirrored(2, &mut |b| attend_other_format(&fp16_builds[b].1, &pb, &arena, b, &case, false, &slab));
+        let t16 = mirrored(fp16_builds.len(), &mut |b| attend_other_format(&fp16_builds[b].1, &pb, &arena, b, &case, false, &slab));
         let at = format!("{} at {depth}", if swa { "window" } else { "full" });
         for (b, (name, _)) in kv8_builds.iter().enumerate() {
-            eprintln!("[tc softmax bench] {at:<16} kv8 {name:<22} {:>8.3} ms  x{:.3} vs per-row", t8[b] * 1e3, t8[0] / t8[b]);
+            eprintln!("[tc softmax bench] {at:<16} kv8 {name:<30} {:>8.3} ms  x{:.3} vs per-row", t8[b].0 * 1e3, t8[b].1);
         }
         for (b, (name, _)) in fp16_builds.iter().enumerate() {
-            eprintln!("[tc softmax bench] {at:<16} {name:<26} {:>8.3} ms  x{:.3} vs per-row", t16[b] * 1e3, t16[0] / t16[b]);
+            eprintln!("[tc softmax bench] {at:<16} {name:<34} {:>8.3} ms  x{:.3} vs per-row", t16[b].0 * 1e3, t16[b].1);
         }
     }
 }
