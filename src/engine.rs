@@ -12873,6 +12873,30 @@ pub const ATT_TG_ROWS: usize = 4;
 /// Query rows per threadgroup sharing K/V reads in `k_attn_tc_fixed_b` and `k_attn_tc_fixed_blk` (`TC_ATT_ROWS` in `prefill.metal`).
 pub const TC_ATT_TG_ROWS: usize = 16;
 
+/// Shader defines for the two reorderings of the tensor-core prefill softmax (`tc_softmax_row` in `prefill.metal`),
+/// each its own developer switch, both off by default: `INK_TC_EXP2` (`TC_ATT_EXP2`: scores in log2 units, `exp2`
+/// for `exp`) and `INK_TC_LAZY_RESCALE` (`TC_ATT_LAZY_RESCALE`: a row's reference max moves only when the tile max
+/// passes it by more than 8). They change the order of float operations, so they apply under `--kv8` only, which
+/// promises no bits; the tensor-core prefill kernels never run in `--exact` (`prefill_tc_attn`).
+///
+/// The gates are `fast_paths::tc_exp2_gate` and `tc_lazy_rescale_gate` (the fast-path report reads the same ones); the
+/// defines only change `k_attn_tc_fixed_b` / `_blk`, so they are compiled whatever `tc_prefill_attn` resolves to.
+pub fn tc_softmax_defines(kv8: bool, exp2: bool, lazy_rescale: bool) -> String {
+    let mut d = String::new();
+    if fast_paths::tc_exp2_gate(exp2, kv8, true).is_on() {
+        d.push_str("#define TC_ATT_EXP2 1\n");
+    }
+    if fast_paths::tc_lazy_rescale_gate(lazy_rescale, kv8, true).is_on() {
+        d.push_str("#define TC_ATT_LAZY_RESCALE 1\n");
+    }
+    d
+}
+
+/// A developer switch is on when its variable is set, non-empty and not `0`.
+pub fn dev_switch(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// Whether prefill attention runs on the tensor cores (`k_attn_tc_fixed_b`, `k_attn_tc_fixed_blk`): the fp16 path,
 /// outside `--exact`, unless `INK_NO_TC_ATTN` is set. Covers FP16, KV4, and KV8 alike.
 #[inline]

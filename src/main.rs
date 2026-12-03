@@ -3194,8 +3194,22 @@ fn check(o: &Opts) -> Result<(), String> {
         return Err("expected --ref PREFIX".into());
     }
     let token_path = format!("{}.tokens", o.reference);
-    let token_text = std::fs::read_to_string(&token_path).map_err(|err| format!("{token_path}: {err}"))?;
-    let toks = reference_tokens(&token_text, o.ctx).map_err(|err| format!("{token_path}: {err}"))?;
+    let logit_path = format!("{}.logits", o.reference);
+    // dev: INK_CHECK_DUMP=OUT writes the tokens to OUT.tokens and this engine's soft-capped logits of every position
+    // it computes to OUT.logits, a trimmed dump `check --ref OUT` compares against (KL of one build against another
+    // on real logits). With no `--ref` dump to compare against, the run only writes; with no `--ref` tokens either,
+    // the tokens are the prompt (`-f FILE`) cut to `-c` tokens.
+    let dump = std::env::var("INK_CHECK_DUMP").ok().filter(|v| !v.is_empty());
+    let compare = dump.is_none() || std::path::Path::new(&logit_path).exists();
+    let eng = Engine::load(&o.model, o.ctx);
+    let toks = if dump.is_some() && !std::path::Path::new(&token_path).exists() {
+        let mut t = prompt_tokens(&Tokenizer::load(&eng.g), o);
+        t.truncate(o.ctx);
+        t
+    } else {
+        let token_text = std::fs::read_to_string(&token_path).map_err(|err| format!("{token_path}: {err}"))?;
+        reference_tokens(&token_text, o.ctx).map_err(|err| format!("{token_path}: {err}"))?
+    };
     // INK_PF=N: prefill the first N tokens as one batch, then decode the rest one by one.
     let pf: usize = match std::env::var("INK_PF") {
         Ok(v) => v.parse().map_err(|_| format!("invalid INK_PF value {v:?}"))?,
@@ -3205,13 +3219,16 @@ fn check(o: &Opts) -> Result<(), String> {
     if pf > toks.len() {
         return Err(format!("INK_PF={pf} exceeds the {} reference tokens", toks.len()));
     }
-    let logit_path = format!("{}.logits", o.reference);
-    let raw = std::fs::read(&logit_path).map_err(|err| format!("{logit_path}: {err}"))?;
-    let eng = Engine::load(&o.model, o.ctx);
     let nv = eng.n_vocab;
-    let reflog = reference_logits(&raw, toks.len(), nv).map_err(|err| format!("{logit_path}: {err}"))?;
-    drop(raw);
+    let reflog = if compare {
+        let raw = std::fs::read(&logit_path).map_err(|err| format!("{logit_path}: {err}"))?;
+        reference_logits(&raw, toks.len(), nv).map_err(|err| format!("{logit_path}: {err}"))?
+    } else {
+        Vec::new()
+    };
     let first_ref = toks.len() - reflog.len() / nv;
+    let mut dumped: Vec<u8> = Vec::new();
+    let first_dumped = if pf > 0 { pf - 1 } else { 0 };
     let lane = Lane::new(&eng);
     let eng = eng.on(&lane);
     eng.try_set_tokens(0, &toks).map_err(|err| format!("{token_path}: {err}"))?;
@@ -3273,7 +3290,10 @@ fn check(o: &Opts) -> Result<(), String> {
         for &x in &*raw {
             bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3);
         }
-        if pos < first_ref {
+        if dump.is_some() && pos >= first_dumped {
+            dumped.extend(raw.iter().flat_map(|&x| softcap(x, eng.effective_sampler_softcap(0)).to_le_bytes()));
+        }
+        if !compare || pos < first_ref {
             continue;
         }
         let mut lg: Vec<f32> = raw.iter().map(|&x| softcap(x, eng.effective_sampler_softcap(0))).collect();
@@ -3297,6 +3317,16 @@ fn check(o: &Opts) -> Result<(), String> {
             toks[pos],
             if a1 == a2 { "OK " } else { "XX " }
         );
+    }
+    if let Some(out) = &dump {
+        let tokens: String = toks.iter().map(|t| format!("{t}\n")).collect();
+        std::fs::write(format!("{out}.tokens"), tokens).map_err(|err| format!("{out}.tokens: {err}"))?;
+        std::fs::write(format!("{out}.logits"), &dumped).map_err(|err| format!("{out}.logits: {err}"))?;
+        println!("wrote {} tokens and {} logit rows from position {first_dumped} to {out}", toks.len(), dumped.len() / (nv * 4));
+        if !compare {
+            eprintln!("logit bits hash {bits_hash:016x}");
+            return Ok(());
+        }
     }
     println!("argmax agreement {agree}/{compared} worst KL {worst:.9}");
     eprintln!("logit bits hash {bits_hash:016x}");

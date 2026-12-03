@@ -168,10 +168,19 @@ impl PreparedModel {
         } else {
             0
         };
+        let on = |name: &str| super::dev_switch(std::env::var(name).ok().as_deref());
+        let (tc_exp2, tc_lazy) = (on("INK_TC_EXP2"), on("INK_TC_LAZY_RESCALE"));
+        if !kv8 && (tc_exp2 || tc_lazy) {
+            eprintln!("[inky] tensor-core prefill softmax reordering refused: KV8 only (--kv8); this cache keeps the exact order");
+        }
         let kv_header = if kv4 {
             format!("#define KV4 1\n#define KV4_DC_OFF {k_dc_rot_off}u\n")
         } else if kv8 {
-            "#define KV8 1\n".to_string()
+            let softmax = super::tc_softmax_defines(kv8, tc_exp2, tc_lazy);
+            if !softmax.is_empty() {
+                eprintln!("[inky] tensor-core prefill softmax reordered: {}", softmax.trim_end().replace('\n', ", "));
+            }
+            format!("#define KV8 1\n{softmax}")
         } else {
             String::new()
         };
