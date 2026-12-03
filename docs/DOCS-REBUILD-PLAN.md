@@ -25,7 +25,7 @@ Verdicts: **keep** (accurate, current), **rewrite** (rebuild against the anchor 
 | `docs/CONTRIBUTING.md` | keep | check commands and CI job names against the workflows |
 | `docs/RELEASE-TAG-PROTECTION.md` | keep | matches `release.yml` and `scripts/release_ci.py` |
 | `docs/MAIN-NATIVE-RULESET.md` | keep | repository ruleset |
-| `docs/DEAD-CODE.md` | keep | dead-code disposition ledger |
+| `docs/DEAD-CODE.md` | keep | ledger; `tests/dead_code_ledger.rs` reads it |
 | `docs/TRACE-FORMAT.md`, `TRACE-FORMAT.md` (root) | keep, move | two different formats (TLA+ trace, dispatch trace); move the root file to `docs/DISPATCH-TRACE.md` |
 | `docs/ROADMAP.md`, `docs/roadmap.sexp` | keep | rendered roadmap; add the anchor rows' evidence when filled |
 | `docs/releases/v0.1.0.md` … `v2.0.4.md` (27 files) | delete | v2-era and earlier notes with synthetic benchmarks; the GitHub releases keep their own bodies |
