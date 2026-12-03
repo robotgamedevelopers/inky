@@ -252,6 +252,35 @@ fn sparse_prefill_with_every_block_kept_is_bit_identical_to_dense() {
     }
 }
 
+/// Requirement: off is the kernel as it was. The dense dispatch (`sel_words = 0`, nothing bound at 14) of the
+/// engine's build against the build with the sparse path compiled out (`NO_SPARSE_PF`), every cache format: every
+/// partial bit-identical.
+#[test]
+#[ignore = "requires a Metal 4 GPU with MetalPerformancePrimitives"]
+fn sparse_prefill_off_is_bit_identical_to_the_kernel_without_it() {
+    let mut rng = Rng::new(0x0ff_5a1e);
+    for (name, defines, row_b) in FORMATS {
+        let now = gpu_for(defines, &["k_attn_tc_fixed_blk"]);
+        let was = gpu_for(&format!("{defines}#define NO_SPARSE_PF 1\n"), &["k_attn_tc_fixed_blk"]);
+        let kv4 = name == "kv4";
+        for (pos0, nrows) in SHAPES {
+            let case = Case::full("off", pos0, nrows);
+            let relb = random_relbias(&mut rng);
+            let pb = relbias_buffer(&now, &relb);
+            let slab = random_slab(&now, case.end(), row_b, &mut rng);
+            let mut qr = Rng::new(0x0ff + pos0 as u64);
+            let qv: Vec<f32> = (0..nrows * NH * HD).map(|_| qr.unit() * 0.25).collect();
+            let act = Act::new(&now, case, 2, |row, h, d| qv[(row * NH + h) * HD + d], &mut rng);
+            attend_tc(&was, kv4, &pb, &act, &slab, 0, None);
+            attend_tc(&now, kv4, &pb, &act, &slab, 1, None);
+            assert_slots_written(name, &case, act.part(1), act.nsplit);
+            let n = differing_values(&case, act.part(0), act.part(1), act.nsplit);
+            assert_eq!(n, 0, "{name} {pos0}+{nrows}: {n} partial values differ from the kernel without sparse prefill");
+        }
+        eprintln!("[sparse-prefill] {name}: off path bit-identical to the kernel without sparse prefill");
+    }
+}
+
 /// The attention output in double precision over the keys `keep(row_pos, g, key_pos)` lets each row see (FP16 cache).
 fn reference_kept(act: &Act, slab: &Slab, relb: &[f32], keep: impl Fn(usize, usize, usize) -> bool) -> Vec<f64> {
     let case = &act.case;

@@ -91,6 +91,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/kv8_tc_tests/sparse_prefill.rs",
+            "sparse_prefill_off_is_bit_identical_to_the_kernel_without_it",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::sparse_prefill::sparse_prefill_off_is_bit_identical_to_the_kernel_without_it",
+        ),
+        (
+            "src/engine/kv8_tc_tests/sparse_prefill.rs",
             "sparse_prefill_with_every_block_kept_is_bit_identical_to_dense",
             "tests/nightly.sh",
             "engine::kv8_tc_tests::sparse_prefill::sparse_prefill_with_every_block_kept_is_bit_identical_to_dense",

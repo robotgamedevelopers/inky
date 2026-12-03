@@ -82,6 +82,7 @@ for m5_test in \
     engine::kv8_tc_tests::kv8_tc_prefill_attention_runs_lanes_of_different_lengths_in_one_batch \
     engine::kv8_tc_tests::kv8_tc_prefill_attention_microbench \
     engine::tests::kv8_decode_written_reuse_kl_against_cold \
+    engine::kv8_tc_tests::sparse_prefill::sparse_prefill_off_is_bit_identical_to_the_kernel_without_it \
     engine::kv8_tc_tests::sparse_prefill::sparse_prefill_with_every_block_kept_is_bit_identical_to_dense \
     engine::kv8_tc_tests::sparse_prefill::sparse_prefill_attention_is_exact_over_the_selected_keys \
     engine::kv8_tc_tests::sparse_prefill::sparse_prefill_selection_finds_planted_needles_and_matches_the_cpu_geometry \

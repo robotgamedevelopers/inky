@@ -2873,10 +2873,16 @@ kernel void k_attn_tc_fixed_blk(
     // `[0, r_split)`) and `qb_b`, each with its own key-block mask for KV head `g`. A 32-key tile (always inside one
     // 64-key block) that neither block selected is skipped whole, which leaves `m`, `l` and `O` exactly as they were;
     // a tile only one of the two selected takes the per-row path with the other block's rows masked out.
+    // `NO_SPARSE_PF` compiles the sparse path out (the kernel before it, for the 0-ULP off-path test).
+#ifdef NO_SPARSE_PF
+    const uint sel_words = 0u;
+#else
+    const uint sel_words = p.sel_words;
+#endif
     device const uint * sel_a = SEL;
     device const uint * sel_b = SEL;
     uint r_split = nr;
-    if (p.sel_words != 0u) {
+    if (sel_words != 0u) {
         const uint pa = p.pos0 + row0, qb_a = pa >> 6, qb_b = (pa + nr - 1u) >> 6;
         sel_a = SEL + ulong((qb_a - p.sel_qb0) * NKV + g) * p.sel_words;
         sel_b = SEL + ulong((qb_b - p.sel_qb0) * NKV + g) * p.sel_words;
@@ -2948,7 +2954,7 @@ kernel void k_attn_tc_fixed_blk(
         if (kc + TC_ATT_AK <= k_min_tg) continue;
         if (gap_end > 0u && kc >= 64u && kc + TC_ATT_AK <= gap_end) continue;
         uint sel_rows = ~0u;
-        if (p.sel_words != 0u) {
+        if (sel_words != 0u) {
             const uint kb = kc >> 6;
             const bool in_a = ((sel_a[kb >> 5] >> (kb & 31u)) & 1u) != 0u;
             const bool in_b = ((sel_b[kb >> 5] >> (kb & 31u)) & 1u) != 0u;
