@@ -122,6 +122,8 @@ pub struct ServeOpts {
     /// prompt-lookup (n-gram) drafting on the speculative verify path (internal `INK_PROMPT_LOOKUP=1`); with
     /// `--dspark`, n-gram first and the DSpark drafter as the fallback for a lane without a match
     pub prompt_lookup: bool,
+    /// the prompt-lookup cost gate's price of one extra verify row (internal `INK_PL_ROW_COST`; `0` = gate off)
+    pub pl_row_cost: f64,
     /// opt-in far-key pruning budget on full-attention passes (`--full-attn-budget`; None = exact unpruned)
     pub full_attn_budget: Option<usize>,
     /// opt-in dynamic `WHT-2bit-sketch` Top-K `Full` block count (`--sparse-topk`; None = disabled)
@@ -485,6 +487,8 @@ struct DsparkRuntime {
     draft_k: usize,
     telemetry: Arc<DsparkTelemetry>,
     prompt_lookup: Option<Arc<PromptLookupTelemetry>>,
+    /// With `prompt_lookup`: the cost gate's row price ([`crate::prompt_lookup::CostGate`]).
+    pl_row_cost: f64,
 }
 
 impl DsparkRuntime {
@@ -520,6 +524,8 @@ fn prompt_lookup_health(pl: &PromptLookupTelemetry) -> Value {
         "match_len_hist": pl.match_len_hist.iter().map(ld).collect::<Vec<_>>(),
         "no_match_fallbacks": ld(&pl.no_match_fallbacks),
         "blocked_fallbacks": ld(&pl.blocked_fallbacks),
+        "cost_gate_fallbacks": ld(&pl.cost_gate_fallbacks),
+        "cost_gate_shortened": ld(&pl.cost_gate_shortened),
     })
 }
 
@@ -549,6 +555,10 @@ struct PromptLookupTelemetry {
     /// Decode steps that fell back to 1-token decode, by reason.
     no_match_fallbacks: AtomicU64,
     blocked_fallbacks: AtomicU64,
+    /// Steps the cost gate sent to decode (expected acceptance did not pay for the verify rows), and verify
+    /// steps it ran at a shorter `k` than the planner allowed.
+    cost_gate_fallbacks: AtomicU64,
+    cost_gate_shortened: AtomicU64,
 }
 
 impl PromptLookupTelemetry {
@@ -568,6 +578,8 @@ impl PromptLookupTelemetry {
             match_len_hist: std::array::from_fn(|_| AtomicU64::new(0)),
             no_match_fallbacks: AtomicU64::new(0),
             blocked_fallbacks: AtomicU64::new(0),
+            cost_gate_fallbacks: AtomicU64::new(0),
+            cost_gate_shortened: AtomicU64::new(0),
         }
     }
 }
@@ -1197,7 +1209,7 @@ fn grammar_verify_round(
             break;
         }
         let obs = th.observe_eos(tok, sp, eos);
-        if obs != tok || [eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool].contains(&obs) {
+        if obs != tok || stop_tokens(sp, eos).contains(&obs) {
             break;
         }
         g.observe_token(obs, vocab, sp.msg_model, sp.c_think, sp.c_text, sp.c_tool, sp.end, sp.end_sampling, eos);
@@ -1205,11 +1217,46 @@ fn grammar_verify_round(
     Ok(out)
 }
 
+/// Apply the prompt-lookup [`CostGate`](crate::prompt_lookup::CostGate) to a planned verify step: verify at
+/// the gate's `k` (never above the planner's), or decode when expected acceptance does not pay for the rows.
+/// A planned fallback passes through untouched. `rates` follows the planned lanes' order.
+fn gate_prompt_lookup_step(
+    d: crate::scheduler::DecodeStepDispatch,
+    rates: &[Option<f64>],
+    gate: &mut crate::prompt_lookup::CostGate,
+    tel: &PromptLookupTelemetry,
+) -> crate::scheduler::DecodeStepDispatch {
+    use crate::scheduler::{DecodeStepDispatch, VerifyFallbackReason};
+    let DecodeStepDispatch::Verify { lanes, k, decode_lanes } = d else { return d };
+    debug_assert_eq!(lanes.len() + decode_lanes.len(), rates.len());
+    match gate.decide(rates, k) {
+        Some(gk) => {
+            if gk < k {
+                tel.cost_gate_shortened.fetch_add(1, Ordering::Relaxed);
+            }
+            DecodeStepDispatch::Verify { lanes, k: gk.min(k), decode_lanes }
+        }
+        None => {
+            let mut all = lanes;
+            all.extend(decode_lanes);
+            DecodeStepDispatch::FallbackDecode { lanes: all, reason: VerifyFallbackReason::CostGate }
+        }
+    }
+}
+
+/// The tokens that end a reply: EOS, the end-of-sampling marker and the start of another role's turn. The one
+/// list decode, speculative verify and `grammar_verify_round` stop on.
+fn stop_tokens(sp: &Specials, eos: u32) -> [u32; 5] {
+    [eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool]
+}
+
 struct LaneS {
     lane: Lane,
     blocks: LaneBlockState,
     tick: u64,
     job: Option<Active>,
+    /// `INK_PROMPT_LOOKUP`: the running request's n-gram index and recent acceptance, dropped when it leaves.
+    pl: crate::prompt_lookup::LaneLookup,
 }
 impl LaneS {
     fn release_job(
@@ -1244,6 +1291,7 @@ impl LaneS {
         preempted: bool,
     ) -> Option<Active> {
         let mut active = self.job.take()?;
+        self.pl.release();
         {
             let mut pools = eng.block_pool().borrow_mut();
             let mut tbl = self.lane.block_table().borrow_mut();
@@ -3026,11 +3074,13 @@ fn scheduler(
             blocks: LaneBlockState::default(),
             tick: i as u64,
             job: None,
+            pl: Default::default(),
         })
         .collect();
-    // `INK_PROMPT_LOOKUP`: one n-gram index per lane, keyed by the request it indexed.
-    let mut pl_index: Vec<(u64, crate::prompt_lookup::PromptLookup)> =
-        (0..nlanes).map(|_| (u64::MAX, crate::prompt_lookup::PromptLookup::new())).collect();
+    // `INK_PROMPT_LOOKUP`: the step-level cost gate. Unused when off.
+    let mut pl_gate = dspark_rt
+        .filter(|rt| rt.prompt_lookup.is_some())
+        .map(|rt| crate::prompt_lookup::CostGate::new(rt.pl_row_cost));
     if let Some(st) = spill_telemetry {
         st.sync_from(&cache);
     }
@@ -3039,7 +3089,7 @@ fn scheduler(
     }
     let mut tick_seq = nlanes as u64;
     let mut queue: VecDeque<QueuedJob> = VecDeque::new();
-    let stop = [tk.eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool];
+    let stop = stop_tokens(&sp, tk.eos);
     // INK_CB_CHUNK=<layers>: commit decode steps every that many layers (Engine::encode_decode_chunked); 0 or unset: off.
     let cb_chunk: usize = std::env::var("INK_CB_CHUNK").map_or(0, |v| {
         v.parse().unwrap_or_else(|_| {
@@ -4007,8 +4057,11 @@ fn scheduler(
                     let mut pl_props: Vec<Option<crate::prompt_lookup::Proposal>> = Vec::new();
                     let dispatch = if let Some(pl_tel) = &ds_rt.prompt_lookup {
                         let mut roles = Vec::with_capacity(need_dec.len());
+                        // Each lane's recent acceptance when it drafts, for the cost gate.
+                        let mut pl_rates: Vec<Option<f64>> = Vec::with_capacity(need_dec.len());
                         for &i in &need_dec {
-                            let a = lanes[i].job.as_ref().unwrap();
+                            let l = &mut lanes[i];
+                            let a = l.job.as_ref().unwrap();
                             let p0 = a.n_past;
                             let role = if a.n_past < a.pf_end || a.pending.is_none() || a.job.loopcd_omega != 0.0 {
                                 PlLaneRole::Blocker
@@ -4017,29 +4070,28 @@ fn scheduler(
                                 let rem_tokens = a.job.max.saturating_sub(a.gen);
                                 let think_ok = a.think.draft_ok(ds_rt.draft_k);
                                 if think_ok && rem_tokens >= 2 {
-                                    let slot = &mut pl_index[i];
-                                    if slot.0 != a.job.seq {
-                                        *slot = (a.job.seq, crate::prompt_lookup::PromptLookup::new());
-                                    }
-                                    slot.1.sync(&a.history);
-                                    let prop = slot.1.propose(&a.history, ds_rt.draft_k);
+                                    let prop = l.pl.propose(a.job.seq, &a.history, ds_rt.draft_k);
                                     let in_json = a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
                                     let matched = prop.is_some()
                                         || (!in_json
                                             && ds_rt.drafter.as_ref().is_some_and(|d| d.has_suffix_hit(&a.history, a.think.ban_token(&sp))));
                                     pl_props.push(prop);
+                                    pl_rates.push(matched.then(|| l.pl.rate()));
                                     roles.push(PlLane { lane: i, p0, kv_cap: eng.max_ctx, role: PlLaneRole::Draft { matched } });
                                     continue;
                                 }
                                 PlLaneRole::Pinned
                             };
                             pl_props.push(None);
+                            pl_rates.push(None);
                             roles.push(PlLane { lane: i, p0, kv_cap: eng.max_ctx, role });
                         }
                         let d = plan_prompt_lookup_step(&roles, ds_rt.draft_k, eng.verify_row_capacity(), eng.hgemm);
+                        let d = gate_prompt_lookup_step(d, &pl_rates, pl_gate.as_mut().expect("prompt lookup has a cost gate"), pl_tel);
                         if let DecodeStepDispatch::FallbackDecode { reason, .. } = &d {
                             match reason {
                                 VerifyFallbackReason::IneligibleLane => &pl_tel.blocked_fallbacks,
+                                VerifyFallbackReason::CostGate => &pl_tel.cost_gate_fallbacks,
                                 _ => &pl_tel.no_match_fallbacks,
                             }
                             .fetch_add(1, Ordering::Relaxed);
@@ -4084,6 +4136,8 @@ fn scheduler(
                             VerifyFallbackReason::ZeroDraftBudget => {
                                 ds_rt.telemetry.zero_draft_fallbacks.fetch_add(1, Ordering::Relaxed);
                             }
+                            // Counted in the `prompt_lookup` object only.
+                            VerifyFallbackReason::CostGate => {}
                             VerifyFallbackReason::IneligibleLane | VerifyFallbackReason::MultiSpanRequiresHgemm => {
                                 ds_rt.telemetry.ineligible_fallbacks.fetch_add(1, Ordering::Relaxed);
                             }
@@ -4647,6 +4701,10 @@ fn scheduler(
                                                         .tokens_emitted_verify
                                                         .fetch_add(n_keep as u64, Ordering::Relaxed);
                                                     if let Some(pl) = &ds_rt.prompt_lookup {
+                                                        // The cost gate's input: this request's own rounds.
+                                                        if matches!(kinds[si], SpecKind::Lookup { .. } | SpecKind::Model) {
+                                                            l.pl.record(n_acc_final, k);
+                                                        }
                                                         let acc = n_acc_final as u64;
                                                         match kinds[si] {
                                                             SpecKind::Lookup { order } => {
@@ -10207,6 +10265,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
                     draft_k: o.draft_k,
                     telemetry: Arc::new(DsparkTelemetry::with_prompt_lookup(o.draft_k, pl.clone())),
                     prompt_lookup: pl,
+                    pl_row_cost: o.pl_row_cost,
                 })
             }
             Err(e) => {
@@ -10227,6 +10286,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             draft_k: o.draft_k,
             telemetry: Arc::new(DsparkTelemetry::with_prompt_lookup(o.draft_k, Some(pl.clone()))),
             prompt_lookup: Some(pl),
+            pl_row_cost: o.pl_row_cost,
         })
     } else {
         None
@@ -19200,6 +19260,7 @@ mod tests {
             dspark: None,
             draft_k: crate::scheduler::DEFAULT_DRAFT_K,
             prompt_lookup: false,
+            pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
             full_attn_budget: None,
             sparse_topk: None,
             sparse_anchors: crate::engine::SPARSE_DEFAULT_ANCHORS,
@@ -19519,6 +19580,35 @@ mod tests {
         }
         assert_eq!(grammar_allows(&lane, &tk, &sp), grammar_allows(&reference, &tk, &sp));
         assert!(lane.tool_grammar.as_ref().unwrap().is_in_json());
+    }
+
+    /// A draft run that closes the tool call and goes on into a stop token ends the grammar-verified round at
+    /// the stop, as the commit loop would: nothing after the stop is accepted or sampled. Every token of
+    /// [`stop_tokens`] in turn, so a round that skips the check is caught.
+    #[test]
+    fn json_draft_round_ends_at_every_stop_token() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
+        let payload: Vec<u32> = tk.encode(r#"{"args":{"host":"a"}}"#, false);
+        let after = tk.encode("x", false)[0];
+        for stop in stop_tokens(&sp, tk.eos) {
+            // Drafts: the payload, `<|end_message|>`, the stop, then one more token; every row's argmax is
+            // its draft, so all of them would be accepted if the round did not stop.
+            let mut drafts = payload.clone();
+            drafts.extend([sp.end, stop, after]);
+            let rows: Vec<Vec<f32>> = (0..=drafts.len())
+                .map(|i| {
+                    let mut r = vec![-5.0f32; tk.vocab_len()];
+                    r[drafts.get(i).copied().unwrap_or(after) as usize] = 30.0;
+                    r
+                })
+                .collect();
+            let refs: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
+            let mut lane = json_lane(&tk, &sp, 0.0, 7);
+            let got = lane.verify_json_drafts(&drafts, &refs, &sp, &vocab, tk.eos).unwrap();
+            assert_eq!(got, drafts[..payload.len() + 2].to_vec(), "stop {stop}");
+        }
     }
 
     /// At temperature 1 inside a JSON string the first emitted token is distributed as masked decode's draw,
@@ -20838,6 +20928,7 @@ mod tests {
                 blocks,
                 tick: 1,
                 job: Some(active),
+                pl: Default::default(),
             }];
             eng.record_verify_keep(&[Span { lane: &lanes[0].lane, p0: P0, t: 1 + K }], K).unwrap();
 
@@ -20999,7 +21090,7 @@ mod tests {
                 history: Vec::new(),
                 track_history: false,
             };
-            let mut l = LaneS { lane, blocks, tick: 1, job: Some(active) };
+            let mut l = LaneS { lane, blocks, tick: 1, job: Some(active), pl: Default::default() };
             let metrics = Mutex::new(Counters::new(Instant::now()));
             let mut tick_seq = 2u64;
             l.fail_sampling(&eng, &mut cache, message.into(), &metrics, &mut tick_seq);
@@ -23046,6 +23137,7 @@ mod tests {
             draft_k: 3,
             telemetry: Arc::new(DsparkTelemetry::new(3)),
             prompt_lookup: None,
+            pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
         };
 
         // 126-token multi-block prompt:
@@ -23635,6 +23727,7 @@ mod tests {
             draft_k: 4,
             telemetry: Arc::new(DsparkTelemetry::with_prompt_lookup(4, Some(pl.clone()))),
             prompt_lookup: Some(pl.clone()),
+            pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
         };
         let (spec, verify, decode) = run(Some(&rt));
         assert_eq!(spec, plain, "prompt lookup must not change any lane's output");
@@ -23732,6 +23825,7 @@ mod tests {
             draft_k: 4,
             telemetry: Arc::new(DsparkTelemetry::with_prompt_lookup(4, Some(pl.clone()))),
             prompt_lookup: Some(pl.clone()),
+            pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
         };
         let (spec, spec_steps) = run(Some(&rt));
         assert_eq!(spec, plain, "drafting inside tool-call JSON must not change the output");
@@ -23739,6 +23833,369 @@ mod tests {
         assert!(h["json_lanes"].as_u64().unwrap() > 0, "no JSON drafting happened: {h}");
         assert!(h["json_accepted"].as_u64().unwrap() >= 8, "JSON drafts were not accepted: {h}");
         assert!(spec_steps < plain_steps, "{spec_steps} steps with drafting vs {plain_steps} without");
+        // Gate off it is #259's run (8 steps, as at db68d85); fully closed it still emits the same call.
+        for (cost, steps) in [(0.0, Some(8)), (4.0, None)] {
+            let (rt, _) = pl_runtime(4, cost);
+            let (out, n) = run(Some(&rt));
+            assert_eq!(out, plain, "row cost {cost}");
+            if let Some(steps) = steps {
+                assert_eq!(n, steps, "row cost {cost}");
+            }
+        }
+    }
+
+    /// One scheduler run on the stub engine (`target` decides every row's argmax): each prompt is a job
+    /// with `max` tokens at `temp` / `top_k`, run on `nlanes` lanes, and the tokens and finish reason of each.
+    /// Returns those and the verify and decode dispatch counts.
+    #[allow(clippy::type_complexity)]
+    fn run_lanes(
+        prompts: &[Vec<u32>],
+        nlanes: usize,
+        max: usize,
+        temp: f32,
+        top_k: usize,
+        target: crate::engine::TestLogitTarget,
+        rt: Option<&DsparkRuntime>,
+    ) -> (Vec<(Vec<u32>, &'static str)>, usize, usize) {
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let eng = Engine::stub_for_scheduler_dspark_test(256, tk.vocab_len(), 12, 12, target, false);
+        let (jtx, jrx) = channel::<Job>();
+        let admission = AdmissionGate::new(prompts.len(), prompts.len(), TEST_HANG_GUARD);
+        let mut rxs = Vec::new();
+        for (idx, prompt) in prompts.iter().enumerate() {
+            let (out, events) = job_events();
+            jtx.send(Job::new(
+                1 + idx as u64,
+                Instant::now(),
+                prompt.clone(),
+                max,
+                temp,
+                top_k,
+                1.0,
+                77 + idx as u64,
+                0,
+                0.0,
+                0,
+                out,
+                admission.try_acquire().unwrap(),
+            ))
+            .unwrap();
+            rxs.push(events);
+        }
+        let collector = std::thread::spawn(move || {
+            let mut outs = Vec::new();
+            for events in &rxs {
+                let mut toks = Vec::new();
+                let reason = loop {
+                    match events.recv_timeout(TEST_HANG_GUARD).unwrap() {
+                        Ev::Tok(t) => toks.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { reason, .. } => break reason,
+                        Ev::Err(e) | Ev::Failed(e) => panic!("job failed: {e}"),
+                    }
+                };
+                outs.push((toks, reason));
+            }
+            drop(jtx);
+            outs
+        });
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            nlanes,
+            jrx,
+            Arc::new(AtomicUsize::new(0)),
+            &metrics,
+            ServeBlockCache::new(),
+            None,
+            None,
+            Arc::new(SchedulerHealth::new(Instant::now())),
+            Arc::new(LiveCounters::default()),
+            rt,
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        (collector.join().unwrap(), eng.test_verify_dispatches.get(), eng.test_decode_dispatches.get())
+    }
+
+    /// The stream `pl_target` follows from position 60: repeats of `[20..=25]` with two detours, then EOS.
+    const PL_S: [u32; 25] =
+        [22, 23, 24, 25, 20, 21, 22, 23, 24, 25, 40, 41, 20, 21, 22, 23, 26, 27, 20, 21, 22, 23, 24, 25, 10];
+    fn pl_target(pos: usize) -> u32 {
+        pos.checked_sub(60).and_then(|i| PL_S.get(i).copied()).unwrap_or(10)
+    }
+    /// Three 61-token prompts: two end in a repeat of `PL_S`'s pattern (they match at once), one never matches.
+    fn pl_prompts() -> Vec<Vec<u32>> {
+        (0..3u32)
+            .map(|lane_id| {
+                if lane_id == 2 {
+                    return (0..61u32).map(|i| 44 + i).collect();
+                }
+                let mut prompt: Vec<u32> = (0..53u32).map(|i| 30 + ((i + lane_id * 7) % 40)).collect();
+                prompt.extend_from_slice(&[20, 21, 22, 23, 24, 25, 20, 21]);
+                prompt
+            })
+            .collect()
+    }
+
+    /// With `INK_PROMPT_LOOKUP` unset the scheduler is bit-identical to before prompt lookup's follow-ups
+    /// (cost gate, per-lane index retention, the shared stop list): plain decode and `--dspark` alone emit
+    /// the same tokens, finish reasons, dispatch counts and DSpark counters as the values pinned here, which
+    /// were taken on `sprint-bench/fast` at db68d85 before any of those changes. Sampled (`temp 0.8`) and
+    /// greedy runs both, so the sampler streams are covered too.
+    #[test]
+    fn prompt_lookup_unset_is_bit_identical_to_the_pinned_base() {
+        let tk = Tokenizer::for_test();
+        let n_vocab = tk.vocab_len();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("test-scratch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("pl-unset-dspark-{}.gguf", std::process::id()));
+        crate::dspark::write_suffix_dspark_gguf(&path, n_vocab, 64, 4).unwrap();
+        let drafter = crate::dspark::DsparkDrafter::load(&path, n_vocab, 64, 20).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let ds_tel = Arc::new(DsparkTelemetry::new(3));
+        let ds_rt = DsparkRuntime { drafter: Some(drafter), draft_k: 3, telemetry: ds_tel.clone(), prompt_lookup: None, pl_row_cost: 0.0 };
+        let prompts = pl_prompts();
+        let mut got = Vec::new();
+        // The stub engine has no GPU rejection kernel, so `--dspark` runs take the CPU path (`top_k = 65`).
+        let runs = [
+            (0.0f32, None, 30usize),
+            (1e-3, None, 30),
+            (1e-3, Some(&ds_rt), 30),
+            (0.8, None, 30),
+            (0.8, Some(&ds_rt), 30),
+            (1e-3, None, 12),
+            (1e-3, Some(&ds_rt), 12),
+        ];
+        for (temp, rt, max) in runs {
+            let (outs, verify, decode) = run_lanes(&prompts, 3, max, temp, 65, pl_target, rt);
+            let n = PL_S.len().min(max);
+            for (toks, _) in &outs {
+                assert_eq!(toks.as_slice(), &PL_S[..n], "temp {temp}, dspark {}, max {max}", rt.is_some());
+            }
+            let reasons: Vec<&str> = outs.iter().map(|o| o.1).collect();
+            got.push(format!("temp={temp} dspark={} max={max} verify={verify} decode={decode} {reasons:?}", rt.is_some()));
+        }
+        let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        got.push(format!(
+            "dspark verify_steps={} proposed={} accepted={} emitted={}",
+            ld(&ds_tel.verify_steps),
+            ld(&ds_tel.draft_tokens_proposed),
+            ld(&ds_tel.draft_tokens_accepted),
+            ld(&ds_tel.tokens_emitted_verify)
+        ));
+        let want = [
+            r#"temp=0 dspark=false max=30 verify=0 decode=24 ["stop", "stop", "stop"]"#,
+            r#"temp=0.001 dspark=false max=30 verify=0 decode=24 ["stop", "stop", "stop"]"#,
+            r#"temp=0.001 dspark=true max=30 verify=7 decode=12 ["stop", "stop", "stop"]"#,
+            r#"temp=0.8 dspark=false max=30 verify=0 decode=24 ["stop", "stop", "stop"]"#,
+            r#"temp=0.8 dspark=true max=30 verify=10 decode=11 ["stop", "stop", "stop"]"#,
+            r#"temp=0.001 dspark=false max=12 verify=0 decode=11 ["length", "length", "length"]"#,
+            r#"temp=0.001 dspark=true max=12 verify=4 decode=7 ["length", "length", "length"]"#,
+            "dspark verify_steps=39 proposed=115 accepted=86 emitted=125",
+        ];
+        assert_eq!(got, want);
+    }
+
+    /// A prompt-lookup runtime with no drafter weights at draft length `k` and cost-gate row price `row_cost`.
+    fn pl_runtime(k: usize, row_cost: f64) -> (DsparkRuntime, Arc<PromptLookupTelemetry>) {
+        let pl = Arc::new(PromptLookupTelemetry::new());
+        let rt = DsparkRuntime {
+            drafter: None,
+            draft_k: k,
+            telemetry: Arc::new(DsparkTelemetry::with_prompt_lookup(k, Some(pl.clone()))),
+            prompt_lookup: Some(pl.clone()),
+            pl_row_cost: row_cost,
+        };
+        (rt, pl)
+    }
+
+    /// The cost gate in the scheduler. Off (`INK_PL_ROW_COST=0`), the 3-lane run is #259's to the counter: the
+    /// verify and decode dispatch counts and the whole `prompt_lookup` health object match the values taken on
+    /// `sprint-bench/fast` at db68d85. At a row price no draft can pay for, the gate sends steps to decode (and
+    /// probes every `PROBE_EVERY`), and at the default price it may shorten `k`; output is token-identical to plain
+    /// decode at every price.
+    #[test]
+    fn scheduler_prompt_lookup_cost_gate_off_is_259_and_on_is_lossless() {
+        let prompts = pl_prompts();
+        let (plain, plain_verify, _) = run_lanes(&prompts, 3, 30, 1e-3, 65, pl_target, None);
+        assert_eq!(plain_verify, 0);
+        let (rt, pl) = pl_runtime(4, 0.0);
+        let (off, verify, decode) = run_lanes(&prompts, 3, 30, 1e-3, 65, pl_target, Some(&rt));
+        assert_eq!(off, plain, "gate off: output");
+        assert_eq!((verify, decode), (9, 5), "gate off: dispatches as at db68d85");
+        let mut h = prompt_lookup_health(&pl);
+        let gate = (h.as_object_mut().unwrap().remove("cost_gate_fallbacks"), h.as_object_mut().unwrap().remove("cost_gate_shortened"));
+        assert_eq!(gate, (Some(json!(0)), Some(json!(0))));
+        assert_eq!(
+            h,
+            json!({"accept_len_hist":[0,5,0,7,4,0,0,0,0],"acceptance_rate":0.65625,"accepted":42,"blocked_fallbacks":0,
+                "dspark_fallback_lanes":0,"enabled":true,"filler_accepted":0,"filler_lanes":5,"json_accepted":0,"json_lanes":0,
+                "match_len_hist":[0,9,0,2,0,3,0,0,2],"matched_lanes":16,"matches_per_step":1.7777777777777777,
+                "no_match_fallbacks":5,"pinned_lanes":0,"proposed":64,"verify_steps":9}),
+            "gate off: the prompt_lookup counters as at db68d85"
+        );
+
+        let (rt, pl) = pl_runtime(4, 4.0);
+        let (dear, verify, decode) = run_lanes(&prompts, 3, 30, 1e-3, 65, pl_target, Some(&rt));
+        assert_eq!(dear, plain, "gate closed: output");
+        let h = prompt_lookup_health(&pl);
+        assert!(h["cost_gate_fallbacks"].as_u64().unwrap() >= u64::from(crate::prompt_lookup::PROBE_EVERY), "{h}");
+        assert!(verify >= 1, "the probe verifies after PROBE_EVERY declines: {h}");
+        assert!(verify + decode > 9 + 5, "a closed gate decodes more steps: {verify} + {decode}");
+
+        let (rt, _pl) = pl_runtime(4, crate::prompt_lookup::DEFAULT_ROW_COST);
+        let (dflt, verify, decode) = run_lanes(&prompts, 3, 30, 1e-3, 65, pl_target, Some(&rt));
+        assert_eq!(dflt, plain, "default gate: output");
+        assert!(verify > 0 && verify + decode < PL_S.len(), "the default gate still drafts: {verify} + {decode}");
+    }
+
+    /// Per-lane index retention across requests: two identical requests in turn on one lane behave exactly as
+    /// the first does alone (same dispatches, twice the counters), so the second starts from a fresh index and a
+    /// fresh acceptance estimate, never from the first's; and a released lane holds no index memory.
+    #[test]
+    fn scheduler_prompt_lookup_lane_reuse_starts_each_request_fresh() {
+        let one = vec![pl_prompts()[0].clone()];
+        let two = vec![one[0].clone(), one[0].clone()];
+        let (plain, _, _) = run_lanes(&one, 1, 30, 1e-3, 65, pl_target, None);
+        let (rt1, pl1) = pl_runtime(4, crate::prompt_lookup::DEFAULT_ROW_COST);
+        let (a, v1, d1) = run_lanes(&one, 1, 30, 1e-3, 65, pl_target, Some(&rt1));
+        let (rt2, pl2) = pl_runtime(4, crate::prompt_lookup::DEFAULT_ROW_COST);
+        let (b, v2, d2) = run_lanes(&two, 1, 30, 1e-3, 65, pl_target, Some(&rt2));
+        assert_eq!(a, plain);
+        assert_eq!(b, vec![plain[0].clone(), plain[0].clone()]);
+        assert!(v1 > 0, "the request drafted");
+        assert_eq!((v2, d2), (2 * v1, 2 * d1), "the second request on the lane replays the first exactly");
+        let (h1, h2) = (prompt_lookup_health(&pl1), prompt_lookup_health(&pl2));
+        for key in ["matched_lanes", "proposed", "accepted", "cost_gate_fallbacks", "cost_gate_shortened"] {
+            assert_eq!(h2[key].as_u64().unwrap(), 2 * h1[key].as_u64().unwrap(), "{key}: {h1} vs {h2}");
+        }
+
+        // The same with a request whose drafts keep missing, so the gate closes on it: the next request on the
+        // lane starts from the prior again, not from the closed estimate.
+        fn miss_target(pos: usize) -> u32 {
+            // The prompt is `20..60` in order; the reply walks it in steps of 7, so every order-1 draft misses.
+            20 + ((pos.saturating_sub(39) * 7) % 40) as u32
+        }
+        let miss = vec![(20..60u32).collect::<Vec<u32>>()];
+        let miss2 = vec![miss[0].clone(), miss[0].clone()];
+        let (plain_miss, _, _) = run_lanes(&miss, 1, 60, 1e-3, 65, miss_target, None);
+        let (rt1, pl1) = pl_runtime(4, crate::prompt_lookup::DEFAULT_ROW_COST);
+        let (a, v1, d1) = run_lanes(&miss, 1, 60, 1e-3, 65, miss_target, Some(&rt1));
+        let (rt2, pl2) = pl_runtime(4, crate::prompt_lookup::DEFAULT_ROW_COST);
+        let (b, v2, d2) = run_lanes(&miss2, 1, 60, 1e-3, 65, miss_target, Some(&rt2));
+        assert_eq!(a, plain_miss);
+        assert_eq!(b, vec![plain_miss[0].clone(), plain_miss[0].clone()]);
+        let (h1, h2) = (prompt_lookup_health(&pl1), prompt_lookup_health(&pl2));
+        assert!(h1["cost_gate_fallbacks"].as_u64().unwrap() > 0, "the gate closed on the missing drafts: {h1}");
+        assert_eq!((v2, d2), (2 * v1, 2 * d1), "{h1} vs {h2}");
+        for key in ["matched_lanes", "proposed", "accepted", "cost_gate_fallbacks"] {
+            assert_eq!(h2[key].as_u64().unwrap(), 2 * h1[key].as_u64().unwrap(), "{key}: {h1} vs {h2}");
+        }
+
+        // Release frees the index: a lane whose request leaves holds no table and no owner.
+        let tk = Tokenizer::for_test();
+        let sp = test_sp(&tk);
+        let eng = Engine::stub_for_scheduler_dspark_test(256, tk.vocab_len(), 12, 12, pl_target, false);
+        let mut l = LaneS {
+            lane: Lane::new_blocked(&eng, eng.max_ctx),
+            blocks: LaneBlockState::default(),
+            tick: 0,
+            job: Some(json_lane(&tk, &sp, 0.0, 1)),
+            pl: Default::default(),
+        };
+        let hist: Vec<u32> = (0..200u32).map(|i| 20 + i % 7).collect();
+        assert!(l.pl.propose(1, &hist, 4).is_some());
+        assert!(l.pl.table_bytes() > 0);
+        let mut cache = ServeBlockCache::new();
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        let mut tick = 1u64;
+        assert!(l.release_job(&eng, &mut cache, &metrics, &mut tick).is_some());
+        assert_eq!((l.pl.owner(), l.pl.table_bytes()), (None, 0), "the released lane kept its request's index");
+    }
+
+    /// A stop token or the reply budget inside an accepted draft run: the lane ends exactly where plain decode
+    /// ends (same tokens, same finish reason), never emitting an accepted draft past the stop or the budget.
+    #[test]
+    fn scheduler_prompt_lookup_stops_inside_accepted_drafts_like_plain_decode() {
+        let tk = Tokenizer::for_test();
+        let sp = test_sp(&tk);
+        // The prompt holds `20 21 22 23 24 <stop> 25` earlier and ends in `20 21`; the target continues
+        // `22 23 24 <stop>`, so the lookup draft `22 23 24 <stop> 25` is accepted up to the stop.
+        for stop in stop_tokens(&sp, tk.eos) {
+            static STOP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            STOP.store(stop, Ordering::Relaxed);
+            fn target(pos: usize) -> u32 {
+                // The prompt is 40 tokens; the first generated token is the target at position 39.
+                match pos.checked_sub(39) {
+                    Some(0) => 22,
+                    Some(1) => 23,
+                    Some(2) => 24,
+                    Some(3) => STOP.load(Ordering::Relaxed),
+                    _ => 99,
+                }
+            }
+            let mut prompt: Vec<u32> = (0..30u32).map(|i| 50 + i).collect();
+            prompt.extend_from_slice(&[20, 21, 22, 23, 24, stop, 25, 30]);
+            prompt.extend_from_slice(&[20, 21]);
+            assert_eq!(prompt.len(), 40);
+            for max in [30, 3, 2] {
+                let ps = vec![prompt.clone()];
+                let (plain, _, _) = run_lanes(&ps, 1, max, 1e-3, 65, target, None);
+                let (rt, pl) = pl_runtime(4, 0.0);
+                let (spec, verify, _) = run_lanes(&ps, 1, max, 1e-3, 65, target, Some(&rt));
+                assert_eq!(spec, plain, "stop {stop}, max {max}");
+                let want: Vec<u32> = [22, 23, 24, stop][..max.min(4)].to_vec();
+                assert_eq!(plain[0].0, want, "stop {stop}, max {max}");
+                assert_eq!(plain[0].1, if max >= 4 { "stop" } else { "length" });
+                if max >= 4 {
+                    // The first token is a guided decode; then `23 24 <stop>` is drafted and accepted up to the stop.
+                    let h = prompt_lookup_health(&pl);
+                    assert!(verify > 0 && h["accepted"].as_u64().unwrap() >= 2, "stop {stop}: the draft ran: {h}");
+                }
+            }
+        }
+    }
+
+    /// `gate_prompt_lookup_step` applies the gate's decision to the planned step: the verify runs at the gate's
+    /// `k` (counted as shortened when below the planner's), a decline decodes every planned lane, and a planned
+    /// fallback passes through untouched.
+    #[test]
+    fn gate_prompt_lookup_step_applies_the_gates_k() {
+        use crate::scheduler::{DecodeStepDispatch, VerifyFallbackReason};
+        let tel = PromptLookupTelemetry::new();
+        let verify = |k| DecodeStepDispatch::Verify { lanes: vec![0, 1], k, decode_lanes: Vec::new() };
+        let mut g = crate::prompt_lookup::CostGate::new(crate::prompt_lookup::DEFAULT_ROW_COST);
+        // Two lanes at 0.3: k = 1 pays (0.6 > 0.25), each further row costs more than it returns.
+        let d = gate_prompt_lookup_step(verify(4), &[Some(0.3), Some(0.3)], &mut g, &tel);
+        assert_eq!(d, verify(1));
+        assert_eq!(tel.cost_gate_shortened.load(Ordering::Relaxed), 1);
+        // Strong lanes keep the planner's k (never above it), and that is not counted as shortened.
+        let d = gate_prompt_lookup_step(verify(2), &[Some(0.95), Some(0.95)], &mut g, &tel);
+        assert_eq!(d, verify(2));
+        assert_eq!(tel.cost_gate_shortened.load(Ordering::Relaxed), 1);
+        // Weak lanes decode, every planned lane.
+        let d = gate_prompt_lookup_step(verify(4), &[Some(0.05), None], &mut g, &tel);
+        assert_eq!(d, DecodeStepDispatch::FallbackDecode { lanes: vec![0, 1], reason: VerifyFallbackReason::CostGate });
+        let fb = DecodeStepDispatch::FallbackDecode { lanes: vec![0, 1], reason: VerifyFallbackReason::ZeroDraftBudget };
+        assert_eq!(gate_prompt_lookup_step(fb.clone(), &[None, None], &mut g, &tel), fb);
+    }
+
+    /// The stop list is one definition: decode, verify and the grammar-verified round all end on exactly these.
+    #[test]
+    fn stop_tokens_is_the_one_stop_list() {
+        let tk = Tokenizer::for_test();
+        let sp = test_sp(&tk);
+        let s = stop_tokens(&sp, tk.eos);
+        assert_eq!(s, [tk.eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool]);
+        let mut d = s.to_vec();
+        d.sort_unstable();
+        d.dedup();
+        assert_eq!(d.len(), s.len(), "no token twice: {s:?}");
     }
 
     #[test]
@@ -23760,6 +24217,7 @@ mod tests {
             draft_k: 3,
             telemetry: telemetry.clone(),
             prompt_lookup: None,
+            pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
         };
         let (mut cx, _unused_rx) = admission_test_ctx_with(4, 4, TEST_HANG_GUARD, 2);
         cx.dspark_telemetry = Some(telemetry.clone());
@@ -24033,6 +24491,7 @@ mod tests {
             draft_k: 3,
             telemetry: telemetry.clone(),
             prompt_lookup: None,
+            pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
         };
         (ds_rt, telemetry)
     }
@@ -25546,7 +26005,7 @@ mod tests {
             let json_toks = tk.encode(r#"{"name":"run","args":{"cmd":"ls"}}"#, false);
             raw.extend(&json_toks);
             raw.extend([sp.end, sp.end_sampling]);
-            let stop = [eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool];
+            let stop = stop_tokens(&sp, eos);
             let mut reason = "length";
             for t in raw {
                 if active.tool_grammar.as_ref().is_some_and(|g| g.is_in_json()) {

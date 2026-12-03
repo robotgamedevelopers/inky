@@ -448,6 +448,17 @@ fn ink_prompt_lookup(value: Result<String, std::env::VarError>) -> Result<bool, 
     Ok(ink_switch("INK_PROMPT_LOOKUP", value, parse)?.unwrap_or(false))
 }
 
+/// `INK_PL_ROW_COST`: internal experiment switch (AGENTS.md rule 2). The prompt-lookup cost gate's price of one
+/// extra verify row per lane, as a share of a 1-token decode step: a number in `0..=4`, `0` turning the gate
+/// off (every planned verify runs at the full `k`). Unset, `prompt_lookup::DEFAULT_ROW_COST`.
+fn ink_pl_row_cost(value: Result<String, std::env::VarError>) -> Result<f64, String> {
+    let parse = |name: &str, value: &str| match value.trim().parse::<f64>() {
+        Ok(c) if (0.0..=4.0).contains(&c) => Ok(c),
+        _ => Err(format!("{name} must be a number from 0 to 4")),
+    };
+    Ok(ink_switch("INK_PL_ROW_COST", value, parse)?.unwrap_or(prompt_lookup::DEFAULT_ROW_COST))
+}
+
 /// `INK_QUEUE_WAIT_SECS`: internal experiment switch (AGENTS.md rule 2). Wall-clock wait in seconds
 /// (1..=86400) in the admission queue before returning 429; unset, 300 s (`DEFAULT_QUEUE_WAIT_SECS`).
 fn ink_queue_wait_secs(value: Result<String, std::env::VarError>) -> Result<std::time::Duration, String> {
@@ -483,6 +494,7 @@ fn apply_ink_switches(
     o.queue_wait = ink_queue_wait_secs(read("INK_QUEUE_WAIT_SECS"))?;
     o.gpu_step_timeout = ink_gpu_step_timeout_secs(read("INK_GPU_STEP_TIMEOUT_SECS"))?;
     o.prompt_lookup = ink_prompt_lookup(read("INK_PROMPT_LOOKUP"))?;
+    o.pl_row_cost = ink_pl_row_cost(read("INK_PL_ROW_COST"))?;
     check_draft_k(o.draft_k, o.prompt_lookup, o.dspark.is_some())?;
     Ok(())
 }
@@ -778,6 +790,7 @@ fn parse_serve(
         dspark: None,
         draft_k: scheduler::DEFAULT_DRAFT_K,
         prompt_lookup: false,
+        pl_row_cost: prompt_lookup::DEFAULT_ROW_COST,
         full_attn_budget: None,
         sparse_topk: Some(USER_DEFAULT_SPARSE_TOPK),
         sparse_anchors: USER_DEFAULT_SPARSE_ANCHORS,
@@ -1520,6 +1533,21 @@ mod cli_tests {
         assert!(pl_env(&["--draft-k", "5"], "0").err().unwrap().contains("between 1 and 4"));
         assert!(pl_env(&["--dspark", "mtp.gguf", "--draft-k", "4"], "1").unwrap().prompt_lookup);
         assert!(pl_env(&[], "yes").err().unwrap().contains("INK_PROMPT_LOOKUP must be 0 or 1"));
+        // INK_PL_ROW_COST: unset is the default price, 0 turns the gate off, out of range is refused.
+        let cost_env = |v: Option<&str>| -> Result<f64, String> {
+            let mut o = serve_args(&[])?;
+            apply_ink_switches(&mut o, |name| match (name, v) {
+                ("INK_PL_ROW_COST", Some(v)) => Ok(v.to_string()),
+                _ => Err(std::env::VarError::NotPresent),
+            })?;
+            Ok(o.pl_row_cost)
+        };
+        assert_eq!(cost_env(None).unwrap(), prompt_lookup::DEFAULT_ROW_COST);
+        assert_eq!(cost_env(Some("0")).unwrap(), 0.0);
+        assert_eq!(cost_env(Some("0.25")).unwrap(), 0.25);
+        for bad in ["-0.1", "5", "nan", "inf", "cheap"] {
+            assert!(cost_env(Some(bad)).err().unwrap().contains("INK_PL_ROW_COST must be a number from 0 to 4"), "{bad}");
+        }
         // Prompt lookup leaves the default sparse top-k on (DSpark turns it off).
         assert_eq!(pl.sparse_topk, serve_args(&[]).unwrap().sparse_topk);
         let spilled = serve_args(&["--spill-dir", "spill-out", "--max-spill-bytes", "1048576", "--kv8"]).unwrap();
