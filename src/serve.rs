@@ -23195,24 +23195,12 @@ mod tests {
                 }
             }
             assert_eq!(prefill, vec![22], "prefill emission");
-            // Cancel during the verify wait, and keep the receiver so a later decode token is visible.
+            // Cancel during the verify wait. The receiver stays open until the scheduler has exited.
             ev_peel.state.cancelled.store(true, Ordering::Release);
             release.0.setSignaledValue(1);
             let verify_toks = collect_until_done(&ev_verify);
-            let mut after = Vec::new();
-            loop {
-                match ev_peel.rx.try_recv() {
-                    Ok(Ev::Alive) => {}
-                    Ok(Ev::Tok(t)) => after.push(t),
-                    Ok(Ev::Done { .. }) => panic!("peeled lane finished after cancel"),
-                    Ok(Ev::Err(e) | Ev::Failed(e)) => panic!("peeled lane failed after cancel: {e}"),
-                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-                }
-            }
-            assert!(after.is_empty(), "post-cancel decode token: {after:?}");
-            drop(ev_peel);
             drop(jtx);
-            verify_toks
+            (verify_toks, ev_peel)
         });
         let metrics = Mutex::new(Counters::new(Instant::now()));
         scheduler(
@@ -23233,7 +23221,20 @@ mod tests {
             None,
             None,
         );
-        let verify_toks = controller.join().unwrap();
+        let (verify_toks, ev_peel) = controller.join().unwrap();
+        // The scheduler has returned. A late peel token would still be in this receiver.
+        let mut after = Vec::new();
+        loop {
+            match ev_peel.rx.try_recv() {
+                Ok(Ev::Alive) => {}
+                Ok(Ev::Tok(t)) => after.push(t),
+                Ok(Ev::Done { .. }) => panic!("peeled lane finished after cancel"),
+                Ok(Ev::Err(e) | Ev::Failed(e)) => panic!("peeled lane failed after cancel: {e}"),
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        assert!(after.is_empty(), "post-cancel decode token: {after:?}");
+        drop(ev_peel);
         assert_eq!(&verify_toks[..1], &[22]);
         assert_eq!(&verify_toks[1..], &[23, 24, 25, 10]);
         assert_eq!(eng.test_verify_dispatches.get(), 1);
