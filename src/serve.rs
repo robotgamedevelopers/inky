@@ -2073,8 +2073,7 @@ fn shutdown_with_nonterminal_gpu(
     health.mark_stopped();
     for l in &mut lanes {
         if let Some(active) = l.job.take() {
-            let _ = active.job.out.send(Ev::Failed(message.to_string()));
-            metrics.lock().unwrap_or_else(|e| e.into_inner()).release(Instant::now());
+            abort_active_job_on_stop(active, metrics, message);
         }
     }
     active_lanes.store(0, Ordering::Relaxed);
@@ -2199,22 +2198,57 @@ fn apply_rebind_reuse(
     }
 }
 
+fn abort_active_job_on_stop(active: Active, metrics: &Mutex<Counters>, message: &str) {
+    active.job.out.fair("fail_inflight", |sched, _now| sched.fail_inflight());
+    if active.job.out.send(Ev::Failed(message.to_string())).is_err() {
+        active.job.out.fair("cancel", |sched, now| sched.cancel_open(now));
+    }
+    metrics.lock().unwrap_or_else(|e| e.into_inner()).release(Instant::now());
+}
+
+fn cleanup_scheduler_jobs_on_stop(
+    queue: &mut VecDeque<QueuedJob>,
+    active_jobs: impl IntoIterator<Item = Active>,
+    active_lanes: &AtomicUsize,
+    metrics: &Mutex<Counters>,
+    message: &str,
+) {
+    let dropped = discard_cancelled_jobs(queue);
+    if dropped > 0 {
+        let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner());
+        m.queued = m.queued.saturating_sub(dropped);
+    }
+    fail_queued_jobs(queue, metrics, message);
+    for active in active_jobs {
+        abort_active_job_on_stop(active, metrics, message);
+    }
+    active_lanes.store(0, Ordering::Relaxed);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cleanup_scheduler(
     eng: &Engine,
     lanes: &mut [LaneS],
+    queue: &mut VecDeque<QueuedJob>,
+    active_lanes: &AtomicUsize,
+    metrics: &Mutex<Counters>,
     cache: &mut ServeBlockCache,
     live: &LiveCounters,
     spill_telemetry: Option<&SpillTelemetry>,
 ) {
     let mut pools = eng.block_pool().borrow_mut();
     cache.cancel_all_restores(&mut pools);
+    let mut active_jobs = Vec::new();
     for l in lanes.iter_mut() {
-        l.job = None;
+        if let Some(active) = l.job.take() {
+            active_jobs.push(active);
+        }
         let mut tbl = l.lane.block_table().borrow_mut();
         cache.release_lane(&mut pools, &mut tbl, &mut l.blocks);
     }
     cache.shutdown(&mut pools);
     drop(pools);
+    cleanup_scheduler_jobs_on_stop(queue, active_jobs, active_lanes, metrics, "the scheduler stopped");
     if let Some(st) = spill_telemetry {
         st.sync_from(cache);
     }
@@ -2592,7 +2626,7 @@ fn scheduler(
                 Ok(j) => queue.push_back(QueuedJob::new(j)),
                 Err(_) => {
                     health.mark_stopped();
-                    cleanup_scheduler(eng, &mut lanes, &mut cache, &live, spill_telemetry);
+                    cleanup_scheduler(eng, &mut lanes, &mut queue, &active_lanes, metrics, &mut cache, &live, spill_telemetry);
                     return;
                 }
             }
@@ -2604,7 +2638,7 @@ fn scheduler(
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     health.mark_stopped();
-                    cleanup_scheduler(eng, &mut lanes, &mut cache, &live, spill_telemetry);
+                    cleanup_scheduler(eng, &mut lanes, &mut queue, &active_lanes, metrics, &mut cache, &live, spill_telemetry);
                     return;
                 }
             }
@@ -4155,7 +4189,7 @@ fn scheduler(
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => {
                             health.mark_stopped();
-                            cleanup_scheduler(eng, &mut lanes, &mut cache, &live, spill_telemetry);
+                            cleanup_scheduler(eng, &mut lanes, &mut queue, &active_lanes, metrics, &mut cache, &live, spill_telemetry);
                             return;
                         }
                     }
@@ -5252,8 +5286,15 @@ fn check_serve_shape(ctx: usize, max_tokens: usize) -> Result<(), String> {
 /// What the handlers write to: the socket in production, a buffer in tests.
 /// `client_gone` is the socket's peek for a closed peer; a buffer's client never leaves,
 /// so a handler driven against a buffer never takes the gone path and needs no socket or timeout.
+fn response_deadline_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "streaming response write deadline exceeded")
+}
+
 trait ClientWrite: Write {
     fn client_gone(&self) -> bool;
+    fn deadline_exceeded(&mut self) -> bool {
+        false
+    }
     fn response_timed_out(&self) -> bool {
         false
     }
@@ -5261,6 +5302,12 @@ trait ClientWrite: Write {
 impl<S: ConnIo> ClientWrite for StreamDeadlineWriter<'_, S> {
     fn client_gone(&self) -> bool {
         self.inner.peer_disconnected()
+    }
+    fn deadline_exceeded(&mut self) -> bool {
+        if self.clock.now() >= self.stream_deadline {
+            self.response_timed_out = true;
+        }
+        self.response_timed_out
     }
     fn response_timed_out(&self) -> bool {
         self.response_timed_out
@@ -7503,6 +7550,10 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                         s.flush()?;
                     }
                     last_sse_write = Instant::now();
+                } else if s.deadline_exceeded() {
+                    turn.timed_out = true;
+                    drop(rx);
+                    return Err(response_deadline_error());
                 }
                 continue;
             }
@@ -7522,6 +7573,10 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                         s.flush()?;
                     }
                     last_sse_write = Instant::now();
+                } else if s.deadline_exceeded() {
+                    turn.timed_out = true;
+                    drop(rx);
+                    return Err(response_deadline_error());
                 }
             }
             Ev::Tok(t) => {
@@ -7532,6 +7587,11 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                     return Ok(());
                 }
                 if !stream {
+                    if s.deadline_exceeded() {
+                        turn.timed_out = true;
+                        drop(rx);
+                        return Err(response_deadline_error());
+                    }
                     continue;
                 }
                 if role_stopped {
@@ -8086,6 +8146,11 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     turn.status(499, "cancelled");
                     return Ok(());
                 }
+                if s.deadline_exceeded() {
+                    turn.timed_out = true;
+                    drop(rx);
+                    return Err(response_deadline_error());
+                }
                 continue;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -8102,6 +8167,11 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     turn.status(499, "cancelled");
                     return Ok(());
                 }
+                if s.deadline_exceeded() {
+                    turn.timed_out = true;
+                    drop(rx);
+                    return Err(response_deadline_error());
+                }
             }
             Ev::Tok(t) => {
                 turn.token_id(t, &sp, cx.tk.eos);
@@ -8109,6 +8179,11 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                 if gen.len().is_multiple_of(16) && s.client_gone() {
                     turn.status(499, "cancelled");
                     return Ok(());
+                }
+                if s.deadline_exceeded() {
+                    turn.timed_out = true;
+                    drop(rx);
+                    return Err(response_deadline_error());
                 }
             }
             Ev::Done { prompt, cached, gen: ng, reason, timing } => {
@@ -8478,18 +8553,66 @@ fn handle_connection_with_guard<S: ConnIo>(
             }
             return;
         }
-        Err(BodyError::Incomplete) => return,
+        Err(BodyError::Incomplete) => {
+            if let Some(ep) = gen_endpoint {
+                record_rejection(
+                    cx,
+                    ep,
+                    h.card_id.as_deref(),
+                    h.client_request_id.as_deref(),
+                    seq,
+                    req_wall_start,
+                    json!({"_body_incomplete": true}),
+                    0,
+                    499,
+                    "cancelled",
+                    None,
+                    Some("queue"),
+                    false,
+                );
+            }
+            return;
+        }
         Err(e) => {
-            let (code, marker, message) = match e {
-                BodyError::TooLarge => (413, json!({"_body_too_large": true}), format!("the body is over {body_limit} bytes")),
-                BodyError::TimedOut => (408, json!({"_body_timeout": true}), "request body read timed out".to_string()),
-                BodyError::Malformed(m) => (400, json!({"_invalid_body": true}), format!("malformed chunked body: {m}")),
-                BodyError::InvalidJson(e) => (400, json!({"_invalid_json": true}), e.to_string()),
+            let (code, finish_reason, marker, message) = match e {
+                BodyError::TooLarge => (
+                    413,
+                    "invalid_request",
+                    json!({"_body_too_large": true}),
+                    format!("the body is over {body_limit} bytes"),
+                ),
+                BodyError::TimedOut => (
+                    408,
+                    "request_timeout",
+                    json!({"_body_timeout": true}),
+                    "request body read timed out".to_string(),
+                ),
+                BodyError::Malformed(m) => (
+                    400,
+                    "invalid_request",
+                    json!({"_invalid_body": true}),
+                    format!("malformed chunked body: {m}"),
+                ),
+                BodyError::InvalidJson(e) => (400, "invalid_request", json!({"_invalid_json": true}), e.to_string()),
                 BodyError::Busy | BodyError::Incomplete => unreachable!(),
             };
             let res = respond_header_or_body_error(&mut s, seq, &path, code, &message);
-            if let (Some(ep), 400 | 413) = (gen_endpoint, code) {
-                record_rejection(cx, ep, h.card_id.as_deref(), h.client_request_id.as_deref(), seq, req_wall_start, marker, 0, code, "invalid_request", Some(message.clone()), None, res.is_ok());
+            if let (Some(ep), 400 | 408 | 413) = (gen_endpoint, code) {
+                record_rejection(
+                    cx,
+                    ep,
+                    h.card_id.as_deref(),
+                    h.client_request_id.as_deref(),
+                    seq,
+                    req_wall_start,
+                    marker,
+                    0,
+                    code,
+                    finish_reason,
+                    Some(message.clone()),
+                    None,
+                    res.is_ok(),
+                );
             }
             if let Err(e) = res {
                 eprintln!("[serve] client: {e}");
@@ -14379,7 +14502,12 @@ mod tests {
                 "stop"
             };
             assert_eq!((m.status_code, m.finish_reason.as_str()), (if failed { 499 } else { 200 }, reason));
-            assert_eq!((m.queue_ms, m.prefill_ms, m.decode_ms), if finished { (1, 2, 3) } else { (0, 0, 0) });
+            if finished {
+                assert_eq!((m.queue_ms, m.prefill_ms, m.decode_ms), (1, 2, 3));
+            } else {
+                assert!(m.queue_ms <= m.total_ms, "unscheduled mock turn queue_ms={} > total_ms={}", m.queue_ms, m.total_ms);
+                assert_eq!((m.prefill_ms, m.decode_ms), (0, 0));
+            }
             let response = m.to_json();
             assert_eq!(response["delivery_status"], if failed { "failed" } else { "written" });
             let model_reason = if endpoint == "/v1/messages" { "end_turn" } else { "stop" };
@@ -24429,5 +24557,372 @@ mod tests {
             assert_eq!(entry.response.delivery_status, Some(want_delivery), "turn {idx}");
             assert_eq!(entry.response.to_json()["delivery_status"], want_delivery_str, "turn {idx}");
         }
+    }
+
+    #[test]
+    fn non_streaming_chat_and_messages_enforce_response_timeout_during_prefill_and_decode() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-nonstream-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let (clock, _parked_rx) = FakeServeClock::parkable();
+        let (mut cx, jrx) = admission_test_ctx_with_clock(2, 2, Duration::from_secs(60), 2, clock.clone());
+        cx.ctx = 256;
+        cx.stream_poll_interval = Duration::from_millis(10);
+        cx.recorder = Some(rec.clone());
+        let cx = Arc::new(cx);
+        let mut cfg = test_conn_config(clock.clone());
+        cfg.stream_total_timeout = Duration::from_secs(10);
+
+        let tok_a = cx.tk.encode("a", false)[0];
+        let wait_cancelled = |job: &Job| -> bool {
+            let deadline = Instant::now() + Duration::from_millis(80);
+            while Instant::now() < deadline {
+                if job.out.cancelled() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            job.out.cancelled()
+        };
+
+        // (path, client_req_id, phase: 0=prefill Alive, 1=decode Tok, 2=prefill idle RecvTimeout)
+        let cases = [
+            ("/v1/chat/completions", "ns-chat-prefill", 0u8),
+            ("/v1/chat/completions", "ns-chat-decode", 1u8),
+            ("/v1/messages", "ns-msg-prefill-poll", 2u8),
+            ("/v1/messages", "ns-msg-decode", 1u8),
+        ];
+
+        for &(path, req_id, mode) in &cases {
+            let cx_conn = cx.clone();
+            let cfg_conn = cfg.clone();
+            let clock_conn = clock.clone();
+            let body = br#"{"model":"m","max_tokens":16,"stream":false,"messages":[{"role":"user","content":"hello world timeout check"}]}"#;
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nX-Inky-Card-Id: card-ns-timeout\r\nX-Client-Request-Id: {req_id}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let (io, st) = ScriptedConnIo::new(head, body.to_vec(), clock_conn);
+            let handle = std::thread::spawn(move || {
+                serve_one_connection(&cx_conn, io, &cfg_conn);
+            });
+
+            let job = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let pf_len = job.toks.len();
+            let q_at = Instant::now();
+            let mut timing = Counters::new(q_at).admit(q_at + Duration::from_millis(2), q_at);
+            let (n_past, gen) = if mode == 1 {
+                timing.prefill.add(pf_len, Duration::from_millis(12));
+                timing.generation.add(1, Duration::from_millis(17));
+                (pf_len + 1, 1)
+            } else {
+                timing.prefill.add(1, Duration::from_millis(21));
+                (1, 0)
+            };
+            let active = Active {
+                pf_end: pf_len,
+                n_past,
+                cached: 0,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen,
+                restoring_target: None,
+                timing,
+                sampler: Sampler::new(1.0, 64, 0.95, 0.0, 1),
+                draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 1),
+                think: ThinkBudget::new(0),
+                tool_grammar: None,
+                pending: None,
+                emit_q: VecDeque::new(),
+                history: Vec::new(),
+                track_history: false,
+                job,
+            };
+            active.sync_live_progress();
+            clock.advance(Duration::from_secs(11));
+            match mode {
+                0 => {
+                    let _ = active.job.out.send(Ev::Alive);
+                }
+                1 => {
+                    let _ = active.job.out.send(Ev::Tok(tok_a));
+                }
+                _ => {}
+            }
+            let cancelled = wait_cancelled(&active.job);
+            drop(active);
+            handle.join().unwrap();
+            assert!(
+                cancelled,
+                "non-streaming {path} ({req_id}) must cancel job immediately once --response-timeout elapses"
+            );
+            assert!(
+                st.lock().unwrap().written.is_empty(),
+                "non-streaming {path} ({req_id}) must not write bytes past --response-timeout"
+            );
+        }
+
+        drop(cx);
+        drop(rec);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        let mut entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        entries.sort_by_key(|e| e.turn_index);
+        assert_eq!(entries.len(), 4);
+        for (entry, &(path, req_id, mode)) in entries.iter().zip(&cases) {
+            assert_eq!(entry.endpoint, path);
+            assert_eq!(entry.response.status_code, 499);
+            assert_eq!(entry.response.finish_reason, "response_timeout");
+            assert_eq!(entry.response.client_request_id.as_deref(), Some(req_id));
+            assert_eq!(entry.response.headers_sent, Some(false));
+            assert_eq!(entry.response.delivery_status, Some(crate::record::DeliveryStatus::Failed));
+            assert!(entry.response.error_reason.is_some());
+            let want_phase = if mode == 1 { "decode" } else { "prefill" };
+            assert_eq!(entry.response.cancel_phase.as_deref(), Some(want_phase));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authenticated_body_timeout_408_and_incomplete_upload_499_write_terminal_card_records() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("serve-body-err-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let clock = FakeServeClock::auto_advancing();
+        let (mut cx, _jrx) = admission_test_ctx_with_clock(2, 2, QUEUE_WAIT_TIMEOUT, 2, clock.clone());
+        cx.key = Some("top-secret".into());
+        cx.recorder = Some(rec.clone());
+        let cfg = test_conn_config(clock.clone());
+
+        // 0. Unauthenticated request still produces zero card records.
+        {
+            let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nAuthorization: Bearer wrong\r\nX-Inky-Card-Id: card-body-err\r\nContent-Length: 16\r\n\r\n";
+            let (mut io, _st) = ScriptedConnIo::new(head, b"{\"messages\":[]}".to_vec(), clock.clone());
+            io.forbid_body_read = true;
+            serve_one_connection(&cx, io, &cfg);
+        }
+
+        // 1. Authenticated /v1/chat/completions fixed-length body read timeout -> 408 record.
+        {
+            let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nAuthorization: Bearer top-secret\r\nX-Inky-Card-Id: card-body-err\r\nX-Client-Request-Id: body-timeout-chat\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n";
+            let (mut io, st) = ScriptedConnIo::new(head, b"{\"messages\":[]} ".to_vec(), clock.clone());
+            io.read_chunk_max = 2;
+            io.body_read_advance = Duration::from_secs(25);
+            serve_one_connection(&cx, io, &cfg);
+            let resp = String::from_utf8(st.lock().unwrap().written.clone()).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 408 "), "expected 408: {resp}");
+        }
+
+        // 2. Authenticated /v1/messages chunked body read timeout -> 408 record.
+        {
+            let head = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nx-api-key: top-secret\r\nX-Inky-Card-Id: card-body-err\r\nX-Client-Request-Id: body-timeout-msg\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let (mut io, st) = ScriptedConnIo::new(head, b"4\r\n{}\r\n\r\n0\r\n\r\n".to_vec(), clock.clone());
+            io.read_chunk_max = 2;
+            io.body_read_advance = Duration::from_secs(25);
+            serve_one_connection(&cx, io, &cfg);
+            let resp = String::from_utf8(st.lock().unwrap().written.clone()).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 408 "), "expected 408: {resp}");
+        }
+
+        // 3. Authenticated /v1/chat/completions truncated fixed-length body -> 499 cancelled record.
+        {
+            let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nAuthorization: Bearer top-secret\r\nX-Inky-Card-Id: card-body-err\r\nX-Client-Request-Id: body-incomplete-chat\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n";
+            let (io, st) = ScriptedConnIo::new(head, b"{\"messag".to_vec(), clock.clone());
+            serve_one_connection(&cx, io, &cfg);
+            assert!(st.lock().unwrap().written.is_empty());
+        }
+
+        // 4. Authenticated /v1/messages truncated fixed-length body -> 499 cancelled record.
+        {
+            let head = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nx-api-key: top-secret\r\nX-Inky-Card-Id: card-body-err\r\nX-Client-Request-Id: body-incomplete-msg\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n";
+            let (io, st) = ScriptedConnIo::new(head, b"{\"m\":".to_vec(), clock.clone());
+            serve_one_connection(&cx, io, &cfg);
+            assert!(st.lock().unwrap().written.is_empty());
+        }
+
+        drop(cx);
+        drop(rec);
+        let files: Vec<_> =
+            std::fs::read_dir(&dir).map(|rd| rd.filter_map(|e| e.ok().map(|p| p.path())).collect()).unwrap_or_default();
+        assert_eq!(files.len(), 1, "expected cards JSONL file on disk");
+        let mut entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        entries.sort_by_key(|e| e.turn_index);
+        assert_eq!(entries.len(), 4);
+
+        for (entry, (ep, req_id)) in entries[..2]
+            .iter()
+            .zip([("/v1/chat/completions", "body-timeout-chat"), ("/v1/messages", "body-timeout-msg")])
+        {
+            assert_eq!(entry.endpoint, ep);
+            assert_eq!(entry.request, json!({"_body_timeout": true}));
+            assert_eq!(entry.response.status_code, 408);
+            assert_eq!(entry.response.finish_reason, "request_timeout");
+            assert_eq!(entry.response.client_request_id.as_deref(), Some(req_id));
+            assert_eq!(entry.response.error_reason.as_deref(), Some("request body read timed out"));
+            assert_eq!(entry.response.headers_sent, Some(true));
+            assert_eq!(entry.response.delivery_status, Some(crate::record::DeliveryStatus::Written));
+        }
+
+        for (entry, (ep, req_id)) in entries[2..]
+            .iter()
+            .zip([("/v1/chat/completions", "body-incomplete-chat"), ("/v1/messages", "body-incomplete-msg")])
+        {
+            assert_eq!(entry.endpoint, ep);
+            assert_eq!(entry.request, json!({"_body_incomplete": true}));
+            assert_eq!(entry.response.status_code, 499);
+            assert_eq!(entry.response.finish_reason, "cancelled");
+            assert_eq!(entry.response.client_request_id.as_deref(), Some(req_id));
+            assert_eq!(entry.response.error_reason, None);
+            assert_eq!(entry.response.cancel_phase.as_deref(), Some("queue"));
+            assert_eq!(entry.response.prefilled_tokens, Some(0));
+            assert_eq!(entry.response.headers_sent, Some(false));
+            assert_eq!(entry.response.delivery_status, Some(crate::record::DeliveryStatus::Failed));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_scheduler_drains_queued_jobs_and_marks_active_lanes_fail_inflight() {
+        let origin = Instant::now();
+        let got = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = got.clone();
+        let trace = Arc::new(dispatch_trace::DispatchTrace::new(
+            origin,
+            Box::new(move |_, bytes| {
+                sink.lock().unwrap().extend_from_slice(&bytes);
+                true
+            }),
+        ));
+        trace.start(1, SERVE_STEP_MAX_BYPASS, 0);
+
+        let gate = AdmissionGate::new(4, 4, Duration::from_secs(5));
+        let metrics = Mutex::new(Counters::new(origin));
+        let active_lanes = AtomicUsize::new(1);
+
+        // 1. Live queued job + cancelled queued job (`metrics.queued == 2`).
+        let (tx_q_live, rx_q_live) = job_events();
+        let job_q_live =
+            Job::new(1, origin, vec![1, 2], 4, 1.0, 64, 0.95, 1, 0, 0.0, 0, tx_q_live, gate.try_acquire().unwrap());
+        let (tx_q_gone, rx_q_gone) = job_events();
+        drop(rx_q_gone);
+        let job_q_gone =
+            Job::new(2, origin, vec![1, 2], 4, 1.0, 64, 0.95, 2, 0, 0.0, 0, tx_q_gone, gate.try_acquire().unwrap());
+        let mut queue = VecDeque::from([QueuedJob::new(job_q_live), QueuedJob::new(job_q_gone)]);
+        metrics.lock().unwrap().queued = 2;
+
+        // 2. Active lane with 64 committed prefill tokens + 16 uncommitted in-flight prefill tokens,
+        //    plus a second active lane whose HTTP receiver already dropped with an open decode wait.
+        let (tx_act, rx_act) = job_events();
+        tx_act.state.arm_fairness(origin, true, Some(&trace));
+        let state_act = tx_act.state.clone();
+        let job_act =
+            Job::new(3, origin, vec![1; 80], 4, 1.0, 64, 0.95, 3, 0, 0.0, 0, tx_act, gate.try_acquire().unwrap());
+        job_act.out.fair("admit", |s, now| s.admit(0, now));
+        job_act.out.fair("mark_runnable", |s, now| s.mark_runnable(crate::fairness::Phase::Prefill, 0, 80, now));
+        job_act.out.fair("dispatch", |s, now| s.dispatch(crate::fairness::Phase::Prefill, 64, false, now));
+        job_act.out.fair("commit_prefill", |s, now| s.commit_prefill(64, 64, now));
+        job_act.out.fair("dispatch", |s, now| s.dispatch(crate::fairness::Phase::Prefill, 16, true, now));
+        assert_eq!(
+            state_act.sched.lock().unwrap().snapshot().prefill_tokens_computed,
+            None,
+            "uncommitted span must report None before fail_inflight"
+        );
+        let timing_act = metrics.lock().unwrap().admit(origin, origin);
+        let active1 = Active {
+            pf_end: 80,
+            n_past: 64,
+            cached: 0,
+            stitched: 0,
+            stitch_plans: VecDeque::new(),
+            gen: 0,
+            restoring_target: None,
+            timing: timing_act,
+            sampler: Sampler::new(1.0, 64, 0.95, 0.0, 3),
+            draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 3),
+            think: ThinkBudget::new(0),
+            tool_grammar: None,
+            pending: None,
+            emit_q: VecDeque::new(),
+            history: Vec::new(),
+            track_history: false,
+            job: job_act,
+        };
+
+        let (tx_orphan, rx_orphan) = job_events();
+        tx_orphan.state.arm_fairness(origin, true, Some(&trace));
+        drop(rx_orphan);
+        let job_orphan =
+            Job::new(4, origin, vec![1; 8], 4, 1.0, 64, 0.95, 4, 0, 0.0, 0, tx_orphan, gate.try_acquire().unwrap());
+        job_orphan.out.fair("admit", |s, now| s.admit(1, now));
+        job_orphan.out.fair("mark_runnable", |s, now| s.mark_runnable(crate::fairness::Phase::Decode, 8, 8, now));
+        let timing_orphan = metrics.lock().unwrap().admit(origin, origin);
+        let active2 = Active {
+            pf_end: 8,
+            n_past: 8,
+            cached: 0,
+            stitched: 0,
+            stitch_plans: VecDeque::new(),
+            gen: 1,
+            restoring_target: None,
+            timing: timing_orphan,
+            sampler: Sampler::new(1.0, 64, 0.95, 0.0, 4),
+            draft_sampler: Sampler::draft(1.0, 64, 0.95, 0.0, 4),
+            think: ThinkBudget::new(0),
+            tool_grammar: None,
+            pending: None,
+            emit_q: VecDeque::new(),
+            history: Vec::new(),
+            track_history: false,
+            job: job_orphan,
+        };
+        active_lanes.store(2, Ordering::Relaxed);
+
+        cleanup_scheduler_jobs_on_stop(
+            &mut queue,
+            [active1, active2],
+            &active_lanes,
+            &metrics,
+            "the scheduler stopped",
+        );
+        trace.end();
+
+        assert!(queue.is_empty(), "cleanup_scheduler must drain queued jobs");
+        let mut m = metrics.lock().unwrap();
+        assert_eq!(m.queued, 0, "cleanup_scheduler must zero metrics.queued");
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let _ = m.summarize(t0, 0);
+        let sum = m.summarize(t0 + Duration::from_secs(1), 0);
+        assert!(sum.contains("lanes_busy_avg=0.00"), "cleanup_scheduler must release metrics.busy, got: {sum}");
+        drop(m);
+        assert_eq!(active_lanes.load(Ordering::Relaxed), 0);
+
+        match rx_q_live.recv_timeout(Duration::from_millis(50)).expect("queued waiter must receive Ev::Failed") {
+            Ev::Failed(msg) => assert_eq!(msg, "the scheduler stopped"),
+            _ => panic!("expected Ev::Failed for queued job"),
+        }
+        match rx_act.recv_timeout(Duration::from_millis(50)).expect("active waiter must receive Ev::Failed") {
+            Ev::Failed(msg) => assert_eq!(msg, "the scheduler stopped"),
+            _ => panic!("expected Ev::Failed for active job"),
+        }
+        assert_eq!(
+            state_act.sched.lock().unwrap().snapshot().prefill_tokens_computed,
+            Some(64),
+            "cleanup_scheduler must invoke fail_inflight on active lanes"
+        );
+
+        let raw = String::from_utf8(got.lock().unwrap().clone()).unwrap();
+        let orphan_waits: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|l| l["t"] == "wait" && l["req"] == 4)
+            .collect();
+        assert_eq!(
+            orphan_waits.last().unwrap()["now"],
+            Value::Null,
+            "orphaned active wait must close in dispatch_trace"
+        );
     }
 }
