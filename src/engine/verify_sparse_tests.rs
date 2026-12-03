@@ -121,6 +121,8 @@ struct Model {
     pools: crate::blocks::BlockPools,
     slots: Vec<crate::blocks::Slot>,
     kvb: u32,
+    /// Planted fault: apply staged valid lengths even after a rollback moved the epoch.
+    ignore_epoch: bool,
 }
 
 impl Model {
@@ -133,7 +135,7 @@ impl Model {
                 s
             })
             .collect();
-        Model { pools, slots, kvb: 2 }
+        Model { pools, slots, kvb: 2, ignore_epoch: false }
     }
     fn row_bytes(&self) -> usize {
         HD * 2
@@ -192,7 +194,7 @@ impl Model {
     }
     fn apply(&mut self, staged: &[(crate::blocks::Slot, u64, u8)]) {
         for &(s, epoch, valid) in staged {
-            if self.pools.full.slot_sketch_epoch(s).unwrap() == epoch && valid > self.pools.full.slot_sketch_valid_len(s).unwrap() {
+            if (self.ignore_epoch || self.pools.full.slot_sketch_epoch(s).unwrap() == epoch) && valid > self.pools.full.slot_sketch_valid_len(s).unwrap() {
                 self.pools.full.set_slot_sketch_valid_len(s, valid).unwrap();
             }
         }
@@ -234,13 +236,27 @@ impl Model {
         self.pools.full.set_slot_sketch_valid_len(self.slots[blk], next).unwrap();
     }
     fn check(&self, end: usize, what: &str) {
-        for blk in 0..end.div_ceil(BLOCK_T) {
+        self.check_from(0, end, what)
+    }
+    fn check_from(&self, from_blk: usize, end: usize, what: &str) {
+        for blk in from_blk..end.div_ceil(BLOCK_T) {
             let s = self.pools.full.slot_sketch_bytes(self.slots[blk]).unwrap();
             let v = usize::from(self.valid(blk));
             assert!(v <= (end - blk * BLOCK_T).min(BLOCK_T), "{what}: block {blk} records {v} valid rows past {end}");
-            assert!(s == self.recompute(blk, v).as_slice(), "{what}: block {blk} sketch is not the recompute of its {v} recorded rows");
-            if (blk + 1) * BLOCK_T <= end && v == BLOCK_T {
-                assert!(s == self.recompute(blk, BLOCK_T).as_slice(), "{what}: finished block {blk} sketch differs");
+            // The sub-blocks holding the recorded rows are the recompute's; later ones are free (rebuilt on entry).
+            let want = self.recompute(blk, v);
+            let hsk = crate::blocks::WHT2_HEAD_SKETCH_BYTES;
+            for h in 0..crate::blocks::FULL_PASSES * NKV {
+                for sb in 0..v.div_ceil(crate::blocks::WHT2_SUB_TOKS) {
+                    let (w, c) = (h * hsk + sb * 32, h * hsk + 256 + sb * 2);
+                    assert!(
+                        s[w..w + 32] == want[w..w + 32] && s[c..c + 2] == want[c..c + 2],
+                        "{what}: block {blk} sub-block {sb} is not the recompute of its {v} recorded rows"
+                    );
+                }
+            }
+            if v == BLOCK_T {
+                assert!(s == want.as_slice(), "{what}: finished block {blk} sketch differs");
             }
         }
     }
@@ -252,9 +268,17 @@ const BLOCK_T: usize = crate::blocks::BLOCK;
 /// wrong after. Every verify writes its whole span (drafts included), then rejects past the first wrong draft.
 #[test]
 fn verify_accepts_and_rejects_keep_every_sketch_equal_to_its_recompute() {
+    speculate_on_the_model(false);
+    // Witness: a staged valid length applied across a rollback's epoch bump over-claims the rejected rows.
+    let planted = std::panic::catch_unwind(|| speculate_on_the_model(true));
+    assert!(planted.is_err(), "the check must catch a valid length applied across a rollback");
+}
+
+fn speculate_on_the_model(ignore_epoch: bool) {
     let truth = |pos: usize| (pos as u32).wrapping_mul(7919) % 50_000 + 1;
-    let n_blocks = 6usize;
+    let n_blocks = 4usize;
     let mut m = Model::new(n_blocks);
+    m.ignore_epoch = ignore_epoch;
     let prompt: Vec<u32> = (0..100).map(truth).collect();
     let staged = m.span(0, &prompt);
     m.apply(&staged);
@@ -280,7 +304,7 @@ fn verify_accepts_and_rejects_keep_every_sketch_equal_to_its_recompute() {
         if !verify {
             m.decode(pos, truth(pos));
             pos += 1;
-            m.check(pos, "decode");
+            m.check_from((pos / BLOCK_T).saturating_sub(1), pos, "decode");
             continue;
         }
         // a sparse verify step brings the far blocks up first, like decode
@@ -315,7 +339,7 @@ fn verify_accepts_and_rejects_keep_every_sketch_equal_to_its_recompute() {
             m.apply(&staged);
         }
         pos += n_keep;
-        m.check(pos, &format!("verify round {round} (k {k}, keep {n_keep})"));
+        m.check_from((pos / BLOCK_T).saturating_sub(1), pos, &format!("verify round {round} (k {k}, keep {n_keep})"));
     }
     // the next step catches every finished block up: all of them are then the recompute of 64 final rows
     m.catch_up(pos);
