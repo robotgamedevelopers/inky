@@ -217,6 +217,39 @@ from `serve::scheduler_trace::dump` or Metal serving runs via `--replay`), pinni
 mutations to TLC counterexamples (`never-preempt`, `frozen-age`, `late-reserve`, `stale-age`,
 `ignore-credit`, `unclamped-time`).
 
+## Committed GPU step deadline (`GpuStepTimeout`)
+
+`specs/GpuStepTimeout.tla` models the life of a committed prefill, verify or decode step
+in `src/serve.rs` (`wait_committed_step_bounded`, `wait_step_or_exit`): submitted,
+waiting, completed or faulted (settled), timed out, slots released and reused. The GPU
+may end a step at any time, long after the deadline, or never. A terminal status seen on
+the deadline poll wins; a step still running at the deadline makes inky exit
+`EXIT_GPU_STEP_TIMEOUT` (`3`) at once, releasing nothing, for the supervisor to restart.
+The diagnostic is a fallible write, so a closed stderr cannot turn the exit into a panic.
+
+The model's clock starts at `Submit` (the commit). The code's starts at poll entry, after
+the commit and the host and spill work overlapped with the step, so a step may run on the
+GPU slightly longer than the timeout before it is declared wedged. That shifts wall-clock
+timing only: pool ownership is the same, since nothing is released before a terminal poll.
+
+- **Checked properties**: `TypeOK`, `NoReuseInFlight` (no slot is reused while a step
+  that wrote it is in flight), `NoReleaseInFlight`, `NoScratchReuseInFlight` (no step
+  reuses the batch scratch while an earlier step may write it), and liveness `Settles`
+  (every wait ends in a settled step or an exit), in `GpuStepTimeout` (`3` jobs) and
+  `GpuStepTimeout4` (`4` jobs).
+- **Reversed witnesses (`4`)**: the code before this fix (`Bug = "release"`: at the
+  deadline fail the step's jobs, free their slots and go on) in `GpuTimeoutRelease`
+  (`NoReleaseInFlight`), `GpuTimeoutReuse` (`NoReuseInFlight`: another lane reuses a slot
+  the step still writes, so wrong replies) and `GpuTimeoutScratch`
+  (`NoScratchReuseInFlight`); and temporal `GpuWaitForever` (`Bug = "waitforever"`, no
+  deadline: a wedged GPU hangs the server forever, `Settles`).
+- **Rust binding**: `serve::tests::gpu_step_deadline_exits_before_release_or_reuse` runs
+  the production decision in a child test process with a fake GPU and fake clock, for each
+  stage: a completion after the deadline must exit `3` with nothing after the submit (no
+  return, rollback, release or reuse); completion or error on the deadline poll must
+  release only after that poll. With stderr a pipe whose reader closed before the deadline,
+  each stage must still exit `3` with nothing after the submit.
+
 ## Serve step bypass bound (`ServeStepBypass`)
 
 `specs/ServeStepBypass.tla` models `ServeStepPlanner::plan_and_begin_step` with its counter

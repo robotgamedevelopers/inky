@@ -1,6 +1,6 @@
 [package]
 name = "inky-engine"
-version = "2.0.4"
+version = "2.0.5"
 edition = "2021"
 description = "A hand-fused Metal inference engine for Thinking Machines' Inkling 2 Mini, for Apple M5 Macs"
 license = "GPL-3.0-or-later"

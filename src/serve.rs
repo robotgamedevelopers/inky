@@ -718,7 +718,11 @@ fn choose_lane(cands: &[LaneCand]) -> Option<Admission> {
     }
 }
 
+/// A committed GPU step still running after this long is wedged: inky exits `EXIT_GPU_STEP_TIMEOUT` without
+/// releasing anything the step may still touch, so the supervisor restarts it (specs/GpuStepTimeout.tla).
 const DEFAULT_GPU_STEP_TIMEOUT: Duration = Duration::from_secs(30);
+/// `inky serve`'s exit status when a committed GPU step is still running at its deadline.
+pub const EXIT_GPU_STEP_TIMEOUT: i32 = 3;
 const DEFAULT_SCHEDULER_STALL_THRESHOLD: Duration = Duration::from_secs(30);
 
 /// Shared atomic scheduler heartbeat and active-step stall monitor exposed through `/health`.
@@ -794,13 +798,6 @@ impl SchedulerHealth {
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    fn end_step_failed(&self, now: Instant, reason: String) {
-        let ns = self.rel_ns(now);
-        self.in_step.store(false, Ordering::Release);
-        self.last_heartbeat_ns.store(ns, Ordering::Release);
-        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
-    }
-
     fn record_share(&self, planner: &crate::scheduler::ServeStepPlanner) {
         *self.share.lock().unwrap_or_else(|e| e.into_inner()) = (planner.prefill_share(), planner.share_stats());
     }
@@ -839,37 +836,84 @@ struct DeferralCounters {
     step_pool_deferrals: AtomicU64,
 }
 
+/// How the wait for a committed GPU step ended.
+#[derive(Debug, PartialEq, Eq)]
+enum GpuStepEnd {
+    /// The command buffer reached `Completed` (`Ok`) or `Error` (`Err`): the GPU is done with the step.
+    Done(Result<(), String>),
+    /// The deadline passed with the step still in this nonterminal status: the GPU may still read and write
+    /// the step's lanes, blocks and batch scratch.
+    Deadline(MTLCommandBufferStatus),
+}
+
+/// Poll a committed GPU step until it is terminal or `timeout` passes, with time an argument. Each round polls
+/// before reading the clock, so a terminal status observed at the deadline wins. The clock starts here, at poll
+/// entry, after the step's commit and the host and spill work overlapped with it (`overlap_host_work_during_gpu`),
+/// not at the commit that specs/GpuStepTimeout.tla calls Submit: the step may have run on the GPU a little longer
+/// than `timeout` when it is declared wedged. That shifts wall-clock timing only; pool ownership is unaffected,
+/// since nothing is released before a terminal poll either way.
 fn wait_for_gpu_completion(
     stage: &str,
     timeout: Duration,
     mut now: impl FnMut() -> Instant,
     mut poll: impl FnMut() -> (MTLCommandBufferStatus, Option<String>),
     mut sleep_fn: impl FnMut(Duration),
-) -> Result<(), String> {
+) -> GpuStepEnd {
     let start = now();
     let deadline = start + timeout;
     loop {
         let (status, err_desc) = poll();
         match status {
-            MTLCommandBufferStatus::Completed => return Ok(()),
+            MTLCommandBufferStatus::Completed => return GpuStepEnd::Done(Ok(())),
             MTLCommandBufferStatus::Error => {
-                if let Some(desc) = err_desc {
-                    eprintln!("[serve] Metal {stage} failed ({status:?}): {desc}");
-                } else {
-                    eprintln!("[serve] Metal {stage} failed ({status:?})");
-                }
-                return Err(format!("Metal {stage} failed"));
+                // Fallible, like the deadline's diagnostic: a closed stderr must not panic the scheduler.
+                let _ = match err_desc {
+                    Some(desc) => writeln!(std::io::stderr(), "[serve] Metal {stage} failed ({status:?}): {desc}"),
+                    None => writeln!(std::io::stderr(), "[serve] Metal {stage} failed ({status:?})"),
+                };
+                return GpuStepEnd::Done(Err(format!("Metal {stage} failed")));
             }
             _ => {
                 let cur = now();
                 if cur >= deadline {
-                    let msg = format!("Metal {stage} timed out after {}ms", timeout.as_millis());
-                    eprintln!("[serve] {msg} ({status:?})");
-                    return Err(msg);
+                    return GpuStepEnd::Deadline(status);
                 }
                 let rem = deadline.saturating_duration_since(cur);
                 sleep_fn(Duration::from_micros(100).min(rem));
             }
+        }
+    }
+}
+
+/// The decision every committed step (prefill, verify, decode) takes, with time an argument. A terminal end
+/// returns to the step's own cleanup, which may then release, roll back and reuse. A step still running at the
+/// deadline never returns: the GPU may still write its lanes, blocks and scratch, so releasing or reusing any of
+/// them could corrupt other lanes' replies. inky exits at once, before any scheduler code runs, unwinding
+/// nothing; the supervisor restarts it on a fresh engine and pool (specs/GpuStepTimeout.tla).
+fn wait_step_or_exit(
+    stage: &str,
+    timeout: Duration,
+    health: Option<&SchedulerHealth>,
+    now: impl FnMut() -> Instant,
+    poll: impl FnMut() -> (MTLCommandBufferStatus, Option<String>),
+    sleep_fn: impl FnMut(Duration),
+) -> Result<(), String> {
+    match wait_for_gpu_completion(stage, timeout, now, poll, sleep_fn) {
+        GpuStepEnd::Done(res) => {
+            if let Some(health) = health {
+                health.end_step_ok(Instant::now());
+            }
+            res
+        }
+        GpuStepEnd::Deadline(status) => {
+            // A fallible write: eprintln! panics when stderr is a pipe whose reader closed, and the exit must not
+            // depend on stderr.
+            let _ = writeln!(
+                std::io::stderr(),
+                "[serve] Metal {stage} still {status:?} after {}ms: exiting {EXIT_GPU_STEP_TIMEOUT} without releasing its lanes; the supervisor must restart inky",
+                timeout.as_millis()
+            );
+            std::process::exit(EXIT_GPU_STEP_TIMEOUT)
         }
     }
 }
@@ -880,16 +924,18 @@ fn wait_committed_step(cb: &CmdBuf, stage: &str) -> Result<(), String> {
     wait_committed_step_bounded(cb, stage, DEFAULT_GPU_STEP_TIMEOUT, None)
 }
 
-/// Wait for an already-committed `MTLCommandBuffer` up to `timeout` and inspect its completion status.
+/// Wait for an already-committed `MTLCommandBuffer` up to `timeout`: `Ok` on completion, `Err` on a Metal error
+/// (the GPU is done with the step either way); still running at `timeout`, the process exits (`wait_step_or_exit`).
 fn wait_committed_step_bounded(
     cb: &CmdBuf,
     stage: &str,
     timeout: Duration,
     health: Option<&SchedulerHealth>,
 ) -> Result<(), String> {
-    let res = wait_for_gpu_completion(
+    wait_step_or_exit(
         stage,
         timeout,
+        health,
         Instant::now,
         || {
             let st = cb.status();
@@ -901,15 +947,7 @@ fn wait_committed_step_bounded(
             (st, desc)
         },
         std::thread::sleep,
-    );
-    if let Some(health) = health {
-        match &res {
-            Ok(()) => health.end_step_ok(Instant::now()),
-            Err(msg) if msg.contains("timed out") => health.end_step_failed(Instant::now(), msg.clone()),
-            Err(_) => health.end_step_ok(Instant::now()),
-        }
-    }
-    res
+    )
 }
 
 /// Safe non-GPU host work overlapped while a committed `MTLCommandBuffer` executes on GPU:
@@ -12027,6 +12065,147 @@ mod tests {
         assert_eq!(gate.inflight(), 0);
     }
 
+    const GPU_TIMEOUT_CHILD: &str = "INKY_TEST_GPU_TIMEOUT_CHILD";
+
+    /// The child half of `gpu_step_deadline_exits_before_release_or_reuse`: one committed step through the
+    /// production decision (`wait_step_or_exit`) and, if it returns, the step's ordinary cleanup, with a fake GPU and
+    /// a fake clock (no real time passes). Request A holds the only Full slot; B waits for it. Each event goes to
+    /// stdout (a pipe to the parent) as an `EVENT` line before the next action, so the parent sees how far it got.
+    /// `gpu` is when the fake GPU ends: `late` (Completed 5 s after the deadline), `completed` or `error` (on the
+    /// deadline poll).
+    fn gpu_timeout_child(stage: &str, gpu: &str, wait_for_stdin: bool) {
+        use crate::blocks::{BlockIndex, BlockKind, BlockPools, BlockTable};
+        if wait_for_stdin {
+            // The parent closes its end of our stderr pipe, then releases us.
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+        }
+        let event = |e: String| println!("EVENT {e}");
+        let t0 = Instant::now();
+        let timeout = DEFAULT_GPU_STEP_TIMEOUT;
+        let health = SchedulerHealth::with_thresholds(t0, timeout, timeout);
+        let mut pools = BlockPools::with_capacities(1, 2, 1).unwrap();
+        let mut cache = ServeBlockCache::new();
+        let (mut tbl_a, mut st_a) = (BlockTable::new(16).unwrap(), LaneBlockState::default());
+        let mut tbl_b = BlockTable::new(16).unwrap();
+        let full = |tbl: &BlockTable| tbl.get(BlockKind::Full, BlockIndex::new(0)).unwrap().map(|e| e.slot());
+        cache.ensure_span_blocks(&mut pools, &mut tbl_a, 0, 1).unwrap();
+        let slot_a = full(&tbl_a).unwrap();
+        assert!(cache.ensure_span_blocks(&mut pools, &mut tbl_b, 0, 1).is_err(), "A holds the only Full slot");
+        let deadline = t0 + timeout;
+        let gpu_end = match gpu {
+            "late" => deadline + Duration::from_secs(5),
+            "completed" | "error" => deadline,
+            _ => panic!("unknown fake GPU {gpu}"),
+        };
+        let gpu_done = std::cell::Cell::new(false);
+        let fake_now = std::cell::Cell::new(t0);
+        event(format!("submit {stage} A"));
+        health.begin_step(t0);
+        let res = wait_step_or_exit(
+            stage,
+            timeout,
+            Some(&health),
+            || fake_now.get(),
+            || {
+                if fake_now.get() < gpu_end {
+                    return (MTLCommandBufferStatus::Scheduled, None);
+                }
+                gpu_done.set(true);
+                event(format!("terminal at {}ms", fake_now.get().duration_since(t0).as_millis()));
+                if gpu == "error" {
+                    (MTLCommandBufferStatus::Error, Some("fake fault".into()))
+                } else {
+                    (MTLCommandBufferStatus::Completed, None)
+                }
+            },
+            |d| fake_now.set(fake_now.get() + d.max(Duration::from_millis(250))),
+        );
+        let in_flight = if gpu_done.get() { "" } else { " IN FLIGHT" };
+        event(format!("returned {res:?}{in_flight}"));
+        // The ordinary failure cleanup (fail_step and, for verify, rollback_verify), then B's admission.
+        if res.is_err() && stage == "verify" {
+            event(format!("rollback A{in_flight}"));
+        }
+        cache.release_lane(&mut pools, &mut tbl_a, &mut st_a);
+        event(format!("release A{in_flight}"));
+        cache.ensure_span_blocks(&mut pools, &mut tbl_b, 0, 1).unwrap();
+        let reused = if full(&tbl_b) == Some(slot_a) { "A's slot" } else { "another slot" };
+        event(format!("admit B on {reused}{in_flight}"));
+        assert!(gpu_done.get(), "released while the fake GPU still ran the step");
+    }
+
+    /// specs/GpuStepTimeout.tla's NoReuseInFlight against the production committed-step decision, for prefill,
+    /// verify and decode. A child test process runs `gpu_timeout_child` (the real exit cannot touch the test
+    /// runner). The fake GPU completes 5 s after the deadline: the child must exit `EXIT_GPU_STEP_TIMEOUT` with the
+    /// timeout diagnostic and no event after the submit (no return, rollback, release or reuse of A's slot). Before
+    /// this fix the wait returned a timeout at 30 s, the scheduler released A and B took A's slot while the GPU still
+    /// wrote it. Controls: Completed or Error on the deadline poll return to the ordinary path, releasing only after
+    /// the terminal poll.
+    #[test]
+    fn gpu_step_deadline_exits_before_release_or_reuse() {
+        if let Ok(case) = std::env::var(GPU_TIMEOUT_CHILD) {
+            let mut parts = case.split(':');
+            let (stage, gpu) = (parts.next().unwrap(), parts.next().unwrap());
+            gpu_timeout_child(stage, gpu, parts.next() == Some("closed-stderr"));
+            return;
+        }
+        let run = |stage: &str, gpu: &str| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "serve::tests::gpu_step_deadline_exits_before_release_or_reuse", "--nocapture"])
+                .args(["--test-threads", "1"])
+                .env(GPU_TIMEOUT_CHILD, format!("{stage}:{gpu}"))
+                .output()
+                .unwrap();
+            let events: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                // libtest's "test ... " prefix may share the first event's line.
+                .filter_map(|l| l.split_once("EVENT ").map(|(_, e)| e.to_string()))
+                .collect();
+            (out.status.code(), events, String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        // stderr a pipe whose reader closed before the deadline: the diagnostic fails, the exit status must not.
+        let run_closed_stderr = |stage: &str| {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "serve::tests::gpu_step_deadline_exits_before_release_or_reuse", "--nocapture"])
+                .args(["--test-threads", "1"])
+                .env(GPU_TIMEOUT_CHILD, format!("{stage}:late:closed-stderr"))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            drop(child.stderr.take());
+            child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+            let out = child.wait_with_output().unwrap();
+            let events: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.split_once("EVENT ").map(|(_, e)| e.to_string()))
+                .collect();
+            (out.status.code(), events)
+        };
+        for stage in ["prefill", "verify", "decode"] {
+            let (code, events) = run_closed_stderr(stage);
+            assert_eq!(code, Some(EXIT_GPU_STEP_TIMEOUT), "{stage} with a closed stderr: {events:?}");
+            assert_eq!(events, [format!("submit {stage} A")], "{stage} with a closed stderr");
+            let (code, events, stderr) = run(stage, "late");
+            assert_eq!(code, Some(EXIT_GPU_STEP_TIMEOUT), "{stage}: {events:?} {stderr}");
+            assert_eq!(events, [format!("submit {stage} A")], "{stage}: nothing may follow the submit");
+            let diagnostic = format!("Metal {stage} still {:?} after 30000ms: exiting 3 without releasing its lanes", MTLCommandBufferStatus::Scheduled);
+            assert!(stderr.contains(&diagnostic), "{stage}: {stderr}");
+            for (gpu, res) in [("completed", "Ok(())".to_string()), ("error", format!("Err(\"Metal {stage} failed\")"))] {
+                let (code, events, stderr) = run(stage, gpu);
+                assert_eq!(code, Some(0), "{stage} {gpu}: {events:?} {stderr}");
+                let mut want = vec![format!("submit {stage} A"), "terminal at 30000ms".into(), format!("returned {res}")];
+                if gpu == "error" && stage == "verify" {
+                    want.push("rollback A".into());
+                }
+                want.extend(["release A".into(), "admit B on A's slot".into()]);
+                assert_eq!(events, want, "{stage} {gpu}");
+            }
+        }
+    }
+
     #[test]
     fn scheduler_health_reports_503_on_stalled_step_or_gpu_timeout_and_200_when_idle() {
         let t0 = Instant::now();
@@ -12055,23 +12234,30 @@ mod tests {
         cx.health.end_step_ok(t0 + Duration::from_millis(170));
         assert_eq!(health_response(&cx, t0 + Duration::from_millis(500)).0, 200);
 
-        // GPU step deadline helper times out deterministically with fake clock and zero real sleep:
+        // The GPU step deadline is reached deterministically with a fake clock and zero real sleep, and a terminal
+        // status seen on the deadline poll wins over the deadline:
         let fake_now = std::cell::Cell::new(t0);
-        let timeout_err = wait_for_gpu_completion(
+        let end = wait_for_gpu_completion(
             "prefill",
             Duration::from_millis(25),
             || fake_now.get(),
-            || (MTLCommandBufferStatus::Committed, None),
+            || (MTLCommandBufferStatus::Scheduled, None),
             |_| fake_now.set(fake_now.get() + Duration::from_millis(10)),
-        )
-        .unwrap_err();
-        assert!(timeout_err.contains("Metal prefill timed out after 25ms"), "got: {timeout_err}");
-        cx.health.end_step_failed(fake_now.get(), timeout_err);
-        let (code_failed, body_failed) = health_response(&cx, fake_now.get());
-        assert_eq!(code_failed, 503);
-        let v_failed: Value = serde_json::from_str(&body_failed).unwrap();
-        assert_eq!(v_failed["ok"], false);
-        assert!(v_failed["reason"].as_str().unwrap().contains("timed out"));
+        );
+        assert_eq!(end, GpuStepEnd::Deadline(MTLCommandBufferStatus::Scheduled));
+        assert_eq!(fake_now.get(), t0 + Duration::from_millis(30));
+        let done = wait_for_gpu_completion(
+            "prefill",
+            Duration::from_millis(25),
+            || fake_now.get(),
+            || {
+                let late = fake_now.get() >= t0 + Duration::from_millis(50);
+                (if late { MTLCommandBufferStatus::Completed } else { MTLCommandBufferStatus::Scheduled }, None)
+            },
+            |_| fake_now.set(fake_now.get() + Duration::from_millis(5)),
+        );
+        assert_eq!(done, GpuStepEnd::Done(Ok(())));
+        assert_eq!(fake_now.get(), t0 + Duration::from_millis(50));
 
         // Deferral counters appear in /health when non-zero, and non-KV + LoopCD bytes are counted once:
         cx.health.end_step_ok(fake_now.get());
