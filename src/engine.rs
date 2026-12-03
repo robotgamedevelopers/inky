@@ -411,7 +411,7 @@ pub const KERNELS_NON_MPP: &[&str] = &[
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2", "k_gumbel", "k_topk_cand1", "k_topk_cand2", "k_loopcd_blend", "k_dspark_reject", "k_topk",
     "k_gemm", "k_moe_gemm", "k_gemm_dec", "k_moe_gemm_dec", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b",
     "k_postconv_state_dec", "k_state_upd", "k_state_keep", "k_kvprep_b", "k_kvprep_b_blk",
-    "k_attn_b", "k_attn_b_blk", "k_ctrl_apply_b", "k_tohalf", "k_kvcopy", "k_devcopy", "k_zero",
+    "k_attn_b", "k_attn_b_blk", "k_ctrl_apply_b", "k_tohalf", "k_kvcopy", "k_devcopy", "k_rowcopy", "k_zero",
     "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1",
     "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3",
     "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4",
@@ -506,6 +506,7 @@ pub const KERNELS: &[&str] = &[
     "k_attn_tc_sparse_dec",
     "k_kvcopy",
     "k_devcopy",
+    "k_rowcopy",
     "k_zero",
     "k_mix_b_1_1",
     "k_mix_b_2_1",
@@ -932,6 +933,84 @@ struct DevCopyArgs {
     dst: u32,
     n: u32,
     pad: u32,
+}
+/// One span's rows for `k_rowcopy` (prefill.metal).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct RowCopySpan {
+    src_row: u32,
+    dst_row: u32,
+    rows: u32,
+    pad: u32,
+}
+/// `k_rowcopy` arguments: one table entry per span, at most `MAX_SPANS` of them (2,080 bytes of inline constants).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RowCopyArgs {
+    src_off: u32,
+    dst_off: u32,
+    words: u32,
+    src_stride: u32,
+    dst_stride: u32,
+    nspan: u32,
+    pad: [u32; 2],
+    sp: [RowCopySpan; MAX_SPANS],
+}
+
+/// One span of a multi-span tail trim: its query side covers its local rows `[ts, ts + rows)`, which sit at compact
+/// rows `[c0, c0 + rows)` of the trimmed layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TailSpan {
+    pub ts: usize,
+    pub rows: usize,
+    pub c0: usize,
+}
+
+/// The last-layer tail trim of a prefill step with more than one span. Keys, values, the K/V caches and their
+/// convolution states cover every row; queries, attention, the output projection, both post-convs and the FFN run
+/// only on each span's tail ([`fast_paths::tail_trim_start`]: the last `TAIL_ROWS` rows of a span longer than
+/// `TAIL_MIN_T`, every row of a shorter one),
+/// gathered into `n` compact rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TailPlan {
+    pub spans: Vec<TailSpan>,
+    pub n: usize,
+}
+
+impl TailPlan {
+    /// The plan for spans of these lengths, or `None` when there are fewer than two spans, too many for one
+    /// `k_rowcopy` table, or no span long enough to trim.
+    pub(crate) fn new(lens: &[usize]) -> Option<TailPlan> {
+        if lens.len() < 2 || lens.len() > MAX_SPANS || lens.iter().all(|&t| fast_paths::tail_trim_start(t) == 0) {
+            return None;
+        }
+        let mut c0 = 0;
+        let spans = lens
+            .iter()
+            .map(|&t| {
+                assert!(t > 0, "a prefill span has at least one row");
+                let ts = fast_paths::tail_trim_start(t);
+                let s = TailSpan { ts, rows: t - ts, c0 };
+                c0 += s.rows;
+                s
+            })
+            .collect();
+        Some(TailPlan { spans, n: c0 })
+    }
+
+    /// `k_rowcopy` table from each span's tail in the batch layout (`row0[si] + ts`) to its compact rows (`gather`),
+    /// or back (`!gather`).
+    fn copy_table(&self, row0: &[usize], gather: bool) -> Vec<RowCopySpan> {
+        self.spans
+            .iter()
+            .zip(row0)
+            .map(|(s, &r0)| {
+                let (batch, compact) = ((r0 + s.ts) as u32, s.c0 as u32);
+                let (src_row, dst_row) = if gather { (batch, compact) } else { (compact, batch) };
+                RowCopySpan { src_row, dst_row, rows: s.rows as u32, pad: 0 }
+            })
+            .collect()
+    }
 }
 /// dev (key eviction experiments): the far keys of the full-attention slots replaced by a selection (`rows` per group,
 /// the last one a summary of the evicted keys with score bias `lastbias`); keys from position `r0` on are untouched
@@ -6123,6 +6202,37 @@ impl Engine {
         self.go(e, C_CTRLN, "k_ctrl_apply_b", &a, (t, jobs.len(), 1), 256);
     }
 
+    /// Copy each span's tail rows of a `words`-wide array between the batch layout (`batch`, row stride `batch_stride`
+    /// words) and the compact layout of a multi-span tail trim (`compact`, stride `words`): `gather` moves batch to
+    /// compact, otherwise compact to batch. No barrier: copies into distinct arrays may run together.
+    #[allow(clippy::too_many_arguments)]
+    fn tail_copy(
+        &self,
+        e: &Enc,
+        plan: &TailPlan,
+        row0: &[usize],
+        gather: bool,
+        batch: u32,
+        batch_stride: usize,
+        compact: u32,
+        words: usize,
+    ) {
+        let table = plan.copy_table(row0, gather);
+        let mut a = RowCopyArgs {
+            src_off: if gather { batch } else { compact },
+            dst_off: if gather { compact } else { batch },
+            words: words as u32,
+            src_stride: if gather { batch_stride } else { words } as u32,
+            dst_stride: if gather { words } else { batch_stride } as u32,
+            nspan: table.len() as u32,
+            pad: [0; 2],
+            sp: [RowCopySpan::default(); MAX_SPANS],
+        };
+        a.sp[..table.len()].copy_from_slice(&table);
+        let max_rows = plan.spans.iter().map(|s| s.rows).max().unwrap_or(0);
+        self.go_nb(e, C_GATHER, "k_rowcopy", &a, (words.div_ceil(256), max_rows, table.len()), 256);
+    }
+
     /// f32 [rows][k] (row stride src_stride, optional row gather) -> half [rows][dst_stride] at dst
     #[allow(clippy::too_many_arguments)]
     fn tohalf(
@@ -8308,10 +8418,15 @@ impl Engine {
         // Last layer: nothing after the batch reads its outputs except the final token (logits) and the conv states (last 3
         // rows of the two branch outputs). It is a full-attention layer, so K/V still cover every token, but queries, attention,
         // output projection and FFN only run from row t-8: the conv/residual chain makes rows >= t-2 of the result exact.
+        // A single span keeps its tail rows in place (`trim`); several spans gather theirs into compact rows (`tail_plan`).
         let mut trim = [0usize; N_PHYS];
-        // Verify needs every row's logits, so it does not take the last-layer tail trim (single span, t > 16).
-        if verify_k.is_none() && spans.len() == 1 && fast_paths::tail_trim_gate(self.hgemm, self.tail.get()).is_on() && t > 16 {
-            trim[N_PHYS - 1] = t - 8;
+        let mut tail_plan: Option<TailPlan> = None;
+        if fast_paths::tail_trim_step(self.hgemm, self.tail.get(), dec, verify_k.is_some()) {
+            if spans.len() == 1 {
+                trim[N_PHYS - 1] = fast_paths::tail_trim_start(t);
+            } else {
+                tail_plan = TailPlan::new(&spans.iter().map(|sp| sp.t).collect::<Vec<_>>());
+            }
         }
         // After each layer: every `chunk` layers, commit what is encoded and continue in a new buffer, bound alike.
         let mut layers_done = 0usize;
@@ -8355,6 +8470,7 @@ impl Engine {
                 &mut va,
                 &[],
                 tr,
+                None,
                 false,
             );
             flush(&mut e, &mut seg_cb);
@@ -8397,6 +8513,7 @@ impl Engine {
                     &mut va,
                     &pinned,
                     0,
+                    None,
                     false,
                 );
                 flush(&mut e, &mut seg_cb);
@@ -8424,6 +8541,7 @@ impl Engine {
                         &mut va,
                         &pinned_w,
                         0,
+                        None,
                         dry_weak_state,
                     );
                 }
@@ -8454,6 +8572,7 @@ impl Engine {
                 &mut va,
                 &[],
                 tr,
+                if ip == N_PHYS - 1 { tail_plan.as_ref() } else { None },
                 coda_dry,
             );
             flush(&mut e, &mut seg_cb);
@@ -8656,6 +8775,7 @@ impl Engine {
         va: &mut VecAlloc,
         pinned: &[usize],
         ts: usize,
+        mt: Option<&TailPlan>,
         dry_state: bool,
     ) -> usize {
         let l = &self.layers[ip];
@@ -8678,9 +8798,21 @@ impl Engine {
         )
         .is_on();
         let (qgh, rth) = (hatt, hatt);
-        // the query side (queries, attention, output projection, FFN) covers rows [ts, t); the key side always all rows
+        // the query side (queries, attention, output projection, FFN) covers rows [ts, t); the key side always all rows.
+        // Several spans (`mt`): the query side covers each span's tail rows, gathered into compact rows [0, n).
         assert!(ts == 0 || (ctl.is_none() && hatt));
-        let n = t - ts;
+        assert!(
+            mt.is_none() || (ts == 0 && ctl.is_none() && hatt && !dec && !self.verify_record.get()),
+            "a multi-span tail trim is a prefill step's last layer on the fp16 path"
+        );
+        let n = mt.map_or(t - ts, |p| p.n);
+        // Compact scratch of a multi-span trim. This layer has no controller and takes the fp16 path, so nothing in it
+        // touches the controller messages and gains (`msg`, `gain_o`) or the f32 mix outputs (`inp`; the mixes write
+        // half only), and nothing after it reads them. Each holds the arena's row count of E words.
+        let tail_x = b.msg[0]; // the query input (E / 2 words a row), then the attention output (NH * HD / 2)
+        let tail_q = [b.msg[1], b.msg[2], b.msg[3], b.inp[0]]; // q, gate, rel, sink
+        let tail_blocks = [b.gain_o[0], b.gain_o[1], b.gain_o[2], b.gain_o[3], b.inp[1]];
+        let tail_out = b.inp[2];
         let nn_ = n as u32;
         let sh = |off: u32, dim: usize| off + (ts * dim) as u32;
         // ---- attention inputs
@@ -8770,7 +8902,24 @@ impl Engine {
                 hs.push(Engine::hseg(kp, b.xh[xi[1]], b.kdyn));
                 hs.push(Engine::hseg(vp, b.xh[xi[2]], b.vdyn));
             }
-            if ts == 0 {
+            if let Some(p) = mt {
+                // keys and values for every row; queries for the spans' tails: gather their inputs, project them in
+                // compact rows, and scatter q / gate / rel / sink back to the batch rows K/V prep and attention read
+                self.gemm_h_dec(e, C_QKV, &hs, t, false);
+                self.tail_copy(e, p, row0, true, b.xh[xi[0]], E / 2, tail_x, E / 2);
+                e.barrier();
+                let batch_out: Vec<(u32, usize)> =
+                    hq.iter().map(|sg| (sg.out_off, sg.nrows as usize / (1 + sg.hout as usize))).collect();
+                for (sg, &dst) in hq.iter_mut().zip(&tail_q) {
+                    sg.xh_off = tail_x;
+                    sg.out_off = dst;
+                }
+                self.gemm_h_dec(e, C_QKV, &hq, n, false);
+                for (&(out, words), &src) in batch_out.iter().zip(&tail_q) {
+                    self.tail_copy(e, p, row0, false, out, words, src, words);
+                }
+                e.barrier();
+            } else if ts == 0 {
                 hq.extend_from_slice(&hs);
                 self.gemm_h_dec(e, C_QKV, &hq, t, Self::want_decode_sized(dec, self.verify_record.get(), t));
             } else {
@@ -9189,6 +9338,8 @@ impl Engine {
             }
             let run = self.on(sp.lane);
             let (p0, t, r0) = (sp.p0, sp.t, row0[si]);
+            // this span's first query row: K/V prep covers all its rows, attention only [ts, t)
+            let ts = mt.map_or(ts, |p| p.spans[si].ts);
             let tt = t as u32;
             // a row-major region shifted to this span's first row
             let rs = |off: u32, dim: usize| off + (r0 * dim) as u32;
@@ -9527,7 +9678,14 @@ impl Engine {
                 self.tohalf(e, C_WO, b.attn_g, NH * HD, b.agh, NH * HD, NH * HD, t, None);
                 e.barrier();
             }
-            self.gemm_h_dec(e, C_WO, &[Engine::hseg(&l.wo, sh(b.agh, NH * HD / 2), sh(b.wo_y, E))], n, Self::want_decode_sized(dec, self.verify_record.get(), n));
+            if let Some(p) = mt {
+                // the spans' attention rows into compact rows; the output projection writes compact rows of wo_y
+                self.tail_copy(e, p, row0, true, b.agh, NH * HD / 2, tail_x, NH * HD / 2);
+                e.barrier();
+                self.gemm_h_dec(e, C_WO, &[Engine::hseg(&l.wo, tail_x, b.wo_y)], n, false);
+            } else {
+                self.gemm_h_dec(e, C_WO, &[Engine::hseg(&l.wo, sh(b.agh, NH * HD / 2), sh(b.wo_y, E))], n, Self::want_decode_sized(dec, self.verify_record.get(), n));
+            }
         } else {
             self.gemm(e, C_WO, &[Engine::gseg(&l.wo, b.attn_g, b.wo_y)], t);
         }
@@ -9553,12 +9711,20 @@ impl Engine {
             self.go(e, C_WOPOST, "k_postconv_state_dec", &pc, (E / 256, spans.len(), 1), 256);
         } else {
             for (si, sp) in spans.iter().enumerate() {
-                let (q0, qn) = (((row0[si] + ts) * E) as u32, sp.t - ts);
+                // (batch row of the residual, row of y and the output, rows): a multi-span trim reads the residual
+                // in the batch layout and writes compact rows
+                let (rq, q0, qn) = match mt {
+                    Some(p) => {
+                        let ps = p.spans[si];
+                        (((row0[si] + ps.ts) * E) as u32, (ps.c0 * E) as u32, ps.rows)
+                    }
+                    None => (((row0[si] + ts) * E) as u32, ((row0[si] + ts) * E) as u32, sp.t - ts),
+                };
                 sp.lane.with_cs_buf(|buf, off, _| e.buf(buf, off, 4));
                 let cv = ConvBArgs {
                     y_off: b.wo_y + q0,
                     ldy: es,
-                    res_off: vo(cur) + q0,
+                    res_off: vo(cur) + rq,
                     out_off: vo(mid) + q0,
                     cs_off: cs_slot + (2 * NKV * HD * 3) as u32,
                     convw_off: l.attn_post_conv,
@@ -9571,12 +9737,18 @@ impl Engine {
             if !dry_state {
                 for (si, sp) in spans.iter().enumerate() {
                     sp.lane.with_cs_buf(|buf, off, _| e.buf(buf, off, 4));
+                    // the state is the last three rows of y (all of them when shorter): a trimmed span's are its compact
+                    // tail's last three, an untrimmed span's compact rows are all of its rows
+                    let (x0, xt) = match mt {
+                        Some(p) => (p.spans[si].c0, p.spans[si].rows),
+                        None => (row0[si], sp.t),
+                    };
                     let su = StateArgs {
-                        x_off: b.wo_y + (row0[si] * E) as u32,
+                        x_off: b.wo_y + (x0 * E) as u32,
                         ldx: es,
                         cs_off: cs_slot + (2 * NKV * HD * 3) as u32,
                         nch: es,
-                        t: sp.t as u32,
+                        t: xt as u32,
                         pad: [0; 3],
                     };
                     self.keep_state(e, si, &su, C_WOPOST, (E / 256, 1, 1));
@@ -9589,7 +9761,18 @@ impl Engine {
             blocks.push(cur);
         }
         // ---- FFN input
-        let mut st: Vec<u32> = blocks.iter().map(|&v| sh(vo(v), E)).collect();
+        let mut st: Vec<u32> = match mt {
+            Some(p) => {
+                // the block outputs mixed in, at the compact rows of the trimmed layer (mid already is)
+                assert!(blocks.len() <= tail_blocks.len(), "a multi-span tail trim has room for {} block outputs", tail_blocks.len());
+                for (&v, &dst) in blocks.iter().zip(&tail_blocks) {
+                    self.tail_copy(e, p, row0, true, vo(v), E, dst, E);
+                }
+                e.barrier();
+                tail_blocks[..blocks.len()].to_vec()
+            }
+            None => blocks.iter().map(|&v| sh(vo(v), E)).collect(),
+        };
         st.push(sh(vo(mid), E));
         let x = if let Some(lw) = ctl {
             let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[], es);
@@ -9935,13 +10118,17 @@ impl Engine {
             self.go(e, C_FFNPOST, "k_postconv_state_dec", &pc, (E / 256, spans.len(), 1), 256);
         } else {
             for (si, sp) in spans.iter().enumerate() {
-                let (q0, qn) = (((row0[si] + ts) * E) as u32, sp.t - ts);
+                // a multi-span trim writes compact rows of its scratch, scattered into `out` below
+                let (q0, qn, dst) = match mt {
+                    Some(p) => ((p.spans[si].c0 * E) as u32, p.spans[si].rows, tail_out),
+                    None => (((row0[si] + ts) * E) as u32, sp.t - ts, vo(out)),
+                };
                 sp.lane.with_cs_buf(|buf, off, _| e.buf(buf, off, 4));
                 let cv = ConvBArgs {
                     y_off: b.ffn_y + q0,
                     ldy: es,
                     res_off: vo(mid) + q0,
-                    out_off: vo(out) + q0,
+                    out_off: dst + q0,
                     cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
                     convw_off: l.ffn_post_conv,
                     has_res: 1,
@@ -9953,12 +10140,16 @@ impl Engine {
             if !dry_state {
                 for (si, sp) in spans.iter().enumerate() {
                     sp.lane.with_cs_buf(|buf, off, _| e.buf(buf, off, 4));
+                    let (x0, xt) = match mt {
+                        Some(p) => (p.spans[si].c0, p.spans[si].rows),
+                        None => (row0[si], sp.t),
+                    };
                     let su = StateArgs {
-                        x_off: b.ffn_y + (row0[si] * E) as u32,
+                        x_off: b.ffn_y + (x0 * E) as u32,
                         ldx: es,
                         cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
                         nch: es,
-                        t: sp.t as u32,
+                        t: xt as u32,
                         pad: [0; 3],
                     };
                     self.keep_state(e, si, &su, C_FFNPOST, (E / 256, 1, 1));
@@ -9966,6 +10157,11 @@ impl Engine {
                 }
                 e.barrier();
             }
+        }
+        if let Some(p) = mt {
+            // the layer's output rows back to the batch layout, where the logits read each span's last row
+            self.tail_copy(e, p, row0, false, vo(out), E, tail_out, E);
+            e.barrier();
         }
         out
     }

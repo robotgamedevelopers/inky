@@ -838,6 +838,20 @@ kernel void k_devcopy(device const uint * A [[buffer(2)]], device uint * D [[buf
     if (gid < a.n) D[a.dst + gid] = A[a.src + gid];
 }
 
+// ---- row-range copies inside the arena for the multi-span last-layer tail trim: per span, `rows` rows of `words`
+// 32-bit words from row `src_row` (row stride `src_stride` words) to row `dst_row` (stride `dst_stride`). A gather moves
+// each span's tail rows to the compact rows the trimmed layer works on; a scatter moves them back. A plain word copy
+// (no float arithmetic), so it is bit-exact for f32 and half rows alike. grid (words/256, max rows, spans), 256 threads.
+struct RowCopySpan { uint src_row, dst_row, rows, pad; };
+struct RowCopyArgs { uint src_off, dst_off, words, src_stride, dst_stride, nspan, pad0, pad1; RowCopySpan sp[128]; };
+kernel void k_rowcopy(device uint * A [[buffer(2)]], constant RowCopyArgs & a [[buffer(5)]],
+                      uint3 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    const uint c = tgp.x * 256 + tid, r = tgp.y;
+    const RowCopySpan s = a.sp[tgp.z];
+    if (c >= a.words || r >= s.rows) return;
+    A[a.dst_off + (ulong) (s.dst_row + r) * a.dst_stride + c] = A[a.src_off + (ulong) (s.src_row + r) * a.src_stride + c];
+}
+
 // ---- per-token K/V conv + clip/norm + cache write, Q and R preparation. grid (T, NKV), 128 threads.
 struct KvPrepArgs {
     uint T, p0, ring, cap, k_base, v_base, cs_off, q_off;
