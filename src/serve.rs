@@ -6683,6 +6683,8 @@ struct Ctx {
     sampling: SamplingPolicy,
     /// `INK_REQUEST_FAIRNESS`: record `response.sched`. Off unless the switch is 1.
     request_fairness: bool,
+    /// the startup fast-path report (`engine::fast_paths`), `/health` `fast_paths`; `Null` in fixtures
+    fast_paths: serde_json::Value,
     /// Queued and in-flight generation turns awaiting a terminal card record.
     inflight_turns: InflightTurns,
 }
@@ -6841,6 +6843,37 @@ fn health_response(cx: &Ctx, now: Instant) -> (u16, String) {
     health_response_with_auth(cx, now, false)
 }
 
+/// The startup fast-path report of `eng` under `o`: the `/health` `fast_paths` object and the log block, or, with
+/// `INK_REQUIRE_FAST_PATHS=1` and a path off for a reason not accepted, the log block and the refusal.
+fn fast_path_startup(
+    eng: &Engine,
+    o: &ServeOpts,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<(serde_json::Value, Vec<String>), (Vec<String>, String)> {
+    let inputs = eng.fast_path_inputs(o.dspark.is_some(), o.kv_stitch);
+    fast_path_verdict(&crate::engine::fast_paths::report(&inputs), get)
+}
+
+/// [`fast_path_startup`] after the report: read the policy through `get` and apply it.
+fn fast_path_verdict(
+    report: &crate::engine::fast_paths::Report,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<(serde_json::Value, Vec<String>), (Vec<String>, String)> {
+    let policy = crate::engine::fast_paths::Policy::read(get).map_err(|e| (Vec::new(), format!("[inky] {e}")))?;
+    let lines = report.log_lines(&policy);
+    let bad: Vec<&str> = report.unaccepted(&policy).iter().map(|p| p.id).collect();
+    if policy.require && !bad.is_empty() {
+        return Err((
+            lines,
+            format!(
+                "[fast-paths] INK_REQUIRE_FAST_PATHS=1: refusing to start, off without an opt-out: {} (name them in INK_FAST_PATH_OPT_OUT to accept)",
+                bad.join(", ")
+            ),
+        ));
+    }
+    Ok((report.to_json(&policy), lines))
+}
+
 fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (u16, String) {
     let (ok, reason) = cx.health.check(now);
     let kv_bytes_per_elem: u32 = if cx.kv8 || cx.kv4 { 1 } else { 2 };
@@ -6880,6 +6913,9 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         ("kv_row_bytes".into(), json!(kv_row_bytes)),
         ("kv_bytes_per_elem".into(), json!(kv_bytes_per_elem)),
     ]);
+    if !cx.fast_paths.is_null() {
+        obj.insert("fast_paths".into(), cx.fast_paths.clone());
+    }
     if let Some(bytes) = crate::process_footprint_bytes() {
         obj.insert("process_footprint_bytes".into(), json!(bytes));
     }
@@ -10037,6 +10073,21 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         eprintln!("{e}");
         std::process::exit(2);
     }
+    let fast_paths = match fast_path_startup(&eng, &o, |name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())) {
+        Ok((json, lines)) => {
+            for l in lines {
+                eprintln!("{l}");
+            }
+            json
+        }
+        Err((lines, e)) => {
+            for l in lines {
+                eprintln!("{l}");
+            }
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
     let retained_host_budget_bytes = pool_budget.retained_host_budget_bytes;
     let kv_pool_budget_bytes = pool_budget.kv_pool_budget_bytes;
     eng.ensure_dbatch(effective_lanes);
@@ -10194,6 +10245,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         kv8: eng.kv8,
         kv4: eng.kv4,
         kv_window_pct: eng.kv_window_pct,
+        fast_paths,
         kv_pool_window_slots: pool_win_slots,
         kv_pool_full_slots: pool_full_slots,
         seq: Default::default(),
@@ -10716,6 +10768,7 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            fast_paths: serde_json::Value::Null,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -12292,6 +12345,7 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            fast_paths: serde_json::Value::Null,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -12363,6 +12417,7 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            fast_paths: serde_json::Value::Null,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -12467,6 +12522,7 @@ mod tests {
                 kv8: false,
                 kv4: false,
                 kv_window_pct: 15,
+                fast_paths: serde_json::Value::Null,
                 kv_pool_window_slots: 0,
                 kv_pool_full_slots: 0,
                 seq: Default::default(),
@@ -12586,6 +12642,7 @@ mod tests {
                 kv8: false,
                 kv4: false,
                 kv_window_pct: 15,
+                fast_paths: serde_json::Value::Null,
                 kv_pool_window_slots: 0,
                 kv_pool_full_slots: 0,
                 seq: Default::default(),
@@ -12707,6 +12764,7 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            fast_paths: serde_json::Value::Null,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -12780,6 +12838,7 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            fast_paths: serde_json::Value::Null,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -13045,6 +13104,7 @@ mod tests {
                     kv8: false,
                     kv4: false,
                     kv_window_pct: 15,
+                    fast_paths: serde_json::Value::Null,
                     kv_pool_window_slots: 0,
                     kv_pool_full_slots: 0,
                     seq: Default::default(),
@@ -14269,6 +14329,50 @@ mod tests {
     }
 
     #[test]
+    fn health_carries_the_startup_fast_path_report() {
+        let (mut cx, _jrx) = admission_test_ctx_with(4, 2, Duration::from_secs(1), 4);
+        let mut i = crate::engine::fast_paths::Inputs::serve_default();
+        i.dspark = true;
+        i.sparse_topk = false;
+        let (report, lines) = fast_path_verdict(&crate::engine::fast_paths::report(&i), |_| None).unwrap();
+        assert!(lines.iter().any(|l| l.contains("WARNING") && l.contains("sparse_topk")), "{lines:?}");
+        cx.fast_paths = report;
+        let h: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["on"], false);
+        assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["kind"], "missing");
+        assert_eq!(h["fast_paths"]["paths"]["tc_prefill_attn"]["on"], true);
+        assert_eq!(h["fast_paths"]["unaccepted"], json!(["sparse_topk"]));
+        assert_eq!(h["fast_paths"]["require"], false);
+    }
+
+    #[test]
+    fn require_fast_paths_refuses_a_gated_path_unless_it_is_opted_out() {
+        let mut i = crate::engine::fast_paths::Inputs::serve_default();
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+        };
+        // the default configuration starts under the requirement: only the measured TC-decode default is off
+        assert!(fast_path_verdict(&crate::engine::fast_paths::report(&i), env(&[("INK_REQUIRE_FAST_PATHS", "1")])).is_ok());
+        i.kv8 = true;
+        i.env.tc_attn_dec = true;
+        let r = crate::engine::fast_paths::report(&i);
+        let (lines, err) = fast_path_verdict(&r, env(&[("INK_REQUIRE_FAST_PATHS", "1")])).unwrap_err();
+        assert!(err.contains("refusing to start") && err.contains("tc_decode_attn"), "{err}");
+        assert!(lines.iter().any(|l| l.contains("!! OFF  tc_decode_attn")), "{lines:?}");
+        let (json, _) = fast_path_verdict(
+            &r,
+            env(&[("INK_REQUIRE_FAST_PATHS", "1"), ("INK_FAST_PATH_OPT_OUT", "tc_decode_attn")]),
+        )
+        .unwrap();
+        assert_eq!(json["unaccepted"], json!([]));
+        assert_eq!(json["opt_out"], json!(["tc_decode_attn"]));
+        // without the requirement it warns and starts
+        assert!(fast_path_verdict(&r, env(&[])).is_ok());
+        let (_, err) = fast_path_verdict(&r, env(&[("INK_FAST_PATH_OPT_OUT", "nope")])).unwrap_err();
+        assert!(err.contains("unknown fast path"), "{err}");
+    }
+
+    #[test]
     fn health_body_reports_ok_active_lanes_and_inflight() {
         let (mut cx, _jrx) = admission_test_ctx_with(4, 2, Duration::from_secs(1), 4);
         let b = cx.budget;
@@ -14789,6 +14893,7 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            fast_paths: serde_json::Value::Null,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -15121,6 +15226,7 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            fast_paths: serde_json::Value::Null,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -15230,6 +15336,7 @@ mod tests {
             kv8: false,
             kv4: false,
             kv_window_pct: 15,
+            fast_paths: serde_json::Value::Null,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),

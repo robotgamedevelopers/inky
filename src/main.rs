@@ -917,7 +917,7 @@ fn parse_serve(
             }
         }
         None => {
-            if explicit_exact || o.dspark.is_some() || o.full_attn_budget.is_some() {
+            if engine::fast_paths::default_sparse_topk_dropped_by(explicit_exact, o.dspark.is_some(), o.full_attn_budget.is_some()).is_some() {
                 o.sparse_topk = None;
                 if !sparse_anchors_set {
                     o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
