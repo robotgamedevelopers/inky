@@ -92,7 +92,7 @@ INKY_SERVE_KEY="$YOUR_SECRET" \
 | `--dspark PATH` | unset | DSpark drafter GGUF for speculative decoding; `--draft-k N` (3) sets draft tokens per verify step, 1 to 4 |
 | `--no-mpp` | off | Use the Metal 3 kernels instead of the Metal 4 tensor kernels |
 | `--spill-dir DIR` | unset | Optional NVMe SSD spill directory for LRU-evicted `ServeBlockCache` checkpoints (`--max-spill-bytes` caps disk usage) |
-| `--record-dir DIR` | unset | Optional private (`0700`) JSONL card-turn recording directory (`--record-max-bytes` caps per-file rotation) |
+| `--record-dir DIR` | unset | Optional private (`0700`) JSONL card-turn recording directory (`--record-max-bytes` caps per-file rotation); schema v2 also records the generated output, reasoning, token ids and sampling settings ([RECORD-FORMAT.md](RECORD-FORMAT.md)) |
 | `-n MAX` | 16384, or half of `-c` when `-c` is 16384 or less | Positive default reply budget for Chat Completions. Messages requires `max_tokens` in the request. |
 
 An unkeyed server binds only to loopback by default. A private non-loopback address requires `--key-env` or `--allow-unauthenticated-non-loopback`; public routable bind addresses are refused. If you pass `--key-env`, startup requires a usable key in the named variable.

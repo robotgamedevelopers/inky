@@ -4,6 +4,7 @@
 //! background channel so request/decode threads never stall on disk I/O. Auth headers
 //! (`Authorization`, `Cookie`, `x-api-key`) are never recorded. The same writer, rotation and
 //! permissions carry the operator metrics snapshots (`metrics-YYYYMMDD.jsonl`, `INK_METRICS_SNAPSHOT_SECS`).
+//! The card row format, schema v1 and v2, is documented in `docs/RECORD-FORMAT.md`.
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
