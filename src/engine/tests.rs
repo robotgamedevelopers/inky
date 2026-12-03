@@ -7972,3 +7972,122 @@ fn tail_trim_keeps_enough_rows_and_fits_its_scratch() {
         assert!(E / 2 <= E && NH * HD / 2 <= E && NH * NREL <= E && NH <= E);
     }
 }
+
+/// Wanted spans `0..m` take one GEMM straight into `b.lg`; any other set goes through scratch in groups of at most
+/// `scratch_rows` (and `MAX_SPANS`) rows, consecutive spans merged into one copy; no scratch row means one GEMM a span.
+#[test]
+fn span_logits_gemms_plan_direct_and_scattered_rows() {
+    let rc = |src_row, dst_row, rows| RowCopySpan { src_row, dst_row, rows, pad: 0 };
+    let direct = |m| vec![LogitsGemm { k0: 0, rows: m, direct: true, copies: vec![] }];
+    assert_eq!(span_logits_gemms(&[0, 1, 2], 0), Some(direct(3)), "a prefix needs no scratch");
+    assert_eq!(span_logits_gemms(&[0], 5), Some(direct(1)));
+    assert_eq!(span_logits_gemms(&[1, 4], 0), None, "no scratch row: one GEMM per span");
+    assert_eq!(
+        span_logits_gemms(&[0, 2, 3, 4, 7], 8),
+        Some(vec![LogitsGemm { k0: 0, rows: 5, direct: false, copies: vec![rc(0, 0, 1), rc(1, 2, 3), rc(4, 7, 1)] }])
+    );
+    assert_eq!(
+        span_logits_gemms(&[1, 2, 5], 2),
+        Some(vec![
+            LogitsGemm { k0: 0, rows: 2, direct: false, copies: vec![rc(0, 1, 2)] },
+            LogitsGemm { k0: 2, rows: 1, direct: false, copies: vec![rc(0, 5, 1)] },
+        ])
+    );
+    let every_other: Vec<usize> = (1..2 * MAX_SPANS).step_by(2).collect();
+    let g = span_logits_gemms(&every_other, usize::MAX).unwrap();
+    assert_eq!(g.len(), 1);
+    assert_eq!(g[0].copies.len(), MAX_SPANS, "one k_rowcopy table");
+}
+
+/// Emulate the batched head on a word arena: compact row k of the GEMM output is span `want[k]`'s logits. Every
+/// wanted span's row of `b.lg` must end up holding its own logits, and no other row of `b.lg` may be written.
+#[test]
+fn span_logits_gemms_put_each_row_at_its_span() {
+    let vp = 3usize;
+    for (nspans, want, scratch_rows) in [
+        (6usize, vec![0usize, 1, 2, 3, 4, 5], 0usize),
+        (6, vec![0, 1, 2], 1),
+        (6, vec![1, 3, 4], 1),
+        (6, vec![1, 3, 4], 2),
+        (9, vec![0, 2, 3, 4, 8], 3),
+        (MAX_SPANS, (0..MAX_SPANS).filter(|i| i % 3 != 1).collect(), 40),
+    ] {
+        let logits = |k: usize, w: usize| (1000 * (k + 1) + w) as u32;
+        let mut lg = vec![u32::MAX; nspans * vp];
+        let mut scratch = vec![0u32; scratch_rows.max(1) * vp];
+        for g in span_logits_gemms(&want, scratch_rows).expect("a plan") {
+            for r in 0..g.rows {
+                for w in 0..vp {
+                    let v = logits(g.k0 + r, w);
+                    if g.direct {
+                        lg[(g.k0 + r) * vp + w] = v;
+                    } else {
+                        scratch[r * vp + w] = v;
+                    }
+                }
+            }
+            assert!(g.copies.len() <= MAX_SPANS);
+            for c in &g.copies {
+                for r in 0..c.rows as usize {
+                    for w in 0..vp {
+                        lg[(c.dst_row as usize + r) * vp + w] = scratch[(c.src_row as usize + r) * vp + w];
+                    }
+                }
+            }
+        }
+        for si in 0..nspans {
+            for w in 0..vp {
+                let want_v = want.iter().position(|&s| s == si).map_or(u32::MAX, |k| logits(k, w));
+                assert_eq!(lg[si * vp + w], want_v, "{want:?} scratch {scratch_rows}: span {si}");
+            }
+        }
+    }
+}
+
+/// The batched multi-span head must give every wanted span exactly the logits of the one-GEMM-per-span head, with
+/// the multi-span tail trim on, for a scattered logits mask (the scratch-and-scatter route) and for every span (the
+/// direct route), and leave the same caches. Run on an M5: `cargo test --release -- --ignored batched_span_logits`.
+#[test]
+#[ignore = "requires local Inkling-2-Mini GGUF on M5"]
+fn batched_span_logits_match_per_span_logits() {
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    let eng = Engine::load(&model, 256);
+    eng.ensure_batch(eng.chunk);
+    assert!(eng.hgemm, "the batched head is the fp16 path's");
+    assert!(eng.tail.get(), "the tail trim is on by default");
+    let lens = [40usize, 3, 25, 1, 18, 33, 17];
+    let masks: [Vec<bool>; 2] = [vec![true, false, true, true, false, true, false], vec![true; 7]];
+    for mask in &masks {
+        let run = |per_span: bool| {
+            eng.per_span_logits.set(per_span);
+            let lanes: Vec<Lane> = (0..lens.len())
+                .map(|i| {
+                    let l = Lane::new(&eng);
+                    let r = eng.on(&l);
+                    r.reserve(64, false);
+                    r.set_tokens(0, &(0..64).map(|q| (1000 + 37 * i + 11 * q) as u32).collect::<Vec<_>>());
+                    l
+                })
+                .collect();
+            let spans: Vec<Span> = lanes.iter().zip(&lens).map(|(lane, &t)| Span { lane, p0: 0, t }).collect();
+            let cb = eng.gpu.cmd();
+            eng.encode_spans_logits(&cb, &spans, mask, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            let rows: Vec<Vec<u32>> = (0..lens.len())
+                .filter(|&si| mask[si])
+                .map(|si| eng.span_logits(si).iter().map(|x| x.to_bits()).collect())
+                .collect();
+            let hashes: Vec<u64> = lanes.iter().map(|l| eng.lane_hash(l)).collect();
+            (rows, hashes)
+        };
+        let (per_rows, per_hash) = run(true);
+        let (bat_rows, bat_hash) = run(false);
+        eng.per_span_logits.set(false);
+        assert!(per_rows.iter().flatten().all(|&b| f32::from_bits(b).is_finite()));
+        assert_eq!(per_hash, bat_hash, "mask {mask:?}: caches and conv states");
+        for (k, (a, b)) in per_rows.iter().zip(&bat_rows).enumerate() {
+            assert!(a == b, "mask {mask:?}: wanted row {k} differs between the per-span and batched heads");
+        }
+    }
+}

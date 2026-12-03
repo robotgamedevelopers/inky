@@ -4543,7 +4543,9 @@ fn lanes(o: &Opts) {
 /// mixes prefill spans of several sizes with decode spans. INK_LANES lists the lane counts to try (including 64, matching
 /// serve's M5 Max default; counts up to engine::MAX_SPANS = 128 run in one encode_spans call, and larger counts such as 129
 /// dispatch in waves of at most MAX_SPANS spans). The lanes alone run without the last-layer tail trim, so every batch
-/// (one span trimmed in place, several through compact rows) must also match the untrimmed layer bit for bit.
+/// (one span trimmed in place, several through compact rows) must also match the untrimmed layer bit for bit. Odd steps
+/// ask logits of a scattered subset of spans, so a multi-span step's batched LM head is checked on both its routes
+/// (straight into b.lg, and through scratch and a scatter) against a lone span's head.
 /// INK_SPANS_SABOTAGE=1 is the negative control: one span is bound to the next lane's state, and the gate must then
 /// fail; tests/ci.sh runs it and requires that failure, so the gate is known to catch a wrong-lane binding.
 fn spans(o: &Opts) {
@@ -4645,12 +4647,20 @@ fn spans(o: &Opts) {
                     mixed += 1;
                 }
                 nsteps += 1;
+                // odd steps read logits for a scattered subset of the spans only, so the batched LM head's scatter
+                // route is checked as well as its direct one; a span without logits that step compares as equal
+                let mask: Vec<bool> = (0..w_sp_slice.len()).map(|k| s % 2 == 0 || (k + s) % 3 != 0).collect();
                 let cb = eng.gpu.cmd();
-                eng.encode_spans(&cb, w_sp_slice, true, false);
+                eng.encode_spans_logits(&cb, w_sp_slice, &mask, false);
                 cb.commit();
                 wait_gate(&cb, "spans batch", w_sp_slice[0].p0);
                 for (k, &i) in w_who.iter().enumerate() {
-                    hs[i].push(fnv(&(if w_sp_slice.len() == 1 { eng.logits() } else { eng.span_logits(k) })));
+                    let h = if !mask[k] {
+                        alone[i].0[hs[i].len()]
+                    } else {
+                        fnv(&(if w_sp_slice.len() == 1 { eng.logits() } else { eng.span_logits(k) }))
+                    };
+                    hs[i].push(h);
                 }
             }
         }
