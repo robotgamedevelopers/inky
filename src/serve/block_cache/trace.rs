@@ -55,10 +55,10 @@ struct Trace {
 }
 
 impl Trace {
-    fn new() -> Self {
+    fn new(full_slots: usize, window_slots: usize) -> Self {
         Self {
             cache: ServeBlockCache::new(),
-            pools: BlockPools::with_capacities(44, 40, 2).unwrap(),
+            pools: BlockPools::with_capacities(full_slots, window_slots, 2).unwrap(),
             tables: std::array::from_fn(|_| BlockTable::new(TABLE_BLOCKS).unwrap()),
             lanes: std::array::from_fn(|_| Lane::default()),
             rows: Vec::new(),
@@ -117,9 +117,20 @@ impl Trace {
                     .map(|&(_, index, entry)| entry_row(index, entry))),
             ])
         }));
+        let ranks = set(self.cache.starts.iter().map(|(&id, start)| {
+            let rank = self.cache.eviction_rank(id, start);
+            let reuse = &start.reuse;
+            format!(
+                "[id |-> {}, epoch |-> {}, cur |-> {}, prev |-> {}, born |-> {}, saved |-> {}, recent |-> {}, live |-> {}, bytes |-> {}, host |-> {}]",
+                id_number(rank.sid), reuse.epoch, reuse.current, reuse.previous,
+                start.created_tick.map_or_else(|| "-1".to_string(), |t| t.to_string()), rank.saved_tokens,
+                if rank.recent { "TRUE" } else { "FALSE" }, if rank.live { "TRUE" } else { "FALSE" },
+                rank.bytes, start.host_bytes(),
+            )
+        }));
         self.rows.push(format!(
-            "[op |-> \"{op}\", lane |-> {}, arg |-> {arg}, cs |-> {cs}, pools |-> {pools}, lanes |-> {lanes}, tree |-> {tree}, starts |-> {starts}]",
-            lane + 1,
+            "[op |-> \"{op}\", lane |-> {}, arg |-> {arg}, cs |-> {cs}, pools |-> {pools}, lanes |-> {lanes}, tree |-> {tree}, starts |-> {starts}, ranks |-> {ranks}, tick |-> {}]",
+            lane + 1, self.cache.tick,
         ));
     }
 
@@ -143,6 +154,10 @@ impl Trace {
     }
 
     fn prefill(&mut self, i: usize, end: usize) {
+        self.prefill_observed(i, end, "prefill");
+    }
+
+    fn prefill_observed(&mut self, i: usize, end: usize, op: &str) {
         let lane = &mut self.lanes[i];
         let start = lane.state.written;
         self.cache
@@ -157,7 +172,7 @@ impl Trace {
             end - start,
             || (end as u32).to_le_bytes().to_vec(),
         );
-        self.row("prefill", i, end as u64, 0);
+        self.row(op, i, end as u64, 0);
     }
 
     fn decode(&mut self, i: usize) {
@@ -192,7 +207,7 @@ fn decode_cs(cs: &[u8]) -> usize {
 pub(crate) fn generate(path: &std::path::Path) {
     let long: Vec<u32> = (100..133).collect();
     let fork = [long[0], 700];
-    let mut t = Trace::new();
+    let mut t = Trace::new(44, 40);
     t.row("init", 0, 0, 0);
 
     t.bind(0, &long, 62);
@@ -230,7 +245,87 @@ pub(crate) fn generate(path: &std::path::Path) {
     t.release(1);
     t.evict(every); // Final eviction prunes the surviving ancestor chain.
 
-    let mut out = String::from("---- MODULE ServeCacheTraceData ----\nTrace == <<\n");
-    writeln!(out, "{}\n>>\n====", t.rows.join(",\n")).unwrap();
+    // A two-block checkpoint binds twice (256 saved); a one-block checkpoint
+    // binds three times (192 saved). Both are recent and idle. The first has
+    // more raw credit but less credit per byte. The next write needs one
+    // Full and one Window slot from the completely occupied three-slot pools.
+    let mut pressure = Trace::new(3, 3);
+    pressure.row("init", 0, 0, 0);
+    for (tags, binds) in [(&[800, 801][..], 2), (&[900][..], 3)] {
+        pressure.bind(0, tags, 1);
+        pressure.prefill(0, tags.len() * BLOCK);
+        pressure.release(0);
+        for _ in 0..binds {
+            pressure.bind(0, tags, 1);
+            pressure.release(0);
+        }
+    }
+    pressure.bind(0, &[1000], 1);
+    pressure.prefill_observed(0, 1, "pressure");
+    pressure.release(0);
+
+    let mut out = String::from("---- MODULE ServeCacheTraceData ----\nEXTENDS Integers\n");
+    writeln!(out, "EpochTicks == {REUSE_EPOCH_TICKS}").unwrap();
+    writeln!(out, "SlotBytes == {}", tuple([pressure.pools.full.stride_bytes(), pressure.pools.window.stride_bytes()])).unwrap();
+    writeln!(out, "Traces == <<\n<<{}>>,\n<<{}>>\n>>\n====", t.rows.join(",\n"), pressure.rows.join(",\n")).unwrap();
     std::fs::write(path, out).unwrap();
+}
+
+/// Replay a host-only trim with two independently protected starts and two idle
+/// starts whose credit densities order differently under host and pool pressure.
+pub(crate) fn generate_host_trim(path: &std::path::Path) {
+    let mut cache = ServeBlockCache::new();
+    let mut pools = BlockPools::with_capacities(6, 6, 1).unwrap();
+    let mut table = BlockTable::new(4).unwrap();
+    let mut lane = LaneBlockState::default();
+    let mut external = BlockTable::new(4).unwrap();
+    for (tag, blocks, binds, hold_external, keep_lane) in [
+        (1000, 1, 3, false, false),
+        (2000, 2, 2, false, false),
+        (3000, 1, 0, true, false),
+        (4000, 1, 0, false, true),
+    ] {
+        let end = blocks * BLOCK;
+        let prompt: Vec<_> = (tag..=tag + end as u32).collect();
+        lane.prompt_len = prompt.len();
+        cache.ensure_span_blocks(&mut pools, &mut table, 0, end).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut table, &mut lane, &prompt, 0, end, || vec![0; 4096]);
+        if hold_external {
+            let tip = lane.sealed.last().unwrap();
+            for &(kind, bi, e) in &cache.starts[tip].entries {
+                external.fill(pools.of_mut(kind), bi, e.slot(), e.generation()).unwrap();
+            }
+        }
+        if !keep_lane {
+            cache.release_lane(&mut pools, &mut table, &mut lane);
+        }
+        for _ in 0..binds {
+            cache.match_and_bind(&mut pools, &mut table, &mut lane, &prompt);
+            cache.release_lane(&mut pools, &mut table, &mut lane);
+        }
+    }
+
+    let before = set(cache.starts.iter().map(|(&id, st)| {
+        let rank = cache.host_eviction_rank(id, st);
+        let refs = set(st.entries.iter().map(|&(kind, _, e)| {
+            let count = pools.of(kind).record(e.slot()).unwrap().refs();
+            let from_starts = cache.starts.values().flat_map(|s| &s.entries)
+                .filter(|&&(k, _, other)| k == kind && other == e).count();
+            tuple([u64::from(count), from_starts as u64])
+        }));
+        format!(
+            "[id |-> {}, pins |-> {}, refs |-> {}, live |-> {}, recent |-> {}, saved |-> {}, bytes |-> {}, host |-> {}, slots |-> {}]",
+            id_number(id), cache.tree.pin_count(id), refs, if rank.live { "TRUE" } else { "FALSE" },
+            if rank.recent { "TRUE" } else { "FALSE" }, rank.saved_tokens, rank.bytes, st.host_bytes(), st.slot_bytes,
+        )
+    }));
+    let cap = cache.retained_host_bytes() - 1;
+    cache.set_max_retained_host_bytes(cap);
+    let selected = cache.first_eviction_victim(&pools, None).map_or(0, id_number);
+    cache.enforce_retained_host_budget(&mut pools, None);
+    let survivors = set(cache.starts.keys().map(|&id| id_number(id).to_string()));
+    let bytes_after = cache.retained_host_bytes();
+    std::fs::write(path, format!(
+        "---- MODULE ServeHostTrimTraceData ----\nBefore == {before}\nSelected == {selected}\nSurvivors == {survivors}\nCap == {cap}\nBytesAfter == {bytes_after}\n====\n"
+    )).unwrap();
 }

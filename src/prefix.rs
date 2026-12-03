@@ -53,7 +53,7 @@ pub use crate::blocks::BLOCK;
 
 /// One sealed block in one tree. The id carries its tree's identity: an
 /// id from another tree names nothing here, however its index looks.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct SealedId {
     tree: u64,
     index: u64,
@@ -327,7 +327,6 @@ impl<B: Copy> PrefixTree<B> {
     /// How many pins hold this block. Pins are counted here; the pool
     /// ref behind them is the live tree's business (one ref per block,
     /// taken at the first pin).
-    #[cfg(any(test, standalone_blocks))]
     pub fn pin_count(&self, id: SealedId) -> u32 {
         self.node(id).map(|n| n.pins).unwrap_or(0)
     }
