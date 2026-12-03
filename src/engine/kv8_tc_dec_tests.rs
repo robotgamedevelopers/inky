@@ -674,6 +674,8 @@ fn kl(p: &[f64], q: &[f64]) -> f64 {
 fn kv8_tc_dec_real_model_kl_against_simdgroup_decode_on_m5() {
     use crate::blocks::KvMode;
     use crate::poolgate::{Layer3Pool, StepPath};
+    let dev = objc2_metal::MTLCreateSystemDefaultDevice().expect("Metal device required");
+    assert!(dev.name().to_string().contains("M5"), "M5 GPU required (tensor-core prefill and decode), got `{}`", dev.name());
     let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
     let ctx = 8192usize;
     let eng = Engine::prepare_model(&model, ctx, LaneStore::Pooled)
