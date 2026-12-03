@@ -7880,68 +7880,83 @@ fn decode_splitk_tiles_match_one_simdgroup_chain_within_fp32_reorder() {
     );
 }
 
-/// `INK_DEC_SPLITK=1` against off on the real model: a reference lane (off) decodes 300 greedy tokens after a short
-/// prompt, one decode token per step, keeping its logits; a second lane (on) is forced onto the same tokens, and its
-/// next-token distribution must agree on top-1 at >= 99% of steps with mean KL(off || on) < 1e-4. Meaningful where the
-/// decode tensor tiles run (hgemm on: M5); elsewhere both arms take the same kernels and the test is an identity check.
+/// `INK_DEC_SPLITK=1` against off on the real model: each arm prefills a short prompt once, then decodes 300 single
+/// tokens through `encode_decode` (the decode-sized path that dispatches the sg4 tiles). The reference arm (off) takes
+/// its own argmax; the split-K arm is forced onto the reference tokens, so both see identical inputs. The split-K arm's
+/// next-token distribution must agree on top-1 at >= 99% of steps with mean KL(off || on) < 1e-4, and it must have
+/// selected real `_sk` kernels for both the dense projections and the experts (counters in `dec_sk_selections`).
+/// Meaningful where the decode tensor tiles run (hgemm on: M5); elsewhere the test refuses to pass vacuously.
 #[test]
-#[ignore = "requires INKY_TEST_MODEL (Inkling-2-Mini GGUF); the A/B means something on M5"]
+#[ignore = "requires INKY_TEST_MODEL (Inkling-2-Mini GGUF) on M5 (hgemm on)"]
 fn decode_splitk_greedy_kl_and_top1_match_off() {
     let model = std::env::var("INKY_TEST_MODEL").expect("INKY_TEST_MODEL");
     let steps = 300usize;
     let prompt: Vec<u32> = vec![101, 2054, 2003, 1996, 3007, 1997, 2605, 1029];
     let eng = Engine::load(&model, 1024);
-    eng.ensure_batch(eng.chunk);
-    if !eng.hgemm {
-        eprintln!("[splitk-kl] hgemm is off on this GPU: both arms run the same kernels (an identity check here)");
-    }
-    // one arm: prefill the prompt, then decode one token per step; `forced` replays the reference tokens
-    let arm = |on: bool, forced: Option<&[u32]>| -> (Vec<u32>, Vec<Vec<f32>>) {
+    assert!(eng.hgemm, "hgemm is off on this GPU: the split-K decode tiles cannot run, so this A/B would be vacuous");
+    // one arm: prefill once, then `steps` single-token decode steps; `forced` replays the reference tokens
+    let arm = |on: bool, forced: Option<&[u32]>| -> (Vec<u32>, Vec<Vec<f32>>, (usize, usize)) {
         set_dec_splitk(on);
         let lane = Lane::new(&eng);
         let r = eng.on(&lane);
         r.reserve(prompt.len() + steps + 8, true);
         r.set_tokens(0, &prompt);
-        let (mut toks, mut lgs) = (Vec::new(), Vec::new());
-        let (mut p0, mut t) = (0usize, prompt.len());
-        while toks.len() < steps {
+        eng.ensure_batch(eng.chunk);
+        let cb = eng.gpu.cmd();
+        eng.encode_spans(&cb, &[Span { lane: &lane, p0: 0, t: prompt.len() }], true, false);
+        cb.commit();
+        crate::metal::wait_completed(&cb, "splitk-kl prefill", 0).unwrap();
+        let first = crate::sampler::checked_argmax(&eng.span_logits(0)).unwrap();
+        let first = forced.map_or(first, |f| f[0]);
+        r.set_tokens(prompt.len(), &[first]);
+        let mut toks = vec![first];
+        let mut lgs = Vec::with_capacity(steps);
+        eng.ensure_dbatch(1);
+        let before = dec_sk_selections();
+        for i in 0..steps {
+            let pos = prompt.len() + i;
             let cb = eng.gpu.cmd();
-            eng.encode_spans(&cb, &[Span { lane: &lane, p0, t }], true, true);
+            eng.encode_decode(&cb, &[Span { lane: &lane, p0: pos, t: 1 }], true, false);
             cb.commit();
-            crate::metal::wait_completed(&cb, "splitk-kl step", p0).unwrap();
-            let pos = p0 + t - 1;
-            let lg = r.logits().to_vec();
-            let bad: Vec<String> = lg.iter().enumerate().filter(|(_, x)| !x.is_finite()).map(|(i, x)| format!("{i}:{x}")).take(8).collect();
-            assert!(bad.is_empty(), "non-finite logit at pos={pos} splitk={on}: {bad:?} of {}", lg.len());
+            crate::metal::wait_completed(&cb, "splitk-kl decode", pos).unwrap();
+            let lg = eng.span_logits(0).to_vec();
+            assert!(lg.iter().all(|x| x.is_finite()), "non-finite logit at pos={pos} splitk={on}");
             let next = match forced {
-                Some(f) => f[toks.len()],
-                None => r.token_at(pos + 1),
+                Some(f) => f[i + 1],
+                None => crate::sampler::checked_argmax(&lg).unwrap(),
             };
             r.set_tokens(pos + 1, &[next]);
             toks.push(next);
             lgs.push(lg);
-            (p0, t) = (pos + 1, 1);
         }
+        let after = dec_sk_selections();
         set_dec_splitk(false);
-        (toks, lgs)
+        (toks, lgs, (after.0 - before.0, after.1 - before.1))
     };
-    let (toks, ref_lgs) = arm(false, None);
-    let (_, sk_lgs) = arm(true, Some(&toks));
+    let (toks, ref_lgs, ref_sk) = arm(false, None);
+    let (_, sk_lgs, sk_sel) = arm(true, Some(&toks));
+    assert_eq!(ref_sk, (0, 0), "the reference arm selected split-K kernels");
+    assert!(sk_sel.0 > 0 && sk_sel.1 > 0, "split-K arm selected no `_sk` kernel (dense {}, MoE {})", sk_sel.0, sk_sel.1);
     let log_softmax = |lg: &[f32]| -> Vec<f64> {
         let m = lg.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) as f64;
         let z = lg.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln() + m;
         lg.iter().map(|&x| x as f64 - z).collect()
     };
     let (mut kl_sum, mut kl_max, mut top1) = (0.0f64, 0.0f64, 0usize);
-    for (a, b) in ref_lgs.iter().zip(&sk_lgs) {
-        top1 += (crate::sampler::checked_argmax(b).unwrap() == crate::sampler::checked_argmax(a).unwrap()) as usize;
+    for (i, (a, b)) in ref_lgs.iter().zip(&sk_lgs).enumerate() {
+        top1 += (crate::sampler::checked_argmax(b).unwrap() == toks[i + 1]) as usize;
         let (pa, pb) = (log_softmax(a), log_softmax(b));
         let kl: f64 = pa.iter().zip(&pb).map(|(&x, &y)| x.exp() * (x - y)).sum();
         kl_sum += kl;
         kl_max = kl_max.max(kl);
     }
     let n = steps as f64;
-    eprintln!("[splitk-kl] {steps} steps: top-1 {top1}/{steps}, mean KL {:.3e}, max KL {kl_max:.3e}", kl_sum / n);
+    eprintln!(
+        "[splitk-kl] {steps} decode steps: top-1 {top1}/{steps}, mean KL {:.3e}, max KL {kl_max:.3e}; _sk selections dense {} MoE {}",
+        kl_sum / n,
+        sk_sel.0,
+        sk_sel.1
+    );
     assert!(top1 as f64 >= 0.99 * n, "split-K top-1 agreement {top1}/{steps} under 99%");
     assert!(kl_sum / n < 1e-4, "split-K mean KL {:.3e} >= 1e-4", kl_sum / n);
 }

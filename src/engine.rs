@@ -358,6 +358,23 @@ pub(crate) fn set_dec_splitk(on: bool) {
     DEC_SPLITK.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Test-visible count of split-K kernel selections: (dense `k_gemm_dec_sg4*_sk`, MoE `k_moe_dec_sg4_4k*_sk`).
+#[cfg(test)]
+static DEC_SK_SEL: [std::sync::atomic::AtomicUsize; 2] =
+    [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
+
+#[cfg(test)]
+pub(crate) fn dec_sk_selections() -> (usize, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (DEC_SK_SEL[0].load(Relaxed), DEC_SK_SEL[1].load(Relaxed))
+}
+
+#[inline]
+fn count_dec_sk(_moe: bool) {
+    #[cfg(test)]
+    DEC_SK_SEL[_moe as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The split-K (`_sk`) twin of a `gemm_dec_sg4_kernel` / `moe_dec_sg4_kernel` name.
 pub(crate) fn dec_sg4_sk_kernel(name: &str) -> &'static str {
     match name {
@@ -401,7 +418,12 @@ pub(crate) const DEC_SK_KERNELS: &[&str] = &[
 /// `INK_DEC_SPLITK=1`.
 pub(crate) fn moe_dec_sg4_kernel_live(wtype: u32, situ: bool) -> &'static str {
     let k = moe_dec_sg4_kernel(wtype, situ);
-    if dec_splitk() { dec_sg4_sk_kernel(k) } else { k }
+    if dec_splitk() {
+        count_dec_sk(true);
+        dec_sg4_sk_kernel(k)
+    } else {
+        k
+    }
 }
 
 /// kbench-only decode diagnostics (`INK_KB_DEC_SKIP_MM=1`: stage and dequantize but skip mm.run; `INK_KB_DEC_SKIP_DQ=1`:
@@ -6282,6 +6304,7 @@ impl Engine {
             let mut kname = gemm_dec_sg4_kernel(segs[0].wtype, segs.len() == 1);
             // split-K splits only at <= 32 tokens; above, its 16 KiB ring and second barrier only cost (M3 sanity run)
             if t <= 32 && dec_splitk() {
+                count_dec_sk(false);
                 kname = dec_sg4_sk_kernel(kname);
             }
             if diag.is_empty() {
