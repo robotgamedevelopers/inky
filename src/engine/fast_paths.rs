@@ -222,6 +222,16 @@ pub const fn kv_stitch_gate(kv_stitch: bool, exact: bool) -> Gate {
     }
 }
 
+/// Attention projections as the GGUF's GEMMs alone. `INK_LORA` (an experiment arm) adds a runtime LoRA beside
+/// q / k / v / o: two more dispatches after each projection group (`Engine::lora_apply`), every other path kept.
+pub const fn attn_proj_plain_gate(lora: bool) -> Gate {
+    if lora {
+        Gate::Off(OffKind::OptOut, "INK_LORA: y += scale * B (A x) beside q/k/v/o, two extra dispatches per projection group")
+    } else {
+        Gate::On
+    }
+}
+
 /// Environment switches the report reads. The engine reads the same names at load or step time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EnvFlags {
@@ -280,6 +290,8 @@ pub struct Inputs {
     pub sparse_topk: bool,
     pub dspark: bool,
     pub kv_stitch: bool,
+    /// a runtime LoRA adapter is loaded (`INK_LORA`)
+    pub lora: bool,
     /// `(gate/up, down)` weight type of each layer's experts.
     pub expert_types: Vec<(u32, u32)>,
     pub env: EnvFlags,
@@ -305,6 +317,7 @@ impl Inputs {
             sparse_topk: true,
             dspark: false,
             kv_stitch: true,
+            lora: false,
             expert_types: vec![(T_Q4_K, T_Q8_0); 2],
             env: EnvFlags::default(),
         }
@@ -333,6 +346,7 @@ impl crate::engine::Engine {
             sparse_topk: self.sparse_topk().is_some(),
             dspark,
             kv_stitch,
+            lora: self.lora.is_some(),
             expert_types: self.layers.iter().map(|l| (l.gu.ty, l.dn.ty)).collect(),
             env: EnvFlags::from_process(),
         }
@@ -356,7 +370,7 @@ pub struct Report {
 }
 
 /// Every id the report can carry (`INK_FAST_PATH_OPT_OUT` accepts these).
-pub const IDS: [&str; 17] = [
+pub const IDS: [&str; 18] = [
     "mpp_tensor",
     "hgemm",
     "tc_prefill_attn",
@@ -374,6 +388,7 @@ pub const IDS: [&str; 17] = [
     "tc_attn_row_blocks",
     "sparse_topk",
     "kv_stitch",
+    "attn_proj_plain",
 ];
 
 fn path(id: &'static str, what: &'static str, gate: Gate) -> FastPath {
@@ -497,6 +512,7 @@ pub fn report(i: &Inputs) -> Report {
         sparse_topk_gate(i.sparse_topk, i.exact, i.dspark, i.full_attn_budget),
     ));
     paths.push(path("kv_stitch", "stitched K/V reuse", kv_stitch_gate(i.kv_stitch, i.exact)));
+    paths.push(path("attn_proj_plain", "attention projections without runtime-LoRA side kernels", attn_proj_plain_gate(i.lora)));
     Report { paths }
 }
 
@@ -684,6 +700,20 @@ mod tests {
         // without --dspark, --exact or --full-attn-budget, sparse off can only be the user's own choice
         i.dspark = false;
         assert_eq!(off(&report(&i), "sparse_topk").0, OffKind::OptOut);
+    }
+
+    #[test]
+    fn ink_lora_is_reported_as_an_accepted_opt_out_and_costs_no_other_path() {
+        let mut i = Inputs::serve_default();
+        i.lora = true;
+        let r = report(&i);
+        let (kind, why) = off(&r, "attn_proj_plain");
+        assert_eq!(kind, OffKind::OptOut);
+        assert!(why.contains("INK_LORA"), "{why}");
+        // only the measured tc decode default and the LoRA arm itself are off; the policy accepts both
+        let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
+        assert_eq!(offs, ["tc_decode_attn", "attn_proj_plain"]);
+        assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty());
     }
 
     #[test]
