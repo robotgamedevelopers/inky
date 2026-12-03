@@ -859,7 +859,7 @@ fn parse_serve(
             }
         }
         None => {
-            if explicit_exact || o.dspark.is_some() || o.full_attn_budget.is_some() {
+            if explicit_exact || o.full_attn_budget.is_some() {
                 o.sparse_topk = None;
                 if !sparse_anchors_set {
                     o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
@@ -875,9 +875,6 @@ fn parse_serve(
     }
     if sparse_min_ctx_set && o.sparse_topk.is_none() {
         return Err("--sparse-min-ctx requires --sparse-topk".into());
-    }
-    if o.sparse_topk.is_some() && o.dspark.is_some() {
-        return Err("--sparse-topk cannot be combined with --dspark".into());
     }
     if o.sparse_topk.is_some() && o.full_attn_budget.is_some() {
         return Err("--sparse-topk cannot be combined with --full-attn-budget".into());
@@ -1440,7 +1437,14 @@ mod cli_tests {
         let dspark = serve_args(&["--dspark", "mtp.gguf", "--draft-k", "4"]).unwrap();
         assert_eq!(dspark.dspark, Some(std::path::PathBuf::from("mtp.gguf")));
         assert_eq!(dspark.draft_k, 4);
-        assert_eq!(dspark.sparse_topk, None);
+        assert_eq!(dspark.sparse_topk, Some(USER_DEFAULT_SPARSE_TOPK));
+        assert_eq!(dspark.sparse_anchors, USER_DEFAULT_SPARSE_ANCHORS);
+        assert_eq!(dspark.sparse_min_ctx, engine::SPARSE_DEFAULT_MIN_CTX);
+        let dspark8 = serve_args(&["--dspark", "mtp.gguf", "--draft-k", "4", "--kv8"]).unwrap();
+        assert!(dspark8.kv8 && !dspark8.kv4);
+        assert_eq!(dspark8.sparse_topk, Some(USER_DEFAULT_SPARSE_TOPK));
+        assert_eq!(dspark8.sparse_anchors, USER_DEFAULT_SPARSE_ANCHORS);
+        assert_eq!(dspark8.sparse_min_ctx, engine::SPARSE_DEFAULT_MIN_CTX);
         assert_eq!(serve_args(&["--draft-k", "1"]).unwrap().draft_k, 1);
         let spilled = serve_args(&["--spill-dir", "spill-out", "--max-spill-bytes", "1048576", "--kv8"]).unwrap();
         assert_eq!(spilled.spill_dir, Some(std::path::PathBuf::from("spill-out")));
@@ -2031,10 +2035,25 @@ mod cli_tests {
         assert!(serve_args(&["--exact", "--kv8"]).is_err());
         assert!(serve_args(&["--exact", "--sparse-topk", "4"]).is_err());
         assert!(serve_args(&["--exact", "--kv-stitch"]).is_err());
-        assert!(serve_args(&["--sparse-topk", "4", "--dspark", "mtp.gguf"])
-            .err()
-            .unwrap()
-            .contains("--sparse-topk cannot be combined with --dspark"));
+        let explicit = serve_args(&["--sparse-topk", "4", "--dspark", "mtp.gguf"]).unwrap();
+        assert_eq!(explicit.sparse_topk, Some(4));
+        assert_eq!(explicit.sparse_min_ctx, 0);
+        assert_eq!(explicit.dspark.as_deref(), Some(std::path::Path::new("mtp.gguf")));
+        let kept = serve_args(&[
+            "--sparse-topk",
+            "128",
+            "--sparse-anchors",
+            "16",
+            "--sparse-min-ctx",
+            "65536",
+            "--dspark",
+            "mtp.gguf",
+        ])
+        .unwrap();
+        assert_eq!(kept.sparse_topk, Some(128));
+        assert_eq!(kept.sparse_anchors, 16);
+        assert_eq!(kept.sparse_min_ctx, 65_536);
+        assert_eq!(kept.dspark.as_deref(), Some(std::path::Path::new("mtp.gguf")));
         assert!(cli(&["run", "--sparse-topk", "4", "--kv-disk"])
             .err()
             .unwrap()

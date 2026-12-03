@@ -7380,3 +7380,100 @@ fn prefill_nv4_unpack_matches_the_byte_table() {
     }
     assert!(codes_seen.iter().all(|&s| s) && exps_seen.iter().all(|&s| s), "the test must cover every code and scale exponent");
 }
+
+#[test]
+fn sparse_dspark_above_min_ctx_matches_greedy_and_rejects_planted_slip() {
+    use crate::blocks::select_sparse_topk_cpu;
+    use crate::scheduler::accept_greedy;
+    use crate::verify::{DraftProducer, FixedDraftProducer};
+
+    // The plan does not read the KV mode. Kv8 still uses the same position gate.
+    assert_eq!(crate::blocks::KvMode::from_flags(true, false).unwrap(), crate::blocks::KvMode::Kv8);
+
+    let max_ctx = 262_144;
+    let topk = 128usize;
+    let anchors = 16usize;
+    let min_ctx = SPARSE_DEFAULT_MIN_CTX;
+    let plan_at = |pos| sparse_full_decode_plan_with_min_ctx(pos, max_ctx, Some(topk), anchors, min_ctx);
+
+    // 65,535 is past the block budget `(16 + 16 + 128) * 64 = 10,240` and still passthrough,
+    // because the floor is the min-ctx gate.
+    let under = plan_at(65_535);
+    assert!(under.passthrough, "pos 65535 is under the min-ctx floor");
+    assert!(65_535 > (anchors + SPARSE_RECENT_BLOCKS + topk) * crate::blocks::BLOCK);
+
+    let positions = [65_536usize, 65_537, 65_538];
+    let mut plans = Vec::new();
+    for pos in positions {
+        let plan = plan_at(pos);
+        assert!(!plan.passthrough, "pos {pos}");
+        assert_eq!(plan.total_blocks, 1025, "pos {pos}");
+        assert_eq!(plan.anchor_blocks, anchors, "pos {pos}");
+        assert_eq!(plan.far_start_blk, anchors, "pos {pos}");
+        assert_eq!(plan.n_far_blocks, 993, "pos {pos}");
+        assert_eq!(plan.recent_start_blk, 1009, "pos {pos}");
+        assert_eq!(plan.top_k, topk, "pos {pos}");
+        assert_eq!(pos / crate::blocks::BLOCK, 1024, "pos {pos} stays in the tail block");
+        assert!(plan.recent_start_blk <= 1024 && 1024 < plan.total_blocks);
+        plans.push(plan);
+    }
+
+    let mut scores = vec![vec![0f32; plans[0].n_far_blocks]; 3];
+    for i in 0..=128 {
+        scores[0][i] = 2.0;
+    }
+    for i in 1..=128 {
+        scores[1][i] = 2.0;
+    }
+    scores[2][0] = 3.0;
+    for i in 2..=129 {
+        scores[2][i] = 2.0;
+    }
+
+    let mut sets = Vec::new();
+    for (plan, far) in plans.iter().zip(scores.iter()) {
+        let sel = select_sparse_topk_cpu(
+            plan.anchor_blocks,
+            plan.far_start_blk,
+            plan.recent_start_blk,
+            plan.total_blocks,
+            plan.top_k,
+            far,
+        );
+        sets.push(sel);
+    }
+    assert!(sets[0].contains(&16) && !sets[0].contains(&144), "row 0: {:?}", &sets[0][..32]);
+    assert!(!sets[1].contains(&16) && sets[1].contains(&144), "row 1 keeps 144 and drops 16");
+    assert!(sets[2].contains(&16) && !sets[2].contains(&17), "row 2 keeps its own block 16");
+    assert_ne!(sets[0], sets[1]);
+
+    let own_tok = [7u32, 8, 10];
+    // 99 is the planted slip: it appears only when the attended set contains block 16 and this
+    // row's own set does not. A shared union therefore changes row 1 and leaves row 0 alone.
+    let token_for = |attended: &[u32], own: &[u32], own_tok: u32| -> u32 {
+        if attended.contains(&16) && !own.contains(&16) { 99 } else { own_tok }
+    };
+    let per_row: Vec<u32> = (0..3).map(|i| token_for(&sets[i], &sets[i], own_tok[i])).collect();
+    assert_eq!(per_row, vec![7, 8, 10]);
+
+    let mut producer = FixedDraftProducer { drafts: vec![7, 99] };
+    let drafts = producer.propose(&[], 2);
+    assert_eq!(drafts, vec![7, 99]);
+    let kept = accept_greedy(&drafts, &per_row, &[]);
+    assert_eq!(kept.emitted, vec![7, 8]);
+    assert_eq!(kept.n_keep, 2);
+    assert!(!kept.emitted.contains(&99));
+
+    let mut union = sets[0].clone();
+    union.extend_from_slice(&sets[1]);
+    union.extend_from_slice(&sets[2]);
+    union.sort_unstable();
+    union.dedup();
+    assert!(union.contains(&16));
+    let slipped: Vec<u32> = (0..3).map(|i| token_for(&union, &sets[i], own_tok[i])).collect();
+    assert_eq!(slipped, vec![7, 99, 10]);
+    let slipped_keep = accept_greedy(&drafts, &slipped, &[]);
+    assert_eq!(slipped_keep.n_keep, 3);
+    assert!(slipped_keep.emitted.contains(&99));
+    assert_eq!(slipped_keep.emitted, vec![7, 99, 10]);
+}

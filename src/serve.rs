@@ -9194,9 +9194,6 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
         if o.full_attn_budget.is_some() {
             return Err((2, "--sparse-topk cannot be combined with --full-attn-budget".into()));
         }
-        if o.dspark.is_some() {
-            return Err((2, "--sparse-topk cannot be combined with --dspark".into()));
-        }
     } else if o.sparse_anchors != crate::engine::SPARSE_DEFAULT_ANCHORS {
         return Err((2, "--sparse-anchors requires --sparse-topk".into()));
     } else if o.sparse_min_ctx > 0 {
@@ -18479,15 +18476,17 @@ mod tests {
         assert_eq!(code, 1);
         assert!(msg.contains("could not load"), "got: {msg}");
 
-        // Reject --sparse-topk + --dspark and --sparse-anchors without --sparse-topk with exit code 2 before model load.
+        // Sparse top-k with a drafter is not a pre-mode refusal. It reaches model load, and then fails
+        // the same way as any other missing model. Anchors and min-ctx still require top-k.
         let mut bad_dspark = ServeOpts {
             dspark: Some(std::path::PathBuf::from("mtp.gguf")),
             sparse_topk: Some(128),
             ..opts.clone()
         };
         let (code, msg) = validate_serve_pre_mode(&bad_dspark).err().unwrap();
-        assert_eq!(code, 2);
-        assert!(msg.contains("--sparse-topk cannot be combined with --dspark"), "got: {msg}");
+        assert_eq!(code, 1);
+        assert!(msg.contains("could not load"), "got: {msg}");
+        assert!(!msg.contains("cannot be combined with --dspark"), "got: {msg}");
 
         bad_dspark.dspark = None;
         bad_dspark.sparse_topk = None;

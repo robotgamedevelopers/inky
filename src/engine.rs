@@ -9,6 +9,7 @@ use std::os::unix::fs::FileExt;
 use std::rc::Rc;
 
 mod model;
+mod verify_sparse;
 pub use model::{Layer, LoopW, PreparedModel, QW};
 
 pub const E: usize = 2304;
@@ -7766,6 +7767,13 @@ impl Engine {
         }
         // Plain decode steps may commit every `chunk` layers (encode_decode_chunked, specs/ChunkedCommit.tla).
         let chunk = if dec && verify_k.is_none() && one_pass_dry.is_none() && !run_loopcd { chunk_layers } else { 0 };
+        // One upload for the whole verify step. A later CPU rewrite of this buffer would be the
+        // bytes every span and every layer see, because the GPU runs the command buffer later.
+        let verify_sparse = if verify_k.is_some() && blocked && self.sparse_topk().is_some() {
+            self.build_verify_sparse_tasks(spans, &row0)
+        } else {
+            None
+        };
         let mut seg_cb: CmdBuf = if chunk > 0 { self.gpu.cmd() } else { cb.clone() };
         let mut e = Enc::new(&seg_cb);
         let mut slab_bufs: Option<(Buf, Buf)> = None;
@@ -8301,6 +8309,7 @@ impl Engine {
                 &[],
                 tr,
                 false,
+                verify_sparse.as_ref(),
             );
             flush(&mut e, &mut seg_cb);
         }
@@ -8343,6 +8352,7 @@ impl Engine {
                     &pinned,
                     0,
                     false,
+                    verify_sparse.as_ref(),
                 );
                 flush(&mut e, &mut seg_cb);
             }
@@ -8370,6 +8380,7 @@ impl Engine {
                         &pinned_w,
                         0,
                         dry_weak_state,
+                        verify_sparse.as_ref(),
                     );
                 }
                 let n = spans.len();
@@ -8400,6 +8411,7 @@ impl Engine {
                 &[],
                 tr,
                 coda_dry,
+                verify_sparse.as_ref(),
             );
             flush(&mut e, &mut seg_cb);
         }
@@ -8602,6 +8614,7 @@ impl Engine {
         pinned: &[usize],
         ts: usize,
         dry_state: bool,
+        verify_sparse: Option<&verify_sparse::VerifySparseMeta>,
     ) -> usize {
         let l = &self.layers[ip];
         let b = self.ba.get();
@@ -9249,6 +9262,43 @@ impl Engine {
                 };
                 self.keep_state(e, si, &su, C_KVPREP, (NKV * HD / 256, 1, 1));
                 self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
+                let sparse_rows = !l.swa && verify_sparse.is_some_and(|meta| {
+                    meta.rows.iter().any(|row| row.span_idx == si as u32)
+                });
+                if sparse_rows {
+                    let meta = verify_sparse.expect("verify sparse meta");
+                    if !self.hgemm {
+                        self.copy_verify_kv_cur(e, meta, si as u32, &b);
+                    }
+                    let kv4_slot = if self.kv4 { slot as u32 } else { 0 };
+                    for r in ts..t {
+                        let batch_row = r0 + r;
+                        let sparse = meta.rows.iter().any(|row| {
+                            row.span_idx == si as u32 && row.batch_row == batch_row as u32
+                        });
+                        if sparse {
+                            continue;
+                        }
+                        self.dense_blocked_verify_row(
+                            e,
+                            p0 + r,
+                            batch_row,
+                            &b,
+                            qpd,
+                            gd,
+                            attn_out,
+                            kps,
+                            nsplit,
+                            nsplit_grid,
+                            full_budget_arg,
+                            pass_idx,
+                            l.rel_bias,
+                            hatt,
+                            tc_attn,
+                            kv4_slot,
+                        );
+                    }
+                } else {
                 for start in (ts..t).step_by(batch_rows) {
                     let bn = (t - start).min(batch_rows);
                     let off = |base: u32, stride: usize| base + ((r0 + start) * stride) as u32;
@@ -9282,6 +9332,7 @@ impl Engine {
                         self.go(e, C_ATTN, "k_attn_fixed_b_blk", &args, (nsplit, NKV, bn.div_ceil(tg_rows)), 128);
                     }
                     self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
+                }
                 }
                 continue;
             }
@@ -9466,6 +9517,20 @@ impl Engine {
                     self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
                 }
                 self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
+            }
+        }
+        if !dec && !l.swa {
+            if let Some(meta) = verify_sparse {
+                self.launch_verify_sparse_attn(
+                    e,
+                    meta,
+                    pass_idx,
+                    l.rel_bias,
+                    tc_dec,
+                    if self.kv4 { slot as u32 } else { 0 },
+                    dry_state,
+                    &b,
+                );
             }
         }
         // ---- output projection + post-conv (+ residual)
