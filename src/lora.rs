@@ -79,12 +79,9 @@ impl Proj {
 
 /// `(layer, projection, is_b)` of an adapter tensor name, under either naming the adapter ships.
 pub fn parse_tensor_name(name: &str) -> Option<(usize, Proj, bool)> {
-    let (stem, is_b) = if let Some(s) = name.strip_suffix(".lora_A.weight") {
-        (s, false)
-    } else if let Some(s) = name.strip_suffix(".lora_B.weight") {
-        (s, true)
-    } else {
-        return None;
+    let (stem, is_b) = match name.strip_suffix(".lora_A.weight") {
+        Some(s) => (s, false),
+        None => (name.strip_suffix(".lora_B.weight")?, true),
     };
     // PEFT (transformers): base_model.model.model.language_model.layers.N.self_attn.q_proj.linear
     if let Some(rest) = stem.strip_prefix("base_model.model.model.language_model.layers.") {
@@ -99,7 +96,9 @@ pub fn parse_tensor_name(name: &str) -> Option<(usize, Proj, bool)> {
         return Some((layer.parse().ok()?, proj, is_b));
     }
     // official checkpoint names (the adapter's vllm/ copy): base_model.model.model.llm.layers.N.attn.wq_du
-    let rest = stem.strip_prefix("base_model.model.model.llm.layers.").or_else(|| stem.strip_prefix("base_model.model.llm.layers."))?;
+    let rest = stem
+        .strip_prefix("base_model.model.model.llm.layers.")
+        .or_else(|| stem.strip_prefix("base_model.model.llm.layers."))?;
     let (layer, tail) = rest.split_once('.')?;
     let proj = match tail {
         "attn.wq_du" => Proj::Q,
@@ -153,7 +152,8 @@ pub fn parse_config(text: &str) -> io::Result<(usize, f64, f32)> {
         return Err(bad(format!("peft_type {peft}, expected LORA")));
     }
     let rank = v.get("r").and_then(|x| x.as_u64()).ok_or_else(|| bad("adapter_config.json has no integer r"))? as usize;
-    let alpha = v.get("lora_alpha").and_then(|x| x.as_f64()).ok_or_else(|| bad("adapter_config.json has no lora_alpha"))?;
+    let alpha =
+        v.get("lora_alpha").and_then(|x| x.as_f64()).ok_or_else(|| bad("adapter_config.json has no lora_alpha"))?;
     if rank == 0 || rank > MAX_RANK {
         return Err(bad(format!("rank {rank}: the kernels take 1..={MAX_RANK}")));
     }
@@ -185,13 +185,20 @@ pub fn parse_config(text: &str) -> io::Result<(usize, f64, f32)> {
     Ok((rank, alpha, scale as f32))
 }
 
-/// The tensors of a safetensors file: name -> (dtype, shape, bytes).
-pub fn read_safetensors(bytes: &[u8]) -> io::Result<HashMap<String, (String, Vec<usize>, &[u8])>> {
+/// One tensor of a safetensors file: dtype, shape, raw little-endian bytes.
+pub type StTensor<'a> = (String, Vec<usize>, &'a [u8]);
+
+/// The tensors of a safetensors file by name.
+pub fn read_safetensors(bytes: &[u8]) -> io::Result<HashMap<String, StTensor<'_>>> {
     if bytes.len() < 8 {
         return Err(bad("safetensors file shorter than its header length"));
     }
     let n = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-    let body = usize::try_from(n).ok().and_then(|n| 8usize.checked_add(n)).filter(|&e| e <= bytes.len()).ok_or_else(|| bad("safetensors header runs past the file"))?;
+    let body = usize::try_from(n)
+        .ok()
+        .and_then(|n| 8usize.checked_add(n))
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| bad("safetensors header runs past the file"))?;
     let hdr: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(&bytes[8..body]).map_err(|e| bad(format!("safetensors header: {e}")))?;
     let data = &bytes[body..];
@@ -200,7 +207,8 @@ pub fn read_safetensors(bytes: &[u8]) -> io::Result<HashMap<String, (String, Vec
         if name == "__metadata__" {
             continue;
         }
-        let dtype = t.get("dtype").and_then(|x| x.as_str()).ok_or_else(|| bad(format!("{name}: no dtype")))?.to_string();
+        let dtype =
+            t.get("dtype").and_then(|x| x.as_str()).ok_or_else(|| bad(format!("{name}: no dtype")))?.to_string();
         let shape: Vec<usize> = t
             .get("shape")
             .and_then(|x| x.as_array())
@@ -209,7 +217,8 @@ pub fn read_safetensors(bytes: &[u8]) -> io::Result<HashMap<String, (String, Vec
             .map(|d| d.as_u64().map(|d| d as usize))
             .collect::<Option<_>>()
             .ok_or_else(|| bad(format!("{name}: bad shape")))?;
-        let offs = t.get("data_offsets").and_then(|x| x.as_array()).ok_or_else(|| bad(format!("{name}: no data_offsets")))?;
+        let offs =
+            t.get("data_offsets").and_then(|x| x.as_array()).ok_or_else(|| bad(format!("{name}: no data_offsets")))?;
         let (a, z) = match offs.as_slice() {
             [a, z] => (a.as_u64().unwrap_or(u64::MAX) as usize, z.as_u64().unwrap_or(u64::MAX) as usize),
             _ => return Err(bad(format!("{name}: bad data_offsets"))),
@@ -232,9 +241,11 @@ fn to_f32(name: &str, dtype: &str, raw: &[u8], n: usize) -> io::Result<Vec<f32>>
         return Err(bad(format!("{name}: {} bytes for {n} {dtype} values", raw.len())));
     }
     let v: Vec<f32> = match dtype {
-        "F32" => raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
-        "BF16" => raw.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes(c.try_into().unwrap()) as u32) << 16)).collect(),
-        _ => raw.chunks_exact(2).map(|c| crate::blocks::f16_bits_to_f32(u16::from_le_bytes(c.try_into().unwrap()))).collect(),
+        "F32" => raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect(),
+        "BF16" => {
+            raw.as_chunks::<2>().0.iter().map(|&c| f32::from_bits((u16::from_le_bytes(c) as u32) << 16)).collect()
+        }
+        _ => raw.as_chunks::<2>().0.iter().map(|&c| crate::blocks::f16_bits_to_f32(u16::from_le_bytes(c))).collect(),
     };
     if let Some(i) = v.iter().position(|x| !x.is_finite()) {
         return Err(bad(format!("{name}: non-finite value at {i}")));
@@ -245,7 +256,15 @@ fn to_f32(name: &str, dtype: &str, raw: &[u8], n: usize) -> io::Result<Vec<f32>>
 impl LoraAdapter {
     /// Parse an adapter for a model of `n_layers` layers, hidden size `e`, `q_dim` query and `kv_dim` key/value
     /// outputs. Every tensor must map and every (layer, projection) must be present with the shapes the model has.
-    pub fn parse(config: &str, weights: &[u8], n_layers: usize, e: usize, q_dim: usize, kv_dim: usize, source: &str) -> io::Result<LoraAdapter> {
+    pub fn parse(
+        config: &str,
+        weights: &[u8],
+        n_layers: usize,
+        e: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        source: &str,
+    ) -> io::Result<LoraAdapter> {
         let (rank, alpha, scale) = parse_config(config)?;
         let tensors = read_safetensors(weights)?;
         let mut slots: Vec<[Option<LoraMat>; 4]> = (0..n_layers).map(|_| [None, None, None, None]).collect();
@@ -253,7 +272,8 @@ impl LoraAdapter {
         names.sort();
         let mut seen: HashMap<(usize, Proj, bool), &str> = HashMap::new();
         for name in names {
-            let (layer, proj, is_b) = parse_tensor_name(name).ok_or_else(|| bad(format!("tensor {name} is not a q/k/v/o attention LoRA matrix of this model")))?;
+            let (layer, proj, is_b) = parse_tensor_name(name)
+                .ok_or_else(|| bad(format!("tensor {name} is not a q/k/v/o attention LoRA matrix of this model")))?;
             if layer >= n_layers {
                 return Err(bad(format!("{name}: layer {layer} of a {n_layers}-layer model")));
             }
@@ -264,7 +284,10 @@ impl LoraAdapter {
             let want = if is_b { vec![nout, rank] } else { vec![rank, k] };
             let (dtype, shape, raw) = &tensors[name];
             if *shape != want {
-                return Err(bad(format!("{name}: shape {shape:?}, the model's {} needs {want:?}", proj.gguf_name(layer))));
+                return Err(bad(format!(
+                    "{name}: shape {shape:?}, the model's {} needs {want:?}",
+                    proj.gguf_name(layer)
+                )));
             }
             let vals = to_f32(name, dtype, raw, want[0] * want[1])?;
             let slot = &mut slots[layer][proj.index()];
@@ -397,7 +420,12 @@ impl LoraGpu {
             for (p, m) in PROJS.iter().zip(ms) {
                 let (k, nout) = dims(l, *p);
                 if (m.k, m.nout) != (k, nout) {
-                    return Err(bad(format!("{}: the GGUF has {k} inputs x {nout} outputs, the adapter {} x {}", p.gguf_name(l), m.k, m.nout)));
+                    return Err(bad(format!(
+                        "{}: the GGUF has {k} inputs x {nout} outputs, the adapter {} x {}",
+                        p.gguf_name(l),
+                        m.k,
+                        m.nout
+                    )));
                 }
             }
         }
@@ -411,7 +439,8 @@ impl LoraGpu {
             ad.alpha,
             ad.scale,
             4 * ad.layers.len() * 2,
-            (g.slots.iter().flatten().map(|s| (s.k + s.nout) as usize).sum::<usize>() * MAX_RANK * 4) as f64 / (1 << 20) as f64,
+            (g.slots.iter().flatten().map(|s| (s.k + s.nout) as usize).sum::<usize>() * MAX_RANK * 4) as f64
+                / (1 << 20) as f64,
             ad.layers.len()
         );
         Ok(Some(g))
@@ -438,7 +467,8 @@ pub fn reference_delta(m: &LoraMat, rank: usize, scale: f64, x: &[f32], rows: us
             *ui = m.a[i * m.k..][..m.k].iter().zip(xr).map(|(&a, &x)| a as f64 * x as f64).sum();
         }
         for o in 0..m.nout {
-            out[r * m.nout + o] = scale * m.b[o * rank..][..rank].iter().zip(&u).map(|(&b, &u)| b as f64 * u).sum::<f64>();
+            out[r * m.nout + o] =
+                scale * m.b[o * rank..][..rank].iter().zip(&u).map(|(&b, &u)| b as f64 * u).sum::<f64>();
         }
     }
     out
@@ -464,11 +494,14 @@ mod tests {
         for (name, shape, vals) in tensors {
             let a = data.len();
             vals.iter().for_each(|v| data.extend_from_slice(&v.to_le_bytes()));
-            hdr.insert(name.clone(), serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [a, data.len()]}));
+            hdr.insert(
+                name.clone(),
+                serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [a, data.len()]}),
+            );
         }
         hdr.insert("__metadata__".into(), serde_json::json!({"format": "pt"}));
         let mut h = serde_json::to_vec(&hdr).unwrap();
-        while h.len() % 8 != 0 {
+        while !h.len().is_multiple_of(8) {
             h.push(b' ');
         }
         let mut out = (h.len() as u64).to_le_bytes().to_vec();
@@ -479,7 +512,10 @@ mod tests {
 
     fn peft_name(layer: usize, p: Proj, b: bool) -> String {
         let m = ["q", "k", "v", "o"][p.index()];
-        format!("base_model.model.model.language_model.layers.{layer}.self_attn.{m}_proj.linear.lora_{}.weight", if b { "B" } else { "A" })
+        format!(
+            "base_model.model.model.language_model.layers.{layer}.self_attn.{m}_proj.linear.lora_{}.weight",
+            if b { "B" } else { "A" }
+        )
     }
 
     fn vllm_name(layer: usize, p: Proj, b: bool) -> String {
@@ -515,7 +551,10 @@ mod tests {
             parse_tensor_name("base_model.model.model.language_model.layers.23.self_attn.o_proj.linear.lora_B.weight"),
             Some((23, Proj::O, true))
         );
-        assert_eq!(parse_tensor_name("base_model.model.model.llm.layers.0.attn.wk_dv.lora_A.weight"), Some((0, Proj::K, false)));
+        assert_eq!(
+            parse_tensor_name("base_model.model.model.llm.layers.0.attn.wk_dv.lora_A.weight"),
+            Some((0, Proj::K, false))
+        );
         // not attention q/k/v/o: refused, never silently skipped
         assert_eq!(parse_tensor_name("base_model.model.model.llm.layers.0.attn.gate_attn.lora_A.weight"), None);
         assert_eq!(parse_tensor_name("base_model.model.model.language_model.layers.0.mlp.experts.lora_A.weight"), None);
@@ -571,13 +610,17 @@ mod tests {
         // another adapter, another fingerprint
         let mut t = tiny(peft_name);
         t[0].2[0] += 1.0;
-        assert_ne!(LoraAdapter::parse(CFG, &safetensors_f32(&t), 2, 16, 24, 8, "t").unwrap().fingerprint(), a.fingerprint());
+        assert_ne!(
+            LoraAdapter::parse(CFG, &safetensors_f32(&t), 2, 16, 24, 8, "t").unwrap().fingerprint(),
+            a.fingerprint()
+        );
     }
 
     #[test]
     fn parse_refuses_incomplete_misshapen_or_foreign_adapters() {
         let ok = tiny(peft_name);
-        let parse = |t: &[(String, Vec<usize>, Vec<f32>)]| LoraAdapter::parse(CFG, &safetensors_f32(t), 2, 16, 24, 8, "t");
+        let parse =
+            |t: &[(String, Vec<usize>, Vec<f32>)]| LoraAdapter::parse(CFG, &safetensors_f32(t), 2, 16, 24, 8, "t");
         assert!(parse(&ok).is_ok());
         // a missing matrix
         let missing: Vec<_> = ok.iter().filter(|t| t.0 != peft_name(1, Proj::V, true)).cloned().collect();
@@ -593,7 +636,11 @@ mod tests {
         assert!(parse(&extra).is_err());
         // a module this runtime doesn't apply (an expert, the gate): refused, not skipped
         let mut foreign = ok.clone();
-        foreign.push(("base_model.model.model.llm.layers.0.attn.gate_attn.lora_A.weight".into(), vec![4, 16], vec![0.0; 64]));
+        foreign.push((
+            "base_model.model.model.llm.layers.0.attn.gate_attn.lora_A.weight".into(),
+            vec![4, 16],
+            vec![0.0; 64],
+        ));
         assert!(parse(&foreign).unwrap_err().to_string().contains("gate_attn"));
         // the same matrix under both namings
         let mut twice = ok.clone();
@@ -610,6 +657,6 @@ mod tests {
         for rows in [1usize, 7, 8, 9, 63, 64, 65, 200, 4096] {
             assert!(4 * rows.div_ceil(ROWS_PER_TG) * ROWS_PER_TG * MAX_RANK * KSPLIT <= scratch_floats(rows));
         }
-        assert!(2304 % (8 * KSPLIT) == 0 && 3072 % (8 * KSPLIT) == 0);
+        const { assert!(2304 % (8 * KSPLIT) == 0 && 3072 % (8 * KSPLIT) == 0) };
     }
 }

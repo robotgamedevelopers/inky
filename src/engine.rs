@@ -1122,7 +1122,7 @@ impl LoraPlan {
         let (mut u, mut tiles, mut row_tiles) = (0usize, 0u32, 0usize);
         for (i, j) in jobs.iter().enumerate() {
             let s = slots[j.proj.index()];
-            assert!(s.k as usize % (8 * KSPLIT) == 0, "LoRA: k = {} does not split into {} slices", s.k, 8 * KSPLIT);
+            assert!((s.k as usize).is_multiple_of(8 * KSPLIT), "LoRA: k = {} does not split into {} slices", s.k, 8 * KSPLIT);
             let rows_pad = j.rows.div_ceil(ROWS_PER_TG) * ROWS_PER_TG;
             a.job[i] = LoraAJob {
                 at_off: s.at_off,

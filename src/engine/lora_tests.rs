@@ -37,14 +37,22 @@ fn adapter(seed: u64) -> LoraAdapter {
     let mut rng = Rng(seed);
     let mats = PROJS.map(|p| {
         let (k, nout) = p.dims(E, QD, KVD);
-        LoraMat { k, nout, a: (0..R * k).map(|_| rng.f(0.03)).collect(), b: (0..nout * R).map(|_| rng.f(0.01)).collect() }
+        LoraMat {
+            k,
+            nout,
+            a: (0..R * k).map(|_| rng.f(0.03)).collect(),
+            b: (0..nout * R).map(|_| rng.f(0.01)).collect(),
+        }
     });
     LoraAdapter { rank: R, alpha: 64.0, scale: 2.0, layers: vec![mats], source: "test".into() }
 }
 
+// a shared Metal buffer's contents (the GPU is idle whenever a test reads or writes them)
+#[allow(clippy::mut_from_ref)]
 fn floats(b: &Buf) -> &mut [f32] {
     unsafe { std::slice::from_raw_parts_mut(b.contents().as_ptr().cast::<f32>(), b.length() / 4) }
 }
+#[allow(clippy::mut_from_ref)]
 fn halves(b: &Buf) -> &mut [u16] {
     unsafe { std::slice::from_raw_parts_mut(b.contents().as_ptr().cast::<u16>(), b.length() / 2) }
 }
@@ -126,7 +134,16 @@ fn layout(act: &Buf, hgemm: bool, q_half: bool, t: usize, ts: usize, rng: &mut R
         let r0 = if proj == Proj::Q { ts } else { 0 };
         let shift = |s: Side, w: usize| Side { off: s.off + (r0 * w / if s.half { 2 } else { 1 }) as u32, ..s };
         let (xs, ys) = (shift(x, k), shift(y, nout));
-        let job = LoraJob { proj, x_off: xs.off, x_stride: k as u32, x_half: xh, y_off: ys.off, y_stride: nout as u32, y_half: yh, rows: t - r0 };
+        let job = LoraJob {
+            proj,
+            x_off: xs.off,
+            x_stride: k as u32,
+            x_half: xh,
+            y_off: ys.off,
+            y_stride: nout as u32,
+            y_half: yh,
+            rows: t - r0,
+        };
         out.push((job, xs, ys));
     }
     assert!((next as usize) * 4 <= act.length(), "test arena too small");
@@ -147,7 +164,8 @@ fn check(act: &Buf, ad: &LoraAdapter, jobs: &[(LoraJob, Side, Side)], before: &[
         let dmax = delta.iter().fold(0.0f64, |a, d| a.max(d.abs()));
         for r in 0..job.rows {
             let xr = &x[r * m.k..][..m.k];
-            let ax: Vec<f64> = m.a.chunks_exact(m.k).map(|a| a.iter().zip(xr).map(|(a, x)| (a * x).abs() as f64).sum()).collect();
+            let ax: Vec<f64> =
+                m.a.chunks_exact(m.k).map(|a| a.iter().zip(xr).map(|(a, x)| (a * x).abs() as f64).sum()).collect();
             for o in 0..m.nout {
                 let base = y0[r * m.nout + o] as f64;
                 let want = base + delta[r * m.nout + o];
@@ -245,7 +263,10 @@ fn lora_rows_are_batch_invariant() {
         }
         let alone = snapshot(&act, &jobs, &ad);
         for (p, (a, b)) in batched.iter().zip(&alone).enumerate() {
-            assert!(a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()), "projection {p}: batched and solo rows differ");
+            assert!(
+                a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "projection {p}: batched and solo rows differ"
+            );
         }
     }
 }
@@ -254,7 +275,8 @@ fn lora_rows_are_batch_invariant() {
 fn lora_plan_lays_out_partials_and_tiles() {
     let ad = adapter(3);
     let (_, slots) = ad.pack();
-    let job = |proj, rows| LoraJob { proj, x_off: 0, x_stride: 0, x_half: false, y_off: 0, y_stride: 0, y_half: false, rows };
+    let job =
+        |proj, rows| LoraJob { proj, x_off: 0, x_stride: 0, x_half: false, y_off: 0, y_stride: 0, y_half: false, rows };
     let p = LoraPlan::new(&slots[0], 2.0, &[job(Proj::Q, 5), job(Proj::K, 13), job(Proj::V, 13)]);
     assert_eq!(p.grid_a(), (2, 3, KSPLIT));
     // q: 3072 / 256 = 12 output tiles, k and v 4 each
@@ -262,7 +284,10 @@ fn lora_plan_lays_out_partials_and_tiles() {
     assert_eq!((p.b.job[0].tile0, p.b.job[1].tile0, p.b.job[2].tile0), (0, 12, 16));
     // partials: [ksplit][rows rounded to a tile][32] per job, back to back
     let (r5, r13) = (ROWS_PER_TG, 2 * ROWS_PER_TG);
-    assert_eq!((p.a.job[0].u_off, p.a.job[1].u_off, p.a.job[2].u_off), (0, (KSPLIT * r5 * MAX_RANK) as u32, (KSPLIT * (r5 + r13) * MAX_RANK) as u32));
+    assert_eq!(
+        (p.a.job[0].u_off, p.a.job[1].u_off, p.a.job[2].u_off),
+        (0, (KSPLIT * r5 * MAX_RANK) as u32, (KSPLIT * (r5 + r13) * MAX_RANK) as u32)
+    );
     assert_eq!(p.u_floats, KSPLIT * (r5 + 2 * r13) * MAX_RANK);
     assert!(p.u_floats <= crate::lora::scratch_floats(13));
     assert_eq!(p.b.scale, 2.0);
