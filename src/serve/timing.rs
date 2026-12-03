@@ -45,6 +45,8 @@ pub(super) struct ReuseSnapshot {
     /// Exact first token index where `toks` diverged from this owner's still-live prior turn, or `None` when
     /// no divergence occurred or prior-turn comparison is unavailable (evicted/missing).
     pub(super) first_divergent_pos: Option<usize>,
+    /// Outcome of saving this turn's reply-end approximate start at lane release.
+    pub(super) turn_end_start: super::block_cache::TurnEndStart,
 }
 
 impl ReuseSnapshot {
@@ -69,6 +71,7 @@ impl ReuseSnapshot {
             "restore_ms": self.restore_ms,
             "owner_bound": self.owner_bound,
             "miss_reason": miss_reason,
+            "turn_end_start": self.turn_end_start.record_tag(),
         });
         if let Some(pos) = self.first_divergent_pos {
             obj["first_divergent_pos"] = serde_json::json!(pos);

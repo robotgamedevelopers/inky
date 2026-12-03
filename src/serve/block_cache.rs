@@ -249,6 +249,10 @@ pub struct CacheStats {
     /// Earlier-turn approximate starts released when their conversation's next turn completed
     /// ([`ServeBlockCache::release_superseded_turn_starts`]): frees Window slots, loses no K/V.
     pub evictions_superseded: u64,
+    /// Released turns that left a start at their reply's last block boundary ([`TurnEndStart::Saved`]).
+    pub turn_end_starts_saved: u64,
+    /// Released turns that did not ([`TurnEndStart::NotSaved`]), by [`TurnEndMiss`] in `TurnEndMiss::ALL` order.
+    pub turn_end_starts_not_saved: [u64; TurnEndMiss::ALL.len()],
     pub restores_failed: u64,
     pub spill_reads_hit: u64,
     pub spill_reads_miss: u64,
@@ -531,7 +535,9 @@ pub struct LaneBlockState {
     pub(crate) save_owner_turn: u64,
     /// The lane's last completed decode block boundary and its `cs` there: saved as one approximate start
     /// when the turn ends ([`ServeBlockCache::release_lane`]), so the next turn resumes past this reply.
-    pub(crate) turn_ckpt: Option<(usize, Vec<u8>)>,
+    pub(crate) turn_ckpt: Option<TurnCheckpoint>,
+    /// Why the lane's last decode block boundary got no checkpoint, when it could not be held.
+    pub(crate) turn_ckpt_miss: Option<TurnEndMiss>,
     pub(crate) bound_lane: Option<usize>,
     pub(crate) prompt_saved_pos: usize,
     pub(crate) prompt_saved_id: Option<SealedId>,
@@ -544,6 +550,86 @@ pub struct LaneBlockState {
     pub(crate) reply_saved_id: Option<SealedId>,
     pub(crate) tail_toks: Vec<u32>,
     pub(crate) observed_prior: ObservedPrior,
+}
+
+/// A lane's pending turn-end start: a decode block boundary, the lane's `cs` there, and the Window blocks a
+/// start there binds (`end / BLOCK - 16 .. end / BLOCK`).
+///
+/// Each Window entry holds one pool reference from the moment the checkpoint is taken until it is replaced or
+/// the lane is released. The lane's own table cannot keep them: it drops block `end / BLOCK - 16` once it has
+/// written position `end + 62` (`first_live_window_block_at(end + 63)` is one block later), which is one token
+/// before the next boundary replaces this checkpoint. The table has just taken its newest block's slot back by
+/// then, so the hold adds no slot to what a decoding lane occupies.
+#[derive(Debug)]
+pub(crate) struct TurnCheckpoint {
+    end: usize,
+    cs: Vec<u8>,
+    window: Vec<(BlockIndex, BlockEntry)>,
+}
+
+/// What a released lane's turn-end start came to, for the request record (`reuse.turn_end_start`) and the
+/// `turn_end_starts_*` counters. The aim is that no turn ends `NotSaved`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TurnEndStart {
+    /// None was due: the reply completed no block past its prompt, or the lane keeps no approximate work
+    /// (no conversation id, or `--exact`).
+    #[default]
+    NotDue,
+    /// A start is held at the reply's last block boundary: the card's next turn prefills from there.
+    Saved,
+    /// The next turn prefills at least one whole block of this reply again.
+    NotSaved(TurnEndMiss),
+}
+
+/// Why a turn-end start was not saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnEndMiss {
+    /// No `cs` was read at any block boundary of the reply.
+    NoCheckpoint,
+    /// A start was saved, but at an earlier boundary than the reply's last.
+    Behind,
+    /// The lane left its approximate path, or its sealed chain stops short of the checkpoint.
+    OffPath,
+    /// A block the start binds is in neither the lane's table nor the checkpoint's hold.
+    BlockMissing,
+    /// A block the start binds is no longer live and sealed.
+    BlockNotLive,
+}
+
+impl TurnEndMiss {
+    pub const ALL: [TurnEndMiss; 5] = [
+        TurnEndMiss::NoCheckpoint,
+        TurnEndMiss::Behind,
+        TurnEndMiss::OffPath,
+        TurnEndMiss::BlockMissing,
+        TurnEndMiss::BlockNotLive,
+    ];
+
+    #[cfg(test)]
+    pub fn name(self) -> &'static str {
+        match self {
+            TurnEndMiss::NoCheckpoint => "no_checkpoint",
+            TurnEndMiss::Behind => "behind",
+            TurnEndMiss::OffPath => "off_path",
+            TurnEndMiss::BlockMissing => "block_missing",
+            TurnEndMiss::BlockNotLive => "block_not_live",
+        }
+    }
+}
+
+impl TurnEndStart {
+    /// The request record's `reuse.turn_end_start`: `saved`, `not_due`, or `not_saved:` and the reason.
+    pub fn record_tag(self) -> &'static str {
+        match self {
+            TurnEndStart::NotDue => "not_due",
+            TurnEndStart::Saved => "saved",
+            TurnEndStart::NotSaved(TurnEndMiss::NoCheckpoint) => "not_saved:no_checkpoint",
+            TurnEndStart::NotSaved(TurnEndMiss::Behind) => "not_saved:behind",
+            TurnEndStart::NotSaved(TurnEndMiss::OffPath) => "not_saved:off_path",
+            TurnEndStart::NotSaved(TurnEndMiss::BlockMissing) => "not_saved:block_missing",
+            TurnEndStart::NotSaved(TurnEndMiss::BlockNotLive) => "not_saved:block_not_live",
+        }
+    }
 }
 
 /// The twin namespace an approximate lane (a stitched lane, or one resumed from an approximate start)
@@ -3200,6 +3286,8 @@ impl ServeBlockCache {
             }
         }
         self.note_bound_start_owner(sid, state, toks.len(), matched.at);
+        Self::drop_turn_checkpoint(pools, state);
+        state.turn_ckpt_miss = None;
         *tbl = staged;
         state.prompt_len = toks.len();
         state.sealed = pinned_ids;
@@ -3249,6 +3337,8 @@ impl ServeBlockCache {
         state.prompt_saved_pos = 0;
         state.prompt_saved_id = None;
         state.bound_start_id = None;
+        Self::drop_turn_checkpoint(pools, state);
+        state.turn_ckpt_miss = None;
         self.drop_lease_holds(state);
         state.reply_saved_pos = 0;
         state.reply_saved_id = None;
@@ -3906,6 +3996,8 @@ impl ServeBlockCache {
         state.prompt_saved_pos = 0;
         state.prompt_saved_id = None;
         state.bound_start_id = None;
+        Self::drop_turn_checkpoint(pools, state);
+        state.turn_ckpt_miss = None;
         self.drop_lease_holds(state);
         state.reply_saved_pos = 0;
         state.reply_saved_id = None;
@@ -5069,8 +5161,35 @@ impl ServeBlockCache {
     ) where
         F: FnOnce() -> Vec<u8>,
     {
+        self.seal_verify_step(pools, tbl, state, toks, pos, None, read_cs);
+    }
+
+    /// Whether `state`'s lane keeps a turn-end start: the caller of [`Self::seal_verify_step`] reads a crossed
+    /// boundary's `cs` (a 3.8 MB copy) only for a lane that does.
+    pub fn keeps_turn_end_start(&self, state: &LaneBlockState) -> bool {
+        self.approx_retain && state.owner != 0
+    }
+
+    /// [`Self::seal_decode_block`] for a DSpark verify step that kept positions up to `pos`. A step can cross a
+    /// block boundary without ending on it, and the lane's `cs` is then already past the boundary: `crossed` is
+    /// that boundary and the `cs` the step had there (`Engine::verify_cs_after`), and the turn-end checkpoint is
+    /// taken at it. Without it a crossed boundary gets no checkpoint, and a reply that ends before a step lands
+    /// on a later one leaves its start behind its last block.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_verify_step<F>(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &BlockTable,
+        state: &mut LaneBlockState,
+        toks: &[u32],
+        pos: usize,
+        crossed: Option<(usize, Vec<u8>)>,
+        read_cs: F,
+    ) where
+        F: FnOnce() -> Vec<u8>,
+    {
         let end = pos + 1;
-        if !self.approx_retain || state.owner == 0 || toks.len() < end {
+        if !self.keeps_turn_end_start(state) || toks.len() < end {
             return;
         }
         debug_assert_ne!(approx_namespace(state.namespace, state.owner), state.namespace);
@@ -5132,6 +5251,7 @@ impl ServeBlockCache {
                     }
                 }
                 if self.tree.pin(id).is_err() {
+                    self.tree.prune_unreferenced(id);
                     return;
                 }
                 state.sealed.push(id);
@@ -5144,17 +5264,127 @@ impl ServeBlockCache {
                 state.tail_toks.extend_from_slice(&toks[sealed_end..end]);
             }
         }
-        if end.is_multiple_of(BLOCK) && state.sealed.len() * BLOCK >= end {
-            state.turn_ckpt = Some((end, read_cs()));
+        // The step's block boundary: the one it ended on, or the one it crossed with the `cs` it had there.
+        let boundary = if end >= BLOCK && end.is_multiple_of(BLOCK) {
+            Some((end, None))
+        } else {
+            crossed
+                .filter(|&(at, _)| at >= BLOCK && at.is_multiple_of(BLOCK) && at < end && end - at < BLOCK)
+                .map(|(at, cs)| (at, Some(cs)))
+        };
+        if let Some((at, kept_cs)) = boundary {
+            if state.sealed.len() * BLOCK >= at {
+                let cs = kept_cs.unwrap_or_else(read_cs);
+                self.take_turn_checkpoint(pools, tbl, state, at, cs);
+            }
         }
     }
 
-    /// Save the lane's turn-end approximate start (`state.turn_ckpt`) in its twin namespace, before the lane's
-    /// table is cleared. Holds the same refs and host bytes an exact start does; never spilled, never a donor.
-    fn retain_turn_end_start(&mut self, pools: &mut BlockPools, tbl: &BlockTable, state: &mut LaneBlockState) {
-        let Some((end, cs)) = state.turn_ckpt.take() else { return };
-        if !self.approx_retain || !state.approx_path || state.owner == 0 || state.sealed.len() * BLOCK < end {
-            return;
+    /// Make `end` the lane's pending turn-end start: hold one reference on each Window block a start there
+    /// binds, then let go of the checkpoint this one replaces. The lane's table has every one of those blocks
+    /// now, live and sealed; if it does not, the lane is left with no checkpoint and the reason.
+    fn take_turn_checkpoint(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &BlockTable,
+        state: &mut LaneBlockState,
+        end: usize,
+        cs: Vec<u8>,
+    ) {
+        let mut window = Vec::with_capacity(WINDOW / BLOCK);
+        let mut miss = None;
+        for b in end.saturating_sub(WINDOW) / BLOCK..end / BLOCK {
+            let bi = BlockIndex::new(b as u32);
+            match tbl.get(BlockKind::Window, bi).ok().flatten() {
+                Some(we) if self.entry_is_valid_kv(pools, BlockKind::Window, we) => window.push((bi, we)),
+                Some(_) => miss = Some(TurnEndMiss::BlockNotLive),
+                None => miss = Some(TurnEndMiss::BlockMissing),
+            }
+        }
+        if miss.is_none() {
+            for &(_, we) in &window {
+                pools.window.record_mut(we.slot()).unwrap().add_ref().expect("hold turn checkpoint window block");
+            }
+            Self::drop_turn_checkpoint(pools, state);
+            state.turn_ckpt_miss = None;
+            state.turn_ckpt = Some(TurnCheckpoint { end, cs, window });
+        } else {
+            state.turn_ckpt_miss = miss;
+        }
+    }
+
+    /// Let go of the lane's pending turn-end start and the Window references it holds.
+    fn drop_turn_checkpoint(pools: &mut BlockPools, state: &mut LaneBlockState) {
+        let Some(ckpt) = state.turn_ckpt.take() else { return };
+        Self::release_turn_checkpoint_holds(pools, &ckpt.window);
+    }
+
+    fn release_turn_checkpoint_holds(pools: &mut BlockPools, window: &[(BlockIndex, BlockEntry)]) {
+        for &(_, we) in window {
+            let rec = pools.window.record_mut(we.slot()).expect("held window slot record");
+            debug_assert_eq!(rec.generation(), we.generation(), "a held window slot is never retaken");
+            if rec.generation() == we.generation() {
+                rec.drop_ref().expect("drop turn checkpoint window hold");
+            }
+        }
+    }
+
+    /// The lane's turn ends: save its pending checkpoint (`state.turn_ckpt`) as an approximate start in its twin
+    /// namespace, before the lane's table is cleared, and say what came of it. The checkpoint's Window holds are
+    /// released on every path.
+    fn retain_turn_end_start(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &BlockTable,
+        state: &mut LaneBlockState,
+    ) -> TurnEndStart {
+        let ckpt = state.turn_ckpt.take();
+        let miss = state.turn_ckpt_miss.take();
+        // A start is due at the reply's last block boundary once decode steps completed a block past the prompt:
+        // up to the prompt, prefill saved the lane's own start.
+        let last_boundary = state.written / BLOCK * BLOCK;
+        let due = self.keeps_turn_end_start(state) && last_boundary > state.prompt_len;
+        let outcome = match ckpt {
+            None if due => TurnEndStart::NotSaved(miss.unwrap_or(TurnEndMiss::NoCheckpoint)),
+            None => TurnEndStart::NotDue,
+            Some(TurnCheckpoint { end, cs, window }) => {
+                let saved = self.save_turn_end_start(pools, tbl, state, end, cs, &window);
+                Self::release_turn_checkpoint_holds(pools, &window);
+                match saved {
+                    Err(miss) => TurnEndStart::NotSaved(miss),
+                    Ok(()) if end < last_boundary => TurnEndStart::NotSaved(TurnEndMiss::Behind),
+                    Ok(()) => TurnEndStart::Saved,
+                }
+            }
+        };
+        match outcome {
+            TurnEndStart::NotDue => {}
+            TurnEndStart::Saved => self.stats.turn_end_starts_saved += 1,
+            TurnEndStart::NotSaved(miss) => self.stats.turn_end_starts_not_saved[miss as usize] += 1,
+        }
+        outcome
+    }
+
+    /// Save a checkpoint (its boundary `end`, the `cs` there and the Window blocks it holds) as the lane's
+    /// turn-end start. Holds the same refs and host bytes an exact start does; never spilled, never a donor.
+    /// The Window blocks come from the checkpoint's hold: the lane's table may have pruned the oldest since.
+    fn save_turn_end_start(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &BlockTable,
+        state: &mut LaneBlockState,
+        end: usize,
+        cs: Vec<u8>,
+        window: &[(BlockIndex, BlockEntry)],
+    ) -> Result<(), TurnEndMiss> {
+        if !self.approx_retain
+            || !state.approx_path
+            || state.owner == 0
+            || end < BLOCK
+            || !end.is_multiple_of(BLOCK)
+            || state.sealed.len() * BLOCK < end
+        {
+            return Err(TurnEndMiss::OffPath);
         }
         let tip = state.sealed[end / BLOCK - 1];
         self.tick += 1;
@@ -5176,21 +5406,17 @@ impl ServeBlockCache {
                 state.reply_saved_pos = end;
                 state.reply_saved_id = Some(tip);
             }
-            return;
+            return Ok(());
         }
         let mut entries = Vec::with_capacity(end / BLOCK + WINDOW / BLOCK);
         for b in 0..(end / BLOCK) {
             let bi = BlockIndex::new(b as u32);
-            let Some(fe) = tbl.get(BlockKind::Full, bi).ok().flatten() else { return };
+            let Some(fe) = tbl.get(BlockKind::Full, bi).ok().flatten() else { return Err(TurnEndMiss::BlockMissing) };
             entries.push((BlockKind::Full, bi, fe));
         }
-        for b in end.saturating_sub(WINDOW) / BLOCK..(end / BLOCK) {
-            let bi = BlockIndex::new(b as u32);
-            let Some(we) = tbl.get(BlockKind::Window, bi).ok().flatten() else { return };
-            entries.push((BlockKind::Window, bi, we));
-        }
+        entries.extend(window.iter().map(|&(bi, we)| (BlockKind::Window, bi, we)));
         if !entries.iter().all(|&(kind, _, e)| self.entry_is_valid_kv(pools, kind, e)) {
-            return;
+            return Err(TurnEndMiss::BlockNotLive);
         }
         for &(kind, _, e) in &entries {
             pools.of_mut(kind).record_mut(e.slot()).unwrap().add_ref().expect("retain turn-end start ref");
@@ -5224,6 +5450,7 @@ impl ServeBlockCache {
         *self.approx_per_scope.entry(state.namespace).or_insert(0) += 1;
         self.enforce_approx_scope_cap(pools, state.namespace, Some(tip));
         self.enforce_retained_host_budget(pools, Some(tip));
+        Ok(())
     }
 
     /// `INK_RELEASE_SUPERSEDED_STARTS=1`: when a turn completes, release the approximate starts its own chain
@@ -6175,6 +6402,8 @@ impl ServeBlockCache {
         self.release_lane_with_toks(pools, tbl, state, None, false);
     }
 
+    /// [`Self::release_lane`] with the lane's committed tokens, saving its turn-end start first. Returns what
+    /// came of that start.
     pub fn release_lane_with_toks(
         &mut self,
         pools: &mut BlockPools,
@@ -6182,12 +6411,11 @@ impl ServeBlockCache {
         state: &mut LaneBlockState,
         committed_toks: Option<&[u32]>,
         cancelled: bool,
-    ) {
+    ) -> TurnEndStart {
         if let Some(lane_idx) = state.bound_lane.take() {
             self.cancel_ikv_stage(pools, lane_idx);
         }
-        self.retain_turn_end_start(pools, tbl, state);
-        state.turn_ckpt = None;
+        let turn_end = self.retain_turn_end_start(pools, tbl, state);
         self.release_superseded_turn_starts(pools, state, cancelled);
         self.settle_lease_at_release(state, cancelled);
         tbl.clear_entries(pools).expect("clear lane block table");
@@ -6284,6 +6512,7 @@ impl ServeBlockCache {
         state.tail_toks.clear();
         state.observed_prior = ObservedPrior::default();
         self.stats.lanes_released += 1;
+        turn_end
     }
 
     /// Release a lane whose step gave invalid logits (NaN or infinite), keeping nothing of it for a later request.
@@ -6307,8 +6536,12 @@ impl ServeBlockCache {
         state: &mut LaneBlockState,
     ) -> usize {
         let key = |kind: BlockKind, e: BlockEntry| (kind == BlockKind::Full, e.slot().get(), e.generation());
-        let suspect: HashSet<(bool, u32, u32)> = tbl.entries().map(|(_, e)| key(e.kind(), e)).collect();
-        state.turn_ckpt = None;
+        let mut suspect: HashSet<(bool, u32, u32)> = tbl.entries().map(|(_, e)| key(e.kind(), e)).collect();
+        if let Some(ckpt) = &state.turn_ckpt {
+            suspect.extend(ckpt.window.iter().map(|&(_, we)| key(BlockKind::Window, we)));
+        }
+        Self::drop_turn_checkpoint(pools, state);
+        state.turn_ckpt_miss = Some(TurnEndMiss::OffPath);
         self.release_lane_with_toks(pools, tbl, state, None, true);
         // deepest first, then least recently used: a fixed order, whatever order the map yields them in
         let mut victims: Vec<(std::cmp::Reverse<usize>, u64, SealedId)> = self
@@ -6465,6 +6698,14 @@ impl ServeBlockCache {
                             expired_win_present = true;
                         }
                     }
+                }
+            }
+            if let Some(ckpt) = &st.turn_ckpt {
+                for &(_, we) in &ckpt.window {
+                    if self.is_stitch_guard(we) || !entry_is_live_sealed(pools, BlockKind::Window, we) {
+                        all_lane_entries_live = false;
+                    }
+                    table_win_refs[we.slot().pool_index().get() as usize] += 1;
                 }
             }
             lane_win_count.push(w_blks.len());

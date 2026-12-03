@@ -536,3 +536,309 @@ fn stitched_lane_ending_at_every_offset_keeps_turn_end_start_and_never_spills_or
     }
     assert!(dropped.is_empty(), "stitched turn-end start not saved: (offset, next turn bound at) {dropped:?}");
 }
+
+#[test]
+fn verify_step_with_crossed_boundary_cs_saves_the_reply_last_boundary_at_every_offset() {
+    // When `serve.rs` supplies `Engine::verify_cs_after` for a crossed block boundary (`seal_verify_step`),
+    // every single one of the 1,280 replies across all shapes, prompts and offsets binds the reply's true last
+    // block boundary (`end / BLOCK * BLOCK`), not merely an earlier landed boundary, and reports `Saved`.
+    let mut dropped = Vec::new();
+    for (name, shape) in SHAPES {
+        for prompt_len in PROMPTS {
+            for offset in 0..BLOCK {
+                let (mut cache, mut pools) = fresh();
+                let mut turn = Turn::begin(&mut cache, &mut pools, prompt_len);
+                let end = (prompt_len / BLOCK + 3) * BLOCK + offset;
+                let mut step = 0usize;
+                while turn.written() < end {
+                    let p0 = turn.written();
+                    let n_keep = shape[step % shape.len()].min(end - p0);
+                    let step_end = p0 + n_keep;
+                    let boundary = step_end / BLOCK * BLOCK;
+                    let crossed = (cache.keeps_turn_end_start(&turn.st)
+                        && !step_end.is_multiple_of(BLOCK)
+                        && boundary > p0)
+                        .then(|| (boundary, cs_at(boundary)));
+                    let alloc = cache.ensure_span_blocks_tracking(&mut pools, &mut turn.tbl, p0, 1 + K).unwrap();
+                    validate_span_blocks_at(&turn.tbl, &pools, p0, 1 + K, WINDOW, BLOCK).unwrap();
+                    cache
+                        .finish_verify_span_to_slices(
+                            &mut pools,
+                            &mut turn.tbl,
+                            &mut turn.st,
+                            &alloc,
+                            p0,
+                            n_keep,
+                            &mut turn.full_gpu,
+                            &mut turn.win_gpu,
+                        )
+                        .unwrap();
+                    while turn.history.len() < step_end {
+                        turn.sample();
+                    }
+                    cache.seal_verify_step(
+                        &mut pools,
+                        &turn.tbl,
+                        &mut turn.st,
+                        &turn.history,
+                        step_end - 1,
+                        crossed,
+                        || cs_at(step_end),
+                    );
+                    turn.sample();
+                    step += 1;
+                }
+                let committed = turn.history[..end].to_vec();
+                let outcome = cache.release_lane_with_toks(&mut pools, &mut turn.tbl, &mut turn.st, Some(&committed), false);
+                assert_eq!(outcome, TurnEndStart::Saved);
+                assert_eq!(outcome.record_tag(), "saved");
+                assert_eq!(cache.stats().turn_end_starts_saved, 1);
+                assert_eq!(cache.stats().turn_end_starts_not_saved, [0; TurnEndMiss::ALL.len()]);
+                let last_boundary = end / BLOCK * BLOCK;
+                let (at, cs) = next_turn_binds(&mut cache, &mut pools, end + 100);
+                if (at, &cs) != (last_boundary, &cs_at(last_boundary)) {
+                    dropped.push((name, prompt_len, offset, last_boundary, at));
+                }
+                drain(cache, pools);
+            }
+        }
+    }
+    assert!(dropped.is_empty(), "crossed-boundary verify lost its last boundary: {dropped:?}");
+}
+
+#[test]
+fn checkpoint_guards_ignore_zero_crossed_preserve_earlier_hold_on_miss_and_drop_on_rebind() {
+    let (mut cache, mut pools) = fresh();
+    for (miss, tag) in [
+        (TurnEndMiss::NoCheckpoint, "not_saved:no_checkpoint"),
+        (TurnEndMiss::Behind, "not_saved:behind"),
+        (TurnEndMiss::OffPath, "not_saved:off_path"),
+        (TurnEndMiss::BlockMissing, "not_saved:block_missing"),
+        (TurnEndMiss::BlockNotLive, "not_saved:block_not_live"),
+    ] {
+        assert!(!miss.name().is_empty());
+        assert_eq!(TurnEndStart::NotSaved(miss).record_tag(), tag);
+    }
+    assert_eq!(TurnEndStart::NotDue.record_tag(), "not_due");
+
+    // 1. A bogus `crossed = Some((0, ...))` on a short prefix must never underflow `0 / BLOCK - 1` or set a checkpoint.
+    {
+        let mut tbl = BlockTable::new(TABLE_BLOCKS).unwrap();
+        let mut st = LaneBlockState { owner: card(), prompt_len: 4, ..Default::default() };
+        let toks = conv(16);
+        cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 5).unwrap();
+        cache.finish_decode_span(&mut pools, &mut tbl, &mut st, 4);
+        cache.seal_verify_step(&mut pools, &tbl, &mut st, &toks, 4, Some((0, cs_at(0))), || cs_at(5));
+        assert!(st.turn_ckpt.is_none());
+        assert_eq!(cache.release_lane_with_toks(&mut pools, &mut tbl, &mut st, Some(&toks[..5]), false), TurnEndStart::NotDue);
+    }
+
+    // 2. If a later boundary is missing a Window block, an earlier valid TurnCheckpoint is preserved and saved (`Behind`).
+    {
+        let mut turn = Turn::begin(&mut cache, &mut pools, 1_500);
+        while turn.written() < 1_600 {
+            turn.decode(&mut cache, &mut pools);
+        }
+        assert!(turn.st.turn_ckpt.is_some());
+        while turn.written() < 1_663 {
+            turn.decode(&mut cache, &mut pools);
+        }
+        // Advance into position 1,663 (`end = 1,664`), then artificially clear Window block 10 before sealing 1,664.
+        cache.ensure_span_blocks(&mut pools, &mut turn.tbl, 1_663, 1).unwrap();
+        cache.finish_decode_span(&mut pools, &mut turn.tbl, &mut turn.st, 1_663);
+        turn.tbl.clear_kind_entry(&mut pools.window, BlockIndex::new(10)).unwrap();
+        cache.seal_decode_block(&mut pools, &turn.tbl, &mut turn.st, &turn.history, 1_663, || cs_at(1_664));
+        let committed = turn.history[..1_664].to_vec();
+        let outcome = cache.release_lane_with_toks(&mut pools, &mut turn.tbl, &mut turn.st, Some(&committed), false);
+        assert_eq!(outcome, TurnEndStart::NotSaved(TurnEndMiss::Behind));
+        let (at, cs) = next_turn_binds(&mut cache, &mut pools, 1_764);
+        assert_eq!((at, cs), (1_600, cs_at(1_600)), "earlier valid checkpoint at 1,600 must still be saved");
+    }
+
+    // 3. Defensive `match_and_bind` on an unreleased state holding `turn_ckpt` must drop its Window holds cleanly.
+    {
+        let mut turn = Turn::begin(&mut cache, &mut pools, 1_500);
+        while turn.written() < 1_663 {
+            turn.decode(&mut cache, &mut pools);
+        }
+        assert!(turn.st.turn_ckpt.is_some());
+        turn.tbl.clear_entries(&mut pools).unwrap();
+        for id in turn.st.sealed.drain(..) {
+            cache.tree.unpin(id);
+        }
+        let _ = cache.match_and_bind(&mut pools, &mut turn.tbl, &mut turn.st, &conv(1_500));
+        assert!(turn.st.turn_ckpt.is_none());
+        cache.release_lane(&mut pools, &mut turn.tbl, &mut turn.st);
+    }
+
+    // 4. `release_lane_invalid` at offset 63 drops `turn_ckpt` Window holds and evicts starts sharing pruned blocks.
+    {
+        let mut turn = Turn::begin(&mut cache, &mut pools, 1_500);
+        while turn.written() < 1_664 + 63 {
+            turn.decode(&mut cache, &mut pools);
+        }
+        assert!(turn.st.turn_ckpt.is_some());
+        let evicted = cache.release_lane_invalid(&mut pools, &mut turn.tbl, &mut turn.st);
+        assert!(evicted >= 1);
+    }
+
+    drain(cache, pools);
+}
+
+#[test]
+fn stitched_lane_trailing_guard_never_enters_turn_checkpoint_or_tree_handles() {
+    // While a stitched lane's trailing `WINDOW` still contains its zero `Window` guard slot (`is_stitch_guard`),
+    // `seal_verify_step` / `take_turn_checkpoint` / `save_turn_end_start` must never publish that guard as a
+    // `Window` handle in `EntryTree` and never pin or retain it in `TurnCheckpoint` or `starts`. Once the lane
+    // has computed a full `WINDOW` (`1,024` tokens) of real `Window` K/V past `heal_start`, `TurnCheckpoint` holds
+    // only computed `Window` blocks and saves the turn-end start cleanly even at `offset = 63`.
+    let kvb = 1u32;
+    let mut pools = BlockPools::with_capacities(160, 96, kvb).unwrap();
+    let mut cache = ServeBlockCache::new();
+    cache.set_kv_stitch(true);
+    cache.set_approx_retain(true);
+
+    let file_span: Vec<u32> = (0..3_200u32).map(|i| 50_000 + i).collect();
+    let mut donor_prompt: Vec<u32> = (0..128u32).map(|i| 2_000 + i).collect();
+    donor_prompt.extend_from_slice(&file_span); // [128 .. 3,328)
+    donor_prompt.extend((0..257u32).map(|i| 4_000 + i)); // 3,585 tokens -> exact donor start at 3,584
+    {
+        let mut dtbl = BlockTable::new(96).unwrap();
+        let mut dst = LaneBlockState::default();
+        assert!(cache.match_and_bind(&mut pools, &mut dtbl, &mut dst, &donor_prompt).is_none());
+        let mut p = 0usize;
+        while p < donor_prompt.len() {
+            let next = effective_pf_target(p, donor_prompt.len());
+            cache.ensure_span_blocks(&mut pools, &mut dtbl, p, next - p).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut dtbl, &mut dst, &donor_prompt, p, next - p, || cs_at(next));
+            p = next;
+        }
+        cache.release_lane(&mut pools, &mut dtbl, &mut dst);
+    }
+
+    let mut card_prompt: Vec<u32> = (0..128u32).map(|i| 6_000 + i).collect();
+    card_prompt.extend_from_slice(&file_span); // [128 .. 3,328)
+    card_prompt.extend((0..1_680u32).map(|i| 60_000 + i)); // 5,008 tokens
+
+    // Phase 1: Immediately after `apply_stitch_plan` (`heal_start == 3,328`, blocks `36..52` hold `guard_w`),
+    // run verify/decode steps across block `52` (`3,392`) and block `53` (`3,456`) while `guard_w` is still in
+    // the trailing window `[end - WINDOW .. end)` (and with `guard_w` bound on block `52` itself).
+    {
+        let mut tbl = BlockTable::new(112).unwrap();
+        let mut st = LaneBlockState { owner: card(), prompt_len: 3_328, ..Default::default() };
+        assert!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &card_prompt).is_none());
+        let plans = cache.plan_stitches(&pools, 0, &card_prompt, 0);
+        assert_eq!(plans.len(), 1);
+        let heal_start = plans[0].heal_start;
+        assert_eq!(heal_start, 1_792);
+        let hb = heal_start / BLOCK;
+        st.prompt_len = heal_start;
+        cache.ensure_span_blocks(&mut pools, &mut tbl, 0, plans[0].stitch_start).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &card_prompt, 0, plans[0].stitch_start, || {
+            cs_at(plans[0].stitch_start)
+        });
+        assert!(matches!(cache.apply_stitch_plan(&mut pools, &mut tbl, &mut st, &card_prompt, &plans[0]), StitchApplyOutcome::Applied { .. }));
+        let guard_w = tbl.get(BlockKind::Window, BlockIndex::new((hb - 1) as u32)).unwrap().expect("stitch zero guard");
+        assert!(cache.is_stitch_guard(guard_w));
+        assert!(!cache.entry_is_valid_kv(&pools, BlockKind::Window, guard_w));
+
+        // Put a full computed `Full` block at `hb` and bind `guard_w` on `Window` block `hb`, then seal a crossed
+        // verify step at `heal_start + BLOCK + 3` (`crossed = heal_start + BLOCK`): `EntryTree` node `hb` must get
+        // `window == None` (never `guard_w`) and `TurnCheckpoint` must refuse to hold `guard_w`.
+        let b1 = heal_start + BLOCK;
+        let step1_end = b1 + 3;
+        cache.ensure_span_blocks(&mut pools, &mut tbl, heal_start, BLOCK + 3).unwrap();
+        let fe_hb = tbl.get(BlockKind::Full, BlockIndex::new(hb as u32)).unwrap().unwrap();
+        pools.full.record_mut(fe_hb.slot()).unwrap().set_length(BLOCK as u32).unwrap();
+        tbl.clear_kind_entry(&mut pools.window, BlockIndex::new(hb as u32)).unwrap();
+        tbl.fill(&mut pools.window, BlockIndex::new(hb as u32), guard_w.slot(), guard_w.generation()).unwrap();
+        st.written = step1_end;
+        cache.seal_verify_step(
+            &mut pools,
+            &tbl,
+            &mut st,
+            &card_prompt[..step1_end],
+            step1_end - 1,
+            Some((b1, cs_at(b1))),
+            || cs_at(step1_end),
+        );
+        assert_eq!(st.sealed.len(), hb + 1);
+        assert_eq!(cache.tree.handle(st.sealed[hb]).unwrap().window(), None, "guard_w must never become an EntryTree Window handle");
+        assert!(st.turn_ckpt.is_none(), "TurnCheckpoint must never hold a stitch zero guard");
+        assert_eq!(st.turn_ckpt_miss, Some(TurnEndMiss::BlockNotLive));
+
+        // Complete block `hb + 1` (`b1 .. b2`) with a real computed `Window` slot, landing on `b2`:
+        // block `hb + 1`'s handle in `EntryTree` gets its computed `Window` slot, while `TurnCheckpoint` at `b2`
+        // still sees `guard_w` in `[b2 - WINDOW .. b1)` and refuses to pin or retain it.
+        let b2 = b1 + BLOCK;
+        let guard_refs_before = pools.window.record(guard_w.slot()).unwrap().refs();
+        for pos in step1_end..b2 {
+            cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+            cache.finish_decode_span(&mut pools, &mut tbl, &mut st, pos);
+        }
+        let we_next = tbl.get(BlockKind::Window, BlockIndex::new((hb + 1) as u32)).unwrap().unwrap();
+        assert!(!cache.is_stitch_guard(we_next));
+        cache.seal_verify_step(&mut pools, &tbl, &mut st, &card_prompt[..b2], b2 - 1, None, || cs_at(b2));
+        assert_eq!(st.sealed.len(), hb + 2);
+        assert_eq!(cache.tree.handle(st.sealed[hb + 1]).unwrap().window(), Some(we_next));
+        assert!(st.turn_ckpt.is_none(), "trailing window still holds guard_w: no TurnCheckpoint may be taken");
+        assert_eq!(st.turn_ckpt_miss, Some(TurnEndMiss::BlockNotLive));
+        assert_eq!(pools.window.record(guard_w.slot()).unwrap().refs(), guard_refs_before, "guard_w gained zero checkpoint refs");
+
+        let out = cache.release_lane_with_toks(&mut pools, &mut tbl, &mut st, Some(&card_prompt[..b2]), false);
+        assert_eq!(out, TurnEndStart::NotSaved(TurnEndMiss::BlockNotLive));
+        assert!(
+            cache.starts.values().all(|s| s.entries.iter().all(|&(_, _, e)| !cache.is_stitch_guard(e))),
+            "no retained start may ever hold a stitch guard"
+        );
+    }
+
+    // Phase 2: Once the stitched lane completes its `>= 1,024`-token healing ramp (`guard_w` completely slid out),
+    // a crossed verify step across `5,120` takes a valid `TurnCheckpoint` with zero stitch guards and saves at `offset = 63`.
+    {
+        let prompt_len = card_prompt.len(); // 5,008
+        let mut tbl = BlockTable::new(112).unwrap();
+        let mut st = LaneBlockState { owner: card(), prompt_len, ..Default::default() };
+        assert!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &card_prompt).is_none());
+        let plans = cache.plan_stitches(&pools, 0, &card_prompt, 0);
+        cache.ensure_span_blocks(&mut pools, &mut tbl, 0, plans[0].stitch_start).unwrap();
+        cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &card_prompt, 0, plans[0].stitch_start, || {
+            cs_at(plans[0].stitch_start)
+        });
+        assert!(matches!(cache.apply_stitch_plan(&mut pools, &mut tbl, &mut st, &card_prompt, &plans[0]), StitchApplyOutcome::Applied { .. }));
+        let mut p = st.written;
+        while p < prompt_len {
+            let next = effective_pf_target(p, prompt_len);
+            cache.ensure_span_blocks(&mut pools, &mut tbl, p, next - p).unwrap();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &card_prompt, p, next - p, || cs_at(next));
+            p = next;
+        }
+        let mut history = card_prompt.clone();
+        history.push(70_000);
+        let mut full_gpu = vec![CLEARED_GPU_TABLE_ENTRY; 112];
+        let mut win_gpu = vec![CLEARED_GPU_TABLE_ENTRY; 112];
+        let end = 5_120 + 63;
+        while st.written < end {
+            let p0 = st.written;
+            let n_keep = 5.min(end - p0);
+            let step_end = p0 + n_keep;
+            let boundary = step_end / BLOCK * BLOCK;
+            let crossed = (!step_end.is_multiple_of(BLOCK) && boundary > p0).then(|| (boundary, cs_at(boundary)));
+            let alloc = cache.ensure_span_blocks_tracking(&mut pools, &mut tbl, p0, 1 + K).unwrap();
+            cache.finish_verify_span_to_slices(&mut pools, &mut tbl, &mut st, &alloc, p0, n_keep, &mut full_gpu, &mut win_gpu).unwrap();
+            while history.len() < step_end {
+                history.push(70_000 + (history.len() - prompt_len) as u32);
+            }
+            cache.seal_verify_step(&mut pools, &tbl, &mut st, &history, step_end - 1, crossed, || cs_at(step_end));
+            history.push(70_000 + (history.len() - prompt_len) as u32);
+        }
+        let ckpt = st.turn_ckpt.as_ref().expect("healed stitched lane holds TurnCheckpoint at 5,120");
+        assert_eq!(ckpt.end, 5_120);
+        assert!(ckpt.window.iter().all(|&(_, we)| !cache.is_stitch_guard(we) && cache.entry_is_valid_kv(&pools, BlockKind::Window, we)));
+        let out = cache.release_lane_with_toks(&mut pools, &mut tbl, &mut st, Some(&history[..end]), false);
+        assert_eq!(out, TurnEndStart::Saved);
+        assert!(cache.starts.values().all(|s| s.entries.iter().all(|&(_, _, e)| !cache.is_stitch_guard(e))));
+    }
+
+    drain(cache, pools);
+}
