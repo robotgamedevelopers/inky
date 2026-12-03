@@ -1934,7 +1934,148 @@ inline void dec_wring_4k(threadgroup half * sa, device const uchar * wr, uint rt
     }
 }
 
-template <int NSG, uint WTYPE = 0>
+// ---- Deep-prefetch decode staging (`dec_pipe`, the `_pf{D}` decode kernels).
+// The kernels above keep one k-step of weights in flight per thread: each 128-wide k-step moves ~1.15 KB (Q4_K) per
+// threadgroup and then waits a full memory latency, so a decode GEMM of 18..24 k-steps runs at one latency per step
+// (W20 on M5 Max: dense 34-37% and experts 48% of the 522-530 GB/s streaming read). Here every thread keeps the RAW
+// bytes of its next D k-steps in registers (`WRaw`, a FIFO of D slots): a slot is dequantized only when its k-step is
+// written to threadgroup memory, then refilled at once with the load D steps further on, so D loads per thread stay
+// in flight across the matmuls and barriers. Threadgroup memory is unchanged (2 tiles, 8 KiB, one barrier per step;
+// or the 4 KiB single tile, two barriers, of the MoE `_4k` kernels). The dequantization is the same arithmetic as
+// `wstage_16x128` and the matmuls run k-step by k-step in the same order, so the outputs are bit-identical to the
+// kernels above (checked by `decode_pf_kernels_match_one_step_kernels_bit_for_bit`).
+struct WRaw { uint4 q; ushort4 u[4]; half4 hw[4]; uint s0, s1, s2; half d, m; char sc; ushort hb; };
+
+template <uint WTYPE>
+inline void raw_load(device const uchar * wr, uint rt_wtype, uint k0, uint sub, thread WRaw & r) {
+    if constexpr (WTYPE == 12) {
+        device const block_q4_K * b = (device const block_q4_K *) wr + k0 / 256;
+        const uint j = ((k0 % 256) / 128) * 4 + sub / 2;
+        r.d = b->d; r.m = b->dmin;
+        const uint3 sc3 = *(device const packed_uint3 *) b->scales;
+        r.s0 = sc3.x; r.s1 = sc3.y; r.s2 = sc3.z;
+        r.q = *(device const uint4 *) (b->qs + (j / 2) * 32 + (sub & 1) * 16);
+    } else if constexpr (WTYPE == 14) {
+        device const block_q6_K * b = (device const block_q6_K *) wr + k0 / 256;
+        const uint n = (k0 % 256) / 128, g = sub / 2, hp = sub & 1, l0 = hp * 16;
+        r.d = b->d; r.sc = b->scales[8 * n + hp + 2 * g];
+        device const packed_ushort4 * l = (device const packed_ushort4 *) (b->ql + 64 * n + (g & 1) * 32 + l0);
+        device const packed_ushort4 * h = (device const packed_ushort4 *) (b->qh + 32 * n + l0);
+        r.u[0] = ushort4(l[0]); r.u[1] = ushort4(l[1]); r.u[2] = ushort4(h[0]); r.u[3] = ushort4(h[1]);
+    } else if constexpr (WTYPE == 6) {
+        device const block_q5_0 * b = (device const block_q5_0 *) wr + (k0 / 32 + sub / 2);
+        r.d = b->d;
+        device const packed_ushort4 * u = (device const packed_ushort4 *) b->qs;
+        r.u[0] = ushort4(u[0]); r.u[1] = ushort4(u[1]);
+        r.hb = ((device const ushort *) b->qh)[sub & 1];
+    } else if constexpr (WTYPE == 8) {
+        device const block_q8_0 * b = (device const block_q8_0 *) wr + (k0 / 32 + sub / 2);
+        r.d = b->d;
+        device const packed_char4 * q = (device const packed_char4 *) (b->qs + (sub & 1) * 16);
+        r.q = uint4(as_type<uint>(char4(q[0])), as_type<uint>(char4(q[1])), as_type<uint>(char4(q[2])), as_type<uint>(char4(q[3])));
+    } else if constexpr (WTYPE == 30) {
+        device const packed_ushort4 * q = (device const packed_ushort4 *) (wr + (k0 + sub * 16) * 2);
+        for (int i = 0; i < 4; i++) r.u[i] = ushort4(q[i]);
+    } else {
+        WHead h = {};
+        wstage_16x128(wr, rt_wtype, k0, sub, true, h, r.hw);
+    }
+}
+
+inline uint4 u16x8_to_u32x4(ushort4 a, ushort4 b) {
+    return uint4(uint(a.x) | (uint(a.y) << 16), uint(a.z) | (uint(a.w) << 16), uint(b.x) | (uint(b.y) << 16), uint(b.z) | (uint(b.w) << 16));
+}
+
+template <uint WTYPE>
+inline void raw_deq(thread const WRaw & r, uint k0, uint sub, thread half4 * w) {
+    if constexpr (WTYPE == 12) {
+        const uint j = ((k0 % 256) / 128) * 4 + sub / 2;
+        uint sc, mn;
+        if (j < 4) { sc = (r.s0 >> (8 * j)) & 63; mn = (r.s1 >> (8 * j)) & 63; }
+        else {
+            const uint hi = (r.s2 >> (8 * (j - 4))) & 0xFF;
+            sc = (hi & 0xF) | (((r.s0 >> (8 * (j - 4) + 6)) & 3) << 4);
+            mn = (hi >> 4)  | (((r.s1 >> (8 * (j - 4) + 6)) & 3) << 4);
+        }
+        const float df = float(r.d) * float(sc), mf = float(r.m) * float(mn);
+        const uint4 v = (r.q >> ((j & 1) * 4)) & 0x0F0F0F0Fu;
+        w[0] = half4(fma(float4(as_type<uchar4>(v.x)), df, -mf));
+        w[1] = half4(fma(float4(as_type<uchar4>(v.y)), df, -mf));
+        w[2] = half4(fma(float4(as_type<uchar4>(v.z)), df, -mf));
+        w[3] = half4(fma(float4(as_type<uchar4>(v.w)), df, -mf));
+    } else if constexpr (WTYPE == 14) {
+        const uint g = sub / 2;
+        const float d = float(r.d) * float(r.sc);
+        const uint4 ql_v = u16x8_to_u32x4(r.u[0], r.u[1]), qh_v = u16x8_to_u32x4(r.u[2], r.u[3]);
+        const uint s4 = (g >> 1) * 4, s2 = 2 * g;
+        for (int i = 0; i < 4; i++) {
+            const uint u6 = ((ql_v[i] >> s4) & 0x0F0F0F0Fu) | (((qh_v[i] >> s2) & 0x03030303u) << 4);
+            w[i] = half4(d * float4(int4(as_type<uchar4>(u6)) - int4(32)));
+        }
+    } else if constexpr (WTYPE == 6) {
+        const uint4 v = u16x8_to_u32x4(r.u[0], r.u[1]);
+        const uint hb = r.hb, sh = (sub & 1) * 4;
+        for (int i = 0; i < 4; i++) {
+            const uint n = (v[i] >> sh) & 0x0F0F0F0Fu;
+            const uint h5 = (((hb >> (4 * i)) & 0xFu) * 0x00204081u) & 0x01010101u;
+            w[i] = half4(as_type<char4>(n | ((0x01010101u - h5) * 0xF0u))) * r.d;
+        }
+    } else if constexpr (WTYPE == 8) {
+        for (int i = 0; i < 4; i++) w[i] = half4(as_type<char4>(r.q[i])) * r.d;
+    } else if constexpr (WTYPE == 30) {
+        for (int i = 0; i < 4; i++) w[i] = half4(as_type<float4>(uint4(r.u[i]) << 16));
+    } else {
+        for (int i = 0; i < 4; i++) w[i] = r.hw[i];
+    }
+}
+
+// D k-steps of raw weights in flight per thread; NBUF = 2: double-buffered 8 KiB ring, one barrier per k-step;
+// NBUF = 1: the 4 KiB single tile, two barriers per k-step. The FIFO loop is unrolled by D so every slot index is a
+// compile-time constant (no register-array spill).
+template <uint WTYPE, uint D, uint NBUF, typename MM, typename TX, typename CT>
+inline void dec_pipe(threadgroup half * sa, device const uchar * wr, uint rt_wtype, uint K, bool on, ushort tid,
+                     thread MM & mm, thread TX & tX, thread CT & cT) {
+    static_assert(NBUF == 1 || (NBUF == 2 && D % 2 == 0), "the double-buffered ring needs an even D");
+    const uint sub = uint(tid) & 7u, widx = (uint(tid) & 127u) * 16u, n = (K + DEC_K - 1) / DEC_K;
+    auto tA0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(DEC_K, DEC_M));
+    auto tA1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa + (NBUF - 1) * DEC_M * DEC_K, dextents<int32_t, 2>(DEC_K, DEC_M));
+    WRaw r[D];
+    #pragma unroll
+    for (uint j = 0; j < D; j++) if (j < n) raw_load<WTYPE>(wr, rt_wtype, j * DEC_K, sub, r[j]);
+    {
+        half4 wv[4];
+        raw_deq<WTYPE>(r[0], 0, sub, wv);
+        for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa + widx))[i] = wv[i];
+        if (D < n) raw_load<WTYPE>(wr, rt_wtype, D * DEC_K, sub, r[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s0 = 0; s0 < n; s0 += D) {
+        #pragma unroll
+        for (uint j = 0; j < D; j++) {
+            const uint s = s0 + j;
+            if (s < n) {
+                if (on) {
+                    auto sx = tX.slice(s * DEC_K, 0);
+                    if (NBUF == 1 || (j & 1) == 0) mm.run(sx, tA0, cT); else mm.run(sx, tA1, cT);
+                }
+                if (NBUF == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (s + 1 < n) {
+                    const uint q = (j + 1) % D;
+                    half4 wv[4];
+                    raw_deq<WTYPE>(r[q], (s + 1) * DEC_K, sub, wv);
+                    threadgroup half4 * dst = (threadgroup half4 *) (sa + (NBUF == 1 ? 0u : ((j + 1) & 1)) * DEC_M * DEC_K + widx);
+                    for (int i = 0; i < 4; i++) dst[i] = wv[i];
+                    if (s + 1 + D < n) raw_load<WTYPE>(wr, rt_wtype, (s + 1 + D) * DEC_K, sub, r[q]);
+                    if (NBUF == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                // the last step's barrier also guards the caller's reuse of `sa` as the output scratch
+                if (NBUF == 2) threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+}
+
+template <int NSG, uint WTYPE = 0, uint PF = 1>
 kernel void k_gemm_dec_sg(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                           constant GemmHArgs & args [[buffer(5)]], uint2 tgq [[threadgroup_position_in_grid]],
                           ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
@@ -1954,7 +2095,18 @@ kernel void k_gemm_dec_sg(device const uchar * W [[buffer(0)]], device const uch
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
     const uint rr = (tid % 128) / 8;
     device const uchar * wr = (S.wsrc ? PB : W) + (ulong(S.w_hi) << 32 | S.w_lo) + (ulong) min(r0 + rr, S.nrows - 1) * S.row_bytes;
-    if constexpr (NSG == 4 && WTYPE != 0) dec_wring_sg4_spec<WTYPE>(sa[0], wr, S.wtype, K, on, tid, mm, tX, cT);
+    if constexpr (PF > 1) {
+        static_assert(NSG == 4, "the deep-prefetch decode GEMM is the sg4 class");
+        if constexpr (WTYPE != 0) dec_pipe<WTYPE, PF, 2>(sa[0], wr, S.wtype, K, on, tid, mm, tX, cT);
+        else switch (S.wtype) {  // segment-uniform: every thread of the threadgroup takes the same branch
+            case 12: dec_pipe<12, PF, 2>(sa[0], wr, S.wtype, K, on, tid, mm, tX, cT); break;
+            case 14: dec_pipe<14, PF, 2>(sa[0], wr, S.wtype, K, on, tid, mm, tX, cT); break;
+            case 8:  dec_pipe<8,  PF, 2>(sa[0], wr, S.wtype, K, on, tid, mm, tX, cT); break;
+            case 6:  dec_pipe<6,  PF, 2>(sa[0], wr, S.wtype, K, on, tid, mm, tX, cT); break;
+            case 30: dec_pipe<30, PF, 2>(sa[0], wr, S.wtype, K, on, tid, mm, tX, cT); break;
+            default: dec_pipe<0,  PF, 2>(sa[0], wr, S.wtype, K, on, tid, mm, tX, cT); break;
+        }
+    } else if constexpr (NSG == 4 && WTYPE != 0) dec_wring_sg4_spec<WTYPE>(sa[0], wr, S.wtype, K, on, tid, mm, tX, cT);
     else dec_wring<NSG>(sa[0], wr, S.wtype, K, on, tid, mm, tX, cT);
     if (!on) return;
     if (!S.hout) {
@@ -1982,10 +2134,17 @@ template [[host_name("k_gemm_dec_sg4_q6k")]]  kernel void k_gemm_dec_sg<4, 14>(d
 template [[host_name("k_gemm_dec_sg4_q8_0")]] kernel void k_gemm_dec_sg<4, 8>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort, ushort);
 template [[host_name("k_gemm_dec_sg4_bf16")]] kernel void k_gemm_dec_sg<4, 30>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort, ushort);
 template [[host_name("k_gemm_dec_sg8")]]      kernel void k_gemm_dec_sg<8, 0>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort, ushort);
+#define GEMM_DEC_PF(D) \
+template [[host_name("k_gemm_dec_sg4_pf" #D)]]      kernel void k_gemm_dec_sg<4, 0,  D>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_gemm_dec_sg4_q4k_pf" #D)]]  kernel void k_gemm_dec_sg<4, 12, D>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_gemm_dec_sg4_q6k_pf" #D)]]  kernel void k_gemm_dec_sg<4, 14, D>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_gemm_dec_sg4_q8_0_pf" #D)]] kernel void k_gemm_dec_sg<4, 8,  D>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_gemm_dec_sg4_bf16_pf" #D)]] kernel void k_gemm_dec_sg<4, 30, D>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort, ushort);
+GEMM_DEC_PF(2) GEMM_DEC_PF(4) GEMM_DEC_PF(8)
 
 // Grid `(cb_blocks, ntiles, 1)`: row-blocks `cb = tgq.x` of one expert run contiguously before advancing to the next
 // expert `tile_idx = tgq.y`, streaming sequential expert pages and keeping `xh[as0..as0+cnt]` hot in cache.
-template <int NSG, bool ONE_BUF = false, uint WTYPE = 0, int SITU_MODE = -1>
+template <int NSG, bool ONE_BUF = false, uint WTYPE = 0, int SITU_MODE = -1, uint PF = 1>
 kernel void k_moe_dec_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmHArgs & a [[buffer(5)]],
                          uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                          ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
@@ -2006,7 +2165,10 @@ kernel void k_moe_dec_sg(device const uchar * W [[buffer(0)]], device float * A 
     const bool is_situ = (SITU_MODE >= 0) ? (SITU_MODE != 0) : (a.situ != 0);
     const uint wrow = is_situ ? ((rr < 8) ? cb * 8 + rr : FF + cb * 8 + (rr - 8)) : cb * DEC_M + rr;
     device const uchar * wr = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) wrow * a.row_bytes;
-    if constexpr (ONE_BUF) {
+    if constexpr (PF > 1) {
+        static_assert(NSG == 4, "the deep-prefetch MoE decode is the sg4 class");
+        dec_pipe<WTYPE, PF, ONE_BUF ? 1 : 2>(sa[0], wr, a.wtype, K, on, tid, mm, tX, cT);
+    } else if constexpr (ONE_BUF) {
         dec_wring_4k<WTYPE>(sa[0], wr, a.wtype, K, on, tid, mm, tX, cT);
     } else if constexpr (NSG == 4 && WTYPE != 0) {
         dec_wring_sg4_spec<WTYPE>(sa[0], wr, a.wtype, K, on, tid, mm, tX, cT);
@@ -2052,6 +2214,26 @@ template [[host_name("k_moe_dec_sg4_4k_dn_q4k")]]  kernel void k_moe_dec_sg<4, t
 template [[host_name("k_moe_dec_sg4_4k_dn_q5_0")]] kernel void k_moe_dec_sg<4, true,  6,   0>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort);
 template [[host_name("k_moe_dec_sg4_4k_dn_q8_0")]] kernel void k_moe_dec_sg<4, true,  8,   0>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort);
 template [[host_name("k_moe_dec_sg4_4k_dn_q6k")]]  kernel void k_moe_dec_sg<4, true,  14,  0>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort);
+#define MOE_DEC_PF(D) \
+template [[host_name("k_moe_dec_sg4_4k_pf" #D)]] kernel void k_moe_dec_sg<4, true, 0, -1, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_8k_pf" #D)]] kernel void k_moe_dec_sg<4, false, 0, -1, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_4k_gu_q4k_pf" #D)]] kernel void k_moe_dec_sg<4, true, 12, 1, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_8k_gu_q4k_pf" #D)]] kernel void k_moe_dec_sg<4, false, 12, 1, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_4k_gu_q5_0_pf" #D)]] kernel void k_moe_dec_sg<4, true, 6, 1, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_8k_gu_q5_0_pf" #D)]] kernel void k_moe_dec_sg<4, false, 6, 1, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_4k_gu_q8_0_pf" #D)]] kernel void k_moe_dec_sg<4, true, 8, 1, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_8k_gu_q8_0_pf" #D)]] kernel void k_moe_dec_sg<4, false, 8, 1, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_4k_gu_q6k_pf" #D)]] kernel void k_moe_dec_sg<4, true, 14, 1, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_8k_gu_q6k_pf" #D)]] kernel void k_moe_dec_sg<4, false, 14, 1, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_4k_dn_q4k_pf" #D)]] kernel void k_moe_dec_sg<4, true, 12, 0, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_8k_dn_q4k_pf" #D)]] kernel void k_moe_dec_sg<4, false, 12, 0, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_4k_dn_q5_0_pf" #D)]] kernel void k_moe_dec_sg<4, true, 6, 0, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_8k_dn_q5_0_pf" #D)]] kernel void k_moe_dec_sg<4, false, 6, 0, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_4k_dn_q8_0_pf" #D)]] kernel void k_moe_dec_sg<4, true, 8, 0, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_8k_dn_q8_0_pf" #D)]] kernel void k_moe_dec_sg<4, false, 8, 0, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_4k_dn_q6k_pf" #D)]] kernel void k_moe_dec_sg<4, true, 14, 0, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort); \
+template [[host_name("k_moe_dec_sg4_8k_dn_q6k_pf" #D)]] kernel void k_moe_dec_sg<4, false, 14, 0, D>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort);
+MOE_DEC_PF(2) MOE_DEC_PF(4) MOE_DEC_PF(8)
 
 #pragma clang fp contract(off) reassociate(off)
 template <int M>

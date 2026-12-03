@@ -96,6 +96,18 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "engine::kv8_tc_tests::kv8_rows_written_by_prefill_decode_with_the_cpu_row_format",
         ),
         (
+            "src/engine/dec_pf_tests.rs",
+            "decode_pf_kernels_match_one_step_kernels_bit_for_bit",
+            "tests/nightly.sh",
+            "engine::dec_pf_tests::decode_pf_kernels_match_one_step_kernels_bit_for_bit",
+        ),
+        (
+            "src/engine/dec_pf_tests.rs",
+            "decode_pf_checks_catch_planted_slips",
+            "tests/nightly.sh",
+            "engine::dec_pf_tests::decode_pf_checks_catch_planted_slips",
+        ),
+        (
             "src/engine/kv8_tc_tests.rs",
             "kv8_tc_gpu_checks_catch_planted_kernel_slips",
             "tests/nightly.sh",

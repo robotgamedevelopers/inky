@@ -77,6 +77,8 @@ for m5_test in \
     engine::kv8_tc_tests::kv8_tc_prefill_attention_matches_the_simdgroup_kernels_and_a_cpu_reference \
     engine::kv8_tc_tests::kv8_tc_prefill_attention_is_bit_identical_to_the_split_major_grid_and_separate_score_tile \
     engine::kv8_tc_tests::kv8_tc_gpu_checks_catch_planted_kernel_slips \
+    engine::dec_pf_tests::decode_pf_kernels_match_one_step_kernels_bit_for_bit \
+    engine::dec_pf_tests::decode_pf_checks_catch_planted_slips \
     engine::kv8_tc_tests::kv8_tc_prefill_attention_runs_lanes_of_different_lengths_in_one_batch \
     engine::kv8_tc_tests::kv8_tc_prefill_attention_microbench \
     engine::tests::kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5 \
