@@ -13695,6 +13695,9 @@ mod kv8_tc_tests;
 mod lora_tests;
 
 #[cfg(test)]
+mod verify_sparse_tests;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
