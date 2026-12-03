@@ -392,7 +392,7 @@ pub struct Report {
 }
 
 /// Every id the report can carry (`INK_FAST_PATH_OPT_OUT` accepts these).
-pub const IDS: [&str; 18] = [
+pub const IDS: [&str; 19] = [
     "mpp_tensor",
     "hgemm",
     "tc_prefill_attn",
@@ -762,9 +762,9 @@ mod tests {
         let (kind, why) = off(&r, "attn_proj_plain");
         assert_eq!(kind, OffKind::OptOut);
         assert!(why.contains("INK_LORA"), "{why}");
-        // only the measured tc decode default and the LoRA arm itself are off; the policy accepts both
+        // only the measured tc decode default, the default-off sparse prefill and the LoRA arm itself are off; the policy accepts them
         let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
-        assert_eq!(offs, ["tc_decode_attn", "attn_proj_plain"]);
+        assert_eq!(offs, ["tc_decode_attn", "sparse_prefill", "attn_proj_plain"]);
         assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty());
     }
 
