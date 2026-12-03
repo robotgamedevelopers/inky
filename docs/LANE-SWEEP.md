@@ -1,5 +1,7 @@
 # Layer 6: Candidate Machine Measurements, Replay Sweep & Default Knee
 
+> Engineering record. Its throughput and speedup figures are synthetic-fixture or micro-benchmark measurements kept to explain design choices; they are not results. Results on real card work are in [PERFORMANCE.md](PERFORMANCE.md).
+
 For causal replay of tool-return timestamps and branching trajectories, see [Linked replay](LINKED-REPLAY.md).
 
 

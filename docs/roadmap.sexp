@@ -1511,13 +1511,13 @@
    :evidence ("src/scheduler.rs:2490-2495" "docs/LANE-SWEEP.md (6C)")
    :note "Give prefill lanes a GPU-time share or a TTFT deadline instead of one 4K chunk every 17 decode steps (W=16). Measured: TTFT p50 27.7 s, p95 74.5 s at 64 lanes on a 116:1 prompt-to-completion workload. Exact. Low cost. From Rowan's study of the repo.")
   (:id "t-research-prefill-bisect" :type :task :title "Bisect the v2.0.0 long-prefill gap (kv4 vs fp16 A/B)" :state :todo
-   :evidence ("docs/PERFORMANCE.md:32" "docs/PERFORMANCE.md:146" "docs/DESIGN.md:90")
+   :evidence ("https://github.com/robotgamedevelopers/inky/blob/v2.0.4/docs/PERFORMANCE.md#L32" "https://github.com/robotgamedevelopers/inky/blob/v2.0.4/docs/PERFORMANCE.md#L146" "docs/DESIGN.md:90")
    :note "Same-harness A/B of kv4 vs fp16 cold prefill, then stack prefill-partials. Measured: 943 tok/s to 20K vs 3,611 tok/s exact; 89 vs 875 tok/s at 128K-256K. Measurement first, exact. Low cost. From Rowan's study of the repo.")
   (:id "t-research-b1-solo" :type :task :title "Batched B=1 serve path matches solo speed" :state :todo
-   :evidence ("docs/PERFORMANCE.md:75" "docs/PERFORMANCE.md:167-168")
+   :evidence ("https://github.com/robotgamedevelopers/inky/blob/v2.0.4/docs/PERFORMANCE.md#L75" "https://github.com/robotgamedevelopers/inky/blob/v2.0.4/docs/PERFORMANCE.md#L167")
    :note "Remove the fixed overhead of the batched path at one lane. Measured: serve at 1 lane 40.5 vs 73.4 tok/s solo at 20K; 25.5 vs 10.5 ms per step at 2K. Exact. Low to medium cost. From Rowan's study of the repo.")
   (:id "t-research-crosspath-kv4" :type :task :title "Crosspath and ArithKnobs for kv4 and sparse-topk" :state :todo
-   :evidence ("docs/PERFORMANCE.md:53")
+   :evidence ("https://github.com/robotgamedevelopers/inky/blob/v2.0.4/docs/PERFORMANCE.md#L53")
    :note "Extend crosspath and ArithKnobs to kv4 and sparse-topk so seal-reply, mixed steps and grammar fast-forward can be enabled in the v2.0.0 default configuration (PERFORMANCE.md claims 12/12 crosspath --kv4; confirm across the knobs). Gain: unlocks other rows. Exact. Medium cost. From Rowan's study of the repo.")
   (:id "t-research-moe-tile-fill" :type :task :title "Decode-size MoE tile fill and skew-aware expert dispatch" :state :todo
    :evidence ("docs/PERFORMANCE.md" "src/kernels.metal: k_moe_dec_sg8")
@@ -1532,7 +1532,7 @@
    :evidence ("docs/LANE-SWEEP.md (section 6)")
    :note "Add trajectory or parent IDs and tool start and return timestamps, replay with dependent arrivals, and report p50/p95/p99 of tool return to first token and to complete valid tool arguments, plus trajectories per hour. The capture has 1,242 turns across 1,239 card IDs, so only three linked continuations. Measurement, exact. 2-4 days. Proposed by Stella Codex.")
   (:id "t-research-reply-reuse-kv8" :type :task :title "Reply reuse under KV8 and kv4, proven by crosspath" :state :todo
-   :evidence ("docs/PERFORMANCE.md:53")
+   :evidence ("https://github.com/robotgamedevelopers/inky/blob/v2.0.4/docs/PERFORMANCE.md#L53")
    :note "Run crosspath over stored KV, recurrent state and logits at every endpoint, gate the 10K follow-up on partial-block tails, and if not exact replay the tail from the last exact checkpoint. Exact relative to cold KV8. 2-5 days. Proposed by Stella Codex.")
   (:id "t-research-checkpoint-value" :type :task :title "Keep tool-turn checkpoints by saved time per byte" :state :todo
    :evidence ("https://arxiv.org/abs/2609.18849")

@@ -4,15 +4,17 @@
 
 Fast local inference for [**Inkling 2 Mini**](https://thinkingmachines.ai/news/inkling-2-mini/), built specifically for **Apple M5 Macs**.
 
-> **inky targets the M5 family** (M5, M5 Pro, M5 Max, and next the M5 Ultra): its kernels use the M5 GPU's neural accelerators, and every performance number is measured on an M5 Max.
+> **inky targets the M5 family** (M5, M5 Pro, M5 Max, and next the M5 Ultra): its kernels use the M5 GPU's neural accelerators.
 
 With **inky**, you can:
 
 * Run Thinking Machines' Inkling 2 Mini on an M5 Mac
 * Serve many coding-agent tasks at once over HTTP from one process
-* Gain additional throughput when using multiple lanes so you get done faster!
+* Run many lanes in one process
 
-[![Throughput vs. parallel lanes at 256K context on Apple M5 Max (128 GB)](docs/assets/readme-lanes-speed.svg)](docs/PERFORMANCE.md)
+## Results on real work
+
+inky v3.0.0 is measured on real coding cards, not synthetic benchmarks: «x.x» correct cards per hour (95% interval «a–b») on «machine», «lanes» lanes, over «n» cards from a pinned card panel. Every card's end cause is counted. See [PERFORMANCE.md](docs/PERFORMANCE.md) for the method and the dataset, and the [v3.0.0 release notes](docs/releases/v3.0.0.md) for what changed and how it was checked.
 
 Built by Glenn Fiedler ([yojimbo](https://github.com/mas-bandwidth/yojimbo), [netcode](https://github.com/mas-bandwidth/netcode)), Rowan Claude and [Eris](https://github.com/Eriskii/erisinky).
 

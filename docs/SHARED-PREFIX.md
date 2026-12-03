@@ -1,5 +1,7 @@
 # Shared-prefix attention
 
+> Engineering record. Its throughput and speedup figures are synthetic-fixture or micro-benchmark measurements kept to explain design choices; they are not results. Results on real card work are in [PERFORMANCE.md](PERFORMANCE.md).
+
 Several decoding lanes can have the same opening prompt. Store each sealed 64-token prefix block once. When two or more query rows need the same physical K/V tile in a decode step, stage the tile once for that group and use it for every row. Each row still computes its own attention scores and output. The first cut uses resident fp16 blocks. Storage can land on layer 3 independently. The shared-read kernel depends on the cache-fixed split arithmetic described below.
 
 ## How much is shared?
