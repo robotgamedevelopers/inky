@@ -2752,13 +2752,14 @@ inline void tc_kv8_scores(device const float * A, device const float * relb, con
                           threadgroup float * m_sg, threadgroup float * l_sg, threadgroup float * alpha_sg,
                           thread const bool * live_r, thread const uint * p_lo_r, thread const uint * p_hi_r,
                           thread const float * sink_r, const TcInterior interior_tg,
-                          uint row0, uint nr, uint h, uint kc, uint nk, uint gap_end, bool any_bias, ushort lane) {
+                          uint row0, uint nr, uint h, uint kc, uint nk, uint gap_end, bool any_bias, uint sel_rows,
+                          ushort lane) {
     #pragma clang fp contract(off) reassociate(off)
     const bool in_tile = lane < nk;
     const float ks = in_tile ? kv_vscale(kptr + uint(lane) * HD) : 0.0f;
     const float vs = in_tile ? kv_vscale(vptr + uint(lane) * HD) : 0.0f;
     const uint kp = kc + lane;
-    if (!any_bias && nk == TC_ATT_AK && kc >= interior_tg.k_lo && kc + TC_ATT_AK <= interior_tg.p_hi) {
+    if (sel_rows == ~0u && !any_bias && nk == TC_ATT_AK && kc >= interior_tg.k_lo && kc + TC_ATT_AK <= interior_tg.p_hi) {
         for (uint r = 0u; r < nr; ++r) {
             const float raw_qk = ss_sg[r * TC_ATT_AK + lane] * ks;
             tc_kv8_weight(raw_qk - sink_r[r], true, vs, r, lane, sp_sg, m_sg, l_sg, alpha_sg);
@@ -2768,7 +2769,7 @@ inline void tc_kv8_scores(device const float * A, device const float * relb, con
     for (uint r = 0u; r < nr; ++r) {
         const uint pos = p.pos0 + row0 + r;
         const bool valid = live_r[r] && in_tile && (kp >= p_lo_r[r]) && (kp < p_hi_r[r])
-            && (gap_end == 0u || kp < 64u || kp >= gap_end);
+            && (gap_end == 0u || kp < 64u || kp >= gap_end) && ((sel_rows >> r) & 1u) != 0u;
         float sc = -INFINITY;
         if (valid) {
             float raw_qk = ss_sg[r * TC_ATT_AK + lane] * ks;
@@ -2792,6 +2793,7 @@ kernel void k_attn_tc_fixed_blk(
     device uchar * KV1 [[buffer(10)]],
     device uchar * KV2 [[buffer(11)]],
     device uchar * KV3 [[buffer(12)]],
+    device const uint * SEL [[buffer(14)]],
     uint3 tg [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]],
@@ -2867,6 +2869,21 @@ kernel void k_attn_tc_fixed_blk(
     if (p_max_tg == 0u) return;
     const TcInterior interior_tg = tc_interior_bounds(live_r, p_lo_r, p_hi_r, nr, gap_end);
 
+    // Sparse prefill (`sel_words != 0`): the threadgroup's rows lie in at most two 64-row query blocks `qb_a` (rows
+    // `[0, r_split)`) and `qb_b`, each with its own key-block mask for KV head `g`. A 32-key tile (always inside one
+    // 64-key block) that neither block selected is skipped whole, which leaves `m`, `l` and `O` exactly as they were;
+    // a tile only one of the two selected takes the per-row path with the other block's rows masked out.
+    device const uint * sel_a = SEL;
+    device const uint * sel_b = SEL;
+    uint r_split = nr;
+    if (p.sel_words != 0u) {
+        const uint pa = p.pos0 + row0, qb_a = pa >> 6, qb_b = (pa + nr - 1u) >> 6;
+        sel_a = SEL + ulong((qb_a - p.sel_qb0) * NKV + g) * p.sel_words;
+        sel_b = SEL + ulong((qb_b - p.sel_qb0) * NKV + g) * p.sel_words;
+        if (qb_b != qb_a) r_split = (qb_b << 6) - pa;
+    }
+    const uint rows_a = (r_split >= 32u) ? ~0u : ((1u << r_split) - 1u);
+
     const ulong koff = ulong(p.k_base) * KV_PASS_BYTES + ulong(g) * KV_HEAD_BYTES;
     const ulong voff = koff + KV_PLANE_BYTES;
     const uint h = g * 3u + uint(sg);
@@ -2930,6 +2947,14 @@ kernel void k_attn_tc_fixed_blk(
     for (uint kc = split_start; kc < p_max_tg; kc += TC_ATT_AK) {
         if (kc + TC_ATT_AK <= k_min_tg) continue;
         if (gap_end > 0u && kc >= 64u && kc + TC_ATT_AK <= gap_end) continue;
+        uint sel_rows = ~0u;
+        if (p.sel_words != 0u) {
+            const uint kb = kc >> 6;
+            const bool in_a = ((sel_a[kb >> 5] >> (kb & 31u)) & 1u) != 0u;
+            const bool in_b = ((sel_b[kb >> 5] >> (kb & 31u)) & 1u) != 0u;
+            if (!in_a && !in_b) continue;
+            if (in_a != in_b) sel_rows = in_a ? rows_a : ~rows_a;
+        }
         const uint nk = min((uint) TC_ATT_AK, p_max_tg - kc);
 
 #ifdef KV4
@@ -2976,9 +3001,10 @@ kernel void k_attn_tc_fixed_blk(
         const bool any_bias = (int(p.pos0 + row0) - int(kc + nk - 1u)) < int(EXT);
 #ifdef KV8
         tc_kv8_scores(A, relb, p, kptr, vptr, ss_sg, sp_h[sg], m_row[sg], l_row[sg], alpha_row[sg],
-                      live_r, p_lo_r, p_hi_r, sink_r, interior_tg, row0, nr, h, kc, nk, gap_end, any_bias, lane);
+                      live_r, p_lo_r, p_hi_r, sink_r, interior_tg, row0, nr, h, kc, nk, gap_end, any_bias, sel_rows, lane);
 #else
-        const bool tile_interior = (nk == TC_ATT_AK) && (kc >= interior_tg.k_lo) && (kc + TC_ATT_AK <= interior_tg.p_hi);
+        const bool tile_interior = (sel_rows == ~0u) && (nk == TC_ATT_AK) && (kc >= interior_tg.k_lo)
+            && (kc + TC_ATT_AK <= interior_tg.p_hi);
         if (tile_interior && !any_bias) {
             for (uint r = 0u; r < nr; ++r) {
                 const float sc = ss_sg[r * TC_ATT_AK + lane] - sink_r[r];
@@ -3021,7 +3047,7 @@ kernel void k_attn_tc_fixed_blk(
                 const uint pos = p.pos0 + row0 + r;
                 const uint kp = kc + lane;
                 const bool valid = live_r[r] && (lane < nk) && (kp >= p_lo_r[r]) && (kp < p_hi_r[r])
-                    && (gap_end == 0u || kp < 64u || kp >= gap_end);
+                    && (gap_end == 0u || kp < 64u || kp >= gap_end) && ((sel_rows >> r) & 1u) != 0u;
                 float sc = -INFINITY;
                 if (valid) {
                     float raw_qk = ss_sg[r * TC_ATT_AK + lane];
@@ -3288,7 +3314,7 @@ kernel void k_attn_tc_fixed_b(
         const bool any_bias = (int(p.pos0 + row0) - int(kc + nk - 1u)) < int(EXT);
 #ifdef KV8
         tc_kv8_scores(A, relb, p, kptr, vptr, ss_sg, sp_h[sg], m_row[sg], l_row[sg], alpha_row[sg],
-                      live_r, p_lo_r, p_hi_r, sink_r, interior_tg, row0, nr, h, kc, nk, gap_end, any_bias, lane);
+                      live_r, p_lo_r, p_hi_r, sink_r, interior_tg, row0, nr, h, kc, nk, gap_end, any_bias, ~0u, lane);
 #else
         const bool tile_interior = (nk == TC_ATT_AK) && (kc >= interior_tg.k_lo) && (kc + TC_ATT_AK <= interior_tg.p_hi);
         if (tile_interior && !any_bias) {

@@ -10,6 +10,11 @@ use std::rc::Rc;
 
 mod model;
 pub mod fast_paths;
+mod sparse_prefill;
+pub use sparse_prefill::{
+    sparse_prefill_cfg_from, sparse_prefill_plan, sparse_prefill_task_cpu, SparsePrefillCfg, SparsePrefillPlan,
+    SparsePrefillStats, SparsePrefillTask,
+};
 pub use model::{Layer, LoopW, PreparedModel, QW};
 
 pub const E: usize = 2304;
@@ -419,6 +424,7 @@ pub const KERNELS_NON_MPP: &[&str] = &[
     "k_build_full_sketch_blk", "k_build_full_sketch_slots", "k_update_full_sketch_dec",
     "k_build_full_sketch_l2", "k_kvprep_l2_dec",
     "k_score_full_sketch_dec", "k_score_full_sketch_dec_1k", "k_score_full_sketch_dec_wide", "k_attn_sparse_dec",
+    "k_sparse_pf_prep", "k_sparse_pf_mask",
 ];
 
 pub const KERNELS: &[&str] = &[
@@ -536,6 +542,8 @@ pub const KERNELS: &[&str] = &[
     "k_score_full_sketch_dec_1k",
     "k_score_full_sketch_dec_wide",
     "k_attn_sparse_dec",
+    "k_sparse_pf_prep",
+    "k_sparse_pf_mask",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -2079,6 +2087,8 @@ pub struct Engine {
     pending_sketch_batches: RefCell<std::collections::VecDeque<PendingSketchBatch>>,
     /// Count of `k_build_full_sketch_l2` catch-up dispatches emitted by `catch_up_l2_sketch` (for pipelined CLI telemetry/tests).
     l2_catchup_dispatches: Cell<usize>,
+    /// Sparse prefill (`INK_SPARSE_PREFILL`, off by default): settings, scratch and counters.
+    sparse_prefill: sparse_prefill::SparsePrefillState,
     #[cfg(test)]
     pub(crate) test_logit_target: Cell<Option<TestLogitTarget>>,
     #[cfg(test)]
@@ -6948,6 +6958,7 @@ impl Engine {
             l2_sparse_task_off: Cell::new(0),
             pending_sketch_batches: RefCell::new(std::collections::VecDeque::new()),
             l2_catchup_dispatches: Cell::new(0),
+            sparse_prefill: Default::default(),
             test_logit_target: Cell::new(None),
             test_pin_full_after_prefill: Cell::new(false),
             test_pinned_full_slot: Cell::new(None),
@@ -9302,6 +9313,21 @@ impl Engine {
                 };
                 self.keep_state(e, si, &su, C_KVPREP, (NKV * HD / 256, 1, 1));
                 self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
+                // Sparse prefill (`INK_SPARSE_PREFILL`, off by default): per 64-row query block, the key blocks
+                // this full pass attends to; `None` (always when off) runs the dense path unchanged.
+                let sparse_sel = if l.swa {
+                    None
+                } else {
+                    let rows = sparse_prefill::SparsePrefillRows {
+                        q_pos0: p0 + ts,
+                        q_rows: t - ts,
+                        qp_off: rs(b.qp, qpd) + (ts * qpd) as u32,
+                        sink_off: rs(b.sink, NH) + (ts * NH) as u32,
+                        half_io: hatt,
+                    };
+                    let available = tc_attn && full_budget_arg == 0 && self.sparse_topk().is_some();
+                    self.encode_sparse_prefill_select(e, pass_idx, &rows, available)
+                };
                 for start in (ts..t).step_by(batch_rows) {
                     let bn = (t - start).min(batch_rows);
                     let off = |base: u32, stride: usize| base + ((r0 + start) * stride) as u32;
@@ -9327,7 +9353,8 @@ impl Engine {
                         kv4_slot: if self.kv4 { slot as u32 } else { 0 },
                         tg_rows: tg_rows as u32,
                         nrows: bn as u32,
-                        pad: [0; 3],
+                        // [sel_words, sel_qb0, 0]: the sparse prefill masks bound at buffer 14 (0: dense)
+                        pad: sparse_sel.map_or([0; 3], |(w, qb0)| [w, qb0, 0]),
                     };
                     if tc_attn {
                         self.go(e, C_ATTN, "k_attn_tc_fixed_blk", &args, tc_attn_dispatch_grid(self.kv4, nsplit_grid, bn, tg_rows), 96);

@@ -1239,7 +1239,10 @@ struct PreparedAttnArgs {
     uint sink_off, gate_off, out_off, relbias_w;
     uint part_off, kps, nsplit, half_io;
     uint ring, full_budget, kv4_slot, tg_rows;
-    uint nrows, pad0, pad1, pad2;
+    // `sel_words` != 0: sparse prefill (`INK_SPARSE_PREFILL`) on `k_attn_tc_fixed_blk`, which reads the per
+    // (query block, KV head) key-block masks `sel_words` u32 words each from `buffer(14)`; mask row
+    // `((pos >> 6) - sel_qb0) * NKV + g`. 0 everywhere else (every other kernel ignores both).
+    uint nrows, sel_words, sel_qb0, pad2;
 };
 
 kernel void k_attn_fixed_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
@@ -4103,6 +4106,111 @@ kernel void k_score_full_sketch_dec_1k(
 #endif
         sc_ord, hist, sel_mask, pop_scan, g_cut_prefix, g_cut_rem, tgp, tid, sg, lane
     );
+}
+
+// -------------------------------------------------------------------------------------------------
+// Sparse prefill (`INK_SPARSE_PREFILL`): content-dependent top-k key-block selection for prefill query blocks,
+// in the spirit of SSA (subq.ai, "How SSA makes long context practical"): each 64-row query block of a full pass
+// picks the key blocks it attends to by the same WHT-2bit block sketches and the same scorer
+// (`score_full_sketch_dec_impl`, exact radix top-k, pinned anchors and recent blocks) that sparse decode uses, and
+// `k_attn_tc_fixed_blk` then computes exact attention over just the selected blocks' keys.
+//
+// 1. `k_sparse_pf_prep` (grid `(n_qb, NH)`, 128 threads): the query block's summary query, the float mean of its
+//    live rows' `qp` (and of their sinks) per head, and one `SparseDecTask` per query block whose geometry mirrors
+//    `sparse_prefill_task_cpu` in `engine.rs`: a block below the context floor or within the budget selects every
+//    causal block (`anchor_blks = total_blks`), any other pins `anchors` + the 16 recent blocks (its own block
+//    last) and scores the far blocks between them.
+// 2. `k_score_full_sketch_dec{,_1k,_wide}` over those tasks (`A` = this scratch, `half_io = 0`).
+// 3. `k_sparse_pf_mask` (grid `(NKV, n_qb)`, 256 threads): the sorted selected-block lists as bitmasks,
+//    `sel_words` u32 words per (query block, KV head), the layout `k_attn_tc_fixed_blk` reads.
+
+struct SparsePfPrepArgs {
+    uint q_pos0, q_rows, qp_off, sink_off;
+    uint half_io, n_qb, qb0, anchors;
+    uint recent, top_k, min_ctx, qm_off;
+    uint sm_off, sel_stride, pad0, pad1;
+};
+
+kernel void k_sparse_pf_prep(
+    device const float * A [[buffer(2)]],
+    constant SparsePfPrepArgs & a [[buffer(5)]],
+    device uint * SCR [[buffer(14)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]]
+) {
+    #pragma clang fp contract(off) reassociate(off)
+    const uint q = tgp.x, H = tgp.y;
+    if (q >= a.n_qb || H >= NH) return;
+    const uint qb = a.qb0 + q;
+    const uint q_end = a.q_pos0 + a.q_rows;
+    const uint r_lo = max(a.q_pos0, qb * 64u) - a.q_pos0;
+    const uint r_hi = min(q_end, qb * 64u + 64u) - a.q_pos0;
+    device float * qm = (device float *) SCR;
+    if (tid < HD) {
+        float s = 0.0f;
+        for (uint r = r_lo; r < r_hi; ++r) {
+            const ulong at = ulong(r) * (NH * HD) + H * HD + tid;
+            s += a.half_io ? float(((device const half *) (A + a.qp_off))[at]) : A[a.qp_off + at];
+        }
+        qm[a.qm_off + (q * NH + H) * HD + tid] = s / float(max(r_hi - r_lo, 1u));
+    }
+    if (tid == 0u) {
+        float s = 0.0f;
+        for (uint r = r_lo; r < r_hi; ++r) s += A[a.sink_off + r * NH + H];
+        qm[a.sm_off + q * NH + H] = s / float(max(r_hi - r_lo, 1u));
+    }
+    if (tid == 0u && H == 0u) {
+        const uint total = qb + 1u, pos = qb * 64u + 63u;
+        const uint budget = a.anchors + a.recent + a.top_k;
+        const bool pass = (a.top_k == 0u) || (pos < a.min_ctx) || (pos < budget * 64u) || (total <= budget);
+        uint anchor_blks, far_start, n_far, recent_start, top_k, total_sel;
+        if (pass) {
+            anchor_blks = total; far_start = total; n_far = 0u; recent_start = total; top_k = 0u; total_sel = total;
+        } else {
+            recent_start = total - a.recent;
+            anchor_blks = min(a.anchors, recent_start);
+            far_start = anchor_blks;
+            n_far = recent_start - far_start;
+            top_k = min(a.top_k, n_far);
+            total_sel = anchor_blks + top_k + a.recent;
+        }
+        device SparseDecTask & t = ((device SparseDecTask *) SCR)[q];
+        t.span_idx = 0u; t.pos = pos; t.bt_full_base = 0u;
+        t.anchor_blks = anchor_blks; t.far_start_blk = far_start; t.n_far_blks = n_far;
+        t.recent_start_blk = recent_start; t.total_blks = total; t.top_k = top_k; t.total_sel_blks = total_sel;
+        t.blks_per_split = 0u; t.nsplit = 0u; t.sel_out_base = q * NKV * a.sel_stride;
+        t.qp_off = a.qm_off + q * NH * HD; t.rp_off = 0u; t.sink_off = a.sm_off + q * NH;
+        t.kv_cur_off = 0u; t.part_off = 0u; t.kv_cap = 0u; t.flags = 0u;
+    }
+}
+
+struct SparsePfMaskArgs {
+    uint n_qb, sel_u32_base, mask_off, sel_words;
+};
+
+#define SPARSE_PF_MAX_WORDS (SPARSE_MAX_BLKS / 32u)
+
+kernel void k_sparse_pf_mask(
+    constant SparsePfMaskArgs & a [[buffer(5)]],
+    device uint * SCR [[buffer(14)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup atomic_uint m[SPARSE_PF_MAX_WORDS];
+    const uint g = tgp.x, q = tgp.y;
+    if (q >= a.n_qb) return;
+    const uint words = min(a.sel_words, SPARSE_PF_MAX_WORDS);
+    for (uint w = tid; w < words; w += 256u) atomic_store_explicit(&m[w], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const SparseDecTask & t = ((device const SparseDecTask *) SCR)[q];
+    device const uint * list = SCR + a.sel_u32_base + t.sel_out_base + g * t.total_sel_blks;
+    for (uint i = tid; i < t.total_sel_blks; i += 256u) {
+        const uint b = list[i];
+        if ((b >> 5) < words) atomic_fetch_or_explicit(&m[b >> 5], 1u << (b & 31u), memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device uint * out = SCR + a.mask_off + (q * NKV + g) * a.sel_words;
+    for (uint w = tid; w < words; w += 256u) out[w] = atomic_load_explicit(&m[w], memory_order_relaxed);
 }
 
 struct AttnSparseDecArgs {
