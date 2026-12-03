@@ -168,6 +168,18 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "engine::kv8_tc_tests::kv8_writer_parity_catches_a_planted_decode_slip",
         ),
         (
+            "src/engine/lora_tests.rs",
+            "lora_kernels_match_the_cpu_reference_on_long_batches",
+            ".github/workflows/nightly.yml",
+            "engine::lora_tests::lora_kernels_match_the_cpu_reference_on_long_batches",
+        ),
+        (
+            "src/engine/lora_tests.rs",
+            "lora_off_is_bit_identical_and_on_moves_prefill_and_decode_alike",
+            "tests/ci.sh",
+            "engine::lora_tests::lora_off_is_bit_identical_and_on_moves_prefill_and_decode_alike",
+        ),
+        (
             "src/engine/tests.rs",
             "debug_single_token_decode_native_checkpoint",
             "tests/nightly.sh",

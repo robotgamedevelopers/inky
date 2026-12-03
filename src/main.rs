@@ -15,6 +15,7 @@ mod fairness;
 mod gguf;
 mod ikv;
 mod json_grammar;
+mod lora;
 mod memd;
 mod metal;
 mod poolgate;
