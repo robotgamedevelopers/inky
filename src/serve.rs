@@ -11698,11 +11698,11 @@ mod tests {
                         let room = answer_room.min(max_gen / 2);
                         let start = ThinkBudget::with_policy(budget, max_gen, answer_room, close.clone());
                         let total = start.budget;
-                        // (budget state, thinking tokens in the open thinking message)
-                        let mut frontier = vec![(start, 0usize)];
+                        // (budget state, thinking tokens in the open thinking message, total emitted thinking tokens)
+                        let mut frontier = vec![(start, 0usize, 0usize)];
                         let mut visited = std::collections::HashSet::new();
-                        while let Some((tb, in_msg)) = frontier.pop() {
-                            let key = (tb.seen, tb.in_think, tb.used, tb.banned, tb.forcing.len(), in_msg.min(1));
+                        while let Some((tb, in_msg, emitted_think)) = frontier.pop() {
+                            let key = (tb.seen, tb.in_think, tb.used, tb.banned, tb.forcing.len(), in_msg.min(1), emitted_think);
                             if !visited.insert(key) {
                                 continue;
                             }
@@ -11719,6 +11719,41 @@ mod tests {
                             let fits = at.max(1) + 2 + close_len + room <= max_gen;
                             let allowed = !tb.banned && tb.used < total && fits;
                             assert_eq!(tb.ban_token(&sp).is_none(), allowed, "{what}: ban on <|content_thinking|>");
+                            for draft_k in 1..=3usize {
+                                if max_gen <= 10 && tb.draft_ok(draft_k) && at + 1 + draft_k <= max_gen {
+                                    let step_ban = tb.ban_token(&sp);
+                                    let choices = [sp.msg_model, sp.c_think, sp.c_text, sp.end, a];
+                                    let n_seq = choices.len().pow((1 + draft_k) as u32);
+                                    for mut mask in 0..n_seq {
+                                        let mut cur = tb.clone();
+                                        let mut valid_draw = true;
+                                        let mut seq_checks = Vec::with_capacity(1 + draft_k);
+                                        for _ in 0..=draft_k {
+                                            let r = choices[mask % choices.len()];
+                                            mask /= choices.len();
+                                            if step_ban == Some(r) {
+                                                valid_draw = false;
+                                                break;
+                                            }
+                                            let cur_ban = cur.ban_token(&sp);
+                                            let out_tok = cur.observe(r, &sp);
+                                            seq_checks.push((cur_ban, r, out_tok));
+                                        }
+                                        if valid_draw {
+                                            for (step_idx, (cur_ban, r, out_tok)) in seq_checks.into_iter().enumerate() {
+                                                assert_eq!(
+                                                    cur_ban, step_ban,
+                                                    "{what}: draft_ok({draft_k}) crossed a ban change at +{step_idx}"
+                                                );
+                                                assert_eq!(
+                                                    out_tok, r,
+                                                    "{what}: draft_ok({draft_k}) crossed a forced close at +{step_idx}"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             for raw in [sp.msg_model, sp.c_think, sp.c_text, sp.end, a] {
                                 if raw == sp.c_think && !allowed {
                                     continue;
@@ -11726,8 +11761,8 @@ mod tests {
                                 let mut next = tb.clone();
                                 let was_forcing = next.is_forcing();
                                 let tok = next.observe(raw, &sp);
-                                assert!(next.used <= total, "{what}: thinking past the budget");
                                 let mut next_in_msg = in_msg;
+                                let mut next_emitted_think = emitted_think;
                                 if !was_forcing && tb.in_think && !next.in_think && tok != raw {
                                     // A forced close started on this token.
                                     assert!(at + close_len + room <= max_gen, "{what}: the close leaves less than the room");
@@ -11737,9 +11772,16 @@ mod tests {
                                     }
                                 }
                                 if next.in_think {
-                                    next_in_msg = if tb.in_think { in_msg + usize::from(next.used > tb.used) } else { 0 };
+                                    if tb.in_think {
+                                        next_in_msg = in_msg + 1;
+                                        next_emitted_think = emitted_think + 1;
+                                    } else {
+                                        next_in_msg = 0;
+                                    }
                                 }
-                                frontier.push((next, next_in_msg));
+                                assert_eq!(next.used, next_emitted_think, "{what}: uncounted thinking token {raw}");
+                                assert!(next_emitted_think <= total, "{what}: thinking past the budget");
+                                frontier.push((next, next_in_msg, next_emitted_think));
                             }
                         }
                     }
@@ -11782,6 +11824,47 @@ mod tests {
         assert!(tb.is_forcing() && !tb.draft_ok(1));
         assert_eq!(tb.observe(a, &sp), sp.msg_model);
         assert!(tb.draft_ok(8), "after the close thinking is banned for good");
+
+        // `<|content_thinking|>` sampled inside an already-open thinking message counts against `used`.
+        let mut tb = ThinkBudget::with_policy(3, 1 << 20, 1024, Arc::from([]));
+        for raw in [sp.msg_model, sp.c_think, sp.c_think, sp.c_think, a] {
+            assert_eq!(tb.observe(raw, &sp), raw);
+        }
+        assert_eq!(tb.used, 3);
+        assert!(tb.ban_token(&sp).is_some());
+        assert_eq!(tb.observe(a, &sp), sp.end);
+        assert_eq!(tb.hit_at, Some(3));
+
+        // Outside thinking with 1 budget token left (`used == 4` of `5`), `draft_ok(1)` fits `[c_think, a]`,
+        // whereas `draft_ok(2..=4)` would reach a forced close or mid-step ban on `<|content_thinking|>`.
+        let mut tb = ThinkBudget::with_policy(5, 1 << 20, 1024, Arc::from([]));
+        for raw in [sp.msg_model, sp.c_think, a, a, a, a, sp.end, sp.msg_model] {
+            tb.observe(raw, &sp);
+        }
+        assert_eq!((tb.in_think, tb.used, tb.ban_token(&sp)), (false, 4, None));
+        assert!(tb.draft_ok(1));
+        assert!(!tb.draft_ok(2));
+        assert!(!tb.draft_ok(3));
+        assert!(!tb.draft_ok(4));
+
+        // Inside thinking opened after 20 text tokens (`max_tokens` 100, `close_from` 48), `draft_ok(4)`
+        // stays false all the way through token 47 (including at `close_from - 1` where `may_open` is false).
+        let b = tk.encode("b", false)[0];
+        let mut tb = ThinkBudget::with_policy(16_384, 100, 1024, Arc::from([]));
+        for i in 0..48usize {
+            if i >= 25 {
+                assert_eq!(tb.draft_ok(4), i <= 42, "in_think at token {i}");
+            }
+            let raw = match i {
+                0 | 23 => sp.msg_model,
+                1 => sp.c_text,
+                2..=21 => b,
+                22 => sp.end,
+                24 => sp.c_think,
+                _ => a,
+            };
+            tb.observe(raw, &sp);
+        }
     }
 
     #[test]
