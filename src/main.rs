@@ -1,3 +1,9 @@
+// Index loops over parallel per-slot and per-block arrays are the engine's house style (kernel-shaped code reads
+// best with the index explicit), and rewriting them as iterator chains on the GPU paths would need an M5
+// measurement for no gain. Clippy 0.1.100 widened needless_range_loop to loops that also index a second array,
+// which 1.98.1 did not flag, so the lint is allowed for the crate rather than per loop.
+#![allow(clippy::needless_range_loop)]
+
 #[allow(dead_code)]
 mod blockbook;
 mod blocks;

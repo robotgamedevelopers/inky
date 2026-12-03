@@ -5267,15 +5267,32 @@ fn respond_with_timing<W: Write + ?Sized>(
     s.flush()
 }
 
-fn models_body() -> String {
-    json!({
-        "object": "list",
-        "data": [
-            {"id": "inkling-2-mini", "object": "model", "owned_by": "inky"},
-            {"id": "inky/inkling-2-mini", "object": "model", "owned_by": "inky"}
-        ]
-    })
-    .to_string()
+/// The most a reply can be on this server: `-n`, or what a lane holds past one prompt token and the scheduler's
+/// two reserved tokens when pool sizing clamped the lane below it.
+fn served_output_limit(ctx: usize, max: usize) -> usize {
+    max.min(ctx.saturating_sub(3))
+}
+
+/// `/v1/models`: both aliases, each with the served lane context and reply limit under the names harnesses
+/// read them by (OpenRouter and LiteLLM `context_length`/`max_output_tokens`, vLLM `max_model_len`, Anthropic
+/// `max_input_tokens`, OpenCode `limit`), so a client compacts at inky's real limits, not a guessed default.
+fn models_body(ctx: usize, max: usize) -> String {
+    let output = served_output_limit(ctx, max);
+    let model = |id: &str| {
+        json!({
+            "id": id,
+            "object": "model",
+            "owned_by": "inky",
+            "context_length": ctx,
+            "max_model_len": ctx,
+            "max_input_tokens": ctx.saturating_sub(3),
+            "max_output_tokens": output,
+            "max_output_length": output,
+            "max_completion_tokens": output,
+            "limit": {"context": ctx, "output": output},
+        })
+    };
+    json!({"object": "list", "data": [model("inkling-2-mini"), model("inky/inkling-2-mini")]}).to_string()
 }
 
 /// A request's line and headers; the body is read only after the caller has checked the key.
@@ -6849,6 +6866,8 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         ("recommended_working_set_bytes".into(), json!(cx.budget.recommended_working_set_bytes)),
         ("model_bytes".into(), json!(cx.budget.model_bytes)),
         ("per_lane_worst_case_bytes".into(), json!(cx.budget.per_lane_worst_case_bytes)),
+        ("context_length".into(), json!(cx.ctx)),
+        ("max_output_tokens".into(), json!(served_output_limit(cx.ctx, cx.max_tokens))),
         ("max_admitted_lanes".into(), json!(cx.budget.max_admitted_lanes)),
         ("starts_spilled".into(), json!(starts_spilled)),
         ("queued_requests".into(), json!(cx.admission.queued())),
@@ -7071,6 +7090,7 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     put(&mut obj, "admit_deferrals_total", live.admit_pool_deferrals.load(Ordering::Relaxed));
     put(&mut obj, "step_deferrals_total", live.step_pool_deferrals.load(Ordering::Relaxed));
     put(&mut obj, "think_budget_hits_total", live.think_budget_hits.load(Ordering::Relaxed));
+    put(&mut obj, "tool_call_dropped_at_length_total", live.tool_call_dropped_at_length.load(Ordering::Relaxed));
     if let Some(ds) = &cx.dspark_telemetry {
         let proposed = ds.draft_tokens_proposed.load(Ordering::Relaxed);
         let accepted = ds.draft_tokens_accepted.load(Ordering::Relaxed);
@@ -7388,17 +7408,58 @@ fn context_full_message(prompt: usize, max: usize, ctx: usize) -> String {
 /// `/v1/messages` while still rejecting overflow sentinels such as `u64::MAX`.
 const MAX_CHAT_TOKEN_BUDGET: usize = 1 << 20;
 
-/// The reply budget of a `/v1/chat/completions` request, adjusted to the lane: when
-/// `prompt + max + 2` exceeds `ctx` but the prompt fits with at least one reply token
-/// and the scheduler's two reserved tokens, clamp `max` to what fits.
+/// The reply room `/v1/chat/completions` insists on before it clamps a budget that does not fit: the
+/// `/v1/messages` floor (`MESSAGES_MIN_REPLY_ROOM`) on a lane of twice the floor or more, so OpenCode's turn is
+/// refused as over-long (and compacts) instead of being clamped to a stub that ends `length` with no call. A lane
+/// under that (test and probe shapes only) keeps one reply token, or the floor would leave no prompt room.
+fn chat_reply_floor(max: usize, ctx: usize) -> usize {
+    if ctx >= 2 * MESSAGES_MIN_REPLY_ROOM {
+        messages_reply_floor(max)
+    } else {
+        1
+    }
+}
+
+/// The longest prompt `/v1/chat/completions` serves for a request asking `max` tokens.
+fn chat_prompt_limit(max: usize, ctx: usize) -> usize {
+    ctx.saturating_sub(chat_reply_floor(max, ctx).saturating_add(2))
+}
+
+/// The reply budget of a `/v1/chat/completions` request, adjusted to the lane: when `prompt + max + 2` exceeds
+/// `ctx` but the prompt fits with the reply floor (`chat_reply_floor`) and the scheduler's two reserved tokens,
+/// clamp `max` to what fits; past that, refuse with OpenAI's over-long wording (`openai_context_message`).
 fn clamped_chat_max(prompt: usize, max: usize, ctx: usize) -> Result<usize, String> {
     if !context_over(prompt, max, ctx) {
         return Ok(max);
     }
-    if prompt.saturating_add(3) <= ctx {
+    if prompt <= chat_prompt_limit(max, ctx) {
         return Ok(ctx - prompt - 2);
     }
-    Err(context_full_message(prompt, 1, ctx))
+    Err(openai_context_message(prompt.to_string(), context_full_message(prompt, chat_reply_floor(max, ctx), ctx), ctx))
+}
+
+/// OpenAI's over-long text around inky's own `context full` detail: OpenCode (1.18.20, `parseAPICallError`)
+/// matches `maximum context length is N tokens` and `reduce the length of the messages` to start compaction.
+fn openai_context_message(prompt: String, detail: String, ctx: usize) -> String {
+    format!(
+        "This model's maximum context length is {ctx} tokens. However, your messages resulted in {prompt} tokens \
+         ({detail}). Please reduce the length of the messages."
+    )
+}
+
+/// An over-long `/v1/chat/completions` refusal in OpenAI's shape: 400, `invalid_request_error` on `messages`,
+/// code `context_length_exceeded`, which is what OpenAI-wire harnesses key their compaction on.
+fn openai_context_length_exceeded<W: Write + ?Sized>(s: &mut W, seq: u64, message: &str) -> std::io::Result<()> {
+    let body = json!({
+        "inky_request_id": seq,
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "param": "messages",
+            "code": "context_length_exceeded",
+        },
+    });
+    respond(s, seq, 400, &body.to_string())
 }
 
 /// The least reply room a `/v1/messages` request is served with when its own `max_tokens` does not fit: below
@@ -7998,7 +8059,14 @@ fn finalize_turn_record(
             queue_ms,
             prefill_ms,
             decode_ms,
-            finish_reason: turn.finish_reason.into(),
+            // A length stop inside a tool body is recorded under its own name so a replay never reads it as a
+            // plain `length` (or `tool_calls`, when an earlier call completed); the wire reason stays in
+            // `generation_finish_reason` and on the wire, where clients expect the standard words.
+            finish_reason: if turn.status_code == 200 && tool_dropped > 0 {
+                "tool_call_dropped_at_length".into()
+            } else {
+                turn.finish_reason.into()
+            },
             status_code: turn.status_code,
             generation_finish_reason: turn.generation_finish_reason.map(str::to_owned),
             delivery_status: Some(delivery),
@@ -8342,7 +8410,9 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
             return Ok(());
         }
     };
-    let prompt_limit = cx.ctx.saturating_sub(3);
+    // Refuse below the reply floor, not below one token: see `chat_reply_floor`.
+    let floor = chat_reply_floor(requested_max, cx.ctx);
+    let prompt_limit = chat_prompt_limit(requested_max, cx.ctx);
     let overflow_cap = prompt_limit.saturating_add(OVERFLOW_PROMPT_MARGIN);
     let rendered = render_limited(&cx.tk, &cx.sp, req, &cx.effort, overflow_cap, &[]);
     let toks = match rendered {
@@ -8350,8 +8420,9 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
             drop(preprocess);
             drop(permit);
             let full_len = t.len();
-            let message = context_full_message(full_len, 1, cx.ctx);
-            let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &message}}).to_string());
+            let message =
+                openai_context_message(full_len.to_string(), context_full_message(full_len, floor, cx.ctx), cx.ctx);
+            let res = openai_context_length_exceeded(s, seq, &message);
             inflight.record_rejection(full_len, 400, "context_overflow", Some(message), None, res.is_ok());
             return res;
         }
@@ -8361,16 +8432,22 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         }
         Err(e) => {
             drop(preprocess);
-            let (prompt_tokens, finish_reason, message) = match e {
-                RenderError::Invalid(message) => (0, "invalid_request", message),
-                RenderError::TooLong => (
-                    overflow_cap.saturating_add(1),
-                    "context_overflow",
-                    context_full_overflow_message(overflow_cap, 1, cx.ctx),
-                ),
-            };
             drop(permit);
-            let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &message}}).to_string());
+            let (prompt_tokens, finish_reason, message, res) = match e {
+                RenderError::Invalid(message) => {
+                    let body = json!({"inky_request_id": seq, "error": {"message": &message}});
+                    (0, "invalid_request", message, respond(s, seq, 400, &body.to_string()))
+                }
+                RenderError::TooLong => {
+                    let message = openai_context_message(
+                        format!("over {overflow_cap}"),
+                        context_full_overflow_message(overflow_cap, floor, cx.ctx),
+                        cx.ctx,
+                    );
+                    let res = openai_context_length_exceeded(s, seq, &message);
+                    (overflow_cap.saturating_add(1), "context_overflow", message, res)
+                }
+            };
             inflight.record_rejection(prompt_tokens, 400, finish_reason, Some(message), None, res.is_ok());
             return res;
         }
@@ -8381,7 +8458,7 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         Ok(m) => m,
         Err(message) => {
             drop(permit);
-            let res = respond(s, seq, 400, &json!({"inky_request_id": seq, "error": {"message": &message}}).to_string());
+            let res = openai_context_length_exceeded(s, seq, &message);
             inflight.record_rejection(prompt_len, 400, "context_overflow", Some(message), None, res.is_ok());
             return res;
         }
@@ -9410,7 +9487,7 @@ fn handle_connection_with_guard<S: ConnIo>(
     if matches!(route, Route::Models | Route::Health | Route::Metrics | Route::NotFound) {
         drop(r);
         let result = match route {
-            Route::Models => respond(&mut s, seq, 200, &models_body()),
+            Route::Models => respond(&mut s, seq, 200, &models_body(cx.ctx, cx.max_tokens)),
             Route::Health if cx.admission.faults.health_status => respond(
                 &mut s,
                 seq,
@@ -14216,6 +14293,8 @@ mod tests {
                 },
                 "starts_spilled": 0,
                 "per_lane_worst_case_bytes": b.per_lane_worst_case_bytes,
+                "context_length": cx.ctx,
+                "max_output_tokens": served_output_limit(cx.ctx, cx.max_tokens),
                 "max_admitted_lanes": b.max_admitted_lanes,
                 "queued_requests": 0,
                 "pool_preemptions": 0,
@@ -14931,14 +15010,19 @@ mod tests {
 
     #[test]
     fn models_endpoint_lists_both_aliases_and_routes_echo_model_aliases() {
-        let parsed: Value = serde_json::from_str(&models_body()).unwrap();
+        let parsed: Value = serde_json::from_str(&models_body(131_072, 20_480)).unwrap();
         assert_eq!(parsed["object"], "list");
         let ids: Vec<&str> = parsed["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
         assert_eq!(ids, vec!["inkling-2-mini", "inky/inkling-2-mini"]);
         for m in parsed["data"].as_array().unwrap() {
             assert_eq!(m["object"], "model");
             assert_eq!(m["owned_by"], "inky");
+            assert_eq!(m["context_length"], 131_072);
+            assert_eq!(m["max_output_tokens"], 20_480);
         }
+        assert_eq!(served_output_limit(131_072, 20_480), 20_480);
+        assert_eq!(served_output_limit(4_096, 20_480), 4_093);
+        assert_eq!(served_output_limit(2, 20_480), 0);
 
         let (cx, mut jrx) = admission_test_ctx_with(4, 0, Duration::from_millis(20), 4);
         let cx = Arc::new(cx);
@@ -27740,5 +27824,251 @@ mod tests {
             Value::Null,
             "orphaned active wait must close in dispatch_trace"
         );
+    }
+
+    #[test]
+    fn compaction_limits_overflow_shapes_and_dropped_tool_calls_are_locked_in() {
+        let dir = std::env::temp_dir().join(format!(
+            "inky-compaction-lockin-{}-{}",
+            std::process::id(),
+            startup_nonce()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+
+        let clock = FakeServeClock::auto_advancing();
+        let (mut cx, jobs) = admission_test_ctx_with_clock(4, 2, QUEUE_WAIT_TIMEOUT, 4, clock.clone());
+        cx.key = Some("k".into());
+        cx.operator_key = Some("op-k".into());
+        cx.live.enable();
+        cx.recorder = Some(Arc::clone(&rec));
+        let cfg = test_conn_config(clock.clone());
+
+        let get_json = |cx: &Ctx, path: &str, auth: &str| -> (String, Value) {
+            let head = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8090\r\n{auth}\r\n");
+            let (io, st) = ScriptedConnIo::new(head, Vec::new(), clock.clone());
+            serve_one_connection(cx, io, &cfg);
+            let raw = String::from_utf8(st.lock().unwrap().written.clone()).unwrap();
+            let code = raw.get(9..12).unwrap_or_default().to_string();
+            let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or_default();
+            (code, serde_json::from_str(body).unwrap())
+        };
+
+        // 1. /v1/models and /health advertise the served context length and max output tokens,
+        //    and clamp advertised max output when pool sizing clamps ctx below -n.
+        cx.ctx = 131_072;
+        cx.max_tokens = 20_480;
+        let (m_code, models) = get_json(&cx, "/v1/models", "Authorization: Bearer k\r\n");
+        assert_eq!(m_code, "200");
+        assert_eq!(models["object"], "list");
+        let items = models["data"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for (item, want_id) in items.iter().zip(["inkling-2-mini", "inky/inkling-2-mini"]) {
+            assert_eq!(item["id"], want_id);
+            assert_eq!(item["object"], "model");
+            assert_eq!(item["owned_by"], "inky");
+            assert_eq!(item["context_length"], 131_072);
+            assert_eq!(item["max_model_len"], 131_072);
+            assert_eq!(item["max_input_tokens"], 131_069);
+            assert_eq!(item["max_output_tokens"], 20_480);
+            assert_eq!(item["max_output_length"], 20_480);
+            assert_eq!(item["max_completion_tokens"], 20_480);
+            assert_eq!(item["limit"], json!({"context": 131_072, "output": 20_480}));
+        }
+        let (h_code, health) = get_json(&cx, "/health", "");
+        assert_eq!(h_code, "200");
+        assert_eq!(health["context_length"], 131_072);
+        assert_eq!(health["max_output_tokens"], 20_480);
+        assert_eq!(health["tool_call_dropped_at_length"], 0);
+
+        cx.ctx = 4_096;
+        cx.max_tokens = 20_480;
+        let (_, clamped_models) = get_json(&cx, "/v1/models", "Authorization: Bearer k\r\n");
+        assert_eq!(clamped_models["data"][0]["context_length"], 4_096);
+        assert_eq!(clamped_models["data"][0]["max_output_tokens"], 4_093);
+        assert_eq!(clamped_models["data"][0]["limit"], json!({"context": 4_096, "output": 4_093}));
+        let (_, clamped_health) = get_json(&cx, "/health", "");
+        assert_eq!(clamped_health["context_length"], 4_096);
+        assert_eq!(clamped_health["max_output_tokens"], 4_093);
+
+        // 2. Context-overflow error shapes & 4,096-token reply floor on /v1/chat/completions
+        //    (OpenCode 1.18.20 `context_length_exceeded` + message regexes) and /v1/messages
+        //    (Claude Code & OpenCode Anthropic `invalid_request_error` + `prompt is too long:`).
+        cx.ctx = 8_192;
+        cx.max_tokens = 20_480;
+        let floor_limit = 8_192 - 4_096 - 2; // 4,094
+
+        let chat_probe = json!({
+            "model": "inkling-2-mini",
+            "max_tokens": 20_480,
+            "stream": true,
+            "messages": [{"role": "user", "content": "x"}]
+        });
+        let chat_base = render(&cx.tk, &cx.sp, &chat_probe, &cx.effort).unwrap().len();
+        let make_chat_len = |target: usize, stream: bool| {
+            let mut r = chat_probe.clone();
+            r["stream"] = json!(stream);
+            r["messages"][0]["content"] = json!("x".repeat(1 + target - chat_base));
+            assert_eq!(render(&cx.tk, &cx.sp, &r, &cx.effort).unwrap().len(), target);
+            r
+        };
+
+        // (2a) /v1/chat/completions under 4,096 reply floor (leaves 100 tokens < 4,096) & over ctx:
+        for (prompt_n, stream) in [(8_090usize, true), (8_090, false), (9_500, true)] {
+            let req = if prompt_n <= 8_192 {
+                make_chat_len(prompt_n, stream)
+            } else {
+                json!({
+                    "model": "inkling-2-mini",
+                    "max_tokens": 20_480,
+                    "stream": stream,
+                    "messages": [{"role": "user", "content": "x".repeat(9_500)}]
+                })
+            };
+            let mut out = Vec::new();
+            chat_with_card(&cx, &req, Some("card-ovf"), &mut out).unwrap();
+            let raw = String::from_utf8(out).unwrap();
+            assert!(raw.starts_with("HTTP/1.1 400 "), "{raw}");
+            assert!(!raw.contains("text/event-stream"), "must refuse before SSE headers: {raw}");
+            let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+            assert_eq!(body["error"]["param"], "messages", "{body}");
+            assert_eq!(body["error"]["code"], "context_length_exceeded", "{body}");
+            let msg = body["error"]["message"].as_str().unwrap();
+            assert!(
+                msg.contains("maximum context length is 8192 tokens")
+                    && msg.contains("reduce the length of the messages")
+                    && msg.contains(&format!("{floor_limit} maximum")),
+                "must match OpenCode 1.18.20 overflow patterns: {msg}"
+            );
+            assert!(jobs.try_recv().is_err(), "refused chat turn must never reach scheduler");
+        }
+
+        // (2b) /v1/chat/completions right at the 4,094 prompt limit clamps cleanly to 4,096 reply room:
+        let chat_at_floor = make_chat_len(floor_limit, false);
+        let mut ok_out = Vec::new();
+        std::thread::scope(|scope| {
+            let h = scope.spawn(|| {
+                chat_with_card(&cx, &chat_at_floor, Some("card-floor-ok"), &mut ok_out).unwrap();
+            });
+            let job = jobs.recv().unwrap();
+            assert_eq!(job.max, 4_096, "chat turn at floor must clamp max_tokens to 4,096");
+            job.out
+                .send(Ev::Done { prompt: job.toks.len(), cached: 0, gen: 0, reason: "stop", timing: Default::default() })
+                .unwrap();
+            h.join().unwrap();
+        });
+        assert!(String::from_utf8(ok_out).unwrap().starts_with("HTTP/1.1 200 OK"));
+
+        // (2c) /v1/messages under 4,096 reply floor & over ctx returns Anthropic invalid_request_error:
+        let msg_probe = json!({
+            "model": "inkling-2-mini",
+            "max_tokens": 20_480,
+            "stream": true,
+            "messages": [{"role": "user", "content": "y"}]
+        });
+        let msg_base = render_messages(&cx, &msg_probe, usize::MAX).unwrap().len();
+        for (target, stream) in [(8_090usize, true), (8_250, false)] {
+            let mut req = msg_probe.clone();
+            req["stream"] = json!(stream);
+            req["messages"][0]["content"] = json!("y".repeat(1 + target - msg_base));
+            let mut out = Vec::new();
+            messages_with_card(&cx, &req, Some("card-ovf"), &mut out).unwrap();
+            let raw = String::from_utf8(out).unwrap();
+            assert!(raw.starts_with("HTTP/1.1 400 "), "{raw}");
+            assert!(!raw.contains("text/event-stream"), "{raw}");
+            let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["type"], "error");
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+            let msg = body["error"]["message"].as_str().unwrap();
+            assert!(msg.starts_with("prompt is too long:"), "{msg}");
+            assert!(msg.contains(&format!("> {floor_limit} maximum")), "{msg}");
+        }
+
+        // 3. Mid-tool-call truncation at length ceiling is never silent:
+        //    records finish_reason = "tool_call_dropped_at_length" + tool_call_dropped_at_length = 1
+        //    while keeping standard wire finish/stop reasons, and increments /health + /metrics counters.
+        let enc = |s: &str| cx.tk.encode(s, false);
+        let mut completed_call = vec![cx.sp.msg_model];
+        completed_call.extend(enc("read"));
+        completed_call.push(cx.sp.c_tool);
+        completed_call.extend(enc(r#"{"name":"read","args":{"path":"a.rs"}}"#));
+        completed_call.push(cx.sp.end);
+
+        let mut truncated_call = vec![cx.sp.msg_model];
+        truncated_call.extend(enc("bash"));
+        truncated_call.push(cx.sp.c_tool);
+        truncated_call.extend(enc(r#"{"name":"bash","args":{"command":"cargo"#));
+
+        let mut both_calls = completed_call.clone();
+        both_calls.extend(&truncated_call);
+
+        let drop_cases: [(bool, bool, &[u32], &str); 4] = [
+            (false, false, &truncated_call, "length"),
+            (false, true, &both_calls, "tool_calls"),
+            (true, false, &truncated_call, "max_tokens"),
+            (true, true, &both_calls, "tool_use"),
+        ];
+        for (is_messages, stream, gen_toks, want_wire_reason) in drop_cases {
+            let req = json!({
+                "model": "inkling-2-mini",
+                "max_tokens": 64,
+                "stream": stream,
+                "messages": [{"role": "user", "content": "run tool"}]
+            });
+            let mut out = Vec::new();
+            std::thread::scope(|scope| {
+                let h = scope.spawn(|| {
+                    if is_messages {
+                        messages_with_card(&cx, &req, Some("card-drop"), &mut out).unwrap();
+                    } else {
+                        chat_with_card(&cx, &req, Some("card-drop"), &mut out).unwrap();
+                    }
+                });
+                let job = jobs.recv().unwrap();
+                let prompt = job.toks.len();
+                for &t in gen_toks {
+                    job.out.send(Ev::Tok(t)).unwrap();
+                }
+                job.out
+                    .send(Ev::Done {
+                        prompt,
+                        cached: 0,
+                        gen: gen_toks.len(),
+                        reason: "length",
+                        timing: Default::default(),
+                    })
+                    .unwrap();
+                h.join().unwrap();
+            });
+            let raw = String::from_utf8(out).unwrap();
+            assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw}");
+            assert!(raw.contains(want_wire_reason), "wire must carry {want_wire_reason}: {raw}");
+        }
+
+        let (_, h_after) = get_json(&cx, "/health", "");
+        assert_eq!(h_after["tool_call_dropped_at_length"], 4);
+        let (m_after_code, m_after) = get_json(&cx, "/metrics", "Authorization: Bearer op-k\r\n");
+        assert_eq!(m_after_code, "200");
+        assert_eq!(m_after["tool_call_dropped_at_length_total"], 4);
+
+        drop(cx);
+        drop(rec);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        assert_eq!(files.len(), 1);
+        let entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let drop_entries: Vec<_> = entries.iter().filter(|e| e.card_id == "card-drop").collect();
+        assert_eq!(drop_entries.len(), 4);
+        for (entry, want_gen_reason) in drop_entries.iter().zip(["length", "tool_calls", "max_tokens", "tool_use"]) {
+            assert_eq!(entry.response.status_code, 200);
+            assert_eq!(
+                entry.response.finish_reason, "tool_call_dropped_at_length",
+                "mid-tool-call length stop must record distinct finish_reason"
+            );
+            assert_eq!(entry.response.generation_finish_reason.as_deref(), Some(want_gen_reason));
+            assert_eq!(entry.response.tool_call_dropped_at_length, Some(1));
+        }
     }
 }
