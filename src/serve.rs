@@ -19582,6 +19582,35 @@ mod tests {
         assert!(lane.tool_grammar.as_ref().unwrap().is_in_json());
     }
 
+    /// A draft run that closes the tool call and goes on into a stop token ends the grammar-verified round at
+    /// the stop, as the commit loop would: nothing after the stop is accepted or sampled. Every token of
+    /// [`stop_tokens`] in turn, so a round that skips the check is caught.
+    #[test]
+    fn json_draft_round_ends_at_every_stop_token() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
+        let payload: Vec<u32> = tk.encode(r#"{"args":{"host":"a"}}"#, false);
+        let after = tk.encode("x", false)[0];
+        for stop in stop_tokens(&sp, tk.eos) {
+            // Drafts: the payload, `<|end_message|>`, the stop, then one more token; every row's argmax is
+            // its draft, so all of them would be accepted if the round did not stop.
+            let mut drafts = payload.clone();
+            drafts.extend([sp.end, stop, after]);
+            let rows: Vec<Vec<f32>> = (0..=drafts.len())
+                .map(|i| {
+                    let mut r = vec![-5.0f32; tk.vocab_len()];
+                    r[drafts.get(i).copied().unwrap_or(after) as usize] = 30.0;
+                    r
+                })
+                .collect();
+            let refs: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
+            let mut lane = json_lane(&tk, &sp, 0.0, 7);
+            let got = lane.verify_json_drafts(&drafts, &refs, &sp, &vocab, tk.eos).unwrap();
+            assert_eq!(got, drafts[..payload.len() + 2].to_vec(), "stop {stop}");
+        }
+    }
+
     /// At temperature 1 inside a JSON string the first emitted token is distributed as masked decode's draw,
     /// whether the draft is likely, unlikely or forbidden; skipping the mask emits the forbidden token.
     #[test]
@@ -24015,7 +24044,7 @@ mod tests {
         let (dear, verify, decode) = run_lanes(&prompts, 3, 30, 1e-3, 65, pl_target, Some(&rt));
         assert_eq!(dear, plain, "gate closed: output");
         let h = prompt_lookup_health(&pl);
-        assert!(h["cost_gate_fallbacks"].as_u64().unwrap() >= crate::prompt_lookup::PROBE_EVERY as u64 - 1, "{h}");
+        assert!(h["cost_gate_fallbacks"].as_u64().unwrap() >= u64::from(crate::prompt_lookup::PROBE_EVERY), "{h}");
         assert!(verify >= 1, "the probe verifies after PROBE_EVERY declines: {h}");
         assert!(verify + decode > 9 + 5, "a closed gate decodes more steps: {verify} + {decode}");
 
@@ -24130,6 +24159,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `gate_prompt_lookup_step` applies the gate's decision to the planned step: the verify runs at the gate's
+    /// `k` (counted as shortened when below the planner's), a decline decodes every planned lane, and a planned
+    /// fallback passes through untouched.
+    #[test]
+    fn gate_prompt_lookup_step_applies_the_gates_k() {
+        use crate::scheduler::{DecodeStepDispatch, VerifyFallbackReason};
+        let tel = PromptLookupTelemetry::new();
+        let verify = |k| DecodeStepDispatch::Verify { lanes: vec![0, 1], k, decode_lanes: Vec::new() };
+        let mut g = crate::prompt_lookup::CostGate::new(crate::prompt_lookup::DEFAULT_ROW_COST);
+        // Two lanes at 0.3: k = 1 pays (0.6 > 0.25), each further row costs more than it returns.
+        let d = gate_prompt_lookup_step(verify(4), &[Some(0.3), Some(0.3)], &mut g, &tel);
+        assert_eq!(d, verify(1));
+        assert_eq!(tel.cost_gate_shortened.load(Ordering::Relaxed), 1);
+        // Strong lanes keep the planner's k (never above it), and that is not counted as shortened.
+        let d = gate_prompt_lookup_step(verify(2), &[Some(0.95), Some(0.95)], &mut g, &tel);
+        assert_eq!(d, verify(2));
+        assert_eq!(tel.cost_gate_shortened.load(Ordering::Relaxed), 1);
+        // Weak lanes decode, every planned lane.
+        let d = gate_prompt_lookup_step(verify(4), &[Some(0.05), None], &mut g, &tel);
+        assert_eq!(d, DecodeStepDispatch::FallbackDecode { lanes: vec![0, 1], reason: VerifyFallbackReason::CostGate });
+        let fb = DecodeStepDispatch::FallbackDecode { lanes: vec![0, 1], reason: VerifyFallbackReason::ZeroDraftBudget };
+        assert_eq!(gate_prompt_lookup_step(fb.clone(), &[None, None], &mut g, &tel), fb);
     }
 
     /// The stop list is one definition: decode, verify and the grammar-verified round all end on exactly these.

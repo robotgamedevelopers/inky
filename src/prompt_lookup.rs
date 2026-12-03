@@ -380,7 +380,7 @@ impl CostGate {
                 best = (k, y);
             }
         }
-        if best.1 > rates.len() as f64 || self.declined + 1 >= PROBE_EVERY {
+        if best.1 > rates.len() as f64 || self.declined >= PROBE_EVERY {
             self.declined = 0;
             Some(best.0)
         } else {
@@ -802,15 +802,16 @@ mod tests {
     fn cost_gate_probes_after_a_run_of_declines() {
         let mut g = CostGate::new(0.5);
         let weak = [Some(0.2)];
-        for step in 1..PROBE_EVERY {
+        for step in 1..=PROBE_EVERY {
             assert_eq!(g.decide(&weak, 4), None, "step {step}");
         }
-        // The 16th decline in a row runs as a probe at the best (cheapest) k, and the count starts again.
+        // After PROBE_EVERY declines in a row the next step runs as a probe at the best (cheapest) k, and the
+        // count starts again.
         assert_eq!(g.decide(&weak, 4), Some(1));
         assert_eq!(g.decide(&weak, 4), None);
         // A step that pays resets the run too.
         assert_eq!(g.decide(&[Some(0.99)], 4).map(|k| k >= 1), Some(true));
-        for _ in 1..PROBE_EVERY {
+        for _ in 1..=PROBE_EVERY {
             assert_eq!(g.decide(&weak, 4), None);
         }
         assert_eq!(g.decide(&weak, 4), Some(1));
