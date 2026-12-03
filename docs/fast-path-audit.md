@@ -13,9 +13,23 @@ promises, or cannot exist); **missing** = nobody wrote the kernel or the wiring 
 exists and was measured slower, so off is the right default; **dev** = a developer A/B switch that should never be
 set in a scored run.
 
-The runtime report (`fast_paths` on `/health`, startup block in `inky serve`) is computed by
-`engine::fast_paths::report` from the same predicates the engine calls; the ids in the first column are the ids in
-that report.
+The runtime report (`fast_paths` on `/health`, `[fast-paths]` block at `inky serve` startup) is computed by
+`engine::fast_paths::report` (`src/engine/fast_paths.rs`) from the same gate functions the engine calls when it picks
+kernels; the ids in the first column are the ids in that report. Rows without a runtime id (`gemm_decode_specialised`,
+`small_t_gemm`, `kv4_dc`, `decode_splits`, `prefill_chunk`) are per-step, off-M5, or quality/dev knobs and are not
+reported.
+
+### Using the report in a run gate
+
+- `/health` -> `fast_paths`: `{"paths": {id: {"on", "kind", "reason"}}, "off": N, "unaccepted": [ids], "require",
+  "opt_out"}`. `kind` is `opt_out` (a switch naming the path), `default_off` (measured default, turning it on is an
+  arm), `mode` (another setting, mode or the hardware rules it out) or `missing` (not implemented for this
+  combination or weight format). A gate checks `unaccepted == []`.
+- `INK_REQUIRE_FAST_PATHS=1`: refuse to start (exit 2) while `unaccepted` is non-empty. Default: a `WARNING` line in
+  the startup block and the server starts (existing tests unchanged).
+- `INK_FAST_PATH_OPT_OUT=id,id`: accept these ids as deliberate (e.g. `--exact` runs:
+  `tc_prefill_attn,sparse_topk,kv_stitch`). Unknown ids exit 2.
+- Environment variables, not flags: AGENTS.md rule 2 forbids new user-facing flags; `INK_*` is the house form.
 
 ## 1. Gates that switch a speed path off
 
@@ -33,8 +47,8 @@ that report.
 | `decode_gemm` | `src/engine.rs:6179` `gemm_h_dec` | Decode-sized dense fp16 GEMMs (`k_gemm_dec_sg4*`) | `INK_OLD_MOE_DEC`; rows > 128; **controller-down GEMM on a verify step** (`:6044` passes `dec`, not `want_decode_sized`, so DSpark / prompt-lookup verify rows take the padded prefill GEMM there) | dev / **missing** (verify) | small (one GEMM per loop) | pass `want_decode_sized(dec, verify_record, t)` at `:6044`, after a bit-identity check |
 | `small_t_gemm` | `src/engine.rs:4851` | Metal 3 small-batch GEMMs (`k_gemm_dec`, `k_moe_gemm_dec`) | Only on the non-tensor path; `INK_NO_GEMM_DEC` | n/a on M5 (tensor path has its own kernels) | none on M5 | none |
 | `batched_mix` | `src/engine.rs:5924` | Concurrent batched mixer jobs (`k_mix_b_*`) | `INK_OLD_MIXB` | dev | unknown | none |
-| `moe_prefill_specialised` | `src/engine.rs:293-317` `moe_sg_kernel_for` | Format-specialised prefill MoE (`k_moe_sg8_gu_q4k`, ...) | `INK_GENERIC_MOE=1`; an expert tensor type outside Q4_K / Q8_0 / Q5_0 / NV4 / MX8 (**Q6_K experts fall to the generic kernel**) | dev / **missing** (Q6_K) | per-token format branches in the hottest prefill kernel | add Q6_K instances if a served file has Q6_K experts |
-| `moe_decode_specialised` | `src/engine.rs:339` `moe_dec_sg4_kernel` | Format-specialised sg4 decode MoE | expert type outside Q4_K / Q5_0 / Q8_0 / Q6_K: **NV4 and MX8 (the native formats) fall to the generic `k_moe_dec_sg4_4k`** | **missing** | unknown; decode MoE is the decode hot path | add NV4 / MX8 instances |
+| `moe_prefill_specialised` | `src/engine.rs:293-317` `moe_sg_kernel_for` | Format-specialised prefill MoE (`k_moe_sg8_gu_q4k`, ...) | `INK_GENERIC_MOE=1`; an expert type the loader accepts (`src/engine/model.rs:402-403`: gate/up Q4_K, Q8_0, NV4, MX8, Q3_K, Q2_K, Q3_0; down Q8_0, Q5_0, NV4, MX8, Q3_0) but with no instance: **Q3_K, Q2_K, Q3_0** | dev / **missing** (low-bit formats) | per-token format branches in the hottest prefill kernel | add instances if a served file uses those formats |
+| `moe_decode_specialised` | `src/engine.rs:339` `moe_dec_sg4_kernel` | Format-specialised sg4 decode MoE | expert type outside Q4_K / Q5_0 / Q8_0 / Q6_K: **NV4 and MX8 (the native formats), Q3_K, Q2_K, Q3_0 fall to the generic `k_moe_dec_sg4_4k`** | **missing** | unknown; decode MoE is the decode hot path | add NV4 / MX8 instances (the runtime report names the formats of the loaded file) |
 | `gemm_decode_specialised` | `src/engine.rs:325` `gemm_dec_sg4_kernel` | Format-specialised dense decode GEMM | more than one segment in the GEMM (fused QKV), or a type outside Q4_K / Q6_K / Q8_0 / BF16 | **missing** | unknown | multi-segment specialisation when all segments share a type |
 | `sparse_topk` | `src/main.rs:910-934`, `:944`; `src/serve.rs:9746-9749`; `src/engine.rs:8539` | Sparse top-k full attention above `--sparse-min-ctx` (65,536) | `--exact` (real); `--full-attn-budget`; **`--dspark` silently drops the default `--sparse-topk 128`** (only an explicit `--sparse-topk` with `--dspark` is refused); verify steps never update sketches | real for exact; **missing** for DSpark (`508efef` refused it rather than wiring sketches through verify) | long-context decode attention beyond 64K: O(ctx) instead of O(budget) | wire sketch maintenance through the verify path, then allow the pair |
 | `tc_attn_row_blocks` | `src/engine.rs:12155` `prefill_attn_grid` | 16 query rows per tensor-core attention threadgroup (shared K/V reads) | `--full-attn-budget` (any value) drops to 1 row per threadgroup | **missing** | 16x more K/V reads in TC prefill attention | budget-aware row blocks |
@@ -77,8 +91,8 @@ Diagnostics that are off by default and should stay off in scored runs: `INK_DIS
    TC-decode arm (being fixed on `rowan/fast-kv8-tc-decode`).
 2. `--dspark` silently switches off the default sparse top-k attention (`src/main.rs:926`). Any DSpark arm at
    > 64K context runs dense full attention. Missing implementation, not a constraint.
-3. Native NV4 / MX8 expert formats take the generic decode MoE kernel (`src/engine.rs:339`), and Q6_K experts take the
-   generic prefill MoE kernel (`:310`). If the served file's experts are NV4/MX8, every decode step is on the generic
+3. Native NV4 / MX8 expert formats take the generic decode MoE kernel (`src/engine.rs:339`), and Q3_K / Q2_K / Q3_0
+   experts take the generic prefill MoE kernel (`:310`). If the served file's experts are NV4/MX8, every decode step is on the generic
    path.
 4. Multi-span prefill steps never take the last-layer tail trim (`src/engine.rs:8295`).
 5. `--full-attn-budget` drops TC prefill attention to 1 row per threadgroup (`src/engine.rs:12156`).
