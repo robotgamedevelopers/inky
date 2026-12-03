@@ -4629,15 +4629,19 @@ fn scheduler(
                                                     }
                                                     a.emit_q.extend(final_emitted);
                                                     a.sync_live_progress();
-                                                    ds_rt.telemetry.verify_steps.fetch_add(1, Ordering::Relaxed);
-                                                    ds_rt
-                                                        .telemetry
-                                                        .draft_tokens_proposed
-                                                        .fetch_add(k as u64, Ordering::Relaxed);
-                                                    ds_rt
-                                                        .telemetry
-                                                        .draft_tokens_accepted
-                                                        .fetch_add(n_acc_final as u64, Ordering::Relaxed);
+                                                    // Filler and pinned lanes are not suffix drafts. Keep them
+                                                    // out of the counters split_pays reads.
+                                                    if !matches!(kinds[si], SpecKind::Filler | SpecKind::Pinned) {
+                                                        ds_rt.telemetry.verify_steps.fetch_add(1, Ordering::Relaxed);
+                                                        ds_rt.telemetry.draft_tokens_proposed.fetch_add(
+                                                            k as u64,
+                                                            Ordering::Relaxed,
+                                                        );
+                                                        ds_rt.telemetry.draft_tokens_accepted.fetch_add(
+                                                            n_acc_final as u64,
+                                                            Ordering::Relaxed,
+                                                        );
+                                                    }
                                                     ds_rt
                                                         .telemetry
                                                         .tokens_emitted_verify
@@ -23833,7 +23837,12 @@ mod tests {
         // 3 accepted drafts over 1 finished verify pays for one verify lane plus one peel: 3 > 2.
         telemetry.verify_steps.store(1, Ordering::Relaxed);
         telemetry.draft_tokens_accepted.store(3, Ordering::Relaxed);
-        let ds_rt = DsparkRuntime { drafter, draft_k: 3, telemetry: telemetry.clone() };
+        let ds_rt = DsparkRuntime {
+            drafter: Some(drafter),
+            draft_k: 3,
+            telemetry: telemetry.clone(),
+            prompt_lookup: None,
+        };
         (ds_rt, telemetry)
     }
 

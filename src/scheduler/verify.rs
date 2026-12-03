@@ -612,16 +612,17 @@ mod verify_planner_tests {
         // One lane without a match and one pinned (tool grammar) lane: the matched lane still drafts.
         let lanes = [lane(0, matched), lane(3, unmatched), lane(5, PlLaneRole::Pinned)];
         assert_eq!(plan_prompt_lookup_step(&lanes, 4, 128, true), DecodeStepDispatch::Verify { lanes: vec![0, 3, 5], k: 4, decode_lanes: vec![] });
-        // The DSpark rule this replaces fell back for the whole batch on the same lanes.
+        // The suffix selector peels the no-draft lane and the ineligible lane.
+        // The matched lane stays on verify.
         let elig = [
             VerifyLaneEligibility { lane: 0, p0: 100, max_k: 4, kv_cap: 4096, eligible: true },
             VerifyLaneEligibility { lane: 3, p0: 100, max_k: 0, kv_cap: 4096, eligible: true },
             VerifyLaneEligibility { lane: 5, p0: 100, max_k: 0, kv_cap: 4096, eligible: false },
         ];
-        assert!(matches!(
+        assert_eq!(
             select_verify_or_decode_fallback(&[0, 3, 5], &elig, 4, 128, true),
-            DecodeStepDispatch::FallbackDecode { .. }
-        ));
+            DecodeStepDispatch::Verify { lanes: vec![0], k: 4, decode_lanes: vec![3, 5] }
+        );
         // No lane matched: nothing to gain, plain decode.
         let none = [lane(0, unmatched), lane(1, PlLaneRole::Pinned)];
         assert_eq!(
