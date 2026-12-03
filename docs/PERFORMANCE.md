@@ -19,16 +19,14 @@ The tokens-per-second tables, lane-scaling curves and speedup ratios this page u
 
 Not yet measured: the M5 Pro (64 GB), which is supported with its own tuning.
 
-## Comparison (same panel, harness and M5 Max)
+## Comparison: inky v3.0.0 against stock llama.cpp (same cards, harness, GGUF and M5 Max, paired)
 
 | Arm | Build | Correct cards/h (95% interval) | Pass rate per card | End causes |
 |---|---|---|---|---|
 | inky v3.0.0 (anchor) | «sha» | «x.x (a–b)» | «p / n» | «…» |
-| inky, v2-era fixed-harness W24 (2026-12-03) | `c6c2360` | 6.00 «(a–b)» | «p / n» | «…» |
-| inky, v2-era R4 | «sha» | 6.50 «(a–b)» | «p / n» | «…» |
-| stock llama.cpp, paired, same GGUF, best configuration | «commit, argv» | «x.x (a–b)» | «p / n» | «…» |
+| stock llama.cpp, best configuration | «commit, argv» | «x.x (a–b)» | «p / n» | «…» |
 
-Build and condition differences, and whether each difference is significant, are stated in the [v3.0.0 release notes](releases/v3.0.0.md#comparison).
+Whether the difference is significant, and how llama.cpp's configuration was chosen, are in the [v3.0.0 release notes](releases/v3.0.0.md#comparison-inky-v300-against-stock-llamacpp). Earlier inky releases are not a baseline (see the notes' "Earlier releases").
 
 ## The dataset
 
