@@ -9579,8 +9579,11 @@ fn main() {
             let eng = Engine::load(&o.model, 4096);
             let lane = Lane::new(&eng);
             let eng = eng.on(&lane);
-            if std::env::var("INK_KB_DEC").is_ok() {
-                for t in [1, 32, 64, 65, 96, 128] {
+            if let Ok(v) = std::env::var("INK_KB_DEC") {
+                // `INK_KB_DEC=16,20,24` benches those token counts (decode widths); any other value the default sweep
+                let ts: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                let ts = if ts.is_empty() { vec![1, 32, 64, 65, 96, 128] } else { ts };
+                for t in ts {
                     let (gd, gm, h) = eng.kbench_dec(t);
                     println!("dec t={t:>3}: dense {gd:6.1} GB/s, experts {gm:6.1} GB/s, outputs {h:016x}");
                 }
