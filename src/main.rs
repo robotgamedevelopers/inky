@@ -3248,7 +3248,7 @@ fn check(o: &Opts) -> Result<(), String> {
     let kv_disk = engine::KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
     let mut bits_hash = 0xcbf29ce484222325u64; // over the raw bits of every logit of every checked step
     // dev: INK_CHECK_STOP=P,N runs positions 0..=P, stops position P after N layers and writes the decode arena
-    // (u32 LE words) to INK_CHECK_DUMP, to bisect run-to-run divergence by layer
+    // (u32 LE words) to INK_CHECK_DUMP_RAW, to bisect run-to-run divergence by layer
     if let Ok(v) = std::env::var("INK_CHECK_STOP") {
         let (p, n) = v.split_once(',').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())).unwrap();
         for pos in 0..=p {
@@ -3260,7 +3260,7 @@ fn check(o: &Opts) -> Result<(), String> {
         }
         let words = eng.decode_arena_words();
         let bytes: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
-        std::fs::write(std::env::var("INK_CHECK_DUMP").unwrap(), bytes).map_err(|e| e.to_string())?;
+        std::fs::write(std::env::var("INK_CHECK_DUMP_RAW").unwrap(), bytes).map_err(|e| e.to_string())?;
         return Ok(());
     }
     for pos in 0..toks.len() {
