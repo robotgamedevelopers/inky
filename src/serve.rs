@@ -4006,7 +4006,13 @@ fn scheduler(
                                                 metrics,
                                                 &mut tick_seq,
                                             );
-                                            let _ = planner.complete_step();
+                                            for cancelled_i in planner.complete_step() {
+                                                if let Some(a) = lanes[cancelled_i].release_job(
+                                                    eng, &mut cache, metrics, &mut tick_seq,
+                                                ) {
+                                                    a.log_cancellation(cancelled_i);
+                                                }
+                                            }
                                             for i in v_lanes {
                                                 planner.on_finish(i);
                                             }
@@ -4417,8 +4423,13 @@ fn scheduler(
                                 a.log_cancellation(cancelled_i);
                             }
                         }
-                        continue;
-                    }
+                        // A verify step already queued tokens. Falling out of this
+                        // arm emits them. Continuing here retries the peeled lanes forever
+                        // and never sends the accepted tokens.
+                        if !ran_verify {
+                            continue;
+                        }
+                    } else {
                     let spans: Vec<Span> = live_dec
                         .iter()
                         .filter_map(|&i| Some(Span { lane: &lanes[i].lane, p0: lanes[i].job.as_ref()?.n_past, t: 1 }))
@@ -4502,7 +4513,13 @@ fn scheduler(
                         eng.discard_decode_chunks();
                         live.step(StepPhase::Decode, began.elapsed(), true);
                         fail_step(eng, &mut cache, &mut lanes, live_dec.iter().copied(), msg, metrics, &mut tick_seq);
-                        let _ = planner.complete_step();
+                        for cancelled_i in planner.complete_step() {
+                            if let Some(a) = lanes[cancelled_i].release_job(
+                                eng, &mut cache, metrics, &mut tick_seq,
+                            ) {
+                                a.log_cancellation(cancelled_i);
+                            }
+                        }
                         for i in live_dec {
                             planner.on_finish(i);
                         }
@@ -4515,8 +4532,10 @@ fn scheduler(
                             metrics,
                             &mut tick_seq,
                         );
-                        continue;
-                    }
+                        if !ran_verify {
+                            continue;
+                        }
+                    } else {
                     let p_post = prof.now();
                     eng.commit_sketch_updates_for(&cb);
                     {
@@ -4601,6 +4620,8 @@ fn scheduler(
                         metrics,
                         &mut tick_seq,
                     );
+                    } // decode wait succeeded
+                    } // peeled lanes encoded, or skipped so a finished verify can emit
                 }
             }
             None => {
