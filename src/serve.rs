@@ -6659,6 +6659,7 @@ impl Ctx {
                 sched_state: Some(Arc::clone(&inflight.sched_state)),
                 inflight: None,
                 headers_sent,
+                sse_started: false,
                 timed_out: false,
                 error_reason: Some("server shutdown".into()),
                 reply_counter,
@@ -6696,6 +6697,7 @@ struct TurnDelivery {
     sched_state: Option<Arc<JobOutputState>>,
     inflight: Option<Arc<InflightTurn>>,
     headers_sent: bool,
+    sse_started: bool,
     timed_out: bool,
     error_reason: Option<String>,
     reply_counter: ThinkBudget,
@@ -6906,7 +6908,10 @@ fn finalize_turn_record(
     let live_prog = shared_state
         .as_ref()
         .map(|st| st.progress.lock().unwrap_or_else(|e| e.into_inner()).clone());
-    let delivery = if turn.status_code == 499 || delivery_failed {
+    let delivery = if turn.status_code == 499
+        || (turn.sse_started && turn.status_code >= 400)
+        || delivery_failed
+    {
         crate::record::DeliveryStatus::Failed
     } else {
         crate::record::DeliveryStatus::Written
@@ -7041,6 +7046,7 @@ fn record_delivery(
         sched_state: Some(sched_state),
         inflight: inflight.turn_arc(),
         headers_sent: false,
+        sse_started: false,
         timed_out: false,
         error_reason: None,
         reply_counter: ThinkBudget::new(0),
@@ -7444,6 +7450,7 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
         s.write_all(hdr.as_bytes())?;
         s.flush()?;
         turn.note_headers_sent();
+        turn.sse_started = true;
         let mut first = chunk(json!({"role": "assistant", "content": ""}), Value::Null);
         first["inky_request_id"] = json!(seq);
         send_sse(s, &first, false)?;
@@ -7646,6 +7653,13 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                 turn.error_reason = Some(message.clone());
                 let error = json!({"inky_request_id": seq, "error": {"type": kind, "message": message}});
                 if stream {
+                    let text = take_stream_text(&mut pend, true);
+                    if !text.is_empty() && (mode == 1 || mode == 2) {
+                        let key = if mode == 1 { "reasoning_content" } else { "content" };
+                        send_sse(s, &chunk(json!({key: text}), Value::Null), false)?;
+                    }
+                    // Mid-stream errors intentionally omit `data: [DONE]\n\n` (mirroring `/v1/messages`
+                    // omitting `message_stop`) so SSE clients do not treat a truncated reply as complete.
                     let frame = format!("data: {error}\n\n");
                     s.write_all(frame.as_bytes())?;
                     return s.flush();
@@ -7926,6 +7940,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
         s.write_all(hdr.as_bytes())?;
         s.flush()?;
         turn.note_headers_sent();
+        turn.sse_started = true;
         let start_ev = sse_text(
             "message_start",
             &json!({"type": "message_start", "inky_request_id": seq, "message": {"id": id, "type": "message", "role": "assistant",
@@ -7952,14 +7967,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                     continue;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    turn.status(500, "api_error");
-                    turn.error_reason = Some("the request was dropped".into());
-                    let err_ev = sse_text(
-                        "error",
-                        &json!({"inky_request_id": seq, "type": "error", "error": {"type": "api_error", "message": "the request was dropped"}}),
-                    );
-                    s.write_all(err_ev.as_bytes())?;
-                    return s.flush();
+                    Ev::Failed("the request was dropped".into())
                 }
             };
             match ev {
@@ -8033,6 +8041,9 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                 Ev::Failed(message) => {
                     turn.status(500, "api_error");
                     turn.error_reason = Some(message.clone());
+                    for text in bs.close_all() {
+                        s.write_all(text.as_bytes())?;
+                    }
                     let err_ev = sse_text(
                         "error",
                         &json!({"inky_request_id": seq, "type": "error", "error": {"type": "api_error", "message": message}}),
@@ -24034,5 +24045,218 @@ mod tests {
         drop(cx);
         drop(rec);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mid_stream_error_flushes_buffered_utf8_and_records_failed_delivery() {
+        let dir = std::env::temp_dir().join(format!(
+            "inky-mid-stream-err-{}-{}",
+            std::process::id(),
+            startup_nonce()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = Arc::new(crate::record::Recorder::new(dir.clone()));
+        let tk = Arc::new(Tokenizer::for_byte_test());
+        let sp = test_sp(&tk);
+        let byte_tok = |b: u8| tk.eos + 1 + u32::from(b);
+
+        let (mut cx, jobs) = admission_test_ctx(4);
+        cx.tk = Arc::clone(&tk);
+        cx.sp = sp;
+        cx.ctx = 256;
+        cx.recorder = Some(Arc::clone(&rec));
+
+        let stream_req = json!({
+            "max_tokens": 16,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        // Turns 0..=1: /v1/chat/completions streaming content (Ev::Failed) + reasoning (Ev::Err).
+        let chat_cases = [
+            (sp.c_text, "content", true, "server_error"),
+            (sp.c_think, "reasoning_content", false, "invalid_request_error"),
+        ];
+        for (marker, delta_key, is_failed, want_kind) in chat_cases {
+            let mut out = Vec::new();
+            let toks = [
+                sp.msg_model,
+                marker,
+                byte_tok(b'H'),
+                byte_tok(b'i'),
+                byte_tok(0xE2),
+                byte_tok(0x82),
+            ];
+            std::thread::scope(|scope| {
+                let handler = scope.spawn(|| {
+                    chat_with_card(&cx, &stream_req, Some("card-sse-err"), &mut out).unwrap();
+                });
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                for t in toks {
+                    job.out.send(Ev::Tok(t)).unwrap();
+                }
+                let term = if is_failed {
+                    Ev::Failed("GPU step timed out".into())
+                } else {
+                    Ev::Err("context overflow mid-turn".into())
+                };
+                job.out.send(term).unwrap();
+                handler.join().unwrap();
+            });
+            let raw = String::from_utf8(out).unwrap();
+            assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
+            assert!(!raw.contains("[DONE]"), "mid-stream error must omit [DONE]: {raw}");
+            let frames: Vec<Value> = raw
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|payload| serde_json::from_str(payload).unwrap())
+                .collect();
+            assert!(frames.len() >= 4, "expected role + text + replacement + error frames: {raw}");
+            let err_idx = frames
+                .iter()
+                .position(|f| f.get("error").is_some())
+                .expect("must emit SSE error frame");
+            assert_eq!(err_idx, frames.len() - 1, "error frame must be terminal: {raw}");
+            assert_eq!(frames[err_idx]["error"]["type"], want_kind);
+            let streamed: String = frames[..err_idx]
+                .iter()
+                .filter_map(|f| f["choices"][0]["delta"][delta_key].as_str())
+                .collect();
+            assert_eq!(
+                streamed, "Hi\u{FFFD}",
+                "buffered UTF-8 bytes in pend must flush before error frame ({delta_key}): {raw}"
+            );
+        }
+
+        // Turns 2..=4: /v1/messages streaming text (Ev::Failed), thinking (Ev::Failed), and text (Ev::Err).
+        let msg_cases = [
+            (sp.c_text, "text_delta", "text", true, "api_error"),
+            (sp.c_think, "thinking_delta", "thinking", true, "api_error"),
+            (sp.c_text, "text_delta", "text", false, "invalid_request_error"),
+        ];
+        for (marker, delta_type, delta_field, is_failed, want_kind) in msg_cases {
+            let mut out = Vec::new();
+            let toks = [
+                sp.msg_model,
+                marker,
+                byte_tok(b'H'),
+                byte_tok(b'i'),
+                byte_tok(0xE2),
+                byte_tok(0x82),
+            ];
+            std::thread::scope(|scope| {
+                let handler = scope.spawn(|| {
+                    messages_with_card(&cx, &stream_req, Some("card-sse-err"), &mut out).unwrap();
+                });
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                for t in toks {
+                    job.out.send(Ev::Tok(t)).unwrap();
+                }
+                let term = if is_failed {
+                    Ev::Failed("GPU step timed out".into())
+                } else {
+                    Ev::Err("context overflow mid-turn".into())
+                };
+                job.out.send(term).unwrap();
+                handler.join().unwrap();
+            });
+            let raw = String::from_utf8(out).unwrap();
+            assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
+            assert!(!raw.contains("message_stop"), "mid-stream error must omit message_stop: {raw}");
+            let payloads: Vec<Value> = raw
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|payload| serde_json::from_str(payload).unwrap())
+                .collect();
+            let err_idx = payloads
+                .iter()
+                .position(|p| p["type"] == "error")
+                .expect("must emit Anthropic error event");
+            assert_eq!(err_idx, payloads.len() - 1, "error event must be terminal: {raw}");
+            assert_eq!(payloads[err_idx]["error"]["type"], want_kind);
+            let stop_idx = payloads
+                .iter()
+                .position(|p| p["type"] == "content_block_stop")
+                .expect("open block must close before error event");
+            assert!(stop_idx < err_idx, "content_block_stop must precede error event: {raw}");
+            let streamed: String = payloads[..stop_idx]
+                .iter()
+                .filter(|p| p["delta"]["type"] == delta_type)
+                .filter_map(|p| p["delta"][delta_field].as_str())
+                .collect();
+            assert_eq!(
+                streamed, "Hi\u{FFFD}",
+                "messages stream ({delta_type}) must flush buffered UTF-8 before error: {raw}"
+            );
+        }
+
+        // Turns 5..=8: non-streaming ("stream": false) Ev::Failed (500) and Ev::Err (400) write a
+        // complete HTTP error JSON response and must record DeliveryStatus::Written (matching record_rejection).
+        let non_stream_req = json!({
+            "max_tokens": 16,
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let non_stream_cases = [
+            (false, true, "HTTP/1.1 500"),
+            (false, false, "HTTP/1.1 400"),
+            (true, true, "HTTP/1.1 500"),
+            (true, false, "HTTP/1.1 400"),
+        ];
+        for (is_messages, is_failed, want_status_prefix) in non_stream_cases {
+            let mut out = Vec::new();
+            std::thread::scope(|scope| {
+                let handler = scope.spawn(|| {
+                    if is_messages {
+                        messages_with_card(&cx, &non_stream_req, Some("card-sse-err"), &mut out).unwrap();
+                    } else {
+                        chat_with_card(&cx, &non_stream_req, Some("card-sse-err"), &mut out).unwrap();
+                    }
+                });
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                let term = if is_failed {
+                    Ev::Failed("GPU step timed out".into())
+                } else {
+                    Ev::Err("context overflow mid-turn".into())
+                };
+                job.out.send(term).unwrap();
+                handler.join().unwrap();
+            });
+            let raw = String::from_utf8(out).unwrap();
+            assert!(raw.starts_with(want_status_prefix), "{raw}");
+            let body = raw.split("\r\n\r\n").nth(1).expect("HTTP response body");
+            let parsed: Value = serde_json::from_str(body).unwrap();
+            assert!(parsed["error"]["message"].as_str().is_some(), "{body}");
+        }
+
+        drop(cx);
+        drop(rec);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|p| p.path())).collect();
+        assert_eq!(files.len(), 1);
+        let mut entries = crate::record::parse_jsonl(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        entries.sort_by_key(|e| e.turn_index);
+        assert_eq!(entries.len(), 9);
+
+        let want = [
+            ("/v1/chat/completions", 500u16, "server_error", "GPU step timed out", crate::record::DeliveryStatus::Failed, "failed"),
+            ("/v1/chat/completions", 400u16, "invalid_request_error", "context overflow mid-turn", crate::record::DeliveryStatus::Failed, "failed"),
+            ("/v1/messages", 500u16, "api_error", "GPU step timed out", crate::record::DeliveryStatus::Failed, "failed"),
+            ("/v1/messages", 500u16, "api_error", "GPU step timed out", crate::record::DeliveryStatus::Failed, "failed"),
+            ("/v1/messages", 400u16, "invalid_request_error", "context overflow mid-turn", crate::record::DeliveryStatus::Failed, "failed"),
+            ("/v1/chat/completions", 500u16, "server_error", "GPU step timed out", crate::record::DeliveryStatus::Written, "written"),
+            ("/v1/chat/completions", 400u16, "invalid_request_error", "context overflow mid-turn", crate::record::DeliveryStatus::Written, "written"),
+            ("/v1/messages", 500u16, "api_error", "GPU step timed out", crate::record::DeliveryStatus::Written, "written"),
+            ("/v1/messages", 400u16, "invalid_request_error", "context overflow mid-turn", crate::record::DeliveryStatus::Written, "written"),
+        ];
+        for (idx, (entry, (ep, code, reason, msg, want_delivery, want_delivery_str))) in entries.iter().zip(want).enumerate() {
+            assert_eq!(entry.endpoint, ep, "turn {idx}");
+            assert_eq!(entry.response.status_code, code, "turn {idx}");
+            assert_eq!(entry.response.finish_reason, reason, "turn {idx}");
+            assert_eq!(entry.response.error_reason.as_deref(), Some(msg), "turn {idx}");
+            assert_eq!(entry.response.headers_sent, Some(true), "turn {idx}");
+            assert_eq!(entry.response.delivery_status, Some(want_delivery), "turn {idx}");
+            assert_eq!(entry.response.to_json()["delivery_status"], want_delivery_str, "turn {idx}");
+        }
     }
 }
