@@ -325,10 +325,7 @@ impl MetricsSink for crate::record::Recorder {
     }
 
     fn drain(&self, wait: Duration) {
-        let deadline = std::time::Instant::now() + wait;
-        while self.queued_bytes() > 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        self.finish(wait);
     }
 }
 
