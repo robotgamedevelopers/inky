@@ -1569,7 +1569,8 @@ struct DSparkSpanDesc {
     temp: f32,
     /// [`Engine::set_never_token`]'s token, masked like `ban_tok` (`u32::MAX` = none)
     never_tok: u32,
-    pad2: u32,
+    /// `1`: the drafts are deterministic (prompt lookup), `q = one_hot(d)`; the draft logits are not read.
+    onehot: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1614,6 +1615,9 @@ pub struct DSparkRejectSpanParams {
     pub ban_tok: Option<u32>,
     /// Per-span temperature (`< 1e-5` = greedy raw argmax, `>= 1e-5` = stochastic rejection sampling).
     pub temp: f32,
+    /// Deterministic drafts (`--prompt-lookup`): `q = one_hot(d)`, so `d` is accepted with probability
+    /// `p(d)` and a rejection draws from `p` with `d` zeroed. Such a span needs no draft logits.
+    pub onehot: bool,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -7053,7 +7057,7 @@ impl Engine {
         if n_spans == 0 {
             return Ok(Vec::new());
         }
-        let any_stochastic = spans.iter().any(|s| s.temp >= 1e-5);
+        let any_stochastic = spans.iter().any(|s| s.temp >= 1e-5 && !s.onehot);
         for (si, s) in spans.iter().enumerate() {
             if !s.temp.is_finite() || s.temp < 0.0 {
                 return Err(format!("span {si}: invalid temperature {}", s.temp));
@@ -7089,9 +7093,12 @@ impl Engine {
                 ban_tok: s.ban_tok.unwrap_or(u32::MAX),
                 temp: s.temp,
                 never_tok: self.never_tok.get(),
-                pad2: 0,
+                onehot: u32::from(s.onehot),
             });
         }
+        // One-hot spans never read draft logits: Metal still wants a non-empty buffer bound.
+        let dummy_lg = [0.0f32];
+        let draft_logits_flat = if draft_logits_flat.is_empty() { &dummy_lg[..] } else { draft_logits_flat };
         let args = DSparkRejectArgs {
             n_vocab: self.n_vocab as u32,
             target_stride: target_stride as u32,
@@ -7201,7 +7208,7 @@ impl Engine {
     ) -> Result<Vec<SpeculativeVerifyOut>, String> {
         let span_params: Vec<DSparkRejectSpanParams> = seeds_and_pos
             .iter()
-            .map(|&(seed, base_pos, ban_tok)| DSparkRejectSpanParams { seed, base_pos, ban_tok, temp })
+            .map(|&(seed, base_pos, ban_tok)| DSparkRejectSpanParams { seed, base_pos, ban_tok, temp, onehot: false })
             .collect();
         self.reject_sample_gpu_spans(
             target_buf,
@@ -7282,6 +7289,7 @@ impl Engine {
                 base_pos: (r.p0 + 1) as u32,
                 ban_tok: r.ban_tok,
                 temp,
+                onehot: false,
             });
         }
         let outs = match self.reject_sample_verify_batch_gpu(

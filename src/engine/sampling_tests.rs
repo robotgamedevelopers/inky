@@ -302,6 +302,22 @@ fn dspark_reject(
     seed: u64,
     never: u32,
 ) -> (usize, Vec<u32>) {
+    dspark_reject_x(gpu, n, target, draft_toks, draft, temp, seed, never, false)
+}
+
+/// [`dspark_reject`] with the span's one-hot (`--prompt-lookup`) flag.
+#[allow(clippy::too_many_arguments)]
+fn dspark_reject_x(
+    gpu: &Gpu,
+    n: usize,
+    target: &[f32],
+    draft_toks: &[u32],
+    draft: &[f32],
+    temp: f32,
+    seed: u64,
+    never: u32,
+    onehot: bool,
+) -> (usize, Vec<u32>) {
     let k = draft_toks.len();
     assert_eq!(target.len(), (k + 1) * n);
     let bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).collect() };
@@ -318,7 +334,7 @@ fn dspark_reject(
         ban_tok: u32::MAX,
         temp,
         never_tok: never,
-        pad2: 0,
+        onehot: u32::from(onehot),
     };
     let args = DSparkRejectArgs {
         n_vocab: n as u32,
@@ -399,6 +415,63 @@ fn metal_dspark_reject_never_emits_the_never_token() {
     }
     // Control: without the mask NEVER is accepted.
     assert_eq!(dspark_reject(&gpu, N, &target, &[NEVER], &draft, 0.0, 0, u32::MAX), (1, vec![NEVER, NEVER]));
+}
+
+/// `k_dspark_reject` with one-hot drafts (`--prompt-lookup`, `q = one_hot(d)`): greedy accepts exactly the
+/// target argmax chain; stochastic emits tokens distributed as the target `p` whatever is drafted (accept
+/// `d` with `p(d)`, else draw from `p` with `d` zeroed). It reads no draft logits: they are NaN here.
+#[test]
+fn metal_dspark_reject_onehot_drafts_keep_the_target_distribution() {
+    if !metal_device_runs_compute() {
+        return;
+    }
+    let all = include_str!("../kernels.metal");
+    let start = all.find("// DSpark speculative rejection sampling").unwrap();
+    let end = all[start..].find("// Dynamic WHT-2bit-Sketch").unwrap();
+    let src = format!("{}\n{}", sampling_region_src(), &all[start..start + end]);
+    let gpu = Gpu::new(&src, &["k_dspark_reject"]);
+    const N: usize = 64;
+    let hot: [(usize, f32); 4] = [(3, 2.0), (9, 1.5), (17, 1.0), (40, 0.2)];
+    let mut row = vec![-30.0f32; N];
+    for &(i, z) in &hot {
+        row[i] = z;
+    }
+    let target = [row.clone(), row.clone()].concat();
+    let nan_draft = vec![f32::NAN; N];
+    // Greedy: accept iff the draft is the argmax (3); the bonus is the argmax again.
+    assert_eq!(dspark_reject_x(&gpu, N, &target, &[3], &nan_draft, 0.0, 1, u32::MAX, true), (1, vec![3, 3]));
+    assert_eq!(dspark_reject_x(&gpu, N, &target, &[9], &nan_draft, 0.0, 1, u32::MAX, true), (0, vec![3]));
+    // Stochastic, temp 1: p over the hot tokens (softcap 30 is near-identity at these logits).
+    let cap = |z: f32| 30.0 * (z / 30.0).tanh();
+    let zs: Vec<f64> = row.iter().map(|&z| f64::from(cap(z))).collect();
+    let mx = zs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let ez: Vec<f64> = zs.iter().map(|z| (z - mx).exp()).collect();
+    let tot: f64 = ez.iter().sum();
+    let p: Vec<f64> = ez.iter().map(|e| e / tot).collect();
+    for draft in [3u32, 9, 40, 50] {
+        let trials = 4000u64;
+        let mut counts = vec![0usize; N];
+        for seed in 0..trials {
+            let (_, emitted) = dspark_reject_x(
+                &gpu,
+                N,
+                &target,
+                &[draft],
+                &nan_draft,
+                1.0,
+                0x5eed_0000_0000 ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                u32::MAX,
+                true,
+            );
+            counts[emitted[0] as usize] += 1;
+        }
+        let tvd: f64 =
+            0.5 * counts.iter().zip(&p).map(|(&c, &q)| (c as f64 / trials as f64 - q).abs()).sum::<f64>();
+        assert!(tvd < 0.03, "draft {draft}: empirical TVD {tvd:.4} vs target");
+        // The planted slip (take the draft unchecked) would emit `draft` every time.
+        let share = counts[draft as usize] as f64 / trials as f64;
+        assert!((share - p[draft as usize]).abs() < 0.03, "draft {draft}: emitted {share:.3}, p {:.3}", p[draft as usize]);
+    }
 }
 
 /// Runs `k_topk_cand1` then `k_topk_cand2` over `rows` in one encoder, as `Engine::encode_topk_spans` does,

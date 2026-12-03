@@ -490,6 +490,40 @@ impl Sampler {
         out
     }
 
+    /// [`Self::verify_round_with_ban`] for deterministic drafts (`--prompt-lookup`): the draft distribution
+    /// is `q = one_hot(d)`, so `d` is accepted with probability `min(1, p(d))` and a rejection draws from
+    /// `norm([p - one_hot(d)]_+)`, which is `p` with `d` zeroed. No draft rows exist.
+    pub fn verify_round_onehot_with_ban(&mut self, draft_tokens: &[u32], target_rows: &[&[f32]], ban: Option<u32>) -> Vec<u32> {
+        assert!(self.temp > 0.0, "greedy does not reject");
+        assert_eq!(target_rows.len(), draft_tokens.len() + 1, "one target row per draft token, plus the bonus");
+        let mut out = Vec::with_capacity(target_rows.len());
+        for (i, &d) in draft_tokens.iter().enumerate() {
+            let (tok, accepted) = self.reject_onehot_at(d, target_rows[i], ban);
+            out.push(tok);
+            if !accepted {
+                return out;
+            }
+        }
+        out.push(self.sample_next_with_ban(target_rows[draft_tokens.len()], ban).expect("model sampling failed"));
+        out
+    }
+
+    fn reject_onehot_at(&mut self, d: u32, target: &[f32], ban: Option<u32>) -> (u32, bool) {
+        let total = self.prepare_row(target, ban, self.softcap).expect("invalid target sampling row");
+        let pd = self.cand.iter().find(|&&(_, t)| t == d).map_or(0.0, |&(w, _)| w / total);
+        // p(d) >= 1 accepts without a draw, as `reject_at` does for p >= q.
+        if pd > 0.0 && (pd >= 1.0 || crate::prompt_lookup::onehot_accept(pd, self.next_f32())) {
+            return (d, true);
+        }
+        let resid: Vec<(u32, f32)> =
+            self.cand.iter().filter(|&&(w, t)| t != d && w > 0.0).map(|&(w, t)| (t, w / total)).collect();
+        if resid.is_empty() {
+            let p: Vec<(u32, f32)> = self.cand.iter().filter(|c| c.0 > 0.0).map(|&(w, t)| (t, w / total)).collect();
+            return (self.draw_dist(&p), false);
+        }
+        (self.draw_dist(&resid), false)
+    }
+
     fn reject_at(&mut self, draft_tok: u32, target: &[f32], draft: &[f32], ban: Option<u32>) -> (u32, bool) {
         assert!(self.temp > 0.0, "greedy does not reject");
         let masses = self.masses(target, draft, ban);
@@ -1594,5 +1628,43 @@ mod tests {
         let mut none = Sampler::new(0.0, 64, 0.95, SOFTCAP, 1);
         none.sample_next(&row).unwrap();
         assert_eq!(none.never_masked_greedy, 0);
+    }
+
+    /// `verify_round_onehot_with_ban` (prompt-lookup drafts on the CPU top-k/top-p path) emits its first token
+    /// distributed as a plain draw from the target, for a likely, an unlikely, a truncated-away and a banned
+    /// draft; a planted slip (taking the draft unchecked) is caught by the same check.
+    #[test]
+    fn onehot_verify_round_first_token_matches_plain_target_draws() {
+        let target = [2.0f32, 1.5, 1.0, 0.2, -1.0, -3.0];
+        let rows: [&[f32]; 2] = [&target, &target];
+        let trials = 20_000u64;
+        let dist = |f: &mut dyn FnMut(u64) -> u32| -> Vec<f64> {
+            let mut c = vec![0f64; target.len()];
+            for seed in 0..trials {
+                c[f(seed) as usize] += 1.0 / trials as f64;
+            }
+            c
+        };
+        for (top_k, top_p, ban) in [(0usize, 1.0f32, None), (4, 1.0, None), (0, 0.8, None), (0, 1.0, Some(0u32))] {
+            let want = dist(&mut |seed| Sampler::new(TEMP, top_k, top_p, SOFTCAP, seed).sample_next_with_ban(&target, ban).unwrap());
+            for d in [0u32, 2, 5] {
+                let got = dist(&mut |seed| {
+                    Sampler::new(TEMP, top_k, top_p, SOFTCAP, seed ^ 0xabcdef).verify_round_onehot_with_ban(&[d], &rows, ban)[0]
+                });
+                let tvd: f64 = 0.5 * got.iter().zip(&want).map(|(a, b)| (a - b).abs()).sum::<f64>();
+                assert!(tvd < 0.02, "top_k {top_k} top_p {top_p} ban {ban:?} draft {d}: tvd {tvd:.4} {got:?} vs {want:?}");
+                let slip = {
+                    let mut c = vec![0f64; target.len()];
+                    c[d as usize] = 1.0;
+                    c
+                };
+                let slip_tvd: f64 = 0.5 * slip.iter().zip(&want).map(|(a, b)| (a - b).abs()).sum::<f64>();
+                assert!(slip_tvd > 0.2, "the slip control must be detectable (draft {d}: {slip_tvd:.3})");
+            }
+        }
+        // Accepted drafts are the supplied tokens, then a bonus draw: a certain draft is always kept.
+        let sure = [40.0f32, -40.0, -40.0];
+        let out = Sampler::new(TEMP, 0, 1.0, 0.0, 9).verify_round_onehot_with_ban(&[0, 0], &[&sure, &sure, &sure], None);
+        assert_eq!(out, vec![0, 0, 0]);
     }
 }
