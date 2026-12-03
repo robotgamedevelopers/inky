@@ -229,6 +229,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "batched_span_logits_match_per_span_logits",
+            ".github/workflows/nightly.yml",
+            "engine::tests::batched_span_logits_match_per_span_logits",
+        ),
+        (
+            "src/engine/tests.rs",
             "debug_single_token_decode_native_checkpoint",
             "tests/nightly.sh",
             "engine::tests::debug_single_token_decode_native_checkpoint",
