@@ -16,7 +16,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION: u32 = 1;
+/// The schema `inky serve` writes today. v2 adds the generated assistant output (`output`), the effective sampling
+/// settings (`sampling`) and the adapter id (`adapter_id`) to every v1 field; v1 rows still parse (the three are
+/// absent). See `docs/RECORD-FORMAT.md`.
+pub const SCHEMA_VERSION: u32 = 2;
+/// The first schema: request plus response metrics, no generated output.
+pub const SCHEMA_V1: u32 = 1;
 
 fn is_positive_segment_num(seg: &str) -> bool {
     !seg.is_empty()
@@ -359,11 +364,156 @@ pub struct RecordEntry {
     pub endpoint: String,
     pub request: Value,
     pub response: ResponseMetrics,
+    /// v2: the assistant output exactly as generated. Absent on v1 rows and on turns that never generated.
+    pub output: Option<RecordedOutput>,
+    /// v2: the sampling settings the turn ran with. Absent on v1 rows and on requests rejected before sampling.
+    pub sampling: Option<SamplingSettings>,
+    /// v2: the LoRA adapter the turn ran under; `None` (written as `null`) for the base model.
+    pub adapter_id: Option<String>,
+}
+
+/// One tool call in a recorded output. A call whose arguments parsed carries them as the JSON object in
+/// `arguments`; one whose did not (sent to the client as `{"_unparsed": ...}`) has `arguments: None` and the
+/// model's raw tool body in `arguments_raw`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecordedToolCall {
+    pub name: String,
+    pub arguments: Option<Value>,
+    pub arguments_raw: Option<String>,
+}
+
+impl RecordedToolCall {
+    fn to_json(&self) -> Value {
+        let mut v = json!({"name": self.name, "arguments": self.arguments});
+        if let Some(raw) = &self.arguments_raw {
+            v["arguments_raw"] = json!(raw);
+        }
+        v
+    }
+
+    fn from_json(v: &Value, what: &str) -> Result<Self, String> {
+        let name = v["name"].as_str().ok_or_else(|| format!("{what}.name missing or invalid"))?.to_owned();
+        let arguments = match v.get("arguments") {
+            None | Some(Value::Null) => None,
+            Some(a) if a.is_object() => Some(a.clone()),
+            Some(_) => return Err(format!("{what}.arguments must be an object or null")),
+        };
+        let arguments_raw = v
+            .get("arguments_raw")
+            .map(|r| r.as_str().map(str::to_owned).ok_or_else(|| format!("invalid {what}.arguments_raw")))
+            .transpose()?;
+        if arguments.is_none() && arguments_raw.is_none() {
+            return Err(format!("{what} needs arguments or arguments_raw"));
+        }
+        Ok(Self { name, arguments, arguments_raw })
+    }
+}
+
+/// The assistant output of one turn, as generated: the answer text, the thinking text, the tool calls, the
+/// generation's finish reason and the generated token ids (control tokens included; the prompt is not).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecordedOutput {
+    pub content: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<RecordedToolCall>,
+    /// A tool body a length stop cut off. It never became a call and was not sent as one.
+    pub truncated_tool_call: Option<RecordedToolCall>,
+    /// The generation's own finish reason (`response.generation_finish_reason`); `None` when it never finished.
+    pub finish_reason: Option<String>,
+    pub token_ids: Vec<u32>,
+}
+
+impl RecordedOutput {
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({
+            "content": self.content,
+            "reasoning": self.reasoning,
+            "tool_calls": self.tool_calls.iter().map(RecordedToolCall::to_json).collect::<Vec<_>>(),
+            "finish_reason": self.finish_reason,
+            "token_ids": self.token_ids,
+        });
+        if let Some(t) = &self.truncated_tool_call {
+            v["truncated_tool_call"] = t.to_json();
+        }
+        v
+    }
+
+    pub fn from_json(v: &Value) -> Result<Self, String> {
+        let obj = v.as_object().ok_or("output must be a JSON object")?;
+        let text = |key: &str| -> Result<String, String> {
+            obj.get(key).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| format!("output.{key} missing or invalid"))
+        };
+        let tool_calls = obj
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .ok_or("output.tool_calls missing or invalid")?
+            .iter()
+            .map(|c| RecordedToolCall::from_json(c, "output.tool_calls[]"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let truncated_tool_call = obj
+            .get("truncated_tool_call")
+            .map(|c| RecordedToolCall::from_json(c, "output.truncated_tool_call"))
+            .transpose()?;
+        let finish_reason = match obj.get("finish_reason") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err("invalid output.finish_reason".into()),
+        };
+        let token_ids = obj
+            .get("token_ids")
+            .and_then(Value::as_array)
+            .ok_or("output.token_ids missing or invalid")?
+            .iter()
+            .map(|t| t.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("invalid output.token_ids[]"))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { content: text("content")?, reasoning: text("reasoning")?, tool_calls, truncated_tool_call, finish_reason, token_ids })
+    }
+}
+
+/// The sampling settings a turn ran with, after defaults and clamps: what a replay needs to draw the same way.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SamplingSettings {
+    pub temperature: f64,
+    pub top_p: f64,
+    /// `0` means no top-k cut.
+    pub top_k: usize,
+    pub seed: u64,
+    /// Where the seed came from: `"request"` (the request's own `seed`), `"exact"` (`--exact`'s hash of the
+    /// prompt and settings) or `"fresh"` (a per-request random seed).
+    pub seed_source: String,
+    /// The generation cap the turn ran with, after the context clamp.
+    pub max_tokens: usize,
+}
+
+impl SamplingSettings {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "seed": self.seed,
+            "seed_source": self.seed_source,
+            "max_tokens": self.max_tokens,
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Result<Self, String> {
+        let num = |key: &str| v[key].as_f64().ok_or_else(|| format!("sampling.{key} missing or invalid"));
+        let uint = |key: &str| v[key].as_u64().ok_or_else(|| format!("sampling.{key} missing or invalid"));
+        Ok(Self {
+            temperature: num("temperature")?,
+            top_p: num("top_p")?,
+            top_k: usize::try_from(uint("top_k")?).map_err(|_| "invalid sampling.top_k")?,
+            seed: uint("seed")?,
+            seed_source: v["seed_source"].as_str().ok_or("sampling.seed_source missing or invalid")?.to_owned(),
+            max_tokens: usize::try_from(uint("max_tokens")?).map_err(|_| "invalid sampling.max_tokens")?,
+        })
+    }
 }
 
 impl RecordEntry {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "schema_version": self.schema_version,
             "recorded_at_ms": self.recorded_at_ms,
             "card_id": self.card_id,
@@ -371,7 +521,17 @@ impl RecordEntry {
             "endpoint": self.endpoint,
             "request": sanitize_request_body(&self.request),
             "response": self.response.to_json(),
-        })
+        });
+        if self.schema_version >= 2 {
+            v["adapter_id"] = json!(self.adapter_id);
+            if let Some(sampling) = &self.sampling {
+                v["sampling"] = sampling.to_json();
+            }
+            if let Some(output) = &self.output {
+                v["output"] = output.to_json();
+            }
+        }
+        v
     }
 
     pub fn from_json(v: &Value) -> Result<Self, String> {
@@ -404,6 +564,14 @@ impl RecordEntry {
             .cloned()
             .ok_or("request missing")?;
         let response = ResponseMetrics::from_json(obj.get("response").ok_or("response missing")?)?;
+        // v1 rows have none of the v2 fields; a v2 field on any row is read whatever its version says.
+        let output = obj.get("output").filter(|o| !o.is_null()).map(RecordedOutput::from_json).transpose()?;
+        let sampling = obj.get("sampling").filter(|o| !o.is_null()).map(SamplingSettings::from_json).transpose()?;
+        let adapter_id = match obj.get("adapter_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err("invalid adapter_id".into()),
+        };
         Ok(Self {
             schema_version,
             recorded_at_ms,
@@ -412,6 +580,9 @@ impl RecordEntry {
             endpoint,
             request,
             response,
+            output,
+            sampling,
+            adapter_id,
         })
     }
 }
@@ -1212,6 +1383,9 @@ mod tests {
             card_id: "card-sec".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": "hi"}]}),
             response: ResponseMetrics {
                 prompt_tokens: 4,
@@ -1305,6 +1479,9 @@ mod tests {
             card_id: "card-abc".into(),
             turn_index: 2,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({
                 "model": "inkling-2-mini",
                 "messages": [
@@ -1362,6 +1539,9 @@ mod tests {
             card_id: card.into(),
             turn_index: turn,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": format!("{card}-{turn}")}]}),
             response: ResponseMetrics {
                 prompt_tokens: 10,
@@ -1417,6 +1597,9 @@ mod tests {
                     card_id: cid,
                     turn_index: turn,
                     endpoint: "/v1/chat/completions".into(),
+                    output: None,
+                    sampling: None,
+                    adapter_id: None,
                     request: json!({"messages": [{"role": "user", "content": format!("turn {turn}")}], "stream": false}),
                     response: ResponseMetrics {
                         prompt_tokens: 20,
@@ -1471,6 +1654,9 @@ mod tests {
             card_id: "limit".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"text": ""}),
             response: ResponseMetrics::from_json(&json!({
                 "prompt_tokens": 1, "completion_tokens": 1, "ttft_ms": 1, "total_ms": 1,
@@ -1510,6 +1696,9 @@ mod tests {
                 card_id: cid,
                 turn_index: turn,
                 endpoint: "/v1/chat/completions".into(),
+                output: None,
+                sampling: None,
+                adapter_id: None,
                 request: json!({
                     "Authorization": "Bearer leaked-in-body",
                     "Cookie": "secret=cookie",
@@ -1558,6 +1747,9 @@ mod tests {
             card_id: "card-err".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": "hi"}]}),
             response: ResponseMetrics {
                 prompt_tokens: 1,
@@ -1610,6 +1802,9 @@ mod tests {
             card_id: "c".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": []}),
             response: ResponseMetrics {
                 prompt_tokens: 0,
@@ -1643,6 +1838,9 @@ mod tests {
             card_id: "card-bytes".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": "x".repeat(pad)}]}),
             response: ResponseMetrics {
                 prompt_tokens: 1,
@@ -1709,6 +1907,9 @@ mod tests {
             card_id: "card-torn".into(),
             turn_index: turn,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": format!("turn {turn}")}]}),
             response: ResponseMetrics {
                 prompt_tokens: 4,
@@ -1769,6 +1970,9 @@ mod tests {
             card_id: "card-multi".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": "hi"}]}),
             response: ResponseMetrics {
                 prompt_tokens: 4,
@@ -1837,6 +2041,9 @@ mod tests {
             card_id: "card-rot".into(),
             turn_index: turn,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": format!("rotation payload turn {turn} with padding text")}]}),
             response: ResponseMetrics {
                 prompt_tokens: 20,
@@ -1937,6 +2144,9 @@ mod tests {
                 card_id: "card-blocked".into(),
                 turn_index: i,
                 endpoint: "/v1/chat/completions".into(),
+                output: None,
+                sampling: None,
+                adapter_id: None,
                 request: json!({"messages": [{"role": "user", "content": "hi"}]}),
                 response: ResponseMetrics {
                     prompt_tokens: 1,
@@ -2069,6 +2279,9 @@ mod tests {
                 card_id: "card-finish".into(),
                 turn_index: turn,
                 endpoint: "/v1/chat/completions".into(),
+                output: None,
+                sampling: None,
+                adapter_id: None,
                 request: json!({"messages": [{"role": "user", "content": format!("turn-{turn}")}]}),
                 response: ResponseMetrics {
                     prompt_tokens: 8,

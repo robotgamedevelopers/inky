@@ -7966,6 +7966,9 @@ fn write_rejection_entry(
         card_id,
         turn_index,
         endpoint: endpoint.to_string(),
+        output: None,
+        sampling: None,
+        adapter_id: None,
         request: req,
         response: crate::record::ResponseMetrics {
             prompt_tokens,
@@ -8144,6 +8147,9 @@ fn finalize_turn_record(
         card_id,
         turn_index,
         endpoint: endpoint.to_string(),
+        output: None,
+        sampling: None,
+        adapter_id: None,
         request: req.clone(),
         response: crate::record::ResponseMetrics {
             prompt_tokens: turn.prompt_tokens,
@@ -15637,6 +15643,9 @@ mod tests {
             card_id: "fair-card".into(),
             turn_index: turn,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: serde_json::json!({}),
             response,
         };
