@@ -56,6 +56,28 @@ impl Value {
     }
 }
 
+/// `json_grammar::read_call_body` (the reply path, which no thinkcap walk reaches) reads with these. The stub
+/// reads numbers as Rust parses them and refuses every document: only the signatures must match.
+pub trait FromJson: Sized {
+    fn from_json(s: &str) -> Result<Self, &'static str>;
+}
+impl FromJson for f64 {
+    fn from_json(s: &str) -> Result<Self, &'static str> {
+        s.parse().map_err(|_| "not a number")
+    }
+}
+impl FromJson for Value {
+    fn from_json(_: &str) -> Result<Self, &'static str> {
+        Err("the thinkcap stub reads no documents")
+    }
+}
+pub fn from_str<T: FromJson>(s: &str) -> Result<T, &'static str> {
+    T::from_json(s)
+}
+pub fn from_slice<T: FromJson>(b: &[u8]) -> Result<T, &'static str> {
+    T::from_json(std::str::from_utf8(b).map_err(|_| "not UTF-8")?)
+}
+
 pub fn to_string(s: &str) -> Result<String, &'static str> {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
