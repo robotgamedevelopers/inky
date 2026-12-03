@@ -769,66 +769,77 @@ fn set_paged_lengths(eng: &Engine, lane: &Lane, end: usize) {
 
 /// A verify row's arithmetic does not depend on the rows beside it: greedy generation by 1-row verify steps and the
 /// same tokens re-verified 8 rows a step (chunks, task offsets, split partials and selected-block lists shared by
-/// the rows of one step) give the same logits bits, past the sparse activation. Holds on any Metal GPU.
+/// the rows of one step) give the same logits bits, past the sparse activation, in FP16 (`--exact`), KV8 and KV4
+/// (the serve default). Both lanes start from one prefill (`copy_lane`), so the tensor-core prefill attention of the
+/// default modes, which need not repeat its bits run to run, cannot tell them apart. Holds on any Metal GPU.
 #[test]
 #[ignore = "loads full Inkling-2-Mini GGUF on a Metal GPU"]
 fn sparse_verify_rows_are_bit_identical_however_many_share_a_step() {
     let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
     std::env::set_var("INK_NO_WARM", "1");
-    let _mode = crate::engine::ExactScope::set(true);
-    let ctx = 4096usize;
-    let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous).unwrap().into_engine(false, 1024).unwrap();
-    eng.ensure_batch(1024);
-    eng.set_sparse_anchors(4);
-    eng.set_sparse_topk(Some(4));
-    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
-    let mut prompt = tk.encode("Explain this code.\n", true);
-    prompt.extend(tk.encode(include_str!("../blocks.rs"), false));
-    prompt.truncate(1700);
-    let pf_end = prompt.len() - 1;
-    assert!(!eng.sparse_plan_at(pf_end).passthrough);
-    let lane_at = || {
-        let lane = Lane::new(&eng);
-        eng.on(&lane).reserve(ctx, false);
-        eng.on(&lane).set_tokens(0, &prompt);
+    const N: usize = 48;
+    let mut failures = Vec::new();
+    for mode in [crate::blocks::KvMode::Fp16, crate::blocks::KvMode::Kv8, crate::blocks::KvMode::Kv4] {
+        let _exact = crate::engine::ExactScope::set(mode == crate::blocks::KvMode::Fp16);
+        let ctx = 4096usize;
+        let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous).unwrap().into_engine_mode(mode, 1024).unwrap();
+        eng.ensure_batch(1024);
+        eng.set_sparse_anchors(4);
+        eng.set_sparse_topk(Some(4));
+        let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+        let mut prompt = tk.encode("Explain this code.\n", true);
+        prompt.extend(tk.encode(include_str!("../blocks.rs"), false));
+        prompt.truncate(1700);
+        let pf_end = prompt.len() - 1;
+        assert!(!eng.sparse_plan_at(pf_end).passthrough);
+        let new_lane = || {
+            let lane = Lane::new(&eng);
+            eng.on(&lane).reserve(ctx, false);
+            eng.on(&lane).set_tokens(0, &prompt);
+            lane
+        };
+        let src = new_lane();
         for (p, t) in [(0usize, 1024usize), (1024, pf_end - 1024)] {
             let cb = eng.gpu.cmd();
-            eng.encode_spans(&cb, &[Span { lane: &lane, p0: p, t }], false, false);
+            eng.encode_spans(&cb, &[Span { lane: &src, p0: p, t }], false, false);
             cb.commit();
             eng.wait_step(&cb, "prefill", p).unwrap();
         }
-        lane
-    };
-    const N: usize = 48;
-    let a = lane_at();
-    let mut toks = vec![prompt[pf_end]];
-    let mut chain = Vec::new();
-    for pos in pf_end..pf_end + N {
-        let cb = eng.gpu.cmd();
-        eng.encode_verify(&cb, &[Span { lane: &a, p0: pos, t: 1 }], 0);
-        cb.commit();
-        eng.wait_step(&cb, "verify 1", pos).unwrap();
-        let lg = eng.span_logits(0).to_vec();
-        eng.rollback_verify(&a, 0, 1);
-        let t = crate::sampler::checked_argmax(&lg).unwrap();
-        eng.on(&a).set_tokens(pos + 1, &[t]);
-        toks.push(t);
-        chain.push(lg);
-    }
-    let b = lane_at();
-    let mut differ = Vec::new();
-    for p0 in (pf_end..pf_end + N).step_by(8) {
-        eng.on(&b).set_tokens(p0, &toks[p0 - pf_end..p0 - pf_end + 8]);
-        let cb = eng.gpu.cmd();
-        eng.encode_verify(&cb, &[Span { lane: &b, p0, t: 8 }], 7);
-        cb.commit();
-        eng.wait_step(&cb, "verify 8", p0).unwrap();
-        for r in 0..8 {
-            if *eng.span_logits(r) != *chain[p0 - pf_end + r] {
-                differ.push(p0 + r);
-            }
+        let (a, b) = (new_lane(), new_lane());
+        eng.copy_lane(&src, &a);
+        eng.copy_lane(&src, &b);
+        let mut toks = vec![prompt[pf_end]];
+        let mut chain = Vec::new();
+        for pos in pf_end..pf_end + N {
+            let cb = eng.gpu.cmd();
+            eng.encode_verify(&cb, &[Span { lane: &a, p0: pos, t: 1 }], 0);
+            cb.commit();
+            eng.wait_step(&cb, "verify 1", pos).unwrap();
+            let lg = eng.span_logits(0).to_vec();
+            eng.rollback_verify(&a, 0, 1);
+            let t = crate::sampler::checked_argmax(&lg).unwrap();
+            eng.on(&a).set_tokens(pos + 1, &[t]);
+            toks.push(t);
+            chain.push(lg);
         }
-        eng.rollback_verify(&b, 0, 8);
+        let mut differ = Vec::new();
+        for p0 in (pf_end..pf_end + N).step_by(8) {
+            eng.on(&b).set_tokens(p0, &toks[p0 - pf_end..p0 - pf_end + 8]);
+            let cb = eng.gpu.cmd();
+            eng.encode_verify(&cb, &[Span { lane: &b, p0, t: 8 }], 7);
+            cb.commit();
+            eng.wait_step(&cb, "verify 8", p0).unwrap();
+            for r in 0..8 {
+                if *eng.span_logits(r) != *chain[p0 - pf_end + r] {
+                    differ.push(p0 + r);
+                }
+            }
+            eng.rollback_verify(&b, 0, 8);
+        }
+        eprintln!("[sparse_verify_invariance {mode:?}] {} of {N} rows differ", differ.len());
+        if !differ.is_empty() {
+            failures.push(format!("{mode:?}: 8-row verify rows differ from 1-row verify rows at {differ:?}"));
+        }
     }
-    assert!(differ.is_empty(), "8-row verify rows differ from 1-row verify rows at {differ:?}");
+    assert!(failures.is_empty(), "{failures:#?}");
 }
