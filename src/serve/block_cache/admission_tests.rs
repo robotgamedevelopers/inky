@@ -167,7 +167,7 @@ fn an_ssd_restore_cannot_spend_the_slots_reserved_for_a_cold_producer() {
     cache.spilled_tree.retain_start(tip.unwrap()).unwrap();
     cache.spilled_starts.insert(
         spill_id,
-        SpilledStart {
+        Arc::new(SpilledStart {
             namespace: 0,
             pos: 8192,
             reasons: EVERY,
@@ -175,7 +175,7 @@ fn an_ssd_restore_cannot_spend_the_slots_reserved_for_a_cold_producer() {
             entries: Vec::new(),
             toks: prompt[..8192].to_vec(),
             last_used_tick: 0,
-        },
+        }),
     );
     assert!(!cache.can_admit(&pools, &active, 1, &prompt, 1, 2048));
 }

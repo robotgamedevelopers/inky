@@ -9,7 +9,8 @@ use crate::blocks::{BlockEntry, BlockIndex, BlockKind, BlockPool, BlockPools, Bl
 use crate::engine::EXT;
 use crate::prefix::{BlockHandles, EntryTree, PrefixTree, SealedId};
 use crate::spill::{
-    read_block_from_dir, RawDiskRead, ReadOutcome, Sha256, SpillBlockKind, SpillKey, SpillStore, WriteOutcome,
+    read_block_from_dir, unlink_block_in_dir, RawDiskRead, RawDiskWrite, ReadOutcome, Sha256, SpillBlockKind,
+    SpillBytes, SpillIo, SpillIoDone, SpillKey, SpillStore, SpillWriter,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -54,8 +55,16 @@ pub const DEFAULT_MAX_APPROX_STARTS_PER_SCOPE: usize = 2048;
 
 /// Default wall-clock deadline for spilling one checkpoint to `--spill-dir` (aligned with
 /// `DEFAULT_GPU_STEP_TIMEOUT` / `DEFAULT_SCHEDULER_STALL_THRESHOLD` so multi-block fsyncs on
-/// large checkpoints or virtualized CI runners do not prematurely abort mid-spill).
+/// large checkpoints or virtualized CI runners do not prematurely abort mid-spill). With the spill writer
+/// thread it runs from the moment the checkpoint is queued, and bounds how long a spill can hold its blocks.
 pub const DEFAULT_SPILL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default cap on the bytes of spill writes queued for the spill writer thread and not yet on disk. Those
+/// blocks stay allocated until their write lands, so this is also the most pool memory spills can hold back at
+/// once. A checkpoint that does not fit is dropped unspilled and counted, never waited for. Not measured: 2 GiB
+/// is one 123K-token `--kv8` checkpoint, and about what the old synchronous spill could write inside its 30 s
+/// deadline. `serve` lowers it to a sixteenth of the `Full` pool on a small pool.
+pub const DEFAULT_SPILL_WRITE_QUEUE_BYTES: u64 = 2 << 30;
 
 /// Leading SWA + `cs` boundary ramp (`16` blocks = `1,024` tokens = `EXT`) prefilled normally at
 /// `[s_start .. stitch_start)` before switching to stitched `Full` K/V blocks: ensures all 40 SWA
@@ -258,6 +267,23 @@ pub struct CacheStats {
     pub spill_reads_miss: u64,
     pub spill_bytes_read: u64,
     pub spill_read_us_total: u64,
+    /// Block and recurrent-state writes handed to the spill writer.
+    pub spill_writes_queued: u64,
+    /// Writes never handed over because the spill write queue was full; their start was dropped unspilled.
+    pub spill_writes_dropped_queue_full: u64,
+    /// Writes handed over and neither landed nor cancelled yet (a gauge), and their bytes.
+    pub spill_writes_pending: u64,
+    pub spill_write_bytes_pending: u64,
+    /// Starts evicted for spilling that never reached disk, whatever the cause: queue full, disk budget,
+    /// deadline, write error, shutdown, or nothing spillable. `starts_spilled` counts the ones that did.
+    pub spill_starts_dropped: u64,
+    /// Starts whose spill is queued or being written (a gauge).
+    pub spill_starts_pending: u64,
+    /// Spill disk operations that failed on the writer: a block write, an unlink, an index write.
+    pub spill_io_errors: u64,
+    /// Time the scheduler thread spent evicting start points: the sum, and the longest single eviction.
+    pub evict_us_total: u64,
+    pub evict_us_max: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -702,6 +728,124 @@ struct SpilledStart {
     entries: Vec<(BlockKind, BlockIndex, SpillKey)>,
     toks: Vec<u32>,
     last_used_tick: u64,
+}
+
+/// What `spill-index.bin` is built from: the header fields and every spilled start as of one moment. The
+/// starts are shared, not copied, so taking this costs the scheduler nothing per token; the writer builds
+/// and hashes the image ([`SpillIndexSnapshot::into_bytes`]).
+struct SpillIndexSnapshot {
+    kvb: u32,
+    next_spill_id: u64,
+    tick: u64,
+    full_attn_budget: u64,
+    model_fingerprint: u64,
+    records: Vec<(u64, Arc<SpilledStart>)>,
+}
+
+impl SpillIndexSnapshot {
+    /// The crash-safe index image (pure-Rust binary format protected by `Sha256`, zero external crates).
+    ///
+    /// Never longer than `max_len`. `load_spill_index_on_open` reads at most `MAX_SPILL_INDEX_BYTES`, takes a
+    /// longer file for a corrupt one and removes every spill block, so the least recently used starts are left
+    /// out of the image until it fits. This run still restores them; the next open sweeps their blocks.
+    fn into_bytes(mut self, max_len: usize) -> Vec<u8> {
+        self.records.retain(|(_, sp)| sp.toks.len() == sp.pos && sp.pos > 0 && sp.pos.is_multiple_of(BLOCK));
+        self.records.sort_by_key(|(id, sp)| (sp.last_used_tick, *id));
+        let mut room = max_len.saturating_sub(SPILL_INDEX_PREFIX_LEN + 8 + 32);
+        let mut first_kept = self.records.len();
+        while first_kept > 0 {
+            let sp = &self.records[first_kept - 1].1;
+            let record_len = 46 + 4 * sp.toks.len() + 4 + 14 * sp.entries.len();
+            if record_len > room {
+                break;
+            }
+            room -= record_len;
+            first_kept -= 1;
+        }
+        self.records.drain(..first_kept);
+
+        let mut payload = Vec::new();
+        for (id, sp) in &self.records {
+            payload.extend_from_slice(&id.to_le_bytes());
+            payload.extend_from_slice(&sp.namespace.to_le_bytes());
+            payload.extend_from_slice(&(sp.pos as u64).to_le_bytes());
+            payload.push(sp.reasons);
+            payload.extend_from_slice(&sp.last_used_tick.to_le_bytes());
+            payload.push(sp.cs_key.kind as u8);
+            payload.extend_from_slice(&sp.cs_key.id.to_le_bytes());
+            payload.extend_from_slice(&(sp.toks.len() as u32).to_le_bytes());
+            for &t in &sp.toks {
+                payload.extend_from_slice(&t.to_le_bytes());
+            }
+            payload.extend_from_slice(&(sp.entries.len() as u32).to_le_bytes());
+            for &(kind, bi, sk) in &sp.entries {
+                payload.push(kind_idx(kind) as u8);
+                payload.extend_from_slice(&bi.get().to_le_bytes());
+                payload.push(sk.kind as u8);
+                payload.extend_from_slice(&sk.id.to_le_bytes());
+            }
+        }
+        let valid_count = self.records.len() as u32;
+
+        let mut header = [0u8; SPILL_INDEX_HEADER_LEN];
+        header[0..8].copy_from_slice(&SPILL_INDEX_MAGIC);
+        header[8..12].copy_from_slice(&SPILL_INDEX_VERSION.to_le_bytes());
+        header[12..16].copy_from_slice(&self.kvb.to_le_bytes());
+        header[16..24].copy_from_slice(&self.next_spill_id.to_le_bytes());
+        header[24..32].copy_from_slice(&self.tick.to_le_bytes());
+        header[32..36].copy_from_slice(&valid_count.to_le_bytes());
+        header[36..44].copy_from_slice(&self.full_attn_budget.to_le_bytes());
+        header[44..52].copy_from_slice(&self.model_fingerprint.to_le_bytes());
+        let payload_len = payload.len() as u64;
+
+        let mut hasher = Sha256::new();
+        hasher.update(&header[0..SPILL_INDEX_PREFIX_LEN]);
+        hasher.update(&payload_len.to_le_bytes());
+        hasher.update(&payload);
+        let digest = hasher.finalize();
+
+        let mut full = Vec::with_capacity(SPILL_INDEX_HEADER_LEN + 8 + payload.len());
+        full.extend_from_slice(&header[0..SPILL_INDEX_PREFIX_LEN]);
+        full.extend_from_slice(&payload_len.to_le_bytes());
+        full.extend_from_slice(&digest);
+        full.extend_from_slice(&payload);
+        full
+    }
+}
+
+/// Where an owner's prior-turn record pointed at a start that is now being spilled: once the spill lands, the
+/// record points at the spilled start instead. `seq` names the record, which may be replaced meanwhile.
+struct PriorFixup {
+    owner: u64,
+    seq: u64,
+    tip: bool,
+    prompt_tip: bool,
+}
+
+/// An evicted start whose spill is on its way to disk: the [`SpilledStart`] it becomes when every key it names
+/// has landed, and what to undo if one does not.
+struct PendingSpill {
+    start: SpilledStart,
+    prior_fixups: Vec<PriorFixup>,
+    claimed_keys: Vec<SpillKey>,
+    /// The spilled start a restore was reading when its need for slots evicted this one, and that start's
+    /// keys: the commit must neither trim the one nor evict the others.
+    shield: Option<(u64, Vec<SpillKey>)>,
+    /// Keys not yet on disk: this spill's own writes, and writes an earlier spill queued for a shared block.
+    waiting: usize,
+    deadline_ms: u64,
+}
+
+/// One block or recurrent-state write handed to the spill writer and not yet landed.
+struct PendingWrite {
+    job: u64,
+    bytes: u64,
+    /// The pool slot the writer reads. One reference on it, the write pin, is held from the moment the write is
+    /// queued until its result arrives or its job is cancelled before the writer took it, so the slot cannot be
+    /// taken again while it is being read. `None` for recurrent state, whose bytes the job owns.
+    pin: Option<(BlockKind, Slot)>,
+    /// Spills that need this key. Empty: the write is in flight but every spill that wanted it has given up.
+    waiters: Vec<u64>,
 }
 
 // Preserve the source files and shorter resident match while making room for a restore.
@@ -1730,8 +1874,22 @@ pub struct ServeBlockCache {
     tick: u64,
     stats: CacheStats,
     spill_store: Option<SpillStore>,
+    /// The queue of spill disk work and its thread, once anything has been queued.
+    spill_writer: Option<SpillWriter>,
+    /// True (the default): spill disk work runs on the calling thread, inside the eviction that asked for it,
+    /// and has landed when that eviction returns. `serve` turns it off ([`ServeBlockCache::spill_in_background`]):
+    /// evictions then only queue the work, and [`ServeBlockCache::poll_spill_writes`] collects what landed.
+    spill_inline: bool,
+    pending_spills: HashMap<u64, PendingSpill>,
+    pending_writes: HashMap<SpillKey, PendingWrite>,
+    spill_queue_bytes: u64,
+    max_spill_queue_bytes: u64,
+    spill_index_dirty: bool,
+    spill_index_in_flight: bool,
+    /// The longest index image `persist_spill_index` writes: `MAX_SPILL_INDEX_BYTES`, what a load will read.
+    spill_index_max_bytes: usize,
     spilled_tree: PrefixTree<u64>,
-    spilled_starts: HashMap<u64, SpilledStart>,
+    spilled_starts: HashMap<u64, Arc<SpilledStart>>,
     spilled_tips: HashMap<u64, SealedId>,
     spill_key_owners: HashMap<SpillKey, Vec<u64>>,
     entry_spill_keys: HashMap<(u8, u32, u32), SpillKey>,
@@ -1806,6 +1964,15 @@ impl ServeBlockCache {
             tick: 0,
             stats: CacheStats::default(),
             spill_store: None,
+            spill_writer: None,
+            spill_inline: true,
+            pending_spills: HashMap::new(),
+            pending_writes: HashMap::new(),
+            spill_queue_bytes: 0,
+            max_spill_queue_bytes: u64::MAX,
+            spill_index_dirty: false,
+            spill_index_in_flight: false,
+            spill_index_max_bytes: MAX_SPILL_INDEX_BYTES,
             spilled_tree: PrefixTree::new(),
             spilled_starts: HashMap::new(),
             spilled_tips: HashMap::new(),
@@ -1913,6 +2080,15 @@ impl ServeBlockCache {
             return clk.load(Ordering::Relaxed);
         }
         self.clock_origin.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    /// The same clock in microseconds, for timing the scheduler's own work.
+    fn now_us(&self) -> u64 {
+        #[cfg(any(test, standalone_blocks))]
+        if let Some(clk) = &self.test_clock_ms {
+            return clk.load(Ordering::Relaxed).saturating_mul(1000);
+        }
+        self.clock_origin.elapsed().as_micros().min(u64::MAX as u128) as u64
     }
 
     fn alloc_owner_turn(&mut self) -> u64 {
@@ -2409,6 +2585,92 @@ impl ServeBlockCache {
         self.spill_store.as_ref()
     }
 
+    /// From now on an eviction only queues its spill: the blocks are written by the spill writer thread, at
+    /// most `max_queue_bytes` of them waiting at once, and [`ServeBlockCache::poll_spill_writes`] collects what
+    /// landed. The scheduler never waits for the disk. Without this call (tests, the trace tools) a spill is
+    /// written inside the eviction, as it always was.
+    pub fn spill_in_background(&mut self, max_queue_bytes: u64) {
+        let Some(store) = self.spill_store.as_ref() else {
+            return;
+        };
+        let wake = self.shared_wake.clone();
+        let writer = self.spill_writer.get_or_insert_with(|| SpillWriter::new(store.dir(), store.kvb()));
+        writer.start_thread(Arc::new(move || wake.notify()));
+        self.spill_inline = false;
+        self.max_spill_queue_bytes = max_queue_bytes;
+    }
+
+    /// Queue spills as [`ServeBlockCache::spill_in_background`] does, with no writer thread: the queued work
+    /// runs only when the test calls [`ServeBlockCache::run_spill_writer_for_test`].
+    #[cfg(test)]
+    pub(crate) fn spill_by_hand_for_test(&mut self, max_queue_bytes: u64) {
+        self.spill_inline = false;
+        self.max_spill_queue_bytes = max_queue_bytes;
+    }
+
+    /// Run up to `max` queued spill jobs, as the writer thread would. Their results wait for the next
+    /// [`ServeBlockCache::poll_spill_writes`].
+    #[cfg(test)]
+    pub(crate) fn run_spill_writer_for_test(&mut self, max: usize) -> usize {
+        self.spill_writer.as_ref().map_or(0, |w| w.run_queued(max))
+    }
+
+    /// A fake slow disk: every block write advances the test clock by `ms_per_write`.
+    #[cfg(test)]
+    pub(crate) fn set_spill_write_cost_for_test(&mut self, ms_per_write: u64) {
+        let clock = self.test_clock_ms.clone().expect("set_test_clock_ms first");
+        let store = self.spill_store.as_ref().expect("a spill store");
+        let writer = self.spill_writer.get_or_insert_with(|| SpillWriter::new(store.dir(), store.kvb()));
+        writer.set_block_hook(Some(Arc::new(move |_| {
+            clock.fetch_add(ms_per_write, Ordering::Relaxed);
+        })));
+    }
+
+    /// True while a spill write holds pool blocks that come back when it lands: a lane that found the pool
+    /// exhausted can still be served, so it defers instead of failing.
+    pub fn spill_writes_hold_blocks(&self) -> bool {
+        self.pending_writes.values().any(|w| w.pin.is_some())
+    }
+
+    /// True while the spill writer owes a result: something for [`ServeBlockCache::poll_spill_writes`] to
+    /// collect soon, even with every lane idle.
+    pub fn has_pending_spill_io(&self) -> bool {
+        !self.pending_writes.is_empty() || self.spill_index_in_flight || self.spill_index_dirty
+    }
+
+    fn push_spill_io(&mut self, job: SpillIo, urgent: bool) -> u64 {
+        let store = self.spill_store.as_ref().expect("spill I/O requires an open store");
+        let writer = self.spill_writer.get_or_insert_with(|| SpillWriter::new(store.dir(), store.kvb()));
+        writer.push(job, urgent)
+    }
+
+    /// Delete block `key`, which no spilled start names any more. Inline, the file is unlinked here; otherwise
+    /// the index forgets it now and the spill writer unlinks it.
+    fn drop_spill_block(&mut self, key: SpillKey) {
+        let Some(store) = self.spill_store.as_mut() else {
+            return;
+        };
+        if self.spill_inline {
+            store.remove_block(key);
+            return;
+        }
+        store.forget_block_owing_unlink(key);
+        self.push_spill_io(SpillIo::Unlink { key }, true);
+    }
+
+    /// Unlink blocks the disk budget already dropped from the index (`reserve_write`, `evict_lru_to_fit_owing_unlinks`).
+    fn unlink_owed_spill_blocks(&mut self, keys: Vec<SpillKey>) {
+        for key in keys {
+            if self.spill_inline {
+                if let Some(store) = self.spill_store.as_ref() {
+                    let _ = unlink_block_in_dir(store.dir(), key);
+                }
+            } else {
+                self.push_spill_io(SpillIo::Unlink { key }, true);
+            }
+        }
+    }
+
     fn pin_inflight_restore_keys(&mut self, spill_id: u64, keys: &[SpillKey]) {
         self.in_flight_restore_spills.insert(spill_id);
         for &k in keys {
@@ -2431,77 +2693,57 @@ impl ServeBlockCache {
         }
     }
 
+    /// Keys the disk budget must not evict: blocks a restore is reading, and blocks a pending spill reuses.
     fn protected_spill_keys(&self, extra: Option<&RestoreSource>) -> HashSet<SpillKey> {
         let mut out: HashSet<SpillKey> = self.in_flight_restore_keys.keys().copied().collect();
         if let Some(source) = extra {
             out.extend(source.keys.iter().copied());
         }
+        for pending in self.pending_spills.values() {
+            out.extend(pending.claimed_keys.iter().copied());
+        }
         out
     }
 
-    /// Persist `self.spilled_starts` crash-safely to `spill-index.bin` (pure-Rust binary format
-    /// protected by `Sha256`, zero external crates).
+    fn spill_index_snapshot(&self) -> Option<SpillIndexSnapshot> {
+        let store = self.spill_store.as_ref()?;
+        Some(SpillIndexSnapshot {
+            kvb: store.kvb(),
+            next_spill_id: self.next_spill_id,
+            tick: self.tick,
+            full_attn_budget: self.spill_full_attn_budget,
+            model_fingerprint: self.spill_model_fingerprint,
+            records: self.spilled_starts.iter().map(|(&id, sp)| (id, sp.clone())).collect(),
+        })
+    }
+
+    /// Persist `self.spilled_starts` crash-safely to `spill-index.bin`. Inline, it is written here. Otherwise it
+    /// is only marked stale, and [`ServeBlockCache::poll_spill_writes`] hands the spill writer one image at a time.
     fn persist_spill_index(&mut self) {
-        let Some(store) = self.spill_store.as_ref() else {
+        if !self.spill_inline {
+            self.spill_index_dirty = self.spill_store.is_some();
+            return;
+        }
+        let Some(snapshot) = self.spill_index_snapshot() else {
             return;
         };
-        let kvb = store.kvb();
-        let mut records: Vec<(u64, &SpilledStart)> = self.spilled_starts.iter().map(|(&id, sp)| (id, sp)).collect();
-        records.sort_by_key(|&(id, sp)| (sp.last_used_tick, id));
-
-        let mut payload = Vec::new();
-        for (id, sp) in &records {
-            if sp.toks.len() != sp.pos || sp.pos == 0 || !sp.pos.is_multiple_of(BLOCK) {
-                continue;
-            }
-            payload.extend_from_slice(&id.to_le_bytes());
-            payload.extend_from_slice(&sp.namespace.to_le_bytes());
-            payload.extend_from_slice(&(sp.pos as u64).to_le_bytes());
-            payload.push(sp.reasons);
-            payload.extend_from_slice(&sp.last_used_tick.to_le_bytes());
-            payload.push(sp.cs_key.kind as u8);
-            payload.extend_from_slice(&sp.cs_key.id.to_le_bytes());
-            payload.extend_from_slice(&(sp.toks.len() as u32).to_le_bytes());
-            for &t in &sp.toks {
-                payload.extend_from_slice(&t.to_le_bytes());
-            }
-            payload.extend_from_slice(&(sp.entries.len() as u32).to_le_bytes());
-            for &(kind, bi, sk) in &sp.entries {
-                payload.push(kind_idx(kind) as u8);
-                payload.extend_from_slice(&bi.get().to_le_bytes());
-                payload.push(sk.kind as u8);
-                payload.extend_from_slice(&sk.id.to_le_bytes());
-            }
+        let image = snapshot.into_bytes(self.spill_index_max_bytes);
+        if self.spill_store.as_ref().is_some_and(|store| store.write_index_bytes(&image).is_err()) {
+            self.stats.spill_io_errors += 1;
         }
-        let valid_count = records
-            .iter()
-            .filter(|(_, sp)| sp.toks.len() == sp.pos && sp.pos > 0 && sp.pos.is_multiple_of(BLOCK))
-            .count() as u32;
+    }
 
-        let mut header = [0u8; SPILL_INDEX_HEADER_LEN];
-        header[0..8].copy_from_slice(&SPILL_INDEX_MAGIC);
-        header[8..12].copy_from_slice(&SPILL_INDEX_VERSION.to_le_bytes());
-        header[12..16].copy_from_slice(&kvb.to_le_bytes());
-        header[16..24].copy_from_slice(&self.next_spill_id.to_le_bytes());
-        header[24..32].copy_from_slice(&self.tick.to_le_bytes());
-        header[32..36].copy_from_slice(&valid_count.to_le_bytes());
-        header[36..44].copy_from_slice(&self.spill_full_attn_budget.to_le_bytes());
-        header[44..52].copy_from_slice(&self.spill_model_fingerprint.to_le_bytes());
-        let payload_len = payload.len() as u64;
-
-        let mut hasher = Sha256::new();
-        hasher.update(&header[0..SPILL_INDEX_PREFIX_LEN]);
-        hasher.update(&payload_len.to_le_bytes());
-        hasher.update(&payload);
-        let digest = hasher.finalize();
-        header[52..84].copy_from_slice(&digest);
-
-        let mut full = Vec::with_capacity(SPILL_INDEX_HEADER_LEN + 8 + payload.len());
-        full.extend_from_slice(&header[0..SPILL_INDEX_PREFIX_LEN]);
-        full.extend_from_slice(&payload_len.to_le_bytes());
-        full.extend_from_slice(&digest);
-        full.extend_from_slice(&payload);
-        let _ = store.write_index_bytes(&full);
+    fn flush_spill_index(&mut self) {
+        if !self.spill_index_dirty || self.spill_index_in_flight {
+            return;
+        }
+        let Some(snapshot) = self.spill_index_snapshot() else {
+            return;
+        };
+        self.spill_index_dirty = false;
+        self.spill_index_in_flight = true;
+        let max_len = self.spill_index_max_bytes;
+        self.push_spill_io(SpillIo::Index { build: Box::new(move || snapshot.into_bytes(max_len)) }, true);
     }
 
     fn load_spill_index_on_open(&mut self) {
@@ -2687,7 +2929,7 @@ impl ServeBlockCache {
                 kept_keys.insert(sk);
                 self.spill_key_owners.entry(sk).or_default().push(spill_id);
             }
-            self.spilled_starts.insert(spill_id, sp);
+            self.spilled_starts.insert(spill_id, Arc::new(sp));
         }
         self.next_spill_id = max_id;
         self.tick = self.tick.max(max_tick);
@@ -2720,26 +2962,58 @@ impl ServeBlockCache {
             evicted += 1;
         }
         let protected = self.protected_spill_keys(None);
-        let gc_evicted = if let Some(store) = self.spill_store.as_mut() {
-            if store.used_bytes() > store.max_bytes() {
-                store.evict_lru_to_fit(0, &protected)
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-        if !gc_evicted.is_empty() {
-            evicted += gc_evicted.len();
-            self.handle_disk_gc_evicted(&gc_evicted);
-            index_dirty = false; // handle_disk_gc_evicted persists index when needed
-        }
-        if index_dirty {
+        let (gc_evicted, starts_dropped) = self.settle_spill_budget(0, &protected);
+        evicted += gc_evicted;
+        if index_dirty || starts_dropped {
             self.persist_spill_index();
         }
         self.stats.spill_maint_passes += 1;
         self.stats.spill_maint_evictions += evicted as u64;
         evicted
+    }
+
+    /// Landed bytes that only spills still in flight own, `except` aside. They are on disk but are not yet part
+    /// of the budget: each such spill settles it when it commits, or unlinks its blocks when it fails.
+    fn in_flight_spill_bytes(&self, except: u64) -> u64 {
+        let Some(store) = self.spill_store.as_ref() else {
+            return 0;
+        };
+        let mut seen: HashSet<SpillKey> = HashSet::new();
+        let mut total = 0u64;
+        for (&id, pending) in &self.pending_spills {
+            if id == except {
+                continue;
+            }
+            for &sk in &pending.claimed_keys {
+                let in_flight_only = self
+                    .spill_key_owners
+                    .get(&sk)
+                    .is_some_and(|owners| owners.iter().all(|o| *o != except && self.pending_spills.contains_key(o)));
+                if in_flight_only && seen.insert(sk) {
+                    total = total.saturating_add(store.entry_bytes(sk).unwrap_or(0));
+                }
+            }
+        }
+        total
+    }
+
+    /// Bring the bytes on disk back under `--max-spill-bytes` (not counting what spills still in flight have
+    /// landed): evict LRU blocks outside `protected`, and the spilled starts that owned them. No index write.
+    /// Returns `(blocks evicted, whether a spilled start went with them)`.
+    fn settle_spill_budget(&mut self, except: u64, protected: &HashSet<SpillKey>) -> (usize, bool) {
+        let in_flight = self.in_flight_spill_bytes(except);
+        let inline = self.spill_inline;
+        let Some(store) = self.spill_store.as_mut() else {
+            return (0, false);
+        };
+        if store.used_bytes() <= store.max_bytes().saturating_add(in_flight) {
+            return (0, false);
+        }
+        let mut owed_unlinks = Vec::new();
+        let gc_evicted = store.settle_budget(in_flight, protected, (!inline).then_some(&mut owed_unlinks));
+        self.unlink_owed_spill_blocks(owed_unlinks);
+        let starts_dropped = self.drop_starts_of_gc_evicted(&gc_evicted);
+        (gc_evicted.len(), starts_dropped)
     }
 
     pub fn spilled_start_count(&self) -> usize {
@@ -2759,6 +3033,9 @@ impl ServeBlockCache {
             s.spill_bytes_read = ds.bytes_read;
             s.spill_read_us_total = ds.read_us_total;
         }
+        s.spill_writes_pending = self.pending_writes.len() as u64;
+        s.spill_write_bytes_pending = self.spill_queue_bytes;
+        s.spill_starts_pending = self.pending_spills.len() as u64;
         s
     }
 
@@ -3480,16 +3757,16 @@ impl ServeBlockCache {
                     self.entry_spill_keys.remove(&entry_key);
                 }
                 if delete_from_disk && !self.in_flight_restore_keys.contains_key(&sk) {
-                    if let Some(store) = self.spill_store.as_mut() {
-                        store.remove_block(sk);
-                    }
+                    self.drop_spill_block(sk);
                 }
             }
         }
         true
     }
 
-    fn handle_disk_gc_evicted(&mut self, evicted: &[SpillKey]) {
+    /// Forget blocks the disk budget evicted, and drop every spilled start that owned one. No index write.
+    /// Returns whether a spilled start was dropped. A pending spill's blocks are protected, so none is here.
+    fn drop_starts_of_gc_evicted(&mut self, evicted: &[SpillKey]) -> bool {
         let mut dirty = false;
         for &gk in evicted {
             if let Some(entry_key) = self.spill_key_to_entry.remove(&gk) {
@@ -3497,15 +3774,14 @@ impl ServeBlockCache {
             }
             if let Some(owners) = self.spill_key_owners.remove(&gk) {
                 for oid in owners {
+                    debug_assert!(!self.pending_spills.contains_key(&oid), "disk GC evicted a pending spill's block");
                     if self.remove_spilled_start_inner(oid, true) {
                         dirty = true;
                     }
                 }
             }
         }
-        if dirty {
-            self.persist_spill_index();
-        }
+        dirty
     }
 
     fn claim_spill_key(&mut self, spill_id: u64, sk: SpillKey, claimed: &mut Vec<SpillKey>) {
@@ -3516,32 +3792,106 @@ impl ServeBlockCache {
         }
     }
 
-    fn abort_spill_claims(&mut self, spill_id: u64, claimed: &[SpillKey]) {
+    fn forget_spill_key_mapping(&mut self, sk: SpillKey) {
+        if let Some(entry_key) = self.spill_key_to_entry.remove(&sk) {
+            self.entry_spill_keys.remove(&entry_key);
+        }
+    }
+
+    /// End a queued write that will never be read: drop its write pin and give back its reserved disk bytes.
+    /// Only for a write whose job the spill writer provably never took (`SpillWriter::cancel` removed it, or
+    /// `SpillWriter::stop` emptied the queue and joined the thread). A write the writer holds keeps its pin
+    /// until its result arrives: dropping it sooner lets the slot be taken again while it is being read.
+    fn release_pending_write(&mut self, pools: &mut BlockPools, sk: SpillKey) {
+        let Some(write) = self.pending_writes.remove(&sk) else {
+            return;
+        };
+        self.spill_queue_bytes = self.spill_queue_bytes.saturating_sub(write.bytes);
+        if let Some((kind, slot)) = write.pin {
+            pools.of_mut(kind).record_mut(slot).unwrap().drop_ref().expect("drop a cancelled spill write pin");
+        }
+        if let Some(store) = self.spill_store.as_mut() {
+            store.release_write_reservation(sk);
+        }
+    }
+
+    /// Give up `spill_id`'s claims. A block no other spill claims goes: unlinked if it is on disk, taken back
+    /// out of the spill writer's queue and unpinned if it still waits there. A block the writer already holds
+    /// is left to land, and `on_spill_block_written` unlinks it then unless a later spill has claimed it.
+    fn abort_spill_claims(&mut self, pools: &mut BlockPools, spill_id: u64, claimed: &[SpillKey]) {
         for &sk in claimed {
-            let remove_key = if let Some(owners) = self.spill_key_owners.get_mut(&sk) {
+            let mut cancel_job = None;
+            if let Some(write) = self.pending_writes.get_mut(&sk) {
+                write.waiters.retain(|&id| id != spill_id);
+                if write.waiters.is_empty() {
+                    cancel_job = Some(write.job);
+                }
+            }
+            let unowned = if let Some(owners) = self.spill_key_owners.get_mut(&sk) {
                 owners.retain(|&id| id != spill_id);
                 owners.is_empty()
             } else {
                 false
             };
-            if remove_key {
+            if unowned {
                 self.spill_key_owners.remove(&sk);
-                if let Some(entry_key) = self.spill_key_to_entry.remove(&sk) {
-                    self.entry_spill_keys.remove(&entry_key);
+            }
+            if let Some(job) = cancel_job {
+                if self.spill_writer.as_ref().is_some_and(|writer| writer.cancel(job)) {
+                    self.release_pending_write(pools, sk);
+                    if unowned {
+                        self.forget_spill_key_mapping(sk);
+                    }
                 }
-                if let Some(store) = self.spill_store.as_mut() {
-                    store.remove_block(sk);
+                continue;
+            }
+            if unowned && !self.pending_writes.contains_key(&sk) {
+                self.forget_spill_key_mapping(sk);
+                if !self.in_flight_restore_keys.contains_key(&sk) {
+                    self.drop_spill_block(sk);
                 }
             }
         }
     }
 
-    fn spill_retained_start(
+    /// The spilled start a trim to `max_spilled_starts` would drop next: the least recently used, never one a
+    /// restore is reading (`shield`, or any in flight).
+    fn oldest_trimmable_spilled_start(&self, shield: Option<u64>) -> Option<u64> {
+        self.spilled_starts
+            .iter()
+            .filter(|(id, _)| Some(**id) != shield && !self.in_flight_restore_spills.contains(id))
+            .min_by_key(|(_, sp)| (sp.last_used_tick, std::cmp::Reverse(sp.pos)))
+            .map(|(&id, _)| id)
+    }
+
+    /// Whether one more spilled start fits `max_spilled_starts`, trimming the oldest if it has to.
+    fn spilled_start_slot_available(&self, shield: Option<u64>) -> bool {
+        let over = (self.spilled_starts.len() + 1).saturating_sub(self.max_spilled_starts);
+        over == 0
+            || self
+                .spilled_starts
+                .keys()
+                .filter(|id| Some(**id) != shield && !self.in_flight_restore_spills.contains(id))
+                .count()
+                >= over
+    }
+
+    /// Start spilling the evicted start `st`. Nothing in the cold tier changes here and no file is touched: the
+    /// blocks already on disk, or on their way there for an earlier spill, are claimed; the rest are checked
+    /// against the spill write queue and the disk budget, pinned, and handed to the spill writer. The spill
+    /// commits in `commit_pending_spill` once every one has landed, and only there does an older spilled start
+    /// give way to it. `Some(spill_id)`: the spill is pending and has taken `st.cs` and `st.toks`. `None`: `st`
+    /// is not spilled and the cold tier is exactly as it was.
+    ///
+    /// The rule that a spill which does not land leaves the cold tier as it found it follows the fix to
+    /// `HotRamLruCache::alloc_for_logical` in Hellblazer/phlegethon commit 2541674 (GPL-3.0-or-later), which
+    /// applies it to a different structure; no code is shared.
+    fn queue_spill(
         &mut self,
-        pools: &BlockPools,
-        st: &RetainedStart,
+        pools: &mut BlockPools,
+        st: &mut RetainedStart,
         restore: Option<&RestoreSource>,
-    ) -> Option<SealedId> {
+    ) -> Option<u64> {
         if self.spill_store.is_none()
             || st.approx
             || self.max_spilled_starts == 0
@@ -3556,138 +3906,275 @@ impl ServeBlockCache {
             self.stats.spill_write_timeouts += 1;
             return None;
         }
-        let deadline = Instant::now() + self.spill_write_timeout;
         for &(kind, _, e) in &st.entries {
-            let pool = pools.of(kind);
-            if !self.entry_is_valid_kv(pools, kind, e) || pool.slot_raw_region(e.slot()).is_none() {
+            if !self.entry_is_valid_kv(pools, kind, e) || pools.of(kind).slot_raw_region(e.slot()).is_none() {
                 return None;
             }
+        }
+        let shield_spill = restore.map(|source| source.spill_id);
+        if !self.spilled_start_slot_available(shield_spill) {
+            return None;
         }
 
         let spill_id = self.next_spill_id;
         self.next_spill_id = self.next_spill_id.wrapping_add(1).max(1);
 
-        // Claim ownership of all reusable on-disk blocks BEFORE trimming `max_spilled_starts`,
-        // writing new blocks, or replacing an existing tip, so concurrent/interleaved eviction
-        // can never delete a `.blk` file that `spill_id` is reusing.
+        // Claim every block already on disk, or on its way there for an earlier spill, so no trim or disk GC
+        // before this spill commits can delete a `.blk` file it reuses.
         let mut protected = self.protected_spill_keys(restore);
         let mut claimed_keys: Vec<SpillKey> = Vec::with_capacity(st.entries.len() + 1);
-        let mut reusable_keys: HashSet<SpillKey> = HashSet::new();
+        let mut have: HashSet<SpillKey> = HashSet::new();
         for &(kind, _, e) in &st.entries {
             let ek = (kind_idx(kind) as u8, e.slot().get(), e.generation());
             if let Some(&sk) = self.entry_spill_keys.get(&ek) {
-                if self.spill_store.as_ref().is_some_and(|store| store.contains(sk)) {
+                let on_disk = self.spill_store.as_ref().is_some_and(|store| store.contains(sk));
+                if on_disk || self.pending_writes.contains_key(&sk) {
                     protected.insert(sk);
-                    reusable_keys.insert(sk);
+                    have.insert(sk);
                     self.claim_spill_key(spill_id, sk, &mut claimed_keys);
                 }
             }
         }
 
-        while self.spilled_starts.len() >= self.max_spilled_starts && self.max_spilled_starts > 0 {
-            let oldest = self
-                .spilled_starts
-                .iter()
-                .filter(|(id, _)| {
-                    !restore.is_some_and(|source| source.spill_id == **id)
-                        && !self.in_flight_restore_spills.contains(id)
-                })
-                .min_by_key(|(_, sp)| (sp.last_used_tick, std::cmp::Reverse(sp.pos)))
-                .map(|(&id, _)| id);
-            let Some(oid) = oldest else {
-                self.abort_spill_claims(spill_id, &claimed_keys);
-                return None;
-            };
-            self.remove_spilled_start(oid, true);
+        // What is left to write.
+        struct NewWrite {
+            kind: BlockKind,
+            slot: Slot,
+            generation: u32,
+            entry_key: (u8, u32, u32),
+            key: SpillKey,
+            bytes: u64,
         }
-
+        let mut new_writes: Vec<NewWrite> = Vec::new();
         let mut spilled_entries: Vec<(BlockKind, BlockIndex, SpillKey)> = Vec::with_capacity(st.entries.len());
-
+        let mut total_bytes = SpillStore::block_file_bytes(0, st.cs.len()).ok();
         for &(kind, bi, e) in &st.entries {
-            let ek = (kind_idx(kind) as u8, e.slot().get(), e.generation());
-            let (sk, is_new_key) = if let Some(&existing) = self.entry_spill_keys.get(&ek) {
-                (existing, false)
-            } else {
-                (self.alloc_spill_key(kind), true)
-            };
-            if !is_new_key
-                && reusable_keys.contains(&sk)
-                && self.spill_store.as_ref().is_some_and(|store| store.contains(sk))
-            {
-                spilled_entries.push((kind, bi, sk));
+            let entry_key = (kind_idx(kind) as u8, e.slot().get(), e.generation());
+            if let Some(&key) = self.entry_spill_keys.get(&entry_key).filter(|k| have.contains(k)) {
+                spilled_entries.push((kind, bi, key));
                 continue;
             }
-            if Instant::now() >= deadline {
-                self.stats.spill_write_timeouts += 1;
-                self.abort_spill_claims(spill_id, &claimed_keys);
-                return None;
-            }
-            let kv_bytes = match pools.of(kind).slot_bytes(e.slot()) {
-                Ok(b) => b,
-                Err(_) => {
-                    self.abort_spill_claims(spill_id, &claimed_keys);
-                    return None;
-                }
-            };
-            let write_res = self.spill_store.as_mut().expect("checked spill_store").write_block(
-                sk,
-                u64::from(e.generation()),
-                kv_bytes,
-                None,
-                &protected,
-            );
-            match write_res {
-                Ok((WriteOutcome::Written { .. }, gc_evicted)) => {
-                    self.handle_disk_gc_evicted(&gc_evicted);
-                    if is_new_key {
-                        self.entry_spill_keys.insert(ek, sk);
-                        self.spill_key_to_entry.insert(sk, ek);
-                    }
-                    protected.insert(sk);
-                    self.claim_spill_key(spill_id, sk, &mut claimed_keys);
-                    spilled_entries.push((kind, bi, sk));
-                }
-                Ok((WriteOutcome::OverBudget, gc_evicted)) => {
-                    self.handle_disk_gc_evicted(&gc_evicted);
-                    self.abort_spill_claims(spill_id, &claimed_keys);
-                    return None;
-                }
-                Err(_) => {
-                    self.abort_spill_claims(spill_id, &claimed_keys);
-                    return None;
-                }
-            }
+            let key = self.alloc_spill_key(kind);
+            spilled_entries.push((kind, bi, key));
+            let bytes = SpillStore::block_file_bytes(pools.of(kind).stride_bytes() as usize, 0).ok();
+            total_bytes = total_bytes.zip(bytes).map(|(total, bytes)| total.saturating_add(bytes));
+            new_writes.push(NewWrite {
+                kind,
+                slot: e.slot(),
+                generation: e.generation(),
+                entry_key,
+                key,
+                bytes: bytes.unwrap_or(0),
+            });
         }
+        let Some(total_bytes) = total_bytes else {
+            self.abort_spill_claims(pools, spill_id, &claimed_keys);
+            return None;
+        };
 
-        if Instant::now() >= deadline {
-            self.stats.spill_write_timeouts += 1;
-            self.abort_spill_claims(spill_id, &claimed_keys);
+        // The spill write queue is bounded: a spill that does not fit is dropped, never waited for.
+        if self.spill_queue_bytes.saturating_add(total_bytes) > self.max_spill_queue_bytes {
+            self.stats.spill_writes_dropped_queue_full += new_writes.len() as u64 + 1;
+            self.abort_spill_claims(pools, spill_id, &claimed_keys);
             return None;
         }
-        let cs_key = self.alloc_spill_key(BlockKind::Full);
-        let cs_res = self.spill_store.as_mut().expect("checked spill_store").write_block(
-            cs_key,
-            1,
-            &[],
-            Some(&st.cs),
-            &protected,
-        );
-        match cs_res {
-            Ok((WriteOutcome::Written { .. }, gc_evicted)) => {
-                self.handle_disk_gc_evicted(&gc_evicted);
-                protected.insert(cs_key);
-                self.claim_spill_key(spill_id, cs_key, &mut claimed_keys);
+        // The disk budget, before anything is written or evicted: the whole spill must fit once LRU disk GC
+        // has done all it may. The GC itself waits for the commit.
+        let fits = self.spill_store.as_ref().is_some_and(|store| {
+            let after = store.bytes_after_full_gc(&protected).saturating_add(store.reserved_bytes());
+            after.saturating_add(total_bytes) <= store.max_bytes()
+        });
+        if !fits {
+            if let Some(store) = self.spill_store.as_mut() {
+                store.note_over_budget_drop();
             }
-            Ok((WriteOutcome::OverBudget, gc_evicted)) => {
-                self.handle_disk_gc_evicted(&gc_evicted);
-                self.abort_spill_claims(spill_id, &claimed_keys);
-                return None;
-            }
-            Err(_) => {
-                self.abort_spill_claims(spill_id, &claimed_keys);
-                return None;
+            self.abort_spill_claims(pools, spill_id, &claimed_keys);
+            return None;
+        }
+
+        let timeout_ms = self.spill_write_timeout.as_millis().min(u128::from(u64::MAX)) as u64;
+        let deadline_ms = self.now_ms().saturating_add(timeout_ms);
+        let mut waiting = 0usize;
+        for sk in &claimed_keys {
+            if let Some(write) = self.pending_writes.get_mut(sk) {
+                write.waiters.push(spill_id);
+                waiting += 1;
             }
         }
+        for w in new_writes {
+            let pool = pools.of_mut(w.kind);
+            let (ptr, len) = pool.slot_raw_region(w.slot).expect("a spilled block has bytes");
+            // Held by this start alone, the block is free the moment its write lands: write it first.
+            let urgent = pool.record(w.slot).is_ok_and(|rec| rec.refs() == 1);
+            // The write pin. `release_pending_write` and `on_spill_block_written` are the only places it is dropped.
+            pool.record_mut(w.slot).unwrap().add_ref().expect("pin a block for its spill write");
+            if let Some(old_key) = self.entry_spill_keys.insert(w.entry_key, w.key) {
+                self.spill_key_to_entry.remove(&old_key);
+            }
+            self.spill_key_to_entry.insert(w.key, w.entry_key);
+            self.claim_spill_key(spill_id, w.key, &mut claimed_keys);
+            if let Some(store) = self.spill_store.as_mut() {
+                store.reserve_write(w.key, w.bytes);
+            }
+            let job = self.push_spill_io(
+                SpillIo::Block {
+                    key: w.key,
+                    generation: u64::from(w.generation),
+                    kv: SpillBytes::Pinned { ptr: ptr as *const u8, len },
+                    state: None,
+                    refuse_existing: true,
+                },
+                urgent,
+            );
+            self.pending_writes
+                .insert(w.key, PendingWrite { job, bytes: w.bytes, pin: Some((w.kind, w.slot)), waiters: vec![spill_id] });
+            self.spill_queue_bytes = self.spill_queue_bytes.saturating_add(w.bytes);
+            self.stats.spill_writes_queued += 1;
+            waiting += 1;
+        }
+
+        let cs_key = self.alloc_spill_key(BlockKind::Full);
+        let cs = std::mem::take(&mut st.cs);
+        let cs_bytes = SpillStore::block_file_bytes(0, cs.len()).unwrap_or(0);
+        self.claim_spill_key(spill_id, cs_key, &mut claimed_keys);
+        if let Some(store) = self.spill_store.as_mut() {
+            store.reserve_write(cs_key, cs_bytes);
+        }
+        let job = self.push_spill_io(
+            SpillIo::Block {
+                key: cs_key,
+                generation: 1,
+                kv: SpillBytes::Owned(Vec::new()),
+                state: Some(cs),
+                refuse_existing: true,
+            },
+            true,
+        );
+        self.pending_writes.insert(cs_key, PendingWrite { job, bytes: cs_bytes, pin: None, waiters: vec![spill_id] });
+        self.spill_queue_bytes = self.spill_queue_bytes.saturating_add(cs_bytes);
+        self.stats.spill_writes_queued += 1;
+        waiting += 1;
+
+        self.pending_spills.insert(
+            spill_id,
+            PendingSpill {
+                start: SpilledStart {
+                    namespace: st.namespace,
+                    pos: st.pos,
+                    reasons: st.reasons,
+                    cs_key,
+                    entries: spilled_entries,
+                    toks: std::mem::take(&mut st.toks),
+                    last_used_tick: st.last_used_tick,
+                },
+                prior_fixups: Vec::new(),
+                claimed_keys,
+                shield: restore.map(|source| (source.spill_id, source.keys.iter().copied().collect())),
+                waiting,
+                deadline_ms,
+            },
+        );
+        Some(spill_id)
+    }
+
+    /// The spill writer finished block `key`. Its write pin is dropped here, now that the writer is done with
+    /// the slot, and every spill waiting for the block moves on: to its commit when this was its last, to its
+    /// end when the write failed.
+    fn on_spill_block_written(&mut self, pools: &mut BlockPools, key: SpillKey, raw: RawDiskWrite) {
+        let Some(write) = self.pending_writes.remove(&key) else {
+            let landed = self.spill_store.as_mut().is_some_and(|store| store.apply_raw_write(key, raw).is_ok());
+            if !landed {
+                self.stats.spill_io_errors += 1;
+            } else if !self.spill_key_owners.contains_key(&key) {
+                self.forget_spill_key_mapping(key);
+                if !self.in_flight_restore_keys.contains_key(&key) {
+                    self.drop_spill_block(key);
+                }
+            }
+            return;
+        };
+        self.spill_queue_bytes = self.spill_queue_bytes.saturating_sub(write.bytes);
+        if let Some((kind, slot)) = write.pin {
+            pools.of_mut(kind).record_mut(slot).unwrap().drop_ref().expect("drop a landed spill write pin");
+        }
+        let landed = self.spill_store.as_mut().is_some_and(|store| store.apply_raw_write(key, raw).is_ok());
+        if !landed {
+            // Nothing of ours is at this key's path (a failed write removes its own temporary file), so the key
+            // is forgotten outright: dropping its spills below must not unlink whatever is there.
+            self.stats.spill_io_errors += 1;
+            self.spill_key_owners.remove(&key);
+            self.forget_spill_key_mapping(key);
+            for spill_id in write.waiters {
+                self.fail_pending_spill(pools, spill_id);
+            }
+            return;
+        }
+        if !self.spill_key_owners.contains_key(&key) {
+            // Every spill that wanted this block gave up while it was being written.
+            self.forget_spill_key_mapping(key);
+            if !self.in_flight_restore_keys.contains_key(&key) {
+                self.drop_spill_block(key);
+            }
+            return;
+        }
+        for spill_id in write.waiters {
+            let last = self.pending_spills.get_mut(&spill_id).is_some_and(|pending| {
+                pending.waiting = pending.waiting.saturating_sub(1);
+                pending.waiting == 0
+            });
+            if last {
+                self.commit_pending_spill(pools, spill_id);
+            }
+        }
+    }
+
+    /// Every key `spill_id` names is on disk: make it a spilled start. Only now does anything older give way to
+    /// it: the oldest spilled starts are trimmed to `max_spilled_starts`, LRU disk GC settles
+    /// `--max-spill-bytes`, and the index is persisted, once. A spill that cannot be kept after all is dropped
+    /// first, with the cold tier left as it was.
+    fn commit_pending_spill(&mut self, pools: &mut BlockPools, spill_id: u64) {
+        let Some(pending) = self.pending_spills.get(&spill_id) else {
+            return;
+        };
+        let shield_spill = pending.shield.as_ref().map(|(id, _)| *id);
+        // Still pending, so its own blocks are among the protected ones.
+        let mut protected = self.protected_spill_keys(None);
+        if let Some((_, keys)) = &pending.shield {
+            protected.extend(keys.iter().copied());
+        }
+        let in_flight = self.in_flight_spill_bytes(spill_id);
+        let (all_present, fits) = self.spill_store.as_ref().map_or((false, false), |store| {
+            let start = &pending.start;
+            let all_present = store.contains(start.cs_key) && start.entries.iter().all(|&(_, _, sk)| store.contains(sk));
+            (all_present, store.bytes_after_full_gc(&protected) <= store.max_bytes().saturating_add(in_flight))
+        });
+        if !all_present || !fits || !self.spilled_start_slot_available(shield_spill) {
+            if all_present && !fits {
+                if let Some(store) = self.spill_store.as_mut() {
+                    store.note_over_budget_drop();
+                }
+            }
+            self.fail_pending_spill(pools, spill_id);
+            return;
+        }
+        let pending = self.pending_spills.remove(&spill_id).expect("checked above");
+        let st = pending.start;
+
+        // The start's blocks are as recent as the start: a block reused from an earlier spill would otherwise
+        // keep its first write's LRU stamp, and disk GC would take it, and every start that shares it, first.
+        if let Some(store) = self.spill_store.as_mut() {
+            for &(_, _, sk) in &st.entries {
+                store.touch(sk);
+            }
+            store.touch(st.cs_key);
+        }
+        while self.spilled_starts.len() >= self.max_spilled_starts {
+            let Some(oldest) = self.oldest_trimmable_spilled_start(shield_spill) else {
+                break;
+            };
+            self.remove_spilled_start_inner(oldest, true);
+        }
+        self.settle_spill_budget(spill_id, &protected);
 
         let n_blocks = st.pos / BLOCK;
         let mut parent = None;
@@ -3699,7 +4186,7 @@ impl ServeBlockCache {
             parent = Some(id);
         }
         let tip = parent.expect("non-empty spilled blocks");
-        let final_spilled_tip = if self.spilled_tree.start_holders(tip) > 0 {
+        let spilled_tip = if self.spilled_tree.start_holders(tip) > 0 {
             if let Some(old_id) = self.spilled_tree.handle(tip) {
                 let _ = self.remove_spilled_start_inner(old_id, true);
             }
@@ -3712,33 +4199,153 @@ impl ServeBlockCache {
                     .expect("re-insert spilled block into spilled_tree");
                 p = Some(id);
             }
-            let new_tip = p.expect("non-empty spilled blocks");
-            let _ = self.spilled_tree.set_handle(new_tip, spill_id);
-            self.spilled_tree.retain_start(new_tip).expect("retain spilled start");
-            self.spilled_tips.insert(spill_id, new_tip);
-            new_tip
+            p.expect("non-empty spilled blocks")
         } else {
-            let _ = self.spilled_tree.set_handle(tip, spill_id);
-            self.spilled_tree.retain_start(tip).expect("retain spilled start");
-            self.spilled_tips.insert(spill_id, tip);
             tip
         };
-
-        self.spilled_starts.insert(
-            spill_id,
-            SpilledStart {
-                namespace: st.namespace,
-                pos: st.pos,
-                reasons: st.reasons,
-                cs_key,
-                entries: spilled_entries,
-                toks: st.toks.clone(),
-                last_used_tick: st.last_used_tick,
-            },
-        );
+        let _ = self.spilled_tree.set_handle(spilled_tip, spill_id);
+        self.spilled_tree.retain_start(spilled_tip).expect("retain spilled start");
+        self.spilled_tips.insert(spill_id, spilled_tip);
+        self.spilled_starts.insert(spill_id, Arc::new(st));
         self.stats.starts_spilled += 1;
+
+        for fixup in pending.prior_fixups {
+            if let Some(prior) = self.owner_prior.get_mut(&fixup.owner) {
+                if prior.seq == fixup.seq {
+                    if fixup.tip {
+                        prior.spilled_tip_id = Some(spilled_tip);
+                    }
+                    if fixup.prompt_tip {
+                        prior.spilled_prompt_tip_id = Some(spilled_tip);
+                    }
+                }
+            }
+        }
         self.persist_spill_index();
-        Some(final_spilled_tip)
+    }
+
+    /// `spill_id` will not reach disk (a failed write, its deadline, no room after all, shutdown): give up its
+    /// claims, count it, and settle the owners' prior-turn records as an unspilled eviction would have.
+    fn fail_pending_spill(&mut self, pools: &mut BlockPools, spill_id: u64) {
+        let Some(pending) = self.pending_spills.remove(&spill_id) else {
+            return;
+        };
+        self.abort_spill_claims(pools, spill_id, &pending.claimed_keys);
+        self.stats.spill_starts_dropped += 1;
+        for fixup in pending.prior_fixups {
+            if let Some(prior) = self.owner_prior.get_mut(&fixup.owner) {
+                if prior.seq == fixup.seq
+                    && prior.tip_id.is_some_and(|id| !self.tree.contains_node(id))
+                    && prior.spilled_tip_id.is_none_or(|stip| !self.spilled_tree.contains_node(stip))
+                {
+                    prior.tail_toks.clear();
+                }
+            }
+        }
+    }
+
+    fn collect_spill_results(&mut self, pools: &mut BlockPools) -> usize {
+        let mut collected = 0usize;
+        while let Some(done) = self.spill_writer.as_ref().and_then(|writer| writer.try_recv()) {
+            collected += 1;
+            match done {
+                SpillIoDone::Block { key, raw } => self.on_spill_block_written(pools, key, raw),
+                SpillIoDone::Unlink { result, .. } => {
+                    if result.is_err() {
+                        self.stats.spill_io_errors += 1;
+                    }
+                }
+                SpillIoDone::Index { result } => {
+                    self.spill_index_in_flight = false;
+                    if result.is_err() {
+                        self.stats.spill_io_errors += 1;
+                    }
+                }
+            }
+        }
+        collected
+    }
+
+    /// Collect what the spill writer has finished since the last call: landed blocks give their pool slots
+    /// back, spills whose last block landed commit, spills past their deadline are dropped, and a stale index
+    /// is handed to the writer. Never waits for the writer. Returns the number of results collected.
+    pub fn poll_spill_writes(&mut self, pools: &mut BlockPools) -> usize {
+        if self.spill_writer.is_none() {
+            return 0;
+        }
+        let collected = self.collect_spill_results(pools);
+        if !self.pending_spills.is_empty() {
+            let now_ms = self.now_ms();
+            let mut expired: Vec<u64> =
+                self.pending_spills.iter().filter(|(_, p)| now_ms >= p.deadline_ms).map(|(&id, _)| id).collect();
+            expired.sort_unstable();
+            for spill_id in expired {
+                self.stats.spill_write_timeouts += 1;
+                self.fail_pending_spill(pools, spill_id);
+            }
+        }
+        self.flush_spill_index();
+        collected
+    }
+
+    /// Inline spill: run what the eviction just queued on this thread and collect it, so the spill has landed
+    /// (or failed) before the eviction returns.
+    fn finish_spill_io_inline(&mut self, pools: &mut BlockPools) {
+        if !self.spill_inline {
+            return;
+        }
+        while self.spill_writer.as_ref().is_some_and(|writer| writer.run_queued(usize::MAX) > 0) {
+            self.collect_spill_results(pools);
+        }
+    }
+
+    /// Stop the spill writer for good. Queued writes are dropped unread and the one the writer holds is waited
+    /// for, so that no write pin outlives this call; what has landed is committed, every other pending spill is
+    /// counted as dropped, and the index is written. From here on spill disk work is inline.
+    fn stop_spill_writer(&mut self, pools: &mut BlockPools) {
+        let Some(writer) = self.spill_writer.as_mut() else {
+            return;
+        };
+        let dropped = writer.stop();
+        self.spill_inline = true;
+        self.collect_spill_results(pools);
+        self.spill_writer = None;
+        for job in dropped {
+            match job {
+                SpillIo::Block { key, .. } => {
+                    self.spill_key_owners.remove(&key);
+                    self.forget_spill_key_mapping(key);
+                    self.release_pending_write(pools, key);
+                }
+                SpillIo::Unlink { key } => {
+                    if let Some(store) = self.spill_store.as_ref() {
+                        if unlink_block_in_dir(store.dir(), key).is_err() {
+                            self.stats.spill_io_errors += 1;
+                        }
+                    }
+                }
+                SpillIo::Index { .. } => {
+                    self.spill_index_in_flight = false;
+                    self.spill_index_dirty = self.spill_store.is_some();
+                }
+            }
+        }
+        let unread: Vec<SpillKey> = self.pending_writes.keys().copied().collect();
+        for sk in unread {
+            self.spill_key_owners.remove(&sk);
+            self.forget_spill_key_mapping(sk);
+            self.release_pending_write(pools, sk);
+        }
+        let mut pending: Vec<u64> = self.pending_spills.keys().copied().collect();
+        pending.sort_unstable();
+        for spill_id in pending {
+            self.fail_pending_spill(pools, spill_id);
+        }
+        if self.spill_index_dirty || self.spill_index_in_flight {
+            self.spill_index_dirty = false;
+            self.spill_index_in_flight = false;
+            self.persist_spill_index();
+        }
     }
 
     fn try_restore_spilled_start(
@@ -4112,6 +4719,12 @@ impl ServeBlockCache {
         self.pin_inflight_restore_keys(spill_id, &protected_vec);
         for sid in victims {
             self.evict_start_inner(pools, sid, true, Some(&source), EvictCause::PoolPressure);
+        }
+        if self.evict_past_pending_spills(pools, need_win, need_full, in_ram.start, Some(&source)).is_err() {
+            Self::release_restore_refs(pools, held_reused);
+            self.unpin_inflight_restore_keys(spill_id, &protected_vec);
+            self.stats.restores_failed += 1;
+            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
         }
 
         let mut reserved_slots = Vec::with_capacity(disk_entries.len());
@@ -4605,7 +5218,8 @@ impl ServeBlockCache {
         restore: Option<&RestoreSource>,
         cause: EvictCause,
     ) -> bool {
-        let Some(st) = self.starts.remove(&sid) else {
+        let began_us = self.now_us();
+        let Some(mut st) = self.starts.remove(&sid) else {
             return false;
         };
         self.unindex_retained_start_for_stitch(sid, st.namespace, &st.toks);
@@ -4618,8 +5232,16 @@ impl ServeBlockCache {
             }
         }
         self.retained_host_bytes = self.retained_host_bytes.saturating_sub(st.host_bytes());
-        let spilled_tip = if allow_spill && self.spill_store.is_some() && !st.approx {
-            self.spill_retained_start(pools, &st, restore)
+        // A spill is only queued here: the blocks it has to write are pinned for the spill writer before this
+        // start's own references to them are dropped below, so none of them is free while it is being read.
+        // An evicted start that asked for a spill ends in exactly one of `starts_spilled` and
+        // `spill_starts_dropped`.
+        let queued_spill = if allow_spill && self.spill_store.is_some() && !st.approx {
+            let queued = self.queue_spill(pools, &mut st, restore);
+            if queued.is_none() {
+                self.stats.spill_starts_dropped += 1;
+            }
+            queued
         } else {
             None
         };
@@ -4634,21 +5256,21 @@ impl ServeBlockCache {
             }
         }
         self.tree.prune_unreferenced(sid);
+        // An owner's prior-turn record that named this start points at the spilled start once the spill has
+        // landed (`commit_pending_spill`); if it never lands, `fail_pending_spill` settles the record instead.
+        let mut prior_fixups: Vec<PriorFixup> = Vec::new();
         if let Some(owners) = self.prior_checkpoint_owners.get(&sid).cloned() {
             for owner in owners {
                 if let Some(p) = self.owner_prior.get_mut(&owner) {
-                    if let Some(stip) = spilled_tip {
-                        if p.tip_id == Some(sid) {
-                            p.spilled_tip_id = Some(stip);
-                        }
-                        if p.prompt_tip_id == Some(sid) {
-                            p.spilled_prompt_tip_id = Some(stip);
-                        }
+                    let (tip, prompt_tip) = (p.tip_id == Some(sid), p.prompt_tip_id == Some(sid));
+                    if queued_spill.is_some() && (tip || prompt_tip) {
+                        prior_fixups.push(PriorFixup { owner, seq: p.seq, tip, prompt_tip });
                     }
                     if p.prompt_tip_id == Some(sid) || p.reply_tip_id == Some(sid) {
                         p.evicted = true;
                     }
-                    if p.tip_id.is_some_and(|id| !self.tree.contains_node(id))
+                    if !(queued_spill.is_some() && tip)
+                        && p.tip_id.is_some_and(|id| !self.tree.contains_node(id))
                         && p.spilled_tip_id.is_none_or(|stip| !self.spilled_tree.contains_node(stip))
                     {
                         p.tail_toks.clear();
@@ -4659,6 +5281,9 @@ impl ServeBlockCache {
                 self.prior_checkpoint_owners.remove(&sid);
             }
         }
+        if let Some(pending) = queued_spill.and_then(|spill_id| self.pending_spills.get_mut(&spill_id)) {
+            pending.prior_fixups = prior_fixups;
+        }
         self.stats.start_points_evicted += 1;
         match cause {
             EvictCause::PoolPressure => self.stats.evictions_pool_pressure += 1,
@@ -4668,7 +5293,52 @@ impl ServeBlockCache {
             EvictCause::Shutdown => self.stats.evictions_shutdown += 1,
             EvictCause::Superseded => self.stats.evictions_superseded += 1,
         }
+        self.finish_spill_io_inline(pools);
+        let took_us = self.now_us().saturating_sub(began_us);
+        self.stats.evict_us_total = self.stats.evict_us_total.saturating_add(took_us);
+        self.stats.evict_us_max = self.stats.evict_us_max.max(took_us);
         true
+    }
+
+    /// Free `need_win` and `need_full` slots when the victims already evicted did not. A victim whose spill is
+    /// on its way to disk keeps the blocks being written until they land, so the pool is that much smaller for
+    /// a moment: evict further LRU starts until the slots are free, or until nothing more can be evicted
+    /// (`PoolExhausted`: the caller defers, and the slots come back as the writes land). With no spill write
+    /// pending the earlier eviction freed what `select_eviction_victims` said it would, and this does nothing.
+    fn evict_past_pending_spills(
+        &mut self,
+        pools: &mut BlockPools,
+        need_win: usize,
+        need_full: usize,
+        protected_start: Option<SealedId>,
+        restore: Option<&RestoreSource>,
+    ) -> Result<(), CacheError> {
+        while !self.pending_writes.is_empty() {
+            let victims = self.select_eviction_victims(pools, need_win, need_full, protected_start)?;
+            if victims.is_empty() {
+                break;
+            }
+            for sid in victims {
+                self.evict_start_inner(pools, sid, true, restore, EvictCause::PoolPressure);
+            }
+        }
+        Ok(())
+    }
+
+    /// Evict the LRU starts that free `need_win` and `need_full` slots (`select_eviction_victims`, then
+    /// `evict_past_pending_spills`).
+    fn evict_for_slots(
+        &mut self,
+        pools: &mut BlockPools,
+        need_win: usize,
+        need_full: usize,
+        protected_start: Option<SealedId>,
+    ) -> Result<(), CacheError> {
+        let victims = self.select_eviction_victims(pools, need_win, need_full, protected_start)?;
+        for sid in victims {
+            self.evict_start_inner(pools, sid, true, None, EvictCause::PoolPressure);
+        }
+        self.evict_past_pending_spills(pools, need_win, need_full, protected_start, None)
     }
 
     /// Evict `scope`'s least recently used approximate starts (never `protect`) while it holds more than
@@ -4767,11 +5437,12 @@ impl ServeBlockCache {
         }
         let need_win = usize::from(kind == BlockKind::Window);
         let need_full = usize::from(kind == BlockKind::Full);
-        let victims =
-            self.select_eviction_victims(pools, need_win, need_full, restore.and_then(|r| r.resident_start))?;
+        let protected_start = restore.and_then(|r| r.resident_start);
+        let victims = self.select_eviction_victims(pools, need_win, need_full, protected_start)?;
         for sid in victims {
             self.evict_start_inner(pools, sid, true, restore, EvictCause::PoolPressure);
         }
+        self.evict_past_pending_spills(pools, need_win, need_full, protected_start, restore)?;
         let Some(slot) = pools.of(kind).lowest_free() else {
             return Err(CacheError::PoolExhausted(kind));
         };
@@ -4886,6 +5557,14 @@ impl ServeBlockCache {
         if !deferred_after_eviction.is_empty() {
             for sid in victims {
                 self.evict_start_inner(pools, sid, true, None, EvictCause::PoolPressure);
+            }
+            let still_win = deferred_after_eviction.iter().filter(|(kind, _)| *kind == BlockKind::Window).count();
+            let still_full = deferred_after_eviction.len() - still_win;
+            if let Err(err) = self.evict_past_pending_spills(pools, still_win, still_full, None, None) {
+                for (rk, rbi) in newly_allocated.into_iter().rev() {
+                    tbl.clear_kind_entry(pools.of_mut(rk), rbi).expect("rollback newly allocated block entry");
+                }
+                return Err(err);
             }
             for (kind, bi) in deferred_after_eviction {
                 let Some(slot) = pools.of(kind).lowest_free() else {
@@ -5919,11 +6598,8 @@ impl ServeBlockCache {
         {
             return StitchStartOutcome::SourceGone;
         }
-        let Ok(victims) = self.select_eviction_victims(pools, need_win, n_stitch_blks, None) else {
+        if self.evict_for_slots(pools, need_win, n_stitch_blks, None).is_err() {
             return StitchStartOutcome::PoolBusy;
-        };
-        for v in victims {
-            self.evict_start_inner(pools, v, true, None, EvictCause::PoolPressure);
         }
         let mut reserved_slots: Vec<(Slot, u32)> = Vec::with_capacity(n_stitch_blks);
         for _ in 0..n_stitch_blks {
@@ -6059,14 +6735,12 @@ impl ServeBlockCache {
                         }
                     }
                     let need_win = usize::from(!missing_win_blks.is_empty());
-                    if valid_tbl && need_win > 0 && pools.window.lowest_free().is_none() {
-                        if let Ok(victims) = self.select_eviction_victims(pools, need_win, 0, None) {
-                            for v in victims {
-                                self.evict_start_inner(pools, v, true, None, EvictCause::PoolPressure);
-                            }
-                        } else {
-                            valid_tbl = false;
-                        }
+                    if valid_tbl
+                        && need_win > 0
+                        && pools.window.lowest_free().is_none()
+                        && self.evict_for_slots(pools, need_win, 0, None).is_err()
+                    {
+                        valid_tbl = false;
                     }
                     if !valid_tbl || (need_win > 0 && pools.window.lowest_free().is_none()) {
                         for (s, _) in ps.reserved_slots {
@@ -6210,13 +6884,8 @@ impl ServeBlockCache {
                     }
                     out
                 };
-                if need_win > 0 {
-                    let Ok(victims) = self.select_eviction_victims(pools, need_win, 0, Some(sid)) else {
-                        return StitchApplyOutcome::PoolBusy;
-                    };
-                    for v in victims {
-                        self.evict_start_inner(pools, v, true, None, EvictCause::PoolPressure);
-                    }
+                if need_win > 0 && self.evict_for_slots(pools, need_win, 0, Some(sid)).is_err() {
+                    return StitchApplyOutcome::PoolBusy;
                 }
                 self.tick += 1;
                 if let Some(st) = self.starts.get_mut(&sid) {
@@ -6268,11 +6937,8 @@ impl ServeBlockCache {
                     }
                     out
                 };
-                let Ok(victims) = self.select_eviction_victims(pools, need_win, n_stitch_blks, Some(sid)) else {
+                if self.evict_for_slots(pools, need_win, n_stitch_blks, Some(sid)).is_err() {
                     return StitchApplyOutcome::PoolBusy;
-                };
-                for v in victims {
-                    self.evict_start_inner(pools, v, true, None, EvictCause::PoolPressure);
                 }
                 self.tick += 1;
                 if let Some(st) = self.starts.get_mut(&sid) {
@@ -6328,11 +6994,8 @@ impl ServeBlockCache {
                 {
                     return StitchApplyOutcome::SourceGone;
                 }
-                let Ok(victims) = self.select_eviction_victims(pools, need_win, n_stitch_blks, None) else {
+                if self.evict_for_slots(pools, need_win, n_stitch_blks, None).is_err() {
                     return StitchApplyOutcome::PoolBusy;
-                };
-                for v in victims {
-                    self.evict_start_inner(pools, v, true, None, EvictCause::PoolPressure);
                 }
                 let mut staged_slots: Vec<(Slot, u32)> = Vec::with_capacity(n_stitch_blks);
                 for _ in 0..n_stitch_blks {
@@ -6535,8 +7198,8 @@ impl ServeBlockCache {
         tbl: &mut BlockTable,
         state: &mut LaneBlockState,
     ) -> usize {
-        let key = |kind: BlockKind, e: BlockEntry| (kind == BlockKind::Full, e.slot().get(), e.generation());
-        let mut suspect: HashSet<(bool, u32, u32)> = tbl.entries().map(|(_, e)| key(e.kind(), e)).collect();
+        let key = |kind: BlockKind, e: BlockEntry| (kind_idx(kind) as u8, e.slot().get(), e.generation());
+        let mut suspect: HashSet<(u8, u32, u32)> = tbl.entries().map(|(_, e)| key(e.kind(), e)).collect();
         if let Some(ckpt) = &state.turn_ckpt {
             suspect.extend(ckpt.window.iter().map(|&(_, we)| key(BlockKind::Window, we)));
         }
@@ -6557,6 +7220,21 @@ impl ServeBlockCache {
                 evicted += 1;
             }
         }
+        let mut pending_victims: Vec<u64> = self
+            .pending_spills
+            .iter()
+            .filter(|(_, pending)| {
+                pending
+                    .claimed_keys
+                    .iter()
+                    .any(|sk| self.spill_key_to_entry.get(sk).is_some_and(|ek| suspect.contains(ek)))
+            })
+            .map(|(&spill_id, _)| spill_id)
+            .collect();
+        pending_victims.sort_unstable();
+        for spill_id in pending_victims {
+            self.fail_pending_spill(pools, spill_id);
+        }
         evicted
     }
 
@@ -6564,6 +7242,7 @@ impl ServeBlockCache {
     /// references drain cleanly on shutdown.
     pub fn shutdown(&mut self, pools: &mut BlockPools) {
         self.cancel_all_restores(pools);
+        self.stop_spill_writer(pools);
         while self.evict_one_lru_start_with_cause(pools, false, None, EvictCause::Shutdown) {}
         let window = &pools.window;
         self.stitch_guards.retain(|&(s, g)| window.record(s).is_ok_and(|r| r.generation() == g && r.refs() > 0));
@@ -6858,6 +7537,7 @@ mod tests {
     use super::*;
 
     mod spill_model;
+    mod spill_writer;
     #[cfg(not(standalone_blocks))]
     mod file_reuse;
     mod turn_end_start;
