@@ -1,0 +1,47 @@
+# refcheck: where it stands (Rowan child, 2026-12-03, updated 14:25 ET)
+
+## Done
+- Harness: scripts/refcheck.sh (llama.cpp 18264f8 vs inky, same GGUF, same ids), scripts/refcheck-slice-end.sh (no llama.cpp),
+  tools/refcheck/{ref_dump.cpp,refcmp.cpp,make_prompts.py}, dev commands `inky refdump` / `inky reftok`.
+- Tokenization: identical (18 text parts and 5 full renders).
+- First results (M3 Ultra, non-tensor): ~/work/inky-refcheck/run1/summary.txt on the studio.
+
+## KV8 "row 1023" finding: NOT a window/ring index bug (studio, 13:30 ET)
+- The bad row moves with the CONTENT, not the position: delete token 5 from the prompt and the same text lands at row 1022,
+  which goes bad (KL(exact||kv8) 3.46); row 1023 of that shifted prompt is fine (1.4e-7). Insert a token and row 1024 goes bad.
+- Other 1024-boundary rows are fine in kv8: 3071 (1.7e-6), 4095 (6e-5), 6143 (2e-4) on long8k.
+- kv8 also has bad rows off the boundary (long8k 3967, 4223, 4735, 5887, 7295, 7807), and the contiguous (`inky check`)
+  path gives the same KL (3.5337) as the pooled one, through both prefill and decode: the error is in the stored values.
+- Simulated rounding of the fp16 cache (`INK_KVQ`, decode path) at row 1023: per-vector int8 K alone moves the row,
+  while 9-10 bit K or V-only rounding barely does. The row is a knife-edge that KV8's K precision (per-128-vector absmax,
+  3-bit-mantissa scale, the low bits of bytes 0..7 holding the scale code) tips over. KV4 (WHT-rotated) holds it (0.034).
+- CAUTION: the INK_KVQ runs were not reproducible run to run (8,16 gave 0.534, 0.0197 and 0.0070 on three runs).
+  Check the determinism of `check` + INK_KVQ before relying on those numbers.
+
+## Next
+1. Confirm root cause: is it K precision? Which layer or slot? (Restrict INK_KVQ to slots; WHT-rotated sim is code 300+b in
+   kv_quant_sim, added on this branch, uncommitted-quality dev code.)
+2. Candidate fix: rotate K (WHT with signs, as KV4 does) before the KV8 per-vector quantisation, or a finer scale. That is a
+   kernel-format change (kvprep writers, every KV8 reader incl. k_attn_tc_fixed_b/_blk on M5 and the
+   k_attn_dec_solo/grp_dec decode readers), and it needs M5 timing.
+3. llama.cpp CPU-backend run at 8K (ref_dump --cpu 1), NLL bands, 16K + short prompts, then the PR.
+
+## 14:25 ET: mechanism (studio M3 Ultra; data in ~/work/inky-refcheck/exp/{kv,dense,shift,dec})
+- Not a position bug (see above). Not a KV8 writer bug: on real data, the KV8 rows of the first cache slot match the
+  reference quantizer (kv_code/kv_quant) applied to the --exact run's fp16 rows. Median relative row error is 0.88% for
+  K and 2.3% for V, identical to the CPU quantization of the same rows (exp/kv/kvcmp.cpp, `inky kvdump` with
+  INK_KVDUMP_IDS, a kvdump lane fix, and INK_KVDUMP_DECODE).
+- The model amplifies small perturbations. --exact prefill vs --exact decode (3e-4 relative differences in slot 0) grow
+  to 14% p99 relative K/V difference by slot 11. KV8's ~1% grows to 35-40% p99. At a few positions this flips a
+  confident prediction. Which positions flip depends on the rounding realization: KV8 prefill (any chunk, even 1) and
+  pooled decode flip row 1023; contiguous `check --kv8` decode and the fp16 path with emulated KV8 rounding
+  (INK_KVQ=800,800) do not.
+- Dense check, 1100 real-text positions of long2k, pooled decode. Mean NLL of the real next token: llama.cpp 2.503,
+  inky --exact 2.522, inky --kv8 2.516. KL>1 vs llama.cpp: exact 22 rows, kv8 32 rows; on those rows each side is
+  right about half the time.
+- Collapses (reference NLL<0.1 on the real token, candidate NLL>1): llama->exact 2, exact->llama 3, llama->kv8 6,
+  exact->kv8 7, kv8->exact 3, kv8->llama 2. So KV8 collapses about 4 more confident-correct predictions per 1100
+  positions (~0.4%) than fp16 does. That is the KV8-specific harm; small sample.
+- Fix candidates, to measure by collapses per 1000 positions and mean NLL vs --exact: WHT-rotate K/V before int8 (as KV4
+  does; KV4 holds row 1023); per-32-dim-group scales; a scale stored outside the bytes (frees the parity-coded first 8
+  dims). V error (2.3%) is 2.6x K's, so V first.

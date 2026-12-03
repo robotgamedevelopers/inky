@@ -608,6 +608,8 @@ fn is_known_cli_command(cmd: &str) -> bool {
             | "sharedkv"
             | "maxctx"
             | "debug"
+            | "refdump"
+            | "reftok"
             | "prof"
             | "routes"
             | "vcost"
@@ -3177,6 +3179,130 @@ fn compare_logits(lg: &[f32], r: &[f32]) -> Option<(usize, usize, f32, f32)> {
     } else {
         None
     }
+}
+
+/// dev, reference comparison (`scripts/refcheck.sh`): the prompt token ids of `-f FILE` as `serve` renders them, one
+/// per line on stdout. A JSON object with `messages` is rendered through the `/v1/chat/completions` template (effort
+/// `low` unless the request names one, as `serve` defaults); any other text is encoded as plain text (no control
+/// tokens); `--raw` text is encoded with control tokens parsed.
+fn reftok(o: &Opts) -> Result<(), String> {
+    let g = gguf::Gguf::open(&o.model).map_err(|e| format!("{}: {e}", o.model))?;
+    let tk = Tokenizer::load(&g);
+    let toks = match serde_json::from_str::<serde_json::Value>(&o.prompt) {
+        Ok(req) if !o.raw && req.get("messages").is_some() => serve::render_chat_request(&tk, &req, "low")?,
+        _ => tk.encode(&o.prompt, o.raw),
+    };
+    let mut out = String::with_capacity(toks.len() * 7);
+    for t in toks {
+        out.push_str(&format!("{t}\n"));
+    }
+    print!("{out}");
+    Ok(())
+}
+
+/// dev, reference comparison (`scripts/refcheck.sh`): teacher-forced vocabulary rows through the serving path. Reads
+/// `--ref PREFIX`: `PREFIX.tokens` (every token id, prompt then forced continuation), `PREFIX.pos` (the positions
+/// whose next-token row to dump, ascending) and `PREFIX.meta` (`n_prompt N`). One pooled lane, as `serve` runs a
+/// request: the prompt goes through `Session::prefill` in slices that end at each dumped prompt position (each row
+/// is a prefill row), then the continuation goes through the pooled decode step one forced token at a time (each
+/// row is a decode row). Rows are the sampler's view (softcapped), little-endian f32, `n_vocab` wide, written to
+/// `INK_REFDUMP_OUT.logits` (default `PREFIX.inky.logits`). `INK_REFDUMP_CHUNK=C` also cuts every prefill slice
+/// at C tokens (a different batching of the same prompt, for the noise floor). `INK_REFDUMP_NLL=FILE` also writes
+/// `pos nll` for every computed row whose next token is known (every decode row, each prefill slice's last row): the
+/// NLL of that token. With `n_prompt 1` every row is a decode row, a dense per-position NLL of the text. The cache
+/// mode is the CLI's (`--kv4` serving default, `--kv8`, `--exact`).
+fn refdump(o: &Opts) -> Result<(), String> {
+    if o.reference.is_empty() {
+        return Err("expected --ref PREFIX".into());
+    }
+    let read = |ext: &str| {
+        let p = format!("{}.{ext}", o.reference);
+        std::fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))
+    };
+    let toks = reference_tokens(&read("tokens")?, usize::MAX)?;
+    let pos: Vec<usize> = read("pos")?
+        .lines()
+        .map(|l| l.trim().parse().map_err(|_| format!("bad position {l:?}")))
+        .collect::<Result<_, String>>()?;
+    let n_prompt: usize = read("meta")?
+        .lines()
+        .find_map(|l| l.strip_prefix("n_prompt ").and_then(|v| v.trim().parse().ok()))
+        .ok_or("meta has no n_prompt")?;
+    if n_prompt == 0 || n_prompt > toks.len() || !pos.contains(&(n_prompt - 1)) {
+        return Err(format!("n_prompt {n_prompt} must be in 1..={} and its last position must be dumped", toks.len()));
+    }
+    if pos.windows(2).any(|w| w[0] >= w[1]) || pos.last().is_some_and(|&p| p >= toks.len()) {
+        return Err("positions must ascend and stay inside the token list".into());
+    }
+    let chunk_cap: usize = std::env::var("INK_REFDUMP_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    let out = std::env::var("INK_REFDUMP_OUT").unwrap_or_else(|_| format!("{}.inky", o.reference));
+    let ctx = (toks.len() + 256).next_multiple_of(1024).max(4096);
+    let eng = Engine::load_pooled(&o.model, ctx);
+    let tk = Tokenizer::load(&eng.g);
+    let nv = eng.n_vocab;
+    let lane = Lane::new_blocked(&eng, eng.max_ctx);
+    let mut sess = Session::with_lane(&eng, &tk, lane);
+    let mut rows: Vec<u8> = Vec::with_capacity(pos.len() * nv * 4);
+    let nll_path = std::env::var("INK_REFDUMP_NLL").ok();
+    let mut nll_out = String::new();
+    let mut nll = |row: &[f32], cap: f32, p: usize| {
+        if nll_path.is_some() && p + 1 < toks.len() {
+            let lg: Vec<f64> = row[..nv].iter().map(|&x| softcap(x, cap) as f64).collect();
+            let m = lg.iter().cloned().fold(f64::MIN, f64::max);
+            let lse = m + lg.iter().map(|x| (x - m).exp()).sum::<f64>().ln();
+            nll_out.push_str(&format!("{p} {:.6}\n", lse - lg[toks[p + 1] as usize]));
+        }
+    };
+    let mut push = |row: &[f32], cap: f32, p: usize| -> Result<(), String> {
+        if let Some(t) = row[..nv].iter().position(|x| !x.is_finite()) {
+            return Err(format!("non-finite engine logit at position {p}, token {t}"));
+        }
+        for &x in &row[..nv] {
+            rows.extend_from_slice(&softcap(x, cap).to_le_bytes());
+        }
+        Ok(())
+    };
+    let (t0, mut t_pf, mut t_dec) = (std::time::Instant::now(), 0f64, 0f64);
+    let mut next = 0usize;
+    for &p in &pos {
+        let t = std::time::Instant::now();
+        if p < n_prompt {
+            while next <= p {
+                let end = (p + 1).min(next.saturating_add(chunk_cap));
+                sess.prefill(&toks[next..end])?;
+                next = end;
+            }
+            t_pf += t.elapsed().as_secs_f64();
+            let cap = eng.effective_sampler_softcap(0);
+            nll(&sess.run().logits(), cap, p);
+            push(&sess.run().logits(), cap, p)?;
+        } else {
+            while next <= p {
+                sess.decode_forced(toks[next])?;
+                if next < p {
+                    nll(&eng.span_logits(0), eng.effective_sampler_softcap(0), next);
+                }
+                next += 1;
+            }
+            t_dec += t.elapsed().as_secs_f64();
+            let cap = eng.effective_sampler_softcap(0);
+            nll(&eng.span_logits(0), cap, p);
+            push(&eng.span_logits(0), cap, p)?;
+        }
+    }
+    let path = format!("{out}.logits");
+    std::fs::write(&path, &rows).map_err(|e| format!("{path}: {e}"))?;
+    if let Some(np) = &nll_path {
+        std::fs::write(np, &nll_out).map_err(|e| format!("{np}: {e}"))?;
+    }
+    let mode = if o.exact { "exact" } else if o.kv8 { "kv8" } else if o.kv4 { "kv4" } else { "fp16" };
+    eprintln!(
+        "refdump: {} rows of {nv} to {path}; mode {mode}; {} tokens ({n_prompt} prompt); prefill {t_pf:.1} s, decode {t_dec:.1} s, total {:.1} s",
+        pos.len(),
+        toks.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 fn check_agreement_gate(agree: usize, compared: usize, allow_mismatch: bool) -> Result<(), String> {
@@ -9450,6 +9576,8 @@ fn main() {
         "prefixbench" => prefixbench(&o),
         "maxctx" => maxctx(&o),
         "debug" => debug(&o),
+        "refdump" => report_cli_result(&cmd, refdump(&o)),
+        "reftok" => report_cli_result(&cmd, reftok(&o)),
         "prof" => prof(&o),
         "routes" => report_cli_result(&cmd, routes(&o)),
         "vcost" => vcost(&o),
@@ -9768,11 +9896,36 @@ fn main() {
             let lane = Lane::new(&eng);
             let eng = eng.on(&lane);
             let tk = Tokenizer::load(&eng.g);
-            let pt = first_turn_tokens(&tk, &o, &o.prompt);
+            // INK_KVDUMP_IDS=FILE: these token ids (one per line) instead of the templated prompt
+            let pt = match std::env::var("INK_KVDUMP_IDS") {
+                Ok(f) => std::fs::read_to_string(&f)
+                    .unwrap_or_else(|e| cli_error(format!("{f}: {e}")))
+                    .lines()
+                    .map(|l| l.trim().parse().unwrap_or_else(|_| cli_error(format!("{f}: bad id {l:?}"))))
+                    .collect(),
+                Err(_) => first_turn_tokens(&tk, &o, &o.prompt),
+            };
             check_prompt_fits_ctx(pt.len(), eng.max_ctx).unwrap_or_else(|e| cli_error(e));
-            let mut sess = Session::new(&eng, &tk);
-            report_cli_result(&cmd, sess.prefill(&pt).map(|_| ()));
-            let (swa, full) = eng.kv_dump(pt.len());
+            // INK_KVDUMP_DECODE=1: build the cache one token at a time through the single-stream decode step
+            // (`encode_step`, as `inky check` does) instead of the session prefill
+            let (swa, full) = if std::env::var("INK_KVDUMP_DECODE").is_ok() {
+                eng.try_set_tokens(0, &pt).unwrap_or_else(|e| cli_error(e));
+                eng.reserve(o.ctx, false);
+                eng.ensure_batch(eng.chunk);
+                eng.reset();
+                for pos in 0..pt.len() {
+                    let cb = eng.gpu.cmd();
+                    eng.encode_step(&cb, pos, false, false);
+                    cb.commit();
+                    metal::wait_completed(&cb, "kvdump decode", pos).unwrap_or_else(|e| cli_error(e));
+                }
+                eng.kv_dump(pt.len())
+            } else {
+                let mut sess = Session::new(&eng, &tk);
+                report_cli_result(&cmd, sess.prefill(&pt).map(|_| ()));
+                // the session's own lane holds the cache (not `lane` above)
+                sess.run().kv_dump(pt.len())
+            };
             std::fs::write(format!("{}.swa", o.reference), &swa).unwrap();
             std::fs::write(format!("{}.full", o.reference), &full).unwrap();
             println!(

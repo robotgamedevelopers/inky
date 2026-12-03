@@ -314,6 +314,32 @@ impl<'a> Session<'a> {
         self.run().sampled_token_at(end).map_err(|err| format!("model sampling failed: {err}"))
     }
 
+    /// dev (`inky refdump`): feed one forced token through the pooled decode step `generate` uses (`encode_decode`,
+    /// t = 1), with no sampling, so the vocabulary row after it can be read from `span_logits(0)`. Pooled lanes only.
+    pub fn decode_forced(&mut self, tok: u32) -> Result<(), String> {
+        if !self.lane.is_blocked() {
+            return Err("decode_forced needs a pooled lane".into());
+        }
+        if self.pending.is_some() {
+            return Err("decode_forced after generate: a sampled token is pending".into());
+        }
+        if self.ctx_left() < 2 {
+            return Err(format!("context full ({} tokens)", self.eng.max_ctx));
+        }
+        self.eng.ensure_batch(2);
+        self.eng.ensure_dbatch(1);
+        let pos = self.n_past;
+        self.run().set_tokens(pos, &[tok]);
+        self.ensure_pooled_span(pos, 1)?;
+        let cb = self.eng.gpu.cmd();
+        self.eng.encode_decode(&cb, &[crate::engine::Span { lane: &self.lane, p0: pos, t: 1 }], true, false);
+        cb.commit();
+        self.eng.wait_step(&cb, "decode", pos)?;
+        self.commit_pooled_span(pos, 1);
+        self.n_past = pos + 1;
+        Ok(())
+    }
+
     /// Generate up to `max` tokens after a prefill. `on_token` returns false to stop early.
     /// Greedy decoding is fully pipelined on the GPU: the argmax of step p is the embedding input of step p+1, so the CPU
     /// never sits between steps. Exactly two steps are kept in flight, so the in-flight step always processes the token
