@@ -7614,6 +7614,8 @@ struct InflightDeliveryState {
     reply_answer: usize,
     toks: Vec<u32>,
     eot_emitted: u64,
+    /// The turn's sampling settings, set once it is seeded, for the schema v2 record.
+    sampling: Option<crate::record::SamplingSettings>,
 }
 
 type TurnRecordingSlot = (Arc<crate::record::Recorder>, (String, u64));
@@ -7640,6 +7642,14 @@ impl InflightTurn {
 
     fn set_prompt_tokens(&self, prompt_tokens: usize) {
         self.delivery.lock().unwrap_or_else(|e| e.into_inner()).prompt_tokens = prompt_tokens;
+    }
+
+    fn set_sampling(&self, sampling: crate::record::SamplingSettings) {
+        self.delivery.lock().unwrap_or_else(|e| e.into_inner()).sampling = Some(sampling);
+    }
+
+    fn sampling(&self) -> Option<crate::record::SamplingSettings> {
+        self.delivery.lock().unwrap_or_else(|e| e.into_inner()).sampling.clone()
     }
 
     fn note_headers_sent(&self) {
@@ -7731,6 +7741,13 @@ impl<'a> InflightTurnGuard<'a> {
         }
     }
 
+    /// Keeps the turn's sampling settings for its record; a no-op when nothing records the turn.
+    fn set_sampling(&self, sampling: impl FnOnce() -> crate::record::SamplingSettings) {
+        if let Some(reg) = self.inner.as_ref().filter(|reg| reg.turn.recording.is_some()) {
+            reg.turn.set_sampling(sampling());
+        }
+    }
+
     fn turn_arc(&self) -> Option<Arc<InflightTurn>> {
         self.inner.as_ref().map(|reg| Arc::clone(&reg.turn))
     }
@@ -7791,7 +7808,7 @@ impl Ctx {
             if !inflight.claim_once() {
                 continue;
             }
-            let (prompt_tokens, headers_sent, first_token, completion_tokens, reply_used, reply_answer, toks, eot_emitted) = {
+            let (prompt_tokens, headers_sent, first_token, completion_tokens, reply_used, reply_answer, toks, eot_emitted, sampling) = {
                 let d = inflight.delivery.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     d.prompt_tokens,
@@ -7802,6 +7819,7 @@ impl Ctx {
                     d.reply_answer,
                     d.toks.clone(),
                     d.eot_emitted,
+                    d.sampling.clone(),
                 )
             };
             let mut reply_counter = ThinkBudget::new(0);
@@ -7828,6 +7846,7 @@ impl Ctx {
                 reply_counter,
                 toks,
                 eot_emitted,
+                sampling,
             };
             finalize_turn_record(
                 self,
@@ -7868,6 +7887,8 @@ struct TurnDelivery {
     toks: Vec<u32>,
     /// `<|endoftext|>` sent to the client: 0 unless something bypassed the sampler's mask.
     eot_emitted: u64,
+    /// The turn's sampling settings for its record (`None` when nothing records it).
+    sampling: Option<crate::record::SamplingSettings>,
 }
 
 impl TurnDelivery {
@@ -8141,14 +8162,18 @@ fn finalize_turn_record(
         prefilled_tokens = Some(0);
     }
     let gen_tracked = turn.status_code == 200 || turn.status_code == 499;
+    // The generated output, read from the tokens the client was sent: after the reply went out, on this request
+    // thread, never on the scheduler's.
+    let output = (gen_tracked && (done_reached || !turn.toks.is_empty()))
+        .then(|| reply::record_output(&cx.tk, &cx.sp, &turn.toks, turn.generation_finish_reason));
     rec.record(crate::record::RecordEntry {
         schema_version: crate::record::SCHEMA_VERSION,
         recorded_at_ms: crate::record::now_ms(),
         card_id,
         turn_index,
         endpoint: endpoint.to_string(),
-        output: None,
-        sampling: None,
+        output,
+        sampling: turn.sampling.take(),
         adapter_id: None,
         request: req.clone(),
         response: crate::record::ResponseMetrics {
@@ -8229,6 +8254,7 @@ fn record_delivery(
         reply_counter: ThinkBudget::new(0),
         toks: Vec::new(),
         eot_emitted: 0,
+        sampling: inflight.turn_arc().and_then(|t| t.sampling()),
     };
     let result = respond_fn(&mut turn);
     let Some(recording) = inflight.take_and_claim() else {
@@ -8318,6 +8344,15 @@ impl SamplingPolicy {
             "exact"
         } else {
             "default"
+        }
+    }
+
+    /// The record's name for where `request_seed` takes a seed from.
+    fn seed_source(&self, explicit: Option<u64>) -> &'static str {
+        match explicit {
+            Some(_) => "request",
+            None if self.exact => "exact",
+            None => "fresh",
         }
     }
 
@@ -8564,6 +8599,14 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         }
     };
     let seed = cx.sampling.request_seed(explicit_seed, &toks, temp, top_p, max);
+    inflight.set_sampling(|| crate::record::SamplingSettings {
+        temperature: temp,
+        top_p,
+        top_k,
+        seed,
+        seed_source: cx.sampling.seed_source(explicit_seed).into(),
+        max_tokens: max,
+    });
     let cache_namespace = derive_cache_namespace(
         cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce),
         cx.cache_policy.isolate_cache,
@@ -9075,6 +9118,14 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         }
     };
     let seed = cx.sampling.request_seed(explicit_seed, &toks, temp, top_p, max);
+    inflight.set_sampling(|| crate::record::SamplingSettings {
+        temperature: temp,
+        top_p,
+        top_k,
+        seed,
+        seed_source: cx.sampling.seed_source(explicit_seed).into(),
+        max_tokens: max,
+    });
     let cache_namespace = derive_cache_namespace(
         cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce),
         cx.cache_policy.isolate_cache,
@@ -26227,6 +26278,13 @@ mod tests {
         let unparsed_call = body("not json");
         let partial_call = body(r#"{"name":"f","args":{"p""#);
         let tok_b = body("b")[0];
+        let text = |toks: &[u32]| String::from_utf8(toks.iter().flat_map(|&t| cx.tk.decode_bytes(t)).collect()).unwrap();
+        let mut want1 = vec![sp.msg_model, sp.c_tool];
+        want1.extend(&unparsed_call);
+        want1.extend([sp.end, sp.msg_model, sp.c_text, tok_b, eot, sp.end]);
+        let mut want2 = vec![sp.msg_model, sp.c_tool];
+        want2.extend(&partial_call);
+        let (eot_text, partial_text) = (text(&[eot]), text(&partial_call));
         let sched_live = cx.live.clone();
         let scheduler = std::thread::spawn(move || {
             let run = |raw: Vec<u32>, reason: &'static str, seed: u64| {
@@ -26277,9 +26335,12 @@ mod tests {
             run(raw2, "length", 2);
         });
 
-        for _ in 0..2 {
+        for seed in [Some(7), None] {
             let mut out = Vec::new();
-            let req = json!({"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]});
+            let mut req = json!({"max_tokens": 64, "temperature": 0.5, "top_k": 20, "top_p": 0.9, "messages": [{"role": "user", "content": "hi"}]});
+            if let Some(seed) = seed {
+                req["seed"] = json!(seed);
+            }
             chat_with_card(&cx, &req, Some("card-eot"), &mut out).unwrap();
         }
         scheduler.join().unwrap();
@@ -26310,6 +26371,30 @@ mod tests {
         };
         assert_eq!(r(0), [Some(1), Some(1), Some(0), Some(1), Some(1), Some(0)]);
         assert_eq!(r(1), [Some(1), Some(1), Some(0), Some(0), Some(0), Some(1)]);
+
+        // Schema v2: the generated output and the sampling settings ride along with the metrics.
+        assert!(entries.iter().all(|e| e.schema_version == crate::record::SCHEMA_VERSION && e.adapter_id.is_none()));
+        let out0 = entries[0].output.as_ref().expect("turn 1 output");
+        assert_eq!(out0.token_ids, want1);
+        assert_eq!(out0.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(out0.content, format!("b{eot_text}"));
+        assert_eq!(out0.reasoning, "");
+        assert_eq!(out0.tool_calls.len(), 1);
+        assert_eq!(out0.tool_calls[0].arguments, None, "a parse failure keeps no arguments object");
+        assert_eq!(out0.tool_calls[0].arguments_raw.as_deref(), Some("not json"));
+        assert!(out0.truncated_tool_call.is_none());
+        let out1 = entries[1].output.as_ref().expect("turn 2 output");
+        assert_eq!(out1.token_ids, want2);
+        assert_eq!(out1.finish_reason.as_deref(), Some("length"));
+        assert!(out1.tool_calls.is_empty());
+        let cut = out1.truncated_tool_call.as_ref().expect("the length-cut tool body");
+        assert_eq!(cut.arguments_raw.as_deref(), Some(partial_text.as_str()));
+        let s0 = entries[0].sampling.as_ref().expect("turn 1 sampling");
+        assert_eq!((s0.temperature, s0.top_p, s0.top_k), (0.5, 0.9, 20));
+        // The cap the turn ran with: the request's 64, clamped to the test context's room.
+        assert!((1..=64).contains(&s0.max_tokens), "max_tokens {}", s0.max_tokens);
+        assert_eq!((s0.seed, s0.seed_source.as_str()), (7, "request"));
+        assert_eq!(entries[1].sampling.as_ref().unwrap().seed_source, "fresh");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -20,8 +20,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// settings (`sampling`) and the adapter id (`adapter_id`) to every v1 field; v1 rows still parse (the three are
 /// absent). See `docs/RECORD-FORMAT.md`.
 pub const SCHEMA_VERSION: u32 = 2;
-/// The first schema: request plus response metrics, no generated output.
-pub const SCHEMA_V1: u32 = 1;
 
 fn is_positive_segment_num(seg: &str) -> bool {
     !seg.is_empty()
@@ -1516,6 +1514,112 @@ mod tests {
         let line = serde_json::to_string(&entry.to_json()).unwrap();
         let parsed = parse_jsonl(&format!("{line}\n")).unwrap();
         assert_eq!(parsed, vec![entry]);
+    }
+
+    fn v2_entry() -> RecordEntry {
+        RecordEntry {
+            schema_version: SCHEMA_VERSION,
+            recorded_at_ms: 1_795_543_200_123,
+            card_id: "card-v2".into(),
+            turn_index: 3,
+            endpoint: "/v1/chat/completions".into(),
+            request: json!({"messages": [{"role": "user", "content": "fix the test"}], "reasoning_effort": "low"}),
+            response: ResponseMetrics {
+                prompt_tokens: 900,
+                completion_tokens: 40,
+                finish_reason: "tool_calls".into(),
+                generation_finish_reason: Some("tool_calls".into()),
+                status_code: 200,
+                ..ResponseMetrics::default()
+            },
+            output: Some(RecordedOutput {
+                content: "Running the tests.".into(),
+                reasoning: "The test fails on line 3; read it first.\n\"quoted\" \u{1F600}".into(),
+                tool_calls: vec![
+                    RecordedToolCall {
+                        name: "read_file".into(),
+                        arguments: Some(json!({"path": "src/lib.rs", "range": [1, 40]})),
+                        arguments_raw: None,
+                    },
+                    RecordedToolCall { name: "run_test".into(), arguments: None, arguments_raw: Some("{\"name\":\"run_test\",\"args\":".into()) },
+                ],
+                truncated_tool_call: Some(RecordedToolCall {
+                    name: String::new(),
+                    arguments: None,
+                    arguments_raw: Some("{\"name\":\"edit_file\",\"args\":{\"pa".into()),
+                }),
+                finish_reason: Some("tool_calls".into()),
+                token_ids: vec![200_005, 12, 0, u32::MAX, 7],
+            }),
+            sampling: Some(SamplingSettings {
+                temperature: 0.7,
+                top_p: 0.95,
+                top_k: 64,
+                seed: u64::MAX,
+                seed_source: "fresh".into(),
+                max_tokens: 8192,
+            }),
+            adapter_id: None,
+        }
+    }
+
+    #[test]
+    fn v2_round_trips_output_reasoning_tool_calls_parse_failures_and_sampling() {
+        let entry = v2_entry();
+        let line = serde_json::to_string(&entry.to_json()).unwrap();
+        let parsed = parse_jsonl(&format!("{line}\n")).unwrap();
+        assert_eq!(parsed, vec![entry.clone()]);
+        // The wire shape readers rely on: arguments as an object, a parse failure as null plus its raw text,
+        // the adapter written even when there is none, every token id exact.
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["schema_version"], 2);
+        assert_eq!(v["adapter_id"], Value::Null);
+        assert_eq!(v["output"]["tool_calls"][0]["arguments"]["range"][1], 40);
+        assert!(v["output"]["tool_calls"][0].get("arguments_raw").is_none());
+        assert_eq!(v["output"]["tool_calls"][1]["arguments"], Value::Null);
+        assert_eq!(v["output"]["tool_calls"][1]["arguments_raw"], "{\"name\":\"run_test\",\"args\":");
+        assert_eq!(v["output"]["token_ids"][3], u64::from(u32::MAX));
+        assert_eq!(v["sampling"]["seed"], u64::MAX);
+        assert!(cards_line_valid(&line));
+        // An adapter id round-trips too.
+        let mut tuned = entry;
+        tuned.adapter_id = Some("lora-sb-0001".into());
+        assert_eq!(RecordEntry::from_json(&tuned.to_json()).unwrap(), tuned);
+        // Malformed v2 fields are refused, not guessed at.
+        for (path, bad) in [
+            ("token_ids", json!([1, -2])),
+            ("tool_calls", json!([{"name": "f"}])),
+            ("tool_calls", json!([{"name": "f", "arguments": "{}"}])),
+            ("reasoning", json!(null)),
+        ] {
+            let mut v = v2_entry().to_json();
+            v["output"][path] = bad;
+            assert!(RecordEntry::from_json(&v).is_err(), "output.{path}");
+        }
+    }
+
+    #[test]
+    fn v1_rows_still_parse_and_v1_entries_write_no_v2_fields() {
+        // A row exactly as a v1 server wrote it (tools/replay/testdata/sample_cards.jsonl's shape).
+        let v1 = r#"{"schema_version":1,"recorded_at_ms":1000,"card_id":"c","turn_index":0,"endpoint":"/v1/chat/completions","request":{"messages":[{"role":"user","content":"hi"}]},"response":{"prompt_tokens":5,"completion_tokens":5,"ttft_ms":1,"total_ms":2,"finish_reason":"stop","status_code":200}}"#;
+        let parsed = parse_jsonl(v1).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let e = &parsed[0];
+        assert_eq!(e.schema_version, 1);
+        assert!(e.output.is_none() && e.sampling.is_none() && e.adapter_id.is_none());
+        assert!(cards_line_valid(v1));
+        let back = e.to_json();
+        for key in ["output", "sampling", "adapter_id"] {
+            assert!(back.get(key).is_none(), "a v1 entry writes no {key}");
+        }
+        // v1 and v2 rows mix in one file (a day that spans the upgrade).
+        let v2 = serde_json::to_string(&v2_entry().to_json()).unwrap();
+        let both = parse_jsonl(&format!("{v1}\n{v2}\n")).unwrap();
+        assert_eq!(both.iter().map(|e| e.schema_version).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    fn cards_line_valid(line: &str) -> bool {
+        RecordFamily::Cards.valid_line(line.as_bytes())
     }
 
     #[test]
