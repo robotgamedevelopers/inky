@@ -118,6 +118,23 @@ pub fn select_verify_or_decode_fallback(
     DecodeStepDispatch::Verify { lanes: verify_lanes, k: shared_k, decode_lanes }
 }
 
+/// A mixed verify plus a peeled decode reads the weights twice.
+/// Split only when measured accepted drafts pay for that extra pass.
+/// `accepted / steps` is the mean accepted drafts per verify lane. The bonus
+/// token is not in `accepted`. No finished verify yet means do not split.
+/// An empty peel is not a split.
+pub fn split_pays(verify_lanes: usize, peeled_lanes: usize, accepted: u64, steps: u64) -> bool {
+    if peeled_lanes == 0 {
+        return true;
+    }
+    if verify_lanes == 0 || steps == 0 {
+        return false;
+    }
+    let v = verify_lanes as u128;
+    let n = v + peeled_lanes as u128;
+    v * u128::from(accepted) > n * u128::from(steps)
+}
+
 /// FNV-1a over the raw IEEE-754 bits of one vocabulary row.
 pub fn logit_hash(row: &[f32]) -> u64 {
     let mut h = 0u64;
@@ -298,6 +315,17 @@ impl SpecEmitState {
 
 #[cfg(test)]
 mod verify_planner_tests {
+    #[test]
+    fn split_pays_only_when_measured_drafts_cover_the_extra_pass() {
+        assert!(split_pays(4, 0, 0, 0));
+        assert!(!split_pays(4, 20, 12, 0));
+        assert!(split_pays(20, 4, 40, 20));
+        assert!(!split_pays(4, 20, 12, 4));
+        assert!(split_pays(1, 1, 3, 1));
+        assert!(!split_pays(1, 1, 2, 1));
+        assert!(!split_pays(0, 1, 10, 1));
+    }
+
     use super::*;
     use crate::scheduler::{ServeLaneInput, ServeStepPlan, ServeStepPlanner};
 
