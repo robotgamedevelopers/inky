@@ -2662,6 +2662,20 @@ kernel void k_attn_h_blk(device const uchar * PB [[buffer(1)]], device float * A
 // All three cache modes (`FP16`, `KV8`, `KV4`) share `tc_interior_bounds` (`#define TC_KV8_NO_INTERIOR` compiles it
 // out for 0-ULP equivalence tests).
 //
+// Grid of `k_attn_tc_fixed_blk` / `k_attn_tc_fixed_b`: (query row block `x`, KV head `y`, split column `z`)
+// (`tc_attn_dispatch_grid` in `engine.rs`). Row blocks are the fastest axis so the row blocks that read the same
+// K/V split of a head are dispatched together and share it through the cache instead of re-reading it from DRAM.
+// Threadgroups never communicate: each writes its own partial slots and `k_attn_fixed_combine` (a later dispatch)
+// folds them in slot order, so the order the grid runs in cannot change a bit. `#define TC_ATT_GRID_SPLIT_X`
+// restores the old split-major grid (`x` split, `z` row block) for the 0-ULP before/after test.
+//
+// Outside `KV4`, the score tile S and the weight tile P share one `float [16][32]` tile per simdgroup (6.7 KB of
+// threadgroup memory instead of 12.9 KB): lane `j` reads S[r][j] and then writes P[r][j] to the same word, no
+// other lane touches that word between the `cS.store` and the `P x V` matmul, and the next tile's `cS.store`
+// follows the `P x V` matmul's barrier. S is stored with only the `nr` live rows so P's zeroed tail rows stay
+// zero. `KV4` keeps S in its union with the staged K/V tile, which the V stage overwrites before `P x V`.
+// `#define TC_ATT_SEPARATE_SP` restores the separate S tile for the 0-ULP before/after test.
+//
 // Ported from GPL-3.0-or-later sources, with thanks:
 // - direct `int8` tensor-op operands with post-matmul K/V row scales: `Eriskii/erisinky` `k_attn_h` under `KV8`,
 //   read in `chadlyb/erisinky` at `dd1bc5a` (`src/prefill.metal`), and `rowan/wip-kv8-tc` (`e16ac87`);
@@ -2784,7 +2798,12 @@ kernel void k_attn_tc_fixed_blk(
 #ifndef KV4
     (void) tid;
 #endif
-    const uint g = tg.y, row0 = tg.z * p.tg_rows;
+#ifdef TC_ATT_GRID_SPLIT_X
+    const uint sx = tg.x, row0 = tg.z * p.tg_rows;
+#else
+    const uint sx = tg.z, row0 = tg.x * p.tg_rows;
+#endif
+    const uint g = tg.y;
     if (row0 >= p.nrows || sg >= 3u) return;
     const uint nr = min(p.tg_rows, p.nrows - row0);
 
@@ -2801,27 +2820,27 @@ kernel void k_attn_tc_fixed_blk(
             const uint rlo = recent_start / p.kps;
             const uint sp_hi = pos / p.kps;
             const uint count = (rlo == 0u) ? (sp_hi + 1u) : (1u + (sp_hi - rlo + 1u));
-            if (tg.x >= count) return;
-            const uint abs_sp = (rlo == 0u || tg.x == 0u) ? tg.x : (rlo + tg.x - 1u);
+            if (sx >= count) return;
+            const uint abs_sp = (rlo == 0u || sx == 0u) ? sx : (rlo + sx - 1u);
             split_start = abs_sp * p.kps;
             p_lo_r[0] = (abs_sp > 0u) ? recent_start : 0u;
             p_hi_r[0] = (abs_sp == 0u && rlo > 0u) ? min(p_hi, 64u) : min(p_hi, split_start + p.kps);
             if (abs_sp == 0u && rlo == 0u) gap_end = recent_start;
-            local_sp_r[0] = tg.x;
+            local_sp_r[0] = sx;
             live_r[0] = split_start < p_hi_r[0];
         } else {
-            split_start = tg.x * p.kps;
+            split_start = sx * p.kps;
             if (split_start >= p_hi) return;
             p_lo_r[0] = 0u;
             p_hi_r[0] = min(p_hi, split_start + p.kps);
-            local_sp_r[0] = tg.x;
+            local_sp_r[0] = sx;
             live_r[0] = true;
         }
         if (live_r[0]) { k_min_tg = p_lo_r[0]; p_max_tg = p_hi_r[0]; }
     } else {
         const uint p_hi_0 = p.pos0 + row0 + 1u;
         const uint p_lo_0 = (p.window != 0u && p_hi_0 > p.window) ? (p_hi_0 - p.window) : 0u;
-        const uint abs_sp = (p_lo_0 / p.kps) + tg.x;
+        const uint abs_sp = (p_lo_0 / p.kps) + sx;
         split_start = abs_sp * p.kps;
         const uint split_lim = split_start + p.kps;
         for (uint r = 0u; r < TC_ATT_ROWS; ++r) {
@@ -2855,11 +2874,14 @@ kernel void k_attn_tc_fixed_blk(
     threadgroup TcKvScore u_ks;
     threadgroup half * kv_sh = (threadgroup half *) u_ks.kv4;
     threadgroup float * ss_sg = u_ks.ss[sg];
-#else
+#elif defined(TC_ATT_SEPARATE_SP)
     threadgroup float ss[3][TC_ATT_ROWS * TC_ATT_AK];
     threadgroup float * ss_sg = ss[sg];
 #endif
     threadgroup float sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
+#if !defined(KV4) && !defined(TC_ATT_SEPARATE_SP)
+    threadgroup float * ss_sg = sp_h[sg];
+#endif
     threadgroup float m_row[3][TC_ATT_ROWS];
     threadgroup float l_row[3][TC_ATT_ROWS];
     threadgroup float alpha_row[3][TC_ATT_ROWS];
@@ -2876,7 +2898,11 @@ kernel void k_attn_tc_fixed_blk(
 
     auto tQ = tensor((device half *) (A + p.q_off) + ulong(row0) * (NH * HD) + h * HD,
                      dextents<int32_t, 2>(HD, (int) nr), array<int, 2>({1, NH * HD}));
+#if defined(KV4) || defined(TC_ATT_SEPARATE_SP)
     auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss_sg, dextents<int32_t, 2>(TC_ATT_AK, TC_ATT_ROWS));
+#else
+    auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss_sg, dextents<int32_t, 2>(TC_ATT_AK, (int) nr), array<int, 2>({1, TC_ATT_AK}));
+#endif
     auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, (int) nr), array<int, 2>({1, TC_ATT_AK}));
 
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
@@ -3089,7 +3115,12 @@ kernel void k_attn_tc_fixed_b(
 #ifndef KV4
     (void) tid;
 #endif
-    const uint g = tg.y, row0 = tg.z * p.tg_rows;
+#ifdef TC_ATT_GRID_SPLIT_X
+    const uint sx = tg.x, row0 = tg.z * p.tg_rows;
+#else
+    const uint sx = tg.z, row0 = tg.x * p.tg_rows;
+#endif
+    const uint g = tg.y;
     if (row0 >= p.nrows || sg >= 3u) return;
     const uint nr = min(p.tg_rows, p.nrows - row0);
 
@@ -3106,27 +3137,27 @@ kernel void k_attn_tc_fixed_b(
             const uint rlo = recent_start / p.kps;
             const uint sp_hi = pos / p.kps;
             const uint count = (rlo == 0u) ? (sp_hi + 1u) : (1u + (sp_hi - rlo + 1u));
-            if (tg.x >= count) return;
-            const uint abs_sp = (rlo == 0u || tg.x == 0u) ? tg.x : (rlo + tg.x - 1u);
+            if (sx >= count) return;
+            const uint abs_sp = (rlo == 0u || sx == 0u) ? sx : (rlo + sx - 1u);
             split_start = abs_sp * p.kps;
             p_lo_r[0] = (abs_sp > 0u) ? recent_start : 0u;
             p_hi_r[0] = (abs_sp == 0u && rlo > 0u) ? min(p_hi, 64u) : min(p_hi, split_start + p.kps);
             if (abs_sp == 0u && rlo == 0u) gap_end = recent_start;
-            local_sp_r[0] = tg.x;
+            local_sp_r[0] = sx;
             live_r[0] = split_start < p_hi_r[0];
         } else {
-            split_start = tg.x * p.kps;
+            split_start = sx * p.kps;
             if (split_start >= p_hi) return;
             p_lo_r[0] = 0u;
             p_hi_r[0] = min(p_hi, split_start + p.kps);
-            local_sp_r[0] = tg.x;
+            local_sp_r[0] = sx;
             live_r[0] = true;
         }
         if (live_r[0]) { k_min_tg = p_lo_r[0]; p_max_tg = p_hi_r[0]; }
     } else {
         const uint p_hi_0 = p.pos0 + row0 + 1u;
         const uint p_lo_0 = (p.window != 0u && p_hi_0 > p.window) ? (p_hi_0 - p.window) : 0u;
-        const uint abs_sp = (p_lo_0 / p.kps) + tg.x;
+        const uint abs_sp = (p_lo_0 / p.kps) + sx;
         split_start = abs_sp * p.kps;
         const uint split_lim = split_start + p.kps;
         for (uint r = 0u; r < TC_ATT_ROWS; ++r) {
@@ -3158,11 +3189,14 @@ kernel void k_attn_tc_fixed_b(
     threadgroup TcKvScore u_ks;
     threadgroup half * kv_sh = (threadgroup half *) u_ks.kv4;
     threadgroup float * ss_sg = u_ks.ss[sg];
-#else
+#elif defined(TC_ATT_SEPARATE_SP)
     threadgroup float ss[3][TC_ATT_ROWS * TC_ATT_AK];
     threadgroup float * ss_sg = ss[sg];
 #endif
     threadgroup float sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
+#if !defined(KV4) && !defined(TC_ATT_SEPARATE_SP)
+    threadgroup float * ss_sg = sp_h[sg];
+#endif
     threadgroup float m_row[3][TC_ATT_ROWS];
     threadgroup float l_row[3][TC_ATT_ROWS];
     threadgroup float alpha_row[3][TC_ATT_ROWS];
@@ -3179,7 +3213,11 @@ kernel void k_attn_tc_fixed_b(
 
     auto tQ = tensor((device half *) (A + p.q_off) + ulong(row0) * (NH * HD) + h * HD,
                      dextents<int32_t, 2>(HD, (int) nr), array<int, 2>({1, NH * HD}));
+#if defined(KV4) || defined(TC_ATT_SEPARATE_SP)
     auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss_sg, dextents<int32_t, 2>(TC_ATT_AK, TC_ATT_ROWS));
+#else
+    auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss_sg, dextents<int32_t, 2>(TC_ATT_AK, (int) nr), array<int, 2>({1, TC_ATT_AK}));
+#endif
     auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, (int) nr), array<int, 2>({1, TC_ATT_AK}));
 
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(

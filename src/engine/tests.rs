@@ -6579,7 +6579,7 @@ fn tc_attn_cross_kernel_0ulp_m5() {
                 e.buf(&kv_blk_buf, 0, 11);
                 e.buf(&kv_blk_buf, 0, 12);
                 e.pso(&gpu.pso("k_attn_tc_fixed_blk"));
-                e.dispatch((nsplit_grid, NKV, nrows.div_ceil(TC_ATT_TG_ROWS)), 96);
+                e.dispatch(tc_attn_dispatch_grid(nsplit_grid, nrows, TC_ATT_TG_ROWS), 96);
                 e.end();
                 cb.commit();
                 cb.waitUntilCompleted();
@@ -6602,7 +6602,7 @@ fn tc_attn_cross_kernel_0ulp_m5() {
                 e.buf(&kv_l2_buf, 0, 3);
                 e.bytes(&args_l2, 5);
                 e.pso(&gpu.pso("k_attn_tc_fixed_b"));
-                e.dispatch((nsplit_grid, NKV, nrows.div_ceil(TC_ATT_TG_ROWS)), 96);
+                e.dispatch(tc_attn_dispatch_grid(nsplit_grid, nrows, TC_ATT_TG_ROWS), 96);
                 e.end();
                 cb.commit();
                 cb.waitUntilCompleted();
@@ -7532,7 +7532,7 @@ fn kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5() {
             e.buf(&kv_b, 0, 3);
             e.pso(&g.pso("k_attn_tc_fixed_b"));
             e.bytes(&args, 5);
-            e.dispatch((nsplit, NKV, nrows.div_ceil(TC_ATT_TG_ROWS)), 96);
+            e.dispatch(tc_attn_dispatch_grid(nsplit, nrows, TC_ATT_TG_ROWS), 96);
             e.end();
             cb.commit();
             cb.waitUntilCompleted();

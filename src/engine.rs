@@ -9290,7 +9290,7 @@ impl Engine {
                         pad: [0; 3],
                     };
                     if tc_attn {
-                        self.go(e, C_ATTN, "k_attn_tc_fixed_blk", &args, (nsplit_grid, NKV, bn.div_ceil(tg_rows)), 96);
+                        self.go(e, C_ATTN, "k_attn_tc_fixed_blk", &args, tc_attn_dispatch_grid(nsplit_grid, bn, tg_rows), 96);
                     } else {
                         self.go(e, C_ATTN, "k_attn_fixed_b_blk", &args, (nsplit, NKV, bn.div_ceil(tg_rows)), 128);
                     }
@@ -9474,7 +9474,7 @@ impl Engine {
                     pad: [0; 3],
                 };
                 if tc_attn {
-                    self.go(e, C_ATTN, "k_attn_tc_fixed_b", &args, (nsplit_grid, NKV, bn.div_ceil(tg_rows)), 96);
+                    self.go(e, C_ATTN, "k_attn_tc_fixed_b", &args, tc_attn_dispatch_grid(nsplit_grid, bn, tg_rows), 96);
                 } else {
                     self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
                 }
@@ -12151,6 +12151,14 @@ pub const fn prefill_attn_grid(tc_attn: bool, swa: bool, span_end: usize, full_b
     };
     let nsplit_grid = if tc_attn && swa && span_end > EXT { nsplit + 1 } else { nsplit };
     (tg_rows, nsplit_grid)
+}
+
+/// Threadgroup grid of `k_attn_tc_fixed_b` / `k_attn_tc_fixed_blk`: (query row blocks, KV heads, split columns).
+/// The row block is the fastest axis, so the row blocks that read one K/V split of a head run together and share
+/// it through the cache. Threadgroups write disjoint partial slots, so the order is free: bit-identical output.
+#[inline]
+pub const fn tc_attn_dispatch_grid(nsplit_grid: usize, nrows: usize, tg_rows: usize) -> (usize, usize, usize) {
+    (nrows.div_ceil(tg_rows), NKV, nsplit_grid)
 }
 
 /// Reserved split stride of a span ending at `span_end` (`specs/SplitArena.tla` `NSplitOf`), with the extra
