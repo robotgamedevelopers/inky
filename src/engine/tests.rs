@@ -7950,3 +7950,24 @@ fn row_copy_args_match_the_kernel() {
     assert!(src.contains(&format!("RowCopySpan sp[{MAX_SPANS}];")));
     assert!(KERNELS.contains(&"k_rowcopy") && KERNELS_NON_MPP.contains(&"k_rowcopy"));
 }
+
+/// The kept rows cover the two width-4 post-convs: the first three compact rows of a trimmed span read the conv state in
+/// place of their real predecessors, the attention post-conv passes that to `mid` rows `ts..ts+3`, and the FFN post-conv
+/// to output rows `ts..ts+6`. The logits row `t - 1` is exact only when `ts + 6 <= t - 1`, so at least 7 rows are kept
+/// (a 6-row plant fails `inky spans --exact` on an M5, a 7-row one passes; review of #270). Every compact scratch array
+/// (`msg`, `gain_o`, `inp`: the arena's row count of E f32 words) also holds the widest row gathered into it.
+#[test]
+fn tail_trim_keeps_enough_rows_and_fits_its_scratch() {
+    use fast_paths::{TAIL_MIN_T, TAIL_ROWS};
+    const CONV_HISTORY: usize = 3; // k_postconv_b: x[t-3..=t]
+    const {
+        assert!(TAIL_ROWS > 2 * CONV_HISTORY, "the logits row must be past both post-convs' wrong rows");
+        assert!(TAIL_ROWS >= CONV_HISTORY, "the conv-state update reads each span's last three compact rows");
+        assert!(TAIL_MIN_T >= TAIL_ROWS, "a trimmed span is longer than the rows it keeps");
+    }
+    // widest row per scratch array, in 32-bit words: half x (E / 2), half attention output (NH * HD / 2), half q and
+    // gate (NH * HD / 2), f32 rel (NH * NREL) and sink (NH), f32 block and layer outputs (E)
+    const {
+        assert!(E / 2 <= E && NH * HD / 2 <= E && NH * NREL <= E && NH <= E);
+    }
+}
