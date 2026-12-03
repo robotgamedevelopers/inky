@@ -26,6 +26,7 @@ mod sampler;
 mod scheduler;
 mod serve;
 mod session;
+mod sparse_check;
 mod spill;
 mod stream_text;
 mod tokenizer;
@@ -616,6 +617,7 @@ fn is_known_cli_command(cmd: &str) -> bool {
             | "qclip"
             | "lazytest"
             | "kvprune"
+            | "sparsecheck"
             | "kvscreen"
             | "kvdump"
             | "kpeak"
@@ -2837,7 +2839,7 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
         ));
     }
     if o.ctx > MAX_CONTIGUOUS_CONTEXT
-        && !matches!(cmd.as_str(), "chat" | "run" | "bench" | "perfgate" | "maxctx" | "help")
+        && !matches!(cmd.as_str(), "chat" | "run" | "bench" | "perfgate" | "maxctx" | "sparsecheck" | "help")
     {
         return Err(format!(
             "{cmd} uses contiguous unpooled K/V buffers and supports at most {MAX_CONTIGUOUS_CONTEXT} tokens; use serve, chat, run, bench, ikv, perfgate, or maxctx for > {MAX_CONTIGUOUS_CONTEXT}"
@@ -8599,6 +8601,14 @@ fn maxctx_run(o: &Opts, profile: bool) {
             let dt = t0.elapsed().as_secs_f64();
             tpf += dt;
             let pf_rate = if dt > 0.0 { (c - p_start) as f64 / dt } else { 0.0 };
+            if eng.sparse_prefill().is_some() {
+                // the sparse prefill path exposure (INK_SPARSE_PREFILL): cumulative over the prefill so far
+                let sp = eng.sparse_prefill_stats();
+                println!(
+                    "  sparse prefill @{c}: {} span passes, {} query blocks, kept {}/{} causal blocks, {} dense fallbacks",
+                    sp.sparse_passes, sp.qblocks, sp.kept_blocks, sp.causal_blocks, sp.fallbacks
+                );
+            }
 
             // 1-stream decode rate on an isolated cloned blocked lane so `src` stays clean at `0..c`.
             let one = {
@@ -9569,6 +9579,8 @@ fn main() {
             step("200 dispatches, one fresh page each", tf);
             println!("per dispatch: fresh page {:.1} us, touched page {:.1} us", tf * 5.0, tw * 5.0);
         }
+        // dev: the long-context quality gate of sparse prefill and sparse decode (KL tails, needles), see sparse_check.rs
+        "sparsecheck" => sparse_check::sparsecheck(&o),
         "kvprune" => {
             // dev: what does evicting far keys of the full-attention layers cost? Prefill the prompt, decode -n tokens with the
             // whole cache (the reference), then decode the same tokens again with only a share of the far keys kept.

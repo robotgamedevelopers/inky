@@ -211,6 +211,24 @@ pub const fn sparse_topk_gate(sparse_topk: bool, exact: bool, dspark: bool, full
     }
 }
 
+/// Sparse top-k prefill attention (`INK_SPARSE_PREFILL`, `src/engine/sparse_prefill.rs`): off by default until it is
+/// measured; when on it needs tensor-core prefill attention (the masked kernel is `k_attn_tc_fixed_blk`), the
+/// `--sparse-topk` block sketches and no `--full-attn-budget`. `Engine::encode_spans` calls this per span pass with
+/// that step's `tc_attn`; a span past the floor that it turns away runs dense and counts a fallback.
+pub const fn sparse_prefill_gate(on_env: bool, tc_prefill_attn: bool, sparse_topk: bool, full_attn_budget: bool) -> Gate {
+    if !on_env {
+        Gate::Off(OffKind::Default, "off by default (not measured on M5 yet); INK_SPARSE_PREFILL=1 opts in")
+    } else if !tc_prefill_attn {
+        Gate::Off(OffKind::Mode, "tensor-core prefill attention is off (tc_prefill_attn): the mask lives in that kernel")
+    } else if !sparse_topk {
+        Gate::Off(OffKind::Mode, "--sparse-topk is off: no block sketches to select by")
+    } else if full_attn_budget {
+        Gate::Off(OffKind::Mode, "--full-attn-budget: one far-key pruning scheme at a time")
+    } else {
+        Gate::On
+    }
+}
+
 /// Approximate Zero-RoPE K/V stitching across turns and cartridges.
 pub const fn kv_stitch_gate(kv_stitch: bool, exact: bool) -> Gate {
     if kv_stitch {
@@ -288,6 +306,8 @@ pub struct Inputs {
     pub no_grp_moe: bool,
     pub full_attn_budget: bool,
     pub sparse_topk: bool,
+    /// `INK_SPARSE_PREFILL` as the engine parsed it at load.
+    pub sparse_prefill: bool,
     pub dspark: bool,
     pub kv_stitch: bool,
     /// a runtime LoRA adapter is loaded (`INK_LORA`)
@@ -315,6 +335,7 @@ impl Inputs {
             no_grp_moe: false,
             full_attn_budget: false,
             sparse_topk: true,
+            sparse_prefill: false,
             dspark: false,
             kv_stitch: true,
             lora: false,
@@ -344,6 +365,7 @@ impl crate::engine::Engine {
             no_grp_moe: self.no_grp_moe.get(),
             full_attn_budget: self.full_attn_budget().is_some(),
             sparse_topk: self.sparse_topk().is_some(),
+            sparse_prefill: self.sparse_prefill().is_some(),
             dspark,
             kv_stitch,
             lora: !self.lora.is_empty(),
@@ -387,6 +409,7 @@ pub const IDS: [&str; 18] = [
     "moe_decode_specialised",
     "tc_attn_row_blocks",
     "sparse_topk",
+    "sparse_prefill",
     "kv_stitch",
     "attn_proj_plain",
 ];
@@ -510,6 +533,16 @@ pub fn report(i: &Inputs) -> Report {
         "sparse_topk",
         "sparse top-k full attention past --sparse-min-ctx",
         sparse_topk_gate(i.sparse_topk, i.exact, i.dspark, i.full_attn_budget),
+    ));
+    paths.push(path(
+        "sparse_prefill",
+        "sparse top-k prefill attention past INK_SPARSE_PREFILL_MIN_CTX",
+        sparse_prefill_gate(
+            i.sparse_prefill,
+            tc_prefill_attn_gate(i.hgemm, i.exact, env.no_tc_attn).is_on(),
+            i.sparse_topk,
+            i.full_attn_budget,
+        ),
     ));
     paths.push(path("kv_stitch", "stitched K/V reuse", kv_stitch_gate(i.kv_stitch, i.exact)));
     paths.push(path("attn_proj_plain", "attention projections without runtime-LoRA side kernels", attn_proj_plain_gate(i.lora)));
@@ -646,9 +679,28 @@ mod tests {
     fn serve_default_keeps_every_path_but_measured_tc_decode() {
         let r = report(&Inputs::serve_default());
         let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
-        assert_eq!(offs, ["tc_decode_attn"]);
+        assert_eq!(offs, ["tc_decode_attn", "sparse_prefill"]);
         assert_eq!(off(&r, "tc_decode_attn").0, OffKind::Default);
+        assert_eq!(off(&r, "sparse_prefill").0, OffKind::Default);
         assert!(r.unaccepted(&Policy::default()).is_empty());
+    }
+
+    #[test]
+    fn sparse_prefill_is_default_off_and_names_what_blocks_it_when_on() {
+        let mut i = Inputs::serve_default();
+        i.sparse_prefill = true;
+        assert!(on(&report(&i), "sparse_prefill"));
+        i.env.no_tc_attn = true;
+        assert_eq!(off(&report(&i), "sparse_prefill").0, OffKind::Mode);
+        i.env.no_tc_attn = false;
+        i.exact = true;
+        assert!(off(&report(&i), "sparse_prefill").1.contains("tc_prefill_attn"));
+        i.exact = false;
+        i.sparse_topk = false;
+        assert!(off(&report(&i), "sparse_prefill").1.contains("--sparse-topk"));
+        i.sparse_topk = true;
+        i.full_attn_budget = true;
+        assert!(off(&report(&i), "sparse_prefill").1.contains("--full-attn-budget"));
     }
 
     #[test]
@@ -839,10 +891,11 @@ mod tests {
         assert_eq!(j["paths"]["sparse_topk"]["on"], false);
         assert_eq!(j["paths"]["sparse_topk"]["kind"], "missing");
         assert_eq!(j["paths"]["tc_prefill_attn"]["on"], true);
-        assert_eq!(j["off"], 2);
+        // tc decode and sparse prefill are measured / unmeasured defaults, sparse top-k is the unaccepted one
+        assert_eq!(j["off"], 3);
         assert_eq!(j["unaccepted"], serde_json::json!(["sparse_topk"]));
         let lines = r.log_lines(&policy);
-        assert!(lines[0].contains("2 off, 1 off without an opt-out"), "{}", lines[0]);
+        assert!(lines[0].contains("3 off, 1 off without an opt-out"), "{}", lines[0]);
         assert!(lines.iter().any(|l| l.contains("!! OFF  sparse_topk") && l.contains("--dspark")), "{lines:?}");
         assert!(lines.last().unwrap().contains("WARNING") && lines.last().unwrap().contains("sparse_topk"));
     }

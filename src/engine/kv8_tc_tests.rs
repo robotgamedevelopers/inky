@@ -1571,8 +1571,8 @@ fn kv8_tc_gpu_checks_catch_planted_kernel_slips() {
         ),
         (
             "a tile taken as interior inside the relative-bias table",
-            "if (!any_bias && nk == TC_ATT_AK &&",
-            "if (nk == TC_ATT_AK &&",
+            "if (sel_rows == ~0u && !any_bias && nk == TC_ATT_AK &&",
+            "if (sel_rows == ~0u && nk == TC_ATT_AK &&",
             key_census,
             full,
         ),
@@ -2000,3 +2000,4 @@ fn kv8_writer_parity_catches_a_planted_decode_slip() {
     let msg = caught.downcast_ref::<String>().cloned().unwrap_or_default();
     assert!(msg.contains("k_kvprep_b_blk vs k_kvprep_dec mismatch"), "caught for another reason: {msg}");
 }
+mod sparse_prefill;
