@@ -906,12 +906,6 @@ fn parse_serve(
     match explicit_sparse_topk {
         Some(Some(k)) => {
             o.sparse_topk = Some(k);
-            if !sparse_anchors_set {
-                o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
-            }
-            if !sparse_min_ctx_set {
-                o.sparse_min_ctx = 0;
-            }
         }
         Some(None) => {
             o.sparse_topk = None;
@@ -2089,8 +2083,8 @@ mod cli_tests {
         }
 
         assert_eq!(cli(&["run", "--sparse-topk", "2"]).unwrap().1.sparse_topk, Some(2));
-        assert_eq!(cli(&["run", "--sparse-topk", "2"]).unwrap().1.sparse_anchors, engine::SPARSE_DEFAULT_ANCHORS);
-        assert_eq!(cli(&["run", "--sparse-topk", "2"]).unwrap().1.sparse_min_ctx, 0);
+        assert_eq!(cli(&["run", "--sparse-topk", "2"]).unwrap().1.sparse_anchors, USER_DEFAULT_SPARSE_ANCHORS);
+        assert_eq!(cli(&["run", "--sparse-topk", "2"]).unwrap().1.sparse_min_ctx, engine::SPARSE_DEFAULT_MIN_CTX);
         assert_eq!(cli(&["run", "--sparse-topk", "128", "--sparse-anchors", "8"]).unwrap().1.sparse_topk, Some(128));
         assert_eq!(cli(&["run", "--sparse-topk", "128", "--sparse-anchors", "8"]).unwrap().1.sparse_anchors, 8);
         assert_eq!(cli(&["run", "--sparse-topk", "4", "--sparse-anchors", "0"]).unwrap().1.sparse_anchors, 0);
@@ -2099,8 +2093,8 @@ mod cli_tests {
         assert_eq!(serve_args(&[]).unwrap().sparse_min_ctx, engine::SPARSE_DEFAULT_MIN_CTX);
         assert_eq!(serve_args(&[]).unwrap().ctx, default_user_context_for_mem(tuning::this_machine().1));
         assert_eq!(serve_args(&["--sparse-topk", "4"]).unwrap().sparse_topk, Some(4));
-        assert_eq!(serve_args(&["--sparse-topk", "4"]).unwrap().sparse_anchors, engine::SPARSE_DEFAULT_ANCHORS);
-        assert_eq!(serve_args(&["--sparse-topk", "4"]).unwrap().sparse_min_ctx, 0);
+        assert_eq!(serve_args(&["--sparse-topk", "4"]).unwrap().sparse_anchors, USER_DEFAULT_SPARSE_ANCHORS);
+        assert_eq!(serve_args(&["--sparse-topk", "4"]).unwrap().sparse_min_ctx, engine::SPARSE_DEFAULT_MIN_CTX);
         assert_eq!(serve_args(&["--no-sparse-topk"]).unwrap().sparse_topk, None);
         assert_eq!(serve_args(&["--exact"]).unwrap().sparse_topk, None);
         assert_eq!(serve_args(&["--sparse-topk", "128", "--sparse-anchors", "6"]).unwrap().sparse_anchors, 6);
@@ -2518,6 +2512,93 @@ mod cli_tests {
         assert!((tps(2048, 64, false) - 439.0).abs() < 15.0);
         assert!((tps(43008, 64, false) - 116.0).abs() < 5.0);
     }
+
+    #[test]
+    fn sparse_flags_keep_unpassed_defaults_across_every_combination() {
+        let cli = |args: &[&str]| parse_cli_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let def_k = USER_DEFAULT_SPARSE_TOPK;
+        let def_a = USER_DEFAULT_SPARSE_ANCHORS;
+        let def_m = engine::SPARSE_DEFAULT_MIN_CTX;
+
+        let cases: &[(&[&str], (Option<usize>, usize, usize))] = &[
+            (&[], (Some(def_k), def_a, def_m)),
+            (&["--sparse-topk", "128"], (Some(128), def_a, def_m)),
+            (&["--sparse-topk", "64"], (Some(64), def_a, def_m)),
+            (&["--sparse-anchors", "8"], (Some(def_k), 8, def_m)),
+            (&["--sparse-min-ctx", "32768"], (Some(def_k), def_a, 32_768)),
+            (&["--sparse-topk", "64", "--sparse-anchors", "8"], (Some(64), 8, def_m)),
+            (&["--sparse-topk", "64", "--sparse-min-ctx", "32768"], (Some(64), def_a, 32_768)),
+            (&["--sparse-anchors", "8", "--sparse-min-ctx", "32768"], (Some(def_k), 8, 32_768)),
+            (&["--sparse-topk", "64", "--sparse-anchors", "8", "--sparse-min-ctx", "32768"], (Some(64), 8, 32_768)),
+            // Explicit engine-level defaults (4 anchors, 0 min_ctx) still apply when passed:
+            (&["--sparse-anchors", "4"], (Some(def_k), 4, def_m)),
+            (&["--sparse-min-ctx", "0"], (Some(def_k), def_a, 0)),
+            (&["--sparse-topk", "128", "--sparse-anchors", "4"], (Some(128), 4, def_m)),
+            (&["--sparse-topk", "128", "--sparse-min-ctx", "0"], (Some(128), def_a, 0)),
+            (&["--sparse-topk", "128", "--sparse-anchors", "4", "--sparse-min-ctx", "0"], (Some(128), 4, 0)),
+            // Disabling sparse resets to clean disabled defaults:
+            (&["--no-sparse-topk"], (None, engine::SPARSE_DEFAULT_ANCHORS, 0)),
+            (&["--exact"], (None, engine::SPARSE_DEFAULT_ANCHORS, 0)),
+            (&["--full-attn-budget", "1024"], (None, engine::SPARSE_DEFAULT_ANCHORS, 0)),
+        ];
+
+        for &(flags, want) in cases {
+            let sv = serve_args(flags).unwrap_or_else(|e| panic!("serve {flags:?}: {e}"));
+            assert_eq!((sv.sparse_topk, sv.sparse_anchors, sv.sparse_min_ctx), want, "serve {flags:?}");
+
+            for ucmd in ["run", "chat"] {
+                let mut full = vec![ucmd];
+                full.extend_from_slice(flags);
+                let (_, u) = cli(&full).unwrap_or_else(|e| panic!("{ucmd} {flags:?}: {e}"));
+                assert_eq!((u.sparse_topk, u.sparse_anchors, u.sparse_min_ctx), want, "{ucmd} {flags:?}");
+            }
+        }
+
+        let dspark_sv = serve_args(&["--dspark", "mtp.gguf"]).unwrap();
+        assert_eq!(
+            (dspark_sv.sparse_topk, dspark_sv.sparse_anchors, dspark_sv.sparse_min_ctx),
+            (None, engine::SPARSE_DEFAULT_ANCHORS, 0)
+        );
+        let (_, kvd_run) = cli(&["run", "--kv-disk"]).unwrap();
+        assert_eq!(
+            (kvd_run.sparse_topk, kvd_run.sparse_anchors, kvd_run.sparse_min_ctx),
+            (None, engine::SPARSE_DEFAULT_ANCHORS, 0)
+        );
+
+        // Passing --sparse-anchors or --sparse-min-ctx when sparse is disabled fails closed:
+        for dis in [&["--no-sparse-topk"][..], &["--exact"][..], &["--full-attn-budget", "1024"][..]] {
+            for tail in [&["--sparse-anchors", "4"][..], &["--sparse-min-ctx", "0"][..]] {
+                let mut sv_flags = dis.to_vec();
+                sv_flags.extend_from_slice(tail);
+                assert!(serve_args(&sv_flags).is_err(), "serve must reject {sv_flags:?}");
+                let mut run_flags = vec!["run"];
+                run_flags.extend_from_slice(&sv_flags);
+                assert!(cli(&run_flags).is_err(), "run must reject {run_flags:?}");
+            }
+        }
+        assert!(serve_args(&["--dspark", "mtp.gguf", "--sparse-anchors", "4"]).is_err());
+        assert!(serve_args(&["--dspark", "mtp.gguf", "--sparse-min-ctx", "0"]).is_err());
+
+        // Diagnostic subcommands (`bench`, `check`) keep sparse off by default and use 4 anchors / 0 min_ctx when opted in:
+        for dcmd in ["bench", "check"] {
+            let (_, d0) = cli(&[dcmd]).unwrap();
+            assert_eq!(
+                (d0.sparse_topk, d0.sparse_anchors, d0.sparse_min_ctx),
+                (None, engine::SPARSE_DEFAULT_ANCHORS, 0)
+            );
+            let (_, d1) = cli(&[dcmd, "--kv4", "--sparse-topk", "64"]).unwrap();
+            assert_eq!(
+                (d1.sparse_topk, d1.sparse_anchors, d1.sparse_min_ctx),
+                (Some(64), engine::SPARSE_DEFAULT_ANCHORS, 0)
+            );
+            let (_, d2) =
+                cli(&[dcmd, "--kv4", "--sparse-topk", "64", "--sparse-anchors", "16", "--sparse-min-ctx", "65536"])
+                    .unwrap();
+            assert_eq!((d2.sparse_topk, d2.sparse_anchors, d2.sparse_min_ctx), (Some(64), 16, 65_536));
+            assert!(cli(&[dcmd, "--sparse-anchors", "4"]).is_err());
+            assert!(cli(&[dcmd, "--sparse-min-ctx", "0"]).is_err());
+        }
+    }
 }
 
 struct Opts {
@@ -2680,12 +2761,6 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
     match explicit_sparse_topk {
         Some(Some(k)) => {
             o.sparse_topk = Some(k);
-            if !sparse_anchors_set {
-                o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
-            }
-            if !sparse_min_ctx_set {
-                o.sparse_min_ctx = 0;
-            }
         }
         Some(None) => {
             o.sparse_topk = None;
