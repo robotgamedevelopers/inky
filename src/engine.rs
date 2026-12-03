@@ -333,17 +333,28 @@ pub(crate) fn moe_dec_sg4_kernel(wtype: u32, situ: bool) -> &'static str {
     moe_dec_sg4_kernel_pf(wtype, situ, 1, false)
 }
 /// Deep-prefetch depth of the sg4 decode kernels (`dec_pipe` in prefill.metal): each thread keeps the raw weights of
-/// this many 128-wide k-steps in flight. `INK_DEC_PF=1` takes the one-step kernels (`dec_wring_sg4_spec` /
-/// `dec_wring_4k`); 2, 4 and 8 are compiled. Same arithmetic in the same order at every depth, so outputs are
-/// bit-identical; it only moves bandwidth.
-pub const DEC_PF_DEFAULT: usize = 4;
+/// this many 128-wide k-steps in flight. Same arithmetic in the same order at every depth, so outputs are
+/// bit-identical; it only moves bandwidth. `INK_DEC_PF=1|2|4|8` sets both classes (1: the one-step kernels
+/// `dec_wring_sg4_spec` / `dec_wring_4k`), `INK_DEC_PF_MOE` the experts alone.
+/// Dense: wk+wv and wo are 128..144 threadgroups, far under occupancy, so each is bound by one memory latency per
+/// k-step and takes the deeper FIFO. Experts fill the GPU (1,152 threadgroups at 8 per core), where registers cost
+/// occupancy: depth 2 (on the M3 Ultra, whose tensor ops run on ALUs, 2 held or raised the expert rate and 4 cost 7%).
+pub const DEC_PF_DENSE_DEFAULT: usize = 4;
+pub const DEC_PF_MOE_DEFAULT: usize = 2;
+fn pf_env(name: &str) -> Option<usize> {
+    let v = std::env::var(name).ok()?;
+    match v.trim().parse::<usize>() {
+        Ok(d @ (1 | 2 | 4 | 8)) => Some(d),
+        _ => panic!("{name}={v}: the decode prefetch depths are 1, 2, 4 and 8"),
+    }
+}
 pub(crate) fn dec_pf() -> usize {
     static PF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *PF.get_or_init(|| match std::env::var("INK_DEC_PF").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-        Some(d @ (1 | 2 | 4 | 8)) => d,
-        Some(d) => panic!("INK_DEC_PF={d}: the decode prefetch depths are 1, 2, 4 and 8"),
-        None => DEC_PF_DEFAULT,
-    })
+    *PF.get_or_init(|| pf_env("INK_DEC_PF").unwrap_or(DEC_PF_DENSE_DEFAULT))
+}
+pub(crate) fn dec_pf_moe() -> usize {
+    static PF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PF.get_or_init(|| pf_env("INK_DEC_PF_MOE").or_else(|| pf_env("INK_DEC_PF")).unwrap_or(DEC_PF_MOE_DEFAULT))
 }
 
 /// `INK_DEC_MOE_8K=1`: the deep-prefetch MoE decode kernels stage through a double-buffered 8 KiB ring (one barrier
@@ -564,15 +575,15 @@ pub const KERNELS: &[&str] = &[
     "k_gemm_dec_sg4_q6k_pf4",
     "k_gemm_dec_sg4_q8_0_pf4",
     "k_gemm_dec_sg4_bf16_pf4",
-    "k_moe_dec_sg4_4k_pf4",
-    "k_moe_dec_sg4_4k_gu_q4k_pf4",
-    "k_moe_dec_sg4_4k_gu_q5_0_pf4",
-    "k_moe_dec_sg4_4k_gu_q8_0_pf4",
-    "k_moe_dec_sg4_4k_gu_q6k_pf4",
-    "k_moe_dec_sg4_4k_dn_q4k_pf4",
-    "k_moe_dec_sg4_4k_dn_q5_0_pf4",
-    "k_moe_dec_sg4_4k_dn_q8_0_pf4",
-    "k_moe_dec_sg4_4k_dn_q6k_pf4",
+    "k_moe_dec_sg4_4k_pf2",
+    "k_moe_dec_sg4_4k_gu_q4k_pf2",
+    "k_moe_dec_sg4_4k_gu_q5_0_pf2",
+    "k_moe_dec_sg4_4k_gu_q8_0_pf2",
+    "k_moe_dec_sg4_4k_gu_q6k_pf2",
+    "k_moe_dec_sg4_4k_dn_q4k_pf2",
+    "k_moe_dec_sg4_4k_dn_q5_0_pf2",
+    "k_moe_dec_sg4_4k_dn_q8_0_pf2",
+    "k_moe_dec_sg4_4k_dn_q6k_pf2",
     "k_ctrl_gf",
     "k_moe_route3",
     "k_moe_topk_route3",
@@ -5241,7 +5252,7 @@ impl Engine {
                 pad0: 0,
                 pad1: 0,
             };
-            let kname = if cls == 1 { moe_dec_sg4_kernel_pf(w.ty, situ, dec_pf(), dec_moe_8k()) } else { MOE_DEC_CLS[cls].0 };
+            let kname = if cls == 1 { moe_dec_sg4_kernel_pf(w.ty, situ, dec_pf_moe(), dec_moe_8k()) } else { MOE_DEC_CLS[cls].0 };
             e.pso(&self.gpu.pso(kname));
             e.bytes(&g, 5);
             e.dispatch((if situ { FF / 8 } else { E / 16 }, 8, 1), tg);
@@ -9799,7 +9810,7 @@ impl Engine {
                 let cls_start = if self.no_grp_moe.get() || n <= 64 { 1 } else { 0 };
                 if self.skip.get() & (1 << C_GU) == 0 {
                     for (c, (name, _, tg)) in MOE_DEC_CLS.iter().enumerate().skip(cls_start) {
-                        let kname = if c == 1 { moe_dec_sg4_kernel_pf(l.gu.ty, true, dec_pf(), dec_moe_8k()) } else { *name };
+                        let kname = if c == 1 { moe_dec_sg4_kernel_pf(l.gu.ty, true, dec_pf_moe(), dec_moe_8k()) } else { *name };
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32,
                             w_hi: (l.gu.off >> 32) as u32,
@@ -9830,7 +9841,7 @@ impl Engine {
                 }
                 if self.skip.get() & (1 << C_DOWN) == 0 {
                     for (c, (name, _, tg)) in MOE_DEC_CLS.iter().enumerate().skip(cls_start) {
-                        let kname = if c == 1 { moe_dec_sg4_kernel_pf(l.dn.ty, false, dec_pf(), dec_moe_8k()) } else { *name };
+                        let kname = if c == 1 { moe_dec_sg4_kernel_pf(l.dn.ty, false, dec_pf_moe(), dec_moe_8k()) } else { *name };
                         let d = MoeGemmHArgs {
                             w_lo: l.dn.off as u32,
                             w_hi: (l.dn.off >> 32) as u32,

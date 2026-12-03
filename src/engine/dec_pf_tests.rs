@@ -248,10 +248,10 @@ fn decode_pf_kernel_names_follow_format_and_depth() {
     }
     // the default depth's kernels are built at load
     for wtype in DENSE_TYPES {
-        assert!(KERNELS.contains(&gemm_dec_sg4_kernel_pf(wtype, true, DEC_PF_DEFAULT)));
-        assert!(KERNELS.contains(&gemm_dec_sg4_kernel_pf(wtype, false, DEC_PF_DEFAULT)));
+        assert!(KERNELS.contains(&gemm_dec_sg4_kernel_pf(wtype, true, DEC_PF_DENSE_DEFAULT)));
+        assert!(KERNELS.contains(&gemm_dec_sg4_kernel_pf(wtype, false, DEC_PF_DENSE_DEFAULT)));
         for situ in [false, true] {
-            assert!(KERNELS.contains(&moe_dec_sg4_kernel_pf(wtype, situ, DEC_PF_DEFAULT, false)));
+            assert!(KERNELS.contains(&moe_dec_sg4_kernel_pf(wtype, situ, DEC_PF_MOE_DEFAULT, false)));
         }
     }
 }
