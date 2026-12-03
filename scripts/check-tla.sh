@@ -1,15 +1,21 @@
 #!/bin/sh
 # Check every available inky TLA+ model and its reversed witnesses.
-# Usage: scripts/check-tla.sh [all|memmode|layout|blocks|grouped|layout-nightly|scheduler|traces].
-# all (the default) runs every matrix part (memmode, blocks, grouped, traces), plus layout-nightly and scheduler
-# when TLA_NIGHTLY=1.
-# layout is blocks + grouped: grouped is the GroupedLayout, PoisonGate and ScratchTail checks of
-# specs/run_tlc.zsh, blocks is every other matrix check there, so a new model lands in blocks.
+# Usage: scripts/check-tla.sh [all|memmode|layout|blocks|blocks-layout|blocks-wide|blocks-bypass|model-NAME|grouped|layout-nightly|
+#                               scheduler|traces|trace-NAME].
+# all (the default) runs every per-pull-request part (memmode, the layout parts, traces), plus layout-nightly and
+# scheduler when TLA_NIGHTLY=1.
+# layout is every per-pull-request check of specs/run_tlc.zsh, in six kinds of part: grouped is the GroupedLayout,
+# PoisonGate, ScratchTail and SplitArena checks; blocks-layout the BlockLayout, KvStitch, StartTails, BlockedSlab and
+# SlabWord checks; blocks-wide the other PrefixTree and SparseTopk checks; blocks-bypass the other ServeStepBypass
+# checks (split from blocks-wide when it reached 2m13s on a hosted runner); model-NAME one heavy model
+# of heavy_models below, alone with every core as a TLC worker; blocks every other check, so a new model lands in
+# blocks. Each is one CI job of two minutes or less; split a part again when it outgrows that.
 # layout-nightly runs the slow layout configs (PrefixTree, StartTails3) and PrefixTree trace mutants
-# (requires TLA_NIGHTLY=1). The nightly workflow's tla matrix runs memmode, blocks, grouped and traces as
-# parallel jobs; layout-nightly and the CacheScheduler models (scheduler, which also requires
-# TLA_NIGHTLY=1) are exhaustive and slow, so they run as jobs of their own.
-# traces runs every trace-conformance script named in trace_scripts below, in parallel.
+# (requires TLA_NIGHTLY=1). Every pull request and every push to main and sprint-bench/fast runs memmode, blocks,
+# grouped and each trace-NAME as a job of its own (.github/workflows/tla.yml); layout-nightly and the CacheScheduler
+# models (scheduler, which also requires TLA_NIGHTLY=1) are exhaustive and slow, so they run nightly.
+# traces runs every trace-conformance script named in trace_scripts below, in parallel; trace-NAME runs only
+# scripts/check-NAME-traces.sh (NAME from trace_scripts), so CI can give each script a job under two minutes.
 #
 # scripts/check-tla.sh --list PART prints, one per line, every check and mutant PART runs, as RUNNER:NAME, and runs
 # nothing. scripts/check-tla-tiers.sh reads it to prove each check sits in exactly one CI tier.
@@ -19,11 +25,19 @@
 # is checked every time.
 set -eu
 
-parts='memmode blocks grouped layout-nightly scheduler traces'
 # These trace-conformance scripts run in parallel. Both the trace and tier checks
 # reject a check-*-traces.sh file that does not appear in this inventory.
 trace_scripts='memmode blockbook cache scheduler poisongate serve-step serve-cache serve-ownership sparsetopk kv-stitch thinkcap'
 grouped_modules=GroupedLayout,PoisonGate,ScratchTail,SplitArena
+layout_modules=BlockLayout,KvStitch,StartTails,BlockedSlab,SlabWord
+wide_modules=PrefixTree,SparseTopk
+bypass_modules=ServeStepBypass
+# Each of these exhaustive models takes 105-140 s on one TLC worker and 30-45 s on four, so each is a CI job of its
+# own (model-NAME) with a worker per core.
+heavy_models='PrefixTreeFast PrefixTreeEvictFast ServeStepBypassW3 SparseTopk4 CardStartLease'
+heavy_csv=$(echo $heavy_models | tr ' ' ,)
+layout_parts="blocks blocks-layout blocks-wide blocks-bypass grouped$(for m in $heavy_models; do printf ' model-%s' "$m"; done)"
+parts="memmode $layout_parts layout-nightly scheduler traces"
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 if command -v zsh >/dev/null 2>&1; then
@@ -42,10 +56,29 @@ case $section in
     --serve-trace)
         [ -z "$listing" ] && [ "$#" -eq 2 ] || { echo 'usage: scripts/check-tla.sh --serve-trace TRACE.jsonl' >&2; exit 2; }
         ;;
-    all|memmode|layout|blocks|grouped|layout-nightly|scheduler|traces) ;;
-    *) echo "usage: scripts/check-tla.sh [--list] [all|memmode|layout|blocks|grouped|layout-nightly|scheduler|traces]" >&2; exit 2 ;;
+    all|memmode|layout|blocks|blocks-layout|blocks-wide|blocks-bypass|grouped|layout-nightly|scheduler|traces) ;;
+    model-*)
+        case " $heavy_models " in
+            *" ${section#model-} "*) ;;
+            *) echo "scripts/check-tla.sh: $section names no model in heavy_models ($heavy_models)" >&2; exit 2 ;;
+        esac ;;
+    trace-*)
+        case " $trace_scripts " in
+            *" ${section#trace-} "*) ;;
+            *) echo "scripts/check-tla.sh: $section names no script in trace_scripts ($trace_scripts)" >&2; exit 2 ;;
+        esac ;;
+    *) echo "usage: scripts/check-tla.sh [--list] [all|memmode|layout|blocks|blocks-layout|blocks-wide|blocks-bypass|model-NAME|grouped|layout-nightly|scheduler|traces|trace-NAME]" >&2; exit 2 ;;
 esac
-want() { [ "$section" = all ] || [ "$section" = "$1" ] || { [ "$section" = layout ] && { [ "$1" = blocks ] || [ "$1" = grouped ]; }; }; }
+# only_trace is the one trace script a trace-NAME part runs; empty when every script in trace_scripts runs.
+only_trace=
+case $section in trace-*) only_trace=${section#trace-} ;; esac
+# want PART: PART runs in this invocation. layout is every layout part but layout-nightly.
+want() {
+    [ "$section" = all ] || [ "$section" = "$1" ] || { [ "$1" = traces ] && [ -n "$only_trace" ]; } ||
+        { [ "$section" = layout ] && case " $layout_parts " in *" $1 "*) true ;; *) false ;; esac; }
+}
+# picked NAME: the trace script NAME runs in this part.
+picked() { [ -z "$only_trace" ] || [ "$only_trace" = "$1" ]; }
 
 # The memmode model checks: config name, expected property/invariant, and optional kind (temporal).
 memmode_checks='MemMode
@@ -62,11 +95,17 @@ StaleBoot RestoredWhenIdle
 LowerHigher RaisedWhileConnected
 UnfairRestart EventuallyRestored temporal'
 
+ncpu=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 layout_sel() {
+    pr="TLA_NIGHTLY=0 TLC_NIGHTLY= TLC_NIGHTLY_ONLY= TLC_ONLY= TLC_EXCEPT= TLC_NAMES= TLC_EXCEPT_NAMES= TLC_CHECK_WORKERS=1"
     case $1 in
-        blocks) echo "TLA_NIGHTLY=0 TLC_NIGHTLY= TLC_NIGHTLY_ONLY= TLC_EXCEPT=$grouped_modules" ;;
-        grouped) echo "TLA_NIGHTLY=0 TLC_NIGHTLY= TLC_NIGHTLY_ONLY= TLC_ONLY=$grouped_modules" ;;
-        layout-nightly) echo "TLA_NIGHTLY=1 TLC_NIGHTLY_ONLY=1 TLC_ONLY= TLC_EXCEPT=" ;;
+        blocks) echo "$pr TLC_EXCEPT=$grouped_modules,$layout_modules,$wide_modules,$bypass_modules TLC_EXCEPT_NAMES=$heavy_csv" ;;
+        blocks-layout) echo "$pr TLC_ONLY=$layout_modules TLC_EXCEPT_NAMES=$heavy_csv" ;;
+        blocks-wide) echo "$pr TLC_ONLY=$wide_modules TLC_EXCEPT_NAMES=$heavy_csv" ;;
+        blocks-bypass) echo "$pr TLC_ONLY=$bypass_modules TLC_EXCEPT_NAMES=$heavy_csv" ;;
+        grouped) echo "$pr TLC_ONLY=$grouped_modules" ;;
+        model-*) echo "$pr TLC_NAMES=${1#model-} TLC_CHECK_WORKERS=$ncpu" ;;
+        layout-nightly) echo "TLA_NIGHTLY=1 TLC_NIGHTLY_ONLY=1 TLC_ONLY= TLC_EXCEPT= TLC_NAMES= TLC_EXCEPT_NAMES=" ;;
     esac
 }
 
@@ -75,7 +114,7 @@ if [ -n "$listing" ]; then
         want "$p" || continue
         case $p in
             memmode) echo "$memmode_checks" | while read -r name _; do echo "memmode:$name"; done ;;
-            blocks|grouped|layout-nightly)
+            blocks|blocks-layout|blocks-wide|blocks-bypass|grouped|model-*|layout-nightly)
                 [ -f "$root/specs/BlockLayout.tla" ] || continue
                 names=$(env $(layout_sel "$p") bash "$root/specs/run_tlc.zsh" --list) || exit 1
                 [ -n "$names" ] || { echo "$p selected no layout checks" >&2; exit 1; }
@@ -84,8 +123,9 @@ if [ -n "$listing" ]; then
                 [ -f "$root/specs/CacheScheduler.tla" ] || continue
                 sh "$root/specs/run_cache_scheduler.sh" --list | sed 's/^/scheduler:/' ;;
             traces)
-                bash "$root/scripts/check-memmode-traces.sh" --list | sed 's/^/memmode-traces:/'
+                if picked memmode; then bash "$root/scripts/check-memmode-traces.sh" --list | sed 's/^/memmode-traces:/'; fi
                 for t in $trace_scripts; do
+                    picked "$t" || continue
                     [ "$t" = memmode ] || [ ! -f "$root/scripts/check-$t-traces.sh" ] || echo "trace-script:check-$t-traces.sh"
                 done ;;
         esac
@@ -95,7 +135,7 @@ fi
 
 # A part named on its own must have something to check; an empty pass is a failure.
 case $section in
-    layout|blocks|grouped) [ -f "$root/specs/BlockLayout.tla" ] || { echo 'layout: specs/BlockLayout.tla missing' >&2; exit 1; } ;;
+    layout|blocks|blocks-layout|blocks-wide|blocks-bypass|grouped|model-*) [ -f "$root/specs/BlockLayout.tla" ] || { echo 'layout: specs/BlockLayout.tla missing' >&2; exit 1; } ;;
     layout-nightly)
         [ -f "$root/specs/BlockLayout.tla" ] || { echo 'layout-nightly: specs/BlockLayout.tla missing' >&2; exit 1; }
         [ "${TLA_NIGHTLY:-0}" = 1 ] || { echo 'layout-nightly: refused without TLA_NIGHTLY=1 (the nightly workflow sets it)' >&2; exit 1; }
@@ -107,7 +147,11 @@ case $section in
         ;;
 esac
 
-jar_url=https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+# The jar is this repository's own release asset, never upstream's: upstream v1.8.0 is a rolling prerelease and
+# was republished with a different jar on 2026-12-01. tla-tools-fdffef24 holds tlaplus build bc1b506 (2026-11-19),
+# the jar this SHA-256 has pinned since November. To move TLC, publish a new tla-tools-<sha> release and change both
+# lines; never replace an asset in place.
+jar_url=https://github.com/RobotGameDevelopers/inky/releases/download/tla-tools-fdffef24/tla2tools.jar
 jar_sha256=fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
 work=$(mktemp -d "${TMPDIR:-/tmp}/inky-tla.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
@@ -212,7 +256,7 @@ EOF
 fi
 
 # The layer 3 models land separately. A model without its runner is an error.
-for p in blocks grouped; do
+for p in $layout_parts; do
     want "$p" && [ -f "$root/specs/BlockLayout.tla" ] || continue
     [ -f "$root/specs/run_tlc.zsh" ] || { echo 'BlockLayout runner missing' >&2; exit 1; }
     if command -v rustc >/dev/null 2>&1; then (cd "$root" && rustc --version >/dev/null); fi
@@ -289,13 +333,15 @@ if want traces; then
     [ "$heavy_jobs" -ge 2 ] || heavy_jobs=2
     (cd "$root" && rustc --version >/dev/null)
     for t in $trace_scripts; do
+        picked "$t" || continue
         if [ ! -f "$root/scripts/check-$t-traces.sh" ]; then
             echo "traces: scripts/check-$t-traces.sh missing" >&2
             exit 1
         fi
+        # A script running alone (trace-NAME) has the whole machine.
         case $t in
             cache) def_jobs=$heavy_jobs ;;
-            *) def_jobs=$light_jobs ;;
+            *) if [ -n "$only_trace" ]; then def_jobs=$heavy_jobs; else def_jobs=$light_jobs; fi ;;
         esac
         INKY_TRACE_JOBS="${INKY_TRACE_JOBS:-$def_jobs}" bash "$root/scripts/check-$t-traces.sh" >"$work/traces-$t.log" 2>&1 &
         pids="$pids $!" names="$names $t"

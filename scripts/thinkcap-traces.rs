@@ -278,6 +278,10 @@ fn run_extracted_verify_loop(
     let eng = VerifyEngineStub { max_ctx: 4096 };
     let p0 = 0usize;
     let mut final_emitted = Vec::with_capacity(raw_emitted.len());
+    // The walk drives a DSpark round (drafts verified without the grammar mask), so the lane is not one of
+    // prompt lookup's grammar-verified `json_lanes` and a round stops where the lane enters JSON.
+    let json_lanes = [false];
+    let si = 0usize;
     include!("verify_commit_extracted.rs");
     final_emitted
 }
