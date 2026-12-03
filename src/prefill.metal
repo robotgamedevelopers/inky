@@ -3953,6 +3953,9 @@ kernel void k_attn_tc_dec_solo(
         const float vs = (lane < nk_mat) ? kv_vscale(vptr + uint(lane) * HD) : 0.0f;
 #else
         if (dry && kc <= pos && pos < kc + nk) {
+            // the staged tile overwrites every simdgroup's score tile (`u_ks` is a union): wait until all of them have
+            // read the previous tile's scores, which only a simdgroup barrier ordered
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             device const half4 * kblk4 = (device const half4 *) (kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, koff) + (kc & KV_BLK_MASK) * HD);
             for (uint idx = sg * 32u + lane; idx < TC_ATT_AK * 32u; idx += 96u) {
                 const uint kr = idx >> 5, col4 = idx & 31u;
