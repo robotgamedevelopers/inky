@@ -420,6 +420,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             ".github/workflows/nightly.yml",
             "serve::dispatch_trace::tests::bench_step_line_cost",
         ),
+        (
+            "src/serve/prompt_lookup_replay.rs",
+            "prompt_lookup_replay_acceptance_on_recorded_bodies",
+            ".github/workflows/nightly.yml",
+            "serve::prompt_lookup_replay::prompt_lookup_replay_acceptance_on_recorded_bodies",
+        ),
         ("src/serve/step_trace.rs", "dump", ".github/workflows/nightly.yml", "serve::scheduler_trace::dump"),
         (
             "src/main.rs",

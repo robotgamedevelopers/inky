@@ -128,6 +128,18 @@ jobs:
             printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo "::error::slow unit test $t: expected exactly 1 passed; 0 failed" >&2; failed=1; }
           done
           test "$failed" = 0
+      # Recorded request bodies are not on the runner. Run the ignored replay only when both inputs are set.
+      - name: prompt-lookup replay on recorded bodies
+        if: ${{ !cancelled() }}
+        run: |
+          model="${INKY_TEST_MODEL:-$HOME/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf}"
+          if [ -n "${INKY_PL_REPLAY_BODIES:-}" ] && [ -f "$model" ]; then
+            out=$(INKY_TEST_MODEL="$model" INKY_PL_REPLAY_BODIES="$INKY_PL_REPLAY_BODIES" cargo test --locked --bins serve::prompt_lookup_replay::prompt_lookup_replay_acceptance_on_recorded_bodies -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
+            printf '%s\n' "$out"
+            printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;'
+          else
+            echo "prompt-lookup replay not run: INKY_PL_REPLAY_BODIES is unset or the tokenizer model is missing"
+          fi
       - name: trace dump entrypoints emit non-empty JSONL
         if: ${{ !cancelled() }}
         run: |
