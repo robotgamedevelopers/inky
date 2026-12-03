@@ -13728,6 +13728,9 @@ mod verify_sparse_tests;
 mod last_tg_tests;
 
 #[cfg(test)]
+mod kv8_tc_dec_tests;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
