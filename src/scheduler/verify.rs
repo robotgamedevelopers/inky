@@ -135,7 +135,7 @@ pub fn split_pays(verify_lanes: usize, peeled_lanes: usize, accepted: u64, steps
     v * u128::from(accepted) > n * u128::from(steps)
 }
 
-/// How one decode lane takes part in a `--prompt-lookup` verify step.
+/// How one decode lane takes part in a `INK_PROMPT_LOOKUP` verify step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlLaneRole {
     /// Drafts (a prompt-lookup match, a DSpark fallback proposal, or a one-hot filler when it has neither).
@@ -158,7 +158,7 @@ pub struct PlLane {
     pub role: PlLaneRole,
 }
 
-/// Decide a `--prompt-lookup` decode step. Eligibility is per lane, never per step: lanes without a
+/// Decide a `INK_PROMPT_LOOKUP` decode step. Eligibility is per lane, never per step: lanes without a
 /// match draft a one-hot filler (exact: its acceptance is `p(filler)`, it only costs rows) and pinned lanes
 /// keep one token, so neither stops the other lanes drafting. Only a [`PlLaneRole::Blocker`], no matched
 /// lane at all, `!hgemm` with several lanes, or no row/KV room for even `k = 1` falls back to decode.

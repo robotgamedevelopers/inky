@@ -117,9 +117,9 @@ pub struct ServeOpts {
     /// opt-in DSpark drafter GGUF path (`--dspark`; `None` keeps standard 1-token decode)
     pub dspark: Option<std::path::PathBuf>,
     /// draft tokens per speculative verify step (`--draft-k`, default 3): `1..=4`, or `1..=8` with
-    /// `--prompt-lookup` and no `--dspark`
+    /// `INK_PROMPT_LOOKUP=1` and no `--dspark`
     pub draft_k: usize,
-    /// opt-in prompt-lookup (n-gram) drafting on the speculative verify path (`--prompt-lookup`); with
+    /// prompt-lookup (n-gram) drafting on the speculative verify path (internal `INK_PROMPT_LOOKUP=1`); with
     /// `--dspark`, n-gram first and the DSpark drafter as the fallback for a lane without a match
     pub prompt_lookup: bool,
     /// opt-in far-key pruning budget on full-attention passes (`--full-attn-budget`; None = exact unpruned)
@@ -463,7 +463,7 @@ struct DsparkTelemetry {
     split_pool_fallbacks: AtomicU64,
     /// Gate passed, then the verify subset proposed k = 0.
     split_zero_draft: AtomicU64,
-    /// `--prompt-lookup` counters (the same `Arc` as [`DsparkRuntime::prompt_lookup`]).
+    /// `INK_PROMPT_LOOKUP` counters (the same `Arc` as [`DsparkRuntime::prompt_lookup`]).
     prompt_lookup: Option<Arc<PromptLookupTelemetry>>,
 }
 
@@ -477,7 +477,7 @@ impl DsparkTelemetry {
     }
 }
 
-/// The speculative verify runtime (`--dspark`, `--prompt-lookup`, or both). With `prompt_lookup`, each lane
+/// The speculative verify runtime (`--dspark`, `INK_PROMPT_LOOKUP`, or both). With `prompt_lookup`, each lane
 /// drafts from its own n-gram index first (a one-hot draft); the DSpark drafter, when loaded, is the
 /// fallback for a lane without a match.
 struct DsparkRuntime {
@@ -493,7 +493,7 @@ impl DsparkRuntime {
     }
 }
 
-/// `--prompt-lookup` counters for /health. A verify step is per batch; the lane counters are per lane-step.
+/// `INK_PROMPT_LOOKUP` counters for /health. A verify step is per batch; the lane counters are per lane-step.
 /// The `/health` `prompt_lookup` object: totals, the acceptance-length histogram (`accept_len_hist[a]`, matched
 /// lanes that kept `a` drafts) and the match-length histogram (`match_len_hist[n]`, suffix length `n`).
 fn prompt_lookup_health(pl: &PromptLookupTelemetry) -> Value {
@@ -511,6 +511,8 @@ fn prompt_lookup_health(pl: &PromptLookupTelemetry) -> Value {
         "filler_lanes": ld(&pl.filler_lanes),
         "filler_accepted": ld(&pl.filler_accepted),
         "pinned_lanes": ld(&pl.pinned_lanes),
+        "json_lanes": ld(&pl.json_lanes),
+        "json_accepted": ld(&pl.json_accepted),
         "proposed": proposed,
         "accepted": accepted,
         "acceptance_rate": if proposed > 0 { accepted as f64 / proposed as f64 } else { 0.0 },
@@ -532,6 +534,9 @@ struct PromptLookupTelemetry {
     filler_lanes: AtomicU64,
     /// Lane-steps pinned to one token (open tool-call JSON, thinking-budget edge, reply budget).
     pinned_lanes: AtomicU64,
+    /// Matched lane-steps inside open tool-call JSON (verified under the grammar mask), and their accepted drafts.
+    json_lanes: AtomicU64,
+    json_accepted: AtomicU64,
     /// Draft tokens proposed and accepted on matched lanes.
     proposed: AtomicU64,
     accepted: AtomicU64,
@@ -554,6 +559,8 @@ impl PromptLookupTelemetry {
             dspark_fallback_lanes: AtomicU64::new(0),
             filler_lanes: AtomicU64::new(0),
             pinned_lanes: AtomicU64::new(0),
+            json_lanes: AtomicU64::new(0),
+            json_accepted: AtomicU64::new(0),
             proposed: AtomicU64::new(0),
             accepted: AtomicU64::new(0),
             filler_accepted: AtomicU64::new(0),
@@ -1155,6 +1162,49 @@ fn choose_preempt_victim(
 
 /// A Layer 3 paged lane: reusable blocked `Lane` on GPU plus its `EntryTree` pin state.
 /// `tick` is the scheduler's logical clock (not wall time): a smaller tick was freed longer ago.
+/// Speculative verification of one-hot drafts under a tool-call grammar. Position `i` samples from target
+/// row `i` restricted by `mask` at the grammar state reached after the tokens already emitted in this round,
+/// which is exactly what 1-token decode would apply there (`Active::sample_cpu_token`). A draft the mask
+/// forbids has `p = 0` and is rejected; the residual at the first rejection is drawn from the masked
+/// distribution with the draft zeroed. Each emitted token advances working copies of the grammar and the
+/// thinking state through the same `observe_eos` / `observe_token` calls the commit loop makes, and the
+/// round stops where the commit loop would stop (a forced token or a stop). The copies are dropped: nothing
+/// here changes the lane's real grammar, so a rejection needs no rollback.
+#[allow(clippy::too_many_arguments)]
+fn grammar_verify_round(
+    sampler: &mut Sampler,
+    think: &ThinkBudget,
+    grammar: &crate::json_grammar::ToolCallGrammar,
+    drafts: &[u32],
+    rows: &[&[f32]],
+    sp: &Specials,
+    vocab: &crate::json_grammar::VocabBytes,
+    eos: u32,
+    mask: impl Fn(&crate::json_grammar::ToolCallGrammar, u32) -> bool,
+) -> Result<Vec<u32>, &'static str> {
+    assert_eq!(rows.len(), drafts.len() + 1, "one target row per draft, plus the bonus row");
+    let mut g = grammar.clone();
+    let mut th = think.clone();
+    let mut out = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let ban = th.ban_token(sp);
+        let (tok, accepted) = match drafts.get(i) {
+            Some(&d) => sampler.reject_onehot_filtered(d, row, ban, |id| mask(&g, id))?,
+            None => (sampler.sample_next_filtered(row, ban, sampler.softcap, |id| mask(&g, id))?, false),
+        };
+        out.push(tok);
+        if !accepted {
+            break;
+        }
+        let obs = th.observe_eos(tok, sp, eos);
+        if obs != tok || [eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool].contains(&obs) {
+            break;
+        }
+        g.observe_token(obs, vocab, sp.msg_model, sp.c_think, sp.c_text, sp.c_tool, sp.end, sp.end_sampling, eos);
+    }
+    Ok(out)
+}
+
 struct LaneS {
     lane: Lane,
     blocks: LaneBlockState,
@@ -1440,6 +1490,24 @@ impl Active {
             Some(tok) => Ok(tok),
             None => self.sample_cpu_token(&eng.span_logits(row), softcap, sp, vocab),
         }
+    }
+
+    /// Verify one-hot drafts for a lane whose tool-call JSON grammar is open (`INK_PROMPT_LOOKUP`).
+    /// See [`grammar_verify_round`]; this lane's grammar, thinking state and sampler are the inputs, and
+    /// only the sampler stream advances: the lane's grammar and thinking state move when the commit loop
+    /// observes the emitted tokens, exactly as for decoded tokens.
+    fn verify_json_drafts(
+        &mut self,
+        drafts: &[u32],
+        rows: &[&[f32]],
+        sp: &Specials,
+        vocab: &crate::json_grammar::VocabBytes,
+        eos: u32,
+    ) -> Result<Vec<u32>, &'static str> {
+        let grammar = self.tool_grammar.as_ref().ok_or("json draft lane has no tool grammar")?;
+        grammar_verify_round(&mut self.sampler, &self.think, grammar, drafts, rows, sp, vocab, eos, |g, id| {
+            !g.is_in_json() || g.allows_token(id, vocab, sp.end)
+        })
     }
 
     fn sample_cpu_token(
@@ -2960,7 +3028,7 @@ fn scheduler(
             job: None,
         })
         .collect();
-    // `--prompt-lookup`: one n-gram index per lane, keyed by the request it indexed.
+    // `INK_PROMPT_LOOKUP`: one n-gram index per lane, keyed by the request it indexed.
     let mut pl_index: Vec<(u64, crate::prompt_lookup::PromptLookup)> =
         (0..nlanes).map(|_| (u64::MAX, crate::prompt_lookup::PromptLookup::new())).collect();
     if let Some(st) = spill_telemetry {
@@ -3935,7 +4003,7 @@ fn scheduler(
                         VerifyLaneEligibility,
                     };
                     let draft_sc = ds_rt.draft_softcap();
-                    // `--prompt-lookup`: sync each lane's n-gram index and classify the lane, per lane.
+                    // `INK_PROMPT_LOOKUP`: sync each lane's n-gram index and classify the lane, per lane.
                     let mut pl_props: Vec<Option<crate::prompt_lookup::Proposal>> = Vec::new();
                     let dispatch = if let Some(pl_tel) = &ds_rt.prompt_lookup {
                         let mut roles = Vec::with_capacity(need_dec.len());
@@ -3945,18 +4013,20 @@ fn scheduler(
                             let role = if a.n_past < a.pf_end || a.pending.is_none() || a.job.loopcd_omega != 0.0 {
                                 PlLaneRole::Blocker
                             } else {
+                                // Open tool-call JSON drafts too: its drafts are verified under the grammar mask.
                                 let rem_tokens = a.job.max.saturating_sub(a.gen);
                                 let think_ok = a.think.draft_ok(ds_rt.draft_k);
-                                let grammar_ok = !a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
-                                if think_ok && grammar_ok && rem_tokens >= 2 {
+                                if think_ok && rem_tokens >= 2 {
                                     let slot = &mut pl_index[i];
                                     if slot.0 != a.job.seq {
                                         *slot = (a.job.seq, crate::prompt_lookup::PromptLookup::new());
                                     }
                                     slot.1.sync(&a.history);
                                     let prop = slot.1.propose(&a.history, ds_rt.draft_k);
+                                    let in_json = a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
                                     let matched = prop.is_some()
-                                        || ds_rt.drafter.as_ref().is_some_and(|d| d.has_suffix_hit(&a.history, a.think.ban_token(&sp)));
+                                        || (!in_json
+                                            && ds_rt.drafter.as_ref().is_some_and(|d| d.has_suffix_hit(&a.history, a.think.ban_token(&sp))));
                                     pl_props.push(prop);
                                     roles.push(PlLane { lane: i, p0, kv_cap: eng.max_ctx, role: PlLaneRole::Draft { matched } });
                                     continue;
@@ -3976,7 +4046,7 @@ fn scheduler(
                         }
                         d
                     } else {
-                        let drafter = ds_rt.drafter.as_ref().expect("--dspark runtime without --prompt-lookup has a drafter");
+                        let drafter = ds_rt.drafter.as_ref().expect("--dspark runtime without INK_PROMPT_LOOKUP has a drafter");
                         let elig: Vec<VerifyLaneEligibility> = need_dec
                             .iter()
                             .map(|&i| {
@@ -4038,11 +4108,16 @@ fn scheduler(
                             if !gate_declined {
                             let mut proposals = Vec::with_capacity(v_lanes.len());
                             let mut kinds: Vec<SpecKind> = Vec::with_capacity(v_lanes.len());
+                            // Lanes whose tool-call JSON is open at the start of the step: verified on the CPU
+                            // under the grammar mask (`grammar_verify_round`), whatever their sampler.
+                            let mut json_lanes: Vec<bool> = Vec::with_capacity(v_lanes.len());
                             for (vi, &i) in v_lanes.iter().enumerate() {
                                 let a = lanes[i].job.as_mut().unwrap();
                                 let p0 = a.n_past;
                                 let need_logits = !a.sampler.greedy();
                                 let ban = a.think.ban_token(&sp);
+                                let in_json = a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
+                                json_lanes.push(in_json);
                                 if ds_rt.prompt_lookup.is_some() {
                                     // `plan_prompt_lookup_step` keeps `need_dec` order and `pl_props` follows it.
                                     let (tokens, kind) = match pl_props[vi].take() {
@@ -4053,11 +4128,11 @@ fn scheduler(
                                         }
                                         None => {
                                             let pinned = !(a.think.draft_ok(ds_rt.draft_k)
-                                                && !a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json())
                                                 && a.job.max.saturating_sub(a.gen) >= 2);
                                             // A DSpark fallback must cover the whole shared k (one span is
-                                            // either one-hot or drafter-q); otherwise a filler rides.
-                                            let fb = if pinned {
+                                            // either one-hot or drafter-q), and its `q` knows no grammar;
+                                            // otherwise a filler rides.
+                                            let fb = if pinned || in_json {
                                                 None
                                             } else {
                                                 ds_rt.drafter.as_ref().map(|d| {
@@ -4287,9 +4362,9 @@ fn scheduler(
                                         // or full-vocab stochastic `uses_gpu_gumbel`) or exact CPU
                                         // `Sampler::verify_round` (stochastic with `top_k > 0 || top_p < 1.0`).
                                         // Pinned lanes are sampled from their first row below, whatever their sampler.
-                                        let all_gpu_reject = v_lanes.iter().zip(&kinds).all(|(&i, &kind)| {
+                                        let all_gpu_reject = v_lanes.iter().zip(&kinds).zip(&json_lanes).all(|((&i, &kind), &json)| {
                                             let a = lanes[i].job.as_ref().unwrap();
-                                            kind == SpecKind::Pinned || a.sampler.greedy() || a.uses_gpu_gumbel()
+                                            kind == SpecKind::Pinned || (!json && (a.sampler.greedy() || a.uses_gpu_gumbel()))
                                         });
                                         let mut span_decisions: Vec<Result<Vec<u32>, String>> =
                                             Vec::with_capacity(v_lanes.len());
@@ -4352,6 +4427,14 @@ fn scheduler(
                                                 if kind == SpecKind::Pinned {
                                                     // Decided from its first row below; its sampler stream is untouched here.
                                                     span_decisions.push(Ok(Vec::new()));
+                                                } else if json_lanes[si] {
+                                                    let t_rows: Vec<Vec<f32>> =
+                                                        (0..=k).map(|r| eng.span_logits(base + r).to_vec()).collect();
+                                                    let t_refs: Vec<&[f32]> = t_rows.iter().map(Vec::as_slice).collect();
+                                                    span_decisions.push(
+                                                        a.verify_json_drafts(&prop.tokens, &t_refs, &sp, &vocab_bytes, tk.eos)
+                                                            .map_err(String::from),
+                                                    );
                                                 } else if a.sampler.greedy() || a.uses_gpu_gumbel() {
                                                     let param = crate::engine::DSparkRejectSpanParams {
                                                         seed: a.job.seed,
@@ -4486,8 +4569,11 @@ fn scheduler(
                                                             );
                                                         }
                                                         final_emitted.push(obs);
-                                                        let entered_json =
-                                                            a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
+                                                        // A lane that entered JSON inside the span had its later drafts
+                                                        // verified without the mask: stop there. A lane verified under
+                                                        // the grammar (`json_lanes`) keeps its whole round.
+                                                        let entered_json = !json_lanes[si]
+                                                            && a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
                                                         if obs != raw_tok
                                                             || stop.contains(&obs)
                                                             || entered_json
@@ -4567,6 +4653,10 @@ fn scheduler(
                                                                     .fetch_add(1, Ordering::Relaxed);
                                                                 pl.match_len_hist[order.min(crate::prompt_lookup::MAX_ORDER)]
                                                                     .fetch_add(1, Ordering::Relaxed);
+                                                                if json_lanes[si] {
+                                                                    pl.json_lanes.fetch_add(1, Ordering::Relaxed);
+                                                                    pl.json_accepted.fetch_add(acc, Ordering::Relaxed);
+                                                                }
                                                             }
                                                             SpecKind::Model => {
                                                                 pl.dspark_fallback_lanes.fetch_add(1, Ordering::Relaxed);
@@ -19112,6 +19202,192 @@ mod tests {
         assert!(active.uses_gpu_gumbel(), "GPU Gumbel must resume immediately after <|end_message|>");
     }
 
+    /// A `ping` tool lane in model message, header written, `<|content_invoke_tool_json|>` open.
+    fn json_lane(tk: &Tokenizer, sp: &Specials, temp: f32, seed: u64) -> Active {
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(tk);
+        let (cx, _) = admission_test_ctx(1);
+        let permit = cx.admission.try_acquire().unwrap();
+        let (out, _events) = job_events();
+        let req = json!({"tools": [{"type": "function", "function": {"name": "ping", "parameters": {
+            "type": "object", "properties": {"host": {"type": "string"}}, "required": ["host"],
+            "additionalProperties": false}}}]});
+        let catalog = crate::json_grammar::ToolCatalog::from_request(&req).unwrap();
+        let job = Job::new(1, Instant::now(), vec![sp.msg_user, sp.end], 64, temp, 0, 1.0, seed, 0, 0.0, 0, out, permit)
+            .with_tool_catalog(Some(catalog.clone()));
+        let mut a = Active {
+            pf_end: 2,
+            n_past: 2,
+            cached: 0,
+            stitched: 0,
+            stitch_plans: VecDeque::new(),
+            gen: 0,
+            restoring_target: None,
+            timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+            sampler: Sampler::new(temp, 0, 1.0, 0.0, seed),
+            draft_sampler: Sampler::draft(temp, 0, 1.0, 0.0, seed),
+            think: ThinkBudget::new(0),
+            tool_grammar: Some(crate::json_grammar::ToolCallGrammar::new(catalog)),
+            pending: None,
+            emit_q: VecDeque::new(),
+            history: Vec::new(),
+            track_history: false,
+            job,
+        };
+        a.commit_sampled_token(sp.msg_model, sp, &vocab, tk.eos);
+        for tok in tk.encode("ping", false) {
+            a.commit_sampled_token(tok, sp, &vocab, tk.eos);
+        }
+        a.commit_sampled_token(sp.c_tool, sp, &vocab, tk.eos);
+        assert!(a.tool_grammar.as_ref().unwrap().is_in_json());
+        a
+    }
+
+    /// The grammar's verdict on every token: two grammars in the same state agree everywhere.
+    fn grammar_allows(a: &Active, tk: &Tokenizer, sp: &Specials) -> Vec<bool> {
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(tk);
+        let g = a.tool_grammar.as_ref().unwrap();
+        (0..tk.vocab_len() as u32).map(|id| g.is_in_json() && g.allows_token(id, &vocab, sp.end)).collect()
+    }
+
+    /// Prompt-lookup drafts inside open tool-call JSON are verified under the grammar mask (greedy):
+    /// the result is what 1-token masked decode emits, a planted slip that skips the mask is caught, and
+    /// after a partial acceptance the committed grammar state equals plain decode's, while the verify
+    /// itself leaves the lane's grammar untouched (nothing to roll back).
+    #[test]
+    fn json_drafts_verify_under_the_grammar_mask_greedy() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
+        let payload: Vec<u32> = tk.encode(r#"{"args":{"host":"a"}}"#, false);
+        let close = tk.encode("}", false)[0];
+        // Row i: the payload token at 30, and a token the grammar forbids there at 40 (`}` before the
+        // object opens, `<|end_message|>` before it closes).
+        let rows: Vec<Vec<f32>> = (0..=payload.len())
+            .map(|i| {
+                let mut r = vec![-5.0f32; tk.vocab_len()];
+                let want = payload.get(i).copied().unwrap_or(sp.end);
+                r[want as usize] = 30.0;
+                let bad = if i == 0 { close } else { sp.end };
+                if i < payload.len() {
+                    r[bad as usize] = 40.0;
+                }
+                r
+            })
+            .collect();
+        let refs: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
+        // Plain masked decode, one token at a time.
+        let mut plain = json_lane(&tk, &sp, 0.0, 7);
+        let mut want = Vec::new();
+        for r in &rows {
+            let t = plain.sample_cpu_token(r, 0.0, &sp, &vocab).unwrap();
+            plain.commit_sampled_token(t, &sp, &vocab, tk.eos);
+            want.push(t);
+        }
+        assert_eq!(&want[..payload.len()], &payload[..]);
+        assert_eq!(want[payload.len()], sp.end);
+
+        // Correct drafts: all accepted, plus the bonus `<|end_message|>`.
+        let mut lane = json_lane(&tk, &sp, 0.0, 7);
+        let before = grammar_allows(&lane, &tk, &sp);
+        let got = lane.verify_json_drafts(&payload, &refs, &sp, &vocab, tk.eos).unwrap();
+        assert_eq!(got, want);
+        assert_eq!(grammar_allows(&lane, &tk, &sp), before, "verify must not move the lane's grammar");
+
+        // The planted slip: the same round without the mask takes the forbidden `}` at position 0.
+        let slip = grammar_verify_round(
+            &mut Sampler::new(0.0, 0, 1.0, 0.0, 7),
+            &lane.think,
+            lane.tool_grammar.as_ref().unwrap(),
+            &payload,
+            &refs,
+            &sp,
+            &vocab,
+            tk.eos,
+            |_, _| true,
+        )
+        .unwrap();
+        assert_ne!(slip, want[..slip.len()].to_vec(), "skipping the mask must change the output");
+        assert_eq!(slip, vec![close]);
+
+        // Partial acceptance: a wrong draft at position 5 keeps 5 drafts and emits the masked argmax there.
+        let mut drafts = payload.clone();
+        drafts[5] = tk.encode("x", false)[0];
+        let mut lane = json_lane(&tk, &sp, 0.0, 7);
+        let got = lane.verify_json_drafts(&drafts, &refs, &sp, &vocab, tk.eos).unwrap();
+        assert_eq!(got, want[..6].to_vec());
+        for &t in &got {
+            lane.commit_sampled_token(t, &sp, &vocab, tk.eos);
+        }
+        let mut reference = json_lane(&tk, &sp, 0.0, 7);
+        for &t in &want[..6] {
+            reference.commit_sampled_token(t, &sp, &vocab, tk.eos);
+        }
+        assert_eq!(grammar_allows(&lane, &tk, &sp), grammar_allows(&reference, &tk, &sp));
+        assert!(lane.tool_grammar.as_ref().unwrap().is_in_json());
+    }
+
+    /// At temperature 1 inside a JSON string the first emitted token is distributed as masked decode's draw,
+    /// whether the draft is likely, unlikely or forbidden; skipping the mask emits the forbidden token.
+    #[test]
+    fn json_drafts_keep_the_masked_distribution_when_sampled() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
+        let prefix = tk.encode(r#"{"args":{"host":""#, false);
+        let [a, b, q] = [tk.encode("a", false)[0], tk.encode("b", false)[0], tk.encode("\"", false)[0]];
+        let mut row = vec![-30.0f32; tk.vocab_len()];
+        row[a as usize] = 2.0;
+        row[b as usize] = 1.5;
+        row[q as usize] = 1.0;
+        row[sp.end as usize] = 2.5; // forbidden inside a string
+        let rows: [&[f32]; 2] = [&row, &row];
+        let trials = 8000u64;
+        let lane_at = |seed: u64| {
+            let mut l = json_lane(&tk, &sp, 1.0, seed);
+            for &t in &prefix {
+                l.commit_sampled_token(t, &sp, &vocab, tk.eos);
+            }
+            l
+        };
+        let mut want = std::collections::HashMap::new();
+        for seed in 0..trials {
+            let mut l = lane_at(seed);
+            *want.entry(l.sample_cpu_token(&row, 0.0, &sp, &vocab).unwrap()).or_insert(0f64) += 1.0 / trials as f64;
+        }
+        assert!(!want.contains_key(&sp.end));
+        for d in [a, q, sp.end] {
+            let mut got = std::collections::HashMap::new();
+            let mut slip_end = 0usize;
+            for seed in 0..trials {
+                let mut l = lane_at(seed ^ 0xfeed);
+                let first = l.verify_json_drafts(&[d], &rows, &sp, &vocab, tk.eos).unwrap()[0];
+                *got.entry(first).or_insert(0f64) += 1.0 / trials as f64;
+                // The slip may accept the forbidden end, which the working grammar then refuses to observe
+                // (it panics on a violating token): either way the forbidden token was taken.
+                let slip = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    grammar_verify_round(
+                        &mut l.sampler,
+                        &l.think,
+                        l.tool_grammar.as_ref().unwrap(),
+                        &[d],
+                        &rows,
+                        &sp,
+                        &vocab,
+                        tk.eos,
+                        |_, _| true,
+                    )
+                    .unwrap()[0]
+                }));
+                slip_end += usize::from(slip.map_or(true, |t| t == sp.end));
+            }
+            let keys: std::collections::HashSet<u32> = want.keys().chain(got.keys()).copied().collect();
+            let tvd: f64 = 0.5
+                * keys.iter().map(|k| (want.get(k).unwrap_or(&0.0) - got.get(k).unwrap_or(&0.0)).abs()).sum::<f64>();
+            assert!(tvd < 0.03, "draft {d}: tvd {tvd:.4} {got:?} vs {want:?}");
+            assert!(slip_end > (trials / 10) as usize, "draft {d}: the unmasked slip should emit the forbidden end");
+        }
+    }
+
     #[test]
     fn multipart_assistant_with_empty_parts_and_following_user_turn_preserves_exact_history_tokens() {
         let tk = Tokenizer::for_byte_test();
@@ -23064,7 +23340,7 @@ mod tests {
         }
     }
 
-    /// `--prompt-lookup` (no drafter weights) is exact: each lane's output is token-for-token the output
+    /// `INK_PROMPT_LOOKUP` (no drafter weights) is exact: each lane's output is token-for-token the output
     /// of plain 1-token decode, on a 3-lane batch where two lanes match their prompts at once, one lane
     /// has no match at first (it rides with a filler and must not stop the others drafting), and the
     /// target diverges from what the history predicts. Run on the CPU one-hot rejection path
@@ -23175,6 +23451,99 @@ mod tests {
         assert!(health["matched_lanes"].as_u64().unwrap() > 0, "{health}");
         let hist_sum: u64 = health["accept_len_hist"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).sum();
         assert_eq!(hist_sum, health["matched_lanes"].as_u64().unwrap());
+    }
+
+    /// `INK_PROMPT_LOOKUP` inside open tool-call JSON: a tool lane whose prompt holds an earlier identical call
+    /// drafts the JSON from it, verified under the grammar mask, and emits exactly what plain decode emits.
+    #[test]
+    fn scheduler_prompt_lookup_drafts_tool_call_json_and_matches_plain_decode() {
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        let mut call: Vec<u32> = vec![sp.msg_model];
+        call.extend(tk.encode("ping", false));
+        call.push(sp.c_tool);
+        call.extend(tk.encode(r#"{"args":{"host":"example.org"}}"#, false));
+        call.push(sp.end);
+        let mut prompt: Vec<u32> = vec![sp.msg_user];
+        prompt.extend(tk.encode("check_the_host_twice", false));
+        prompt.push(sp.end);
+        prompt.extend_from_slice(&call);
+        prompt.push(sp.msg_tool);
+        prompt.extend(tk.encode("ok", false));
+        prompt.push(sp.end);
+        let p_len = prompt.len();
+        let mut s_gen = call.clone();
+        s_gen.push(tk.eos);
+        static GEN: std::sync::OnceLock<(usize, Vec<u32>)> = std::sync::OnceLock::new();
+        GEN.set((p_len, s_gen.clone())).unwrap();
+        fn target(pos: usize) -> u32 {
+            let (p_len, g) = GEN.get().unwrap();
+            pos.checked_sub(p_len - 1).and_then(|i| g.get(i).copied()).unwrap_or(10)
+        }
+        let req = json!({"tools": [{"type": "function", "function": {"name": "ping", "parameters": {
+            "type": "object", "properties": {"host": {"type": "string"}}, "required": ["host"],
+            "additionalProperties": false}}}]});
+        let catalog = crate::json_grammar::ToolCatalog::from_request(&req).unwrap();
+        let run = |rt: Option<&DsparkRuntime>| -> (Vec<u32>, usize) {
+            let eng = Engine::stub_for_scheduler_dspark_test(256, n_vocab, 12, 12, target, false);
+            let (jtx, jrx) = channel::<Job>();
+            let admission = AdmissionGate::new(1, 1, TEST_HANG_GUARD);
+            let (out, events) = job_events();
+            jtx.send(
+                Job::new(1, Instant::now(), prompt.clone(), 64, 1e-3, 65, 1.0, 5, 0, 0.0, 0, out, admission.try_acquire().unwrap())
+                    .with_tool_catalog(Some(catalog.clone())),
+            )
+            .unwrap();
+            let collector = std::thread::spawn(move || {
+                let mut toks = Vec::new();
+                loop {
+                    match events.recv_timeout(TEST_HANG_GUARD).unwrap() {
+                        Ev::Tok(t) => toks.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { .. } => break,
+                        Ev::Err(e) | Ev::Failed(e) => panic!("tool job failed: {e}"),
+                    }
+                }
+                drop(jtx);
+                toks
+            });
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            scheduler(
+                &eng,
+                &tk,
+                sp,
+                1,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                Arc::new(SchedulerHealth::new(Instant::now())),
+                Arc::new(LiveCounters::default()),
+                rt,
+                step::SERVE_PREFILL_SHARE,
+                None,
+                None,
+            );
+            (collector.join().unwrap(), eng.test_verify_dispatches.get() + eng.test_decode_dispatches.get())
+        };
+        let (plain, plain_steps) = run(None);
+        assert_eq!(plain, s_gen, "plain decode follows the target");
+        let pl = Arc::new(PromptLookupTelemetry::new());
+        let rt = DsparkRuntime {
+            drafter: None,
+            draft_k: 4,
+            telemetry: Arc::new(DsparkTelemetry::with_prompt_lookup(4, Some(pl.clone()))),
+            prompt_lookup: Some(pl.clone()),
+        };
+        let (spec, spec_steps) = run(Some(&rt));
+        assert_eq!(spec, plain, "drafting inside tool-call JSON must not change the output");
+        let h = prompt_lookup_health(&pl);
+        assert!(h["json_lanes"].as_u64().unwrap() > 0, "no JSON drafting happened: {h}");
+        assert!(h["json_accepted"].as_u64().unwrap() >= 8, "JSON drafts were not accepted: {h}");
+        assert!(spec_steps < plain_steps, "{spec_steps} steps with drafting vs {plain_steps} without");
     }
 
     #[test]

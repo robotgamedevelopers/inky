@@ -48,7 +48,7 @@ enum Policy {
     /// the sampled draft equals the recorded token (one draw of the coupling; a soft `q` is accepted with
     /// `min(1, p/q)`, so this is the right order of magnitude, not exact).
     DsparkSampled,
-    /// `--prompt-lookup`: rolling-hash index, longest suffix up to 8, one-hot draft, proposals that run
+    /// `INK_PROMPT_LOOKUP`: rolling-hash index, longest suffix up to 8, one-hot draft, proposals that run
     /// on into repeats; propose only when the match is at least `min_order` tokens.
     PromptLookup { min_order: usize },
 }

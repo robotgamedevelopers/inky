@@ -120,10 +120,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --exact           lossless and fully deterministic inference (omit for default fast mode)
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --dspark PATH     opt-in DSpark drafter GGUF for speculative decoding (default: off)
-  --prompt-lookup   opt-in prompt-lookup (n-gram) speculative drafting, no drafter weights needed; with
-                    --dspark, n-gram first and the DSpark drafter as the fallback (default: off)
-  --draft-k N       draft tokens per speculative verify step in 1..=4, or 1..=8 with --prompt-lookup
-                    and no --dspark (default 3)
+  --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
   --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env)
   --ikv-key-env NAME
                     use a >= 32-byte HMAC-SHA256 secret key from the named environment variable (required with --ikv-dir)
@@ -433,6 +430,18 @@ fn ink_dispatch_trace(value: Result<String, std::env::VarError>) -> Result<bool,
     Ok(ink_switch("INK_DISPATCH_TRACE", value, parse)?.unwrap_or(false))
 }
 
+/// `INK_PROMPT_LOOKUP`: internal experiment switch (AGENTS.md rule 2). 1: prompt-lookup (n-gram) speculative
+/// drafting on the DSpark verify path, no drafter weights needed; with `--dspark`, n-gram first and the DSpark
+/// drafter as the per-lane fallback. `--draft-k` may then go to 8 without `--dspark`. Unset or 0, off.
+fn ink_prompt_lookup(value: Result<String, std::env::VarError>) -> Result<bool, String> {
+    let parse = |name: &str, value: &str| match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("{name} must be 0 or 1")),
+    };
+    Ok(ink_switch("INK_PROMPT_LOOKUP", value, parse)?.unwrap_or(false))
+}
+
 /// `INK_QUEUE_WAIT_SECS`: internal experiment switch (AGENTS.md rule 2). Wall-clock wait in seconds
 /// (1..=86400) in the admission queue before returning 429; unset, 300 s (`DEFAULT_QUEUE_WAIT_SECS`).
 fn ink_queue_wait_secs(value: Result<String, std::env::VarError>) -> Result<std::time::Duration, String> {
@@ -467,11 +476,13 @@ fn apply_ink_switches(
     }
     o.queue_wait = ink_queue_wait_secs(read("INK_QUEUE_WAIT_SECS"))?;
     o.gpu_step_timeout = ink_gpu_step_timeout_secs(read("INK_GPU_STEP_TIMEOUT_SECS"))?;
+    o.prompt_lookup = ink_prompt_lookup(read("INK_PROMPT_LOOKUP"))?;
+    check_draft_k(o.draft_k, o.prompt_lookup, o.dspark.is_some())?;
     Ok(())
 }
 
 /// `--draft-k` up to `prompt_lookup::MAX_K`; [`check_draft_k`] narrows it to `MAX_DRAFT_K` unless prompt
-/// lookup drafts alone.
+/// lookup (`INK_PROMPT_LOOKUP=1`) drafts alone.
 fn parse_draft_k(flag: &str, value: &str) -> Result<usize, String> {
     let k: usize = value.parse().map_err(|_| {
         format!("{flag} must be an integer between {} and {}", scheduler::MIN_DRAFT_K, scheduler::MAX_DRAFT_K)
@@ -486,14 +497,15 @@ fn parse_draft_k(flag: &str, value: &str) -> Result<usize, String> {
     Ok(k)
 }
 
-/// `--draft-k` above `MAX_DRAFT_K` is for prompt lookup alone (the DSpark drafter stops at 4).
+/// `--draft-k` above `MAX_DRAFT_K` is for prompt lookup alone (the DSpark drafter stops at 4). Checked once
+/// `INK_PROMPT_LOOKUP` is known ([`apply_ink_switches`]).
 fn check_draft_k(k: usize, prompt_lookup: bool, dspark: bool) -> Result<(), String> {
     let max = if prompt_lookup && !dspark { prompt_lookup::MAX_K } else { scheduler::MAX_DRAFT_K };
     if (scheduler::MIN_DRAFT_K..=max).contains(&k) {
         Ok(())
     } else {
         Err(format!(
-            "--draft-k must be an integer between {} and {} (1 and {} with --prompt-lookup and no --dspark)",
+            "--draft-k must be an integer between {} and {} (1 and {} with INK_PROMPT_LOOKUP=1 and no --dspark)",
             scheduler::MIN_DRAFT_K,
             scheduler::MAX_DRAFT_K,
             prompt_lookup::MAX_K
@@ -830,7 +842,6 @@ fn parse_serve(
             "--no-mpp" => o.no_mpp = true,
             "--dspark" => o.dspark = Some(std::path::PathBuf::from(value()?)),
             "--draft-k" => o.draft_k = parse_draft_k(flag, value()?)?,
-            "--prompt-lookup" => o.prompt_lookup = true,
             "--full-attn-budget" => o.full_attn_budget = Some(parse_full_attn_budget(flag, value()?)?),
             "--sparse-topk" => explicit_sparse_topk = Some(Some(parse_sparse_topk(flag, value()?)?)),
             "--no-sparse-topk" => explicit_sparse_topk = Some(None),
@@ -926,7 +937,9 @@ fn parse_serve(
     if o.sparse_topk.is_some() && o.dspark.is_some() {
         return Err("--sparse-topk cannot be combined with --dspark".into());
     }
-    check_draft_k(o.draft_k, o.prompt_lookup, o.dspark.is_some())?;
+    if o.dspark.is_some() {
+        check_draft_k(o.draft_k, false, true)?;
+    }
     if o.sparse_topk.is_some() && o.full_attn_budget.is_some() {
         return Err("--sparse-topk cannot be combined with --full-attn-budget".into());
     }
@@ -1426,7 +1439,8 @@ mod cli_tests {
             (&["--dspark"], "missing value for --dspark"),
             (&["--draft-k"], "missing value for --draft-k"),
             (&["--draft-k", "0"], "--draft-k must be an integer between 1 and 4"),
-            (&["--draft-k", "5"], "--draft-k must be an integer between 1 and 4"),
+            (&["--draft-k", "9"], "--draft-k must be an integer between 1 and 4"),
+            (&["--dspark", "mtp.gguf", "--draft-k", "5"], "--draft-k must be an integer between 1 and 4"),
             (&["--draft-k", "abc"], "--draft-k must be an integer between 1 and 4"),
             (&["--typo"], "unknown serve option --typo"),
         ] {
@@ -1490,21 +1504,24 @@ mod cli_tests {
         assert_eq!(dspark.draft_k, 4);
         assert_eq!(dspark.sparse_topk, None);
         assert_eq!(serve_args(&["--draft-k", "1"]).unwrap().draft_k, 1);
-        // --prompt-lookup needs no weights and drafts up to 8 alone; with --dspark the DSpark bound holds.
-        let pl = serve_args(&["--prompt-lookup", "--draft-k", "8"]).unwrap();
+        // Prompt lookup is the internal INK_PROMPT_LOOKUP switch, not a flag (AGENTS.md rule 2).
+        assert!(serve_args(&["--prompt-lookup"]).is_err());
+        let pl_env = |args: &[&str], v: &str| -> Result<serve::ServeOpts, String> {
+            let mut o = serve_args(args)?;
+            apply_ink_switches(&mut o, |name| {
+                if name == "INK_PROMPT_LOOKUP" { Ok(v.to_string()) } else { Err(std::env::VarError::NotPresent) }
+            })?;
+            Ok(o)
+        };
+        let pl = pl_env(&["--draft-k", "8"], "1").unwrap();
         assert!(pl.prompt_lookup && pl.dspark.is_none());
         assert_eq!(pl.draft_k, 8);
-        assert!(!serve_args(&[]).unwrap().prompt_lookup);
-        assert!(serve_args(&["--prompt-lookup", "--dspark", "mtp.gguf", "--draft-k", "5"])
-            .err()
-            .unwrap()
-            .contains("--draft-k must be an integer between 1 and 4"));
-        assert!(serve_args(&["--prompt-lookup", "--draft-k", "9"]).is_err());
+        assert!(!pl_env(&[], "0").unwrap().prompt_lookup);
+        assert!(pl_env(&["--draft-k", "5"], "0").err().unwrap().contains("between 1 and 4"));
+        assert!(pl_env(&["--dspark", "mtp.gguf", "--draft-k", "4"], "1").unwrap().prompt_lookup);
+        assert!(pl_env(&[], "yes").err().unwrap().contains("INK_PROMPT_LOOKUP must be 0 or 1"));
         // Prompt lookup leaves the default sparse top-k on (DSpark turns it off).
-        assert_eq!(
-            serve_args(&["--prompt-lookup"]).unwrap().sparse_topk,
-            serve_args(&[]).unwrap().sparse_topk
-        );
+        assert_eq!(pl.sparse_topk, serve_args(&[]).unwrap().sparse_topk);
         let spilled = serve_args(&["--spill-dir", "spill-out", "--max-spill-bytes", "1048576", "--kv8"]).unwrap();
         assert_eq!(spilled.spill_dir, Some(std::path::PathBuf::from("spill-out")));
         assert_eq!(spilled.max_spill_bytes, 1_048_576);

@@ -490,7 +490,7 @@ impl Sampler {
         out
     }
 
-    /// [`Self::verify_round_with_ban`] for deterministic drafts (`--prompt-lookup`): the draft distribution
+    /// [`Self::verify_round_with_ban`] for deterministic drafts (`INK_PROMPT_LOOKUP`): the draft distribution
     /// is `q = one_hot(d)`, so `d` is accepted with probability `min(1, p(d))` and a rejection draws from
     /// `norm([p - one_hot(d)]_+)`, which is `p` with `d` zeroed. No draft rows exist.
     pub fn verify_round_onehot_with_ban(&mut self, draft_tokens: &[u32], target_rows: &[&[f32]], ban: Option<u32>) -> Vec<u32> {
@@ -509,19 +509,37 @@ impl Sampler {
     }
 
     fn reject_onehot_at(&mut self, d: u32, target: &[f32], ban: Option<u32>) -> (u32, bool) {
-        let total = self.prepare_row(target, ban, self.softcap).expect("invalid target sampling row");
+        self.reject_onehot_filtered(d, target, ban, |_| true).expect("invalid target sampling row")
+    }
+
+    /// One one-hot draft position against the target restricted to `allow` (a tool-call grammar's mask),
+    /// the same restriction [`Self::sample_next_filtered`] applies in decode: a forbidden `d` has `p(d) = 0`
+    /// and is always rejected, and the residual is the masked `p` with `d` zeroed. Greedy (`temp == 0`)
+    /// accepts iff `d` is the masked argmax, and otherwise emits that argmax.
+    pub fn reject_onehot_filtered<F: FnMut(u32) -> bool>(
+        &mut self,
+        d: u32,
+        target: &[f32],
+        ban: Option<u32>,
+        allow: F,
+    ) -> Result<(u32, bool), &'static str> {
+        if self.greedy() {
+            let t = self.sample_next_filtered(target, ban, self.softcap, allow)?;
+            return Ok((t, t == d));
+        }
+        let total = self.prepare_row_filtered(target, ban, self.softcap, allow)?;
         let pd = self.cand.iter().find(|&&(_, t)| t == d).map_or(0.0, |&(w, _)| w / total);
         // p(d) >= 1 accepts without a draw, as `reject_at` does for p >= q.
         if pd > 0.0 && (pd >= 1.0 || crate::prompt_lookup::onehot_accept(pd, self.next_f32())) {
-            return (d, true);
+            return Ok((d, true));
         }
         let resid: Vec<(u32, f32)> =
             self.cand.iter().filter(|&&(w, t)| t != d && w > 0.0).map(|&(w, t)| (t, w / total)).collect();
         if resid.is_empty() {
             let p: Vec<(u32, f32)> = self.cand.iter().filter(|c| c.0 > 0.0).map(|&(w, t)| (t, w / total)).collect();
-            return (self.draw_dist(&p), false);
+            return Ok((self.draw_dist(&p), false));
         }
-        (self.draw_dist(&resid), false)
+        Ok((self.draw_dist(&resid), false))
     }
 
     fn reject_at(&mut self, draft_tok: u32, target: &[f32], draft: &[f32], ban: Option<u32>) -> (u32, bool) {

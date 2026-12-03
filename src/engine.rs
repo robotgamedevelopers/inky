@@ -1615,7 +1615,7 @@ pub struct DSparkRejectSpanParams {
     pub ban_tok: Option<u32>,
     /// Per-span temperature (`< 1e-5` = greedy raw argmax, `>= 1e-5` = stochastic rejection sampling).
     pub temp: f32,
-    /// Deterministic drafts (`--prompt-lookup`): `q = one_hot(d)`, so `d` is accepted with probability
+    /// Deterministic drafts (`INK_PROMPT_LOOKUP`): `q = one_hot(d)`, so `d` is accepted with probability
     /// `p(d)` and a rejection draws from `p` with `d` zeroed. Such a span needs no draft logits.
     pub onehot: bool,
 }

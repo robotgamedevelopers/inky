@@ -305,7 +305,7 @@ fn dspark_reject(
     dspark_reject_x(gpu, n, target, draft_toks, draft, temp, seed, never, false)
 }
 
-/// [`dspark_reject`] with the span's one-hot (`--prompt-lookup`) flag.
+/// [`dspark_reject`] with the span's one-hot (`INK_PROMPT_LOOKUP`) flag.
 #[allow(clippy::too_many_arguments)]
 fn dspark_reject_x(
     gpu: &Gpu,
@@ -417,7 +417,7 @@ fn metal_dspark_reject_never_emits_the_never_token() {
     assert_eq!(dspark_reject(&gpu, N, &target, &[NEVER], &draft, 0.0, 0, u32::MAX), (1, vec![NEVER, NEVER]));
 }
 
-/// `k_dspark_reject` with one-hot drafts (`--prompt-lookup`, `q = one_hot(d)`): greedy accepts exactly the
+/// `k_dspark_reject` with one-hot drafts (`INK_PROMPT_LOOKUP`, `q = one_hot(d)`): greedy accepts exactly the
 /// target argmax chain; stochastic emits tokens distributed as the target `p` whatever is drafted (accept
 /// `d` with `p(d)`, else draw from `p` with `d` zeroed). It reads no draft logits: they are NaN here.
 #[test]
