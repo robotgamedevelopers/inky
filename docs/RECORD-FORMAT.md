@@ -47,8 +47,8 @@ directory that spans an upgrade repairs and replays cleanly either way.
 | `seed_source` | `request` (the request's `seed`), `exact` (`--exact`'s hash of prompt and settings) or `fresh` (random per request) |
 | `max_tokens` | the generation cap after the context clamp |
 
-`output` (present when the turn generated: status 200, or 499 with tokens already generated; absent on
-rejections):
+`output` (present when the turn generated anything or finished, whatever its status: a 499 cancel or a
+mid-reply 500 keeps the tokens it got to, with `finish_reason` null; absent on rejections):
 
 | Key | Meaning |
 |---|---|
@@ -57,11 +57,34 @@ rejections):
 | `tool_calls` | `[{"name", "arguments"}]` in order. `arguments` is the parsed JSON object. When the model's tool body did not parse (the client got `{"_unparsed": ...}`), `arguments` is `null` and `arguments_raw` holds the raw body |
 | `truncated_tool_call` | only when a length stop cut a tool body off: `{"name", "arguments": null, "arguments_raw"}`. It was never sent as a call |
 | `finish_reason` | the generation's own reason (as `response.generation_finish_reason`); `null` when the turn was cancelled before it finished |
-| `token_ids` | every generated token id in order, control tokens included (thinking/text/tool channel markers, end tokens), the prompt not included. Forced think-budget close tokens are in the stream; `response.think_budget_hit` marks such turns |
+| `token_ids` | every generated token id in order, as the client received it: control tokens included (message, thinking/text/tool channel markers, end tokens, the stop token), the prompt not included. Tokens accepted from DSpark or prompt-lookup drafts are in it like any other; drafts that were rejected are not |
+| `server_inserted` | `[{"start", "len", "cause"}]`: runs of `token_ids` the server put in the reply in place of what the model sampled, in order. Today one cause, `think_budget_close`: the forced thinking close (`think_cap`: the optional bridge, `<\|end_message\|>`, `<\|message_model\|>`) when a turn hits its thinking budget. Empty when the model sampled every token. Optional on read |
 
 `content`, `reasoning` and `tool_calls` are the same reading of the tokens the chat reply makes
 (`serve::reply::parse`); `token_ids` is the exact sequence, the one to train on. The prompt's token ids are
 not recorded: re-render `request` with the same tokenizer and effort.
+
+## Training on records
+
+- Train on `token_ids`, with the loss over the assistant tokens only, and mask out every `server_inserted`
+  run: the model did not choose those tokens. The tokens after a forced close are the model's own again.
+- Keep only finished turns: `output.finish_reason` not null, `response.status_code` 200. A null
+  `finish_reason` is a cancel, a timeout or an error, cut wherever it stopped.
+- Sampling constraints are not insertions: the `<|content_thinking|>` ban after a cap, the tool-call JSON
+  grammar and the `<|endoftext|>` mask narrow what the model could sample, but every token outside
+  `server_inserted` is one it sampled.
+- Rendering an output back: the assistant message `{"role": "assistant", "reasoning_content": reasoning
+  (omitted when empty), "content": content, "tool_calls": [{"type": "function", "function": {"name",
+  "arguments": <arguments as JSON text>}}]}` renders through inky's chat template to exactly `token_ids`
+  when the model wrote the template's own shape: one thinking message, then one text message, then its tool
+  calls, each tool header the call's name, compact JSON with sorted keys, canonical tokenization, then the stop
+  token (`serve::reply` test `recorded_output_renders_back_through_the_chat_template_to_its_token_ids`).
+  It is not exact when the model interleaved messages in another order or wrote several of one kind (they
+  are joined), wrote arguments in another key order or spacing, wrote a header other than the name, split
+  text into non-canonical tokens, or wrote a call that did not parse (`arguments: null`). Those are exactly
+  the cases where only `token_ids` says what the model produced; the next turn's `request` holds the client's
+  re-rendered copy, not these tokens.
+- `sampling.temperature` and `top_p` are the request's values; the sampler runs them as `f32`.
 
 Example (wrapped):
 
@@ -74,7 +97,7 @@ Example (wrapped):
  "output":{"content":"","reasoning":"The failing assert is on line 3...","finish_reason":"tool_calls",
    "tool_calls":[{"name":"read_file","arguments":{"path":"src/lib.rs"}},
                  {"name":"run_test","arguments":null,"arguments_raw":"{\"name\":\"run_test\",\"args\":"}],
-   "token_ids":[200005,...]}}
+   "token_ids":[200005,...],"server_inserted":[]}}
 ```
 
 ## Cost and size

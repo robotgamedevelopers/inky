@@ -408,6 +408,16 @@ impl RecordedToolCall {
     }
 }
 
+/// A run of output tokens the server put in the reply itself rather than the model sampling them: `len` token ids
+/// from `token_ids[start]`, and why (`"think_budget_close"`: the forced thinking close of `think_cap`). Training
+/// must mask them out of the loss; the model did not choose them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InsertedSpan {
+    pub start: usize,
+    pub len: usize,
+    pub cause: String,
+}
+
 /// The assistant output of one turn, as generated: the answer text, the thinking text, the tool calls, the
 /// generation's finish reason and the generated token ids (control tokens included; the prompt is not).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -420,6 +430,8 @@ pub struct RecordedOutput {
     /// The generation's own finish reason (`response.generation_finish_reason`); `None` when it never finished.
     pub finish_reason: Option<String>,
     pub token_ids: Vec<u32>,
+    /// The tokens in `token_ids` the server inserted (in order, not overlapping); empty when the model sampled all.
+    pub server_inserted: Vec<InsertedSpan>,
 }
 
 impl RecordedOutput {
@@ -430,6 +442,9 @@ impl RecordedOutput {
             "tool_calls": self.tool_calls.iter().map(RecordedToolCall::to_json).collect::<Vec<_>>(),
             "finish_reason": self.finish_reason,
             "token_ids": self.token_ids,
+            "server_inserted": self.server_inserted.iter()
+                .map(|r| json!({"start": r.start, "len": r.len, "cause": r.cause}))
+                .collect::<Vec<_>>(),
         });
         if let Some(t) = &self.truncated_tool_call {
             v["truncated_tool_call"] = t.to_json();
@@ -465,7 +480,32 @@ impl RecordedOutput {
             .iter()
             .map(|t| t.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("invalid output.token_ids[]"))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { content: text("content")?, reasoning: text("reasoning")?, tool_calls, truncated_tool_call, finish_reason, token_ids })
+        // Optional on read; inky always writes it.
+        let mut server_inserted = Vec::new();
+        if let Some(spans) = obj.get("server_inserted") {
+            let mut next = 0usize;
+            for r in spans.as_array().ok_or("output.server_inserted must be an array")? {
+                let n = |key: &str| {
+                    r[key].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| format!("invalid output.server_inserted[].{key}"))
+                };
+                let (start, len) = (n("start")?, n("len")?);
+                let cause = r["cause"].as_str().ok_or("invalid output.server_inserted[].cause")?.to_owned();
+                if len == 0 || start < next || start.checked_add(len).is_none_or(|end| end > token_ids.len()) {
+                    return Err("output.server_inserted[] out of order or outside token_ids".into());
+                }
+                next = start + len;
+                server_inserted.push(InsertedSpan { start, len, cause });
+            }
+        }
+        Ok(Self {
+            content: text("content")?,
+            reasoning: text("reasoning")?,
+            tool_calls,
+            truncated_tool_call,
+            finish_reason,
+            token_ids,
+            server_inserted,
+        })
     }
 }
 
@@ -1551,6 +1591,7 @@ mod tests {
                 }),
                 finish_reason: Some("tool_calls".into()),
                 token_ids: vec![200_005, 12, 0, u32::MAX, 7],
+                server_inserted: vec![InsertedSpan { start: 1, len: 2, cause: "think_budget_close".into() }],
             }),
             sampling: Some(SamplingSettings {
                 temperature: 0.7,
@@ -1581,6 +1622,7 @@ mod tests {
         assert_eq!(v["output"]["tool_calls"][1]["arguments_raw"], "{\"name\":\"run_test\",\"args\":");
         assert_eq!(v["output"]["token_ids"][3], u64::from(u32::MAX));
         assert_eq!(v["sampling"]["seed"], u64::MAX);
+        assert_eq!(v["output"]["server_inserted"], json!([{"start": 1, "len": 2, "cause": "think_budget_close"}]));
         assert!(cards_line_valid(&line));
         // An adapter id round-trips too.
         let mut tuned = entry;
@@ -1592,11 +1634,19 @@ mod tests {
             ("tool_calls", json!([{"name": "f"}])),
             ("tool_calls", json!([{"name": "f", "arguments": "{}"}])),
             ("reasoning", json!(null)),
+            ("server_inserted", json!([{"start": 4, "len": 2, "cause": "x"}])),
+            ("server_inserted", json!([{"start": 0, "len": 0, "cause": "x"}])),
+            ("server_inserted", json!([{"start": 2, "len": 1, "cause": "x"}, {"start": 1, "len": 1, "cause": "x"}])),
+            ("server_inserted", json!([{"start": 0, "len": 1}])),
         ] {
             let mut v = v2_entry().to_json();
             v["output"][path] = bad;
-            assert!(RecordEntry::from_json(&v).is_err(), "output.{path}");
+            assert!(RecordEntry::from_json(&v).is_err(), "output.{path} {}", v["output"][path]);
         }
+        // A row without `server_inserted` (optional on read) has none.
+        let mut v = v2_entry().to_json();
+        v["output"].as_object_mut().unwrap().remove("server_inserted");
+        assert!(RecordEntry::from_json(&v).unwrap().output.unwrap().server_inserted.is_empty());
     }
 
     #[test]
