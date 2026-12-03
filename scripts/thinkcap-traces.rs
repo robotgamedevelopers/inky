@@ -262,6 +262,8 @@ struct VerifyLaneStub {
     tool_grammar: Option<json_grammar::ToolCallGrammar>,
 }
 
+include!("verify_lane_extracted.rs");
+
 struct VerifyEngineStub {
     max_ctx: usize,
 }
@@ -325,7 +327,8 @@ impl Harness {
         let bridge: Vec<u32> = vec![Tok::BridgeTok.to_id(&sp); bridge_len];
         let pol = think_cap::ThinkCapPolicy::new(answer_room, &bridge, &sp);
         let think = ThinkBudget::with_policy(req_budget, max_gen, pol.answer_room, pol.close);
-        let grammar = json_grammar::ToolCallGrammar::new(build_tool_catalog());
+        // As the scheduler builds it (`with_marks`): the grammar masks and rewrites with the served specials.
+        let grammar = json_grammar::ToolCallGrammar::new(build_tool_catalog()).with_marks(sp.span_marks());
         Self {
             tk,
             sp,

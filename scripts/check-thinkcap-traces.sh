@@ -56,6 +56,18 @@ impl Value {
     }
 }
 
+/// serde_json compares a `Value` with a string as the string it holds (`tool_choice == "none"`).
+impl PartialEq<str> for Value {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == Some(other)
+    }
+}
+impl PartialEq<&str> for Value {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == Some(*other)
+    }
+}
+
 /// `json_grammar::read_call_body` (the reply path, which no thinkcap walk reaches) reads with these. The stub
 /// reads numbers as Rust parses them and refuses every document: only the signatures must match.
 pub trait FromJson: Sized {
@@ -119,6 +131,13 @@ tb_e = sv.index("#[derive(Clone, Debug)]\nstruct LiveJobProgress {", tb_s)
 vc_s = sv.index("let rem_budget = a\n")
 vc_e = sv.index("let n_keep = final_emitted.len().clamp(1, 1 + k);", vc_s)
 (dir_p / "verify_commit_extracted.rs").write_text("{\n" + sv[vc_s:vc_e] + "}\n")
+
+# The lane methods the verify loop calls (the commit of a drawn token, the mask test), as methods of the stub.
+nu_s = sv.index("    fn next_token_unmasked(&self) -> bool {")
+nu_e = sv.index("\n    }\n", nu_s) + len("\n    }\n")
+od_s = sv.index("    fn observe_drawn_token(")
+od_e = sv.index("\n    }\n", od_s) + len("\n    }\n")
+(dir_p / "verify_lane_extracted.rs").write_text("impl VerifyLaneStub {\n" + sv[nu_s:nu_e] + sv[od_s:od_e] + "}\n")
 
 dm_s = sv.index("// The scheduler\x27s counts are exact:")
 dm_e = sv.index("think_budget_hit = prog.think_budget_hit;", dm_s)
