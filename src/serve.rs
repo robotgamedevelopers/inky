@@ -22995,9 +22995,16 @@ mod tests {
     }
 
     fn open_split_telemetry() -> (DsparkRuntime, Arc<DsparkTelemetry>) {
+        // Parallel tests share a process id. A per-call sequence keeps each GGUF path private.
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
         let tk = Tokenizer::for_test();
         let n_vocab = tk.vocab_len();
-        let path = std::env::temp_dir().join(format!("inky-mixed-dspark-{}.gguf", std::process::id()));
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "inky-mixed-dspark-{}-{}.gguf",
+            std::process::id(),
+            n
+        ));
         crate::dspark::write_suffix_dspark_gguf(&path, n_vocab, 64, 4).unwrap();
         let drafter = crate::dspark::DsparkDrafter::load(&path, n_vocab, 64, 20).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -23053,7 +23060,8 @@ mod tests {
             2,
             Instant::now(),
             (0..61u32).map(|i| 15 + i).collect(),
-            1,
+            // Prefill emits 22 at position 60 and spends one token. One more remains for the peel decode.
+            2,
             1e-3,
             65,
             1.0,
@@ -23091,8 +23099,12 @@ mod tests {
             None,
         );
         let (verify_toks, peel_toks) = collector.join().unwrap();
-        assert_eq!(verify_toks, vec![22, 23, 24, 25, 10]);
-        assert_eq!(peel_toks, vec![22]);
+        // Position 60 is the prefill emission. The verify step then emits the accepted drafts and the bonus.
+        assert_eq!(&verify_toks[..1], &[22]);
+        assert_eq!(&verify_toks[1..], &[23, 24, 25, 10]);
+        // The peeled lane has no suffix hit. 22 is its prefill token; 23 is the one-token decode at position 61.
+        assert_eq!(&peel_toks[..1], &[22]);
+        assert_eq!(&peel_toks[1..], &[23]);
         assert_eq!(eng.test_verify_dispatches.get(), 1);
         assert_eq!(eng.test_decode_dispatches.get(), 1);
         assert_eq!(telemetry.split_opportunities.load(Ordering::Relaxed), 1);
@@ -23143,7 +23155,8 @@ mod tests {
             12,
             Instant::now(),
             (0..61u32).map(|i| 15 + i).collect(),
-            1,
+            // Prefill emits 22 at position 60 and spends one token. One more remains for the peel decode.
+            2,
             1e-3,
             65,
             1.0,
@@ -23167,18 +23180,37 @@ mod tests {
             }
             let release = Release(shared_ev_bg);
             gate_bg.wait_entered_poll(TEST_HANG_GUARD);
+            // Prefill already sent 22. A decode token is sampled only after this wait.
+            let mut prefill = Vec::new();
             loop {
                 match ev_peel.rx.try_recv() {
                     Ok(Ev::Alive) => {}
-                    Ok(Ev::Tok(t)) => panic!("peeled lane emitted {t} before cancel"),
+                    Ok(Ev::Tok(t)) => {
+                        assert_eq!(t, 22, "only the prefill token is queued before cancel");
+                        prefill.push(t);
+                    }
                     Ok(Ev::Done { .. }) => panic!("peeled lane finished before cancel"),
                     Ok(Ev::Err(e) | Ev::Failed(e)) => panic!("peeled lane failed before cancel: {e}"),
                     Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
                 }
             }
-            drop(ev_peel);
+            assert_eq!(prefill, vec![22], "prefill emission");
+            // Cancel during the verify wait, and keep the receiver so a later decode token is visible.
+            ev_peel.state.cancelled.store(true, Ordering::Release);
             release.0.setSignaledValue(1);
             let verify_toks = collect_until_done(&ev_verify);
+            let mut after = Vec::new();
+            loop {
+                match ev_peel.rx.try_recv() {
+                    Ok(Ev::Alive) => {}
+                    Ok(Ev::Tok(t)) => after.push(t),
+                    Ok(Ev::Done { .. }) => panic!("peeled lane finished after cancel"),
+                    Ok(Ev::Err(e) | Ev::Failed(e)) => panic!("peeled lane failed after cancel: {e}"),
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+                }
+            }
+            assert!(after.is_empty(), "post-cancel decode token: {after:?}");
+            drop(ev_peel);
             drop(jtx);
             verify_toks
         });
@@ -23202,8 +23234,11 @@ mod tests {
             None,
         );
         let verify_toks = controller.join().unwrap();
-        assert_eq!(verify_toks, vec![22, 23, 24, 25, 10]);
+        assert_eq!(&verify_toks[..1], &[22]);
+        assert_eq!(&verify_toks[1..], &[23, 24, 25, 10]);
         assert_eq!(eng.test_verify_dispatches.get(), 1);
+        // The peel buffer is committed before the cancel is observed. Sampling then sees the cancel and sends nothing.
+        assert_eq!(eng.test_decode_dispatches.get(), 1);
         assert_eq!(telemetry.split_opportunities.load(Ordering::Relaxed), 1);
         assert_eq!(telemetry.split_gate_fallbacks.load(Ordering::Relaxed), 0);
         assert_eq!(telemetry.splits_executed.load(Ordering::Relaxed), 1);
