@@ -7,10 +7,11 @@ use serde_json::{json, Value};
 /// inside a tool body, which never becomes a call; it carries the call's header and the body's raw text.
 enum ReplyPart { Text(String), Thinking(String), Tool(String, Value, bool), Truncated(String, String) }
 
-/// The call's name and arguments, and whether the arguments fell back to `{"_unparsed": <text>}`.
+/// The call's name and arguments, and whether the arguments fell back to `{"_unparsed": <text>}`: a body that is
+/// not JSON, or has a number serde_json would not read exactly (`json_grammar::read_call_body`).
 fn parse_tool_call(header: &[u8], body: &[u8]) -> (String, Value, bool) {
     let s = String::from_utf8_lossy(body);
-    let v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+    let v = crate::json_grammar::read_call_body(&s);
     let name = v["name"].as_str().map(str::to_owned).unwrap_or_else(|| String::from_utf8_lossy(header).into_owned());
     let parsed = v["args"].is_object();
     let args = if parsed { v["args"].clone() } else { json!({"_unparsed": s}) };

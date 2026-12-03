@@ -10,8 +10,11 @@ use serde_json::Value;
 use std::sync::Arc;
 
 const MAX_DEPTH_CAP: usize = 32;
-const MAX_SCHEMAS: usize = 64;
-const MAX_FIXED_STRINGS: usize = 128;
+/// Compiled object schemas per request: each tool takes a wrapper, its arguments and one per nested
+/// object property, so an agent's 40-odd tools need well over 64. Indices are `u16`.
+const MAX_SCHEMAS: usize = 4096;
+/// One fixed string per tool name.
+const MAX_FIXED_STRINGS: usize = 1024;
 const MAX_SCHEMA_PROPS: usize = 64;
 const NO_SCHEMA: u16 = u16::MAX;
 const NO_FIXED_STR: u16 = u16::MAX;
@@ -320,6 +323,9 @@ impl ObjectSchema {
 pub struct SchemaArena {
     schemas: Vec<ObjectSchema>,
     fixed_strings: Vec<Vec<u8>>,
+    /// The first bound the request's tools went past. Past a bound the arena stops compiling, so the serve
+    /// routes refuse such a request with a 400 rather than leave its tools unchecked.
+    over_limit: Option<String>,
 }
 
 fn json_escaped_inner(s: &str) -> Vec<u8> {
@@ -328,8 +334,13 @@ fn json_escaped_inner(s: &str) -> Vec<u8> {
 }
 
 impl SchemaArena {
+    fn note_over_limit(&mut self, what: String) {
+        self.over_limit.get_or_insert(what);
+    }
+
     fn intern_fixed_str(&mut self, s: &str) -> u16 {
         if self.fixed_strings.len() >= MAX_FIXED_STRINGS {
+            self.note_over_limit(format!("more than {MAX_FIXED_STRINGS} tool names"));
             return NO_FIXED_STR;
         }
         let esc = json_escaped_inner(s);
@@ -405,6 +416,7 @@ impl SchemaArena {
 
     pub fn compile_object_schema(&mut self, schema: &Value, depth: usize) -> u16 {
         if self.schemas.len() >= MAX_SCHEMAS {
+            self.note_over_limit(schemas_over_limit());
             return NO_SCHEMA;
         }
         let Some(obj) = schema.as_object() else {
@@ -433,6 +445,12 @@ impl SchemaArena {
                 }
             }
         }
+        // `prop_names` keeps the first MAX_SCHEMA_PROPS names; one more distinct name would go unchecked.
+        let required = obj.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+        let keys = props_map.into_iter().flat_map(|pm| pm.keys().map(String::as_str));
+        if prop_names.len() == MAX_SCHEMA_PROPS && required.chain(keys).any(|n| !prop_names.iter().any(|p| p == n)) {
+            self.note_over_limit(format!("an object schema with more than {MAX_SCHEMA_PROPS} properties"));
+        }
         if prop_names.is_empty() && allow_additional {
             return NO_SCHEMA;
         }
@@ -452,6 +470,7 @@ impl SchemaArena {
             });
         }
         if self.schemas.len() >= MAX_SCHEMAS {
+            self.note_over_limit(schemas_over_limit());
             return NO_SCHEMA;
         }
         let id = self.schemas.len() as u16;
@@ -520,7 +539,20 @@ pub struct ToolCatalog {
     fallback_wrapper_schema: u16,
 }
 
+/// The schema bound as a 400 names it.
+fn schemas_over_limit() -> String {
+    format!("more than {MAX_SCHEMAS} object schemas (one per tool, per tool's arguments and per nested object)")
+}
+
 impl ToolCatalog {
+    /// The first bound the tools went past, as a 400's message: past it the grammar would not check them.
+    pub fn over_limit(&self) -> Option<String> {
+        self.arena
+            .over_limit
+            .as_ref()
+            .map(|what| format!("tools: the request declares {what}; inky's tool-call grammar checks at most that many"))
+    }
+
     /// Extract tool definitions from either OpenAI `/v1/chat/completions` (`tools[].function.{name, parameters}`)
     /// or Anthropic `/v1/messages` (`tools[].{name, input_schema}`). Returns `None` when no tools are present.
     pub fn from_request(req: &Value) -> Option<Arc<Self>> {
@@ -546,6 +578,7 @@ impl ToolCatalog {
         let mut tools = Vec::with_capacity(raw_tools.len());
         for (name, params) in raw_tools {
             if arena.schemas.len() + 2 >= MAX_SCHEMAS {
+                arena.note_over_limit(schemas_over_limit());
                 break;
             }
             let args_schema = params
@@ -780,6 +813,20 @@ impl StrSubState {
     }
 }
 
+/// The grammar never masks a digit to keep a number small: masking the digit the model wanted makes it write
+/// something else, and the number silently becomes a different number. It lets a number run until a part
+/// reaches its cap below, and only then makes the number close; [`read_call_body`] refuses every literal that
+/// reached a cap (it may have been cut there) and every literal serde_json would not read exactly, so such a
+/// call goes out as `{"_unparsed": ...}` and is counted in `tool_call_parse_fallback`.
+///
+/// Integer-part digits: 21. Every 20-digit integer above `u64::MAX` and every 21-digit one is out of range,
+/// so a cut integer is refused by value anyway.
+const NUM_INT_DIGITS_CAP: u8 = 21;
+/// Fraction digits: a literal with 32 is accepted, one with 33 was possibly cut and is refused.
+const NUM_FRAC_DIGITS_CAP: u8 = 33;
+/// Exponent digits (leading zeros count): 4 are accepted (`1e-0308`), 5 were possibly cut and are refused.
+const NUM_EXP_DIGITS_CAP: u8 = 5;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NumStage {
     Sign,
@@ -801,100 +848,151 @@ impl NumStage {
         )
     }
 
+    /// An `integer` field takes the same syntax as a `number` field: refusing `.` or `e` there would turn
+    /// `1.5e3` into `1`. A non-integer reaches the client as written, where its type check sees it.
+    /// At a cap the part takes nothing more, so the number can only close (and is then refused, see above).
     #[inline]
-    fn step_digit_or_part(&mut self, b: u8, int_only: bool) -> bool {
-        match *self {
+    fn step_digit_or_part(&mut self, b: u8) -> bool {
+        let next = match *self {
             Self::Sign => match b {
-                // Disallow `-0` for `int_only` so Rust `serde_json` `i64`/`as_i64` consumers never receive float `-0.0`.
-                b'0' if !int_only => {
-                    *self = Self::Zero;
-                    true
-                }
-                b'1'..=b'9' => {
-                    *self = Self::Int { digits: 1 };
-                    true
-                }
-                _ => false,
+                // `read_call_body` sends `-0` as `0`: an integer field gets an integer.
+                b'0' => Some(Self::Zero),
+                b'1'..=b'9' => Some(Self::Int { digits: 1 }),
+                _ => None,
             },
-            Self::Zero => {
-                if int_only {
-                    return false;
-                }
-                match b {
-                    b'.' => {
-                        *self = Self::FracNeedDigit;
-                        true
-                    }
-                    b'e' | b'E' => {
-                        *self = Self::ExpSignOrDigit;
-                        true
-                    }
-                    _ => false,
-                }
-            }
-            Self::Int { digits } => match b {
-                b'0'..=b'9' if digits < 18 => {
-                    *self = Self::Int { digits: digits + 1 };
-                    true
-                }
-                b'.' if !int_only => {
-                    *self = Self::FracNeedDigit;
-                    true
-                }
-                b'e' | b'E' if !int_only => {
-                    *self = Self::ExpSignOrDigit;
-                    true
-                }
-                _ => false,
+            Self::Zero => match b {
+                b'.' => Some(Self::FracNeedDigit),
+                b'e' | b'E' => Some(Self::ExpSignOrDigit),
+                _ => None,
             },
-            Self::FracNeedDigit => {
-                if b.is_ascii_digit() {
-                    *self = Self::Frac { digits: 1 };
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::Frac { digits } => match b {
-                b'0'..=b'9' if digits < 16 => {
-                    *self = Self::Frac { digits: digits + 1 };
-                    true
-                }
-                b'e' | b'E' => {
-                    *self = Self::ExpSignOrDigit;
-                    true
-                }
-                _ => false,
+            Self::Int { digits } if digits < NUM_INT_DIGITS_CAP => match b {
+                b'0'..=b'9' => Some(Self::Int { digits: digits + 1 }),
+                b'.' => Some(Self::FracNeedDigit),
+                b'e' | b'E' => Some(Self::ExpSignOrDigit),
+                _ => None,
+            },
+            Self::FracNeedDigit => b.is_ascii_digit().then_some(Self::Frac { digits: 1 }),
+            Self::Frac { digits } if digits < NUM_FRAC_DIGITS_CAP => match b {
+                b'0'..=b'9' => Some(Self::Frac { digits: digits + 1 }),
+                b'e' | b'E' => Some(Self::ExpSignOrDigit),
+                _ => None,
             },
             Self::ExpSignOrDigit => match b {
-                b'+' | b'-' => {
-                    *self = Self::ExpNeedDigit;
-                    true
-                }
-                b'0'..=b'9' => {
-                    *self = Self::Exp { digits: 1 };
-                    true
-                }
-                _ => false,
+                b'+' | b'-' => Some(Self::ExpNeedDigit),
+                b'0'..=b'9' => Some(Self::Exp { digits: 1 }),
+                _ => None,
             },
-            Self::ExpNeedDigit => {
-                if b.is_ascii_digit() {
-                    *self = Self::Exp { digits: 1 };
-                    true
-                } else {
-                    false
-                }
+            Self::ExpNeedDigit => b.is_ascii_digit().then_some(Self::Exp { digits: 1 }),
+            Self::Exp { digits } if digits < NUM_EXP_DIGITS_CAP => {
+                b.is_ascii_digit().then_some(Self::Exp { digits: digits + 1 })
             }
-            Self::Exp { digits } => {
-                if b.is_ascii_digit() && digits < 4 {
-                    *self = Self::Exp { digits: digits + 1 };
-                    true
-                } else {
-                    false
-                }
+            Self::Int { .. } | Self::Frac { .. } | Self::Exp { .. } => None,
+        };
+        match next {
+            Some(stage) => {
+                *self = stage;
+                true
             }
+            None => false,
         }
     }
+}
+
+/// Whether serde_json reads the number literal `lit` exactly as written: an integer (no `.`, `e` or `E`) only
+/// when it fits `i64` (negative) or `u64` (otherwise), since serde_json reads a larger one as a rounded `f64`;
+/// any other literal only when it is finite, a nonzero literal does not read as `0.0` (underflow), and
+/// serde_json's `f64` is the correctly rounded value of the literal (`str::parse`). A literal with a part at its
+/// cap is refused too: the grammar may have cut it there. `-0` (integer syntax) is exact: it is sent as `0`.
+fn number_reads_exactly(lit: &str) -> bool {
+    let b = lit.as_bytes();
+    let body = b.strip_prefix(b"-").unwrap_or(b);
+    let int_len = body.iter().take_while(|c| c.is_ascii_digit()).count();
+    let rest = &body[int_len..];
+    let (frac_len, rest) = match rest.strip_prefix(b".") {
+        Some(r) => {
+            let n = r.iter().take_while(|c| c.is_ascii_digit()).count();
+            (Some(n), &r[n..])
+        }
+        None => (None, rest),
+    };
+    let exp_len = match rest.first() {
+        Some(b'e' | b'E') => {
+            let r = rest[1..].strip_prefix(b"+").or_else(|| rest[1..].strip_prefix(b"-")).unwrap_or(&rest[1..]);
+            let n = r.iter().take_while(|c| c.is_ascii_digit()).count();
+            if n != r.len() {
+                return false;
+            }
+            Some(n)
+        }
+        Some(_) => return false,
+        None => None,
+    };
+    let well_formed = int_len > 0
+        && (int_len == 1 || body[0] != b'0')
+        && frac_len != Some(0)
+        && exp_len != Some(0);
+    if !well_formed
+        || int_len >= usize::from(NUM_INT_DIGITS_CAP)
+        || frac_len.unwrap_or(0) >= usize::from(NUM_FRAC_DIGITS_CAP)
+        || exp_len.unwrap_or(0) >= usize::from(NUM_EXP_DIGITS_CAP)
+    {
+        return false;
+    }
+    if frac_len.is_none() && exp_len.is_none() {
+        return if b[0] == b'-' { lit == "-0" || lit.parse::<i64>().is_ok() } else { lit.parse::<u64>().is_ok() };
+    }
+    let Ok(want) = lit.parse::<f64>() else {
+        return false;
+    };
+    let mantissa_nonzero = body.iter().take_while(|c| !matches!(c, b'e' | b'E')).any(|c| matches!(c, b'1'..=b'9'));
+    want.is_finite()
+        && (want != 0.0 || !mantissa_nonzero)
+        && serde_json::from_str::<f64>(lit).is_ok_and(|got| got.to_bits() == want.to_bits())
+}
+
+/// Reads a tool body as `serve::reply` sends it: `Value::Null` (the call goes out as `{"_unparsed": ...}` and is
+/// counted in `tool_call_parse_fallback`) unless the body is JSON whose every number serde_json reads exactly
+/// (see [`number_reads_exactly`]). A number is never sent changed: rounded, cut or rescaled.
+pub fn read_call_body(body: &str) -> Value {
+    let b = body.as_bytes();
+    let mut minus_zero: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while i < b.len() && matches!(b[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+                    i += 1;
+                }
+                let lit = &body[start..i];
+                if !number_reads_exactly(lit) {
+                    return Value::Null;
+                }
+                if lit == "-0" {
+                    minus_zero.push(start);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    let parsed = if minus_zero.is_empty() {
+        serde_json::from_str(body)
+    } else {
+        // serde_json reads `-0` as the float `-0.0`; an integer has no negative zero, so it is sent as `0`.
+        let mut fixed = b.to_vec();
+        for at in minus_zero {
+            fixed[at] = b' ';
+        }
+        serde_json::from_slice(&fixed)
+    };
+    parsed.unwrap_or(Value::Null)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -941,7 +1039,7 @@ enum Phase {
     ArrExpectValOrEnd,
     ArrExpectVal,
     InString(StrMode),
-    InNumber { stage: NumStage, int_only: bool },
+    InNumber(NumStage),
     InLit { target: [u8; 5], len: u8, pos: u8 },
     AfterValue,
     Complete,
@@ -1104,27 +1202,15 @@ impl AutoState {
                 true
             }
             b'-' if spec.mask.contains(TypeMask::NUM) || spec.mask.contains(TypeMask::INT) => {
-                let int_only = !spec.mask.contains(TypeMask::NUM);
-                self.phase = Phase::InNumber {
-                    stage: NumStage::Sign,
-                    int_only,
-                };
+                self.phase = Phase::InNumber(NumStage::Sign);
                 true
             }
             b'0' if spec.mask.contains(TypeMask::NUM) || spec.mask.contains(TypeMask::INT) => {
-                let int_only = !spec.mask.contains(TypeMask::NUM);
-                self.phase = Phase::InNumber {
-                    stage: NumStage::Zero,
-                    int_only,
-                };
+                self.phase = Phase::InNumber(NumStage::Zero);
                 true
             }
             b'1'..=b'9' if spec.mask.contains(TypeMask::NUM) || spec.mask.contains(TypeMask::INT) => {
-                let int_only = !spec.mask.contains(TypeMask::NUM);
-                self.phase = Phase::InNumber {
-                    stage: NumStage::Int { digits: 1 },
-                    int_only,
-                };
+                self.phase = Phase::InNumber(NumStage::Int { digits: 1 });
                 true
             }
             b't' if spec.mask.contains(TypeMask::BOOL) => {
@@ -1431,9 +1517,9 @@ impl AutoState {
                     }
                 }
             },
-            Phase::InNumber { mut stage, int_only } => {
-                if stage.step_digit_or_part(b, int_only) {
-                    self.phase = Phase::InNumber { stage, int_only };
+            Phase::InNumber(mut stage) => {
+                if stage.step_digit_or_part(b) {
+                    self.phase = Phase::InNumber(stage);
                     return true;
                 }
                 if !stage.is_complete() {
@@ -1679,9 +1765,9 @@ impl ToolCallGrammar {
                     return false;
                 }
             }
-            Phase::InNumber { stage, int_only } => {
+            Phase::InNumber(stage) => {
                 let mut probe = stage;
-                if !probe.step_digit_or_part(b0, int_only)
+                if !probe.step_digit_or_part(b0)
                     && !(stage.is_complete()
                         && (is_json_ws(b0) || matches!(b0, b',' | b'}' | b']')))
                 {
@@ -1977,7 +2063,8 @@ mod tests {
             step(&mut g, tok);
         }
         let dot_tok = tk.encode(".", false)[0];
-        assert!(!g.allows_token(dot_tok, &vocab, end), "decimal point for integer property 'days' must be rejected");
+        // An integer field takes number syntax: refusing `.` would cut `3.5` to `3` (see `NumStage::step_digit_or_part`).
+        assert!(g.allows_token(dot_tok, &vocab, end), "decimal point after an integer field's digits stays open");
         assert!(!g.allows_token(close_brace, &vocab, end), "still missing required 'city'");
 
         // Emit `,"city":"Seattle"}}` and verify `<|end_message|>` unlocks ONLY after root `}` closes.
@@ -2054,6 +2141,7 @@ mod tests {
             (u as f32 / ((1u32 << 24) as f32)) * 8.0 - 4.0
         };
 
+        let mut refused = 0;
         for trial in 0..100u64 {
             let mut g = ToolCallGrammar::new(catalog.clone()).with_limits(GrammarLimits::adversarial_test());
             g.observe_token(msg_model, &vocab, msg_model, c_think, c_text, c_tool, end, end_sampling, tk.eos);
@@ -2092,8 +2180,15 @@ mod tests {
             assert!(finished_with_end, "trial {trial} did not reach <|end_message|>; partial={:?}", String::from_utf8_lossy(&emitted_bytes));
             let body_str = std::str::from_utf8(&emitted_bytes)
                 .unwrap_or_else(|e| panic!("trial {trial} emitted invalid UTF-8 {emitted_bytes:?}: {e}"));
-            let parsed: Value = serde_json::from_str(body_str)
+            // Syntax first (a number serde_json cannot read exactly is replaced by 0), then what is sent.
+            serde_json::from_str::<Value>(&zero_numbers(body_str))
                 .unwrap_or_else(|e| panic!("trial {trial} emitted invalid JSON {body_str:?}: {e}"));
+            let parsed = read_call_body(body_str);
+            if parsed.is_null() {
+                // A number the grammar let run to a cap (random logits write long digit runs): refused, visibly.
+                refused += 1;
+                continue;
+            }
             assert_eq!(
                 parsed.get("name").and_then(Value::as_str).unwrap_or("search_repo"),
                 "search_repo",
@@ -2104,8 +2199,34 @@ mod tests {
                 .and_then(Value::as_object)
                 .unwrap_or_else(|| panic!("trial {trial}: missing args object in {parsed}"));
             assert!(args.get("query").and_then(Value::as_str).is_some(), "trial {trial}: missing string 'query' in {parsed}");
-            assert!(args.get("max_results").and_then(Value::as_i64).is_some(), "trial {trial}: missing integer 'max_results' in {parsed}");
+            assert!(args.get("max_results").is_some_and(Value::is_number), "trial {trial}: missing number 'max_results' in {parsed}");
         }
+        assert!(refused <= 20, "{refused} of 100 adversarial calls refused for a number");
+    }
+
+    /// `body` with every number literal outside strings replaced by `0`.
+    fn zero_numbers(body: &str) -> String {
+        let (b, mut out, mut i) = (body.as_bytes(), Vec::new(), 0);
+        while i < b.len() {
+            if b[i] == b'"' {
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i = (i + 1).min(b.len());
+                out.extend_from_slice(&b[start..i]);
+            } else if matches!(b[i], b'-' | b'0'..=b'9') {
+                while i < b.len() && matches!(b[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+                    i += 1;
+                }
+                out.push(b'0');
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
     }
 
     #[test]
@@ -2141,8 +2262,8 @@ mod tests {
         assert!(accepts_full(&ng, r#"{"n":0,"x":1e100}"#));
         assert!(accepts_full(&ng, r#"{"n":-42,"x":1e-308}"#));
         assert!(accepts_full(&ng, r#"{"n":0,"x":-0}"#), "number fields accept -0");
-        assert!(!accepts_full(&ng, r#"{"n":-0,"x":1}"#), "integer fields disallow -0 (parsed as float -0.0 by serde_json)");
-        assert!(!accepts_full(&ng, r#"{"n":-0.0,"x":1}"#), "integer must still reject fraction after -0");
+        assert!(accepts_full(&ng, r#"{"n":-0,"x":1}"#), "integer fields take -0 (read_call_body sends it as 0)");
+        assert!(accepts_full(&ng, r#"{"n":-0.0,"x":1}"#), "integer fields take number syntax");
         assert!(!accepts_full(&ng, r#"{"n":-01,"x":1}"#), "integer must still reject leading zero -01");
     }
 
@@ -2397,5 +2518,239 @@ mod tests {
         assert!(edge.allows_token(23, &vocab, END_TOK));
         assert!(edge.allows_token(36, &vocab, END_TOK));
         assert!(!edge.allows_token(18, &vocab, END_TOK));
+    }
+
+    /// What the client receives when the model writes `lit` into field `field` (`x`: number, `n`: integer): the
+    /// grammar takes the literal byte by byte, and where it refuses a byte the model cannot write the rest and
+    /// closes the object. `Some(text)`: the field's value as sent; `None`: the call goes out `_unparsed`.
+    /// Also returns whether the grammar cut the literal short.
+    fn sent_number(field: &str, lit: &str) -> (Option<String>, bool) {
+        let g = JsonObjectGrammar::with_schema(&json!({
+            "type": "object",
+            "properties": {"x": {"type": "number"}, "n": {"type": "integer"}},
+            "additionalProperties": false
+        }));
+        let mut written = format!("{{\"{field}\":");
+        let mut c = g.clone();
+        assert!(c.advance_bytes(written.as_bytes()));
+        for &b in lit.as_bytes() {
+            let mut next = c.clone();
+            if !next.advance_bytes(&[b]) {
+                break;
+            }
+            c = next;
+            written.push(char::from(b));
+        }
+        let cut = written.len() - field.len() - 4 < lit.len();
+        assert!(c.advance_bytes(b"}") && c.is_complete(), "the grammar must let {written:?} close (from {lit:?})");
+        written.push('}');
+        let v = read_call_body(&written);
+        ((!v.is_null()).then(|| serde_json::to_string(&v[field]).unwrap()), cut)
+    }
+
+    /// The boundary table: every literal either reaches the client as exactly the value it writes or the call is
+    /// visibly refused (`_unparsed`, counted in `tool_call_parse_fallback`). Never cut, rounded or rescaled.
+    #[test]
+    fn boundary_numbers_reach_the_client_exactly_or_the_call_is_refused() {
+        enum Want {
+            /// Sent as written.
+            Same,
+            /// Sent as this text (serde_json's spelling of the same value).
+            Text(&'static str),
+            /// Refused: the call goes out `_unparsed`.
+            Refused,
+        }
+        use Want::*;
+        let table: &[(&str, Want)] = &[
+            ("-9223372036854775809", Refused), // i64::MIN - 1: serde_json would round it to an f64
+            ("-9223372036854775808", Same),    // i64::MIN
+            ("-1", Same),
+            ("-0", Text("0")), // an integer has no negative zero
+            ("0", Same),
+            ("9223372036854775807", Same),  // i64::MAX
+            ("9223372036854775808", Same),  // i64::MAX + 1 (u64)
+            ("1733100000000000000", Same),  // a nanosecond Unix time
+            ("10000000000000000000", Same), // 20 digits within u64
+            ("18446744073709551615", Same), // u64::MAX
+            ("18446744073709551616", Refused), // u64::MAX + 1
+            ("99999999999999999999", Refused), // 20 digits past u64
+            ("100000000000000000000", Refused), // 21 digits: the cap
+            ("123456789012345678901234", Refused), // 24 digits: cut at 21, refused
+            ("1e308", Text("1e+308")),
+            ("1.7976931348623157e308", Text("1.7976931348623157e+308")), // f64::MAX
+            ("1.7976931348623159e308", Refused), // rounds to infinity
+            ("1e309", Refused),
+            ("1e400", Refused),
+            ("1e+0400", Refused),
+            ("1e000400", Refused), // 6 exponent digits: cut at 5, refused
+            ("1e-0308", Text("1e-308")),
+            ("5e-324", Same), // the smallest subnormal
+            ("1e-324", Refused), // a nonzero literal that reads as 0.0
+            ("1e-400", Refused),
+            ("0e-400", Text("0.0")),
+            ("-0.0", Same),
+            ("0.1", Same),
+            ("0.30000000000000004", Same),
+            ("1.5e3", Text("1500.0")),
+            ("2.5e-3", Text("0.0025")),
+            ("0.12345678901234567890123456789012", Text("0.12345678901234568")), // 32 fraction digits: f64 nearest
+            ("0.123456789012345678901234567890123", Refused), // 33: the cap
+            ("0.1234567890123456789012345678901234567890", Refused), // 40: cut at 33, refused
+        ];
+        for (lit, want) in table {
+            for field in ["x", "n"] {
+                let (got, cut) = sent_number(field, lit);
+                match want {
+                    Same => assert_eq!(got.as_deref(), Some(*lit), "{field}={lit}"),
+                    Text(t) => assert_eq!(got.as_deref(), Some(*t), "{field}={lit}"),
+                    Refused => assert_eq!(got, None, "{field}={lit} must be refused, not sent"),
+                }
+                assert!(!cut || got.is_none(), "{field}={lit}: a literal the grammar cut must never be sent");
+            }
+        }
+    }
+
+    /// Property test against serde_json: for random literals, the call is sent iff the literal is exactly
+    /// readable (an oracle on `i128` and `str::parse::<f64>`), and what is sent is serde_json's own reading of
+    /// the literal, uncut.
+    #[test]
+    fn numbers_sent_match_serde_json_exactly_and_are_never_cut() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let digits = |rnd: &mut dyn FnMut(u64) -> u64, n: u64, lead: bool| -> String {
+            (0..n)
+                .map(|i| char::from(b'0' + if i == 0 && lead { 1 + rnd(9) } else { rnd(10) } as u8))
+                .collect()
+        };
+        let edges = ["9223372036854775807", "9223372036854775808", "18446744073709551615", "18446744073709551616"];
+        let (mut sent, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            let mut lit = String::new();
+            if rnd(2) == 0 {
+                lit.push('-');
+            }
+            match rnd(8) {
+                0 => lit.push('0'),
+                1 => {
+                    // Near the i64 / u64 edges: change the last digits of an edge value.
+                    let e = edges[rnd(4) as usize];
+                    let keep = e.len() - 1 - rnd(3) as usize;
+                    lit.push_str(&e[..keep]);
+                    lit.push_str(&digits(&mut rnd, (e.len() - keep) as u64, false));
+                }
+                _ => {
+                    let n = 1 + rnd(24);
+                    lit.push_str(&digits(&mut rnd, n, true));
+                }
+            }
+            if rnd(3) == 0 {
+                lit.push('.');
+                let n = 1 + rnd(40);
+                lit.push_str(&digits(&mut rnd, n, false));
+            }
+            if rnd(3) == 0 {
+                lit.push(['e', 'E'][rnd(2) as usize]);
+                lit.push_str(["", "+", "-"][rnd(3) as usize]);
+                let n = 1 + rnd(6);
+                lit.push_str(&digits(&mut rnd, n, false));
+            }
+            let field = ["x", "n"][rnd(2) as usize];
+            let (got, cut) = sent_number(field, &lit);
+
+            let int_syntax = !lit.contains(['.', 'e', 'E']);
+            let unsigned = lit.trim_start_matches('-');
+            let int_digits = unsigned.bytes().take_while(u8::is_ascii_digit).count();
+            let frac_digits = lit.split_once('.').map_or(0, |(_, f)| f.bytes().take_while(u8::is_ascii_digit).count());
+            let exp_digits = lit.split_once(['e', 'E']).map_or(0, |(_, e)| e.trim_start_matches(['+', '-']).len());
+            let f = lit.parse::<f64>().unwrap();
+            let oracle = if int_syntax {
+                lit.parse::<i128>().is_ok_and(|v| (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&v))
+            } else {
+                int_digits <= 20
+                    && frac_digits <= 32
+                    && exp_digits <= 4
+                    && f.is_finite()
+                    && (f != 0.0 || !lit.split(['e', 'E']).next().unwrap().contains(|c: char| ('1'..='9').contains(&c)))
+            };
+            assert_eq!(got.is_some(), oracle, "{field}={lit}: sent {got:?}");
+            let Some(text) = got else {
+                refused += 1;
+                continue;
+            };
+            sent += 1;
+            assert!(!cut, "{field}={lit}: sent although the grammar cut it");
+            let serde: Value = serde_json::from_str(&lit).unwrap();
+            if lit == "-0" {
+                assert_eq!(text, "0");
+            } else if int_syntax {
+                assert_eq!(text, lit, "an integer is sent as written");
+                assert!(serde.is_i64() || serde.is_u64(), "{lit}: serde_json reads it as an integer");
+            } else {
+                assert_eq!(text, serde.to_string(), "{lit}: sent as serde_json reads it");
+                assert_eq!(serde.as_f64().unwrap().to_bits(), f.to_bits(), "{lit}: serde_json's f64 is the nearest");
+            }
+        }
+        assert!(sent > 5_000 && refused > 2_000, "both outcomes exercised: sent {sent}, refused {refused}");
+    }
+
+    /// Past a bound the grammar would leave tools unchecked, so the catalog names the bound (the routes refuse
+    /// the request with a 400 carrying it) instead of silently stopping.
+    #[test]
+    fn catalog_past_a_bound_names_it() {
+        let tool = |i: usize, params: Value| json!({"type": "function", "function": {"name": format!("t{i}"), "parameters": params}});
+        let small = json!({"type": "object", "properties": {"a": {"type": "integer"}}});
+        let ok = ToolCatalog::from_request(&json!({"tools": (0..40).map(|i| tool(i, small.clone())).collect::<Vec<_>>()})).unwrap();
+        assert_eq!(ok.over_limit(), None);
+
+        let names = ToolCatalog::from_request(&json!({"tools": (0..1025).map(|i| tool(i, json!({}))).collect::<Vec<_>>()})).unwrap();
+        assert!(names.over_limit().unwrap().contains("more than 1024 tool names"), "{:?}", names.over_limit());
+
+        let schemas = ToolCatalog::from_request(&json!({"tools": (0..1000).map(|i| tool(i, json!({"type": "object", "properties": {
+            "a": {"type": "object", "properties": {"b": {"type": "integer"}}},
+            "c": {"type": "object", "properties": {"d": {"type": "integer"}}},
+            "e": {"type": "object", "properties": {"f": {"type": "integer"}}}
+        }}))).collect::<Vec<_>>()})).unwrap();
+        assert!(schemas.over_limit().unwrap().contains("more than 4096 object schemas"), "{:?}", schemas.over_limit());
+
+        let wide: serde_json::Map<String, Value> = (0..65).map(|i| (format!("p{i}"), json!({"type": "integer"}))).collect();
+        let props = ToolCatalog::from_request(&json!({"tools": [tool(0, json!({"type": "object", "properties": wide}))]})).unwrap();
+        assert!(props.over_limit().unwrap().contains("more than 64 properties"), "{:?}", props.over_limit());
+        let at64: serde_json::Map<String, Value> = (0..64).map(|i| (format!("p{i}"), json!({"type": "integer"}))).collect();
+        let req = json!({"type": "object", "properties": at64, "required": ["p0", "p63", "p0"]});
+        assert_eq!(ToolCatalog::from_request(&json!({"tools": [tool(0, req)]})).unwrap().over_limit(), None);
+    }
+
+    /// A request with many tools must keep every tool in the catalog, with its argument schema:
+    /// a tool left out gets an unchecked dynamic wrapper, so its arguments are never constrained.
+    #[test]
+    fn catalog_keeps_every_tool_schema_past_sixty_four_schemas() {
+        let tools: Vec<Value> = (0..40)
+            .map(|i| {
+                json!({"type": "function", "function": {"name": format!("tool{i}"), "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "count": {"type": "integer"},
+                        "opts": {"type": "object", "properties": {"deep": {"type": "boolean"}}}
+                    },
+                    "required": ["count"],
+                    "additionalProperties": false
+                }}})
+            })
+            .collect();
+        let catalog = ToolCatalog::from_request(&json!({"tools": tools})).unwrap();
+        assert_eq!(catalog.tools.len(), 40, "every requested tool must be in the catalog");
+        let last = catalog.tools.iter().find(|t| t.name == "tool39").expect("tool39 in the catalog");
+        let run = |doc: &str| {
+            let mut st = AutoState::new(last.wrapper_schema);
+            doc.bytes().all(|b| st.step_byte(b, &catalog.arena, GrammarLimits::DEFAULT)) && st.is_complete()
+        };
+        assert!(run(r#"{"name":"tool39","args":{"count":3}}"#));
+        assert!(!run(r#"{"name":"tool39","args":{"count":"three"}}"#), "tool39's integer must be enforced");
+        assert!(!run(r#"{"name":"tool39","args":{}}"#), "tool39's required key must be enforced");
     }
 }
