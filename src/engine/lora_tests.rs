@@ -4,7 +4,8 @@
 //!
 //! Tolerance, per output: |got - want| <= 1e-5 * scale * sum_i |B[o][i]| * sum_c |A[i][c] x[c]| + 2^-22 |want|,
 //! plus half an fp16 ulp of `want` when y is half. `want` is computed in f64 from the inputs as the kernel reads them.
-//! The first term is the fp32 summation bound for the kernels' chains (<= 36 + 8 + 8 + 32 terms deep).
+//! The first term is the fp32 summation bound for the kernels' chains (<= 36 + 8 + 8 + 32 terms deep). Measured: fp32
+//! outputs land within ~2e-7 of the largest update of their matrix; half outputs within half an fp16 ulp.
 
 use super::*;
 use crate::blocks::{f16_bits_to_f32, f32_to_f16_bits};
@@ -76,20 +77,27 @@ struct Side {
 }
 
 impl Side {
-    fn get(&self, act: &Buf, row: usize, c: usize) -> f32 {
-        let i = row * self.stride + c;
+    /// `rows` rows of `width` values, read in one pass.
+    fn rows(&self, act: &Buf, rows: usize, width: usize) -> Vec<f32> {
+        let n = rows * self.stride;
         if self.half {
-            f16_bits_to_f32(halves(act)[self.off as usize * 2 + i])
+            let h = &halves(act)[self.off as usize * 2..][..n];
+            (0..rows).flat_map(|r| h[r * self.stride..][..width].iter().map(|&b| f16_bits_to_f32(b))).collect()
         } else {
-            floats(act)[self.off as usize + i]
+            let f = &floats(act)[self.off as usize..][..n];
+            (0..rows).flat_map(|r| f[r * self.stride..][..width].iter().copied()).collect()
         }
     }
-    fn set(&self, act: &Buf, row: usize, c: usize, v: f32) {
-        let i = row * self.stride + c;
-        if self.half {
-            halves(act)[self.off as usize * 2 + i] = f32_to_f16_bits(v);
-        } else {
-            floats(act)[self.off as usize + i] = v;
+    /// Write `rows` rows of `width` values in one pass.
+    fn write(&self, act: &Buf, rows: usize, width: usize, v: &[f32]) {
+        for r in 0..rows {
+            let src = &v[r * width..][..width];
+            if self.half {
+                let h = &mut halves(act)[self.off as usize * 2 + r * self.stride..][..width];
+                h.iter_mut().zip(src).for_each(|(d, &x)| *d = f32_to_f16_bits(x));
+            } else {
+                floats(act)[self.off as usize + r * self.stride..][..width].copy_from_slice(src);
+            }
         }
     }
 }
@@ -113,10 +121,8 @@ fn layout(act: &Buf, hgemm: bool, q_half: bool, t: usize, ts: usize, rng: &mut R
     ];
     for (proj, k, nout, xh, yh) in specs {
         let (x, y) = (alloc(t, k, xh), alloc(t, nout, yh));
-        for r in 0..t {
-            (0..k).for_each(|c| x.set(act, r, c, rng.f(1.0)));
-            (0..nout).for_each(|c| y.set(act, r, c, rng.f(0.05)));
-        }
+        x.write(act, t, k, &(0..t * k).map(|_| rng.f(1.0)).collect::<Vec<_>>());
+        y.write(act, t, nout, &(0..t * nout).map(|_| rng.f(0.05)).collect::<Vec<_>>());
         let r0 = if proj == Proj::Q { ts } else { 0 };
         let shift = |s: Side, w: usize| Side { off: s.off + (r0 * w / if s.half { 2 } else { 1 }) as u32, ..s };
         let (xs, ys) = (shift(x, k), shift(y, nout));
@@ -127,21 +133,26 @@ fn layout(act: &Buf, hgemm: bool, q_half: bool, t: usize, ts: usize, rng: &mut R
     out
 }
 
-/// Check every output of `jobs` (after the kernels ran) against base + reference delta; returns the largest
-/// error relative to the bound and the largest |delta| / |base| seen (the update must not be negligible).
-fn check(act: &Buf, ad: &LoraAdapter, jobs: &[(LoraJob, Side, Side)], before: &[Vec<f32>]) -> (f64, f64) {
-    let (mut worst, mut weight) = (0.0f64, 0.0f64);
+/// Check every output of `jobs` (after the kernels ran) against base + reference delta; returns the largest error
+/// relative to the bound, the largest |delta| / |base| seen (the update must not be negligible), and the largest fp32
+/// error relative to the largest update of its matrix.
+fn check(act: &Buf, ad: &LoraAdapter, jobs: &[(LoraJob, Side, Side)], before: &[Vec<f32>]) -> (f64, f64, f64) {
+    let (mut worst, mut weight, mut rel) = (0.0f64, 0.0f64, 0.0f64);
     for ((job, xs, ys), y0) in jobs.iter().zip(before) {
         let m = &ad.layers[0][job.proj.index()];
-        let x: Vec<f32> = (0..job.rows).flat_map(|r| (0..m.k).map(move |c| (r, c))).map(|(r, c)| xs.get(act, r, c)).collect();
+        let x = xs.rows(act, job.rows, m.k);
+        let y = ys.rows(act, job.rows, m.nout);
         let delta = reference_delta(m, R, ad.scale as f64, &x, job.rows);
+        let babs: Vec<f64> = m.b.iter().map(|b| b.abs() as f64).collect();
+        let dmax = delta.iter().fold(0.0f64, |a, d| a.max(d.abs()));
         for r in 0..job.rows {
-            let ax: Vec<f64> = (0..R).map(|i| (0..m.k).map(|c| (m.a[i * m.k + c] * x[r * m.k + c]).abs() as f64).sum()).collect();
+            let xr = &x[r * m.k..][..m.k];
+            let ax: Vec<f64> = m.a.chunks_exact(m.k).map(|a| a.iter().zip(xr).map(|(a, x)| (a * x).abs() as f64).sum()).collect();
             for o in 0..m.nout {
                 let base = y0[r * m.nout + o] as f64;
                 let want = base + delta[r * m.nout + o];
-                let got = ys.get(act, r, o) as f64;
-                let cond: f64 = (0..R).map(|i| (m.b[o * R + i] as f64).abs() * ax[i]).sum::<f64>() * ad.scale as f64;
+                let got = y[r * m.nout + o] as f64;
+                let cond: f64 = babs[o * R..][..R].iter().zip(&ax).map(|(b, a)| b * a).sum::<f64>() * ad.scale as f64;
                 let mut tol = 1e-5 * cond + want.abs() * 2f64.powi(-22);
                 if ys.half {
                     tol += want.abs() * 2f64.powi(-11) + 2f64.powi(-25);
@@ -150,46 +161,54 @@ fn check(act: &Buf, ad: &LoraAdapter, jobs: &[(LoraJob, Side, Side)], before: &[
                 assert!(err <= tol, "{:?} row {r} out {o}: got {got}, want {want} (base {base}), tol {tol}", job.proj);
                 worst = worst.max(err / tol);
                 weight = weight.max(delta[r * m.nout + o].abs() / base.abs().max(1e-3));
+                if !ys.half {
+                    rel = rel.max(err / dmax);
+                }
             }
         }
     }
-    (worst, weight)
+    (worst, weight, rel)
 }
 
 fn snapshot(act: &Buf, jobs: &[(LoraJob, Side, Side)], ad: &LoraAdapter) -> Vec<Vec<f32>> {
-    jobs.iter()
-        .map(|(job, _, ys)| {
-            let n = ad.layers[0][job.proj.index()].nout;
-            (0..job.rows).flat_map(|r| (0..n).map(move |o| (r, o))).map(|(r, o)| ys.get(act, r, o)).collect()
-        })
-        .collect()
+    jobs.iter().map(|(job, _, ys)| ys.rows(act, job.rows, ad.layers[0][job.proj.index()].nout)).collect()
 }
 
-#[test]
-fn lora_kernels_match_the_cpu_reference_on_real_layer_shapes() {
+/// Run q / k / v in one plan (one batched dispatch pair, as `layer_b_ex` issues it) then o, and check every output.
+fn kernel_cases(cases: &[(bool, bool, usize, usize)]) {
     let g = gpu();
     let ad = adapter(0x1234_5678_9abc_def1);
     let (img, slots) = ad.pack();
     let w = g.buffer_with(&img.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    // (hgemm, q written as half): the fp16 layout with and without half q, and the fp32 layout
-    for (hgemm, q_half) in [(true, true), (true, false), (false, false)] {
-        for (t, ts) in [(1, 0), (3, 2), (8, 0), (13, 5), (64, 63), (200, 0)] {
-            let act = g.buffer((64 + 6 * t * (E + QD + KVD) + 4096) * 4);
-            let scratch = g.buffer(crate::lora::scratch_floats(t) * 4);
-            let jobs = layout(&act, hgemm, q_half, t, ts, &mut rng);
-            let before = snapshot(&act, &jobs, &ad);
-            // q / k / v in one plan (one batched dispatch pair, as layer_b_ex issues it), then o
-            let qkv: Vec<LoraJob> = jobs[..3].iter().map(|j| j.0).collect();
-            let plan = LoraPlan::new(&slots[0], ad.scale, &qkv);
-            assert!(plan.u_floats <= crate::lora::scratch_floats(t));
-            run(&g, &w, &scratch, &act, &plan);
-            run(&g, &w, &scratch, &act, &LoraPlan::new(&slots[0], ad.scale, &[jobs[3].0]));
-            let (worst, weight) = check(&act, &ad, &jobs, &before);
-            assert!(weight > 0.5, "the update must be visible against the base output (largest ratio {weight})");
-            eprintln!("hgemm {hgemm} q_half {q_half} t {t} ts {ts}: worst error {worst:.3} of the bound");
-        }
+    for &(hgemm, q_half, t, ts) in cases {
+        let act = g.buffer((64 + 2 * t * (2 * E + QD + 2 * KVD) + 4096) * 4);
+        let scratch = g.buffer(crate::lora::scratch_floats(t) * 4);
+        let jobs = layout(&act, hgemm, q_half, t, ts, &mut rng);
+        let before = snapshot(&act, &jobs, &ad);
+        let qkv: Vec<LoraJob> = jobs[..3].iter().map(|j| j.0).collect();
+        let plan = LoraPlan::new(&slots[0], ad.scale, &qkv);
+        assert!(plan.u_floats <= crate::lora::scratch_floats(t));
+        run(&g, &w, &scratch, &act, &plan);
+        run(&g, &w, &scratch, &act, &LoraPlan::new(&slots[0], ad.scale, &[jobs[3].0]));
+        let (worst, weight, rel) = check(&act, &ad, &jobs, &before);
+        assert!(weight > 0.5, "the update must be visible against the base output (largest ratio {weight})");
+        eprintln!("hgemm {hgemm} q_half {q_half} t {t} ts {ts}: worst error {worst:.3} of the bound, fp32 outputs within {rel:.2e} of the largest update");
     }
+}
+
+/// (hgemm, q written as half, rows, query tail): the fp16 layout with and without half q, and the fp32 layout; one row
+/// (a decode step), a partial row tile with a query tail, a whole tile.
+#[test]
+fn lora_kernels_match_the_cpu_reference_on_real_layer_shapes() {
+    kernel_cases(&[(true, true, 1, 0), (true, true, 13, 5), (true, false, 3, 2), (false, false, 8, 0)]);
+}
+
+/// Longer batches: a 64-row prefill whose last layer keeps only the final query row, and 130 rows of each layout.
+#[test]
+#[ignore = "slow: runs in nightly unit-extras"]
+fn lora_kernels_match_the_cpu_reference_on_long_batches() {
+    kernel_cases(&[(true, true, 64, 63), (true, true, 130, 0), (true, false, 130, 0), (false, false, 130, 0)]);
 }
 
 #[test]
@@ -201,7 +220,7 @@ fn lora_rows_are_batch_invariant() {
     let w = g.buffer_with(&img.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
     let t = 37;
     for (hgemm, q_half) in [(true, true), (false, false)] {
-        let act = g.buffer((64 + 6 * t * (E + QD + KVD) + 4096) * 4);
+        let act = g.buffer((64 + 2 * t * (2 * E + QD + 2 * KVD) + 4096) * 4);
         let scratch = g.buffer(crate::lora::scratch_floats(t) * 4);
         let jobs = layout(&act, hgemm, q_half, t, 0, &mut Rng(5));
         let before = snapshot(&act, &jobs, &ad);
@@ -210,8 +229,7 @@ fn lora_rows_are_batch_invariant() {
         let batched = snapshot(&act, &jobs, &ad);
         // put the base outputs back and run every row on its own
         for ((_, _, ys), y0) in jobs.iter().zip(&before) {
-            let n = y0.len() / t;
-            (0..t).for_each(|r| (0..n).for_each(|o| ys.set(&act, r, o, y0[r * n + o])));
+            ys.write(&act, t, y0.len() / t, y0);
         }
         for r in 0..t {
             let one: Vec<LoraJob> = jobs

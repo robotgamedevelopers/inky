@@ -113,6 +113,7 @@ jobs:
             serve::block_cache::tests::maintain_spill_during_gpu_trims_excess_spilled_starts_without_touching_pools \
             serve::block_cache::admission_tests::burst_32_concurrent_65k_prompts_admits_in_under_2ms_with_exact_reference_parity \
             engine::tests::metal_shader_declarations_and_compiler_validation \
+            engine::lora_tests::lora_kernels_match_the_cpu_reference_on_long_batches \
             cache_scheduler::tests::walk_cache_scheduler_propagates_trace_errors_on_every_action_and_reaches_drop_slide_spill \
             sampler::tests::residual_emits_target_argmax_outside_draft_top64_softcap_after_topk \
             serve::block_cache::tests::spill_retained_start_owns_reused_disk_blocks_across_trim_and_same_tip_overwrite \
