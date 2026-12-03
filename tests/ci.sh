@@ -134,6 +134,17 @@ else
     echo "FAIL: private prefill scratch"
     fail=1
 fi
+# Runtime LoRA (INK_LORA): off and an unselected or all-zero adapter are bit-identical to the base model; a real
+# adapter moves prefill and decode alike (a random one, or INKY_TEST_LORA=<adapter dir> when set).
+lora_test=engine::lora_tests::lora_off_is_bit_identical_and_on_moves_prefill_and_decode_alike
+if lora_out=$(cargo test --locked --release --bin inky "$lora_test" -- --ignored --exact 2>&1) &&
+   [[ "$lora_out" == *"test $lora_test ... ok"* ]]; then
+    echo "runtime LoRA: off bit-identical, prefill and decode agree"
+else
+    print -r -- "$lora_out"
+    echo "FAIL: runtime LoRA"
+    fail=1
+fi
 # negative control: the sabotaged spans run (one span bound to the wrong lane's state) must exit 1 AND report SPANS NOT INVARIANT
 # (the exact line `inky spans` prints when its lanes differ, src/main.rs); a crash or any other status does not count
 verdict "spans sabotage" 1 '^SPANS NOT INVARIANT$' env INK_SPANS_SABOTAGE=1 INK_LANES=2 "$B" spans --exact --ref ref/long.tokens -c 4096
