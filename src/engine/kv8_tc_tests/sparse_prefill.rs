@@ -456,8 +456,11 @@ fn sparse_prefill_selection_finds_planted_needles_and_matches_the_cpu_geometry()
         v.iter().map(|x| x / n).collect()
     };
     let needles = [4usize, 11, 19];
-    let (anchors, cfg) = (2usize, SparsePrefillCfg { top_k: needles.len(), min_ctx: 0 });
-    for (pos0, nrows) in [(2304usize, 768usize), (2300, 772), (2900, 100)] {
+    let anchors = 2usize;
+    // the last two spans straddle the context floor: their early query blocks keep every causal block, and those
+    // lists (up to 40 blocks) are wider than the selecting blocks' budget (2 + 16 + 3 = 21)
+    for (pos0, nrows, min_ctx) in [(2304usize, 768usize, 0usize), (2300, 772, 0), (2900, 100, 0), (2304, 768, 2560), (2300, 772, 2600)] {
+        let cfg = SparsePrefillCfg { top_k: needles.len(), min_ctx };
         let case = Case::full("needles", pos0, nrows);
         let n = case.end();
         let mut kr = Rng::new(n as u64 ^ 0xabc);

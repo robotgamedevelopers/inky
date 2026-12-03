@@ -29,7 +29,7 @@
 //! kept/causal blocks) and the key-block density of the last pass read back from the GPU masks, and the count of
 //! sparse decode tasks. An arm whose path never ran fails, whatever its KL.
 
-use crate::engine::{Span, SparsePrefillCfg};
+use crate::engine::{Span, SparsePrefillCfg, SparsePrefillStats};
 use crate::*;
 
 /// Pass thresholds of the KL check (nats).
@@ -136,6 +136,28 @@ impl KlSummary {
     }
 }
 
+/// Why a sparse prefill arm over an `n`-token prompt did not exercise its path (empty: it did). A prompt whose last
+/// query block keeps every causal block (below the floor or within anchors + recent + top-k) cannot select at all,
+/// so its arm is the dense path and its KL says nothing about sparse prefill; a span that fell back to dense ran
+/// only part of the path.
+pub(crate) fn prefill_exposure_failures(s: &SparsePrefillStats, n: usize, anchors: usize, cfg: SparsePrefillCfg) -> Vec<String> {
+    let mut f = Vec::new();
+    if n == 0 || crate::engine::sparse_prefill_task_cpu((n - 1) / blocks::BLOCK, anchors, cfg).keeps_all() {
+        f.push(format!(
+            "sparse prefill cannot select at {n} tokens (floor {}, anchors {anchors} + recent + top-k {}): not exercised",
+            cfg.min_ctx, cfg.top_k
+        ));
+    } else if s.sparse_passes == 0 {
+        f.push("sparse prefill path never ran".into());
+    } else if s.kept_blocks >= s.causal_blocks {
+        f.push(format!("sparse prefill kept every causal block ({}/{})", s.kept_blocks, s.causal_blocks));
+    }
+    if s.fallbacks > 0 {
+        f.push(format!("{} sparse prefill passes fell back to dense", s.fallbacks));
+    }
+    f
+}
+
 /// `hay_a + fact + hay_b + question`: the haystack split at the character nearest `depth` (0..=1) that starts a
 /// line or a sentence, the fact on its own line.
 pub(crate) fn needle_text(hay: &str, fact: &str, question: &str, depth: f64) -> String {
@@ -229,7 +251,13 @@ impl Ctx<'_> {
 
     /// Prefill `toks` into a fresh blocked lane, sparse or dense; the last `pf_probes` chunks are `stride` tokens and
     /// return their last row's logits (the final chunk's always). Prints the sparse prefill exposure.
-    fn prefill(&self, toks: &[u32], sparse: bool, pf_probes: usize, stride: usize) -> (Lane, Vec<Vec<f32>>, Vec<usize>) {
+    fn prefill(
+        &self,
+        toks: &[u32],
+        sparse: bool,
+        pf_probes: usize,
+        stride: usize,
+    ) -> (Lane, Vec<Vec<f32>>, Vec<usize>, SparsePrefillStats) {
         let eng = self.eng;
         let n = toks.len();
         eng.set_sparse_prefill(sparse.then_some(self.sp_cfg));
@@ -287,7 +315,7 @@ impl Ctx<'_> {
             println!("  dense prefill @{n}: {dt:.1} s");
         }
         eng.set_sparse_prefill(None);
-        (lane, logits, at)
+        (lane, logits, at, s)
     }
 
     /// Decode on a clone of `src` (prefilled to `c`): token `c + i` is `next(i, logits of c + i - 1)`; returns the
@@ -332,7 +360,7 @@ fn kl_check(cx: &Ctx, hay: &[u32], n: usize, arms: &[Arm], gate: &KlGate, verdic
     }
     let toks = &hay[..n + probes + 1];
     println!("kl @{n}: {pf_probes} prefill probes every {stride} tokens, {probes} teacher-forced decode probes");
-    let (dense_lane, dense_pf, pf_at) = cx.prefill(&toks[..n], false, pf_probes, stride);
+    let (dense_lane, dense_pf, pf_at, _) = cx.prefill(&toks[..n], false, pf_probes, stride);
     let sparse = arms.iter().any(|a| a.sparse_prefill()).then(|| cx.prefill(&toks[..n], true, pf_probes, stride));
     let forced = |i: usize, _: &[f32]| toks[n + i];
     let last = dense_pf.last().unwrap().clone();
@@ -358,8 +386,8 @@ fn kl_check(cx: &Ctx, hay: &[u32], n: usize, arms: &[Arm], gate: &KlGate, verdic
         }
         let s = KlSummary::of(&kls, agree, gate.per_pos);
         let mut fails = s.failures(gate);
-        if arm.sparse_prefill() && cx.eng.sparse_prefill_stats().sparse_passes == 0 && n > cx.sp_cfg.min_ctx {
-            fails.push("sparse prefill path never ran".into());
+        if arm.sparse_prefill() {
+            fails.extend(prefill_exposure_failures(&sparse.as_ref().unwrap().3, n, cx.eng.sparse_anchors(), cx.sp_cfg));
         }
         if arm.sparse_decode() && tasks == 0 && n > cx.dec_min_ctx {
             fails.push("sparse decode path never ran (0 tasks)".into());
@@ -389,7 +417,7 @@ fn kl_check(cx: &Ctx, hay: &[u32], n: usize, arms: &[Arm], gate: &KlGate, verdic
         }
     }
     BlockedBenchHelper::release_lane(cx.eng, &dense_lane);
-    if let Some((l, _, _)) = sparse {
+    if let Some((l, _, _, _)) = sparse {
         BlockedBenchHelper::release_lane(cx.eng, &l);
     }
 }
@@ -413,7 +441,7 @@ fn needle_check(cx: &Ctx, o: &Opts, hay: &[u32], n: usize, arms: &[Arm], verdict
         let prompt = first_turn_tokens(cx.tk, o, &text);
         let c = prompt.len();
         println!("needle @{n} depth {depth}: {c} prompt tokens");
-        let (dense_lane, dense_pf, _) = cx.prefill(&prompt, false, 0, 512);
+        let (dense_lane, dense_pf, _, _) = cx.prefill(&prompt, false, 0, 512);
         let greedy = |_: usize, lg: &[f32]| argmax(lg) as u32;
         let (_, ref_toks, _) = cx.decode(&dense_lane, &prompt, c, gen, false, dense_pf.last().unwrap(), greedy);
         let ref_pieces: Vec<String> = ref_toks.iter().map(|&t| cx.piece(t)).collect();
@@ -459,6 +487,9 @@ fn needle_check(cx: &Ctx, o: &Opts, hay: &[u32], n: usize, arms: &[Arm], verdict
             if span.is_some() && min_arm <= 0.0 {
                 fails.push(format!("answer margin {min_arm:.3} <= 0"));
             }
+            if arm.sparse_prefill() {
+                fails.extend(prefill_exposure_failures(&sparse.as_ref().unwrap().3, c, cx.eng.sparse_anchors(), cx.sp_cfg));
+            }
             if arm.sparse_decode() && tasks == 0 && c > cx.dec_min_ctx {
                 fails.push("sparse decode path never ran (0 tasks)".into());
             }
@@ -479,7 +510,7 @@ fn needle_check(cx: &Ctx, o: &Opts, hay: &[u32], n: usize, arms: &[Arm], verdict
             println!("  note: dense did not find the needle at depth {depth}; the arms are reported, not judged");
         }
         BlockedBenchHelper::release_lane(cx.eng, &dense_lane);
-        if let Some((l, _, _)) = sparse {
+        if let Some((l, _, _, _)) = sparse {
             BlockedBenchHelper::release_lane(cx.eng, &l);
         }
     }
@@ -597,6 +628,25 @@ mod tests {
         // a clean run passes
         assert!(KlSummary::of(&[0.001; 300], 300, 0.05).failures(&KlGate::default()).is_empty());
         assert!(!KlSummary::of(&[], 0, 0.05).failures(&KlGate::default()).is_empty(), "no positions is a failure");
+    }
+
+    #[test]
+    fn prefill_exposure_names_an_arm_that_did_not_run_sparse() {
+        let cfg = SparsePrefillCfg { top_k: 256, min_ctx: 65_536 };
+        let ran = SparsePrefillStats { sparse_passes: 8, qblocks: 128, kept_blocks: 300, causal_blocks: 9_000, fallbacks: 0, sketch_catchup_slots: 0 };
+        assert!(prefill_exposure_failures(&ran, 100_000, 16, cfg).is_empty());
+        // below the floor the arm is dense whatever its counters say
+        let f = prefill_exposure_failures(&ran, 60_000, 16, cfg);
+        assert!(f.len() == 1 && f[0].contains("not exercised"), "{f:?}");
+        // past the floor but within the budget (anchors + 16 + top-k blocks): still cannot select
+        let wide = SparsePrefillCfg { top_k: 4095, min_ctx: 0 };
+        assert!(prefill_exposure_failures(&ran, 100_000, 16, wide)[0].contains("not exercised"));
+        let none = SparsePrefillStats::default();
+        assert_eq!(prefill_exposure_failures(&none, 100_000, 16, cfg), ["sparse prefill path never ran"]);
+        let all = SparsePrefillStats { kept_blocks: 9_000, ..ran };
+        assert!(prefill_exposure_failures(&all, 100_000, 16, cfg)[0].contains("kept every causal block"));
+        let fb = SparsePrefillStats { fallbacks: 2, ..ran };
+        assert!(prefill_exposure_failures(&fb, 100_000, 16, cfg)[0].contains("fell back"));
     }
 
     #[test]

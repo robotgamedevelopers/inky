@@ -11,9 +11,9 @@ use std::rc::Rc;
 mod model;
 pub mod fast_paths;
 mod sparse_prefill;
-pub use sparse_prefill::{sparse_prefill_cfg_from, SparsePrefillCfg};
+pub use sparse_prefill::{sparse_prefill_cfg_from, sparse_prefill_task_cpu, SparsePrefillCfg, SparsePrefillStats};
 #[cfg(test)]
-pub use sparse_prefill::{sparse_prefill_plan, sparse_prefill_task_cpu, SparsePrefillPlan};
+pub use sparse_prefill::{sparse_prefill_plan, SparsePrefillPlan};
 pub use model::{Layer, LoopW, PreparedModel, QW};
 
 pub const E: usize = 2304;
@@ -7872,6 +7872,10 @@ impl Engine {
                 }
                 e.barrier();
             }
+            if !dec && one_pass_dry.is_none() {
+                // sparse prefill (off by default): stale sketches below a selecting span are rebuilt first
+                self.encode_sparse_prefill_sketch_catchup(&e, spans, &mut paged_sketch_updates);
+            }
         }
         self.bind_eng(&e);
         let b = self.ba.get();
@@ -9326,7 +9330,13 @@ impl Engine {
                         sink_off: rs(b.sink, NH) + (ts * NH) as u32,
                         half_io: hatt,
                     };
-                    let available = tc_attn && full_budget_arg == 0 && self.sparse_topk().is_some();
+                    let available = fast_paths::sparse_prefill_gate(
+                        self.sparse_prefill().is_some(),
+                        tc_attn,
+                        self.sparse_topk().is_some(),
+                        full_budget_arg != 0,
+                    )
+                    .is_on();
                     self.encode_sparse_prefill_select(e, pass_idx, &rows, available)
                 };
                 for start in (ts..t).step_by(batch_rows) {

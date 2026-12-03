@@ -149,7 +149,10 @@ pub fn sparse_prefill_plan(q_pos0: usize, q_rows: usize, anchors: usize, cfg: Sp
     let n_qb = qb_last - qb0 + 1;
     let total_blks_max = qb_last + 1;
     let sel_words = total_blks_max.div_ceil(32);
-    let sel_stride = total_blks_max.min(anchors + SPARSE_RECENT_BLOCKS + cfg.top_k);
+    // The scorer writes `total_sel_blks` list entries per (query block, KV head), and a keep-everything block (below
+    // the floor or within the budget) lists every causal block, which can exceed anchors + recent + top-k when the
+    // span straddles the floor: reserve the widest list of the span.
+    let sel_stride = (qb0..=qb_last).map(|qb| sparse_prefill_task_cpu(qb, anchors, cfg).total_sel_blks).max().unwrap_or(0);
     let task_words = std::mem::size_of::<SparseDecTask>() / 4;
     let qm_off = align64(n_qb * task_words);
     let sm_off = align64(qm_off + n_qb * NH * HD);
@@ -172,6 +175,8 @@ pub struct SparsePrefillStats {
     pub causal_blocks: u64,
     /// (span, full pass) dispatches past the floor that ran dense because the path was unavailable
     pub fallbacks: u64,
+    /// stale block sketches below a sparse span rebuilt before its selection (restored or failed slots)
+    pub sketch_catchup_slots: u64,
 }
 
 /// Engine state of sparse prefill.
@@ -289,6 +294,83 @@ impl Engine {
             *slot = Some(self.gpu.buffer(need.next_power_of_two()));
         }
         slot.as_ref().unwrap().clone()
+    }
+
+    /// Before a prefill step whose full passes select (sparse prefill on), rebuild the sketches of the span lanes'
+    /// complete blocks below the span (`[0, p0 / 64)`) that are not current: slots restored from a session or the
+    /// SSD block cache (`take_unzeroed`), or whose sketch update failed, have `sketch_valid_len < 64` and stale
+    /// sketch bytes, and the scorer would rank those blocks by garbage. The span's own blocks are rebuilt per pass by
+    /// `k_build_full_sketch_blk`; staged updates of in-flight steps count as current (the queue runs them first).
+    /// Mirrors sparse decode's dirty-slot catch-up (`k_build_full_sketch_slots`); returns the slots it rebuilt.
+    pub(crate) fn encode_sparse_prefill_sketch_catchup(
+        &self,
+        e: &Enc,
+        spans: &[Span],
+        paged_sketch_updates: &mut Vec<PagedSketchUpd>,
+    ) -> usize {
+        let Some(cfg) = self.sparse_prefill() else { return 0 };
+        if self.sparse_topk().is_none() {
+            return 0;
+        }
+        let anchors = self.sparse_anchors();
+        let bk = crate::blocks::BLOCK;
+        let full = bk as u8;
+        let mut dirty: Vec<[u32; 2]> = Vec::new();
+        {
+            let pools = self.block_pool.borrow();
+            // valid lengths staged by in-flight steps (current epoch only)
+            let mut staged: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
+            for b in self.pending_sketch_batches.borrow().iter() {
+                for &(slot, gen, ep, _, valid) in &b.paged_updates {
+                    if pools.full.record(slot).is_ok_and(|r| r.generation() == gen)
+                        && pools.full.slot_sketch_epoch(slot).ok() == Some(ep)
+                    {
+                        let v = staged.entry(slot.get()).or_insert(0);
+                        *v = (*v).max(valid);
+                    }
+                }
+            }
+            let mut seen = std::collections::HashSet::new();
+            for sp in spans {
+                if sp.t == 0 || sparse_prefill_plan(sp.p0, sp.t, anchors, cfg).is_none() {
+                    continue;
+                }
+                let tbl = sp.lane.block_table.borrow();
+                for blk in 0..sp.p0 / bk {
+                    let bi = crate::blocks::BlockIndex::new(blk as u32);
+                    let Some(entry) = tbl.get(crate::blocks::BlockKind::Full, bi).ok().flatten() else { continue };
+                    let slot = entry.slot();
+                    let cur = pools.full.slot_sketch_valid_len(slot).unwrap_or(0);
+                    let cur = cur.max(staged.get(&slot.get()).copied().unwrap_or(0));
+                    if cur < full && seen.insert(slot.get()) {
+                        dirty.push([slot.pool_index().get(), u32::from(full)]);
+                        let ep = pools.full.slot_sketch_epoch(slot).unwrap_or(0);
+                        paged_sketch_updates.push((slot, entry.generation(), ep, 0, full));
+                    }
+                }
+            }
+        }
+        if dirty.is_empty() {
+            return 0;
+        }
+        let (slots_per_slab, sketch_buf) = {
+            let pools = self.block_pool.borrow();
+            (
+                pools.full.slots_per_slab() as u32,
+                pools.full.gpu_sketch_buffer().expect("Layer 3 Full pool missing GPU sketch buffer").clone(),
+            )
+        };
+        self.bind_pool_slabs(e, false);
+        e.buf(&sketch_buf, 0, 13);
+        // slot lists go inline (setBytes, at most 4 KB a dispatch): no CPU-written scratch shared with in-flight steps
+        for chunk in dirty.chunks(512) {
+            e.bytes_slice(chunk, 14);
+            let ba = BuildSketchSlotsArgs { n_slots: chunk.len() as u32, slots_per_slab, pad: [0; 2] };
+            self.go(e, C_KVPREP, "k_build_full_sketch_slots", &ba, (chunk.len(), NKV, crate::blocks::FULL_PASSES), 128);
+        }
+        e.buf(&self.act.borrow(), 0, 3);
+        self.bump_sparse_prefill_stats(|s| s.sketch_catchup_slots += dirty.len() as u64);
+        dirty.len()
     }
 
     fn bump_sparse_prefill_stats(&self, f: impl FnOnce(&mut SparsePrefillStats)) {
@@ -450,7 +532,11 @@ mod tests {
         assert_eq!(p.n_qb, 128);
         assert_eq!(p.total_blks_max, (65_536 + 4096) / 64);
         assert_eq!(p.sel_words, p.total_blks_max.div_ceil(32));
-        assert_eq!(p.sel_stride, anchors + SPARSE_RECENT_BLOCKS + CFG.top_k);
+        // its widest list is the last block below the floor (block 1023 keeps all 1024), not the budget
+        assert_eq!(p.sel_stride, 1024);
+        // past the floor every block selects: the stride is the budget
+        let p2 = sparse_prefill_plan(65_536 + 4096, 8192, anchors, CFG).unwrap();
+        assert_eq!(p2.sel_stride, anchors + SPARSE_RECENT_BLOCKS + CFG.top_k);
         // an unaligned span: query rows 100_000..100_100 touch blocks 1562..=1564
         let p = sparse_prefill_plan(100_000, 100, anchors, CFG).unwrap();
         assert_eq!((p.qb0, p.n_qb, p.total_blks_max), (1562, 3, 1565));
