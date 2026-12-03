@@ -1361,3 +1361,237 @@ fn chunk_smaller_than_the_lanes_is_outside_the_bypass_bound() {
     assert_eq!(arrivals_first_overrun(64), Some((18, 17, 17)));
     assert_eq!(arrivals_first_overrun(4096), None);
 }
+
+fn decoding() -> ServeLaneInput {
+    ServeLaneInput { runnable: true, n_past: 100, pf_end: 100, has_pending_decode: true }
+}
+
+fn prefilling() -> ServeLaneInput {
+    ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 16, has_pending_decode: false }
+}
+
+/// A lane the planner picks but serve then leaves unserved (its `ensure_span_blocks` hit pool
+/// pressure) keeps its place in line: the next plan that picks it lists it first, so serve offers
+/// it blocks before the lanes that ran. Its counter stays as the plan left it.
+#[test]
+fn a_lane_left_unserved_is_listed_first_until_a_step_serves_it() {
+    let mut p = ServeStepPlanner::new(3, 4);
+    for i in 0..3 {
+        p.on_admit(i);
+    }
+    let dec = [decoding(); 3];
+    assert_eq!(p.plan_and_begin_step(&dec, 4096, 64), Some(ServeStepPlan::Decode(vec![0, 1, 2])));
+    p.unserve(2);
+    p.complete_step();
+    assert!(p.is_owed(2));
+    assert_eq!(p.wait_ticks(2), 0, "the pool held it back, not the planner: no bypass is counted");
+    // Pool-deferred, it sits the next step out and stays owed.
+    let held = [decoding(), decoding(), ServeLaneInput { runnable: false, ..decoding() }];
+    assert_eq!(p.plan_and_begin_step(&held, 4096, 64), Some(ServeStepPlan::Decode(vec![0, 1])));
+    p.complete_step();
+    assert!(p.is_owed(2));
+    // Woken, it is offered blocks first; once a step serves it, the order is the planner's again.
+    assert_eq!(p.plan_and_begin_step(&dec, 4096, 64), Some(ServeStepPlan::Decode(vec![2, 0, 1])));
+    p.complete_step();
+    assert!(!p.is_owed(2));
+    assert_eq!(p.plan_and_begin_step(&dec, 4096, 64), Some(ServeStepPlan::Decode(vec![0, 1, 2])));
+    p.complete_step();
+    assert_eq!(p.defer_stats(), DeferStats { unserved_prefill: 0, unserved_decode: 1, owed_first_plans: 1 });
+}
+
+/// Prefill spans keep their lengths; only their order changes, and two owed lanes keep the order
+/// they were left unserved in.
+#[test]
+fn owed_prefill_spans_go_first_oldest_first() {
+    let mut p = ServeStepPlanner::new(3, 4);
+    for i in 0..3 {
+        p.on_admit(i);
+    }
+    let pf = [ServeLaneInput { pf_end: 64, ..prefilling() }; 3];
+    let spans = |plan: Option<ServeStepPlan>| match plan {
+        Some(ServeStepPlan::Prefill(s)) => s,
+        other => panic!("expected prefill, got {other:?}"),
+    };
+    assert_eq!(spans(p.plan_and_begin_step(&pf, 4096, 64)), vec![(0, 0, 64), (1, 0, 64), (2, 0, 64)]);
+    p.unserve(2);
+    p.unserve(1);
+    p.unserve(1); // a second call for the same lane in the same step changes nothing
+    p.complete_step();
+    assert_eq!(spans(p.plan_and_begin_step(&pf, 4096, 64)), vec![(2, 0, 64), (1, 0, 64), (0, 0, 64)]);
+    p.unserve(1);
+    p.complete_step();
+    assert!(!p.is_owed(2) && p.is_owed(1));
+    assert_eq!(spans(p.plan_and_begin_step(&pf, 4096, 64)), vec![(1, 0, 64), (0, 0, 64), (2, 0, 64)]);
+    p.complete_step();
+    assert_eq!(p.defer_stats(), DeferStats { unserved_prefill: 3, unserved_decode: 0, owed_first_plans: 2 });
+}
+
+/// `unserve` only touches a lane the current plan picked, and a finished, cancelled or readmitted
+/// lane is not owed.
+#[test]
+fn unserve_ignores_lanes_outside_the_step() {
+    let mut p = ServeStepPlanner::new(2, 4);
+    p.on_admit(0);
+    p.on_admit(1);
+    let idle = ServeLaneInput { runnable: false, n_past: 0, pf_end: 0, has_pending_decode: false };
+    p.plan_and_begin_step(&[decoding(), idle], 4096, 64);
+    p.unserve(1);
+    assert!(!p.is_owed(1));
+    assert_eq!(p.wait_ticks(1), 0);
+    assert_eq!(p.state(1), LaneState::Ready);
+    p.complete_step();
+    assert_eq!(p.state(0), LaneState::Ready);
+    p.unserve(0);
+    assert!(!p.is_owed(0), "outside a step nothing is unserved");
+    assert_eq!(p.defer_stats(), DeferStats::default());
+
+    p.plan_and_begin_step(&[decoding(), decoding()], 4096, 64);
+    p.unserve(0);
+    p.unserve(1);
+    p.complete_step();
+    assert!(p.is_owed(0) && p.is_owed(1));
+    p.on_finish(0);
+    assert!(p.request_cancel(1));
+    assert!(!p.is_owed(0) && !p.is_owed(1));
+}
+
+/// Serve picks a lane of one class, leaves it unserved and wakes it at once, step after step. The
+/// always-runnable lane of the other class must still run within `W` steps (BypassBound in
+/// specs/ServeStepDefer.tla). Restoring the deferred lane's age plus one (6ee65d2) let a decoder
+/// tie a prefiller at `W`, and the tie goes to decode: `W + 1`.
+fn other_class_bypasses(w: u32, share: u32) -> (u32, u32) {
+    let mut p = ServeStepPlanner::new(2, w).with_prefill_share(share);
+    p.on_admit(0);
+    p.on_admit(1);
+    let inputs = [decoding(), prefilling()];
+    if share > 0 {
+        // One share-selected prefill step charged at the cap: the share now prefers decode.
+        assert!(matches!(p.plan_and_begin_step(&inputs, 4096, 64), Some(ServeStepPlan::Prefill(_))));
+        p.charge_step(SHARE_CHARGE_CAP_US);
+        p.complete_step();
+    }
+    let (mut bypassed, mut max_wait) = (0u32, 0u32);
+    while let ServeStepPlan::Decode(lanes) = p.plan_and_begin_step(&inputs, 4096, 64).unwrap() {
+        assert_eq!(lanes, vec![0]);
+        p.unserve(0); // its block was not there: no GPU step, no charge
+        bypassed += 1;
+        max_wait = max_wait.max(p.wait_ticks(1));
+        p.complete_step();
+        assert!(bypassed <= 4 * w + 4, "the prefiller never ran");
+    }
+    (bypassed, max_wait)
+}
+
+#[test]
+fn a_lane_unserved_every_step_does_not_hold_the_other_class_past_w() {
+    for (w, share) in [(1u32, 0u32), (2, 0), (4, 0), (16, 0), (16, 60)] {
+        let (bypassed, max_wait) = other_class_bypasses(w, share);
+        assert!(
+            bypassed <= w && max_wait <= w,
+            "W={w} share={share}: bypassed {bypassed} steps, wait_ticks {max_wait}"
+        );
+    }
+}
+
+/// Steady pool pressure: six prefillers and two decoders, and the pool lets one prefill span
+/// through per step; serve leaves the rest unserved and wakes them at once. Deferral is the pool's
+/// doing, so it must not move GPU time: prefill keeps its configured share (60%), decode is never
+/// held more than one step, and the prefillers take turns. 6ee65d2 counted each deferral as a
+/// bypass, the prefillers sat at `W` and the ceiling forced prefill to 84.5% of step time.
+#[test]
+fn steady_pool_pressure_keeps_the_prefill_share() {
+    const W: u32 = 16;
+    const NPF: usize = 6;
+    let n = NPF + 2;
+    let mut p = ServeStepPlanner::new(n, W).with_prefill_share(60);
+    let mut inputs = vec![ServeLaneInput { pf_end: 1 << 26, ..prefilling() }; n];
+    for i in 0..n {
+        p.on_admit(i);
+    }
+    for input in &mut inputs[NPF..] {
+        *input = decoding();
+    }
+    let (mut pf_us, mut dec_us) = (0u64, 0u64);
+    let mut served = [0u64; NPF];
+    let (mut dec_gap, mut max_dec_gap, mut max_wait) = (0u32, 0u32, 0u32);
+    for _ in 0..6000 {
+        match p.plan_with_prefill_limit(&inputs, 4096, 64, 1024).0.unwrap() {
+            ServeStepPlan::Prefill(spans) => {
+                let (first, _, t) = spans[0];
+                inputs[first].n_past += t;
+                served[first] += 1;
+                for &(i, _, _) in &spans[1..] {
+                    p.unserve(i);
+                }
+                p.charge_step(100_000);
+                pf_us += 100_000;
+                dec_gap += 1;
+                max_dec_gap = max_dec_gap.max(dec_gap);
+            }
+            ServeStepPlan::Decode(_) => {
+                p.charge_step(10_000);
+                dec_us += 10_000;
+                dec_gap = 0;
+            }
+        }
+        max_wait = (0..n).map(|i| p.wait_ticks(i)).fold(max_wait, u32::max);
+        p.complete_step();
+    }
+    let share = 100.0 * pf_us as f64 / (pf_us + dec_us) as f64;
+    assert!((59.0..=61.0).contains(&share), "prefill took {share:.1}% of step time, configured 60%");
+    assert_eq!(max_dec_gap, 1, "decode held {max_dec_gap} steps in a row");
+    assert!(max_wait <= W, "wait_ticks {max_wait}");
+    let (lo, hi) = (served.iter().min().unwrap(), served.iter().max().unwrap());
+    assert!(hi - lo <= 1, "prefillers do not take turns: {served:?}");
+    assert!(p.defer_stats().owed_first_plans > 0);
+}
+
+/// When a step's token budget or `contended_prefill_limit` cannot fit all same-class lanes at equal
+/// `wait_ticks`, an owed lane wins the equal-age tie over a lane that just ran, rather than being
+/// truncated out of `picked` or starved of leftover prefill tokens.
+#[test]
+fn owed_lanes_win_equal_age_ties_under_step_budget_caps() {
+    // 1. Decode budget cap: 3 decoders, step 1 picks [0, 1, 2] and leaves lane 2 unserved;
+    //    step 2 with budget 2 at equal wait_ticks (0) must include owed lane 2 -> [2, 0].
+    let mut p = ServeStepPlanner::new(3, 4);
+    for i in 0..3 {
+        p.on_admit(i);
+    }
+    let dec = [decoding(); 3];
+    assert_eq!(p.plan_and_begin_step(&dec, 3, 64), Some(ServeStepPlan::Decode(vec![0, 1, 2])));
+    p.unserve(2);
+    p.complete_step();
+    assert_eq!(p.plan_and_begin_step(&dec, 2, 64), Some(ServeStepPlan::Decode(vec![2, 0])));
+    p.complete_step();
+    assert!(!p.is_owed(2));
+    assert_eq!(p.defer_stats(), DeferStats { unserved_prefill: 0, unserved_decode: 1, owed_first_plans: 1 });
+
+    // 2. Contended prefill cap (`INK_PREFILL_STEP_CAP`): 2 prefillers + 1 decoder with share 60%.
+    //    Step 1 (cap 256) gives lane 0 192 tokens and lane 1 64 tokens, then leaves lane 1 unserved.
+    //    Step 2 (cap 256) at equal wait_ticks (0) must give owed lane 1 the 192 tokens and lane 0 64;
+    //    and if cap is 64 (room for 1 prefiller), owed lane 1 is picked rather than excluded.
+    let mut p2 = ServeStepPlanner::new(3, 4).with_prefill_share(60);
+    for i in 0..3 {
+        p2.on_admit(i);
+    }
+    let mut inputs = [prefilling(), prefilling(), decoding()];
+    assert_eq!(
+        p2.plan_with_prefill_limit(&inputs, 4096, 64, 256).0,
+        Some(ServeStepPlan::Prefill(vec![(0, 0, 192), (1, 0, 64)]))
+    );
+    inputs[0].n_past = 192;
+    p2.unserve(1);
+    p2.complete_step();
+    assert_eq!(
+        p2.plan_with_prefill_limit(&inputs, 4096, 64, 256).0,
+        Some(ServeStepPlan::Prefill(vec![(1, 0, 192), (0, 192, 64)]))
+    );
+    p2.unserve(1);
+    p2.complete_step();
+    assert_eq!(
+        p2.plan_with_prefill_limit(&inputs, 4096, 64, 64).0,
+        Some(ServeStepPlan::Prefill(vec![(1, 0, 64)]))
+    );
+    p2.complete_step();
+    assert!(!p2.is_owed(1));
+}

@@ -234,6 +234,16 @@ at `W = 1` and `W = 2` with `W + 2` lanes, Stella Codex's counterexamples),
 (no cap at `W - 1` for a lane that sits out), `BypassNeverPreempt` (starves prefill) and
 `BypassShareOverCeiling` (starves decode). Run by `specs/run_tlc.zsh`.
 
+`specs/ServeStepDefer.tla` extends it with the step after the plan: serve finds no blocks for
+some picked lanes and defers them unserved (`ServeStepPlanner::unserve`). The counter stays as
+the plan left it (the lane is owed and listed first in the next plan that picks it, an order the
+Rust tests check), and the three invariants hold in `ServeStepDeferW1`, `ServeStepDeferW1Ticks`,
+`ServeStepDefer3`, `ServeStepDefer4`, `ServeStepDeferTicks` and `ServeStepDeferW3` (the bounds
+above). `DeferAgePlusOneW1`, `DeferAgePlusOne` and `DeferAgePlusOneTicks` are the reversed
+witnesses for 6ee65d2, which restored the age before the plan plus one: a decoder deferred and
+woken every step ties a prefiller at `W` and the tie goes to decode, `W + 1` bypasses. It folds
+into `ServeStepBypass.tla` once PR 222 lands.
+
 ```sh
 INKY_SCHED_TRACE_SEED=1 INKY_SCHED_TRACE_OUT=/tmp/serve-seed-1.jsonl \
   cargo test --locked serve::scheduler_trace::dump -- --ignored --exact

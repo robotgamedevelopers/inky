@@ -1296,6 +1296,8 @@ struct SchedulerHealth {
     last_error: Mutex<Option<String>>,
     /// `--prefill-share` percent and the planner's contended step time, after the latest charge.
     share: Mutex<(u32, crate::scheduler::ShareStats)>,
+    /// Planned lanes serve left unserved for lack of blocks, and plans that listed them first.
+    defers: Mutex<crate::scheduler::DeferStats>,
     #[cfg(test)]
     test_gpu_gate: Mutex<Option<Arc<TestGpuCompletionGate>>>,
 }
@@ -1318,6 +1320,7 @@ impl SchedulerHealth {
             gpu_step_timeout_ns: AtomicU64::new(DEFAULT_GPU_STEP_TIMEOUT.as_nanos() as u64),
             last_error: Mutex::new(None),
             share: Mutex::new((0, crate::scheduler::ShareStats::default())),
+            defers: Mutex::new(crate::scheduler::DeferStats::default()),
             #[cfg(test)]
             test_gpu_gate: Mutex::new(None),
         }
@@ -1393,6 +1396,15 @@ impl SchedulerHealth {
 
     fn record_share(&self, planner: &crate::scheduler::ServeStepPlanner) {
         *self.share.lock().unwrap_or_else(|e| e.into_inner()) = (planner.prefill_share(), planner.share_stats());
+        self.record_defers(planner);
+    }
+
+    fn record_defers(&self, planner: &crate::scheduler::ServeStepPlanner) {
+        *self.defers.lock().unwrap_or_else(|e| e.into_inner()) = planner.defer_stats();
+    }
+
+    fn defers(&self) -> crate::scheduler::DeferStats {
+        *self.defers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn share(&self) -> (u32, crate::scheduler::ShareStats) {
@@ -3154,7 +3166,9 @@ fn scheduler(
                         live.step_pool_deferrals.store(s, Ordering::Relaxed);
                         metrics.lock().unwrap_or_else(|e| e.into_inner()).step_deferrals = s;
                         pool_deferred[i] = true;
+                        planner.unserve(i);
                     }
+                    health.record_defers(&planner);
                     for (i, msg) in to_fail {
                         lanes[i].fail(eng, &mut cache, msg, metrics, &mut tick_seq);
                         planner.on_finish(i);
@@ -3928,7 +3942,9 @@ fn scheduler(
                             live.step_pool_deferrals.store(s, Ordering::Relaxed);
                             metrics.lock().unwrap_or_else(|e| e.into_inner()).step_deferrals = s;
                             pool_deferred[i] = true;
+                            planner.unserve(i);
                         }
+                        health.record_defers(&planner);
                         for (i, msg) in to_fail {
                             lanes[i].fail(eng, &mut cache, msg, metrics, &mut tick_seq);
                             planner.on_finish(i);
@@ -5954,6 +5970,13 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     if admit_def > 0 || step_def > 0 {
         obj.insert("admit_deferrals".into(), json!(admit_def));
         obj.insert("step_deferrals".into(), json!(step_def));
+        // `ServeStepPlanner::unserve` calls by step class (a lane serve planned and then deferred
+        // for lack of blocks), and plans that listed such a lane first so it is offered blocks first.
+        let d = cx.health.defers();
+        obj.insert(
+            "step_unserved".into(),
+            json!({ "prefill": d.unserved_prefill, "decode": d.unserved_decode, "owed_first_plans": d.owed_first_plans }),
+        );
     }
     obj.insert("thinking_cap_hits".into(), json!(cx.live.think_budget_hits.load(Ordering::Relaxed)));
     obj.insert("thinking_cap_answer_tokens".into(), json!(cx.live.think_cap_answer_tokens.load(Ordering::Relaxed)));
@@ -19732,6 +19755,114 @@ mod tests {
         assert_eq!(&toks[95..100], &[sp.msg_model, sp.c_think, 76, sp.end, sp.msg_model], "{toks:?}");
         assert_eq!(thinking_shape(toks, &sp), (false, 20), "{toks:?}");
         assert_eq!(live.think_budget_hits.load(Ordering::Relaxed), 1);
+    }
+
+    /// Two jobs through `serve::scheduler` on the stub engine; one full block is pinned behind the
+    /// pool's back after the first prefill step, so a later step finds one lane's blocks missing
+    /// while the other lane runs. Returns the `/health` body once both turns are done.
+    fn run_pool_pressed_pair(
+        full_slots: usize,
+        prompt_lens: [usize; 2],
+        target: crate::engine::TestLogitTarget,
+    ) -> Value {
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        assert_eq!(tk.eos, 10);
+        let eng = Engine::stub_for_scheduler_verify_test(256, tk.vocab_len(), full_slots, full_slots, target);
+        eng.test_pin_full_after_prefill.set(true);
+        let (cx, _jrx) = admission_test_ctx_with(2, 2, Duration::from_secs(5), 2);
+        let (jtx, jrx) = channel::<Job>();
+        let admission = AdmissionGate::new(2, 2, Duration::from_secs(5));
+        let mut rxs = Vec::new();
+        for lane in 0..2u32 {
+            let (out, events) = job_events();
+            let prompt: Vec<u32> = (0..prompt_lens[lane as usize] as u32).map(|i| 30 + (i + lane * 7) % 40).collect();
+            jtx.send(Job::new(
+                lane as u64 + 1,
+                Instant::now(),
+                prompt,
+                4,
+                1e-3,
+                65,
+                1.0,
+                lane as u64 + 1,
+                0,
+                0.0,
+                0,
+                out,
+                admission.try_acquire().unwrap(),
+            ))
+            .unwrap();
+            rxs.push(events);
+        }
+        let collector = std::thread::spawn(move || {
+            for events in &rxs {
+                loop {
+                    match events.recv_timeout(Duration::from_secs(10)).unwrap() {
+                        Ev::Tok(_) | Ev::Alive => {}
+                        Ev::Done { .. } => break,
+                        Ev::Err(e) | Ev::Failed(e) => panic!("pool-pressed turn failed: {e}"),
+                    }
+                }
+            }
+            drop(jtx);
+        });
+        let metrics = Mutex::new(Counters::new(Instant::now()));
+        scheduler(
+            &eng,
+            &tk,
+            sp,
+            2,
+            jrx,
+            Arc::new(AtomicUsize::new(0)),
+            &metrics,
+            ServeBlockCache::new(),
+            None,
+            None,
+            cx.health.clone(),
+            cx.live.clone(),
+            None,
+            step::SERVE_PREFILL_SHARE,
+            None,
+            None,
+        );
+        collector.join().unwrap();
+        if let Some(pinned) = eng.test_pinned_full_slot.take() {
+            eng.block_pool().borrow_mut().full.record_mut(pinned).unwrap().drop_ref().unwrap();
+        }
+        serde_json::from_str(&health_body(&cx)).unwrap()
+    }
+
+    /// Prefill arm: prompts of 70 and 250 tokens (2 and 4 blocks) and 6 full blocks. The first step
+    /// prefills lane 0 to 64 and lane 1 to 192 (its prompt checkpoints), then one block is pinned.
+    /// The second step wants one more block for each lane's tail with one free: lane 1 is planned,
+    /// deferred and unserved, and runs once lane 0 is done.
+    #[test]
+    fn a_prefill_lane_deferred_for_blocks_is_unserved_through_the_scheduler() {
+        fn eos(_: usize) -> u32 {
+            10
+        }
+        let v = run_pool_pressed_pair(6, [70, 250], eos);
+        assert_eq!(v["step_deferrals"], 1, "{v}");
+        assert_eq!(v["step_unserved"]["prefill"], 1, "the prefill arm must call ServeStepPlanner::unserve: {v}");
+        assert_eq!(v["step_unserved"]["decode"], 0, "{v}");
+    }
+
+    /// Decode arm: 63-token prompts and 4 full blocks. Both lanes prefill block 0, one block is
+    /// pinned, and at position 64 both need block 1 with one free: lane 1 is deferred and unserved.
+    #[test]
+    fn a_decode_lane_deferred_for_blocks_is_unserved_through_the_scheduler() {
+        fn eos_at_64(pos: usize) -> u32 {
+            if pos < 64 {
+                76
+            } else {
+                10
+            }
+        }
+        let v = run_pool_pressed_pair(4, [63, 63], eos_at_64);
+        assert_eq!(v["step_deferrals"], 1, "{v}");
+        assert_eq!(v["step_unserved"]["decode"], 1, "the decode arm must call ServeStepPlanner::unserve: {v}");
+        assert_eq!(v["step_unserved"]["prefill"], 0, "{v}");
     }
 
     #[test]

@@ -2440,12 +2440,31 @@ pub enum StepClass {
     Prefill,
 }
 
+/// How often serve left a planned lane unserved for lack of blocks (`ServeStepPlanner::unserve`),
+/// by the class of the step, and how many plans moved an owed lane ahead of the order its age gave it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeferStats {
+    pub unserved_prefill: u64,
+    pub unserved_decode: u64,
+    pub owed_first_plans: u64,
+}
+
 /// Real-server lane lifecycle tracker, starvation-bounded step builder (`wait_ticks <= W`),
 /// GPU-time share between prefill and decode, and cancel-in-step barrier used directly
 /// inside `src/serve.rs::scheduler`.
 pub struct ServeStepPlanner {
     states: Vec<LaneState>,
     wait_ticks: Vec<u32>,
+    /// Lanes serve picked and then could not run for lack of blocks, numbered in the order they
+    /// were first left unserved (0: not owed). A plan lists the owed lanes it picks first, oldest
+    /// first, so serve offers them blocks before the lanes that ran. `wait_ticks` does not see this.
+    owed: Vec<u64>,
+    owed_seq: u64,
+    /// Lanes `unserve` marked in the step being executed.
+    unserved_now: Vec<bool>,
+    /// Class of the step being executed, contended or not.
+    step_class: Option<StepClass>,
+    defer_stats: DeferStats,
     in_step: Vec<usize>,
     max_bypass: u32,
     /// Target percent of charged step time (each step capped at 4 s) for prefill while both classes are runnable (0 = ticks only).
@@ -2468,6 +2487,11 @@ impl ServeStepPlanner {
         Self {
             states: vec![LaneState::Idle; nlanes],
             wait_ticks: vec![0; nlanes],
+            owed: vec![0; nlanes],
+            owed_seq: 0,
+            unserved_now: vec![false; nlanes],
+            step_class: None,
+            defer_stats: DeferStats::default(),
             in_step: Vec::new(),
             max_bypass,
             prefill_share: 0,
@@ -2562,6 +2586,7 @@ impl ServeStepPlanner {
         assert_eq!(queued, LaneState::Queued);
         self.states[lane] = LaneState::Admitted;
         self.wait_ticks[lane] = 0;
+        self.clear_owed(lane);
     }
 
     /// Begin preparing the context, by binding a resident or spilled checkpoint
@@ -2588,6 +2613,7 @@ impl ServeStepPlanner {
     pub fn on_finish(&mut self, lane: usize) {
         self.states[lane] = LaneState::Finished;
         self.wait_ticks[lane] = 0;
+        self.clear_owed(lane);
     }
 
     /// Cancel a lane. If it is currently `InStep`, transition to `Cancelling` and return
@@ -2602,9 +2628,70 @@ impl ServeStepPlanner {
             _ => {
                 self.states[lane] = LaneState::Cancelled;
                 self.wait_ticks[lane] = 0;
+                self.clear_owed(lane);
                 true
             }
         }
+    }
+
+    /// Serve picked `lane` for this step and then could not run it: its blocks were not there, so
+    /// it is now pool-deferred. The step did not serve it, and the pool, not the planner, held it
+    /// back. Its counter stays as the plan left it (0, as for any lane the environment holds back),
+    /// so a deferral never pushes a step past the ceiling `W` or against the prefill share. What it
+    /// keeps is its place in line: the lane is owed, and every plan that picks it lists it first,
+    /// behind only lanes left unserved before it, until a step serves it. Serve allocates blocks
+    /// in the plan's order, so the lane that lost the pool is the next to be offered it
+    /// (`specs/ServeStepDefer.tla`). A lane outside the step, or already marked, is unchanged.
+    pub fn unserve(&mut self, lane: usize) {
+        if self.states[lane] != LaneState::InStep || self.unserved_now[lane] || !self.in_step.contains(&lane) {
+            return;
+        }
+        self.unserved_now[lane] = true;
+        if self.owed[lane] == 0 {
+            self.owed_seq += 1;
+            self.owed[lane] = self.owed_seq;
+        }
+        match self.step_class {
+            Some(StepClass::Prefill) => self.defer_stats.unserved_prefill += 1,
+            Some(StepClass::Decode) => self.defer_stats.unserved_decode += 1,
+            None => {}
+        }
+    }
+
+    /// `lane` was left unserved by a step and no step has served it since.
+    pub fn is_owed(&self, lane: usize) -> bool {
+        self.owed[lane] != 0
+    }
+
+    /// Counts of unserved lanes and of plans reordered for them.
+    pub fn defer_stats(&self) -> DeferStats {
+        self.defer_stats
+    }
+
+    /// Owed lanes first, the one left unserved longest ago first; the rest keep their order.
+    /// Returns whether the order changed.
+    fn owed_first<T>(owed: &[u64], picked: &mut [T], lane: impl Fn(&T) -> usize) -> bool {
+        let rank = |t: &T| match owed[lane(t)] {
+            0 => u64::MAX,
+            seq => seq,
+        };
+        if picked.windows(2).all(|w| rank(&w[0]) <= rank(&w[1])) {
+            return false;
+        }
+        picked.sort_by_key(rank);
+        true
+    }
+
+    fn owed_rank(&self, lane: usize) -> u64 {
+        match self.owed[lane] {
+            0 => u64::MAX,
+            seq => seq,
+        }
+    }
+
+    fn clear_owed(&mut self, lane: usize) {
+        self.owed[lane] = 0;
+        self.unserved_now[lane] = false;
     }
 
     /// Deterministically plan the next GPU step (GPU-time share with strict starvation ceiling `W`):
@@ -2727,16 +2814,16 @@ impl ServeStepPlanner {
             step_token_budget
         };
 
-        let (plan, chosen): (ServeStepPlan, Vec<usize>) = if choose_decode {
+        let (mut plan, chosen): (ServeStepPlan, Vec<usize>) = if choose_decode {
             let mut dec = need_dec.clone();
-            dec.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), i));
+            dec.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), self.owed_rank(i), i));
             let cap = budget.max(1);
             dec.truncate(cap);
             (ServeStepPlan::Decode(dec.clone()), dec)
         } else {
             let mut pf = need_pf.clone();
-            // Longest-waiting (and ceiling >= W) prefill lanes first.
-            pf.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), i));
+            // Longest-waiting (and ceiling >= W) prefill lanes first; equal-age ties go to owed lanes.
+            pf.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), self.owed_rank(i), i));
             // Largest span that ends on a block boundary, or the prompt's final tail.
             // A start inside a block stops at the next boundary and does not run past it.
             fn aligned_span(n_past: usize, pf_end: usize, max_tokens: usize, align: usize) -> Option<usize> {
@@ -2825,9 +2912,25 @@ impl ServeStepPlanner {
             self.states[i] = LaneState::InStep;
             self.wait_ticks[i] = 0;
         }
+        // The lanes, their spans and every counter are decided. Only the order they are listed in
+        // changes: serve allocates blocks in it, and a lane it left unserved before goes first.
+        let (same, other) = if choose_decode { (&need_dec, &need_pf) } else { (&need_pf, &need_dec) };
+        let age_tie_won = chosen.iter().any(|&i| {
+            self.owed[i] != 0
+                && same.iter().any(|&j| {
+                    self.wait_ticks[j] == self.wait_ticks[i] && j < i && self.owed_rank(i) < self.owed_rank(j)
+                })
+        });
+        let reordered = match &mut plan {
+            ServeStepPlan::Decode(lanes) => Self::owed_first(&self.owed, lanes, |&i| i),
+            ServeStepPlan::Prefill(spans) => Self::owed_first(&self.owed, spans, |&(i, _, _)| i),
+        };
+        if age_tie_won || reordered {
+            self.defer_stats.owed_first_plans += 1;
+        }
+        self.step_class = Some(if choose_decode { StepClass::Decode } else { StepClass::Prefill });
         // Same-class lanes left out ran out of room: the prefill cap when it shortened this step.
         let room = if !choose_decode && budget < step_token_budget { PlanSkip::PrefillCap } else { PlanSkip::Budget };
-        let (same, other) = if choose_decode { (&need_dec, &need_pf) } else { (&need_pf, &need_dec) };
         for &i in same {
             if !chosen_set.contains(&i) {
                 self.skips.push((i, room));
@@ -2850,13 +2953,22 @@ impl ServeStepPlanner {
     /// so the caller releases its GPU lane slot ONLY AFTER GPU work completed.
     pub fn complete_step(&mut self) -> Vec<usize> {
         let mut cancelled = Vec::new();
+        self.step_class = None;
         for l in self.in_step.drain(..) {
+            // A lane the step served is no longer owed; one `unserve` marked keeps its place in line.
+            let unserved = std::mem::take(&mut self.unserved_now[l]);
             if self.states[l] == LaneState::Cancelling {
                 self.states[l] = LaneState::Cancelled;
                 self.wait_ticks[l] = 0;
+                self.owed[l] = 0;
                 cancelled.push(l);
             } else if self.states[l] == LaneState::InStep {
                 self.states[l] = LaneState::Ready;
+                if !unserved {
+                    self.owed[l] = 0;
+                }
+            } else {
+                self.owed[l] = 0;
             }
         }
         cancelled
