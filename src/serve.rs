@@ -12523,7 +12523,6 @@ mod tests {
                 kv4: false,
                 kv_window_pct: 15,
                 fast_paths: serde_json::Value::Null,
-            fast_paths: serde_json::Value::Null,
                 kv_pool_window_slots: 0,
                 kv_pool_full_slots: 0,
                 seq: Default::default(),
@@ -12644,7 +12643,6 @@ mod tests {
                 kv4: false,
                 kv_window_pct: 15,
                 fast_paths: serde_json::Value::Null,
-            fast_paths: serde_json::Value::Null,
                 kv_pool_window_slots: 0,
                 kv_pool_full_slots: 0,
                 seq: Default::default(),
@@ -13107,7 +13105,6 @@ mod tests {
                     kv4: false,
                     kv_window_pct: 15,
                     fast_paths: serde_json::Value::Null,
-            fast_paths: serde_json::Value::Null,
                     kv_pool_window_slots: 0,
                     kv_pool_full_slots: 0,
                     seq: Default::default(),
@@ -14329,6 +14326,50 @@ mod tests {
     fn fresh_seeds_do_not_repeat() {
         let seeds: std::collections::HashSet<u64> = (0..1000).map(|_| fresh_seed()).collect();
         assert_eq!(seeds.len(), 1000);
+    }
+
+    #[test]
+    fn health_carries_the_startup_fast_path_report() {
+        let (mut cx, _jrx) = admission_test_ctx_with(4, 2, Duration::from_secs(1), 4);
+        let mut i = crate::engine::fast_paths::Inputs::serve_default();
+        i.dspark = true;
+        i.sparse_topk = false;
+        let (report, lines) = fast_path_verdict(&crate::engine::fast_paths::report(&i), |_| None).unwrap();
+        assert!(lines.iter().any(|l| l.contains("WARNING") && l.contains("sparse_topk")), "{lines:?}");
+        cx.fast_paths = report;
+        let h: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["on"], false);
+        assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["kind"], "missing");
+        assert_eq!(h["fast_paths"]["paths"]["tc_prefill_attn"]["on"], true);
+        assert_eq!(h["fast_paths"]["unaccepted"], json!(["sparse_topk"]));
+        assert_eq!(h["fast_paths"]["require"], false);
+    }
+
+    #[test]
+    fn require_fast_paths_refuses_a_gated_path_unless_it_is_opted_out() {
+        let mut i = crate::engine::fast_paths::Inputs::serve_default();
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+        };
+        // the default configuration starts under the requirement: only the measured TC-decode default is off
+        assert!(fast_path_verdict(&crate::engine::fast_paths::report(&i), env(&[("INK_REQUIRE_FAST_PATHS", "1")])).is_ok());
+        i.kv8 = true;
+        i.env.tc_attn_dec = true;
+        let r = crate::engine::fast_paths::report(&i);
+        let (lines, err) = fast_path_verdict(&r, env(&[("INK_REQUIRE_FAST_PATHS", "1")])).unwrap_err();
+        assert!(err.contains("refusing to start") && err.contains("tc_decode_attn"), "{err}");
+        assert!(lines.iter().any(|l| l.contains("!! OFF  tc_decode_attn")), "{lines:?}");
+        let (json, _) = fast_path_verdict(
+            &r,
+            env(&[("INK_REQUIRE_FAST_PATHS", "1"), ("INK_FAST_PATH_OPT_OUT", "tc_decode_attn")]),
+        )
+        .unwrap();
+        assert_eq!(json["unaccepted"], json!([]));
+        assert_eq!(json["opt_out"], json!(["tc_decode_attn"]));
+        // without the requirement it warns and starts
+        assert!(fast_path_verdict(&r, env(&[])).is_ok());
+        let (_, err) = fast_path_verdict(&r, env(&[("INK_FAST_PATH_OPT_OUT", "nope")])).unwrap_err();
+        assert!(err.contains("unknown fast path"), "{err}");
     }
 
     #[test]
