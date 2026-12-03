@@ -5,7 +5,9 @@
 //! threadgroup to arrive (an atomic counter), reading the other threadgroups' outputs and partial sums from device
 //! memory inside the same dispatch. On the M3 Ultra those reads could see stale values: the controller's output, and
 //! with it every `check` (single-stream decode) logit, changed from run to run and was sometimes non-finite, which
-//! is what made the `INK_KVQ` simulation diagnostic unusable. The norm is now a separate dispatch after a barrier.
+//! is what made the `INK_KVQ` simulation diagnostic unusable. #276 (sprint-bench/fast) fixed it: the values the last
+//! threadgroup reads go through `coherent(device)` pointers. This test, written independently, confirms that fix
+//! through the engine's own encoding (`encode_ctrl_apply`), with a NaN planted in the output before every repeat.
 
 use super::*;
 use crate::metal::{Buf, Enc, Gpu};
