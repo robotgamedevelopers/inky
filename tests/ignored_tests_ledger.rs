@@ -109,6 +109,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/kv8_tc_tests.rs",
+            "kv8_tc_prefill_attention_is_bit_identical_to_the_split_major_grid_and_separate_score_tile",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::kv8_tc_prefill_attention_is_bit_identical_to_the_split_major_grid_and_separate_score_tile",
+        ),
+        (
+            "src/engine/kv8_tc_tests.rs",
             "kv8_tc_prefill_attention_microbench",
             "tests/nightly.sh",
             "engine::kv8_tc_tests::kv8_tc_prefill_attention_microbench",
