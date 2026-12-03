@@ -1,7 +1,8 @@
 // Compare two dumps of the same rows (scripts/refcheck.sh): A is the reference, B the candidate.
 //   refcmp REF_PREFIX A.logits B.logits LABEL [rows.tsv]
 // REF_PREFIX.{tokens,pos,meta} name the rows (written by ref_dump). Per row: KL(A||B) in nats over the full
-// vocabulary, top-1 agreement, A's top-1 margin. Prints one summary line of key=value pairs; rows.tsv gets every row.
+// vocabulary, top-1 agreement, A's top-1 margin, and each side's NLL of the token that actually comes next (on prompt
+// rows that is the real text, so pf_nll_* says which side models the text better). Prints one summary line of key=value pairs; rows.tsv gets every row.
 // The greedy match is the number of leading continuation rows where argmax(B) is A's greedy token, i.e. how many
 // tokens B's own greedy decoding would reproduce before it first departs.
 #include <algorithm>
@@ -33,7 +34,7 @@ static long meta(const std::string & prefix, const std::string & key) {
 struct Row {
     long pos;
     bool decode;
-    double kl, margin_a, dlp;
+    double kl, margin_a, dlp, nll_a, nll_b;
     int top_a, top_b;
     long next;
 };
@@ -89,7 +90,8 @@ int main(int argc, char ** argv) {
         }
         long next = p + 1 < static_cast<long>(toks.size()) ? toks[static_cast<size_t>(p + 1)] : -1;
         double dlp = (b[ta] - lb) - (a[ta] - la);
-        rows.push_back({p, p >= n_prompt, std::max(kl, 0.0), ma - second, dlp, ta, tb, next});
+        double nll_a = next >= 0 ? la - a[next] : NAN, nll_b = next >= 0 ? lb - b[next] : NAN;
+        rows.push_back({p, p >= n_prompt, std::max(kl, 0.0), ma - second, dlp, nll_a, nll_b, ta, tb, next});
     }
     auto summary = [&](bool want_decode, const char * name) {
         std::vector<double> kls;
@@ -102,9 +104,12 @@ int main(int argc, char ** argv) {
             agree += r.top_a == r.top_b;
             if (r.kl > worst) { worst = r.kl; worst_pos = r.pos; }
         }
-        double mean = 0;
+        double mean = 0, na = 0, nb = 0;
         for (double k : kls) mean += k;
         mean = cnt ? mean / static_cast<double>(cnt) : NAN;
+        for (auto & r : rows)
+            if (r.decode == want_decode) { na += r.nll_a; nb += r.nll_b; }
+        if (!want_decode) std::printf(" pf_nll_ref=%.4f pf_nll_cand=%.4f", na / static_cast<double>(cnt), nb / static_cast<double>(cnt));
         std::printf(" %s_rows=%ld %s_kl_mean=%.3g %s_kl_p50=%.3g %s_kl_p99=%.3g %s_kl_p999=%.3g %s_kl_max=%.3g@%ld %s_top1=%ld/%ld",
                     name, cnt, name, mean, name, pct(kls, 0.5), name, pct(kls, 0.99), name, pct(kls, 0.999), name, worst,
                     worst_pos, name, agree, cnt);
@@ -134,10 +139,10 @@ int main(int argc, char ** argv) {
     std::printf("\n");
     if (argc > 5) {
         std::FILE * f = std::fopen(argv[5], "w");
-        std::fprintf(f, "pos\tkind\tkl\ttop_ref\ttop_cand\tref_margin\tdlogp_ref_top\n");
+        std::fprintf(f, "pos\tkind\tkl\ttop_ref\ttop_cand\tref_margin\tdlogp_ref_top\tnext\tnll_ref\tnll_cand\n");
         for (auto & r : rows)
-            std::fprintf(f, "%ld\t%s\t%.6g\t%d\t%d\t%.4f\t%.5f\n", r.pos, r.decode ? "dec" : "pf", r.kl, r.top_a, r.top_b,
-                         r.margin_a, r.dlp);
+            std::fprintf(f, "%ld\t%s\t%.6g\t%d\t%d\t%.4f\t%.5f\t%ld\t%.4f\t%.4f\n", r.pos, r.decode ? "dec" : "pf", r.kl,
+                         r.top_a, r.top_b, r.margin_a, r.dlp, r.next, r.nll_a, r.nll_b);
         std::fclose(f);
     }
     return 0;
