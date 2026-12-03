@@ -9,6 +9,7 @@ use std::os::unix::fs::FileExt;
 use std::rc::Rc;
 
 mod model;
+pub mod fast_paths;
 pub use model::{Layer, LoopW, PreparedModel, QW};
 
 pub const E: usize = 2304;
@@ -3659,11 +3660,8 @@ impl Engine {
 
     /// Whether Metal 4 MPP kernels will be compiled for `(no_mpp_flag, tuning_use_mpp)` under the active env.
     pub fn effective_use_mpp_for_tuning(no_mpp_flag: bool, tuning_use_mpp: bool) -> bool {
-        let disable_mpp = no_mpp_flag
-            || std::env::var("INKY_DISABLE_MPP").is_ok_and(|v| !v.is_empty() && v != "0")
-            || std::env::var_os("INK_NO_TENSOR").is_some()
-            || !tuning_use_mpp;
-        !disable_mpp
+        let env = fast_paths::EnvFlags::from_process();
+        fast_paths::mpp_gate(no_mpp_flag, env.disable_mpp, env.no_tensor, tuning_use_mpp).is_on()
     }
 
     /// Whether Metal 4 MPP kernels will be compiled on this machine for `no_mpp_flag`.
@@ -3677,7 +3675,7 @@ impl Engine {
     /// `model.rs` accumulator-layout fallback (`layout_ok == false` -> `hgemm = false`).
     #[inline]
     pub const fn resolve_effective_hgemm(use_mpp: bool, no_hgemm_env: bool, layout_ok: bool) -> bool {
-        use_mpp && !no_hgemm_env && layout_ok
+        fast_paths::hgemm_gate(use_mpp, no_hgemm_env, layout_ok).is_on()
     }
 
     /// Pure classifier mapping post-init `(use_mpp, hgemm, exact, no_tc_attn)` to [`PrefillArithMode`].
@@ -4813,7 +4811,7 @@ impl Engine {
     /// The server builds a batch from every ready decoding lane. Check the eventual batch size and GPU path
     /// after the prefill arena is allocated and the device's fp16 layout has been probed.
     pub fn check_serve_decode(&self, lanes: usize) -> Result<(), String> {
-        if !self.sep_comb {
+        if !fast_paths::sep_comb_gate(self.sep_comb).is_on() {
             return Err("serve needs separate split attention combines; unset INK_FUSE_COMB".into());
         }
         let limit = self.decode_span_limit();
@@ -5921,7 +5919,7 @@ impl Engine {
         if self.skip.get() & (1 << cls) != 0 {
             return;
         }
-        if batch && std::env::var("INK_OLD_MIXB").is_err() {
+        if batch && fast_paths::batched_mix_gate(std::env::var_os("INK_OLD_MIXB").is_some()).is_on() {
             // independent jobs run concurrently (no barrier between them)
             for j in jobs {
                 let j = MixJob { ntok: t as u32, ..*j };
@@ -6177,7 +6175,7 @@ impl Engine {
     }
 
     fn gemm_h_dec(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize, dec: bool) {
-        if !dec || t > MAX_SPANS || std::env::var_os("INK_OLD_MOE_DEC").is_some() {
+        if !dec || t > MAX_SPANS || !fast_paths::decode_gemm_gate(std::env::var_os("INK_OLD_MOE_DEC").is_some()).is_on() {
             self.gemm_h(e, cls, segs, t);
             return;
         }
@@ -7954,7 +7952,7 @@ impl Engine {
                 }
             }
             // Build grouped shared-KV decode descriptors ONCE for all 40 SWA passes and all 8 full passes.
-            let no_grp = self.no_grp_dec.get();
+            let no_grp = !fast_paths::grouped_decode_attn_gate(self.no_grp_dec.get()).is_on();
             let tables: Vec<std::cell::Ref<'_, crate::blocks::BlockTable>> =
                 spans.iter().map(|sp| sp.lane.block_table.borrow()).collect();
             let swa_groups = build_decode_groups(&swa_ranges, swa_kps, no_grp, |si, blk| {
@@ -8292,7 +8290,7 @@ impl Engine {
         // output projection and FFN only run from row t-8: the conv/residual chain makes rows >= t-2 of the result exact.
         let mut trim = [0usize; N_PHYS];
         // Verify needs every row's logits, so it does not take the last-layer tail trim (single span, t > 16).
-        if verify_k.is_none() && spans.len() == 1 && self.hgemm && self.tail.get() && t > 16 {
+        if verify_k.is_none() && spans.len() == 1 && fast_paths::tail_trim_gate(self.hgemm, self.tail.get()).is_on() && t > 16 {
             trim[N_PHYS - 1] = t - 8;
         }
         // After each layer: every `chunk` layers, commit what is encoded and continue in a new buffer, bound alike.
@@ -8651,7 +8649,14 @@ impl Engine {
         // Default prefill attention runs on the tensor cores across FP16, KV4, and KV8; --exact uses the deterministic path.
         let tc_attn = prefill_tc_attn(hatt, self.exact, std::env::var_os("INK_NO_TC_ATTN").is_some());
         // decode uses the tensor-core kernels only when INK_TC_ATTN_DEC is set (FP16/KV4 only; KV8 decode stays on simdgroup).
-        let tc_dec = tc_attn && !self.kv8 && std::env::var_os("INK_TC_ATTN_DEC").is_some();
+        let tc_dec = fast_paths::tc_decode_attn_gate(
+            hatt,
+            self.exact,
+            std::env::var_os("INK_NO_TC_ATTN").is_some(),
+            self.kv8,
+            std::env::var_os("INK_TC_ATTN_DEC").is_some(),
+        )
+        .is_on();
         let (qgh, rth) = (hatt, hatt);
         // the query side (queries, attention, output projection, FFN) covers rows [ts, t); the key side always all rows
         assert!(ts == 0 || (ctl.is_none() && hatt));
@@ -9607,7 +9612,8 @@ impl Engine {
         }
         let tile = 32usize;
         let old_moe_dec = std::env::var_os("INK_OLD_MOE_DEC").is_some();
-        let grp_moe_dec = Self::want_decode_sized(dec, self.verify_record.get(), n) && self.hgemm && !old_moe_dec;
+        let grp_moe_dec = Self::want_decode_sized(dec, self.verify_record.get(), n)
+            && fast_paths::grouped_moe_decode_gate(self.hgemm, old_moe_dec).is_on();
         let dec_tl_offs = if self.no_grp_moe.get() { [b.tl[0], b.sk] } else { b.tl };
         if grp_moe_dec {
             let no_grp = self.no_grp_moe.get();
@@ -12147,14 +12153,14 @@ pub const TC_ATT_TG_ROWS: usize = 16;
 /// outside `--exact`, unless `INK_NO_TC_ATTN` is set. Covers FP16, KV4, and KV8 alike.
 #[inline]
 pub const fn prefill_tc_attn(hgemm: bool, exact: bool, no_tc_attn: bool) -> bool {
-    hgemm && !exact && !no_tc_attn
+    fast_paths::tc_prefill_attn_gate(hgemm, exact, no_tc_attn).is_on()
 }
 
 /// Prefill attention grid `(tg_rows, nsplit_grid)` for a span ending at `span_end`.
 #[inline]
 pub const fn prefill_attn_grid(tc_attn: bool, swa: bool, span_end: usize, full_budget: u32, nsplit: usize) -> (usize, usize) {
     let tg_rows = if tc_attn {
-        if full_budget == 0 {
+        if fast_paths::tc_attn_row_blocks_gate(full_budget != 0).is_on() {
             TC_ATT_TG_ROWS
         } else {
             1
