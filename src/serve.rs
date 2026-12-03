@@ -1864,7 +1864,7 @@ fn scheduler(
         for input in &mut step_inputs {
             input.pf_end = input.pf_end.min(window_span_end(input.n_past, window_slots));
         }
-        let step_plan = step::plan(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK);
+        let step_plan = step::plan(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK, eng.exact);
         match step_plan {
             Some(crate::scheduler::ServeStepPlan::Prefill(sp_list)) => {
                 health.begin_step(Instant::now());
@@ -8938,10 +8938,10 @@ mod tests {
             ServeLaneInput { runnable: true, n_past: 0, pf_end: 4096, has_pending_decode: false },
         ];
         // A charged prefill leaves the credit negative, so the next contended step decodes.
-        assert!(matches!(step::plan(&mut planner, &inputs, 512, 64), Some(ServeStepPlan::Prefill(_))));
+        assert!(matches!(step::plan(&mut planner, &inputs, 512, 64, false), Some(ServeStepPlan::Prefill(_))));
         step::charge(&mut planner, Duration::from_millis(1), 512);
         planner.complete_step();
-        assert!(matches!(step::plan(&mut planner, &inputs, 512, 64), Some(ServeStepPlan::Decode(_))));
+        assert!(matches!(step::plan(&mut planner, &inputs, 512, 64, false), Some(ServeStepPlan::Decode(_))));
         let credit = planner.credit();
 
         let now = std::cell::Cell::new(Instant::now());

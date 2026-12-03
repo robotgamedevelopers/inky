@@ -2618,6 +2618,17 @@ impl ServeStepPlanner {
         step_token_budget: usize,
         block_align: usize,
     ) -> Option<ServeStepPlan> {
+        self.plan_with_prefill_limit(inputs, step_token_budget, block_align, usize::MAX).0
+    }
+
+    /// Return the selected plan and the budget actually used, for replay of the serving trace.
+    pub(crate) fn plan_with_prefill_limit(
+        &mut self,
+        inputs: &[ServeLaneInput],
+        step_token_budget: usize,
+        block_align: usize,
+        contended_prefill_limit: usize,
+    ) -> (Option<ServeStepPlan>, usize) {
         debug_assert!(self.in_step.is_empty(), "previous step must complete before planning next");
         let need_dec: Vec<usize> = inputs
             .iter()
@@ -2647,7 +2658,7 @@ impl ServeStepPlanner {
             // The share measures time only while both classes wait; each contention starts at 0.
             self.credit = 0;
             if need_dec.is_empty() && need_pf.is_empty() {
-                return None;
+                return (None, step_token_budget);
             }
         }
 
@@ -2672,13 +2683,21 @@ impl ServeStepPlanner {
                 self.pending_forced = if decode { share_owed && dw >= self.max_bypass } else { !share_turn };
                 decode
             }
-            (None, None) => return None,
+            (None, None) => return (None, step_token_budget),
+        };
+
+        // Keep at least one token per runnable lane when the incoming budget permits it:
+        // the bypass-ceiling reservation needs that floor. Only shorten a contended prefill.
+        let budget = if !choose_decode && !need_dec.is_empty() {
+            step_token_budget.min(contended_prefill_limit.max(need_dec.len() + need_pf.len()))
+        } else {
+            step_token_budget
         };
 
         let (plan, chosen): (ServeStepPlan, Vec<usize>) = if choose_decode {
             let mut dec = need_dec.clone();
             dec.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), i));
-            let cap = step_token_budget.max(1);
+            let cap = budget.max(1);
             dec.truncate(cap);
             (ServeStepPlan::Decode(dec.clone()), dec)
         } else {
@@ -2690,7 +2709,7 @@ impl ServeStepPlanner {
                 _ => self.max_bypass,
             };
             let ceiling_cnt = pf.iter().filter(|&&i| self.wait_ticks[i] >= reserve_at).count();
-            let mut budget = step_token_budget.max(1);
+            let mut budget = budget.max(1);
             let mut spans = Vec::new();
             let mut chosen = Vec::new();
             for (idx, &i) in pf.iter().enumerate() {
@@ -2727,7 +2746,7 @@ impl ServeStepPlanner {
             }
         }
         self.in_step = chosen;
-        Some(plan)
+        (Some(plan), budget)
     }
 
     /// Complete the in-flight GPU step: surviving `InStep` lanes return to `Ready`, while

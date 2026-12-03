@@ -212,7 +212,7 @@ fn walk(mut seed: u64) -> Vec<String> {
                 1 => 2 * crate::scheduler::SHARE_CHARGE_CAP_US,
                 _ => base + per * work as u64 + (next() % 5000) as u64,
             };
-            let elapsed = match plan(&mut planner, &inputs, budget, ALIGN) {
+            let elapsed = match plan(&mut planner, &inputs, budget, ALIGN, false) {
                 Some(ServeStepPlan::Decode(chosen)) => {
                     for &i in &chosen {
                         inputs[i].n_past += 1;
@@ -270,7 +270,7 @@ fn arrivals() -> Vec<String> {
                     lane.runnable = true;
                 }
             }
-            let (elapsed, work) = match plan(&mut planner, &inputs, 4096, ALIGN) {
+            let (elapsed, work) = match plan(&mut planner, &inputs, 4096, ALIGN, false) {
                 Some(ServeStepPlan::Decode(chosen)) => {
                     for &i in &chosen {
                         inputs[i].n_past += 1;
