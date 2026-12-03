@@ -591,6 +591,20 @@ pub struct LaneBlockState {
     pub(crate) reply_saved_id: Option<SealedId>,
     pub(crate) tail_toks: Vec<u32>,
     pub(crate) observed_prior: ObservedPrior,
+    /// True when this admission is an internal continuation after KV pool preemption (`Resumed::preemptions > 0`),
+    /// so binding its own saved start does not inflate external turn-level `start_matches` / `cached_tokens_total`
+    /// or `approx_start_matches` / `approx_cached_tokens_total`.
+    pub internal_resume: bool,
+    /// Reply tokens carried in `toks` past the request's own prompt on a preempted continuation (`Resumed::sent`),
+    /// so `prompt_len` stays the request's own prompt length (`toks.len() - resume_reply_tokens`).
+    pub resume_reply_tokens: usize,
+}
+
+impl LaneBlockState {
+    #[inline]
+    fn effective_prompt_len(&self, toks_len: usize) -> usize {
+        toks_len.saturating_sub(self.resume_reply_tokens)
+    }
 }
 
 /// A lane's pending turn-end start: a decode block boundary, the lane's `cs` there, and the Window blocks a
@@ -2211,6 +2225,37 @@ impl ServeBlockCache {
             .collect()
     }
 
+    fn note_bound_chain_owner(
+        &mut self,
+        ids: &[SealedId],
+        sid: SealedId,
+        state: &mut LaneBlockState,
+        prompt_len: usize,
+        matched_at: usize,
+    ) {
+        self.note_bound_start_owner(sid, state, prompt_len, matched_at);
+        if matched_at > prompt_len {
+            if state.prompt_saved_pos == 0 {
+                let prompt_ckpt = ((prompt_len.saturating_sub(1)) / BLOCK) * BLOCK;
+                for cand_pos in [prompt_len, prompt_ckpt] {
+                    if cand_pos > 0 && cand_pos.is_multiple_of(BLOCK) {
+                        if let Some(&anc_id) = ids.get(cand_pos / BLOCK - 1) {
+                            if self.starts.contains_key(&anc_id) {
+                                state.prompt_saved_pos = cand_pos;
+                                state.prompt_saved_id = Some(anc_id);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if matched_at.is_multiple_of(BLOCK) && matched_at > state.reply_saved_pos && self.starts.contains_key(&sid) {
+                state.reply_saved_pos = matched_at;
+                state.reply_saved_id = Some(sid);
+            }
+        }
+    }
+
     fn note_bound_start_owner(&mut self, sid: SealedId, state: &mut LaneBlockState, prompt_len: usize, matched_at: usize) {
         let prompt_ckpt = ((prompt_len.saturating_sub(1)) / BLOCK) * BLOCK;
         if matched_at > 0
@@ -2463,7 +2508,8 @@ impl ServeBlockCache {
                     st.last_used_tick = now;
                 }
             }
-            self.note_bound_start_owner(sid, state, toks.len(), matched.at);
+            let prompt_len = state.effective_prompt_len(toks.len());
+            self.note_bound_chain_owner(&matched.ids, sid, state, prompt_len, matched.at);
             let (cs, entries) = {
                 let st = self.starts.get(&sid).expect("checked approximate start exists");
                 (st.cs.clone(), st.entries.clone())
@@ -2474,13 +2520,15 @@ impl ServeBlockCache {
             for &id in &matched.ids {
                 self.tree.pin(id).expect("pin matched approximate prefix block");
             }
-            state.prompt_len = toks.len();
+            state.prompt_len = prompt_len;
             state.sealed = matched.ids;
             state.written = matched.at;
             state.stitched_approx = true;
             state.approx_path = true;
-            self.stats.approx_start_matches += 1;
-            self.stats.approx_cached_tokens_total += matched.at as u64;
+            if !state.internal_resume {
+                self.stats.approx_start_matches += 1;
+                self.stats.approx_cached_tokens_total += matched.at as u64;
+            }
             return Some((matched.at, cs));
         }
     }
@@ -3577,19 +3625,22 @@ impl ServeBlockCache {
                 st.last_used_tick = now;
             }
         }
-        self.note_bound_start_owner(sid, state, toks.len(), matched.at);
+        let prompt_len = state.effective_prompt_len(toks.len());
+        self.note_bound_chain_owner(&pinned_ids, sid, state, prompt_len, matched.at);
         Self::drop_turn_checkpoint(pools, state);
         state.turn_ckpt_miss = None;
         *tbl = staged;
-        state.prompt_len = toks.len();
+        state.prompt_len = prompt_len;
         state.sealed = pinned_ids;
         state.written = matched.at;
         state.stitched_approx = false;
         state.approx_path = false;
-        self.stats.start_matches += 1;
-        self.stats.cached_tokens_total += matched.at as u64;
-        self.stats.singleflight_rebinds += 1;
-        self.stats.singleflight_saved_tokens += (matched.at - n_past) as u64;
+        if !state.internal_resume {
+            self.stats.start_matches += 1;
+            self.stats.cached_tokens_total += matched.at as u64;
+            self.stats.singleflight_rebinds += 1;
+            self.stats.singleflight_saved_tokens += (matched.at - n_past) as u64;
+        }
         Some((matched.at, cs))
     }
 
@@ -3621,7 +3672,7 @@ impl ServeBlockCache {
     ) -> Option<(usize, Vec<u8>)> {
         debug_assert!(state.sealed.is_empty(), "lane must be released before match_and_bind");
         let namespace = state.namespace;
-        state.prompt_len = toks.len();
+        state.prompt_len = state.effective_prompt_len(toks.len());
         state.written = 0;
         state.stitched_approx = false;
         state.approx_path = false;
@@ -3688,7 +3739,8 @@ impl ServeBlockCache {
             return None;
         }
         let matched = self.tree.deepest_start_in_namespace(state.namespace, &toks[..toks.len() - 1]);
-        self.bind_matched_resident_start(pools, tbl, state, toks.len(), matched)
+        let prompt_len = state.effective_prompt_len(toks.len());
+        self.bind_matched_resident_start(pools, tbl, state, prompt_len, matched)
     }
 
     fn bind_matched_resident_start(
@@ -3721,7 +3773,7 @@ impl ServeBlockCache {
                 st.last_used_tick = now;
             }
         }
-        self.note_bound_start_owner(sid, state, prompt_len, matched.at);
+        self.note_bound_chain_owner(&matched.ids, sid, state, prompt_len, matched.at);
         let (cs, entries) = {
             let st = self.starts.get(&sid).expect("checked start exists");
             (st.cs.clone(), st.entries.clone())
@@ -3736,8 +3788,10 @@ impl ServeBlockCache {
         state.written = matched.at;
         state.stitched_approx = false;
         state.approx_path = false;
-        self.stats.start_matches += 1;
-        self.stats.cached_tokens_total += matched.at as u64;
+        if !state.internal_resume {
+            self.stats.start_matches += 1;
+            self.stats.cached_tokens_total += matched.at as u64;
+        }
         Some((matched.at, cs))
     }
 
@@ -4609,7 +4663,7 @@ impl ServeBlockCache {
         debug_assert!(!self.pending_restores.contains_key(&lane), "lane already restoring");
         debug_assert!(!self.pending_ikv_stages.contains_key(&lane), "lane already staging ikv");
         let namespace = state.namespace;
-        state.prompt_len = toks.len();
+        state.prompt_len = state.effective_prompt_len(toks.len());
         state.written = 0;
         state.stitched_approx = false;
         state.approx_path = false;
@@ -5179,33 +5233,55 @@ impl ServeBlockCache {
     /// Non-mutating check: returns `true` iff `ensure_span_blocks(pools, tbl, p0, t)` can
     /// currently be satisfied from free + evictable unpinned slots.
     pub fn can_satisfy_span(&self, pools: &BlockPools, tbl: &BlockTable, p0: usize, t: usize) -> bool {
+        self.span_shortfall(pools, tbl, p0, t) == Some([0, 0])
+    }
+
+    /// How many slots `ensure_span_blocks(pools, tbl, p0, t)` lacks, `[Window, Full]`, after every free and
+    /// evictable slot: `Some([0, 0])` exactly when the span can be satisfied now, `None` when the span lies
+    /// outside the lane's table. Non-mutating.
+    pub fn span_shortfall(&self, pools: &BlockPools, tbl: &BlockTable, p0: usize, t: usize) -> Option<[usize; 2]> {
         if t == 0 {
-            return true;
+            return Some([0, 0]);
         }
         let lo_blk = p0 / BLOCK;
         let hi_blk = (p0 + t - 1) / BLOCK;
-        let mut need_win = 0usize;
-        let mut need_full = 0usize;
+        let mut need = [0usize; 2];
         for b in lo_blk..=hi_blk {
             let bi = BlockIndex::new(b as u32);
-            let Ok(w) = tbl.get(BlockKind::Window, bi) else {
-                return false;
-            };
-            if w.is_none() {
-                need_win += 1;
-            }
-            let Ok(f) = tbl.get(BlockKind::Full, bi) else {
-                return false;
-            };
-            if f.is_none() {
-                need_full += 1;
+            for kind in KINDS {
+                if tbl.get(kind, bi).ok()?.is_none() {
+                    need[kind_idx(kind)] += 1;
+                }
             }
         }
-        if need_win == 0 && need_full == 0 {
-            return true;
+        for kind in KINDS {
+            let n = &mut need[kind_idx(kind)];
+            if *n > 0 {
+                *n = n.saturating_sub(self.reclaimable_slots(pools, kind, None));
+            }
         }
-        need_win <= self.reclaimable_slots(pools, BlockKind::Window, None)
-            && need_full <= self.reclaimable_slots(pools, BlockKind::Full, None)
+        Some(need)
+    }
+
+    /// Slots only this lane keeps from other lanes, `[Window, Full]`: its table entries that no other lane and
+    /// no restore references (retained start points may: they stay evictable). Releasing the lane makes exactly
+    /// these free or evictable, and their rows are the work a later resume has to compute again.
+    pub fn lane_exclusive_slots(&self, pools: &BlockPools, tbl: &BlockTable) -> [usize; 2] {
+        let mut exclusive = [0usize; 2];
+        for (_, e) in tbl.entries() {
+            let ki = kind_idx(e.kind());
+            let Ok(rec) = pools.of(e.kind()).record(e.slot()) else { continue };
+            let held_by_starts = self.start_slot_refs[ki].get(e.slot().pool_index().get() as usize).copied().unwrap_or(0);
+            if rec.generation() == e.generation() && rec.refs() == held_by_starts + 1 {
+                exclusive[ki] += 1;
+            }
+        }
+        exclusive
+    }
+
+    /// Index of `kind` in the `[Window, Full]` pairs [`Self::span_shortfall`] and [`Self::lane_exclusive_slots`] return.
+    pub fn kind_slot(kind: BlockKind) -> usize {
+        kind_idx(kind)
     }
 
     #[allow(dead_code)]
@@ -7080,6 +7156,17 @@ impl ServeBlockCache {
         self.release_lane_with_toks(pools, tbl, state, None, false);
     }
 
+    /// Release a lane taken off the GPU by KV pool preemption: retain any completed decode checkpoint and refresh
+    /// its soft lease, without evicting earlier starts as superseded or recording an intermediate `OwnerPriorTurn`.
+    pub fn release_lane_preempted(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &mut BlockTable,
+        state: &mut LaneBlockState,
+    ) -> TurnEndStart {
+        self.release_lane_inner(pools, tbl, state, None, false, true)
+    }
+
     /// [`Self::release_lane`] with the lane's committed tokens, saving its turn-end start first. Returns what
     /// came of that start.
     pub fn release_lane_with_toks(
@@ -7090,11 +7177,23 @@ impl ServeBlockCache {
         committed_toks: Option<&[u32]>,
         cancelled: bool,
     ) -> TurnEndStart {
+        self.release_lane_inner(pools, tbl, state, committed_toks, cancelled, false)
+    }
+
+    fn release_lane_inner(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &mut BlockTable,
+        state: &mut LaneBlockState,
+        committed_toks: Option<&[u32]>,
+        cancelled: bool,
+        preempted: bool,
+    ) -> TurnEndStart {
         if let Some(lane_idx) = state.bound_lane.take() {
             self.cancel_ikv_stage(pools, lane_idx);
         }
         let turn_end = self.retain_turn_end_start(pools, tbl, state);
-        self.release_superseded_turn_starts(pools, state, cancelled);
+        self.release_superseded_turn_starts(pools, state, cancelled || preempted);
         self.settle_lease_at_release(state, cancelled);
         tbl.clear_entries(pools).expect("clear lane block table");
         let sealed_snapshot = std::mem::take(&mut state.sealed);
@@ -7105,7 +7204,8 @@ impl ServeBlockCache {
         if let Some(tip) = tip {
             self.tree.prune_unreferenced(tip);
         }
-        if state.owner != 0
+        if !preempted
+            && state.owner != 0
             && state.written > 0
             && (state.written >= state.prompt_len || !self.owner_prior.contains_key(&state.owner))
         {
@@ -7189,6 +7289,8 @@ impl ServeBlockCache {
         state.reply_saved_id = None;
         state.tail_toks.clear();
         state.observed_prior = ObservedPrior::default();
+        state.internal_resume = false;
+        state.resume_reply_tokens = 0;
         self.stats.lanes_released += 1;
         turn_end
     }

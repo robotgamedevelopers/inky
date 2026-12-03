@@ -138,8 +138,14 @@ impl RequestSched {
     }
 
     /// Admission. Closes queue time. Does not start the runnable wait (lane prep is still ahead).
+    /// A request serve preempted under pool pressure is admitted again later, perhaps on another lane: only
+    /// the lane changes then, and `queue_ms` stays the wait before its first admission.
     pub(crate) fn admit(&mut self, lane: usize, now: u64) {
-        if self.terminal.is_some() || self.admitted {
+        if self.terminal.is_some() {
+            return;
+        }
+        if self.admitted {
+            self.lane = Some(lane);
             return;
         }
         self.admitted = true;
@@ -757,5 +763,32 @@ mod tests {
             Some(0),
             "a decode dispatch leaves commit_prefill with nothing in flight"
         );
+    }
+
+    /// A request serve preempts under pool pressure stops being runnable (`block`), waits in the queue, and is
+    /// admitted again on another lane: the queued stretch is not runnable-unscheduled time, nothing is censored,
+    /// `queue_ms` stays the wait before the first admission, and later lines carry the new lane.
+    #[test]
+    fn fairness_preempted_request_is_admitted_again_on_another_lane() {
+        let mut r = RequestSched::unbound();
+        r.arrive(7, 1_000);
+        r.admit(1, 1_040);
+        r.mark_runnable(Phase::Decode, 200, 200, 1_050);
+        r.dispatch(Phase::Decode, 1, false, 1_060);
+        r.commit_decode(201, 1_070);
+        // Preempted 30 ms into its next decode wait; 500 ms in the queue; admitted on lane 0.
+        r.block(1_100);
+        r.admit(0, 1_600);
+        assert_eq!(r.trace_key(), (7, Some(0), None));
+        r.mark_runnable(Phase::Prefill, 128, 202, 1_610);
+        r.dispatch(Phase::Prefill, 74, true, 1_620);
+        r.commit_prefill(74, 202, 1_640);
+        r.finish(1_650);
+        let snap = r.snapshot();
+        assert_eq!(snap.lane, Some(0));
+        assert_eq!(snap.queue_ms, 40, "the wait before the first admission");
+        assert_eq!(snap.decode_unscheduled_ms, 10 + 30 + 10, "the 500 ms in the queue are not booked");
+        assert_eq!(snap.runnable_unscheduled_ms, 10, "the one prefill wait on the new lane");
+        assert_eq!(snap.censored, 0);
     }
 }
