@@ -1637,7 +1637,12 @@
      ("sbi-loops-4" "Loop count 4 against the trained 3 on pro cards (expected worse; a cheap check)")
      ("sbi-harness-prefix" "Share the identical harness prefix (system prompt plus tool definitions, about 10K tokens) across cards, within the reuse isolation rules")
      ("sbi-threshold-compaction" "Rare threshold compaction (for example, once at 64K context), keeping append-only reuse")
-     ("sbi-lora-solved" "Fine-tune (LoRA) Inkling on solved sprint-bench cards")
+     ("sbi-lora-runtime" "Runtime LoRA in inky: the adapter applied beside each attention projection at full precision, switchable, never merged into the 8-bit weights")
+     ("sbi-lora-pi-adapter" "Score harness-hub's RL-trained Inkling-2-Mini-pi-adapted LoRA on/off on sprint-bench, judged on correct cards/h")
+     ("sbi-lora-merge-loss" "Measure how much of a LoRA update survives a merge and requantise to Q8_0, against runtime application")
+     ("sbi-lora-solved" "Rejection-sampling fine-tuning (RFT): a QLoRA trained on our exact quantised weights from passed, efficient sprint-bench trajectories, on the studio")
+     ("sbi-lora-iterate" "Expert iteration: repeat RFT rounds (serve the adapter, keep its new winners, retrain), stepping toward RL")
+     ("sbi-lora-grpo" "Real RL (GRPO, verifiable rewards) on short verifiable tasks locally, or on rented GPUs only if Glenn asks")
      ("sbi-b1-drafter" "B=1 decode fast path, and a batched neural drafter (DSpark as tested lost: 2.9% acceptance)")
      )
    :columns (("done" "done"))
@@ -1654,7 +1659,12 @@
      ("sbi-loops-4" "done" "t-sbi-loops-4")
      ("sbi-harness-prefix" "done" "t-sbi-harness-prefix")
      ("sbi-threshold-compaction" "done" "t-sbi-threshold-compaction")
+     ("sbi-lora-runtime" "done" "t-sbi-lora-runtime")
+     ("sbi-lora-pi-adapter" "done" "t-sbi-lora-pi-adapter")
+     ("sbi-lora-merge-loss" "done" "t-sbi-lora-merge-loss")
      ("sbi-lora-solved" "done" "t-sbi-lora-solved")
+     ("sbi-lora-iterate" "done" "t-sbi-lora-iterate")
+     ("sbi-lora-grpo" "done" "t-sbi-lora-grpo")
      ("sbi-b1-drafter" "done" "t-sbi-b1-drafter")
      ))
   (:id "t-width-done" :type :task :title "Definition of done: the best local model on the MacBook Pro for nova-sprint" :state :todo
@@ -1687,5 +1697,16 @@
   (:id "t-sbi-loops-4" :type :task :title "Loop count 4 against the trained 3 on pro cards (expected worse; a cheap check)" :state :todo)
   (:id "t-sbi-harness-prefix" :type :task :title "Share the identical harness prefix (system prompt plus tool definitions, about 10K tokens) across cards, within the reuse isolation rules" :state :todo)
   (:id "t-sbi-threshold-compaction" :type :task :title "Rare threshold compaction (for example, once at 64K context), keeping append-only reuse" :state :todo)
-  (:id "t-sbi-lora-solved" :type :task :title "Fine-tune (LoRA) Inkling on solved sprint-bench cards" :state :todo)
+  (:id "t-sbi-lora-runtime" :type :task :title "Runtime LoRA in inky" :state :todo
+   :note "Added 2026-12-03 (Glenn: add to roadmap). Why: a LoRA is a small low-rank correction y += (alpha/r) B(A x) beside a frozen layer; merged into 8-bit attention weights, rounding discards much of it, so apply it at run time where it stays exact and can be switched on and off on one build. Branch rowan/fast-lora-adapter. Done: off is bit-identical, on matches an fp32 reference, and the fast-path report names it.")
+  (:id "t-sbi-lora-pi-adapter" :type :task :title "Score the harness-hub Pi-adapted LoRA on sprint-bench" :state :todo
+   :note "Added 2026-12-03. Why: harness-hub (Hugging Face) trained a rank-32 attention LoRA for Inkling 2 Mini with GRPO inside the Pi agent, rewarding passes plus fewer tool calls and tokens; one write-up measured about 40% less reasoning and better tool-call formatting on an M5. Our main loss is cards hitting their 2-hour deadline, which is what it targets. Caveats: small samples, trained on BF16 weights against our quantised ones, and less work may mean less checking (it missed a hidden check every fix run). Measure: one on/off pair on the same build; the verdict is correct cards/h.")
+  (:id "t-sbi-lora-merge-loss" :type :task :title "Merge loss of a LoRA into quantised weights" :state :todo
+   :note "Added 2026-12-03. Why: decides whether a merged GGUF is ever acceptable. Measure: the fraction of weights changed and the logit KL after merge-in-fp32-then-Q8_0, against runtime application.")
+  (:id "t-sbi-lora-solved" :type :task :title "Rejection-sampling fine-tuning (RFT) on our own trajectories" :state :todo
+   :note "Added 2026-12-01, sharpened 2026-12-03. Why: online RL needs thousands of fresh rollouts, and ours take up to 2 hours, so it is out of reach locally; RFT keeps the passed, efficient trajectories we already record and trains on them once (supervised, assistant tokens only). Trained as a QLoRA against our exact quantised weights, so it corrects the model we actually serve. Feasibility (stack support for the MoE layers, memory, tokens/s at 4K-64K on the studio) is being measured first. Measure: an on/off pair; correct cards/h.")
+  (:id "t-sbi-lora-iterate" :type :task :title "Expert iteration" :state :todo
+   :note "Added 2026-12-03. Why: each round serves the adapter, keeps its new winners and retrains; repeated, RFT approaches RL. Only after a first RFT round moves correct cards/h.")
+  (:id "t-sbi-lora-grpo" :type :task :title "GRPO with verifiable rewards" :state :todo
+   :note "Added 2026-12-03. Why: the real thing harness-hub did. Locally only on short verifiable tasks (minutes, not hours), with both M5s rolling out and the studio training; at scale only on rented GPUs, and only when Glenn asks for them.")
   (:id "t-sbi-b1-drafter" :type :task :title "B=1 decode fast path, and a batched neural drafter (DSpark as tested lost: 2.9% acceptance)" :state :todo)))
