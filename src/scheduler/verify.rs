@@ -37,7 +37,9 @@ pub struct VerifyLaneEligibility {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecodeStepDispatch {
     /// Execute a GPU speculative verify step with shared draft length `k` (`1..=MAX_DRAFT_K`).
-    Verify { lanes: Vec<usize>, k: usize },
+    /// `decode_lanes` stay on the 1-token decode path in the same step. One ineligible lane
+    /// does not drop the rest of the batch.
+    Verify { lanes: Vec<usize>, k: usize, decode_lanes: Vec<usize> },
     /// Fall back cleanly to standard 1-token `encode_decode` for every lane in the batch without failing lanes.
     FallbackDecode { lanes: Vec<usize>, reason: VerifyFallbackReason },
 }
@@ -54,11 +56,13 @@ pub fn check_verify_rows_fit(spans: usize, k: usize, lg_rows: usize) -> Result<u
 
 /// Decide whether a planned `ServeStepPlan::Decode` batch runs as a speculative verify step or
 /// falls back cleanly to standard 1-token decode:
-/// - Every lane in `dec_lanes` must be eligible (`eligible == true`, `clamp_k >= 1`).
-/// - Shared `k` is the minimum clamped `k` across the batch (`1..=requested_k`).
-/// - Enforces `dec_lanes.len() * (1 + k) <= lg_rows` (128): if exceeded, falls back to standard
+/// - Ineligible lanes (tool grammar, LoopCD, no draft budget) are listed in `decode_lanes` and
+///   do not disqualify eligible lanes.
+/// - Shared `k` is the minimum clamped `k` across the lanes that verify (`1..=requested_k`).
+/// - Enforces `verify_lanes * (1 + k) <= lg_rows` (128): if exceeded, falls back to standard
 ///   1-token decode for that step without failing or dropping any lane.
-/// - Requires `hgemm` whenever `dec_lanes.len() > 1`.
+/// - Requires `hgemm` whenever more than one lane verifies.
+/// - A step where every lane is ineligible or has no draft still falls back as one batch.
 pub fn select_verify_or_decode_fallback(
     dec_lanes: &[usize],
     elig: &[VerifyLaneEligibility],
@@ -70,29 +74,48 @@ pub fn select_verify_or_decode_fallback(
     if lanes.is_empty() || requested_k == 0 {
         return DecodeStepDispatch::FallbackDecode { lanes, reason: VerifyFallbackReason::ZeroDraftBudget };
     }
-    if lanes.len() > 1 && !hgemm {
-        return DecodeStepDispatch::FallbackDecode { lanes, reason: VerifyFallbackReason::MultiSpanRequiresHgemm };
-    }
     if elig.len() != lanes.len() {
         return DecodeStepDispatch::FallbackDecode { lanes, reason: VerifyFallbackReason::IneligibleLane };
     }
+    let mut verify_lanes = Vec::new();
+    let mut decode_lanes = Vec::new();
     let mut shared_k = requested_k;
+    let mut saw_ineligible = false;
     for (idx, c) in elig.iter().enumerate() {
-        if c.lane != lanes[idx] || !c.eligible {
+        if c.lane != lanes[idx] {
             return DecodeStepDispatch::FallbackDecode { lanes, reason: VerifyFallbackReason::IneligibleLane };
         }
+        if !c.eligible {
+            saw_ineligible = true;
+            decode_lanes.push(c.lane);
+            continue;
+        }
         let Some(clamped) = clamp_k(c.p0, c.max_k.min(requested_k), c.kv_cap) else {
-            return DecodeStepDispatch::FallbackDecode { lanes, reason: VerifyFallbackReason::ZeroDraftBudget };
+            decode_lanes.push(c.lane);
+            continue;
         };
         if clamped == 0 {
-            return DecodeStepDispatch::FallbackDecode { lanes, reason: VerifyFallbackReason::ZeroDraftBudget };
+            decode_lanes.push(c.lane);
+            continue;
         }
         shared_k = shared_k.min(clamped);
+        verify_lanes.push(c.lane);
     }
-    if let Err(reason) = check_verify_rows_fit(lanes.len(), shared_k, lg_rows) {
+    if verify_lanes.is_empty() {
+        let reason = if saw_ineligible {
+            VerifyFallbackReason::IneligibleLane
+        } else {
+            VerifyFallbackReason::ZeroDraftBudget
+        };
         return DecodeStepDispatch::FallbackDecode { lanes, reason };
     }
-    DecodeStepDispatch::Verify { lanes, k: shared_k }
+    if verify_lanes.len() > 1 && !hgemm {
+        return DecodeStepDispatch::FallbackDecode { lanes, reason: VerifyFallbackReason::MultiSpanRequiresHgemm };
+    }
+    if let Err(reason) = check_verify_rows_fit(verify_lanes.len(), shared_k, lg_rows) {
+        return DecodeStepDispatch::FallbackDecode { lanes, reason };
+    }
+    DecodeStepDispatch::Verify { lanes: verify_lanes, k: shared_k, decode_lanes }
 }
 
 /// FNV-1a over the raw IEEE-754 bits of one vocabulary row.
@@ -426,7 +449,7 @@ mod verify_planner_tests {
         let (l32, e32) = make_elig(32, 64, 3, 4096);
         assert_eq!(
             select_verify_or_decode_fallback(&l32, &e32, 3, 128, true),
-            DecodeStepDispatch::Verify { lanes: l32, k: 3 }
+            DecodeStepDispatch::Verify { lanes: l32, k: 3, decode_lanes: vec![] }
         );
 
         // 33 lanes * (1 + 3) = 132 > lg_rows(128): cleanly falls back to 1-token decode without failing lanes.
@@ -443,7 +466,7 @@ mod verify_planner_tests {
         let (l25, e25) = make_elig(25, 64, 4, 4096);
         assert_eq!(
             select_verify_or_decode_fallback(&l25, &e25, 4, 128, true),
-            DecodeStepDispatch::Verify { lanes: l25, k: 4 }
+            DecodeStepDispatch::Verify { lanes: l25, k: 4, decode_lanes: vec![] }
         );
         let (l26, e26) = make_elig(26, 64, 4, 4096);
         assert_eq!(
@@ -459,15 +482,23 @@ mod verify_planner_tests {
         e2[1].p0 = 61;
         assert_eq!(
             select_verify_or_decode_fallback(&l2, &e2, 4, 128, true),
-            DecodeStepDispatch::Verify { lanes: l2.clone(), k: 2 }
+            DecodeStepDispatch::Verify { lanes: l2.clone(), k: 2, decode_lanes: vec![] }
         );
 
-        // Ineligible lane (e.g., active LoopCD or JSON grammar) falls back cleanly.
+        // One ineligible lane (active LoopCD or JSON grammar) is decoded on its own.
+        // It does not drop the eligible lane out of verify.
         e2[1].eligible = false;
+        assert_eq!(
+            select_verify_or_decode_fallback(&l2, &e2, 3, 128, true),
+            DecodeStepDispatch::Verify { lanes: vec![l2[0]], k: 3, decode_lanes: vec![l2[1]] }
+        );
+        // Every lane ineligible is still one whole-step fallback.
+        e2[0].eligible = false;
         assert_eq!(
             select_verify_or_decode_fallback(&l2, &e2, 3, 128, true),
             DecodeStepDispatch::FallbackDecode { lanes: l2.clone(), reason: VerifyFallbackReason::IneligibleLane }
         );
+        e2[0].eligible = true;
 
         // Multi-span without hgemm falls back cleanly; single-span without hgemm verifies.
         e2[1].eligible = true;
@@ -478,7 +509,7 @@ mod verify_planner_tests {
         let (l1, e1) = make_elig(1, 10, 3, 64);
         assert_eq!(
             select_verify_or_decode_fallback(&l1, &e1, 3, 128, false),
-            DecodeStepDispatch::Verify { lanes: l1, k: 3 }
+            DecodeStepDispatch::Verify { lanes: l1, k: 3, decode_lanes: vec![] }
         );
     }
 }

@@ -6165,6 +6165,13 @@ impl Engine {
             self.go(e, cls, "k_gemm_sg4", &a, (1, tiles as usize, 1), 128);
         }
     }
+    /// True when `rows` should take the decode-sized GEMM and grouped MoE kernels.
+    /// A DSpark verify step has `dec == false` and `t = 1 + k` rows (often 4..=32). Keying
+    /// those kernels on `dec` alone sends that step through the 32-row padded prefill MoE path.
+    fn want_decode_sized(dec: bool, verify: bool, rows: usize) -> bool {
+        (dec || verify) && rows <= MAX_SPANS
+    }
+
     fn gemm_h_dec(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize, dec: bool) {
         if !dec || t > MAX_SPANS || std::env::var_os("INK_OLD_MOE_DEC").is_some() {
             self.gemm_h(e, cls, segs, t);
@@ -8732,15 +8739,15 @@ impl Engine {
             }
             if ts == 0 {
                 hq.extend_from_slice(&hs);
-                self.gemm_h_dec(e, C_QKV, &hq, t, dec);
+                self.gemm_h_dec(e, C_QKV, &hq, t, Self::want_decode_sized(dec, self.verify_record.get(), t));
             } else {
                 // query-side projections for the tail rows only (the two GEMMs are independent)
                 for sg in hq.iter_mut() {
                     sg.xh_off = sh(sg.xh_off, E / 2);
                     sg.out_off = sh(sg.out_off, sg.nrows as usize / (1 + sg.hout as usize));
                 }
-                self.gemm_h_dec(e, C_QKV, &hs, t, dec);
-                self.gemm_h_dec(e, C_QKV, &hq, n, dec);
+                self.gemm_h_dec(e, C_QKV, &hs, t, Self::want_decode_sized(dec, self.verify_record.get(), t));
+                self.gemm_h_dec(e, C_QKV, &hq, n, Self::want_decode_sized(dec, self.verify_record.get(), n));
             }
         } else {
             self.gemm(e, C_QKV, &segs, t);
@@ -9487,7 +9494,7 @@ impl Engine {
                 self.tohalf(e, C_WO, b.attn_g, NH * HD, b.agh, NH * HD, NH * HD, t, None);
                 e.barrier();
             }
-            self.gemm_h_dec(e, C_WO, &[Engine::hseg(&l.wo, sh(b.agh, NH * HD / 2), sh(b.wo_y, E))], n, dec);
+            self.gemm_h_dec(e, C_WO, &[Engine::hseg(&l.wo, sh(b.agh, NH * HD / 2), sh(b.wo_y, E))], n, Self::want_decode_sized(dec, self.verify_record.get(), n));
         } else {
             self.gemm(e, C_WO, &[Engine::gseg(&l.wo, b.attn_g, b.wo_y)], t);
         }
@@ -9586,13 +9593,13 @@ impl Engine {
             ..Default::default()
         };
         if rth {
-            self.gemm_h_dec(e, C_ROUTER, &[Engine::hseg_pb(l.router, NEXP as u32, es, sh(b.fh, E / 2), b.rlog)], n, dec);
+            self.gemm_h_dec(e, C_ROUTER, &[Engine::hseg_pb(l.router, NEXP as u32, es, sh(b.fh, E / 2), b.rlog)], n, Self::want_decode_sized(dec, self.verify_record.get(), n));
         } else {
             self.gemm(e, C_ROUTER, &[rs], n);
         }
         let tile = 32usize;
         let old_moe_dec = std::env::var_os("INK_OLD_MOE_DEC").is_some();
-        let grp_moe_dec = dec && self.hgemm && n <= MAX_SPANS && !old_moe_dec;
+        let grp_moe_dec = Self::want_decode_sized(dec, self.verify_record.get(), n) && self.hgemm && !old_moe_dec;
         let dec_tl_offs = if self.no_grp_moe.get() { [b.tl[0], b.sk] } else { b.tl };
         if grp_moe_dec {
             let no_grp = self.no_grp_moe.get();
@@ -12851,3 +12858,19 @@ mod kv8_tc_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod decode_sized_moe {
+    use super::Engine;
+
+    #[test]
+    fn verify_rows_use_decode_sized_moe_and_long_prefill_does_not() {
+        for n in [4usize, 8, 16, 32, 128] {
+            assert!(Engine::want_decode_sized(false, true, n), "verify rows {n}");
+        }
+        assert!(!Engine::want_decode_sized(false, true, 129));
+        assert!(!Engine::want_decode_sized(false, false, 32));
+        assert!(Engine::want_decode_sized(true, false, 1));
+        assert!(!Engine::want_decode_sized(true, false, super::MAX_SPANS + 1));
+    }
+}

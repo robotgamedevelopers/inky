@@ -3789,10 +3789,12 @@ fn scheduler(
             Some(crate::scheduler::ServeStepPlan::Decode(need_dec)) => {
                 health.begin_step(Instant::now());
                 // Opt-in DSpark speculative verification (`--dspark`):
-                // Enforces `check_verify_capacity` (`spans * (1 + k) <= lg_rows = 128`); any capacity
-                // overflow, ineligible lane, or block-pool pressure falls back cleanly to standard
-                // 1-token `encode_decode` for that step without failing or dropping any lane.
+                // Eligible lanes verify together (`verify_lanes * (1 + k) <= lg_rows`).
+                // An ineligible lane (tool grammar, LoopCD, no draft) 1-token decodes in the same step.
+                // Capacity overflow, a step where every lane is ineligible, or block-pool pressure
+                // falls back to 1-token decode for the whole step without failing or dropping a lane.
                 let mut ran_verify = false;
+                let mut peeled_dec: Vec<usize> = Vec::new();
                 if let Some(ds_rt) = dspark_rt {
                     use crate::scheduler::{
                         select_verify_or_decode_fallback, DecodeStepDispatch, VerifyFallbackReason,
@@ -3840,7 +3842,8 @@ fn scheduler(
                                 ds_rt.telemetry.ineligible_fallbacks.fetch_add(1, Ordering::Relaxed);
                             }
                         },
-                        DecodeStepDispatch::Verify { lanes: v_lanes, k: max_shared_k } => {
+                        DecodeStepDispatch::Verify { lanes: v_lanes, k: max_shared_k, decode_lanes } => {
+                            peeled_dec = decode_lanes;
                             let mut proposals = Vec::with_capacity(v_lanes.len());
                             for &i in &v_lanes {
                                 let a = lanes[i].job.as_mut().unwrap();
@@ -4285,11 +4288,13 @@ fn scheduler(
                                                 }
                                             }
                                         }
-                                        for cancelled_i in planner.complete_step() {
-                                            if let Some(a) =
-                                                lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq)
-                                            {
-                                                a.log_cancellation(cancelled_i);
+                                        if peeled_dec.is_empty() {
+                                            for cancelled_i in planner.complete_step() {
+                                                if let Some(a) = lanes[cancelled_i].release_job(
+                                                    eng, &mut cache, metrics, &mut tick_seq,
+                                                ) {
+                                                    a.log_cancellation(cancelled_i);
+                                                }
                                             }
                                         }
                                         release_cancelled_waiting(
@@ -4307,15 +4312,16 @@ fn scheduler(
                         }
                     }
                 }
-                if !ran_verify {
+                if !ran_verify || !peeled_dec.is_empty() {
+                    let dec_ids: &[usize] = if ran_verify { &peeled_dec } else { need_dec.as_slice() };
                     let p_pre = prof.now();
-                    let mut live_dec: Vec<usize> = Vec::with_capacity(need_dec.len());
+                    let mut live_dec: Vec<usize> = Vec::with_capacity(dec_ids.len());
                     let mut exhausted: Vec<(usize, String)> = Vec::new();
                     let mut exhausted_spans: Vec<(usize, usize, usize)> = Vec::new();
                     let mut impossible: Vec<(usize, String)> = Vec::new();
                     {
                         let mut pools = eng.block_pool().borrow_mut();
-                        for &i in &need_dec {
+                        for &i in dec_ids {
                             let Some(a) = lanes[i].job.as_ref() else { continue };
                             let pos = a.n_past;
                             // Admission already installed the last prompt token for a first guided draw (`pos < a.pf_end`).
@@ -4352,7 +4358,7 @@ fn scheduler(
                     if !exhausted.is_empty() {
                         let other_progressing_exists = lanes.iter().enumerate().any(|(j, l)| {
                             client_gated(j, l, &planner)
-                                || (!need_dec.contains(&j)
+                                || (!dec_ids.contains(&j)
                                     && (planner.state(j) == crate::scheduler::LaneState::Restoring
                                         || cache.has_pending_ikv_stage(j)
                                         || l.job.as_ref().is_some_and(|a| {
