@@ -135,6 +135,69 @@ pub fn split_pays(verify_lanes: usize, peeled_lanes: usize, accepted: u64, steps
     v * u128::from(accepted) > n * u128::from(steps)
 }
 
+/// How one decode lane takes part in a `INK_PROMPT_LOOKUP` verify step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlLaneRole {
+    /// Drafts (a prompt-lookup match, a DSpark fallback proposal, or a one-hot filler when it has neither).
+    Draft { matched: bool },
+    /// Rides the verify span but keeps only its first row, sampled exactly as 1-token decode samples it:
+    /// a lane whose tool-call JSON grammar is open, whose thinking budget may change its ban inside the
+    /// span, or whose reply budget has no room for a draft.
+    Pinned,
+    /// Cannot share a verify forward at all (its first guided draw, or a LoopCD lane: verify rows carry no
+    /// LoopCD blend). The step decodes 1 token for every lane.
+    Blocker,
+}
+
+/// One lane's input to [`plan_prompt_lookup_step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlLane {
+    pub lane: usize,
+    pub p0: usize,
+    pub kv_cap: usize,
+    pub role: PlLaneRole,
+}
+
+/// Decide a `INK_PROMPT_LOOKUP` decode step. Eligibility is per lane, never per step: lanes without a
+/// match draft a one-hot filler (exact: its acceptance is `p(filler)`, it only costs rows) and pinned lanes
+/// keep one token, so neither stops the other lanes drafting. Only a [`PlLaneRole::Blocker`], no matched
+/// lane at all, `!hgemm` with several lanes, or no row/KV room for even `k = 1` falls back to decode.
+/// Shared `k` is `requested_k` clamped to the logits arena (`spans * (1 + k) <= lg_rows`) and to every
+/// lane's K/V room.
+pub fn plan_prompt_lookup_step(
+    lanes: &[PlLane],
+    requested_k: usize,
+    lg_rows: usize,
+    hgemm: bool,
+) -> DecodeStepDispatch {
+    let ids: Vec<usize> = lanes.iter().map(|l| l.lane).collect();
+    let fallback = |reason| DecodeStepDispatch::FallbackDecode { lanes: ids.clone(), reason };
+    if lanes.is_empty() || requested_k == 0 {
+        return fallback(VerifyFallbackReason::ZeroDraftBudget);
+    }
+    if lanes.iter().any(|l| l.role == PlLaneRole::Blocker) {
+        return fallback(VerifyFallbackReason::IneligibleLane);
+    }
+    if lanes.len() > 1 && !hgemm {
+        return fallback(VerifyFallbackReason::MultiSpanRequiresHgemm);
+    }
+    if !lanes.iter().any(|l| l.role == PlLaneRole::Draft { matched: true }) {
+        return fallback(VerifyFallbackReason::ZeroDraftBudget);
+    }
+    let mut k = requested_k.min((lg_rows / lanes.len()).saturating_sub(1));
+    for l in lanes {
+        match clamp_k(l.p0, k, l.kv_cap) {
+            Some(c) => k = c,
+            None => return fallback(VerifyFallbackReason::ZeroDraftBudget),
+        }
+    }
+    if k == 0 {
+        let needed_rows = lanes.len() * 2;
+        return fallback(VerifyFallbackReason::CapacityExceeded { spans: lanes.len(), k: 1, needed_rows, lg_rows });
+    }
+    DecodeStepDispatch::Verify { lanes: ids, k, decode_lanes: Vec::new() }
+}
+
 /// FNV-1a over the raw IEEE-754 bits of one vocabulary row.
 pub fn logit_hash(row: &[f32]) -> u64 {
     let mut h = 0u64;
@@ -539,5 +602,62 @@ mod verify_planner_tests {
             select_verify_or_decode_fallback(&l1, &e1, 3, 128, false),
             DecodeStepDispatch::Verify { lanes: l1, k: 3, decode_lanes: vec![] }
         );
+    }
+
+    #[test]
+    fn prompt_lookup_eligibility_is_per_lane_not_per_step() {
+        let lane = |lane, role| PlLane { lane, p0: 100, kv_cap: 4096, role };
+        let matched = PlLaneRole::Draft { matched: true };
+        let unmatched = PlLaneRole::Draft { matched: false };
+        // One lane without a match and one pinned (tool grammar) lane: the matched lane still drafts.
+        let lanes = [lane(0, matched), lane(3, unmatched), lane(5, PlLaneRole::Pinned)];
+        assert_eq!(plan_prompt_lookup_step(&lanes, 4, 128, true), DecodeStepDispatch::Verify { lanes: vec![0, 3, 5], k: 4, decode_lanes: vec![] });
+        // The suffix selector peels the no-draft lane and the ineligible lane.
+        // The matched lane stays on verify.
+        let elig = [
+            VerifyLaneEligibility { lane: 0, p0: 100, max_k: 4, kv_cap: 4096, eligible: true },
+            VerifyLaneEligibility { lane: 3, p0: 100, max_k: 0, kv_cap: 4096, eligible: true },
+            VerifyLaneEligibility { lane: 5, p0: 100, max_k: 0, kv_cap: 4096, eligible: false },
+        ];
+        assert_eq!(
+            select_verify_or_decode_fallback(&[0, 3, 5], &elig, 4, 128, true),
+            DecodeStepDispatch::Verify { lanes: vec![0], k: 4, decode_lanes: vec![3, 5] }
+        );
+        // No lane matched: nothing to gain, plain decode.
+        let none = [lane(0, unmatched), lane(1, PlLaneRole::Pinned)];
+        assert_eq!(
+            plan_prompt_lookup_step(&none, 4, 128, true),
+            DecodeStepDispatch::FallbackDecode { lanes: vec![0, 1], reason: VerifyFallbackReason::ZeroDraftBudget }
+        );
+        // A LoopCD or first-draw lane cannot share the verify forward.
+        let blocked = [lane(0, matched), lane(1, PlLaneRole::Blocker)];
+        assert_eq!(
+            plan_prompt_lookup_step(&blocked, 4, 128, true),
+            DecodeStepDispatch::FallbackDecode { lanes: vec![0, 1], reason: VerifyFallbackReason::IneligibleLane }
+        );
+    }
+
+    #[test]
+    fn prompt_lookup_k_fits_the_logits_arena_and_kv_room() {
+        let lanes: Vec<PlLane> = (0..24)
+            .map(|i| PlLane { lane: i, p0: 10, kv_cap: 1 << 16, role: PlLaneRole::Draft { matched: i == 0 } })
+            .collect();
+        // 24 lanes: 128 / 24 = 5 rows each -> k = 4 even when 8 is asked.
+        assert_eq!(plan_prompt_lookup_step(&lanes, 8, 128, true), DecodeStepDispatch::Verify { lanes: (0..24).collect(), k: 4, decode_lanes: vec![] });
+        let wide: Vec<PlLane> = (0..64).map(|i| PlLane { lane: i, ..lanes[0] }).collect();
+        assert_eq!(plan_prompt_lookup_step(&wide, 8, 128, true), DecodeStepDispatch::Verify { lanes: (0..64).collect(), k: 1, decode_lanes: vec![] });
+        let too_wide: Vec<PlLane> = (0..65).map(|i| PlLane { lane: i, ..lanes[0] }).collect();
+        assert!(matches!(
+            plan_prompt_lookup_step(&too_wide, 8, 128, true),
+            DecodeStepDispatch::FallbackDecode { reason: VerifyFallbackReason::CapacityExceeded { .. }, .. }
+        ));
+        // A lane near its K/V end clamps the shared k.
+        let mut tight = lanes[..2].to_vec();
+        tight[1].p0 = tight[1].kv_cap - 3;
+        assert_eq!(plan_prompt_lookup_step(&tight, 8, 128, true), DecodeStepDispatch::Verify { lanes: vec![0, 1], k: 2, decode_lanes: vec![] });
+        assert!(matches!(
+            plan_prompt_lookup_step(&lanes[..2], 8, 128, false),
+            DecodeStepDispatch::FallbackDecode { reason: VerifyFallbackReason::MultiSpanRequiresHgemm, .. }
+        ));
     }
 }

@@ -2658,7 +2658,7 @@ struct DSparkSpanDesc {
     uint  ban_tok;
     float temp;
     uint  never_tok; // <|endoftext|> (Engine::set_never_token), masked like ban_tok
-    uint  pad2;
+    uint  onehot;    // 1: deterministic draft (prompt lookup), q = one_hot(dx); DRAFT_LG is not read
 };
 
 inline bool dspark_banned(const DSparkSpanDesc desc, uint v) { return v == desc.ban_tok || v == desc.never_tok; }
@@ -2811,8 +2811,10 @@ kernel void k_dspark_reject(
         // Pass 1: global max of scaled target & draft logits + non-finite guard.
         float mt = -INFINITY, mq = -INFINITY;
         uint bad = 0u;
+        const bool onehot = desc.onehot != 0u;
         for (uint v = tid; v < n; v += 1024u) {
-            const float rt = ZT[v], rq = ZQ[v];
+            const float rt = ZT[v];
+            const float rq = onehot ? 0.0f : ZQ[v];
             if (isnan(rt) || isinf(rt)) { bad |= 1u; continue; }
             if (isnan(rq) || isinf(rq)) { bad |= 2u; continue; }
             if (dspark_banned(desc, v)) continue;
@@ -2845,9 +2847,13 @@ kernel void k_dspark_reject(
         for (uint v = tid; v < n; v += 1024u) {
             if (dspark_banned(desc, v)) continue;
             const float st = dspark_softcap(ZT[v], a.target_softcap) * inv_temp;
-            const float sq = dspark_softcap(ZQ[v], a.draft_softcap) * inv_temp;
             sum_t += precise::exp(st - max_t);
-            sum_q += precise::exp(sq - max_q);
+            if (!onehot) {
+                const float sq = dspark_softcap(ZQ[v], a.draft_softcap) * inv_temp;
+                sum_q += precise::exp(sq - max_q);
+            } else {
+                sum_q += 1.0f;
+            }
         }
         const float sgt = simd_sum(sum_t), sgq = simd_sum(sum_q);
         if (lane == 0) { bv[sg] = sgt; bq[sg] = sgq; }
@@ -2866,9 +2872,13 @@ kernel void k_dspark_reject(
                     const float ptx = dspark_banned(desc, dx)
                         ? 0.0f
                         : (precise::exp(dspark_softcap(ZT[dx], a.target_softcap) * inv_temp - max_t) / zt);
-                    const float pqx = dspark_banned(desc, dx)
-                        ? 0.0f
-                        : (precise::exp(dspark_softcap(ZQ[dx], a.draft_softcap) * inv_temp - max_q) / zq);
+                    // One-hot: q(dx) = 1, so the test below is `u < min(1, p(dx))` (a banned dx has p = 0 and is
+                    // always rejected, its residual then being p itself).
+                    const float pqx = onehot
+                        ? 1.0f
+                        : (dspark_banned(desc, dx)
+                            ? 0.0f
+                            : (precise::exp(dspark_softcap(ZQ[dx], a.draft_softcap) * inv_temp - max_q) / zq));
                     const float u_acc = dspark_uniform(0xA5A55A5Au ^ d, desc.base_pos + d, desc.seed_lo, desc.seed_hi);
                     const bool accept = (pqx <= 0.0f) ? (ptx > 0.0f) : (u_acc * pqx < min(pqx, ptx));
                     sh_u[0] = 0u;
@@ -2895,8 +2905,11 @@ kernel void k_dspark_reject(
         for (uint v = tid; v < n; v += 1024u) {
             if (dspark_banned(desc, v)) continue;
             const float st = dspark_softcap(ZT[v], a.target_softcap) * inv_temp;
-            const float sq = dspark_softcap(ZQ[v], a.draft_softcap) * inv_temp;
-            const float diff = precise::exp(st - max_t) * inv_zt - precise::exp(sq - max_q) * inv_zq;
+            // One-hot residual [p - one_hot(dx)]_+ is p with dx zeroed.
+            const float diff = onehot
+                ? (v == dx ? 0.0f : precise::exp(st - max_t) * inv_zt)
+                : (precise::exp(st - max_t) * inv_zt
+                    - precise::exp(dspark_softcap(ZQ[v], a.draft_softcap) * inv_temp - max_q) * inv_zq);
             if (diff > 0.0f) {
                 const float uv = dspark_uniform(v ^ 0x6C8E9CF5u, desc.base_pos + d, desc.seed_lo, desc.seed_hi);
                 const float g = precise::log(diff) - precise::log(-precise::log(uv));
