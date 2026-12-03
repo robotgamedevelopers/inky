@@ -3358,17 +3358,6 @@ fn scheduler(
                 if !can_try {
                     continue;
                 }
-                let other_active = (0..num_lanes).any(|j| {
-                    j != i
-                        && (planner.state(j) == crate::scheduler::LaneState::Restoring
-                            || cache.has_pending_ikv_stage(j)
-                            || lanes[j].job.as_ref().is_some_and(|aj| {
-                                planner.state(j) == crate::scheduler::LaneState::Ready
-                                    && !aj.job.out.cancelled()
-                                    && !aj.job.out.backpressured()
-                                    && !pool_deferred[j]
-                            }))
-                });
                 while let Some(plan) = lanes[i].job.as_ref().and_then(|a| a.stitch_plans.front().copied()) {
                     let cur_past = lanes[i].job.as_ref().unwrap().n_past;
                     if plan.stitch_start < cur_past {
@@ -3409,17 +3398,13 @@ fn scheduler(
                             lanes[i].job.as_mut().unwrap().stitch_plans.pop_front();
                             stitched_any = true;
                         }
+                        // The pool cannot hold this stitch now: give it up, and the lane prefills the span. The
+                        // lane is not pool-deferred for it. A stitch needs all its blocks at once and may not
+                        // evict its donor, while `refresh_pool_deferred` wakes a lane as soon as its next
+                        // ordinary span fits, so a deferred lane was woken into the same refusal on every step
+                        // while another lane ran, and never prefilled.
                         block_cache::StitchStartOutcome::PoolBusy => {
-                            if other_active {
-                                cache.record_step_deferred_pool_pressure();
-                                let s = cache.stats().step_deferred_pool_pressure;
-                                live.step_pool_deferrals.store(s, Ordering::Relaxed);
-                                metrics.lock().unwrap_or_else(|e| e.into_inner()).step_deferrals = s;
-                                pool_deferred[i] = true;
-                                break;
-                            } else {
-                                lanes[i].job.as_mut().unwrap().stitch_plans.pop_front();
-                            }
+                            lanes[i].job.as_mut().unwrap().stitch_plans.pop_front();
                         }
                     }
                 }
