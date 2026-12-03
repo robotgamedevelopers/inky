@@ -202,30 +202,30 @@ impl SparsePrefillState {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SparsePfPrepArgs {
-    q_pos0: u32,
-    q_rows: u32,
-    qp_off: u32,
-    sink_off: u32,
-    half_io: u32,
-    n_qb: u32,
-    qb0: u32,
-    anchors: u32,
-    recent: u32,
-    top_k: u32,
-    min_ctx: u32,
-    qm_off: u32,
-    sm_off: u32,
-    sel_stride: u32,
-    pad: [u32; 2],
+    pub(crate) q_pos0: u32,
+    pub(crate) q_rows: u32,
+    pub(crate) qp_off: u32,
+    pub(crate) sink_off: u32,
+    pub(crate) half_io: u32,
+    pub(crate) n_qb: u32,
+    pub(crate) qb0: u32,
+    pub(crate) anchors: u32,
+    pub(crate) recent: u32,
+    pub(crate) top_k: u32,
+    pub(crate) min_ctx: u32,
+    pub(crate) qm_off: u32,
+    pub(crate) sm_off: u32,
+    pub(crate) sel_stride: u32,
+    pub(crate) pad: [u32; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SparsePfMaskArgs {
-    n_qb: u32,
-    sel_u32_base: u32,
-    mask_off: u32,
-    sel_words: u32,
+    pub(crate) n_qb: u32,
+    pub(crate) sel_u32_base: u32,
+    pub(crate) mask_off: u32,
+    pub(crate) sel_words: u32,
 }
 
 /// Where a span's query rows live in the batch arena.

@@ -2000,3 +2000,4 @@ fn kv8_writer_parity_catches_a_planted_decode_slip() {
     let msg = caught.downcast_ref::<String>().cloned().unwrap_or_default();
     assert!(msg.contains("k_kvprep_b_blk vs k_kvprep_dec mismatch"), "caught for another reason: {msg}");
 }
+mod sparse_prefill;
