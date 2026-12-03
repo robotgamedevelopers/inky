@@ -1,0 +1,11 @@
+n_prompt 1023
+n_gen 2
+n_vocab 200058
+stride 100000
+batch 2048
+ubatch 512
+kv f16
+fa auto
+cpu 0
+forced 1
+n_ctx 4096
