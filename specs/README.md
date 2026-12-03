@@ -210,12 +210,20 @@ source mutations required to produce TLC counterexamples.
 ## Serve scheduler traces (`ServeStepTrace`)
 
 `scripts/check-serve-step-traces.sh` replays decisions taken by `ServeStepPlanner` against
-`specs/ServeStepTrace.tla` across 34 deterministic workloads (share 0, 35, 60 and 100, plus an arrivals
-workload with `W + 2` lanes that needs the reserve at `W - 1`; each frame is a plan or a
-step-time charge, and the share credit is chained across frames) (and can replay recorded JSONL
-from `serve::scheduler_trace::dump` or Metal serving runs via `--replay`), pinning source
-mutations to TLC counterexamples (`never-preempt`, `frozen-age`, `late-reserve`, `stale-age`,
-`ignore-credit`, `unclamped-time`).
+`specs/ServeStepTrace.tla` across 39 deterministic workloads, all with serve's 64-token block
+alignment: the random walk on 36 seeds (share 0, 35, 60 and 100; budgets from one token per lane
+to 159, and from tick 48 a contended prefill cap on a quarter of the steps), among them 415, 567
+and 597, where c2a26ce left a lane at age 17; the arrivals workload with `W + 2` lanes at the full
+4096-token chunk and again at 48 tokens (below one block, the reserve at `W - 1`); and a built
+ceiling workload (a lane paused at `W`, owed prefillers sharing one block and a part, and a final
+1-token step outside the bound). Each frame is a plan or a step-time charge; a plan carries the
+incoming budget, the cap and the budget the planner used, and the share credit is chained across
+frames. It can replay recorded JSONL from `serve::scheduler_trace::dump` or Metal serving runs via
+`--replay`, and pins 17 source mutations to TLC counterexamples: `never-preempt`, `frozen-age`,
+`late-reserve`, `stale-age`, `ignore-credit`, `unclamped-time`; on the aligned path
+`owed-lane-waits` (c2a26ce's rule), `no-owed-token`, `fit-at-budget`, `skip-unfit`, `block-short`,
+`one-block-unaligned`, `leftover-youngest`, `leftover-kept`; and on the cap `cap-below-floor`,
+`cap-ignored`, `floor-dropped`.
 
 ## Serve step bypass bound (`ServeStepBypass`)
 
@@ -231,8 +239,11 @@ Reversed witnesses, each failing `BypassBound`: `BypassOldRuleW1` and `BypassOld
 at `W = 1` and `W = 2` with `W + 2` lanes, Stella Codex's counterexamples),
 `BypassOldRuleBackpressure` (15d7e83, a held decoder returns at `W`), `BypassNoReserve` and
 `BypassNoReserveW1` (the exact counter without the reserve at `W - 1`), `BypassStaleAge`
-(no cap at `W - 1` for a lane that sits out), `BypassNeverPreempt` (starves prefill) and
-`BypassShareOverCeiling` (starves decode). Run by `specs/run_tlc.zsh`.
+(no cap at `W - 1` for a lane that sits out), `BypassNeverPreempt` (starves prefill),
+`BypassShareOverCeiling` (starves decode) and `BypassAlignedWait` (c2a26ce's aligned step at
+`W = 16`: whole spans only, one per step, so of two prefillers that reach `W` together the second
+reaches 17). Block alignment is no condition of the bound: an owed prefiller without a whole span
+takes a part-block span. Run by `specs/run_tlc.zsh`.
 
 `specs/ServeStepDefer.tla` extends it with the step after the plan: serve finds no blocks for
 some picked lanes and defers them unserved (`ServeStepPlanner::unserve`). The counter stays as

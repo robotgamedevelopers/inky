@@ -21,8 +21,10 @@ pub(super) fn plan(
     let (decision, _effective_budget) = planner.plan_with_prefill_limit(inputs, budget, align, limit);
     #[cfg(test)]
     if let Some(ages) = before {
-        // Off, this is the incoming budget. On, it is the budget the cap actually used.
-        super::scheduler_trace::record(planner, inputs, _effective_budget, align, &ages, decision.as_ref());
+        // The frame carries the incoming budget, the cap (0: none) and the budget the planner used,
+        // so the trace check binds how the cap shortens a step, not only the slicing that follows.
+        let cap = prefill_step_cap.filter(|n| *n > 0).unwrap_or(0);
+        super::scheduler_trace::record(planner, inputs, (budget, cap, _effective_budget), align, &ages, decision.as_ref());
     }
     decision
 }
@@ -111,8 +113,10 @@ mod tests {
     }
 
     /// More runnable lanes than the cap: the effective budget still rises to one token per
-    /// runnable lane. Spans stay block-aligned, so a ceiling lane that does not fit waits
-    /// instead of taking a 1-token span.
+    /// runnable lane, and that floor funds the ceiling reservation. Every prefiller the step owes
+    /// (at W, or at W - 1 with the decoder at W - 1) is served, and no lane is passed over more
+    /// than W steps in a row. Only an owed lane takes a span that is not whole blocks: it has no
+    /// block left to take, and may not wait.
     #[test]
     fn prefill_cap_keeps_the_per_lane_floor_and_the_ceiling_reservation() {
         let n = CAP + 6;
@@ -125,37 +129,39 @@ mod tests {
         }
         let mut prefill_steps = 0;
         let mut reserved_seen = 0;
+        let mut part_spans = 0;
+        let mut missed = vec![0u32; n];
         for _ in 0..24 {
             let dec_wait = planner.wait_ticks(0);
             let reserve_at = if dec_wait + 1 >= w { w - 1 } else { w };
-            let mut ceiling_in_order: Vec<usize> = (1..n).filter(|&i| planner.wait_ticks(i) >= reserve_at).collect();
-            ceiling_in_order.sort_by_key(|&i| (std::cmp::Reverse(planner.wait_ticks(i)), i));
+            // Wait is snapshotted before the plan: a served lane's wait_ticks is reset to 0.
+            let owed: std::collections::BTreeSet<usize> = (1..n).filter(|&i| planner.wait_ticks(i) >= reserve_at).collect();
             let (plan, effective) = planner.plan_with_prefill_limit(&inputs, CHUNK, 64, CAP);
+            let mut served = std::collections::BTreeSet::new();
             let micros = match plan.unwrap() {
                 ServeStepPlan::Prefill(spans) => {
                     prefill_steps += 1;
                     assert_eq!(effective, n, "the floor lifts the cap to one token per runnable lane");
                     let tokens: usize = spans.iter().map(|&(_, _, c)| c).sum();
                     assert!(tokens <= n);
-                    assert!(spans.len() <= effective / 64, "one block per slot, got {spans:?}");
-                    let served: std::collections::BTreeSet<usize> = spans.iter().map(|&(i, _, _)| i).collect();
-                    for &(i, pos, c) in &spans {
-                        assert!(c >= 64 && c % 64 == 0, "lane {i} sliver {c}");
-                        assert_eq!((pos + c) % 64, 0);
-                    }
-                    // Wait is snapshotted before the plan: a served lane's wait_ticks is reset to 0.
-                    // Ceiling lanes sort ahead of the others, so the ones that fit are a prefix.
-                    let served_ceiling: Vec<usize> = ceiling_in_order.iter().copied().filter(|i| served.contains(i)).collect();
-                    assert_eq!(&ceiling_in_order[..served_ceiling.len()], served_ceiling.as_slice());
-                    reserved_seen += served_ceiling.len();
+                    served.extend(spans.iter().map(|&(i, _, _)| i));
+                    assert!(owed.is_subset(&served), "an owed prefiller was made to wait: {:?}", owed.difference(&served).collect::<Vec<_>>());
+                    reserved_seen += owed.len();
                     for (i, pos, c) in spans {
                         assert_eq!(inputs[i].n_past, pos);
+                        if c % 64 != 0 || (pos + c) % 64 != 0 {
+                            // A part-block span: an owed lane without a block, or a lane such a
+                            // span left inside a block coming back to the boundary.
+                            assert!(owed.contains(&i) || (pos % 64 != 0 && (pos + c) % 64 == 0), "lane {i} sliver {c} at {pos}");
+                            part_spans += 1;
+                        }
                         inputs[i].n_past += c;
                     }
                     tokens as u64 * PREFILL_US_PER_TOKEN
                 }
-                ServeStepPlan::Decode(_) => {
+                ServeStepPlan::Decode(lanes) => {
                     assert_eq!(effective, CHUNK, "a decode step is not shortened");
+                    served.extend(lanes);
                     inputs[0].n_past += 1;
                     inputs[0].pf_end += 1;
                     DECODE_STEP_US
@@ -163,8 +169,13 @@ mod tests {
             };
             charge(&mut planner, std::time::Duration::from_micros(micros));
             planner.complete_step();
+            for i in 0..n {
+                missed[i] = if served.contains(&i) { 0 } else { missed[i] + 1 };
+                assert!(missed[i] <= w, "lane {i} passed over {} steps in a row (W = {w})", missed[i]);
+            }
         }
         assert!(prefill_steps > 0 && reserved_seen > 0, "the reservation was exercised ({prefill_steps} steps, {reserved_seen} lanes)");
+        assert!(part_spans > 0, "1029 prefillers owed at once cannot each have a block of 1030 tokens");
     }
 
     /// From the start of contention, the steps and the synthetic step time until the waiting
@@ -283,38 +294,67 @@ mod tests {
 
     /// Several prefill lanes at the bypass ceiling used to split the step as one large
     /// span, one unaligned remainder, and then a 1-token span per remaining lane. Those
-    /// slivers reset `wait_ticks` and leave the lane off a 64-token boundary. The same
-    /// split at the 1024 contended cap.
+    /// slivers reset `wait_ticks` and leave the lane off a 64-token boundary. While every
+    /// lane at the ceiling can have a block, each gets whole blocks and none a sliver: at the
+    /// full chunk and at the 1024 contended cap.
     #[test]
     fn prefill_ceiling_split_does_not_emit_one_token_slivers() {
         // (step budget, cap, prefill lanes). The cap is contended by the decoder.
-        for (step_budget, limit, n_prefill, slots) in [(4096, usize::MAX, 80, 64), (4096, 1024, 40, 16)] {
-            let w = 2u32;
-            let n = n_prefill + 1;
-            let mut planner = ServeStepPlanner::new(n, w);
-            for i in 0..n {
-                planner.on_admit(i);
-            }
-            let mut inputs = vec![ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 20, has_pending_decode: false }; n];
-            inputs[0] = ServeLaneInput { runnable: true, n_past: 64, pf_end: 64, has_pending_decode: true };
-            for _ in 0..w {
-                let plan = planner.plan_with_prefill_limit(&inputs, step_budget, 64, usize::MAX).0.unwrap();
-                assert!(matches!(plan, ServeStepPlan::Decode(_)), "aging should decode, limit {limit}: {plan:?}");
-                inputs[0].n_past += 1;
-                inputs[0].pf_end += 1;
-                planner.complete_step();
-            }
-            let (plan, _) = planner.plan_with_prefill_limit(&inputs, step_budget, 64, limit);
-            let ServeStepPlan::Prefill(spans) = plan.unwrap() else { panic!("ceiling forces prefill, limit {limit}") };
-            assert_eq!(spans.len(), slots, "limit {limit}: at most budget/64 lanes, got {spans:?}");
+        for (step_budget, limit, n_prefill) in [(4096, usize::MAX, 64), (4096, usize::MAX, 40), (4096, 1024, 16)] {
+            let spans = ceiling_split(step_budget, limit, n_prefill);
+            assert_eq!(spans.len(), n_prefill, "limit {limit}: every lane at the ceiling is served, got {spans:?}");
             for &(lane, pos, t) in &spans {
                 assert_eq!(pos, 0);
                 assert!(t >= 64 && t % 64 == 0, "lane {lane} sliver t={t} limit {limit}");
                 assert_eq!((pos + t) % 64, 0, "lane {lane} ends off a block");
             }
             let served: Vec<usize> = spans.iter().map(|s| s.0).collect();
-            let want: Vec<usize> = (1..=slots).collect();
+            let want: Vec<usize> = (1..=n_prefill).collect();
             assert_eq!(served, want, "FIFO by wait, then lane index, limit {limit}");
+        }
+    }
+
+    /// The prefill step the ceiling forces at W = 2 once `n_prefill` prefillers and one decoder
+    /// have waited through two decode steps.
+    fn ceiling_split(step_budget: usize, limit: usize, n_prefill: usize) -> Vec<(usize, usize, usize)> {
+        let w = 2u32;
+        let n = n_prefill + 1;
+        let mut planner = ServeStepPlanner::new(n, w);
+        for i in 0..n {
+            planner.on_admit(i);
+        }
+        let mut inputs = vec![ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 20, has_pending_decode: false }; n];
+        inputs[0] = ServeLaneInput { runnable: true, n_past: 64, pf_end: 64, has_pending_decode: true };
+        for _ in 0..w {
+            let plan = planner.plan_with_prefill_limit(&inputs, step_budget, 64, usize::MAX).0.unwrap();
+            assert!(matches!(plan, ServeStepPlan::Decode(_)), "aging should decode, limit {limit}: {plan:?}");
+            inputs[0].n_past += 1;
+            inputs[0].pf_end += 1;
+            planner.complete_step();
+        }
+        let (plan, _) = planner.plan_with_prefill_limit(&inputs, step_budget, 64, limit);
+        let ServeStepPlan::Prefill(spans) = plan.unwrap() else { panic!("ceiling forces prefill, limit {limit}") };
+        spans
+    }
+
+    /// More lanes at the ceiling than the step has blocks. c2a26ce served budget/64 of them and
+    /// passed the rest over a W + 1st time. Every one is owed a span now: blocks go out oldest
+    /// first while a token stays for each lane behind, and the lanes without a block share what
+    /// is left, one token at least. The total is the budget.
+    #[test]
+    fn prefill_ceiling_split_serves_every_lane_when_the_blocks_run_out() {
+        // (step budget, cap, prefill lanes, lanes with a block, the next lane's span).
+        // 63 * 64 + 48 + 16 = 4096 and 15 * 64 + 40 + 24 = 1024.
+        for (step_budget, limit, n_prefill, blocks, part) in [(4096, usize::MAX, 80, 63, 48), (4096, 1024, 40, 15, 40)] {
+            let spans = ceiling_split(step_budget, limit, n_prefill);
+            let served: Vec<usize> = spans.iter().map(|s| s.0).collect();
+            assert_eq!(served, (1..=n_prefill).collect::<Vec<_>>(), "limit {limit}: every lane at the ceiling, oldest first");
+            let sizes: Vec<usize> = spans.iter().map(|s| s.2).collect();
+            let mut want = vec![64; blocks];
+            want.push(part);
+            want.resize(n_prefill, 1);
+            assert_eq!(sizes, want, "limit {limit}");
+            assert_eq!(sizes.iter().sum::<usize>(), step_budget.min(limit));
         }
     }
 
@@ -351,12 +391,12 @@ mod tests {
     }
 
     /// A lane with fewer than 64 tokens left finishes that tail. The ceiling split must
-    /// not turn the tail into a 1-token span, at 4096 or at the 1024 cap.
+    /// not turn the tail into a 1-token span while every lane at the ceiling can have a whole
+    /// span: 20 lanes at 4096, and 16 at the 1024 cap (15 blocks and the 20-token tail).
     #[test]
     fn prefill_short_tail_finishes_instead_of_a_sliver() {
-        for limit in [usize::MAX, 1024] {
+        for (limit, n_prefill) in [(usize::MAX, 20), (1024, 16)] {
             let w = 2u32;
-            let n_prefill = 20;
             let n = n_prefill + 1;
             let tail = n - 1;
             let mut planner = ServeStepPlanner::new(n, w);
