@@ -456,6 +456,21 @@ check KvWindowPinsSmallKeepSuperseded KvWindowPins WaitingCardKeepsNewestStart
 check KvWindowPinsUnbounded KvWindowPins ChainPinsBounded
 check KvWindowPinsReleaseAll KvWindowPins CompletedTurnKeepsItsStart
 check KvWindowPinsCancelReleases KvWindowPins CancelledTurnKeepsItsStart
+check ThinkCap ThinkCap
+check ThinkCapReach ThinkCap NoCapToolAnswerReached
+check ThinkCapReentryHole ThinkCap NoDeadThinkingAtStop
+check ThinkCapNestedCThinkFree ThinkCap BridgeCountedAsNeither
+check ThinkCapDraftBoundaryHole ThinkCap ThinkBanAndDraftExact
+check ThinkCapNoHalfCap ThinkCap ThinkBanAndDraftExact initial
+check ThinkCapThirdCap ThinkCap NoDeadThinkingAtStop
+check ThinkCapIgnoreBridgeLen ThinkCap NoDeadThinkingAtStop
+check ThinkCapClampLeBoundary ThinkCap ClampCountedOnlyOnThinking
+check ThinkCapFalseHitAtBoundary ThinkCap CapHitOnlyOnContinuedThinking
+check ThinkCapTinyMaxGenHole ThinkCap NoDeadThinkingAtStop
+check ThinkCapBridgeCounted ThinkCap BridgeCountedAsNeither
+check ThinkCapEagerClamp ThinkCap ClampCountedOnlyOnThinking
+check ThinkCapToolWithoutHit ThinkCap CapHitOnlyOnContinuedThinking
+check ThinkCapCloseNoMsgModel ThinkCap GrammarHeaderOnCloseDone
 
 (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
 if [[ -n $only ]]; then

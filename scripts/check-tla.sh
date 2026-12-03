@@ -22,7 +22,7 @@ set -eu
 parts='memmode blocks grouped layout-nightly scheduler traces'
 # These trace-conformance scripts run in parallel. Both the trace and tier checks
 # reject a check-*-traces.sh file that does not appear in this inventory.
-trace_scripts='memmode blockbook cache scheduler poisongate serve-step serve-cache serve-ownership sparsetopk kv-stitch'
+trace_scripts='memmode blockbook cache scheduler poisongate serve-step serve-cache serve-ownership sparsetopk kv-stitch thinkcap'
 grouped_modules=GroupedLayout,PoisonGate,ScratchTail,SplitArena
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
