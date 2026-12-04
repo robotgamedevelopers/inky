@@ -8091,3 +8091,36 @@ fn batched_span_logits_match_per_span_logits() {
         }
     }
 }
+
+/// Review of #277: the batched head must run the LM-head GEMM over one row per wanted span (the last row of each),
+/// never over every row of the step. At a full prefill chunk split into many spans (and past 5,340 rows, where a
+/// `[rows, vocab]` GEMM over all rows would wrap a u32 word offset), the planned GEMMs cover exactly `want.len()` rows,
+/// each GEMM and its scatter fit one `k_rowcopy` table, the half rows of the mixed inputs fit `xh[0]`, and every
+/// output lands inside `b.lg` (direct) or the `b.yd` scratch (scattered), all at u32 word offsets.
+#[test]
+fn batched_span_logits_gemm_rows_are_the_wanted_spans_not_the_step_rows() {
+    let vp = N_VOCAB_PAD;
+    for t in [64usize, 512, 4096, 8192] {
+        let b = BArena::new(0, t, true, 2, vp, 32_768);
+        let scratch = span_logits_scratch_rows(&b, vp);
+        let nspans = t.min(MAX_SPANS);
+        for want in [(0..nspans).collect::<Vec<_>>(), (0..nspans).filter(|i| i % 3 != 1).collect(), vec![nspans - 1]] {
+            let gemms = span_logits_gemms(&want, scratch).expect("the batch arena has scratch rows");
+            assert_eq!(gemms.iter().map(|g| g.rows).sum::<usize>(), want.len(), "t {t}: one GEMM row per wanted span");
+            assert!(want.len() <= t, "t {t}: the mixed half rows (one a wanted span) fit xh[0]");
+            for g in &gemms {
+                assert!(g.rows <= MAX_SPANS && g.copies.len() <= MAX_SPANS);
+                let (out, rows) = if g.direct { (b.lg as u64 + (g.k0 * vp) as u64, g.k0 + g.rows) } else { (b.yd as u64, g.rows) };
+                if g.direct {
+                    assert!(rows <= b.lg_rows as usize, "t {t}: direct rows inside b.lg");
+                } else {
+                    assert!(rows <= scratch, "t {t}: scratch rows inside b.yd..b.part");
+                    for c in &g.copies {
+                        assert!((c.dst_row + c.rows) as usize <= b.lg_rows as usize && (c.src_row + c.rows) as usize <= g.rows);
+                    }
+                }
+                assert!(out + (g.rows * vp) as u64 <= u32::MAX as u64, "t {t}: u32 word offsets");
+            }
+        }
+    }
+}
