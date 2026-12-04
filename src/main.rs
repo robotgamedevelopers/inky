@@ -9,6 +9,8 @@
 #[allow(dead_code)]
 mod blockbook;
 mod blocks;
+#[cfg(test)]
+mod build_info;
 mod cache_scheduler;
 mod cache_trace;
 mod dspark;
@@ -76,6 +78,7 @@ commands:
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   serve             OpenAI Chat Completions and Anthropic Messages (see inky serve --help)
   ikv               pack or inspect pre-compiled .ikv KV cartridges (see inky ikv --help)
+  version           print the version and the commit it was built from (also --version, -V)
 
 options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
@@ -161,6 +164,17 @@ const FP16_REMOVED: &str =
 /// `.ikv` cartridges are stitched only by a default-mode server, so an exact cartridge would have no consumer.
 const IKV_PACK_EXACT_REFUSED: &str =
     "inky ikv pack --exact is not supported: cartridges are used only by a default-mode server (serve --ikv-dir refuses --exact); omit --exact";
+
+/// `inky version`, `inky --version` and `inky -V`: the package version and the commit it was built from
+/// (`build_sha`, as `/health` reports it).
+fn is_version_command(arg: Option<&str>) -> bool {
+    matches!(arg, Some("version" | "--version" | "-V"))
+}
+
+fn version_line() -> String {
+    let sha = option_env!("INKY_BUILD_SHA").filter(|s| !s.is_empty()).unwrap_or("unknown");
+    format!("inky {} (build_sha {sha})", env!("CARGO_PKG_VERSION"))
+}
 
 fn cli_error(error: String) -> ! {
     eprintln!("{error}");
@@ -1984,6 +1998,23 @@ mod cli_tests {
         }
         assert!(cli(&["run", "--loopcd"]).err().unwrap().contains("missing value for --loopcd"));
         assert!(cli(&["run", "--loopcd", "0.3", "--kv-disk"]).err().unwrap().contains("--kv-disk"));
+    }
+
+    #[test]
+    fn version_command_prints_the_package_version_and_build_sha() {
+        for arg in ["version", "--version", "-V"] {
+            assert!(is_version_command(Some(arg)), "{arg}");
+        }
+        for arg in [None, Some("help"), Some("-v"), Some("versions"), Some("serve")] {
+            assert!(!is_version_command(arg), "{arg:?}");
+        }
+        let line = version_line();
+        let sha = line
+            .strip_prefix(&format!("inky {} (build_sha ", env!("CARGO_PKG_VERSION")))
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("unexpected version line {line:?}"));
+        assert!(sha == "unknown" || (!sha.is_empty() && sha.bytes().all(|b| b.is_ascii_hexdigit())), "{line}");
+        assert!(USAGE.contains("\n  version "), "usage lists the version command");
     }
 
     #[test]
@@ -9323,6 +9354,10 @@ fn process_footprint_bytes() -> Option<u64> {
 
 fn main() {
     let raw: Vec<String> = std::env::args().collect();
+    if is_version_command(raw.get(1).map(String::as_str)) {
+        println!("{}", version_line());
+        return;
+    }
     match raw.get(1).map(|s| s.as_str()) {
         Some("memd") => {
             memd::daemon(&raw[2..]);

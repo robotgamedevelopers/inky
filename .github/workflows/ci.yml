@@ -135,6 +135,12 @@ jobs:
           out=$(./target/debug/inky serve --help)
           printf '%s\n' "$out"
           grep -Fq 'usage: inky serve' <<< "$out" || { echo 'smoke: inky serve --help printed no usage' >&2; exit 1; }
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          for arg in --version version; do
+            out=$(./target/debug/inky "$arg")
+            printf '%s\n' "$out"
+            grep -Eq "^inky ${version//./\\.} \(build_sha [0-9a-f]{40}\)$" <<< "$out" || { echo "smoke: inky $arg printed no version and build_sha" >&2; exit 1; }
+          done
           rc=0
           ./target/debug/inky no-such-command > /dev/null 2>&1 || rc=$?
           test "$rc" = 2 || { echo "smoke: inky no-such-command exited $rc, expected the usage error 2" >&2; exit 1; }

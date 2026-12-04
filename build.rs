@@ -2,11 +2,15 @@
 //!
 //! An `INKY_BUILD_SHA` already in the build environment wins, so a release or packager can pin it, or set it
 //! empty to embed nothing. Unset, the checkout's `git rev-parse HEAD` is used when there is a git checkout and
-//! a `git` to ask; a crates.io source tree has neither, and the binary then reports `unknown`. The build never
-//! fails for want of git.
+//! a `git` to ask; a crates.io source tree has neither, so the commit `cargo package` recorded in its
+//! `.cargo_vcs_info.json` is used, and with none of these the binary reports `unknown`. The build never fails
+//! for want of git.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "src/build_info.rs"]
+mod build_info;
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
@@ -30,6 +34,14 @@ fn main() {
     let top = git(&dir, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
     let same = |a: &Path, b: &Path| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
     if !top.is_some_and(|t| same(&t, &dir)) {
+        // A crates.io source tree: the commit the package was cut from.
+        let info = dir.join(".cargo_vcs_info.json");
+        if info.exists() {
+            println!("cargo:rerun-if-changed={}", info.display());
+        }
+        if let Some(sha) = std::fs::read_to_string(&info).ok().as_deref().and_then(build_info::vcs_info_sha) {
+            println!("cargo:rustc-env=INKY_BUILD_SHA={sha}");
+        }
         return;
     }
     let Some(sha) = git(&dir, &["rev-parse", "--verify", "HEAD"]) else { return };
