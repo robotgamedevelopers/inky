@@ -9099,6 +9099,12 @@ fn render_messages(cx: &Ctx, req: &Value, limit: usize) -> Result<Vec<u32>, Rend
     render_limited(&cx.tk, &cx.sp, &chat, &cx.effort, limit, &continued_assistants)
 }
 
+/// dev (`inky reftok`): a chat request rendered to prompt tokens exactly as `/v1/chat/completions` renders it.
+pub fn render_chat_request(tk: &Tokenizer, req: &Value, default_effort: &str) -> Result<Vec<u32>, String> {
+    let sp = Specials::try_from_tokenizer(tk)?;
+    render_limited(tk, &sp, req, default_effort, usize::MAX, &[]).map_err(|e| format!("{e:?}"))
+}
+
 #[cfg(test)]
 fn messages<W: ClientWrite + ?Sized>(cx: &Ctx, req: &Value, s: &mut W) -> std::io::Result<()> {
     messages_with_card(cx, req, None, s)
