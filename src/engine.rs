@@ -12808,11 +12808,6 @@ fn decode_combine_direct_half(hgemm: bool, skip: u32) -> bool {
     hgemm && (skip & ((1 << C_COMB) | (1 << C_WO)) == 0)
 }
 
-/// Cache-fixed absolute split width for prefill and decode attention (independent of `pos`,
-/// configured context limit `max_ctx`, and batch membership):
-/// - Sliding-window (`EXT = 1024`): always 64 tokens (1 block), giving at most `17` splits.
-/// - Full attention: always 256 tokens (4 blocks), anchored at absolute position 0 (`specs/SplitArena.tla`).
-#[inline]
 /// Threads per `k_attn_tc_dec_solo` threadgroup: under KV8 one simdgroup serves all 3 GQA heads of its KV head (the
 /// heads are the rows of one tensor-op tile), other formats run one simdgroup per head.
 pub const fn tc_dec_solo_threads(kv8: bool) -> usize {
@@ -12823,6 +12818,11 @@ pub const fn tc_dec_solo_threads(kv8: bool) -> usize {
     }
 }
 
+/// Cache-fixed absolute split width for prefill and decode attention (independent of `pos`,
+/// configured context limit `max_ctx`, and batch membership):
+/// - Sliding-window (`EXT = 1024`): always 64 tokens (1 block), giving at most `17` splits.
+/// - Full attention: always 256 tokens (4 blocks), anchored at absolute position 0 (`specs/SplitArena.tla`).
+#[inline]
 pub const fn decode_split_kps(swa: bool, _max_ctx: usize) -> usize {
     if swa {
         crate::blocks::BLOCK

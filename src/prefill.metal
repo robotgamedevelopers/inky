@@ -2705,6 +2705,12 @@ kernel void k_attn_h_blk(device const uchar * PB [[buffer(1)]], device float * A
 
 #define TC_ATT_ROWS 16u
 #define TC_ATT_AK   32u
+// KV8 `k_attn_tc_grp_dec` tile height: its `count <= DEC_GRP_MAX` (8) lanes of one head fit the smallest M
+#ifdef KV8
+#define TC_GRP_ROWS 8u
+#else
+#define TC_GRP_ROWS TC_ATT_ROWS
+#endif
 // KV8 `k_attn_tc_dec_solo` tile height: its 3 live rows (the GQA heads) in the smallest `matmul2d` M (8, `M must be a
 // multiple of 8 or 16`)
 #define TC_DEC_ROWS 8u
@@ -4344,10 +4350,10 @@ kernel void k_attn_tc_grp_dec(
     auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, (int) m), array<int, 2>({1, TC_ATT_AK}));
 
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
-        TC_ATT_ROWS, TC_ATT_AK, HD, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        TC_GRP_ROWS, TC_ATT_AK, HD, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
         execution_simdgroup> mm_qk;
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
-        TC_ATT_ROWS, HD, TC_ATT_AK, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        TC_GRP_ROWS, HD, TC_ATT_AK, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroup> mm_pv;
 
 #ifdef KV4
