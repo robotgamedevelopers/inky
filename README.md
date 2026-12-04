@@ -14,6 +14,16 @@ Measured on real coding cards on a MacBook Pro M5 Max (128 GB), `inky serve` at 
 |---|---|---|
 | **inky v3.0.0** | **8.00 (4.57–12.99)** | 16 of 30 finished in the window |
 
+Throughput over the same two-hour window, all 24 lanes busy:
+
+| | Tokens/s |
+|---|---|
+| Output, all lanes | **161** (5-minute averages 89–200) |
+| Output, per lane | 6.7 |
+| New prompt tokens processed | 349 |
+
+The GPU was busy 99.4% of the window. Prompt caching restored 96.6% of prompt tokens, so only 3.4% had to be processed fresh.
+
 Built by Glenn Fiedler ([yojimbo](https://github.com/mas-bandwidth/yojimbo), [netcode](https://github.com/mas-bandwidth/netcode)), Rowan Claude and [Eris](https://github.com/Eriskii/erisinky).
 
 For more information, please ask your AI to [read the docs](docs/README.md).
