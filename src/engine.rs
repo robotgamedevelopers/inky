@@ -5414,9 +5414,12 @@ impl Engine {
     /// after every layer is the 0-bit check between two builds; the rates are weight bytes over the best of 7 GPU times.
     /// Returns (dense GB/s, expert GB/s, hash). It calls the kernels directly, so it also runs where hgemm is off (M3,
     /// whose tensor layout probe fails) in a build with MPP on; without MPP the kernel lookup panics.
-    pub fn kbench_dec(&self, t: usize) -> (f64, f64, u64) {
+    /// `nx` distinct experts (1..=NEXP) with `t` tokens each.
+    pub fn kbench_dec(&self, t: usize, nx: usize) -> (f64, f64, u64) {
         kbench_dec_tokens(t).unwrap_or_else(|err| panic!("{err}"));
+        assert!((1..=NEXP).contains(&nx), "kbench_dec: {nx} experts, 1..={NEXP}");
         self.ensure_batch(t.max(self.chunk));
+        assert!(nx * t <= TOPK * t.max(self.chunk), "kbench_dec: {nx} x {t} assignments overflow the batch buffers");
         let b = self.ba.get();
         let (cls, tg) = if t > 64 { (0, 256) } else { (1, 128) };
         let es = E as u32;
@@ -5426,14 +5429,15 @@ impl Engine {
                 let h = |x: usize| 0x3000 | (x * 7919 % 0x800) as u32 | ((x >> 3) as u32 & 1) << 15;
                 unsafe { *a.add(i) = h(2 * i) | h(2 * i + 1) << 16 };
             }
-            for j in 0..8 {
-                let tl = [(j * 16) as u32, (j * t) as u32, t as u32, 0];
+            for j in 0..nx {
+                // distinct experts spread over the tensor (37 is coprime with NEXP)
+                let tl = [(j * 37 % NEXP) as u32, (j * t) as u32, t as u32, 0];
                 for (k, v) in tl.iter().enumerate() {
                     unsafe { *a.add(b.tl[cls] as usize + j * 4 + k) = *v };
                 }
             }
-            unsafe { *a.add(b.ind as usize) = 8 };
-            for i in 0..8 * t {
+            unsafe { *a.add(b.ind as usize) = nx as u32 };
+            for i in 0..nx * t {
                 unsafe { *a.add(b.aw as usize + i) = 0.125f32.to_bits() };
             }
         }
@@ -5460,10 +5464,21 @@ impl Engine {
                 pad0: 0,
                 pad1: 0,
             };
+            let rg: usize = std::env::var("INK_MOE_RG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let ty = match w.ty { T_Q4_K => "q4k", T_Q8_0 => "q8_0", T_Q5_0 => "q5_0", _ => "" };
+            let blocks = if situ { FF / 8 } else { E / 16 };
+            if cls == 1 && rg > 0 && !ty.is_empty() {
+                let kname = format!("k_moe_dec_rg{rg}_{}_{ty}", if situ { "gu" } else { "dn" });
+                e.pso(&self.gpu.pso(&kname));
+                e.bytes(&g, 5);
+                e.dispatch((blocks / rg, nx, 1), 32 * rg);
+                e.barrier();
+                return;
+            }
             let kname = if cls == 1 { moe_dec_sg4_kernel(w.ty, situ) } else { MOE_DEC_CLS[cls].0 };
             e.pso(&self.gpu.pso(kname));
             e.bytes(&g, 5);
-            e.dispatch((if situ { FF / 8 } else { E / 16 }, 8, 1), tg);
+            e.dispatch((blocks, nx, 1), tg);
             e.barrier();
         };
         let dense = |e: &Enc, l: &Layer| {
@@ -5489,7 +5504,7 @@ impl Engine {
                 moe(e, &l.gu, true);
                 moe(e, &l.dn, false);
             });
-            for (off, n) in [(b.k, t * l.wk.rows as usize), (b.v, t * l.wv.rows as usize), (b.wo_y, t * E), (b.acth, 8 * t * FF / 2), (b.yd, 8 * t * E / 2)] {
+            for (off, n) in [(b.k, t * l.wk.rows as usize), (b.v, t * l.wv.rows as usize), (b.wo_y, t * E), (b.acth, nx * t * FF / 2), (b.yd, nx * t * E / 2)] {
                 for x in self.borrow_act_slice::<u32>(off as usize, n, "kbench_dec").iter() {
                     h = (h ^ *x as u64).wrapping_mul(0x100000001b3);
                 }
@@ -5498,7 +5513,7 @@ impl Engine {
         let rate = |f: &dyn Fn(&Enc), bytes: usize| (1..8).map(|_| run(f)).fold(f64::MAX, f64::min).recip() * bytes as f64 / 1e9;
         let wb = |w: &QW| w.rows as usize * w.row_bytes as usize;
         let dense_b: usize = self.layers.iter().map(|l| wb(&l.wk) + wb(&l.wv) + wb(&l.wo)).sum();
-        let moe_b: usize = self.layers.iter().map(|l| 8 * (2 * FF * l.gu.row_bytes as usize + E * l.dn.row_bytes as usize)).sum();
+        let moe_b: usize = self.layers.iter().map(|l| nx * (2 * FF * l.gu.row_bytes as usize + E * l.dn.row_bytes as usize)).sum();
         let gd = rate(&|e| self.layers.iter().for_each(|l| dense(e, l)), dense_b);
         let gm = rate(&|e| self.layers.iter().for_each(|l| { moe(e, &l.gu, true); moe(e, &l.dn, false) }), moe_b);
         (gd, gm, h)

@@ -2069,6 +2069,165 @@ template [[host_name("k_moe_dec_sg4_4k_dn_q5_0")]] kernel void k_moe_dec_sg<4, t
 template [[host_name("k_moe_dec_sg4_4k_dn_q8_0")]] kernel void k_moe_dec_sg<4, true,  8,   0>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort);
 template [[host_name("k_moe_dec_sg4_4k_dn_q6k")]]  kernel void k_moe_dec_sg<4, true,  14,  0>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort, ushort);
 
+// ---- Register-fed MoE decode (`k_moe_dec_rg*`): each simdgroup computes one 16-row x K block of one expert tile on its
+// own, dequantizing its share of every `16 rows x 128 k` weight step straight into the matmul's right-input cooperative
+// tensor. No threadgroup staging and no barriers: a lane loads only the bytes of the 64 weights it owns (two rows x 32 k;
+// for Q4_K and Q5_0 both nibbles of every byte it loads), the next step's raw bytes are in flight across the current
+// step's dequant and matmuls, and occupancy is set by registers alone. Up to 32 tokens share one read of the weights
+// (two 16-token accumulators); tiles of 33..64 tokens make a second pass for tokens 32..63. Each accumulator runs the
+// same `matmul2d(16, 16, 128)` over the same k steps, in the same order, on the same dequantized halves as
+// `k_moe_dec_sg4*`, and the epilogue is the same code, so the output is bit-identical
+// (`decode_moe_rg_kernels_match_sg4_bit_for_bit`).
+// Right-input layout of `matmul2d(16, 16, 128, false, true)` at simdgroup scope on M5 (checked on the GPU by
+// `decode_moe_rg_right_input_layout_is_the_one_assumed`): lane L holds rows r0 = ((L >> 1) & 3) | ((L >> 4) << 2) and
+// r0 + 8 at k = kb + 16 m + i, kb = (L & 1) * 4 + ((L >> 3) & 1) * 8, m = 0..7, i = 0..3; element m * 8 + s * 4 + i is
+// row r0 + 8 s. For gate/up, row r0 of the block is gate row cb * 8 + r0 and row r0 + 8 the matching up row.
+struct RgRaw { uint q[2][8]; half d[2][4]; };
+
+// Raw bytes of one k step for the lane's two rows. Q4_K: q[s][0..3] the qs words at kb, kb + 16, kb + 32, kb + 48 of
+// the step's 64 qs bytes, q[s][4] d|dmin, q[s][5..7] the 12 scale bytes. Q8_0 (4 blocks of 32 per step): q[s][2p] and
+// q[s][2p + 1] block p's qs bytes kb..kb+3 and kb+16..kb+19, d[s][p] its scale. Q5_0: q[s][2p] block p's qs bytes
+// kb..kb+3 (low nibbles: weights kb+i, high: 16+kb+i), q[s][2p + 1] its qh word, d[s][p] its scale.
+template <uint WTYPE>
+inline void rg_load(device const uchar * w0, device const uchar * w1, uint k0, uint kb, thread RgRaw & r) {
+    for (uint s = 0; s < 2; s++) {
+        device const uchar * wr = s ? w1 : w0;
+        if constexpr (WTYPE == 12) {
+            device const block_q4_K * b = (device const block_q4_K *) wr + k0 / 256;
+            device const uint * q = (device const uint *) (b->qs + ((k0 % 256) / 128) * 64 + kb);
+            r.q[s][0] = q[0]; r.q[s][1] = q[4]; r.q[s][2] = q[8]; r.q[s][3] = q[12];
+            device const uint * hd = (device const uint *) b;
+            r.q[s][4] = hd[0]; r.q[s][5] = hd[1]; r.q[s][6] = hd[2]; r.q[s][7] = hd[3];
+        } else if constexpr (WTYPE == 8) {
+            for (uint p = 0; p < 4; p++) {
+                device const block_q8_0 * b = (device const block_q8_0 *) wr + k0 / 32 + p;
+                device const ushort * q = (device const ushort *) (b->qs + kb);
+                r.q[s][2 * p] = uint(q[0]) | (uint(q[1]) << 16);
+                r.q[s][2 * p + 1] = uint(q[8]) | (uint(q[9]) << 16);
+                r.d[s][p] = b->d;
+            }
+        } else {
+            static_assert(WTYPE == 6, "k_moe_dec_rg: Q4_K, Q8_0 or Q5_0");
+            for (uint p = 0; p < 4; p++) {
+                device const block_q5_0 * b = (device const block_q5_0 *) wr + k0 / 32 + p;
+                device const ushort * q = (device const ushort *) (b->qs + kb);
+                device const ushort * qh = (device const ushort *) b->qh;
+                r.q[s][2 * p] = uint(q[0]) | (uint(q[1]) << 16);
+                r.q[s][2 * p + 1] = uint(qh[0]) | (uint(qh[1]) << 16);
+                r.d[s][p] = b->d;
+            }
+        }
+    }
+}
+
+// Dequantize the raw step into the right-input cooperative tensor, with `wstage_16x128`'s arithmetic per weight.
+template <uint WTYPE, typename RT>
+inline void rg_deq(thread const RgRaw & r, uint k0, uint kb, thread RT & rT) {
+    for (uint s = 0; s < 2; s++) {
+        for (uint p = 0; p < 4; p++) {
+            for (uint u = 0; u < 2; u++) {
+                half4 w;
+                if constexpr (WTYPE == 12) {
+                    const uint j = ((k0 % 256) / 128) * 4 + p, s0 = r.q[s][5], s1 = r.q[s][6], s2 = r.q[s][7];
+                    uint sc, mn;
+                    if (j < 4) { sc = (s0 >> (8 * j)) & 63; mn = (s1 >> (8 * j)) & 63; }
+                    else {
+                        const uint hi = (s2 >> (8 * (j - 4))) & 0xFF;
+                        sc = (hi & 0xF) | (((s0 >> (8 * (j - 4) + 6)) & 3) << 4);
+                        mn = (hi >> 4)  | (((s1 >> (8 * (j - 4) + 6)) & 3) << 4);
+                    }
+                    const half2 dm = as_type<half2>(r.q[s][4]);
+                    const float df = float(dm.x) * float(sc), mf = float(dm.y) * float(mn);
+                    // sub-block j = 4h + p: qs group 2h + p / 2, nibble p & 1; m = 2p + u reads kb + 16 u
+                    const uint v = (r.q[s][(p / 2) * 2 + u] >> ((p & 1) * 4)) & 0x0F0F0F0Fu;
+                    w = half4(fma(float4(as_type<uchar4>(v)), df, -mf));
+                } else if constexpr (WTYPE == 8) {
+                    w = half4(as_type<char4>(r.q[s][2 * p + u])) * r.d[s][p];
+                } else {
+                    // weights 16u + kb + i: nibble u of qs byte kb + i, fifth bit qh bit 16u + kb + i
+                    const uint n = (r.q[s][2 * p] >> (u * 4)) & 0x0F0F0F0Fu;
+                    const uint h5 = (((r.q[s][2 * p + 1] >> (u * 16 + kb)) & 0xFu) * 0x00204081u) & 0x01010101u;
+                    w = half4(as_type<char4>(n | ((0x01010101u - h5) * 0xF0u))) * r.d[s][p];
+                }
+                const uint e = (2 * p + u) * 8 + s * 4;
+                rT[e] = w.x; rT[e + 1] = w.y; rT[e + 2] = w.z; rT[e + 3] = w.w;
+            }
+        }
+    }
+}
+
+template <int NSG, uint WTYPE, int SITU>
+kernel void k_moe_dec_rg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmHArgs & a [[buffer(5)]],
+                         uint2 tgq [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float outs[NSG][DEC_M * 16];
+    const uint cb = tgq.x * NSG + sg, tile_idx = tgq.y;
+    if (tile_idx >= ((device const uint *) (A + a.ntiles_off))[0]) return;
+    device const uint * tl = (device const uint *) (A + a.tiles_off) + tile_idx * 4;
+    const uint e = tl[0], as0 = tl[1], cnt = tl[2], K = a.K;
+    const uint r0 = ((lane >> 1) & 3) | ((lane >> 4) << 2), kb = (lane & 1) * 4 + ((lane >> 3) & 1) * 8;
+    const uint w0row = SITU ? cb * 8 + r0 : cb * DEC_M + r0, w1row = SITU ? FF + cb * 8 + r0 : cb * DEC_M + r0 + 8;
+    device const uchar * we = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    device const uchar * w0 = we + (ulong) w0row * a.row_bytes;
+    device const uchar * w1 = we + (ulong) w1row * a.row_bytes;
+    threadgroup float * my_out = outs[sg];
+    device half * xh = (device half *) (A + a.xh_off);
+    for (uint g0 = 0; g0 < cnt; g0 += 32) {
+        const int nt0 = min(16, (int) (cnt - g0)), nt1 = max(0, min(16, (int) (cnt - g0 - 16)));
+        auto tX0 = tensor(xh + (ulong) (as0 + g0) * K, dextents<int32_t, 2>((int) K, nt0), array<int, 2>({1, (int) K}));
+        auto tX1 = tensor(xh + (ulong) (as0 + g0 + (nt1 ? 16 : 0)) * K, dextents<int32_t, 2>((int) K, nt1 ? nt1 : 1), array<int, 2>({1, (int) K}));
+        DEC_SGOP(mm);
+        auto rT = mm.template get_right_input_cooperative_tensor<half, half, float>();
+        auto cT0 = mm.template get_destination_cooperative_tensor<decltype(tX0), decltype(rT), float>();
+        auto cT1 = mm.template get_destination_cooperative_tensor<decltype(tX1), decltype(rT), float>();
+        RgRaw raw;
+        rg_load<WTYPE>(w0, w1, 0, kb, raw);
+        for (uint k0 = 0; k0 < K; k0 += DEC_K) {
+            rg_deq<WTYPE>(raw, k0, kb, rT);
+            if (k0 + DEC_K < K) rg_load<WTYPE>(w0, w1, k0 + DEC_K, kb, raw);
+            auto sx0 = tX0.slice(k0, 0);
+            mm.run(sx0, rT, cT0);
+            if (nt1) { auto sx1 = tX1.slice(k0, 0); mm.run(sx1, rT, cT1); }
+        }
+        for (uint q = 0; q < 2; q++) {
+            const int nt = q ? nt1 : nt0;
+            if (nt == 0) break;
+            const uint ts0 = g0 + q * 16;
+            auto tOut = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(my_out, dextents<int32_t, 2>(DEC_M, 16));
+            if (q) cT1.store(tOut); else cT0.store(tOut);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (!SITU) {
+                device half * yd = (device half *) (A + a.out_off);
+                const uint r4 = (lane % 4) * 4;
+                for (uint pass = 0; pass < 2; ++pass) {
+                    const uint t = (lane / 4) + pass * 8;
+                    if (t < uint(nt)) {
+                        const float4 v = *(threadgroup const float4 *) (my_out + t * DEC_M + r4);
+                        *(device half4 *) (yd + (ulong) (as0 + ts0 + t) * a.ldo + cb * DEC_M + r4) = half4(v);
+                    }
+                }
+            } else {
+                device half * act = (device half *) (A + a.out_off);
+                const uint t = lane / 2, r4 = (lane & 1) * 4;
+                if (t < uint(nt)) {
+                    const float4 gt = *(threadgroup const float4 *) (my_out + t * DEC_M + r4);
+                    const float4 up = *(threadgroup const float4 *) (my_out + t * DEC_M + 8 + r4);
+                    const float4 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
+                    const float4 o = (A[a.aw_off + as0 + ts0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+                    *(device half4 *) (act + (ulong) (as0 + ts0 + t) * FF + cb * 8 + r4) = half4(o);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+#define MOE_RG(NSG, ty, WT) \
+    template [[host_name("k_moe_dec_rg" #NSG "_gu_" ty)]] kernel void k_moe_dec_rg<NSG, WT, 1>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort); \
+    template [[host_name("k_moe_dec_rg" #NSG "_dn_" ty)]] kernel void k_moe_dec_rg<NSG, WT, 0>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+MOE_RG(1, "q4k", 12) MOE_RG(1, "q8_0", 8) MOE_RG(1, "q5_0", 6)
+MOE_RG(2, "q4k", 12) MOE_RG(2, "q8_0", 8) MOE_RG(2, "q5_0", 6)
+MOE_RG(4, "q4k", 12) MOE_RG(4, "q8_0", 8) MOE_RG(4, "q5_0", 6)
+
 #pragma clang fp contract(off) reassociate(off)
 template <int M>
 inline void bf16_dec_batch(device const uchar * const * wp, constant HSeg & S, device float * A,

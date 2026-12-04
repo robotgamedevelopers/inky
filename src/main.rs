@@ -9939,10 +9939,20 @@ fn main() {
             let eng = Engine::load(&o.model, 4096);
             let lane = Lane::new(&eng);
             let eng = eng.on(&lane);
-            if std::env::var("INK_KB_DEC").is_ok() {
-                for t in [1, 32, 64, 65, 96, 128] {
-                    let (gd, gm, h) = eng.kbench_dec(t);
-                    println!("dec t={t:>3}: dense {gd:6.1} GB/s, experts {gm:6.1} GB/s, outputs {h:016x}");
+            if let Ok(v) = std::env::var("INK_KB_DEC") {
+                // INK_KB_DEC=16,20,24 lists the tokens per expert (empty or 1: the default sweep); INK_KB_EXPERTS=8,48
+                // the distinct experts each width routes to (default 8)
+                let list = |s: &str| -> Vec<usize> { s.split(',').filter_map(|x| x.trim().parse().ok()).collect() };
+                let ts = match list(&v) {
+                    l if l.is_empty() || l == [1] => vec![1, 32, 64, 65, 96, 128],
+                    l => l,
+                };
+                let nxs = std::env::var("INK_KB_EXPERTS").map(|s| list(&s)).unwrap_or_else(|_| vec![8]);
+                for &nx in &nxs {
+                    for &t in &ts {
+                        let (gd, gm, h) = eng.kbench_dec(t, nx);
+                        println!("dec t={t:>3} x{nx:>3} experts: dense {gd:6.1} GB/s, experts {gm:6.1} GB/s, outputs {h:016x}");
+                    }
                 }
                 return;
             }
