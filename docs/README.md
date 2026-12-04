@@ -145,7 +145,7 @@ on Apple M5 Macs: Rust host + hand-fused Metal kernels, reading the LM Studio GG
 
 ## Results
 
-Correct cards per hour on real coding cards, against stock llama.cpp on the same cards: see [PERFORMANCE.md](PERFORMANCE.md).
+Correct cards per hour on real coding cards: see [PERFORMANCE.md](PERFORMANCE.md).
 
 **Correctness.** Logits are checked against llama.cpp (`tools/ref_logits.cpp` dumps the reference; `tests/ci.sh` enforces exact argmax agreement and worst KL <= 0.01 via `inky check`):
 58/58 argmax agreement on the short prompt's decode path, 24/24 across the checked positions after a batched
