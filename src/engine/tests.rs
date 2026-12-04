@@ -8520,7 +8520,7 @@ fn prefill_span_through_checkpoint_keeps_the_split_state_bit_for_bit_on_m5() {
                 .enumerate()
                 .map(|(k, &(_, end, _))| (0..(end + 2) as u32).map(|i| 60 + k as u32 * 37 + ((i * (13 + 2 * k as u32)) % 500)).collect())
                 .collect();
-            let other: Vec<u32> = (0..202u32).map(|i| 90 + ((i * 17) % 500)).collect();
+            let other: Vec<u32> = (0..102u32).map(|i| 90 + ((i * 17) % 500)).collect();
             let dec_toks: Vec<u32> = (0..200u32).map(|i| 30 + ((i * 11) % 500)).collect();
             let mk = |t: &[u32], pre: usize, len: usize| {
                 let l = Lane::new_blocked(&eng, ctx);
@@ -8531,7 +8531,7 @@ fn prefill_span_through_checkpoint_keeps_the_split_state_bit_for_bit_on_m5() {
             };
             let r: Vec<Lane> = lanes_spec.iter().zip(&toks).map(|(&(p0, end, _), t)| mk(t, p0, end + 2)).collect();
             let m: Vec<Lane> = lanes_spec.iter().zip(&toks).map(|(&(p0, end, _), t)| mk(t, p0, end + 2)).collect();
-            let (r_o, m_o) = (mk(&other, 0, 202), mk(&other, 0, 202));
+            let (r_o, m_o) = (mk(&other, 0, 102), mk(&other, 0, 102));
             let (r_d, m_d) = (mk(&dec_toks, 128, 130), mk(&dec_toks, 128, 130));
 
             // Split: step j runs part j of every lane (the spans stop at each checkpoint) and the state there is read.
@@ -8549,7 +8549,7 @@ fn prefill_span_through_checkpoint_keeps_the_split_state_bit_for_bit_on_m5() {
                     members.iter().map(|&k| Span { lane: &r[k], p0: parts[k][j].0, t: parts[k][j].1 - parts[k][j].0 }).collect();
                 let mut mask: Vec<bool> = members.iter().map(|&k| parts[k][j].2 == StateAt::End).collect();
                 if j == 0 {
-                    spans.push(Span { lane: &r_o, p0: 0, t: 200 });
+                    spans.push(Span { lane: &r_o, p0: 0, t: 100 });
                     mask.push(true);
                 }
                 let cb = eng.gpu.cmd();
@@ -8578,7 +8578,7 @@ fn prefill_span_through_checkpoint_keeps_the_split_state_bit_for_bit_on_m5() {
                 spans.push(Span { lane: &m_d, p0: 128, t: 1 });
             }
             spans.extend(m.iter().zip(&lanes_spec).map(|(l, &(p0, end, _))| Span { lane: l, p0, t: end - p0 }));
-            spans.push(Span { lane: &m_o, p0: 0, t: 200 });
+            spans.push(Span { lane: &m_o, p0: 0, t: 100 });
             let keeps: Vec<(usize, usize)> = lanes_spec
                 .iter()
                 .zip(&ckpts)

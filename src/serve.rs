@@ -17810,7 +17810,7 @@ mod tests {
     fn serve_prefill_through_checkpoints_matches_the_split_token_for_token_on_m5() {
         let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
         assert!(std::path::Path::new(&model).exists(), "model not found at {model}");
-        let run = |kv8: bool, through: bool| -> (Vec<Vec<u32>>, u64, u64) {
+        let run = |kv8: bool, through: bool| -> (Vec<Vec<u32>>, Vec<usize>) {
             crate::engine::EXACT.store(!kv8, Ordering::Relaxed);
             crate::engine::KV8.store(kv8, Ordering::Relaxed);
             crate::engine::KV4.store(false, Ordering::Relaxed);
@@ -17864,13 +17864,13 @@ mod tests {
                         Job::new(seq, Instant::now(), toks, n, 0.0, 0, 1.0, 1, 0, 0.0, 0, out, admission.try_acquire().unwrap());
                     (job, events)
                 };
-                let collect = |events: &JobEvents| -> Vec<u32> {
+                let collect = |events: &JobEvents| -> (Vec<u32>, usize) {
                     let mut toks = Vec::new();
                     loop {
                         match events.recv_timeout(Duration::from_secs(300)).unwrap() {
                             Ev::Tok(t) => toks.push(t),
                             Ev::Alive => {}
-                            Ev::Done { .. } => return toks,
+                            Ev::Done { cached, .. } => return (toks, cached),
                             Ev::Err(e) | Ev::Failed(e) => panic!("request failed: {e}"),
                         }
                     }
@@ -17879,8 +17879,8 @@ mod tests {
                 let (j2, e2) = job(2, b1, 24);
                 jtx.send(j1).unwrap();
                 jtx.send(j2).unwrap();
-                let t1 = collect(&e1);
-                let t2 = collect(&e2);
+                let (t1, k1) = collect(&e1);
+                let (t2, k2) = collect(&e2);
                 // The next turn: the first prompt, its reply, and a follow-up message.
                 let mut a2 = a1;
                 a2.extend_from_slice(&t1);
@@ -17889,10 +17889,10 @@ mod tests {
                 let (j4, e4) = job(4, c1, 24);
                 jtx.send(j3).unwrap();
                 jtx.send(j4).unwrap();
-                let t3 = collect(&e3);
-                let t4 = collect(&e4);
+                let (t3, k3) = collect(&e3);
+                let (t4, k4) = collect(&e4);
                 drop(jtx);
-                vec![t1, t2, t3, t4]
+                (vec![t1, t2, t3, t4], vec![k1, k2, k3, k4])
             });
             let live = Arc::new(LiveCounters::default());
             live.enable();
@@ -17918,20 +17918,17 @@ mod tests {
                 false,
                 None,
             );
-            let toks = client.join().unwrap();
-            let mut snap = serde_json::Map::new();
-            live.insert_steps(&mut snap);
-            let n = |k: &str| snap.get(k).and_then(Value::as_u64).unwrap_or(0);
-            (toks, n("reuse_start_matches_total"), n("reuse_cached_tokens_total"))
+            client.join().unwrap()
         };
         for kv8 in [false, true] {
             let mode = if kv8 { "kv8" } else { "exact" };
-            let (split, split_matches, split_cached) = run(kv8, false);
-            let (thr, thr_matches, thr_cached) = run(kv8, true);
+            let (split, split_cached) = run(kv8, false);
+            let (thr, thr_cached) = run(kv8, true);
             eprintln!(
-                "[ckpt_through_serve_m5] {mode}: split starts matched {split_matches} ({split_cached} tokens), through {thr_matches} ({thr_cached} tokens); split {split:?}; through {thr:?}"
+                "[ckpt_through_serve_m5] {mode}: cached prompt tokens split {split_cached:?}, through {thr_cached:?}; split {split:?}; through {thr:?}"
             );
-            assert!(thr_cached >= 2496 && thr_cached == split_cached, "{mode}: the next turn resumes from the same start");
+            assert!(thr_cached[2] >= 2496, "{mode}: the next turn resumes from the start kept at 2496: {thr_cached:?}");
+            assert_eq!(thr_cached, split_cached, "{mode}: every request resumes from the same start");
             for (k, (a, b)) in split.iter().zip(&thr).enumerate() {
                 assert_eq!(a.len(), 24, "{mode}: request {} reply", k + 1);
                 assert_eq!(a, b, "{mode}: request {} tokens differ when spans run through checkpoints", k + 1);
