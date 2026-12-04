@@ -1681,6 +1681,9 @@
      ("sbi-lora-reviewer" "A separate reviewer LoRA beside the coder LoRA on one base, chosen per request (coder lanes and reader lanes), trained on reader findings that led to fixes plus clean passes")
      ("sbi-lora-grpo" "Real RL (GRPO, verifiable rewards) on short verifiable tasks locally, or on rented GPUs only if Glenn asks")
      ("sbi-b1-drafter" "B=1 decode fast path, and a batched neural drafter (DSpark as tested lost: 2.9% acceptance)")
+     ("sbi-per-card-verdicts" "sprint-bench's bench writes each card's verdict as it finishes (a line per card beside the final report), so an arm stopped early keeps its pass rate (found 2026-12-04: the M4 arm passed its $25 cap with 48 of 68 cards done and no verdicts written until the end)")
+     ("sbi-arm-cost-cap" "A per-arm cost cap enforced automatically: a watcher reads each arm's measured token cost and stops new cards when the cap is reached, in-flight cards finishing and the rest recorded as skipped (written and tested 2026-12-04 as a local bench_trial.py patch; not yet in sprint-bench)")
+     ("sbi-roadmap-markers" "docs/ROADMAP.md gets marker pairs for the anchor and card-data areas (found 2026-12-04: without them nova-roadmap render refuses, so the page cannot be regenerated)")
      )
    :columns (("done" "done"))
    :cells (
@@ -1704,6 +1707,9 @@
      ("sbi-lora-reviewer" "done" "t-sbi-lora-reviewer")
      ("sbi-lora-grpo" "done" "t-sbi-lora-grpo")
      ("sbi-b1-drafter" "done" "t-sbi-b1-drafter")
+     ("sbi-per-card-verdicts" "done" "t-sbi-per-card-verdicts")
+     ("sbi-arm-cost-cap" "done" "t-sbi-arm-cost-cap")
+     ("sbi-roadmap-markers" "done" "t-sbi-roadmap-markers")
      ))
   (:id "anchor" :type :roadmap :title "The anchor: a proven baseline to clip in to (2026-12-03)"
    :rows (("anchor-build" "The anchor build: one commit of sprint-bench/fast with #274, #271 and #276 landed")
@@ -1828,4 +1834,10 @@
    :note "Decided 2026-12-03 (Glenn asked; Rowan decided yes, separate). Why: a coder is rewarded for finishing with less work and a reviewer for thorough scepticism; one adapter trained on both blurs them, while two adapters on one base cost almost nothing and are chosen per lane. Data: nova-sprint reader findings that led to a fix and prax review threads (positives), plus diffs readers passed that held up (negatives), so it does not learn to always find something; training repos from the public allowlist only. Order: after the coder RFT adapter shows a gain. Measure: precision and recall on held-out cards with planted defects and clean controls, then correct cards/h with the reviewer adapter in reader lanes.")
   (:id "t-sbi-lora-grpo" :type :task :title "GRPO with verifiable rewards" :state :todo
    :note "Added 2026-12-03. Why: the real thing harness-hub did. Locally only on short verifiable tasks (minutes, not hours), with both M5s rolling out and the studio training; at scale only on rented GPUs, and only when Glenn asks for them.")
+  (:id "t-sbi-per-card-verdicts" :type :task :title "bench writes each card's verdict as it finishes" :state :todo
+   :note "Rowan, 2026-12-04, MiniMax trial on the sprint-bench set. sprint-bench/bench.py writes its report once at the end; killing a run loses every verdict. Local patch (bench_trial.py): append a JSON line per card to <out>.jsonl as each finishes. Upstream it into sprint-bench.")
+  (:id "t-sbi-arm-cost-cap" :type :task :title "A per-arm cost cap enforced automatically" :state :todo
+   :note "Rowan, 2026-12-04. M4 cost about $0.43 a card against a $25 cap and passed it at 48 of 68 cards. Local patch: costwatch.sh reads token usage from the harness events and touches a stop file at the cap; bench_trial.py skips cards that have not started once it exists (recorded skipped-cost-cap). Tested with a pre-existing stop file; needs the per-card verdicts row first. Upstream both into sprint-bench.")
+  (:id "t-sbi-roadmap-markers" :type :task :title "docs/ROADMAP.md marker pairs for the anchor and card-data areas" :state :todo
+   :note "Rowan, 2026-12-04. The page carries 27 marker pairs and :page lists 29 roadmaps; nova-roadmap render refuses until anchor and card-data have pairs in their :page order. Fix later.")
   (:id "t-sbi-b1-drafter" :type :task :title "B=1 decode fast path, and a batched neural drafter (DSpark as tested lost: 2.9% acceptance)" :state :todo)))
