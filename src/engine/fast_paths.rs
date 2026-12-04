@@ -408,6 +408,7 @@ pub struct EnvFlags {
     /// `INK_TC_ATTN_DEC=0`: the explicit opt-out of tensor-core decode attention (on by default).
     pub tc_attn_dec_off: bool,
     pub old_moe_dec: bool,
+    pub old_moe_rg: bool,
     pub old_mixb: bool,
     pub generic_moe: bool,
     pub tc_exp2: bool,
@@ -439,6 +440,8 @@ impl EnvFlags {
             tc_exp2: on("INK_TC_EXP2"),
             tc_lazy_rescale: on("INK_TC_LAZY_RESCALE"),
             prefill_ckpt_split: on("INK_PREFILL_CKPT_SPLIT"),
+            tc_attn_dec: on("INK_TC_ATTN_DEC"),
+            old_moe_rg: on("INK_OLD_MOE_RG"),
         }
     }
     pub fn from_process() -> EnvFlags {
@@ -550,7 +553,7 @@ pub struct Report {
 }
 
 /// Every id the report can carry (`INK_FAST_PATH_OPT_OUT` accepts these).
-pub const IDS: [&str; 23] = [
+pub const IDS: [&str; 24] = [
     "mpp_tensor",
     "hgemm",
     "tc_prefill_attn",
@@ -565,6 +568,7 @@ pub const IDS: [&str; 23] = [
     "batched_mix",
     "moe_prefill_specialised",
     "moe_decode_specialised",
+    "moe_decode_rg",
     "tc_attn_row_blocks",
     "sparse_topk",
     "sparse_prefill",
@@ -712,6 +716,29 @@ pub fn report(i: &Inputs) -> Report {
         }
     };
     paths.push(decode_moe);
+    // class 1 (1..=64 tokens per expert) of the grouped decode on the register-fed kernels (`Engine::moe_rg_on`)
+    const RG_WHAT: &str = "register-fed MoE decode (1..=64 tokens per expert)";
+    let rg = if !grouped_moe_decode_gate(i.hgemm, env.old_moe_dec).is_on() {
+        path("moe_decode_rg", RG_WHAT, Gate::Off(OffKind::Mode, "grouped MoE decode is off (grouped_moe_decode)"))
+    } else if env.old_moe_rg {
+        path("moe_decode_rg", RG_WHAT, Gate::Off(OffKind::OptOut, "INK_OLD_MOE_RG"))
+    } else {
+        let none = |ty: u32, situ: bool| match crate::engine::moe_dec_rg_kernel(crate::engine::MOE_RG_NSG, ty, situ) {
+            Some(_) => "",
+            None => "-",
+        };
+        match generic_formats(&i.expert_types, none, "-") {
+            None => path("moe_decode_rg", RG_WHAT, Gate::On),
+            Some(fmts) => FastPath {
+                id: "moe_decode_rg",
+                what: RG_WHAT,
+                on: false,
+                kind: Some(OffKind::Missing),
+                reason: Some(format!("no register-fed decode MoE kernel for experts {fmts}")),
+            },
+        }
+    };
+    paths.push(rg);
     paths.push(path(
         "tc_attn_row_blocks",
         "16 query rows per tensor-core attention threadgroup",
@@ -1089,7 +1116,7 @@ mod tests {
         i.hgemm = false;
         let r = report(&i);
         assert_eq!(off(&r, "mpp_tensor"), (OffKind::OptOut, "--no-mpp".into()));
-        for id in ["hgemm", "tc_prefill_attn", "tail_trim", "grouped_moe_decode", "moe_prefill_specialised", "moe_decode_specialised"] {
+        for id in ["hgemm", "tc_prefill_attn", "tail_trim", "grouped_moe_decode", "moe_prefill_specialised", "moe_decode_specialised", "moe_decode_rg"] {
             assert_eq!(off(&r, id).0, OffKind::Mode, "{id}");
         }
     }
@@ -1123,7 +1150,8 @@ mod tests {
     fn dev_switches_are_named_opt_outs() {
         let mut i = Inputs::serve_default();
         i.env = EnvFlags::read(|name| {
-            matches!(name, "INK_NO_TC_ATTN" | "INK_OLD_MOE_DEC" | "INK_OLD_MIXB" | "INK_GENERIC_MOE").then(|| "1".to_string())
+            matches!(name, "INK_NO_TC_ATTN" | "INK_OLD_MOE_DEC" | "INK_OLD_MIXB" | "INK_GENERIC_MOE" | "INK_OLD_MOE_RG")
+                .then(|| "1".to_string())
         });
         i.no_grp_dec = true;
         i.no_grp_moe = true;
@@ -1136,6 +1164,7 @@ mod tests {
             ("decode_gemm", "INK_OLD_MOE_DEC"),
             ("batched_mix", "INK_OLD_MIXB"),
             ("moe_prefill_specialised", "INK_GENERIC_MOE"),
+            ("moe_decode_rg", "INK_OLD_MOE_RG"),
             ("grouped_decode_attn", "INK_NO_GRP_DEC"),
             ("grouped_moe_tiles", "INK_NO_GRP_MOE"),
             ("tail_trim", "INK_NO_TAIL"),
@@ -1186,6 +1215,13 @@ mod tests {
         assert!(!why.contains("Q4_K") && !why.contains("Q8_0") && !why.contains("Q5_0"), "{why}");
         let (_, why) = off(&r, "moe_prefill_specialised");
         assert!(why.contains("Q3_K") && !why.contains("NV4"), "prefill has NV4 kernels: {why}");
+        // the register-fed decode kernels: Q4_K, Q8_0, Q5_0 only (a layer's other parts keep the sg4 kernels)
+        let (kind, why) = off(&r, "moe_decode_rg");
+        assert_eq!(kind, OffKind::Missing);
+        assert!(why.contains("gate/up NV4") && why.contains("down NV4") && why.contains("gate/up Q3_K"), "{why}");
+        assert!(!why.contains("Q4_K") && !why.contains("Q8_0") && !why.contains("Q5_0"), "{why}");
+        i.expert_types = vec![(T_Q4_K, T_Q8_0), (T_Q4_K, T_Q5_0)];
+        assert!(on(&report(&i), "moe_decode_rg"));
         i.expert_types = vec![(T_MX8, T_MX8)];
         assert!(on(&report(&i), "moe_prefill_specialised"));
     }

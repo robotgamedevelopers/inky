@@ -620,7 +620,7 @@ struct TopkRouteDecArgs {
     float wscale; uint perm_off, inv_off, aw_off;
     uint ind_off, gu_y, dn_y, no_grp;
     uint tiles_off[NTC_DEC];
-    uint pad0, pad1;
+    uint gu_y1, dn_y1;      // class 1's column threadgroups (gu_y, dn_y over the register-fed kernel's blocks per threadgroup)
 };
 kernel void k_moe_topk_route_dec(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                                  constant TopkRouteDecArgs & a [[buffer(5)]],
@@ -654,9 +654,9 @@ kernel void k_moe_topk_route_dec(device const uchar * PB [[buffer(1)]], device f
         if (tid == 0) {
             device uint * ind = (device uint *) (A + a.ind_off);
             ind[0] = 0;                 ind[1] = 0; ind[2] = 1; ind[3] = 0;
-            ind[4] = n ? a.gu_y : 0;    ind[5] = n; ind[6] = 1; ind[7] = n;
+            ind[4] = n ? a.gu_y1 : 0;   ind[5] = n; ind[6] = 1; ind[7] = n;
             ind[8] = 0;                 ind[9] = 0; ind[10] = 1; ind[11] = 0;
-            ind[12] = n ? a.dn_y : 0;   ind[13] = n; ind[14] = 1; ind[15] = n;
+            ind[12] = n ? a.dn_y1 : 0;  ind[13] = n; ind[14] = 1; ind[15] = n;
         }
         return;
     }
@@ -676,8 +676,8 @@ kernel void k_moe_topk_route_dec(device const uchar * PB [[buffer(1)]], device f
         }
         device uint * ind = (device uint *) (A + a.ind_off);
         for (int c = 0; c < NTC_DEC; c++) {
-            ind[c * 4 + 0] = ts[c] ? a.gu_y : 0; ind[c * 4 + 1] = ts[c]; ind[c * 4 + 2] = 1; ind[c * 4 + 3] = ts[c];
-            ind[4 * NTC_DEC + c * 4 + 0] = ts[c] ? a.dn_y : 0; ind[4 * NTC_DEC + c * 4 + 1] = ts[c]; ind[4 * NTC_DEC + c * 4 + 2] = 1; ind[4 * NTC_DEC + c * 4 + 3] = ts[c];
+            ind[c * 4 + 0] = ts[c] ? (c ? a.gu_y1 : a.gu_y) : 0; ind[c * 4 + 1] = ts[c]; ind[c * 4 + 2] = 1; ind[c * 4 + 3] = ts[c];
+            ind[4 * NTC_DEC + c * 4 + 0] = ts[c] ? (c ? a.dn_y1 : a.dn_y) : 0; ind[4 * NTC_DEC + c * 4 + 1] = ts[c]; ind[4 * NTC_DEC + c * 4 + 2] = 1; ind[4 * NTC_DEC + c * 4 + 3] = ts[c];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2077,9 +2077,9 @@ template [[host_name("k_moe_dec_sg4_4k_dn_q6k")]]  kernel void k_moe_dec_sg<4, t
 // (two 16-token accumulators); tiles of 33..64 tokens make a second pass for tokens 32..63. Each accumulator runs the
 // same `matmul2d(16, 16, 128)` over the same k steps, in the same order, on the same dequantized halves as
 // `k_moe_dec_sg4*`, and the epilogue is the same code, so the output is bit-identical
-// (`decode_moe_rg_kernels_match_sg4_bit_for_bit`).
-// Right-input layout of `matmul2d(16, 16, 128, false, true)` at simdgroup scope on M5 (checked on the GPU by
-// `decode_moe_rg_right_input_layout_is_the_one_assumed`): lane L holds rows r0 = ((L >> 1) & 3) | ((L >> 4) << 2) and
+// (`decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit`).
+// Right-input layout of `matmul2d(16, 16, 128, false, true)` at simdgroup scope on M5 (read on an M5 Pro with
+// `get_multidimensional_index`; any other layout fails the parity test): lane L holds rows r0 = ((L >> 1) & 3) | ((L >> 4) << 2) and
 // r0 + 8 at k = kb + 16 m + i, kb = (L & 1) * 4 + ((L >> 3) & 1) * 8, m = 0..7, i = 0..3; element m * 8 + s * 4 + i is
 // row r0 + 8 s. For gate/up, row r0 of the block is gate row cb * 8 + r0 and row r0 + 8 the matching up row.
 struct RgRaw { uint q[2][8]; half d[2][4]; };

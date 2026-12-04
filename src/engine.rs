@@ -321,6 +321,13 @@ pub(crate) fn moe_sg_kernel_for(cls: usize, wtype: u32, situ: bool, generic: boo
     NAMES[cls][situ as usize][ty]
 }
 
+/// The grouped decode's class 1 takes the register-fed kernels (`k_moe_dec_rg*`) unless `INK_OLD_MOE_RG=1` (developer A/B
+/// of the bit-identical sg4 kernels); the fast-path report reads the same switch.
+fn moe_rg_on() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OLD.get_or_init(|| switches::env("INK_OLD_MOE_RG"))
+}
+
 /// `INK_GENERIC_MOE=1`: the prefill MoE takes the generic kernel (developer A/B of [`moe_sg_kernel`]).
 fn generic_moe_forced() -> bool {
     static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -354,6 +361,43 @@ pub(crate) fn moe_dec_sg4_kernel(wtype: u32, situ: bool) -> &'static str {
         (false, T_Q6_K) => "k_moe_dec_sg4_4k_dn_q6k",
         _ => "k_moe_dec_sg4_4k",
     }
+}
+/// Simdgroups per threadgroup of the compiled `k_moe_dec_rg<NSG>_*` kernels (each simdgroup one 16-row block).
+pub const MOE_RG_NSGS: [usize; 3] = [1, 2, 4];
+/// The ones the grouped decode dispatches.
+pub const MOE_RG_NSG: usize = 1;
+
+/// The register-fed kernels one layer's grouped decode takes for class 1, gate/up and down apart (`None`: the sg4 kernel).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MoeRgDec {
+    pub gu: Option<&'static str>,
+    pub dn: Option<&'static str>,
+}
+impl MoeRgDec {
+    pub fn pick(on: bool, gu_ty: u32, dn_ty: u32) -> Self {
+        if !on {
+            return Self::default();
+        }
+        Self { gu: moe_dec_rg_kernel(MOE_RG_NSG, gu_ty, true), dn: moe_dec_rg_kernel(MOE_RG_NSG, dn_ty, false) }
+    }
+}
+
+/// The register-fed MoE decode kernel (`k_moe_dec_rg`, prefill.metal) for `nsg` blocks per threadgroup, experts of type
+/// `wtype`, gate/up (`situ`) or down; `None` for the formats it is not compiled for (those keep `moe_dec_sg4_kernel`).
+pub(crate) fn moe_dec_rg_kernel(nsg: usize, wtype: u32, situ: bool) -> Option<&'static str> {
+    const NAMES: [[[&str; 3]; 2]; 3] = [
+        [["k_moe_dec_rg1_dn_q4k", "k_moe_dec_rg1_dn_q8_0", "k_moe_dec_rg1_dn_q5_0"], ["k_moe_dec_rg1_gu_q4k", "k_moe_dec_rg1_gu_q8_0", "k_moe_dec_rg1_gu_q5_0"]],
+        [["k_moe_dec_rg2_dn_q4k", "k_moe_dec_rg2_dn_q8_0", "k_moe_dec_rg2_dn_q5_0"], ["k_moe_dec_rg2_gu_q4k", "k_moe_dec_rg2_gu_q8_0", "k_moe_dec_rg2_gu_q5_0"]],
+        [["k_moe_dec_rg4_dn_q4k", "k_moe_dec_rg4_dn_q8_0", "k_moe_dec_rg4_dn_q5_0"], ["k_moe_dec_rg4_gu_q4k", "k_moe_dec_rg4_gu_q8_0", "k_moe_dec_rg4_gu_q5_0"]],
+    ];
+    let n = MOE_RG_NSGS.iter().position(|&x| x == nsg)?;
+    let ty = match wtype {
+        T_Q4_K => 0,
+        T_Q8_0 => 1,
+        T_Q5_0 => 2,
+        _ => return None,
+    };
+    Some(NAMES[n][situ as usize][ty])
 }
 pub const MAX_SPLIT: usize = 256;
 /// Maximum decode lanes grouped onto one shared-KV tile read in `k_attn_grp_dec`.
@@ -498,6 +542,12 @@ pub const KERNELS: &[&str] = &[
     "k_moe_dec_sg4_4k_dn_q5_0",
     "k_moe_dec_sg4_4k_dn_q8_0",
     "k_moe_dec_sg4_4k_dn_q6k",
+    "k_moe_dec_rg1_gu_q4k",
+    "k_moe_dec_rg1_gu_q8_0",
+    "k_moe_dec_rg1_gu_q5_0",
+    "k_moe_dec_rg1_dn_q4k",
+    "k_moe_dec_rg1_dn_q8_0",
+    "k_moe_dec_rg1_dn_q5_0",
     "k_ctrl_gf",
     "k_moe_route3",
     "k_moe_topk_route3",
@@ -1442,7 +1492,9 @@ struct TopkRouteDecArgs {
     dn_y: u32,
     no_grp: u32,
     tiles_off: [u32; NTC_DEC],
-    pad: [u32; 2],
+    /// class 1's column threadgroups: `gu_y` / `dn_y` over the register-fed kernel's blocks per threadgroup
+    gu_y1: u32,
+    dn_y1: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -5465,11 +5517,9 @@ impl Engine {
                 pad1: 0,
             };
             let rg: usize = std::env::var("INK_MOE_RG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let ty = match w.ty { T_Q4_K => "q4k", T_Q8_0 => "q8_0", T_Q5_0 => "q5_0", _ => "" };
             let blocks = if situ { FF / 8 } else { E / 16 };
-            if cls == 1 && rg > 0 && !ty.is_empty() {
-                let kname = format!("k_moe_dec_rg{rg}_{}_{ty}", if situ { "gu" } else { "dn" });
-                e.pso(&self.gpu.pso(&kname));
+            if let Some(kname) = moe_dec_rg_kernel(rg, w.ty, situ).filter(|_| cls == 1) {
+                e.pso(&self.gpu.pso(kname));
                 e.bytes(&g, 5);
                 e.dispatch((blocks / rg, nx, 1), 32 * rg);
                 e.barrier();
@@ -10611,6 +10661,8 @@ impl Engine {
         let grp_moe_dec = Self::want_decode_sized(dec, self.verify_record.get(), n)
             && fast_paths::grouped_moe_decode_gate(self.hgemm, old_moe_dec).is_on();
         let dec_tl_offs = if self.no_grp_moe.get() { [b.tl[0], b.sk] } else { b.tl };
+        // class 1 (1..=64 tokens per expert) of the grouped decode: the register-fed kernels where compiled for the format
+        let rg_dec = MoeRgDec::pick(moe_rg_on(), l.gu.ty, l.dn.ty);
         if grp_moe_dec {
             let no_grp = self.no_grp_moe.get();
             let tra = TopkRouteDecArgs {
@@ -10627,7 +10679,8 @@ impl Engine {
                 dn_y: (E / 16) as u32,
                 no_grp: no_grp as u32,
                 tiles_off: dec_tl_offs,
-                pad: [0; 2],
+                gu_y1: (FF / 8 / rg_dec.gu.map_or(1, |_| MOE_RG_NSG)) as u32,
+                dn_y1: (E / 16 / rg_dec.dn.map_or(1, |_| MOE_RG_NSG)) as u32,
             };
             self.go(e, C_TOPK, "k_moe_topk_route_dec", &tra, (1, 1, 1), 1024);
         } else if use_fused_topk_route3(self.hgemm, n) {
@@ -10733,7 +10786,11 @@ impl Engine {
                 let cls_start = if self.no_grp_moe.get() || n <= 64 { 1 } else { 0 };
                 if self.skip.get() & (1 << C_GU) == 0 {
                     for (c, (name, _, tg)) in MOE_DEC_CLS.iter().enumerate().skip(cls_start) {
-                        let kname = if c == 1 { moe_dec_sg4_kernel(l.gu.ty, true) } else { *name };
+                        let (kname, tg) = match (c, rg_dec.gu) {
+                            (1, Some(rg)) => (rg, 32 * MOE_RG_NSG),
+                            (1, None) => (moe_dec_sg4_kernel(l.gu.ty, true), *tg),
+                            _ => (*name, *tg),
+                        };
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32,
                             w_hi: (l.gu.off >> 32) as u32,
@@ -10758,13 +10815,17 @@ impl Engine {
                         };
                         e.pso(&self.gpu.pso(kname));
                         e.bytes(&g, 5);
-                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
+                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, tg);
                     }
                     e.barrier();
                 }
                 if self.skip.get() & (1 << C_DOWN) == 0 {
                     for (c, (name, _, tg)) in MOE_DEC_CLS.iter().enumerate().skip(cls_start) {
-                        let kname = if c == 1 { moe_dec_sg4_kernel(l.dn.ty, false) } else { *name };
+                        let (kname, tg) = match (c, rg_dec.dn) {
+                            (1, Some(rg)) => (rg, 32 * MOE_RG_NSG),
+                            (1, None) => (moe_dec_sg4_kernel(l.dn.ty, false), *tg),
+                            _ => (*name, *tg),
+                        };
                         let d = MoeGemmHArgs {
                             w_lo: l.dn.off as u32,
                             w_hi: (l.dn.off >> 32) as u32,
@@ -10789,7 +10850,7 @@ impl Engine {
                         };
                         e.pso(&self.gpu.pso(kname));
                         e.bytes(&d, 5);
-                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC_DEC + c * 4) * 4, *tg);
+                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC_DEC + c * 4) * 4, tg);
                     }
                     e.barrier();
                 }
