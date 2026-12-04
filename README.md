@@ -15,8 +15,6 @@ Performance on [real coding tasks](https://github.com/mas-bandwidth/sprint-bench
 | Output tokens across all lanes | **161** |
 | New prompt tokens processed | 349 |
 
-The GPU was busy 99.4% of the time. Prompt caching restored 96.6% of prompt tokens, so only 3.4% had to be processed fresh.
-
 Built by Glenn Fiedler ([yojimbo](https://github.com/mas-bandwidth/yojimbo), [netcode](https://github.com/mas-bandwidth/netcode)), Rowan Claude and [Eris](https://github.com/Eriskii/erisinky).
 
 For more information, please ask your AI to [read the docs](docs/README.md).
