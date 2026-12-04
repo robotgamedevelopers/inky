@@ -91,6 +91,7 @@ for m5_test in \
     engine::kv8_tc_tests::tc_prefill_softmax_reorderings_stay_within_float_rounding_of_the_exact_order \
     engine::kv8_tc_tests::tc_prefill_softmax_microbench \
     engine::tests::kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5 \
+    engine::tests::mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on_m5 \
     engine::tests::sparse_topk_layer2_step_encoded_ahead_matches_step_by_step_on_m5 \
     engine::tests::sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5 \
     engine::tests::sub4bit_quant_metal_kernels_match_cpu_and_save_bytes \

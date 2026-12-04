@@ -2,7 +2,9 @@
 \* One frame per invocation of the step planner used by serve ("plan"), and one per step-time
 \* charge ("charge"). The workload supplies runnable and pending flags, both positions and the
 \* measured step times. The plan, wait counters and share credit on return are observations
-\* checked against the policy below (specs/CacheScheduler.tla, ServeSteps = TRUE).
+\* checked against the policy below (specs/CacheScheduler.tla, ServeSteps = TRUE). With mixed
+\* steps (INK_MIXED_STEPS, f.mixed) a prefill-phase step also carries the decoders: the abstract
+\* policy is specs/ServeMixedStep.tla, and this module binds the planner's exact slicing to it.
 EXTENDS Integers, Sequences, FiniteSets, ServeStepTraceData
 
 VARIABLE frame
@@ -38,6 +40,7 @@ Phase(f, decode, prefill) ==
 
 \* A prefill step owes a span to every prefiller at the ceiling, and at the ceiling - 1 when a
 \* decoder is at the ceiling - 1 (it reaches the ceiling in this step and runs next).
+\* In a mixed step only the decoders it leaves out count: the ones it serves do not age.
 ReserveAt(f, decode) ==
     IF \E i \in decode : f.before[i] + 1 >= f.ceiling THEN f.ceiling - 1 ELSE f.ceiling
 Owed(f, candidates, decode) == {j \in candidates : f.before[j] >= ReserveAt(f, decode)}
@@ -72,26 +75,26 @@ SumMin(f, lanes) ==
 \* With a block alignment and a budget of at least one block, whole spans go out in priority
 \* order: a lane is picked while its minimum fits the budget and still leaves one token for
 \* every owed lane behind it, and the first lane that does not fit ends the round.
-Fits(f, candidates, owed, k) ==
-    SumMin(f, Ahead(f, candidates, k) \cup {k}) + Cardinality(Behind(f, owed, k)) <= f.budget
-Picked(f, candidates, owed) ==
-    IF f.align > 0 /\ f.budget >= f.align
-    THEN {j \in candidates : \A k \in Ahead(f, candidates, j) \cup {j} : Fits(f, candidates, owed, k)}
+Fits(f, B, candidates, owed, k) ==
+    SumMin(f, Ahead(f, candidates, k) \cup {k}) + Cardinality(Behind(f, owed, k)) <= B
+Picked(f, B, candidates, owed) ==
+    IF f.align > 0 /\ B >= f.align
+    THEN {j \in candidates : \A k \in Ahead(f, candidates, j) \cup {j} : Fits(f, B, candidates, owed, k)}
     ELSE {}
 
 \* Every owed lane has a whole span: the lanes left out wait (none is owed, and none is given a
 \* shorter span), and the budget the minimums left goes to the picked lanes in order. Each earlier
 \* lane has a uniquely determined allocation; its observed span gives the residual budget, and
 \* its own equation is checked as well.
-WholeGrant(f, picked, i) ==
+WholeGrant(f, B, picked, i) ==
     LET earlier == Ahead(f, picked, i)
-        leftover == f.budget - SumMin(f, picked) - (Tokens(f, earlier) - SumMin(f, earlier))
+        leftover == B - SumMin(f, picked) - (Tokens(f, earlier) - SumMin(f, earlier))
     IN  AlignedSpan(f.pos[i], f.endPos[i], MinSpan(f, i) + leftover, f.align)
 
 \* A token grant: what is left, less one token for every owed lane behind, and at least a token.
 \* A grant of more than a block that does not finish the prompt is cut back to a block boundary.
-TokenGrant(f, candidates, owed, i) ==
-    LET left == Max(1, f.budget) - Tokens(f, Ahead(f, candidates, i))
+TokenGrant(f, B, candidates, owed, i) ==
+    LET left == Max(1, B) - Tokens(f, Ahead(f, candidates, i))
         remaining == f.endPos[i] - f.pos[i]
         grant == Min(remaining, Max(1, left - Cardinality(Behind(f, owed, i))))
     IN  IF left <= 0 THEN 0
@@ -103,27 +106,75 @@ TokenGrant(f, candidates, owed, i) ==
 \* alignment, or a budget below one block, where nothing is picked), the picked lanes keep exactly
 \* their minimum and every other lane takes a token grant in order: an owed lane is never made to
 \* wait for a block.
-PrefillSpan(f, candidates, decode, i) ==
+PrefillSpan(f, B, candidates, decode, i) ==
     LET owed == Owed(f, candidates, decode)
-        picked == Picked(f, candidates, owed)
-        whole == f.align > 0 /\ f.budget >= f.align /\ owed \subseteq picked
-    IN  IF whole THEN (IF i \in picked THEN WholeGrant(f, picked, i) ELSE 0)
+        picked == Picked(f, B, candidates, owed)
+        whole == f.align > 0 /\ B >= f.align /\ owed \subseteq picked
+    IN  IF whole THEN (IF i \in picked THEN WholeGrant(f, B, picked, i) ELSE 0)
         ELSE IF i \in picked THEN MinSpan(f, i)
-        ELSE TokenGrant(f, candidates, owed, i)
+        ELSE TokenGrant(f, B, candidates, owed, i)
 
-\* A decode step takes the first Max(1, budget) decoders in order, one token each.
-Span(f, candidates, decode, i) ==
-    IF i \notin candidates THEN 0
-    ELSE IF f.mode = "decode"
-         THEN (IF Max(1, f.budget) - Tokens(f, Ahead(f, candidates, i)) <= 0 THEN 0 ELSE 1)
-    ELSE PrefillSpan(f, candidates, decode, i)
+\* ---- Mixed steps (INK_MIXED_STEPS) ----
+\* f.mixed: this step may mix (the switch is on, no DSpark, no LoopCD lane); f.mixedSteps: the
+\* switch itself. A prefill-phase step with decoders waiting mixes when the step budget has room
+\* for the first prefiller's smallest whole span (`first_pf_min`) and more.
+\* `first_pf_min`: the oldest prefiller's smallest whole span (one token without alignment).
+FirstPfMin(f, prefill) ==
+    IF prefill = {} THEN 0
+    ELSE LET first == CHOOSE i \in prefill : \A j \in prefill \ {i} : Before(f, i, j)
+         IN  IF f.align > 0 THEN MinSpan(f, first) ELSE 1
+Mixes(f, decode, prefill) ==
+    /\ f.mixed = TRUE
+    /\ Phase(f, decode, prefill) = "prefill"
+    /\ decode # {}
+    /\ FirstPfMin(f, prefill) > 0
+    /\ f.stepBudget > FirstPfMin(f, prefill)
+\* The decoders a mixed step serves: the first stepBudget - first_pf_min in order, one row each.
+MixedDecode(f, decode, prefill) ==
+    {i \in decode : Cardinality(Ahead(f, decode, i)) < f.stepBudget - FirstPfMin(f, prefill)}
+\* The tokens of the prefillers owed a span (`urgent`): their smallest whole spans (a token each
+\* without alignment). The cap is lifted to fund them, so the cap never breaks the bound.
+RECURSIVE UrgentTokens(_, _)
+UrgentTokens(f, owed) ==
+    IF owed = {} THEN 0 ELSE
+        LET i == CHOOSE lane \in owed : TRUE
+        IN (IF f.align > 0 THEN MinSpan(f, i) ELSE 1) + UrgentTokens(f, owed \ {i})
+CapLimit(f) == IF f.prefillCap > 0 THEN f.prefillCap ELSE f.stepBudget
+\* A mixed step's prefill budget: the room the decode rows leave, cut by the cap, which never goes
+\* below first_pf_min or the owed prefillers' whole spans.
+MixedPrefillBudget(f, decode, prefill) ==
+    LET served == MixedDecode(f, decode, prefill)
+        owed == Owed(f, prefill, decode \ served)
+    IN  Min(f.stepBudget - Cardinality(served),
+            Max(CapLimit(f), Max(UrgentTokens(f, owed), FirstPfMin(f, prefill))))
+
+\* A decode step takes the first Max(1, budget) decoders in order, one token each. A mixed step
+\* gives its decoders one row each and its prefill budget to the prefillers, which are sliced
+\* exactly as in a prefill step, owing a span only for the decoders it leaves out.
+Span(f, decode, prefill, i) ==
+    CASE f.mode = "decode" ->
+            IF i \notin decode THEN 0
+            ELSE IF Max(1, f.budget) - Tokens(f, Ahead(f, decode, i)) <= 0 THEN 0 ELSE 1
+      [] f.mode = "prefill" ->
+            IF i \notin prefill THEN 0 ELSE PrefillSpan(f, f.budget, prefill, decode, i)
+      [] f.mode = "mixed" ->
+            LET served == MixedDecode(f, decode, prefill)
+            IN  IF i \in served THEN 1
+                ELSE IF i \notin prefill THEN 0
+                ELSE PrefillSpan(f, MixedPrefillBudget(f, decode, prefill), prefill, decode \ served, i)
+      [] OTHER -> 0
 
 \* The contended prefill cap (0: none) shortens only a prefill step taken while a decoder waits,
-\* and never below one token for every runnable lane.
+\* and never below one token for every runnable lane; with the mixed switch on (a step that may
+\* not mix this time) never below the owed prefillers' whole spans either. A mixed step's budget
+\* is its decode rows plus its prefill budget.
 EffectiveBudget(f, decode, prefill) ==
-    IF f.mode = "prefill" /\ decode # {} /\ f.prefillCap > 0
-    THEN Min(f.stepBudget, Max(f.prefillCap, Cardinality(decode) + Cardinality(prefill)))
-    ELSE f.stepBudget
+    CASE f.mode = "mixed" ->
+            Cardinality(MixedDecode(f, decode, prefill)) + MixedPrefillBudget(f, decode, prefill)
+      [] f.mode = "prefill" /\ decode # {} ->
+            LET urgent == IF f.mixedSteps THEN UrgentTokens(f, Owed(f, prefill, decode)) ELSE 0
+            IN  Min(f.stepBudget, Max(CapLimit(f), Max(Cardinality(decode) + Cardinality(prefill), urgent)))
+      [] OTHER -> f.stepBudget
 
 \* The bypass bound's one condition: the budget covers a token for every runnable lane. serve
 \* keeps it (it refuses more lanes than its prefill chunk, and the cap has the floor above).
@@ -135,9 +186,6 @@ ValidPlan(f) ==
         decode == {i \in lanes : f.runnable[i] /\ f.pending[i] /\ f.pos[i] >= f.endPos[i]}
         prefill == {i \in lanes : f.runnable[i] /\ f.pos[i] < f.endPos[i]}
         contended == decode # {} /\ prefill # {}
-        candidates == CASE f.mode = "decode" -> decode
-                        [] f.mode = "prefill" -> prefill
-                        [] OTHER -> {}
     IN  /\ lanes # {}
         /\ DOMAIN f.pending = lanes
         /\ \A s \in {f.before, f.after, f.pos, f.endPos, f.starts, f.spans} : DOMAIN s = lanes
@@ -145,9 +193,12 @@ ValidPlan(f) ==
         /\ f.stepBudget \in Nat /\ f.prefillCap \in Nat
         /\ f.budget = EffectiveBudget(f, decode, prefill)
         /\ f.share \in 0..100
-        /\ f.mode = Phase(f, decode, prefill)
-        \* A contended step leaves its class to be charged; otherwise the credit restarts at 0.
-        /\ f.cls = IF contended THEN f.mode ELSE "none"
+        /\ f.mixed \in BOOLEAN /\ f.mixedSteps \in BOOLEAN /\ (f.mixed => f.mixedSteps)
+        /\ f.mode = IF Mixes(f, decode, prefill) THEN "mixed" ELSE Phase(f, decode, prefill)
+        \* A contended homogeneous step leaves its class to be charged; otherwise the credit restarts
+        \* at 0. A mixed step charges nothing: the decoders ride it, so it bypasses no one, and the
+        \* cap bounds what its prefill adds to their step (specs/ServeMixedStep.tla).
+        /\ f.cls = IF contended /\ f.mode # "mixed" THEN f.mode ELSE "none"
         /\ f.creditAfter = IF contended THEN f.credit ELSE 0
         /\ \A i \in lanes :
                \* The bypass bound: no lane is ever older than the ceiling after a covered step. A
@@ -158,7 +209,7 @@ ValidPlan(f) ==
                /\ f.after[i] \in 0..(IF Covered(f, decode, prefill) THEN f.ceiling ELSE f.ceiling + 1)
                /\ f.runnable[i] \in BOOLEAN /\ f.pending[i] \in BOOLEAN
                /\ f.pos[i] \in Nat /\ f.endPos[i] \in Nat
-               /\ f.spans[i] = Span(f, candidates, decode, i)
+               /\ f.spans[i] = Span(f, decode, prefill, i)
                /\ f.starts[i] = IF f.spans[i] > 0 THEN f.pos[i] ELSE 0
                \* The counter is exact; a lane that sits out the step keeps its age, capped at
                \* the ceiling - 1.
@@ -185,7 +236,7 @@ Chained(f, g) ==
 
 ValidFrame(k) ==
     LET f == Frames[k]
-    IN  /\ f.version = 4
+    IN  /\ f.version = 5
         /\ f.seq \in Nat
         /\ f.seq = 0 => f.credit = 0
         /\ f.seq > 0 => k > 1 /\ Frames[k - 1].seq = f.seq - 1 /\ Chained(f, Frames[k - 1])

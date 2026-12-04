@@ -237,6 +237,7 @@ fn small_window_pool_keeps_enough_history_for_each_planned_prefill_and_decode() 
                         cache.finish_decode_span(&mut pools, &mut table, &mut state, pos);
                         pos += 1;
                     }
+                    ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
                 }
                 planner.complete_step();
             }
