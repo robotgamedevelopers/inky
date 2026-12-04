@@ -7484,6 +7484,14 @@ fn kv8_tc_prefill_shader_staging_and_arith_knobs_invariants() {
             "{direct} must feed int8 K/V straight into matmul2d"
         );
     }
+    // KV8 solo decode: the 3 GQA heads are the rows of one 8-row tile per K/V tile, one simdgroup per threadgroup
+    let solo = slice_kernel("k_attn_tc_dec_solo");
+    assert!(
+        solo.contains("TC_DEC_ROWS, TC_ATT_AK, HD") && solo.contains("TC_DEC_ROWS, HD, TC_ATT_AK"),
+        "KV8 k_attn_tc_dec_solo must run its 3 heads as the rows of one TC_DEC_ROWS-high tile"
+    );
+    assert_eq!(crate::engine::tc_dec_solo_threads(true), 32, "KV8 k_attn_tc_dec_solo is one simdgroup");
+    assert_eq!(crate::engine::tc_dec_solo_threads(false), 96, "FP16/KV4 k_attn_tc_dec_solo is one simdgroup per head");
     // the decode gate has no cache-format input: INK_TC_ATTN_DEC reaches the tensor-core decode kernels under --kv8 too
     assert!(fast_paths::tc_decode_attn_gate(true, false, false, true).is_on());
     assert!(!fast_paths::tc_decode_attn_gate(true, false, false, false).is_on(), "tensor-core decode stays opt-in");

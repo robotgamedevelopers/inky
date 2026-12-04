@@ -2674,7 +2674,8 @@ kernel void k_attn_h_blk(device const uchar * PB [[buffer(1)]], device float * A
 // threadgroup staging and zero `threadgroup_barrier`s: K's per-row `kv_vscale` multiplies `S_int` before relative
 // bias/sink, and V's per-row `kv_vscale` multiplies `w_p` into `P'` while `l` sums unscaled `w_p`.
 // The decode kernels (`INK_TC_ATTN_DEC`) take KV8 too: `k_attn_tc_dec_solo` and `k_attn_tc_grp_dec` read the int8 rows
-// the same way (0 ULP from `k_attn_tc_fixed_blk` on sealed rows); in a dry step the solo kernel's last tile stops
+// the same way (0 ULP from `k_attn_tc_fixed_blk` on sealed rows; the solo kernel runs the 3 GQA heads as the rows
+// of one 8-row tile); in a dry step the solo kernel's last tile stops
 // short of the current row and folds its `kv_cur` K/V in by hand. `k_attn_tc_dec` and `k_attn_tc_sparse_dec`, which
 // stage every tile in threadgroup memory as FP16 does, stage KV8 rows as `int8 x scale` in fp16 (`tc_kv8_deq4`).
 // All three cache modes (`FP16`, `KV8`, `KV4`) share `tc_interior_bounds` (`#define TC_KV8_NO_INTERIOR` compiles it
@@ -2704,7 +2705,8 @@ kernel void k_attn_h_blk(device const uchar * PB [[buffer(1)]], device float * A
 
 #define TC_ATT_ROWS 16u
 #define TC_ATT_AK   32u
-// KV8 `k_attn_tc_dec_solo` tile height: its 3 live rows (the GQA heads) in the smallest `matmul2d` M (8)
+// KV8 `k_attn_tc_dec_solo` tile height: its 3 live rows (the GQA heads) in the smallest `matmul2d` M (8, `M must be a
+// multiple of 8 or 16`)
 #define TC_DEC_ROWS 8u
 #define TC_INV_EXP8 0.00033546262790251185f
 
@@ -3804,7 +3806,8 @@ kernel void k_attn_tc_dec(
     }
 }
 
-// High-occupancy singleton (`count == 1`) Layer 3 paged decode attention (96 threads = 3 SGs, 9.04 KiB FP16 / 11.04 KiB KV4).
+// High-occupancy singleton (`count == 1`) Layer 3 paged decode attention (96 threads = 3 SGs, 9.04 KiB FP16 / 11.04 KiB KV4;
+// KV8: 32 threads = 1 SG serving all 3 heads, `tc_dec_solo_threads` in `engine.rs`).
 // Reads `tQ` directly from device `A` (zero `q_sh` overhead), giving 3 TGs/core in FP16 and 2 TGs/core in KV4 at 1..64 lanes.
 kernel void k_attn_tc_dec_solo(
     device const uchar * PB [[buffer(1)]],
@@ -3820,13 +3823,15 @@ kernel void k_attn_tc_dec_solo(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
-#if defined(KV8) && !defined(TC_DEC_SOLO_PER_HEAD)
-    // KV8, one simdgroup per (split, KV head) (32 threads, 4.2 KiB): the 3 GQA query heads are the 3 live rows of ONE
-    // `matmul2d(16, 32, 128)` per 32-key tile, so each K/V tile is read from memory once (not once per head by
-    // three simdgroups) and the tensor op runs one 16-row tile per key tile instead of three. `matmul2d` is 0-ULP
-    // row-count- and slot-invariant, and every per-row step below (scale, bias, sink, online softmax, `P' = w_p x vs`,
-    // the dry step's `kv_cur` fold) is the per-head kernel's (`#define TC_DEC_SOLO_PER_HEAD`) in the same order, so the
-    // partials are bit-identical to it, and so to `k_attn_tc_fixed_blk` on sealed rows.
+#ifdef KV8
+    // KV8: one simdgroup per (split, KV head) (32 threads, 768 B of threadgroup memory). The 3 GQA query heads are
+    // the 3 live rows of ONE `matmul2d(8, 32, 128)` (Q x K_int^T) and ONE `matmul2d(8, 128, 32)` (P' x V_int) per
+    // 32-key tile, so each K/V tile is read once (not once per head by 3 simdgroups) and the tensor op computes 8 rows
+    // per tile instead of 3 x 16. The 1-row-per-simdgroup version was compute-bound in the padded rows: 2.5x slower
+    // than `k_attn_dec_solo` at 24 lanes. `matmul2d` is 0-ULP row-count- and slot-invariant on M5 (8 or 16 rows),
+    // and every per-row step below (K scale, bias, sink, online softmax, `P' = w_p x vs`, the dry step's `kv_cur`
+    // fold) is the per-head arithmetic in the same order, so the partials stay 0 ULP from `k_attn_tc_fixed_blk` on
+    // sealed rows (`tc_attn_cross_kernel_0ulp_m5`).
     if (sg != 0u) return;
     (void) tid;
     const uint gi = tgp.x, g = tgp.y;
@@ -4066,19 +4071,6 @@ kernel void k_attn_tc_dec_solo(
     for (short i = 0; i < cO.get_capacity(); ++i) cO[i] = 0.0f;
     const uint kc_off = a.kv_cur_off + si0 * (2u * NKV * HD) + g * HD;
     const uint vc_off = kc_off + NKV * HD;
-#elif defined(KV8)
-    auto tDev0 = tensor((device kv_t *) KV0, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
-    auto cO = mm_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tDev0), float>();
-    for (short i = 0; i < cO.get_capacity(); ++i) cO[i] = 0.0f;
-    const uint kc_off = a.kv_cur_off + si0 * (2u * NKV * HD) + g * HD;
-    const uint vc_off = kc_off + NKV * HD;
-    // q . k of the current row in a dry step, whose K/V live only in the `kv_cur` buffer (dequantized floats)
-    float cur_qk = 0.0f;
-    if (dry) {
-        const float4 qf = float4(((device const half4 *) ((device const half *) (A + a.qp_off) + (si0 * NH + h) * HD))[lane]);
-        cur_qk = simd_sum(dot(qf, *(device const float4 *) (A + kc_off + uint(lane) * 4u)));
-    }
-    (void) tid;
 #else
     auto tDev0 = tensor((device half *) KV0, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
     auto cO = mm_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tDev0), float>();
@@ -4118,26 +4110,6 @@ kernel void k_attn_tc_dec_solo(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         cS.store(tS);
         simdgroup_barrier(mem_flags::mem_threadgroup);
-#elif defined(KV8)
-        // int8 rows straight into `matmul2d`, as `k_attn_tc_fixed_blk`: S_int = Q x K_int^T, then K's row scale.
-        // In a dry step the current row's slot holds stale codes: its score comes from `cur_qk` and its V weight
-        // is added from `kv_cur` after the P x V matmul, so the stale codes are multiplied by zero.
-        device kv_t * kptr = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, koff) + (kc & KV_BLK_MASK) * HD;
-        device kv_t * vptr = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, voff) + (kc & KV_BLK_MASK) * HD;
-        // `p_hi <= pos + 1`, so the current row is always the tile's last (`kc + nk - 1`): the matmuls stop short
-        // of it and never touch its slot (which may not even be backed when it opens a block).
-        const bool cur_tile = dry && kc <= pos && pos < kc + nk;
-        const bool cur_lane = cur_tile && (kc + lane == pos);
-        const uint nk_mat = cur_tile ? (nk - 1u) : nk;
-        if (nk_mat > 0u) {
-            auto tK = tensor(kptr, dextents<int32_t, 2>(HD, (int) nk_mat), array<int, 2>({1, HD}));
-            auto cS = mm_qk.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
-            mm_qk.run(tQ, tK, cS);
-            cS.store(tS);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        const float ks = (lane < nk_mat) ? kv_vscale(kptr + uint(lane) * HD) : 1.0f;
-        const float vs = (lane < nk_mat) ? kv_vscale(vptr + uint(lane) * HD) : 0.0f;
 #else
         if (dry && kc <= pos && pos < kc + nk) {
             // the staged tile overwrites every simdgroup's score tile (`u_ks` is a union): wait until all of them have
@@ -4174,11 +4146,7 @@ kernel void k_attn_tc_dec_solo(
         const bool valid = (lane < nk) && (kp >= p_lo) && (kp < p_hi) && (gap_end == 0u || kp < 64u || kp >= gap_end);
         float sc = -INFINITY;
         if (valid) {
-#ifdef KV8
-            float raw_qk = cur_lane ? cur_qk : (u_ks.ss[sg][lane] * ks);
-#else
             float raw_qk = u_ks.ss[sg][lane];
-#endif
             if ((pos - kp) < EXT) {
                 raw_qk += tc_relbias_dot(rq, relb, pos - kp);
             }
@@ -4188,12 +4156,7 @@ kernel void k_attn_tc_dec_solo(
         const float m_new = max(m_old, simd_max(sc));
         const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
         const float w_p = (m_new == -INFINITY || !valid) ? 0.0f : exp(sc - m_new + 8.0f);
-#ifdef KV8
-        sp_h[sg][lane] = w_p * vs;
-        const float cur_w = cur_tile ? simd_shuffle(w_p, ushort(pos - kc)) : 0.0f;
-#else
         sp_h[sg][lane] = w_p;
-#endif
         const float w_sum = simd_sum(w_p);
         if (lane == 0u) {
             m_row[sg] = m_new;
@@ -4231,18 +4194,6 @@ kernel void k_attn_tc_dec_solo(
         auto tV = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(kv_sh, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
         mm_pv.run(tP, tV, cO);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-#elif defined(KV8)
-        if (nk_mat > 0u) {
-            auto tV = tensor(vptr, dextents<int32_t, 2>(HD, (int) nk_mat), array<int, 2>({1, HD}));
-            mm_pv.run(tP, tV, cO);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (cur_tile) {
-            for (short i = 0; i < cO.get_capacity(); ++i) {
-                const auto ix = cO.get_multidimensional_index(i);
-                if (ix[1] == 0) cO[i] += cur_w * A[vc_off + uint(ix[0])];
-            }
-        }
 #else
         if (dry && kc <= pos && pos < kc + nk) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
