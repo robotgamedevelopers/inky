@@ -8,13 +8,13 @@ Fast local inference for [**Inkling 2 Mini**](https://thinkingmachines.ai/news/i
 
 ## Performance
 
-Measured on real coding cards on a MacBook Pro M5 Max (128 GB), `inky serve` at 24 lanes (`--kv8 --kv-stitch`, 131,072-token context per lane, effort low), over a two-hour scored window:
+Measured on [real coding tasks](https://github.com/mas-bandwidth/sprint-bench) on a MacBook Pro M5 Max 128 GB with `inky serve` at 24 lanes (`--kv8 --kv-stitch`, 131,072-token context per lane, effort low), over a two-hour scored window:
 
-| Engine | Correct cards/h (95% interval) | Pass rate |
+| Engine | Correct cards/h | Pass rate |
 |---|---|---|
-| **inky v3.0.0** | **8.00 (4.57–12.99)** | 16 of 30 finished in the window |
+| **inky v3.0.0** | **~8.00** | 16 of 30 finished in the window |
 
-Throughput over the same two-hour window, all 24 lanes busy:
+Throughput over the measurement window, all 24 lanes busy:
 
 | | Tokens/s |
 |---|---|
