@@ -42,7 +42,7 @@ mod think_cap;
 mod timing;
 use live::{classify_surviving_step_phase, LaneView, LiveCounters, StepPhase};
 use block_cache::{
-    compute_block_hashes, find_prefill_leaders, span_checkpoint, step_pf_target, AdmitBindOutcome, InflightLaneReserve,
+    compute_block_hashes, find_prefill_leaders, span_checkpoints, step_pf_target, AdmitBindOutcome, InflightLaneReserve,
     InflightPrefillLane, LaneBlockState, PreparedInflightCohort, ServeBlockCache,
 };
 use messages::{anthropic_effort, translate_messages};
@@ -4073,16 +4073,16 @@ fn scheduler_with_mixed(
                 }
                 let omegas = vec![0.0f32; n_dec];
                 let solo_prefill = n_dec == 0 && live_pf.len() == 1;
-                // A span that runs through a start-point checkpoint keeps its conv state there.
-                let pf_ckpts: Vec<Option<usize>> = live_pf
+                // A span that runs through start-point checkpoints keeps its conv state at each.
+                let pf_ckpts: Vec<Vec<usize>> = live_pf
                     .iter()
-                    .map(|&(i, p0, t)| span_checkpoint(p0, t, lanes[i].job.as_ref().unwrap().pf_end))
+                    .map(|&(i, p0, t)| span_checkpoints(p0, t, lanes[i].job.as_ref().unwrap().pf_end))
                     .collect();
                 let keeps: Vec<(usize, usize)> = pf_ckpts
                     .iter()
                     .zip(&live_pf)
                     .enumerate()
-                    .filter_map(|(k, (c, &(_, p0, _)))| c.map(|c| (n_dec + k, c - p0)))
+                    .flat_map(|(k, (cs, &(_, p0, _)))| cs.iter().map(move |&c| (n_dec + k, c - p0)))
                     .collect();
                 eng.keep_span_states(&keeps);
                 let began = Instant::now();
@@ -4263,8 +4263,8 @@ fn scheduler_with_mixed(
                             &a.job.toks,
                             p0,
                             t,
-                            pf_ckpts[k],
-                            || eng.kept_span_state(&l.lane, n_dec + k).expect("the step kept the checkpoint's state"),
+                            &pf_ckpts[k],
+                            |m| eng.kept_span_state(&l.lane, n_dec + k, m).expect("the step kept the checkpoint's state"),
                             || eng.on(&l.lane).get_cs(),
                         );
                     }
@@ -4449,16 +4449,16 @@ fn scheduler_with_mixed(
                 let want_logits: Vec<bool> =
                     live_sp.iter().map(|&(i, p0, t)| p0 + t == lanes[i].job.as_ref().unwrap().pf_end).collect();
                 let many = spans.len() > 1;
-                // A span that runs through a start-point checkpoint keeps its conv state there.
-                let pf_ckpts: Vec<Option<usize>> = live_sp
+                // A span that runs through start-point checkpoints keeps its conv state at each.
+                let pf_ckpts: Vec<Vec<usize>> = live_sp
                     .iter()
-                    .map(|&(i, p0, t)| span_checkpoint(p0, t, lanes[i].job.as_ref().unwrap().pf_end))
+                    .map(|&(i, p0, t)| span_checkpoints(p0, t, lanes[i].job.as_ref().unwrap().pf_end))
                     .collect();
                 let keeps: Vec<(usize, usize)> = pf_ckpts
                     .iter()
                     .zip(&live_sp)
                     .enumerate()
-                    .filter_map(|(k, (c, &(_, p0, _)))| c.map(|c| (k, c - p0)))
+                    .flat_map(|(k, (cs, &(_, p0, _)))| cs.iter().map(move |&c| (k, c - p0)))
                     .collect();
                 eng.keep_span_states(&keeps);
                 let began = Instant::now();
@@ -4598,8 +4598,8 @@ fn scheduler_with_mixed(
                             &a.job.toks,
                             p0,
                             t,
-                            pf_ckpts[k],
-                            || eng.kept_span_state(&l.lane, k).expect("the step kept the checkpoint's state"),
+                            &pf_ckpts[k],
+                            |m| eng.kept_span_state(&l.lane, k, m).expect("the step kept the checkpoint's state"),
                             || eng.on(&l.lane).get_cs(),
                         );
                     }

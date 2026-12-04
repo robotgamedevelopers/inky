@@ -28,7 +28,7 @@ pub(crate) mod trace;
 pub const KINDS: [BlockKind; 2] = [BlockKind::Window, BlockKind::Full];
 
 pub use super::checkpoint::{
-    effective_pf_target, is_every_checkpoint, span_checkpoint, start_reasons, step_pf_target, StateAt,
+    effective_pf_target, finish_parts, is_every_checkpoint, span_checkpoints, start_reasons, step_pf_target, StateAt,
     EARLY_EVERY_LIMIT, EARLY_EVERY_TOKENS, LATE_EVERY_TOKENS,
 };
 
@@ -5867,11 +5867,11 @@ impl ServeBlockCache {
         self.prune_expired_window(pools, tbl, p0, end);
     }
 
-    /// Finish a prefill span that may have run through the start-point checkpoint `ckpt` (`p0 < ckpt < p0 + t`, from
-    /// [`span_checkpoint`]) as the two spans the checkpoint used to split it into: `[p0, ckpt)` with the conv state the
-    /// engine kept there (`read_kept`), then `[ckpt, p0 + t)` with the lane's state at the end (`read_cs`). The blocks,
-    /// seals, start points and window pruning are exactly those the two steps made. Without a checkpoint it is
-    /// [`Self::finish_prefill_span`].
+    /// Finish a prefill span that may have run through start-point checkpoints `ckpts` (in order, strictly inside the
+    /// span, from [`span_checkpoints`]) as the spans the checkpoints used to split it into: each part ending at a
+    /// checkpoint with the conv state the engine kept there (`read_kept(m)`, `m` rows into the span), and the last with
+    /// the lane's state at the end (`read_cs`). The blocks, seals, start points and window pruning are exactly those the
+    /// split steps made. Without a checkpoint it is [`Self::finish_prefill_span`].
     #[allow(clippy::too_many_arguments)]
     pub fn finish_prefill_span_through<F, G>(
         &mut self,
@@ -5881,17 +5881,17 @@ impl ServeBlockCache {
         toks: &[u32],
         p0: usize,
         t: usize,
-        ckpt: Option<usize>,
+        ckpts: &[usize],
         read_kept: G,
         read_cs: F,
     ) where
         F: FnOnce() -> Vec<u8>,
-        G: FnOnce() -> Vec<u8>,
+        G: Fn(usize) -> Vec<u8>,
     {
-        let (mut read_kept, mut read_cs) = (Some(read_kept), Some(read_cs));
-        for (lo, hi, at) in super::checkpoint::finish_parts(p0, t, ckpt) {
+        let mut read_cs = Some(read_cs);
+        for (lo, hi, at) in finish_parts(p0, t, ckpts) {
             match at {
-                StateAt::Kept(_) => self.finish_prefill_span(pools, tbl, state, toks, lo, hi - lo, read_kept.take().unwrap()),
+                StateAt::Kept(m) => self.finish_prefill_span(pools, tbl, state, toks, lo, hi - lo, || read_kept(m)),
                 StateAt::End => self.finish_prefill_span(pools, tbl, state, toks, lo, hi - lo, read_cs.take().unwrap()),
             }
         }

@@ -26,7 +26,7 @@ fleet's self-hosted runners:
   - `scripts/check-tla.sh blocks-mixed` — the `ServeMixedStep` checks (mixed prefill+decode steps, `INK_MIXED_STEPS`) and their reversed witnesses.
   - `scripts/check-tla.sh model-NAME` — one heavy model alone with a TLC worker per core (`PrefixTreeFast`, `PrefixTreeEvictFast`, `ServeStepBypassW3`, `SparseTopk4`, `CardStartLease`).
   - `scripts/check-tla.sh blocks` — every other `specs/run_tlc.zsh` check; a new model lands here.
-  - `scripts/check-tla.sh trace-NAME` — one CPU-only trace-conformance script per job (`memmode`, `blockbook`, `cache`, `scheduler`, `poisongate`, `serve-step`, `serve-cache`, `serve-ownership`, `sparsetopk`, `kv-stitch`), each pinning every single-line Rust mutation to the exact TLA+ invariant or action property it violates.
+  - `scripts/check-tla.sh trace-NAME` — one CPU-only trace-conformance script per job (`memmode`, `blockbook`, `cache`, `scheduler`, `poisongate`, `serve-step`, `serve-cache`, `serve-ownership`, `sparsetopk`, `kv-stitch`, `thinkcap`, `checkpoint-span`), each pinning every single-line Rust mutation to the exact TLA+ invariant or action property it violates.
   - `tla-tiers` — `scripts/check-tla-tiers.sh` and `--self-test`.
 - **Nightly `tla-layout-nightly` (M5 Mac) and `tla-scheduler` (Linux fleet host) jobs, `TLA_NIGHTLY=1`**:
   - `scripts/check-tla.sh layout-nightly` — exhaustive `PrefixTreeNightly` (`2` slots, up to `3` sealed nodes), simulated 21-node `PrefixTree` (`256` traces x `128` steps), three `src/prefix.rs` trace mutants (`no-evict`, `full-match`, `ref-leak`), and `StartTails3` (`Capacity = 3` per kind).
@@ -235,6 +235,35 @@ frames. It can replay recorded JSONL from `serve::scheduler_trace::dump` or Meta
 `owed-lane-waits` (c2a26ce's rule), `no-owed-token`, `fit-at-budget`, `skip-unfit`, `block-short`,
 `one-block-unaligned`, `leftover-youngest`, `leftover-kept`; and on the cap `cap-below-floor`,
 `cap-ignored`, `floor-dropped`.
+
+## Prefill spans through start-point checkpoints (`ServeCheckpointSpan` and `ServeCheckpointSpanTrace`)
+
+`specs/ServeCheckpointSpan.tla` models how a lane's prefill is cut into step spans and where the block cache keeps
+start points (`src/serve/checkpoint.rs`). The split rule (`Through = FALSE`, `INK_PREFILL_CKPT_SPLIT=1`) stops every
+span at the next checkpoint, so a prompt's last partial block is a step of its own even when the span before it had
+room: 763 of the 2,743 prefill steps of the v3.0.0 W24 plateau carried nothing else. With `Through = TRUE` a span runs
+to the prompt's end, bounded only by the budget, the engine keeps the conv state at each checkpoint it crosses inside
+the step (`Engine::keep_span_states`), and the span is finished as the spans the checkpoints used to split it into.
+
+- **Checked properties** (2 lanes, 2-token blocks, a 4-token stride, prompts of 3, 5 and 9 tokens, any budget share
+  of 7; the split rule with 5): `TypeOK`, `StartStateIsItsPosition` (each start holds the conv state of its own
+  position), `StartsAreTheSplitOnes` (the starts are exactly those of the split rule), `SplitNeverCrosses`,
+  `TailRides` (no step runs the last partial block alone when the span before it had room; through only) and
+  liveness `AllPrefilled`.
+- **Reversed witnesses (`3`)**: `ServeCheckpointSpanSplitTail` (the split rule, `TailRides`),
+  `ServeCheckpointSpanKeepEnd` (a crossed checkpoint keeps the span's end state, `StartStateIsItsPosition`) and
+  `ServeCheckpointSpanFirstOnly` (only the first crossed checkpoint is kept, `StartsAreTheSplitOnes`).
+- **Trace binding**: `scripts/check-checkpoint-span-traces.sh` compiles `src/serve/checkpoint.rs` with the step
+  planner alone (`--cfg standalone_checkpoint`) and checks 40 walks (one to four lanes, budgets of 64 to 4096 tokens,
+  prompts across both `EVERY` strides, a quarter on the split rule) against `specs/ServeCheckpointSpanTrace.tla`:
+  every real `ServeStepPlanner` span's planner input (`step_pf_target`), the checkpoints it runs through
+  (`span_checkpoints`), and the starts its parts keep (`finish_parts`, `start_reasons`) with the position whose state
+  each holds. It pins 6 source mutations to TLC counterexamples: `through-ignored`, `target-split`, `first-only`,
+  `last-block-dropped`, `keep-at-end` and `prompt-dropped`.
+- **On the M5**: `prefill_span_through_checkpoint_keeps_the_split_state_bit_for_bit_on_m5` (kept states, K/V bytes,
+  end state and logits identical to the split steps in `--exact`, `--kv4` and `--kv8`, homogeneous and mixed) and
+  `serve_prefill_through_checkpoints_matches_the_split_token_for_token_on_m5` (the real scheduler, through against
+  split, every request's tokens equal).
 
 ## Serve step bypass bound (`ServeStepBypass`)
 

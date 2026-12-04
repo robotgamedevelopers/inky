@@ -32,7 +32,7 @@ set -eu
 
 # These trace-conformance scripts run in parallel. Both the trace and tier checks
 # reject a check-*-traces.sh file that does not appear in this inventory.
-trace_scripts='memmode blockbook cache scheduler poisongate serve-step serve-cache serve-ownership sparsetopk kv-stitch thinkcap'
+trace_scripts='memmode blockbook cache scheduler poisongate serve-step serve-cache serve-ownership sparsetopk kv-stitch thinkcap checkpoint-span'
 grouped_modules=GroupedLayout,PoisonGate,ScratchTail,SplitArena
 layout_modules=BlockLayout,KvStitch,StartTails,BlockedSlab,SlabWord
 wide_modules=PrefixTree,SparseTopk

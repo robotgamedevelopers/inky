@@ -2778,7 +2778,7 @@ struct VerifySpan {
 struct SpanKeep {
     /// One image per kept span, each `cs`'s layout (`CS_STRIDE_F32` floats). Reused across steps; grows only.
     cs: Buf,
-    /// `(span index, m)`: span `si` keeps its state after `m` rows, `1 <= m < t`.
+    /// `(span index, m)`: span `si` keeps its state after `m` rows, `1 <= m < t` (a span may keep several).
     at: Vec<(usize, usize)>,
     /// The lane of each kept span, checked on readback.
     lanes: Vec<*const Lane>,
@@ -7124,9 +7124,9 @@ impl Engine {
     }
 
     /// Arm the next encoded step to keep, for each `(span index, m)`, that prefill span's convolution state after its
-    /// first `m` rows (`1 <= m < t`). Serve uses it when a span runs through a start-point checkpoint at `p0 + m`: the
-    /// checkpoint keeps the state a span ending there would leave in `cs`, read with [`Self::kept_span_state`] once the
-    /// step completes. An empty list disarms. Decode and verify spans keep nothing.
+    /// first `m` rows (`1 <= m < t`; a span may keep several). Serve uses it when a span runs through start-point
+    /// checkpoints at `p0 + m`: each keeps the state a span ending there would leave in `cs`, read with
+    /// [`Self::kept_span_state`] once the step completes. An empty list disarms. Decode and verify spans keep nothing.
     pub fn keep_span_states(&self, at: &[(usize, usize)]) {
         let mut slot = self.span_keep.borrow_mut();
         if at.is_empty() {
@@ -7153,7 +7153,8 @@ impl Engine {
         let mut slot = self.span_keep.borrow_mut();
         let Some(g) = slot.as_mut().filter(|g| !g.at.is_empty() && !g.encoded) else { return false };
         g.lanes.clear();
-        for &(si, m) in &g.at {
+        for (k, &(si, m)) in g.at.iter().enumerate() {
+            assert!(!g.at[..k].contains(&(si, m)), "span {si} keeps prefix {m} twice");
             assert!(si >= n_dec && si < spans.len(), "kept span {si} is not a prefill span of this step");
             assert!(m >= 1 && m < spans[si].t, "kept prefix {m} is not inside span {si} (t = {})", spans[si].t);
             g.lanes.push(spans[si].lane as *const Lane);
@@ -7162,15 +7163,15 @@ impl Engine {
         true
     }
 
-    /// The convolution state span `si` of the last armed step had after the prefix `keep_span_states` named, in
-    /// `get_cs`'s layout. Read after the step completes; `None` when that span kept nothing.
-    pub fn kept_span_state(&self, lane: &Lane, si: usize) -> Option<Vec<u8>> {
+    /// The convolution state span `si` of the last armed step had after its first `m` rows, in `get_cs`'s layout. Read
+    /// after the step completes; `None` when that span did not keep that prefix.
+    pub fn kept_span_state(&self, lane: &Lane, si: usize, m: usize) -> Option<Vec<u8>> {
         let slot = self.span_keep.borrow();
         let g = slot.as_ref()?;
         if !g.encoded {
             return None;
         }
-        let k = g.at.iter().position(|&(s, _)| s == si)?;
+        let k = g.at.iter().position(|&a| a == (si, m))?;
         assert!(std::ptr::eq(g.lanes[k], lane), "kept span {si} belongs to another lane");
         unsafe {
             let src = (g.cs.contents().as_ptr() as *const u8).add(k * CS_STRIDE_BYTES);
@@ -8042,25 +8043,28 @@ impl Engine {
     /// ends at the checkpoint: the state a span ending there would leave in `cs`, bit for bit (the same three raw rows).
     fn keep_state(&self, e: &Enc, si: usize, su: &StateArgs, cls: u32, grid: (usize, usize, usize)) {
         if self.span_keep_record.get() {
-            let found = {
+            let found: Vec<(StateKeepArgs, Buf)> = {
                 let slot = self.span_keep.borrow();
                 let g = slot.as_ref().expect("span keep recording without convolution images");
-                g.at.iter().position(|&(s, _)| s == si).map(|k| {
-                    let m = g.at[k].1 as u32;
-                    let sk = StateKeepArgs {
-                        x_off: su.x_off,
-                        ldx: su.ldx,
-                        cs_off: su.cs_off,
-                        nch: su.nch,
-                        t: m,
-                        snap_off: (k * CS_STRIDE_F32) as u32,
-                        stride: 0,
-                        m_lo: m,
-                    };
-                    (sk, g.cs.clone())
-                })
+                g.at.iter()
+                    .enumerate()
+                    .filter(|&(_, &(s, _))| s == si)
+                    .map(|(k, &(_, m))| {
+                        let sk = StateKeepArgs {
+                            x_off: su.x_off,
+                            ldx: su.ldx,
+                            cs_off: su.cs_off,
+                            nch: su.nch,
+                            t: m as u32,
+                            snap_off: (k * CS_STRIDE_F32) as u32,
+                            stride: 0,
+                            m_lo: m as u32,
+                        };
+                        (sk, g.cs.clone())
+                    })
+                    .collect()
             };
-            if let Some((sk, buf)) = found {
+            for (sk, buf) in found {
                 e.buf(&buf, 0, 9);
                 self.go(e, cls, "k_state_keep", &sk, grid, 256);
             }
