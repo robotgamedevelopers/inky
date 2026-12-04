@@ -24,7 +24,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub mod block_cache;
-mod checkpoint;
 mod messages;
 mod prompt;
 mod reply;
@@ -23433,6 +23432,10 @@ mod tests {
             drop(jtx);
         });
         let metrics = Mutex::new(Counters::new(Instant::now()));
+        // The pin lands between a prompt's span up to its checkpoint and its tail: the split rule
+        // (`INK_PREFILL_CKPT_SPLIT=1`) keeps those two steps apart.
+        let mut cache = ServeBlockCache::new();
+        cache.set_prefill_through(false);
         scheduler(
             &eng,
             &tk,
@@ -23441,7 +23444,7 @@ mod tests {
             jrx,
             Arc::new(AtomicUsize::new(0)),
             &metrics,
-            ServeBlockCache::new(),
+            cache,
             None,
             None,
             cx.health.clone(),

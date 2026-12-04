@@ -27,7 +27,11 @@ pub(crate) mod trace;
 
 pub const KINDS: [BlockKind; 2] = [BlockKind::Window, BlockKind::Full];
 
-pub use super::checkpoint::{
+/// The checkpoint arithmetic, a child of the cache so the standalone cache trace builds carry it (`checkpoint.rs` beside
+/// this file); serve and the trace gate reach it through these re-exports.
+#[path = "checkpoint.rs"]
+pub mod checkpoint;
+pub use checkpoint::{
     effective_pf_target, finish_parts, is_every_checkpoint, span_checkpoints, start_reasons, step_pf_target, StateAt,
     EARLY_EVERY_LIMIT, EARLY_EVERY_TOKENS, LATE_EVERY_TOKENS,
 };

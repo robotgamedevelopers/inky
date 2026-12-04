@@ -8447,6 +8447,21 @@ impl Engine {
         }
         #[cfg(test)]
         if self.layers.is_empty() {
+            // A model-free test engine computes no state: each kept prefix is the lane's state as it stands.
+            if self.arm_span_keep(spans, n_dec) {
+                self.span_keep_record.set(false);
+                let mut slot = self.span_keep.borrow_mut();
+                let g = slot.as_mut().unwrap();
+                for (k, &(si, _)) in g.at.iter().enumerate() {
+                    let cs = self.on(spans[si].lane).get_cs();
+                    assert_eq!(cs.len(), CS_STRIDE_BYTES);
+                    unsafe {
+                        let dst = (g.cs.contents().as_ptr() as *mut u8).add(k * CS_STRIDE_BYTES);
+                        std::ptr::copy_nonoverlapping(cs.as_ptr(), dst, CS_STRIDE_BYTES);
+                    }
+                }
+                g.encoded = true;
+            }
             let b = self.ba.get();
             let vp = self.vocab_pad();
             if verify_k.is_some() {
