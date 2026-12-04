@@ -18,7 +18,7 @@ Measured on real coding cards on «machine», `inky serve` at «lanes» lanes:
 | Engine | Correct cards/h (95% interval) | Pass rate |
 |---|---|---|
 | **inky v3.0.0** | **«x.x» («a–b»)** | «p / n» |
-| stock llama.cpp, best configuration, same cards and GGUF | «x.x» («a–b») | «p / n» |
+| stock llama.cpp at W8, same cards and GGUF | «x.x» («a–b») | «p / n» |
 
 Cards: «n» from «sprint-bench» at «sha». Every card's end cause is counted. To rerun it, and for the receipts, see the [v3.0.0 release notes](docs/releases/v3.0.0.md).
 
