@@ -24,6 +24,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub mod block_cache;
+mod checkpoint;
 mod messages;
 mod prompt;
 mod reply;

@@ -4,7 +4,9 @@
 //! - Exact LRU eviction of retained start points on pool pressure (never grows or panics)
 //! - Pool-pressure admission guard keeping GPU memory bounded inside Metal working set
 
-use crate::blockbook::{EVERY, PROMPT};
+use crate::blockbook::PROMPT;
+#[cfg(test)]
+use crate::blockbook::EVERY;
 use crate::blocks::{BlockEntry, BlockIndex, BlockKind, BlockPool, BlockPools, BlockTable, Slot, VerifyBlockFinalize, BLOCK, FULL_PASSES, NKV, WINDOW};
 use crate::engine::EXT;
 use crate::prefix::{BlockHandles, EntryTree, PrefixTree, SealedId};
@@ -25,12 +27,10 @@ pub(crate) mod trace;
 
 pub const KINDS: [BlockKind; 2] = [BlockKind::Window, BlockKind::Full];
 
-/// Periodic checkpoint stride for the first `EARLY_EVERY_LIMIT` tokens so shared system+tools
-/// prompts (e.g. OpenCode ~8,500 tokens) are cached in large 2048-token tensor chunks.
-pub const EARLY_EVERY_TOKENS: usize = 2048;
-/// Above `EARLY_EVERY_LIMIT`, periodic checkpoints widen to 4096 tokens for full-chunk prefill.
-pub const LATE_EVERY_TOKENS: usize = 4096;
-pub const EARLY_EVERY_LIMIT: usize = 16384;
+pub use super::checkpoint::{
+    effective_pf_target, is_every_checkpoint, span_checkpoint, start_reasons, step_pf_target, StateAt,
+    EARLY_EVERY_LIMIT, EARLY_EVERY_TOKENS, LATE_EVERY_TOKENS,
+};
 
 /// Maximum decode tokens reserved per request in the admission pool-pressure guard.
 pub const MAX_ADMIT_DECODE_RESERVE: usize = 4096;
@@ -1301,18 +1301,6 @@ fn kind_idx(kind: BlockKind) -> usize {
     }
 }
 
-/// True when `end` (a multiple of `BLOCK`) is a periodic `EVERY` checkpoint boundary.
-pub fn is_every_checkpoint(end: usize) -> bool {
-    if end == 0 || !end.is_multiple_of(BLOCK) {
-        return false;
-    }
-    if end <= EARLY_EVERY_LIMIT {
-        end.is_multiple_of(EARLY_EVERY_TOKENS)
-    } else {
-        end.is_multiple_of(LATE_EVERY_TOKENS)
-    }
-}
-
 /// Largest `EVERY` checkpoint boundary `<= n`, or `0` if `n < EARLY_EVERY_TOKENS`.
 fn max_every_checkpoint_le(n: usize) -> usize {
     if n < EARLY_EVERY_TOKENS {
@@ -1605,43 +1593,6 @@ fn inflight_shared_checkpoint(me: &InflightPrefillLane<'_>, lanes: &[InflightPre
         .collect();
     let iter = lanes.iter().enumerate().map(|(i, l)| (l, l.block_hashes.unwrap_or(&owned[i])));
     shared_checkpoint_against_hashed(me, me_hashes, iter)
-}
-
-/// Compute the capped prefill target for the current step so `finish_prefill_span` lands
-/// cleanly on checkpoint boundaries (`2048`-token / `4096`-token `EVERY` boundaries and the
-/// prompt's final `((pf_end - 1) / 64) * 64` `PROMPT` boundary) where `get_cs()` matches `end`.
-pub fn effective_pf_target(n_past: usize, pf_end: usize) -> usize {
-    if n_past >= pf_end || pf_end == 0 {
-        return pf_end;
-    }
-    let prompt_ckpt = ((pf_end - 1) / BLOCK) * BLOCK;
-    if n_past >= prompt_ckpt {
-        return pf_end;
-    }
-    let stride = if n_past < EARLY_EVERY_LIMIT { EARLY_EVERY_TOKENS } else { LATE_EVERY_TOKENS };
-    let next_every = ((n_past / stride) + 1) * stride;
-    next_every.min(prompt_ckpt)
-}
-
-/// The prefill target of one step when a span may run through a start-point checkpoint: the checkpoint after the next
-/// one (or `pf_end`), so a span crosses at most one checkpoint. The engine keeps the conv state at the checkpoint it
-/// crosses inside the step ([`span_checkpoint`]), and [`ServeBlockCache::finish_prefill_span_through`] retains the start
-/// there as if the span had stopped. Without `through` it is [`effective_pf_target`]: every span stops at the checkpoint,
-/// and a prompt's last partial block becomes a step of its own (most often a step alone, while every decoder waits).
-pub fn step_pf_target(n_past: usize, pf_end: usize, through: bool) -> usize {
-    let first = effective_pf_target(n_past, pf_end);
-    if through && first > n_past && first < pf_end {
-        effective_pf_target(first, pf_end)
-    } else {
-        first
-    }
-}
-
-/// The start-point checkpoint a prefill span `[p0, p0 + t)` of a prompt ending at `pf_end` runs through: the one
-/// [`effective_pf_target`] would have stopped it at, when that lies strictly inside the span.
-pub fn span_checkpoint(p0: usize, t: usize, pf_end: usize) -> Option<usize> {
-    let c = effective_pf_target(p0, pf_end);
-    (c > p0 && c < p0 + t).then_some(c)
 }
 
 /// Summary of an active lane's remaining `Full` block demand for admission reservation.
@@ -5810,17 +5761,7 @@ impl ServeBlockCache {
         // an approximate start is never a stitch donor (stitches never chain onto stitches), and it can serve only a
         // later request whose tokens exactly match its prefix. A stitched lane off the path still seals nothing.
         if sealing && end > 0 && end.is_multiple_of(BLOCK) && state.sealed.len() == end / BLOCK {
-            let prompt_ckpt = ((state.prompt_len.saturating_sub(1)) / BLOCK) * BLOCK;
-            let mut reasons = 0u8;
-            if (prompt_ckpt > 0 && end == prompt_ckpt) || end == state.prompt_len {
-                reasons |= PROMPT;
-            }
-            // An approximate lane keeps only its PROMPT start (and the turn-end start `seal_decode_block` saves):
-            // intermediate EVERY starts would pin 16 Window blocks each across the card's tool gap, and Window
-            // slots, not Full, run out first on the MacBook.
-            if !state.approx_path && is_every_checkpoint(end) {
-                reasons |= EVERY;
-            }
+            let reasons = start_reasons(end, state.prompt_len, state.approx_path);
             if reasons != 0 {
                 let tip = *state.sealed.last().unwrap();
                 self.tick += 1;
@@ -5947,13 +5888,12 @@ impl ServeBlockCache {
         F: FnOnce() -> Vec<u8>,
         G: FnOnce() -> Vec<u8>,
     {
-        match ckpt {
-            Some(c) => {
-                assert!(c > p0 && c < p0 + t, "checkpoint {c} is not inside the span [{p0}, {})", p0 + t);
-                self.finish_prefill_span(pools, tbl, state, toks, p0, c - p0, read_kept);
-                self.finish_prefill_span(pools, tbl, state, toks, c, p0 + t - c, read_cs);
+        let (mut read_kept, mut read_cs) = (Some(read_kept), Some(read_cs));
+        for (lo, hi, at) in super::checkpoint::finish_parts(p0, t, ckpt) {
+            match at {
+                StateAt::Kept(_) => self.finish_prefill_span(pools, tbl, state, toks, lo, hi - lo, read_kept.take().unwrap()),
+                StateAt::End => self.finish_prefill_span(pools, tbl, state, toks, lo, hi - lo, read_cs.take().unwrap()),
             }
-            None => self.finish_prefill_span(pools, tbl, state, toks, p0, t, read_cs),
         }
     }
 
