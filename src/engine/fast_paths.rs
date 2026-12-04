@@ -1150,8 +1150,7 @@ mod tests {
     fn dev_switches_are_named_opt_outs() {
         let mut i = Inputs::serve_default();
         i.env = EnvFlags::read(|name| {
-            matches!(name, "INK_NO_TC_ATTN" | "INK_OLD_MOE_DEC" | "INK_OLD_MIXB" | "INK_GENERIC_MOE" | "INK_OLD_MOE_RG")
-                .then(|| "1".to_string())
+            matches!(name, "INK_NO_TC_ATTN" | "INK_OLD_MOE_DEC" | "INK_OLD_MIXB" | "INK_GENERIC_MOE").then(|| "1".to_string())
         });
         i.no_grp_dec = true;
         i.no_grp_moe = true;
@@ -1164,7 +1163,6 @@ mod tests {
             ("decode_gemm", "INK_OLD_MOE_DEC"),
             ("batched_mix", "INK_OLD_MIXB"),
             ("moe_prefill_specialised", "INK_GENERIC_MOE"),
-            ("moe_decode_rg", "INK_OLD_MOE_RG"),
             ("grouped_decode_attn", "INK_NO_GRP_DEC"),
             ("grouped_moe_tiles", "INK_NO_GRP_MOE"),
             ("tail_trim", "INK_NO_TAIL"),
@@ -1202,6 +1200,19 @@ mod tests {
         assert!(r.unaccepted(&Policy::default()).is_empty());
         i.env = EnvFlags::read(|name| (name == "INK_PREFILL_CKPT_SPLIT").then(|| "0".to_string()));
         assert!(on(&report(&i), "prefill_through_checkpoints"));
+    }
+
+    #[test]
+    fn old_moe_rg_is_a_named_opt_out_under_grouped_decode() {
+        let mut i = Inputs::serve_default();
+        assert!(on(&report(&i), "moe_decode_rg"));
+        i.env = EnvFlags::read(|name| (name == "INK_OLD_MOE_RG").then(|| "1".to_string()));
+        assert_eq!(off(&report(&i), "moe_decode_rg"), (OffKind::OptOut, "INK_OLD_MOE_RG".into()));
+        assert!(on(&report(&i), "grouped_moe_decode"));
+        i.env = EnvFlags::read(|name| (name == "INK_OLD_MOE_RG").then(|| "0".to_string()));
+        assert!(on(&report(&i), "moe_decode_rg"));
+        i.env = EnvFlags::read(|name| (name == "INK_OLD_MOE_DEC").then(|| "1".to_string()));
+        assert_eq!(off(&report(&i), "moe_decode_rg").0, OffKind::Mode);
     }
 
     #[test]
