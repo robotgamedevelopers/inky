@@ -2704,6 +2704,8 @@ kernel void k_attn_h_blk(device const uchar * PB [[buffer(1)]], device float * A
 
 #define TC_ATT_ROWS 16u
 #define TC_ATT_AK   32u
+// KV8 `k_attn_tc_dec_solo` tile height: its 3 live rows (the GQA heads) in the smallest `matmul2d` M (8)
+#define TC_DEC_ROWS 8u
 #define TC_INV_EXP8 0.00033546262790251185f
 
 // Disjoint-lifetime shared tile when staging KV (`KV4` or `dry`/ring decode):
@@ -3869,10 +3871,10 @@ kernel void k_attn_tc_dec_solo(
     auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(p_sh, dextents<int32_t, 2>(TC_ATT_AK, 3), array<int, 2>({1, TC_ATT_AK}));
 
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
-        TC_ATT_ROWS, TC_ATT_AK, HD, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        TC_DEC_ROWS, TC_ATT_AK, HD, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
         execution_simdgroup> mm_qk;
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
-        TC_ATT_ROWS, HD, TC_ATT_AK, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        TC_DEC_ROWS, HD, TC_ATT_AK, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroup> mm_pv;
 
     auto tDev0 = tensor((device kv_t *) KV0, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
