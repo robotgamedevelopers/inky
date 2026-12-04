@@ -806,7 +806,10 @@ Ideas only, from the first sprint-bench runs. Nothing here is started: until ink
 | A separate reviewer LoRA beside the coder LoRA on one base, chosen per request (coder lanes and reader lanes), trained on reader findings that led to fixes plus clean passes | ❌ |
 | Real RL (GRPO, verifiable rewards) on short verifiable tasks locally, or on rented GPUs only if Glenn asks | ❌ |
 | B=1 decode fast path, and a batched neural drafter (DSpark as tested lost: 2.9% acceptance) | ❌ |
-| complete | 0% |
+| sprint-bench's bench writes each card's verdict as it finishes (a line per card beside the final report), so an arm stopped early keeps its pass rate (found 2026-12-04: the M4 arm passed its $25 cap with 48 of 68 cards done and no verdicts written until the end) | ❌ |
+| A per-arm cost cap enforced automatically: a watcher reads each arm's measured token cost and stops new cards when the cap is reached, in-flight cards finishing and the rest recorded as skipped (written and tested 2026-12-04 as a local bench_trial.py patch; not yet in sprint-bench) | ❌ |
+| docs/ROADMAP.md gets marker pairs for the anchor and card-data areas (found 2026-12-04: without them nova-roadmap render refuses, so the page cannot be regenerated) | ✅ |
+| complete | 4% |
 
 [Source data](roadmap.sexp)
 
@@ -853,3 +856,20 @@ Ideas only, from the first sprint-bench runs. Nothing here is started: until ink
 [Source data](roadmap.sexp)
 
 <!-- nova-work:card-data:end -->
+
+## v4.0.0: run the model in its released precision
+
+<!-- nova-work:v4:start -->
+
+| feature | done |
+|---|:---:|
+| Native expert precision: serve the release's NVFP4 (layers 0-19) and MXFP8 (20-23) expert bytes unchanged, with four specialised decode kernels | ❌ |
+| Tensor-core decode attention on by default ([#268](https://github.com/robotgamedevelopers/inky/pull/268), INK_TC_ATTN_DEC) | ❌ |
+| A better KV cache: the 8-bit cache is the main drift past about 512 tokens; higher precision where it matters, or a better scheme | ❌ |
+| v4 built as one target and judged by one scored run on correct cards/h; a quick KL check per piece on the way in | ❌ |
+| v3.0.x stays bit-for-bit stable and only gets faster | ❌ |
+| complete | 0% |
+
+[Source data](roadmap.sexp)
+
+<!-- nova-work:v4:end -->
