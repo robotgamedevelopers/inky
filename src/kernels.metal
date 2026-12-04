@@ -816,17 +816,18 @@ kernel void k_epi(device const uchar * PB [[buffer(1)]], device float * A [[buff
 }
 
 // ---------------------------------------------------------------------------------------------
-// loop controller: out = u*(1 - tanh(F.g)) + tanh(G.g)*m, then its RMSNorm (k_ctrl_norm, the next dispatch).
+// loop controller: out = u*(1 - tanh(F.g)) + tanh(G.g)*m, with RMSNorm fused into the last TG.
 
-struct CtrlJob { uint u_off, m_off, d_off, out_off, gain_off, forget_off, res_out, ss_off; int norm_w; uint ctr; };  // ctr: unused
+struct CtrlJob { uint u_off, m_off, d_off, out_off, gain_off, forget_off, res_out, ss_off; int norm_w; uint ctr; };
 struct CtrlArgs { uint nC; uint tstride; uint pad1, pad2; CtrlJob job[4]; };
 
 // out = u*(1 - tanh(F.g)) + tanh(G.g)*m ; G,F: E x 64 bf16. 8 lanes per channel; 256-thread TG = 32 channels.
 // writes per-TG partial sum of squares of out to ss_off[tg] (for a downstream RMSNorm).
 kernel void k_ctrl_apply(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant CtrlArgs & a [[buffer(5)]],
-                         uint3 tg [[threadgroup_position_in_grid]],
+                         device atomic_uint * CTR [[buffer(7)]], uint3 tg [[threadgroup_position_in_grid]], uint3 ntg [[threadgroups_per_grid]],
                          ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float sh[32];
+    threadgroup uint flag;
     constant CtrlJob & J = a.job[tg.y];
     const uint tok = tg.z, toff = tok * a.tstride;
     const uint ch = tg.x * 32 + sg * 4 + lane / 8;
@@ -851,21 +852,13 @@ kernel void k_ctrl_apply(device const uchar * PB [[buffer(1)]], device float * A
     }
     const float ss = tg_sum(o * o, sh, sg, lane, 8);
     if (tid == 0) A[J.ss_off + tok * 128 + tg.x] = ss;
-}
-
-// The RMSNorm of k_ctrl_apply's outputs (jobs with norm_w >= 0), as its own dispatch after a barrier: grid (1, jobs,
-// tokens) x 256 threads. It used to run in k_ctrl_apply's last threadgroup to arrive (an atomic counter), which read
-// the other threadgroups' outputs from device memory in the same dispatch; on the M3 Ultra those reads could be stale.
-kernel void k_ctrl_norm(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant CtrlArgs & a [[buffer(5)]],
-                        uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
-    constant CtrlJob & J = a.job[tg.y];
-    if (J.norm_w < 0) return;
-    const uint tok = tg.z, toff = tok * a.tstride;
-    float t = 0;
-    for (uint i = 0; i < E / 32; i++) t += A[J.ss_off + tok * 128 + i];
-    const float r = rsqrt(t / E + 1e-6f);
-    device const float * w = (device const float *) (PB + J.norm_w);
-    for (uint i = tid; i < E; i += 256) A[J.res_out + toff + i] *= r * w[i];
+    if (J.norm_w >= 0 && last_tg(CTR + J.ctr, ntg.x, tid, &flag)) {
+        float t = 0;
+        for (uint i = 0; i < ntg.x; i++) t += A[J.ss_off + tok * 128 + i];
+        const float r = rsqrt(t / E + 1e-6f);
+        device const float * w = (device const float *) (PB + J.norm_w);
+        for (uint i = tid; i < E; i += 256) A[J.res_out + toff + i] *= r * w[i];
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
