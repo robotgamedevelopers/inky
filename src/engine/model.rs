@@ -264,6 +264,7 @@ impl PreparedModel {
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(),
             sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
+            per_span_logits: std::cell::Cell::new(std::env::var_os("INK_PER_SPAN_LOGITS").is_some()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx: self.max_ctx, n_vocab: self.n_vocab,
