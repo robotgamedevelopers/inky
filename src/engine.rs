@@ -1137,6 +1137,12 @@ fn span_logits_gemms(want: &[usize], scratch_rows: usize) -> Option<Vec<LogitsGe
     Some(gemms)
 }
 
+/// Vocabulary rows of scratch the batched multi-span LM head may use: the MoE output scratch `b.yd`, idle after the last
+/// layer, up to the split partials `b.part` that follow it.
+fn span_logits_scratch_rows(b: &BArena, vocab_pad: usize) -> usize {
+    (b.part - b.yd) as usize / vocab_pad
+}
+
 /// dev (key eviction experiments): the far keys of the full-attention slots replaced by a selection (`rows` per group,
 /// the last one a summary of the evicted keys with score bias `lastbias`); keys from position `r0` on are untouched
 pub struct Prune {
@@ -9583,7 +9589,7 @@ impl Engine {
     fn span_logits_batched(&self, e: &Enc, spans: &[Span], row0: &[usize], blocks: &[usize], cur: usize, want: &[usize]) -> bool {
         let b = self.ba.get();
         let vp = self.vocab_pad();
-        let Some(gemms) = span_logits_gemms(want, (b.part - b.yd) as usize / vp) else {
+        let Some(gemms) = span_logits_gemms(want, span_logits_scratch_rows(&b, vp)) else {
             return false;
         };
         let half = b.xh[0];
