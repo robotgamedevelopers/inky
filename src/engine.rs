@@ -409,7 +409,7 @@ const C_LMHEAD: u32 = 13;
 const C_ARGMAX: u32 = 14;
 
 pub const KERNELS_NON_MPP: &[&str] = &[
-    "k_embed", "k_embed_dec", "k_mix", "k_mv", "k_mvb", "k_epi", "k_ctrl_apply",
+    "k_embed", "k_embed_dec", "k_mix", "k_mv", "k_mvb", "k_epi", "k_ctrl_apply", "k_ctrl_norm",
     "k_attn", "k_kvprep_dec", "k_attn_dec_solo", "k_attn_grp_dec", "k_attn_combine", "k_attn_combine_dec",
     "k_attn_fixed_b", "k_attn_fixed_b_blk", "k_attn_fixed_combine",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2", "k_gumbel", "k_topk_cand1", "k_topk_cand2", "k_loopcd_blend", "k_dspark_reject", "k_topk",
@@ -435,6 +435,7 @@ pub const KERNELS: &[&str] = &[
     "k_mvb",
     "k_epi",
     "k_ctrl_apply",
+    "k_ctrl_norm",
     "k_attn",
     "k_kvprep_dec",
     "k_attn_dec_solo",
@@ -13843,11 +13844,17 @@ mod decode_sized_moe {
 }
 
 /// The single-stream loop controllers (`ctrl_dec`): `k_ctrl_apply` over `njobs` jobs of `a`, one 256-thread
-/// threadgroup per 32 channels, each job's RMSNorm fused into its last threadgroup to arrive.
+/// threadgroup per 32 channels, then each job's RMSNorm (`k_ctrl_norm`) after a barrier. The norm reads every
+/// threadgroup's output; inside the same dispatch (the last threadgroup to arrive, as it was) those reads could be
+/// stale on the M3 Ultra, so single-stream decode (`inky check`) was nondeterministic and sometimes non-finite.
 fn encode_ctrl_apply(e: &Enc, pso: &dyn Fn(&str) -> Pso, a: &CtrlArgs, njobs: usize) {
     e.pso(&pso("k_ctrl_apply"));
     e.bytes(a, 5);
     e.dispatch((E / 32, njobs, 1), 256);
+    e.barrier();
+    e.pso(&pso("k_ctrl_norm"));
+    e.bytes(a, 5);
+    e.dispatch((1, njobs, 1), 256);
     e.barrier();
 }
 

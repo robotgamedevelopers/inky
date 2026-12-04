@@ -26,7 +26,7 @@ impl Rng {
 
 fn gpu() -> Gpu {
     let src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
-    Gpu::new(&src, &["k_ctrl_apply"])
+    Gpu::new(&src, &["k_ctrl_apply", "k_ctrl_norm"])
 }
 
 #[allow(clippy::mut_from_ref)]
