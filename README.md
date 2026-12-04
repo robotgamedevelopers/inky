@@ -2,9 +2,11 @@
 
 <img width="2172" height="724" alt="image" src="https://github.com/user-attachments/assets/1ae045b5-9adc-4590-8746-bd55b8bedad8" />
 
-Fast local inference for [**Inkling 2 Mini**](https://thinkingmachines.ai/news/inkling-2-mini/), built specifically for **Apple M5 Macs**. **inky** wide across multiple lanes for maximum throughput!
+Fast local inference for [**Inkling 2 Mini**](https://thinkingmachines.ai/news/inkling-2-mini/), built specifically for **Apple M5 Macs**.
 
-**inky** is not intended for interactive use. Instead, use it as part of a work system like [nova sprint](https://github.com/mas-bandwidth/nova-sprint).
+**inky** wide across multiple lanes for maximum throughput!
+
+not intended for interactive use. Instead, use it as part of a work system like [nova sprint](https://github.com/mas-bandwidth/nova-sprint).
 
 Performance on [real coding tasks](https://github.com/mas-bandwidth/sprint-bench) on a MacBook Pro M5 Max 128GB, 24 lanes wide:
 
