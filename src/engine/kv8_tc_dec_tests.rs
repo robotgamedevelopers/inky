@@ -314,7 +314,7 @@ impl L3 {
             pad1: 0,
         };
         let (k_solo, t_solo, k_grp, t_grp) =
-            if tc { ("k_attn_tc_dec_solo", 96, "k_attn_tc_grp_dec", 96) } else { ("k_attn_dec_solo", 128, "k_attn_grp_dec", 512) };
+            if tc { ("k_attn_tc_dec_solo", crate::engine::tc_dec_solo_threads(self.fmt == Fmt::Kv8), "k_attn_tc_grp_dec", 96) } else { ("k_attn_dec_solo", 128, "k_attn_grp_dec", 512) };
         run(&self.gpu, k_solo, |e| {
             e.buf(&self.pb, 0, 1);
             e.buf(&self.act, 0, 2);

@@ -6711,7 +6711,7 @@ fn tc_attn_cross_kernel_0ulp_m5() {
                 }
                 if n_solo_g > 0 {
                     e.pso(&gpu.pso("k_attn_tc_dec_solo"));
-                    e.dispatch((n_solo_g, NKV, 1), 96);
+                    e.dispatch((n_solo_g, NKV, 1), crate::engine::tc_dec_solo_threads(is_kv8));
                 }
                 if n_sh_g > 0 {
                     let ga_sh = AttnGrpDecArgs {
