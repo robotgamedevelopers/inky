@@ -16,7 +16,7 @@
 #   GEN       greedy continuation length (64)   STRIDE  prompt positions between dumped prefill rows (128)
 #   MEM_CAP_GB  each model process is killed above this resident size (64)
 #   INKY      the inky binary (default: cargo build --profile ci, target/ci/inky)
-# Model processes run one at a time under nice. Results: OUT_DIR/summary.txt (one line per comparison) and
+# Model processes run one at a time under nice -n 20, each only once no other process uses more than 300% CPU. Results: OUT_DIR/summary.txt (one line per comparison) and
 # OUT_DIR/rows/*.tsv (every row). Sampling plays no part: rows are raw logits (each side's softcap included).
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -44,7 +44,16 @@ mem_mb() {
 
 # Run one model process under nice with a memory watchdog.
 guarded() {
-    nice -n 10 "$@" &
+    # start no model process while another heavy process (>300% CPU) runs: wait for it, bounded (4 h)
+    local w busy
+    for ((w = 0; ; w++)); do
+        busy=$(ps -axo pcpu=,command= -r | awk '$1 > 300 {print; exit}')
+        [[ -z $busy ]] && break
+        ((w >= 480)) && { log "host still busy after 4 h, giving up: ${busy:0:120}"; return 75; }
+        ((w % 20 == 0)) && log "waiting for a busy host: ${busy:0:120}"
+        sleep 30
+    done
+    nice -n 20 "$@" &
     local pid=$! peak=0 mb rc=0
     while kill -0 "$pid" 2>/dev/null; do
         mb=$(mem_mb "$pid")
