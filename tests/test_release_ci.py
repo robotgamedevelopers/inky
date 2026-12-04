@@ -201,22 +201,40 @@ class ReleaseCiTests(unittest.TestCase):
         # Pull requests and main pushes run unit tests and the smoke test only, on GitHub-hosted runners
         # (Glenn, 2026-11-25); everything else runs nightly on the fleet.
         ci_jobs = workflow(ROOT / ".github/workflows/ci.yml")["jobs"]
-        self.assertEqual(set(ci_jobs), {"unit", "smoke"})
-        self.assertEqual(set(ci_jobs), release_ci.REQUIRED_JOBS)
+        self.assertEqual(set(ci_jobs), {"lint", "unit-build", "unit-shard", "unit", "smoke"})
+        self.assertEqual(release_ci.REQUIRED_JOBS, {"unit", "smoke"})
         for key, job in ci_jobs.items():
             self.assertIn("timeout-minutes", job, f"ci.yml job {key} missing timeout-minutes")
             self.assertIsInstance(job["runs-on"], str, f"ci.yml job {key} must run GitHub-hosted")
             self.assertFalse(job["runs-on"].startswith("self-hosted"), f"ci.yml job {key} runs self-hosted")
-            self.assertNotIn("strategy", job, f"ci.yml job {key} must not fan out")
+            if key != "unit-shard":
+                self.assertNotIn("strategy", job, f"ci.yml job {key} must not fan out")
             for step in job["steps"]:
                 run = step.get("run", "")
                 self.assertNotIn("--ignored", run, f"ci.yml job {key} runs an ignored test: {run!r}")
                 for slow in (r"cargo publish", r"soak", r"check-tla", r"\bgo (test|vet)\b", r"--release", r"tests/ci\.sh"):
                     self.assertIsNone(re.search(slow, run), f"ci.yml job {key} runs {slow!r}, which belongs nightly")
-        unit = [step.get("run", "") for step in ci_jobs["unit"]["steps"]]
-        for cmd in ("cargo clippy --locked --bins -- -D warnings", "cargo test --locked --bins --tests",
-                    "python3 tests/test_branch_hygiene.py", "python3 tests/test_release_ci.py"):
-            self.assertIn(cmd, unit)
+        runs = {key: "\n".join(step.get("run", "") for step in job["steps"]) for key, job in ci_jobs.items()}
+        self.assertIn("cargo clippy --locked --bins -- -D warnings", runs["lint"])
+        for script in ("tests/test_branch_hygiene.py", "tests/test_release_ci.py", "tests/test_unit_shard.py"):
+            self.assertIn(f"python3 {script}", runs["lint"])
+        # One build of every unit and integration test; the integration tests run there, the unit test binary in
+        # shards 1/N..N/N, every shard of the split listed once.
+        self.assertIn("cargo test --locked --bins --tests --no-run", runs["unit-build"])
+        self.assertIn("cargo test --locked --test '*'", runs["unit-build"])
+        shards = ci_jobs["unit-shard"]["strategy"]["matrix"]["shard"]
+        n = len(shards)
+        self.assertGreater(n, 1)
+        self.assertEqual(shards, [f"{k}/{n}" for k in range(1, n + 1)])
+        self.assertIs(ci_jobs["unit-shard"]["strategy"]["fail-fast"], False)
+        self.assertIn('python3 scripts/unit_shard.py "${{ matrix.shard }}"', runs["unit-shard"])
+        # unit is the required check: it waits for every other unit job, runs even when one failed or was skipped
+        # (a skipped required check would count as passed), and passes only when each one succeeded.
+        unit = ci_jobs["unit"]
+        self.assertEqual(set(unit["needs"]), set(ci_jobs) - {"unit", "smoke"})
+        self.assertEqual(unit["if"], "${{ always() }}")
+        self.assertIn('test "$r" = success || exit 1', runs["unit"])
+        self.assertIn(f'-eq {len(unit["needs"])}', runs["unit"])
         smoke = "\n".join(step.get("run", "") for step in ci_jobs["smoke"]["steps"])
         self.assertIn("cargo build --locked", smoke)
         self.assertIn("./target/debug/inky --help", smoke)
