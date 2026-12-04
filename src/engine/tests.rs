@@ -8088,10 +8088,12 @@ fn mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on
     std::env::set_var("INK_NO_WARM", "1");
     let ctx = 2048usize;
 
-    for exact_mode in [true, false] {
-        let kv_mode = if exact_mode { KvMode::Fp16 } else { KvMode::Kv4 };
+    // `--exact` (fp16 K/V), `--kv4`, and `--kv8` (the served default: v3.0.0's headline runs `--kv8 --kv-stitch`).
+    for kv_mode in [KvMode::Fp16, KvMode::Kv4, KvMode::Kv8] {
+        let exact_mode = kv_mode == KvMode::Fp16;
         EXACT.store(exact_mode, std::sync::atomic::Ordering::Relaxed);
-        KV4.store(!exact_mode, std::sync::atomic::Ordering::Relaxed);
+        KV4.store(kv_mode == KvMode::Kv4, std::sync::atomic::Ordering::Relaxed);
+        KV8.store(kv_mode == KvMode::Kv8, std::sync::atomic::Ordering::Relaxed);
         let eng = Engine::prepare_model(&model, ctx, LaneStore::Pooled)
             .expect("prepare Inkling-2-Mini")
             .into_engine_mode(kv_mode, 512)
@@ -8244,6 +8246,42 @@ fn mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on
             let got_pe = eng.span_logits(4).to_vec();
             let got_pt = eng.span_logits(5).to_vec();
 
+            // K/V written by the step, byte for byte: every block (window and full) the reference and the mixed lane
+            // hold over the step's rows. Slots are zeroed when taken, so rows the step did not write match too.
+            let kv_bytes_diff = |r_l: &Lane, m_l: &Lane, lo: usize, hi: usize| -> (usize, usize) {
+                let pools = eng.block_pool().borrow();
+                let (rt, mt) = (r_l.block_table().borrow(), m_l.block_table().borrow());
+                let (mut total, mut differ) = (0usize, 0usize);
+                for b in lo / crate::blocks::BLOCK..=(hi - 1) / crate::blocks::BLOCK {
+                    let bi = BlockIndex::new(b as u32);
+                    for kind in [BlockKind::Full, BlockKind::Window] {
+                        let (Some(re), Some(me)) = (rt.get(kind, bi).unwrap(), mt.get(kind, bi).unwrap()) else {
+                            panic!("block {b} ({kind:?}) missing on one lane");
+                        };
+                        let pool = pools.of(kind);
+                        let (rb, mb) = (pool.slot_bytes(re.slot()).unwrap(), pool.slot_bytes(me.slot()).unwrap());
+                        assert_eq!(rb.len(), mb.len());
+                        total += rb.len();
+                        differ += rb.iter().zip(mb).filter(|(x, y)| x != y).count();
+                    }
+                }
+                (total, differ)
+            };
+            for (label, r_l, m_l, lo, hi) in [
+                ("kv_dec_swa", &ref_d0, &mix_d0, 64usize, 65usize),
+                ("kv_dec_seal", &ref_d1, &mix_d1, 127, 128),
+                ("kv_dec_sparse", &ref_d2, &mix_d2, 1088, 1089),
+                ("kv_pf_mid", &ref_pm, &mix_pm, 0, pf_chunk),
+                ("kv_pf_end", &ref_pe, &mix_pe, 0, pf_chunk),
+                ("kv_pf_tail1", &ref_pt, &mix_pt, 128, 129),
+            ] {
+                let (total, differ) = kv_bytes_diff(r_l, m_l, lo, hi);
+                eprintln!("[mixed_m5_kv] mode={kv_mode:?} pf_chunk={pf_chunk} {label}: {differ}/{total} K/V bytes differ");
+                if exact_mode {
+                    assert_eq!(differ, 0, "{label}: --exact K/V must be byte-identical at pf_chunk={pf_chunk}");
+                }
+            }
+
             for (label, want, got) in [
                 ("ctrl1_dec_swa", &want_d0, &got_d0),
                 ("ctrl1_4_dec_seal", &want_d1, &got_d1),
@@ -8253,7 +8291,7 @@ fn mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on
             ] {
                 let (ulp, max_abs, kl) = max_ulp_and_abs(want, got);
                 eprintln!(
-                    "[mixed_m5] exact={exact_mode} pf_chunk={pf_chunk} {label}: max_ulp={ulp} max_abs={max_abs:.6} kl={kl:.3e}"
+                    "[mixed_m5] mode={kv_mode:?} pf_chunk={pf_chunk} {label}: max_ulp={ulp} max_abs={max_abs:.6} kl={kl:.3e}"
                 );
                 if exact_mode {
                     assert_eq!(
@@ -8261,9 +8299,11 @@ fn mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on
                         "{label} must be 0-ULP bit-identical in --exact at pf_chunk={pf_chunk}: ulp={ulp} max_abs={max_abs}"
                     );
                 } else {
+                    let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+                    assert_eq!(argmax(want), argmax(got), "{label}: the mixed row must pick the same token ({kv_mode:?})");
                     assert!(
                         kl < 1e-5 && max_abs < 1e-3,
-                        "{label} diverged at pf_chunk={pf_chunk} exact={exact_mode}: max_ulp={ulp} max_abs={max_abs} kl={kl}"
+                        "{label} diverged at pf_chunk={pf_chunk} mode={kv_mode:?}: max_ulp={ulp} max_abs={max_abs} kl={kl}"
                     );
                 }
             }
@@ -8302,7 +8342,7 @@ fn mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on
                 let n_got = eng.span_logits(0).to_vec();
                 let (ulp, max_abs, kl) = max_ulp_and_abs(&n_want, &n_got);
                 eprintln!(
-                    "[mixed_m5_next] exact={exact_mode} pf_chunk={pf_chunk} {label}: cs_max_ulp={cs_max_ulp} cs_max_abs={cs_max_abs:.6} lg_max_ulp={ulp} lg_max_abs={max_abs:.6} kl={kl:.3e}"
+                    "[mixed_m5_next] mode={kv_mode:?} pf_chunk={pf_chunk} {label}: cs_max_ulp={cs_max_ulp} cs_max_abs={cs_max_abs:.6} lg_max_ulp={ulp} lg_max_abs={max_abs:.6} kl={kl:.3e}"
                 );
                 if exact_mode {
                     assert_eq!(
@@ -8366,4 +8406,5 @@ fn mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on
     }
     EXACT.store(false, std::sync::atomic::Ordering::Relaxed);
     KV4.store(false, std::sync::atomic::Ordering::Relaxed);
+    KV8.store(false, std::sync::atomic::Ordering::Relaxed);
 }

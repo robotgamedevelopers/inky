@@ -30658,7 +30658,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_step_think_forcing_skips_gpu_samplers_and_forces_close_cleanly() {
+    fn mixed_step_think_forcing_skips_gpu_topk_and_forces_close_cleanly() {
         let tk = Tokenizer::for_test();
         let sp = test_sp(&tk);
         let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
@@ -30742,8 +30742,14 @@ mod tests {
             history: Vec::new(),
             track_history: false,
         };
-        assert!(!greedy_active.uses_gpu_gumbel(), "greedy top_k=0 forcing lane must also skip GPU Gumbel");
+        // A greedy forcing lane may still draw on the GPU (main's `uses_gpu_gumbel` since #224 asks only for an
+        // unmasked next token), and the draw is discarded: the forced token wins whatever the GPU sampled.
         assert!(!greedy_active.uses_gpu_topk());
+        let mut greedy_active = greedy_active;
+        let gpu_draw = tok_a;
+        greedy_active.commit_sampled_token_live(gpu_draw, &sp, &vocab, tk.eos, &live);
+        assert_eq!(greedy_active.pending, Some(sp.msg_model), "the forced token wins over a GPU draw");
+        assert!(!greedy_active.think.is_forcing());
 
         let logits = vec![0.0f32; tk.vocab_len()];
         let mut ref_sampler = Sampler::new(0.8, 32, 0.95, 0.0, 777);

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Model-check decisions recorded at the serving scheduler's production planning entry point.
-# With --replay, check a v4 JSONL capture from the GPU-backed scheduler test.
+# With --replay, check a v5 JSONL capture from the GPU-backed scheduler test.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -135,9 +135,9 @@ check_mutant one-block-unaligned 1 'let aligned = block_align > 0 && budget >= b
 check_mutant leftover-youngest $arrivals 'for (i, min_t) in picked {' 'for (i, min_t) in picked.into_iter().rev() {' 5
 check_mutant leftover-kept $arrivals 'leftover -= t - min_t;' 'let _ = t - min_t;' 5
 # The contended prefill cap: the per-lane floor lifts it, and it never lengthens a step.
-check_mutant cap-below-floor $reserve 'contended_prefill_limit.max(' 'contended_prefill_limit.min(' 1
-check_mutant cap-ignored 11 'contended_prefill_limit.max(' 'usize::MAX.max(' 94
+check_mutant cap-below-floor $reserve 'contended_prefill_limit.max(need_dec' 'contended_prefill_limit.min(need_dec' 1
+check_mutant cap-ignored 11 'contended_prefill_limit.max(need_dec' 'usize::MAX.max(need_dec' 94
 check_mutant floor-dropped 597 'contended_prefill_limit.max(need_dec.len() + need_pf.len())' 'contended_prefill_limit.max(1)' 111
 # Mixed steps: a mixed step charges no class; the cap is lifted for owed prefillers.
 check_mutant mixed-charges-credit $mixed 'let mixed_pending = None;' 'let mixed_pending = Some(StepClass::Prefill);' 1
-check_mutant mixed-cap-ignores-ceiling $mixed 'let pf_b = raw_room.min(contended_prefill_limit.max(urgent_pf_tokens).max(first_pf_min));' 'let pf_b = raw_room.min(contended_prefill_limit.max(first_pf_min));' WITNESS_CAP
+check_mutant mixed-cap-ignores-ceiling $mixed 'let pf_b = raw_room.min(contended_prefill_limit.max(urgent_pf_tokens).max(first_pf_min));' 'let pf_b = raw_room.min(contended_prefill_limit.max(first_pf_min));' 33
