@@ -6238,7 +6238,11 @@ impl Engine {
         for (i, j) in jobs.iter().enumerate() {
             a.job[i] = *j;
         }
-        self.go(e, C_CTRLA, "k_ctrl_apply", &a, (E / 32, jobs.len(), 1), 256);
+        if self.skip.get() & (1 << C_CTRLA) != 0 {
+            return;
+        }
+        e.tag(C_CTRLA);
+        encode_ctrl_apply(e, &|n| self.gpu.pso(n), &a, jobs.len());
     }
 
     fn gemm(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
@@ -13814,6 +13818,9 @@ mod kv8_tc_tests;
 mod lora_tests;
 
 #[cfg(test)]
+mod ctrl_tests;
+
+#[cfg(test)]
 mod verify_sparse_tests;
 
 #[cfg(test)]
@@ -13833,6 +13840,15 @@ mod decode_sized_moe {
         assert!(Engine::want_decode_sized(true, false, 1));
         assert!(!Engine::want_decode_sized(true, false, super::MAX_SPANS + 1));
     }
+}
+
+/// The single-stream loop controllers (`ctrl_dec`): `k_ctrl_apply` over `njobs` jobs of `a`, one 256-thread
+/// threadgroup per 32 channels, each job's RMSNorm fused into its last threadgroup to arrive.
+fn encode_ctrl_apply(e: &Enc, pso: &dyn Fn(&str) -> Pso, a: &CtrlArgs, njobs: usize) {
+    e.pso(&pso("k_ctrl_apply"));
+    e.bytes(a, 5);
+    e.dispatch((E / 32, njobs, 1), 256);
+    e.barrier();
 }
 
 /// dev (`INK_KVQ=800`): `kv_scale` of `kernels.metal`.
