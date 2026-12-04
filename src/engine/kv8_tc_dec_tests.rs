@@ -669,6 +669,22 @@ fn kl(p: &[f64], q: &[f64]) -> f64 {
     p.iter().zip(q).filter(|(&p, _)| p > 1e-12).map(|(&p, &q)| p * (p / q.max(1e-30)).ln()).sum()
 }
 
+/// The strict per-step KL bound where the reference is confident (top-1 probability above `CONFIDENT`): the
+/// repo's bound for KV8 tensor-core vs scalar prefill (`kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5`).
+const STRICT_KL: f64 = 1e-4;
+const CONFIDENT: f64 = 0.99;
+
+/// Real-model `--kv8` decode with `INK_TC_ATTN_DEC` against the default simdgroup decode, teacher-forced on the
+/// simdgroup run's greedy tokens (6000-token prompt, 48 steps). An absolute KL bound does not fit this comparison:
+/// two half-precision orderings of the same attention move a logit by ~1e-3, which is invisible where the model is
+/// sure and shows as KL up to a few 1e-2 at near-tie tokens (#268: KV8 TC decode worst 1.70e-2, FP16 TC decode
+/// 1.28e-2, both only at the 3 of 48 steps with top-1 probability 0.96 to 0.98; the default tensor-core prefill
+/// against the scalar prefill, two paths inky already accepts, reaches 6.07e-2 at the same steps; a single decode
+/// step from an identical cache gives 6.8e-3 and 8.9e-3 there and ~1e-15 next to them, so it does not compound).
+/// So the bound is relative, step by step, to that accepted pair on the same prompt and steps:
+/// - every step: KL(simd || tc) <= max(KL(simd || scalar-prefill), STRICT_KL),
+/// - every step where the simdgroup run's top-1 probability is above CONFIDENT: KL(simd || tc) < STRICT_KL,
+/// - top-1 agrees on all but at most one step, and the simdgroup run repeats bit for bit (so the reference is real).
 #[test]
 #[ignore = "requires Apple M5 Metal 4 tensor-core GPU and local GGUF"]
 fn kv8_tc_dec_real_model_kl_against_simdgroup_decode_on_m5() {
@@ -688,7 +704,7 @@ fn kv8_tc_dec_real_model_kl_against_simdgroup_decode_on_m5() {
     let prompt: Vec<u32> = base.iter().copied().cycle().take(6000).collect();
     let steps = 48usize;
 
-    // greedy tokens of the simdgroup run, replayed into the tensor-core run
+    // greedy tokens of the simdgroup run, replayed into the other runs
     let arm = |forced: Option<&[u32]>| -> (Vec<u32>, Vec<Vec<f32>>) {
         let pool = Layer3Pool::new(&eng, 1);
         let lane = pool.new_lane(&prompt, ctx);
@@ -713,25 +729,42 @@ fn kv8_tc_dec_real_model_kl_against_simdgroup_decode_on_m5() {
         (toks, logits)
     };
     let (toks, simd) = arm(None);
+    let rerun = arm(Some(&toks)).1;
     let tc = {
         let _tc = TcAttnDecScope::set();
         assert!(!eng.arith_knobs().split_attn, "INK_TC_ATTN_DEC puts --kv8 decode on the tensor cores");
         arm(Some(&toks)).1
     };
-    let (mut worst, mut sum, mut top1) = (0.0f64, 0.0f64, 0usize);
-    for (a, b) in simd.iter().zip(&tc) {
-        let ((ta, pa), (tb, pb)) = (softmax(a), softmax(b));
-        let d = kl(&pa, &pb);
+    // the accepted reference pair: the same simdgroup decode after the scalar prefill instead of the tensor-core one
+    let scalar = {
+        let _no_tc = crate::engine::NoTcAttnScope::set();
+        arm(Some(&toks)).1
+    };
+    for (step, (a, b)) in simd.iter().zip(&rerun).enumerate() {
+        assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "the simdgroup run does not repeat at step {step}");
+    }
+    let (mut worst, mut worst_ref, mut top1, mut series) = (0.0f64, 0.0f64, 0usize, String::new());
+    let mut failures = Vec::new();
+    for (step, ((a, b), r)) in simd.iter().zip(&tc).zip(&scalar).enumerate() {
+        let ((ta, pa), (tb, pb), (_, pr)) = (softmax(a), softmax(b), softmax(r));
+        let (d, d_ref, p1) = (kl(&pa, &pb), kl(&pa, &pr), pa[ta]);
         worst = worst.max(d);
-        sum += d;
+        worst_ref = worst_ref.max(d_ref);
         top1 += usize::from(ta == tb);
+        series += &format!(" {step}:{d:.1e}/{d_ref:.1e}@{p1:.3}");
+        if d > d_ref.max(STRICT_KL) {
+            failures.push(format!("step {step}: KL {d:.3e} above the scalar-prefill reference {d_ref:.3e} (top-1 p {p1:.3})"));
+        }
+        if p1 > CONFIDENT && d >= STRICT_KL {
+            failures.push(format!("step {step}: KL {d:.3e} >= {STRICT_KL:e} where the reference is confident (top-1 p {p1:.4})"));
+        }
     }
     eprintln!(
-        "[kv8-tc-dec m5] {} prompt tokens, {steps} teacher-forced steps: KL(simd || tc) worst {worst:.3e} mean {:.3e}, top-1 {top1}/{steps}",
-        prompt.len(),
-        sum / steps as f64
+        "[kv8-tc-dec m5] {} prompt tokens, {steps} teacher-forced steps: KL(simd || tc) worst {worst:.3e}, \
+         KL(simd || scalar prefill) worst {worst_ref:.3e}, top-1 {top1}/{steps}\n[kv8-tc-dec m5] step:tc/ref@p1{series}",
+        prompt.len()
     );
-    assert!(worst < 1e-3 && sum / (steps as f64) < 1e-4, "KV8 tensor-core decode KL worst {worst:.3e} mean {:.3e}", sum / steps as f64);
+    assert!(failures.is_empty(), "KV8 tensor-core decode KL out of bounds:\n{}", failures.join("\n"));
     assert!(top1 + 1 >= steps, "KV8 tensor-core decode top-1 agrees on {top1}/{steps} steps");
 }
 
