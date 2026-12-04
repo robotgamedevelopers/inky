@@ -100,3 +100,14 @@ kv4                  16.66       12.41       13.94       12.29           -
   (post == 1, serving path too) and k_attn's fused combine (INK_FUSE_COMB, off). The router has a unit test now
   (`router_fused_topk_reads_every_threadgroups_logits`, NaN planted in the logits before each of 200 repeats): it
   passes on the M3 Ultra, and serving runs are bit-identical run to run, so it is left as it is.
+
+## 22:50 ET: candidates scored at 8K and 16K (data: ~/NexusWorkspaces/rowan/work/inky-refcheck-exp/{d8k,d16k,rc16})
+- refdump --exact + INK_KVQ on the dense prompts: 800,800 (control), 801,801 (scale beside), 800,803 (WHT V),
+  803,803 (WHT K+V); real exact / kv8 / kv4 beside them. At 8K, exact->sim800 9.7 vs exact->kv8 9.8 per 1000: the sim
+  is a fair stand-in for real KV8.
+- exact->candidate collapses per 1000, 8K / 16K: kv8 9.8 / 12.6, sim 9.7 / 11.2, (a) 10.9 / 11.4, (b) V 12.1 / 12.8,
+  (b) K+V 9.3 / 9.2. Envelope (exact<->CPU) 10.0-10.6 / 11.1-13.2; noise about +-1.
+- Decision: no format change earns kernel work. KV8 is inside the fp16 envelope at length. WHT K+V (0 bytes) leans
+  best at both lengths and is the one to take if a KV8 gap ever shows on the M5; scale-beside buys nothing; V-only
+  WHT is the worst. KV4 (serving default) is the arm outside the envelope at 16K (exact->kv4 16.3, KL vs CPU 0.42).
+- Short prompts + 16K strided: rc16/summary.txt (in the PR).
