@@ -11,7 +11,7 @@ Not intended for interactive use. Instead, use it as part of a work system like 
 Performance on [real coding tasks](https://github.com/mas-bandwidth/sprint-bench) on a MacBook Pro M5 Max 128GB, 24 lanes wide:
 
 | measurement | tokens/sec |
-| --- | --- |
+| --- | :---: |
 | Output tokens across all lanes | **161** |
 | New prompt tokens processed | 349 |
 
