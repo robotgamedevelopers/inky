@@ -11652,179 +11652,47 @@ impl<'a> Run<'a> {
         }
         margins.iter().zip(within).map(|(&m, (s, w))| (m, s / cnt as f64, w)).collect()
     }
-    /// dev: what would storing the cache at `bits` per value cost in accuracy? Rounds the keys and values of positions
-    /// [from, to) in place to a per-vector linear grid (the storage stays fp16; nothing gets smaller). kbits / vbits = 0: untouched.
+    /// dev: what would storing the cache in another format cost in accuracy? Rounds the keys and values of positions
+    /// [from, to) of this lane's fp16 cache in place (`kvq_round_row`; the storage stays fp16, nothing gets smaller).
+    /// kbits / vbits = 0: untouched. Works on contiguous and pooled (blocked) lanes: the rows are read and written
+    /// through `snapshot_kv_positions` / `restore_kv_pos`, which address both layouts.
+    /// INK_KVQ_SLOTS=lo-hi limits it to those cache slots; INK_KVQ_SWA=0/1 to the full / the window slots.
     pub fn kv_quant_sim(&self, from: usize, to: usize, kbits: u32, vbits: u32) {
-        assert!(!self.kv8 && !self.kv4, "this dev tool reads the fp16 cache");
-        let h2f = |h: u16| -> f32 {
-            let sg = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 };
-            let e = ((h >> 10) & 31) as i32;
-            let m = (h & 1023) as f32;
-            if e == 0 {
-                sg * m * 2f32.powi(-24)
-            } else {
-                sg * (1.0 + m / 1024.0) * 2f32.powi(e - 15)
-            }
-        };
-        let f2h = |v: f32| -> u16 {
-            let bits = v.to_bits();
-            let sign = ((bits >> 16) & 0x8000) as u16;
-            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-            if v == 0.0 || exp <= 0 {
-                sign
-            } else {
-                let mant = (bits >> 13) & 0x3ff;
-                let rem = bits & 0x1fff;
-                let mut h =
-                    ((exp as u32) << 10 | mant) + if rem > 0x1000 || (rem == 0x1000 && mant & 1 == 1) { 1 } else { 0 };
-                if h >= 0x7c00 {
-                    h = 0x7bff;
-                }
-                sign | h as u16
-            }
-        };
-        // dev: INK_KVQ_SLOTS=lo-hi limits the rounding to those cache slots (INK_KVQ_SWA=0/1: only full / only window slots)
+        assert!(!self.kv8 && !self.kv4, "this dev tool rounds the fp16 cache");
         let slots = std::env::var("INK_KVQ_SLOTS").ok().and_then(|v| {
             let (a, b) = v.split_once('-')?;
             Some(a.parse::<usize>().ok()?..=b.parse::<usize>().ok()?)
         });
         let kind = std::env::var("INK_KVQ_SWA").ok().map(|v| v == "1");
-        for slot in 0..N_SLOT {
-            let (is_swa, _) = self.slot_kind[slot];
-            if slots.as_ref().is_some_and(|r| !r.contains(&slot)) || kind.is_some_and(|k| k != is_swa) {
-                continue;
-            }
-            let (kb, vb, cap) = self.kv_slot(slot);
-            let buf = if is_swa { self.lane.kv_swa.borrow() } else { self.lane.kv_full.borrow() };
-            let base = buf.contents().as_ptr() as *mut u16;
-            for (b, bits) in [(kb, kbits), (vb, vbits)] {
-                if bits == 0 {
-                    continue;
-                }
-                let lv = ((1u32 << (bits - 1)) - 1) as f32;
-                for g in 0..NKV {
-                    for pos in from.max(if is_swa { to.saturating_sub(EXT) } else { 0 })..to {
-                        let idx = if is_swa { pos % cap as usize } else { pos };
-                        let row = unsafe {
-                            std::slice::from_raw_parts_mut(base.add(b as usize + (g * cap as usize + idx) * HD), HD)
-                        };
-                        let v: Vec<f32> = row.iter().map(|&h| h2f(h)).collect();
-                        if (100..300).contains(&bits) {
-                            // floating formats: 100 + m = round every value to m mantissa bits; 200 + m = the same with a 3-bit exponent
-                            // (binades [0.25, 32), fixed step 2^-(m+2) below)
-                            let (m, lim) = ((bits % 100) as i32, bits >= 200);
-                            for (r, &x) in row.iter_mut().zip(&v) {
-                                if x == 0.0 {
-                                    continue;
-                                }
-                                let mut e = x.abs().log2().floor() as i32;
-                                if lim {
-                                    e = e.clamp(-2, 4);
-                                }
-                                let q = 2f32.powi(e - m);
-                                let mut y = (x / q).round() * q;
-                                if lim {
-                                    y = y.clamp(-(2f32.powi(5) - q), 2f32.powi(5) - q);
-                                }
-                                *r = f2h(y);
-                            }
+        let row = self.kv_row_bytes;
+        assert_eq!(row, HD * 2, "fp16 rows");
+        for mut undo in self.eng.snapshot_kv_positions(self.lane, from, to - from) {
+            let mut at = 0;
+            for slot in 0..N_SLOT {
+                let (is_swa, _) = self.slot_kind[slot];
+                let skip = slots.as_ref().is_some_and(|r| !r.contains(&slot)) || kind.is_some_and(|k| k != is_swa);
+                for (plane, bits) in [kbits, vbits].into_iter().enumerate() {
+                    for g in 0..NKV {
+                        let bytes = &mut undo.rows[at..at + row];
+                        at += row;
+                        if skip || bits == 0 {
                             continue;
                         }
-                        // 800: the --kv8 row format exactly (`kv_code`/`kv_quant` in kernels.metal), stored then read back.
-                        // 801: int8 with the scale stored beside the row (mx / 127 as fp16, no parity-coded bytes).
-                        // 802 / 803: 801 / 800 after the orthonormal Walsh-Hadamard rotation, rotated back on read.
-                        if (800..=803).contains(&bits) {
-                            let fwht = |x: &mut [f32]| {
-                                let mut h = 1;
-                                while h < x.len() {
-                                    for i in (0..x.len()).step_by(2 * h) {
-                                        for j in i..i + h {
-                                            let (a, b) = (x[j], x[j + h]);
-                                            x[j] = a + b;
-                                            x[j + h] = a - b;
-                                        }
-                                    }
-                                    h *= 2;
-                                }
-                                let n = (x.len() as f32).sqrt();
-                                x.iter_mut().for_each(|y| *y /= n);
-                            };
-                            let rot = bits >= 802;
-                            let mut v = v.clone();
-                            if rot {
-                                fwht(&mut v);
-                            }
-                            let mx = v.iter().fold(0f32, |a, x| a.max(x.abs()));
-                            let mut out = vec![0f32; v.len()];
-                            if bits == 801 || bits == 802 {
-                                let sc = h2f(f2h(mx / 127.0));
-                                if sc > 0.0 {
-                                    for (o, &x) in out.iter_mut().zip(&v) {
-                                        *o = (x / sc).round_ties_even().clamp(-127.0, 127.0) * sc;
-                                    }
-                                }
-                            } else {
-                                let c = kv8_emul_code(mx);
-                                let sc = kv8_emul_scale(c);
-                                for (i, (o, &x)) in out.iter_mut().zip(&v).enumerate() {
-                                    let y = x / sc;
-                                    let q = if i < 8 {
-                                        let b = ((c >> (7 - i)) & 1) as f32;
-                                        2.0 * ((y - b) * 0.5).round_ties_even() + b
-                                    } else {
-                                        y.round_ties_even()
-                                    };
-                                    *o = q.clamp(-127.0, 127.0) * sc;
-                                }
-                            }
-                            if rot {
-                                fwht(&mut out);
-                            }
-                            for (r, x) in row.iter_mut().zip(&out) {
-                                *r = f2h(*x);
-                            }
-                            continue;
+                        let mut v = [0f32; HD];
+                        for (d, x) in v.iter_mut().enumerate() {
+                            *x = crate::blocks::f16_bits_to_f32(u16::from_le_bytes([bytes[2 * d], bytes[2 * d + 1]]));
                         }
-                        // 300 + b: rotate by the orthonormal Walsh-Hadamard transform, round per vector to b bits, rotate back
-                        // (what a rotated per-vector cache would cost; dot products survive the rotation)
-                        let (rot, lv) = if (300..400).contains(&bits) {
-                            (true, ((1u32 << (bits - 301)) - 1) as f32)
-                        } else {
-                            (false, lv)
-                        };
-                        let fwht = |x: &mut [f32]| {
-                            let mut h = 1;
-                            while h < x.len() {
-                                for i in (0..x.len()).step_by(2 * h) {
-                                    for j in i..i + h {
-                                        let (a, b) = (x[j], x[j + h]);
-                                        x[j] = a + b;
-                                        x[j + h] = a - b;
-                                    }
-                                }
-                                h *= 2;
-                            }
-                            let n = (x.len() as f32).sqrt();
-                            x.iter_mut().for_each(|y| *y /= n);
-                        };
-                        let mut v = v;
-                        if rot {
-                            fwht(&mut v);
-                        }
-                        let mx = v.iter().fold(0f32, |a, x| a.max(x.abs()));
-                        if mx == 0.0 {
-                            continue;
-                        }
-                        let mut q: Vec<f32> = v.iter().map(|x| (x / mx * lv).round() * mx / lv).collect();
-                        if rot {
-                            fwht(&mut q);
-                        }
-                        for (r, x) in row.iter_mut().zip(&q) {
-                            *r = f2h(*x);
+                        let signs: [f32; HD] =
+                            std::array::from_fn(|d| crate::blocks::kv4_rademacher((slot * 2 + plane) as u32, g as u32, d as u32));
+                        let out = kvq_round_row(&v, bits, &signs);
+                        for (d, x) in out.iter().enumerate() {
+                            bytes[2 * d..2 * d + 2].copy_from_slice(&crate::blocks::f32_to_f16_bits(*x).to_le_bytes());
                         }
                     }
                 }
             }
+            assert_eq!(at, undo.rows.len());
+            self.eng.restore_kv_pos(self.lane, &undo);
         }
     }
     /// dev: raw bytes of the K/V cache holding real keys after `n` positions: (sliding-window rings, full-attention rows)
@@ -13822,6 +13690,9 @@ mod lora_tests;
 mod ctrl_tests;
 
 #[cfg(test)]
+mod kvq_tests;
+
+#[cfg(test)]
 mod verify_sparse_tests;
 
 #[cfg(test)]
@@ -13856,6 +13727,87 @@ fn encode_ctrl_apply(e: &Enc, pso: &dyn Fn(&str) -> Pso, a: &CtrlArgs, njobs: us
     e.bytes(a, 5);
     e.dispatch((1, njobs, 1), 256);
     e.barrier();
+}
+
+/// dev (`INK_KVQ`): one K or V row (HD values) stored in format `bits` and read back. `signs` are the row's
+/// Rademacher signs, used by the rotated formats (rotate: `wht(signs * x)`, back: `signs * wht(y)`; the transform is
+/// orthonormal, so dot products survive it, and KV4 rotates the same way).
+/// - 2..=16: a per-vector linear grid of `bits` bits (step `max|x| / (2^(bits-1) - 1)`).
+/// - 100 + m: every value rounded to m mantissa bits; 200 + m: the same with a 3-bit exponent (binades [0.25, 32)).
+/// - 300 + b: rotated, then a per-vector grid of b bits.
+/// - 800: the --kv8 row (`kv_code` / `kv_quant` of `kernels.metal`): int8, the scale code in the parity of bytes 0..7.
+/// - 801: int8 with the scale stored beside the row (fp16 `max|x| / 127`; +2 bytes per 128-byte row), no parity code.
+/// - 802 / 803: 801 / 800 of the rotated row.
+fn kvq_round_row(x: &[f32; HD], bits: u32, signs: &[f32; HD]) -> [f32; HD] {
+    let rotated = (300..400).contains(&bits) || bits == 802 || bits == 803;
+    let mut v = *x;
+    if rotated {
+        for (a, s) in v.iter_mut().zip(signs) {
+            *a *= s;
+        }
+        v = crate::blocks::wht128_cpu(&v);
+    }
+    let mx = v.iter().fold(0f32, |a, x| a.max(x.abs()));
+    let mut out = [0f32; HD];
+    match bits {
+        100..300 => {
+            let (m, lim) = ((bits % 100) as i32, bits >= 200);
+            for (o, &x) in out.iter_mut().zip(&v) {
+                if x == 0.0 {
+                    continue;
+                }
+                let mut e = x.abs().log2().floor() as i32;
+                if lim {
+                    e = e.clamp(-2, 4);
+                }
+                let q = 2f32.powi(e - m);
+                let mut y = (x / q).round() * q;
+                if lim {
+                    y = y.clamp(-(2f32.powi(5) - q), 2f32.powi(5) - q);
+                }
+                *o = y;
+            }
+        }
+        801 | 802 => {
+            let sc = crate::blocks::f16_bits_to_f32(crate::blocks::f32_to_f16_bits(mx / 127.0));
+            if sc > 0.0 {
+                for (o, &x) in out.iter_mut().zip(&v) {
+                    *o = (x / sc).round_ties_even().clamp(-127.0, 127.0) * sc;
+                }
+            }
+        }
+        800 | 803 => {
+            let c = kv8_emul_code(mx);
+            let sc = kv8_emul_scale(c);
+            for (i, (o, &x)) in out.iter_mut().zip(&v).enumerate() {
+                let y = x / sc;
+                let q = if i < 8 {
+                    let b = ((c >> (7 - i)) & 1) as f32;
+                    2.0 * ((y - b) * 0.5).round_ties_even() + b
+                } else {
+                    y.round_ties_even()
+                };
+                *o = q.clamp(-127.0, 127.0) * sc;
+            }
+        }
+        _ => {
+            let b = if rotated { bits - 300 } else { bits };
+            assert!((2..=16).contains(&b), "INK_KVQ format {bits}");
+            let lv = ((1u32 << (b - 1)) - 1) as f32;
+            if mx > 0.0 {
+                for (o, &x) in out.iter_mut().zip(&v) {
+                    *o = (x / mx * lv).round() * mx / lv;
+                }
+            }
+        }
+    }
+    if rotated {
+        out = crate::blocks::wht128_cpu(&out);
+        for (a, s) in out.iter_mut().zip(signs) {
+            *a *= s;
+        }
+    }
+    out
 }
 
 /// dev (`INK_KVQ=800`): `kv_scale` of `kernels.metal`.

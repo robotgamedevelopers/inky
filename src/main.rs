@@ -3260,6 +3260,24 @@ fn refdump(o: &Opts) -> Result<(), String> {
         }
         Ok(())
     };
+    // dev: INK_KVQ=kbits,vbits rounds each position's K/V as it is written (`kvq_round_row` formats), with --exact
+    let kvq: Option<(u32, u32)> = match std::env::var("INK_KVQ") {
+        Ok(v) => {
+            let (a, b) = v.split_once(',').ok_or("INK_KVQ=kbits,vbits")?;
+            if !o.exact {
+                return Err("INK_KVQ simulates a format on the fp16 cache: pass --exact".into());
+            }
+            Some((a.parse().map_err(|_| "INK_KVQ kbits")?, b.parse().map_err(|_| "INK_KVQ vbits")?))
+        }
+        Err(_) => None,
+    };
+    // the window layers keep only the last 1,024 positions: round a prefill in slices they still hold
+    let chunk_cap = if kvq.is_some() { chunk_cap.min(512) } else { chunk_cap };
+    let sim = |sess: &Session, from: usize, to: usize| {
+        if let Some((kb, vb)) = kvq {
+            sess.run().kv_quant_sim(from, to, kb, vb);
+        }
+    };
     let (t0, mut t_pf, mut t_dec) = (std::time::Instant::now(), 0f64, 0f64);
     let mut next = 0usize;
     for &p in &pos {
@@ -3268,6 +3286,7 @@ fn refdump(o: &Opts) -> Result<(), String> {
             while next <= p {
                 let end = (p + 1).min(next.saturating_add(chunk_cap));
                 sess.prefill(&toks[next..end])?;
+                sim(&sess, next, end);
                 next = end;
             }
             t_pf += t.elapsed().as_secs_f64();
@@ -3277,6 +3296,7 @@ fn refdump(o: &Opts) -> Result<(), String> {
         } else {
             while next <= p {
                 sess.decode_forced(toks[next])?;
+                sim(&sess, next, next + 1);
                 if next < p {
                     nll(&eng.span_logits(0), eng.effective_sampler_softcap(0), next);
                 }
