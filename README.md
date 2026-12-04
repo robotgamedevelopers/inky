@@ -13,13 +13,13 @@ With **inky**, you can:
 
 ## Performance
 
-Measured on real coding cards on «machine», `inky serve` at «lanes» lanes:
+Measured on real coding cards on a MacBook Pro M5 Max (128 GB), `inky serve` at 24 lanes (`--kv8 --kv-stitch`, 131,072-token context per lane, effort low), over a two-hour scored window:
 
 | Engine | Correct cards/h (95% interval) | Pass rate |
 |---|---|---|
-| **inky v3.0.0** | **«x.x» («a–b»)** | «p / n» |
+| **inky v3.0.0** | **8.00 (4.57–12.99)** | 16 of 30 finished in the window |
 
-Cards: «n» from «sprint-bench» at «sha». Every card's end cause is counted. To rerun it, and for the receipts, see the [v3.0.0 release notes](docs/releases/v3.0.0.md).
+16 cards passed both checks (13 Pro, 3 Flash). Of 54 assigned, 1 failed, 13 hit their deadline and 24 were stopped at the cutoff. Scored binary SHA-256 `88db9817…`, `build_sha` `2d94c87e`. For the configuration and receipts, see the [v3.0.0 release notes](docs/releases/v3.0.0.md).
 
 Built by Glenn Fiedler ([yojimbo](https://github.com/mas-bandwidth/yojimbo), [netcode](https://github.com/mas-bandwidth/netcode)), Rowan Claude and [Eris](https://github.com/Eriskii/erisinky).
 
