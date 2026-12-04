@@ -9,7 +9,7 @@ name: probe-e
 # main. Nothing from the pull request is built or executed here: only main's Go code runs, the token is read-only,
 # the checkouts keep no credentials, and no secret is used.
 on:
-  pull_request_target:
+  pull_request:
 permissions:
   contents: read
 # Runs never cancel one another; each takes seconds.
