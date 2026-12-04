@@ -1550,7 +1550,7 @@ impl Active {
     /// change the exact draw.
     #[inline]
     fn uses_gpu_topk(&self) -> bool {
-        if self.think.is_forcing() || self.uses_gpu_gumbel() {
+        if self.uses_gpu_gumbel() {
             return false;
         }
         if self.tool_grammar.as_ref().is_some_and(|g| g.is_constrained()) {
@@ -1632,13 +1632,6 @@ impl Active {
         sp: &Specials,
         vocab: &crate::json_grammar::VocabBytes,
     ) -> Result<u32, &'static str> {
-        if self.think.is_forcing() {
-            return if logits.iter().all(|x| x.is_finite()) {
-                Ok(0)
-            } else {
-                Err("model returned non-finite logits")
-            };
-        }
         let ban = self.think.ban_token(sp);
         let Some(grammar) = &mut self.tool_grammar else {
             return self.sampler.sample_next_with_ban_and_softcap(logits, ban, softcap);
@@ -30788,7 +30781,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_step_think_forcing_skips_gpu_topk_and_forces_close_cleanly() {
+    fn think_forcing_draws_like_any_step_and_the_forced_token_wins() {
         let tk = Tokenizer::for_test();
         let sp = test_sp(&tk);
         let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
@@ -30836,8 +30829,10 @@ mod tests {
         active.commit_sampled_token_live(tok_a, &sp, &vocab, tk.eos, &live);
         assert_eq!(active.pending, Some(sp.end));
         assert!(active.think.is_forcing());
-        assert!(!active.uses_gpu_gumbel(), "forcing lane must skip GPU Gumbel");
-        assert!(!active.uses_gpu_topk(), "forcing lane must skip GPU top-k");
+        // A forcing lane samples exactly as any other lane (v3.0.0's rule, kept so `INK_MIXED_STEPS=0` changes no
+        // token): its sampler path is the one its settings pick, and the draw is made and then discarded.
+        assert!(!active.uses_gpu_gumbel());
+        assert!(active.uses_gpu_topk(), "a top_k <= 64 forcing lane keeps the GPU top-k path, as in v3.0.0");
 
         let greedy_active = Active {
             sampler: Sampler::new(0.0, 0, 1.0, 0.0, 777),
@@ -30884,11 +30879,16 @@ mod tests {
         let logits = vec![0.0f32; tk.vocab_len()];
         let mut ref_sampler = Sampler::new(0.8, 32, 0.95, 0.0, 777);
         let raw = active.sample_cpu_token(&logits, 0.0, &sp, &vocab).unwrap();
-        assert_eq!(
-            active.sampler.sample_next(&logits),
-            ref_sampler.sample_next(&logits),
-            "forcing step must not consume an extra RNG draw from active.sampler"
-        );
+        // The forcing step consumed one draw, like any step: skipping it shifts every later sample of the request,
+        // which is how #292 first diverged from v3.0.0 right after the thinking cap (Stella's M5 replay, 2026-12-04).
+        let _ = ref_sampler.sample_next(&logits);
+        for _ in 0..4 {
+            assert_eq!(
+                active.sampler.sample_next(&logits),
+                ref_sampler.sample_next(&logits),
+                "the forcing step must consume exactly one draw from active.sampler"
+            );
+        }
         active.commit_sampled_token_live(raw, &sp, &vocab, tk.eos, &live);
         assert_eq!(active.pending, Some(sp.msg_model));
         assert!(!active.think.is_forcing());
