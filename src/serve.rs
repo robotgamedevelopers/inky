@@ -6601,6 +6601,12 @@ struct AdmissionGate {
     faults: ServeFaults,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AdmissionSnapshot {
+    queued: usize,
+    inflight: usize,
+}
+
 struct LanePermit {
     inner: Arc<(Mutex<AdmissionInner>, Condvar)>,
     leak_first_release: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -6776,6 +6782,14 @@ impl AdmissionGate {
         let (lock, _) = &*self.inner;
         let st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.admitted.saturating_add(st.waiters.len())
+    }
+
+    /// Queue depth and inflight count read under one lock, so `inflight >= queued` always holds
+    /// (separate `queued()` / `inflight()` calls can tear across a cancel or a permit release).
+    fn snapshot(&self) -> AdmissionSnapshot {
+        let (lock, _) = &*self.inner;
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        AdmissionSnapshot { queued: st.waiters.len(), inflight: st.admitted.saturating_add(st.waiters.len()) }
     }
 
     fn retry_after_secs(&self) -> u64 {
@@ -7049,13 +7063,14 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         let m = cx.metrics.lock().unwrap_or_else(|e| e.into_inner());
         (m.output as u64, m.starts_spilled)
     };
+    let admission = cx.admission.snapshot();
     let mut obj = serde_json::Map::from_iter([
         ("ok".into(), json!(ok)),
         ("mode".into(), json!(cx.sampling.mode_name())),
         ("inky_version".into(), json!(env!("CARGO_PKG_VERSION"))),
         ("build_sha".into(), json!(option_env!("INKY_BUILD_SHA").unwrap_or("unknown"))),
         ("active_lanes".into(), json!(cx.active_lanes.load(Ordering::Relaxed))),
-        ("inflight".into(), json!(cx.admission.inflight())),
+        ("inflight".into(), json!(admission.inflight)),
         ("output_tokens".into(), json!(output_tokens)),
         ("recommended_working_set_bytes".into(), json!(cx.budget.recommended_working_set_bytes)),
         ("model_bytes".into(), json!(cx.budget.model_bytes)),
@@ -7064,7 +7079,7 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         ("max_output_tokens".into(), json!(served_output_limit(cx.ctx, cx.max_tokens))),
         ("max_admitted_lanes".into(), json!(cx.budget.max_admitted_lanes)),
         ("starts_spilled".into(), json!(starts_spilled)),
-        ("queued_requests".into(), json!(cx.admission.queued())),
+        ("queued_requests".into(), json!(admission.queued)),
         ("kv8".into(), json!(cx.kv8)),
         ("kv4".into(), json!(cx.kv4)),
         ("kv_mode".into(), json!(kv_mode)),
@@ -19038,9 +19053,11 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 let res = g.acquire_with_cancel(|| {
                     // Would deadlock immediately on non-reentrant std::sync::Mutex if `st` were still held!
-                    let q = g.queued();
-                    let inf = g.inflight();
-                    assert!(inf >= q);
+                    // One snapshot, one lock: separate `queued()` / `inflight()` reads tear when another
+                    // waiter cancels between them. This waiter's own ticket is queued while it probes.
+                    let snap = g.snapshot();
+                    assert!(snap.queued >= 1, "probing waiter must still be queued: {snap:?}");
+                    assert!(snap.inflight >= snap.queued, "inflight counts every queued waiter: {snap:?}");
                     probed.fetch_add(1, Ordering::Relaxed);
                     cf[idx].load(Ordering::Acquire)
                 });

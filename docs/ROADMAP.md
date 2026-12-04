@@ -775,3 +775,31 @@ Decided on 2026-11-29: `--exact` is the frozen reference, the default is fast an
 [Source data](roadmap.sexp)
 
 <!-- nova-work:modes:end -->
+
+## Ideas from sprint-bench (2026-12-01)
+
+Ideas only, from the first sprint-bench runs. Nothing here is started: until inky passes the readiness gate (every request accounted for, no avoidable idle lanes, no runaway turns, reuse as designed, records that agree and join), the work is fixing what is broken.
+
+<!-- nova-work:sprint-bench-ideas:start -->
+
+| feature | done |
+|---|:---:|
+| Paired comparison against stock llama.cpp v1.1.0 at its best configuration (Johnny's pin), on Stella's frozen 24-card panel, scored as both-green cards/h | ❌ |
+| LoopCD sweep on pro cards: omega 0 / 0.3 / 1 / 2, tuned on the tuning half and confirmed on the held-out half | ❌ |
+| Effort low / medium / high on pro cards | ❌ |
+| Parallel attempts per card (n = 1 / 2 / 4) with distinct recorded seeds and forced divergence; pick by the card's own public checks only, never the referee | ❌ |
+| Retry only cards that failed fast (not timeouts) with a new seed; measure the flip rate, which also measures how correlated attempts are | ❌ |
+| Worker framing variants (expert frame, plan-test-verify loop, stop when the gates pass), as fixed text early in the prompt | ❌ |
+| A larger context window per tier: the GGUF declares 1,048,576 tokens and inky serves 131,072; size KV for a few long pro cards (a mixed budget) and measure quality at depth | ❌ |
+| Decode KV-read bandwidth: about 1.9 ms per lane per step at about 210 GB/s effective against 565 peak; profile first (batch 1/4/8/16/24 histogram plus a phase profile) | ❌ |
+| Lane count chosen from summed context, not a fixed width (tier-aware serving) | ❌ |
+| Loop count 4 against the trained 3 on pro cards (expected worse; a cheap check) | ❌ |
+| Share the identical harness prefix (system prompt plus tool definitions, about 10K tokens) across cards, within the reuse isolation rules | ❌ |
+| Rare threshold compaction (for example, once at 64K context), keeping append-only reuse | ❌ |
+| Fine-tune (LoRA) Inkling on solved sprint-bench cards | ❌ |
+| B=1 decode fast path, and a batched neural drafter (DSpark as tested lost: 2.9% acceptance) | ❌ |
+| complete | 0% |
+
+[Source data](roadmap.sexp)
+
+<!-- nova-work:sprint-bench-ideas:end -->
