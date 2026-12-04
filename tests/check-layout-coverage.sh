@@ -42,8 +42,8 @@ output=$1
 part=$2
 case $part in
     blocks) set -- PrefixTreeTrace Kv4Layout3 Kv4LayoutTrace ;;
-    blocks-defer) set -- ServeStepDeferW1 ServeStepDefer3 ServeStepDefer4 ServeStepDeferTicks DeferAgePlusOne ;;
-    blocks-pool) set -- PoolPreempt KvPoolCap SpillWriteBehind KvWindowPins GpuStepTimeout CardStartLeaseHardPin ;;
+    blocks-defer) set -- ServeStepDeferW1 ServeStepDefer3 ServeStepDefer4 ServeStepDeferTicks ;;
+    blocks-pool) set -- PoolPreempt KvPoolCap SpillWriteBehind KvWindowPins GpuStepTimeout ;;
     blocks-layout) set -- BlockLayout3 KvStitch3 KvStitch4 StartTails2 ;;
     blocks-wide) set -- SparseTopk3 SparseTopk5 ;;
     blocks-bypass) set -- ServeStepBypass4 ServeStepBypassW1 ServeStepBypassTicks ;;
