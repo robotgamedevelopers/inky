@@ -17527,6 +17527,136 @@ mod tests {
         cache.shutdown(&mut pools);
     }
 
+    /// Mixed steps end to end on the real engine (`INK_MIXED_STEPS`): one lane decodes 48 greedy tokens while two
+    /// 3,000-token prompts arrive and prefill under a 256-token contended cap, so the decoder rides mixed steps for
+    /// most of its reply. The same jobs run with mixing off and on, in `--exact` (fp16 K/V) and `--kv8` (the served
+    /// default). Every request's tokens must match the run without mixing, and the run with it must have mixed.
+    #[test]
+    #[ignore = "requires local Inkling-2-Mini GGUF model on Metal GPU (M5)"]
+    fn serve_mixed_steps_match_homogeneous_steps_token_for_token_on_m5() {
+        let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+        assert!(std::path::Path::new(&model).exists(), "model not found at {model}");
+        let run = |kv8: bool, mixed: bool| -> (Vec<Vec<u32>>, u64, u64) {
+            crate::engine::EXACT.store(!kv8, Ordering::Relaxed);
+            crate::engine::KV8.store(kv8, Ordering::Relaxed);
+            crate::engine::KV4.store(false, Ordering::Relaxed);
+            let eng = Engine::load(&model, 8192);
+            crate::engine::EXACT.store(false, Ordering::Relaxed);
+            crate::engine::KV8.store(false, Ordering::Relaxed);
+            eng.ensure_batch(eng.chunk);
+            eng.ensure_dbatch(4);
+            eng.init_serve_block_pools(4u64 << 30, 4);
+            let tk = Tokenizer::load(&eng.g);
+            let sp = Specials {
+                msg_user: special(&tk, "<|message_user|>"),
+                msg_model: special(&tk, "<|message_model|>"),
+                msg_system: special(&tk, "<|message_system|>"),
+                msg_tool: special(&tk, "<|message_tool|>"),
+                c_text: special(&tk, "<|content_text|>"),
+                c_think: special(&tk, "<|content_thinking|>"),
+                c_xml: special(&tk, "<|content_xml|>"),
+                c_tool: special(&tk, "<|content_invoke_tool_json|>"),
+                end: special(&tk, "<|end_message|>"),
+                end_sampling: special(&tk, "<|content_model_end_sampling|>"),
+                endoftext: tk.endoftext(),
+            };
+            let prompt = |text: &str, len: usize| -> Vec<u32> {
+                let base = tk.encode(text, false);
+                let mut toks = vec![sp.msg_user, sp.c_text];
+                while toks.len() < len {
+                    toks.extend_from_slice(&base);
+                }
+                toks.truncate(len);
+                toks.extend_from_slice(&[sp.end, sp.msg_model, sp.c_text]);
+                toks
+            };
+            let short = prompt("Write a short story about a lighthouse keeper who counts ships. ", 200);
+            let long_a = prompt("Explain how a block table maps token positions to cache slots, step by step. ", 3000);
+            let long_b = prompt("List the invariants of a starvation-bounded scheduler and why each one holds. ", 3000);
+            let (jtx, jrx) = channel::<Job>();
+            let client = std::thread::spawn(move || {
+                let admission = AdmissionGate::new(4, 4, Duration::from_secs(5));
+                let job = |seq: u64, toks: Vec<u32>, n: usize| {
+                    let (out, events) = job_events();
+                    let job =
+                        Job::new(seq, Instant::now(), toks, n, 0.0, 0, 1.0, 1, 0, 0.0, 0, out, admission.try_acquire().unwrap());
+                    (job, events)
+                };
+                let collect = |events: &JobEvents, first: Vec<u32>| -> Vec<u32> {
+                    let mut toks = first;
+                    loop {
+                        match events.rx.recv_timeout(Duration::from_secs(300)).unwrap() {
+                            Ev::Tok(t) => toks.push(t),
+                            Ev::Alive => {}
+                            Ev::Done { .. } => return toks,
+                            Ev::Err(e) | Ev::Failed(e) => panic!("request failed: {e}"),
+                        }
+                    }
+                };
+                let (j0, e0) = job(1, short, 48);
+                jtx.send(j0).unwrap();
+                // The decoder is decoding before the prefills arrive.
+                let mut first = Vec::new();
+                while first.len() < 2 {
+                    match e0.rx.recv_timeout(Duration::from_secs(300)).unwrap() {
+                        Ev::Tok(t) => first.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { .. } => panic!("request 1 ended before the prefills arrived"),
+                        Ev::Err(e) | Ev::Failed(e) => panic!("request 1 failed: {e}"),
+                    }
+                }
+                let (j1, e1) = job(2, long_a, 8);
+                let (j2, e2) = job(3, long_b, 8);
+                jtx.send(j1).unwrap();
+                jtx.send(j2).unwrap();
+                let t0 = collect(&e0, first);
+                let t1 = collect(&e1, Vec::new());
+                let t2 = collect(&e2, Vec::new());
+                drop(jtx);
+                vec![t0, t1, t2]
+            });
+            let live = Arc::new(LiveCounters::default());
+            live.enable();
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            scheduler_with_mixed(
+                &eng,
+                &tk,
+                sp,
+                4,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                Arc::new(SchedulerHealth::new(Instant::now())),
+                live.clone(),
+                None,
+                step::SERVE_PREFILL_SHARE,
+                Some(256),
+                mixed,
+                None,
+            );
+            let toks = client.join().unwrap();
+            let mut snap = serde_json::Map::new();
+            live.insert_steps(&mut snap);
+            let rows = |k: &str| snap.get(k).and_then(Value::as_u64).unwrap_or(0);
+            (toks, rows("mixed_decode_rows_total"), rows("mixed_prefill_rows_total"))
+        };
+        for kv8 in [false, true] {
+            let mode = if kv8 { "kv8" } else { "exact" };
+            let (off, off_dec, _) = run(kv8, false);
+            let (on, on_dec, on_pf) = run(kv8, true);
+            eprintln!("[mixed_serve_m5] {mode}: mixed decode rows {on_dec}, mixed prefill rows {on_pf}; off {off:?}; on {on:?}");
+            assert_eq!(off_dec, 0, "{mode}: mixing off must run no mixed step");
+            assert!(on_dec >= 16 && on_pf >= 4096, "{mode}: the decoder must ride mixed steps ({on_dec} rows, {on_pf} prefill rows)");
+            assert_eq!(off[0].len(), 48, "{mode}: the decoder's reply");
+            for (k, (a, b)) in off.iter().zip(&on).enumerate() {
+                assert_eq!(a, b, "{mode}: request {} tokens differ with mixed steps", k + 1);
+            }
+        }
+    }
+
     /// End-to-end Metal GPU integration test: 3-turn 10,000+-token conversation (>= EXT = 1024)
     /// through `serve::scheduler` verifies `cached >= 9,900` on Turn 2 & Turn 3 AND exact
     /// token-for-token greedy parity with cold uncached Layer 2 solo execution.

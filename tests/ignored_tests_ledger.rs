@@ -330,6 +330,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "engine::tests::mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on_m5",
         ),
         (
+            "src/serve.rs",
+            "serve_mixed_steps_match_homogeneous_steps_token_for_token_on_m5",
+            "tests/nightly.sh",
+            "serve::tests::serve_mixed_steps_match_homogeneous_steps_token_for_token_on_m5",
+        ),
+        (
             "src/engine/tests.rs",
             "paged_verify_kv_snapshot_and_restore_covers_all_48_loop_passes",
             ".github/workflows/nightly.yml",
