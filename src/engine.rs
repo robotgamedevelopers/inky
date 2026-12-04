@@ -1003,16 +1003,26 @@ pub(crate) struct TailPlan {
 impl TailPlan {
     /// The plan for spans of these lengths, or `None` when there are fewer than two spans, too many for one
     /// `k_rowcopy` table, or no span long enough to trim.
+    #[cfg(test)]
     pub(crate) fn new(lens: &[usize]) -> Option<TailPlan> {
-        if lens.len() < 2 || lens.len() > MAX_SPANS || lens.iter().all(|&t| fast_paths::tail_trim_start(t) == 0) {
+        let starts: Vec<usize> = lens.iter().map(|&t| fast_paths::tail_trim_start(t)).collect();
+        Self::with_starts(lens, &starts)
+    }
+
+    /// The plan for spans of these lengths trimmed from these starts (`ts <= tail_trim_start(t)`; 0 keeps every row),
+    /// or `None` when there are fewer than two spans, too many for one `k_rowcopy` table, or nothing to trim.
+    pub(crate) fn with_starts(lens: &[usize], starts: &[usize]) -> Option<TailPlan> {
+        assert_eq!(lens.len(), starts.len());
+        if lens.len() < 2 || lens.len() > MAX_SPANS || starts.iter().all(|&ts| ts == 0) {
             return None;
         }
         let mut c0 = 0;
         let spans = lens
             .iter()
-            .map(|&t| {
+            .zip(starts)
+            .map(|(&t, &ts)| {
                 assert!(t > 0, "a prefill span has at least one row");
-                let ts = fast_paths::tail_trim_start(t);
+                assert!(ts <= fast_paths::tail_trim_start(t), "a trim keeps at least the tail trim's rows");
                 let s = TailSpan { ts, rows: t - ts, c0 };
                 c0 += s.rows;
                 s
@@ -2773,6 +2783,10 @@ struct VerifySpan {
     /// `p0 + n_keep` after rollback. Absent until then. Not a seal of the span's end, and not `cs_at_prompt`.
     accepted_end: Option<usize>,
 }
+/// Rows a span keeping its state after `m` rows computes in the last layer before `m` (`Engine::keep_trim_start`): the
+/// three the state holds and the three before them, which make the FFN post-conv's inputs exact.
+const KEEP_TRIM_ROWS: usize = 6;
+
 /// The conv state of chosen prefill spans after their first `m` rows, captured inside the step (`k_state_keep`), so a span
 /// can run through a start-point checkpoint and the checkpoint still keeps the state a span ending there leaves in `cs`.
 struct SpanKeep {
@@ -2782,6 +2796,8 @@ struct SpanKeep {
     at: Vec<(usize, usize)>,
     /// The lane of each kept span, checked on readback.
     lanes: Vec<*const Lane>,
+    /// The length of each kept span: a trimmed conv site's rows start `t - site rows` into it.
+    span_t: Vec<usize>,
     /// The step these images belong to has been encoded: they are read once it completes.
     encoded: bool,
 }
@@ -7140,7 +7156,7 @@ impl Engine {
         let bytes = at.len() * CS_STRIDE_BYTES;
         let reuse = slot.as_ref().is_some_and(|g| g.cs.length() >= bytes);
         if !reuse {
-            *slot = Some(SpanKeep { cs: self.gpu.buffer(bytes), at: Vec::new(), lanes: Vec::new(), encoded: false });
+            *slot = Some(SpanKeep { cs: self.gpu.buffer(bytes), at: Vec::new(), lanes: Vec::new(), span_t: Vec::new(), encoded: false });
         }
         let g = slot.as_mut().unwrap();
         g.at = at.to_vec();
@@ -7148,16 +7164,34 @@ impl Engine {
         g.encoded = false;
     }
 
+    /// The last layer's trim start for span `si`: the tail trim's, but no later than `KEEP_TRIM_ROWS` rows before the
+    /// first prefix the span keeps. Rows from `ts + 3` on are exact at the FFN post-conv's input (`ts` at the attention
+    /// post-conv's), so a kept prefix `m` with `m - 3 >= ts + 3` reads only exact rows.
+    fn keep_trim_start(&self, spans: &[Span], si: usize, keeping: bool) -> usize {
+        let ts = fast_paths::tail_trim_start(spans[si].t);
+        if !keeping {
+            return ts;
+        }
+        let slot = self.span_keep.borrow();
+        let first = slot.as_ref().and_then(|g| g.at.iter().filter(|&&(s, _)| s == si).map(|&(_, m)| m).min());
+        match first {
+            Some(m) => ts.min(m.saturating_sub(KEEP_TRIM_ROWS)),
+            None => ts,
+        }
+    }
+
     /// Check the armed keeps against this step's spans and start recording; false when none is armed.
     fn arm_span_keep(&self, spans: &[Span], n_dec: usize) -> bool {
         let mut slot = self.span_keep.borrow_mut();
         let Some(g) = slot.as_mut().filter(|g| !g.at.is_empty() && !g.encoded) else { return false };
         g.lanes.clear();
+        g.span_t.clear();
         for (k, &(si, m)) in g.at.iter().enumerate() {
             assert!(!g.at[..k].contains(&(si, m)), "span {si} keeps prefix {m} twice");
             assert!(si >= n_dec && si < spans.len(), "kept span {si} is not a prefill span of this step");
             assert!(m >= 1 && m < spans[si].t, "kept prefix {m} is not inside span {si} (t = {})", spans[si].t);
             g.lanes.push(spans[si].lane as *const Lane);
+            g.span_t.push(spans[si].t);
         }
         self.span_keep_record.set(true);
         true
@@ -8050,6 +8084,10 @@ impl Engine {
                     .enumerate()
                     .filter(|&(_, &(s, _))| s == si)
                     .map(|(k, &(_, m))| {
+                        // A trimmed site's rows are the span's last `su.t`: the prefix is counted from its first.
+                        let skipped = g.span_t[k] - su.t as usize;
+                        assert!(skipped == 0 || m >= skipped + KEEP_TRIM_ROWS, "kept prefix {m} reads trimmed rows");
+                        let m = m - skipped;
                         let sk = StateKeepArgs {
                             x_off: su.x_off,
                             ldx: su.ldx,
@@ -9066,13 +9104,15 @@ impl Engine {
         let mut tail_plan: Option<TailPlan> = None;
         // A mixed step keeps every row: its decode rows go through the decode post-conv in the batch layout, which
         // the compact tail rows would not match. `n_dec > 0` turns the trim off for decode and mixed steps alike.
-        // A span keeping its state at an interior row needs that row's last-layer convolution inputs: no trim.
+        // A span keeping its state after `m` rows needs the last layer's convolution inputs on rows `m - 3..m`, exact:
+        // its trim starts at most `KEEP_TRIM_ROWS` rows before the first kept prefix (`keep_trim_start`).
         let keeping = self.arm_span_keep(spans, n_dec);
-        if fast_paths::tail_trim_step(self.hgemm, self.tail.get(), n_dec > 0, verify_k.is_some() || keeping) {
+        if fast_paths::tail_trim_step(self.hgemm, self.tail.get(), n_dec > 0, verify_k.is_some()) {
+            let starts: Vec<usize> = (0..spans.len()).map(|si| self.keep_trim_start(spans, si, keeping)).collect();
             if spans.len() == 1 {
-                trim[N_PHYS - 1] = fast_paths::tail_trim_start(t);
+                trim[N_PHYS - 1] = starts[0];
             } else {
-                tail_plan = TailPlan::new(&spans.iter().map(|sp| sp.t).collect::<Vec<_>>());
+                tail_plan = TailPlan::with_starts(&spans.iter().map(|sp| sp.t).collect::<Vec<_>>(), &starts);
             }
         }
         // After each layer: every `chunk` layers, commit what is encoded and continue in a new buffer, bound alike.
