@@ -1,0 +1,113 @@
+Fri Dec  4 15:18:23 EST 2026
+Now drawing from 'AC Power'
+vm.swapusage: total = 14336.00M  used = 12812.69M  free = 1523.31M  (encrypted)
+15:18  up 1 day,  4:56, 1 user, load averages: 3.40 3.37 4.78
+[inky] not in inky mode: the GPU keeps the macOS default limit (sudo inky tune-memory installs inky mode; tuning m5-pro-64gb, default_lanes 32)
+[inky] loaded Inkling-2-Mini-native-attnQ8-o6.gguf (16.3 GiB mapped, 73.2 MiB params) in 371.18ms
+[inky] warmed 16.3 GiB of weights in 5s
+pooled BlockPool: kv_budget=29.3 GiB full_slots=3353 win_slots=591 mode=Kv8 sparse_topk=None shared_pct=0%
+8201 tokens of text; KV+sketch per disjoint lane at 8192: 0.22 GiB
+    ctx   prefill t/s      TTFT s   1 stream t/s  lanes   lanes t/s      gain  GPU GiB
+   8192          1148         7.1           29.1      1        29.0     1.00x     24.7
+profile: 1 lanes at ctx 8192 (decode position 8199), kv=Kv8 sparse_topk=None anchors=4
+  plain step 33.792 ms GPU (median of 5); profiled step 38.758 ms GPU in 843 encoders (+4.966 ms for the split), 1.0000 ns/tick
+            class        ms      % dispatches
+      MoE experts    12.853  33.2%         96
+            dense    10.327  26.6%        192
+       mix + norm     3.275   8.4%        121
+        attention     2.534   6.5%         96
+        MoE route     1.780   4.6%         96
+    dense lm_head     1.578   4.1%          1
+             ctrl     1.091   2.8%         96
+         K/V prep     0.461   1.2%         48
+        ShortConv     0.323   0.8%         96
+      MoE combine     0.238   0.6%         48
+            embed     0.008   0.0%          1
+   sum of classes    34.467  88.9%
+     unattributed     4.291  11.1%  (profiled step minus the classes: encoder transitions)
+                        k_moe_dec_sg4_4k    12.853 ms     96
+                    k_gemm_dec_sg4 [qkv]     5.438 ms     48
+                k_gemm_dec_sg4_q8_0 [wo]     2.203 ms     48
+                  k_attn_dec_solo [attn]     2.044 ms     48
+            k_gemm_dec_sg4_q6k [lm_head]     1.578 ms      1
+         k_gemm_dec_sg4_bf16 [ctrl_down]     1.293 ms     24
+              k_gemm_dec_sg4 [ctrl_down]     1.252 ms     24
+            k_gemm_dec_sg4_bf16 [router]     1.138 ms     48
+                  k_mix_b_2_4 [mix_attn]     0.800 ms     24
+                  k_ctrl_gf [ctrl_apply]     0.709 ms     48
+       k_moe_topk_route_dec [topk_route]     0.642 ms     48
+            k_attn_combine_dec [combine]     0.491 ms     48
+                   k_kvprep_dec [kvprep]     0.461 ms     48
+                   k_mix_b_4_1 [mix_ffn]     0.412 ms     18
+              k_ctrl_apply_b [ctrl_norm]     0.382 ms     48
+                   k_mix_b_3_1 [mix_ffn]     0.344 ms     18
+                  k_mix_b_4_1 [mix_attn]     0.299 ms     13
+                  k_mix_b_3_1 [mix_attn]     0.291 ms     15
+                   k_mix_b_5_1 [mix_ffn]     0.240 ms      6
+                 k_moe_comb_h [moe_comb]     0.238 ms     48
+         k_postconv_state_dec [ffn_post]     0.185 ms     48
+                  k_mix_b_3_3 [mix_attn]     0.177 ms      3
+                  k_mix_b_4_3 [mix_attn]     0.163 ms      3
+                  k_mix_b_5_1 [mix_attn]     0.158 ms      4
+                       k_tohalf [gather]     0.141 ms     48
+          k_postconv_state_dec [wo_post]     0.138 ms     48
+                  k_mix_b_2_1 [mix_attn]     0.115 ms      7
+                   k_mix_b_2_1 [mix_ffn]     0.114 ms      6
+                  k_mix_b_5_3 [mix_attn]     0.061 ms      1
+                  k_mix_b_2_3 [mix_attn]     0.044 ms      1
+                   k_mix_b_5_1 [out_mix]     0.041 ms      1
+                   k_mix_b_id [mix_attn]     0.014 ms      1
+                     k_embed_dec [embed]     0.008 ms      1
+   8192          1148         7.1           29.1     24       158.5     5.45x     24.8
+profile: 24 lanes at ctx 8192 (decode position 8199), kv=Kv8 sparse_topk=None anchors=4
+  plain step 156.271 ms GPU (median of 5); profiled step 161.683 ms GPU in 843 encoders (+5.413 ms for the split), 1.0000 ns/tick
+            class        ms      % dispatches
+      MoE experts    99.024  61.2%         96
+        attention    33.955  21.0%         96
+            dense    14.049   8.7%        192
+       mix + norm     3.241   2.0%        121
+    dense lm_head     2.308   1.4%          1
+        MoE route     1.851   1.1%         96
+             ctrl     1.581   1.0%         96
+        ShortConv     0.661   0.4%         96
+         K/V prep     0.514   0.3%         48
+      MoE combine     0.319   0.2%         48
+            embed     0.014   0.0%          1
+   sum of classes   157.517  97.4%
+     unattributed     4.166   2.6%  (profiled step minus the classes: encoder transitions)
+                        k_moe_dec_sg4_4k    99.024 ms     96
+                  k_attn_dec_solo [attn]    32.111 ms     48
+                    k_gemm_dec_sg4 [qkv]     7.070 ms     48
+                k_gemm_dec_sg4_q8_0 [wo]     3.331 ms     48
+            k_gemm_dec_sg4_q6k [lm_head]     2.308 ms      1
+            k_attn_combine_dec [combine]     1.844 ms     48
+              k_gemm_dec_sg4 [ctrl_down]     1.747 ms     24
+         k_gemm_dec_sg4_bf16 [ctrl_down]     1.663 ms     24
+            k_gemm_dec_sg4_bf16 [router]     1.305 ms     48
+                  k_ctrl_gf [ctrl_apply]     1.056 ms     48
+                  k_mix_b_2_4 [mix_attn]     0.803 ms     24
+       k_moe_topk_route_dec [topk_route]     0.546 ms     48
+              k_ctrl_apply_b [ctrl_norm]     0.525 ms     48
+                   k_kvprep_dec [kvprep]     0.514 ms     48
+                   k_mix_b_4_1 [mix_ffn]     0.468 ms     18
+         k_postconv_state_dec [ffn_post]     0.357 ms     48
+                  k_mix_b_4_1 [mix_attn]     0.336 ms     13
+                   k_mix_b_3_1 [mix_ffn]     0.327 ms     18
+                 k_moe_comb_h [moe_comb]     0.319 ms     48
+          k_postconv_state_dec [wo_post]     0.304 ms     48
+                  k_mix_b_3_1 [mix_attn]     0.275 ms     15
+                       k_tohalf [gather]     0.237 ms     48
+                   k_mix_b_5_1 [mix_ffn]     0.233 ms      6
+                  k_mix_b_5_1 [mix_attn]     0.153 ms      4
+                  k_mix_b_2_1 [mix_attn]     0.135 ms      7
+                  k_mix_b_3_3 [mix_attn]     0.134 ms      3
+                  k_mix_b_4_3 [mix_attn]     0.111 ms      3
+                   k_mix_b_2_1 [mix_ffn]     0.107 ms      6
+                  k_mix_b_5_3 [mix_attn]     0.058 ms      1
+                  k_mix_b_2_3 [mix_attn]     0.042 ms      1
+                   k_mix_b_5_1 [out_mix]     0.038 ms      1
+                   k_mix_b_id [mix_attn]     0.022 ms      1
+                     k_embed_dec [embed]     0.014 ms      1
+EXIT 0
+vm.swapusage: total = 14336.00M  used = 12804.69M  free = 1531.31M  (encrypted)
+Fri Dec  4 15:19:27 EST 2026

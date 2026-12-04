@@ -1,0 +1,8 @@
+13:58 pf-code.nat-exact exit 0: refdump: 71 rows of 200058 to out/pf-code.nat-exact.logits; mode exact; 1004 tokens (940 prompt); prefill 3.5 s, decode 3.0 s, total 6.6 s
+14:07 d8k.nat-exact exit 0: refdump: 2132 rows of 200058 to out/d8k.nat-exact.logits; mode exact; 8529 tokens (1 prompt); prefill 0.1 s, decode 295.0 s, total 299.7 s
+14:10 tx0.nat-exact exit 0: refdump: 1250 rows of 200058 to out/tx0.nat-exact.logits; mode exact; 14549 tokens (9549 prompt); prefill 17.0 s, decode 180.2 s, total 200.1 s
+14:14 tx1.nat-exact exit 0: refdump: 1250 rows of 200058 to out/tx1.nat-exact.logits; mode exact; 13839 tokens (8839 prompt); prefill 16.0 s, decode 178.9 s, total 197.6 s
+14:19 tx2.nat-exact exit 0: refdump: 1250 rows of 200058 to out/tx2.nat-exact.logits; mode exact; 14612 tokens (9612 prompt); prefill 17.6 s, decode 180.7 s, total 201.0 s
+14:19 pf-agent.nat-exact exit 0: refdump: 84 rows of 200058 to out/pf-agent.nat-exact.logits; mode exact; 2678 tokens (2614 prompt); prefill 6.7 s, decode 2.1 s, total 9.0 s
+14:19 pf-long8k.nat-exact exit 0: refdump: 130 rows of 200058 to out/pf-long8k.nat-exact.logits; mode exact; 8529 tokens (8465 prompt); prefill 25.4 s, decode 2.3 s, total 28.0 s
+14:21 pf-long16k.nat-exact exit 0: refdump: 191 rows of 200058 to out/pf-long16k.nat-exact.logits; mode exact; 16342 tokens (16278 prompt); prefill 57.4 s, decode 2.3 s, total 60.4 s

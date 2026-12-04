@@ -1,0 +1,17 @@
+14:24 pf-code.ref-exact exit 0: refdump: 71 rows of 200058 to out/pf-code.ref-exact.logits; mode exact; 1004 tokens (940 prompt); prefill 2.1 s, decode 2.1 s, total 4.4 s
+14:29 d8k.ref-exact exit 0: refdump: 2132 rows of 200058 to out/d8k.ref-exact.logits; mode exact; 8529 tokens (1 prompt); prefill 0.1 s, decode 326.9 s, total 332.0 s
+14:33 tx0.ref-exact exit 0: refdump: 1250 rows of 200058 to out/tx0.ref-exact.logits; mode exact; 14549 tokens (9549 prompt); prefill 19.0 s, decode 204.7 s, total 227.2 s
+14:37 tx1.ref-exact exit 0: refdump: 1250 rows of 200058 to out/tx1.ref-exact.logits; mode exact; 13839 tokens (8839 prompt); prefill 15.5 s, decode 196.9 s, total 215.7 s
+14:40 tx2.ref-exact exit 0: refdump: 1250 rows of 200058 to out/tx2.ref-exact.logits; mode exact; 14612 tokens (9612 prompt); prefill 17.7 s, decode 199.9 s, total 220.5 s
+14:41 pf-agent.ref-exact exit 0: refdump: 84 rows of 200058 to out/pf-agent.ref-exact.logits; mode exact; 2678 tokens (2614 prompt); prefill 6.4 s, decode 2.1 s, total 8.7 s
+14:41 pf-long8k.ref-exact exit 0: refdump: 130 rows of 200058 to out/pf-long8k.ref-exact.logits; mode exact; 8529 tokens (8465 prompt); prefill 23.9 s, decode 2.4 s, total 26.6 s
+14:42 pf-long16k.ref-exact exit 0: refdump: 191 rows of 200058 to out/pf-long16k.ref-exact.logits; mode exact; 16342 tokens (16278 prompt); prefill 55.4 s, decode 2.5 s, total 58.4 s
+14:47 d8k.ref-kv8 exit 0: refdump: 2132 rows of 200058 to out/d8k.ref-kv8.logits; mode kv8; 8529 tokens (1 prompt); prefill 0.1 s, decode 304.5 s, total 309.7 s
+14:51 tx0.ref-kv8 exit 0: refdump: 1250 rows of 200058 to out/tx0.ref-kv8.logits; mode kv8; 14549 tokens (9549 prompt); prefill 8.5 s, decode 181.8 s, total 193.3 s
+14:54 tx1.ref-kv8 exit 0: refdump: 1250 rows of 200058 to out/tx1.ref-kv8.logits; mode kv8; 13839 tokens (8839 prompt); prefill 7.9 s, decode 175.1 s, total 186.0 s
+14:59 d8k.prod-kv8 exit 0: refdump: 2132 rows of 200058 to out/d8k.prod-kv8.logits; mode kv8; 8529 tokens (1 prompt); prefill 0.1 s, decode 285.5 s, total 290.2 s
+15:02 tx0.prod-kv8 exit 0: refdump: 1250 rows of 200058 to out/tx0.prod-kv8.logits; mode kv8; 14549 tokens (9549 prompt); prefill 8.5 s, decode 172.6 s, total 184.4 s
+15:05 tx1.prod-kv8 exit 0: refdump: 1250 rows of 200058 to out/tx1.prod-kv8.logits; mode kv8; 13839 tokens (8839 prompt); prefill 7.7 s, decode 170.1 s, total 180.9 s
+15:10 d8k.nat-kv8 exit 0: refdump: 2132 rows of 200058 to out/d8k.nat-kv8.logits; mode kv8; 8529 tokens (1 prompt); prefill 0.1 s, decode 288.9 s, total 293.7 s
+15:13 tx0.nat-kv8 exit 0: refdump: 1250 rows of 200058 to out/tx0.nat-kv8.logits; mode kv8; 14549 tokens (9549 prompt); prefill 8.9 s, decode 175.0 s, total 187.1 s
+15:17 tx1.nat-kv8 exit 0: refdump: 1250 rows of 200058 to out/tx1.nat-kv8.logits; mode kv8; 13839 tokens (8839 prompt); prefill 8.1 s, decode 173.9 s, total 184.9 s

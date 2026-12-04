@@ -1,0 +1,76 @@
+== prod-exact vs ref-exact
+d8k:prod-exact rows=2132 kl_mean=0.388 kl_p99=8.47 kl_max=21.8 top1=1894/2132 pf_kl_mean=0.0207 dec_kl_mean=0.388 dec_kl_p99=8.48 dec_top1=1893/2131
+tx0:prod-exact rows=1250 kl_mean=0.398 kl_p99=4.76 kl_max=11 top1=965/1250 pf_kl_mean=0.036 dec_kl_mean=0.398 dec_kl_p99=4.76 dec_top1=964/1249
+tx1:prod-exact rows=1250 kl_mean=0.582 kl_p99=8.47 kl_max=19.7 top1=1026/1250 pf_kl_mean=0.114 dec_kl_mean=0.583 dec_kl_p99=8.47 dec_top1=1026/1249
+tx2:prod-exact rows=1250 kl_mean=0.197 kl_p99=4.02 kl_max=12.8 top1=1105/1250 pf_kl_mean=0.0044 dec_kl_mean=0.197 dec_kl_p99=4.02 dec_top1=1104/1249
+pf-code:prod-exact rows=71 kl_mean=0.0217 kl_p99=0.365 kl_max=0.683 top1=67/71 pf_kl_mean=0.12 dec_kl_mean=0.00912 dec_kl_p99=0.0625 dec_top1=60/63
+pf-agent:prod-exact rows=84 kl_mean=0.165 kl_p99=3.85 kl_max=5.75 top1=79/84 pf_kl_mean=0.37 dec_kl_mean=0.097 dec_kl_p99=2.23 dec_top1=62/63
+pf-long8k:prod-exact rows=130 kl_mean=0.186 kl_p99=4.39 kl_max=10 top1=120/130 pf_kl_mean=0.354 dec_kl_mean=0.00762 dec_kl_p99=0.0925 dec_top1=61/63
+pf-long16k:prod-exact rows=191 kl_mean=0.313 kl_p99=6.79 kl_max=10 top1=174/191 pf_kl_mean=0.463 dec_kl_mean=0.00756 dec_kl_p99=0.073 dec_top1=61/63
+fixture        rows  nll_ref nll_cand     dNLL  top1_all   coll_r>c   coll_c>r
+d8k            8525   1.9310   1.9236  -0.0074    89.47%      10.79      12.08
+tx0            4997   4.9905   5.0075  +0.0170    78.43%       3.40       3.00
+tx1            4997   3.2284   3.2333  +0.0049    81.19%      11.81      15.41
+tx2            4997   2.7549   2.7955  +0.0406    88.93%       6.00       4.20
+pf-code          71   0.3333   0.3342  +0.0009    94.37%       0.00       0.00
+pf-agent         84   0.3201   0.3223  +0.0022    94.05%      11.90       0.00
+pf-long8k       130   1.1316   1.2264  +0.0948    92.31%      15.38       0.00
+pf-long16k      191   1.3921   1.4148  +0.0227    91.10%      15.71       5.24
+== nat-exact vs ref-exact
+d8k:nat-exact rows=2132 kl_mean=0.000378 kl_p99=0.00403 kl_max=0.0109 top1=2117/2132 pf_kl_mean=0.000776 dec_kl_mean=0.000377 dec_kl_p99=0.00403 dec_top1=2116/2131
+tx0:nat-exact rows=1250 kl_mean=0.000928 kl_p99=0.00449 kl_max=0.00651 top1=1226/1250 pf_kl_mean=0.00273 dec_kl_mean=0.000927 dec_kl_p99=0.00449 dec_top1=1225/1249
+tx1:nat-exact rows=1250 kl_mean=0.00069 kl_p99=0.00405 kl_max=0.00671 top1=1238/1250 pf_kl_mean=0.00253 dec_kl_mean=0.000689 dec_kl_p99=0.00405 dec_top1=1237/1249
+tx2:nat-exact rows=1250 kl_mean=0.000533 kl_p99=0.0037 kl_max=0.006 top1=1236/1250 pf_kl_mean=0.000508 dec_kl_mean=0.000533 dec_kl_p99=0.0037 dec_top1=1235/1249
+pf-code:nat-exact rows=71 kl_mean=3.8e-05 kl_p99=0.000465 kl_max=0.000471 top1=71/71 pf_kl_mean=7.23e-05 dec_kl_mean=3.36e-05 dec_kl_p99=0.000305 dec_top1=63/63
+pf-agent:nat-exact rows=84 kl_mean=0.000108 kl_p99=0.002 kl_max=0.00251 top1=84/84 pf_kl_mean=0.00039 dec_kl_mean=1.4e-05 dec_kl_p99=0.000226 dec_top1=63/63
+pf-long8k:nat-exact rows=130 kl_mean=0.000215 kl_p99=0.00281 kl_max=0.00442 top1=130/130 pf_kl_mean=0.000408 dec_kl_mean=9.61e-06 dec_kl_p99=0.00011 dec_top1=63/63
+pf-long16k:nat-exact rows=191 kl_mean=0.000384 kl_p99=0.00483 kl_max=0.0129 top1=190/191 pf_kl_mean=0.000565 dec_kl_mean=1.57e-05 dec_kl_p99=0.000153 dec_top1=63/63
+fixture        rows  nll_ref nll_cand     dNLL  top1_all   coll_r>c   coll_c>r
+d8k            8525   1.9310   1.9333  +0.0023    99.39%       0.00       0.00
+tx0            4997   4.9905   4.9963  +0.0058    98.34%       0.00       0.00
+tx1            4997   3.2284   3.2330  +0.0046    98.72%       0.00       0.00
+tx2            4997   2.7549   2.7591  +0.0042    99.10%       0.00       0.00
+pf-code          71   0.3333   0.3332  -0.0001   100.00%       0.00       0.00
+pf-agent         84   0.3201   0.3170  -0.0031   100.00%       0.00       0.00
+pf-long8k       130   1.1316   1.1363  +0.0047   100.00%       0.00       0.00
+pf-long16k      191   1.3921   1.3956  +0.0035    99.48%       0.00       0.00
+== ref-kv8 vs ref-exact
+d8k:ref-kv8 rows=2132 kl_mean=0.384 kl_p99=8.25 kl_max=22.3 top1=1913/2132 pf_kl_mean=0.000218 dec_kl_mean=0.384 dec_kl_p99=8.25 dec_top1=1912/2131
+tx0:ref-kv8 rows=1250 kl_mean=0.381 kl_p99=5 kl_max=10.3 top1=991/1250 pf_kl_mean=0.511 dec_kl_mean=0.381 dec_kl_p99=5 dec_top1=991/1249
+tx1:ref-kv8 rows=1250 kl_mean=0.543 kl_p99=7.92 kl_max=17.2 top1=1038/1250 pf_kl_mean=0.0259 dec_kl_mean=0.544 dec_kl_p99=7.92 dec_top1=1037/1249
+fixture        rows  nll_ref nll_cand     dNLL  top1_all   coll_r>c   coll_c>r
+d8k            8525   1.9310   1.9334  +0.0024    89.48%      10.91      12.90
+tx0            4997   4.9905   4.9989  +0.0084    80.39%       2.00       2.00
+tx1            4997   3.2284   3.1812  -0.0472    82.75%      13.41      12.01
+== prod-kv8 vs ref-exact
+d8k:prod-kv8 rows=2132 kl_mean=0.408 kl_p99=8.39 kl_max=23.7 top1=1919/2132 pf_kl_mean=0.02 dec_kl_mean=0.409 dec_kl_p99=8.39 dec_top1=1918/2131
+tx0:prod-kv8 rows=1250 kl_mean=0.413 kl_p99=5.42 kl_max=12.4 top1=967/1250 pf_kl_mean=0.151 dec_kl_mean=0.413 dec_kl_p99=5.42 dec_top1=966/1249
+tx1:prod-kv8 rows=1250 kl_mean=0.584 kl_p99=8.87 kl_max=24.7 top1=1036/1250 pf_kl_mean=0.0971 dec_kl_mean=0.585 dec_kl_p99=8.87 dec_top1=1035/1249
+fixture        rows  nll_ref nll_cand     dNLL  top1_all   coll_r>c   coll_c>r
+d8k            8525   1.9310   1.9018  -0.0292    89.33%       9.85      13.96
+tx0            4997   4.9905   4.9898  -0.0007    78.33%       3.20       3.60
+tx1            4997   3.2284   3.1417  -0.0868    81.27%       9.41      16.21
+== nat-kv8 vs ref-exact
+d8k:nat-kv8 rows=2132 kl_mean=0.384 kl_p99=8.2 kl_max=22.3 top1=1910/2132 pf_kl_mean=0.000992 dec_kl_mean=0.384 dec_kl_p99=8.2 dec_top1=1909/2131
+tx0:nat-kv8 rows=1250 kl_mean=0.382 kl_p99=5.03 kl_max=10.3 top1=996/1250 pf_kl_mean=0.522 dec_kl_mean=0.382 dec_kl_p99=5.03 dec_top1=996/1249
+tx1:nat-kv8 rows=1250 kl_mean=0.544 kl_p99=7.97 kl_max=17.2 top1=1038/1250 pf_kl_mean=0.0275 dec_kl_mean=0.545 dec_kl_p99=7.97 dec_top1=1037/1249
+fixture        rows  nll_ref nll_cand     dNLL  top1_all   coll_r>c   coll_c>r
+d8k            8525   1.9310   1.9360  +0.0051    89.42%      11.14      12.79
+tx0            4997   4.9905   5.0049  +0.0144    80.33%       2.00       2.00
+tx1            4997   3.2284   3.1858  -0.0426    82.47%      13.41      12.01
+== prod-kv8 vs ref-kv8
+d8k:prod-kv8 rows=2132 kl_mean=0.362 kl_p99=7.59 kl_max=20.2 top1=1912/2132 pf_kl_mean=0.0208 dec_kl_mean=0.362 dec_kl_p99=7.59 dec_top1=1911/2131
+tx0:prod-kv8 rows=1250 kl_mean=0.387 kl_p99=5.4 kl_max=9.96 top1=971/1250 pf_kl_mean=0.335 dec_kl_mean=0.388 dec_kl_p99=5.4 dec_top1=971/1249
+tx1:prod-kv8 rows=1250 kl_mean=0.6 kl_p99=9.6 kl_max=24.8 top1=1022/1250 pf_kl_mean=0.104 dec_kl_mean=0.6 dec_kl_p99=9.6 dec_top1=1021/1249
+fixture        rows  nll_ref nll_cand     dNLL  top1_all   coll_r>c   coll_c>r
+d8k            8525   1.9334   1.9018  -0.0316    89.54%       9.50      12.20
+tx0            4997   4.9989   4.9898  -0.0091    78.87%       2.80       3.40
+tx1            4997   3.1812   3.1417  -0.0396    81.17%      11.61      16.41
+== nat-kv8 vs ref-kv8
+d8k:nat-kv8 rows=2132 kl_mean=0.000352 kl_p99=0.00342 kl_max=0.00561 top1=2114/2132 pf_kl_mean=0.000777 dec_kl_mean=0.000351 dec_kl_p99=0.00342 dec_top1=2113/2131
+tx0:nat-kv8 rows=1250 kl_mean=0.000962 kl_p99=0.00408 kl_max=0.0192 top1=1226/1250 pf_kl_mean=0.00366 dec_kl_mean=0.00096 dec_kl_p99=0.00408 dec_top1=1225/1249
+tx1:nat-kv8 rows=1250 kl_mean=0.000698 kl_p99=0.00416 kl_max=0.00701 top1=1242/1250 pf_kl_mean=0.00257 dec_kl_mean=0.000697 dec_kl_p99=0.00416 dec_top1=1241/1249
+fixture        rows  nll_ref nll_cand     dNLL  top1_all   coll_r>c   coll_c>r
+d8k            8525   1.9334   1.9360  +0.0026    99.30%       0.00       0.00
+tx0            4997   4.9989   5.0049  +0.0060    98.36%       0.00       0.00
+tx1            4997   3.1812   3.1858  +0.0046    98.92%       0.00       0.00

@@ -1,0 +1,6 @@
+13:54 tx0.prod-exact exit 0: refdump: 1250 rows of 200058 to out/tx0.prod-exact.logits; mode exact; 14549 tokens (9549 prompt); prefill 18.2 s, decode 249.3 s, total 270.3 s
+13:58 tx1.prod-exact exit 0: refdump: 1250 rows of 200058 to out/tx1.prod-exact.logits; mode exact; 13839 tokens (8839 prompt); prefill 16.1 s, decode 180.3 s, total 199.3 s
+14:02 tx2.prod-exact exit 0: refdump: 1250 rows of 200058 to out/tx2.prod-exact.logits; mode exact; 14612 tokens (9612 prompt); prefill 25.4 s, decode 193.4 s, total 221.4 s
+14:07 pf-agent.prod-exact exit 0: refdump: 84 rows of 200058 to out/pf-agent.prod-exact.logits; mode exact; 2678 tokens (2614 prompt); prefill 6.1 s, decode 2.0 s, total 8.3 s
+14:11 pf-long8k.prod-exact exit 0: refdump: 130 rows of 200058 to out/pf-long8k.prod-exact.logits; mode exact; 8529 tokens (8465 prompt); prefill 23.1 s, decode 2.1 s, total 25.5 s
+14:15 pf-long16k.prod-exact exit 0: refdump: 191 rows of 200058 to out/pf-long16k.prod-exact.logits; mode exact; 16342 tokens (16278 prompt); prefill 52.6 s, decode 2.3 s, total 55.2 s

@@ -1,0 +1,2 @@
+13:45 pf-code.prod-exact exit 0: refdump: 71 rows of 200058 to out/pf-code.prod-exact.logits; mode exact; 1004 tokens (940 prompt); prefill 2.1 s, decode 2.1 s, total 4.3 s
+13:50 d8k.prod-exact exit 0: refdump: 2132 rows of 200058 to out/d8k.prod-exact.logits; mode exact; 8529 tokens (1 prompt); prefill 0.1 s, decode 289.2 s, total 293.5 s
