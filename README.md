@@ -4,7 +4,7 @@
 
 Fast local inference for [**Inkling 2 Mini**](https://thinkingmachines.ai/news/inkling-2-mini/), built specifically for **Apple M5 Macs**.
 
-**inky** is not intended for interactive use. With **inky**, you serve many coding-agent tasks at once over HTTP from one process.
+**inky** is not intended for interactive use. With **inky**, you serve many coding-agent tasks at once over HTTP from one process. It's meant to be used as part of a work system like [nova sprint](https://github.com/mas-bandwidth/nova-sprint).
 
 ## Performance
 
