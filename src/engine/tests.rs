@@ -8555,9 +8555,12 @@ fn prefill_span_through_checkpoint_keeps_the_split_state_bit_for_bit_on_m5() {
                 let cb = eng.gpu.cmd();
                 eng.encode_spans_logits(&cb, &spans, &mask, false);
                 run(&cb);
+                // A single-span prefill leaves its logits in `ar.logits`, a multi-span one one row per span in `b.lg`.
+                let solo = spans.len() == 1;
                 for (si, &k) in members.iter().enumerate() {
                     match parts[k][j].2 {
                         StateAt::Kept(_) => want_ckpt[k].push(eng.on(&r[k]).get_cs()),
+                        StateAt::End if solo => want_end[k] = eng.logits().to_vec(),
                         StateAt::End => want_end[k] = eng.span_logits(si).to_vec(),
                     }
                 }
