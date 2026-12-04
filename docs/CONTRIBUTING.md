@@ -48,7 +48,7 @@ scripts/check-tla-tiers.sh
 scripts/check-tla-tiers.sh --self-test
 
 # The per-pull-request tier (.github/workflows/tla.yml runs each layout part and each trace script as a job of its own:
-# blocks, blocks-layout, blocks-wide, blocks-bypass, blocks-thinkcap, grouped, model-NAME, trace-NAME; layout and traces run them all here)
+# blocks, blocks-layout, blocks-wide, blocks-bypass, blocks-thinkcap, blocks-defer, blocks-pool, grouped, model-NAME, trace-NAME; layout and traces run them all here)
 TLA_JAR_CACHE="$HOME/.cache/inky-tla" scripts/check-tla.sh memmode
 TLA_JAR_CACHE="$HOME/.cache/inky-tla" scripts/check-tla.sh layout
 TLA_JAR_CACHE="$HOME/.cache/inky-tla" scripts/check-tla.sh traces

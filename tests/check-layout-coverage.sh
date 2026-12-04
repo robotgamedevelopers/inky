@@ -28,7 +28,7 @@ if [ "${1:-}" = "--self-test" ]; then
     done
     # Empty directory must fail closed on every part.
     mkdir -p "$tmp/empty"
-    for part in blocks blocks-layout blocks-wide blocks-bypass blocks-thinkcap grouped model-PrefixTreeFast layout-nightly; do
+    for part in blocks blocks-layout blocks-wide blocks-bypass blocks-thinkcap blocks-defer blocks-pool grouped model-PrefixTreeFast layout-nightly; do
         if sh "$0" "$tmp/empty" "$part" >/dev/null 2>&1; then
             echo "self-test: $part succeeded with zero logs" >&2
             exit 1
@@ -42,6 +42,8 @@ output=$1
 part=$2
 case $part in
     blocks) set -- PrefixTreeTrace Kv4Layout3 Kv4LayoutTrace ;;
+    blocks-defer) set -- ServeStepDeferW1 ServeStepDefer3 ServeStepDefer4 ServeStepDeferTicks DeferAgePlusOne ;;
+    blocks-pool) set -- PoolPreempt KvPoolCap SpillWriteBehind KvWindowPins GpuStepTimeout CardStartLeaseHardPin ;;
     blocks-layout) set -- BlockLayout3 KvStitch3 KvStitch4 StartTails2 ;;
     blocks-wide) set -- SparseTopk3 SparseTopk5 ;;
     blocks-bypass) set -- ServeStepBypass4 ServeStepBypassW1 ServeStepBypassTicks ;;
