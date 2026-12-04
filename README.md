@@ -8,7 +8,7 @@ Fast local inference for [**Inkling 2 Mini**](https://thinkingmachines.ai/news/i
 
 Performance on [real coding tasks](https://github.com/mas-bandwidth/sprint-bench) on a MacBook Pro M5 Max 128GB, 24 lanes wide:
 
-| --- | --- |
+|||
 | Output tokens across all lanes | **161 tokens/sec** |
 | New prompt tokens processed | 349 tokens/sec |
 
