@@ -1484,8 +1484,7 @@ kernel void k_ctrl_apply_b(device const uchar * PB [[buffer(1)]], device float *
 // RMS norm is known analytically (|sum a_i s_i|^2 = sum a_i a_j <s_i,s_j>); pass 2 writes normalized outputs directly.
 // Specialized on (number of states, number of queries) so every register array is statically indexed.
 template <int NS, int NQ, bool IDENT>
-kernel void k_mix_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant MixJob & J [[buffer(5)]],
-                    uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+inline void mix_b_job(device const uchar * PB, device float * A, constant MixJob & J, uint tg, ushort sg, ushort lane) {
     const uint tok = tg * 4 + sg;
     if (tok >= J.pad_t) return;
     const uint toff = tok * J.tstride;
@@ -1568,11 +1567,37 @@ kernel void k_mix_b(device const uchar * PB [[buffer(1)]], device float * A [[bu
         }
     }
 }
+template <int NS, int NQ, bool IDENT>
+kernel void k_mix_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant MixJob & J [[buffer(5)]],
+                    uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    mix_b_job<NS, NQ, IDENT>(PB, A, J, tg, sg, lane);
+}
 #define MIXB(NS, NQ) template [[host_name("k_mix_b_" #NS "_" #NQ)]] kernel void k_mix_b<NS, NQ, false>(device const uchar *, device float *, constant MixJob &, uint, ushort, ushort);
 MIXB(1, 1) MIXB(2, 1) MIXB(3, 1) MIXB(4, 1) MIXB(5, 1) MIXB(6, 1)
 MIXB(1, 3) MIXB(2, 3) MIXB(3, 3) MIXB(4, 3) MIXB(5, 3) MIXB(6, 3)
 MIXB(1, 4) MIXB(2, 4) MIXB(3, 4) MIXB(4, 4) MIXB(5, 4) MIXB(6, 4)
 template [[host_name("k_mix_b_id")]] kernel void k_mix_b<1, 1, true>(device const uchar *, device float *, constant MixJob &, uint, ushort, ushort);
+template <int NS>
+inline void mix_wave_q(device const uchar * PB, device float * A, constant MixJob & J, uint tg, ushort sg, ushort lane) {
+    if (J.nQ == 3) mix_b_job<NS, 3, false>(PB, A, J, tg, sg, lane);
+    else if (J.nQ == 4) mix_b_job<NS, 4, false>(PB, A, J, tg, sg, lane);
+    else mix_b_job<NS, 1, false>(PB, A, J, tg, sg, lane);
+}
+// One dispatch for every job of a mix: the same per-job arithmetic as k_mix_b_*, run together.
+// Grid (tokens/4, njobs). Each threadgroup's job is uniform, so the switch does not diverge.
+kernel void k_mix_wave(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant MixJob * jobs [[buffer(5)]],
+                       uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    constant MixJob & J = jobs[tg.y];
+    if (J.q_off < 0) { mix_b_job<1, 1, true>(PB, A, J, tg.x, sg, lane); return; }
+    switch (J.nS) {
+    case 1: mix_wave_q<1>(PB, A, J, tg.x, sg, lane); break;
+    case 2: mix_wave_q<2>(PB, A, J, tg.x, sg, lane); break;
+    case 3: mix_wave_q<3>(PB, A, J, tg.x, sg, lane); break;
+    case 4: mix_wave_q<4>(PB, A, J, tg.x, sg, lane); break;
+    case 5: mix_wave_q<5>(PB, A, J, tg.x, sg, lane); break;
+    default: mix_wave_q<6>(PB, A, J, tg.x, sg, lane); break;
+    }
+}
 
 // ======================= fp16-activation tensor GEMMs (activations streamed from device memory as half) =======================
 #define HB_M 64
@@ -1953,11 +1978,11 @@ kernel void k_gemm_dec_sg(device const uchar * W [[buffer(0)]], device const uch
                           constant GemmHArgs & args [[buffer(5)]], uint2 tgq [[threadgroup_position_in_grid]],
                           ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
                           ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup half sa[2 * (NSG / 4)][DEC_M * DEC_K];
+    // sg4: one 4 KiB tile (eight threadgroups per core). sg8 keeps the wider ring. Segment lookup runs for every
+    // wtype so a uniform multi-segment dispatch can use the specialized kernel. k-step order matches the 8 KiB ring.
+    threadgroup half sa[(NSG == 4 ? 1 : 2 * (NSG / 4))][DEC_M * DEC_K];
     uint si = 0;
-    if constexpr (WTYPE == 0) {
-        while (si + 1 < args.nseg && tgq.y >= args.seg[si + 1].tile_start) si++;
-    }
+    while (si + 1 < args.nseg && tgq.y >= args.seg[si + 1].tile_start) si++;
     constant HSeg & S = args.seg[si];
     const uint r0 = (tgq.y - S.tile_start) * DEC_M, t0 = (tgq.x * NSG + sg) * 16, K = S.K, T = args.T;
     const bool on = t0 < T;
@@ -1968,7 +1993,7 @@ kernel void k_gemm_dec_sg(device const uchar * W [[buffer(0)]], device const uch
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
     const uint rr = (tid % 128) / 8;
     device const uchar * wr = (S.wsrc ? PB : W) + (ulong(S.w_hi) << 32 | S.w_lo) + (ulong) min(r0 + rr, S.nrows - 1) * S.row_bytes;
-    if constexpr (NSG == 4 && WTYPE != 0) dec_wring_sg4_spec<WTYPE>(sa[0], wr, S.wtype, K, on, tid, mm, tX, cT);
+    if constexpr (NSG == 4) dec_wring_4k<WTYPE>(sa[0], wr, S.wtype, K, on, tid, mm, tX, cT);
     else dec_wring<NSG>(sa[0], wr, S.wtype, K, on, tid, mm, tX, cT);
     if (!on) return;
     if (!S.hout) {
