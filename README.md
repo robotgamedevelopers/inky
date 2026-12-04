@@ -6,9 +6,7 @@ Fast local inference for [**Inkling 2 Mini**](https://thinkingmachines.ai/news/i
 
 **inky** is not intended for interactive use. Instead, use it as part of a work system like [nova sprint](https://github.com/mas-bandwidth/nova-sprint).
 
-## Performance
-
-Measured on [real coding tasks](https://github.com/mas-bandwidth/sprint-bench) on a MacBook Pro M5 Max 128 GB with `inky serve` at 24 lanes (`--kv8 --kv-stitch`, 131,072-token context per lane, effort low), over a two-hour scored window:
+Performance on [real coding tasks](https://github.com/mas-bandwidth/sprint-bench) on a MacBook Pro M5 Max 128GB running 24 lanes wide:
 
 | | Tokens/s |
 |---|---|
