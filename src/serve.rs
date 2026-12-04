@@ -3935,6 +3935,7 @@ fn scheduler_with_mixed(
         let allow_mixed = mixed_steps && !any_runnable_loopcd;
         // engine path counters, published once a step (`/metrics`)
         live.set_moe_decode_rg_passes(eng.moe_rg_passes());
+        live.set_mix_wave_dispatches(eng.mix_wave_dispatches.get());
         live.set_batched_span_logits_steps(eng.batched_logits_steps());
         live.set_mixed_tail_plans(eng.mixed_tail_plans.get());
         let planned_at = Instant::now();
