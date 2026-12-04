@@ -168,3 +168,74 @@ fn ctrl_dec_norm_matches_reference_on_every_repeat() {
         }
     }
 }
+
+/// The MoE router's fused top-k (`k_mv` with `post == 1`, the single-stream path; `k_mvb` does the same per lane in
+/// the serving path) uses the same pattern the controller norm did: the last threadgroup to arrive reads the router
+/// logits the other threadgroups wrote in the same dispatch. This checks that it sees them on every repeat.
+#[test]
+fn router_fused_topk_reads_every_threadgroups_logits() {
+    let g = {
+        let src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+        Gpu::new(&src, &["k_mv"])
+    };
+    let mut rng = Rng(0x51_7cc1_b727_220a);
+    // PB: router weights (NEXP x E bf16), then the expert bias (NEXP f32)
+    let (w_off, bias_off) = (0usize, NEXP * E * 2);
+    let mut pbv = vec![0u8; bias_off + NEXP * 4];
+    for i in 0..NEXP * E {
+        pbv[w_off + i * 2..][..2].copy_from_slice(&((rng.f(0.05).to_bits() >> 16) as u16).to_le_bytes());
+    }
+    for e in 0..NEXP {
+        pbv[bias_off + e * 4..][..4].copy_from_slice(&rng.f(0.1).to_le_bytes());
+    }
+    let pb = g.buffer_with(&pbv);
+    // A: x (E), router logits (NEXP), selection (2 * TOPK)
+    let (x_off, lg_off, sel_off) = (0usize, E, E + NEXP);
+    let act = g.buffer((E + NEXP + 2 * TOPK) * 4);
+    for i in 0..E {
+        floats(&act)[x_off + i] = rng.f(1.0);
+    }
+    let wscale = 2.5f32;
+    // CPU reference: logits, sigmoid + bias scores, the top-k by score, weights p / sum(p) * wscale
+    let x: Vec<f32> = floats(&act)[x_off..x_off + E].to_vec();
+    let lg: Vec<f64> = (0..NEXP)
+        .map(|e| {
+            (0..E)
+                .map(|k| {
+                    let b = u16::from_le_bytes([pbv[w_off + (e * E + k) * 2], pbv[w_off + (e * E + k) * 2 + 1]]);
+                    bf16(b) as f64 * x[k] as f64
+                })
+                .sum()
+        })
+        .collect();
+    let bias = |e: usize| f32::from_le_bytes(pbv[bias_off + e * 4..][..4].try_into().unwrap()) as f64;
+    let p: Vec<f64> = lg.iter().map(|&l| 1.0 / (1.0 + (-l).exp())).collect();
+    let mut order: Vec<usize> = (0..NEXP).collect();
+    order.sort_by(|&a, &b| (p[b] + bias(b)).partial_cmp(&(p[a] + bias(a))).unwrap());
+    let want: Vec<usize> = order[..TOPK].to_vec();
+    let mut seg = Engine::seg_pb(w_off as u32, NEXP as u32, E as u32, x_off as u32, lg_off as u32);
+    seg.tg_start = 0;
+    let mut args = MvArgs { nseg: 1, post: 1, ctr: 12, bias_off: bias_off as u32, sel_off: sel_off as u32, wscale, ..Default::default() };
+    args.seg[0] = seg;
+    let ctr = g.buffer(4096 * 4);
+    let ntg = (NEXP as u32).div_ceil(8) as usize;
+    for rep in 0..200 {
+        floats(&act)[lg_off..lg_off + NEXP].fill(f32::NAN);
+        floats(&act)[sel_off..sel_off + 2 * TOPK].fill(-1.0);
+        let cb = g.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&pb, 0, 1);
+        e.buf(&act, 0, 2);
+        e.buf(&ctr, 0, 7);
+        e.pso(&g.pso("k_mv"));
+        e.bytes(&args, 5);
+        e.dispatch((ntg, 1, 1), 128);
+        e.barrier();
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let a = floats(&act);
+        let got: Vec<usize> = a[sel_off..sel_off + TOPK].iter().map(|&v| v as usize).collect();
+        assert_eq!(got, want, "repeat {rep}: the top-k read stale router logits");
+    }
+}

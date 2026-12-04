@@ -82,3 +82,21 @@ kv4                  16.66       12.41       13.94       12.29           -
 - Memory cost of the candidates (analytic): scale beside the row = +2 bytes per 128-byte row (+1.6% of the KV8
   cache; +0.8% with a 1-byte code); WHT rotation in the current format = 0 bytes (rotate K and V on write, q before
   attention, the attention output back once per head; KV4 already does exactly this with its Rademacher signs).
+
+## 20:00 ET: the INK_KVQ diagnostic fixed (root cause: single-stream decode, not the sim)
+- `inky check` without INK_KVQ was already nondeterministic: every single-stream decode step (`encode_step`) differed
+  run to run from position 0 (KL 0.5-12 against the decode-step path at the same position) and was sometimes
+  non-finite. Present at v2.0.4 too. The serving path (`encode_decode`) was never affected.
+- Localized with `stop` / `skip`: skipping C_CTRLA made it deterministic. `k_ctrl_apply` (the loop controller of
+  `ctrl_dec`, single-stream only) ran each job's RMSNorm in the last threadgroup to arrive (atomic counter), reading
+  the other 71 threadgroups' outputs from device memory in the same dispatch. On the M3 Ultra those reads are stale.
+- Fix: `k_ctrl_norm`, its own dispatch after a barrier (same summation order). Red-first unit test
+  `ctrl_dec_norm_matches_reference_on_every_repeat` (failed at repeat 0, a planted NaN survived the norm). After:
+  `check --exact` bit-identical across runs, KL 8.6e-6 against `encode_decode` at the same position.
+- The sim itself now runs on pooled lanes too (`refdump` + INK_KVQ, `--exact`): rows go through
+  `snapshot_kv_positions` / `restore_kv_pos`; one row function `kvq_round_row` with unit tests (800 equals the CPU
+  KV8 row; 802/803 rotate with KV4's Rademacher signs, then WHT). Two INK_KVQ=800,800 refdump runs: identical bits.
+- The same pattern (last threadgroup reads others' device writes) remains in k_mv / k_mvb's fused router top-k
+  (post == 1, serving path too) and k_attn's fused combine (INK_FUSE_COMB, off). The router has a unit test now
+  (`router_fused_topk_reads_every_threadgroups_logits`, NaN planted in the logits before each of 200 repeats): it
+  passes on the M3 Ultra, and serving runs are bit-identical run to run, so it is left as it is.
