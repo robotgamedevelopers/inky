@@ -17578,7 +17578,7 @@ mod tests {
                 let collect = |events: &JobEvents, first: Vec<u32>| -> Vec<u32> {
                     let mut toks = first;
                     loop {
-                        match events.rx.recv_timeout(Duration::from_secs(300)).unwrap() {
+                        match events.recv_timeout(Duration::from_secs(300)).unwrap() {
                             Ev::Tok(t) => toks.push(t),
                             Ev::Alive => {}
                             Ev::Done { .. } => return toks,
@@ -17591,7 +17591,7 @@ mod tests {
                 // The decoder is decoding before the prefills arrive.
                 let mut first = Vec::new();
                 while first.len() < 2 {
-                    match e0.rx.recv_timeout(Duration::from_secs(300)).unwrap() {
+                    match e0.recv_timeout(Duration::from_secs(300)).unwrap() {
                         Ev::Tok(t) => first.push(t),
                         Ev::Alive => {}
                         Ev::Done { .. } => panic!("request 1 ended before the prefills arrived"),
