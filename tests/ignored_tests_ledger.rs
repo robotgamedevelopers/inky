@@ -330,6 +330,18 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "engine::tests::mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on_m5",
         ),
         (
+            "src/engine/tests.rs",
+            "prefill_span_through_checkpoint_keeps_the_split_state_bit_for_bit_on_m5",
+            "tests/nightly.sh",
+            "engine::tests::prefill_span_through_checkpoint_keeps_the_split_state_bit_for_bit_on_m5",
+        ),
+        (
+            "src/serve.rs",
+            "serve_prefill_through_checkpoints_matches_the_split_token_for_token_on_m5",
+            "tests/nightly.sh",
+            "serve::tests::serve_prefill_through_checkpoints_matches_the_split_token_for_token_on_m5",
+        ),
+        (
             "src/serve.rs",
             "serve_mixed_steps_match_homogeneous_steps_token_for_token_on_m5",
             "tests/nightly.sh",

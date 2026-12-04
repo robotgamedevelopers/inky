@@ -17799,6 +17799,146 @@ mod tests {
         }
     }
 
+    /// Prefill spans through start-point checkpoints end to end on the real engine and scheduler: with the spans split
+    /// at every checkpoint (`INK_PREFILL_CKPT_SPLIT=1`) and running through them, the same jobs give the same tokens,
+    /// in `--exact` (fp16 K/V) and `--kv8` (the served default). Two prompts of 2,500 and 1,330 tokens prefill side by
+    /// side (the first crosses `EVERY` 2048 and its prompt checkpoint 2496 in one span), then the first conversation's
+    /// next turn and a third prompt arrive together: the next turn resumes from the start kept at 2496, whose conv state
+    /// the through run captured inside its step.
+    #[test]
+    #[ignore = "requires local Inkling-2-Mini GGUF model on Metal GPU (M5)"]
+    fn serve_prefill_through_checkpoints_matches_the_split_token_for_token_on_m5() {
+        let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+        assert!(std::path::Path::new(&model).exists(), "model not found at {model}");
+        let run = |kv8: bool, through: bool| -> (Vec<Vec<u32>>, u64, u64) {
+            crate::engine::EXACT.store(!kv8, Ordering::Relaxed);
+            crate::engine::KV8.store(kv8, Ordering::Relaxed);
+            crate::engine::KV4.store(false, Ordering::Relaxed);
+            let eng = Engine::load(&model, 8192);
+            crate::engine::EXACT.store(false, Ordering::Relaxed);
+            crate::engine::KV8.store(false, Ordering::Relaxed);
+            eng.ensure_batch(eng.chunk);
+            eng.ensure_dbatch(4);
+            eng.init_serve_block_pools(4u64 << 30, 4);
+            let tk = Tokenizer::load(&eng.g);
+            let sp = Specials {
+                msg_user: special(&tk, "<|message_user|>"),
+                msg_model: special(&tk, "<|message_model|>"),
+                msg_system: special(&tk, "<|message_system|>"),
+                msg_tool: special(&tk, "<|message_tool|>"),
+                c_text: special(&tk, "<|content_text|>"),
+                c_think: special(&tk, "<|content_thinking|>"),
+                c_xml: special(&tk, "<|content_xml|>"),
+                c_tool: special(&tk, "<|content_invoke_tool_json|>"),
+                end: special(&tk, "<|end_message|>"),
+                end_sampling: special(&tk, "<|content_model_end_sampling|>"),
+                endoftext: tk.endoftext(),
+            };
+            let fill = |text: &str, len: usize| -> Vec<u32> {
+                let base = tk.encode(text, false);
+                let mut toks = Vec::new();
+                while toks.len() < len {
+                    toks.extend_from_slice(&base);
+                }
+                toks.truncate(len);
+                toks
+            };
+            let (user, text, end, model_msg) = (sp.msg_user, sp.c_text, sp.end, sp.msg_model);
+            let turn = move |body: Vec<u32>| -> Vec<u32> {
+                let mut toks = vec![user, text];
+                toks.extend(body);
+                toks.extend_from_slice(&[end, model_msg, text]);
+                toks
+            };
+            let a1 = turn(fill("Explain how a block table maps token positions to cache slots, step by step. ", 2495));
+            let b1 = turn(fill("List the invariants of a starvation-bounded scheduler and why each one holds. ", 1325));
+            let c1 = turn(fill("Describe a lighthouse keeper's log of passing ships over one winter. ", 900));
+            assert_eq!((a1.len(), b1.len()), (2500, 1330));
+            let follow = fill("Now summarise that in three sentences and name the slowest step. ", 331);
+            let (jtx, jrx) = channel::<Job>();
+            let client = std::thread::spawn(move || {
+                let admission = AdmissionGate::new(4, 4, Duration::from_secs(5));
+                let job = |seq: u64, toks: Vec<u32>, n: usize| {
+                    let (out, events) = job_events();
+                    let job =
+                        Job::new(seq, Instant::now(), toks, n, 0.0, 0, 1.0, 1, 0, 0.0, 0, out, admission.try_acquire().unwrap());
+                    (job, events)
+                };
+                let collect = |events: &JobEvents| -> Vec<u32> {
+                    let mut toks = Vec::new();
+                    loop {
+                        match events.recv_timeout(Duration::from_secs(300)).unwrap() {
+                            Ev::Tok(t) => toks.push(t),
+                            Ev::Alive => {}
+                            Ev::Done { .. } => return toks,
+                            Ev::Err(e) | Ev::Failed(e) => panic!("request failed: {e}"),
+                        }
+                    }
+                };
+                let (j1, e1) = job(1, a1.clone(), 24);
+                let (j2, e2) = job(2, b1, 24);
+                jtx.send(j1).unwrap();
+                jtx.send(j2).unwrap();
+                let t1 = collect(&e1);
+                let t2 = collect(&e2);
+                // The next turn: the first prompt, its reply, and a follow-up message.
+                let mut a2 = a1;
+                a2.extend_from_slice(&t1);
+                a2.extend_from_slice(&turn(follow));
+                let (j3, e3) = job(3, a2, 24);
+                let (j4, e4) = job(4, c1, 24);
+                jtx.send(j3).unwrap();
+                jtx.send(j4).unwrap();
+                let t3 = collect(&e3);
+                let t4 = collect(&e4);
+                drop(jtx);
+                vec![t1, t2, t3, t4]
+            });
+            let live = Arc::new(LiveCounters::default());
+            live.enable();
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            let mut cache = ServeBlockCache::new();
+            cache.set_prefill_through(through);
+            scheduler_with_mixed(
+                &eng,
+                &tk,
+                sp,
+                4,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                cache,
+                None,
+                None,
+                Arc::new(SchedulerHealth::new(Instant::now())),
+                live.clone(),
+                None,
+                step::SERVE_PREFILL_SHARE,
+                None,
+                false,
+                None,
+            );
+            let toks = client.join().unwrap();
+            let mut snap = serde_json::Map::new();
+            live.insert_steps(&mut snap);
+            let n = |k: &str| snap.get(k).and_then(Value::as_u64).unwrap_or(0);
+            (toks, n("reuse_start_matches_total"), n("reuse_cached_tokens_total"))
+        };
+        for kv8 in [false, true] {
+            let mode = if kv8 { "kv8" } else { "exact" };
+            let (split, split_matches, split_cached) = run(kv8, false);
+            let (thr, thr_matches, thr_cached) = run(kv8, true);
+            eprintln!(
+                "[ckpt_through_serve_m5] {mode}: split starts matched {split_matches} ({split_cached} tokens), through {thr_matches} ({thr_cached} tokens); split {split:?}; through {thr:?}"
+            );
+            assert!(thr_cached >= 2496 && thr_cached == split_cached, "{mode}: the next turn resumes from the same start");
+            for (k, (a, b)) in split.iter().zip(&thr).enumerate() {
+                assert_eq!(a.len(), 24, "{mode}: request {} reply", k + 1);
+                assert_eq!(a, b, "{mode}: request {} tokens differ when spans run through checkpoints", k + 1);
+            }
+        }
+    }
+
     /// End-to-end Metal GPU integration test: 3-turn 10,000+-token conversation (>= EXT = 1024)
     /// through `serve::scheduler` verifies `cached >= 9,900` on Turn 2 & Turn 3 AND exact
     /// token-for-token greedy parity with cold uncached Layer 2 solo execution.
