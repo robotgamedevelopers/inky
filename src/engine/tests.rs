@@ -6885,6 +6885,11 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
                 T_Q4_K => {
                     b[0..2].copy_from_slice(&f16_scale(rnd()));
                     b[2..4].copy_from_slice(&f16_scale(rnd()));
+                    // 4-bit sub-block scales and mins: the gate/up activations stay off saturation, so a changed
+                    // weight changes the output (the sabotage controls)
+                    for sc in &mut b[4..16] {
+                        *sc &= 0x0f;
+                    }
                 }
                 T_Q6_K => {
                     b[208..210].copy_from_slice(&f16_scale(rnd()));
@@ -7008,12 +7013,12 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
             }
             let k_moe = if situ { E } else { FF };
             let nrows = if situ { 2 * FF } else { E };
-            let nexp = 3usize;
+            // 16/17, 32/33: the register-fed kernels' accumulator and second-pass edges; tile i routes to expert i
+            let counts = [1usize, 16, 17, 19, 33, 64];
+            let nexp = counts.len();
             let (wbytes, row_bytes, gs_lo) = make_weights(wtype, nexp * nrows, k_moe, nexp);
             let expert_bytes = nrows * row_bytes;
             let wbuf = gpu.buffer_with(&wbytes);
-            // 16/17, 32/33: the register-fed kernels' accumulator and second-pass edges
-            let counts = [1usize, 16, 17, 19, 33, 64];
             let total_as: usize = counts.iter().sum();
             let x_words = (total_as * k_moe).div_ceil(2);
             let tl_off = x_words;
@@ -7024,8 +7029,10 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
             let out_words = (total_as * ldo).div_ceil(2);
             let mut arena = vec![0u32; out_off + out_words + GUARD_LEN];
             for w in arena.iter_mut().take(x_words) {
-                let h0 = 0x3400u32 | (rnd() as u32 & 0x3ff);
-                let h1 = 0x3400u32 | ((rnd() >> 16) as u32 & 0x3ff);
+                // signed activations: sums of either sign, off saturation
+                let r = rnd();
+                let h0 = 0x3400u32 | (r as u32 & 0x3ff) | ((r >> 12) as u32 & 1) << 15;
+                let h1 = 0x3400u32 | ((r >> 16) as u32 & 0x3ff) | ((r >> 28) as u32 & 1) << 15;
                 *w = h0 | (h1 << 16);
             }
             let mut as0 = 0usize;

@@ -5516,7 +5516,12 @@ impl Engine {
                 pad0: 0,
                 pad1: 0,
             };
-            let rg: usize = std::env::var("INK_MOE_RG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            // class 1 as the grouped decode runs it (`k_moe_dec_rg<MOE_RG_NSG>` unless INK_OLD_MOE_RG=1); INK_MOE_RG=n
+            // benches `k_moe_dec_rg<n>` (0: the sg4 kernels)
+            let rg = std::env::var("INK_MOE_RG")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(if moe_rg_on() { MOE_RG_NSG } else { 0 });
             let blocks = if situ { FF / 8 } else { E / 16 };
             if let Some(kname) = moe_dec_rg_kernel(rg, w.ty, situ).filter(|_| cls == 1) {
                 e.pso(&self.gpu.pso(kname));
