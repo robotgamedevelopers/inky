@@ -4,12 +4,9 @@
 
 Fast local inference for [**Inkling 2 Mini**](https://thinkingmachines.ai/news/inkling-2-mini/), built specifically for **Apple M5 Macs**.
 
-> **inky targets the M5 family** (M5, M5 Pro, M5 Max, and next the M5 Ultra): its kernels use the M5 GPU's neural accelerators.
+> **inky targets the M5 family** (M5, M5 Pro, M5 Max, and the M5 Ultra): its kernels use the M5 GPU's neural accelerators.
 
-With **inky**, you can:
-
-* Run Thinking Machines' Inkling 2 Mini on an M5 Mac
-* Serve many coding-agent tasks at once over HTTP from one process
+**inky** is not intended for interactive use. With **inky**, you serve many coding-agent tasks at once over HTTP from one process.
 
 ## Performance
 
@@ -19,7 +16,7 @@ Measured on real coding cards on a MacBook Pro M5 Max (128 GB), `inky serve` at 
 |---|---|---|
 | **inky v3.0.0** | **8.00 (4.57–12.99)** | 16 of 30 finished in the window |
 
-16 cards passed both checks (13 Pro, 3 Flash). Of 54 assigned, 1 failed, 13 hit their deadline and 24 were stopped at the cutoff. Scored binary SHA-256 `88db9817…`, `build_sha` `2d94c87e`. For the configuration and receipts, see the [v3.0.0 release notes](docs/releases/v3.0.0.md).
+16 cards passed both checks (13 Pro, 3 Flash). Of 54 assigned, 1 failed, 13 hit their deadline and 24 were stopped at the cutoff. For the configuration and receipts, see the [v3.0.0 release notes](docs/releases/v3.0.0.md).
 
 Built by Glenn Fiedler ([yojimbo](https://github.com/mas-bandwidth/yojimbo), [netcode](https://github.com/mas-bandwidth/netcode)), Rowan Claude and [Eris](https://github.com/Eriskii/erisinky).
 
