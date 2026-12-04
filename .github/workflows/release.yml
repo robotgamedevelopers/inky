@@ -1,6 +1,5 @@
 # Release: a pushed tag vX.Y.Z builds inky for darwin/arm64, writes SHA256SUMS and creates the
-# GitHub release as a prerelease: it becomes latest only after a real run on it
-# (gh release edit TAG --prerelease=false --latest). Assets are inky_<tag>_darwin_arm64,
+# GitHub release as a normal release marked Latest (no prerelease, no promotion step). Assets are inky_<tag>_darwin_arm64,
 # inky_<tag>_tunings.tar.gz (the tunings/ folder the binary is built with) and SHA256SUMS.
 # The tag must be refs/tags/v*, point to an ancestor of origin/main, match Cargo.toml's version
 # with a leading v, have docs/releases/<tag>.md, and carry a non-empty CRATES_IO_TOKEN in the
@@ -100,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/release_ci.py --verify-remote-tag origin "$TAG" "$TAG_SHA"
-          gh release create "$TAG" dist/* --title "inky $TAG" --notes-file "docs/releases/$TAG.md" --verify-tag --prerelease
+          gh release create "$TAG" dist/* --title "inky $TAG" --notes-file "docs/releases/$TAG.md" --verify-tag --latest
       - name: publish inky-engine to crates.io
         shell: bash
         env:
