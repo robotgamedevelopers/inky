@@ -41,7 +41,7 @@ mod think_cap;
 mod timing;
 use live::{classify_surviving_step_phase, LaneView, LiveCounters, StepPhase};
 use block_cache::{
-    compute_block_hashes, effective_pf_target, find_prefill_leaders, AdmitBindOutcome, InflightLaneReserve,
+    compute_block_hashes, find_prefill_leaders, span_checkpoint, step_pf_target, AdmitBindOutcome, InflightLaneReserve,
     InflightPrefillLane, LaneBlockState, PreparedInflightCohort, ServeBlockCache,
 };
 use messages::{anthropic_effort, translate_messages};
@@ -1755,8 +1755,16 @@ impl Active {
         self.pending = Some(tok);
     }
 
+    #[cfg(test)]
     fn step_input(&self, runnable: bool) -> crate::scheduler::ServeLaneInput {
-        let mut prefill_target = effective_pf_target(self.n_past, self.pf_end);
+        self.step_input_through(runnable, false)
+    }
+
+    /// The lane's input to the step planner. With `through`, a prefill span may run through one start-point checkpoint
+    /// (`step_pf_target`): the step keeps the conv state there, so a prompt's last partial block rides with the span before
+    /// it instead of taking a step of its own.
+    fn step_input_through(&self, runnable: bool, through: bool) -> crate::scheduler::ServeLaneInput {
+        let mut prefill_target = step_pf_target(self.n_past, self.pf_end, through);
         if let Some(plan) = self.stitch_plans.front() {
             if self.n_past < plan.stitch_start {
                 prefill_target = prefill_target.min(plan.stitch_start);
@@ -3724,7 +3732,7 @@ fn scheduler_with_mixed(
                         return None;
                     }
                     let a = l.job.as_ref()?;
-                    let inp = a.step_input(true);
+                    let inp = a.step_input_through(true, cache.prefill_through());
                     Some((l.lane.block_table().borrow(), inp.n_past, inp.pf_end, inp.has_pending_decode))
                 })
                 .collect();
@@ -3887,7 +3895,10 @@ fn scheduler_with_mixed(
             .iter()
             .enumerate()
             .map(|(i, l)| match &l.job {
-                Some(a) => a.step_input(runnable(i, a, &planner, &cache) && !deferred_by_singleflight[i]),
+                Some(a) => a.step_input_through(
+                    runnable(i, a, &planner, &cache) && !deferred_by_singleflight[i],
+                    cache.prefill_through(),
+                ),
                 None => crate::scheduler::ServeLaneInput {
                     runnable: false,
                     n_past: 0,
@@ -4061,6 +4072,18 @@ fn scheduler_with_mixed(
                 }
                 let omegas = vec![0.0f32; n_dec];
                 let solo_prefill = n_dec == 0 && live_pf.len() == 1;
+                // A span that runs through a start-point checkpoint keeps its conv state there.
+                let pf_ckpts: Vec<Option<usize>> = live_pf
+                    .iter()
+                    .map(|&(i, p0, t)| span_checkpoint(p0, t, lanes[i].job.as_ref().unwrap().pf_end))
+                    .collect();
+                let keeps: Vec<(usize, usize)> = pf_ckpts
+                    .iter()
+                    .zip(&live_pf)
+                    .enumerate()
+                    .filter_map(|(k, (c, &(_, p0, _)))| c.map(|c| (n_dec + k, c - p0)))
+                    .collect();
+                eng.keep_span_states(&keeps);
                 let began = Instant::now();
                 let cb = eng.gpu.cmd();
                 eng.encode_mixed_logits(&cb, &spans, n_dec, &want_logits, &omegas);
@@ -4228,13 +4251,21 @@ fn scheduler_with_mixed(
                         }
                     }
                     // `n_dec..` ONLY: finish_prefill_span.
-                    for &(i, p0, t) in &live_pf {
+                    for (k, &(i, p0, t)) in live_pf.iter().enumerate() {
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_ref() else { continue };
                         let mut tbl = l.lane.block_table().borrow_mut();
-                        cache.finish_prefill_span(&mut pools, &mut tbl, &mut l.blocks, &a.job.toks, p0, t, || {
-                            eng.on(&l.lane).get_cs()
-                        });
+                        cache.finish_prefill_span_through(
+                            &mut pools,
+                            &mut tbl,
+                            &mut l.blocks,
+                            &a.job.toks,
+                            p0,
+                            t,
+                            pf_ckpts[k],
+                            || eng.kept_span_state(&l.lane, n_dec + k).expect("the step kept the checkpoint's state"),
+                            || eng.on(&l.lane).get_cs(),
+                        );
                     }
                 }
                 if cache.stats().start_points_saved > before_starts {
@@ -4417,6 +4448,18 @@ fn scheduler_with_mixed(
                 let want_logits: Vec<bool> =
                     live_sp.iter().map(|&(i, p0, t)| p0 + t == lanes[i].job.as_ref().unwrap().pf_end).collect();
                 let many = spans.len() > 1;
+                // A span that runs through a start-point checkpoint keeps its conv state there.
+                let pf_ckpts: Vec<Option<usize>> = live_sp
+                    .iter()
+                    .map(|&(i, p0, t)| span_checkpoint(p0, t, lanes[i].job.as_ref().unwrap().pf_end))
+                    .collect();
+                let keeps: Vec<(usize, usize)> = pf_ckpts
+                    .iter()
+                    .zip(&live_sp)
+                    .enumerate()
+                    .filter_map(|(k, (c, &(_, p0, _)))| c.map(|c| (k, c - p0)))
+                    .collect();
+                eng.keep_span_states(&keeps);
                 let began = Instant::now();
                 let cb = eng.gpu.cmd();
                 eng.encode_spans_logits(&cb, &spans, &want_logits, false);
@@ -4543,13 +4586,21 @@ fn scheduler_with_mixed(
                 let before_starts = cache.stats().start_points_saved;
                 {
                     let mut pools = eng.block_pool().borrow_mut();
-                    for &(i, p0, t) in &live_sp {
+                    for (k, &(i, p0, t)) in live_sp.iter().enumerate() {
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_ref() else { continue };
                         let mut tbl = l.lane.block_table().borrow_mut();
-                        cache.finish_prefill_span(&mut pools, &mut tbl, &mut l.blocks, &a.job.toks, p0, t, || {
-                            eng.on(&l.lane).get_cs()
-                        });
+                        cache.finish_prefill_span_through(
+                            &mut pools,
+                            &mut tbl,
+                            &mut l.blocks,
+                            &a.job.toks,
+                            p0,
+                            t,
+                            pf_ckpts[k],
+                            || eng.kept_span_state(&l.lane, k).expect("the step kept the checkpoint's state"),
+                            || eng.on(&l.lane).get_cs(),
+                        );
                     }
                 }
                 if cache.stats().start_points_saved > before_starts {
@@ -10957,6 +11008,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     // Any stitching (`--kv-stitch` or `.ikv` cartridges) makes approximate lanes; neither runs with `--exact`, and
     // approximate reuse never does.
     cache.set_approx_retain((o.kv_stitch || o.ikv_dir.is_some()) && !o.exact);
+    // Internal A/B switch: split every prefill span at its start-point checkpoints, as before.
+    cache.set_prefill_through(!std::env::var("INK_PREFILL_CKPT_SPLIT").is_ok_and(|v| v == "1"));
     cache.set_file_reuse(o.file_reuse);
     cache.set_release_superseded_starts(o.release_superseded_starts);
     cache.set_card_lease(o.card_lease);
@@ -11218,6 +11271,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serve::block_cache::effective_pf_target;
 
     /// The dispatch trace fixture: the scheduler's own step pieces (`step::plan`, the serve gate,
     /// `note_fairness`, the `response.sched` transitions and `launch`) in the scheduler's order over

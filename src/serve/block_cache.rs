@@ -1623,6 +1623,27 @@ pub fn effective_pf_target(n_past: usize, pf_end: usize) -> usize {
     next_every.min(prompt_ckpt)
 }
 
+/// The prefill target of one step when a span may run through a start-point checkpoint: the checkpoint after the next
+/// one (or `pf_end`), so a span crosses at most one checkpoint. The engine keeps the conv state at the checkpoint it
+/// crosses inside the step ([`span_checkpoint`]), and [`ServeBlockCache::finish_prefill_span_through`] retains the start
+/// there as if the span had stopped. Without `through` it is [`effective_pf_target`]: every span stops at the checkpoint,
+/// and a prompt's last partial block becomes a step of its own (most often a step alone, while every decoder waits).
+pub fn step_pf_target(n_past: usize, pf_end: usize, through: bool) -> usize {
+    let first = effective_pf_target(n_past, pf_end);
+    if through && first > n_past && first < pf_end {
+        effective_pf_target(first, pf_end)
+    } else {
+        first
+    }
+}
+
+/// The start-point checkpoint a prefill span `[p0, p0 + t)` of a prompt ending at `pf_end` runs through: the one
+/// [`effective_pf_target`] would have stopped it at, when that lies strictly inside the span.
+pub fn span_checkpoint(p0: usize, t: usize, pf_end: usize) -> Option<usize> {
+    let c = effective_pf_target(p0, pf_end);
+    (c > p0 && c < p0 + t).then_some(c)
+}
+
 /// Summary of an active lane's remaining `Full` block demand for admission reservation.
 #[derive(Clone, Copy, Debug)]
 pub struct InflightLaneReserve<'a> {
@@ -1949,6 +1970,9 @@ pub struct ServeBlockCache {
     kv_stitch: bool,
     /// Approximate lanes seal into their namespace twin so their own continuation can be resumed (`set_approx_retain`).
     approx_retain: bool,
+    /// A prefill span may run through a start-point checkpoint ([`step_pf_target`]); off restores the split at every
+    /// checkpoint (`INK_PREFILL_CKPT_SPLIT=1`, internal A/B switch).
+    prefill_through: bool,
     /// `INK_FILE_REUSE` (serve: on with `--kv-stitch`): a stitched file's prompt checkpoint lives in the conversation twin, so only
     /// that card in that auth namespace can bind it. Off (and with approximate retain off), a mounted
     /// cartridge stitches every repeat. A request with no card id never gets one.
@@ -2031,6 +2055,7 @@ impl ServeBlockCache {
             spill_model_fingerprint: 0,
             kv_stitch: false,
             approx_retain: false,
+            prefill_through: true,
             file_reuse: false,
             approx_per_scope: HashMap::new(),
             max_approx_starts_per_scope: DEFAULT_MAX_APPROX_STARTS_PER_SCOPE,
@@ -2064,6 +2089,16 @@ impl ServeBlockCache {
     /// saved work. Serve turns it on with `--kv-stitch`, which `--exact` refuses, so exact mode never has it.
     pub fn set_approx_retain(&mut self, enabled: bool) {
         self.approx_retain = enabled;
+    }
+
+    /// Let a prefill span run through a start-point checkpoint (default on). Off is the earlier split at every
+    /// checkpoint, kept for A/B timing and the token-parity tests (`INK_PREFILL_CKPT_SPLIT=1`).
+    pub fn set_prefill_through(&mut self, enabled: bool) {
+        self.prefill_through = enabled;
+    }
+
+    pub fn prefill_through(&self) -> bool {
+        self.prefill_through
     }
 
     /// Keep a stitched file's prompt checkpoint in the conversation twin (`INK_FILE_REUSE`, on by default with
@@ -5889,6 +5924,37 @@ impl ServeBlockCache {
             }
         }
         self.prune_expired_window(pools, tbl, p0, end);
+    }
+
+    /// Finish a prefill span that may have run through the start-point checkpoint `ckpt` (`p0 < ckpt < p0 + t`, from
+    /// [`span_checkpoint`]) as the two spans the checkpoint used to split it into: `[p0, ckpt)` with the conv state the
+    /// engine kept there (`read_kept`), then `[ckpt, p0 + t)` with the lane's state at the end (`read_cs`). The blocks,
+    /// seals, start points and window pruning are exactly those the two steps made. Without a checkpoint it is
+    /// [`Self::finish_prefill_span`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_prefill_span_through<F, G>(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &mut BlockTable,
+        state: &mut LaneBlockState,
+        toks: &[u32],
+        p0: usize,
+        t: usize,
+        ckpt: Option<usize>,
+        read_kept: G,
+        read_cs: F,
+    ) where
+        F: FnOnce() -> Vec<u8>,
+        G: FnOnce() -> Vec<u8>,
+    {
+        match ckpt {
+            Some(c) => {
+                assert!(c > p0 && c < p0 + t, "checkpoint {c} is not inside the span [{p0}, {})", p0 + t);
+                self.finish_prefill_span(pools, tbl, state, toks, p0, c - p0, read_kept);
+                self.finish_prefill_span(pools, tbl, state, toks, c, p0 + t - c, read_cs);
+            }
+            None => self.finish_prefill_span(pools, tbl, state, toks, p0, t, read_cs),
+        }
     }
 
     /// Post-decode bookkeeping: update unsealed block length (never sealed into `EntryTree`)
