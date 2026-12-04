@@ -14264,4 +14264,25 @@ mod decode_sized_moe {
         assert!(Engine::want_decode_sized(true, false, 1));
         assert!(!Engine::want_decode_sized(true, false, super::MAX_SPANS + 1));
     }
+
+    /// Review of #277: 24 lanes verifying 7 drafts each would be 192 rows, past `MAX_SPANS`, but no verify step ever
+    /// has that many: `plan_verify` packs spans up to the engine's verify row capacity (at most `MAX_SPANS`, the rows
+    /// of `b.lg`) and the rest wait for the next step. Every packed step therefore keeps the decode-sized kernels.
+    #[test]
+    fn w24_verify_k7_steps_stay_within_max_spans_and_decode_sized() {
+        use crate::scheduler::verify::{plan_verify, VerifyCand};
+        let cands: Vec<VerifyCand> = (0..24).map(|lane| VerifyCand { lane, p0: 1000, k: 7, kv_cap: 32_768 }).collect();
+        let mut left = &cands[..];
+        let mut steps = 0;
+        while !left.is_empty() {
+            let plan = plan_verify(left, super::MAX_SPANS, true);
+            let rows: usize = plan.iter().map(|p| 1 + p.k).sum();
+            assert!(!plan.is_empty() && rows <= super::MAX_SPANS, "step {steps}: {rows} rows");
+            assert!(plan.iter().all(|p| p.k == 7));
+            assert!(Engine::want_decode_sized(false, true, rows), "step {steps}: {rows} verify rows take decode-sized kernels");
+            left = &left[plan.len()..];
+            steps += 1;
+        }
+        assert_eq!(steps, 2, "16 lanes (128 rows), then 8 (64 rows)");
+    }
 }
