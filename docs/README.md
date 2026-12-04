@@ -1,6 +1,6 @@
 # inky
 
-> The engine's full guide, written by its original author, Eris, for [inkling](https://github.com/Eriskii/erisinky), with the program renamed inky. The performance benchmarks are in [PERFORMANCE.md](PERFORMANCE.md), the design for many lanes is [DESIGN.md](DESIGN.md), and the work in progress is [ROADMAP.md](ROADMAP.md).
+> The engine's full guide, written by its original author, Eris, for [inkling](https://github.com/Eriskii/erisinky), with the program renamed inky. Results measured on real card work are in [PERFORMANCE.md](PERFORMANCE.md), the design for many lanes is [DESIGN.md](DESIGN.md), and the work in progress is [ROADMAP.md](ROADMAP.md).
 
 ## Target hardware and tuning
 
@@ -143,16 +143,9 @@ ANTHROPIC_API_KEY="$INKY_SERVE_KEY" \
 A from-scratch inference engine for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active MoE)
 on Apple M5 Macs: Rust host + hand-fused Metal kernels, reading the LM Studio GGUF directly (zero-copy mmap).
 
-## Results (Apple M5 Pro, 48 GB, `Inkling-2-Mini-Q4_K_M.gguf`, greedy)
+## Results
 
-| | LM Studio runtime (llama.cpp 2.80.1) | llama.cpp master | **inky** | speedup vs LM Studio |
-|---|---:|---:|---:|---:|
-| decode, short context | 33.1 tok/s | 32.7 tok/s | **63.0 tok/s** | **1.90x** |
-| decode @ 2.4K context | 31.7 tok/s | – | **58.2 tok/s** | **1.84x** |
-| prefill, 2394-token prompt | 381 tok/s | 409 tok/s (pp2048) | **2200 tok/s** | **5.8x** |
-
-LM Studio numbers are from its own bundled `llama-server` (same machine, same file). Sampling mode (`--temp > 0`)
-costs ~3% vs greedy (one CPU round trip per token).
+Correct cards per hour on real coding cards, against stock llama.cpp on the same cards: see [PERFORMANCE.md](PERFORMANCE.md).
 
 **Correctness.** Logits are checked against llama.cpp (`tools/ref_logits.cpp` dumps the reference; `tests/ci.sh` enforces exact argmax agreement and worst KL <= 0.01 via `inky check`):
 58/58 argmax agreement on the short prompt's decode path, 24/24 across the checked positions after a batched
@@ -190,7 +183,7 @@ Inkling 2 Mini is not a standard transformer. Per token: 24 physical layers, of 
 ## How it is fast
 
 Decode is memory-bound: ~3.2 GB of weights per token (top-8 experts x 48 layer executions + a 380 MB lm_head), so the
-floor at the measured ~290 GB/s is ~11 ms/token. The engine runs at ~15.9 ms; llama.cpp at ~30 ms.
+floor at the measured ~290 GB/s is ~11 ms/token.
 
 - **Everything stays on the GPU.** One command buffer per token (~530 dependent dispatches), no CPU round trips: routing/top-k,
   attention split-combine, norms and argmax run on the GPU; greedy decoding chains tokens GPU-to-GPU with two steps in
@@ -220,7 +213,7 @@ floor at the measured ~290 GB/s is ~11 ms/token. The engine runs at ~15.9 ms; ll
     prompt length (`Engine::prepare`), so the first-use cost stays out of the prefill; in a chat, a large paste pays it (~2%).
   Process footprint beyond the weights: ~0.38 GB for a short chat (was 3.6 GB), 1.6 GB at the peak of a 2.4K-token prefill.
 - **Prefill on the M5 neural accelerators** (MetalPerformancePrimitives `matmul2d`, the whole prompt as one batch up to 4096
-  tokens). What made it 2x faster again (1085 -> 2200 tok/s), roughly in order of size:
+  tokens). What sped it up, roughly in order of size:
   - *One tile shape for every GEMM, one tensor op per simdgroup.* A threadgroup stages a 64-row x 32-k weight tile per k-step
     (dequantized to fp16, double-buffered) and each of its simdgroups runs its own `matmul2d` on its own 16 tokens, activations
     streamed as fp16 from device memory, accumulators in registers: ~30 TFLOPs of the ~33 the hardware does with no dequant at
