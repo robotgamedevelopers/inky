@@ -734,3 +734,29 @@ fn kv8_tc_dec_real_model_kl_against_simdgroup_decode_on_m5() {
     assert!(worst < 1e-3 && sum / (steps as f64) < 1e-4, "KV8 tensor-core decode KL worst {worst:.3e} mean {:.3e}", sum / steps as f64);
     assert!(top1 + 1 >= steps, "KV8 tensor-core decode top-1 agrees on {top1}/{steps} steps");
 }
+
+/// The body of `kernel void name(` in `src`: up to the next top-level kernel, or the end.
+fn kernel_body<'a>(src: &'a str, name: &str) -> &'a str {
+    let start = src.find(&format!("kernel void {name}(")).unwrap_or_else(|| panic!("{name} is in prefill.metal"));
+    let rest = &src[start..];
+    let end = rest[1..].find("\nkernel void ").map_or(rest.len(), |i| i + 1);
+    &rest[..end]
+}
+
+/// #276: a `last_tg` reader sees other threadgroups' stores only through `coherent(device)` pointers. The tensor-core
+/// decode kernels have no `last_tg` reduction to give that qualifier to: each split threadgroup writes its own
+/// partial (`m`, `l`, `O` at `part_off`), and `k_attn_combine` / `k_attn_combine_dec` read them in a later dispatch
+/// behind `e.barrier()` (the engine asserts `sep_comb` on decode steps), which orders and publishes device stores.
+/// If a fused combine is ever added to one of these kernels, this fails and points at #276's pattern.
+#[test]
+fn tc_decode_kernels_combine_in_a_separate_dispatch_not_in_a_last_threadgroup() {
+    let src = include_str!("../prefill.metal");
+    assert!(!src.contains("last_tg("), "prefill.metal has a last_tg reader: its shared stores need coherent(device) (#276)");
+    for name in ["k_attn_tc_dec", "k_attn_tc_dec_solo", "k_attn_tc_grp_dec", "k_attn_tc_sparse_dec"] {
+        let body = kernel_body(src, name);
+        for word in ["last_tg(", "atomic_fetch", "atomic_load", "atomic_store", "atomic_exchange"] {
+            assert!(!body.contains(word), "{name} uses {word}: a cross-threadgroup reduction needs coherent(device) (#276)");
+        }
+        assert!(body.contains("part_off"), "{name} writes its split's partial for the combine pass");
+    }
+}
