@@ -760,3 +760,112 @@ fn tc_decode_kernels_combine_in_a_separate_dispatch_not_in_a_last_threadgroup() 
         assert!(body.contains("part_off"), "{name} writes its split's partial for the combine pass");
     }
 }
+
+fn single_steps(steps: usize) -> Vec<usize> {
+    std::env::var("KLP_STEPS").map_or_else(
+        |_| (0..steps).step_by(4).collect(),
+        |v| v.split(',').map(|x| x.parse().unwrap()).collect(),
+    )
+}
+
+/// Experiment (not a gate): KL probe. KLP_MODE=kv8|fp16, KLP_ENV=<env var set in arm B> (default INK_TC_ATTN_DEC),
+/// KLP_SINGLE=1 for the non-compounding variant (each step prefilled from the same tokens, then one decode step).
+#[test]
+#[ignore = "experiment"]
+fn klp_probe() {
+    use crate::blocks::KvMode;
+    use crate::poolgate::{Layer3Pool, StepPath};
+    let mode = if std::env::var("KLP_MODE").as_deref() == Ok("fp16") { KvMode::Fp16 } else { KvMode::Kv8 };
+    let benv = std::env::var("KLP_ENV").unwrap_or_else(|_| "INK_TC_ATTN_DEC".into());
+    let single = std::env::var_os("KLP_SINGLE").is_some();
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    let ctx = 8192usize;
+    let eng = Engine::prepare_model(&model, ctx, LaneStore::Pooled).and_then(|p| p.into_engine_mode(mode, ctx)).expect("load");
+    eng.ensure_batch(eng.chunk);
+    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+    let base = tk.encode("Explain how unified memory bandwidth and matrix coprocessors interact during transformer decode. ", true);
+    let prompt: Vec<u32> = base.iter().copied().cycle().take(6000).collect();
+    let steps = 48usize;
+    let prefill_all = |pool: &Layer3Pool, lane: crate::poolgate::LaneId, toks: &[u32]| {
+        let mut p0 = 0usize;
+        while p0 < toks.len() {
+            let n = (toks.len() - p0).min(eng.chunk);
+            pool.prefill(&[(lane, p0, n)]);
+            p0 += n;
+        }
+    };
+    let arm = |forced: Option<&[u32]>| -> (Vec<u32>, Vec<Vec<f32>>, Vec<f32>) {
+        let pool = Layer3Pool::new(&eng, 1);
+        let lane = pool.new_lane(&prompt, ctx);
+        prefill_all(&pool, lane, &prompt);
+        let mut toks = Vec::new();
+        let mut logits = Vec::new();
+        let mut lg = pool.logits(0);
+        let pre = lg.clone();
+        for step in 0..steps {
+            let tok = forced.map_or_else(|| crate::sampler::checked_argmax(&lg).unwrap() as u32, |f| f[step]);
+            toks.push(tok);
+            pool.set_token(lane, prompt.len() + step, tok);
+            pool.decode(&[(lane, prompt.len() + step)]);
+            lg = pool.logits(0);
+            logits.push(lg.clone());
+        }
+        (toks, logits, pre)
+    };
+    let (toks, a, apre) = arm(None);
+    let single_arm = || -> Vec<Vec<f32>> {
+        single_steps(steps)
+            .into_iter()
+            .map(|s| {
+                let mut full = prompt.clone();
+                full.extend_from_slice(&toks[..s]);
+                let pool = Layer3Pool::new(&eng, 1);
+                let lane = pool.new_lane(&full, ctx);
+                prefill_all(&pool, lane, &full);
+                pool.set_token(lane, full.len(), toks[s]);
+                pool.decode(&[(lane, full.len())]);
+                pool.logits(0)
+            })
+            .collect()
+    };
+    let report = |name: &str, x: &[Vec<f32>], y: &[Vec<f32>]| {
+        let mut line = String::new();
+        let (mut worst, mut sum, mut t1, mut maxd) = (0f64, 0f64, 0usize, 0f32);
+        for (p, q) in x.iter().zip(y) {
+            let ((tp, pp), (tq, pq)) = (softmax(p), softmax(q));
+            let d = kl(&pp, &pq);
+            worst = worst.max(d);
+            sum += d;
+            t1 += usize::from(tp == tq);
+            maxd = maxd.max(p.iter().zip(q).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max));
+            let mut s2 = pp.clone();
+            s2.sort_by(|x, y| y.partial_cmp(x).unwrap());
+            let ent: f64 = -pp.iter().filter(|&&x| x > 0.0).map(|&x| x * x.ln()).sum::<f64>();
+            line += &format!(" {d:.1e}[p1 {:.3} p2 {:.3} H {:.2}]", s2[0], s2[1], ent);
+        }
+        eprintln!("[klp] {name}: worst {worst:.3e} mean {:.3e} top1 {t1}/{} max|dlogit| {maxd:.3e}\n[klp]   series:{line}", sum / x.len() as f64, x.len());
+    };
+    let (sa, sb) = if single {
+        let sa = single_arm();
+        std::env::set_var(&benv, "1");
+        let sb = single_arm();
+        std::env::remove_var(&benv);
+        (Some(sa), Some(sb))
+    } else {
+        (None, None)
+    };
+    std::env::set_var(&benv, "1");
+    let (_, b, bpre) = arm(Some(&toks));
+    std::env::remove_var(&benv);
+    let (_, a2, _) = arm(Some(&toks));
+    eprintln!("[klp] mode {mode:?} armB env {benv}");
+    report("prefill logits A vs B", &[apre.clone()], &[bpre]);
+    report("A vs A rerun (determinism)", &a, &a2);
+    report("compounding A vs B", &a, &b);
+    if let (Some(sa), Some(sb)) = (sa, sb) {
+        report("single-step A vs B (shared prefilled KV)", &sa, &sb);
+        let ac: Vec<Vec<f32>> = single_steps(steps).into_iter().map(|s| a[s].clone()).collect();
+        eprintln!("[klp] single steps {:?}", single_steps(steps));
+        report("single-step A vs compounding A (prefill-vs-decode KV of the reply)", &sa, &ac);
+    }
+}
