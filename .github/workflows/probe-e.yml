@@ -1,4 +1,4 @@
-name: probe-a
+name: probe-e
 # Roadmap t-au-runner-trust (audit U2/U3): no pull request, from a fork or not, may put a job on a self-hosted runner.
 # On pull_request GitHub takes the workflow file from the pull request itself, so a guard inside ci.yml (or an if:
 # on a job) belongs to the pull request's author, who can delete it. This workflow runs on pull_request_target
@@ -9,12 +9,12 @@ name: probe-a
 # main. Nothing from the pull request is built or executed here: only main's Go code runs, the token is read-only,
 # the checkouts keep no credentials, and no secret is used.
 on:
-  push:
+  pull_request_target:
 permissions:
   contents: read
 # Runs never cancel one another; each takes seconds.
 concurrency:
-  group: runner-trust-${{ github.run_id }}
+  group: runner-trust-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: false
 jobs:
   runner-trust:
