@@ -14674,23 +14674,57 @@ mod tests {
         };
         // the default configuration starts under the requirement: only the measured TC-decode default is off
         assert!(fast_path_verdict(&crate::engine::fast_paths::report(&i), env(&[("INK_REQUIRE_FAST_PATHS", "1")])).is_ok());
+        // --kv8 with tensor-core decode asked for has its kernels and starts under the requirement too
         i.kv8 = true;
         i.env.tc_attn_dec = true;
+        assert!(fast_path_verdict(&crate::engine::fast_paths::report(&i), env(&[("INK_REQUIRE_FAST_PATHS", "1")])).is_ok());
+        // an expert format without specialised decode kernels is a gated path
+        i.expert_types = vec![(crate::gguf::T_NV4, crate::gguf::T_NV4)];
         let r = crate::engine::fast_paths::report(&i);
         let (lines, err) = fast_path_verdict(&r, env(&[("INK_REQUIRE_FAST_PATHS", "1")])).unwrap_err();
-        assert!(err.contains("refusing to start") && err.contains("tc_decode_attn"), "{err}");
-        assert!(lines.iter().any(|l| l.contains("!! OFF  tc_decode_attn")), "{lines:?}");
+        assert!(err.contains("refusing to start") && err.contains("moe_decode_specialised"), "{err}");
+        assert!(lines.iter().any(|l| l.contains("!! OFF  moe_decode_specialised")), "{lines:?}");
         let (json, _) = fast_path_verdict(
             &r,
-            env(&[("INK_REQUIRE_FAST_PATHS", "1"), ("INK_FAST_PATH_OPT_OUT", "tc_decode_attn")]),
+            env(&[("INK_REQUIRE_FAST_PATHS", "1"), ("INK_FAST_PATH_OPT_OUT", "moe_decode_specialised")]),
         )
         .unwrap();
         assert_eq!(json["unaccepted"], json!([]));
-        assert_eq!(json["opt_out"], json!(["tc_decode_attn"]));
+        assert_eq!(json["opt_out"], json!(["moe_decode_specialised"]));
         // without the requirement it warns and starts
         assert!(fast_path_verdict(&r, env(&[])).is_ok());
         let (_, err) = fast_path_verdict(&r, env(&[("INK_FAST_PATH_OPT_OUT", "nope")])).unwrap_err();
         assert!(err.contains("unknown fast path"), "{err}");
+    }
+
+    /// `INK_TC_ATTN_DEC=1` puts decode attention on the tensor cores, so prefill and decode share one kernel family
+    /// (`ArithKnobs::split_attn` false). That is an intentional override, not a lost fast path: under
+    /// `INK_REQUIRE_FAST_PATHS=1` serve starts with `tc_decode_attn` on, in every cache format, both variables read
+    /// as strings the way the process environment hands them over.
+    #[test]
+    fn require_fast_paths_takes_tc_decode_as_an_intentional_override() {
+        let vars: &[(&str, &str)] = &[("INK_REQUIRE_FAST_PATHS", "1"), ("INK_TC_ATTN_DEC", "1")];
+        let get = |name: &str| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+        let set = |name: &str| get(name).is_some();
+        for kv8 in [false, true] {
+            let mut i = crate::engine::fast_paths::Inputs::serve_default();
+            i.kv8 = kv8;
+            i.env = crate::engine::fast_paths::EnvFlags::read(get);
+            assert!(i.env.tc_attn_dec);
+            assert!(!crate::engine::split_attn(i.hgemm, i.exact, set), "kv8={kv8}: one attention family");
+            let (json, lines) = fast_path_verdict(&crate::engine::fast_paths::report(&i), get)
+                .unwrap_or_else(|(_, e)| panic!("kv8={kv8}: {e}"));
+            assert_eq!(json["require"], true);
+            assert_eq!(json["unaccepted"], json!([]), "kv8={kv8}");
+            assert_eq!(json["paths"]["tc_decode_attn"]["on"], true, "kv8={kv8}");
+            assert!(!lines.iter().any(|l| l.contains("!!")), "kv8={kv8}: {lines:?}");
+        }
+        // the requirement still refuses a real loss beside the override (the escape hatch is not blanket)
+        let mut i = crate::engine::fast_paths::Inputs::serve_default();
+        i.env = crate::engine::fast_paths::EnvFlags::read(get);
+        i.expert_types = vec![(crate::gguf::T_NV4, crate::gguf::T_NV4)];
+        let (_, err) = fast_path_verdict(&crate::engine::fast_paths::report(&i), get).unwrap_err();
+        assert!(err.contains("moe_decode_specialised") && !err.contains("tc_decode_attn"), "{err}");
     }
 
     #[test]

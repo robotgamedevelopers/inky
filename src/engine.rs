@@ -4470,7 +4470,7 @@ impl Engine {
             sparse_min_ctx: self.sparse_min_ctx(),
             no_grp_dec: self.no_grp_dec.get(),
             no_grp_moe: self.no_grp_moe.get(),
-            split_attn: split_attn(self.hgemm, self.exact, self.kv8, |name| std::env::var_os(name).is_some()),
+            split_attn: split_attn(self.hgemm, self.exact, |name| std::env::var_os(name).is_some()),
             env_override: arith_env_override(|name| std::env::var_os(name).is_some()),
         }
     }
@@ -9225,12 +9225,11 @@ impl Engine {
         let hatt = self.hgemm; // fp16 path: k_attn_h, half q / gate, router on the fp16 FFN input
         // Default prefill attention runs on the tensor cores across FP16, KV4, and KV8; --exact uses the deterministic path.
         let tc_attn = prefill_tc_attn(hatt, self.exact, std::env::var_os("INK_NO_TC_ATTN").is_some());
-        // decode uses the tensor-core kernels only when INK_TC_ATTN_DEC is set (FP16/KV4 only; KV8 decode stays on simdgroup).
+        // decode uses the tensor-core kernels only when INK_TC_ATTN_DEC is set, across FP16, KV4, and KV8 alike.
         let tc_dec = fast_paths::tc_decode_attn_gate(
             hatt,
             self.exact,
             std::env::var_os("INK_NO_TC_ATTN").is_some(),
-            self.kv8,
             std::env::var_os("INK_TC_ATTN_DEC").is_some(),
         )
         .is_on();
@@ -9499,7 +9498,7 @@ impl Engine {
                     pad1: 0,
                 };
                 if tc_dec {
-                    self.go_nb(e, C_ATTN, "k_attn_tc_dec_solo", &ga_solo, (n_solo, NKV, 1), 96);
+                    self.go_nb(e, C_ATTN, "k_attn_tc_dec_solo", &ga_solo, (n_solo, NKV, 1), tc_dec_solo_threads(self.kv8));
                 } else {
                     self.go_nb(e, C_ATTN, "k_attn_dec_solo", &ga_solo, (n_solo, NKV, 1), 128);
                 }
@@ -12754,13 +12753,13 @@ impl ArithKnobs {
 /// Dev variables, read by the engine at step or load time, that switch kernels away from the crosspath set.
 pub const ARITH_ENV: [&str; 4] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC"];
 
-/// `ArithKnobs::split_attn`: whether prefill and decode attention run on different kernel families.
-/// KV8 has no tensor-core decode kernels, so `INK_TC_ATTN_DEC` cannot join them and the families differ
-/// whenever prefill runs on the tensor cores.
-pub fn split_attn(hgemm: bool, exact: bool, kv8: bool, set: impl Fn(&str) -> bool) -> bool {
+/// `ArithKnobs::split_attn`: whether prefill and decode attention run on different kernel families: prefill on the
+/// tensor cores while decode stays on the simdgroup kernels (`INK_TC_ATTN_DEC` unset). Every cache format
+/// (FP16, KV4, KV8) has tensor-core decode kernels, so `INK_TC_ATTN_DEC` joins the families for all of them.
+pub fn split_attn(hgemm: bool, exact: bool, set: impl Fn(&str) -> bool) -> bool {
     let no_tc_attn = set("INK_NO_TC_ATTN");
     prefill_tc_attn(hgemm, exact, no_tc_attn)
-        && !fast_paths::tc_decode_attn_gate(hgemm, exact, no_tc_attn, kv8, set("INK_TC_ATTN_DEC")).is_on()
+        && !fast_paths::tc_decode_attn_gate(hgemm, exact, no_tc_attn, set("INK_TC_ATTN_DEC")).is_on()
 }
 
 pub fn arith_env_override(set: impl Fn(&str) -> bool) -> bool {
@@ -12807,6 +12806,16 @@ pub(crate) fn validate_committed_lane_blocks(
 #[inline]
 fn decode_combine_direct_half(hgemm: bool, skip: u32) -> bool {
     hgemm && (skip & ((1 << C_COMB) | (1 << C_WO)) == 0)
+}
+
+/// Threads per `k_attn_tc_dec_solo` threadgroup: under KV8 one simdgroup serves all 3 GQA heads of its KV head (the
+/// heads are the rows of one tensor-op tile), other formats run one simdgroup per head.
+pub const fn tc_dec_solo_threads(kv8: bool) -> usize {
+    if kv8 {
+        32
+    } else {
+        96
+    }
 }
 
 /// Cache-fixed absolute split width for prefill and decode attention (independent of `pos`,
@@ -13727,6 +13736,9 @@ mod verify_sparse_tests;
 
 #[cfg(test)]
 mod last_tg_tests;
+
+#[cfg(test)]
+mod kv8_tc_dec_tests;
 
 #[cfg(test)]
 mod tests;

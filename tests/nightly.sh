@@ -90,6 +90,10 @@ for m5_test in \
     engine::kv8_tc_tests::tc_prefill_softmax_is_bit_identical_to_the_per_row_softmax \
     engine::kv8_tc_tests::tc_prefill_softmax_reorderings_stay_within_float_rounding_of_the_exact_order \
     engine::kv8_tc_tests::tc_prefill_softmax_microbench \
+    engine::kv8_tc_dec_tests::kv8_tc_dec_layer3_solo_and_grouped_match_the_simdgroup_kernels \
+    engine::kv8_tc_dec_tests::kv8_tc_dec_layer2_matches_k_attn_and_stores_the_same_row \
+    engine::kv8_tc_dec_tests::kv8_tc_dec_sparse_matches_k_attn_sparse_dec \
+    engine::kv8_tc_dec_tests::kv8_tc_dec_real_model_kl_against_simdgroup_decode_on_m5 \
     engine::tests::kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5 \
     engine::tests::sparse_topk_layer2_step_encoded_ahead_matches_step_by_step_on_m5 \
     engine::tests::sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5 \

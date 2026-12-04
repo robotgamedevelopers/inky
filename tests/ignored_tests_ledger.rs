@@ -150,6 +150,30 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "engine::kv8_tc_tests::kv8_tc_prefill_attention_is_bit_identical_to_the_split_major_grid_and_separate_score_tile",
         ),
         (
+            "src/engine/kv8_tc_dec_tests.rs",
+            "kv8_tc_dec_layer3_solo_and_grouped_match_the_simdgroup_kernels",
+            "tests/nightly.sh",
+            "engine::kv8_tc_dec_tests::kv8_tc_dec_layer3_solo_and_grouped_match_the_simdgroup_kernels",
+        ),
+        (
+            "src/engine/kv8_tc_dec_tests.rs",
+            "kv8_tc_dec_layer2_matches_k_attn_and_stores_the_same_row",
+            "tests/nightly.sh",
+            "engine::kv8_tc_dec_tests::kv8_tc_dec_layer2_matches_k_attn_and_stores_the_same_row",
+        ),
+        (
+            "src/engine/kv8_tc_dec_tests.rs",
+            "kv8_tc_dec_sparse_matches_k_attn_sparse_dec",
+            "tests/nightly.sh",
+            "engine::kv8_tc_dec_tests::kv8_tc_dec_sparse_matches_k_attn_sparse_dec",
+        ),
+        (
+            "src/engine/kv8_tc_dec_tests.rs",
+            "kv8_tc_dec_real_model_kl_against_simdgroup_decode_on_m5",
+            "tests/nightly.sh",
+            "engine::kv8_tc_dec_tests::kv8_tc_dec_real_model_kl_against_simdgroup_decode_on_m5",
+        ),
+        (
             "src/engine/kv8_tc_tests.rs",
             "kv8_tc_prefill_attention_microbench",
             "tests/nightly.sh",
