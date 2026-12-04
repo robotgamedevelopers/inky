@@ -7093,10 +7093,9 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
                 e.buf(&wb, 0, 0);
                 e.buf(&abuf, 0, 2);
                 e.bytes(&ma, 5);
-                if nsg == 0 {
-                    e.dispatch((cb_blocks, counts.len(), 1), 128);
-                } else {
-                    e.dispatch((cb_blocks / nsg, counts.len(), 1), 32 * nsg);
+                match cb_blocks.checked_div(nsg) {
+                    None => e.dispatch((cb_blocks, counts.len(), 1), 128),
+                    Some(tgs) => e.dispatch((tgs, counts.len(), 1), 32 * nsg),
                 }
                 e.end();
                 cb.commit();
