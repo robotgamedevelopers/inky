@@ -677,7 +677,9 @@ Hardening from a comprehensive audit (Aurora Muse, 2026-11-24, at be82ef3 v0.2.2
 | Turn-to-turn memory axis — Seal decode-written reply K/V blocks into the prefix cache, mid-span ShortConv state capture (k_state_keep), and cheaper interior start-point window eviction (later) | ❌ |
 | Multi-Mac axis — Distributed MoE expert parallelism and sharded KV block pools across unified-memory Macs over Thunderbolt 5 RDMA (later) | ❌ |
 | Model-scale axis — Parameterize inky for Inkling 2 Small (594B / 17B active, 384 experts) and Inkling (975B / 41B active) on 512 GB M5 Ultra Mac Studio (and dual-Studio TB5) (later) | ❌ |
-| complete | 70% |
+| Serve Inkling's shipped expert precision: NVFP4 and MXFP8 experts, bit-exact fast decode, KL check, scored ABBA (later) | ❌ |
+| Research: serve Qwen4-35B-A3B (multi-model; rename to tachikoma) (later) | ❌ |
+| complete | 68% |
 
 [Source data](roadmap.sexp)
 
@@ -796,10 +798,58 @@ Ideas only, from the first sprint-bench runs. Nothing here is started: until ink
 | Loop count 4 against the trained 3 on pro cards (expected worse; a cheap check) | ❌ |
 | Share the identical harness prefix (system prompt plus tool definitions, about 10K tokens) across cards, within the reuse isolation rules | ❌ |
 | Rare threshold compaction (for example, once at 64K context), keeping append-only reuse | ❌ |
-| Fine-tune (LoRA) Inkling on solved sprint-bench cards | ❌ |
+| Runtime LoRA in inky: the adapter applied beside each attention projection at full precision, switchable, never merged into the 8-bit weights | ❌ |
+| Score harness-hub's RL-trained Inkling-2-Mini-pi-adapted LoRA on/off on sprint-bench, judged on correct cards/h | ❌ |
+| Measure how much of a LoRA update survives a merge and requantise to Q8_0, against runtime application | ❌ |
+| Rejection-sampling fine-tuning (RFT): a QLoRA trained on our exact quantised weights from passed, efficient sprint-bench trajectories, on the studio | ❌ |
+| Expert iteration: repeat RFT rounds (serve the adapter, keep its new winners, retrain), stepping toward RL | ❌ |
+| A separate reviewer LoRA beside the coder LoRA on one base, chosen per request (coder lanes and reader lanes), trained on reader findings that led to fixes plus clean passes | ❌ |
+| Real RL (GRPO, verifiable rewards) on short verifiable tasks locally, or on rented GPUs only if Glenn asks | ❌ |
 | B=1 decode fast path, and a batched neural drafter (DSpark as tested lost: 2.9% acceptance) | ❌ |
 | complete | 0% |
 
 [Source data](roadmap.sexp)
 
 <!-- nova-work:sprint-bench-ideas:end -->
+
+## The anchor: a proven baseline to clip in to
+
+<!-- nova-work:anchor:start -->
+
+| feature | done |
+|---|:---:|
+| The anchor build: one commit of sprint-bench/fast with #274, #271 and #276 landed | ❌ |
+| Fast-path report recorded: every path on, or off with a stated reason (#263) | ❌ |
+| Determinism on the M5: repeat runs bit-identical, single-stream and batched (#276) | ❌ |
+| Reference check: next-token distributions match llama.cpp on the same GGUF within measured noise, prefill and decode, default and --kv8 | ❌ |
+| Tool-call correctness: the grammar and prompt fixes landed or judged (#221, #224, #194, #239) | ❌ |
+| Anchor manifest in the repo: binary hash, model hash, server settings, fast_paths, and every check's receipt | ❌ |
+| One scored headline on the anchor: correct cards/h with every card's end cause | ❌ |
+| Tagged through inky's release tooling | ❌ |
+| After the anchor: every change is a delta against it, faster on the M5 and better on cards or it is reverted | ❌ |
+| complete | 0% |
+
+[Source data](roadmap.sexp)
+
+<!-- nova-work:anchor:end -->
+
+## Sprint-bench card data: volume and diversity
+
+<!-- nova-work:card-data:start -->
+
+| feature | done |
+|---|:---:|
+| Language drivers for the reimplementation and bug-injection tools: C/C++ first, then Rust, C#, JS/TS, Dart | ❌ |
+| Port and from-spec cards over serialize, schema, netcode, reliable and the route optimiser | ❌ |
+| Heavy work split into ladders of self-contained cards, each with its own check and no dependencies | ❌ |
+| Network Next route optimiser cards: a clean spec from the maths, vectors from the spec checked against Go | ❌ |
+| Exercism tracks as a floor under every language | ❌ |
+| Open-source waves chosen per measured language gap (permissive and copyleft, internal training only) | ❌ |
+| CI-failure-to-fix cards, mined before GitHub expires the logs | ❌ |
+| Per-split language and project diversity: two families per language, repo cap 35%, a representativeness audit | ❌ |
+| Reference-model ladder labels (Flash/Pro/Heavy/Frontier), labels only, when there is budget | ❌ |
+| complete | 0% |
+
+[Source data](roadmap.sexp)
+
+<!-- nova-work:card-data:end -->
