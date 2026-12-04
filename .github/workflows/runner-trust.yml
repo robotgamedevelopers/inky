@@ -8,6 +8,11 @@ name: runner trust
 # pull_request, pull_request_target, issue_comment or any trigger other than schedule, workflow_dispatch or push to
 # main. Nothing from the pull request is built or executed here: only main's Go code runs, the token is read-only,
 # the checkouts keep no credentials, and no secret is used.
+# GitHub blocks pull_request_target on public repositories unless an Actions event policy allows it (enforced from
+# 2026-12-02; before that every run here was startup_failure, "GitHub restricts `pull_request_target` on public
+# repositories by default"). The repository's policy "runner-trust may use pull_request_target" (Settings > Actions >
+# Policies; REST /repos/robotgamedevelopers/inky/actions/policies) allows that event for this file only; if it is
+# deleted this check goes back to startup_failure.
 on:
   pull_request_target:
 permissions:
