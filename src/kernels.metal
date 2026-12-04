@@ -2069,72 +2069,114 @@ kernel void k_attn_dec_solo(device const uchar * PB [[buffer(1)]], device float 
     // of 8 rows starts at a multiple of 8, so all 8 share one 64-row block: its K and V block pointers are looked up
     // once, not once per row. Each lane's 32 bytes of K come in two 16-byte loads, and the 8 rows' V words are issued
     // with them, before the scores, instead of one dependent load per row after the softmax.
-    for (uint pb = split_start + sg * 8; pb < p1; pb += 32) {
-        if (pb + 8 <= p_lo) continue;
-        if (sink_recent_gap && pb >= 64u && pb + 8u <= full_recent_start) continue;
+    // The next tile's K and V are issued before this tile's softmax. Dots, the key scale, the bias, and the running
+    // softmax still consume this tile, in the same order. A skipped tile still reads no cache line.
+    struct SoloKv8Tile {
+        bool live;
+        bool valid;
+        bool cur_row;
+        uint pb;
+        uint p;
+        uint4 k0;
+        uint4 k1;
+        uint vw[8];
+    };
+    auto load_tile = [&](uint pb) -> SoloKv8Tile {
+        SoloKv8Tile t;
+        t.live = false;
+        t.valid = false;
+        t.cur_row = false;
+        t.pb = pb;
+        t.p = 0u;
+        t.k0 = uint4(0);
+        t.k1 = uint4(0);
+        for (ushort q = 0; q < 8; q++) t.vw[q] = 0u;
+        if (pb >= p1) return t;
+        if (pb + 8 <= p_lo) return t;
+        if (sink_recent_gap && pb >= 64u && pb + 8u <= full_recent_start) return t;
+        t.live = true;
         const uint raw_p = pb + kk;
-        const bool valid = (raw_p >= p_lo) && (raw_p < p1) && (!sink_recent_gap || raw_p < 64u || raw_p >= full_recent_start);
-        const uint p = min(max(raw_p, p_lo), p1 - 1);
-        const bool cur_row = cur_from_buf && p == pos;
+        t.valid = (raw_p >= p_lo) && (raw_p < p1) && (!sink_recent_gap || raw_p < 64u || raw_p >= full_recent_start);
+        t.p = min(max(raw_p, p_lo), p1 - 1);
+        t.cur_row = cur_from_buf && t.p == pos;
         // a dry step's current row may open a block that is not backed yet: nothing reads it from the cache
         device const kv_t * kblk = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, pb >> 6, koff);
         device const kv_t * vblk = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, pb >> 6, voff);
-        uint4 k0 = uint4(0), k1 = uint4(0);
-        if (!cur_row) {
-            device const uint4 * kr = (device const uint4 *) (kblk + (p & KV_BLK_MASK) * HD + pp * 32);
-            k0 = kr[0];
-            k1 = kr[1];
+        if (!t.cur_row) {
+            device const uint4 * kr = (device const uint4 *) (kblk + (t.p & KV_BLK_MASK) * HD + pp * 32);
+            t.k0 = kr[0];
+            t.k1 = kr[1];
         }
-        uint vw[8];
         for (ushort q = 0; q < 8; q++) {
             const uint pq = min(max(pb + q, p_lo), p1 - 1);
-            vw[q] = (cur_from_buf && pq == pos) ? 0u : *(device const uint *) (vblk + (pq & KV_BLK_MASK) * HD + lane * 4);
+            t.vw[q] = (cur_from_buf && pq == pos) ? 0u : *(device const uint *) (vblk + (pq & KV_BLK_MASK) * HD + lane * 4);
         }
-        float acc[3] = {0, 0, 0};
-        if (cur_row) {
-            for (int c = 0; c < 8; c++) {
-                const float4 kf = *(device const float4 *) (A + kc_off + pp * 32 + c * 4);
-                for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+        return t;
+    };
+    uint tile_pb = split_start + sg * 8;
+    bool tile_more = tile_pb < p1;
+    SoloKv8Tile cur = load_tile(tile_more ? tile_pb : p1);
+    if (tile_more) tile_pb += 32u;
+    while (tile_more) {
+        tile_more = tile_pb < p1;
+        SoloKv8Tile nxt = load_tile(tile_more ? tile_pb : p1);
+        if (tile_more) tile_pb += 32u;
+        if (cur.live) {
+            const uint pb = cur.pb;
+            const uint p = cur.p;
+            const bool valid = cur.valid;
+            const bool cur_row = cur.cur_row;
+            const uint4 k0 = cur.k0;
+            const uint4 k1 = cur.k1;
+            device const kv_t * kblk = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, pb >> 6, koff);
+            device const kv_t * vblk = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, pb >> 6, voff);
+            float acc[3] = {0, 0, 0};
+            if (cur_row) {
+                for (int c = 0; c < 8; c++) {
+                    const float4 kf = *(device const float4 *) (A + kc_off + pp * 32 + c * 4);
+                    for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+                }
+            } else {
+                const uint kw[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
+                for (int c = 0; c < 8; c++) {
+                    const float4 kf = float4(as_type<char4>(kw[c]));
+                    for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+                }
+                const float ks = kv_vscale(kblk + (p & KV_BLK_MASK) * HD);
+                for (int h = 0; h < 3; h++) acc[h] *= ks;
             }
-        } else {
-            const uint kw[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
-            for (int c = 0; c < 8; c++) {
-                const float4 kf = float4(as_type<char4>(kw[c]));
-                for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+            const uint d_pos = pos - p;
+            if (d_pos < EXT) {
+                const float4 bb = *(device const float4 *) (relb + d_pos * NREL + pp * 4);
+                for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
             }
-            const float ks = kv_vscale(kblk + (p & KV_BLK_MASK) * HD);
-            for (int h = 0; h < 3; h++) acc[h] *= ks;
+            float pr[3], sc_[3];
+            for (int h = 0; h < 3; h++) {
+                float t = acc[h];
+                t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
+                t = valid ? t - sink[h] : -INFINITY;
+                const float mx = max(mv[h], simd_max(t));
+                sc_[h] = (mv[h] == -INFINITY) ? 0.0f : exp(mv[h] - mx);
+                pr[h] = valid ? exp(t - mx) : 0.0f;
+                lv[h] = lv[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
+                mv[h] = mx;
+                ov[h] *= sc_[h];
+            }
+            {
+                const float vsc = cur_row ? 1.0f : kv_vscale(vblk + (p & KV_BLK_MASK) * HD);
+                for (int h = 0; h < 3; h++) pr[h] *= vsc;
+            }
+            for (ushort q = 0; q < 8; q++) {
+                const uint pq = pb + q;
+                if (pq < p_lo) continue;
+                if (pq >= p1) break;
+                if (sink_recent_gap && pq >= 64u && pq < full_recent_start) continue;
+                const float4 v = (cur_from_buf && pq == pos) ? *(device const float4 *) (A + vc_off + lane * 4)
+                                                             : float4(as_type<char4>(cur.vw[q]));
+                for (int h = 0; h < 3; h++) ov[h] += simd_shuffle(pr[h], q * 4) * v;
+            }
         }
-        const uint d_pos = pos - p;
-        if (d_pos < EXT) {
-            const float4 bb = *(device const float4 *) (relb + d_pos * NREL + pp * 4);
-            for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
-        }
-        float pr[3], sc_[3];
-        for (int h = 0; h < 3; h++) {
-            float t = acc[h];
-            t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
-            t = valid ? t - sink[h] : -INFINITY;
-            const float mx = max(mv[h], simd_max(t));
-            sc_[h] = (mv[h] == -INFINITY) ? 0.0f : exp(mv[h] - mx);
-            pr[h] = valid ? exp(t - mx) : 0.0f;
-            lv[h] = lv[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
-            mv[h] = mx;
-            ov[h] *= sc_[h];
-        }
-        {
-            const float vsc = cur_row ? 1.0f : kv_vscale(vblk + (p & KV_BLK_MASK) * HD);
-            for (int h = 0; h < 3; h++) pr[h] *= vsc;
-        }
-        for (ushort q = 0; q < 8; q++) {
-            const uint pq = pb + q;
-            if (pq < p_lo) continue;
-            if (pq >= p1) break;
-            if (sink_recent_gap && pq >= 64u && pq < full_recent_start) continue;
-            const float4 v = (cur_from_buf && pq == pos) ? *(device const float4 *) (A + vc_off + lane * 4)
-                                                         : float4(as_type<char4>(vw[q]));
-            for (int h = 0; h < 3; h++) ov[h] += simd_shuffle(pr[h], q * 4) * v;
-        }
+        cur = nxt;
     }
 #else
     for (uint pb = split_start + sg * 8; pb < p1; pb += 32) {
