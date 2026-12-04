@@ -123,7 +123,7 @@ verdict binv 0 '^batch invariant' "$B" binv --exact --ref ref/long.tokens -c 409
 verdict "binv sabotage" 1 '^NOT batch invariant$' env INK_BINV_SABOTAGE=1 INK_SPLITS=0,64 "$B" binv --exact --ref ref/long.tokens -c 4096
 verdict lanes 0 '^lanes independent' "$B" lanes --exact --ref ref/long.tokens -c 4096
 verdict "lanes sabotage" 1 '^LANES NOT INDEPENDENT$' env INK_LANES_SABOTAGE=1 INK_PF=2380 "$B" lanes --exact --ref ref/long.tokens -c 4096
-verdict spans 0 '^spans invariant' env INK_LANES=1,2,17,64,65,129 "$B" spans --exact --ref ref/long.tokens -c 4096
+verdict spans 0 '^spans invariant' env INK_LANES=1,2,17,24,64,65,129 "$B" spans --exact --ref ref/long.tokens -c 4096
 # A shorter private lane must clear the masked tail of its last K/V tile.
 private_test=engine::tests::private_prefill_clears_the_last_window_tile_between_lanes
 if private_out=$(cargo test --locked --release --bin inky "$private_test" -- --ignored --exact 2>&1) &&
@@ -132,6 +132,17 @@ if private_out=$(cargo test --locked --release --bin inky "$private_test" -- --i
 else
     print -r -- "$private_out"
     echo "FAIL: private prefill scratch"
+    fail=1
+fi
+# Runtime LoRA (INK_LORA): off and an unselected or all-zero adapter are bit-identical to the base model; a real
+# adapter moves prefill and decode alike (a random one, or INKY_TEST_LORA=<adapter dir> when set).
+lora_test=engine::lora_tests::lora_off_is_bit_identical_and_on_moves_prefill_and_decode_alike
+if lora_out=$(cargo test --locked --release --bin inky "$lora_test" -- --ignored --exact 2>&1) &&
+   [[ "$lora_out" == *"test $lora_test ... ok"* ]]; then
+    echo "runtime LoRA: off bit-identical, prefill and decode agree"
+else
+    print -r -- "$lora_out"
+    echo "FAIL: runtime LoRA"
     fail=1
 fi
 # negative control: the sabotaged spans run (one span bound to the wrong lane's state) must exit 1 AND report SPANS NOT INVARIANT
@@ -143,7 +154,7 @@ verdict "spans sabotage" 1 '^SPANS NOT INVARIANT$' env INK_SPANS_SABOTAGE=1 INK_
 verdict crosspath 0 '^crosspath exact:' "$B" crosspath --exact --ref ref/long.tokens -c 4096
 verdict "crosspath sabotage" 1 '^CROSSPATH MISMATCH$' env INK_CROSSPATH_SABOTAGE=1 "$B" crosspath --exact --ref ref/long.tokens -c 4096
 verdict "strict gate needs --exact" 2 'runs only with --exact' "$B" crosspath --ref ref/long.tokens -c 4096
-verdict dbatch 0 '^dbatch exact' env INK_LANES=1,8,33,64,65 INK_DECODE=8 "$B" dbatch --exact --ref ref/long.tokens -c 4096
+verdict dbatch 0 '^dbatch exact' env INK_LANES=1,8,24,33,64,65 INK_DECODE=8 "$B" dbatch --exact --ref ref/long.tokens -c 4096
 verdict "dbatch sabotage" 1 '^DBATCH NOT EXACT$' env INK_DBATCH_SABOTAGE=1 INK_LANES=2 INK_PF=128 INK_DECODE=2 "$B" dbatch --exact --ref ref/long.tokens -c 4096
 verdict blockedinv 0 '^blockedinv exact' "$B" blockedinv --exact --ref ref/long.tokens -c 4160
 verdict "blockedinv sabotage" 1 '^BLOCKED NOT INVARIANT' env INK_BLOCKEDINV_SABOTAGE=1 "$B" blockedinv --exact --ref ref/long.tokens -c 1024

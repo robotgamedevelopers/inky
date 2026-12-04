@@ -10,8 +10,11 @@ use serde_json::Value;
 use std::sync::Arc;
 
 const MAX_DEPTH_CAP: usize = 32;
-const MAX_SCHEMAS: usize = 64;
-const MAX_FIXED_STRINGS: usize = 128;
+/// Compiled object schemas per request: each tool takes a wrapper, its arguments and one per nested
+/// object property, so an agent's 40-odd tools need well over 64. Indices are `u16`.
+const MAX_SCHEMAS: usize = 4096;
+/// One fixed string per tool name.
+const MAX_FIXED_STRINGS: usize = 1024;
 const MAX_SCHEMA_PROPS: usize = 64;
 const NO_SCHEMA: u16 = u16::MAX;
 const NO_FIXED_STR: u16 = u16::MAX;
@@ -320,6 +323,9 @@ impl ObjectSchema {
 pub struct SchemaArena {
     schemas: Vec<ObjectSchema>,
     fixed_strings: Vec<Vec<u8>>,
+    /// The first bound the request's tools went past. Past a bound the arena stops compiling, so the serve
+    /// routes refuse such a request with a 400 rather than leave its tools unchecked.
+    over_limit: Option<String>,
 }
 
 fn json_escaped_inner(s: &str) -> Vec<u8> {
@@ -328,8 +334,13 @@ fn json_escaped_inner(s: &str) -> Vec<u8> {
 }
 
 impl SchemaArena {
+    fn note_over_limit(&mut self, what: String) {
+        self.over_limit.get_or_insert(what);
+    }
+
     fn intern_fixed_str(&mut self, s: &str) -> u16 {
         if self.fixed_strings.len() >= MAX_FIXED_STRINGS {
+            self.note_over_limit(format!("more than {MAX_FIXED_STRINGS} tool names"));
             return NO_FIXED_STR;
         }
         let esc = json_escaped_inner(s);
@@ -405,6 +416,7 @@ impl SchemaArena {
 
     pub fn compile_object_schema(&mut self, schema: &Value, depth: usize) -> u16 {
         if self.schemas.len() >= MAX_SCHEMAS {
+            self.note_over_limit(schemas_over_limit());
             return NO_SCHEMA;
         }
         let Some(obj) = schema.as_object() else {
@@ -433,6 +445,12 @@ impl SchemaArena {
                 }
             }
         }
+        // `prop_names` keeps the first MAX_SCHEMA_PROPS names; one more distinct name would go unchecked.
+        let required = obj.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+        let keys = props_map.into_iter().flat_map(|pm| pm.keys().map(String::as_str));
+        if prop_names.len() == MAX_SCHEMA_PROPS && required.chain(keys).any(|n| !prop_names.iter().any(|p| p == n)) {
+            self.note_over_limit(format!("an object schema with more than {MAX_SCHEMA_PROPS} properties"));
+        }
         if prop_names.is_empty() && allow_additional {
             return NO_SCHEMA;
         }
@@ -452,6 +470,7 @@ impl SchemaArena {
             });
         }
         if self.schemas.len() >= MAX_SCHEMAS {
+            self.note_over_limit(schemas_over_limit());
             return NO_SCHEMA;
         }
         let id = self.schemas.len() as u16;
@@ -516,11 +535,104 @@ struct ToolEntry {
 #[derive(Clone, Debug)]
 pub struct ToolCatalog {
     arena: SchemaArena,
-    tools: Vec<ToolEntry>,
+    /// The wrapper for a body that follows no offered header (unmasked catalogs only; see `observe_token`).
     fallback_wrapper_schema: u16,
+    /// Every tool name the request offered, sorted and deduplicated, each spelled exactly as the request spells
+    /// it and as the template writes it in a header (`<|message_model|>NAME<|content_invoke_tool_json|>`).
+    /// Read from the request, not from the schemas that compiled, so a tool whose schema did not fit the arena
+    /// is still callable. Sorted so that the names sharing a prefix are one contiguous range: no lookup scans
+    /// every name.
+    names: Vec<Box<[u8]>>,
+    /// Per entry of `names`: that tool's wrapper schema in `arena`, or `NO_SCHEMA` when its schema did not fit.
+    name_wrappers: Vec<u16>,
+    /// The header and the tool marker are masked to `names`. False for `tool_choice: none`, which leaves both
+    /// unconstrained (the routes refuse `none` today; the grammar does not rely on that).
+    mask: bool,
+    /// Bytes the header may hold: the longest offered name, at least [`UNCONSTRAINED_HEADER_CAP`].
+    header_cap: usize,
+}
+
+/// Header bytes kept when the header is not masked (a longer header cannot name an offered tool anyway).
+const UNCONSTRAINED_HEADER_CAP: usize = 256;
+
+/// A header with its surrounding whitespace removed: the compatibility reading for a header that is not
+/// exactly an offered name. An exactly offered name is never trimmed (see [`bind_call`]).
+pub fn header_tool_name(header: &[u8]) -> std::borrow::Cow<'_, str> {
+    match String::from_utf8_lossy(header) {
+        std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(s.trim()),
+        std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s.trim().to_owned()),
+    }
+}
+
+/// The schema bound as a 400 names it.
+fn schemas_over_limit() -> String {
+    format!("more than {MAX_SCHEMAS} object schemas (one per tool, per tool's arguments and per nested object)")
+}
+
+/// How the wire names a completed tool body (`serve::reply`: chat, chat SSE, Anthropic content and stream).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallName {
+    /// Sent under `name`. `offered`: the request offered that name. `consistent`: the body followed a header
+    /// that is exactly `name`, and its own `"name"`, if it has one, agrees.
+    Sent { name: String, offered: bool, consistent: bool },
+    /// The request offered tools and neither the header nor the body names one of them: the body is not sent.
+    Unoffered,
+}
+
+/// Binds a completed tool body to an offered tool. `tools` is the request's catalog (`None`: it offered no
+/// tools); `header` is the text between `<|message_model|>` and the tool marker, `None` when the marker did not
+/// follow a header; `body_name` is the body's `"name"`.
+///
+/// With tools, in order: the header exactly as offered (never trimmed, so a name offered with surrounding
+/// whitespace keeps it), the trimmed header, the body's name. The header outranks the body because the grammar
+/// picks the argument schema by header. A request with tools is never sent a name it did not offer. With no
+/// tools there is nothing to bind to: the body's name, else the trimmed header, goes out as before.
+pub fn bind_call(tools: Option<&ToolCatalog>, header: Option<&[u8]>, body_name: Option<&str>) -> CallName {
+    let Some(cat) = tools else {
+        let name = match (body_name, header) {
+            (Some(b), _) => b.to_owned(),
+            (None, Some(h)) => header_tool_name(h).into_owned(),
+            (None, None) => String::new(),
+        };
+        return CallName::Sent { name, offered: false, consistent: true };
+    };
+    if let Some(h) = header {
+        if let (true, Ok(name)) = (cat.offers(h), std::str::from_utf8(h)) {
+            let consistent = body_name.is_none_or(|b| b == name);
+            return CallName::Sent { name: name.to_owned(), offered: true, consistent };
+        }
+        let trimmed = header_tool_name(h);
+        if cat.offers(trimmed.as_bytes()) {
+            return CallName::Sent { name: trimmed.into_owned(), offered: true, consistent: false };
+        }
+    }
+    match body_name {
+        Some(b) if cat.offers(b.as_bytes()) => CallName::Sent { name: b.to_owned(), offered: true, consistent: false },
+        _ => CallName::Unoffered,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Name comparisons made by the offered-name lookups on this thread (tests assert none scans the catalog).
+    static NAME_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+fn name_probe() {
+    #[cfg(test)]
+    NAME_PROBES.with(|c| c.set(c.get() + 1));
 }
 
 impl ToolCatalog {
+    /// The first bound the tools went past, as a 400's message: past it the grammar would not check them.
+    pub fn over_limit(&self) -> Option<String> {
+        self.arena
+            .over_limit
+            .as_ref()
+            .map(|what| format!("tools: the request declares {what}; inky's tool-call grammar checks at most that many"))
+    }
+
     /// Extract tool definitions from either OpenAI `/v1/chat/completions` (`tools[].function.{name, parameters}`)
     /// or Anthropic `/v1/messages` (`tools[].{name, input_schema}`). Returns `None` when no tools are present.
     pub fn from_request(req: &Value) -> Option<Arc<Self>> {
@@ -543,9 +655,19 @@ impl ToolCatalog {
                 }
             }
         }
+        // `tool_choice: none` (OpenAI `"none"`, Anthropic `{"type":"none"}`): no call is wanted, so nothing is
+        // steered toward one.
+        let choice = req.get("tool_choice");
+        let choice_none = choice.is_some_and(|c| c == "none" || c.get("type").is_some_and(|t| t == "none"));
+        let mut names: Vec<Box<[u8]>> = raw_tools.iter().map(|(name, _)| name.as_bytes().into()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let mask = !choice_none && !names.is_empty();
+        let header_cap = names.iter().map(|n| n.len()).max().unwrap_or(0).max(UNCONSTRAINED_HEADER_CAP);
         let mut tools = Vec::with_capacity(raw_tools.len());
         for (name, params) in raw_tools {
             if arena.schemas.len() + 2 >= MAX_SCHEMAS {
+                arena.note_over_limit(schemas_over_limit());
                 break;
             }
             let args_schema = params
@@ -562,11 +684,64 @@ impl ToolCatalog {
         } else {
             arena.build_tool_wrapper_schema(None, NO_SCHEMA)
         };
+        // The first declaration of a name keeps its schema, as the header lookup always chose it.
+        let mut name_wrappers = vec![NO_SCHEMA; names.len()];
+        for entry in &tools {
+            if let Ok(i) = names.binary_search_by(|n| (**n).cmp(entry.name.as_bytes())) {
+                if name_wrappers[i] == NO_SCHEMA {
+                    name_wrappers[i] = entry.wrapper_schema;
+                }
+            }
+        }
         Some(Arc::new(Self {
             arena,
-            tools,
             fallback_wrapper_schema,
+            names,
+            name_wrappers,
+            mask,
+            header_cap,
         }))
+    }
+
+    /// The position of `name` among the offered names: a binary search.
+    fn find(&self, name: &[u8]) -> Option<usize> {
+        self.names
+            .binary_search_by(|n| {
+                name_probe();
+                (**n).cmp(name)
+            })
+            .ok()
+    }
+
+    /// Whether the request offered a tool spelled exactly `name`.
+    pub fn offers(&self, name: &[u8]) -> bool {
+        self.find(name).is_some()
+    }
+
+    /// In `names[lo..hi]`, which all share their first `pos` bytes: the first name whose bytes from `pos` are
+    /// not below `bytes`. The names that continue with `bytes` start there, if there are any.
+    fn lower(&self, lo: usize, hi: usize, pos: usize, bytes: &[u8]) -> usize {
+        lo + self.names[lo..hi].partition_point(|n| {
+            name_probe();
+            &n[pos..] < bytes
+        })
+    }
+
+    /// The part of `names[lo..hi]` (sharing `pos` bytes) whose names continue with `bytes`: two binary searches.
+    fn narrow(&self, lo: usize, hi: usize, pos: usize, bytes: &[u8]) -> (usize, usize) {
+        let start = self.lower(lo, hi, pos, bytes);
+        let end = start
+            + self.names[start..hi].partition_point(|n| {
+                name_probe();
+                n[pos..].starts_with(bytes)
+            });
+        (start, end)
+    }
+
+    /// Whether some name in `names[lo..hi]` (sharing `pos` bytes) continues with `bytes`: one binary search.
+    fn continues(&self, lo: usize, hi: usize, pos: usize, bytes: &[u8]) -> bool {
+        let start = self.lower(lo, hi, pos, bytes);
+        start < hi && self.names[start][pos..].starts_with(bytes)
     }
 }
 
@@ -780,6 +955,20 @@ impl StrSubState {
     }
 }
 
+/// The grammar never masks a digit to keep a number small: masking the digit the model wanted makes it write
+/// something else, and the number silently becomes a different number. It lets a number run until a part
+/// reaches its cap below, and only then makes the number close; [`read_call_body`] refuses every literal that
+/// reached a cap (it may have been cut there) and every literal serde_json would not read exactly, so such a
+/// call goes out as `{"_unparsed": ...}` and is counted in `tool_call_parse_fallback`.
+///
+/// Integer-part digits: 21. Every 20-digit integer above `u64::MAX` and every 21-digit one is out of range,
+/// so a cut integer is refused by value anyway.
+const NUM_INT_DIGITS_CAP: u8 = 21;
+/// Fraction digits: a literal with 32 is accepted, one with 33 was possibly cut and is refused.
+const NUM_FRAC_DIGITS_CAP: u8 = 33;
+/// Exponent digits (leading zeros count): 4 are accepted (`1e-0308`), 5 were possibly cut and are refused.
+const NUM_EXP_DIGITS_CAP: u8 = 5;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NumStage {
     Sign,
@@ -801,100 +990,151 @@ impl NumStage {
         )
     }
 
+    /// An `integer` field takes the same syntax as a `number` field: refusing `.` or `e` there would turn
+    /// `1.5e3` into `1`. A non-integer reaches the client as written, where its type check sees it.
+    /// At a cap the part takes nothing more, so the number can only close (and is then refused, see above).
     #[inline]
-    fn step_digit_or_part(&mut self, b: u8, int_only: bool) -> bool {
-        match *self {
+    fn step_digit_or_part(&mut self, b: u8) -> bool {
+        let next = match *self {
             Self::Sign => match b {
-                // Disallow `-0` for `int_only` so Rust `serde_json` `i64`/`as_i64` consumers never receive float `-0.0`.
-                b'0' if !int_only => {
-                    *self = Self::Zero;
-                    true
-                }
-                b'1'..=b'9' => {
-                    *self = Self::Int { digits: 1 };
-                    true
-                }
-                _ => false,
+                // `read_call_body` sends `-0` as `0`: an integer field gets an integer.
+                b'0' => Some(Self::Zero),
+                b'1'..=b'9' => Some(Self::Int { digits: 1 }),
+                _ => None,
             },
-            Self::Zero => {
-                if int_only {
-                    return false;
-                }
-                match b {
-                    b'.' => {
-                        *self = Self::FracNeedDigit;
-                        true
-                    }
-                    b'e' | b'E' => {
-                        *self = Self::ExpSignOrDigit;
-                        true
-                    }
-                    _ => false,
-                }
-            }
-            Self::Int { digits } => match b {
-                b'0'..=b'9' if digits < 18 => {
-                    *self = Self::Int { digits: digits + 1 };
-                    true
-                }
-                b'.' if !int_only => {
-                    *self = Self::FracNeedDigit;
-                    true
-                }
-                b'e' | b'E' if !int_only => {
-                    *self = Self::ExpSignOrDigit;
-                    true
-                }
-                _ => false,
+            Self::Zero => match b {
+                b'.' => Some(Self::FracNeedDigit),
+                b'e' | b'E' => Some(Self::ExpSignOrDigit),
+                _ => None,
             },
-            Self::FracNeedDigit => {
-                if b.is_ascii_digit() {
-                    *self = Self::Frac { digits: 1 };
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::Frac { digits } => match b {
-                b'0'..=b'9' if digits < 16 => {
-                    *self = Self::Frac { digits: digits + 1 };
-                    true
-                }
-                b'e' | b'E' => {
-                    *self = Self::ExpSignOrDigit;
-                    true
-                }
-                _ => false,
+            Self::Int { digits } if digits < NUM_INT_DIGITS_CAP => match b {
+                b'0'..=b'9' => Some(Self::Int { digits: digits + 1 }),
+                b'.' => Some(Self::FracNeedDigit),
+                b'e' | b'E' => Some(Self::ExpSignOrDigit),
+                _ => None,
+            },
+            Self::FracNeedDigit => b.is_ascii_digit().then_some(Self::Frac { digits: 1 }),
+            Self::Frac { digits } if digits < NUM_FRAC_DIGITS_CAP => match b {
+                b'0'..=b'9' => Some(Self::Frac { digits: digits + 1 }),
+                b'e' | b'E' => Some(Self::ExpSignOrDigit),
+                _ => None,
             },
             Self::ExpSignOrDigit => match b {
-                b'+' | b'-' => {
-                    *self = Self::ExpNeedDigit;
-                    true
-                }
-                b'0'..=b'9' => {
-                    *self = Self::Exp { digits: 1 };
-                    true
-                }
-                _ => false,
+                b'+' | b'-' => Some(Self::ExpNeedDigit),
+                b'0'..=b'9' => Some(Self::Exp { digits: 1 }),
+                _ => None,
             },
-            Self::ExpNeedDigit => {
-                if b.is_ascii_digit() {
-                    *self = Self::Exp { digits: 1 };
-                    true
-                } else {
-                    false
-                }
+            Self::ExpNeedDigit => b.is_ascii_digit().then_some(Self::Exp { digits: 1 }),
+            Self::Exp { digits } if digits < NUM_EXP_DIGITS_CAP => {
+                b.is_ascii_digit().then_some(Self::Exp { digits: digits + 1 })
             }
-            Self::Exp { digits } => {
-                if b.is_ascii_digit() && digits < 4 {
-                    *self = Self::Exp { digits: digits + 1 };
-                    true
-                } else {
-                    false
-                }
+            Self::Int { .. } | Self::Frac { .. } | Self::Exp { .. } => None,
+        };
+        match next {
+            Some(stage) => {
+                *self = stage;
+                true
             }
+            None => false,
         }
     }
+}
+
+/// Whether serde_json reads the number literal `lit` exactly as written: an integer (no `.`, `e` or `E`) only
+/// when it fits `i64` (negative) or `u64` (otherwise), since serde_json reads a larger one as a rounded `f64`;
+/// any other literal only when it is finite, a nonzero literal does not read as `0.0` (underflow), and
+/// serde_json's `f64` is the correctly rounded value of the literal (`str::parse`). A literal with a part at its
+/// cap is refused too: the grammar may have cut it there. `-0` (integer syntax) is exact: it is sent as `0`.
+fn number_reads_exactly(lit: &str) -> bool {
+    let b = lit.as_bytes();
+    let body = b.strip_prefix(b"-").unwrap_or(b);
+    let int_len = body.iter().take_while(|c| c.is_ascii_digit()).count();
+    let rest = &body[int_len..];
+    let (frac_len, rest) = match rest.strip_prefix(b".") {
+        Some(r) => {
+            let n = r.iter().take_while(|c| c.is_ascii_digit()).count();
+            (Some(n), &r[n..])
+        }
+        None => (None, rest),
+    };
+    let exp_len = match rest.first() {
+        Some(b'e' | b'E') => {
+            let r = rest[1..].strip_prefix(b"+").or_else(|| rest[1..].strip_prefix(b"-")).unwrap_or(&rest[1..]);
+            let n = r.iter().take_while(|c| c.is_ascii_digit()).count();
+            if n != r.len() {
+                return false;
+            }
+            Some(n)
+        }
+        Some(_) => return false,
+        None => None,
+    };
+    let well_formed = int_len > 0
+        && (int_len == 1 || body[0] != b'0')
+        && frac_len != Some(0)
+        && exp_len != Some(0);
+    if !well_formed
+        || int_len >= usize::from(NUM_INT_DIGITS_CAP)
+        || frac_len.unwrap_or(0) >= usize::from(NUM_FRAC_DIGITS_CAP)
+        || exp_len.unwrap_or(0) >= usize::from(NUM_EXP_DIGITS_CAP)
+    {
+        return false;
+    }
+    if frac_len.is_none() && exp_len.is_none() {
+        return if b[0] == b'-' { lit == "-0" || lit.parse::<i64>().is_ok() } else { lit.parse::<u64>().is_ok() };
+    }
+    let Ok(want) = lit.parse::<f64>() else {
+        return false;
+    };
+    let mantissa_nonzero = body.iter().take_while(|c| !matches!(c, b'e' | b'E')).any(|c| matches!(c, b'1'..=b'9'));
+    want.is_finite()
+        && (want != 0.0 || !mantissa_nonzero)
+        && serde_json::from_str::<f64>(lit).is_ok_and(|got| got.to_bits() == want.to_bits())
+}
+
+/// Reads a tool body as `serve::reply` sends it: `Value::Null` (the call goes out as `{"_unparsed": ...}` and is
+/// counted in `tool_call_parse_fallback`) unless the body is JSON whose every number serde_json reads exactly
+/// (see [`number_reads_exactly`]). A number is never sent changed: rounded, cut or rescaled.
+pub fn read_call_body(body: &str) -> Value {
+    let b = body.as_bytes();
+    let mut minus_zero: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while i < b.len() && matches!(b[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+                    i += 1;
+                }
+                let lit = &body[start..i];
+                if !number_reads_exactly(lit) {
+                    return Value::Null;
+                }
+                if lit == "-0" {
+                    minus_zero.push(start);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    let parsed = if minus_zero.is_empty() {
+        serde_json::from_str(body)
+    } else {
+        // serde_json reads `-0` as the float `-0.0`; an integer has no negative zero, so it is sent as `0`.
+        let mut fixed = b.to_vec();
+        for at in minus_zero {
+            fixed[at] = b' ';
+        }
+        serde_json::from_slice(&fixed)
+    };
+    parsed.unwrap_or(Value::Null)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -941,7 +1181,7 @@ enum Phase {
     ArrExpectValOrEnd,
     ArrExpectVal,
     InString(StrMode),
-    InNumber { stage: NumStage, int_only: bool },
+    InNumber(NumStage),
     InLit { target: [u8; 5], len: u8, pos: u8 },
     AfterValue,
     Complete,
@@ -1104,27 +1344,15 @@ impl AutoState {
                 true
             }
             b'-' if spec.mask.contains(TypeMask::NUM) || spec.mask.contains(TypeMask::INT) => {
-                let int_only = !spec.mask.contains(TypeMask::NUM);
-                self.phase = Phase::InNumber {
-                    stage: NumStage::Sign,
-                    int_only,
-                };
+                self.phase = Phase::InNumber(NumStage::Sign);
                 true
             }
             b'0' if spec.mask.contains(TypeMask::NUM) || spec.mask.contains(TypeMask::INT) => {
-                let int_only = !spec.mask.contains(TypeMask::NUM);
-                self.phase = Phase::InNumber {
-                    stage: NumStage::Zero,
-                    int_only,
-                };
+                self.phase = Phase::InNumber(NumStage::Zero);
                 true
             }
             b'1'..=b'9' if spec.mask.contains(TypeMask::NUM) || spec.mask.contains(TypeMask::INT) => {
-                let int_only = !spec.mask.contains(TypeMask::NUM);
-                self.phase = Phase::InNumber {
-                    stage: NumStage::Int { digits: 1 },
-                    int_only,
-                };
+                self.phase = Phase::InNumber(NumStage::Int { digits: 1 });
                 true
             }
             b't' if spec.mask.contains(TypeMask::BOOL) => {
@@ -1431,9 +1659,9 @@ impl AutoState {
                     }
                 }
             },
-            Phase::InNumber { mut stage, int_only } => {
-                if stage.step_digit_or_part(b, int_only) {
-                    self.phase = Phase::InNumber { stage, int_only };
+            Phase::InNumber(mut stage) => {
+                if stage.step_digit_or_part(b) {
+                    self.phase = Phase::InNumber(stage);
                     return true;
                 }
                 if !stage.is_complete() {
@@ -1553,6 +1781,29 @@ pub struct ToolCallGrammar {
     dynamic_arena: Option<SchemaArena>,
     mode: SpanMode,
     limits: GrammarLimits,
+    /// The special tokens the masks and the marker rewrite need: given at construction (`with_marks`) and by
+    /// every `observe_token` call.
+    marks: Option<SpanMarks>,
+    /// In a masked header: the range of `catalog.names` that `header_buf` is a prefix of (empty once it is no
+    /// name's prefix, which only a token forced past the mask can cause).
+    hdr: (u32, u32),
+    /// Idle inside an open text or thinking message (after its content marker, before its end).
+    body_open: bool,
+    /// Masked header draws (`note_header_draw`), and those whose unmasked top token the mask refused.
+    header_draws: u64,
+    header_masked: u64,
+    /// Tool markers drawn away from an exactly offered header and rewritten (`committed_token`).
+    marker_rewrites: u64,
+}
+
+/// The special tokens a tool-call span is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpanMarks {
+    pub msg_model: u32,
+    pub c_think: u32,
+    pub c_text: u32,
+    pub c_tool: u32,
+    pub end: u32,
 }
 
 impl ToolCallGrammar {
@@ -1563,7 +1814,20 @@ impl ToolCallGrammar {
             dynamic_arena: None,
             mode: SpanMode::Idle,
             limits: GrammarLimits::DEFAULT,
+            marks: None,
+            hdr: (0, 0),
+            body_open: false,
+            header_draws: 0,
+            header_masked: 0,
+            marker_rewrites: 0,
         }
+    }
+
+    /// The span's special tokens, so the tool marker is masked from the first generated token on (before any
+    /// `observe_token` call has named them).
+    pub fn with_marks(mut self, marks: SpanMarks) -> Self {
+        self.marks = Some(marks);
+        self
     }
 
     #[cfg(test)]
@@ -1578,6 +1842,114 @@ impl ToolCallGrammar {
         matches!(self.mode, SpanMode::Json(_))
     }
 
+    /// True in a masked model message header: between `<|message_model|>` and its content marker, in a request
+    /// that offered tools.
+    #[inline]
+    pub fn is_in_masked_header(&self) -> bool {
+        self.catalog.mask && matches!(self.mode, SpanMode::Header)
+    }
+
+    /// True while every next token is masked: inside a tool-call JSON body or a masked header. A lane in this
+    /// state must sample through `allows_token` (no GPU Gumbel draw, no DSpark draft).
+    ///
+    /// Elsewhere a request with tools refuses one token, the tool marker. That does not make the lane
+    /// constrained: the paths that filter apply it for free, and `committed_token` covers the ones that do not.
+    #[inline]
+    pub fn is_constrained(&self) -> bool {
+        self.is_in_json() || self.is_in_masked_header()
+    }
+
+    /// Masked header draws so far: the denominator of [`Self::header_masked`].
+    #[inline]
+    pub fn header_draws(&self) -> u64 {
+        self.header_draws
+    }
+
+    /// Header draws so far whose unmasked top token the header mask refused: how often the model reached for a
+    /// tool the request never offered (or another header the template does not write).
+    #[inline]
+    pub fn header_masked(&self) -> u64 {
+        self.header_masked
+    }
+
+    /// Tool markers so far that a path without a mask drew away from an exactly offered header.
+    #[inline]
+    pub fn marker_rewrites(&self) -> u64 {
+        self.marker_rewrites
+    }
+
+    /// Count a masked header draw; `top_refused`: the token the draw would have picked first with no grammar
+    /// (the row's argmax among tokens not banned for other reasons) is one the mask refuses. Does nothing
+    /// outside a masked header.
+    pub fn note_header_draw(&mut self, top_refused: bool) {
+        if self.is_in_masked_header() {
+            self.header_draws += 1;
+            self.header_masked += u64::from(top_refused);
+        }
+    }
+
+    /// The header so far is exactly an offered name (masked catalogs).
+    fn header_is_offered_name(&self) -> bool {
+        let (lo, hi) = (self.hdr.0 as usize, self.hdr.1 as usize);
+        lo < hi && self.catalog.names[lo].len() == self.header_buf.len()
+    }
+
+    /// The token to commit when a draw produced `tok`: `tok` itself, except a tool marker that does not follow
+    /// an exactly offered header in a request with tools. The masks already refuse that marker; this is for the
+    /// paths that draw without one (GPU Gumbel, DSpark verify), so the marker cannot be committed by any path.
+    ///
+    /// The rewrite puts the turn back on the template: inside a text or thinking message the message ends
+    /// (`<|end_message|>`); between messages the next one opens (`<|message_model|>`), whose masked header then
+    /// names the tool. A header that is not an offered name (unreachable, a header is always masked) becomes a
+    /// text message.
+    pub fn committed_token(&mut self, tok: u32) -> u32 {
+        let Some(m) = self.marks else { return tok };
+        if tok != m.c_tool || !self.catalog.mask {
+            return tok;
+        }
+        let to = match self.mode {
+            SpanMode::Json(_) => return tok,
+            SpanMode::Header if self.header_is_offered_name() => return tok,
+            SpanMode::Header => m.c_text,
+            SpanMode::Idle if self.body_open => m.end,
+            SpanMode::Idle => m.msg_model,
+        };
+        self.marker_rewrites += 1;
+        to
+    }
+
+    /// Header mask. After `<|message_model|>` the template writes either a content marker
+    /// (`<|content_thinking|>` / `<|content_text|>`) or an offered tool name then `<|content_invoke_tool_json|>`.
+    /// So: name bytes only while they stay a prefix of an offered name, the tool marker only on an exact
+    /// name, a content marker only before any name byte, and no other special token.
+    ///
+    /// `hdr` is the range of the sorted names the header is a prefix of, so a candidate costs one binary search
+    /// in that range, whatever the size of the catalog.
+    fn header_allows(&self, token_id: u32, vocab: &VocabBytes) -> bool {
+        let Some(m) = self.marks else { return true };
+        let (lo, hi) = (self.hdr.0 as usize, self.hdr.1 as usize);
+        let pos = self.header_buf.len();
+        if token_id == m.c_tool {
+            return self.header_is_offered_name();
+        }
+        if token_id == m.c_text || token_id == m.c_think {
+            // A header that is no longer any name's prefix can only come from a token forced past the mask;
+            // a content marker then keeps the turn alive.
+            return pos == 0 || lo == hi;
+        }
+        let Some(bytes) = vocab.non_special_bytes(token_id) else {
+            return false;
+        };
+        !bytes.is_empty() && lo < hi && self.catalog.continues(lo, hi, pos, bytes)
+    }
+
+    /// Outside a header or a JSON body: everything, except the tool marker in a request with tools. The marker
+    /// is only reachable from an exactly offered header.
+    #[inline]
+    fn idle_allows(&self, token_id: u32) -> bool {
+        !(self.catalog.mask && self.marks.is_some_and(|m| m.c_tool == token_id))
+    }
+
     #[inline]
     fn active_arena(&self) -> &SchemaArena {
         self.dynamic_arena.as_ref().unwrap_or(&self.catalog.arena)
@@ -1589,8 +1961,11 @@ impl ToolCallGrammar {
     /// common accepts and rejects in O(1) without copying `AutoState` (~260 bytes).
     #[inline]
     pub fn allows_token(&self, token_id: u32, vocab: &VocabBytes, end_tok: u32) -> bool {
-        let SpanMode::Json(state) = &self.mode else {
-            return true;
+        let state = match &self.mode {
+            SpanMode::Json(state) => state,
+            SpanMode::Header if self.catalog.mask => return self.header_allows(token_id, vocab),
+            SpanMode::Header => return true,
+            SpanMode::Idle => return self.idle_allows(token_id),
         };
         if token_id == end_tok {
             return state.is_complete();
@@ -1679,9 +2054,9 @@ impl ToolCallGrammar {
                     return false;
                 }
             }
-            Phase::InNumber { stage, int_only } => {
+            Phase::InNumber(stage) => {
                 let mut probe = stage;
-                if !probe.step_digit_or_part(b0, int_only)
+                if !probe.step_digit_or_part(b0)
                     && !(stage.is_complete()
                         && (is_json_ws(b0) || matches!(b0, b',' | b'}' | b']')))
                 {
@@ -1723,8 +2098,11 @@ impl ToolCallGrammar {
 
     #[cfg(test)]
     fn allows_token_ref(&self, token_id: u32, vocab: &VocabBytes, end_tok: u32) -> bool {
-        let SpanMode::Json(state) = &self.mode else {
-            return true;
+        let state = match &self.mode {
+            SpanMode::Json(state) => state,
+            SpanMode::Header if self.catalog.mask => return self.header_allows(token_id, vocab),
+            SpanMode::Header => return true,
+            SpanMode::Idle => return self.idle_allows(token_id),
         };
         if token_id == end_tok {
             return state.is_complete();
@@ -1759,10 +2137,19 @@ impl ToolCallGrammar {
         end_sampling_tok: u32,
         eos_tok: u32,
     ) {
+        self.marks = Some(SpanMarks {
+            msg_model: msg_model_tok,
+            c_think: c_think_tok,
+            c_text: c_text_tok,
+            c_tool: c_tool_tok,
+            end: end_tok,
+        });
         if tok == msg_model_tok {
             self.header_buf.clear();
             self.dynamic_arena = None;
             self.mode = SpanMode::Header;
+            self.hdr = (0, self.catalog.names.len() as u32);
+            self.body_open = false;
             return;
         }
         if tok == c_think_tok
@@ -1774,23 +2161,40 @@ impl ToolCallGrammar {
             self.header_buf.clear();
             self.dynamic_arena = None;
             self.mode = SpanMode::Idle;
+            self.body_open = tok == c_think_tok || tok == c_text_tok;
             return;
         }
         if tok == c_tool_tok {
-            let header = std::str::from_utf8(&self.header_buf)
-                .ok()
-                .map(str::trim)
-                .unwrap_or("");
             self.dynamic_arena = None;
-            let root_schema = if let Some(entry) = self.catalog.tools.iter().find(|t| t.name == header) {
-                entry.wrapper_schema
-            } else if !header.is_empty() {
+            self.body_open = false;
+            let cat = Arc::clone(&self.catalog);
+            // The offered tool the header names. Masked: the header is exactly its name, or names nothing.
+            // Unmasked (`tool_choice: none`): the exact spelling first, so a name offered with surrounding
+            // whitespace is matched as offered, then the header without its surrounding whitespace.
+            let trimmed = std::str::from_utf8(&self.header_buf).map(str::trim).unwrap_or("");
+            let named = if cat.mask {
+                self.header_is_offered_name().then_some(self.hdr.0 as usize)
+            } else {
+                cat.find(&self.header_buf).or_else(|| cat.find(trimmed.as_bytes()))
+            };
+            // The body's `"name"` is fixed to `name`; its arguments are unchecked (no schema in the arena).
+            let mut fixed_name_wrapper = |name: &str| {
                 let mut dyn_arena = SchemaArena::default();
-                let root = dyn_arena.build_tool_wrapper_schema(Some(header), NO_SCHEMA);
+                let root = dyn_arena.build_tool_wrapper_schema(Some(name), NO_SCHEMA);
                 self.dynamic_arena = Some(dyn_arena);
                 root
-            } else {
-                self.catalog.fallback_wrapper_schema
+            };
+            let root_schema = match named {
+                Some(i) if cat.name_wrappers[i] != NO_SCHEMA => cat.name_wrappers[i],
+                // Offered, but its schema did not fit the arena.
+                Some(i) => fixed_name_wrapper(std::str::from_utf8(&cat.names[i]).unwrap_or("")),
+                None if !cat.mask && !trimmed.is_empty() => fixed_name_wrapper(trimmed),
+                // No offered header. Masked: `committed_token` never lets the marker get here; were it to, the
+                // wire binds the body by its own name or drops it (`bind_call`).
+                None => {
+                    debug_assert!(!cat.mask, "a tool marker was committed away from an offered header");
+                    cat.fallback_wrapper_schema
+                }
             };
             self.mode = SpanMode::Json(AutoState::new(root_schema));
             return;
@@ -1799,7 +2203,14 @@ impl ToolCallGrammar {
             SpanMode::Idle => {}
             SpanMode::Header => {
                 if let Some(bytes) = vocab.non_special_bytes(tok) {
-                    if self.header_buf.len() + bytes.len() <= 256 {
+                    if self.catalog.mask {
+                        let (lo, hi) = (self.hdr.0 as usize, self.hdr.1 as usize);
+                        if lo < hi {
+                            let (lo, hi) = self.catalog.narrow(lo, hi, self.header_buf.len(), bytes);
+                            self.hdr = (lo as u32, hi as u32);
+                        }
+                    }
+                    if self.header_buf.len() + bytes.len() <= self.catalog.header_cap {
                         self.header_buf.extend_from_slice(bytes);
                     }
                 }
@@ -1977,7 +2388,8 @@ mod tests {
             step(&mut g, tok);
         }
         let dot_tok = tk.encode(".", false)[0];
-        assert!(!g.allows_token(dot_tok, &vocab, end), "decimal point for integer property 'days' must be rejected");
+        // An integer field takes number syntax: refusing `.` would cut `3.5` to `3` (see `NumStage::step_digit_or_part`).
+        assert!(g.allows_token(dot_tok, &vocab, end), "decimal point after an integer field's digits stays open");
         assert!(!g.allows_token(close_brace, &vocab, end), "still missing required 'city'");
 
         // Emit `,"city":"Seattle"}}` and verify `<|end_message|>` unlocks ONLY after root `}` closes.
@@ -2054,6 +2466,7 @@ mod tests {
             (u as f32 / ((1u32 << 24) as f32)) * 8.0 - 4.0
         };
 
+        let mut refused = 0;
         for trial in 0..100u64 {
             let mut g = ToolCallGrammar::new(catalog.clone()).with_limits(GrammarLimits::adversarial_test());
             g.observe_token(msg_model, &vocab, msg_model, c_think, c_text, c_tool, end, end_sampling, tk.eos);
@@ -2092,8 +2505,15 @@ mod tests {
             assert!(finished_with_end, "trial {trial} did not reach <|end_message|>; partial={:?}", String::from_utf8_lossy(&emitted_bytes));
             let body_str = std::str::from_utf8(&emitted_bytes)
                 .unwrap_or_else(|e| panic!("trial {trial} emitted invalid UTF-8 {emitted_bytes:?}: {e}"));
-            let parsed: Value = serde_json::from_str(body_str)
+            // Syntax first (a number serde_json cannot read exactly is replaced by 0), then what is sent.
+            serde_json::from_str::<Value>(&zero_numbers(body_str))
                 .unwrap_or_else(|e| panic!("trial {trial} emitted invalid JSON {body_str:?}: {e}"));
+            let parsed = read_call_body(body_str);
+            if parsed.is_null() {
+                // A number the grammar let run to a cap (random logits write long digit runs): refused, visibly.
+                refused += 1;
+                continue;
+            }
             assert_eq!(
                 parsed.get("name").and_then(Value::as_str).unwrap_or("search_repo"),
                 "search_repo",
@@ -2104,8 +2524,34 @@ mod tests {
                 .and_then(Value::as_object)
                 .unwrap_or_else(|| panic!("trial {trial}: missing args object in {parsed}"));
             assert!(args.get("query").and_then(Value::as_str).is_some(), "trial {trial}: missing string 'query' in {parsed}");
-            assert!(args.get("max_results").and_then(Value::as_i64).is_some(), "trial {trial}: missing integer 'max_results' in {parsed}");
+            assert!(args.get("max_results").is_some_and(Value::is_number), "trial {trial}: missing number 'max_results' in {parsed}");
         }
+        assert!(refused <= 20, "{refused} of 100 adversarial calls refused for a number");
+    }
+
+    /// `body` with every number literal outside strings replaced by `0`.
+    fn zero_numbers(body: &str) -> String {
+        let (b, mut out, mut i) = (body.as_bytes(), Vec::new(), 0);
+        while i < b.len() {
+            if b[i] == b'"' {
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i = (i + 1).min(b.len());
+                out.extend_from_slice(&b[start..i]);
+            } else if matches!(b[i], b'-' | b'0'..=b'9') {
+                while i < b.len() && matches!(b[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+                    i += 1;
+                }
+                out.push(b'0');
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
     }
 
     #[test]
@@ -2141,8 +2587,8 @@ mod tests {
         assert!(accepts_full(&ng, r#"{"n":0,"x":1e100}"#));
         assert!(accepts_full(&ng, r#"{"n":-42,"x":1e-308}"#));
         assert!(accepts_full(&ng, r#"{"n":0,"x":-0}"#), "number fields accept -0");
-        assert!(!accepts_full(&ng, r#"{"n":-0,"x":1}"#), "integer fields disallow -0 (parsed as float -0.0 by serde_json)");
-        assert!(!accepts_full(&ng, r#"{"n":-0.0,"x":1}"#), "integer must still reject fraction after -0");
+        assert!(accepts_full(&ng, r#"{"n":-0,"x":1}"#), "integer fields take -0 (read_call_body sends it as 0)");
+        assert!(accepts_full(&ng, r#"{"n":-0.0,"x":1}"#), "integer fields take number syntax");
         assert!(!accepts_full(&ng, r#"{"n":-01,"x":1}"#), "integer must still reject leading zero -01");
     }
 
@@ -2397,5 +2843,741 @@ mod tests {
         assert!(edge.allows_token(23, &vocab, END_TOK));
         assert!(edge.allows_token(36, &vocab, END_TOK));
         assert!(!edge.allows_token(18, &vocab, END_TOK));
+    }
+
+    /// What the client receives when the model writes `lit` into field `field` (`x`: number, `n`: integer): the
+    /// grammar takes the literal byte by byte, and where it refuses a byte the model cannot write the rest and
+    /// closes the object. `Some(text)`: the field's value as sent; `None`: the call goes out `_unparsed`.
+    /// Also returns whether the grammar cut the literal short.
+    fn sent_number(field: &str, lit: &str) -> (Option<String>, bool) {
+        let g = JsonObjectGrammar::with_schema(&json!({
+            "type": "object",
+            "properties": {"x": {"type": "number"}, "n": {"type": "integer"}},
+            "additionalProperties": false
+        }));
+        let mut written = format!("{{\"{field}\":");
+        let mut c = g.clone();
+        assert!(c.advance_bytes(written.as_bytes()));
+        for &b in lit.as_bytes() {
+            let mut next = c.clone();
+            if !next.advance_bytes(&[b]) {
+                break;
+            }
+            c = next;
+            written.push(char::from(b));
+        }
+        let cut = written.len() - field.len() - 4 < lit.len();
+        assert!(c.advance_bytes(b"}") && c.is_complete(), "the grammar must let {written:?} close (from {lit:?})");
+        written.push('}');
+        let v = read_call_body(&written);
+        ((!v.is_null()).then(|| serde_json::to_string(&v[field]).unwrap()), cut)
+    }
+
+    /// The boundary table: every literal either reaches the client as exactly the value it writes or the call is
+    /// visibly refused (`_unparsed`, counted in `tool_call_parse_fallback`). Never cut, rounded or rescaled.
+    #[test]
+    fn boundary_numbers_reach_the_client_exactly_or_the_call_is_refused() {
+        enum Want {
+            /// Sent as written.
+            Same,
+            /// Sent as this text (serde_json's spelling of the same value).
+            Text(&'static str),
+            /// Refused: the call goes out `_unparsed`.
+            Refused,
+        }
+        use Want::*;
+        let table: &[(&str, Want)] = &[
+            ("-9223372036854775809", Refused), // i64::MIN - 1: serde_json would round it to an f64
+            ("-9223372036854775808", Same),    // i64::MIN
+            ("-1", Same),
+            ("-0", Text("0")), // an integer has no negative zero
+            ("0", Same),
+            ("9223372036854775807", Same),  // i64::MAX
+            ("9223372036854775808", Same),  // i64::MAX + 1 (u64)
+            ("1733100000000000000", Same),  // a nanosecond Unix time
+            ("10000000000000000000", Same), // 20 digits within u64
+            ("18446744073709551615", Same), // u64::MAX
+            ("18446744073709551616", Refused), // u64::MAX + 1
+            ("99999999999999999999", Refused), // 20 digits past u64
+            ("100000000000000000000", Refused), // 21 digits: the cap
+            ("123456789012345678901234", Refused), // 24 digits: cut at 21, refused
+            ("1e308", Text("1e+308")),
+            ("1.7976931348623157e308", Text("1.7976931348623157e+308")), // f64::MAX
+            ("1.7976931348623159e308", Refused), // rounds to infinity
+            ("1e309", Refused),
+            ("1e400", Refused),
+            ("1e+0400", Refused),
+            ("1e000400", Refused), // 6 exponent digits: cut at 5, refused
+            ("1e-0308", Text("1e-308")),
+            ("5e-324", Same), // the smallest subnormal
+            ("1e-324", Refused), // a nonzero literal that reads as 0.0
+            ("1e-400", Refused),
+            ("0e-400", Text("0.0")),
+            ("-0.0", Same),
+            ("0.1", Same),
+            ("0.30000000000000004", Same),
+            ("1.5e3", Text("1500.0")),
+            ("2.5e-3", Text("0.0025")),
+            ("0.12345678901234567890123456789012", Text("0.12345678901234568")), // 32 fraction digits: f64 nearest
+            ("0.123456789012345678901234567890123", Refused), // 33: the cap
+            ("0.1234567890123456789012345678901234567890", Refused), // 40: cut at 33, refused
+        ];
+        for (lit, want) in table {
+            for field in ["x", "n"] {
+                let (got, cut) = sent_number(field, lit);
+                match want {
+                    Same => assert_eq!(got.as_deref(), Some(*lit), "{field}={lit}"),
+                    Text(t) => assert_eq!(got.as_deref(), Some(*t), "{field}={lit}"),
+                    Refused => assert_eq!(got, None, "{field}={lit} must be refused, not sent"),
+                }
+                assert!(!cut || got.is_none(), "{field}={lit}: a literal the grammar cut must never be sent");
+            }
+        }
+    }
+
+    /// Property test against serde_json: for random literals, the call is sent iff the literal is exactly
+    /// readable (an oracle on `i128` and `str::parse::<f64>`), and what is sent is serde_json's own reading of
+    /// the literal, uncut.
+    #[test]
+    fn numbers_sent_match_serde_json_exactly_and_are_never_cut() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let digits = |rnd: &mut dyn FnMut(u64) -> u64, n: u64, lead: bool| -> String {
+            (0..n)
+                .map(|i| char::from(b'0' + if i == 0 && lead { 1 + rnd(9) } else { rnd(10) } as u8))
+                .collect()
+        };
+        let edges = ["9223372036854775807", "9223372036854775808", "18446744073709551615", "18446744073709551616"];
+        let (mut sent, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            let mut lit = String::new();
+            if rnd(2) == 0 {
+                lit.push('-');
+            }
+            match rnd(8) {
+                0 => lit.push('0'),
+                1 => {
+                    // Near the i64 / u64 edges: change the last digits of an edge value.
+                    let e = edges[rnd(4) as usize];
+                    let keep = e.len() - 1 - rnd(3) as usize;
+                    lit.push_str(&e[..keep]);
+                    lit.push_str(&digits(&mut rnd, (e.len() - keep) as u64, false));
+                }
+                _ => {
+                    let n = 1 + rnd(24);
+                    lit.push_str(&digits(&mut rnd, n, true));
+                }
+            }
+            if rnd(3) == 0 {
+                lit.push('.');
+                let n = 1 + rnd(40);
+                lit.push_str(&digits(&mut rnd, n, false));
+            }
+            if rnd(3) == 0 {
+                lit.push(['e', 'E'][rnd(2) as usize]);
+                lit.push_str(["", "+", "-"][rnd(3) as usize]);
+                let n = 1 + rnd(6);
+                lit.push_str(&digits(&mut rnd, n, false));
+            }
+            let field = ["x", "n"][rnd(2) as usize];
+            let (got, cut) = sent_number(field, &lit);
+
+            let int_syntax = !lit.contains(['.', 'e', 'E']);
+            let unsigned = lit.trim_start_matches('-');
+            let int_digits = unsigned.bytes().take_while(u8::is_ascii_digit).count();
+            let frac_digits = lit.split_once('.').map_or(0, |(_, f)| f.bytes().take_while(u8::is_ascii_digit).count());
+            let exp_digits = lit.split_once(['e', 'E']).map_or(0, |(_, e)| e.trim_start_matches(['+', '-']).len());
+            let f = lit.parse::<f64>().unwrap();
+            let oracle = if int_syntax {
+                lit.parse::<i128>().is_ok_and(|v| (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&v))
+            } else {
+                int_digits <= 20
+                    && frac_digits <= 32
+                    && exp_digits <= 4
+                    && f.is_finite()
+                    && (f != 0.0 || !lit.split(['e', 'E']).next().unwrap().contains(|c: char| ('1'..='9').contains(&c)))
+            };
+            assert_eq!(got.is_some(), oracle, "{field}={lit}: sent {got:?}");
+            let Some(text) = got else {
+                refused += 1;
+                continue;
+            };
+            sent += 1;
+            assert!(!cut, "{field}={lit}: sent although the grammar cut it");
+            let serde: Value = serde_json::from_str(&lit).unwrap();
+            if lit == "-0" {
+                assert_eq!(text, "0");
+            } else if int_syntax {
+                assert_eq!(text, lit, "an integer is sent as written");
+                assert!(serde.is_i64() || serde.is_u64(), "{lit}: serde_json reads it as an integer");
+            } else {
+                assert_eq!(text, serde.to_string(), "{lit}: sent as serde_json reads it");
+                assert_eq!(serde.as_f64().unwrap().to_bits(), f.to_bits(), "{lit}: serde_json's f64 is the nearest");
+            }
+        }
+        assert!(sent > 5_000 && refused > 2_000, "both outcomes exercised: sent {sent}, refused {refused}");
+    }
+
+    /// Past a bound the grammar would leave tools unchecked, so the catalog names the bound (the routes refuse
+    /// the request with a 400 carrying it) instead of silently stopping.
+    #[test]
+    fn catalog_past_a_bound_names_it() {
+        let tool = |i: usize, params: Value| json!({"type": "function", "function": {"name": format!("t{i}"), "parameters": params}});
+        let small = json!({"type": "object", "properties": {"a": {"type": "integer"}}});
+        let ok = ToolCatalog::from_request(&json!({"tools": (0..40).map(|i| tool(i, small.clone())).collect::<Vec<_>>()})).unwrap();
+        assert_eq!(ok.over_limit(), None);
+
+        let names = ToolCatalog::from_request(&json!({"tools": (0..1025).map(|i| tool(i, json!({}))).collect::<Vec<_>>()})).unwrap();
+        assert!(names.over_limit().unwrap().contains("more than 1024 tool names"), "{:?}", names.over_limit());
+
+        let schemas = ToolCatalog::from_request(&json!({"tools": (0..1000).map(|i| tool(i, json!({"type": "object", "properties": {
+            "a": {"type": "object", "properties": {"b": {"type": "integer"}}},
+            "c": {"type": "object", "properties": {"d": {"type": "integer"}}},
+            "e": {"type": "object", "properties": {"f": {"type": "integer"}}}
+        }}))).collect::<Vec<_>>()})).unwrap();
+        assert!(schemas.over_limit().unwrap().contains("more than 4096 object schemas"), "{:?}", schemas.over_limit());
+
+        let wide: serde_json::Map<String, Value> = (0..65).map(|i| (format!("p{i}"), json!({"type": "integer"}))).collect();
+        let props = ToolCatalog::from_request(&json!({"tools": [tool(0, json!({"type": "object", "properties": wide}))]})).unwrap();
+        assert!(props.over_limit().unwrap().contains("more than 64 properties"), "{:?}", props.over_limit());
+        let at64: serde_json::Map<String, Value> = (0..64).map(|i| (format!("p{i}"), json!({"type": "integer"}))).collect();
+        let req = json!({"type": "object", "properties": at64, "required": ["p0", "p63", "p0"]});
+        assert_eq!(ToolCatalog::from_request(&json!({"tools": [tool(0, req)]})).unwrap().over_limit(), None);
+    }
+
+    /// A request with many tools must keep every tool in the catalog, with its argument schema:
+    /// a tool left out gets an unchecked dynamic wrapper, so its arguments are never constrained.
+    #[test]
+    fn catalog_keeps_every_tool_schema_past_sixty_four_schemas() {
+        let tools: Vec<Value> = (0..40)
+            .map(|i| {
+                json!({"type": "function", "function": {"name": format!("tool{i}"), "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "count": {"type": "integer"},
+                        "opts": {"type": "object", "properties": {"deep": {"type": "boolean"}}}
+                    },
+                    "required": ["count"],
+                    "additionalProperties": false
+                }}})
+            })
+            .collect();
+        let catalog = ToolCatalog::from_request(&json!({"tools": tools})).unwrap();
+        assert_eq!(catalog.names.len(), 40, "every requested tool must be in the catalog");
+        assert!(catalog.name_wrappers.iter().all(|&w| w != NO_SCHEMA), "every tool's schema must compile");
+        let last = catalog.names.iter().position(|n| &**n == b"tool39").expect("tool39 in the catalog");
+        let run = |doc: &str| {
+            let mut st = AutoState::new(catalog.name_wrappers[last]);
+            doc.bytes().all(|b| st.step_byte(b, &catalog.arena, GrammarLimits::DEFAULT)) && st.is_complete()
+        };
+        assert!(run(r#"{"name":"tool39","args":{"count":3}}"#));
+        assert!(!run(r#"{"name":"tool39","args":{"count":"three"}}"#), "tool39's integer must be enforced");
+        assert!(!run(r#"{"name":"tool39","args":{}}"#), "tool39's required key must be enforced");
+    }
+
+    /// A small vocabulary for the tool header: specials at 0..=7, then multi-byte name pieces.
+    mod header {
+        use super::*;
+
+        pub(super) const END: u32 = 0;
+        pub(super) const MSG_MODEL: u32 = 1;
+        pub(super) const C_THINK: u32 = 2;
+        pub(super) const C_TEXT: u32 = 3;
+        pub(super) const C_TOOL: u32 = 4;
+        pub(super) const END_SAMP: u32 = 5;
+        pub(super) const EOS: u32 = 6;
+        pub(super) const MSG_USER: u32 = 7;
+        pub(super) const PIECES: &[&[u8]] = &[
+            b"Read", b"File", b"Bash", b"Bash2", b"2", b" Read", b"R", b"ead", b"Re", b"ad", b"x", b"F", b"ile",
+            b"{", b"}", b"\"", b":", b",", b"name", b"args", b"Write", b"", b" ", b"Edit", b"\n", b"\\n",
+        ];
+
+        pub(super) fn marks() -> SpanMarks {
+            SpanMarks { msg_model: MSG_MODEL, c_think: C_THINK, c_text: C_TEXT, c_tool: C_TOOL, end: END }
+        }
+
+        /// `<|message_model|>NAME<|content_invoke_tool_json|>{"args":{}}<|end_message|>` with `name` as one piece each.
+        pub(super) fn call(name: &[&[u8]]) -> Vec<u32> {
+            let mut toks = vec![MSG_MODEL];
+            toks.extend(name.iter().map(|p| id(p)));
+            toks.push(C_TOOL);
+            toks.extend([b"{" as &[u8], b"\"", b"args", b"\"", b":", b"{", b"}", b"}"].iter().map(|p| id(p)));
+            toks.push(END);
+            toks
+        }
+
+        pub(super) fn vocab() -> VocabBytes {
+            let mut entries: Vec<Option<&[u8]>> = vec![None; 8];
+            entries.extend(PIECES.iter().map(|p| Some(*p)));
+            VocabBytes::from_test_entries(&entries)
+        }
+
+        pub(super) fn id(piece: &[u8]) -> u32 {
+            8 + PIECES.iter().position(|p| *p == piece).expect("piece in test vocab") as u32
+        }
+
+        pub(super) fn n_vocab() -> u32 {
+            8 + PIECES.len() as u32
+        }
+
+        pub(super) fn step(g: &mut ToolCallGrammar, vocab: &VocabBytes, tok: u32) {
+            g.observe_token(tok, vocab, MSG_MODEL, C_THINK, C_TEXT, C_TOOL, END, END_SAMP, EOS);
+        }
+
+        pub(super) fn catalog(names: &[&str], extra: Value) -> Arc<ToolCatalog> {
+            let tools: Vec<Value> = names
+                .iter()
+                .map(|n| json!({"type": "function", "function": {"name": n, "parameters": {"type": "object"}}}))
+                .collect();
+            let mut req = json!({ "tools": tools });
+            if let (Some(obj), Some(more)) = (req.as_object_mut(), extra.as_object()) {
+                for (k, v) in more {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+            ToolCatalog::from_request(&req).expect("catalog")
+        }
+    }
+
+    #[test]
+    fn tool_header_admits_offered_names_and_their_shared_prefixes_only() {
+        use header::*;
+        let vocab = vocab();
+        let cat = catalog(&["Read", "ReadFile", "Bash"], json!({}));
+        let mut g = ToolCallGrammar::new(cat);
+        step(&mut g, &vocab, MSG_MODEL);
+        assert!(g.is_constrained() && !g.is_in_json(), "the header of a request with tools is masked");
+        let allows = |g: &ToolCallGrammar, t: u32| g.allows_token(t, &vocab, END);
+
+        // Empty header: a name's first piece or a content marker; never the tool marker, never another special.
+        for ok in [id(b"Read"), id(b"R"), id(b"Re"), id(b"Bash"), C_TEXT, C_THINK] {
+            assert!(allows(&g, ok), "empty header must allow {ok}");
+        }
+        for bad in [id(b"Bash2"), id(b" Read"), id(b"x"), id(b"File"), id(b"Write"), id(b""), C_TOOL, END, END_SAMP, EOS, MSG_USER, MSG_MODEL] {
+            assert!(!allows(&g, bad), "empty header must refuse {bad}");
+        }
+
+        // "Read" is a name and a prefix of "ReadFile": both the tool marker and the continuation stay open.
+        step(&mut g, &vocab, id(b"Read"));
+        assert!(allows(&g, C_TOOL) && allows(&g, id(b"File")) && allows(&g, id(b"F")));
+        for bad in [id(b"2"), id(b"Bash"), id(b"ead"), C_TEXT, C_THINK, END] {
+            assert!(!allows(&g, bad), "header \"Read\" must refuse {bad}");
+        }
+        let mut read_file = g.clone();
+        step(&mut read_file, &vocab, id(b"F"));
+        assert!(!allows(&read_file, C_TOOL), "\"ReadF\" names no tool");
+        assert!(allows(&read_file, id(b"ile")));
+        step(&mut read_file, &vocab, id(b"ile"));
+        assert!(allows(&read_file, C_TOOL));
+        step(&mut read_file, &vocab, C_TOOL);
+        assert!(read_file.is_in_json());
+        // The body is ReadFile's own wrapper: its fixed name is "ReadFile".
+        assert!(read_file.allows_token(id(b"{"), &vocab, END));
+
+        step(&mut g, &vocab, C_TOOL);
+        assert!(g.is_in_json(), "an exact offered name opens the JSON body");
+
+        // "Bash" is offered, "Bash2" is not: the piece that would make it is refused.
+        let mut g = ToolCallGrammar::new(catalog(&["Read", "ReadFile", "Bash"], json!({})));
+        step(&mut g, &vocab, MSG_MODEL);
+        step(&mut g, &vocab, id(b"Bash"));
+        assert!(!g.allows_token(id(b"2"), &vocab, END), "\"Bash2\" was never offered");
+        assert!(g.allows_token(C_TOOL, &vocab, END));
+    }
+
+    /// Every header the mask lets through, walked exhaustively over the test vocabulary: whenever the tool
+    /// marker is allowed the header is exactly an offered name, and every offered name is reachable.
+    #[test]
+    fn tool_header_mask_reaches_every_offered_name_and_nothing_else() {
+        use header::*;
+        let vocab = vocab();
+        let names = ["Read", "ReadFile", "Bash"];
+        let cat = catalog(&names, json!({}));
+        let mut start = ToolCallGrammar::new(cat);
+        step(&mut start, &vocab, MSG_MODEL);
+        let mut frontier = vec![(start, String::new())];
+        let mut reached = std::collections::BTreeSet::new();
+        for _depth in 0..8 {
+            let mut next = Vec::new();
+            for (g, text) in frontier {
+                for t in 0..n_vocab() {
+                    if !g.allows_token(t, &vocab, END) {
+                        continue;
+                    }
+                    if t == C_TOOL {
+                        assert!(names.contains(&text.as_str()), "tool marker allowed after {text:?}");
+                        reached.insert(text.clone());
+                        continue;
+                    }
+                    if t == C_TEXT || t == C_THINK {
+                        assert!(text.is_empty(), "content marker allowed after {text:?}");
+                        continue;
+                    }
+                    let bytes = vocab.non_special_bytes(t).expect("only name pieces remain");
+                    let mut g2 = g.clone();
+                    step(&mut g2, &vocab, t);
+                    let text2 = format!("{text}{}", std::str::from_utf8(bytes).unwrap());
+                    assert!(names.iter().any(|n| n.starts_with(&text2)), "header {text2:?} is no offered name's prefix");
+                    next.push((g2, text2));
+                }
+            }
+            frontier = next;
+        }
+        assert_eq!(reached.into_iter().collect::<Vec<_>>(), vec!["Bash", "Read", "ReadFile"]);
+    }
+
+    #[test]
+    fn tool_header_text_and_thinking_answers_stay_open() {
+        use header::*;
+        let vocab = vocab();
+        let cat = catalog(&["Read"], json!({}));
+        for marker in [C_TEXT, C_THINK] {
+            let mut g = ToolCallGrammar::new(cat.clone());
+            step(&mut g, &vocab, MSG_MODEL);
+            assert!(g.allows_token(marker, &vocab, END));
+            step(&mut g, &vocab, marker);
+            assert!(!g.is_constrained(), "a text or thinking message is not masked");
+            // Ordinary text is not constrained: every token but the tool marker.
+            for t in 0..n_vocab() {
+                assert_eq!(g.allows_token(t, &vocab, END), t != C_TOOL, "message body, token {t}");
+            }
+        }
+    }
+
+    /// Grammar-level only. Both routes answer `tool_choice: none` with HTTP 400 today
+    /// (`serve::tests::unsupported_generation_controls_return_400_before_scheduling`), so this does not show that
+    /// a route supports `none`: it pins what the catalog does with it, should a route ever admit it. A request
+    /// without tools has no catalog, so no grammar at all.
+    #[test]
+    fn a_tool_choice_none_catalog_masks_nothing_at_the_grammar_level() {
+        use header::*;
+        let vocab = vocab();
+        assert!(ToolCatalog::from_request(&json!({"messages": []})).is_none(), "no tools: no grammar at all");
+        assert!(ToolCatalog::from_request(&json!({"tools": []})).is_none());
+        for choice in [json!("none"), json!({"type": "none"})] {
+            let mut g =
+                ToolCallGrammar::new(catalog(&["Read"], json!({ "tool_choice": choice }))).with_marks(marks());
+            assert_eq!(g.committed_token(C_TOOL), C_TOOL, "tool_choice {choice}: no rewrite");
+            for at in [&[][..], &[MSG_MODEL][..], &[MSG_MODEL, C_TEXT][..]] {
+                let mut g = g.clone();
+                for &t in at {
+                    step(&mut g, &vocab, t);
+                }
+                assert!(!g.is_constrained(), "tool_choice {choice} leaves the header alone");
+                for t in 0..n_vocab() {
+                    assert!(g.allows_token(t, &vocab, END), "tool_choice {choice}, after {at:?}: must allow {t}");
+                }
+            }
+        }
+        // `auto` (and no `tool_choice`) masks.
+        let mut g = ToolCallGrammar::new(catalog(&["Read"], json!({ "tool_choice": "auto" })));
+        step(&mut g, &vocab, MSG_MODEL);
+        assert!(g.is_constrained());
+    }
+
+    /// A thinking cap forces `<|end_message|><|message_model|>`; the header the model then picks is masked.
+    #[test]
+    fn tool_header_after_a_forced_thinking_close_is_masked() {
+        use header::*;
+        let vocab = vocab();
+        let mut g = ToolCallGrammar::new(catalog(&["Read", "Bash"], json!({})));
+        for t in [MSG_MODEL, C_THINK, id(b"x"), id(b"x"), END, MSG_MODEL] {
+            step(&mut g, &vocab, t);
+        }
+        assert!(g.is_constrained());
+        assert!(!g.allows_token(id(b"Bash2"), &vocab, END));
+        assert!(!g.allows_token(END, &vocab, END), "the turn must not close an empty model message");
+        assert!(g.allows_token(id(b"Bash"), &vocab, END) && g.allows_token(C_TEXT, &vocab, END));
+    }
+
+    #[test]
+    fn tool_header_counts_draws_and_those_whose_top_token_was_refused() {
+        use header::*;
+        let vocab = vocab();
+        let mut g = ToolCallGrammar::new(catalog(&["Read", "Bash"], json!({})));
+        g.note_header_draw(true);
+        assert_eq!((g.header_draws(), g.header_masked()), (0, 0), "outside a header nothing is counted");
+        step(&mut g, &vocab, MSG_MODEL);
+        g.note_header_draw(true);
+        g.note_header_draw(false);
+        g.note_header_draw(false);
+        assert_eq!((g.header_draws(), g.header_masked()), (3, 1));
+        step(&mut g, &vocab, id(b"Bash"));
+        g.note_header_draw(true);
+        assert_eq!((g.header_draws(), g.header_masked()), (4, 2));
+        step(&mut g, &vocab, C_TOOL);
+        g.note_header_draw(true);
+        assert_eq!((g.header_draws(), g.header_masked()), (4, 2), "a JSON body is not a header");
+    }
+
+    /// The tool marker is only reachable from a header that is exactly an offered name: not at the start of the
+    /// reply, not inside a text or thinking message, not between messages, not after a finished call. Nothing
+    /// else is refused there.
+    #[test]
+    fn tool_marker_is_refused_wherever_it_does_not_follow_an_offered_header() {
+        use header::*;
+        let vocab = vocab();
+        let cat = catalog(&["Read", "ReadFile", "Bash"], json!({}));
+        let x = id(b"x");
+        let mut after_call = call(&[b"Read"]);
+        after_call.extend(call(&[b"Read", b"File"]));
+        let states: Vec<(&str, Vec<u32>)> = vec![
+            ("the start of the reply", vec![]),
+            ("a text message", vec![MSG_MODEL, C_TEXT, x]),
+            ("a thinking message", vec![MSG_MODEL, C_THINK, x]),
+            ("between messages", vec![MSG_MODEL, C_TEXT, x, END]),
+            ("after two calls", after_call),
+            ("after the turn's end", vec![MSG_MODEL, C_TEXT, x, END, END_SAMP]),
+        ];
+        for (label, toks) in &states {
+            let mut g = ToolCallGrammar::new(cat.clone()).with_marks(marks());
+            for &t in toks {
+                assert!(g.allows_token(t, &vocab, END), "{label}: the walk itself must be allowed (token {t})");
+                step(&mut g, &vocab, t);
+            }
+            assert!(!g.is_constrained(), "{label}: not a masked state");
+            for t in 0..n_vocab() {
+                assert_eq!(g.allows_token(t, &vocab, END), t != C_TOOL, "{label}: token {t}");
+            }
+        }
+        // Without `with_marks` the first `observe_token` call names the marker.
+        let mut g = ToolCallGrammar::new(cat);
+        step(&mut g, &vocab, x);
+        assert!(!g.allows_token(C_TOOL, &vocab, END));
+    }
+
+    /// A path that draws without a mask (GPU Gumbel, DSpark verify) can still draw the tool marker anywhere:
+    /// `committed_token` puts the turn back on the template, so the marker is never committed away from an
+    /// exactly offered header.
+    #[test]
+    fn a_tool_marker_drawn_away_from_an_offered_header_is_rewritten() {
+        use header::*;
+        let vocab = vocab();
+        let cat = catalog(&["Read", "ReadFile", "Bash"], json!({}));
+        let x = id(b"x");
+        // The last flag: a maskless path can be in this state. It never is in a header, which is always masked;
+        // the two header rewrites only keep the function total.
+        let cases: Vec<(&str, Vec<u32>, u32, bool)> = vec![
+            ("the start of the reply opens a message", vec![], MSG_MODEL, true),
+            ("a text message ends", vec![MSG_MODEL, C_TEXT, x], END, true),
+            ("an empty text message ends", vec![MSG_MODEL, C_TEXT], END, true),
+            ("a thinking message ends", vec![MSG_MODEL, C_THINK, x], END, true),
+            ("between messages the next one opens", vec![MSG_MODEL, C_TEXT, x, END], MSG_MODEL, true),
+            ("after a call the next message opens", call(&[b"Read"]), MSG_MODEL, true),
+            ("an empty header becomes a text message", vec![MSG_MODEL], C_TEXT, false),
+            ("a partial name becomes a text message", vec![MSG_MODEL, id(b"Re")], C_TEXT, false),
+            ("an offered name keeps the marker", vec![MSG_MODEL, id(b"Read")], C_TOOL, false),
+            ("a longer offered name keeps the marker", vec![MSG_MODEL, id(b"Read"), id(b"File")], C_TOOL, false),
+        ];
+        for (label, toks, want, maskless) in &cases {
+            let mut g = ToolCallGrammar::new(cat.clone()).with_marks(marks());
+            for &t in toks {
+                step(&mut g, &vocab, t);
+            }
+            assert_eq!(g.committed_token(C_TOOL), *want, "{label}");
+            assert_eq!(g.marker_rewrites(), u64::from(*want != C_TOOL), "{label}: counted");
+            // Every other token is committed as drawn.
+            for t in (0..n_vocab()).filter(|&t| t != C_TOOL) {
+                assert_eq!(g.committed_token(t), t, "{label}: token {t}");
+            }
+            assert_eq!(g.is_constrained(), !*maskless, "{label}");
+            // What a maskless path commits is something the mask allows, and no tool body opens unnamed.
+            let committed = g.committed_token(C_TOOL);
+            if *maskless {
+                assert!(g.allows_token(committed, &vocab, END), "{label}: the rewrite obeys the mask");
+            }
+            step(&mut g, &vocab, committed);
+            assert_eq!(g.is_in_json(), *want == C_TOOL, "{label}");
+        }
+    }
+
+    /// The wire's naming rule (`bind_call`): a request with tools is only ever sent a name it offered.
+    #[test]
+    fn a_completed_call_is_bound_to_an_offered_name_or_not_sent() {
+        use header::*;
+        let cat = catalog(&["Read", "ReadFile", "Bash"], json!({}));
+        let tools = Some(&*cat);
+        let sent = |name: &str, consistent: bool| CallName::Sent { name: name.into(), offered: true, consistent };
+        // The template's call: an offered header, the body agreeing or silent.
+        assert_eq!(bind_call(tools, Some(b"Read"), Some("Read")), sent("Read", true));
+        assert_eq!(bind_call(tools, Some(b"ReadFile"), None), sent("ReadFile", true));
+        // The header picks the schema, so it outranks a body that disagrees, offered or not.
+        assert_eq!(bind_call(tools, Some(b"Read"), Some("Evil")), sent("Read", false));
+        assert_eq!(bind_call(tools, Some(b"Read"), Some("Bash")), sent("Read", false));
+        // No header (the marker followed none): the body's name, when it is offered.
+        assert_eq!(bind_call(tools, None, Some("Bash")), sent("Bash", false));
+        assert_eq!(bind_call(tools, Some(b""), Some("Bash")), sent("Bash", false));
+        assert_eq!(bind_call(tools, Some(b"Bash2"), Some("Bash")), sent("Bash", false));
+        // Nothing offered to bind to: not sent.
+        for (header, body) in [
+            (None, Some("Evil")),
+            (None, None),
+            (Some(&b""[..]), None),
+            (Some(&b"Bash2"[..]), Some("Bash2")),
+            (Some(&b"Rea"[..]), Some("read")),
+        ] {
+            assert_eq!(bind_call(tools, header, body), CallName::Unoffered, "{header:?} {body:?}");
+        }
+        // A request with no tools has nothing to bind to: the name goes out as before, marked unoffered.
+        assert_eq!(
+            bind_call(None, Some(b" Read"), None),
+            CallName::Sent { name: "Read".into(), offered: false, consistent: true }
+        );
+        assert_eq!(
+            bind_call(None, Some(b"Read"), Some("Evil")),
+            CallName::Sent { name: "Evil".into(), offered: false, consistent: true }
+        );
+    }
+
+    /// A name offered with surrounding whitespace is a name like any other: the header matches it byte for byte,
+    /// the body's name is fixed to it, and the wire sends it as offered. Trimming is only the fallback for a
+    /// header that is not exactly an offered name.
+    #[test]
+    fn a_name_offered_with_surrounding_whitespace_is_matched_and_sent_as_offered() {
+        use header::*;
+        let vocab = vocab();
+        let names = [" Read", "Read", "Edit\n"];
+        let quote = id(b"\"");
+        let name_value_open = |g: &mut ToolCallGrammar| {
+            for p in [b"{" as &[u8], b"\"", b"name", b"\"", b":", b"\""] {
+                assert!(g.allows_token(id(p), &vocab, END), "body prefix {p:?}");
+                step(g, &vocab, id(p));
+            }
+        };
+        for extra in [json!({}), json!({"tool_choice": "none"})] {
+            let cat = catalog(&names, extra.clone());
+            // ` Read` and `Read` are different tools: each header opens its own body.
+            let mut padded = ToolCallGrammar::new(cat.clone());
+            for t in [MSG_MODEL, id(b" Read"), C_TOOL] {
+                assert!(padded.allows_token(t, &vocab, END), "{extra}: header token {t}");
+                step(&mut padded, &vocab, t);
+            }
+            name_value_open(&mut padded);
+            assert!(padded.allows_token(id(b" Read"), &vocab, END), "{extra}: the body names ` Read`");
+            assert!(!padded.allows_token(id(b"Read"), &vocab, END), "{extra}: not the trimmed `Read`");
+
+            let mut plain = ToolCallGrammar::new(cat.clone());
+            for t in [MSG_MODEL, id(b"Read"), C_TOOL] {
+                step(&mut plain, &vocab, t);
+            }
+            name_value_open(&mut plain);
+            assert!(plain.allows_token(id(b"Read"), &vocab, END) && !plain.allows_token(id(b" Read"), &vocab, END));
+
+            // A trailing newline is part of `Edit\n`'s name (escaped in the JSON body).
+            let mut newline = ToolCallGrammar::new(cat.clone());
+            for t in [MSG_MODEL, id(b"Edit"), id(b"\n"), C_TOOL] {
+                assert!(newline.allows_token(t, &vocab, END), "{extra}: header token {t}");
+                step(&mut newline, &vocab, t);
+            }
+            name_value_open(&mut newline);
+            for p in [b"Edit" as &[u8], b"\\n"] {
+                assert!(newline.allows_token(id(p), &vocab, END), "{extra}: body name piece {p:?}");
+                step(&mut newline, &vocab, id(p));
+            }
+            assert!(newline.allows_token(quote, &vocab, END));
+
+            let tools = Some(&*cat);
+            let sent = |name: &str, consistent: bool| CallName::Sent { name: name.into(), offered: true, consistent };
+            assert_eq!(bind_call(tools, Some(b" Read"), None), sent(" Read", true));
+            assert_eq!(bind_call(tools, Some(b" Read"), Some(" Read")), sent(" Read", true));
+            assert_eq!(bind_call(tools, Some(b"Read"), None), sent("Read", true));
+            assert_eq!(bind_call(tools, Some(b"Edit\n"), None), sent("Edit\n", true));
+            // Not exactly offered: the trimmed header, as before.
+            assert_eq!(bind_call(tools, Some(b"Read "), None), sent("Read", false));
+            assert_eq!(bind_call(tools, Some(b"\tRead"), None), sent("Read", false));
+            assert_eq!(bind_call(tools, Some(b"Edit"), None), CallName::Unoffered, "`Edit` was not offered");
+        }
+        // In a masked header the padded spelling that was not offered cannot be written at all.
+        let mut g = ToolCallGrammar::new(catalog(&["Read"], json!({})));
+        step(&mut g, &vocab, MSG_MODEL);
+        assert!(!g.allows_token(id(b" Read"), &vocab, END) && !g.allows_token(id(b" "), &vocab, END));
+    }
+
+    /// 256 tools whose names differ only in their last bytes: no lookup scans them. Every header candidate costs
+    /// one binary search (9 comparisons at most), whatever the catalog holds, and gives the answer a scan gives.
+    #[test]
+    fn offered_name_lookups_never_scan_the_catalog() {
+        const MSG_MODEL: u32 = 1;
+        const C_TOOL: u32 = 4;
+        let names: Vec<String> = (0..256).map(|i| format!("mcp__workspace__tool_{i:03}")).collect();
+        let mut tools: Vec<Value> = names
+            .iter()
+            .map(|n| json!({"type": "function", "function": {"name": n, "parameters": {"type": "object"}}}))
+            .collect();
+        // Declared twice and out of order: the catalog still holds each name once.
+        tools.extend(tools.clone());
+        tools.reverse();
+        let cat = ToolCatalog::from_request(&json!({ "tools": tools })).unwrap();
+        assert_eq!(cat.names.len(), 256);
+        assert!(cat.names.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
+
+        let digits: Vec<String> = (0..10).map(|d| d.to_string()).chain((0..100).map(|d| format!("{d:02}"))).collect();
+        let fillers: Vec<String> = (0..2000u32).map(|i| format!("{}{}", ["m", "mc", "t", "w", "_"][i as usize % 5], i)).collect();
+        let mut pieces: Vec<&[u8]> = vec![b"mcp__workspace__tool_", b"mcp", b"__", b"workspace", b"tool", b"_", b"m", b"mcp__", b"x"];
+        pieces.extend(digits.iter().map(|d| d.as_bytes()));
+        pieces.extend(fillers.iter().map(|f| f.as_bytes()));
+        pieces.extend(names.iter().map(|n| n.as_bytes()));
+        let mut entries: Vec<Option<&[u8]>> = vec![None; 8];
+        entries.extend(pieces.iter().map(|p| Some(*p)));
+        let vocab = VocabBytes::from_test_entries(&entries);
+        let tok = |piece: &[u8]| 8 + pieces.iter().position(|p| *p == piece).unwrap() as u32;
+        let step = |g: &mut ToolCallGrammar, t: u32| g.observe_token(t, &vocab, MSG_MODEL, 2, 3, C_TOOL, 0, 5, 6);
+        let probes = || NAME_PROBES.with(|c| c.replace(0));
+
+        let walks: [&[&[u8]]; 5] = [
+            &[],
+            &[b"mcp"],
+            &[b"mcp__workspace__tool_"],
+            &[b"mcp__workspace__tool_", b"1"],
+            &[b"mcp__workspace__tool_", b"12", b"7"],
+        ];
+        for walk in walks {
+            let mut g = ToolCallGrammar::new(cat.clone());
+            probes();
+            step(&mut g, MSG_MODEL);
+            for piece in walk {
+                step(&mut g, tok(piece));
+                let narrowed = probes();
+                assert!(narrowed <= 18, "narrowing by {piece:?} made {narrowed} comparisons");
+            }
+            let header: Vec<u8> = walk.concat();
+            let mut allowed = 0;
+            for t in 0..entries.len() as u32 {
+                let got = g.allows_token(t, &vocab, 0);
+                let made = probes();
+                assert!(made <= 9, "token {t} after {walk:?} made {made} comparisons");
+                let scan = match vocab.non_special_bytes(t) {
+                    Some(bytes) => {
+                        let text = [header.as_slice(), bytes].concat();
+                        !bytes.is_empty() && names.iter().any(|n| n.as_bytes().starts_with(&text))
+                    }
+                    None if t == C_TOOL => names.iter().any(|n| n.as_bytes() == header),
+                    None => header.is_empty() && (t == 2 || t == 3),
+                };
+                assert_eq!(got, scan, "token {t} after {walk:?}");
+                allowed += usize::from(got);
+            }
+            assert!(allowed > 0, "after {walk:?} something is allowed");
+        }
+
+        // Opening the body looks nothing up: the range already names the tool. A tool past the arena's schema
+        // cap is still callable, its body name fixed to it.
+        let mut g = ToolCallGrammar::new(cat.clone());
+        for t in [MSG_MODEL, tok(b"mcp__workspace__tool_255")] {
+            step(&mut g, t);
+        }
+        probes();
+        assert!(g.allows_token(C_TOOL, &vocab, 0));
+        step(&mut g, C_TOOL);
+        assert_eq!(probes(), 0, "the marker and the body's schema cost no comparison");
+        assert!(g.is_in_json());
+        // The wire's check is a binary search too.
+        assert!(cat.offers(b"mcp__workspace__tool_128") && !cat.offers(b"mcp__workspace__tool_256"));
+        assert!(probes() <= 18);
     }
 }

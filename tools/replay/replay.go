@@ -33,7 +33,9 @@ type ResponseMetrics struct {
 	DeliveryStatus         string `json:"delivery_status,omitempty"`
 }
 
-// RecordedEntry mirrors one JSONL line written by `inky serve --record-dir`.
+// RecordedEntry mirrors one JSONL line written by `inky serve --record-dir`, schema v1 or v2
+// (docs/RECORD-FORMAT.md). Replay sends the recorded request; v2's generated output, sampling and
+// adapter_id are training data, not replay input, so they are left unread.
 type RecordedEntry struct {
 	SchemaVersion uint32          `json:"schema_version"`
 	RecordedAtMs  uint64          `json:"recorded_at_ms"`
@@ -394,9 +396,13 @@ func RunSweep(ctx context.Context, cfg SweepConfig, cards []Card) ([]RungMetrics
 }
 
 // RunRung drives `lanes` concurrent card workers across multi-turn cards and collects metrics.
+//
+// The client sets no overall request timeout. A replay measures how long the server takes, so a
+// client-side deadline turns slow turns into cancelled ones and ends every run at a multiple of
+// the deadline (the 300 s and 600 s windows of the 2026-12-01 sprint-bench screens). A run is
+// bounded by --cards, --duration and the context instead.
 func replayHTTPClient(lanes int) *http.Client {
 	return &http.Client{
-		Timeout: 5 * time.Minute,
 		Transport: &http.Transport{
 			MaxIdleConns:        lanes * 2,
 			MaxIdleConnsPerHost: lanes * 2,
@@ -474,8 +480,8 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
 	var errCount atomic.Int64
 	var retry429Count atomic.Int64
 
-	var ttftMu sync.Mutex
-	var ttftsMs []float64
+	var latencyMu sync.Mutex
+	var ttftsMs, turnDurationsMs []float64
 
 	var deadline time.Time
 	if cfg.Duration > 0 {
@@ -502,7 +508,9 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
 				replayCardID := fmt.Sprintf("%s-r%d-c%d", template.ID, lanes, idx)
 				cardOK := true
 				for _, turn := range template.Turns {
+					turnStart := clk.Now()
 					toks, ttftMs, retries, err := executeTurnWithOptions(ctx, client, clk, baseURL, cfg.APIKey, replayCardID, turn, maxRetries, cfg.ForceStream)
+					turnElapsed := clk.Now().Sub(turnStart)
 					retry429Count.Add(int64(retries))
 					if !useRealTimers {
 						nowNs := clk.Now().UnixNano()
@@ -517,11 +525,12 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
 						break
 					}
 					totalTokens.Add(int64(toks))
+					latencyMu.Lock()
+					turnDurationsMs = append(turnDurationsMs, float64(turnElapsed)/float64(time.Millisecond))
 					if ttftMs >= 0 {
-						ttftMu.Lock()
 						ttftsMs = append(ttftsMs, ttftMs)
-						ttftMu.Unlock()
 					}
+					latencyMu.Unlock()
 				}
 				if cardOK {
 					completedCards.Add(1)
@@ -531,20 +540,28 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
 	}
 
 	wg.Wait()
+	// End the turn-throughput window before collecting the final health sample.
+	workSeconds := clk.Now().Sub(start).Seconds()
 	cancelHealth()
 	healthWG.Wait()
 	// Capture final post-rung memory snapshot if not yet sampled.
 	pollTelemetryOnce(ctx, client, baseURL, cfg.APIKey, cfg.ServerPID, rssSampler, headroomSampler, &memory)
 
+	// Retain the historical full-rung denominator for card and token rates.
 	wall := clk.Now().Sub(start).Seconds()
 	if wall <= 0 {
 		wall = 1e-9
 	}
 
 	sort.Float64s(ttftsMs)
+	sort.Float64s(turnDurationsMs)
 	totTok := float64(totalTokens.Load())
 	doneCards := int(completedCards.Load())
 	totalTokS := totTok / wall
+	var turnsPerHour float64
+	if workSeconds > 0 {
+		turnsPerHour = float64(len(turnDurationsMs)) / workSeconds * 3600
+	}
 	perLaneTokS := totalTokS / float64(lanes)
 
 	obsPeak, budPeak, rssPeak, rssCount, minHeadroom, hostMem, headroomCount := memory.peaks()
@@ -564,6 +581,11 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
 		HeadroomSamples:         headroomCount,
 		CardsCompleted:          doneCards,
 		CardsPerHour:            float64(doneCards) / wall * 3600.0,
+		ElapsedSeconds:          workSeconds,
+		TurnsCompleted:          len(turnDurationsMs),
+		TurnsPerHour:            turnsPerHour,
+		TurnP50Ms:               percentileMs(turnDurationsMs, 0.50),
+		TurnSamples:             len(turnDurationsMs),
 		Errors:                  int(errCount.Load()),
 		Retries429:              int(retry429Count.Load()),
 	}

@@ -167,7 +167,7 @@ fn an_ssd_restore_cannot_spend_the_slots_reserved_for_a_cold_producer() {
     cache.spilled_tree.retain_start(tip.unwrap()).unwrap();
     cache.spilled_starts.insert(
         spill_id,
-        SpilledStart {
+        Arc::new(SpilledStart {
             namespace: 0,
             pos: 8192,
             reasons: EVERY,
@@ -175,7 +175,7 @@ fn an_ssd_restore_cannot_spend_the_slots_reserved_for_a_cold_producer() {
             entries: Vec::new(),
             toks: prompt[..8192].to_vec(),
             last_used_tick: 0,
-        },
+        }),
     );
     assert!(!cache.can_admit(&pools, &active, 1, &prompt, 1, 2048));
 }
@@ -186,7 +186,7 @@ fn small_window_pool_keeps_enough_history_for_each_planned_prefill_and_decode() 
     use crate::serve::{pooled_context, window_span_end};
 
     for (windows, prompt_len, generated) in
-        [(1, 60, 5), (16, 1024, 1), (17, 2311, 138), (20, 3073, 81)]
+        [(1, 60, 5), (16, 1024, 1), (17, 1088, 1), (18, 2311, 138), (20, 3073, 81)]
     {
         assert!(pooled_context(8192, 128, windows) >= prompt_len + generated + 2);
         for guided in [false, true] {

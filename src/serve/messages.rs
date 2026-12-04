@@ -7,8 +7,10 @@ use serde_json::{json, Value};
 // `POST /v1/messages` speaks the Anthropic Messages API over the same lanes. A request is translated
 // to the OpenAI shape above and rendered by the same `render`, so an Anthropic conversation and the
 // equivalent chat conversation are the same token stream and a lane's kept prompt is reused across
-// either API (decision 4). Thinking has no block in either direction here: a reply's thinking is
-// dropped, and thinking blocks in a sent history are dropped with it.
+// either API (decision 4). Thinking goes one way only: a reply's thinking is sent as thinking blocks
+// (the client has to see a thinking turn making progress, see `BlockStream`), and thinking blocks in a
+// sent history are dropped before rendering, so what the model reads is the same whether or not the
+// client sends them back.
 
 /// An Anthropic request as the OpenAI request the chat path renders: `system` becomes leading
 /// system messages, a `system` role inside `messages[]` (Claude Code 2.1.330) becomes a system

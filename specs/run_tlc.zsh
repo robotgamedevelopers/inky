@@ -25,10 +25,16 @@ fi
 
 # TLC_ONLY=<modules> runs only the checks of those modules; TLC_EXCEPT=<modules> runs every other check (comma lists).
 # TLC_NIGHTLY_ONLY=1 selects only the slow nightly checks (PrefixTree, StartTails3) and PrefixTree trace mutants.
+# TLC_NAMES=<checks> runs only the named checks, TLC_EXCEPT_NAMES=<checks> leaves the named checks out (comma lists of
+# check names, the first word after check). TLC_CHECK_WORKERS (default 1) is the TLC -workers of every check, so a
+# heavy check alone in a CI job can use the whole runner.
 # scripts/check-tla.sh splits its layout part this way into parallel CI jobs. A selection that runs nothing, or names
-# a module with no check, fails.
+# a module or check that does not exist, fails.
 only=${TLC_ONLY:-} except=${TLC_EXCEPT:-} nightly_only=${TLC_NIGHTLY_ONLY:-} ran=0
-seen=,
+only_names=${TLC_NAMES:-} except_names=${TLC_EXCEPT_NAMES:-}
+check_workers=${TLC_CHECK_WORKERS:-1}
+[[ $check_workers =~ ^[1-9][0-9]*$ ]] || { echo >&2 "run_tlc.zsh: TLC_CHECK_WORKERS must be a positive integer"; exit 1; }
+seen=, seen_names=,
 queue=()
 
 now() { perl -MTime::HiRes=time -e 'print time'; }
@@ -88,14 +94,25 @@ prepare_kv4_trace() {
     "$dir/generate" "$dir/Kv4LayoutTraceData.tla"
 }
 
+# Use the same generator as "inky verify-window-trace", without linking Metal.
+prepare_verify_window_trace() {
+    local name=$1 dir=$2
+    cp "$root/VerifyWindowRing.tla" "$root/VerifyWindowRingTrace.tla" "$root/$name.cfg" "$dir/"
+    printf '%s\n' 'fn main() -> std::io::Result<()> {' \
+        '    blocks::write_verify_window_trace(&std::env::args().nth(1).unwrap())' '}' > "$dir/main.rs"
+    rustc --edition=2021 --extern blocks="$dir/libblocks.rlib" "$dir/main.rs" -o "$dir/generate"
+    rm -f "$dir/VerifyWindowRingTraceData.tla"
+    "$dir/generate" "$dir/VerifyWindowRingTraceData.tla"
+}
+
 # run_one NAME MODULE EXPECTED KIND: one TLC run; EXPECTED is - for a run that must pass. Its table row goes to
 # $output/NAME.result, which exists only when the run gave exactly the expected result.
 run_one() {
     local name=$1 module=$2 expected=$3 kind=$4 log="$output/$1.log"
-    local specdir=$root config=$name workers=1
+    local specdir=$root config=$name workers=$check_workers
     if [[ $name = PrefixTreeNightly ]]; then workers=${TLC_WORKERS:-1}; fi
     if [[ $expected = - ]]; then expected=; fi
-    if [[ $module = PrefixTreeTrace || $module = InBlockTrace || $module = Kv4LayoutTrace ]]; then
+    if [[ $module = PrefixTreeTrace || $module = InBlockTrace || $module = Kv4LayoutTrace || $module = VerifyWindowRingTrace ]]; then
         specdir=$output/$name-trace
         mkdir -p "$specdir"
         rustc --edition=2021 --cfg standalone_blocks --crate-type rlib \
@@ -105,6 +122,8 @@ run_one() {
             prepare_prefix_trace "$name" "$specdir"
         elif [[ $module = Kv4LayoutTrace ]]; then
             prepare_kv4_trace "$name" "$specdir"
+        elif [[ $module = VerifyWindowRingTrace ]]; then
+            prepare_verify_window_trace "$name" "$specdir"
         else
             prepare_inblock_trace "$name" "$specdir"
         fi
@@ -197,6 +216,10 @@ run_one() {
         echo >&2 "Kv4LayoutTraceData.tla is stale; regenerate it with inky kv4-layout-trace. Fresh trace: $specdir/Kv4LayoutTraceData.tla"
         exit 1
     fi
+    if [[ $module = VerifyWindowRingTrace ]] && ! cmp -s "$specdir/VerifyWindowRingTraceData.tla" "$root/VerifyWindowRingTraceData.tla"; then
+        echo >&2 "VerifyWindowRingTraceData.tla is stale; regenerate it with inky verify-window-trace. Fresh trace: $specdir/VerifyWindowRingTraceData.tla"
+        exit 1
+    fi
     local counts
     if [[ $kind = initial ]]; then
         counts="- | -"
@@ -209,7 +232,11 @@ if [[ $mode = one ]]; then run_one "${@:2}"; exit 0; fi
 
 select_check() {
     local name=$1 module=$2 expected=${3:-} kind=${4:-invariant}
+    seen_names="$seen_names$name,"
     if [[ -n $only && ",$only," != *",$module,"* ]] || [[ -n $except && ",$except," == *",$module,"* ]]; then
+        return 0
+    fi
+    if [[ -n $only_names && ",$only_names," != *",$name,"* ]] || [[ -n $except_names && ",$except_names," == *",$name,"* ]]; then
         return 0
     fi
     ran=$(( ran + 1 )); seen="$seen$module,"
@@ -306,6 +333,18 @@ check BypassNeverPreempt ServeStepBypass BypassBound
 check BypassShareOverCeiling ServeStepBypass BypassBound
 check BypassSmallBudget ServeStepBypass BypassBound
 check BypassSmallBudgetW2 ServeStepBypass BypassBound
+check BypassAlignedWait ServeStepBypass BypassBound
+# Serve's block allocation after the plan (ServeStepPlanner::unserve): ServeStepBypass plus a deferral step.
+# Fold into ServeStepBypass once PR 222 lands.
+check ServeStepDeferW1 ServeStepDefer
+check ServeStepDeferW1Ticks ServeStepDefer
+check ServeStepDefer3 ServeStepDefer
+check ServeStepDefer4 ServeStepDefer
+check ServeStepDeferTicks ServeStepDefer
+check ServeStepDeferW3 ServeStepDefer
+check DeferAgePlusOneW1 ServeStepDefer BypassBound
+check DeferAgePlusOne ServeStepDefer BypassBound
+check DeferAgePlusOneTicks ServeStepDefer BypassBound
 check GroupedLayout3 GroupedLayout
 check GroupedLayout4 GroupedLayout
 check LocalMatch GroupedLayout VisitedKeys
@@ -377,14 +416,111 @@ check KvStitchShortHeal KvStitch HealingWindowCovered
 check KvStitchShortLeftHeal KvStitch HealingWindowCovered
 check KvStitchContaminate KvStitch ExactCacheUncontaminated
 check KvStitchNoQuarantine KvStitch QuarantinedIkvDisabled
+check ApproxStarts ApproxStarts
+check ApproxStartsIgnoreOwner ApproxStarts ApproxOwned
+check ApproxStartsIntoExact ApproxStarts ExactOnlyExact
+check ApproxStartsExactMode ApproxStarts ApproxOwned
+check ApproxStartsAnonymous ApproxStarts ApproxOwned
+check ApproxStartsRestitch ApproxStarts NoChainedStitch
 check ChunkedCommit ChunkedCommit
 check ChunkedCommit2 ChunkedCommit
 check ChunkedCommitLastOnly ChunkedCommit OkImpliesAllDone
 check ChunkedCommitEarlyTail ChunkedCommit SampleAfterChunks
 check ChunkedCommitNoDrain ChunkedCommit DrainedBeforeEncode
 check ChunkedCommitLateWrite ChunkedCommit NoWriteRace
+check VerifyWindowRing3 VerifyWindowRing
+check VerifyWindowRing4 VerifyWindowRing
+check VerifyWindowSyncPrevPos VerifyWindowRing SyncTargetResident
+check VerifyWindowSyncBeforePrune VerifyWindowRing GpuNoDanglingSlot
+check VerifyWindowOverPrune VerifyWindowRing NextStepWindowResident
+check VerifyWindowRingTrace VerifyWindowRingTrace
+check CardStartLease CardStartLease
+check CardStartLeaseHardPin CardStartLease NoFalseExhaustion
+check CardStartLeaseIgnoreLease CardStartLease LeasedProtectedWhenUnleasedSuffices
+check CardStartLeaseKeepOldTurns CardStartLease PriorTurnImmediatelyUnleased
+check CardStartLeaseAdmitStrips CardStartLease NoSavePreservesPriorTurnLease
+check CardStartLeaseLeaseEvery CardStartLease EveryOnlyNeverLeased
+check CardStartLeaseNoHold CardStartLease HeldLatestStartLeased
+check CardStartLeaseNoRefresh CardStartLease ReleasedStartLeasedForWindow
+check CardStartLeaseCancelKeeps CardStartLease CancelledCardNeverLeased
+check GpuStepTimeout GpuStepTimeout
+check GpuStepTimeoutEarlyReclaim GpuStepTimeout PinSafety
+check GpuStepTimeoutFastFailQueue GpuStepTimeout QueuedPreservedAcrossCompletedPinHold
+check GpuStepTimeoutLeakQueueOnError GpuStepTimeout QueuedFailedOnGpuErrorOrShutdown
+check GpuStepTimeoutBadQueuedCount GpuStepTimeout MetricsQueuedExact
+check KvPoolCap KvPoolCap
+check KvPoolCapLanesClamp KvPoolCap LanesUnclampedWhenCapFits
+check KvPoolCapStarveWindow KvPoolCap SlidingWindowUnlocked
+check KvPoolCapAdmitOverPool KvPoolCap QueuedAlwaysPoolSatisfiable
+check KvPoolCapDeferWithoutEvict KvPoolCap EvictBeforeDefer
+check KvPoolCapSubRolloverStranded KvPoolCap SubRolloverPaired
+check KvPoolCapHostOverride KvPoolCap
+check KvPoolCapIgnoreHostOverride KvPoolCap HostRetentionInsideBudget
+check KvPoolCapIgnoreHostOverrideCapped KvPoolCap HostRetentionInsideBudget
+# The two K/V slot classes at the code's carve, and what holds the window class (src/serve/block_cache.rs
+# release_superseded_turn_starts, INK_RELEASE_SUPERSEDED_STARTS). KvWindowPins and the KeepSuperseded witness run
+# at the production slot ratio with 16 window slots a start; the rest at a small capacity.
+check KvWindowPins KvWindowPins
+check KvWindowPinsSmall KvWindowPins
+check KvWindowPinsKeepSuperseded KvWindowPins WaitingCardKeepsNewestStart
+check KvWindowPinsSmallKeepSuperseded KvWindowPins WaitingCardKeepsNewestStart
+check KvWindowPinsUnbounded KvWindowPins ChainPinsBounded
+check KvWindowPinsReleaseAll KvWindowPins CompletedTurnKeepsItsStart
+check KvWindowPinsCancelReleases KvWindowPins CancelledTurnKeepsItsStart
+check ThinkCap ThinkCap
+check ThinkCapReach ThinkCap NoCapToolAnswerReached
+check ThinkCapReentryHole ThinkCap NoDeadThinkingAtStop
+check ThinkCapNestedCThinkFree ThinkCap BridgeCountedAsNeither
+check ThinkCapDraftBoundaryHole ThinkCap ThinkBanAndDraftExact
+check ThinkCapNoHalfCap ThinkCap ThinkBanAndDraftExact initial
+check ThinkCapThirdCap ThinkCap NoDeadThinkingAtStop
+check ThinkCapIgnoreBridgeLen ThinkCap NoDeadThinkingAtStop
+check ThinkCapClampLeBoundary ThinkCap ClampCountedOnlyOnThinking
+check ThinkCapFalseHitAtBoundary ThinkCap CapHitOnlyOnContinuedThinking
+check ThinkCapTinyMaxGenHole ThinkCap NoDeadThinkingAtStop
+check ThinkCapBridgeCounted ThinkCap BridgeCountedAsNeither
+check ThinkCapEagerClamp ThinkCap ClampCountedOnlyOnThinking
+check ThinkCapToolWithoutHit ThinkCap CapHitOnlyOnContinuedThinking
+check ThinkCapCloseNoMsgModel ThinkCap GrammarHeaderOnCloseDone
+check ThinkCapRewriteReach ThinkCap NoRewriteThenToolReached
+check ThinkCapPre224 ThinkCap ToolHeaderOffered
+check ThinkCapNoMarkerRewrite ThinkCap ToolHeaderOffered
+check ThinkCapNoHeaderMask ThinkCap HeaderIsNamePrefix
+# Spill write-behind (src/serve/block_cache.rs queue_spill .. commit_pending_spill, src/spill/writer.rs): the
+# scheduler pins, queues and never waits; the writer reads only pinned blocks.
+check SpillWriteBehind SpillWriteBehind
+check SpillWriteBehind2 SpillWriteBehind
+check SpillWriteBehindLive SpillWriteBehind
+check SpillWriteBehindEarlyUnpin SpillWriteBehind NoReuseWhileRead
+check SpillWriteBehindFlagCancel SpillWriteBehind NoReuseWhileRead
+check SpillWriteBehindSilentDrop SpillWriteBehind NoSilentLoss
+check SpillWriteBehindSyncWrite SpillWriteBehind SchedulerNeverWaits
+check SpillWriteBehindTrimAtQueue SpillWriteBehind ColdGivesWayOnlyToLanded
+check SpillWriteBehindUnbounded SpillWriteBehind QueueBounded
+check SpillWriteBehindNoDeadline SpillWriteBehind PendingSettles temporal
+# KV pool livelock escape: preempt and requeue (src/serve.rs preempt_for_pool, choose_preempt_victim).
+check PoolPreempt PoolPreempt
+check PoolPreempt3 PoolPreempt
+check PoolPreempt3Lanes PoolPreempt
+check PoolPreemptStall PoolPreempt
+check PoolPreemptStitch PoolPreempt
+check PoolPreemptFailVictim PoolPreempt FailOnlyAsLastResort
+check PoolPreemptResendPending PoolPreempt NoTokenTwice
+check PoolPreemptRestartReply PoolPreempt NoTokenTwice
+check PoolPreemptQueueBehind PoolPreempt QueueOrder
+check PoolPreemptDropRequeue PoolPreempt PreemptedResumes temporal
+check PoolPreemptResumeUnchecked PoolPreempt NoRequestFailed
+check PoolPreemptIgnoreClient PoolPreempt EscapeOnlyAtLivelock
+check PoolPreemptStitchDefer PoolPreempt NoFalseDeferral
 
-(( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
+(( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NAMES=$only_names TLC_EXCEPT_NAMES=$except_names TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
+for names_var in "$only_names" "$except_names"; do
+    [[ -n $names_var ]] || continue
+    IFS=, read -r -a requested_names <<< "$names_var"
+    for n in "${requested_names[@]}"; do
+        [[ $seen_names = *",$n,"* ]] || { echo >&2 "run_tlc.zsh: TLC_NAMES or TLC_EXCEPT_NAMES names $n, which is no check"; exit 1; }
+    done
+done
 if [[ -n $only ]]; then
     IFS=, read -r -a requested <<< "$only"
     for module in "${requested[@]}"; do

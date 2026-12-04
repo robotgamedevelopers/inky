@@ -28,6 +28,11 @@ type RungMetrics struct {
 	CardsPerHour            float64 `json:"cards_per_hour"`
 	Errors                  int     `json:"errors"`
 	Retries429              int     `json:"retries_429"`
+	ElapsedSeconds          float64 `json:"elapsed_seconds"`
+	TurnsCompleted          int     `json:"turns_completed"`
+	TurnsPerHour            float64 `json:"turns_per_hour"`
+	TurnP50Ms               float64 `json:"turn_p50_ms"`
+	TurnSamples             int     `json:"turn_samples"`
 }
 
 // KneeConfig controls deterministic lane-count knee selection.
@@ -142,9 +147,14 @@ func PickKnee(rungs []RungMetrics, cfg KneeConfig) (KneeResult, error) {
 func summaryRows(rungs []RungMetrics) [][]string {
 	sorted := append([]RungMetrics(nil), rungs...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Lanes < sorted[j].Lanes })
-	rows := [][]string{{"lanes", "total_tok_s", "per_lane_tok_s", "ttft_p50_ms", "ttft_p95_ms", "peak_memory_bytes", "cards_completed", "cards_per_hour", "errors", "retries_429", "ttft_samples", "peak_budget_estimate_bytes", "peak_rss_bytes", "min_headroom_bytes", "host_memory_bytes"}}
+	rows := [][]string{{"lanes", "total_tok_s", "per_lane_tok_s", "ttft_p50_ms", "ttft_p95_ms", "peak_memory_bytes", "cards_completed", "cards_per_hour", "errors", "retries_429", "ttft_samples", "peak_budget_estimate_bytes", "peak_rss_bytes", "min_headroom_bytes", "host_memory_bytes",
+		"turns_completed", "elapsed_seconds", "turns_per_hour", "turn_p50_ms", "turn_samples"}}
 	for _, r := range sorted {
 		p50, p95, memory, budget, rss, headroom, hostMem := "n/a", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a"
+		turnP50 := "n/a"
+		if r.TurnSamples > 0 {
+			turnP50 = fmt.Sprintf("%.1f", r.TurnP50Ms)
+		}
 		if r.TTFTSamples > 0 {
 			p50, p95 = fmt.Sprintf("%.1f", r.TTFTP50Ms), fmt.Sprintf("%.1f", r.TTFTP95Ms)
 		}
@@ -166,6 +176,8 @@ func summaryRows(rungs []RungMetrics) [][]string {
 			p50, p95, memory, strconv.Itoa(r.CardsCompleted), fmt.Sprintf("%.1f", r.CardsPerHour),
 			strconv.Itoa(r.Errors), strconv.Itoa(r.Retries429), strconv.Itoa(r.TTFTSamples), budget,
 			rss, headroom, hostMem,
+			strconv.Itoa(r.TurnsCompleted), fmt.Sprintf("%.6f", r.ElapsedSeconds), fmt.Sprintf("%.1f", r.TurnsPerHour),
+			turnP50, strconv.Itoa(r.TurnSamples),
 		})
 	}
 	return rows

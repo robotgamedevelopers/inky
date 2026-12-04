@@ -1,6 +1,6 @@
 # inky
 
-> The engine's full guide, written by its original author, Eris, for [inkling](https://github.com/Eriskii/erisinky), with the program renamed inky. The performance benchmarks are in [PERFORMANCE.md](PERFORMANCE.md), the design for many lanes is [DESIGN.md](DESIGN.md), and the work in progress is [ROADMAP.md](ROADMAP.md).
+> The engine's full guide, written by its original author, Eris, for [inkling](https://github.com/Eriskii/erisinky), with the program renamed inky. Results measured on real card work are in [PERFORMANCE.md](PERFORMANCE.md), the design for many lanes is [DESIGN.md](DESIGN.md), and the work in progress is [ROADMAP.md](ROADMAP.md).
 
 ## Target hardware and tuning
 
@@ -92,7 +92,7 @@ INKY_SERVE_KEY="$YOUR_SECRET" \
 | `--dspark PATH` | unset | DSpark drafter GGUF for speculative decoding; `--draft-k N` (3) sets draft tokens per verify step, 1 to 4 |
 | `--no-mpp` | off | Use the Metal 3 kernels instead of the Metal 4 tensor kernels |
 | `--spill-dir DIR` | unset | Optional NVMe SSD spill directory for LRU-evicted `ServeBlockCache` checkpoints (`--max-spill-bytes` caps disk usage) |
-| `--record-dir DIR` | unset | Optional private (`0700`) JSONL card-turn recording directory (`--record-max-bytes` caps per-file rotation) |
+| `--record-dir DIR` | unset | Optional private (`0700`) JSONL card-turn recording directory (`--record-max-bytes` caps per-file rotation); schema v2 also records the generated output, reasoning, token ids and sampling settings ([RECORD-FORMAT.md](RECORD-FORMAT.md)) |
 | `-n MAX` | 16384, or half of `-c` when `-c` is 16384 or less | Positive default reply budget for Chat Completions. Messages requires `max_tokens` in the request. |
 
 An unkeyed server binds only to loopback by default. A private non-loopback address requires `--key-env` or `--allow-unauthenticated-non-loopback`; public routable bind addresses are refused. If you pass `--key-env`, startup requires a usable key in the named variable.
@@ -101,7 +101,7 @@ An unkeyed server binds only to loopback by default. A private non-loopback addr
 
 Cache lookups and singleflight coalescing are scoped by `(credential, X-Inky-Namespace)`: workers sharing a fleet key reuse prefixes across cards, while requests presenting a different credential or distinct `X-Inky-Namespace` header ( up to 128 printable ASCII bytes) observe zero cross-principal hits or SSD restores. Pass `--isolate-cache` to isolate every request even under one shared key, or `--hide-cached-tokens` to report `0` in `cached_tokens` / `cache_read_input_tokens`. Both `/v1/chat/completions` and `/v1/messages` also accept an optional finite `loopcd_omega` in `[0, 4]` to override `--loopcd` per request (`0` disables LoopCD for that request).
 
-`GET /health` is available without a key. `GET /v1/models` lists `inkling-2-mini` and `inky/inkling-2-mini`. `POST /v1/messages` supports streaming, thinking effort mapping, and tool turns, and `POST /v1/messages/count_tokens` counts the rendered input without generating a reply. OpenAI-compatible clients can use `POST /v1/chat/completions` with `http://127.0.0.1:8096/v1` as their base URL, `stream_options.include_usage: true`, model `inkling-2-mini` or `inky/inkling-2-mini`, and the server key. On a cache hit, Messages reports reused prompt tokens in `cache_read_input_tokens` and Chat Completions reports them in `usage.prompt_tokens_details.cached_tokens`.
+`GET /health` is available without a key. `GET /v1/models` lists `inkling-2-mini` and `inky/inkling-2-mini`. Both report the served lane context as `context_length` and the longest reply as `max_output_tokens` (`-n`, or the context less 3 when pool sizing clamped the lane below it); each `/v1/models` entry also carries the same limits as `max_model_len`, `max_input_tokens`, `max_output_length`, `max_completion_tokens` and `limit: {context, output}`, and `/health` reports the commit the binary was built from as `build_sha` (`INKY_BUILD_SHA` at build time, else the checkout's `git rev-parse HEAD`, else `unknown`). A prompt too long for the lane is refused before any response starts, in the shape each harness compacts on: `/v1/messages` returns HTTP 400 `invalid_request_error` with `prompt is too long: N tokens > M maximum`, and `/v1/chat/completions` returns HTTP 400 with `error.code` `context_length_exceeded`, `error.type` `invalid_request_error`, `error.param` `messages` and OpenAI's `maximum context length is N tokens ... Please reduce the length of the messages` wording. On a lane of 8,192 tokens or more both keep at least 4,096 tokens (or all of a smaller `max_tokens`) for the reply: a budget that does not fit is clamped to what does, and a prompt that leaves less than that is refused rather than answered with a stub. A reply cut off by its token limit inside a tool call keeps the standard wire reason (`length` or `max_tokens`, or `tool_calls`/`tool_use` when an earlier call completed), is recorded with `finish_reason` `tool_call_dropped_at_length` (the wire reason in `generation_finish_reason`), and is counted as `tool_call_dropped_at_length` in `/health` and `tool_call_dropped_at_length_total` in `/metrics`. `POST /v1/messages` supports streaming, thinking effort mapping, and tool turns, and `POST /v1/messages/count_tokens` counts the rendered input without generating a reply. A Messages reply carries the model's thinking as `thinking` blocks (streamed as `thinking_delta` events, so a client sees a long think making progress); thinking blocks sent back in a history are ignored. OpenAI-compatible clients can use `POST /v1/chat/completions` with `http://127.0.0.1:8096/v1` as their base URL, `stream_options.include_usage: true`, model `inkling-2-mini` or `inky/inkling-2-mini`, and the server key. On a cache hit, Messages reports reused prompt tokens in `cache_read_input_tokens` and Chat Completions reports them in `usage.prompt_tokens_details.cached_tokens`.
 
 Both generation endpoints support automatic tool selection. Omit `tool_choice` or use `"auto"` for Chat Completions and `{"type":"auto"}` for Messages. When `tools` are supplied on a request, generated tool-call JSON bodies (`<|content_invoke_tool_json|>` through `<|end_message|>`) are constrained token-by-token by a byte-level RFC 8259 pushdown grammar (including declared parameter `required` keys and basic `properties` types) while ordinary text and thinking are sampled as the request's `temperature`, `top_k` and `top_p` ask. Requests that disable or force tools, disable parallel tool use, or supply custom stop strings (`stop` or `stop_sequences`) receive HTTP 400 before generation starts.
 
@@ -109,9 +109,9 @@ Both generation endpoints support automatic tool selection. Omit `tool_choice` o
 
 Each completed request logs its queue wait (`queue_ms`), prefill time (`prefill_ms`), decode time (`decode_ms`), and occupied lanes at admission (`lanes_busy_start`), records them in `--record-dir` JSONL entries, and exposes them on non-streaming responses via `X-Inky-Queue-Ms`, `X-Inky-Prefill-Ms`, and `X-Inky-Decode-Ms`. Once a minute, including idle periods, the server logs a time-weighted utilization summary (`lanes_busy_avg`, `input_tok_s`, `output_tok_s`, `queue_depth`).
 
-A recording directory keeps active `cards-YYYYMMDD.jsonl` files and their rotated `.jsonl.1` backups. Directory replay reads both. Requests with an `X-Inky-Card-Id` retain that identifier across turns. Anonymous requests receive a fresh single-turn ID, including after a recorder restart. The `--record-max-bytes` cap includes the terminating newline. An oversized row is dropped before rotation and increments `record_dropped` in `/health`.
+A recording directory keeps active `cards-YYYYMMDD.jsonl` files and their numbered rotated segments (`.jsonl.1`, `.jsonl.2`, and so on) without deleting older segments. Directory replay reads every segment. Requests with an `X-Inky-Card-Id` retain that identifier across turns. In default fast mode, a chat or messages request that sends `X-Inky-Card-Id` (the conversation id, on every turn, at most 128 bytes) with non-empty `tools` also resumes its own approximate saved work, within its auth namespace; auxiliary `X-Inky-Card-Id` requests without tools use exact starts only (recorded as `hit_side_call` or `miss_side_call`) without displacing the card's prior turn or lease, and requests without `X-Inky-Card-Id` or with a longer id use exact starts only. The card id separates honest clients sharing a key and namespace; it is not a security boundary between them. Anonymous requests receive a fresh single-turn ID, including after a recorder restart. The `--record-max-bytes` cap includes the terminating newline. An oversized row is dropped before rotation and increments `record_dropped` in `/health`.
 
-New recordings include `response.delivery_status`. A value of `written` means the server finished writing and flushing the response. A disconnect or write failure records `failed`. When the handler receives the completed generation, it also records `response.generation_finish_reason`, even if the final response write fails. The existing `status_code` and `finish_reason` continue to describe the overall request. Older recordings omit the new fields and their delivery outcome is unknown.
+New recordings include `response.delivery_status`, `response.headers_sent`, `response.request_id`, and optional `response.client_request_id` and `response.error_reason`. A `delivery_status` of `written` means the server finished writing and flushing the response, and `failed` marks a disconnect, write failure, or mid-stream error after `200 OK` SSE headers were sent. `response.headers_sent` is `true` if and only if the HTTP response status and headers were written and flushed to the socket before completion or cancellation, and `false` otherwise. `response.request_id` records the monotonic server ordinal echoed in `X-Inky-Request-Id` and `"inky_request_id"`. When a request sends a valid `X-Client-Request-Id` (`1..=128` printable ASCII bytes after trimming outer spaces), `response.client_request_id` records it; absent or invalid values are omitted. `response.error_reason` records the diagnostic message on rejected (`400`, `413`, `429`, `503`), `500`, and `response_timeout` rows, and is omitted on plain `499` client-close cancellations. When the handler receives the completed generation, it also records `response.generation_finish_reason`, even if the final response write fails. The existing `status_code` and `finish_reason` continue to describe the overall request. Older recordings omit the new fields and their delivery outcome is unknown.
 
 The server accepts at most `--lanes` plus `--queue` generation jobs at a time, up to the 512-connection limit. Each job holds its slot from before rendering until the scheduler finishes or discards it. Generation allows up to `max(effective_lanes, 4)` concurrent prompt processors, where `effective_lanes` is the memory-clamped lane count (`max_admitted_lanes` in `/health`; for example, 64 concurrent prompt processors on a 64-lane server, or 4 on a 1–4 lane server). Token counting (`/v1/messages/count_tokens`) uses one dedicated `count_preprocess` slot independent of generation admission and rendering. When a generation or count processor is unavailable, the server returns HTTP 429 with `Retry-After: 5`. Wait at least that many seconds before retrying.
 
@@ -143,16 +143,9 @@ ANTHROPIC_API_KEY="$INKY_SERVE_KEY" \
 A from-scratch inference engine for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active MoE)
 on Apple M5 Macs: Rust host + hand-fused Metal kernels, reading the LM Studio GGUF directly (zero-copy mmap).
 
-## Results (Apple M5 Pro, 48 GB, `Inkling-2-Mini-Q4_K_M.gguf`, greedy)
+## Results
 
-| | LM Studio runtime (llama.cpp 2.80.1) | llama.cpp master | **inky** | speedup vs LM Studio |
-|---|---:|---:|---:|---:|
-| decode, short context | 33.1 tok/s | 32.7 tok/s | **63.0 tok/s** | **1.90x** |
-| decode @ 2.4K context | 31.7 tok/s | – | **58.2 tok/s** | **1.84x** |
-| prefill, 2394-token prompt | 381 tok/s | 409 tok/s (pp2048) | **2200 tok/s** | **5.8x** |
-
-LM Studio numbers are from its own bundled `llama-server` (same machine, same file). Sampling mode (`--temp > 0`)
-costs ~3% vs greedy (one CPU round trip per token).
+Correct cards per hour on real coding cards: see [PERFORMANCE.md](PERFORMANCE.md).
 
 **Correctness.** Logits are checked against llama.cpp (`tools/ref_logits.cpp` dumps the reference; `tests/ci.sh` enforces exact argmax agreement and worst KL <= 0.01 via `inky check`):
 58/58 argmax agreement on the short prompt's decode path, 24/24 across the checked positions after a batched
@@ -190,7 +183,7 @@ Inkling 2 Mini is not a standard transformer. Per token: 24 physical layers, of 
 ## How it is fast
 
 Decode is memory-bound: ~3.2 GB of weights per token (top-8 experts x 48 layer executions + a 380 MB lm_head), so the
-floor at the measured ~290 GB/s is ~11 ms/token. The engine runs at ~15.9 ms; llama.cpp at ~30 ms.
+floor at the measured ~290 GB/s is ~11 ms/token.
 
 - **Everything stays on the GPU.** One command buffer per token (~530 dependent dispatches), no CPU round trips: routing/top-k,
   attention split-combine, norms and argmax run on the GPU; greedy decoding chains tokens GPU-to-GPU with two steps in
@@ -220,7 +213,7 @@ floor at the measured ~290 GB/s is ~11 ms/token. The engine runs at ~15.9 ms; ll
     prompt length (`Engine::prepare`), so the first-use cost stays out of the prefill; in a chat, a large paste pays it (~2%).
   Process footprint beyond the weights: ~0.38 GB for a short chat (was 3.6 GB), 1.6 GB at the peak of a 2.4K-token prefill.
 - **Prefill on the M5 neural accelerators** (MetalPerformancePrimitives `matmul2d`, the whole prompt as one batch up to 4096
-  tokens). What made it 2x faster again (1085 -> 2200 tok/s), roughly in order of size:
+  tokens). What sped it up, roughly in order of size:
   - *One tile shape for every GEMM, one tensor op per simdgroup.* A threadgroup stages a 64-row x 32-k weight tile per k-step
     (dequantized to fp16, double-buffered) and each of its simdgroups runs its own `matmul2d` on its own 16 tokens, activations
     streamed as fp16 from device memory, accumulators in registers: ~30 TFLOPs of the ~33 the hardware does with no dequant at

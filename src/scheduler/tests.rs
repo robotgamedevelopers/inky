@@ -1165,6 +1165,12 @@ type ScriptStep<'a> = (&'a [(usize, Scripted)], Option<u64>);
 /// `charge` is the step time to charge, `None` for a step that failed before charging. Returns
 /// the largest run of consecutive bypasses.
 fn scripted_bypass_run(w: u32, share: u32, budget: usize, steps: &[ScriptStep]) -> u32 {
+    scripted_bypass_run_aligned(w, share, budget, 0, steps)
+}
+
+/// The same run with a block alignment (serve passes 64). Prefillers start inside a block on odd
+/// lanes, so minimum spans differ by lane.
+fn scripted_bypass_run_aligned(w: u32, share: u32, budget: usize, align: usize, steps: &[ScriptStep]) -> u32 {
     const N: usize = 4;
     let mut p = ServeStepPlanner::new(N, w).with_prefill_share(share);
     let mut live = [false; N];
@@ -1178,7 +1184,7 @@ fn scripted_bypass_run(w: u32, share: u32, budget: usize, steps: &[ScriptStep]) 
             let decoding = matches!(lane, Scripted::Decode | Scripted::HeldDecode);
             inputs[i] = ServeLaneInput {
                 runnable: matches!(lane, Scripted::Prefill | Scripted::Decode),
-                n_past: if decoding { 64 } else { 0 },
+                n_past: if decoding { 64 } else if align > 0 && i % 2 == 1 { 7 * i } else { 0 },
                 pf_end: if decoding { 64 } else { 100_000 },
                 has_pending_decode: decoding,
             };
@@ -1192,7 +1198,7 @@ fn scripted_bypass_run(w: u32, share: u32, budget: usize, steps: &[ScriptStep]) 
         }
         live = now;
         let mut served = [false; N];
-        match p.plan_and_begin_step(&inputs, budget, 0) {
+        match p.plan_and_begin_step(&inputs, budget, align) {
             Some(ServeStepPlan::Decode(ids)) => ids.into_iter().for_each(|i| served[i] = true),
             Some(ServeStepPlan::Prefill(spans)) => spans.into_iter().for_each(|(i, _, _)| served[i] = true),
             None => {}
@@ -1250,6 +1256,21 @@ fn held_back_lane_cannot_return_at_w_against_a_waiting_lane() {
 /// never under-counts.
 #[test]
 fn serve_step_bypass_bound_holds_under_random_holds_and_arrivals() {
+    random_holds_and_arrivals_stay_within_w(4, 0);
+}
+
+/// The same with serve's block alignment, at every kind of budget the server accepts for four
+/// lanes: one token per lane, under one block, one block and a part (the budgets where c2a26ce's
+/// aligned step left the second prefiller at the ceiling to a 17th bypass), two blocks and a part,
+/// and room for every lane's block.
+#[test]
+fn serve_step_bypass_bound_holds_with_block_alignment_at_every_budget() {
+    for budget in [4, 48, 64, 101, 104, 117, 130, 200, 4096] {
+        random_holds_and_arrivals_stay_within_w(budget, 64);
+    }
+}
+
+fn random_holds_and_arrivals_stay_within_w(budget: usize, align: usize) {
     use Scripted::*;
     for (w, share, seed) in [2u32, 3, 16].into_iter().flat_map(|w| [(w, 0u32, 1u64), (w, 35, 2), (w, 60, 3), (w, 100, 4)]) {
         let mut seed = seed;
@@ -1273,8 +1294,48 @@ fn serve_step_bypass_bound_holds_under_random_holds_and_arrivals() {
             steps.push((lanes.iter().enumerate().filter_map(|(i, l)| l.map(|l| (i, l))).collect::<Vec<_>>(), charge));
         }
         let borrowed: Vec<ScriptStep> = steps.iter().map(|(l, c)| (l.as_slice(), *c)).collect();
-        assert!(scripted_bypass_run(w, share, 4, &borrowed) <= w, "W {w} share {share}");
+        assert!(
+            scripted_bypass_run_aligned(w, share, budget, align, &borrowed) <= w,
+            "W {w} share {share} budget {budget} align {align}"
+        );
     }
+}
+
+/// The constructed case: W = 16, the tick policy, one decoder and two prefillers that reach the
+/// ceiling together, and a step budget of one block and a part (104 tokens, 64-token blocks).
+/// c2a26ce gave the first prefiller its block and made the second wait: a 17th bypass in a row.
+/// Both are owed this step. The first takes its block, the second what is left (a part-block
+/// span), and its next span stops at the block boundary.
+#[test]
+fn two_prefillers_at_the_ceiling_are_both_served_when_one_block_fits() {
+    const W: u32 = 16;
+    let mut p = ServeStepPlanner::new(3, W);
+    for i in 0..3 {
+        p.on_admit(i);
+    }
+    let mut inputs = [
+        ServeLaneInput { runnable: true, n_past: 128, pf_end: 128, has_pending_decode: true },
+        ServeLaneInput { runnable: true, n_past: 64, pf_end: 8_000, has_pending_decode: false },
+        ServeLaneInput { runnable: true, n_past: 64, pf_end: 8_000, has_pending_decode: false },
+    ];
+    for _ in 0..W {
+        assert_eq!(p.plan_and_begin_step(&inputs, 104, 64), Some(ServeStepPlan::Decode(vec![0])));
+        inputs[0].n_past += 1;
+        inputs[0].pf_end += 1;
+        p.complete_step();
+    }
+    assert_eq!((p.wait_ticks(1), p.wait_ticks(2)), (W, W), "both prefillers are at the ceiling");
+    let plan = p.plan_and_begin_step(&inputs, 104, 64);
+    assert_eq!(plan, Some(ServeStepPlan::Prefill(vec![(1, 64, 64), (2, 64, 40)])));
+    p.complete_step();
+    assert_eq!((p.wait_ticks(1), p.wait_ticks(2)), (0, 0), "neither was passed over a 17th time");
+    assert!((0..3).all(|i| p.wait_ticks(i) <= W));
+    // The lane left inside a block realigns: its next span stops at the boundary.
+    inputs[1].n_past += 64;
+    inputs[2].n_past += 40;
+    inputs[0].runnable = false;
+    let plan = p.plan_and_begin_step(&inputs, 104, 64);
+    assert_eq!(plan, Some(ServeStepPlan::Prefill(vec![(1, 128, 64), (2, 104, 24)])));
 }
 
 /// Stella Codex's three-lane W = 1 counterexample on 15d7e83 (TLC's `BypassOldRuleW1`): the
@@ -1348,14 +1409,311 @@ fn arrivals_first_overrun(budget: usize) -> Option<(usize, usize, u32)> {
     None
 }
 
-/// Stella Codex's re-review of d4d5544: with `INK_CHUNK=32` and 64 lanes a prefill step cannot
-/// give each urgent prefiller its token, and lane 48 is bypassed 17 times in a row. The bound
-/// is scoped to a budget that covers every lane (`BypassSmallBudget` in ServeStepBypass.tla),
-/// and serve refuses more lanes than its chunk (`check_lanes_within_chunk`). At a budget of 64
-/// the same workload stays within W.
+/// Stella Codex's re-review of d4d5544. The bound holds when the budget covers one token for
+/// every runnable lane, aligned or not (`BypassSmallBudget` in ServeStepBypass.tla is the witness
+/// below that); serve refuses more lanes than its chunk (`check_lanes_within_chunk`). A budget of
+/// 32 is below the 64 lanes, and lane 48 is bypassed 17 times. A budget of 64 is one token per
+/// lane and one block: c2a26ce's aligned step served one prefiller per step there and bypassed
+/// lane 17 seventeen times; the owed lanes now share the block. A budget of 4096 gives every
+/// prefiller a block.
 #[test]
 fn chunk_smaller_than_the_lanes_is_outside_the_bypass_bound() {
     assert_eq!(arrivals_first_overrun(32), Some((18, 48, 17)));
     assert_eq!(arrivals_first_overrun(64), None);
+    assert_eq!(arrivals_first_overrun(104), None);
     assert_eq!(arrivals_first_overrun(4096), None);
+}
+
+fn decoding() -> ServeLaneInput {
+    ServeLaneInput { runnable: true, n_past: 100, pf_end: 100, has_pending_decode: true }
+}
+
+fn prefilling() -> ServeLaneInput {
+    ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 16, has_pending_decode: false }
+}
+
+/// A lane the planner picks but serve then leaves unserved (its `ensure_span_blocks` hit pool
+/// pressure) keeps its place in line: the next plan that picks it lists it first, so serve offers
+/// it blocks before the lanes that ran. Its counter stays as the plan left it.
+#[test]
+fn a_lane_left_unserved_is_listed_first_until_a_step_serves_it() {
+    let mut p = ServeStepPlanner::new(3, 4);
+    for i in 0..3 {
+        p.on_admit(i);
+    }
+    let dec = [decoding(); 3];
+    assert_eq!(p.plan_and_begin_step(&dec, 4096, 64), Some(ServeStepPlan::Decode(vec![0, 1, 2])));
+    p.unserve(2);
+    p.complete_step();
+    assert!(p.is_owed(2));
+    assert_eq!(p.wait_ticks(2), 0, "the pool held it back, not the planner: no bypass is counted");
+    // Pool-deferred, it sits the next step out and stays owed.
+    let held = [decoding(), decoding(), ServeLaneInput { runnable: false, ..decoding() }];
+    assert_eq!(p.plan_and_begin_step(&held, 4096, 64), Some(ServeStepPlan::Decode(vec![0, 1])));
+    p.complete_step();
+    assert!(p.is_owed(2));
+    // Woken, it is offered blocks first; once a step serves it, the order is the planner's again.
+    assert_eq!(p.plan_and_begin_step(&dec, 4096, 64), Some(ServeStepPlan::Decode(vec![2, 0, 1])));
+    p.complete_step();
+    assert!(!p.is_owed(2));
+    assert_eq!(p.plan_and_begin_step(&dec, 4096, 64), Some(ServeStepPlan::Decode(vec![0, 1, 2])));
+    p.complete_step();
+    assert_eq!(p.defer_stats(), DeferStats { unserved_prefill: 0, unserved_decode: 1, owed_first_plans: 1 });
+}
+
+/// Prefill spans keep their lengths; only their order changes, and two owed lanes keep the order
+/// they were left unserved in.
+#[test]
+fn owed_prefill_spans_go_first_oldest_first() {
+    let mut p = ServeStepPlanner::new(3, 4);
+    for i in 0..3 {
+        p.on_admit(i);
+    }
+    let pf = [ServeLaneInput { pf_end: 64, ..prefilling() }; 3];
+    let spans = |plan: Option<ServeStepPlan>| match plan {
+        Some(ServeStepPlan::Prefill(s)) => s,
+        other => panic!("expected prefill, got {other:?}"),
+    };
+    assert_eq!(spans(p.plan_and_begin_step(&pf, 4096, 64)), vec![(0, 0, 64), (1, 0, 64), (2, 0, 64)]);
+    p.unserve(2);
+    p.unserve(1);
+    p.unserve(1); // a second call for the same lane in the same step changes nothing
+    p.complete_step();
+    assert_eq!(spans(p.plan_and_begin_step(&pf, 4096, 64)), vec![(2, 0, 64), (1, 0, 64), (0, 0, 64)]);
+    p.unserve(1);
+    p.complete_step();
+    assert!(!p.is_owed(2) && p.is_owed(1));
+    assert_eq!(spans(p.plan_and_begin_step(&pf, 4096, 64)), vec![(1, 0, 64), (0, 0, 64), (2, 0, 64)]);
+    p.complete_step();
+    assert_eq!(p.defer_stats(), DeferStats { unserved_prefill: 3, unserved_decode: 0, owed_first_plans: 2 });
+}
+
+/// `unserve` only touches a lane the current plan picked, and a finished, cancelled or readmitted
+/// lane is not owed.
+#[test]
+fn unserve_ignores_lanes_outside_the_step() {
+    let mut p = ServeStepPlanner::new(2, 4);
+    p.on_admit(0);
+    p.on_admit(1);
+    let idle = ServeLaneInput { runnable: false, n_past: 0, pf_end: 0, has_pending_decode: false };
+    p.plan_and_begin_step(&[decoding(), idle], 4096, 64);
+    p.unserve(1);
+    assert!(!p.is_owed(1));
+    assert_eq!(p.wait_ticks(1), 0);
+    assert_eq!(p.state(1), LaneState::Ready);
+    p.complete_step();
+    assert_eq!(p.state(0), LaneState::Ready);
+    p.unserve(0);
+    assert!(!p.is_owed(0), "outside a step nothing is unserved");
+    assert_eq!(p.defer_stats(), DeferStats::default());
+
+    p.plan_and_begin_step(&[decoding(), decoding()], 4096, 64);
+    p.unserve(0);
+    p.unserve(1);
+    p.complete_step();
+    assert!(p.is_owed(0) && p.is_owed(1));
+    p.on_finish(0);
+    assert!(p.request_cancel(1));
+    assert!(!p.is_owed(0) && !p.is_owed(1));
+}
+
+/// Serve picks a lane of one class, leaves it unserved and wakes it at once, step after step. The
+/// always-runnable lane of the other class must still run within `W` steps (BypassBound in
+/// specs/ServeStepDefer.tla). Restoring the deferred lane's age plus one (6ee65d2) let a decoder
+/// tie a prefiller at `W`, and the tie goes to decode: `W + 1`.
+fn other_class_bypasses(w: u32, share: u32) -> (u32, u32) {
+    let mut p = ServeStepPlanner::new(2, w).with_prefill_share(share);
+    p.on_admit(0);
+    p.on_admit(1);
+    let inputs = [decoding(), prefilling()];
+    if share > 0 {
+        // One share-selected prefill step charged at the cap: the share now prefers decode.
+        assert!(matches!(p.plan_and_begin_step(&inputs, 4096, 64), Some(ServeStepPlan::Prefill(_))));
+        p.charge_step(SHARE_CHARGE_CAP_US);
+        p.complete_step();
+    }
+    let (mut bypassed, mut max_wait) = (0u32, 0u32);
+    while let ServeStepPlan::Decode(lanes) = p.plan_and_begin_step(&inputs, 4096, 64).unwrap() {
+        assert_eq!(lanes, vec![0]);
+        p.unserve(0); // its block was not there: no GPU step, no charge
+        bypassed += 1;
+        max_wait = max_wait.max(p.wait_ticks(1));
+        p.complete_step();
+        assert!(bypassed <= 4 * w + 4, "the prefiller never ran");
+    }
+    (bypassed, max_wait)
+}
+
+#[test]
+fn a_lane_unserved_every_step_does_not_hold_the_other_class_past_w() {
+    for (w, share) in [(1u32, 0u32), (2, 0), (4, 0), (16, 0), (16, 60)] {
+        let (bypassed, max_wait) = other_class_bypasses(w, share);
+        assert!(
+            bypassed <= w && max_wait <= w,
+            "W={w} share={share}: bypassed {bypassed} steps, wait_ticks {max_wait}"
+        );
+    }
+}
+
+/// Steady pool pressure: six prefillers and two decoders, and the pool lets one prefill span
+/// through per step; serve leaves the rest unserved and wakes them at once. Deferral is the pool's
+/// doing, so it must not move GPU time: prefill keeps its configured share (60%), decode is never
+/// held more than one step, and the prefillers take turns. 6ee65d2 counted each deferral as a
+/// bypass, the prefillers sat at `W` and the ceiling forced prefill to 84.5% of step time.
+#[test]
+fn steady_pool_pressure_keeps_the_prefill_share() {
+    const W: u32 = 16;
+    const NPF: usize = 6;
+    let n = NPF + 2;
+    let mut p = ServeStepPlanner::new(n, W).with_prefill_share(60);
+    let mut inputs = vec![ServeLaneInput { pf_end: 1 << 26, ..prefilling() }; n];
+    for i in 0..n {
+        p.on_admit(i);
+    }
+    for input in &mut inputs[NPF..] {
+        *input = decoding();
+    }
+    let (mut pf_us, mut dec_us) = (0u64, 0u64);
+    let mut served = [0u64; NPF];
+    let (mut dec_gap, mut max_dec_gap, mut max_wait) = (0u32, 0u32, 0u32);
+    for _ in 0..6000 {
+        match p.plan_with_prefill_limit(&inputs, 4096, 64, 1024).0.unwrap() {
+            ServeStepPlan::Prefill(spans) => {
+                let (first, _, t) = spans[0];
+                inputs[first].n_past += t;
+                served[first] += 1;
+                for &(i, _, _) in &spans[1..] {
+                    p.unserve(i);
+                }
+                p.charge_step(100_000);
+                pf_us += 100_000;
+                dec_gap += 1;
+                max_dec_gap = max_dec_gap.max(dec_gap);
+            }
+            ServeStepPlan::Decode(_) => {
+                p.charge_step(10_000);
+                dec_us += 10_000;
+                dec_gap = 0;
+            }
+        }
+        max_wait = (0..n).map(|i| p.wait_ticks(i)).fold(max_wait, u32::max);
+        p.complete_step();
+    }
+    let share = 100.0 * pf_us as f64 / (pf_us + dec_us) as f64;
+    assert!((59.0..=61.0).contains(&share), "prefill took {share:.1}% of step time, configured 60%");
+    assert_eq!(max_dec_gap, 1, "decode held {max_dec_gap} steps in a row");
+    assert!(max_wait <= W, "wait_ticks {max_wait}");
+    let (lo, hi) = (served.iter().min().unwrap(), served.iter().max().unwrap());
+    assert!(hi - lo <= 1, "prefillers do not take turns: {served:?}");
+    assert!(p.defer_stats().owed_first_plans > 0);
+}
+
+/// When a step's token budget or `contended_prefill_limit` cannot fit all same-class lanes at equal
+/// `wait_ticks`, an owed lane wins the equal-age tie over a lane that just ran, rather than being
+/// truncated out of `picked` or starved of leftover prefill tokens.
+#[test]
+fn owed_lanes_win_equal_age_ties_under_step_budget_caps() {
+    // 1. Decode budget cap: 3 decoders, step 1 picks [0, 1, 2] and leaves lane 2 unserved;
+    //    step 2 with budget 2 at equal wait_ticks (0) must include owed lane 2 -> [2, 0].
+    let mut p = ServeStepPlanner::new(3, 4);
+    for i in 0..3 {
+        p.on_admit(i);
+    }
+    let dec = [decoding(); 3];
+    assert_eq!(p.plan_and_begin_step(&dec, 3, 64), Some(ServeStepPlan::Decode(vec![0, 1, 2])));
+    p.unserve(2);
+    p.complete_step();
+    assert_eq!(p.plan_and_begin_step(&dec, 2, 64), Some(ServeStepPlan::Decode(vec![2, 0])));
+    p.complete_step();
+    assert!(!p.is_owed(2));
+    assert_eq!(p.defer_stats(), DeferStats { unserved_prefill: 0, unserved_decode: 1, owed_first_plans: 1 });
+
+    // 2. Contended prefill cap (`INK_PREFILL_STEP_CAP`): 2 prefillers + 1 decoder with share 60%.
+    //    Step 1 (cap 256) gives lane 0 192 tokens and lane 1 64 tokens, then leaves lane 1 unserved.
+    //    Step 2 (cap 256) at equal wait_ticks (0) must give owed lane 1 the 192 tokens and lane 0 64;
+    //    and if cap is 64 (room for 1 prefiller), owed lane 1 is picked rather than excluded.
+    let mut p2 = ServeStepPlanner::new(3, 4).with_prefill_share(60);
+    for i in 0..3 {
+        p2.on_admit(i);
+    }
+    let mut inputs = [prefilling(), prefilling(), decoding()];
+    assert_eq!(
+        p2.plan_with_prefill_limit(&inputs, 4096, 64, 256).0,
+        Some(ServeStepPlan::Prefill(vec![(0, 0, 192), (1, 0, 64)]))
+    );
+    inputs[0].n_past = 192;
+    p2.unserve(1);
+    p2.complete_step();
+    assert_eq!(
+        p2.plan_with_prefill_limit(&inputs, 4096, 64, 256).0,
+        Some(ServeStepPlan::Prefill(vec![(1, 0, 192), (0, 192, 64)]))
+    );
+    p2.unserve(1);
+    p2.complete_step();
+    assert_eq!(
+        p2.plan_with_prefill_limit(&inputs, 4096, 64, 64).0,
+        Some(ServeStepPlan::Prefill(vec![(1, 0, 64)]))
+    );
+    p2.complete_step();
+    assert!(!p2.is_owed(1));
+}
+
+/// A request serve preempted under pool pressure and admitted again takes the age its old lane had
+/// (`unserve`, then `wait_ticks`), capped at `W - 1` like any lane that sat out (`Rested` in
+/// specs/ServeStepBypass.tla): it runs within two steps, not `W + 1` steps behind the decoder again.
+#[test]
+fn resumed_lane_takes_the_age_and_owed_place_of_the_lane_it_left() {
+    const W: u32 = 4;
+    let mut p = ServeStepPlanner::new(2, W);
+    p.on_admit(0);
+    p.on_admit(1);
+    let prefill = ServeLaneInput { runnable: true, n_past: 0, pf_end: 1 << 16, has_pending_decode: false };
+    let decode = ServeLaneInput { runnable: true, n_past: 100, pf_end: 100, has_pending_decode: true };
+    let free = ServeLaneInput { runnable: false, n_past: 0, pf_end: 0, has_pending_decode: false };
+    // (1) A non-picked deferred lane at age W preempted for another keeps age capped at W - 1 (`Rested`).
+    for _ in 0..W {
+        assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Decode(_))));
+        p.complete_step();
+    }
+    let (age, owed) = (p.wait_ticks(0), p.is_owed(0));
+    assert_eq!((age, owed), (W, false));
+    p.on_finish(0);
+    assert_eq!(p.state(0), LaneState::Finished, "the lane is free for the next admission");
+    for _ in 0..3 {
+        assert!(matches!(p.plan_and_begin_step(&[free, decode], 4096, 64), Some(ServeStepPlan::Decode(_))));
+        p.complete_step();
+    }
+    p.on_admit(0);
+    assert_eq!(p.wait_ticks(0), 0);
+    p.restore_preempted(0, age, owed);
+    assert_eq!(p.wait_ticks(0), W - 1);
+    assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Decode(_))));
+    p.complete_step();
+    assert!(matches!(p.plan_and_begin_step(&[prefill, decode], 4096, 64), Some(ServeStepPlan::Prefill(_))));
+    // A lane that is not `Ready` (here in the step) is left alone.
+    p.restore_preempted(0, 2, true);
+    assert_eq!((p.wait_ticks(0), p.is_owed(0)), (0, false));
+    p.complete_step();
+
+    // (2) A picked lane left unserved (`owed`) and preempted restores its `owed` place in line on its new lane.
+    let mut p2 = ServeStepPlanner::new(2, W);
+    p2.on_admit(0);
+    p2.on_admit(1);
+    assert_eq!(
+        p2.plan_with_prefill_limit(&[prefill, prefill], 128, 64, 64).0,
+        Some(ServeStepPlan::Prefill(vec![(0, 0, 64), (1, 0, 64)]))
+    );
+    p2.unserve(1);
+    let (age2, owed2) = (p2.wait_ticks(1), p2.is_owed(1));
+    assert_eq!((age2, owed2), (0, true));
+    p2.on_finish(1);
+    p2.complete_step();
+    p2.on_admit(1);
+    p2.restore_preempted(1, age2, owed2);
+    assert!(p2.is_owed(1));
+    assert_eq!(
+        p2.plan_with_prefill_limit(&[prefill, prefill], 64, 64, 64).0,
+        Some(ServeStepPlan::Prefill(vec![(1, 0, 64)]))
+    );
+    p2.complete_step();
 }

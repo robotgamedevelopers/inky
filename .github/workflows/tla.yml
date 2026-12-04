@@ -1,0 +1,59 @@
+name: tla
+# The code is bound to the model or the model does not count (Glenn): every TLA+ trace check, and every TLC model
+# check and reversed witness that fits, runs on every pull request and every push to main and sprint-bench/fast, next
+# to ci.yml's unit tests. No branch filter on pull_request: every pull request gets the whole tier.
+# Each matrix part is one job of two minutes or less on a GitHub-hosted 4-core Linux runner; a part that outgrows that
+# is split, never given a longer budget (each model-NAME is one heavy model alone, with a TLC worker per core). The
+# exhaustive models too slow for any two-minute job (layout-nightly: PrefixTree full and StartTails3; scheduler: the
+# CacheScheduler models) run in .github/workflows/nightly.yml. scripts/check-tla-tiers.sh, run here per pull request,
+# proves every check and mutant sits in exactly one of the two tiers.
+# GitHub-hosted, never self-hosted: inky is public, and .github/workflows/runner-trust.yml fails any pull request that
+# could start a self-hosted job. The trace scripts build their Rust with rustc alone (no Metal), so Linux runs them.
+on:
+  push:
+    branches: [main, sprint-bench/fast]
+  pull_request:
+permissions:
+  contents: read
+# As in ci.yml: a new push to a pull request cancels its run in progress; each branch push has a group of its own
+# (the run id), so no push run is cancelled or superseded.
+concurrency:
+  group: tla-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  tla:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [memmode, grouped, blocks, blocks-layout, blocks-wide, blocks-bypass, blocks-thinkcap, model-PrefixTreeFast, model-PrefixTreeEvictFast, model-ServeStepBypassW3, model-SparseTopk4, model-CardStartLease, trace-memmode, trace-blockbook, trace-cache, trace-scheduler, trace-poisongate, trace-serve-step, trace-serve-cache, trace-serve-ownership, trace-sparsetopk, trace-kv-stitch, trace-thinkcap]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      # The pinned tla2tools.jar (this repository's tla-tools-fdffef24 release asset), kept across runs;
+      # check-tla.sh still checks its SHA-256 every time.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/inky-tla
+          key: tla2tools-fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable 1.98.1
+        with:
+          toolchain: 1.98.1
+      - name: TLA ${{ matrix.part }}
+        run: TLA_JAR_CACHE="$HOME/.cache/inky-tla" scripts/check-tla.sh ${{ matrix.part }}
+  # Every TLA check and trace mutant sits in exactly one part of this workflow or nightly.yml, and none in ci.yml; the
+  # self-test plants a dropped check, a dropped mutant, an unwired trace script, a doubled part and a TLA part in
+  # ci.yml, and needs each red. CPU only: ruby parses the workflows, no Java.
+  tla-tiers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: TLA tier coverage
+        run: |
+          scripts/check-tla-tiers.sh
+          scripts/check-tla-tiers.sh --self-test

@@ -20,12 +20,22 @@
 \* Budget allows). The bound is a theorem only for Budget >= N, which serve enforces (it refuses
 \* more lanes than the chunk); `BypassSmallBudget` is the witness that it fails below that.
 \*
+\* Block alignment does not change the rule. serve slices prefill into whole spans (one 64-token
+\* block, or less to reach a boundary or the prompt's end), and a step of B tokens holds at most
+\* B \div 64 of them. The reserved (owed) prefillers are served all the same: whole spans go out
+\* only while a token stays for every owed lane behind, and an owed lane left without one takes a
+\* part-block span of at least a token. So an aligned prefill step is still some `Prefix(pf, k)`
+\* with k covering the reserved lanes, and the bound needs no block-sized budget, only Budget >= N.
+\*
 \* Bug selects a reversed witness; each is one change against the code:
 \*   "old_rule"     15d7e83: counter saturates at W, reservation at W only, stale ages kept
 \*   "no_reserve"   the exact counter without the W - 1 reservation (widening alone)
 \*   "stale_age"    no cap at W - 1 on lanes that sit out a step
 \*   "never_preempt" no prefill ceiling: prefill only when the share is owed (starves prefill)
 \*   "share_over_ceiling" the share ignores a decoder at W (starves decode)
+\*   "aligned_wait" c2a26ce: whole spans only, and an owed lane without one waits. The step funds
+\*                  one whole span (a budget of one block and a part, 104 tokens), so of two
+\*                  prefillers that reach W together the second is passed over a W + 1st time
 EXTENDS Integers, FiniteSets
 
 CONSTANTS N, W, Budget, Share, Backpressure, Bug
@@ -33,7 +43,8 @@ ASSUME /\ N \in Nat /\ N >= 1
        /\ W \in Nat /\ W >= 1
        /\ Budget \in Nat /\ Budget >= 1
        /\ Share \in BOOLEAN /\ Backpressure \in BOOLEAN
-       /\ Bug \in {"none", "old_rule", "no_reserve", "stale_age", "never_preempt", "share_over_ceiling"}
+       /\ Bug \in {"none", "old_rule", "no_reserve", "stale_age", "never_preempt", "share_over_ceiling",
+                  "aligned_wait"}
 
 Lanes == 1..N
 Min(a, b) == IF a < b THEN a ELSE b
@@ -101,6 +112,7 @@ Plan ==
                          reserveAt == IF Bug \notin {"old_rule", "no_reserve"} /\ dw + 1 >= W THEN W - 1 ELSE W
                          reserved == {l \in pf : wait[l] >= reserveAt}
                      IN  IF decode THEN chosen = Prefix(dec, Budget)
+                         ELSE IF Bug = "aligned_wait" THEN chosen = Prefix(pf, 1)
                          ELSE \E k \in Max(1, Min(Cardinality(reserved), Budget))..Min(Cardinality(pf), Budget) :
                                   chosen = Prefix(pf, k)
              /\ wait'   = [l \in Lanes |-> IF l \in chosen THEN 0

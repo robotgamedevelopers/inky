@@ -132,42 +132,16 @@ impl<'a> Session<'a> {
     }
 
     fn retire_pooled_window(&mut self, end_pos: usize) {
-        use crate::blocks::{BlockIndex, BlockKind, BLOCK, WINDOW};
-        if end_pos == 0 {
-            return;
-        }
-        let min_win_blk = end_pos.saturating_sub(WINDOW) / BLOCK;
-        let pin_range = self
-            .ckpt_pin_end
-            .filter(|&p| p > 0)
-            .map(|p| (p.saturating_sub(WINDOW) / BLOCK, (p - 1) / BLOCK));
-        let stop_blk = match pin_range {
-            Some((pin_lo, _)) => min_win_blk.min(pin_lo),
-            None => min_win_blk,
-        };
         let mut pools = self.eng.block_pool().borrow_mut();
         let mut tbl = self.lane.block_table().borrow_mut();
-        for b in self.win_retired_to..stop_blk {
-            let bi = BlockIndex::new(b as u32);
-            if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
-                tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
-            }
-        }
-        if stop_blk > self.win_retired_to {
-            self.win_retired_to = stop_blk;
-        }
-        if let Some((_, pin_hi)) = pin_range {
-            let start = self.win_retired_after_pin.max(pin_hi + 1);
-            if min_win_blk > start {
-                for b in start..min_win_blk {
-                    let bi = BlockIndex::new(b as u32);
-                    if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
-                        tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
-                    }
-                }
-                self.win_retired_after_pin = min_win_blk;
-            }
-        }
+        retire_session_pooled_window(
+            &mut pools,
+            &mut tbl,
+            &mut self.win_retired_to,
+            &mut self.win_retired_after_pin,
+            self.ckpt_pin_end,
+            end_pos,
+        );
     }
 
     /// Snapshot valid session context (`0..n_past`) before a chat turn so a failed Metal command
@@ -309,7 +283,7 @@ impl<'a> Session<'a> {
             self.n_past = end;
             self.stats.prompt_tokens += all.len();
             self.stats.prompt_time += t0.elapsed();
-            return Ok(self.run().token_at(end));
+            return self.run().sampled_token_at(end).map_err(|err| format!("model sampling failed: {err}"));
         }
         self.run().tier_leave(self.n_past);       // (--kv-disk) a prefill attends through the whole cache in memory
         self.run().set_tokens(self.n_past, &all);
@@ -337,7 +311,7 @@ impl<'a> Session<'a> {
         self.n_past = end;
         self.stats.prompt_tokens += all.len();
         self.stats.prompt_time += t0.elapsed();
-        Ok(self.run().token_at(end))
+        self.run().sampled_token_at(end).map_err(|err| format!("model sampling failed: {err}"))
     }
 
     /// Generate up to `max` tokens after a prefill. `on_token` returns false to stop early.
@@ -386,7 +360,7 @@ impl<'a> Session<'a> {
                 self.commit_pooled_span(pos, 1);
                 self.n_past = pos + 1;
                 tok = if sampler.greedy() {
-                    self.run().token_at(pos + 1)
+                    self.run().sampled_token_at(pos + 1).map_err(|err| format!("model sampling failed: {err}"))?
                 } else {
                     sampler
                         .sample_next_with_ban_and_softcap(
@@ -440,7 +414,7 @@ impl<'a> Session<'a> {
                     let Some((pos, cmd)) = inflight.pop_front() else { break };
                     wait_or_drain(&(pos, cmd), &inflight, |(pos, cmd)| cmd.wait(*pos))?;
                     self.n_past = pos + 1;
-                    tok = eng.token_at(pos + 1);
+                    tok = eng.sampled_token_at(pos + 1).map_err(|err| format!("model sampling failed: {err}"))?;
                     n += 1;
                     stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 3;
                     if stop {
@@ -595,8 +569,100 @@ impl Renderer {
     }
 }
 
+
+fn retire_session_pooled_window(
+    pools: &mut crate::blocks::BlockPools,
+    tbl: &mut crate::blocks::BlockTable,
+    win_retired_to: &mut usize,
+    win_retired_after_pin: &mut usize,
+    ckpt_pin_end: Option<usize>,
+    end_pos: usize,
+) {
+    use crate::blocks::{first_live_window_block_at, BlockIndex, BlockKind, BLOCK, WINDOW};
+    if end_pos == 0 {
+        return;
+    }
+    let min_win_blk = first_live_window_block_at(end_pos, WINDOW, BLOCK);
+    let pin_range = ckpt_pin_end
+        .filter(|&p| p > 0)
+        .map(|p| (first_live_window_block_at(p, WINDOW, BLOCK), (p - 1) / BLOCK));
+    let stop_blk = match pin_range {
+        Some((pin_lo, _)) => min_win_blk.min(pin_lo),
+        None => min_win_blk,
+    };
+    for b in *win_retired_to..stop_blk {
+        let bi = BlockIndex::new(b as u32);
+        if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
+            tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
+        }
+    }
+    if stop_blk > *win_retired_to {
+        *win_retired_to = stop_blk;
+    }
+    if let Some((_, pin_hi)) = pin_range {
+        let start = (*win_retired_after_pin).max(pin_hi + 1);
+        if min_win_blk > start {
+            for b in start..min_win_blk {
+                let bi = BlockIndex::new(b as u32);
+                if tbl.get(BlockKind::Window, bi).unwrap().is_some() {
+                    tbl.clear_kind_entry(&mut pools.window, bi).unwrap();
+                }
+            }
+            *win_retired_after_pin = min_win_blk;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retire_pooled_window_uses_first_live_window_block_at_with_and_without_pin() {
+        use crate::blocks::{
+            first_live_window_block_at, BlockIndex, BlockKind, BlockPool, BlockPools, BlockTable,
+            BLOCK, CLEARED_GPU_TABLE_ENTRY, WINDOW,
+        };
+        use crate::engine::{sync_committed_table_slices, sync_span_table_slices};
+
+        let mut pools = BlockPools {
+            window: BlockPool::new(BlockKind::Window, 20),
+            full: BlockPool::new(BlockKind::Full, 32),
+        };
+        let mut tbl = BlockTable::new(32).unwrap();
+        let mut fg = vec![CLEARED_GPU_TABLE_ENTRY; 32];
+        let mut wg = vec![CLEARED_GPU_TABLE_ENTRY; 32];
+        let mut retired_to = 0usize;
+        let mut retired_after_pin = 0usize;
+
+        for b in 0..20u32 {
+            let bi = BlockIndex::new(b);
+            let (sf, _) = pools.full.take_free().unwrap();
+            let gf = pools.full.record(sf).unwrap().generation();
+            tbl.fill(&mut pools.full, bi, sf, gf).unwrap();
+            let (sw, _) = pools.window.take_free().unwrap();
+            let gw = pools.window.record(sw).unwrap().generation();
+            tbl.fill(&mut pools.window, bi, sw, gw).unwrap();
+        }
+        sync_span_table_slices(&mut tbl, &pools, 0, 1086, &mut fg, &mut wg).unwrap();
+
+        // At 1086 (WINDOW - 1 = 1023 -> (1086 - 1023) / 64 == 0), block 0 stays resident;
+        // at 1087 ((1087 - 1023) / 64 == 1), block 0 is retired immediately (old -1024 kept it until 1088).
+        retire_session_pooled_window(&mut pools, &mut tbl, &mut retired_to, &mut retired_after_pin, None, 1086);
+        assert_eq!(retired_to, 0);
+        assert!(tbl.get(BlockKind::Window, BlockIndex::new(0)).unwrap().is_some());
+
+        // Pin at p = 1086 keeps block 0 alive while advancing to 1200, then unpinned retire at 1087 retires block 0.
+        retire_session_pooled_window(&mut pools, &mut tbl, &mut retired_to, &mut retired_after_pin, Some(1086), 1200);
+        assert_eq!(retired_to, 0);
+        assert!(tbl.get(BlockKind::Window, BlockIndex::new(0)).unwrap().is_some());
+        sync_committed_table_slices(&mut tbl, &pools, 1086, &mut fg, &mut wg).unwrap();
+
+        retire_session_pooled_window(&mut pools, &mut tbl, &mut retired_to, &mut retired_after_pin, None, 1087);
+        assert_eq!(retired_to, first_live_window_block_at(1087, WINDOW, BLOCK));
+        assert_eq!(retired_to, 1);
+        assert!(tbl.get(BlockKind::Window, BlockIndex::new(0)).unwrap().is_none());
+        sync_committed_table_slices(&mut tbl, &pools, 1087, &mut fg, &mut wg).unwrap();
+    }
+
     use super::*;
 
     fn push_bytes(renderer: &mut Renderer, tk: &Tokenizer, bytes: &[u8], out: &mut Vec<u8>) {
@@ -865,6 +931,43 @@ mod tests {
             assert_eq!(sess.n_past, want_npast, "{label}: retry n_past mismatch");
             assert_eq!(eng.lane_hash(&sess.lane), want_hash, "{label}: retry lane_hash mismatch");
             assert_eq!(&retry_out, want_out2, "{label}: retry output mismatch");
+        }
+    }
+
+    /// Greedy `inky run`/`chat`/`bench` decode on the GPU argmax (prefill's first token, then pipelined decode),
+    /// not the CPU sampler. Masking each token an unmasked greedy run produced must remove it from the output, on
+    /// the pooled (blocked) lane the CLI uses and on a plain lane.
+    #[test]
+    #[ignore = "requires local Inkling-2-Mini GGUF"]
+    fn greedy_session_argmax_never_emits_the_never_token() {
+        let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+        for pooled in [true, false] {
+            let eng = if pooled { Engine::load_pooled(&model, 256) } else { Engine::load(&model, 256) };
+            let tk = Tokenizer::load(&eng.g);
+            let prompt =
+                tk.encode("<|message_user|><|content_text|>Count to three.<|end_message|><|message_model|>", true);
+            let greedy = |never: Option<u32>| -> Vec<u32> {
+                eng.set_never_token(never);
+                let mut sess = Session::new(&eng, &tk);
+                let first = sess.prefill(&prompt).unwrap();
+                // The CPU sampler is not told: only the GPU argmax can mask it.
+                let mut s = Sampler::new(0.0, 64, 0.95, eng.softcap, 1);
+                let mut out = Vec::new();
+                sess.generate(first, 4, &mut s, |t| {
+                    out.push(t);
+                    true
+                })
+                .unwrap();
+                out
+            };
+            let free = greedy(None);
+            assert_eq!(free.len(), 4, "pooled {pooled}: {free:?}");
+            // The first token comes from prefill's argmax, the second from the first decode step's.
+            for at in [0, 1] {
+                let masked = greedy(Some(free[at]));
+                assert!(!masked.contains(&free[at]), "pooled {pooled}, masked {}: {free:?} -> {masked:?}", free[at]);
+                assert_eq!(masked[..at], free[..at], "pooled {pooled}: tokens before the masked one are unchanged");
+            }
         }
     }
 

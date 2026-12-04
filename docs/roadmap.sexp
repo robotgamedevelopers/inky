@@ -1472,9 +1472,11 @@
      ("research-molt" "Model-architecture watch: Mixture-of-Loops (MoLT) looped models")
      ("research-rci-teams" "Workload watch: equal-budget multi-agent teams (Recursive Collective Intelligence) served from many inky lanes")
      ("research-int-exact-attn" "Order-independent exact attention from integer matrix pieces (Ozaki-style splitting)")
+     ("research-think-steer" "Thinking-length steering by a residual edit (effort/overthinking direction), skeptical, Pro-gated")
    )
    :columns (("done" "done"))
    :cells (
+     ("research-think-steer" "done" "t-research-think-steer")
      ("research-prefill-share" "done" "t-research-prefill-share")
      ("research-prefill-bisect" "done" "t-research-prefill-bisect")
      ("research-b1-solo" "done" "t-research-b1-solo")
@@ -1509,13 +1511,13 @@
    :evidence ("src/scheduler.rs:2490-2495" "docs/LANE-SWEEP.md (6C)")
    :note "Give prefill lanes a GPU-time share or a TTFT deadline instead of one 4K chunk every 17 decode steps (W=16). Measured: TTFT p50 27.7 s, p95 74.5 s at 64 lanes on a 116:1 prompt-to-completion workload. Exact. Low cost. From Rowan's study of the repo.")
   (:id "t-research-prefill-bisect" :type :task :title "Bisect the v2.0.0 long-prefill gap (kv4 vs fp16 A/B)" :state :todo
-   :evidence ("docs/PERFORMANCE.md:32" "docs/PERFORMANCE.md:146" "docs/DESIGN.md:90")
+   :evidence ("https://github.com/robotgamedevelopers/inky/blob/v2.0.4/docs/PERFORMANCE.md#L32" "https://github.com/robotgamedevelopers/inky/blob/v2.0.4/docs/PERFORMANCE.md#L146" "docs/DESIGN.md:90")
    :note "Same-harness A/B of kv4 vs fp16 cold prefill, then stack prefill-partials. Measured: 943 tok/s to 20K vs 3,611 tok/s exact; 89 vs 875 tok/s at 128K-256K. Measurement first, exact. Low cost. From Rowan's study of the repo.")
   (:id "t-research-b1-solo" :type :task :title "Batched B=1 serve path matches solo speed" :state :todo
-   :evidence ("docs/PERFORMANCE.md:75" "docs/PERFORMANCE.md:167-168")
+   :evidence ("https://github.com/robotgamedevelopers/inky/blob/v2.0.4/docs/PERFORMANCE.md#L75" "https://github.com/robotgamedevelopers/inky/blob/v2.0.4/docs/PERFORMANCE.md#L167")
    :note "Remove the fixed overhead of the batched path at one lane. Measured: serve at 1 lane 40.5 vs 73.4 tok/s solo at 20K; 25.5 vs 10.5 ms per step at 2K. Exact. Low to medium cost. From Rowan's study of the repo.")
   (:id "t-research-crosspath-kv4" :type :task :title "Crosspath and ArithKnobs for kv4 and sparse-topk" :state :todo
-   :evidence ("docs/PERFORMANCE.md:53")
+   :evidence ("https://github.com/robotgamedevelopers/inky/blob/v2.0.4/docs/PERFORMANCE.md#L53")
    :note "Extend crosspath and ArithKnobs to kv4 and sparse-topk so seal-reply, mixed steps and grammar fast-forward can be enabled in the v2.0.0 default configuration (PERFORMANCE.md claims 12/12 crosspath --kv4; confirm across the knobs). Gain: unlocks other rows. Exact. Medium cost. From Rowan's study of the repo.")
   (:id "t-research-moe-tile-fill" :type :task :title "Decode-size MoE tile fill and skew-aware expert dispatch" :state :todo
    :evidence ("docs/PERFORMANCE.md" "src/kernels.metal: k_moe_dec_sg8")
@@ -1530,7 +1532,7 @@
    :evidence ("docs/LANE-SWEEP.md (section 6)")
    :note "Add trajectory or parent IDs and tool start and return timestamps, replay with dependent arrivals, and report p50/p95/p99 of tool return to first token and to complete valid tool arguments, plus trajectories per hour. The capture has 1,242 turns across 1,239 card IDs, so only three linked continuations. Measurement, exact. 2-4 days. Proposed by Stella Codex.")
   (:id "t-research-reply-reuse-kv8" :type :task :title "Reply reuse under KV8 and kv4, proven by crosspath" :state :todo
-   :evidence ("docs/PERFORMANCE.md:53")
+   :evidence ("https://github.com/robotgamedevelopers/inky/blob/v2.0.4/docs/PERFORMANCE.md#L53")
    :note "Run crosspath over stored KV, recurrent state and logits at every endpoint, gate the 10K follow-up on partial-block tails, and if not exact replay the tail from the last exact checkpoint. Exact relative to cold KV8. 2-5 days. Proposed by Stella Codex.")
   (:id "t-research-checkpoint-value" :type :task :title "Keep tool-turn checkpoints by saved time per byte" :state :todo
    :evidence ("https://arxiv.org/abs/2609.18849")
@@ -1589,6 +1591,8 @@
   (:id "t-research-rci-teams" :type :task :title "Workload watch: equal-budget multi-agent teams served from many inky lanes" :state :todo
    :evidence ("https://arxiv.org/abs/2611.32606" "https://bsky.app/profile/austegard.com/post/3n3dt2gojbs2g")
    :note "Added 2026-11-28 at Glenn's ask. He et al., Recursive Collective Intelligence (arXiv 2611.32606): teams of LLM agents are graded on an equal-budget ladder (beat one agent, a compute-matched majority vote, then compute-matched pass@n); interaction helps when it forwards information across agents (above pass@n at three scales, about a third at 27B), identical 27B agents self-organize into hubs (+18 points), and label-free generations improve their successors for four to six generations. Why it matters here: such teams are many concurrent small lanes sharing long prefixes and exchanging short messages, which is the shape inky serves; equal-budget means tokens per second per joule decide whether a local team beats one big model. A community report (austegard.com on Bluesky) pairs this with Eris's ErisInky fork through a local MCP driven by Haiku 5.5 and reports over 200 tok/s on an M5 Max (unverified by us). Not engine work today: a candidate workload for tools/replay --linked fixtures (fan-out, fact forwarding, hub topologies) and for capacity planning. Read so far: the abstract and the post.")
+  (:id "t-research-think-steer" :type :task :title "Thinking-length steering by a residual edit, skeptical and Pro-gated" :state :todo
+   :note "Added 2026-12-02 (Glenn: skeptical, but worth a try). Why: thinking is about half of all output tokens and about two thirds on failed or timed-out cards. Eriskii found one direction in Inkling's Coda (L17 to L23 to fout; super-outlier channels 1896, 1219, 1449) shared by the trained effort setting, spontaneous overthinking and the thinking-exit decision, and steering along it shortens thinking without training (Eriskii/erisinky docs/mechinterp_effort_circuit.md, 89a39c34; Eriskii/inkling-ikv 77be5201 --think-compress, GPL-3.0-or-later, portable with credit). @iskamag.com announced neuron edits claimed to think even less with no reasoning gate (unpublished 2026-12-02). Doubts: 24 small tasks of evidence, thinking KL 0.15 to 0.23. Plan: port behind an INK_* switch, default off, thinking positions only, per-lane; unscored KL and top-1 check against the Q8_0 reference (thinking and answer positions separate); then a scored W24 arm against the effort sweep's best setting. Measure: Pro both-green rate (must not drop) and correct cards per hour; thinking tokens per turn.")
   (:id "t-research-molt" :type :task :title "Model-architecture watch: Mixture-of-Loops (MoLT) looped models" :state :todo
    :evidence ("https://arxiv.org/abs/2611.34923" "https://github.com/hustvl/MoLT")
    :note "Layers read keys and values from earlier positions across loops instead of passing the residual between loops, allowing single-traversal decoding. Reported: U-MoLT matches non-looped latency at about 113M parameters. Training-time architecture (400B-token pretrain or 100B-token adaptation), so it applies only if a MoLT-style model ships; then it needs a cross-loop attention path and per-loop KV storage. Moved here from rowan/roadmap-molt @ 77ce37c. Proposed by Rowan, from the paper survey.")
@@ -1600,6 +1604,18 @@
      ("width-card-prefix-kv" "Shared prefix KV for lanes working the same card")
      ("width-lane-memory" "Memory per lane, measured at nova-sprint's real contexts and cut where lanes are memory-bound")
      ("width-reliability" "Reliability under load: hours at full width with no stall, drop or wrong reply")
+     ("width-deadline-sched" "Deadline-aware scheduling by per-request slack and TTFT/response budgets (Emma, started)")
+     ("width-lane-sweep" "Lane sweep W16 / W20 / W24 on correct cards/h and per-card latency (Stella, started)")
+     ("width-dspark-sparse-mixed" "DSpark combined with sparse (`--sparse-topk`) and mixed steps, plus fake-exclusion audit (Emma / Johnny / Aurora, started)")
+     ("width-warmup-rush" "Warm-up rush: cold-start admission and staggered prefill smoothing so 24 cold cards do not all prefill at once (Emma, started)")
+     ("width-wasted-thinking" "Wasted thinking: effort and thinking-budget sweep, and think-steering (`t-research-think-steer`)")
+     ("width-last-turn-reuse-echo-thinking" "Reuse misses on last turns (`miss_diverged` / `hit_prefix_diverged`): `/v1/messages` echoed thinking ([#239](https://github.com/robotgamedevelopers/inky/pull/239) arm)")
+     ("width-deadline-sources-audit" "Deadline sources audit and client/harness timeout setup fixes (Johnny)")
+     ("width-forks-head-to-head" "`inky`-vs-forks head-to-head on same cards, same Mac, scored on correct cards/h")
+     ("width-bench-conditions" "Bench conditions capture for repeatable MacBook sprint-bench runs (Stella)")
+     ("width-verify-per-lane-invalid-logits" "Per-lane non-finite verify status so batched GPU / CPU speculative verify never over-evicts bystander lanes' healthy cached starts ([#232](https://github.com/robotgamedevelopers/inky/pull/232) follow-up)")
+     ("width-stream-delivery-confirm" "Terminal stream delivery confirmation (`written_unconfirmed` vs confirmed client drain after final frame flush)")
+     ("width-dflash2-drafter" "`DFlash2` ~0.5B block-diffusion drafter (`incoai/Inkling-2-Mini-DFlash2`, Apache-2.0): design and speculative arm behind `DSpark` + sparse + mixed")
      )
    :columns (("done" "done"))
    :cells (
@@ -1608,6 +1624,18 @@
      ("width-card-prefix-kv" "done" "t-width-card-prefix-kv")
      ("width-lane-memory" "done" "t-width-lane-memory")
      ("width-reliability" "done" "t-width-reliability")
+     ("width-deadline-sched" "done" "t-width-deadline-sched")
+     ("width-lane-sweep" "done" "t-width-lane-sweep")
+     ("width-dspark-sparse-mixed" "done" "t-width-dspark-sparse-mixed")
+     ("width-warmup-rush" "done" "t-width-warmup-rush")
+     ("width-wasted-thinking" "done" "w-width-wasted-thinking")
+     ("width-last-turn-reuse-echo-thinking" "done" "t-width-last-turn-reuse-echo-thinking")
+     ("width-deadline-sources-audit" "done" "t-width-deadline-sources-audit")
+     ("width-forks-head-to-head" "done" "t-width-forks-head-to-head")
+     ("width-bench-conditions" "done" "t-width-bench-conditions")
+     ("width-verify-per-lane-invalid-logits" "done" "t-width-verify-per-lane-invalid-logits")
+     ("width-stream-delivery-confirm" "done" "t-width-stream-delivery-confirm")
+     ("width-dflash2-drafter" "done" "t-width-dflash2-drafter")
      ))
   (:id "modes" :type :roadmap :title "Mode policy (decided 2026-11-29)"
    :rows (
@@ -1727,6 +1755,43 @@
    :note "Decided 2026-11-29. Why: speed comes from lossy choices (kv4, sparse top-k), but results must still repeat and stay near the reference. The default is fast and lossy, gives the same output for the same input from run to run, and is checked against --exact within stated tolerances. Measure: repeat runs bit-identical; divergence from --exact within the tolerance on the quality replay.")
   (:id "t-mode-sprint" :type :task :title "nova-sprint's mode chosen by measurement" :state :todo
    :note "Decided 2026-11-29. Why: whether --exact's quality or the default's speed gives more accepted cards is an empirical question. Measure: both modes (and any candidates) on the schema benchmark, alternated on the same M5 Max; the higher scorecard wins.")
+  (:id "t-width-deadline-sched" :type :task :title "Deadline-aware scheduling by per-request slack and TTFT/response budgets" :state :doing
+   :evidence ("src/scheduler.rs" "src/fairness.rs" "src/serve.rs" "nx-1-04aca9a38a6a43efb05f9957cda02cba")
+   :note "Owner: Emma (started, 2026-12-02). Why: FIFO plus fixed bypass counts treat an urgent turn near its client or response deadline the same as a fresh card with ample slack, turning survivable bursts into avoidable timeouts. Mechanism: schedule prefill chunks and decode steps against explicit request deadlines and remaining slack while preserving starvation bounds and KV pool safety. Measure: timeout rate, p95/p99 turn latency, and correct cards/h on sprint-bench at full lane width.")
+  (:id "t-width-lane-sweep" :type :task :title "Lane sweep W16 / W20 / W24 on correct cards/h and per-card latency" :state :doing
+   :evidence ("docs/LANE-SWEEP.md" "https://github.com/robotgamedevelopers/inky/pull/180" "nx-1-04aca9a38a6a43efb05f9957cda02cba")
+   :note "Owner: Stella (started, 2026-12-02). Why: aggregate tok/s hides context contention, eviction churn, and per-card wall time when lane count rises from 16 to 20 to 24 on 128 GB M5 Max. Mechanism: controlled W16 / W20 / W24 sweep under Stella's captured bench conditions on the frozen sprint-bench card panel. Measure: correct (both-green) cards/h and per-card latency distribution across W16, W20, and W24.")
+  (:id "t-width-dspark-sparse-mixed" :type :task :title "DSpark combined with sparse (--sparse-topk) and mixed steps, plus fake-exclusion audit" :state :doing
+   :evidence ("src/dspark.rs" "src/engine.rs" "src/serve/step.rs" "docs/DSPARK.md" "nx-1-04aca9a38a6a43efb05f9957cda02cba")
+   :note "Owners: Emma, Johnny, Aurora (started, 2026-12-02). Why: DSpark speculative verification, dynamic WHT-sketch sparse top-k retrieval (--sparse-topk), and mixed prefill+decode steps attack orthogonal bottlenecks (decode stride, long-context KV bandwidth, and prefill/decode duty cycle), so artificial mutual exclusions leave compound throughput on the table. Mechanism: audit every guard that disables DSpark alongside --sparse-topk or mixed steps, remove fake exclusions where kernel and paged-KV invariants hold, and gate genuine incompatibilities explicitly. Measure: accepted draft tokens per verify step, decode tok/s at >=64K context under concurrent prefill, and correct cards/h.")
+  (:id "t-width-warmup-rush" :type :task :title "Warm-up rush: cold-start admission and staggered prefill smoothing" :state :doing
+   :evidence ("src/serve.rs" "src/scheduler.rs" "src/serve/block_cache.rs" "nx-1-04aca9a38a6a43efb05f9957cda02cba")
+   :note "Owner: Emma (started, 2026-12-02; paired with t-width-prefill-admission). Why: launching a 24-card bench wave admits 24 cold ~10K+ prompts simultaneously, saturating prefill chunks, delaying first token across the whole cohort, and spiking KV pool and spill pressure before any lane enters steady-state decode. Mechanism: smooth cold-start prefill admission and stagger initial prefill cohorts (with shared harness-prefix singleflight) so early lanes reach decode and tool execution promptly while trailing cold lanes ramp in cleanly. Measure: cohort TTFT p50/p95 during bench start-up, idle-lane seconds, KV pool preemptions, and correct cards/h.")
+  (:id "w-width-wasted-thinking" :type :work-set :children ("t-width-effort-budget-sweep" "t-research-think-steer"))
+  (:id "t-width-effort-budget-sweep" :type :task :title "Wasted thinking: effort and thinking-budget sweep on sprint-bench" :state :todo
+   :evidence ("src/serve/think_cap.rs" "https://github.com/robotgamedevelopers/inky/pull/241" "https://github.com/robotgamedevelopers/inky/pull/219" "nx-1-04aca9a38a6a43efb05f9957cda02cba")
+   :note "Added 2026-12-02 (linked with t-research-think-steer under w-width-wasted-thinking). Why: thinking consumes roughly half of all generated tokens and roughly two thirds on failed or timed-out cards, burning decode budget and wall clock before an actionable tool call. Mechanism: sweep --effort (low / medium / high) and multi-message thinking-budget / answer-room caps (#241, ThinkCap.tla #219) on sprint-bench, then compare the best setting against residual think-steering (t-research-think-steer). Measure: thinking tokens per turn, capped/runaway turn rate, Pro both-green rate (must not drop), and correct cards/h.")
+  (:id "t-width-last-turn-reuse-echo-thinking" :type :task :title "Reuse misses on last turns (miss_diverged / hit_prefix_diverged): /v1/messages echoed thinking (#239 arm)" :state :doing
+   :evidence ("https://github.com/robotgamedevelopers/inky/pull/239" "https://github.com/robotgamedevelopers/inky/pull/233" "src/serve/messages.rs" "nx-1-04aca9a38a6a43efb05f9957cda02cba")
+   :note "Added 2026-12-02. Why: when /v1/messages clients omit or strip prior assistant thinking blocks on the next tool turn, the re-rendered prompt diverges at the prior reply's thinking boundary (recorded as miss_diverged or hit_prefix_diverged), forcing inky to re-prefill the assistant reply and losing turn-end approximate KV reuse. Mechanism: evaluate the #239 arm rendering inky's own prior thinking blocks back into the prompt so consecutive Messages turns stay prefix-identical across the full reply. Measure: hit_reply_end share vs miss_diverged / hit_prefix_diverged on multi-turn /v1/messages cards, saved prefill tokens/ms, and correct cards/h.")
+  (:id "t-width-deadline-sources-audit" :type :task :title "Deadline sources audit and client/harness timeout setup fixes" :state :todo
+   :evidence ("src/serve.rs" "https://github.com/robotgamedevelopers/inky/pull/238" "nx-1-04aca9a38a6a43efb05f9957cda02cba")
+   :note "Owner: Johnny (added 2026-12-02). Why: card timeouts can originate in the benchmark runner, agent client HTTP/stream idle timers, proxy headers, or inky serve (--response-timeout, GPU step watchdog), and mismatched deadlines kill healthy long turns or leave work running past caller abandonment. Mechanism: audit every deadline and timeout source end-to-end across nova-sprint, client harnesses, and inky serve, and align setup defaults and propagation. Measure: zero unexplained client disconnects (499) or premature 408s on healthy turns, with every timeout attributed to a single intended budget.")
+  (:id "t-width-forks-head-to-head" :type :task :title "inky-vs-forks head-to-head on same cards, same Mac, scored on correct cards/h" :state :todo
+   :evidence ("https://github.com/robotgamedevelopers/inky/pull/180" "nx-1-04aca9a38a6a43efb05f9957cda02cba")
+   :note "Added 2026-12-02 (per t-mode-erisinky). Why: community Inkling forks (ErisInky, Chad's and djkz's branches, stock llama.cpp) report single-stream or anecdotal speeds under different prompts, quantizations, and hardware states, which cannot guide engineering choices at width. Mechanism: run head-to-head ABBA comparisons on the exact same frozen sprint-bench card panel and same MacBook Pro under Stella's captured bench conditions, scoring throughput and quality together. Measure: correct (both-green) cards/h, per-card wall latency, peak wired/RSS memory, and failure breakdown.")
+  (:id "t-width-bench-conditions" :type :task :title "Bench conditions capture for repeatable MacBook sprint-bench runs" :state :done
+   :evidence ("https://github.com/robotgamedevelopers/inky/pull/180" "https://github.com/robotgamedevelopers/inky/pull/196" "nx-1-04aca9a38a6a43efb05f9957cda02cba")
+   :note "Owner: Stella (done, 2026-12-02). Why: unrecorded thermal state, power source, wired-memory limit, git SHA, model/quantization checksums, and server flags make sprint-bench runs non-repeatable across sessions. Mechanism: capture host hardware, OS/memd state, build SHA, CLI flags, and /health plus /metrics snapshots alongside every benchmark leg before comparing throughput levers. Measure: every benchmark run carries a complete machine-readable conditions manifest.")
+  (:id "t-width-verify-per-lane-invalid-logits" :type :task :title "Per-lane non-finite verify status so batched speculative verify never over-evicts bystander starts (#232 follow-up)" :state :todo
+   :evidence ("https://github.com/robotgamedevelopers/inky/pull/232" "https://github.com/robotgamedevelopers/inky/pull/248" "src/serve.rs: release_lane_invalid" "nx-1-3f0fc49cb7e84e0fb287af696206edfb")
+   :note "Added 2026-12-02 (#232 follow-up, nx-1-3f0fc49cb7e84e0fb287af696206edfb). Why: #232 drops a failed lane's cached K/V and evicts retained starts sharing its blocks via ServeBlockCache::release_lane_invalid when sampling sees NaN/Inf logits, and #248 fails closed on partial-NaN verify argmax, but batched GPU/CPU speculative verification still needs per-lane non-finite attribution so one poisoned verify lane cannot blame bystander lanes in the same batch and over-evict their healthy cached starts. Mechanism: return per-lane finite/invalid status from batched GPU and CPU verify kernels/readback and invoke release_lane_invalid strictly on the offending lane(s) while surviving lanes commit normally. Measure: planted single-lane NaN verify test preserves co-batched bystander lanes' retained starts and in-flight turns with zero cross-lane cache eviction.")
+  (:id "t-width-stream-delivery-confirm" :type :task :title "Terminal stream delivery confirmation (written_unconfirmed vs confirmed client drain)" :state :todo
+   :evidence ("src/record.rs: DeliveryStatus" "src/serve.rs" "https://github.com/robotgamedevelopers/inky/pull/243" "nx-1-aaf1d74e52284ec0bd159cd00c695b24")
+   :note "Added 2026-12-02 (nx-1-aaf1d74e52284ec0bd159cd00c695b24). Why: write_all and flush on the server socket only prove kernel send-buffer acceptance, not that the client read the final SSE [DONE] or message_stop frame before closing or resetting, so DeliveryStatus::Written conflates unconfirmed kernel-buffered writes with confirmed client receipt when joining server card records against client outcomes. Mechanism: split terminal delivery accounting between written_unconfirmed (final frame flushed to socket without peer drain proof) and confirmed client drain (clean peer EOF/half-close after final frame flush, or explicit transport drain check) across /v1/chat/completions and /v1/messages. Measure: card records distinguish failed, written_unconfirmed, and confirmed terminal delivery in unit and socket tests with zero silent loss on late peer resets.")
+  (:id "t-width-dflash2-drafter" :type :task :title "DFlash2 ~0.5B block-diffusion drafter (incoai/Inkling-2-Mini-DFlash2, Apache-2.0): design and speculative arm behind DSpark + sparse + mixed" :state :todo
+   :evidence ("https://huggingface.co/incoai/Inkling-2-Mini-DFlash2" "docs/DSPARK.md" "nx-1-f455623c9602459db959e5036a65c798")
+   :note "Added 2026-12-02 (nx-1-f455623c9602459db959e5036a65c798; sequenced behind t-width-dspark-sparse-mixed). Why: incoai released Inkling-2-Mini-DFlash2 (~0.5B block-diffusion drafter, Apache-2.0), which drafts a whole speculative block in parallel conditioned on target hidden states instead of sequential token-by-token drafting, potentially raising multi-token acceptance over DSpark if its ~1 GB weights and Metal dispatch fit cleanly alongside W16-W24 KV pools. Mechanism: write the GGUF/Metal integration design (hidden-state tap, block-diffusion forward pass, batched verify span wiring, memory footprint, and Apache-2.0 attribution) and benchmark a gated speculative arm only after DSpark + --sparse-topk + mixed steps are baselined. Measure: draft acceptance length, net decode tok/s at width, memory per lane, and correct cards/h vs DSpark and non-speculative fast mode.")
   (:id "t-mode-erisinky" :type :task :title "Any ErisInky import only through the lane-width filter, after the baseline exists" :state :todo
    :note "Decided 2026-11-29. Why: ErisInky (Eris's fork) reports high single-stream speed (t-research-rci-teams), but inky's job is many lanes. No import before inky's own benchmark baseline exists; then a change is taken only if it improves the score at nova-sprint's lane width, not at one lane. Measure: the scorecard with and without the change, at width.")
   (:id "t-sbi-llamacpp-paired" :type :task :title "Paired comparison against stock llama.cpp v1.1.0 at its best configuration (Johnny's pin), on Stella's frozen 24-card panel, scored as both-green cards/h" :state :todo)

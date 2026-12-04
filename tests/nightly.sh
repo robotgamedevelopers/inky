@@ -46,7 +46,7 @@ INK_LANES=24 INK_PF=1152 INK_DECODE=8 INK_FULL_SPAN=4096 \
 bi_out=$(INK_BLOCKEDINV_SABOTAGE=1 $B blockedinv --exact --ref ref/long.tokens -c 1024 2>&1) && bi_rc=0 || bi_rc=$?
 if [ "$bi_rc" = 1 ] && print -r -- "$bi_out" | grep -q 'BLOCKED NOT INVARIANT'; then echo "blockedinv sabotage: detected, as required"; else print -r -- "$bi_out"; echo "FAIL: nightly blockedinv sabotage not detected (exit $bi_rc)"; fail=1; fi
 # Expert-grouped decode MoE A/B parity gate across 1..64 lanes (`0` bit difference vs `INK_NO_GRP_MOE=1`).
-INK_DB_AB=1 INK_PF=256 INK_DECODE=4 INK_LANES=1,8,16,32,64 "$B" dbatch --exact --ref ref/long.tokens -c 4096 2>&1 | tee /dev/stderr | grep -q '^dbatch exact: grouped MoE decode matches INK_NO_GRP_MOE=1 bit for bit$' || { echo "FAIL: dbatch grouped MoE A/B parity"; fail=1; }
+INK_DB_AB=1 INK_PF=256 INK_DECODE=4 INK_LANES=1,8,16,24,32,64 "$B" dbatch --exact --ref ref/long.tokens -c 4096 2>&1 | tee /dev/stderr | grep -q '^dbatch exact: grouped MoE decode matches INK_NO_GRP_MOE=1 bit for bit$' || { echo "FAIL: dbatch grouped MoE A/B parity"; fail=1; }
 # Layer 2 step-time and GPU-memory envelope gate at 2K, 20K, and 42K context (1..=64 fitting lanes) + sabotage negative control.
 "$B" perfgate --ref ref/long.tokens -c 43136 2>&1 | tee /dev/stderr | grep -q '^perfgate ok:' || { echo "FAIL: perfgate 2K/20K/42K"; fail=1; }
 pg_out=$(INK_PERFGATE_SABOTAGE=1 INK_CTXS=2048 INK_LANES=1,8 INK_STEPS=2 "$B" perfgate --ref ref/long.tokens -c 4096 2>&1) && pg_rc=0 || pg_rc=$?
@@ -72,11 +72,38 @@ for m5_test in \
     engine::tests::disk_tier_matches_resident_logits_across_32k_staging_resize_transition \
     engine::tests::full_attn_budget_default_bit_identical_and_pruned_4k_coherent_on_m5 \
     engine::tests::kv4_sparse_topk_4k5_needle_1k_scorer_and_spill_restore_on_m5 \
+    engine::kv8_tc_tests::kv8_prefill_and_decode_writers_store_identical_rows \
+    engine::kv8_tc_tests::kv8_writer_parity_catches_a_planted_decode_slip \
+    engine::kv8_tc_tests::kv8_rows_written_by_prefill_decode_with_the_cpu_row_format \
+    engine::kv8_tc_tests::kv8_tc_prefill_attention_sees_exactly_the_keys_of_every_row \
+    engine::kv8_tc_tests::kv8_tc_prefill_attention_matches_the_simdgroup_kernels_and_a_cpu_reference \
+    engine::kv8_tc_tests::kv8_tc_prefill_attention_is_bit_identical_to_the_split_major_grid_and_separate_score_tile \
+    engine::kv8_tc_tests::kv8_tc_gpu_checks_catch_planted_kernel_slips \
+    engine::kv8_tc_tests::kv8_tc_prefill_attention_runs_lanes_of_different_lengths_in_one_batch \
+    engine::kv8_tc_tests::kv8_tc_prefill_attention_microbench \
+    engine::tests::kv8_decode_written_reuse_kl_against_cold \
+    engine::kv8_tc_tests::sparse_prefill::sparse_prefill_off_is_bit_identical_to_the_kernel_without_it \
+    engine::kv8_tc_tests::sparse_prefill::sparse_prefill_with_every_block_kept_is_bit_identical_to_dense \
+    engine::kv8_tc_tests::sparse_prefill::sparse_prefill_attention_is_exact_over_the_selected_keys \
+    engine::kv8_tc_tests::sparse_prefill::sparse_prefill_softmax_is_bit_identical_to_the_per_row_softmax \
+    engine::kv8_tc_tests::sparse_prefill::sparse_prefill_selection_finds_planted_needles_and_matches_the_cpu_geometry \
+    engine::kv8_tc_tests::tc_prefill_softmax_is_bit_identical_to_the_per_row_softmax \
+    engine::kv8_tc_tests::tc_prefill_softmax_reorderings_stay_within_float_rounding_of_the_exact_order \
+    engine::kv8_tc_tests::tc_prefill_softmax_microbench \
+    engine::tests::kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5 \
+    engine::tests::sparse_topk_layer2_step_encoded_ahead_matches_step_by_step_on_m5 \
     engine::tests::sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5 \
     engine::tests::sub4bit_quant_metal_kernels_match_cpu_and_save_bytes \
+    engine::verify_sparse_tests::sparse_verify_is_lossless_against_sparse_decode_and_keeps_sketches_exact_on_m5 \
+    engine::verify_sparse_tests::sparse_verify_rows_are_bit_identical_however_many_share_a_step \
+    engine::verify_sparse_tests::verify_controller_down_gemm_decode_sized_matches_prefill_bit_for_bit \
+    engine::verify_sparse_tests::verify_row_combine_matches_the_decode_combine_bit_for_bit \
     engine::tests::sub4bit_quant_real_model_lmhead_logits_cosine_and_top1_on_m5 \
     serve::block_cache::tests::spill_model::kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate \
     serve::tests::kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5 \
+    cli_tests::cli_engine_masks_endoftext \
+    cli_tests::self_test_gates_mask_endoftext \
+    session::tests::greedy_session_argmax_never_emits_the_never_token \
     session::tests::cli_session_kv_disk_recovers_across_tier_entry_and_active_tier_rollback \
     session::tests::cli_session_recovers_from_injected_prefill_and_decode_failures; do
     if m5_out=$(cargo test --locked --release --bin inky "$m5_test" -- --ignored --exact --nocapture 2>&1); then

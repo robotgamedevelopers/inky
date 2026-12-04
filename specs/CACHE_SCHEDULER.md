@@ -184,6 +184,7 @@ Apple M3 Ultra (shared), `tla2tools.jar` rev `40a7882`, one worker per run (`spe
 | `BypassShareOverCeiling` | `"share_over_ceiling"` (starves decode) | 1,834 | 352 | `BypassBound` violated |
 | `BypassSmallBudget` | fixed rule, `N=3, W=1, Budget=1` | 734 | 163 | `BypassBound` violated |
 | `BypassSmallBudgetW2` | fixed rule, `N=4, W=2, Budget=2` | 24,559 | 2,449 | `BypassBound` violated |
+| `BypassAlignedWait` | `"aligned_wait"` (c2a26ce: one whole span per step, an owed lane waits), `N=3, W=16` | 11,666 | 3,137 | `BypassBound` violated (ghost 17) |
 
 Every positive run has `Budget = N`: the bound is scoped to a step budget that covers every
 lane, and `inky serve` refuses more `--lanes` than its prefill chunk (Stella Codex's re-review of

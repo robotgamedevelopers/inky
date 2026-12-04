@@ -674,7 +674,7 @@ fn shader_arg_structs_match_metal_abi_sizes() {
     assert_eq!(std::mem::size_of::<AttnBArgs>(), 16 * 4);
     assert_eq!(std::mem::size_of::<KvCopyArgs>(), 12 * 4);
     assert_eq!(std::mem::size_of::<ArgmaxArgs>(), 8 * 4);
-    assert_eq!(std::mem::size_of::<SampArgs>(), 8 * 4);
+    assert_eq!(std::mem::size_of::<SampArgs>(), 9 * 4);
     assert_eq!(std::mem::size_of::<LoopCdArgs>(), 8 * 4);
     assert_eq!(std::mem::size_of::<BenchArgs>(), 8 * 4);
     assert_eq!(std::mem::size_of::<TouchArgs>(), 4 * 4);
@@ -1201,6 +1201,16 @@ fn metal_shader_declarations_and_compiler_validation() {
                         return Err(format!("compiled MTLLibrary missing kernel function `{name}`"));
                     }
                 }
+                for cls in 0..NTC {
+                    for wtype in [T_Q4_K, T_Q8_0, T_Q5_0, T_NV4, T_MX8] {
+                        for situ in [false, true] {
+                            let name = moe_sg_kernel_for(cls, wtype, situ, false);
+                            if lib.newFunctionWithName(&NSString::from_str(name)).is_none() {
+                                return Err(format!("compiled MTLLibrary missing kernel function `{name}`"));
+                            }
+                        }
+                    }
+                }
             }
             Ok(())
         };
@@ -1214,6 +1224,9 @@ fn metal_shader_declarations_and_compiler_validation() {
         let kv4_full_src = format!("#define KV4 1\n#define KV4_DC_OFF 256u\n{full_src}");
         compile_in_mem(MTLLanguageVersion::Version4_0, &kv4_full_src, true)
             .unwrap_or_else(|e| panic!("Metal 4.0 KV4 compile failed:\n{e}"));
+        let kv8_full_src = format!("#define KV8 1\n{full_src}");
+        compile_in_mem(MTLLanguageVersion::Version4_0, &kv8_full_src, true)
+            .unwrap_or_else(|e| panic!("Metal 4.0 KV8 compile failed:\n{e}"));
 
         // Verify the non-MPP Metal 3.2 shader path (`#define NO_MPP 1`, used on Apple M3 Ultra and `--no-mpp`)
         // compiles cleanly and exposes every kernel in `KERNELS_NON_MPP`.
@@ -1556,6 +1569,124 @@ fn validate_lane_block_span_checks_interior_blocks_in_all_profiles() {
     pools.window.take(win1.slot()).unwrap();
     let stale_err = validate_lane_block_span(&stale_table, &pools, 0, 256).unwrap_err();
     assert!(stale_err.contains("Window block 1 entry invalid"), "{stale_err}");
+}
+
+#[test]
+fn dspark_wide_verify_prune_and_sync_preserves_window_blocks_across_all_boundaries_and_n_keep() {
+    use crate::blocks::{BlockKind, BlockPools, BlockTable, BLOCK as KV_BLOCK, CLEARED_GPU_TABLE_ENTRY};
+    use crate::serve::block_cache::{LaneBlockState, ServeBlockCache};
+
+    const N_LANES: usize = 32;
+    const K: usize = 3;
+    const VERIFY_ROWS: usize = N_LANES * (1 + K); // 128 == MAX_SPANS actual dispatch limit
+    const { assert!(VERIFY_ROWS <= MAX_SPANS) };
+    const N_BLOCKS: u32 = 32; // 2,048 positions
+
+    // 1. Exhaustive boundary sweep across all n_keep in [0, 1, 2, 3, K + 1] and every offset p0 in 1020..1800
+    // (including 1086/1087, 1723..1727, etc., where p0 + n_keep == 1023 + 64 * (b + 1)) using records-only metadata pools.
+    for n_keep in [0usize, 1, 2, 3, K + 1] {
+        for p0 in (1020usize..1160).chain(1720..1792) {
+            let mut pools = BlockPools::records_only(128);
+            let mut cache = ServeBlockCache::new();
+            let mut tbl = BlockTable::new(N_BLOCKS).unwrap();
+            let mut state = LaneBlockState::default();
+            let mut full_gpu = vec![CLEARED_GPU_TABLE_ENTRY; N_BLOCKS as usize];
+            let mut win_gpu = vec![CLEARED_GPU_TABLE_ENTRY; N_BLOCKS as usize];
+
+            // Prefill [0, p0) cleanly through ServeBlockCache + pre-step sync.
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, p0).unwrap();
+            sync_span_table_slices(&mut tbl, &pools, 0, p0, &mut full_gpu, &mut win_gpu).unwrap();
+            let toks: Vec<u32> = (0..p0 as u32).collect();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut state, &toks, 0, p0, || vec![0u8; 16]);
+
+            // Allocate and sync verify span [p0, p0 + 1 + K), then finalize via the shared production helper.
+            let alloc = cache.ensure_span_blocks_tracking(&mut pools, &mut tbl, p0, 1 + K).unwrap();
+            sync_span_table_slices(&mut tbl, &pools, p0, 1 + K, &mut full_gpu, &mut win_gpu).unwrap();
+            let fin = cache
+                .finish_verify_span_to_slices(
+                    &mut pools,
+                    &mut tbl,
+                    &mut state,
+                    &alloc,
+                    p0,
+                    n_keep,
+                    &mut full_gpu,
+                    &mut win_gpu,
+                )
+                .unwrap_or_else(|e| panic!("post-verify finalize failed at p0={p0} n_keep={n_keep}: {e}"));
+            let committed = fin.committed_len;
+
+            // GPU shadow table must have no dangling non-CLEARED word where BlockTable cleared an entry.
+            for b in 0..N_BLOCKS {
+                let bi = crate::blocks::BlockIndex::new(b);
+                if tbl.get(BlockKind::Full, bi).unwrap().is_none() {
+                    assert_eq!(full_gpu[b as usize], CLEARED_GPU_TABLE_ENTRY, "dangling Full GPU entry at block {b}");
+                }
+                if tbl.get(BlockKind::Window, bi).unwrap().is_none() {
+                    assert_eq!(win_gpu[b as usize], CLEARED_GPU_TABLE_ENTRY, "dangling Window GPU entry at block {b}");
+                }
+            }
+
+            // Subsequent 1-token decode at `committed` must find every required Full and Window block resident!
+            cache.ensure_span_blocks(&mut pools, &mut tbl, committed, 1).unwrap();
+            sync_span_table_slices(&mut tbl, &pools, committed, 1, &mut full_gpu, &mut win_gpu)
+                .unwrap_or_else(|e| panic!("next decode failed after p0={p0} n_keep={n_keep} committed={committed}: {e}"));
+        }
+    }
+
+    // 2. Max-width 32-lane (32 * 4 = 128 == MAX_SPANS) simultaneous verify + decode step on records-only metadata pools.
+    let mut pools = BlockPools::records_only(2048);
+    let mut cache = ServeBlockCache::new();
+    struct WideVerifyLane {
+        tbl: BlockTable,
+        st: LaneBlockState,
+        fg: Vec<u64>,
+        wg: Vec<u64>,
+        p0: usize,
+    }
+    let mut lanes: Vec<WideVerifyLane> = (0..N_LANES)
+        .map(|i| {
+            let p0 = 1712 + i; // 32 spans 1712..1744 straddle 1723..1728 boundary within 128-row dispatch cap!
+            let mut tbl = BlockTable::new(N_BLOCKS).unwrap();
+            let mut st = LaneBlockState::default();
+            let mut fg = vec![CLEARED_GPU_TABLE_ENTRY; N_BLOCKS as usize];
+            let mut wg = vec![CLEARED_GPU_TABLE_ENTRY; N_BLOCKS as usize];
+            cache.ensure_span_blocks(&mut pools, &mut tbl, 0, p0).unwrap();
+            sync_span_table_slices(&mut tbl, &pools, 0, p0, &mut fg, &mut wg).unwrap();
+            let toks: Vec<u32> = (0..p0 as u32).map(|x| x + (i as u32) * 10_000).collect();
+            cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &toks, 0, p0, || vec![0u8; 16]);
+            assert!((p0 / KV_BLOCK) <= N_BLOCKS as usize);
+            WideVerifyLane { tbl, st, fg, wg, p0 }
+        })
+        .collect();
+
+    let mut allocs = Vec::with_capacity(N_LANES);
+    for l in &mut lanes {
+        let alloc = cache.ensure_span_blocks_tracking(&mut pools, &mut l.tbl, l.p0, 1 + K).unwrap();
+        sync_span_table_slices(&mut l.tbl, &pools, l.p0, 1 + K, &mut l.fg, &mut l.wg).unwrap();
+        allocs.push(alloc);
+    }
+    for (idx, (l, alloc)) in lanes.iter_mut().zip(allocs).enumerate() {
+        let n_keep = 1 + (idx % (1 + K)); // exercises n_keep = 1, 2, 3, 4 simultaneously across all 32 lanes
+        let fin = cache
+            .finish_verify_span_to_slices(&mut pools, &mut l.tbl, &mut l.st, &alloc, l.p0, n_keep, &mut l.fg, &mut l.wg)
+            .unwrap();
+        l.p0 = fin.committed_len;
+    }
+    for l in &mut lanes {
+        cache.ensure_span_blocks(&mut pools, &mut l.tbl, l.p0, 1).unwrap();
+        sync_span_table_slices(&mut l.tbl, &pools, l.p0, 1, &mut l.fg, &mut l.wg).unwrap();
+    }
+
+    // 3. Negative control: clearing a STILL-REQUIRED Window block (>= first_live_window_block_at(1727) = 11)
+    // MUST be rejected by `sync_committed_table_slices`.
+    {
+        let l = &mut lanes[0];
+        let req_win = crate::blocks::first_live_window_block_at(l.p0, EXT, KV_BLOCK) as u32;
+        l.tbl.clear_kind_entry(&mut pools.window, crate::blocks::BlockIndex::new(req_win)).unwrap();
+        let err = sync_committed_table_slices(&mut l.tbl, &pools, l.p0, &mut l.fg, &mut l.wg).unwrap_err();
+        assert!(err.contains(&format!("missing required Window block {req_win}")), "unexpected error: {err}");
+    }
 }
 
 #[test]
@@ -2065,6 +2196,8 @@ fn sync_lane_block_table_64_decode_positions_writes_once_then_63_zero_steps() {
     let slab = Rc::new(RefCell::new(BlockedSlab::new(32)));
     let slot_idx = slab.borrow_mut().alloc_slot(&gpu, 32);
     let lane = Lane {
+        adapter: Cell::new(crate::lora::NO_ADAPTER),
+        test_drop_witness: None,
         kv_swa: RefCell::new(gpu.buffer(16)),
         kv_full: RefCell::new(gpu.buffer(16)),
         swa_cap: Cell::new(0),
@@ -3916,6 +4049,161 @@ fn sparse_topk_pipelined_a_error_b_completed_never_jumps_committed_valid() {
     assert_eq!(tracker_ok.borrow().encoded_valid[0], 17);
 }
 
+/// Encoding Layer 2 sparse decode steps ahead of GPU completion (`Session::generate` / pipelined `encode_step`)
+/// must place each step's `SparseDecTask` in its own ring slot rather than overwriting slot 0 in `sparse_buf`,
+/// and growing `sparse_buf` while earlier steps are still uncommitted must keep their bound `MTLBuffer` alive.
+#[test]
+fn l2_sparse_pipelined_encode_step_preserves_distinct_task_descriptors() {
+    if objc2_metal::MTLCreateSystemDefaultDevice().is_none() {
+        return;
+    }
+    let mut eng = Engine::stub_for_paged_verify_test(5120);
+    eng.gpu = crate::metal::Gpu::new_with_lang(
+        "kernel void k_embed() {}\nkernel void k_build_full_sketch_l2() {}",
+        &["k_embed", "k_build_full_sketch_l2"],
+        false,
+    );
+    eng.stop.set(0);
+    eng.set_sparse_anchors(1);
+    eng.set_sparse_topk(Some(2));
+    let lane = Lane::new(&eng);
+    eng.on(&lane).reserve(2048, false);
+    assert!(!eng.sparse_plan_at(1280).passthrough);
+
+    let cb_a = eng.gpu.cmd();
+    eng.on(&lane).encode_step(&cb_a, 1280, false, false);
+    let cb_b = eng.gpu.cmd();
+    eng.on(&lane).encode_step(&cb_b, 1281, false, false);
+
+    let sbuf_ab = eng.sparse_buf.borrow().as_ref().expect("sparse_buf allocated").clone();
+    let (_, _, sel_u32_base) = eng.last_sparse_meta.get();
+    assert!(
+        sel_u32_base * 4 >= 2 * std::mem::size_of::<SparseDecTask>(),
+        "sel_u32_base ({sel_u32_base}) must leave room for multiple pipelined SparseDecTask slots"
+    );
+    let task0 = unsafe { *(sbuf_ab.contents().as_ptr() as *const SparseDecTask) };
+    assert_eq!(
+        task0.pos, 1280,
+        "encoding step 1281 while step 1280 is uncommitted/in-flight overwrote step 1280's SparseDecTask in slot 0"
+    );
+    let stride_u32 = std::mem::size_of::<SparseDecTask>().div_ceil(4).next_power_of_two();
+    let task1 = unsafe { *((sbuf_ab.contents().as_ptr() as *const u32).add(stride_u32) as *const SparseDecTask) };
+    assert_eq!(task1.pos, 1281, "step 1281's SparseDecTask must occupy slot 1");
+    let initial_len = sbuf_ab.length();
+    drop(sbuf_ab);
+
+    eng.set_sparse_topk(Some(12));
+    assert!(!eng.sparse_plan_at(1900).passthrough);
+    let cb_c = eng.gpu.cmd();
+    eng.on(&lane).encode_step(&cb_c, 1900, false, false);
+    let sbuf_c = eng.sparse_buf.borrow().as_ref().expect("grown sparse_buf").clone();
+    assert!(sbuf_c.length() > initial_len, "higher sparse_topk must grow sparse_buf");
+    let task2 = unsafe { *((sbuf_c.contents().as_ptr() as *const u32).add(2 * stride_u32) as *const SparseDecTask) };
+    assert_eq!(task2.pos, 1900, "step 1900's SparseDecTask must occupy slot 2 in grown sparse_buf");
+    drop(sbuf_c);
+
+    for cb in [&cb_a, &cb_b, &cb_c] {
+        cb.commit();
+    }
+    for cb in [&cb_a, &cb_b, &cb_c] {
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), objc2_metal::MTLCommandBufferStatus::Completed);
+    }
+}
+
+/// `Session::generate` keeps two greedy steps in flight on a contiguous lane: step `p + 1` is encoded while step `p`
+/// may not have run yet. What a step computes must not depend on that. Encoding both steps before committing either
+/// makes the order certain, so the test does not depend on timing.
+#[test]
+#[ignore = "loads full Inkling-2-Mini GGUF on M5 GPU; run in nightly M5 qualification"]
+fn sparse_topk_layer2_step_encoded_ahead_matches_step_by_step_on_m5() {
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    std::env::set_var("INK_NO_WARM", "1");
+    // Exact mode: the default mode's tensor-core prefill attention does not repeat its bits from run to run.
+    let _mode = crate::engine::ExactScope::set(true);
+    let ctx = 5120usize;
+    let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
+        .expect("prepare Inkling-2-Mini")
+        .into_engine(false, 1024)
+        .expect("load Inkling-2-Mini");
+    eng.ensure_batch(1024);
+    eng.ensure_dbatch(2);
+    eng.set_sparse_anchors(4);
+    eng.set_sparse_topk(Some(4));
+    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+    let mut prompt = tk.encode("System specification header: verify deterministic attention arithmetic. ", true);
+    let filler = tk.encode("Cache block alignment preserves exact floating point reduction order. ", false);
+    while prompt.len() < 1700 {
+        prompt.extend_from_slice(&filler);
+    }
+    prompt.truncate(1700);
+    let pf_end = prompt.len() - 1;
+    // (4 anchors + 4 top-k + 16 recent) * 64 = 1,536 keys pass through; every step below is past that.
+    assert!(!eng.sparse_plan_at(pf_end).passthrough, "the sparse plan must be active at {pf_end}");
+
+    const STEPS: usize = 4;
+    let completed = |cb: &CmdBuf| {
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), objc2_metal::MTLCommandBufferStatus::Completed);
+    };
+    // The greedy tokens of STEPS steps after the prompt, and the bits of the last step's logits.
+    let decode_on = |lane: &Lane, ahead: bool| -> (Vec<u32>, Vec<u32>) {
+        let run = eng.on(lane);
+        run.reset();
+        eng.clear_kv_tail(lane, 0);
+        run.set_tokens(0, &prompt);
+        let mut p0 = 0usize;
+        while p0 < pf_end {
+            let n = (pf_end - p0).min(1024);
+            let cb = eng.gpu.cmd();
+            run.encode_prefill(&cb, p0, n, false, false);
+            cb.commit();
+            completed(&cb);
+            p0 += n;
+        }
+        for pos in (pf_end..pf_end + STEPS).step_by(2) {
+            let a = eng.gpu.cmd();
+            run.encode_step(&a, pos, true, true);
+            if !ahead {
+                a.commit();
+                completed(&a);
+            }
+            let b = eng.gpu.cmd();
+            run.encode_step(&b, pos + 1, true, true);
+            if ahead {
+                a.commit();
+            }
+            b.commit();
+            completed(&a);
+            completed(&b);
+        }
+        let toks = (pf_end + 1..=pf_end + STEPS).map(|p| run.token_at(p)).collect();
+        let bits = eng.logits().iter().map(|x| x.to_bits()).collect();
+        (toks, bits)
+    };
+    // Every run gets a lane of its own, so nothing but the encode order differs between them.
+    let decode = |ahead: bool| {
+        let lane = Lane::new(&eng);
+        eng.on(&lane).reserve(2048, false);
+        (decode_on(&lane, ahead), lane)
+    };
+    let differing = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+    let (want, _) = decode(false);
+    let (again, _) = decode(false);
+    let (got, _) = decode(true);
+    eprintln!(
+        "[sparse_l2_ahead] step-by-step {:?}, again {:?} ({} logits differ), ahead {:?} ({} logits differ)",
+        want.0,
+        again.0,
+        differing(&again.1, &want.1),
+        got.0,
+        differing(&got.1, &want.1)
+    );
+    assert!(again == want, "step-by-step decode must repeat itself bit for bit");
+    assert_eq!(got.0, want.0, "a step encoded ahead changed the greedy tokens");
+    assert!(got.1 == want.1, "a step encoded ahead changed the logits of the last step");
+}
+
 #[test]
 #[ignore = "loads full Inkling-2-Mini GGUF on M5 GPU; run in nightly M5 qualification"]
 fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
@@ -3939,6 +4227,8 @@ fn sparse_topk_main_bit_parity_and_4k_needle_retrieval_on_m5() {
     let eval_fixed_prompt_hashes = |kv8: bool, sparse_topk: Option<usize>| -> (u64, u64) {
         // The FP16 hashes predate v2.0.2's tensor-core prefill attention, which only `--exact` turns off.
         let _mode = crate::engine::ExactScope::set(!kv8);
+        // The KV8 hashes predate KV8's tensor-core prefill attention; hold the scalar simdgroup path via `INK_NO_TC_ATTN`.
+        let _simd = kv8.then(crate::engine::NoTcAttnScope::set);
         let eng = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
             .expect("prepare Inkling-2-Mini")
             .into_engine(kv8, 1024)
@@ -5787,9 +6077,27 @@ fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
     assert!(ARITH_ENV.contains(&"INK_NO_KV4_DC"));
 
     // prefill and decode attention share a kernel family only when one of the two switches is set
-    assert!(split_attn_env(|_| false));
-    assert!(!split_attn_env(|name| name == "INK_NO_TC_ATTN"));
-    assert!(!split_attn_env(|name| name == "INK_TC_ATTN_DEC"));
+    for kv8 in [false, true] {
+        assert!(split_attn(true, false, kv8, |_| false));
+        assert!(!split_attn(true, false, kv8, |name| name == "INK_NO_TC_ATTN"));
+        assert!(!split_attn(true, true, kv8, |_| false));
+        assert!(!split_attn(false, false, kv8, |_| false));
+    }
+    assert!(!split_attn(true, false, false, |name| name == "INK_TC_ATTN_DEC"));
+    assert!(split_attn(true, false, true, |name| name == "INK_TC_ATTN_DEC"));
+    assert!(prefill_tc_attn(true, false, false));
+    assert!(
+        !prefill_tc_attn(true, false, true)
+            && !prefill_tc_attn(true, true, false)
+            && !prefill_tc_attn(false, false, false)
+    );
+    assert_eq!(prefill_attn_grid(true, true, EXT, 0, 16), (TC_ATT_TG_ROWS, 16));
+    assert_eq!(prefill_attn_grid(true, true, EXT + 1, 0, 17), (TC_ATT_TG_ROWS, 18));
+    assert_eq!(prefill_attn_grid(true, false, 8192, 0, 32), (TC_ATT_TG_ROWS, 32));
+    assert_eq!(prefill_attn_grid(true, false, 8192, 2048, 32), (1, 32));
+    assert_eq!(prefill_attn_grid(false, true, EXT + 1, 0, 17), (1, 17));
+    assert_eq!(prefill_attn_grid(false, false, 8192, 0, 32), (ATT_TG_ROWS, 32));
+    assert_eq!(prefill_attn_grid(false, false, 8192, 2048, 32), (1, 32));
 }
 
 #[test]
@@ -6272,7 +6580,7 @@ fn tc_attn_cross_kernel_0ulp_m5() {
                 e.buf(&kv_blk_buf, 0, 11);
                 e.buf(&kv_blk_buf, 0, 12);
                 e.pso(&gpu.pso("k_attn_tc_fixed_blk"));
-                e.dispatch((nsplit_grid, NKV, nrows.div_ceil(TC_ATT_TG_ROWS)), 96);
+                e.dispatch(tc_attn_dispatch_grid(is_kv4, nsplit_grid, nrows, TC_ATT_TG_ROWS), 96);
                 e.end();
                 cb.commit();
                 cb.waitUntilCompleted();
@@ -6295,7 +6603,7 @@ fn tc_attn_cross_kernel_0ulp_m5() {
                 e.buf(&kv_l2_buf, 0, 3);
                 e.bytes(&args_l2, 5);
                 e.pso(&gpu.pso("k_attn_tc_fixed_b"));
-                e.dispatch((nsplit_grid, NKV, nrows.div_ceil(TC_ATT_TG_ROWS)), 96);
+                e.dispatch(tc_attn_dispatch_grid(is_kv4, nsplit_grid, nrows, TC_ATT_TG_ROWS), 96);
                 e.end();
                 cb.commit();
                 cb.waitUntilCompleted();
@@ -6763,5 +7071,904 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
                 assert_ne!(sab, want, "sabotage control must detect perturbed weight byte for wtype={wtype}");
             }
         }
+    }
+}
+
+/// `moe_sg_kernel` picks the per-format fp16 prefill MoE kernel for the formats it is compiled for (those of the expert
+/// tensors inky serves: Q4_K, Q8_0, Q5_0, NV4, MX8), and the generic kernel of the same tile class for any other.
+#[test]
+fn prefill_moe_sg_kernel_selects_per_format_variants() {
+    // the mixed Q4_K_M file: Q4_K gate/up in every layer, Q8_0 or Q5_0 down
+    assert_eq!(moe_sg_kernel_for(0, T_Q4_K, true, false), "k_moe_sg8_gu_q4k");
+    assert_eq!(moe_sg_kernel_for(1, T_Q4_K, true, false), "k_moe_sg4_gu_q4k");
+    assert_eq!(moe_sg_kernel_for(0, T_Q8_0, false, false), "k_moe_sg8_dn_q8_0");
+    assert_eq!(moe_sg_kernel_for(1, T_Q8_0, false, false), "k_moe_sg4_dn_q8_0");
+    assert_eq!(moe_sg_kernel_for(0, T_Q5_0, false, false), "k_moe_sg8_dn_q5_0");
+    assert_eq!(moe_sg_kernel_for(1, T_Q5_0, false, false), "k_moe_sg4_dn_q5_0");
+    // each name keeps its class's tile width and role, and the format it was asked for; INK_GENERIC_MOE=1 forces generic
+    for (cls, prefix) in [(0, "k_moe_sg8_"), (1, "k_moe_sg4_")] {
+        for (wtype, ty) in [(T_Q4_K, "q4k"), (T_Q8_0, "q8_0"), (T_Q5_0, "q5_0"), (T_NV4, "nv4"), (T_MX8, "mx8")] {
+            assert_eq!(moe_sg_kernel_for(cls, wtype, true, false), format!("{prefix}gu_{ty}"));
+            assert_eq!(moe_sg_kernel_for(cls, wtype, false, false), format!("{prefix}dn_{ty}"));
+            assert_eq!(moe_sg_kernel_for(cls, wtype, true, true), MOE_CLS[cls].0);
+            assert_eq!(moe_sg_kernel_for(cls, wtype, false, true), MOE_CLS[cls].0);
+        }
+        // a format with no kernel of its own keeps the generic one
+        for wtype in [T_Q6_K, T_BF16, T_F32] {
+            assert_eq!(moe_sg_kernel_for(cls, wtype, true, false), MOE_CLS[cls].0);
+            assert_eq!(moe_sg_kernel_for(cls, wtype, false, false), MOE_CLS[cls].0);
+        }
+    }
+    // the macro that instantiates them in prefill.metal names them the same way, with the same type numbers
+    assert_eq!((T_Q4_K, T_Q8_0, T_Q5_0, T_NV4, T_MX8), (12, 8, 6, 200, 201));
+    let src = include_str!("../prefill.metal");
+    assert!(src.contains(
+        "MOE_SG_T(12, \"q4k\") MOE_SG_T(8, \"q8_0\") MOE_SG_T(6, \"q5_0\") MOE_SG_T(200, \"nv4\") MOE_SG_T(201, \"mx8\")"
+    ));
+    assert!(src.contains("MOE_SG(8, \"k_moe_sg8_gu_\" ty, WT, 1) MOE_SG(4, \"k_moe_sg4_gu_\" ty, WT, 1)"));
+    assert!(src.contains("MOE_SG(8, \"k_moe_sg8_dn_\" ty, WT, 0) MOE_SG(4, \"k_moe_sg4_dn_\" ty, WT, 0)"));
+}
+
+/// GPU parity + sabotage: every per-format `k_moe_sg{8,4}_{gu,dn}_*` prefill MoE kernel writes the same bits as the
+/// generic `k_moe_sg8` / `k_moe_sg4` it replaces, for Q4_K, Q8_0, Q5_0, NV4 (with its per-expert scale) and MX8
+/// experts, gate/up and down, on tiles of 1..=128 tokens. Both run on the same GPU, so this holds on any Metal 4
+/// device; what differs off the M5 is said below.
+#[test]
+#[ignore = "requires a Metal 4 GPU"]
+fn prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit() {
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
+    const FORMATS: [u32; 5] = [T_Q4_K, T_Q8_0, T_Q5_0, T_NV4, T_MX8];
+    let src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let mut klist = vec!["k_moe_sg8", "k_moe_sg4"];
+    for cls in 0..NTC {
+        for wtype in FORMATS {
+            for situ in [false, true] {
+                klist.push(moe_sg_kernel_for(cls, wtype, situ, false));
+            }
+        }
+    }
+    let gpu = Gpu::new_with_lang(&src, &klist, true);
+    // The register epilogues assume the M5's accumulator layout (k_layout_sg; Engine::load keeps these kernels off
+    // elsewhere). On other GPUs the down epilogue still writes deterministically but leaves some outputs unwritten,
+    // and the gate/up one races, so there only down is compared, with the same poison in both runs.
+    let m5 = gpu.dev.name().to_string().contains("M5");
+    let seed = std::cell::Cell::new(0x2545_f491_4f6c_dd1du64);
+    let rnd = || {
+        let mut x = seed.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        seed.set(x);
+        x
+    };
+    // (weights, bytes per row, offset of the per-expert scales (NV4))
+    let make_weights = |wtype: u32, rows: usize, k: usize, nexp: usize| -> (Vec<u8>, usize, u32) {
+        let (blk, bytes) = match wtype {
+            T_Q8_0 | T_MX8 => (32, 34),
+            T_Q5_0 => (32, 22),
+            T_Q4_K => (256, 144),
+            T_NV4 => (32, 18),
+            _ => unreachable!(),
+        };
+        let row_bytes = (k / blk) * bytes;
+        let mut w: Vec<u8> = (0..rows * row_bytes).map(|_| rnd() as u8).collect();
+        let f16_scale = |r: u64| (0x1800u16 | (r as u16 & 0x03ff) | (((r >> 11) as u16 & 1) << 15)).to_le_bytes();
+        for b in w.chunks_mut(bytes) {
+            match wtype {
+                T_Q8_0 | T_Q5_0 => b[0..2].copy_from_slice(&f16_scale(rnd())),
+                T_Q4_K => {
+                    b[0..2].copy_from_slice(&f16_scale(rnd()));
+                    b[2..4].copy_from_slice(&f16_scale(rnd()));
+                }
+                T_NV4 => {
+                    // e4m3 scales of a small exponent, either sign; every code
+                    b[0] = 0x20 | (rnd() as u8 & 0x97);
+                    b[1] = 0x20 | ((rnd() >> 8) as u8 & 0x97);
+                }
+                T_MX8 => {
+                    // a half scale and e4m3 weights of exponent 0..=7, either sign
+                    b[0..2].copy_from_slice(&f16_scale(rnd()));
+                    for q in &mut b[2..34] {
+                        *q &= 0xbf;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        let gs_lo = w.len() as u32;
+        if wtype == T_NV4 {
+            for e_idx in 0..nexp {
+                w.extend_from_slice(&(0.0625f32 * (1.0 + 0.25 * e_idx as f32)).to_le_bytes());
+            }
+        }
+        (w, row_bytes, gs_lo)
+    };
+    const POISON_WANT: u32 = 0x7fc0_dead;
+    const POISON_GOT: u32 = 0x7fc0_beef;
+    const GUARD_WORD: u32 = 0x7fc0_cafe;
+    const GUARD_LEN: usize = 64;
+
+    for (cls, &(generic, max_cnt, threads)) in MOE_CLS.iter().enumerate() {
+        for wtype in FORMATS {
+            for situ in [false, true] {
+                if situ && !m5 {
+                    continue;
+                }
+                let spec = moe_sg_kernel_for(cls, wtype, situ, false);
+                assert_ne!(spec, generic);
+                let k_moe = if situ { E } else { FF };
+                let nrows = if situ { 2 * FF } else { E };
+                let counts: Vec<usize> = if max_cnt > 64 { vec![65, 100, max_cnt] } else { vec![1, 17, max_cnt] };
+                let nexp = counts.len();
+                let (wbytes, row_bytes, gs_lo) = make_weights(wtype, nexp * nrows, k_moe, nexp);
+                let expert_bytes = nrows * row_bytes;
+                let total_as: usize = counts.iter().sum();
+                let x_words = (total_as * k_moe).div_ceil(2);
+                let tl_off = x_words;
+                let ntiles_off = tl_off + nexp * 4;
+                let aw_off = ntiles_off + 4;
+                let out_off = aw_off + total_as;
+                let ldo = if situ { FF } else { E };
+                let out_words = (total_as * ldo).div_ceil(2);
+                let mut arena = vec![0u32; out_off + out_words + GUARD_LEN];
+                for w in arena.iter_mut().take(x_words) {
+                    let h0 = 0x3400u32 | (rnd() as u32 & 0x3ff);
+                    let h1 = 0x3400u32 | ((rnd() >> 16) as u32 & 0x3ff);
+                    *w = h0 | (h1 << 16);
+                }
+                let mut as0 = 0usize;
+                for (ti, &cnt) in counts.iter().enumerate() {
+                    arena[tl_off + ti * 4] = ti as u32;
+                    arena[tl_off + ti * 4 + 1] = as0 as u32;
+                    arena[tl_off + ti * 4 + 2] = cnt as u32;
+                    for j in 0..cnt {
+                        arena[aw_off + as0 + j] = (0.125f32 + 0.01f32 * j as f32).to_bits();
+                    }
+                    as0 += cnt;
+                }
+                arena[ntiles_off] = nexp as u32;
+                let col_blocks = if situ { FF / 32 } else { E / 64 };
+                let run = |kname: &str, poison: u32, perturb_w: bool| -> Vec<u32> {
+                    let mut ar = arena.clone();
+                    ar[out_off..out_off + out_words].fill(poison);
+                    ar[out_off + out_words..].fill(GUARD_WORD);
+                    let mut wb = wbytes.clone();
+                    if perturb_w {
+                        // the scale of the first block of expert 0's first row: every output of that row moves
+                        wb[if wtype == T_NV4 { 0 } else { 1 }] ^= 0x04;
+                    }
+                    let wbuf = gpu.buffer_with(&wb);
+                    let abuf = gpu.buffer_with(unsafe { std::slice::from_raw_parts(ar.as_ptr() as *const u8, ar.len() * 4) });
+                    let ma = MoeGemmHArgs {
+                        w_lo: 0,
+                        w_hi: 0,
+                        expert_bytes: expert_bytes as u32,
+                        row_bytes: row_bytes as u32,
+                        wtype,
+                        nrows: nrows as u32,
+                        k: k_moe as u32,
+                        xh_off: 0,
+                        tiles_off: tl_off as u32,
+                        ntiles_off: ntiles_off as u32,
+                        out_off: out_off as u32,
+                        ldo: ldo as u32,
+                        situ: situ as u32,
+                        aw_off: aw_off as u32,
+                        beta: 4.0,
+                        lbeta: 25.0,
+                        gs_lo: if wtype == T_NV4 { gs_lo } else { 0 },
+                        gs_hi: 0,
+                        pad0: 0,
+                        pad1: 0,
+                    };
+                    let cb = gpu.cmd();
+                    let e = Enc::new(&cb);
+                    e.pso(&gpu.pso(kname));
+                    e.buf(&wbuf, 0, 0);
+                    e.buf(&abuf, 0, 2);
+                    e.bytes(&ma, 5);
+                    e.dispatch((nexp, col_blocks, 1), threads);
+                    e.end();
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    Engine::assert_cmd_ok(&cb, kname);
+                    let ptr = abuf.contents().as_ptr() as *const u32;
+                    let out = unsafe { std::slice::from_raw_parts(ptr.add(out_off), out_words).to_vec() };
+                    let guard = unsafe { std::slice::from_raw_parts(ptr.add(out_off + out_words), GUARD_LEN) };
+                    if m5 {
+                        assert!(out.iter().all(|&u| u != poison), "{kname} left a poisoned output word (wtype={wtype} situ={situ})");
+                    }
+                    assert!(guard.iter().all(|&u| u == GUARD_WORD), "{kname} wrote past its output (wtype={wtype} situ={situ})");
+                    out
+                };
+                let got_poison = if m5 { POISON_GOT } else { POISON_WANT };
+                let want = run(generic, POISON_WANT, false);
+                let got = run(spec, got_poison, false);
+                assert_eq!(got, want, "{spec} differs from {generic} (wtype={wtype} situ={situ})");
+                let sab = run(spec, got_poison, true);
+                assert_ne!(sab, want, "sabotage: a changed weight scale must change {spec}'s output (wtype={wtype})");
+            }
+        }
+    }
+}
+
+/// GPU exactness of the fp16 prefill path's NV4 unpack (`deq16`): every weight the kernel stages equals the value read
+/// byte by byte on the CPU, fp4 code times e4m3 scale (exact in half), for random blocks covering all 16 codes, both
+/// halves of a block, scale bytes of every exponent and sign, and blocks that are only 2-byte aligned (a block is 18
+/// bytes). One-hot inputs make the dense GEMM's float output the staged weight itself, so the test runs on any Metal 4
+/// GPU. Chad's check in chadlyb/erisinky 36c497fb ("an exact table read byte by byte").
+#[test]
+#[ignore = "requires a Metal 4 GPU"]
+fn prefill_nv4_unpack_matches_the_byte_table() {
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+    let src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let gpu = Gpu::new_with_lang(&src, &["k_gemm_sg4"], true);
+    let seed = std::cell::Cell::new(0xbb67_ae85_84ca_a73bu64);
+    let rnd = || {
+        let mut x = seed.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        seed.set(x);
+        x
+    };
+    // FP4 (E2M1): sign, then 0, 0.5, 1, 1.5, 2, 3, 4, 6
+    let fp4 = |n: u8| -> f32 {
+        let m = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(n & 7) as usize];
+        if n & 8 != 0 { -m } else { m }
+    };
+    // E4M3 (bias 7): sign, 4 exponent bits, 3 mantissa bits; exponent 0 is subnormal. Exponent 15 is read as a number,
+    // as the kernel reads it.
+    let e4m3 = |b: u8| -> f32 {
+        let (e, m) = (((b >> 3) & 15) as i32, (b & 7) as f32);
+        let v = if e == 0 { m / 8.0 * 2f32.powi(-6) } else { (1.0 + m / 8.0) * 2f32.powi(e - 7) };
+        if b & 0x80 != 0 { -v } else { v }
+    };
+    const K: usize = 64;
+    const ROWS: usize = 64;
+    const T: usize = 64;
+    const ROW_BYTES: usize = K / 32 * 18;
+    const GUARD_WORD: u32 = 0x7fc0_cafe;
+    const POISON: u32 = 0x7fc0_dead;
+    let x_words = T * K / 2;
+    let (mut codes_seen, mut exps_seen) = ([false; 16], [false; 32]);
+    for round in 0..24 {
+        let mut w: Vec<u8> = (0..ROWS * ROW_BYTES).map(|_| rnd() as u8).collect();
+        if round == 0 {
+            // every scale byte once, in both halves of a block
+            for (i, blk) in w.chunks_mut(18).enumerate() {
+                blk[0] = i as u8;
+                blk[1] = (255 - i) as u8;
+            }
+        }
+        let mut arena = vec![0u32; x_words + T * ROWS + 64];
+        for t in 0..T {
+            // X[t][k] = 1.0 (half 0x3c00) at k = t
+            arena[(t * K + t) / 2] |= 0x3c00 << (16 * ((t * K + t) % 2));
+        }
+        arena[x_words..x_words + T * ROWS].fill(POISON);
+        arena[x_words + T * ROWS..].fill(GUARD_WORD);
+        let wbuf = gpu.buffer_with(&w);
+        let abuf = gpu.buffer_with(unsafe { std::slice::from_raw_parts(arena.as_ptr() as *const u8, arena.len() * 4) });
+        let mut ga = GemmHArgs { nseg: 1, t: T as u32, ..Default::default() };
+        ga.seg[0] = HSeg {
+            w_lo: 0,
+            w_hi: 0,
+            row_bytes: ROW_BYTES as u32,
+            wtype: T_NV4,
+            nrows: ROWS as u32,
+            k: K as u32,
+            tile_start: 0,
+            xh_off: 0,
+            out_off: x_words as u32,
+            ldo: ROWS as u32,
+            wsrc: 0,
+            hout: 0,
+        };
+        let cb = gpu.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&gpu.pso("k_gemm_sg4"));
+        e.buf(&wbuf, 0, 0);
+        e.buf(&wbuf, 0, 1);
+        e.buf(&abuf, 0, 2);
+        e.bytes(&ga, 5);
+        e.dispatch((1, ROWS / 64, 1), 128);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        Engine::assert_cmd_ok(&cb, "k_gemm_sg4");
+        let ptr = abuf.contents().as_ptr() as *const u32;
+        let out = unsafe { std::slice::from_raw_parts(ptr.add(x_words), T * ROWS) };
+        let guard = unsafe { std::slice::from_raw_parts(ptr.add(x_words + T * ROWS), 64) };
+        assert!(guard.iter().all(|&u| u == GUARD_WORD), "k_gemm_sg4 wrote past its output");
+        for r in 0..ROWS {
+            for k in 0..K {
+                let blk = &w[r * ROW_BYTES + (k / 32) * 18..][..18];
+                let (hp, j) = ((k % 32) / 16, k % 16);
+                let code = if hp == 1 { blk[2 + j] >> 4 } else { blk[2 + j] & 15 };
+                let want = fp4(code) * e4m3(blk[hp]);
+                // the product is exact in half, so the staged half is the value itself
+                assert_eq!(crate::blocks::f16_bits_to_f32(crate::blocks::f32_to_f16_bits(want)), want);
+                let got = out[k * ROWS + r];
+                assert_ne!(got, POISON, "row {r} weight {k} was not written (round {round})");
+                assert!(
+                    f32::from_bits(got) == want,
+                    "NV4 weight (row {r}, k {k}, round {round}): code {code:#x} scale {:#04x} staged as {} ({got:#010x}), the bytes say {want}",
+                    blk[hp],
+                    f32::from_bits(got)
+                );
+                codes_seen[code as usize] = true;
+                exps_seen[(blk[hp] >> 3) as usize] = true;
+            }
+        }
+    }
+    assert!(codes_seen.iter().all(|&s| s) && exps_seen.iter().all(|&s| s), "the test must cover every code and scale exponent");
+}
+
+#[test]
+fn kv8_tc_prefill_shader_staging_and_arith_knobs_invariants() {
+    use crate::blocks::PrefillArithMode;
+
+    for use_mpp in [false, true] {
+        for hgemm in [false, true] {
+            for exact in [false, true] {
+                for no_tc_attn in [false, true] {
+                    let eff_hgemm = use_mpp && hgemm;
+                    let want_tc = eff_hgemm && !exact && !no_tc_attn;
+                    assert_eq!(prefill_tc_attn(eff_hgemm, exact, no_tc_attn), want_tc);
+                    let want_mode = if !use_mpp {
+                        PrefillArithMode::Metal3SimdF32
+                    } else if !eff_hgemm {
+                        PrefillArithMode::MppTensorF32Simd
+                    } else if want_tc {
+                        PrefillArithMode::MppHalfTensorCore
+                    } else {
+                        PrefillArithMode::MppHalfSimd
+                    };
+                    assert_eq!(Engine::prefill_arith_mode_from_parts(use_mpp, hgemm, exact, no_tc_attn), want_mode);
+                }
+            }
+        }
+    }
+
+    let prefill_src = include_str!("../prefill.metal");
+    let slice_kernel = |kname: &str| -> &str {
+        let anchor = format!("kernel void {kname}(");
+        let idx = prefill_src.find(&anchor).expect("kernel must exist in prefill.metal");
+        let rest = &prefill_src[idx..];
+        let end = rest[1..].find("\nkernel void ").map_or(rest.len(), |p| p + 1);
+        &rest[..end]
+    };
+    for kname in ["k_attn_tc_fixed_blk", "k_attn_tc_fixed_b"] {
+        let ksrc = slice_kernel(kname);
+        assert!(
+            !ksrc.contains("(void) PB; (void) A;"),
+            "{kname} must not compile to an empty #ifdef KV8 no-op stub"
+        );
+        assert!(
+            ksrc.contains("tc_kv8_scores(") && ksrc.contains("tc_interior_bounds("),
+            "{kname} must dispatch direct-int8 tc_kv8_scores and universal tc_interior_bounds"
+        );
+    }
+    for dec_k in ["k_attn_tc_dec", "k_attn_tc_dec_solo", "k_attn_tc_grp_dec", "k_attn_tc_sparse_dec"] {
+        assert!(
+            slice_kernel(dec_k).contains("#ifdef KV8"),
+            "decode kernel {dec_k} must retain its #ifdef KV8 guard"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Apple M5 Metal 4 tensor-core GPU and local GGUF"]
+fn kv8_tc_prefill_matches_scalar_kv8_kl_and_interior_tile_invariants_on_m5() {
+    use crate::blocks::{KvMode, PrefillArithMode};
+    use crate::poolgate::{Layer3Pool, StepPath};
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
+
+    let dev = objc2_metal::MTLCreateSystemDefaultDevice().expect("Metal device required");
+    assert!(dev.name().to_string().contains("M5"), "M5 GPU required, got `{}`", dev.name());
+
+    // 1. Verify 0-ULP bit-identity of universal `tc_interior_bounds` fast path vs `TC_KV8_NO_INTERIOR` across FP16, KV8, and KV4.
+    let base_src = format!("{}\n{}", include_str!("../kernels.metal"), include_str!("../prefill.metal"));
+    let kv8_src = format!("#define KV8 1\n{base_src}");
+    let kv4_src = format!("#define KV4 1\n#define KV4_DC_OFF 256u\n{base_src}");
+    for (mname, msrc) in [("fp16", base_src.as_str()), ("kv8", kv8_src.as_str()), ("kv4", kv4_src.as_str())] {
+        let no_int_src = format!("#define TC_KV8_NO_INTERIOR 1\n{msrc}");
+        let g_fast = Gpu::new(msrc, &["k_attn_tc_fixed_b"]);
+        let g_ref = Gpu::new(&no_int_src, &["k_attn_tc_fixed_b"]);
+        let pos0 = 2050usize;
+        let nrows = 17usize;
+        let total_keys = pos0 + nrows;
+        let cap = total_keys.div_ceil(64) * 64;
+        let nsplit = fixed_attn_nsplit(false, total_keys);
+        let row_b = match mname {
+            "kv4" => 66,
+            "kv8" => 128,
+            _ => 256,
+        };
+        let kv_bytes: Vec<u8> = (0..2 * NKV * cap * row_b).map(|i| ((i * 37 + 11) & 0x7f) as u8).collect();
+        let pb_bytes = vec![0u8; 4096 + EXT * NREL * 4];
+        let q_words = (nrows * NH * HD).div_ceil(2);
+        let r_words = nrows * NH * NREL;
+        let sink_words = nrows * NH;
+        let part_words = nrows * NH * nsplit * (HD + 2);
+        let mut act_words = vec![0x3800_3800u32; q_words + r_words + sink_words + part_words + 64];
+        for w in &mut act_words[q_words + r_words..q_words + r_words + sink_words] {
+            *w = 1.0f32.to_bits();
+        }
+        let run_one = |g: &Gpu| -> Vec<u32> {
+            let kv_b = g.buffer_with(&kv_bytes);
+            let pb_b = g.buffer_with(&pb_bytes);
+            let act_b = g.buffer_with(unsafe {
+                std::slice::from_raw_parts(act_words.as_ptr().cast::<u8>(), act_words.len() * 4)
+            });
+            let args = PreparedAttnArgs {
+                pos0: pos0 as u32,
+                window: 0,
+                cap: cap as u32,
+                idx0: 0,
+                k_base: 0,
+                v_base: if mname == "kv4" { (NKV * cap) as u32 } else { (NKV * cap * HD) as u32 },
+                q_off: 0,
+                r_off: q_words as u32,
+                sink_off: (q_words + r_words) as u32,
+                gate_off: 0,
+                out_off: 0,
+                relbias_w: 4096,
+                part_off: (q_words + r_words + sink_words) as u32,
+                kps: 256,
+                nsplit: nsplit as u32,
+                half_io: 1,
+                ring: 0,
+                full_budget: 0,
+                kv4_slot: 0,
+                tg_rows: TC_ATT_TG_ROWS as u32,
+                nrows: nrows as u32,
+                pad: [0; 3],
+            };
+            let cb = g.cmd();
+            let e = Enc::new(&cb);
+            e.buf(&pb_b, 0, 1);
+            e.buf(&act_b, 0, 2);
+            e.buf(&kv_b, 0, 3);
+            e.pso(&g.pso("k_attn_tc_fixed_b"));
+            e.bytes(&args, 5);
+            e.dispatch(tc_attn_dispatch_grid(mname == "kv4", nsplit, nrows, TC_ATT_TG_ROWS), 96);
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            Engine::assert_cmd_ok(&cb, mname);
+            unsafe {
+                std::slice::from_raw_parts(
+                    act_b.contents().as_ptr().cast::<u32>().add(q_words + r_words + sink_words),
+                    part_words,
+                )
+                .to_vec()
+            }
+        };
+        assert_eq!(run_one(&g_fast), run_one(&g_ref), "interior-tile fast path must be 0-ULP identical in {mname}");
+    }
+
+    // 2. End-to-end real-model `--kv8` tensor-core vs `INK_NO_TC_ATTN=1` scalar KL & Layer 2/3 0-ULP parity.
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    let ctx = 2304usize;
+    let eng = Engine::prepare_model(&model, ctx, LaneStore::Pooled)
+        .and_then(|p| p.into_engine_mode(KvMode::Kv8, ctx))
+        .expect("load model in Kv8 mode");
+    eng.ensure_batch(eng.chunk);
+    assert_eq!(eng.prefill_arith_mode(), PrefillArithMode::MppHalfTensorCore);
+    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+    let base_toks = tk.encode(
+        "Explain how unified memory bandwidth and matrix coprocessors interact during transformer prefill. ",
+        true,
+    );
+    let mut prompt = Vec::with_capacity(2100);
+    while prompt.len() < 2060 {
+        prompt.extend_from_slice(&base_toks);
+    }
+    prompt.truncate(2060);
+
+    let tc_l3_logits = {
+        let pool = Layer3Pool::new(&eng, 1);
+        let l = pool.new_lane(&prompt, ctx);
+        pool.prefill(&[(l, 0, prompt.len())]);
+        pool.logits(0)
+    };
+    let tc_l2_logits = {
+        let eng_l2 = Engine::prepare_model(&model, ctx, LaneStore::Contiguous)
+            .and_then(|p| p.into_engine_mode(KvMode::Kv8, ctx))
+            .expect("load L2 Kv8");
+        eng_l2.ensure_batch(eng_l2.chunk);
+        let lane = Lane::new(&eng_l2);
+        let run = eng_l2.on(&lane);
+        run.reserve(ctx, false);
+        run.reset();
+        run.set_tokens(0, &prompt);
+        let cb = eng_l2.gpu.cmd();
+        run.encode_prefill(&cb, 0, prompt.len(), true, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let lg = eng_l2.logits().to_vec();
+        lg
+    };
+    assert_eq!(tc_l3_logits.len(), tc_l2_logits.len());
+    for (i, (&a, &b)) in tc_l3_logits.iter().zip(tc_l2_logits.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "KV8 TC Layer 3 != Layer 2 at vocab idx {i}");
+    }
+
+    let sc_logits = {
+        let _simd = crate::engine::NoTcAttnScope::set();
+        assert_eq!(eng.prefill_arith_mode(), PrefillArithMode::MppHalfSimd);
+        let pool = Layer3Pool::new(&eng, 1);
+        let l = pool.new_lane(&prompt, ctx);
+        pool.prefill(&[(l, 0, prompt.len())]);
+        pool.logits(0)
+    };
+
+    let softmax = |lg: &[f32]| -> (usize, Vec<f64>) {
+        let mut best_i = 0usize;
+        let mut mx = f32::NEG_INFINITY;
+        for (i, &v) in lg.iter().enumerate() {
+            if v > mx {
+                mx = v;
+                best_i = i;
+            }
+        }
+        let mut exps: Vec<f64> = lg.iter().map(|&v| ((v - mx) as f64).exp()).collect();
+        let sum: f64 = exps.iter().sum();
+        for p in &mut exps {
+            *p /= sum;
+        }
+        (best_i, exps)
+    };
+    let (top_tc, p_tc) = softmax(&tc_l3_logits);
+    let (top_sc, p_sc) = softmax(&sc_logits);
+    let kl: f64 = p_sc
+        .iter()
+        .zip(p_tc.iter())
+        .filter(|(&ps, _)| ps > 1e-12)
+        .map(|(&ps, &pt)| ps * (ps / pt.max(1e-30)).ln())
+        .sum();
+    assert_eq!(top_tc, top_sc, "KV8 TC vs scalar top-1 mismatch ({top_tc} vs {top_sc}, kl={kl})");
+    assert!(kl < 1e-4, "KV8 TC vs scalar KL {kl} >= 1e-4");
+}
+
+/// Measurement, not a gate: what reusing decode-written K/V costs under `--kv8` (the approximate reply-end start
+/// `--kv-stitch` binds). Turn 1 is a long code prompt and a greedy reply; turn 2 appends a user message. Three lanes
+/// then run turn 2's generation, all teacher-forced on the cold lane's greedy tokens:
+/// - cold: turn 2's whole prompt prefilled from position 0 (the reference),
+/// - exact reuse: turn 1's prompt prefilled, then the reply and the new message prefilled (what an exact start gives),
+/// - approximate reuse: turn 1's prompt prefilled, the reply decoded token by token (as it was served), then the new
+///   message prefilled (what the decode-written reply-end start gives).
+/// Prints per-step KL(cold || lane) and top-1 agreement. `INK_REUSE_T1` sets turn 1's prompt length (default 2,000;
+/// above 65,536 sparse decode is active, with the serve defaults topk 128, anchors 16), `INK_REUSE_KV8=0` runs fp16.
+#[test]
+#[ignore = "requires local Inkling-2-Mini GGUF model on Metal GPU; prints a measurement"]
+fn kv8_decode_written_reuse_kl_against_cold() {
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    assert!(std::path::Path::new(&model).exists(), "model not found at {model}");
+    let t1_len: usize = std::env::var("INK_REUSE_T1").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000);
+    let kv8 = std::env::var("INK_REUSE_KV8").map(|v| v != "0").unwrap_or(true);
+    let (n_reply, n_gen) = (96usize, 64usize);
+    let prev_kv8 = KV8.swap(kv8, std::sync::atomic::Ordering::Relaxed);
+    let prev_kv4 = KV4.swap(false, std::sync::atomic::Ordering::Relaxed);
+    let ctx = (t1_len + 1024).next_multiple_of(1024);
+    let eng = Engine::load(&model, ctx);
+    KV8.store(prev_kv8, std::sync::atomic::Ordering::Relaxed);
+    KV4.store(prev_kv4, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(eng.kv8, kv8);
+    eng.set_sparse_topk(Some(128));
+    eng.set_sparse_anchors(16);
+    eng.set_sparse_min_ctx(SPARSE_DEFAULT_MIN_CTX);
+    eng.ensure_batch(eng.chunk);
+    eng.ensure_dbatch(1);
+    let tk = crate::tokenizer::Tokenizer::load(&eng.g);
+    let enc = |s: &str| tk.encode(s, true);
+
+    // Turn 1: varied real text (this crate's own source), cut to `t1_len` tokens.
+    let mut code = String::new();
+    for f in ["src/engine.rs", "src/serve.rs", "src/serve/block_cache.rs", "src/main.rs", "src/blocks.rs"] {
+        code.push_str(&std::fs::read_to_string(f).expect("read source"));
+    }
+    let head = enc("<|message_system|><|content_text|>You are a careful code reviewer.<|end_message|><|message_user|><|content_text|>");
+    let tail = enc("\n\nExplain in detail what the code above does, function by function.<|end_message|><|message_model|><|content_text|>");
+    let mut body = tk.encode(&code, false);
+    body.truncate(t1_len - head.len() - tail.len());
+    let turn1: Vec<u32> = [head, body, tail].concat();
+    let stops = [tk.eos, enc("<|content_model_end_sampling|>")[0], enc("<|end_message|>")[0]];
+
+    let prefill = |lane: &Lane, toks: &[u32], from: usize| {
+        let run = eng.on(lane);
+        run.set_tokens(from, &toks[from..]);
+        let mut p = from;
+        while p < toks.len() {
+            let c = eng.chunk.min(toks.len() - p);
+            let cb = eng.gpu.cmd();
+            eng.encode_spans(&cb, &[Span { lane, p0: p, t: c }], p + c == toks.len(), false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            p += c;
+        }
+        eng.logits().to_vec()
+    };
+    let decode = |lane: &Lane, pos: usize, tok: u32| -> Vec<f32> {
+        eng.on(lane).set_tokens(pos, &[tok]);
+        let cb = eng.gpu.cmd();
+        eng.encode_decode(&cb, &[Span { lane, p0: pos, t: 1 }], true, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+        eng.span_logits(0).to_vec()
+    };
+    let argmax = |v: &[f32]| crate::sampler::checked_argmax(v).unwrap();
+    let new_lane = |n: usize| {
+        let lane = Lane::new(&eng);
+        eng.on(&lane).reserve(n, true);
+        lane
+    };
+    let total = turn1.len() + n_reply + 64 + n_gen + 8;
+
+    // Approximate lane: turn 1 as served (prefill, then decode the reply greedily).
+    let approx = new_lane(total);
+    let mut lg = prefill(&approx, &turn1, 0);
+    let mut reply = Vec::new();
+    let mut pos = turn1.len();
+    loop {
+        let tok = argmax(&lg) as u32;
+        reply.push(tok);
+        if reply.len() == n_reply || stops.contains(&tok) {
+            break;
+        }
+        lg = decode(&approx, pos, tok);
+        pos += 1;
+    }
+    // `pos` now holds the last reply token, sampled and not yet written.
+    let mut turn2 = turn1.clone();
+    turn2.extend_from_slice(&reply);
+    turn2.extend(enc("<|end_message|><|message_user|><|content_text|>Now list three concrete bugs or risks in that code and how to fix each.<|end_message|><|message_model|><|content_text|>"));
+    eprintln!("[reuse] kv8={kv8} turn1={} reply={} (decode-written {}) turn2={}", turn1.len(), reply.len(), pos - turn1.len(), turn2.len());
+
+    let cold = new_lane(total);
+    let exact = new_lane(total);
+    let lg_cold0 = prefill(&cold, &turn2, 0);
+    prefill(&exact, &turn1, 0);
+    let lg_exact0 = prefill(&exact, &turn2, turn1.len());
+    let lg_approx0 = prefill(&approx, &turn2, pos);
+
+    // The reply rows themselves on full layers: decode-written (approx) against prefill-written (exact).
+    if kv8 {
+        let full_passes: std::collections::BTreeSet<usize> =
+            eng.slot_kind.iter().filter(|k| !k.0).map(|k| k.1).collect();
+        let (ka, ke) = (approx.kv_full.borrow(), exact.kv_full.borrow());
+        let cap = approx.full_cap.get();
+        assert_eq!(cap, exact.full_cap.get());
+        let (ba, be) = unsafe {
+            (
+                std::slice::from_raw_parts(ka.contents().as_ptr() as *const u8, ka.length()),
+                std::slice::from_raw_parts(ke.contents().as_ptr() as *const u8, ke.length()),
+            )
+        };
+        let (mut rows, mut rows_diff, mut code_diff, mut vals, mut vals_diff, mut max_rel) = (0, 0, 0, 0, 0, 0.0f32);
+        let mut by_pass = Vec::new();
+        let mut big = 0usize;
+        let mut rel_sum = 0.0f64;
+        for &i in &full_passes {
+            let before = vals_diff;
+            for g in 0..NKV {
+                let off = (((i * 2) * NKV + g) * cap + turn1.len() - 1) * HD;
+                assert_eq!(&ba[off..off + HD], &be[off..off + HD], "prompt rows are prefill-written on both lanes");
+            }
+            for plane in 0..2 {
+                for g in 0..NKV {
+                    for p in turn1.len()..pos {
+                        let off = (((i * 2 + plane) * NKV + g) * cap + p) * HD;
+                        let (ra, re) = (&ba[off..off + HD], &be[off..off + HD]);
+                        let (sa, se) = (crate::blocks::kv8_vscale_cpu(ra), crate::blocks::kv8_vscale_cpu(re));
+                        rows += 1;
+                        rows_diff += usize::from(ra != re);
+                        code_diff += usize::from(sa != se);
+                        let mx = re.iter().map(|&b| (b as i8 as f32 * se).abs()).fold(0.0f32, f32::max).max(1e-12);
+                        for (&a, &b) in ra.iter().zip(re) {
+                            vals += 1;
+                            vals_diff += usize::from(a != b);
+                            let rel = (a as i8 as f32 * sa - b as i8 as f32 * se).abs() / mx;
+                            max_rel = max_rel.max(rel);
+                            rel_sum += rel as f64;
+                            big += usize::from(rel > 0.05);
+                        }
+                    }
+                }
+            }
+            by_pass.push(format!("{i}:{:.0}%", 100.0 * (vals_diff - before) as f64 / (2 * NKV * (pos - turn1.len()) * HD) as f64));
+        }
+        eprintln!("[reuse] int8 values differing per full pass: {}; mean |diff| {:.4} of the row max, {big} values off by > 5%", by_pass.join(" "), rel_sum / vals as f64);
+        eprintln!(
+            "[reuse] decode- vs prefill-written reply rows (full layers): {rows_diff}/{rows} rows differ, {code_diff} scale codes differ, {vals_diff}/{vals} int8 values differ ({:.1}%), max |diff| {:.3} of the row's max",
+            100.0 * vals_diff as f64 / vals as f64,
+            max_rel
+        );
+    }
+
+    let kl = |p: &[f32], q: &[f32]| -> f64 {
+        let sc = eng.softcap as f64;
+        let cap = |x: f32| if sc > 0.0 { sc * (x as f64 / sc).tanh() } else { x as f64 };
+        let lse = |v: &[f32]| {
+            let m = v.iter().map(|&x| cap(x)).fold(f64::NEG_INFINITY, f64::max);
+            m + v.iter().map(|&x| (cap(x) - m).exp()).sum::<f64>().ln()
+        };
+        let (lp, lq) = (lse(p), lse(q));
+        p.iter().zip(q).map(|(&a, &b)| { let la = cap(a) - lp; la.exp() * (la - (cap(b) - lq)) }).sum::<f64>().max(0.0)
+    };
+    let (mut kl_e, mut kl_a) = (Vec::new(), Vec::new());
+    let (mut top_e, mut top_a) = (0usize, 0usize);
+    let (mut lc, mut le, mut la) = (lg_cold0, lg_exact0, lg_approx0);
+    let mut p = turn2.len();
+    let mut cold_logits = Vec::new();
+    let mut forced = Vec::new();
+    for step in 0..n_gen {
+        let want = argmax(&lc);
+        cold_logits.push(lc.clone());
+        forced.push(want);
+        kl_e.push(kl(&lc, &le));
+        kl_a.push(kl(&lc, &la));
+        top_e += usize::from(argmax(&le) == want);
+        top_a += usize::from(argmax(&la) == want);
+        if step + 1 == n_gen {
+            break;
+        }
+        let t = want as u32;
+        lc = decode(&cold, p, t);
+        le = decode(&exact, p, t);
+        la = decode(&approx, p, t);
+        p += 1;
+    }
+    let stats = |v: &[f64]| (v.iter().cloned().fold(0.0, f64::max), v.iter().sum::<f64>() / v.len() as f64, v[0]);
+    let (we, me, fe) = stats(&kl_e);
+    let (wa, ma, fa) = stats(&kl_a);
+    eprintln!("[reuse] exact-reuse  vs cold: KL worst {we:.3e} mean {me:.3e} first {fe:.3e}, top-1 {top_e}/{n_gen}");
+    eprintln!("[reuse] approx-reuse vs cold: KL worst {wa:.3e} mean {ma:.3e} first {fa:.3e}, top-1 {top_a}/{n_gen}");
+    assert!(kl_a.iter().chain(&kl_e).all(|k| k.is_finite()));
+
+    // Scale: what the 8-bit cache itself costs, as KL(fp16 cold || kv8 cold) on the same forced tokens.
+    if kv8 && std::env::var_os("INK_REUSE_FP16_REF").is_some() {
+        let prev = KV8.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let e16 = Engine::load(&model, ctx);
+        KV8.store(prev, std::sync::atomic::Ordering::Relaxed);
+        e16.set_sparse_topk(Some(128));
+        e16.set_sparse_anchors(16);
+        e16.set_sparse_min_ctx(SPARSE_DEFAULT_MIN_CTX);
+        e16.ensure_batch(e16.chunk);
+        e16.ensure_dbatch(1);
+        let lane = Lane::new(&e16);
+        let run = e16.on(&lane);
+        run.reserve(total, true);
+        run.set_tokens(0, &turn2);
+        let mut p = 0;
+        while p < turn2.len() {
+            let c = e16.chunk.min(turn2.len() - p);
+            let cb = e16.gpu.cmd();
+            e16.encode_spans(&cb, &[Span { lane: &lane, p0: p, t: c }], p + c == turn2.len(), false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            p += c;
+        }
+        let mut l16 = e16.logits().to_vec();
+        let (mut ks, mut top) = (Vec::new(), 0usize);
+        for step in 0..n_gen {
+            ks.push(kl(&l16, &cold_logits[step]));
+            top += usize::from(argmax(&l16) == forced[step]);
+            if step + 1 == n_gen {
+                break;
+            }
+            run.set_tokens(p, &[forced[step]]);
+            let cb = e16.gpu.cmd();
+            e16.encode_decode(&cb, &[Span { lane: &lane, p0: p, t: 1 }], true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            l16 = e16.span_logits(0).to_vec();
+            p += 1;
+        }
+        let (w, m, f) = stats(&ks);
+        eprintln!("[reuse] kv8 cold vs fp16 cold:  KL worst {w:.3e} mean {m:.3e} first {f:.3e}, top-1 {top}/{n_gen}");
+    }
+}
+
+/// The multi-span tail trim keeps each long span's last `TAIL_ROWS` rows and every row of a short one, packed in
+/// span order; one span, or no span long enough to trim, takes no plan.
+#[test]
+fn tail_plan_keeps_each_spans_tail_in_compact_rows() {
+    use fast_paths::{TAIL_MIN_T, TAIL_ROWS};
+    assert_eq!(TailPlan::new(&[]), None);
+    assert_eq!(TailPlan::new(&[4096]), None, "one span trims in place");
+    assert_eq!(TailPlan::new(&[1, 7, 16, 1]), None, "nothing longer than TAIL_MIN_T");
+    assert_eq!(TailPlan::new(&vec![17; MAX_SPANS + 1]), None, "more spans than one copy table holds");
+    let lens = [31, 1, 23, 7, 17, 1, 29, TAIL_MIN_T, TAIL_MIN_T + 1];
+    let p = TailPlan::new(&lens).expect("long spans trim");
+    let mut c0 = 0;
+    for (s, &t) in p.spans.iter().zip(&lens) {
+        let rows = if t > TAIL_MIN_T { TAIL_ROWS } else { t };
+        assert_eq!(*s, TailSpan { ts: t - rows, rows, c0 }, "t={t}");
+        // the conv-state update reads the last three rows: a trimmed span keeps at least three
+        assert!(s.rows == t || s.rows >= 3);
+        c0 += rows;
+    }
+    assert_eq!(p.n, c0);
+    assert!(p.n < lens.iter().sum::<usize>());
+    let p = TailPlan::new(&vec![TAIL_MIN_T + 1; MAX_SPANS]).expect("a full batch");
+    assert_eq!(p.n, MAX_SPANS * TAIL_ROWS);
+}
+
+/// The gather table maps each span's batch rows `row0 + ts ..` to its compact rows `c0 ..`; the scatter table is its
+/// mirror, so a gather followed by a scatter puts every kept row back where it was.
+#[test]
+fn tail_plan_copy_tables_mirror_each_other() {
+    let lens = [40usize, 3, 100, 1];
+    let row0: Vec<usize> = lens.iter().scan(0, |r, &t| Some(std::mem::replace(r, *r + t))).collect();
+    let p = TailPlan::new(&lens).unwrap();
+    let g = p.copy_table(&row0, true);
+    let s = p.copy_table(&row0, false);
+    let rc = |src_row, dst_row, rows| RowCopySpan { src_row, dst_row, rows, pad: 0 };
+    assert_eq!(g, vec![rc(32, 0, 8), rc(40, 8, 3), rc(135, 11, 8), rc(143, 19, 1)]);
+    for (a, b) in g.iter().zip(&s) {
+        assert_eq!((a.src_row, a.dst_row, a.rows), (b.dst_row, b.src_row, b.rows));
+    }
+    // emulate k_rowcopy on a word arena: batch rows are their row index, gather then scatter into a clean batch
+    let words = 3usize;
+    let t: usize = lens.iter().sum();
+    let batch: Vec<u32> = (0..t * words).map(|i| (i / words) as u32).collect();
+    let mut compact = vec![u32::MAX; p.n * words];
+    for c in &g {
+        for r in 0..c.rows as usize {
+            for w in 0..words {
+                compact[(c.dst_row as usize + r) * words + w] = batch[(c.src_row as usize + r) * words + w];
+            }
+        }
+    }
+    let mut back = vec![u32::MAX; t * words];
+    for c in &s {
+        for r in 0..c.rows as usize {
+            for w in 0..words {
+                back[(c.dst_row as usize + r) * words + w] = compact[(c.src_row as usize + r) * words + w];
+            }
+        }
+    }
+    for (si, sp) in p.spans.iter().enumerate() {
+        for r in 0..lens[si] {
+            let row = row0[si] + r;
+            let want = if r >= sp.ts { row as u32 } else { u32::MAX };
+            assert_eq!(back[row * words], want, "span {si} row {r}");
+        }
+    }
+    assert!(compact.iter().all(|&v| v != u32::MAX), "every compact row is written");
+}
+
+/// `RowCopyArgs` is inline constants: it matches the shader's layout and fits `setBytes` (4 KiB).
+#[test]
+fn row_copy_args_match_the_kernel() {
+    assert_eq!(std::mem::size_of::<RowCopySpan>(), 16);
+    assert_eq!(std::mem::size_of::<RowCopyArgs>(), 32 + 16 * MAX_SPANS);
+    assert!(std::mem::size_of::<RowCopyArgs>() <= 4096);
+    let src = include_str!("../prefill.metal");
+    assert!(src.contains(&format!("RowCopySpan sp[{MAX_SPANS}];")));
+    assert!(KERNELS.contains(&"k_rowcopy") && KERNELS_NON_MPP.contains(&"k_rowcopy"));
+}
+
+/// The kept rows cover the two width-4 post-convs: the first three compact rows of a trimmed span read the conv state in
+/// place of their real predecessors, the attention post-conv passes that to `mid` rows `ts..ts+3`, and the FFN post-conv
+/// to output rows `ts..ts+6`. The logits row `t - 1` is exact only when `ts + 6 <= t - 1`, so at least 7 rows are kept
+/// (a 6-row plant fails `inky spans --exact` on an M5, a 7-row one passes; review of #270). Every compact scratch array
+/// (`msg`, `gain_o`, `inp`: the arena's row count of E f32 words) also holds the widest row gathered into it.
+#[test]
+fn tail_trim_keeps_enough_rows_and_fits_its_scratch() {
+    use fast_paths::{TAIL_MIN_T, TAIL_ROWS};
+    const CONV_HISTORY: usize = 3; // k_postconv_b: x[t-3..=t]
+    const {
+        assert!(TAIL_ROWS > 2 * CONV_HISTORY, "the logits row must be past both post-convs' wrong rows");
+        assert!(TAIL_ROWS >= CONV_HISTORY, "the conv-state update reads each span's last three compact rows");
+        assert!(TAIL_MIN_T >= TAIL_ROWS, "a trimmed span is longer than the rows it keeps");
+    }
+    // widest row per scratch array, in 32-bit words: half x (E / 2), half attention output (NH * HD / 2), half q and
+    // gate (NH * HD / 2), f32 rel (NH * NREL) and sink (NH), f32 block and layer outputs (E)
+    const {
+        assert!(E / 2 <= E && NH * HD / 2 <= E && NH * NREL <= E && NH <= E);
     }
 }

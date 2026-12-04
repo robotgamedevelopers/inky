@@ -1622,19 +1622,22 @@ fn spill_enforces_effective_backend_precision_and_layout_fallback_compatibility(
         Engine::resolve_effective_hgemm(true, false, true),
         false,
         false,
-        false,
     );
     let m_exact_mpp = Engine::prefill_arith_mode_from_parts(
         true,
         Engine::resolve_effective_hgemm(true, false, true),
-        false,
         true,
         false,
+    );
+    let m_no_tc_attn = Engine::prefill_arith_mode_from_parts(
+        true,
+        Engine::resolve_effective_hgemm(true, false, true),
+        false,
+        true,
     );
     let m_layout_fallback = Engine::prefill_arith_mode_from_parts(
         true,
         Engine::resolve_effective_hgemm(true, false, false),
-        false,
         true,
         false,
     );
@@ -1643,16 +1646,15 @@ fn spill_enforces_effective_backend_precision_and_layout_fallback_compatibility(
         Engine::resolve_effective_hgemm(true, true, true),
         false,
         false,
-        false,
     );
     let m_non_mpp = Engine::prefill_arith_mode_from_parts(
         false,
         Engine::resolve_effective_hgemm(false, false, true),
-        false,
         true,
         false,
     );
     assert_eq!(m_tc, PrefillArithMode::MppHalfTensorCore);
+    assert_eq!(m_no_tc_attn, PrefillArithMode::MppHalfSimd);
     assert_eq!(m_exact_mpp, PrefillArithMode::MppHalfSimd);
     assert_eq!(m_layout_fallback, PrefillArithMode::MppTensorF32Simd);
     assert_eq!(m_no_hgemm_tc_req, PrefillArithMode::MppTensorF32Simd);
@@ -1782,4 +1784,35 @@ fn rejected_prefill_marker_is_never_read_for_its_description() {
     reader.read_to_end(&mut remaining).unwrap();
     assert_eq!(remaining, b"still unread");
     assert_eq!(rotation.unwrap().old_mode_desc, "kvb=2 (fp16), invalid-prefill-arith");
+}
+
+#[test]
+fn a_late_worker_read_never_brings_back_a_removed_block() {
+    // The restore worker read this block for a restore that was then cancelled; the block was removed
+    // (its start was restored by another lane, trimmed, or collected) before the read was applied.
+    let scratch = ScratchTestDir::new("late-read");
+    let two_blocks = 2 * (SPILL_HEADER_LEN + 64) as u64;
+    let mut store = SpillStore::open(scratch.path(), two_blocks).unwrap();
+
+    let gone = store.fresh_key(SpillBlockKind::Full);
+    store.write_block(gone, 1, &[7u8; 64], None, &HashSet::new()).unwrap();
+    let late = read_block_from_dir(store.dir(), store.kvb(), gone, Some(64));
+    assert!(matches!(late.outcome, ReadOutcome::Hit(_)));
+    assert!(store.remove_block(gone));
+    assert_eq!(store.used_bytes(), 0);
+
+    let _ = store.apply_raw_read(gone, late);
+    assert!(!store.contains(gone), "a removed block stays removed");
+    assert_eq!(store.used_bytes(), 0, "a file that is not on disk is not charged to the budget");
+
+    // The budget holds exactly two blocks, and two real blocks are all that is on disk: neither is collected.
+    let a = store.fresh_key(SpillBlockKind::Full);
+    let (_, evicted) = store.write_block(a, 1, &[1u8; 64], None, &HashSet::new()).unwrap();
+    assert!(evicted.is_empty());
+    let b = store.fresh_key(SpillBlockKind::Full);
+    let (outcome, evicted) = store.write_block(b, 1, &[2u8; 64], None, &HashSet::new()).unwrap();
+    assert!(matches!(outcome, WriteOutcome::Written { .. }));
+    assert!(evicted.is_empty(), "a block that is not there cost a real block its place: {evicted:?}");
+    assert!(matches!(store.read_block(a, Some(64)), ReadOutcome::Hit(blk) if blk.kv_bytes == [1u8; 64]));
+    assert_eq!(store.used_bytes(), two_blocks);
 }

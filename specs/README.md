@@ -8,21 +8,29 @@ proof of GPU arithmetic or wall-clock timing.
 Run on a designated Linux or Apple Silicon M5 bench, never a laptop.
 Every check, `.cfg` file, trace script, and mutation is verified by
 `scripts/check-tla-tiers.sh` (and `scripts/check-tla-tiers.sh --self-test`) to run in
-**exactly one** part of the nightly tier, and none per pull request (`157` checks and mutants: `0` per pull
-request, `157` nightly). Pull-request CI runs unit tests and a smoke test only (Glenn, 2026-11-25); all TLA+ runs in
-`.github/workflows/nightly.yml` on the fleet's self-hosted runners:
+**exactly one** part of exactly one tier (`247` checks and mutants: `205` per pull request, `42` nightly). The code is
+bound to the model or the model does not count (Glenn): the per-pull-request tier, `.github/workflows/tla.yml`, runs on
+every pull request and every push to `main` and `sprint-bench/fast`, on GitHub-hosted Linux runners, one job of two
+minutes or less per part; only the exhaustive models too slow for that run in `.github/workflows/nightly.yml` on the
+fleet's self-hosted runners:
 
-- **Nightly `tla` matrix (Linux fleet hosts)**:
-  - `scripts/check-tla.sh memmode` — `specs/memmode/MemMode.tla` (`1` positive + `9` reversed witnesses, including temporal liveness `UnfairRestart`), plus `scripts/check-tla-tiers.sh` and `--self-test`.
-  - `scripts/check-tla.sh blocks` — `specs/run_tlc.zsh` non-grouped matrix checks (`66` runs across `PrefixTree`, `PrefixTreeTrace`, `BlockLayout`, `SlabWord`, `BlockedSlab`, `VecAlloc`, `VerifyRollback`, `KvDiskTier`, `SwaRing`, `SpanPins`, `StartTails`, `InBlock`, `InBlockTrace`).
-  - `scripts/check-tla.sh grouped` — `specs/run_tlc.zsh` grouped matrix checks (`19` runs across `GroupedLayout`, `PoisonGate`, `ScratchTail`).
-  - `scripts/check-tla.sh traces` — all seven CPU-only trace-conformance scripts in parallel (`check-memmode-traces.sh`, `check-blockbook-traces.sh`, `check-cache-traces.sh`, `check-scheduler-traces.sh`, `check-poisongate-traces.sh`, `check-serve-step-traces.sh`, `check-serve-cache-traces.sh`), each pinning every single-line Rust mutation to the exact TLA+ invariant or action property it violates.
+- **Per pull request, `tla` matrix (`.github/workflows/tla.yml`)**:
+  - `scripts/check-tla.sh memmode` — `specs/memmode/MemMode.tla` (`1` positive + `12` reversed witnesses, including temporal liveness `UnfairRestart`).
+  - `scripts/check-tla.sh grouped` — the `GroupedLayout`, `PoisonGate`, `ScratchTail` and `SplitArena` checks of `specs/run_tlc.zsh`.
+  - `scripts/check-tla.sh blocks-layout` — the `BlockLayout`, `KvStitch`, `StartTails`, `BlockedSlab` and `SlabWord` checks.
+  - `scripts/check-tla.sh blocks-wide` — the `PrefixTree` and `SparseTopk` checks, less the heavy models.
+  - `scripts/check-tla.sh blocks-bypass` — the `ServeStepBypass` checks and reversed witnesses, less the heavy models.
+  - `scripts/check-tla.sh blocks-thinkcap` — the `ThinkCap` checks and reversed witnesses (with #224's tool-call header mask).
+  - `scripts/check-tla.sh model-NAME` — one heavy model alone with a TLC worker per core (`PrefixTreeFast`, `PrefixTreeEvictFast`, `ServeStepBypassW3`, `SparseTopk4`, `CardStartLease`).
+  - `scripts/check-tla.sh blocks` — every other `specs/run_tlc.zsh` check; a new model lands here.
+  - `scripts/check-tla.sh trace-NAME` — one CPU-only trace-conformance script per job (`memmode`, `blockbook`, `cache`, `scheduler`, `poisongate`, `serve-step`, `serve-cache`, `serve-ownership`, `sparsetopk`, `kv-stitch`), each pinning every single-line Rust mutation to the exact TLA+ invariant or action property it violates.
+  - `tla-tiers` — `scripts/check-tla-tiers.sh` and `--self-test`.
 - **Nightly `tla-layout-nightly` (M5 Mac) and `tla-scheduler` (Linux fleet host) jobs, `TLA_NIGHTLY=1`**:
   - `scripts/check-tla.sh layout-nightly` — exhaustive `PrefixTreeNightly` (`2` slots, up to `3` sealed nodes), simulated 21-node `PrefixTree` (`256` traces x `128` steps), three `src/prefix.rs` trace mutants (`no-evict`, `full-match`, `ref-leak`), and `StartTails3` (`Capacity = 3` per kind).
   - `scripts/check-tla.sh scheduler` (`specs/run_cache_scheduler.sh`) — `30` exhaustive `CacheScheduler` runs (`11` positive safety + liveness + action-property configs and `19` reversed witnesses; `-Xmx8g` on Linux).
 
-With Java 21 and the pinned `v1.8.0` `tla2tools.jar`
-(`fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713`):
+With Java 21 and the pinned `tla2tools.jar` (tlaplus build `bc1b506`, fetched from this repository's
+`tla-tools-fdffef24` release; `fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713`):
 
 ```sh
 TLA_JAR_CACHE=~/.cache/inky-tla sh scripts/check-tla.sh
@@ -210,12 +218,20 @@ source mutations required to produce TLC counterexamples.
 ## Serve scheduler traces (`ServeStepTrace`)
 
 `scripts/check-serve-step-traces.sh` replays decisions taken by `ServeStepPlanner` against
-`specs/ServeStepTrace.tla` across 34 deterministic workloads (share 0, 35, 60 and 100, plus an arrivals
-workload with `W + 2` lanes that needs the reserve at `W - 1`; each frame is a plan or a
-step-time charge, and the share credit is chained across frames) (and can replay recorded JSONL
-from `serve::scheduler_trace::dump` or Metal serving runs via `--replay`), pinning source
-mutations to TLC counterexamples (`never-preempt`, `frozen-age`, `late-reserve`, `stale-age`,
-`ignore-credit`, `unclamped-time`).
+`specs/ServeStepTrace.tla` across 39 deterministic workloads, all with serve's 64-token block
+alignment: the random walk on 36 seeds (share 0, 35, 60 and 100; budgets from one token per lane
+to 159, and from tick 48 a contended prefill cap on a quarter of the steps), among them 415, 567
+and 597, where c2a26ce left a lane at age 17; the arrivals workload with `W + 2` lanes at the full
+4096-token chunk and again at 48 tokens (below one block, the reserve at `W - 1`); and a built
+ceiling workload (a lane paused at `W`, owed prefillers sharing one block and a part, and a final
+1-token step outside the bound). Each frame is a plan or a step-time charge; a plan carries the
+incoming budget, the cap and the budget the planner used, and the share credit is chained across
+frames. It can replay recorded JSONL from `serve::scheduler_trace::dump` or Metal serving runs via
+`--replay`, and pins 17 source mutations to TLC counterexamples: `never-preempt`, `frozen-age`,
+`late-reserve`, `stale-age`, `ignore-credit`, `unclamped-time`; on the aligned path
+`owed-lane-waits` (c2a26ce's rule), `no-owed-token`, `fit-at-budget`, `skip-unfit`, `block-short`,
+`one-block-unaligned`, `leftover-youngest`, `leftover-kept`; and on the cap `cap-below-floor`,
+`cap-ignored`, `floor-dropped`.
 
 ## Serve step bypass bound (`ServeStepBypass`)
 
@@ -231,8 +247,21 @@ Reversed witnesses, each failing `BypassBound`: `BypassOldRuleW1` and `BypassOld
 at `W = 1` and `W = 2` with `W + 2` lanes, Stella Codex's counterexamples),
 `BypassOldRuleBackpressure` (15d7e83, a held decoder returns at `W`), `BypassNoReserve` and
 `BypassNoReserveW1` (the exact counter without the reserve at `W - 1`), `BypassStaleAge`
-(no cap at `W - 1` for a lane that sits out), `BypassNeverPreempt` (starves prefill) and
-`BypassShareOverCeiling` (starves decode). Run by `specs/run_tlc.zsh`.
+(no cap at `W - 1` for a lane that sits out), `BypassNeverPreempt` (starves prefill),
+`BypassShareOverCeiling` (starves decode) and `BypassAlignedWait` (c2a26ce's aligned step at
+`W = 16`: whole spans only, one per step, so of two prefillers that reach `W` together the second
+reaches 17). Block alignment is no condition of the bound: an owed prefiller without a whole span
+takes a part-block span. Run by `specs/run_tlc.zsh`.
+
+`specs/ServeStepDefer.tla` extends it with the step after the plan: serve finds no blocks for
+some picked lanes and defers them unserved (`ServeStepPlanner::unserve`). The counter stays as
+the plan left it (the lane is owed and listed first in the next plan that picks it, an order the
+Rust tests check), and the three invariants hold in `ServeStepDeferW1`, `ServeStepDeferW1Ticks`,
+`ServeStepDefer3`, `ServeStepDefer4`, `ServeStepDeferTicks` and `ServeStepDeferW3` (the bounds
+above). `DeferAgePlusOneW1`, `DeferAgePlusOne` and `DeferAgePlusOneTicks` are the reversed
+witnesses for 6ee65d2, which restored the age before the plan plus one: a decoder deferred and
+woken every step ties a prefiller at `W` and the tie goes to decode, `W + 1` bypasses. It folds
+into `ServeStepBypass.tla` once PR 222 lands.
 
 ```sh
 INKY_SCHED_TRACE_SEED=1 INKY_SCHED_TRACE_OUT=/tmp/serve-seed-1.jsonl \

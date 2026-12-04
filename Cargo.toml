@@ -1,6 +1,6 @@
 [package]
 name = "inky-engine"
-version = "2.0.4"
+version = "3.0.0"
 edition = "2021"
 description = "A hand-fused Metal inference engine for Thinking Machines' Inkling 2 Mini, for Apple M5 Macs"
 license = "GPL-3.0-or-later"
@@ -9,7 +9,7 @@ readme = "README.md"
 keywords = ["inference", "metal", "llm", "gguf", "apple-silicon"]
 categories = ["command-line-utilities", "science"]
 # what a crates.io build needs: the sources, the Metal shaders, the tunings they embed, and the TLA+ specs
-include = ["/src/**", "/tunings/**", "/specs/**", "/Cargo.toml", "/Cargo.lock", "/LICENSE", "/README.md"]
+include = ["/build.rs", "/src/**", "/tunings/**", "/specs/**", "/Cargo.toml", "/Cargo.lock", "/LICENSE", "/README.md"]
 
 [[bin]]
 name = "inky"
@@ -21,7 +21,9 @@ objc2-foundation = "0.3"
 objc2-metal = "0.3"
 block2 = "0.6"
 libc = "0.2"
-serde_json = "1"
+# float_roundtrip: serde_json reads every float literal as its nearest f64 (the default can be an ulp off), so a
+# tool call's numbers reach the client exactly as the model wrote them (json_grammar::read_call_body).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [profile.release]
 opt-level = 3

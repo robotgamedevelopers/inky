@@ -168,20 +168,30 @@ impl PreparedModel {
         } else {
             0
         };
+        let on = |name: &str| super::dev_switch(std::env::var(name).ok().as_deref());
+        let (tc_exp2, tc_lazy) = (on("INK_TC_EXP2"), on("INK_TC_LAZY_RESCALE"));
+        if !kv8 && (tc_exp2 || tc_lazy) {
+            eprintln!("[inky] tensor-core prefill softmax reordering refused: KV8 only (--kv8); this cache keeps the exact order");
+        }
         let kv_header = if kv4 {
             format!("#define KV4 1\n#define KV4_DC_OFF {k_dc_rot_off}u\n")
         } else if kv8 {
-            "#define KV8 1\n".to_string()
+            let softmax = super::tc_softmax_defines(kv8, tc_exp2, tc_lazy);
+            if !softmax.is_empty() {
+                eprintln!("[inky] tensor-core prefill softmax reordered: {}", softmax.trim_end().replace('\n', ", "));
+            }
+            format!("#define KV8 1\n{softmax}")
         } else {
             String::new()
         };
         let src = format!(
-            "{}{}{}\n{}\n{}",
+            "{}{}{}\n{}\n{}\n{}",
             kv_header,
             if !use_mpp { "#define NO_MPP 1\n" } else { "" },
             include_str!("../kernels.metal"),
             include_str!("../prefill.metal"),
-            include_str!("../bench_kernels.metal")
+            include_str!("../bench_kernels.metal"),
+            include_str!("../lora.metal")
         );
         let kvb = mode.kvb_tag() as usize;
         let kv_row_bytes = mode.row_bytes() as usize;
@@ -191,6 +201,24 @@ impl PreparedModel {
         }
         let w = gpu.buffer_nocopy(self.g.ptr(), self.g.map_len());
         let pbuf = gpu.buffer_with(&self.pb.data);
+        let lora = {
+            use crate::lora::Proj;
+            let layers = &self.layers;
+            crate::lora::Registry::from_env(
+                &gpu,
+                layers.len(),
+                |l, p| {
+                    let w = match p {
+                        Proj::Q => &layers[l].wq,
+                        Proj::K => &layers[l].wk,
+                        Proj::V => &layers[l].wv,
+                        Proj::O => &layers[l].wo,
+                    };
+                    (w.k as usize, w.rows as usize)
+                },
+                64,
+            )?
+        };
 
         let max_split = super::split_scratch_slots(self.max_ctx);
         let ar = Arena::new(max_split, N_VOCAB_PAD);
@@ -232,6 +260,7 @@ impl PreparedModel {
             decode_splits: tuning.decode_splits,
             tensor: use_mpp,
             hgemm: Engine::resolve_effective_hgemm(use_mpp, std::env::var_os("INK_NO_HGEMM").is_some(), true),
+            lora,
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(),
             sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
@@ -239,9 +268,13 @@ impl PreparedModel {
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx: self.max_ctx, n_vocab: self.n_vocab,
             verify_keep: RefCell::new(None), verify_record: Cell::new(false),
+            pinned_nonterminal_steps: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            test_drop_witness: RefCell::new(None),
             block_pool,
             blocked_slab,
             loopcd_omega: Cell::new(0.0),
+            never_tok: Cell::new(u32::MAX),
             early_cbs: RefCell::new(Vec::new()),
             guided_logit_rows: Cell::new(0),
             lg_weak: RefCell::new(None),
@@ -260,8 +293,24 @@ impl PreparedModel {
             sparse_buf: RefCell::new(None),
             last_sparse_meta: Cell::new((0, 0, 0)),
             last_sparse_task_blks: RefCell::new(Vec::new()),
+            l2_sparse_task_seq: Cell::new(0),
+            l2_sparse_task_users: RefCell::new(Default::default()),
+            l2_sparse_task_off: Cell::new(0),
             pending_sketch_batches: RefCell::new(std::collections::VecDeque::new()),
             l2_catchup_dispatches: Cell::new(0),
+            sparse_prefill: sparse_prefill::SparsePrefillState::from_env(),
+            verify_sparse: RefCell::new(None),
+            verify_sparse_bufs: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            test_logit_target: Cell::new(None),
+            #[cfg(test)]
+            test_pin_full_after_prefill: Cell::new(false),
+            #[cfg(test)]
+            test_pinned_full_slot: Cell::new(None),
+            #[cfg(test)]
+            test_verify_dispatches: Cell::new(0),
+            #[cfg(test)]
+            test_decode_dispatches: Cell::new(0),
         };
         eng.ensure_batch(64);
         let layout_ok = !eng.hgemm || eng.layout_ok();
@@ -271,6 +320,15 @@ impl PreparedModel {
             eprintln!("[inky] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
         }
         eng.hgemm = eff_hgemm;
+        if eng.hgemm {
+            // build the prefill MoE kernels of this model's expert formats now, not in the first prefill
+            for l in &eng.layers {
+                for cls in 0..NTC {
+                    eng.gpu.pso(moe_sg_kernel(cls, l.gu.ty, true));
+                    eng.gpu.pso(moe_sg_kernel(cls, l.dn.ty, false));
+                }
+            }
+        }
         if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
         if eng.kv4 { eng.calibrate_kv4_dc_mean()?; }
         Ok(eng)

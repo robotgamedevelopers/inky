@@ -243,8 +243,12 @@ inline float tg_max(float v, threadgroup float * sh, ushort sg, ushort lane, ush
 }
 
 // "last threadgroup done" detection: every TG bumps a device counter after its writes; the TG that observes
-// count == total-1 knows all others finished (device-scope seq_cst fences make their writes visible) and resets it.
-// `mem_device | mem_threadgroup` at exit ensures non-zero threads in the winning TG acquire other TGs' device writes.
+// count == total-1 is the last to arrive, and resets the counter. The counter and the device-scope fences order the
+// arrivals, but they do not by themselves make other TGs' plain device stores visible: device memory is coherent only
+// within a threadgroup unless the pointer is `coherent(device)`. Every value one TG stores and the last one reads must
+// therefore go through a `coherent(device)` pointer on both sides. Plain pointers race: on the M3 Ultra the last TG of
+// `k_ctrl_apply` read whole 32-channel blocks as their stale zeros and wrote them back over the fresh values, so
+// single-stream decode logits differed from run to run (KL up to 30).
 inline bool last_tg(device atomic_uint * ctr, uint total, ushort tid, threadgroup uint * flag) {
     threadgroup_barrier(mem_flags::mem_device);
     if (tid == 0) {
@@ -681,8 +685,8 @@ struct Seg {
 struct MvArgs { uint nseg; float eps; uint post, ctr; uint bias_off, sel_off; float wscale; uint pad; Seg seg[12]; };
 
 // top-k over NEXP router logits (sigmoid scores + selection bias), normalized weights * wscale. one simdgroup.
-inline void topk_sg(device float * A, device const uchar * PB, uint logits_off, uint bias_off, uint sel_off, float wscale, ushort lane) {
-    device const float * lg = A + logits_off;
+inline void topk_sg(coherent(device) device float * A, device const uchar * PB, uint logits_off, uint bias_off, uint sel_off, float wscale, ushort lane) {
+    coherent(device) device const float * lg = A + logits_off;
     device const float * bias = (device const float *) (PB + bias_off);
     float pr[4], sel[4];
     for (int i = 0; i < 4; i++) {
@@ -715,7 +719,8 @@ inline void topk_sg(device float * A, device const uchar * PB, uint logits_off, 
 #define MV_NR  2
 #define MV_ROWS (MV_NSG * MV_NR)
 
-inline void mv_epilogue(constant Seg & S, uint row, float y, device float * A, device float * CS, device const uchar * PB) {
+template <typename AP>
+inline void mv_epilogue(constant Seg & S, uint row, float y, AP A, device float * CS, device const uchar * PB) {
     if (S.epi == 0) { A[S.out_off + row] = y; return; }
     // post short-conv (static taps) over channel `row` (S.epi == 2: dry-state, read CS without updating)
     device float * h = CS + S.cs_off + row * 3;
@@ -754,11 +759,15 @@ kernel void k_mv(device const uchar * W [[buffer(0)]], device const uchar * PB [
     else dot_bf16<MV_NR>(wp, S.K, x, lane, sumf);
     for (int rr = 0; rr < MV_NR; rr++) {
         const float y = simd_sum(sumf[rr]);
-        if (lane == 0 && row0 + rr < S.nrows) mv_epilogue(S, row0 + rr, y, A, CS, PB);
+        if (lane == 0 && row0 + rr < S.nrows) {
+            // post == 1: the last threadgroup reads every row, so they are stored device-coherent (see last_tg)
+            if (args.post == 1) mv_epilogue(S, row0 + rr, y, (coherent(device) device float *) A, CS, PB);
+            else mv_epilogue(S, row0 + rr, y, A, CS, PB);
+        }
     }
     }
     if (args.post == 1 && last_tg(CTR + args.ctr, ntg, sg * 32 + lane, &flag) && sg == 0)
-        topk_sg(A, PB, args.seg[0].out_off, args.bias_off, args.sel_off, args.wscale, lane);
+        topk_sg((coherent(device) device float *) A, PB, args.seg[0].out_off, args.bias_off, args.sel_off, args.wscale, lane);
 }
 
 // k_mv over the same weights for nv.x vectors at a stride of nv.y floats (the lanes of a decode batch): each weight row
@@ -790,12 +799,16 @@ kernel void k_mvb(device const uchar * W [[buffer(0)]], device const uchar * PB 
             else dot_bf16<MV_NR>(wp, S.K, x, lane, sumf);
             for (int rr = 0; rr < MV_NR; rr++) {
                 const float y = simd_sum(sumf[rr]);
-                if (lane == 0 && row0 + rr < S.nrows) A[S.out_off + v * nv.y + row0 + rr] = y;
+                if (lane == 0 && row0 + rr < S.nrows) {
+                    // post == 1: the last threadgroup reads every row, so they are stored device-coherent (see last_tg)
+                    if (args.post == 1) ((coherent(device) device float *) A)[S.out_off + v * nv.y + row0 + rr] = y;
+                    else A[S.out_off + v * nv.y + row0 + rr] = y;
+                }
             }
         }
     }
     if (args.post == 1 && last_tg(CTR + args.ctr, ntg, sg * 32 + lane, &flag) && sg == 0)
-        for (uint v = 0; v < nv.x; v++) topk_sg(A, PB, args.seg[0].out_off + v * nv.y, args.bias_off, args.sel_off + v * nv.y, args.wscale, lane);
+        for (uint v = 0; v < nv.x; v++) topk_sg((coherent(device) device float *) A, PB, args.seg[0].out_off + v * nv.y, args.bias_off, args.sel_off + v * nv.y, args.wscale, lane);
 }
 
 // mv_epilogue for one lane, after k_mvb wrote the raw projection y to out_off: the post short-conv over each channel
@@ -822,8 +835,9 @@ struct CtrlJob { uint u_off, m_off, d_off, out_off, gain_off, forget_off, res_ou
 struct CtrlArgs { uint nC; uint tstride; uint pad1, pad2; CtrlJob job[4]; };
 
 // out = u*(1 - tanh(F.g)) + tanh(G.g)*m ; G,F: E x 64 bf16. 8 lanes per channel; 256-thread TG = 32 channels.
-// writes per-TG partial sum of squares of out to ss_off[tg] (for a downstream RMSNorm).
-kernel void k_ctrl_apply(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant CtrlArgs & a [[buffer(5)]],
+// writes per-TG partial sum of squares of out to ss_off[tg] (for a downstream RMSNorm). The last threadgroup reads every
+// threadgroup's partial and output and rescales the outputs in place, so A is coherent(device) (see last_tg).
+kernel void k_ctrl_apply(device const uchar * PB [[buffer(1)]], coherent(device) device float * A [[buffer(2)]], constant CtrlArgs & a [[buffer(5)]],
                          device atomic_uint * CTR [[buffer(7)]], uint3 tg [[threadgroup_position_in_grid]], uint3 ntg [[threadgroups_per_grid]],
                          ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float sh[32];
@@ -1144,7 +1158,9 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const AttnArgs keys = a;
     attn_split<true>(PB, A, KV, keys, work, sink, sp, g, p_lo, p_hi, split_start, p1, 0u, tid, sg, lane);
-    // the last split of this kv group combines all splits (+ the zero-logit sink) and applies the sigmoid gate
+    // the last split of this kv group combines all splits (+ the zero-logit sink) and applies the sigmoid gate.
+    // NOT race-free: the partials are plain device stores (see last_tg). Only the dev switch INK_FUSE_COMB reaches it
+    // (every engine path defaults to the separate combine, and serve refuses the switch).
     threadgroup uint flag;
     if ((a.pad & 1u) == 0u && last_tg(CTR + a.ctr + g, a.nsplit, tid, &flag)) {
         for (int h = 0; h < 3; h++) {
@@ -1239,7 +1255,10 @@ struct PreparedAttnArgs {
     uint sink_off, gate_off, out_off, relbias_w;
     uint part_off, kps, nsplit, half_io;
     uint ring, full_budget, kv4_slot, tg_rows;
-    uint nrows, pad0, pad1, pad2;
+    // `sel_words` != 0: sparse prefill (`INK_SPARSE_PREFILL`) on `k_attn_tc_fixed_blk`, which reads the per
+    // (query block, KV head) key-block masks `sel_words` u32 words each from `buffer(14)`; mask row
+    // `((pos >> 6) - sel_qb0) * NKV + g`. 0 everywhere else (every other kernel ignores both).
+    uint nrows, sel_words, sel_qb0, pad2;
 };
 
 kernel void k_attn_fixed_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
@@ -1499,14 +1518,24 @@ kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar 
 
 // ---------------------------------------------------------------------------------------------
 // argmax over logits (two stages). stage 1: grid G TGs x 1024 threads -> partial (val, idx). stage 2: 1 TG.
-struct ArgmaxArgs { uint logits_off, n, part_off, nparts, out_index, checked; uint pad0, pad1; };
+// never_tok (<|endoftext|>, Engine::set_never_token; 0xFFFFFFFFu = none) is never the argmax.
+struct ArgmaxArgs { uint logits_off, n, part_off, nparts, out_index, checked, never_tok; uint pad1; };
 
 kernel void k_argmax1(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[buffer(5)]],
                       uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float bv[32]; threadgroup int bi[32];
-    float best = -INFINITY; int idx = 0;
-    for (uint i = tg * 1024 + tid; i < a.n; i += ntg * 1024) { const float v = A[a.logits_off + i]; if (v > best) { best = v; idx = i; } }
+    float best = -INFINITY; int idx = 0x7fffffff;
+    for (uint i = tg * 1024 + tid; i < a.n; i += ntg * 1024) {
+        const uint bits = ((device const uint *) A)[a.logits_off + i];
+        // Any NaN or +Inf (even at `never_tok`) poisons `best` to +Inf so `k_argmax2` fails closed (-1);
+        // `-Inf` (0xff800000u) stays masked out for `k_gumbel` and empty-row callers.
+        if ((bits & 0x7f800000u) == 0x7f800000u && bits != 0xff800000u) { best = INFINITY; idx = int(i); }
+        else if (i != a.never_tok) {
+            const float v = as_type<float>(bits);
+            if (v > best) { best = v; idx = int(i); }
+        }
+    }
     const float m = simd_max(best);
     int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
     if (lane == 0) { bv[sg] = m; bi[sg] = c; }
@@ -1529,24 +1558,28 @@ kernel void k_argmax2(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[
     const float m = simd_max(best);
     int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
     if (lane == 0) {
-        // Checked Gumbel rows reserve +infinity for invalid logits and -infinity for masked tokens.
-        const bool invalid = a.checked && (as_type<uint>(m) & 0x7f800000u) == 0x7f800000u;
-        toks[a.out_index] = invalid ? -1 : (uint(c) < a.n ? c : 0);
+        // Fail closed for checked Gumbel and for unchecked greedy session argmax.
+        // An empty partial keeps idx at 0x7fffffff. Writing 0 there commits a real token id.
+        // `checked` stays in ArgmaxArgs so both callers share one struct.
+        const bool non_finite = (as_type<uint>(m) & 0x7f800000u) == 0x7f800000u;
+        toks[a.out_index] = (non_finite || uint(c) >= a.n) ? -1 : c;
     }
 }
 
 // GPU Gumbel-max sampling (chadlyb/erisinky): argmax(softcap(l) / T + G), G = -log(-log(u)),
 // draws from softmax(softcap(l) / T) when top_k == 0 && top_p >= 1.0.
-// ban_tok != 0xFFFFFFFFu masks that token to -INFINITY (used by hard thinking_budget close).
-struct SampArgs { uint logits_off, n, seed_lo, seed_hi, pos, ban_tok; float temp, softcap; };
+// ban_tok != 0xFFFFFFFFu masks that token to -INFINITY (used by hard thinking_budget close); never_tok likewise
+// (<|endoftext|>, Engine::set_never_token).
+struct SampArgs { uint logits_off, n, seed_lo, seed_hi, pos, ban_tok, never_tok; float temp, softcap; };
 inline uint mix32(uint h) { h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16; return h; }
 kernel void k_gumbel(device float * A [[buffer(2)]], constant SampArgs & a [[buffer(5)]],
                      uint i [[thread_position_in_grid]]) {
     if (i >= a.n) return;
-    float x = A[a.logits_off + i];
+    const uint raw = ((device const uint *) A)[a.logits_off + i];
     // Check the raw value before either masking or softcapping can hide the fault.
-    if ((as_type<uint>(x) & 0x7f800000u) == 0x7f800000u) { A[a.logits_off + i] = INFINITY; return; }
-    if (i == a.ban_tok) { A[a.logits_off + i] = -INFINITY; return; }
+    if ((raw & 0x7f800000u) == 0x7f800000u) { A[a.logits_off + i] = INFINITY; return; }
+    float x = as_type<float>(raw);
+    if (i == a.ban_tok || i == a.never_tok) { A[a.logits_off + i] = -INFINITY; return; }
     // Match the CPU sampler's raw argmax, including its tie rule, at near-zero temperatures.
     if (a.temp < 1e-5f) return;
     if (a.softcap > 0.0f) x = a.softcap * precise::tanh(x / a.softcap);
@@ -2643,8 +2676,11 @@ struct DSparkSpanDesc {
     uint  base_pos;
     uint  ban_tok;
     float temp;
-    uint  pad1, pad2;
+    uint  never_tok; // <|endoftext|> (Engine::set_never_token), masked like ban_tok
+    uint  onehot;    // 1: deterministic draft (prompt lookup), q = one_hot(dx); DRAFT_LG is not read
 };
+
+inline bool dspark_banned(const DSparkSpanDesc desc, uint v) { return v == desc.ban_tok || v == desc.never_tok; }
 
 struct DSparkRejectArgs {
     uint  n_vocab;
@@ -2735,7 +2771,7 @@ kernel void k_dspark_reject(
             for (uint v = tid; v < n; v += 1024u) {
                 const float raw = ZT[v];
                 if (isnan(raw) || isinf(raw)) { bad = 1u; continue; }
-                if (v == desc.ban_tok) continue;
+                if (dspark_banned(desc, v)) continue;
                 if (raw > best || (raw == best && int(v) < best_i)) { best = raw; best_i = int(v); }
             }
             const uint sg_bad = simd_or(bad);
@@ -2794,11 +2830,13 @@ kernel void k_dspark_reject(
         // Pass 1: global max of scaled target & draft logits + non-finite guard.
         float mt = -INFINITY, mq = -INFINITY;
         uint bad = 0u;
+        const bool onehot = desc.onehot != 0u;
         for (uint v = tid; v < n; v += 1024u) {
-            const float rt = ZT[v], rq = ZQ[v];
+            const float rt = ZT[v];
+            const float rq = onehot ? 0.0f : ZQ[v];
             if (isnan(rt) || isinf(rt)) { bad |= 1u; continue; }
             if (isnan(rq) || isinf(rq)) { bad |= 2u; continue; }
-            if (v == desc.ban_tok) continue;
+            if (dspark_banned(desc, v)) continue;
             mt = max(mt, dspark_softcap(rt, a.target_softcap) * inv_temp);
             mq = max(mq, dspark_softcap(rq, a.draft_softcap) * inv_temp);
         }
@@ -2826,11 +2864,15 @@ kernel void k_dspark_reject(
         // Pass 2: exact softmax partition sums Z_t and Z_q.
         float sum_t = 0.0f, sum_q = 0.0f;
         for (uint v = tid; v < n; v += 1024u) {
-            if (v == desc.ban_tok) continue;
+            if (dspark_banned(desc, v)) continue;
             const float st = dspark_softcap(ZT[v], a.target_softcap) * inv_temp;
-            const float sq = dspark_softcap(ZQ[v], a.draft_softcap) * inv_temp;
             sum_t += precise::exp(st - max_t);
-            sum_q += precise::exp(sq - max_q);
+            if (!onehot) {
+                const float sq = dspark_softcap(ZQ[v], a.draft_softcap) * inv_temp;
+                sum_q += precise::exp(sq - max_q);
+            } else {
+                sum_q += 1.0f;
+            }
         }
         const float sgt = simd_sum(sum_t), sgq = simd_sum(sum_q);
         if (lane == 0) { bv[sg] = sgt; bq[sg] = sgq; }
@@ -2846,12 +2888,16 @@ kernel void k_dspark_reject(
                     sh_u[0] = 1u;
                     sh_u[1] = 0u;
                 } else {
-                    const float ptx = (dx == desc.ban_tok)
+                    const float ptx = dspark_banned(desc, dx)
                         ? 0.0f
                         : (precise::exp(dspark_softcap(ZT[dx], a.target_softcap) * inv_temp - max_t) / zt);
-                    const float pqx = (dx == desc.ban_tok)
-                        ? 0.0f
-                        : (precise::exp(dspark_softcap(ZQ[dx], a.draft_softcap) * inv_temp - max_q) / zq);
+                    // One-hot: q(dx) = 1, so the test below is `u < min(1, p(dx))` (a banned dx has p = 0 and is
+                    // always rejected, its residual then being p itself).
+                    const float pqx = onehot
+                        ? 1.0f
+                        : (dspark_banned(desc, dx)
+                            ? 0.0f
+                            : (precise::exp(dspark_softcap(ZQ[dx], a.draft_softcap) * inv_temp - max_q) / zq));
                     const float u_acc = dspark_uniform(0xA5A55A5Au ^ d, desc.base_pos + d, desc.seed_lo, desc.seed_hi);
                     const bool accept = (pqx <= 0.0f) ? (ptx > 0.0f) : (u_acc * pqx < min(pqx, ptx));
                     sh_u[0] = 0u;
@@ -2876,10 +2922,13 @@ kernel void k_dspark_reject(
         float best = -INFINITY;
         int best_i = 0x7fffffff;
         for (uint v = tid; v < n; v += 1024u) {
-            if (v == desc.ban_tok) continue;
+            if (dspark_banned(desc, v)) continue;
             const float st = dspark_softcap(ZT[v], a.target_softcap) * inv_temp;
-            const float sq = dspark_softcap(ZQ[v], a.draft_softcap) * inv_temp;
-            const float diff = precise::exp(st - max_t) * inv_zt - precise::exp(sq - max_q) * inv_zq;
+            // One-hot residual [p - one_hot(dx)]_+ is p with dx zeroed.
+            const float diff = onehot
+                ? (v == dx ? 0.0f : precise::exp(st - max_t) * inv_zt)
+                : (precise::exp(st - max_t) * inv_zt
+                    - precise::exp(dspark_softcap(ZQ[v], a.draft_softcap) * inv_temp - max_q) * inv_zq);
             if (diff > 0.0f) {
                 const float uv = dspark_uniform(v ^ 0x6C8E9CF5u, desc.base_pos + d, desc.seed_lo, desc.seed_hi);
                 const float g = precise::log(diff) - precise::log(-precise::log(uv));
@@ -2892,7 +2941,7 @@ kernel void k_dspark_reject(
             float fbest = -INFINITY;
             int fbest_i = 0x7fffffff;
             for (uint v = tid; v < n; v += 1024u) {
-                if (v == desc.ban_tok) continue;
+                if (dspark_banned(desc, v)) continue;
                 const float st = dspark_softcap(ZT[v], a.target_softcap) * inv_temp;
                 const float uv = dspark_uniform(v ^ 0x9e3779b9u, desc.base_pos + d, desc.seed_lo, desc.seed_hi);
                 const float g = st - precise::log(-precise::log(uv));
@@ -2916,7 +2965,7 @@ kernel void k_dspark_reject(
     for (uint v = tid; v < n; v += 1024u) {
         const float rt = ZTK[v];
         if (isnan(rt) || isinf(rt)) { bad = 1u; continue; }
-        if (v == desc.ban_tok) continue;
+        if (dspark_banned(desc, v)) continue;
         const float st = dspark_softcap(rt, a.target_softcap) * inv_temp;
         const float uv = dspark_uniform(v ^ 0x9e3779b9u, desc.base_pos + desc.k, desc.seed_lo, desc.seed_hi);
         const float g = st - precise::log(-precise::log(uv));
@@ -4075,6 +4124,111 @@ kernel void k_score_full_sketch_dec_1k(
     );
 }
 
+// -------------------------------------------------------------------------------------------------
+// Sparse prefill (`INK_SPARSE_PREFILL`): content-dependent top-k key-block selection for prefill query blocks,
+// in the spirit of SSA (subq.ai, "How SSA makes long context practical"): each 64-row query block of a full pass
+// picks the key blocks it attends to by the same WHT-2bit block sketches and the same scorer
+// (`score_full_sketch_dec_impl`, exact radix top-k, pinned anchors and recent blocks) that sparse decode uses, and
+// `k_attn_tc_fixed_blk` then computes exact attention over just the selected blocks' keys.
+//
+// 1. `k_sparse_pf_prep` (grid `(n_qb, NH)`, 128 threads): the query block's summary query, the float mean of its
+//    live rows' `qp` (and of their sinks) per head, and one `SparseDecTask` per query block whose geometry mirrors
+//    `sparse_prefill_task_cpu` in `engine.rs`: a block below the context floor or within the budget selects every
+//    causal block (`anchor_blks = total_blks`), any other pins `anchors` + the 16 recent blocks (its own block
+//    last) and scores the far blocks between them.
+// 2. `k_score_full_sketch_dec{,_1k,_wide}` over those tasks (`A` = this scratch, `half_io = 0`).
+// 3. `k_sparse_pf_mask` (grid `(NKV, n_qb)`, 256 threads): the sorted selected-block lists as bitmasks,
+//    `sel_words` u32 words per (query block, KV head), the layout `k_attn_tc_fixed_blk` reads.
+
+struct SparsePfPrepArgs {
+    uint q_pos0, q_rows, qp_off, sink_off;
+    uint half_io, n_qb, qb0, anchors;
+    uint recent, top_k, min_ctx, qm_off;
+    uint sm_off, sel_stride, pad0, pad1;
+};
+
+kernel void k_sparse_pf_prep(
+    device const float * A [[buffer(2)]],
+    constant SparsePfPrepArgs & a [[buffer(5)]],
+    device uint * SCR [[buffer(14)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]]
+) {
+    #pragma clang fp contract(off) reassociate(off)
+    const uint q = tgp.x, H = tgp.y;
+    if (q >= a.n_qb || H >= NH) return;
+    const uint qb = a.qb0 + q;
+    const uint q_end = a.q_pos0 + a.q_rows;
+    const uint r_lo = max(a.q_pos0, qb * 64u) - a.q_pos0;
+    const uint r_hi = min(q_end, qb * 64u + 64u) - a.q_pos0;
+    device float * qm = (device float *) SCR;
+    if (tid < HD) {
+        float s = 0.0f;
+        for (uint r = r_lo; r < r_hi; ++r) {
+            const ulong at = ulong(r) * (NH * HD) + H * HD + tid;
+            s += a.half_io ? float(((device const half *) (A + a.qp_off))[at]) : A[a.qp_off + at];
+        }
+        qm[a.qm_off + (q * NH + H) * HD + tid] = s / float(max(r_hi - r_lo, 1u));
+    }
+    if (tid == 0u) {
+        float s = 0.0f;
+        for (uint r = r_lo; r < r_hi; ++r) s += A[a.sink_off + r * NH + H];
+        qm[a.sm_off + q * NH + H] = s / float(max(r_hi - r_lo, 1u));
+    }
+    if (tid == 0u && H == 0u) {
+        const uint total = qb + 1u, pos = qb * 64u + 63u;
+        const uint budget = a.anchors + a.recent + a.top_k;
+        const bool pass = (a.top_k == 0u) || (pos < a.min_ctx) || (pos < budget * 64u) || (total <= budget);
+        uint anchor_blks, far_start, n_far, recent_start, top_k, total_sel;
+        if (pass) {
+            anchor_blks = total; far_start = total; n_far = 0u; recent_start = total; top_k = 0u; total_sel = total;
+        } else {
+            recent_start = total - a.recent;
+            anchor_blks = min(a.anchors, recent_start);
+            far_start = anchor_blks;
+            n_far = recent_start - far_start;
+            top_k = min(a.top_k, n_far);
+            total_sel = anchor_blks + top_k + a.recent;
+        }
+        device SparseDecTask & t = ((device SparseDecTask *) SCR)[q];
+        t.span_idx = 0u; t.pos = pos; t.bt_full_base = 0u;
+        t.anchor_blks = anchor_blks; t.far_start_blk = far_start; t.n_far_blks = n_far;
+        t.recent_start_blk = recent_start; t.total_blks = total; t.top_k = top_k; t.total_sel_blks = total_sel;
+        t.blks_per_split = 0u; t.nsplit = 0u; t.sel_out_base = q * NKV * a.sel_stride;
+        t.qp_off = a.qm_off + q * NH * HD; t.rp_off = 0u; t.sink_off = a.sm_off + q * NH;
+        t.kv_cur_off = 0u; t.part_off = 0u; t.kv_cap = 0u; t.flags = 0u;
+    }
+}
+
+struct SparsePfMaskArgs {
+    uint n_qb, sel_u32_base, mask_off, sel_words;
+};
+
+#define SPARSE_PF_MAX_WORDS (SPARSE_MAX_BLKS / 32u)
+
+kernel void k_sparse_pf_mask(
+    constant SparsePfMaskArgs & a [[buffer(5)]],
+    device uint * SCR [[buffer(14)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup atomic_uint m[SPARSE_PF_MAX_WORDS];
+    const uint g = tgp.x, q = tgp.y;
+    if (q >= a.n_qb) return;
+    const uint words = min(a.sel_words, SPARSE_PF_MAX_WORDS);
+    for (uint w = tid; w < words; w += 256u) atomic_store_explicit(&m[w], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const SparseDecTask & t = ((device const SparseDecTask *) SCR)[q];
+    device const uint * list = SCR + a.sel_u32_base + t.sel_out_base + g * t.total_sel_blks;
+    for (uint i = tid; i < t.total_sel_blks; i += 256u) {
+        const uint b = list[i];
+        if ((b >> 5) < words) atomic_fetch_or_explicit(&m[b >> 5], 1u << (b & 31u), memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device uint * out = SCR + a.mask_off + (q * NKV + g) * a.sel_words;
+    for (uint w = tid; w < words; w += 256u) out[w] = atomic_load_explicit(&m[w], memory_order_relaxed);
+}
+
 struct AttnSparseDecArgs {
     uint pass_idx, n_tasks, is_paged, relbias_w;
     uint tasks_u32_off, sel_u32_base, pass_sel_stride, pad0;
@@ -4268,5 +4422,43 @@ kernel void k_attn_sparse_dec(
         if (tid == 0) { P[0] = M_val; P[1] = L; }
         P[2 + tid] = O;
     }
+}
+
+// Split combine of verify rows that ran `k_attn_sparse_dec` (`--sparse-topk` with DSpark / prompt-lookup verify).
+// One task per query row: the task's own `part_off` and `nsplit`, exactly as `k_attn_combine_dec` reads them from a
+// decode span's `DecodeSpanDesc`, and the same arithmetic in the same order, so a verify row combines to the bits a
+// decode step at that position writes. Row `task.pos - a.pos0` of the span's gate / output rows.
+// grid: (NH, n_tasks, 1) x 128 threads. hout bit 0: write half; bit 1: read gate as half. pad0: KV4 slot.
+struct CombineSparseRowsArgs { uint tasks_u32_off, n_tasks, pos0, gate_off; uint out_off, hout, pad0, pad1; };
+kernel void k_attn_combine_sparse_rows(device float * A [[buffer(2)]], constant CombineSparseRowsArgs & a [[buffer(5)]],
+                                       device const uint * SPARSE_BUF [[buffer(14)]],
+                                       uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint h = tgp.x, u_task = tgp.y;
+    if (u_task >= a.n_tasks) return;
+    device const SparseDecTask & task = ((device const SparseDecTask *) (SPARSE_BUF + a.tasks_u32_off))[u_task];
+    const uint nsplit = task.nsplit;
+    device const float * P = A + task.part_off + h * nsplit * (HD + 2);
+    float M = 0.0f;  // sink logit
+    for (uint s = 0; s < nsplit; s++) M = max(M, P[s * (HD + 2)]);
+    float L = exp(-M), o = 0;
+    for (uint s = 0; s < nsplit; s++) {
+        const float w = exp(P[s * (HD + 2)] - M);
+        L += w * P[s * (HD + 2) + 1];
+        o += w * P[s * (HD + 2) + 2 + tid];
+    }
+    float o_val = o / L;
+#ifdef KV4
+    threadgroup float wht_sh[128];
+    o_val = kv4_rademacher(a.pad0 * 2u + 1u, h / 3u, tid) * wht128_tg(o_val, tid, sg, lane, wht_sh);
+#else
+    (void) sg; (void) lane;
+#endif
+    const uint row = task.pos - a.pos0;
+    const uint i = row * (NH * HD) + h * HD + tid;
+    const float gate = (a.hout & 2u) ? float(((device const half *) (A + a.gate_off))[i]) : A[a.gate_off + i];
+    const float val = o_val * sigm(gate);
+    if (a.hout & 1u) ((device half *) (A + a.out_off))[i] = half(val);
+    else A[a.out_off + i] = val;
 }
 #pragma clang fp contract(off) reassociate(off)

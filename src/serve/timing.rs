@@ -11,6 +11,8 @@ fn rate(tokens: usize, elapsed: Duration) -> f64 {
 pub(super) struct Phase {
     tokens: usize,
     elapsed: Duration,
+    max_prompt_end: usize,
+    non_prompt_rows: usize,
 }
 
 impl Phase {
@@ -19,18 +21,94 @@ impl Phase {
         self.elapsed += elapsed;
     }
 
+    pub(super) fn seed_prompt_floor(&mut self, floor: usize) {
+        self.max_prompt_end = self.max_prompt_end.max(floor);
+    }
+
+    pub(super) fn add_span(&mut self, p0: usize, rows: usize, prompt_len: usize, elapsed: Duration) {
+        self.tokens += rows;
+        self.elapsed += elapsed;
+        let lo = p0.max(self.max_prompt_end).min(prompt_len);
+        let hi = (p0 + rows).min(prompt_len);
+        let new_prompt = hi.saturating_sub(lo);
+        self.max_prompt_end = self.max_prompt_end.max(hi);
+        self.non_prompt_rows += rows - new_prompt;
+    }
+
+    pub(super) fn prompt_rows(&self) -> usize {
+        self.tokens.saturating_sub(self.non_prompt_rows)
+    }
+
     pub(super) fn elapsed_ms(&self) -> u64 {
         self.elapsed.as_millis() as u64
     }
 }
 
+/// Where a request's saved work came from, and what it saved: for the traffic record's `reuse` object and the
+/// `reuse_*` /health totals. Token counts only; never prompt text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReuseSnapshot {
+    /// "none", "exact" (an exact start), "approx" (this conversation's own approximate save) or "spill" (from SSD).
+    pub(super) source: &'static str,
+    /// Longest block-aligned prefix of the prompt already sealed in the cache at ingress, in tokens.
+    pub(super) common_prefix: usize,
+    /// The start the lane resumed from, in tokens (0: none).
+    pub(super) restore_at: usize,
+    /// Prompt rows this request actually prefilled on the GPU.
+    pub(super) prefilled_rows: usize,
+    /// Time readying the lane after admission (match, bind or restore), in ms.
+    pub(super) restore_ms: u64,
+    /// Whether the request named its conversation (`X-Inky-Card-Id`), the only way it can own approximate work.
+    pub(super) owner_bound: bool,
+    /// Structured enum tag classifying hit vs miss cause (never prompt text).
+    pub(super) miss_reason: &'static str,
+    /// Exact first token index where `toks` diverged from this owner's still-live prior turn, or `None` when
+    /// no divergence occurred or prior-turn comparison is unavailable (evicted/missing).
+    pub(super) first_divergent_pos: Option<usize>,
+    /// Outcome of saving this turn's reply-end approximate start at lane release.
+    pub(super) turn_end_start: super::block_cache::TurnEndStart,
+}
+
+impl ReuseSnapshot {
+    pub(super) fn to_json(self) -> serde_json::Value {
+        let source = if self.restore_at == 0 {
+            "none"
+        } else if self.source == "approx" && !self.owner_bound {
+            "exact"
+        } else {
+            self.source
+        };
+        let miss_reason = if self.miss_reason.is_empty() {
+            if self.restore_at == 0 { "miss_no_prior_turn" } else { "hit_shared_prefix" }
+        } else {
+            self.miss_reason
+        };
+        let mut obj = serde_json::json!({
+            "source": source,
+            "common_prefix": self.common_prefix,
+            "restore_at": self.restore_at,
+            "prefilled_rows": self.prefilled_rows,
+            "restore_ms": self.restore_ms,
+            "owner_bound": self.owner_bound,
+            "miss_reason": miss_reason,
+            "turn_end_start": self.turn_end_start.record_tag(),
+        });
+        if let Some(pos) = self.first_divergent_pos {
+            obj["first_divergent_pos"] = serde_json::json!(pos);
+        }
+        obj
+    }
+}
+
 /// Completed per-request phase timing carried to request handlers, logs, and the traffic recorder.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct TimingSnapshot {
     pub(super) queue_ms: u64,
     pub(super) prefill_ms: u64,
     pub(super) decode_ms: u64,
     pub(super) summary: String,
+    pub(super) reuse: ReuseSnapshot,
+    pub(super) sched: Option<crate::fairness::SchedSnapshot>,
 }
 
 pub(super) struct RequestTiming {
@@ -40,6 +118,7 @@ pub(super) struct RequestTiming {
     pub(super) prep: Duration,
     pub(super) prefill: Phase,
     pub(super) generation: Phase,
+    pub(super) reuse: ReuseSnapshot,
 }
 
 impl RequestTiming {
@@ -49,6 +128,12 @@ impl RequestTiming {
             prefill_ms: self.prefill.elapsed_ms(),
             decode_ms: self.generation.elapsed_ms(),
             summary: self.to_string(),
+            reuse: ReuseSnapshot {
+                prefilled_rows: self.prefill.prompt_rows(),
+                restore_ms: self.prep.as_millis() as u64,
+                ..self.reuse
+            },
+            sched: None,
         }
     }
 }
@@ -80,6 +165,29 @@ pub(super) struct Counters {
     pub(super) output: usize,
     pub(super) admit_deferrals: u64,
     pub(super) step_deferrals: u64,
+    // Cumulative since start, never reset by `summarize`: the operator metrics derive rates from their deltas.
+    totals: Totals,
+    lane_us_total: f64,
+}
+
+/// Which step computed a prompt row: a prefill span, or a single-row step inside a decode batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RowPhase {
+    PrefillStep,
+    DecodeStep,
+}
+
+/// Cumulative work since start, for the operator metrics (`summarize` never resets it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Totals {
+    pub(super) prompt_rows_prefill_step: u64,
+    pub(super) prompt_rows_decode_step: u64,
+    /// Tokens sent to a live request.
+    pub(super) output_enqueued: u64,
+    /// Tokens sampled for a request whose client was gone: the send failed.
+    pub(super) output_failed: u64,
+    /// Occupied lane-microseconds.
+    pub(super) lane_us: u64,
 }
 
 impl Counters {
@@ -95,11 +203,20 @@ impl Counters {
             output: 0,
             admit_deferrals: 0,
             step_deferrals: 0,
+            totals: Totals::default(),
+            lane_us_total: 0.0,
         }
     }
 
+    /// Charge occupied lanes up to `now`. Never rewinds: an event stamped before the last one charges nothing
+    /// and leaves `last_change` where it is, so no interval is charged twice.
     fn accrue(&mut self, now: Instant) {
-        self.lane_seconds += now.saturating_duration_since(self.last_change).as_secs_f64() * self.busy as f64;
+        if now <= self.last_change {
+            return;
+        }
+        let held = now - self.last_change;
+        self.lane_seconds += held.as_secs_f64() * self.busy as f64;
+        self.lane_us_total += held.as_secs_f64() * 1e6 * self.busy as f64;
         self.last_change = now;
     }
 
@@ -113,7 +230,32 @@ impl Counters {
             prep: Duration::ZERO,
             prefill: Phase::default(),
             generation: Phase::default(),
+            reuse: ReuseSnapshot::default(),
         }
+    }
+
+    /// Prompt rows computed on the GPU by a successful step of `phase`.
+    pub(super) fn add_input(&mut self, rows: usize, phase: RowPhase) {
+        self.input += rows;
+        match phase {
+            RowPhase::PrefillStep => self.totals.prompt_rows_prefill_step += rows as u64,
+            RowPhase::DecodeStep => self.totals.prompt_rows_decode_step += rows as u64,
+        }
+    }
+
+    /// Output tokens sampled: `enqueued` reached their request, `failed` found the client gone. The summary
+    /// log'"'"'s `output_tok_s` and `/health`'"'"'s `output_tokens` keep counting both, as before.
+    pub(super) fn add_output(&mut self, enqueued: usize, failed: usize) {
+        self.output += enqueued + failed;
+        self.totals.output_enqueued += enqueued as u64;
+        self.totals.output_failed += failed as u64;
+    }
+
+    /// Cumulative totals as of `now`, read-only: an observation never moves the accrual clock, so one stamped
+    /// before the latest event reports what was charged by then and charges nothing twice.
+    pub(super) fn totals(&self, now: Instant) -> Totals {
+        let pending = now.saturating_duration_since(self.last_change).as_secs_f64() * 1e6 * self.busy as f64;
+        Totals { lane_us: (self.lane_us_total + pending) as u64, ..self.totals }
     }
 
     pub(super) fn release(&mut self, now: Instant) {
@@ -215,6 +357,33 @@ impl StepProf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_out_of_order_observation_never_double_charges_occupancy() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let mut c = Counters::new(base);
+        let _ = c.admit(at(10), at(10));
+        let _ = c.summarize(at(20), 0);
+        // A snapshot stamped 15 s is observed after the 20 s event.
+        assert_eq!(c.totals(at(15)).lane_us, 10_000_000, "charged up to the 20 s event, nothing more");
+        c.release(at(30));
+        assert_eq!(c.totals(at(30)).lane_us, 20_000_000, "one lane from 10 s to 30 s");
+        assert_eq!(c.totals(at(40)).lane_us, 20_000_000);
+    }
+
+    #[test]
+    fn output_and_prompt_rows_split_by_outcome_and_phase() {
+        let now = Instant::now();
+        let mut c = Counters::new(now);
+        c.add_output(1, 1);
+        c.add_input(64, RowPhase::PrefillStep);
+        c.add_input(1, RowPhase::DecodeStep);
+        let t = c.totals(now);
+        assert_eq!((t.output_enqueued, t.output_failed), (1, 1));
+        assert_eq!((t.prompt_rows_prefill_step, t.prompt_rows_decode_step), (64, 1));
+        assert_eq!((c.output, c.input), (2, 65), "the summary log keeps counting every sampled token and row");
+    }
 
     #[test]
     fn request_charges_only_its_prefill_and_decode_batches() {

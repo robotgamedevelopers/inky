@@ -720,6 +720,7 @@ Ideas from Rowan's study of the repo at v2.0.0, Stella Codex's and Emma Gemini's
 | Model-architecture watch: Mixture-of-Loops (MoLT) looped models | ❌ |
 | Workload watch: equal-budget multi-agent teams (Recursive Collective Intelligence) served from many inky lanes | ❌ |
 | Order-independent exact attention from integer matrix pieces (Ozaki-style splitting) | ❌ |
+| Thinking-length steering by a residual edit (effort/overthinking direction), skeptical, Pro-gated | ❌ |
 | complete | 0% |
 
 [Source data](roadmap.sexp)
@@ -739,7 +740,19 @@ inky's definition of done, and the work that serves nova-sprint's width plan (ma
 | Shared prefix KV for lanes working the same card | ❌ |
 | Memory per lane, measured at nova-sprint's real contexts and cut where lanes are memory-bound | ❌ |
 | Reliability under load: hours at full width with no stall, drop or wrong reply | ❌ |
-| complete | 0% |
+| Deadline-aware scheduling by per-request slack and TTFT/response budgets (Emma, started) | ❌ |
+| Lane sweep W16 / W20 / W24 on correct cards/h and per-card latency (Stella, started) | ❌ |
+| DSpark combined with sparse (`--sparse-topk`) and mixed steps, plus fake-exclusion audit (Emma / Johnny / Aurora, started) | ❌ |
+| Warm-up rush: cold-start admission and staggered prefill smoothing so 24 cold cards do not all prefill at once (Emma, started) | ❌ |
+| Wasted thinking: effort and thinking-budget sweep, and think-steering (`t-research-think-steer`) | ❌ |
+| Reuse misses on last turns (`miss_diverged` / `hit_prefix_diverged`): `/v1/messages` echoed thinking ([#239](https://github.com/robotgamedevelopers/inky/pull/239) arm) | ❌ |
+| Deadline sources audit and client/harness timeout setup fixes (Johnny) | ❌ |
+| `inky`-vs-forks head-to-head on same cards, same Mac, scored on correct cards/h | ❌ |
+| Bench conditions capture for repeatable MacBook sprint-bench runs (Stella) | ✅ |
+| Per-lane non-finite verify status so batched GPU / CPU speculative verify never over-evicts bystander lanes' healthy cached starts ([#232](https://github.com/robotgamedevelopers/inky/pull/232) follow-up) | ❌ |
+| Terminal stream delivery confirmation (`written_unconfirmed` vs confirmed client drain after final frame flush) | ❌ |
+| `DFlash2` ~0.5B block-diffusion drafter (`incoai/Inkling-2-Mini-DFlash2`, Apache-2.0): design and speculative arm behind `DSpark` + sparse + mixed | ❌ |
+| complete | 5% |
 
 [Source data](roadmap.sexp)
 

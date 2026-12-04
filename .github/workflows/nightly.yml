@@ -8,6 +8,9 @@ name: nightly
 # if no M5 runner is online. guard, queue-watch and sprint-bench-fast run GitHub-hosted, so they always start:
 # queue-watch cancels the run, red and naming the labels, when a job waits 45 minutes for a runner, since
 # timeout-minutes counts only from a job's start (11-26 to 12-01 each nightly sat queued 24 hours on guard).
+# The TLA+ models, witnesses and trace checks that fit in two minutes run on every pull request and every push to
+# main and sprint-bench/fast (.github/workflows/tla.yml); only the slow exhaustive ones (tla-layout-nightly,
+# tla-scheduler) run here.
 # GitHub runs a schedule only from the default branch, so the cron starts once this file is on main, and main's run
 # starts sprint-bench/fast's own nightly (sprint-bench-fast below): production ships from sprint-bench/fast.
 # workflow_dispatch runs it on any branch by hand (gh workflow run nightly.yml --ref <branch>).
@@ -97,15 +100,6 @@ jobs:
       - name: soak qualification shell tests
         if: ${{ !cancelled() }}
         run: tests/soak_qualification_test.sh
-      # Every TLA check and trace mutant must sit in exactly one nightly part, and none in ci.yml; the self-test
-      # plants a dropped check, a dropped mutant, an unwired trace script, a doubled part and a TLA part back in
-      # pull-request CI, and needs each red. Runs here, on macOS, because it parses YAML with ruby (not on the
-      # Linux fleet hosts).
-      - name: TLA tier coverage
-        if: ${{ !cancelled() }}
-        run: |
-          scripts/check-tla-tiers.sh
-          scripts/check-tla-tiers.sh --self-test
       - name: branch hygiene and CI non-cancellation audit
         if: ${{ !cancelled() }}
         run: python3 scripts/check_branch_hygiene.py --offline-workflows
@@ -148,17 +142,35 @@ jobs:
             serve::block_cache::tests::maintain_spill_during_gpu_trims_excess_spilled_starts_without_touching_pools \
             serve::block_cache::admission_tests::burst_32_concurrent_65k_prompts_admits_in_under_2ms_with_exact_reference_parity \
             engine::tests::metal_shader_declarations_and_compiler_validation \
+            engine::lora_tests::lora_kernels_match_the_cpu_reference_on_long_batches \
             cache_scheduler::tests::walk_cache_scheduler_propagates_trace_errors_on_every_action_and_reaches_drop_slide_spill \
             sampler::tests::residual_emits_target_argmax_outside_draft_top64_softcap_after_topk \
             serve::block_cache::tests::spill_retained_start_owns_reused_disk_blocks_across_trim_and_same_tip_overwrite \
             serve::block_cache::tests::spill_read_failure_releases_provisional_blocks_and_preserves_resident_match \
             serve::tests::overlap_host_work_drains_rx_preserves_cancel_in_step_pins_and_maintains_spill \
+            serve::tests::pool_exhausted_replies_resume_as_one_stream_at_the_production_reserve \
+            serve::tests::dispatch_trace_fixture_print \
+            serve::dispatch_trace::tests::bench_step_line_cost \
+            serve::block_cache::tests::kv8_64_gib_window_slots_are_not_held_by_earlier_turns_while_full_slots_are_free \
+            serve::tests::bench_tool_header_mask_wide_catalog \
             serve::block_cache::tests::spill_index_rejects_full_attn_budget_and_model_fingerprint_mismatches; do
             out=$(cargo test --locked --bins "$t" -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; echo "::error::slow unit test $t failed" >&2; failed=1; continue; }
             printf '%s\n' "$out"
             printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo "::error::slow unit test $t: expected exactly 1 passed; 0 failed" >&2; failed=1; }
           done
           test "$failed" = 0
+      # Recorded request bodies are not on the runner. Run the ignored replay only when both inputs are set.
+      - name: prompt-lookup replay on recorded bodies
+        if: ${{ !cancelled() }}
+        run: |
+          model="${INKY_TEST_MODEL:-$HOME/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf}"
+          if [ -n "${INKY_PL_REPLAY_BODIES:-}" ] && [ -f "$model" ]; then
+            out=$(INKY_TEST_MODEL="$model" INKY_PL_REPLAY_BODIES="$INKY_PL_REPLAY_BODIES" cargo test --locked --bins serve::prompt_lookup_replay::prompt_lookup_replay_acceptance_on_recorded_bodies -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
+            printf '%s\n' "$out"
+            printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;'
+          else
+            echo "prompt-lookup replay not run: INKY_PL_REPLAY_BODIES is unset or the tokenizer model is missing"
+          fi
       - name: trace dump entrypoints emit non-empty JSONL
         if: ${{ !cancelled() }}
         run: |
@@ -223,33 +235,6 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: tools/runnertrust
         run: go vet ./... && go test -race -count=1 ./...
-  # tla: the TLA+ models, witnesses and production traces, one part per job, in parallel. Moved from ci.yml on
-  # 2026-11-25. The trace scripts build their Rust standalone (no Metal), so they run on Linux.
-  tla:
-    needs: guard
-    runs-on: [self-hosted, Linux, X64, fleet, tlc]
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [memmode, blocks, grouped, traces]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: '21'
-      # The pinned tla2tools.jar, kept across runs; check-tla.sh still checks its SHA-256 every time.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/inky-tla
-          key: tla2tools-fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable 1.98.1
-        if: matrix.part == 'traces'
-        with:
-          toolchain: 1.98.1
-      - name: TLA ${{ matrix.part }}
-        run: TLA_JAR_CACHE="$HOME/.cache/inky-tla" scripts/check-tla.sh ${{ matrix.part }}
   # The slow layout models (PrefixTree full, StartTails3) and PrefixTree trace mutants on an M5 Mac.
   tla-layout-nightly:
     needs: guard
@@ -352,6 +337,18 @@ jobs:
           out=$(cargo test --locked --bins --release engine::tests::decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo 'decode_sg4_4k bit-identity: expected exactly 1 passed; 0 failed' >&2; exit 1; }
+      - name: GPU per-format prefill MoE kernels bit-identity
+        if: ${{ !cancelled() }}
+        run: |
+          out=$(cargo test --locked --bins --release engine::tests::prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo 'prefill_moe_sg per-format bit-identity: expected exactly 1 passed; 0 failed' >&2; exit 1; }
+      - name: GPU prefill NV4 unpack against the byte table
+        if: ${{ !cancelled() }}
+        run: |
+          out=$(cargo test --locked --bins --release engine::tests::prefill_nv4_unpack_matches_the_byte_table -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo 'prefill_nv4_unpack byte table: expected exactly 1 passed; 0 failed' >&2; exit 1; }
       - name: GPU tensor-core fixed-split 0-ULP cross-kernel regression
         if: ${{ !cancelled() }}
         run: |

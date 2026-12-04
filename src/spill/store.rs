@@ -17,8 +17,11 @@ struct DiskEntry {
 pub struct SpillStoreStats {
     pub writes_committed: u64,
     pub bytes_written: u64,
+    pub write_us_total: u64,
     pub reads_hit: u64,
     pub reads_miss: u64,
+    pub bytes_read: u64,
+    pub read_us_total: u64,
     pub corrupt_files_removed: u64,
     pub disk_gc_evictions: u64,
     pub over_budget_drops: u64,
@@ -39,7 +42,7 @@ impl Drop for LockedDirGuard {
 }
 
 enum OpenLockedOutcome {
-    Opened(SpillStore),
+    Opened(Box<SpillStore>),
     ModeMismatch {
         locked_dir: LockedDirGuard,
         expected: u32,
@@ -58,6 +61,10 @@ pub struct SpillStore {
     lru_clock: u64,
     kvb: u32,
     entries: HashMap<SpillKey, DiskEntry>,
+    /// Bytes admitted by [`SpillStore::reserve_write`] for writes that have not landed yet. A reserved key is
+    /// not in `entries` (it cannot be read, reused or evicted) until [`SpillStore::apply_raw_write`] commits it.
+    reserved: HashMap<SpillKey, u64>,
+    reserved_bytes: u64,
     stats: SpillStoreStats,
 }
 
@@ -230,9 +237,9 @@ impl SpillStore {
             OpenLockedOutcome::Opened(mut store) => {
                 if let Some(d) = kv4_digest {
                     match store.verify_or_stamp_kv4_digest(d) {
-                        Ok(()) => Ok((store, None)),
+                        Ok(()) => Ok((*store, None)),
                         Err(SpillError::ModeMismatch { found, .. }) => {
-                            let Self { directory_lock, .. } = store;
+                            let Self { directory_lock, .. } = *store;
                             Self::rotate_locked_and_reopen(
                                 dir_path,
                                 directory_lock,
@@ -246,7 +253,7 @@ impl SpillStore {
                         Err(e) => Err(e),
                     }
                 } else {
-                    Ok((store, None))
+                    Ok((*store, None))
                 }
             }
             OpenLockedOutcome::ModeMismatch { locked_dir, found, .. } => {
@@ -498,10 +505,12 @@ impl SpillStore {
             lru_clock: 0,
             kvb,
             entries: HashMap::new(),
+            reserved: HashMap::new(),
+            reserved_bytes: 0,
             stats: SpillStoreStats::default(),
         };
         match store.scan_and_sweep() {
-            Ok(()) => Ok(OpenLockedOutcome::Opened(store)),
+            Ok(()) => Ok(OpenLockedOutcome::Opened(Box::new(store))),
             Err(SpillError::ModeMismatch { expected, found }) => {
                 let Self { directory_lock, .. } = store;
                 Ok(OpenLockedOutcome::ModeMismatch {
@@ -516,7 +525,7 @@ impl SpillStore {
 
     fn open_inner(dir: impl AsRef<Path>, max_bytes: u64, kvb: u32) -> Result<Self, SpillError> {
         match Self::open_locked(dir.as_ref(), max_bytes, kvb)? {
-            OpenLockedOutcome::Opened(store) => Ok(store),
+            OpenLockedOutcome::Opened(store) => Ok(*store),
             OpenLockedOutcome::ModeMismatch { expected, found, .. } => {
                 Err(SpillError::ModeMismatch { expected, found })
             }
@@ -558,7 +567,7 @@ impl SpillStore {
         loop {
             self.last_allocated_id = self.last_allocated_id.wrapping_add(1).max(1);
             let key = SpillKey::new(kind, self.last_allocated_id);
-            if !self.contains(key) {
+            if !self.contains(key) && !self.reserved.contains_key(&key) {
                 return key;
             }
         }
@@ -960,9 +969,64 @@ impl SpillStore {
         additional: u64,
         protected: &HashSet<SpillKey>,
     ) -> Vec<SpillKey> {
+        self.evict_lru_until(self.max_bytes.checked_sub(additional), protected, None)
+    }
+
+    /// LRU disk GC once a spill has landed: evict blocks outside `protected` until the bytes on disk are at most
+    /// `--max-spill-bytes` plus `in_flight`, the landed blocks of spills that have not committed yet (each
+    /// settles the budget itself when it commits, or is unlinked when it fails). With `owed_unlinks` there is no
+    /// file I/O: each victim leaves the index now and its key goes onto the list, for the caller to unlink off
+    /// the scheduler thread ([`unlink_block_in_dir`]).
+    pub fn settle_budget(
+        &mut self,
+        in_flight: u64,
+        protected: &HashSet<SpillKey>,
+        owed_unlinks: Option<&mut Vec<SpillKey>>,
+    ) -> Vec<SpillKey> {
+        self.evict_lru_until(Some(self.max_bytes.saturating_add(in_flight)), protected, owed_unlinks)
+    }
+
+    /// The bytes that would remain on disk if LRU disk GC evicted every block it may (all outside `protected`).
+    /// Evicts nothing: a spill asks this before it writes, and again before it settles the budget.
+    pub fn bytes_after_full_gc(&self, protected: &HashSet<SpillKey>) -> u64 {
+        let evictable: u64 =
+            self.entries.iter().filter(|(k, _)| !protected.contains(k)).map(|(_, e)| e.bytes).sum();
+        self.used_bytes.saturating_sub(evictable)
+    }
+
+    /// On-disk bytes of an indexed block.
+    pub fn entry_bytes(&self, key: SpillKey) -> Option<u64> {
+        self.entries.get(&key).map(|e| e.bytes)
+    }
+
+    /// Mark an indexed block as just used, as a write or a read of it would: a spill that reuses a block
+    /// already on disk makes it as recent as the spill, so LRU disk GC does not take it first.
+    pub fn touch(&mut self, key: SpillKey) -> bool {
+        if !self.entries.contains_key(&key) {
+            return false;
+        }
+        let seq = self.next_lru();
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.lru_seq = seq;
+        }
+        true
+    }
+
+    /// Count a spill refused because it could not fit `--max-spill-bytes`.
+    pub fn note_over_budget_drop(&mut self) {
+        self.stats.over_budget_drops += 1;
+    }
+
+    // Evict until `used_bytes <= limit`; with no limit (nothing could fit), until no victim is left.
+    fn evict_lru_until(
+        &mut self,
+        limit: Option<u64>,
+        protected: &HashSet<SpillKey>,
+        mut owed_unlinks: Option<&mut Vec<SpillKey>>,
+    ) -> Vec<SpillKey> {
         let mut evicted = Vec::new();
         let mut failed = HashSet::new();
-        while self.used_bytes.saturating_add(additional) > self.max_bytes {
+        while limit.is_none_or(|limit| self.used_bytes > limit) {
             let victim = self
                 .entries
                 .iter()
@@ -972,7 +1036,15 @@ impl SpillStore {
             let Some(victim_key) = victim else {
                 break;
             };
-            if self.remove_block(victim_key) {
+            let removed = match owed_unlinks.as_deref_mut() {
+                Some(owed) => {
+                    self.forget_block(victim_key);
+                    owed.push(victim_key);
+                    true
+                }
+                None => self.remove_block(victim_key),
+            };
+            if removed {
                 self.stats.disk_gc_evictions += 1;
                 evicted.push(victim_key);
             } else {
@@ -980,6 +1052,14 @@ impl SpillStore {
             }
         }
         evicted
+    }
+
+    /// Drop `key` from the index with no file I/O; the caller owes its unlink ([`unlink_block_in_dir`]).
+    /// Returns whether the block was indexed.
+    pub fn forget_block_owing_unlink(&mut self, key: SpillKey) -> bool {
+        let indexed = self.entries.contains_key(&key);
+        self.forget_block(key);
+        indexed
     }
 
     /// Remove a specific block from disk if present.
@@ -1049,57 +1129,62 @@ impl SpillStore {
         let mut protected_with_self = protected.clone();
         protected_with_self.insert(key);
         let evicted = self.evict_lru_to_fit(net_additional, &protected_with_self);
-        if self.used_bytes.saturating_sub(existing_bytes).saturating_add(total_bytes) > self.max_bytes {
+        let after = self
+            .used_bytes
+            .saturating_sub(existing_bytes)
+            .saturating_add(self.reserved_bytes)
+            .saturating_add(total_bytes);
+        if after > self.max_bytes {
             self.stats.over_budget_drops += 1;
             return Ok((WriteOutcome::OverBudget, evicted));
         }
 
-        let header = encode_header(key, self.kvb, generation, kv_bytes, recurrent_state);
-        let pid = std::process::id();
-        let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = self.dir.join(key.tmp_filename(pid, nonce));
+        let raw = write_block_to_dir(&self.dir, self.kvb, key, generation, kv_bytes, recurrent_state, false);
+        self.apply_raw_write(key, raw).map(|outcome| (outcome, evicted))
+    }
 
-        let write_result = (|| -> io::Result<()> {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut file = opts.open(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                // Enforce strict 0600 even under permissive umasks.
-                file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            }
-            enable_nocache(&file);
-            file.write_all(&header)?;
-            if std::env::var("INKY_SERVE_ALLOW_FAULT_INJECTION").as_deref() == Ok("1") {
-                if let Some(marker) = std::env::var_os("INKY_TEST_SPILL_PAUSE_MID_WRITE") {
-                    let marker_path = Path::new(&marker);
-                    if !marker_path.exists() {
-                        let _ = file.flush();
-                        let _ = fs::write(marker_path, tmp_path.to_string_lossy().as_bytes());
-                        std::thread::sleep(std::time::Duration::from_millis(800));
-                    }
-                }
-            }
-            file.write_all(kv_bytes)?;
-            if !state_slice.is_empty() {
-                file.write_all(state_slice)?;
-            }
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, &final_path)?;
-            fsync_dir(&self.dir)?;
-            Ok(())
-        })();
-
-        if let Err(e) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(SpillError::Io(e));
+    /// The on-disk size of a block with these payload lengths, under [`Self::write_block`]'s size caps.
+    pub fn block_file_bytes(kv_len: usize, state_len: usize) -> Result<u64, SpillError> {
+        if kv_len > MAX_KV_PAYLOAD_BYTES {
+            return Err(SpillError::PayloadTooLarge(kv_len));
         }
+        if state_len > MAX_RECURRENT_STATE_BYTES {
+            return Err(SpillError::PayloadTooLarge(state_len));
+        }
+        (SPILL_HEADER_LEN as u64)
+            .checked_add(kv_len as u64)
+            .and_then(|v| v.checked_add(state_len as u64))
+            .ok_or(SpillError::PayloadTooLarge(usize::MAX))
+    }
 
+    /// Record that `bytes` are on their way to disk for `key`, a write the spill writer thread performs later
+    /// ([`write_block_to_dir`]). Nothing is evicted and no file is touched: the caller has already checked that
+    /// the whole spill fits ([`Self::bytes_after_full_gc`]) and settles the budget when it has landed
+    /// ([`Self::settle_budget`]). The reservation ends at [`Self::apply_raw_write`] or
+    /// [`Self::release_write_reservation`].
+    pub fn reserve_write(&mut self, key: SpillKey, bytes: u64) {
+        self.release_write_reservation(key);
+        self.reserved.insert(key, bytes);
+        self.reserved_bytes = self.reserved_bytes.saturating_add(bytes);
+    }
+
+    /// Give back the bytes [`Self::reserve_write`] held for `key` (a cancelled write).
+    pub fn release_write_reservation(&mut self, key: SpillKey) {
+        if let Some(bytes) = self.reserved.remove(&key) {
+            self.reserved_bytes = self.reserved_bytes.saturating_sub(bytes);
+        }
+    }
+
+    /// Bytes reserved for writes that have not landed.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+
+    /// The bookkeeping half of a block write: index a [`RawDiskWrite`] that landed, or pass on its error. Either
+    /// way `key`'s reservation ends here.
+    pub fn apply_raw_write(&mut self, key: SpillKey, raw: RawDiskWrite) -> Result<WriteOutcome, SpillError> {
+        self.release_write_reservation(key);
+        let total_bytes = raw.result.map_err(SpillError::Io)?;
         if let Some(old) = self.entries.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
         }
@@ -1108,8 +1193,8 @@ impl SpillStore {
         self.used_bytes = self.used_bytes.saturating_add(total_bytes);
         self.stats.writes_committed += 1;
         self.stats.bytes_written = self.stats.bytes_written.saturating_add(total_bytes);
-
-        Ok((WriteOutcome::Written { on_disk_bytes: total_bytes }, evicted))
+        self.stats.write_us_total = self.stats.write_us_total.saturating_add(raw.elapsed_us);
+        Ok(WriteOutcome::Written { on_disk_bytes: total_bytes })
     }
 
     /// Read and cryptographically verify a block from SSD via `pread`.
@@ -1124,18 +1209,29 @@ impl SpillStore {
 
     /// Apply bookkeeping (LRU touch, hit/miss/corrupt counters, and unlinking corrupt `.blk`
     /// files) for a [`RawDiskRead`] completed by a background restore worker.
+    ///
+    /// A read never adds a block to the index. The worker reads without the store, so its read
+    /// can arrive after the block was removed (a cancelled restore whose start was then restored
+    /// by another lane, trimmed, or collected): the file was open, the read succeeded, and the
+    /// file is gone. Only a block the index still holds has its size and LRU position updated.
     pub fn apply_raw_read(&mut self, key: SpillKey, raw: RawDiskRead) -> ReadOutcome {
+        self.stats.read_us_total = self.stats.read_us_total.saturating_add(raw.elapsed_us);
         if let Some(file_len) = raw.observed_file_len {
-            let entry = self.entries.entry(key).or_insert(DiskEntry { bytes: 0, lru_seq: 0 });
-            self.used_bytes = self.used_bytes.saturating_sub(entry.bytes).saturating_add(file_len);
-            entry.bytes = file_len;
+            if let Some(entry) = self.entries.get_mut(&key) {
+                self.used_bytes = self.used_bytes.saturating_sub(entry.bytes).saturating_add(file_len);
+                entry.bytes = file_len;
+            }
         }
         match &raw.outcome {
             ReadOutcome::Hit(_) => {
                 let seq = self.next_lru();
-                let entry = self.entries.entry(key).or_insert(DiskEntry { bytes: 0, lru_seq: 0 });
-                entry.lru_seq = seq;
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.lru_seq = seq;
+                }
                 self.stats.reads_hit += 1;
+                if let Some(file_len) = raw.observed_file_len {
+                    self.stats.bytes_read = self.stats.bytes_read.saturating_add(file_len);
+                }
             }
             ReadOutcome::Miss(reason) => {
                 if raw.is_corrupt {
@@ -1170,34 +1266,7 @@ impl SpillStore {
 
     /// Crash-safe atomic write of `spill-index.bin` (`0600`, `O_NOFOLLOW`, `fsync`, `rename`, dir `fsync`).
     pub fn write_index_bytes(&self, bytes: &[u8]) -> Result<(), SpillError> {
-        let final_path = self.dir.join(SPILL_INDEX_FILENAME);
-        let pid = std::process::id();
-        let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = self.dir.join(format!("{SPILL_INDEX_TMP_PREFIX}{pid:08x}.{nonce:016x}"));
-        let res = (|| -> io::Result<()> {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut file = opts.open(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            }
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, &final_path)?;
-            fsync_dir(&self.dir)?;
-            Ok(())
-        })();
-        if let Err(e) = res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(SpillError::Io(e));
-        }
-        Ok(())
+        write_index_to_dir(&self.dir, bytes).map_err(SpillError::Io)
     }
 
     /// Read `spill-index.bin` if present and regular (`<= max_len` bytes).
@@ -1258,17 +1327,157 @@ impl SpillStore {
     }
 }
 
+/// Result of writing a single `.blk` file without holding `&mut SpillStore`: its on-disk size, or the error.
+#[derive(Debug)]
+pub struct RawDiskWrite {
+    pub result: io::Result<u64>,
+    pub elapsed_us: u64,
+}
+
+/// Standalone crash-safe write of one block inside `dir`: header and SHA-256, `<tmp>` (`0600`, `O_NOFOLLOW`),
+/// `fsync`, atomic `rename` to `<id>.blk`, directory `fsync`. Safe to run on the spill writer thread;
+/// [`SpillStore::apply_raw_write`] does the bookkeeping. `refuse_existing` fails the write when any file already
+/// sits at the block's path (the caller knows the key is not indexed).
+pub fn write_block_to_dir(
+    dir: &Path,
+    kvb: u32,
+    key: SpillKey,
+    generation: u64,
+    kv_bytes: &[u8],
+    recurrent_state: Option<&[u8]>,
+    refuse_existing: bool,
+) -> RawDiskWrite {
+    let state_slice = recurrent_state.unwrap_or(&[]);
+    let total_bytes = (SPILL_HEADER_LEN as u64)
+        .saturating_add(kv_bytes.len() as u64)
+        .saturating_add(state_slice.len() as u64);
+    let final_path = dir.join(key.blk_filename());
+    if refuse_existing {
+        // A case-insensitive filesystem can resolve a canonical block path to an
+        // unrelated, noncanonical filename deliberately left out of the index.
+        match fs::symlink_metadata(&final_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return RawDiskWrite { result: Err(e), elapsed_us: 0 },
+            Ok(_) => {
+                let e = io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("unindexed file at {}", final_path.display()),
+                );
+                return RawDiskWrite { result: Err(e), elapsed_us: 0 };
+            }
+        }
+    }
+    let header = encode_header(key, kvb, generation, kv_bytes, recurrent_state);
+    let pid = std::process::id();
+    let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(key.tmp_filename(pid, nonce));
+
+    let write_began = std::time::Instant::now();
+    let write_result = (|| -> io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            // Enforce strict 0600 even under permissive umasks.
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        enable_nocache(&file);
+        file.write_all(&header)?;
+        if std::env::var("INKY_SERVE_ALLOW_FAULT_INJECTION").as_deref() == Ok("1") {
+            if let Some(marker) = std::env::var_os("INKY_TEST_SPILL_PAUSE_MID_WRITE") {
+                let marker_path = Path::new(&marker);
+                if !marker_path.exists() {
+                    let _ = file.flush();
+                    let _ = fs::write(marker_path, tmp_path.to_string_lossy().as_bytes());
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                }
+            }
+        }
+        file.write_all(kv_bytes)?;
+        if !state_slice.is_empty() {
+            file.write_all(state_slice)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &final_path)?;
+        fsync_dir(dir)?;
+        Ok(())
+    })();
+    let elapsed_us = write_began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return RawDiskWrite { result: Err(e), elapsed_us };
+    }
+    RawDiskWrite { result: Ok(total_bytes), elapsed_us }
+}
+
+/// Standalone unlink of one block's file inside `dir` (`true` when a file was removed). Safe on the spill writer
+/// thread; the index entry is already gone ([`SpillStore::forget_block_owing_unlink`]).
+pub fn unlink_block_in_dir(dir: &Path, key: SpillKey) -> io::Result<bool> {
+    unlink_if_present(&dir.join(key.blk_filename()))
+}
+
+/// Standalone crash-safe atomic write of `spill-index.bin` inside `dir` (`0600`, `O_NOFOLLOW`, `fsync`, `rename`,
+/// dir `fsync`). Safe on the spill writer thread.
+pub fn write_index_to_dir(dir: &Path, bytes: &[u8]) -> io::Result<()> {
+    let final_path = dir.join(SPILL_INDEX_FILENAME);
+    let pid = std::process::id();
+    let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{SPILL_INDEX_TMP_PREFIX}{pid:08x}.{nonce:016x}"));
+    let res = (|| -> io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &final_path)?;
+        fsync_dir(dir)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
 /// Result of reading and SHA-256-verifying a single `.blk` file without holding `&mut SpillStore`.
 #[derive(Debug)]
 pub struct RawDiskRead {
     pub outcome: ReadOutcome,
     pub observed_file_len: Option<u64>,
     pub is_corrupt: bool,
+    pub elapsed_us: u64,
 }
 
 /// Standalone `pread` + SHA-256 verification of a `.blk` file inside `dir`.
 /// Safe to execute on a background restore worker thread without blocking the scheduler.
 pub fn read_block_from_dir(
+    dir: &Path,
+    kvb: u32,
+    key: SpillKey,
+    expected_kv_len: Option<usize>,
+) -> RawDiskRead {
+    let began = std::time::Instant::now();
+    let mut raw = read_block_from_dir_inner(dir, kvb, key, expected_kv_len);
+    raw.elapsed_us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    raw
+}
+
+fn read_block_from_dir_inner(
     dir: &Path,
     kvb: u32,
     key: SpillKey,
@@ -1293,6 +1502,7 @@ pub fn read_block_from_dir(
                     outcome: ReadOutcome::Miss(MissReason::NotRegularFile),
                     observed_file_len: None,
                     is_corrupt: true,
+                    elapsed_us: 0,
                 };
             }
             let reason = if e.kind() == io::ErrorKind::NotFound {
@@ -1304,6 +1514,7 @@ pub fn read_block_from_dir(
                 outcome: ReadOutcome::Miss(reason),
                 observed_file_len: None,
                 is_corrupt: false,
+                elapsed_us: 0,
             };
         }
     };
@@ -1317,6 +1528,7 @@ pub fn read_block_from_dir(
                 outcome: ReadOutcome::Miss(MissReason::IoReadError),
                 observed_file_len: None,
                 is_corrupt: true,
+                    elapsed_us: 0,
             };
         }
     };
@@ -1325,6 +1537,7 @@ pub fn read_block_from_dir(
             outcome: ReadOutcome::Miss(MissReason::NotRegularFile),
             observed_file_len: None,
             is_corrupt: true,
+                    elapsed_us: 0,
         };
     }
     let file_len = meta.len();
@@ -1332,6 +1545,7 @@ pub fn read_block_from_dir(
         outcome: ReadOutcome::Miss(reason),
         observed_file_len: Some(file_len),
         is_corrupt: true,
+                    elapsed_us: 0,
     };
     if file_len < SPILL_HEADER_LEN as u64 {
         return miss_corrupt(MissReason::TruncatedHeader);
@@ -1419,6 +1633,7 @@ pub fn read_block_from_dir(
         }),
         observed_file_len: Some(file_len),
         is_corrupt: false,
+                elapsed_us: 0,
     }
 }
 

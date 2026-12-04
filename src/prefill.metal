@@ -75,9 +75,16 @@ inline void deq16(device const uchar * row, uint wtype, uint k0, thread half * o
         device const uchar * b = row + (k0 / 32) * 18;
         const uint hp = (k0 % 32) / 16;
         const float s = e4m3f(b[hp]) * NV4_K;
-        device const packed_uchar4 * q4 = (device const packed_uchar4 *) (b + 2);
+        // four codes a word: the sign and magnitude bits of each placed into a half (as fp4f), two halves a word
+        // 16-bit loads: a block is 18 bytes, so its codes are only 2-byte aligned (a 32-bit load there reads the wrong bytes)
+        // Ported from chadlyb/erisinky 36c497fb by Chad: "My changes are Copyright (C) 2026 Rewt", GPL-3.0-or-later.
+        device const ushort * p = (device const ushort *) (b + 2);
         thread half4 * o = (thread half4 *) out;
-        for (int i = 0; i < 4; i++) { const uchar4 q = uchar4(q4[i]); o[i] = half4(fp4f4(hp ? q >> 4 : q & 0xF) * s); }
+        for (int i = 0; i < 4; i++) {
+            const uint u = (uint(p[2 * i]) | (uint(p[2 * i + 1]) << 16)) >> (hp * 4), lo = (u & 0xFu) | ((u & 0xF00u) << 8), hi = ((u >> 16) & 0xFu) | ((u >> 8) & 0xF0000u);
+            const half4 h = half4(as_type<half2>(((lo & 0x00080008u) << 12) | ((lo & 0x00070007u) << 9)), as_type<half2>(((hi & 0x00080008u) << 12) | ((hi & 0x00070007u) << 9)));
+            o[i] = half4(float4(h) * s);
+        }
         return;
     }
     if (wtype == 201) {         // MX8: e4m3 * a power of two
@@ -829,6 +836,20 @@ struct DevCopyArgs { uint src, dst, n, pad; };
 kernel void k_devcopy(device const uint * A [[buffer(2)]], device uint * D [[buffer(3)]], constant DevCopyArgs & a [[buffer(5)]],
                       uint gid [[thread_position_in_grid]]) {
     if (gid < a.n) D[a.dst + gid] = A[a.src + gid];
+}
+
+// ---- row-range copies inside the arena for the multi-span last-layer tail trim: per span, `rows` rows of `words`
+// 32-bit words from row `src_row` (row stride `src_stride` words) to row `dst_row` (stride `dst_stride`). A gather moves
+// each span's tail rows to the compact rows the trimmed layer works on; a scatter moves them back. A plain word copy
+// (no float arithmetic), so it is bit-exact for f32 and half rows alike. grid (words/256, max rows, spans), 256 threads.
+struct RowCopySpan { uint src_row, dst_row, rows, pad; };
+struct RowCopyArgs { uint src_off, dst_off, words, src_stride, dst_stride, nspan, pad0, pad1; RowCopySpan sp[128]; };
+kernel void k_rowcopy(device uint * A [[buffer(2)]], constant RowCopyArgs & a [[buffer(5)]],
+                      uint3 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    const uint c = tgp.x * 256 + tid, r = tgp.y;
+    const RowCopySpan s = a.sp[tgp.z];
+    if (c >= a.words || r >= s.rows) return;
+    A[a.dst_off + (ulong) (s.dst_row + r) * a.dst_stride + c] = A[a.src_off + (ulong) (s.src_row + r) * a.src_stride + c];
 }
 
 // ---- per-token K/V conv + clip/norm + cache write, Q and R preparation. grid (T, NKV), 128 threads.
@@ -1661,7 +1682,11 @@ struct MoeGemmHArgs {
     uint tiles_off, ntiles_off, out_off, ldo, situ, aw_off; float beta, lbeta;
     uint gs_lo, gs_hi, pad0, pad1;
 };
-template <int NSG>
+// WT: the weights' type, SITU: gate/up (1) or down (0), as compile-time constants. The staging loop is latency-bound, and
+// the code of formats a kernel never reads still costs it registers and branches (deq16 walks Q3_K, Q2_K, Q3_0, NV4 and MX8
+// before Q8_0). WT = 0: any type, either use, decided at run time from the arguments. The arithmetic is the same either way.
+// Ported from chadlyb/erisinky 36c497fb by Chad: "My changes are Copyright (C) 2026 Rewt", GPL-3.0-or-later.
+template <int NSG, uint WT, uint SITU>
 kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmHArgs & a [[buffer(5)]],
                      uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half sa[2][HB_M * HB_K];
@@ -1671,7 +1696,8 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
     const uint e = tl[0], as0 = tl[1], cnt = tl[2], ts0 = sg * 16;
     const bool on = ts0 < cnt;
     const int nt = on ? min(16, (int) (cnt - ts0)) : 0;
-    const uint K = a.K;
+    const uint K = a.K, wt = WT ? WT : a.wtype;
+    const bool situ = WT ? SITU != 0 : a.situ != 0;
     auto tA0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[0], dextents<int32_t, 2>(HB_K, HB_M));
     auto tA1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[1], dextents<int32_t, 2>(HB_K, HB_M));
     auto tX = tensor((device half *) (A + a.xh_off) + (ulong) (as0 + (on ? ts0 : 0)) * K, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
@@ -1679,23 +1705,23 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
     const bool wact = tid < 128;
     const uint widx = tid * 16, rr = widx / HB_K, hp = (widx % HB_K) / 16;
-    const uint wrow = a.situ ? ((rr < 32) ? cb * 32 + rr : FF + cb * 32 + (rr - 32)) : cb * HB_M + rr;
+    const uint wrow = situ ? ((rr < 32) ? cb * 32 + rr : FF + cb * 32 + (rr - 32)) : cb * HB_M + rr;
     device const uchar * wr = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) wrow * a.row_bytes;
     WHead wh; half4 wv[4];
-    if (wact) { wstage(wr, a.wtype, 0, hp, wh, wv); for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i]; }
+    if (wact) { wstage(wr, wt, 0, hp, wh, wv); for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint buf = 0;
     for (uint k0 = 0; k0 < K; k0 += HB_K) {
         const bool more = k0 + HB_K < K;
-        if (more && wact) wstage(wr, a.wtype, k0 + HB_K, hp, wh, wv);
+        if (more && wact) wstage(wr, wt, k0 + HB_K, hp, wh, wv);
         if (on) { auto sx = tX.slice(k0, 0); if (buf == 0) mm.run(sx, tA0, cT); else mm.run(sx, tA1, cT); }
         if (more && wact) for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[buf ^ 1] + widx))[i] = wv[i];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         buf ^= 1;
     }
     if (!on) return;
-    if (a.wtype == 200) { const float g = gscale_at(W, a.gs_lo, a.gs_hi, e); for (short i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] *= g; }
-    if (!a.situ) {
+    if (wt == 200) { const float g = gscale_at(W, a.gs_lo, a.gs_hi, e); for (short i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] *= g; }
+    if (!situ) {
         device half * yd = (device half *) (A + a.out_off);
         for (short q = 0; q < 8; ++q) {
             const auto ix = cT.get_multidimensional_index(4 * q);
@@ -1717,8 +1743,12 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
         }
     }
 }
-template [[host_name("k_moe_sg8")]] kernel void k_moe_sg<8>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
-template [[host_name("k_moe_sg4")]] kernel void k_moe_sg<4>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+#define MOE_SG(NSG, name, WT, SITU) template [[host_name(name)]] kernel void k_moe_sg<NSG, WT, SITU>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+MOE_SG(8, "k_moe_sg8", 0, 0) MOE_SG(4, "k_moe_sg4", 0, 0)
+// Engine::moe_sg_kernel picks these by name: k_moe_sg<NSG>_<gu|dn>_<type>
+#define MOE_SG_T(WT, ty) MOE_SG(8, "k_moe_sg8_gu_" ty, WT, 1) MOE_SG(4, "k_moe_sg4_gu_" ty, WT, 1) \
+                         MOE_SG(8, "k_moe_sg8_dn_" ty, WT, 0) MOE_SG(4, "k_moe_sg4_dn_" ty, WT, 0)
+MOE_SG_T(12, "q4k") MOE_SG_T(8, "q8_0") MOE_SG_T(6, "q5_0") MOE_SG_T(200, "nv4") MOE_SG_T(201, "mx8")
 
 // ---- Coalesced `16 rows x 128 k` tensor-core decode kernels (`k_moe_dec_sg` & `k_gemm_dec_sg`) + `k_gemm_bf16_dec`.
 // 1. In `k_moe_sg4` (`64 rows x 32 k`), only 2 threads stage each weight row (`16B` per thread, strided by `1.3..2.8 KB`
@@ -2638,6 +2668,35 @@ kernel void k_attn_h_blk(device const uchar * PB [[buffer(1)]], device float * A
 //
 // Softmax weights P stay in float through the `P x V` matmul2d (`float P x half V`, nq- and slot-invariant on M5)
 // in every kernel below (`sp_h` is a float tile despite its name), so `l` and `O` sum the same unrounded weights.
+//
+// KV8 (`--kv8`): `k_attn_tc_fixed_blk` and `k_attn_tc_fixed_b` feed the stored `int8` rows straight into `matmul2d`
+// (`S_int = Q x K_int^T` in `half x int8 -> float` and `O += P' x V_int` in `float x int8 -> float`), with zero
+// threadgroup staging and zero `threadgroup_barrier`s: K's per-row `kv_vscale` multiplies `S_int` before relative
+// bias/sink, and V's per-row `kv_vscale` multiplies `w_p` into `P'` while `l` sums unscaled `w_p`.
+// All three cache modes (`FP16`, `KV8`, `KV4`) share `tc_interior_bounds` (`#define TC_KV8_NO_INTERIOR` compiles it
+// out for 0-ULP equivalence tests).
+//
+// Grid of `k_attn_tc_fixed_blk` / `k_attn_tc_fixed_b` (`tc_attn_dispatch_grid` in `engine.rs`), per cache format:
+// FP16 and KV8 run (query row block `x`, KV head `y`, split column `z`): row blocks are the fastest axis so the row
+// blocks that read the same K/V split of a head are dispatched together and share it through the cache instead of
+// re-reading it from DRAM (1.08-1.09x on M5 at 20K-60K under KV8). KV4 keeps the split-major grid (split column
+// `x`, KV head `y`, row block `z`): it stages and dequantizes its K/V in threadgroup memory, and the row-major grid
+// measured 2-2.4% slower there. Threadgroups never communicate: each writes its own partial slots and
+// `k_attn_fixed_combine` (a later dispatch) folds them in slot order, so the order the grid runs in cannot change a
+// bit. `#define TC_ATT_GRID_SPLIT_X` puts FP16 and KV8 back on the split-major grid for the 0-ULP before/after test.
+//
+// Outside `KV4`, the score tile S and the weight tile P share one `float [16][32]` tile per simdgroup (6.7 KB of
+// threadgroup memory instead of 12.9 KB): lane `j` reads S[r][j] and then writes P[r][j] to the same word, no
+// other lane touches that word between the `cS.store` and the `P x V` matmul, and the next tile's `cS.store`
+// follows the `P x V` matmul's barrier. S is stored with only the `nr` live rows so P's zeroed tail rows stay
+// zero. `KV4` keeps S in its union with the staged K/V tile, which the V stage overwrites before `P x V`.
+// `#define TC_ATT_SEPARATE_SP` restores the separate S tile for the 0-ULP before/after test.
+//
+// Ported from GPL-3.0-or-later sources, with thanks:
+// - direct `int8` tensor-op operands with post-matmul K/V row scales: `Eriskii/erisinky` `k_attn_h` under `KV8`,
+//   read in `chadlyb/erisinky` at `dd1bc5a` (`src/prefill.metal`), and `rowan/wip-kv8-tc` (`e16ac87`);
+// - exact interior-tile fast path: `orual/inkspren` at `44eceee` (`crates/inkspren-gpu/src/kernels/tensor_attention.hip`,
+//   `tile_interior`) and `chadlyb/erisinky` `IDEAS.md`.
 
 #define TC_ATT_ROWS 16u
 #define TC_ATT_AK   32u
@@ -2661,6 +2720,165 @@ inline float tc_relbias_dot4(const float4 rq0, const float4 rq1, const float4 rq
     return (dot(rq0, bb[0]) + dot(rq1, bb[1])) + (dot(rq2, bb[2]) + dot(rq3, bb[3]));
 }
 
+// Keys `[k_lo, p_hi)` visible to every query row of the threadgroup when all `nr` rows are live and `gap_end == 0`.
+struct TcInterior { uint k_lo, p_hi; };
+
+inline TcInterior tc_interior_bounds(thread const bool * live_r, thread const uint * p_lo_r, thread const uint * p_hi_r,
+                                     uint nr, uint gap_end) {
+    TcInterior t = { ~0u, 0u };
+#ifndef TC_KV8_NO_INTERIOR
+    if (gap_end == 0u) {
+        bool all_live = true;
+        uint lo = 0u, hi = ~0u;
+        for (uint r = 0u; r < nr; ++r) {
+            all_live = all_live && live_r[r];
+            lo = max(lo, p_lo_r[r]);
+            hi = min(hi, p_hi_r[r]);
+        }
+        if (all_live) { t.k_lo = lo; t.p_hi = hi; }
+    }
+#else
+    (void) live_r; (void) p_lo_r; (void) p_hi_r; (void) nr; (void) gap_end;
+#endif
+    return t;
+}
+
+// Online softmax of one 32-key tile, one row at a time (`tc_softmax_row`), then the row bookkeeping for all rows at
+// once (`tc_softmax_finish`). Every lane of row `r` computes the same `m_new` (a `simd_max`) and `w_sum` (a
+// `simd_sum`), so the rescale factor `alpha = exp(m_old - m_new)` and the update of `l` are row-uniform: lane `r`
+// keeps row `r`'s `m_new` and `w_sum` in a register and works out row `r`'s `alpha`, `l` and `m` after the row loop,
+// one `exp` per lane per tile instead of one per row (17 instead of 32 `exp` per lane per tile). The same
+// operations run on the same operands in the same order, so every bit is the one the per-row form wrote.
+// `tc_softmax_finish` also says, uniformly across the simdgroup, whether any live row's running max moved (else
+// every `alpha` is exactly 1 and the `O *= alpha` pass would multiply every element by 1) and whether any row still
+// has no visible key (else the zeroing pass after `P x V` changes nothing); the kernels skip a pass that would leave
+// every bit as it is. Rows `nr..16` are never written out. `#define TC_ATT_EAGER_SOFTMAX` restores the per-row form
+// with both passes always run, for the 0-ULP before/after test; `#define TC_ATT_ALWAYS_PASSES` keeps the row-parallel
+// bookkeeping but runs both passes, so the microbenchmark can price the two changes apart.
+//
+// Two reorderings of the float math, KV8 only, each behind its own define (default off; `INK_TC_EXP2` and
+// `INK_TC_LAZY_RESCALE` in `model.rs` set them):
+// - `TC_ATT_EXP2`: scores in log2 units, `log2(e)` folded into K's per-row `kv_vscale` (one multiply per key per
+//   tile, which the score multiply already pays), the sink and the relative bias, so `exp` becomes `exp2`. The
+//   running max is written out in natural units (`m * ln 2`), so `k_attn_fixed_combine` is unchanged.
+// - `TC_ATT_LAZY_RESCALE` (FlashAttention-4's conditional rescale): a row's reference max moves only when the tile
+//   max passes it by more than `TC_LAZY_TAU` (8, in the units of the scores: `e^8` or `2^8`), so most tiles keep
+//   every `alpha` at exactly 1 and skip the `O *= alpha` pass. Weights stay below `e^(8 + TC_LAZY_TAU)`; the
+//   partials carry the reference max they were summed against, so the combine is exact in that max.
+#if (defined(TC_ATT_EXP2) || defined(TC_ATT_LAZY_RESCALE)) && !defined(KV8)
+#error "TC_ATT_EXP2 and TC_ATT_LAZY_RESCALE are KV8-only"
+#endif
+#ifdef TC_ATT_EXP2
+#define TC_SCORE_UNITS(x) ((x) * M_LOG2E_F)
+#define TC_EXP(x) exp2(x)
+#define TC_EXP_OFFSET 11.541560327111707f
+#define TC_M_OUT(m) ((m) * M_LN2_F)
+#else
+#define TC_SCORE_UNITS(x) (x)
+#define TC_EXP(x) exp(x)
+#define TC_EXP_OFFSET 8.0f
+#define TC_M_OUT(m) (m)
+#endif
+#define TC_LAZY_TAU 8.0f
+
+struct TcRowAcc { float m_new; float w_sum; };
+
+inline void tc_softmax_row(float sc, bool valid, float vs, uint r, ushort lane, threadgroup float * sp_sg,
+                           threadgroup float * m_sg, threadgroup float * l_sg, threadgroup float * alpha_sg,
+                           thread TcRowAcc & acc) {
+    #pragma clang fp contract(off) reassociate(off)
+    const float m_old = m_sg[r];
+#ifdef TC_ATT_LAZY_RESCALE
+    const float m_cand = max(m_old, simd_max(sc));
+    const float m_new = (m_old == -INFINITY || m_cand > m_old + TC_LAZY_TAU) ? m_cand : m_old;
+#else
+    const float m_new = max(m_old, simd_max(sc));
+#endif
+    const float w_p = (m_new == -INFINITY || !valid) ? 0.0f : TC_EXP(sc - m_new + TC_EXP_OFFSET);
+    sp_sg[r * TC_ATT_AK + lane] = w_p * vs;
+    const float w_sum = simd_sum(w_p);
+#ifdef TC_ATT_EAGER_SOFTMAX
+    (void) acc;
+    const float alpha = (m_old == -INFINITY) ? 0.0f : TC_EXP(m_old - m_new);
+    if (lane == 0u) {
+        m_sg[r] = m_new;
+        l_sg[r] = l_sg[r] * alpha + w_sum;
+        alpha_sg[r] = alpha;
+    }
+#else
+    (void) l_sg; (void) alpha_sg;
+    if (uint(lane) == r) { acc.m_new = m_new; acc.w_sum = w_sum; }
+#endif
+}
+
+// After every row of the tile went through `tc_softmax_row`: bit 0 set when some row's `alpha` is not exactly 1
+// (run `O *= alpha`), bit 1 when some row still has no visible key (zero its `O` after `P x V`). Uniform per simdgroup.
+inline uint tc_softmax_finish(thread const TcRowAcc & acc, uint nr, ushort lane, threadgroup float * m_sg,
+                              threadgroup float * l_sg, threadgroup float * alpha_sg) {
+    #pragma clang fp contract(off) reassociate(off)
+#ifdef TC_ATT_EAGER_SOFTMAX
+    (void) acc; (void) nr; (void) lane; (void) m_sg; (void) l_sg; (void) alpha_sg;
+    return 3u;
+#else
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    bool rescale = false, unseen = false;
+    if (uint(lane) < nr) {
+        const float m_old = m_sg[lane];
+        const float alpha = (m_old == -INFINITY) ? 0.0f : TC_EXP(m_old - acc.m_new);
+        m_sg[lane] = acc.m_new;
+        l_sg[lane] = l_sg[lane] * alpha + acc.w_sum;
+        alpha_sg[lane] = alpha;
+        unseen = acc.m_new == -INFINITY;
+        rescale = !unseen && alpha != 1.0f;
+    }
+#ifdef TC_ATT_ALWAYS_PASSES
+    (void) rescale; (void) unseen;
+    return 3u;
+#else
+    return (simd_any(rescale) ? 1u : 0u) | (simd_any(unseen) ? 2u : 0u);
+#endif
+#endif
+}
+
+#ifdef KV8
+inline void tc_kv8_scores(device const float * A, device const float * relb, constant PreparedAttnArgs & p,
+                          device const kv_t * kptr, device const kv_t * vptr,
+                          threadgroup float * ss_sg, threadgroup float * sp_sg,
+                          threadgroup float * m_sg, threadgroup float * l_sg, threadgroup float * alpha_sg,
+                          thread const bool * live_r, thread const uint * p_lo_r, thread const uint * p_hi_r,
+                          thread const float * sink_r, const TcInterior interior_tg,
+                          uint row0, uint nr, uint h, uint kc, uint nk, uint gap_end, bool any_bias, uint sel_rows,
+                          ushort lane, thread TcRowAcc & acc) {
+    #pragma clang fp contract(off) reassociate(off)
+    const bool in_tile = lane < nk;
+    const float ks = in_tile ? TC_SCORE_UNITS(kv_vscale(kptr + uint(lane) * HD)) : 0.0f;
+    const float vs = in_tile ? kv_vscale(vptr + uint(lane) * HD) : 0.0f;
+    const uint kp = kc + lane;
+    if (sel_rows == ~0u && !any_bias && nk == TC_ATT_AK && kc >= interior_tg.k_lo && kc + TC_ATT_AK <= interior_tg.p_hi) {
+        for (uint r = 0u; r < nr; ++r) {
+            const float raw_qk = ss_sg[r * TC_ATT_AK + lane] * ks;
+            tc_softmax_row(raw_qk - sink_r[r], true, vs, r, lane, sp_sg, m_sg, l_sg, alpha_sg, acc);
+        }
+        return;
+    }
+    for (uint r = 0u; r < nr; ++r) {
+        const uint pos = p.pos0 + row0 + r;
+        const bool valid = live_r[r] && in_tile && (kp >= p_lo_r[r]) && (kp < p_hi_r[r])
+            && (gap_end == 0u || kp < 64u || kp >= gap_end) && ((sel_rows >> r) & 1u) != 0u;
+        float sc = -INFINITY;
+        if (valid) {
+            float raw_qk = ss_sg[r * TC_ATT_AK + lane] * ks;
+            if (any_bias && (pos - kp) < EXT) {
+                device const float4 * rq = (device const float4 *) (A + p.r_off + ((row0 + r) * NH + h) * NREL);
+                raw_qk += TC_SCORE_UNITS(tc_relbias_dot(rq, relb, pos - kp));
+            }
+            sc = raw_qk - sink_r[r];
+        }
+        tc_softmax_row(sc, valid, vs, r, lane, sp_sg, m_sg, l_sg, alpha_sg, acc);
+    }
+}
+#endif
+
 kernel void k_attn_tc_fixed_blk(
     device const uchar * PB [[buffer(1)]],
     device float * A [[buffer(2)]],
@@ -2670,19 +2888,21 @@ kernel void k_attn_tc_fixed_blk(
     device uchar * KV1 [[buffer(10)]],
     device uchar * KV2 [[buffer(11)]],
     device uchar * KV3 [[buffer(12)]],
+    device const uint * SEL [[buffer(14)]],
     uint3 tg [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
-#ifdef KV8
-    (void) PB; (void) A; (void) KV0; (void) p; (void) BT; (void) KV1; (void) KV2; (void) KV3;
-    (void) tg; (void) tid; (void) sg; (void) lane;
-#else
 #ifndef KV4
     (void) tid;
 #endif
-    const uint g = tg.y, row0 = tg.z * p.tg_rows;
+#if defined(TC_ATT_GRID_SPLIT_X) || defined(KV4)
+    const uint sx = tg.x, row0 = tg.z * p.tg_rows;
+#else
+    const uint sx = tg.z, row0 = tg.x * p.tg_rows;
+#endif
+    const uint g = tg.y;
     if (row0 >= p.nrows || sg >= 3u) return;
     const uint nr = min(p.tg_rows, p.nrows - row0);
 
@@ -2699,27 +2919,27 @@ kernel void k_attn_tc_fixed_blk(
             const uint rlo = recent_start / p.kps;
             const uint sp_hi = pos / p.kps;
             const uint count = (rlo == 0u) ? (sp_hi + 1u) : (1u + (sp_hi - rlo + 1u));
-            if (tg.x >= count) return;
-            const uint abs_sp = (rlo == 0u || tg.x == 0u) ? tg.x : (rlo + tg.x - 1u);
+            if (sx >= count) return;
+            const uint abs_sp = (rlo == 0u || sx == 0u) ? sx : (rlo + sx - 1u);
             split_start = abs_sp * p.kps;
             p_lo_r[0] = (abs_sp > 0u) ? recent_start : 0u;
             p_hi_r[0] = (abs_sp == 0u && rlo > 0u) ? min(p_hi, 64u) : min(p_hi, split_start + p.kps);
             if (abs_sp == 0u && rlo == 0u) gap_end = recent_start;
-            local_sp_r[0] = tg.x;
+            local_sp_r[0] = sx;
             live_r[0] = split_start < p_hi_r[0];
         } else {
-            split_start = tg.x * p.kps;
+            split_start = sx * p.kps;
             if (split_start >= p_hi) return;
             p_lo_r[0] = 0u;
             p_hi_r[0] = min(p_hi, split_start + p.kps);
-            local_sp_r[0] = tg.x;
+            local_sp_r[0] = sx;
             live_r[0] = true;
         }
         if (live_r[0]) { k_min_tg = p_lo_r[0]; p_max_tg = p_hi_r[0]; }
     } else {
         const uint p_hi_0 = p.pos0 + row0 + 1u;
         const uint p_lo_0 = (p.window != 0u && p_hi_0 > p.window) ? (p_hi_0 - p.window) : 0u;
-        const uint abs_sp = (p_lo_0 / p.kps) + tg.x;
+        const uint abs_sp = (p_lo_0 / p.kps) + sx;
         split_start = abs_sp * p.kps;
         const uint split_lim = split_start + p.kps;
         for (uint r = 0u; r < TC_ATT_ROWS; ++r) {
@@ -2742,6 +2962,28 @@ kernel void k_attn_tc_fixed_blk(
         }
     }
     if (p_max_tg == 0u) return;
+    const TcInterior interior_tg = tc_interior_bounds(live_r, p_lo_r, p_hi_r, nr, gap_end);
+
+    // Sparse prefill (`sel_words != 0`): the threadgroup's rows lie in at most two 64-row query blocks `qb_a` (rows
+    // `[0, r_split)`) and `qb_b`, each with its own key-block mask for KV head `g`. A 32-key tile (always inside one
+    // 64-key block) that neither block selected is skipped whole, which leaves `m`, `l` and `O` exactly as they were;
+    // a tile only one of the two selected takes the per-row path with the other block's rows masked out.
+    // `NO_SPARSE_PF` compiles the sparse path out (the kernel before it, for the 0-ULP off-path test).
+#ifdef NO_SPARSE_PF
+    const uint sel_words = 0u;
+#else
+    const uint sel_words = p.sel_words;
+#endif
+    device const uint * sel_a = SEL;
+    device const uint * sel_b = SEL;
+    uint r_split = nr;
+    if (sel_words != 0u) {
+        const uint pa = p.pos0 + row0, qb_a = pa >> 6, qb_b = (pa + nr - 1u) >> 6;
+        sel_a = SEL + ulong((qb_a - p.sel_qb0) * NKV + g) * p.sel_words;
+        sel_b = SEL + ulong((qb_b - p.sel_qb0) * NKV + g) * p.sel_words;
+        if (qb_b != qb_a) r_split = (qb_b << 6) - pa;
+    }
+    const uint rows_a = (r_split >= 32u) ? ~0u : ((1u << r_split) - 1u);
 
     const ulong koff = ulong(p.k_base) * KV_PASS_BYTES + ulong(g) * KV_HEAD_BYTES;
     const ulong voff = koff + KV_PLANE_BYTES;
@@ -2752,11 +2994,14 @@ kernel void k_attn_tc_fixed_blk(
     threadgroup TcKvScore u_ks;
     threadgroup half * kv_sh = (threadgroup half *) u_ks.kv4;
     threadgroup float * ss_sg = u_ks.ss[sg];
-#else
+#elif defined(TC_ATT_SEPARATE_SP)
     threadgroup float ss[3][TC_ATT_ROWS * TC_ATT_AK];
     threadgroup float * ss_sg = ss[sg];
 #endif
     threadgroup float sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
+#if !defined(KV4) && !defined(TC_ATT_SEPARATE_SP)
+    threadgroup float * ss_sg = sp_h[sg];
+#endif
     threadgroup float m_row[3][TC_ATT_ROWS];
     threadgroup float l_row[3][TC_ATT_ROWS];
     threadgroup float alpha_row[3][TC_ATT_ROWS];
@@ -2773,7 +3018,11 @@ kernel void k_attn_tc_fixed_blk(
 
     auto tQ = tensor((device half *) (A + p.q_off) + ulong(row0) * (NH * HD) + h * HD,
                      dextents<int32_t, 2>(HD, (int) nr), array<int, 2>({1, NH * HD}));
+#if defined(KV4) || defined(TC_ATT_SEPARATE_SP)
     auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss_sg, dextents<int32_t, 2>(TC_ATT_AK, TC_ATT_ROWS));
+#else
+    auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss_sg, dextents<int32_t, 2>(TC_ATT_AK, (int) nr), array<int, 2>({1, TC_ATT_AK}));
+#endif
     auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, (int) nr), array<int, 2>({1, TC_ATT_AK}));
 
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
@@ -2785,6 +3034,8 @@ kernel void k_attn_tc_fixed_blk(
 
 #ifdef KV4
     auto tV0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(kv_sh, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
+#elif defined(KV8)
+    auto tV0 = tensor((device kv_t *) KV0, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
 #else
     auto tV0 = tensor((device half *) KV0, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
 #endif
@@ -2792,11 +3043,19 @@ kernel void k_attn_tc_fixed_blk(
     for (short i = 0; i < cO.get_capacity(); ++i) cO[i] = 0.0f;
 
     float sink_r[TC_ATT_ROWS];
-    for (uint r = 0u; r < nr; ++r) sink_r[r] = A[p.sink_off + (row0 + r) * NH + h];
+    for (uint r = 0u; r < nr; ++r) sink_r[r] = TC_SCORE_UNITS(A[p.sink_off + (row0 + r) * NH + h]);
 
     for (uint kc = split_start; kc < p_max_tg; kc += TC_ATT_AK) {
         if (kc + TC_ATT_AK <= k_min_tg) continue;
         if (gap_end > 0u && kc >= 64u && kc + TC_ATT_AK <= gap_end) continue;
+        uint sel_rows = ~0u;
+        if (sel_words != 0u) {
+            const uint kb = kc >> 6;
+            const bool in_a = ((sel_a[kb >> 5] >> (kb & 31u)) & 1u) != 0u;
+            const bool in_b = ((sel_b[kb >> 5] >> (kb & 31u)) & 1u) != 0u;
+            if (!in_a && !in_b) continue;
+            if (in_a != in_b) sel_rows = in_a ? rows_a : ~rows_a;
+        }
         const uint nk = min((uint) TC_ATT_AK, p_max_tg - kc);
 
 #ifdef KV4
@@ -2819,8 +3078,20 @@ kernel void k_attn_tc_fixed_blk(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         cS.store(tS);
         simdgroup_barrier(mem_flags::mem_threadgroup);
+#elif defined(KV8)
+        device kv_t * kblk_base = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, koff);
+        if (kblk_base == nullptr) continue;
+        device kv_t * kptr = kblk_base + (kc & KV_BLK_MASK) * HD;
+        device kv_t * vptr = kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, voff) + (kc & KV_BLK_MASK) * HD;
+        auto tK = tensor(kptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
+        auto cS = mm_qk.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+        mm_qk.run(tQ, tK, cS);
+        cS.store(tS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 #else
-        device half * kptr = (device half *) (kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, koff) + (kc & KV_BLK_MASK) * HD);
+        device half * kblk_base = (device half *) kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, koff);
+        if (kblk_base == nullptr) continue;
+        device half * kptr = kblk_base + (kc & KV_BLK_MASK) * HD;
         auto tK = tensor(kptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
         auto cS = mm_qk.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
         mm_qk.run(tQ, tK, cS);
@@ -2829,38 +3100,58 @@ kernel void k_attn_tc_fixed_blk(
 #endif
 
         const bool any_bias = (int(p.pos0 + row0) - int(kc + nk - 1u)) < int(EXT);
-        for (uint r = 0u; r < nr; ++r) {
-            const uint pos = p.pos0 + row0 + r;
+        TcRowAcc acc = { -INFINITY, 0.0f };
+#ifdef KV8
+        tc_kv8_scores(A, relb, p, kptr, vptr, ss_sg, sp_h[sg], m_row[sg], l_row[sg], alpha_row[sg],
+                      live_r, p_lo_r, p_hi_r, sink_r, interior_tg, row0, nr, h, kc, nk, gap_end, any_bias, sel_rows, lane, acc);
+#else
+        const bool tile_interior = (sel_rows == ~0u) && (nk == TC_ATT_AK) && (kc >= interior_tg.k_lo)
+            && (kc + TC_ATT_AK <= interior_tg.p_hi);
+        if (tile_interior && !any_bias) {
+            for (uint r = 0u; r < nr; ++r) {
+                const float sc = ss_sg[r * TC_ATT_AK + lane] - sink_r[r];
+                tc_softmax_row(sc, true, 1.0f, r, lane, sp_h[sg], m_row[sg], l_row[sg], alpha_row[sg], acc);
+            }
+        } else if (tile_interior) {
             const uint kp = kc + lane;
-            const bool valid = live_r[r] && (lane < nk) && (kp >= p_lo_r[r]) && (kp < p_hi_r[r])
-                && (gap_end == 0u || kp < 64u || kp >= gap_end);
-            float sc = -INFINITY;
-            if (valid) {
+            for (uint r = 0u; r < nr; ++r) {
+                const uint pos = p.pos0 + row0 + r;
                 float raw_qk = ss_sg[r * TC_ATT_AK + lane];
-                if (any_bias && (pos - kp) < EXT) {
+                if ((pos - kp) < EXT) {
                     device const float4 * rq = (device const float4 *) (A + p.r_off + ((row0 + r) * NH + h) * NREL);
                     raw_qk += tc_relbias_dot(rq, relb, pos - kp);
                 }
-                sc = raw_qk - sink_r[r];
+                const float sc = raw_qk - sink_r[r];
+                tc_softmax_row(sc, true, 1.0f, r, lane, sp_h[sg], m_row[sg], l_row[sg], alpha_row[sg], acc);
             }
-            const float m_old = m_row[sg][r];
-            const float m_new = max(m_old, simd_max(sc));
-            const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
-            const float w_p = (m_new == -INFINITY || !valid) ? 0.0f : exp(sc - m_new + 8.0f);
-            sp_h[sg][r * TC_ATT_AK + lane] = w_p;
-            const float w_sum = simd_sum(w_p);
-            if (lane == 0u) {
-                m_row[sg][r] = m_new;
-                l_row[sg][r] = l_row[sg][r] * alpha + w_sum;
-                alpha_row[sg][r] = alpha;
+        } else {
+            for (uint r = 0u; r < nr; ++r) {
+                const uint pos = p.pos0 + row0 + r;
+                const uint kp = kc + lane;
+                const bool valid = live_r[r] && (lane < nk) && (kp >= p_lo_r[r]) && (kp < p_hi_r[r])
+                    && (gap_end == 0u || kp < 64u || kp >= gap_end) && ((sel_rows >> r) & 1u) != 0u;
+                float sc = -INFINITY;
+                if (valid) {
+                    float raw_qk = ss_sg[r * TC_ATT_AK + lane];
+                    if (any_bias && (pos - kp) < EXT) {
+                        device const float4 * rq = (device const float4 *) (A + p.r_off + ((row0 + r) * NH + h) * NREL);
+                        raw_qk += tc_relbias_dot(rq, relb, pos - kp);
+                    }
+                    sc = raw_qk - sink_r[r];
+                }
+                tc_softmax_row(sc, valid, 1.0f, r, lane, sp_h[sg], m_row[sg], l_row[sg], alpha_row[sg], acc);
             }
         }
+#endif
+        const uint passes = tc_softmax_finish(acc, nr, lane, m_row[sg], l_row[sg], alpha_row[sg]);
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (short i = 0; i < cO.get_capacity(); ++i) {
-            const auto ix = cO.get_multidimensional_index(i);
-            const float a_s = alpha_row[sg][ix[1]];
-            cO[i] = (a_s == 0.0f) ? 0.0f : (cO[i] * a_s);
+        if (passes & 1u) {
+            for (short i = 0; i < cO.get_capacity(); ++i) {
+                const auto ix = cO.get_multidimensional_index(i);
+                const float a_s = alpha_row[sg][ix[1]];
+                cO[i] = (a_s == 0.0f) ? 0.0f : (cO[i] * a_s);
+            }
         }
 #ifdef KV4
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2880,15 +3171,21 @@ kernel void k_attn_tc_fixed_blk(
         auto tV = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(kv_sh, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
         mm_pv.run(tP, tV, cO);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#elif defined(KV8)
+        auto tV = tensor(vptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
+        mm_pv.run(tP, tV, cO);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 #else
         device half * vptr = (device half *) (kv_blk_ptr(KV0, KV1, KV2, KV3, BT, kc >> 6, voff) + (kc & KV_BLK_MASK) * HD);
         auto tV = tensor(vptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
         mm_pv.run(tP, tV, cO);
         simdgroup_barrier(mem_flags::mem_threadgroup);
 #endif
-        for (short i = 0; i < cO.get_capacity(); ++i) {
-            const auto ix = cO.get_multidimensional_index(i);
-            if (m_row[sg][ix[1]] == -INFINITY) cO[i] = 0.0f;
+        if (passes & 2u) {
+            for (short i = 0; i < cO.get_capacity(); ++i) {
+                const auto ix = cO.get_multidimensional_index(i);
+                if (m_row[sg][ix[1]] == -INFINITY) cO[i] = 0.0f;
+            }
         }
     }
 
@@ -2896,7 +3193,7 @@ kernel void k_attn_tc_fixed_blk(
         if (live_r[r] && lane == 0u) {
             const uint part_off = p.part_off + (row0 + r) * NH * p.nsplit * (HD + 2);
             device float * P = A + part_off + (h * p.nsplit + local_sp_r[r]) * (HD + 2);
-            P[0] = m_row[sg][r];
+            P[0] = TC_M_OUT(m_row[sg][r]);
             P[1] = (l_row[sg][r] * TC_INV_EXP8) + 0.0f;
         }
     }
@@ -2908,7 +3205,6 @@ kernel void k_attn_tc_fixed_blk(
             A[part_off + (h * p.nsplit + local_sp_r[r]) * (HD + 2) + 2 + d] = (cO[i] * TC_INV_EXP8) + 0.0f;
         }
     }
-#endif
 }
 
 kernel void k_attn_tc_fixed_b(
@@ -2921,13 +3217,15 @@ kernel void k_attn_tc_fixed_b(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
-#ifdef KV8
-    (void) PB; (void) A; (void) KV; (void) p; (void) tg; (void) tid; (void) sg; (void) lane;
-#else
 #ifndef KV4
     (void) tid;
 #endif
-    const uint g = tg.y, row0 = tg.z * p.tg_rows;
+#if defined(TC_ATT_GRID_SPLIT_X) || defined(KV4)
+    const uint sx = tg.x, row0 = tg.z * p.tg_rows;
+#else
+    const uint sx = tg.z, row0 = tg.x * p.tg_rows;
+#endif
+    const uint g = tg.y;
     if (row0 >= p.nrows || sg >= 3u) return;
     const uint nr = min(p.tg_rows, p.nrows - row0);
 
@@ -2944,27 +3242,27 @@ kernel void k_attn_tc_fixed_b(
             const uint rlo = recent_start / p.kps;
             const uint sp_hi = pos / p.kps;
             const uint count = (rlo == 0u) ? (sp_hi + 1u) : (1u + (sp_hi - rlo + 1u));
-            if (tg.x >= count) return;
-            const uint abs_sp = (rlo == 0u || tg.x == 0u) ? tg.x : (rlo + tg.x - 1u);
+            if (sx >= count) return;
+            const uint abs_sp = (rlo == 0u || sx == 0u) ? sx : (rlo + sx - 1u);
             split_start = abs_sp * p.kps;
             p_lo_r[0] = (abs_sp > 0u) ? recent_start : 0u;
             p_hi_r[0] = (abs_sp == 0u && rlo > 0u) ? min(p_hi, 64u) : min(p_hi, split_start + p.kps);
             if (abs_sp == 0u && rlo == 0u) gap_end = recent_start;
-            local_sp_r[0] = tg.x;
+            local_sp_r[0] = sx;
             live_r[0] = split_start < p_hi_r[0];
         } else {
-            split_start = tg.x * p.kps;
+            split_start = sx * p.kps;
             if (split_start >= p_hi) return;
             p_lo_r[0] = 0u;
             p_hi_r[0] = min(p_hi, split_start + p.kps);
-            local_sp_r[0] = tg.x;
+            local_sp_r[0] = sx;
             live_r[0] = true;
         }
         if (live_r[0]) { k_min_tg = p_lo_r[0]; p_max_tg = p_hi_r[0]; }
     } else {
         const uint p_hi_0 = p.pos0 + row0 + 1u;
         const uint p_lo_0 = (p.window != 0u && p_hi_0 > p.window) ? (p_hi_0 - p.window) : 0u;
-        const uint abs_sp = (p_lo_0 / p.kps) + tg.x;
+        const uint abs_sp = (p_lo_0 / p.kps) + sx;
         split_start = abs_sp * p.kps;
         const uint split_lim = split_start + p.kps;
         for (uint r = 0u; r < TC_ATT_ROWS; ++r) {
@@ -2987,6 +3285,7 @@ kernel void k_attn_tc_fixed_b(
         }
     }
     if (p_max_tg == 0u) return;
+    const TcInterior interior_tg = tc_interior_bounds(live_r, p_lo_r, p_hi_r, nr, gap_end);
 
     const uint h = g * 3u + uint(sg);
     device const float * relb = (device const float *) (PB + p.relbias_w);
@@ -2995,11 +3294,14 @@ kernel void k_attn_tc_fixed_b(
     threadgroup TcKvScore u_ks;
     threadgroup half * kv_sh = (threadgroup half *) u_ks.kv4;
     threadgroup float * ss_sg = u_ks.ss[sg];
-#else
+#elif defined(TC_ATT_SEPARATE_SP)
     threadgroup float ss[3][TC_ATT_ROWS * TC_ATT_AK];
     threadgroup float * ss_sg = ss[sg];
 #endif
     threadgroup float sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
+#if !defined(KV4) && !defined(TC_ATT_SEPARATE_SP)
+    threadgroup float * ss_sg = sp_h[sg];
+#endif
     threadgroup float m_row[3][TC_ATT_ROWS];
     threadgroup float l_row[3][TC_ATT_ROWS];
     threadgroup float alpha_row[3][TC_ATT_ROWS];
@@ -3016,7 +3318,11 @@ kernel void k_attn_tc_fixed_b(
 
     auto tQ = tensor((device half *) (A + p.q_off) + ulong(row0) * (NH * HD) + h * HD,
                      dextents<int32_t, 2>(HD, (int) nr), array<int, 2>({1, NH * HD}));
+#if defined(KV4) || defined(TC_ATT_SEPARATE_SP)
     auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss_sg, dextents<int32_t, 2>(TC_ATT_AK, TC_ATT_ROWS));
+#else
+    auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss_sg, dextents<int32_t, 2>(TC_ATT_AK, (int) nr), array<int, 2>({1, TC_ATT_AK}));
+#endif
     auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, (int) nr), array<int, 2>({1, TC_ATT_AK}));
 
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
@@ -3028,6 +3334,8 @@ kernel void k_attn_tc_fixed_b(
 
 #ifdef KV4
     auto tV0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(kv_sh, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
+#elif defined(KV8)
+    auto tV0 = tensor(KV, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
 #else
     auto tV0 = tensor((device half *) KV, dextents<int32_t, 2>(HD, TC_ATT_AK), array<int, 2>({1, HD}));
 #endif
@@ -3035,7 +3343,7 @@ kernel void k_attn_tc_fixed_b(
     for (short i = 0; i < cO.get_capacity(); ++i) cO[i] = 0.0f;
 
     float sink_r[TC_ATT_ROWS];
-    for (uint r = 0u; r < nr; ++r) sink_r[r] = A[p.sink_off + (row0 + r) * NH + h];
+    for (uint r = 0u; r < nr; ++r) sink_r[r] = TC_SCORE_UNITS(A[p.sink_off + (row0 + r) * NH + h]);
 
     for (uint kc = split_start; kc < p_max_tg; kc += TC_ATT_AK) {
         if (kc + TC_ATT_AK <= k_min_tg) continue;
@@ -3063,6 +3371,14 @@ kernel void k_attn_tc_fixed_b(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         cS.store(tS);
         simdgroup_barrier(mem_flags::mem_threadgroup);
+#elif defined(KV8)
+        device kv_t * kptr = KV + p.k_base + (ulong(g) * ulong(p.cap) + ulong(k_idx0)) * HD;
+        device kv_t * vptr = KV + p.v_base + (ulong(g) * ulong(p.cap) + ulong(k_idx0)) * HD;
+        auto tK = tensor(kptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
+        auto cS = mm_qk.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+        mm_qk.run(tQ, tK, cS);
+        cS.store(tS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 #else
         device half * kptr = (device half *) (KV + p.k_base + (ulong(g) * ulong(p.cap) + ulong(k_idx0)) * HD);
         auto tK = tensor(kptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
@@ -3073,38 +3389,57 @@ kernel void k_attn_tc_fixed_b(
 #endif
 
         const bool any_bias = (int(p.pos0 + row0) - int(kc + nk - 1u)) < int(EXT);
-        for (uint r = 0u; r < nr; ++r) {
-            const uint pos = p.pos0 + row0 + r;
+        TcRowAcc acc = { -INFINITY, 0.0f };
+#ifdef KV8
+        tc_kv8_scores(A, relb, p, kptr, vptr, ss_sg, sp_h[sg], m_row[sg], l_row[sg], alpha_row[sg],
+                      live_r, p_lo_r, p_hi_r, sink_r, interior_tg, row0, nr, h, kc, nk, gap_end, any_bias, ~0u, lane, acc);
+#else
+        const bool tile_interior = (nk == TC_ATT_AK) && (kc >= interior_tg.k_lo) && (kc + TC_ATT_AK <= interior_tg.p_hi);
+        if (tile_interior && !any_bias) {
+            for (uint r = 0u; r < nr; ++r) {
+                const float sc = ss_sg[r * TC_ATT_AK + lane] - sink_r[r];
+                tc_softmax_row(sc, true, 1.0f, r, lane, sp_h[sg], m_row[sg], l_row[sg], alpha_row[sg], acc);
+            }
+        } else if (tile_interior) {
             const uint kp = kc + lane;
-            const bool valid = live_r[r] && (lane < nk) && (kp >= p_lo_r[r]) && (kp < p_hi_r[r])
-                && (gap_end == 0u || kp < 64u || kp >= gap_end);
-            float sc = -INFINITY;
-            if (valid) {
+            for (uint r = 0u; r < nr; ++r) {
+                const uint pos = p.pos0 + row0 + r;
                 float raw_qk = ss_sg[r * TC_ATT_AK + lane];
-                if (any_bias && (pos - kp) < EXT) {
+                if ((pos - kp) < EXT) {
                     device const float4 * rq = (device const float4 *) (A + p.r_off + ((row0 + r) * NH + h) * NREL);
                     raw_qk += tc_relbias_dot(rq, relb, pos - kp);
                 }
-                sc = raw_qk - sink_r[r];
+                const float sc = raw_qk - sink_r[r];
+                tc_softmax_row(sc, true, 1.0f, r, lane, sp_h[sg], m_row[sg], l_row[sg], alpha_row[sg], acc);
             }
-            const float m_old = m_row[sg][r];
-            const float m_new = max(m_old, simd_max(sc));
-            const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
-            const float w_p = (m_new == -INFINITY || !valid) ? 0.0f : exp(sc - m_new + 8.0f);
-            sp_h[sg][r * TC_ATT_AK + lane] = w_p;
-            const float w_sum = simd_sum(w_p);
-            if (lane == 0u) {
-                m_row[sg][r] = m_new;
-                l_row[sg][r] = l_row[sg][r] * alpha + w_sum;
-                alpha_row[sg][r] = alpha;
+        } else {
+            for (uint r = 0u; r < nr; ++r) {
+                const uint pos = p.pos0 + row0 + r;
+                const uint kp = kc + lane;
+                const bool valid = live_r[r] && (lane < nk) && (kp >= p_lo_r[r]) && (kp < p_hi_r[r])
+                    && (gap_end == 0u || kp < 64u || kp >= gap_end);
+                float sc = -INFINITY;
+                if (valid) {
+                    float raw_qk = ss_sg[r * TC_ATT_AK + lane];
+                    if (any_bias && (pos - kp) < EXT) {
+                        device const float4 * rq = (device const float4 *) (A + p.r_off + ((row0 + r) * NH + h) * NREL);
+                        raw_qk += tc_relbias_dot(rq, relb, pos - kp);
+                    }
+                    sc = raw_qk - sink_r[r];
+                }
+                tc_softmax_row(sc, valid, 1.0f, r, lane, sp_h[sg], m_row[sg], l_row[sg], alpha_row[sg], acc);
             }
         }
+#endif
+        const uint passes = tc_softmax_finish(acc, nr, lane, m_row[sg], l_row[sg], alpha_row[sg]);
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (short i = 0; i < cO.get_capacity(); ++i) {
-            const auto ix = cO.get_multidimensional_index(i);
-            const float a_s = alpha_row[sg][ix[1]];
-            cO[i] = (a_s == 0.0f) ? 0.0f : (cO[i] * a_s);
+        if (passes & 1u) {
+            for (short i = 0; i < cO.get_capacity(); ++i) {
+                const auto ix = cO.get_multidimensional_index(i);
+                const float a_s = alpha_row[sg][ix[1]];
+                cO[i] = (a_s == 0.0f) ? 0.0f : (cO[i] * a_s);
+            }
         }
 #ifdef KV4
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3124,15 +3459,21 @@ kernel void k_attn_tc_fixed_b(
         auto tV = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(kv_sh, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
         mm_pv.run(tP, tV, cO);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#elif defined(KV8)
+        auto tV = tensor(vptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
+        mm_pv.run(tP, tV, cO);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 #else
         device half * vptr = (device half *) (KV + p.v_base + (ulong(g) * ulong(p.cap) + ulong(k_idx0)) * HD);
         auto tV = tensor(vptr, dextents<int32_t, 2>(HD, (int) nk), array<int, 2>({1, HD}));
         mm_pv.run(tP, tV, cO);
         simdgroup_barrier(mem_flags::mem_threadgroup);
 #endif
-        for (short i = 0; i < cO.get_capacity(); ++i) {
-            const auto ix = cO.get_multidimensional_index(i);
-            if (m_row[sg][ix[1]] == -INFINITY) cO[i] = 0.0f;
+        if (passes & 2u) {
+            for (short i = 0; i < cO.get_capacity(); ++i) {
+                const auto ix = cO.get_multidimensional_index(i);
+                if (m_row[sg][ix[1]] == -INFINITY) cO[i] = 0.0f;
+            }
         }
     }
 
@@ -3140,7 +3481,7 @@ kernel void k_attn_tc_fixed_b(
         if (live_r[r] && lane == 0u) {
             const uint part_off = p.part_off + (row0 + r) * NH * p.nsplit * (HD + 2);
             device float * P = A + part_off + (h * p.nsplit + local_sp_r[r]) * (HD + 2);
-            P[0] = m_row[sg][r];
+            P[0] = TC_M_OUT(m_row[sg][r]);
             P[1] = (l_row[sg][r] * TC_INV_EXP8) + 0.0f;
         }
     }
@@ -3152,7 +3493,6 @@ kernel void k_attn_tc_fixed_b(
             A[part_off + (h * p.nsplit + local_sp_r[r]) * (HD + 2) + 2 + d] = (cO[i] * TC_INV_EXP8) + 0.0f;
         }
     }
-#endif
 }
 
 // Layer 2 `encode_decode` split-K attention using the exact same `matmul2d` fixed-split arithmetic (128 threads = 4 SGs).

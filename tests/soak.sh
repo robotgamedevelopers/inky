@@ -170,8 +170,6 @@ if [[ -z $record_dir ]]; then
     record_dir="$work/records"
 fi
 mkdir -p "$record_dir"
-# Two generations (.jsonl + .jsonl.1) plus single-line framing margin.
-record_max_total_bytes=$(( record_max_bytes * 2 + 65536 ))
 
 serve_args=(
     "$inky" serve
@@ -197,7 +195,6 @@ client_args=(
     -seed "$seed"
     -disconnect-pct "$disconnect"
     -record-dir "$record_dir"
-    -record-max-total-bytes "$record_max_total_bytes"
     -max-rss-drift-pct "$max_rss_drift_pct"
 )
 add_spill_args "$spill_dir" "$spill_max_bytes"

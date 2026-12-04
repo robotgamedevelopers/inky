@@ -2,7 +2,9 @@
 //!
 //! Writes newline-delimited JSON (`cards-YYYYMMDD.jsonl`, mode `0600` on Unix) from a bounded
 //! background channel so request/decode threads never stall on disk I/O. Auth headers
-//! (`Authorization`, `Cookie`, `x-api-key`) are never recorded.
+//! (`Authorization`, `Cookie`, `x-api-key`) are never recorded. The same writer, rotation and
+//! permissions carry the operator metrics snapshots (`metrics-YYYYMMDD.jsonl`, `INK_METRICS_SNAPSHOT_SECS`).
+//! The card row format, schema v1 and v2, is documented in `docs/RECORD-FORMAT.md`.
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -15,7 +17,57 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION: u32 = 1;
+/// The schema `inky serve` writes today. v2 adds the generated assistant output (`output`), the effective sampling
+/// settings (`sampling`) and the adapter id (`adapter_id`) to every v1 field; v1 rows still parse (the three are
+/// absent). See `docs/RECORD-FORMAT.md`.
+pub const SCHEMA_VERSION: u32 = 2;
+
+fn is_positive_segment_num(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('0')
+        && seg.bytes().all(|b| b.is_ascii_digit())
+        && seg.parse::<u64>().is_ok()
+}
+
+/// Which dated JSONL family a recorder writes: request records or metrics snapshots. Each family
+/// rotates into numbered segments (`.jsonl.1`, `.2`, ...) and repairs only its own files, without pruning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordFamily {
+    Cards,
+    Metrics,
+    /// Scheduler dispatch trace lines (`dispatch-YYYYMMDD.jsonl`, `INK_DISPATCH_TRACE`).
+    Dispatch,
+}
+
+impl RecordFamily {
+    fn prefix(self) -> &'static str {
+        match self {
+            RecordFamily::Cards => "cards-",
+            RecordFamily::Metrics => "metrics-",
+            RecordFamily::Dispatch => "dispatch-",
+        }
+    }
+
+    fn owns(self, name: &str) -> bool {
+        let Some(rest) = name.strip_prefix(self.prefix()) else { return false };
+        if rest.ends_with(".jsonl") {
+            return rest.len() > ".jsonl".len();
+        }
+        if let Some((stem, seg)) = rest.split_once(".jsonl.") {
+            return !stem.is_empty() && is_positive_segment_num(seg);
+        }
+        false
+    }
+
+    /// Whether `line` (without its newline) is a whole row of this family.
+    fn valid_line(self, line: &[u8]) -> bool {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else { return false };
+        match self {
+            RecordFamily::Cards => RecordEntry::from_json(&v).is_ok(),
+            RecordFamily::Metrics | RecordFamily::Dispatch => v.is_object(),
+        }
+    }
+}
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_QUEUE_CAPACITY: usize = 1024;
 pub const DEFAULT_MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
@@ -28,7 +80,7 @@ pub enum DeliveryStatus {
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResponseMetrics {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
@@ -41,6 +93,60 @@ pub struct ResponseMetrics {
     pub status_code: u16,
     pub generation_finish_reason: Option<String>,
     pub delivery_status: Option<DeliveryStatus>,
+    /// Where the request's saved work came from and what it saved (token counts and ms only; never prompt text).
+    pub reuse: Option<Value>,
+    /// Per-request scheduler fairness (`response.sched`). Absent on records written before this field.
+    pub sched: Option<crate::fairness::SchedSnapshot>,
+    /// Monotonic server request ordinal (`response.request_id`), echoed on the wire in `X-Inky-Request-Id` and `"inky_request_id"`.
+    pub request_id: Option<u64>,
+    /// Error message when a request was rejected or timed out.
+    pub error_reason: Option<String>,
+    /// Thinking-channel body tokens emitted during generation.
+    pub thinking_tokens: Option<usize>,
+    /// Answer/tool body tokens emitted during generation.
+    pub answer_tokens: Option<usize>,
+    /// Whether `ThinkBudget` capped thinking on this turn.
+    pub think_budget_hit: Option<bool>,
+    /// Thinking token count at which `ThinkBudget` fired, when `think_budget_hit == Some(true)`.
+    pub think_budget_at: Option<usize>,
+    /// Thinking budget the turn ran with after answer room lowered it; present only when the turn thought
+    /// under a budget.
+    pub think_budget_effective: Option<usize>,
+    /// Answer/tool body tokens emitted after the forced thinking close, when `think_budget_hit == Some(true)`.
+    pub thinking_cap_answer_tokens: Option<usize>,
+    /// Whether a tool call followed the forced thinking close, when `think_budget_hit == Some(true)`.
+    pub thinking_cap_tool_call: Option<bool>,
+    /// Active scheduler phase (`"queue"`, `"restore"`, `"prefill"`, `"decode"`) when a `499` turn stopped.
+    pub cancel_phase: Option<String>,
+    /// Prompt token positions ready (`n_past`) when the turn finished or was cancelled.
+    pub prefilled_tokens: Option<usize>,
+    /// Validated `X-Client-Request-Id` (`1..=128` printable ASCII bytes), omitted when absent or invalid.
+    pub client_request_id: Option<String>,
+    /// Whether HTTP response status + headers were written and flushed to the client socket (`Ok(())`).
+    pub headers_sent: Option<bool>,
+    /// Draws where the `<|endoftext|>` mask removed it from the candidate set (greedy argmax or sampled top-k),
+    /// in total and split. Rows the GPU samples whole (`k_gumbel`, `k_dspark_reject`) are not counted.
+    pub eot_masked_opportunities: Option<u64>,
+    pub eot_masked_opportunities_greedy: Option<u64>,
+    pub eot_masked_opportunities_sampled: Option<u64>,
+    /// `<|endoftext|>` tokens sent to the client on any path; must be 0.
+    pub eot_selected_or_emitted: Option<u64>,
+    /// Tool calls whose arguments went out as `{"_unparsed": ...}`.
+    pub tool_call_parse_fallback: Option<u64>,
+    /// 1 when a length stop cut a tool body off, so it never became a call.
+    pub tool_call_dropped_at_length: Option<u64>,
+}
+
+/// The `ResponseMetrics` counters written as optional `u64` fields, by JSON key.
+macro_rules! response_counters {
+    ($m:ident) => {
+        $m!(eot_masked_opportunities);
+        $m!(eot_masked_opportunities_greedy);
+        $m!(eot_masked_opportunities_sampled);
+        $m!(eot_selected_or_emitted);
+        $m!(tool_call_parse_fallback);
+        $m!(tool_call_dropped_at_length);
+    };
 }
 
 impl ResponseMetrics {
@@ -65,11 +171,73 @@ impl ResponseMetrics {
                 DeliveryStatus::Failed => "failed",
             });
         }
+        if let Some(reuse) = &self.reuse {
+            response["reuse"] = reuse.clone();
+        }
+        if let Some(sched) = &self.sched {
+            response["sched"] = sched.to_json();
+        }
+        if let Some(request_id) = self.request_id {
+            response["request_id"] = json!(request_id);
+        }
+        if let Some(error_reason) = &self.error_reason {
+            response["error_reason"] = json!(error_reason);
+        }
+        if let Some(thinking_tokens) = self.thinking_tokens {
+            response["thinking_tokens"] = json!(thinking_tokens);
+        }
+        if let Some(answer_tokens) = self.answer_tokens {
+            response["answer_tokens"] = json!(answer_tokens);
+        }
+        if let Some(think_budget_hit) = self.think_budget_hit {
+            response["think_budget_hit"] = json!(think_budget_hit);
+        }
+        if let Some(think_budget_at) = self.think_budget_at {
+            response["think_budget_at"] = json!(think_budget_at);
+        }
+        if let Some(v) = self.think_budget_effective {
+            response["think_budget_effective"] = json!(v);
+        }
+        if let Some(v) = self.thinking_cap_answer_tokens {
+            response["thinking_cap_answer_tokens"] = json!(v);
+        }
+        if let Some(v) = self.thinking_cap_tool_call {
+            response["thinking_cap_tool_call"] = json!(v);
+        }
+        if let Some(cancel_phase) = &self.cancel_phase {
+            response["cancel_phase"] = json!(cancel_phase);
+        }
+        if let Some(prefilled_tokens) = self.prefilled_tokens {
+            response["prefilled_tokens"] = json!(prefilled_tokens);
+        }
+        if let Some(client_request_id) = &self.client_request_id {
+            response["client_request_id"] = json!(client_request_id);
+        }
+        if let Some(headers_sent) = self.headers_sent {
+            response["headers_sent"] = json!(headers_sent);
+        }
+        macro_rules! put {
+            ($f:ident) => {
+                if let Some(n) = self.$f {
+                    response[stringify!($f)] = json!(n);
+                }
+            };
+        }
+        response_counters!(put);
         response
     }
 
     pub fn from_json(v: &Value) -> Result<Self, String> {
         let obj = v.as_object().ok_or("response must be a JSON object")?;
+        let parse_opt_usize = |key: &str| -> Result<Option<usize>, String> {
+            obj.get(key)
+                .map(|x| {
+                    x.as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| format!("invalid response.{key}"))
+                })
+                .transpose()
+        };
         let prompt_tokens = obj
             .get("prompt_tokens")
             .and_then(|x| x.as_u64())
@@ -110,9 +278,58 @@ impl ResponseMetrics {
             Some(v) if v == "failed" => Some(DeliveryStatus::Failed),
             Some(_) => return Err("invalid response.delivery_status".into()),
         };
-        Ok(Self {
+        let request_id = obj
+            .get("request_id")
+            .map(|x| x.as_u64().ok_or("invalid response.request_id"))
+            .transpose()?;
+        let error_reason = obj
+            .get("error_reason")
+            .map(|x| x.as_str().map(str::to_owned).ok_or("invalid response.error_reason"))
+            .transpose()?;
+        let thinking_tokens = parse_opt_usize("thinking_tokens")?;
+        let answer_tokens = parse_opt_usize("answer_tokens")?;
+        let think_budget_hit = obj
+            .get("think_budget_hit")
+            .map(|x| x.as_bool().ok_or("invalid response.think_budget_hit"))
+            .transpose()?;
+        let think_budget_at = parse_opt_usize("think_budget_at")?;
+        let think_budget_effective = parse_opt_usize("think_budget_effective")?;
+        let thinking_cap_answer_tokens = parse_opt_usize("thinking_cap_answer_tokens")?;
+        let thinking_cap_tool_call = obj
+            .get("thinking_cap_tool_call")
+            .map(|x| x.as_bool().ok_or("invalid response.thinking_cap_tool_call"))
+            .transpose()?;
+        let cancel_phase = obj
+            .get("cancel_phase")
+            .map(|x| x.as_str().map(str::to_owned).ok_or("invalid response.cancel_phase"))
+            .transpose()?;
+        let prefilled_tokens = parse_opt_usize("prefilled_tokens")?;
+        let client_request_id = obj
+            .get("client_request_id")
+            .map(|x| x.as_str().map(str::to_owned).ok_or("invalid response.client_request_id"))
+            .transpose()?;
+        let headers_sent = obj
+            .get("headers_sent")
+            .map(|x| x.as_bool().ok_or("invalid response.headers_sent"))
+            .transpose()?;
+        let mut out = Self {
             generation_finish_reason,
             delivery_status,
+            reuse: obj.get("reuse").cloned(),
+            sched: obj.get("sched").map(crate::fairness::SchedSnapshot::from_json).transpose()?,
+            request_id,
+            error_reason,
+            thinking_tokens,
+            answer_tokens,
+            think_budget_hit,
+            think_budget_at,
+            think_budget_effective,
+            thinking_cap_answer_tokens,
+            thinking_cap_tool_call,
+            cancel_phase,
+            prefilled_tokens,
+            client_request_id,
+            headers_sent,
             prompt_tokens,
             completion_tokens,
             ttft_ms,
@@ -122,7 +339,18 @@ impl ResponseMetrics {
             decode_ms,
             finish_reason,
             status_code,
-        })
+            ..Self::default()
+        };
+        macro_rules! get {
+            ($f:ident) => {
+                out.$f = obj
+                    .get(stringify!($f))
+                    .map(|x| x.as_u64().ok_or(concat!("invalid response.", stringify!($f))))
+                    .transpose()?;
+            };
+        }
+        response_counters!(get);
+        Ok(out)
     }
 }
 
@@ -135,11 +363,238 @@ pub struct RecordEntry {
     pub endpoint: String,
     pub request: Value,
     pub response: ResponseMetrics,
+    /// v2: the assistant output exactly as generated. Absent on v1 rows and on turns that never generated.
+    pub output: Option<RecordedOutput>,
+    /// v2: the sampling settings the turn ran with. Absent on v1 rows and on requests rejected before sampling.
+    pub sampling: Option<SamplingSettings>,
+    /// v2: the LoRA adapter the turn ran under; `None` (written as `null`) for the base model.
+    pub adapter_id: Option<String>,
+}
+
+/// One tool call in a recorded output. A call whose arguments parsed carries them as the JSON object in
+/// `arguments`; one whose did not (sent to the client as `{"_unparsed": ...}`) has `arguments: None` and the
+/// model's raw tool body in `arguments_raw`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecordedToolCall {
+    pub name: String,
+    pub arguments: Option<Value>,
+    pub arguments_raw: Option<String>,
+}
+
+impl RecordedToolCall {
+    fn to_json(&self) -> Value {
+        let mut v = json!({"name": self.name, "arguments": self.arguments});
+        if let Some(raw) = &self.arguments_raw {
+            v["arguments_raw"] = json!(raw);
+        }
+        v
+    }
+
+    fn from_json(v: &Value, what: &str) -> Result<Self, String> {
+        let name = v["name"].as_str().ok_or_else(|| format!("{what}.name missing or invalid"))?.to_owned();
+        let arguments = match v.get("arguments") {
+            None | Some(Value::Null) => None,
+            Some(a) if a.is_object() => Some(a.clone()),
+            Some(_) => return Err(format!("{what}.arguments must be an object or null")),
+        };
+        let arguments_raw = v
+            .get("arguments_raw")
+            .map(|r| r.as_str().map(str::to_owned).ok_or_else(|| format!("invalid {what}.arguments_raw")))
+            .transpose()?;
+        if arguments.is_none() && arguments_raw.is_none() {
+            return Err(format!("{what} needs arguments or arguments_raw"));
+        }
+        Ok(Self { name, arguments, arguments_raw })
+    }
+}
+
+/// A run of output tokens the server put in the reply itself rather than the model sampling them: `len` token ids
+/// from `token_ids[start]`, and why (`"think_budget_close"`: the forced thinking close of `think_cap`). Training
+/// must mask them out of the loss; the model did not choose them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InsertedSpan {
+    pub start: usize,
+    pub len: usize,
+    pub cause: String,
+}
+
+/// The assistant output of one turn, as generated: the answer text, the thinking text, the tool calls, the
+/// generation's finish reason and the generated token ids (control tokens included; the prompt is not).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecordedOutput {
+    pub content: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<RecordedToolCall>,
+    /// A tool body a length stop cut off. It never became a call and was not sent as one.
+    pub truncated_tool_call: Option<RecordedToolCall>,
+    /// The generation's own finish reason (`response.generation_finish_reason`); `None` when it never finished.
+    pub finish_reason: Option<String>,
+    pub token_ids: Vec<u32>,
+    /// The tokens in `token_ids` the server inserted (in order, not overlapping); empty when the model sampled all.
+    /// inky always writes it (`Some`); `None` is a row that lacks the key (damaged, hand-edited or exported), which
+    /// the lenient reader accepts and [`RecordEntry::training_sample`] refuses.
+    pub server_inserted: Option<Vec<InsertedSpan>>,
+}
+
+impl RecordedOutput {
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({
+            "content": self.content,
+            "reasoning": self.reasoning,
+            "tool_calls": self.tool_calls.iter().map(RecordedToolCall::to_json).collect::<Vec<_>>(),
+            "finish_reason": self.finish_reason,
+            "token_ids": self.token_ids,
+        });
+        if let Some(spans) = &self.server_inserted {
+            v["server_inserted"] =
+                spans.iter().map(|r| json!({"start": r.start, "len": r.len, "cause": r.cause})).collect::<Vec<_>>().into();
+        }
+        if let Some(t) = &self.truncated_tool_call {
+            v["truncated_tool_call"] = t.to_json();
+        }
+        v
+    }
+
+    pub fn from_json(v: &Value) -> Result<Self, String> {
+        let obj = v.as_object().ok_or("output must be a JSON object")?;
+        let text = |key: &str| -> Result<String, String> {
+            obj.get(key).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| format!("output.{key} missing or invalid"))
+        };
+        let tool_calls = obj
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .ok_or("output.tool_calls missing or invalid")?
+            .iter()
+            .map(|c| RecordedToolCall::from_json(c, "output.tool_calls[]"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let truncated_tool_call = obj
+            .get("truncated_tool_call")
+            .map(|c| RecordedToolCall::from_json(c, "output.truncated_tool_call"))
+            .transpose()?;
+        let finish_reason = match obj.get("finish_reason") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err("invalid output.finish_reason".into()),
+        };
+        let token_ids = obj
+            .get("token_ids")
+            .and_then(Value::as_array)
+            .ok_or("output.token_ids missing or invalid")?
+            .iter()
+            .map(|t| t.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("invalid output.token_ids[]"))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Optional on read (a row without it is `None`); inky always writes it, and training requires it.
+        let mut server_inserted = None;
+        if let Some(spans) = obj.get("server_inserted") {
+            let found = server_inserted.insert(Vec::new());
+            let mut next = 0usize;
+            for r in spans.as_array().ok_or("output.server_inserted must be an array")? {
+                let n = |key: &str| {
+                    r[key].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| format!("invalid output.server_inserted[].{key}"))
+                };
+                let (start, len) = (n("start")?, n("len")?);
+                let cause = r["cause"].as_str().ok_or("invalid output.server_inserted[].cause")?.to_owned();
+                if len == 0 || start < next || start.checked_add(len).is_none_or(|end| end > token_ids.len()) {
+                    return Err("output.server_inserted[] out of order or outside token_ids".into());
+                }
+                next = start + len;
+                found.push(InsertedSpan { start, len, cause });
+            }
+        }
+        Ok(Self {
+            content: text("content")?,
+            reasoning: text("reasoning")?,
+            tool_calls,
+            truncated_tool_call,
+            finish_reason,
+            token_ids,
+            server_inserted,
+        })
+    }
+}
+
+/// The sampling settings a turn ran with, after defaults and clamps: what a replay needs to draw the same way.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SamplingSettings {
+    pub temperature: f64,
+    pub top_p: f64,
+    /// `0` means no top-k cut.
+    pub top_k: usize,
+    pub seed: u64,
+    /// Where the seed came from: `"request"` (the request's own `seed`), `"exact"` (`--exact`'s hash of the
+    /// prompt and settings) or `"fresh"` (a per-request random seed).
+    pub seed_source: String,
+    /// The generation cap the turn ran with, after the context clamp.
+    pub max_tokens: usize,
+}
+
+impl SamplingSettings {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "seed": self.seed,
+            "seed_source": self.seed_source,
+            "max_tokens": self.max_tokens,
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Result<Self, String> {
+        let num = |key: &str| v[key].as_f64().ok_or_else(|| format!("sampling.{key} missing or invalid"));
+        let uint = |key: &str| v[key].as_u64().ok_or_else(|| format!("sampling.{key} missing or invalid"));
+        Ok(Self {
+            temperature: num("temperature")?,
+            top_p: num("top_p")?,
+            top_k: usize::try_from(uint("top_k")?).map_err(|_| "invalid sampling.top_k")?,
+            seed: uint("seed")?,
+            seed_source: v["seed_source"].as_str().ok_or("sampling.seed_source missing or invalid")?.to_owned(),
+            max_tokens: usize::try_from(uint("max_tokens")?).map_err(|_| "invalid sampling.max_tokens")?,
+        })
+    }
+}
+
+/// One finished v2 turn as training data: the generated ids, per id whether it is in the loss (`false` for the
+/// tokens the server inserted), and the adapter that generated them. The prompt is not here: re-render `request`
+/// (see docs/RECORD-FORMAT.md).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrainingSample<'a> {
+    pub token_ids: &'a [u32],
+    pub loss_mask: Vec<bool>,
+    /// `adapter_id`: `None` for a base-model trajectory, else the LoRA adapter's `<dir>@<fingerprint>`. A training
+    /// pipeline separates the two (an adapter's own samples are on-policy for it, not for the base).
+    pub adapter_id: Option<&'a str>,
 }
 
 impl RecordEntry {
+    /// The strict reader for training: a v2 row that finished (status 200, a generation finish reason) with its
+    /// `output.server_inserted` present (`[]` or spans) and consistent with `response.think_budget_hit`. Anything
+    /// else is refused, never guessed at: a row missing the field could otherwise train on a forced close as if the
+    /// model had chosen it. Replay and the metrics readers stay lenient (`from_json`). The reference for an
+    /// external training reader; inky itself does not train.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn training_sample(&self) -> Result<TrainingSample<'_>, String> {
+        if self.schema_version < 2 {
+            return Err(format!("schema_version {} has no generated output", self.schema_version));
+        }
+        let out = self.output.as_ref().ok_or("no output")?;
+        let spans = out.server_inserted.as_ref().ok_or("output.server_inserted missing: the forced tokens are unknown")?;
+        if self.response.status_code != 200 || out.finish_reason.is_none() {
+            return Err(format!("unfinished turn (status {}, finish_reason {:?})", self.response.status_code, out.finish_reason));
+        }
+        let closed = spans.iter().any(|r| r.cause == "think_budget_close");
+        if self.response.think_budget_hit.unwrap_or(false) != closed {
+            return Err("response.think_budget_hit disagrees with output.server_inserted".into());
+        }
+        let mut loss_mask = vec![true; out.token_ids.len()];
+        for r in spans {
+            let span = loss_mask.get_mut(r.start..r.start + r.len).ok_or("output.server_inserted outside token_ids")?;
+            span.fill(false);
+        }
+        Ok(TrainingSample { token_ids: &out.token_ids, loss_mask, adapter_id: self.adapter_id.as_deref() })
+    }
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "schema_version": self.schema_version,
             "recorded_at_ms": self.recorded_at_ms,
             "card_id": self.card_id,
@@ -147,7 +602,17 @@ impl RecordEntry {
             "endpoint": self.endpoint,
             "request": sanitize_request_body(&self.request),
             "response": self.response.to_json(),
-        })
+        });
+        if self.schema_version >= 2 {
+            v["adapter_id"] = json!(self.adapter_id);
+            if let Some(sampling) = &self.sampling {
+                v["sampling"] = sampling.to_json();
+            }
+            if let Some(output) = &self.output {
+                v["output"] = output.to_json();
+            }
+        }
+        v
     }
 
     pub fn from_json(v: &Value) -> Result<Self, String> {
@@ -180,6 +645,14 @@ impl RecordEntry {
             .cloned()
             .ok_or("request missing")?;
         let response = ResponseMetrics::from_json(obj.get("response").ok_or("response missing")?)?;
+        // v1 rows have none of the v2 fields; a v2 field on any row is read whatever its version says.
+        let output = obj.get("output").filter(|o| !o.is_null()).map(RecordedOutput::from_json).transpose()?;
+        let sampling = obj.get("sampling").filter(|o| !o.is_null()).map(SamplingSettings::from_json).transpose()?;
+        let adapter_id = match obj.get("adapter_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err("invalid adapter_id".into()),
+        };
         Ok(Self {
             schema_version,
             recorded_at_ms,
@@ -188,6 +661,9 @@ impl RecordEntry {
             endpoint,
             request,
             response,
+            output,
+            sampling,
+            adapter_id,
         })
     }
 }
@@ -216,6 +692,30 @@ pub fn yyyymmdd_utc(recorded_at_ms: u64) -> String {
 }
 
 /// Validates and normalizes `X-Inky-Card-Id`; rejects empty or control-character values.
+/// The card id as an approximate-reuse owner: the whole trimmed id, or None when absent, empty, holding a
+/// control character, or over 128 bytes. Unlike `sanitize_card_id` (a display label for the record), it never
+/// truncates, so ids that differ after byte 128 are refused, never merged.
+pub fn owner_card_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CARD_ID_LEN || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Validates `X-Client-Request-Id` after trimming outer ASCII spaces: requires `1..=128` printable
+/// ASCII bytes (`0x20..=0x7E`), rejecting empty/whitespace-only, control bytes, and non-ASCII UTF-8.
+pub fn sanitize_client_request_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim_matches(' ');
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CARD_ID_LEN
+        || !trimmed.bytes().all(|b| (0x20..=0x7E).contains(&b))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 pub fn sanitize_card_id(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -406,6 +906,7 @@ impl Drop for QueuedRecord {
 }
 
 pub struct Recorder {
+    family: RecordFamily,
     tx: Option<SyncSender<QueuedRecord>>,
     worker: Option<JoinHandle<()>>,
     anonymous_nonce: String,
@@ -432,6 +933,27 @@ impl Recorder {
         max_queue_bytes: usize,
         max_file_bytes: u64,
     ) -> Self {
+        Self::for_family(RecordFamily::Cards, dir, capacity, max_queue_bytes, max_file_bytes)
+    }
+
+    /// A recorder for metrics snapshot lines (`metrics-YYYYMMDD.jsonl`): the same bounded queue, writer
+    /// thread, `0600` files, `0700` directory, rotation and pruning as request records.
+    pub fn metrics(dir: PathBuf, capacity: usize, max_file_bytes: u64) -> Self {
+        Self::for_family(RecordFamily::Metrics, dir, capacity, DEFAULT_MAX_QUEUE_BYTES, max_file_bytes)
+    }
+
+    /// A recorder for scheduler dispatch trace batches (`dispatch-YYYYMMDD.jsonl`, `INK_DISPATCH_TRACE`).
+    pub fn dispatch(dir: PathBuf) -> Self {
+        Self::for_family(RecordFamily::Dispatch, dir, DEFAULT_QUEUE_CAPACITY, DEFAULT_MAX_QUEUE_BYTES, DEFAULT_MAX_FILE_BYTES)
+    }
+
+    fn for_family(
+        family: RecordFamily,
+        dir: PathBuf,
+        capacity: usize,
+        max_queue_bytes: usize,
+        max_file_bytes: u64,
+    ) -> Self {
         let (tx, rx) = sync_channel::<QueuedRecord>(capacity.max(1));
         let stats = Arc::new(Stats::new());
         let queued_bytes = Arc::new(AtomicUsize::new(0));
@@ -442,7 +964,7 @@ impl Recorder {
                 if !dir_ready {
                     match ensure_private_record_dir(&dir) {
                         Ok(()) => {
-                            let _ = repair_existing_record_files(&dir);
+                            let _ = repair_existing_record_files(&dir, family);
                             dir_ready = true;
                         }
                         Err(e) => {
@@ -454,7 +976,9 @@ impl Recorder {
                         }
                     }
                 }
-                if let Err(e) = append_serialized_entry(&dir, item.recorded_at_ms, &item.bytes, max_file_bytes, &worker_stats) {
+                if let Err(e) =
+                    append_serialized_entry(&dir, family, item.recorded_at_ms, &item.bytes, max_file_bytes, &worker_stats)
+                {
                     let n = worker_stats.write_errors.fetch_add(1, Ordering::Relaxed) + 1;
                     if n == 1 || n.is_power_of_two() {
                         eprintln!("[record] write failed in {} (errors={n}): {e}", dir.display());
@@ -463,6 +987,7 @@ impl Recorder {
             }
         });
         Self {
+            family,
             tx: Some(tx),
             worker: Some(worker),
             anonymous_nonce: crate::serve::startup_nonce(),
@@ -517,9 +1042,15 @@ impl Recorder {
     /// Enqueues an entry without blocking the caller. Returns `false` if the bounded channel or
     /// byte budget (`max_queue_bytes`) was full.
     pub fn record(&self, entry: RecordEntry) -> bool {
+        debug_assert_eq!(self.family, RecordFamily::Cards);
+        self.record_value(entry.recorded_at_ms, &entry.to_json())
+    }
+
+    /// Enqueues one JSON line dated `recorded_at_ms` without blocking the caller: `false`, and a
+    /// counted drop, when the bounded channel or byte budget is full.
+    pub fn record_value(&self, recorded_at_ms: u64, value: &Value) -> bool {
         let Some(tx) = &self.tx else { return false };
-        let recorded_at_ms = entry.recorded_at_ms;
-        let mut bytes = match serde_json::to_vec(&entry.to_json()) {
+        let mut bytes = match serde_json::to_vec(value) {
             Ok(b) => b,
             Err(_) => {
                 self.stats.write_errors.fetch_add(1, Ordering::Relaxed);
@@ -546,9 +1077,36 @@ impl Recorder {
         }
     }
 
-    #[cfg(test)]
+    /// Enqueues already serialized newline-terminated lines (one batch, one write) without
+    /// blocking: `false`, and a counted drop, when the bounded channel or byte budget is full.
+    pub fn record_bytes(&self, recorded_at_ms: u64, bytes: Vec<u8>) -> bool {
+        debug_assert!(bytes.ends_with(b"\n"));
+        let Some(tx) = &self.tx else { return false };
+        if !self.try_reserve_bytes(bytes.len()) {
+            self.note_drop("queue byte budget full");
+            return false;
+        }
+        let item = QueuedRecord { recorded_at_ms, bytes, queued_bytes: self.queued_bytes.clone() };
+        match tx.try_send(item) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_item)) => {
+                self.note_drop("queue full");
+                false
+            }
+            Err(TrySendError::Disconnected(_item)) => false,
+        }
+    }
+
     pub fn queued_bytes(&self) -> usize {
         self.queued_bytes.load(Ordering::Acquire)
+    }
+
+    /// Waits up to `wait` for every queued record to be written and flushed to disk.
+    pub fn finish(&self, wait: std::time::Duration) {
+        let deadline = std::time::Instant::now() + wait;
+        while self.queued_bytes() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     pub fn written_count(&self) -> usize {
@@ -575,10 +1133,6 @@ impl Drop for Recorder {
             let _ = worker.join();
         }
     }
-}
-
-fn is_card_record_file(name: &str) -> bool {
-    name.starts_with("cards-") && (name.ends_with(".jsonl") || name.ends_with(".jsonl.1"))
 }
 
 fn ensure_private_record_dir(dir: &Path) -> std::io::Result<()> {
@@ -614,7 +1168,7 @@ fn ensure_private_record_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-fn rotate_and_prune(
+fn rotate_if_needed(
     dir: &Path,
     filename: &str,
     path: &Path,
@@ -636,66 +1190,53 @@ fn rotate_and_prune(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e),
     };
-    let backup_name = format!("{filename}.1");
     if existing_len > 0 && existing_len.saturating_add(needed_bytes) > max_file_bytes {
-        let backup = dir.join(&backup_name);
-        match fs::symlink_metadata(&backup) {
-            Ok(m) if !m.file_type().is_file() => {
+        let seg_prefix = format!("{filename}.");
+        let mut max_seg = 0u64;
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            let seg_num = name
+                .strip_prefix(&seg_prefix)
+                .filter(|seg| is_positive_segment_num(seg))
+                .and_then(|seg| seg.parse::<u64>().ok());
+            if let Some(n) = seg_num {
+                max_seg = max_seg.max(n);
+            }
+        }
+        let next_seg = max_seg
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("record rotation segment overflow"))?;
+        let rotated = dir.join(format!("{filename}.{next_seg}"));
+        match fs::symlink_metadata(&rotated) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
                 return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("backup record file {} is not a regular file", backup.display()),
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("rotated record segment {} already exists", rotated.display()),
                 ));
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        fs::rename(path, &backup)?;
+        fs::rename(path, &rotated)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600))?;
+        }
         stats.rotations.fetch_add(1, Ordering::Relaxed);
-    }
-
-    let max_total = max_file_bytes.saturating_mul(2);
-    let mut total: u64 = 0;
-    let mut older: Vec<(String, PathBuf, u64)> = Vec::new();
-    for item in fs::read_dir(dir)? {
-        let item = item?;
-        let name = item.file_name().to_string_lossy().into_owned();
-        if !is_card_record_file(&name) {
-            continue;
-        }
-        let item_path = item.path();
-        let meta = fs::symlink_metadata(&item_path)?;
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        let len = meta.len();
-        total = total.saturating_add(len);
-        if name != filename && name != backup_name {
-            older.push((name, item_path, len));
-        }
-    }
-    // Older dated files sort chronologically by name (`cards-YYYYMMDD.jsonl*`),
-    // pruning `.1` before `.jsonl` for the same date.
-    older.sort_by(|a, b| {
-        let key = |n: &str| {
-            let is_active = !n.ends_with(".1");
-            (n.trim_end_matches(".1").to_string(), is_active)
-        };
-        key(&a.0).cmp(&key(&b.0))
-    });
-    for (_name, old_path, old_len) in older {
-        if total.saturating_add(needed_bytes) <= max_total {
-            break;
-        }
-        fs::remove_file(&old_path)?;
-        total = total.saturating_sub(old_len);
     }
     Ok(())
 }
 
 /// Truncates any incomplete or invalid trailing JSONL fragment in `path` (such as a partial write
 /// left behind by `SIGKILL` or an earlier `ENOSPC`), returning the repaired byte length.
+#[cfg(test)]
 pub fn repair_torn_jsonl_file(path: &Path) -> std::io::Result<u64> {
+    repair_torn_family_file(path, RecordFamily::Cards)
+}
+
+fn repair_torn_family_file(path: &Path, family: RecordFamily) -> std::io::Result<u64> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => {}
         Ok(_) => {
@@ -743,11 +1284,7 @@ pub fn repair_torn_jsonl_file(path: &Path) -> std::io::Result<u64> {
         let mut tail = vec![0u8; tail_len];
         file.seek(SeekFrom::Start(last_line_start))?;
         file.read_exact(&mut tail)?;
-        let valid_last_line = tail.ends_with(b"\n")
-            && serde_json::from_slice::<Value>(&tail[..tail.len() - 1])
-                .ok()
-                .and_then(|v| RecordEntry::from_json(&v).ok())
-                .is_some();
+        let valid_last_line = tail.ends_with(b"\n") && family.valid_line(&tail[..tail.len() - 1]);
         if valid_last_line {
             break;
         }
@@ -760,12 +1297,12 @@ pub fn repair_torn_jsonl_file(path: &Path) -> std::io::Result<u64> {
     Ok(len)
 }
 
-fn repair_existing_record_files(dir: &Path) -> std::io::Result<()> {
+fn repair_existing_record_files(dir: &Path, family: RecordFamily) -> std::io::Result<()> {
     for item in fs::read_dir(dir)? {
         let item = item?;
         let name = item.file_name().to_string_lossy().into_owned();
-        if is_card_record_file(&name) {
-            let _ = repair_torn_jsonl_file(&item.path())?;
+        if family.owns(&name) {
+            let _ = repair_torn_family_file(&item.path(), family)?;
         }
     }
     Ok(())
@@ -793,11 +1330,12 @@ fn append_entry(
     stats: &Stats,
 ) -> std::io::Result<()> {
     let line = format_jsonl_line(entry)?;
-    append_serialized_entry(dir, entry.recorded_at_ms, &line, max_file_bytes, stats)
+    append_serialized_entry(dir, RecordFamily::Cards, entry.recorded_at_ms, &line, max_file_bytes, stats)
 }
 
 fn append_serialized_entry(
     dir: &Path,
+    family: RecordFamily,
     recorded_at_ms: u64,
     line_with_nl: &[u8],
     max_file_bytes: u64,
@@ -812,10 +1350,10 @@ fn append_serialized_entry(
         }
         return Ok(());
     }
-    let filename = format!("cards-{}.jsonl", yyyymmdd_utc(recorded_at_ms));
+    let filename = format!("{}{}.jsonl", family.prefix(), yyyymmdd_utc(recorded_at_ms));
     let path = dir.join(&filename);
-    let _ = repair_torn_jsonl_file(&path)?;
-    rotate_and_prune(dir, &filename, &path, needed_bytes, max_file_bytes, stats)?;
+    let _ = repair_torn_family_file(&path, family)?;
+    rotate_if_needed(dir, &filename, &path, needed_bytes, max_file_bytes, stats)?;
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true);
     #[cfg(unix)]
@@ -862,6 +1400,41 @@ mod tests {
     }
 
     #[test]
+    fn owner_card_id_refuses_rather_than_truncates() {
+        let at_cap = "a".repeat(MAX_CARD_ID_LEN);
+        assert_eq!(owner_card_id(Some(&at_cap)).as_deref(), Some(at_cap.as_str()));
+        let x = format!("{at_cap}x");
+        let y = format!("{at_cap}y");
+        assert_eq!(owner_card_id(Some(&x)), None, "over 128 bytes: no owner, so no approximate reuse");
+        assert_eq!(owner_card_id(Some(&y)), None);
+        assert_eq!(owner_card_id(Some("  card-1  ")).as_deref(), Some("card-1"));
+        assert_eq!(owner_card_id(Some("bad\nid")), None);
+        assert_eq!(owner_card_id(Some("")), None);
+        assert_eq!(owner_card_id(None), None);
+        // The record label still truncates, for display only.
+        assert_eq!(sanitize_card_id(Some(&x)), sanitize_card_id(Some(&y)));
+    }
+
+    #[test]
+    fn response_reuse_round_trips_and_carries_no_prompt_text() {
+        let reuse = json!({"source": "approx", "common_prefix": 6208, "restore_at": 6208, "prefilled_rows": 300,
+            "restore_ms": 2, "owner_bound": true});
+        let m = ResponseMetrics {
+            prompt_tokens: 6564, completion_tokens: 5, ttft_ms: 1, total_ms: 2, queue_ms: 0, prefill_ms: 1, decode_ms: 1,
+            finish_reason: "stop".into(), status_code: 200, generation_finish_reason: None, delivery_status: None,
+            reuse: Some(reuse.clone()),
+            sched: None,
+                ..ResponseMetrics::default()
+        };
+        let v = m.to_json();
+        assert_eq!(v["reuse"], reuse);
+        assert_eq!(ResponseMetrics::from_json(&v).unwrap(), m);
+        for (_, x) in v["reuse"].as_object().unwrap() {
+            assert!(x.is_number() || x.is_boolean() || x.as_str().is_some_and(|s| s.len() <= 8), "counts only");
+        }
+    }
+
+    #[test]
     fn yyyymmdd_utc_handles_epoch_leap_days_and_dates() {
         assert_eq!(yyyymmdd_utc(0), "19700101");
         // 2024-02-29 12:00:00 UTC (leap day)
@@ -891,6 +1464,9 @@ mod tests {
             card_id: "card-sec".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": "hi"}]}),
             response: ResponseMetrics {
                 prompt_tokens: 4,
@@ -904,6 +1480,9 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
+            sched: None,
+                ..ResponseMetrics::default()
             },
         };
 
@@ -981,6 +1560,9 @@ mod tests {
             card_id: "card-abc".into(),
             turn_index: 2,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({
                 "model": "inkling-2-mini",
                 "messages": [
@@ -1007,11 +1589,172 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
+            sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let line = serde_json::to_string(&entry.to_json()).unwrap();
         let parsed = parse_jsonl(&format!("{line}\n")).unwrap();
         assert_eq!(parsed, vec![entry]);
+    }
+
+    fn v2_entry() -> RecordEntry {
+        RecordEntry {
+            schema_version: SCHEMA_VERSION,
+            recorded_at_ms: 1_795_543_200_123,
+            card_id: "card-v2".into(),
+            turn_index: 3,
+            endpoint: "/v1/chat/completions".into(),
+            request: json!({"messages": [{"role": "user", "content": "fix the test"}], "reasoning_effort": "low"}),
+            response: ResponseMetrics {
+                prompt_tokens: 900,
+                completion_tokens: 40,
+                finish_reason: "tool_calls".into(),
+                generation_finish_reason: Some("tool_calls".into()),
+                status_code: 200,
+                think_budget_hit: Some(true),
+                ..ResponseMetrics::default()
+            },
+            output: Some(RecordedOutput {
+                content: "Running the tests.".into(),
+                reasoning: "The test fails on line 3; read it first.\n\"quoted\" \u{1F600}".into(),
+                tool_calls: vec![
+                    RecordedToolCall {
+                        name: "read_file".into(),
+                        arguments: Some(json!({"path": "src/lib.rs", "range": [1, 40]})),
+                        arguments_raw: None,
+                    },
+                    RecordedToolCall { name: "run_test".into(), arguments: None, arguments_raw: Some("{\"name\":\"run_test\",\"args\":".into()) },
+                ],
+                truncated_tool_call: Some(RecordedToolCall {
+                    name: String::new(),
+                    arguments: None,
+                    arguments_raw: Some("{\"name\":\"edit_file\",\"args\":{\"pa".into()),
+                }),
+                finish_reason: Some("tool_calls".into()),
+                token_ids: vec![200_005, 12, 0, u32::MAX, 7],
+                server_inserted: Some(vec![InsertedSpan { start: 1, len: 2, cause: "think_budget_close".into() }]),
+            }),
+            sampling: Some(SamplingSettings {
+                temperature: 0.7,
+                top_p: 0.95,
+                top_k: 64,
+                seed: u64::MAX,
+                seed_source: "fresh".into(),
+                max_tokens: 8192,
+            }),
+            adapter_id: None,
+        }
+    }
+
+    #[test]
+    fn v2_round_trips_output_reasoning_tool_calls_parse_failures_and_sampling() {
+        let entry = v2_entry();
+        let line = serde_json::to_string(&entry.to_json()).unwrap();
+        let parsed = parse_jsonl(&format!("{line}\n")).unwrap();
+        assert_eq!(parsed, vec![entry.clone()]);
+        // The wire shape readers rely on: arguments as an object, a parse failure as null plus its raw text,
+        // the adapter written even when there is none, every token id exact.
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["schema_version"], 2);
+        assert_eq!(v["adapter_id"], Value::Null);
+        assert_eq!(v["output"]["tool_calls"][0]["arguments"]["range"][1], 40);
+        assert!(v["output"]["tool_calls"][0].get("arguments_raw").is_none());
+        assert_eq!(v["output"]["tool_calls"][1]["arguments"], Value::Null);
+        assert_eq!(v["output"]["tool_calls"][1]["arguments_raw"], "{\"name\":\"run_test\",\"args\":");
+        assert_eq!(v["output"]["token_ids"][3], u64::from(u32::MAX));
+        assert_eq!(v["sampling"]["seed"], u64::MAX);
+        assert_eq!(v["output"]["server_inserted"], json!([{"start": 1, "len": 2, "cause": "think_budget_close"}]));
+        assert!(cards_line_valid(&line));
+        // An adapter id round-trips too.
+        let mut tuned = entry;
+        tuned.adapter_id = Some("lora-sb-0001".into());
+        assert_eq!(RecordEntry::from_json(&tuned.to_json()).unwrap(), tuned);
+        // Malformed v2 fields are refused, not guessed at.
+        for (path, bad) in [
+            ("token_ids", json!([1, -2])),
+            ("tool_calls", json!([{"name": "f"}])),
+            ("tool_calls", json!([{"name": "f", "arguments": "{}"}])),
+            ("reasoning", json!(null)),
+            ("server_inserted", json!([{"start": 4, "len": 2, "cause": "x"}])),
+            ("server_inserted", json!([{"start": 0, "len": 0, "cause": "x"}])),
+            ("server_inserted", json!([{"start": 2, "len": 1, "cause": "x"}, {"start": 1, "len": 1, "cause": "x"}])),
+            ("server_inserted", json!([{"start": 0, "len": 1}])),
+        ] {
+            let mut v = v2_entry().to_json();
+            v["output"][path] = bad;
+            assert!(RecordEntry::from_json(&v).is_err(), "output.{path} {}", v["output"][path]);
+        }
+        // A row without `server_inserted` still reads (replay and metrics are lenient), as `None`.
+        let mut v = v2_entry().to_json();
+        v["output"].as_object_mut().unwrap().remove("server_inserted");
+        assert_eq!(RecordEntry::from_json(&v).unwrap().output.unwrap().server_inserted, None);
+    }
+
+    #[test]
+    fn training_reads_only_finished_v2_rows_with_their_inserted_tokens_masked() {
+        let entry = v2_entry();
+        let sample = entry.training_sample().unwrap();
+        assert_eq!(sample.token_ids, entry.output.as_ref().unwrap().token_ids);
+        assert_eq!(sample.loss_mask, [true, false, false, true, true], "the forced close is out of the loss");
+        let read = |v: Value| RecordEntry::from_json(&v).unwrap().training_sample().map(|s| s.loss_mask);
+        assert_eq!(read(entry.to_json()).unwrap(), sample.loss_mask, "through the JSON row too");
+        // The adapter rides along, so base and adapter trajectories can be kept apart: null is the base model.
+        assert_eq!(sample.adapter_id, None);
+        let mut tuned = entry.clone();
+        tuned.adapter_id = Some("inkling-pi@00000000deadbeef".into());
+        let row = RecordEntry::from_json(&tuned.to_json()).unwrap();
+        assert_eq!(row.training_sample().unwrap().adapter_id, Some("inkling-pi@00000000deadbeef"));
+
+        // Regression: a v2 row that lost `output.server_inserted` (here a cap hit) is refused for training,
+        // never read as "nothing inserted".
+        let mut v = entry.to_json();
+        v["output"].as_object_mut().unwrap().remove("server_inserted");
+        assert!(read(v).unwrap_err().contains("server_inserted missing"));
+        // An explicit [] trains, all of it in the loss, when no cap was hit; [] on a cap hit is refused.
+        let mut v = entry.to_json();
+        v["output"]["server_inserted"] = json!([]);
+        assert!(read(v.clone()).unwrap_err().contains("disagrees"));
+        v["response"]["think_budget_hit"] = json!(false);
+        assert_eq!(read(v).unwrap(), [true; 5]);
+        // Unfinished turns, v1 rows and rows without output are refused.
+        let mut v = entry.to_json();
+        v["output"]["finish_reason"] = Value::Null;
+        assert!(read(v).is_err());
+        let mut v = entry.to_json();
+        v["response"]["status_code"] = json!(500);
+        assert!(read(v).is_err());
+        let mut v = entry.to_json();
+        v["schema_version"] = json!(1);
+        assert!(read(v).is_err());
+        let mut v = entry.to_json();
+        v.as_object_mut().unwrap().remove("output");
+        assert!(read(v).is_err());
+    }
+
+    #[test]
+    fn v1_rows_still_parse_and_v1_entries_write_no_v2_fields() {
+        // A row exactly as a v1 server wrote it (tools/replay/testdata/sample_cards.jsonl's shape).
+        let v1 = r#"{"schema_version":1,"recorded_at_ms":1000,"card_id":"c","turn_index":0,"endpoint":"/v1/chat/completions","request":{"messages":[{"role":"user","content":"hi"}]},"response":{"prompt_tokens":5,"completion_tokens":5,"ttft_ms":1,"total_ms":2,"finish_reason":"stop","status_code":200}}"#;
+        let parsed = parse_jsonl(v1).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let e = &parsed[0];
+        assert_eq!(e.schema_version, 1);
+        assert!(e.output.is_none() && e.sampling.is_none() && e.adapter_id.is_none());
+        assert!(cards_line_valid(v1));
+        let back = e.to_json();
+        for key in ["output", "sampling", "adapter_id"] {
+            assert!(back.get(key).is_none(), "a v1 entry writes no {key}");
+        }
+        // v1 and v2 rows mix in one file (a day that spans the upgrade).
+        let v2 = serde_json::to_string(&v2_entry().to_json()).unwrap();
+        let both = parse_jsonl(&format!("{v1}\n{v2}\n")).unwrap();
+        assert_eq!(both.iter().map(|e| e.schema_version).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    fn cards_line_valid(line: &str) -> bool {
+        RecordFamily::Cards.valid_line(line.as_bytes())
     }
 
     #[test]
@@ -1035,6 +1778,9 @@ mod tests {
             card_id: card.into(),
             turn_index: turn,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": format!("{card}-{turn}")}]}),
             response: ResponseMetrics {
                 prompt_tokens: 10,
@@ -1048,6 +1794,9 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
+            sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let entries = vec![
@@ -1087,6 +1836,9 @@ mod tests {
                     card_id: cid,
                     turn_index: turn,
                     endpoint: "/v1/chat/completions".into(),
+                    output: None,
+                    sampling: None,
+                    adapter_id: None,
                     request: json!({"messages": [{"role": "user", "content": format!("turn {turn}")}], "stream": false}),
                     response: ResponseMetrics {
                         prompt_tokens: 20,
@@ -1100,6 +1852,9 @@ mod tests {
                         status_code: 200,
                         generation_finish_reason: None,
                         delivery_status: None,
+                        reuse: None,
+            sched: None,
+                ..ResponseMetrics::default()
                     },
                 }));
             }
@@ -1138,6 +1893,9 @@ mod tests {
             card_id: "limit".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"text": ""}),
             response: ResponseMetrics::from_json(&json!({
                 "prompt_tokens": 1, "completion_tokens": 1, "ttft_ms": 1, "total_ms": 1,
@@ -1177,6 +1935,9 @@ mod tests {
                 card_id: cid,
                 turn_index: turn,
                 endpoint: "/v1/chat/completions".into(),
+                output: None,
+                sampling: None,
+                adapter_id: None,
                 request: json!({
                     "Authorization": "Bearer leaked-in-body",
                     "Cookie": "secret=cookie",
@@ -1196,6 +1957,9 @@ mod tests {
                     status_code: 200,
                     generation_finish_reason: None,
                     delivery_status: None,
+                    reuse: None,
+            sched: None,
+                ..ResponseMetrics::default()
                 },
             });
         }
@@ -1222,6 +1986,9 @@ mod tests {
             card_id: "card-err".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": "hi"}]}),
             response: ResponseMetrics {
                 prompt_tokens: 1,
@@ -1235,6 +2002,9 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
+            sched: None,
+                ..ResponseMetrics::default()
             },
         });
         assert!(ok);
@@ -1255,6 +2025,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let (tx, _rx) = sync_channel::<QueuedRecord>(1);
         let rec = Recorder {
+            family: RecordFamily::Cards,
             tx: Some(tx),
             worker: None,
             anonymous_nonce: "test".into(),
@@ -1270,6 +2041,9 @@ mod tests {
             card_id: "c".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": []}),
             response: ResponseMetrics {
                 prompt_tokens: 0,
@@ -1283,6 +2057,9 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
+            sched: None,
+                ..ResponseMetrics::default()
             },
         };
         assert!(rec.record(mk()));
@@ -1300,6 +2077,9 @@ mod tests {
             card_id: "card-bytes".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": "x".repeat(pad)}]}),
             response: ResponseMetrics {
                 prompt_tokens: 1,
@@ -1313,10 +2093,14 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
+            sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let sample_len = serde_json::to_vec(&mk(200).to_json()).unwrap().len() + 1;
         let rec = Recorder {
+            family: RecordFamily::Cards,
             tx: Some(tx),
             worker: None,
             anonymous_nonce: "test".into(),
@@ -1362,6 +2146,9 @@ mod tests {
             card_id: "card-torn".into(),
             turn_index: turn,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": format!("turn {turn}")}]}),
             response: ResponseMetrics {
                 prompt_tokens: 4,
@@ -1375,6 +2162,9 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
+            sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let mut raw = Vec::new();
@@ -1419,6 +2209,9 @@ mod tests {
             card_id: "card-multi".into(),
             turn_index: 0,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": "hi"}]}),
             response: ResponseMetrics {
                 prompt_tokens: 4,
@@ -1432,6 +2225,9 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
+            sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let mut valid_line = serde_json::to_vec(&valid_entry.to_json()).unwrap();
@@ -1461,7 +2257,17 @@ mod tests {
     }
 
     #[test]
-    fn recorder_rotates_bounded_jsonl_and_prunes_older_days() {
+    fn recorder_rotates_numbered_segments_and_retains_all_days() {
+        assert!(RecordFamily::Cards.owns("cards-20261124.jsonl"));
+        assert!(RecordFamily::Cards.owns("cards-20261124.jsonl.1"));
+        assert!(RecordFamily::Cards.owns("cards-20261124.jsonl.2"));
+        assert!(RecordFamily::Cards.owns("cards-20261124.jsonl.25"));
+        assert!(!RecordFamily::Cards.owns("cards-20261124.jsonl.0"));
+        assert!(!RecordFamily::Cards.owns("cards-20261124.jsonl.01"));
+        assert!(!RecordFamily::Cards.owns("cards-20261124.jsonl.abc"));
+        assert!(!RecordFamily::Cards.owns("metrics-20261124.jsonl.2"));
+        assert!(RecordFamily::Metrics.owns("metrics-20261124.jsonl.3"));
+
         let dir = temp_dir("rotate");
         let _ = fs::remove_dir_all(&dir);
         let max_bytes = 900u64;
@@ -1474,6 +2280,9 @@ mod tests {
             card_id: "card-rot".into(),
             turn_index: turn,
             endpoint: "/v1/chat/completions".into(),
+            output: None,
+            sampling: None,
+            adapter_id: None,
             request: json!({"messages": [{"role": "user", "content": format!("rotation payload turn {turn} with padding text")}]}),
             response: ResponseMetrics {
                 prompt_tokens: 20,
@@ -1487,6 +2296,9 @@ mod tests {
                 status_code: 200,
                 generation_finish_reason: None,
                 delivery_status: None,
+                reuse: None,
+                sched: None,
+                ..ResponseMetrics::default()
             },
         };
         let stats = {
@@ -1500,28 +2312,41 @@ mod tests {
         };
         assert_eq!(stats.write_errors.load(Ordering::Relaxed), 0);
         assert_eq!(stats.written.load(Ordering::Relaxed), 20);
-        assert!(stats.rotations.load(Ordering::Relaxed) >= 2, "expected rotations on day 1");
+        let day1_rotations = stats.rotations.load(Ordering::Relaxed);
+        assert!(day1_rotations >= 3, "expected >= 3 numbered rotations on day 1, got {day1_rotations}");
 
         let active = dir.join("cards-20261124.jsonl");
-        let backup = dir.join("cards-20261124.jsonl.1");
-        assert!(active.exists() && backup.exists(), "must keep active and .1 backup");
-        assert!(!dir.join("cards-20261124.jsonl.2").exists(), "must cap at single .1 backup");
+        let seg1 = dir.join("cards-20261124.jsonl.1");
+        let seg2 = dir.join("cards-20261124.jsonl.2");
+        let seg3 = dir.join("cards-20261124.jsonl.3");
+        assert!(active.exists() && seg1.exists() && seg2.exists() && seg3.exists(), "must retain numbered .1, .2, .3 segments plus active .jsonl");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&active).unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o600);
+            for p in [&active, &seg1, &seg2, &seg3] {
+                assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600);
+            }
         }
-        let dir_bytes = || -> u64 {
-            fs::read_dir(&dir)
+
+        let collect_turns = || -> Vec<u64> {
+            let mut turns = Vec::new();
+            let mut paths: Vec<_> = fs::read_dir(&dir)
                 .unwrap()
                 .filter_map(|e| e.ok())
-                .map(|e| e.metadata().unwrap().len())
-                .sum()
+                .filter(|e| RecordFamily::Cards.owns(&e.file_name().to_string_lossy()))
+                .map(|e| e.path())
+                .collect();
+            paths.sort();
+            for p in paths {
+                let entries = parse_jsonl(&fs::read_to_string(&p).unwrap()).unwrap();
+                turns.extend(entries.into_iter().map(|e| e.turn_index));
+            }
+            turns.sort_unstable();
+            turns
         };
-        assert!(dir_bytes() <= max_bytes * 2, "day 1 total bytes {} exceeded cap {}", dir_bytes(), max_bytes * 2);
+        assert_eq!(collect_turns(), (0..20u64).collect::<Vec<_>>(), "zero Day 1 records may be overwritten on rotation");
 
-        // Advance across days and verify older dated files are pruned to stay within 2*max_bytes.
+        // Advance across days and verify zero files or rows are ever pruned/deleted.
         {
             let rec = Recorder::with_options(dir.clone(), 64, max_bytes);
             for i in 0..8u64 {
@@ -1531,9 +2356,13 @@ mod tests {
                 assert!(rec.record(mk(day3 + i, 200 + i)));
             }
         }
-        assert!(dir_bytes() <= max_bytes * 2, "multi-day total bytes {} exceeded cap {}", dir_bytes(), max_bytes * 2);
-        assert!(!dir.join("cards-20261124.jsonl").exists(), "oldest day should be pruned");
-        assert!(dir.join("cards-20261126.jsonl").exists(), "latest day should remain");
+        assert!(dir.join("cards-20261124.jsonl").exists() && seg1.exists() && seg2.exists(), "oldest day segments must never be deleted");
+        assert!(dir.join("cards-20261125.jsonl").exists(), "day 2 must remain");
+        assert!(dir.join("cards-20261126.jsonl").exists(), "day 3 must remain");
+        let mut expected_all: Vec<u64> = (0..20u64).collect();
+        expected_all.extend(100..108u64);
+        expected_all.extend(200..208u64);
+        assert_eq!(collect_turns(), expected_all, "all 36 records across all 3 days must be preserved");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1554,6 +2383,9 @@ mod tests {
                 card_id: "card-blocked".into(),
                 turn_index: i,
                 endpoint: "/v1/chat/completions".into(),
+                output: None,
+                sampling: None,
+                adapter_id: None,
                 request: json!({"messages": [{"role": "user", "content": "hi"}]}),
                 response: ResponseMetrics {
                     prompt_tokens: 1,
@@ -1567,6 +2399,9 @@ mod tests {
                     status_code: 200,
                     generation_finish_reason: None,
                     delivery_status: None,
+                    reuse: None,
+            sched: None,
+                ..ResponseMetrics::default()
                 },
             }));
         }
@@ -1574,5 +2409,140 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(stats.written.load(Ordering::Relaxed), 0);
         assert_eq!(stats.write_errors.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn metrics_family_writes_its_own_0600_files_and_leaves_cards_alone() {
+        let dir = temp_dir("metrics-family");
+        let _ = fs::remove_dir_all(&dir);
+        let day1 = 1_795_543_200_000u64; // 2026-11-24
+        fs::create_dir_all(&dir).unwrap();
+        let cards = dir.join("cards-20261120.jsonl");
+        fs::write(&cards, "{\"not\": \"a card\"}\n").unwrap();
+        // A torn tail from a killed writer is cut back to the last whole line before appending.
+        let metrics_day1 = dir.join("metrics-20261124.jsonl");
+        fs::write(&metrics_day1, "{\"sample_seq\":0}\n{\"sample_se").unwrap();
+        {
+            let rec = Recorder::metrics(dir.clone(), 64, 200);
+            for i in 0..12u64 {
+                assert!(rec.record_value(day1 + i, &json!({"sample_seq": i + 1, "pad": 1_000_000_000u64})));
+            }
+        }
+        let lines: Vec<Value> = fs::read_to_string(&metrics_day1)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(!lines.is_empty());
+        assert!(dir.join("metrics-20261124.jsonl.1").exists(), "metrics rotate like cards");
+        assert_eq!(fs::read_to_string(&cards).unwrap(), "{\"not\": \"a card\"}\n", "cards files are not touched");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&metrics_day1).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_client_request_id_accepts_printable_ascii_and_rejects_invalid_inputs() {
+        assert_eq!(sanitize_client_request_id(None), None);
+        assert_eq!(sanitize_client_request_id(Some("")), None);
+        assert_eq!(sanitize_client_request_id(Some("   ")), None);
+        assert_eq!(
+            sanitize_client_request_id(Some("  0123456789abcdef0123456789abcdef  ")),
+            Some("0123456789abcdef0123456789abcdef".into())
+        );
+        assert_eq!(sanitize_client_request_id(Some("req 123")), Some("req 123".into()));
+        let max_128 = "a".repeat(128);
+        assert_eq!(sanitize_client_request_id(Some(&max_128)), Some(max_128.clone()));
+        assert_eq!(sanitize_client_request_id(Some(&"a".repeat(129))), None);
+        for bad in ["abc\n", "abc\r", "abc\t", "\t", "abc\0", "abc\x07", "abc\x7f", "café", "\u{00A0}abc"] {
+            assert_eq!(sanitize_client_request_id(Some(bad)), None, "must reject {bad:?}");
+        }
+
+        let m = ResponseMetrics {
+            prompt_tokens: 10,
+            completion_tokens: 4,
+            ttft_ms: 2,
+            total_ms: 8,
+            finish_reason: "stop".into(),
+            status_code: 200,
+            client_request_id: Some(max_128.clone()),
+            headers_sent: Some(true),
+            ..ResponseMetrics::default()
+        };
+        let v = m.to_json();
+        assert_eq!(v["client_request_id"].as_str(), Some(max_128.as_str()));
+        assert_eq!(v["headers_sent"].as_bool(), Some(true));
+        assert_eq!(ResponseMetrics::from_json(&v).unwrap(), m);
+    }
+
+    #[test]
+    fn eot_and_tool_call_counters_round_trip_and_stay_absent_when_unset() {
+        let m = ResponseMetrics {
+            finish_reason: "stop".into(),
+            status_code: 200,
+            eot_masked_opportunities: Some(5),
+            eot_masked_opportunities_greedy: Some(2),
+            eot_masked_opportunities_sampled: Some(3),
+            eot_selected_or_emitted: Some(0),
+            tool_call_parse_fallback: Some(1),
+            tool_call_dropped_at_length: Some(1),
+            ..ResponseMetrics::default()
+        };
+        let v = m.to_json();
+        assert_eq!(v["eot_masked_opportunities"], 5);
+        assert_eq!(v["eot_selected_or_emitted"], 0);
+        assert_eq!(ResponseMetrics::from_json(&v).unwrap(), m);
+        let bare = ResponseMetrics { finish_reason: "stop".into(), status_code: 200, ..ResponseMetrics::default() };
+        let v = bare.to_json();
+        assert!(v.get("eot_selected_or_emitted").is_none() && v.get("tool_call_parse_fallback").is_none());
+        assert_eq!(ResponseMetrics::from_json(&v).unwrap(), bare);
+        let mut bad = m.to_json();
+        bad["tool_call_dropped_at_length"] = json!("one");
+        assert!(ResponseMetrics::from_json(&bad).is_err());
+    }
+
+    #[test]
+    fn finish_drains_queued_cards_to_disk_without_dropping_recorder() {
+        let dir = temp_dir("finish-drain");
+        let _ = fs::remove_dir_all(&dir);
+        let rec = Recorder::new(dir.clone());
+        let ts = 1_775_653_200_000u64;
+        for turn in 0..16u64 {
+            let entry = RecordEntry {
+                schema_version: SCHEMA_VERSION,
+                recorded_at_ms: ts,
+                card_id: "card-finish".into(),
+                turn_index: turn,
+                endpoint: "/v1/chat/completions".into(),
+                output: None,
+                sampling: None,
+                adapter_id: None,
+                request: json!({"messages": [{"role": "user", "content": format!("turn-{turn}")}]}),
+                response: ResponseMetrics {
+                    prompt_tokens: 8,
+                    completion_tokens: 2,
+                    ttft_ms: 1,
+                    total_ms: 3,
+                    finish_reason: "stop".into(),
+                    status_code: 200,
+                    ..ResponseMetrics::default()
+                },
+            };
+            assert!(rec.record(entry));
+        }
+        rec.finish(std::time::Duration::from_secs(2));
+        assert_eq!(rec.queued_bytes(), 0, "Recorder::finish must drain all queued bytes before returning");
+        assert_eq!(rec.written_count(), 16, "Recorder::finish must complete all disk writes before returning");
+        assert_eq!(rec.dropped_count(), 0);
+        assert_eq!(rec.write_error_count(), 0);
+        let path = dir.join(format!("cards-{}.jsonl", yyyymmdd_utc(ts)));
+        let entries = parse_jsonl(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(entries.len(), 16);
+        drop(rec);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

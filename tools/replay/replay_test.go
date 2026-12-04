@@ -149,6 +149,30 @@ func TestLoadReplaySetKeepsGenerationAndDeliveryOutcomes(t *testing.T) {
 	}
 }
 
+// Schema v2 rows add output, sampling and adapter_id; replay loads them, mixed with v1 rows, exactly as v1.
+func TestLoadReplaySetAcceptsSchemaV2Rows(t *testing.T) {
+	const rows = `{"schema_version":1,"recorded_at_ms":1000,"card_id":"mixed","turn_index":0,"endpoint":"/v1/chat/completions","request":{"messages":[{"role":"user","content":"t0"}]},"response":{"prompt_tokens":5,"completion_tokens":5,"ttft_ms":1,"total_ms":2,"finish_reason":"stop","status_code":200}}
+{"schema_version":2,"recorded_at_ms":2000,"card_id":"mixed","turn_index":1,"endpoint":"/v1/chat/completions","request":{"messages":[{"role":"user","content":"t1"}]},"response":{"prompt_tokens":9,"completion_tokens":6,"ttft_ms":1,"total_ms":2,"finish_reason":"tool_calls","status_code":200,"generation_finish_reason":"tool_calls","delivery_status":"written"},"adapter_id":null,"sampling":{"temperature":0.7,"top_p":0.95,"top_k":64,"seed":18446744073709551615,"seed_source":"fresh","max_tokens":8192},"output":{"content":"","reasoning":"read it first","tool_calls":[{"name":"read_file","arguments":{"path":"a.rs"}},{"name":"run","arguments":null,"arguments_raw":"{\"name\":\"run\",\"args\":"}],"finish_reason":"tool_calls","token_ids":[200005,12,7]}}`
+	path := filepath.Join(t.TempDir(), "cards.jsonl")
+	if err := os.WriteFile(path, []byte(rows), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cards, err := LoadReplaySet(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cards) != 1 || len(cards[0].Turns) != 2 {
+		t.Fatalf("unexpected replay set: %+v", cards)
+	}
+	v2 := cards[0].Turns[1]
+	if v2.SchemaVersion != 2 || v2.TurnIndex != 1 || v2.Response.FinishReason != "tool_calls" || v2.Response.DeliveryStatus != "written" {
+		t.Fatalf("v2 turn read wrong: %+v", v2)
+	}
+	if !strings.Contains(string(v2.Request), `"t1"`) {
+		t.Fatalf("v2 request not kept: %s", v2.Request)
+	}
+}
+
 func TestParseRetryAfter(t *testing.T) {
 	now := time.Date(2026, 11, 24, 18, 0, 0, 0, time.UTC)
 	if d, ok := ParseRetryAfter("5", now); !ok || d != 5*time.Second {
@@ -499,6 +523,8 @@ func TestMemorySamplePeaksAndUnavailableOutput(t *testing.T) {
 	}
 	for field, want := range map[string]string{
 		"ttft_samples":               "0",
+		"turn_samples":               "0",
+		"turn_p50_ms":                "n/a",
 		"ttft_p95_ms":                "n/a",
 		"ttft_p50_ms":                "n/a",
 		"peak_memory_bytes":          "n/a",
@@ -689,7 +715,7 @@ func TestRunSweepTracksInjectedRSSMinHeadroomAndForceStream(t *testing.T) {
 		t.Fatalf("MinHeadroomBytes=%d HostMemoryBytes=%d HeadroomSamples=%d", r.MinHeadroomBytes, r.HostMemoryBytes, r.HeadroomSamples)
 	}
 	tsv := FormatTSV(rungs)
-	if !strings.Contains(tsv, "\t4200\t3500\t16000\n") {
+	if !strings.Contains(tsv, "\t4200\t3500\t16000\t") {
 		t.Fatalf("unexpected RSS/headroom columns in TSV:\n%s", tsv)
 	}
 }
@@ -711,5 +737,59 @@ func TestNegativeServerPIDRejectedBeforeTraffic(t *testing.T) {
 	)
 	if code != 2 || !strings.Contains(stderr.String(), "--server-pid") || calls.Load() != 0 {
 		t.Fatalf("exit=%d requests=%d stderr=%s", code, calls.Load(), stderr.String())
+	}
+}
+
+func TestRunRungTurnRateAndLatencyIncludeRetries(t *testing.T) {
+	clk := &fakeClock{now: time.Unix(0, 0)}
+	step := 0
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/health" {
+			clk.Sleep(5 * time.Second)
+			return memResponse(200, "application/json", `{"ok":true}`, nil), nil
+		}
+		step++
+		switch step {
+		case 1:
+			clk.Sleep(100 * time.Millisecond)
+			return memResponse(429, "application/json", "{}", map[string]string{"Retry-After": "1"}), nil
+		case 3:
+			clk.Sleep(300 * time.Millisecond)
+			return memResponse(500, "application/json", "{}", nil), nil
+		}
+		clk.Sleep(200 * time.Millisecond)
+		return memResponse(200, "application/json", `{"choices":[{"message":{"role":"assistant"},"finish_reason":"stop"}],"usage":{"completion_tokens":1}}`, nil), nil
+	})
+	turn := RecordedEntry{Endpoint: "/v1/chat/completions", Request: json.RawMessage(`{}`)}
+	cards := []Card{{ID: "partial", Turns: []RecordedEntry{turn, turn}}, {ID: "singleton", Turns: []RecordedEntry{turn}}}
+	cfg := SweepConfig{Clock: clk, Client: &http.Client{Transport: transport}, BaseURL: "http://replay.invalid", HealthInterval: time.Hour, MaxRetries: 1}
+	rung := RunRung(context.Background(), cfg, 1, cards)
+	rows := strings.Split(strings.TrimSpace(FormatTSV([]RungMetrics{rung})), "\n")
+	fields := strings.Split(rows[0], "\t")
+	values := strings.Split(rows[1], "\t")
+	metrics := map[string]string{}
+	for i, k := range fields {
+		metrics[k] = values[i]
+	}
+	// A 1.3s retried turn and a 0.2s singleton succeed. The 0.3s failure
+	// contributes to wall time, but supplies no successful latency sample.
+	// Legacy card/token rates also count the final 5s health sample (6.8s total).
+	for key, want := range map[string]string{
+		"cards_completed": "1", "errors": "1", "retries_429": "1", "ttft_p50_ms": "n/a",
+		"cards_per_hour": "529.4", "total_tok_s": "0.29", "per_lane_tok_s": "0.29",
+		"turns_completed": "2", "elapsed_seconds": "1.800000", "turns_per_hour": "4000.0",
+		"turn_p50_ms": "750.0", "turn_samples": "2",
+	} {
+		if got := metrics[key]; got != want {
+			t.Errorf("%s = %q, want %q", key, got, want)
+		}
+	}
+}
+
+func TestReplayHTTPClientHasNoOverallTimeout(t *testing.T) {
+	for _, lanes := range []int{1, 24, 64} {
+		if got := replayHTTPClient(lanes).Timeout; got != 0 {
+			t.Fatalf("replayHTTPClient(%d).Timeout = %v, want 0: a client deadline cancels slow server turns and ends runs at multiples of it", lanes, got)
+		}
 	}
 }
