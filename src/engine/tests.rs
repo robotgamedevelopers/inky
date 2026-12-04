@@ -8277,9 +8277,10 @@ fn mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on
             ] {
                 let (total, differ) = kv_bytes_diff(r_l, m_l, lo, hi);
                 eprintln!("[mixed_m5_kv] mode={kv_mode:?} pf_chunk={pf_chunk} {label}: {differ}/{total} K/V bytes differ");
-                if exact_mode {
-                    assert_eq!(differ, 0, "{label}: --exact K/V must be byte-identical at pf_chunk={pf_chunk}");
-                }
+                // Measured on the M5 Pro (2026-12-04): 0 bytes differ in all three modes. The decode rows keep the
+                // decode attention kernels and the shared GEMMs are row-independent, so a mixed step writes what the
+                // homogeneous steps write.
+                assert_eq!(differ, 0, "{label}: K/V must be byte-identical at pf_chunk={pf_chunk} ({kv_mode:?})");
             }
 
             for (label, want, got) in [
@@ -8293,19 +8294,7 @@ fn mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on
                 eprintln!(
                     "[mixed_m5] mode={kv_mode:?} pf_chunk={pf_chunk} {label}: max_ulp={ulp} max_abs={max_abs:.6} kl={kl:.3e}"
                 );
-                if exact_mode {
-                    assert_eq!(
-                        ulp, 0,
-                        "{label} must be 0-ULP bit-identical in --exact at pf_chunk={pf_chunk}: ulp={ulp} max_abs={max_abs}"
-                    );
-                } else {
-                    let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
-                    assert_eq!(argmax(want), argmax(got), "{label}: the mixed row must pick the same token ({kv_mode:?})");
-                    assert!(
-                        kl < 1e-5 && max_abs < 1e-3,
-                        "{label} diverged at pf_chunk={pf_chunk} mode={kv_mode:?}: max_ulp={ulp} max_abs={max_abs} kl={kl}"
-                    );
-                }
+                assert_eq!(ulp, 0, "{label} must be 0-ULP bit-identical at pf_chunk={pf_chunk} ({kv_mode:?}): max_abs={max_abs} kl={kl}");
             }
 
             // Next-turn state parity (`cs` conv state + follow-up decode step on all lanes):
@@ -8344,18 +8333,11 @@ fn mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on
                 eprintln!(
                     "[mixed_m5_next] mode={kv_mode:?} pf_chunk={pf_chunk} {label}: cs_max_ulp={cs_max_ulp} cs_max_abs={cs_max_abs:.6} lg_max_ulp={ulp} lg_max_abs={max_abs:.6} kl={kl:.3e}"
                 );
-                if exact_mode {
-                    assert_eq!(
-                        (cs_max_ulp, ulp),
-                        (0, 0),
-                        "{label} next-turn cs + logits must be 0-ULP bit-identical in --exact at pf_chunk={pf_chunk}"
-                    );
-                } else {
-                    assert!(
-                        cs_max_abs < 1e-4 && kl < 1e-5 && max_abs < 1e-3,
-                        "{label} next-turn state diverged: cs_max_ulp={cs_max_ulp} cs_max_abs={cs_max_abs} kl={kl} max_abs={max_abs}"
-                    );
-                }
+                assert_eq!(
+                    (cs_max_ulp, ulp),
+                    (0, 0),
+                    "{label} next-turn cs + logits must be 0-ULP bit-identical at pf_chunk={pf_chunk} ({kv_mode:?}): kl={kl} max_abs={max_abs} cs_max_abs={cs_max_abs}"
+                );
             }
 
             let saved_cs = eng.on(&mix_d1).get_cs();
