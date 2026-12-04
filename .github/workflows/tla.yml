@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [memmode, grouped, blocks, blocks-layout, blocks-wide, blocks-bypass, blocks-thinkcap, model-PrefixTreeFast, model-PrefixTreeEvictFast, model-ServeStepBypassW3, model-SparseTopk4, model-CardStartLease, trace-memmode, trace-blockbook, trace-cache, trace-scheduler, trace-poisongate, trace-serve-step, trace-serve-cache, trace-serve-ownership, trace-sparsetopk, trace-kv-stitch, trace-thinkcap]
+        part: [memmode, grouped, blocks, blocks-layout, blocks-wide, blocks-bypass, blocks-thinkcap, blocks-defer, blocks-pool, model-PrefixTreeFast, model-PrefixTreeEvictFast, model-ServeStepBypassW3, model-ServeStepDeferW3, model-SparseTopk4, model-CardStartLease, trace-memmode, trace-blockbook, trace-cache, trace-scheduler, trace-poisongate, trace-serve-step, trace-serve-cache, trace-serve-ownership, trace-sparsetopk, trace-kv-stitch, trace-thinkcap]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0

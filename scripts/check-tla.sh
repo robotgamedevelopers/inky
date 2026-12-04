@@ -1,6 +1,6 @@
 #!/bin/sh
 # Check every available inky TLA+ model and its reversed witnesses.
-# Usage: scripts/check-tla.sh [all|memmode|layout|blocks|blocks-layout|blocks-wide|blocks-bypass|blocks-thinkcap|model-NAME|
+# Usage: scripts/check-tla.sh [all|memmode|layout|blocks|blocks-layout|blocks-wide|blocks-bypass|blocks-thinkcap|blocks-defer|blocks-pool|model-NAME|
 #                               grouped|layout-nightly|
 #                               scheduler|traces|trace-NAME].
 # all (the default) runs every per-pull-request part (memmode, the layout parts, traces), plus layout-nightly and
@@ -9,7 +9,9 @@
 # PoisonGate, ScratchTail and SplitArena checks; blocks-layout the BlockLayout, KvStitch, StartTails, BlockedSlab and
 # SlabWord checks; blocks-wide the other PrefixTree and SparseTopk checks; blocks-bypass the other ServeStepBypass
 # checks (split from blocks-wide when it reached 2m13s on a hosted runner); blocks-thinkcap the ThinkCap checks
-# (split from blocks when #224's header mask grew the model and blocks reached its 5-minute limit); model-NAME one heavy model
+# (split from blocks when #224's header mask grew the model and blocks reached its 5-minute limit); blocks-defer the
+# other ServeStepDefer checks (ServeStepDeferW3, 3 minutes on one worker and the cause of that limit, is model-ServeStepDeferW3); blocks-pool the pool-preempt, spill, pool-cap, window-pin, GPU-step-timeout and
+# card-start-lease checks (split from blocks when it reached 1m52s); model-NAME one heavy model
 # of heavy_models below, alone with every core as a TLC worker; blocks every other check, so a new model lands in
 # blocks. Each is one CI job of two minutes or less; split a part again when it outgrows that.
 # layout-nightly runs the slow layout configs (PrefixTree, StartTails3) and PrefixTree trace mutants
@@ -35,11 +37,13 @@ layout_modules=BlockLayout,KvStitch,StartTails,BlockedSlab,SlabWord
 wide_modules=PrefixTree,SparseTopk
 bypass_modules=ServeStepBypass
 thinkcap_modules=ThinkCap
-# Each of these exhaustive models takes 105-140 s on one TLC worker and 30-45 s on four, so each is a CI job of its
+defer_modules=ServeStepDefer
+pool_modules=PoolPreempt,SpillWriteBehind,KvPoolCap,KvWindowPins,GpuStepTimeout,CardStartLease
+# Each of these exhaustive models takes 105-180 s on one TLC worker and 30-60 s on four, so each is a CI job of its
 # own (model-NAME) with a worker per core.
-heavy_models='PrefixTreeFast PrefixTreeEvictFast ServeStepBypassW3 SparseTopk4 CardStartLease'
+heavy_models='PrefixTreeFast PrefixTreeEvictFast ServeStepBypassW3 ServeStepDeferW3 SparseTopk4 CardStartLease'
 heavy_csv=$(echo $heavy_models | tr ' ' ,)
-layout_parts="blocks blocks-layout blocks-wide blocks-bypass blocks-thinkcap grouped$(for m in $heavy_models; do printf ' model-%s' "$m"; done)"
+layout_parts="blocks blocks-layout blocks-wide blocks-bypass blocks-thinkcap blocks-defer blocks-pool grouped$(for m in $heavy_models; do printf ' model-%s' "$m"; done)"
 parts="memmode $layout_parts layout-nightly scheduler traces"
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -59,7 +63,7 @@ case $section in
     --serve-trace)
         [ -z "$listing" ] && [ "$#" -eq 2 ] || { echo 'usage: scripts/check-tla.sh --serve-trace TRACE.jsonl' >&2; exit 2; }
         ;;
-    all|memmode|layout|blocks|blocks-layout|blocks-wide|blocks-bypass|blocks-thinkcap|grouped|layout-nightly|scheduler|traces) ;;
+    all|memmode|layout|blocks|blocks-layout|blocks-wide|blocks-bypass|blocks-thinkcap|blocks-defer|blocks-pool|grouped|layout-nightly|scheduler|traces) ;;
     model-*)
         case " $heavy_models " in
             *" ${section#model-} "*) ;;
@@ -70,7 +74,7 @@ case $section in
             *" ${section#trace-} "*) ;;
             *) echo "scripts/check-tla.sh: $section names no script in trace_scripts ($trace_scripts)" >&2; exit 2 ;;
         esac ;;
-    *) echo "usage: scripts/check-tla.sh [--list] [all|memmode|layout|blocks|blocks-layout|blocks-wide|blocks-bypass|blocks-thinkcap|model-NAME|grouped|layout-nightly|scheduler|traces|trace-NAME]" >&2; exit 2 ;;
+    *) echo "usage: scripts/check-tla.sh [--list] [all|memmode|layout|blocks|blocks-layout|blocks-wide|blocks-bypass|blocks-thinkcap|blocks-defer|blocks-pool|model-NAME|grouped|layout-nightly|scheduler|traces|trace-NAME]" >&2; exit 2 ;;
 esac
 # only_trace is the one trace script a trace-NAME part runs; empty when every script in trace_scripts runs.
 only_trace=
@@ -102,10 +106,12 @@ ncpu=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 layout_sel() {
     pr="TLA_NIGHTLY=0 TLC_NIGHTLY= TLC_NIGHTLY_ONLY= TLC_ONLY= TLC_EXCEPT= TLC_NAMES= TLC_EXCEPT_NAMES= TLC_CHECK_WORKERS=1"
     case $1 in
-        blocks) echo "$pr TLC_EXCEPT=$grouped_modules,$layout_modules,$wide_modules,$bypass_modules,$thinkcap_modules TLC_EXCEPT_NAMES=$heavy_csv" ;;
+        blocks) echo "$pr TLC_EXCEPT=$grouped_modules,$layout_modules,$wide_modules,$bypass_modules,$thinkcap_modules,$defer_modules,$pool_modules TLC_EXCEPT_NAMES=$heavy_csv" ;;
         blocks-layout) echo "$pr TLC_ONLY=$layout_modules TLC_EXCEPT_NAMES=$heavy_csv" ;;
         blocks-wide) echo "$pr TLC_ONLY=$wide_modules TLC_EXCEPT_NAMES=$heavy_csv" ;;
         blocks-bypass) echo "$pr TLC_ONLY=$bypass_modules TLC_EXCEPT_NAMES=$heavy_csv" ;;
+        blocks-defer) echo "$pr TLC_ONLY=$defer_modules TLC_EXCEPT_NAMES=$heavy_csv" ;;
+        blocks-pool) echo "$pr TLC_ONLY=$pool_modules TLC_EXCEPT_NAMES=$heavy_csv" ;;
         blocks-thinkcap) echo "$pr TLC_ONLY=$thinkcap_modules TLC_EXCEPT_NAMES=$heavy_csv" ;;
         grouped) echo "$pr TLC_ONLY=$grouped_modules" ;;
         model-*) echo "$pr TLC_NAMES=${1#model-} TLC_CHECK_WORKERS=$ncpu" ;;
@@ -118,7 +124,7 @@ if [ -n "$listing" ]; then
         want "$p" || continue
         case $p in
             memmode) echo "$memmode_checks" | while read -r name _; do echo "memmode:$name"; done ;;
-            blocks|blocks-layout|blocks-wide|blocks-bypass|blocks-thinkcap|grouped|model-*|layout-nightly)
+            blocks|blocks-layout|blocks-wide|blocks-bypass|blocks-thinkcap|blocks-defer|blocks-pool|grouped|model-*|layout-nightly)
                 [ -f "$root/specs/BlockLayout.tla" ] || continue
                 names=$(env $(layout_sel "$p") bash "$root/specs/run_tlc.zsh" --list) || exit 1
                 [ -n "$names" ] || { echo "$p selected no layout checks" >&2; exit 1; }
@@ -139,7 +145,7 @@ fi
 
 # A part named on its own must have something to check; an empty pass is a failure.
 case $section in
-    layout|blocks|blocks-layout|blocks-wide|blocks-bypass|blocks-thinkcap|grouped|model-*) [ -f "$root/specs/BlockLayout.tla" ] || { echo 'layout: specs/BlockLayout.tla missing' >&2; exit 1; } ;;
+    layout|blocks|blocks-layout|blocks-wide|blocks-bypass|blocks-thinkcap|blocks-defer|blocks-pool|grouped|model-*) [ -f "$root/specs/BlockLayout.tla" ] || { echo 'layout: specs/BlockLayout.tla missing' >&2; exit 1; } ;;
     layout-nightly)
         [ -f "$root/specs/BlockLayout.tla" ] || { echo 'layout-nightly: specs/BlockLayout.tla missing' >&2; exit 1; }
         [ "${TLA_NIGHTLY:-0}" = 1 ] || { echo 'layout-nightly: refused without TLA_NIGHTLY=1 (the nightly workflow sets it)' >&2; exit 1; }

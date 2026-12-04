@@ -265,7 +265,7 @@ class ReleaseCiTests(unittest.TestCase):
             self.assertEqual(job["runs-on"], hosted, f"tla.yml job {key} must run GitHub-hosted")
             self.assertLessEqual(job["timeout-minutes"], 5, f"tla.yml job {key} has more than a short-job budget")
         parts = tla_doc["jobs"]["tla"]["strategy"]["matrix"]["part"]
-        for part in ("memmode", "blocks", "blocks-layout", "blocks-wide", "blocks-bypass", "blocks-thinkcap", "grouped", "trace-memmode", "trace-serve-step",
+        for part in ("memmode", "blocks", "blocks-layout", "blocks-wide", "blocks-bypass", "blocks-thinkcap", "blocks-defer", "blocks-pool", "model-ServeStepDeferW3", "grouped", "trace-memmode", "trace-serve-step",
                      "trace-poisongate", "model-PrefixTreeEvictFast"):
             self.assertIn(part, parts)
         self.assertNotIn("traces", parts)
