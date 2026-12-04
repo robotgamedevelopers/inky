@@ -4,8 +4,6 @@
 
 Fast local inference for [**Inkling 2 Mini**](https://thinkingmachines.ai/news/inkling-2-mini/), built specifically for **Apple M5 Macs**.
 
-> **inky targets the M5 family** (M5, M5 Pro, M5 Max, and the M5 Ultra): its kernels use the M5 GPU's neural accelerators.
-
 **inky** is not intended for interactive use. With **inky**, you serve many coding-agent tasks at once over HTTP from one process.
 
 ## Performance
