@@ -326,6 +326,7 @@ fn generic_moe_forced() -> bool {
     *FORCED.get_or_init(|| std::env::var("INK_GENERIC_MOE").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
+/// specialize when every segment shares wtype; a mixed dispatch stays generic. The specialized kernels select their segment.
 #[inline]
 pub(crate) fn gemm_dec_sg4_kernel(wtype: u32, single_seg: bool) -> &'static str {
     if !single_seg {
@@ -419,7 +420,7 @@ pub const KERNELS_NON_MPP: &[&str] = &[
     "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1",
     "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3",
     "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4",
-    "k_mix_b_id", "k_touch",
+    "k_mix_b_id", "k_mix_wave", "k_touch",
     "k_build_full_sketch_blk", "k_build_full_sketch_slots", "k_update_full_sketch_dec",
     "k_build_full_sketch_l2", "k_kvprep_l2_dec",
     "k_score_full_sketch_dec", "k_score_full_sketch_dec_1k", "k_score_full_sketch_dec_wide", "k_attn_sparse_dec",
@@ -533,6 +534,7 @@ pub const KERNELS: &[&str] = &[
     "k_mix_b_5_4",
     "k_mix_b_6_4",
     "k_mix_b_id",
+    "k_mix_wave",
     "k_touch",
     "k_build_full_sketch_blk",
     "k_build_full_sketch_slots",
@@ -6182,14 +6184,25 @@ impl Engine {
             return;
         }
         if batch && fast_paths::batched_mix_gate(std::env::var_os("INK_OLD_MIXB").is_some()).is_on() {
-            // independent jobs run concurrently (no barrier between them)
-            for j in jobs {
-                let j = MixJob { ntok: t as u32, ..*j };
-                let name = if j.q_off < 0 { "k_mix_b_id".to_string() } else { format!("k_mix_b_{}_{}", j.n_s, j.n_q) };
+            // Several jobs of one mix (the loop controllers' attention mix is two) share one dispatch.
+            // k_mix_wave runs the same specialized bodies; a job shape it does not have falls back to one launch each.
+            let wave = jobs.len() > 1
+                && jobs.iter().all(|j| j.q_off < 0 || ((1..=6).contains(&j.n_s) && matches!(j.n_q, 1 | 3 | 4)));
+            if wave {
+                let js: Vec<MixJob> = jobs.iter().map(|j| MixJob { ntok: t as u32, ..*j }).collect();
                 e.tag(cls);
-                e.pso(&self.gpu.pso(&name));
-                e.bytes(&j, 5);
-                e.dispatch((t.div_ceil(4), 1, 1), 128);
+                e.pso(&self.gpu.pso("k_mix_wave"));
+                e.bytes_slice(&js, 5);
+                e.dispatch((t.div_ceil(4), js.len(), 1), 128);
+            } else {
+                for j in jobs {
+                    let j = MixJob { ntok: t as u32, ..*j };
+                    let name = if j.q_off < 0 { "k_mix_b_id".to_string() } else { format!("k_mix_b_{}_{}", j.n_s, j.n_q) };
+                    e.tag(cls);
+                    e.pso(&self.gpu.pso(&name));
+                    e.bytes(&j, 5);
+                    e.dispatch((t.div_ceil(4), 1, 1), 128);
+                }
             }
             e.barrier();
             return;
@@ -6484,7 +6497,7 @@ impl Engine {
         if t > 64 {
             self.go(e, cls, "k_gemm_dec_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256);
         } else {
-            let kname = gemm_dec_sg4_kernel(segs[0].wtype, segs.len() == 1);
+            let kname = gemm_dec_sg4_kernel(segs[0].wtype, segs.iter().all(|sg| sg.wtype == segs[0].wtype));
             self.go(e, cls, kname, &a, (1, tiles as usize, 1), 128);
         }
     }

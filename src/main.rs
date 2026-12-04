@@ -9042,6 +9042,14 @@ fn prof_decode_step(eng: &Engine, lanes: &[Lane], ctx: usize, pos: usize) {
         ((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3, segs, ns_per_tick)
     };
     run(false);
+    // FNV-1a over the raw bits of every lane's logits after this step: a kernel change that claims to be bit-identical
+    // must print the same hash as its base (the step re-decodes the same position, so every run of it is the same)
+    let mut bits_hash = 0xcbf29ce484222325u64;
+    for i in 0..lanes.len() {
+        for &x in &*eng.span_logits(i) {
+            bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3);
+        }
+    }
     let med = |mut v: Vec<f64>| {
         v.sort_by(|a, b| a.total_cmp(b));
         v[v.len() / 2]
@@ -9063,7 +9071,7 @@ fn prof_decode_step(eng: &Engine, lanes: &[Lane], ctx: usize, pos: usize) {
         .collect();
     let (by, sum, rest) = prof_rollup(&rows, step);
     println!(
-        "profile: {} lanes at ctx {ctx} (decode position {pos}), kv={:?} sparse_topk={:?} anchors={}",
+        "profile: {} lanes at ctx {ctx} (decode position {pos}), kv={:?} sparse_topk={:?} anchors={}, decode logits bits hash {bits_hash:016x}",
         lanes.len(),
         eng.kv_mode(),
         eng.sparse_topk(),
