@@ -679,7 +679,8 @@ Hardening from a comprehensive audit (Aurora Muse, 2026-11-24, at be82ef3 v0.2.2
 | Model-scale axis — Parameterize inky for Inkling 2 Small (594B / 17B active, 384 experts) and Inkling (975B / 41B active) on 512 GB M5 Ultra Mac Studio (and dual-Studio TB5) (later) | ❌ |
 | Serve Inkling's shipped expert precision: NVFP4 and MXFP8 experts, bit-exact fast decode, KL check, scored ABBA (later) | ❌ |
 | Research: serve Qwen4-35B-A3B (multi-model; rename to tachikoma) (later) | ❌ |
-| complete | 68% |
+| Research: search over the lane's raw log against compaction (after the effort sweep) (later) | ❌ |
+| complete | 66% |
 
 [Source data](roadmap.sexp)
 
