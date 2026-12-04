@@ -111,3 +111,11 @@ kv4                  16.66       12.41       13.94       12.29           -
   best at both lengths and is the one to take if a KV8 gap ever shows on the M5; scale-beside buys nothing; V-only
   WHT is the worst. KV4 (serving default) is the arm outside the envelope at 16K (exact->kv4 16.3, KL vs CPU 0.42).
 - Short prompts + 16K strided: rc16/summary.txt (in the PR).
+
+## 23:10 ET: the engine fix was already on sprint-bench/fast (#276, merged 13:26 ET today, after this branch's base)
+- #276 fixes the same race with `coherent(device)` pointers for k_ctrl_apply's norm and the router top-k, and has its
+  own test with a negative control. This branch's k_ctrl_norm fix (c5da4c3) is reverted and #276 cherry-picked, so
+  #282 carries no competing engine change. On #276: ctrl_tests (NaN plant, 200 repeats) pass, and check --exact gives
+  the same bits as k_ctrl_norm did (hash 149922892aba798f, KL 8.6e-6 vs encode_decode). 822 unit tests pass.
+- Remaining last_tg reader: k_attn's fused combine (INK_FUSE_COMB dev switch only; documented as not race-free on fast;
+  serve refuses it). No other last_tg users in kernels.metal or prefill.metal.
