@@ -36,15 +36,24 @@ fn main() {
     if !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return;
     }
-    // Rebuild when HEAD moves: HEAD itself (a checkout), the branch it names (a commit), and packed-refs.
+    // Rebuild when HEAD moves: HEAD itself (a checkout), the branch it names (a commit), and packed-refs. Only paths
+    // that exist are watched: Cargo reruns a build script on every build while a watched path is missing, and a
+    // CI checkout (detached HEAD, no packed-refs) then recompiled the whole crate on each cargo command. A loose
+    // branch ref that gets packed is a change to a watched path, so nothing is missed.
+    let watch = |p: String| {
+        let p = dir.join(p);
+        if p.exists() {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
+    };
     for path in ["HEAD", "packed-refs"] {
         if let Some(p) = git(&dir, &["rev-parse", "--git-path", path]) {
-            println!("cargo:rerun-if-changed={}", dir.join(p).display());
+            watch(p);
         }
     }
     if let Some(branch) = git(&dir, &["symbolic-ref", "-q", "HEAD"]) {
         if let Some(p) = git(&dir, &["rev-parse", "--git-path", &branch]) {
-            println!("cargo:rerun-if-changed={}", dir.join(p).display());
+            watch(p);
         }
     }
     println!("cargo:rustc-env=INKY_BUILD_SHA={sha}");
