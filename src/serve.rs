@@ -50,10 +50,10 @@ use prompt::render;
 pub use prompt::validate_effort;
 use prompt::{render_limited, request_effort, RenderError};
 #[cfg(test)]
-use reply::tool_use_id;
+use reply::{anthropic_content, parse, tool_use_id};
 use reply::{
-    anthropic_content, anthropic_stop_reason, anthropic_usage, parse, sse_text, streaming_delta_usage,
-    take_stream_text, tool_call_tally, BlockStream,
+    anthropic_content_with_tools, anthropic_stop_reason, anthropic_usage, parse_with_tools, sse_text,
+    streaming_delta_usage, take_stream_text, tool_call_tally, BlockStream,
 };
 use step::{SERVE_PREFILL_SHARE, SERVE_STEP_MAX_BYPASS};
 /// Default `--prefill-share`, in percent of charged step time (each step capped at 4 s) while decoders also wait.
@@ -190,6 +190,17 @@ fn try_special(tk: &Tokenizer, s: &str) -> Result<u32, String> {
 }
 
 impl Specials {
+    /// The tokens `ToolCallGrammar` masks and rewrites with.
+    fn span_marks(&self) -> crate::json_grammar::SpanMarks {
+        crate::json_grammar::SpanMarks {
+            msg_model: self.msg_model,
+            c_think: self.c_think,
+            c_text: self.c_text,
+            c_tool: self.c_tool,
+            end: self.end,
+        }
+    }
+
     #[inline]
     fn is_role_stop(&self, t: u32) -> bool {
         t == self.msg_user || t == self.msg_system || t == self.msg_tool
@@ -540,7 +551,7 @@ struct PromptLookupTelemetry {
     filler_lanes: AtomicU64,
     /// Lane-steps pinned to one token (open tool-call JSON, thinking-budget edge, reply budget).
     pinned_lanes: AtomicU64,
-    /// Matched lane-steps inside open tool-call JSON (verified under the grammar mask), and their accepted drafts.
+    /// Matched lane-steps inside a masked tool header or open tool-call JSON (verified under the grammar mask), and their accepted drafts.
     json_lanes: AtomicU64,
     json_accepted: AtomicU64,
     /// Draft tokens proposed and accepted on matched lanes.
@@ -855,6 +866,11 @@ struct LiveJobProgress {
     /// The request sampler's `never_masked_greedy` / `never_masked_sampled` (`<|endoftext|>` masked out of a draw).
     eot_masked_greedy: u64,
     eot_masked_sampled: u64,
+    /// The request grammar's masked header draws, those whose top token the mask refused, and the tool markers
+    /// it rewrote.
+    tool_header_draws: u64,
+    tool_header_masked: u64,
+    tool_marker_rewritten: u64,
     reuse: Option<timing::ReuseSnapshot>,
     scheduler_touched: bool,
 }
@@ -880,6 +896,9 @@ impl Default for LiveJobProgress {
             think_cap_tool_call: false,
             eot_masked_greedy: 0,
             eot_masked_sampled: 0,
+            tool_header_draws: 0,
+            tool_header_masked: 0,
+            tool_marker_rewritten: 0,
             reuse: None,
             scheduler_touched: false,
         }
@@ -1229,7 +1248,10 @@ fn grammar_verify_round(
         if !accepted {
             break;
         }
-        let obs = th.observe_eos(tok, sp, eos);
+        // As `Active::observe_drawn_token` commits it: a misplaced marker is rewritten onto the template, and the
+        // round stops there because the committed token is not the drawn one.
+        let drawn = if th.is_forcing() { tok } else { g.committed_token(tok) };
+        let obs = th.observe_eos(drawn, sp, eos);
         if obs != tok || stop_tokens(sp, eos).contains(&obs) {
             break;
         }
@@ -1449,7 +1471,6 @@ fn sampling_error_is_invalid_logits(message: &str) -> bool {
     .any(|m| message.ends_with(m))
 }
 
-
 struct Active {
     job: Job,
     n_past: usize,
@@ -1506,21 +1527,30 @@ impl Active {
         }
     }
 
+    /// Whether the next token may come from a DSpark draft or a GPU Gumbel draw, neither of which can apply a
+    /// grammar mask: not inside a masked tool header or JSON body, which sample token by token through
+    /// `ToolCallGrammar::allows_token`.
+    #[inline]
+    fn next_token_unmasked(&self) -> bool {
+        !self.tool_grammar.as_ref().is_some_and(|g| g.is_constrained())
+    }
+
     #[inline]
     fn uses_gpu_gumbel(&self) -> bool {
-        self.sampler.uses_gpu_gumbel() && !self.tool_grammar.as_ref().is_some_and(|g| g.is_in_json())
+        self.sampler.uses_gpu_gumbel() && self.next_token_unmasked()
     }
 
     /// Default top-k/top-p rows (`top_k <= 64`) sample from the GPU's exact top-65 list instead of a
     /// serial scan of the vocabulary, including masked tool-call JSON spans (and greedy JSON spans
-    /// that bypass GPU Gumbel), filtering the 65 candidates via `ToolCallGrammar::allows_token` and
-    /// falling back to the full CPU scan only when unseen tokens could change the exact draw.
+    /// that bypass GPU Gumbel) and masked tool-call headers, filtering the 65 candidates via
+    /// `ToolCallGrammar::allows_token` and falling back to the full CPU scan only when unseen tokens could
+    /// change the exact draw.
     #[inline]
     fn uses_gpu_topk(&self) -> bool {
         if self.uses_gpu_gumbel() {
             return false;
         }
-        if self.tool_grammar.as_ref().is_some_and(|g| g.is_in_json()) {
+        if self.tool_grammar.as_ref().is_some_and(|g| g.is_constrained()) {
             self.sampler.uses_gpu_topk_filtered()
         } else {
             self.sampler.uses_gpu_topk()
@@ -1538,24 +1568,7 @@ impl Active {
     ) -> Result<u32, &'static str> {
         let (bad, top) = eng.span_topk(row);
         let softcap = eng.effective_sampler_softcap(row);
-        let ban = self.think.ban_token(sp);
-        let sampled = if let Some(grammar) = &self.tool_grammar {
-            if grammar.is_in_json() {
-                self.sampler.sample_next_filtered_from_topk(
-                    &top,
-                    eng.n_vocab,
-                    bad,
-                    ban,
-                    softcap,
-                    |id| grammar.allows_token(id, vocab, sp.end),
-                )?
-            } else {
-                self.sampler.sample_next_from_topk(&top, eng.n_vocab, bad, ban, softcap)?
-            }
-        } else {
-            self.sampler.sample_next_from_topk(&top, eng.n_vocab, bad, ban, softcap)?
-        };
-        match sampled {
+        match self.sample_topk_list(&top, eng.n_vocab, bad, softcap, sp, vocab)? {
             Some(tok) => Ok(tok),
             None => self.sample_cpu_token(&eng.span_logits(row), softcap, sp, vocab),
         }
@@ -1574,9 +1587,39 @@ impl Active {
         eos: u32,
     ) -> Result<Vec<u32>, &'static str> {
         let grammar = self.tool_grammar.as_ref().ok_or("json draft lane has no tool grammar")?;
+        // Every grammar state has a mask: a header and a JSON body mask every token, the rest only the tool marker.
         grammar_verify_round(&mut self.sampler, &self.think, grammar, drafts, rows, sp, vocab, eos, |g, id| {
-            !g.is_in_json() || g.allows_token(id, vocab, sp.end)
+            g.allows_token(id, vocab, sp.end)
         })
+    }
+
+    /// One draw from a row's top-k list (`top`, in rank order, of a row of `n_vocab` logits; `bad`: the row
+    /// held a non-finite logit), through the request grammar's masks. `Ok(None)`: the list cannot decide.
+    fn sample_topk_list(
+        &mut self,
+        top: &[(f32, u32)],
+        n_vocab: usize,
+        bad: bool,
+        softcap: f32,
+        sp: &Specials,
+        vocab: &crate::json_grammar::VocabBytes,
+    ) -> Result<Option<u32>, &'static str> {
+        let ban = self.think.ban_token(sp);
+        let Some(grammar) = &mut self.tool_grammar else {
+            return self.sampler.sample_next_from_topk(top, n_vocab, bad, ban, softcap);
+        };
+        // Every state has a mask: a JSON body and a header mask every token, the rest only the tool marker.
+        let sampled = self
+            .sampler
+            .sample_next_filtered_from_topk(top, n_vocab, bad, ban, softcap, |id| grammar.allows_token(id, vocab, sp.end))?;
+        if sampled.is_some() && grammar.is_in_masked_header() {
+            // The list's first entry not banned for another reason is the row's unmasked argmax.
+            let never = sp.endoftext;
+            let raw_best = top.iter().map(|c| c.1).find(|&t| Some(t) != ban && Some(t) != never);
+            let top_refused = raw_best.is_some_and(|t| !grammar.allows_token(t, vocab, sp.end));
+            grammar.note_header_draw(top_refused);
+        }
+        Ok(sampled)
     }
 
     fn sample_cpu_token(
@@ -1587,14 +1630,67 @@ impl Active {
         vocab: &crate::json_grammar::VocabBytes,
     ) -> Result<u32, &'static str> {
         let ban = self.think.ban_token(sp);
-        if let Some(grammar) = &self.tool_grammar {
-            if grammar.is_in_json() {
-                return self
-                    .sampler
-                    .sample_next_filtered(logits, ban, softcap, |id| grammar.allows_token(id, vocab, sp.end));
-            }
+        let Some(grammar) = &mut self.tool_grammar else {
+            return self.sampler.sample_next_with_ban_and_softcap(logits, ban, softcap);
+        };
+        if !grammar.is_in_masked_header() {
+            return self
+                .sampler
+                .sample_next_filtered(logits, ban, softcap, |id| grammar.allows_token(id, vocab, sp.end));
         }
-        self.sampler.sample_next_with_ban_and_softcap(logits, ban, softcap)
+        // A header draw, counted without a second scan of the row. The sampler asks the mask about every
+        // token that sets a new maximum among the allowed ones, so it asks about the row's unmasked argmax:
+        // that argmax was refused exactly when the best refused token outranks the best allowed one.
+        let never = sp.endoftext;
+        type Cand = (f32, u32);
+        let outranks = |a: Cand, b: Cand| a.0 > b.0 || (a.0 == b.0 && a.1 < b.1);
+        let mut refused: Option<Cand> = None;
+        let mut allowed: Option<Cand> = None;
+        let tok = self.sampler.sample_next_filtered(logits, ban, softcap, |id| {
+            let ok = grammar.allows_token(id, vocab, sp.end);
+            if Some(id) != never {
+                let cand = (logits[id as usize], id);
+                let slot = if ok { &mut allowed } else { &mut refused };
+                if slot.is_none_or(|best| outranks(cand, best)) {
+                    *slot = Some(cand);
+                }
+            }
+            ok
+        })?;
+        let top_refused = match (refused, allowed) {
+            (Some(r), Some(a)) => outranks(r, a),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        grammar.note_header_draw(top_refused);
+        Ok(tok)
+    }
+
+    /// The one place a drawn token becomes a committed one, whatever drew it (GPU Gumbel, the top-k list, the
+    /// CPU row, a DSpark verify round): the grammar rewrites a tool marker that does not follow an exactly
+    /// offered header, the thinking budget may force its close instead, and the grammar observes the result.
+    /// Returns the token committed.
+    fn observe_drawn_token(&mut self, raw_tok: u32, sp: &Specials, vocab: &crate::json_grammar::VocabBytes, eos: u32) -> u32 {
+        // A forced close discards the draw, so there is nothing to rewrite (or to count as rewritten).
+        let drawn = match &mut self.tool_grammar {
+            Some(grammar) if !self.think.is_forcing() => grammar.committed_token(raw_tok),
+            _ => raw_tok,
+        };
+        let tok = self.think.observe_eos(drawn, sp, eos);
+        if let Some(grammar) = &mut self.tool_grammar {
+            grammar.observe_token(
+                tok,
+                vocab,
+                sp.msg_model,
+                sp.c_think,
+                sp.c_text,
+                sp.c_tool,
+                sp.end,
+                sp.end_sampling,
+                eos,
+            );
+        }
+        tok
     }
 
     fn sync_live_progress(&self) {
@@ -1626,6 +1722,9 @@ impl Active {
             think_cap_tool_call: self.think.cap_tool_call,
             eot_masked_greedy: self.sampler.never_masked_greedy,
             eot_masked_sampled: self.sampler.never_masked_sampled,
+            tool_header_draws: self.tool_grammar.as_ref().map_or(0, |g| g.header_draws()),
+            tool_header_masked: self.tool_grammar.as_ref().map_or(0, |g| g.header_masked()),
+            tool_marker_rewritten: self.tool_grammar.as_ref().map_or(0, |g| g.marker_rewrites()),
             reuse: Some(snap.reuse),
             scheduler_touched: true,
         });
@@ -1645,20 +1744,7 @@ impl Active {
     }
 
     fn commit_sampled_token(&mut self, raw_tok: u32, sp: &Specials, vocab: &crate::json_grammar::VocabBytes, eos: u32) {
-        let tok = self.think.observe_eos(raw_tok, sp, eos);
-        if let Some(grammar) = &mut self.tool_grammar {
-            grammar.observe_token(
-                tok,
-                vocab,
-                sp.msg_model,
-                sp.c_think,
-                sp.c_text,
-                sp.c_tool,
-                sp.end,
-                sp.end_sampling,
-                eos,
-            );
-        }
+        let tok = self.observe_drawn_token(raw_tok, sp, vocab, eos);
         if self.track_history {
             self.history.push(tok);
         }
@@ -3412,7 +3498,9 @@ fn scheduler(
                             Sampler::draft(j.temp, j.top_k, j.top_p, draft_sc, j.seed).with_never(sp.endoftext);
                         let think = j.think_budget();
                         let tool_grammar =
-                            j.tool_catalog.as_ref().map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()));
+                            j.tool_catalog
+                                .as_ref()
+                                .map(|cat| crate::json_grammar::ToolCallGrammar::new(cat.clone()).with_marks(sp.span_marks()));
                         (sampler, draft_sampler, think, tool_grammar, None)
                     }
                 };
@@ -4089,14 +4177,14 @@ fn scheduler(
                             let role = if a.n_past < a.pf_end || a.pending.is_none() || a.job.loopcd_omega != 0.0 {
                                 PlLaneRole::Blocker
                             } else {
-                                // Open tool-call JSON drafts too: its drafts are verified under the grammar mask.
+                                // A masked tool header or JSON body drafts too: its drafts are verified under the grammar mask.
                                 let rem_tokens = a.job.max.saturating_sub(a.gen);
                                 let think_ok = a.think.draft_ok(ds_rt.draft_k);
                                 if think_ok && rem_tokens >= 2 {
                                     let prop = l.pl.propose(a.job.seq, &a.history, ds_rt.draft_k);
-                                    let in_json = a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
+                                    let masked = !a.next_token_unmasked();
                                     let matched = prop.is_some()
-                                        || (!in_json
+                                        || (!masked
                                             && ds_rt.drafter.as_ref().is_some_and(|d| d.has_suffix_hit(&a.history, a.think.ban_token(&sp))));
                                     pl_props.push(prop);
                                     pl_rates.push(matched.then(|| l.pl.rate()));
@@ -4131,7 +4219,8 @@ fn scheduler(
                                 let rem_ctx = eng.max_ctx.saturating_sub(p0 + 2);
                                 let raw_max_k = rem_tokens.saturating_sub(1).min(rem_ctx).min(ds_rt.draft_k);
                                 let think_ok = a.think.draft_ok(ds_rt.draft_k);
-                                let grammar_ok = !a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
+                                // A masked header or JSON body samples token by token: drafts there are unmasked.
+                                let grammar_ok = a.next_token_unmasked();
                                 let base_ok = a.n_past >= a.pf_end
                                     && a.pending.is_some()
                                     && a.job.loopcd_omega == 0.0
@@ -4185,15 +4274,15 @@ fn scheduler(
                             if !gate_declined {
                             let mut proposals = Vec::with_capacity(v_lanes.len());
                             let mut kinds: Vec<SpecKind> = Vec::with_capacity(v_lanes.len());
-                            // Lanes whose tool-call JSON is open at the start of the step: verified on the CPU
-                            // under the grammar mask (`grammar_verify_round`), whatever their sampler.
+                            // Lanes in a masked tool header or open tool-call JSON at the start of the step: verified
+                            // on the CPU under the grammar mask (`grammar_verify_round`), whatever their sampler.
                             let mut json_lanes: Vec<bool> = Vec::with_capacity(v_lanes.len());
                             for (vi, &i) in v_lanes.iter().enumerate() {
                                 let a = lanes[i].job.as_mut().unwrap();
                                 let p0 = a.n_past;
                                 let need_logits = !a.sampler.greedy();
                                 let ban = a.think.ban_token(&sp);
-                                let in_json = a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
+                                let in_json = !a.next_token_unmasked();
                                 json_lanes.push(in_json);
                                 if ds_rt.prompt_lookup.is_some() {
                                     // `plan_prompt_lookup_step` keeps `need_dec` order and `pl_props` follows it.
@@ -4630,30 +4719,21 @@ fn scheduler(
                                                         .saturating_sub(a.gen)
                                                         .min(eng.max_ctx.saturating_sub(p0 + 1));
                                                     for &raw_tok in &raw_emitted {
-                                                        let obs = a.think.observe_eos(raw_tok, &sp, tk.eos);
+                                                        // A round verifies without the grammar's masks: a
+                                                        // misplaced tool marker is rewritten here, and the
+                                                        // round then stops (`obs != raw_tok`).
+                                                        let obs =
+                                                            a.observe_drawn_token(raw_tok, &sp, &vocab_bytes, tk.eos);
                                                         a.think.publish(&live);
-                                                        if let Some(grammar) = &mut a.tool_grammar {
-                                                            grammar.observe_token(
-                                                                obs,
-                                                                &vocab_bytes,
-                                                                sp.msg_model,
-                                                                sp.c_think,
-                                                                sp.c_text,
-                                                                sp.c_tool,
-                                                                sp.end,
-                                                                sp.end_sampling,
-                                                                tk.eos,
-                                                            );
-                                                        }
                                                         final_emitted.push(obs);
-                                                        // A lane that entered JSON inside the span had its later drafts
-                                                        // verified without the mask: stop there. A lane verified under
-                                                        // the grammar (`json_lanes`) keeps its whole round.
-                                                        let entered_json = !json_lanes[si]
-                                                            && a.tool_grammar.as_ref().is_some_and(|g| g.is_in_json());
+                                                        // A lane that entered a masked header or JSON body inside the
+                                                        // span had its later drafts verified without the mask: stop
+                                                        // there. A lane verified under the grammar (`json_lanes`) keeps
+                                                        // its whole round.
+                                                        let entered_mask = !json_lanes[si] && !a.next_token_unmasked();
                                                         if obs != raw_tok
                                                             || stop.contains(&obs)
-                                                            || entered_json
+                                                            || entered_mask
                                                             || final_emitted.len() >= rem_budget.max(1)
                                                         {
                                                             break;
@@ -7078,6 +7158,20 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     obj.insert("eot_masked_opportunities_sampled".into(), json!(eot_sampled));
     obj.insert("eot_selected_or_emitted".into(), json!(cx.live.eot_emitted.load(Ordering::Relaxed)));
     obj.insert("tool_call_parse_fallback".into(), json!(cx.live.tool_call_parse_fallback.load(Ordering::Relaxed)));
+    // Diagnostics of the tool-header mask: masked header draws, those whose top token the mask refused (it named
+    // no offered tool), and tool markers a maskless path drew away from an offered header (rewritten).
+    obj.insert("tool_header_draws".into(), json!(cx.live.tool_header_draws.load(Ordering::Relaxed)));
+    obj.insert("tool_header_masked".into(), json!(cx.live.tool_header_masked.load(Ordering::Relaxed)));
+    obj.insert("tool_marker_rewritten".into(), json!(cx.live.tool_marker_rewritten.load(Ordering::Relaxed)));
+    // These must stay 0. Completed tool bodies under a name the request did not offer (dropped when it has
+    // tools), calls sent under an offered name the model did not give consistently, and tool bodies a role stop
+    // or another message marker cut.
+    obj.insert("tool_call_unoffered_name".into(), json!(cx.live.tool_call_unoffered_name.load(Ordering::Relaxed)));
+    obj.insert("tool_call_malformed".into(), json!(cx.live.tool_call_malformed.load(Ordering::Relaxed)));
+    obj.insert(
+        "tool_call_dropped_at_marker".into(),
+        json!(cx.live.tool_call_dropped_at_marker.load(Ordering::Relaxed)),
+    );
     obj.insert(
         "tool_call_dropped_at_length".into(),
         json!(cx.live.tool_call_dropped_at_length.load(Ordering::Relaxed)),
@@ -7654,6 +7748,8 @@ struct InflightDeliveryState {
     eot_emitted: u64,
     /// The turn's sampling settings, set once it is seeded, for the schema v2 record.
     sampling: Option<crate::record::SamplingSettings>,
+    /// The request's tool catalog, so a shutdown flush reads the reply's calls as the wire did.
+    tools: Option<Arc<crate::json_grammar::ToolCatalog>>,
 }
 
 type TurnRecordingSlot = (Arc<crate::record::Recorder>, (String, u64));
@@ -7684,6 +7780,10 @@ impl InflightTurn {
 
     fn set_sampling(&self, sampling: crate::record::SamplingSettings) {
         self.delivery.lock().unwrap_or_else(|e| e.into_inner()).sampling = Some(sampling);
+    }
+
+    fn set_tools(&self, tools: Option<Arc<crate::json_grammar::ToolCatalog>>) {
+        self.delivery.lock().unwrap_or_else(|e| e.into_inner()).tools = tools;
     }
 
     fn sampling(&self) -> Option<crate::record::SamplingSettings> {
@@ -7846,7 +7946,7 @@ impl Ctx {
             if !inflight.claim_once() {
                 continue;
             }
-            let (prompt_tokens, headers_sent, first_token, completion_tokens, reply_used, reply_answer, toks, eot_emitted, sampling) = {
+            let (prompt_tokens, headers_sent, first_token, completion_tokens, reply_used, reply_answer, toks, eot_emitted, sampling, tools) = {
                 let d = inflight.delivery.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     d.prompt_tokens,
@@ -7858,6 +7958,7 @@ impl Ctx {
                     d.toks.clone(),
                     d.eot_emitted,
                     d.sampling.clone(),
+                    d.tools.clone(),
                 )
             };
             let mut reply_counter = ThinkBudget::new(0);
@@ -7885,6 +7986,7 @@ impl Ctx {
                 toks,
                 eot_emitted,
                 sampling,
+                tools,
             };
             finalize_turn_record(
                 self,
@@ -7927,6 +8029,9 @@ struct TurnDelivery {
     eot_emitted: u64,
     /// The turn's sampling settings for its record (`None` when nothing records it).
     sampling: Option<crate::record::SamplingSettings>,
+    /// The request's tool catalog (`None`: it offered no tools). Every call's name is bound to it on the way
+    /// out, and the turn's tool-call tally is read against it.
+    tools: Option<Arc<crate::json_grammar::ToolCatalog>>,
 }
 
 impl TurnDelivery {
@@ -7960,13 +8065,14 @@ impl TurnDelivery {
         }
     }
 
-    /// `(tool_call_parse_fallback, tool_call_dropped_at_length)` for the tokens sent: calls that went out as
-    /// `{"_unparsed": ...}`, and 1 when a length stop cut a tool body off (it never becomes a call). A finished
+    /// The tool-call tally of the tokens sent, read as the reply paths read them. `truncated` is kept only for a
+    /// finished turn, where it means a length stop cut a tool body off (it never becomes a call): a finished
     /// reply can only end inside a tool body at a length stop (every stop token closes the body or the reply),
     /// and its finish reason may say `tool_calls` when an earlier call completed, so the body is the test.
-    fn tool_tally(&self, tk: &Tokenizer, sp: &Specials) -> (u64, u64) {
-        let (unparsed, truncated) = tool_call_tally(tk, sp, &self.toks);
-        (unparsed, u64::from(truncated && self.generation_finish_reason.is_some()))
+    fn tool_tally(&self, tk: &Tokenizer, sp: &Specials) -> reply::ToolTally {
+        let mut tally = tool_call_tally(tk, sp, &self.toks, self.tools.as_deref());
+        tally.truncated &= self.generation_finish_reason.is_some();
+        tally
     }
 
     fn completed(&mut self, prompt: usize, generated: usize, timing: &TimingSnapshot, reason: &'static str) {
@@ -8108,16 +8214,24 @@ fn finalize_turn_record(
     mut turn: TurnDelivery,
     delivery_failed: bool,
 ) {
-    let (eot_masked_greedy, eot_masked_sampled) = turn.sched_state.as_ref().map_or((0, 0), |st| {
-        let p = st.progress.lock().unwrap_or_else(|e| e.into_inner());
-        (p.eot_masked_greedy, p.eot_masked_sampled)
-    });
-    let (tool_fallbacks, tool_dropped) = turn.tool_tally(&cx.tk, &cx.sp);
+    let (eot_masked_greedy, eot_masked_sampled, header_draws, header_masked, marker_rewritten) =
+        turn.sched_state.as_ref().map_or((0, 0, 0, 0, 0), |st| {
+            let p = st.progress.lock().unwrap_or_else(|e| e.into_inner());
+            (p.eot_masked_greedy, p.eot_masked_sampled, p.tool_header_draws, p.tool_header_masked, p.tool_marker_rewritten)
+        });
+    let tool_tally = turn.tool_tally(&cx.tk, &cx.sp);
+    let (tool_fallbacks, tool_dropped) = (tool_tally.unparsed, u64::from(tool_tally.truncated));
     cx.live.eot_masked_greedy.fetch_add(eot_masked_greedy, Ordering::Relaxed);
     cx.live.eot_masked_sampled.fetch_add(eot_masked_sampled, Ordering::Relaxed);
     cx.live.eot_emitted.fetch_add(turn.eot_emitted, Ordering::Relaxed);
+    cx.live.tool_header_draws.fetch_add(header_draws, Ordering::Relaxed);
+    cx.live.tool_header_masked.fetch_add(header_masked, Ordering::Relaxed);
+    cx.live.tool_marker_rewritten.fetch_add(marker_rewritten, Ordering::Relaxed);
     cx.live.tool_call_parse_fallback.fetch_add(tool_fallbacks, Ordering::Relaxed);
     cx.live.tool_call_dropped_at_length.fetch_add(tool_dropped, Ordering::Relaxed);
+    cx.live.tool_call_unoffered_name.fetch_add(tool_tally.unoffered, Ordering::Relaxed);
+    cx.live.tool_call_malformed.fetch_add(tool_tally.malformed, Ordering::Relaxed);
+    cx.live.tool_call_dropped_at_marker.fetch_add(tool_tally.cut, Ordering::Relaxed);
     let shared_state = turn.sched_state.take();
     // Done already copied its snapshot. A return before Done (client gone, server shutdown, or an
     // error that never carried timing) closes the accountant under the fairness + dispatch-trace lock.
@@ -8207,7 +8321,7 @@ fn finalize_turn_record(
     // `finish_reason` is then null); the forced thinking close is marked as the server's.
     let output = (done_reached || !turn.toks.is_empty()).then(|| {
         let forced = think_forced_span.map(|(start, len)| (start, len, reply::SERVER_INSERTED_THINK_CLOSE));
-        reply::record_output(&cx.tk, &cx.sp, &turn.toks, turn.generation_finish_reason, forced)
+        reply::record_output(&cx.tk, &cx.sp, &turn.toks, turn.generation_finish_reason, forced, turn.tools.as_deref())
     });
     rec.record(crate::record::RecordEntry {
         schema_version: crate::record::SCHEMA_VERSION,
@@ -8270,6 +8384,7 @@ fn record_delivery(
     inflight: InflightTurnGuard<'_>,
     seq: u64,
     req: &Value,
+    tools: Option<Arc<crate::json_grammar::ToolCatalog>>,
     client_request_id: Option<&str>,
     endpoint: &'static str,
     start: Instant,
@@ -8277,6 +8392,9 @@ fn record_delivery(
     sched_state: Arc<JobOutputState>,
     respond_fn: impl FnOnce(&mut TurnDelivery) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    if let Some(t) = inflight.turn_arc() {
+        t.set_tools(tools.clone());
+    }
     let mut turn = TurnDelivery {
         replay_metrics: req.get("inky_replay_metrics").and_then(Value::as_bool) == Some(true),
         start,
@@ -8299,6 +8417,7 @@ fn record_delivery(
         toks: Vec::new(),
         eot_emitted: 0,
         sampling: inflight.turn_arc().and_then(|t| t.sampling()),
+        tools,
     };
     let result = respond_fn(&mut turn);
     let Some(recording) = inflight.take_and_claim() else {
@@ -8664,6 +8783,8 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         tenant_ns,
     );
     let sched_state = Arc::clone(&rx.state);
+    // `tool_catalog` (built above, checked against the grammar's bounds) serves the scheduler's grammar and the
+    // reply paths, which bind every call's name to it.
     let job = Job::new(
         seq,
         req_start,
@@ -8679,7 +8800,7 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         tx,
         permit,
     )
-    .with_tool_catalog(tool_catalog)
+    .with_tool_catalog(tool_catalog.clone())
     .with_think_cap(&cx.think_cap)
     .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, request_has_tools(req));
     if enqueue(cx, job).is_err() {
@@ -8688,7 +8809,7 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
         inflight.record_rejection(prompt_len, 503, "unavailable", Some(msg.into()), None, res.is_ok());
         return res;
     }
-    record_delivery(cx, inflight, seq, req, client_request_id, "/v1/chat/completions", req_start, prompt_len, sched_state, |turn| {
+    record_delivery(cx, inflight, seq, req, tool_catalog, client_request_id, "/v1/chat/completions", req_start, prompt_len, sched_state, |turn| {
         let res = chat_stream_or_reply(cx, stream, &model, seq, include_usage, rx, s, turn);
         if res.is_err() && s.response_timed_out() {
             turn.timed_out = true;
@@ -8878,7 +8999,7 @@ fn chat_stream_or_reply<W: ClientWrite + ?Sized>(
                 }
             }
             Ev::Done { prompt, cached, gen: ng, reason, timing } => {
-                let p = parse(&cx.tk, &sp, &gen);
+                let p = parse_with_tools(&cx.tk, &sp, &gen, turn.tools.as_deref());
                 let finish = if !p.calls.is_empty() {
                     "tool_calls"
                 } else if reason == "length" {
@@ -9188,6 +9309,8 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         tenant_ns,
     );
     let sched_state = Arc::clone(&rx.state);
+    // `tool_catalog` (built above, checked against the grammar's bounds) serves the scheduler's grammar and the
+    // reply paths, which bind every call's name to it.
     let job = Job::new(
         seq,
         req_start,
@@ -9203,7 +9326,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         tx,
         permit,
     )
-    .with_tool_catalog(tool_catalog)
+    .with_tool_catalog(tool_catalog.clone())
     .with_think_cap(&cx.think_cap)
     .with_no_thinking(no_thinking)
     .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, request_has_tools(req));
@@ -9213,7 +9336,7 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
         inflight.record_rejection(prompt_len, 503, "unavailable", Some(msg.into()), None, res.is_ok());
         return res;
     }
-    record_delivery(cx, inflight, seq, req, client_request_id, "/v1/messages", req_start, prompt_len, sched_state, |turn| {
+    record_delivery(cx, inflight, seq, req, tool_catalog, client_request_id, "/v1/messages", req_start, prompt_len, sched_state, |turn| {
         let res = messages_stream_or_reply(cx, stream, &model, seq, prompt_len, rx, s, turn);
         if res.is_err() && s.response_timed_out() {
             turn.timed_out = true;
@@ -9255,7 +9378,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
         s.flush()?;
         let ping_bytes = sse_text("ping", &json!({"type": "ping"})).into_bytes();
         let mut last_sse_write = Instant::now();
-        let mut bs = BlockStream::new(&cx.nonce, seq);
+        let mut bs = BlockStream::new(&cx.nonce, seq).with_tools(turn.tools.clone());
         let mut received = 0usize;
         loop {
             let ev = match rx.recv_timeout(poll_interval) {
@@ -9408,7 +9531,7 @@ fn messages_stream_or_reply<W: ClientWrite + ?Sized>(
                 }
             }
             Ev::Done { prompt, cached, gen: ng, reason, timing } => {
-                let content = anthropic_content(&cx.tk, &sp, &gen, &cx.nonce, seq);
+                let content = anthropic_content_with_tools(&cx.tk, &sp, &gen, &cx.nonce, seq, turn.tools.as_deref());
                 let calls: Vec<&str> = content.iter().filter_map(|block| block["name"].as_str()).collect();
                 let stop = anthropic_stop_reason(!calls.is_empty(), reason);
                 let reported_cached = if cx.cache_policy.hide_cached_tokens { 0 } else { cached };
@@ -14626,6 +14749,12 @@ mod tests {
                 "eot_masked_opportunities_sampled": 0,
                 "eot_selected_or_emitted": 0,
                 "tool_call_parse_fallback": 0,
+                "tool_header_draws": 0,
+                "tool_header_masked": 0,
+                "tool_marker_rewritten": 0,
+                "tool_call_unoffered_name": 0,
+                "tool_call_malformed": 0,
+                "tool_call_dropped_at_marker": 0,
                 "tool_call_dropped_at_length": 0,
             })
         );
@@ -19560,13 +19689,19 @@ mod tests {
             job,
         };
 
-        // Normal model header / thinking / text keeps GPU Gumbel active (`top_p == 1.0, top_k == 0`).
+        // Outside a message, GPU Gumbel stays active (`top_p == 1.0, top_k == 0`).
         assert!(active.uses_gpu_gumbel());
         active.commit_sampled_token(sp.msg_model, &sp, &vocab, tk.eos);
+        // The header of a request with tools is masked to offered names: no unmasked GPU Gumbel there.
+        assert!(!active.uses_gpu_gumbel(), "a masked tool header must bypass unmasked GPU Gumbel");
+        assert!(!active.uses_gpu_topk(), "stochastic top_k=0 header must keep the full CPU scan");
+        let saved_sampler = std::mem::replace(&mut active.sampler, Sampler::new(1.0, 64, 0.95, 0.0, 7));
+        assert!(active.uses_gpu_topk(), "a default top_k=64 header samples the filtered GPU top-k list");
+        active.sampler = saved_sampler;
         for tok in tk.encode("ping", false) {
             active.commit_sampled_token(tok, &sp, &vocab, tk.eos);
         }
-        assert!(active.uses_gpu_gumbel(), "header before <|content_invoke_tool_json|> keeps GPU Gumbel");
+        assert!(!active.uses_gpu_gumbel(), "header before <|content_invoke_tool_json|> stays masked");
 
         // Entering `<|content_invoke_tool_json|>` bypasses unmasked GPU Gumbel; stochastic top_k=0
         // falls back to CPU, while default top_k<=64 and greedy (including top_k=0) use GPU top-k.
@@ -19815,6 +19950,706 @@ mod tests {
             assert!(tvd < 0.03, "draft {d}: tvd {tvd:.4} {got:?} vs {want:?}");
             assert!(slip_end > (trials / 10) as usize, "draft {d}: the unmasked slip should emit the forbidden end");
         }
+    }
+
+    /// After a thinking cap's forced `<|end_message|><|message_model|>`, the model picks the header under the mask:
+    /// a strong unoffered name loses to the offered one, every refused top token is counted, and the count
+    /// reaches the turn's progress for `/health` (`tool_header_masked`).
+    #[test]
+    fn forced_thinking_close_then_masked_header_reaches_an_offered_tool_and_counts_refusals() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
+        let (cx, _) = admission_test_ctx(1);
+        let permit = cx.admission.try_acquire().unwrap();
+        let (out, _events) = job_events();
+        let req = json!({"tools": [
+            {"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "pong", "parameters": {"type": "object"}}},
+        ]});
+        let catalog = crate::json_grammar::ToolCatalog::from_request(&req).unwrap();
+        let job = Job::new(1, Instant::now(), vec![sp.msg_user, sp.end], 64, 0.0, 0, 1.0, 7, 0, 0.0, 0, out, permit)
+            .with_tool_catalog(Some(catalog.clone()));
+        let mut active = Active {
+            pf_end: 2,
+            n_past: 2,
+            cached: 0,
+            stitched: 0,
+            stitch_plans: VecDeque::new(),
+            gen: 0,
+            restoring_target: None,
+            timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+            sampler: Sampler::new(0.0, 0, 1.0, 0.0, 7),
+            draft_sampler: Sampler::draft(0.0, 0, 1.0, 0.0, 7),
+            think: ThinkBudget::new(1),
+            tool_grammar: Some(crate::json_grammar::ToolCallGrammar::new(catalog)),
+            pending: None,
+            emit_q: VecDeque::new(),
+            history: Vec::new(),
+            track_history: false,
+            job,
+        };
+        let b = |c: u8| tk.encode(std::str::from_utf8(&[c]).unwrap(), false)[0];
+        for t in [sp.msg_model, sp.c_think, b(b'h')] {
+            active.commit_sampled_token(t, &sp, &vocab, tk.eos);
+        }
+        // Thinking is at its budget: the next two draws are replaced by the forced close.
+        for _ in 0..2 {
+            active.commit_sampled_token(b(b'h'), &sp, &vocab, tk.eos);
+        }
+        assert_eq!(active.pending, Some(sp.msg_model));
+        let g = active.tool_grammar.as_ref().unwrap();
+        assert!(g.is_constrained(), "the header after a forced close is masked");
+        assert!(!active.uses_gpu_gumbel());
+        assert!(!active.next_token_unmasked(), "DSpark must not draft the header (verify eligibility, round stop)");
+
+        // The model wants `pingX` badly; `<|end_message|>` and `<|content_text|>` also outrank the name.
+        let mut logits = vec![-5.0f32; tk.vocab_len()];
+        logits[b(b'X') as usize] = 50.0;
+        logits[sp.end as usize] = 40.0;
+        logits[sp.c_think as usize] = 30.0;
+        for (i, c) in b"ping".iter().enumerate() {
+            logits[b(*c) as usize] = 10.0 - i as f32;
+        }
+        logits[sp.c_tool as usize] = 1.0;
+        let mut header = Vec::new();
+        loop {
+            let tok = active.sample_cpu_token(&logits, 0.0, &sp, &vocab).unwrap();
+            active.commit_sampled_token(tok, &sp, &vocab, tk.eos);
+            if tok == sp.c_tool {
+                break;
+            }
+            header.extend(tk.decode_bytes(tok));
+            assert!(header.len() <= 4, "header ran past every offered name: {header:?}");
+        }
+        assert_eq!(header, b"ping");
+        assert!(active.tool_grammar.as_ref().unwrap().is_in_json());
+        // Five header draws (p, i, n, g, marker), each with `X` on top.
+        let g = active.tool_grammar.as_ref().unwrap();
+        assert_eq!((g.header_draws(), g.header_masked()), (5, 5));
+        assert!(active.think.cap_tool_call, "the capped turn made a tool call");
+        active.sync_live_progress();
+        let progress = active.job.out.state.progress.lock().unwrap().clone();
+        assert_eq!(
+            (progress.tool_header_draws, progress.tool_header_masked, progress.tool_marker_rewritten),
+            (5, 5, 0),
+            "the counts reach the turn's progress, which /health sums"
+        );
+    }
+
+    /// An `Active` lane on a two-token prompt, for tests that drive the sampling and commit paths by hand. It
+    /// holds one of `cx`'s admission permits; the returned events keep its output channel open.
+    fn hand_driven_active(
+        cx: &Ctx,
+        sp: &Specials,
+        sampler: Sampler,
+        think: ThinkBudget,
+        grammar: Option<crate::json_grammar::ToolCallGrammar>,
+    ) -> (Active, JobEvents) {
+        let permit = cx.admission.try_acquire().unwrap();
+        let (out, events) = job_events();
+        let job = Job::new(1, Instant::now(), vec![sp.msg_user, sp.end], 4096, 1.0, 0, 1.0, 7, 0, 0.0, 0, out, permit);
+        let active = Active {
+            pf_end: 2,
+            n_past: 2,
+            cached: 0,
+            stitched: 0,
+            stitch_plans: VecDeque::new(),
+            gen: 0,
+            restoring_target: None,
+            timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+            draft_sampler: Sampler::draft(sampler.temp, sampler.top_k, sampler.top_p, 0.0, 7),
+            sampler,
+            think,
+            tool_grammar: grammar,
+            pending: None,
+            emit_q: VecDeque::new(),
+            history: Vec::new(),
+            track_history: false,
+            job,
+        };
+        (active, events)
+    }
+
+    fn ping_pong_grammar(sp: &Specials) -> crate::json_grammar::ToolCallGrammar {
+        crate::json_grammar::ToolCallGrammar::new(reply::tests::ping_pong_catalog()).with_marks(sp.span_marks())
+    }
+
+    /// A header draw is counted on both filtered paths, the GPU's top-k list and the CPU row, and marked as
+    /// refused exactly when the row's unmasked argmax (first index on a tie) is a token the mask refuses.
+    #[test]
+    fn header_draws_are_counted_on_the_top_k_list_and_on_the_cpu_row() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
+        let b = |c: u8| tk.encode(std::str::from_utf8(&[c]).unwrap(), false)[0];
+        let (cx, _) = admission_test_ctx(1);
+        let (mut active, _events) =
+            hand_driven_active(&cx, &sp, Sampler::new(0.0, 64, 0.95, 0.0, 7), ThinkBudget::new(0), Some(ping_pong_grammar(&sp)));
+        active.commit_sampled_token(sp.msg_model, &sp, &vocab, tk.eos);
+        let row = |hot: &[(u32, f32)]| {
+            let mut logits = vec![-5.0f32; tk.vocab_len()];
+            for &(t, x) in hot {
+                logits[t as usize] = x;
+            }
+            logits
+        };
+        let counts = |a: &Active| {
+            let g = a.tool_grammar.as_ref().unwrap();
+            (g.header_draws(), g.header_masked())
+        };
+        // (the row, the token drawn, whether the unmasked argmax was refused)
+        let cases = [
+            (row(&[(b(b'p'), 9.0), (b(b'X'), 3.0)]), b(b'p'), false),
+            (row(&[(b(b'p'), 3.0), (b(b'X'), 9.0)]), b(b'p'), true),
+            // A tie goes to the lower token id, as the unmasked draw would break it: `X` before `p`...
+            (row(&[(b(b'p'), 9.0), (b(b'X'), 9.0)]), b(b'p'), true),
+            // ...and `<|content_text|>`, which the mask allows, before `X`.
+            (row(&[(sp.c_text, 9.0), (b(b'X'), 9.0)]), sp.c_text, false),
+            (row(&[(sp.end, 9.0), (sp.c_tool, 8.0), (sp.c_text, 1.0)]), sp.c_text, true),
+        ];
+        let mut want = (0, 0);
+        for (i, (logits, tok, refused)) in cases.iter().enumerate() {
+            want = (want.0 + 1, want.1 + u64::from(*refused));
+            assert_eq!(active.sample_cpu_token(logits, 0.0, &sp, &vocab), Ok(*tok), "case {i}, CPU row");
+            assert_eq!(counts(&active), want, "case {i}, CPU row");
+            want = (want.0 + 1, want.1 + u64::from(*refused));
+            let (bad, top) = crate::sampler::topk_reference(logits);
+            let drawn = active.sample_topk_list(&top, logits.len(), bad, 0.0, &sp, &vocab);
+            assert_eq!(drawn, Ok(Some(*tok)), "case {i}, top-k list");
+            assert_eq!(counts(&active), want, "case {i}, top-k list");
+        }
+        // Outside the header nothing is counted, on either path.
+        active.commit_sampled_token(sp.c_text, &sp, &vocab, tk.eos);
+        let logits = row(&[(b(b'X'), 9.0)]);
+        let (bad, top) = crate::sampler::topk_reference(&logits);
+        assert_eq!(active.sample_cpu_token(&logits, 0.0, &sp, &vocab), Ok(b(b'X')));
+        assert_eq!(active.sample_topk_list(&top, logits.len(), bad, 0.0, &sp, &vocab), Ok(Some(b(b'X'))));
+        assert_eq!(counts(&active), want);
+    }
+
+    /// The tool marker cannot be committed away from an offered header by any path. The paths that filter (the
+    /// top-k list, the CPU row) never draw it there; a path that draws without the grammar (GPU Gumbel, a DSpark
+    /// verify round) has it rewritten in `observe_drawn_token`, which puts the turn back on the template.
+    #[test]
+    fn a_tool_marker_away_from_an_offered_header_is_never_committed_by_any_path() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
+        let b = |c: u8| tk.encode(std::str::from_utf8(&[c]).unwrap(), false)[0];
+        let marker_on_top = |also: &[(u32, f32)]| {
+            let mut logits = vec![-5.0f32; tk.vocab_len()];
+            logits[sp.c_tool as usize] = 50.0;
+            for &(t, x) in also {
+                logits[t as usize] = x;
+            }
+            logits
+        };
+
+        // The filtering paths, in a text message: the marker is refused, the text token under it is drawn.
+        let (cx, _) = admission_test_ctx(8);
+        let (mut filtered, _events) =
+            hand_driven_active(&cx, &sp, Sampler::new(0.0, 64, 0.95, 0.0, 7), ThinkBudget::new(0), Some(ping_pong_grammar(&sp)));
+        let logits = marker_on_top(&[(b(b'h'), 9.0)]);
+        let (bad, top) = crate::sampler::topk_reference(&logits);
+        for at in [&[][..], &[sp.msg_model, sp.c_text][..], &[b(b'h'), sp.end][..]] {
+            for &t in at {
+                filtered.commit_sampled_token(t, &sp, &vocab, tk.eos);
+            }
+            assert!(filtered.uses_gpu_topk() && filtered.next_token_unmasked(), "an ordinary state, after {at:?}");
+            assert_eq!(filtered.sample_cpu_token(&logits, 0.0, &sp, &vocab), Ok(b(b'h')));
+            assert_eq!(filtered.sample_topk_list(&top, logits.len(), bad, 0.0, &sp, &vocab), Ok(Some(b(b'h'))));
+        }
+        assert_eq!(filtered.tool_grammar.as_ref().unwrap().marker_rewrites(), 0, "a refused draw is not a rewrite");
+
+        // A maskless path: full-vocabulary sampling runs on the GPU, which knows nothing of the grammar.
+        let (mut a, _events) =
+            hand_driven_active(&cx, &sp, Sampler::new(1.0, 0, 1.0, 0.0, 7), ThinkBudget::new(0), Some(ping_pong_grammar(&sp)));
+        let mut committed = Vec::new();
+        // The scheduler commits whatever the GPU drew.
+        let gpu_draw = |a: &mut Active, raw: u32, committed: &mut Vec<u32>| {
+            assert!(a.uses_gpu_gumbel(), "the GPU draws this token");
+            a.commit_sampled_token(raw, &sp, &vocab, tk.eos);
+            committed.push(a.pending.unwrap());
+            a.pending.unwrap()
+        };
+        // In a masked state the lane draws on the CPU, through the mask.
+        let masked_draw = |a: &mut Active, logits: &[f32], committed: &mut Vec<u32>| {
+            assert!(!a.uses_gpu_gumbel() && !a.next_token_unmasked(), "a masked state");
+            let tok = a.sample_cpu_token(logits, 0.0, &sp, &vocab).unwrap();
+            a.commit_sampled_token(tok, &sp, &vocab, tk.eos);
+            committed.push(tok);
+            tok
+        };
+        // The reply opens with a bare marker: the next model message opens instead, and its header is masked.
+        assert_eq!(gpu_draw(&mut a, sp.c_tool, &mut committed), sp.msg_model);
+        let masked_draws = |a: &mut Active, want: &str, committed: &mut Vec<u32>| {
+            // The model reaches for the marker at every step, and in a header for `X` too (inside a JSON string
+            // `X` is ordinary text); the mask leaves it the scripted token.
+            let x = if want.starts_with('{') { -5.0 } else { 60.0 };
+            for c in want.bytes() {
+                let logits = marker_on_top(&[(b(b'X'), x), (b(c), 40.0)]);
+                assert_eq!(masked_draw(a, &logits, committed), b(c), "masked draw of {:?} in {want:?}", c as char);
+            }
+        };
+        masked_draws(&mut a, "ping", &mut committed);
+        // After an offered name the marker is drawn as usual.
+        assert_eq!(masked_draw(&mut a, &marker_on_top(&[]), &mut committed), sp.c_tool);
+        masked_draws(&mut a, r#"{"args":{}}"#, &mut committed);
+        assert_eq!(masked_draw(&mut a, &marker_on_top(&[(sp.end, 60.0)]), &mut committed), sp.end);
+        // A second call started with no message open, then a text message with the marker inside it.
+        assert_eq!(gpu_draw(&mut a, sp.c_tool, &mut committed), sp.msg_model);
+        assert_eq!(masked_draw(&mut a, &marker_on_top(&[(sp.c_text, 40.0)]), &mut committed), sp.c_text);
+        assert_eq!(gpu_draw(&mut a, b(b'h'), &mut committed), b(b'h'));
+        assert_eq!(gpu_draw(&mut a, sp.c_tool, &mut committed), sp.end, "inside a text message: the message ends");
+        assert_eq!(a.think.mode, 0, "the thinking budget saw the end of the message, not a tool body");
+        assert_eq!(gpu_draw(&mut a, sp.c_tool, &mut committed), sp.msg_model, "between messages: the next one opens");
+        masked_draws(&mut a, "pong", &mut committed);
+        assert_eq!(masked_draw(&mut a, &marker_on_top(&[]), &mut committed), sp.c_tool);
+        masked_draws(&mut a, r#"{"name":"pong","args":{"n":2}}"#, &mut committed);
+        assert_eq!(masked_draw(&mut a, &marker_on_top(&[(sp.end, 60.0)]), &mut committed), sp.end);
+        assert_eq!(gpu_draw(&mut a, sp.end_sampling, &mut committed), sp.end_sampling);
+
+        let g = a.tool_grammar.as_ref().unwrap();
+        assert_eq!(g.marker_rewrites(), 4);
+        a.sync_live_progress();
+        assert_eq!(a.job.out.state.progress.lock().unwrap().tool_marker_rewritten, 4, "published for /health");
+        // Two calls in one turn, both under offered names, and the tally is clean.
+        let cat = reply::tests::ping_pong_catalog();
+        let parsed = parse_with_tools(&tk, &sp, &committed, Some(&cat));
+        assert_eq!(parsed.calls, vec![("ping".to_string(), json!({})), ("pong".to_string(), json!({"n": 2}))]);
+        assert_eq!(parsed.text, "h");
+        assert_eq!(tool_call_tally(&tk, &sp, &committed, Some(&cat)), reply::ToolTally::default());
+
+        // A DSpark verify round commits through the same function: the marker is rewritten there too, and the
+        // changed token is what stops the round (`obs != raw_tok`).
+        let (mut v, _events) =
+            hand_driven_active(&cx, &sp, Sampler::new(1.0, 64, 0.95, 0.0, 7), ThinkBudget::new(0), Some(ping_pong_grammar(&sp)));
+        for t in [sp.msg_model, sp.c_text] {
+            v.commit_sampled_token(t, &sp, &vocab, tk.eos);
+        }
+        assert_eq!(v.observe_drawn_token(b(b'h'), &sp, &vocab, tk.eos), b(b'h'));
+        assert_eq!(v.observe_drawn_token(sp.c_tool, &sp, &vocab, tk.eos), sp.end);
+        // A forced thinking close discards the draw: nothing is rewritten or counted.
+        let (mut f, _events) =
+            hand_driven_active(&cx, &sp, Sampler::new(1.0, 0, 1.0, 0.0, 7), ThinkBudget::new(1), Some(ping_pong_grammar(&sp)));
+        for t in [sp.msg_model, sp.c_think, b(b'h'), b(b'h')] {
+            f.commit_sampled_token(t, &sp, &vocab, tk.eos);
+        }
+        assert!(f.think.is_forcing());
+        f.commit_sampled_token(sp.c_tool, &sp, &vocab, tk.eos);
+        assert_eq!(f.pending, Some(sp.msg_model), "the forced close's second token");
+        assert_eq!(f.tool_grammar.as_ref().unwrap().marker_rewrites(), 0);
+        // A request without tools has no grammar: nothing is masked or rewritten.
+        let (mut none, _events) =
+            hand_driven_active(&cx, &sp, Sampler::new(1.0, 0, 1.0, 0.0, 7), ThinkBudget::new(0), None);
+        assert!(none.next_token_unmasked());
+        none.commit_sampled_token(sp.c_tool, &sp, &vocab, tk.eos);
+        assert_eq!(none.pending, Some(sp.c_tool));
+    }
+
+    /// 60 turns of adversarial draws on every sampling path, each chosen as the scheduler chooses it: the GPU's
+    /// own draw (no grammar) where the lane samples there, the top-k list or the CPU row elsewhere, and DSpark
+    /// verify rounds of several tokens. The draws push the tool marker, unoffered names and stray message
+    /// markers. No committed turn holds a tool marker that does not follow an exactly offered name, and every
+    /// wire reading sends offered names only, with a clean tally, including turns with several calls.
+    #[test]
+    fn adversarial_draws_on_every_sampling_path_never_serve_an_unoffered_tool_name() {
+        use crate::json_grammar::{GrammarLimits, ToolCallGrammar, ToolCatalog, VocabBytes};
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let vocab = VocabBytes::from_tokenizer(&tk);
+        let n = tk.vocab_len();
+        let offered = ["ping", "pong", "p"];
+        let tools: Vec<Value> = offered
+            .iter()
+            .map(|name| json!({"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}))
+            .collect();
+        let catalog = ToolCatalog::from_request(&json!({ "tools": tools })).unwrap();
+        let b = |c: u8| tk.encode(std::str::from_utf8(&[c]).unwrap(), false)[0];
+        // What the adversary reaches for: the marker above all, message markers, and letters that spell offered
+        // names, their prefixes and other names.
+        let mut hot = vec![sp.c_tool; 6];
+        hot.extend([sp.msg_model, sp.msg_model, sp.msg_model, sp.c_text, sp.c_think, sp.end, sp.end]);
+        hot.extend(b"ppiinnggooXe".iter().map(|&c| b(c)));
+        let closers = [b(b'"'), b(b'}'), b(b':'), b(b','), b(b'{'), sp.end];
+        let stop = [tk.eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool];
+
+        let mut rng = 0x5EED_1234_ABCD_0001u64;
+        let mut next = move || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) as usize
+        };
+        let (mut calls, mut multi_call_turns, mut rewrites, mut draws, mut masked) = (0usize, 0usize, 0u64, 0u64, 0u64);
+        let (cx, _) = admission_test_ctx(1);
+        for trial in 0..60usize {
+            // GPU Gumbel, GPU greedy argmax, the top-k list, the CPU row.
+            let (temp, top_k, top_p) = [(1.0, 0, 1.0), (0.0, 0, 1.0), (1.0, 64, 0.95), (0.8, 0, 0.9)][trial % 4];
+            let think = if trial % 5 == 0 { ThinkBudget::new(3) } else { ThinkBudget::new(0) };
+            let grammar = ToolCallGrammar::new(catalog.clone())
+                .with_marks(sp.span_marks())
+                .with_limits(GrammarLimits::adversarial_test());
+            let (mut a, _events) =
+                hand_driven_active(&cx, &sp, Sampler::new(temp, top_k, top_p, 0.0, trial as u64), think, Some(grammar));
+            let mut committed: Vec<u32> = Vec::new();
+            while committed.len() < 300 && !committed.last().is_some_and(|t| stop.contains(t)) {
+                let mut logits: Vec<f32> = (0..n).map(|_| (next() % 1000) as f32 * 0.01).collect();
+                for _ in 0..3 {
+                    logits[hot[next() % hot.len()] as usize] += 20.0 + (next() % 10) as f32;
+                }
+                if a.tool_grammar.as_ref().unwrap().is_in_json() {
+                    // Let bodies finish, so turns hold completed calls.
+                    for &t in &closers {
+                        logits[t as usize] += 15.0;
+                    }
+                }
+                // The GPU's draw: the row's argmax with only the thinking ban applied, no grammar.
+                let gpu_raw = |a: &Active| {
+                    let ban = a.think.ban_token(&sp);
+                    let mut best = 0usize;
+                    for (i, &x) in logits.iter().enumerate() {
+                        if Some(i as u32) != ban && (Some(best as u32) == ban || x > logits[best]) {
+                            best = i;
+                        }
+                    }
+                    best as u32
+                };
+                if a.next_token_unmasked() && next() % 4 == 0 {
+                    // A verify round, as the scheduler commits one: draft tokens the grammar never saw.
+                    for _ in 0..4 {
+                        let raw = if next() % 2 == 0 { hot[next() % hot.len()] } else { gpu_raw(&a) };
+                        let obs = a.observe_drawn_token(raw, &sp, &vocab, tk.eos);
+                        committed.push(obs);
+                        if obs != raw || stop.contains(&obs) || !a.next_token_unmasked() {
+                            break;
+                        }
+                    }
+                    a.pending = committed.last().copied();
+                    continue;
+                }
+                let raw = if a.uses_gpu_gumbel() {
+                    gpu_raw(&a)
+                } else if a.uses_gpu_topk() {
+                    let (bad, top) = crate::sampler::topk_reference(&logits);
+                    match a.sample_topk_list(&top, n, bad, 0.0, &sp, &vocab).unwrap() {
+                        Some(tok) => tok,
+                        None => a.sample_cpu_token(&logits, 0.0, &sp, &vocab).unwrap(),
+                    }
+                } else {
+                    a.sample_cpu_token(&logits, 0.0, &sp, &vocab).unwrap()
+                };
+                a.commit_sampled_token(raw, &sp, &vocab, tk.eos);
+                committed.push(a.pending.unwrap());
+            }
+
+            // The committed turn: a tool marker only ever follows `<|message_model|>` and exactly an offered name.
+            for (i, _) in committed.iter().enumerate().filter(|(_, &t)| t == sp.c_tool) {
+                let open = committed[..i].iter().rposition(|&t| t == sp.msg_model);
+                let header: Option<Vec<u8>> = open.and_then(|j| {
+                    committed[j + 1..i].iter().map(|&t| vocab.non_special_bytes(t).map(<[u8]>::to_vec)).collect::<Option<Vec<_>>>()
+                }).map(|pieces| pieces.concat());
+                let named = header.as_deref().and_then(|h| std::str::from_utf8(h).ok()).is_some_and(|h| offered.contains(&h));
+                assert!(named, "trial {trial}: a tool marker at {i} follows {header:?}");
+            }
+            // The wire, read with the request's tools and without them (the grammar alone must hold).
+            let bound = parse_with_tools(&tk, &sp, &committed, Some(&catalog));
+            let loose = parse(&tk, &sp, &committed);
+            assert_eq!(loose.calls.len(), bound.calls.len(), "trial {trial}: no body needed dropping");
+            for (name, _) in bound.calls.iter().chain(&loose.calls) {
+                assert!(offered.contains(&name.as_str()), "trial {trial}: served {name:?}");
+            }
+            let content = anthropic_content_with_tools(&tk, &sp, &committed, "n", 1, Some(&catalog));
+            let uses: Vec<&str> = content.iter().filter_map(|c| c["name"].as_str()).collect();
+            assert_eq!(uses, bound.calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), "trial {trial}");
+            let mut bs = BlockStream::new("n", 1).with_tools(Some(catalog.clone()));
+            for &t in &committed {
+                bs.on_token(&tk, &sp, t);
+            }
+            bs.close_all();
+            assert_eq!(bs.calls, bound.calls.len(), "trial {trial}: the stream sends the same calls");
+            let tally = tool_call_tally(&tk, &sp, &committed, Some(&catalog));
+            assert_eq!((tally.unoffered, tally.malformed, tally.cut), (0, 0, 0), "trial {trial}");
+
+            calls += bound.calls.len();
+            multi_call_turns += usize::from(bound.calls.len() >= 2);
+            let g = a.tool_grammar.as_ref().unwrap();
+            rewrites += g.marker_rewrites();
+            draws += g.header_draws();
+            masked += g.header_masked();
+        }
+        // The run exercised what it claims to.
+        assert!(calls >= 60 && multi_call_turns >= 20, "{calls} calls, {multi_call_turns} turns with several");
+        assert!(rewrites >= 100, "{rewrites} markers rewritten on the maskless paths");
+        assert!(masked >= 100 && draws > masked, "{masked} of {draws} header draws refused their top token");
+    }
+
+    /// What the tool-header mask costs per draw against a 200,064-token vocabulary, for the ten short names an
+    /// agent really sends and for 64 and 256 tools whose names share their first 21 bytes: one candidate check, a
+    /// masked draw from the GPU's 65-entry top-k list, and the full-row fallback (every token of the row asked
+    /// about), beside the same row drawn with no grammar. Also the time to build the catalog.
+    /// Run with `--release -- --ignored --nocapture`; it reads the clock, so it is not a gate.
+    #[test]
+    #[ignore = "microbenchmark"]
+    fn bench_tool_header_mask_wide_catalog() {
+        use crate::json_grammar::{ToolCallGrammar, ToolCatalog, VocabBytes};
+        const V: usize = 200_064;
+        let sp = Specials {
+            end: 0,
+            msg_model: 1,
+            c_think: 2,
+            c_text: 3,
+            c_tool: 4,
+            end_sampling: 5,
+            msg_user: 7,
+            msg_system: 8,
+            msg_tool: 9,
+            c_xml: 10,
+            endoftext: None,
+        };
+        let eos = 6u32;
+        // 11 specials, the pieces names are written with, then fillers of 1 to 4 bytes over the names' alphabet.
+        let mut pieces: Vec<Vec<u8>> = ["mcp__workspace__tool_", "mcp", "__", "workspace", "tool", "_", "mcp__", "work", "space"]
+            .iter()
+            .map(|p| p.as_bytes().to_vec())
+            .collect();
+        pieces.extend((0..10).map(|d| d.to_string().into_bytes()));
+        pieces.extend((0..100).map(|d| format!("{d:02}").into_bytes()));
+        pieces.extend((b'a'..=b'z').map(|c| vec![c]));
+        let alphabet = b"mcp_workstlbaedgihfn0123456789";
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        while pieces.len() < V - 11 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let len = 2 + (x % 3) as usize;
+            pieces.push((0..len).map(|i| alphabet[((x >> (8 * i + 8)) % alphabet.len() as u64) as usize]).collect());
+        }
+        let mut entries: Vec<Option<&[u8]>> = vec![None; 11];
+        entries.extend(pieces.iter().map(|p| Some(p.as_slice())));
+        let vocab = VocabBytes::from_test_entries(&entries);
+        let tok = |piece: &str| 11 + pieces.iter().position(|p| p == piece.as_bytes()).unwrap() as u32;
+
+        let agent = ["bash", "edit", "glob", "grep", "read", "write", "task", "webfetch", "todowrite", "skill"];
+        let wide = |n: usize| (0..n).map(|i| format!("mcp__workspace__tool_{i:03}")).collect::<Vec<_>>();
+        let catalogs: Vec<(&str, Vec<String>, Vec<u32>)> = vec![
+            ("10 agent names", agent.iter().map(|s| s.to_string()).collect(), vec![tok("t")]),
+            ("64 head-identical", wide(64), vec![tok("mcp__workspace__tool_")]),
+            ("256 head-identical", wide(256), vec![tok("mcp__workspace__tool_")]),
+        ];
+        // A row with nothing far below its maximum, so the full-row draw asks the mask about every token.
+        let mut row: Vec<f32> = (0..V).map(|i| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f32 / (1u64 << 24) as f32 * 8.0).collect();
+        row[tok("mcp") as usize] = 9.0;
+        row[tok("t") as usize] = 9.5;
+        row[tok("0") as usize] = 10.0;
+        let (bad, top) = crate::sampler::topk_reference(&row);
+        let per = |began: Instant, n: usize| began.elapsed().as_nanos() as f64 / n as f64;
+
+        let (cx, _) = admission_test_ctx(1);
+        let lane = |grammar: Option<ToolCallGrammar>, sampler: Sampler| {
+            let permit = cx.admission.try_acquire().unwrap();
+            let (out, events) = job_events();
+            let job = Job::new(1, Instant::now(), vec![sp.msg_user, sp.end], 4096, 1.0, 0, 1.0, 7, 0, 0.0, 0, out, permit);
+            let active = Active {
+                pf_end: 2,
+                n_past: 2,
+                cached: 0,
+                stitched: 0,
+                stitch_plans: VecDeque::new(),
+                gen: 0,
+                restoring_target: None,
+                timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+                draft_sampler: Sampler::draft(1.0, 0, 1.0, 0.0, 7),
+                sampler,
+                think: ThinkBudget::new(0),
+                tool_grammar: grammar,
+                pending: None,
+                emit_q: VecDeque::new(),
+                history: Vec::new(),
+                track_history: false,
+                job,
+            };
+            (active, events)
+        };
+        // The same row with no grammar: what a full-row draw costs before any mask.
+        let reps = 8;
+        let (mut plain, _events) = lane(None, Sampler::new(0.8, 0, 0.9, 0.0, 1));
+        let began = Instant::now();
+        for _ in 0..reps {
+            std::hint::black_box(plain.sample_cpu_token(std::hint::black_box(&row), 0.0, &sp, &vocab).unwrap());
+        }
+        let plain_row = per(began, reps);
+        drop((plain, _events));
+        println!("tool-header mask, vocabulary {V}; full row with no grammar {:.2} ms", plain_row / 1e6);
+        println!("{:<20} {:<12} {:>12} {:>14} {:>14} {:>12}", "catalog", "header", "check ns", "top-k list ns", "full row ms", "build ms");
+        for (label, names, walk) in &catalogs {
+            let tools: Vec<Value> = names
+                .iter()
+                .map(|n| json!({"type": "function", "function": {"name": n, "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}))
+                .collect();
+            let req = json!({ "tools": tools });
+            let builds = 20;
+            let began = Instant::now();
+            for _ in 0..builds {
+                std::hint::black_box(ToolCatalog::from_request(std::hint::black_box(&req)));
+            }
+            let build = per(began, builds);
+            let catalog = ToolCatalog::from_request(&req).unwrap();
+            for (state, extra) in [("empty", &[][..]), ("shared head", walk.as_slice())] {
+                let mut g = ToolCallGrammar::new(catalog.clone());
+                for &t in [sp.msg_model].iter().chain(extra) {
+                    g.observe_token(t, &vocab, sp.msg_model, sp.c_think, sp.c_text, sp.c_tool, sp.end, sp.end_sampling, eos);
+                }
+                assert!(g.is_constrained());
+                // One candidate check, averaged over every token of the vocabulary.
+                let sweeps = 3;
+                let mut allowed = 0usize;
+                let began = Instant::now();
+                for _ in 0..sweeps {
+                    for t in 0..V as u32 {
+                        allowed += usize::from(g.allows_token(std::hint::black_box(t), &vocab, sp.end));
+                    }
+                }
+                let check = per(began, sweeps * V);
+                assert!(allowed > 0);
+                // A masked draw from the GPU's top-k list.
+                let mut sampler = Sampler::new(0.8, 64, 0.95, 0.0, 1);
+                let draws = 2000;
+                let began = Instant::now();
+                for _ in 0..draws {
+                    let drawn = sampler.sample_next_filtered_from_topk(&top, V, bad, None, 0.0, |id| g.allows_token(id, &vocab, sp.end));
+                    std::hint::black_box(drawn.unwrap());
+                }
+                let list = per(began, draws);
+                // The full-row fallback, as the lane runs it (the mask, the draw and the header count).
+                let (mut a, _events) = lane(Some(g.clone()), Sampler::new(0.8, 0, 0.9, 0.0, 1));
+                let began = Instant::now();
+                for _ in 0..reps {
+                    std::hint::black_box(a.sample_cpu_token(std::hint::black_box(&row), 0.0, &sp, &vocab).unwrap());
+                }
+                let full = per(began, reps);
+                println!("{label:<20} {state:<12} {check:>12.1} {list:>14.0} {:>14.2} {:>12.3}", full / 1e6, build / 1e6);
+            }
+        }
+    }
+
+    /// The four wire paths, through their routes: a chat reply, a chat SSE stream, an Anthropic message and an
+    /// Anthropic SSE stream each receive a turn of eight tool bodies, most of them off the template (no header,
+    /// a stale header, an unoffered name, a body contradicting its header), as if every mask had failed. Each
+    /// client is sent the four calls that bind to an offered name and nothing else, and `/health` counts the
+    /// rest.
+    #[test]
+    fn every_route_sends_only_offered_tool_names_and_health_counts_the_rest() {
+        let (mut cx, jrx) = admission_test_ctx(2);
+        cx.ctx = 4096;
+        let cx = Arc::new(cx);
+        let turn = reply::tests::off_template_tool_turn(&cx.tk, &cx.sp);
+        let n_turns = 4;
+        let scheduler = std::thread::spawn({
+            let turn = turn.clone();
+            move || {
+                for _ in 0..n_turns {
+                    let job = jrx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(job.tool_catalog.is_some(), "the request's tools reach the scheduler");
+                    for &t in &turn {
+                        job.out.send(Ev::Tok(t)).unwrap();
+                    }
+                    let done =
+                        Ev::Done { prompt: job.toks.len(), cached: 0, gen: turn.len(), reason: "stop", timing: Default::default() };
+                    job.out.send(done).unwrap();
+                }
+            }
+        });
+        let want = json!([["ping", {"n": 1}], ["pong", {"n": 4}], ["ping", {"n": 5}], ["pong", {"n": 8}]]);
+        let body_of = |out: Vec<u8>| {
+            let text = String::from_utf8(out).unwrap();
+            text[text.find("\r\n\r\n").unwrap() + 4..].to_string()
+        };
+        let sse_data = |body: &str| -> Vec<Value> {
+            body.lines().filter_map(|l| l.strip_prefix("data: ")).filter_map(|d| serde_json::from_str(d).ok()).collect()
+        };
+        let chat_calls = |calls: &Value| -> Value {
+            calls
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    let f = &c["function"];
+                    json!([f["name"], serde_json::from_str::<Value>(f["arguments"].as_str().unwrap()).unwrap()])
+                })
+                .collect()
+        };
+        let chat_tools = json!([
+            {"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "pong", "parameters": {"type": "object"}}},
+        ]);
+        let chat_req = |stream: bool| json!({"max_tokens": 1024, "stream": stream, "tools": chat_tools, "messages": [{"role": "user", "content": "go"}]});
+
+        // Chat, whole reply.
+        let mut out = Vec::new();
+        chat(&cx, &chat_req(false), &mut out).unwrap();
+        let reply: Value = serde_json::from_str(&body_of(out)).unwrap();
+        let choice = &reply["choices"][0];
+        assert_eq!(chat_calls(&choice["message"]["tool_calls"]), want, "{reply}");
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(choice["message"]["content"], "hi");
+
+        // Chat, SSE.
+        let mut out = Vec::new();
+        chat(&cx, &chat_req(true), &mut out).unwrap();
+        let events = sse_data(&body_of(out));
+        let streamed: Vec<&Value> = events.iter().map(|e| &e["choices"][0]["delta"]["tool_calls"]).filter(|c| c.is_array()).collect();
+        assert_eq!(streamed.len(), 1, "the calls go out in one chunk");
+        assert_eq!(chat_calls(streamed[0]), want);
+        assert!(events.iter().any(|e| e["choices"][0]["finish_reason"] == "tool_calls"));
+
+        let anthropic_tools = json!([
+            {"name": "ping", "input_schema": {"type": "object"}},
+            {"name": "pong", "input_schema": {"type": "object"}},
+        ]);
+        let messages_req = |stream: bool| json!({"max_tokens": 1024, "stream": stream, "tools": anthropic_tools, "messages": [{"role": "user", "content": "go"}]});
+
+        // Anthropic, whole message: `tool_use` blocks.
+        let mut out = Vec::new();
+        messages(&cx, &messages_req(false), &mut out).unwrap();
+        let reply: Value = serde_json::from_str(&body_of(out)).unwrap();
+        let uses: Value = reply["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == "tool_use")
+            .map(|c| json!([c["name"], c["input"]]))
+            .collect();
+        assert_eq!(uses, want, "{reply}");
+        assert_eq!(reply["stop_reason"], "tool_use");
+
+        // Anthropic, SSE: each `tool_use` block's start names it, its delta carries the input.
+        let mut out = Vec::new();
+        messages(&cx, &messages_req(true), &mut out).unwrap();
+        let events = sse_data(&body_of(out));
+        let mut streamed = Vec::new();
+        let mut name = Value::Null;
+        for e in &events {
+            if e["content_block"]["type"] == "tool_use" {
+                name = e["content_block"]["name"].clone();
+            } else if e["delta"]["type"] == "input_json_delta" {
+                let input: Value = serde_json::from_str(e["delta"]["partial_json"].as_str().unwrap()).unwrap();
+                streamed.push(json!([name.take(), input]));
+            }
+        }
+        assert_eq!(Value::Array(streamed), want);
+        assert!(events.iter().any(|e| e["delta"]["stop_reason"] == "tool_use"));
+
+        scheduler.join().unwrap();
+        // Per turn: bodies 2, 3, 6 and 7 name nothing offered and are dropped; calls 4 and 5 are sent bound
+        // past the model's own text.
+        let health: Value = serde_json::from_str(&health_body(&cx)).unwrap();
+        assert_eq!(health["tool_call_unoffered_name"], 4 * n_turns);
+        assert_eq!(health["tool_call_malformed"], 2 * n_turns);
+        assert_eq!(health["tool_call_dropped_at_marker"], 0);
+        assert_eq!(health["tool_call_parse_fallback"], 0);
     }
 
     #[test]
@@ -26168,7 +27003,7 @@ mod tests {
             let stop = stop_tokens(&sp, eos);
             let mut reason = "length";
             for t in raw {
-                if active.tool_grammar.as_ref().is_some_and(|g| g.is_in_json()) {
+                if active.tool_grammar.as_ref().is_some_and(|g| g.is_constrained()) {
                     assert!(active.tool_grammar.as_ref().unwrap().allows_token(t, &vocab, sp.end), "grammar must allow {t}");
                 }
                 active.commit_sampled_token_live(t, &sp, &vocab, eos, &live);

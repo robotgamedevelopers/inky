@@ -25,10 +25,16 @@ fi
 
 # TLC_ONLY=<modules> runs only the checks of those modules; TLC_EXCEPT=<modules> runs every other check (comma lists).
 # TLC_NIGHTLY_ONLY=1 selects only the slow nightly checks (PrefixTree, StartTails3) and PrefixTree trace mutants.
+# TLC_NAMES=<checks> runs only the named checks, TLC_EXCEPT_NAMES=<checks> leaves the named checks out (comma lists of
+# check names, the first word after check). TLC_CHECK_WORKERS (default 1) is the TLC -workers of every check, so a
+# heavy check alone in a CI job can use the whole runner.
 # scripts/check-tla.sh splits its layout part this way into parallel CI jobs. A selection that runs nothing, or names
-# a module with no check, fails.
+# a module or check that does not exist, fails.
 only=${TLC_ONLY:-} except=${TLC_EXCEPT:-} nightly_only=${TLC_NIGHTLY_ONLY:-} ran=0
-seen=,
+only_names=${TLC_NAMES:-} except_names=${TLC_EXCEPT_NAMES:-}
+check_workers=${TLC_CHECK_WORKERS:-1}
+[[ $check_workers =~ ^[1-9][0-9]*$ ]] || { echo >&2 "run_tlc.zsh: TLC_CHECK_WORKERS must be a positive integer"; exit 1; }
+seen=, seen_names=,
 queue=()
 
 now() { perl -MTime::HiRes=time -e 'print time'; }
@@ -103,7 +109,7 @@ prepare_verify_window_trace() {
 # $output/NAME.result, which exists only when the run gave exactly the expected result.
 run_one() {
     local name=$1 module=$2 expected=$3 kind=$4 log="$output/$1.log"
-    local specdir=$root config=$name workers=1
+    local specdir=$root config=$name workers=$check_workers
     if [[ $name = PrefixTreeNightly ]]; then workers=${TLC_WORKERS:-1}; fi
     if [[ $expected = - ]]; then expected=; fi
     if [[ $module = PrefixTreeTrace || $module = InBlockTrace || $module = Kv4LayoutTrace || $module = VerifyWindowRingTrace ]]; then
@@ -226,7 +232,11 @@ if [[ $mode = one ]]; then run_one "${@:2}"; exit 0; fi
 
 select_check() {
     local name=$1 module=$2 expected=${3:-} kind=${4:-invariant}
+    seen_names="$seen_names$name,"
     if [[ -n $only && ",$only," != *",$module,"* ]] || [[ -n $except && ",$except," == *",$module,"* ]]; then
+        return 0
+    fi
+    if [[ -n $only_names && ",$only_names," != *",$name,"* ]] || [[ -n $except_names && ",$except_names," == *",$name,"* ]]; then
         return 0
     fi
     ran=$(( ran + 1 )); seen="$seen$module,"
@@ -472,6 +482,10 @@ check ThinkCapBridgeCounted ThinkCap BridgeCountedAsNeither
 check ThinkCapEagerClamp ThinkCap ClampCountedOnlyOnThinking
 check ThinkCapToolWithoutHit ThinkCap CapHitOnlyOnContinuedThinking
 check ThinkCapCloseNoMsgModel ThinkCap GrammarHeaderOnCloseDone
+check ThinkCapRewriteReach ThinkCap NoRewriteThenToolReached
+check ThinkCapPre224 ThinkCap ToolHeaderOffered
+check ThinkCapNoMarkerRewrite ThinkCap ToolHeaderOffered
+check ThinkCapNoHeaderMask ThinkCap HeaderIsNamePrefix
 # Spill write-behind (src/serve/block_cache.rs queue_spill .. commit_pending_spill, src/spill/writer.rs): the
 # scheduler pins, queues and never waits; the writer reads only pinned blocks.
 check SpillWriteBehind SpillWriteBehind
@@ -499,7 +513,14 @@ check PoolPreemptResumeUnchecked PoolPreempt NoRequestFailed
 check PoolPreemptIgnoreClient PoolPreempt EscapeOnlyAtLivelock
 check PoolPreemptStitchDefer PoolPreempt NoFalseDeferral
 
-(( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
+(( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NAMES=$only_names TLC_EXCEPT_NAMES=$except_names TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
+for names_var in "$only_names" "$except_names"; do
+    [[ -n $names_var ]] || continue
+    IFS=, read -r -a requested_names <<< "$names_var"
+    for n in "${requested_names[@]}"; do
+        [[ $seen_names = *",$n,"* ]] || { echo >&2 "run_tlc.zsh: TLC_NAMES or TLC_EXCEPT_NAMES names $n, which is no check"; exit 1; }
+    done
+done
 if [[ -n $only ]]; then
     IFS=, read -r -a requested <<< "$only"
     for module in "${requested[@]}"; do

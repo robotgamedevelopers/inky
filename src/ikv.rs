@@ -30,7 +30,9 @@ use std::time::Instant;
 
 #[cfg(all(unix, standalone_blocks))]
 use crate::libc;
-#[cfg(unix)]
+// Only set_nocache (macOS F_NOCACHE) takes a raw fd; on Linux the import would be unused, and the trace checks
+// build this file with -D warnings there.
+#[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};

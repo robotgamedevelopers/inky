@@ -8,21 +8,29 @@ proof of GPU arithmetic or wall-clock timing.
 Run on a designated Linux or Apple Silicon M5 bench, never a laptop.
 Every check, `.cfg` file, trace script, and mutation is verified by
 `scripts/check-tla-tiers.sh` (and `scripts/check-tla-tiers.sh --self-test`) to run in
-**exactly one** part of the nightly tier, and none per pull request (`157` checks and mutants: `0` per pull
-request, `157` nightly). Pull-request CI runs unit tests and a smoke test only (Glenn, 2026-11-25); all TLA+ runs in
-`.github/workflows/nightly.yml` on the fleet's self-hosted runners:
+**exactly one** part of exactly one tier (`247` checks and mutants: `205` per pull request, `42` nightly). The code is
+bound to the model or the model does not count (Glenn): the per-pull-request tier, `.github/workflows/tla.yml`, runs on
+every pull request and every push to `main` and `sprint-bench/fast`, on GitHub-hosted Linux runners, one job of two
+minutes or less per part; only the exhaustive models too slow for that run in `.github/workflows/nightly.yml` on the
+fleet's self-hosted runners:
 
-- **Nightly `tla` matrix (Linux fleet hosts)**:
-  - `scripts/check-tla.sh memmode` — `specs/memmode/MemMode.tla` (`1` positive + `9` reversed witnesses, including temporal liveness `UnfairRestart`), plus `scripts/check-tla-tiers.sh` and `--self-test`.
-  - `scripts/check-tla.sh blocks` — `specs/run_tlc.zsh` non-grouped matrix checks (`66` runs across `PrefixTree`, `PrefixTreeTrace`, `BlockLayout`, `SlabWord`, `BlockedSlab`, `VecAlloc`, `VerifyRollback`, `KvDiskTier`, `SwaRing`, `SpanPins`, `StartTails`, `InBlock`, `InBlockTrace`).
-  - `scripts/check-tla.sh grouped` — `specs/run_tlc.zsh` grouped matrix checks (`19` runs across `GroupedLayout`, `PoisonGate`, `ScratchTail`).
-  - `scripts/check-tla.sh traces` — all seven CPU-only trace-conformance scripts in parallel (`check-memmode-traces.sh`, `check-blockbook-traces.sh`, `check-cache-traces.sh`, `check-scheduler-traces.sh`, `check-poisongate-traces.sh`, `check-serve-step-traces.sh`, `check-serve-cache-traces.sh`), each pinning every single-line Rust mutation to the exact TLA+ invariant or action property it violates.
+- **Per pull request, `tla` matrix (`.github/workflows/tla.yml`)**:
+  - `scripts/check-tla.sh memmode` — `specs/memmode/MemMode.tla` (`1` positive + `12` reversed witnesses, including temporal liveness `UnfairRestart`).
+  - `scripts/check-tla.sh grouped` — the `GroupedLayout`, `PoisonGate`, `ScratchTail` and `SplitArena` checks of `specs/run_tlc.zsh`.
+  - `scripts/check-tla.sh blocks-layout` — the `BlockLayout`, `KvStitch`, `StartTails`, `BlockedSlab` and `SlabWord` checks.
+  - `scripts/check-tla.sh blocks-wide` — the `PrefixTree` and `SparseTopk` checks, less the heavy models.
+  - `scripts/check-tla.sh blocks-bypass` — the `ServeStepBypass` checks and reversed witnesses, less the heavy models.
+  - `scripts/check-tla.sh blocks-thinkcap` — the `ThinkCap` checks and reversed witnesses (with #224's tool-call header mask).
+  - `scripts/check-tla.sh model-NAME` — one heavy model alone with a TLC worker per core (`PrefixTreeFast`, `PrefixTreeEvictFast`, `ServeStepBypassW3`, `SparseTopk4`, `CardStartLease`).
+  - `scripts/check-tla.sh blocks` — every other `specs/run_tlc.zsh` check; a new model lands here.
+  - `scripts/check-tla.sh trace-NAME` — one CPU-only trace-conformance script per job (`memmode`, `blockbook`, `cache`, `scheduler`, `poisongate`, `serve-step`, `serve-cache`, `serve-ownership`, `sparsetopk`, `kv-stitch`), each pinning every single-line Rust mutation to the exact TLA+ invariant or action property it violates.
+  - `tla-tiers` — `scripts/check-tla-tiers.sh` and `--self-test`.
 - **Nightly `tla-layout-nightly` (M5 Mac) and `tla-scheduler` (Linux fleet host) jobs, `TLA_NIGHTLY=1`**:
   - `scripts/check-tla.sh layout-nightly` — exhaustive `PrefixTreeNightly` (`2` slots, up to `3` sealed nodes), simulated 21-node `PrefixTree` (`256` traces x `128` steps), three `src/prefix.rs` trace mutants (`no-evict`, `full-match`, `ref-leak`), and `StartTails3` (`Capacity = 3` per kind).
   - `scripts/check-tla.sh scheduler` (`specs/run_cache_scheduler.sh`) — `30` exhaustive `CacheScheduler` runs (`11` positive safety + liveness + action-property configs and `19` reversed witnesses; `-Xmx8g` on Linux).
 
-With Java 21 and the pinned `v1.8.0` `tla2tools.jar`
-(`fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713`):
+With Java 21 and the pinned `tla2tools.jar` (tlaplus build `bc1b506`, fetched from this repository's
+`tla-tools-fdffef24` release; `fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713`):
 
 ```sh
 TLA_JAR_CACHE=~/.cache/inky-tla sh scripts/check-tla.sh

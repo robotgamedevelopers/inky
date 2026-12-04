@@ -243,8 +243,12 @@ inline float tg_max(float v, threadgroup float * sh, ushort sg, ushort lane, ush
 }
 
 // "last threadgroup done" detection: every TG bumps a device counter after its writes; the TG that observes
-// count == total-1 knows all others finished (device-scope seq_cst fences make their writes visible) and resets it.
-// `mem_device | mem_threadgroup` at exit ensures non-zero threads in the winning TG acquire other TGs' device writes.
+// count == total-1 is the last to arrive, and resets the counter. The counter and the device-scope fences order the
+// arrivals, but they do not by themselves make other TGs' plain device stores visible: device memory is coherent only
+// within a threadgroup unless the pointer is `coherent(device)`. Every value one TG stores and the last one reads must
+// therefore go through a `coherent(device)` pointer on both sides. Plain pointers race: on the M3 Ultra the last TG of
+// `k_ctrl_apply` read whole 32-channel blocks as their stale zeros and wrote them back over the fresh values, so
+// single-stream decode logits differed from run to run (KL up to 30).
 inline bool last_tg(device atomic_uint * ctr, uint total, ushort tid, threadgroup uint * flag) {
     threadgroup_barrier(mem_flags::mem_device);
     if (tid == 0) {
@@ -681,8 +685,8 @@ struct Seg {
 struct MvArgs { uint nseg; float eps; uint post, ctr; uint bias_off, sel_off; float wscale; uint pad; Seg seg[12]; };
 
 // top-k over NEXP router logits (sigmoid scores + selection bias), normalized weights * wscale. one simdgroup.
-inline void topk_sg(device float * A, device const uchar * PB, uint logits_off, uint bias_off, uint sel_off, float wscale, ushort lane) {
-    device const float * lg = A + logits_off;
+inline void topk_sg(coherent(device) device float * A, device const uchar * PB, uint logits_off, uint bias_off, uint sel_off, float wscale, ushort lane) {
+    coherent(device) device const float * lg = A + logits_off;
     device const float * bias = (device const float *) (PB + bias_off);
     float pr[4], sel[4];
     for (int i = 0; i < 4; i++) {
@@ -715,7 +719,8 @@ inline void topk_sg(device float * A, device const uchar * PB, uint logits_off, 
 #define MV_NR  2
 #define MV_ROWS (MV_NSG * MV_NR)
 
-inline void mv_epilogue(constant Seg & S, uint row, float y, device float * A, device float * CS, device const uchar * PB) {
+template <typename AP>
+inline void mv_epilogue(constant Seg & S, uint row, float y, AP A, device float * CS, device const uchar * PB) {
     if (S.epi == 0) { A[S.out_off + row] = y; return; }
     // post short-conv (static taps) over channel `row` (S.epi == 2: dry-state, read CS without updating)
     device float * h = CS + S.cs_off + row * 3;
@@ -754,11 +759,15 @@ kernel void k_mv(device const uchar * W [[buffer(0)]], device const uchar * PB [
     else dot_bf16<MV_NR>(wp, S.K, x, lane, sumf);
     for (int rr = 0; rr < MV_NR; rr++) {
         const float y = simd_sum(sumf[rr]);
-        if (lane == 0 && row0 + rr < S.nrows) mv_epilogue(S, row0 + rr, y, A, CS, PB);
+        if (lane == 0 && row0 + rr < S.nrows) {
+            // post == 1: the last threadgroup reads every row, so they are stored device-coherent (see last_tg)
+            if (args.post == 1) mv_epilogue(S, row0 + rr, y, (coherent(device) device float *) A, CS, PB);
+            else mv_epilogue(S, row0 + rr, y, A, CS, PB);
+        }
     }
     }
     if (args.post == 1 && last_tg(CTR + args.ctr, ntg, sg * 32 + lane, &flag) && sg == 0)
-        topk_sg(A, PB, args.seg[0].out_off, args.bias_off, args.sel_off, args.wscale, lane);
+        topk_sg((coherent(device) device float *) A, PB, args.seg[0].out_off, args.bias_off, args.sel_off, args.wscale, lane);
 }
 
 // k_mv over the same weights for nv.x vectors at a stride of nv.y floats (the lanes of a decode batch): each weight row
@@ -790,12 +799,16 @@ kernel void k_mvb(device const uchar * W [[buffer(0)]], device const uchar * PB 
             else dot_bf16<MV_NR>(wp, S.K, x, lane, sumf);
             for (int rr = 0; rr < MV_NR; rr++) {
                 const float y = simd_sum(sumf[rr]);
-                if (lane == 0 && row0 + rr < S.nrows) A[S.out_off + v * nv.y + row0 + rr] = y;
+                if (lane == 0 && row0 + rr < S.nrows) {
+                    // post == 1: the last threadgroup reads every row, so they are stored device-coherent (see last_tg)
+                    if (args.post == 1) ((coherent(device) device float *) A)[S.out_off + v * nv.y + row0 + rr] = y;
+                    else A[S.out_off + v * nv.y + row0 + rr] = y;
+                }
             }
         }
     }
     if (args.post == 1 && last_tg(CTR + args.ctr, ntg, sg * 32 + lane, &flag) && sg == 0)
-        for (uint v = 0; v < nv.x; v++) topk_sg(A, PB, args.seg[0].out_off + v * nv.y, args.bias_off, args.sel_off + v * nv.y, args.wscale, lane);
+        for (uint v = 0; v < nv.x; v++) topk_sg((coherent(device) device float *) A, PB, args.seg[0].out_off + v * nv.y, args.bias_off, args.sel_off + v * nv.y, args.wscale, lane);
 }
 
 // mv_epilogue for one lane, after k_mvb wrote the raw projection y to out_off: the post short-conv over each channel
@@ -822,8 +835,9 @@ struct CtrlJob { uint u_off, m_off, d_off, out_off, gain_off, forget_off, res_ou
 struct CtrlArgs { uint nC; uint tstride; uint pad1, pad2; CtrlJob job[4]; };
 
 // out = u*(1 - tanh(F.g)) + tanh(G.g)*m ; G,F: E x 64 bf16. 8 lanes per channel; 256-thread TG = 32 channels.
-// writes per-TG partial sum of squares of out to ss_off[tg] (for a downstream RMSNorm).
-kernel void k_ctrl_apply(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant CtrlArgs & a [[buffer(5)]],
+// writes per-TG partial sum of squares of out to ss_off[tg] (for a downstream RMSNorm). The last threadgroup reads every
+// threadgroup's partial and output and rescales the outputs in place, so A is coherent(device) (see last_tg).
+kernel void k_ctrl_apply(device const uchar * PB [[buffer(1)]], coherent(device) device float * A [[buffer(2)]], constant CtrlArgs & a [[buffer(5)]],
                          device atomic_uint * CTR [[buffer(7)]], uint3 tg [[threadgroup_position_in_grid]], uint3 ntg [[threadgroups_per_grid]],
                          ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float sh[32];
@@ -1144,7 +1158,9 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const AttnArgs keys = a;
     attn_split<true>(PB, A, KV, keys, work, sink, sp, g, p_lo, p_hi, split_start, p1, 0u, tid, sg, lane);
-    // the last split of this kv group combines all splits (+ the zero-logit sink) and applies the sigmoid gate
+    // the last split of this kv group combines all splits (+ the zero-logit sink) and applies the sigmoid gate.
+    // NOT race-free: the partials are plain device stores (see last_tg). Only the dev switch INK_FUSE_COMB reaches it
+    // (every engine path defaults to the separate combine, and serve refuses the switch).
     threadgroup uint flag;
     if ((a.pad & 1u) == 0u && last_tg(CTR + a.ctr + g, a.nsplit, tid, &flag)) {
         for (int h = 0; h < 3; h++) {

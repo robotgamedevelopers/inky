@@ -240,7 +240,7 @@ class ReleaseCiTests(unittest.TestCase):
                 for step in job["steps"]:
                     self.assertNotIn("apt-get", step.get("run", ""), f"{wf_name} job {key} installs packages")
             self.assertIn("robotgamedevelopers/inky", wf_jobs["guard"]["steps"][0]["run"])
-        expected = {"guard": hosted, "queue-watch": hosted, "sprint-bench-fast": hosted, "go": linux, "tla": linux,
+        expected = {"guard": hosted, "queue-watch": hosted, "sprint-bench-fast": hosted, "go": linux,
                     "tla-scheduler": linux, "m5-online-check": linux,
                     "release-cpu": m5, "unit-extras": m5, "tla-layout-nightly": m5, "m5-full": m5}
         self.assertEqual({k: j["runs-on"] for k, j in nightly_jobs.items()}, expected)
@@ -254,7 +254,23 @@ class ReleaseCiTests(unittest.TestCase):
         self.assertEqual(fast["if"], "github.event_name == 'schedule'")
         self.assertIn("gh workflow run nightly.yml --repo \"$GITHUB_REPOSITORY\" --ref sprint-bench/fast",
                       "\n".join(step.get("run", "") for step in fast["steps"]))
-        self.assertEqual(nightly_jobs["tla"]["strategy"]["matrix"]["part"], ["memmode", "blocks", "grouped", "traces"])
+        # Every per-pull-request TLA part runs GitHub-hosted on every pull request and every push to main and
+        # sprint-bench/fast, with no branch filter on pull_request.
+        tla_doc = workflow(ROOT / ".github/workflows/tla.yml")
+        tla_on = tla_doc["on"] if "on" in tla_doc else tla_doc["true"]
+        self.assertEqual(tla_on["push"], {"branches": ["main", "sprint-bench/fast"]})
+        self.assertIn("pull_request", tla_on)
+        self.assertFalse(tla_on["pull_request"])
+        for key, job in tla_doc["jobs"].items():
+            self.assertEqual(job["runs-on"], hosted, f"tla.yml job {key} must run GitHub-hosted")
+            self.assertLessEqual(job["timeout-minutes"], 5, f"tla.yml job {key} has more than a short-job budget")
+        parts = tla_doc["jobs"]["tla"]["strategy"]["matrix"]["part"]
+        for part in ("memmode", "blocks", "blocks-layout", "blocks-wide", "blocks-bypass", "blocks-thinkcap", "grouped", "trace-memmode", "trace-serve-step",
+                     "trace-poisongate", "model-PrefixTreeEvictFast"):
+            self.assertIn(part, parts)
+        self.assertNotIn("traces", parts)
+        self.assertIn("scripts/check-tla-tiers.sh --self-test",
+                      "\n".join(step.get("run", "") for step in tla_doc["jobs"]["tla-tiers"]["steps"]))
         go = nightly_jobs["go"]["steps"]
         self.assertTrue(any("go test -race ./servecheck" in step.get("run", "")
                             and step.get("working-directory") == "tests" for step in go))
@@ -290,7 +306,7 @@ class ReleaseCiTests(unittest.TestCase):
         import re
         sha_pin = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
         workflows = ROOT / ".github/workflows"
-        for wf_name in ("ci.yml", "nightly.yml", "dependency-audit.yml", "release.yml", "runner-trust.yml"):
+        for wf_name in ("ci.yml", "nightly.yml", "tla.yml", "dependency-audit.yml", "release.yml", "runner-trust.yml"):
             doc = workflow(workflows / wf_name)
             for job_name, job in doc["jobs"].items():
                 steps = job.get("steps", [])

@@ -8,6 +8,9 @@ name: nightly
 # if no M5 runner is online. guard, queue-watch and sprint-bench-fast run GitHub-hosted, so they always start:
 # queue-watch cancels the run, red and naming the labels, when a job waits 45 minutes for a runner, since
 # timeout-minutes counts only from a job's start (11-26 to 12-01 each nightly sat queued 24 hours on guard).
+# The TLA+ models, witnesses and trace checks that fit in two minutes run on every pull request and every push to
+# main and sprint-bench/fast (.github/workflows/tla.yml); only the slow exhaustive ones (tla-layout-nightly,
+# tla-scheduler) run here.
 # GitHub runs a schedule only from the default branch, so the cron starts once this file is on main, and main's run
 # starts sprint-bench/fast's own nightly (sprint-bench-fast below): production ships from sprint-bench/fast.
 # workflow_dispatch runs it on any branch by hand (gh workflow run nightly.yml --ref <branch>).
@@ -97,15 +100,6 @@ jobs:
       - name: soak qualification shell tests
         if: ${{ !cancelled() }}
         run: tests/soak_qualification_test.sh
-      # Every TLA check and trace mutant must sit in exactly one nightly part, and none in ci.yml; the self-test
-      # plants a dropped check, a dropped mutant, an unwired trace script, a doubled part and a TLA part back in
-      # pull-request CI, and needs each red. Runs here, on macOS, because it parses YAML with ruby (not on the
-      # Linux fleet hosts).
-      - name: TLA tier coverage
-        if: ${{ !cancelled() }}
-        run: |
-          scripts/check-tla-tiers.sh
-          scripts/check-tla-tiers.sh --self-test
       - name: branch hygiene and CI non-cancellation audit
         if: ${{ !cancelled() }}
         run: python3 scripts/check_branch_hygiene.py --offline-workflows
@@ -158,6 +152,7 @@ jobs:
             serve::tests::dispatch_trace_fixture_print \
             serve::dispatch_trace::tests::bench_step_line_cost \
             serve::block_cache::tests::kv8_64_gib_window_slots_are_not_held_by_earlier_turns_while_full_slots_are_free \
+            serve::tests::bench_tool_header_mask_wide_catalog \
             serve::block_cache::tests::spill_index_rejects_full_attn_budget_and_model_fingerprint_mismatches; do
             out=$(cargo test --locked --bins "$t" -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; echo "::error::slow unit test $t failed" >&2; failed=1; continue; }
             printf '%s\n' "$out"
@@ -240,33 +235,6 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: tools/runnertrust
         run: go vet ./... && go test -race -count=1 ./...
-  # tla: the TLA+ models, witnesses and production traces, one part per job, in parallel. Moved from ci.yml on
-  # 2026-11-25. The trace scripts build their Rust standalone (no Metal), so they run on Linux.
-  tla:
-    needs: guard
-    runs-on: [self-hosted, Linux, X64, fleet, tlc]
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [memmode, blocks, grouped, traces]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: '21'
-      # The pinned tla2tools.jar, kept across runs; check-tla.sh still checks its SHA-256 every time.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/inky-tla
-          key: tla2tools-fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable 1.98.1
-        if: matrix.part == 'traces'
-        with:
-          toolchain: 1.98.1
-      - name: TLA ${{ matrix.part }}
-        run: TLA_JAR_CACHE="$HOME/.cache/inky-tla" scripts/check-tla.sh ${{ matrix.part }}
   # The slow layout models (PrefixTree full, StartTails3) and PrefixTree trace mutants on an M5 Mac.
   tla-layout-nightly:
     needs: guard
