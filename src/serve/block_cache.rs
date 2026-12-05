@@ -5260,7 +5260,9 @@ impl ServeBlockCache {
             recent: saved_tokens != 0
                 || st.created_tick.is_some_and(|created| self.tick.saturating_sub(created) < REUSE_EPOCH_TICKS),
             saved_tokens,
-            bytes: st.host_bytes(),
+            // Never zero, so cross-multiplied densities stay a strict weak order (a start always holds entries;
+            // this only guards the sort against a degenerate record).
+            bytes: st.host_bytes().max(1),
             last_used_tick: st.last_used_tick,
             pos: st.pos,
             sid,
