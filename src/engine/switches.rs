@@ -164,6 +164,40 @@ mod tests {
         }
     }
 
+    /// Every registered switch has a production reader (the flaw class of the retired `INK_FILE_REUSE`, a switch
+    /// nothing honoured): a call that reads its value in engine or serve code, not only the fast-path report.
+    /// `INK_NO_TENSOR` and `INKY_DISABLE_MPP` reach the engine through `EnvFlags::from_process` in
+    /// `Engine::effective_use_mpp_for_tuning`; the KV8 reorderings through the `reorderings` array in `model.rs`.
+    #[test]
+    fn every_switch_has_a_production_reader() {
+        let production = [
+            include_str!("../engine.rs"),
+            include_str!("model.rs"),
+            include_str!("sparse_prefill.rs"),
+            include_str!("../main.rs"),
+            include_str!("../serve.rs"),
+        ];
+        let engine_rs = include_str!("../engine.rs");
+        let mpp = &engine_rs[engine_rs.find("fn effective_use_mpp_for_tuning").unwrap()..][..400];
+        assert!(mpp.contains("EnvFlags::from_process") && mpp.contains("env.disable_mpp, env.no_tensor"), "{mpp}");
+        let reorderings = include_str!("model.rs");
+        let reorderings = reorderings[reorderings.find("let reorderings = [").unwrap()..].lines().next().unwrap();
+        for s in SWITCHES {
+            let n = s.name;
+            let readers = [
+                format!("switches::env(\"{n}\")"),
+                format!("switches::env_setting(\"{n}\")"),
+                format!("switches::value(\"{n}\""),
+                format!("switches::setting(\"{n}\""),
+                format!("ink_switch(\"{n}\""),
+            ];
+            let read = production.iter().any(|src| readers.iter().any(|r| src.contains(r.as_str())))
+                || matches!(n, "INK_NO_TENSOR" | "INKY_DISABLE_MPP")
+                || reorderings.contains(&format!("\"{n}\""));
+            assert!(read, "{n} is registered but nothing in engine or serve reads it");
+        }
+    }
+
     #[test]
     #[should_panic(expected = "not an on/off switch")]
     fn an_unknown_name_is_a_bug() {
