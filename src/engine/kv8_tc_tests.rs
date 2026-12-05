@@ -2033,8 +2033,8 @@ fn softmax_reorderings() -> [(&'static str, String); 3] {
 }
 
 #[test]
-fn tc_softmax_reorderings_are_kv8_only_off_by_default_and_one_define_each() {
-    assert_eq!(tc_softmax_defines(true, false, false), "", "the default build reorders nothing");
+fn tc_softmax_reorderings_are_kv8_only_and_one_define_each() {
+    assert_eq!(tc_softmax_defines(true, false, false), "", "both switches off reorders nothing");
     for (exp2, lazy) in [(false, false), (true, false), (false, true), (true, true)] {
         assert_eq!(tc_softmax_defines(false, exp2, lazy), "", "FP16 and KV4 never take a reordering");
     }

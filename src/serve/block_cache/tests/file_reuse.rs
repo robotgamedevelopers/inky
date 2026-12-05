@@ -134,7 +134,7 @@ fn file_reuse_warm_repeat_takes_the_warm_path() {
         assert_eq!(cold_matched, 0, "flag off cold matched");
         assert!(cold_ikv > 0, "flag off cold should stitch the file");
         let (warm_matched, warm_ikv) = drive(&mut cache, &mut pools, NS_KEY_A, owner_a, &prompt);
-        missed_warm(warm_matched, warm_ikv, prompt.len(), "without INK_FILE_REUSE the identical repeat");
+        missed_warm(warm_matched, warm_ikv, prompt.len(), "with file reuse off (INK_FILE_REUSE=0) the identical repeat");
         assert!(cache.starts.values().all(|s| !s.approx), "flag off saves no twin checkpoint");
         cache.shutdown(&mut pools);
         assert_zero_pool_leaks(&pools);

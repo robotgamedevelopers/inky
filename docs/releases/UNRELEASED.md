@@ -14,5 +14,5 @@ Fast paths on by default, each with an explicit opt-out (`=0`) that `INK_REQUIRE
 
 No scored correct-cards/h run has been done with these on yet; a default that loses goes back off.
 
-- Every on/off `INK_*` switch takes `0` or `1`; anything else is refused at startup. Before, several were read by presence, so `INK_TC_ATTN_DEC=0` turned tensor-core decode on.
+- Every on/off `INK_*` switch that picks a performance path or a serve behaviour takes `0` or `1`; anything else is refused at startup (the bench, gate and test-only switches of single subcommands keep their own readers). Before, several were read by presence, so `INK_TC_ATTN_DEC=0` turned tensor-core decode on.
 - `/metrics` counts dispatches of each on-by-default attention path (`fast_path_*_total`).

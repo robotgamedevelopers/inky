@@ -1,8 +1,8 @@
 //! KV8 tensor-core decode attention (`k_attn_tc_dec`, `k_attn_tc_dec_solo`, `k_attn_tc_grp_dec`,
-//! `k_attn_tc_sparse_dec` compiled with `KV8`, reached with `INK_TC_ATTN_DEC`).
+//! `k_attn_tc_sparse_dec` compiled with `KV8`; the default decode, `INK_TC_ATTN_DEC=0` opts out).
 //!
-//! Each kernel runs on random caches next to the simdgroup decode kernel the engine runs without
-//! `INK_TC_ATTN_DEC` (`k_attn`, `k_attn_dec_solo`, `k_attn_grp_dec`, `k_attn_sparse_dec`), on the same inputs, and
+//! Each kernel runs on random caches next to the simdgroup decode kernel the engine runs under
+//! `INK_TC_ATTN_DEC=0` (`k_attn`, `k_attn_dec_solo`, `k_attn_grp_dec`, `k_attn_sparse_dec`), on the same inputs, and
 //! the combined attention outputs must agree within the bounds the KV8 tensor-core prefill kernels are held to
 //! against the simdgroup kernels (`kv8_tc_tests`: 5e-5 abs and rel). FP16 runs the same comparisons as a control.
 //!
@@ -675,7 +675,7 @@ fn kl(p: &[f64], q: &[f64]) -> f64 {
 const STRICT_KL: f64 = 1e-4;
 const CONFIDENT: f64 = 0.99;
 
-/// Real-model `--kv8` decode with `INK_TC_ATTN_DEC` against the default simdgroup decode, teacher-forced on the
+/// Real-model `--kv8` tensor-core decode (the default) against the simdgroup decode (`INK_TC_ATTN_DEC=0`), teacher-forced on the
 /// simdgroup run's greedy tokens (6000-token prompt, 48 steps). An absolute KL bound does not fit this comparison:
 /// two half-precision orderings of the same attention move a logit by ~1e-3, which is invisible where the model is
 /// sure and shows as KL up to a few 1e-2 at near-tie tokens (#268: KV8 TC decode worst 1.70e-2, FP16 TC decode

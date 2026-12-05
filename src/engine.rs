@@ -3960,7 +3960,7 @@ impl Engine {
             self.use_mpp,
             self.hgemm,
             self.exact,
-            std::env::var_os("INK_NO_TC_ATTN").is_some(),
+            switches::env("INK_NO_TC_ATTN"),
         )
     }
 
@@ -4481,8 +4481,9 @@ impl Engine {
     /// Exclusive upper bound on decode position `pos` where a decode step writes the exact same K/V
     /// and convolution bits as a prefill row (`0` = never, `usize::MAX` = all positions).
     ///
-    /// In the default mode this returns `0`: since v2.0.2 prefill attention runs on the tensor cores and decode
-    /// attention on the simdgroup kernels (`ArithKnobs::split_attn`), so decode never writes prefill's bits. With
+    /// In the default mode this returns `0`: prefill attention runs on the tensor cores, and decode attention runs on
+    /// the tensor-core decode kernels (`ArithKnobs::tc_dec`, the default) or, under `INK_TC_ATTN_DEC=0`, on the
+    /// simdgroup kernels (`ArithKnobs::split_attn`); no whole-step gate shows either writes prefill's bits. With
     /// `--exact` (16-bit cache, prefill attention on the decode kernels, no sparse retrieval) it returns
     /// `usize::MAX`: every decode position matches prefill bit for bit, which `inky crosspath --exact` gates.
     pub fn decode_kv_exact_ceiling(&self) -> usize {

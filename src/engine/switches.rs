@@ -1,4 +1,7 @@
-//! On/off `INK_*` switches (internal experiment and dev switches, AGENTS.md rule 2), parsed one way.
+//! On/off `INK_*` switches that pick a performance path or a serve behaviour (internal experiment and dev switches,
+//! AGENTS.md rule 2), parsed one way. The bench, gate and test-only switches of single subcommands (`INK_DEC`,
+//! `INK_VARY`, `INK_DB_*`, `*_SABOTAGE`, `INK_NO_POISON`, `INK_PROF_KERNELS`, ...) are not in this table and keep
+//! their own readers.
 //!
 //! Each switch takes `0` or `1`. Unset is the switch's default from [`SWITCHES`]; any other value (empty, `yes`,
 //! `true`, ...) is refused: [`check`] runs before any command (`main`) and names every bad variable, so `=0` always
