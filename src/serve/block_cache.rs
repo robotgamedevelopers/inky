@@ -11387,6 +11387,111 @@ mod tests {
         );
     }
 
+    /// A two-turn tool loop on `/v1/messages`, through the real render and block cache: turn 1 thinks 600 tokens,
+    /// then calls a tool; turn 2 sends back the blocks the route sent (`anthropic_content` on the generated
+    /// tokens) and the tool result. Without its thinking (dropped, as an unsigned block still is) the prompt leaves
+    /// the lane's history one token past the previous prompt, at the thinking, and the lane resumes at the previous
+    /// prompt's last block. With it rendered back, the prompt holds the whole previous reply token for token, as the
+    /// chat route's echoed `reasoning_content` does, and an approximate lane resumes at the reply's last block.
+    /// Without approximate reuse neither route resumes inside a reply: decode-written K/V is never exact.
+    #[test]
+    fn an_echoed_thinking_block_keeps_the_previous_reply_reusable() {
+        use serde_json::json;
+        let tk = crate::tokenizer::Tokenizer::for_byte_test();
+        let sp = crate::serve::Specials::try_from_tokenizer(&tk).unwrap();
+        let render_chat = |req: &serde_json::Value| crate::serve::prompt::render_limited(&tk, &sp, req, "low", usize::MAX, &[]).unwrap();
+        let render_msgs = |req: &serde_json::Value| {
+            let (chat, cont) = crate::serve::messages::translate_messages(req).unwrap();
+            crate::serve::prompt::render_limited(&tk, &sp, &chat, "low", usize::MAX, &cont).unwrap()
+        };
+        let system = "You-are-a-coding-agent.".repeat(300);
+        let task = "Fix-the-failing-test-in-the-repo.".repeat(8);
+        let schema = json!({"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]});
+        let result = "drwxr-xr-x-src-tests-Cargo.toml-".repeat(16);
+        let thinking = "t".repeat(600);
+        let msgs1 = json!({"max_tokens": 20480, "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"},
+            "tools": [{"name": "bash", "description": "Run a command", "input_schema": schema}],
+            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": task}]}]});
+        let p1 = render_msgs(&msgs1);
+        // What the model generates: thinking, then the tool call, as the template writes them.
+        let mut reply: Vec<u32> = vec![sp.msg_model, sp.c_think];
+        tk.encode_plain_limited(&thinking, &mut reply, usize::MAX);
+        reply.push(sp.end);
+        reply.push(sp.msg_model);
+        tk.encode_plain_limited("bash", &mut reply, usize::MAX);
+        reply.push(sp.c_tool);
+        tk.encode_plain_limited("{\"name\":\"bash\",\"args\":{\"command\":\"ls-la\"}}", &mut reply, usize::MAX);
+        reply.extend([sp.end, sp.end_sampling]);
+        let mut history = p1.clone();
+        history.extend_from_slice(&reply);
+        // The client's copy of turn 1 is what the route sent for those tokens.
+        let sent = crate::serve::reply::anthropic_content(&tk, &sp, &reply, "n", 1);
+        assert_eq!(sent.iter().map(|b| b["type"].as_str().unwrap()).collect::<Vec<_>>(), ["thinking", "tool_use"]);
+        let turn2 = |assistant: Vec<serde_json::Value>| {
+            let mut m = msgs1.clone();
+            m["messages"].as_array_mut().unwrap().extend([
+                json!({"role": "assistant", "content": assistant}),
+                json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": sent[1]["id"], "content": result}]})]);
+            render_msgs(&m)
+        };
+        let echoed = turn2(sent.clone());
+        let mut unsigned = sent.clone();
+        unsigned[0].as_object_mut().unwrap().remove("signature");
+        let dropped = turn2(unsigned);
+        let mut edited = sent.clone();
+        edited[0]["thinking"] = json!(format!("{thinking}."));
+        assert_eq!(turn2(edited), dropped, "an edited block is dropped like an unsigned one");
+        // The chat route's turn 2 for the same exchange, reasoning echoed: the same tokens.
+        let chat2 = json!({"tools": [{"type": "function", "function": {"name": "bash", "description": "Run a command", "parameters": schema}}],
+            "messages": [{"role": "system", "content": [{"type": "text", "text": system}]}, {"role": "user", "content": [{"type": "text", "text": task}]},
+                {"role": "assistant", "content": "", "reasoning_content": thinking, "tool_calls": [{"id": sent[1]["id"], "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"ls-la\"}"}}]},
+                {"role": "tool", "tool_call_id": sent[1]["id"], "content": result}]});
+        assert_eq!(echoed, render_chat(&chat2), "an echoed block renders as the chat route's reasoning_content");
+        assert!(echoed.starts_with(&history), "turn 2 holds the whole previous reply, token for token");
+        let common = |t: &[u32]| t.iter().zip(&history).take_while(|(a, b)| a == b).count();
+        assert_eq!(common(&dropped), p1.len() + 1, "dropped: the prompt leaves the lane at the thinking");
+        assert_eq!(common(&echoed), history.len());
+        let resume = |turn: &[u32], approx_retain: bool| {
+            let mut pools = BlockPools::with_capacities(512, 256, 2).unwrap();
+            let mut cache = ServeBlockCache::new();
+            cache.set_approx_retain(approx_retain);
+            let mut tbl = BlockTable::new(512).unwrap();
+            let mut st = LaneBlockState { owner: own(0, "card-a"), ..Default::default() };
+            assert!(cache.match_and_bind(&mut pools, &mut tbl, &mut st, &p1).is_none());
+            let mut p = 0;
+            while p < p1.len() {
+                let next = effective_pf_target(p, p1.len());
+                cache.ensure_span_blocks(&mut pools, &mut tbl, p, next - p).unwrap();
+                cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &p1, p, next - p, || fake_cs((next / BLOCK) as u8));
+                p = next;
+            }
+            for pos in p1.len()..history.len() {
+                cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+                cache.finish_decode_span(&mut pools, &mut tbl, &mut st, pos);
+                cache.seal_decode_block(&mut pools, &tbl, &mut st, &history[..=pos], pos, || fake_cs(0x55));
+            }
+            cache.release_lane(&mut pools, &mut tbl, &mut st);
+            let mut st2 = LaneBlockState { owner: own(0, "card-a"), ..Default::default() };
+            let at = cache.match_and_bind(&mut pools, &mut tbl, &mut st2, turn).map_or(0, |(at, _)| at);
+            cache.release_lane(&mut pools, &mut tbl, &mut st2);
+            cache.shutdown(&mut pools);
+            at
+        };
+        let floor = |n: usize| n / BLOCK * BLOCK;
+        for approx_retain in [false, true] {
+            let (before, after) = (resume(&dropped, approx_retain), resume(&echoed, approx_retain));
+            eprintln!(
+                "REUSE approx_retain={approx_retain}: prompt1={} reply={} (thinking {}) | dropped: turn2={} reused={before} reprefill={} | echoed: turn2={} reused={after} reprefill={}",
+                p1.len(), reply.len(), thinking.len(), dropped.len(), dropped.len() - before, echoed.len(), echoed.len() - after
+            );
+            assert_eq!(before, floor(p1.len()), "dropped: the lane resumes at the previous prompt's last block");
+            let expect = if approx_retain { floor(history.len()) } else { floor(p1.len()) };
+            assert_eq!(after, expect, "echoed: an approximate lane resumes at the previous reply's last block");
+        }
+    }
+
     #[test]
     fn a_large_retained_host_cap_keeps_starts_past_512_mib() {
         // v2.0.4 clamps the host cap to 512 MiB; an explicit cap keeps more.
