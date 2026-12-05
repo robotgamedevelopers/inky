@@ -8406,3 +8406,231 @@ fn mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on
     KV4.store(false, std::sync::atomic::Ordering::Relaxed);
     KV8.store(false, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// A prefill span that runs through start-point checkpoints (serve's `step_pf_target`) keeps, inside the step, the conv
+/// state a span ending at each checkpoint leaves in `cs` (`keep_span_states`, `k_state_keep` with one prefix). Against the
+/// same rows split at the checkpoints into separate steps, in `--exact`, `--kv4` and `--kv8` (the served default),
+/// homogeneous and mixed with a decode row: each kept state equals the split's state there byte for byte, the K/V each
+/// lane holds is byte-identical, and the logits and state at the end are 0 ULP. Kept prefixes of 1, 2 and 3 rows cover
+/// the rows the rule reads from the state before the span; 704 rows the usual body plus tail; one span crosses both an
+/// `EVERY` checkpoint and the prompt's.
+#[test]
+#[ignore = "requires Inkling Q4_K_M model and Metal 4"]
+fn prefill_span_through_checkpoint_keeps_the_split_state_bit_for_bit_on_m5() {
+    use crate::blocks::{BlockIndex, BlockKind, KvMode};
+    use crate::serve::block_cache::{span_checkpoints, StateAt};
+    use objc2_metal::MTLCommandBuffer;
+
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    std::env::set_var("INK_NO_WARM", "1");
+    let ctx = 4096usize;
+    // (restore point, prompt end, label): each span runs from the restore point to the prompt's end in one step.
+    let lanes_spec: [(usize, usize, &str); 5] = [
+        (1088, 1800, "body+tail m=704"),
+        (1791, 1800, "m=1"),
+        (1790, 1800, "m=2"),
+        (1789, 1800, "m=3"),
+        (1024, 2200, "EVERY 2048 + PROMPT 2176"),
+    ];
+    let ckpts: Vec<Vec<usize>> = lanes_spec.iter().map(|&(p0, end, _)| span_checkpoints(p0, end - p0, end)).collect();
+    assert_eq!(ckpts, vec![vec![1792], vec![1792], vec![1792], vec![1792], vec![2048, 2176]]);
+    for kv_mode in [KvMode::Fp16, KvMode::Kv4, KvMode::Kv8] {
+        let exact_mode = kv_mode == KvMode::Fp16;
+        EXACT.store(exact_mode, std::sync::atomic::Ordering::Relaxed);
+        KV4.store(kv_mode == KvMode::Kv4, std::sync::atomic::Ordering::Relaxed);
+        KV8.store(kv_mode == KvMode::Kv8, std::sync::atomic::Ordering::Relaxed);
+        let eng = Engine::prepare_model(&model, ctx, LaneStore::Pooled)
+            .expect("prepare Inkling-2-Mini")
+            .into_engine_mode(kv_mode, 2048)
+            .expect("load Inkling-2-Mini");
+        if exact_mode {
+            eng.set_sparse_topk(None);
+        } else {
+            eng.set_sparse_anchors(1);
+            eng.set_sparse_min_ctx(0);
+            eng.set_sparse_topk(Some(4));
+        }
+        eng.ensure_batch(2048);
+        eng.ensure_dbatch(8);
+        let alloc_range = |lane: &Lane, lo_pos: usize, len: usize| {
+            let mut pools = eng.block_pool().borrow_mut();
+            let mut tbl = lane.block_table().borrow_mut();
+            for b in lo_pos / crate::blocks::BLOCK..=(lo_pos + len - 1) / crate::blocks::BLOCK {
+                let bi = BlockIndex::new(b as u32);
+                for kind in [BlockKind::Full, BlockKind::Window] {
+                    if tbl.get(kind, bi).unwrap().is_some() {
+                        continue;
+                    }
+                    let pool = pools.of_mut(kind);
+                    let s = pool.lowest_free().unwrap_or_else(|| pool.grow().unwrap());
+                    let _ = pool.take(s).unwrap();
+                    let gen = pool.record(s).unwrap().generation();
+                    tbl.fill(pool, bi, s, gen).unwrap();
+                }
+            }
+        };
+        let run = |cb: &CmdBuf| {
+            cb.commit();
+            cb.waitUntilCompleted();
+            eng.commit_sketch_updates_for(cb);
+        };
+        let prefill_to = |lane: &Lane, end: usize| {
+            let mut p = 0usize;
+            while p < end {
+                let t = (end - p).min(512);
+                let cb = eng.gpu.cmd();
+                eng.encode_spans(&cb, &[Span { lane, p0: p, t }], false, false);
+                run(&cb);
+                p += t;
+            }
+        };
+        let kv_bytes_diff = |r_l: &Lane, m_l: &Lane, hi: usize| -> (usize, usize) {
+            let pools = eng.block_pool().borrow();
+            let (rt, mt) = (r_l.block_table().borrow(), m_l.block_table().borrow());
+            let (mut total, mut differ) = (0usize, 0usize);
+            for b in 0..=(hi - 1) / crate::blocks::BLOCK {
+                let bi = BlockIndex::new(b as u32);
+                for kind in [BlockKind::Full, BlockKind::Window] {
+                    let (Some(re), Some(me)) = (rt.get(kind, bi).unwrap(), mt.get(kind, bi).unwrap()) else {
+                        panic!("block {b} ({kind:?}) missing on one lane");
+                    };
+                    let pool = pools.of(kind);
+                    let (rb, mb) = (pool.slot_bytes(re.slot()).unwrap(), pool.slot_bytes(me.slot()).unwrap());
+                    total += rb.len();
+                    differ += rb.iter().zip(mb).filter(|(x, y)| x != y).count();
+                }
+            }
+            (total, differ)
+        };
+        let ulp = |a: &[f32], b: &[f32]| -> u32 {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b)
+                .map(|(&x, &y)| {
+                    assert!(x.is_finite() && y.is_finite(), "non-finite: {x} vs {y}");
+                    if x == 0.0 && y == 0.0 { 0 } else { x.to_bits().abs_diff(y.to_bits()) }
+                })
+                .max()
+                .unwrap_or(0)
+        };
+
+        for mixed in [false, true] {
+            let toks: Vec<Vec<u32>> = lanes_spec
+                .iter()
+                .enumerate()
+                .map(|(k, &(_, end, _))| (0..(end + 2) as u32).map(|i| 60 + k as u32 * 37 + ((i * (13 + 2 * k as u32)) % 500)).collect())
+                .collect();
+            let other: Vec<u32> = (0..102u32).map(|i| 90 + ((i * 17) % 500)).collect();
+            let dec_toks: Vec<u32> = (0..200u32).map(|i| 30 + ((i * 11) % 500)).collect();
+            let mk = |t: &[u32], pre: usize, len: usize| {
+                let l = Lane::new_blocked(&eng, ctx);
+                eng.on(&l).set_tokens(0, t);
+                alloc_range(&l, 0, len);
+                prefill_to(&l, pre);
+                l
+            };
+            let r: Vec<Lane> = lanes_spec.iter().zip(&toks).map(|(&(p0, end, _), t)| mk(t, p0, end + 2)).collect();
+            let m: Vec<Lane> = lanes_spec.iter().zip(&toks).map(|(&(p0, end, _), t)| mk(t, p0, end + 2)).collect();
+            let (r_o, m_o) = (mk(&other, 0, 102), mk(&other, 0, 102));
+            let (r_d, m_d) = (mk(&dec_toks, 128, 130), mk(&dec_toks, 128, 130));
+
+            // Split: step j runs part j of every lane (the spans stop at each checkpoint) and the state there is read.
+            let parts: Vec<Vec<(usize, usize, StateAt)>> = lanes_spec
+                .iter()
+                .zip(&ckpts)
+                .map(|(&(p0, end, _), c)| crate::serve::block_cache::finish_parts(p0, end - p0, c))
+                .collect();
+            let mut want_ckpt: Vec<Vec<Vec<u8>>> = vec![Vec::new(); lanes_spec.len()];
+            let mut want_end: Vec<Vec<f32>> = vec![Vec::new(); lanes_spec.len()];
+            let mut want_o = Vec::new();
+            for j in 0..parts.iter().map(Vec::len).max().unwrap() {
+                let members: Vec<usize> = (0..lanes_spec.len()).filter(|&k| j < parts[k].len()).collect();
+                let mut spans: Vec<Span> =
+                    members.iter().map(|&k| Span { lane: &r[k], p0: parts[k][j].0, t: parts[k][j].1 - parts[k][j].0 }).collect();
+                let mut mask: Vec<bool> = members.iter().map(|&k| parts[k][j].2 == StateAt::End).collect();
+                if j == 0 {
+                    spans.push(Span { lane: &r_o, p0: 0, t: 100 });
+                    mask.push(true);
+                }
+                let cb = eng.gpu.cmd();
+                eng.encode_spans_logits(&cb, &spans, &mask, false);
+                run(&cb);
+                // A single-span prefill leaves its logits in `ar.logits`, a multi-span one one row per span in `b.lg`.
+                let solo = spans.len() == 1;
+                for (si, &k) in members.iter().enumerate() {
+                    match parts[k][j].2 {
+                        StateAt::Kept(_) => want_ckpt[k].push(eng.on(&r[k]).get_cs()),
+                        StateAt::End if solo => want_end[k] = eng.logits().to_vec(),
+                        StateAt::End => want_end[k] = eng.span_logits(si).to_vec(),
+                    }
+                }
+                if j == 0 {
+                    want_o = eng.span_logits(members.len()).to_vec();
+                }
+            }
+            if mixed {
+                let cb = eng.gpu.cmd();
+                eng.encode_decode(&cb, &[Span { lane: &r_d, p0: 128, t: 1 }], true, false);
+                run(&cb);
+            }
+
+            // Through: one step runs every span to its prompt's end, keeping the state at each checkpoint.
+            let n_dec = usize::from(mixed);
+            let mut spans: Vec<Span> = Vec::new();
+            if mixed {
+                spans.push(Span { lane: &m_d, p0: 128, t: 1 });
+            }
+            spans.extend(m.iter().zip(&lanes_spec).map(|(l, &(p0, end, _))| Span { lane: l, p0, t: end - p0 }));
+            spans.push(Span { lane: &m_o, p0: 0, t: 100 });
+            let keeps: Vec<(usize, usize)> = lanes_spec
+                .iter()
+                .zip(&ckpts)
+                .enumerate()
+                .flat_map(|(k, (&(p0, _, _), c))| c.iter().map(move |&c| (n_dec + k, c - p0)))
+                .collect();
+            eng.keep_span_states(&keeps);
+            let mask = vec![true; spans.len()];
+            let cb = eng.gpu.cmd();
+            if mixed {
+                eng.encode_mixed_logits(&cb, &spans, n_dec, &mask, &[0.0]);
+            } else {
+                eng.encode_spans_logits(&cb, &spans, &mask, false);
+            }
+            run(&cb);
+            let got_end: Vec<Vec<f32>> = (0..lanes_spec.len()).map(|k| eng.span_logits(n_dec + k).to_vec()).collect();
+            let got_o = eng.span_logits(n_dec + lanes_spec.len()).to_vec();
+            assert!(eng.kept_span_state(&m_o, n_dec + lanes_spec.len(), 1).is_none(), "a span with no checkpoint keeps nothing");
+
+            for (k, &(p0, end, label)) in lanes_spec.iter().enumerate() {
+                let got_ckpt: Vec<Vec<u8>> =
+                    ckpts[k].iter().map(|&c| eng.kept_span_state(&m[k], n_dec + k, c - p0).expect("kept state")).collect();
+                assert_eq!(got_ckpt.len(), want_ckpt[k].len());
+                let differ_cs: usize =
+                    want_ckpt[k].iter().zip(&got_ckpt).map(|(w, g)| w.iter().zip(g).filter(|(a, b)| a != b).count()).sum();
+                let (total, differ_kv) = kv_bytes_diff(&r[k], &m[k], end);
+                let differ_end_cs = eng.on(&r[k]).get_cs().iter().zip(eng.on(&m[k]).get_cs()).filter(|(a, b)| **a != *b).count();
+                let lg = ulp(&want_end[k], &got_end[k]);
+                eprintln!(
+                    "[ckpt_through_m5] mode={kv_mode:?} mixed={mixed} {label}: kept cs {differ_cs} bytes differ over {} checkpoints, K/V {differ_kv}/{total}, end cs {differ_end_cs}, logits max_ulp={lg}",
+                    got_ckpt.len()
+                );
+                assert!(got_ckpt.iter().all(|g| g.len() == want_ckpt[k][0].len()));
+                assert_eq!(
+                    (differ_cs, differ_kv, differ_end_cs, lg),
+                    (0, 0, 0, 0),
+                    "{label} ({kv_mode:?}, mixed={mixed}): a span through the checkpoints must match the split one"
+                );
+            }
+            let lg_o = ulp(&want_o, &got_o);
+            eprintln!("[ckpt_through_m5] mode={kv_mode:?} mixed={mixed} packed beside them: logits max_ulp={lg_o}");
+            assert_eq!(lg_o, 0, "the span packed beside them is unchanged ({kv_mode:?}, mixed={mixed})");
+            let mut pools = eng.block_pool().borrow_mut();
+            for l in r.iter().chain(&m).chain([&r_o, &m_o, &r_d, &m_d]) {
+                l.block_table().borrow_mut().clear_entries(&mut pools).unwrap();
+            }
+        }
+    }
+    EXACT.store(false, std::sync::atomic::Ordering::Relaxed);
+    KV4.store(false, std::sync::atomic::Ordering::Relaxed);
+    KV8.store(false, std::sync::atomic::Ordering::Relaxed);
+}

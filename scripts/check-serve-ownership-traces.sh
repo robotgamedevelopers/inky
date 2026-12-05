@@ -33,6 +33,7 @@ stage_sources() {
     cp "$orig_spill" "$dir/spill.rs"
     cp -R "$root/src/spill" "$dir/spill"
     cp "$orig_cache" "$dir/block_cache.rs"
+    cp "$root/src/serve/checkpoint.rs" "$dir/checkpoint.rs"
     cp -R "$root/src/serve/block_cache" "$dir/block_cache"
     cp "$root/scripts/serve-ownership-traces.rs" "$dir/main.rs"
 }

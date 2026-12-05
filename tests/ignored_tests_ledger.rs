@@ -330,6 +330,18 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "engine::tests::mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on_m5",
         ),
         (
+            "src/engine/tests.rs",
+            "prefill_span_through_checkpoint_keeps_the_split_state_bit_for_bit_on_m5",
+            "tests/nightly.sh",
+            "engine::tests::prefill_span_through_checkpoint_keeps_the_split_state_bit_for_bit_on_m5",
+        ),
+        (
+            "src/serve.rs",
+            "serve_prefill_through_checkpoints_matches_the_split_token_for_token_on_m5",
+            "tests/nightly.sh",
+            "serve::tests::serve_prefill_through_checkpoints_matches_the_split_token_for_token_on_m5",
+        ),
+        (
             "src/serve.rs",
             "serve_mixed_steps_match_homogeneous_steps_token_for_token_on_m5",
             "tests/nightly.sh",
@@ -571,6 +583,7 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "serve::prompt_lookup_replay::prompt_lookup_replay_acceptance_on_recorded_bodies",
         ),
         ("src/serve/step_trace.rs", "dump", ".github/workflows/nightly.yml", "serve::scheduler_trace::dump"),
+        ("src/serve/checkpoint.rs", "dump", "scripts/check-checkpoint-span-traces.sh", "serve::checkpoint::trace::dump"),
         (
             "src/main.rs",
             "cli_engine_masks_endoftext",

@@ -275,6 +275,7 @@ impl PreparedModel {
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx: self.max_ctx, n_vocab: self.n_vocab,
             verify_keep: RefCell::new(None), verify_record: Cell::new(false),
+            span_keep: RefCell::new(None), span_keep_record: Cell::new(false),
             pinned_nonterminal_steps: RefCell::new(Vec::new()),
             #[cfg(test)]
             test_drop_witness: RefCell::new(None),
