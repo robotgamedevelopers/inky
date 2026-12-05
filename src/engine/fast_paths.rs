@@ -317,28 +317,43 @@ pub const fn sparse_prefill_gate(on_env: bool, tc_prefill_attn: bool, sparse_top
 
 /// `INK_TC_EXP2` (`TC_ATT_EXP2` in `prefill.metal`): the tensor-core prefill softmax in log2 units, `exp2` for `exp`.
 /// An inexact reordering of the float math, so KV8 only (`--kv8` promises no bits; FP16 and KV4 keep theirs); the
-/// switch's default is in `engine::switches`, `INK_TC_EXP2=0` opts out. `tc_softmax_defines` in `engine.rs` compiles
+/// switch is off by default (it fails the M5 confident-KL bound, see the reason) and `INK_TC_EXP2=1` opts in under
+/// `--kv8`. `tc_softmax_defines` in `engine.rs` compiles
 /// the define exactly when this is on with `tc_prefill_attn = true`; the report also names tensor-core prefill
 /// attention being off, when the define would sit in kernels that never run.
 pub const fn tc_exp2_gate(on_env: bool, kv8: bool, tc_prefill_attn: bool) -> Gate {
-    tc_softmax_reorder_gate(on_env, kv8, tc_prefill_attn, "INK_TC_EXP2=0")
+    tc_softmax_reorder_gate(
+        on_env,
+        kv8,
+        tc_prefill_attn,
+        "off by default: under --kv8 it fails the M5 TC-vs-simdgroup confident-KL bound (two confident positions \
+         at KL ~0.0019 vs 1e-4; with both reorderings off worst 0.017 vs the scalar reference 0.061, 48/48 top-1; \
+         Stella at 241e1355); INK_TC_EXP2=1 opts in under --kv8",
+    )
 }
 
 /// `INK_TC_LAZY_RESCALE` (`TC_ATT_LAZY_RESCALE`): a row's reference max moves only when the tile max passes it by more
-/// than 8, so most tiles skip the `O *= alpha` pass. Inexact, KV8 only, `INK_TC_LAZY_RESCALE=0` opts out, as
-/// [`tc_exp2_gate`].
+/// than 8, so most tiles skip the `O *= alpha` pass. Inexact, KV8 only, off by default (M5 confident-KL bound),
+/// `INK_TC_LAZY_RESCALE=1` opts in, as [`tc_exp2_gate`].
 pub const fn tc_lazy_rescale_gate(on_env: bool, kv8: bool, tc_prefill_attn: bool) -> Gate {
-    tc_softmax_reorder_gate(on_env, kv8, tc_prefill_attn, "INK_TC_LAZY_RESCALE=0")
+    tc_softmax_reorder_gate(
+        on_env,
+        kv8,
+        tc_prefill_attn,
+        "off by default: under --kv8 it fails the M5 TC-vs-simdgroup confident-KL bound (step 17 KL 0.01277 vs \
+         1e-4; with both reorderings off worst 0.017 vs the scalar reference 0.061, 48/48 top-1; Stella at \
+         241e1355); INK_TC_LAZY_RESCALE=1 opts in under --kv8",
+    )
 }
 
 /// Off outside KV8 is the cache format's rule, not a lost path: FP16 and KV4 promise their softmax order. It is
 /// reported as `default_off`, which the policy accepts, so a default FP16/KV4 serve starts under
 /// `INK_REQUIRE_FAST_PATHS=1`.
-const fn tc_softmax_reorder_gate(on_env: bool, kv8: bool, tc_prefill_attn: bool, opt_out: &'static str) -> Gate {
+const fn tc_softmax_reorder_gate(on_env: bool, kv8: bool, tc_prefill_attn: bool, default_off: &'static str) -> Gate {
     if !kv8 {
         Gate::Off(OffKind::Default, "KV8 only: FP16 and KV4 keep the exact softmax order")
     } else if !on_env {
-        Gate::Off(OffKind::OptOut, opt_out)
+        Gate::Off(OffKind::Default, default_off)
     } else if !tc_prefill_attn {
         Gate::Off(OffKind::Mode, "tensor-core prefill attention is off (tc_prefill_attn): the reordering lives in that kernel")
     } else {
@@ -911,7 +926,7 @@ mod tests {
     }
 
     #[test]
-    fn serve_default_keeps_every_path_on() {
+    fn serve_default_keeps_every_path_on_but_the_measured_defaults() {
         let r = report(&Inputs::serve_default());
         assert!(on(&r, "sparse_prefill"), "sparse prefill is on by default past 65,536 tokens");
         // under the default KV4 cache: tensor-core decode is off by default (it fails the M5 defaultgate) and the
@@ -925,13 +940,14 @@ mod tests {
             assert_eq!(off(&r, id).0, OffKind::Default, "{id}");
         }
         assert!(r.unaccepted(&Policy::default()).is_empty());
-        // under --kv8 every path is on
+        // under --kv8 every path is on but the two softmax reorderings, measured off (M5 confident-KL bound)
         let mut i = Inputs::serve_default();
         i.kv8 = true;
         i.kv4 = !i.kv8;
         let r = report(&i);
         let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
-        assert!(offs.is_empty(), "{offs:?}");
+        assert_eq!(offs, ["tc_exp2", "tc_lazy_rescale"]);
+        assert!(r.unaccepted(&Policy::default()).is_empty());
     }
 
     #[test]
@@ -997,19 +1013,22 @@ mod tests {
     }
 
     #[test]
-    fn tc_softmax_reorderings_follow_their_switch_under_kv8_and_stay_off_elsewhere() {
+    fn tc_softmax_reorderings_are_measured_off_kv8_opt_ins_and_stay_off_elsewhere() {
         for (id, env) in [("tc_exp2", "INK_TC_EXP2"), ("tc_lazy_rescale", "INK_TC_LAZY_RESCALE")] {
-            let default = crate::engine::switches::default_of(env);
+            assert!(!crate::engine::switches::default_of(env), "{env} is off by default (M5 confident-KL bound)");
             let mut i = Inputs::serve_default();
             i.kv8 = true;
             i.kv4 = !i.kv8;
-            assert_eq!(on(&report(&i), id), default, "{id}: unset under --kv8 is the switch's default");
+            for v in [None, Some("0")] {
+                i.env = EnvFlags::read(|name| if name == env { v.map(str::to_string) } else { None });
+                let r = report(&i);
+                let (kind, why) = off(&r, id);
+                assert_eq!(kind, OffKind::Default, "{id} {v:?}: a measured default");
+                assert!(why.contains("confident-KL") && why.contains(&format!("{env}=1")), "{id}: {why}");
+                assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty(), "{id}");
+            }
             i.env = EnvFlags::read(|name| (name == env).then(|| "1".to_string()));
-            assert!(on(&report(&i), id), "{id}: {env}=1 under --kv8");
-            i.env = EnvFlags::read(|name| (name == env).then(|| "0".to_string()));
-            let r = report(&i);
-            assert_eq!(off(&r, id), (OffKind::OptOut, format!("{env}=0")), "{id}: {env}=0 is an explicit opt-out");
-            assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty(), "{id}");
+            assert!(on(&report(&i), id), "{id}: {env}=1 under --kv8 opts in");
             // outside KV8 it is off whatever the switch says, as the cache format's rule the policy accepts
             for v in [None, Some("1")] {
                 i.env = EnvFlags::read(|name| if name == env { v.map(str::to_string) } else { None });

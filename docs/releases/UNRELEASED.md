@@ -6,10 +6,10 @@ Fast paths on by default, each with an explicit opt-out (`=0`) that `INK_REQUIRE
 |---|---|---|---|---|
 | Tensor-core decode attention (FP16, KV8) | off (`INK_TC_ATTN_DEC=1` opted in) | on for FP16 and KV8; off for KV4 (fails the M5 defaultgate: long1600:dec0 KL 2.09 vs 0.5); `=1` forces it on | `INK_TC_ATTN_DEC=0` | M5 Max, 24-lane W24 decode: 241.70 → 256.69 rows/s vs #294 (+6.2%), 223.15 → 256.69 vs v3.0.x (+15%), p50 99.2 → 93.5 ms, KL within the relative bound (#268) |
 | Sparse top-k prefill attention past 65,536 tokens | off | on | `INK_SPARSE_PREFILL=0` | not yet |
-| exp2 tensor-core prefill softmax (KV8 only) | off | on under `--kv8` | `INK_TC_EXP2=0` | not yet |
-| Lazy O rescale in tensor-core prefill (KV8 only) | off | on under `--kv8` | `INK_TC_LAZY_RESCALE=0` | not yet |
 | Prompt-lookup drafting in serve | off | on | `INK_PROMPT_LOOKUP=0` | #259 replay: 41-46% acceptance; not on the M5 |
 | Release superseded starts | off | on | `INK_RELEASE_SUPERSEDED_STARTS=0` | #246 fixture: pool-pressure evictions 105 → 0 |
+
+`INK_TC_EXP2` and `INK_TC_LAZY_RESCALE` (KV8-only softmax reorderings) were tried on by default and turned back off: under `--kv8` each fails the M5 TC-vs-simdgroup confident-KL criterion (lazy rescale: step 17 KL 0.01277 vs 1e-4; exp2: two confident positions at ~0.0019). `=1` opts in.
 
 No scored correct-cards/h run has been done with these on yet; a default that loses goes back off.
 
