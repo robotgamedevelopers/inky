@@ -26,7 +26,7 @@ const fn sw(name: &'static str, default: bool, what: &'static str) -> Switch {
 }
 
 /// Every on/off switch the engine and serve read.
-pub const SWITCHES: [Switch; 25] = [
+pub const SWITCHES: [Switch; 26] = [
     // performance paths that are on by default: `0` is the explicit opt-out
     sw("INK_TC_ATTN_DEC", true, "tensor-core decode attention (FP16, KV4, KV8)"),
     sw("INK_SPARSE_PREFILL", true, "sparse top-k prefill attention past INK_SPARSE_PREFILL_MIN_CTX"),
@@ -54,6 +54,7 @@ pub const SWITCHES: [Switch; 25] = [
     sw("INK_NO_WARM", false, "skip the warm-up pass at load"),
     sw("INK_KV_PREALLOC", false, "inky run: reserve the whole context up front (no cache growth)"),
     sw("INK_PREFILL_CKPT_SPLIT", false, "prefill spans split at every start-point checkpoint (spans through checkpoints off)"),
+    sw("INK_OLD_MOE_RG", false, "grouped MoE decode class 1 on the sg4 kernels, not the register-fed ones"),
 ];
 
 /// `0` is off, `1` is on, unset is `None`; anything else is an error naming the variable.

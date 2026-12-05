@@ -1079,7 +1079,8 @@ fn metal_shader_declarations_and_compiler_validation() {
             || name.starts_with("k_gemm_sg")
             || name.starts_with("k_gemm_dec_sg")
             || name.starts_with("k_moe_sg")
-            || name.starts_with("k_moe_dec_sg");
+            || name.starts_with("k_moe_dec_sg")
+            || name.starts_with("k_moe_dec_rg");
         if !macro_decl {
             assert!(full_src.contains(&decl), "missing Metal kernel declaration `{decl}`");
         }
@@ -6818,6 +6819,9 @@ fn decode_sg4_kernel_dispatch_selects_specialized_variants() {
     ] {
         assert!(KERNELS.contains(&moe_dec_sg4_kernel(wtype, situ)));
         assert!(KERNELS.contains(&gemm_dec_sg4_kernel(wtype, true)));
+        if let Some(rg) = moe_dec_rg_kernel(MOE_RG_NSG, wtype, situ) {
+            assert!(KERNELS.contains(&rg), "{rg} is not prebuilt");
+        }
     }
 }
 
@@ -6881,6 +6885,11 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
                 T_Q4_K => {
                     b[0..2].copy_from_slice(&f16_scale(rnd()));
                     b[2..4].copy_from_slice(&f16_scale(rnd()));
+                    // 4-bit sub-block scales and mins: the gate/up activations stay off saturation, so a changed
+                    // weight changes the output (the sabotage controls)
+                    for sc in &mut b[4..16] {
+                        *sc &= 0x0f;
+                    }
                 }
                 T_Q6_K => {
                     b[208..210].copy_from_slice(&f16_scale(rnd()));
@@ -7004,11 +7013,12 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
             }
             let k_moe = if situ { E } else { FF };
             let nrows = if situ { 2 * FF } else { E };
-            let nexp = 3usize;
+            // 16/17, 32/33: the register-fed kernels' accumulator and second-pass edges; tile i routes to expert i
+            let counts = [1usize, 16, 17, 19, 33, 64];
+            let nexp = counts.len();
             let (wbytes, row_bytes, gs_lo) = make_weights(wtype, nexp * nrows, k_moe, nexp);
             let expert_bytes = nrows * row_bytes;
             let wbuf = gpu.buffer_with(&wbytes);
-            let counts = [1usize, 19, 64];
             let total_as: usize = counts.iter().sum();
             let x_words = (total_as * k_moe).div_ceil(2);
             let tl_off = x_words;
@@ -7019,8 +7029,10 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
             let out_words = (total_as * ldo).div_ceil(2);
             let mut arena = vec![0u32; out_off + out_words + GUARD_LEN];
             for w in arena.iter_mut().take(x_words) {
-                let h0 = 0x3400u32 | (rnd() as u32 & 0x3ff);
-                let h1 = 0x3400u32 | ((rnd() >> 16) as u32 & 0x3ff);
+                // signed activations: sums of either sign, off saturation
+                let r = rnd();
+                let h0 = 0x3400u32 | (r as u32 & 0x3ff) | ((r >> 12) as u32 & 1) << 15;
+                let h1 = 0x3400u32 | ((r >> 16) as u32 & 0x3ff) | ((r >> 28) as u32 & 1) << 15;
                 *w = h0 | (h1 << 16);
             }
             let mut as0 = 0usize;
@@ -7037,7 +7049,8 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
             arena[ntiles_off] = counts.len() as u32;
 
             let cb_blocks = if situ { FF / 8 } else { E / 16 };
-            let run_moe = |kname: &str, poison: u32, perturb_w: bool| -> Vec<u32> {
+            // nsg = 0: the 128-thread sg4 kernels, one 16-row block per threadgroup; else `k_moe_dec_rg<nsg>`, nsg blocks
+            let run_moe = |kname: &str, poison: u32, perturb_w: bool, nsg: usize| -> Vec<u32> {
                 let mut ar = arena.clone();
                 ar[out_off..out_off + out_words].fill(poison);
                 ar[out_off + out_words..out_off + out_words + GUARD_LEN].fill(GUARD_WORD);
@@ -7080,7 +7093,10 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
                 e.buf(&wb, 0, 0);
                 e.buf(&abuf, 0, 2);
                 e.bytes(&ma, 5);
-                e.dispatch((cb_blocks, counts.len(), 1), 128);
+                match cb_blocks.checked_div(nsg) {
+                    None => e.dispatch((cb_blocks, counts.len(), 1), 128),
+                    Some(tgs) => e.dispatch((tgs, counts.len(), 1), 32 * nsg),
+                }
                 e.end();
                 cb.commit();
                 cb.waitUntilCompleted();
@@ -7098,12 +7114,21 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
                 );
                 out
             };
-            let want = run_moe("k_moe_dec_sg4", POISON_WANT, false);
-            let got = run_moe(spec, POISON_GOT, false);
+            let want = run_moe("k_moe_dec_sg4", POISON_WANT, false, 0);
+            let got = run_moe(spec, POISON_GOT, false, 0);
             assert_eq!(got, want, "MoE {spec} mismatch at wtype={wtype} situ={situ}");
             if matches!(wtype, T_Q4_K | T_NV4) && situ {
-                let sab = run_moe(spec, POISON_GOT, true);
+                let sab = run_moe(spec, POISON_GOT, true, 0);
                 assert_ne!(sab, want, "sabotage control must detect perturbed weight byte for wtype={wtype}");
+            }
+            // 3. the register-fed `k_moe_dec_rg*` kernels of the formats they are compiled for
+            for nsg in MOE_RG_NSGS {
+                let Some(rg) = moe_dec_rg_kernel(nsg, wtype, situ) else { continue };
+                let got = run_moe(rg, POISON_GOT, false, nsg);
+                let first = got.iter().zip(&want).position(|(g, w)| g != w);
+                assert!(first.is_none(), "MoE {rg} differs from k_moe_dec_sg4 at word {first:?} (wtype={wtype} situ={situ})");
+                let sab = run_moe(rg, POISON_GOT, true, nsg);
+                assert_ne!(sab, want, "sabotage control must detect perturbed weight bytes for {rg}");
             }
         }
     }
