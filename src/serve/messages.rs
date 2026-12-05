@@ -3,11 +3,14 @@
 use super::reply::signs_thinking;
 use super::validate_effort;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Render inky's own signed thinking blocks back into the prompt (`INK_MESSAGES_ECHO_THINKING`, on by default;
 /// `serve` stores `0` here at startup to opt out, which drops every thinking block in a sent history as before).
 pub(super) static ECHO_THINKING: AtomicBool = AtomicBool::new(true);
+
+/// Thinking blocks rendered back into a prompt since start (`/metrics` `messages_thinking_echoed_total`).
+pub(super) static THINKING_ECHOED: AtomicU64 = AtomicU64::new(0);
 
 // ------------------------------------------------------------------------------------------------- Anthropic Messages
 // `POST /v1/messages` speaks the Anthropic Messages API over the same lanes. A request is translated
@@ -202,7 +205,11 @@ fn echoed_thinking(b: &serde_json::Map<String, Value>) -> Option<&str> {
     }
     let txt = b.get("thinking").and_then(Value::as_str).filter(|t| !t.is_empty())?;
     let sig = b.get("signature").and_then(Value::as_str)?;
-    signs_thinking(sig, txt).then_some(txt)
+    let echoed = signs_thinking(sig, txt).then_some(txt);
+    if echoed.is_some() {
+        THINKING_ECHOED.fetch_add(1, Ordering::Relaxed);
+    }
+    echoed
 }
 
 pub(super) fn anthropic_effort(req: &Value) -> Result<Option<String>, String> {

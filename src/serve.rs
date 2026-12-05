@@ -7838,6 +7838,7 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     put(&mut obj, "output_tokens_failed_total", totals.output_failed);
     put(&mut obj, "lane_occupied_us_total", totals.lane_us);
     live.insert_steps(&mut obj);
+    put(&mut obj, "messages_thinking_echoed_total", messages::THINKING_ECHOED.load(Ordering::Relaxed));
     let (_, share) = cx.health.share();
     put(&mut obj, "contended_prefill_host_wall_us_total", share.prefill_wall_us);
     put(&mut obj, "contended_decode_host_wall_us_total", share.decode_wall_us);
