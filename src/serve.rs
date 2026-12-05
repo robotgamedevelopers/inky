@@ -15268,14 +15268,16 @@ mod tests {
         let r = crate::engine::fast_paths::report(&i);
         let (lines, err) = fast_path_verdict(&r, env(&[("INK_REQUIRE_FAST_PATHS", "1")])).unwrap_err();
         assert!(err.contains("refusing to start") && err.contains("moe_decode_specialised"), "{err}");
+        // the register-fed class-1 kernels have no NV4 instance either
+        assert!(err.contains("moe_decode_rg"), "{err}");
         assert!(lines.iter().any(|l| l.contains("!! OFF  moe_decode_specialised")), "{lines:?}");
         let (json, _) = fast_path_verdict(
             &r,
-            env(&[("INK_REQUIRE_FAST_PATHS", "1"), ("INK_FAST_PATH_OPT_OUT", "moe_decode_specialised")]),
+            env(&[("INK_REQUIRE_FAST_PATHS", "1"), ("INK_FAST_PATH_OPT_OUT", "moe_decode_specialised,moe_decode_rg")]),
         )
         .unwrap();
         assert_eq!(json["unaccepted"], json!([]));
-        assert_eq!(json["opt_out"], json!(["moe_decode_specialised"]));
+        assert_eq!(json["opt_out"], json!(["moe_decode_specialised", "moe_decode_rg"]));
         // without the requirement it warns and starts
         assert!(fast_path_verdict(&r, env(&[])).is_ok());
         let (_, err) = fast_path_verdict(&r, env(&[("INK_FAST_PATH_OPT_OUT", "nope")])).unwrap_err();
