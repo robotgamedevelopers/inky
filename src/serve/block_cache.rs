@@ -236,16 +236,6 @@ impl std::fmt::Display for CacheError {
     }
 }
 
-/// The retention state `/health` reports: the cache activity clock reuse epochs run on (binds and saves, not wall
-/// time), and the retained host bytes now, at their process-lifetime peak (sampled before each trim) and budgeted.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RetentionSnapshot {
-    pub activity_tick: u64,
-    pub host_bytes: u64,
-    pub peak_host_bytes: u64,
-    pub host_budget_bytes: u64,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheStats {
     pub slots_taken: u64,
@@ -292,6 +282,9 @@ pub struct CacheStats {
     /// LRU would have evicted first stayed resident): the proof the ranking decided an eviction. Zero under
     /// `INK_RETAIN_LRU=1`.
     pub evictions_ranked_over_lru: u64,
+    /// The cache activity clock reuse credit ages on (`REUSE_EPOCH_TICKS` per epoch): binds and saves, never
+    /// wall time. Its rate at width gives the creation grace's length in seconds.
+    pub activity_ticks: u64,
     /// Released turns that left a start at their reply's last block boundary ([`TurnEndStart::Saved`]).
     pub turn_end_starts_saved: u64,
     /// Released turns that did not ([`TurnEndStart::NotSaved`]), by [`TurnEndMiss`] in `TurnEndMiss::ALL` order.
@@ -2016,7 +2009,6 @@ pub struct ServeBlockCache {
     shared_wake: Arc<RestoreWake>,
     last_wake_seq: u64,
     retained_host_bytes: u64,
-    peak_retained_host_bytes: u64,
     max_retained_host_bytes: u64,
     card_lease: Duration,
     clock_origin: Instant,
@@ -2104,7 +2096,6 @@ impl ServeBlockCache {
             shared_wake: Arc::new(RestoreWake::new()),
             last_wake_seq: 0,
             retained_host_bytes: 0,
-            peak_retained_host_bytes: 0,
             max_retained_host_bytes: DEFAULT_MAX_RETAINED_HOST_BYTES,
             card_lease: Duration::ZERO,
             clock_origin: Instant::now(),
@@ -3173,17 +3164,9 @@ impl ServeBlockCache {
         self.stats.step_deferred_pool_pressure += 1;
     }
 
-    pub fn retention_snapshot(&self) -> RetentionSnapshot {
-        RetentionSnapshot {
-            activity_tick: self.tick,
-            host_bytes: self.retained_host_bytes,
-            peak_host_bytes: self.peak_retained_host_bytes.max(self.retained_host_bytes),
-            host_budget_bytes: self.max_retained_host_bytes,
-        }
-    }
-
     pub fn stats(&self) -> CacheStats {
         let mut s = self.stats;
+        s.activity_ticks = self.tick;
         if let Some(st) = &self.spill_store {
             let ds = st.stats();
             s.spill_reads_hit = ds.reads_hit;
@@ -5629,21 +5612,25 @@ impl ServeBlockCache {
     }
 
     fn enforce_retained_host_budget(&mut self, pools: &mut BlockPools, protect_sid: Option<SealedId>) {
-        // Sampled before the trim, so an overshoot between health polls still shows.
-        self.peak_retained_host_bytes = self.peak_retained_host_bytes.max(self.retained_host_bytes);
         while self.retained_host_bytes > self.max_retained_host_bytes {
-            let leased = self.leased_starts();
-            let cands: Vec<EvictionRank> = self
-                .starts
-                .iter()
-                .filter(|(&sid, _)| !(protect_sid == Some(sid) && self.max_retained_host_bytes > 0))
-                .map(|(&sid, st)| self.host_eviction_rank(sid, st, leased.contains(&sid)))
-                .collect();
-            let Some(victim) = pick_ranked_victim(&cands, self.retain_lru) else {
+            let Some(victim) = self.host_trim_victim(protect_sid) else {
                 break;
             };
             self.evict_ranked_victim(pools, victim, None, EvictCause::HostBudget);
         }
+    }
+
+    /// The start a host-budget trim evicts next (never `protect_sid` while the budget is above zero), ranked by
+    /// [`Self::host_eviction_rank`], and whether plain LRU would have kept it.
+    fn host_trim_victim(&self, protect_sid: Option<SealedId>) -> Option<(SealedId, bool)> {
+        let leased = self.leased_starts();
+        let cands: Vec<EvictionRank> = self
+            .starts
+            .iter()
+            .filter(|(&sid, _)| !(protect_sid == Some(sid) && self.max_retained_host_bytes > 0))
+            .map(|(&sid, st)| self.host_eviction_rank(sid, st, leased.contains(&sid)))
+            .collect();
+        pick_ranked_victim(&cands, self.retain_lru)
     }
 
     #[cfg(test)]
@@ -13214,3 +13201,7 @@ mod tests {
 
 #[cfg(test)]
 mod admission_tests;
+
+#[cfg(test)]
+#[path = "block_cache/retention_tests.rs"]
+mod retention_tests;

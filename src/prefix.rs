@@ -60,6 +60,12 @@ pub struct SealedId {
 }
 
 impl SealedId {
+    /// An id naming block `index` of tree `tree`, for tests that order ids without building a tree.
+    #[cfg(test)]
+    pub(crate) fn for_test(tree: u64, index: u64) -> Self {
+        Self { tree, index }
+    }
+
     #[cfg(standalone_blocks)]
     pub(crate) fn index(self) -> u64 {
         self.index

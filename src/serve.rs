@@ -3291,7 +3291,7 @@ fn scheduler_with_mixed(
         let pools = eng.block_pool().borrow();
         PoolWakeSnapshot::capture(&cache, &pools)
     };
-    let mut prev_cache_metrics = None;
+    let mut prev_starts_spilled = 0u64;
     let mut checkpoints_sealed = false;
     let mut last_pool_scan: Option<Instant> = None;
     loop {
@@ -3316,13 +3316,9 @@ fn scheduler_with_mixed(
         let cur_stats = cache.stats();
         live.admit_pool_deferrals.store(cur_stats.admit_deferred_pool_pressure, Ordering::Relaxed);
         live.step_pool_deferrals.store(cur_stats.step_deferred_pool_pressure, Ordering::Relaxed);
-        let retention = cache.retention_snapshot();
-        let cache_metrics = (cur_stats.starts_spilled, retention);
-        if prev_cache_metrics != Some(cache_metrics) {
-            let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner());
-            m.starts_spilled = cur_stats.starts_spilled;
-            m.retention = retention;
-            prev_cache_metrics = Some(cache_metrics);
+        if cur_stats.starts_spilled != prev_starts_spilled {
+            metrics.lock().unwrap_or_else(|e| e.into_inner()).starts_spilled = cur_stats.starts_spilled;
+            prev_starts_spilled = cur_stats.starts_spilled;
         }
         let busy_count = lanes.iter().filter(|l| l.job.is_some()).count();
         active_lanes.store(busy_count, Ordering::Relaxed);
@@ -7595,9 +7591,9 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     } else {
         ("fp16", 256)
     };
-    let (output_tokens, starts_spilled, retention) = {
+    let (output_tokens, starts_spilled) = {
         let m = cx.metrics.lock().unwrap_or_else(|e| e.into_inner());
-        (m.output as u64, m.starts_spilled, m.retention)
+        (m.output as u64, m.starts_spilled)
     };
     let admission = cx.admission.snapshot();
     let mut obj = serde_json::Map::from_iter([
@@ -7615,10 +7611,6 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         ("max_output_tokens".into(), json!(served_output_limit(cx.ctx, cx.max_tokens))),
         ("max_admitted_lanes".into(), json!(cx.budget.max_admitted_lanes)),
         ("starts_spilled".into(), json!(starts_spilled)),
-        ("cache_activity_tick".into(), json!(retention.activity_tick)),
-        ("retained_host_bytes".into(), json!(retention.host_bytes)),
-        ("peak_retained_host_bytes".into(), json!(retention.peak_host_bytes)),
-        ("retained_host_budget_bytes".into(), json!(retention.host_budget_bytes)),
         ("queued_requests".into(), json!(admission.queued)),
         ("kv8".into(), json!(cx.kv8)),
         ("kv4".into(), json!(cx.kv4)),
@@ -15433,12 +15425,6 @@ mod tests {
     fn health_body_reports_ok_active_lanes_and_inflight() {
         let (mut cx, _jrx) = admission_test_ctx_with(4, 2, Duration::from_secs(1), 4);
         let b = cx.budget;
-        cx.metrics.lock().unwrap().retention = block_cache::RetentionSnapshot {
-            activity_tick: 83,
-            host_bytes: 768,
-            peak_host_bytes: 1280,
-            host_budget_bytes: 1024,
-        };
         let mut idle: Value = serde_json::from_str(&health_body(&cx)).unwrap();
         let footprint = idle.as_object_mut().unwrap().remove("process_footprint_bytes").unwrap();
         assert!(footprint.as_u64().unwrap() > 0);
@@ -15459,10 +15445,6 @@ mod tests {
                     "skipped": dispatch_trace::WaitReason::ALL.iter().map(|r| (r.name().to_string(), json!(0))).collect::<serde_json::Map<_, _>>(),
                 },
                 "starts_spilled": 0,
-                "cache_activity_tick": 83,
-                "retained_host_bytes": 768,
-                "peak_retained_host_bytes": 1280,
-                "retained_host_budget_bytes": 1024,
                 "per_lane_worst_case_bytes": b.per_lane_worst_case_bytes,
                 "context_length": cx.ctx,
                 "max_output_tokens": served_output_limit(cx.ctx, cx.max_tokens),
