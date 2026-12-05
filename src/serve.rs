@@ -143,8 +143,8 @@ pub struct ServeOpts {
     /// most tokens in one prefill step while a decoder is also waiting (`INK_PREFILL_STEP_CAP`, internal experiment
     /// switch; None = today's chunk)
     pub prefill_step_cap: Option<usize>,
-    /// same card's identical cartridge read binds that conversation's warm checkpoint (`INK_FILE_REUSE=1`, internal
-    /// experiment switch; default off)
+    /// same card's identical cartridge read binds that conversation's warm checkpoint (`INK_FILE_REUSE`, internal
+    /// experiment switch; on by default with `--kv-stitch`, `INK_FILE_REUSE=0` opts out)
     pub file_reuse: bool,
     /// a completed turn releases its conversation's earlier approximate starts, which each pin 16 window slots
     /// (`INK_RELEASE_SUPERSEDED_STARTS=1`, internal experiment switch; default off)

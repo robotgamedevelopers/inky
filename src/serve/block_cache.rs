@@ -2066,8 +2066,8 @@ impl ServeBlockCache {
         self.approx_retain = enabled;
     }
 
-    /// Keep a stitched file's prompt checkpoint in the conversation twin (`INK_FILE_REUSE=1`).
-    /// Default off. Does nothing for a request that names no card.
+    /// Keep a stitched file's prompt checkpoint in the conversation twin (`INK_FILE_REUSE`, on by default with
+    /// `--kv-stitch`; `INK_FILE_REUSE=0` opts out). Does nothing for a request that names no card.
     pub fn set_file_reuse(&mut self, enabled: bool) {
         self.file_reuse = enabled;
     }
