@@ -129,6 +129,8 @@ pub struct ServeOpts {
     pub full_attn_budget: Option<usize>,
     /// opt-in dynamic `WHT-2bit-sketch` Top-K `Full` block count (`--sparse-topk`; None = disabled)
     pub sparse_topk: Option<usize>,
+    /// Records an explicit `--no-sparse-topk` for the fast-path report.
+    pub no_sparse_topk: bool,
     /// pinned prefix `Full` block count when `--sparse-topk` is active (`--sparse-anchors`, default 4)
     pub sparse_anchors: usize,
     /// minimum sequence length in tokens before `--sparse-topk` activates (`--sparse-min-ctx`, default 0)
@@ -7555,6 +7557,7 @@ fn fast_path_startup(
 ) -> Result<(serde_json::Value, Vec<String>), (Vec<String>, String)> {
     let mut inputs = eng.fast_path_inputs(o.kv_stitch);
     inputs.serve = crate::engine::fast_paths::ServeFlags {
+        no_sparse_topk: o.no_sparse_topk,
         mixed_steps: o.mixed_steps,
         spec_verify: o.dspark.is_some() || o.prompt_lookup,
         echo_thinking: o.echo_thinking,
@@ -20560,6 +20563,7 @@ mod tests {
             pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
             full_attn_budget: None,
             sparse_topk: None,
+            no_sparse_topk: false,
             sparse_anchors: crate::engine::SPARSE_DEFAULT_ANCHORS,
             sparse_min_ctx: 0,
             kv_stitch: false,
