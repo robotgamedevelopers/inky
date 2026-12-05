@@ -301,6 +301,29 @@ pub const fn dec_fixed_cost_gate(dec_fixed_cost: bool) -> Gate {
     }
 }
 
+/// Layers per command buffer of a chunked plain decode step (`INK_CB_CHUNK`, [`cb_chunk_layers`]) when the variable
+/// is unset: the GPU starts on the first layers while the CPU encodes the rest (`Engine::encode_decode_chunked`).
+pub const CB_CHUNK_DEFAULT: usize = 8;
+
+/// `INK_CB_CHUNK`: unset is [`CB_CHUNK_DEFAULT`]; `0` opts out (one command buffer per decode step, as before); any
+/// other layer count commits every that many layers. Anything else is an error naming the variable.
+pub fn cb_chunk_layers(value: Option<&str>) -> Result<usize, String> {
+    match value {
+        None => Ok(CB_CHUNK_DEFAULT),
+        Some(v) => v.parse().map_err(|_| format!("INK_CB_CHUNK={v:?} is not a layer count")),
+    }
+}
+
+/// Chunked plain decode commits (`INK_CB_CHUNK`, on by default): the same kernels in the same queue order, so the
+/// logits are bit-identical (`inky dbatch` with `INK_DB_CHUNK` checks every row).
+pub const fn chunked_decode_commits_gate(cb_chunk: usize) -> Gate {
+    if cb_chunk > 0 {
+        Gate::On
+    } else {
+        Gate::Off(OffKind::OptOut, "INK_CB_CHUNK=0")
+    }
+}
+
 /// Concurrent batched mixer jobs (`k_mix_b_*`).
 pub const fn batched_mix_gate(old_mixb_env: bool) -> Gate {
     if old_mixb_env {
@@ -534,6 +557,9 @@ pub struct EnvFlags {
     pub per_span_logits: bool,
     /// `INK_MIXED_TAIL_TRIM` (default on).
     pub mixed_tail_trim: bool,
+    /// `INK_CB_CHUNK` layers per decode command buffer ([`cb_chunk_layers`]; unset [`CB_CHUNK_DEFAULT`], `0` off).
+    /// A value serve refuses reads as the default here.
+    pub cb_chunk: usize,
     /// `INK_DEC_FIXED_COST` (default on).
     pub dec_fixed_cost: bool,
 }
@@ -565,6 +591,7 @@ impl EnvFlags {
             old_moe_rg: on("INK_OLD_MOE_RG"),
             per_span_logits: on("INK_PER_SPAN_LOGITS"),
             mixed_tail_trim: on("INK_MIXED_TAIL_TRIM"),
+            cb_chunk: cb_chunk_layers(get("INK_CB_CHUNK").as_deref()).unwrap_or(CB_CHUNK_DEFAULT),
             dec_fixed_cost: on("INK_DEC_FIXED_COST"),
         }
     }
@@ -680,7 +707,7 @@ pub struct Report {
 }
 
 /// Every id the report can carry (`INK_FAST_PATH_OPT_OUT` accepts these).
-pub const IDS: [&str; 29] = [
+pub const IDS: [&str; 30] = [
     "mpp_tensor",
     "hgemm",
     "tc_prefill_attn",
@@ -695,6 +722,7 @@ pub const IDS: [&str; 29] = [
     "grouped_moe_tiles",
     "decode_gemm",
     "batched_mix",
+    "chunked_decode_commits",
     "dec_fixed_cost",
     "moe_prefill_specialised",
     "moe_decode_specialised",
@@ -819,6 +847,11 @@ pub fn report(i: &Inputs) -> Report {
     paths.push(path("grouped_moe_tiles", "multi-token grouped MoE decode tiles", grouped_moe_tiles_gate(i.no_grp_moe)));
     paths.push(path("decode_gemm", "decode-sized dense fp16 GEMMs", decode_gemm_gate(env.old_moe_dec)));
     paths.push(path("batched_mix", "concurrent batched mixer jobs", batched_mix_gate(env.old_mixb)));
+    paths.push(path(
+        "chunked_decode_commits",
+        "plain decode steps committed every INK_CB_CHUNK layers (GPU starts while the CPU encodes)",
+        chunked_decode_commits_gate(env.cb_chunk),
+    ));
     paths.push(path(
         "dec_fixed_cost",
         "decode fixed-cost cuts: one k_mix_wave per mixer, 4 KiB sg4 GEMM ring, specialised uniform multi-segment GEMMs",
@@ -1439,6 +1472,21 @@ mod tests {
         assert!(on(&report(&i), "dec_fixed_cost"));
         i.env = EnvFlags::read(|n| (n == "INK_DEC_FIXED_COST").then(|| "0".to_string()));
         assert_eq!(off(&report(&i), "dec_fixed_cost"), (OffKind::OptOut, "INK_DEC_FIXED_COST=0".into()));
+        assert!(report(&i).unaccepted(&Policy::default()).is_empty());
+    }
+
+    #[test]
+    fn chunked_decode_commits_are_on_by_default_and_opt_out_at_zero() {
+        assert_eq!(cb_chunk_layers(None), Ok(CB_CHUNK_DEFAULT));
+        assert!(CB_CHUNK_DEFAULT > 0);
+        assert_eq!(cb_chunk_layers(Some("0")), Ok(0));
+        assert_eq!(cb_chunk_layers(Some("4")), Ok(4));
+        assert!(cb_chunk_layers(Some("yes")).unwrap_err().contains("INK_CB_CHUNK"));
+        let mut i = Inputs::serve_default();
+        assert_eq!(EnvFlags::default().cb_chunk, CB_CHUNK_DEFAULT, "on by default");
+        assert!(on(&report(&i), "chunked_decode_commits"));
+        i.env = EnvFlags::read(|n| (n == "INK_CB_CHUNK").then(|| "0".to_string()));
+        assert_eq!(off(&report(&i), "chunked_decode_commits"), (OffKind::OptOut, "INK_CB_CHUNK=0".into()));
         assert!(report(&i).unaccepted(&Policy::default()).is_empty());
     }
 
