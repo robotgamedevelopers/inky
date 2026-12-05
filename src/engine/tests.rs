@@ -6796,6 +6796,13 @@ fn decode_sg4_kernel_dispatch_selects_specialized_variants() {
     assert_eq!(gemm_dec_sg4_kernel(T_Q8_0, true), "k_gemm_dec_sg4_q8_0");
     assert_eq!(gemm_dec_sg4_kernel(T_BF16, true), "k_gemm_dec_sg4_bf16");
     assert_eq!(gemm_dec_sg4_kernel(T_Q5_0, true), "k_gemm_dec_sg4");
+    // INK_DEC_FIXED_COST (on): the 4 KiB-ring kernels, a uniform multi-segment dispatch specialised; off: as before
+    assert_eq!(gemm_dec_sg4_kernel_for(T_Q8_0, 3, true, true), "k_gemm_dec_sg4_q8_0_4k");
+    assert_eq!(gemm_dec_sg4_kernel_for(T_Q8_0, 3, false, true), "k_gemm_dec_sg4_4k");
+    assert_eq!(gemm_dec_sg4_kernel_for(T_Q4_K, 1, true, true), "k_gemm_dec_sg4_q4k_4k");
+    assert_eq!(gemm_dec_sg4_kernel_for(T_Q5_0, 1, true, true), "k_gemm_dec_sg4_4k");
+    assert_eq!(gemm_dec_sg4_kernel_for(T_Q8_0, 3, true, false), "k_gemm_dec_sg4");
+    assert_eq!(gemm_dec_sg4_kernel_for(T_Q8_0, 1, true, false), "k_gemm_dec_sg4_q8_0");
 
     assert_eq!(moe_dec_sg4_kernel(T_Q4_K, true), "k_moe_dec_sg4_4k_gu_q4k");
     assert_eq!(moe_dec_sg4_kernel(T_Q5_0, true), "k_moe_dec_sg4_4k_gu_q5_0");
@@ -6823,6 +6830,9 @@ fn decode_sg4_kernel_dispatch_selects_specialized_variants() {
     ] {
         assert!(KERNELS.contains(&moe_dec_sg4_kernel(wtype, situ)));
         assert!(KERNELS.contains(&gemm_dec_sg4_kernel(wtype, true)));
+        for (nseg, uniform, fixed) in [(1, true, true), (3, true, true), (3, false, true), (1, true, false), (3, true, false)] {
+            assert!(KERNELS.contains(&gemm_dec_sg4_kernel_for(wtype, nseg, uniform, fixed)));
+        }
         if let Some(rg) = moe_dec_rg_kernel(MOE_RG_NSG, wtype, situ) {
             assert!(KERNELS.contains(&rg), "{rg} is not prebuilt");
         }

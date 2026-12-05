@@ -136,6 +136,8 @@ pub(super) struct LiveCounters {
     mixed_tail_plans: AtomicU64,
     moe_decode_rg_passes: AtomicU64,
     parallel_cpu_sample_rows: AtomicU64,
+    chunked_decode_steps: AtomicU64,
+    mix_wave_dispatches: AtomicU64,
     prefill_span_keeps: AtomicU64,
     pub(super) retained_host_bytes: AtomicU64,
     pub(super) retained_host_budget_bytes: AtomicU64,
@@ -192,6 +194,13 @@ impl LiveCounters {
         }
     }
 
+    /// Plain decode steps committed in chunks (`INK_CB_CHUNK`), as the engine counts them (published once a step).
+    pub(super) fn set_chunked_decode_steps(&self, n: u64) {
+        if self.on() {
+            self.chunked_decode_steps.store(n, Ordering::Relaxed);
+        }
+    }
+
     /// Decode rows drawn on the parallel CPU sampler's threads (`INK_PARALLEL_CPU_SAMPLE`).
     pub(super) fn add_parallel_cpu_sample_rows(&self, n: u64) {
         if self.on() && n > 0 {
@@ -203,6 +212,13 @@ impl LiveCounters {
     pub(super) fn set_moe_decode_rg_passes(&self, n: u64) {
         if self.on() {
             self.moe_decode_rg_passes.store(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Mixer dispatches that ran several jobs as one `k_mix_wave` (`INK_DEC_FIXED_COST`), as the engine counts them (published once a step).
+    pub(super) fn set_mix_wave_dispatches(&self, n: u64) {
+        if self.on() {
+            self.mix_wave_dispatches.store(n, Ordering::Relaxed);
         }
     }
 
@@ -299,6 +315,8 @@ impl LiveCounters {
         put(obj, "mixed_tail_plans_total", self.mixed_tail_plans.load(Ordering::Relaxed));
         put(obj, "moe_decode_rg_passes_total", self.moe_decode_rg_passes.load(Ordering::Relaxed));
         put(obj, "parallel_cpu_sample_rows_total", self.parallel_cpu_sample_rows.load(Ordering::Relaxed));
+        put(obj, "chunked_decode_steps_total", self.chunked_decode_steps.load(Ordering::Relaxed));
+        put(obj, "mix_wave_dispatches_total", self.mix_wave_dispatches.load(Ordering::Relaxed));
         put(obj, "prefill_span_keeps_total", self.prefill_span_keeps.load(Ordering::Relaxed));
     }
 

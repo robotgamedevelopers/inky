@@ -26,13 +26,14 @@ const fn sw(name: &'static str, default: bool, what: &'static str) -> Switch {
 }
 
 /// Every on/off switch the engine and serve read.
-pub const SWITCHES: [Switch; 30] = [
+pub const SWITCHES: [Switch; 31] = [
     // performance paths that are on by default: `0` is the explicit opt-out
     sw("INK_TC_ATTN_DEC", true, "tensor-core decode attention (FP16 and KV8; KV4 off unless =1, see fast_paths)"),
     sw("INK_RELEASE_SUPERSEDED_STARTS", true, "release a card's superseded approximate starts when its turn completes"),
     sw("INK_MIXED_STEPS", true, "mixed prefill+decode steps: decoders ride prefill steps"),
     sw("INK_MIXED_TAIL_TRIM", true, "last-layer tail trim on a mixed step's prefill spans (its decode rows kept whole)"),
     sw("INK_PARALLEL_CPU_SAMPLE", true, "a step's CPU-sampled decode rows drawn on scoped threads, each lane's own RNG (same tokens)"),
+    sw("INK_DEC_FIXED_COST", true, "decode fixed-cost cuts: one k_mix_wave per mixer, 4 KiB sg4 GEMM ring (bit-identical)"),
     // measured off by default (an M5 quality gate or timing pair lost with them on): `1` opts in
     sw("INK_PROMPT_LOOKUP", false, "prompt-lookup (n-gram) speculative drafting in serve (M5: output tok/s lower in both pairs)"),
     sw("INK_SPARSE_PREFILL", false, "sparse top-k prefill attention past INK_SPARSE_PREFILL_MIN_CTX (slower and over the KL limit on M5)"),
