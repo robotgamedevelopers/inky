@@ -133,6 +133,7 @@ pub(super) struct LiveCounters {
     mixed_decode_rows: AtomicU64,
     mixed_prefill_rows: AtomicU64,
     batched_span_logits_steps: AtomicU64,
+    mixed_tail_plans: AtomicU64,
     moe_decode_rg_passes: AtomicU64,
     prefill_span_keeps: AtomicU64,
     pub(super) retained_host_bytes: AtomicU64,
@@ -194,6 +195,14 @@ impl LiveCounters {
     pub(super) fn set_moe_decode_rg_passes(&self, n: u64) {
         if self.on() {
             self.moe_decode_rg_passes.store(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Mixed prefill+decode steps whose prefill spans took the last-layer tail trim (`mixed_tail_trim`,
+    /// `INK_MIXED_TAIL_TRIM`), as the engine counts them (`Engine::mixed_tail_plans`, published once a step).
+    pub(super) fn set_mixed_tail_plans(&self, n: u64) {
+        if self.on() {
+            self.mixed_tail_plans.store(n, Ordering::Relaxed);
         }
     }
 
@@ -279,6 +288,7 @@ impl LiveCounters {
         put(obj, "mixed_decode_rows_total", self.mixed_decode_rows.load(Ordering::Relaxed));
         put(obj, "mixed_prefill_rows_total", self.mixed_prefill_rows.load(Ordering::Relaxed));
         put(obj, "batched_span_logits_steps_total", self.batched_span_logits_steps.load(Ordering::Relaxed));
+        put(obj, "mixed_tail_plans_total", self.mixed_tail_plans.load(Ordering::Relaxed));
         put(obj, "moe_decode_rg_passes_total", self.moe_decode_rg_passes.load(Ordering::Relaxed));
         put(obj, "prefill_span_keeps_total", self.prefill_span_keeps.load(Ordering::Relaxed));
     }

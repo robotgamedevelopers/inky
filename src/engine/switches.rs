@@ -168,19 +168,67 @@ mod tests {
     /// nothing honoured): a call that reads its value in engine or serve code, not only the fast-path report.
     /// `INK_NO_TENSOR` and `INKY_DISABLE_MPP` reach the engine through `EnvFlags::from_process` in
     /// `Engine::effective_use_mpp_for_tuning`; the KV8 reorderings through the `reorderings` array in `model.rs`.
+    /// `src` without comment lines and without `#[cfg(test)]` items (a braced item to its closing brace, an unbraced
+    /// one to its `;` or `,`), so a reader only in test code or a comment does not count.
+    fn production_only(src: &str) -> String {
+        let mut out = String::new();
+        let mut lines = src.lines();
+        while let Some(line) = lines.next() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            if t.starts_with("#[cfg(test)]") {
+                let mut depth = 0i64;
+                let mut opened = false;
+                for item in lines.by_ref() {
+                    let it = item.trim_start();
+                    if it.starts_with("//") || it.starts_with("#[") {
+                        continue;
+                    }
+                    depth += item.matches('{').count() as i64 - item.matches('}').count() as i64;
+                    opened |= item.contains('{');
+                    // a braced item ends at its closing brace; an unbraced one (`mod x;`, a struct-literal field
+                    // `x: Cell::new(0),`) at its `;` or `,`
+                    let end = item.trim_end();
+                    if (opened && depth <= 0) || (!opened && (end.ends_with(';') || end.ends_with(','))) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn production_only_drops_comments_and_test_items() {
+        let src = "fn a() { switches::env(\"A\"); }\n// switches::env(\"B\")\n#[cfg(test)]\nmod t {\n    fn c() { switches::env(\"C\"); }\n}\n#[cfg(test)]\nmod u;\n#[cfg(test)]\nfn d() { switches::env(\"D\") }\nlet s = S {\n    #[cfg(test)]\n    t: switches::env(\"F\"),\n    g: switches::env(\"G\"),\n};\nfn e() {}\n";
+        let p = production_only(src);
+        assert!(p.contains("\"A\"") && p.contains("\"G\"") && p.contains("fn e()"), "{p}");
+        assert!(!p.contains("\"F\""), "{p}");
+        assert!(!p.contains("\"B\"") && !p.contains("\"C\"") && !p.contains("mod u") && !p.contains("\"D\""), "{p}");
+    }
+
     #[test]
     fn every_switch_has_a_production_reader() {
-        let production = [
+        let production: Vec<String> = [
             include_str!("../engine.rs"),
             include_str!("model.rs"),
             include_str!("sparse_prefill.rs"),
             include_str!("../main.rs"),
             include_str!("../serve.rs"),
-        ];
-        let engine_rs = include_str!("../engine.rs");
+        ]
+        .iter()
+        .map(|src| production_only(src))
+        .collect();
+        let engine_rs = &production[0];
         let mpp = &engine_rs[engine_rs.find("fn effective_use_mpp_for_tuning").unwrap()..][..400];
         assert!(mpp.contains("EnvFlags::from_process") && mpp.contains("env.disable_mpp, env.no_tensor"), "{mpp}");
-        let reorderings = include_str!("model.rs");
+        assert!(production[1].contains("Engine::effective_use_mpp_for_tuning("), "model.rs builds use_mpp through it");
+        let reorderings = &production[1];
         let reorderings = reorderings[reorderings.find("let reorderings = [").unwrap()..].lines().next().unwrap();
         for s in SWITCHES {
             let n = s.name;

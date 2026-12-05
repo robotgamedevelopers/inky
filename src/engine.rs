@@ -2360,7 +2360,8 @@ pub struct Engine {
     /// last-layer tail trim on a mixed step's prefill spans (`INK_MIXED_TAIL_TRIM`, on by default;
     /// [`fast_paths::mixed_tail_trim_gate`]); tests switch it to compare a mixed step with and without the trim
     pub mixed_tail: std::cell::Cell<bool>,
-    /// mixed steps whose last layer took a tail-trim plan (the M5 parity test checks the trim ran)
+    /// mixed steps whose last layer took a tail-trim plan (the M5 parity test checks the trim ran; `/metrics`
+    /// `mixed_tail_plans_total`)
     pub mixed_tail_plans: std::cell::Cell<u64>,
     pub skip: std::cell::Cell<u32>,
     pub stop: std::cell::Cell<usize>,
