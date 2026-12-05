@@ -416,7 +416,7 @@ fn ink_file_reuse(value: Result<String, std::env::VarError>) -> Result<bool, Str
         "1" => Ok(true),
         _ => Err(format!("{name} must be 0 or 1")),
     };
-    Ok(ink_switch("INK_FILE_REUSE", value, parse)?.unwrap_or(false))
+    Ok(ink_switch("INK_FILE_REUSE", value, parse)?.unwrap_or(engine::switches::default_of("INK_FILE_REUSE")))
 }
 
 /// `INK_RELEASE_SUPERSEDED_STARTS`: internal experiment switch (AGENTS.md rule 2). 1: when a card's turn
@@ -428,7 +428,8 @@ fn ink_release_superseded_starts(value: Result<String, std::env::VarError>) -> R
         "1" => Ok(true),
         _ => Err(format!("{name} must be 0 or 1")),
     };
-    Ok(ink_switch("INK_RELEASE_SUPERSEDED_STARTS", value, parse)?.unwrap_or(false))
+    Ok(ink_switch("INK_RELEASE_SUPERSEDED_STARTS", value, parse)?
+        .unwrap_or(engine::switches::default_of("INK_RELEASE_SUPERSEDED_STARTS")))
 }
 
 /// `INK_REQUEST_FAIRNESS`: internal experiment switch (AGENTS.md rule 2). 1: record per-request
@@ -463,7 +464,7 @@ fn ink_prompt_lookup(value: Result<String, std::env::VarError>) -> Result<bool, 
         "1" => Ok(true),
         _ => Err(format!("{name} must be 0 or 1")),
     };
-    Ok(ink_switch("INK_PROMPT_LOOKUP", value, parse)?.unwrap_or(false))
+    Ok(ink_switch("INK_PROMPT_LOOKUP", value, parse)?.unwrap_or(engine::switches::default_of("INK_PROMPT_LOOKUP")))
 }
 
 /// `INK_PL_ROW_COST`: internal experiment switch (AGENTS.md rule 2). The prompt-lookup cost gate's price of one
@@ -2984,7 +2985,7 @@ fn run(o: &Opts) -> Result<(), String> {
     let toks = prompt_tokens(&tk, o);
     check_prompt_fits_ctx(toks.len(), eng.max_ctx).unwrap_or_else(|e| cli_error(e));
     let mut sess = Session::new(&eng, &tk);
-    if std::env::var("INK_KV_PREALLOC").is_ok() {
+    if engine::switches::env("INK_KV_PREALLOC") {
         sess.run().reserve(o.ctx, false);
     } // dev: no cache growth (to compare against)
     let mut sampler =
@@ -7057,7 +7058,7 @@ fn dbatch(o: &Opts) {
             let _ = time(0);
             let full = time(0);
             let empty = time(u32::MAX);
-            if n > engine::MAX_SPANS || std::env::var_os("INK_OLD_MOE_DEC").is_some() {
+            if n > engine::MAX_SPANS || engine::switches::env("INK_OLD_MOE_DEC") {
                 let tl = eng.moe_tiles();
                 println!("{n} lanes: {full:.2} ms GPU per step (empty {empty:.2} ms, last-layer touched experts: {} x8sg + {} x4sg)", tl[0].len(), tl[1].len());
             } else {
@@ -9370,6 +9371,11 @@ fn main() {
     if is_version_command(raw.get(1).map(String::as_str)) {
         println!("{}", version_line());
         return;
+    }
+    // every on/off INK_* switch takes 0 or 1; anything else is refused before any command runs
+    if let Err(e) = engine::switches::check_process() {
+        eprintln!("inky: {e}");
+        std::process::exit(2);
     }
     match raw.get(1).map(|s| s.as_str()) {
         Some("memd") => {

@@ -41,7 +41,7 @@ pub struct SparsePrefillCfg {
 
 /// Parse the `INK_SPARSE_PREFILL*` variables through `get` (the process environment in production, a map in tests).
 pub fn sparse_prefill_cfg_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<SparsePrefillCfg>, String> {
-    let on = get("INK_SPARSE_PREFILL").is_some_and(|v| !v.is_empty() && v != "0");
+    let on = super::switches::value("INK_SPARSE_PREFILL", get("INK_SPARSE_PREFILL").as_deref());
     if !on {
         return Ok(None);
     }

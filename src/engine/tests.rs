@@ -6073,9 +6073,13 @@ fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
     }
 
     // ARITH_ENV catches every step/load dev override including INK_NO_KV4_DC.
-    assert!(!arith_env_override(|_| false));
+    assert!(!arith_env_override(|_| None));
     for var in ARITH_ENV {
-        assert!(arith_env_override(|name| name == var), "{var} must trigger arith_env_override");
+        let v = if var == "INK_SPLITS" { "0,64" } else { "1" };
+        assert!(arith_env_override(|name| (name == var).then(|| v.to_string())), "{var} must trigger arith_env_override");
+        if var != "INK_SPLITS" {
+            assert!(!arith_env_override(|name| (name == var).then(|| "0".to_string())), "{var}=0 is the default kernels");
+        }
     }
     assert!(ARITH_ENV.contains(&"INK_NO_KV4_DC"));
 
@@ -6085,11 +6089,10 @@ fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
     assert!(!split_attn(true, false, |_| None));
     assert!(tc_dec_attn(true, false, |_| None));
     assert!(split_attn(true, false, only("INK_TC_ATTN_DEC", "0")));
-    assert!(split_attn(true, false, only("INK_TC_ATTN_DEC", " 0 ")));
     assert!(!tc_dec_attn(true, false, only("INK_TC_ATTN_DEC", "0")));
-    for on in ["1", "", "yes"] {
-        assert!(!split_attn(true, false, only("INK_TC_ATTN_DEC", on)), "INK_TC_ATTN_DEC={on:?} keeps it on");
-    }
+    assert!(!split_attn(true, false, only("INK_TC_ATTN_DEC", "1")), "INK_TC_ATTN_DEC=1 keeps it on");
+    // INK_NO_TC_ATTN=0 is not an opt-out (it used to be: the switch was read by presence)
+    assert!(!split_attn(true, false, only("INK_NO_TC_ATTN", "0")) && tc_dec_attn(true, false, only("INK_NO_TC_ATTN", "0")));
     assert!(!split_attn(true, false, only("INK_NO_TC_ATTN", "1")));
     assert!(!tc_dec_attn(true, false, only("INK_NO_TC_ATTN", "1")));
     assert!(!split_attn(true, true, |_| None));

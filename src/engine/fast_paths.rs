@@ -106,17 +106,6 @@ pub const fn tc_decode_attn_gate(hgemm: bool, exact: bool, no_tc_attn_env: bool,
     }
 }
 
-/// An on-by-default switch's explicit opt-out: the variable set to `0` (surrounding blanks ignored). Unset, empty
-/// or any other value leaves the path on.
-pub fn opted_out(v: Option<&str>) -> bool {
-    v.is_some_and(|v| v.trim() == "0")
-}
-
-/// `INK_TC_ATTN_DEC=0` in the process environment (the engine reads it at step time).
-pub fn tc_attn_dec_off_from_process() -> bool {
-    opted_out(std::env::var("INK_TC_ATTN_DEC").ok().as_deref())
-}
-
 /// Last-layer tail trim, configuration part. Per step ([`tail_trim_step`]) it also needs a prefill step that is not
 /// verify; then each span longer than `TAIL_MIN_T` is trimmed ([`tail_trim_start`]), one span in place, several
 /// through `TailPlan` (compact rows).
@@ -343,26 +332,22 @@ pub struct EnvFlags {
     pub tc_lazy_rescale: bool,
 }
 
-/// `value` set to something other than empty or `0`.
-fn truthy(v: Option<String>) -> bool {
-    v.is_some_and(|v| !v.is_empty() && v != "0")
-}
-
 impl EnvFlags {
-    /// Read through `get` (the process environment in production), with each name's own rule: the engine tests
-    /// some for presence (`var_os(..).is_some()`) and others for a truthy value.
+    /// Read through `get` (the process environment in production): every name is a `0`/`1` switch
+    /// (`engine::switches`), unset taking its default.
     pub fn read(get: impl Fn(&str) -> Option<String>) -> EnvFlags {
+        let on = |name: &str| crate::engine::switches::value(name, get(name).as_deref());
         EnvFlags {
-            disable_mpp: truthy(get("INKY_DISABLE_MPP")),
-            no_tensor: get("INK_NO_TENSOR").is_some(),
-            no_hgemm: get("INK_NO_HGEMM").is_some(),
-            no_tc_attn: get("INK_NO_TC_ATTN").is_some(),
-            tc_attn_dec_off: opted_out(get("INK_TC_ATTN_DEC").as_deref()),
-            old_moe_dec: get("INK_OLD_MOE_DEC").is_some(),
-            old_mixb: get("INK_OLD_MIXB").is_some(),
-            generic_moe: truthy(get("INK_GENERIC_MOE")),
-            tc_exp2: truthy(get("INK_TC_EXP2")),
-            tc_lazy_rescale: truthy(get("INK_TC_LAZY_RESCALE")),
+            disable_mpp: on("INKY_DISABLE_MPP"),
+            no_tensor: on("INK_NO_TENSOR"),
+            no_hgemm: on("INK_NO_HGEMM"),
+            no_tc_attn: on("INK_NO_TC_ATTN"),
+            tc_attn_dec_off: !on("INK_TC_ATTN_DEC"),
+            old_moe_dec: on("INK_OLD_MOE_DEC"),
+            old_mixb: on("INK_OLD_MIXB"),
+            generic_moe: on("INK_GENERIC_MOE"),
+            tc_exp2: on("INK_TC_EXP2"),
+            tc_lazy_rescale: on("INK_TC_LAZY_RESCALE"),
         }
     }
     pub fn from_process() -> EnvFlags {
@@ -806,13 +791,14 @@ mod tests {
             assert!(on(&r, "tc_prefill_attn"), "kv8={kv8}: #234: KV8 prefill is on the tensor cores");
             assert!(on(&r, "tc_decode_attn"), "kv8={kv8}: every cache format has tensor-core decode kernels");
             assert!(r.unaccepted(&Policy::default()).is_empty());
-            // INK_TC_ATTN_DEC=0 is a named opt-out the policy accepts; any other value leaves it on
+            // INK_TC_ATTN_DEC=0 is a named opt-out the policy accepts; =1 leaves it on (other values are refused
+            // at startup, `switches::check`)
             i.env = EnvFlags::read(|name| (name == "INK_TC_ATTN_DEC").then(|| "0".to_string()));
             let r = report(&i);
             assert_eq!(off(&r, "tc_decode_attn"), (OffKind::OptOut, "INK_TC_ATTN_DEC=0".into()), "kv8={kv8}");
             assert!(on(&r, "tc_prefill_attn"), "kv8={kv8}: the decode opt-out leaves prefill alone");
             assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty());
-            for v in ["1", "", "true"] {
+            for v in ["1"] {
                 i.env = EnvFlags::read(|name| (name == "INK_TC_ATTN_DEC").then(|| v.to_string()));
                 assert!(on(&report(&i), "tc_decode_attn"), "kv8={kv8}: INK_TC_ATTN_DEC={v:?}");
             }
@@ -1012,8 +998,10 @@ mod tests {
             );
             assert_eq!(hgemm_gate(b(0), b(1), b(2)).is_on(), crate::engine::Engine::resolve_effective_hgemm(b(0), b(1), b(2)));
             // `ArithKnobs::split_attn` derives from the decode gate, the same for every cache format
-            let get = |name: &str| {
-                ((name == "INK_NO_TC_ATTN" && no_tc) || (name == "INK_TC_ATTN_DEC" && dec_off)).then(|| "0".to_string())
+            let get = |name: &str| match name {
+                "INK_NO_TC_ATTN" => no_tc.then(|| "1".to_string()),
+                "INK_TC_ATTN_DEC" => dec_off.then(|| "0".to_string()),
+                _ => None,
             };
             assert_eq!(
                 crate::engine::split_attn(hgemm, exact, get),
@@ -1048,10 +1036,10 @@ mod tests {
         assert_eq!(j["paths"]["sparse_topk"]["kind"], "mode");
         assert_eq!(j["paths"]["tc_attn_row_blocks"]["kind"], "missing");
         assert_eq!(j["paths"]["tc_prefill_attn"]["on"], true);
-        assert_eq!(j["off"], 6);
+        assert_eq!(j["off"], 5);
         assert_eq!(j["unaccepted"], serde_json::json!(["tc_attn_row_blocks", "sparse_topk"]));
         let lines = r.log_lines(&policy);
-        assert!(lines[0].contains("6 off, 2 off without an opt-out"), "{}", lines[0]);
+        assert!(lines[0].contains("5 off, 2 off without an opt-out"), "{}", lines[0]);
         assert!(lines.iter().any(|l| l.contains("!! OFF  sparse_topk") && l.contains("--full-attn-budget")), "{lines:?}");
         assert!(lines.last().unwrap().contains("WARNING") && lines.last().unwrap().contains("sparse_topk"));
     }
