@@ -4084,6 +4084,7 @@ fn scheduler_with_mixed(
                     .flat_map(|(k, (cs, &(_, p0, _)))| cs.iter().map(move |&c| (n_dec + k, c - p0)))
                     .collect();
                 eng.keep_span_states(&keeps);
+                live.add_prefill_span_keeps(keeps.len() as u64);
                 let began = Instant::now();
                 let cb = eng.gpu.cmd();
                 eng.encode_mixed_logits(&cb, &spans, n_dec, &want_logits, &omegas);
@@ -4460,6 +4461,7 @@ fn scheduler_with_mixed(
                     .flat_map(|(k, (cs, &(_, p0, _)))| cs.iter().map(move |&c| (k, c - p0)))
                     .collect();
                 eng.keep_span_states(&keeps);
+                live.add_prefill_span_keeps(keeps.len() as u64);
                 let began = Instant::now();
                 let cb = eng.gpu.cmd();
                 eng.encode_spans_logits(&cb, &spans, &want_logits, false);
