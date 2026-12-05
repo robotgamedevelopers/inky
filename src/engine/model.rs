@@ -178,6 +178,10 @@ impl PreparedModel {
             format!("#define KV4 1\n#define KV4_DC_OFF {k_dc_rot_off}u\n")
         } else if kv8 {
             let softmax = super::tc_softmax_defines(kv8, tc_exp2, tc_lazy);
+            let exposure = &super::fast_paths::EXPOSURE;
+            let relaxed = std::sync::atomic::Ordering::Relaxed;
+            exposure.exp2_compiled.store(softmax.contains("TC_ATT_EXP2"), relaxed);
+            exposure.lazy_rescale_compiled.store(softmax.contains("TC_ATT_LAZY_RESCALE"), relaxed);
             if !softmax.is_empty() {
                 eprintln!("[inky] tensor-core prefill softmax reordered: {}", softmax.trim_end().replace('\n', ", "));
             }

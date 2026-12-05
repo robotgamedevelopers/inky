@@ -106,6 +106,53 @@ pub const fn tc_decode_attn_gate(hgemm: bool, exact: bool, no_tc_attn_env: bool,
     }
 }
 
+/// Process-wide exposure counters: proof that an on-by-default path actually ran (`/metrics`
+/// `fast_path_*_total`). Counted where the engine encodes the dispatch, so a path the report calls on but no step
+/// reached stays at 0.
+pub struct Exposure {
+    /// tensor-core decode attention dispatches (`k_attn_tc_dec`, `_solo`, `k_attn_tc_grp_dec`, `k_attn_tc_sparse_dec`)
+    pub tc_decode_attn: std::sync::atomic::AtomicU64,
+    /// tensor-core prefill attention dispatches (`k_attn_tc_fixed_b`, `k_attn_tc_fixed_blk`)
+    pub tc_prefill_attn: std::sync::atomic::AtomicU64,
+    /// tensor-core prefill attention dispatches from a library compiled with `TC_ATT_EXP2`
+    pub tc_exp2: std::sync::atomic::AtomicU64,
+    /// tensor-core prefill attention dispatches from a library compiled with `TC_ATT_LAZY_RESCALE`
+    pub tc_lazy_rescale: std::sync::atomic::AtomicU64,
+    /// full-attention prefill passes that ran sparse (`SparsePrefillStats::sparse_passes`)
+    pub sparse_prefill_passes: std::sync::atomic::AtomicU64,
+    /// the loaded library has the `TC_ATT_EXP2` / `TC_ATT_LAZY_RESCALE` defines (set when `into_engine_mode` builds it)
+    pub exp2_compiled: std::sync::atomic::AtomicBool,
+    pub lazy_rescale_compiled: std::sync::atomic::AtomicBool,
+}
+
+pub static EXPOSURE: Exposure = Exposure {
+    tc_decode_attn: std::sync::atomic::AtomicU64::new(0),
+    tc_prefill_attn: std::sync::atomic::AtomicU64::new(0),
+    tc_exp2: std::sync::atomic::AtomicU64::new(0),
+    tc_lazy_rescale: std::sync::atomic::AtomicU64::new(0),
+    sparse_prefill_passes: std::sync::atomic::AtomicU64::new(0),
+    exp2_compiled: std::sync::atomic::AtomicBool::new(false),
+    lazy_rescale_compiled: std::sync::atomic::AtomicBool::new(false),
+};
+
+/// Count one dispatch of kernel `pso` in [`EXPOSURE`] (a prefix compare; nothing for other kernels).
+#[inline]
+pub fn count_dispatch(pso: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(rest) = pso.strip_prefix("k_attn_tc_") else { return };
+    if rest.starts_with("fixed") {
+        EXPOSURE.tc_prefill_attn.fetch_add(1, Relaxed);
+        if EXPOSURE.exp2_compiled.load(Relaxed) {
+            EXPOSURE.tc_exp2.fetch_add(1, Relaxed);
+        }
+        if EXPOSURE.lazy_rescale_compiled.load(Relaxed) {
+            EXPOSURE.tc_lazy_rescale.fetch_add(1, Relaxed);
+        }
+    } else {
+        EXPOSURE.tc_decode_attn.fetch_add(1, Relaxed);
+    }
+}
+
 /// Last-layer tail trim, configuration part. Per step ([`tail_trim_step`]) it also needs a prefill step that is not
 /// verify; then each span longer than `TAIL_MIN_T` is trimmed ([`tail_trim_start`]), one span in place, several
 /// through `TailPlan` (compact rows).
@@ -767,6 +814,25 @@ mod tests {
 
     fn on(r: &Report, id: &str) -> bool {
         r.get(id).unwrap_or_else(|| panic!("no {id}")).on
+    }
+
+    #[test]
+    fn exposure_counts_tensor_core_attention_dispatches_by_family() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
+        let (d0, p0) = (before(&EXPOSURE.tc_decode_attn), before(&EXPOSURE.tc_prefill_attn));
+        for k in ["k_attn_tc_dec", "k_attn_tc_dec_solo", "k_attn_tc_grp_dec", "k_attn_tc_sparse_dec"] {
+            count_dispatch(k);
+        }
+        for k in ["k_attn_tc_fixed_b", "k_attn_tc_fixed_blk"] {
+            count_dispatch(k);
+        }
+        for k in ["k_attn", "k_attn_dec_solo", "k_attn_grp_dec", "k_attn_sparse_dec", "k_gemm_t"] {
+            count_dispatch(k);
+        }
+        // other tests may dispatch concurrently, so at least these
+        assert!(before(&EXPOSURE.tc_decode_attn) >= d0 + 4);
+        assert!(before(&EXPOSURE.tc_prefill_attn) >= p0 + 2);
     }
 
     #[test]

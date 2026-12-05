@@ -453,6 +453,7 @@ impl Engine {
             kept += t.total_sel_blks as u64;
             causal += t.total_blks as u64;
         }
+        super::fast_paths::EXPOSURE.sparse_prefill_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.bump_sparse_prefill_stats(|s| {
             s.sparse_passes += 1;
             s.qblocks += plan.n_qb as u64;

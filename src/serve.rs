@@ -7359,6 +7359,13 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
         put(&mut obj, "spill_read_wall_us_total", sp.read_us_total.load(Ordering::Relaxed));
     }
     live.insert_reuse(&mut obj);
+    // exposure of the on-by-default fast paths (`engine::fast_paths::EXPOSURE`): each counts only once it ran
+    let exposure = &crate::engine::fast_paths::EXPOSURE;
+    put(&mut obj, "fast_path_tc_decode_attn_dispatches_total", exposure.tc_decode_attn.load(Ordering::Relaxed));
+    put(&mut obj, "fast_path_tc_prefill_attn_dispatches_total", exposure.tc_prefill_attn.load(Ordering::Relaxed));
+    put(&mut obj, "fast_path_tc_exp2_dispatches_total", exposure.tc_exp2.load(Ordering::Relaxed));
+    put(&mut obj, "fast_path_tc_lazy_rescale_dispatches_total", exposure.tc_lazy_rescale.load(Ordering::Relaxed));
+    put(&mut obj, "fast_path_sparse_prefill_passes_total", exposure.sparse_prefill_passes.load(Ordering::Relaxed));
     os.insert(&mut obj);
     put(&mut obj, "os_power_source_changes_total", live.note_power(os.power));
     obj

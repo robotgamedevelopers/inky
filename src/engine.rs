@@ -2298,7 +2298,7 @@ pub struct Engine {
     pending_sketch_batches: RefCell<std::collections::VecDeque<PendingSketchBatch>>,
     /// Count of `k_build_full_sketch_l2` catch-up dispatches emitted by `catch_up_l2_sketch` (for pipelined CLI telemetry/tests).
     l2_catchup_dispatches: Cell<usize>,
-    /// Sparse prefill (`INK_SPARSE_PREFILL`, off by default): settings, scratch and counters.
+    /// Sparse prefill (`INK_SPARSE_PREFILL`, on by default past 65,536 tokens): settings, scratch and counters.
     sparse_prefill: sparse_prefill::SparsePrefillState,
     /// Sparse top-k rows of the verify step being encoded ([`plan_verify_sparse_rows`]); set only while its layers run.
     verify_sparse: RefCell<Option<VerifySparseStep>>,
@@ -6126,6 +6126,7 @@ impl Engine {
         e.pso(&self.gpu.pso(pso));
         e.bytes(args, 5);
         e.dispatch(grid, tg);
+        fast_paths::count_dispatch(pso);
     }
     fn go<T>(&self, e: &Enc, cls: u32, pso: &str, args: &T, grid: (usize, usize, usize), tg: usize) {
         if self.skip.get() & (1 << cls) != 0 {
@@ -6136,6 +6137,7 @@ impl Engine {
         e.bytes(args, 5);
         e.dispatch(grid, tg);
         e.barrier();
+        fast_paths::count_dispatch(pso);
     }
     fn mv(&self, e: &Enc, cls: u32, segs: &[Seg]) {
         self.mv_post(e, cls, segs, MvArgs::default());
