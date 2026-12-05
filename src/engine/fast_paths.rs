@@ -332,15 +332,20 @@ pub const fn sparse_topk_gate(sparse_topk: bool, exact: bool, full_attn_budget: 
     }
 }
 
-/// Sparse top-k prefill attention (`INK_SPARSE_PREFILL`, `src/engine/sparse_prefill.rs`): on by default, for query
-/// blocks past `INK_SPARSE_PREFILL_MIN_CTX` (65,536 tokens by default, the `--sparse-min-ctx` default);
-/// `INK_SPARSE_PREFILL=0` opts out. It needs tensor-core prefill attention (the masked kernel is
+/// Sparse top-k prefill attention (`INK_SPARSE_PREFILL`, `src/engine/sparse_prefill.rs`), for query blocks past
+/// `INK_SPARSE_PREFILL_MIN_CTX` (65,536 tokens by default, the `--sparse-min-ctx` default): off by default, measured
+/// slower and over the long-context KL limit on the M5 ([`SPARSE_PREFILL_DEFAULT_OFF`]); `INK_SPARSE_PREFILL=1` opts in. It needs tensor-core prefill attention (the masked kernel is
 /// `k_attn_tc_fixed_blk`), the `--sparse-topk` block sketches and no `--full-attn-budget`. `Engine::encode_spans`
 /// calls this per span pass with that step's `tc_attn`; a span past the floor that it turns away runs dense and
 /// counts a fallback. The report gives a missing prerequisite the kind of that prerequisite's own gate.
+pub const SPARSE_PREFILL_DEFAULT_OFF: &str = "off by default: on the M5 (Stella, e8bca79d, 70K production-model probe; \
+72 sparse passes, 27.2% of causal blocks kept, no dense fallbacks) it was slower (prefill 62.2 s vs 54.0 s dense) and \
+failed long-context KL (mean 0.01314 vs limit 0.01, max 0.58772 at token 70052 vs limit 0.10, 6 positions over 0.05); \
+INK_SPARSE_PREFILL=1 opts in";
+
 pub const fn sparse_prefill_gate(on_env: bool, tc_prefill_attn: bool, sparse_topk: bool, full_attn_budget: bool) -> Gate {
     if !on_env {
-        Gate::Off(OffKind::OptOut, "INK_SPARSE_PREFILL=0")
+        Gate::Off(OffKind::Default, SPARSE_PREFILL_DEFAULT_OFF)
     } else if !tc_prefill_attn {
         Gate::Off(OffKind::Mode, "tensor-core prefill attention is off (tc_prefill_attn): the mask lives in that kernel")
     } else if !sparse_topk {
@@ -1026,11 +1031,13 @@ mod tests {
     #[test]
     fn serve_default_keeps_every_path_on_but_the_measured_defaults() {
         let r = report(&Inputs::serve_default());
-        assert!(on(&r, "sparse_prefill"), "sparse prefill is on by default past 65,536 tokens");
+        let (kind, why) = off(&r, "sparse_prefill");
+        assert_eq!(kind, OffKind::Default, "sparse prefill is measured off by default");
+        assert!(why.contains("70052") && why.contains("INK_SPARSE_PREFILL=1"), "{why}");
         // under the default KV4 cache: tensor-core decode is off by default (it fails the M5 defaultgate) and the
-        // KV8-only softmax reorderings are off as the format's rule; the policy accepts all three
+        // KV8-only softmax reorderings are off as the format's rule, beside sparse prefill; the policy accepts them
         let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
-        assert_eq!(offs, ["tc_decode_attn", "tc_exp2", "tc_lazy_rescale"]);
+        assert_eq!(offs, ["tc_decode_attn", "sparse_prefill", "tc_exp2", "tc_lazy_rescale"]);
         let (kind, why) = off(&r, "tc_decode_attn");
         assert_eq!(kind, OffKind::Default);
         assert!(why.contains("defaultgate") && why.contains("INK_TC_ATTN_DEC=1"), "{why}");
@@ -1038,27 +1045,26 @@ mod tests {
             assert_eq!(off(&r, id).0, OffKind::Default, "{id}");
         }
         assert!(r.unaccepted(&Policy::default()).is_empty());
-        // under --kv8 every path is on but the two softmax reorderings, measured off (M5 confident-KL bound)
+        // under --kv8 every path is on but the measured-off ones: sparse prefill and the two softmax reorderings
         let mut i = Inputs::serve_default();
         i.kv8 = true;
         i.kv4 = !i.kv8;
         let r = report(&i);
         let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
-        assert_eq!(offs, ["tc_exp2", "tc_lazy_rescale"]);
+        assert_eq!(offs, ["sparse_prefill", "tc_exp2", "tc_lazy_rescale"]);
         assert!(r.unaccepted(&Policy::default()).is_empty());
     }
 
     #[test]
-    fn sparse_prefill_is_on_by_default_and_names_what_blocks_it() {
+    fn sparse_prefill_is_measured_off_by_default_and_names_what_blocks_it_when_asked() {
         let mut i = Inputs::serve_default();
-        assert!(i.sparse_prefill, "INK_SPARSE_PREFILL defaults to on");
-        assert!(on(&report(&i), "sparse_prefill"));
-        // the explicit opt-out
-        i.sparse_prefill = false;
+        assert!(!i.sparse_prefill, "INK_SPARSE_PREFILL defaults to off");
         let r = report(&i);
-        assert_eq!(off(&r, "sparse_prefill"), (OffKind::OptOut, "INK_SPARSE_PREFILL=0".into()));
+        assert_eq!(off(&r, "sparse_prefill"), (OffKind::Default, SPARSE_PREFILL_DEFAULT_OFF.into()));
         assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty());
+        // INK_SPARSE_PREFILL=1
         i.sparse_prefill = true;
+        assert!(on(&report(&i), "sparse_prefill"));
         // a prerequisite switched off by its own opt-out is an accepted opt-out here too
         i.env.no_tc_attn = true;
         let (kind, why) = off(&report(&i), "sparse_prefill");
@@ -1180,7 +1186,7 @@ mod tests {
         assert_eq!(kind, OffKind::Mode);
         assert!(why.contains("--exact"), "{why}");
         let ids: Vec<&str> = r.unaccepted(&Policy::default()).iter().map(|p| p.id).collect();
-        assert_eq!(ids, ["tc_prefill_attn", "tc_decode_attn", "sparse_topk", "sparse_prefill", "kv_stitch"]);
+        assert_eq!(ids, ["tc_prefill_attn", "tc_decode_attn", "sparse_topk", "kv_stitch"]);
         let accepted = Policy { require: true, opt_out: ids.iter().map(|s| s.to_string()).collect() };
         assert!(r.unaccepted(&accepted).is_empty());
     }
@@ -1208,7 +1214,7 @@ mod tests {
         // only the KV4 tc decode default, the KV8-only tc softmax switches and the LoRA arm itself are off; the
         // policy accepts them
         let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
-        assert_eq!(offs, ["tc_decode_attn", "attn_proj_plain", "tc_exp2", "tc_lazy_rescale"]);
+        assert_eq!(offs, ["tc_decode_attn", "sparse_prefill", "attn_proj_plain", "tc_exp2", "tc_lazy_rescale"]);
         assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty());
     }
 
@@ -1456,11 +1462,11 @@ mod tests {
         assert_eq!(j["paths"]["sparse_topk"]["kind"], "mode");
         assert_eq!(j["paths"]["tc_attn_row_blocks"]["kind"], "missing");
         assert_eq!(j["paths"]["tc_prefill_attn"]["on"], true);
-        assert_eq!(j["paths"]["sparse_prefill"]["kind"], "mode");
+        assert_eq!(j["paths"]["sparse_prefill"]["kind"], "default_off");
         assert_eq!(j["off"], 6);
-        assert_eq!(j["unaccepted"], serde_json::json!(["tc_attn_row_blocks", "sparse_topk", "sparse_prefill"]));
+        assert_eq!(j["unaccepted"], serde_json::json!(["tc_attn_row_blocks", "sparse_topk"]));
         let lines = r.log_lines(&policy);
-        assert!(lines[0].contains("6 off, 3 off without an opt-out"), "{}", lines[0]);
+        assert!(lines[0].contains("6 off, 2 off without an opt-out"), "{}", lines[0]);
         assert!(lines.iter().any(|l| l.contains("!! OFF  sparse_topk") && l.contains("--full-attn-budget")), "{lines:?}");
         assert!(lines.last().unwrap().contains("WARNING") && lines.last().unwrap().contains("sparse_topk"));
     }

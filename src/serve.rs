@@ -15331,7 +15331,7 @@ mod tests {
         assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["on"], false);
         assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["kind"], "mode");
         assert_eq!(h["fast_paths"]["paths"]["tc_prefill_attn"]["on"], false);
-        assert_eq!(h["fast_paths"]["unaccepted"], json!(["tc_prefill_attn", "tc_decode_attn", "sparse_topk", "sparse_prefill"]));
+        assert_eq!(h["fast_paths"]["unaccepted"], json!(["tc_prefill_attn", "tc_decode_attn", "sparse_topk"]));
         assert_eq!(h["fast_paths"]["require"], false);
     }
 

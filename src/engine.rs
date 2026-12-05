@@ -2438,7 +2438,7 @@ pub struct Engine {
     pending_sketch_batches: RefCell<std::collections::VecDeque<PendingSketchBatch>>,
     /// Count of `k_build_full_sketch_l2` catch-up dispatches emitted by `catch_up_l2_sketch` (for pipelined CLI telemetry/tests).
     l2_catchup_dispatches: Cell<usize>,
-    /// Sparse prefill (`INK_SPARSE_PREFILL`, on by default past 65,536 tokens): settings, scratch and counters.
+    /// Sparse prefill (`INK_SPARSE_PREFILL=1`, off by default, past 65,536 tokens): settings, scratch and counters.
     sparse_prefill: sparse_prefill::SparsePrefillState,
     /// Sparse top-k rows of the verify step being encoded ([`plan_verify_sparse_rows`]); set only while its layers run.
     verify_sparse: RefCell<Option<VerifySparseStep>>,
@@ -10425,7 +10425,7 @@ impl Engine {
                 };
                 self.keep_state(e, si, &su, C_KVPREP, (NKV * HD / 256, 1, 1));
                 self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
-                // Sparse prefill (`INK_SPARSE_PREFILL`, on by default past 65,536 tokens): per 64-row query block,
+                // Sparse prefill (`INK_SPARSE_PREFILL=1`, off by default, past 65,536 tokens): per 64-row query block,
                 // the key blocks this full pass attends to; `None` (always when off) runs the dense path unchanged.
                 let sparse_sel = if l.swa {
                     None

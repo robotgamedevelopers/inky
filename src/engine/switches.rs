@@ -29,13 +29,13 @@ const fn sw(name: &'static str, default: bool, what: &'static str) -> Switch {
 pub const SWITCHES: [Switch; 28] = [
     // performance paths that are on by default: `0` is the explicit opt-out
     sw("INK_TC_ATTN_DEC", true, "tensor-core decode attention (FP16 and KV8; KV4 off unless =1, see fast_paths)"),
-    sw("INK_SPARSE_PREFILL", true, "sparse top-k prefill attention past INK_SPARSE_PREFILL_MIN_CTX"),
     sw("INK_PROMPT_LOOKUP", true, "prompt-lookup (n-gram) speculative drafting in serve"),
     sw("INK_RELEASE_SUPERSEDED_STARTS", true, "release a card's superseded approximate starts when its turn completes"),
     sw("INK_MIXED_STEPS", true, "mixed prefill+decode steps: decoders ride prefill steps"),
     sw("INK_MIXED_TAIL_TRIM", true, "last-layer tail trim on a mixed step's prefill spans (its decode rows kept whole)"),
     sw("INK_MESSAGES_ECHO_THINKING", true, "/v1/messages renders inky's own signed thinking blocks back into the prompt"),
     // measured off by default (an M5 quality gate failed with them on): `1` opts in
+    sw("INK_SPARSE_PREFILL", false, "sparse top-k prefill attention past INK_SPARSE_PREFILL_MIN_CTX (slower and over the KL limit on M5)"),
     sw("INK_TC_EXP2", false, "exp2 softmax in tensor-core prefill attention (KV8 only; fails the M5 confident-KL bound)"),
     sw("INK_TC_LAZY_RESCALE", false, "lazy O rescale in tensor-core prefill attention (KV8 only; fails the M5 confident-KL bound)"),
     // dev opt-outs: `1` takes a path off
@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn performance_paths_are_on_by_default() {
-        for name in ["INK_TC_ATTN_DEC", "INK_SPARSE_PREFILL", "INK_PROMPT_LOOKUP", "INK_RELEASE_SUPERSEDED_STARTS"] {
+        for name in ["INK_TC_ATTN_DEC", "INK_PROMPT_LOOKUP", "INK_RELEASE_SUPERSEDED_STARTS"] {
             assert!(default_of(name), "{name}");
         }
     }
