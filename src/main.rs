@@ -514,7 +514,7 @@ fn ink_messages_echo_thinking(value: Result<String, std::env::VarError>) -> Resu
         "1" => Ok(true),
         _ => Err(format!("{name} must be 0 or 1")),
     };
-    Ok(ink_switch("INK_MESSAGES_ECHO_THINKING", value, parse)?.unwrap_or(true))
+    Ok(ink_switch("INK_MESSAGES_ECHO_THINKING", value, parse)?.unwrap_or(engine::switches::default_of("INK_MESSAGES_ECHO_THINKING")))
 }
 
 /// Apply the internal experiment switches to parsed serve options, reading each variable through `read`.

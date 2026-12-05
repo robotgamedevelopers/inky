@@ -26,7 +26,7 @@ const fn sw(name: &'static str, default: bool, what: &'static str) -> Switch {
 }
 
 /// Every on/off switch the engine and serve read.
-pub const SWITCHES: [Switch; 27] = [
+pub const SWITCHES: [Switch; 28] = [
     // performance paths that are on by default: `0` is the explicit opt-out
     sw("INK_TC_ATTN_DEC", true, "tensor-core decode attention (FP16, KV4, KV8)"),
     sw("INK_SPARSE_PREFILL", true, "sparse top-k prefill attention past INK_SPARSE_PREFILL_MIN_CTX"),
@@ -36,6 +36,7 @@ pub const SWITCHES: [Switch; 27] = [
     sw("INK_FILE_REUSE", true, "an identical cartridge file repeat binds the conversation's warm checkpoint"),
     sw("INK_RELEASE_SUPERSEDED_STARTS", true, "release a card's superseded approximate starts when its turn completes"),
     sw("INK_MIXED_STEPS", true, "mixed prefill+decode steps: decoders ride prefill steps"),
+    sw("INK_MESSAGES_ECHO_THINKING", true, "/v1/messages renders inky's own signed thinking blocks back into the prompt"),
     // dev opt-outs: `1` takes a path off
     sw("INK_NO_TC_ATTN", false, "tensor-core attention off, prefill and decode"),
     sw("INK_NO_HGEMM", false, "fp16 prefill GEMMs off"),
