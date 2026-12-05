@@ -124,7 +124,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --record-dir DIR  record requests and response metrics as cards-YYYYMMDD.jsonl in DIR
   --record-max-bytes N
                     max bytes per segment before rotating to .1 (default 104857600); larger rows are dropped
-  --spill-dir DIR   directory for lazy LRU SSD block spill (mode 0700; files 0600)
+  --spill-dir DIR   directory for lazy SSD block spill (mode 0700; files 0600)
   --max-spill-bytes N
                     maximum bytes kept in --spill-dir before LRU disk GC (default 64 GiB)
   --isolate-cache   give every request a distinct cache namespace (disables cross-request prefix reuse)
@@ -436,6 +436,17 @@ fn ink_release_superseded_starts(value: Result<String, std::env::VarError>) -> R
         .unwrap_or(engine::switches::default_of("INK_RELEASE_SUPERSEDED_STARTS")))
 }
 
+/// `INK_RETAIN_LRU`: dev opt-out (AGENTS.md rule 2). 1: retained start points are evicted by plain LRU under the card
+/// lease, as before reuse ranking; unset or 0, by demonstrated reuse per byte (`ServeBlockCache` `EvictionRank`).
+fn ink_retain_lru(value: Result<String, std::env::VarError>) -> Result<bool, String> {
+    let parse = |name: &str, value: &str| match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("{name} must be 0 or 1")),
+    };
+    Ok(ink_switch("INK_RETAIN_LRU", value, parse)?.unwrap_or(engine::switches::default_of("INK_RETAIN_LRU")))
+}
+
 /// `INK_REQUEST_FAIRNESS`: internal experiment switch (AGENTS.md rule 2). 1: record per-request
 /// fairness on `response.sched`; unset or 0, off.
 fn ink_request_fairness(value: Result<String, std::env::VarError>) -> Result<bool, String> {
@@ -536,6 +547,7 @@ fn apply_ink_switches(
         eprintln!("{note}");
     }
     o.release_superseded_starts = ink_release_superseded_starts(read("INK_RELEASE_SUPERSEDED_STARTS"))?;
+    o.retain_lru = ink_retain_lru(read("INK_RETAIN_LRU"))?;
     o.request_fairness = ink_request_fairness(read("INK_REQUEST_FAIRNESS"))?;
     o.dispatch_trace = ink_dispatch_trace(read("INK_DISPATCH_TRACE"))?;
     if o.dispatch_trace && o.record_dir.is_none() {
@@ -854,6 +866,7 @@ fn parse_serve(
         prefill_share: serve::DEFAULT_PREFILL_SHARE,
         prefill_step_cap: None,
         release_superseded_starts: false,
+        retain_lru: false,
         request_fairness: false,
         dispatch_trace: false,
         response_timeout: serve::DEFAULT_RESPONSE_TIMEOUT,
@@ -1819,6 +1832,9 @@ mod cli_tests {
         for (v, want) in [(None, true), (Some("1"), true), (Some("0"), false)] {
             let (_, cache) = configured(&[], "INK_RELEASE_SUPERSEDED_STARTS", v);
             assert_eq!(cache.release_superseded_starts_enabled(), want, "INK_RELEASE_SUPERSEDED_STARTS={v:?}");
+            // INK_RETAIN_LRU is an opt-out: reuse ranking on unless =1
+            let (_, cache) = configured(&[], "INK_RETAIN_LRU", v);
+            assert_eq!(cache.retain_lru_enabled(), v == Some("1"), "INK_RETAIN_LRU={v:?}");
             let (o, _) = configured(&[], "INK_PROMPT_LOOKUP", v);
             assert_eq!(o.prompt_lookup, want, "INK_PROMPT_LOOKUP={v:?} (serve builds the prompt-lookup runtime from it)");
         }
@@ -1840,6 +1856,17 @@ mod cli_tests {
             assert!(ink_file_reuse_retired(set(bad)).unwrap_err().contains("INK_FILE_REUSE is retired"), "{bad:?}");
         }
         assert!(ink_file_reuse_retired(non_unicode()).is_err());
+    }
+
+    #[test]
+    fn ink_retain_lru_reader() {
+        assert_eq!(ink_retain_lru(unset()), Ok(false), "reuse ranking on by default");
+        assert_eq!(ink_retain_lru(set("0")), Ok(false));
+        assert_eq!(ink_retain_lru(set("1")), Ok(true));
+        for bad in ["", "yes", "true", "2"] {
+            assert_eq!(ink_retain_lru(set(bad)).err().as_deref(), Some("INK_RETAIN_LRU must be 0 or 1"), "{bad:?}");
+        }
+        assert!(ink_retain_lru(non_unicode()).is_err());
     }
 
     #[test]

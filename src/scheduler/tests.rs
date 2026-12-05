@@ -683,6 +683,19 @@ fn walk_scheduler_trace_satisfies_invariants_across_seeds() {
 }
 
 #[test]
+fn scheduler_trace_lifts_recorded_checkpoint_credit() {
+    let (mut trace, _) = walk_scheduler_trace(small_cfg(), 0, 160).unwrap();
+    trace.saved_token_cap = 8;
+    let observation = trace.steps.iter_mut().flat_map(|step| step.start_points.values_mut())
+        .find(|sp| sp.start.kept).expect("walk publishes a checkpoint");
+    observation.saved = [5, 3, 1];
+    let (data, check, cfg) = render_cache_scheduler_tla_bundle(&[trace]).unwrap();
+    assert!(data.contains("saved |-> [cur |-> 5, prev |-> 3, grace |-> 1]"));
+    assert!(check.contains("saved |-> TraceCredit(e.saved)"));
+    assert!(cfg.contains("SavedTokenCap = 8"));
+}
+
+#[test]
 fn multi_block_prefill_span_decode_unsealed_and_start_state_tier() {
     let cfg = SchedulerConfig {
         lanes: vec!["a".into(), "b".into(), "c".into()],

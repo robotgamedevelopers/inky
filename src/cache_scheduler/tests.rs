@@ -116,6 +116,7 @@ fn cache_scheduler_admit_bypass_step_bypass_and_cold_spill_restore_hold() {
         disk_budget: 3,
         max_queue: 2,
         max_bypass: 2,
+        saved_token_cap: 0,
     };
     let mut saw_admit_bypass = false;
     let mut saw_step_bypass = false;
@@ -225,6 +226,7 @@ fn walk_cache_scheduler_propagates_trace_errors_on_every_action_and_reaches_drop
         disk_budget: 3,
         max_queue: 2,
         max_bypass: 2,
+        saved_token_cap: 0,
     };
 
     let mut st_full = MemorySink::new();
@@ -324,6 +326,7 @@ fn dump_cache_scheduler() {
         disk_budget: 3,
         max_queue: 2,
         max_bypass: 2,
+        saved_token_cap: 0,
     };
     let file = std::fs::File::create(path).unwrap();
     let mut writer = JsonlSink::new(std::io::BufWriter::new(file));

@@ -1,7 +1,8 @@
 //! Layer 3 paged KV block cache for `inky serve`:
 //! - Shared GPU `BlockPools` (`Window` + `Full`) with zero-copy block sharing across lanes
 //! - `EntryTree` (`PrefixTree<BlockHandles>`) + `RetainedStart` checkpoints (`EVERY` + `PROMPT`)
-//! - Exact LRU eviction of retained start points on pool pressure (never grows or panics)
+//! - Eviction of retained start points by demonstrated reuse per byte on pool and host pressure, under the
+//!   card lease (never grows or panics; `INK_RETAIN_LRU=1` restores plain LRU)
 //! - Pool-pressure admission guard keeping GPU memory bounded inside Metal working set
 
 use crate::blockbook::PROMPT;
@@ -235,6 +236,16 @@ impl std::fmt::Display for CacheError {
     }
 }
 
+/// The retention state `/health` reports: the cache activity clock reuse epochs run on (binds and saves, not wall
+/// time), and the retained host bytes now, at their process-lifetime peak (sampled before each trim) and budgeted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetentionSnapshot {
+    pub activity_tick: u64,
+    pub host_bytes: u64,
+    pub peak_host_bytes: u64,
+    pub host_budget_bytes: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheStats {
     pub slots_taken: u64,
@@ -277,6 +288,10 @@ pub struct CacheStats {
     /// Earlier-turn approximate starts released when their conversation's next turn completed
     /// ([`ServeBlockCache::release_superseded_turn_starts`]): frees Window slots, loses no K/V.
     pub evictions_superseded: u64,
+    /// Evictions whose victim the reuse-per-byte ranking chose where plain LRU would have kept it (the start
+    /// LRU would have evicted first stayed resident): the proof the ranking decided an eviction. Zero under
+    /// `INK_RETAIN_LRU=1`.
+    pub evictions_ranked_over_lru: u64,
     /// Released turns that left a start at their reply's last block boundary ([`TurnEndStart::Saved`]).
     pub turn_end_starts_saved: u64,
     /// Released turns that did not ([`TurnEndStart::NotSaved`]), by [`TurnEndMiss`] in `TurnEndMiss::ALL` order.
@@ -727,6 +742,92 @@ pub fn approx_twin(salt: &str, ns: u64, card_id: Option<&str>) -> u64 {
     twin.max(1)
 }
 
+/// One reuse epoch spans 64 cache activity ticks (binds and saves; idle wall time does not count). Buckets rotate
+/// lazily, so aging needs neither a timer nor a sweep over unused checkpoints.
+const REUSE_EPOCH_TICKS: u64 = 64;
+
+/// A retained start's demonstrated reuse: prompt tokens its successful binds skipped. The current epoch counts in
+/// full, the previous one half, older credit has expired (`specs/CacheScheduler.tla` `SavedTokens`).
+#[derive(Default, Clone, Copy, Debug)]
+struct RecentReuse {
+    epoch: u64,
+    current: u64,
+    previous: u64,
+}
+
+impl RecentReuse {
+    fn record(&mut self, tick: u64, skipped: usize) {
+        let epoch = tick / REUSE_EPOCH_TICKS;
+        if epoch != self.epoch {
+            self.previous = if epoch - self.epoch == 1 { self.current } else { 0 };
+            self.current = 0;
+            self.epoch = epoch;
+        }
+        self.current = self.current.saturating_add(skipped as u64);
+    }
+
+    fn saved_tokens(&self, tick: u64) -> u64 {
+        match (tick / REUSE_EPOCH_TICKS).saturating_sub(self.epoch) {
+            0 => self.current.saturating_add(self.previous / 2),
+            1 => self.current / 2,
+            _ => 0,
+        }
+    }
+}
+
+/// A resident start's place in the eviction order; the smaller rank is reclaimed first. The card lease is the
+/// outermost key in both orders, so a leased start is taken only when no unleased one serves
+/// (`LeasedProtectedWhenUnleasedSuffices`, specs/CardStartLease.tla). Under it the ranked order is: idle before
+/// live (pinned by a lane), stale before recent (credited, or new inside its creation grace), then fewer saved
+/// tokens per byte, then LRU, deeper first, and the id. `INK_RETAIN_LRU=1` drops every key but lease, LRU and depth.
+#[derive(Clone, Copy, Debug)]
+struct EvictionRank {
+    leased: bool,
+    live: bool,
+    recent: bool,
+    saved_tokens: u64,
+    bytes: u64,
+    last_used_tick: u64,
+    pos: usize,
+    sid: SealedId,
+}
+
+impl EvictionRank {
+    fn compare(&self, other: &Self, lru: bool) -> std::cmp::Ordering {
+        if lru {
+            return self.lru_cmp(other);
+        }
+        self.leased
+            .cmp(&other.leased)
+            .then_with(|| self.live.cmp(&other.live))
+            .then_with(|| self.recent.cmp(&other.recent))
+            // Saved tokens per byte, compared exactly by cross-multiplication.
+            .then_with(|| {
+                (u128::from(self.saved_tokens) * u128::from(other.bytes))
+                    .cmp(&(u128::from(other.saved_tokens) * u128::from(self.bytes)))
+            })
+            .then_with(|| self.last_used_tick.cmp(&other.last_used_tick))
+            .then_with(|| other.pos.cmp(&self.pos))
+            .then_with(|| self.sid.cmp(&other.sid))
+    }
+
+    /// The order before reuse ranking: unleased first, oldest LRU tick, deeper leaf before shared root.
+    fn lru_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.leased
+            .cmp(&other.leased)
+            .then_with(|| self.last_used_tick.cmp(&other.last_used_tick))
+            .then_with(|| other.pos.cmp(&self.pos))
+            .then_with(|| self.sid.cmp(&other.sid))
+    }
+}
+
+/// The start to evict among `cands` under the active order, and whether plain LRU would have kept it.
+fn pick_ranked_victim(cands: &[EvictionRank], lru: bool) -> Option<(SealedId, bool)> {
+    let chosen = cands.iter().min_by(|a, b| a.compare(b, lru))?;
+    let over_lru = !lru && cands.iter().min_by(|a, b| a.lru_cmp(b)).is_some_and(|first| first.sid != chosen.sid);
+    Some((chosen.sid, over_lru))
+}
+
 struct RetainedStart {
     namespace: u64,
     /// Saved by an approximate lane into its namespace's twin: never spilled, never a stitch donor.
@@ -736,8 +837,14 @@ struct RetainedStart {
     pos: usize,
     cs: Vec<u8>,
     reasons: u8,
+    /// Pool bytes of the entry list's slots, shared slots charged in full (`checkpoint_slot_bytes`).
+    slot_bytes: u64,
     entries: Vec<(BlockKind, BlockIndex, BlockEntry)>,
     toks: Vec<u32>,
+    reuse: RecentReuse,
+    /// The tick a lane computed and saved this start; `None` for one restored from disk. Only a computed start gets
+    /// creation grace, and saving it again never renews it.
+    created_tick: Option<u64>,
     last_used_tick: u64,
     last_owner: u64,
     owner_turn: u64,
@@ -1909,6 +2016,7 @@ pub struct ServeBlockCache {
     shared_wake: Arc<RestoreWake>,
     last_wake_seq: u64,
     retained_host_bytes: u64,
+    peak_retained_host_bytes: u64,
     max_retained_host_bytes: u64,
     card_lease: Duration,
     clock_origin: Instant,
@@ -1935,6 +2043,9 @@ pub struct ServeBlockCache {
     /// `INK_RELEASE_SUPERSEDED_STARTS` (serve: on by default, `=0` off): a completed turn releases the approximate
     /// starts of its conversation's earlier turns ([`Self::release_superseded_turn_starts`]). Off in a bare cache.
     release_superseded_starts: bool,
+    /// `INK_RETAIN_LRU=1` (dev opt-out, default off): evict retained starts by plain LRU under the lease, not by
+    /// demonstrated reuse per byte ([`EvictionRank`]).
+    retain_lru: bool,
     stitch_index: HashMap<(u64, u64), Vec<(SealedId, u32)>>,
     /// The zero-filled `Window` guard slots stitched lanes hold across their trailing window, as
     /// `(slot, generation)` ([`Self::finish_binding_stitched_lane`]). A guard is sealed and live like a
@@ -1993,6 +2104,7 @@ impl ServeBlockCache {
             shared_wake: Arc::new(RestoreWake::new()),
             last_wake_seq: 0,
             retained_host_bytes: 0,
+            peak_retained_host_bytes: 0,
             max_retained_host_bytes: DEFAULT_MAX_RETAINED_HOST_BYTES,
             card_lease: Duration::ZERO,
             clock_origin: Instant::now(),
@@ -2010,6 +2122,7 @@ impl ServeBlockCache {
             approx_per_scope: HashMap::new(),
             max_approx_starts_per_scope: DEFAULT_MAX_APPROX_STARTS_PER_SCOPE,
             release_superseded_starts: false,
+            retain_lru: false,
             stitch_index: HashMap::new(),
             stitch_guards: Vec::new(),
             ikv_namespace: 0,
@@ -2480,13 +2593,7 @@ impl ServeBlockCache {
                 }
                 continue;
             }
-            self.tick += 1;
-            let now = self.tick;
-            for &anc in &matched.ids {
-                if let Some(st) = self.starts.get_mut(&anc) {
-                    st.last_used_tick = now;
-                }
-            }
+            self.record_prefix_reuse(&matched.ids, 0);
             let prompt_len = state.effective_prompt_len(toks.len());
             self.note_bound_chain_owner(&matched.ids, sid, state, prompt_len, matched.at);
             let (cs, entries) = {
@@ -3066,6 +3173,15 @@ impl ServeBlockCache {
         self.stats.step_deferred_pool_pressure += 1;
     }
 
+    pub fn retention_snapshot(&self) -> RetentionSnapshot {
+        RetentionSnapshot {
+            activity_tick: self.tick,
+            host_bytes: self.retained_host_bytes,
+            peak_host_bytes: self.peak_retained_host_bytes.max(self.retained_host_bytes),
+            host_budget_bytes: self.max_retained_host_bytes,
+        }
+    }
+
     pub fn stats(&self) -> CacheStats {
         let mut s = self.stats;
         if let Some(st) = &self.spill_store {
@@ -3597,13 +3713,7 @@ impl ServeBlockCache {
                 self.tree.prune_unreferenced(old_tip);
             }
         }
-        self.tick += 1;
-        let now = self.tick;
-        for &anc in &pinned_ids {
-            if let Some(st) = self.starts.get_mut(&anc) {
-                st.last_used_tick = now;
-            }
-        }
+        self.record_prefix_reuse(&pinned_ids, n_past);
         let prompt_len = state.effective_prompt_len(toks.len());
         self.note_bound_chain_owner(&pinned_ids, sid, state, prompt_len, matched.at);
         Self::drop_turn_checkpoint(pools, state);
@@ -3688,21 +3798,24 @@ impl ServeBlockCache {
                 in_ram.at = 0;
             }
         }
-        let mut restored_from_disk = false;
+        // `restored_tip`: a disk restore landed; `restored`: the start it newly published (none when another lane had
+        // already made that start resident, which is ordinary resident reuse).
+        let mut restored_tip = None;
         if self.spill_store.is_some() && !self.spilled_starts.is_empty() {
             let on_disk = self.spilled_tree.deepest_start_in_namespace(namespace, search);
             if on_disk.at > in_ram.at {
                 if let Some(&spill_id) = on_disk.blocks.last() {
-                    restored_from_disk =
-                        self.try_restore_spilled_start(pools, namespace, toks, spill_id, &in_ram).is_some();
+                    restored_tip = self.try_restore_spilled_start(pools, namespace, toks, spill_id, &in_ram);
                 }
             }
         }
-        let matched = if restored_from_disk { self.tree.deepest_start_in_namespace(namespace, search) } else { in_ram };
+        let restored = restored_tip.and_then(|(tip, published)| published.then_some(tip));
+        let matched =
+            if restored_tip.is_some() { self.tree.deepest_start_in_namespace(namespace, search) } else { in_ram };
         if let Some(bound) = self.bind_deeper_approx_start(pools, tbl, state, toks, matched.at) {
             return Some(bound);
         }
-        self.bind_matched_resident_start(pools, tbl, state, toks.len(), matched)
+        self.bind_matched_resident_start(pools, tbl, state, toks.len(), matched, restored)
     }
 
     fn bind_resident_start(
@@ -3711,6 +3824,7 @@ impl ServeBlockCache {
         tbl: &mut BlockTable,
         state: &mut LaneBlockState,
         toks: &[u32],
+        restored: Option<SealedId>,
     ) -> Option<(usize, Vec<u8>)> {
         state.prompt_len = toks.len();
         state.written = 0;
@@ -3719,7 +3833,7 @@ impl ServeBlockCache {
         }
         let matched = self.tree.deepest_start_in_namespace(state.namespace, &toks[..toks.len() - 1]);
         let prompt_len = state.effective_prompt_len(toks.len());
-        self.bind_matched_resident_start(pools, tbl, state, prompt_len, matched)
+        self.bind_matched_resident_start(pools, tbl, state, prompt_len, matched, restored)
     }
 
     fn bind_matched_resident_start(
@@ -3729,6 +3843,7 @@ impl ServeBlockCache {
         state: &mut LaneBlockState,
         prompt_len: usize,
         matched: crate::prefix::StartMatch<BlockHandles>,
+        restored: Option<SealedId>,
     ) -> Option<(usize, Vec<u8>)> {
         let namespace = state.namespace;
         state.prompt_len = prompt_len;
@@ -3744,13 +3859,18 @@ impl ServeBlockCache {
             self.evict_start_inner(pools, sid, false, None, EvictCause::StaleInvalid);
             return None;
         }
-        self.tick += 1;
-        let now = self.tick;
-        // Touch the matched start point and any ancestor start points along the hot prefix.
-        for &anc in &matched.ids {
-            if let Some(st) = self.starts.get_mut(&anc) {
-                st.last_used_tick = now;
+        // Touch the matched start and its ancestors along the hot prefix. A start this bind just restored from disk
+        // has not shown resident reuse, so it is only touched; a shallower resident fallback earns its credit.
+        if Some(sid) == restored {
+            self.tick += 1;
+            let now = self.tick;
+            for &anc in &matched.ids {
+                if let Some(st) = self.starts.get_mut(&anc) {
+                    st.last_used_tick = now;
+                }
             }
+        } else {
+            self.record_prefix_reuse(&matched.ids, 0);
         }
         self.note_bound_chain_owner(&matched.ids, sid, state, prompt_len, matched.at);
         let (cs, entries) = {
@@ -3772,6 +3892,20 @@ impl ServeBlockCache {
             self.stats.cached_tokens_total += matched.at as u64;
         }
         Some((matched.at, cs))
+    }
+
+    /// Touch and credit the starts on a successful bind's matched path (`ids`, the bound start and its ancestors in
+    /// its namespace). Each earns the prompt tokens it let the lane skip beyond the `n_past` it had already computed
+    /// (0 for an empty lane; a deeper rebind passes its written length). A probe, a save or a disk restore earns none.
+    fn record_prefix_reuse(&mut self, ids: &[SealedId], n_past: usize) {
+        self.tick += 1;
+        let now = self.tick;
+        for id in ids {
+            if let Some(st) = self.starts.get_mut(id) {
+                st.last_used_tick = now;
+                st.reuse.record(now, st.pos.saturating_sub(n_past));
+            }
+        }
     }
 
     fn alloc_spill_key(&mut self, kind: BlockKind) -> SpillKey {
@@ -4403,7 +4537,7 @@ impl ServeBlockCache {
         toks: &[u32],
         spill_id: u64,
         in_ram: &crate::prefix::StartMatch<BlockHandles>,
-    ) -> Option<SealedId> {
+    ) -> Option<(SealedId, bool)> {
         let (sp_ns, pos, reasons, cs_key, entries) = {
             let sp = self.spilled_starts.get(&spill_id)?;
             (sp.namespace, sp.pos, sp.reasons, sp.cs_key, sp.entries.clone())
@@ -4517,7 +4651,7 @@ impl ServeBlockCache {
         prefix_toks: &[u32],
         held: Vec<(BlockKind, BlockIndex, BlockEntry)>,
         elapsed_us: u64,
-    ) -> SealedId {
+    ) -> (SealedId, bool) {
         // Publish the verified checkpoint, transferring its provisional refs to the retained start.
         let mut full_by_bi: HashMap<u32, BlockEntry> = HashMap::with_capacity(pos / BLOCK);
         let mut win_by_bi: HashMap<u32, BlockEntry> = HashMap::with_capacity(WINDOW / BLOCK);
@@ -4573,6 +4707,7 @@ impl ServeBlockCache {
         let tip = parent.expect("non-empty restored start");
         self.tick += 1;
         let now = self.tick;
+        let published = !self.starts.contains_key(&tip);
         if let Some(existing) = self.starts.get_mut(&tip) {
             existing.reasons |= reasons;
             existing.last_used_tick = now;
@@ -4589,8 +4724,11 @@ impl ServeBlockCache {
                 pos,
                 cs,
                 reasons,
+                slot_bytes: Self::checkpoint_slot_bytes(pools, &final_entries),
                 entries: final_entries,
                 toks: prefix_toks.to_vec(),
+                reuse: RecentReuse::default(),
+                created_tick: None,
                 last_used_tick: now,
                 last_owner: 0,
                 owner_turn: 0,
@@ -4607,7 +4745,7 @@ impl ServeBlockCache {
         self.stats.starts_restored += 1;
         self.stats.last_restore_us = elapsed_us;
         self.stats.restore_us_total = self.stats.restore_us_total.saturating_add(elapsed_us);
-        tip
+        (tip, published)
     }
 
     pub fn begin_admit_bind_in_namespace(
@@ -4693,33 +4831,33 @@ impl ServeBlockCache {
         }
 
         if self.spill_store.is_none() || self.spilled_starts.is_empty() {
-            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
+            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks, None));
         }
 
         let on_disk = self.spilled_tree.deepest_start_in_namespace(namespace, search);
         if on_disk.at <= in_ram.at {
-            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
+            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks, None));
         }
         let Some(&spill_id) = on_disk.blocks.last() else {
-            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
+            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks, None));
         };
         if self.in_flight_restore_spills.contains(&spill_id) {
             // Another lane is already restoring this exact spilled start; let singleflight /
             // rebind pick it up once published in RAM rather than double-reading from SSD.
-            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
+            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks, None));
         }
         let Some((sp_ns, pos, reasons, cs_key, entries)) = self
             .spilled_starts
             .get(&spill_id)
             .map(|sp| (sp.namespace, sp.pos, sp.reasons, sp.cs_key, sp.entries.clone()))
         else {
-            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
+            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks, None));
         };
         if sp_ns != namespace || pos == 0 || !pos.is_multiple_of(BLOCK) || pos >= toks.len() {
             if pos == 0 || !pos.is_multiple_of(BLOCK) {
                 self.remove_spilled_start(spill_id, true);
             }
-            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
+            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks, None));
         }
 
         let mut reused_full: Vec<(BlockIndex, BlockEntry)> = Vec::new();
@@ -4741,7 +4879,7 @@ impl ServeBlockCache {
         let need_full = disk_entries.iter().filter(|&&(k, _, _)| k == BlockKind::Full).count();
         let need_win = disk_entries.iter().filter(|&&(k, _, _)| k == BlockKind::Window).count();
         if (need_full > 0 && pools.full.slab_count() == 0) || (need_win > 0 && pools.window.slab_count() == 0) {
-            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
+            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks, None));
         }
 
         // Pin reused_full temporarily BEFORE selecting eviction victims so select_eviction_victims
@@ -4757,7 +4895,7 @@ impl ServeBlockCache {
             Err(_) => {
                 Self::release_restore_refs(pools, held_reused);
                 self.stats.restores_failed += 1;
-                return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
+                return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks, None));
             }
         };
 
@@ -4765,14 +4903,14 @@ impl ServeBlockCache {
         let source =
             RestoreSource { spill_id, keys: protected_vec.iter().copied().collect(), resident_start: in_ram.start };
         self.pin_inflight_restore_keys(spill_id, &protected_vec);
-        for sid in victims {
-            self.evict_start_inner(pools, sid, true, Some(&source), EvictCause::PoolPressure);
+        for victim in victims {
+            self.evict_ranked_victim(pools, victim, Some(&source), EvictCause::PoolPressure);
         }
         if self.evict_past_pending_spills(pools, need_win, need_full, in_ram.start, Some(&source)).is_err() {
             Self::release_restore_refs(pools, held_reused);
             self.unpin_inflight_restore_keys(spill_id, &protected_vec);
             self.stats.restores_failed += 1;
-            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
+            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks, None));
         }
 
         let mut reserved_slots = Vec::with_capacity(disk_entries.len());
@@ -4783,7 +4921,7 @@ impl ServeBlockCache {
                 Self::release_restore_refs(pools, held_reused);
                 self.unpin_inflight_restore_keys(spill_id, &protected_vec);
                 self.stats.restores_failed += 1;
-                return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
+                return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks, None));
             };
             let pool = pools.of_mut(kind);
             let expected_len = pool.stride_bytes() as usize;
@@ -4845,7 +4983,7 @@ impl ServeBlockCache {
             .is_none()
         {
             self.cancel_restore(pools, lane);
-            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks));
+            return AdmitBindOutcome::Immediate(self.bind_resident_start(pools, tbl, state, toks, None));
         }
 
         AdmitBindOutcome::Restoring { target_pos: pos }
@@ -4966,7 +5104,7 @@ impl ServeBlockCache {
                         held.extend(pr.reserved_slots);
                         let elapsed_us = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
                         let cs = pr.loaded_cs.unwrap();
-                        let _ = self.publish_restored_checkpoint(
+                        let (tip, published) = self.publish_restored_checkpoint(
                             pools,
                             pr.spill_id,
                             pr.namespace,
@@ -4980,7 +5118,7 @@ impl ServeBlockCache {
                         let matched = if let Some((_, tbl_ptr, st_ptr)) = lane_tables(msg.lane) {
                             let (tbl, st) = unsafe { (&mut *tbl_ptr, &mut *st_ptr) };
                             st.namespace = pr.namespace;
-                            self.bind_resident_start(pools, tbl, st, &pr.full_toks)
+                            self.bind_resident_start(pools, tbl, st, &pr.full_toks, published.then_some(tip))
                         } else {
                             None
                         };
@@ -4994,7 +5132,7 @@ impl ServeBlockCache {
                         let matched = if let Some((_, tbl_ptr, st_ptr)) = lane_tables(msg.lane) {
                             let (tbl, st) = unsafe { (&mut *tbl_ptr, &mut *st_ptr) };
                             st.namespace = pr.namespace;
-                            self.bind_resident_start(pools, tbl, st, &pr.full_toks)
+                            self.bind_resident_start(pools, tbl, st, &pr.full_toks, None)
                         } else {
                             None
                         };
@@ -5016,7 +5154,7 @@ impl ServeBlockCache {
                     let matched = if let Some((_, tbl_ptr, st_ptr)) = lane_tables(msg.lane) {
                         let (tbl, st) = unsafe { (&mut *tbl_ptr, &mut *st_ptr) };
                         st.namespace = pr.namespace;
-                        self.bind_resident_start(pools, tbl, st, &pr.full_toks)
+                        self.bind_resident_start(pools, tbl, st, &pr.full_toks, None)
                     } else {
                         None
                     };
@@ -5116,19 +5254,65 @@ impl ServeBlockCache {
         avail
     }
 
-    /// Upfront check + minimal LRU victim prefix selection (`U105`):
+    /// Pool bytes of a checkpoint's referenced slots, each charged at its own pool's stride (shared slots in full).
+    fn checkpoint_slot_bytes(pools: &BlockPools, entries: &[(BlockKind, BlockIndex, BlockEntry)]) -> u64 {
+        entries.iter().map(|(kind, _, _)| pools.of(*kind).stride_bytes()).fold(0u64, u64::saturating_add)
+    }
+
+    /// The start's rank under pool pressure: its cost is its host bytes plus the pool bytes of every slot it
+    /// references (`select_eviction_victims` separately simulates what an eviction actually frees).
+    fn eviction_rank(&self, sid: SealedId, st: &RetainedStart, leased: bool) -> EvictionRank {
+        let mut rank = self.host_eviction_rank(sid, st, leased);
+        rank.bytes = rank.bytes.saturating_add(st.slot_bytes);
+        rank
+    }
+
+    /// The start's rank under host-budget pressure, which frees host bytes only.
+    fn host_eviction_rank(&self, sid: SealedId, st: &RetainedStart, leased: bool) -> EvictionRank {
+        let saved_tokens = st.reuse.saved_tokens(self.tick);
+        EvictionRank {
+            leased,
+            live: self.tree.pin_count(sid) != 0,
+            // A new, uncredited start gets one epoch to serve its first return; saving it again never renews that.
+            recent: saved_tokens != 0
+                || st.created_tick.is_some_and(|created| self.tick.saturating_sub(created) < REUSE_EPOCH_TICKS),
+            saved_tokens,
+            bytes: st.host_bytes(),
+            last_used_tick: st.last_used_tick,
+            pos: st.pos,
+            sid,
+        }
+    }
+
+    /// Evict a victim the ranking chose, counting it in `evictions_ranked_over_lru` when plain LRU would have kept it.
+    fn evict_ranked_victim(
+        &mut self,
+        pools: &mut BlockPools,
+        (sid, over_lru): (SealedId, bool),
+        restore: Option<&RestoreSource>,
+        cause: EvictCause,
+    ) -> bool {
+        let evicted = self.evict_start_inner(pools, sid, cause != EvictCause::ApproxScopeCap, restore, cause);
+        if evicted && over_lru {
+            self.stats.evictions_ranked_over_lru += 1;
+        }
+        evicted
+    }
+
+    /// Upfront check + minimal ranked victim prefix selection (`U105`):
     /// - If `need_win > reclaimable(Window)` or `need_full > reclaimable(Full)`, returns
     ///   `Err(CacheError::PoolExhausted(kind))` BEFORE evicting or spilling a single start point!
-    /// - Otherwise returns the minimal ordered prefix of LRU `SealedId`s whose eviction brings
+    /// - Otherwise returns the minimal ordered prefix of [`EvictionRank`]-ordered starts whose eviction brings
     ///   `(free_win, free_full)` to at least `(need_win, need_full)`, skipping any start point
-    ///   whose slots are 100% pinned by active lanes.
+    ///   whose slots are 100% pinned by active lanes. Each victim carries whether plain LRU would have kept it:
+    ///   it is not among the first as many starts, in LRU order, that could free a slot.
     fn select_eviction_victims(
         &self,
         pools: &BlockPools,
         need_win: usize,
         need_full: usize,
         protected_start: Option<SealedId>,
-    ) -> Result<Vec<SealedId>, CacheError> {
+    ) -> Result<Vec<(SealedId, bool)>, CacheError> {
         // Free slots first: a span they already cover needs no victim, and each count stops once it has
         // enough. Only a kind that is short pays for the whole-pool reclaimable count (free slots are
         // reclaimable, so a kind that is not short cannot be exhausted).
@@ -5153,19 +5337,17 @@ impl ServeBlockCache {
         }
 
         let leased = self.leased_starts();
-        let mut cands: Vec<(SealedId, bool, u64, usize)> = self
+        let lru = self.retain_lru;
+        let mut cands: Vec<EvictionRank> = self
             .starts
             .iter()
             .filter(|(&sid, _)| Some(sid) != protected_start)
-            .map(|(&sid, st)| (sid, leased.contains(&sid), st.last_used_tick, st.pos))
+            .map(|(&sid, st)| self.eviction_rank(sid, st, leased.contains(&sid)))
             .collect();
-        cands.sort_by_key(|&(_, is_leased, tick, pos)| (is_leased, tick, std::cmp::Reverse(pos)));
+        cands.sort_unstable_by(|a, b| a.compare(b, lru));
 
-        let mut dropped: [HashMap<u32, u32>; 2] = [HashMap::new(), HashMap::new()];
-        let mut victims = Vec::new();
-        for (sid, _, _, _) in cands {
-            let st = &self.starts[&sid];
-            let can_free_any = st.entries.iter().any(|&(kind, _, e)| {
+        let can_free_any = |sid: SealedId| {
+            self.starts[&sid].entries.iter().any(|&(kind, _, e)| {
                 let ki = kind_idx(kind);
                 let idx = e.slot().pool_index().get();
                 let Ok(rec) = pools.of(kind).record(e.slot()) else {
@@ -5177,8 +5359,14 @@ impl ServeBlockCache {
                 let sref = self.start_slot_refs[ki].get(idx as usize).copied().unwrap_or(0);
                 let pref = protected_slot_refs[ki].get(&idx).copied().unwrap_or(0);
                 rec.refs() <= sref.saturating_sub(pref)
-            });
-            if !can_free_any {
+            })
+        };
+        let mut dropped: [HashMap<u32, u32>; 2] = [HashMap::new(), HashMap::new()];
+        let mut victims = Vec::new();
+        for cand in &cands {
+            let sid = cand.sid;
+            let st = &self.starts[&sid];
+            if !can_free_any(sid) {
                 continue;
             }
             victims.push(sid);
@@ -5206,7 +5394,13 @@ impl ServeBlockCache {
         if sim_free[1] < need_full {
             return Err(CacheError::PoolExhausted(BlockKind::Full));
         }
-        Ok(victims)
+        if lru {
+            return Ok(victims.into_iter().map(|sid| (sid, false)).collect());
+        }
+        cands.sort_unstable_by(EvictionRank::lru_cmp);
+        let lru_first: HashSet<SealedId> =
+            cands.iter().map(|c| c.sid).filter(|&sid| can_free_any(sid)).take(victims.len()).collect();
+        Ok(victims.into_iter().map(|sid| (sid, !lru_first.contains(&sid))).collect())
     }
 
     /// Non-mutating check: returns `true` iff `ensure_span_blocks(pools, tbl, p0, t)` can
@@ -5388,8 +5582,8 @@ impl ServeBlockCache {
             if victims.is_empty() {
                 break;
             }
-            for sid in victims {
-                self.evict_start_inner(pools, sid, true, restore, EvictCause::PoolPressure);
+            for victim in victims {
+                self.evict_ranked_victim(pools, victim, restore, EvictCause::PoolPressure);
             }
         }
         Ok(())
@@ -5405,8 +5599,8 @@ impl ServeBlockCache {
         protected_start: Option<SealedId>,
     ) -> Result<(), CacheError> {
         let victims = self.select_eviction_victims(pools, need_win, need_full, protected_start)?;
-        for sid in victims {
-            self.evict_start_inner(pools, sid, true, None, EvictCause::PoolPressure);
+        for victim in victims {
+            self.evict_ranked_victim(pools, victim, None, EvictCause::PoolPressure);
         }
         self.evict_past_pending_spills(pools, need_win, need_full, protected_start, None)
     }
@@ -5416,14 +5610,14 @@ impl ServeBlockCache {
     fn enforce_approx_scope_cap(&mut self, pools: &mut BlockPools, scope: u64, protect: Option<SealedId>) {
         while self.approx_per_scope.get(&scope).copied().unwrap_or(0) > self.max_approx_starts_per_scope {
             let leased = self.leased_starts();
-            let victim = self
+            let cands: Vec<EvictionRank> = self
                 .starts
                 .iter()
                 .filter(|(sid, st)| st.approx && st.scope == scope && Some(**sid) != protect)
-                .min_by_key(|(sid, st)| (leased.contains(sid), st.last_used_tick, std::cmp::Reverse(st.pos)))
-                .map(|(&sid, _)| sid);
-            let Some(sid) = victim else { break };
-            if !self.evict_start_inner(pools, sid, false, None, EvictCause::ApproxScopeCap) {
+                .map(|(&sid, st)| self.eviction_rank(sid, st, leased.contains(&sid)))
+                .collect();
+            let Some(victim) = pick_ranked_victim(&cands, self.retain_lru) else { break };
+            if !self.evict_ranked_victim(pools, victim, None, EvictCause::ApproxScopeCap) {
                 break;
             }
         }
@@ -5435,18 +5629,20 @@ impl ServeBlockCache {
     }
 
     fn enforce_retained_host_budget(&mut self, pools: &mut BlockPools, protect_sid: Option<SealedId>) {
+        // Sampled before the trim, so an overshoot between health polls still shows.
+        self.peak_retained_host_bytes = self.peak_retained_host_bytes.max(self.retained_host_bytes);
         while self.retained_host_bytes > self.max_retained_host_bytes {
             let leased = self.leased_starts();
-            let victim = self
+            let cands: Vec<EvictionRank> = self
                 .starts
                 .iter()
                 .filter(|(&sid, _)| !(protect_sid == Some(sid) && self.max_retained_host_bytes > 0))
-                .min_by_key(|(sid, st)| (leased.contains(sid), st.last_used_tick, std::cmp::Reverse(st.pos)))
-                .map(|(&sid, _)| sid);
-            let Some(sid) = victim else {
+                .map(|(&sid, st)| self.host_eviction_rank(sid, st, leased.contains(&sid)))
+                .collect();
+            let Some(victim) = pick_ranked_victim(&cands, self.retain_lru) else {
                 break;
             };
-            self.evict_start_inner(pools, sid, true, None, EvictCause::HostBudget);
+            self.evict_ranked_victim(pools, victim, None, EvictCause::HostBudget);
         }
     }
 
@@ -5509,8 +5705,8 @@ impl ServeBlockCache {
         let need_full = usize::from(kind == BlockKind::Full);
         let protected_start = restore.and_then(|r| r.resident_start);
         let victims = self.select_eviction_victims(pools, need_win, need_full, protected_start)?;
-        for sid in victims {
-            self.evict_start_inner(pools, sid, true, restore, EvictCause::PoolPressure);
+        for victim in victims {
+            self.evict_ranked_victim(pools, victim, restore, EvictCause::PoolPressure);
         }
         self.evict_past_pending_spills(pools, need_win, need_full, protected_start, restore)?;
         let Some(slot) = pools.of(kind).lowest_free() else {
@@ -5625,8 +5821,8 @@ impl ServeBlockCache {
         }
 
         if !deferred_after_eviction.is_empty() {
-            for sid in victims {
-                self.evict_start_inner(pools, sid, true, None, EvictCause::PoolPressure);
+            for victim in victims {
+                self.evict_ranked_victim(pools, victim, None, EvictCause::PoolPressure);
             }
             let still_win = deferred_after_eviction.iter().filter(|(kind, _)| *kind == BlockKind::Window).count();
             let still_full = deferred_after_eviction.len() - still_win;
@@ -5819,8 +6015,11 @@ impl ServeBlockCache {
                             pos: end,
                             cs,
                             reasons,
+                            slot_bytes: Self::checkpoint_slot_bytes(pools, &entries),
                             entries,
                             toks: if keep_toks { toks[..end].to_vec() } else { Vec::new() },
+                            reuse: RecentReuse::default(),
+                            created_tick: Some(now),
                             last_used_tick: now,
                             last_owner: if save_turn != 0 { state.owner } else { 0 },
                             owner_turn: save_turn,
@@ -6204,8 +6403,11 @@ impl ServeBlockCache {
             pos: end,
             cs,
             reasons: PROMPT,
+            slot_bytes: Self::checkpoint_slot_bytes(pools, &entries),
             entries,
             toks: Vec::new(),
+            reuse: RecentReuse::default(),
+            created_tick: Some(now),
             last_used_tick: now,
             last_owner: if save_turn != 0 { state.owner } else { 0 },
             owner_turn: save_turn,
@@ -6285,6 +6487,16 @@ impl ServeBlockCache {
     #[cfg(test)]
     pub fn release_superseded_starts_enabled(&self) -> bool {
         self.release_superseded_starts
+    }
+
+    /// `INK_RETAIN_LRU=1`: evict retained starts by plain LRU under the card lease ([`EvictionRank::lru_cmp`]).
+    pub fn set_retain_lru(&mut self, lru: bool) {
+        self.retain_lru = lru;
+    }
+
+    #[cfg(test)]
+    pub fn retain_lru_enabled(&self) -> bool {
+        self.retain_lru
     }
 
     /// Post-verify bookkeeping after `Engine::rollback_verify(..., n_keep)`:

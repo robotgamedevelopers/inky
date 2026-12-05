@@ -63,13 +63,20 @@ impl TraceAction {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct TraceStartPoint {
+    pub start: StartPoint,
+    /// Current bucket, previous bucket, and remaining creation grace.
+    pub saved: [u32; 3],
+}
+
 /// One recorded state snapshot for TLC trace conformance checking.
 #[derive(Clone, Debug)]
 pub struct TraceStep {
     pub action: String,
     pub trace_action: TraceAction,
     pub blocks: BTreeMap<BlockId, BlockRecord>,
-    pub start_points: BTreeMap<(String, u32), StartPoint>,
+    pub start_points: BTreeMap<(String, u32), TraceStartPoint>,
     pub lanes: Vec<LaneSlot>,
     pub queue_seq: Vec<usize>,
     pub step_active: bool,
@@ -83,6 +90,7 @@ pub struct TraceStep {
 #[derive(Clone, Debug)]
 pub struct SchedulerTrace {
     pub config: SchedulerConfig,
+    pub saved_token_cap: u32,
     pub steps: Vec<TraceStep>,
 }
 
@@ -90,6 +98,7 @@ impl SchedulerTrace {
     pub fn new(sched: &Scheduler) -> Self {
         let mut t = Self {
             config: sched.cfg.clone(),
+            saved_token_cap: 0,
             steps: Vec::new(),
         };
         t.record_action(TraceAction::Init, sched);
@@ -101,7 +110,11 @@ impl SchedulerTrace {
             action: trace_action.name().to_string(),
             trace_action,
             blocks: sched.blocks.clone(),
-            start_points: sched.start_points.clone(),
+            // The tiering reference has no resident-reuse policy. Capture that fact
+            // here so the renderer can also preserve credit supplied by other producers.
+            start_points: sched.start_points.iter().map(|(key, start)| {
+                (key.clone(), TraceStartPoint { start: start.clone(), saved: [0; 3] })
+            }).collect(),
             lanes: sched.lanes.clone(),
             queue_seq: sched.queue_seq.clone(),
             step_active: sched.step_active,
@@ -219,12 +232,14 @@ fn render_trace_step(cfg: &SchedulerConfig, step: &TraceStep) -> String {
     }
 
     let mut sp_entries = Vec::new();
-    for ((pfx, k), sp) in &step.start_points {
+    for ((pfx, k), observation) in &step.start_points {
+        let sp = &observation.start;
+        let [cur, prev, grace] = observation.saved;
         if !sp.kept {
             continue;
         }
         sp_entries.push(format!(
-            "[prefix |-> \"{}\", boundary |-> {}, stateTier |-> \"{}\", full |-> {}, win |-> {}]",
+            "[prefix |-> \"{}\", boundary |-> {}, stateTier |-> \"{}\", full |-> {}, win |-> {}, saved |-> [cur |-> {cur}, prev |-> {prev}, grace |-> {grace}]]",
             pfx,
             k,
             sp.state_tier.as_tla(),
@@ -299,7 +314,7 @@ pub fn render_cache_scheduler_tla_bundle(
     let cfg = &first.config;
     cfg.validate()?;
     for t in traces {
-        if t.config != *cfg || t.steps.len() < 2 {
+        if t.config != *cfg || t.saved_token_cap != first.saved_token_cap || t.steps.len() < 2 {
             return Err(SchedError::Precondition(
                 "all traces must share config and have at least 2 steps",
             ));
@@ -374,7 +389,7 @@ pub fn render_cache_scheduler_tla_bundle(
              [pk \\in Prefixes \\X Boundaries |->\n\
                  IF \\E e \\in sps : e.prefix = pk[1] /\\ e.boundary = pk[2]\n\
                  THEN LET e == CHOOSE x \\in sps : x.prefix = pk[1] /\\ x.boundary = pk[2]\n\
-                      IN [kept |-> TRUE, stateTier |-> e.stateTier, full |-> e.full, win |-> e.win]\n\
+                      IN [saved |-> TraceCredit(e.saved), kept |-> TRUE, stateTier |-> e.stateTier, full |-> e.full, win |-> e.win]\n\
                  ELSE EmptyStart]\n\
          \n\
          ApplyStep(s) ==\n\
@@ -498,6 +513,7 @@ pub fn render_cache_scheduler_tla_bundle(
           MaxQueue = {}\n\
           MaxBypass = {}\n\
           AsyncRestore = TRUE\n\
+          SavedTokenCap = {}\n\
           Bug = \"none\"\n\
          INVARIANTS\n\
           TypeOK\n\
@@ -530,7 +546,8 @@ pub fn render_cache_scheduler_tla_bundle(
         cfg.mem_budget,
         cfg.disk_budget,
         cfg.max_queue,
-        cfg.max_bypass
+        cfg.max_bypass,
+        first.saved_token_cap
     );
 
     Ok((data, check, cfg_file))

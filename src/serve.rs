@@ -147,6 +147,9 @@ pub struct ServeOpts {
     /// a completed turn releases its conversation's earlier approximate starts, which each pin 16 window slots
     /// (`INK_RELEASE_SUPERSEDED_STARTS`, internal experiment switch; on by default, `=0` opts out)
     pub release_superseded_starts: bool,
+    /// retained starts are evicted by plain LRU under the card lease, not by demonstrated reuse per byte
+    /// (`INK_RETAIN_LRU=1`, dev opt-out; default off, so the reuse ranking is on)
+    pub retain_lru: bool,
     /// per-request fairness on `response.sched` (`INK_REQUEST_FAIRNESS=1`, internal experiment switch; default off)
     pub request_fairness: bool,
     /// why each ready lane waited at each step, as JSONL in `--record-dir` (`INK_DISPATCH_TRACE=1`, internal
@@ -3288,7 +3291,7 @@ fn scheduler_with_mixed(
         let pools = eng.block_pool().borrow();
         PoolWakeSnapshot::capture(&cache, &pools)
     };
-    let mut prev_starts_spilled = 0u64;
+    let mut prev_cache_metrics = None;
     let mut checkpoints_sealed = false;
     let mut last_pool_scan: Option<Instant> = None;
     loop {
@@ -3313,9 +3316,13 @@ fn scheduler_with_mixed(
         let cur_stats = cache.stats();
         live.admit_pool_deferrals.store(cur_stats.admit_deferred_pool_pressure, Ordering::Relaxed);
         live.step_pool_deferrals.store(cur_stats.step_deferred_pool_pressure, Ordering::Relaxed);
-        if cur_stats.starts_spilled != prev_starts_spilled {
-            metrics.lock().unwrap_or_else(|e| e.into_inner()).starts_spilled = cur_stats.starts_spilled;
-            prev_starts_spilled = cur_stats.starts_spilled;
+        let retention = cache.retention_snapshot();
+        let cache_metrics = (cur_stats.starts_spilled, retention);
+        if prev_cache_metrics != Some(cache_metrics) {
+            let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner());
+            m.starts_spilled = cur_stats.starts_spilled;
+            m.retention = retention;
+            prev_cache_metrics = Some(cache_metrics);
         }
         let busy_count = lanes.iter().filter(|l| l.job.is_some()).count();
         active_lanes.store(busy_count, Ordering::Relaxed);
@@ -7588,9 +7595,9 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
     } else {
         ("fp16", 256)
     };
-    let (output_tokens, starts_spilled) = {
+    let (output_tokens, starts_spilled, retention) = {
         let m = cx.metrics.lock().unwrap_or_else(|e| e.into_inner());
-        (m.output as u64, m.starts_spilled)
+        (m.output as u64, m.starts_spilled, m.retention)
     };
     let admission = cx.admission.snapshot();
     let mut obj = serde_json::Map::from_iter([
@@ -7608,6 +7615,10 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         ("max_output_tokens".into(), json!(served_output_limit(cx.ctx, cx.max_tokens))),
         ("max_admitted_lanes".into(), json!(cx.budget.max_admitted_lanes)),
         ("starts_spilled".into(), json!(starts_spilled)),
+        ("cache_activity_tick".into(), json!(retention.activity_tick)),
+        ("retained_host_bytes".into(), json!(retention.host_bytes)),
+        ("peak_retained_host_bytes".into(), json!(retention.peak_host_bytes)),
+        ("retained_host_budget_bytes".into(), json!(retention.host_budget_bytes)),
         ("queued_requests".into(), json!(admission.queued)),
         ("kv8".into(), json!(cx.kv8)),
         ("kv4".into(), json!(cx.kv4)),
@@ -10609,6 +10620,7 @@ pub fn configure_cache_switches(cache: &mut ServeBlockCache, o: &ServeOpts) {
     cache.set_prefill_through(!crate::engine::switches::env("INK_PREFILL_CKPT_SPLIT"));
     cache.set_release_superseded_starts(o.release_superseded_starts);
     cache.set_card_lease(o.card_lease);
+    cache.set_retain_lru(o.retain_lru);
 }
 
 fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)> {
@@ -11240,6 +11252,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     }
     if o.release_superseded_starts {
         eprintln!("[serve] a completed turn releases its conversation's earlier saved starts (INK_RELEASE_SUPERSEDED_STARTS)");
+    }
+    if o.retain_lru {
+        eprintln!("[serve] retained starts evicted by plain LRU, reuse-per-byte ranking off (INK_RETAIN_LRU=1)");
     }
     if o.request_fairness {
         eprintln!("[serve] per-request fairness on response.sched (INK_REQUEST_FAIRNESS)");
@@ -15418,6 +15433,12 @@ mod tests {
     fn health_body_reports_ok_active_lanes_and_inflight() {
         let (mut cx, _jrx) = admission_test_ctx_with(4, 2, Duration::from_secs(1), 4);
         let b = cx.budget;
+        cx.metrics.lock().unwrap().retention = block_cache::RetentionSnapshot {
+            activity_tick: 83,
+            host_bytes: 768,
+            peak_host_bytes: 1280,
+            host_budget_bytes: 1024,
+        };
         let mut idle: Value = serde_json::from_str(&health_body(&cx)).unwrap();
         let footprint = idle.as_object_mut().unwrap().remove("process_footprint_bytes").unwrap();
         assert!(footprint.as_u64().unwrap() > 0);
@@ -15438,6 +15459,10 @@ mod tests {
                     "skipped": dispatch_trace::WaitReason::ALL.iter().map(|r| (r.name().to_string(), json!(0))).collect::<serde_json::Map<_, _>>(),
                 },
                 "starts_spilled": 0,
+                "cache_activity_tick": 83,
+                "retained_host_bytes": 768,
+                "peak_retained_host_bytes": 1280,
+                "retained_host_budget_bytes": 1024,
                 "per_lane_worst_case_bytes": b.per_lane_worst_case_bytes,
                 "context_length": cx.ctx,
                 "max_output_tokens": served_output_limit(cx.ctx, cx.max_tokens),
@@ -20559,6 +20584,7 @@ mod tests {
             prefill_share: SERVE_PREFILL_SHARE,
             prefill_step_cap: None,
             release_superseded_starts: false,
+            retain_lru: false,
             request_fairness: false,
             dispatch_trace: false,
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,

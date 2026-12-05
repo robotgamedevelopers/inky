@@ -107,6 +107,7 @@ fn gen_cs(out_root: &Path, name: &str, strict: bool) {
         disk_budget: 3,
         max_queue: 2,
         max_bypass: 2,
+        saved_token_cap: 0,
     };
     let mut traces = Vec::new();
     let mut walk_errs = 0usize;
@@ -316,6 +317,7 @@ fn gen_cs_mutant(out_root: &Path, name: &str, target: &str) {
         disk_budget: 3,
         max_queue: 2,
         max_bypass: 2,
+        saved_token_cap: 0,
     };
     let mut best_admit: Option<(usize, cache_trace::CacheSchedulerTrace)> = None;
     let mut best_step: Option<(usize, cache_trace::CacheSchedulerTrace)> = None;

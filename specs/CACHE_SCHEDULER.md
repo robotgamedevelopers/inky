@@ -191,3 +191,115 @@ lane, and `inky serve` refuses more `--lanes` than its prefill chunk (Stella Cod
 `d4d5544`: `INK_CHUNK=32` with 64 lanes bypassed lane 48 seventeen times in a row). The small
 budget runs are the witnesses that the scope is needed. Generated and distinct counts of the
 positive and other witness runs are unchanged by the `Budget` constant.
+
+## Retention under resident checkpoint pressure
+
+`CacheSchedulerRetention.cfg` explores one request length and three namespace-qualified
+prefix identities, starting with an empty cache. A successful resident bind credits each kept
+ancestor with the prefill positions it covers. At host pressure, `EvictRetainedStart` excludes live lane paths, starts needed for
+restore or in-flight I/O, and starts with no resident block that could be reclaimed.
+`CanFreeSlot` models this last condition with a resident block having no lane referrer.
+Multiple retained starts may share that block. Rust additionally checks the slot generation
+and reference counts and can discard unpinned metadata for a stale binding. Stale handles
+are outside this retention model. The model checks victim selection under pressure.
+The server can defer host trimming while every candidate is protected and retry after
+lane release.
+
+Among eligible starts, checkpoints with recent reuse or creation grace survive ahead of
+expired checkpoints. Recent saved tokens per unit of retained storage break ties within
+these classes. Host-budget trimming charges the space occupied by recurrent state,
+copied tokens and block-entry metadata. Under physical pool pressure Rust also charges
+the logical Full and Window slot footprint, including shared slots. The separate
+reference-count simulation determines which slots each eviction can actually release.
+
+In Rust, each epoch covers 64 cache-activity ticks. A successful RAM bind credits the current
+bucket, the previous bucket counts at half weight, and older credit expires. A newly computed checkpoint
+also has 64 ticks of grace after publication, including while unpinned. Touching or
+republishing a resident start leaves its original grace deadline intact.
+
+Eviction discards resident reuse history and grace. Restoring a checkpoint from SSD
+starts it at zero credit without fresh grace. The initiating SSD bind still reports
+the skipped prefill tokens to the caller. A later RAM bind earns reuse credit for the
+resident path, as does a shorter RAM fallback after an unsuccessful restore. Retention
+history is local to the resident cache and does not change the spill format.
+
+TLC bounds each credit bucket at two and uses unit costs for state, tokens and blocks.
+`AgeRetention` models epoch boundaries as nondeterministic events. All second-oldest
+credits expire together. A checkpoint remains young in its birth epoch, can leave grace
+during the following epoch and must leave by the next boundary. This abstracts the
+within-epoch birth tick and relative ordering of deadlines. Rust exercises the exact
+grace boundary and lazy bucket rotation.
+Equal scores among eligible starts permit either eviction in this model. The server uses its
+byte counts and resolves ties by recency, depth and identity. The model covers fresh request
+binds. Rust tests cover additional credit for a lane rebinding farther into its prompt.
+Resident-only runs disable disk transitions. The scheduler twin and its tiering traces
+carry zero retention credit and keep their existing writeback and disk policy.
+
+`ReusedBeforeOneOff.cfg` drops the retention guard. Three distinct prompts force pressure
+on two retained starts, and TLC reports `ActionKeepReusedBeforeOneOff` when a start with
+recent reuse is evicted ahead of an eligible one-off in the same live class.
+`FreshBeforeExpired.cfg` preserves reuse credit but removes creation grace from the
+rank. TLC rejects eviction of a young, zero-credit checkpoint before an equally live,
+expired one. All three runs start empty with the same bounds.
+`HostTrimLive.cfg` uses one four-position request so that host pressure can occur while
+its own prefix is still active. Removing host eligibility checks violates `ActionHostTrimProtectsLive`.
+
+The CPU replay `ServeHostTrimTrace` records the host selector’s ranks and its first
+victim, then checks which starts remain after the production trim. It keeps one start
+tree-pinned and holds another start’s slots through a separate block table. The two
+idle candidates have opposite reuse-density orderings for host and pool bytes.
+Charging pool bytes or ignoring the external slot owners reverses the observed victim
+and violates `HostTrimSelection`.
+
+### Deferred host trimming at lane width
+
+A checkpoint publication may take the retained host byte counter above its configured
+budget. While it is above budget, prefill can keep sealing lane blocks and updating
+existing start metadata, but skips new checkpoints and optional token copies. Admission
+uses a resident prefix or cold prefill if an SSD restore would add to the debt. If debt
+appears while an SSD read is in flight, completion releases its provisional slot references
+and preserves the disk checkpoint for a future request. Releasing a lane drops its table
+references and pins before retrying the trim, including when no new request arrives.
+A lane that keeps a shared prefix pinned can delay repayment.
+
+For a fixed budget set at startup, the largest excess is at most **one publication's
+growth across all lanes**. Each growth starts at or below budget on the single scheduler
+thread. Every subsequent growth checks the current counter, including at SSD completion.
+At a block-aligned context ceiling `C`, a checkpoint can charge one recurrent state,
+`4*C` bytes of copied tokens, and `32*(C/64 + min(C,1024)/64)` bytes of Full and Window
+entries on the 64-bit production target. A token-only upgrade costs at most `4*C`.
+The engine produces a 3,833,856-byte recurrent state. The SSD reader accepts payloads
+up to 16 MiB, which gives a separate conservative format bound.
+
+| Ceiling at 128 lanes | Maximum excess with engine-produced state | Maximum excess with any accepted SSD state |
+|---|---:|---:|
+| 131,072 tokens | 4,424,192 bytes | 17,367,552 bytes |
+| 2,097,152 tokens (pooled context limit) | 13,271,552 bytes | 26,214,912 bytes |
+
+These bounds apply to `retained_host_bytes`, the sum of recurrent state lengths, copied
+token lengths and entry-list lengths. Allocator capacity, tree/index overhead, worker
+staging, disk metadata and GPU pool storage have separate accounting.
+
+`DeferredHostTrim.tla` begins empty. Two lanes share a checkpoint and can publish private
+descendants. The model examines every eligible eviction order. Its liveness claim assumes
+each active lane eventually releases, as on completion or cancellation. TLC visited
+57 distinct states and checked the byte bound and eventual repayment from every debt state.
+The release-retry witness starts with both lanes holding private starts. Omitting the release retry violates `ContendedDebtDrains` after
+both lanes finish. Admitting new attachments while over budget violates `DebtBound`.
+The Rust tests exercise the same growth guard during token-copy upgrades, deeper
+prefill and completion of an asynchronous restore.
+
+### Integration with reply sealing
+
+Prompt checkpoints and sealed reply heads share the resident start table and the same
+Full and Window pools. Rank every eligible start with the same live-pin and reuse-per-byte
+comparison. Publishing or advancing a reply head earns zero saved tokens. A later
+successful prefix bind earns credit for the positions skipped in that namespace.
+
+When replacing a reply head, publish the new start, transfer the lane's head claim, and
+release the old claim before enforcing the host budget. Preserve an old head that another
+lane or a finished turn still claims. Then enforce the budget on the resulting table using
+the common victim selector. For the integration regression, advance a head from 128 to
+192 with a prompt checkpoint at 64 and room for two checkpoints. The final resident set
+must contain 64 and 192 when the old head has no remaining claim. Under actual pool pressure,
+also exercise a reused reply competing with a one-off prompt and the reverse.
