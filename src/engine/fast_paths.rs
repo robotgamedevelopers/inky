@@ -447,13 +447,19 @@ pub const fn prefill_through_checkpoints_gate(ckpt_split_env: bool) -> Gate {
     }
 }
 
+/// Why `/v1/messages` thinking echo is off by default: the matched M5 pair.
+pub const MESSAGES_ECHO_THINKING_DEFAULT_OFF: &str = "off by default: on a matched M5 pair (Stella) the echo ran (messages_thinking_echoed_total 0 -> 1) but the prompt \
+grew 7,783 -> 8,014 tokens with the restored prefix unchanged at 7,680, fresh rows 103 -> 334, TTFT 120 -> 209 ms, and \
+the visible answers were byte-identical: cost with no reuse or answer benefit shown; INK_MESSAGES_ECHO_THINKING=1 opts in";
+
 /// `/v1/messages` renders inky's own signed thinking blocks back into the prompt, so the next turn meets the lane's
-/// kept K/V to the end of the previous reply. `INK_MESSAGES_ECHO_THINKING=0` drops them, as before.
+/// kept K/V to the end of the previous reply. Off by default ([`MESSAGES_ECHO_THINKING_DEFAULT_OFF`]): sent
+/// thinking blocks are dropped, as before #239. `INK_MESSAGES_ECHO_THINKING=1` opts in.
 pub const fn messages_echo_thinking_gate(echo_thinking: bool) -> Gate {
     if echo_thinking {
         Gate::On
     } else {
-        Gate::Off(OffKind::OptOut, "INK_MESSAGES_ECHO_THINKING=0")
+        Gate::Off(OffKind::Default, MESSAGES_ECHO_THINKING_DEFAULT_OFF)
     }
 }
 
@@ -465,13 +471,17 @@ pub struct ServeFlags {
     pub mixed_steps: bool,
     /// A speculative verify runtime: `--dspark` or `INK_PROMPT_LOOKUP=1`.
     pub spec_verify: bool,
-    /// `INK_MESSAGES_ECHO_THINKING` (default on).
+    /// `INK_MESSAGES_ECHO_THINKING` (default off).
     pub echo_thinking: bool,
 }
 
 impl Default for ServeFlags {
     fn default() -> ServeFlags {
-        ServeFlags { mixed_steps: true, spec_verify: false, echo_thinking: true }
+        ServeFlags {
+            mixed_steps: true,
+            spec_verify: false,
+            echo_thinking: crate::engine::switches::default_of("INK_MESSAGES_ECHO_THINKING"),
+        }
     }
 }
 
@@ -1037,7 +1047,7 @@ mod tests {
         // under the default KV4 cache: tensor-core decode is off by default (it fails the M5 defaultgate) and the
         // KV8-only softmax reorderings are off as the format's rule, beside sparse prefill; the policy accepts them
         let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
-        assert_eq!(offs, ["tc_decode_attn", "sparse_prefill", "tc_exp2", "tc_lazy_rescale"]);
+        assert_eq!(offs, ["tc_decode_attn", "sparse_prefill", "tc_exp2", "tc_lazy_rescale", "messages_echo_thinking"]);
         let (kind, why) = off(&r, "tc_decode_attn");
         assert_eq!(kind, OffKind::Default);
         assert!(why.contains("defaultgate") && why.contains("INK_TC_ATTN_DEC=1"), "{why}");
@@ -1051,7 +1061,7 @@ mod tests {
         i.kv4 = !i.kv8;
         let r = report(&i);
         let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
-        assert_eq!(offs, ["sparse_prefill", "tc_exp2", "tc_lazy_rescale"]);
+        assert_eq!(offs, ["sparse_prefill", "tc_exp2", "tc_lazy_rescale", "messages_echo_thinking"]);
         assert!(r.unaccepted(&Policy::default()).is_empty());
     }
 
@@ -1214,7 +1224,7 @@ mod tests {
         // only the KV4 tc decode default, the KV8-only tc softmax switches and the LoRA arm itself are off; the
         // policy accepts them
         let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
-        assert_eq!(offs, ["tc_decode_attn", "sparse_prefill", "attn_proj_plain", "tc_exp2", "tc_lazy_rescale"]);
+        assert_eq!(offs, ["tc_decode_attn", "sparse_prefill", "attn_proj_plain", "tc_exp2", "tc_lazy_rescale", "messages_echo_thinking"]);
         assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty());
     }
 
@@ -1380,13 +1390,16 @@ mod tests {
     }
 
     #[test]
-    fn messages_echo_thinking_is_on_and_0_is_a_named_opt_out() {
+    fn messages_echo_thinking_is_measured_off_by_default_and_1_opts_in() {
         let mut i = Inputs::serve_default();
-        assert!(on(&report(&i), "messages_echo_thinking"));
-        i.serve.echo_thinking = false;
+        assert!(!i.serve.echo_thinking, "INK_MESSAGES_ECHO_THINKING defaults to off");
         let r = report(&i);
-        assert_eq!(off(&r, "messages_echo_thinking"), (OffKind::OptOut, "INK_MESSAGES_ECHO_THINKING=0".into()));
-        assert!(r.unaccepted(&Policy::default()).is_empty());
+        let (kind, why) = off(&r, "messages_echo_thinking");
+        assert_eq!(kind, OffKind::Default);
+        assert!(why.contains("TTFT") && why.contains("INK_MESSAGES_ECHO_THINKING=1"), "{why}");
+        assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty());
+        i.serve.echo_thinking = true;
+        assert!(on(&report(&i), "messages_echo_thinking"));
     }
 
     #[test]
@@ -1463,10 +1476,10 @@ mod tests {
         assert_eq!(j["paths"]["tc_attn_row_blocks"]["kind"], "missing");
         assert_eq!(j["paths"]["tc_prefill_attn"]["on"], true);
         assert_eq!(j["paths"]["sparse_prefill"]["kind"], "default_off");
-        assert_eq!(j["off"], 6);
+        assert_eq!(j["off"], 7);
         assert_eq!(j["unaccepted"], serde_json::json!(["tc_attn_row_blocks", "sparse_topk"]));
         let lines = r.log_lines(&policy);
-        assert!(lines[0].contains("6 off, 2 off without an opt-out"), "{}", lines[0]);
+        assert!(lines[0].contains("7 off, 2 off without an opt-out"), "{}", lines[0]);
         assert!(lines.iter().any(|l| l.contains("!! OFF  sparse_topk") && l.contains("--full-attn-budget")), "{lines:?}");
         assert!(lines.last().unwrap().contains("WARNING") && lines.last().unwrap().contains("sparse_topk"));
     }

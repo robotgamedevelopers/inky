@@ -5,8 +5,9 @@ use super::validate_effort;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Render inky's own signed thinking blocks back into the prompt (`INK_MESSAGES_ECHO_THINKING`, on by default;
-/// `serve` stores `0` here at startup to opt out, which drops every thinking block in a sent history as before).
+/// Render inky's own signed thinking blocks back into the prompt (`INK_MESSAGES_ECHO_THINKING`, off by default).
+/// `serve` always stores the switch here at startup; off drops every thinking block in a sent history, as before
+/// #239. The static's own `true` is only what the unit tests of the rendering see.
 pub(super) static ECHO_THINKING: AtomicBool = AtomicBool::new(true);
 
 /// Thinking blocks rendered back into a prompt since start (`/metrics` `messages_thinking_echoed_total`).

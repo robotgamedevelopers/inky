@@ -12,6 +12,8 @@ Fast paths on by default, each with an explicit opt-out (`=0`) that `INK_REQUIRE
 
 Sparse top-k prefill (`INK_SPARSE_PREFILL`) was tried on by default and turned back off: on a 70K-token M5 probe it was slower (prefill 62.2 s vs 54.0 s dense) and failed long-context KL (mean 0.01314 vs 0.01, max 0.588 vs 0.10). `=1` opts in. `--sparse-topk` decode retrieval is unchanged.
 
+`/v1/messages` thinking echo (`INK_MESSAGES_ECHO_THINKING`, #239) is off by default: on a matched M5 pair the prompt grew 7,783 -> 8,014 tokens with the restored prefix unchanged, TTFT went 120 -> 209 ms and the answers were byte-identical. `=1` opts in.
+
 No scored correct-cards/h run has been done with these on yet; a default that loses goes back off.
 
 - Every on/off `INK_*` switch that picks a performance path or a serve behaviour takes `0` or `1`; anything else is refused at startup (the bench, gate and test-only switches of single subcommands keep their own readers). Before, several were read by presence, so `INK_TC_ATTN_DEC=0` turned tensor-core decode on.
