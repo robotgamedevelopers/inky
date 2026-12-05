@@ -78,7 +78,7 @@ Things that look like gates but are not speed losses at today's defaults:
 
 | Switch | Read at | What it does | Evidence for | Evidence against | Verdict |
 |---|---|---|---|---|---|
-| `INK_PROMPT_LOOKUP` | `src/main.rs:442`, `src/prompt_lookup.rs` | n-gram drafting on the verify path, incl. open tool-call JSON | #259 replay: 41-46 % acceptance at k=1..4, matching the DSpark suffix drafter; 59-68 % on tool-call JSON (37 % of tokens) | #259: "No M5 measurement yet" | Needs an M5 correct-cards/h arm |
+| `INK_PROMPT_LOOKUP` | `src/main.rs` `ink_prompt_lookup`, `src/prompt_lookup.rs` | n-gram drafting on the verify path, incl. open tool-call JSON | #259 replay: 41-46 % acceptance at k=1..4, matching the DSpark suffix drafter; 59-68 % on tool-call JSON (37 % of tokens); exact (token-for-token the output without it) | #259: "No M5 measurement yet" | **On by default** since `rowan/tc-dec-default`; `INK_PROMPT_LOOKUP=0` opts out. Needs an M5 correct-cards/h arm |
 | `INK_FILE_REUSE` | `src/main.rs:395` | Identical cartridge file re-reads of a card stay on the warm path | arm switch (#198) | no merged measurement found | Arm it |
 | `INK_RELEASE_SUPERSEDED_STARTS` | `src/main.rs:407` | Frees 16 window slots per superseded approximate start | #246 unit fixture, KV8 64 GiB 24 lanes: window use 1,963 -> 1,146 of 1,966, pool-pressure evictions 105 -> 0, card 0 resumes at 7,040 instead of 0 | no M5 run | Strong cache-pressure case for KV8; arm it |
 | `INK_PREFILL_STEP_CAP` | `src/main.rs`, `apply_ink_switches` | Caps contended prefill steps while a decoder waits | arm switch (#198, #217) | latency/throughput trade, no merged verdict | Arm it |

@@ -457,7 +457,8 @@ fn ink_dispatch_trace(value: Result<String, std::env::VarError>) -> Result<bool,
 
 /// `INK_PROMPT_LOOKUP`: internal experiment switch (AGENTS.md rule 2). 1: prompt-lookup (n-gram) speculative
 /// drafting on the DSpark verify path, no drafter weights needed; with `--dspark`, n-gram first and the DSpark
-/// drafter as the per-lane fallback. `--draft-k` may then go to 8 without `--dspark`. Unset or 0, off.
+/// drafter as the per-lane fallback. `--draft-k` may then go to 8 without `--dspark`. On by default (unset or 1);
+/// 0 opts out.
 fn ink_prompt_lookup(value: Result<String, std::env::VarError>) -> Result<bool, String> {
     let parse = |name: &str, value: &str| match value {
         "0" => Ok(false),
@@ -1833,6 +1834,7 @@ mod cli_tests {
         assert!(!o.file_reuse);
         assert!(!o.release_superseded_starts);
         assert!(!o.request_fairness);
+        assert!(o.prompt_lookup, "prompt lookup is on by default");
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(300));
         assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(30));
 
