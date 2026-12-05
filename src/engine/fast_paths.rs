@@ -307,15 +307,14 @@ pub const fn attn_proj_plain_gate(lora: bool) -> Gate {
 }
 
 /// Mixed prefill+decode steps (`INK_MIXED_STEPS`, on by default): when a prefill step runs while decoders wait,
-/// the decoders ride it as leading 1-token rows. Speculative verify (`--dspark` or `INK_PROMPT_LOOKUP=1`) plans
-/// homogeneous steps (`allow_mixed` in `serve.rs`); per step a runnable LoopCD lane does too.
-pub const fn mixed_steps_gate(mixed_steps: bool, spec_verify: bool) -> Gate {
-    if !mixed_steps {
-        Gate::Off(OffKind::OptOut, "INK_MIXED_STEPS=0")
-    } else if spec_verify {
-        Gate::Off(OffKind::Mode, "speculative verify (--dspark or INK_PROMPT_LOOKUP=1) plans homogeneous steps")
-    } else {
+/// the decoders ride it as leading 1-token rows. Under speculative verify (`--dspark`, `INK_PROMPT_LOOKUP`) a rider
+/// decodes one plain token in the mixed step and verifies on decode steps; per step a runnable LoopCD lane plans
+/// homogeneous steps (`allow_mixed` in `serve.rs`).
+pub const fn mixed_steps_gate(mixed_steps: bool) -> Gate {
+    if mixed_steps {
         Gate::On
+    } else {
+        Gate::Off(OffKind::OptOut, "INK_MIXED_STEPS=0")
     }
 }
 
@@ -652,7 +651,7 @@ pub fn report(i: &Inputs) -> Report {
     paths.push(path(
         "mixed_steps",
         "mixed prefill+decode steps (decoders ride prefill steps)",
-        mixed_steps_gate(i.serve.mixed_steps, i.serve.spec_verify),
+        mixed_steps_gate(i.serve.mixed_steps),
     ));
     Report { paths }
 }
@@ -990,14 +989,15 @@ mod tests {
     }
 
     #[test]
-    fn mixed_steps_are_on_by_default_opt_out_by_name_and_off_under_speculative_verify() {
+    fn mixed_steps_are_on_by_default_opt_out_by_name_and_on_under_speculative_verify() {
         let mut i = Inputs::serve_default();
         assert!(on(&report(&i), "mixed_steps"));
         i.serve.mixed_steps = false;
         assert_eq!(off(&report(&i), "mixed_steps"), (OffKind::OptOut, "INK_MIXED_STEPS=0".into()));
         assert!(report(&i).unaccepted(&Policy::default()).is_empty());
+        // speculative verify mixes too (riders decode one plain token)
         i.serve = ServeFlags { mixed_steps: true, spec_verify: true };
-        assert_eq!(off(&report(&i), "mixed_steps").0, OffKind::Mode);
+        assert!(on(&report(&i), "mixed_steps"));
     }
 
     #[test]

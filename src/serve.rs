@@ -3911,7 +3911,11 @@ fn scheduler_with_mixed(
             .iter()
             .enumerate()
             .any(|(i, l)| step_inputs[i].runnable && l.job.as_ref().is_some_and(|a| a.job.loopcd_omega > 0.0));
-        let allow_mixed = mixed_steps && dspark_rt.is_none() && !any_runnable_loopcd;
+        // Speculative verify (`--dspark`, `INK_PROMPT_LOOKUP`) mixes too: a decoder that rides a prefill step decodes
+        // one plain token there, exactly as a verify runtime's `FallbackDecode` step does, and drafts again on the
+        // next decode step (drafts come from the lane's history, so nothing is owed). Verify spans themselves ride
+        // only decode steps.
+        let allow_mixed = mixed_steps && !any_runnable_loopcd;
         let planned_at = Instant::now();
         let step_plan =
             step::plan_with_mixed(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK, prefill_step_cap, allow_mixed);
@@ -17533,7 +17537,7 @@ mod tests {
     fn serve_mixed_steps_match_homogeneous_steps_token_for_token_on_m5() {
         let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
         assert!(std::path::Path::new(&model).exists(), "model not found at {model}");
-        let run = |kv8: bool, mixed: bool| -> (Vec<Vec<u32>>, u64, u64) {
+        let run = |kv8: bool, mixed: bool, pl: bool| -> (Vec<Vec<u32>>, u64, u64) {
             crate::engine::EXACT.store(!kv8, Ordering::Relaxed);
             crate::engine::KV8.store(kv8, Ordering::Relaxed);
             crate::engine::KV4.store(false, Ordering::Relaxed);
@@ -17615,6 +17619,15 @@ mod tests {
             let live = Arc::new(LiveCounters::default());
             live.enable();
             let metrics = Mutex::new(Counters::new(Instant::now()));
+            // `INK_PROMPT_LOOKUP` (the default verify runtime): riders decode one plain token in a mixed step
+            let pl_tel = Arc::new(PromptLookupTelemetry::new());
+            let pl_rt = DsparkRuntime {
+                drafter: None,
+                draft_k: 4,
+                telemetry: Arc::new(DsparkTelemetry::with_prompt_lookup(4, Some(pl_tel.clone()))),
+                prompt_lookup: Some(pl_tel),
+                pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
+            };
             scheduler_with_mixed(
                 &eng,
                 &tk,
@@ -17628,7 +17641,7 @@ mod tests {
                 None,
                 Arc::new(SchedulerHealth::new(Instant::now())),
                 live.clone(),
-                None,
+                pl.then_some(&pl_rt),
                 step::SERVE_PREFILL_SHARE,
                 Some(256),
                 mixed,
@@ -17642,14 +17655,31 @@ mod tests {
         };
         for kv8 in [false, true] {
             let mode = if kv8 { "kv8" } else { "exact" };
-            let (off, off_dec, _) = run(kv8, false);
-            let (on, on_dec, on_pf) = run(kv8, true);
+            let (off, off_dec, _) = run(kv8, false, false);
+            let (on, on_dec, on_pf) = run(kv8, true, false);
             eprintln!("[mixed_serve_m5] {mode}: mixed decode rows {on_dec}, mixed prefill rows {on_pf}; off {off:?}; on {on:?}");
             assert_eq!(off_dec, 0, "{mode}: mixing off must run no mixed step");
             assert!(on_dec >= 16 && on_pf >= 4096, "{mode}: the decoder must ride mixed steps ({on_dec} rows, {on_pf} prefill rows)");
             assert_eq!(off[0].len(), 48, "{mode}: the decoder's reply");
             for (k, (a, b)) in off.iter().zip(&on).enumerate() {
                 assert_eq!(a, b, "{mode}: request {} tokens differ with mixed steps", k + 1);
+            }
+        }
+        // Mixed steps under prompt lookup, against prompt lookup with separate steps. In `--exact` a verified token
+        // is the decoded token bit for bit, so the replies must match; under `--kv8` the verify rows write K/V
+        // through other kernels, so which tokens were verified (it moves with the step plan) may move later tokens:
+        // that arm checks only that the decoder rode the prefill.
+        for kv8 in [false, true] {
+            let mode = if kv8 { "kv8" } else { "exact" };
+            let (sep, sep_dec, _) = run(kv8, false, true);
+            let (mix, mix_dec, mix_pf) = run(kv8, true, true);
+            eprintln!("[mixed_serve_m5] prompt lookup {mode}: mixed decode rows {mix_dec}, prefill rows {mix_pf}; separate {sep:?}; mixed {mix:?}");
+            assert_eq!(sep_dec, 0, "{mode}: mixing off must run no mixed step under prompt lookup");
+            assert!(mix_dec >= 1 && mix_pf >= 4096, "{mode}: the decoder must ride mixed steps under prompt lookup");
+            if !kv8 {
+                for (k, (a, b)) in sep.iter().zip(&mix).enumerate() {
+                    assert_eq!(a, b, "prompt lookup {mode}: request {} tokens differ with mixed steps", k + 1);
+                }
             }
         }
     }
@@ -30380,7 +30410,12 @@ mod tests {
             20 + (pos % 40) as u32
         }
 
-        let run_case = |omega: f32| -> (usize, crate::fairness::SchedSnapshot, serde_json::Map<String, Value>) {
+        // The verify arm samples at `temp` 1e-3 (CPU sampling and CPU rejection, as the prompt-lookup stub tests do):
+        // greedy verify rejects on the GPU, and the stub engine has no sampling kernels
+        let run_case_with = |omega: f32,
+                             ds_rt: Option<&DsparkRuntime>,
+                             temp: f32|
+         -> (usize, crate::fairness::SchedSnapshot, serde_json::Map<String, Value>, Vec<u32>, Vec<u32>) {
             let eng = Engine::stub_for_scheduler_dspark_test(1024, n_vocab, 32, 32, target_tok, false);
             let (jtx, jrx) = channel::<Job>();
             let admission = AdmissionGate::new(3, 8, Duration::from_secs(5));
@@ -30395,7 +30430,7 @@ mod tests {
                 Instant::now(),
                 prompt0,
                 12,
-                0.0,
+                temp,
                 65,
                 1.0,
                 101,
@@ -30421,7 +30456,7 @@ mod tests {
                     Instant::now(),
                     prompt1,
                     2,
-                    0.0,
+                    temp,
                     65,
                     1.0,
                     102,
@@ -30470,7 +30505,7 @@ mod tests {
                 None,
                 Arc::new(SchedulerHealth::new(Instant::now())),
                 live.clone(),
-                None,
+                ds_rt,
                 step::SERVE_PREFILL_SHARE,
                 Some(64),
                 true,
@@ -30481,7 +30516,11 @@ mod tests {
             assert_eq!(toks1.len(), 2);
             let mut snap = serde_json::Map::new();
             live.insert_steps(&mut snap);
-            (eng.test_mixed_dispatches.get(), sched0.expect("fairness snapshot collected"), snap)
+            (eng.test_mixed_dispatches.get(), sched0.expect("fairness snapshot collected"), snap, toks0, toks1)
+        };
+        let run_case = |omega: f32| {
+            let (m, s, snap, _, _) = run_case_with(omega, None, 0.0);
+            (m, s, snap)
         };
 
         // (a) Standard fast mode (`loopcd_omega == 0.0`): piggybacks decode onto prefill with 0 decode_skips!
@@ -30502,6 +30541,23 @@ mod tests {
             "runnable LoopCD lane must force homogeneous fallback (0 mixed dispatches)"
         );
         assert_eq!(lcd_snap["mixed_calls_total"], 0);
+
+        // (c) Speculative verify (prompt lookup, the default runtime) mixes too: the decoder rides job 2's prefill as
+        // a plain 1-token row and verifies on decode steps; every token equals the run without a verify runtime.
+        let (_, _, _, plain0, plain1) = run_case_with(0.0, None, 1e-3);
+        let pl = Arc::new(PromptLookupTelemetry::new());
+        let rt = DsparkRuntime {
+            drafter: None,
+            draft_k: 4,
+            telemetry: Arc::new(DsparkTelemetry::with_prompt_lookup(4, Some(pl.clone()))),
+            prompt_lookup: Some(pl),
+            pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
+        };
+        let (pl_mixed, pl_sched, pl_snap, pl0, pl1) = run_case_with(0.0, Some(&rt), 1e-3);
+        assert!(pl_mixed >= 1, "prompt lookup must not turn mixed steps off");
+        assert_eq!(pl_sched.decode_skips, 0, "the decoder rides the prefill step under prompt lookup too");
+        assert!(pl_snap["mixed_decode_rows_total"].as_u64().unwrap() >= 1);
+        assert_eq!((pl0, pl1), (plain0, plain1), "mixing under speculative verify changes no token");
     }
 
     #[test]
