@@ -28,7 +28,7 @@ const fn sw(name: &'static str, default: bool, what: &'static str) -> Switch {
 /// Every on/off switch the engine and serve read.
 pub const SWITCHES: [Switch; 24] = [
     // performance paths that are on by default: `0` is the explicit opt-out
-    sw("INK_TC_ATTN_DEC", true, "tensor-core decode attention (FP16, KV4, KV8)"),
+    sw("INK_TC_ATTN_DEC", true, "tensor-core decode attention (FP16 and KV8; KV4 off unless =1, see fast_paths)"),
     sw("INK_SPARSE_PREFILL", true, "sparse top-k prefill attention past INK_SPARSE_PREFILL_MIN_CTX"),
     sw("INK_TC_EXP2", true, "exp2 softmax in tensor-core prefill attention (KV8 only)"),
     sw("INK_TC_LAZY_RESCALE", true, "lazy O rescale in tensor-core prefill attention (KV8 only)"),
@@ -77,6 +77,17 @@ pub fn default_of(name: &str) -> bool {
 /// (production never gets here with one: `main` refuses to start).
 pub fn value(name: &str, value: Option<&str>) -> bool {
     parse(name, value).ok().flatten().unwrap_or_else(|| default_of(name))
+}
+
+/// The switch's explicit setting: `None` unset (or a value [`check`] refuses), else `0`/`1`. For a switch whose
+/// default depends on the configuration (`INK_TC_ATTN_DEC` under `--kv4`).
+pub fn setting(name: &str, value: Option<&str>) -> Option<bool> {
+    parse(name, value).ok().flatten()
+}
+
+/// [`setting`] in the process environment.
+pub fn env_setting(name: &str) -> Option<bool> {
+    setting(name, std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()).as_deref())
 }
 
 /// The switch's state in the process environment.

@@ -4506,8 +4506,8 @@ impl Engine {
             sparse_min_ctx: self.sparse_min_ctx(),
             no_grp_dec: self.no_grp_dec.get(),
             no_grp_moe: self.no_grp_moe.get(),
-            split_attn: split_attn(self.hgemm, self.exact, env_value),
-            tc_dec: tc_dec_attn(self.hgemm, self.exact, env_value),
+            split_attn: split_attn(self.hgemm, self.exact, self.kv4, env_value),
+            tc_dec: tc_dec_attn(self.hgemm, self.exact, self.kv4, env_value),
             env_override: arith_env_override(env_value),
         }
     }
@@ -9499,7 +9499,8 @@ impl Engine {
             hatt,
             self.exact,
             switches::env("INK_NO_TC_ATTN"),
-            !switches::env("INK_TC_ATTN_DEC"),
+            switches::env_setting("INK_TC_ATTN_DEC"),
+            self.kv4,
         )
         .is_on();
         let (qgh, rth) = (hatt, hatt);
@@ -13037,21 +13038,23 @@ impl ArithKnobs {
 pub const ARITH_ENV: [&str; 4] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC"];
 
 /// `ArithKnobs::split_attn`: whether prefill and decode attention run on different kernel families: prefill on the
-/// tensor cores while decode stays on the simdgroup kernels (`INK_TC_ATTN_DEC=0`). Every cache format (FP16, KV4,
-/// KV8) has tensor-core decode kernels, and they are on by default, so by default the families are joined.
+/// tensor cores while decode stays on the simdgroup kernels (`INK_TC_ATTN_DEC=0`, and the KV4 default). Every cache
+/// format (FP16, KV4, KV8) has tensor-core decode kernels; they are on by default for FP16 and KV8, so there the
+/// families are joined.
 /// `get` reads a variable's value (the process environment in production).
-pub fn split_attn(hgemm: bool, exact: bool, get: impl Fn(&str) -> Option<String>) -> bool {
+pub fn split_attn(hgemm: bool, exact: bool, kv4: bool, get: impl Fn(&str) -> Option<String>) -> bool {
     let no_tc_attn = switches::value("INK_NO_TC_ATTN", get("INK_NO_TC_ATTN").as_deref());
-    prefill_tc_attn(hgemm, exact, no_tc_attn) && !tc_dec_attn(hgemm, exact, &get)
+    prefill_tc_attn(hgemm, exact, no_tc_attn) && !tc_dec_attn(hgemm, exact, kv4, &get)
 }
 
 /// `ArithKnobs::tc_dec`: decode attention on the tensor cores (`fast_paths::tc_decode_attn_gate`).
-pub fn tc_dec_attn(hgemm: bool, exact: bool, get: impl Fn(&str) -> Option<String>) -> bool {
+pub fn tc_dec_attn(hgemm: bool, exact: bool, kv4: bool, get: impl Fn(&str) -> Option<String>) -> bool {
     fast_paths::tc_decode_attn_gate(
         hgemm,
         exact,
         switches::value("INK_NO_TC_ATTN", get("INK_NO_TC_ATTN").as_deref()),
-        !switches::value("INK_TC_ATTN_DEC", get("INK_TC_ATTN_DEC").as_deref()),
+        switches::setting("INK_TC_ATTN_DEC", get("INK_TC_ATTN_DEC").as_deref()),
+        kv4,
     )
     .is_on()
 }

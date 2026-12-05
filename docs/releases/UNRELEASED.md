@@ -4,7 +4,7 @@ Fast paths on by default, each with an explicit opt-out (`=0`) that `INK_REQUIRE
 
 | feature | old default | new default | opt-out | measured |
 |---|---|---|---|---|
-| Tensor-core decode attention (FP16, KV4, KV8) | off (`INK_TC_ATTN_DEC=1` opted in) | on | `INK_TC_ATTN_DEC=0` | M5 Max, 24-lane W24 decode: 241.70 → 256.69 rows/s vs #294 (+6.2%), 223.15 → 256.69 vs v3.0.x (+15%), p50 99.2 → 93.5 ms, KL within the relative bound (#268) |
+| Tensor-core decode attention (FP16, KV8) | off (`INK_TC_ATTN_DEC=1` opted in) | on for FP16 and KV8; off for KV4 (fails the M5 defaultgate: long1600:dec0 KL 2.09 vs 0.5); `=1` forces it on | `INK_TC_ATTN_DEC=0` | M5 Max, 24-lane W24 decode: 241.70 → 256.69 rows/s vs #294 (+6.2%), 223.15 → 256.69 vs v3.0.x (+15%), p50 99.2 → 93.5 ms, KL within the relative bound (#268) |
 | Sparse top-k prefill attention past 65,536 tokens | off | on | `INK_SPARSE_PREFILL=0` | not yet |
 | exp2 tensor-core prefill softmax (KV8 only) | off | on under `--kv8` | `INK_TC_EXP2=0` | not yet |
 | Lazy O rescale in tensor-core prefill (KV8 only) | off | on under `--kv8` | `INK_TC_LAZY_RESCALE=0` | not yet |
