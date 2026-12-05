@@ -773,17 +773,19 @@ kernel void k_postconv_state_dec(device const uchar * PB [[buffer(1)]], device f
     if (a.no_state_write == 0u) { h[0] = h1; h[1] = h2; h[2] = y; }
 }
 
-// ---- per-position conv state for a verify span. Same rule as k_state_upd, for every prefix length m = 1..T,
-// written into a side image that has cs's layout. Does not write CS. There is no second forward.
-struct StateKeepArgs { uint x_off, ldx, cs_off, nch, T, snap_off, stride, pad; };
+// ---- per-position conv state inside a span. Same rule as k_state_upd, for every prefix length m = lo..T (lo = max(m_lo, 1)),
+// written into a side image that has cs's layout. Does not write CS. There is no second forward. A verify span keeps every
+// prefix (m_lo 0 or 1); a prefill span that runs through a start-point checkpoint keeps the one prefix ending there (m_lo = T).
+struct StateKeepArgs { uint x_off, ldx, cs_off, nch, T, snap_off, stride, m_lo; };
 kernel void k_state_keep(device float * A [[buffer(2)]], device const float * CS [[buffer(4)]], device float * SNAP [[buffer(9)]],
                          constant StateKeepArgs & a [[buffer(5)]],
                          uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     const uint c = tg * 256 + tid;
     if (c >= a.nch) return;
     device const float * h = CS + a.cs_off + c * 3;
-    for (uint m = 1; m <= a.T; m++) {
-        device float * o = SNAP + a.snap_off + (m - 1) * a.stride + a.cs_off + c * 3;
+    const uint lo = max(a.m_lo, 1u);
+    for (uint m = lo; m <= a.T; m++) {
+        device float * o = SNAP + a.snap_off + (m - lo) * a.stride + a.cs_off + c * 3;
         for (int j = 0; j < 3; j++) {
             const int s = int(m) + j;
             o[j] = s >= 3 ? A[a.x_off + (s - 3) * a.ldx + c] : h[s];

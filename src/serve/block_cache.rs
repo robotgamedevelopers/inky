@@ -4,7 +4,9 @@
 //! - Exact LRU eviction of retained start points on pool pressure (never grows or panics)
 //! - Pool-pressure admission guard keeping GPU memory bounded inside Metal working set
 
-use crate::blockbook::{EVERY, PROMPT};
+use crate::blockbook::PROMPT;
+#[cfg(test)]
+use crate::blockbook::EVERY;
 use crate::blocks::{BlockEntry, BlockIndex, BlockKind, BlockPool, BlockPools, BlockTable, Slot, VerifyBlockFinalize, BLOCK, FULL_PASSES, NKV, WINDOW};
 use crate::engine::EXT;
 use crate::prefix::{BlockHandles, EntryTree, PrefixTree, SealedId};
@@ -25,12 +27,14 @@ pub(crate) mod trace;
 
 pub const KINDS: [BlockKind; 2] = [BlockKind::Window, BlockKind::Full];
 
-/// Periodic checkpoint stride for the first `EARLY_EVERY_LIMIT` tokens so shared system+tools
-/// prompts (e.g. OpenCode ~8,500 tokens) are cached in large 2048-token tensor chunks.
-pub const EARLY_EVERY_TOKENS: usize = 2048;
-/// Above `EARLY_EVERY_LIMIT`, periodic checkpoints widen to 4096 tokens for full-chunk prefill.
-pub const LATE_EVERY_TOKENS: usize = 4096;
-pub const EARLY_EVERY_LIMIT: usize = 16384;
+/// The checkpoint arithmetic, a child of the cache so the standalone cache trace builds carry it (`checkpoint.rs` beside
+/// this file); serve and the trace gate reach it through these re-exports.
+#[path = "checkpoint.rs"]
+pub mod checkpoint;
+pub use checkpoint::{
+    effective_pf_target, finish_parts, is_every_checkpoint, span_checkpoints, start_reasons, step_pf_target, StateAt,
+    EARLY_EVERY_LIMIT, EARLY_EVERY_TOKENS, LATE_EVERY_TOKENS,
+};
 
 /// Maximum decode tokens reserved per request in the admission pool-pressure guard.
 pub const MAX_ADMIT_DECODE_RESERVE: usize = 4096;
@@ -1301,18 +1305,6 @@ fn kind_idx(kind: BlockKind) -> usize {
     }
 }
 
-/// True when `end` (a multiple of `BLOCK`) is a periodic `EVERY` checkpoint boundary.
-pub fn is_every_checkpoint(end: usize) -> bool {
-    if end == 0 || !end.is_multiple_of(BLOCK) {
-        return false;
-    }
-    if end <= EARLY_EVERY_LIMIT {
-        end.is_multiple_of(EARLY_EVERY_TOKENS)
-    } else {
-        end.is_multiple_of(LATE_EVERY_TOKENS)
-    }
-}
-
 /// Largest `EVERY` checkpoint boundary `<= n`, or `0` if `n < EARLY_EVERY_TOKENS`.
 fn max_every_checkpoint_le(n: usize) -> usize {
     if n < EARLY_EVERY_TOKENS {
@@ -1605,22 +1597,6 @@ fn inflight_shared_checkpoint(me: &InflightPrefillLane<'_>, lanes: &[InflightPre
         .collect();
     let iter = lanes.iter().enumerate().map(|(i, l)| (l, l.block_hashes.unwrap_or(&owned[i])));
     shared_checkpoint_against_hashed(me, me_hashes, iter)
-}
-
-/// Compute the capped prefill target for the current step so `finish_prefill_span` lands
-/// cleanly on checkpoint boundaries (`2048`-token / `4096`-token `EVERY` boundaries and the
-/// prompt's final `((pf_end - 1) / 64) * 64` `PROMPT` boundary) where `get_cs()` matches `end`.
-pub fn effective_pf_target(n_past: usize, pf_end: usize) -> usize {
-    if n_past >= pf_end || pf_end == 0 {
-        return pf_end;
-    }
-    let prompt_ckpt = ((pf_end - 1) / BLOCK) * BLOCK;
-    if n_past >= prompt_ckpt {
-        return pf_end;
-    }
-    let stride = if n_past < EARLY_EVERY_LIMIT { EARLY_EVERY_TOKENS } else { LATE_EVERY_TOKENS };
-    let next_every = ((n_past / stride) + 1) * stride;
-    next_every.min(prompt_ckpt)
 }
 
 /// Summary of an active lane's remaining `Full` block demand for admission reservation.
@@ -1949,6 +1925,9 @@ pub struct ServeBlockCache {
     kv_stitch: bool,
     /// Approximate lanes seal into their namespace twin so their own continuation can be resumed (`set_approx_retain`).
     approx_retain: bool,
+    /// A prefill span may run through a start-point checkpoint ([`step_pf_target`]); off restores the split at every
+    /// checkpoint (`INK_PREFILL_CKPT_SPLIT=1`, internal A/B switch).
+    prefill_through: bool,
     /// `INK_FILE_REUSE` (serve: on with `--kv-stitch`): a stitched file's prompt checkpoint lives in the conversation twin, so only
     /// that card in that auth namespace can bind it. Off (and with approximate retain off), a mounted
     /// cartridge stitches every repeat. A request with no card id never gets one.
@@ -2031,6 +2010,7 @@ impl ServeBlockCache {
             spill_model_fingerprint: 0,
             kv_stitch: false,
             approx_retain: false,
+            prefill_through: true,
             file_reuse: false,
             approx_per_scope: HashMap::new(),
             max_approx_starts_per_scope: DEFAULT_MAX_APPROX_STARTS_PER_SCOPE,
@@ -2064,6 +2044,16 @@ impl ServeBlockCache {
     /// saved work. Serve turns it on with `--kv-stitch`, which `--exact` refuses, so exact mode never has it.
     pub fn set_approx_retain(&mut self, enabled: bool) {
         self.approx_retain = enabled;
+    }
+
+    /// Let a prefill span run through a start-point checkpoint (default on). Off is the earlier split at every
+    /// checkpoint, kept for A/B timing and the token-parity tests (`INK_PREFILL_CKPT_SPLIT=1`).
+    pub fn set_prefill_through(&mut self, enabled: bool) {
+        self.prefill_through = enabled;
+    }
+
+    pub fn prefill_through(&self) -> bool {
+        self.prefill_through
     }
 
     /// Keep a stitched file's prompt checkpoint in the conversation twin (`INK_FILE_REUSE`, on by default with
@@ -5775,17 +5765,7 @@ impl ServeBlockCache {
         // an approximate start is never a stitch donor (stitches never chain onto stitches), and it can serve only a
         // later request whose tokens exactly match its prefix. A stitched lane off the path still seals nothing.
         if sealing && end > 0 && end.is_multiple_of(BLOCK) && state.sealed.len() == end / BLOCK {
-            let prompt_ckpt = ((state.prompt_len.saturating_sub(1)) / BLOCK) * BLOCK;
-            let mut reasons = 0u8;
-            if (prompt_ckpt > 0 && end == prompt_ckpt) || end == state.prompt_len {
-                reasons |= PROMPT;
-            }
-            // An approximate lane keeps only its PROMPT start (and the turn-end start `seal_decode_block` saves):
-            // intermediate EVERY starts would pin 16 Window blocks each across the card's tool gap, and Window
-            // slots, not Full, run out first on the MacBook.
-            if !state.approx_path && is_every_checkpoint(end) {
-                reasons |= EVERY;
-            }
+            let reasons = start_reasons(end, state.prompt_len, state.approx_path);
             if reasons != 0 {
                 let tip = *state.sealed.last().unwrap();
                 self.tick += 1;
@@ -5889,6 +5869,36 @@ impl ServeBlockCache {
             }
         }
         self.prune_expired_window(pools, tbl, p0, end);
+    }
+
+    /// Finish a prefill span that may have run through start-point checkpoints `ckpts` (in order, strictly inside the
+    /// span, from [`span_checkpoints`]) as the spans the checkpoints used to split it into: each part ending at a
+    /// checkpoint with the conv state the engine kept there (`read_kept(m)`, `m` rows into the span), and the last with
+    /// the lane's state at the end (`read_cs`). The blocks, seals, start points and window pruning are exactly those the
+    /// split steps made. Without a checkpoint it is [`Self::finish_prefill_span`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_prefill_span_through<F, G>(
+        &mut self,
+        pools: &mut BlockPools,
+        tbl: &mut BlockTable,
+        state: &mut LaneBlockState,
+        toks: &[u32],
+        p0: usize,
+        t: usize,
+        ckpts: &[usize],
+        read_kept: G,
+        read_cs: F,
+    ) where
+        F: FnOnce() -> Vec<u8>,
+        G: Fn(usize) -> Vec<u8>,
+    {
+        let mut read_cs = Some(read_cs);
+        for (lo, hi, at) in finish_parts(p0, t, ckpts) {
+            match at {
+                StateAt::Kept(m) => self.finish_prefill_span(pools, tbl, state, toks, lo, hi - lo, || read_kept(m)),
+                StateAt::End => self.finish_prefill_span(pools, tbl, state, toks, lo, hi - lo, read_cs.take().unwrap()),
+            }
+        }
     }
 
     /// Post-decode bookkeeping: update unsealed block length (never sealed into `EntryTree`)

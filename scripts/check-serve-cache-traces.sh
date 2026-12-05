@@ -11,6 +11,7 @@ trap 'rm -rf "$work"' EXIT
 cp "$root"/src/{blockbook,blocks,ikv,prefix,spill}.rs "$work/"
 cp -R "$root/src/spill" "$work/"
 cp "$root/src/serve/block_cache.rs" "$work/"
+cp "$root/src/serve/checkpoint.rs" "$work/"
 cp -R "$root/src/serve/block_cache" "$work/"
 cp "$root/scripts/serve-cache-traces.rs" "$work/main.rs"
 cp "$root"/specs/ServeCacheTrace.{tla,cfg} "$work/"

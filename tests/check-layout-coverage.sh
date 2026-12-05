@@ -41,7 +41,7 @@ fi
 output=$1
 part=$2
 case $part in
-    blocks) set -- PrefixTreeTrace Kv4Layout3 Kv4LayoutTrace ;;
+    blocks) set -- PrefixTreeTrace Kv4Layout3 Kv4LayoutTrace ServeCheckpointSpan ;;
     blocks-defer) set -- ServeStepDeferW1 ServeStepDefer3 ServeStepDefer4 ServeStepDeferTicks ;;
     blocks-pool) set -- PoolPreempt KvPoolCap SpillWriteBehind KvWindowPins GpuStepTimeout ;;
     blocks-mixed) set -- ServeMixedStep3 ServeMixedStepCap4 ServeMixedStepDyn4 ;;

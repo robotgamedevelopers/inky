@@ -41,7 +41,7 @@ mod think_cap;
 mod timing;
 use live::{classify_surviving_step_phase, LaneView, LiveCounters, StepPhase};
 use block_cache::{
-    compute_block_hashes, effective_pf_target, find_prefill_leaders, AdmitBindOutcome, InflightLaneReserve,
+    compute_block_hashes, find_prefill_leaders, span_checkpoints, step_pf_target, AdmitBindOutcome, InflightLaneReserve,
     InflightPrefillLane, LaneBlockState, PreparedInflightCohort, ServeBlockCache,
 };
 use messages::{anthropic_effort, translate_messages};
@@ -1755,8 +1755,16 @@ impl Active {
         self.pending = Some(tok);
     }
 
+    #[cfg(test)]
     fn step_input(&self, runnable: bool) -> crate::scheduler::ServeLaneInput {
-        let mut prefill_target = effective_pf_target(self.n_past, self.pf_end);
+        self.step_input_through(runnable, false)
+    }
+
+    /// The lane's input to the step planner. With `through`, a prefill span may run through one start-point checkpoint
+    /// (`step_pf_target`): the step keeps the conv state there, so a prompt's last partial block rides with the span before
+    /// it instead of taking a step of its own.
+    fn step_input_through(&self, runnable: bool, through: bool) -> crate::scheduler::ServeLaneInput {
+        let mut prefill_target = step_pf_target(self.n_past, self.pf_end, through);
         if let Some(plan) = self.stitch_plans.front() {
             if self.n_past < plan.stitch_start {
                 prefill_target = prefill_target.min(plan.stitch_start);
@@ -3724,7 +3732,7 @@ fn scheduler_with_mixed(
                         return None;
                     }
                     let a = l.job.as_ref()?;
-                    let inp = a.step_input(true);
+                    let inp = a.step_input_through(true, cache.prefill_through());
                     Some((l.lane.block_table().borrow(), inp.n_past, inp.pf_end, inp.has_pending_decode))
                 })
                 .collect();
@@ -3887,7 +3895,10 @@ fn scheduler_with_mixed(
             .iter()
             .enumerate()
             .map(|(i, l)| match &l.job {
-                Some(a) => a.step_input(runnable(i, a, &planner, &cache) && !deferred_by_singleflight[i]),
+                Some(a) => a.step_input_through(
+                    runnable(i, a, &planner, &cache) && !deferred_by_singleflight[i],
+                    cache.prefill_through(),
+                ),
                 None => crate::scheduler::ServeLaneInput {
                     runnable: false,
                     n_past: 0,
@@ -4061,6 +4072,19 @@ fn scheduler_with_mixed(
                 }
                 let omegas = vec![0.0f32; n_dec];
                 let solo_prefill = n_dec == 0 && live_pf.len() == 1;
+                // A span that runs through start-point checkpoints keeps its conv state at each.
+                let pf_ckpts: Vec<Vec<usize>> = live_pf
+                    .iter()
+                    .map(|&(i, p0, t)| span_checkpoints(p0, t, lanes[i].job.as_ref().unwrap().pf_end))
+                    .collect();
+                let keeps: Vec<(usize, usize)> = pf_ckpts
+                    .iter()
+                    .zip(&live_pf)
+                    .enumerate()
+                    .flat_map(|(k, (cs, &(_, p0, _)))| cs.iter().map(move |&c| (n_dec + k, c - p0)))
+                    .collect();
+                eng.keep_span_states(&keeps);
+                live.add_prefill_span_keeps(keeps.len() as u64);
                 let began = Instant::now();
                 let cb = eng.gpu.cmd();
                 eng.encode_mixed_logits(&cb, &spans, n_dec, &want_logits, &omegas);
@@ -4228,13 +4252,21 @@ fn scheduler_with_mixed(
                         }
                     }
                     // `n_dec..` ONLY: finish_prefill_span.
-                    for &(i, p0, t) in &live_pf {
+                    for (k, &(i, p0, t)) in live_pf.iter().enumerate() {
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_ref() else { continue };
                         let mut tbl = l.lane.block_table().borrow_mut();
-                        cache.finish_prefill_span(&mut pools, &mut tbl, &mut l.blocks, &a.job.toks, p0, t, || {
-                            eng.on(&l.lane).get_cs()
-                        });
+                        cache.finish_prefill_span_through(
+                            &mut pools,
+                            &mut tbl,
+                            &mut l.blocks,
+                            &a.job.toks,
+                            p0,
+                            t,
+                            &pf_ckpts[k],
+                            |m| eng.kept_span_state(&l.lane, n_dec + k, m).expect("the step kept the checkpoint's state"),
+                            || eng.on(&l.lane).get_cs(),
+                        );
                     }
                 }
                 if cache.stats().start_points_saved > before_starts {
@@ -4417,6 +4449,19 @@ fn scheduler_with_mixed(
                 let want_logits: Vec<bool> =
                     live_sp.iter().map(|&(i, p0, t)| p0 + t == lanes[i].job.as_ref().unwrap().pf_end).collect();
                 let many = spans.len() > 1;
+                // A span that runs through start-point checkpoints keeps its conv state at each.
+                let pf_ckpts: Vec<Vec<usize>> = live_sp
+                    .iter()
+                    .map(|&(i, p0, t)| span_checkpoints(p0, t, lanes[i].job.as_ref().unwrap().pf_end))
+                    .collect();
+                let keeps: Vec<(usize, usize)> = pf_ckpts
+                    .iter()
+                    .zip(&live_sp)
+                    .enumerate()
+                    .flat_map(|(k, (cs, &(_, p0, _)))| cs.iter().map(move |&c| (k, c - p0)))
+                    .collect();
+                eng.keep_span_states(&keeps);
+                live.add_prefill_span_keeps(keeps.len() as u64);
                 let began = Instant::now();
                 let cb = eng.gpu.cmd();
                 eng.encode_spans_logits(&cb, &spans, &want_logits, false);
@@ -4543,13 +4588,21 @@ fn scheduler_with_mixed(
                 let before_starts = cache.stats().start_points_saved;
                 {
                     let mut pools = eng.block_pool().borrow_mut();
-                    for &(i, p0, t) in &live_sp {
+                    for (k, &(i, p0, t)) in live_sp.iter().enumerate() {
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_ref() else { continue };
                         let mut tbl = l.lane.block_table().borrow_mut();
-                        cache.finish_prefill_span(&mut pools, &mut tbl, &mut l.blocks, &a.job.toks, p0, t, || {
-                            eng.on(&l.lane).get_cs()
-                        });
+                        cache.finish_prefill_span_through(
+                            &mut pools,
+                            &mut tbl,
+                            &mut l.blocks,
+                            &a.job.toks,
+                            p0,
+                            t,
+                            &pf_ckpts[k],
+                            |m| eng.kept_span_state(&l.lane, k, m).expect("the step kept the checkpoint's state"),
+                            || eng.on(&l.lane).get_cs(),
+                        );
                     }
                 }
                 if cache.stats().start_points_saved > before_starts {
@@ -10957,6 +11010,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     // Any stitching (`--kv-stitch` or `.ikv` cartridges) makes approximate lanes; neither runs with `--exact`, and
     // approximate reuse never does.
     cache.set_approx_retain((o.kv_stitch || o.ikv_dir.is_some()) && !o.exact);
+    // Internal A/B switch: split every prefill span at its start-point checkpoints, as before.
+    cache.set_prefill_through(!crate::engine::switches::env("INK_PREFILL_CKPT_SPLIT"));
     cache.set_file_reuse(o.file_reuse);
     cache.set_release_superseded_starts(o.release_superseded_starts);
     cache.set_card_lease(o.card_lease);
@@ -11218,6 +11273,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serve::block_cache::effective_pf_target;
 
     /// The dispatch trace fixture: the scheduler's own step pieces (`step::plan`, the serve gate,
     /// `note_fairness`, the `response.sched` transitions and `launch`) in the scheduler's order over
@@ -17744,6 +17800,143 @@ mod tests {
         }
     }
 
+    /// Prefill spans through start-point checkpoints end to end on the real engine and scheduler: with the spans split
+    /// at every checkpoint (`INK_PREFILL_CKPT_SPLIT=1`) and running through them, the same jobs give the same tokens,
+    /// in `--exact` (fp16 K/V) and `--kv8` (the served default). Two prompts of 2,500 and 1,330 tokens prefill side by
+    /// side (the first crosses `EVERY` 2048 and its prompt checkpoint 2496 in one span), then the first conversation's
+    /// next turn and a third prompt arrive together: the next turn resumes from the start kept at 2496, whose conv state
+    /// the through run captured inside its step.
+    #[test]
+    #[ignore = "requires local Inkling-2-Mini GGUF model on Metal GPU (M5)"]
+    fn serve_prefill_through_checkpoints_matches_the_split_token_for_token_on_m5() {
+        let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+        assert!(std::path::Path::new(&model).exists(), "model not found at {model}");
+        let run = |kv8: bool, through: bool| -> (Vec<Vec<u32>>, Vec<usize>) {
+            crate::engine::EXACT.store(!kv8, Ordering::Relaxed);
+            crate::engine::KV8.store(kv8, Ordering::Relaxed);
+            crate::engine::KV4.store(false, Ordering::Relaxed);
+            let eng = Engine::load(&model, 8192);
+            crate::engine::EXACT.store(false, Ordering::Relaxed);
+            crate::engine::KV8.store(false, Ordering::Relaxed);
+            eng.ensure_batch(eng.chunk);
+            eng.ensure_dbatch(4);
+            eng.init_serve_block_pools(4u64 << 30, 4);
+            let tk = Tokenizer::load(&eng.g);
+            let sp = Specials {
+                msg_user: special(&tk, "<|message_user|>"),
+                msg_model: special(&tk, "<|message_model|>"),
+                msg_system: special(&tk, "<|message_system|>"),
+                msg_tool: special(&tk, "<|message_tool|>"),
+                c_text: special(&tk, "<|content_text|>"),
+                c_think: special(&tk, "<|content_thinking|>"),
+                c_xml: special(&tk, "<|content_xml|>"),
+                c_tool: special(&tk, "<|content_invoke_tool_json|>"),
+                end: special(&tk, "<|end_message|>"),
+                end_sampling: special(&tk, "<|content_model_end_sampling|>"),
+                endoftext: tk.endoftext(),
+            };
+            let fill = |text: &str, len: usize| -> Vec<u32> {
+                let base = tk.encode(text, false);
+                let mut toks = Vec::new();
+                while toks.len() < len {
+                    toks.extend_from_slice(&base);
+                }
+                toks.truncate(len);
+                toks
+            };
+            let (user, text, end, model_msg) = (sp.msg_user, sp.c_text, sp.end, sp.msg_model);
+            let turn = move |body: Vec<u32>| -> Vec<u32> {
+                let mut toks = vec![user, text];
+                toks.extend(body);
+                toks.extend_from_slice(&[end, model_msg, text]);
+                toks
+            };
+            let a1 = turn(fill("Explain how a block table maps token positions to cache slots, step by step. ", 2495));
+            let b1 = turn(fill("List the invariants of a starvation-bounded scheduler and why each one holds. ", 1325));
+            let c1 = turn(fill("Describe a lighthouse keeper's log of passing ships over one winter. ", 900));
+            assert_eq!((a1.len(), b1.len()), (2500, 1330));
+            let follow = fill("Now summarise that in three sentences and name the slowest step. ", 331);
+            let (jtx, jrx) = channel::<Job>();
+            let client = std::thread::spawn(move || {
+                let admission = AdmissionGate::new(4, 4, Duration::from_secs(5));
+                let job = |seq: u64, toks: Vec<u32>, n: usize| {
+                    let (out, events) = job_events();
+                    let job =
+                        Job::new(seq, Instant::now(), toks, n, 0.0, 0, 1.0, 1, 0, 0.0, 0, out, admission.try_acquire().unwrap());
+                    (job, events)
+                };
+                let collect = |events: &JobEvents| -> (Vec<u32>, usize) {
+                    let mut toks = Vec::new();
+                    loop {
+                        match events.recv_timeout(Duration::from_secs(300)).unwrap() {
+                            Ev::Tok(t) => toks.push(t),
+                            Ev::Alive => {}
+                            Ev::Done { cached, .. } => return (toks, cached),
+                            Ev::Err(e) | Ev::Failed(e) => panic!("request failed: {e}"),
+                        }
+                    }
+                };
+                let (j1, e1) = job(1, a1.clone(), 24);
+                let (j2, e2) = job(2, b1, 24);
+                jtx.send(j1).unwrap();
+                jtx.send(j2).unwrap();
+                let (t1, k1) = collect(&e1);
+                let (t2, k2) = collect(&e2);
+                // The next turn: the first prompt, its reply, and a follow-up message.
+                let mut a2 = a1;
+                a2.extend_from_slice(&t1);
+                a2.extend_from_slice(&turn(follow));
+                let (j3, e3) = job(3, a2, 24);
+                let (j4, e4) = job(4, c1, 24);
+                jtx.send(j3).unwrap();
+                jtx.send(j4).unwrap();
+                let (t3, k3) = collect(&e3);
+                let (t4, k4) = collect(&e4);
+                drop(jtx);
+                (vec![t1, t2, t3, t4], vec![k1, k2, k3, k4])
+            });
+            let live = Arc::new(LiveCounters::default());
+            live.enable();
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            let mut cache = ServeBlockCache::new();
+            cache.set_prefill_through(through);
+            scheduler_with_mixed(
+                &eng,
+                &tk,
+                sp,
+                4,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                cache,
+                None,
+                None,
+                Arc::new(SchedulerHealth::new(Instant::now())),
+                live.clone(),
+                None,
+                step::SERVE_PREFILL_SHARE,
+                None,
+                false,
+                None,
+            );
+            client.join().unwrap()
+        };
+        for kv8 in [false, true] {
+            let mode = if kv8 { "kv8" } else { "exact" };
+            let (split, split_cached) = run(kv8, false);
+            let (thr, thr_cached) = run(kv8, true);
+            eprintln!(
+                "[ckpt_through_serve_m5] {mode}: cached prompt tokens split {split_cached:?}, through {thr_cached:?}; split {split:?}; through {thr:?}"
+            );
+            assert!(thr_cached[2] >= 2496, "{mode}: the next turn resumes from the start kept at 2496: {thr_cached:?}");
+            assert_eq!(thr_cached, split_cached, "{mode}: every request resumes from the same start");
+            for (k, (a, b)) in split.iter().zip(&thr).enumerate() {
+                assert_eq!(a.len(), 24, "{mode}: request {} reply", k + 1);
+                assert_eq!(a, b, "{mode}: request {} tokens differ when spans run through checkpoints", k + 1);
+            }
+        }
+    }
+
     /// End-to-end Metal GPU integration test: 3-turn 10,000+-token conversation (>= EXT = 1024)
     /// through `serve::scheduler` verifies `cached >= 9,900` on Turn 2 & Turn 3 AND exact
     /// token-for-token greedy parity with cold uncached Layer 2 solo execution.
@@ -23241,6 +23434,10 @@ mod tests {
             drop(jtx);
         });
         let metrics = Mutex::new(Counters::new(Instant::now()));
+        // The pin lands between a prompt's span up to its checkpoint and its tail: the split rule
+        // (`INK_PREFILL_CKPT_SPLIT=1`) keeps those two steps apart.
+        let mut cache = ServeBlockCache::new();
+        cache.set_prefill_through(false);
         scheduler(
             &eng,
             &tk,
@@ -23249,7 +23446,7 @@ mod tests {
             jrx,
             Arc::new(AtomicUsize::new(0)),
             &metrics,
-            ServeBlockCache::new(),
+            cache,
             None,
             None,
             cx.health.clone(),

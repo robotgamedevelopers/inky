@@ -41,4 +41,4 @@ codegen-units = 16
 incremental = true
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(standalone_blocks)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(standalone_blocks)', 'cfg(standalone_checkpoint)'] }

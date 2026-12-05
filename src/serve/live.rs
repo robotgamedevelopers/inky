@@ -132,6 +132,7 @@ pub(super) struct LiveCounters {
     steps: [StepCounters; 4],
     mixed_decode_rows: AtomicU64,
     mixed_prefill_rows: AtomicU64,
+    prefill_span_keeps: AtomicU64,
     pub(super) retained_host_bytes: AtomicU64,
     pub(super) retained_host_budget_bytes: AtomicU64,
     pub(super) retained_starts: AtomicU64,
@@ -177,6 +178,13 @@ impl LiveCounters {
     pub(super) fn rows(&self, phase: StepPhase, n: usize) {
         if self.on() {
             self.steps[phase as usize].rows.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Conv states kept at start-point checkpoints inside prefill spans (spans through checkpoints, `INK_PREFILL_CKPT_SPLIT`): each is a split step not run.
+    pub(super) fn add_prefill_span_keeps(&self, n: u64) {
+        if self.on() {
+            self.prefill_span_keeps.fetch_add(n, Ordering::Relaxed);
         }
     }
 
@@ -254,6 +262,7 @@ impl LiveCounters {
         );
         put(obj, "mixed_decode_rows_total", self.mixed_decode_rows.load(Ordering::Relaxed));
         put(obj, "mixed_prefill_rows_total", self.mixed_prefill_rows.load(Ordering::Relaxed));
+        put(obj, "prefill_span_keeps_total", self.prefill_span_keeps.load(Ordering::Relaxed));
     }
 
     /// Dynamic reuse totals: operator-only, never in `/health` (#187).
