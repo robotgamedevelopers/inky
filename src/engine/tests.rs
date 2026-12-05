@@ -1079,7 +1079,8 @@ fn metal_shader_declarations_and_compiler_validation() {
             || name.starts_with("k_gemm_sg")
             || name.starts_with("k_gemm_dec_sg")
             || name.starts_with("k_moe_sg")
-            || name.starts_with("k_moe_dec_sg");
+            || name.starts_with("k_moe_dec_sg")
+            || name.starts_with("k_moe_dec_rg");
         if !macro_decl {
             assert!(full_src.contains(&decl), "missing Metal kernel declaration `{decl}`");
         }
@@ -6822,6 +6823,9 @@ fn decode_sg4_kernel_dispatch_selects_specialized_variants() {
     ] {
         assert!(KERNELS.contains(&moe_dec_sg4_kernel(wtype, situ)));
         assert!(KERNELS.contains(&gemm_dec_sg4_kernel(wtype, true)));
+        if let Some(rg) = moe_dec_rg_kernel(MOE_RG_NSG, wtype, situ) {
+            assert!(KERNELS.contains(&rg), "{rg} is not prebuilt");
+        }
     }
 }
 
@@ -6885,6 +6889,11 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
                 T_Q4_K => {
                     b[0..2].copy_from_slice(&f16_scale(rnd()));
                     b[2..4].copy_from_slice(&f16_scale(rnd()));
+                    // 4-bit sub-block scales and mins: the gate/up activations stay off saturation, so a changed
+                    // weight changes the output (the sabotage controls)
+                    for sc in &mut b[4..16] {
+                        *sc &= 0x0f;
+                    }
                 }
                 T_Q6_K => {
                     b[208..210].copy_from_slice(&f16_scale(rnd()));
@@ -7008,11 +7017,12 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
             }
             let k_moe = if situ { E } else { FF };
             let nrows = if situ { 2 * FF } else { E };
-            let nexp = 3usize;
+            // 16/17, 32/33: the register-fed kernels' accumulator and second-pass edges; tile i routes to expert i
+            let counts = [1usize, 16, 17, 19, 33, 64];
+            let nexp = counts.len();
             let (wbytes, row_bytes, gs_lo) = make_weights(wtype, nexp * nrows, k_moe, nexp);
             let expert_bytes = nrows * row_bytes;
             let wbuf = gpu.buffer_with(&wbytes);
-            let counts = [1usize, 19, 64];
             let total_as: usize = counts.iter().sum();
             let x_words = (total_as * k_moe).div_ceil(2);
             let tl_off = x_words;
@@ -7023,8 +7033,10 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
             let out_words = (total_as * ldo).div_ceil(2);
             let mut arena = vec![0u32; out_off + out_words + GUARD_LEN];
             for w in arena.iter_mut().take(x_words) {
-                let h0 = 0x3400u32 | (rnd() as u32 & 0x3ff);
-                let h1 = 0x3400u32 | ((rnd() >> 16) as u32 & 0x3ff);
+                // signed activations: sums of either sign, off saturation
+                let r = rnd();
+                let h0 = 0x3400u32 | (r as u32 & 0x3ff) | ((r >> 12) as u32 & 1) << 15;
+                let h1 = 0x3400u32 | ((r >> 16) as u32 & 0x3ff) | ((r >> 28) as u32 & 1) << 15;
                 *w = h0 | (h1 << 16);
             }
             let mut as0 = 0usize;
@@ -7041,7 +7053,8 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
             arena[ntiles_off] = counts.len() as u32;
 
             let cb_blocks = if situ { FF / 8 } else { E / 16 };
-            let run_moe = |kname: &str, poison: u32, perturb_w: bool| -> Vec<u32> {
+            // nsg = 0: the 128-thread sg4 kernels, one 16-row block per threadgroup; else `k_moe_dec_rg<nsg>`, nsg blocks
+            let run_moe = |kname: &str, poison: u32, perturb_w: bool, nsg: usize| -> Vec<u32> {
                 let mut ar = arena.clone();
                 ar[out_off..out_off + out_words].fill(poison);
                 ar[out_off + out_words..out_off + out_words + GUARD_LEN].fill(GUARD_WORD);
@@ -7084,7 +7097,10 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
                 e.buf(&wb, 0, 0);
                 e.buf(&abuf, 0, 2);
                 e.bytes(&ma, 5);
-                e.dispatch((cb_blocks, counts.len(), 1), 128);
+                match cb_blocks.checked_div(nsg) {
+                    None => e.dispatch((cb_blocks, counts.len(), 1), 128),
+                    Some(tgs) => e.dispatch((tgs, counts.len(), 1), 32 * nsg),
+                }
                 e.end();
                 cb.commit();
                 cb.waitUntilCompleted();
@@ -7102,12 +7118,21 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
                 );
                 out
             };
-            let want = run_moe("k_moe_dec_sg4", POISON_WANT, false);
-            let got = run_moe(spec, POISON_GOT, false);
+            let want = run_moe("k_moe_dec_sg4", POISON_WANT, false, 0);
+            let got = run_moe(spec, POISON_GOT, false, 0);
             assert_eq!(got, want, "MoE {spec} mismatch at wtype={wtype} situ={situ}");
             if matches!(wtype, T_Q4_K | T_NV4) && situ {
-                let sab = run_moe(spec, POISON_GOT, true);
+                let sab = run_moe(spec, POISON_GOT, true, 0);
                 assert_ne!(sab, want, "sabotage control must detect perturbed weight byte for wtype={wtype}");
+            }
+            // 3. the register-fed `k_moe_dec_rg*` kernels of the formats they are compiled for
+            for nsg in MOE_RG_NSGS {
+                let Some(rg) = moe_dec_rg_kernel(nsg, wtype, situ) else { continue };
+                let got = run_moe(rg, POISON_GOT, false, nsg);
+                let first = got.iter().zip(&want).position(|(g, w)| g != w);
+                assert!(first.is_none(), "MoE {rg} differs from k_moe_dec_sg4 at word {first:?} (wtype={wtype} situ={situ})");
+                let sab = run_moe(rg, POISON_GOT, true, nsg);
+                assert_ne!(sab, want, "sabotage control must detect perturbed weight bytes for {rg}");
             }
         }
     }
@@ -8637,4 +8662,156 @@ fn prefill_span_through_checkpoint_keeps_the_split_state_bit_for_bit_on_m5() {
     EXACT.store(false, std::sync::atomic::Ordering::Relaxed);
     KV4.store(false, std::sync::atomic::Ordering::Relaxed);
     KV8.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Wanted spans `0..m` take one GEMM straight into `b.lg`; any other set goes through scratch in groups of at most
+/// `scratch_rows` (and `MAX_SPANS`) rows, consecutive spans merged into one copy; no scratch row means one GEMM a span.
+#[test]
+fn span_logits_gemms_plan_direct_and_scattered_rows() {
+    let rc = |src_row, dst_row, rows| RowCopySpan { src_row, dst_row, rows, pad: 0 };
+    let direct = |m| vec![LogitsGemm { k0: 0, rows: m, direct: true, copies: vec![] }];
+    assert_eq!(span_logits_gemms(&[0, 1, 2], 0), Some(direct(3)), "a prefix needs no scratch");
+    assert_eq!(span_logits_gemms(&[0], 5), Some(direct(1)));
+    assert_eq!(span_logits_gemms(&[1, 4], 0), None, "no scratch row: one GEMM per span");
+    assert_eq!(
+        span_logits_gemms(&[0, 2, 3, 4, 7], 8),
+        Some(vec![LogitsGemm { k0: 0, rows: 5, direct: false, copies: vec![rc(0, 0, 1), rc(1, 2, 3), rc(4, 7, 1)] }])
+    );
+    assert_eq!(
+        span_logits_gemms(&[1, 2, 5], 2),
+        Some(vec![
+            LogitsGemm { k0: 0, rows: 2, direct: false, copies: vec![rc(0, 1, 2)] },
+            LogitsGemm { k0: 2, rows: 1, direct: false, copies: vec![rc(0, 5, 1)] },
+        ])
+    );
+    let every_other: Vec<usize> = (1..2 * MAX_SPANS).step_by(2).collect();
+    let g = span_logits_gemms(&every_other, usize::MAX).unwrap();
+    assert_eq!(g.len(), 1);
+    assert_eq!(g[0].copies.len(), MAX_SPANS, "one k_rowcopy table");
+}
+
+/// Emulate the batched head on a word arena: compact row k of the GEMM output is span `want[k]`'s logits. Every
+/// wanted span's row of `b.lg` must end up holding its own logits, and no other row of `b.lg` may be written.
+#[test]
+fn span_logits_gemms_put_each_row_at_its_span() {
+    let vp = 3usize;
+    for (nspans, want, scratch_rows) in [
+        (6usize, vec![0usize, 1, 2, 3, 4, 5], 0usize),
+        (6, vec![0, 1, 2], 1),
+        (6, vec![1, 3, 4], 1),
+        (6, vec![1, 3, 4], 2),
+        (9, vec![0, 2, 3, 4, 8], 3),
+        (MAX_SPANS, (0..MAX_SPANS).filter(|i| i % 3 != 1).collect(), 40),
+    ] {
+        let logits = |k: usize, w: usize| (1000 * (k + 1) + w) as u32;
+        let mut lg = vec![u32::MAX; nspans * vp];
+        let mut scratch = vec![0u32; scratch_rows.max(1) * vp];
+        for g in span_logits_gemms(&want, scratch_rows).expect("a plan") {
+            for r in 0..g.rows {
+                for w in 0..vp {
+                    let v = logits(g.k0 + r, w);
+                    if g.direct {
+                        lg[(g.k0 + r) * vp + w] = v;
+                    } else {
+                        scratch[r * vp + w] = v;
+                    }
+                }
+            }
+            assert!(g.copies.len() <= MAX_SPANS);
+            for c in &g.copies {
+                for r in 0..c.rows as usize {
+                    for w in 0..vp {
+                        lg[(c.dst_row as usize + r) * vp + w] = scratch[(c.src_row as usize + r) * vp + w];
+                    }
+                }
+            }
+        }
+        for si in 0..nspans {
+            for w in 0..vp {
+                let want_v = want.iter().position(|&s| s == si).map_or(u32::MAX, |k| logits(k, w));
+                assert_eq!(lg[si * vp + w], want_v, "{want:?} scratch {scratch_rows}: span {si}");
+            }
+        }
+    }
+}
+
+/// The batched multi-span head must give every wanted span exactly the logits of the one-GEMM-per-span head, with
+/// the multi-span tail trim on, for a scattered logits mask (the scratch-and-scatter route) and for every span (the
+/// direct route), and leave the same caches. Run on an M5: `cargo test --release -- --ignored batched_span_logits`.
+#[test]
+#[ignore = "requires local Inkling-2-Mini GGUF on M5"]
+fn batched_span_logits_match_per_span_logits() {
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    let eng = Engine::load(&model, 256);
+    eng.ensure_batch(eng.chunk);
+    assert!(eng.hgemm, "the batched head is the fp16 path's");
+    assert!(eng.tail.get(), "the tail trim is on by default");
+    let lens = [40usize, 3, 25, 1, 18, 33, 17];
+    let masks: [Vec<bool>; 2] = [vec![true, false, true, true, false, true, false], vec![true; 7]];
+    for mask in &masks {
+        let run = |per_span: bool| {
+            eng.per_span_logits.set(per_span);
+            let lanes: Vec<Lane> = (0..lens.len())
+                .map(|i| {
+                    let l = Lane::new(&eng);
+                    let r = eng.on(&l);
+                    r.reserve(64, false);
+                    r.set_tokens(0, &(0..64).map(|q| (1000 + 37 * i + 11 * q) as u32).collect::<Vec<_>>());
+                    l
+                })
+                .collect();
+            let spans: Vec<Span> = lanes.iter().zip(&lens).map(|(lane, &t)| Span { lane, p0: 0, t }).collect();
+            let cb = eng.gpu.cmd();
+            eng.encode_spans_logits(&cb, &spans, mask, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            let rows: Vec<Vec<u32>> = (0..lens.len())
+                .filter(|&si| mask[si])
+                .map(|si| eng.span_logits(si).iter().map(|x| x.to_bits()).collect())
+                .collect();
+            let hashes: Vec<u64> = lanes.iter().map(|l| eng.lane_hash(l)).collect();
+            (rows, hashes)
+        };
+        let (per_rows, per_hash) = run(true);
+        let (bat_rows, bat_hash) = run(false);
+        eng.per_span_logits.set(false);
+        assert!(per_rows.iter().flatten().all(|&b| f32::from_bits(b).is_finite()));
+        assert_eq!(per_hash, bat_hash, "mask {mask:?}: caches and conv states");
+        for (k, (a, b)) in per_rows.iter().zip(&bat_rows).enumerate() {
+            assert!(a == b, "mask {mask:?}: wanted row {k} differs between the per-span and batched heads");
+        }
+    }
+}
+
+/// Review of #277: the batched head must run the LM-head GEMM over one row per wanted span (the last row of each),
+/// never over every row of the step. At a full prefill chunk split into many spans (and past 5,340 rows, where a
+/// `[rows, vocab]` GEMM over all rows would wrap a u32 word offset), the planned GEMMs cover exactly `want.len()` rows,
+/// each GEMM and its scatter fit one `k_rowcopy` table, the half rows of the mixed inputs fit `xh[0]`, and every
+/// output lands inside `b.lg` (direct) or the `b.yd` scratch (scattered), all at u32 word offsets.
+#[test]
+fn batched_span_logits_gemm_rows_are_the_wanted_spans_not_the_step_rows() {
+    let vp = N_VOCAB_PAD;
+    for t in [64usize, 512, 4096, 8192] {
+        let b = BArena::new(0, t, true, 2, vp, 32_768);
+        let scratch = span_logits_scratch_rows(&b, vp);
+        let nspans = t.min(MAX_SPANS);
+        for want in [(0..nspans).collect::<Vec<_>>(), (0..nspans).filter(|i| i % 3 != 1).collect(), vec![nspans - 1]] {
+            let gemms = span_logits_gemms(&want, scratch).expect("the batch arena has scratch rows");
+            assert_eq!(gemms.iter().map(|g| g.rows).sum::<usize>(), want.len(), "t {t}: one GEMM row per wanted span");
+            assert!(want.len() <= t, "t {t}: the mixed half rows (one a wanted span) fit xh[0]");
+            for g in &gemms {
+                assert!(g.rows <= MAX_SPANS && g.copies.len() <= MAX_SPANS);
+                let (out, rows) = if g.direct { (b.lg as u64 + (g.k0 * vp) as u64, g.k0 + g.rows) } else { (b.yd as u64, g.rows) };
+                if g.direct {
+                    assert!(rows <= b.lg_rows as usize, "t {t}: direct rows inside b.lg");
+                } else {
+                    assert!(rows <= scratch, "t {t}: scratch rows inside b.yd..b.part");
+                    for c in &g.copies {
+                        assert!((c.dst_row + c.rows) as usize <= b.lg_rows as usize && (c.src_row + c.rows) as usize <= g.rows);
+                    }
+                }
+                assert!(out + (g.rows * vp) as u64 <= u32::MAX as u64, "t {t}: u32 word offsets");
+            }
+        }
+    }
 }

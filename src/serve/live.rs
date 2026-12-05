@@ -132,6 +132,8 @@ pub(super) struct LiveCounters {
     steps: [StepCounters; 4],
     mixed_decode_rows: AtomicU64,
     mixed_prefill_rows: AtomicU64,
+    batched_span_logits_steps: AtomicU64,
+    moe_decode_rg_passes: AtomicU64,
     prefill_span_keeps: AtomicU64,
     pub(super) retained_host_bytes: AtomicU64,
     pub(super) retained_host_budget_bytes: AtomicU64,
@@ -185,6 +187,20 @@ impl LiveCounters {
     pub(super) fn add_prefill_span_keeps(&self, n: u64) {
         if self.on() {
             self.prefill_span_keeps.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Layer passes whose grouped MoE decode ran the register-fed class-1 kernels (`k_moe_dec_rg*`, `INK_OLD_MOE_RG`), as the engine counts them (published once a step).
+    pub(super) fn set_moe_decode_rg_passes(&self, n: u64) {
+        if self.on() {
+            self.moe_decode_rg_passes.store(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Prefill steps whose spans' logits rows ran through one batched LM-head pass (`batched_span_logits`, `INK_PER_SPAN_LOGITS`), as the engine counts them (published once a step).
+    pub(super) fn set_batched_span_logits_steps(&self, n: u64) {
+        if self.on() {
+            self.batched_span_logits_steps.store(n, Ordering::Relaxed);
         }
     }
 
@@ -262,6 +278,8 @@ impl LiveCounters {
         );
         put(obj, "mixed_decode_rows_total", self.mixed_decode_rows.load(Ordering::Relaxed));
         put(obj, "mixed_prefill_rows_total", self.mixed_prefill_rows.load(Ordering::Relaxed));
+        put(obj, "batched_span_logits_steps_total", self.batched_span_logits_steps.load(Ordering::Relaxed));
+        put(obj, "moe_decode_rg_passes_total", self.moe_decode_rg_passes.load(Ordering::Relaxed));
         put(obj, "prefill_span_keeps_total", self.prefill_span_keeps.load(Ordering::Relaxed));
     }
 

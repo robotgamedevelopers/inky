@@ -76,6 +76,8 @@ const SNAPSHOT_FIELDS: &[&str] = &[
     "verify_target_positions_total",
     "mixed_decode_rows_total",
     "mixed_prefill_rows_total",
+    "batched_span_logits_steps_total",
+    "moe_decode_rg_passes_total",
     "prefill_span_keeps_total",
     "contended_prefill_host_wall_us_total",
     "contended_decode_host_wall_us_total",

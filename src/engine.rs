@@ -321,6 +321,13 @@ pub(crate) fn moe_sg_kernel_for(cls: usize, wtype: u32, situ: bool, generic: boo
     NAMES[cls][situ as usize][ty]
 }
 
+/// The grouped decode's class 1 takes the register-fed kernels (`k_moe_dec_rg*`) unless `INK_OLD_MOE_RG=1` (developer A/B
+/// of the bit-identical sg4 kernels); the fast-path report reads the same switch.
+fn moe_rg_on() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OLD.get_or_init(|| switches::env("INK_OLD_MOE_RG"))
+}
+
 /// `INK_GENERIC_MOE=1`: the prefill MoE takes the generic kernel (developer A/B of [`moe_sg_kernel`]).
 fn generic_moe_forced() -> bool {
     static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -354,6 +361,43 @@ pub(crate) fn moe_dec_sg4_kernel(wtype: u32, situ: bool) -> &'static str {
         (false, T_Q6_K) => "k_moe_dec_sg4_4k_dn_q6k",
         _ => "k_moe_dec_sg4_4k",
     }
+}
+/// Simdgroups per threadgroup of the compiled `k_moe_dec_rg<NSG>_*` kernels (each simdgroup one 16-row block).
+pub const MOE_RG_NSGS: [usize; 3] = [1, 2, 4];
+/// The ones the grouped decode dispatches.
+pub const MOE_RG_NSG: usize = 1;
+
+/// The register-fed kernels one layer's grouped decode takes for class 1, gate/up and down apart (`None`: the sg4 kernel).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MoeRgDec {
+    pub gu: Option<&'static str>,
+    pub dn: Option<&'static str>,
+}
+impl MoeRgDec {
+    pub fn pick(on: bool, gu_ty: u32, dn_ty: u32) -> Self {
+        if !on {
+            return Self::default();
+        }
+        Self { gu: moe_dec_rg_kernel(MOE_RG_NSG, gu_ty, true), dn: moe_dec_rg_kernel(MOE_RG_NSG, dn_ty, false) }
+    }
+}
+
+/// The register-fed MoE decode kernel (`k_moe_dec_rg`, prefill.metal) for `nsg` blocks per threadgroup, experts of type
+/// `wtype`, gate/up (`situ`) or down; `None` for the formats it is not compiled for (those keep `moe_dec_sg4_kernel`).
+pub(crate) fn moe_dec_rg_kernel(nsg: usize, wtype: u32, situ: bool) -> Option<&'static str> {
+    const NAMES: [[[&str; 3]; 2]; 3] = [
+        [["k_moe_dec_rg1_dn_q4k", "k_moe_dec_rg1_dn_q8_0", "k_moe_dec_rg1_dn_q5_0"], ["k_moe_dec_rg1_gu_q4k", "k_moe_dec_rg1_gu_q8_0", "k_moe_dec_rg1_gu_q5_0"]],
+        [["k_moe_dec_rg2_dn_q4k", "k_moe_dec_rg2_dn_q8_0", "k_moe_dec_rg2_dn_q5_0"], ["k_moe_dec_rg2_gu_q4k", "k_moe_dec_rg2_gu_q8_0", "k_moe_dec_rg2_gu_q5_0"]],
+        [["k_moe_dec_rg4_dn_q4k", "k_moe_dec_rg4_dn_q8_0", "k_moe_dec_rg4_dn_q5_0"], ["k_moe_dec_rg4_gu_q4k", "k_moe_dec_rg4_gu_q8_0", "k_moe_dec_rg4_gu_q5_0"]],
+    ];
+    let n = MOE_RG_NSGS.iter().position(|&x| x == nsg)?;
+    let ty = match wtype {
+        T_Q4_K => 0,
+        T_Q8_0 => 1,
+        T_Q5_0 => 2,
+        _ => return None,
+    };
+    Some(NAMES[n][situ as usize][ty])
 }
 pub const MAX_SPLIT: usize = 256;
 /// Maximum decode lanes grouped onto one shared-KV tile read in `k_attn_grp_dec`.
@@ -498,6 +542,12 @@ pub const KERNELS: &[&str] = &[
     "k_moe_dec_sg4_4k_dn_q5_0",
     "k_moe_dec_sg4_4k_dn_q8_0",
     "k_moe_dec_sg4_4k_dn_q6k",
+    "k_moe_dec_rg1_gu_q4k",
+    "k_moe_dec_rg1_gu_q8_0",
+    "k_moe_dec_rg1_gu_q5_0",
+    "k_moe_dec_rg1_dn_q4k",
+    "k_moe_dec_rg1_dn_q8_0",
+    "k_moe_dec_rg1_dn_q5_0",
     "k_ctrl_gf",
     "k_moe_route3",
     "k_moe_topk_route3",
@@ -1045,6 +1095,54 @@ impl TailPlan {
             .collect()
     }
 }
+/// One LM-head GEMM of a batched multi-span prefill head ([`span_logits_gemms`]): logits rows `[k0, k0 + rows)` of
+/// the wanted spans, read from those half rows of `xh[0]`. `direct`: the GEMM writes `b.lg` rows `k0..` itself (the
+/// wanted spans are `0..m`); otherwise it writes scratch rows `0..rows` and `copies` scatter them to each span's row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LogitsGemm {
+    k0: usize,
+    rows: usize,
+    direct: bool,
+    copies: Vec<RowCopySpan>,
+}
+
+/// The LM-head GEMMs for the logits rows of spans `want` (increasing span indices; row `k` is span `want[k]`) with
+/// `scratch_rows` vocabulary rows of scratch: one GEMM when the spans are `0..m`, else one per `scratch_rows` rows
+/// (at most `MAX_SPANS`, one `k_rowcopy` table), runs of consecutive spans merged into one copy. `None` when there
+/// is no scratch row: the caller then runs one GEMM per span.
+fn span_logits_gemms(want: &[usize], scratch_rows: usize) -> Option<Vec<LogitsGemm>> {
+    assert!(want.windows(2).all(|w| w[0] < w[1]), "wanted spans in increasing order");
+    if want.iter().enumerate().all(|(k, &si)| k == si) {
+        return Some(vec![LogitsGemm { k0: 0, rows: want.len(), direct: true, copies: Vec::new() }]);
+    }
+    let per = scratch_rows.min(MAX_SPANS);
+    if per == 0 {
+        return None;
+    }
+    let gemms = want
+        .chunks(per)
+        .enumerate()
+        .map(|(g, chunk)| {
+            let mut copies: Vec<RowCopySpan> = Vec::new();
+            for (j, &si) in chunk.iter().enumerate() {
+                let (j, si) = (j as u32, si as u32);
+                match copies.last_mut() {
+                    Some(c) if c.src_row + c.rows == j && c.dst_row + c.rows == si => c.rows += 1,
+                    _ => copies.push(RowCopySpan { src_row: j, dst_row: si, rows: 1, pad: 0 }),
+                }
+            }
+            LogitsGemm { k0: g * per, rows: chunk.len(), direct: false, copies }
+        })
+        .collect();
+    Some(gemms)
+}
+
+/// Vocabulary rows of scratch the batched multi-span LM head may use: the MoE output scratch `b.yd`, idle after the last
+/// layer, up to the split partials `b.part` that follow it.
+fn span_logits_scratch_rows(b: &BArena, vocab_pad: usize) -> usize {
+    (b.part - b.yd) as usize / vocab_pad
+}
+
 /// dev (key eviction experiments): the far keys of the full-attention slots replaced by a selection (`rows` per group,
 /// the last one a summary of the evicted keys with score bias `lastbias`); keys from position `r0` on are untouched
 pub struct Prune {
@@ -1442,7 +1540,9 @@ struct TopkRouteDecArgs {
     dn_y: u32,
     no_grp: u32,
     tiles_off: [u32; NTC_DEC],
-    pad: [u32; 2],
+    /// class 1's column threadgroups: `gu_y` / `dn_y` over the register-fed kernel's blocks per threadgroup
+    gu_y1: u32,
+    dn_y1: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -2237,6 +2337,9 @@ pub struct Engine {
     sep_topk: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
+    /// one LM-head GEMM per span in a multi-span prefill step instead of one for all their logits rows
+    /// (`INK_PER_SPAN_LOGITS`; [`fast_paths::batched_span_logits_gate`]); tests switch it to compare the two
+    pub per_span_logits: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
     pub stop: std::cell::Cell<usize>,
     done: std::cell::Cell<usize>,
@@ -2332,6 +2435,12 @@ pub struct Engine {
     pub(crate) test_decode_dispatches: Cell<usize>,
     #[cfg(test)]
     pub(crate) test_mixed_dispatches: Cell<usize>,
+    /// Layer passes whose grouped MoE decode took the register-fed class-1 kernels (`/metrics`
+    /// `moe_decode_rg_passes_total`).
+    moe_rg_passes: Cell<u64>,
+    /// Prefill steps whose logits rows ran through one batched LM-head pass (`/metrics`
+    /// `batched_span_logits_steps_total`).
+    batched_logits_steps: Cell<u64>,
     // Last fields so Metal device/pipelines and the mmapped GGUF outlive every Metal buffer on Engine.
     pub gpu: Gpu,
     pub g: Gguf,
@@ -5414,9 +5523,12 @@ impl Engine {
     /// after every layer is the 0-bit check between two builds; the rates are weight bytes over the best of 7 GPU times.
     /// Returns (dense GB/s, expert GB/s, hash). It calls the kernels directly, so it also runs where hgemm is off (M3,
     /// whose tensor layout probe fails) in a build with MPP on; without MPP the kernel lookup panics.
-    pub fn kbench_dec(&self, t: usize) -> (f64, f64, u64) {
+    /// `nx` distinct experts (1..=NEXP) with `t` tokens each.
+    pub fn kbench_dec(&self, t: usize, nx: usize) -> (f64, f64, u64) {
         kbench_dec_tokens(t).unwrap_or_else(|err| panic!("{err}"));
+        assert!((1..=NEXP).contains(&nx), "kbench_dec: {nx} experts, 1..={NEXP}");
         self.ensure_batch(t.max(self.chunk));
+        assert!(nx * t <= TOPK * t.max(self.chunk), "kbench_dec: {nx} x {t} assignments overflow the batch buffers");
         let b = self.ba.get();
         let (cls, tg) = if t > 64 { (0, 256) } else { (1, 128) };
         let es = E as u32;
@@ -5426,14 +5538,15 @@ impl Engine {
                 let h = |x: usize| 0x3000 | (x * 7919 % 0x800) as u32 | ((x >> 3) as u32 & 1) << 15;
                 unsafe { *a.add(i) = h(2 * i) | h(2 * i + 1) << 16 };
             }
-            for j in 0..8 {
-                let tl = [(j * 16) as u32, (j * t) as u32, t as u32, 0];
+            for j in 0..nx {
+                // distinct experts spread over the tensor (37 is coprime with NEXP)
+                let tl = [(j * 37 % NEXP) as u32, (j * t) as u32, t as u32, 0];
                 for (k, v) in tl.iter().enumerate() {
                     unsafe { *a.add(b.tl[cls] as usize + j * 4 + k) = *v };
                 }
             }
-            unsafe { *a.add(b.ind as usize) = 8 };
-            for i in 0..8 * t {
+            unsafe { *a.add(b.ind as usize) = nx as u32 };
+            for i in 0..nx * t {
                 unsafe { *a.add(b.aw as usize + i) = 0.125f32.to_bits() };
             }
         }
@@ -5460,10 +5573,24 @@ impl Engine {
                 pad0: 0,
                 pad1: 0,
             };
+            // class 1 as the grouped decode runs it (`k_moe_dec_rg<MOE_RG_NSG>` unless INK_OLD_MOE_RG=1); INK_MOE_RG=n
+            // benches `k_moe_dec_rg<n>` (0: the sg4 kernels)
+            let rg = std::env::var("INK_MOE_RG")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(if moe_rg_on() { MOE_RG_NSG } else { 0 });
+            let blocks = if situ { FF / 8 } else { E / 16 };
+            if let Some(kname) = moe_dec_rg_kernel(rg, w.ty, situ).filter(|_| cls == 1) {
+                e.pso(&self.gpu.pso(kname));
+                e.bytes(&g, 5);
+                e.dispatch((blocks / rg, nx, 1), 32 * rg);
+                e.barrier();
+                return;
+            }
             let kname = if cls == 1 { moe_dec_sg4_kernel(w.ty, situ) } else { MOE_DEC_CLS[cls].0 };
             e.pso(&self.gpu.pso(kname));
             e.bytes(&g, 5);
-            e.dispatch((if situ { FF / 8 } else { E / 16 }, 8, 1), tg);
+            e.dispatch((blocks, nx, 1), tg);
             e.barrier();
         };
         let dense = |e: &Enc, l: &Layer| {
@@ -5489,7 +5616,7 @@ impl Engine {
                 moe(e, &l.gu, true);
                 moe(e, &l.dn, false);
             });
-            for (off, n) in [(b.k, t * l.wk.rows as usize), (b.v, t * l.wv.rows as usize), (b.wo_y, t * E), (b.acth, 8 * t * FF / 2), (b.yd, 8 * t * E / 2)] {
+            for (off, n) in [(b.k, t * l.wk.rows as usize), (b.v, t * l.wv.rows as usize), (b.wo_y, t * E), (b.acth, nx * t * FF / 2), (b.yd, nx * t * E / 2)] {
                 for x in self.borrow_act_slice::<u32>(off as usize, n, "kbench_dec").iter() {
                     h = (h ^ *x as u64).wrapping_mul(0x100000001b3);
                 }
@@ -5498,7 +5625,7 @@ impl Engine {
         let rate = |f: &dyn Fn(&Enc), bytes: usize| (1..8).map(|_| run(f)).fold(f64::MAX, f64::min).recip() * bytes as f64 / 1e9;
         let wb = |w: &QW| w.rows as usize * w.row_bytes as usize;
         let dense_b: usize = self.layers.iter().map(|l| wb(&l.wk) + wb(&l.wv) + wb(&l.wo)).sum();
-        let moe_b: usize = self.layers.iter().map(|l| 8 * (2 * FF * l.gu.row_bytes as usize + E * l.dn.row_bytes as usize)).sum();
+        let moe_b: usize = self.layers.iter().map(|l| nx * (2 * FF * l.gu.row_bytes as usize + E * l.dn.row_bytes as usize)).sum();
         let gd = rate(&|e| self.layers.iter().for_each(|l| dense(e, l)), dense_b);
         let gm = rate(&|e| self.layers.iter().for_each(|l| { moe(e, &l.gu, true); moe(e, &l.dn, false) }), moe_b);
         (gd, gm, h)
@@ -7143,6 +7270,16 @@ impl Engine {
     /// first `m` rows (`1 <= m < t`; a span may keep several). Serve uses it when a span runs through start-point
     /// checkpoints at `p0 + m`: each keeps the state a span ending there would leave in `cs`, read with
     /// [`Self::kept_span_state`] once the step completes. An empty list disarms. Decode and verify spans keep nothing.
+    /// Layer passes whose grouped MoE decode took the register-fed class-1 kernels, since load.
+    pub fn moe_rg_passes(&self) -> u64 {
+        self.moe_rg_passes.get()
+    }
+
+    /// Prefill steps whose logits rows ran through one batched LM-head pass, since load.
+    pub fn batched_logits_steps(&self) -> u64 {
+        self.batched_logits_steps.get()
+    }
+
     pub fn keep_span_states(&self, at: &[(usize, usize)]) {
         let mut slot = self.span_keep.borrow_mut();
         if at.is_empty() {
@@ -7370,6 +7507,7 @@ impl Engine {
             sep_comb: true,
             sep_topk: false,
             tail: Cell::new(true),
+            per_span_logits: Cell::new(switches::env("INK_PER_SPAN_LOGITS")),
             skip: Cell::new(0),
             stop: Cell::new(usize::MAX),
             done: Cell::new(0),
@@ -7423,6 +7561,8 @@ impl Engine {
             test_verify_dispatches: Cell::new(0),
             test_decode_dispatches: Cell::new(0),
             test_mixed_dispatches: Cell::new(0),
+            moe_rg_passes: Cell::new(0),
+            batched_logits_steps: Cell::new(0),
             gpu,
             g,
         }
@@ -9339,23 +9479,34 @@ impl Engine {
                 }
             }
             if n_dec < spans.len() {
-                for (si, sp) in spans.iter().enumerate().skip(n_dec) {
-                    if !prefill_span_reads_logits(logits, span_logits_mask, si) {
-                        continue;
-                    }
-                    let last = ((row0[si] + sp.t - 1) * E) as u32;
+                // Prefill spans `n_dec..` that read logits. Several spans (decode rows of a mixed step count, they
+                // put the prefill rows in `b.lg`): their logits rows through one LM-head GEMM, the output matrix read
+                // once, not once a span ([`Self::span_logits_batched`]).
+                let want: Vec<usize> =
+                    (n_dec..spans.len()).filter(|&si| prefill_span_reads_logits(logits, span_logits_mask, si)).collect();
+                let batched =
+                    fast_paths::span_logits_batch_step(self.hgemm, self.per_span_logits.get(), spans.len(), want.len())
+                        && self.span_logits_batched(&e, spans, &row0, &blocks, cur, &want);
+                if batched {
+                    self.batched_logits_steps.set(self.batched_logits_steps.get() + 1);
+                }
+                for &si in &want {
+                    let sp = &spans[si];
                     let lg = if spans.len() == 1 { ar.logits } else { b.lg + (si * self.vocab_pad()) as u32 };
-                    let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
-                    st.push(b.vec(cur) + last);
-                    let j = self.mix_job_off(
-                        &st,
-                        self.output_res_query as i32,
-                        1,
-                        &[ar.fout],
-                        &[self.output_norm as i32],
-                        0,
-                    );
-                    self.span_row_logits(&e, j, lg);
+                    if !batched {
+                        let last = ((row0[si] + sp.t - 1) * E) as u32;
+                        let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
+                        st.push(b.vec(cur) + last);
+                        let j = self.mix_job_off(
+                            &st,
+                            self.output_res_query as i32,
+                            1,
+                            &[ar.fout],
+                            &[self.output_norm as i32],
+                            0,
+                        );
+                        self.span_row_logits(&e, j, lg);
+                    }
                     if argmax {
                         let nparts = 128u32;
                         let am = ArgmaxArgs {
@@ -9439,6 +9590,60 @@ impl Engine {
             self.mix(e, C_OMIX, &[job]);
             self.mv(e, C_LMHEAD, &[Engine::seg(&self.output, self.ar.fout, logits)]);
         }
+    }
+
+    /// The logits rows of a multi-span prefill step in one LM-head pass: span `want[k]`'s last row through the output
+    /// mix into half row `k` of `xh[0]` (the same mix job [`Self::span_row_logits`] runs, so the same bits), then the
+    /// GEMMs [`span_logits_gemms`] plans over those rows. A GEMM's rows are independent of how many it runs (each
+    /// simdgroup owns its 16 tokens), so every row matches the one-span GEMM bit for bit. Rows land at `b.lg` row
+    /// `want[k]`: straight there when `want` is `0..m`, else through the MoE output scratch (`b.yd`, idle after the
+    /// last layer) and a `k_rowcopy` scatter. False, with nothing encoded, when that scratch holds no vocabulary row.
+    fn span_logits_batched(&self, e: &Enc, spans: &[Span], row0: &[usize], blocks: &[usize], cur: usize, want: &[usize]) -> bool {
+        let b = self.ba.get();
+        let vp = self.vocab_pad();
+        let Some(gemms) = span_logits_gemms(want, span_logits_scratch_rows(&b, vp)) else {
+            return false;
+        };
+        let half = b.xh[0];
+        let jobs: Vec<MixJob> = want
+            .iter()
+            .enumerate()
+            .map(|(k, &si)| {
+                let last = ((row0[si] + spans[si].t - 1) * E) as u32;
+                let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
+                st.push(b.vec(cur) + last);
+                let mut j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[self.ar.fout], &[self.output_norm as i32], 0);
+                j.hout[0] = (half + (k * E / 2) as u32) as i32;
+                j.nof32 = 1;
+                j
+            })
+            .collect();
+        // inline constants hold 4 KiB: the `k_mix` fallback (INK_OLD_MIXB) passes its jobs as one array
+        for c in jobs.chunks(4096 / std::mem::size_of::<MixJob>()) {
+            self.mix_t(e, C_OMIX, c, 1);
+        }
+        for g in &gemms {
+            let mut hs = Engine::hseg(&self.output, half + (g.k0 * E / 2) as u32, if g.direct { b.lg + (g.k0 * vp) as u32 } else { b.yd });
+            hs.ldo = vp as u32;
+            self.gemm_h(e, C_LMHEAD, &[hs], g.rows);
+            if !g.direct {
+                let mut a = RowCopyArgs {
+                    src_off: b.yd,
+                    dst_off: b.lg,
+                    words: vp as u32,
+                    src_stride: vp as u32,
+                    dst_stride: vp as u32,
+                    nspan: g.copies.len() as u32,
+                    pad: [0; 2],
+                    sp: [RowCopySpan::default(); MAX_SPANS],
+                };
+                a.sp[..g.copies.len()].copy_from_slice(&g.copies);
+                let max_rows = g.copies.iter().map(|c| c.rows as usize).max().unwrap_or(0);
+                // barrier after: argmax reads b.lg, and the next GEMM rewrites the scratch
+                self.go(e, C_LMHEAD, "k_rowcopy", &a, (vp.div_ceil(256), max_rows, g.copies.len()), 256);
+            }
+        }
+        true
     }
 
     /// Output depth-mix + LM-head projection for `n` decode lanes into `lg_off` (`ldo = vocab_pad`).
@@ -10597,6 +10802,11 @@ impl Engine {
         let grp_moe_dec = Self::want_decode_sized(dec, self.verify_record.get(), n)
             && fast_paths::grouped_moe_decode_gate(self.hgemm, old_moe_dec).is_on();
         let dec_tl_offs = if self.no_grp_moe.get() { [b.tl[0], b.sk] } else { b.tl };
+        // class 1 (1..=64 tokens per expert) of the grouped decode: the register-fed kernels where compiled for the format
+        let rg_dec = MoeRgDec::pick(moe_rg_on(), l.gu.ty, l.dn.ty);
+        if grp_moe_dec && (rg_dec.gu.is_some() || rg_dec.dn.is_some()) {
+            self.moe_rg_passes.set(self.moe_rg_passes.get() + 1);
+        }
         if grp_moe_dec {
             let no_grp = self.no_grp_moe.get();
             let tra = TopkRouteDecArgs {
@@ -10613,7 +10823,8 @@ impl Engine {
                 dn_y: (E / 16) as u32,
                 no_grp: no_grp as u32,
                 tiles_off: dec_tl_offs,
-                pad: [0; 2],
+                gu_y1: (FF / 8 / rg_dec.gu.map_or(1, |_| MOE_RG_NSG)) as u32,
+                dn_y1: (E / 16 / rg_dec.dn.map_or(1, |_| MOE_RG_NSG)) as u32,
             };
             self.go(e, C_TOPK, "k_moe_topk_route_dec", &tra, (1, 1, 1), 1024);
         } else if use_fused_topk_route3(self.hgemm, n) {
@@ -10719,7 +10930,11 @@ impl Engine {
                 let cls_start = if self.no_grp_moe.get() || n <= 64 { 1 } else { 0 };
                 if self.skip.get() & (1 << C_GU) == 0 {
                     for (c, (name, _, tg)) in MOE_DEC_CLS.iter().enumerate().skip(cls_start) {
-                        let kname = if c == 1 { moe_dec_sg4_kernel(l.gu.ty, true) } else { *name };
+                        let (kname, tg) = match (c, rg_dec.gu) {
+                            (1, Some(rg)) => (rg, 32 * MOE_RG_NSG),
+                            (1, None) => (moe_dec_sg4_kernel(l.gu.ty, true), *tg),
+                            _ => (*name, *tg),
+                        };
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32,
                             w_hi: (l.gu.off >> 32) as u32,
@@ -10744,13 +10959,17 @@ impl Engine {
                         };
                         e.pso(&self.gpu.pso(kname));
                         e.bytes(&g, 5);
-                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
+                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, tg);
                     }
                     e.barrier();
                 }
                 if self.skip.get() & (1 << C_DOWN) == 0 {
                     for (c, (name, _, tg)) in MOE_DEC_CLS.iter().enumerate().skip(cls_start) {
-                        let kname = if c == 1 { moe_dec_sg4_kernel(l.dn.ty, false) } else { *name };
+                        let (kname, tg) = match (c, rg_dec.dn) {
+                            (1, Some(rg)) => (rg, 32 * MOE_RG_NSG),
+                            (1, None) => (moe_dec_sg4_kernel(l.dn.ty, false), *tg),
+                            _ => (*name, *tg),
+                        };
                         let d = MoeGemmHArgs {
                             w_lo: l.dn.off as u32,
                             w_hi: (l.dn.off >> 32) as u32,
@@ -10775,7 +10994,7 @@ impl Engine {
                         };
                         e.pso(&self.gpu.pso(kname));
                         e.bytes(&d, 5);
-                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC_DEC + c * 4) * 4, *tg);
+                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC_DEC + c * 4) * 4, tg);
                     }
                     e.barrier();
                 }
@@ -14059,5 +14278,26 @@ mod decode_sized_moe {
         assert!(!Engine::want_decode_sized(false, false, 32));
         assert!(Engine::want_decode_sized(true, false, 1));
         assert!(!Engine::want_decode_sized(true, false, super::MAX_SPANS + 1));
+    }
+
+    /// Review of #277: 24 lanes verifying 7 drafts each would be 192 rows, past `MAX_SPANS`, but no verify step ever
+    /// has that many: `plan_verify` packs spans up to the engine's verify row capacity (at most `MAX_SPANS`, the rows
+    /// of `b.lg`) and the rest wait for the next step. Every packed step therefore keeps the decode-sized kernels.
+    #[test]
+    fn w24_verify_k7_steps_stay_within_max_spans_and_decode_sized() {
+        use crate::scheduler::verify::{plan_verify, VerifyCand};
+        let cands: Vec<VerifyCand> = (0..24).map(|lane| VerifyCand { lane, p0: 1000, k: 7, kv_cap: 32_768 }).collect();
+        let mut left = &cands[..];
+        let mut steps = 0;
+        while !left.is_empty() {
+            let plan = plan_verify(left, super::MAX_SPANS, true);
+            let rows: usize = plan.iter().map(|p| 1 + p.k).sum();
+            assert!(!plan.is_empty() && rows <= super::MAX_SPANS, "step {steps}: {rows} rows");
+            assert!(plan.iter().all(|p| p.k == 7));
+            assert!(Engine::want_decode_sized(false, true, rows), "step {steps}: {rows} verify rows take decode-sized kernels");
+            left = &left[plan.len()..];
+            steps += 1;
+        }
+        assert_eq!(steps, 2, "16 lanes (128 rows), then 8 (64 rows)");
     }
 }
