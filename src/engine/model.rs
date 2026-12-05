@@ -325,6 +325,7 @@ impl PreparedModel {
             #[cfg(test)]
             test_mixed_dispatches: Cell::new(0),
             moe_rg_passes: Cell::new(0),
+            chunked_decode_steps: Cell::new(0),
             batched_logits_steps: Cell::new(0),
         };
         eng.ensure_batch(64);

@@ -3258,13 +3258,13 @@ fn scheduler_with_mixed(
     let mut tick_seq = nlanes as u64;
     let mut queue: VecDeque<QueuedJob> = VecDeque::new();
     let stop = stop_tokens(&sp, tk.eos);
-    // INK_CB_CHUNK=<layers>: commit decode steps every that many layers (Engine::encode_decode_chunked); 0 or unset: off.
-    let cb_chunk: usize = std::env::var("INK_CB_CHUNK").map_or(0, |v| {
-        v.parse().unwrap_or_else(|_| {
-            eprintln!("[inky] INK_CB_CHUNK={v:?} is not a layer count");
+    // INK_CB_CHUNK=<layers>: commit plain decode steps every that many layers (Engine::encode_decode_chunked); unset:
+    // fast_paths::CB_CHUNK_DEFAULT (on by default); 0 opts out.
+    let cb_chunk: usize =
+        crate::engine::fast_paths::cb_chunk_layers(std::env::var("INK_CB_CHUNK").ok().as_deref()).unwrap_or_else(|e| {
+            eprintln!("[inky] {e}");
             std::process::exit(2);
-        })
-    });
+        });
     let mut prof = StepProf::from_env();
     let vocab_bytes = crate::json_grammar::VocabBytes::from_tokenizer(tk);
     let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS)
@@ -3935,6 +3935,7 @@ fn scheduler_with_mixed(
         let allow_mixed = mixed_steps && !any_runnable_loopcd;
         // engine path counters, published once a step (`/metrics`)
         live.set_moe_decode_rg_passes(eng.moe_rg_passes());
+        live.set_chunked_decode_steps(eng.chunked_decode_steps.get());
         live.set_batched_span_logits_steps(eng.batched_logits_steps());
         live.set_mixed_tail_plans(eng.mixed_tail_plans.get());
         let planned_at = Instant::now();

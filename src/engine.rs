@@ -2461,6 +2461,8 @@ pub struct Engine {
     /// Layer passes whose grouped MoE decode took the register-fed class-1 kernels (`/metrics`
     /// `moe_decode_rg_passes_total`).
     moe_rg_passes: Cell<u64>,
+    /// Plain decode steps committed in chunks (`INK_CB_CHUNK`; `/metrics` `chunked_decode_steps_total`).
+    pub(crate) chunked_decode_steps: Cell<u64>,
     /// Prefill steps whose logits rows ran through one batched LM-head pass (`/metrics`
     /// `batched_span_logits_steps_total`).
     batched_logits_steps: Cell<u64>,
@@ -7587,6 +7589,7 @@ impl Engine {
             test_decode_dispatches: Cell::new(0),
             test_mixed_dispatches: Cell::new(0),
             moe_rg_passes: Cell::new(0),
+            chunked_decode_steps: Cell::new(0),
             batched_logits_steps: Cell::new(0),
             gpu,
             g,
@@ -9603,6 +9606,7 @@ impl Engine {
         if chunk > 0 {
             seg_cb.commit();
             self.early_cbs.borrow_mut().push(seg_cb);
+            self.chunked_decode_steps.set(self.chunked_decode_steps.get() + 1);
         }
     }
 
