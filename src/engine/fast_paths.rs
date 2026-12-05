@@ -790,6 +790,12 @@ mod tests {
             assert!(why.contains("KV8 only"), "{id}: {why}");
         }
         assert!(r.unaccepted(&Policy::default()).is_empty());
+        // under --kv8 every path is on
+        let mut i = Inputs::serve_default();
+        i.kv8 = true;
+        let r = report(&i);
+        let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
+        assert!(offs.is_empty(), "{offs:?}");
     }
 
     #[test]
