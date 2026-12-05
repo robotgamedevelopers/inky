@@ -409,26 +409,27 @@ fn ink_card_lease_secs(value: Result<String, std::env::VarError>) -> Result<std:
 }
 
 /// `INK_FILE_REUSE`: internal experiment switch (AGENTS.md rule 2). 1: the same card's identical cartridge
-/// file repeat binds that conversation's warm checkpoint; unset or 0, off.
+/// file repeat binds that conversation's warm checkpoint; unset, on (with `--kv-stitch`); 0, off.
 fn ink_file_reuse(value: Result<String, std::env::VarError>) -> Result<bool, String> {
     let parse = |name: &str, value: &str| match value {
         "0" => Ok(false),
         "1" => Ok(true),
         _ => Err(format!("{name} must be 0 or 1")),
     };
-    Ok(ink_switch("INK_FILE_REUSE", value, parse)?.unwrap_or(false))
+    Ok(ink_switch("INK_FILE_REUSE", value, parse)?.unwrap_or(engine::switches::default_of("INK_FILE_REUSE")))
 }
 
 /// `INK_RELEASE_SUPERSEDED_STARTS`: internal experiment switch (AGENTS.md rule 2). 1: when a card's turn
 /// completes, the approximate starts of its earlier turns are released (each pins 16 window slots; the
-/// turn's own prompt-end and turn-end starts keep the K/V); unset or 0, off.
+/// turn's own prompt-end and turn-end starts keep the K/V); unset or 1, on; 0, off.
 fn ink_release_superseded_starts(value: Result<String, std::env::VarError>) -> Result<bool, String> {
     let parse = |name: &str, value: &str| match value {
         "0" => Ok(false),
         "1" => Ok(true),
         _ => Err(format!("{name} must be 0 or 1")),
     };
-    Ok(ink_switch("INK_RELEASE_SUPERSEDED_STARTS", value, parse)?.unwrap_or(false))
+    Ok(ink_switch("INK_RELEASE_SUPERSEDED_STARTS", value, parse)?
+        .unwrap_or(engine::switches::default_of("INK_RELEASE_SUPERSEDED_STARTS")))
 }
 
 /// `INK_REQUEST_FAIRNESS`: internal experiment switch (AGENTS.md rule 2). 1: record per-request
@@ -456,14 +457,15 @@ fn ink_dispatch_trace(value: Result<String, std::env::VarError>) -> Result<bool,
 
 /// `INK_PROMPT_LOOKUP`: internal experiment switch (AGENTS.md rule 2). 1: prompt-lookup (n-gram) speculative
 /// drafting on the DSpark verify path, no drafter weights needed; with `--dspark`, n-gram first and the DSpark
-/// drafter as the per-lane fallback. `--draft-k` may then go to 8 without `--dspark`. Unset or 0, off.
+/// drafter as the per-lane fallback. `--draft-k` may then go to 8 without `--dspark`. On by default (unset or 1);
+/// 0 opts out.
 fn ink_prompt_lookup(value: Result<String, std::env::VarError>) -> Result<bool, String> {
     let parse = |name: &str, value: &str| match value {
         "0" => Ok(false),
         "1" => Ok(true),
         _ => Err(format!("{name} must be 0 or 1")),
     };
-    Ok(ink_switch("INK_PROMPT_LOOKUP", value, parse)?.unwrap_or(false))
+    Ok(ink_switch("INK_PROMPT_LOOKUP", value, parse)?.unwrap_or(engine::switches::default_of("INK_PROMPT_LOOKUP")))
 }
 
 /// `INK_PL_ROW_COST`: internal experiment switch (AGENTS.md rule 2). The prompt-lookup cost gate's price of one
@@ -513,7 +515,11 @@ fn apply_ink_switches(
     o.kv_pool_bytes = ink_kv_pool_bytes(read("INK_KV_POOL_BYTES"))?;
     o.kv_window_pct = ink_kv_window_pct(read("INK_KV_WINDOW_PCT"))?;
     o.card_lease = ink_card_lease_secs(read("INK_CARD_LEASE_SECS"))?;
-    o.file_reuse = ink_file_reuse(read("INK_FILE_REUSE"))?;
+    // file reuse keeps a stitched file's checkpoint: on by default where stitching is (`--kv-stitch`, the non-exact
+    // default), and wherever INK_FILE_REUSE=1 asks for it
+    let file_reuse = read("INK_FILE_REUSE");
+    let file_reuse_named = file_reuse.is_ok();
+    o.file_reuse = ink_file_reuse(file_reuse)? && (file_reuse_named || o.kv_stitch);
     o.release_superseded_starts = ink_release_superseded_starts(read("INK_RELEASE_SUPERSEDED_STARTS"))?;
     o.request_fairness = ink_request_fairness(read("INK_REQUEST_FAIRNESS"))?;
     o.dispatch_trace = ink_dispatch_trace(read("INK_DISPATCH_TRACE"))?;
@@ -1777,7 +1783,7 @@ mod cli_tests {
 
     #[test]
     fn ink_file_reuse_reader() {
-        assert_eq!(ink_file_reuse(unset()), Ok(false));
+        assert_eq!(ink_file_reuse(unset()), Ok(true), "on by default");
         assert_eq!(ink_file_reuse(set("0")), Ok(false));
         assert_eq!(ink_file_reuse(set("1")), Ok(true));
         for bad in ["", "2", "true", "yes", " 1", "01"] {
@@ -1788,7 +1794,7 @@ mod cli_tests {
 
     #[test]
     fn ink_release_superseded_starts_reader() {
-        assert_eq!(ink_release_superseded_starts(unset()), Ok(false));
+        assert_eq!(ink_release_superseded_starts(unset()), Ok(true), "on by default");
         assert_eq!(ink_release_superseded_starts(set("0")), Ok(false));
         assert_eq!(ink_release_superseded_starts(set("1")), Ok(true));
         for bad in ["", "2", "true", "yes", " 1", "01"] {
@@ -1842,9 +1848,10 @@ mod cli_tests {
         assert_eq!(o.kv_pool_bytes, None);
         assert_eq!(o.kv_window_pct, None);
         assert_eq!(o.card_lease, std::time::Duration::ZERO);
-        assert!(!o.file_reuse);
-        assert!(!o.release_superseded_starts);
+        assert!(o.file_reuse, "file reuse is on by default with the default --kv-stitch");
+        assert!(o.release_superseded_starts, "superseded starts are released by default");
         assert!(!o.request_fairness);
+        assert!(o.prompt_lookup, "prompt lookup is on by default");
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(300));
         assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(30));
 
@@ -1871,6 +1878,14 @@ mod cli_tests {
         assert!(o.request_fairness);
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(120));
         assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(300));
+
+        // --exact has no stitching, so no file reuse unless INK_FILE_REUSE=1 names it; =0 opts out
+        let mut o = serve_args(&["--exact"]).unwrap();
+        apply_ink_switches(&mut o, |_| unset()).unwrap();
+        assert!(!o.file_reuse);
+        let mut o = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o, |name| if name == "INK_FILE_REUSE" { set("0") } else { unset() }).unwrap();
+        assert!(!o.file_reuse);
 
         let mut o = serve_args(&[]).unwrap();
         let err = apply_ink_switches(&mut o, |name| if name == "INK_CARD_LEASE_SECS" { set("3601") } else { unset() });
@@ -3037,7 +3052,7 @@ fn run(o: &Opts) -> Result<(), String> {
     let toks = prompt_tokens(&tk, o);
     check_prompt_fits_ctx(toks.len(), eng.max_ctx).unwrap_or_else(|e| cli_error(e));
     let mut sess = Session::new(&eng, &tk);
-    if std::env::var("INK_KV_PREALLOC").is_ok() {
+    if engine::switches::env("INK_KV_PREALLOC") {
         sess.run().reserve(o.ctx, false);
     } // dev: no cache growth (to compare against)
     let mut sampler =
@@ -4910,7 +4925,7 @@ fn defaultgate(o: &Opts) {
     {
         let eng_ex = Engine::load(&o.model, o.ctx);
         assert!(
-            eng_ex.exact && !eng_ex.kv4 && !eng_ex.kv8 && !eng_ex.arith_knobs().split_attn,
+            eng_ex.exact && !eng_ex.kv4 && !eng_ex.kv8 && !eng_ex.arith_knobs().split_attn && !eng_ex.arith_knobs().tc_dec,
             "defaultgate exact reference must run unsplit lossless FP16"
         );
         softcap_c = eng_ex.softcap;
@@ -4969,10 +4984,15 @@ fn defaultgate(o: &Opts) {
     let mut lane_iso_failed = false;
     let mut tol_failed = false;
     let mut vacuous_poison_failed = false;
-    if eng_def.use_mpp && (def_arith != crate::blocks::PrefillArithMode::MppHalfTensorCore || !eng_def.arith_knobs().split_attn) {
+    // prefill attention on the tensor cores: decode joins it there by default (`tc_dec`), or stays on the simdgroup
+    // kernels under `INK_TC_ATTN_DEC=0` (`split_attn`); neither means prefill attention left the tensor cores
+    let def_knobs = eng_def.arith_knobs();
+    if eng_def.use_mpp
+        && (def_arith != crate::blocks::PrefillArithMode::MppHalfTensorCore || !(def_knobs.split_attn || def_knobs.tc_dec))
+    {
         bad.push(format!(
-            "defaultgate candidate on MPP GPU fell back from MppHalfTensorCore to {def_arith:?} (split_attn={})",
-            eng_def.arith_knobs().split_attn
+            "defaultgate candidate on MPP GPU fell back from MppHalfTensorCore to {def_arith:?} (split_attn={}, tc_dec={})",
+            def_knobs.split_attn, def_knobs.tc_dec
         ));
     }
 
@@ -7107,7 +7127,7 @@ fn dbatch(o: &Opts) {
             let _ = time(0);
             let full = time(0);
             let empty = time(u32::MAX);
-            if n > engine::MAX_SPANS || std::env::var_os("INK_OLD_MOE_DEC").is_some() {
+            if n > engine::MAX_SPANS || engine::switches::env("INK_OLD_MOE_DEC") {
                 let tl = eng.moe_tiles();
                 println!("{n} lanes: {full:.2} ms GPU per step (empty {empty:.2} ms, last-layer touched experts: {} x8sg + {} x4sg)", tl[0].len(), tl[1].len());
             } else {
@@ -9420,6 +9440,11 @@ fn main() {
     if is_version_command(raw.get(1).map(String::as_str)) {
         println!("{}", version_line());
         return;
+    }
+    // every on/off INK_* switch takes 0 or 1; anything else is refused before any command runs
+    if let Err(e) = engine::switches::check_process() {
+        eprintln!("inky: {e}");
+        std::process::exit(2);
     }
     match raw.get(1).map(|s| s.as_str()) {
         Some("memd") => {

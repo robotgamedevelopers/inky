@@ -2041,8 +2041,9 @@ fn tc_softmax_reorderings_are_kv8_only_off_by_default_and_one_define_each() {
     assert_eq!(tc_softmax_defines(true, true, false), "#define TC_ATT_EXP2 1\n");
     assert_eq!(tc_softmax_defines(true, false, true), "#define TC_ATT_LAZY_RESCALE 1\n");
     assert_eq!(tc_softmax_defines(true, true, true), "#define TC_ATT_EXP2 1\n#define TC_ATT_LAZY_RESCALE 1\n");
-    for (v, on) in [(None, false), (Some(""), false), (Some("0"), false), (Some("1"), true), (Some("yes"), true)] {
-        assert_eq!(dev_switch(v), on, "{v:?}");
+    for name in ["INK_TC_EXP2", "INK_TC_LAZY_RESCALE"] {
+        assert!(switches::value(name, Some("1")) && !switches::value(name, Some("0")), "{name}");
+        assert!(switches::parse(name, Some("yes")).is_err(), "{name}=yes is refused");
     }
     // the kernels refuse a reordering outside KV8, and the exact softmax sits behind none of these defines
     let src = include_str!("../prefill.metal");

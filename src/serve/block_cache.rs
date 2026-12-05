@@ -2066,8 +2066,8 @@ impl ServeBlockCache {
         self.approx_retain = enabled;
     }
 
-    /// Keep a stitched file's prompt checkpoint in the conversation twin (`INK_FILE_REUSE=1`).
-    /// Default off. Does nothing for a request that names no card.
+    /// Keep a stitched file's prompt checkpoint in the conversation twin (`INK_FILE_REUSE`, on by default with
+    /// `--kv-stitch`; `INK_FILE_REUSE=0` opts out). Does nothing for a request that names no card.
     pub fn set_file_reuse(&mut self, enabled: bool) {
         self.file_reuse = enabled;
     }
@@ -6278,7 +6278,7 @@ impl ServeBlockCache {
     }
 
     /// Release a conversation's earlier approximate starts when its turn completes
-    /// (`INK_RELEASE_SUPERSEDED_STARTS=1`). Default off: every start stays until the LRU evicts it.
+    /// (`INK_RELEASE_SUPERSEDED_STARTS`, on by default). Off (`=0`): every start stays until the LRU evicts it.
     pub fn set_release_superseded_starts(&mut self, enabled: bool) {
         self.release_superseded_starts = enabled;
     }

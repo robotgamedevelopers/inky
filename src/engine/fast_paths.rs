@@ -87,13 +87,70 @@ pub const fn tc_prefill_attn_gate(hgemm: bool, exact: bool, no_tc_attn_env: bool
     }
 }
 
-/// Tensor-core decode attention (`k_attn_tc_dec`, `_solo`, `k_attn_tc_grp_dec`, `k_attn_tc_sparse_dec`): opt-in
-/// `INK_TC_ATTN_DEC`, every cache format (FP16, KV4, KV8).
-pub const fn tc_decode_attn_gate(hgemm: bool, exact: bool, no_tc_attn_env: bool, tc_attn_dec_env: bool) -> Gate {
-    if !tc_attn_dec_env {
-        return Gate::Off(OffKind::Default, "off by default (measured slower at 32-64 lanes); INK_TC_ATTN_DEC=1 opts in");
+/// Tensor-core decode attention (`k_attn_tc_dec`, `_solo`, `k_attn_tc_grp_dec`, `k_attn_tc_sparse_dec`): on by
+/// default for every cache format (FP16, KV4, KV8) since #268's M5 W24 control (+6.2% decode rows/s over the
+/// simdgroup KV8 decode). `INK_TC_ATTN_DEC=0` is the explicit opt-out; `INK_NO_TC_ATTN` opts out of tensor-core
+/// attention as a whole, prefill and decode alike.
+pub const fn tc_decode_attn_gate(hgemm: bool, exact: bool, no_tc_attn_env: bool, tc_attn_dec_off_env: bool) -> Gate {
+    if tc_attn_dec_off_env {
+        return Gate::Off(OffKind::OptOut, "INK_TC_ATTN_DEC=0");
     }
-    tc_prefill_attn_gate(hgemm, exact, no_tc_attn_env)
+    if !hgemm {
+        Gate::Off(OffKind::Mode, "the fp16 path is off (hgemm)")
+    } else if exact {
+        Gate::Off(OffKind::Mode, "--exact: decode attention stays on the deterministic simdgroup kernels")
+    } else if no_tc_attn_env {
+        Gate::Off(OffKind::OptOut, "INK_NO_TC_ATTN")
+    } else {
+        Gate::On
+    }
+}
+
+/// Process-wide exposure counters: proof that an on-by-default path actually ran (`/metrics`
+/// `fast_path_*_total`). Counted where the engine encodes the dispatch, so a path the report calls on but no step
+/// reached stays at 0.
+pub struct Exposure {
+    /// tensor-core decode attention dispatches (`k_attn_tc_dec`, `_solo`, `k_attn_tc_grp_dec`, `k_attn_tc_sparse_dec`)
+    pub tc_decode_attn: std::sync::atomic::AtomicU64,
+    /// tensor-core prefill attention dispatches (`k_attn_tc_fixed_b`, `k_attn_tc_fixed_blk`)
+    pub tc_prefill_attn: std::sync::atomic::AtomicU64,
+    /// tensor-core prefill attention dispatches from a library compiled with `TC_ATT_EXP2`
+    pub tc_exp2: std::sync::atomic::AtomicU64,
+    /// tensor-core prefill attention dispatches from a library compiled with `TC_ATT_LAZY_RESCALE`
+    pub tc_lazy_rescale: std::sync::atomic::AtomicU64,
+    /// full-attention prefill passes that ran sparse (`SparsePrefillStats::sparse_passes`)
+    pub sparse_prefill_passes: std::sync::atomic::AtomicU64,
+    /// the loaded library has the `TC_ATT_EXP2` / `TC_ATT_LAZY_RESCALE` defines (set when `into_engine_mode` builds it)
+    pub exp2_compiled: std::sync::atomic::AtomicBool,
+    pub lazy_rescale_compiled: std::sync::atomic::AtomicBool,
+}
+
+pub static EXPOSURE: Exposure = Exposure {
+    tc_decode_attn: std::sync::atomic::AtomicU64::new(0),
+    tc_prefill_attn: std::sync::atomic::AtomicU64::new(0),
+    tc_exp2: std::sync::atomic::AtomicU64::new(0),
+    tc_lazy_rescale: std::sync::atomic::AtomicU64::new(0),
+    sparse_prefill_passes: std::sync::atomic::AtomicU64::new(0),
+    exp2_compiled: std::sync::atomic::AtomicBool::new(false),
+    lazy_rescale_compiled: std::sync::atomic::AtomicBool::new(false),
+};
+
+/// Count one dispatch of kernel `pso` in [`EXPOSURE`] (a prefix compare; nothing for other kernels).
+#[inline]
+pub fn count_dispatch(pso: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(rest) = pso.strip_prefix("k_attn_tc_") else { return };
+    if rest.starts_with("fixed") {
+        EXPOSURE.tc_prefill_attn.fetch_add(1, Relaxed);
+        if EXPOSURE.exp2_compiled.load(Relaxed) {
+            EXPOSURE.tc_exp2.fetch_add(1, Relaxed);
+        }
+        if EXPOSURE.lazy_rescale_compiled.load(Relaxed) {
+            EXPOSURE.tc_lazy_rescale.fetch_add(1, Relaxed);
+        }
+    } else {
+        EXPOSURE.tc_decode_attn.fetch_add(1, Relaxed);
+    }
 }
 
 /// Last-layer tail trim, configuration part. Per step ([`tail_trim_step`]) it also needs a prefill step that is not
@@ -230,13 +287,15 @@ pub const fn sparse_topk_gate(sparse_topk: bool, exact: bool, full_attn_budget: 
     }
 }
 
-/// Sparse top-k prefill attention (`INK_SPARSE_PREFILL`, `src/engine/sparse_prefill.rs`): off by default until it is
-/// measured; when on it needs tensor-core prefill attention (the masked kernel is `k_attn_tc_fixed_blk`), the
-/// `--sparse-topk` block sketches and no `--full-attn-budget`. `Engine::encode_spans` calls this per span pass with
-/// that step's `tc_attn`; a span past the floor that it turns away runs dense and counts a fallback.
+/// Sparse top-k prefill attention (`INK_SPARSE_PREFILL`, `src/engine/sparse_prefill.rs`): on by default, for query
+/// blocks past `INK_SPARSE_PREFILL_MIN_CTX` (65,536 tokens by default, the `--sparse-min-ctx` default);
+/// `INK_SPARSE_PREFILL=0` opts out. It needs tensor-core prefill attention (the masked kernel is
+/// `k_attn_tc_fixed_blk`), the `--sparse-topk` block sketches and no `--full-attn-budget`. `Engine::encode_spans`
+/// calls this per span pass with that step's `tc_attn`; a span past the floor that it turns away runs dense and
+/// counts a fallback. The report gives a missing prerequisite the kind of that prerequisite's own gate.
 pub const fn sparse_prefill_gate(on_env: bool, tc_prefill_attn: bool, sparse_topk: bool, full_attn_budget: bool) -> Gate {
     if !on_env {
-        Gate::Off(OffKind::Default, "off by default (not measured on M5 yet); INK_SPARSE_PREFILL=1 opts in")
+        Gate::Off(OffKind::OptOut, "INK_SPARSE_PREFILL=0")
     } else if !tc_prefill_attn {
         Gate::Off(OffKind::Mode, "tensor-core prefill attention is off (tc_prefill_attn): the mask lives in that kernel")
     } else if !sparse_topk {
@@ -249,35 +308,29 @@ pub const fn sparse_prefill_gate(on_env: bool, tc_prefill_attn: bool, sparse_top
 }
 
 /// `INK_TC_EXP2` (`TC_ATT_EXP2` in `prefill.metal`): the tensor-core prefill softmax in log2 units, `exp2` for `exp`.
-/// An inexact reordering of the float math, so off by default and KV8 only (`--kv8` promises no bits; FP16 and KV4
-/// keep theirs). `tc_softmax_defines` in `engine.rs` compiles the define exactly when this is on with
-/// `tc_prefill_attn = true`; the report also names tensor-core prefill attention being off, when the define would
-/// sit in kernels that never run.
+/// An inexact reordering of the float math, so KV8 only (`--kv8` promises no bits; FP16 and KV4 keep theirs); the
+/// switch's default is in `engine::switches`, `INK_TC_EXP2=0` opts out. `tc_softmax_defines` in `engine.rs` compiles
+/// the define exactly when this is on with `tc_prefill_attn = true`; the report also names tensor-core prefill
+/// attention being off, when the define would sit in kernels that never run.
 pub const fn tc_exp2_gate(on_env: bool, kv8: bool, tc_prefill_attn: bool) -> Gate {
-    tc_softmax_reorder_gate(
-        on_env,
-        kv8,
-        tc_prefill_attn,
-        "off by default (inexact: reorders the softmax float math); INK_TC_EXP2=1 opts in under --kv8",
-    )
+    tc_softmax_reorder_gate(on_env, kv8, tc_prefill_attn, "INK_TC_EXP2=0")
 }
 
 /// `INK_TC_LAZY_RESCALE` (`TC_ATT_LAZY_RESCALE`): a row's reference max moves only when the tile max passes it by more
-/// than 8, so most tiles skip the `O *= alpha` pass. Inexact, off by default, KV8 only, as [`tc_exp2_gate`].
+/// than 8, so most tiles skip the `O *= alpha` pass. Inexact, KV8 only, `INK_TC_LAZY_RESCALE=0` opts out, as
+/// [`tc_exp2_gate`].
 pub const fn tc_lazy_rescale_gate(on_env: bool, kv8: bool, tc_prefill_attn: bool) -> Gate {
-    tc_softmax_reorder_gate(
-        on_env,
-        kv8,
-        tc_prefill_attn,
-        "off by default (inexact: reorders the softmax float math); INK_TC_LAZY_RESCALE=1 opts in under --kv8",
-    )
+    tc_softmax_reorder_gate(on_env, kv8, tc_prefill_attn, "INK_TC_LAZY_RESCALE=0")
 }
 
-const fn tc_softmax_reorder_gate(on_env: bool, kv8: bool, tc_prefill_attn: bool, default_off: &'static str) -> Gate {
-    if !on_env {
-        Gate::Off(OffKind::Default, default_off)
-    } else if !kv8 {
-        Gate::Off(OffKind::Mode, "KV8 only: FP16 and KV4 keep the exact softmax order, the switch is refused")
+/// Off outside KV8 is the cache format's rule, not a lost path: FP16 and KV4 promise their softmax order. It is
+/// reported as `default_off`, which the policy accepts, so a default FP16/KV4 serve starts under
+/// `INK_REQUIRE_FAST_PATHS=1`.
+const fn tc_softmax_reorder_gate(on_env: bool, kv8: bool, tc_prefill_attn: bool, opt_out: &'static str) -> Gate {
+    if !kv8 {
+        Gate::Off(OffKind::Default, "KV8 only: FP16 and KV4 keep the exact softmax order")
+    } else if !on_env {
+        Gate::Off(OffKind::OptOut, opt_out)
     } else if !tc_prefill_attn {
         Gate::Off(OffKind::Mode, "tensor-core prefill attention is off (tc_prefill_attn): the reordering lives in that kernel")
     } else {
@@ -335,13 +388,14 @@ impl Default for ServeFlags {
 }
 
 /// Environment switches the report reads. The engine reads the same names at load or step time.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EnvFlags {
     pub disable_mpp: bool,
     pub no_tensor: bool,
     pub no_hgemm: bool,
     pub no_tc_attn: bool,
-    pub tc_attn_dec: bool,
+    /// `INK_TC_ATTN_DEC=0`: the explicit opt-out of tensor-core decode attention (on by default).
+    pub tc_attn_dec_off: bool,
     pub old_moe_dec: bool,
     pub old_mixb: bool,
     pub generic_moe: bool,
@@ -349,26 +403,29 @@ pub struct EnvFlags {
     pub tc_lazy_rescale: bool,
 }
 
-/// `value` set to something other than empty or `0`.
-fn truthy(v: Option<String>) -> bool {
-    v.is_some_and(|v| !v.is_empty() && v != "0")
+/// Every switch unset: each at its default (`engine::switches::SWITCHES`).
+impl Default for EnvFlags {
+    fn default() -> EnvFlags {
+        EnvFlags::read(|_| None)
+    }
 }
 
 impl EnvFlags {
-    /// Read through `get` (the process environment in production), with each name's own rule: the engine tests
-    /// some for presence (`var_os(..).is_some()`) and others for a truthy value.
+    /// Read through `get` (the process environment in production): every name is a `0`/`1` switch
+    /// (`engine::switches`), unset taking its default.
     pub fn read(get: impl Fn(&str) -> Option<String>) -> EnvFlags {
+        let on = |name: &str| crate::engine::switches::value(name, get(name).as_deref());
         EnvFlags {
-            disable_mpp: truthy(get("INKY_DISABLE_MPP")),
-            no_tensor: get("INK_NO_TENSOR").is_some(),
-            no_hgemm: get("INK_NO_HGEMM").is_some(),
-            no_tc_attn: get("INK_NO_TC_ATTN").is_some(),
-            tc_attn_dec: get("INK_TC_ATTN_DEC").is_some(),
-            old_moe_dec: get("INK_OLD_MOE_DEC").is_some(),
-            old_mixb: get("INK_OLD_MIXB").is_some(),
-            generic_moe: truthy(get("INK_GENERIC_MOE")),
-            tc_exp2: truthy(get("INK_TC_EXP2")),
-            tc_lazy_rescale: truthy(get("INK_TC_LAZY_RESCALE")),
+            disable_mpp: on("INKY_DISABLE_MPP"),
+            no_tensor: on("INK_NO_TENSOR"),
+            no_hgemm: on("INK_NO_HGEMM"),
+            no_tc_attn: on("INK_NO_TC_ATTN"),
+            tc_attn_dec_off: !on("INK_TC_ATTN_DEC"),
+            old_moe_dec: on("INK_OLD_MOE_DEC"),
+            old_mixb: on("INK_OLD_MIXB"),
+            generic_moe: on("INK_GENERIC_MOE"),
+            tc_exp2: on("INK_TC_EXP2"),
+            tc_lazy_rescale: on("INK_TC_LAZY_RESCALE"),
         }
     }
     pub fn from_process() -> EnvFlags {
@@ -423,7 +480,7 @@ impl Inputs {
             no_grp_moe: false,
             full_attn_budget: false,
             sparse_topk: true,
-            sparse_prefill: false,
+            sparse_prefill: crate::engine::switches::default_of("INK_SPARSE_PREFILL"),
             kv_stitch: true,
             lora: false,
             expert_types: vec![(T_Q4_K, T_Q8_0); 2],
@@ -545,6 +602,32 @@ fn generic_formats(types: &[(u32, u32)], kernel: impl Fn(u32, bool) -> &'static 
     (!hits.is_empty()).then(|| hits.join(", "))
 }
 
+/// `sparse_prefill` in the report: off for a missing prerequisite takes that prerequisite's kind, so an explicit
+/// `INK_NO_TC_ATTN` or `--no-sparse-topk` stays an accepted opt-out and `--exact` stays a mode.
+fn sparse_prefill_report_gate(i: &Inputs) -> Gate {
+    let tc_prefill = tc_prefill_attn_gate(i.hgemm, i.exact, i.env.no_tc_attn);
+    let sparse_topk = sparse_topk_gate(i.sparse_topk, i.exact, i.full_attn_budget);
+    match sparse_prefill_gate(i.sparse_prefill, tc_prefill.is_on(), i.sparse_topk, i.full_attn_budget) {
+        Gate::Off(OffKind::Mode, why) => {
+            let kind = match (tc_prefill, sparse_topk) {
+                (Gate::Off(kind, _), _) | (Gate::On, Gate::Off(kind, _)) => kind,
+                (Gate::On, Gate::On) => OffKind::Mode,
+            };
+            Gate::Off(kind, why)
+        }
+        g => g,
+    }
+}
+
+/// A path off as a mode because its prerequisite is off takes the prerequisite's kind (an explicit `INK_NO_TC_ATTN`
+/// stays an accepted opt-out, `--exact` a mode).
+fn inherit_mode(g: Gate, prerequisite: Gate) -> Gate {
+    match (g, prerequisite) {
+        (Gate::Off(OffKind::Mode, why), Gate::Off(kind, _)) => Gate::Off(kind, why),
+        (g, _) => g,
+    }
+}
+
 /// The fast-path report for `i`.
 pub fn report(i: &Inputs) -> Report {
     let env = i.env;
@@ -562,7 +645,7 @@ pub fn report(i: &Inputs) -> Report {
     paths.push(path(
         "tc_decode_attn",
         "tensor-core decode attention",
-        tc_decode_attn_gate(i.hgemm, i.exact, env.no_tc_attn, env.tc_attn_dec),
+        tc_decode_attn_gate(i.hgemm, i.exact, env.no_tc_attn, env.tc_attn_dec_off),
     ));
     paths.push(path("tail_trim", "last-layer tail trim (prefill, one or many spans)", tail_trim_gate(i.hgemm, i.tail)));
     paths.push(path("sep_comb", "separate split-attention combine", sep_comb_gate(i.sep_comb)));
@@ -628,25 +711,20 @@ pub fn report(i: &Inputs) -> Report {
     paths.push(path(
         "sparse_prefill",
         "sparse top-k prefill attention past INK_SPARSE_PREFILL_MIN_CTX",
-        sparse_prefill_gate(
-            i.sparse_prefill,
-            tc_prefill_attn_gate(i.hgemm, i.exact, env.no_tc_attn).is_on(),
-            i.sparse_topk,
-            i.full_attn_budget,
-        ),
+        sparse_prefill_report_gate(i),
     ));
     paths.push(path("kv_stitch", "stitched K/V reuse", kv_stitch_gate(i.kv_stitch, i.exact)));
     paths.push(path("attn_proj_plain", "attention projections without runtime-LoRA side kernels", attn_proj_plain_gate(i.lora)));
-    let tc_prefill = tc_prefill_attn_gate(i.hgemm, i.exact, env.no_tc_attn).is_on();
+    let tc_prefill = tc_prefill_attn_gate(i.hgemm, i.exact, env.no_tc_attn);
     paths.push(path(
         "tc_exp2",
         "exp2 softmax in tensor-core prefill attention (inexact, KV8)",
-        tc_exp2_gate(env.tc_exp2, i.kv8, tc_prefill),
+        inherit_mode(tc_exp2_gate(env.tc_exp2, i.kv8, tc_prefill.is_on()), tc_prefill),
     ));
     paths.push(path(
         "tc_lazy_rescale",
         "lazy O rescale in tensor-core prefill attention (inexact, KV8)",
-        tc_lazy_rescale_gate(env.tc_lazy_rescale, i.kv8, tc_prefill),
+        inherit_mode(tc_lazy_rescale_gate(env.tc_lazy_rescale, i.kv8, tc_prefill.is_on()), tc_prefill),
     ));
     paths.push(path(
         "mixed_steps",
@@ -776,6 +854,25 @@ mod tests {
     }
 
     #[test]
+    fn exposure_counts_tensor_core_attention_dispatches_by_family() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
+        let (d0, p0) = (before(&EXPOSURE.tc_decode_attn), before(&EXPOSURE.tc_prefill_attn));
+        for k in ["k_attn_tc_dec", "k_attn_tc_dec_solo", "k_attn_tc_grp_dec", "k_attn_tc_sparse_dec"] {
+            count_dispatch(k);
+        }
+        for k in ["k_attn_tc_fixed_b", "k_attn_tc_fixed_blk"] {
+            count_dispatch(k);
+        }
+        for k in ["k_attn", "k_attn_dec_solo", "k_attn_grp_dec", "k_attn_sparse_dec", "k_gemm_t"] {
+            count_dispatch(k);
+        }
+        // other tests may dispatch concurrently, so at least these
+        assert!(before(&EXPOSURE.tc_decode_attn) >= d0 + 4);
+        assert!(before(&EXPOSURE.tc_prefill_attn) >= p0 + 2);
+    }
+
+    #[test]
     fn every_id_is_reported_once_in_order() {
         let r = report(&Inputs::serve_default());
         let ids: Vec<&str> = r.paths.iter().map(|p| p.id).collect();
@@ -783,72 +880,116 @@ mod tests {
     }
 
     #[test]
-    fn serve_default_keeps_every_path_but_measured_tc_decode() {
+    fn serve_default_keeps_every_path_on() {
         let r = report(&Inputs::serve_default());
+        assert!(on(&r, "tc_decode_attn"), "tensor-core decode attention is on by default (#268)");
+        assert!(on(&r, "sparse_prefill"), "sparse prefill is on by default past 65,536 tokens");
+        // the KV8-only softmax reorderings are off under the default KV4 cache, as its format's rule
         let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
-        assert_eq!(offs, ["tc_decode_attn", "sparse_prefill", "tc_exp2", "tc_lazy_rescale"]);
+        assert_eq!(offs, ["tc_exp2", "tc_lazy_rescale"]);
         for id in offs {
-            assert_eq!(off(&r, id).0, OffKind::Default, "{id}");
+            let (kind, why) = off(&r, id);
+            assert_eq!(kind, OffKind::Default, "{id}");
+            assert!(why.contains("KV8 only"), "{id}: {why}");
         }
         assert!(r.unaccepted(&Policy::default()).is_empty());
+        // under --kv8 every path is on
+        let mut i = Inputs::serve_default();
+        i.kv8 = true;
+        let r = report(&i);
+        let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
+        assert!(offs.is_empty(), "{offs:?}");
     }
 
     #[test]
-    fn sparse_prefill_is_default_off_and_names_what_blocks_it_when_on() {
+    fn sparse_prefill_is_on_by_default_and_names_what_blocks_it() {
         let mut i = Inputs::serve_default();
-        i.sparse_prefill = true;
+        assert!(i.sparse_prefill, "INK_SPARSE_PREFILL defaults to on");
         assert!(on(&report(&i), "sparse_prefill"));
+        // the explicit opt-out
+        i.sparse_prefill = false;
+        let r = report(&i);
+        assert_eq!(off(&r, "sparse_prefill"), (OffKind::OptOut, "INK_SPARSE_PREFILL=0".into()));
+        assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty());
+        i.sparse_prefill = true;
+        // a prerequisite switched off by its own opt-out is an accepted opt-out here too
         i.env.no_tc_attn = true;
-        assert_eq!(off(&report(&i), "sparse_prefill").0, OffKind::Mode);
+        let (kind, why) = off(&report(&i), "sparse_prefill");
+        assert_eq!(kind, OffKind::OptOut);
+        assert!(why.contains("tc_prefill_attn"), "{why}");
+        assert!(report(&i).unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty());
         i.env.no_tc_attn = false;
         i.exact = true;
-        assert!(off(&report(&i), "sparse_prefill").1.contains("tc_prefill_attn"));
+        assert_eq!(off(&report(&i), "sparse_prefill").0, OffKind::Mode, "--exact is a mode");
         i.exact = false;
         i.sparse_topk = false;
-        assert!(off(&report(&i), "sparse_prefill").1.contains("--sparse-topk"));
-        i.sparse_topk = true;
+        let (kind, why) = off(&report(&i), "sparse_prefill");
+        assert_eq!(kind, OffKind::OptOut, "--no-sparse-topk is the user's choice");
+        assert!(why.contains("--sparse-topk"), "{why}");
         i.full_attn_budget = true;
+        let (kind, why) = off(&report(&i), "sparse_prefill");
+        assert_eq!(kind, OffKind::Mode);
+        assert!(why.contains("--sparse-topk"), "{why}");
+        i.sparse_topk = true;
         assert!(off(&report(&i), "sparse_prefill").1.contains("--full-attn-budget"));
     }
 
     #[test]
-    fn kv8_keeps_tc_prefill_and_takes_tc_decode_when_asked_for() {
-        let mut i = Inputs::serve_default();
-        i.kv8 = true;
-        let r = report(&i);
-        assert!(on(&r, "tc_prefill_attn"), "#234: KV8 prefill is on the tensor cores");
-        assert_eq!(off(&r, "tc_decode_attn").0, OffKind::Default);
-        i.env.tc_attn_dec = true;
-        let r = report(&i);
-        assert!(on(&r, "tc_decode_attn"), "KV8 has tensor-core decode kernels: INK_TC_ATTN_DEC reaches them");
-        assert!(r.unaccepted(&Policy::default()).is_empty());
-        i.kv8 = false;
-        let r = report(&i);
-        assert!(on(&r, "tc_decode_attn"));
+    fn tc_decode_is_on_by_default_in_every_cache_format_and_zero_opts_out() {
+        for kv8 in [false, true] {
+            let mut i = Inputs::serve_default();
+            i.kv8 = kv8;
+            let r = report(&i);
+            assert!(on(&r, "tc_prefill_attn"), "kv8={kv8}: #234: KV8 prefill is on the tensor cores");
+            assert!(on(&r, "tc_decode_attn"), "kv8={kv8}: every cache format has tensor-core decode kernels");
+            assert!(r.unaccepted(&Policy::default()).is_empty());
+            // INK_TC_ATTN_DEC=0 is a named opt-out the policy accepts; =1 leaves it on (other values are refused
+            // at startup, `switches::check`)
+            i.env = EnvFlags::read(|name| (name == "INK_TC_ATTN_DEC").then(|| "0".to_string()));
+            let r = report(&i);
+            assert_eq!(off(&r, "tc_decode_attn"), (OffKind::OptOut, "INK_TC_ATTN_DEC=0".into()), "kv8={kv8}");
+            assert!(on(&r, "tc_prefill_attn"), "kv8={kv8}: the decode opt-out leaves prefill alone");
+            assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty());
+            for v in ["1"] {
+                i.env = EnvFlags::read(|name| (name == "INK_TC_ATTN_DEC").then(|| v.to_string()));
+                assert!(on(&report(&i), "tc_decode_attn"), "kv8={kv8}: INK_TC_ATTN_DEC={v:?}");
+            }
+        }
     }
 
     #[test]
-    fn tc_softmax_reorderings_are_kv8_opt_ins_refused_elsewhere() {
+    fn tc_softmax_reorderings_follow_their_switch_under_kv8_and_stay_off_elsewhere() {
         for (id, env) in [("tc_exp2", "INK_TC_EXP2"), ("tc_lazy_rescale", "INK_TC_LAZY_RESCALE")] {
+            let default = crate::engine::switches::default_of(env);
             let mut i = Inputs::serve_default();
             i.kv8 = true;
-            let (kind, why) = off(&report(&i), id);
-            assert_eq!(kind, OffKind::Default, "{id}");
-            assert!(why.contains(env), "{id}: {why}");
+            assert_eq!(on(&report(&i), id), default, "{id}: unset under --kv8 is the switch's default");
             i.env = EnvFlags::read(|name| (name == env).then(|| "1".to_string()));
             assert!(on(&report(&i), id), "{id}: {env}=1 under --kv8");
             i.env = EnvFlags::read(|name| (name == env).then(|| "0".to_string()));
-            assert_eq!(off(&report(&i), id).0, OffKind::Default, "{id}: {env}=0 is off");
-            i.env = EnvFlags::read(|name| (name == env).then(|| "1".to_string()));
-            i.kv8 = false;
             let r = report(&i);
-            let (kind, why) = off(&r, id);
-            assert_eq!(kind, OffKind::Mode, "{id}");
-            assert!(why.contains("KV8 only"), "{id}: {why}");
-            assert_eq!(r.unaccepted(&Policy::default()).iter().map(|p| p.id).collect::<Vec<_>>(), [id]);
-            i.kv8 = true;
+            assert_eq!(off(&r, id), (OffKind::OptOut, format!("{env}=0")), "{id}: {env}=0 is an explicit opt-out");
+            assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty(), "{id}");
+            // outside KV8 it is off whatever the switch says, as the cache format's rule the policy accepts
+            for v in [None, Some("1")] {
+                i.env = EnvFlags::read(|name| if name == env { v.map(str::to_string) } else { None });
+                i.kv8 = false;
+                let r = report(&i);
+                let (kind, why) = off(&r, id);
+                assert_eq!(kind, OffKind::Default, "{id} {v:?}");
+                assert!(why.contains("KV8 only"), "{id}: {why}");
+                assert!(r.unaccepted(&Policy::default()).is_empty(), "{id} {v:?}");
+                i.kv8 = true;
+            }
+            // tensor-core prefill attention off: named, with that switch's kind
+            i.env = EnvFlags::read(|name| (name == env).then(|| "1".to_string()));
             i.env.no_tc_attn = true;
-            assert!(off(&report(&i), id).1.contains("tc_prefill_attn"), "{id}");
+            let (kind, why) = off(&report(&i), id);
+            assert_eq!(kind, OffKind::OptOut, "{id}");
+            assert!(why.contains("tc_prefill_attn"), "{id}: {why}");
+            i.env.no_tc_attn = false;
+            i.exact = true;
+            assert_eq!(off(&report(&i), id).0, OffKind::Mode, "{id}: --exact");
         }
     }
 
@@ -875,10 +1016,12 @@ mod tests {
             assert_eq!(kind, OffKind::Mode, "{id}");
             assert!(why.contains("--exact"), "{id}: {why}");
         }
-        // tc decode stays a measured default, not an --exact loss
-        assert_eq!(off(&r, "tc_decode_attn").0, OffKind::Default);
+        // tc decode is on by default, so --exact turns it off as a mode, like tc prefill
+        let (kind, why) = off(&r, "tc_decode_attn");
+        assert_eq!(kind, OffKind::Mode);
+        assert!(why.contains("--exact"), "{why}");
         let ids: Vec<&str> = r.unaccepted(&Policy::default()).iter().map(|p| p.id).collect();
-        assert_eq!(ids, ["tc_prefill_attn", "sparse_topk", "kv_stitch"]);
+        assert_eq!(ids, ["tc_prefill_attn", "tc_decode_attn", "sparse_topk", "sparse_prefill", "kv_stitch"]);
         let accepted = Policy { require: true, opt_out: ids.iter().map(|s| s.to_string()).collect() };
         assert!(r.unaccepted(&accepted).is_empty());
     }
@@ -903,10 +1046,9 @@ mod tests {
         let (kind, why) = off(&r, "attn_proj_plain");
         assert_eq!(kind, OffKind::OptOut);
         assert!(why.contains("INK_LORA"), "{why}");
-        // only the measured tc decode default, the default-off sparse prefill, the default-off inexact tc softmax
-        // switches and the LoRA arm itself are off; the policy accepts them
+        // only the KV8-only tc softmax switches and the LoRA arm itself are off; the policy accepts them
         let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
-        assert_eq!(offs, ["tc_decode_attn", "sparse_prefill", "attn_proj_plain", "tc_exp2", "tc_lazy_rescale"]);
+        assert_eq!(offs, ["attn_proj_plain", "tc_exp2", "tc_lazy_rescale"]);
         assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty());
     }
 
@@ -982,10 +1124,12 @@ mod tests {
         ] {
             assert_eq!(off(&r, id), (OffKind::OptOut, why.to_string()), "{id}");
         }
-        // INK_NO_TC_ATTN takes TC decode with it even if INK_TC_ATTN_DEC asks for it, and the report names that switch:
-        // it opts out of tensor-core attention, prefill and decode alike
-        i.env.tc_attn_dec = true;
-        assert_eq!(off(&report(&i), "tc_decode_attn"), (OffKind::OptOut, "INK_NO_TC_ATTN".into()));
+        // INK_NO_TC_ATTN takes TC decode with it, and the report names that switch: it opts out of tensor-core
+        // attention, prefill and decode alike
+        assert_eq!(off(&r, "tc_decode_attn"), (OffKind::OptOut, "INK_NO_TC_ATTN".into()));
+        // with both switches set, the one naming decode is reported
+        i.env.tc_attn_dec_off = true;
+        assert_eq!(off(&report(&i), "tc_decode_attn"), (OffKind::OptOut, "INK_TC_ATTN_DEC=0".into()));
     }
 
     #[test]
@@ -1019,20 +1163,25 @@ mod tests {
     fn gates_agree_with_the_engine_predicates() {
         for bits in 0u32..32 {
             let b = |n: u32| bits & (1 << n) != 0;
-            let (hgemm, exact, no_tc, kv8, dec) = (b(0), b(1), b(2), b(3), b(4));
+            let (hgemm, exact, no_tc, kv8, dec_off) = (b(0), b(1), b(2), b(3), b(4));
             assert_eq!(tc_prefill_attn_gate(hgemm, exact, no_tc).is_on(), crate::engine::prefill_tc_attn(hgemm, exact, no_tc));
             assert_eq!(
-                tc_decode_attn_gate(hgemm, exact, no_tc, dec).is_on(),
-                crate::engine::prefill_tc_attn(hgemm, exact, no_tc) && dec,
+                tc_decode_attn_gate(hgemm, exact, no_tc, dec_off).is_on(),
+                crate::engine::prefill_tc_attn(hgemm, exact, no_tc) && !dec_off,
                 "the cache format (kv8={kv8}) no longer enters the decode gate"
             );
             assert_eq!(hgemm_gate(b(0), b(1), b(2)).is_on(), crate::engine::Engine::resolve_effective_hgemm(b(0), b(1), b(2)));
             // `ArithKnobs::split_attn` derives from the decode gate, the same for every cache format
-            let set = |name: &str| (name == "INK_NO_TC_ATTN" && no_tc) || (name == "INK_TC_ATTN_DEC" && dec);
+            let get = |name: &str| match name {
+                "INK_NO_TC_ATTN" => no_tc.then(|| "1".to_string()),
+                "INK_TC_ATTN_DEC" => dec_off.then(|| "0".to_string()),
+                _ => None,
+            };
             assert_eq!(
-                crate::engine::split_attn(hgemm, exact, set),
-                crate::engine::prefill_tc_attn(hgemm, exact, no_tc) && !dec
+                crate::engine::split_attn(hgemm, exact, get),
+                crate::engine::prefill_tc_attn(hgemm, exact, no_tc) && dec_off
             );
+            assert_eq!(crate::engine::tc_dec_attn(hgemm, exact, get), tc_decode_attn_gate(hgemm, exact, no_tc, dec_off).is_on());
         }
     }
 
@@ -1061,10 +1210,11 @@ mod tests {
         assert_eq!(j["paths"]["sparse_topk"]["kind"], "mode");
         assert_eq!(j["paths"]["tc_attn_row_blocks"]["kind"], "missing");
         assert_eq!(j["paths"]["tc_prefill_attn"]["on"], true);
-        assert_eq!(j["off"], 6);
-        assert_eq!(j["unaccepted"], serde_json::json!(["tc_attn_row_blocks", "sparse_topk"]));
+        assert_eq!(j["paths"]["sparse_prefill"]["kind"], "mode");
+        assert_eq!(j["off"], 5);
+        assert_eq!(j["unaccepted"], serde_json::json!(["tc_attn_row_blocks", "sparse_topk", "sparse_prefill"]));
         let lines = r.log_lines(&policy);
-        assert!(lines[0].contains("6 off, 2 off without an opt-out"), "{}", lines[0]);
+        assert!(lines[0].contains("5 off, 3 off without an opt-out"), "{}", lines[0]);
         assert!(lines.iter().any(|l| l.contains("!! OFF  sparse_topk") && l.contains("--full-attn-budget")), "{lines:?}");
         assert!(lines.last().unwrap().contains("WARNING") && lines.last().unwrap().contains("sparse_topk"));
     }
