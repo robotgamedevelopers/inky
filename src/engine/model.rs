@@ -168,9 +168,10 @@ impl PreparedModel {
         } else {
             0
         };
-        let on = super::switches::env;
-        let (tc_exp2, tc_lazy) = (on("INK_TC_EXP2"), on("INK_TC_LAZY_RESCALE"));
-        if !kv8 && (tc_exp2 || tc_lazy) {
+        let reorderings = ["INK_TC_EXP2", "INK_TC_LAZY_RESCALE"];
+        let [tc_exp2, tc_lazy] = reorderings.map(super::switches::env);
+        let asked = |name: &&str| std::env::var(name).is_ok_and(|v| v == "1");
+        if !kv8 && reorderings.iter().any(asked) {
             eprintln!("[inky] tensor-core prefill softmax reordering refused: KV8 only (--kv8); this cache keeps the exact order");
         }
         let kv_header = if kv4 {

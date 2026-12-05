@@ -12918,7 +12918,7 @@ pub const ATT_TG_ROWS: usize = 4;
 pub const TC_ATT_TG_ROWS: usize = 16;
 
 /// Shader defines for the two reorderings of the tensor-core prefill softmax (`tc_softmax_row` in `prefill.metal`),
-/// each its own developer switch, both off by default: `INK_TC_EXP2` (`TC_ATT_EXP2`: scores in log2 units, `exp2`
+/// each its own switch (defaults in `engine::switches`, `=0` opts out): `INK_TC_EXP2` (`TC_ATT_EXP2`: scores in log2 units, `exp2`
 /// for `exp`) and `INK_TC_LAZY_RESCALE` (`TC_ATT_LAZY_RESCALE`: a row's reference max moves only when the tile max
 /// passes it by more than 8). They change the order of float operations, so they apply under `--kv8` only, which
 /// promises no bits; the tensor-core prefill kernels never run in `--exact` (`prefill_tc_attn`).
