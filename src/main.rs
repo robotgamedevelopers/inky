@@ -860,6 +860,7 @@ fn parse_serve(
         pl_row_cost: prompt_lookup::DEFAULT_ROW_COST,
         full_attn_budget: None,
         sparse_topk: Some(USER_DEFAULT_SPARSE_TOPK),
+        no_sparse_topk: false,
         sparse_anchors: USER_DEFAULT_SPARSE_ANCHORS,
         sparse_min_ctx: engine::SPARSE_DEFAULT_MIN_CTX,
         kv_stitch: true,
@@ -985,6 +986,7 @@ fn parse_serve(
         o.kv4 = true;
         o.kv8 = false;
     }
+    o.no_sparse_topk = explicit_sparse_topk == Some(None);
     match explicit_sparse_topk {
         Some(Some(k)) => {
             o.sparse_topk = Some(k);
@@ -999,7 +1001,7 @@ fn parse_serve(
             }
         }
         None => {
-            if engine::fast_paths::default_sparse_topk_dropped_by(explicit_exact, o.full_attn_budget.is_some()).is_some() {
+            if engine::fast_paths::default_sparse_topk_dropped_by(explicit_exact, o.full_attn_budget.is_some(), o.kv8).is_some() {
                 o.sparse_topk = None;
                 if !sparse_anchors_set {
                     o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
@@ -2736,6 +2738,10 @@ mod cli_tests {
 
         let cases: &[(&[&str], (Option<usize>, usize, usize))] = &[
             (&[], (Some(def_k), def_a, def_m)),
+            (&["--kv8"], (None, engine::SPARSE_DEFAULT_ANCHORS, 0)),
+            (&["--kv8", "--sparse-topk", "128"], (Some(128), def_a, def_m)),
+            (&["--sparse-topk", "64", "--kv8", "--sparse-anchors", "2", "--sparse-min-ctx", "1024"], (Some(64), 2, 1024)),
+            (&["--kv8", "--sparse-topk", "128", "--no-sparse-topk"], (None, engine::SPARSE_DEFAULT_ANCHORS, 0)),
             (&["--sparse-topk", "128"], (Some(128), def_a, def_m)),
             (&["--sparse-topk", "64"], (Some(64), def_a, def_m)),
             (&["--sparse-anchors", "8"], (Some(def_k), 8, def_m)),
@@ -2768,6 +2774,10 @@ mod cli_tests {
             }
         }
 
+        assert!(!serve_args(&["--kv8"]).unwrap().no_sparse_topk);
+        assert!(serve_args(&["--no-sparse-topk", "--kv8"]).unwrap().no_sparse_topk);
+        assert!(!serve_args(&["--no-sparse-topk", "--kv8", "--sparse-topk", "128"]).unwrap().no_sparse_topk);
+
         let dspark_sv = serve_args(&["--dspark", "mtp.gguf"]).unwrap();
         assert_eq!(
             (dspark_sv.sparse_topk, dspark_sv.sparse_anchors, dspark_sv.sparse_min_ctx),
@@ -2780,7 +2790,7 @@ mod cli_tests {
         );
 
         // Passing --sparse-anchors or --sparse-min-ctx when sparse is disabled fails closed:
-        for dis in [&["--no-sparse-topk"][..], &["--exact"][..], &["--full-attn-budget", "1024"][..]] {
+        for dis in [&["--no-sparse-topk"][..], &["--kv8"][..], &["--exact"][..], &["--full-attn-budget", "1024"][..]] {
             for tail in [&["--sparse-anchors", "4"][..], &["--sparse-min-ctx", "0"][..]] {
                 let mut sv_flags = dis.to_vec();
                 sv_flags.extend_from_slice(tail);
@@ -2987,7 +2997,9 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
             }
         }
         None => {
-            if explicit_exact || o.kv_disk || o.full_attn_budget.is_some() {
+            if o.kv_disk
+                || engine::fast_paths::default_sparse_topk_dropped_by(o.exact, o.full_attn_budget.is_some(), o.kv8).is_some()
+            {
                 o.sparse_topk = None;
                 if !sparse_anchors_set {
                     o.sparse_anchors = engine::SPARSE_DEFAULT_ANCHORS;
