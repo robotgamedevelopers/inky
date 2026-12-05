@@ -87,13 +87,34 @@ pub const fn tc_prefill_attn_gate(hgemm: bool, exact: bool, no_tc_attn_env: bool
     }
 }
 
-/// Tensor-core decode attention (`k_attn_tc_dec`, `_solo`, `k_attn_tc_grp_dec`, `k_attn_tc_sparse_dec`): opt-in
-/// `INK_TC_ATTN_DEC`, every cache format (FP16, KV4, KV8).
-pub const fn tc_decode_attn_gate(hgemm: bool, exact: bool, no_tc_attn_env: bool, tc_attn_dec_env: bool) -> Gate {
-    if !tc_attn_dec_env {
-        return Gate::Off(OffKind::Default, "off by default (measured slower at 32-64 lanes); INK_TC_ATTN_DEC=1 opts in");
+/// Tensor-core decode attention (`k_attn_tc_dec`, `_solo`, `k_attn_tc_grp_dec`, `k_attn_tc_sparse_dec`): on by
+/// default for every cache format (FP16, KV4, KV8) since #268's M5 W24 control (+6.2% decode rows/s over the
+/// simdgroup KV8 decode). `INK_TC_ATTN_DEC=0` is the explicit opt-out; `INK_NO_TC_ATTN` opts out of tensor-core
+/// attention as a whole, prefill and decode alike.
+pub const fn tc_decode_attn_gate(hgemm: bool, exact: bool, no_tc_attn_env: bool, tc_attn_dec_off_env: bool) -> Gate {
+    if tc_attn_dec_off_env {
+        return Gate::Off(OffKind::OptOut, "INK_TC_ATTN_DEC=0");
     }
-    tc_prefill_attn_gate(hgemm, exact, no_tc_attn_env)
+    if !hgemm {
+        Gate::Off(OffKind::Mode, "the fp16 path is off (hgemm)")
+    } else if exact {
+        Gate::Off(OffKind::Mode, "--exact: decode attention stays on the deterministic simdgroup kernels")
+    } else if no_tc_attn_env {
+        Gate::Off(OffKind::OptOut, "INK_NO_TC_ATTN")
+    } else {
+        Gate::On
+    }
+}
+
+/// An on-by-default switch's explicit opt-out: the variable set to `0` (surrounding blanks ignored). Unset, empty
+/// or any other value leaves the path on.
+pub fn opted_out(v: Option<&str>) -> bool {
+    v.is_some_and(|v| v.trim() == "0")
+}
+
+/// `INK_TC_ATTN_DEC=0` in the process environment (the engine reads it at step time).
+pub fn tc_attn_dec_off_from_process() -> bool {
+    opted_out(std::env::var("INK_TC_ATTN_DEC").ok().as_deref())
 }
 
 /// Last-layer tail trim, configuration part. Per step ([`tail_trim_step`]) it also needs a prefill step that is not
@@ -313,7 +334,8 @@ pub struct EnvFlags {
     pub no_tensor: bool,
     pub no_hgemm: bool,
     pub no_tc_attn: bool,
-    pub tc_attn_dec: bool,
+    /// `INK_TC_ATTN_DEC=0`: the explicit opt-out of tensor-core decode attention (on by default).
+    pub tc_attn_dec_off: bool,
     pub old_moe_dec: bool,
     pub old_mixb: bool,
     pub generic_moe: bool,
@@ -335,7 +357,7 @@ impl EnvFlags {
             no_tensor: get("INK_NO_TENSOR").is_some(),
             no_hgemm: get("INK_NO_HGEMM").is_some(),
             no_tc_attn: get("INK_NO_TC_ATTN").is_some(),
-            tc_attn_dec: get("INK_TC_ATTN_DEC").is_some(),
+            tc_attn_dec_off: opted_out(get("INK_TC_ATTN_DEC").as_deref()),
             old_moe_dec: get("INK_OLD_MOE_DEC").is_some(),
             old_mixb: get("INK_OLD_MIXB").is_some(),
             generic_moe: truthy(get("INK_GENERIC_MOE")),
@@ -530,7 +552,7 @@ pub fn report(i: &Inputs) -> Report {
     paths.push(path(
         "tc_decode_attn",
         "tensor-core decode attention",
-        tc_decode_attn_gate(i.hgemm, i.exact, env.no_tc_attn, env.tc_attn_dec),
+        tc_decode_attn_gate(i.hgemm, i.exact, env.no_tc_attn, env.tc_attn_dec_off),
     ));
     paths.push(path("tail_trim", "last-layer tail trim (prefill, one or many spans)", tail_trim_gate(i.hgemm, i.tail)));
     paths.push(path("sep_comb", "separate split-attention combine", sep_comb_gate(i.sep_comb)));
@@ -746,10 +768,11 @@ mod tests {
     }
 
     #[test]
-    fn serve_default_keeps_every_path_but_measured_tc_decode() {
+    fn serve_default_keeps_every_path_on() {
         let r = report(&Inputs::serve_default());
+        assert!(on(&r, "tc_decode_attn"), "tensor-core decode attention is on by default (#268)");
         let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
-        assert_eq!(offs, ["tc_decode_attn", "sparse_prefill", "tc_exp2", "tc_lazy_rescale"]);
+        assert_eq!(offs, ["sparse_prefill", "tc_exp2", "tc_lazy_rescale"]);
         for id in offs {
             assert_eq!(off(&r, id).0, OffKind::Default, "{id}");
         }
@@ -775,19 +798,25 @@ mod tests {
     }
 
     #[test]
-    fn kv8_keeps_tc_prefill_and_takes_tc_decode_when_asked_for() {
-        let mut i = Inputs::serve_default();
-        i.kv8 = true;
-        let r = report(&i);
-        assert!(on(&r, "tc_prefill_attn"), "#234: KV8 prefill is on the tensor cores");
-        assert_eq!(off(&r, "tc_decode_attn").0, OffKind::Default);
-        i.env.tc_attn_dec = true;
-        let r = report(&i);
-        assert!(on(&r, "tc_decode_attn"), "KV8 has tensor-core decode kernels: INK_TC_ATTN_DEC reaches them");
-        assert!(r.unaccepted(&Policy::default()).is_empty());
-        i.kv8 = false;
-        let r = report(&i);
-        assert!(on(&r, "tc_decode_attn"));
+    fn tc_decode_is_on_by_default_in_every_cache_format_and_zero_opts_out() {
+        for kv8 in [false, true] {
+            let mut i = Inputs::serve_default();
+            i.kv8 = kv8;
+            let r = report(&i);
+            assert!(on(&r, "tc_prefill_attn"), "kv8={kv8}: #234: KV8 prefill is on the tensor cores");
+            assert!(on(&r, "tc_decode_attn"), "kv8={kv8}: every cache format has tensor-core decode kernels");
+            assert!(r.unaccepted(&Policy::default()).is_empty());
+            // INK_TC_ATTN_DEC=0 is a named opt-out the policy accepts; any other value leaves it on
+            i.env = EnvFlags::read(|name| (name == "INK_TC_ATTN_DEC").then(|| "0".to_string()));
+            let r = report(&i);
+            assert_eq!(off(&r, "tc_decode_attn"), (OffKind::OptOut, "INK_TC_ATTN_DEC=0".into()), "kv8={kv8}");
+            assert!(on(&r, "tc_prefill_attn"), "kv8={kv8}: the decode opt-out leaves prefill alone");
+            assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty());
+            for v in ["1", "", "true"] {
+                i.env = EnvFlags::read(|name| (name == "INK_TC_ATTN_DEC").then(|| v.to_string()));
+                assert!(on(&report(&i), "tc_decode_attn"), "kv8={kv8}: INK_TC_ATTN_DEC={v:?}");
+            }
+        }
     }
 
     #[test]
@@ -838,10 +867,12 @@ mod tests {
             assert_eq!(kind, OffKind::Mode, "{id}");
             assert!(why.contains("--exact"), "{id}: {why}");
         }
-        // tc decode stays a measured default, not an --exact loss
-        assert_eq!(off(&r, "tc_decode_attn").0, OffKind::Default);
+        // tc decode is on by default, so --exact turns it off as a mode, like tc prefill
+        let (kind, why) = off(&r, "tc_decode_attn");
+        assert_eq!(kind, OffKind::Mode);
+        assert!(why.contains("--exact"), "{why}");
         let ids: Vec<&str> = r.unaccepted(&Policy::default()).iter().map(|p| p.id).collect();
-        assert_eq!(ids, ["tc_prefill_attn", "sparse_topk", "kv_stitch"]);
+        assert_eq!(ids, ["tc_prefill_attn", "tc_decode_attn", "sparse_topk", "kv_stitch"]);
         let accepted = Policy { require: true, opt_out: ids.iter().map(|s| s.to_string()).collect() };
         assert!(r.unaccepted(&accepted).is_empty());
     }
@@ -866,10 +897,10 @@ mod tests {
         let (kind, why) = off(&r, "attn_proj_plain");
         assert_eq!(kind, OffKind::OptOut);
         assert!(why.contains("INK_LORA"), "{why}");
-        // only the measured tc decode default, the default-off sparse prefill, the default-off inexact tc softmax
-        // switches and the LoRA arm itself are off; the policy accepts them
+        // only the default-off sparse prefill, the default-off inexact tc softmax switches and the LoRA arm itself
+        // are off; the policy accepts them
         let offs: Vec<&str> = r.paths.iter().filter(|p| !p.on).map(|p| p.id).collect();
-        assert_eq!(offs, ["tc_decode_attn", "sparse_prefill", "attn_proj_plain", "tc_exp2", "tc_lazy_rescale"]);
+        assert_eq!(offs, ["sparse_prefill", "attn_proj_plain", "tc_exp2", "tc_lazy_rescale"]);
         assert!(r.unaccepted(&Policy { require: true, opt_out: vec![] }).is_empty());
     }
 
@@ -945,10 +976,12 @@ mod tests {
         ] {
             assert_eq!(off(&r, id), (OffKind::OptOut, why.to_string()), "{id}");
         }
-        // INK_NO_TC_ATTN takes TC decode with it even if INK_TC_ATTN_DEC asks for it, and the report names that switch:
-        // it opts out of tensor-core attention, prefill and decode alike
-        i.env.tc_attn_dec = true;
-        assert_eq!(off(&report(&i), "tc_decode_attn"), (OffKind::OptOut, "INK_NO_TC_ATTN".into()));
+        // INK_NO_TC_ATTN takes TC decode with it, and the report names that switch: it opts out of tensor-core
+        // attention, prefill and decode alike
+        assert_eq!(off(&r, "tc_decode_attn"), (OffKind::OptOut, "INK_NO_TC_ATTN".into()));
+        // with both switches set, the one naming decode is reported
+        i.env.tc_attn_dec_off = true;
+        assert_eq!(off(&report(&i), "tc_decode_attn"), (OffKind::OptOut, "INK_TC_ATTN_DEC=0".into()));
     }
 
     #[test]
@@ -970,20 +1003,23 @@ mod tests {
     fn gates_agree_with_the_engine_predicates() {
         for bits in 0u32..32 {
             let b = |n: u32| bits & (1 << n) != 0;
-            let (hgemm, exact, no_tc, kv8, dec) = (b(0), b(1), b(2), b(3), b(4));
+            let (hgemm, exact, no_tc, kv8, dec_off) = (b(0), b(1), b(2), b(3), b(4));
             assert_eq!(tc_prefill_attn_gate(hgemm, exact, no_tc).is_on(), crate::engine::prefill_tc_attn(hgemm, exact, no_tc));
             assert_eq!(
-                tc_decode_attn_gate(hgemm, exact, no_tc, dec).is_on(),
-                crate::engine::prefill_tc_attn(hgemm, exact, no_tc) && dec,
+                tc_decode_attn_gate(hgemm, exact, no_tc, dec_off).is_on(),
+                crate::engine::prefill_tc_attn(hgemm, exact, no_tc) && !dec_off,
                 "the cache format (kv8={kv8}) no longer enters the decode gate"
             );
             assert_eq!(hgemm_gate(b(0), b(1), b(2)).is_on(), crate::engine::Engine::resolve_effective_hgemm(b(0), b(1), b(2)));
             // `ArithKnobs::split_attn` derives from the decode gate, the same for every cache format
-            let set = |name: &str| (name == "INK_NO_TC_ATTN" && no_tc) || (name == "INK_TC_ATTN_DEC" && dec);
+            let get = |name: &str| {
+                ((name == "INK_NO_TC_ATTN" && no_tc) || (name == "INK_TC_ATTN_DEC" && dec_off)).then(|| "0".to_string())
+            };
             assert_eq!(
-                crate::engine::split_attn(hgemm, exact, set),
-                crate::engine::prefill_tc_attn(hgemm, exact, no_tc) && !dec
+                crate::engine::split_attn(hgemm, exact, get),
+                crate::engine::prefill_tc_attn(hgemm, exact, no_tc) && dec_off
             );
+            assert_eq!(crate::engine::tc_dec_attn(hgemm, exact, get), tc_decode_attn_gate(hgemm, exact, no_tc, dec_off).is_on());
         }
     }
 

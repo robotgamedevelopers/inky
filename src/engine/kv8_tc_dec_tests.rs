@@ -637,13 +637,14 @@ fn kv8_tc_dec_sparse_matches_k_attn_sparse_dec() {
 // ---------------------------------------------------------------------------------------------------------------
 // The real model on the M5: `--kv8` decode with and without `INK_TC_ATTN_DEC`, teacher-forced on one token stream.
 
-/// Sets `INK_TC_ATTN_DEC` while it lives and puts the previous value back on drop.
+/// Sets `INK_TC_ATTN_DEC` to `value` while it lives and puts the previous value back on drop. Tensor-core decode
+/// is on by default, so the simdgroup reference runs under `set("0")`.
 struct TcAttnDecScope(Option<std::ffi::OsString>);
 
 impl TcAttnDecScope {
-    fn set() -> Self {
+    fn set(value: &str) -> Self {
         let previous = std::env::var_os("INK_TC_ATTN_DEC");
-        std::env::set_var("INK_TC_ATTN_DEC", "1");
+        std::env::set_var("INK_TC_ATTN_DEC", value);
         Self(previous)
     }
 }
@@ -698,7 +699,7 @@ fn kv8_tc_dec_real_model_kl_against_simdgroup_decode_on_m5() {
         .and_then(|p| p.into_engine_mode(KvMode::Kv8, ctx))
         .expect("load model in Kv8 mode");
     eng.ensure_batch(eng.chunk);
-    assert!(eng.arith_knobs().split_attn, "the default --kv8 decode runs the simdgroup kernels");
+    assert!(!eng.arith_knobs().split_attn, "the default --kv8 decode runs the tensor-core kernels");
     let tk = crate::tokenizer::Tokenizer::load(&eng.g);
     let base = tk.encode("Explain how unified memory bandwidth and matrix coprocessors interact during transformer decode. ", true);
     let prompt: Vec<u32> = base.iter().copied().cycle().take(6000).collect();
@@ -728,11 +729,16 @@ fn kv8_tc_dec_real_model_kl_against_simdgroup_decode_on_m5() {
         }
         (toks, logits)
     };
-    let (toks, simd) = arm(None);
-    let rerun = arm(Some(&toks)).1;
+    let (toks, simd, rerun) = {
+        let _simd = TcAttnDecScope::set("0");
+        assert!(eng.arith_knobs().split_attn, "INK_TC_ATTN_DEC=0 puts --kv8 decode on the simdgroup kernels");
+        let (toks, simd) = arm(None);
+        let rerun = arm(Some(&toks)).1;
+        (toks, simd, rerun)
+    };
     let tc = {
-        let _tc = TcAttnDecScope::set();
-        assert!(!eng.arith_knobs().split_attn, "INK_TC_ATTN_DEC puts --kv8 decode on the tensor cores");
+        let _tc = TcAttnDecScope::set("1");
+        assert!(!eng.arith_knobs().split_attn, "INK_TC_ATTN_DEC=1 keeps --kv8 decode on the tensor cores");
         arm(Some(&toks)).1
     };
     // the accepted reference pair: the same simdgroup decode after the scalar prefill instead of the tensor-core one

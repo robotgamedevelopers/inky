@@ -4470,7 +4470,8 @@ impl Engine {
             sparse_min_ctx: self.sparse_min_ctx(),
             no_grp_dec: self.no_grp_dec.get(),
             no_grp_moe: self.no_grp_moe.get(),
-            split_attn: split_attn(self.hgemm, self.exact, |name| std::env::var_os(name).is_some()),
+            split_attn: split_attn(self.hgemm, self.exact, env_value),
+            tc_dec: tc_dec_attn(self.hgemm, self.exact, env_value),
             env_override: arith_env_override(|name| std::env::var_os(name).is_some()),
         }
     }
@@ -9225,12 +9226,13 @@ impl Engine {
         let hatt = self.hgemm; // fp16 path: k_attn_h, half q / gate, router on the fp16 FFN input
         // Default prefill attention runs on the tensor cores across FP16, KV4, and KV8; --exact uses the deterministic path.
         let tc_attn = prefill_tc_attn(hatt, self.exact, std::env::var_os("INK_NO_TC_ATTN").is_some());
-        // decode uses the tensor-core kernels only when INK_TC_ATTN_DEC is set, across FP16, KV4, and KV8 alike.
+        // decode attention runs the tensor-core kernels by default too, across FP16, KV4, and KV8 alike
+        // (`INK_TC_ATTN_DEC=0` opts out; `INK_NO_TC_ATTN` and --exact keep it on the simdgroup kernels).
         let tc_dec = fast_paths::tc_decode_attn_gate(
             hatt,
             self.exact,
             std::env::var_os("INK_NO_TC_ATTN").is_some(),
-            std::env::var_os("INK_TC_ATTN_DEC").is_some(),
+            fast_paths::tc_attn_dec_off_from_process(),
         )
         .is_on();
         let (qgh, rth) = (hatt, hatt);
@@ -12672,6 +12674,11 @@ pub struct ArithKnobs {
     /// Prefill attention on the tensor cores while decode attention runs the simdgroup kernels: the two kernel
     /// families agree with themselves and not with each other, so decode does not write prefill's bits.
     pub split_attn: bool,
+    /// Decode attention on the tensor cores (on by default outside `--exact`). The solo and grouped kernels match
+    /// tensor-core prefill to 0 ULP on sealed rows (`tc_attn_cross_kernel_0ulp_m5`), but no whole-step `crosspath`
+    /// gate covers a tensor-core decode step, so it stays out of `CROSSPATH` and `decode_exact_ceiling` is 0 with
+    /// it on, the same as with `split_attn` (mixed steps, seal-reply-kv and grammar fast-forward unchanged).
+    pub tc_dec: bool,
     /// A dev variable that picks another kernel set (`arith_env_override`).
     pub env_override: bool,
 }
@@ -12694,6 +12701,7 @@ impl ArithKnobs {
         no_grp_dec: false,
         no_grp_moe: false,
         split_attn: false,
+        tc_dec: false,
         env_override: false,
     };
 
@@ -12754,12 +12762,28 @@ impl ArithKnobs {
 pub const ARITH_ENV: [&str; 4] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC"];
 
 /// `ArithKnobs::split_attn`: whether prefill and decode attention run on different kernel families: prefill on the
-/// tensor cores while decode stays on the simdgroup kernels (`INK_TC_ATTN_DEC` unset). Every cache format
-/// (FP16, KV4, KV8) has tensor-core decode kernels, so `INK_TC_ATTN_DEC` joins the families for all of them.
-pub fn split_attn(hgemm: bool, exact: bool, set: impl Fn(&str) -> bool) -> bool {
-    let no_tc_attn = set("INK_NO_TC_ATTN");
-    prefill_tc_attn(hgemm, exact, no_tc_attn)
-        && !fast_paths::tc_decode_attn_gate(hgemm, exact, no_tc_attn, set("INK_TC_ATTN_DEC")).is_on()
+/// tensor cores while decode stays on the simdgroup kernels (`INK_TC_ATTN_DEC=0`). Every cache format (FP16, KV4,
+/// KV8) has tensor-core decode kernels, and they are on by default, so by default the families are joined.
+/// `get` reads a variable's value (the process environment in production).
+pub fn split_attn(hgemm: bool, exact: bool, get: impl Fn(&str) -> Option<String>) -> bool {
+    let no_tc_attn = get("INK_NO_TC_ATTN").is_some();
+    prefill_tc_attn(hgemm, exact, no_tc_attn) && !tc_dec_attn(hgemm, exact, &get)
+}
+
+/// `ArithKnobs::tc_dec`: decode attention on the tensor cores (`fast_paths::tc_decode_attn_gate`).
+pub fn tc_dec_attn(hgemm: bool, exact: bool, get: impl Fn(&str) -> Option<String>) -> bool {
+    fast_paths::tc_decode_attn_gate(
+        hgemm,
+        exact,
+        get("INK_NO_TC_ATTN").is_some(),
+        fast_paths::opted_out(get("INK_TC_ATTN_DEC").as_deref()),
+    )
+    .is_on()
+}
+
+/// A variable's value from the process environment, lossy UTF-8 (the `get` argument of [`split_attn`]).
+pub fn env_value(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
 }
 
 pub fn arith_env_override(set: impl Fn(&str) -> bool) -> bool {

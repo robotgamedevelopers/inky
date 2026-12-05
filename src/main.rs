@@ -4857,7 +4857,7 @@ fn defaultgate(o: &Opts) {
     {
         let eng_ex = Engine::load(&o.model, o.ctx);
         assert!(
-            eng_ex.exact && !eng_ex.kv4 && !eng_ex.kv8 && !eng_ex.arith_knobs().split_attn,
+            eng_ex.exact && !eng_ex.kv4 && !eng_ex.kv8 && !eng_ex.arith_knobs().split_attn && !eng_ex.arith_knobs().tc_dec,
             "defaultgate exact reference must run unsplit lossless FP16"
         );
         softcap_c = eng_ex.softcap;
@@ -4916,10 +4916,15 @@ fn defaultgate(o: &Opts) {
     let mut lane_iso_failed = false;
     let mut tol_failed = false;
     let mut vacuous_poison_failed = false;
-    if eng_def.use_mpp && (def_arith != crate::blocks::PrefillArithMode::MppHalfTensorCore || !eng_def.arith_knobs().split_attn) {
+    // prefill attention on the tensor cores: decode joins it there by default (`tc_dec`), or stays on the simdgroup
+    // kernels under `INK_TC_ATTN_DEC=0` (`split_attn`); neither means prefill attention left the tensor cores
+    let def_knobs = eng_def.arith_knobs();
+    if eng_def.use_mpp
+        && (def_arith != crate::blocks::PrefillArithMode::MppHalfTensorCore || !(def_knobs.split_attn || def_knobs.tc_dec))
+    {
         bad.push(format!(
-            "defaultgate candidate on MPP GPU fell back from MppHalfTensorCore to {def_arith:?} (split_attn={})",
-            eng_def.arith_knobs().split_attn
+            "defaultgate candidate on MPP GPU fell back from MppHalfTensorCore to {def_arith:?} (split_attn={}, tc_dec={})",
+            def_knobs.split_attn, def_knobs.tc_dec
         ));
     }
 

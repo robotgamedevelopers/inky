@@ -14662,7 +14662,7 @@ mod tests {
         assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["on"], false);
         assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["kind"], "mode");
         assert_eq!(h["fast_paths"]["paths"]["tc_prefill_attn"]["on"], false);
-        assert_eq!(h["fast_paths"]["unaccepted"], json!(["tc_prefill_attn", "sparse_topk"]));
+        assert_eq!(h["fast_paths"]["unaccepted"], json!(["tc_prefill_attn", "tc_decode_attn", "sparse_topk"]));
         assert_eq!(h["fast_paths"]["require"], false);
     }
 
@@ -14672,11 +14672,10 @@ mod tests {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
         };
-        // the default configuration starts under the requirement: only the measured TC-decode default is off
+        // the default configuration starts under the requirement
         assert!(fast_path_verdict(&crate::engine::fast_paths::report(&i), env(&[("INK_REQUIRE_FAST_PATHS", "1")])).is_ok());
-        // --kv8 with tensor-core decode asked for has its kernels and starts under the requirement too
+        // --kv8 has its tensor-core decode kernels and starts under the requirement too
         i.kv8 = true;
-        i.env.tc_attn_dec = true;
         assert!(fast_path_verdict(&crate::engine::fast_paths::report(&i), env(&[("INK_REQUIRE_FAST_PATHS", "1")])).is_ok());
         // an expert format without specialised decode kernels is a gated path
         i.expert_types = vec![(crate::gguf::T_NV4, crate::gguf::T_NV4)];
@@ -14697,34 +14696,41 @@ mod tests {
         assert!(err.contains("unknown fast path"), "{err}");
     }
 
-    /// `INK_TC_ATTN_DEC=1` puts decode attention on the tensor cores, so prefill and decode share one kernel family
-    /// (`ArithKnobs::split_attn` false). That is an intentional override, not a lost fast path: under
-    /// `INK_REQUIRE_FAST_PATHS=1` serve starts with `tc_decode_attn` on, in every cache format, both variables read
-    /// as strings the way the process environment hands them over.
+    /// Tensor-core decode attention is on by default, so prefill and decode share one kernel family
+    /// (`ArithKnobs::split_attn` false). Under `INK_REQUIRE_FAST_PATHS=1` serve starts in every cache format with
+    /// `tc_decode_attn` on when `INK_TC_ATTN_DEC` is unset or `1`, and with it off when `INK_TC_ATTN_DEC=0`: that is
+    /// a named opt-out the policy accepts. The variables are read as strings, the way the process environment hands
+    /// them over.
     #[test]
-    fn require_fast_paths_takes_tc_decode_as_an_intentional_override() {
-        let vars: &[(&str, &str)] = &[("INK_REQUIRE_FAST_PATHS", "1"), ("INK_TC_ATTN_DEC", "1")];
-        let get = |name: &str| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
-        let set = |name: &str| get(name).is_some();
-        for kv8 in [false, true] {
+    fn require_fast_paths_starts_with_tc_decode_on_by_default_and_accepts_its_opt_out() {
+        for (dec, want_on) in [(None, true), (Some("1"), true), (Some("0"), false)] {
+            let mut vars: Vec<(&str, &str)> = vec![("INK_REQUIRE_FAST_PATHS", "1")];
+            vars.extend(dec.map(|v| ("INK_TC_ATTN_DEC", v)));
+            let get = |name: &str| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+            for kv8 in [false, true] {
+                let mut i = crate::engine::fast_paths::Inputs::serve_default();
+                i.kv8 = kv8;
+                i.env = crate::engine::fast_paths::EnvFlags::read(get);
+                assert_eq!(i.env.tc_attn_dec_off, !want_on, "{dec:?}");
+                assert_eq!(crate::engine::split_attn(i.hgemm, i.exact, get), !want_on, "{dec:?} kv8={kv8}");
+                let (json, lines) = fast_path_verdict(&crate::engine::fast_paths::report(&i), get)
+                    .unwrap_or_else(|(_, e)| panic!("{dec:?} kv8={kv8}: {e}"));
+                assert_eq!(json["require"], true);
+                assert_eq!(json["unaccepted"], json!([]), "{dec:?} kv8={kv8}");
+                assert_eq!(json["paths"]["tc_decode_attn"]["on"], want_on, "{dec:?} kv8={kv8}");
+                if !want_on {
+                    assert_eq!(json["paths"]["tc_decode_attn"]["kind"], "opt_out", "kv8={kv8}");
+                    assert_eq!(json["paths"]["tc_decode_attn"]["reason"], "INK_TC_ATTN_DEC=0", "kv8={kv8}");
+                }
+                assert!(!lines.iter().any(|l| l.contains("!!")), "{dec:?} kv8={kv8}: {lines:?}");
+            }
+            // the requirement still refuses a real loss beside it (the opt-out is not blanket)
             let mut i = crate::engine::fast_paths::Inputs::serve_default();
-            i.kv8 = kv8;
             i.env = crate::engine::fast_paths::EnvFlags::read(get);
-            assert!(i.env.tc_attn_dec);
-            assert!(!crate::engine::split_attn(i.hgemm, i.exact, set), "kv8={kv8}: one attention family");
-            let (json, lines) = fast_path_verdict(&crate::engine::fast_paths::report(&i), get)
-                .unwrap_or_else(|(_, e)| panic!("kv8={kv8}: {e}"));
-            assert_eq!(json["require"], true);
-            assert_eq!(json["unaccepted"], json!([]), "kv8={kv8}");
-            assert_eq!(json["paths"]["tc_decode_attn"]["on"], true, "kv8={kv8}");
-            assert!(!lines.iter().any(|l| l.contains("!!")), "kv8={kv8}: {lines:?}");
+            i.expert_types = vec![(crate::gguf::T_NV4, crate::gguf::T_NV4)];
+            let (_, err) = fast_path_verdict(&crate::engine::fast_paths::report(&i), get).unwrap_err();
+            assert!(err.contains("moe_decode_specialised") && !err.contains("tc_decode_attn"), "{dec:?}: {err}");
         }
-        // the requirement still refuses a real loss beside the override (the escape hatch is not blanket)
-        let mut i = crate::engine::fast_paths::Inputs::serve_default();
-        i.env = crate::engine::fast_paths::EnvFlags::read(get);
-        i.expert_types = vec![(crate::gguf::T_NV4, crate::gguf::T_NV4)];
-        let (_, err) = fast_path_verdict(&crate::engine::fast_paths::report(&i), get).unwrap_err();
-        assert!(err.contains("moe_decode_specialised") && !err.contains("tc_decode_attn"), "{err}");
     }
 
     #[test]
