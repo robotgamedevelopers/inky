@@ -135,6 +135,7 @@ pub(super) struct LiveCounters {
     batched_span_logits_steps: AtomicU64,
     mixed_tail_plans: AtomicU64,
     moe_decode_rg_passes: AtomicU64,
+    parallel_cpu_sample_rows: AtomicU64,
     chunked_decode_steps: AtomicU64,
     mix_wave_dispatches: AtomicU64,
     prefill_span_keeps: AtomicU64,
@@ -197,6 +198,13 @@ impl LiveCounters {
     pub(super) fn set_chunked_decode_steps(&self, n: u64) {
         if self.on() {
             self.chunked_decode_steps.store(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Decode rows drawn on the parallel CPU sampler's threads (`INK_PARALLEL_CPU_SAMPLE`).
+    pub(super) fn add_parallel_cpu_sample_rows(&self, n: u64) {
+        if self.on() && n > 0 {
+            self.parallel_cpu_sample_rows.fetch_add(n, Ordering::Relaxed);
         }
     }
 
@@ -306,6 +314,7 @@ impl LiveCounters {
         put(obj, "batched_span_logits_steps_total", self.batched_span_logits_steps.load(Ordering::Relaxed));
         put(obj, "mixed_tail_plans_total", self.mixed_tail_plans.load(Ordering::Relaxed));
         put(obj, "moe_decode_rg_passes_total", self.moe_decode_rg_passes.load(Ordering::Relaxed));
+        put(obj, "parallel_cpu_sample_rows_total", self.parallel_cpu_sample_rows.load(Ordering::Relaxed));
         put(obj, "chunked_decode_steps_total", self.chunked_decode_steps.load(Ordering::Relaxed));
         put(obj, "mix_wave_dispatches_total", self.mix_wave_dispatches.load(Ordering::Relaxed));
         put(obj, "prefill_span_keeps_total", self.prefill_span_keeps.load(Ordering::Relaxed));

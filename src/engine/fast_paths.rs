@@ -324,6 +324,16 @@ pub const fn chunked_decode_commits_gate(cb_chunk: usize) -> Gate {
     }
 }
 
+/// Parallel CPU sampling (`INK_PARALLEL_CPU_SAMPLE`, on by default): the decode rows of a step that take neither GPU
+/// sampling path draw on scoped threads, each with its own lane's sampler, so the tokens are the serial ones.
+pub const fn parallel_cpu_sample_gate(parallel_cpu_sample: bool) -> Gate {
+    if parallel_cpu_sample {
+        Gate::On
+    } else {
+        Gate::Off(OffKind::OptOut, "INK_PARALLEL_CPU_SAMPLE=0")
+    }
+}
+
 /// Concurrent batched mixer jobs (`k_mix_b_*`).
 pub const fn batched_mix_gate(old_mixb_env: bool) -> Gate {
     if old_mixb_env {
@@ -557,6 +567,8 @@ pub struct EnvFlags {
     pub per_span_logits: bool,
     /// `INK_MIXED_TAIL_TRIM` (default on).
     pub mixed_tail_trim: bool,
+    /// `INK_PARALLEL_CPU_SAMPLE` (default on).
+    pub parallel_cpu_sample: bool,
     /// `INK_CB_CHUNK` layers per decode command buffer ([`cb_chunk_layers`]; unset [`CB_CHUNK_DEFAULT`], `0` off).
     /// A value serve refuses reads as the default here.
     pub cb_chunk: usize,
@@ -591,6 +603,7 @@ impl EnvFlags {
             old_moe_rg: on("INK_OLD_MOE_RG"),
             per_span_logits: on("INK_PER_SPAN_LOGITS"),
             mixed_tail_trim: on("INK_MIXED_TAIL_TRIM"),
+            parallel_cpu_sample: on("INK_PARALLEL_CPU_SAMPLE"),
             cb_chunk: cb_chunk_layers(get("INK_CB_CHUNK").as_deref()).unwrap_or(CB_CHUNK_DEFAULT),
             dec_fixed_cost: on("INK_DEC_FIXED_COST"),
         }
@@ -707,7 +720,7 @@ pub struct Report {
 }
 
 /// Every id the report can carry (`INK_FAST_PATH_OPT_OUT` accepts these).
-pub const IDS: [&str; 30] = [
+pub const IDS: [&str; 31] = [
     "mpp_tensor",
     "hgemm",
     "tc_prefill_attn",
@@ -722,6 +735,7 @@ pub const IDS: [&str; 30] = [
     "grouped_moe_tiles",
     "decode_gemm",
     "batched_mix",
+    "parallel_cpu_sample",
     "chunked_decode_commits",
     "dec_fixed_cost",
     "moe_prefill_specialised",
@@ -847,6 +861,11 @@ pub fn report(i: &Inputs) -> Report {
     paths.push(path("grouped_moe_tiles", "multi-token grouped MoE decode tiles", grouped_moe_tiles_gate(i.no_grp_moe)));
     paths.push(path("decode_gemm", "decode-sized dense fp16 GEMMs", decode_gemm_gate(env.old_moe_dec)));
     paths.push(path("batched_mix", "concurrent batched mixer jobs", batched_mix_gate(env.old_mixb)));
+    paths.push(path(
+        "parallel_cpu_sample",
+        "a step's CPU-sampled decode rows drawn on scoped threads (each lane's own RNG stream)",
+        parallel_cpu_sample_gate(env.parallel_cpu_sample),
+    ));
     paths.push(path(
         "chunked_decode_commits",
         "plain decode steps committed every INK_CB_CHUNK layers (GPU starts while the CPU encodes)",
@@ -1487,6 +1506,16 @@ mod tests {
         assert!(on(&report(&i), "chunked_decode_commits"));
         i.env = EnvFlags::read(|n| (n == "INK_CB_CHUNK").then(|| "0".to_string()));
         assert_eq!(off(&report(&i), "chunked_decode_commits"), (OffKind::OptOut, "INK_CB_CHUNK=0".into()));
+        assert!(report(&i).unaccepted(&Policy::default()).is_empty());
+    }
+
+    #[test]
+    fn parallel_cpu_sample_is_on_by_default_and_opts_out_by_name() {
+        let mut i = Inputs::serve_default();
+        assert!(EnvFlags::default().parallel_cpu_sample, "on by default");
+        assert!(on(&report(&i), "parallel_cpu_sample"));
+        i.env = EnvFlags::read(|n| (n == "INK_PARALLEL_CPU_SAMPLE").then(|| "0".to_string()));
+        assert_eq!(off(&report(&i), "parallel_cpu_sample"), (OffKind::OptOut, "INK_PARALLEL_CPU_SAMPLE=0".into()));
         assert!(report(&i).unaccepted(&Policy::default()).is_empty());
     }
 
