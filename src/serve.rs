@@ -39,7 +39,7 @@ mod live;
 mod step;
 mod think_cap;
 mod timing;
-use live::{LaneView, LiveCounters, StepPhase};
+use live::{classify_surviving_step_phase, LaneView, LiveCounters, StepPhase};
 use block_cache::{
     compute_block_hashes, effective_pf_target, find_prefill_leaders, AdmitBindOutcome, InflightLaneReserve,
     InflightPrefillLane, LaneBlockState, PreparedInflightCohort, ServeBlockCache,
@@ -163,6 +163,9 @@ pub struct ServeOpts {
     /// hard ceiling on a committed Metal GPU step before entering nonterminal pin-hold (`INK_GPU_STEP_TIMEOUT_SECS`,
     /// internal experiment switch; default 30 s)
     pub gpu_step_timeout: Duration,
+    /// piggyback runnable 1-token decode rows onto contended prefill steps (`INK_MIXED_STEPS`, internal switch;
+    /// default on, `INK_MIXED_STEPS=0` opts out)
+    pub mixed_steps: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -3157,8 +3160,50 @@ fn span_exceeds_pool_capacity(pools: &crate::blocks::BlockPools, p0: usize, t: u
     need_blocks > usable(&pools.full) || need_blocks > usable(&pools.window)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn scheduler(
+    eng: &Engine,
+    tk: &Tokenizer,
+    sp: Specials,
+    nlanes: usize,
+    rx: Receiver<Job>,
+    active_lanes: Arc<AtomicUsize>,
+    metrics: &Mutex<Counters>,
+    cache: ServeBlockCache,
+    spill_telemetry: Option<&SpillTelemetry>,
+    stitch_telemetry: Option<&StitchTelemetry>,
+    health: Arc<SchedulerHealth>,
+    live: Arc<LiveCounters>,
+    dspark_rt: Option<&DsparkRuntime>,
+    prefill_share: u32,
+    prefill_step_cap: Option<usize>,
+    #[cfg(test)] admissions: Option<&mut Vec<[crate::scheduler::LaneState; 4]>>,
+) {
+    scheduler_with_mixed(
+        eng,
+        tk,
+        sp,
+        nlanes,
+        rx,
+        active_lanes,
+        metrics,
+        cache,
+        spill_telemetry,
+        stitch_telemetry,
+        health,
+        live,
+        dspark_rt,
+        prefill_share,
+        prefill_step_cap,
+        false,
+        #[cfg(test)]
+        admissions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scheduler_with_mixed(
     eng: &Engine,
     tk: &Tokenizer,
     sp: Specials,
@@ -3174,6 +3219,7 @@ fn scheduler(
     dspark_rt: Option<&DsparkRuntime>,
     prefill_share: u32,
     prefill_step_cap: Option<usize>,
+    mixed_steps: bool,
     #[cfg(test)] mut admissions: Option<&mut Vec<[crate::scheduler::LaneState; 4]>>,
 ) {
     let mut lanes: Vec<LaneS> = (0..nlanes)
@@ -3208,7 +3254,9 @@ fn scheduler(
     });
     let mut prof = StepProf::from_env();
     let vocab_bytes = crate::json_grammar::VocabBytes::from_tokenizer(tk);
-    let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS).with_prefill_share(prefill_share);
+    let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS)
+        .with_prefill_share(prefill_share)
+        .with_mixed_steps(mixed_steps);
     health.record_share(&planner);
     /// Writes the trace's `end` line and drains it to the file however the scheduler returns.
     struct TraceEnd(Option<Arc<dispatch_trace::DispatchTrace>>);
@@ -3860,9 +3908,420 @@ fn scheduler(
                     .or(deferred_by_singleflight[i].then_some(dispatch_trace::WaitReason::Singleflight))
             })
             .collect();
+        let any_runnable_loopcd = lanes
+            .iter()
+            .enumerate()
+            .any(|(i, l)| step_inputs[i].runnable && l.job.as_ref().is_some_and(|a| a.job.loopcd_omega > 0.0));
+        // Speculative verify (`--dspark`, `INK_PROMPT_LOOKUP`) mixes too: a decoder that rides a prefill step decodes
+        // one plain token there, exactly as a verify runtime's `FallbackDecode` step does, and drafts again on the
+        // next decode step (drafts come from the lane's history, so nothing is owed). Verify spans themselves ride
+        // only decode steps.
+        let allow_mixed = mixed_steps && !any_runnable_loopcd;
         let planned_at = Instant::now();
-        let step_plan = step::plan(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK, prefill_step_cap);
+        let step_plan =
+            step::plan_with_mixed(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK, prefill_step_cap, allow_mixed);
         match step_plan {
+            Some(crate::scheduler::ServeStepPlan::Mixed { decode: dec_list, prefill: sp_list }) => {
+                health.begin_step(Instant::now());
+                let mut live_dec: Vec<usize> = Vec::with_capacity(dec_list.len());
+                let mut live_pf: Vec<(usize, usize, usize)> = Vec::with_capacity(sp_list.len());
+                let mut exhausted: Vec<(usize, String)> = Vec::new();
+                let mut exhausted_spans: Vec<(usize, usize, usize)> = Vec::new();
+                let mut impossible: Vec<(usize, String)> = Vec::new();
+                {
+                    let mut pools = eng.block_pool().borrow_mut();
+                    for &i in &dec_list {
+                        let Some(a) = lanes[i].job.as_ref() else { continue };
+                        let pos = a.n_past;
+                        let Some(tok) = a.pending else { continue };
+                        let mut tbl = lanes[i].lane.block_table().borrow_mut();
+                        match cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1) {
+                            Ok(()) => {
+                                eng.on(&lanes[i].lane).set_tokens(pos, &[tok]);
+                                live_dec.push(i);
+                            }
+                            Err(err) => {
+                                if span_exceeds_pool_capacity(&pools, pos, 1) {
+                                    impossible.push((i, err.to_string()));
+                                } else {
+                                    exhausted.push((i, err.to_string()));
+                                    exhausted_spans.push((i, pos, 1));
+                                }
+                            }
+                        }
+                    }
+                    for &(i, p0, t) in &sp_list {
+                        let mut tbl = lanes[i].lane.block_table().borrow_mut();
+                        match cache.ensure_span_blocks(&mut pools, &mut tbl, p0, t) {
+                            Ok(()) => live_pf.push((i, p0, t)),
+                            Err(err) => {
+                                if span_exceeds_pool_capacity(&pools, p0, t) {
+                                    impossible.push((i, err.to_string()));
+                                } else {
+                                    exhausted.push((i, err.to_string()));
+                                    exhausted_spans.push((i, p0, t));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (i, msg) in impossible {
+                    lanes[i].fail(eng, &mut cache, msg, metrics, &mut tick_seq);
+                    planner.on_finish(i);
+                }
+                if !exhausted.is_empty() {
+                    let other_progressing_exists = lanes.iter().enumerate().any(|(j, l)| {
+                        client_gated(j, l, &planner)
+                            || (!dec_list.contains(&j)
+                                && !sp_list.iter().any(|&(k, _, _)| k == j)
+                                && (planner.state(j) == crate::scheduler::LaneState::Restoring
+                                    || cache.has_pending_ikv_stage(j)
+                                    || l.job.as_ref().is_some_and(|a| {
+                                        runnable(j, a, &planner, &cache) && !deferred_by_singleflight[j]
+                                    })))
+                    });
+                    let any_surviving = !live_dec.is_empty() || !live_pf.is_empty();
+                    // Blocks a spill write holds come back when it lands: a lane short of them waits, never fails.
+                    let (mut to_defer, to_fail) = partition_pool_exhausted(
+                        exhausted,
+                        any_surviving,
+                        other_progressing_exists || cache.spill_writes_hold_blocks(),
+                    );
+                    // No lane can step and none can free a block: one gives way. Preempt, do not fail.
+                    for (i, msg) in to_fail {
+                        match preempt_for_pool(
+                            eng,
+                            &mut cache,
+                            &mut lanes,
+                            &mut planner,
+                            &mut queue,
+                            &mut pool_deferred,
+                            metrics,
+                            &mut tick_seq,
+                            &exhausted_spans,
+                        ) {
+                            Some(victim) => {
+                                live.pool_preemptions.fetch_add(1, Ordering::Relaxed);
+                                to_defer.retain(|&d| d != victim);
+                                if victim != i {
+                                    to_defer.push(i);
+                                }
+                            }
+                            None => {
+                                live.pool_victims_failed.fetch_add(1, Ordering::Relaxed);
+                                eprintln!("[serve] lane {i}: {msg} and no lane could be preempted; request failed");
+                                lanes[i].fail(eng, &mut cache, msg, metrics, &mut tick_seq);
+                                planner.on_finish(i);
+                            }
+                        }
+                    }
+                    for i in to_defer {
+                        cache.record_step_deferred_pool_pressure();
+                        let s = cache.stats().step_deferred_pool_pressure;
+                        live.step_pool_deferrals.store(s, Ordering::Relaxed);
+                        metrics.lock().unwrap_or_else(|e| e.into_inner()).step_deferrals = s;
+                        pool_deferred[i] = true;
+                        planner.unserve(i);
+                    }
+                    health.record_defers(&planner);
+                }
+                note_fairness(
+                    |i| lanes.get(i).and_then(|l| l.job.as_ref()),
+                    &step_inputs,
+                    &live_pf,
+                    &live_dec,
+                    &StepWhy {
+                        gates: &gates,
+                        skips: planner.skips(),
+                        pool_deferred: &pool_deferred,
+                        verify: false,
+                        begin: planned_at,
+                        live: &live,
+                    },
+                );
+                let Some(step_phase) = classify_surviving_step_phase(live_dec.len(), live_pf.len()) else {
+                    health.end_step_ok(Instant::now());
+                    for cancelled_i in planner.complete_step() {
+                        if let Some(a) = lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq) {
+                            a.log_cancellation(cancelled_i);
+                        }
+                    }
+                    continue;
+                };
+                let n_dec = live_dec.len();
+                let mut spans: Vec<Span> = Vec::with_capacity(n_dec + live_pf.len());
+                let mut want_logits: Vec<bool> = Vec::with_capacity(n_dec + live_pf.len());
+                for &i in &live_dec {
+                    spans.push(Span { lane: &lanes[i].lane, p0: lanes[i].job.as_ref().unwrap().n_past, t: 1 });
+                    want_logits.push(true);
+                }
+                for &(i, p0, t) in &live_pf {
+                    spans.push(Span { lane: &lanes[i].lane, p0, t });
+                    want_logits.push(p0 + t == lanes[i].job.as_ref().unwrap().pf_end);
+                }
+                let omegas = vec![0.0f32; n_dec];
+                let solo_prefill = n_dec == 0 && live_pf.len() == 1;
+                let began = Instant::now();
+                let cb = eng.gpu.cmd();
+                eng.encode_mixed_logits(&cb, &spans, n_dec, &want_logits, &omegas);
+                if solo_prefill {
+                    let &(i, p0, t) = &live_pf[0];
+                    let l = &lanes[i];
+                    if let Some(a) = l.job.as_ref() {
+                        let next_pos = p0 + t;
+                        if next_pos == a.pf_end && !a.job.out.cancelled() && a.uses_gpu_gumbel() {
+                            eng.encode_gumbel_solo(
+                                &cb,
+                                &l.lane,
+                                next_pos,
+                                a.job.seed,
+                                next_pos,
+                                a.job.temp,
+                                a.think.ban_token(&sp),
+                            );
+                        }
+                    }
+                } else {
+                    let mut gumbels: Vec<crate::engine::GumbelSpan<'_>> = Vec::with_capacity(spans.len());
+                    for (k, &i) in live_dec.iter().enumerate() {
+                        let l = &lanes[i];
+                        if let Some(a) = l.job.as_ref().filter(|a| !a.job.out.cancelled() && a.uses_gpu_gumbel()) {
+                            let next_pos = a.n_past + 1;
+                            gumbels.push(crate::engine::GumbelSpan {
+                                span_idx: k,
+                                lane: &l.lane,
+                                out_index: next_pos,
+                                seed: a.job.seed,
+                                pos: next_pos,
+                                temp: a.job.temp,
+                                ban_tok: a.think.ban_token(&sp),
+                            });
+                        }
+                    }
+                    for (pk, &(i, p0, t)) in live_pf.iter().enumerate() {
+                        let l = &lanes[i];
+                        if let Some(a) = l.job.as_ref() {
+                            let next_pos = p0 + t;
+                            if next_pos == a.pf_end && !a.job.out.cancelled() && a.uses_gpu_gumbel() {
+                                gumbels.push(crate::engine::GumbelSpan {
+                                    span_idx: n_dec + pk,
+                                    lane: &l.lane,
+                                    out_index: next_pos,
+                                    seed: a.job.seed,
+                                    pos: next_pos,
+                                    temp: a.job.temp,
+                                    ban_tok: a.think.ban_token(&sp),
+                                });
+                            }
+                        }
+                    }
+                    eng.encode_gumbel_spans(&cb, &gumbels);
+                }
+                // Decode rows `0..n_dec` AND prompt-ending prefill rows in `b.lg` (`!solo_prefill`) use GPU top-k.
+                let topk = encode_topk_rows(
+                    eng,
+                    &cb,
+                    live_dec
+                        .iter()
+                        .map(|&i| lanes[i].job.as_ref())
+                        .chain(live_pf.iter().map(|&(i, p0, t)| {
+                            lanes[i].job.as_ref().filter(|a| !solo_prefill && p0 + t == a.pf_end)
+                        })),
+                );
+                cb.commit();
+                if let Some(t) = live.dispatch_trace.get() {
+                    t.launch();
+                }
+                let waiting_cancelled =
+                    overlap_host_work_during_gpu(&rx, &mut queue, &lanes, &mut planner, &mut cache, metrics);
+                let stage_name = match step_phase {
+                    StepPhase::Mixed => "mixed",
+                    StepPhase::Decode => "decode",
+                    _ => "prefill",
+                };
+                if let Err(wait_err) =
+                    wait_committed_step_bounded(&cb, stage_name, health.gpu_step_timeout(), Some(&health))
+                {
+                    let surviving_lanes: Vec<usize> =
+                        live_dec.iter().copied().chain(live_pf.iter().map(|&(i, _, _)| i)).collect();
+                    let msg = match wait_err {
+                        GpuWaitError::Terminal(msg) => msg,
+                        GpuWaitError::NonTerminalTimeout(msg) => {
+                            notify_step_lanes_without_reclaim(&lanes, surviving_lanes.iter().copied(), &msg);
+                            match await_terminal_or_worker_shutdown(
+                                &cb,
+                                stage_name,
+                                &rx,
+                                &mut queue,
+                                metrics,
+                                &health,
+                                &msg,
+                                #[cfg(test)]
+                                eng,
+                                #[cfg(test)]
+                                &lanes,
+                            ) {
+                                NonTerminalWaitOutcome::ReachedTerminal => msg,
+                                NonTerminalWaitOutcome::WorkerShutdown => {
+                                    shutdown_with_nonterminal_gpu(
+                                        eng,
+                                        cb,
+                                        stage_name,
+                                        lanes,
+                                        &health,
+                                        &active_lanes,
+                                        metrics,
+                                        &msg,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    };
+                    live.step(step_phase, began.elapsed(), true);
+                    fail_step(
+                        eng,
+                        &mut cache,
+                        &mut lanes,
+                        surviving_lanes.iter().copied(),
+                        msg,
+                        metrics,
+                        &mut tick_seq,
+                    );
+                    let _ = planner.complete_step();
+                    for i in surviving_lanes {
+                        planner.on_finish(i);
+                    }
+                    release_cancelled_waiting(
+                        &waiting_cancelled,
+                        eng,
+                        &mut cache,
+                        &mut lanes,
+                        &mut planner,
+                        metrics,
+                        &mut tick_seq,
+                    );
+                    continue;
+                }
+                eng.commit_sketch_updates_for(&cb);
+                let elapsed = began.elapsed();
+                step::charge(&mut planner, elapsed);
+                live.step(step_phase, elapsed, false);
+                health.record_share(&planner);
+                let pf_tok_sum: usize = live_pf.iter().map(|&(_, _, t)| t).sum();
+                if step_phase == StepPhase::Mixed {
+                    live.mixed_rows(n_dec, pf_tok_sum);
+                }
+                let before_starts = cache.stats().start_points_saved;
+                {
+                    let mut pools = eng.block_pool().borrow_mut();
+                    // `0..n_dec` ONLY: finish_decode_span + seal_decode_block (never on prefill spans `n_dec..`).
+                    for &i in &live_dec {
+                        let l = &mut lanes[i];
+                        let Some(pos) = l.job.as_ref().map(|a| a.n_past) else { continue };
+                        let mut tbl = l.lane.block_table().borrow_mut();
+                        cache.finish_decode_span(&mut pools, &mut tbl, &mut l.blocks, pos);
+                        if let Some(a) = l.job.as_ref().filter(|a| a.track_history) {
+                            cache.seal_decode_block(&mut pools, &tbl, &mut l.blocks, &a.history, pos, || {
+                                eng.on(&l.lane).get_cs()
+                            });
+                        }
+                    }
+                    // `n_dec..` ONLY: finish_prefill_span.
+                    for &(i, p0, t) in &live_pf {
+                        let l = &mut lanes[i];
+                        let Some(a) = l.job.as_ref() else { continue };
+                        let mut tbl = l.lane.block_table().borrow_mut();
+                        cache.finish_prefill_span(&mut pools, &mut tbl, &mut l.blocks, &a.job.toks, p0, t, || {
+                            eng.on(&l.lane).get_cs()
+                        });
+                    }
+                }
+                if cache.stats().start_points_saved > before_starts {
+                    checkpoints_sealed = true;
+                }
+                if pf_tok_sum > 0 {
+                    metrics.lock().unwrap_or_else(|e| e.into_inner()).add_input(pf_tok_sum, RowPhase::PrefillStep);
+                }
+                for (k, &i) in live_dec.iter().enumerate() {
+                    let l = &mut lanes[i];
+                    let Some(a) = l.job.as_mut() else { continue };
+                    a.timing.generation.add(1, elapsed);
+                    if step_phase == StepPhase::Decode {
+                        live.rows(StepPhase::Decode, 1);
+                    }
+                    a.n_past += 1;
+                    a.sync_live_progress();
+                    let pos = a.n_past;
+                    a.job.out.fair("commit_decode", |sched, now| sched.commit_decode(pos, now));
+                    if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
+                        let _ = planner.request_cancel(i);
+                    } else {
+                        let sampled = if a.uses_gpu_gumbel() {
+                            eng.on(&l.lane).sampled_token_at(a.n_past)
+                        } else if topk[k] && a.uses_gpu_topk() {
+                            a.sample_gpu_topk_token(eng, k, &sp, &vocab_bytes)
+                        } else {
+                            a.sample_cpu_token(&eng.span_logits(k), eng.effective_sampler_softcap(k), &sp, &vocab_bytes)
+                        };
+                        match sampled {
+                            Ok(tok) => a.commit_sampled_token_live(tok, &sp, &vocab_bytes, tk.eos, &live),
+                            Err(e) => {
+                                l.fail_sampling(eng, &mut cache, e.into(), metrics, &mut tick_seq);
+                                planner.on_finish(i);
+                            }
+                        }
+                    }
+                }
+                for (pk, &(i, p0, t)) in live_pf.iter().enumerate() {
+                    let span_idx = n_dec + pk;
+                    let l = &mut lanes[i];
+                    let Some(a) = l.job.as_mut() else { continue };
+                    let prompt_len = a.prompt_tokens();
+                    a.timing.prefill.add_span(p0, t, prompt_len, elapsed);
+                    a.n_past = p0 + t;
+                    a.sync_live_progress();
+                    let (pos, rows) = (a.n_past, t);
+                    a.job.out.fair("commit_prefill", |sched, now| sched.commit_prefill(rows, pos, now));
+                    if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
+                        let _ = planner.request_cancel(i);
+                        continue;
+                    }
+                    if a.n_past == a.pf_end {
+                        let sampled = if a.uses_gpu_gumbel() {
+                            eng.on(&l.lane).sampled_token_at(a.n_past)
+                        } else if topk[span_idx] && a.uses_gpu_topk() {
+                            a.sample_gpu_topk_token(eng, span_idx, &sp, &vocab_bytes)
+                        } else {
+                            let lg = if solo_prefill { eng.logits() } else { eng.span_logits(span_idx) };
+                            a.sample_cpu_token(&lg, eng.effective_sampler_softcap(span_idx), &sp, &vocab_bytes)
+                        };
+                        match sampled {
+                            Ok(tok) => a.commit_sampled_token_live(tok, &sp, &vocab_bytes, tk.eos, &live),
+                            Err(e) => {
+                                l.fail_sampling(eng, &mut cache, e.into(), metrics, &mut tick_seq);
+                                planner.on_finish(i);
+                            }
+                        }
+                    } else if a.job.out.send(Ev::Alive).is_err() {
+                        let _ = planner.request_cancel(i);
+                    }
+                }
+                for cancelled_i in planner.complete_step() {
+                    if let Some(a) = lanes[cancelled_i].release_job(eng, &mut cache, metrics, &mut tick_seq) {
+                        a.log_cancellation(cancelled_i);
+                    }
+                }
+                release_cancelled_waiting(
+                    &waiting_cancelled,
+                    eng,
+                    &mut cache,
+                    &mut lanes,
+                    &mut planner,
+                    metrics,
+                    &mut tick_seq,
+                );
+            }
             Some(crate::scheduler::ServeStepPlan::Prefill(sp_list)) => {
                 health.begin_step(Instant::now());
                 let mut live_sp: Vec<(usize, usize, usize)> = Vec::with_capacity(sp_list.len());
@@ -4000,10 +4459,9 @@ fn scheduler(
                         }
                     }
                 }
-                // A solo prefill's logits row is `ar.logits`, not `b.lg`: it keeps the CPU scan.
-                // MERGE SEAM with rowan/mixed-steps (Emma Gemini's review): once a step mixes decode rows into this
-                // prefill arm, this filter must also select the decode rows (k < n_dec), not only rows ending a
-                // prefill (`p0 + t == a.pf_end`), or those decode rows silently lose the GPU top-k path.
+                // A solo prefill's logits row is `ar.logits`, not `b.lg`: it keeps the CPU scan. This arm has no decode
+                // rows: a step that mixes them in (`INK_MIXED_STEPS`) runs the `Mixed` arm, whose top-k filter also
+                // selects every decode row (k < n_dec), so those rows keep the GPU top-k path.
                 let topk = encode_topk_rows(
                     eng,
                     &cb,
@@ -5334,11 +5792,12 @@ fn note_fairness<'l>(
     why: &StepWhy<'_>,
 ) {
     let mut ready: Vec<dispatch_trace::Ready> = Vec::new();
-    let mut dispatched: Vec<(usize, u64)> = Vec::new();
+    let mut dispatched: Vec<(usize, u64, dispatch_trace::LaneStepKind)> = Vec::new();
     for (i, inp) in inputs.iter().enumerate() {
         let Some(active) = job(i) else { continue };
         let prefill_span = prefill.iter().find(|sp| sp.0 == i).map(|&(_, p0, t)| (p0, t));
         let in_decode = decode.contains(&i);
+        debug_assert!(!(prefill_span.is_some() && in_decode));
         let has_work = crate::scheduler::ServeLaneInput { runnable: true, ..*inp };
         if has_work.needs_prefill() || has_work.needs_decode() {
             ready.push(dispatch_trace::Ready {
@@ -5349,7 +5808,14 @@ fn note_fairness<'l>(
             });
         }
         if prefill_span.is_some() || in_decode {
-            dispatched.push((i, active.job.seq));
+            let lkind = if why.verify {
+                dispatch_trace::LaneStepKind::Verify
+            } else if prefill_span.is_some() {
+                dispatch_trace::LaneStepKind::Prefill
+            } else {
+                dispatch_trace::LaneStepKind::Decode
+            };
+            dispatched.push((i, active.job.seq, lkind));
         }
         let n_past = active.n_past;
         let pf_end = active.pf_end;
@@ -5389,7 +5855,8 @@ fn note_fairness<'l>(
         let kind = match (why.verify, prefill.is_empty(), decode.is_empty()) {
             (_, true, true) => "none",
             (true, _, _) => "verify",
-            (false, false, _) => "prefill",
+            (false, false, false) => "mixed",
+            (false, false, true) => "prefill",
             (false, true, false) => "decode",
         };
         trace.step(why.live.dispatch.steps(), kind, why.begin, ready.len(), &dispatched, &skipped);
@@ -7026,7 +7493,11 @@ fn fast_path_startup(
     o: &ServeOpts,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<(serde_json::Value, Vec<String>), (Vec<String>, String)> {
-    let inputs = eng.fast_path_inputs(o.kv_stitch);
+    let mut inputs = eng.fast_path_inputs(o.kv_stitch);
+    inputs.serve = crate::engine::fast_paths::ServeFlags {
+        mixed_steps: o.mixed_steps,
+        spec_verify: o.dspark.is_some() || o.prompt_lookup,
+    };
     fast_path_verdict(&crate::engine::fast_paths::report(&inputs), get)
 }
 
@@ -10714,7 +11185,10 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     if o.gpu_step_timeout != DEFAULT_GPU_STEP_TIMEOUT {
         eprintln!("[serve] GPU step timeout {} s (INK_GPU_STEP_TIMEOUT_SECS)", o.gpu_step_timeout.as_secs());
     }
-    scheduler(
+    if !o.mixed_steps {
+        eprintln!("[serve] mixed prefill+decode steps off (INK_MIXED_STEPS=0)");
+    }
+    scheduler_with_mixed(
         &eng,
         &tk,
         sp,
@@ -10730,6 +11204,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         dspark_rt.as_ref(),
         o.prefill_share,
         o.prefill_step_cap,
+        o.mixed_steps,
         #[cfg(test)]
         None,
     );
@@ -10817,6 +11292,7 @@ mod tests {
             let (prefill, decode) = match &plan {
                 crate::scheduler::ServeStepPlan::Prefill(sp) => (sp.clone(), Vec::new()),
                 crate::scheduler::ServeStepPlan::Decode(d) => (Vec::new(), d.clone()),
+                crate::scheduler::ServeStepPlan::Mixed { decode, prefill } => (prefill.clone(), decode.clone()),
             };
             let why = StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: false, begin: planned_at, live: &live };
             note_fairness(|i| lanes.get(i), &inputs, &prefill, &decode, &why);
@@ -17090,6 +17566,7 @@ mod tests {
                         }
                     }
                 }
+                ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
             }
             let _ = planner.complete_step();
         }
@@ -17109,6 +17586,162 @@ mod tests {
         assert!(cx.metrics.lock().unwrap().admit_deferrals >= 1);
         assert!(cache.stats().evictions_pool_pressure >= 1);
         cache.shutdown(&mut pools);
+    }
+
+    /// Mixed steps end to end on the real engine (`INK_MIXED_STEPS`): one lane decodes 48 greedy tokens while two
+    /// 3,000-token prompts arrive and prefill under a 256-token contended cap, so the decoder rides mixed steps for
+    /// most of its reply. The same jobs run with mixing off and on, in `--exact` (fp16 K/V) and `--kv8` (the served
+    /// default). Every request's tokens must match the run without mixing, and the run with it must have mixed.
+    #[test]
+    #[ignore = "requires local Inkling-2-Mini GGUF model on Metal GPU (M5)"]
+    fn serve_mixed_steps_match_homogeneous_steps_token_for_token_on_m5() {
+        let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+        assert!(std::path::Path::new(&model).exists(), "model not found at {model}");
+        let run = |kv8: bool, mixed: bool, pl: bool| -> (Vec<Vec<u32>>, u64, u64) {
+            crate::engine::EXACT.store(!kv8, Ordering::Relaxed);
+            crate::engine::KV8.store(kv8, Ordering::Relaxed);
+            crate::engine::KV4.store(false, Ordering::Relaxed);
+            let eng = Engine::load(&model, 8192);
+            crate::engine::EXACT.store(false, Ordering::Relaxed);
+            crate::engine::KV8.store(false, Ordering::Relaxed);
+            eng.ensure_batch(eng.chunk);
+            eng.ensure_dbatch(4);
+            eng.init_serve_block_pools(4u64 << 30, 4);
+            let tk = Tokenizer::load(&eng.g);
+            let sp = Specials {
+                msg_user: special(&tk, "<|message_user|>"),
+                msg_model: special(&tk, "<|message_model|>"),
+                msg_system: special(&tk, "<|message_system|>"),
+                msg_tool: special(&tk, "<|message_tool|>"),
+                c_text: special(&tk, "<|content_text|>"),
+                c_think: special(&tk, "<|content_thinking|>"),
+                c_xml: special(&tk, "<|content_xml|>"),
+                c_tool: special(&tk, "<|content_invoke_tool_json|>"),
+                end: special(&tk, "<|end_message|>"),
+                end_sampling: special(&tk, "<|content_model_end_sampling|>"),
+                endoftext: tk.endoftext(),
+            };
+            let prompt = |text: &str, len: usize| -> Vec<u32> {
+                let base = tk.encode(text, false);
+                let mut toks = vec![sp.msg_user, sp.c_text];
+                while toks.len() < len {
+                    toks.extend_from_slice(&base);
+                }
+                toks.truncate(len);
+                toks.extend_from_slice(&[sp.end, sp.msg_model, sp.c_text]);
+                toks
+            };
+            let short = prompt("Write a short story about a lighthouse keeper who counts ships. ", 200);
+            let long_a = prompt("Explain how a block table maps token positions to cache slots, step by step. ", 3000);
+            let long_b = prompt("List the invariants of a starvation-bounded scheduler and why each one holds. ", 3000);
+            let (jtx, jrx) = channel::<Job>();
+            let client = std::thread::spawn(move || {
+                let admission = AdmissionGate::new(4, 4, Duration::from_secs(5));
+                let job = |seq: u64, toks: Vec<u32>, n: usize| {
+                    let (out, events) = job_events();
+                    let job =
+                        Job::new(seq, Instant::now(), toks, n, 0.0, 0, 1.0, 1, 0, 0.0, 0, out, admission.try_acquire().unwrap());
+                    (job, events)
+                };
+                let collect = |events: &JobEvents, first: Vec<u32>| -> Vec<u32> {
+                    let mut toks = first;
+                    loop {
+                        match events.recv_timeout(Duration::from_secs(300)).unwrap() {
+                            Ev::Tok(t) => toks.push(t),
+                            Ev::Alive => {}
+                            Ev::Done { .. } => return toks,
+                            Ev::Err(e) | Ev::Failed(e) => panic!("request failed: {e}"),
+                        }
+                    }
+                };
+                let (j0, e0) = job(1, short, 48);
+                jtx.send(j0).unwrap();
+                // The decoder is decoding before the prefills arrive.
+                let mut first = Vec::new();
+                while first.len() < 2 {
+                    match e0.recv_timeout(Duration::from_secs(300)).unwrap() {
+                        Ev::Tok(t) => first.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { .. } => panic!("request 1 ended before the prefills arrived"),
+                        Ev::Err(e) | Ev::Failed(e) => panic!("request 1 failed: {e}"),
+                    }
+                }
+                let (j1, e1) = job(2, long_a, 8);
+                let (j2, e2) = job(3, long_b, 8);
+                jtx.send(j1).unwrap();
+                jtx.send(j2).unwrap();
+                let t0 = collect(&e0, first);
+                let t1 = collect(&e1, Vec::new());
+                let t2 = collect(&e2, Vec::new());
+                drop(jtx);
+                vec![t0, t1, t2]
+            });
+            let live = Arc::new(LiveCounters::default());
+            live.enable();
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            // `INK_PROMPT_LOOKUP` (the default verify runtime): riders decode one plain token in a mixed step
+            let pl_tel = Arc::new(PromptLookupTelemetry::new());
+            let pl_rt = DsparkRuntime {
+                drafter: None,
+                draft_k: 4,
+                telemetry: Arc::new(DsparkTelemetry::with_prompt_lookup(4, Some(pl_tel.clone()))),
+                prompt_lookup: Some(pl_tel),
+                pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
+            };
+            scheduler_with_mixed(
+                &eng,
+                &tk,
+                sp,
+                4,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                Arc::new(SchedulerHealth::new(Instant::now())),
+                live.clone(),
+                pl.then_some(&pl_rt),
+                step::SERVE_PREFILL_SHARE,
+                Some(256),
+                mixed,
+                None,
+            );
+            let toks = client.join().unwrap();
+            let mut snap = serde_json::Map::new();
+            live.insert_steps(&mut snap);
+            let rows = |k: &str| snap.get(k).and_then(Value::as_u64).unwrap_or(0);
+            (toks, rows("mixed_decode_rows_total"), rows("mixed_prefill_rows_total"))
+        };
+        for kv8 in [false, true] {
+            let mode = if kv8 { "kv8" } else { "exact" };
+            let (off, off_dec, _) = run(kv8, false, false);
+            let (on, on_dec, on_pf) = run(kv8, true, false);
+            eprintln!("[mixed_serve_m5] {mode}: mixed decode rows {on_dec}, mixed prefill rows {on_pf}; off {off:?}; on {on:?}");
+            assert_eq!(off_dec, 0, "{mode}: mixing off must run no mixed step");
+            assert!(on_dec >= 16 && on_pf >= 4096, "{mode}: the decoder must ride mixed steps ({on_dec} rows, {on_pf} prefill rows)");
+            assert_eq!(off[0].len(), 48, "{mode}: the decoder's reply");
+            for (k, (a, b)) in off.iter().zip(&on).enumerate() {
+                assert_eq!(a, b, "{mode}: request {} tokens differ with mixed steps", k + 1);
+            }
+        }
+        // Mixed steps under prompt lookup, against prompt lookup with separate steps. In `--exact` a verified token
+        // is the decoded token bit for bit, so the replies must match; under `--kv8` the verify rows write K/V
+        // through other kernels, so which tokens were verified (it moves with the step plan) may move later tokens:
+        // that arm checks only that the decoder rode the prefill.
+        for kv8 in [false, true] {
+            let mode = if kv8 { "kv8" } else { "exact" };
+            let (sep, sep_dec, _) = run(kv8, false, true);
+            let (mix, mix_dec, mix_pf) = run(kv8, true, true);
+            eprintln!("[mixed_serve_m5] prompt lookup {mode}: mixed decode rows {mix_dec}, prefill rows {mix_pf}; separate {sep:?}; mixed {mix:?}");
+            assert_eq!(sep_dec, 0, "{mode}: mixing off must run no mixed step under prompt lookup");
+            assert!(mix_dec >= 1 && mix_pf >= 4096, "{mode}: the decoder must ride mixed steps under prompt lookup");
+            if !kv8 {
+                for (k, (a, b)) in sep.iter().zip(&mix).enumerate() {
+                    assert_eq!(a, b, "prompt lookup {mode}: request {} tokens differ with mixed steps", k + 1);
+                }
+            }
+        }
     }
 
     /// End-to-end Metal GPU integration test: 3-turn 10,000+-token conversation (>= EXT = 1024)
@@ -18695,6 +19328,7 @@ mod tests {
                         gen[i] += 1;
                     }
                 }
+                ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
             }
             assert!(planner.complete_step().is_empty());
             if gen[1] >= 1 {
@@ -19643,6 +20277,7 @@ mod tests {
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             queue_wait: DEFAULT_QUEUE_WAIT_TIMEOUT,
             gpu_step_timeout: DEFAULT_GPU_STEP_TIMEOUT,
+            mixed_steps: false,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
         assert_eq!(code, 1);
@@ -21116,6 +21751,7 @@ mod tests {
                             act.gen += 1;
                         }
                     }
+                    ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
                 }
                 assert!(planner.complete_step().is_empty());
             }
@@ -29823,5 +30459,558 @@ mod tests {
             assert_eq!(entry.response.generation_finish_reason.as_deref(), Some(want_gen_reason));
             assert_eq!(entry.response.tool_call_dropped_at_length, Some(1));
         }
+    }
+
+    #[test]
+    fn mixed_steps_scheduler_piggybacks_decode_with_zero_skips_and_mixed_telemetry() {
+        let tk = Arc::new(Tokenizer::for_test());
+        let sp = test_sp(&tk);
+        let n_vocab = tk.vocab_len();
+        fn target_tok(pos: usize) -> u32 {
+            20 + (pos % 40) as u32
+        }
+
+        // The verify arm samples at `temp` 1e-3 (CPU sampling and CPU rejection, as the prompt-lookup stub tests do):
+        // greedy verify rejects on the GPU, and the stub engine has no sampling kernels
+        let run_case_with = |omega: f32,
+                             ds_rt: Option<&DsparkRuntime>,
+                             temp: f32|
+         -> (usize, crate::fairness::SchedSnapshot, serde_json::Map<String, Value>, Vec<u32>, Vec<u32>) {
+            let eng = Engine::stub_for_scheduler_dspark_test(1024, n_vocab, 32, 32, target_tok, false);
+            let (jtx, jrx) = channel::<Job>();
+            let admission = AdmissionGate::new(3, 8, Duration::from_secs(5));
+            let live = Arc::new(LiveCounters::default());
+            live.enable();
+
+            let (out0, ev0) = job_events();
+            out0.state.arm_fairness(Instant::now(), true, None);
+            let prompt0: Vec<u32> = (0..64u32).map(|i| 30 + (i % 30)).collect();
+            jtx.send(Job::new(
+                1,
+                Instant::now(),
+                prompt0,
+                12,
+                temp,
+                65,
+                1.0,
+                101,
+                0,
+                omega,
+                0,
+                out0,
+                admission.try_acquire().unwrap(),
+            ))
+            .unwrap();
+
+            let collector = std::thread::spawn(move || {
+                let mut toks0 = Vec::new();
+                let done_sched0;
+                let first = ev0.recv_timeout(Duration::from_secs(10)).unwrap();
+                if let Ev::Tok(t) = first {
+                    toks0.push(t);
+                }
+                let (out1, ev1) = job_events();
+                let prompt1: Vec<u32> = (0..256u32).map(|i| 40 + (i % 30)).collect();
+                jtx.send(Job::new(
+                    2,
+                    Instant::now(),
+                    prompt1,
+                    2,
+                    temp,
+                    65,
+                    1.0,
+                    102,
+                    0,
+                    0.0,
+                    0,
+                    out1,
+                    admission.try_acquire().unwrap(),
+                ))
+                .unwrap();
+                loop {
+                    match ev0.recv_timeout(Duration::from_secs(10)).unwrap() {
+                        Ev::Tok(t) => toks0.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { timing, .. } => {
+                            done_sched0 = timing.sched;
+                            break;
+                        }
+                        Ev::Err(e) | Ev::Failed(e) => panic!("job 1 failed: {e}"),
+                    }
+                }
+                let mut toks1 = Vec::new();
+                loop {
+                    match ev1.recv_timeout(Duration::from_secs(10)).unwrap() {
+                        Ev::Tok(t) => toks1.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { .. } => break,
+                        Ev::Err(e) | Ev::Failed(e) => panic!("job 2 failed: {e}"),
+                    }
+                }
+                drop(jtx);
+                (toks0, toks1, done_sched0)
+            });
+
+            let metrics = Mutex::new(Counters::new(Instant::now()));
+            scheduler_with_mixed(
+                &eng,
+                &tk,
+                sp,
+                3,
+                jrx,
+                Arc::new(AtomicUsize::new(0)),
+                &metrics,
+                ServeBlockCache::new(),
+                None,
+                None,
+                Arc::new(SchedulerHealth::new(Instant::now())),
+                live.clone(),
+                ds_rt,
+                step::SERVE_PREFILL_SHARE,
+                Some(64),
+                true,
+                None,
+            );
+            let (toks0, toks1, sched0) = collector.join().unwrap();
+            assert_eq!(toks0.len(), 12);
+            assert_eq!(toks1.len(), 2);
+            let mut snap = serde_json::Map::new();
+            live.insert_steps(&mut snap);
+            (eng.test_mixed_dispatches.get(), sched0.expect("fairness snapshot collected"), snap, toks0, toks1)
+        };
+        let run_case = |omega: f32| {
+            let (m, s, snap, _, _) = run_case_with(omega, None, 0.0);
+            (m, s, snap)
+        };
+
+        // (a) Standard fast mode (`loopcd_omega == 0.0`): piggybacks decode onto prefill with 0 decode_skips!
+        let (mixed_dispatches, sched0, snap) = run_case(0.0);
+        assert!(
+            mixed_dispatches >= 1,
+            "expected >= 1 mixed dispatch while job 1 decoded alongside job 2 prefill, got 0"
+        );
+        assert_eq!(sched0.decode_skips, 0, "mixed steps must eliminate decode_skips when decoders fit");
+        assert!(snap["mixed_calls_total"].as_u64().unwrap() >= 1);
+        assert!(snap["mixed_decode_rows_total"].as_u64().unwrap() >= 1);
+        assert!(snap["mixed_prefill_rows_total"].as_u64().unwrap() >= 64);
+
+        // (b) LoopCD active (`loopcd_omega > 0.0`): dynamic `allow_mixed == false` forces homogeneous steps!
+        let (lcd_mixed_dispatches, _lcd_sched, lcd_snap) = run_case(0.5);
+        assert_eq!(
+            lcd_mixed_dispatches, 0,
+            "runnable LoopCD lane must force homogeneous fallback (0 mixed dispatches)"
+        );
+        assert_eq!(lcd_snap["mixed_calls_total"], 0);
+
+        // (c) Speculative verify (prompt lookup, the default runtime) mixes too: the decoder rides job 2's prefill as
+        // a plain 1-token row and verifies on decode steps; every token equals the run without a verify runtime.
+        let (_, _, _, plain0, plain1) = run_case_with(0.0, None, 1e-3);
+        let pl = Arc::new(PromptLookupTelemetry::new());
+        let rt = DsparkRuntime {
+            drafter: None,
+            draft_k: 4,
+            telemetry: Arc::new(DsparkTelemetry::with_prompt_lookup(4, Some(pl.clone()))),
+            prompt_lookup: Some(pl),
+            pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
+        };
+        let (pl_mixed, pl_sched, pl_snap, pl0, pl1) = run_case_with(0.0, Some(&rt), 1e-3);
+        assert!(pl_mixed >= 1, "prompt lookup must not turn mixed steps off");
+        assert_eq!(pl_sched.decode_skips, 0, "the decoder rides the prefill step under prompt lookup too");
+        assert!(pl_snap["mixed_decode_rows_total"].as_u64().unwrap() >= 1);
+        assert_eq!((pl0, pl1), (plain0, plain1), "mixing under speculative verify changes no token");
+    }
+
+    #[test]
+    fn note_fairness_mixed_step_tags_one_token_prefill_tail_and_reclassifies_pool_exhausted_class() {
+        let origin = Instant::now();
+        let got = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = got.clone();
+        let trace = Arc::new(dispatch_trace::DispatchTrace::new(
+            origin,
+            Box::new(move |_, bytes| {
+                sink.lock().unwrap().extend_from_slice(&bytes);
+                true
+            }),
+        ));
+        let live = LiveCounters::default();
+        let _ = live.dispatch_trace.set(trace.clone());
+        let admission = AdmissionGate::new(4, 4, Duration::from_secs(5));
+        // Lane 0: 1-token decoder (n_past=64, pf_end=64).
+        // Lane 1: multi-token prefiller (n_past=0, pf_end=128).
+        // Lane 2: 1-token prefill tail (n_past=63, pf_end=64) -> MUST be tagged "prefill", never "decode"!
+        let specs = [(10u64, 64usize, 64usize, Some(7u32)), (11, 0, 128, None), (12, 63, 64, None)];
+        let mut outs = Vec::new();
+        let lanes: Vec<Active> = specs
+            .iter()
+            .map(|&(seq, n_past, pf_end, pending)| {
+                let (out, events) = job_events();
+                out.state.arm_fairness(origin, true, Some(&trace));
+                outs.push(events);
+                Active {
+                    job: Job::new(
+                        seq,
+                        Instant::now(),
+                        (0..pf_end as u32).collect(),
+                        16,
+                        0.0,
+                        0,
+                        1.0,
+                        1,
+                        0,
+                        0.0,
+                        0,
+                        out,
+                        admission.try_acquire().unwrap(),
+                    ),
+                    n_past,
+                    pf_end,
+                    cached: 0,
+                    stitched: 0,
+                    stitch_plans: VecDeque::new(),
+                    gen: usize::from(pending.is_some()),
+                    restoring_target: None,
+                    timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+                    sampler: Sampler::new(0.0, 0, 1.0, 0.0, 1),
+                    draft_sampler: Sampler::draft(0.0, 0, 1.0, 0.0, 1),
+                    think: ThinkBudget::new(0),
+                    tool_grammar: None,
+                    pending,
+                    emit_q: VecDeque::new(),
+                    history: Vec::new(),
+                    track_history: false,
+                }
+            })
+            .collect();
+
+        trace.start(3, SERVE_STEP_MAX_BYPASS, step::SERVE_PREFILL_SHARE);
+        let gates = vec![None, None, None];
+        let inputs: Vec<_> = lanes.iter().map(|a| a.step_input(true)).collect();
+
+        // Step 1: Mixed step with decoder (lane 0), 64-tok prefiller (lane 1), AND 1-tok prefill tail (lane 2).
+        let pool_ok = vec![false; 3];
+        note_fairness(
+            |i| lanes.get(i),
+            &inputs,
+            &[(1, 0, 64), (2, 63, 1)],
+            &[0],
+            &StepWhy { gates: &gates, skips: &[], pool_deferred: &pool_ok, verify: false, begin: Instant::now(), live: &live },
+        );
+        trace.launch();
+
+        // Step 2: Planned mixed step where pool_exhausted defers both prefill spans (lanes 1 and 2), leaving only decode (lane 0).
+        let pool_def = vec![false, true, true];
+        note_fairness(
+            |i| lanes.get(i),
+            &inputs,
+            &[],
+            &[0],
+            &StepWhy { gates: &gates, skips: &[], pool_deferred: &pool_def, verify: false, begin: Instant::now(), live: &live },
+        );
+        trace.launch();
+        trace.end();
+
+        let lines: Vec<Value> = String::from_utf8(got.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let steps: Vec<&Value> = lines.iter().filter(|l| l["t"] == "step").collect();
+        assert_eq!(steps.len(), 2);
+
+        assert_eq!(steps[0]["kind"], "mixed");
+        assert_eq!(
+            steps[0]["disp"],
+            json!([[0, 10, "decode"], [1, 11, "prefill"], [2, 12, "prefill"]]),
+            "mixed step must tag 1-token prefill tail as prefill and 1-token decoder as decode"
+        );
+        assert_eq!(steps[0]["skip"], json!([]));
+
+        assert_eq!(steps[1]["kind"], "decode", "pool_exhausted prefill class must reclassify step kind to decode");
+        assert_eq!(steps[1]["disp"], json!([[0, 10]]), "reclassified homogeneous step must emit 2-element disp");
+        assert_eq!(steps[1]["skip"], json!([[1, 11, "pool_exhausted"], [2, 12, "pool_exhausted"]]));
+    }
+
+    #[test]
+    fn dispatch_trace_mixed_steps_explain_every_skip_and_sum_to_response_sched() {
+        let origin = Instant::now();
+        let got = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = got.clone();
+        let trace = Arc::new(dispatch_trace::DispatchTrace::new(
+            origin,
+            Box::new(move |_, bytes| {
+                sink.lock().unwrap().extend_from_slice(&bytes);
+                true
+            }),
+        ));
+        let live = LiveCounters::default();
+        let _ = live.dispatch_trace.set(trace.clone());
+        let admission = AdmissionGate::new(5, 5, Duration::from_secs(5));
+        // Lane 0 (req 21): active decoder (`n_past = 64, pf_end = 64`).
+        // Lane 1 (req 22): 1-token prefill tail (`n_past = 63, pf_end = 64`) -> becomes decoder after step 1!
+        // Lane 2 (req 23): 192-token prefiller (`n_past = 0, pf_end = 192`).
+        // Lane 3 (req 24): 128-token prefiller (`n_past = 0, pf_end = 128`), waits on prefill_cap / budget first.
+        let specs = [
+            (21u64, 64usize, 64usize, Some(42u32)),
+            (22, 63, 64, None),
+            (23, 0, 192, None),
+            (24, 0, 128, None),
+        ];
+        let mut outs = Vec::new();
+        let mut lanes: Vec<Active> = specs
+            .iter()
+            .map(|&(seq, n_past, pf_end, pending)| {
+                let (out, events) = job_events();
+                out.state.arm_fairness(origin, true, Some(&trace));
+                outs.push(events);
+                Active {
+                    job: Job::new(
+                        seq,
+                        Instant::now(),
+                        (0..pf_end as u32).collect(),
+                        32,
+                        0.0,
+                        0,
+                        1.0,
+                        1,
+                        0,
+                        0.0,
+                        0,
+                        out,
+                        admission.try_acquire().unwrap(),
+                    ),
+                    n_past,
+                    pf_end,
+                    cached: 0,
+                    stitched: 0,
+                    stitch_plans: VecDeque::new(),
+                    gen: usize::from(pending.is_some()),
+                    restoring_target: None,
+                    timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+                    sampler: Sampler::new(0.0, 0, 1.0, 0.0, 1),
+                    draft_sampler: Sampler::draft(0.0, 0, 1.0, 0.0, 1),
+                    think: ThinkBudget::new(0),
+                    tool_grammar: None,
+                    pending,
+                    emit_q: VecDeque::new(),
+                    history: Vec::new(),
+                    track_history: false,
+                }
+            })
+            .collect();
+
+        trace.start(lanes.len(), SERVE_STEP_MAX_BYPASS, step::SERVE_PREFILL_SHARE);
+        let mut planner = crate::scheduler::ServeStepPlanner::new(lanes.len(), SERVE_STEP_MAX_BYPASS)
+            .with_prefill_share(step::SERVE_PREFILL_SHARE)
+            .with_mixed_steps(true);
+        for (i, a) in lanes.iter().enumerate() {
+            planner.on_admit(i);
+            a.job.out.fair("admit", |sched, now| sched.admit(i, now));
+            let phase = if a.n_past < a.pf_end { crate::fairness::Phase::Prefill } else { crate::fairness::Phase::Decode };
+            let (pos, end) = (a.n_past, a.pf_end);
+            a.job.out.fair("mark_runnable", |sched, now| sched.mark_runnable(phase, pos, end, now));
+        }
+
+        let pool_deferred = vec![false; lanes.len()];
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(1));
+            let gates: Vec<_> = lanes
+                .iter()
+                .enumerate()
+                .map(|(i, a)| dispatch_trace::gate(planner.state(i), a.job.out.cancelled(), a.job.out.backpressured(), false, false))
+                .collect();
+            let inputs: Vec<_> = lanes.iter().zip(&gates).map(|(a, g)| a.step_input(g.is_none())).collect();
+            let planned_at = Instant::now();
+            let Some(plan) = step::plan_with_mixed(&mut planner, &inputs, 128, crate::blocks::BLOCK, Some(66), true) else {
+                break;
+            };
+            let (prefill, decode) = match &plan {
+                crate::scheduler::ServeStepPlan::Prefill(sp) => (sp.clone(), Vec::new()),
+                crate::scheduler::ServeStepPlan::Decode(d) => (Vec::new(), d.clone()),
+                crate::scheduler::ServeStepPlan::Mixed { decode, prefill } => (prefill.clone(), decode.clone()),
+            };
+            let why = StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: false, begin: planned_at, live: &live };
+            note_fairness(|i| lanes.get(i), &inputs, &prefill, &decode, &why);
+            trace.launch();
+            std::thread::sleep(Duration::from_millis(1));
+            for &(i, _, t) in &prefill {
+                let a = &mut lanes[i];
+                a.n_past += t;
+                if a.n_past == a.pf_end && a.pending.is_none() {
+                    a.pending = Some(43);
+                    a.gen = 1;
+                }
+                let pos = a.n_past;
+                a.job.out.fair("commit_prefill", |sched, now| sched.commit_prefill(t, pos, now));
+            }
+            for &i in &decode {
+                let a = &mut lanes[i];
+                a.n_past += 1;
+                a.gen += 1;
+                let pos = a.n_past;
+                a.job.out.fair("commit_decode", |sched, now| sched.commit_decode(pos, now));
+            }
+            planner.complete_step();
+            step::charge(&mut planner, Duration::from_micros(1_000));
+        }
+
+        let mut scheds = Vec::new();
+        for a in &lanes {
+            a.job.out.fair("finish", |sched, now| sched.finish(now));
+            scheds.push((a.job.seq, a.job.out.fair_snapshot().expect("response.sched is on").to_json()));
+        }
+        trace.end();
+
+        let lines: Vec<Value> = String::from_utf8(got.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let steps: Vec<&Value> = lines.iter().filter(|l| l["t"] == "step").collect();
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0]["kind"], "mixed", "step 1 must run mixed decode + 1-tok prefill tail + 64-tok prefill");
+        assert_eq!(
+            steps[0]["disp"],
+            json!([[0, 21, "decode"], [1, 22, "prefill"], [2, 23, "prefill"]]),
+            "step 1 must tag 1-tok prefill tail [1, 22] as prefill"
+        );
+        assert_eq!(steps[0]["skip"], json!([[3, 24, "prefill_cap"]]));
+
+        for s in &steps {
+            let n = |k: &str| s[k].as_array().unwrap().len() as u64;
+            assert_eq!(s["ready"].as_u64().unwrap(), n("disp") + n("skip"));
+            assert!(s["begin_mono_us"].as_u64() <= s["launch_mono_us"].as_u64());
+        }
+
+        for (req_id, sched) in scheds {
+            let (mut prefill_ms, mut decode_ms) = (0u64, 0u64);
+            for w in lines.iter().filter(|l| l["t"] == "wait" && l["req"] == req_id) {
+                let was = &w["was"];
+                if was.is_null() || w["now"] == *was {
+                    continue;
+                }
+                let booked = w["sched_ms"].as_u64().unwrap() - was[1].as_u64().unwrap();
+                match was[0].as_str().unwrap() {
+                    "prefill" => prefill_ms += booked,
+                    "decode" => decode_ms += booked,
+                    _ => {}
+                }
+            }
+            assert_eq!(prefill_ms, sched["runnable_unscheduled_ms"].as_u64().unwrap(), "req {req_id} prefill wait mismatch");
+            assert_eq!(decode_ms, sched["decode_unscheduled_ms"].as_u64().unwrap(), "req {req_id} decode wait mismatch");
+        }
+    }
+
+    #[test]
+    fn think_forcing_draws_like_any_step_and_the_forced_token_wins() {
+        let tk = Tokenizer::for_test();
+        let sp = test_sp(&tk);
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
+        let admission = AdmissionGate::new(2, 2, Duration::from_secs(5));
+        let (out, _ev) = job_events();
+        let tok_a = tk.encode("a", false)[0];
+        let mut active = Active {
+            job: Job::new(
+                99,
+                Instant::now(),
+                vec![sp.msg_model, sp.c_think],
+                16,
+                0.8,
+                32,
+                0.95,
+                777,
+                1,
+                0.0,
+                0,
+                out,
+                admission.try_acquire().unwrap(),
+            ),
+            n_past: 2,
+            pf_end: 2,
+            cached: 0,
+            stitched: 0,
+            stitch_plans: VecDeque::new(),
+            gen: 0,
+            restoring_target: None,
+            timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+            sampler: Sampler::new(0.8, 32, 0.95, 0.0, 777),
+            draft_sampler: Sampler::draft(0.8, 32, 0.95, 0.0, 777),
+            think: ThinkBudget::new(1),
+            tool_grammar: None,
+            pending: None,
+            emit_q: VecDeque::new(),
+            history: Vec::new(),
+            track_history: false,
+        };
+        let live = LiveCounters::default();
+        active.commit_sampled_token_live(sp.msg_model, &sp, &vocab, tk.eos, &live);
+        active.commit_sampled_token_live(sp.c_think, &sp, &vocab, tk.eos, &live);
+        active.commit_sampled_token_live(tok_a, &sp, &vocab, tk.eos, &live);
+        // Next thinking token triggers cap: emits `sp.end`, leaving `sp.msg_model` in `forcing`.
+        active.commit_sampled_token_live(tok_a, &sp, &vocab, tk.eos, &live);
+        assert_eq!(active.pending, Some(sp.end));
+        assert!(active.think.is_forcing());
+        // A forcing lane samples exactly as any other lane (v3.0.0's rule, kept so `INK_MIXED_STEPS=0` changes no
+        // token): its sampler path is the one its settings pick, and the draw is made and then discarded.
+        assert!(!active.uses_gpu_gumbel());
+        assert!(active.uses_gpu_topk(), "a top_k <= 64 forcing lane keeps the GPU top-k path, as in v3.0.0");
+
+        let greedy_active = Active {
+            sampler: Sampler::new(0.0, 0, 1.0, 0.0, 777),
+            think: active.think.clone(),
+            job: Job::new(
+                100,
+                Instant::now(),
+                vec![sp.msg_model],
+                16,
+                0.0,
+                0,
+                1.0,
+                777,
+                1,
+                0.0,
+                0,
+                job_events().0,
+                admission.try_acquire().unwrap(),
+            ),
+            n_past: 2,
+            pf_end: 2,
+            cached: 0,
+            stitched: 0,
+            stitch_plans: VecDeque::new(),
+            gen: 0,
+            restoring_target: None,
+            timing: Counters::new(Instant::now()).admit(Instant::now(), Instant::now()),
+            draft_sampler: Sampler::draft(0.0, 0, 1.0, 0.0, 777),
+            tool_grammar: None,
+            pending: None,
+            emit_q: VecDeque::new(),
+            history: Vec::new(),
+            track_history: false,
+        };
+        // A greedy forcing lane may still draw on the GPU (main's `uses_gpu_gumbel` since #224 asks only for an
+        // unmasked next token), and the draw is discarded: the forced token wins whatever the GPU sampled.
+        assert!(!greedy_active.uses_gpu_topk());
+        let mut greedy_active = greedy_active;
+        let gpu_draw = tok_a;
+        greedy_active.commit_sampled_token_live(gpu_draw, &sp, &vocab, tk.eos, &live);
+        assert_eq!(greedy_active.pending, Some(sp.msg_model), "the forced token wins over a GPU draw");
+        assert!(!greedy_active.think.is_forcing());
+
+        let logits = vec![0.0f32; tk.vocab_len()];
+        let mut ref_sampler = Sampler::new(0.8, 32, 0.95, 0.0, 777);
+        let raw = active.sample_cpu_token(&logits, 0.0, &sp, &vocab).unwrap();
+        // The forcing step consumed one draw, like any step: skipping it shifts every later sample of the request,
+        // which is how #292 first diverged from v3.0.0 right after the thinking cap (Stella's M5 replay, 2026-12-04).
+        let _ = ref_sampler.sample_next(&logits);
+        for _ in 0..4 {
+            assert_eq!(
+                active.sampler.sample_next(&logits),
+                ref_sampler.sample_next(&logits),
+                "the forcing step must consume exactly one draw from active.sampler"
+            );
+        }
+        active.commit_sampled_token_live(raw, &sp, &vocab, tk.eos, &live);
+        assert_eq!(active.pending, Some(sp.msg_model));
+        assert!(!active.think.is_forcing());
     }
 }

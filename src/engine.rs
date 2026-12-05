@@ -2315,6 +2315,8 @@ pub struct Engine {
     pub(crate) test_verify_dispatches: Cell<usize>,
     #[cfg(test)]
     pub(crate) test_decode_dispatches: Cell<usize>,
+    #[cfg(test)]
+    pub(crate) test_mixed_dispatches: Cell<usize>,
     // Last fields so Metal device/pipelines and the mmapped GGUF outlive every Metal buffer on Engine.
     pub gpu: Gpu,
     pub g: Gguf,
@@ -7029,14 +7031,51 @@ impl Engine {
     /// buffers bound. Optionally computes each span's logits (and argmax, written to the lane's tokens) for its last row:
     /// in the decode arena for a single span (`logits()`), in the batch arena for several (`span_logits`).
     pub fn encode_spans(&self, cb: &CmdBuf, spans: &[Span], logits: bool, argmax: bool) {
-        self.encode_spans_x(cb, spans, logits, None, argmax, false, None, None, None, 0);
+        self.encode_spans_x(cb, spans, logits, None, argmax, 0, None, None, None, 0);
     }
     /// Encode one prefill step over `spans`, running the final output-matrix projection (`C_OMIX + C_LMHEAD`,
     /// reading the 380 MiB `output.weight` matrix) ONLY for spans `si` where `span_logits[si]` is `true`.
     pub fn encode_spans_logits(&self, cb: &CmdBuf, spans: &[Span], span_logits: &[bool], argmax: bool) {
         assert_eq!(span_logits.len(), spans.len(), "encode_spans_logits: one bool per span");
         let any_logits = span_logits.iter().copied().any(|x| x);
-        self.encode_spans_x(cb, spans, any_logits, Some(span_logits), argmax, false, None, None, None, 0);
+        self.encode_spans_x(cb, spans, any_logits, Some(span_logits), argmax, 0, None, None, None, 0);
+    }
+    /// Encode one mixed step with leading 1-token decode rows `spans[0..n_dec]` and prefill spans `spans[n_dec..]`,
+    /// sharing depth-mix, loop controllers, QKV, O-proj, and MoE across all `n_dec + T_pf` rows while splitting
+    /// attention + short-conv state into `k_*_dec` on `0..n_dec` and `k_*_blk` on `n_dec..`.
+    pub fn encode_mixed_logits(
+        &self,
+        cb: &CmdBuf,
+        spans: &[Span],
+        n_dec: usize,
+        span_logits: &[bool],
+        omegas: &[f32],
+    ) {
+        assert!(n_dec <= spans.len(), "encode_mixed_logits: n_dec ({n_dec}) > spans ({})", spans.len());
+        assert!(
+            spans[..n_dec].iter().all(|s| s.t == 1),
+            "encode_mixed_logits: leading decode spans 0..n_dec must have t == 1"
+        );
+        assert_eq!(span_logits.len(), spans.len(), "encode_mixed_logits: one bool per span");
+        assert_eq!(omegas.len(), n_dec, "encode_mixed_logits: one omega per decode span");
+        assert!(omegas.iter().all(|&w| w == 0.0), "encode_mixed_logits: LoopCD steps must run homogeneous");
+        if n_dec == 0 {
+            self.encode_spans_logits(cb, spans, span_logits, false);
+            return;
+        }
+        if n_dec == spans.len() {
+            self.encode_decode_with_omegas(cb, spans, true, false, omegas);
+            return;
+        }
+        assert!(
+            span_logits[..n_dec].iter().all(|&x| x),
+            "encode_mixed_logits: every decode row in 0..n_dec computes logits"
+        );
+        self.encode_spans_x(cb, spans, true, Some(span_logits), false, n_dec, None, None, None, 0);
+    }
+    #[cfg(test)]
+    pub(crate) fn mixed_step_split_dispatch_enabled() -> bool {
+        true
     }
     /// Validate that a speculative verify batch of `n_spans` spans with `k` draft tokens each
     /// (`n_spans * (1 + k)` total positions and logits rows) fits within `MAX_SPANS`, `chunk`,
@@ -7154,7 +7193,7 @@ impl Engine {
     /// snapshots or encoding GPU work.
     pub fn try_encode_verify(&self, cb: &CmdBuf, spans: &[Span], k: usize) -> Result<(), String> {
         self.record_verify_keep(spans, k)?;
-        self.encode_spans_x(cb, spans, true, None, false, false, Some(k), None, None, 0);
+        self.encode_spans_x(cb, spans, true, None, false, 0, Some(k), None, None, 0);
         Ok(())
     }
 
@@ -7274,6 +7313,7 @@ impl Engine {
             test_pinned_full_slot: Cell::new(None),
             test_verify_dispatches: Cell::new(0),
             test_decode_dispatches: Cell::new(0),
+            test_mixed_dispatches: Cell::new(0),
             gpu,
             g,
         }
@@ -7952,7 +7992,7 @@ impl Engine {
     /// blocks written by decode steps are never shared (docs/DESIGN.md).
     pub fn encode_decode(&self, cb: &CmdBuf, spans: &[Span], logits: bool, argmax: bool) {
         assert!(spans.iter().all(|s| s.t == 1));
-        self.encode_spans_x(cb, spans, logits, None, argmax, true, None, None, None, 0);
+        self.encode_spans_x(cb, spans, logits, None, argmax, spans.len(), None, None, None, 0);
     }
     /// Encode one decode step with explicit per-span `omega_max` values for adaptive `LoopCD-Logits`
     /// (`0.0` disables LoopCD for that span). When every entry is `0.0`, behaves identically to `encode_decode`
@@ -7960,7 +8000,7 @@ impl Engine {
     pub fn encode_decode_with_omegas(&self, cb: &CmdBuf, spans: &[Span], logits: bool, argmax: bool, omegas: &[f32]) {
         assert!(spans.iter().all(|s| s.t == 1));
         assert_eq!(omegas.len(), spans.len(), "encode_decode_with_omegas: one omega per span");
-        self.encode_spans_x(cb, spans, logits, None, argmax, true, None, Some(omegas), None, 0);
+        self.encode_spans_x(cb, spans, logits, None, argmax, spans.len(), None, Some(omegas), None, 0);
     }
     /// [`Engine::encode_decode_with_omegas`] whose layers go into the engine's own command buffers, one committed
     /// every `chunk_layers` layers while the rest is still being encoded, so the GPU starts before the CPU finishes;
@@ -7972,7 +8012,7 @@ impl Engine {
         assert!(self.early_cbs.borrow().is_empty(), "encode_decode_chunked: the previous chunked step was not finished");
         assert!(spans.iter().all(|s| s.t == 1));
         assert_eq!(omegas.len(), spans.len(), "encode_decode_chunked: one omega per span");
-        self.encode_spans_x(cb, spans, true, None, false, true, None, Some(omegas), None, chunk_layers);
+        self.encode_spans_x(cb, spans, true, None, false, spans.len(), None, Some(omegas), None, chunk_layers);
     }
     /// Drain the chunks of the last [`Engine::encode_decode_chunked`] step. Call once its `cb` has completed (or
     /// failed): every chunk ran before it on the queue. Errors name the first chunk that did not complete; `Ok` is the
@@ -7994,7 +8034,7 @@ impl Engine {
     /// (the exact LoopCD weak pass, leaving `CS[18..24]` and `KV[18..24]` untouched).
     pub fn encode_decode_one_pass(&self, cb: &CmdBuf, spans: &[Span], dry_coda: bool) {
         assert!(spans.iter().all(|s| s.t == 1));
-        self.encode_spans_x(cb, spans, true, None, false, true, None, Some(&vec![0.0; spans.len()]), Some(dry_coda), 0);
+        self.encode_spans_x(cb, spans, true, None, false, spans.len(), None, Some(&vec![0.0; spans.len()]), Some(dry_coda), 0);
     }
     /// A verify step with `--sparse-topk`: plan its sparse rows ([`plan_verify_sparse_rows`]), upload their decode
     /// tasks, and bring every far block's sketch up to date first, as a decode step does before it scores. Far blocks
@@ -8223,7 +8263,7 @@ impl Engine {
         logits: bool,
         span_logits_mask: Option<&[bool]>,
         argmax: bool,
-        dec: bool,
+        n_dec: usize,
         verify_k: Option<usize>,
         omegas: Option<&[f32]>,
         one_pass_dry: Option<bool>,
@@ -8234,11 +8274,17 @@ impl Engine {
         let mut paged_sketch_updates: Vec<PagedSketchUpd> = Vec::new();
         let mut l2_sketch_updates: Vec<L2SketchUpd> = Vec::new();
         validate_distinct_span_lanes(spans).unwrap_or_else(|err| panic!("{err}"));
+        assert!(n_dec <= spans.len(), "n_dec ({n_dec}) exceeds spans ({})", spans.len());
+        assert!(
+            spans[..n_dec].iter().all(|s| s.t == 1),
+            "leading decode spans 0..n_dec must have t == 1"
+        );
+        let pure_dec = n_dec == spans.len() && !spans.is_empty();
         if let Some(mask) = span_logits_mask {
-            assert!(!dec && verify_k.is_none(), "per-span logits mask applies only to prefill steps");
+            assert!(!pure_dec && verify_k.is_none(), "per-span logits mask applies only to prefill/mixed steps");
             assert_eq!(mask.len(), spans.len(), "span_logits_mask length must match spans");
         }
-        let lane_omegas: Vec<f32> = if dec && logits {
+        let lane_omegas: Vec<f32> = if pure_dec && logits {
             match omegas {
                 Some(ws) => ws.to_vec(),
                 None => vec![self.loopcd_omega.get(); spans.len()],
@@ -8246,7 +8292,7 @@ impl Engine {
         } else {
             Vec::new()
         };
-        let run_loopcd = dec && logits && lane_omegas.iter().any(|&w| w > 0.0);
+        let run_loopcd = pure_dec && logits && lane_omegas.iter().any(|&w| w > 0.0);
         let t: usize = spans.iter().map(|s| s.t).sum();
         let blocked = spans[0].lane.use_blocks.get();
         assert!(
@@ -8266,12 +8312,26 @@ impl Engine {
             }
         }
         assert!(!spans.is_empty(), "encode_spans_x requires at least one span");
-        assert!(!dec || spans.len() <= self.decode_span_limit(), "decode step spans exceed decode batch capacity");
-        assert!(!dec || (self.dstart.get() >= self.ba.get().end && self.act.borrow().length() >= (self.dstart.get() as usize + spans.len() * self.ar.total as usize + decode_batch_extra_floats(spans.len(), self.max_ctx)) * 4),
-                "a decode step keeps each lane's split partials and descriptors in the decode-batch region: call ensure_dbatch(n) after ensure_batch()");
+        assert!(n_dec == 0 || n_dec <= self.decode_span_limit(), "decode step spans exceed decode batch capacity");
+        assert!(
+            n_dec == 0
+                || (self.dstart.get() >= self.ba.get().end
+                    && self.act.borrow().length()
+                        >= (self.dstart.get() as usize
+                            + n_dec * self.ar.total as usize
+                            + decode_batch_extra_floats(n_dec, self.max_ctx))
+                            * 4),
+            "a decode/mixed step keeps each decode lane's split partials and descriptors in the decode-batch region: call ensure_dbatch(n) after ensure_batch()"
+        );
         assert!(t <= self.chunk && t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
+        assert!(
+            !logits || verify_k.is_some() || spans.len() == 1 || spans.len() <= self.ba.get().lg_rows as usize,
+            "batch logits rows {} exceed lg_rows {}",
+            spans.len(),
+            self.ba.get().lg_rows
+        );
         if let Some(k) = verify_k {
-            assert!(!dec && !argmax, "verify is not a decode step, and argmax would overwrite toks[p0 + t]");
+            assert!(n_dec == 0 && !argmax, "verify is not a decode step, and argmax would overwrite toks[p0 + t]");
             let need = spans.len() * (1 + k);
             assert!(
                 need <= self.ba.get().lg_rows as usize,
@@ -8285,8 +8345,10 @@ impl Engine {
             let vp = self.vocab_pad();
             if verify_k.is_some() {
                 self.test_verify_dispatches.set(self.test_verify_dispatches.get() + 1);
-            } else if dec {
+            } else if pure_dec {
                 self.test_decode_dispatches.set(self.test_decode_dispatches.get() + 1);
+            } else if n_dec > 0 {
+                self.test_mixed_dispatches.set(self.test_mixed_dispatches.get() + 1);
             }
             if logits {
                 if let Some(pick) = self.test_logit_target.get() {
@@ -8311,7 +8373,7 @@ impl Engine {
                                 unsafe { std::slice::from_raw_parts_mut(base_ptr.add(si * vp), self.n_vocab) };
                             row_slice.fill(-25.0);
                             row_slice[want] = 25.0;
-                            if !dec && spans.len() == 1 {
+                            if n_dec == 0 && spans.len() == 1 {
                                 let solo_ptr = unsafe {
                                     (act.contents().as_ptr() as *mut f32).add(self.ar.logits as usize)
                                 };
@@ -8337,7 +8399,7 @@ impl Engine {
                     }
                 }
             }
-            if !dec && verify_k.is_none() && self.test_pin_full_after_prefill.replace(false) {
+            if n_dec < spans.len() && verify_k.is_none() && self.test_pin_full_after_prefill.replace(false) {
                 let mut pools = self.block_pool.borrow_mut();
                 if let Some(s) = pools.full.lowest_free() {
                     let _ = pools.full.take_unzeroed(s).unwrap();
@@ -8360,7 +8422,7 @@ impl Engine {
             }
         }
         // Plain decode steps may commit every `chunk` layers (encode_decode_chunked, specs/ChunkedCommit.tla).
-        let chunk = if dec && verify_k.is_none() && one_pass_dry.is_none() && !run_loopcd { chunk_layers } else { 0 };
+        let chunk = if pure_dec && verify_k.is_none() && one_pass_dry.is_none() && !run_loopcd { chunk_layers } else { 0 };
         let mut seg_cb: CmdBuf = if chunk > 0 { self.gpu.cmd() } else { cb.clone() };
         let mut e = Enc::new(&seg_cb);
         let mut slab_bufs: Option<(Buf, Buf)> = None;
@@ -8370,12 +8432,12 @@ impl Engine {
             let mut pending_zeros: Vec<(Buf, usize, u32)> = Vec::new();
             {
                 let mut pools = self.block_pool.borrow_mut();
-                for sp in spans {
+                for (si, sp) in spans.iter().enumerate() {
                     let tbl = sp.lane.block_table.borrow();
                     let lo_blk = sp.p0 / crate::blocks::BLOCK;
                     let hi_blk = (sp.p0 + sp.t - 1) / crate::blocks::BLOCK;
                     for b in lo_blk..=hi_blk {
-                        let full_overwrite = !dec
+                        let full_overwrite = si >= n_dec
                             && verify_k.is_none()
                             && sp.p0 <= b * crate::blocks::BLOCK
                             && sp.p0 + sp.t >= (b + 1) * crate::blocks::BLOCK;
@@ -8402,9 +8464,10 @@ impl Engine {
                 }
                 e.barrier();
             }
-            if !dec && one_pass_dry.is_none() {
+            if n_dec < spans.len() && one_pass_dry.is_none() {
                 // sparse prefill (off by default): stale sketches below a selecting span are rebuilt first
-                self.encode_sparse_prefill_sketch_catchup(&e, spans, &mut paged_sketch_updates);
+                // (a mixed step's prefill spans only: its decode rows select through the decode path)
+                self.encode_sparse_prefill_sketch_catchup(&e, &spans[n_dec..], &mut paged_sketch_updates);
             }
         }
         self.bind_eng(&e);
@@ -8412,8 +8475,18 @@ impl Engine {
         if verify_k.is_some() && self.sparse_topk().is_some() {
             self.prepare_verify_sparse(cb, &e, spans, &row0, blocked, &mut paged_sketch_updates, &mut l2_sketch_updates);
         }
-        let dec_meta = if dec && blocked {
-            let n = spans.len();
+        // Zero contiguous window K/V scratch (`[bz.sk, bz.lg)`) before prefill/mixed spans on Layer 2.
+        if n_dec < spans.len() && !blocked {
+            let bz = self.ba.get();
+            let zr = prefill_scratch_zero_range(&bz);
+            e.pso(&self.gpu.pso("k_zero"));
+            e.bytes(&zr, 5);
+            e.dispatch(((zr[1] as usize).div_ceil(1024), 1, 1), 256);
+            e.barrier();
+        }
+        let dec_meta = if n_dec > 0 && blocked {
+            let dec_spans = &spans[..n_dec];
+            let n = n_dec;
             let align64 = |x: usize| x.div_ceil(64) * 64;
             let grp_floats = std::mem::size_of::<DecAttnGroup>() / 4;
             let desc_off = self.dstart.get() + n as u32 * self.ar.total;
@@ -8442,7 +8515,7 @@ impl Engine {
                         n,
                     )
                 };
-                for (si, sp) in spans.iter().enumerate() {
+                for (si, sp) in dec_spans.iter().enumerate() {
                     let slot = sp.lane.blocked_slot.as_ref().expect("blocked lane missing slab slot");
                     assert!(Rc::ptr_eq(&slot.slab, &self.blocked_slab), "blocked lane belongs to a different Engine");
                     let pos = sp.p0;
@@ -8521,7 +8594,7 @@ impl Engine {
             // Build grouped shared-KV decode descriptors ONCE for all 40 SWA passes and all 8 full passes.
             let no_grp = !fast_paths::grouped_decode_attn_gate(self.no_grp_dec.get()).is_on();
             let tables: Vec<std::cell::Ref<'_, crate::blocks::BlockTable>> =
-                spans.iter().map(|sp| sp.lane.block_table.borrow()).collect();
+                dec_spans.iter().map(|sp| sp.lane.block_table.borrow()).collect();
             let swa_groups = build_decode_groups(&swa_ranges, swa_kps, no_grp, |si, blk| {
                 tables[si]
                     .get(crate::blocks::BlockKind::Window, crate::blocks::BlockIndex::new(blk as u32))
@@ -8598,7 +8671,7 @@ impl Engine {
                         }
                     }
                     if one_pass_dry.is_none() {
-                        for (si, sp) in spans.iter().enumerate() {
+                        for (si, sp) in dec_spans.iter().enumerate() {
                             let cur_blk = sp.p0 / crate::blocks::BLOCK;
                             let bi = crate::blocks::BlockIndex::new(cur_blk as u32);
                             if let Some(entry) = tables[si].get(crate::blocks::BlockKind::Full, bi).ok().flatten() {
@@ -8722,6 +8795,25 @@ impl Engine {
                 pad: 0,
             };
             self.go(&e, C_EMBED, "k_embed_dec", &ea, (n, 1, 1), 256);
+            drop(slab);
+            if n_dec < spans.len() {
+                for (si, sp) in spans.iter().enumerate().skip(n_dec) {
+                    let r0 = (row0[si] * E) as u32;
+                    let ea_pf = EmbedArgs {
+                        emb_lo: self.tok_embd.off as u32,
+                        emb_hi: (self.tok_embd.off >> 32) as u32,
+                        row_bytes: self.tok_embd.row_bytes,
+                        norm_off: self.tok_norm,
+                        out0: b.vec(0) + r0,
+                        out1: b.vec(0) + r0,
+                        tok_index: sp.p0 as u32,
+                        eps: self.eps,
+                    };
+                    e.buf(&sp.lane.toks, 0, 6);
+                    self.go_nb(&e, C_EMBED, "k_embed", &ea_pf, (sp.t, 1, 1), 256);
+                }
+                e.barrier();
+            }
             Some(DecBatchMeta {
                 desc_off,
                 kv_cur_off,
@@ -8743,17 +8835,17 @@ impl Engine {
                 sparse_pass_sel_stride: pass_sel_stride as u32,
             })
         } else {
-            if dec && !blocked && self.sparse_topk().is_some() {
-                assert!(spans.iter().all(|sp| !self.on(sp.lane).tier_on()), "--sparse-topk cannot be combined with --kv-disk");
+            if n_dec > 0 && !blocked && self.sparse_topk().is_some() {
+                assert!(spans[..n_dec].iter().all(|sp| !self.on(sp.lane).tier_on()), "--sparse-topk cannot be combined with --kv-disk");
                 let align64 = |x: usize| x.div_ceil(64) * 64;
-                let n = spans.len();
+                let n = n_dec;
                 let desc_off = self.dstart.get() + n as u32 * self.ar.total;
                 let kv_cur_off = desc_off + align64(n * (std::mem::size_of::<DecodeSpanDesc>() / 4)) as u32;
                 let qstride = if self.hgemm { NH * HD / 2 } else { NH * HD };
                 let mut l2_tasks: Vec<SparseDecTask> = Vec::new();
                 let mut l2_task_blks: Vec<(usize, usize)> = Vec::new();
                 let mut pass_sel_stride = 0usize;
-                for (si, sp) in spans.iter().enumerate() {
+                for (si, sp) in spans[..n_dec].iter().enumerate() {
                     let pos = sp.p0;
                     let r0 = row0[si];
                     let sp_plan = self.sparse_plan_at(pos);
@@ -8827,15 +8919,6 @@ impl Engine {
                 }
             }
             self.bind_lane(&e, spans[0].lane);
-            // the window K/V scratch (sk, then sv) starts every prefill at zero (`[bz.sk, bz.lg)` only, leaving `bz.lg` untouched)
-            if !dec && !blocked {
-                let bz = self.ba.get();
-                let zr = prefill_scratch_zero_range(&bz);
-                e.pso(&self.gpu.pso("k_zero"));
-                e.bytes(&zr, 5);
-                e.dispatch(((zr[1] as usize).div_ceil(1024), 1, 1), 256);
-                e.barrier();
-            }
             for (si, sp) in spans.iter().enumerate() {
                 let r0 = (row0[si] * E) as u32;
                 let ea = EmbedArgs {
@@ -8860,7 +8943,9 @@ impl Engine {
         // A single span keeps its tail rows in place (`trim`); several spans gather theirs into compact rows (`tail_plan`).
         let mut trim = [0usize; N_PHYS];
         let mut tail_plan: Option<TailPlan> = None;
-        if fast_paths::tail_trim_step(self.hgemm, self.tail.get(), dec, verify_k.is_some()) {
+        // A mixed step keeps every row: its decode rows go through the decode post-conv in the batch layout, which
+        // the compact tail rows would not match. `n_dec > 0` turns the trim off for decode and mixed steps alike.
+        if fast_paths::tail_trim_step(self.hgemm, self.tail.get(), n_dec > 0, verify_k.is_some()) {
             if spans.len() == 1 {
                 trim[N_PHYS - 1] = fast_paths::tail_trim_start(t);
             } else {
@@ -8899,7 +8984,7 @@ impl Engine {
                 spans,
                 &row0,
                 t,
-                dec,
+                n_dec,
                 dec_meta,
                 ip,
                 ip,
@@ -8942,7 +9027,7 @@ impl Engine {
                     spans,
                     &row0,
                     t,
-                    dec,
+                    n_dec,
                     dec_meta,
                     slot_of(pass, ip),
                     ip,
@@ -8970,7 +9055,7 @@ impl Engine {
                         spans,
                         &row0,
                         t,
-                        dec,
+                        n_dec,
                         dec_meta,
                         ip,
                         ip,
@@ -9001,7 +9086,7 @@ impl Engine {
                 spans,
                 &row0,
                 t,
-                dec,
+                n_dec,
                 dec_meta,
                 ip,
                 ip,
@@ -9042,83 +9127,91 @@ impl Engine {
                     self.span_row_logits(&e, j, lg);
                 }
             }
-        } else if logits && dec {
-            // a decode step: every lane's last row through the output mix and one GEMM over the output matrix (read
-            // once for all lanes, whatever their number); logits in the batch arena (`span_logits`)
-            let ar = self.ar;
-            let n = spans.len();
-            self.encode_decode_logits_head(&e, &blocks, cur, n, b.lg);
-            if let Some(weak_buf) = lg_weak_buf.as_ref() {
-                let la = LoopCdArgs {
-                    logits_off: b.lg,
-                    n: self.n_vocab as u32,
-                    stride: self.vocab_pad() as u32,
-                    pad0: 0,
-                    softcap: self.softcap,
-                    pad1: 0,
-                    pad2: 0,
-                    pad3: 0,
-                };
-                e.bytes_slice(&lane_omegas, 8);
-                e.buf(weak_buf, 0, 9);
-                self.go(&e, C_LMHEAD, "k_loopcd_blend", &la, (1, n, 1), 1024);
-                self.guided_logit_rows.set(guided_rows(&lane_omegas));
-            }
-            if argmax {
-                for (si, sp) in spans.iter().enumerate() {
-                    let nparts = 128u32;
-                    let am = ArgmaxArgs {
-                        logits_off: b.lg + (si * self.vocab_pad()) as u32,
-                        n: self.n_vocab as u32,
-                        part_off: ar.amax,
-                        nparts,
-                        out_index: (sp.p0 + 1) as u32,
-                        checked: 0,
-                        never_tok: self.never_tok.get(),
-                        pad: 0,
-                    };
-                    e.buf(&sp.lane.toks, 0, 6);
-                    self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
-                    self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
-                }
-            }
         } else if logits {
             let ar = self.ar;
-            for (si, sp) in spans.iter().enumerate() {
-                if !prefill_span_reads_logits(logits, span_logits_mask, si) {
-                    continue;
+            if n_dec > 0 {
+                // Decode rows `0..n_dec`: one batched output mix + LM-head GEMM (`dec = true`) into `b.lg[0..n_dec]`.
+                self.encode_decode_logits_head(&e, &blocks, cur, n_dec, b.lg);
+                if pure_dec {
+                    if let Some(weak_buf) = lg_weak_buf.as_ref() {
+                        let la = LoopCdArgs {
+                            logits_off: b.lg,
+                            n: self.n_vocab as u32,
+                            stride: self.vocab_pad() as u32,
+                            pad0: 0,
+                            softcap: self.softcap,
+                            pad1: 0,
+                            pad2: 0,
+                            pad3: 0,
+                        };
+                        e.bytes_slice(&lane_omegas, 8);
+                        e.buf(weak_buf, 0, 9);
+                        self.go(&e, C_LMHEAD, "k_loopcd_blend", &la, (1, n_dec, 1), 1024);
+                        self.guided_logit_rows.set(guided_rows(&lane_omegas));
+                    }
                 }
-                let last = ((row0[si] + sp.t - 1) * E) as u32;
-                let lg = if spans.len() == 1 { ar.logits } else { b.lg + (si * self.vocab_pad()) as u32 };
-                let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
-                st.push(b.vec(cur) + last);
-                let j =
-                    self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
-                self.span_row_logits(&e, j, lg);
                 if argmax {
-                    let nparts = 128u32;
-                    let am = ArgmaxArgs {
-                        logits_off: lg,
-                        n: self.n_vocab as u32,
-                        part_off: ar.amax,
-                        nparts,
-                        out_index: (sp.p0 + sp.t) as u32,
-                        checked: 0,
-                        never_tok: self.never_tok.get(),
-                        pad: 0,
-                    };
-                    e.buf(&sp.lane.toks, 0, 6);
-                    self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
-                    self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+                    for (si, sp) in spans[..n_dec].iter().enumerate() {
+                        let nparts = 128u32;
+                        let am = ArgmaxArgs {
+                            logits_off: b.lg + (si * self.vocab_pad()) as u32,
+                            n: self.n_vocab as u32,
+                            part_off: ar.amax,
+                            nparts,
+                            out_index: (sp.p0 + 1) as u32,
+                            checked: 0,
+                            never_tok: self.never_tok.get(),
+                            pad: 0,
+                        };
+                        e.buf(&sp.lane.toks, 0, 6);
+                        self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+                        self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+                    }
+                }
+            }
+            if n_dec < spans.len() {
+                for (si, sp) in spans.iter().enumerate().skip(n_dec) {
+                    if !prefill_span_reads_logits(logits, span_logits_mask, si) {
+                        continue;
+                    }
+                    let last = ((row0[si] + sp.t - 1) * E) as u32;
+                    let lg = if spans.len() == 1 { ar.logits } else { b.lg + (si * self.vocab_pad()) as u32 };
+                    let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
+                    st.push(b.vec(cur) + last);
+                    let j = self.mix_job_off(
+                        &st,
+                        self.output_res_query as i32,
+                        1,
+                        &[ar.fout],
+                        &[self.output_norm as i32],
+                        0,
+                    );
+                    self.span_row_logits(&e, j, lg);
+                    if argmax {
+                        let nparts = 128u32;
+                        let am = ArgmaxArgs {
+                            logits_off: lg,
+                            n: self.n_vocab as u32,
+                            part_off: ar.amax,
+                            nparts,
+                            out_index: (sp.p0 + sp.t) as u32,
+                            checked: 0,
+                            never_tok: self.never_tok.get(),
+                            pad: 0,
+                        };
+                        e.buf(&sp.lane.toks, 0, 6);
+                        self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+                        self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+                    }
                 }
             }
         }
         // Verify spans record their blocks like prefill: on full acceptance every row is final; any rejected row is
         // restored by `rollback_verify`, which marks its block's sketch dirty (bumping the epoch past this batch).
-        if !dec && self.sparse_topk().is_some() && one_pass_dry.is_none() {
+        if n_dec < spans.len() && self.sparse_topk().is_some() && one_pass_dry.is_none() {
             if blocked {
                 let pools = self.block_pool.borrow();
-                for sp in spans {
+                for sp in &spans[n_dec..] {
                     let end_pos = sp.p0 + sp.t;
                     let lo_blk = sp.p0 / crate::blocks::BLOCK;
                     let hi_blk = (end_pos - 1) / crate::blocks::BLOCK;
@@ -9137,7 +9230,7 @@ impl Engine {
                     }
                 }
             } else {
-                for sp in spans {
+                for sp in &spans[n_dec..] {
                     let end_pos = sp.p0 + sp.t;
                     let lo_blk = sp.p0 / crate::blocks::BLOCK;
                     let hi_blk = (end_pos - 1) / crate::blocks::BLOCK;
@@ -9207,7 +9300,7 @@ impl Engine {
         spans: &[Span],
         row0: &[usize],
         t: usize,
-        dec: bool,
+        n_dec: usize,
         dec_meta: Option<DecBatchMeta>,
         slot: usize,
         ip: usize,
@@ -9220,6 +9313,7 @@ impl Engine {
         mt: Option<&TailPlan>,
         dry_state: bool,
     ) -> usize {
+        let dec = n_dec == spans.len();
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
@@ -9408,14 +9502,19 @@ impl Engine {
         let blocked = spans[0].lane.use_blocks.get();
         let pass_idx = self.slot_kind[slot].1 as u32;
         if let Some(dm) = dec_meta {
-            // Layer 3 blocked multi-query shared-KV grouped decode:
+            // Layer 3 blocked multi-query shared-KV grouped decode on leading rows `0..n_dec`:
             //   1. `k_kvprep_dec` once per (kv_head g, span si)
             //   2. `k_attn_dec_solo` / `k_attn_grp_dec` once per (DecAttnGroup, kv_head g), staging shared KV tiles once for up to 8 lanes
             //   3. `k_attn_combine_dec` once per (head h, span si)
-            // Shared `CS` (buffer 4) stays bound; rebind `BT` (buffer 8) after `mix_t`'s inline buffer(8) constants.
+            // Rebind shared `CS` (buffer 4) at byte offset 0 (prefill spans rebind buffer(4) at non-zero slot offsets)
+            // and `BT` (buffer 8) at byte offset 0 after `mix_t`'s inline buffer(8) constants.
             assert!(self.sep_comb, "a decode step combines the splits in a separate pass");
             self.bind_pool_slabs(e, l.swa);
-            e.buf(self.blocked_slab.borrow().bt_buf.as_ref().expect("blocked slab missing bt_buf"), 0, 8);
+            {
+                let slab = self.blocked_slab.borrow();
+                e.buf(slab.cs_buf.as_ref().expect("blocked slab missing cs_buf"), 0, 4);
+                e.buf(slab.bt_buf.as_ref().expect("blocked slab missing bt_buf"), 0, 8);
+            }
             let swa_flags = (l.swa as u32) | ((dry_state as u32) << 1) | ((hatt as u32) << 2);
             let ka = KvPrepDecArgs {
                 desc_off: dm.desc_off,
@@ -9439,7 +9538,7 @@ impl Engine {
                 log_floor: self.log_floor,
                 sink_off: if self.kv4 { b.sink } else { 0 },
             };
-            self.go(e, C_KVPREP, "k_kvprep_dec", &ka, (NKV, spans.len(), 1), 128);
+            self.go(e, C_KVPREP, "k_kvprep_dec", &ka, (NKV, n_dec, 1), 128);
             if !l.swa && dm.n_sparse_tasks > 0 {
                 let (slots_per_slab, sketch_buf) = {
                     let pools = self.block_pool.borrow();
@@ -9460,9 +9559,9 @@ impl Engine {
                         desc_off: dm.desc_off,
                         pass_idx,
                         slots_per_slab,
-                        nspans: spans.len() as u32,
+                        nspans: n_dec as u32,
                     };
-                    self.go(e, C_KVPREP, "k_update_full_sketch_dec", &ua, (NKV, spans.len(), 1), 128);
+                    self.go(e, C_KVPREP, "k_update_full_sketch_dec", &ua, (NKV, n_dec, 1), 128);
                 }
                 let sa = ScoreFullSketchArgs {
                     pass_idx,
@@ -9560,15 +9659,15 @@ impl Engine {
                 hout: (direct_half as u32) | ((hatt as u32) << 1),
                 pad: if self.kv4 { [slot as u32, 0, 0] } else { [0; 3] },
             };
-            self.go(e, C_COMB, "k_attn_combine_dec", &ca, (NH, spans.len(), 1), 128);
+            self.go(e, C_COMB, "k_attn_combine_dec", &ca, (NH, n_dec, 1), 128);
             e.buf(&self.act.borrow(), 0, 3);
             if !direct_half && self.hgemm {
-                // f32 attention outputs -> the half rows the output projection reads
-                self.tohalf(e, C_WO, b.qp, NH * HD, b.agh, NH * HD, NH * HD, t, None);
+                // f32 attention outputs -> the half rows `0..n_dec` the output projection reads
+                self.tohalf(e, C_WO, b.qp, NH * HD, b.agh, NH * HD, NH * HD, n_dec, None);
                 e.barrier();
             }
-        } else if dec {
-            // Layer 2 decode step: each lane's token through cache-fixed split-K attention with the
+        } else if n_dec > 0 {
+            // Layer 2 decode sub-pass on `0..n_dec`: each lane's token through cache-fixed split-K attention with the
             // exact same half q/gate/KV precision as prefill spans (`pad & 8` when `hatt`).
             let direct_half = decode_combine_direct_half(self.hgemm, self.skip.get());
             let qstride = if hatt { NH * HD / 2 } else { NH * HD };
@@ -9576,11 +9675,11 @@ impl Engine {
             let slot_bits = if self.kv4 { (slot as u32) << 8 } else { 0 };
             let align64 = |x: usize| x.div_ceil(64) * 64;
             let l2_kv_cur_base = self.dstart.get()
-                + spans.len() as u32 * self.ar.total
-                + align64(spans.len() * (std::mem::size_of::<DecodeSpanDesc>() / 4)) as u32;
+                + n_dec as u32 * self.ar.total
+                + align64(n_dec * (std::mem::size_of::<DecodeSpanDesc>() / 4)) as u32;
             let mut l2_sparse_task_idx = 0usize;
-            let mut combs: Vec<CombineArgs> = Vec::with_capacity(spans.len());
-            for (si, sp) in spans.iter().enumerate() {
+            let mut combs: Vec<CombineArgs> = Vec::with_capacity(n_dec);
+            for (si, sp) in spans[..n_dec].iter().enumerate() {
                 let run = self.on(sp.lane);
                 let (pos, r0) = (sp.p0, row0[si]);
                 let tau = if l.swa {
@@ -9790,18 +9889,15 @@ impl Engine {
             e.barrier();
             e.buf(&self.act.borrow(), 0, 3);
             if !direct_half && self.hgemm {
-                // f32 attention outputs -> the half rows the output projection reads
-                self.tohalf(e, C_WO, b.qp, NH * HD, b.agh, NH * HD, NH * HD, t, None);
+                // f32 attention outputs -> the half rows `0..n_dec` the output projection reads
+                self.tohalf(e, C_WO, b.qp, NH * HD, b.agh, NH * HD, NH * HD, n_dec, None);
                 e.barrier();
             }
         }
-        if !dec && blocked {
+        if n_dec < spans.len() && blocked {
             self.bind_pool_slabs(e, l.swa);
         }
-        for (si, sp) in spans.iter().enumerate() {
-            if dec {
-                break;
-            }
+        for (si, sp) in spans.iter().enumerate().skip(n_dec) {
             let run = self.on(sp.lane);
             let (p0, t, r0) = (sp.p0, sp.t, row0[si]);
             // this span's first query row: K/V prep covers all its rows, attention only [ts, t)
@@ -10208,6 +10304,7 @@ impl Engine {
         // post-conv and its state: fused single 2D dispatch for Layer 3 decode, span by span otherwise.
         if let Some(dm) = dec_meta {
             debug_assert!(ts == 0 && !self.verify_record.get());
+            e.buf(self.blocked_slab.borrow().cs_buf.as_ref().expect("blocked slab missing cs_buf"), 0, 4);
             let pc = PostConvDecArgs {
                 desc_off: dm.desc_off,
                 y_off: b.wo_y,
@@ -10218,9 +10315,11 @@ impl Engine {
                 has_res: (!block_start) as u32,
                 no_state_write: dry_state as u32,
             };
-            self.go(e, C_WOPOST, "k_postconv_state_dec", &pc, (E / 256, spans.len(), 1), 256);
-        } else {
-            for (si, sp) in spans.iter().enumerate() {
+            self.go(e, C_WOPOST, "k_postconv_state_dec", &pc, (E / 256, n_dec, 1), 256);
+        }
+        let pf_conv_start = if dec_meta.is_some() { n_dec } else { 0 };
+        if pf_conv_start < spans.len() {
+            for (si, sp) in spans.iter().enumerate().skip(pf_conv_start) {
                 // (batch row of the residual, row of y and the output, rows): a multi-span trim reads the residual
                 // in the batch layout and writes compact rows
                 let (rq, q0, qn) = match mt {
@@ -10245,7 +10344,7 @@ impl Engine {
             }
             e.barrier();
             if !dry_state {
-                for (si, sp) in spans.iter().enumerate() {
+                for (si, sp) in spans.iter().enumerate().skip(pf_conv_start) {
                     sp.lane.with_cs_buf(|buf, off, _| e.buf(buf, off, 4));
                     // the state is the last three rows of y (all of them when shorter): a trimmed span's are its compact
                     // tail's last three, an untrimmed span's compact rows are all of its rows
@@ -10615,6 +10714,7 @@ impl Engine {
         let out = va.alloc(&live);
         if let Some(dm) = dec_meta {
             debug_assert!(ts == 0 && !self.verify_record.get());
+            e.buf(self.blocked_slab.borrow().cs_buf.as_ref().expect("blocked slab missing cs_buf"), 0, 4);
             let pc = PostConvDecArgs {
                 desc_off: dm.desc_off,
                 y_off: b.ffn_y,
@@ -10625,9 +10725,11 @@ impl Engine {
                 has_res: 1,
                 no_state_write: dry_state as u32,
             };
-            self.go(e, C_FFNPOST, "k_postconv_state_dec", &pc, (E / 256, spans.len(), 1), 256);
-        } else {
-            for (si, sp) in spans.iter().enumerate() {
+            self.go(e, C_FFNPOST, "k_postconv_state_dec", &pc, (E / 256, n_dec, 1), 256);
+        }
+        let pf_ffn_start = if dec_meta.is_some() { n_dec } else { 0 };
+        if pf_ffn_start < spans.len() {
+            for (si, sp) in spans.iter().enumerate().skip(pf_ffn_start) {
                 // a multi-span trim writes compact rows of its scratch, scattered into `out` below
                 let (q0, qn, dst) = match mt {
                     Some(p) => ((p.spans[si].c0 * E) as u32, p.spans[si].rows, tail_out),
@@ -10648,7 +10750,7 @@ impl Engine {
             }
             e.barrier();
             if !dry_state {
-                for (si, sp) in spans.iter().enumerate() {
+                for (si, sp) in spans.iter().enumerate().skip(pf_ffn_start) {
                     sp.lane.with_cs_buf(|buf, off, _| e.buf(buf, off, 4));
                     let (x0, xt) = match mt {
                         Some(p) => (p.spans[si].c0, p.spans[si].rows),

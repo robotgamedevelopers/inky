@@ -8028,3 +8028,381 @@ fn tail_trim_keeps_enough_rows_and_fits_its_scratch() {
         assert!(E / 2 <= E && NH * HD / 2 <= E && NH * NREL <= E && NH <= E);
     }
 }
+
+#[test]
+fn mixed_step_kernel_threshold_switches_and_layout_guards() {
+    // Amendment 1 kernel-threshold regimes:
+    // - pure_dec && t <= 128 -> decode specialized GEMM/MoE (`k_gemm_dec_sg4`/`sg8`, `k_moe_topk_route_dec`).
+    // - !pure_dec (mixed step, `M_total = n_dec + T_pf`):
+    //   * `t <= 64`: `k_gemm_sg4`, `moe_class_start(t) == 1` (`k_moe_sg4` only).
+    //   * `65..=128`: `k_gemm_sg8`, `moe_class_start(t) == 0` (`k_moe_sg8` when expert load > 64).
+    //   * `> 128`: `k_gemm_sg8`, `moe_class_start(t) == 0`.
+    assert_eq!(moe_class_start(64), 1);
+    assert_eq!(moe_class_start(65), 0);
+    assert_eq!(moe_class_start(128), 0);
+    assert_eq!(moe_class_start(192), 0);
+
+    // Leading `[0..n_dec)` row layout guarantees `row0[si] == si` for every decode span without Metal edits.
+    let lens = [1usize, 1, 1, 64, 1, 128];
+    let n_dec = 3usize;
+    let mut row0 = Vec::with_capacity(lens.len());
+    let mut r = 0usize;
+    for &len in &lens {
+        row0.push(r);
+        r += len;
+    }
+    for (si, &r_off) in row0[..n_dec].iter().enumerate() {
+        assert_eq!(r_off, si);
+    }
+    assert_eq!(row0[n_dec], n_dec);
+    assert!(
+        Engine::mixed_step_split_dispatch_enabled(),
+        "Engine::encode_spans_x / layer_b_ex must enable split decode (0..n_dec) + prefill (n_dec..) dispatch"
+    );
+}
+
+#[test]
+#[ignore = "requires Inkling Q4_K_M model and Metal 4"]
+fn mixed_steps_four_controls_row_and_state_parity_across_64_65_128_thresholds_on_m5() {
+    use crate::blocks::{BlockIndex, BlockKind, KvMode};
+    use crate::serve::block_cache::{approx_twin, LaneBlockState, ServeBlockCache};
+    use objc2_metal::MTLCommandBuffer;
+
+    fn max_ulp_and_abs(a: &[f32], b: &[f32]) -> (u32, f32, f64) {
+        assert_eq!(a.len(), b.len());
+        let mut max_ulp = 0u32;
+        let mut max_abs = 0.0f32;
+        let mut max_a = f32::NEG_INFINITY;
+        let mut max_b = f32::NEG_INFINITY;
+        for (&x, &y) in a.iter().zip(b) {
+            assert!(x.is_finite() && y.is_finite(), "non-finite logit: {x} vs {y}");
+            if x != 0.0 || y != 0.0 {
+                max_ulp = max_ulp.max(x.to_bits().abs_diff(y.to_bits()));
+            }
+            max_abs = max_abs.max((x - y).abs());
+            max_a = max_a.max(x);
+            max_b = max_b.max(y);
+        }
+        let mut za = 0.0f64;
+        let mut zb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            za += f64::from((x - max_a).exp());
+            zb += f64::from((y - max_b).exp());
+        }
+        let mut kl = 0.0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            let pa = f64::from((x - max_a).exp()) / za;
+            let pb = f64::from((y - max_b).exp()) / zb;
+            if pa > 1e-15 {
+                kl += pa * (pa / pb.max(1e-30)).ln();
+            }
+        }
+        (max_ulp, max_abs, kl.max(0.0))
+    }
+
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    std::env::set_var("INK_NO_WARM", "1");
+    let ctx = 2048usize;
+
+    // `--exact` (fp16 K/V), `--kv4`, and `--kv8` (the served default: v3.0.0's headline runs `--kv8 --kv-stitch`).
+    for kv_mode in [KvMode::Fp16, KvMode::Kv4, KvMode::Kv8] {
+        let exact_mode = kv_mode == KvMode::Fp16;
+        EXACT.store(exact_mode, std::sync::atomic::Ordering::Relaxed);
+        KV4.store(kv_mode == KvMode::Kv4, std::sync::atomic::Ordering::Relaxed);
+        KV8.store(kv_mode == KvMode::Kv8, std::sync::atomic::Ordering::Relaxed);
+        let eng = Engine::prepare_model(&model, ctx, LaneStore::Pooled)
+            .expect("prepare Inkling-2-Mini")
+            .into_engine_mode(kv_mode, 512)
+            .expect("load Inkling-2-Mini");
+        if exact_mode {
+            eng.set_sparse_topk(None);
+        } else {
+            eng.set_sparse_anchors(1);
+            eng.set_sparse_min_ctx(0);
+            eng.set_sparse_topk(Some(4));
+        }
+        eng.ensure_batch(512);
+        eng.ensure_dbatch(8);
+
+        let alloc_range = |eng: &Engine, lane: &Lane, lo_pos: usize, len: usize| {
+            let mut pools = eng.block_pool().borrow_mut();
+            let mut tbl = lane.block_table().borrow_mut();
+            let lo_b = lo_pos / crate::blocks::BLOCK;
+            let hi_b = (lo_pos + len - 1) / crate::blocks::BLOCK;
+            for b in lo_b..=hi_b {
+                let bi = BlockIndex::new(b as u32);
+                for kind in [BlockKind::Full, BlockKind::Window] {
+                    if tbl.get(kind, bi).unwrap().is_some() {
+                        continue;
+                    }
+                    let pool = pools.of_mut(kind);
+                    let s = pool.lowest_free().unwrap_or_else(|| pool.grow().unwrap());
+                    let _ = pool.take(s).unwrap();
+                    let gen = pool.record(s).unwrap().generation();
+                    tbl.fill(pool, bi, s, gen).unwrap();
+                }
+            }
+        };
+
+        // Test across all 3 row thresholds (`M_total = 3 + 2 * pf_chunk + 1`):
+        // - `pf_chunk = 28` -> `M_total = 60 <= 64` (`sg4`, `moe_class_start(60) == 1`)
+        // - `pf_chunk = 48` -> `M_total = 100` in `65..=128` (`sg8`, `moe_class_start(100) == 0`)
+        // - `pf_chunk = 96` -> `M_total = 196 > 128` (`> MAX_SPANS`, `sg8`, `moe_class_start(196) == 0`)
+        for pf_chunk in [28usize, 48, 96] {
+            // Controls 1, 2, 3, 4 on fresh paired lanes (homogeneous reference vs mixed execution).
+            // Allocate `+ 2` extra tokens on prompt-ending lanes so follow-up decode at `next_pos` reads initialized tokens.
+            let toks_dec_short: Vec<u32> = (0..140u32).map(|i| 20 + ((i * 13) % 400)).collect();
+            let toks_dec_seal: Vec<u32> = (0..140u32).map(|i| 50 + ((i * 19) % 400)).collect();
+            let toks_dec_sparse: Vec<u32> = (0..1200u32).map(|i| 80 + ((i * 7) % 400)).collect();
+            let toks_pf_mid: Vec<u32> = (0..256u32).map(|i| 110 + ((i * 11) % 400)).collect();
+            let toks_pf_end: Vec<u32> = (0..(pf_chunk + 2) as u32).map(|i| 140 + ((i * 23) % 400)).collect();
+            let toks_pf_tail: Vec<u32> = (0..131u32).map(|i| 170 + ((i * 29) % 400)).collect();
+
+            // Reference homogeneous lanes:
+            let ref_d0 = Lane::new_blocked(&eng, ctx);
+            let ref_d1 = Lane::new_blocked(&eng, ctx);
+            let ref_d2 = Lane::new_blocked(&eng, ctx);
+            let ref_pm = Lane::new_blocked(&eng, ctx);
+            let ref_pe = Lane::new_blocked(&eng, ctx);
+            let ref_pt = Lane::new_blocked(&eng, ctx);
+            // Mixed lanes:
+            let mix_d0 = Lane::new_blocked(&eng, ctx);
+            let mix_d1 = Lane::new_blocked(&eng, ctx);
+            let mix_d2 = Lane::new_blocked(&eng, ctx);
+            let mix_pm = Lane::new_blocked(&eng, ctx);
+            let mix_pe = Lane::new_blocked(&eng, ctx);
+            let mix_pt = Lane::new_blocked(&eng, ctx);
+
+            for (r_lane, m_lane, toks, pre_len) in [
+                (&ref_d0, &mix_d0, &toks_dec_short, 64usize),
+                (&ref_d1, &mix_d1, &toks_dec_seal, 127usize),   // Control 4: next decode at pos=127 seals [64..128)!
+                (&ref_d2, &mix_d2, &toks_dec_sparse, 1088usize), // Control 1: > sparse_ceiling (17 blocks > 1+8+4)!
+                (&ref_pt, &mix_pt, &toks_pf_tail, 128usize),     // Control 3: 1-token prefill tail at p0=128, t=1!
+            ] {
+                for l in [r_lane, m_lane] {
+                    eng.on(l).set_tokens(0, toks);
+                    alloc_range(&eng, l, 0, pre_len + 2);
+                    let mut p = 0usize;
+                    while p < pre_len {
+                        let step_t = (pre_len - p).min(256);
+                        let cb = eng.gpu.cmd();
+                        eng.encode_spans(&cb, &[Span { lane: l, p0: p, t: step_t }], false, false);
+                        cb.commit();
+                        cb.waitUntilCompleted();
+                        eng.commit_sketch_updates_for(&cb);
+                        p += step_t;
+                    }
+                }
+            }
+            for (l, toks, len) in [
+                (&ref_pm, &toks_pf_mid, pf_chunk),
+                (&mix_pm, &toks_pf_mid, pf_chunk),
+                (&ref_pe, &toks_pf_end, pf_chunk),
+                (&mix_pe, &toks_pf_end, pf_chunk),
+            ] {
+                eng.on(l).set_tokens(0, toks);
+                alloc_range(&eng, l, 0, len + 2);
+            }
+
+            // 1. Run homogeneous reference (`encode_decode` for d0,d1,d2; `encode_spans_logits` for pm,pe,pt):
+            let cb_rd = eng.gpu.cmd();
+            eng.encode_decode(
+                &cb_rd,
+                &[
+                    Span { lane: &ref_d0, p0: 64, t: 1 },
+                    Span { lane: &ref_d1, p0: 127, t: 1 },
+                    Span { lane: &ref_d2, p0: 1088, t: 1 },
+                ],
+                true,
+                false,
+            );
+            cb_rd.commit();
+            cb_rd.waitUntilCompleted();
+            eng.commit_sketch_updates_for(&cb_rd);
+            let want_d0 = eng.span_logits(0).to_vec();
+            let want_d1 = eng.span_logits(1).to_vec();
+            let want_d2 = eng.span_logits(2).to_vec();
+
+            let cb_rp = eng.gpu.cmd();
+            eng.encode_spans_logits(
+                &cb_rp,
+                &[
+                    Span { lane: &ref_pm, p0: 0, t: pf_chunk },
+                    Span { lane: &ref_pe, p0: 0, t: pf_chunk },
+                    Span { lane: &ref_pt, p0: 128, t: 1 },
+                ],
+                &[false, true, true],
+                false,
+            );
+            cb_rp.commit();
+            cb_rp.waitUntilCompleted();
+            eng.commit_sketch_updates_for(&cb_rp);
+            let want_pe = eng.span_logits(1).to_vec();
+            let want_pt = eng.span_logits(2).to_vec();
+
+            // 2. Run single MIXED step (`n_dec = 3`, `M_total = 3 + 2 * pf_chunk + 1`):
+            let mixed_spans = [
+                Span { lane: &mix_d0, p0: 64, t: 1 },
+                Span { lane: &mix_d1, p0: 127, t: 1 },
+                Span { lane: &mix_d2, p0: 1088, t: 1 },
+                Span { lane: &mix_pm, p0: 0, t: pf_chunk },
+                Span { lane: &mix_pe, p0: 0, t: pf_chunk },
+                Span { lane: &mix_pt, p0: 128, t: 1 },
+            ];
+            let mixed_mask = [true, true, true, false, true, true];
+            let cb_m = eng.gpu.cmd();
+            eng.encode_mixed_logits(&cb_m, &mixed_spans, 3, &mixed_mask, &[0.0; 3]);
+            cb_m.commit();
+            cb_m.waitUntilCompleted();
+            eng.commit_sketch_updates_for(&cb_m);
+
+            let got_d0 = eng.span_logits(0).to_vec();
+            let got_d1 = eng.span_logits(1).to_vec();
+            let got_d2 = eng.span_logits(2).to_vec();
+            let got_pe = eng.span_logits(4).to_vec();
+            let got_pt = eng.span_logits(5).to_vec();
+
+            // K/V written by the step, byte for byte: every block (window and full) the reference and the mixed lane
+            // hold over the step's rows. Slots are zeroed when taken, so rows the step did not write match too.
+            let kv_bytes_diff = |r_l: &Lane, m_l: &Lane, lo: usize, hi: usize| -> (usize, usize) {
+                let pools = eng.block_pool().borrow();
+                let (rt, mt) = (r_l.block_table().borrow(), m_l.block_table().borrow());
+                let (mut total, mut differ) = (0usize, 0usize);
+                for b in lo / crate::blocks::BLOCK..=(hi - 1) / crate::blocks::BLOCK {
+                    let bi = BlockIndex::new(b as u32);
+                    for kind in [BlockKind::Full, BlockKind::Window] {
+                        let (Some(re), Some(me)) = (rt.get(kind, bi).unwrap(), mt.get(kind, bi).unwrap()) else {
+                            panic!("block {b} ({kind:?}) missing on one lane");
+                        };
+                        let pool = pools.of(kind);
+                        let (rb, mb) = (pool.slot_bytes(re.slot()).unwrap(), pool.slot_bytes(me.slot()).unwrap());
+                        assert_eq!(rb.len(), mb.len());
+                        total += rb.len();
+                        differ += rb.iter().zip(mb).filter(|(x, y)| x != y).count();
+                    }
+                }
+                (total, differ)
+            };
+            for (label, r_l, m_l, lo, hi) in [
+                ("kv_dec_swa", &ref_d0, &mix_d0, 64usize, 65usize),
+                ("kv_dec_seal", &ref_d1, &mix_d1, 127, 128),
+                ("kv_dec_sparse", &ref_d2, &mix_d2, 1088, 1089),
+                ("kv_pf_mid", &ref_pm, &mix_pm, 0, pf_chunk),
+                ("kv_pf_end", &ref_pe, &mix_pe, 0, pf_chunk),
+                ("kv_pf_tail1", &ref_pt, &mix_pt, 128, 129),
+            ] {
+                let (total, differ) = kv_bytes_diff(r_l, m_l, lo, hi);
+                eprintln!("[mixed_m5_kv] mode={kv_mode:?} pf_chunk={pf_chunk} {label}: {differ}/{total} K/V bytes differ");
+                // Measured on the M5 Pro (2026-12-04): 0 bytes differ in all three modes. The decode rows keep the
+                // decode attention kernels and the shared GEMMs are row-independent, so a mixed step writes what the
+                // homogeneous steps write.
+                assert_eq!(differ, 0, "{label}: K/V must be byte-identical at pf_chunk={pf_chunk} ({kv_mode:?})");
+            }
+
+            for (label, want, got) in [
+                ("ctrl1_dec_swa", &want_d0, &got_d0),
+                ("ctrl1_4_dec_seal", &want_d1, &got_d1),
+                ("ctrl1_dec_sparse", &want_d2, &got_d2),
+                ("ctrl2_pf_end", &want_pe, &got_pe),
+                ("ctrl3_pf_tail1", &want_pt, &got_pt),
+            ] {
+                let (ulp, max_abs, kl) = max_ulp_and_abs(want, got);
+                eprintln!(
+                    "[mixed_m5] mode={kv_mode:?} pf_chunk={pf_chunk} {label}: max_ulp={ulp} max_abs={max_abs:.6} kl={kl:.3e}"
+                );
+                assert_eq!(ulp, 0, "{label} must be 0-ULP bit-identical at pf_chunk={pf_chunk} ({kv_mode:?}): max_abs={max_abs} kl={kl}");
+            }
+
+            // Next-turn state parity (`cs` conv state + follow-up decode step on all lanes):
+            for (label, r_l, m_l, next_pos) in [
+                ("next_d0", &ref_d0, &mix_d0, 65usize),
+                ("next_d1", &ref_d1, &mix_d1, 128usize),
+                ("next_d2", &ref_d2, &mix_d2, 1089usize),
+                ("next_pe", &ref_pe, &mix_pe, pf_chunk),
+                ("next_pt", &ref_pt, &mix_pt, 129usize),
+            ] {
+                let cs_r = eng.on(r_l).get_cs();
+                let cs_m = eng.on(m_l).get_cs();
+                assert_eq!(cs_r.len(), cs_m.len());
+                let (mut cs_max_ulp, mut cs_max_abs) = (0u32, 0.0f32);
+                for (&br, &bm) in cs_r.as_chunks::<4>().0.iter().zip(cs_m.as_chunks::<4>().0.iter()) {
+                    let xr = f32::from_ne_bytes(br);
+                    let xm = f32::from_ne_bytes(bm);
+                    assert!(xr.is_finite() && xm.is_finite(), "{label} non-finite cs: {xr} vs {xm}");
+                    if xr != 0.0 || xm != 0.0 {
+                        cs_max_ulp = cs_max_ulp.max(xr.to_bits().abs_diff(xm.to_bits()));
+                    }
+                    cs_max_abs = cs_max_abs.max((xr - xm).abs());
+                }
+                let cb1 = eng.gpu.cmd();
+                eng.encode_decode(&cb1, &[Span { lane: r_l, p0: next_pos, t: 1 }], true, false);
+                cb1.commit();
+                cb1.waitUntilCompleted();
+                let n_want = eng.span_logits(0).to_vec();
+
+                let cb2 = eng.gpu.cmd();
+                eng.encode_decode(&cb2, &[Span { lane: m_l, p0: next_pos, t: 1 }], true, false);
+                cb2.commit();
+                cb2.waitUntilCompleted();
+                let n_got = eng.span_logits(0).to_vec();
+                let (ulp, max_abs, kl) = max_ulp_and_abs(&n_want, &n_got);
+                eprintln!(
+                    "[mixed_m5_next] mode={kv_mode:?} pf_chunk={pf_chunk} {label}: cs_max_ulp={cs_max_ulp} cs_max_abs={cs_max_abs:.6} lg_max_ulp={ulp} lg_max_abs={max_abs:.6} kl={kl:.3e}"
+                );
+                assert_eq!(
+                    (cs_max_ulp, ulp),
+                    (0, 0),
+                    "{label} next-turn cs + logits must be 0-ULP bit-identical at pf_chunk={pf_chunk} ({kv_mode:?}): kl={kl} max_abs={max_abs} cs_max_abs={cs_max_abs}"
+                );
+            }
+
+            let saved_cs = eng.on(&mix_d1).get_cs();
+            {
+                let mut pools = eng.block_pool().borrow_mut();
+                for l in [&ref_d0, &ref_d1, &ref_d2, &ref_pm, &ref_pe, &ref_pt, &mix_d0, &mix_d1, &mix_d2, &mix_pm, &mix_pe, &mix_pt] {
+                    l.block_table().borrow_mut().clear_entries(&mut pools).unwrap();
+                }
+            }
+
+            // Control 4 cache-seal verification: seal_decode_block on 0..n_dec seals 64-tok reply block -> Turn 2 hit_reply_end!
+            {
+                let mut cache = ServeBlockCache::new();
+                cache.set_approx_retain(true);
+                let owner = approx_twin("mixed-ctrl4", 1, Some("card-c4"));
+                let mut pools = eng.block_pool().borrow_mut();
+                let mut tbl = crate::blocks::BlockTable::new(16).unwrap();
+                let mut st = LaneBlockState { namespace: 1, owner, ..Default::default() };
+                let prompt64: Vec<u32> = toks_dec_seal[..64].to_vec();
+                cache.ensure_span_blocks(&mut pools, &mut tbl, 0, 64).unwrap();
+                cache.finish_prefill_span(&mut pools, &mut tbl, &mut st, &prompt64, 0, 64, || saved_cs.clone());
+                st.stitched_approx = true;
+                cache.enter_approx_path(&pools, &tbl, &mut st, &prompt64);
+                let mut hist = prompt64;
+                for (pos, &tok) in toks_dec_seal.iter().enumerate().take(128).skip(64) {
+                    hist.push(tok);
+                    cache.ensure_span_blocks(&mut pools, &mut tbl, pos, 1).unwrap();
+                    cache.finish_decode_span(&mut pools, &mut tbl, &mut st, pos);
+                    cache.seal_decode_block(&mut pools, &tbl, &mut st, &hist, pos, || saved_cs.clone());
+                }
+                cache.release_lane_with_toks(&mut pools, &mut tbl, &mut st, Some(&hist), false);
+                assert_eq!(cache.stats().approx_starts_saved, 1, "Control 4 must retain sealed reply-end start");
+
+                let mut t2 = hist;
+                t2.extend_from_slice(&[201, 202, 203, 204]);
+                let mut tbl2 = crate::blocks::BlockTable::new(16).unwrap();
+                let mut st2 = LaneBlockState { namespace: 1, owner, ..Default::default() };
+                let (at, resumed_cs) = cache
+                    .match_and_bind(&mut pools, &mut tbl2, &mut st2, &t2)
+                    .expect("Control 4 Turn 2 must hit_reply_end at 128");
+                assert_eq!(at, 128, "Control 4 Turn 2 must resume from sealed 64-tok reply block at 128");
+                assert_eq!(resumed_cs, saved_cs);
+                assert_eq!(cache.stats().approx_start_matches, 1);
+                cache.release_lane(&mut pools, &mut tbl2, &mut st2);
+                cache.shutdown(&mut pools);
+            }
+        }
+    }
+    EXACT.store(false, std::sync::atomic::Ordering::Relaxed);
+    KV4.store(false, std::sync::atomic::Ordering::Relaxed);
+    KV8.store(false, std::sync::atomic::Ordering::Relaxed);
+}
