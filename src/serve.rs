@@ -117,10 +117,10 @@ pub struct ServeOpts {
     /// opt-in DSpark drafter GGUF path (`--dspark`; `None` keeps standard 1-token decode)
     pub dspark: Option<std::path::PathBuf>,
     /// draft tokens per speculative verify step (`--draft-k`, default 3): `1..=4`, or `1..=8` with
-    /// prompt lookup on (the default; `INK_PROMPT_LOOKUP=0` opts out) and no `--dspark`
+    /// prompt lookup on (`INK_PROMPT_LOOKUP=1`; off by default) and no `--dspark`
     pub draft_k: usize,
-    /// prompt-lookup (n-gram) drafting on the speculative verify path (internal `INK_PROMPT_LOOKUP`, on by default,
-    /// `=0` opts out); with
+    /// prompt-lookup (n-gram) drafting on the speculative verify path (internal `INK_PROMPT_LOOKUP`, off by default after
+    /// two M5 timing pairs, `=1` opts in); with
     /// `--dspark`, n-gram first and the DSpark drafter as the fallback for a lane without a match
     pub prompt_lookup: bool,
     /// the prompt-lookup cost gate's price of one extra verify row (internal `INK_PL_ROW_COST`; `0` = gate off)
