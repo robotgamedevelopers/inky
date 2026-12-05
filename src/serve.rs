@@ -3928,6 +3928,8 @@ fn scheduler_with_mixed(
         // next decode step (drafts come from the lane's history, so nothing is owed). Verify spans themselves ride
         // only decode steps.
         let allow_mixed = mixed_steps && !any_runnable_loopcd;
+        // engine path counters, published once a step (`/metrics`)
+        live.set_moe_decode_rg_passes(eng.moe_rg_passes());
         let planned_at = Instant::now();
         let step_plan =
             step::plan_with_mixed(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK, prefill_step_cap, allow_mixed);

@@ -2384,6 +2384,9 @@ pub struct Engine {
     pub(crate) test_decode_dispatches: Cell<usize>,
     #[cfg(test)]
     pub(crate) test_mixed_dispatches: Cell<usize>,
+    /// Layer passes whose grouped MoE decode took the register-fed class-1 kernels (`/metrics`
+    /// `moe_decode_rg_passes_total`).
+    moe_rg_passes: Cell<u64>,
     // Last fields so Metal device/pipelines and the mmapped GGUF outlive every Metal buffer on Engine.
     pub gpu: Gpu,
     pub g: Gguf,
@@ -7213,6 +7216,11 @@ impl Engine {
     /// first `m` rows (`1 <= m < t`; a span may keep several). Serve uses it when a span runs through start-point
     /// checkpoints at `p0 + m`: each keeps the state a span ending there would leave in `cs`, read with
     /// [`Self::kept_span_state`] once the step completes. An empty list disarms. Decode and verify spans keep nothing.
+    /// Layer passes whose grouped MoE decode took the register-fed class-1 kernels, since load.
+    pub fn moe_rg_passes(&self) -> u64 {
+        self.moe_rg_passes.get()
+    }
+
     pub fn keep_span_states(&self, at: &[(usize, usize)]) {
         let mut slot = self.span_keep.borrow_mut();
         if at.is_empty() {
@@ -7493,6 +7501,7 @@ impl Engine {
             test_verify_dispatches: Cell::new(0),
             test_decode_dispatches: Cell::new(0),
             test_mixed_dispatches: Cell::new(0),
+            moe_rg_passes: Cell::new(0),
             gpu,
             g,
         }
@@ -10668,6 +10677,9 @@ impl Engine {
         let dec_tl_offs = if self.no_grp_moe.get() { [b.tl[0], b.sk] } else { b.tl };
         // class 1 (1..=64 tokens per expert) of the grouped decode: the register-fed kernels where compiled for the format
         let rg_dec = MoeRgDec::pick(moe_rg_on(), l.gu.ty, l.dn.ty);
+        if grp_moe_dec && (rg_dec.gu.is_some() || rg_dec.dn.is_some()) {
+            self.moe_rg_passes.set(self.moe_rg_passes.get() + 1);
+        }
         if grp_moe_dec {
             let no_grp = self.no_grp_moe.get();
             let tra = TopkRouteDecArgs {
