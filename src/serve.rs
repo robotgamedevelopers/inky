@@ -147,6 +147,9 @@ pub struct ServeOpts {
     /// a completed turn releases its conversation's earlier approximate starts, which each pin 16 window slots
     /// (`INK_RELEASE_SUPERSEDED_STARTS`, internal experiment switch; on by default, `=0` opts out)
     pub release_superseded_starts: bool,
+    /// retained starts are evicted by plain LRU under the card lease, not by demonstrated reuse per byte
+    /// (`INK_RETAIN_LRU=1`, dev opt-out; default off, so the reuse ranking is on)
+    pub retain_lru: bool,
     /// per-request fairness on `response.sched` (`INK_REQUEST_FAIRNESS=1`, internal experiment switch; default off)
     pub request_fairness: bool,
     /// why each ready lane waited at each step, as JSONL in `--record-dir` (`INK_DISPATCH_TRACE=1`, internal
@@ -7554,6 +7557,7 @@ fn fast_path_startup(
         mixed_steps: o.mixed_steps,
         spec_verify: o.dspark.is_some() || o.prompt_lookup,
         echo_thinking: o.echo_thinking,
+        retain_lru: o.retain_lru,
     };
     fast_path_verdict(&crate::engine::fast_paths::report(&inputs), get)
 }
@@ -10609,6 +10613,7 @@ pub fn configure_cache_switches(cache: &mut ServeBlockCache, o: &ServeOpts) {
     cache.set_prefill_through(!crate::engine::switches::env("INK_PREFILL_CKPT_SPLIT"));
     cache.set_release_superseded_starts(o.release_superseded_starts);
     cache.set_card_lease(o.card_lease);
+    cache.set_retain_lru(o.retain_lru);
 }
 
 fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)> {
@@ -11240,6 +11245,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     }
     if o.release_superseded_starts {
         eprintln!("[serve] a completed turn releases its conversation's earlier saved starts (INK_RELEASE_SUPERSEDED_STARTS)");
+    }
+    if o.retain_lru {
+        eprintln!("[serve] retained starts evicted by plain LRU, reuse-per-byte ranking off (INK_RETAIN_LRU=1)");
     }
     if o.request_fairness {
         eprintln!("[serve] per-request fairness on response.sched (INK_REQUEST_FAIRNESS)");
@@ -20559,6 +20567,7 @@ mod tests {
             prefill_share: SERVE_PREFILL_SHARE,
             prefill_step_cap: None,
             release_superseded_starts: false,
+            retain_lru: false,
             request_fairness: false,
             dispatch_trace: false,
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,

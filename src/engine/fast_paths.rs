@@ -463,6 +463,16 @@ pub const fn messages_echo_thinking_gate(echo_thinking: bool) -> Gate {
     }
 }
 
+/// Retained start points are evicted by demonstrated reuse per byte under the card lease (`EvictionRank` in
+/// `serve/block_cache.rs`); `INK_RETAIN_LRU=1` evicts by plain LRU, as before.
+pub const fn retain_reuse_rank_gate(retain_lru: bool) -> Gate {
+    if retain_lru {
+        Gate::Off(OffKind::OptOut, "INK_RETAIN_LRU=1")
+    } else {
+        Gate::On
+    }
+}
+
 /// Serve-side settings the engine cannot see; `serve` fills them from its options ([`ServeFlags::default`] is
 /// `inky serve`'s default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -473,6 +483,8 @@ pub struct ServeFlags {
     pub spec_verify: bool,
     /// `INK_MESSAGES_ECHO_THINKING` (default off).
     pub echo_thinking: bool,
+    /// `INK_RETAIN_LRU` (default off: reuse ranking on).
+    pub retain_lru: bool,
 }
 
 impl Default for ServeFlags {
@@ -481,6 +493,7 @@ impl Default for ServeFlags {
             mixed_steps: true,
             spec_verify: false,
             echo_thinking: crate::engine::switches::default_of("INK_MESSAGES_ECHO_THINKING"),
+            retain_lru: crate::engine::switches::default_of("INK_RETAIN_LRU"),
         }
     }
 }
@@ -648,7 +661,7 @@ pub struct Report {
 }
 
 /// Every id the report can carry (`INK_FAST_PATH_OPT_OUT` accepts these).
-pub const IDS: [&str; 27] = [
+pub const IDS: [&str; 28] = [
     "mpp_tensor",
     "hgemm",
     "tc_prefill_attn",
@@ -676,6 +689,7 @@ pub const IDS: [&str; 27] = [
     "mixed_steps",
     "prefill_through_checkpoints",
     "messages_echo_thinking",
+    "retain_reuse_rank",
 ];
 
 fn path(id: &'static str, what: &'static str, gate: Gate) -> FastPath {
@@ -889,6 +903,11 @@ pub fn report(i: &Inputs) -> Report {
         "messages_echo_thinking",
         "/v1/messages renders inky's own thinking back (whole-reply prefix reuse)",
         messages_echo_thinking_gate(i.serve.echo_thinking),
+    ));
+    paths.push(path(
+        "retain_reuse_rank",
+        "retained starts evicted by reuse per byte under the card lease (not plain LRU)",
+        retain_reuse_rank_gate(i.serve.retain_lru),
     ));
     Report { paths }
 }
@@ -1387,6 +1406,16 @@ mod tests {
         assert!(on(&report(&i), "moe_decode_rg"));
         i.env = EnvFlags::read(|name| (name == "INK_OLD_MOE_DEC").then(|| "1".to_string()));
         assert_eq!(off(&report(&i), "moe_decode_rg").0, OffKind::Mode);
+    }
+
+    #[test]
+    fn retain_reuse_rank_is_on_and_lru_is_a_named_opt_out() {
+        let mut i = Inputs::serve_default();
+        assert!(on(&report(&i), "retain_reuse_rank"));
+        i.serve.retain_lru = true;
+        let r = report(&i);
+        assert_eq!(off(&r, "retain_reuse_rank"), (OffKind::OptOut, "INK_RETAIN_LRU=1".into()));
+        assert!(r.unaccepted(&Policy::default()).is_empty());
     }
 
     #[test]

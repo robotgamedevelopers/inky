@@ -116,6 +116,8 @@ const SNAPSHOT_FIELDS: &[&str] = &[
     "reuse_evictions_stale_invalid_total",
     "reuse_evictions_shutdown_total",
     "reuse_evictions_superseded_total",
+    "reuse_evictions_ranked_over_lru_total",
+    "reuse_cache_activity_ticks_total",
     "spill_restores_total",
     "spill_restores_failed_total",
     "spill_restore_wall_us_total",

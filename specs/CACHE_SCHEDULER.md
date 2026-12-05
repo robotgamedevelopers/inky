@@ -191,3 +191,65 @@ lane, and `inky serve` refuses more `--lanes` than its prefill chunk (Stella Cod
 `d4d5544`: `INK_CHUNK=32` with 64 lanes bypassed lane 48 seventeen times in a row). The small
 budget runs are the witnesses that the scope is needed. Generated and distinct counts of the
 positive and other witness runs are unchanged by the `Budget` constant.
+
+## Retention under resident checkpoint pressure
+
+`EvictionRank` in `src/serve/block_cache.rs` orders resident start points for every ranked eviction: pool
+pressure (`select_eviction_victims`), the retained host budget (`host_trim_victim`) and the per-scope cap on
+approximate starts. The card lease (`INK_CARD_LEASE_SECS`) is the outermost key, so a leased start is taken
+only when no unleased one serves. Inside a lease tier: idle before live (pinned by a lane), stale before recent
+(credited, or new inside its creation grace), fewer saved tokens per byte, then LRU, deeper first and the id.
+`INK_RETAIN_LRU=1` keeps only lease, LRU and depth, the order before ranking. `/metrics`
+`reuse_evictions_ranked_over_lru_total` counts evictions whose victim plain LRU would have kept, and
+`reuse_cache_activity_ticks_total` is the clock credit ages on.
+
+In Rust, each epoch covers 64 cache-activity ticks (binds and saves; idle wall time does not count). A
+successful RAM bind credits the current bucket of each start on its matched path with the prompt tokens it
+skipped (a deeper rebind only the part beyond what the lane had computed); the previous bucket counts at half
+weight, and older credit expires. A checkpoint a lane computed has 64 ticks of grace after publication, idle or
+pinned; touching or republishing it never renews that grace. Eviction discards reuse history and grace. A start
+restored from SSD starts at zero credit without grace, and the bind that restores it earns nothing; its next RAM
+bind earns ordinary credit, as does a shorter RAM fallback. Retention history is local to the resident cache and
+does not change the spill format. Superseded-start release (`INK_RELEASE_SUPERSEDED_STARTS`) drops a card's
+earlier-turn approximate starts whatever their credit.
+
+Host-budget trimming charges the space occupied by recurrent state, copied tokens and block-entry metadata.
+Under physical pool pressure Rust also charges the Full and Window slot footprint at each pool's own stride,
+shared slots in full; the separate reference-count simulation determines which slots each eviction actually
+frees. The host trim keeps the budget strict: every start but the one just published may go, a live one last.
+
+`CacheSchedulerRetention.cfg` explores one request length and three namespace-qualified prefix identities,
+starting with an empty cache. A successful resident bind credits each kept ancestor with the prefill positions
+it covers. Under memory pressure, `EvictRetainedStart` excludes live lane paths, starts needed for restore or
+in-flight I/O, and starts with no resident block that could be reclaimed (`CanFreeSlot`: a resident block with
+no lane referrer, as `select_eviction_victims` requires). TLC bounds each credit bucket at two and uses unit
+costs for state, tokens and blocks. `AgeRetention` models epoch boundaries as nondeterministic events. A
+checkpoint remains young in its birth epoch, can leave grace during the following epoch and must leave by the
+next boundary. Equal scores permit either eviction in this model; the server breaks ties by recency, depth and
+identity. Resident-only runs disable disk transitions. The scheduler twin and its tiering traces carry zero
+retention credit and keep their existing writeback and disk policy.
+
+`ReusedBeforeOneOff.cfg` drops the retention guard; TLC reports `ActionKeepReusedBeforeOneOff` when a start with
+recent reuse is evicted ahead of an eligible one-off. `FreshBeforeExpired.cfg` removes creation grace from the
+rank; TLC rejects eviction of a young, zero-credit checkpoint before an expired one. `PressureEvictLive.cfg` uses
+one four-position request so that pressure can occur while its own prefix is still active; dropping the live
+exclusion violates `ActionPressureEvictProtectsLive`.
+
+`CardStartLease.tla` carries the ranking under the lease (`CardStartLeaseRetention.cfg`: credit, grace, aging
+and superseded release on a smaller instance than the lease model's own `CardStartLease.cfg`, which keeps
+`SavedCap = 0` and is the lease graph unchanged). Ordering credit above the lease violates
+`LeasedProtectedWhenUnleasedSuffices` (`CardStartLeaseCreditOverLease.cfg`), plain LRU violates
+`RecentKeptOverStaleWhenUnleased` (`CardStartLeaseIgnoreCredit.cfg`), and releasing the latest turn as superseded
+violates `SupersededNeverLeased` (`CardStartLeaseSupersedeLatest.cfg`).
+
+The CPU replays bind the Rust cache to these rules. `ServeCacheTrace` records every start's buckets, birth
+tick, effective credit, live and recent flags and byte cost at each step (`RetentionAccounting`), and a
+full-pool write between two recent, idle starts where the one with more raw credit has less credit per byte
+(`MixedCreditPressure`; ranking by raw credit is a rejected mutant). `ServeHostTrimTrace` records the host
+selector's ranks and its victim with one start pinned by a live lane and two idle candidates whose densities
+order oppositely for host and pool bytes; charging pool bytes, or dropping the live key, reverses the victim and
+violates `HostTrimSelection`.
+
+#173 also proposed deferring the host trim while every candidate is protected (letting retained host bytes run
+over budget by up to one publication per lane, with new checkpoints skipped until repaid). That part is not in
+this port: the trim stays strict as on main, so `DeferredHostTrim.tla` and its witnesses are not carried.

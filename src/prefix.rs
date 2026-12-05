@@ -53,13 +53,19 @@ pub use crate::blocks::BLOCK;
 
 /// One sealed block in one tree. The id carries its tree's identity: an
 /// id from another tree names nothing here, however its index looks.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct SealedId {
     tree: u64,
     index: u64,
 }
 
 impl SealedId {
+    /// An id naming block `index` of tree `tree`, for tests that order ids without building a tree.
+    #[cfg(test)]
+    pub(crate) fn for_test(tree: u64, index: u64) -> Self {
+        Self { tree, index }
+    }
+
     #[cfg(standalone_blocks)]
     pub(crate) fn index(self) -> u64 {
         self.index
@@ -327,7 +333,6 @@ impl<B: Copy> PrefixTree<B> {
     /// How many pins hold this block. Pins are counted here; the pool
     /// ref behind them is the live tree's business (one ref per block,
     /// taken at the first pin).
-    #[cfg(any(test, standalone_blocks))]
     pub fn pin_count(&self, id: SealedId) -> u32 {
         self.node(id).map(|n| n.pins).unwrap_or(0)
     }

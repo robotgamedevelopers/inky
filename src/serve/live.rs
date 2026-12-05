@@ -305,6 +305,8 @@ impl LiveCounters {
             ("reuse_evictions_stale_invalid_total", cs.evictions_stale_invalid),
             ("reuse_evictions_shutdown_total", cs.evictions_shutdown),
             ("reuse_evictions_superseded_total", cs.evictions_superseded),
+            ("reuse_evictions_ranked_over_lru_total", cs.evictions_ranked_over_lru),
+            ("reuse_cache_activity_ticks_total", cs.activity_ticks),
             ("spill_restores_total", cs.starts_restored),
             ("spill_restores_failed_total", cs.restores_failed),
             ("spill_restore_wall_us_total", cs.restore_us_total),

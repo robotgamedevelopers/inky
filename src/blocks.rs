@@ -3470,7 +3470,7 @@ impl BlockPool {
     }
 
     #[cfg(test)]
-    fn force_generation(&mut self, slot: Slot, generation: u32) -> Result<(), BlockError> {
+    pub(crate) fn force_generation(&mut self, slot: Slot, generation: u32) -> Result<(), BlockError> {
         self.record_mut(slot)?.generation = generation;
         Ok(())
     }
