@@ -308,25 +308,27 @@ pub const fn tc_attn_row_blocks_gate(full_attn_budget: bool) -> Gate {
     }
 }
 
-/// The setting that drops the default `--sparse-topk` when the user did not name it, if any. `parse_serve` and
-/// `inky run` call this to decide; the report calls it to say why. `--dspark` (and prompt lookup) keep it: verify
-/// rows past the activation attend on the sparse decode kernels (`Engine::encode_verify_sparse_rows`).
-pub const fn default_sparse_topk_dropped_by(exact: bool, full_attn_budget: bool) -> Option<Gate> {
+/// Why the implicit sparse decode configuration is disabled for this mode.
+pub const fn default_sparse_topk_dropped_by(exact: bool, full_attn_budget: bool, kv8: bool) -> Option<Gate> {
     if exact {
         Some(Gate::Off(OffKind::Mode, "--exact: sparse retrieval is approximate"))
     } else if full_attn_budget {
         Some(Gate::Off(OffKind::Mode, "--full-attn-budget: one far-key pruning scheme at a time"))
+    } else if kv8 {
+        Some(Gate::Off(OffKind::Default, "off by default for KV8: M5 70K sparse decode K128/A16 failed KL \
+            (p99.9 0.09239 vs 0.05, 5 positions above 0.05, allowed 0); --sparse-topk K opts in"))
     } else {
         None
     }
 }
 
-/// Sparse top-k full attention (above `--sparse-min-ctx`).
-pub const fn sparse_topk_gate(sparse_topk: bool, exact: bool, full_attn_budget: bool) -> Gate {
-    if sparse_topk {
+/// The resolved engine setting and the command-line choice determine the startup report.
+fn sparse_topk_gate(i: &Inputs) -> Gate {
+    if i.sparse_topk {
         return Gate::On;
     }
-    match default_sparse_topk_dropped_by(exact, full_attn_budget) {
+    let implicit_kv8 = i.kv8 && !i.serve.no_sparse_topk;
+    match default_sparse_topk_dropped_by(i.exact, i.full_attn_budget, implicit_kv8) {
         Some(g) => g,
         None => Gate::Off(OffKind::OptOut, "--sparse-topk off"),
     }
@@ -477,6 +479,8 @@ pub const fn retain_reuse_rank_gate(retain_lru: bool) -> Gate {
 /// `inky serve`'s default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServeFlags {
+    /// The operator explicitly selected `--no-sparse-topk`.
+    pub no_sparse_topk: bool,
     /// `INK_MIXED_STEPS` (default on).
     pub mixed_steps: bool,
     /// A speculative verify runtime: `--dspark` or `INK_PROMPT_LOOKUP=1`.
@@ -490,6 +494,7 @@ pub struct ServeFlags {
 impl Default for ServeFlags {
     fn default() -> ServeFlags {
         ServeFlags {
+            no_sparse_topk: false,
             mixed_steps: true,
             spec_verify: false,
             echo_thinking: crate::engine::switches::default_of("INK_MESSAGES_ECHO_THINKING"),
@@ -736,7 +741,7 @@ fn generic_formats(types: &[(u32, u32)], kernel: impl Fn(u32, bool) -> &'static 
 /// `INK_NO_TC_ATTN` or `--no-sparse-topk` stays an accepted opt-out and `--exact` stays a mode.
 fn sparse_prefill_report_gate(i: &Inputs) -> Gate {
     let tc_prefill = tc_prefill_attn_gate(i.hgemm, i.exact, i.env.no_tc_attn);
-    let sparse_topk = sparse_topk_gate(i.sparse_topk, i.exact, i.full_attn_budget);
+    let sparse_topk = sparse_topk_gate(i);
     match sparse_prefill_gate(i.sparse_prefill, tc_prefill.is_on(), i.sparse_topk, i.full_attn_budget) {
         Gate::Off(OffKind::Mode, why) => {
             let kind = match (tc_prefill, sparse_topk) {
@@ -869,7 +874,7 @@ pub fn report(i: &Inputs) -> Report {
     paths.push(path(
         "sparse_topk",
         "sparse top-k full attention past --sparse-min-ctx",
-        sparse_topk_gate(i.sparse_topk, i.exact, i.full_attn_budget),
+        sparse_topk_gate(i),
     ));
     paths.push(path(
         "sparse_prefill",
@@ -1221,15 +1226,27 @@ mod tests {
     }
 
     #[test]
-    fn dspark_keeps_sparse_and_only_exact_or_budget_drop_it() {
+    fn sparse_decode_default_and_explicit_choices_are_reported() {
         // --dspark no longer drops the default: the parser and the report call the same function
-        assert!(default_sparse_topk_dropped_by(false, false).is_none());
+        assert!(default_sparse_topk_dropped_by(false, false, false).is_none());
         let i = Inputs::serve_default();
         assert!(on(&report(&i), "sparse_topk"));
         // without --exact or --full-attn-budget, sparse off can only be the user's own choice
         let mut i = Inputs::serve_default();
         i.sparse_topk = false;
         assert_eq!(off(&report(&i), "sparse_topk").0, OffKind::OptOut);
+        i.kv4 = false;
+        i.kv8 = true;
+        let r = report(&i);
+        let (kind, why) = off(&r, "sparse_topk");
+        assert_eq!(kind, OffKind::Default);
+        assert!(why.contains("0.09239"));
+        assert!(r.unaccepted(&Policy::default()).iter().all(|p| p.id != "sparse_topk"));
+        i.serve.no_sparse_topk = true;
+        assert_eq!(off(&report(&i), "sparse_topk").0, OffKind::OptOut);
+        i.serve.no_sparse_topk = false;
+        i.sparse_topk = true;
+        assert!(on(&report(&i), "sparse_topk"));
     }
 
     #[test]
