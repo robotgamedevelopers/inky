@@ -32,6 +32,8 @@ reported.
 - `INK_FAST_PATH_OPT_OUT=id,id`: accept these ids as deliberate (e.g. `--exact` runs:
   `tc_prefill_attn,tc_decode_attn,sparse_topk,sparse_prefill,kv_stitch`). Unknown ids exit 2.
 - Environment variables, not flags: AGENTS.md rule 2 forbids new user-facing flags; `INK_*` is the house form.
+- An on-by-default path's explicit opt-out (`INK_TC_ATTN_DEC=0`, `INK_SPARSE_PREFILL=0`, `INK_TC_EXP2=0`,
+  `INK_TC_LAZY_RESCALE=0`) is reported as `opt_out` naming the variable, which `INK_REQUIRE_FAST_PATHS=1` accepts.
 
 ## 1. Gates that switch a speed path off
 
@@ -74,7 +76,21 @@ Things that look like gates but are not speed losses at today's defaults:
   only; serve has no `--kv-disk`.
 - `INK_DEC_SPLITK` (named in the brief): does not exist on this branch.
 
-## 2. Speed features that are default OFF
+## 2. Speed features that were default OFF
+
+Since `rowan/tc-dec-default` (Glenn, 2026-12-04: worth trying means on by default; a default that loses is turned
+back off) every one that needs no input file is on by default with an explicit `=0` opt-out. Every on/off `INK_*`
+switch takes `0` or `1` (`src/engine/switches.rs`, the defaults in one table); anything else, empty included, is
+refused before any command runs. Exposure counters in `/metrics`: `fast_path_tc_decode_attn_dispatches_total`,
+`fast_path_tc_prefill_attn_dispatches_total`, `fast_path_tc_exp2_dispatches_total`,
+`fast_path_tc_lazy_rescale_dispatches_total`, `fast_path_sparse_prefill_passes_total`; prompt lookup has
+`/health` `prompt_lookup`, superseded starts `reuse_evictions_superseded_total`.
+
+Left off on purpose: `INK_CARD_LEASE_SECS`, `INK_PREFILL_STEP_CAP` and `INK_KV_WINDOW_PCT` are numbers with no
+measured value to default to (the window split already defaults from the tuning); `--dspark` needs a drafter GGUF;
+`INK_LORA` an adapter; `--kv4` / `--kv8` / `--exact` are cache and mode choices; `INK_REQUEST_FAIRNESS`,
+`INK_DISPATCH_TRACE` and the profilers are telemetry; `--sparse-topk` was already on in serve (the `bench` and
+`check` diagnostics keep their dense baseline); mixed steps are not on `main` (`rowan/mixed-steps` never merged).
 
 | Switch | Read at | What it does | Evidence for | Evidence against | Verdict |
 |---|---|---|---|---|---|
