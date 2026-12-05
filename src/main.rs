@@ -472,8 +472,10 @@ fn ink_dispatch_trace(value: Result<String, std::env::VarError>) -> Result<bool,
 
 /// `INK_PROMPT_LOOKUP`: internal experiment switch (AGENTS.md rule 2). 1: prompt-lookup (n-gram) speculative
 /// drafting on the DSpark verify path, no drafter weights needed; with `--dspark`, n-gram first and the DSpark
-/// drafter as the per-lane fallback. `--draft-k` may then go to 8 without `--dspark`. On by default (unset or 1);
-/// 0 opts out.
+/// drafter as the per-lane fallback. `--draft-k` may then go to 8 without `--dspark`. Off by default (unset or 0)
+/// after two M5 pairs (Stella): on release 3.0.2 output went 14.08 -> 12.56 tok/s (-10.7%); on #308 (009289d9)
+/// 15.72 -> 15.51 tok/s (-1.34%) with 3,871 of 11,224 draft tokens accepted over 1,102 verify steps; no throughput
+/// win in either. 1 opts in.
 fn ink_prompt_lookup(value: Result<String, std::env::VarError>) -> Result<bool, String> {
     let parse = |name: &str, value: &str| match value {
         "0" => Ok(false),
@@ -1835,8 +1837,9 @@ mod cli_tests {
             // INK_RETAIN_LRU is an opt-out: reuse ranking on unless =1
             let (_, cache) = configured(&[], "INK_RETAIN_LRU", v);
             assert_eq!(cache.retain_lru_enabled(), v == Some("1"), "INK_RETAIN_LRU={v:?}");
+            // INK_PROMPT_LOOKUP is measured off: on only at =1 (serve builds the prompt-lookup runtime from it)
             let (o, _) = configured(&[], "INK_PROMPT_LOOKUP", v);
-            assert_eq!(o.prompt_lookup, want, "INK_PROMPT_LOOKUP={v:?} (serve builds the prompt-lookup runtime from it)");
+            assert_eq!(o.prompt_lookup, v == Some("1"), "INK_PROMPT_LOOKUP={v:?}");
         }
         // cartridge file checkpoints ride on approximate retention: on with stitching or cartridges, off in --exact
         // and with neither; INK_FILE_REUSE is retired and cannot change it
@@ -1927,7 +1930,7 @@ mod cli_tests {
         assert_eq!(o.card_lease, std::time::Duration::ZERO);
         assert!(o.release_superseded_starts, "superseded starts are released by default");
         assert!(!o.request_fairness);
-        assert!(o.prompt_lookup, "prompt lookup is on by default");
+        assert!(!o.prompt_lookup, "prompt lookup is off by default (M5 timing pairs)");
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(300));
         assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(30));
 
