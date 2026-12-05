@@ -26,14 +26,13 @@ const fn sw(name: &'static str, default: bool, what: &'static str) -> Switch {
 }
 
 /// Every on/off switch the engine and serve read.
-pub const SWITCHES: [Switch; 23] = [
+pub const SWITCHES: [Switch; 22] = [
     // performance paths that are on by default: `0` is the explicit opt-out
     sw("INK_TC_ATTN_DEC", true, "tensor-core decode attention (FP16, KV4, KV8)"),
     sw("INK_SPARSE_PREFILL", true, "sparse top-k prefill attention past INK_SPARSE_PREFILL_MIN_CTX"),
     sw("INK_TC_EXP2", true, "exp2 softmax in tensor-core prefill attention (KV8 only)"),
     sw("INK_TC_LAZY_RESCALE", true, "lazy O rescale in tensor-core prefill attention (KV8 only)"),
     sw("INK_PROMPT_LOOKUP", true, "prompt-lookup (n-gram) speculative drafting in serve"),
-    sw("INK_FILE_REUSE", true, "an identical cartridge file repeat binds the conversation's warm checkpoint"),
     sw("INK_RELEASE_SUPERSEDED_STARTS", true, "release a card's superseded approximate starts when its turn completes"),
     // dev opt-outs: `1` takes a path off
     sw("INK_NO_TC_ATTN", false, "tensor-core attention off, prefill and decode"),
@@ -141,7 +140,7 @@ mod tests {
 
     #[test]
     fn performance_paths_are_on_by_default() {
-        for name in ["INK_TC_ATTN_DEC", "INK_SPARSE_PREFILL", "INK_TC_EXP2", "INK_TC_LAZY_RESCALE", "INK_PROMPT_LOOKUP", "INK_FILE_REUSE", "INK_RELEASE_SUPERSEDED_STARTS"] {
+        for name in ["INK_TC_ATTN_DEC", "INK_SPARSE_PREFILL", "INK_TC_EXP2", "INK_TC_LAZY_RESCALE", "INK_PROMPT_LOOKUP", "INK_RELEASE_SUPERSEDED_STARTS"] {
             assert!(default_of(name), "{name}");
         }
     }

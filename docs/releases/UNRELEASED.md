@@ -9,10 +9,10 @@ Fast paths on by default, each with an explicit opt-out (`=0`) that `INK_REQUIRE
 | exp2 tensor-core prefill softmax (KV8 only) | off | on under `--kv8` | `INK_TC_EXP2=0` | not yet |
 | Lazy O rescale in tensor-core prefill (KV8 only) | off | on under `--kv8` | `INK_TC_LAZY_RESCALE=0` | not yet |
 | Prompt-lookup drafting in serve | off | on | `INK_PROMPT_LOOKUP=0` | #259 replay: 41-46% acceptance; not on the M5 |
-| Cartridge file reuse | off | on with `--kv-stitch` | `INK_FILE_REUSE=0` | not yet |
 | Release superseded starts | off | on | `INK_RELEASE_SUPERSEDED_STARTS=0` | #246 fixture: pool-pressure evictions 105 → 0 |
 
 No scored correct-cards/h run has been done with these on yet; a default that loses goes back off.
 
 - Every on/off `INK_*` switch that picks a performance path or a serve behaviour takes `0` or `1`; anything else is refused at startup (the bench, gate and test-only switches of single subcommands keep their own readers). Before, several were read by presence, so `INK_TC_ATTN_DEC=0` turned tensor-core decode on.
+- `INK_FILE_REUSE` is retired: a cartridge file's checkpoint was already kept whenever approximate retention is on (`--kv-stitch` or `--ikv-dir`), so the switch never changed anything. `=1` prints a note; `=0` is refused with the reason.
 - `/metrics` counts dispatches of each on-by-default attention path (`fast_path_*_total`).

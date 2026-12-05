@@ -408,15 +408,19 @@ fn ink_card_lease_secs(value: Result<String, std::env::VarError>) -> Result<std:
     Ok(ink_switch("INK_CARD_LEASE_SECS", value, parse_card_lease_secs)?.unwrap_or(std::time::Duration::ZERO))
 }
 
-/// `INK_FILE_REUSE`: internal experiment switch (AGENTS.md rule 2). 1: the same card's identical cartridge
-/// file repeat binds that conversation's warm checkpoint; unset, on (with `--kv-stitch`); 0, off.
-fn ink_file_reuse(value: Result<String, std::env::VarError>) -> Result<bool, String> {
-    let parse = |name: &str, value: &str| match value {
-        "0" => Ok(false),
-        "1" => Ok(true),
-        _ => Err(format!("{name} must be 0 or 1")),
+/// `INK_FILE_REUSE`, retired: a mounted file cartridge's prompt checkpoint is kept in the conversation twin whenever
+/// approximate retention is on ([`serve::approx_retain_for`]), and every cartridge needs `--ikv-dir`, which turns it
+/// on, so the switch never changed anything. Unset: nothing. `1`: what serve already does, said once. `0` cannot be
+/// honoured alone and is refused, as is any other value.
+const FILE_REUSE_RETIRED: &str = "INK_FILE_REUSE is retired: a cartridge file's checkpoint is kept whenever approximate retention is on (--kv-stitch or --ikv-dir, never --exact)";
+
+fn ink_file_reuse_retired(value: Result<String, std::env::VarError>) -> Result<Option<String>, String> {
+    let parse = |_: &str, value: &str| match value {
+        "1" => Ok(format!("[serve] {FILE_REUSE_RETIRED}; INK_FILE_REUSE=1 changes nothing")),
+        "0" => Err(format!("{FILE_REUSE_RETIRED}, so INK_FILE_REUSE=0 cannot turn it off alone; unset it (--no-kv-stitch without --ikv-dir turns approximate retention off)")),
+        _ => Err(format!("{FILE_REUSE_RETIRED}; unset it")),
     };
-    Ok(ink_switch("INK_FILE_REUSE", value, parse)?.unwrap_or(engine::switches::default_of("INK_FILE_REUSE")))
+    ink_switch("INK_FILE_REUSE", value, parse)
 }
 
 /// `INK_RELEASE_SUPERSEDED_STARTS`: internal experiment switch (AGENTS.md rule 2). 1: when a card's turn
@@ -504,11 +508,9 @@ fn apply_ink_switches(
     o.kv_pool_bytes = ink_kv_pool_bytes(read("INK_KV_POOL_BYTES"))?;
     o.kv_window_pct = ink_kv_window_pct(read("INK_KV_WINDOW_PCT"))?;
     o.card_lease = ink_card_lease_secs(read("INK_CARD_LEASE_SECS"))?;
-    // file reuse keeps a stitched file's checkpoint: on by default where stitching is (`--kv-stitch`, the non-exact
-    // default), and wherever INK_FILE_REUSE=1 asks for it
-    let file_reuse = read("INK_FILE_REUSE");
-    let file_reuse_named = file_reuse.is_ok();
-    o.file_reuse = ink_file_reuse(file_reuse)? && (file_reuse_named || o.kv_stitch);
+    if let Some(note) = ink_file_reuse_retired(read("INK_FILE_REUSE"))? {
+        eprintln!("{note}");
+    }
     o.release_superseded_starts = ink_release_superseded_starts(read("INK_RELEASE_SUPERSEDED_STARTS"))?;
     o.request_fairness = ink_request_fairness(read("INK_REQUEST_FAIRNESS"))?;
     o.dispatch_trace = ink_dispatch_trace(read("INK_DISPATCH_TRACE"))?;
@@ -825,7 +827,6 @@ fn parse_serve(
         ikv_hmac_key: None,
         prefill_share: serve::DEFAULT_PREFILL_SHARE,
         prefill_step_cap: None,
-        file_reuse: false,
         release_superseded_starts: false,
         request_fairness: false,
         dispatch_trace: false,
@@ -1768,15 +1769,49 @@ mod cli_tests {
         assert!(ink_card_lease_secs(non_unicode()).is_err());
     }
 
+    /// The production wiring of the serve-side switches: parse the serve flags, apply the `INK_*` switches as `main`
+    /// does, and configure a cache with `serve::configure_cache_switches`, the function `serve` itself calls. Each
+    /// switch unset, `1` and `0` under the production default (`--kv-stitch`), so an opt-out that the cache never
+    /// reads shows up here (#305: INK_FILE_REUSE=0 was a no-op under --kv-stitch).
     #[test]
-    fn ink_file_reuse_reader() {
-        assert_eq!(ink_file_reuse(unset()), Ok(true), "on by default");
-        assert_eq!(ink_file_reuse(set("0")), Ok(false));
-        assert_eq!(ink_file_reuse(set("1")), Ok(true));
-        for bad in ["", "2", "true", "yes", " 1", "01"] {
-            assert_eq!(ink_file_reuse(set(bad)).err().as_deref(), Some("INK_FILE_REUSE must be 0 or 1"), "{bad:?}");
+    fn serve_switches_reach_the_cache_and_the_runtime_unset_one_and_zero() {
+        let configured = |args: &[&str], name: &'static str, v: Option<&'static str>| {
+            let mut o = serve_args(args).unwrap();
+            apply_ink_switches(&mut o, |n| match v {
+                Some(v) if n == name => set(v),
+                _ => unset(),
+            })
+            .unwrap();
+            let mut cache = serve::block_cache::ServeBlockCache::new();
+            serve::configure_cache_switches(&mut cache, &o);
+            (o, cache)
+        };
+        // the default serve has stitching on
+        assert!(configured(&[], "INK_RELEASE_SUPERSEDED_STARTS", None).0.kv_stitch);
+        for (v, want) in [(None, true), (Some("1"), true), (Some("0"), false)] {
+            let (_, cache) = configured(&[], "INK_RELEASE_SUPERSEDED_STARTS", v);
+            assert_eq!(cache.release_superseded_starts_enabled(), want, "INK_RELEASE_SUPERSEDED_STARTS={v:?}");
+            let (o, _) = configured(&[], "INK_PROMPT_LOOKUP", v);
+            assert_eq!(o.prompt_lookup, want, "INK_PROMPT_LOOKUP={v:?} (serve builds the prompt-lookup runtime from it)");
         }
-        assert!(ink_file_reuse(non_unicode()).is_err());
+        // cartridge file checkpoints ride on approximate retention: on with stitching or cartridges, off in --exact
+        // and with neither; INK_FILE_REUSE is retired and cannot change it
+        assert!(configured(&[], "INK_FILE_REUSE", None).1.approx_retain_enabled());
+        assert!(configured(&[], "INK_FILE_REUSE", Some("1")).1.approx_retain_enabled());
+        assert!(serve_args(&[]).map(|mut o| apply_ink_switches(&mut o, |n| if n == "INK_FILE_REUSE" { set("0") } else { unset() })).unwrap().is_err());
+        assert!(!configured(&["--exact"], "INK_FILE_REUSE", None).1.approx_retain_enabled());
+        assert!(!configured(&["--no-kv-stitch"], "INK_FILE_REUSE", None).1.approx_retain_enabled());
+    }
+
+    #[test]
+    fn ink_file_reuse_is_retired_one_is_a_note_zero_and_others_are_refused() {
+        assert_eq!(ink_file_reuse_retired(unset()), Ok(None));
+        assert!(ink_file_reuse_retired(set("1")).unwrap().unwrap().contains("changes nothing"));
+        assert!(ink_file_reuse_retired(set("0")).unwrap_err().contains("cannot turn it off alone"));
+        for bad in ["", "2", "true", "yes", " 1", "01"] {
+            assert!(ink_file_reuse_retired(set(bad)).unwrap_err().contains("INK_FILE_REUSE is retired"), "{bad:?}");
+        }
+        assert!(ink_file_reuse_retired(non_unicode()).is_err());
     }
 
     #[test]
@@ -1835,7 +1870,6 @@ mod cli_tests {
         assert_eq!(o.kv_pool_bytes, None);
         assert_eq!(o.kv_window_pct, None);
         assert_eq!(o.card_lease, std::time::Duration::ZERO);
-        assert!(o.file_reuse, "file reuse is on by default with the default --kv-stitch");
         assert!(o.release_superseded_starts, "superseded starts are released by default");
         assert!(!o.request_fairness);
         assert!(o.prompt_lookup, "prompt lookup is on by default");
@@ -1848,7 +1882,6 @@ mod cli_tests {
             "INK_MAX_RETAINED_HOST_BYTES" => set("28GiB"),
             "INK_KV_POOL_BYTES" => set("56GiB"),
             "INK_CARD_LEASE_SECS" => set("30"),
-            "INK_FILE_REUSE" => set("1"),
             "INK_RELEASE_SUPERSEDED_STARTS" => set("1"),
             "INK_REQUEST_FAIRNESS" => set("1"),
             "INK_QUEUE_WAIT_SECS" => set("120"),
@@ -1860,19 +1893,11 @@ mod cli_tests {
         assert_eq!(o.max_retained_host_bytes, Some(28 << 30));
         assert_eq!(o.kv_pool_bytes, Some(56 << 30));
         assert_eq!(o.card_lease, std::time::Duration::from_secs(30));
-        assert!(o.file_reuse);
         assert!(o.release_superseded_starts);
         assert!(o.request_fairness);
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(120));
         assert_eq!(o.gpu_step_timeout, std::time::Duration::from_secs(300));
 
-        // --exact has no stitching, so no file reuse unless INK_FILE_REUSE=1 names it; =0 opts out
-        let mut o = serve_args(&["--exact"]).unwrap();
-        apply_ink_switches(&mut o, |_| unset()).unwrap();
-        assert!(!o.file_reuse);
-        let mut o = serve_args(&[]).unwrap();
-        apply_ink_switches(&mut o, |name| if name == "INK_FILE_REUSE" { set("0") } else { unset() }).unwrap();
-        assert!(!o.file_reuse);
 
         let mut o = serve_args(&[]).unwrap();
         let err = apply_ink_switches(&mut o, |name| if name == "INK_CARD_LEASE_SECS" { set("3601") } else { unset() });

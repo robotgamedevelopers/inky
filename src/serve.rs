@@ -144,9 +144,6 @@ pub struct ServeOpts {
     /// most tokens in one prefill step while a decoder is also waiting (`INK_PREFILL_STEP_CAP`, internal experiment
     /// switch; None = today's chunk)
     pub prefill_step_cap: Option<usize>,
-    /// same card's identical cartridge read binds that conversation's warm checkpoint (`INK_FILE_REUSE`, internal
-    /// experiment switch; on by default with `--kv-stitch`, `INK_FILE_REUSE=0` opts out)
-    pub file_reuse: bool,
     /// a completed turn releases its conversation's earlier approximate starts, which each pin 16 window slots
     /// (`INK_RELEASE_SUPERSEDED_STARTS`, internal experiment switch; on by default, `=0` opts out)
     pub release_superseded_starts: bool,
@@ -10063,6 +10060,22 @@ fn spill_path_tag(tc_dec: bool, sparse_prefill: Option<(usize, usize)>, exp2: bo
     tag
 }
 
+/// Approximate retention for these serve options: any stitching (`--kv-stitch` or `.ikv` cartridges from `--ikv-dir`)
+/// makes approximate lanes, and their saved work (a returning turn, a cartridge file's prompt checkpoint) is kept in
+/// the conversation's twin. Neither runs with `--exact`, and approximate reuse never does.
+pub fn approx_retain_for(o: &ServeOpts) -> bool {
+    (o.kv_stitch || o.ikv_dir.is_some()) && !o.exact
+}
+
+/// The serve options' cache switches, set on `cache` exactly as `serve` sets them (the production wiring the
+/// switch tests drive): stitching, approximate retention, superseded-start release and the card lease.
+pub fn configure_cache_switches(cache: &mut ServeBlockCache, o: &ServeOpts) {
+    cache.set_kv_stitch(o.kv_stitch);
+    cache.set_approx_retain(approx_retain_for(o));
+    cache.set_release_superseded_starts(o.release_superseded_starts);
+    cache.set_card_lease(o.card_lease);
+}
+
 fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)> {
     check_serve_shape(o.ctx, o.max_tokens).map_err(|e| (2, e))?;
     if o.lanes == 0 || o.lanes > crate::engine::MAX_SPANS {
@@ -10482,13 +10495,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         None => ServeBlockCache::new(),
     };
     cache.set_max_retained_host_bytes(retained_host_budget_bytes);
-    cache.set_kv_stitch(o.kv_stitch);
-    // Any stitching (`--kv-stitch` or `.ikv` cartridges) makes approximate lanes; neither runs with `--exact`, and
-    // approximate reuse never does.
-    cache.set_approx_retain((o.kv_stitch || o.ikv_dir.is_some()) && !o.exact);
-    cache.set_file_reuse(o.file_reuse);
-    cache.set_release_superseded_starts(o.release_superseded_starts);
-    cache.set_card_lease(o.card_lease);
+    configure_cache_switches(&mut cache, &o);
     // Spill writes run on the spill writer thread: an eviction only queues them, and the scheduler never waits
     // for the disk.
     let spill_queue_bytes = {
@@ -10695,9 +10702,6 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     }
     if let Some(cap) = o.prefill_step_cap {
         eprintln!("[serve] contended prefill step capped at {cap} tokens (INK_PREFILL_STEP_CAP)");
-    }
-    if o.file_reuse {
-        eprintln!("[serve] identical file repeats of the same card stay on the warm path (INK_FILE_REUSE)");
     }
     if o.release_superseded_starts {
         eprintln!("[serve] a completed turn releases its conversation's earlier saved starts (INK_RELEASE_SUPERSEDED_STARTS)");
@@ -19636,7 +19640,6 @@ mod tests {
             ikv_hmac_key: None,
             prefill_share: SERVE_PREFILL_SHARE,
             prefill_step_cap: None,
-            file_reuse: false,
             release_superseded_starts: false,
             request_fairness: false,
             dispatch_trace: false,
