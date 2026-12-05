@@ -371,6 +371,17 @@ pub const fn mixed_steps_gate(mixed_steps: bool) -> Gate {
     }
 }
 
+/// Prefill spans run through their start-point checkpoints (`serve/checkpoint.rs`): the step keeps the conv state
+/// at each checkpoint inside a span instead of ending the span there, so a prompt's last partial block rides the
+/// body's step. `INK_PREFILL_CKPT_SPLIT=1` restores the split.
+pub const fn prefill_through_checkpoints_gate(ckpt_split_env: bool) -> Gate {
+    if ckpt_split_env {
+        Gate::Off(OffKind::OptOut, "INK_PREFILL_CKPT_SPLIT=1")
+    } else {
+        Gate::On
+    }
+}
+
 /// Serve-side settings the engine cannot see; `serve` fills them from its options ([`ServeFlags::default`] is
 /// `inky serve`'s default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,6 +412,7 @@ pub struct EnvFlags {
     pub generic_moe: bool,
     pub tc_exp2: bool,
     pub tc_lazy_rescale: bool,
+    pub prefill_ckpt_split: bool,
 }
 
 /// Every switch unset: each at its default (`engine::switches::SWITCHES`).
@@ -426,6 +438,7 @@ impl EnvFlags {
             generic_moe: on("INK_GENERIC_MOE"),
             tc_exp2: on("INK_TC_EXP2"),
             tc_lazy_rescale: on("INK_TC_LAZY_RESCALE"),
+            prefill_ckpt_split: on("INK_PREFILL_CKPT_SPLIT"),
         }
     }
     pub fn from_process() -> EnvFlags {
@@ -537,7 +550,7 @@ pub struct Report {
 }
 
 /// Every id the report can carry (`INK_FAST_PATH_OPT_OUT` accepts these).
-pub const IDS: [&str; 22] = [
+pub const IDS: [&str; 23] = [
     "mpp_tensor",
     "hgemm",
     "tc_prefill_attn",
@@ -560,6 +573,7 @@ pub const IDS: [&str; 22] = [
     "tc_exp2",
     "tc_lazy_rescale",
     "mixed_steps",
+    "prefill_through_checkpoints",
 ];
 
 fn path(id: &'static str, what: &'static str, gate: Gate) -> FastPath {
@@ -730,6 +744,11 @@ pub fn report(i: &Inputs) -> Report {
         "mixed_steps",
         "mixed prefill+decode steps (decoders ride prefill steps)",
         mixed_steps_gate(i.serve.mixed_steps),
+    ));
+    paths.push(path(
+        "prefill_through_checkpoints",
+        "prefill spans run through start-point checkpoints (no lone tail steps)",
+        prefill_through_checkpoints_gate(env.prefill_ckpt_split),
     ));
     Report { paths }
 }
@@ -1142,6 +1161,18 @@ mod tests {
         // speculative verify mixes too (riders decode one plain token)
         i.serve = ServeFlags { mixed_steps: true, spec_verify: true };
         assert!(on(&report(&i), "mixed_steps"));
+    }
+
+    #[test]
+    fn prefill_through_checkpoints_is_on_and_the_split_is_a_named_opt_out() {
+        let mut i = Inputs::serve_default();
+        assert!(on(&report(&i), "prefill_through_checkpoints"));
+        i.env = EnvFlags::read(|name| (name == "INK_PREFILL_CKPT_SPLIT").then(|| "1".to_string()));
+        let r = report(&i);
+        assert_eq!(off(&r, "prefill_through_checkpoints"), (OffKind::OptOut, "INK_PREFILL_CKPT_SPLIT=1".into()));
+        assert!(r.unaccepted(&Policy::default()).is_empty());
+        i.env = EnvFlags::read(|name| (name == "INK_PREFILL_CKPT_SPLIT").then(|| "0".to_string()));
+        assert!(on(&report(&i), "prefill_through_checkpoints"));
     }
 
     #[test]

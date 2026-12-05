@@ -11009,7 +11009,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     // approximate reuse never does.
     cache.set_approx_retain((o.kv_stitch || o.ikv_dir.is_some()) && !o.exact);
     // Internal A/B switch: split every prefill span at its start-point checkpoints, as before.
-    cache.set_prefill_through(!std::env::var("INK_PREFILL_CKPT_SPLIT").is_ok_and(|v| v == "1"));
+    cache.set_prefill_through(!crate::engine::switches::env("INK_PREFILL_CKPT_SPLIT"));
     cache.set_file_reuse(o.file_reuse);
     cache.set_release_superseded_starts(o.release_superseded_starts);
     cache.set_card_lease(o.card_lease);
