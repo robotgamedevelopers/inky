@@ -2770,8 +2770,8 @@ inline TcInterior tc_interior_bounds(thread const bool * live_r, thread const ui
 // with both passes always run, for the 0-ULP before/after test; `#define TC_ATT_ALWAYS_PASSES` keeps the row-parallel
 // bookkeeping but runs both passes, so the microbenchmark can price the two changes apart.
 //
-// Two reorderings of the float math, KV8 only, each behind its own define (default off; `INK_TC_EXP2` and
-// `INK_TC_LAZY_RESCALE` in `model.rs` set them):
+// Two reorderings of the float math, KV8 only, each behind its own define (on by default under --kv8;
+// `INK_TC_EXP2=0` and `INK_TC_LAZY_RESCALE=0`, read in `model.rs`, leave them out):
 // - `TC_ATT_EXP2`: scores in log2 units, `log2(e)` folded into K's per-row `kv_vscale` (one multiply per key per
 //   tile, which the score multiply already pays), the sink and the relative bias, so `exp` becomes `exp2`. The
 //   running max is written out in natural units (`m * ln 2`), so `k_attn_fixed_combine` is unchanged.

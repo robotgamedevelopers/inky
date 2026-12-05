@@ -1,4 +1,4 @@
-//! Prompt-lookup (n-gram) speculative drafting (`INK_PROMPT_LOOKUP=1 inky serve`).
+//! Prompt-lookup (n-gram) speculative drafting (`inky serve`, on by default; `INK_PROMPT_LOOKUP=0` opts out).
 //!
 //! For each decode lane, [`PromptLookup`] indexes every n-gram (`n = MIN_ORDER..=MAX_ORDER`) of the
 //! lane's committed token history (prompt plus generated) with a rolling hash, and proposes the `k`

@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 mod model;
 pub mod fast_paths;
+pub mod switches;
 mod sparse_prefill;
 pub use sparse_prefill::{sparse_prefill_cfg_from, sparse_prefill_task_cpu, SparsePrefillCfg, SparsePrefillStats};
 #[cfg(test)]
@@ -323,7 +324,7 @@ pub(crate) fn moe_sg_kernel_for(cls: usize, wtype: u32, situ: bool, generic: boo
 /// `INK_GENERIC_MOE=1`: the prefill MoE takes the generic kernel (developer A/B of [`moe_sg_kernel`]).
 fn generic_moe_forced() -> bool {
     static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FORCED.get_or_init(|| std::env::var("INK_GENERIC_MOE").is_ok_and(|v| !v.is_empty() && v != "0"))
+    *FORCED.get_or_init(|| switches::env("INK_GENERIC_MOE"))
 }
 
 #[inline]
@@ -2297,7 +2298,7 @@ pub struct Engine {
     pending_sketch_batches: RefCell<std::collections::VecDeque<PendingSketchBatch>>,
     /// Count of `k_build_full_sketch_l2` catch-up dispatches emitted by `catch_up_l2_sketch` (for pipelined CLI telemetry/tests).
     l2_catchup_dispatches: Cell<usize>,
-    /// Sparse prefill (`INK_SPARSE_PREFILL`, off by default): settings, scratch and counters.
+    /// Sparse prefill (`INK_SPARSE_PREFILL`, on by default past 65,536 tokens): settings, scratch and counters.
     sparse_prefill: sparse_prefill::SparsePrefillState,
     /// Sparse top-k rows of the verify step being encoded ([`plan_verify_sparse_rows`]); set only while its layers run.
     verify_sparse: RefCell<Option<VerifySparseStep>>,
@@ -2996,7 +2997,7 @@ impl Engine {
     }
     /// Whether Key DC-mean calibration is enabled (`true` unless `INK_NO_KV4_DC` is truthy).
     pub fn kv4_dc_enabled() -> bool {
-        !std::env::var("INK_NO_KV4_DC").is_ok_and(|v| !v.is_empty() && v != "0")
+        !switches::env("INK_NO_KV4_DC")
     }
     /// Raw `98,304`-byte `K_DC_ROT[slot][g][d]` `fp16` table in `self.pb` when `self.kv4` is active (`&[]` otherwise).
     pub fn kv4_dc_table_bytes(&self) -> &[u8] {
@@ -3957,7 +3958,7 @@ impl Engine {
             self.use_mpp,
             self.hgemm,
             self.exact,
-            std::env::var_os("INK_NO_TC_ATTN").is_some(),
+            switches::env("INK_NO_TC_ATTN"),
         )
     }
 
@@ -4470,15 +4471,17 @@ impl Engine {
             sparse_min_ctx: self.sparse_min_ctx(),
             no_grp_dec: self.no_grp_dec.get(),
             no_grp_moe: self.no_grp_moe.get(),
-            split_attn: split_attn(self.hgemm, self.exact, |name| std::env::var_os(name).is_some()),
-            env_override: arith_env_override(|name| std::env::var_os(name).is_some()),
+            split_attn: split_attn(self.hgemm, self.exact, env_value),
+            tc_dec: tc_dec_attn(self.hgemm, self.exact, env_value),
+            env_override: arith_env_override(env_value),
         }
     }
     /// Exclusive upper bound on decode position `pos` where a decode step writes the exact same K/V
     /// and convolution bits as a prefill row (`0` = never, `usize::MAX` = all positions).
     ///
-    /// In the default mode this returns `0`: since v2.0.2 prefill attention runs on the tensor cores and decode
-    /// attention on the simdgroup kernels (`ArithKnobs::split_attn`), so decode never writes prefill's bits. With
+    /// In the default mode this returns `0`: prefill attention runs on the tensor cores, and decode attention runs on
+    /// the tensor-core decode kernels (`ArithKnobs::tc_dec`, the default) or, under `INK_TC_ATTN_DEC=0`, on the
+    /// simdgroup kernels (`ArithKnobs::split_attn`); no whole-step gate shows either writes prefill's bits. With
     /// `--exact` (16-bit cache, prefill attention on the decode kernels, no sparse retrieval) it returns
     /// `usize::MAX`: every decode position matches prefill bit for bit, which `inky crosspath --exact` gates.
     pub fn decode_kv_exact_ceiling(&self) -> usize {
@@ -6124,6 +6127,7 @@ impl Engine {
         e.pso(&self.gpu.pso(pso));
         e.bytes(args, 5);
         e.dispatch(grid, tg);
+        fast_paths::count_dispatch(pso);
     }
     fn go<T>(&self, e: &Enc, cls: u32, pso: &str, args: &T, grid: (usize, usize, usize), tg: usize) {
         if self.skip.get() & (1 << cls) != 0 {
@@ -6134,6 +6138,7 @@ impl Engine {
         e.bytes(args, 5);
         e.dispatch(grid, tg);
         e.barrier();
+        fast_paths::count_dispatch(pso);
     }
     fn mv(&self, e: &Enc, cls: u32, segs: &[Seg]) {
         self.mv_post(e, cls, segs, MvArgs::default());
@@ -6181,7 +6186,7 @@ impl Engine {
         if self.skip.get() & (1 << cls) != 0 {
             return;
         }
-        if batch && fast_paths::batched_mix_gate(std::env::var_os("INK_OLD_MIXB").is_some()).is_on() {
+        if batch && fast_paths::batched_mix_gate(switches::env("INK_OLD_MIXB")).is_on() {
             // independent jobs run concurrently (no barrier between them)
             for j in jobs {
                 let j = MixJob { ntok: t as u32, ..*j };
@@ -6470,7 +6475,7 @@ impl Engine {
     }
 
     fn gemm_h_dec(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize, dec: bool) {
-        if !dec || t > MAX_SPANS || !fast_paths::decode_gemm_gate(std::env::var_os("INK_OLD_MOE_DEC").is_some()).is_on() {
+        if !dec || t > MAX_SPANS || !fast_paths::decode_gemm_gate(switches::env("INK_OLD_MOE_DEC")).is_on() {
             self.gemm_h(e, cls, segs, t);
             return;
         }
@@ -9224,13 +9229,14 @@ impl Engine {
         let es = E as u32;
         let hatt = self.hgemm; // fp16 path: k_attn_h, half q / gate, router on the fp16 FFN input
         // Default prefill attention runs on the tensor cores across FP16, KV4, and KV8; --exact uses the deterministic path.
-        let tc_attn = prefill_tc_attn(hatt, self.exact, std::env::var_os("INK_NO_TC_ATTN").is_some());
-        // decode uses the tensor-core kernels only when INK_TC_ATTN_DEC is set, across FP16, KV4, and KV8 alike.
+        let tc_attn = prefill_tc_attn(hatt, self.exact, switches::env("INK_NO_TC_ATTN"));
+        // decode attention runs the tensor-core kernels by default too, across FP16, KV4, and KV8 alike
+        // (`INK_TC_ATTN_DEC=0` opts out; `INK_NO_TC_ATTN` and --exact keep it on the simdgroup kernels).
         let tc_dec = fast_paths::tc_decode_attn_gate(
             hatt,
             self.exact,
-            std::env::var_os("INK_NO_TC_ATTN").is_some(),
-            std::env::var_os("INK_TC_ATTN_DEC").is_some(),
+            switches::env("INK_NO_TC_ATTN"),
+            !switches::env("INK_TC_ATTN_DEC"),
         )
         .is_on();
         let (qgh, rth) = (hatt, hatt);
@@ -9919,8 +9925,8 @@ impl Engine {
                 };
                 self.keep_state(e, si, &su, C_KVPREP, (NKV * HD / 256, 1, 1));
                 self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
-                // Sparse prefill (`INK_SPARSE_PREFILL`, off by default): per 64-row query block, the key blocks
-                // this full pass attends to; `None` (always when off) runs the dense path unchanged.
+                // Sparse prefill (`INK_SPARSE_PREFILL`, on by default past 65,536 tokens): per 64-row query block,
+                // the key blocks this full pass attends to; `None` (always when off) runs the dense path unchanged.
                 let sparse_sel = if l.swa {
                     None
                 } else {
@@ -10318,7 +10324,7 @@ impl Engine {
             self.gemm(e, C_ROUTER, &[rs], n);
         }
         let tile = 32usize;
-        let old_moe_dec = std::env::var_os("INK_OLD_MOE_DEC").is_some();
+        let old_moe_dec = switches::env("INK_OLD_MOE_DEC");
         let grp_moe_dec = Self::want_decode_sized(dec, self.verify_record.get(), n)
             && fast_paths::grouped_moe_decode_gate(self.hgemm, old_moe_dec).is_on();
         let dec_tl_offs = if self.no_grp_moe.get() { [b.tl[0], b.sk] } else { b.tl };
@@ -12672,6 +12678,11 @@ pub struct ArithKnobs {
     /// Prefill attention on the tensor cores while decode attention runs the simdgroup kernels: the two kernel
     /// families agree with themselves and not with each other, so decode does not write prefill's bits.
     pub split_attn: bool,
+    /// Decode attention on the tensor cores (on by default outside `--exact`). The solo and grouped kernels match
+    /// tensor-core prefill to 0 ULP on sealed rows (`tc_attn_cross_kernel_0ulp_m5`), but no whole-step `crosspath`
+    /// gate covers a tensor-core decode step, so it stays out of `CROSSPATH` and `decode_exact_ceiling` is 0 with
+    /// it on, the same as with `split_attn` (mixed steps, seal-reply-kv and grammar fast-forward unchanged).
+    pub tc_dec: bool,
     /// A dev variable that picks another kernel set (`arith_env_override`).
     pub env_override: bool,
 }
@@ -12694,6 +12705,7 @@ impl ArithKnobs {
         no_grp_dec: false,
         no_grp_moe: false,
         split_attn: false,
+        tc_dec: false,
         env_override: false,
     };
 
@@ -12754,16 +12766,38 @@ impl ArithKnobs {
 pub const ARITH_ENV: [&str; 4] = ["INK_SPLITS", "INK_OLD_MIXB", "INK_OLD_MOE_DEC", "INK_NO_KV4_DC"];
 
 /// `ArithKnobs::split_attn`: whether prefill and decode attention run on different kernel families: prefill on the
-/// tensor cores while decode stays on the simdgroup kernels (`INK_TC_ATTN_DEC` unset). Every cache format
-/// (FP16, KV4, KV8) has tensor-core decode kernels, so `INK_TC_ATTN_DEC` joins the families for all of them.
-pub fn split_attn(hgemm: bool, exact: bool, set: impl Fn(&str) -> bool) -> bool {
-    let no_tc_attn = set("INK_NO_TC_ATTN");
-    prefill_tc_attn(hgemm, exact, no_tc_attn)
-        && !fast_paths::tc_decode_attn_gate(hgemm, exact, no_tc_attn, set("INK_TC_ATTN_DEC")).is_on()
+/// tensor cores while decode stays on the simdgroup kernels (`INK_TC_ATTN_DEC=0`). Every cache format (FP16, KV4,
+/// KV8) has tensor-core decode kernels, and they are on by default, so by default the families are joined.
+/// `get` reads a variable's value (the process environment in production).
+pub fn split_attn(hgemm: bool, exact: bool, get: impl Fn(&str) -> Option<String>) -> bool {
+    let no_tc_attn = switches::value("INK_NO_TC_ATTN", get("INK_NO_TC_ATTN").as_deref());
+    prefill_tc_attn(hgemm, exact, no_tc_attn) && !tc_dec_attn(hgemm, exact, &get)
 }
 
-pub fn arith_env_override(set: impl Fn(&str) -> bool) -> bool {
-    ARITH_ENV.iter().any(|name| set(name))
+/// `ArithKnobs::tc_dec`: decode attention on the tensor cores (`fast_paths::tc_decode_attn_gate`).
+pub fn tc_dec_attn(hgemm: bool, exact: bool, get: impl Fn(&str) -> Option<String>) -> bool {
+    fast_paths::tc_decode_attn_gate(
+        hgemm,
+        exact,
+        switches::value("INK_NO_TC_ATTN", get("INK_NO_TC_ATTN").as_deref()),
+        !switches::value("INK_TC_ATTN_DEC", get("INK_TC_ATTN_DEC").as_deref()),
+    )
+    .is_on()
+}
+
+/// A variable's value from the process environment, lossy UTF-8 (the `get` argument of [`split_attn`]).
+pub fn env_value(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+}
+
+/// Whether a variable in [`ARITH_ENV`] picks another kernel set: `INK_SPLITS` set to anything, or one of the on/off
+/// switches set to `1` (`0` leaves the default kernels).
+pub fn arith_env_override(get: impl Fn(&str) -> Option<String>) -> bool {
+    ARITH_ENV.iter().any(|&name| match get(name) {
+        None => false,
+        Some(_) if name == "INK_SPLITS" => true,
+        Some(v) => switches::value(name, Some(&v)),
+    })
 }
 
 #[cfg(test)]
@@ -12887,7 +12921,7 @@ pub const ATT_TG_ROWS: usize = 4;
 pub const TC_ATT_TG_ROWS: usize = 16;
 
 /// Shader defines for the two reorderings of the tensor-core prefill softmax (`tc_softmax_row` in `prefill.metal`),
-/// each its own developer switch, both off by default: `INK_TC_EXP2` (`TC_ATT_EXP2`: scores in log2 units, `exp2`
+/// each its own switch (defaults in `engine::switches`, `=0` opts out): `INK_TC_EXP2` (`TC_ATT_EXP2`: scores in log2 units, `exp2`
 /// for `exp`) and `INK_TC_LAZY_RESCALE` (`TC_ATT_LAZY_RESCALE`: a row's reference max moves only when the tile max
 /// passes it by more than 8). They change the order of float operations, so they apply under `--kv8` only, which
 /// promises no bits; the tensor-core prefill kernels never run in `--exact` (`prefill_tc_attn`).
@@ -12903,11 +12937,6 @@ pub fn tc_softmax_defines(kv8: bool, exp2: bool, lazy_rescale: bool) -> String {
         d.push_str("#define TC_ATT_LAZY_RESCALE 1\n");
     }
     d
-}
-
-/// A developer switch is on when its variable is set, non-empty and not `0`.
-pub fn dev_switch(value: Option<&str>) -> bool {
-    value.is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// Whether prefill attention runs on the tensor cores (`k_attn_tc_fixed_b`, `k_attn_tc_fixed_blk`): the fp16 path,

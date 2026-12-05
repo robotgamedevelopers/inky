@@ -168,11 +168,18 @@ impl PreparedModel {
         } else {
             0
         };
-        let on = |name: &str| super::dev_switch(std::env::var(name).ok().as_deref());
-        let (tc_exp2, tc_lazy) = (on("INK_TC_EXP2"), on("INK_TC_LAZY_RESCALE"));
-        if !kv8 && (tc_exp2 || tc_lazy) {
+        let reorderings = ["INK_TC_EXP2", "INK_TC_LAZY_RESCALE"];
+        let [tc_exp2, tc_lazy] = reorderings.map(super::switches::env);
+        let asked = |name: &&str| std::env::var(name).is_ok_and(|v| v == "1");
+        if !kv8 && reorderings.iter().any(asked) {
             eprintln!("[inky] tensor-core prefill softmax reordering refused: KV8 only (--kv8); this cache keeps the exact order");
         }
+        // which reorderings this library compiles (`/metrics` `fast_path_tc_exp2_dispatches_total`, ...): set for every
+        // library, so a later FP16/KV4 engine clears a KV8 one's flags
+        let compiled = super::tc_softmax_defines(kv8, tc_exp2, tc_lazy);
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        super::fast_paths::EXPOSURE.exp2_compiled.store(compiled.contains("TC_ATT_EXP2"), relaxed);
+        super::fast_paths::EXPOSURE.lazy_rescale_compiled.store(compiled.contains("TC_ATT_LAZY_RESCALE"), relaxed);
         let kv_header = if kv4 {
             format!("#define KV4 1\n#define KV4_DC_OFF {k_dc_rot_off}u\n")
         } else if kv8 {
@@ -259,11 +266,11 @@ impl PreparedModel {
             kv_window_pct: tuning.kv_window_pct,
             decode_splits: tuning.decode_splits,
             tensor: use_mpp,
-            hgemm: Engine::resolve_effective_hgemm(use_mpp, std::env::var_os("INK_NO_HGEMM").is_some(), true),
+            hgemm: Engine::resolve_effective_hgemm(use_mpp, super::switches::env("INK_NO_HGEMM"), true),
             lora,
-            sep_comb: std::env::var("INK_FUSE_COMB").is_err(),
-            sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
-            tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
+            sep_comb: !super::switches::env("INK_FUSE_COMB"),
+            sep_topk: super::switches::env("INK_SEP_TOPK"),
+            tail: std::cell::Cell::new(!super::switches::env("INK_NO_TAIL")),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx: self.max_ctx, n_vocab: self.n_vocab,
@@ -278,9 +285,9 @@ impl PreparedModel {
             early_cbs: RefCell::new(Vec::new()),
             guided_logit_rows: Cell::new(0),
             lg_weak: RefCell::new(None),
-            no_grp_dec: Cell::new(std::env::var("INK_NO_GRP_DEC").is_ok_and(|v| !v.is_empty() && v != "0")),
-            no_grp_moe: Cell::new(std::env::var("INK_NO_GRP_MOE").is_ok_and(|v| !v.is_empty() && v != "0")),
-            no_gemm_dec: Cell::new(std::env::var("INK_NO_GEMM_DEC").is_ok_and(|v| !v.is_empty() && v != "0")),
+            no_grp_dec: Cell::new(super::switches::env("INK_NO_GRP_DEC")),
+            no_grp_moe: Cell::new(super::switches::env("INK_NO_GRP_MOE")),
+            no_gemm_dec: Cell::new(super::switches::env("INK_NO_GEMM_DEC")),
             full_attn_budget: Cell::new(match FULL_ATTN_BUDGET.load(std::sync::atomic::Ordering::Relaxed) {
                 0 => None,
                 b => Some(b),
@@ -329,7 +336,7 @@ impl PreparedModel {
                 }
             }
         }
-        if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
+        if !super::switches::env("INK_NO_WARM") { eng.warm(); }
         if eng.kv4 { eng.calibrate_kv4_dc_mean()?; }
         Ok(eng)
     }

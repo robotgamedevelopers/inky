@@ -865,11 +865,11 @@ Ideas only, from the first sprint-bench runs. Nothing here is started: until ink
 | feature | done |
 |---|:---:|
 | Native expert precision: serve the release's NVFP4 (layers 0-19) and MXFP8 (20-23) expert bytes unchanged, with four specialised decode kernels | ❌ |
-| Tensor-core decode attention on by default ([#268](https://github.com/robotgamedevelopers/inky/pull/268), INK_TC_ATTN_DEC) | ❌ |
+| Tensor-core decode attention on by default ([#268](https://github.com/robotgamedevelopers/inky/pull/268), INK_TC_ATTN_DEC) | ✅ |
 | A better KV cache: the 8-bit cache is the main drift past about 512 tokens; higher precision where it matters, or a better scheme | ❌ |
 | v4 built as one target and judged by one scored run on correct cards/h; a quick KL check per piece on the way in | ❌ |
 | v3.0.x stays bit-for-bit stable and only gets faster | ❌ |
-| complete | 0% |
+| complete | 20% |
 
 [Source data](roadmap.sexp)
 
