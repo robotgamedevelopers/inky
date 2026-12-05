@@ -80,8 +80,8 @@ Things that look like gates but are not speed losses at today's defaults:
 
 Since `rowan/tc-dec-default` (Glenn, 2026-12-04: worth trying means on by default; a default that loses is turned
 back off) every one that needs no input file is on by default with an explicit `=0` opt-out. Every on/off `INK_*`
-switch takes `0` or `1` (`src/engine/switches.rs`, the defaults in one table); anything else, empty included, is
-refused before any command runs. Exposure counters in `/metrics`: `fast_path_tc_decode_attn_dispatches_total`,
+switch that picks a performance path or a serve behaviour takes `0` or `1` (`src/engine/switches.rs`, the defaults
+in one table); anything else, empty included, is refused before any command runs. Exposure counters in `/metrics`: `fast_path_tc_decode_attn_dispatches_total`,
 `fast_path_tc_prefill_attn_dispatches_total`, `fast_path_tc_exp2_dispatches_total`,
 `fast_path_tc_lazy_rescale_dispatches_total`, `fast_path_sparse_prefill_passes_total`; prompt lookup has
 `/health` `prompt_lookup`, superseded starts `reuse_evictions_superseded_total`.

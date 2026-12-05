@@ -1949,7 +1949,7 @@ pub struct ServeBlockCache {
     kv_stitch: bool,
     /// Approximate lanes seal into their namespace twin so their own continuation can be resumed (`set_approx_retain`).
     approx_retain: bool,
-    /// `INK_FILE_REUSE=1`: a stitched file's prompt checkpoint lives in the conversation twin, so only
+    /// `INK_FILE_REUSE` (serve: on with `--kv-stitch`): a stitched file's prompt checkpoint lives in the conversation twin, so only
     /// that card in that auth namespace can bind it. Off (and with approximate retain off), a mounted
     /// cartridge stitches every repeat. A request with no card id never gets one.
     file_reuse: bool,
@@ -1957,8 +1957,8 @@ pub struct ServeBlockCache {
     /// cannot evict every other tenant's approximate work.
     approx_per_scope: HashMap<u64, usize>,
     max_approx_starts_per_scope: usize,
-    /// `INK_RELEASE_SUPERSEDED_STARTS=1`: a completed turn releases the approximate starts of its
-    /// conversation's earlier turns ([`Self::release_superseded_turn_starts`]). Default off.
+    /// `INK_RELEASE_SUPERSEDED_STARTS` (serve: on by default, `=0` off): a completed turn releases the approximate
+    /// starts of its conversation's earlier turns ([`Self::release_superseded_turn_starts`]). Off in a bare cache.
     release_superseded_starts: bool,
     stitch_index: HashMap<(u64, u64), Vec<(SealedId, u32)>>,
     /// The zero-filled `Window` guard slots stitched lanes hold across their trailing window, as
@@ -6223,7 +6223,7 @@ impl ServeBlockCache {
         Ok(())
     }
 
-    /// `INK_RELEASE_SUPERSEDED_STARTS=1`: when a turn completes, release the approximate starts its own chain
+    /// `INK_RELEASE_SUPERSEDED_STARTS` (on by default in serve): when a turn completes, release the approximate starts its own chain
     /// passed through, the conversation's earlier turns. The turn's prompt-end and turn-end starts stay, and they
     /// hold every `Full` block of the chain, so no K/V is lost. What goes is each earlier start's `cs` copy and
     /// its trailing `Window` blocks.
@@ -11377,7 +11377,7 @@ mod tests {
             assert_zero_pool_leaks(&pools);
         }
         eprintln!(
-            "kv8 64 GiB, 24 cards (window used, full used, pool-pressure evictions, starts, card 0 resumed at): default {:?}, INK_RELEASE_SUPERSEDED_STARTS=1 {:?}",
+            "kv8 64 GiB, 24 cards (window used, full used, pool-pressure evictions, starts, card 0 resumed at): off {:?}, on (the serve default) {:?}",
             seen[0], seen[1]
         );
     }

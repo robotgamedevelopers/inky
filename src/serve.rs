@@ -117,9 +117,10 @@ pub struct ServeOpts {
     /// opt-in DSpark drafter GGUF path (`--dspark`; `None` keeps standard 1-token decode)
     pub dspark: Option<std::path::PathBuf>,
     /// draft tokens per speculative verify step (`--draft-k`, default 3): `1..=4`, or `1..=8` with
-    /// `INK_PROMPT_LOOKUP=1` and no `--dspark`
+    /// prompt lookup on (the default; `INK_PROMPT_LOOKUP=0` opts out) and no `--dspark`
     pub draft_k: usize,
-    /// prompt-lookup (n-gram) drafting on the speculative verify path (internal `INK_PROMPT_LOOKUP=1`); with
+    /// prompt-lookup (n-gram) drafting on the speculative verify path (internal `INK_PROMPT_LOOKUP`, on by default,
+    /// `=0` opts out); with
     /// `--dspark`, n-gram first and the DSpark drafter as the fallback for a lane without a match
     pub prompt_lookup: bool,
     /// the prompt-lookup cost gate's price of one extra verify row (internal `INK_PL_ROW_COST`; `0` = gate off)
@@ -10042,6 +10043,26 @@ fn check_lanes_within_chunk(lanes: usize, chunk: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Spill fingerprint tag for the on-by-default paths that change the K/V a step writes (tensor-core decode, sparse
+/// prefill and its settings, the KV8 softmax reorderings): a spill written with a different set is not restored.
+/// `0` with all of them off, so a spill from before they existed still matches an engine with them off.
+fn spill_path_tag(tc_dec: bool, sparse_prefill: Option<(usize, usize)>, exp2: bool, lazy_rescale: bool) -> u64 {
+    let mut tag = 0u64;
+    if tc_dec {
+        tag ^= 0xA5C3_1D7E_4F60_9B21;
+    }
+    if let Some((top_k, min_ctx)) = sparse_prefill {
+        tag ^= (((top_k as u64) << 32) | min_ctx as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x3C6E_F372_FE94_F82B;
+    }
+    if exp2 {
+        tag ^= 0x6A09_E667_F3BC_C908;
+    }
+    if lazy_rescale {
+        tag ^= 0xBB67_AE85_84CA_A73B;
+    }
+    tag
+}
+
 fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)> {
     check_serve_shape(o.ctx, o.max_tokens).map_err(|e| (2, e))?;
     if o.lanes == 0 || o.lanes > crate::engine::MAX_SPANS {
@@ -10271,6 +10292,12 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     if o.sparse_topk.is_some() && o.sparse_min_ctx > 0 {
         model_fingerprint ^= (o.sparse_min_ctx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
+    model_fingerprint ^= spill_path_tag(
+        eng.arith_knobs().tc_dec,
+        eng.sparse_prefill().filter(|_| o.sparse_topk.is_some()).map(|c| (c.top_k, c.min_ctx)),
+        crate::engine::fast_paths::EXPOSURE.exp2_compiled.load(Ordering::Relaxed),
+        crate::engine::fast_paths::EXPOSURE.lazy_rescale_compiled.load(Ordering::Relaxed),
+    );
     let mut ikv_expected_fp = eng.persisted_model_fingerprint();
     let kv4_opt = eng.kv4.then(|| eng.kv4_codec_digest());
     if let Some(kv4_digest) = kv4_opt {
@@ -14654,6 +14681,26 @@ mod tests {
     fn fresh_seeds_do_not_repeat() {
         let seeds: std::collections::HashSet<u64> = (0..1000).map(|_| fresh_seed()).collect();
         assert_eq!(seeds.len(), 1000);
+    }
+
+    #[test]
+    fn spill_path_tag_separates_every_default_path_and_is_zero_with_none() {
+        assert_eq!(spill_path_tag(false, None, false, false), 0);
+        let tags = [
+            spill_path_tag(true, None, false, false),
+            spill_path_tag(false, Some((256, 65_536)), false, false),
+            spill_path_tag(false, Some((64, 65_536)), false, false),
+            spill_path_tag(false, Some((256, 0)), false, false),
+            spill_path_tag(false, None, true, false),
+            spill_path_tag(false, None, false, true),
+            spill_path_tag(true, Some((256, 65_536)), true, true),
+        ];
+        for (i, a) in tags.iter().enumerate() {
+            assert_ne!(*a, 0, "{i}");
+            for b in &tags[i + 1..] {
+                assert_ne!(a, b, "{i}");
+            }
+        }
     }
 
     #[test]
@@ -24974,7 +25021,7 @@ mod tests {
             .collect()
     }
 
-    /// With `INK_PROMPT_LOOKUP` unset the scheduler is bit-identical to before prompt lookup's follow-ups
+    /// With prompt lookup off (`INK_PROMPT_LOOKUP=0`) the scheduler is bit-identical to before prompt lookup's follow-ups
     /// (cost gate, per-lane index retention, the shared stop list): plain decode and `--dspark` alone emit
     /// the same tokens, finish reasons, dispatch counts and DSpark counters as the values pinned here, which
     /// were taken on `sprint-bench/fast` at db68d85 before any of those changes. Sampled (`temp 0.8`) and

@@ -1827,7 +1827,7 @@ mod cli_tests {
     }
 
     #[test]
-    fn ink_switches_apply_to_serve_options_and_default_off() {
+    fn ink_switches_apply_to_serve_options_and_take_their_defaults() {
         let mut o = serve_args(&[]).unwrap();
         apply_ink_switches(&mut o, |_| unset()).unwrap();
         assert_eq!(o.prefill_step_cap, None);

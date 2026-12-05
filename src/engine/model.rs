@@ -174,14 +174,16 @@ impl PreparedModel {
         if !kv8 && reorderings.iter().any(asked) {
             eprintln!("[inky] tensor-core prefill softmax reordering refused: KV8 only (--kv8); this cache keeps the exact order");
         }
+        // which reorderings this library compiles (`/metrics` `fast_path_tc_exp2_dispatches_total`, ...): set for every
+        // library, so a later FP16/KV4 engine clears a KV8 one's flags
+        let compiled = super::tc_softmax_defines(kv8, tc_exp2, tc_lazy);
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        super::fast_paths::EXPOSURE.exp2_compiled.store(compiled.contains("TC_ATT_EXP2"), relaxed);
+        super::fast_paths::EXPOSURE.lazy_rescale_compiled.store(compiled.contains("TC_ATT_LAZY_RESCALE"), relaxed);
         let kv_header = if kv4 {
             format!("#define KV4 1\n#define KV4_DC_OFF {k_dc_rot_off}u\n")
         } else if kv8 {
             let softmax = super::tc_softmax_defines(kv8, tc_exp2, tc_lazy);
-            let exposure = &super::fast_paths::EXPOSURE;
-            let relaxed = std::sync::atomic::Ordering::Relaxed;
-            exposure.exp2_compiled.store(softmax.contains("TC_ATT_EXP2"), relaxed);
-            exposure.lazy_rescale_compiled.store(softmax.contains("TC_ATT_LAZY_RESCALE"), relaxed);
             if !softmax.is_empty() {
                 eprintln!("[inky] tensor-core prefill softmax reordered: {}", softmax.trim_end().replace('\n', ", "));
             }
