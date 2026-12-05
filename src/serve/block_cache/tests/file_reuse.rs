@@ -1,4 +1,5 @@
-//! A mounted file cartridge stitches a cold read. `INK_FILE_REUSE=1` keeps the prompt
+//! A mounted file cartridge stitches a cold read. Approximate retention (on in serve whenever a cartridge can be
+//! mounted: `--ikv-dir` or `--kv-stitch`, `serve::approx_retain_for`; this was `INK_FILE_REUSE`) keeps the prompt
 //! checkpoint in that conversation's twin (`approx_twin`: secret salt, auth namespace,
 //! full card id). The identical repeat of the same card binds it. A different card, a
 //! request with no card, and another auth namespace (another key) miss it and stitch.
@@ -87,9 +88,9 @@ fn missed_warm(matched: usize, ikv: usize, prompt_len: usize, what: &str) {
     );
 }
 
-/// Cold full-file read stitches. With `INK_FILE_REUSE=1` the same card's identical repeat binds
+/// Cold full-file read stitches. With approximate retention on the same card's identical repeat binds
 /// the twin and does not stitch again. A different card, no card, and another key miss that
-/// checkpoint and stitch. With the switch off, the same card stitches again.
+/// checkpoint and stitch. With it off (a bare cache; serve never mounts a cartridge so), the same card stitches again.
 #[test]
 fn file_reuse_warm_repeat_takes_the_warm_path() {
     let tk = Tokenizer::for_byte_test();
@@ -127,14 +128,14 @@ fn file_reuse_warm_repeat_takes_the_warm_path() {
     {
         let mut cache = ServeBlockCache::new();
         cache.set_kv_stitch(true);
-        cache.set_file_reuse(false);
+        cache.set_approx_retain(false);
         cache.set_ikv_catalog_for_namespace(catalog.clone(), NS_KEY_A);
         let mut pools = BlockPools::with_capacities_mode(blocks * 3, blocks * 3, crate::blocks::KvMode::Kv4).unwrap();
         let (cold_matched, cold_ikv) = drive(&mut cache, &mut pools, NS_KEY_A, owner_a, &prompt);
         assert_eq!(cold_matched, 0, "flag off cold matched");
         assert!(cold_ikv > 0, "flag off cold should stitch the file");
         let (warm_matched, warm_ikv) = drive(&mut cache, &mut pools, NS_KEY_A, owner_a, &prompt);
-        missed_warm(warm_matched, warm_ikv, prompt.len(), "with file reuse off (INK_FILE_REUSE=0) the identical repeat");
+        missed_warm(warm_matched, warm_ikv, prompt.len(), "with approximate retention off the identical repeat");
         assert!(cache.starts.values().all(|s| !s.approx), "flag off saves no twin checkpoint");
         cache.shutdown(&mut pools);
         assert_zero_pool_leaks(&pools);
@@ -142,7 +143,7 @@ fn file_reuse_warm_repeat_takes_the_warm_path() {
 
     let mut cache = ServeBlockCache::new();
     cache.set_kv_stitch(true);
-    cache.set_file_reuse(true);
+    cache.set_approx_retain(true);
     cache.set_ikv_catalog_for_namespace(catalog.clone(), NS_KEY_A);
     let mut pools = BlockPools::with_capacities_mode(blocks * 8, blocks * 8, crate::blocks::KvMode::Kv4).unwrap();
     let (cold_matched, cold_ikv) = drive(&mut cache, &mut pools, NS_KEY_A, owner_a, &prompt);

@@ -26,17 +26,17 @@ const fn sw(name: &'static str, default: bool, what: &'static str) -> Switch {
 }
 
 /// Every on/off switch the engine and serve read.
-pub const SWITCHES: [Switch; 28] = [
+pub const SWITCHES: [Switch; 27] = [
     // performance paths that are on by default: `0` is the explicit opt-out
-    sw("INK_TC_ATTN_DEC", true, "tensor-core decode attention (FP16, KV4, KV8)"),
+    sw("INK_TC_ATTN_DEC", true, "tensor-core decode attention (FP16 and KV8; KV4 off unless =1, see fast_paths)"),
     sw("INK_SPARSE_PREFILL", true, "sparse top-k prefill attention past INK_SPARSE_PREFILL_MIN_CTX"),
-    sw("INK_TC_EXP2", true, "exp2 softmax in tensor-core prefill attention (KV8 only)"),
-    sw("INK_TC_LAZY_RESCALE", true, "lazy O rescale in tensor-core prefill attention (KV8 only)"),
     sw("INK_PROMPT_LOOKUP", true, "prompt-lookup (n-gram) speculative drafting in serve"),
-    sw("INK_FILE_REUSE", true, "an identical cartridge file repeat binds the conversation's warm checkpoint"),
     sw("INK_RELEASE_SUPERSEDED_STARTS", true, "release a card's superseded approximate starts when its turn completes"),
     sw("INK_MIXED_STEPS", true, "mixed prefill+decode steps: decoders ride prefill steps"),
     sw("INK_MESSAGES_ECHO_THINKING", true, "/v1/messages renders inky's own signed thinking blocks back into the prompt"),
+    // measured off by default (an M5 quality gate failed with them on): `1` opts in
+    sw("INK_TC_EXP2", false, "exp2 softmax in tensor-core prefill attention (KV8 only; fails the M5 confident-KL bound)"),
+    sw("INK_TC_LAZY_RESCALE", false, "lazy O rescale in tensor-core prefill attention (KV8 only; fails the M5 confident-KL bound)"),
     // dev opt-outs: `1` takes a path off
     sw("INK_NO_TC_ATTN", false, "tensor-core attention off, prefill and decode"),
     sw("INK_NO_HGEMM", false, "fp16 prefill GEMMs off"),
@@ -81,6 +81,17 @@ pub fn default_of(name: &str) -> bool {
 /// (production never gets here with one: `main` refuses to start).
 pub fn value(name: &str, value: Option<&str>) -> bool {
     parse(name, value).ok().flatten().unwrap_or_else(|| default_of(name))
+}
+
+/// The switch's explicit setting: `None` unset (or a value [`check`] refuses), else `0`/`1`. For a switch whose
+/// default depends on the configuration (`INK_TC_ATTN_DEC` under `--kv4`).
+pub fn setting(name: &str, value: Option<&str>) -> Option<bool> {
+    parse(name, value).ok().flatten()
+}
+
+/// [`setting`] in the process environment.
+pub fn env_setting(name: &str) -> Option<bool> {
+    setting(name, std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()).as_deref())
 }
 
 /// The switch's state in the process environment.
@@ -146,7 +157,7 @@ mod tests {
 
     #[test]
     fn performance_paths_are_on_by_default() {
-        for name in ["INK_TC_ATTN_DEC", "INK_SPARSE_PREFILL", "INK_TC_EXP2", "INK_TC_LAZY_RESCALE", "INK_PROMPT_LOOKUP", "INK_FILE_REUSE", "INK_RELEASE_SUPERSEDED_STARTS"] {
+        for name in ["INK_TC_ATTN_DEC", "INK_SPARSE_PREFILL", "INK_PROMPT_LOOKUP", "INK_RELEASE_SUPERSEDED_STARTS"] {
             assert!(default_of(name), "{name}");
         }
     }

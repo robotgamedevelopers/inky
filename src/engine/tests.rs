@@ -6087,19 +6087,23 @@ fn arith_knobs_crosspath_gate_covers_fp16_kv4_and_sparse_ceiling() {
     // prefill and decode attention share the tensor-core family by default; INK_TC_ATTN_DEC=0 splits them
     // (the same for every cache format: FP16, KV4, and KV8 all have tensor-core decode kernels)
     let only = |n: &'static str, v: &'static str| move |name: &str| (name == n).then(|| v.to_string());
-    assert!(!split_attn(true, false, |_| None));
-    assert!(tc_dec_attn(true, false, |_| None));
-    assert!(split_attn(true, false, only("INK_TC_ATTN_DEC", "0")));
-    assert!(!tc_dec_attn(true, false, only("INK_TC_ATTN_DEC", "0")));
-    assert!(!split_attn(true, false, only("INK_TC_ATTN_DEC", "1")), "INK_TC_ATTN_DEC=1 keeps it on");
+    assert!(!split_attn(true, false, false, |_| None));
+    assert!(tc_dec_attn(true, false, false, |_| None));
+    assert!(split_attn(true, false, false, only("INK_TC_ATTN_DEC", "0")));
+    assert!(!tc_dec_attn(true, false, false, only("INK_TC_ATTN_DEC", "0")));
+    assert!(!split_attn(true, false, false, only("INK_TC_ATTN_DEC", "1")), "INK_TC_ATTN_DEC=1 keeps it on");
     // INK_NO_TC_ATTN=0 is not an opt-out (it used to be: the switch was read by presence)
-    assert!(!split_attn(true, false, only("INK_NO_TC_ATTN", "0")) && tc_dec_attn(true, false, only("INK_NO_TC_ATTN", "0")));
-    assert!(!split_attn(true, false, only("INK_NO_TC_ATTN", "1")));
-    assert!(!tc_dec_attn(true, false, only("INK_NO_TC_ATTN", "1")));
-    assert!(!split_attn(true, true, |_| None));
-    assert!(!tc_dec_attn(true, true, |_| None));
-    assert!(!split_attn(false, false, |_| None));
-    assert!(!tc_dec_attn(false, false, |_| None));
+    assert!(!split_attn(true, false, false, only("INK_NO_TC_ATTN", "0")) && tc_dec_attn(true, false, false, only("INK_NO_TC_ATTN", "0")));
+    assert!(!split_attn(true, false, false, only("INK_NO_TC_ATTN", "1")));
+    assert!(!tc_dec_attn(true, false, false, only("INK_NO_TC_ATTN", "1")));
+    assert!(!split_attn(true, true, false, |_| None));
+    assert!(!tc_dec_attn(true, true, false, |_| None));
+    assert!(!split_attn(false, false, false, |_| None));
+    assert!(!tc_dec_attn(false, false, false, |_| None));
+    // KV4: off by default (M5 defaultgate), =1 forces it on, =0 off
+    assert!(split_attn(true, false, true, |_| None) && !tc_dec_attn(true, false, true, |_| None));
+    assert!(tc_dec_attn(true, false, true, only("INK_TC_ATTN_DEC", "1")));
+    assert!(!tc_dec_attn(true, false, true, only("INK_TC_ATTN_DEC", "0")));
     assert!(prefill_tc_attn(true, false, false));
     assert!(
         !prefill_tc_attn(true, false, true)
@@ -7534,9 +7538,9 @@ fn kv8_tc_prefill_shader_staging_and_arith_knobs_invariants() {
     assert_eq!(crate::engine::tc_dec_solo_threads(true), 32, "KV8 k_attn_tc_dec_solo is one simdgroup");
     assert_eq!(crate::engine::tc_dec_solo_threads(false), 96, "FP16/KV4 k_attn_tc_dec_solo is one simdgroup per head");
     // the decode gate has no cache-format input: INK_TC_ATTN_DEC reaches the tensor-core decode kernels under --kv8 too
-    assert!(fast_paths::tc_decode_attn_gate(true, false, false, false).is_on(), "tensor-core decode is on by default");
-    assert!(!fast_paths::tc_decode_attn_gate(true, false, false, true).is_on(), "INK_TC_ATTN_DEC=0 opts out");
-    assert!(!fast_paths::tc_decode_attn_gate(false, false, false, false).is_on());
+    assert!(fast_paths::tc_decode_attn_gate(true, false, false, None, false).is_on(), "on by default for KV8 and FP16");
+    assert!(!fast_paths::tc_decode_attn_gate(true, false, false, Some(false), false).is_on(), "INK_TC_ATTN_DEC=0 opts out");
+    assert!(!fast_paths::tc_decode_attn_gate(false, false, false, None, false).is_on());
 }
 
 #[test]

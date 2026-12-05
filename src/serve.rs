@@ -144,9 +144,6 @@ pub struct ServeOpts {
     /// most tokens in one prefill step while a decoder is also waiting (`INK_PREFILL_STEP_CAP`, internal experiment
     /// switch; None = today's chunk)
     pub prefill_step_cap: Option<usize>,
-    /// same card's identical cartridge read binds that conversation's warm checkpoint (`INK_FILE_REUSE`, internal
-    /// experiment switch; on by default with `--kv-stitch`, `INK_FILE_REUSE=0` opts out)
-    pub file_reuse: bool,
     /// a completed turn releases its conversation's earlier approximate starts, which each pin 16 window slots
     /// (`INK_RELEASE_SUPERSEDED_STARTS`, internal experiment switch; on by default, `=0` opts out)
     pub release_superseded_starts: bool,
@@ -10595,6 +10592,25 @@ fn spill_path_tag(tc_dec: bool, sparse_prefill: Option<(usize, usize)>, exp2: bo
     tag
 }
 
+/// Approximate retention for these serve options: any stitching (`--kv-stitch` or `.ikv` cartridges from `--ikv-dir`)
+/// makes approximate lanes, and their saved work (a returning turn, a cartridge file's prompt checkpoint) is kept in
+/// the conversation's twin. Neither runs with `--exact`, and approximate reuse never does.
+pub fn approx_retain_for(o: &ServeOpts) -> bool {
+    (o.kv_stitch || o.ikv_dir.is_some()) && !o.exact
+}
+
+/// The serve options' cache switches, set on `cache` exactly as `serve` sets them (the production wiring the
+/// switch tests drive): stitching, approximate retention, spans through checkpoints, superseded-start release and the
+/// card lease.
+pub fn configure_cache_switches(cache: &mut ServeBlockCache, o: &ServeOpts) {
+    cache.set_kv_stitch(o.kv_stitch);
+    cache.set_approx_retain(approx_retain_for(o));
+    // Internal A/B switch: split every prefill span at its start-point checkpoints, as before.
+    cache.set_prefill_through(!crate::engine::switches::env("INK_PREFILL_CKPT_SPLIT"));
+    cache.set_release_superseded_starts(o.release_superseded_starts);
+    cache.set_card_lease(o.card_lease);
+}
+
 fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)> {
     check_serve_shape(o.ctx, o.max_tokens).map_err(|e| (2, e))?;
     if o.lanes == 0 || o.lanes > crate::engine::MAX_SPANS {
@@ -11014,15 +11030,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         None => ServeBlockCache::new(),
     };
     cache.set_max_retained_host_bytes(retained_host_budget_bytes);
-    cache.set_kv_stitch(o.kv_stitch);
-    // Any stitching (`--kv-stitch` or `.ikv` cartridges) makes approximate lanes; neither runs with `--exact`, and
-    // approximate reuse never does.
-    cache.set_approx_retain((o.kv_stitch || o.ikv_dir.is_some()) && !o.exact);
-    // Internal A/B switch: split every prefill span at its start-point checkpoints, as before.
-    cache.set_prefill_through(!crate::engine::switches::env("INK_PREFILL_CKPT_SPLIT"));
-    cache.set_file_reuse(o.file_reuse);
-    cache.set_release_superseded_starts(o.release_superseded_starts);
-    cache.set_card_lease(o.card_lease);
+    configure_cache_switches(&mut cache, &o);
     // Spill writes run on the spill writer thread: an eviction only queues them, and the scheduler never waits
     // for the disk.
     let spill_queue_bytes = {
@@ -11229,9 +11237,6 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     }
     if let Some(cap) = o.prefill_step_cap {
         eprintln!("[serve] contended prefill step capped at {cap} tokens (INK_PREFILL_STEP_CAP)");
-    }
-    if o.file_reuse {
-        eprintln!("[serve] identical file repeats of the same card stay on the warm path (INK_FILE_REUSE)");
     }
     if o.release_superseded_starts {
         eprintln!("[serve] a completed turn releases its conversation's earlier saved starts (INK_RELEASE_SUPERSEDED_STARTS)");
@@ -15340,6 +15345,7 @@ mod tests {
         assert!(fast_path_verdict(&crate::engine::fast_paths::report(&i), env(&[("INK_REQUIRE_FAST_PATHS", "1")])).is_ok());
         // --kv8 has its tensor-core decode kernels and starts under the requirement too
         i.kv8 = true;
+        i.kv4 = !i.kv8;
         assert!(fast_path_verdict(&crate::engine::fast_paths::report(&i), env(&[("INK_REQUIRE_FAST_PATHS", "1")])).is_ok());
         // an expert format without specialised decode kernels is a gated path
         i.expert_types = vec![(crate::gguf::T_NV4, crate::gguf::T_NV4)];
@@ -15362,37 +15368,46 @@ mod tests {
         assert!(err.contains("unknown fast path"), "{err}");
     }
 
-    /// Tensor-core decode attention is on by default, so prefill and decode share one kernel family
-    /// (`ArithKnobs::split_attn` false). Under `INK_REQUIRE_FAST_PATHS=1` serve starts in every cache format with
-    /// `tc_decode_attn` on when `INK_TC_ATTN_DEC` is unset or `1`, and with it off when `INK_TC_ATTN_DEC=0`: that is
-    /// a named opt-out the policy accepts. The variables are read as strings, the way the process environment hands
-    /// them over.
+    /// Tensor-core decode attention: on by default under KV8 (and FP16), off by default under KV4 (it fails the M5
+    /// defaultgate), `INK_TC_ATTN_DEC=1` forces it on and `=0` turns it off. Under `INK_REQUIRE_FAST_PATHS=1` serve
+    /// starts in every case: the KV4 default is `default_off` and `=0` a named opt-out, both accepted. The variables
+    /// are read as strings, the way the process environment hands them over.
     #[test]
-    fn require_fast_paths_starts_with_tc_decode_on_by_default_and_accepts_its_opt_out() {
-        for (dec, want_on) in [(None, true), (Some("1"), true), (Some("0"), false)] {
+    fn require_fast_paths_starts_with_tc_decode_at_each_formats_default_and_accepts_its_switch() {
+        for (dec, kv8, want_on, kind) in [
+            (None, true, true, None),
+            (None, false, false, Some("default_off")),
+            (Some("1"), true, true, None),
+            (Some("1"), false, true, None),
+            (Some("0"), true, false, Some("opt_out")),
+            (Some("0"), false, false, Some("opt_out")),
+        ] {
             let mut vars: Vec<(&str, &str)> = vec![("INK_REQUIRE_FAST_PATHS", "1")];
             vars.extend(dec.map(|v| ("INK_TC_ATTN_DEC", v)));
             let get = |name: &str| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
-            for kv8 in [false, true] {
-                let mut i = crate::engine::fast_paths::Inputs::serve_default();
-                i.kv8 = kv8;
-                i.env = crate::engine::fast_paths::EnvFlags::read(get);
-                assert_eq!(i.env.tc_attn_dec_off, !want_on, "{dec:?}");
-                assert_eq!(crate::engine::split_attn(i.hgemm, i.exact, get), !want_on, "{dec:?} kv8={kv8}");
-                let (json, lines) = fast_path_verdict(&crate::engine::fast_paths::report(&i), get)
-                    .unwrap_or_else(|(_, e)| panic!("{dec:?} kv8={kv8}: {e}"));
-                assert_eq!(json["require"], true);
-                assert_eq!(json["unaccepted"], json!([]), "{dec:?} kv8={kv8}");
-                assert_eq!(json["paths"]["tc_decode_attn"]["on"], want_on, "{dec:?} kv8={kv8}");
-                if !want_on {
-                    assert_eq!(json["paths"]["tc_decode_attn"]["kind"], "opt_out", "kv8={kv8}");
-                    assert_eq!(json["paths"]["tc_decode_attn"]["reason"], "INK_TC_ATTN_DEC=0", "kv8={kv8}");
-                }
-                assert!(!lines.iter().any(|l| l.contains("!!")), "{dec:?} kv8={kv8}: {lines:?}");
-            }
-            // the requirement still refuses a real loss beside it (the opt-out is not blanket)
             let mut i = crate::engine::fast_paths::Inputs::serve_default();
+            i.kv8 = kv8;
+            i.kv4 = !kv8;
             i.env = crate::engine::fast_paths::EnvFlags::read(get);
+            assert_eq!(i.env.tc_attn_dec, dec.map(|v| v == "1"), "{dec:?}");
+            assert_eq!(crate::engine::split_attn(i.hgemm, i.exact, i.kv4, get), !want_on, "{dec:?} kv8={kv8}");
+            let (json, lines) = fast_path_verdict(&crate::engine::fast_paths::report(&i), get)
+                .unwrap_or_else(|(_, e)| panic!("{dec:?} kv8={kv8}: {e}"));
+            assert_eq!(json["require"], true);
+            assert_eq!(json["unaccepted"], json!([]), "{dec:?} kv8={kv8}");
+            assert_eq!(json["paths"]["tc_decode_attn"]["on"], want_on, "{dec:?} kv8={kv8}");
+            if let Some(kind) = kind {
+                assert_eq!(json["paths"]["tc_decode_attn"]["kind"], kind, "{dec:?} kv8={kv8}");
+            }
+            if dec == Some("0") {
+                assert_eq!(json["paths"]["tc_decode_attn"]["reason"], "INK_TC_ATTN_DEC=0", "kv8={kv8}");
+            }
+            if dec.is_none() && !kv8 {
+                let why = json["paths"]["tc_decode_attn"]["reason"].as_str().unwrap();
+                assert!(why.contains("defaultgate") && why.contains("INK_TC_ATTN_DEC=1"), "{why}");
+            }
+            assert!(!lines.iter().any(|l| l.contains("!!")), "{dec:?} kv8={kv8}: {lines:?}");
+            // the requirement still refuses a real loss beside it (the switch is not blanket)
             i.expert_types = vec![(crate::gguf::T_NV4, crate::gguf::T_NV4)];
             let (_, err) = fast_path_verdict(&crate::engine::fast_paths::report(&i), get).unwrap_err();
             assert!(err.contains("moe_decode_specialised") && !err.contains("tc_decode_attn"), "{dec:?}: {err}");
@@ -20543,7 +20558,6 @@ mod tests {
             ikv_hmac_key: None,
             prefill_share: SERVE_PREFILL_SHARE,
             prefill_step_cap: None,
-            file_reuse: false,
             release_superseded_starts: false,
             request_fairness: false,
             dispatch_trace: false,

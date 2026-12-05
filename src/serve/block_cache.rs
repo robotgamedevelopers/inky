@@ -1928,10 +1928,6 @@ pub struct ServeBlockCache {
     /// A prefill span may run through a start-point checkpoint ([`step_pf_target`]); off restores the split at every
     /// checkpoint (`INK_PREFILL_CKPT_SPLIT=1`, internal A/B switch).
     prefill_through: bool,
-    /// `INK_FILE_REUSE` (serve: on with `--kv-stitch`): a stitched file's prompt checkpoint lives in the conversation twin, so only
-    /// that card in that auth namespace can bind it. Off (and with approximate retain off), a mounted
-    /// cartridge stitches every repeat. A request with no card id never gets one.
-    file_reuse: bool,
     /// Live approximate starts per auth scope, and the cap on them, so one tenant churning conversation ids
     /// cannot evict every other tenant's approximate work.
     approx_per_scope: HashMap<u64, usize>,
@@ -2011,7 +2007,6 @@ impl ServeBlockCache {
             kv_stitch: false,
             approx_retain: false,
             prefill_through: true,
-            file_reuse: false,
             approx_per_scope: HashMap::new(),
             max_approx_starts_per_scope: DEFAULT_MAX_APPROX_STARTS_PER_SCOPE,
             release_superseded_starts: false,
@@ -2041,7 +2036,11 @@ impl ServeBlockCache {
 
     /// Let approximate lanes (stitched, or resumed from an approximate start) seal their blocks and start
     /// points into the twin [`approx_namespace`], so a returning turn of the same card resumes from its own
-    /// saved work. Serve turns it on with `--kv-stitch`, which `--exact` refuses, so exact mode never has it.
+    /// saved work. Serve turns it on with `--kv-stitch` or `--ikv-dir` ([`crate::serve::approx_retain_for`]), both of
+    /// which `--exact` refuses, so exact mode never has it. It also keeps a mounted file cartridge's prompt checkpoint
+    /// in the conversation twin, so the same card's identical repeat binds it instead of stitching again (this was
+    /// `INK_FILE_REUSE`, retired: serve mounts cartridges only with `--kv-stitch` and `--ikv-dir`, which turn this on, so
+    /// it never added anything).
     pub fn set_approx_retain(&mut self, enabled: bool) {
         self.approx_retain = enabled;
     }
@@ -2056,16 +2055,6 @@ impl ServeBlockCache {
         self.prefill_through
     }
 
-    /// Keep a stitched file's prompt checkpoint in the conversation twin (`INK_FILE_REUSE`, on by default with
-    /// `--kv-stitch`; `INK_FILE_REUSE=0` opts out). Does nothing for a request that names no card.
-    pub fn set_file_reuse(&mut self, enabled: bool) {
-        self.file_reuse = enabled;
-    }
-
-    fn approx_reuse_enabled(&self) -> bool {
-        self.approx_retain || self.file_reuse
-    }
-
     pub fn approx_retain_enabled(&self) -> bool {
         self.approx_retain
     }
@@ -2074,7 +2063,7 @@ impl ServeBlockCache {
     /// or in its own conversation's twin when it names one. Token count only.
     pub fn ingress_common_prefix(&self, namespace: u64, owner: u64, toks: &[u32]) -> usize {
         let exact = self.tree.common_prefix_in_namespace(namespace, toks);
-        if self.approx_reuse_enabled() && owner != 0 {
+        if self.approx_retain && owner != 0 {
             exact.max(self.tree.common_prefix_in_namespace(approx_namespace(namespace, owner), toks))
         } else {
             exact
@@ -2366,7 +2355,7 @@ impl ServeBlockCache {
         state: &mut LaneBlockState,
         toks: &[u32],
     ) {
-        if !self.approx_reuse_enabled() || state.owner == 0 || !state.stitched_approx {
+        if !self.approx_retain || state.owner == 0 || !state.stitched_approx {
             return;
         }
         let ns = approx_namespace(state.namespace, state.owner);
@@ -2463,7 +2452,7 @@ impl ServeBlockCache {
         // INVARIANT (ApproxOwned, specs/ApproxStarts.tla): an approximate start serves only its own conversation in its own auth scope
         // (`approx_namespace(namespace, owner)`), only with `approx_retain` (never `--exact`), and only on an exact
         // token-prefix match; a request without a conversation id (`owner == 0`) gets exact starts only.
-        if !self.approx_reuse_enabled() || state.owner == 0 || toks.len() <= 1 {
+        if !self.approx_retain || state.owner == 0 || toks.len() <= 1 {
             return None;
         }
         let ns = approx_namespace(state.namespace, state.owner);
@@ -6291,6 +6280,11 @@ impl ServeBlockCache {
     /// (`INK_RELEASE_SUPERSEDED_STARTS`, on by default). Off (`=0`): every start stays until the LRU evicts it.
     pub fn set_release_superseded_starts(&mut self, enabled: bool) {
         self.release_superseded_starts = enabled;
+    }
+
+    #[cfg(test)]
+    pub fn release_superseded_starts_enabled(&self) -> bool {
+        self.release_superseded_starts
     }
 
     /// Post-verify bookkeeping after `Engine::rollback_verify(..., n_keep)`:
