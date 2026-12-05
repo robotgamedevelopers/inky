@@ -26,7 +26,7 @@ const fn sw(name: &'static str, default: bool, what: &'static str) -> Switch {
 pub const SWITCHES: [Switch; 23] = [
     // performance paths that are on by default: `0` is the explicit opt-out
     sw("INK_TC_ATTN_DEC", true, "tensor-core decode attention (FP16, KV4, KV8)"),
-    sw("INK_SPARSE_PREFILL", false, "sparse top-k prefill attention past INK_SPARSE_PREFILL_MIN_CTX"),
+    sw("INK_SPARSE_PREFILL", true, "sparse top-k prefill attention past INK_SPARSE_PREFILL_MIN_CTX"),
     sw("INK_TC_EXP2", false, "exp2 softmax in tensor-core prefill attention (KV8 only)"),
     sw("INK_TC_LAZY_RESCALE", false, "lazy O rescale in tensor-core prefill attention (KV8 only)"),
     sw("INK_PROMPT_LOOKUP", false, "prompt-lookup (n-gram) speculative drafting in serve"),
@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn performance_paths_are_on_by_default() {
-        for name in ["INK_TC_ATTN_DEC"] {
+        for name in ["INK_TC_ATTN_DEC", "INK_SPARSE_PREFILL"] {
             assert!(default_of(name), "{name}");
         }
     }

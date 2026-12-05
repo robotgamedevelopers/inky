@@ -1,4 +1,4 @@
-//! Sparse prefill (`INK_SPARSE_PREFILL=1`, an undocumented developer diagnostic, off by default).
+//! Sparse prefill (`INK_SPARSE_PREFILL`, on by default past 65,536 tokens of context; `INK_SPARSE_PREFILL=0` opts out).
 //!
 //! SSA-style content-dependent attention for prompt reading, built from the sparse-decode machinery: on every full
 //! pass of a Layer 3 (blocked) prefill span past the context floor, each 64-row query block picks the key blocks it
@@ -17,7 +17,7 @@
 //! so the only approximation is *which* keys are visible: the keys of unselected far blocks are dropped.
 //!
 //! Knobs (read once at `Engine::load`; `Engine::set_sparse_prefill` changes them at run time):
-//! - `INK_SPARSE_PREFILL=1` turns it on (unset, empty or `0`: off; off is the unchanged dense path).
+//! - `INK_SPARSE_PREFILL`: unset or `1` on, `0` off (off is the unchanged dense path); other values are refused.
 //! - `INK_SPARSE_PREFILL_TOPK` far blocks per query block and KV head (default 256 = 16K keys, `2..=4095`).
 //! - `INK_SPARSE_PREFILL_MIN_CTX` context floor in tokens (default 65,536): query blocks whose last row is below it
 //!   stay dense.
@@ -477,12 +477,16 @@ mod tests {
     const CFG: SparsePrefillCfg = SparsePrefillCfg { top_k: 256, min_ctx: 65_536 };
 
     #[test]
-    fn sparse_prefill_is_off_unless_the_flag_is_set() {
-        assert_eq!(cfg_of(&[]).unwrap(), None);
-        assert_eq!(cfg_of(&[("INK_SPARSE_PREFILL", "")]).unwrap(), None);
+    fn sparse_prefill_is_on_by_default_and_zero_turns_it_off() {
+        let default = Some(SparsePrefillCfg { top_k: SPARSE_PREFILL_DEFAULT_TOPK, min_ctx: SPARSE_PREFILL_DEFAULT_MIN_CTX });
+        assert_eq!(cfg_of(&[]).unwrap(), default, "unset is on");
+        assert_eq!(SPARSE_PREFILL_DEFAULT_MIN_CTX, 65_536, "dense below 65,536 tokens of context");
         assert_eq!(cfg_of(&[("INK_SPARSE_PREFILL", "0")]).unwrap(), None);
-        // knobs alone do not turn it on
-        assert_eq!(cfg_of(&[("INK_SPARSE_PREFILL_TOPK", "64"), ("INK_SPARSE_PREFILL_MIN_CTX", "0")]).unwrap(), None);
+        // the knobs do not turn it back on past the opt-out
+        assert_eq!(
+            cfg_of(&[("INK_SPARSE_PREFILL", "0"), ("INK_SPARSE_PREFILL_TOPK", "64"), ("INK_SPARSE_PREFILL_MIN_CTX", "0")]).unwrap(),
+            None
+        );
         assert_eq!(
             cfg_of(&[("INK_SPARSE_PREFILL", "1")]).unwrap(),
             Some(SparsePrefillCfg { top_k: SPARSE_PREFILL_DEFAULT_TOPK, min_ctx: SPARSE_PREFILL_DEFAULT_MIN_CTX })
