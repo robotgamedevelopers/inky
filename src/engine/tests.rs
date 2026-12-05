@@ -8970,10 +8970,12 @@ fn mixed_tail_trim_matches_untrimmed_mixed_step_bit_for_bit_on_m5() {
             let spans: Vec<Span> = lanes.iter().map(|(l, p0, t)| Span { lane: l, p0: *p0, t: *t }).collect();
             let mask = vec![true; spans.len()];
             eng.mixed_tail.set(trim);
+            let plans = eng.mixed_tail_plans.get();
             let cb = eng.gpu.cmd();
             eng.encode_mixed_logits(&cb, &spans, dec_spec.len(), &mask, &[0.0; 3]);
             run(&cb);
             eng.mixed_tail.set(true);
+            assert_eq!(eng.mixed_tail_plans.get() - plans, u64::from(trim), "{kv_mode:?}: the trimmed arm (only) took a plan");
             let logits: Vec<Vec<u32>> = (0..spans.len()).map(|si| eng.span_logits(si).iter().map(|x| x.to_bits()).collect()).collect();
             drop(spans);
             (logits, lanes)

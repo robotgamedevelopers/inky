@@ -2360,6 +2360,8 @@ pub struct Engine {
     /// last-layer tail trim on a mixed step's prefill spans (`INK_MIXED_TAIL_TRIM`, on by default;
     /// [`fast_paths::mixed_tail_trim_gate`]); tests switch it to compare a mixed step with and without the trim
     pub mixed_tail: std::cell::Cell<bool>,
+    /// mixed steps whose last layer took a tail-trim plan (the M5 parity test checks the trim ran)
+    pub mixed_tail_plans: std::cell::Cell<u64>,
     pub skip: std::cell::Cell<u32>,
     pub stop: std::cell::Cell<usize>,
     done: std::cell::Cell<usize>,
@@ -7529,6 +7531,7 @@ impl Engine {
             tail: Cell::new(true),
             per_span_logits: Cell::new(switches::env("INK_PER_SPAN_LOGITS")),
             mixed_tail: Cell::new(switches::env("INK_MIXED_TAIL_TRIM")),
+            mixed_tail_plans: Cell::new(0),
             skip: Cell::new(0),
             stop: Cell::new(usize::MAX),
             done: Cell::new(0),
@@ -9272,8 +9275,12 @@ impl Engine {
             let starts: Vec<usize> = (0..spans.len()).map(|si| self.keep_trim_start(spans, si, keeping)).collect();
             if spans.len() == 1 {
                 trim[N_PHYS - 1] = starts[0];
-            } else {
+            } else if self.batch_adapter(spans) == crate::lora::NO_ADAPTER {
+                // (a runtime LoRA's q / o jobs address the batch rows `[ts, t)` of one span, not compact tails)
                 tail_plan = TailPlan::for_step(&spans.iter().map(|sp| sp.t).collect::<Vec<_>>(), &starts, n_dec, &row0);
+                if tail_plan.is_some() && n_dec > 0 {
+                    self.mixed_tail_plans.set(self.mixed_tail_plans.get() + 1);
+                }
             }
         }
         // After each layer: every `chunk` layers, commit what is encoded and continue in a new buffer, bound alike.
@@ -9867,6 +9874,7 @@ impl Engine {
             self.gemm(e, C_QKV, &segs, t);
         }
         let adapter = self.batch_adapter(spans);
+        assert!(mt.is_none() || adapter == crate::lora::NO_ADAPTER, "a multi-span tail trim runs without a runtime LoRA");
         if adapter != crate::lora::NO_ADAPTER {
             // runtime LoRA beside q (query rows [ts, t)), k and v (all rows), on the inputs and outputs the GEMMs used
             use crate::lora::Proj;
