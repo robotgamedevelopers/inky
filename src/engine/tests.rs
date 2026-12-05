@@ -8026,6 +8026,108 @@ fn tail_plan_copy_tables_mirror_each_other() {
     assert!(compact.iter().all(|&v| v != u32::MAX), "every compact row is written");
 }
 
+/// A mixed step's trim layout: the leading one-row decode rows keep their row at compact row `si`, which is their batch
+/// row, so the decode kernels (which address row `si`) read and write the compact layout unchanged; the prefill spans
+/// follow, each long one keeping its tail and each short one every row. The gather and scatter tables move a decode
+/// row onto itself and every prefill tail as in a prefill step; a mixed step with nothing to trim takes no plan.
+#[test]
+fn mixed_step_tail_plan_keeps_decode_rows_in_place_and_trims_prefill_spans() {
+    use fast_paths::{tail_trim_start, TAIL_MIN_T, TAIL_ROWS};
+    let row0_of = |lens: &[usize]| -> Vec<usize> { lens.iter().scan(0, |r, &t| Some(std::mem::replace(r, *r + t))).collect() };
+    let starts_of = |lens: &[usize]| -> Vec<usize> { lens.iter().map(|&t| tail_trim_start(t)).collect() };
+    for n_dec in [1usize, 3, 24] {
+        let mut lens = vec![1usize; n_dec];
+        lens.extend([40, 3, 100, TAIL_MIN_T, TAIL_MIN_T + 1, 1]);
+        let row0 = row0_of(&lens);
+        let p = TailPlan::for_step(&lens, &starts_of(&lens), n_dec, &row0).expect("long prefill spans trim");
+        for si in 0..n_dec {
+            assert_eq!(p.spans[si], TailSpan { ts: 0, rows: 1, c0: si }, "n_dec {n_dec}: decode row {si}");
+            assert_eq!(p.spans[si].c0, row0[si], "a decode row's compact row is its batch row");
+        }
+        let mut c0 = n_dec;
+        for (si, &t) in lens.iter().enumerate().skip(n_dec) {
+            let rows = if t > TAIL_MIN_T { TAIL_ROWS } else { t };
+            assert_eq!(p.spans[si], TailSpan { ts: t - rows, rows, c0 }, "n_dec {n_dec}: prefill span {si} (t {t})");
+            c0 += rows;
+        }
+        assert_eq!(p.n, c0);
+        assert_eq!(p.n, n_dec + TAIL_ROWS + 3 + TAIL_ROWS + TAIL_MIN_T + TAIL_ROWS + 1);
+        // the tables: decode rows copy onto themselves, prefill tails gather from `row0 + ts` to `c0`
+        let g = p.copy_table(&row0, true);
+        let sc = p.copy_table(&row0, false);
+        assert_eq!(g.len(), lens.len());
+        for si in 0..n_dec {
+            assert_eq!((g[si].src_row, g[si].dst_row, g[si].rows), (si as u32, si as u32, 1));
+            assert_eq!((sc[si].src_row, sc[si].dst_row, sc[si].rows), (si as u32, si as u32, 1));
+        }
+        for si in n_dec..lens.len() {
+            let s = p.spans[si];
+            assert_eq!((g[si].src_row, g[si].dst_row, g[si].rows), ((row0[si] + s.ts) as u32, s.c0 as u32, s.rows as u32));
+        }
+        // emulate k_rowcopy: gather into a clean compact arena, then a decode post-conv that writes compact row `si`
+        // (as `k_postconv_state_dec` does), then scatter back: every decode row and every kept prefill row lands on
+        // its own batch row
+        let t: usize = lens.iter().sum();
+        let mut compact = vec![u32::MAX; p.n];
+        for c in &g {
+            for r in 0..c.rows as usize {
+                compact[c.dst_row as usize + r] = (c.src_row as usize + r) as u32;
+            }
+        }
+        for (si, slot) in compact.iter_mut().enumerate().take(n_dec) {
+            assert_eq!(*slot, si as u32, "the decode kernels read batch row {si} at compact row {si}");
+            *slot = 1_000_000 + si as u32;
+        }
+        assert!(compact.iter().all(|&v| v != u32::MAX), "every compact row is written");
+        let mut back = vec![u32::MAX; t];
+        for c in &sc {
+            for r in 0..c.rows as usize {
+                back[c.dst_row as usize + r] = compact[c.src_row as usize + r];
+            }
+        }
+        for si in 0..n_dec {
+            assert_eq!(back[si], 1_000_000 + si as u32, "decode row {si}'s output lands on its batch row");
+        }
+        for (si, sp) in p.spans.iter().enumerate().skip(n_dec) {
+            for r in 0..lens[si] {
+                let row = row0[si] + r;
+                let want = if r >= sp.ts { row as u32 } else { u32::MAX };
+                assert_eq!(back[row], want, "n_dec {n_dec}: span {si} row {r}");
+            }
+        }
+    }
+    // a mixed step whose prefill spans are all short: nothing to trim, no plan (the layer runs every row)
+    let lens = [1usize, 1, 7, TAIL_MIN_T];
+    assert_eq!(TailPlan::for_step(&lens, &starts_of(&lens), 2, &row0_of(&lens)), None);
+    // a kept prefix moves a prefill span's start earlier; decode rows are unaffected
+    let lens = [1usize, 1, 64];
+    let p = TailPlan::for_step(&lens, &[0, 0, 20], 2, &row0_of(&lens)).unwrap();
+    assert_eq!(p.spans, vec![TailSpan { ts: 0, rows: 1, c0: 0 }, TailSpan { ts: 0, rows: 1, c0: 1 }, TailSpan { ts: 20, rows: 44, c0: 2 }]);
+    assert_eq!(p.n, 46);
+    // a prefill step (`n_dec` 0) is `with_starts`
+    let lens = [40usize, 3, 100, 1];
+    assert_eq!(TailPlan::for_step(&lens, &starts_of(&lens), 0, &row0_of(&lens)), TailPlan::new(&lens));
+}
+
+/// The decode rows of a mixed step are its leading one-row spans at batch rows `0..n_dec`; anything else is refused.
+#[test]
+#[should_panic(expected = "decode row 1 is one row")]
+fn mixed_step_tail_plan_refuses_a_decode_row_longer_than_one() {
+    let _ = TailPlan::for_step(&[1, 2, 40], &[0, 0, 32], 2, &[0, 1, 3]);
+}
+
+#[test]
+#[should_panic(expected = "decode row 0 is batch row 0")]
+fn mixed_step_tail_plan_refuses_a_decode_row_off_its_batch_row() {
+    let _ = TailPlan::for_step(&[1, 40], &[0, 32], 1, &[5, 6]);
+}
+
+#[test]
+#[should_panic(expected = "decode row 0 is one row, kept whole")]
+fn mixed_step_tail_plan_refuses_a_trimmed_decode_row() {
+    let _ = TailPlan::for_step(&[1, 40], &[1, 32], 1, &[0, 1]);
+}
+
 /// `RowCopyArgs` is inline constants: it matches the shader's layout and fits `setBytes` (4 KiB).
 #[test]
 fn row_copy_args_match_the_kernel() {
@@ -8780,6 +8882,128 @@ fn batched_span_logits_match_per_span_logits() {
         for (k, (a, b)) in per_rows.iter().zip(&bat_rows).enumerate() {
             assert!(a == b, "mask {mask:?}: wanted row {k} differs between the per-span and batched heads");
         }
+    }
+}
+
+/// A mixed step with the last-layer tail trim on its prefill spans (`INK_MIXED_TAIL_TRIM`, the default) must give every
+/// span, decode row and prefill span alike, exactly the logits of the same mixed step run untrimmed, and leave the
+/// same K/V bytes and convolution states, in `--exact` (FP16), KV4 and KV8 on blocked lanes (serve's layout, the fused
+/// decode kernels). The decoders sit below and past the sparse decode ceiling and one seals a block; the prefill spans
+/// are long (trimmed), short (kept whole), at the trim threshold and one past it, and one continues a prefix.
+/// Run on an M5: `cargo test --release -- --ignored mixed_tail_trim_matches_untrimmed_mixed_step_bit_for_bit_on_m5`.
+#[test]
+#[ignore = "requires Inkling Q4_K_M model and Metal 4"]
+fn mixed_tail_trim_matches_untrimmed_mixed_step_bit_for_bit_on_m5() {
+    use crate::blocks::{BlockIndex, BlockKind, KvMode};
+    use fast_paths::TAIL_MIN_T;
+    use objc2_metal::MTLCommandBuffer;
+
+    let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+    std::env::set_var("INK_NO_WARM", "1");
+    let ctx = 2048usize;
+    // (lane tokens' seed, prefix already in the cache, rows this step): decode rows first (t 1), then prefill spans
+    let dec_spec: [(u32, usize); 3] = [(20, 64), (50, 127), (80, 1088)];
+    let pf_spec: [(u32, usize, usize); 6] =
+        [(110, 0, 40), (140, 0, 3), (170, 0, 100), (200, 0, TAIL_MIN_T), (230, 0, TAIL_MIN_T + 1), (260, 128, 29)];
+    for kv_mode in [KvMode::Fp16, KvMode::Kv4, KvMode::Kv8] {
+        let exact_mode = kv_mode == KvMode::Fp16;
+        EXACT.store(exact_mode, std::sync::atomic::Ordering::Relaxed);
+        KV4.store(kv_mode == KvMode::Kv4, std::sync::atomic::Ordering::Relaxed);
+        KV8.store(kv_mode == KvMode::Kv8, std::sync::atomic::Ordering::Relaxed);
+        let eng = Engine::prepare_model(&model, ctx, LaneStore::Pooled)
+            .expect("prepare Inkling-2-Mini")
+            .into_engine_mode(kv_mode, 512)
+            .expect("load Inkling-2-Mini");
+        if exact_mode {
+            eng.set_sparse_topk(None);
+        } else {
+            eng.set_sparse_anchors(1);
+            eng.set_sparse_min_ctx(0);
+            eng.set_sparse_topk(Some(4));
+        }
+        eng.ensure_batch(512);
+        eng.ensure_dbatch(8);
+        assert!(eng.hgemm && eng.tail.get(), "the tail trim is the fp16 path's and on by default");
+        assert!(eng.mixed_tail.get(), "INK_MIXED_TAIL_TRIM is on by default");
+
+        let alloc_range = |lane: &Lane, len: usize| {
+            let mut pools = eng.block_pool().borrow_mut();
+            let mut tbl = lane.block_table().borrow_mut();
+            for b in 0..=(len - 1) / crate::blocks::BLOCK {
+                let bi = BlockIndex::new(b as u32);
+                for kind in [BlockKind::Full, BlockKind::Window] {
+                    if tbl.get(kind, bi).unwrap().is_some() {
+                        continue;
+                    }
+                    let pool = pools.of_mut(kind);
+                    let s = pool.lowest_free().unwrap_or_else(|| pool.grow().unwrap());
+                    let _ = pool.take(s).unwrap();
+                    let gen = pool.record(s).unwrap().generation();
+                    tbl.fill(pool, bi, s, gen).unwrap();
+                }
+            }
+        };
+        let run = |cb: &CmdBuf| {
+            cb.commit();
+            cb.waitUntilCompleted();
+            eng.commit_sketch_updates_for(cb);
+        };
+        let lane_at = |seed: u32, pre: usize, end: usize| {
+            let l = Lane::new_blocked(&eng, ctx);
+            let toks: Vec<u32> = (0..(end + 2) as u32).map(|i| seed + ((i * (seed % 17 + 7)) % 400)).collect();
+            eng.on(&l).set_tokens(0, &toks);
+            alloc_range(&l, end + 2);
+            let mut p = 0usize;
+            while p < pre {
+                let t = (pre - p).min(256);
+                let cb = eng.gpu.cmd();
+                eng.encode_spans(&cb, &[Span { lane: &l, p0: p, t }], false, false);
+                run(&cb);
+                p += t;
+            }
+            l
+        };
+        // One mixed step on fresh lanes: every span's logits, and the lanes for their caches and states.
+        let step = |trim: bool| {
+            let mut lanes: Vec<(Lane, usize, usize)> = dec_spec.iter().map(|&(seed, pos)| (lane_at(seed, pos, pos + 1), pos, 1)).collect();
+            lanes.extend(pf_spec.iter().map(|&(seed, p0, t)| (lane_at(seed, p0, p0 + t), p0, t)));
+            let spans: Vec<Span> = lanes.iter().map(|(l, p0, t)| Span { lane: l, p0: *p0, t: *t }).collect();
+            let mask = vec![true; spans.len()];
+            eng.mixed_tail.set(trim);
+            let plans = eng.mixed_tail_plans.get();
+            let cb = eng.gpu.cmd();
+            eng.encode_mixed_logits(&cb, &spans, dec_spec.len(), &mask, &[0.0; 3]);
+            run(&cb);
+            eng.mixed_tail.set(true);
+            assert_eq!(eng.mixed_tail_plans.get() - plans, u64::from(trim), "{kv_mode:?}: the trimmed arm (only) took a plan");
+            let logits: Vec<Vec<u32>> = (0..spans.len()).map(|si| eng.span_logits(si).iter().map(|x| x.to_bits()).collect()).collect();
+            drop(spans);
+            (logits, lanes)
+        };
+        let (want, want_lanes) = step(false);
+        let (got, got_lanes) = step(true);
+        let pools = eng.block_pool().borrow();
+        for (si, ((w, g), ((wl, p0, t), (gl, _, _)))) in want.iter().zip(&got).zip(want_lanes.iter().zip(&got_lanes)).enumerate() {
+            assert!(w.iter().all(|&b| f32::from_bits(b).is_finite()), "{kv_mode:?} span {si}: finite logits");
+            let differ = w.iter().zip(g).filter(|(a, b)| a != b).count();
+            assert_eq!(differ, 0, "{kv_mode:?} span {si} (p0 {p0}, t {t}): {differ} logits differ with the mixed trim");
+            assert!(eng.on(wl).get_cs() == eng.on(gl).get_cs(), "{kv_mode:?} span {si}: conv states differ");
+            let (wt, gt) = (wl.block_table().borrow(), gl.block_table().borrow());
+            for b in 0..=(p0 + t - 1) / crate::blocks::BLOCK {
+                let bi = BlockIndex::new(b as u32);
+                for kind in [BlockKind::Full, BlockKind::Window] {
+                    let (Some(we), Some(ge)) = (wt.get(kind, bi).unwrap(), gt.get(kind, bi).unwrap()) else {
+                        panic!("{kv_mode:?} span {si}: block {b} ({kind:?}) missing on one lane");
+                    };
+                    let pool = pools.of(kind);
+                    assert!(
+                        pool.slot_bytes(we.slot()).unwrap() == pool.slot_bytes(ge.slot()).unwrap(),
+                        "{kv_mode:?} span {si}: K/V block {b} ({kind:?}) differs with the mixed trim"
+                    );
+                }
+            }
+        }
+        eprintln!("[mixed_tail_trim_m5] mode={kv_mode:?}: {} spans bit-identical, logits, K/V and conv states", want.len());
     }
 }
 

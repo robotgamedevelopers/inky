@@ -181,10 +181,29 @@ pub const TAIL_ROWS: usize = 8;
 /// A span is trimmed only when it is longer than this.
 pub const TAIL_MIN_T: usize = 16;
 
-/// The engine's per-step tail-trim predicate: [`tail_trim_gate`], on a prefill step (a decode step has one row per
-/// span) that is not verify (it needs every row's logits). Any number of spans.
-pub const fn tail_trim_step(hgemm: bool, tail: bool, dec: bool, verify: bool) -> bool {
-    tail_trim_gate(hgemm, tail).is_on() && !dec && !verify
+/// Last-layer tail trim on mixed steps (`INK_MIXED_TAIL_TRIM`, on by default): a mixed step's prefill spans trim their
+/// last layer like a prefill step's, and its leading one-row decode rows keep their row, at the same compact row as
+/// their batch row (`TailPlan::for_step`). Needs the tail trim itself and mixed steps.
+pub const fn mixed_tail_trim_gate(hgemm: bool, tail: bool, mixed_steps: bool, mixed_tail_trim: bool) -> Gate {
+    match tail_trim_gate(hgemm, tail) {
+        Gate::On => {}
+        Gate::Off(kind, why) => return Gate::Off(kind, why),
+    }
+    if !mixed_steps {
+        Gate::Off(OffKind::OptOut, "INK_MIXED_STEPS=0")
+    } else if !mixed_tail_trim {
+        Gate::Off(OffKind::OptOut, "INK_MIXED_TAIL_TRIM=0")
+    } else {
+        Gate::On
+    }
+}
+
+/// The engine's per-step tail-trim predicate for a step of `n_spans` spans whose first `n_dec` are one-row decode
+/// rows: [`tail_trim_gate`], on a step with a prefill span (a decode step has one row per span) that is not verify
+/// (it needs every row's logits). A mixed step (`0 < n_dec < n_spans`) also needs `mixed_tail_trim`
+/// (`INK_MIXED_TAIL_TRIM`). Any number of spans.
+pub const fn tail_trim_step(hgemm: bool, tail: bool, mixed_tail_trim: bool, n_dec: usize, n_spans: usize, verify: bool) -> bool {
+    tail_trim_gate(hgemm, tail).is_on() && n_dec < n_spans && (n_dec == 0 || mixed_tail_trim) && !verify
 }
 
 /// Local first row of a span's last-layer query side: `t - TAIL_ROWS` for a span longer than `TAIL_MIN_T`, else 0.
@@ -469,6 +488,8 @@ pub struct EnvFlags {
     pub tc_lazy_rescale: bool,
     pub prefill_ckpt_split: bool,
     pub per_span_logits: bool,
+    /// `INK_MIXED_TAIL_TRIM` (default on).
+    pub mixed_tail_trim: bool,
 }
 
 /// Every switch unset: each at its default (`engine::switches::SWITCHES`).
@@ -497,6 +518,7 @@ impl EnvFlags {
             prefill_ckpt_split: on("INK_PREFILL_CKPT_SPLIT"),
             old_moe_rg: on("INK_OLD_MOE_RG"),
             per_span_logits: on("INK_PER_SPAN_LOGITS"),
+            mixed_tail_trim: on("INK_MIXED_TAIL_TRIM"),
         }
     }
     pub fn from_process() -> EnvFlags {
@@ -611,12 +633,13 @@ pub struct Report {
 }
 
 /// Every id the report can carry (`INK_FAST_PATH_OPT_OUT` accepts these).
-pub const IDS: [&str; 26] = [
+pub const IDS: [&str; 27] = [
     "mpp_tensor",
     "hgemm",
     "tc_prefill_attn",
     "tc_decode_attn",
     "tail_trim",
+    "mixed_tail_trim",
     "batched_span_logits",
     "sep_comb",
     "fused_topk",
@@ -726,6 +749,11 @@ pub fn report(i: &Inputs) -> Report {
         tc_decode_attn_gate(i.hgemm, i.exact, env.no_tc_attn, env.tc_attn_dec, i.kv4),
     ));
     paths.push(path("tail_trim", "last-layer tail trim (prefill, one or many spans)", tail_trim_gate(i.hgemm, i.tail)));
+    paths.push(path(
+        "mixed_tail_trim",
+        "last-layer tail trim on mixed steps (prefill spans trimmed, decode rows whole)",
+        mixed_tail_trim_gate(i.hgemm, i.tail, i.serve.mixed_steps, env.mixed_tail_trim),
+    ));
     paths.push(path(
         "batched_span_logits",
         "one LM-head GEMM for a multi-span prefill step's logits rows",
@@ -1202,7 +1230,7 @@ mod tests {
         i.hgemm = false;
         let r = report(&i);
         assert_eq!(off(&r, "mpp_tensor"), (OffKind::OptOut, "--no-mpp".into()));
-        for id in ["hgemm", "tc_prefill_attn", "tail_trim", "grouped_moe_decode", "moe_prefill_specialised", "moe_decode_specialised", "moe_decode_rg"] {
+        for id in ["hgemm", "tc_prefill_attn", "tail_trim", "mixed_tail_trim", "grouped_moe_decode", "moe_prefill_specialised", "moe_decode_specialised", "moe_decode_rg"] {
             assert_eq!(off(&r, id).0, OffKind::Mode, "{id}");
         }
     }
@@ -1226,12 +1254,17 @@ mod tests {
     }
 
     #[test]
-    fn tail_trim_step_is_the_gate_on_prefill_steps() {
+    fn tail_trim_step_is_the_gate_on_prefill_and_mixed_steps() {
         for (hgemm, tail) in [(true, true), (true, false), (false, true), (false, false)] {
             let on = tail_trim_gate(hgemm, tail).is_on();
-            assert_eq!(tail_trim_step(hgemm, tail, false, false), on);
-            assert!(!tail_trim_step(hgemm, tail, true, false), "a decode step");
-            assert!(!tail_trim_step(hgemm, tail, false, true), "verify needs every row");
+            for mixed_tail in [true, false] {
+                assert_eq!(tail_trim_step(hgemm, tail, mixed_tail, 0, 3, false), on, "a prefill step");
+                assert_eq!(tail_trim_step(hgemm, tail, mixed_tail, 0, 1, false), on, "a one-span prefill step");
+                assert!(!tail_trim_step(hgemm, tail, mixed_tail, 3, 3, false), "a decode step");
+                assert!(!tail_trim_step(hgemm, tail, mixed_tail, 0, 3, true), "verify needs every row");
+                assert_eq!(tail_trim_step(hgemm, tail, mixed_tail, 2, 3, false), on && mixed_tail, "a mixed step");
+                assert!(!tail_trim_step(hgemm, tail, mixed_tail, 2, 3, true));
+            }
         }
         assert_eq!(tail_trim_start(1), 0);
         assert_eq!(tail_trim_start(TAIL_MIN_T), 0);
@@ -1280,6 +1313,27 @@ mod tests {
         // with both switches set, the one naming decode is reported
         i.env.tc_attn_dec = Some(false);
         assert_eq!(off(&report(&i), "tc_decode_attn"), (OffKind::OptOut, "INK_TC_ATTN_DEC=0".into()));
+    }
+
+    #[test]
+    fn mixed_tail_trim_is_on_by_default_and_opts_out_by_name() {
+        let mut i = Inputs::serve_default();
+        assert!(EnvFlags::default().mixed_tail_trim, "on by default");
+        assert!(on(&report(&i), "mixed_tail_trim"));
+        i.env = EnvFlags::read(|n| (n == "INK_MIXED_TAIL_TRIM").then(|| "0".to_string()));
+        assert!(!i.env.mixed_tail_trim);
+        assert_eq!(off(&report(&i), "mixed_tail_trim"), (OffKind::OptOut, "INK_MIXED_TAIL_TRIM=0".into()));
+        assert!(on(&report(&i), "tail_trim"), "the prefill steps' trim stays on");
+        assert!(report(&i).unaccepted(&Policy::default()).is_empty());
+        // its prerequisites name themselves
+        let mut i = Inputs::serve_default();
+        i.serve.mixed_steps = false;
+        assert_eq!(off(&report(&i), "mixed_tail_trim"), (OffKind::OptOut, "INK_MIXED_STEPS=0".into()));
+        let mut i = Inputs::serve_default();
+        i.tail = false;
+        assert_eq!(off(&report(&i), "mixed_tail_trim"), (OffKind::OptOut, "INK_NO_TAIL".into()));
+        i.hgemm = false;
+        assert_eq!(off(&report(&i), "mixed_tail_trim").0, OffKind::Mode);
     }
 
     #[test]
