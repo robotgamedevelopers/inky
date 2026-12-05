@@ -259,6 +259,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/tests.rs",
+            "mixed_tail_trim_matches_untrimmed_mixed_step_bit_for_bit_on_m5",
+            ".github/workflows/nightly.yml",
+            "engine::tests::mixed_tail_trim_matches_untrimmed_mixed_step_bit_for_bit_on_m5",
+        ),
+        (
+            "src/engine/tests.rs",
             "debug_single_token_decode_native_checkpoint",
             "tests/nightly.sh",
             "engine::tests::debug_single_token_decode_native_checkpoint",
