@@ -1638,41 +1638,7 @@ impl Active {
         sp: &Specials,
         vocab: &crate::json_grammar::VocabBytes,
     ) -> Result<u32, &'static str> {
-        let ban = self.think.ban_token(sp);
-        let Some(grammar) = &mut self.tool_grammar else {
-            return self.sampler.sample_next_with_ban_and_softcap(logits, ban, softcap);
-        };
-        if !grammar.is_in_masked_header() {
-            return self
-                .sampler
-                .sample_next_filtered(logits, ban, softcap, |id| grammar.allows_token(id, vocab, sp.end));
-        }
-        // A header draw, counted without a second scan of the row. The sampler asks the mask about every
-        // token that sets a new maximum among the allowed ones, so it asks about the row's unmasked argmax:
-        // that argmax was refused exactly when the best refused token outranks the best allowed one.
-        let never = sp.endoftext;
-        type Cand = (f32, u32);
-        let outranks = |a: Cand, b: Cand| a.0 > b.0 || (a.0 == b.0 && a.1 < b.1);
-        let mut refused: Option<Cand> = None;
-        let mut allowed: Option<Cand> = None;
-        let tok = self.sampler.sample_next_filtered(logits, ban, softcap, |id| {
-            let ok = grammar.allows_token(id, vocab, sp.end);
-            if Some(id) != never {
-                let cand = (logits[id as usize], id);
-                let slot = if ok { &mut allowed } else { &mut refused };
-                if slot.is_none_or(|best| outranks(cand, best)) {
-                    *slot = Some(cand);
-                }
-            }
-            ok
-        })?;
-        let top_refused = match (refused, allowed) {
-            (Some(r), Some(a)) => outranks(r, a),
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        grammar.note_header_draw(top_refused);
-        Ok(tok)
+        sample_cpu_row(&mut self.sampler, &self.think, self.tool_grammar.as_mut(), logits, softcap, sp, vocab)
     }
 
     /// The one place a drawn token becomes a committed one, whatever drew it (GPU Gumbel, the top-k list, the
@@ -1827,6 +1793,155 @@ fn reusable_prefix(prompt: &[u32], has_state: bool, request: &[u32]) -> usize {
     } else {
         0
     }
+}
+
+/// A lane's CPU draw from a full logits row: [`Active::sample_cpu_token`] on the lane's sampler, thinking state and
+/// tool-call grammar, as separate borrows so several lanes can draw at once ([`sample_cpu_rows_parallel`]).
+fn sample_cpu_row(
+    sampler: &mut Sampler,
+    think: &ThinkBudget,
+    tool_grammar: Option<&mut crate::json_grammar::ToolCallGrammar>,
+    logits: &[f32],
+    softcap: f32,
+    sp: &Specials,
+    vocab: &crate::json_grammar::VocabBytes,
+) -> Result<u32, &'static str> {
+    let ban = think.ban_token(sp);
+    let Some(grammar) = tool_grammar else {
+        return sampler.sample_next_with_ban_and_softcap(logits, ban, softcap);
+    };
+    if !grammar.is_in_masked_header() {
+        return sampler.sample_next_filtered(logits, ban, softcap, |id| grammar.allows_token(id, vocab, sp.end));
+    }
+    // A header draw, counted without a second scan of the row. The sampler asks the mask about every
+    // token that sets a new maximum among the allowed ones, so it asks about the row's unmasked argmax:
+    // that argmax was refused exactly when the best refused token outranks the best allowed one.
+    let never = sp.endoftext;
+    type Cand = (f32, u32);
+    let outranks = |a: Cand, b: Cand| a.0 > b.0 || (a.0 == b.0 && a.1 < b.1);
+    let mut refused: Option<Cand> = None;
+    let mut allowed: Option<Cand> = None;
+    let tok = sampler.sample_next_filtered(logits, ban, softcap, |id| {
+        let ok = grammar.allows_token(id, vocab, sp.end);
+        if Some(id) != never {
+            let cand = (logits[id as usize], id);
+            let slot = if ok { &mut allowed } else { &mut refused };
+            if slot.is_none_or(|best| outranks(cand, best)) {
+                *slot = Some(cand);
+            }
+        }
+        ok
+    })?;
+    let top_refused = match (refused, allowed) {
+        (Some(r), Some(a)) => outranks(r, a),
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    grammar.note_header_draw(top_refused);
+    Ok(tok)
+}
+
+/// Lanes at or above this many CPU-sampled rows in one step draw on scoped threads ([`sample_cpu_rows_parallel`]).
+const PARALLEL_CPU_SAMPLE_MIN_ROWS: usize = 4;
+
+/// One lane's CPU draw in [`sample_cpu_rows_parallel`]: its own sampler, thinking state and grammar, and its row.
+struct CpuRow<'a> {
+    k: usize,
+    sampler: &'a mut Sampler,
+    think: &'a ThinkBudget,
+    grammar: Option<&'a mut crate::json_grammar::ToolCallGrammar>,
+    logits: &'a [f32],
+    softcap: f32,
+    out: Option<Result<u32, &'static str>>,
+}
+
+/// Parallel CPU sampling (`INK_PARALLEL_CPU_SAMPLE`, on by default; port of `aurora/parallel-cpu-sampling`): the
+/// decode rows of a step that take neither GPU path (Gumbel, the GPU top-k list) are drawn on up to `threads` scoped
+/// threads instead of one after another while the next step waits. Each lane draws with its own sampler, thinking
+/// state and grammar through [`sample_cpu_row`], the function the serial path calls, so every lane's RNG stream and
+/// grammar counters advance exactly as they would serially and the tokens are the same. Returns each row's draw by
+/// its index in `live_dec` (`None`: not drawn here; the caller's serial path takes it), and how many rows it drew.
+/// Draw every job's token ([`sample_cpu_row`]) on up to `threads` scoped threads, contiguous runs of jobs each.
+fn draw_cpu_rows(jobs: &mut [CpuRow<'_>], threads: usize, sp: &Specials, vocab: &crate::json_grammar::VocabBytes) {
+    let chunk = jobs.len().div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|scope| {
+        for part in jobs.chunks_mut(chunk) {
+            scope.spawn(move || {
+                for j in part.iter_mut() {
+                    j.out = Some(sample_cpu_row(
+                        &mut *j.sampler,
+                        j.think,
+                        j.grammar.as_deref_mut(),
+                        j.logits,
+                        j.softcap,
+                        sp,
+                        vocab,
+                    ));
+                }
+            });
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_cpu_rows_parallel(
+    eng: &Engine,
+    lanes: &mut [LaneS],
+    live_dec: &[usize],
+    topk: &[bool],
+    planner: &crate::scheduler::ServeStepPlanner,
+    threads: usize,
+    sp: &Specials,
+    vocab: &crate::json_grammar::VocabBytes,
+) -> (Vec<Option<Result<u32, &'static str>>>, usize) {
+    let mut drawn: Vec<Option<Result<u32, &'static str>>> = (0..live_dec.len()).map(|_| None).collect();
+    if threads < 2 {
+        return (drawn, 0);
+    }
+    // the rows the serial loop would scan on the CPU: live, not cancelling, on neither GPU path
+    let mut k_of_lane: Vec<Option<usize>> = vec![None; lanes.len()];
+    let mut n = 0usize;
+    for (k, &i) in live_dec.iter().enumerate() {
+        let Some(a) = lanes[i].job.as_ref() else { continue };
+        if a.job.out.cancelled()
+            || planner.state(i) == crate::scheduler::LaneState::Cancelling
+            || a.uses_gpu_gumbel()
+            || (topk.get(k).copied().unwrap_or(false) && a.uses_gpu_topk())
+        {
+            continue;
+        }
+        k_of_lane[i] = Some(k);
+        n += 1;
+    }
+    if n < PARALLEL_CPU_SAMPLE_MIN_ROWS {
+        return (drawn, 0);
+    }
+    let rows: Vec<(usize, std::cell::Ref<'_, [f32]>, f32)> = k_of_lane
+        .iter()
+        .filter_map(|&k| k)
+        .map(|k| (k, eng.span_logits(k), eng.effective_sampler_softcap(k)))
+        .collect();
+    {
+        let mut by_k: Vec<Option<(&[f32], f32)>> = vec![None; live_dec.len()];
+        for (k, lg, cap) in &rows {
+            by_k[*k] = Some((&**lg, *cap));
+        }
+        let mut jobs: Vec<CpuRow<'_>> = Vec::with_capacity(n);
+        for (i, l) in lanes.iter_mut().enumerate() {
+            let Some(k) = k_of_lane[i] else { continue };
+            let Some(a) = l.job.as_mut() else { continue };
+            let Some((logits, softcap)) = by_k[k] else { continue };
+            let Active { sampler, think, tool_grammar, .. } = a;
+            jobs.push(CpuRow { k, sampler, think, grammar: tool_grammar.as_mut(), logits, softcap, out: None });
+        }
+        draw_cpu_rows(&mut jobs, threads, sp, vocab);
+        for j in jobs {
+            drawn[j.k] = j.out;
+        }
+    }
+    drop(rows);
+    let count = drawn.iter().filter(|d| d.is_some()).count();
+    (drawn, count)
 }
 
 #[cfg(test)]
@@ -3265,6 +3380,13 @@ fn scheduler_with_mixed(
             std::process::exit(2);
         })
     });
+    // INK_PARALLEL_CPU_SAMPLE (on by default; 0 opts out): a step's CPU-sampled decode rows draw on scoped threads
+    // (sample_cpu_rows_parallel), at most 8.
+    let cpu_sample_threads = if crate::engine::switches::env("INK_PARALLEL_CPU_SAMPLE") {
+        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
+    } else {
+        1
+    };
     let mut prof = StepProf::from_env();
     let vocab_bytes = crate::json_grammar::VocabBytes::from_tokenizer(tk);
     let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS)
@@ -4284,6 +4406,17 @@ fn scheduler_with_mixed(
                 if pf_tok_sum > 0 {
                     metrics.lock().unwrap_or_else(|e| e.into_inner()).add_input(pf_tok_sum, RowPhase::PrefillStep);
                 }
+                let (mut cpu_drawn, n_par) = sample_cpu_rows_parallel(
+                    eng,
+                    &mut lanes,
+                    &live_dec,
+                    &topk,
+                    &planner,
+                    cpu_sample_threads,
+                    &sp,
+                    &vocab_bytes,
+                );
+                live.add_parallel_cpu_sample_rows(n_par as u64);
                 for (k, &i) in live_dec.iter().enumerate() {
                     let l = &mut lanes[i];
                     let Some(a) = l.job.as_mut() else { continue };
@@ -4298,7 +4431,9 @@ fn scheduler_with_mixed(
                     if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
                         let _ = planner.request_cancel(i);
                     } else {
-                        let sampled = if a.uses_gpu_gumbel() {
+                        let sampled = if let Some(drawn) = cpu_drawn[k].take() {
+                            drawn
+                        } else if a.uses_gpu_gumbel() {
                             eng.on(&l.lane).sampled_token_at(a.n_past)
                         } else if topk[k] && a.uses_gpu_topk() {
                             a.sample_gpu_topk_token(eng, k, &sp, &vocab_bytes)
@@ -5658,6 +5793,17 @@ fn scheduler_with_mixed(
                     live.step(StepPhase::Decode, elapsed, false);
                     health.record_share(&planner);
                     let p_sample = prof.now();
+                    let (mut cpu_drawn, n_par) = sample_cpu_rows_parallel(
+                        eng,
+                        &mut lanes,
+                        &live_dec,
+                        &topk,
+                        &planner,
+                        cpu_sample_threads,
+                        &sp,
+                        &vocab_bytes,
+                    );
+                    live.add_parallel_cpu_sample_rows(n_par as u64);
                     for (k, &i) in live_dec.iter().enumerate() {
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_mut() else { continue };
@@ -5681,7 +5827,9 @@ fn scheduler_with_mixed(
                         if a.job.out.cancelled() || planner.state(i) == crate::scheduler::LaneState::Cancelling {
                             let _ = planner.request_cancel(i);
                         } else {
-                            let sampled = if a.uses_gpu_gumbel() {
+                            let sampled = if let Some(drawn) = cpu_drawn[k].take() {
+                                drawn
+                            } else if a.uses_gpu_gumbel() {
                                 eng.on(&l.lane).sampled_token_at(a.n_past)
                             } else if topk[k] && a.uses_gpu_topk() {
                                 a.sample_gpu_topk_token(eng, k, &sp, &vocab_bytes)
@@ -11545,6 +11693,43 @@ mod tests {
         drop(p2);
         assert_eq!(gate.inflight(), 1, "subsequent permit releases decrement normally, leaving 1 leaked permit");
     }
+    #[test]
+    fn parallel_cpu_sampling_matches_serial_draws_and_sampler_state() {
+        // INK_PARALLEL_CPU_SAMPLE: rows drawn on threads must give exactly the serial tokens with the same per-lane
+        // seeds, and leave each lane's sampler where the serial draw leaves it (port of aurora/parallel-cpu-sampling)
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
+        let row = |lane: usize, salt: usize| -> Vec<f32> {
+            (0..512).map(|i| (((i * 37 + lane * 101 + salt * 13) % 97) as f32) / 9.0 - 5.0).collect()
+        };
+        let make = |lane: usize| {
+            let top_k = [0usize, 16, 0, 64, 8, 0][lane];
+            Sampler::new(0.7 + 0.1 * lane as f32, top_k, 0.95, 30.0, 1000 + lane as u64)
+        };
+        let think = ThinkBudget::default();
+        let rows: Vec<Vec<f32>> = (0..6).map(|lane| row(lane, 0)).collect();
+        let mut samplers: Vec<Sampler> = (0..6).map(make).collect();
+        let mut jobs: Vec<CpuRow<'_>> = samplers
+            .iter_mut()
+            .enumerate()
+            .map(|(k, sampler)| CpuRow { k, sampler, think: &think, grammar: None, logits: &rows[k], softcap: 30.0, out: None })
+            .collect();
+        draw_cpu_rows(&mut jobs, 3, &sp, &vocab);
+        let drawn: Vec<u32> = jobs.into_iter().map(|j| j.out.expect("drawn").expect("a token")).collect();
+        for (lane, sampler) in samplers.iter_mut().enumerate() {
+            let mut serial = make(lane);
+            let want = sample_cpu_row(&mut serial, &think, None, &rows[lane], 30.0, &sp, &vocab).unwrap();
+            assert_eq!(drawn[lane], want, "lane {lane}: the parallel token differs from the serial one");
+            let next = row(lane, 1);
+            assert_eq!(
+                sample_cpu_row(sampler, &think, None, &next, 30.0, &sp, &vocab).unwrap(),
+                sample_cpu_row(&mut serial, &think, None, &next, 30.0, &sp, &vocab).unwrap(),
+                "lane {lane}: the sampler's state after the parallel draw differs from serial"
+            );
+        }
+    }
+
     fn test_sp(tk: &Tokenizer) -> Specials {
         Specials {
             msg_user: special(tk, "<|message_user|>"),

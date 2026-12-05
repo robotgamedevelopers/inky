@@ -290,6 +290,16 @@ pub const fn decode_gemm_gate(old_moe_dec_env: bool) -> Gate {
     }
 }
 
+/// Parallel CPU sampling (`INK_PARALLEL_CPU_SAMPLE`, on by default): the decode rows of a step that take neither GPU
+/// sampling path draw on scoped threads, each with its own lane's sampler, so the tokens are the serial ones.
+pub const fn parallel_cpu_sample_gate(parallel_cpu_sample: bool) -> Gate {
+    if parallel_cpu_sample {
+        Gate::On
+    } else {
+        Gate::Off(OffKind::OptOut, "INK_PARALLEL_CPU_SAMPLE=0")
+    }
+}
+
 /// Concurrent batched mixer jobs (`k_mix_b_*`).
 pub const fn batched_mix_gate(old_mixb_env: bool) -> Gate {
     if old_mixb_env {
@@ -523,6 +533,8 @@ pub struct EnvFlags {
     pub per_span_logits: bool,
     /// `INK_MIXED_TAIL_TRIM` (default on).
     pub mixed_tail_trim: bool,
+    /// `INK_PARALLEL_CPU_SAMPLE` (default on).
+    pub parallel_cpu_sample: bool,
 }
 
 /// Every switch unset: each at its default (`engine::switches::SWITCHES`).
@@ -552,6 +564,7 @@ impl EnvFlags {
             old_moe_rg: on("INK_OLD_MOE_RG"),
             per_span_logits: on("INK_PER_SPAN_LOGITS"),
             mixed_tail_trim: on("INK_MIXED_TAIL_TRIM"),
+            parallel_cpu_sample: on("INK_PARALLEL_CPU_SAMPLE"),
         }
     }
     pub fn from_process() -> EnvFlags {
@@ -666,7 +679,7 @@ pub struct Report {
 }
 
 /// Every id the report can carry (`INK_FAST_PATH_OPT_OUT` accepts these).
-pub const IDS: [&str; 28] = [
+pub const IDS: [&str; 29] = [
     "mpp_tensor",
     "hgemm",
     "tc_prefill_attn",
@@ -681,6 +694,7 @@ pub const IDS: [&str; 28] = [
     "grouped_moe_tiles",
     "decode_gemm",
     "batched_mix",
+    "parallel_cpu_sample",
     "moe_prefill_specialised",
     "moe_decode_specialised",
     "moe_decode_rg",
@@ -804,6 +818,11 @@ pub fn report(i: &Inputs) -> Report {
     paths.push(path("grouped_moe_tiles", "multi-token grouped MoE decode tiles", grouped_moe_tiles_gate(i.no_grp_moe)));
     paths.push(path("decode_gemm", "decode-sized dense fp16 GEMMs", decode_gemm_gate(env.old_moe_dec)));
     paths.push(path("batched_mix", "concurrent batched mixer jobs", batched_mix_gate(env.old_mixb)));
+    paths.push(path(
+        "parallel_cpu_sample",
+        "a step's CPU-sampled decode rows drawn on scoped threads (each lane's own RNG stream)",
+        parallel_cpu_sample_gate(env.parallel_cpu_sample),
+    ));
     // The prefill MoE kernels exist only on the fp16 path; there the selector is `moe_sg_kernel_for`.
     let prefill_moe = if !i.hgemm {
         path("moe_prefill_specialised", "format-specialised prefill MoE", Gate::Off(OffKind::Mode, "the fp16 path is off (hgemm)"))
@@ -1410,6 +1429,16 @@ mod tests {
         assert!(r.unaccepted(&Policy::default()).is_empty());
         i.env = EnvFlags::read(|name| (name == "INK_PREFILL_CKPT_SPLIT").then(|| "0".to_string()));
         assert!(on(&report(&i), "prefill_through_checkpoints"));
+    }
+
+    #[test]
+    fn parallel_cpu_sample_is_on_by_default_and_opts_out_by_name() {
+        let mut i = Inputs::serve_default();
+        assert!(EnvFlags::default().parallel_cpu_sample, "on by default");
+        assert!(on(&report(&i), "parallel_cpu_sample"));
+        i.env = EnvFlags::read(|n| (n == "INK_PARALLEL_CPU_SAMPLE").then(|| "0".to_string()));
+        assert_eq!(off(&report(&i), "parallel_cpu_sample"), (OffKind::OptOut, "INK_PARALLEL_CPU_SAMPLE=0".into()));
+        assert!(report(&i).unaccepted(&Policy::default()).is_empty());
     }
 
     #[test]
