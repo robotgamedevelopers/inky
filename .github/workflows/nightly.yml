@@ -328,6 +328,12 @@ jobs:
           out=$(cargo test --locked --bins --release engine::tests::batched_span_logits_match_per_span_logits -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo 'batched_span_logits_match_per_span_logits: expected exactly 1 passed; 0 failed' >&2; exit 1; }
+      - name: mixed-step tail trim matches the untrimmed mixed step bit for bit
+        if: ${{ !cancelled() }}
+        run: |
+          out=$(cargo test --locked --bins --release engine::tests::mixed_tail_trim_matches_untrimmed_mixed_step_bit_for_bit_on_m5 -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo 'mixed_tail_trim_matches_untrimmed_mixed_step_bit_for_bit_on_m5: expected exactly 1 passed; 0 failed' >&2; exit 1; }
       - name: LoopCD model and mixed-lane regressions
         if: ${{ !cancelled() }}
         run: tests/loopcd-gate.sh

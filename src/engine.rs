@@ -1039,11 +1039,13 @@ pub(crate) struct TailSpan {
     pub c0: usize,
 }
 
-/// The last-layer tail trim of a prefill step with more than one span. Keys, values, the K/V caches and their
-/// convolution states cover every row; queries, attention, the output projection, both post-convs and the FFN run
-/// only on each span's tail ([`fast_paths::tail_trim_start`]: the last `TAIL_ROWS` rows of a span longer than
-/// `TAIL_MIN_T`, every row of a shorter one),
-/// gathered into `n` compact rows.
+/// The last-layer tail trim of a step with more than one span (a prefill step, or a mixed step's prefill spans). Keys,
+/// values, the K/V caches and their convolution states cover every row; queries, attention, the output projection,
+/// both post-convs and the FFN run only on each span's tail ([`fast_paths::tail_trim_start`]: the last `TAIL_ROWS`
+/// rows of a span longer than `TAIL_MIN_T`, every row of a shorter one), gathered into `n` compact rows. A mixed
+/// step's leading one-row decode rows each keep their row, and land at compact row `si`, their batch row
+/// ([`TailPlan::for_step`]): the fused decode kernels (`k_postconv_state_dec`, the decode attention) address row
+/// `si` of whichever layout they are given, so they read and write the compact layout unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TailPlan {
     pub spans: Vec<TailSpan>,
@@ -1079,6 +1081,21 @@ impl TailPlan {
             })
             .collect();
         Some(TailPlan { spans, n: c0 })
+    }
+
+    /// The plan for a step's last layer: spans of these lengths (batch rows `row0`) trimmed from these starts, the
+    /// first `n_dec` of them one-row decode rows (a mixed step; 0 for a prefill step). Each decode row keeps its row
+    /// (`ts` 0) at compact row `si`, which is its batch row `row0[si]`, so the compact layout and the mixed step's
+    /// decode rows agree; the prefill spans follow from compact row `n_dec`. `None` as [`TailPlan::with_starts`].
+    pub(crate) fn for_step(lens: &[usize], starts: &[usize], n_dec: usize, row0: &[usize]) -> Option<TailPlan> {
+        assert!(n_dec <= lens.len() && row0.len() == lens.len(), "one batch row per span, n_dec <= spans");
+        for si in 0..n_dec {
+            assert_eq!((lens[si], starts[si]), (1, 0), "decode row {si} is one row, kept whole");
+            assert_eq!(row0[si], si, "decode row {si} is batch row {si}");
+        }
+        let plan = Self::with_starts(lens, starts)?;
+        debug_assert!(plan.spans[..n_dec].iter().enumerate().all(|(si, s)| *s == TailSpan { ts: 0, rows: 1, c0: si }));
+        Some(plan)
     }
 
     /// `k_rowcopy` table from each span's tail in the batch layout (`row0[si] + ts`) to its compact rows (`gather`),
@@ -2340,6 +2357,9 @@ pub struct Engine {
     /// one LM-head GEMM per span in a multi-span prefill step instead of one for all their logits rows
     /// (`INK_PER_SPAN_LOGITS`; [`fast_paths::batched_span_logits_gate`]); tests switch it to compare the two
     pub per_span_logits: std::cell::Cell<bool>,
+    /// last-layer tail trim on a mixed step's prefill spans (`INK_MIXED_TAIL_TRIM`, on by default;
+    /// [`fast_paths::mixed_tail_trim_gate`]); tests switch it to compare a mixed step with and without the trim
+    pub mixed_tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
     pub stop: std::cell::Cell<usize>,
     done: std::cell::Cell<usize>,
@@ -7508,6 +7528,7 @@ impl Engine {
             sep_topk: false,
             tail: Cell::new(true),
             per_span_logits: Cell::new(switches::env("INK_PER_SPAN_LOGITS")),
+            mixed_tail: Cell::new(switches::env("INK_MIXED_TAIL_TRIM")),
             skip: Cell::new(0),
             stop: Cell::new(usize::MAX),
             done: Cell::new(0),
@@ -9242,17 +9263,17 @@ impl Engine {
         // A single span keeps its tail rows in place (`trim`); several spans gather theirs into compact rows (`tail_plan`).
         let mut trim = [0usize; N_PHYS];
         let mut tail_plan: Option<TailPlan> = None;
-        // A mixed step keeps every row: its decode rows go through the decode post-conv in the batch layout, which
-        // the compact tail rows would not match. `n_dec > 0` turns the trim off for decode and mixed steps alike.
+        // A mixed step trims its prefill spans too (`INK_MIXED_TAIL_TRIM`): its one-row decode rows keep their row, at
+        // compact row `si` = batch row `si` (`TailPlan::for_step`), where the decode kernels read and write it.
         // A span keeping its state after `m` rows needs the last layer's convolution inputs on rows `m - 3..m`, exact:
         // its trim starts at most `KEEP_TRIM_ROWS` rows before the first kept prefix (`keep_trim_start`).
         let keeping = self.arm_span_keep(spans, n_dec);
-        if fast_paths::tail_trim_step(self.hgemm, self.tail.get(), n_dec > 0, verify_k.is_some()) {
+        if fast_paths::tail_trim_step(self.hgemm, self.tail.get(), self.mixed_tail.get(), n_dec, spans.len(), verify_k.is_some()) {
             let starts: Vec<usize> = (0..spans.len()).map(|si| self.keep_trim_start(spans, si, keeping)).collect();
             if spans.len() == 1 {
                 trim[N_PHYS - 1] = starts[0];
             } else {
-                tail_plan = TailPlan::with_starts(&spans.iter().map(|sp| sp.t).collect::<Vec<_>>(), &starts);
+                tail_plan = TailPlan::for_step(&spans.iter().map(|sp| sp.t).collect::<Vec<_>>(), &starts, n_dec, &row0);
             }
         }
         // After each layer: every `chunk` layers, commit what is encoded and continue in a new buffer, bound alike.
@@ -11104,11 +11125,14 @@ impl Engine {
         if let Some(dm) = dec_meta {
             debug_assert!(ts == 0 && !self.verify_record.get());
             e.buf(self.blocked_slab.borrow().cs_buf.as_ref().expect("blocked slab missing cs_buf"), 0, 4);
+            // A trimmed mixed step: the decode rows are compact rows `0..n_dec` (`TailPlan::for_step`), written into
+            // the compact output like the prefill spans' and scattered back with them.
+            debug_assert!(mt.is_none_or(|p| p.spans[..n_dec].iter().enumerate().all(|(si, s)| s.c0 == si && s.rows == 1)));
             let pc = PostConvDecArgs {
                 desc_off: dm.desc_off,
                 y_off: b.ffn_y,
                 res_off: vo(mid),
-                out_off: vo(out),
+                out_off: if mt.is_some() { tail_out } else { vo(out) },
                 cs_slot_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
                 convw_off: l.ffn_post_conv,
                 has_res: 1,
