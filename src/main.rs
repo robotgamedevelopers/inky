@@ -492,15 +492,15 @@ fn ink_gpu_step_timeout_secs(value: Result<String, std::env::VarError>) -> Resul
         .unwrap_or(std::time::Duration::from_secs(serve::DEFAULT_GPU_STEP_TIMEOUT_SECS)))
 }
 
-/// `INK_MIXED_STEPS`: internal experiment switch (AGENTS.md rule 2). 1: piggyback runnable 1-token
-/// decode rows onto contended prefill steps; unset or 0, off.
+/// `INK_MIXED_STEPS`: internal switch (AGENTS.md rule 2). Unset or 1: piggyback runnable 1-token decode rows
+/// onto contended prefill steps (the default: on by default so it is measured, opt out to compare); 0, off.
 fn ink_mixed_steps(value: Result<String, std::env::VarError>) -> Result<bool, String> {
     let parse = |name: &str, value: &str| match value {
         "0" => Ok(false),
         "1" => Ok(true),
         _ => Err(format!("{name} must be 0 or 1")),
     };
-    Ok(ink_switch("INK_MIXED_STEPS", value, parse)?.unwrap_or(false))
+    Ok(ink_switch("INK_MIXED_STEPS", value, parse)?.unwrap_or(true))
 }
 
 /// Apply the internal experiment switches to parsed serve options, reading each variable through `read`.
@@ -838,7 +838,7 @@ fn parse_serve(
         response_timeout: serve::DEFAULT_RESPONSE_TIMEOUT,
         queue_wait: serve::DEFAULT_QUEUE_WAIT_TIMEOUT,
         gpu_step_timeout: serve::DEFAULT_GPU_STEP_TIMEOUT,
-        mixed_steps: false,
+        mixed_steps: true,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
@@ -1919,11 +1919,11 @@ mod cli_tests {
     fn ink_mixed_steps_internal_switch_and_no_cli_flags() {
         let mut o = serve_args(&[]).unwrap();
         apply_ink_switches(&mut o, |_| unset()).unwrap();
-        assert!(!o.mixed_steps, "INK_MIXED_STEPS defaults to false");
+        assert!(o.mixed_steps, "INK_MIXED_STEPS defaults to on");
 
         let mut o0 = serve_args(&[]).unwrap();
         apply_ink_switches(&mut o0, |name| if name == "INK_MIXED_STEPS" { set("0") } else { unset() }).unwrap();
-        assert!(!o0.mixed_steps);
+        assert!(!o0.mixed_steps, "INK_MIXED_STEPS=0 opts out");
 
         let mut o1 = serve_args(&[]).unwrap();
         apply_ink_switches(&mut o1, |name| if name == "INK_MIXED_STEPS" { set("1") } else { unset() }).unwrap();

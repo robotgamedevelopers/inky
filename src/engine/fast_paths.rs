@@ -306,6 +306,35 @@ pub const fn attn_proj_plain_gate(lora: bool) -> Gate {
     }
 }
 
+/// Mixed prefill+decode steps (`INK_MIXED_STEPS`, on by default): when a prefill step runs while decoders wait,
+/// the decoders ride it as leading 1-token rows. Speculative verify (`--dspark` or `INK_PROMPT_LOOKUP=1`) plans
+/// homogeneous steps (`allow_mixed` in `serve.rs`); per step a runnable LoopCD lane does too.
+pub const fn mixed_steps_gate(mixed_steps: bool, spec_verify: bool) -> Gate {
+    if !mixed_steps {
+        Gate::Off(OffKind::OptOut, "INK_MIXED_STEPS=0")
+    } else if spec_verify {
+        Gate::Off(OffKind::Mode, "speculative verify (--dspark or INK_PROMPT_LOOKUP=1) plans homogeneous steps")
+    } else {
+        Gate::On
+    }
+}
+
+/// Serve-side settings the engine cannot see; `serve` fills them from its options ([`ServeFlags::default`] is
+/// `inky serve`'s default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServeFlags {
+    /// `INK_MIXED_STEPS` (default on).
+    pub mixed_steps: bool,
+    /// A speculative verify runtime: `--dspark` or `INK_PROMPT_LOOKUP=1`.
+    pub spec_verify: bool,
+}
+
+impl Default for ServeFlags {
+    fn default() -> ServeFlags {
+        ServeFlags { mixed_steps: true, spec_verify: false }
+    }
+}
+
 /// Environment switches the report reads. The engine reads the same names at load or step time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EnvFlags {
@@ -374,6 +403,7 @@ pub struct Inputs {
     /// `(gate/up, down)` weight type of each layer's experts.
     pub expert_types: Vec<(u32, u32)>,
     pub env: EnvFlags,
+    pub serve: ServeFlags,
 }
 
 impl Inputs {
@@ -399,6 +429,7 @@ impl Inputs {
             lora: false,
             expert_types: vec![(T_Q4_K, T_Q8_0); 2],
             env: EnvFlags::default(),
+            serve: ServeFlags::default(),
         }
     }
 }
@@ -428,6 +459,7 @@ impl crate::engine::Engine {
             lora: !self.lora.is_empty(),
             expert_types: self.layers.iter().map(|l| (l.gu.ty, l.dn.ty)).collect(),
             env: EnvFlags::from_process(),
+            serve: ServeFlags::default(),
         }
     }
 }
@@ -449,7 +481,7 @@ pub struct Report {
 }
 
 /// Every id the report can carry (`INK_FAST_PATH_OPT_OUT` accepts these).
-pub const IDS: [&str; 21] = [
+pub const IDS: [&str; 22] = [
     "mpp_tensor",
     "hgemm",
     "tc_prefill_attn",
@@ -471,6 +503,7 @@ pub const IDS: [&str; 21] = [
     "attn_proj_plain",
     "tc_exp2",
     "tc_lazy_rescale",
+    "mixed_steps",
 ];
 
 fn path(id: &'static str, what: &'static str, gate: Gate) -> FastPath {
@@ -615,6 +648,11 @@ pub fn report(i: &Inputs) -> Report {
         "tc_lazy_rescale",
         "lazy O rescale in tensor-core prefill attention (inexact, KV8)",
         tc_lazy_rescale_gate(env.tc_lazy_rescale, i.kv8, tc_prefill),
+    ));
+    paths.push(path(
+        "mixed_steps",
+        "mixed prefill+decode steps (decoders ride prefill steps)",
+        mixed_steps_gate(i.serve.mixed_steps, i.serve.spec_verify),
     ));
     Report { paths }
 }
@@ -949,6 +987,17 @@ mod tests {
         // it opts out of tensor-core attention, prefill and decode alike
         i.env.tc_attn_dec = true;
         assert_eq!(off(&report(&i), "tc_decode_attn"), (OffKind::OptOut, "INK_NO_TC_ATTN".into()));
+    }
+
+    #[test]
+    fn mixed_steps_are_on_by_default_opt_out_by_name_and_off_under_speculative_verify() {
+        let mut i = Inputs::serve_default();
+        assert!(on(&report(&i), "mixed_steps"));
+        i.serve.mixed_steps = false;
+        assert_eq!(off(&report(&i), "mixed_steps"), (OffKind::OptOut, "INK_MIXED_STEPS=0".into()));
+        assert!(report(&i).unaccepted(&Policy::default()).is_empty());
+        i.serve = ServeFlags { mixed_steps: true, spec_verify: true };
+        assert_eq!(off(&report(&i), "mixed_steps").0, OffKind::Mode);
     }
 
     #[test]

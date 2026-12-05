@@ -162,8 +162,8 @@ pub struct ServeOpts {
     /// hard ceiling on a committed Metal GPU step before entering nonterminal pin-hold (`INK_GPU_STEP_TIMEOUT_SECS`,
     /// internal experiment switch; default 30 s)
     pub gpu_step_timeout: Duration,
-    /// piggyback runnable 1-token decode rows onto contended prefill steps (`INK_MIXED_STEPS=1`, internal experiment
-    /// switch; default off)
+    /// piggyback runnable 1-token decode rows onto contended prefill steps (`INK_MIXED_STEPS`, internal switch;
+    /// default on, `INK_MIXED_STEPS=0` opts out)
     pub mixed_steps: bool,
 }
 
@@ -7488,7 +7488,11 @@ fn fast_path_startup(
     o: &ServeOpts,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<(serde_json::Value, Vec<String>), (Vec<String>, String)> {
-    let inputs = eng.fast_path_inputs(o.kv_stitch);
+    let mut inputs = eng.fast_path_inputs(o.kv_stitch);
+    inputs.serve = crate::engine::fast_paths::ServeFlags {
+        mixed_steps: o.mixed_steps,
+        spec_verify: o.dspark.is_some() || o.prompt_lookup,
+    };
     fast_path_verdict(&crate::engine::fast_paths::report(&inputs), get)
 }
 
@@ -11143,8 +11147,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     if o.gpu_step_timeout != DEFAULT_GPU_STEP_TIMEOUT {
         eprintln!("[serve] GPU step timeout {} s (INK_GPU_STEP_TIMEOUT_SECS)", o.gpu_step_timeout.as_secs());
     }
-    if o.mixed_steps {
-        eprintln!("[serve] mixed prefill+decode steps enabled (INK_MIXED_STEPS=1)");
+    if !o.mixed_steps {
+        eprintln!("[serve] mixed prefill+decode steps off (INK_MIXED_STEPS=0)");
     }
     scheduler_with_mixed(
         &eng,
