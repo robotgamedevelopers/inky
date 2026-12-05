@@ -3930,6 +3930,7 @@ fn scheduler_with_mixed(
         let allow_mixed = mixed_steps && !any_runnable_loopcd;
         // engine path counters, published once a step (`/metrics`)
         live.set_moe_decode_rg_passes(eng.moe_rg_passes());
+        live.set_batched_span_logits_steps(eng.batched_logits_steps());
         let planned_at = Instant::now();
         let step_plan =
             step::plan_with_mixed(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK, prefill_step_cap, allow_mixed);

@@ -2438,6 +2438,9 @@ pub struct Engine {
     /// Layer passes whose grouped MoE decode took the register-fed class-1 kernels (`/metrics`
     /// `moe_decode_rg_passes_total`).
     moe_rg_passes: Cell<u64>,
+    /// Prefill steps whose logits rows ran through one batched LM-head pass (`/metrics`
+    /// `batched_span_logits_steps_total`).
+    batched_logits_steps: Cell<u64>,
     // Last fields so Metal device/pipelines and the mmapped GGUF outlive every Metal buffer on Engine.
     pub gpu: Gpu,
     pub g: Gguf,
@@ -7272,6 +7275,11 @@ impl Engine {
         self.moe_rg_passes.get()
     }
 
+    /// Prefill steps whose logits rows ran through one batched LM-head pass, since load.
+    pub fn batched_logits_steps(&self) -> u64 {
+        self.batched_logits_steps.get()
+    }
+
     pub fn keep_span_states(&self, at: &[(usize, usize)]) {
         let mut slot = self.span_keep.borrow_mut();
         if at.is_empty() {
@@ -7554,6 +7562,7 @@ impl Engine {
             test_decode_dispatches: Cell::new(0),
             test_mixed_dispatches: Cell::new(0),
             moe_rg_passes: Cell::new(0),
+            batched_logits_steps: Cell::new(0),
             gpu,
             g,
         }
@@ -9478,6 +9487,9 @@ impl Engine {
                 let batched =
                     fast_paths::span_logits_batch_step(self.hgemm, self.per_span_logits.get(), spans.len(), want.len())
                         && self.span_logits_batched(&e, spans, &row0, &blocks, cur, &want);
+                if batched {
+                    self.batched_logits_steps.set(self.batched_logits_steps.get() + 1);
+                }
                 for &si in &want {
                     let sp = &spans[si];
                     let lg = if spans.len() == 1 { ar.logits } else { b.lg + (si * self.vocab_pad()) as u32 };
