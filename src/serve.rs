@@ -147,7 +147,7 @@ pub struct ServeOpts {
     /// experiment switch; on by default with `--kv-stitch`, `INK_FILE_REUSE=0` opts out)
     pub file_reuse: bool,
     /// a completed turn releases its conversation's earlier approximate starts, which each pin 16 window slots
-    /// (`INK_RELEASE_SUPERSEDED_STARTS=1`, internal experiment switch; default off)
+    /// (`INK_RELEASE_SUPERSEDED_STARTS`, internal experiment switch; on by default, `=0` opts out)
     pub release_superseded_starts: bool,
     /// per-request fairness on `response.sched` (`INK_REQUEST_FAIRNESS=1`, internal experiment switch; default off)
     pub request_fairness: bool,

@@ -421,7 +421,7 @@ fn ink_file_reuse(value: Result<String, std::env::VarError>) -> Result<bool, Str
 
 /// `INK_RELEASE_SUPERSEDED_STARTS`: internal experiment switch (AGENTS.md rule 2). 1: when a card's turn
 /// completes, the approximate starts of its earlier turns are released (each pins 16 window slots; the
-/// turn's own prompt-end and turn-end starts keep the K/V); unset or 0, off.
+/// turn's own prompt-end and turn-end starts keep the K/V); unset or 1, on; 0, off.
 fn ink_release_superseded_starts(value: Result<String, std::env::VarError>) -> Result<bool, String> {
     let parse = |name: &str, value: &str| match value {
         "0" => Ok(false),
@@ -1781,7 +1781,7 @@ mod cli_tests {
 
     #[test]
     fn ink_release_superseded_starts_reader() {
-        assert_eq!(ink_release_superseded_starts(unset()), Ok(false));
+        assert_eq!(ink_release_superseded_starts(unset()), Ok(true), "on by default");
         assert_eq!(ink_release_superseded_starts(set("0")), Ok(false));
         assert_eq!(ink_release_superseded_starts(set("1")), Ok(true));
         for bad in ["", "2", "true", "yes", " 1", "01"] {
@@ -1836,7 +1836,7 @@ mod cli_tests {
         assert_eq!(o.kv_window_pct, None);
         assert_eq!(o.card_lease, std::time::Duration::ZERO);
         assert!(o.file_reuse, "file reuse is on by default with the default --kv-stitch");
-        assert!(!o.release_superseded_starts);
+        assert!(o.release_superseded_starts, "superseded starts are released by default");
         assert!(!o.request_fairness);
         assert!(o.prompt_lookup, "prompt lookup is on by default");
         assert_eq!(o.queue_wait, std::time::Duration::from_secs(300));

@@ -6278,7 +6278,7 @@ impl ServeBlockCache {
     }
 
     /// Release a conversation's earlier approximate starts when its turn completes
-    /// (`INK_RELEASE_SUPERSEDED_STARTS=1`). Default off: every start stays until the LRU evicts it.
+    /// (`INK_RELEASE_SUPERSEDED_STARTS`, on by default). Off (`=0`): every start stays until the LRU evicts it.
     pub fn set_release_superseded_starts(&mut self, enabled: bool) {
         self.release_superseded_starts = enabled;
     }
