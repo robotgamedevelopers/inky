@@ -505,6 +505,18 @@ fn ink_mixed_steps(value: Result<String, std::env::VarError>) -> Result<bool, St
     Ok(ink_switch("INK_MIXED_STEPS", value, parse)?.unwrap_or(engine::switches::default_of("INK_MIXED_STEPS")))
 }
 
+/// `INK_MESSAGES_ECHO_THINKING`: internal switch (AGENTS.md rule 2). Unset or 1: a thinking block inky signed,
+/// sent back with its text unchanged, is rendered into the next `/v1/messages` prompt (the default, so the lane's
+/// kept K/V of the previous reply is reused); 0: every thinking block in a sent history is dropped.
+fn ink_messages_echo_thinking(value: Result<String, std::env::VarError>) -> Result<bool, String> {
+    let parse = |name: &str, value: &str| match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("{name} must be 0 or 1")),
+    };
+    Ok(ink_switch("INK_MESSAGES_ECHO_THINKING", value, parse)?.unwrap_or(engine::switches::default_of("INK_MESSAGES_ECHO_THINKING")))
+}
+
 /// Apply the internal experiment switches to parsed serve options, reading each variable through `read`.
 fn apply_ink_switches(
     o: &mut serve::ServeOpts,
@@ -532,6 +544,7 @@ fn apply_ink_switches(
     o.pl_row_cost = ink_pl_row_cost(read("INK_PL_ROW_COST"))?;
     check_draft_k(o.draft_k, o.prompt_lookup, o.dspark.is_some())?;
     o.mixed_steps = ink_mixed_steps(read("INK_MIXED_STEPS"))?;
+    o.echo_thinking = ink_messages_echo_thinking(read("INK_MESSAGES_ECHO_THINKING"))?;
     Ok(())
 }
 
@@ -845,6 +858,7 @@ fn parse_serve(
         queue_wait: serve::DEFAULT_QUEUE_WAIT_TIMEOUT,
         gpu_step_timeout: serve::DEFAULT_GPU_STEP_TIMEOUT,
         mixed_steps: true,
+        echo_thinking: true,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
@@ -1929,6 +1943,20 @@ mod cli_tests {
         assert!(!SERVE_USAGE.contains("INK_QUEUE_WAIT_SECS"));
     }
 
+
+    #[test]
+    fn ink_messages_echo_thinking_defaults_on_and_0_opts_out() {
+        let mut o = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o, |_| unset()).unwrap();
+        assert!(o.echo_thinking, "INK_MESSAGES_ECHO_THINKING defaults to on");
+        let mut o0 = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o0, |name| if name == "INK_MESSAGES_ECHO_THINKING" { set("0") } else { unset() }).unwrap();
+        assert!(!o0.echo_thinking);
+        let mut ob = serve_args(&[]).unwrap();
+        let err = apply_ink_switches(&mut ob, |name| if name == "INK_MESSAGES_ECHO_THINKING" { set("yes") } else { unset() });
+        assert_eq!(err.err().as_deref(), Some("INK_MESSAGES_ECHO_THINKING must be 0 or 1"));
+        assert!(!USAGE.contains("INK_MESSAGES_ECHO_THINKING") && !SERVE_USAGE.contains("INK_MESSAGES_ECHO_THINKING"));
+    }
 
     #[test]
     fn ink_mixed_steps_internal_switch_and_no_cli_flags() {

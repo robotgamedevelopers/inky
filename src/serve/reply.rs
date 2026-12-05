@@ -208,10 +208,33 @@ pub(super) fn anthropic_stop_reason(has_calls: bool, reason: &str) -> &'static s
 
 pub(super) fn tool_use_id(nonce: &str, seq: u64, i: usize) -> String { format!("toolu_{nonce}_{seq}_{i}") }
 
-/// The `signature` a thinking block carries. Anthropic's is an opaque token its API checks when the block comes
-/// back; inky checks nothing (thinking blocks in a sent history are dropped before rendering), so this only keeps
-/// the block's shape for a client that expects the field.
-pub(super) const THINKING_SIGNATURE: &str = "inky";
+/// The `signature` a thinking block carries: `inky.` and a 64-bit FNV-1a digest of the block's text, in hex.
+/// Anthropic's is an opaque token its API checks when the block comes back. inky's lets the next turn tell a block
+/// it wrote, text unchanged, from one that was edited or came from elsewhere: only the first is rendered back into
+/// the prompt (`translate_messages`), so the prompt meets the lane's kept K/V to the end of the previous reply.
+/// It is a check against accidents, not a secret: a client that forges one only changes what its own prompt says,
+/// as `reasoning_content` on the chat route always could.
+pub(super) fn thinking_signature(text: &str) -> String { ThinkingDigest::new().update(text).signature() }
+
+/// Whether `signature` is the one inky gave a thinking block with exactly this text.
+pub(super) fn signs_thinking(signature: &str, text: &str) -> bool { signature == thinking_signature(text) }
+
+const THINKING_SIGNATURE_PREFIX: &str = "inky.";
+
+/// FNV-1a over the text's UTF-8 bytes, fed piece by piece as a stream decodes them.
+#[derive(Clone, Copy)]
+struct ThinkingDigest(u64);
+impl ThinkingDigest {
+    fn new() -> Self { ThinkingDigest(0xcbf2_9ce4_8422_2325) }
+    fn update(mut self, text: &str) -> Self {
+        for &b in text.as_bytes() {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self
+    }
+    fn signature(self) -> String { format!("{THINKING_SIGNATURE_PREFIX}{:016x}", self.0) }
+}
 
 /// `anthropic_content_with_tools` for a request that offered no tools.
 #[cfg(test)]
@@ -231,7 +254,8 @@ pub(super) fn anthropic_content_with_tools(tk: &Tokenizer, sp: &Specials, toks: 
         }
         ReplyPart::Thinking(text) => {
             if !text.is_empty() {
-                content.push(json!({"type": "thinking", "thinking": text, "signature": THINKING_SIGNATURE}));
+                let signature = thinking_signature(&text);
+                content.push(json!({"type": "thinking", "thinking": text, "signature": signature}));
             }
         }
         ReplyPart::Unoffered | ReplyPart::Cut | ReplyPart::Truncated(..) => {}
@@ -269,7 +293,7 @@ pub(super) fn take_stream_text(pend: &mut Vec<u8>, end: bool) -> String {
 /// content events and not only as pings. The block opens at the first thinking text, so a
 /// thinking part with no text is no block, here as in `anthropic_content`.
 pub(super) struct BlockStream { nonce: String, seq: u64, next: usize, pub(super) calls: usize, text_index: usize, open_text: bool,
-                     think_index: usize, open_think: bool,
+                     think_index: usize, open_think: bool, think_digest: ThinkingDigest,
                      mode: u8, pend: Vec<u8>, header: Vec<u8>, tool: Vec<u8>, in_header: bool, stopped: bool,
                      /// The open tool body's marker directly followed a header.
                      header_ok: bool,
@@ -278,7 +302,8 @@ pub(super) struct BlockStream { nonce: String, seq: u64, next: usize, pub(super)
 impl BlockStream {
     pub(super) fn new(nonce: &str, seq: u64) -> BlockStream {
         BlockStream { nonce: nonce.to_string(), seq, next: 0, calls: 0, text_index: 0, open_text: false, think_index: 0, open_think: false,
-                      mode: 0, pend: vec![], header: vec![], tool: vec![], in_header: false, stopped: false, header_ok: false, tools: None }
+                      think_digest: ThinkingDigest::new(), mode: 0, pend: vec![], header: vec![], tool: vec![], in_header: false, stopped: false,
+                      header_ok: false, tools: None }
     }
     pub(super) fn with_tools(mut self, tools: Option<Arc<ToolCatalog>>) -> BlockStream {
         self.tools = tools;
@@ -289,10 +314,11 @@ impl BlockStream {
         let text = take_stream_text(&mut self.pend, end);
         if text.is_empty() { return; }
         if !self.open_think {
-            self.think_index = self.next; self.next += 1; self.open_think = true;
+            self.think_index = self.next; self.next += 1; self.open_think = true; self.think_digest = ThinkingDigest::new();
             out.push(sse_text("content_block_start", &json!({"type": "content_block_start", "index": self.think_index,
                 "content_block": {"type": "thinking", "thinking": "", "signature": ""}})));
         }
+        self.think_digest = self.think_digest.update(&text);
         out.push(sse_text("content_block_delta", &json!({"type": "content_block_delta", "index": self.think_index,
             "delta": {"type": "thinking_delta", "thinking": text}})));
     }
@@ -302,7 +328,7 @@ impl BlockStream {
         self.think_delta(out, true);
         if self.open_think {
             out.push(sse_text("content_block_delta", &json!({"type": "content_block_delta", "index": self.think_index,
-                "delta": {"type": "signature_delta", "signature": THINKING_SIGNATURE}})));
+                "delta": {"type": "signature_delta", "signature": self.think_digest.signature()}})));
             out.push(sse_text("content_block_stop", &json!({"type": "content_block_stop", "index": self.think_index})));
             self.open_think = false;
         }

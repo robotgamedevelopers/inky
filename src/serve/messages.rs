@@ -1,24 +1,36 @@
 //! Translate Anthropic Messages requests into the shared prompt format.
 
+use super::reply::signs_thinking;
 use super::validate_effort;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Render inky's own signed thinking blocks back into the prompt (`INK_MESSAGES_ECHO_THINKING`, on by default;
+/// `serve` stores `0` here at startup to opt out, which drops every thinking block in a sent history as before).
+pub(super) static ECHO_THINKING: AtomicBool = AtomicBool::new(true);
+
+/// Thinking blocks rendered back into a prompt since start (`/metrics` `messages_thinking_echoed_total`).
+pub(super) static THINKING_ECHOED: AtomicU64 = AtomicU64::new(0);
 
 // ------------------------------------------------------------------------------------------------- Anthropic Messages
 // `POST /v1/messages` speaks the Anthropic Messages API over the same lanes. A request is translated
 // to the OpenAI shape above and rendered by the same `render`, so an Anthropic conversation and the
 // equivalent chat conversation are the same token stream and a lane's kept prompt is reused across
-// either API (decision 4). Thinking goes one way only: a reply's thinking is sent as thinking blocks
-// (the client has to see a thinking turn making progress, see `BlockStream`), and thinking blocks in a
-// sent history are dropped before rendering, so what the model reads is the same whether or not the
-// client sends them back.
+// either API (decision 4). A reply's thinking is sent as thinking blocks (the client has to see a
+// thinking turn making progress, see `BlockStream`), each signed with a digest of its text. A thinking
+// block sent back with inky's signature for its text is rendered where it stood, as the chat route
+// renders `reasoning_content`: the model reads its earlier reasoning as the template and its makers
+// keep it, and the prompt meets the K/V the lane kept from the previous reply to its last token, not
+// only to the end of the previous prompt. An unsigned, edited or redacted thinking block is dropped.
 
 /// An Anthropic request as the OpenAI request the chat path renders: `system` becomes leading
 /// system messages, a `system` role inside `messages[]` (Claude Code 2.1.330) becomes a system
 /// message in place so its order is kept, text blocks keep their order and their per-block
 /// rendering, a user message's tool results become tool messages in place, and an assistant
-/// message's tool uses and text retain their order. Chat renders text before tool calls, so a text
-/// block after a tool starts a new group in the same turn. The caller suppresses the intermediate
-/// end-of-sampling markers at the returned (ascending) group indices.
+/// message's thinking, tool uses and text retain their order. Chat renders reasoning, then text,
+/// then tool calls, so a text block after a tool, or a thinking block after anything, starts a new
+/// group in the same turn. The caller suppresses the intermediate end-of-sampling markers at the
+/// returned (ascending) group indices. Only a thinking block inky signed, text unchanged, is kept.
 pub(super) fn translate_messages(req: &Value) -> Result<(Value, Vec<usize>), String> {
     if !req.is_object() {
         return Err("request body must be a JSON object".into());
@@ -113,6 +125,7 @@ pub(super) fn translate_messages(req: &Value) -> Result<(Value, Vec<usize>), Str
                 if blocks.is_empty() {
                     return Err("message content blocks must not be empty".into());
                 }
+                let mut reasoning: Option<&str> = None;
                 let mut texts: Vec<Value> = Vec::new();
                 let mut calls: Vec<Value> = Vec::new();
                 for b in blocks {
@@ -122,9 +135,17 @@ pub(super) fn translate_messages(req: &Value) -> Result<(Value, Vec<usize>), Str
                             let txt = b_obj.get("text").and_then(Value::as_str).ok_or("text block requires a string text field")?;
                             if !calls.is_empty() {
                                 continued_assistants.push(msgs.len());
-                                msgs.push(json!({"role": "assistant", "content": std::mem::take(&mut texts), "tool_calls": std::mem::take(&mut calls)}));
+                                msgs.push(assistant_group(reasoning.take(), &mut texts, &mut calls));
                             }
                             texts.push(json!(txt));
+                        }
+                        Some("thinking") => {
+                            let Some(txt) = echoed_thinking(b_obj) else { continue };
+                            if reasoning.is_some() || !texts.is_empty() || !calls.is_empty() {
+                                continued_assistants.push(msgs.len());
+                                msgs.push(assistant_group(reasoning.take(), &mut texts, &mut calls));
+                            }
+                            reasoning = Some(txt);
                         }
                         Some("tool_use") => {
                             let id = b_obj.get("id").and_then(Value::as_str).ok_or("tool_use without id")?;
@@ -135,13 +156,11 @@ pub(super) fn translate_messages(req: &Value) -> Result<(Value, Vec<usize>), Str
                             };
                             calls.push(json!({"id": id, "type": "function", "function": {"name": name, "arguments": input}}));
                         }
-                        Some("thinking") | Some("redacted_thinking") => {}
+                        Some("redacted_thinking") => {}
                         t => return Err(format!("unsupported content block type {} in an assistant message", t.unwrap_or("none"))),
                     }
                 }
-                let mut msg = json!({"role": "assistant", "content": texts});
-                if !calls.is_empty() { msg["tool_calls"] = json!(calls); }
-                msgs.push(msg);
+                msgs.push(assistant_group(reasoning, &mut texts, &mut calls));
             }
             ("user" | "assistant" | "system", _) => return Err("message content must be a string or an array of blocks".into()),
             (r, _) => return Err(format!("unknown role {r}")),
@@ -167,6 +186,30 @@ pub(super) fn translate_messages(req: &Value) -> Result<(Value, Vec<usize>), Str
         }
     }
     Ok((out, continued_assistants))
+}
+
+/// One chat assistant message: its reasoning, then its texts, then its tool calls, as `render` writes them.
+fn assistant_group(reasoning: Option<&str>, texts: &mut Vec<Value>, calls: &mut Vec<Value>) -> Value {
+    let mut msg = json!({"role": "assistant", "content": std::mem::take(texts)});
+    if let Some(r) = reasoning { msg["reasoning_content"] = json!(r); }
+    if !calls.is_empty() { msg["tool_calls"] = json!(std::mem::take(calls)); }
+    msg
+}
+
+/// A thinking block's text, if inky wrote it and it comes back unchanged: a non-empty `thinking` whose `signature`
+/// is inky's for exactly that text. Anything else (no signature, another signer's, edited text, a malformed
+/// field) is dropped as before, never an error, since a client may replay blocks from another model.
+fn echoed_thinking(b: &serde_json::Map<String, Value>) -> Option<&str> {
+    if !ECHO_THINKING.load(Ordering::Relaxed) {
+        return None;
+    }
+    let txt = b.get("thinking").and_then(Value::as_str).filter(|t| !t.is_empty())?;
+    let sig = b.get("signature").and_then(Value::as_str)?;
+    let echoed = signs_thinking(sig, txt).then_some(txt);
+    if echoed.is_some() {
+        THINKING_ECHOED.fetch_add(1, Ordering::Relaxed);
+    }
+    echoed
 }
 
 pub(super) fn anthropic_effort(req: &Value) -> Result<Option<String>, String> {
