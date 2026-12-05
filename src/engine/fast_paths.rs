@@ -290,6 +290,17 @@ pub const fn decode_gemm_gate(old_moe_dec_env: bool) -> Gate {
     }
 }
 
+/// Decode's fixed-cost cuts (`INK_DEC_FIXED_COST`, on by default, #297): one `k_mix_wave` dispatch for every job of a
+/// mixer, the 4 KiB-ring sg4 dense decode GEMMs, and the format-specialised kernel for a uniform multi-segment GEMM
+/// (fused QKV). Bit-identical to the opt-out.
+pub const fn dec_fixed_cost_gate(dec_fixed_cost: bool) -> Gate {
+    if dec_fixed_cost {
+        Gate::On
+    } else {
+        Gate::Off(OffKind::OptOut, "INK_DEC_FIXED_COST=0")
+    }
+}
+
 /// Concurrent batched mixer jobs (`k_mix_b_*`).
 pub const fn batched_mix_gate(old_mixb_env: bool) -> Gate {
     if old_mixb_env {
@@ -523,6 +534,8 @@ pub struct EnvFlags {
     pub per_span_logits: bool,
     /// `INK_MIXED_TAIL_TRIM` (default on).
     pub mixed_tail_trim: bool,
+    /// `INK_DEC_FIXED_COST` (default on).
+    pub dec_fixed_cost: bool,
 }
 
 /// Every switch unset: each at its default (`engine::switches::SWITCHES`).
@@ -552,6 +565,7 @@ impl EnvFlags {
             old_moe_rg: on("INK_OLD_MOE_RG"),
             per_span_logits: on("INK_PER_SPAN_LOGITS"),
             mixed_tail_trim: on("INK_MIXED_TAIL_TRIM"),
+            dec_fixed_cost: on("INK_DEC_FIXED_COST"),
         }
     }
     pub fn from_process() -> EnvFlags {
@@ -666,7 +680,7 @@ pub struct Report {
 }
 
 /// Every id the report can carry (`INK_FAST_PATH_OPT_OUT` accepts these).
-pub const IDS: [&str; 28] = [
+pub const IDS: [&str; 29] = [
     "mpp_tensor",
     "hgemm",
     "tc_prefill_attn",
@@ -681,6 +695,7 @@ pub const IDS: [&str; 28] = [
     "grouped_moe_tiles",
     "decode_gemm",
     "batched_mix",
+    "dec_fixed_cost",
     "moe_prefill_specialised",
     "moe_decode_specialised",
     "moe_decode_rg",
@@ -804,6 +819,11 @@ pub fn report(i: &Inputs) -> Report {
     paths.push(path("grouped_moe_tiles", "multi-token grouped MoE decode tiles", grouped_moe_tiles_gate(i.no_grp_moe)));
     paths.push(path("decode_gemm", "decode-sized dense fp16 GEMMs", decode_gemm_gate(env.old_moe_dec)));
     paths.push(path("batched_mix", "concurrent batched mixer jobs", batched_mix_gate(env.old_mixb)));
+    paths.push(path(
+        "dec_fixed_cost",
+        "decode fixed-cost cuts: one k_mix_wave per mixer, 4 KiB sg4 GEMM ring, specialised uniform multi-segment GEMMs",
+        dec_fixed_cost_gate(env.dec_fixed_cost),
+    ));
     // The prefill MoE kernels exist only on the fp16 path; there the selector is `moe_sg_kernel_for`.
     let prefill_moe = if !i.hgemm {
         path("moe_prefill_specialised", "format-specialised prefill MoE", Gate::Off(OffKind::Mode, "the fp16 path is off (hgemm)"))
@@ -1410,6 +1430,16 @@ mod tests {
         assert!(r.unaccepted(&Policy::default()).is_empty());
         i.env = EnvFlags::read(|name| (name == "INK_PREFILL_CKPT_SPLIT").then(|| "0".to_string()));
         assert!(on(&report(&i), "prefill_through_checkpoints"));
+    }
+
+    #[test]
+    fn dec_fixed_cost_is_on_by_default_and_opts_out_by_name() {
+        let mut i = Inputs::serve_default();
+        assert!(EnvFlags::default().dec_fixed_cost, "on by default");
+        assert!(on(&report(&i), "dec_fixed_cost"));
+        i.env = EnvFlags::read(|n| (n == "INK_DEC_FIXED_COST").then(|| "0".to_string()));
+        assert_eq!(off(&report(&i), "dec_fixed_cost"), (OffKind::OptOut, "INK_DEC_FIXED_COST=0".into()));
+        assert!(report(&i).unaccepted(&Policy::default()).is_empty());
     }
 
     #[test]

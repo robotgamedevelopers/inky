@@ -80,6 +80,7 @@ const SNAPSHOT_FIELDS: &[&str] = &[
     "mixed_tail_plans_total",
     "messages_thinking_echoed_total",
     "moe_decode_rg_passes_total",
+    "mix_wave_dispatches_total",
     "prefill_span_keeps_total",
     "contended_prefill_host_wall_us_total",
     "contended_decode_host_wall_us_total",

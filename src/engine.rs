@@ -334,6 +334,34 @@ fn generic_moe_forced() -> bool {
     *FORCED.get_or_init(|| switches::env("INK_GENERIC_MOE"))
 }
 
+/// `INK_DEC_FIXED_COST` (on by default; `0` opts out): decode's fixed-cost cuts (#297). Several jobs of one mixer share
+/// one `k_mix_wave` dispatch; the sg4 dense decode GEMM runs the `k_gemm_dec_sg4*_4k` kernels (one 4 KiB weight tile,
+/// eight threadgroups per core) and a uniform multi-segment GEMM (fused QKV) takes the format-specialised kernel.
+/// Bit-identical to the opt-out (M5 logits hash at 1 and 24 lanes).
+pub(crate) fn dec_fixed_cost_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switches::env("INK_DEC_FIXED_COST"))
+}
+
+/// The sg4 dense decode GEMM for a dispatch whose segments are `wtype` when `uniform`: the 4 KiB-ring kernels of
+/// [`dec_fixed_cost_on`] (every segment sharing `wtype` takes the specialised one; the kernel selects its segment),
+/// else the 8 KiB-ring kernels of [`gemm_dec_sg4_kernel`] (one segment only).
+pub(crate) fn gemm_dec_sg4_kernel_for(wtype: u32, nseg: usize, uniform: bool, fixed_cost: bool) -> &'static str {
+    if !fixed_cost {
+        return gemm_dec_sg4_kernel(wtype, nseg == 1);
+    }
+    if !uniform {
+        return "k_gemm_dec_sg4_4k";
+    }
+    match wtype {
+        T_Q4_K => "k_gemm_dec_sg4_q4k_4k",
+        T_Q6_K => "k_gemm_dec_sg4_q6k_4k",
+        T_Q8_0 => "k_gemm_dec_sg4_q8_0_4k",
+        T_BF16 => "k_gemm_dec_sg4_bf16_4k",
+        _ => "k_gemm_dec_sg4_4k",
+    }
+}
+
 #[inline]
 pub(crate) fn gemm_dec_sg4_kernel(wtype: u32, single_seg: bool) -> &'static str {
     if !single_seg {
@@ -464,7 +492,7 @@ pub const KERNELS_NON_MPP: &[&str] = &[
     "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1",
     "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3",
     "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4",
-    "k_mix_b_id", "k_touch",
+    "k_mix_b_id", "k_mix_wave", "k_touch",
     "k_build_full_sketch_blk", "k_build_full_sketch_slots", "k_update_full_sketch_dec",
     "k_build_full_sketch_l2", "k_kvprep_l2_dec",
     "k_score_full_sketch_dec", "k_score_full_sketch_dec_1k", "k_score_full_sketch_dec_wide", "k_attn_sparse_dec",
@@ -528,6 +556,11 @@ pub const KERNELS: &[&str] = &[
     "k_gemm_dec_sg4_q6k",
     "k_gemm_dec_sg4_q8_0",
     "k_gemm_dec_sg4_bf16",
+    "k_gemm_dec_sg4_4k",
+    "k_gemm_dec_sg4_q4k_4k",
+    "k_gemm_dec_sg4_q6k_4k",
+    "k_gemm_dec_sg4_q8_0_4k",
+    "k_gemm_dec_sg4_bf16_4k",
     "k_gemm_bf16_dec",
     "k_moe_sg8",
     "k_moe_sg4",
@@ -584,6 +617,7 @@ pub const KERNELS: &[&str] = &[
     "k_mix_b_5_4",
     "k_mix_b_6_4",
     "k_mix_b_id",
+    "k_mix_wave",
     "k_touch",
     "k_build_full_sketch_blk",
     "k_build_full_sketch_slots",
@@ -2461,6 +2495,9 @@ pub struct Engine {
     /// Layer passes whose grouped MoE decode took the register-fed class-1 kernels (`/metrics`
     /// `moe_decode_rg_passes_total`).
     moe_rg_passes: Cell<u64>,
+    /// Mixer dispatches that ran several jobs as one `k_mix_wave` (`INK_DEC_FIXED_COST`; `/metrics`
+    /// `mix_wave_dispatches_total`).
+    pub(crate) mix_wave_dispatches: Cell<u64>,
     /// Prefill steps whose logits rows ran through one batched LM-head pass (`/metrics`
     /// `batched_span_logits_steps_total`).
     batched_logits_steps: Cell<u64>,
@@ -6372,14 +6409,27 @@ impl Engine {
             return;
         }
         if batch && fast_paths::batched_mix_gate(switches::env("INK_OLD_MIXB")).is_on() {
-            // independent jobs run concurrently (no barrier between them)
-            for j in jobs {
-                let j = MixJob { ntok: t as u32, ..*j };
-                let name = if j.q_off < 0 { "k_mix_b_id".to_string() } else { format!("k_mix_b_{}_{}", j.n_s, j.n_q) };
+            // Several jobs of one mix (the loop controllers' attention mix is two) share one dispatch.
+            // k_mix_wave runs the same specialized bodies; a job shape it does not have falls back to one launch each.
+            let wave = dec_fixed_cost_on()
+                && jobs.len() > 1
+                && jobs.iter().all(|j| j.q_off < 0 || ((1..=6).contains(&j.n_s) && matches!(j.n_q, 1 | 3 | 4)));
+            if wave {
+                let js: Vec<MixJob> = jobs.iter().map(|j| MixJob { ntok: t as u32, ..*j }).collect();
                 e.tag(cls);
-                e.pso(&self.gpu.pso(&name));
-                e.bytes(&j, 5);
-                e.dispatch((t.div_ceil(4), 1, 1), 128);
+                e.pso(&self.gpu.pso("k_mix_wave"));
+                e.bytes_slice(&js, 5);
+                e.dispatch((t.div_ceil(4), js.len(), 1), 128);
+                self.mix_wave_dispatches.set(self.mix_wave_dispatches.get() + 1);
+            } else {
+                for j in jobs {
+                    let j = MixJob { ntok: t as u32, ..*j };
+                    let name = if j.q_off < 0 { "k_mix_b_id".to_string() } else { format!("k_mix_b_{}_{}", j.n_s, j.n_q) };
+                    e.tag(cls);
+                    e.pso(&self.gpu.pso(&name));
+                    e.bytes(&j, 5);
+                    e.dispatch((t.div_ceil(4), 1, 1), 128);
+                }
             }
             e.barrier();
             return;
@@ -6674,7 +6724,8 @@ impl Engine {
         if t > 64 {
             self.go(e, cls, "k_gemm_dec_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256);
         } else {
-            let kname = gemm_dec_sg4_kernel(segs[0].wtype, segs.len() == 1);
+            let uniform = segs.iter().all(|sg| sg.wtype == segs[0].wtype);
+            let kname = gemm_dec_sg4_kernel_for(segs[0].wtype, segs.len(), uniform, dec_fixed_cost_on());
             self.go(e, cls, kname, &a, (1, tiles as usize, 1), 128);
         }
     }
@@ -7587,6 +7638,7 @@ impl Engine {
             test_decode_dispatches: Cell::new(0),
             test_mixed_dispatches: Cell::new(0),
             moe_rg_passes: Cell::new(0),
+            mix_wave_dispatches: Cell::new(0),
             batched_logits_steps: Cell::new(0),
             gpu,
             g,
