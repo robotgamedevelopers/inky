@@ -502,7 +502,7 @@ fn ink_mixed_steps(value: Result<String, std::env::VarError>) -> Result<bool, St
         "1" => Ok(true),
         _ => Err(format!("{name} must be 0 or 1")),
     };
-    Ok(ink_switch("INK_MIXED_STEPS", value, parse)?.unwrap_or(true))
+    Ok(ink_switch("INK_MIXED_STEPS", value, parse)?.unwrap_or(engine::switches::default_of("INK_MIXED_STEPS")))
 }
 
 /// Apply the internal experiment switches to parsed serve options, reading each variable through `read`.
