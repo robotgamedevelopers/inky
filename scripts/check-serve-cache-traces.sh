@@ -119,8 +119,9 @@ mutant raw-saved-tokens MixedCreditPressure serve/block_cache.rs \
 
 check production-host-trim '' ServeHostTrimTrace
 mutant host-trim-pool-bytes HostTrimSelection serve/block_cache.rs \
-    '.map(|(&sid, st)| self.host_eviction_rank(sid, st))' \
-    '.map(|(&sid, st)| self.eviction_rank(sid, st))' ServeHostTrimTrace
-mutant host-trim-external-owner HostTrimSelection serve/block_cache.rs \
-    'self.slot_held_only_by_starts(pools, kind, e, 0) || !entry_is_live_sealed(pools, kind, e)' \
-    'let _ = (pools, kind, e); true' ServeHostTrimTrace
+    '.map(|(&sid, st)| self.host_eviction_rank(sid, st, leased.contains(&sid)))' \
+    '.map(|(&sid, st)| self.eviction_rank(sid, st, leased.contains(&sid)))' ServeHostTrimTrace
+# A pinned, uncredited start has the least credit per byte; only the live key keeps it.
+mutant host-trim-ignores-live HostTrimSelection serve/block_cache.rs \
+    'live: self.tree.pin_count(sid) != 0,' \
+    'live: false,' ServeHostTrimTrace

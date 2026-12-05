@@ -118,7 +118,7 @@ impl Trace {
             ])
         }));
         let ranks = set(self.cache.starts.iter().map(|(&id, start)| {
-            let rank = self.cache.eviction_rank(id, start);
+            let rank = self.cache.eviction_rank(id, start, false); // no card lease in this replay
             let reuse = &start.reuse;
             format!(
                 "[id |-> {}, epoch |-> {}, cur |-> {}, prev |-> {}, born |-> {}, saved |-> {}, recent |-> {}, live |-> {}, bytes |-> {}, host |-> {}]",
@@ -271,31 +271,19 @@ pub(crate) fn generate(path: &std::path::Path) {
     std::fs::write(path, out).unwrap();
 }
 
-/// Replay a host-only trim with two independently protected starts and two idle
-/// starts whose credit densities order differently under host and pool pressure.
+/// Replay a host-only trim with one start a live lane pins and two idle starts whose
+/// credit densities order differently under host and pool pressure.
 pub(crate) fn generate_host_trim(path: &std::path::Path) {
     let mut cache = ServeBlockCache::new();
     let mut pools = BlockPools::with_capacities(6, 6, 1).unwrap();
     let mut table = BlockTable::new(4).unwrap();
     let mut lane = LaneBlockState::default();
-    let mut external = BlockTable::new(4).unwrap();
-    for (tag, blocks, binds, hold_external, keep_lane) in [
-        (1000, 1, 3, false, false),
-        (2000, 2, 2, false, false),
-        (3000, 1, 0, true, false),
-        (4000, 1, 0, false, true),
-    ] {
+    for (tag, blocks, binds, keep_lane) in [(1000, 1, 3, false), (2000, 2, 2, false), (4000, 1, 0, true)] {
         let end = blocks * BLOCK;
         let prompt: Vec<_> = (tag..=tag + end as u32).collect();
         lane.prompt_len = prompt.len();
         cache.ensure_span_blocks(&mut pools, &mut table, 0, end).unwrap();
         cache.finish_prefill_span(&mut pools, &mut table, &mut lane, &prompt, 0, end, || vec![0; 4096]);
-        if hold_external {
-            let tip = lane.sealed.last().unwrap();
-            for &(kind, bi, e) in &cache.starts[tip].entries {
-                external.fill(pools.of_mut(kind), bi, e.slot(), e.generation()).unwrap();
-            }
-        }
         if !keep_lane {
             cache.release_lane(&mut pools, &mut table, &mut lane);
         }
@@ -306,7 +294,7 @@ pub(crate) fn generate_host_trim(path: &std::path::Path) {
     }
 
     let before = set(cache.starts.iter().map(|(&id, st)| {
-        let rank = cache.host_eviction_rank(id, st);
+        let rank = cache.host_eviction_rank(id, st, false);
         let refs = set(st.entries.iter().map(|&(kind, _, e)| {
             let count = pools.of(kind).record(e.slot()).unwrap().refs();
             let from_starts = cache.starts.values().flat_map(|s| &s.entries)
@@ -321,7 +309,7 @@ pub(crate) fn generate_host_trim(path: &std::path::Path) {
     }));
     let cap = cache.retained_host_bytes() - 1;
     cache.set_max_retained_host_bytes(cap);
-    let selected = cache.first_eviction_victim(&pools, None).map_or(0, id_number);
+    let selected = cache.host_trim_victim(None).map_or(0, |(id, _)| id_number(id));
     cache.enforce_retained_host_budget(&mut pools, None);
     let survivors = set(cache.starts.keys().map(|&id| id_number(id).to_string()));
     let bytes_after = cache.retained_host_bytes();

@@ -35,18 +35,38 @@
 \* - `"no_hold"` (`CardStartLeaseNoHold.cfg`) -> violates `HeldLatestStartLeased`
 \* - `"no_refresh"` (`CardStartLeaseNoRefresh.cfg`) -> violates `ReleasedStartLeasedForWindow`
 \* - `"cancel_keeps"` (`CardStartLeaseCancelKeeps.cfg`) -> violates `CancelledCardNeverLeased`
+\* - `"credit_over_lease"` (`CardStartLeaseCreditOverLease.cfg`) -> violates `LeasedProtectedWhenUnleasedSuffices`
+\* - `"ignore_credit"` (`CardStartLeaseIgnoreCredit.cfg`) -> violates `RecentKeptOverStaleWhenUnleased`
+\* - `"supersede_latest"` (`CardStartLeaseSupersedeLatest.cfg`) -> violates `SupersededNeverLeased`
+\*
+\* Reuse ranking under the lease (`EvictionRank`, `INK_RETAIN_LRU=0`, the default):
+\* - `SavedCap = 0` with `Supersede = FALSE` (`CardStartLease.cfg` and the lease witnesses) is the lease model
+\*   alone, the same state graph as before ranking: no credit, grace never ends, so the rank is LRU. The ranking runs
+\*   on the smaller `CardStartLeaseRetention.cfg` instance and its witnesses.
+\* - Each start carries reuse credit `saved` (successful binds, capped at `SavedCap`; every start here is one slot,
+\*   so credit per byte is credit) and creation `grace` (a start a lane saved, until the next epoch). `AgeCredit` is
+\*   an epoch boundary: credit halves and grace ends (the Rust buckets rotate lazily to the same values).
+\* - The lease stays the outermost key: inside each lease tier a stale start (no credit, no grace) goes before a
+\*   recent one, then less credit, then LRU. So `LeasedProtectedWhenUnleasedSuffices` holds unchanged, and among
+\*   unleased starts a recent one is never evicted while a stale one is resident
+\*   (`RecentKeptOverStaleWhenUnleased`).
+\* - Superseded-start release (`release_superseded_turn_starts`, `ReleaseSuperseded`) drops an owner's prior-turn
+\*   starts whatever their credit; it never drops a leased start (`SupersededNeverLeased`), because a prior turn is
+\*   unleased the moment a newer one saves (`PriorTurnImmediatelyUnleased`).
 
 EXTENDS Integers, FiniteSets
 
-CONSTANTS Owners, PoolCap, LeaseTicks, MaxSteps, MaxClock, Bug
+CONSTANTS Owners, PoolCap, LeaseTicks, MaxSteps, MaxClock, SavedCap, Supersede, Bug
 
 ASSUME /\ Owners \subseteq Nat /\ 0 \in Owners /\ Owners \ {0} # {}
        /\ PoolCap \in Nat \ {0}
        /\ LeaseTicks \in Nat \ {0}
        /\ MaxSteps \in Nat \ {0}
        /\ MaxClock \in Nat \ {0}
+       /\ SavedCap \in Nat
+       /\ Supersede \in BOOLEAN
        /\ Bug \in {"none", "hard_pin", "ignore_lease", "keep_old_turns", "admit_strips", "lease_every",
-                  "no_hold", "no_refresh", "cancel_keeps"}
+                  "no_hold", "no_refresh", "cancel_keeps", "credit_over_lease", "ignore_credit", "supersede_latest"}
 
 Phases == {"anon", "every", "prompt", "turn_end"}
 LeasePhases == IF Bug = "lease_every" THEN {"every", "prompt", "turn_end"} ELSE {"prompt", "turn_end"}
@@ -57,7 +77,9 @@ StartRecords ==
      turn: 0..(2 * MaxSteps),
      used_at: 0..MaxClock,
      tick: 1..MaxSteps,
-     phase: Phases]
+     phase: Phases,
+     saved: 0..SavedCap,
+     grace: BOOLEAN]
 
 VARIABLES
     starts,
@@ -72,11 +94,14 @@ VARIABLES
     inflight,       \* id of the start each owner's in-flight lane holds (0: no lane in flight)
     relId,          \* ghost: the start the owner's last uncancelled release held
     relAt,          \* ghost: the clock at that release
-    cancelled       \* ghost: the owner's last release was a cancel and it has not been back since
+    cancelled,      \* ghost: the owner's last release was a cancel and it has not been back since
+    brokeRankOrder, \* ghost: an unleased recent start was evicted while an unleased stale one stayed
+    releasedLeased  \* ghost: superseded-start release dropped a leased start
 
 vars == <<starts, clock, nextTick, nextTurn, latestTurn, lastSavedTurn, openTurn, brokeTierOrder, falseExhausted,
-          inflight, relId, relAt, cancelled>>
+          inflight, relId, relAt, cancelled, brokeRankOrder, releasedLeased>>
 holdVars == <<inflight, relId, relAt, cancelled>>
+rankVars == <<brokeRankOrder, releasedLeased>>
 
 TypeOK ==
     /\ starts \subseteq StartRecords
@@ -93,6 +118,8 @@ TypeOK ==
     /\ relId \in [Owners -> 0..MaxSteps]
     /\ relAt \in [Owners -> 0..MaxClock]
     /\ cancelled \in [Owners -> BOOLEAN]
+    /\ brokeRankOrder \in BOOLEAN
+    /\ releasedLeased \in BOOLEAN
 
 Init ==
     /\ starts = {}
@@ -108,6 +135,8 @@ Init ==
     /\ relId = [o \in Owners |-> 0]
     /\ relAt = [o \in Owners |-> 0]
     /\ cancelled = [o \in Owners |-> FALSE]
+    /\ brokeRankOrder = FALSE
+    /\ releasedLeased = FALSE
 
 Held(st) == st.owner # 0 /\ st.id = inflight[st.owner] /\ Bug # "no_hold"
 
@@ -121,6 +150,9 @@ IsLeasedAt(st, lt, now) ==
 
 IsLeased(st) == IsLeasedAt(st, latestTurn, clock)
 
+\* A successful bind credits the start it binds (`record_prefix_reuse`).
+Credit(c) == IF c < SavedCap THEN c + 1 ELSE c
+
 UnleasedSet(ss, lt, now) == { s \in ss : ~IsLeasedAt(s, lt, now) }
 
 FreeSlots(ss) == PoolCap - Cardinality(ss)
@@ -131,14 +163,31 @@ EffectiveReclaimable(ss, lt, now) ==
     ELSE
         FreeSlots(ss) + Cardinality(ss)
 
+Recent(st) == st.saved > 0 \/ st.grace
+
+\* Inside one lease tier (`EvictionRank::compare`): stale before recent, less credit first, then LRU. Ticks are
+\* unique, so this is a strict total order. `"ignore_credit"` is plain LRU (`INK_RETAIN_LRU=1`).
+RankBefore(a, b) ==
+    IF Bug = "ignore_credit" THEN a.tick < b.tick
+    ELSE \/ (~Recent(a) /\ Recent(b))
+         \/ (Recent(a) = Recent(b) /\ a.saved < b.saved)
+         \/ (Recent(a) = Recent(b) /\ a.saved = b.saved /\ a.tick < b.tick)
+
 VictimBefore(a, b, lt, now) ==
     IF Bug = "ignore_lease" THEN
         a.tick < b.tick
+    ELSE IF Bug = "credit_over_lease" THEN
+        RankBefore(a, b)
     ELSE
         LET la == IsLeasedAt(a, lt, now)
             lb == IsLeasedAt(b, lt, now)
         IN \/ (~la /\ lb)
-           \/ (la = lb /\ a.tick < b.tick)
+           \/ (la = lb /\ RankBefore(a, b))
+
+\* Whether evicting `v` from `ss` breaks the ranked order among unleased starts.
+BreaksRank(v, ss, lt, now) ==
+    /\ ~IsLeasedAt(v, lt, now) /\ Recent(v)
+    /\ \E o \in ss : o # v /\ ~IsLeasedAt(o, lt, now) /\ ~Recent(o)
 
 IsBestVictim(v, ss, lt, now) ==
     /\ v \in ss
@@ -151,7 +200,8 @@ SaveAnonStart ==
            /\ UNCHANGED <<starts, clock, nextTick, nextTurn, latestTurn, lastSavedTurn, openTurn, brokeTierOrder>>
        ELSE
            LET newSt == [id |-> nextTick, owner |-> 0, turn |-> 0,
-                         used_at |-> 0, tick |-> nextTick, phase |-> "anon"]
+                         used_at |-> 0, tick |-> nextTick, phase |-> "anon",
+                         saved |-> 0, grace |-> TRUE]
            IN IF Cardinality(starts) < PoolCap THEN
                   /\ starts' = starts \cup {newSt}
                   /\ nextTick' = nextTick + 1
@@ -179,7 +229,9 @@ SaveEveryOnly(o) ==
                      turn |-> t,
                      used_at |-> IF bugLease THEN clock ELSE 0,
                      tick |-> nextTick,
-                     phase |-> "every"]
+                     phase |-> "every",
+                     saved |-> 0,
+                     grace |-> TRUE]
        IN IF EffectiveReclaimable(starts, lt, clock) = 0 THEN
               /\ falseExhausted' = (FreeSlots(starts) + Cardinality(starts) >= 1)
               /\ latestTurn' = lt
@@ -224,7 +276,8 @@ SaveCardPromptStart(o) ==
            lst == [lastSavedTurn EXCEPT ![o] = t]
            op  == [openTurn EXCEPT ![o] = t]
            newSt == [id |-> nextTick, owner |-> o, turn |-> t,
-                     used_at |-> clock, tick |-> nextTick, phase |-> "prompt"]
+                     used_at |-> clock, tick |-> nextTick, phase |-> "prompt",
+                     saved |-> 0, grace |-> TRUE]
        IN IF EffectiveReclaimable(starts, lt, clock) = 0 THEN
               /\ falseExhausted' = (FreeSlots(starts) + Cardinality(starts) >= 1)
               /\ latestTurn' = lt
@@ -261,7 +314,8 @@ SaveCardTurnEndStart(o) ==
     /\ LET t == openTurn[o]
            op == [openTurn EXCEPT ![o] = 0]
            newSt == [id |-> nextTick, owner |-> o, turn |-> t,
-                     used_at |-> clock, tick |-> nextTick, phase |-> "turn_end"]
+                     used_at |-> clock, tick |-> nextTick, phase |-> "turn_end",
+                     saved |-> 0, grace |-> TRUE]
        IN IF EffectiveReclaimable(starts, latestTurn, clock) = 0 THEN
               /\ falseExhausted' = (FreeSlots(starts) + Cardinality(starts) >= 1)
               /\ openTurn' = op
@@ -286,7 +340,7 @@ BindStart(o, s) ==
     /\ s \in starts
     /\ nextTick <= MaxSteps
     /\ IF o = 0 THEN
-           /\ starts' = (starts \ {s}) \cup {[s EXCEPT !.tick = nextTick]}
+           /\ starts' = (starts \ {s}) \cup {[s EXCEPT !.tick = nextTick, !.saved = Credit(@)]}
            /\ nextTick' = nextTick + 1
            /\ UNCHANGED <<clock, nextTurn, latestTurn, lastSavedTurn, openTurn, brokeTierOrder, falseExhausted>>
        ELSE IF Bug = "admit_strips" THEN
@@ -294,8 +348,8 @@ BindStart(o, s) ==
            /\ LET t == nextTurn
                   lt == [latestTurn EXCEPT ![o] = t]
                   updated == IF s.owner = o /\ s.phase \in LeasePhases
-                             THEN [s EXCEPT !.turn = t, !.used_at = clock, !.tick = nextTick]
-                             ELSE [s EXCEPT !.tick = nextTick]
+                             THEN [s EXCEPT !.turn = t, !.used_at = clock, !.tick = nextTick, !.saved = Credit(@)]
+                             ELSE [s EXCEPT !.tick = nextTick, !.saved = Credit(@)]
               IN /\ starts' = (starts \ {s}) \cup {updated}
                  /\ nextTick' = nextTick + 1
                  /\ nextTurn' = nextTurn + 1
@@ -308,8 +362,8 @@ BindStart(o, s) ==
                           /\ s.turn # 0
                           /\ s.turn = latestTurn[o]
                updated == IF refresh
-                          THEN [s EXCEPT !.used_at = clock, !.tick = nextTick]
-                          ELSE [s EXCEPT !.tick = nextTick]
+                          THEN [s EXCEPT !.used_at = clock, !.tick = nextTick, !.saved = Credit(@)]
+                          ELSE [s EXCEPT !.tick = nextTick, !.saved = Credit(@)]
            IN /\ starts' = (starts \ {s}) \cup {updated}
               /\ nextTick' = nextTick + 1
               /\ openTurn' = [openTurn EXCEPT ![o] = 0]
@@ -371,16 +425,47 @@ AdvanceClock ==
     /\ clock' = clock + 1
     /\ UNCHANGED <<starts, nextTick, nextTurn, latestTurn, lastSavedTurn, openTurn, brokeTierOrder, falseExhausted>>
 
+\* An epoch boundary (`REUSE_EPOCH_TICKS`): credit halves and creation grace ends.
+AgeCredit ==
+    /\ SavedCap > 0
+    /\ \E s \in starts : s.saved > 0 \/ s.grace
+    /\ starts' = { [s EXCEPT !.saved = @ \div 2, !.grace = FALSE] : s \in starts }
+    /\ UNCHANGED <<clock, nextTick, nextTurn, latestTurn, lastSavedTurn, openTurn, brokeTierOrder, falseExhausted>>
+
+\* `release_superseded_turn_starts`: when the owner's turn completes, its earlier turns' starts go, whatever their
+\* credit. `"supersede_latest"` also takes the latest turn's.
+ReleaseSuperseded(o) ==
+    /\ Supersede
+    /\ o \in Owners \ {0}
+    /\ LET gone == {s \in starts : /\ s.owner = o /\ s.turn # 0
+                                   /\ \/ s.turn < latestTurn[o]
+                                      \/ (Bug = "supersede_latest" /\ s.turn = latestTurn[o])}
+       IN /\ gone # {}
+          /\ starts' = starts \ gone
+          /\ releasedLeased' = (releasedLeased \/ \E s \in gone : IsLeased(s))
+    /\ UNCHANGED <<clock, nextTick, nextTurn, latestTurn, lastSavedTurn, openTurn, brokeTierOrder, falseExhausted,
+                   brokeRankOrder>>
+
+\* Starts an eviction step removed, and whether one of them broke the ranked order (checked against the lease state
+\* the step's victim choice used: `latestTurn'`, at the unchanged `clock`).
+Gone == {s \in starts : s.id \notin {t.id : t \in starts'}}
+Ranked(A) ==
+    /\ A
+    /\ brokeRankOrder' = (brokeRankOrder \/ \E v \in Gone : BreaksRank(v, starts, latestTurn', clock))
+    /\ UNCHANGED releasedLeased
+
 Next ==
-    \/ SaveAnonStart /\ UNCHANGED holdVars
-    \/ \E o \in Owners : SaveEveryOnly(o) /\ UNCHANGED holdVars
-    \/ \E o \in Owners \ {0} : AdmitNoSave(o) /\ UNCHANGED holdVars
-    \/ \E o \in Owners \ {0} : SaveCardPromptStartHeld(o)
-    \/ \E o \in Owners \ {0} : SaveCardTurnEndStart(o) /\ UNCHANGED holdVars
-    \/ \E o \in Owners, s \in starts : BindStartHeld(o, s)
-    \/ \E o \in Owners \ {0}, c \in BOOLEAN : ReleaseCard(o, c)
-    \/ DemandScratchSlot /\ UNCHANGED holdVars
-    \/ AdvanceClock /\ UNCHANGED holdVars
+    \/ Ranked(SaveAnonStart /\ UNCHANGED holdVars)
+    \/ Ranked(\E o \in Owners : SaveEveryOnly(o) /\ UNCHANGED holdVars)
+    \/ Ranked(\E o \in Owners \ {0} : AdmitNoSave(o) /\ UNCHANGED holdVars)
+    \/ Ranked(\E o \in Owners \ {0} : SaveCardPromptStartHeld(o))
+    \/ Ranked(\E o \in Owners \ {0} : SaveCardTurnEndStart(o) /\ UNCHANGED holdVars)
+    \/ Ranked(\E o \in Owners, s \in starts : BindStartHeld(o, s))
+    \/ Ranked(\E o \in Owners \ {0}, c \in BOOLEAN : ReleaseCard(o, c))
+    \/ Ranked(DemandScratchSlot /\ UNCHANGED holdVars)
+    \/ Ranked(AdvanceClock /\ UNCHANGED holdVars)
+    \/ Ranked(AgeCredit /\ UNCHANGED holdVars)
+    \/ \E o \in Owners \ {0} : ReleaseSuperseded(o) /\ UNCHANGED holdVars
 
 Spec == Init /\ [][Next]_vars
 
@@ -435,4 +520,8 @@ ReleasedStartLeasedForWindow ==
 
 CancelledCardNeverLeased ==
     \A s \in starts : (s.owner # 0 /\ cancelled[s.owner]) => ~IsLeased(s)
+
+RecentKeptOverStaleWhenUnleased == ~brokeRankOrder
+
+SupersededNeverLeased == ~releasedLeased
 =============================================================================

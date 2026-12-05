@@ -68,7 +68,7 @@ ASSUME
            "unconditional_share",
            "evict_reused",
            "no_start_grace",
-           "host_trim_live"
+           "evict_live"
        }
 
 \* Default false so existing atomic-restore configs keep identical state graphs;
@@ -659,14 +659,16 @@ StateMemPressure ==
                 /\ ~StateInMem(<<lanePrefix[l], lanePos[l]>>))
        \/ (SteppableReady # {} /\ StateMemUsed + SumBy(SteppableReady, NewStateMemNeedMap) > StateMemBudget)
 
-\* Resident-start eviction when a new checkpoint needs memory. Pins and active restore
-\* exclusions apply before ranking. Disk reclamation remains a separate transition.
+\* Resident-start eviction when a new checkpoint needs memory (`select_eviction_victims`): a start a live lane
+\* still holds, or one with no slot an eviction could free, is not a candidate; pins and active restore exclusions
+\* apply before ranking. The card lease (an outer key above this rank) is modelled in CardStartLease.tla. Disk
+\* reclamation remains a separate transition.
 LivePrefix(pk) == \E l \in {q \in Lanes : laneState[q] \in MemHoldingStates} : lanePrefix[l] = pk[1] /\ lanePos[l] >= pk[2]
 CanFreeSlot(pk) == \E b \in startPoints[pk].full \cup startPoints[pk].win :
     InMemory(b) /\ LaneReferrers(b) = {}
 ResidentCandidates == {pk \in ColdMemStates :
     startPoints[pk].stateTier = "memory" /\
-    (Bug = "host_trim_live" \/ (~LivePrefix(pk) /\ CanFreeSlot(pk))) /\
+    (Bug = "evict_live" \/ (~LivePrefix(pk) /\ CanFreeSlot(pk))) /\
     ((startPoints[pk].full \cup startPoints[pk].win) \cap stepIO) = {}}
 \* One fixed state unit, one per token, and one per referenced block (shared blocks charged in full).
 StartBytes(pk) == 1 + pk[2] + Cardinality(startPoints[pk].full) + Cardinality(startPoints[pk].win)
@@ -708,10 +710,10 @@ EvictRetainedStart ==
                    reservation, admitBudget, waitTicks, ghostBypass, queueSeq,
                    stepActive, stepLanes, stepSpan, stepPins, stepIO, gpuDone, restoreIO>>
 
-HostTrimProtectsLive ==
+PressureEvictProtectsLive ==
     EvictRetainedStart => \A pk \in DOMAIN startPoints :
         (startPoints[pk].kept /\ (LivePrefix(pk) \/ ~CanFreeSlot(pk))) => startPoints'[pk].kept
-ActionHostTrimProtectsLive == [][HostTrimProtectsLive]_vars
+ActionPressureEvictProtectsLive == [][PressureEvictProtectsLive]_vars
 
 KeepReusedBeforeOneOff ==
     EvictRetainedStart =>

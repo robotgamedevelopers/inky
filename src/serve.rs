@@ -7557,6 +7557,7 @@ fn fast_path_startup(
         mixed_steps: o.mixed_steps,
         spec_verify: o.dspark.is_some() || o.prompt_lookup,
         echo_thinking: o.echo_thinking,
+        retain_lru: o.retain_lru,
     };
     fast_path_verdict(&crate::engine::fast_paths::report(&inputs), get)
 }
