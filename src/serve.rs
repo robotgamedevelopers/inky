@@ -164,7 +164,7 @@ pub struct ServeOpts {
     /// default on, `INK_MIXED_STEPS=0` opts out)
     pub mixed_steps: bool,
     /// render inky's own signed thinking blocks back into a `/v1/messages` prompt (`INK_MESSAGES_ECHO_THINKING`,
-    /// internal switch; default on, `0` opts out)
+    /// internal switch; default off, `1` opts in)
     pub echo_thinking: bool,
 }
 
@@ -11257,8 +11257,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         eprintln!("[serve] mixed prefill+decode steps off (INK_MIXED_STEPS=0)");
     }
     messages::ECHO_THINKING.store(o.echo_thinking, std::sync::atomic::Ordering::Relaxed);
-    if !o.echo_thinking {
-        eprintln!("[serve] /v1/messages drops sent thinking blocks (INK_MESSAGES_ECHO_THINKING=0)");
+    if o.echo_thinking {
+        eprintln!("[serve] /v1/messages renders inky's own thinking back into the prompt (INK_MESSAGES_ECHO_THINKING=1)");
     }
     scheduler_with_mixed(
         &eng,
@@ -15331,7 +15331,7 @@ mod tests {
         assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["on"], false);
         assert_eq!(h["fast_paths"]["paths"]["sparse_topk"]["kind"], "mode");
         assert_eq!(h["fast_paths"]["paths"]["tc_prefill_attn"]["on"], false);
-        assert_eq!(h["fast_paths"]["unaccepted"], json!(["tc_prefill_attn", "tc_decode_attn", "sparse_topk", "sparse_prefill"]));
+        assert_eq!(h["fast_paths"]["unaccepted"], json!(["tc_prefill_attn", "tc_decode_attn", "sparse_topk"]));
         assert_eq!(h["fast_paths"]["require"], false);
     }
 

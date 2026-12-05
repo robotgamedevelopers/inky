@@ -509,9 +509,10 @@ fn ink_mixed_steps(value: Result<String, std::env::VarError>) -> Result<bool, St
     Ok(ink_switch("INK_MIXED_STEPS", value, parse)?.unwrap_or(engine::switches::default_of("INK_MIXED_STEPS")))
 }
 
-/// `INK_MESSAGES_ECHO_THINKING`: internal switch (AGENTS.md rule 2). Unset or 1: a thinking block inky signed,
-/// sent back with its text unchanged, is rendered into the next `/v1/messages` prompt (the default, so the lane's
-/// kept K/V of the previous reply is reused); 0: every thinking block in a sent history is dropped.
+/// `INK_MESSAGES_ECHO_THINKING`: internal switch (AGENTS.md rule 2). 1: a thinking block inky signed, sent back with
+/// its text unchanged, is rendered into the next `/v1/messages` prompt; unset or 0 (the default): every thinking block
+/// in a sent history is dropped. Off by default after a matched M5 pair showed cost and no benefit
+/// (`fast_paths::MESSAGES_ECHO_THINKING_DEFAULT_OFF`).
 fn ink_messages_echo_thinking(value: Result<String, std::env::VarError>) -> Result<bool, String> {
     let parse = |name: &str, value: &str| match value {
         "0" => Ok(false),
@@ -859,7 +860,7 @@ fn parse_serve(
         queue_wait: serve::DEFAULT_QUEUE_WAIT_TIMEOUT,
         gpu_step_timeout: serve::DEFAULT_GPU_STEP_TIMEOUT,
         mixed_steps: true,
-        echo_thinking: true,
+        echo_thinking: false,
     };
     let mut bind = "127.0.0.1:8090";
     let mut allow_unauthenticated = false;
@@ -1970,13 +1971,16 @@ mod cli_tests {
 
 
     #[test]
-    fn ink_messages_echo_thinking_defaults_on_and_0_opts_out() {
+    fn ink_messages_echo_thinking_defaults_off_and_1_opts_in() {
         let mut o = serve_args(&[]).unwrap();
         apply_ink_switches(&mut o, |_| unset()).unwrap();
-        assert!(o.echo_thinking, "INK_MESSAGES_ECHO_THINKING defaults to on");
+        assert!(!o.echo_thinking, "INK_MESSAGES_ECHO_THINKING defaults to off");
         let mut o0 = serve_args(&[]).unwrap();
         apply_ink_switches(&mut o0, |name| if name == "INK_MESSAGES_ECHO_THINKING" { set("0") } else { unset() }).unwrap();
         assert!(!o0.echo_thinking);
+        let mut o1 = serve_args(&[]).unwrap();
+        apply_ink_switches(&mut o1, |name| if name == "INK_MESSAGES_ECHO_THINKING" { set("1") } else { unset() }).unwrap();
+        assert!(o1.echo_thinking, "=1 opts in");
         let mut ob = serve_args(&[]).unwrap();
         let err = apply_ink_switches(&mut ob, |name| if name == "INK_MESSAGES_ECHO_THINKING" { set("yes") } else { unset() });
         assert_eq!(err.err().as_deref(), Some("INK_MESSAGES_ECHO_THINKING must be 0 or 1"));
