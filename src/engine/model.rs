@@ -318,6 +318,8 @@ impl PreparedModel {
             test_verify_dispatches: Cell::new(0),
             #[cfg(test)]
             test_decode_dispatches: Cell::new(0),
+            #[cfg(test)]
+            test_mixed_dispatches: Cell::new(0),
         };
         eng.ensure_batch(64);
         let layout_ok = !eng.hgemm || eng.layout_ok();

@@ -2363,6 +2363,11 @@ pub enum ServeStepPlan {
     Decode(Vec<usize>),
     /// Chunked prefill spans `(lane_idx, p0, len)` up to `step_token_budget`.
     Prefill(Vec<(usize, usize, usize)>),
+    /// Mixed step: leading 1-token decode lanes `0..decode.len()` riding alongside chunked prefill spans.
+    Mixed {
+        decode: Vec<usize>,
+        prefill: Vec<(usize, usize, usize)>,
+    },
 }
 
 /// Largest wall time, in microseconds, that one step may charge to the prefill share.
@@ -2462,6 +2467,8 @@ pub struct ServeStepPlanner {
     owed_seq: u64,
     /// Lanes `unserve` marked in the step being executed.
     unserved_now: Vec<bool>,
+    /// Lanes planned as decode rows in the step being executed.
+    in_step_decode: Vec<bool>,
     /// Class of the step being executed, contended or not.
     step_class: Option<StepClass>,
     defer_stats: DeferStats,
@@ -2476,6 +2483,8 @@ pub struct ServeStepPlanner {
     pending: Option<StepClass>,
     /// The pending step was chosen by the ceiling `W` against the share.
     pending_forced: bool,
+    /// Default mixed-step eligibility (`INK_MIXED_STEPS=1`); per-step callers may also override via `plan_step`.
+    mixed_steps: bool,
     stats: ShareStats,
     /// Runnable lanes the last plan passed over, and why (buffer reused across steps).
     skips: Vec<(usize, PlanSkip)>,
@@ -2490,6 +2499,7 @@ impl ServeStepPlanner {
             owed: vec![0; nlanes],
             owed_seq: 0,
             unserved_now: vec![false; nlanes],
+            in_step_decode: vec![false; nlanes],
             step_class: None,
             defer_stats: DeferStats::default(),
             in_step: Vec::new(),
@@ -2498,9 +2508,20 @@ impl ServeStepPlanner {
             credit: 0,
             pending: None,
             pending_forced: false,
+            mixed_steps: false,
             stats: ShareStats::default(),
             skips: Vec::new(),
         }
+    }
+
+    /// Enable or disable mixed prefill + decode step planning (`INK_MIXED_STEPS`).
+    pub fn with_mixed_steps(mut self, enabled: bool) -> Self {
+        self.mixed_steps = enabled;
+        self
+    }
+
+    pub fn mixed_steps(&self) -> bool {
+        self.mixed_steps
     }
 
     /// Give prefill `percent` of GPU wall time while decoders are also runnable. `0` keeps
@@ -2651,10 +2672,10 @@ impl ServeStepPlanner {
             self.owed_seq += 1;
             self.owed[lane] = self.owed_seq;
         }
-        match self.step_class {
-            Some(StepClass::Prefill) => self.defer_stats.unserved_prefill += 1,
-            Some(StepClass::Decode) => self.defer_stats.unserved_decode += 1,
-            None => {}
+        if self.in_step_decode[lane] {
+            self.defer_stats.unserved_decode += 1;
+        } else if self.step_class.is_some() {
+            self.defer_stats.unserved_prefill += 1;
         }
     }
 
@@ -2753,6 +2774,19 @@ impl ServeStepPlanner {
         block_align: usize,
         contended_prefill_limit: usize,
     ) -> (Option<ServeStepPlan>, usize) {
+        self.plan_step(inputs, step_token_budget, block_align, contended_prefill_limit, self.mixed_steps)
+    }
+
+    /// Plan one step with explicit per-step `allow_mixed` eligibility (false when `INK_MIXED_STEPS=0`,
+    /// DSpark is active, or a runnable lane uses LoopCD).
+    pub(crate) fn plan_step(
+        &mut self,
+        inputs: &[ServeLaneInput],
+        step_token_budget: usize,
+        block_align: usize,
+        contended_prefill_limit: usize,
+        allow_mixed: bool,
+    ) -> (Option<ServeStepPlan>, usize) {
         debug_assert!(self.in_step.is_empty(), "previous step must complete before planning next");
         let need_dec: Vec<usize> = inputs
             .iter()
@@ -2826,12 +2860,107 @@ impl ServeStepPlanner {
             (None, None) => return (None, step_token_budget),
         };
 
-        // Keep at least one token per runnable lane when the incoming budget permits it:
-        // the bypass-ceiling reservation needs that floor. Only shorten a contended prefill.
-        let budget = if !choose_decode && !need_dec.is_empty() {
-            step_token_budget.min(contended_prefill_limit.max(need_dec.len() + need_pf.len()))
+        // Largest span that ends on a block boundary, or the prompt's final tail.
+        // A start inside a block stops at the next boundary and does not run past it.
+        fn aligned_span(n_past: usize, pf_end: usize, max_tokens: usize, align: usize) -> Option<usize> {
+            let rem = pf_end.saturating_sub(n_past);
+            if rem == 0 || max_tokens == 0 || align == 0 {
+                return None;
+            }
+            let mis = n_past % align;
+            if mis != 0 {
+                let dist = align - mis;
+                if rem <= dist {
+                    return (rem <= max_tokens).then_some(rem);
+                }
+                return (dist <= max_tokens).then_some(dist);
+            }
+            if rem <= max_tokens {
+                return Some(rem);
+            }
+            let t = max_tokens.min(rem) / align * align;
+            (t >= align).then_some(t)
+        }
+
+        let mut pf = need_pf.clone();
+        // Longest-waiting (and ceiling >= W) prefill lanes first; equal-age ties go to owed lanes.
+        pf.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), self.owed_rank(i), i));
+
+        let first_pf_min = if !choose_decode && allow_mixed && !need_dec.is_empty() && !pf.is_empty() {
+            let inp0 = inputs[pf[0]];
+            if block_align > 0 {
+                aligned_span(inp0.n_past, inp0.pf_end, block_align, block_align).unwrap_or(1)
+            } else {
+                1
+            }
         } else {
-            step_token_budget
+            0
+        };
+        let run_mixed = first_pf_min > 0 && step_token_budget > first_pf_min;
+
+        let mut mixed_dec_chosen: Vec<usize> = Vec::new();
+        let (unserved_max_dec_w, budget, effective_budget) = if run_mixed {
+            let mixed_pending = None;
+            self.pending = mixed_pending;
+            self.pending_forced = false;
+
+            let mut dec = need_dec.clone();
+            dec.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), self.owed_rank(i), i));
+            let dec_cap = step_token_budget - first_pf_min;
+            let n_dec_take = dec.len().min(dec_cap);
+            mixed_dec_chosen.extend_from_slice(&dec[..n_dec_take]);
+            let unserved_dec = &dec[n_dec_take..];
+            let unserved_w = unserved_dec.iter().map(|&i| self.wait_ticks[i]).max();
+
+            let reserve_at = if unserved_w.is_some_and(|dw| dw + 1 >= self.max_bypass) {
+                self.max_bypass - 1
+            } else {
+                self.max_bypass
+            };
+            let urgent_pf_tokens: usize = pf
+                .iter()
+                .filter(|&&i| self.wait_ticks[i] >= reserve_at)
+                .map(|&i| {
+                    if block_align > 0 {
+                        aligned_span(inputs[i].n_past, inputs[i].pf_end, block_align, block_align).unwrap_or(1)
+                    } else {
+                        1
+                    }
+                })
+                .sum();
+            let raw_room = step_token_budget - mixed_dec_chosen.len();
+            let pf_b = raw_room.min(contended_prefill_limit.max(urgent_pf_tokens).max(first_pf_min));
+            (unserved_w, pf_b, mixed_dec_chosen.len() + pf_b)
+        } else {
+            // Keep at least one token per runnable lane when the incoming budget permits it:
+            // the bypass-ceiling reservation needs that floor. Under `mixed_steps`, a dynamic
+            // homogeneous fallback step (`allow_mixed == false`) also lifts `contended_prefill_limit`
+            // for urgent prefillers (`ServeMixedStepDyn4.cfg`).
+            let b = if !choose_decode && !need_dec.is_empty() {
+                let urgent_floor = if self.mixed_steps {
+                    let reserve_at = if max_dec_w.is_some_and(|dw| dw + 1 >= self.max_bypass) {
+                        self.max_bypass - 1
+                    } else {
+                        self.max_bypass
+                    };
+                    pf.iter()
+                        .filter(|&&i| self.wait_ticks[i] >= reserve_at)
+                        .map(|&i| {
+                            if block_align > 0 {
+                                aligned_span(inputs[i].n_past, inputs[i].pf_end, block_align, block_align).unwrap_or(1)
+                            } else {
+                                1
+                            }
+                        })
+                        .sum()
+                } else {
+                    0
+                };
+                step_token_budget.min(contended_prefill_limit.max(need_dec.len() + need_pf.len()).max(urgent_floor))
+            } else {
+                step_token_budget
+            };
+            (max_dec_w, b, b)
         };
 
         let (mut plan, chosen): (ServeStepPlan, Vec<usize>) = if choose_decode {
@@ -2841,36 +2970,12 @@ impl ServeStepPlanner {
             dec.truncate(cap);
             (ServeStepPlan::Decode(dec.clone()), dec)
         } else {
-            let mut pf = need_pf.clone();
-            // Longest-waiting (and ceiling >= W) prefill lanes first; equal-age ties go to owed lanes.
-            pf.sort_by_key(|&i| (std::cmp::Reverse(self.wait_ticks[i]), self.owed_rank(i), i));
-            // Largest span that ends on a block boundary, or the prompt's final tail.
-            // A start inside a block stops at the next boundary and does not run past it.
-            fn aligned_span(n_past: usize, pf_end: usize, max_tokens: usize, align: usize) -> Option<usize> {
-                let rem = pf_end.saturating_sub(n_past);
-                if rem == 0 || max_tokens == 0 || align == 0 {
-                    return None;
-                }
-                let mis = n_past % align;
-                if mis != 0 {
-                    let dist = align - mis;
-                    if rem <= dist {
-                        return (rem <= max_tokens).then_some(rem);
-                    }
-                    return (dist <= max_tokens).then_some(dist);
-                }
-                if rem <= max_tokens {
-                    return Some(rem);
-                }
-                let t = max_tokens.min(rem) / align * align;
-                (t >= align).then_some(t)
-            }
             let mut spans = Vec::new();
             let mut chosen = Vec::new();
             // The prefillers this step owes a span: at W, and at W - 1 when a decoder is at
             // W - 1 (it reaches W in this step and runs next). `pf` is oldest first, so they
             // are its first `ceiling_cnt` lanes.
-            let reserve_at = match max_dec_w {
+            let reserve_at = match unserved_max_dec_w {
                 Some(dw) if dw + 1 >= self.max_bypass => self.max_bypass - 1,
                 _ => self.max_bypass,
             };
@@ -2942,48 +3047,111 @@ impl ServeStepPlanner {
                     left -= t;
                 }
             }
-            (ServeStepPlan::Prefill(spans), chosen)
+            if run_mixed {
+                let mut all_chosen = Vec::with_capacity(mixed_dec_chosen.len() + chosen.len());
+                all_chosen.extend_from_slice(&mixed_dec_chosen);
+                all_chosen.extend_from_slice(&chosen);
+                (
+                    ServeStepPlan::Mixed {
+                        decode: mixed_dec_chosen,
+                        prefill: spans,
+                    },
+                    all_chosen,
+                )
+            } else {
+                (ServeStepPlan::Prefill(spans), chosen)
+            }
         };
 
+        // The lanes, their spans and every counter are decided. Only the order they are listed in
+        // changes: serve allocates blocks in it, and a lane it left unserved before goes first.
+        let age_tie_won = match &plan {
+            ServeStepPlan::Decode(lanes) => lanes.iter().any(|&i| {
+                self.owed[i] != 0
+                    && need_dec.iter().any(|&j| {
+                        self.wait_ticks[j] == self.wait_ticks[i] && j < i && self.owed_rank(i) < self.owed_rank(j)
+                    })
+            }),
+            ServeStepPlan::Prefill(spans) => spans.iter().any(|&(i, _, _)| {
+                self.owed[i] != 0
+                    && need_pf.iter().any(|&j| {
+                        self.wait_ticks[j] == self.wait_ticks[i] && j < i && self.owed_rank(i) < self.owed_rank(j)
+                    })
+            }),
+            ServeStepPlan::Mixed { decode, prefill } => {
+                decode.iter().any(|&i| {
+                    self.owed[i] != 0
+                        && need_dec.iter().any(|&j| {
+                            self.wait_ticks[j] == self.wait_ticks[i] && j < i && self.owed_rank(i) < self.owed_rank(j)
+                        })
+                }) || prefill.iter().any(|&(i, _, _)| {
+                    self.owed[i] != 0
+                        && need_pf.iter().any(|&j| {
+                            self.wait_ticks[j] == self.wait_ticks[i] && j < i && self.owed_rank(i) < self.owed_rank(j)
+                        })
+                })
+            }
+        };
         let chosen_set: BTreeSet<usize> = chosen.iter().copied().collect();
         for &i in &chosen {
             self.states[i] = LaneState::InStep;
             self.wait_ticks[i] = 0;
         }
-        // The lanes, their spans and every counter are decided. Only the order they are listed in
-        // changes: serve allocates blocks in it, and a lane it left unserved before goes first.
-        let (same, other) = if choose_decode { (&need_dec, &need_pf) } else { (&need_pf, &need_dec) };
-        let age_tie_won = chosen.iter().any(|&i| {
-            self.owed[i] != 0
-                && same.iter().any(|&j| {
-                    self.wait_ticks[j] == self.wait_ticks[i] && j < i && self.owed_rank(i) < self.owed_rank(j)
-                })
-        });
         let reordered = match &mut plan {
-            ServeStepPlan::Decode(lanes) => Self::owed_first(&self.owed, lanes, |&i| i),
+            ServeStepPlan::Decode(lanes) => {
+                for &i in lanes.iter() {
+                    self.in_step_decode[i] = true;
+                }
+                Self::owed_first(&self.owed, lanes, |&i| i)
+            }
             ServeStepPlan::Prefill(spans) => Self::owed_first(&self.owed, spans, |&(i, _, _)| i),
+            ServeStepPlan::Mixed { decode, prefill } => {
+                for &i in decode.iter() {
+                    self.in_step_decode[i] = true;
+                }
+                Self::owed_first(&self.owed, decode, |&i| i)
+                    | Self::owed_first(&self.owed, prefill, |&(i, _, _)| i)
+            }
         };
         if age_tie_won || reordered {
             self.defer_stats.owed_first_plans += 1;
         }
         self.step_class = Some(if choose_decode { StepClass::Decode } else { StepClass::Prefill });
-        // Same-class lanes left out ran out of room: the prefill cap when it shortened this step.
-        let room = if !choose_decode && budget < step_token_budget { PlanSkip::PrefillCap } else { PlanSkip::Budget };
-        for &i in same {
-            if !chosen_set.contains(&i) {
-                self.skips.push((i, room));
+        if run_mixed {
+            // Both classes ran in this mixed step: unchosen decoders ran out of `step_token_budget`,
+            // and unchosen prefillers ran out of `contended_prefill_limit` (`PrefillCap`) or `step_token_budget` (`Budget`).
+            for &i in &need_dec {
+                if !chosen_set.contains(&i) {
+                    self.skips.push((i, PlanSkip::Budget));
+                }
+            }
+            let pf_room = if effective_budget < step_token_budget { PlanSkip::PrefillCap } else { PlanSkip::Budget };
+            for &i in &need_pf {
+                if !chosen_set.contains(&i) {
+                    self.skips.push((i, pf_room));
+                }
+            }
+        } else {
+            // Same-class lanes left out ran out of room: the prefill cap when it shortened this step.
+            let room = if !choose_decode && budget < step_token_budget { PlanSkip::PrefillCap } else { PlanSkip::Budget };
+            let (same, other) = if choose_decode { (&need_dec, &need_pf) } else { (&need_pf, &need_dec) };
+            for &i in same {
+                if !chosen_set.contains(&i) {
+                    self.skips.push((i, room));
+                }
+            }
+            for &i in other {
+                self.skips.push((i, other_class));
             }
         }
-        for &i in other {
-            self.skips.push((i, other_class));
-        }
+        debug_assert_eq!(chosen.len() + self.skips.len(), need_dec.len() + need_pf.len());
         for &i in need_dec.iter().chain(&need_pf) {
             if !chosen_set.contains(&i) {
                 self.wait_ticks[i] = self.wait_ticks[i].saturating_add(1);
             }
         }
         self.in_step = chosen;
-        (Some(plan), budget)
+        (Some(plan), effective_budget)
     }
 
     /// Complete the in-flight GPU step: surviving `InStep` lanes return to `Ready`, while
@@ -2995,6 +3163,7 @@ impl ServeStepPlanner {
         for l in self.in_step.drain(..) {
             // A lane the step served is no longer owed; one `unserve` marked keeps its place in line.
             let unserved = std::mem::take(&mut self.unserved_now[l]);
+            self.in_step_decode[l] = false;
             if self.states[l] == LaneState::Cancelling {
                 self.states[l] = LaneState::Cancelled;
                 self.wait_ticks[l] = 0;

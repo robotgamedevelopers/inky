@@ -53,6 +53,7 @@ pub(super) fn record(
     inputs: &[ServeLaneInput],
     (step_budget, prefill_cap, budget): (usize, usize, usize),
     align: usize,
+    allow_mixed: bool,
     before: &Before,
     plan: Option<&ServeStepPlan>,
 ) {
@@ -81,6 +82,15 @@ pub(super) fn record(
             }
             "prefill"
         }
+        Some(ServeStepPlan::Mixed { decode, prefill }) => {
+            for &i in decode {
+                select(i, inputs[i].n_past, 1);
+            }
+            for &(i, p0, len) in prefill {
+                select(i, p0, len);
+            }
+            "mixed"
+        }
     };
     let runnable: Vec<_> = inputs.iter().map(|i| i.runnable).collect();
     let pending: Vec<_> = inputs.iter().map(|i| i.has_pending_decode).collect();
@@ -91,7 +101,8 @@ pub(super) fn record(
     // All interpolated arrays contain integers or booleans. Keep this gate usable with rustc alone.
     push(|seq| {
         format!(
-            r#"{{"version":4,"kind":"plan","seq":{seq},"runnable":{runnable:?},"pending":{pending:?},"pos":{pos:?},"endPos":{end:?},"before":{ages:?},"after":{after:?},"starts":{starts:?},"spans":{spans:?},"mode":"{mode}","stepBudget":{step_budget},"prefillCap":{prefill_cap},"budget":{budget},"align":{align},"ceiling":{},"share":{},"credit":{},"creditAfter":{},"cls":"{}"}}"#,
+            r#"{{"version":5,"kind":"plan","seq":{seq},"runnable":{runnable:?},"pending":{pending:?},"pos":{pos:?},"endPos":{end:?},"before":{ages:?},"after":{after:?},"starts":{starts:?},"spans":{spans:?},"mode":"{mode}","stepBudget":{step_budget},"prefillCap":{prefill_cap},"mixed":{allow_mixed},"mixedSteps":{},"budget":{budget},"align":{align},"ceiling":{},"share":{},"credit":{},"creditAfter":{},"cls":"{}"}}"#,
+            planner.mixed_steps(),
             planner.max_bypass(),
             planner.prefill_share(),
             before.credit,
@@ -108,7 +119,7 @@ pub(super) fn record_charge(
 ) {
     push(|seq| {
         format!(
-            r#"{{"version":4,"kind":"charge","seq":{seq},"share":{},"cls":"{}","elapsed":{elapsed_us},"credit":{credit},"creditAfter":{},"cap":{}}}"#,
+            r#"{{"version":5,"kind":"charge","seq":{seq},"share":{},"cls":"{}","elapsed":{elapsed_us},"credit":{credit},"creditAfter":{},"cap":{}}}"#,
             planner.prefill_share(),
             class_name(class),
             planner.credit(),
@@ -243,6 +254,7 @@ fn walk(mut seed: u64) -> Vec<String> {
                     }
                     Some(cost(20_000, 250, tokens))
                 }
+                Some(ServeStepPlan::Mixed { .. }) => unreachable!("walk keeps mixed_steps false"),
                 None => None,
             };
             if let Some(us) = elapsed.filter(|_| next() % 10 != 0) {
@@ -309,6 +321,7 @@ fn arrivals(budget: usize) -> Vec<String> {
                     }
                     1_000
                 }
+                Some(ServeStepPlan::Mixed { .. }) => unreachable!("arrivals keeps mixed_steps false"),
                 None => unreachable!("lanes 0 and 1 are always runnable"),
             };
             charge(&mut planner, Duration::from_micros(elapsed));
@@ -389,9 +402,94 @@ fn ceiling() -> Vec<String> {
                     }
                     20_000
                 }
+                Some(ServeStepPlan::Mixed { .. }) => unreachable!("ceiling keeps mixed_steps false"),
                 None => unreachable!("the decoder is always runnable"),
             };
             charge(&mut planner, Duration::from_micros(elapsed));
+            planner.complete_step();
+        }
+    })
+}
+
+const MIXED_SEED: u64 = u64::MAX - 2;
+
+/// 26-lane mixed-step trace (`2` active decoders + `24` standing `64`-token prefillers)
+/// under `INK_PREFILL_STEP_CAP = 64`, including ceiling-lift at `W = 16`, 1-token prefill
+/// tails, dynamic homogeneous fallback (`allow_mixed = false` on ticks `40..48`), and drain.
+fn mixed_walk() -> Vec<String> {
+    use super::step::{charge, plan_with_mixed, SERVE_PREFILL_SHARE, SERVE_STEP_MAX_BYPASS};
+    use std::time::Duration;
+    const LANES: usize = 26;
+    const ALIGN: usize = 64;
+    const CAP: usize = 64;
+    capture(|| {
+        let mut planner = ServeStepPlanner::new(LANES, SERVE_STEP_MAX_BYPASS)
+            .with_prefill_share(SERVE_PREFILL_SHARE)
+            .with_mixed_steps(true);
+        let mut inputs = [ServeLaneInput {
+            runnable: true,
+            n_past: 0,
+            pf_end: 8192,
+            has_pending_decode: false,
+        }; LANES];
+        inputs[0] = ServeLaneInput { runnable: true, n_past: 128, pf_end: 128, has_pending_decode: true };
+        inputs[1] = ServeLaneInput { runnable: true, n_past: 256, pf_end: 256, has_pending_decode: true };
+        // Lane 2 starts with a 1-token prefill tail (`pf_end - n_past == 1`, Control 3).
+        inputs[2] = ServeLaneInput { runnable: true, n_past: 128, pf_end: 129, has_pending_decode: false };
+        for i in 0..LANES {
+            planner.on_admit(i);
+        }
+        for tick in 0..64 {
+            if tick == 16 {
+                // At tick 16 lane LANES - 1 has wait_ticks == W == 16; pausing one step exercises
+                // the `Rested` cap (`*wait = (*wait).min(rested)`).
+                inputs[LANES - 1].runnable = false;
+            } else if tick == 17 {
+                inputs[LANES - 1].runnable = true;
+            }
+            if tick == 63 {
+                for lane in &mut inputs {
+                    lane.runnable = false;
+                }
+            }
+            let allow_mixed = !(40..48).contains(&tick);
+            let elapsed = match plan_with_mixed(&mut planner, &inputs, 4096, ALIGN, Some(CAP), allow_mixed) {
+                Some(ServeStepPlan::Decode(chosen)) => {
+                    for &i in &chosen {
+                        inputs[i].n_past += 1;
+                        inputs[i].pf_end += 1;
+                    }
+                    Some(30_000)
+                }
+                Some(ServeStepPlan::Prefill(spans)) => {
+                    let tokens: usize = spans.iter().map(|&(_, _, len)| len).sum();
+                    for (i, _, len) in spans {
+                        inputs[i].n_past += len;
+                        if inputs[i].n_past >= inputs[i].pf_end {
+                            inputs[i].has_pending_decode = true;
+                        }
+                    }
+                    Some(25_000 + 20 * tokens as u64)
+                }
+                Some(ServeStepPlan::Mixed { decode, prefill }) => {
+                    for &i in &decode {
+                        inputs[i].n_past += 1;
+                        inputs[i].pf_end += 1;
+                    }
+                    let tokens: usize = prefill.iter().map(|&(_, _, len)| len).sum();
+                    for (i, _, len) in prefill {
+                        inputs[i].n_past += len;
+                        if inputs[i].n_past >= inputs[i].pf_end {
+                            inputs[i].has_pending_decode = true;
+                        }
+                    }
+                    Some(35_000 + 20 * tokens as u64)
+                }
+                None => None,
+            };
+            if let Some(us) = elapsed {
+                charge(&mut planner, Duration::from_micros(us));
+            }
             planner.complete_step();
         }
     })
@@ -505,6 +603,20 @@ fn ceiling_workload_serves_both_owed_prefillers_and_ends_outside_the_bound() {
     assert_eq!(frames, ceiling());
 }
 
+
+#[test]
+fn mixed_decisions_are_repeatable_and_lift_cap_at_ceiling() {
+    let frames = mixed_walk();
+    let plan_frames = plans(&frames);
+    assert_eq!(plan_frames.len(), 64);
+    assert!(
+        plan_frames.iter().any(|f| f.contains(r#""mode":"mixed""#)),
+        "mixed walk must emit mode:mixed frames"
+    );
+    assert!(plan_frames.last().unwrap().contains(r#""mode":"idle""#));
+    assert_eq!(frames, mixed_walk());
+}
+
 #[test]
 #[ignore = "writes serve planner observations to INKY_SCHED_TRACE_OUT"]
 fn dump() {
@@ -513,6 +625,7 @@ fn dump() {
             ARRIVALS_SEED => arrivals(4096),
             RESERVE_SEED => arrivals(48),
             CEILING_SEED => ceiling(),
+            MIXED_SEED => mixed_walk(),
             seed => walk(seed),
         },
         Err(_) => SEEDS.into_iter().flat_map(walk).collect(),

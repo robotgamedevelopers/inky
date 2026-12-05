@@ -27,6 +27,24 @@ const FLUSH_US: u64 = 200_000;
 /// Past this, lines are dropped (and counted) instead of buffered.
 const MAX_BUFFERED_BYTES: usize = 32 * 1024 * 1024;
 
+/// Per-lane execution class within a dispatched step (`"decode"` vs `"prefill"` on `"mixed"` steps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LaneStepKind {
+    Prefill,
+    Decode,
+    Verify,
+}
+
+impl LaneStepKind {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            LaneStepKind::Prefill => "prefill",
+            LaneStepKind::Decode => "decode",
+            LaneStepKind::Verify => "verify",
+        }
+    }
+}
+
 /// Why a ready lane was not dispatched in a step. Each is one decision point in the code:
 /// the serve-side `runnable` gate (in its order), singleflight, the planner's [`PlanSkip`], or the
 /// span block allocation after the plan.
@@ -349,7 +367,7 @@ impl DispatchTrace {
     }
 
     /// One planned step, written after the step's `response.sched` transitions. `kind` is what ran
-    /// (`prefill`, `decode`, `verify`, or `none`); `begin` is when the planner was called. A step
+    /// (`prefill`, `decode`, `mixed`, `verify`, or `none`); `begin` is when the planner was called. A step
     /// that dispatched something waits for [`Self::launch`] to add its GPU commit time; a `none`
     /// step is written now. A step never launched is written with `"launch_mono_us":null` at the
     /// next step, idle or end line.
@@ -360,18 +378,23 @@ impl DispatchTrace {
         kind: &str,
         begin: Instant,
         ready: usize,
-        dispatched: &[(usize, u64)],
+        dispatched: &[(usize, u64, LaneStepKind)],
         skipped: &[(usize, u64, WaitReason)],
     ) {
         self.flush_pending(None);
-        let mut o = Vec::with_capacity(64 + 12 * (dispatched.len() + skipped.len()));
+        let mut o = Vec::with_capacity(64 + 16 * (dispatched.len() + skipped.len()));
         let _ = write!(
             o,
             r#","step":{step},"kind":"{kind}","begin_mono_us":{},"ready":{ready},"disp":["#,
             self.mono_us(begin)
         );
-        for (k, (lane, req)) in dispatched.iter().enumerate() {
-            let _ = write!(o, "{}[{lane},{req}]", if k > 0 { "," } else { "" });
+        for (k, &(lane, req, lkind)) in dispatched.iter().enumerate() {
+            let sep = if k > 0 { "," } else { "" };
+            if kind == "mixed" {
+                let _ = write!(o, r#"{sep}[{lane},{req},"{}"]"#, lkind.name());
+            } else {
+                let _ = write!(o, "{sep}[{lane},{req}]");
+            }
         }
         o.extend_from_slice(br#"],"skip":["#);
         for (k, (lane, req, why)) in skipped.iter().enumerate() {
@@ -495,6 +518,9 @@ mod tests {
         match plan {
             ServeStepPlan::Decode(l) => l.clone(),
             ServeStepPlan::Prefill(s) => s.iter().map(|s| s.0).collect(),
+            ServeStepPlan::Mixed { decode, prefill } => {
+                decode.iter().copied().chain(prefill.iter().map(|s| s.0)).collect()
+            }
         }
     }
 
@@ -717,9 +743,9 @@ mod tests {
         t.wait("mark_runnable", (7, Some(2), None), Some((Phase::Prefill, 1200)), 1200);
         t.wait("dispatch", (7, Some(2), Some((Phase::Prefill, 1200))), None, 1203);
         let begin = Instant::now();
-        t.step(1, "prefill", begin, 3, &[(2, 7)], &[(0, 5, WaitReason::Share), (1, 6, WaitReason::Backpressure)]);
+        t.step(1, "prefill", begin, 3, &[(2, 7, LaneStepKind::Prefill)], &[(0, 5, WaitReason::Share), (1, 6, WaitReason::Backpressure)]);
         t.launch();
-        t.step(2, "decode", begin, 1, &[(0, 5)], &[]);
+        t.step(2, "decode", begin, 1, &[(0, 5, LaneStepKind::Decode)], &[]);
         t.step(3, "none", begin, 0, &[], &[]);
         t.end();
         t.end();
@@ -906,7 +932,7 @@ mod tests {
     #[ignore = "microbenchmark"]
     fn bench_step_line_cost() {
         let t = DispatchTrace::new(Instant::now(), Box::new(|_, bytes| !std::hint::black_box(bytes).is_empty()));
-        let disp: Vec<(usize, u64)> = (0..8).map(|l| (l, 1000 + l as u64)).collect();
+        let disp: Vec<(usize, u64, LaneStepKind)> = (0..8).map(|l| (l, 1000 + l as u64, LaneStepKind::Decode)).collect();
         let skip: Vec<(usize, u64, WaitReason)> = (8..64).map(|l| (l, 1000 + l as u64, WaitReason::Budget)).collect();
         let counters = DispatchCounters::default();
         let n = 200_000u64;
@@ -949,5 +975,112 @@ mod tests {
                 len
             }
         );
+    }
+
+    #[test]
+    fn mixed_step_line_tags_each_dispatched_lane_and_keeps_homogeneous_two_element_disp() {
+        let (t, got) = captured(false);
+        let begin = Instant::now();
+        t.start(4, 16, 60);
+        t.step(
+            1,
+            "mixed",
+            begin,
+            4,
+            &[
+                (0, 101, LaneStepKind::Decode),
+                (1, 102, LaneStepKind::Prefill),
+                (2, 103, LaneStepKind::Prefill),
+            ],
+            &[(3, 104, WaitReason::PrefillCap)],
+        );
+        t.launch();
+        t.step(2, "prefill", begin, 1, &[(1, 102, LaneStepKind::Prefill)], &[]);
+        t.launch();
+        t.step(3, "decode", begin, 1, &[(0, 101, LaneStepKind::Decode)], &[]);
+        t.launch();
+        t.step(4, "verify", begin, 1, &[(0, 101, LaneStepKind::Verify)], &[]);
+        t.launch();
+        t.step(5, "none", begin, 0, &[], &[]);
+        t.end();
+        let lines = parse(&got.lock().unwrap());
+        let steps: Vec<_> = lines.iter().filter(|l| l["t"] == "step").collect();
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0]["kind"], "mixed");
+        assert_eq!(
+            steps[0]["disp"],
+            serde_json::json!([[0, 101, "decode"], [1, 102, "prefill"], [2, 103, "prefill"]])
+        );
+        assert_eq!(steps[0]["skip"], serde_json::json!([[3, 104, "prefill_cap"]]));
+        assert_eq!(steps[0]["ready"], 4);
+        assert_eq!(steps[1]["disp"], serde_json::json!([[1, 102]]));
+        assert_eq!(steps[2]["disp"], serde_json::json!([[0, 101]]));
+        assert_eq!(steps[3]["disp"], serde_json::json!([[0, 101]]));
+        assert_eq!(steps[4]["disp"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn mixed_step_planner_skips_distinguish_prefill_cap_from_step_budget_and_sum_to_ready() {
+        // (a) Contended prefill cap (`cap = 65`) shortens prefill room while `step_token_budget = 512`:
+        //     1 decoder (`t=1`) + 1st prefiller (`t=64`) fit in `65`; 2nd prefiller gets `PrefillCap`.
+        let mut p = planner(3, 60).with_mixed_steps(true);
+        let inputs_cap = [decoder(), prefiller(), prefiller()];
+        let (plan_a, _) = p.plan_step(&inputs_cap, 512, 64, 65, true);
+        assert_eq!(
+            plan_a,
+            Some(ServeStepPlan::Mixed { decode: vec![0], prefill: vec![(1, 0, 64)] })
+        );
+        let ready_a: Vec<Ready> = (0..3)
+            .map(|lane| Ready { lane, req: 200 + lane as u64, gate: None, pool_deferred_after: false })
+            .collect();
+        let mut out = Vec::new();
+        explain(&ready_a, &chosen(plan_a.as_ref().unwrap()), p.skips(), &mut out);
+        assert_eq!(out, vec![(2, 202, WaitReason::PrefillCap)]);
+        p.complete_step();
+
+        // (b) Step token budget saturation (`step_token_budget = 66`, `cap = usize::MAX`) with 3 decoders + 2 prefillers:
+        //     `first_pf_min = 64` reserves room for 1 prefiller, so only 2 decoders fit (`66 - 64 = 2`);
+        //     3rd decoder gets `Budget` and 2nd prefiller gets `Budget` (no `Share`/`Ceiling`/`TickPolicy`).
+        let mut p2 = planner(5, 60).with_mixed_steps(true);
+        let inputs_bud = [decoder(), decoder(), decoder(), prefiller(), prefiller()];
+        let (plan_b, _) = p2.plan_step(&inputs_bud, 66, 64, usize::MAX, true);
+        assert_eq!(
+            plan_b,
+            Some(ServeStepPlan::Mixed { decode: vec![0, 1], prefill: vec![(3, 0, 64)] })
+        );
+        let ready_b: Vec<Ready> = (0..5)
+            .map(|lane| Ready { lane, req: 300 + lane as u64, gate: None, pool_deferred_after: false })
+            .collect();
+        explain(&ready_b, &chosen(plan_b.as_ref().unwrap()), p2.skips(), &mut out);
+        assert_eq!(out, vec![(2, 302, WaitReason::Budget), (4, 304, WaitReason::Budget)]);
+        p2.complete_step();
+
+        // (c) Seeded mixed walk: `disp.len() + out.len() == ready.len()` and zero `Dropped` on every step.
+        let mut p3 = planner(8, 60).with_mixed_steps(true);
+        let mut seed = 19u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let mut inputs: Vec<ServeLaneInput> =
+            (0..8).map(|i| if i % 2 == 0 { decoder() } else { prefiller() }).collect();
+        for _ in 0..300 {
+            let gates: Vec<Option<WaitReason>> = (0..8)
+                .map(|_| if next() % 8 == 0 { Some(WaitReason::Backpressure) } else { None })
+                .collect();
+            for (i, inp) in inputs.iter_mut().enumerate() {
+                inp.runnable = gates[i].is_none();
+            }
+            let cap = if next() % 2 == 0 { 128 } else { usize::MAX };
+            let (plan, _) = p3.plan_step(&inputs, 128 * (1 + next() % 3), 64, cap, true);
+            let disp = plan.as_ref().map(chosen).unwrap_or_default();
+            let ready: Vec<Ready> = (0..8)
+                .map(|lane| Ready { lane, req: lane as u64, gate: gates[lane], pool_deferred_after: false })
+                .collect();
+            explain(&ready, &disp, p3.skips(), &mut out);
+            assert_eq!(disp.len() + out.len(), ready.len());
+            assert!(out.iter().all(|r| r.2 != WaitReason::Dropped), "unexpected Dropped in mixed walk: {out:?}");
+            p3.complete_step();
+        }
     }
 }

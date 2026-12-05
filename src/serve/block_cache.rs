@@ -8501,6 +8501,7 @@ mod tests {
                         }
                     }
                 }
+                ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
             }
             assert!(planner.complete_step().is_empty());
             for (i, &is_active) in active.iter().enumerate() {

@@ -644,6 +644,7 @@ fn serve_step_planner_adversarial_multi_prefill_wait_ticks_bounded() {
                     n_past[l] += t;
                 }
             }
+            ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
         }
         assert!(p.complete_step().is_empty());
     }
@@ -998,6 +999,7 @@ fn serve_hash_model(prompts: &[(usize, Vec<u32>)], lanes: usize, share: u32, gen
                 }
                 p.charge_step(50_000 + lcg(&mut seed) % 900_000);
             }
+            Some(ServeStepPlan::Mixed { .. }) => unreachable!("mixed_steps defaults to false"),
             None => {}
         }
         p.complete_step();
@@ -1134,6 +1136,7 @@ fn continuous_ready_lane_respects_bypass_limit_after_arrivals() {
         let us = match p.plan_and_begin_step(&inputs, 4096, 64).unwrap() {
             ServeStepPlan::Decode(ids) => { for i in ids { served[i] = true; past[i] += 1; } 100_000 }
             ServeStepPlan::Prefill(spans) => { for (i, start, count) in spans { assert_eq!(start, past[i]); served[i] = true; past[i] += count; } 1_000 }
+            ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
         };
         p.charge_step(us);
         p.complete_step();
@@ -1201,6 +1204,7 @@ fn scripted_bypass_run_aligned(w: u32, share: u32, budget: usize, align: usize, 
         match p.plan_and_begin_step(&inputs, budget, align) {
             Some(ServeStepPlan::Decode(ids)) => ids.into_iter().for_each(|i| served[i] = true),
             Some(ServeStepPlan::Prefill(spans)) => spans.into_iter().for_each(|(i, _, _)| served[i] = true),
+            Some(ServeStepPlan::Mixed { .. }) => unreachable!("mixed_steps defaults to false"),
             None => {}
         }
         if let Some(us) = charge {
@@ -1396,6 +1400,7 @@ fn arrivals_first_overrun(budget: usize) -> Option<(usize, usize, u32)> {
                 }
                 1_000
             }
+            ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
         };
         p.charge_step(us);
         p.complete_step();
@@ -1595,6 +1600,7 @@ fn steady_pool_pressure_keeps_the_prefill_share() {
                 dec_us += 10_000;
                 dec_gap = 0;
             }
+            ServeStepPlan::Mixed { .. } => unreachable!("mixed_steps defaults to false"),
         }
         max_wait = (0..n).map(|i| p.wait_ticks(i)).fold(max_wait, u32::max);
         p.complete_step();
@@ -1716,4 +1722,374 @@ fn resumed_lane_takes_the_age_and_owed_place_of_the_lane_it_left() {
         Some(ServeStepPlan::Prefill(vec![(1, 0, 64)]))
     );
     p2.complete_step();
+}
+
+// ---- Mixed steps (`INK_MIXED_STEPS=1`, `ServeStepPlanner::with_mixed_steps`) ----------------
+
+#[test]
+fn mixed_step_zero_credit_delta_and_reset_on_drain() {
+    let mut p = ServeStepPlanner::new(3, 16).with_prefill_share(60).with_mixed_steps(true);
+    assert!(p.mixed_steps());
+    for i in 0..3 {
+        p.on_admit(i);
+    }
+    let mut inputs = [
+        ServeLaneInput { runnable: true, n_past: 128, pf_end: 128, has_pending_decode: true },
+        ServeLaneInput { runnable: true, n_past: 256, pf_end: 256, has_pending_decode: true },
+        ServeLaneInput { runnable: true, n_past: 0, pf_end: 4096, has_pending_decode: false },
+    ];
+    for step in 0..8 {
+        let (plan, eff) = p.plan_step(&inputs, 4096, 64, usize::MAX, true);
+        let Some(ServeStepPlan::Mixed { decode, prefill }) = plan else {
+            panic!("step {step}: expected ServeStepPlan::Mixed, got {plan:?}");
+        };
+        assert_eq!(decode, vec![0, 1], "both runnable decode lanes ride the mixed step");
+        assert_eq!(prefill, vec![(2, step * 4032, (4096 - step * 4032).min(4032))]);
+        assert_eq!(eff, 4096);
+        assert_eq!(p.pending(), None, "mixed step must leave pending = None (0 credit delta)");
+        assert_eq!(p.credit(), 0);
+        assert_eq!(p.wait_ticks(0), 0);
+        assert_eq!(p.wait_ticks(1), 0);
+        p.charge_step(250_000);
+        assert_eq!(p.credit(), 0, "charge_step after Mixed must be a 0-delta no-op");
+        assert_eq!(p.share_stats().prefill_wall_us, 0);
+        assert_eq!(p.share_stats().decode_wall_us, 0);
+        p.complete_step();
+        inputs[0].n_past += 1;
+        inputs[0].pf_end += 1;
+        inputs[1].n_past += 1;
+        inputs[1].pf_end += 1;
+        inputs[2].n_past += prefill[0].2;
+        if inputs[2].n_past >= inputs[2].pf_end {
+            break;
+        }
+    }
+    // Dynamic homogeneous fallback (e.g. LoopCD active -> allow_mixed = false) charges credit,
+    // and draining prefill resets credit cleanly to 0.
+    inputs[2] = ServeLaneInput { runnable: true, n_past: 0, pf_end: 512, has_pending_decode: false };
+    let (homog, _) = p.plan_step(&inputs, 4096, 64, usize::MAX, false);
+    assert!(matches!(homog, Some(ServeStepPlan::Prefill(_))));
+    assert_eq!(p.pending(), Some(StepClass::Prefill));
+    p.charge_step(300_000);
+    assert!(p.credit() < 0, "homogeneous fallback charges prefill share credit");
+    p.complete_step();
+
+    // Drain prefill class -> credit resets to 0.
+    inputs[2].runnable = false;
+    let (dec_only, _) = p.plan_step(&inputs, 4096, 64, usize::MAX, true);
+    assert_eq!(dec_only, Some(ServeStepPlan::Decode(vec![0, 1])));
+    assert_eq!(p.credit(), 0, "draining either class resets share credit to 0");
+    p.complete_step();
+}
+
+#[test]
+fn mixed_step_ceiling_lift_under_sustained_prefill_step_cap_64_with_24_prefills() {
+    // Johnny's sustained-cap scenario: 2 active decoders + 24 standing 64-token prefillers
+    // under INK_PREFILL_STEP_CAP = 64 and W = 16 across 200 steps.
+    const DEC: usize = 2;
+    const PF: usize = 24;
+    const N: usize = DEC + PF;
+    const W: u32 = 16;
+    const CAP: usize = 64;
+    const CHUNK: usize = 4096;
+
+    let mut p = ServeStepPlanner::new(N, W).with_prefill_share(60).with_mixed_steps(true);
+    let mut inputs = vec![
+        ServeLaneInput { runnable: true, n_past: 0, pf_end: 100_000, has_pending_decode: false };
+        N
+    ];
+    for inp in inputs.iter_mut().take(DEC) {
+        *inp = ServeLaneInput { runnable: true, n_past: 128, pf_end: 128, has_pending_decode: true };
+    }
+    for i in 0..N {
+        p.on_admit(i);
+    }
+
+    let mut ordinary_capped_steps = 0usize;
+    let mut lifted_ceiling_steps = 0usize;
+    for step in 0..200 {
+        for i in 0..N {
+            assert!(
+                p.wait_ticks(i) <= W,
+                "step {step}: lane {i} exceeded W={W} (wait_ticks={})",
+                p.wait_ticks(i)
+            );
+        }
+        let urgent_cnt = (DEC..N).filter(|&i| p.wait_ticks(i) >= W).count();
+        let (plan, eff) = p.plan_step(&inputs, CHUNK, 64, CAP, true);
+        let Some(ServeStepPlan::Mixed { decode, prefill }) = plan else {
+            panic!("step {step}: expected Mixed plan, got {plan:?}");
+        };
+        assert_eq!(decode, vec![0, 1], "step {step}: zero decode skips when decoders fit");
+        let pf_tokens: usize = prefill.iter().map(|&(_, _, t)| t).sum();
+        assert!(decode.len() + pf_tokens <= CHUNK);
+        if urgent_cnt == 0 {
+            assert_eq!(pf_tokens, CAP, "ordinary step {step} obeys INK_PREFILL_STEP_CAP={CAP}");
+            assert_eq!(eff, DEC + CAP);
+            ordinary_capped_steps += 1;
+        } else if urgent_cnt > 1 {
+            assert_eq!(
+                pf_tokens,
+                urgent_cnt * 64,
+                "step {step}: ceiling-lift must serve all {urgent_cnt} urgent prefillers"
+            );
+            lifted_ceiling_steps += 1;
+        }
+        assert_eq!(p.pending(), None);
+        p.charge_step(50_000);
+        assert_eq!(p.credit(), 0);
+        p.complete_step();
+        for d in decode {
+            inputs[d].n_past += 1;
+            inputs[d].pf_end += 1;
+            assert_eq!(p.wait_ticks(d), 0);
+        }
+        for (i, pos, t) in prefill {
+            assert_eq!(pos, inputs[i].n_past);
+            inputs[i].n_past += t;
+        }
+    }
+    assert!(ordinary_capped_steps > 0 && lifted_ceiling_steps > 0);
+}
+
+#[test]
+fn mixed_step_unserved_decode_reserves_at_w_minus_1_and_one_token_prefill_tail_stays_prefill() {
+    // Part A (Control 3 at planner boundary): a 1-token prefill tail (`pf_end - n_past == 1`)
+    // scheduled alongside decode lanes MUST land in `Mixed.prefill` (never `Mixed.decode`).
+    let mut p = ServeStepPlanner::new(3, 16).with_prefill_share(60).with_mixed_steps(true);
+    for i in 0..3 {
+        p.on_admit(i);
+    }
+    let tail_inputs = [
+        ServeLaneInput { runnable: true, n_past: 64, pf_end: 64, has_pending_decode: true },
+        ServeLaneInput { runnable: true, n_past: 128, pf_end: 129, has_pending_decode: false }, // 1-token prefill tail!
+        ServeLaneInput { runnable: true, n_past: 0, pf_end: 256, has_pending_decode: false },
+    ];
+    let (plan, _) = p.plan_step(&tail_inputs, 4096, 64, 64, true);
+    let Some(ServeStepPlan::Mixed { decode, prefill }) = plan else {
+        panic!("expected Mixed plan for 1-token prefill tail, got {plan:?}");
+    };
+    assert_eq!(decode, vec![0], "only true decode lane enters decode sub-pass");
+    assert!(
+        prefill.iter().any(|&(lane, p0, t)| lane == 1 && p0 == 128 && t == 1),
+        "1-token prefill tail must stay in prefill sub-pass: {prefill:?}"
+    );
+    assert!(!decode.contains(&1));
+    p.complete_step();
+
+    // Part B: tight budget (`budget = 65` with 2 decoders + 3 prefillers, W = 2, align = 64, cap = 64)
+    // Wait: for BypassBound feasibility with 2 decoders + 3 prefillers, chunk = 256 >= 1 + 3*64 = 193,
+    // and let us test 3 decoders + 3 prefillers where 1 decoder sits out on one tight step and ages to W - 1!
+    let mut p2 = ServeStepPlanner::new(5, 2).with_prefill_share(60).with_mixed_steps(true);
+    for i in 0..5 {
+        p2.on_admit(i);
+    }
+    let mut inps = [
+        ServeLaneInput { runnable: true, n_past: 64, pf_end: 64, has_pending_decode: true },
+        ServeLaneInput { runnable: true, n_past: 64, pf_end: 64, has_pending_decode: true },
+        ServeLaneInput { runnable: true, n_past: 0, pf_end: 10_000, has_pending_decode: false },
+        ServeLaneInput { runnable: true, n_past: 0, pf_end: 10_000, has_pending_decode: false },
+        ServeLaneInput { runnable: true, n_past: 0, pf_end: 10_000, has_pending_decode: false },
+    ];
+    // Step 0: tight budget 65 -> 1 decoder (lane 0) + 1 prefiller (lane 2, 64 toks) fit;
+    // unserved decoder lane 1 and prefillers 3, 4 age to wait_ticks = 1 == W - 1!
+    let (pl0, _) = p2.plan_step(&inps, 65, 64, 64, true);
+    let Some(ServeStepPlan::Mixed { decode: d0, prefill: pf0 }) = pl0 else {
+        panic!("expected Mixed on tight step 0, got {pl0:?}");
+    };
+    assert_eq!(d0, vec![0]);
+    assert_eq!(pf0, vec![(2, 0, 64)]);
+    p2.complete_step();
+    inps[0].n_past += 1;
+    inps[0].pf_end += 1;
+    inps[2].n_past += 64;
+    assert_eq!(p2.wait_ticks(1), 1);
+    assert_eq!(p2.wait_ticks(3), 1);
+    assert_eq!(p2.wait_ticks(4), 1);
+
+    // Step 1: dynamic homogeneous fallback (`allow_mixed = false`) while decoder lane 1 is at W - 1 = 1
+    // and prefillers 3, 4 are both at W - 1 = 1: `reserve_at == W - 1 == 1` lifts `CAP = 64` to `128`
+    // (`ServeMixedStepDyn4.cfg`), serving both urgent prefillers before pure Decode preempts next!
+    let (pl1, eff1) = p2.plan_step(&inps, 4096, 64, 64, false);
+    assert_eq!(pl1, Some(ServeStepPlan::Prefill(vec![(3, 0, 64), (4, 0, 64)])));
+    assert_eq!(eff1, 128);
+    p2.complete_step();
+
+    let mut p7 = ServeStepPlanner::new(68, 2).with_prefill_share(0).with_mixed_steps(true);
+    let mut w68 = vec![ServeLaneInput { runnable: true, n_past: 64, pf_end: 64, has_pending_decode: true }; 68];
+    w68[66] = ServeLaneInput { runnable: true, n_past: 0, pf_end: 10_000, has_pending_decode: false };
+    w68[67] = ServeLaneInput { runnable: true, n_past: 0, pf_end: 10_000, has_pending_decode: false };
+    for i in 0..68 {
+        p7.on_admit(i);
+    }
+    // Step 1 (share=0, Decode budget=1): dec 0 runs; dec 1..66 and pf 66,67 all age to 1 == W - 1!
+    let _ = p7.plan_step(&w68, 1, 64, 64, true);
+    p7.complete_step();
+    // Note: if budget = 192 (`192 - 64 = 128 >= 66`), all 66 decoders fit (`192 - 66 = 126` < 128), whereas at budget = 194 (`66 + 128`),
+    // all 66 decoders fit AND once pf 66,67 reach W=2 on Step 2, ceiling-lift serves BOTH pf 66 and pf 67 (`128 > CAP=64`)!
+    let mut p8 = p7.with_prefill_share(60);
+    let (m1, _) = p8.plan_step(&w68, 194, 64, 64, true);
+    assert!(matches!(m1, Some(ServeStepPlan::Mixed { .. })));
+    p8.complete_step();
+    // Now pf 67 has wait_ticks == 2 == W! Next step lifts CAP=64 to serve pf 67 before it ever hits W + 1 = 3!
+    let (m2, _) = p8.plan_step(&w68, 194, 64, 64, true);
+    let Some(ServeStepPlan::Mixed { prefill: pf_m2, .. }) = m2 else {
+        panic!("expected Mixed on step 2, got {m2:?}");
+    };
+    assert_eq!(pf_m2[0].0, 67, "ceiling prefiller 67 served at W=2");
+    p8.complete_step();
+    for i in 0..68 {
+        assert!(p8.wait_ticks(i) <= 2);
+    }
+}
+
+/// Randomised walk of the mixed planner (`INK_MIXED_STEPS=1`) over lanes that arrive, prefill, decode,
+/// pause and finish, at random step budgets and caps, with mixing allowed on most steps. Every plan keeps:
+/// - fairness: a lane's age never passes W, and a mixed step serves every decoder whenever they all fit
+///   beside the first prefiller's smallest whole span (no decoder is frozen behind a prefill);
+/// - the prefill cap: a mixed step's prefill tokens never pass the cap, lifted only to the smallest whole
+///   spans of the prefillers owed one (at W, or W - 1 when a decoder it leaves out reaches W - 1) and to the
+///   first prefiller's smallest span;
+/// - the step budget: decode rows plus prefill tokens never pass it, and the budget reported is exactly that;
+/// - the classes: decode rows are runnable decoders, one row each; prefill spans start at the lane's position
+///   and stay inside its prompt; no lane is in both;
+/// - the share: a mixed step leaves no class to charge, so its wall time never moves the credit.
+#[test]
+fn mixed_steps_random_walk_keeps_fairness_the_prefill_cap_and_the_budget() {
+    const N: usize = 12;
+    const W: u32 = 16;
+    const ALIGN: usize = 64;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize
+    };
+    let mut mixed_steps = 0usize;
+    let mut capped_mixed = 0usize;
+    for share in [0u32, 60, 100] {
+        let mut p = ServeStepPlanner::new(N, W).with_prefill_share(share).with_mixed_steps(true);
+        let mut inputs = vec![ServeLaneInput { runnable: false, n_past: 0, pf_end: 0, has_pending_decode: false }; N];
+        let mut live = [false; N];
+        for step in 0..4000 {
+            for i in 0..N {
+                if !live[i] && next() % 6 == 0 {
+                    live[i] = true;
+                    p.on_admit(i);
+                    let start = next() % 300;
+                    inputs[i] = ServeLaneInput {
+                        runnable: true,
+                        n_past: start,
+                        pf_end: start + 1 + next() % 900,
+                        has_pending_decode: false,
+                    };
+                } else if live[i] && inputs[i].n_past >= inputs[i].pf_end && next() % 40 == 0 {
+                    live[i] = false;
+                    p.on_finish(i);
+                    inputs[i].runnable = false;
+                    inputs[i].has_pending_decode = false;
+                }
+                if live[i] {
+                    // Backpressure or a pending pool stage pauses a lane for a step now and then.
+                    inputs[i].runnable = next() % 10 != 0;
+                    inputs[i].has_pending_decode = inputs[i].n_past >= inputs[i].pf_end;
+                }
+            }
+            for i in 0..N {
+                assert!(p.wait_ticks(i) <= W, "share {share} step {step}: lane {i} at age {}", p.wait_ticks(i));
+            }
+            let budget = (next() % 400).max(N + ALIGN);
+            let cap = if next() % 3 == 0 { usize::MAX } else { 1 + next() % 200 };
+            let allow_mixed = next() % 8 != 0;
+            let before: Vec<u32> = (0..N).map(|i| p.wait_ticks(i)).collect();
+            let dec: Vec<usize> = (0..N).filter(|&i| inputs[i].needs_decode()).collect();
+            let pf: Vec<usize> = (0..N).filter(|&i| inputs[i].needs_prefill()).collect();
+            let (plan, eff) = p.plan_step(&inputs, budget, ALIGN, cap, allow_mixed);
+            match plan {
+                Some(ServeStepPlan::Mixed { decode, prefill }) => {
+                    mixed_steps += 1;
+                    assert!(allow_mixed && !dec.is_empty() && !pf.is_empty(), "step {step}: mixed without both classes");
+                    let pf_tokens: usize = prefill.iter().map(|&(_, _, t)| t).sum();
+                    assert!(decode.len() + pf_tokens <= budget, "step {step}: {} rows over budget {budget}", decode.len() + pf_tokens);
+                    assert!(eff <= budget && eff >= decode.len() + pf_tokens, "step {step}: reported budget {eff}");
+                    for &i in &decode {
+                        assert!(dec.contains(&i), "step {step}: decode row for lane {i}, which is not a decoder");
+                        assert_eq!(p.wait_ticks(i), 0);
+                    }
+                    for &(i, p0, t) in &prefill {
+                        assert!(pf.contains(&i) && !decode.contains(&i), "step {step}: prefill span for lane {i}");
+                        assert_eq!(p0, inputs[i].n_past);
+                        assert!(t > 0 && p0 + t <= inputs[i].pf_end, "step {step}: span {p0}+{t} past {}", inputs[i].pf_end);
+                    }
+                    // The decoders all fit beside the first prefiller's smallest whole span: none waits.
+                    let mut order = pf.clone();
+                    order.sort_by_key(|&i| (std::cmp::Reverse(before[i]), i));
+                    let first = inputs[order[0]];
+                    let first_min = {
+                        let rem = first.pf_end - first.n_past;
+                        let mis = first.n_past % ALIGN;
+                        if mis != 0 { rem.min(ALIGN - mis) } else { rem.min(ALIGN) }
+                    };
+                    if dec.len() + first_min <= budget {
+                        assert_eq!(decode.len(), dec.len(), "step {step}: a decoder was frozen behind prefill");
+                    }
+                    // The cap, lifted only for the owed prefillers' whole spans and the first prefiller's.
+                    let unserved_dec_near_w = dec.iter().any(|&i| !decode.contains(&i) && before[i] + 1 >= W);
+                    let reserve_at = if unserved_dec_near_w { W - 1 } else { W };
+                    let owed_min: usize = pf
+                        .iter()
+                        .filter(|&&i| before[i] >= reserve_at)
+                        .map(|&i| {
+                            let inp = inputs[i];
+                            let rem = inp.pf_end - inp.n_past;
+                            let mis = inp.n_past % ALIGN;
+                            if mis != 0 { rem.min(ALIGN - mis) } else { rem.min(ALIGN) }
+                        })
+                        .sum();
+                    let lifted = cap.max(owed_min).max(first_min);
+                    assert!(pf_tokens <= lifted, "step {step}: {pf_tokens} prefill tokens over the cap {cap} (lifted {lifted})");
+                    if cap < budget && lifted == cap {
+                        capped_mixed += 1;
+                    }
+                    assert_eq!(p.pending(), None, "step {step}: a mixed step leaves no class to charge");
+                    let credit = p.credit();
+                    p.charge_step(next() as u64 % 5_000_000);
+                    assert_eq!(p.credit(), credit, "step {step}: a mixed step moved the credit");
+                    p.complete_step();
+                    for &i in &decode {
+                        inputs[i].n_past += 1;
+                        inputs[i].pf_end += 1;
+                    }
+                    for &(i, _, t) in &prefill {
+                        inputs[i].n_past += t;
+                    }
+                }
+                Some(ServeStepPlan::Decode(decode)) => {
+                    // Decode alone only while no prefiller is runnable, or the share or a decoder at W says so.
+                    p.charge_step(next() as u64 % 200_000);
+                    p.complete_step();
+                    for &i in &decode {
+                        inputs[i].n_past += 1;
+                        inputs[i].pf_end += 1;
+                    }
+                }
+                Some(ServeStepPlan::Prefill(prefill)) => {
+                    // Prefill alone: no decoder waits, mixing is not allowed, or the budget has no room to mix.
+                    assert!(
+                        dec.is_empty() || !allow_mixed,
+                        "step {step}: a decoder waited behind a pure prefill step it could have joined"
+                    );
+                    p.charge_step(next() as u64 % 2_000_000);
+                    p.complete_step();
+                    for &(i, _, t) in &prefill {
+                        inputs[i].n_past += t;
+                    }
+                }
+                None => {
+                    assert!(dec.is_empty() && pf.is_empty(), "step {step}: idle with work runnable");
+                    p.complete_step();
+                }
+            }
+        }
+    }
+    assert!(mixed_steps > 1000 && capped_mixed > 100, "the walk must exercise mixing ({mixed_steps}) and the cap ({capped_mixed})");
 }
