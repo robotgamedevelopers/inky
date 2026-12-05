@@ -290,6 +290,17 @@ pub const fn decode_gemm_gate(old_moe_dec_env: bool) -> Gate {
     }
 }
 
+/// Decode's fixed-cost cuts (`INK_DEC_FIXED_COST`, on by default, #297): one `k_mix_wave` dispatch for every job of a
+/// mixer, the 4 KiB-ring sg4 dense decode GEMMs, and the format-specialised kernel for a uniform multi-segment GEMM
+/// (fused QKV). Bit-identical to the opt-out.
+pub const fn dec_fixed_cost_gate(dec_fixed_cost: bool) -> Gate {
+    if dec_fixed_cost {
+        Gate::On
+    } else {
+        Gate::Off(OffKind::OptOut, "INK_DEC_FIXED_COST=0")
+    }
+}
+
 /// Layers per command buffer of a chunked plain decode step (`INK_CB_CHUNK`, [`cb_chunk_layers`]) when the variable
 /// is unset: the GPU starts on the first layers while the CPU encodes the rest (`Engine::encode_decode_chunked`).
 pub const CB_CHUNK_DEFAULT: usize = 8;
@@ -549,6 +560,8 @@ pub struct EnvFlags {
     /// `INK_CB_CHUNK` layers per decode command buffer ([`cb_chunk_layers`]; unset [`CB_CHUNK_DEFAULT`], `0` off).
     /// A value serve refuses reads as the default here.
     pub cb_chunk: usize,
+    /// `INK_DEC_FIXED_COST` (default on).
+    pub dec_fixed_cost: bool,
 }
 
 /// Every switch unset: each at its default (`engine::switches::SWITCHES`).
@@ -579,6 +592,7 @@ impl EnvFlags {
             per_span_logits: on("INK_PER_SPAN_LOGITS"),
             mixed_tail_trim: on("INK_MIXED_TAIL_TRIM"),
             cb_chunk: cb_chunk_layers(get("INK_CB_CHUNK").as_deref()).unwrap_or(CB_CHUNK_DEFAULT),
+            dec_fixed_cost: on("INK_DEC_FIXED_COST"),
         }
     }
     pub fn from_process() -> EnvFlags {
@@ -693,7 +707,7 @@ pub struct Report {
 }
 
 /// Every id the report can carry (`INK_FAST_PATH_OPT_OUT` accepts these).
-pub const IDS: [&str; 29] = [
+pub const IDS: [&str; 30] = [
     "mpp_tensor",
     "hgemm",
     "tc_prefill_attn",
@@ -709,6 +723,7 @@ pub const IDS: [&str; 29] = [
     "decode_gemm",
     "batched_mix",
     "chunked_decode_commits",
+    "dec_fixed_cost",
     "moe_prefill_specialised",
     "moe_decode_specialised",
     "moe_decode_rg",
@@ -836,6 +851,11 @@ pub fn report(i: &Inputs) -> Report {
         "chunked_decode_commits",
         "plain decode steps committed every INK_CB_CHUNK layers (GPU starts while the CPU encodes)",
         chunked_decode_commits_gate(env.cb_chunk),
+    ));
+    paths.push(path(
+        "dec_fixed_cost",
+        "decode fixed-cost cuts: one k_mix_wave per mixer, 4 KiB sg4 GEMM ring, specialised uniform multi-segment GEMMs",
+        dec_fixed_cost_gate(env.dec_fixed_cost),
     ));
     // The prefill MoE kernels exist only on the fp16 path; there the selector is `moe_sg_kernel_for`.
     let prefill_moe = if !i.hgemm {
@@ -1443,6 +1463,16 @@ mod tests {
         assert!(r.unaccepted(&Policy::default()).is_empty());
         i.env = EnvFlags::read(|name| (name == "INK_PREFILL_CKPT_SPLIT").then(|| "0".to_string()));
         assert!(on(&report(&i), "prefill_through_checkpoints"));
+    }
+
+    #[test]
+    fn dec_fixed_cost_is_on_by_default_and_opts_out_by_name() {
+        let mut i = Inputs::serve_default();
+        assert!(EnvFlags::default().dec_fixed_cost, "on by default");
+        assert!(on(&report(&i), "dec_fixed_cost"));
+        i.env = EnvFlags::read(|n| (n == "INK_DEC_FIXED_COST").then(|| "0".to_string()));
+        assert_eq!(off(&report(&i), "dec_fixed_cost"), (OffKind::OptOut, "INK_DEC_FIXED_COST=0".into()));
+        assert!(report(&i).unaccepted(&Policy::default()).is_empty());
     }
 
     #[test]
