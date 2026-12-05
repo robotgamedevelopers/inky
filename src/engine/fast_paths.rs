@@ -440,7 +440,6 @@ impl EnvFlags {
             tc_exp2: on("INK_TC_EXP2"),
             tc_lazy_rescale: on("INK_TC_LAZY_RESCALE"),
             prefill_ckpt_split: on("INK_PREFILL_CKPT_SPLIT"),
-            tc_attn_dec: on("INK_TC_ATTN_DEC"),
             old_moe_rg: on("INK_OLD_MOE_RG"),
         }
     }
