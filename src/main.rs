@@ -409,8 +409,8 @@ fn ink_card_lease_secs(value: Result<String, std::env::VarError>) -> Result<std:
 }
 
 /// `INK_FILE_REUSE`, retired: a mounted file cartridge's prompt checkpoint is kept in the conversation twin whenever
-/// approximate retention is on ([`serve::approx_retain_for`]), and every cartridge needs `--ikv-dir`, which turns it
-/// on, so the switch never changed anything. Unset: nothing. `1`: what serve already does, said once. `0` cannot be
+/// approximate retention is on ([`serve::approx_retain_for`]), and serve mounts cartridges only with `--kv-stitch`
+/// and `--ikv-dir` together, either of which turns it on, so the switch never changed anything. Unset: nothing. `1`: what serve already does, said once. `0` cannot be
 /// honoured alone and is refused, as is any other value.
 const FILE_REUSE_RETIRED: &str = "INK_FILE_REUSE is retired: a cartridge file's checkpoint is kept whenever approximate retention is on (--kv-stitch or --ikv-dir, never --exact)";
 
@@ -1774,7 +1774,7 @@ mod cli_tests {
     /// switch unset, `1` and `0` under the production default (`--kv-stitch`), so an opt-out that the cache never
     /// reads shows up here (#305: INK_FILE_REUSE=0 was a no-op under --kv-stitch).
     #[test]
-    fn serve_switches_reach_the_cache_and_the_runtime_unset_one_and_zero() {
+    fn serve_switches_reach_the_cache_and_serve_options_unset_one_and_zero() {
         let configured = |args: &[&str], name: &'static str, v: Option<&'static str>| {
             let mut o = serve_args(args).unwrap();
             apply_ink_switches(&mut o, |n| match v {

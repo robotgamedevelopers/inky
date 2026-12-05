@@ -2059,7 +2059,8 @@ impl ServeBlockCache {
     /// saved work. Serve turns it on with `--kv-stitch` or `--ikv-dir` ([`crate::serve::approx_retain_for`]), both of
     /// which `--exact` refuses, so exact mode never has it. It also keeps a mounted file cartridge's prompt checkpoint
     /// in the conversation twin, so the same card's identical repeat binds it instead of stitching again (this was
-    /// `INK_FILE_REUSE`, retired: every cartridge needs `--ikv-dir`, which turns this on, so it never added anything).
+    /// `INK_FILE_REUSE`, retired: serve mounts cartridges only with `--kv-stitch` and `--ikv-dir`, which turn this on, so
+    /// it never added anything).
     pub fn set_approx_retain(&mut self, enabled: bool) {
         self.approx_retain = enabled;
     }
