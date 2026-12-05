@@ -188,6 +188,24 @@ pub const fn tail_trim_start(t: usize) -> usize {
     }
 }
 
+/// One LM-head GEMM for every logits row of a multi-span prefill step ([`span_logits_batch_step`]), instead of one
+/// GEMM per span that reads the whole output matrix each time. The f32 fallback keeps its matrix-vector per span.
+pub const fn batched_span_logits_gate(hgemm: bool, per_span_env: bool) -> Gate {
+    if !hgemm {
+        Gate::Off(OffKind::Mode, "the fp16 path is off (hgemm): the f32 LM head is one matrix-vector product per span")
+    } else if per_span_env {
+        Gate::Off(OffKind::OptOut, "INK_PER_SPAN_LOGITS=1")
+    } else {
+        Gate::On
+    }
+}
+
+/// The engine's per-step predicate: [`batched_span_logits_gate`] on a prefill step with more than one span that
+/// reads logits. One span writes its own logits row (`ar.logits`); decode and verify have their own heads.
+pub const fn span_logits_batch_step(hgemm: bool, per_span: bool, spans: usize, wanted: usize) -> bool {
+    batched_span_logits_gate(hgemm, per_span).is_on() && spans > 1 && wanted > 0
+}
+
 /// Separate split-attention combine pass (`serve` refuses to start without it).
 pub const fn sep_comb_gate(sep_comb: bool) -> Gate {
     if sep_comb {
@@ -414,6 +432,7 @@ pub struct EnvFlags {
     pub tc_exp2: bool,
     pub tc_lazy_rescale: bool,
     pub prefill_ckpt_split: bool,
+    pub per_span_logits: bool,
 }
 
 /// Every switch unset: each at its default (`engine::switches::SWITCHES`).
@@ -441,6 +460,7 @@ impl EnvFlags {
             tc_lazy_rescale: on("INK_TC_LAZY_RESCALE"),
             prefill_ckpt_split: on("INK_PREFILL_CKPT_SPLIT"),
             old_moe_rg: on("INK_OLD_MOE_RG"),
+            per_span_logits: on("INK_PER_SPAN_LOGITS"),
         }
     }
     pub fn from_process() -> EnvFlags {
@@ -552,12 +572,13 @@ pub struct Report {
 }
 
 /// Every id the report can carry (`INK_FAST_PATH_OPT_OUT` accepts these).
-pub const IDS: [&str; 24] = [
+pub const IDS: [&str; 25] = [
     "mpp_tensor",
     "hgemm",
     "tc_prefill_attn",
     "tc_decode_attn",
     "tail_trim",
+    "batched_span_logits",
     "sep_comb",
     "fused_topk",
     "grouped_decode_attn",
@@ -665,6 +686,11 @@ pub fn report(i: &Inputs) -> Report {
         tc_decode_attn_gate(i.hgemm, i.exact, env.no_tc_attn, env.tc_attn_dec_off),
     ));
     paths.push(path("tail_trim", "last-layer tail trim (prefill, one or many spans)", tail_trim_gate(i.hgemm, i.tail)));
+    paths.push(path(
+        "batched_span_logits",
+        "one LM-head GEMM for a multi-span prefill step's logits rows",
+        batched_span_logits_gate(i.hgemm, env.per_span_logits),
+    ));
     paths.push(path("sep_comb", "separate split-attention combine", sep_comb_gate(i.sep_comb)));
     paths.push(path("fused_topk", "router top-k fused into the router", fused_topk_gate(i.sep_topk)));
     paths.push(path("grouped_decode_attn", "shared-K/V grouped decode attention", grouped_decode_attn_gate(i.no_grp_dec)));
@@ -1118,6 +1144,24 @@ mod tests {
         for id in ["hgemm", "tc_prefill_attn", "tail_trim", "grouped_moe_decode", "moe_prefill_specialised", "moe_decode_specialised", "moe_decode_rg"] {
             assert_eq!(off(&r, id).0, OffKind::Mode, "{id}");
         }
+    }
+
+    #[test]
+    fn batched_span_logits_needs_hgemm_several_spans_and_a_wanted_row() {
+        assert!(batched_span_logits_gate(true, false).is_on());
+        assert_eq!(batched_span_logits_gate(true, true), Gate::Off(OffKind::OptOut, "INK_PER_SPAN_LOGITS=1"));
+        assert!(matches!(batched_span_logits_gate(false, false), Gate::Off(OffKind::Mode, _)));
+        assert!(span_logits_batch_step(true, false, 2, 1));
+        assert!(!span_logits_batch_step(true, false, 1, 1), "one span writes ar.logits");
+        assert!(!span_logits_batch_step(true, false, 5, 0), "no span reads logits");
+        assert!(!span_logits_batch_step(true, true, 5, 5));
+        assert!(!span_logits_batch_step(false, false, 5, 5));
+        let read = EnvFlags::read(|n| (n == "INK_PER_SPAN_LOGITS").then(|| "1".to_string()));
+        assert!(read.per_span_logits);
+        let mut i = Inputs::serve_default();
+        assert!(report(&i).paths.iter().any(|p| p.id == "batched_span_logits" && p.on));
+        i.env.per_span_logits = true;
+        assert!(report(&i).paths.iter().any(|p| p.id == "batched_span_logits" && p.kind == Some(OffKind::OptOut)));
     }
 
     #[test]
