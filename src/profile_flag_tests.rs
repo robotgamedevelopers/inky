@@ -61,7 +61,8 @@ fn profile_flags_preserve_each_other_in_both_orders() {
 #[test]
 fn flash_experiments_can_be_selected_together_and_removed_individually() {
     let parse = |flags: &[&str]| {
-        let mut o = serve_args(flags).unwrap();
+        let args = flags.iter().map(|&flag| flag.to_owned()).collect::<Vec<_>>();
+        let mut o = parse_serve(&args, 64, |_| Err(std::env::VarError::NotPresent)).unwrap();
         apply_ink_switches(&mut o, |_| Err(std::env::VarError::NotPresent)).unwrap();
         (o.guided_lookup, o.loopcd_experiment.greedy_shortlist, o.cold_prefix, o.reasoning_loop)
     };
