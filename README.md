@@ -8,7 +8,7 @@ Fast local inference for [**Inkling 2 Mini**](https://thinkingmachines.ai/news/i
 
 Not intended for interactive use. Instead, use it as part of a work system like [nova sprint](https://github.com/mas-bandwidth/nova-sprint).
 
-Use `inky serve --flash` or `inky serve --pro` for a Sprint tier. Both use KV8, KV stitching, 24 lanes, a queue of 128, a 196,608-token context and a 65,536-token output limit. Flash defaults to low effort (0) and a 30-minute response timeout. Pro defaults to max effort (0.99) and a two-hour response timeout. Sprint sets the whole-card deadline separately and should send the matching effort and temperature zero. A card can make several requests.
+Use `inky serve --flash` or `inky serve --pro` for a Sprint tier. Both use KV8, KV stitching, 24 lanes, a queue of 128, a 196,608-token context and a 65,536-token output limit. Flash defaults to low effort (0) and a 10-minute response timeout. Pro defaults to max effort (0.99) and a two-hour response timeout. Sprint sets the whole-card deadline separately and should send the matching effort and temperature zero. A card can make several requests.
 
 `inky run` and `inky chat` also accept the presets and use greedy decoding. Put explicit overrides after the preset. Tune each tier on correctly solved cards per wall-clock hour on its own fixed deck, including time spent on failures.
 

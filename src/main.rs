@@ -812,7 +812,7 @@ impl SprintTier {
             return Err("choose one Sprint tier: --flash or --pro".into());
         }
         let (effort, timeout) = match self {
-            Self::Flash => ("low", "1800"),
+            Self::Flash => ("low", "600"),
             Self::Pro => ("max", "7200"),
         };
         if serve {
@@ -1406,9 +1406,10 @@ mod cli_tests {
 
     #[test]
     fn sprint_tier_presets() {
-        for (flag, effort, secs) in [("--flash", "low", 1800), ("--pro", "max", 7200)] {
+        for (flag, effort, numeric, secs) in [("--flash", "low", "0", 600), ("--pro", "max", "0.99", 7200)] {
             let server = serve_args(&[flag]).unwrap();
             assert_eq!(server.effort, effort);
+            assert_eq!(serve::validate_effort(&server.effort).unwrap(), numeric);
             assert_eq!((server.ctx, server.max_tokens, server.lanes, server.queue), (196608, 65536, 24, 128));
             assert!(server.kv8 && server.kv_stitch && !server.kv4);
             assert_eq!(server.response_timeout, std::time::Duration::from_secs(secs));
