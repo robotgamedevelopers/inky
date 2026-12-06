@@ -1975,6 +1975,41 @@ inline void dec_wring_4k(threadgroup half * sa, device const uchar * wr, uint rt
     }
 }
 
+// Few-token Q8_0 projection. Four output channels in a SIMD group share the
+// activation load. Reduction order differs from the tensor GEMM, so this
+// experimental path is restricted to approximate mode.
+kernel void k_gemm_q8_four_outputs(device const uchar *W [[buffer(0)]], device const uchar *PB [[buffer(1)]],
+                                    device float *A [[buffer(2)]], constant GemmHArgs &args [[buffer(5)]],
+                                    uint2 group [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                                    ushort lane [[thread_index_in_simdgroup]]) {
+    uint si = 0;
+    while (si + 1 < args.nseg && group.y >= args.seg[si + 1].tile_start) ++si;
+    constant HSeg &s = args.seg[si];
+    const uint row = (group.y - s.tile_start) * 16 + sg * 4;
+    if (row >= s.nrows) return;
+    const uint token = group.x;
+    device const half *x = (device const half *)(A + s.xh_off) + ulong(token) * s.K;
+    device const uchar *weights = (s.wsrc ? PB : W) + (ulong(s.w_hi) << 32 | s.w_lo);
+    float4 accum = 0;
+    for (uint k = 4u * lane; k < s.K; k += 128) {
+        float4 v = float4(*(device const half4 *)(x + k));
+        for (uint j = 0; j < 4; ++j) {
+            uint r = min(row + j, s.nrows - 1);
+            device const block_q8_0 *b = (device const block_q8_0 *)(weights + ulong(r) * s.row_bytes) + k / 32;
+            char4 q = *(device const packed_char4 *)(b->qs + k % 32);
+            accum[j] += dot(v, float4(half4(q) * b->d));
+        }
+    }
+    float4 sum = simd_sum(accum);
+    if (lane == 0) {
+        for (uint j = 0; j < 4 && row + j < s.nrows; ++j) {
+            ulong index = ulong(token) * s.ldo + row + j;
+            if (s.hout) ((device half *)(A + s.out_off))[index] = half(sum[j]);
+            else A[s.out_off + index] = sum[j];
+        }
+    }
+}
+
 // RING4K (`INK_DEC_FIXED_COST`, the `_4k` names, sg4 only): one 4 KiB tile (eight threadgroups per core) and a segment
 // lookup for every wtype, so a uniform multi-segment dispatch can use the specialised kernel; k-step order matches the
 // 8 KiB ring, so the bits do too. Without it: the 8 KiB double-buffered ring, specialised kernels single-segment only.

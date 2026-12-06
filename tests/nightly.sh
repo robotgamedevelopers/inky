@@ -77,6 +77,7 @@ for m5_test in \
     engine::kv8_tc_tests::kv8_rows_written_by_prefill_decode_with_the_cpu_row_format \
     engine::kv8_tc_tests::kv8_tc_prefill_attention_sees_exactly_the_keys_of_every_row \
     engine::kv8_tc_tests::kv8_tc_prefill_attention_matches_the_simdgroup_kernels_and_a_cpu_reference \
+    engine::kv8_tc_tests::shortened_swa_prefill_matches_cpu_on_misaligned_and_minimal_windows \
     engine::kv8_tc_tests::kv8_tc_prefill_attention_is_bit_identical_to_the_split_major_grid_and_separate_score_tile \
     engine::kv8_tc_tests::kv8_tc_gpu_checks_catch_planted_kernel_slips \
     engine::kv8_tc_tests::kv8_tc_prefill_attention_runs_lanes_of_different_lengths_in_one_batch \
@@ -106,6 +107,8 @@ for m5_test in \
     engine::verify_sparse_tests::sparse_verify_rows_are_bit_identical_however_many_share_a_step \
     engine::verify_sparse_tests::verify_controller_down_gemm_decode_sized_matches_prefill_bit_for_bit \
     engine::verify_sparse_tests::verify_row_combine_matches_the_decode_combine_bit_for_bit \
+    loopcd_tests::hidden_loopcd_verify_uses_guided_target_and_restores_prefix \
+    loopcd_tests::packed_verify_head_matches_each_row \
     engine::tests::sub4bit_quant_real_model_lmhead_logits_cosine_and_top1_on_m5 \
     serve::block_cache::tests::spill_model::kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate \
     serve::tests::kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5 \

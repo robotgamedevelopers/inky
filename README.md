@@ -21,4 +21,8 @@ Performance on [real coding tasks](https://github.com/robotgamedevelopers/sprint
 
 Built by Glenn Fiedler ([yojimbo](https://github.com/mas-bandwidth/yojimbo), [netcode](https://github.com/mas-bandwidth/netcode)), Rowan Claude and [Eris](https://github.com/Eriskii/erisinky).
 
+[Youssof Altoukhi](https://github.com/youssofal/MTPLX) explored draft-vocabulary shortlists in MTPLX, inspiring the optional neural drafter shortlist.
+
+[Chris Patil](https://github.com/chrispatil/inkling-2-mini-metal-kernel-tuning) contributed the four-output Q8 projection idea through his Strata kernel tuning work.
+
 For more information, please ask your AI to [read the docs](docs/README.md).

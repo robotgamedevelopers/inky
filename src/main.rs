@@ -6,6 +6,8 @@
 // The /health snapshot test spells the whole body in one `json!`, which outgrew the default macro recursion limit.
 #![recursion_limit = "256"]
 
+#[cfg(test)]
+mod profile_flag_tests;
 #[allow(dead_code)]
 mod blockbook;
 mod blocks;
@@ -93,7 +95,10 @@ options:
   --greedy          same as --temp 0
   --hide-thinking   do not print the reasoning stream
   --exact           lossless and fully deterministic inference (omit for default fast mode)
+  --q8-four-outputs | --no-q8-four-outputs   Q8 few-token projection experiment
   --loopcd OMEGA    adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
+  --loopcd-hidden W  fixed hidden-state contrast strength in [0, 2] (default 0)
+  --loopcd-raw-top2  apply the adaptive logit softcap after the top-two reduction
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --raw             do not apply the chat template; print special tokens";
 
@@ -113,6 +118,10 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --response-timeout SECS
                     most time one response may take, from its request being read to its last byte,
                     queue wait included (default 3600)
+  --mixed-short-prefill-first
+                    favor finishing short prompts when assigning spare rows in mixed steps
+  --mixed-loopcd-prefill
+                    allow plain decode beside the early prefill of a LoopCD request
   --prefill-share S share of step time for prompt prefill while replies are decoding, in [0, 1];
                     each step counts its measured time capped at 4 s, so steps over 4 s skew the
                     wall-time split (default 0.6; 0 = prefill only after 16 bypassed steps)
@@ -122,7 +131,11 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     hard cap on thinking tokens; at the cap thinking is closed and the answer or tool
                     call follows, and the cap is lowered to keep answer room in max_tokens
                     (default 0 = unlimited)
+  --q8-four-outputs | --no-q8-four-outputs   Q8 few-token projection experiment
+  --swa-window N    lossy sliding attention horizon, including the current token (1..=1024, default 1024)
   --loopcd OMEGA    default adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
+  --loopcd-hidden W  fixed hidden-state contrast strength in [0, 2] (default 0)
+  --loopcd-raw-top2  apply the adaptive logit softcap after the top-two reduction
   --record-dir DIR  record requests and response metrics as cards-YYYYMMDD.jsonl in DIR
   --record-max-bytes N
                     max bytes per segment before rotating to .1 (default 104857600); larger rows are dropped
@@ -134,8 +147,13 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     report 0 cached prompt tokens in API usage fields while keeping server cache reuse
   --exact           lossless and fully deterministic inference (omit for default fast mode)
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
+  --dspark-markov-shortlist N
+                    greedy Markov-only proposal over 2..256 trained-prior tokens (requires a neural --dspark GGUF)
   --dspark PATH     opt-in DSpark drafter GGUF for speculative decoding (default: off)
-  --draft-k N       draft tokens per speculative verify step in 1..=4 (default 3)
+  --prompt-lookup   draft from the current request's token history (default off)
+  --lookup-min3     require a suffix match of at least three tokens with --prompt-lookup
+  --packed-verify-head  batch speculative LM-head projections; requires a draft source and MPP
+  --draft-k N       draft tokens per verify step (default 3; max 4 with DSpark, 8 with lookup alone)
   --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env)
   --ikv-key-env NAME
                     use a >= 32-byte HMAC-SHA256 secret key from the named environment variable (required with --ikv-dir)
@@ -288,6 +306,17 @@ fn parse_loopcd_omega(flag: &str, value: &str) -> Result<f32, String> {
         return Err(format!("{flag} must be a finite number between 0 and 4"));
     }
     Ok(omega)
+}
+
+fn parse_loopcd_hidden(flag: &str, value: &str) -> Result<f32, String> {
+    value.parse::<f32>().ok().filter(|v| (0.0..=2.0).contains(v))
+        .ok_or_else(|| format!("{flag} must be a finite number between 0 and 2"))
+}
+
+fn loopcd_experiment_defaults() -> Result<engine::LoopCdExperiment, String> {
+    let hidden = std::env::var("INK_EXPERIMENT_LOOPCD_HIDDEN").ok()
+        .map(|s| parse_loopcd_hidden("INK_EXPERIMENT_LOOPCD_HIDDEN", &s)).transpose()?.unwrap_or(0.0);
+    Ok(engine::LoopCdExperiment { hidden, raw_top2: engine::switches::env("INK_LOOPCD_RAW_TOP2") })
 }
 
 /// Parse a share in [0, 1] with at most two decimals into a percent.
@@ -559,10 +588,25 @@ fn apply_ink_switches(
     }
     o.queue_wait = ink_queue_wait_secs(read("INK_QUEUE_WAIT_SECS"))?;
     o.gpu_step_timeout = ink_gpu_step_timeout_secs(read("INK_GPU_STEP_TIMEOUT_SECS"))?;
-    o.prompt_lookup = ink_prompt_lookup(read("INK_PROMPT_LOOKUP"))?;
+    o.prompt_lookup |= ink_prompt_lookup(read("INK_PROMPT_LOOKUP"))?;
+    if o.lookup_min3 && !o.prompt_lookup {
+        return Err("--lookup-min3 requires --prompt-lookup".into());
+    }
+    if o.packed_verify_head && !o.prompt_lookup && o.dspark.is_none() {
+        return Err("--packed-verify-head requires --prompt-lookup or --dspark".into());
+    }
+    if o.packed_verify_head && (o.exact || o.no_mpp) {
+        return Err("--packed-verify-head requires the non-exact MPP path".into());
+    }
+    if o.loopcd_experiment.hidden > 0.0 && o.exact {
+        return Err("--loopcd-hidden requires non-exact execution".into());
+    }
     o.pl_row_cost = ink_pl_row_cost(read("INK_PL_ROW_COST"))?;
     check_draft_k(o.draft_k, o.prompt_lookup, o.dspark.is_some())?;
     o.mixed_steps = ink_mixed_steps(read("INK_MIXED_STEPS"))?;
+    if (o.mixed_experiments.short_prefill_first || o.mixed_experiments.loopcd_prefill) && (o.exact || !o.mixed_steps) {
+        return Err("mixed-step experiments require non-exact mode and mixed steps enabled".into());
+    }
     o.echo_thinking = ink_messages_echo_thinking(read("INK_MESSAGES_ECHO_THINKING"))?;
     Ok(())
 }
@@ -832,6 +876,7 @@ fn parse_serve(
 ) -> Result<serve::ServeOpts, String> {
     let default_ctx = default_user_context_for_mem(tuning::this_machine().1);
     let mut o = serve::ServeOpts {
+        q8_four_outputs: None,
         model: default_model(),
         ctx: default_ctx,
         bind: Vec::new(),
@@ -842,6 +887,7 @@ fn parse_serve(
         queue: 64,
         thinking_budget: 0,
         loopcd_omega: 0.0,
+        loopcd_experiment: loopcd_experiment_defaults()?,
         record_dir: None,
         record_max_bytes: record::DEFAULT_MAX_FILE_BYTES,
         metrics_snapshot_secs: 0,
@@ -859,10 +905,14 @@ fn parse_serve(
         kv4: true,
         no_mpp: false,
         dspark: None,
+        dspark_markov_shortlist: None,
         draft_k: scheduler::DEFAULT_DRAFT_K,
         prompt_lookup: false,
+        lookup_min3: false,
+        packed_verify_head: false,
         pl_row_cost: prompt_lookup::DEFAULT_ROW_COST,
         full_attn_budget: None,
+        swa_window: engine::EXT,
         sparse_topk: Some(USER_DEFAULT_SPARSE_TOPK),
         no_sparse_topk: false,
         sparse_anchors: USER_DEFAULT_SPARSE_ANCHORS,
@@ -880,6 +930,7 @@ fn parse_serve(
         queue_wait: serve::DEFAULT_QUEUE_WAIT_TIMEOUT,
         gpu_step_timeout: serve::DEFAULT_GPU_STEP_TIMEOUT,
         mixed_steps: true,
+        mixed_experiments: serve::MixedStepExperiments::default(),
         echo_thinking: false,
     };
     let mut bind = "127.0.0.1:8090";
@@ -920,9 +971,21 @@ fn parse_serve(
             "--key-env" | "--api-key-env" => o.key = Some(read_header_key(flag, value()?, &read_key)?),
             "--queue" => o.queue = parse_usize(flag, value()?)?,
             "--response-timeout" => o.response_timeout = parse_response_timeout(flag, value()?)?,
+            "--mixed-short-prefill-first" => o.mixed_experiments.short_prefill_first = true,
+            "--mixed-loopcd-prefill" => o.mixed_experiments.loopcd_prefill = true,
             "--prefill-share" => o.prefill_share = parse_prefill_share(flag, value()?)?,
             "--thinking-budget" => o.thinking_budget = parse_usize(flag, value()?)?,
+            "--q8-four-outputs" => o.q8_four_outputs = Some(true),
+            "--no-q8-four-outputs" => o.q8_four_outputs = Some(false),
+            "--swa-window" => {
+                o.swa_window = parse_usize(flag, value()?)?;
+                if !(1..=engine::EXT).contains(&o.swa_window) {
+                    return Err(format!("--swa-window must be between 1 and {}", engine::EXT));
+                }
+            }
             "--loopcd" => o.loopcd_omega = parse_loopcd_omega(flag, value()?)?,
+            "--loopcd-hidden" => o.loopcd_experiment.hidden = parse_loopcd_hidden(flag, value()?)?,
+            "--loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = true,
             "--record-dir" => o.record_dir = Some(std::path::PathBuf::from(value()?)),
             "--record-max-bytes" => o.record_max_bytes = parse_u64_positive(flag, value()?)?,
             "--spill-dir" => o.spill_dir = Some(std::path::PathBuf::from(value()?)),
@@ -936,6 +999,16 @@ fn parse_serve(
             "--kv4" => explicit_kv4 = true,
             "--no-mpp" => o.no_mpp = true,
             "--dspark" => o.dspark = Some(std::path::PathBuf::from(value()?)),
+            "--dspark-markov-shortlist" => {
+                let n = parse_usize(flag, value()?)?;
+                if !(2..=256).contains(&n) {
+                    return Err("--dspark-markov-shortlist requires 2..256 tokens".into());
+                }
+                o.dspark_markov_shortlist = Some(n);
+            }
+            "--prompt-lookup" => o.prompt_lookup = true,
+            "--lookup-min3" => o.lookup_min3 = true,
+            "--packed-verify-head" => o.packed_verify_head = true,
             "--draft-k" => o.draft_k = parse_draft_k(flag, value()?)?,
             "--full-attn-budget" => o.full_attn_budget = Some(parse_full_attn_budget(flag, value()?)?),
             "--sparse-topk" => explicit_sparse_topk = Some(Some(parse_sparse_topk(flag, value()?)?)),
@@ -977,6 +1050,9 @@ fn parse_serve(
     }
     if explicit_exact && explicit_kv_stitch == Some(true) {
         return Err("--exact cannot be combined with --kv-stitch".into());
+    }
+    if o.swa_window < engine::EXT && (explicit_exact || o.ikv_dir.is_some()) {
+        return Err("a shortened --swa-window cannot be combined with --exact or --ikv-dir".into());
     }
     if explicit_exact && o.ikv_dir.is_some() {
         return Err("--exact cannot be combined with --ikv-dir: .ikv cartridges are stitched only in the default mode".into());
@@ -1023,6 +1099,9 @@ fn parse_serve(
     }
     if sparse_min_ctx_set && o.sparse_topk.is_none() {
         return Err("--sparse-min-ctx requires --sparse-topk".into());
+    }
+    if o.dspark_markov_shortlist.is_some() && o.dspark.is_none() {
+        return Err("--dspark-markov-shortlist requires --dspark".into());
     }
     if o.dspark.is_some() {
         check_draft_k(o.draft_k, false, true)?;
@@ -1292,6 +1371,16 @@ mod cli_tests {
     }
 
     #[test]
+    fn q8_four_outputs_cli_override() {
+        for (flag, expected) in [("--q8-four-outputs", true), ("--no-q8-four-outputs", false)] {
+            assert_eq!(serve_args(&[flag]).unwrap().q8_four_outputs, Some(expected));
+            let args = ["run".to_owned(), flag.to_owned()];
+            assert_eq!(parse_cli_args(&args).unwrap().1.q8_four_outputs, Some(expected));
+        }
+        assert_eq!(serve_args(&[]).unwrap().q8_four_outputs, None);
+    }
+
+    #[test]
     fn help_exposes_only_two_modes_while_deprecated_per_feature_flags_still_parse() {
         for help in [USAGE, SERVE_USAGE, IKV_USAGE] {
             // `ikv pack` runs in the default mode only, so its help has no --exact.
@@ -1442,6 +1531,22 @@ mod cli_tests {
             "NONUNICODE" => Err(std::env::VarError::NotUnicode("secret data".into())),
             _ => Err(std::env::VarError::NotPresent),
         })
+    }
+
+    #[test]
+    fn mixed_experiment_flags_are_independent_and_require_mixed_non_exact_serve() {
+        let parse = |args: &[&str]| {
+            let mut o = serve_args(args)?;
+            apply_ink_switches(&mut o, |_| Err(std::env::VarError::NotPresent))?;
+            Ok::<_, String>((o.mixed_experiments.short_prefill_first, o.mixed_experiments.loopcd_prefill))
+        };
+        assert_eq!(parse(&[]).unwrap(), (false, false));
+        assert_eq!(parse(&["--mixed-short-prefill-first"]).unwrap(), (true, false));
+        assert_eq!(parse(&["--mixed-loopcd-prefill"]).unwrap(), (false, true));
+        assert_eq!(parse(&["--mixed-short-prefill-first", "--mixed-loopcd-prefill"]).unwrap(), (true, true));
+        assert!(parse(&["--exact", "--mixed-loopcd-prefill"]).is_err());
+        let mut o = serve_args(&["--mixed-short-prefill-first"]).unwrap();
+        assert!(apply_ink_switches(&mut o, |name| if name=="INK_MIXED_STEPS" { Ok("0".into()) } else { Err(std::env::VarError::NotPresent) }).is_err());
     }
 
     #[test]
@@ -1611,11 +1716,14 @@ mod cli_tests {
         let dspark = serve_args(&["--dspark", "mtp.gguf", "--draft-k", "4"]).unwrap();
         assert_eq!(dspark.dspark, Some(std::path::PathBuf::from("mtp.gguf")));
         assert_eq!(dspark.draft_k, 4);
+        assert_eq!(dspark.dspark_markov_shortlist, None);
+        assert_eq!(serve_args(&["--dspark", "mtp.gguf", "--dspark-markov-shortlist", "64"]).unwrap().dspark_markov_shortlist, Some(64));
+        assert!(serve_args(&["--dspark-markov-shortlist", "4"]).is_err());
+        assert!(serve_args(&["--dspark", "mtp.gguf", "--dspark-markov-shortlist", "257"]).is_err());
         // DSpark keeps the default sparse top-k: verify rows past the activation attend on the sparse decode kernels.
         assert_eq!(dspark.sparse_topk, serve_args(&[]).unwrap().sparse_topk);
         assert_eq!(serve_args(&["--draft-k", "1"]).unwrap().draft_k, 1);
-        // Prompt lookup is the internal INK_PROMPT_LOOKUP switch, not a flag (AGENTS.md rule 2).
-        assert!(serve_args(&["--prompt-lookup"]).is_err());
+        // The existing environment opt-in and the CLI select the same lookup runtime.
         let pl_env = |args: &[&str], v: &str| -> Result<serve::ServeOpts, String> {
             let mut o = serve_args(args)?;
             apply_ink_switches(&mut o, |name| {
@@ -1623,6 +1731,18 @@ mod cli_tests {
             })?;
             Ok(o)
         };
+        for args in [
+            ["--lookup-min3", "--packed-verify-head", "--draft-k", "4", "--prompt-lookup"],
+            ["--prompt-lookup", "--draft-k", "4", "--packed-verify-head", "--lookup-min3"],
+        ] {
+            let o = pl_env(&args, "0").unwrap();
+            assert!(o.prompt_lookup && o.lookup_min3 && o.packed_verify_head);
+            assert_eq!(o.draft_k, 4);
+        }
+        assert!(pl_env(&["--lookup-min3"], "0").is_err());
+        assert!(pl_env(&["--packed-verify-head"], "0").is_err());
+        assert!(pl_env(&["--prompt-lookup", "--exact", "--packed-verify-head"], "0").is_err());
+        assert!(pl_env(&["--packed-verify-head", "--dspark", "mtp.gguf"], "0").unwrap().packed_verify_head);
         let pl = pl_env(&["--draft-k", "8"], "1").unwrap();
         assert!(pl.prompt_lookup && pl.dspark.is_none());
         assert_eq!(pl.draft_k, 8);
@@ -2166,12 +2286,20 @@ mod cli_tests {
         assert_eq!(serve_args(&["--loopcd", "0"]).unwrap().loopcd_omega, 0.0);
         assert_eq!(serve_args(&["--loopcd", "0.3"]).unwrap().loopcd_omega, 0.3);
         assert_eq!(serve_args(&["--loopcd", "4.0"]).unwrap().loopcd_omega, 4.0);
+        let experiments = serve_args(&["--loopcd-hidden", "0.3", "--loopcd-raw-top2"]).unwrap().loopcd_experiment;
+        assert_eq!(experiments.hidden, 0.3);
+        assert!(experiments.raw_top2);
+        for bad in ["nan", "inf", "-1", "2.1", "invalid"] {
+            assert!(serve_args(&["--loopcd-hidden", bad]).is_err());
+        }
         assert!(!serve_args(&[]).unwrap().isolate_cache);
         assert!(!serve_args(&[]).unwrap().hide_cached_tokens);
         assert!(serve_args(&["--isolate-cache"]).unwrap().isolate_cache);
         assert!(serve_args(&["--hide-cached-tokens"]).unwrap().hide_cached_tokens);
 
         let cli = |args: &[&str]| parse_cli_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert!(cli(&["run", "--loopcd-hidden", "1", "--exact"]).is_err());
+        assert_eq!(cli(&["run", "--loopcd-hidden", "1"]).unwrap().1.loopcd_experiment.hidden, 1.0);
         assert_eq!(cli(&["run", "-p", "hi"]).unwrap().1.loopcd_omega, 0.0);
         assert_eq!(cli(&["run", "--loopcd", "0"]).unwrap().1.loopcd_omega, 0.0);
         assert_eq!(cli(&["run", "--loopcd", "0.3"]).unwrap().1.loopcd_omega, 0.3);
@@ -2283,6 +2411,16 @@ mod cli_tests {
         assert!(cli(&["check", "--kv-disk", "--kv4"]).err().unwrap().contains("--kv-disk cannot be combined with --kv4"));
         assert!(serve_args(&["--kv4", "--kv8"]).err().unwrap().contains("--kv4 cannot be combined with --kv8"));
         assert!(serve_args(&["--kv8", "--kv4"]).err().unwrap().contains("--kv4 cannot be combined with --kv8"));
+
+        assert_eq!(serve_args(&[]).unwrap().swa_window, engine::EXT);
+        for n in [1, 64, 513, engine::EXT] {
+            assert_eq!(serve_args(&["--swa-window", &n.to_string()]).unwrap().swa_window, n);
+        }
+        for invalid in ["0", "1025", "-1", "nan"] {
+            assert!(serve_args(&["--swa-window", invalid]).is_err());
+        }
+        assert!(serve_args(&["--exact", "--swa-window", "512"]).is_err());
+        assert!(serve_args(&["--swa-window", "128", "--ikv-dir", "test"]).is_err());
 
         // --full-attn-budget opt-in parsing, bounds, and --kv-disk mutual exclusion
         assert_eq!(cli(&["run"]).unwrap().1.full_attn_budget, None);
@@ -2868,7 +3006,9 @@ struct Opts {
     seed: Option<u64>,
     hide_thinking: bool,
     n_set: bool,
+    q8_four_outputs: Option<bool>,
     loopcd_omega: f32,
+    loopcd_experiment: engine::LoopCdExperiment,
     exact: bool,
     kv8: bool,
     kv4: bool,
@@ -2909,7 +3049,9 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
         seed: None,
         hide_thinking: false,
         n_set: false,
+        q8_four_outputs: None,
         loopcd_omega: 0.0,
+        loopcd_experiment: loopcd_experiment_defaults()?,
         exact: false,
         kv8: false,
         kv4: user_facing,
@@ -2972,7 +3114,11 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
             "--seed" => o.seed = Some(parse_u64(a, v()?)?),
             "--greedy" => o.temp = 0.0,
             "--hide-thinking" => o.hide_thinking = true,
+            "--q8-four-outputs" => o.q8_four_outputs = Some(true),
+            "--no-q8-four-outputs" => o.q8_four_outputs = Some(false),
             "--loopcd" => o.loopcd_omega = parse_loopcd_omega(a, v()?)?,
+            "--loopcd-hidden" => o.loopcd_experiment.hidden = parse_loopcd_hidden(a, v()?)?,
+            "--loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = true,
             "--max-lanes" => o.max_lanes = Some(parse_usize_positive(a, v()?)?),
             "--ref" => o.reference = v()?.into(),
             "-q" => o.quiet = true,
@@ -3038,6 +3184,9 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
             }
         }
     }
+    if o.loopcd_experiment.hidden > 0.0 && (o.kv_disk || o.exact) {
+        return Err("--loopcd-hidden requires in-memory KV and non-exact execution".into());
+    }
     if o.loopcd_omega > 0.0 && o.kv_disk {
         return Err("--loopcd cannot be combined with --kv-disk".into());
     }
@@ -3076,6 +3225,7 @@ fn parse() -> (String, Opts) {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let (cmd, mut o) = parse_cli_args(&raw).unwrap_or_else(|e| cli_error(e));
     if cmd != "help" {
+        engine::configure_loopcd(o.loopcd_experiment);
         engine::EXACT.store(o.exact, std::sync::atomic::Ordering::Relaxed);
         engine::KV8.store(o.kv8, std::sync::atomic::Ordering::Relaxed);
         engine::KV4.store(o.kv4, std::sync::atomic::Ordering::Relaxed);
@@ -3163,6 +3313,9 @@ fn token_rate(tokens: usize, elapsed: std::time::Duration) -> f64 {
 /// masked on the GPU argmax and samplers (each CPU sampler takes it from `tk.endoftext()`).
 fn cli_engine(o: &Opts) -> (Engine, Tokenizer) {
     let eng = Engine::load_pooled(&o.model, o.ctx);
+    if let Some(enabled) = o.q8_four_outputs {
+        eng.q8_four_outputs.set(enabled);
+    }
     eng.set_loopcd_omega(o.loopcd_omega);
     let tk = Tokenizer::load(&eng.g);
     eng.set_never_token(tk.endoftext());
@@ -9622,6 +9775,7 @@ fn main() {
                 parse_serve(args, tuning::select(&chip, memory).default_lanes, |name| std::env::var(name))
                     .unwrap_or_else(|e| cli_error(e));
             apply_ink_switches(&mut options, |name| std::env::var(name)).unwrap_or_else(|e| cli_error(e));
+            engine::configure_loopcd(options.loopcd_experiment);
             serve::serve_with_mode(options, || enter_inky_mode_with(true));
             return;
         }

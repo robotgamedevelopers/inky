@@ -1740,6 +1740,40 @@ fn resumed_lane_takes_the_age_and_owed_place_of_the_lane_it_left() {
 // ---- Mixed steps (`INK_MIXED_STEPS=1`, `ServeStepPlanner::with_mixed_steps`) ----------------
 
 #[test]
+fn mixed_short_prefill_first_can_finish_a_prompt_without_skipping_other_lanes() {
+    let inputs = [
+        ServeLaneInput { runnable: true, n_past: 128, pf_end: 128, has_pending_decode: true },
+        ServeLaneInput { runnable: true, n_past: 0, pf_end: 4096, has_pending_decode: false },
+        ServeLaneInput { runnable: true, n_past: 0, pf_end: 128, has_pending_decode: false },
+    ];
+    let plan = |short_first, allow_mixed| {
+        let mut p = ServeStepPlanner::new(3, 16)
+            .with_prefill_share(60)
+            .with_mixed_steps(true)
+            .with_mixed_short_prefill_first(short_first);
+        for i in 0..3 {
+            p.on_admit(i);
+        }
+        let plan = p.plan_step(&inputs, 193, 64, 192, allow_mixed).0.unwrap();
+        if let ServeStepPlan::Mixed { prefill, .. } = &plan {
+            assert_eq!(p.short_prefill_changed_execution(prefill), short_first);
+        }
+        assert!(!p.short_prefill_changed_execution(&[]), "no surviving prefills");
+        assert!(!p.short_prefill_changed_execution(&[(1, 0, 128)]), "ordinary allocation");
+        p.complete_step();
+        // Surplus can finish both lanes: changing priority changes no actual grant.
+        let all = p.plan_step(&inputs, 8193, 64, 8192, allow_mixed).0.unwrap();
+        if let ServeStepPlan::Mixed { prefill, .. } = all {
+            assert!(!p.short_prefill_changed_execution(&prefill));
+        }
+        plan
+    };
+    assert_eq!(plan(false, true), ServeStepPlan::Mixed { decode: vec![0], prefill: vec![(1, 0, 128), (2, 0, 64)] });
+    assert_eq!(plan(true, true), ServeStepPlan::Mixed { decode: vec![0], prefill: vec![(1, 0, 64), (2, 0, 128)] });
+    assert_eq!(plan(true, false), plan(false, false));
+}
+
+#[test]
 fn mixed_step_zero_credit_delta_and_reset_on_drain() {
     let mut p = ServeStepPlanner::new(3, 16).with_prefill_share(60).with_mixed_steps(true);
     assert!(p.mixed_steps());
@@ -1979,8 +2013,11 @@ fn mixed_steps_random_walk_keeps_fairness_the_prefill_cap_and_the_budget() {
     };
     let mut mixed_steps = 0usize;
     let mut capped_mixed = 0usize;
-    for share in [0u32, 60, 100] {
-        let mut p = ServeStepPlanner::new(N, W).with_prefill_share(share).with_mixed_steps(true);
+    for (share, short_first) in [0u32, 60, 100].into_iter().flat_map(|s| [(s, false), (s, true)]) {
+        let mut p = ServeStepPlanner::new(N, W)
+            .with_prefill_share(share)
+            .with_mixed_steps(true)
+            .with_mixed_short_prefill_first(short_first);
         let mut inputs = vec![ServeLaneInput { runnable: false, n_past: 0, pf_end: 0, has_pending_decode: false }; N];
         let mut live = [false; N];
         for step in 0..4000 {

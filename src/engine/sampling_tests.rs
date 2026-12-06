@@ -628,3 +628,47 @@ fn metal_topk_candidates_match_cpu_reference() {
         }
     }
 }
+
+#[test]
+fn hidden_loopcd_preserves_reference_and_blends_both_blocks() {
+    if !metal_device_runs_compute() {
+        return;
+    }
+    let all = include_str!("../kernels.metal");
+    let start = all.find("kernel void k_loopcd_hidden(").unwrap();
+    let end = all[start..].find("struct LoopCdArgs").unwrap() + start;
+    let source = format!("#include <metal_stdlib>\nusing namespace metal;\n{}", &all[start..end]);
+    let gpu = Gpu::new(&source, &["k_loopcd_hidden"]);
+    // A partial final threadgroup and gaps between all six vectors catch over-writes.
+    const N: usize = 259;
+    const STRIDE: usize = N + 9;
+    let before: Vec<f32> = (0..6 * STRIDE).map(|i| (i % 97) as f32 * 0.25 - 11.0).collect();
+    let mut expected = before.clone();
+    let arena = gpu.buffer(before.len() * size_of::<f32>());
+    unsafe { std::ptr::copy_nonoverlapping(before.as_ptr(), arena.contents().as_ptr().cast::<f32>(), before.len()); }
+    for block in 0..2 {
+        for k in 0..N {
+            let weak = before[block * STRIDE + k];
+            let strong = before[(block + 2) * STRIDE + k];
+            expected[(block + 4) * STRIDE + k] = weak;
+            expected[(block + 2) * STRIDE + k] = strong + 0.25 * (strong - weak);
+        }
+    }
+    let cb = gpu.cmd();
+    let e = Enc::new(&cb);
+    e.buf(&arena, 0, 2);
+    e.pso(&gpu.pso("k_loopcd_hidden"));
+    let stride = STRIDE as u32;
+    for (base, save) in [(0, 1), (2 * stride, 0)] {
+        let args = [base, base + stride, 4 * stride, 5 * stride, N as u32, 0.25f32.to_bits(), save];
+        e.bytes(&args, 5);
+        e.dispatch((N.div_ceil(256), 2, 1), 256);
+        e.barrier();
+    }
+    e.end();
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+    let actual = unsafe { std::slice::from_raw_parts(arena.contents().as_ptr().cast::<f32>(), before.len()) };
+    assert_eq!(actual, expected);
+}

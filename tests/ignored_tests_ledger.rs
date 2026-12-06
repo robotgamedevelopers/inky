@@ -145,6 +145,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/kv8_tc_tests.rs",
+            "shortened_swa_prefill_matches_cpu_on_misaligned_and_minimal_windows",
+            "tests/nightly.sh",
+            "engine::kv8_tc_tests::shortened_swa_prefill_matches_cpu_on_misaligned_and_minimal_windows",
+        ),
+        (
+            "src/engine/kv8_tc_tests.rs",
             "kv8_tc_prefill_attention_is_bit_identical_to_the_split_major_grid_and_separate_score_tile",
             "tests/nightly.sh",
             "engine::kv8_tc_tests::kv8_tc_prefill_attention_is_bit_identical_to_the_split_major_grid_and_separate_score_tile",
@@ -424,6 +430,18 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "multi_layer_native_checkpoint_gguf_loads_nv4_gscale_and_mx8",
             ".github/workflows/nightly.yml",
             "gguf::tests::multi_layer_native_checkpoint_gguf_loads_nv4_gscale_and_mx8",
+        ),
+        (
+            "src/loopcd_tests.rs",
+            "hidden_loopcd_verify_uses_guided_target_and_restores_prefix",
+            "tests/nightly.sh",
+            "loopcd_tests::hidden_loopcd_verify_uses_guided_target_and_restores_prefix",
+        ),
+        (
+            "src/loopcd_tests.rs",
+            "packed_verify_head_matches_each_row",
+            "tests/nightly.sh",
+            "loopcd_tests::packed_verify_head_matches_each_row",
         ),
         (
             "src/loopcd_tests.rs",

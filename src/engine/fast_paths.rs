@@ -118,6 +118,7 @@ pub const fn tc_decode_attn_gate(hgemm: bool, exact: bool, no_tc_attn_env: bool,
 /// `fast_path_*_total`). Counted where the engine encodes the dispatch, so a path the report calls on but no step
 /// reached stays at 0.
 pub struct Exposure {
+    pub q8_four_outputs: std::sync::atomic::AtomicU64,
     /// tensor-core decode attention dispatches (`k_attn_tc_dec`, `_solo`, `k_attn_tc_grp_dec`, `k_attn_tc_sparse_dec`)
     pub tc_decode_attn: std::sync::atomic::AtomicU64,
     /// tensor-core prefill attention dispatches (`k_attn_tc_fixed_b`, `k_attn_tc_fixed_blk`)
@@ -134,6 +135,7 @@ pub struct Exposure {
 }
 
 pub static EXPOSURE: Exposure = Exposure {
+    q8_four_outputs: std::sync::atomic::AtomicU64::new(0),
     tc_decode_attn: std::sync::atomic::AtomicU64::new(0),
     tc_prefill_attn: std::sync::atomic::AtomicU64::new(0),
     tc_exp2: std::sync::atomic::AtomicU64::new(0),
@@ -147,6 +149,10 @@ pub static EXPOSURE: Exposure = Exposure {
 #[inline]
 pub fn count_dispatch(pso: &str) {
     use std::sync::atomic::Ordering::Relaxed;
+    if pso == "k_gemm_q8_four_outputs" {
+        EXPOSURE.q8_four_outputs.fetch_add(1, Relaxed);
+        return;
+    }
     let Some(rest) = pso.strip_prefix("k_attn_tc_") else { return };
     if rest.starts_with("fixed") {
         EXPOSURE.tc_prefill_attn.fetch_add(1, Relaxed);

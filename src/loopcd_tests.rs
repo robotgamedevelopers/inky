@@ -21,6 +21,62 @@ fn differs_from_plain(guided: &[f32], plain: &[f32], cap: f32) -> bool {
 
 const OMEGA: f32 = 4.0;
 
+#[test]
+#[ignore = "compares every verification logit on an M5 with an Inkling GGUF"]
+fn packed_verify_head_matches_each_row() {
+    let path = std::env::var("INKY_MODEL").unwrap_or_else(|_| default_model());
+    let eng = Engine::load_with_mode(&path, 256, crate::blocks::KvMode::Kv8, 128).unwrap();
+    assert!(eng.hgemm);
+    eng.ensure_batch(128);
+    eng.ensure_dbatch(24);
+    let tk = Tokenizer::load(&eng.g);
+    for (width, k) in [(1, 2), (4, 4), (16, 7), (24, 4)] {
+        let lanes: Vec<_> = (0..width).map(|i| {
+            let lane = Lane::new(&eng);
+            let run = eng.on(&lane);
+            let text = format!("fn card_{i}(value: u32) -> u32 {{ value.wrapping_mul({}) }}", i + 3);
+            let tokens = tk.encode(&text, false);
+            let pos = tokens.len() - k - 1;
+            assert!(pos > 1);
+            run.reserve(256, false);
+            run.set_tokens(0, &tokens);
+            let cb = eng.gpu.cmd();
+            run.encode_prefill(&cb, 0, pos, false, false);
+            complete(cb);
+            (lane, pos)
+        }).collect();
+        let spans: Vec<_> = lanes.iter().map(|(lane, p0)| Span { lane, p0: *p0, t: k + 1 }).collect();
+        let mut reference = Vec::new();
+        let mut samples = Vec::new();
+        for (iteration, per_row) in [true, false, true, false, false, true].into_iter().enumerate() {
+            eng.packed_verify_head.set(!per_row);
+            let cb = eng.gpu.cmd();
+            let packed_before = eng.packed_verify_batches.get();
+            eng.encode_verify(&cb, &spans, k);
+            assert_eq!(eng.packed_verify_batches.get() - packed_before, u64::from(!per_row));
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+            if iteration >= 2 {
+                samples.push((per_row, 1000.0 * (cb.GPUEndTime() - cb.GPUStartTime())));
+            }
+            for row in 0..width * (k + 1) {
+                let actual = eng.span_logits(row);
+                if iteration == 0 {
+                    assert!(actual.iter().all(|v| v.is_finite()));
+                    reference.push(actual.to_vec());
+                } else {
+                    assert!(same_row(&actual, &reference[row]), "width={width} k={k} row={row} per_row={per_row}");
+                }
+            }
+            for (i, (lane, _)) in lanes.iter().enumerate() {
+                eng.rollback_verify(lane, i, 0);
+            }
+        }
+        println!("verify_gpu_ms width={width} k={k} per_row_and_ms={samples:?}");
+    }
+}
+
 fn load_fixture() -> (Engine, Tokenizer, Vec<u32>) {
     let model = std::env::var("INKY_MODEL").unwrap_or_else(|_| default_model());
     let eng = Engine::load(&model, 128);
@@ -220,4 +276,74 @@ fn loopcd_cached_prompt_first_token_and_mixed_tie_isolation() {
     );
     pool.shutdown();
     cold_pool.shutdown();
+}
+#[test]
+#[ignore = "needs the Inkling model and an M5; run this hidden-strength arm in its own process"]
+fn hidden_loopcd_verify_uses_guided_target_and_restores_prefix() {
+    crate::engine::configure_loopcd(crate::engine::LoopCdExperiment { hidden: 0.3, raw_top2: false });
+    let model = std::env::var("INKY_MODEL").unwrap_or_else(|_| default_model());
+    let eng = Engine::load_with_mode(&model, 256, crate::blocks::KvMode::Kv8, 64).unwrap();
+    eng.packed_verify_head.set(true);
+    eng.ensure_batch(64);
+    let tk = Tokenizer::load(&eng.g);
+    eng.ensure_dbatch(2);
+    let rows = [
+        tk.encode("The traveler had one question left for the ship captain.", false),
+        tk.encode("Both prime numbers were smaller than the smallest square.", false),
+    ];
+    let prepare = |tokens: &[u32]| {
+        let lane = Lane::new(&eng);
+        let r = eng.on(&lane);
+        r.reserve(tokens.len() + 5, true);
+        r.set_tokens(0, tokens);
+        let cb = eng.gpu.cmd();
+        r.encode_prefill(&cb, 0, tokens.len() - 4, false, false);
+        complete(cb);
+        lane
+    };
+    let reference = rows.iter().map(|r| prepare(r)).collect::<Vec<_>>();
+    let trial = rows.iter().map(|r| prepare(r)).collect::<Vec<_>>();
+    fn spans<'a>(lanes: &'a [Lane], rows: &[Vec<u32>], offset: usize, size: usize) -> Vec<Span<'a>> {
+        lanes.iter().zip(rows).map(|(lane, tokens)| Span { lane, p0:tokens.len()-4+offset, t:size }).collect()
+    }
+    let mut reference_logits = Vec::new();
+    for offset in 0..4 {
+        let cb = eng.gpu.cmd();
+        eng.encode_decode(&cb, &spans(&reference, &rows, offset, 1), true, false);
+        complete(cb);
+        reference_logits.push((0..2).map(|i| eng.span_logits(i).to_vec()).collect::<Vec<_>>());
+    }
+    let count = || crate::engine::LOOPCD_HIDDEN_BLENDS.load(std::sync::atomic::Ordering::Relaxed);
+    let before = count();
+    let cb = eng.gpu.cmd();
+    eng.encode_verify(&cb, &spans(&trial, &rows, 0, 4), 3);
+    complete(cb);
+    assert!(count() > before, "verifier skipped the hidden blend");
+    let check_row = |got: &[f32], want: &[f32]| {
+        let argmax = |a: &[f32]| a.iter().enumerate().max_by(|(_,x),(_,y)|x.total_cmp(y)).unwrap().0;
+        assert_eq!(argmax(got),argmax(want));
+        assert!(got.iter().chain(want).all(|x| x.is_finite()));
+        let logz = |a: &[f32]| {
+            let m=f64::from(a[argmax(a)]);
+            m+a.iter().map(|&x|(f64::from(x)-m).exp()).sum::<f64>().ln()
+        };
+        let (wr,gr)=(logz(want),logz(got));
+        let kl:f64=want.iter().zip(got).map(|(&w,&g)|{
+            let w=f64::from(w)-wr;
+            w.exp()*(w-f64::from(g)+gr)
+        }).sum();
+        assert!(kl < 0.01,"guided verify KL {kl}");
+    };
+    for (i, lane) in trial.iter().enumerate() {
+        for (r, refs) in reference_logits.iter().enumerate() {
+            check_row(&eng.span_logits(i*4+r), &refs[i]);
+        }
+        eng.rollback_verify(lane, i, 2);
+    }
+    let cb = eng.gpu.cmd();
+    eng.encode_decode(&cb, &spans(&trial, &rows, 2, 1), true, false);
+    complete(cb);
+    for (i, want) in reference_logits[2].iter().enumerate() {
+        check_row(&eng.span_logits(i),want);
+    }
 }

@@ -60,8 +60,15 @@ use step::{SERVE_PREFILL_SHARE, SERVE_STEP_MAX_BYPASS};
 pub const DEFAULT_PREFILL_SHARE: u32 = SERVE_PREFILL_SHARE;
 use timing::{Counters, RequestTiming, RowPhase, StepProf, TimingSnapshot};
 
+#[derive(Clone, Copy, Default)]
+pub struct MixedStepExperiments {
+    pub short_prefill_first: bool,
+    pub loopcd_prefill: bool,
+}
+
 #[derive(Clone)]
 pub struct ServeOpts {
+    pub q8_four_outputs: Option<bool>,
     pub model: String,
     pub ctx: usize,
     pub bind: Vec<SocketAddr>,
@@ -76,6 +83,7 @@ pub struct ServeOpts {
     pub thinking_budget: usize,
     /// default adaptive LoopCD-Logits contrast weight in `[0, 4]` (`0.0` = disabled)
     pub loopcd_omega: f32,
+    pub loopcd_experiment: crate::engine::LoopCdExperiment,
     /// optional directory for opt-in JSONL card traffic recording (`--record-dir`)
     pub record_dir: Option<std::path::PathBuf>,
     /// max bytes per cards-YYYYMMDD.jsonl file before rotating to `.1`
@@ -116,6 +124,7 @@ pub struct ServeOpts {
     pub no_mpp: bool,
     /// opt-in DSpark drafter GGUF path (`--dspark`; `None` keeps standard 1-token decode)
     pub dspark: Option<std::path::PathBuf>,
+    pub dspark_markov_shortlist: Option<usize>,
     /// draft tokens per speculative verify step (`--draft-k`, default 3): `1..=4`, or `1..=8` with
     /// prompt lookup on (`INK_PROMPT_LOOKUP=1`; off by default) and no `--dspark`
     pub draft_k: usize,
@@ -123,10 +132,14 @@ pub struct ServeOpts {
     /// two M5 timing pairs, `=1` opts in); with
     /// `--dspark`, n-gram first and the DSpark drafter as the fallback for a lane without a match
     pub prompt_lookup: bool,
+    pub lookup_min3: bool,
+    pub packed_verify_head: bool,
     /// the prompt-lookup cost gate's price of one extra verify row (internal `INK_PL_ROW_COST`; `0` = gate off)
     pub pl_row_cost: f64,
     /// opt-in far-key pruning budget on full-attention passes (`--full-attn-budget`; None = exact unpruned)
     pub full_attn_budget: Option<usize>,
+    /// Tokens visible per query on sliding-window layers.
+    pub swa_window: usize,
     /// opt-in dynamic `WHT-2bit-sketch` Top-K `Full` block count (`--sparse-topk`; None = disabled)
     pub sparse_topk: Option<usize>,
     /// Records an explicit `--no-sparse-topk` for the fast-path report.
@@ -168,6 +181,7 @@ pub struct ServeOpts {
     /// piggyback runnable 1-token decode rows onto contended prefill steps (`INK_MIXED_STEPS`, internal switch;
     /// default on, `INK_MIXED_STEPS=0` opts out)
     pub mixed_steps: bool,
+    pub mixed_experiments: MixedStepExperiments,
     /// render inky's own signed thinking blocks back into a `/v1/messages` prompt (`INK_MESSAGES_ECHO_THINKING`,
     /// internal switch; default off, `1` opts in)
     pub echo_thinking: bool,
@@ -463,6 +477,7 @@ struct DsparkTelemetry {
     draft_k: AtomicUsize,
     /// Per-lane finalized verify count (retained as denominator for `dspark_accepted_tokens_per_verify_step`).
     verify_steps: AtomicU64,
+    packed_verify_batches: AtomicU64,
     /// Per-batch completed speculative verify dispatch count (same batch unit as the `*_fallbacks` counters).
     verify_batches: AtomicU64,
     capacity_fallbacks: AtomicU64,
@@ -470,6 +485,9 @@ struct DsparkTelemetry {
     ineligible_fallbacks: AtomicU64,
     /// Per-batch fallback count when `ensure_span_blocks_tracking` hits Layer 3 block-pool pressure.
     alloc_fallbacks: AtomicU64,
+    shortlist_size: AtomicUsize,
+    shortlist_proposed: AtomicU64,
+    shortlist_accepted: AtomicU64,
     draft_tokens_proposed: AtomicU64,
     draft_tokens_accepted: AtomicU64,
     tokens_emitted_verify: AtomicU64,
@@ -530,6 +548,8 @@ fn prompt_lookup_health(pl: &PromptLookupTelemetry) -> Value {
         "enabled": true,
         "verify_steps": steps,
         "matched_lanes": matched,
+        "min_lookup_order": pl.min_order,
+        "short_match_skips": ld(&pl.short_match_skips),
         "matches_per_step": if steps > 0 { matched as f64 / steps as f64 } else { 0.0 },
         "dspark_fallback_lanes": ld(&pl.dspark_fallback_lanes),
         "filler_lanes": ld(&pl.filler_lanes),
@@ -550,6 +570,8 @@ fn prompt_lookup_health(pl: &PromptLookupTelemetry) -> Value {
 }
 
 struct PromptLookupTelemetry {
+    min_order: usize,
+    short_match_skips: AtomicU64,
     /// Verify batches that ran with prompt lookup.
     steps: AtomicU64,
     /// Lane-steps with an n-gram match (the sum over steps of the matches found per step).
@@ -582,8 +604,10 @@ struct PromptLookupTelemetry {
 }
 
 impl PromptLookupTelemetry {
-    fn new() -> Self {
+    fn new(min_order: usize) -> Self {
         Self {
+            min_order,
+            short_match_skips: AtomicU64::new(0),
             steps: AtomicU64::new(0),
             matched_lanes: AtomicU64::new(0),
             dspark_fallback_lanes: AtomicU64::new(0),
@@ -3325,6 +3349,7 @@ fn scheduler(
         prefill_share,
         prefill_step_cap,
         false,
+        MixedStepExperiments::default(),
         #[cfg(test)]
         admissions,
     );
@@ -3348,6 +3373,7 @@ fn scheduler_with_mixed(
     prefill_share: u32,
     prefill_step_cap: Option<usize>,
     mixed_steps: bool,
+    mixed_experiments: MixedStepExperiments,
     #[cfg(test)] mut admissions: Option<&mut Vec<[crate::scheduler::LaneState; 4]>>,
 ) {
     let mut lanes: Vec<LaneS> = (0..nlanes)
@@ -3391,7 +3417,8 @@ fn scheduler_with_mixed(
     let vocab_bytes = crate::json_grammar::VocabBytes::from_tokenizer(tk);
     let mut planner = crate::scheduler::ServeStepPlanner::new(nlanes, SERVE_STEP_MAX_BYPASS)
         .with_prefill_share(prefill_share)
-        .with_mixed_steps(mixed_steps);
+        .with_mixed_steps(mixed_steps)
+        .with_mixed_short_prefill_first(mixed_experiments.short_prefill_first);
     health.record_share(&planner);
     /// Writes the trace's `end` line and drains it to the file however the scheduler returns.
     struct TraceEnd(Option<Arc<dispatch_trace::DispatchTrace>>);
@@ -4046,15 +4073,18 @@ fn scheduler_with_mixed(
                     .or(deferred_by_singleflight[i].then_some(dispatch_trace::WaitReason::Singleflight))
             })
             .collect();
-        let any_runnable_loopcd = lanes
-            .iter()
-            .enumerate()
-            .any(|(i, l)| step_inputs[i].runnable && l.job.as_ref().is_some_and(|a| a.job.loopcd_omega > 0.0));
+        // Guided prompt starts run ordinary prefill up to (but excluding) the final
+        // prompt token. Only that final token and later decode rows need the weak head.
+        let loopcd_requires_homogeneous = lanes.iter().zip(&step_inputs).any(|(lane, input)| {
+            input.runnable
+                && (!mixed_experiments.loopcd_prefill || input.needs_decode())
+                && lane.job.as_ref().is_some_and(|a| a.job.loopcd_omega > 0.0)
+        });
         // Speculative verify (`--dspark`, `INK_PROMPT_LOOKUP`) mixes too: a decoder that rides a prefill step decodes
         // one plain token there, exactly as a verify runtime's `FallbackDecode` step does, and drafts again on the
         // next decode step (drafts come from the lane's history, so nothing is owed). Verify spans themselves ride
         // only decode steps.
-        let allow_mixed = mixed_steps && !any_runnable_loopcd;
+        let allow_mixed = mixed_steps && !loopcd_requires_homogeneous;
         // engine path counters, published once a step (`/metrics`)
         live.set_moe_decode_rg_passes(eng.moe_rg_passes());
         live.set_chunked_decode_steps(eng.chunked_decode_steps.get());
@@ -4203,7 +4233,8 @@ fn scheduler_with_mixed(
                     spans.push(Span { lane: &lanes[i].lane, p0, t });
                     want_logits.push(p0 + t == lanes[i].job.as_ref().unwrap().pf_end);
                 }
-                let omegas = vec![0.0f32; n_dec];
+                // Pass the actual selected values through the engine's zero-omega assertion.
+                let omegas: Vec<_> = live_dec.iter().map(|&i| lanes[i].job.as_ref().unwrap().job.loopcd_omega).collect();
                 let solo_prefill = n_dec == 0 && live_pf.len() == 1;
                 // A span that runs through start-point checkpoints keeps its conv state at each.
                 let pf_ckpts: Vec<Vec<usize>> = live_pf
@@ -4368,6 +4399,14 @@ fn scheduler_with_mixed(
                 let pf_tok_sum: usize = live_pf.iter().map(|&(_, _, t)| t).sum();
                 if step_phase == StepPhase::Mixed {
                     live.mixed_rows(n_dec, pf_tok_sum);
+                    if planner.short_prefill_changed_execution(&live_pf) {
+                        live.mixed_short_prefill_changed_steps.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if mixed_experiments.loopcd_prefill
+                        && live_pf.iter().any(|&(i, _, _)| lanes[i].job.as_ref().is_some_and(|a| a.job.loopcd_omega > 0.0))
+                    {
+                        live.mixed_loopcd_prefill_steps.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 let before_starts = cache.stats().start_points_saved;
                 {
@@ -4466,6 +4505,9 @@ fn scheduler_with_mixed(
                         continue;
                     }
                     if a.n_past == a.pf_end {
+                        if step_phase == StepPhase::Mixed {
+                            live.mixed_prefill_finished();
+                        }
                         let sampled = if a.uses_gpu_gumbel() {
                             eng.on(&l.lane).sampled_token_at(a.n_past)
                         } else if topk[span_idx] && a.uses_gpu_topk() {
@@ -4839,11 +4881,17 @@ fn scheduler_with_mixed(
                                 let rem_tokens = a.job.max.saturating_sub(a.gen);
                                 let think_ok = a.think.draft_ok(ds_rt.draft_k);
                                 if think_ok && rem_tokens >= 2 {
-                                    let prop = l.pl.propose(a.job.seq, &a.history, ds_rt.draft_k);
+                                    let prop = l.pl.propose(a.job.seq, &a.history, ds_rt.draft_k).filter(|proposal| {
+                                        if proposal.order >= pl_tel.min_order {
+                                            return true;
+                                        }
+                                        pl_tel.short_match_skips.fetch_add(1, Ordering::Relaxed);
+                                        false
+                                    });
                                     let masked = !a.next_token_unmasked();
                                     let matched = prop.is_some()
                                         || (!masked
-                                            && ds_rt.drafter.as_ref().is_some_and(|d| d.has_suffix_hit(&a.history, a.think.ban_token(&sp))));
+                                            && ds_rt.drafter.as_ref().is_some_and(|d| d.can_propose(&a.history, a.think.ban_token(&sp), a.sampler.greedy())));
                                     pl_props.push(prop);
                                     pl_rates.push(matched.then(|| l.pl.rate()));
                                     roles.push(PlLane { lane: i, p0, kv_cap: eng.max_ctx, role: PlLaneRole::Draft { matched } });
@@ -4885,7 +4933,7 @@ fn scheduler_with_mixed(
                                     && think_ok
                                     && grammar_ok
                                     && raw_max_k >= 1;
-                                let has_hit = base_ok && drafter.has_suffix_hit(&a.history, a.think.ban_token(&sp));
+                                let has_hit = base_ok && drafter.can_propose(&a.history, a.think.ban_token(&sp), a.sampler.greedy());
                                 let max_k = if has_hit { raw_max_k } else { 0 };
                                 VerifyLaneEligibility { lane: i, p0, max_k, kv_cap: eng.max_ctx, eligible: base_ok }
                             })
@@ -5072,6 +5120,7 @@ fn scheduler_with_mixed(
                                         }
                                     } else {
                                         ran_verify = true;
+                                        ds_rt.telemetry.packed_verify_batches.store(eng.packed_verify_batches.get(), Ordering::Relaxed);
                                         note_fairness(|i| lanes.get(i).and_then(|l| l.job.as_ref()), &step_inputs, &[], &v_lanes, &StepWhy { gates: &gates, skips: planner.skips(), pool_deferred: &pool_deferred, verify: true, begin: planned_at, live: &live });
                                         for (&i, &(p0, _, ref prop)) in v_lanes.iter().zip(&proposals) {
                                             eng.on(&lanes[i].lane).set_tokens(p0 + 1, &prop.tokens);
@@ -5441,6 +5490,10 @@ fn scheduler_with_mixed(
                                                             crossed,
                                                             || eng.on(&l.lane).get_cs(),
                                                         );
+                                                    }
+                                                    if kinds[si] == SpecKind::Model && a.sampler.greedy() && ds_rt.telemetry.shortlist_size.load(Ordering::Relaxed) != 0 {
+                                                        ds_rt.telemetry.shortlist_proposed.fetch_add(k as u64, Ordering::Relaxed);
+                                                        ds_rt.telemetry.shortlist_accepted.fetch_add(n_acc_final as u64, Ordering::Relaxed);
                                                     }
                                                     a.emit_q.extend(final_emitted);
                                                     a.sync_live_progress();
@@ -7540,6 +7593,7 @@ struct Ctx {
     request_fairness: bool,
     /// the startup fast-path report (`engine::fast_paths`), `/health` `fast_paths`; `Null` in fixtures
     fast_paths: serde_json::Value,
+    swa_window: usize,
     /// Queued and in-flight generation turns awaiting a terminal card record.
     inflight_turns: InflightTurns,
 }
@@ -7759,6 +7813,9 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         ("active_lanes".into(), json!(cx.active_lanes.load(Ordering::Relaxed))),
         ("inflight".into(), json!(admission.inflight)),
         ("output_tokens".into(), json!(output_tokens)),
+        ("loopcd_default_omega".into(), json!(cx.loopcd_omega)),
+        ("loopcd_hidden_strength".into(), json!(crate::engine::loopcd_experiment().hidden)),
+        ("loopcd_raw_top2".into(), json!(crate::engine::loopcd_experiment().raw_top2)),
         ("recommended_working_set_bytes".into(), json!(cx.budget.recommended_working_set_bytes)),
         ("model_bytes".into(), json!(cx.budget.model_bytes)),
         ("per_lane_worst_case_bytes".into(), json!(cx.budget.per_lane_worst_case_bytes)),
@@ -7776,6 +7833,7 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         ("kv_row_bytes".into(), json!(kv_row_bytes)),
         ("kv_bytes_per_elem".into(), json!(kv_bytes_per_elem)),
     ]);
+    obj.insert("swa_window".into(), json!(cx.swa_window));
     if !cx.fast_paths.is_null() {
         obj.insert("fast_paths".into(), cx.fast_paths.clone());
     }
@@ -7810,6 +7868,14 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         }),
     );
     obj.insert("dispatch_waits".into(), cx.live.dispatch.to_json());
+    obj.insert(
+        "mixed_short_prefill_changed_steps_total".into(),
+        json!(cx.live.mixed_short_prefill_changed_steps.load(Ordering::Relaxed)),
+    );
+    obj.insert(
+        "mixed_loopcd_prefill_steps_total".into(),
+        json!(cx.live.mixed_loopcd_prefill_steps.load(Ordering::Relaxed)),
+    );
     if let Some(t) = cx.live.dispatch_trace.get() {
         obj.insert("dispatch_trace_lines".into(), json!(t.lines()));
         obj.insert("dispatch_trace_dropped".into(), json!(t.dropped()));
@@ -7910,8 +7976,12 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         let tokens_per_step = if steps > 0 { emitted as f64 / steps as f64 } else { 0.0 };
         let accept_rate = if proposed > 0 { accepted as f64 / proposed as f64 } else { 0.0 };
         obj.insert("dspark_enabled".into(), json!(true));
+        obj.insert("dspark_markov_shortlist".into(), json!(ds.shortlist_size.load(Ordering::Relaxed)));
+        obj.insert("dspark_markov_proposed".into(), json!(ds.shortlist_proposed.load(Ordering::Relaxed)));
+        obj.insert("dspark_markov_accepted".into(), json!(ds.shortlist_accepted.load(Ordering::Relaxed)));
         obj.insert("dspark_draft_k".into(), json!(ds.draft_k.load(Ordering::Relaxed)));
         obj.insert("dspark_verify_steps".into(), json!(steps));
+        obj.insert("packed_verify_batches".into(), json!(ds.packed_verify_batches.load(Ordering::Relaxed)));
         obj.insert("dspark_verify_batches".into(), json!(ds.verify_batches.load(Ordering::Relaxed)));
         obj.insert("dspark_capacity_fallbacks".into(), json!(ds.capacity_fallbacks.load(Ordering::Relaxed)));
         obj.insert("dspark_zero_draft_fallbacks".into(), json!(ds.zero_draft_fallbacks.load(Ordering::Relaxed)));
@@ -7993,6 +8063,11 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     put(&mut obj, "output_tokens_failed_total", totals.output_failed);
     put(&mut obj, "lane_occupied_us_total", totals.lane_us);
     live.insert_steps(&mut obj);
+    // Raw top-two requires a guided decode and positive logit softcap; default omega
+    // zero can still produce dispatches via a nonzero per-request override.
+    put(&mut obj, "loopcd_logits_blends_total", crate::engine::LOOPCD_LOGITS_BLENDS.load(Ordering::Relaxed));
+    put(&mut obj, "loopcd_raw_top2_blends_total", crate::engine::LOOPCD_RAW_TOP2_BLENDS.load(Ordering::Relaxed));
+    put(&mut obj, "loopcd_hidden_blends_total", crate::engine::LOOPCD_HIDDEN_BLENDS.load(Ordering::Relaxed));
     put(&mut obj, "messages_thinking_echoed_total", messages::THINKING_ECHOED.load(Ordering::Relaxed));
     let (_, share) = cx.health.share();
     put(&mut obj, "contended_prefill_host_wall_us_total", share.prefill_wall_us);
@@ -8008,6 +8083,7 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     if let Some(ds) = &cx.dspark_telemetry {
         let proposed = ds.draft_tokens_proposed.load(Ordering::Relaxed);
         let accepted = ds.draft_tokens_accepted.load(Ordering::Relaxed);
+        put(&mut obj, "packed_verify_batches_total", ds.packed_verify_batches.load(Ordering::Relaxed));
         put(&mut obj, "dspark_verify_steps_total", ds.verify_steps.load(Ordering::Relaxed));
         put(&mut obj, "dspark_draft_tokens_proposed_total", proposed);
         put(&mut obj, "dspark_draft_tokens_accepted_total", accepted);
@@ -8049,6 +8125,8 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     live.insert_reuse(&mut obj);
     // exposure of the on-by-default fast paths (`engine::fast_paths::EXPOSURE`): each counts only once it ran
     let exposure = &crate::engine::fast_paths::EXPOSURE;
+    put(&mut obj, "swa_window_shortened_query_rows_total", crate::engine::SHORT_SWA_ROWS.load(Ordering::Relaxed));
+    put(&mut obj, "q8_four_output_dispatches_total", exposure.q8_four_outputs.load(Ordering::Relaxed));
     put(&mut obj, "fast_path_tc_decode_attn_dispatches_total", exposure.tc_decode_attn.load(Ordering::Relaxed));
     put(&mut obj, "fast_path_tc_prefill_attn_dispatches_total", exposure.tc_prefill_attn.load(Ordering::Relaxed));
     put(&mut obj, "fast_path_tc_exp2_dispatches_total", exposure.tc_exp2.load(Ordering::Relaxed));
@@ -10993,9 +11071,15 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             std::process::exit(1);
         }
     };
+    eng.swa_window = o.swa_window;
     eng.kv_window_pct = effective_kv_window_pct(o.kv_window_pct, eng.kv_window_pct);
     let prefill_arith = eng.prefill_arith_mode();
     let mut model_fingerprint = eng.persisted_model_fingerprint();
+    if o.swa_window != crate::engine::EXT {
+        eprintln!("[serve] --swa-window {}: shortened sliding-layer attention history", o.swa_window);
+        // Hidden states, including subsequent full-layer K/V, depend on this horizon.
+        model_fingerprint ^= (o.swa_window as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    }
     if o.sparse_topk.is_some() && o.sparse_min_ctx > 0 {
         model_fingerprint ^= (o.sparse_min_ctx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
@@ -11073,6 +11157,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         eprintln!("[serve] non-MPP Metal 3 simdgroup path active (use_mpp=false)");
     }
     eng.set_loopcd_omega(o.loopcd_omega);
+    if let Some(enabled) = o.q8_four_outputs {
+        eng.q8_four_outputs.set(enabled);
+    }
     eng.set_never_token(sp.endoftext);
     eng.reserve_loopcd_weak(o.lanes);
     eng.ensure_batch(eng.chunk);
@@ -11213,8 +11300,21 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         stt.sync_from(&cache);
         stt
     });
+    if o.packed_verify_head && !eng.hgemm {
+        eprintln!("--packed-verify-head requires the fp16 MPP GEMM path");
+        std::process::exit(2);
+    }
+    eng.packed_verify_head.set(o.packed_verify_head);
+    let lookup_order = if o.lookup_min3 { 3 } else { 1 };
     let dspark_rt = if let Some(dspark_path) = &o.dspark {
-        match crate::dspark::DsparkDrafter::load(dspark_path, eng.n_vocab, crate::engine::E, tk.eos) {
+        match crate::dspark::DsparkDrafter::load(dspark_path, eng.n_vocab, crate::engine::E, tk.eos)
+            .and_then(|mut drafter| {
+                if let Some(n) = o.dspark_markov_shortlist {
+                    drafter.enable_markov_shortlist(n)?;
+                    eprintln!("[serve] greedy Markov shortlist enabled ({n} candidates)");
+                }
+                Ok(drafter)
+            }) {
             Ok(drafter) => {
                 let meta = drafter.meta().clone();
                 eprintln!(
@@ -11225,11 +11325,13 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
                     o.draft_k,
                     eng.verify_row_capacity()
                 );
-                let pl = o.prompt_lookup.then(|| Arc::new(PromptLookupTelemetry::new()));
+                let pl = o.prompt_lookup.then(|| Arc::new(PromptLookupTelemetry::new(lookup_order)));
+                let telemetry = Arc::new(DsparkTelemetry::with_prompt_lookup(o.draft_k, pl.clone()));
+                telemetry.shortlist_size.store(o.dspark_markov_shortlist.unwrap_or(0), Ordering::Relaxed);
                 Some(DsparkRuntime {
                     drafter: Some(drafter),
                     draft_k: o.draft_k,
-                    telemetry: Arc::new(DsparkTelemetry::with_prompt_lookup(o.draft_k, pl.clone())),
+                    telemetry,
                     prompt_lookup: pl,
                     pl_row_cost: o.pl_row_cost,
                 })
@@ -11246,7 +11348,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             o.draft_k,
             eng.verify_row_capacity()
         );
-        let pl = Arc::new(PromptLookupTelemetry::new());
+        let pl = Arc::new(PromptLookupTelemetry::new(lookup_order));
         Some(DsparkRuntime {
             drafter: None,
             draft_k: o.draft_k,
@@ -11272,6 +11374,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         kv4: eng.kv4,
         kv_window_pct: eng.kv_window_pct,
         fast_paths,
+        swa_window: o.swa_window,
         kv_pool_window_slots: pool_win_slots,
         kv_pool_full_slots: pool_full_slots,
         seq: Default::default(),
@@ -11439,6 +11542,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         o.prefill_share,
         o.prefill_step_cap,
         o.mixed_steps,
+        o.mixed_experiments,
         #[cfg(test)]
         None,
     );
@@ -11842,6 +11946,7 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
+            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -13485,6 +13590,7 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
+            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -13557,6 +13663,7 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
+            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -13662,6 +13769,7 @@ mod tests {
                 kv4: false,
                 kv_window_pct: 15,
                 fast_paths: serde_json::Value::Null,
+                swa_window: crate::engine::EXT,
                 kv_pool_window_slots: 0,
                 kv_pool_full_slots: 0,
                 seq: Default::default(),
@@ -13782,6 +13890,7 @@ mod tests {
                 kv4: false,
                 kv_window_pct: 15,
                 fast_paths: serde_json::Value::Null,
+                swa_window: crate::engine::EXT,
                 kv_pool_window_slots: 0,
                 kv_pool_full_slots: 0,
                 seq: Default::default(),
@@ -13904,6 +14013,7 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
+            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -13978,6 +14088,7 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
+            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -14244,6 +14355,7 @@ mod tests {
                     kv4: false,
                     kv_window_pct: 15,
                     fast_paths: serde_json::Value::Null,
+                    swa_window: crate::engine::EXT,
                     kv_pool_window_slots: 0,
                     kv_pool_full_slots: 0,
                     seq: Default::default(),
@@ -15630,6 +15742,12 @@ mod tests {
                 "active_lanes": 0,
                 "inflight": 0,
                 "output_tokens": 0,
+                "swa_window": crate::engine::EXT,
+                "mixed_loopcd_prefill_steps_total": 0,
+                "mixed_short_prefill_changed_steps_total": 0,
+                "loopcd_default_omega": 0.0,
+                "loopcd_hidden_strength": 0.0,
+                "loopcd_raw_top2": false,
                 "recommended_working_set_bytes": b.recommended_working_set_bytes,
                 "model_bytes": b.model_bytes,
                 "dispatch_waits": {
@@ -16141,6 +16259,7 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
+            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -16478,6 +16597,7 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
+            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -16588,6 +16708,7 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
+            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -18034,7 +18155,7 @@ mod tests {
             live.enable();
             let metrics = Mutex::new(Counters::new(Instant::now()));
             // `INK_PROMPT_LOOKUP` (the default verify runtime): riders decode one plain token in a mixed step
-            let pl_tel = Arc::new(PromptLookupTelemetry::new());
+            let pl_tel = Arc::new(PromptLookupTelemetry::new(1));
             let pl_rt = DsparkRuntime {
                 drafter: None,
                 draft_k: 4,
@@ -18059,6 +18180,7 @@ mod tests {
                 step::SERVE_PREFILL_SHARE,
                 Some(256),
                 mixed,
+                MixedStepExperiments::default(),
                 None,
             );
             let toks = client.join().unwrap();
@@ -18215,6 +18337,7 @@ mod tests {
                 step::SERVE_PREFILL_SHARE,
                 None,
                 false,
+                MixedStepExperiments::default(),
                 None,
             );
             client.join().unwrap()
@@ -20722,6 +20845,7 @@ mod tests {
 
         // Pre-mode validation rejects bad model file BEFORE entering inky mode (exit code 1).
         let opts = ServeOpts {
+            q8_four_outputs: None,
             model: bad_gguf.to_string_lossy().into_owned(),
             ctx: 4096,
             bind: vec!["127.0.0.1:0".parse().unwrap()],
@@ -20732,6 +20856,7 @@ mod tests {
             queue: 4,
             thinking_budget: 0,
             loopcd_omega: 0.0,
+            loopcd_experiment: Default::default(),
             record_dir: None,
             record_max_bytes: crate::record::DEFAULT_MAX_FILE_BYTES,
             metrics_snapshot_secs: 0,
@@ -20749,10 +20874,14 @@ mod tests {
             kv4: false,
             no_mpp: false,
             dspark: None,
+            dspark_markov_shortlist: None,
             draft_k: crate::scheduler::DEFAULT_DRAFT_K,
             prompt_lookup: false,
+            lookup_min3: false,
+            packed_verify_head: false,
             pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
             full_attn_budget: None,
+            swa_window: crate::engine::EXT,
             sparse_topk: None,
             no_sparse_topk: false,
             sparse_anchors: crate::engine::SPARSE_DEFAULT_ANCHORS,
@@ -20770,6 +20899,7 @@ mod tests {
             queue_wait: DEFAULT_QUEUE_WAIT_TIMEOUT,
             gpu_step_timeout: DEFAULT_GPU_STEP_TIMEOUT,
             mixed_steps: false,
+            mixed_experiments: MixedStepExperiments::default(),
             echo_thinking: true,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
@@ -25933,7 +26063,7 @@ mod tests {
         for toks in &plain {
             assert_eq!(toks.as_slice(), &S[..], "plain decode follows the target");
         }
-        let pl = Arc::new(PromptLookupTelemetry::new());
+        let pl = Arc::new(PromptLookupTelemetry::new(1));
         let rt = DsparkRuntime {
             drafter: None,
             draft_k: 4,
@@ -26031,7 +26161,7 @@ mod tests {
         };
         let (plain, plain_steps) = run(None);
         assert_eq!(plain, s_gen, "plain decode follows the target");
-        let pl = Arc::new(PromptLookupTelemetry::new());
+        let pl = Arc::new(PromptLookupTelemetry::new(1));
         let rt = DsparkRuntime {
             drafter: None,
             draft_k: 4,
@@ -26215,7 +26345,7 @@ mod tests {
 
     /// A prompt-lookup runtime with no drafter weights at draft length `k` and cost-gate row price `row_cost`.
     fn pl_runtime(k: usize, row_cost: f64) -> (DsparkRuntime, Arc<PromptLookupTelemetry>) {
-        let pl = Arc::new(PromptLookupTelemetry::new());
+        let pl = Arc::new(PromptLookupTelemetry::new(1));
         let rt = DsparkRuntime {
             drafter: None,
             draft_k: k,
@@ -26224,6 +26354,21 @@ mod tests {
             pl_row_cost: row_cost,
         };
         (rt, pl)
+    }
+
+    #[test]
+    fn lookup_min3_skips_short_matches_and_preserves_output() {
+        let prompts = pl_prompts();
+        let (plain, _, _) = run_lanes(&prompts, 3, 30, 1e-3, 65, pl_target, None);
+        let (mut rt, _) = pl_runtime(4, 0.0);
+        let pl = Arc::new(PromptLookupTelemetry::new(3));
+        rt.prompt_lookup = Some(pl.clone());
+        let (filtered, _, _) = run_lanes(&prompts, 3, 30, 1e-3, 65, pl_target, Some(&rt));
+        assert_eq!(filtered, plain);
+        assert!(pl.short_match_skips.load(Ordering::Relaxed) > 0);
+        assert!(pl.matched_lanes.load(Ordering::Relaxed) > 0);
+        assert_eq!(pl.match_len_hist[1].load(Ordering::Relaxed), 0);
+        assert_eq!(pl.match_len_hist[2].load(Ordering::Relaxed), 0);
     }
 
     /// The cost gate in the scheduler. Off (`INK_PL_ROW_COST=0`), the 3-lane run is #259's to the counter: the
@@ -26248,7 +26393,7 @@ mod tests {
             json!({"accept_len_hist":[0,5,0,7,4,0,0,0,0],"acceptance_rate":0.65625,"accepted":42,"blocked_fallbacks":0,
                 "dspark_fallback_lanes":0,"enabled":true,"filler_accepted":0,"filler_lanes":5,"json_accepted":0,"json_lanes":0,
                 "match_len_hist":[0,9,0,2,0,3,0,0,2],"matched_lanes":16,"matches_per_step":1.7777777777777777,
-                "no_match_fallbacks":5,"pinned_lanes":0,"proposed":64,"verify_steps":9}),
+                "no_match_fallbacks":5,"pinned_lanes":0,"proposed":64,"verify_steps":9,"min_lookup_order":1,"short_match_skips":0}),
             "gate off: the prompt_lookup counters as at db68d85"
         );
 
@@ -26379,7 +26524,7 @@ mod tests {
     #[test]
     fn gate_prompt_lookup_step_applies_the_gates_k() {
         use crate::scheduler::{DecodeStepDispatch, VerifyFallbackReason};
-        let tel = PromptLookupTelemetry::new();
+        let tel = PromptLookupTelemetry::new(1);
         let verify = |k| DecodeStepDispatch::Verify { lanes: vec![0, 1], k, decode_lanes: Vec::new() };
         let mut g = crate::prompt_lookup::CostGate::new(crate::prompt_lookup::DEFAULT_ROW_COST);
         // Two lanes at 0.3: k = 1 pays (0.6 > 0.25), each further row costs more than it returns.
@@ -30969,7 +31114,7 @@ mod tests {
 
         // The verify arm samples at `temp` 1e-3 (CPU sampling and CPU rejection, as the prompt-lookup stub tests do):
         // greedy verify rejects on the GPU, and the stub engine has no sampling kernels
-        let run_case_with = |omega: f32,
+        let run_case_with = |omega: f32, prefill_omega: f32, mixed_loopcd_prefill: bool,
                              ds_rt: Option<&DsparkRuntime>,
                              temp: f32|
          -> (usize, crate::fairness::SchedSnapshot, serde_json::Map<String, Value>, Vec<u32>, Vec<u32>) {
@@ -31018,7 +31163,7 @@ mod tests {
                     1.0,
                     102,
                     0,
-                    0.0,
+                    prefill_omega,
                     0,
                     out1,
                     admission.try_acquire().unwrap(),
@@ -31066,6 +31211,7 @@ mod tests {
                 step::SERVE_PREFILL_SHARE,
                 Some(64),
                 true,
+                MixedStepExperiments { short_prefill_first: false, loopcd_prefill: mixed_loopcd_prefill },
                 None,
             );
             let (toks0, toks1, sched0) = collector.join().unwrap();
@@ -31076,7 +31222,7 @@ mod tests {
             (eng.test_mixed_dispatches.get(), sched0.expect("fairness snapshot collected"), snap, toks0, toks1)
         };
         let run_case = |omega: f32| {
-            let (m, s, snap, _, _) = run_case_with(omega, None, 0.0);
+            let (m, s, snap, _, _) = run_case_with(omega, 0.0, false, None, 0.0);
             (m, s, snap)
         };
 
@@ -31099,10 +31245,20 @@ mod tests {
         );
         assert_eq!(lcd_snap["mixed_calls_total"], 0);
 
+        let (guarded, _, _, _, _) = run_case_with(0.5, 0.0, true, None, 0.0);
+        assert_eq!(guarded, 0, "a guided decoder still requires a homogeneous step");
+        let (baseline, _, _, t0, t1) = run_case_with(0.0, 0.5, false, None, 0.0);
+        assert_eq!(baseline, 0);
+        let (overlap, _, counters, u0, u1) = run_case_with(0.0, 0.5, true, None, 0.0);
+        assert!(overlap > 0, "a plain decoder rides a guided request's ordinary prefill");
+        assert!(counters["mixed_calls_total"].as_u64().unwrap() > 0);
+        assert!(counters["mixed_loopcd_prefill_steps_total"].as_u64().unwrap() > 0);
+        assert_eq!((u0, u1), (t0, t1));
+
         // (c) Speculative verify (prompt lookup, the default runtime) mixes too: the decoder rides job 2's prefill as
         // a plain 1-token row and verifies on decode steps; every token equals the run without a verify runtime.
-        let (_, _, _, plain0, plain1) = run_case_with(0.0, None, 1e-3);
-        let pl = Arc::new(PromptLookupTelemetry::new());
+        let (_, _, _, plain0, plain1) = run_case_with(0.0, 0.0, false, None, 1e-3);
+        let pl = Arc::new(PromptLookupTelemetry::new(1));
         let rt = DsparkRuntime {
             drafter: None,
             draft_k: 4,
@@ -31110,7 +31266,7 @@ mod tests {
             prompt_lookup: Some(pl),
             pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
         };
-        let (pl_mixed, pl_sched, pl_snap, pl0, pl1) = run_case_with(0.0, Some(&rt), 1e-3);
+        let (pl_mixed, pl_sched, pl_snap, pl0, pl1) = run_case_with(0.0, 0.0, false, Some(&rt), 1e-3);
         assert!(pl_mixed >= 1, "prompt lookup must not turn mixed steps off");
         assert_eq!(pl_sched.decode_skips, 0, "the decoder rides the prefill step under prompt lookup too");
         assert!(pl_snap["mixed_decode_rows_total"].as_u64().unwrap() >= 1);
