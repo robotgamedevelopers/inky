@@ -41,7 +41,8 @@ def run(args, group, folder):
     key = secrets.token_urlsafe(32)
     env = dict(os.environ, INK_OPERATOR_KEY_ENV='INK_MATRIX_OPERATOR', INK_MATRIX_OPERATOR=key)
     # Small live workload; rate comparisons use the pinned card benchmark and preset width.
-    cmd = [str(args.binary), 'serve', '--flash', '-m', str(args.model), '--bind', '127.0.0.1:0',
+    cmd = [str(args.binary), 'serve', '--kv8', '--kv-stitch', '--effort', 'low',
+           '--queue', '128', '--response-timeout', '600', '-m', str(args.model), '--bind', '127.0.0.1:0',
            '-c', '4096', '-n', '48', '--lanes', '6', '--spill-dir', str(folder/'spill'), *opts]
     logfile = folder/'server.log'
     with logfile.open('wb') as log:
