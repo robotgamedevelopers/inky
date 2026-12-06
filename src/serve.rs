@@ -22322,7 +22322,7 @@ mod tests {
         //
         // Exact reproduction on `git checkout f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`:
         //   Start `inky serve -m ~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf \
-        //          -c 4096 --lanes 2 --queue 2 --effort none --bind 127.0.0.1:18099` (add `--kv8` for the KV8 digest),
+        //          -c 4096 --lanes 2 --queue 2 --effort 0 --bind 127.0.0.1:18099` (add `--kv8` for the KV8 digest),
         //   submit sequential `POST /v1/chat/completions` (`temperature: 0.0, top_p: 1.0, max_tokens: 96, seed: 0`)
         //   for `r1` (`p1_long`), `r2` (`p1_long` + assistant `r1` + `"Add 9 to that integer. Reply with ONLY the integer."`),
         //   and `r3` (`p2_code`), then compute `SHA-256(serde_json::to_string(&records))` over the alphabetical-key

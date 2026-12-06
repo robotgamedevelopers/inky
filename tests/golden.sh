@@ -31,9 +31,9 @@ value=$(INK_TIER_HOT=256 $B check --kv-disk --ref $D/long -c 4096 2>&1 | h)
 echo "kv-disk decode long  $value"
 value=$($B binv --exact --ref ref/long.tokens -c 4096 2>&1 | grep -c same)
 echo "binv long            $value splits same"
-value=$($B run --exact -c 16384 -p 'Write a function in C that reverses a singly linked list.' --greedy -n 300 --effort low 2>/dev/null | shasum | cut -c1-16)
+value=$($B run --exact -c 16384 -p 'Write a function in C that reverses a singly linked list.' --greedy -n 300 --effort 0.2 2>/dev/null | shasum | cut -c1-16)
 echo "run greedy           $value"
-value=$($B run --exact -c 16384 -p 'Name three prime numbers.' --temp 1 --seed 7 -n 200 --effort low 2>/dev/null | shasum | cut -c1-16)
+value=$($B run --exact -c 16384 -p 'Name three prime numbers.' --temp 1 --seed 7 -n 200 --effort 0.2 2>/dev/null | shasum | cut -c1-16)
 echo "run sampled          $value"
 value=$(printf 'Say hi.\nNow say bye.\n' | $B chat --exact -c 16384 --greedy -n 120 --effort 0 2>/dev/null | shasum | cut -c1-16)
 echo "chat two turns       $value"
