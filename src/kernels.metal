@@ -1685,7 +1685,23 @@ kernel void k_topk_cand2(device float * A [[buffer(2)]], constant TopkCandArgs &
 // and overwrites Z3[v] <- s3(v) + omega_t * (s3(v) - s1(v)) in-place.
 // Downstream k_gumbel / CPU Sampler skips softcap only for rows with omega_max > 0.
 // Grid: (1, n_lanes, 1), 1024 threads (32 simdgroups).
-struct LoopCdArgs { uint logits_off, n, stride, pad0; float softcap; uint pad1, pad2, pad3; };
+// Two loop-produced block states per row. Each thread owns its element of
+// the saved reference (pass 1) or of the final state read by the coda (pass 3).
+kernel void k_loopcd_hidden(device float *arena [[buffer(2)]],
+                            constant uint *args [[buffer(5)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= args[4]) return;
+    uint live = args[gid.y] + gid.x;
+    uint ref = args[2 + gid.y] + gid.x;
+    if (args[6]) {
+        arena[ref] = arena[live];
+    } else {
+        float strong = arena[live];
+        arena[live] = fma(as_type<float>(args[5]), strong - arena[ref], strong);
+    }
+}
+
+struct LoopCdArgs { uint logits_off, n, stride, raw_top2; float softcap; uint pad1, pad2, pad3; };
 inline void top2_merge(thread float & m1, thread float & m2, float b1, float b2) {
     if (b1 >= m1) { m2 = max(m1, b2); m1 = b1; }
     else if (b1 > m2) { m2 = b1; }
@@ -1713,11 +1729,13 @@ kernel void k_loopcd_blend(device float * A [[buffer(2)]],
     // never alter an unguided lane's arithmetic relative to standalone omega == 0 decode.
     if (omega_max <= 0.0f) return;
 
-    // Pass 1: exact global top-2 of softcapped strong logits s3 across all 1024 threads.
+    // Positive softcap is monotone. The experimental path applies it to the two
+    // global winners only. The partition sum and final logits still use every capped value.
+    const bool cap_winners = a.raw_top2 != 0u && c > 0.0f;
     float m1 = -INFINITY, m2 = -INFINITY;
     for (uint v = tid; v < a.n; v += 1024u) {
         const float raw = Z3[v];
-        const float s3 = c > 0.0f ? c * precise::tanh(raw / c) : raw;
+        const float s3 = !cap_winners && c > 0.0f ? c * precise::tanh(raw / c) : raw;
         if (s3 >= m1) { m2 = m1; m1 = s3; }
         else if (s3 > m2) { m2 = s3; }
     }
@@ -1735,7 +1753,10 @@ kernel void k_loopcd_blend(device float * A [[buffer(2)]],
             const float o2 = simd_shuffle_xor(bm2, off);
             top2_merge(bm1, bm2, o1, o2);
         }
-        if (lane == 0) { g_shared[0] = bm1; g_shared[1] = bm2; }
+        if (lane == 0) {
+            g_shared[0] = cap_winners ? c * precise::tanh(bm1 / c) : bm1;
+            g_shared[1] = cap_winners && a.n > 1u ? c * precise::tanh(bm2 / c) : bm2;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

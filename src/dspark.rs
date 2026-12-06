@@ -87,10 +87,73 @@ impl DraftProposal {
 }
 
 pub struct DsparkDrafter {
-    _gguf: Gguf,
+    gguf: Gguf,
+    shortlist: Option<MarkovShortlist>,
     meta: DsparkMeta,
     /// Optional Markov head bias vector (`[n_vocab]`, f32) loaded from `mtp.markov.fold_b` or `markov_w2.bias`.
     markov_bias: Option<Vec<f32>>,
+}
+
+/// A greedy proposal from the trained Markov head with the recurrent state and
+/// both hidden inputs set to zero. The target verifier still scores its full vocabulary.
+struct MarkovShortlist {
+    embedding: crate::gguf::Tensor,
+    projection: Vec<f32>,
+    projection_bias: Vec<f32>,
+    candidates: Vec<(u32, f32, Vec<f32>)>,
+}
+
+fn read_weight_row(g: &Gguf, t: &crate::gguf::Tensor, row: usize, out: &mut Vec<f32>) {
+    let bytes = &g.bytes(t)[row * t.row_bytes..(row + 1) * t.row_bytes];
+    out.clear();
+    match t.ty {
+        T_F32 => out.extend(bytes.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b))),
+        T_BF16 => {
+            out.extend(bytes.as_chunks::<2>().0.iter().map(|&b| f32::from_bits((u16::from_le_bytes(b) as u32) << 16)))
+        }
+        T_Q8_0 => {
+            for block in bytes.as_chunks::<34>().0 {
+                let scale = crate::blocks::f16_bits_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                out.extend(block[2..].iter().map(|&q| scale * (q as i8 as f32)));
+            }
+        }
+        _ => unreachable!("unsupported Markov weight type passed loader checks"),
+    }
+}
+
+impl MarkovShortlist {
+    fn propose(&self, g: &Gguf, mut anchor: u32, k: usize, ban: Option<u32>) -> DraftProposal {
+        let rank = self.embedding.ne[0];
+        let mut embed = Vec::with_capacity(rank);
+        let mut hidden = vec![0.; rank];
+        let mut tokens = Vec::with_capacity(k);
+        for _ in 0..k {
+            if anchor as usize >= self.embedding.ne[1] {
+                break;
+            }
+            read_weight_row(g, &self.embedding, anchor as usize, &mut embed);
+            for ((h, row), bias) in hidden.iter_mut().zip(self.projection.chunks_exact(rank)).zip(&self.projection_bias)
+            {
+                *h = (row.iter().zip(&embed).map(|(w, x)| w * x).sum::<f32>() + bias).tanh();
+            }
+            let mut best = None;
+            let mut score = f32::NEG_INFINITY;
+            for (id, bias, row) in &self.candidates {
+                if Some(*id) == ban {
+                    continue;
+                }
+                let s = row.iter().zip(&hidden).map(|(w, x)| w * x).sum::<f32>() + bias;
+                if s.is_finite() && s > score {
+                    best = Some(*id);
+                    score = s;
+                }
+            }
+            let Some(id) = best else { break };
+            tokens.push(id);
+            anchor = id;
+        }
+        DraftProposal { tokens, logits: Vec::new() }
+    }
 }
 
 fn kv_str<'a>(g: &'a Gguf, key: &str) -> Option<&'a str> {
@@ -154,11 +217,7 @@ impl DsparkDrafter {
                 block_size,
                 max_order,
             };
-            return Ok(Self {
-                _gguf: g,
-                meta,
-                markov_bias: None,
-            });
+            return Ok(Self { gguf: g, shortlist: None, meta, markov_bias: None });
         }
 
         if has_inkserve {
@@ -239,11 +298,7 @@ impl DsparkDrafter {
             block_size: 8,
             max_order: 4,
         };
-        Ok(Self {
-            _gguf: g,
-            meta,
-            markov_bias: Some(bias),
-        })
+        Ok(Self { gguf: g, shortlist: None, meta, markov_bias: Some(bias) })
     }
 
     fn load_dflash_mainline(
@@ -306,11 +361,67 @@ impl DsparkDrafter {
             block_size,
             max_order: 4,
         };
-        Ok(Self {
-            _gguf: g,
-            meta,
-            markov_bias,
-        })
+        Ok(Self { gguf: g, shortlist: None, meta, markov_bias })
+    }
+
+    pub fn enable_markov_shortlist(&mut self, n: usize) -> Result<(), String> {
+        let (input, joint, joint_bias, output, output_bias) = match self.meta.format {
+            DsparkFormat::InkserveMtpNeural => {
+                ("mtp.markov.w1", "mtp.markov.rnn", "mtp.markov.rnn_bias", "mtp.markov.fold_w", "mtp.markov.fold_b")
+            }
+            DsparkFormat::DflashNeural => {
+                ("markov_w1.weight", "joint_proj.weight", "joint_proj.bias", "markov_w2.weight", "markov_w2.bias")
+            }
+            DsparkFormat::SuffixMarkov => return Err("--dspark-markov-shortlist requires a trained Markov head".into()),
+        };
+        let g = &self.gguf;
+        let embedding = g.opt(input).unwrap().clone();
+        let rank = embedding.ne[0];
+        let vocab = embedding.ne[1]; // Mainline drops the export's padded output rows.
+        let types = &[T_F32, T_BF16, T_Q8_0];
+        if !types.contains(&embedding.ty) || !(2..=256).contains(&n) || n > vocab {
+            return Err("unsupported Markov embedding type or shortlist size".into());
+        }
+        let joint = g.tensor(joint, &[2 * rank + 2 * self.meta.n_embd, 3 * rank], types).map_err(|e| e.to_string())?;
+        let folded = g.tensor(output, &[rank, vocab], types).map_err(|e| e.to_string())?;
+        let joint_bias = Self::read_f32_tensor(g, joint_bias, 3 * rank)?;
+        let bias = Self::read_f32_tensor(g, output_bias, vocab)?;
+        let mut projection = Vec::with_capacity(rank * rank);
+        let mut scratch = Vec::new();
+        // DSpark joint order: state, token embedding, draft hidden, recurrent context.
+        // Its third output chunk is the Markov vector before tanh.
+        for i in 2 * rank..3 * rank {
+            read_weight_row(g, joint, i, &mut scratch);
+            projection.extend_from_slice(&scratch[rank..2 * rank]);
+        }
+        let mut ids: Vec<_> = (0..bias.len()).collect();
+        ids.sort_unstable_by(|&a, &b| bias[b].total_cmp(&bias[a]).then(a.cmp(&b)));
+        ids.truncate(n);
+        ids.sort_unstable(); // Stable smallest-ID tie break for equal output logits.
+        let candidates = ids
+            .into_iter()
+            .map(|id| {
+                let mut row = Vec::with_capacity(rank);
+                read_weight_row(g, folded, id, &mut row);
+                (id as u32, bias[id], row)
+            })
+            .collect();
+        self.shortlist = Some(MarkovShortlist {
+            embedding,
+            projection,
+            projection_bias: joint_bias[2 * rank..].to_vec(),
+            candidates,
+        });
+        Ok(())
+    }
+
+    pub fn can_propose(&self, history: &[u32], ban: Option<u32>, greedy: bool) -> bool {
+        if greedy {
+            if let Some(head) = &self.shortlist {
+                return history.last().is_some_and(|&id| (id as usize) < head.embedding.ne[1]);
+            }
+        }
+        self.has_suffix_hit(history, ban)
     }
 
     pub fn meta(&self) -> &DsparkMeta {
@@ -356,6 +467,11 @@ impl DsparkDrafter {
         ban_tok: Option<u32>,
         draft_sampler: &mut Sampler,
     ) -> DraftProposal {
+        if !need_logits {
+            if let (Some(table), Some(&anchor)) = (&self.shortlist, history.last()) {
+                return table.propose(&self.gguf, anchor, k, ban_tok);
+            }
+        }
         if k == 0 || history.len() < 2 {
             return DraftProposal::empty();
         }
@@ -401,11 +517,8 @@ impl DsparkDrafter {
             let mut row = vec![DRAFT_FLOOR_LOGIT; nv];
             for (tok, boost) in scores {
                 let idx = tok as usize;
-                let prior = self
-                    .markov_bias
-                    .as_ref()
-                    .and_then(|b| b.get(idx).copied())
-                    .map_or(0.0, |v| v.clamp(-2.0, 2.0));
+                let prior =
+                    self.markov_bias.as_ref().and_then(|b| b.get(idx).copied()).map_or(0.0, |v| v.clamp(-2.0, 2.0));
                 row[idx] = (boost + prior).max(0.0);
             }
             let Ok(drawn) = draft_sampler.sample_next_with_ban_and_softcap(&row, ban_tok, 0.0) else {
@@ -508,7 +621,7 @@ pub fn write_suffix_dspark_gguf(
 mod tests {
     use super::*;
 
-    fn write_synthetic_inkserve_mtp(path: &Path, n_layers: usize, embd: usize, vocab: usize, rank: usize) {
+    fn write_synthetic_mtp(path: &Path, n_layers: usize, embd: usize, vocab: usize, rank: usize, mainline: bool) {
         let mut buf = Vec::new();
         let push_str = |b: &mut Vec<u8>, s: &str| {
             b.extend_from_slice(&(s.len() as u64).to_le_bytes());
@@ -541,13 +654,15 @@ mod tests {
         add_f32("mtp.markov.ctx_norm".into(), vec![embd as u64], vec![1.0; embd]);
         add_f32("mtp.markov.rnn_bias".into(), vec![(3 * rank) as u64], vec![0.0; 3 * rank]);
         add_f32("mtp.alpha".into(), vec![4, (n_layers + 1) as u64], vec![0.25; 4 * (n_layers + 1)]);
-        add_f32("mtp.markov.w1".into(), vec![rank as u64, vocab as u64], vec![0.0; rank * vocab]);
-        add_f32(
-            "mtp.markov.rnn".into(),
-            vec![(2 * rank + 2 * embd) as u64, (3 * rank) as u64],
-            vec![0.0; (2 * rank + 2 * embd) * 3 * rank],
-        );
-        add_f32("mtp.markov.fold_w".into(), vec![rank as u64, vocab as u64], vec![0.0; rank * vocab]);
+        let mut embedding = vec![0.; rank * vocab];
+        embedding[2 * rank] = 1.;
+        add_f32("mtp.markov.w1".into(), vec![rank as u64, vocab as u64], embedding);
+        let mut joint = vec![0.; (2 * rank + 2 * embd) * 3 * rank];
+        joint[(2 * rank) * (2 * rank + 2 * embd) + rank] = 1.;
+        add_f32("mtp.markov.rnn".into(), vec![(2 * rank + 2 * embd) as u64, (3 * rank) as u64], joint);
+        let mut folded = vec![0.; rank * vocab];
+        folded[0] = 12.;
+        add_f32("mtp.markov.fold_w".into(), vec![rank as u64, vocab as u64], folded);
         let mut fb = vec![-1.0f32; vocab];
         fb[7] = 3.5;
         add_f32("mtp.markov.fold_b".into(), vec![vocab as u64], fb);
@@ -555,10 +670,46 @@ mod tests {
         buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
         buf.extend_from_slice(&GGUF_VERSION.to_le_bytes());
         buf.extend_from_slice(&(specs.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&1u64.to_le_bytes()); // 1 KV
-        push_str(&mut buf, "inkserve.mtp");
-        buf.extend_from_slice(&8u32.to_le_bytes());
-        push_str(&mut buf, "synthetic unit-test mtp");
+        if mainline {
+            buf.extend_from_slice(&2u64.to_le_bytes());
+            push_str(&mut buf, "general.architecture");
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            push_str(&mut buf, "dflash");
+            push_str(&mut buf, "dflash.block_count");
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&(n_layers as u32).to_le_bytes());
+            for t in &mut specs {
+                t.name = match t.name.as_str() {
+                    "mtp.markov.w1" => "markov_w1.weight",
+                    "mtp.markov.fold_w" => "markov_w2.weight",
+                    "mtp.markov.fold_b" => "markov_w2.bias",
+                    "mtp.markov.rnn" => "joint_proj.weight",
+                    "mtp.markov.rnn_bias" => "joint_proj.bias",
+                    "mtp.mask_embed" => "mask_embd.weight",
+                    "mtp.norm" => "output_norm.weight",
+                    name if name.starts_with("mtp.") => {
+                        let fields: Vec<_> = name.split('.').collect();
+                        if fields.len() == 3 && fields[1].parse::<usize>().is_ok() {
+                            let part = match fields[2] {
+                                "wq" => "attn_q",
+                                "wk" => "attn_k",
+                                "wo" => "attn_output",
+                                other => other,
+                            };
+                            t.name = format!("blk.{}.{part}.weight", fields[1]);
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                }
+                .to_owned();
+            }
+        } else {
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            push_str(&mut buf, "inkserve.mtp");
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            push_str(&mut buf, "synthetic unit-test mtp");
+        }
 
         let mut off = 0usize;
         for s in &specs {
@@ -621,13 +772,50 @@ mod tests {
 
         // Full synthetic inkserve.mtp neural GGUF validates all tensors and reads fold_b prior.
         let mtp_path = dir.join("inkserve_mtp.gguf");
-        write_synthetic_inkserve_mtp(&mtp_path, 1, 32, 64, 8);
+        write_synthetic_mtp(&mtp_path, 1, 32, 64, 8, false);
         let m = DsparkDrafter::load(&mtp_path, 64, 32, 1).unwrap();
         assert_eq!(m.meta().format, DsparkFormat::InkserveMtpNeural);
         assert_eq!(m.meta().n_layers, 1);
         assert_eq!(m.markov_bias.as_ref().unwrap()[7], 3.5);
 
+        let mut m = m;
+        assert!(m.enable_markov_shortlist(2).is_ok());
+        assert!(m.can_propose(&[2], None, true));
+        assert!(!m.can_propose(&[2], None, false));
+        assert_eq!(m.propose(&[2], 3, false, None, &mut s).tokens, vec![0, 7, 7]);
+        assert_eq!(m.propose(&[2], 2, false, Some(0), &mut s).tokens, vec![7, 7]);
+        assert!(m.propose(&[2], 2, true, None, &mut s).tokens.is_empty());
+        assert!(m.enable_markov_shortlist(65).is_err());
+        let mut d = d;
+        assert!(d.enable_markov_shortlist(2).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dspark_markov_mainline_checkpoint() {
+        // Exercise a compact unpadded DFlash head on every run. A provisioned
+        // benchmark machine can exercise the identical assertions on its real weights.
+        let file = std::env::temp_dir().join(format!("inky-markov-mainline-{}.gguf", std::process::id()));
+        write_synthetic_mtp(&file, 1, 32, 64, 8, true);
+        let fixture = DsparkDrafter::load(&file, 80, 32, 0).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        check_mainline_head(fixture);
+        if let Some(path) = std::env::var_os("INKY_TEST_DSPARK_MAINLINE") {
+            check_mainline_head(DsparkDrafter::load(path, 201024, 2304, 0).unwrap());
+        }
+    }
+
+    fn check_mainline_head(mut model: DsparkDrafter) {
+        assert_eq!(model.meta().format, DsparkFormat::DflashNeural);
+        model.enable_markov_shortlist(64).unwrap();
+        let mut s = Sampler::draft(0.0, 0, 1.0, 0.0, 1);
+        let a = model.propose(&[42], 4, false, None, &mut s);
+        assert_eq!(a.tokens.len(), 4);
+        assert!(a.logits.is_empty());
+        let b = model.propose(&[42], 4, false, Some(a.tokens[0]), &mut s);
+        assert_eq!(b.tokens.len(), 4);
+        assert!(!b.tokens.contains(&a.tokens[0]));
+        assert!(!model.can_propose(&[(model.meta().n_vocab - 1) as u32], None, true));
     }
 
     #[test]
@@ -659,7 +847,7 @@ mod tests {
 
         // Same empty-on-miss guarantee for an inkserve.mtp checkpoint carrying fold_b priors.
         let mtp_path = dir.join("mtp.gguf");
-        write_synthetic_inkserve_mtp(&mtp_path, 1, 32, 64, 8);
+        write_synthetic_mtp(&mtp_path, 1, 32, 64, 8, false);
         let m = DsparkDrafter::load(&mtp_path, 64, 32, 1).unwrap();
         let mut sm = Sampler::draft(1.0, 0, 1.0, 30.0, 99);
         let pm = m.propose(&[1, 2, 3, 4], 3, true, None, &mut sm);

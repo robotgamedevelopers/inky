@@ -2485,6 +2485,9 @@ pub struct ServeStepPlanner {
     pending_forced: bool,
     /// Default mixed-step eligibility (`INK_MIXED_STEPS=1`); per-step callers may also override via `plan_step`.
     mixed_steps: bool,
+    mixed_short_prefill_first: bool,
+    /// Ordinary grants for this tick, indexed by lane. Zero means no comparison was needed.
+    ordinary_prefill_grants: Vec<usize>,
     stats: ShareStats,
     /// Runnable lanes the last plan passed over, and why (buffer reused across steps).
     skips: Vec<(usize, PlanSkip)>,
@@ -2509,6 +2512,8 @@ impl ServeStepPlanner {
             pending: None,
             pending_forced: false,
             mixed_steps: false,
+            mixed_short_prefill_first: false,
+            ordinary_prefill_grants: Vec::new(),
             stats: ShareStats::default(),
             skips: Vec::new(),
         }
@@ -2518,6 +2523,20 @@ impl ServeStepPlanner {
     pub fn with_mixed_steps(mut self, enabled: bool) -> Self {
         self.mixed_steps = enabled;
         self
+    }
+
+    pub fn with_mixed_short_prefill_first(mut self, enabled: bool) -> Self {
+        self.mixed_short_prefill_first = enabled;
+        self.ordinary_prefill_grants.resize(if enabled { self.states.len() } else { 0 }, 0);
+        self
+    }
+
+    /// Only surviving prefill spans are passed here, after a successful mixed step.
+    pub fn short_prefill_changed_execution(&self, executed: &[(usize, usize, usize)]) -> bool {
+        self.mixed_short_prefill_first && executed.iter().any(|&(lane, _, len)| {
+            let ordinary = self.ordinary_prefill_grants[lane];
+            ordinary > 0 && ordinary != len
+        })
     }
 
     pub fn mixed_steps(&self) -> bool {
@@ -2804,6 +2823,7 @@ impl ServeStepPlanner {
         self.pending = None;
         self.pending_forced = false;
         self.skips.clear();
+        self.ordinary_prefill_grants.fill(0);
         // A lane that is not runnable is not bypassed by this step: keep its age, capped at
         // W - 1 (`Rested` in specs/ServeStepBypass.tla).
         let rested = self.max_bypass - 1;
@@ -3004,8 +3024,39 @@ impl ServeStepPlanner {
             let every_owed_lane_has_a_whole_span = picked.len() >= ceiling_cnt;
             if aligned && every_owed_lane_has_a_whole_span {
                 // The lanes left out are not owed: they wait, and are not given a 1-token span.
-                // The budget the minimum spans left goes to the picked lanes, oldest first.
+                // Every picked lane keeps its minimum. The experiment spends the surplus
+                // on shorter remaining spans first so more prompts can enter decode.
                 let mut leftover = budget - reserved;
+                if run_mixed && self.mixed_short_prefill_first && leftover > 0 {
+                    // Allocate in remaining-length order, then run the lanes in their original
+                    // order (pool admission and row order must still respect the planner).
+                    let mut order: Vec<_> = (0..picked.len()).collect();
+                    order.sort_by_key(|&k| {
+                        let (i, min_t) = picked[k];
+                        inputs[i].pf_end - inputs[i].n_past - min_t
+                    });
+                    if order.iter().copied().ne(0..picked.len()) {
+                        let mut ordinary_surplus = leftover;
+                        for &(lane, min_t) in &picked {
+                            let inp = inputs[lane];
+                            let t = aligned_span(inp.n_past, inp.pf_end, min_t + ordinary_surplus, block_align)
+                                .expect("the reserved minimum still fits");
+                            ordinary_surplus -= t - min_t;
+                            self.ordinary_prefill_grants[lane] = t;
+                        }
+                    }
+                    for k in order {
+                        let (i, grant) = &mut picked[k];
+                        let inp = inputs[*i];
+                        let t = aligned_span(inp.n_past, inp.pf_end, *grant + leftover, block_align)
+                            .expect("the reserved minimum still fits");
+                        leftover -= t - *grant;
+                        *grant = t;
+                        if leftover == 0 {
+                            break;
+                        }
+                    }
+                }
                 for (i, min_t) in picked {
                     let inp = inputs[i];
                     let t = aligned_span(inp.n_past, inp.pf_end, min_t + leftover, block_align)

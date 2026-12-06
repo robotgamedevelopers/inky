@@ -4,6 +4,10 @@ inky serves Inkling 2 Mini to many coding-agent tasks at once from one process o
 
 <!-- The tables between the nova-work markers are generated from roadmap.sexp by nova-roadmap: edit the data and run `nova-roadmap render`. Everything else on this page is written by hand. -->
 
+## v3.0.5 experiments
+
+Measure Flash and Pro independently by correctly solved cards per wall-clock hour. Start Flash from the v3.0.4 preset on the frozen Fast 24. Compare guided decode with prompt lookup at the stock window, recording actual verifier dispatches and individual pass changes. Test any winning change on Easy 100. Set a separate matched Pro baseline before changing its context, effort, or feature defaults.
+
 ## Release audit and pending pull requests
 
 The November 24, 2026 audit covers v0.2.2 at `be82ef3` and the six pull requests open at review. The tables track repairs against their intended branches. A check marks a verified baseline result or a landed fix. The source data records the observed behavior, evidence and outstanding qualification for each row.
@@ -711,6 +715,7 @@ Ideas from Rowan's study of the repo at v2.0.0, Stella Codex's and Emma Gemini's
 | Goodput-adaptive speculation length per lane and batch | ❌ |
 | Shared-prefix attention for many lanes, with a tensor-core cascade | ❌ |
 | M5 tensor-unit kernels for prefill, verify spans and grouped MoE | ❌ |
+| Opt-in sliding-window KV history ablation on Flash and Pro | ❌ |
 | Cross-loop KV sharing or per-loop KV precision | ❌ |
 | Adaptive loop count with continuous depth batching | ❌ |
 | Batch-aware expert-union trimming | ❌ |

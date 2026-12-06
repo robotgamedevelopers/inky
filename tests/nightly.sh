@@ -106,6 +106,8 @@ for m5_test in \
     engine::verify_sparse_tests::sparse_verify_rows_are_bit_identical_however_many_share_a_step \
     engine::verify_sparse_tests::verify_controller_down_gemm_decode_sized_matches_prefill_bit_for_bit \
     engine::verify_sparse_tests::verify_row_combine_matches_the_decode_combine_bit_for_bit \
+    loopcd_tests::hidden_loopcd_verify_uses_guided_target_and_restores_prefix \
+    loopcd_tests::packed_verify_head_matches_each_row \
     engine::tests::sub4bit_quant_real_model_lmhead_logits_cosine_and_top1_on_m5 \
     serve::block_cache::tests::spill_model::kv4_wht_m5_non_regression_kl_fp16_cs_spill_and_sabotage_gate \
     serve::tests::kv_stitch_off_fp16_and_kv8_match_main_f3e062fb_and_ikv_stitch_parity_on_m5 \

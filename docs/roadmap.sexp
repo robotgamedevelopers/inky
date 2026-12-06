@@ -1472,6 +1472,7 @@
      ("research-adaptive-speclen" "Goodput-adaptive speculation length per lane and batch")
      ("research-shared-prefix-attn" "Shared-prefix attention for many lanes, with a tensor-core cascade")
      ("research-m5-tensor-kernels" "M5 tensor-unit kernels for prefill, verify spans and grouped MoE")
+     ("research-swa-history" "Opt-in sliding-window KV history ablation on Flash and Pro")
      ("research-loop-kv" "Cross-loop KV sharing or per-loop KV precision")
      ("research-adaptive-loops" "Adaptive loop count with continuous depth batching")
      ("research-expert-union" "Batch-aware expert-union trimming")
@@ -1506,6 +1507,7 @@
      ("research-adaptive-speclen" "done" "t-research-adaptive-speclen")
      ("research-shared-prefix-attn" "done" "t-research-shared-prefix-attn")
      ("research-m5-tensor-kernels" "done" "t-research-m5-tensor-kernels")
+     ("research-swa-history" "done" "t-research-swa-history")
      ("research-loop-kv" "done" "t-research-loop-kv")
      ("research-adaptive-loops" "done" "t-research-adaptive-loops")
      ("research-expert-union" "done" "t-research-expert-union")
@@ -1570,6 +1572,9 @@
   (:id "t-research-m5-tensor-kernels" :type :task :title "M5 tensor-unit kernels for prefill, verify spans and grouped MoE" :state :todo
    :evidence ("https://arxiv.org/abs/2607.19438" "https://machinelearning.apple.com/research/exploring-llms-mlx-m5")
    :note "Move prefill, verify-span and grouped MoE GEMMs onto the M5 tensor units. Reported: BaseRT up to 3.9x prefill and 1.33x decode vs MLX on M5 Pro; MLX on M5 TTFT 3.3-4.1x vs M4. W4A8 int8 prefill is covered by later-w4a8-int8 and not repeated here. Exact for FP16 paths; W4A8 is lossy. High cost. Proposed by Rowan, from the paper survey.")
+  (:id "t-research-swa-history" :type :task :title "Opt-in sliding-window KV history ablation on Flash and Pro" :state :todo
+   :evidence ("https://bsky.app/profile/iskamag.com/post/3n3ytoertjc2q")
+   :note "Credit Iskamag for the ten-layer observation (93 of 94 argmax choices agreed). Trial an explicit opt-in layer/pass mask, default empty. Pin what each selected visit retains and isolate prefix and spill caches. Compare peak KV bytes, prefill and decode timing, and checked cards per elapsed hour on frozen Flash and Pro decks. Enable independently per tier only after a reproduced win.")
   (:id "t-research-loop-kv" :type :task :title "Cross-loop KV sharing or per-loop KV precision" :state :todo
    :evidence ("https://arxiv.org/abs/2611.04137")
    :note "Share or lower the precision of KV across loop iterations. Reported (LoopKV): 35% less KV than KIVI-4; some looped models lose accuracy under sharing. Lossy; gate on an Inkling evaluation. Medium cost. Proposed by Rowan, from the paper survey.")

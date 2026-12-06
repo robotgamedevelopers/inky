@@ -272,6 +272,8 @@ impl PreparedModel {
             sep_topk: super::switches::env("INK_SEP_TOPK"),
             tail: std::cell::Cell::new(!super::switches::env("INK_NO_TAIL")),
             per_span_logits: std::cell::Cell::new(super::switches::env("INK_PER_SPAN_LOGITS")),
+            packed_verify_head: Cell::new(false),
+            packed_verify_batches: Cell::new(0),
             mixed_tail: std::cell::Cell::new(super::switches::env("INK_MIXED_TAIL_TRIM")),
             mixed_tail_plans: std::cell::Cell::new(0),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
@@ -292,6 +294,7 @@ impl PreparedModel {
             no_grp_dec: Cell::new(super::switches::env("INK_NO_GRP_DEC")),
             no_grp_moe: Cell::new(super::switches::env("INK_NO_GRP_MOE")),
             no_gemm_dec: Cell::new(super::switches::env("INK_NO_GEMM_DEC")),
+            q8_four_outputs: Cell::new(super::switches::env("INK_Q8_FOUR_OUTPUTS")),
             full_attn_budget: Cell::new(match FULL_ATTN_BUDGET.load(std::sync::atomic::Ordering::Relaxed) {
                 0 => None,
                 b => Some(b),

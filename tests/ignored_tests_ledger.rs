@@ -427,6 +427,18 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/loopcd_tests.rs",
+            "hidden_loopcd_verify_uses_guided_target_and_restores_prefix",
+            "tests/nightly.sh",
+            "loopcd_tests::hidden_loopcd_verify_uses_guided_target_and_restores_prefix",
+        ),
+        (
+            "src/loopcd_tests.rs",
+            "packed_verify_head_matches_each_row",
+            "tests/nightly.sh",
+            "loopcd_tests::packed_verify_head_matches_each_row",
+        ),
+        (
+            "src/loopcd_tests.rs",
             "loopcd_cached_prompt_first_token_and_mixed_tie_isolation",
             "tests/loopcd-gate.sh",
             "loopcd_tests::loopcd_cached_prompt_first_token_and_mixed_tie_isolation",

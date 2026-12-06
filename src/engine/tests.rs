@@ -2375,24 +2375,29 @@ fn loopcd_mixed_batch_preserves_disabled_rows() {
     let strong = [a, next, 1.0, 1.0, f32::INFINITY, f32::NEG_INFINITY, 100.0, -100.0, f32::NAN, 4.0];
     let weak = [f32::NAN, 0.0, 3.0, -2.0, 0.0, 1.0, f32::NEG_INFINITY, f32::INFINITY, 2.0, f32::NAN];
     let omegas = [0.0f32, 0.5, 0.5, 0.5, 0.5];
-    let args = LoopCdArgs { logits_off: 0, n: 2, stride: 2, pad0: 0, softcap: 30.0, pad1: 0, pad2: 0, pad3: 0 };
+    let args = LoopCdArgs { logits_off: 0, n: 2, stride: 2, raw_top2: 0, softcap: 30.0, pad1: 0, pad2: 0, pad3: 0 };
     let gpu = Gpu::new(include_str!("../kernels.metal"), &["k_loopcd_blend"]);
-    let strong_buf = gpu.buffer_with(&strong.map(f32::to_ne_bytes).concat());
-    let weak_buf = gpu.buffer_with(&weak.map(f32::to_ne_bytes).concat());
-    let cb = gpu.cmd();
-    let e = Enc::new(&cb);
-    e.pso(&gpu.pso("k_loopcd_blend"));
-    e.buf(&strong_buf, 0, 2);
-    e.bytes(&args, 5);
-    e.bytes_slice(&omegas, 8);
-    e.buf(&weak_buf, 0, 9);
-    e.dispatch((1, omegas.len(), 1), 1024);
-    e.end();
-    cb.commit();
-    cb.waitUntilCompleted();
-    assert!(cb.error().is_none());
+    let run = |args: LoopCdArgs| {
+        let strong_buf = gpu.buffer_with(&strong.map(f32::to_ne_bytes).concat());
+        let weak_buf = gpu.buffer_with(&weak.map(f32::to_ne_bytes).concat());
+        let cb = gpu.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&gpu.pso("k_loopcd_blend"));
+        e.buf(&strong_buf, 0, 2);
+        e.bytes(&args, 5);
+        e.bytes_slice(&omegas, 8);
+        e.buf(&weak_buf, 0, 9);
+        e.dispatch((1, omegas.len(), 1), 1024);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert!(cb.error().is_none());
 
-    let actual = unsafe { std::slice::from_raw_parts(strong_buf.contents().as_ptr().cast::<f32>(), strong.len()) };
+        unsafe { std::slice::from_raw_parts(strong_buf.contents().as_ptr().cast::<f32>(), strong.len()) }.to_vec()
+    };
+    let actual = run(args);
+    let raw = run(LoopCdArgs { raw_top2: 1, ..args });
+    assert!(actual.iter().zip(&raw).all(|(a, b)| a.to_bits() == b.to_bits()));
     assert_eq!(&actual[..2], &strong[..2]);
     let mut expected = [strong[2], strong[3]];
     loopcd_blend_row(&mut expected, &weak[2..4], args.softcap, omegas[1]);
@@ -6858,6 +6863,7 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
         "k_gemm_dec_sg4_q4k",
         "k_gemm_dec_sg4_q6k",
         "k_gemm_dec_sg4_q8_0",
+        "k_gemm_q8_four_outputs",
         "k_gemm_dec_sg4_bf16",
         "k_moe_dec_sg4",
         "k_moe_dec_sg4_4k",
@@ -6951,7 +6957,7 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
         assert_ne!(spec, "k_gemm_dec_sg4");
         let (wbytes, row_bytes, _) = make_weights(wtype, rows, k, 0);
         let wbuf = gpu.buffer_with(&wbytes);
-        for t in [1usize, 15, 16, 17, 37, 64] {
+        for t in [1usize, 2, 5, 8, 15, 16, 17, 37, 64] {
             for hout in [0u32, 1u32] {
                 let x_words = (t * k).div_ceil(2);
                 let out_words = t * rows;
@@ -6991,7 +6997,8 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
                     e.buf(&wbuf, 0, 1);
                     e.buf(&abuf, 0, 2);
                     e.bytes(&ga, 5);
-                    e.dispatch((1, rows.div_ceil(16), 1), 128);
+                    let groups_x = if kname == "k_gemm_q8_four_outputs" { t } else { 1 };
+                    e.dispatch((groups_x, rows.div_ceil(16), 1), 128);
                     e.end();
                     cb.commit();
                     cb.waitUntilCompleted();
@@ -7012,6 +7019,20 @@ fn decode_sg4_4k_and_specialized_kernels_match_generic_bit_for_bit() {
                 let want = run_gemm("k_gemm_dec_sg4", POISON_WANT);
                 let got = run_gemm(spec, POISON_GOT);
                 assert_eq!(got, want, "dense {spec} mismatch at wtype={wtype} t={t} hout={hout}");
+                if wtype == T_Q8_0 && (2..=8).contains(&t) {
+                    let candidate = run_gemm("k_gemm_q8_four_outputs", POISON_GOT);
+                    for (&actual, &expected) in candidate.iter().zip(&want) {
+                        let close = |x: f32, y: f32| (x - y).abs() <= 0.0002 + 0.001 * y.abs();
+                        if hout == 0 {
+                            assert!(close(f32::from_bits(actual), f32::from_bits(expected)));
+                        } else {
+                            for shift in [0, 16] {
+                                let unpack = |bits: u32| crate::blocks::f16_bits_to_f32((bits >> shift) as u16);
+                                assert!(close(unpack(actual), unpack(expected)));
+                            }
+                        }
+                    }
+                }
             }
         }
     }

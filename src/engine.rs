@@ -485,7 +485,7 @@ pub const KERNELS_NON_MPP: &[&str] = &[
     "k_embed", "k_embed_dec", "k_mix", "k_mv", "k_mvb", "k_epi", "k_ctrl_apply",
     "k_attn", "k_kvprep_dec", "k_attn_dec_solo", "k_attn_grp_dec", "k_attn_combine", "k_attn_combine_dec",
     "k_attn_fixed_b", "k_attn_fixed_b_blk", "k_attn_fixed_combine",
-    "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2", "k_gumbel", "k_topk_cand1", "k_topk_cand2", "k_loopcd_blend", "k_dspark_reject", "k_topk",
+    "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2", "k_gumbel", "k_topk_cand1", "k_topk_cand2", "k_loopcd_hidden", "k_loopcd_blend", "k_dspark_reject", "k_topk",
     "k_gemm", "k_moe_gemm", "k_gemm_dec", "k_moe_gemm_dec", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b",
     "k_postconv_state_dec", "k_state_upd", "k_state_keep", "k_kvprep_b", "k_kvprep_b_blk",
     "k_attn_b", "k_attn_b_blk", "k_ctrl_apply_b", "k_tohalf", "k_kvcopy", "k_devcopy", "k_rowcopy", "k_zero",
@@ -524,7 +524,7 @@ pub const KERNELS: &[&str] = &[
     "k_gumbel",
     "k_topk_cand1",
     "k_topk_cand2",
-    "k_loopcd_blend",
+    "k_loopcd_hidden", "k_loopcd_blend",
     "k_dspark_reject",
     "k_topk",
     "k_gemm",
@@ -555,6 +555,7 @@ pub const KERNELS: &[&str] = &[
     "k_gemm_dec_sg4_q4k",
     "k_gemm_dec_sg4_q6k",
     "k_gemm_dec_sg4_q8_0",
+    "k_gemm_q8_four_outputs",
     "k_gemm_dec_sg4_bf16",
     "k_gemm_dec_sg4_4k",
     "k_gemm_dec_sg4_q4k_4k",
@@ -1787,7 +1788,7 @@ impl BArena {
         let fb = |n: usize| if lean { 0 } else { n }; // only the fallback paths use it
         let hf = |n: usize| if lean { n / 2 } else { n }; // half in the fp16 path
         let mut b = BArena { cap: t, ..Default::default() };
-        b.vec0 = take_aligned(B_NVEC * t * E, 64);
+        b.vec0 = take_aligned((B_NVEC + hidden_reference_slots()) * t * E, 64);
         b.q = take_aligned(hf(t * NH * HD), 64);
         b.gate = take_aligned(hf(t * NH * HD), 64);
         b.k = take_aligned(t * NKV * HD, 64);
@@ -1927,7 +1928,7 @@ struct LoopCdArgs {
     logits_off: u32,
     n: u32,
     stride: u32,
-    pad0: u32,
+    raw_top2: u32,
     softcap: f32,
     pad1: u32,
     pad2: u32,
@@ -2053,9 +2054,50 @@ const N_VEC: usize = 16;
 /// hidden-state vectors of the batch arena: at most 4 block states + the current one + 3 pinned + the one being written
 const B_NVEC: usize = 10;
 
+// Process-wide for an isolated experimental server. Its prefill and decode must use
+// the same transformation so restoring a prompt produces the same coda cache.
+#[derive(Debug, Default, Copy, Clone)]
+pub struct LoopCdExperiment {
+    pub hidden: f32,
+    pub raw_top2: bool,
+}
+
+static LOOPCD_EXPERIMENT: std::sync::OnceLock<LoopCdExperiment> = std::sync::OnceLock::new();
+
+// Count encoded GPU operations. Polling a configuration flag alone cannot distinguish
+// an active experiment from a workload that never used it.
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+pub static LOOPCD_HIDDEN_BLENDS: AtomicU64 = AtomicU64::new(0);
+pub static LOOPCD_LOGITS_BLENDS: AtomicU64 = AtomicU64::new(0);
+pub static LOOPCD_RAW_TOP2_BLENDS: AtomicU64 = AtomicU64::new(0);
+
+pub fn loopcd_experiment() -> LoopCdExperiment {
+    LOOPCD_EXPERIMENT.get().copied().unwrap_or_default()
+}
+
+pub fn configure_loopcd(experiment: LoopCdExperiment) {
+    LOOPCD_EXPERIMENT.set(experiment).expect("LoopCD experiment already initialized");
+    if experiment.hidden > 0.0 || experiment.raw_top2 {
+        eprintln!("[inky] LoopCD hidden strength {}, raw top-two {}", experiment.hidden, experiment.raw_top2);
+    }
+}
+
+fn hidden_strength() -> f32 {
+    LOOPCD_EXPERIMENT.get().map_or(0.0, |cfg| cfg.hidden)
+}
+
+fn raw_top2() -> u32 {
+    u32::from(LOOPCD_EXPERIMENT.get().is_some_and(|cfg| cfg.raw_top2))
+}
+
+fn hidden_reference_slots() -> usize {
+    if hidden_strength() > 0.0 { 2 } else { 0 }
+}
+
+
 impl Arena {
     fn new(max_split: usize, vocab_pad: usize) -> Arena {
-        let mut o = (N_VEC * E) as u32;
+        let mut o = ((N_VEC + hidden_reference_slots()) * E) as u32;
         let mut take = |n: usize| {
             let r = o;
             o += (n.div_ceil(64) * 64) as u32;
@@ -2394,6 +2436,9 @@ pub struct Engine {
     /// last-layer tail trim on a mixed step's prefill spans (`INK_MIXED_TAIL_TRIM`, on by default;
     /// [`fast_paths::mixed_tail_trim_gate`]); tests switch it to compare a mixed step with and without the trim
     pub mixed_tail: std::cell::Cell<bool>,
+    /// Project the speculative verifier's contiguous positions in a single GEMM.
+    pub(crate) packed_verify_head: Cell<bool>,
+    pub(crate) packed_verify_batches: Cell<u64>,
     /// mixed steps whose last layer took a tail-trim plan (the M5 parity test checks the trim ran; `/metrics`
     /// `mixed_tail_plans_total`)
     pub mixed_tail_plans: std::cell::Cell<u64>,
@@ -2445,6 +2490,7 @@ pub struct Engine {
     /// Keep the Metal 3 GEMMs of steps of at most 8 tokens on `k_gemm` / `k_moe_gemm` instead of their bit-identical
     /// small-batch forms (`INK_NO_GEMM_DEC=1`, for A/B identity and timing).
     no_gemm_dec: Cell<bool>,
+    pub(crate) q8_four_outputs: Cell<bool>,
     /// Opt-in far-key pruning budget on full-attention passes (`None` = exact unpruned default).
     full_attn_budget: Cell<Option<usize>>,
     /// Opt-in dynamic `WHT-2bit-sketch` Top-K `Full` block count (`None` = disabled).
@@ -4170,7 +4216,14 @@ impl Engine {
 
     /// Persisted spill/cartridge model fingerprint combining the GGUF fingerprint with the active [`PrefillArithMode`].
     pub fn persisted_model_fingerprint(&self) -> u64 {
-        self.prefill_arith_mode().persisted_model_fingerprint(self.model_fingerprint())
+        let fp = self.prefill_arith_mode().persisted_model_fingerprint(self.model_fingerprint());
+        let strength = hidden_strength();
+        if self.exact || strength == 0.0 {
+            fp
+        } else {
+            // Hidden guidance changes the coda KV written for a prompt.
+            fp ^ u64::from(strength.to_bits()).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        }
     }
     /// Minimum `(window_slots, full_slots)` required for `serve` to hold one full request at
     /// `max_ctx` without degrading below `--ctx` or failing sliding-window rollover.
@@ -5269,6 +5322,31 @@ impl Engine {
     /// the decode path's arena at the current base
     fn ar_at(&self) -> Arena {
         self.ar.shift(self.abase.get())
+    }
+    // The coda reads two loop-produced block states and a common prelude. Apply
+    // Liu et al. Eq. 2 to both varying components; leave the common prelude alone.
+    fn hidden_loop_boundary(&self, e: &Enc, pass: usize, bank: [u32; 2], saved: [u32; 2], rows: usize) {
+        let omega = hidden_strength();
+        if self.exact || omega == 0.0 || (pass != 0 && pass + 1 != N_PASS) {
+            return;
+        }
+        let words = rows * E;
+        let args = [bank[0], bank[1], saved[0], saved[1], words as u32, omega.to_bits(), u32::from(pass == 0)];
+        self.go(e, C_OMIX, "k_loopcd_hidden", &args, (words.div_ceil(256), 2, 1), 256);
+        if pass + 1 == N_PASS && self.skip.get() & (1 << C_OMIX) == 0 {
+            LOOPCD_HIDDEN_BLENDS.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn dispatch_loopcd_blend(&self, e: &Enc, args: &LoopCdArgs, lanes: usize) {
+        if self.skip.get() & (1 << C_LMHEAD) != 0 {
+            return;
+        }
+        self.go(e, C_LMHEAD, "k_loopcd_blend", args, (1, lanes, 1), 1024);
+        LOOPCD_LOGITS_BLENDS.fetch_add(1, Relaxed);
+        if args.raw_top2 != 0 && args.softcap > 0.0 {
+            LOOPCD_RAW_TOP2_BLENDS.fetch_add(1, Relaxed);
+        }
     }
     /// offset of residual vector `i` of the decode path at the current base
     fn v(&self, i: usize) -> u32 {
@@ -6723,6 +6801,10 @@ impl Engine {
             a.seg[i].tile_start = tiles;
             tiles += sg.nrows.div_ceil(16);
         }
+        if self.q8_four_outputs.get() && !self.exact && (2..=8).contains(&t) && segs.iter().all(|s| s.wtype == T_Q8_0) {
+            self.go(e, cls, "k_gemm_q8_four_outputs", &a, (t, tiles as usize, 1), 128);
+            return;
+        }
         if t > 64 {
             self.go(e, cls, "k_gemm_dec_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256);
         } else {
@@ -6908,6 +6990,12 @@ impl Engine {
                 layer_all(&mut cx, &mut cur, &mut blocks, &mut va, slot_of(pass, ip), ip, msg, &pinned);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+            if hidden_strength() > 0.0 {
+                for j in 0..n {
+                    let v = |i| base(j) + Arena::vec(i);
+                    self.hidden_loop_boundary(&cx.e, pass, [v(bank.0), v(bank.1)], [v(N_VEC), v(N_VEC + 1)], 1);
+                }
+            }
         }
         for ip in LOOP_END..N_PHYS {
             layer_all(&mut cx, &mut cur, &mut blocks, &mut va, ip, ip, None, &[]);
@@ -7584,6 +7672,8 @@ impl Engine {
             sep_topk: false,
             tail: Cell::new(true),
             per_span_logits: Cell::new(switches::env("INK_PER_SPAN_LOGITS")),
+            packed_verify_head: Cell::new(false),
+            packed_verify_batches: Cell::new(0),
             mixed_tail: Cell::new(switches::env("INK_MIXED_TAIL_TRIM")),
             mixed_tail_plans: Cell::new(0),
             skip: Cell::new(0),
@@ -7616,6 +7706,7 @@ impl Engine {
             no_grp_dec: Cell::new(false),
             no_grp_moe: Cell::new(false),
             no_gemm_dec: Cell::new(false),
+            q8_four_outputs: Cell::new(switches::env("INK_Q8_FOUR_OUTPUTS")),
             full_attn_budget: Cell::new(None),
             sparse_topk: Cell::new(None),
             sparse_anchors: Cell::new(4),
@@ -9430,6 +9521,10 @@ impl Engine {
                 flush(&mut e, &mut seg_cb);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
+            if one_pass_dry.is_none() {
+                self.hidden_loop_boundary(&e, pass, [b.vec(bank.0), b.vec(bank.1)],
+                    [b.vec(B_NVEC), b.vec(B_NVEC + 1)], t);
+            }
             if pass == 0 && run_loopcd && one_pass_dry.is_none() {
                 // Exact dry-state weak reference pass (z_1) immediately after pass 0, while CS[18..24] and
                 // KV[18..24] still hold the untouched pos - 1 state.
@@ -9457,7 +9552,7 @@ impl Engine {
                     );
                 }
                 let n = spans.len();
-                self.encode_decode_logits_head(&e, &blocks_w, cur_w, n, b.lg);
+                self.encode_logits_head(&e, &blocks_w, cur_w, n, b.lg, true);
                 let weak_buf = self.expect_lg_weak(n);
                 let n_words = n * self.vocab_pad();
                 let dc = DevCopyArgs { src: b.lg, dst: 0, n: n_words as u32, pad: 0 };
@@ -9499,7 +9594,12 @@ impl Engine {
         // Three logit destinations stay as they are. A single-span prefill reads ar.logits. A multi-span prefill
         // reads b.lg, one row per span. Decode writes gemm_h into b.lg with ldo = vocab_pad. Verify is a fourth
         // use of b.lg, for that span only: 1+k rows, one per position, argmax off.
-        if let Some(k) = verify_k {
+        if verify_k.is_some() && self.hgemm && !self.exact && t > 1 && self.packed_verify_head.get() {
+            // Every verify position needs a row. The packed input order is already
+            // the span-major order read by the rejection sampler.
+            self.encode_logits_head(&e, &blocks, cur, t, b.lg, false);
+            self.packed_verify_batches.set(self.packed_verify_batches.get() + 1);
+        } else if let Some(k) = verify_k {
             let ar = self.ar;
             let rows = 1 + k;
             let vp = self.vocab_pad();
@@ -9524,14 +9624,14 @@ impl Engine {
             let ar = self.ar;
             if n_dec > 0 {
                 // Decode rows `0..n_dec`: one batched output mix + LM-head GEMM (`dec = true`) into `b.lg[0..n_dec]`.
-                self.encode_decode_logits_head(&e, &blocks, cur, n_dec, b.lg);
+                self.encode_logits_head(&e, &blocks, cur, n_dec, b.lg, true);
                 if pure_dec {
                     if let Some(weak_buf) = lg_weak_buf.as_ref() {
                         let la = LoopCdArgs {
                             logits_off: b.lg,
                             n: self.n_vocab as u32,
                             stride: self.vocab_pad() as u32,
-                            pad0: 0,
+                            raw_top2: raw_top2(),
                             softcap: self.softcap,
                             pad1: 0,
                             pad2: 0,
@@ -9539,7 +9639,7 @@ impl Engine {
                         };
                         e.bytes_slice(&lane_omegas, 8);
                         e.buf(weak_buf, 0, 9);
-                        self.go(&e, C_LMHEAD, "k_loopcd_blend", &la, (1, n_dec, 1), 1024);
+                        self.dispatch_loopcd_blend(&e, &la, n_dec);
                         self.guided_logit_rows.set(guided_rows(&lane_omegas));
                     }
                 }
@@ -9731,9 +9831,9 @@ impl Engine {
         true
     }
 
-    /// Output depth-mix + LM-head projection for `n` decode lanes into `lg_off` (`ldo = vocab_pad`).
+    /// Output depth-mix and head for contiguous decode lanes or packed verification positions.
     /// Uses fp16 MPP `gemm_h` when `self.hgemm`, or f32 Metal 3 simdgroup `gemm` (`k_gemm`) when `!self.hgemm`.
-    fn encode_decode_logits_head(&self, e: &Enc, blocks: &[usize], cur: usize, n: usize, lg_off: u32) {
+    fn encode_logits_head(&self, e: &Enc, blocks: &[usize], cur: usize, n: usize, lg_off: u32, decode: bool) {
         let b = self.ba.get();
         let st: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).chain(std::iter::once(b.vec(cur))).collect();
         let mut j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[b.fin], &[self.output_norm as i32], E as u32);
@@ -9743,7 +9843,7 @@ impl Engine {
             self.mix_t(e, C_OMIX, &[j], n);
             let mut hs = Engine::hseg(&self.output, b.xh[0], lg_off);
             hs.ldo = self.vocab_pad() as u32;
-            self.gemm_h_dec(e, C_LMHEAD, &[hs], n, true);
+            self.gemm_h_dec(e, C_LMHEAD, &[hs], n, decode);
         } else {
             self.mix_t(e, C_OMIX, &[j], n);
             let mut gs = Engine::gseg(&self.output, b.fin, lg_off);
@@ -12610,6 +12710,8 @@ impl<'a> Run<'a> {
                 cur = self.layer_ex(cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, false);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+            self.hidden_loop_boundary(&cx.e, pass, [self.v(bank.0), self.v(bank.1)],
+                [self.v(N_VEC), self.v(N_VEC + 1)], 1);
             if pass == 0 && run_loopcd {
                 // Exact dry-state weak reference pass (z_1) immediately after pass 0, while CS[18..24] and
                 // KV[18..24] still hold the untouched pos - 1 state.
@@ -12650,7 +12752,7 @@ impl<'a> Run<'a> {
                     logits_off: ar.logits,
                     n: self.n_vocab as u32,
                     stride: self.vocab_pad() as u32,
-                    pad0: 0,
+                    raw_top2: raw_top2(),
                     softcap: self.softcap,
                     pad1: 0,
                     pad2: 0,
@@ -12659,7 +12761,7 @@ impl<'a> Run<'a> {
                 let omegas = [omega];
                 e.bytes_slice(&omegas, 8);
                 e.buf(weak_buf, 0, 9);
-                self.go(e, C_LMHEAD, "k_loopcd_blend", &la, (1, 1, 1), 1024);
+                self.dispatch_loopcd_blend(e, &la, 1);
                 self.guided_logit_rows.set(1);
             }
         }

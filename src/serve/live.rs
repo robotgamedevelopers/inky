@@ -132,6 +132,9 @@ pub(super) struct LiveCounters {
     steps: [StepCounters; 4],
     mixed_decode_rows: AtomicU64,
     mixed_prefill_rows: AtomicU64,
+    mixed_prefill_finishes: AtomicU64,
+    pub(super) mixed_loopcd_prefill_steps: AtomicU64,
+    pub(super) mixed_short_prefill_changed_steps: AtomicU64,
     batched_span_logits_steps: AtomicU64,
     mixed_tail_plans: AtomicU64,
     moe_decode_rg_passes: AtomicU64,
@@ -245,6 +248,13 @@ impl LiveCounters {
         }
     }
 
+    /// An entire prompt reached its final prefill position on a successful mixed step.
+    pub(super) fn mixed_prefill_finished(&self) {
+        if self.on() {
+            self.mixed_prefill_finishes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Publish each lane slot's request ordinal (0 empty) and phase counts.
     pub(super) fn publish_lanes(&self, lanes: impl Iterator<Item = LaneView>) {
         let (mut restoring, mut prefilling, mut decoding) = (0, 0, 0);
@@ -311,6 +321,9 @@ impl LiveCounters {
         );
         put(obj, "mixed_decode_rows_total", self.mixed_decode_rows.load(Ordering::Relaxed));
         put(obj, "mixed_prefill_rows_total", self.mixed_prefill_rows.load(Ordering::Relaxed));
+        put(obj, "mixed_prefill_finishes_total", self.mixed_prefill_finishes.load(Ordering::Relaxed));
+        put(obj, "mixed_loopcd_prefill_steps_total", self.mixed_loopcd_prefill_steps.load(Ordering::Relaxed));
+        put(obj, "mixed_short_prefill_changed_steps_total", self.mixed_short_prefill_changed_steps.load(Ordering::Relaxed));
         put(obj, "batched_span_logits_steps_total", self.batched_span_logits_steps.load(Ordering::Relaxed));
         put(obj, "mixed_tail_plans_total", self.mixed_tail_plans.load(Ordering::Relaxed));
         put(obj, "moe_decode_rg_passes_total", self.moe_decode_rg_passes.load(Ordering::Relaxed));
@@ -648,6 +661,7 @@ mod tests {
         live.step(StepPhase::Mixed, Duration::from_micros(1_250), false);
         live.step(StepPhase::Mixed, Duration::from_micros(300), true);
         live.mixed_rows(4, 192);
+        live.mixed_prefill_finished();
         let mut obj = Map::new();
         live.insert_steps(&mut obj);
         assert_eq!(obj["mixed_calls_total"], 1);
@@ -656,6 +670,7 @@ mod tests {
         assert_eq!(obj["mixed_failed_host_wall_us_total"], 300);
         assert_eq!(obj["mixed_decode_rows_total"], 4);
         assert_eq!(obj["mixed_prefill_rows_total"], 192);
+        assert_eq!(obj["mixed_prefill_finishes_total"], 1);
         // Zero contamination of homogeneous prefill/decode counters (SingleWallCharge):
         assert_eq!(obj["prefill_calls_total"], 0);
         assert_eq!(obj["prefill_host_wall_us_total"], 0);
