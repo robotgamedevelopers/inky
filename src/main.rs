@@ -87,7 +87,7 @@ options:
   -p, --prompt TEXT prompt text (run/bench)      -f FILE  read the prompt from a file
   -n N              max new tokens (default 2048, bench 128; 0 skips generation)
   -c, --ctx N       context length (chat/run default 131072 on >=32 GiB Macs or 32768 on <32 GiB; check/bench default 16384; max 2097152)
-  --flash | --pro   Sprint Flash or Pro preset (see README)
+  --flash | --pro | --no-preset   Sprint preset (default Flash; see docs/README.md)
   --effort E        reasoning effort: low|medium|high|max|<0..0.99> (chat/run default low)
   --system TEXT     system prompt
   --temp T          temperature (default 1.0; 0 = greedy, fully GPU-pipelined)
@@ -125,7 +125,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --prefill-share S share of step time for prompt prefill while replies are decoding, in [0, 1];
                     each step counts its measured time capped at 4 s, so steps over 4 s skew the
                     wall-time split (default 0.6; 0 = prefill only after 16 bypassed steps)
-  --flash | --pro   Sprint Flash or Pro preset (see README)
+  --flash | --pro | --no-preset   Sprint preset (default Flash; see docs/README.md)
   --effort E        default reasoning effort (default low)
   --thinking-budget N
                     hard cap on thinking tokens; at the cap thinking is closed and the answer or tool
@@ -962,6 +962,7 @@ fn parse_serve(
                 .ok_or_else(|| format!("missing value for {flag}"))
         };
         match flag {
+            "--no-preset" => (),
             "--flash" => SprintTier::Flash.expand(&mut tier, &mut args, true)?,
             "--pro" => SprintTier::Pro.expand(&mut tier, &mut args, true)?,
             "-m" | "--model" => o.model = value()?.into(),
@@ -1528,6 +1529,31 @@ mod cli_tests {
         assert_eq!(serve_args(&["--pro", "--lanes", "6"]).unwrap().lanes, 6);
         assert!(serve_args(&["--flash", "--pro"]).is_err());
         assert!(serve_args(&["--flash", "--exact"]).is_err());
+    }
+
+    #[test]
+    fn ordinary_commands_default_to_flash_and_preserve_overrides() {
+        let select = |args: &[&str]| {
+            let mut raw: Vec<String> = std::iter::once("inky").chain(args.iter().copied()).map(str::to_owned).collect();
+            select_default_sprint_tier(&mut raw);
+            raw
+        };
+        for cmd in ["serve", "chat", "run"] {
+            assert_eq!(select(&[cmd]), ["inky", cmd, "--flash"]);
+            for explicit in ["--pro", "--flash", "--exact", "--no-preset", "--kv4", "--no-mpp", "--help"] {
+                assert_eq!(select(&[cmd, explicit]), ["inky", cmd, explicit]);
+            }
+        }
+        assert_eq!(select(&["bench"]), ["inky", "bench"]);
+        let run = select(&["run", "-p", "--pro", "--effort", "high", "-c", "131072"]);
+        let (_, opts) = parse_cli_args(&run[1..]).unwrap();
+        assert_eq!((opts.prompt.as_str(), opts.effort.as_str(), opts.ctx), ("--pro", "high", 131072));
+        assert_eq!((opts.kv8, opts.loopcd_omega), (true, 0.5));
+        let plain = select(&["serve", "--no-preset"]);
+        assert!(!parse_serve(&plain[2..], 64, |_| Err(std::env::VarError::NotPresent)).unwrap().prompt_lookup);
+        let serve = select(&["serve", "--lanes", "8", "--loopcd", "0"]);
+        let opts = parse_serve(&serve[2..], 64, |_| Err(std::env::VarError::NotPresent)).unwrap();
+        assert_eq!((opts.lanes, opts.loopcd_omega, opts.prompt_lookup), (8, 0.0, true));
     }
 
     #[test]
@@ -3112,6 +3138,7 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
     while let Some(a) = args.pop() {
         let mut v = || args.pop().ok_or_else(|| format!("missing value for {a}"));
         match a {
+            "--no-preset" if user_facing => (),
             "--flash" if user_facing => SprintTier::Flash.expand(&mut tier, &mut args, false)?,
             "--pro" if user_facing => SprintTier::Pro.expand(&mut tier, &mut args, false)?,
             "-m" | "--model" => o.model = v()?.into(),
@@ -3261,9 +3288,8 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
     Ok((cmd, o))
 }
 
-fn parse() -> (String, Opts) {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
-    let (cmd, mut o) = parse_cli_args(&raw).unwrap_or_else(|e| cli_error(e));
+fn parse(raw: &[String]) -> (String, Opts) {
+    let (cmd, mut o) = parse_cli_args(raw).unwrap_or_else(|e| cli_error(e));
     if cmd != "help" {
         engine::configure_loopcd(o.loopcd_experiment);
         engine::EXACT.store(o.exact, std::sync::atomic::Ordering::Relaxed);
@@ -9760,8 +9786,26 @@ fn process_footprint_bytes() -> Option<u64> {
     }
 }
 
+/// Apply the public default at the command boundary. Explicit tier switches still expand
+/// in argument order inside the parser. File names and prompt text are opaque values.
+fn select_default_sprint_tier(raw: &mut Vec<String>) {
+    let Some(command @ ("serve" | "chat" | "run")) = raw.get(1).map(String::as_str) else { return };
+    let mut flags = raw[2..].iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--flash" | "--pro" | "--no-preset" | "--exact" | "--kv4" | "--kv-disk" | "--no-mpp" | "--help" | "-h" => return,
+            "-m" | "--model" | "-p" | "--prompt" | "-f" | "--file" | "--system" | "--ref" if command != "serve" => {
+                flags.next();
+            }
+            _ => {}
+        }
+    }
+    raw.insert(2, "--flash".into());
+}
+
 fn main() {
-    let raw: Vec<String> = std::env::args().collect();
+    let mut raw: Vec<String> = std::env::args().collect();
+    select_default_sprint_tier(&mut raw);
     if is_version_command(raw.get(1).map(String::as_str)) {
         println!("{}", version_line());
         return;
@@ -9875,7 +9919,7 @@ fn main() {
         }
         _ => {}
     }
-    let (cmd, o) = parse();
+    let (cmd, o) = parse(&raw[1..]);
     let _lease = if matches!(cmd.as_str(), "help" | "-h" | "--help") { None } else { enter_inky_mode() };
     match cmd.as_str() {
         "check" => report_cli_result(&cmd, check(&o)),
