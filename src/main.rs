@@ -127,6 +127,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     wall-time split (default 0.6; 0 = prefill only after 16 bypassed steps)
   --flash | --pro | --no-preset   Sprint preset (default Flash; see docs/README.md)
   --effort E        default reasoning effort (default low)
+  --reasoning-loop MODE   off (default), observe, or close an exactly repeating thinking message
   --thinking-budget N
                     hard cap on thinking tokens; at the cap thinking is closed and the answer or tool
                     call follows, and the cap is lowered to keep answer room in max_tokens
@@ -894,6 +895,7 @@ fn parse_serve(
         key: None,
         queue: 64,
         thinking_budget: 0,
+        reasoning_loop: Default::default(),
         loopcd_omega: 0.0,
         loopcd_experiment: loopcd_experiment_defaults()?,
         record_dir: None,
@@ -985,6 +987,7 @@ fn parse_serve(
             "--mixed-loopcd-prefill" => o.mixed_experiments.loopcd_prefill = true,
             "--no-mixed-loopcd-prefill" => o.mixed_experiments.loopcd_prefill = false,
             "--prefill-share" => o.prefill_share = parse_prefill_share(flag, value()?)?,
+            "--reasoning-loop" => o.reasoning_loop = value()?.parse()?,
             "--thinking-budget" => o.thinking_budget = parse_usize(flag, value()?)?,
             "--q8-four-outputs" => o.q8_four_outputs = Some(true),
             "--no-q8-four-outputs" => o.q8_four_outputs = Some(false),
@@ -1554,6 +1557,20 @@ mod cli_tests {
         let serve = select(&["serve", "--lanes", "8", "--loopcd", "0"]);
         let opts = parse_serve(&serve[2..], 64, |_| Err(std::env::VarError::NotPresent)).unwrap();
         assert_eq!((opts.lanes, opts.loopcd_omega, opts.prompt_lookup), (8, 0.0, true));
+    }
+
+    #[test]
+    fn reasoning_loop_modes_remain_explicit() {
+        use serve::ReasoningLoopMode::*;
+        for tier in ["--flash", "--pro"] {
+            assert_eq!(serve_args(&[tier]).unwrap().reasoning_loop, Off);
+            for (value, expected) in [("off", Off), ("observe", Observe), ("close", Close)] {
+                assert_eq!(serve_args(&[tier, "--reasoning-loop", value]).unwrap().reasoning_loop, expected);
+                assert_eq!(serve_args(&["--reasoning-loop", value, tier]).unwrap().reasoning_loop, expected);
+            }
+        }
+        assert!(serve_args(&["--reasoning-loop"]).is_err());
+        assert!(serve_args(&["--reasoning-loop", "restart"]).is_err());
     }
 
     #[test]

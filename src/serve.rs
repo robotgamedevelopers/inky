@@ -38,6 +38,8 @@ mod dispatch_trace;
 mod live;
 mod step;
 mod think_cap;
+mod reasoning_loop;
+pub(crate) use reasoning_loop::ReasoningLoopMode;
 mod timing;
 use live::{classify_surviving_step_phase, LaneView, LiveCounters, StepPhase};
 use block_cache::{
@@ -81,6 +83,7 @@ pub struct ServeOpts {
     pub queue: usize,
     /// default hard cap on thinking tokens before the forced close in `think_cap` (`0` = unlimited)
     pub thinking_budget: usize,
+    pub reasoning_loop: ReasoningLoopMode,
     /// default adaptive LoopCD-Logits contrast weight in `[0, 4]` (`0.0` = disabled)
     pub loopcd_omega: f32,
     pub loopcd_experiment: crate::engine::LoopCdExperiment,
@@ -689,6 +692,7 @@ impl StitchTelemetry {
 /// Under a budget, a turn therefore never reaches its length stop inside a thinking message.
 #[derive(Clone, Debug, Default)]
 struct ThinkBudget {
+    loop_tracker: Option<Box<reasoning_loop::Tracker>>,
     budget: usize,
     in_think: bool,
     /// Thinking tokens so far, over all thinking messages of the turn.
@@ -764,7 +768,7 @@ impl ThinkBudget {
     /// is set once for the whole step, so the step must not reach a token where that ban would start: neither
     /// the end of the budget inside thinking nor the last position a thinking message may open at.
     fn draft_ok(&self, draft_k: usize) -> bool {
-        if self.is_forcing() {
+        if self.is_forcing() || self.loop_close_pending() {
             return false;
         }
         if self.budget == 0 {
@@ -800,7 +804,12 @@ impl ThinkBudget {
             || tok == sp.end_sampling
             || tok == eos);
         let over = self.used >= self.budget || self.room.must_close(at);
-        if self.in_think && self.budget > 0 && over && continues_thinking {
+        let cap_close = self.budget > 0 && over;
+        let loop_close = self.loop_tracker.as_ref().is_some_and(|t| {
+            t.close_pending(at) && tok != sp.c_think
+                && t.max_output.saturating_sub(at) > self.close.len().max(2)
+        });
+        if self.in_think && continues_thinking && (cap_close || loop_close) {
             if self.close.is_empty() {
                 self.forcing.extend([sp.end, sp.msg_model]);
             } else {
@@ -811,14 +820,28 @@ impl ThinkBudget {
             self.in_think = false;
             self.mode = 0;
             self.banned = true;
-            if self.hit_at.is_none() {
-                self.hit_at = Some(self.used);
-                self.newly_hit = true;
+            if cap_close {
+                if self.hit_at.is_none() {
+                    self.hit_at = Some(self.used);
+                    self.newly_hit = true;
+                }
+            } else if let Some(t) = &mut self.loop_tracker {
+                if let Some(alarm) = &mut t.alarm {
+                    alarm.close_at = Some(at + 1);
+                    t.new_close = true;
+                }
             }
             return tok;
         }
         if self.role_stopped {
             return tok;
+        }
+        if let Some(t) = &mut self.loop_tracker {
+            if tok == sp.c_think {
+                t.begin_segment();
+            } else if self.in_think && continues_thinking {
+                t.body_token(tok, self.seen);
+            }
         }
         if sp.is_role_stop(tok) {
             self.in_think = false;
@@ -855,11 +878,30 @@ impl ThinkBudget {
         }
         tok
     }
+    fn with_loop_tracker(mut self, mode: ReasoningLoopMode, max_output: usize) -> Self {
+        if mode != ReasoningLoopMode::Off && !self.banned {
+            self.loop_tracker = Some(Box::new(reasoning_loop::Tracker::new(mode, max_output)));
+        }
+        self
+    }
+
+    fn loop_close_pending(&self) -> bool {
+        self.loop_tracker.as_ref().is_some_and(|t| t.close_pending(self.seen))
+    }
+
     fn take_newly_hit(&mut self) -> bool {
         std::mem::replace(&mut self.newly_hit, false)
     }
     /// Publishes this turn's new cap events to the `/health` counters.
     fn publish(&mut self, live: &LiveCounters) {
+        if let Some(t) = &mut self.loop_tracker {
+            if std::mem::take(&mut t.new_alarm) {
+                live.reasoning_loop_alarms.fetch_add(1, Ordering::Relaxed);
+            }
+            if std::mem::take(&mut t.new_close) {
+                live.reasoning_loop_closes.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if self.take_newly_hit() {
             live.think_budget_hits.fetch_add(1, Ordering::Relaxed);
         }
@@ -887,6 +929,7 @@ struct LiveJobProgress {
     completion_tokens: usize,
     thinking_tokens: usize,
     answer_tokens: usize,
+    reasoning_loop_alarm: Option<reasoning_loop::Alarm>,
     think_budget_hit: bool,
     think_budget_at: Option<usize>,
     /// `ThinkBudget::forced_span`: the reply tokens the forced thinking close put in.
@@ -920,6 +963,7 @@ impl Default for LiveJobProgress {
             completion_tokens: 0,
             thinking_tokens: 0,
             answer_tokens: 0,
+            reasoning_loop_alarm: None,
             think_budget_hit: false,
             think_budget_at: None,
             think_forced_span: None,
@@ -1284,7 +1328,7 @@ fn grammar_verify_round(
         // round stops there because the committed token is not the drawn one.
         let drawn = if th.is_forcing() { tok } else { g.committed_token(tok) };
         let obs = th.observe_eos(drawn, sp, eos);
-        if obs != tok || stop_tokens(sp, eos).contains(&obs) {
+        if obs != tok || th.loop_close_pending() || stop_tokens(sp, eos).contains(&obs) {
             break;
         }
         g.observe_token(obs, vocab, sp.msg_model, sp.c_think, sp.c_text, sp.c_tool, sp.end, sp.end_sampling, eos);
@@ -1711,6 +1755,7 @@ impl Active {
             completion_tokens: self.job.resumed.sent + self.gen.max(usize::from(self.pending.is_some())),
             thinking_tokens: self.think.used,
             answer_tokens: self.think.answer_tokens,
+            reasoning_loop_alarm: self.think.loop_tracker.as_ref().and_then(|t| t.alarm),
             think_budget_hit: self.think.hit_at.is_some(),
             think_budget_at: self.think.hit_at,
             think_forced_span: self.think.forced_span,
@@ -3349,6 +3394,7 @@ fn scheduler(
         prefill_step_cap,
         false,
         MixedStepExperiments::default(),
+        ReasoningLoopMode::Off,
         #[cfg(test)]
         admissions,
     );
@@ -3373,6 +3419,7 @@ fn scheduler_with_mixed(
     prefill_step_cap: Option<usize>,
     mixed_steps: bool,
     mixed_experiments: MixedStepExperiments,
+    reasoning_loop: ReasoningLoopMode,
     #[cfg(test)] mut admissions: Option<&mut Vec<[crate::scheduler::LaneState; 4]>>,
 ) {
     let mut lanes: Vec<LaneS> = (0..nlanes)
@@ -3706,7 +3753,8 @@ fn scheduler_with_mixed(
                         // once per request, not per round and not per emitted token
                         let draft_sampler =
                             Sampler::draft(j.temp, j.top_k, j.top_p, draft_sc, j.seed).with_never(sp.endoftext);
-                        let think = j.think_budget();
+                        let output_room = j.max.min(eng.max_ctx.saturating_sub(j_len.saturating_add(2)));
+                        let think = j.think_budget().with_loop_tracker(reasoning_loop, output_room);
                         let tool_grammar =
                             j.tool_catalog
                                 .as_ref()
@@ -5438,6 +5486,7 @@ fn scheduler_with_mixed(
                                                         // its whole round.
                                                         let entered_mask = !json_lanes[si] && !a.next_token_unmasked();
                                                         if obs != raw_tok
+                                                            || a.think.loop_close_pending()
                                                             || stop.contains(&obs)
                                                             || entered_mask
                                                             || final_emitted.len() >= rem_budget.max(1)
@@ -8075,6 +8124,8 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     put(&mut obj, "forced_decode_host_wall_us_total", share.forced_decode_wall_us);
     put(&mut obj, "admit_deferrals_total", live.admit_pool_deferrals.load(Ordering::Relaxed));
     put(&mut obj, "step_deferrals_total", live.step_pool_deferrals.load(Ordering::Relaxed));
+    put(&mut obj, "reasoning_loop_alarms_total", live.reasoning_loop_alarms.load(Ordering::Relaxed));
+    put(&mut obj, "reasoning_loop_closes_total", live.reasoning_loop_closes.load(Ordering::Relaxed));
     put(&mut obj, "think_budget_hits_total", live.think_budget_hits.load(Ordering::Relaxed));
     put(&mut obj, "tool_call_dropped_at_length_total", live.tool_call_dropped_at_length.load(Ordering::Relaxed));
     if let Some(ds) = &cx.dspark_telemetry {
@@ -8922,6 +8973,9 @@ fn write_rejection_entry(
             error_reason: clean_error_reason,
             thinking_tokens: None,
             answer_tokens: None,
+            reasoning_loop_alarm_at: None,
+            reasoning_loop_period: None,
+            reasoning_loop_close_at: None,
             think_budget_hit: None,
             think_budget_at: None,
             think_budget_effective: None,
@@ -9034,6 +9088,7 @@ fn finalize_turn_record(
     let mut prefilled_tokens = (turn.status_code == 200 || done_reached).then_some(turn.prompt_tokens);
     let mut thinking_tokens = turn.reply_counter.used;
     let mut answer_tokens = turn.reply_counter.answer_tokens;
+    let mut reasoning_loop_alarm = None;
     let mut think_budget_hit = false;
     let mut think_budget_at = None;
     let mut think_budget_effective = None;
@@ -9050,6 +9105,7 @@ fn finalize_turn_record(
             thinking_tokens = thinking_tokens.max(prog.thinking_tokens);
             answer_tokens = answer_tokens.max(prog.answer_tokens);
         }
+        reasoning_loop_alarm = prog.reasoning_loop_alarm;
         think_budget_hit = prog.think_budget_hit;
         think_budget_at = prog.think_budget_at;
         think_budget_effective = prog.think_budget_effective;
@@ -9089,7 +9145,12 @@ fn finalize_turn_record(
     // thread, never on the scheduler's. Any turn that generated has one, an error or a cancel included (its
     // `finish_reason` is then null); the forced thinking close is marked as the server's.
     let output = (done_reached || !turn.toks.is_empty()).then(|| {
-        let forced = think_forced_span.map(|(start, len)| (start, len, reply::SERVER_INSERTED_THINK_CLOSE));
+        let close_cause = if reasoning_loop_alarm.is_some_and(|a| a.close_at.is_some()) {
+            "reasoning_loop_close"
+        } else {
+            reply::SERVER_INSERTED_THINK_CLOSE
+        };
+        let forced = think_forced_span.map(|(start, len)| (start, len, close_cause));
         reply::record_output(&cx.tk, &cx.sp, &turn.toks, turn.generation_finish_reason, forced, turn.tools.as_deref())
     });
     rec.record(crate::record::RecordEntry {
@@ -9128,6 +9189,9 @@ fn finalize_turn_record(
             error_reason: turn.error_reason,
             thinking_tokens: gen_tracked.then_some(thinking_tokens),
             answer_tokens: gen_tracked.then_some(answer_tokens),
+            reasoning_loop_alarm_at: reasoning_loop_alarm.map(|a| a.at),
+            reasoning_loop_period: reasoning_loop_alarm.map(|a| a.period),
+            reasoning_loop_close_at: reasoning_loop_alarm.and_then(|a| a.close_at),
             think_budget_hit: gen_tracked.then_some(think_budget_hit),
             think_budget_at: if gen_tracked && think_budget_hit { think_budget_at } else { None },
             think_budget_effective: think_budget_effective.filter(|_| gen_tracked),
@@ -11532,6 +11596,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         o.prefill_step_cap,
         o.mixed_steps,
         o.mixed_experiments,
+        o.reasoning_loop,
         #[cfg(test)]
         None,
     );
@@ -14493,6 +14558,82 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn reasoning_loop_commits_only_thinking_and_marks_a_real_close() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let token = tk.encode("x", false)[0];
+        for mode in [ReasoningLoopMode::Off, ReasoningLoopMode::Observe, ReasoningLoopMode::Close] {
+            let mut th = ThinkBudget::new(0).with_loop_tracker(mode, 5000);
+            for marker in [sp.c_tool, sp.c_text] {
+                th.observe(marker, &sp);
+                for _ in 0..300 { assert_eq!(th.observe(token, &sp), token); }
+            }
+            assert!(th.loop_tracker.as_ref().and_then(|t| t.alarm).is_none());
+            for marker in [sp.msg_model, sp.c_think] { th.observe(marker, &sp); }
+            for _ in 0..255 { assert_eq!(th.observe(token, &sp), token); }
+            assert!(th.loop_tracker.as_ref().and_then(|t| t.alarm).is_none());
+            assert_eq!(th.observe(token, &sp), token, "the last matching token was genuinely generated");
+            let at = th.seen;
+            let alarm = th.loop_tracker.as_ref().and_then(|t| t.alarm);
+            assert_eq!(alarm.map(|a| (a.at, a.period)), (mode != ReasoningLoopMode::Off).then_some((at, 1)));
+            let intervention = mode == ReasoningLoopMode::Close;
+            assert_eq!(th.draft_ok(4), !intervention);
+            // A resumed stream keeps the alarm; simulator copies do not publish events for the real lane.
+            let mut copy = th.clone();
+            assert_eq!(copy.observe(token, &sp), if intervention { sp.end } else { token });
+            assert_eq!(th.observe(token, &sp), if intervention { sp.end } else { token });
+            if intervention {
+                assert_eq!(th.forced_span, Some((at, 2)));
+                assert_eq!(th.observe(token, &sp), sp.msg_model);
+                assert_eq!(th.ban_token(&sp), Some(sp.c_think));
+                assert_eq!(th.observe(sp.c_tool, &sp), sp.c_tool);
+                assert_eq!(th.observe(token, &sp), token);
+            }
+            assert_eq!(th.hit_at, None, "a repetition intervention is separate from the thinking cap");
+            let live = LiveCounters::default();
+            th.publish(&live);
+            th.publish(&live);
+            assert_eq!(live.think_budget_hits.load(Ordering::Relaxed), 0);
+            assert_eq!(live.reasoning_loop_alarms.load(Ordering::Relaxed), u64::from(mode != ReasoningLoopMode::Off));
+            assert_eq!(live.reasoning_loop_closes.load(Ordering::Relaxed), u64::from(intervention));
+        }
+    }
+
+    #[test]
+    fn reasoning_loop_respects_boundaries_natural_exits_and_output_limit() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let token = tk.encode("x", false)[0];
+        let mut base = ThinkBudget::new(0).with_loop_tracker(ReasoningLoopMode::Close, 6000);
+        for _ in 0..2 {
+            base.observe(sp.c_think, &sp);
+            for _ in 0..200 { base.observe(token, &sp); }
+            base.observe(sp.end, &sp);
+        }
+        assert!(base.loop_tracker.as_ref().unwrap().alarm.is_none(), "independent segments");
+        base.observe(sp.c_think, &sp);
+        for _ in 0..256 { base.observe(token, &sp); }
+        assert!(base.loop_close_pending());
+        for exit in [sp.end, sp.end_sampling, sp.msg_user, sp.msg_model, sp.c_tool, sp.c_text, tk.eos] {
+            let mut t = base.clone();
+            assert_eq!(t.observe_eos(exit, &sp, tk.eos), exit);
+            assert!(t.loop_tracker.as_ref().unwrap().alarm.unwrap().close_at.is_none());
+            assert!(t.forced_span.is_none());
+        }
+        for remaining in 0..=2 {
+            let mut t = base.clone();
+            t.loop_tracker.as_mut().unwrap().max_output = t.seen + remaining;
+            assert_eq!(t.observe(token, &sp), token);
+            assert!(t.forced_span.is_none(), "never force a partial close or consume all answer room");
+        }
+        // When both interventions would fire on this token, the ordinary budget keeps its cause.
+        base.budget = base.used;
+        assert_eq!(base.observe(token, &sp), sp.end);
+        assert!(base.hit_at.is_some());
+        assert!(base.loop_tracker.as_ref().unwrap().alarm.unwrap().close_at.is_none());
     }
 
     /// Every token that ends a thinking message is kept when it arrives exactly at the budget or exactly where
@@ -18158,6 +18299,7 @@ mod tests {
                 Some(256),
                 mixed,
                 MixedStepExperiments::default(),
+                ReasoningLoopMode::Off,
                 None,
             );
             let toks = client.join().unwrap();
@@ -18315,6 +18457,7 @@ mod tests {
                 None,
                 false,
                 MixedStepExperiments::default(),
+                ReasoningLoopMode::Off,
                 None,
             );
             client.join().unwrap()
@@ -20832,6 +20975,7 @@ mod tests {
             key: None,
             queue: 4,
             thinking_budget: 0,
+            reasoning_loop: ReasoningLoopMode::Off,
             loopcd_omega: 0.0,
             loopcd_experiment: Default::default(),
             record_dir: None,
@@ -31189,6 +31333,7 @@ mod tests {
                 Some(64),
                 true,
                 MixedStepExperiments { short_prefill_first: false, loopcd_prefill: mixed_loopcd_prefill },
+                ReasoningLoopMode::Off,
                 None,
             );
             let (toks0, toks1, sched0) = collector.join().unwrap();

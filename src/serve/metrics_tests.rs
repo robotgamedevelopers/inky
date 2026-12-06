@@ -99,6 +99,8 @@ const SNAPSHOT_FIELDS: &[&str] = &[
     "admit_deferrals_total",
     "step_deferrals_total",
     "think_budget_hits_total",
+    "reasoning_loop_alarms_total",
+    "reasoning_loop_closes_total",
     "tool_call_dropped_at_length_total",
     "process_footprint_bytes",
     "retained_host_bytes",

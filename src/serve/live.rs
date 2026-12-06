@@ -93,6 +93,8 @@ pub(super) struct LiveCounters {
     pub(super) pool_resumes: AtomicU64,
     pub(super) pool_victims_failed: AtomicU64,
     pub(super) think_budget_hits: AtomicU64,
+    pub(super) reasoning_loop_alarms: AtomicU64,
+    pub(super) reasoning_loop_closes: AtomicU64,
     /// Answer/tool body tokens emitted after a forced thinking close.
     pub(super) think_cap_answer_tokens: AtomicU64,
     /// Capped turns whose forced close was followed by a tool call.
