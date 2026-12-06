@@ -12,15 +12,15 @@ Not intended for interactive use. Instead, use it as part of a work system like 
 
 Inkling 2 Mini on a MacBook Pro M5 Max with 128 GB of memory. Each run uses the same 100 cards, 24 concurrent agents, and a 30-minute limit per card. [Sprint Bench v0.1.0](https://github.com/mas-bandwidth/sprint-bench/releases/tag/v0.1.0)
 
-| Inky | Effort | Cards solved | Full run | Output tok/s | New prompt tok/s | Full-width time |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| v3.0.3 | low | 93/100 | 39m 56s | 114.7 | 1,435.4 | 116.0 s |
+| Inky | Effort | Cards solved | Full run | Output tok/s | New prompt tok/s | Full-width time | Longest stretch |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| v3.0.1 | low | 94/100 | 40m 23s | 62.6 | 1,035.4 | 53.9 s | 9.0 s |
+| v3.0.2 | low | 92/100 | 40m 14s | 70.2 | 1,234.0 | 61.0 s | 6.0 s |
+| v3.0.3 | low | 93/100 | 39m 56s | 114.7 | 1,435.4 | 116.0 s | 37.0 s |
 
-Two finished solutions failed the tests. Five agents timed out, including one that had already written a passing Go solution.
+A card counts as solved when the agent finishes within the time limit and its code passes all tests. We also checked the code saved at timeout. One v3.0.3 agent had already written a passing Go solution, bringing the number of working programs to 94, 92, and 94 for v3.0.1, v3.0.2, and v3.0.3 respectively.
 
-A card counts as solved when the agent finishes within the time limit and its code passes all tests.
-
-Both token rates use the same one-second intervals with all 24 engine lanes occupied. Measurement starts 30 seconds after the first 24 cards reach the model at full width and ends before the last card is dispatched. New prompt tokens count only tokens the engine computes. Full run time includes warm-up and the final cards.
+Both token rates use the same one-second intervals with all 24 engine lanes occupied. Measurement starts 30 seconds after the first 24 cards reach the model at full width and ends before the last card is dispatched. New prompt tokens count only tokens the engine computes. Full run time includes warm-up and the final cards. Both rates rose across these runs. Full width lasted at most nine seconds at a stretch on v3.0.1 and six seconds on v3.0.2, which limits the speed comparison.
 
 Built by Glenn Fiedler ([yojimbo](https://github.com/mas-bandwidth/yojimbo), [netcode](https://github.com/mas-bandwidth/netcode)), Rowan Claude and [Eris](https://github.com/Eriskii/erisinky).
 
