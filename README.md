@@ -4,6 +4,8 @@
 
 Fast local inference for [**Inkling 2 Mini**](https://thinkingmachines.ai/news/inkling-2-mini/), built specifically for **Apple M5 Macs**.
 
+On a 128 GB MacBook Pro M5 Max with all 24 lanes active, **v3.0.3** delivered **114.7 output tokens/s** and **1,435.4 new prompt tokens/s** on the 100-card Sprint Bench run. Replaying 150 fixed requests from the same cards delivered **32.8 output tokens/s** and **1,883.9 new prompt tokens/s**. [Benchmark details](#sprint-bench)
+
 **inky** runs wide across multiple lanes for maximum throughput. It's best if you have at least 128GB of memory.
 
 Not intended for interactive use. Instead, use it as part of a work system like [nova sprint](https://github.com/mas-bandwidth/nova-sprint).
