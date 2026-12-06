@@ -5868,6 +5868,15 @@ impl ServeBlockCache {
     ) where
         F: FnOnce() -> Vec<u8>,
     {
+        self.finish_prefill_checkpoint(pools, tbl, state, toks, p0, t, false, read_cs);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_prefill_checkpoint<F: FnOnce() -> Vec<u8>>(
+        &mut self, pools: &mut BlockPools, tbl: &mut BlockTable, state: &mut LaneBlockState,
+        toks: &[u32], p0: usize, t: usize, cold_prefix: bool, read_cs: F,
+    ) -> bool {
+        let mut new_cold_tip = None;
         let end = p0 + t;
         state.written = end;
         // An exact lane seals into its namespace; an approximate lane seals only on its `approx_path`,
@@ -5940,7 +5949,9 @@ impl ServeBlockCache {
         // later request whose tokens exactly match its prefix. A stitched lane off the path still seals nothing.
         if sealing && end > 0 && end.is_multiple_of(BLOCK) && state.sealed.len() == end / BLOCK {
             let reasons = start_reasons(end, state.prompt_len, state.approx_path);
-            if reasons != 0 {
+            // A wave-only start stays in the in-memory exact tree. It has no spill payload,
+            // stitch index or owner lease. A future ordinary checkpoint may promote it.
+            if reasons != 0 || (cold_prefix && !state.stitched_approx && !state.approx_path && end < state.prompt_len) {
                 let tip = *state.sealed.last().unwrap();
                 self.tick += 1;
                 let now = self.tick;
@@ -5958,7 +5969,7 @@ impl ServeBlockCache {
                             st.last_owner == state.owner || !self.is_start_leased_at(tip, st, now_ms, lease_ms)
                         });
                 // Approximate starts are never spilled or stitch donors, so they never need their tokens.
-                let keep_toks = (self.spill_store.is_some() || self.kv_stitch) && !state.approx_path;
+                let keep_toks = reasons != 0 && (self.spill_store.is_some() || self.kv_stitch) && !state.approx_path;
                 let mut check_host_budget = false;
                 if let Some(existing) = self.starts.get_mut(&tip) {
                     existing.reasons |= reasons;
@@ -6024,6 +6035,9 @@ impl ServeBlockCache {
                         } else {
                             self.index_retained_start_for_stitch(tip);
                             self.stats.start_points_saved += 1;
+                            if cold_prefix && reasons == 0 {
+                                new_cold_tip = Some(tip);
+                            }
                         }
                         check_host_budget = true;
                     }
@@ -6046,6 +6060,7 @@ impl ServeBlockCache {
             }
         }
         self.prune_expired_window(pools, tbl, p0, end);
+        new_cold_tip.is_some_and(|tip| self.starts.contains_key(&tip))
     }
 
     /// Finish a prefill span that may have run through start-point checkpoints `ckpts` (in order, strictly inside the
@@ -6063,19 +6078,24 @@ impl ServeBlockCache {
         p0: usize,
         t: usize,
         ckpts: &[usize],
+        cold_prefix: bool,
         read_kept: G,
         read_cs: F,
-    ) where
+    ) -> bool where
         F: FnOnce() -> Vec<u8>,
         G: Fn(usize) -> Vec<u8>,
     {
+        let mut retained = false;
         let mut read_cs = Some(read_cs);
         for (lo, hi, at) in finish_parts(p0, t, ckpts) {
             match at {
                 StateAt::Kept(m) => self.finish_prefill_span(pools, tbl, state, toks, lo, hi - lo, || read_kept(m)),
-                StateAt::End => self.finish_prefill_span(pools, tbl, state, toks, lo, hi - lo, read_cs.take().unwrap()),
+                StateAt::End => {
+                    retained = self.finish_prefill_checkpoint(pools, tbl, state, toks, lo, hi - lo, cold_prefix, read_cs.take().unwrap());
+                }
             }
         }
+        retained
     }
 
     /// Post-decode bookkeeping: update unsealed block length (never sealed into `EntryTree`)
@@ -7866,6 +7886,65 @@ mod tests {
 
     fn fake_cs(tag: u8) -> Vec<u8> {
         vec![tag; 16]
+    }
+
+    #[test]
+    fn cold_prefix_never_retains_an_approximate_checkpoint_or_an_unrequested_split() {
+        for (stitched, approx, requested) in [(false, false, false), (true, false, true), (true, true, true)] {
+            let mut cache = ServeBlockCache::new();
+            let mut pools = BlockPools::with_capacities(8, 8, 1).unwrap();
+            let mut table = BlockTable::new(8).unwrap();
+            let mut state = LaneBlockState::default();
+            let prompt = vec![11; 300];
+            assert!(cache.match_and_bind(&mut pools, &mut table, &mut state, &prompt).is_none());
+            state.owner = 19;
+            state.stitched_approx = stitched;
+            state.approx_path = approx;
+            cache.ensure_span_blocks(&mut pools, &mut table, 0, BLOCK).unwrap();
+            assert!(!cache.finish_prefill_span_through(
+                &mut pools, &mut table, &mut state, &prompt, 0, BLOCK, &[], requested,
+                |_| unreachable!(), || panic!("no intermediate state should have been captured"),
+            ));
+            assert!(cache.starts.is_empty());
+            cache.release_lane(&mut pools, &mut table, &mut state);
+            cache.shutdown(&mut pools);
+            assert_zero_pool_leaks(&pools);
+        }
+    }
+
+    #[test]
+    fn cold_prefix_restores_only_scoped_exact_kv_and_convolution_state() {
+        let mut cache = ServeBlockCache::new();
+        let mut pools = BlockPools::with_capacities(16, 16, 1).unwrap();
+        let mut producer = BlockTable::new(16).unwrap();
+        let mut consumer = BlockTable::new(16).unwrap();
+        let prompt: Vec<u32> = (0..320).collect();
+        let mut fork = prompt.clone();
+        fork[140] += 10;
+        let mut state = LaneBlockState::default();
+        let mut follower = LaneBlockState::default();
+        assert!(cache.match_and_bind_in_namespace(&mut pools, &mut producer, &mut state, 7, &prompt).is_none());
+        assert!(cache.match_and_bind_in_namespace(&mut pools, &mut consumer, &mut follower, 7, &fork).is_none());
+        cache.ensure_span_blocks(&mut pools, &mut producer, 0, 128).unwrap();
+        assert!(cache.finish_prefill_span_through(&mut pools, &mut producer, &mut state, &prompt, 0, 128,
+            &[], true, |_| unreachable!(), || fake_cs(17)));
+        let tip = *state.sealed.last().unwrap();
+        let saved = cache.starts.get(&tip).unwrap();
+        assert_eq!(saved.reasons, 0);
+        assert!(saved.toks.is_empty() && !saved.approx);
+        follower.namespace = 8;
+        assert!(cache.rebind_if_deeper_match(&mut pools, &mut consumer, &mut follower, &fork, 0).is_none());
+        follower.namespace = 7;
+        let mut different = fork.clone();
+        different[0] += 1;
+        assert!(cache.rebind_if_deeper_match(&mut pools, &mut consumer, &mut follower, &different, 0).is_none());
+        assert_eq!(cache.rebind_if_deeper_match(&mut pools, &mut consumer, &mut follower, &fork, 0),
+            Some((128, fake_cs(17))));
+        assert_eq!(state.sealed, follower.sealed);
+        cache.release_lane(&mut pools, &mut consumer, &mut follower);
+        cache.release_lane(&mut pools, &mut producer, &mut state);
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
     }
 
     #[test]

@@ -35,6 +35,8 @@ mod scheduler_trace;
 #[cfg(test)]
 mod prompt_lookup_replay;
 mod dispatch_trace;
+mod cold_prefix;
+pub use cold_prefix::ColdPrefixMode;
 mod live;
 mod step;
 mod think_cap;
@@ -184,6 +186,7 @@ pub struct ServeOpts {
     /// default on, `INK_MIXED_STEPS=0` opts out)
     pub mixed_steps: bool,
     pub mixed_experiments: MixedStepExperiments,
+    pub cold_prefix: ColdPrefixMode,
     /// render inky's own signed thinking blocks back into a `/v1/messages` prompt (`INK_MESSAGES_ECHO_THINKING`,
     /// internal switch; default off, `1` opts in)
     pub echo_thinking: bool,
@@ -3430,6 +3433,7 @@ fn scheduler(
         false,
         MixedStepExperiments::default(),
         ReasoningLoopMode::Off,
+        ColdPrefixMode::Off,
         #[cfg(test)]
         admissions,
     );
@@ -3455,6 +3459,7 @@ fn scheduler_with_mixed(
     mixed_steps: bool,
     mixed_experiments: MixedStepExperiments,
     reasoning_loop: ReasoningLoopMode,
+    cold_prefix: ColdPrefixMode,
     #[cfg(test)] mut admissions: Option<&mut Vec<[crate::scheduler::LaneState; 4]>>,
 ) {
     let mut lanes: Vec<LaneS> = (0..nlanes)
@@ -3524,6 +3529,7 @@ fn scheduler_with_mixed(
         PoolWakeSnapshot::capture(&cache, &pools)
     };
     let mut prev_starts_spilled = 0u64;
+    let mut cold_wave = if eng.lora.is_empty() { cold_prefix::Wave::new(cold_prefix, nlanes) } else { None };
     let mut checkpoints_sealed = false;
     let mut last_pool_scan: Option<Instant> = None;
     loop {
@@ -3934,6 +3940,10 @@ fn scheduler_with_mixed(
                         Some((matched_at, cs)) => {
                             debug_assert!(matched_at > a.n_past && l.blocks.written == matched_at);
                             eng.on(&l.lane).set_cs(&cs);
+                            if a.n_past == 0 && cold_wave.as_mut().is_some_and(|w| w.reused(idx, a.job.seq, matched_at)) {
+                                live.cold_prefix_rebinds.fetch_add(1, Ordering::Relaxed);
+                                live.cold_prefix_reused_rows.fetch_add(matched_at as u64, Ordering::Relaxed);
+                            }
                             a.n_past = matched_at;
                             a.cached = matched_at;
                             if a.job.resumed.preemptions == 0 {
@@ -4127,6 +4137,18 @@ fn scheduler_with_mixed(
                 deferred_by_singleflight[cand.lane] = true;
             }
         }
+        if let Some(wave) = &mut cold_wave {
+            let (count, rows) = wave.plan(&prefill_cands, &leaders, |i| {
+                let lane = &lanes[i];
+                let a = lane.job.as_ref()?;
+                (a.job.resumed.preemptions == 0 && !lane.blocks.approx_path && a.cached == 0).then_some(a.job.seq)
+            });
+            live.cold_prefix_opportunities.fetch_add(count, Ordering::Relaxed);
+            live.cold_prefix_candidate_rows.fetch_add(rows, Ordering::Relaxed);
+            for c in &prefill_cands {
+                deferred_by_singleflight[c.lane] |= wave.waits(c.lane);
+            }
+        }
         let mut step_inputs: Vec<crate::scheduler::ServeLaneInput> = lanes
             .iter()
             .enumerate()
@@ -4143,7 +4165,10 @@ fn scheduler_with_mixed(
                 },
             })
             .collect();
-        for input in &mut step_inputs {
+        for (i, input) in step_inputs.iter_mut().enumerate() {
+            if let Some(depth) = cold_wave.as_ref().and_then(|w| w.target(i)) {
+                input.pf_end = input.pf_end.min(depth);
+            }
             input.pf_end = input.pf_end.min(window_span_end(input.n_past, window_slots));
         }
         let gates: Vec<Option<dispatch_trace::WaitReason>> = lanes
@@ -4510,7 +4535,9 @@ fn scheduler_with_mixed(
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_ref() else { continue };
                         let mut tbl = l.lane.block_table().borrow_mut();
-                        cache.finish_prefill_span_through(
+                        let depth = p0 + t;
+                        let extra = cold_wave.as_ref().is_some_and(|w| w.target(i) == Some(depth));
+                        let retained = cache.finish_prefill_span_through(
                             &mut pools,
                             &mut tbl,
                             &mut l.blocks,
@@ -4518,9 +4545,14 @@ fn scheduler_with_mixed(
                             p0,
                             t,
                             &pf_ckpts[k],
+                            extra,
                             |m| eng.kept_span_state(&l.lane, n_dec + k, m).expect("the step kept the checkpoint's state"),
                             || eng.on(&l.lane).get_cs(),
                         );
+                        if retained {
+                            cold_wave.as_mut().unwrap().sealed(i, depth);
+                            live.cold_prefix_checkpoints.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 if cache.stats().start_points_saved > before_starts {
@@ -4862,7 +4894,9 @@ fn scheduler_with_mixed(
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_ref() else { continue };
                         let mut tbl = l.lane.block_table().borrow_mut();
-                        cache.finish_prefill_span_through(
+                        let depth = p0 + t;
+                        let extra = cold_wave.as_ref().is_some_and(|w| w.target(i) == Some(depth));
+                        let retained = cache.finish_prefill_span_through(
                             &mut pools,
                             &mut tbl,
                             &mut l.blocks,
@@ -4870,9 +4904,14 @@ fn scheduler_with_mixed(
                             p0,
                             t,
                             &pf_ckpts[k],
+                            extra,
                             |m| eng.kept_span_state(&l.lane, k, m).expect("the step kept the checkpoint's state"),
                             || eng.on(&l.lane).get_cs(),
                         );
+                        if retained {
+                            cold_wave.as_mut().unwrap().sealed(i, depth);
+                            live.cold_prefix_checkpoints.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 if cache.stats().start_points_saved > before_starts {
@@ -11636,6 +11675,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         o.mixed_steps,
         o.mixed_experiments,
         o.reasoning_loop,
+        o.cold_prefix,
         #[cfg(test)]
         None,
     );
@@ -18340,6 +18380,7 @@ mod tests {
                 mixed,
                 MixedStepExperiments::default(),
                 ReasoningLoopMode::Off,
+                ColdPrefixMode::Off,
                 None,
             );
             let toks = client.join().unwrap();
@@ -18498,6 +18539,7 @@ mod tests {
                 false,
                 MixedStepExperiments::default(),
                 ReasoningLoopMode::Off,
+                ColdPrefixMode::Off,
                 None,
             );
             client.join().unwrap()
@@ -21061,6 +21103,7 @@ mod tests {
             gpu_step_timeout: DEFAULT_GPU_STEP_TIMEOUT,
             mixed_steps: false,
             mixed_experiments: MixedStepExperiments::default(),
+            cold_prefix: ColdPrefixMode::Off,
             echo_thinking: true,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
@@ -31374,6 +31417,7 @@ mod tests {
                 true,
                 MixedStepExperiments { short_prefill_first: false, loopcd_prefill: mixed_loopcd_prefill },
                 ReasoningLoopMode::Off,
+                ColdPrefixMode::Off,
                 None,
             );
             let (toks0, toks1, sched0) = collector.join().unwrap();
